@@ -34,6 +34,23 @@ test("example triage exits clean and names the pod", async () => {
   assert.match(result.stderr, /local: written/);
 });
 
+test("the gate applies the environment trust from config", async () => {
+  const prod = await run([
+    "gate",
+    "--config", "config/clusters.example.json",
+    "--", "kubectl", "--context", "prod-strimzi", "-n", "kafka", "delete", "kafka", "payments",
+  ]);
+  assert.equal(prod.code, 1);
+  assert.match(prod.stdout, /^deny:/);
+  const lab = await run([
+    "gate",
+    "--config", "config/clusters.example.json",
+    "--", "kubectl", "--context", "kind-lab", "-n", "kafka", "delete", "pod", "lab-broker-0",
+  ]);
+  assert.equal(lab.code, 0, lab.stdout);
+  assert.match(lab.stdout, /^allow:/);
+});
+
 test("the gate rejects a delete", async () => {
   const result = await run(["gate", "--", "kubectl", "delete", "pod", "demo-broker-0"]);
   assert.equal(result.code, 1);

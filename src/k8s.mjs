@@ -61,6 +61,16 @@ export function summarizeEvents(list) {
   });
 }
 
+function belongsToKafka(item, kafkaName) {
+  const name = item?.metadata?.name ?? item?.involvedObject?.name ?? "";
+  return name === kafkaName || name.startsWith(`${kafkaName}-`);
+}
+
+function scopeToKafka(list, kafkaName) {
+  if (!kafkaName || !list || typeof list !== "object" || !Array.isArray(list.items)) return list;
+  return { ...list, items: list.items.filter((item) => belongsToKafka(item, kafkaName)) };
+}
+
 function kubeArgs(cluster, rest) {
   const args = ["--context", cluster.kubeContext];
   if (cluster.namespace) args.push("-n", cluster.namespace);
@@ -78,9 +88,10 @@ async function kubectlJson(cluster, args, execImpl) {
 
 export async function collectCluster(cluster, execImpl = execFileAsync) {
   // Fixed kubectl gets. Incident text is never copied onto this argv.
+  const podLabel = cluster.kafka ? `strimzi.io/cluster=${cluster.kafka}` : "strimzi.io/kind";
   const calls = [
     ["get", "kafka", "-o", "json"],
-    ["get", "pods", "-l", "strimzi.io/kind", "-o", "json"],
+    ["get", "pods", "-l", podLabel, "-o", "json"],
     ["get", "events", "--sort-by=.lastTimestamp", "-o", "json"],
   ];
   const facts = [];
@@ -91,9 +102,9 @@ export async function collectCluster(cluster, execImpl = execFileAsync) {
 
   for (let i = 0; i < calls.length; i += 1) {
     try {
-      const json = await kubectlJson(cluster, calls[i], execImpl);
+      const json = scopeToKafka(redact(await kubectlJson(cluster, calls[i], execImpl)), cluster.kafka);
       sawData = true;
-      facts.push(...summarizers[i](redact(json)));
+      facts.push(...summarizers[i](json));
     } catch (error) {
       const code = error?.code;
       const missing = code === "ENOENT" || /not found/i.test(error?.message ?? "");

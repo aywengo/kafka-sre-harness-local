@@ -9,6 +9,14 @@ Two layers, already chosen:
 
 Node.js 20 or newer. No npm dependencies.
 
+## Docs
+
+- [Quick start](docs/quick-start.md) — example triage, no cluster and no model
+- [How-to](docs/how-to.md) — kube context, cron, channels, Pi, Schema Registry MCP
+- [oMLX](docs/omlx.md) — Mac MLX server for Pi and the CLI summarizer
+- [FAQ](docs/faq.md)
+- [Architecture](docs/architecture.md)
+
 ## Why Pi
 
 Pi ([pi.dev](https://pi.dev), [badlogic/pi-mono](https://github.com/badlogic/pi-mono)) is the agent that owns the keyboard session. It runs local models through Ollama or the llama.cpp router, and it speaks MCP. Claude Code cannot run a local model, so it is not part of this loop. DeepSeek Harness can point at Ollama, but its normal path is the DeepSeek cloud, and its local adapter sits on Pi's provider library.
@@ -19,7 +27,7 @@ Pi does not own an inbox. pi-routines only fire inside a live session. pi-tag is
 
 | Path | Role |
 | --- | --- |
-| `config/clusters.json` | Kube context, namespace, optional Schema Registry URL. Gitignored. |
+| `config/clusters.json` | One entry per environment: kube context, Strimzi Kafka, registry, bootstrap, MCP server, and trust (`read-only`, `ask`, or `allow-all`). Gitignored. |
 | `config/schedules.json` | When to check, and which channels may receive the report. Gitignored. |
 | `outbox/` | Markdown reports, and `.eml` drafts when email is listed. Gitignored. |
 | `.state/schedules.json` | Last successful run of each schedule. Gitignored. |
@@ -41,21 +49,21 @@ node src/cli.mjs triage \
 
 You should see `demo-broker-0`, `CrashLoopBackOff`, `Ready=False`, and a line that consumer lag was not read. `SHOULD_NOT_APPEAR` is a certificate planted in the fixture; it must not show up. A markdown file lands in `outbox/`. The same command is `npm run triage:example`.
 
-## Point clusters.json at a kube context
+## Point clusters.json at your environments
 
 ```bash
 cp config/clusters.example.json config/clusters.json
 kubectl config get-contexts
 ```
 
-Edit `config/clusters.json`. `name` is the name you pass to the CLI. `kubeContext` is the context kubectl already has. `namespace` is the Strimzi namespace. `schemaRegistryUrl` is optional; leave it empty until you want a `GET /subjects` probe.
+Edit `config/clusters.json`. One object per environment. `name` is the name you pass to `--cluster`. `trust` is `read-only`, `ask`, or `allow-all`. `kubeContext` is the context kubectl already has. `namespace` is the Strimzi namespace. `kafka` is the Strimzi Kafka CR name. `schemaRegistryUrl` is optional; leave it empty until you want a `GET /subjects` probe.
 
 ```bash
-node src/cli.mjs clusters --config config/clusters.json
+node src/cli.mjs environments --config config/clusters.json
 node src/cli.mjs health --cluster demo --no-llm
 ```
 
-`health` runs three reads and nothing else: `kubectl get kafka`, `kubectl get pods -l strimzi.io/kind`, and `kubectl get events`. It does not apply, delete, exec, or read Secrets. Certificate, token, password, and keystore fields are dropped before the summary is written. If kubectl is missing or the context fails, the report says the cluster was not read.
+`health` runs three reads and nothing else: `kubectl get kafka`, pods labeled `strimzi.io/cluster=<kafka>` (or `strimzi.io/kind` when `kafka` is empty), and `kubectl get events`. It does not apply, delete, exec, or read Secrets. Certificate, token, password, and keystore fields are dropped before the summary is written. If kubectl is missing or the context fails, the report says the cluster was not read.
 
 Incident text is data. `triage --file` prints it and, when you allow a local model, shows it to that model. It is never turned into a shell command.
 
@@ -98,7 +106,7 @@ Prefer `list_`, `get_`, `describe_`, `export_`, `compare_`, and `check_` tools. 
 
 ## Ollama
 
-The measured local model is `qwen3.8:27b`, thinking off, context 16384. A fine-tune without retrieval did not beat that base model.
+The measured local model is `qwen3.8:27b`, thinking off, context 16384. A fine-tune without retrieval did not beat that base model. On a Mac, [oMLX](docs/omlx.md) can serve that same loopback API at `http://127.0.0.1:8000/v1`. The CLI sends no API key, so leave oMLX on loopback with no key.
 
 Start the server with the context the model was measured at, then pull the model:
 
@@ -140,16 +148,16 @@ The same rules apply to `node src/cli.mjs gate -- …` and to the Pi extension.
 
 Allowed without a prompt: `kubectl` and `oc` reads (`get`, `describe`, `logs`, and the other read verbs), `kubectl auth can-i`, `kubectl auth whoami`, and Kafka admin commands that only list, describe, or verify. MCP tools whose names start with `list_`, `get_`, `describe_`, `export_`, `compare_`, or `check_` are reads.
 
-Confirmation, and only when `KAFKA_SRE_ALLOW_WRITES=1` and you accept the prompt: deletes, annotates, applies, other mutating verbs, Kafka admin writes, and MCP tools outside that read list.
+Mutations follow the environment's `trust`. `read-only` denies them. `ask` prompts in Pi and then runs the command only if you accept. `allow-all` runs them with no prompt. The command is matched by `--context` and namespace, by `--bootstrap-server`, or by the MCP server id. A command that names no environment uses the strictest trust in the file. `KAFKA_SRE_ALLOW_WRITES=1` is the prompt switch only when Pi has no environment file.
 
-Never unlocked, including when writes are enabled: Secrets (including `kubectl get --raw` paths under `/secrets`), `--token`, `--password`, `kubectl exec`, `debug`, `attach`, `cp`, and shell chaining (`;`, `&&`, `|`, `` ` ``, `$()`, `${}`, redirects).
+Never unlocked, on every trust level: Secrets (including `kubectl get --raw` paths under `/secrets`), `--token`, `--password`, `kubectl exec`, `debug`, `attach`, `cp`, and shell chaining (`;`, `&&`, `|`, `` ` ``, `$()`, `${}`, redirects).
 
 ```bash
 node src/cli.mjs gate -- kubectl get kafka -n kafka
-node src/cli.mjs gate -- kubectl delete pod demo-broker-0
+node src/cli.mjs gate --config config/clusters.example.json -- kubectl --context prod-strimzi -n kafka delete kafka payments
 ```
 
-The delete exits 1 and prints `confirm`.
+The get prints `read` and exits 0. The prod delete prints `deny` and exits 1. Without `--config`, a delete prints `confirm` and exits 1. `gate` does not run the command.
 
 ## Advice the model is allowed to give
 
@@ -170,7 +178,8 @@ triage --file incidents/example-lag.json [--config config/clusters.json] [--no-l
 health --cluster demo [--config config/clusters.json] [--no-llm]
 tick [--schedules config/schedules.json] [--state .state/schedules.json]
 clusters [--config config/clusters.json]
-gate -- kubectl …
+environments [--config config/clusters.json]
+gate [--config config/clusters.json] -- kubectl …
 ```
 
-`clusters` defaults to the example file so a fresh checkout still prints `demo`. `triage` and `health` default to `config/clusters.json`.
+`clusters` and `environments` default to the example file, so a fresh checkout prints `lab`, `demo`, and `prod` with their trust. `triage` and `health` default to `config/clusters.json`.

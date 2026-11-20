@@ -1,0 +1,79 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import { loadJson } from "../src/clusters.mjs";
+import { enforceShell, enforceTool, listEnvironments } from "../src/environments.mjs";
+
+async function example() {
+  return listEnvironments(await loadJson(new URL("../config/clusters.example.json", import.meta.url)));
+}
+
+test("the example file has a trust level on every environment", async () => {
+  const environments = await example();
+  assert.deepEqual(environments.map((env) => [env.name, env.trust]), [
+    ["lab", "allow-all"],
+    ["demo", "ask"],
+    ["prod", "read-only"],
+  ]);
+});
+
+test("trust follows the kube context and never unlocks a hard block", async () => {
+  const environments = await example();
+  const lab = enforceShell("kubectl --context kind-lab -n kafka delete pod lab-broker-0", environments);
+  assert.equal(lab.kind, "allow");
+  assert.equal(lab.allow, true);
+  const demo = enforceShell("kubectl --context kind-strimzi -n kafka delete pod demo-broker-0", environments);
+  assert.equal(demo.kind, "confirm");
+  assert.equal(demo.trust, "ask");
+  const prod = enforceShell("kubectl --context prod-strimzi -n kafka delete kafka payments", environments);
+  assert.equal(prod.kind, "deny");
+  assert.match(prod.reason, /read-only/);
+  const secret = enforceShell("kubectl --context kind-lab -n kafka get secret lab-user", environments);
+  assert.equal(secret.kind, "block");
+  const chained = enforceShell("kubectl --context kind-lab get kafka && true", environments);
+  assert.equal(chained.kind, "block");
+});
+
+test("a command with no context uses the strictest trust", async () => {
+  const environments = await example();
+  const decision = enforceShell("kubectl delete pod demo-broker-0", environments);
+  assert.equal(decision.kind, "deny");
+  assert.match(decision.environment, /unmatched/);
+});
+
+test("kafka bootstrap servers and mcp servers select the environment", async () => {
+  const environments = await example();
+  const reset = enforceShell(
+    "kafka-consumer-groups.sh --bootstrap-server payments-kafka-bootstrap.kafka.svc:9092 --group orders --reset-offsets --to-earliest",
+    environments,
+  );
+  assert.equal(reset.kind, "deny");
+  const labReset = enforceShell(
+    "kafka-topics.sh --bootstrap-server 127.0.0.1:9093 --delete --topic orders",
+    environments,
+  );
+  assert.equal(labReset.kind, "allow");
+  const register = enforceTool("mcp__schema_registry__register_schema", environments);
+  assert.equal(register.trust, "ask");
+  const labRegister = enforceTool("mcp__schema_registry_lab__register_schema", environments);
+  assert.equal(labRegister.kind, "allow");
+  const prodList = enforceTool("mcp__schema_registry_prod__list_subjects", environments);
+  assert.equal(prodList.allow, true);
+});
+
+test("trust aliases and the clusters key still load", () => {
+  const environments = listEnvironments({
+    clusters: [
+      { name: "a", kubeContext: "ctx-a", trust: "allow_all", mcp: "schema-registry" },
+      { name: "b", kubeContext: "ctx-a", namespace: "other", trust: "ask for approval" },
+    ],
+  });
+  assert.equal(environments[0].trust, "allow-all");
+  assert.equal(environments[1].trust, "ask");
+  assert.equal(environments[0].namespace, "kafka");
+  const shared = enforceShell("kubectl --context ctx-a delete pod x", environments);
+  assert.equal(shared.kind, "confirm");
+  assert.throws(
+    () => listEnvironments({ environments: [{ name: "a", kubeContext: "ctx", trust: "yolo" }] }),
+    /unknown trust/,
+  );
+});

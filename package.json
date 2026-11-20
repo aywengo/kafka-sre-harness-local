@@ -9,7 +9,7 @@
   },
   "scripts": {
     "test": "node --test tests/",
-    "triage:example": "node src/cli.mjs triage --file incidents/example-lag.json --config config/clusters.example.json --outbox outbox"
+    "triage:example": "node src/cli.mjs triage --file incidents/example-lag.json --config config/clusters.example.json --no-llm --outbox outbox"
   },
   "engines": {
     "node": ">=20"

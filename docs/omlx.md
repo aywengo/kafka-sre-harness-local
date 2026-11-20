@@ -1,0 +1,109 @@
+# Run the local model on oMLX
+
+[oMLX](https://github.com/jundot/omlx) is an MLX inference server for Apple Silicon. It speaks the OpenAI chat API on loopback, which is the only model URL this harness accepts. Pi uses it as the interactive model. The CLI uses it as the optional one-shot summarizer. oMLX does not replace the CLI, and it does not run the Schema Registry MCP. That MCP stays in Pi.
+
+Use this on a Mac. A Linux bastion keeps the [Ollama](how-to.md#start-pi-on-ollama) path. oMLX needs Apple Silicon and macOS 15 or newer.
+
+The measured setup for this repo is thinking off and a 16384-token context. The Ollama tag for that setup is `qwen3.8:27b`. oMLX does not use that tag. Its model id is the directory name under the model folder, or the id returned by `GET /v1/models`.
+
+## Install and start on loopback
+
+Homebrew:
+
+```bash
+brew tap jundot/omlx https://github.com/jundot/omlx
+brew install jundot/omlx/omlx
+omlx start
+```
+
+Or install the macOS app from the [oMLX releases](https://github.com/jundot/omlx/releases). The app adds `~/.omlx/bin/omlx`.
+
+The default server is `127.0.0.1` port `8000`, with models in `~/.omlx/models`. Leave the bind on loopback. oMLX refuses a non-loopback bind unless an API key is set, and this CLI does not send an `Authorization` header. A key on the server makes the CLI summarizer fail with HTTP 401. Pi can send a key, but the CLI cannot. Leave the oMLX API key unset.
+
+Check the process:
+
+```bash
+curl -sS http://127.0.0.1:8000/health
+curl -sS http://127.0.0.1:8000/v1/models
+```
+
+`/v1/models` lists the ids you may pass as `LOCAL_LLM_MODEL` and as the Pi model id. Place an MLX checkpoint in its own subdirectory of `~/.omlx/models`, or download one from the admin UI at [http://127.0.0.1:8000/admin](http://127.0.0.1:8000/admin). A Qwen 3.8 27B MLX build is the same family as the measured Ollama model. Use the id oMLX prints, not `qwen3.8:27b`, unless that string is actually the directory name.
+
+## Turn thinking off and set the context
+
+This CLI posts `model`, `temperature`, `max_tokens`, and `messages` only. It does not send `chat_template_kwargs` or `enable_thinking`. Qwen thinking therefore has to be off in oMLX, or the 600-token summarizer budget is spent on reasoning and the Model section comes back empty after `<think>` blocks are stripped.
+
+In the admin UI, open the model and set:
+
+- max context window to `16384` (`max_context_window`)
+- thinking off (`enable_thinking` false)
+
+Those values are stored in `~/.omlx/model_settings.json` under the model directory name. If a force lock is holding `enable_thinking` on, turn that lock off and set the value to false. The global sampling default is often larger than 16384. The per-model window is the one that must match this harness.
+
+Confirm a short completion has no reasoning body:
+
+```bash
+curl -sS http://127.0.0.1:8000/v1/chat/completions \
+  -H 'content-type: application/json' \
+  -d '{"model":"MODEL_ID","temperature":0,"max_tokens":32,"messages":[{"role":"user","content":"Reply with the word ok."}]}'
+```
+
+Replace `MODEL_ID` with the id from `/v1/models`. The `content` field should be the short answer. A long `reasoning_content`, or a `<think>` block, means thinking is still on. Fix the model setting before pointing the harness at it.
+
+oMLX also has its own MCP switch. Leave it off. Schema Registry tools are started by Pi from `.pi/mcp.json`, not by the model server.
+
+## Point Pi at oMLX
+
+Install Pi if you have not already (`npm install -g --ignore-scripts @earendil-works/pi-coding-agent`). Merge an `omlx` provider into `~/.pi/agent/models.json`. Create the file from this snippet when you do not already have one. Replace `MODEL_ID`.
+
+```json
+{
+  "$schema": "https://pi.dev/schemas/models.schema.json",
+  "providers": {
+    "omlx": {
+      "baseUrl": "http://127.0.0.1:8000/v1",
+      "api": "openai-completions",
+      "apiKey": "omlx",
+      "models": [
+        {
+          "id": "MODEL_ID",
+          "name": "oMLX local",
+          "reasoning": false,
+          "input": ["text"],
+          "cost": { "input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0 },
+          "contextWindow": 16384,
+          "maxTokens": 2048
+        }
+      ]
+    }
+  }
+}
+```
+
+`apiKey` is a dummy so Pi will call the endpoint. With no oMLX key configured, loopback accepts the request. `reasoning: false` is Pi's thinking level. `.pi/settings.json` already sets `defaultThinkingLevel` to `off`. The Qwen template is controlled by the oMLX setting above, not by this flag.
+
+From this repo:
+
+```bash
+pi
+```
+
+Trust the project (`/trust`) so the write gate and skills load. `/model` selects `omlx/MODEL_ID`.
+
+## Point the CLI summarizer at oMLX
+
+The summarizer restates a finished report. It does not call kubectl and it does not choose flags. The sections above Model stay authoritative.
+
+```bash
+export LOCAL_LLM_BASE_URL=http://127.0.0.1:8000/v1
+export LOCAL_LLM_MODEL=MODEL_ID
+node src/cli.mjs triage \
+  --file incidents/example-lag.json \
+  --config config/clusters.example.json
+```
+
+The example incident includes observed facts, so this command does not need a cluster. Stdout should still name `demo-broker-0` and say consumer lag was not read. The Model section is a restatement from oMLX. Leave `LOCAL_LLM_ALLOW_REMOTE` unset. The host must stay `127.0.0.1`, `localhost`, or `::1`. The CLI refuses redirects.
+
+For cron, export the same two variables in the crontab environment and keep `omlx start` running before `tick`. A down server still writes the fact sections. Model then says it was not reached, and a successful cluster read is still stamped.
+
+`node src/cli.mjs triage ... --no-llm` skips oMLX even when the variables are set. `npm run triage:example` passes `--no-llm`.

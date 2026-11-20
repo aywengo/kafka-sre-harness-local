@@ -1,0 +1,134 @@
+# Architecture
+
+Two layers, with a hard split of jobs.
+
+Pi is the interactive session. It runs a local model through Ollama, oMLX, or the llama.cpp router, loads the skills in `.pi/skills/`, and can call MCP. oMLX is the Apple Silicon server at `http://127.0.0.1:8000/v1`. See [oMLX](omlx.md). The CLI is the on-call loop: schedules, incident files, read-only Kubernetes, an optional registry probe, an optional one-shot summary, and delivery. The CLI is plain Node.js, zero dependencies, `"type": "module"`. It is not an agent framework and it does not keep a session open between cron runs.
+
+```mermaid
+flowchart TB
+  operator[Operator]
+  cron[cron]
+  pi[Pi session]
+  cli[CLI src/cli.mjs]
+  gate[policy.mjs write gate]
+  k8s[kubectl get]
+  reg[Schema Registry GET /subjects]
+  mcp[schema-registry MCP viewer]
+  llm[Loopback chat completions]
+  outbox[outbox markdown and eml]
+  chat[Slack or Teams when listed]
+
+  operator --> pi
+  operator --> cli
+  cron --> cli
+  pi --> gate
+  pi --> mcp
+  pi --> llm
+  cli --> gate
+  cli --> k8s
+  cli --> reg
+  cli --> llm
+  cli --> outbox
+  cli --> chat
+```
+
+`gate` on the CLI only classifies. In Pi, `.pi/extensions/write-gate.js` classifies and can block the tool call. MCP and the model are reachable from Pi with tools. The CLI's model call has no tools: one chat completion that restates a packet of facts.
+
+## What a tick does
+
+1. Load `config/schedules.json` and `.state/schedules.json`.
+2. Keep schedules whose `every` interval has elapsed, or whose `dailyAt` slot in `timezone` (default `Europe/Warsaw`) is now and has not succeeded yet.
+3. For each due schedule, build an incident with `source: schedule`, the schedule's cluster, playbook, and text, and run the same triage path as `health`.
+4. Resolve the environment name in `config/clusters.json` to a kube context, namespace, Strimzi Kafka name, and optional `schemaRegistryUrl`.
+5. `kubectl get` the Kafka resource, pods labeled `strimzi.io/cluster=<kafka>` (or `strimzi.io/kind` when the name is empty), and events. Keep items for that Kafka. Redact, then summarize conditions, unready containers, and Warning events.
+6. `GET /subjects` when the probe is on and a URL is set.
+7. Choose findings from lines that show `Ready=False`, a not-ready pod, or a Warning.
+8. Optionally POST the fact packet to the loopback model. Strip `<think>` blocks. On failure, keep the facts and record why the model was unused.
+9. Render markdown. `When:` is Europe/Warsaw with a numeric offset.
+10. Write the markdown to the outbox. Post Slack or Teams, or write an `.eml`, only for channels listed on that schedule.
+11. Stamp the schedule id with the UTC timestamp when the report exists and `Cluster read` is not `unread`.
+
+`triage --file` is the same path from step 4, with two differences. An `observed` object replaces step 5 and sets `Cluster read` to `fixture`. The registry probe runs when the incident's `playbook` field is `strimzi-health`, when the playbook is `schema-registry`, or when `--probe-registry` is set. Text that only falls through to `strimzi-health` does not probe.
+
+## Report
+
+| Section | Source |
+| --- | --- |
+| What was reported | Incident or schedule text, unchanged |
+| What was observed | Summarized kubectl JSON, plus registry lines |
+| Findings | Failing Ready conditions, not-ready pods, Warning events |
+| Not checked | A fixed sentence for the playbook, plus kubectl or config errors |
+| Model | Restatement, or the reason it was unused |
+
+`Cluster read` is `fixture`, `live`, or `unread`. Playbooks are `consumer-lag`, `schema-registry`, `pod-not-ready`, and `strimzi-health`. See [How a playbook is chosen](how-to.md#how-a-playbook-is-chosen).
+
+## Where facts may go
+
+| Data | Default | Leaves the machine when |
+| --- | --- | --- |
+| Environments: kube context, Kafka name, registry URL, trust | `config/clusters.json`, gitignored | You copy the file somewhere else |
+| Schedule and channel list | `config/schedules.json`, gitignored | You copy the file somewhere else |
+| Report, including incident text and up to 15 subject names | `outbox/*.md` | `deliver` includes `slack` or `teams` and the webhook is allowed, or you send the `.eml` yourself |
+| Last success time | `.state/schedules.json` | You copy the file somewhere else |
+| Model prompt | POST to a loopback `/chat/completions` | `LOCAL_LLM_ALLOW_REMOTE=1` and the URL is not loopback |
+
+Webhook posts set `redirect: "error"`. The model call does too. Webhook URLs are read from the environment and are not written into the report.
+
+The collector's argv is fixed. Incident text is interpolated into the markdown and the model packet only.
+
+## Write gate
+
+`src/policy.mjs` returns three kinds:
+
+| Kind | Meaning |
+| --- | --- |
+| `read` | Pi may run it. `gate` exits 0. |
+| `allow` | The matched environment is `allow-all`, so a confirm-class mutation runs with no prompt. `gate` exits 0. |
+| `confirm` | The matched environment is `ask`. Pi prompts. With no environment file, this is the legacy `KAFKA_SRE_ALLOW_WRITES=1` prompt. `gate` exits 1. |
+| `deny` | The matched environment is `read-only`, or the command matched no environment and the strictest trust is `read-only`. `gate` exits 1. |
+| `block` | Secrets, tokens, exec, or shell chaining. Trust does not unlock it. `gate` exits 1. |
+
+`config/clusters.json` is a list of environments (`environments`, or `clusters` as an alias). Each entry is one kube context, one Strimzi Kafka name, an optional registry URL, bootstrap servers, and MCP server ids, plus `trust`: `read-only` (the default), `ask`, or `allow-all`. kubectl and helm match on context and namespace. Kafka admin CLIs match on `--bootstrap-server`. MCP tools match on the server id. A target that matches nothing uses the strictest trust in the file.
+
+Reads for `kubectl` and `oc`: `get`, `describe`, `logs`, `top`, `api-resources`, `api-versions`, `explain`, `version`, `cluster-info`, `diff`, `wait`, plus `auth can-i` and `auth whoami`. Other `auth` subcommands, including `reconcile`, are `confirm`. `helm` list, `ls`, status, get, history, show, search, version, env, and `helm repo list` are reads. Kafka admin binaries are reads when the argv includes `--list`, `--describe`, `--verify`, or `--bootstrap-server`, and none of the write flags (`--create`, `--delete`, `--alter`, `--reset-offsets`, `--execute`, and the others in `src/policy.mjs`). A write flag wins.
+
+`confirm` covers other kubectl verbs, helm installs, Kafka write flags, and MCP tools that are outside the read prefixes.
+
+`block` covers Secrets and `--raw` paths under `/secret` or `/secrets`, `kubectl config`, `--token`, `--password`, `exec`, `debug`, `attach`, `cp`, and shell metacharacters.
+
+MCP reads are tool names, after the `mcp__server__` prefix, that start with `list_`, `get_`, `describe_`, `export_`, `compare_`, or `check_`. A write word in the name (`register`, `delete`, `update`, `add_`, `stop_`, and the others in the policy file) is `confirm` even if the name also starts with `get_` or `list_`.
+
+## Pi files
+
+| Path | Role |
+| --- | --- |
+| `.pi/settings.json` | `defaultThinkingLevel` `off` |
+| `.pi/APPEND_SYSTEM.md` | Extra system prompt: quote tool output, keep Secrets out of replies, throttle 0 is tight |
+| `.pi/skills/*/SKILL.md` | Strimzi health, consumer lag, schema change, incident triage |
+| `.pi/mcp.json` | Schema Registry viewer and brokers image, both `enabled: false` |
+| `.pi/extensions/write-gate.js` | `tool_call` and `user_bash` hooks into `policy.mjs` |
+| `examples/models.ollama.json` | Copy or merge into `~/.pi/agent/models.json` |
+| `AGENTS.md` | Short rules loaded with the project |
+
+Brokers stay disabled until their environment is known. `kafka-sre-agents` is not integrated.
+
+## Module map
+
+| Module | Role |
+| --- | --- |
+| `src/cli.mjs` | Argv, commands, state file |
+| `src/triage.mjs` | One incident to a report object |
+| `src/k8s.mjs` | Three kubectl gets, redaction, one-line summaries |
+| `src/registry.mjs` | `GET /subjects` |
+| `src/llm.mjs` | Loopback check, one completion, think-tag strip |
+| `src/report.mjs` | Playbook, findings, markdown |
+| `src/schedule.mjs` | Which ids are due; stamp on success |
+| `src/time.mjs` | `every`, `dailyAt`, Warsaw formatting |
+| `src/channels.mjs` | Outbox, Slack, Teams, `.eml` |
+| `src/clusters.mjs` | JSON load and environment lookup |
+| `src/environments.mjs` | Trust levels and which environment a command hits |
+| `src/policy.mjs` | Shared allow / confirm / block rules |
+
+## Deliberately absent
+
+No hosted LLM client, no dashboard, and no database. Schedule state is one JSON file. Delivery state is the outbox. Pi owns the conversation; the CLI owns the clock.

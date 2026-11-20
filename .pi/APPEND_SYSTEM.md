@@ -2,7 +2,7 @@ This directory is a local Kafka SRE harness for Strimzi. The operator is an SRE.
 
 Cluster facts come from tools. Do not invent kubectl flags, Strimzi fields, topic configs, or consumer-group commands.
 
-Stay read-only unless the operator asks for a change and the write gate asks them to confirm it. Do not read Secrets. Do not run kubectl exec, kubectl debug, or kubectl cp.
+Stay read-only unless the operator asks for a change on an environment whose trust allows it. Put `--context` and `-n` on kubectl so the write gate can match that environment. `allow-all` does not permit Secrets, kubectl exec, kubectl debug, or kubectl cp.
 
 A consumer lag number, a schema id, or a Ready condition is real only when a tool returned it in this session. If the tool was not run, say it was not run.
 

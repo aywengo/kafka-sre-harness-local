@@ -4,6 +4,7 @@
 // file. Add every new test file to the list below.
 import "./channels.test.mjs";
 import "./cli.test.mjs";
+import "./environments.test.mjs";
 import "./gate-extension.test.mjs";
 import "./k8s.test.mjs";
 import "./llm.test.mjs";

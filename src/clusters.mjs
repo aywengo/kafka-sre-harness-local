@@ -1,4 +1,5 @@
 import { readFile } from "node:fs/promises";
+import { listEnvironments } from "./environments.mjs";
 
 export async function loadJson(file) {
   const text = await readFile(file, "utf8");
@@ -6,17 +7,11 @@ export async function loadJson(file) {
 }
 
 export function resolveCluster(config, name) {
-  const clusters = config?.clusters ?? [];
-  const found = clusters.find((cluster) => cluster.name === name);
+  const environments = listEnvironments(config);
+  const found = environments.find((environment) => environment.name === name);
   if (!found) {
-    const known = clusters.map((cluster) => cluster.name).join(", ") || "(none)";
-    throw new Error(`Unknown cluster "${name}". Known clusters: ${known}.`);
+    const known = environments.map((environment) => environment.name).join(", ") || "(none)";
+    throw new Error(`Unknown environment "${name}". Known environments: ${known}.`);
   }
-  if (!found.kubeContext) throw new Error(`Cluster ${name} has no kubeContext.`);
-  return {
-    name: found.name,
-    kubeContext: found.kubeContext,
-    namespace: found.namespace ?? "kafka",
-    schemaRegistryUrl: found.schemaRegistryUrl ?? "",
-  };
+  return found;
 }

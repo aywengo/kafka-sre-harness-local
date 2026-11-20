@@ -1,0 +1,301 @@
+# How-to
+
+Procedures for the CLI and for the Pi session. The [quick start](quick-start.md) is the offline path. Paths below are from the repo root.
+
+Commands:
+
+```text
+triage --file <incident.json> [--config config/clusters.json] [--no-llm] [--deliver local] [--outbox outbox]
+health --cluster <name> [--config config/clusters.json] [--no-llm] [--deliver local]
+tick [--schedules config/schedules.json] [--state .state/schedules.json] [--config config/clusters.json]
+clusters [--config config/clusters.example.json]
+gate -- <one command>
+```
+
+`clusters` defaults to `config/clusters.example.json`. `triage`, `health`, and `tick` default to `config/clusters.json`. `tick` defaults to `config/schedules.json`.
+
+## Triage a report that already has facts
+
+Use this when a page, a chat paste, or a fixture already includes the Kubernetes objects and you want the report shaped without touching the cluster.
+
+`incidents/example-lag.json` is the pattern. `observed.kafka`, `observed.pods`, and `observed.events` use the same shape as `kubectl get -o json`. When `observed` is present, kubectl is not started.
+
+```bash
+node src/cli.mjs triage \
+  --file incidents/example-lag.json \
+  --config config/clusters.example.json \
+  --no-llm \
+  --outbox outbox
+```
+
+A minimal file for a named cluster in your config:
+
+```json
+{
+  "source": "page",
+  "cluster": "demo",
+  "text": "checkout latency rose; orders-group is behind and demo-broker-0 is not ready"
+}
+```
+
+Omit `observed` and the CLI will read the cluster. `text` is copied into the report and, if a local model is enabled, into the model prompt. It is never parsed as a shell command. `source` is a label (`local`, `page`, `schedule`). `playbook` is optional; see [How a playbook is chosen](#how-a-playbook-is-chosen). `namespace` overrides the namespace from the cluster entry. `deliver` overrides the default channel list (`local`, or a comma-separated list such as `local,slack`).
+
+## Point at a cluster
+
+```bash
+cp config/clusters.example.json config/clusters.json
+kubectl config get-contexts
+```
+
+Edit `config/clusters.json`. The file is a list of environments. `clusters` is accepted as an alias for `environments`. One object per Strimzi Kafka: its kube context, namespace, Kafka CR name, registry, and bootstrap address.
+
+```json
+{
+  "environments": [
+    {
+      "name": "lab",
+      "trust": "allow-all",
+      "kubeContext": "kind-lab",
+      "namespace": "kafka",
+      "kafka": "lab",
+      "schemaRegistryUrl": "http://127.0.0.1:8081",
+      "bootstrapServers": ["127.0.0.1:9093"],
+      "mcp": ["schema-registry-lab"]
+    },
+    {
+      "name": "prod",
+      "trust": "read-only",
+      "kubeContext": "prod-strimzi",
+      "namespace": "kafka",
+      "kafka": "payments",
+      "schemaRegistryUrl": "",
+      "bootstrapServers": ["payments-kafka-bootstrap.kafka.svc:9092"],
+      "mcp": ["schema-registry-prod"]
+    }
+  ]
+}
+```
+
+`name` is what `--cluster`, a schedule's `cluster`, and the incident's `cluster` field select. `kubeContext` is passed as `kubectl --context`. The CLI does not open the kubeconfig itself. `namespace` defaults to `kafka`. `kafka` is the Strimzi Kafka CR name. When it is set, health reads that CR, pods labeled `strimzi.io/cluster=<kafka>`, and events for that name. Leave `schemaRegistryUrl` empty until you want a `GET /subjects` probe. `bootstrapServers` is how a `kafka-*` admin command is tied to this environment. `mcp` is the Pi MCP server id whose tools use this trust. The file is gitignored.
+
+## Trust per environment
+
+`trust` is `read-only`, `ask`, or `allow-all`. Omit it and the environment is `read-only`. `allow_all` and `ask for approval` are accepted spellings.
+
+| Trust | Reads | Mutations the gate calls confirm | Secrets, exec, tokens, shell chaining |
+| --- | --- | --- | --- |
+| `read-only` | allowed | denied, no prompt | denied |
+| `ask` | allowed | Pi asks, then runs only if you accept | denied |
+| `allow-all` | allowed | run without a prompt | denied |
+
+The Pi write gate reads `config/clusters.json` (or `KAFKA_SRE_CONFIG`). A kubectl or helm command is matched on `--context` and namespace. A Kafka admin command is matched on `--bootstrap-server`. An MCP tool is matched on the server id. A command that names no environment, or names one that is not in the file, uses the strictest trust in the file. Put `--context` on every kubectl command.
+
+```bash
+node src/cli.mjs environments
+node src/cli.mjs gate --config config/clusters.example.json -- kubectl --context prod-strimzi -n kafka delete kafka payments
+node src/cli.mjs gate --config config/clusters.example.json -- kubectl --context kind-lab -n kafka delete pod lab-broker-0
+```
+
+The prod delete prints `deny`. The lab delete prints `allow` and exits 0. `gate` still does not run the command. `KAFKA_SRE_ALLOW_WRITES=1` is only the fallback when no environment file is loaded. It does not raise a `read-only` environment, and it does not unlock a hard block.
+
+Confirm the file loads, then run one health check:
+
+```bash
+node src/cli.mjs clusters --config config/clusters.json
+node src/cli.mjs health --cluster demo --no-llm
+```
+
+`health` issues three reads:
+
+```text
+kubectl --context <kubeContext> -n <namespace> get kafka -o json
+kubectl --context <kubeContext> -n <namespace> get pods -l strimzi.io/cluster=<kafka> -o json
+kubectl --context <kubeContext> -n <namespace> get events --sort-by=.lastTimestamp -o json
+```
+
+When `kafka` is empty the pod label is `strimzi.io/kind`. When it is set, Kafka resources and events for other names in the same namespace are dropped from the summary.
+
+Certificate, token, password, keystore, truststore, and PEM bodies are removed before the summary is written. The report's `Cluster read` line is `live` when at least one call returned JSON, and `unread` when none did. A missing `kubectl` stops after the first failure. `tick` does not stamp a schedule whose read is `unread`.
+
+`health` turns the registry probe on. When `schemaRegistryUrl` is set it sends `GET /subjects`. An empty URL is recorded as not set.
+
+## How a playbook is chosen
+
+The incident's `playbook` field wins. Otherwise the text is matched in this order:
+
+| First match in the text | Playbook |
+| --- | --- |
+| `lag`, `consumer group`, or `behind` | `consumer-lag` |
+| `schema`, `subject`, `compatibility`, `avro`, or `protobuf` | `schema-registry` |
+| `crash`, `not ready`, `oom`, `backoff`, `restart`, or `unhealthy` | `pod-not-ready` |
+| anything else | `strimzi-health` |
+
+The example sentence contains both "lag" and "not ready", so the playbook is `consumer-lag`. Each playbook adds a "Not checked" line. Lag is not a number until something outside this CLI describes the group. Schema compatibility is not decided here. Pod logs are not tailed. Broker under-replication is not counted from Kafka itself; `Ready` is the Kubernetes condition.
+
+`health` and `tick` set the playbook from the schedule, or `strimzi-health` when the schedule omits it. They always turn the registry probe on.
+
+A one-off `triage` probes in three cases: the incident's `playbook` field is `strimzi-health`, the playbook is `schema-registry` (set on the incident or inferred from the text), or you pass `--probe-registry`. Text that merely falls through to `strimzi-health`, with no `playbook` field, does not probe. `consumer-lag` and `pod-not-ready` do not probe unless you pass the flag.
+
+## Run tick from cron
+
+```bash
+cp config/schedules.example.json config/schedules.json
+```
+
+A schedule has an `id`, a `cluster` name from `config/clusters.json`, and either `every` or `dailyAt`.
+
+```json
+{
+  "schedules": [
+    {
+      "id": "demo-health",
+      "every": "15m",
+      "cluster": "demo",
+      "playbook": "strimzi-health",
+      "deliver": ["local"]
+    },
+    {
+      "id": "demo-morning",
+      "dailyAt": "07:30",
+      "timezone": "Europe/Warsaw",
+      "cluster": "demo",
+      "playbook": "strimzi-health",
+      "text": "Morning Strimzi check.",
+      "deliver": ["local"]
+    }
+  ]
+}
+```
+
+`every` is a number plus `m`, `h`, or `d`, such as `15m`, `1h`, or `1d`. The first run is due immediately. Later runs are due after that interval from the last success. `dailyAt` is `HH:MM` on the clock of `timezone` (default `Europe/Warsaw`). It is due once `tick` runs at or after that slot, and the last success is before the slot. Cron has to fire often enough to hit the shortest interval and to pass the morning slot. Every 15 minutes covers the example file.
+
+```cron
+*/15 * * * * cd /path/to/kafka-sre-harness-local && /usr/bin/node src/cli.mjs tick
+```
+
+Use the absolute path and the Node binary you mean. `tick` reads `config/schedules.json` and `config/clusters.json`, and writes `.state/schedules.json` after the due set finishes. The state value is the UTC timestamp of a successful run. A run that throws, or whose cluster read is `unread`, leaves that id unstamped so the next tick tries again. Other due schedules still run and can be stamped. If any due schedule fails, `tick` exits 1.
+
+`--now` pins the clock, for example `--now 2026-11-20T06:30:00Z`. The cluster read still uses kubectl. A context that fails stays unstamped.
+
+## Let one schedule leave the machine
+
+Every run writes a markdown file under the outbox, including runs that also post elsewhere. The default outbox is `outbox/`. `--outbox` changes it.
+
+Add a channel on that schedule only. Export the URL in the same environment as cron.
+
+Slack:
+
+```json
+"deliver": ["local", "slack"]
+```
+
+```bash
+export SLACK_WEBHOOK_URL='https://hooks.slack.com/services/...'
+```
+
+Teams uses `deliver` value `teams` and `TEAMS_WEBHOOK_URL`.
+
+Email uses `deliver` value `email`. The CLI writes `outbox/<report>.eml` and does not send it. `EMAIL_TO` sets the To header. When it is unset, the status is `drafted-without-address` and the draft is still written.
+
+A webhook must be `https`, or `http`/`https` on `127.0.0.1`, `localhost`, `::1`, or a name ending in `.localhost`. Any other URL is skipped. The URL is not printed. Redirects are errors, so a webhook that bounces to another host does not receive the report.
+
+`--deliver` on a one-off command overrides the incident, comma-separated: `--deliver local,slack`.
+
+## Ask the gate about a command
+
+`gate` classifies one command and does not run it. Exit 0 means `read` or `allow`. Exit 1 means `confirm`, `deny`, or `block`. Pass `--config` when you want the environment trust applied. Without it, `gate` prints the raw class, so a delete is `confirm`.
+
+```bash
+node src/cli.mjs gate -- kubectl --context kind-strimzi -n kafka get kafka
+node src/cli.mjs gate -- kubectl logs demo-broker-0 -c kafka --tail 100
+node src/cli.mjs gate -- kubectl delete pod demo-broker-0
+node src/cli.mjs gate -- kubectl get secret demo-user
+```
+
+The delete prints `confirm`. The secret prints `block`. Pi applies `config/clusters.json` on the `bash` tool and on `!` shell commands. See [Trust per environment](#trust-per-environment) and [Architecture: write gate](architecture.md#write-gate).
+
+## Start Pi on Ollama
+
+Pi is the interactive session. Install it from [pi.dev](https://pi.dev):
+
+```bash
+npm install -g --ignore-scripts @earendil-works/pi-coding-agent
+```
+
+Start Ollama with the context window the measured model uses, then pull it. `OLLAMA_CONTEXT_LENGTH` belongs on the server process.
+
+```bash
+OLLAMA_CONTEXT_LENGTH=16384 ollama serve
+ollama pull qwen3.8:27b
+```
+
+Give Pi a local provider. If `~/.pi/agent/models.json` does not exist yet:
+
+```bash
+mkdir -p ~/.pi/agent
+cp examples/models.ollama.json ~/.pi/agent/models.json
+```
+
+If it exists, merge the `ollama` provider from that example into it. The `apiKey` value `ollama` is a dummy. The model id is `qwen3.8:27b`, `reasoning` is false, and `contextWindow` is 16384.
+
+In this directory:
+
+```bash
+pi
+```
+
+Trust the project when asked (`/trust`) so `.pi/extensions/write-gate.js`, `.pi/skills/`, and `.pi/mcp.json` load. `/model` selects `ollama/qwen3.8:27b`. `.pi/settings.json` sets thinking to `off`.
+
+On a Mac, the same Pi session and the CLI summarizer can use [oMLX](omlx.md) instead of Ollama. Keep that server on `127.0.0.1:8000`, with thinking off and a 16384 context.
+
+Skills, loaded when the question matches:
+
+| Skill | Use |
+| --- | --- |
+| `strimzi-health` | `kubectl get` / `describe` for Kafka, pods, and events |
+| `consumer-lag` | Read-only group describe. This CLI does not run it. |
+| `schema-change` | Viewer MCP tools only, until you ask for a write and the gate confirms |
+| `incident-triage` | Split observed facts from checks that were not run |
+
+`.pi/APPEND_SYSTEM.md` is appended to Pi's prompt: quote flags a tool returned, keep Secrets out of channel replies, and treat a replication throttle of 0 as the tightest throttle. Clearing a throttle is a separate action. Setting the rate to 0 does not clear it. Kafka datetimes you pass to a tool need an offset, for example `2026-11-20T09:00:00.000+01:00`.
+
+## Enable the Schema Registry MCP
+
+Both servers in `.pi/mcp.json` start with `"enabled": false`.
+
+For `schema-registry`, set `"enabled": true` and set `SCHEMA_REGISTRY_URL` to a registry this machine can already reach. Leave these as they are:
+
+- `VIEWONLY` = `true`
+- `MCP_EDITION` = `viewer`
+- image `aywengo/kafka-schema-reg-mcp:stable`
+- `docker run --rm -i --network host`
+
+That is the upstream viewer launch. On a Linux bastion, host networking reaches a registry bound on that host. Start Pi from this repo and use `/mcp` if the server is still down.
+
+Read tools are the ones whose names start with `list_`, `get_`, `describe_`, `export_`, `compare_`, or `check_`. `register_schema` and other writes require the Pi confirm path.
+
+Leave `brokers` disabled. The image is `aywengo/kafka-brokers-mcp:v1.1.0` and the process inside it is `kafka_brokers_unified_mcp.py`. Its variables are not confirmed, so the file does not invent them. The [kafka-sre-agents](https://github.com/aywengo/kafka-sre-agents) URL returned 404; Kubernetes reads stay on kubectl.
+
+The CLI's registry probe is separate from the MCP server. It is one `GET /subjects` and it can list up to 15 subject names in the report. Those names are in the outbox, and in Slack or Teams when that schedule lists the channel.
+
+## Use the local summarizer
+
+The CLI can ask a loopback OpenAI-compatible server to restate the report. [kafka-sre-llm](https://github.com/aywengo/kafka-sre-llm) fits that role: one question, no tools. Ollama's `/v1` base fits it too. Pi remains the session that calls tools. The summarizer does not choose kubectl flags.
+
+```bash
+export LOCAL_LLM_BASE_URL=http://127.0.0.1:11434/v1
+export LOCAL_LLM_MODEL=qwen3.8:27b
+node src/cli.mjs triage --file incidents/example-lag.json --config config/clusters.example.json
+```
+
+The host must be `127.0.0.1`, `localhost`, `::1`, or a name ending in `.localhost`, unless you set `LOCAL_LLM_ALLOW_REMOTE=1`. Leave that unset. The CLI posts to `${LOCAL_LLM_BASE_URL}/chat/completions` and refuses redirects. A down server still produces the fact sections; `Model` says the model was not reached.
+
+Treat the Model section as a restatement. The sections above it are the facts. If a check was not run, the report says so.
+
+## Run the tests
+
+```bash
+node --test tests/
+```
+
+`tests/index.js` is what makes that directory argument run the suite on current Node releases.

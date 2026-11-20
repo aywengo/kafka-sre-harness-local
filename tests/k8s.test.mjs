@@ -68,6 +68,41 @@ test("collector commands are read-only kubectl gets", async () => {
   }
 });
 
+test("a named Strimzi Kafka is collected without its neighbors", async () => {
+  const calls = [];
+  const facts = await collectCluster(
+    { name: "demo", kubeContext: "kind-strimzi", namespace: "kafka", kafka: "demo" },
+    async (_bin, args) => {
+      calls.push(args);
+      if (args.includes("pods")) return { stdout: JSON.stringify({ items: [] }) };
+      if (args.includes("events")) {
+        return {
+          stdout: JSON.stringify({
+            items: [
+              { type: "Warning", reason: "Unhealthy", message: "demo", involvedObject: { name: "demo-broker-0" } },
+              { type: "Warning", reason: "Unhealthy", message: "other", involvedObject: { name: "other-broker-0" } },
+            ],
+          }),
+        };
+      }
+      return {
+        stdout: JSON.stringify({
+          items: [
+            { metadata: { name: "demo" }, status: { kafkaVersion: "4.0.0", conditions: [{ type: "Ready", status: "True" }] } },
+            { metadata: { name: "other" }, status: { kafkaVersion: "4.0.0", conditions: [{ type: "Ready", status: "False", reason: "NotReady" }] } },
+          ],
+        }),
+      };
+    },
+  );
+  const text = facts.lines.join("\n");
+  assert.match(text, /Kafka demo/);
+  assert.equal(text.includes("Kafka other"), false);
+  assert.match(text, /demo-broker-0/);
+  assert.equal(text.includes("other-broker-0"), false);
+  assert.equal(calls.some((args) => args.includes("strimzi.io/cluster=demo")), true);
+});
+
 test("a ready cluster is described without a failure word", () => {
   const lines = summarizeKafka({
     items: [{ metadata: { name: "demo" }, status: { kafkaVersion: "4.0.0", conditions: [{ type: "Ready", status: "True" }] } }],

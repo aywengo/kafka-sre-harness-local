@@ -3,6 +3,7 @@ import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { deliver } from "./channels.mjs";
 import { loadJson } from "./clusters.mjs";
+import { enforceShell, listEnvironments } from "./environments.mjs";
 import { classifyShell } from "./policy.mjs";
 import { runDue } from "./schedule.mjs";
 import { triage } from "./triage.mjs";
@@ -82,26 +83,31 @@ async function main() {
   health --cluster demo [--config config/clusters.json] [--deliver local]
   tick [--schedules config/schedules.json] [--state .state/schedules.json]
   clusters --config config/clusters.example.json
-  gate -- kubectl get kafka -n kafka
+  gate [--config config/clusters.json] -- kubectl get kafka -n kafka
 
-Times in reports are Europe/Warsaw with a numeric offset. Slack, Teams, and
-email stay off unless the schedule lists them and the matching environment
-variable is set. Real routes stay in config/clusters.json and config/schedules.json.
+Each environment has trust read-only, ask, or allow-all. Times in reports are
+Europe/Warsaw with a numeric offset. Slack, Teams, and email stay off unless
+the schedule lists them and the matching environment variable is set.
+Real routes stay in config/clusters.json and config/schedules.json.
 `);
     return;
   }
 
   if (cmd === "gate") {
-    const decision = classifyShell(positionals.join(" "));
+    const command = positionals.join(" ");
+    const decision = flags.config
+      ? enforceShell(command, listEnvironments(await loadJson(flagPath(flags, "config", "config/clusters.json"))))
+      : classifyShell(command);
     process.stdout.write(`${decision.kind}: ${decision.reason}\n`);
     process.exitCode = decision.allow ? 0 : 1;
     return;
   }
 
-  if (cmd === "clusters") {
+  if (cmd === "clusters" || cmd === "environments") {
     const config = await loadJson(flagPath(flags, "config", "config/clusters.example.json"));
-    for (const cluster of config.clusters ?? []) {
-      process.stdout.write(`${cluster.name}\t${cluster.kubeContext}\t${cluster.namespace ?? "kafka"}\n`);
+    for (const environment of listEnvironments(config)) {
+      const kafka = environment.kafka || "-";
+      process.stdout.write(`${environment.name}\t${environment.trust}\t${environment.kubeContext}\t${environment.namespace}\t${kafka}\n`);
     }
     return;
   }

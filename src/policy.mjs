@@ -274,6 +274,50 @@ export function classifyShell(command) {
   return classifyArgv(tokenize(command));
 }
 
+function flagValue(tokens, names) {
+  const wanted = new Set(names);
+  for (let i = 0; i < tokens.length; i += 1) {
+    const token = tokens[i];
+    const eq = token.indexOf("=");
+    const name = eq === -1 ? token : token.slice(0, eq);
+    if (!wanted.has(name)) continue;
+    if (eq !== -1) return token.slice(eq + 1);
+    const next = tokens[i + 1];
+    return next && !next.startsWith("-") ? next : "";
+  }
+  return null;
+}
+
+/** Hints used to pick an environment. Empty when the command names no target. */
+export function commandTarget(command) {
+  if (typeof command !== "string") return {};
+  const tokens = tokenize(command);
+  let i = 0;
+  while (i < tokens.length && isAssignment(tokens[i])) i += 1;
+  const cmd = tokens.slice(i);
+  if (!cmd.length) return {};
+  const bin = baseName(cmd[0]);
+  const target = {};
+  if (bin === "kubectl" || bin === "oc" || bin === "helm") {
+    const contextFlag = bin === "helm" ? ["--kube-context"] : ["--context"];
+    const kubeContext = flagValue(cmd, contextFlag);
+    const namespace = flagValue(cmd, ["-n", "--namespace"]);
+    if (kubeContext) target.kubeContext = kubeContext;
+    if (namespace) target.namespace = namespace;
+    return target;
+  }
+  if (KAFKA_BINS.has(bin)) {
+    const bootstrap = flagValue(cmd, ["--bootstrap-server"]);
+    if (bootstrap) target.bootstrap = bootstrap;
+  }
+  return target;
+}
+
+export function toolServer(toolName) {
+  if (typeof toolName !== "string" || !toolName.startsWith("mcp__")) return "";
+  return toolName.split("__")[1] ?? "";
+}
+
 export function classifyTool(toolName) {
   if (typeof toolName !== "string" || !toolName.startsWith("mcp__")) {
     return allow("Not an MCP tool.");

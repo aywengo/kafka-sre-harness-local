@@ -1,10 +1,34 @@
 {
-  "clusters": [
+  "environments": [
+    {
+      "name": "lab",
+      "trust": "allow-all",
+      "kubeContext": "kind-lab",
+      "namespace": "kafka",
+      "kafka": "lab",
+      "schemaRegistryUrl": "http://127.0.0.1:8081",
+      "bootstrapServers": ["127.0.0.1:9093"],
+      "mcp": ["schema-registry-lab"]
+    },
     {
       "name": "demo",
+      "trust": "ask",
       "kubeContext": "kind-strimzi",
       "namespace": "kafka",
-      "schemaRegistryUrl": "http://127.0.0.1:8081"
+      "kafka": "demo",
+      "schemaRegistryUrl": "http://127.0.0.1:8081",
+      "bootstrapServers": ["127.0.0.1:9092"],
+      "mcp": ["schema-registry"]
+    },
+    {
+      "name": "prod",
+      "trust": "read-only",
+      "kubeContext": "prod-strimzi",
+      "namespace": "kafka",
+      "kafka": "payments",
+      "schemaRegistryUrl": "",
+      "bootstrapServers": ["payments-kafka-bootstrap.kafka.svc:9092"],
+      "mcp": ["schema-registry-prod"]
     }
   ]
 }
