@@ -1,0 +1,58 @@
+{
+  "source": "local",
+  "cluster": "demo",
+  "text": "orders-group consumer lag is climbing and demo-broker-0 is not ready",
+  "observed": {
+    "kafka": {
+      "items": [
+        {
+          "metadata": { "name": "demo" },
+          "spec": {
+            "kafka": { "version": "4.0.0" },
+            "clusterCa": { "certificate": "SHOULD_NOT_APPEAR" }
+          },
+          "status": {
+            "kafkaVersion": "4.0.0",
+            "conditions": [
+              {
+                "type": "Ready",
+                "status": "False",
+                "reason": "NotReady",
+                "message": "Under-replicated partitions"
+              }
+            ]
+          }
+        }
+      ]
+    },
+    "pods": {
+      "items": [
+        {
+          "metadata": { "name": "demo-broker-0" },
+          "status": {
+            "phase": "Running",
+            "containerStatuses": [
+              {
+                "name": "kafka",
+                "ready": false,
+                "restartCount": 4,
+                "state": { "waiting": { "reason": "CrashLoopBackOff" } }
+              }
+            ]
+          }
+        }
+      ]
+    },
+    "events": {
+      "items": [
+        {
+          "type": "Warning",
+          "reason": "Unhealthy",
+          "message": "Readiness probe failed",
+          "involvedObject": { "kind": "Pod", "name": "demo-broker-0" },
+          "lastTimestamp": "2026-11-20T16:40:00Z"
+        }
+      ]
+    }
+  }
+}

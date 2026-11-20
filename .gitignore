@@ -1,0 +1,20 @@
+node_modules/
+outbox/
+.state/
+*.eml
+
+# Real cluster routes and schedules. Examples are config/*.example.json.
+config/*.json
+!config/*.example.json
+
+.env
+*.local.json
+kubeconfig
+*kubeconfig*
+*.pem
+*.key
+*.p12
+*.jks
+*.pfx
+runbooks/
+.DS_Store

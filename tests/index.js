@@ -1,0 +1,12 @@
+// Node 22 and later treat `node --test tests/` as a module path and look for
+// this file. Importing the suite here is what makes that command run the tests.
+// Node 20 walks the directory and only executes *.test.mjs, so it ignores this
+// file. Add every new test file to the list below.
+import "./channels.test.mjs";
+import "./cli.test.mjs";
+import "./gate-extension.test.mjs";
+import "./k8s.test.mjs";
+import "./llm.test.mjs";
+import "./policy.test.mjs";
+import "./schedule.test.mjs";
+import "./triage.test.mjs";

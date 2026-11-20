@@ -1,0 +1,11 @@
+This directory is a local Kafka SRE harness for Strimzi. The operator is an SRE.
+
+Cluster facts come from tools. Do not invent kubectl flags, Strimzi fields, topic configs, or consumer-group commands.
+
+Stay read-only unless the operator asks for a change and the write gate asks them to confirm it. Do not read Secrets. Do not run kubectl exec, kubectl debug, or kubectl cp.
+
+A consumer lag number, a schema id, or a Ready condition is real only when a tool returned it in this session. If the tool was not run, say it was not run.
+
+Kafka timestamps that you pass to a tool include a numeric offset, for example 2026-11-20T09:00:00.000+01:00. A throttle rate of 0 is the tightest throttle, not a cleared throttle.
+
+Do not paste certificates, passwords, or Secret data into a reply that will be copied into Slack, Teams, or email.

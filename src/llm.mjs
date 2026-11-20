@@ -1,0 +1,59 @@
+const LOOPBACK = new Set(["127.0.0.1", "localhost", "::1"]);
+
+export function isLocalModelUrl(raw) {
+  let url;
+  try {
+    url = new URL(raw);
+  } catch {
+    return false;
+  }
+  if (url.protocol !== "http:" && url.protocol !== "https:") return false;
+  return LOOPBACK.has(url.hostname) || url.hostname.endsWith(".localhost");
+}
+
+export function stripThinking(text) {
+  return text.replace(/<think>[\s\S]*?<\/think>/gi, "").trim();
+}
+
+export async function summarize(packet, options = {}) {
+  const baseUrl = options.baseUrl ?? process.env.LOCAL_LLM_BASE_URL ?? "";
+  const model = options.model ?? process.env.LOCAL_LLM_MODEL ?? "local";
+  if (!baseUrl) return { used: false, text: "", reason: "LOCAL_LLM_BASE_URL is unset." };
+  if (!isLocalModelUrl(baseUrl) && process.env.LOCAL_LLM_ALLOW_REMOTE !== "1") {
+    return { used: false, text: "", reason: "Refusing a model endpoint that is not on this machine." };
+  }
+
+  const fetchImpl = options.fetchImpl ?? globalThis.fetch;
+  const root = baseUrl.replace(/\/$/, "");
+  let response;
+  try {
+    response = await fetchImpl(`${root}/chat/completions`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        model,
+        temperature: 0,
+        max_tokens: 600,
+        messages: [
+          {
+            role: "system",
+            content: "You are a Kafka SRE note taker. Restate only the observations you are given. If a check was not run, say it was not run. Do not invent kubectl flags, Kafka configs, offsets, or remediation commands.",
+          },
+          { role: "user", content: packet },
+        ],
+      }),
+      redirect: "error",
+      signal: AbortSignal.timeout(30_000),
+    });
+  } catch (error) {
+    const timedOut = error?.name === "TimeoutError" || error?.name === "AbortError";
+    return { used: false, text: "", reason: timedOut ? "Local model timed out." : "Local model was not reached." };
+  }
+  if (!response.ok) {
+    return { used: false, text: "", reason: `Local model returned HTTP ${response.status}.` };
+  }
+  const body = await response.json();
+  const text = stripThinking(body?.choices?.[0]?.message?.content ?? "");
+  if (!text) return { used: false, text: "", reason: "Local model returned an empty answer." };
+  return { used: true, text, reason: `${model} via ${root}` };
+}

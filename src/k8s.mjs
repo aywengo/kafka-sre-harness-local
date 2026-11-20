@@ -1,0 +1,125 @@
+import { execFile } from "node:child_process";
+import { promisify } from "node:util";
+
+const execFileAsync = promisify(execFile);
+
+const SECRET_KEY = /certificate|privatekey|password|token|secret|keystore|truststore/i;
+
+const PEM = /-----BEGIN [A-Z0-9 ]{1,40}-----/;
+
+export function redact(value, depth = 0) {
+  if (depth > 32 || value == null) return value;
+  if (typeof value === "string") return PEM.test(value) ? "[redacted]" : value;
+  if (Array.isArray(value)) return value.map((item) => redact(item, depth + 1));
+  if (typeof value !== "object") return value;
+  const out = {};
+  for (const [key, child] of Object.entries(value)) {
+    if (SECRET_KEY.test(key)) continue;
+    out[key] = redact(child, depth + 1);
+  }
+  return out;
+}
+
+export function summarizeKafka(list) {
+  const items = list?.items ?? [];
+  if (items.length === 0) return ["No Kafka resources in this namespace."];
+  return items.map((item) => {
+    const name = item.metadata?.name ?? "(unnamed)";
+    const version = item.status?.kafkaVersion ?? item.spec?.kafka?.version ?? "unknown";
+    const conditions = item.status?.conditions ?? [];
+    const ready = conditions.find((c) => c.type === "Ready");
+    const readyText = ready ? `Ready=${ready.status}${ready.reason ? ` (${ready.reason})` : ""}` : "Ready condition missing";
+    const message = ready?.message ? `: ${String(ready.message).slice(0, 240)}` : "";
+    return `Kafka ${name} version ${version}, ${readyText}${message}`;
+  });
+}
+
+export function summarizePods(list) {
+  const items = list?.items ?? [];
+  if (items.length === 0) return ["No pods matched the Strimzi label."];
+  return items.map((pod) => {
+    const name = pod.metadata?.name ?? "(unnamed)";
+    const phase = pod.status?.phase ?? "Unknown";
+    const containers = pod.status?.containerStatuses ?? [];
+    const bad = containers.filter((c) => c.ready === false);
+    if (bad.length === 0) return `Pod ${name} phase ${phase}, containers ready.`;
+    const detail = bad.map((c) => {
+      const reason = c.state?.waiting?.reason || c.state?.terminated?.reason || "NotReady";
+      return `${c.name} ${reason} restarts ${c.restartCount ?? 0}`;
+    }).join("; ");
+    return `Pod ${name} phase ${phase}, not ready: ${detail}`;
+  });
+}
+
+export function summarizeEvents(list) {
+  const warnings = (list?.items ?? []).filter((event) => event.type === "Warning");
+  if (warnings.length === 0) return ["No Warning events in the collected list."];
+  return warnings.slice(-8).map((event) => {
+    const who = event.involvedObject?.name ?? "cluster";
+    const message = String(event.message ?? "").slice(0, 240);
+    return `Warning ${event.reason ?? "Event"} on ${who}: ${message}`;
+  });
+}
+
+function kubeArgs(cluster, rest) {
+  const args = ["--context", cluster.kubeContext];
+  if (cluster.namespace) args.push("-n", cluster.namespace);
+  return [...args, ...rest];
+}
+
+async function kubectlJson(cluster, args, execImpl) {
+  const { stdout } = await execImpl("kubectl", kubeArgs(cluster, args), {
+    timeout: 15_000,
+    maxBuffer: 2 * 1024 * 1024,
+    encoding: "utf8",
+  });
+  return JSON.parse(stdout);
+}
+
+export async function collectCluster(cluster, execImpl = execFileAsync) {
+  // Fixed kubectl gets. Incident text is never copied onto this argv.
+  const calls = [
+    ["get", "kafka", "-o", "json"],
+    ["get", "pods", "-l", "strimzi.io/kind", "-o", "json"],
+    ["get", "events", "--sort-by=.lastTimestamp", "-o", "json"],
+  ];
+  const facts = [];
+  const errors = [];
+  let sawData = false;
+  const labels = ["kafka", "pods", "events"];
+  const summarizers = [summarizeKafka, summarizePods, summarizeEvents];
+
+  for (let i = 0; i < calls.length; i += 1) {
+    try {
+      const json = await kubectlJson(cluster, calls[i], execImpl);
+      sawData = true;
+      facts.push(...summarizers[i](redact(json)));
+    } catch (error) {
+      const code = error?.code;
+      const missing = code === "ENOENT" || /not found/i.test(error?.message ?? "");
+      errors.push(missing && code === "ENOENT"
+        ? "kubectl is not on PATH."
+        : `kubectl ${calls[i].join(" ")} failed: ${error?.message ?? error}`);
+      if (code === "ENOENT") break;
+    }
+  }
+
+  return {
+    source: sawData ? "live" : "unread",
+    lines: facts,
+    errors,
+  };
+}
+
+export function collectObserved(observed) {
+  const clean = redact(observed ?? {});
+  return {
+    source: "fixture",
+    lines: [
+      ...summarizeKafka(clean.kafka),
+      ...summarizePods(clean.pods),
+      ...summarizeEvents(clean.events),
+    ],
+    errors: [],
+  };
+}

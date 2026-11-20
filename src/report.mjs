@@ -1,0 +1,62 @@
+import { formatWarsaw } from "./time.mjs";
+
+export function classifyPlaybook(text) {
+  const value = text.toLowerCase();
+  if (/lag|consumer group|behind/.test(value)) return "consumer-lag";
+  if (/schema|subject|compatibility|avro|protobuf/.test(value)) return "schema-registry";
+  if (/crash|not ready|oom|backoff|restart|unhealthy/.test(value)) return "pod-not-ready";
+  return "strimzi-health";
+}
+
+const UNCHECKED = {
+  "consumer-lag": "Consumer lag was not read. This harness does not run kafka-consumer-groups. Wire kafka-brokers-mcp in a read-only profile, or describe the group from a trusted client, before quoting a lag number.",
+  "schema-registry": "Schema compatibility was not decided here. Use the viewer edition of kafka-schema-reg-mcp, or GET the subject, before registering anything.",
+  "pod-not-ready": "Container logs were not tailed. A read-only follow-up is kubectl logs for the pod named above, without kubectl exec.",
+  "strimzi-health": "Broker under-replication was not counted from Kafka itself. The Ready condition is the Kubernetes view, not a partition report.",
+};
+
+export function renderReport(report) {
+  const when = formatWarsaw(new Date(report.at));
+  const lines = [
+    `# Triage ${report.cluster}`,
+    "",
+    `When: ${when}`,
+    `Source: ${report.source}`,
+    `Playbook: ${report.playbook}`,
+    `Cluster read: ${report.clusterRead}`,
+    "",
+    "## What was reported",
+    "",
+    report.text.trim() || "(empty)",
+    "",
+    "## What was observed",
+    "",
+    ...(report.observed.length ? report.observed.map((line) => `- ${line}`) : ["- Nothing was collected."]),
+    "",
+    "## Findings",
+    "",
+    ...(report.findings.length ? report.findings.map((line) => `- ${line}`) : ["- No failing condition was present in the collected facts."]),
+    "",
+    "## Not checked",
+    "",
+    `- ${UNCHECKED[report.playbook] ?? UNCHECKED["strimzi-health"]}`,
+    ...report.gaps.map((line) => `- ${line}`),
+    "",
+    "## Model",
+    "",
+    report.model.used
+      ? `A local model restated the facts below. The sections above stay authoritative.\n\n${report.model.text}`
+      : `Not used. ${report.model.reason}`,
+    "",
+  ];
+  return lines.join("\n");
+}
+
+export function findingsFrom(lines) {
+  const findings = [];
+  for (const line of lines) {
+    if (/Ready=False/.test(line) || /not ready/i.test(line)) findings.push(line);
+    else if (/^Warning /.test(line)) findings.push(line);
+  }
+  return findings;
+}

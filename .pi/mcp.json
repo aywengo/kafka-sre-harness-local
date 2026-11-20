@@ -1,0 +1,33 @@
+{
+  "mcpServers": {
+    "schema-registry": {
+      "enabled": false,
+      "command": "docker",
+      "args": [
+        "run", "--rm", "-i", "--network", "host",
+        "-e", "SCHEMA_REGISTRY_URL",
+        "-e", "SCHEMA_REGISTRY_USER",
+        "-e", "SCHEMA_REGISTRY_PASSWORD",
+        "-e", "VIEWONLY",
+        "-e", "MCP_EDITION",
+        "aywengo/kafka-schema-reg-mcp:stable"
+      ],
+      "env": {
+        "SCHEMA_REGISTRY_URL": "http://127.0.0.1:8081",
+        "SCHEMA_REGISTRY_USER": "",
+        "SCHEMA_REGISTRY_PASSWORD": "",
+        "VIEWONLY": "true",
+        "MCP_EDITION": "viewer"
+      },
+      "description": "Read-only Kafka Schema Registry (viewer edition). Enable after the registry URL is reachable.",
+      "exposure": "deferred"
+    },
+    "brokers": {
+      "enabled": false,
+      "command": "docker",
+      "args": ["run", "--rm", "-i", "--network", "host", "aywengo/kafka-brokers-mcp:v1.1.0"],
+      "description": "Kafka broker MCP. Disabled until bootstrap and auth are added to env. The image runs kafka_brokers_unified_mcp.py.",
+      "exposure": "deferred"
+    }
+  }
+}

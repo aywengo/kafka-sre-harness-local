@@ -1,0 +1,10 @@
+{
+  "clusters": [
+    {
+      "name": "demo",
+      "kubeContext": "kind-strimzi",
+      "namespace": "kafka",
+      "schemaRegistryUrl": "http://127.0.0.1:8081"
+    }
+  ]
+}

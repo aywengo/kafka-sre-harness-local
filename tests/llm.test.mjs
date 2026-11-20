@@ -1,0 +1,58 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import { isLocalModelUrl, stripThinking, summarize } from "../src/llm.mjs";
+
+test("only loopback model URLs are local", () => {
+  assert.equal(isLocalModelUrl("http://127.0.0.1:11434/v1"), true);
+  assert.equal(isLocalModelUrl("http://localhost:8765/v1"), true);
+  assert.equal(isLocalModelUrl("https://api.deepseek.com/v1"), false);
+  assert.equal(isLocalModelUrl("http://10.0.0.5:11434/v1"), false);
+});
+
+test("a remote model is refused before any request", async () => {
+  const previous = process.env.LOCAL_LLM_ALLOW_REMOTE;
+  delete process.env.LOCAL_LLM_ALLOW_REMOTE;
+  let called = false;
+  const result = await summarize("facts", {
+    baseUrl: "https://api.openai.com/v1",
+    fetchImpl: async () => {
+      called = true;
+      return { ok: true };
+    },
+  });
+  if (previous === undefined) delete process.env.LOCAL_LLM_ALLOW_REMOTE;
+  else process.env.LOCAL_LLM_ALLOW_REMOTE = previous;
+  assert.equal(called, false);
+  assert.equal(result.used, false);
+  assert.match(result.reason, /not on this machine/);
+});
+
+test("thinking blocks are removed from a local answer", async () => {
+  let init;
+  const result = await summarize("Kafka demo Ready=False", {
+    baseUrl: "http://127.0.0.1:11434/v1",
+    model: "qwen3.8:27b",
+    fetchImpl: async (_url, options) => {
+      init = options;
+      return {
+        ok: true,
+        json: async () => ({ choices: [{ message: { content: "<think>secret plan</think>\nReady is false." } }] }),
+      };
+    },
+  });
+  assert.equal(result.used, true);
+  assert.equal(result.text, "Ready is false.");
+  assert.equal(init.redirect, "error");
+  assert.equal(stripThinking("<think>x</think>y"), "y");
+});
+
+test("a local model that cannot be reached does not throw", async () => {
+  const result = await summarize("facts", {
+    baseUrl: "http://127.0.0.1:11434/v1",
+    fetchImpl: async () => {
+      throw new Error("connect ECONNREFUSED");
+    },
+  });
+  assert.equal(result.used, false);
+  assert.match(result.reason, /not reached/);
+});

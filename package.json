@@ -1,0 +1,18 @@
+{
+  "name": "kafka-sre-harness-local",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Local, read-only on-call harness for Strimzi Kafka. Schedules, triage, and chat delivery stay on the machine unless a channel is explicitly enabled.",
+  "type": "module",
+  "bin": {
+    "kafka-sre": "src/cli.mjs"
+  },
+  "scripts": {
+    "test": "node --test tests/",
+    "triage:example": "node src/cli.mjs triage --file incidents/example-lag.json --config config/clusters.example.json --outbox outbox"
+  },
+  "engines": {
+    "node": ">=20"
+  },
+  "license": "Apache-2.0"
+}
