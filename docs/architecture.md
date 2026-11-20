@@ -69,6 +69,7 @@ flowchart TB
 | Environments: kube context, Kafka name, registry URL, trust | `config/clusters.json`, gitignored | You copy the file somewhere else |
 | Schedule and channel list | `config/schedules.json`, gitignored | You copy the file somewhere else |
 | Report, including incident text and up to 15 subject names | `outbox/*.md` | `deliver` includes `slack` or `teams` and the webhook is allowed, or you send the `.eml` yourself |
+| Slack DMs, @mentions, and thread replies | `outbox/slack-*.md` drafts, `Status: not sent` | You paste a draft back into Slack yourself |
 | Last success time | `.state/schedules.json` | You copy the file somewhere else |
 | Model prompt | POST to a loopback `/chat/completions` | `LOCAL_LLM_ALLOW_REMOTE=1` and the URL is not loopback |
 
@@ -125,6 +126,7 @@ Brokers stay disabled until their environment is known. `kafka-sre-agents` is no
 | `src/schedule.mjs` | Which ids are due; stamp on success |
 | `src/time.mjs` | `every`, `dailyAt`, Warsaw formatting |
 | `src/channels.mjs` | Outbox, Slack, Teams, `.eml` |
+| `src/slack.mjs` | Poll DMs and @mentions, draft a reply, do not post it |
 | `src/clusters.mjs` | JSON load and environment lookup |
 | `src/environments.mjs` | Trust levels and which environment a command hits |
 | `src/policy.mjs` | Shared allow / confirm / block rules |

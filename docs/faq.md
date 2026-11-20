@@ -30,6 +30,10 @@ The state file records successes only. A thrown error, an unknown cluster name, 
 
 It writes `.state/schedules.json` by renaming a temp file into place. It stores the UTC time of `now` for each due schedule that returned a report and whose cluster read was not `unread`. It does not store webhook URLs. Exit status is 1 when any due schedule failed. Schedules that succeeded in that same run are still stamped. When nothing is due, the state file is left as it was.
 
+## Can it read Slack and answer?
+
+`slack` polls with `SLACK_TOKEN`. It drafts a local reply for a direct message or an @mention, including a thread reply. It does not call `chat.postMessage`. The first poll only stores cursors in `.state/slack.json`. A message that does not name exactly one environment does not start kubectl. A bot token cannot read DMs you have with other people. Outbound reports still use `SLACK_WEBHOOK_URL` and only when a run lists `slack`.
+
 ## Why was Slack or Teams skipped?
 
 The schedule's `deliver` array must include `slack` or `teams`, and `SLACK_WEBHOOK_URL` or `TEAMS_WEBHOOK_URL` must be set in that process. The URL must be `https`, or loopback (`127.0.0.1`, `localhost`, `::1`, or `*.localhost`). `http://example.com/...` is skipped. A redirect is a failed request, not a second post. The URL is not printed. The markdown file is still written to the outbox.

@@ -8,9 +8,9 @@ import { fileURLToPath } from "node:url";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 
-function run(args) {
+function run(args, env = process.env) {
   return new Promise((resolve) => {
-    const child = spawn(process.execPath, ["src/cli.mjs", ...args], { cwd: root });
+    const child = spawn(process.execPath, ["src/cli.mjs", ...args], { cwd: root, env });
     let stdout = "";
     let stderr = "";
     child.stdout.on("data", (chunk) => { stdout += chunk; });
@@ -32,6 +32,14 @@ test("example triage exits clean and names the pod", async () => {
   assert.match(result.stdout, /demo-broker-0/);
   assert.match(result.stdout, /Europe|CET|GMT\+1|Warsaw/i);
   assert.match(result.stderr, /local: written/);
+});
+
+test("slack stays off without a token", async () => {
+  const env = { ...process.env };
+  delete env.SLACK_TOKEN;
+  const result = await run(["slack", "--config", "config/clusters.example.json"], env);
+  assert.equal(result.code, 1);
+  assert.match(result.stderr, /SLACK_TOKEN is unset/);
 });
 
 test("the gate applies the environment trust from config", async () => {

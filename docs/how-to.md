@@ -201,6 +201,27 @@ A webhook must be `https`, or `http`/`https` on `127.0.0.1`, `localhost`, `::1`,
 
 `--deliver` on a one-off command overrides the incident, comma-separated: `--deliver local,slack`.
 
+## Listen to Slack and draft a reply
+
+`SLACK_TOKEN` is separate from `SLACK_WEBHOOK_URL`. The webhook only sends a finished report. The token lets `slack` read conversations and write a draft. Drafts are not posted.
+
+A bot token sees direct messages with the bot, and messages that @mention the bot in channels the bot has joined. A user token sees your own direct messages, and messages that @mention you. Slack does not give a bot the other person's private DMs. The app needs these scopes: `channels:read`, `groups:read`, `im:read`, `mpim:read`, `channels:history`, `groups:history`, `im:history`, `mpim:history`.
+
+```bash
+export SLACK_TOKEN
+node src/cli.mjs slack --no-llm
+```
+
+The first run writes `.state/slack.json` with a cursor per conversation and drafts nothing. The next run drafts direct messages, @mentions, and thread replies newer than that cursor. Each draft is `outbox/slack-<channel>-<ts>.md` and starts with `Status: not sent`. Channel chatter that does not mention you is ignored.
+
+The message has to name one environment from `config/clusters.json`, for example `prod`. That name is what selects the kube context for the three read-only gets. Zero names, or two names, produce a draft that says kubectl was not run. The message text is copied into the draft. It is not a shell command.
+
+```cron
+* * * * * cd /path/to/kafka-sre-harness-local && /usr/bin/node src/cli.mjs slack --no-llm
+```
+
+`--watch --interval 60` polls until you stop it. The interval cannot be shorter than 15 seconds. Do not commit the token. `.state/` and `outbox/` stay gitignored.
+
 ## Ask the gate about a command
 
 `gate` classifies one command and does not run it. Exit 0 means `read` or `allow`. Exit 1 means `confirm`, `deny`, or `block`. Pass `--config` when you want the environment trust applied. Without it, `gate` prints the raw class, so a delete is `confirm`.

@@ -6,6 +6,7 @@ import { loadJson } from "./clusters.mjs";
 import { enforceShell, listEnvironments } from "./environments.mjs";
 import { classifyShell } from "./policy.mjs";
 import { runDue } from "./schedule.mjs";
+import { pollSlack } from "./slack.mjs";
 import { triage } from "./triage.mjs";
 
 function parseArgs(argv) {
@@ -46,6 +47,15 @@ async function readState(file) {
   }
 }
 
+async function writeSlackDraft(outbox, draft) {
+  await mkdir(outbox, { recursive: true });
+  const channel = String(draft.channel).replace(/[^A-Za-z0-9]/g, "");
+  const ts = String(draft.ts).replace(/[^0-9.]/g, "");
+  const file = path.join(outbox, `slack-${channel}-${ts}.md`);
+  await writeFile(file, draft.markdown, "utf8");
+  return file;
+}
+
 async function writeState(file, state) {
   await mkdir(path.dirname(file), { recursive: true });
   const tmp = `${file}.tmp`;
@@ -83,11 +93,14 @@ async function main() {
   health --cluster demo [--config config/clusters.json] [--deliver local]
   tick [--schedules config/schedules.json] [--state .state/schedules.json]
   clusters --config config/clusters.example.json
+  slack [--config config/clusters.json] [--state .state/slack.json] [--no-llm] [--watch]
   gate [--config config/clusters.json] -- kubectl get kafka -n kafka
 
 Each environment has trust read-only, ask, or allow-all. Times in reports are
 Europe/Warsaw with a numeric offset. Slack, Teams, and email stay off unless
 the schedule lists them and the matching environment variable is set.
+The slack command reads DMs and @mentions only when SLACK_TOKEN is set, and
+it writes drafts locally.
 Real routes stay in config/clusters.json and config/schedules.json.
 `);
     return;
@@ -109,6 +122,47 @@ Real routes stay in config/clusters.json and config/schedules.json.
       const kafka = environment.kafka || "-";
       process.stdout.write(`${environment.name}\t${environment.trust}\t${environment.kubeContext}\t${environment.namespace}\t${kafka}\n`);
     }
+    return;
+  }
+
+  if (cmd === "slack") {
+    const token = process.env.SLACK_TOKEN;
+    if (!token) throw new Error("SLACK_TOKEN is unset. Slack listen stays off.");
+    const interval = Number(flags.interval || 60);
+    if (!Number.isFinite(interval) || interval < 15) {
+      throw new Error("Slack poll interval must be at least 15 seconds.");
+    }
+    const config = await loadJson(flagPath(flags, "config", "config/clusters.json"));
+    const stateFile = flagPath(flags, "state", ".state/slack.json");
+    const outbox = flagPath(flags, "outbox", "outbox");
+    const once = async () => {
+      const result = await pollSlack({
+        token,
+        config,
+        state: await readState(stateFile),
+        noLlm: Boolean(flags["no-llm"]),
+        now: flags.now ? new Date(flags.now) : new Date(),
+        writeDraft: (draft) => writeSlackDraft(outbox, draft),
+      });
+      await writeState(stateFile, result.state);
+      for (const draft of result.drafts) process.stderr.write(`slack: drafted ${draft.file}\n`);
+      if (result.drafts.length === 0) {
+        const count = Object.keys(result.state.cursors ?? {}).length;
+        process.stderr.write(`slack: marked ${count} conversation(s), drafted 0\n`);
+      }
+      if (result.error) throw new Error(result.error);
+    };
+    if (flags.watch) {
+      for (;;) {
+        try {
+          await once();
+        } catch (error) {
+          process.stderr.write(`${error.message}\n`);
+        }
+        await new Promise((resolve) => setTimeout(resolve, interval * 1000));
+      }
+    }
+    await once();
     return;
   }
 
