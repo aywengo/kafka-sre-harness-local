@@ -133,4 +133,4 @@ Brokers stay disabled until their environment is known. `kafka-sre-agents` is no
 
 ## Deliberately absent
 
-No hosted LLM client, no dashboard, and no database. Schedule state is one JSON file. Delivery state is the outbox. Pi owns the conversation; the CLI owns the clock.
+No hosted LLM client, no dashboard, and no database. Schedule state is one JSON file. Delivery state is the outbox. Pi owns its own session. OpenCode and Claude Code use `.claude/skills/kafka-sre/SKILL.md` to run the CLI. The CLI owns the clock.

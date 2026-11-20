@@ -30,6 +30,10 @@ The state file records successes only. A thrown error, an unknown cluster name, 
 
 It writes `.state/schedules.json` by renaming a temp file into place. It stores the UTC time of `now` for each due schedule that returned a report and whose cluster read was not `unread`. It does not store webhook URLs. Exit status is 1 when any due schedule failed. Schedules that succeeded in that same run are still stamped. When nothing is due, the state file is left as it was.
 
+## Is there a GUI?
+
+No. OpenCode and Claude Code are the session. Start one in this repo and use `/kafka-sre` in Claude Code or `@kafka-sre` in OpenCode. The skill runs the CLI. Reports stay markdown files in `outbox/`.
+
 ## Can it read Slack and answer?
 
 `slack` polls with `SLACK_TOKEN`. It drafts a local reply for a direct message or an @mention, including a thread reply. It does not call `chat.postMessage`. The first poll only stores cursors in `.state/slack.json`. A message that does not name exactly one environment does not start kubectl. A bot token cannot read DMs you have with other people. Outbound reports still use `SLACK_WEBHOOK_URL` and only when a run lists `slack`.

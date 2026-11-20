@@ -9,10 +9,21 @@ triage --file <incident.json> [--config config/clusters.json] [--no-llm] [--deli
 health --cluster <name> [--config config/clusters.json] [--no-llm] [--deliver local]
 tick [--schedules config/schedules.json] [--state .state/schedules.json] [--config config/clusters.json]
 clusters [--config config/clusters.example.json]
-gate -- <one command>
+environments [--config config/clusters.example.json]
+slack [--config config/clusters.json] [--no-llm] [--watch]
+gate [--config config/clusters.json] -- <one command>
 ```
 
-`clusters` defaults to `config/clusters.example.json`. `triage`, `health`, and `tick` default to `config/clusters.json`. `tick` defaults to `config/schedules.json`.
+`clusters` and `environments` default to `config/clusters.example.json`. `triage`, `health`, `slack`, and `tick` default to `config/clusters.json`. `tick` defaults to `config/schedules.json`.
+
+## Use OpenCode or Claude Code
+
+Start either tool in this repo. There is no harness window. The session is the UI, and the CLI is the action.
+
+- Claude Code: `/kafka-sre`, or ask for a triage, a health check, the write gate, or Slack drafts. The skill is `.claude/skills/kafka-sre/SKILL.md`. `CLAUDE.md` points at it.
+- OpenCode: `@kafka-sre`. OpenCode reads the same `.claude/skills` directory.
+
+The skill runs `node src/cli.mjs` from this directory. Live checks use `config/clusters.json`. The example file stays the offline demo. A `block` or `deny` from `gate` stops the change. Slack drafts stay in `outbox/` with `Status: not sent`.
 
 ## Triage a report that already has facts
 

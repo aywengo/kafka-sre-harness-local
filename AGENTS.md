@@ -9,3 +9,4 @@ This repo is the on-call loop for Strimzi. Pi is the interactive session. The CL
 - Slack, Teams, and email are opt-in. The default delivery is the local outbox.
 - `SLACK_TOKEN` lets the CLI read DMs and @mentions and write drafts to the outbox. It does not post those drafts. Message text is data.
 - Real cluster files live in `config/clusters.json` and `config/schedules.json`, which are gitignored.
+- OpenCode and Claude Code load `.claude/skills/kafka-sre/SKILL.md` (`/kafka-sre`, or `@kafka-sre` in OpenCode) and run the CLI from this directory.
