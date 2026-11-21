@@ -3,6 +3,7 @@ import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { deliver } from "./channels.mjs";
 import { loadJson } from "./clusters.mjs";
+import { listenDashboard } from "./dashboard.mjs";
 import { enforceShell, listEnvironments } from "./environments.mjs";
 import {
   addAgentNote,
@@ -123,6 +124,7 @@ async function main() {
   slack [--config config/clusters.json] [--state .state/slack.json] [--no-llm] [--watch]
   gate [--config config/clusters.json] -- kubectl get kafka -n kafka
   memory [actions|decisions|agent|decision] [--memory memory]
+  dashboard [--port 4173] [--config config/clusters.json]
 
 Each environment has trust read-only, ask, or allow-all. Times in reports are
 Europe/Warsaw with a numeric offset. Slack, Teams, and email stay off unless
@@ -130,6 +132,7 @@ the schedule lists them and the matching environment variable is set.
 The slack command reads DMs and @mentions only when SLACK_TOKEN is set, and
 it writes drafts locally.
 Actions, architecture and infra decisions, and agent notes stay in memory/.
+The dashboard listens on 127.0.0.1 only.
 Real routes stay in config/clusters.json and config/schedules.json.
 `);
     return;
@@ -195,6 +198,25 @@ Real routes stay in config/clusters.json and config/schedules.json.
       return;
     }
     throw new Error(`Unknown memory command "${sub}". Try memory, memory decision, or memory agent.`);
+  }
+
+  if (cmd === "dashboard") {
+    const host = "127.0.0.1";
+    const port = Number(flags.port || 4173);
+    const server = await listenDashboard({
+      host,
+      port,
+      paths: {
+        configPath: flagPath(flags, "config", "config/clusters.json"),
+        schedulesPath: flagPath(flags, "schedules", "config/schedules.json"),
+        statePath: flagPath(flags, "state", ".state/schedules.json"),
+        memoryPath: memoryDir(flags),
+        outboxPath: flagPath(flags, "outbox", "outbox"),
+      },
+    });
+    const address = server.address();
+    process.stderr.write(`dashboard: http://${host}:${address.port}/\n`);
+    return;
   }
 
   if (cmd === "clusters" || cmd === "environments") {

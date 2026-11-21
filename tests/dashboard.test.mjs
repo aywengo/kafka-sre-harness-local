@@ -1,0 +1,220 @@
+import assert from "node:assert/strict";
+import { mkdtemp, mkdir, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import test from "node:test";
+import {
+  collectStatus,
+  createDashboardServer,
+  markSlackReviewed,
+  probeModels,
+  fetchOpenJiras,
+} from "../src/dashboard.mjs";
+
+const NOW = new Date("2026-11-20T18:00:00.000Z");
+
+async function fixture() {
+  const root = await mkdtemp(path.join(tmpdir(), "kafka-sre-dash-"));
+  const configPath = path.join(root, "clusters.json");
+  const schedulesPath = path.join(root, "schedules.json");
+  const statePath = path.join(root, "state.json");
+  const memoryPath = path.join(root, "memory");
+  const outboxPath = path.join(root, "outbox");
+  await mkdir(path.join(memoryPath, "actions", "2026-11"), { recursive: true });
+  await mkdir(outboxPath, { recursive: true });
+  await writeFile(configPath, JSON.stringify({
+    environments: [
+      { name: "demo", trust: "ask", kubeContext: "kind-strimzi", namespace: "kafka" },
+      { name: "prod", trust: "read-only", kubeContext: "prod-strimzi", namespace: "kafka" },
+    ],
+  }), "utf8");
+  await writeFile(schedulesPath, JSON.stringify({
+    schedules: [
+      { id: "demo-health", every: "15m", cluster: "demo", playbook: "strimzi-health", deliver: ["local"] },
+    ],
+  }), "utf8");
+  await writeFile(statePath, JSON.stringify({
+    "demo-health": "2026-11-20T17:45:00.000Z",
+  }), "utf8");
+  await writeFile(path.join(memoryPath, "actions", "2026-11", "log.jsonl"), `${JSON.stringify({
+    at: "2026-11-20T17:45:00.000Z",
+    kind: "health",
+    source: "cli",
+    environment: "demo",
+    ok: true,
+    summary: "strimzi-health live findings 0",
+    ref: "outbox/demo.md",
+  })}\n`, "utf8");
+  await writeFile(path.join(outboxPath, "slack-C1-200.000100.md"), [
+    "# Slack draft",
+    "",
+    "Status: not sent",
+    "When: 2026-11-20T18:00:00.000+01:00 Europe/Warsaw",
+    "Conversation: C1 alerts",
+    "Kind: mention",
+    "From: U2",
+    "",
+    "## Message",
+    "",
+    "demo broker restarted",
+    "",
+  ].join("\n"), "utf8");
+  await writeFile(path.join(outboxPath, "slack-C1-200.000050.md"), [
+    "# Slack draft",
+    "",
+    "Status: reviewed",
+    "When: earlier",
+    "Conversation: C1 alerts",
+    "Kind: mention",
+    "",
+    "## Message",
+    "",
+    "old",
+    "",
+  ].join("\n"), "utf8");
+  return { configPath, schedulesPath, statePath, memoryPath, outboxPath };
+}
+
+test("status snapshot covers harness loops drafts and skips unset jira", async () => {
+  const paths = await fixture();
+  const status = await collectStatus({
+    ...paths,
+    now: NOW,
+    env: {},
+    fetchImpl: async () => {
+      throw new Error("network should stay quiet");
+    },
+  });
+  assert.equal(status.harness.clusters, "ok");
+  assert.equal(status.harness.schedules, "ok");
+  assert.equal(status.harness.memory, "ok");
+  assert.equal(status.harness.outbox, "ok");
+  assert.equal(status.harness.slackToken, false);
+  assert.equal(status.models.configured, false);
+  assert.equal(status.jira.configured, false);
+  assert.equal(status.loops.length, 2);
+  const demo = status.loops.find((row) => row.scheduleId === "demo-health");
+  assert.equal(demo.environment, "demo");
+  assert.equal(demo.trust, "ask");
+  assert.match(demo.last.summary, /strimzi-health live/);
+  assert.equal(status.drafts.length, 1);
+  assert.equal(status.drafts[0].file, "slack-C1-200.000100.md");
+  assert.match(status.drafts[0].message, /demo broker restarted/);
+});
+
+test("model probe lists ids and ollama load when available", async () => {
+  const calls = [];
+  const result = await probeModels(
+    { LOCAL_LLM_BASE_URL: "http://127.0.0.1:11434/v1", LOCAL_LLM_MODEL: "qwen" },
+    async (url) => {
+      calls.push(String(url));
+      if (String(url).endsWith("/models")) {
+        return {
+          ok: true,
+          async json() { return { data: [{ id: "qwen" }, { id: "other" }] }; },
+        };
+      }
+      return {
+        ok: true,
+        async json() { return { models: [{ name: "qwen", size: 123 }] }; },
+      };
+    },
+  );
+  assert.equal(result.present, true);
+  assert.deepEqual(result.models, ["qwen", "other"]);
+  assert.equal(result.loadReported, true);
+  assert.equal(result.load[0].name, "qwen");
+  assert.equal(calls.some((url) => url.includes("/api/ps")), true);
+});
+
+test("jira stays skipped until credentials exist and then uses search/jql", async () => {
+  const skipped = await fetchOpenJiras({}, async () => {
+    throw new Error("should not call");
+  });
+  assert.equal(skipped.configured, false);
+  const calls = [];
+  const result = await fetchOpenJiras(
+    {
+      JIRA_BASE_URL: "https://example.atlassian.net",
+      JIRA_EMAIL: "ops@example.com",
+      JIRA_API_TOKEN: "secret-token",
+    },
+    async (url, init) => {
+      calls.push({ href: String(url), method: init.method, auth: init.headers.authorization, body: init.body });
+      return {
+        ok: true,
+        async json() {
+          return {
+            issues: [{
+              key: "KAFKA-1",
+              fields: {
+                summary: "lag",
+                status: { name: "Open" },
+                updated: "2026-11-20T17:00:00.000Z",
+              },
+            }],
+          };
+        },
+      };
+    },
+  );
+  assert.equal(result.issues[0].key, "KAFKA-1");
+  assert.match(result.issues[0].url, /\/browse\/KAFKA-1$/);
+  assert.equal(calls[0].method, "POST");
+  assert.match(calls[0].href, /\/rest\/api\/3\/search\/jql$/);
+  assert.match(calls[0].auth, /^Basic /);
+  assert.equal(calls[0].body.includes("secret-token"), false);
+  assert.equal(calls[0].href.includes("secret-token"), false);
+});
+
+test("mark reviewed rewrites only an outbox slack draft", async () => {
+  const paths = await fixture();
+  const file = await markSlackReviewed(paths.outboxPath, "slack-C1-200.000100.md");
+  assert.match(file, /slack-C1-200\.000100\.md$/);
+  const status = await collectStatus({
+    ...paths,
+    now: NOW,
+    env: {},
+    fetchImpl: async () => ({ ok: false, status: 500, async json() { return {}; } }),
+  });
+  assert.equal(status.drafts.length, 0);
+  await assert.rejects(
+    () => markSlackReviewed(paths.outboxPath, "../clusters.json"),
+    /invalid|outside/,
+  );
+});
+
+test("dashboard server binds loopback and serves status", async () => {
+  const paths = await fixture();
+  const server = createDashboardServer({
+    host: "127.0.0.1",
+    paths,
+    env: {},
+    fetchImpl: async () => ({ ok: false, status: 500, async json() { return {}; } }),
+    now: () => NOW,
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const { port } = server.address();
+  try {
+    const page = await fetch(`http://127.0.0.1:${port}/`);
+    const html = await page.text();
+    assert.equal(page.status, 200);
+    assert.match(html, /kafka-sre dashboard/);
+    assert.match(html, /demo broker restarted/);
+    const api = await fetch(`http://127.0.0.1:${port}/api/status`);
+    const json = await api.json();
+    assert.equal(json.loops[0].environment, "demo");
+    const reviewed = await fetch(`http://127.0.0.1:${port}/api/review`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ file: "slack-C1-200.000100.md" }),
+    });
+    assert.equal(reviewed.status, 200);
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+  }
+  assert.throws(
+    () => createDashboardServer({ host: "0.0.0.0", paths }),
+    /loopback/,
+  );
+});

@@ -164,7 +164,7 @@ The get prints `read` and exits 0. The prod delete prints `deny` and exits 1. Wi
 
 Quote flags and fields that a tool returned, or that are written in the skills and in `.pi/APPEND_SYSTEM.md`. If a check was not run, say it was not run. A Kafka datetime needs an explicit offset, for example `2026-11-20T09:00:00.000+01:00`. A replication throttle of 0 is the tightest throttle. Clear a throttle with the broker's remove-throttle action. Setting the rate to 0 does not clear it.
 
-There is no hosted model, no web dashboard, and no database in this repo.
+There is no hosted model and no database in this repo. The optional local UI is `node src/cli.mjs dashboard` on `127.0.0.1`.
 
 ## Tests
 
@@ -183,6 +183,7 @@ environments [--config config/clusters.json]
 slack [--config config/clusters.json] [--no-llm] [--watch]
 gate [--config config/clusters.json] -- kubectl …
 memory [--limit 20]
+dashboard [--port 4173]
 ```
 
-`clusters` and `environments` default to the example file, so a fresh checkout prints `lab`, `demo`, and `prod` with their trust. `triage` and `health` default to `config/clusters.json`.
+`clusters` and `environments` default to the example file, so a fresh checkout prints `lab`, `demo`, and `prod` with their trust. `triage` and `health` default to `config/clusters.json`. `dashboard` listens on `http://127.0.0.1:4173/`.

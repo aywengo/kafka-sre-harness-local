@@ -132,7 +132,8 @@ Brokers stay disabled until their environment is known. `kafka-sre-agents` is no
 | `src/environments.mjs` | Trust levels and which environment a command hits |
 | `src/policy.mjs` | Shared allow / confirm / block rules |
 | `src/memory.mjs` | Month action logs, decision journal, agent notes |
+| `src/dashboard.mjs` | Loopback status page: harness, models, loops, Jira, Slack drafts |
 
 ## Deliberately absent
 
-No hosted LLM client, no dashboard, and no database. Schedule state is one JSON file. Delivery state is the outbox. Pi owns its own session. OpenCode and Claude Code use `.claude/skills/kafka-sre/SKILL.md` to run the CLI. The CLI owns the clock.
+No hosted LLM client and no database. The only UI is `node src/cli.mjs dashboard` on `127.0.0.1`. Schedule state is one JSON file. Delivery state is the outbox. Pi owns its own session. OpenCode and Claude Code use `.claude/skills/kafka-sre/SKILL.md` to run the CLI. The CLI owns the clock.

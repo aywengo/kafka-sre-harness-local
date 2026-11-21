@@ -1,6 +1,6 @@
 ---
 name: kafka-sre
-description: Drive the local Strimzi on-call CLI. Use when triaging an incident file, running a health check, listing environments and trust, classifying a kubectl or Kafka command, polling Slack drafts, running a schedule tick, or reading and recording harness memory.
+description: Drive the local Strimzi on-call CLI. Use when triaging an incident file, running a health check, listing environments and trust, classifying a kubectl or Kafka command, polling Slack drafts, running a schedule tick, reading harness memory, or opening the local dashboard.
 ---
 
 # Kafka SRE CLI
@@ -37,8 +37,8 @@ Cluster names, decisions, and working notes stay in this directory. Leave them o
 ## Steps
 
 1. Read memory. Done when the latest actions, decisions, and agent notes are in context, or the command shows `(none)`.
-2. Pick one command from the table below. Done when the command is `environments`, `triage`, `health`, `gate`, `slack`, `tick`, `memory`, or `help`.
-3. Run it with the config file the operator named. When they name none, use `config/clusters.json` for `triage`, `health`, `gate`, `slack`, and `tick`. Done when stdout, stderr, and the exit code are in the conversation.
+2. Pick one command from the table below. Done when the command is `environments`, `triage`, `health`, `gate`, `slack`, `tick`, `memory`, `dashboard`, or `help`.
+3. Run it with the config file the operator named. When they name none, use `config/clusters.json` for `triage`, `health`, `gate`, `slack`, `tick`, and `dashboard`. Done when stdout, stderr, and the exit code are in the conversation.
 4. Answer from the report. "What was observed" and "Findings" are the facts. "Not checked" and a skipped Model section stay labeled as not run. Done when every number and field in the reply appears in that output.
 
 A missing `config/clusters.json` stops the live commands. Say the file is missing. `config/clusters.example.json` is synthetic and is the right config only for the example incident.
@@ -54,8 +54,17 @@ A missing `config/clusters.json` stops the live commands. Say the file is missin
 | Slack DMs and @mentions | `node src/cli.mjs slack --config config/clusters.json --no-llm` |
 | Due schedules | `node src/cli.mjs tick --config config/clusters.json --no-llm` |
 | Recent memory | `node src/cli.mjs memory --limit 10` |
+| Local dashboard | `node src/cli.mjs dashboard` |
 
 `--no-llm` stays on unless the operator asked for the local model. The Model section restates the facts above it.
+
+## Dashboard
+
+`dashboard` listens on `http://127.0.0.1:4173/` only. Open that page for harness health, local models, environment loop results, open Jiras, and Slack drafts waiting for review. Leave drafts unsent until the operator marks them reviewed on the page.
+
+## Jira credentials
+
+The open-Jiras panel needs `JIRA_BASE_URL`, `JIRA_EMAIL`, and `JIRA_API_TOKEN` in the shell that starts the dashboard. Create an API token at Atlassian account security settings, then export those three variables. Check only whether they are set. Do not print the token. Do not read Chrome's cache, cookies, profile, or Keychain. A browser session cookie is not the API token this panel uses. Optional `JIRA_JQL` overrides the default assignee filter.
 
 `health` and `triage` without `observed` run three reads: `kubectl get kafka`, pods labeled `strimzi.io/cluster=<kafka>` (or `strimzi.io/kind` when `kafka` is empty), and `kubectl get events`. The report's `Cluster read` is `fixture`, `live`, or `unread`.
 

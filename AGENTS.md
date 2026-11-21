@@ -11,3 +11,4 @@ This repo is the on-call loop for Strimzi. Pi is the interactive session. The CL
 - Real cluster files live in `config/clusters.json` and `config/schedules.json`, which are gitignored.
 - OpenCode and Claude Code load `.claude/skills/kafka-sre/SKILL.md` (`/kafka-sre`, or `@kafka-sre` in OpenCode) and run the CLI from this directory.
 - Memory stays in `memory/`: month action logs, an architecture and infra decision journal, and `agent.md`. That directory is gitignored.
+- `dashboard` listens on `127.0.0.1` only. Jira uses an Atlassian API token from the environment, never a browser cookie.

@@ -13,9 +13,24 @@ environments [--config config/clusters.example.json]
 slack [--config config/clusters.json] [--no-llm] [--watch]
 gate [--config config/clusters.json] -- <one command>
 memory [--limit 20]
+dashboard [--port 4173]
 ```
 
 `clusters` and `environments` default to `config/clusters.example.json`. `triage`, `health`, `slack`, and `tick` default to `config/clusters.json`. `tick` defaults to `config/schedules.json`.
+
+## Open the local dashboard
+
+```bash
+node src/cli.mjs dashboard
+```
+
+The page is `http://127.0.0.1:4173/`. It binds only to loopback. Panels:
+
+- Harness: Node version, whether clusters, schedules, state, memory, and outbox are readable, whether `SLACK_TOKEN` is set, and whether `kubectl` is on `PATH`.
+- Models: `GET ${LOCAL_LLM_BASE_URL}/models` when the URL is loopback. Ollama load comes from `/api/ps` on the same origin when that call works. The page does not send a chat completion.
+- Environment loops: trust, last schedule success, whether a schedule is due, and the newest `health` or `tick` action from `memory/`.
+- Open Jiras: off until `JIRA_BASE_URL`, `JIRA_EMAIL`, and `JIRA_API_TOKEN` are set. Then one `POST /rest/api/3/search/jql`. Optional `JIRA_JQL` overrides the default assignee filter. Create an API token in Atlassian account security settings. Do not read Chrome cookies or cache.
+- Slack drafts: every `outbox/slack-*.md` with `Status: not sent`. **Mark reviewed** rewrites that line to `Status: reviewed`. It does not post to Slack.
 
 ## Use OpenCode or Claude Code
 

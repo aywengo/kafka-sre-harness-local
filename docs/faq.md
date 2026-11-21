@@ -36,7 +36,7 @@ In `memory/`, which is gitignored. Each UTC month has `memory/actions/<YYYY-MM>/
 
 ## Is there a GUI?
 
-No. OpenCode and Claude Code are the session. Start one in this repo and use `/kafka-sre` in Claude Code or `@kafka-sre` in OpenCode. The skill runs the CLI. Reports stay markdown files in `outbox/`.
+`node src/cli.mjs dashboard` serves a page on `http://127.0.0.1:4173/`. It shows harness files, local model availability, the latest environment loop results, open Jiras when credentials are set, and Slack drafts with `Status: not sent`. OpenCode and Claude Code remain the interactive session (`/kafka-sre` or `@kafka-sre`). Reports stay markdown files in `outbox/`.
 
 ## Can it read Slack and answer?
 
