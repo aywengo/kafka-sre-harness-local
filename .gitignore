@@ -1,6 +1,7 @@
 node_modules/
 outbox/
 .state/
+/memory/
 *.eml
 
 # Real cluster routes and schedules. Examples are config/*.example.json.

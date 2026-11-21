@@ -12,6 +12,7 @@ clusters [--config config/clusters.example.json]
 environments [--config config/clusters.example.json]
 slack [--config config/clusters.json] [--no-llm] [--watch]
 gate [--config config/clusters.json] -- <one command>
+memory [--limit 20]
 ```
 
 `clusters` and `environments` default to `config/clusters.example.json`. `triage`, `health`, `slack`, and `tick` default to `config/clusters.json`. `tick` defaults to `config/schedules.json`.
@@ -24,6 +25,30 @@ Start either tool in this repo. There is no harness window. The session is the U
 - OpenCode: `@kafka-sre`. OpenCode reads the same `.claude/skills` directory.
 
 The skill runs `node src/cli.mjs` from this directory. Live checks use `config/clusters.json`. The example file stays the offline demo. A `block` or `deny` from `gate` stops the change. Slack drafts stay in `outbox/` with `Status: not sent`.
+
+## Keep a local memory
+
+`memory/` is gitignored. The CLI creates it. `examples/memory/` is the shape, with synthetic names.
+
+```text
+memory/index.json
+memory/actions/index.json
+memory/actions/2026-11/log.jsonl
+memory/decisions.jsonl
+memory/agent.md
+```
+
+`memory/index.json` points at the other three. Action logs are one file per UTC month. `memory/actions/index.json` lists those months, the line count, and the newest timestamp. A 15-minute tick stays inside that month file. Decisions are architecture or infra choices. `agent.md` is the agent's own working notes.
+
+```bash
+node src/cli.mjs memory --limit 10
+node src/cli.mjs memory decision --topic infra --title "Keep prod read-only" \
+  --decision "prod stays read-only." --because "A missing context must not inherit allow-all." \
+  --environment prod
+node src/cli.mjs memory agent --add "Paste Findings. Leave the Model section in the outbox."
+```
+
+triage, health, tick, gate, and slack append an action line. The line is the playbook, the cluster read, and a finding count. It does not copy the incident text. Tokens, PEM bodies, and webhook URLs are scrubbed. Cluster facts stay in this directory rather than a hosted agent memory.
 
 ## Triage a report that already has facts
 

@@ -1,0 +1,1 @@
+{"at":"2026-11-20T17:05:00.000Z","topic":"infra","title":"Keep the synthetic prod environment read-only","decision":"prod stays trust read-only. lab is the only allow-all context.","because":"A missing --context must not inherit allow-all.","environment":"prod"}

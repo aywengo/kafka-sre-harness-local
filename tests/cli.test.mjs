@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import { mkdtemp } from "node:fs/promises";
+import { mkdtemp, readFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import test from "node:test";
@@ -8,14 +8,22 @@ import { fileURLToPath } from "node:url";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 
-function run(args, env = process.env) {
+function withMemory(args, memory) {
+  if (args.includes("--memory")) return args;
+  const split = args.indexOf("--");
+  if (split === -1) return [...args, "--memory", memory];
+  return [...args.slice(0, split), "--memory", memory, ...args.slice(split)];
+}
+
+async function run(args, env = process.env) {
+  const memory = await mkdtemp(path.join(tmpdir(), "kafka-sre-mem-"));
   return new Promise((resolve) => {
-    const child = spawn(process.execPath, ["src/cli.mjs", ...args], { cwd: root, env });
+    const child = spawn(process.execPath, ["src/cli.mjs", ...withMemory(args, memory)], { cwd: root, env });
     let stdout = "";
     let stderr = "";
     child.stdout.on("data", (chunk) => { stdout += chunk; });
     child.stderr.on("data", (chunk) => { stderr += chunk; });
-    child.on("close", (code) => resolve({ code, stdout, stderr }));
+    child.on("close", (code) => resolve({ code, stdout, stderr, memory }));
   });
 }
 
@@ -32,6 +40,13 @@ test("example triage exits clean and names the pod", async () => {
   assert.match(result.stdout, /demo-broker-0/);
   assert.match(result.stdout, /Europe|CET|GMT\+1|Warsaw/i);
   assert.match(result.stderr, /local: written/);
+  const month = new Date().toISOString().slice(0, 7);
+  const journal = await readFile(path.join(result.memory, "actions", month, "log.jsonl"), "utf8");
+  assert.match(journal, /consumer-lag fixture/);
+  assert.equal(journal.includes("orders-group"), false);
+  assert.equal(journal.includes("SHOULD_NOT_APPEAR"), false);
+  const index = JSON.parse(await readFile(path.join(result.memory, "actions", "index.json"), "utf8"));
+  assert.equal(index.latest, month);
 });
 
 test("slack stays off without a token", async () => {

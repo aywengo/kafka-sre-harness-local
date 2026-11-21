@@ -1,6 +1,6 @@
 ---
 name: kafka-sre
-description: Drive the local Strimzi on-call CLI. Use when triaging an incident file, running a health check, listing environments and trust, classifying a kubectl or Kafka command, polling Slack drafts, or running a schedule tick.
+description: Drive the local Strimzi on-call CLI. Use when triaging an incident file, running a health check, listing environments and trust, classifying a kubectl or Kafka command, polling Slack drafts, running a schedule tick, or reading and recording harness memory.
 ---
 
 # Kafka SRE CLI
@@ -9,11 +9,37 @@ Run every command from the directory that contains `src/cli.mjs`. The CLI is `no
 
 Pi skills in `.pi/skills` belong to a Pi session. This skill is the driver for OpenCode and Claude Code.
 
+## Memory
+
+Read it before answering.
+
+```bash
+node src/cli.mjs memory --limit 10
+```
+
+`memory/` is gitignored. `memory/index.json` names the three stores. The shape is in `examples/memory/`.
+
+| Store | Path | What it holds |
+| --- | --- | --- |
+| Actions | `memory/actions/<YYYY-MM>/log.jsonl`, listed by `memory/actions/index.json` | What the CLI did. A month folder holds that month's log. triage, health, tick, gate, and slack append a line. |
+| Decisions | `memory/decisions.jsonl` | An architecture or infra choice, recorded after the operator confirms it. |
+| Agent | `memory/agent.md` | How this agent should work next time. Preferences and lessons. |
+
+The month id is UTC, the same month as the `at` field. `memory show` reads the newest month and walks backward only when the limit asks for more.
+
+```bash
+node src/cli.mjs memory decision --topic infra --title "..." --decision "..." --because "..." --environment prod
+node src/cli.mjs memory agent --add "Paste Findings. Leave the Model section in the outbox."
+```
+
+Cluster names, decisions, and working notes stay in this directory. Leave them out of any hosted or home-directory agent memory. The CLI scrubs tokens, PEM bodies, and webhook URLs before it writes.
+
 ## Steps
 
-1. Pick one command from the table below. Done when the command is `environments`, `triage`, `health`, `gate`, `slack`, `tick`, or `help`.
-2. Run it with the config file the operator named. When they name none, use `config/clusters.json` for `triage`, `health`, `gate`, `slack`, and `tick`. Done when stdout, stderr, and the exit code are in the conversation.
-3. Answer from the report. "What was observed" and "Findings" are the facts. "Not checked" and a skipped Model section stay labeled as not run. Done when every number and field in the reply appears in that output.
+1. Read memory. Done when the latest actions, decisions, and agent notes are in context, or the command shows `(none)`.
+2. Pick one command from the table below. Done when the command is `environments`, `triage`, `health`, `gate`, `slack`, `tick`, `memory`, or `help`.
+3. Run it with the config file the operator named. When they name none, use `config/clusters.json` for `triage`, `health`, `gate`, `slack`, and `tick`. Done when stdout, stderr, and the exit code are in the conversation.
+4. Answer from the report. "What was observed" and "Findings" are the facts. "Not checked" and a skipped Model section stay labeled as not run. Done when every number and field in the reply appears in that output.
 
 A missing `config/clusters.json` stops the live commands. Say the file is missing. `config/clusters.example.json` is synthetic and is the right config only for the example incident.
 
@@ -27,6 +53,7 @@ A missing `config/clusters.json` stops the live commands. Say the file is missin
 | Classify a command | `node src/cli.mjs gate --config config/clusters.json -- <argv>` |
 | Slack DMs and @mentions | `node src/cli.mjs slack --config config/clusters.json --no-llm` |
 | Due schedules | `node src/cli.mjs tick --config config/clusters.json --no-llm` |
+| Recent memory | `node src/cli.mjs memory --limit 10` |
 
 `--no-llm` stays on unless the operator asked for the local model. The Model section restates the facts above it.
 

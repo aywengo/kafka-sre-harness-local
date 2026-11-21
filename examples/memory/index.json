@@ -1,0 +1,5 @@
+{
+  "actions": "actions/index.json",
+  "decisions": "decisions.jsonl",
+  "agent": "agent.md"
+}

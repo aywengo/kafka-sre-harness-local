@@ -182,6 +182,7 @@ clusters [--config config/clusters.json]
 environments [--config config/clusters.json]
 slack [--config config/clusters.json] [--no-llm] [--watch]
 gate [--config config/clusters.json] -- kubectl …
+memory [--limit 20]
 ```
 
 `clusters` and `environments` default to the example file, so a fresh checkout prints `lab`, `demo`, and `prod` with their trust. `triage` and `health` default to `config/clusters.json`.

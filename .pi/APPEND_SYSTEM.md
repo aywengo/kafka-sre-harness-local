@@ -9,3 +9,5 @@ A consumer lag number, a schema id, or a Ready condition is real only when a too
 Kafka timestamps that you pass to a tool include a numeric offset, for example 2026-11-20T09:00:00.000+01:00. A throttle rate of 0 is the tightest throttle, not a cleared throttle.
 
 Do not paste certificates, passwords, or Secret data into a reply that will be copied into Slack, Teams, or email.
+
+At the start of a session, read `memory/index.json`, the latest month under `memory/actions/`, `memory/decisions.jsonl`, and `memory/agent.md` when those files exist. Record an architecture or infra choice with `node src/cli.mjs memory decision`. Keep working notes in `memory/agent.md`. Leave cluster facts out of any hosted memory.

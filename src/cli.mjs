@@ -4,6 +4,12 @@ import path from "node:path";
 import { deliver } from "./channels.mjs";
 import { loadJson } from "./clusters.mjs";
 import { enforceShell, listEnvironments } from "./environments.mjs";
+import {
+  addAgentNote,
+  appendAction,
+  appendDecision,
+  showMemory,
+} from "./memory.mjs";
 import { classifyShell } from "./policy.mjs";
 import { runDue } from "./schedule.mjs";
 import { pollSlack } from "./slack.mjs";
@@ -36,6 +42,19 @@ function parseArgs(argv) {
 
 function flagPath(flags, name, fallback) {
   return path.resolve(flags[name] || fallback);
+}
+
+function memoryDir(flags) {
+  return path.resolve(flags.memory || process.env.KAFKA_SRE_MEMORY || "memory");
+}
+
+async function remember(flags, fields) {
+  const when = flags.now ? new Date(flags.now) : new Date();
+  try {
+    await appendAction(memoryDir(flags), fields, when);
+  } catch {
+    process.stderr.write("memory: not written\n");
+  }
 }
 
 async function readState(file) {
@@ -81,6 +100,14 @@ async function runIncident(incident, flags, deliverTargets) {
     const why = result.reason ? ` (${result.reason})` : "";
     process.stderr.write(`${result.target}: ${result.status}${where}${why}\n`);
   }
+  const local = results.find((result) => result.target === "local");
+  await remember(flags, {
+    kind: flags.memoryKind || "triage",
+    environment: report.cluster,
+    ok: report.clusterRead !== "unread",
+    summary: `${report.playbook} ${report.clusterRead} findings ${report.findings.length}`,
+    ref: local?.file || "",
+  });
   return report;
 }
 
@@ -95,12 +122,14 @@ async function main() {
   clusters --config config/clusters.example.json
   slack [--config config/clusters.json] [--state .state/slack.json] [--no-llm] [--watch]
   gate [--config config/clusters.json] -- kubectl get kafka -n kafka
+  memory [actions|decisions|agent|decision] [--memory memory]
 
 Each environment has trust read-only, ask, or allow-all. Times in reports are
 Europe/Warsaw with a numeric offset. Slack, Teams, and email stay off unless
 the schedule lists them and the matching environment variable is set.
 The slack command reads DMs and @mentions only when SLACK_TOKEN is set, and
 it writes drafts locally.
+Actions, architecture and infra decisions, and agent notes stay in memory/.
 Real routes stay in config/clusters.json and config/schedules.json.
 `);
     return;
@@ -112,8 +141,60 @@ Real routes stay in config/clusters.json and config/schedules.json.
       ? enforceShell(command, listEnvironments(await loadJson(flagPath(flags, "config", "config/clusters.json"))))
       : classifyShell(command);
     process.stdout.write(`${decision.kind}: ${decision.reason}\n`);
+    await remember(flags, {
+      kind: "gate",
+      environment: decision.environment || "",
+      ok: decision.allow === true,
+      summary: `${decision.kind} ${command}`,
+    });
     process.exitCode = decision.allow ? 0 : 1;
     return;
+  }
+
+  if (cmd === "memory") {
+    const sub = positionals[0] || "show";
+    const dir = memoryDir(flags);
+    const when = flags.now ? new Date(flags.now) : new Date();
+    const limit = Number(flags.limit || 20);
+    if (!Number.isFinite(limit) || limit < 1) throw new Error("memory --limit must be at least 1.");
+    if (sub === "show" || sub === "actions" || sub === "decisions") {
+      process.stdout.write(`${await showMemory(dir, limit)}\n`);
+      return;
+    }
+    if (sub === "action") {
+      if (!flags.summary) throw new Error("memory action needs --summary.");
+      const entry = await appendAction(dir, {
+        kind: flags.kind || "note",
+        source: "agent",
+        environment: flags.environment || "",
+        summary: flags.summary,
+        ref: flags.ref || "",
+      }, when);
+      process.stdout.write(`${entry.at} ${entry.kind}: ${entry.summary}\n`);
+      return;
+    }
+    if (sub === "decision") {
+      const entry = await appendDecision(dir, {
+        topic: flags.topic,
+        title: flags.title,
+        decision: flags.decision,
+        because: flags.because,
+        environment: flags.environment || "",
+      }, when);
+      process.stdout.write(`${entry.at} ${entry.topic}: ${entry.title}\n`);
+      return;
+    }
+    if (sub === "agent") {
+      if (!flags.add) {
+        const text = await showMemory(dir, limit);
+        process.stdout.write(`${text}\n`);
+        return;
+      }
+      await addAgentNote(dir, flags.add, when);
+      process.stdout.write("agent: written\n");
+      return;
+    }
+    throw new Error(`Unknown memory command "${sub}". Try memory, memory decision, or memory agent.`);
   }
 
   if (cmd === "clusters" || cmd === "environments") {
@@ -150,6 +231,25 @@ Real routes stay in config/clusters.json and config/schedules.json.
         const count = Object.keys(result.state.cursors ?? {}).length;
         process.stderr.write(`slack: marked ${count} conversation(s), drafted 0\n`);
       }
+      for (const draft of result.drafts) {
+        await remember(flags, {
+          kind: "slack",
+          environment: draft.report?.cluster || "",
+          ok: true,
+          summary: `${draft.kind} ${draft.channel}`,
+          ref: draft.file || "",
+        });
+      }
+      if (result.drafts.length === 0) {
+        const count = Object.keys(result.state.cursors ?? {}).length;
+        await remember(flags, {
+          kind: "slack",
+          ok: !result.error,
+          summary: result.error || `marked ${count}`,
+        });
+      } else if (result.error) {
+        await remember(flags, { kind: "slack", ok: false, summary: result.error });
+      }
       if (result.error) throw new Error(result.error);
     };
     if (flags.watch) {
@@ -183,7 +283,7 @@ Real routes stay in config/clusters.json and config/schedules.json.
       cluster: flags.cluster,
       text: "Scheduled Strimzi health check.",
       playbook: "strimzi-health",
-    }, { ...flags, "probe-registry": true }, targets);
+    }, { ...flags, "probe-registry": true, memoryKind: "health" }, targets);
     return;
   }
 
@@ -202,7 +302,7 @@ Real routes stay in config/clusters.json and config/schedules.json.
           cluster: schedule.cluster,
           text: schedule.text || `Scheduled ${schedule.playbook || "strimzi-health"} check.`,
           playbook: schedule.playbook || "strimzi-health",
-        }, { ...flags, "probe-registry": true, now: now.toISOString() }, schedule.deliver || ["local"]);
+        }, { ...flags, "probe-registry": true, now: now.toISOString(), memoryKind: "tick" }, schedule.deliver || ["local"]);
         if (report.clusterRead === "unread") {
           throw new Error(report.gaps[0] || `${schedule.cluster} was not read.`);
         }

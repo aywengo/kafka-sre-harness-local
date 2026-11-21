@@ -30,6 +30,10 @@ The state file records successes only. A thrown error, an unknown cluster name, 
 
 It writes `.state/schedules.json` by renaming a temp file into place. It stores the UTC time of `now` for each due schedule that returned a report and whose cluster read was not `unread`. It does not store webhook URLs. Exit status is 1 when any due schedule failed. Schedules that succeeded in that same run are still stamped. When nothing is due, the state file is left as it was.
 
+## Where does the harness remember what it did?
+
+In `memory/`, which is gitignored. Each UTC month has `memory/actions/<YYYY-MM>/log.jsonl`. `memory/actions/index.json` lists the months. `memory/index.json` points at that index, at `memory/decisions.jsonl`, and at `memory/agent.md`. Decisions are architecture or infra choices. `agent.md` is how the agent should work next time. `node src/cli.mjs memory` prints the newest lines. The example shape is `examples/memory/`.
+
 ## Is there a GUI?
 
 No. OpenCode and Claude Code are the session. Start one in this repo and use `/kafka-sre` in Claude Code or `@kafka-sre` in OpenCode. The skill runs the CLI. Reports stay markdown files in `outbox/`.

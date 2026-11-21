@@ -1,0 +1,12 @@
+{
+  "shard": "month",
+  "latest": "2026-11",
+  "months": [
+    {
+      "id": "2026-11",
+      "file": "2026-11/log.jsonl",
+      "count": 1,
+      "latest": "2026-11-20T17:00:00.000Z"
+    }
+  ]
+}
