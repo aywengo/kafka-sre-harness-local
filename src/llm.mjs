@@ -24,12 +24,15 @@ export async function summarize(packet, options = {}) {
   }
 
   const fetchImpl = options.fetchImpl ?? globalThis.fetch;
+  const apiKey = options.apiKey ?? process.env.LOCAL_LLM_API_KEY ?? "";
   const root = baseUrl.replace(/\/$/, "");
+  const headers = { "content-type": "application/json" };
+  if (apiKey) headers.authorization = `Bearer ${apiKey}`;
   let response;
   try {
     response = await fetchImpl(`${root}/chat/completions`, {
       method: "POST",
-      headers: { "content-type": "application/json" },
+      headers,
       body: JSON.stringify({
         model,
         temperature: 0,
