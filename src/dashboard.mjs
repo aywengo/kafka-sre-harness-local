@@ -119,10 +119,13 @@ export async function probeModels(env = process.env, fetchImpl = globalThis.fetc
     return { configured: true, reason: "Model URL is not on this machine.", model, models: [], load: [] };
   }
   const root = baseUrl.replace(/\/$/, "");
+  const apiKey = env.LOCAL_LLM_API_KEY || "";
+  const headers = apiKey ? { authorization: `Bearer ${apiKey}` } : {};
   let models = [];
   let reason = "";
   try {
     const response = await fetchImpl(`${root}/models`, {
+      headers,
       redirect: "error",
       signal: AbortSignal.timeout(5_000),
     });

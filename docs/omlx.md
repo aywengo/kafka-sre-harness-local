@@ -18,7 +18,9 @@ omlx start
 
 Or install the macOS app from the [oMLX releases](https://github.com/jundot/omlx/releases). The app adds `~/.omlx/bin/omlx`.
 
-The default server is `127.0.0.1` port `8000`, with models in `~/.omlx/models`. Leave the bind on loopback. oMLX refuses a non-loopback bind unless an API key is set, and this CLI does not send an `Authorization` header. A key on the server makes the CLI summarizer fail with HTTP 401. Pi can send a key, but the CLI cannot. Leave the oMLX API key unset.
+The default server is `127.0.0.1` port `8000`, with models in `~/.omlx/models`. Leave the bind on loopback. oMLX refuses a non-loopback bind unless an API key is set.
+
+If oMLX has no key configured, leave `LOCAL_LLM_API_KEY` unset. If you do set an API key on the oMLX server, also set `LOCAL_LLM_API_KEY` to the same value in the CLI's environment. The CLI summarizer (`src/llm.mjs`) and the dashboard's Models panel (`src/dashboard.mjs`) both send it as `Authorization: Bearer <value>` when it's set, and send no `Authorization` header when it's unset. A key on the server with no matching `LOCAL_LLM_API_KEY` makes the CLI summarizer fail with HTTP 401. Pi has its own key setting in `~/.pi/agent/models.json` (`apiKey`), independent of `LOCAL_LLM_API_KEY`.
 
 Check the process:
 
