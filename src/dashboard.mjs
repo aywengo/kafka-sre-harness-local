@@ -1,11 +1,14 @@
 import { access, readdir, readFile, writeFile } from "node:fs/promises";
 import http from "node:http";
 import path from "node:path";
+import { deliver } from "./channels.mjs";
+import { loadJson } from "./clusters.mjs";
 import { listEnvironments } from "./environments.mjs";
 import { isLocalModelUrl } from "./llm.mjs";
-import { listOpenFlags, listPendingProposals, readRecentActions } from "./memory.mjs";
+import { appendAction, listOpenFlags, listPendingProposals, readRecentActions } from "./memory.mjs";
 import { dueSchedules } from "./schedule.mjs";
 import { formatWarsaw } from "./time.mjs";
+import { triage } from "./triage.mjs";
 
 const DEFAULT_JQL = "assignee = currentUser() AND resolution = Unresolved ORDER BY updated DESC";
 const DRAFT_NAME = /^slack-[A-Za-z0-9]+-[0-9.]+\.md$/;
@@ -294,6 +297,55 @@ function latestLoop(actions, environment, scheduleId) {
   return null;
 }
 
+// Run the same read-only triage path as `node src/cli.mjs health --cluster
+// <name>`, triggered from the dashboard instead of a terminal. The cluster
+// name is validated against config/clusters.json by triage()/resolveCluster()
+// before any kubectl call is built, so an unknown name fails closed with no
+// read attempted. Trust level is not consulted: a plain `kubectl get` is
+// allowed at every trust level, the same as the CLI command it mirrors.
+//
+// noLlm defaults to true here, unlike the CLI's `health` command. A page the
+// operator is actively looking at should not block on a local model that may
+// legitimately take minutes on a large observation packet (src/llm.mjs's own
+// 30s abort bounds a single model call, but a human waiting on a button
+// click should not eat even that by default). Pass { noLlm: false } to opt
+// into the model from the dashboard, same report shape either way.
+export async function runHealthCheck(options) {
+  const { cluster, configPath, outboxPath, memoryPath, now, execImpl, fetchImpl, llm, noLlm = true } = options;
+  if (!cluster || typeof cluster !== "string") throw new Error("cluster is required.");
+  const config = await loadJson(configPath);
+  const report = await triage({
+    source: "dashboard",
+    cluster,
+    text: "Dashboard-triggered health check.",
+    playbook: "strimzi-health",
+  }, {
+    config,
+    noLlm,
+    probeRegistry: true,
+    now: now ?? new Date(),
+    execImpl,
+    fetchImpl,
+    llm,
+  });
+  const results = await deliver(report, { targets: ["local"], outbox: outboxPath });
+  const local = results.find((result) => result.target === "local");
+  const summary = `${report.playbook} ${report.clusterRead} findings ${report.findings.length}`;
+  try {
+    await appendAction(memoryPath, {
+      kind: "health",
+      source: "dashboard",
+      environment: report.cluster,
+      ok: report.clusterRead !== "unread",
+      summary,
+      ref: local?.file || "",
+    }, now ?? new Date());
+  } catch {
+    // Memory is best-effort from the dashboard, same as from the CLI.
+  }
+  return report;
+}
+
 export async function collectStatus(options = {}) {
   const now = options.now ?? new Date();
   const env = options.env ?? process.env;
@@ -416,6 +468,10 @@ export function renderDashboard(status) {
   const models = status.models;
   const jira = status.jira;
   const trustClass = { "read-only": "badge-ok", ask: "badge-warn", "allow-all": "badge-bad" };
+
+  const environmentOptions = [...new Set(status.loops.map((row) => row.environment))]
+    .map((name) => `<option value="${escapeHtml(name)}">${escapeHtml(name)}</option>`)
+    .join("");
 
   const summaryChips = status.loops.length
     ? status.loops.map((row) => {
@@ -600,6 +656,17 @@ export function renderDashboard(status) {
       max-height: 260px; overflow-y: auto;
     }
     .findings li { padding: .1rem 0; border-bottom: none; font-size: .82rem; }
+    .run-check {
+      display: flex; flex-wrap: wrap; align-items: center; gap: .6rem;
+      margin-top: 1rem; padding-top: 1rem; border-top: 1px solid var(--border);
+    }
+    .run-check select {
+      font: inherit; padding: .35rem .5rem; border-radius: 6px;
+      border: 1px solid var(--border-strong); background: var(--surface); color: inherit;
+    }
+    #check-result {
+      margin-top: .75rem; max-height: 420px; overflow: auto;
+    }
     .draft {
       border: 1px solid var(--border); border-radius: var(--radius);
       padding: .85rem 1rem; margin: 0 0 .85rem;
@@ -657,6 +724,13 @@ export function renderDashboard(status) {
       <thead><tr><th>Status</th><th>Environment</th><th>Trust</th><th>Schedule</th><th>Last success</th><th>Due</th><th>Last action</th></tr></thead>
       <tbody>${loopRows}</tbody>
     </table>
+    <form id="check-form" class="run-check">
+      <select name="cluster" ${environmentOptions ? "" : "disabled"}>${environmentOptions || '<option value="">No environments loaded</option>'}</select>
+      <button type="submit" ${environmentOptions ? "" : "disabled"}>Run a health check now</button>
+      <span id="check-status" class="dim"></span>
+    </form>
+    <p class="meta">Reads the cluster only, same as <code>kubectl get</code>. Skips the local model so this returns promptly.</p>
+    <pre id="check-result" hidden></pre>
   </section>
 
   <section class="wide">
@@ -699,6 +773,38 @@ export function renderDashboard(status) {
       } catch {}
     }
     setInterval(refresh, 15000);
+    const checkForm = document.getElementById("check-form");
+    if (checkForm) {
+      checkForm.addEventListener("submit", async (event) => {
+        event.preventDefault();
+        const button = checkForm.querySelector("button");
+        const statusEl = document.getElementById("check-status");
+        const resultEl = document.getElementById("check-result");
+        const cluster = new FormData(checkForm).get("cluster");
+        button.disabled = true;
+        statusEl.textContent = \`Running a health check on \${cluster}…\`;
+        resultEl.hidden = true;
+        try {
+          const response = await fetch("/api/check", {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify({ cluster }),
+          });
+          const body = await response.json();
+          if (!response.ok || !body.ok) {
+            statusEl.textContent = \`Check failed: \${body.reason || response.status}\`;
+          } else {
+            statusEl.textContent = \`Done. \${body.findings.length} finding(s). Table refreshes in 15s.\`;
+            resultEl.textContent = body.markdown;
+            resultEl.hidden = false;
+          }
+        } catch (error) {
+          statusEl.textContent = \`Check failed: \${error.message}\`;
+        } finally {
+          button.disabled = false;
+        }
+      });
+    }
     document.querySelectorAll("button[data-draft]").forEach((button) => {
       button.addEventListener("click", async () => {
         const file = button.getAttribute("data-draft");
@@ -756,6 +862,41 @@ export function createDashboardServer(options) {
         } catch (error) {
           res.writeHead(400, { "content-type": "application/json" });
           res.end(JSON.stringify({ ok: false, reason: error.message || "review failed" }));
+        }
+        return;
+      }
+      if (req.method === "POST" && url.pathname === "/api/check") {
+        const chunks = [];
+        for await (const chunk of req) chunks.push(chunk);
+        let body;
+        try {
+          body = JSON.parse(Buffer.concat(chunks).toString("utf8") || "{}");
+        } catch {
+          res.writeHead(400, { "content-type": "application/json" });
+          res.end(JSON.stringify({ ok: false, reason: "invalid json" }));
+          return;
+        }
+        try {
+          const report = await runHealthCheck({
+            cluster: body.cluster,
+            configPath: paths.configPath,
+            outboxPath: paths.outboxPath,
+            memoryPath: paths.memoryPath,
+            now: options.now?.() ?? new Date(),
+            fetchImpl: options.fetchImpl,
+            execImpl: options.execImpl,
+          });
+          res.writeHead(200, { "content-type": "application/json" });
+          res.end(JSON.stringify({
+            ok: true,
+            cluster: report.cluster,
+            clusterRead: report.clusterRead,
+            findings: report.findings,
+            markdown: report.markdown,
+          }));
+        } catch (error) {
+          res.writeHead(400, { "content-type": "application/json" });
+          res.end(JSON.stringify({ ok: false, reason: error.message || "check failed" }));
         }
         return;
       }

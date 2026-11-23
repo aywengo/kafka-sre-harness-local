@@ -14,7 +14,9 @@ import {
   renderDashboard,
   extractFindings,
   summarizeFindingLines,
+  runHealthCheck,
 } from "../src/dashboard.mjs";
+import { readFile as readFileRaw } from "node:fs/promises";
 
 const NOW = new Date("2026-11-20T18:00:00.000Z");
 
@@ -341,4 +343,116 @@ test("collectStatus attaches the Findings list from the referenced report file",
   });
   const demo = status.loops.find((row) => row.environment === "demo");
   assert.deepEqual(demo.last.findings, ["KafkaConnector sink-a tasks not ready: task-0 FAILED"]);
+});
+
+const EMPTY_KUBE = async () => ({ stdout: JSON.stringify({ items: [] }) });
+
+test("runHealthCheck triages a known environment, writes the outbox, and records the action", async () => {
+  const paths = await fixture();
+  const report = await runHealthCheck({
+    cluster: "demo",
+    configPath: paths.configPath,
+    outboxPath: paths.outboxPath,
+    memoryPath: paths.memoryPath,
+    now: NOW,
+    execImpl: EMPTY_KUBE,
+    fetchImpl: async () => {
+      throw new Error("network should stay quiet");
+    },
+  });
+  assert.equal(report.cluster, "demo");
+  assert.equal(report.clusterRead, "live");
+  assert.equal(report.source, "dashboard");
+  // A dashboard-triggered check skips the local model by default, so it
+  // cannot block the page for however long oMLX takes on a given run.
+  assert.equal(report.model.used, false);
+  assert.match(report.model.reason, /no-llm|Skipped/i);
+
+  const status = await collectStatus({ ...paths, now: NOW, env: {}, fetchImpl: async () => { throw new Error("quiet"); } });
+  const demo = status.loops.find((row) => row.environment === "demo");
+  assert.match(demo.last.summary, /strimzi-health live findings 0/);
+  assert.equal(demo.last.ok, true);
+
+  const written = await readFileRaw(demo.last.ref, "utf8");
+  assert.match(written, /# Triage demo/);
+});
+
+test("runHealthCheck can opt into the local model with noLlm: false", async () => {
+  const paths = await fixture();
+  let fetched = false;
+  const report = await runHealthCheck({
+    cluster: "demo",
+    configPath: paths.configPath,
+    outboxPath: paths.outboxPath,
+    memoryPath: paths.memoryPath,
+    now: NOW,
+    execImpl: EMPTY_KUBE,
+    noLlm: false,
+    llm: {
+      baseUrl: "http://127.0.0.1:1",
+      fetchImpl: async () => {
+        fetched = true;
+        return { ok: true, async json() { return { choices: [{ message: { content: "ok" } }] }; } };
+      },
+    },
+  });
+  assert.equal(fetched, true);
+  assert.equal(report.model.used, true);
+});
+
+test("runHealthCheck refuses an unknown cluster without touching kubectl", async () => {
+  const paths = await fixture();
+  let called = false;
+  await assert.rejects(
+    () => runHealthCheck({
+      cluster: "not-a-real-cluster",
+      configPath: paths.configPath,
+      outboxPath: paths.outboxPath,
+      memoryPath: paths.memoryPath,
+      now: NOW,
+      execImpl: async () => { called = true; return { stdout: "{}" }; },
+    }),
+    /Unknown environment/,
+  );
+  assert.equal(called, false);
+});
+
+test("POST /api/check runs a health check and returns the report", async () => {
+  const paths = await fixture();
+  const server = createDashboardServer({
+    host: "127.0.0.1",
+    paths,
+    env: {},
+    execImpl: EMPTY_KUBE,
+    fetchImpl: async () => ({ ok: false, status: 500, async json() { return {}; } }),
+    now: () => NOW,
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const { port } = server.address();
+  try {
+    const response = await fetch(`http://127.0.0.1:${port}/api/check`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ cluster: "demo" }),
+    });
+    const body = await response.json();
+    assert.equal(response.status, 200);
+    assert.equal(body.ok, true);
+    assert.equal(body.cluster, "demo");
+    assert.equal(body.clusterRead, "live");
+    assert.deepEqual(body.findings, []);
+    assert.match(body.markdown, /# Triage demo/);
+
+    const bad = await fetch(`http://127.0.0.1:${port}/api/check`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ cluster: "nope" }),
+    });
+    assert.equal(bad.status, 400);
+    const badBody = await bad.json();
+    assert.equal(badBody.ok, false);
+    assert.match(badBody.reason, /Unknown environment/);
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+  }
 });
