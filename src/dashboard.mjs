@@ -4,7 +4,7 @@ import path from "node:path";
 import { deliver } from "./channels.mjs";
 import { loadJson } from "./clusters.mjs";
 import { listEnvironments } from "./environments.mjs";
-import { isLocalModelUrl } from "./llm.mjs";
+import { isLocalModelUrl, summarize } from "./llm.mjs";
 import { appendAction, listOpenFlags, listPendingProposals, readRecentActions } from "./memory.mjs";
 import { dueSchedules } from "./schedule.mjs";
 import { formatWarsaw } from "./time.mjs";
@@ -231,19 +231,75 @@ export async function fetchOpenJiras(env = process.env, fetchImpl = globalThis.f
 
 const NO_FINDINGS_LINE = "No failing condition was present in the collected facts.";
 
-// Pull the "## Findings" bullet lines out of a triage/health report's own
-// markdown. Pure and synchronous so it is testable without touching disk.
-export function extractFindings(markdown) {
+// Pull the bullet lines out from under one "## <Heading>" in a triage/health
+// report's own markdown, stopping at the next heading. Pure and synchronous.
+export function extractSection(markdown, heading) {
   const lines = String(markdown ?? "").split("\n");
-  const start = lines.indexOf("## Findings");
+  const start = lines.indexOf(heading);
   if (start === -1) return [];
-  const findings = [];
+  const section = [];
   for (let i = start + 1; i < lines.length; i += 1) {
     const line = lines[i];
     if (line.startsWith("## ")) break;
-    if (line.startsWith("- ")) findings.push(line.slice(2).trim());
+    if (line.startsWith("- ")) section.push(line.slice(2).trim());
   }
-  return findings.filter((line) => line && line !== NO_FINDINGS_LINE);
+  return section;
+}
+
+// Pull the "## Findings" bullet lines out of a triage/health report's own
+// markdown. Pure and synchronous so it is testable without touching disk.
+export function extractFindings(markdown) {
+  return extractSection(markdown, "## Findings").filter((line) => line && line !== NO_FINDINGS_LINE);
+}
+
+// Pull the "## What was observed" bullet lines: every fact the cluster read
+// produced, findings or not. This is the haystack a question searches.
+export function extractObserved(markdown) {
+  return extractSection(markdown, "## What was observed");
+}
+
+const STOPWORDS = new Set([
+  "a", "an", "and", "are", "can", "could", "did", "do", "does", "for", "from",
+  "has", "have", "how", "in", "is", "it", "me", "of", "on", "please", "state",
+  "status", "tell", "the", "there", "this", "to", "us", "was", "what", "whats",
+  "what's", "when", "where", "which", "who", "why", "will", "with", "would",
+  "you", "your",
+]);
+
+function questionTokens(question) {
+  return [...new Set(
+    String(question ?? "")
+      .toLowerCase()
+      .split(/[^a-z0-9._-]+/)
+      .filter((word) => word.length > 1 && !STOPWORDS.has(word)),
+  )];
+}
+
+// Rank lines by how many distinct question tokens they contain, keep only
+// lines with at least one hit, highest-scoring first. Deterministic grep, not
+// a semantic search: the model only ever restates what this already found.
+// A token that looks like a resource name (has a digit or a hyphen, e.g.
+// "vt02-gtech-gesb-este-erp-noschema") rather than an ordinary word. "Ready"
+// or "connector" is a substring of nearly every KafkaConnector line, so once
+// a question names an actual resource, only that name should gate matches —
+// otherwise asking about one connector returns every connector.
+function isIdentifierLike(token) {
+  return token.length >= 4 && (token.includes("-") || /\d/.test(token));
+}
+
+export function searchLines(lines, question, limit = 20) {
+  const tokens = questionTokens(question);
+  if (tokens.length === 0) return [];
+  const identifiers = tokens.filter(isIdentifierLike);
+  const activeTokens = identifiers.length > 0 ? identifiers : tokens;
+  const scored = [];
+  for (const line of lines) {
+    const hay = line.toLowerCase();
+    const hits = activeTokens.filter((token) => hay.includes(token)).length;
+    if (hits > 0) scored.push({ line, hits });
+  }
+  scored.sort((a, b) => b.hits - a.hits);
+  return scored.slice(0, limit).map((item) => item.line);
 }
 
 const FINDING_CATEGORIES = [
@@ -274,14 +330,17 @@ export function summarizeFindingLines(findings) {
   return `${findings.length} finding${findings.length === 1 ? "" : "s"}: ${parts.join(", ")}.`;
 }
 
-async function readFindingsFromReport(file) {
-  if (!file) return [];
+async function readReportText(file) {
+  if (!file) return "";
   try {
-    const text = await readFile(file, "utf8");
-    return extractFindings(text);
+    return await readFile(file, "utf8");
   } catch {
-    return [];
+    return "";
   }
+}
+
+async function readFindingsFromReport(file) {
+  return extractFindings(await readReportText(file));
 }
 
 function latestLoop(actions, environment, scheduleId) {
@@ -441,6 +500,70 @@ export async function collectStatus(options = {}) {
   };
 }
 
+// Pick, for one environment name, the freshest recorded health/tick action
+// across every schedule row collectStatus() produced for it.
+function latestReportRef(status, environmentName) {
+  const rows = status.loops.filter((row) => row.environment === environmentName && row.last);
+  if (rows.length === 0) return null;
+  rows.sort((a, b) => (a.last.at < b.last.at ? 1 : -1));
+  return rows[0].last;
+}
+
+// Answer a free-text question by searching the latest *completed* health
+// check for the chosen environment (or every environment, for "*"), not by
+// asking the model to know anything on its own. This is a deterministic grep
+// over each report's own "What was observed" and "Findings" sections, capped
+// to a handful of matching lines; the model, when not skipped, only restates
+// those matched lines, the same restraint triage's own summarizer keeps.
+// It does not run kubectl: ask about a connector right after a change, and
+// the answer is only as fresh as the last "Run a health check now".
+export async function answerQuestion(options) {
+  const { question, environment, configPath, schedulesPath, statePath, memoryPath, outboxPath, now, env, fetchImpl, llm, noLlm = false } = options;
+  if (!question || typeof question !== "string" || !question.trim()) {
+    throw new Error("question is required.");
+  }
+  const config = await loadJson(configPath);
+  const environments = listEnvironments(config);
+  const wantAll = !environment || environment === "*";
+  if (!wantAll && !environments.some((entry) => entry.name === environment)) {
+    const known = environments.map((entry) => entry.name).join(", ") || "(none)";
+    throw new Error(`Unknown environment "${environment}". Known environments: ${known}.`);
+  }
+  const names = wantAll ? environments.map((entry) => entry.name) : [environment];
+
+  const status = await collectStatus({
+    configPath, schedulesPath, statePath, memoryPath, outboxPath,
+    now: now ?? new Date(), env: env ?? {}, fetchImpl,
+  });
+
+  const results = [];
+  for (const name of names) {
+    const last = latestReportRef(status, name);
+    if (!last) {
+      results.push({ environment: name, checked: false, at: "", matches: [] });
+      continue;
+    }
+    const markdown = await readReportText(last.ref);
+    // A line that's both observed and a finding (the common case) should only
+    // ever show up once in an answer.
+    const haystack = [...new Set([...extractObserved(markdown), ...extractFindings(markdown)])];
+    const matches = searchLines(haystack, question);
+    results.push({ environment: name, checked: true, at: last.at, matches });
+  }
+
+  const factLines = results.flatMap((result) => {
+    if (!result.checked) return [`${result.environment}: no health check has been recorded yet.`];
+    if (result.matches.length === 0) return [`${result.environment}: nothing in the last check (${result.at}) matched the question.`];
+    return result.matches.map((line) => `${result.environment}: ${line}`);
+  });
+  const packet = [`Question: ${question}`, "Facts from the most recent completed check per environment:", ...factLines.map((line) => `- ${line}`)].join("\n");
+  const model = noLlm
+    ? { used: false, text: "", reason: "Skipped with --no-llm." }
+    : await summarize(packet, llm ?? {});
+
+  return { question, environment: wantAll ? "*" : environment, results, model };
+}
+
 // green: last check read the cluster and found nothing. orange: it read the
 // cluster but found something (findings > 0 in the action summary). red: the
 // cluster could not be read, or a run failed outright. gray: no check yet.
@@ -469,9 +592,14 @@ export function renderDashboard(status) {
   const jira = status.jira;
   const trustClass = { "read-only": "badge-ok", ask: "badge-warn", "allow-all": "badge-bad" };
 
-  const environmentOptions = [...new Set(status.loops.map((row) => row.environment))]
+  const environmentNames = [...new Set(status.loops.map((row) => row.environment))];
+  const environmentOptions = environmentNames
     .map((name) => `<option value="${escapeHtml(name)}">${escapeHtml(name)}</option>`)
     .join("");
+  const askEnvironmentOptions = [
+    '<option value="*">* (all environments)</option>',
+    ...environmentNames.map((name) => `<option value="${escapeHtml(name)}">${escapeHtml(name)}</option>`),
+  ].join("");
 
   const summaryChips = status.loops.length
     ? status.loops.map((row) => {
@@ -660,13 +788,32 @@ export function renderDashboard(status) {
       display: flex; flex-wrap: wrap; align-items: center; gap: .6rem;
       margin-top: 1rem; padding-top: 1rem; border-top: 1px solid var(--border);
     }
-    .run-check select {
+    .run-check select, .run-check input[type="text"] {
       font: inherit; padding: .35rem .5rem; border-radius: 6px;
       border: 1px solid var(--border-strong); background: var(--surface); color: inherit;
     }
+    .run-check input[type="text"] { flex: 1 1 260px; min-width: 200px; }
     #check-result {
       margin-top: .75rem; max-height: 420px; overflow: auto;
     }
+    .chat-log {
+      display: flex; flex-direction: column; gap: .6rem;
+      max-height: 420px; overflow-y: auto; margin-bottom: .25rem;
+    }
+    .chat-log:empty::before {
+      content: "Ask a question below, e.g. about one connector or cluster-wide.";
+      opacity: .55; font-size: .85rem;
+    }
+    .bubble { max-width: 85%; padding: .55rem .8rem; border-radius: 10px; font-size: .88rem; }
+    .bubble.you {
+      align-self: flex-end; background: color-mix(in srgb, CanvasText 10%, transparent);
+    }
+    .bubble.harness {
+      align-self: flex-start; border: 1px solid var(--border);
+      background: var(--surface); white-space: pre-wrap;
+    }
+    .bubble.harness ul { list-style: disc; padding-left: 1.1rem; margin: .4rem 0 0; }
+    .bubble.harness li { font-size: .85rem; padding: .05rem 0; }
     .draft {
       border: 1px solid var(--border); border-radius: var(--radius);
       padding: .85rem 1rem; margin: 0 0 .85rem;
@@ -731,6 +878,17 @@ export function renderDashboard(status) {
     </form>
     <p class="meta">Reads the cluster only, same as <code>kubectl get</code>. Skips the local model so this returns promptly.</p>
     <pre id="check-result" hidden></pre>
+  </section>
+
+  <section class="wide">
+    <h2>Ask the harness</h2>
+    <p class="meta">Searches the latest completed health check per environment, findings and raw facts alike. It does not run kubectl itself &mdash; click "Run a health check now" above first for fresh data. The model, when reached, only restates the matched lines below it.</p>
+    <div id="chat-log" class="chat-log"></div>
+    <form id="ask-form" class="run-check">
+      <select name="environment" ${environmentNames.length ? "" : "disabled"}>${askEnvironmentOptions}</select>
+      <input type="text" name="question" placeholder="e.g. what's the state of vt02-gtech-gesb-este-erp-noschema?" autocomplete="off" ${environmentNames.length ? "" : "disabled"}>
+      <button type="submit" ${environmentNames.length ? "" : "disabled"}>Ask</button>
+    </form>
   </section>
 
   <section class="wide">
@@ -800,6 +958,86 @@ export function renderDashboard(status) {
           }
         } catch (error) {
           statusEl.textContent = \`Check failed: \${error.message}\`;
+        } finally {
+          button.disabled = false;
+        }
+      });
+    }
+    const askForm = document.getElementById("ask-form");
+    const chatLog = document.getElementById("chat-log");
+    function addBubble(kind, text) {
+      const div = document.createElement("div");
+      div.className = \`bubble \${kind}\`;
+      div.textContent = text;
+      chatLog.appendChild(div);
+      chatLog.scrollTop = chatLog.scrollHeight;
+      return div;
+    }
+    if (askForm) {
+      askForm.addEventListener("submit", async (event) => {
+        event.preventDefault();
+        const button = askForm.querySelector("button");
+        const input = askForm.querySelector("input[name=question]");
+        const data = new FormData(askForm);
+        const question = String(data.get("question") || "").trim();
+        const environment = data.get("environment");
+        if (!question) return;
+        addBubble("you", question);
+        input.value = "";
+        button.disabled = true;
+        const pending = addBubble("harness", "Thinking…");
+        try {
+          const response = await fetch("/api/ask", {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify({ question, environment }),
+          });
+          const body = await response.json();
+          if (!response.ok || !body.ok) {
+            pending.textContent = \`Could not answer: \${body.reason || response.status}\`;
+          } else {
+            pending.textContent = "";
+            if (body.model && body.model.used) {
+              const p = document.createElement("p");
+              p.style.margin = "0 0 .4rem";
+              p.textContent = body.model.text;
+              pending.appendChild(p);
+            }
+            const ul = document.createElement("ul");
+            let any = false;
+            for (const result of body.results) {
+              if (!result.checked) {
+                const li = document.createElement("li");
+                li.textContent = \`\${result.environment}: no health check has been recorded yet.\`;
+                ul.appendChild(li);
+                any = true;
+                continue;
+              }
+              if (result.matches.length === 0) {
+                const li = document.createElement("li");
+                li.textContent = \`\${result.environment}: nothing in the last check (\${result.at}) matched.\`;
+                ul.appendChild(li);
+                any = true;
+                continue;
+              }
+              for (const line of result.matches) {
+                const li = document.createElement("li");
+                li.textContent = body.environment === "*" ? \`\${result.environment}: \${line}\` : line;
+                ul.appendChild(li);
+                any = true;
+              }
+            }
+            if (any) pending.appendChild(ul);
+            if (!body.model?.used) {
+              const note = document.createElement("p");
+              note.className = "dim";
+              note.style.margin = ".4rem 0 0";
+              note.textContent = \`Model not used: \${body.model?.reason || "skipped"}.\`;
+              pending.appendChild(note);
+            }
+          }
+        } catch (error) {
+          pending.textContent = \`Could not answer: \${error.message}\`;
         } finally {
           button.disabled = false;
         }
@@ -897,6 +1135,38 @@ export function createDashboardServer(options) {
         } catch (error) {
           res.writeHead(400, { "content-type": "application/json" });
           res.end(JSON.stringify({ ok: false, reason: error.message || "check failed" }));
+        }
+        return;
+      }
+      if (req.method === "POST" && url.pathname === "/api/ask") {
+        const chunks = [];
+        for await (const chunk of req) chunks.push(chunk);
+        let body;
+        try {
+          body = JSON.parse(Buffer.concat(chunks).toString("utf8") || "{}");
+        } catch {
+          res.writeHead(400, { "content-type": "application/json" });
+          res.end(JSON.stringify({ ok: false, reason: "invalid json" }));
+          return;
+        }
+        try {
+          const answer = await answerQuestion({
+            question: body.question,
+            environment: body.environment,
+            configPath: paths.configPath,
+            schedulesPath: paths.schedulesPath,
+            statePath: paths.statePath,
+            memoryPath: paths.memoryPath,
+            outboxPath: paths.outboxPath,
+            now: options.now?.() ?? new Date(),
+            env: options.env,
+            fetchImpl: options.fetchImpl,
+          });
+          res.writeHead(200, { "content-type": "application/json" });
+          res.end(JSON.stringify({ ok: true, ...answer }));
+        } catch (error) {
+          res.writeHead(400, { "content-type": "application/json" });
+          res.end(JSON.stringify({ ok: false, reason: error.message || "ask failed" }));
         }
         return;
       }

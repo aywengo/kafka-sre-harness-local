@@ -15,6 +15,10 @@ import {
   extractFindings,
   summarizeFindingLines,
   runHealthCheck,
+  extractSection,
+  extractObserved,
+  searchLines,
+  answerQuestion,
 } from "../src/dashboard.mjs";
 import { readFile as readFileRaw } from "node:fs/promises";
 
@@ -452,6 +456,184 @@ test("POST /api/check runs a health check and returns the report", async () => {
     const badBody = await bad.json();
     assert.equal(badBody.ok, false);
     assert.match(badBody.reason, /Unknown environment/);
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+  }
+});
+
+test("extractSection and extractObserved pull bullets from under one heading", () => {
+  const report = [
+    "# Triage demo",
+    "",
+    "## What was observed",
+    "",
+    "- Kafka demo version 4.0.0, Ready=True",
+    "- KafkaConnector vt02-gtech-gesb-este-erp-noschema Ready condition missing, tasks not ready: task-0 FAILED",
+    "",
+    "## Findings",
+    "",
+    "- KafkaConnector vt02-gtech-gesb-este-erp-noschema Ready condition missing, tasks not ready: task-0 FAILED",
+    "",
+  ].join("\n");
+  assert.deepEqual(extractObserved(report), [
+    "Kafka demo version 4.0.0, Ready=True",
+    "KafkaConnector vt02-gtech-gesb-este-erp-noschema Ready condition missing, tasks not ready: task-0 FAILED",
+  ]);
+  assert.deepEqual(extractSection(report, "## Findings"), [
+    "KafkaConnector vt02-gtech-gesb-este-erp-noschema Ready condition missing, tasks not ready: task-0 FAILED",
+  ]);
+  assert.deepEqual(extractSection(report, "## Nope"), []);
+});
+
+test("searchLines ranks lines by matching question tokens and drops stopwords", () => {
+  const lines = [
+    "Kafka demo version 4.0.0, Ready=True",
+    "KafkaConnector vt02-gtech-gesb-este-erp-noschema Ready condition missing, tasks not ready: task-0 FAILED",
+    "KafkaConnector vt25-veikkaus-pepe-data-events Ready=True, connector state RUNNING, tasks 3/3 running",
+  ];
+  const matches = searchLines(lines, "what's the state of vt02-gtech-gesb-este-erp-noschema?");
+  assert.deepEqual(matches, [lines[1]]);
+  assert.deepEqual(searchLines(lines, "what is the state"), []);
+  assert.deepEqual(searchLines(lines, ""), []);
+});
+
+test("searchLines does not let a generic word like 'connector' dilute an identifier match", () => {
+  const lines = [
+    "KafkaConnector vt02-gtech-gesb-este-erp-noschema Ready condition missing, connector state RUNNING, tasks not ready: task-0 FAILED",
+    "KafkaConnector vt25-veikkaus-pepe-data-events Ready=True, connector state RUNNING, tasks 3/3 running",
+    "KafkaConnector vt02-analytics-fop2-events-bets-pubsub Ready=True, connector state RUNNING, tasks 1/1 running",
+  ];
+  const matches = searchLines(lines, "what is the state of vt02-gtech-gesb-este-erp-noschema connector?");
+  assert.deepEqual(matches, [lines[0]]);
+});
+
+async function writeReport(outboxPath, name, body) {
+  const file = path.join(outboxPath, name);
+  await writeFile(file, body, "utf8");
+  return file;
+}
+
+test("answerQuestion finds the matching connector in the cached report for one environment", async () => {
+  const paths = await fixture();
+  const reportFile = await writeReport(paths.outboxPath, "demo.md", [
+    "# Triage demo",
+    "",
+    "## What was observed",
+    "",
+    "- KafkaConnector vt02-gtech-gesb-este-erp-noschema Ready condition missing, connector state RUNNING, tasks not ready: task-0 FAILED",
+    "",
+    "## Findings",
+    "",
+    "- KafkaConnector vt02-gtech-gesb-este-erp-noschema Ready condition missing, connector state RUNNING, tasks not ready: task-0 FAILED",
+    "",
+  ].join("\n"));
+  await writeFile(path.join(paths.memoryPath, "actions", "2026-11", "log.jsonl"), `${JSON.stringify({
+    at: "2026-11-20T17:45:00.000Z",
+    kind: "health",
+    source: "cli",
+    environment: "demo",
+    ok: true,
+    summary: "strimzi-health live findings 1",
+    ref: reportFile,
+  })}\n`, "utf8");
+
+  const answer = await answerQuestion({
+    question: "what's the state of vt02-gtech-gesb-este-erp-noschema?",
+    environment: "demo",
+    ...paths,
+    now: NOW,
+    env: {},
+    noLlm: true,
+  });
+  assert.equal(answer.environment, "demo");
+  assert.equal(answer.model.used, false);
+  assert.equal(answer.results.length, 1);
+  assert.equal(answer.results[0].checked, true);
+  assert.equal(answer.results[0].matches.length, 1);
+  assert.match(answer.results[0].matches[0], /task-0 FAILED/);
+});
+
+test("answerQuestion with '*' covers every configured environment, including ones with no check yet", async () => {
+  const paths = await fixture();
+  await writeReport(paths.outboxPath, "demo.md", [
+    "## What was observed",
+    "",
+    "- KafkaConnector vt02-gtech-gesb-este-erp-noschema not ready: task-0 FAILED",
+    "",
+  ].join("\n"));
+  await writeFile(path.join(paths.memoryPath, "actions", "2026-11", "log.jsonl"), `${JSON.stringify({
+    at: "2026-11-20T17:45:00.000Z", kind: "health", source: "cli", environment: "demo", ok: true,
+    summary: "strimzi-health live findings 1", ref: path.join(paths.outboxPath, "demo.md"),
+  })}\n`, "utf8");
+
+  const answer = await answerQuestion({
+    question: "vt02-gtech-gesb-este-erp-noschema",
+    environment: "*",
+    ...paths,
+    now: NOW,
+    env: {},
+    noLlm: true,
+  });
+  assert.equal(answer.environment, "*");
+  const demo = answer.results.find((r) => r.environment === "demo");
+  const prod = answer.results.find((r) => r.environment === "prod");
+  assert.equal(demo.checked, true);
+  assert.equal(demo.matches.length, 1);
+  assert.equal(prod.checked, false);
+});
+
+test("answerQuestion rejects an unknown environment and requires a question", async () => {
+  const paths = await fixture();
+  await assert.rejects(
+    () => answerQuestion({ question: "x", environment: "nope", ...paths, now: NOW, env: {}, noLlm: true }),
+    /Unknown environment/,
+  );
+  await assert.rejects(
+    () => answerQuestion({ question: "  ", environment: "*", ...paths, now: NOW, env: {}, noLlm: true }),
+    /question is required/,
+  );
+});
+
+test("POST /api/ask answers from the cached report without running kubectl", async () => {
+  const paths = await fixture();
+  const reportFile = await writeReport(paths.outboxPath, "demo.md", [
+    "## What was observed",
+    "",
+    "- KafkaConnector vt02-gtech-gesb-este-erp-noschema not ready: task-0 FAILED",
+    "",
+  ].join("\n"));
+  await writeFile(path.join(paths.memoryPath, "actions", "2026-11", "log.jsonl"), `${JSON.stringify({
+    at: "2026-11-20T17:45:00.000Z", kind: "health", source: "cli", environment: "demo", ok: true,
+    summary: "strimzi-health live findings 1", ref: reportFile,
+  })}\n`, "utf8");
+
+  const server = createDashboardServer({
+    host: "127.0.0.1",
+    paths,
+    env: {},
+    fetchImpl: async () => { throw new Error("quiet"); },
+    now: () => NOW,
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const { port } = server.address();
+  try {
+    const response = await fetch(`http://127.0.0.1:${port}/api/ask`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ question: "vt02-gtech-gesb-este-erp-noschema", environment: "demo" }),
+    });
+    const body = await response.json();
+    assert.equal(response.status, 200);
+    assert.equal(body.ok, true);
+    assert.equal(body.results[0].matches.length, 1);
+    assert.equal(body.model.used, false);
+
+    const bad = await fetch(`http://127.0.0.1:${port}/api/ask`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ question: "x", environment: "nope" }),
+    });
+    assert.equal(bad.status, 400);
   } finally {
     await new Promise((resolve) => server.close(resolve));
   }
