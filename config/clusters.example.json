@@ -16,7 +16,7 @@
       "kubeContext": "kind-strimzi",
       "namespace": "kafka",
       "kafka": "demo",
-      "kafkaConnect": ["demo-connect"],
+      "kafkaConnect": [{ "name": "demo-connect", "namespace": "kafka-connect" }],
       "schemaRegistryUrl": "http://127.0.0.1:8081",
       "bootstrapServers": ["127.0.0.1:9092"],
       "mcp": ["schema-registry"]

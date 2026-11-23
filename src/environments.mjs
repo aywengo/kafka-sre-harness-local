@@ -26,6 +26,24 @@ function asList(value) {
   return items.map((item) => String(item).trim()).filter(Boolean);
 }
 
+// Each entry is a KafkaConnect CR name, either a bare string (same namespace as
+// the environment) or { name, namespace } (a different namespace, e.g. a
+// Connect cluster that runs apart from the Kafka cluster).
+function asKafkaConnectList(value, defaultNamespace) {
+  if (value == null || value === "") return [];
+  const items = Array.isArray(value) ? value : [value];
+  return items.map((item) => {
+    if (item && typeof item === "object") {
+      const name = String(item.name ?? "").trim();
+      if (!name) throw new Error("A kafkaConnect entry is missing a name.");
+      const namespace = item.namespace ? String(item.namespace).trim() : defaultNamespace;
+      return { name, namespace };
+    }
+    const name = String(item).trim();
+    return name ? { name, namespace: defaultNamespace } : null;
+  }).filter(Boolean);
+}
+
 export function canonicalTrust(value, name) {
   if (value == null || value === "") return "read-only";
   const key = String(value).trim().toLowerCase().replace(/[\s_]+/g, "-");
@@ -47,13 +65,14 @@ function normalize(entry, seen) {
   if (seen.has(name)) throw new Error(`Duplicate environment "${name}".`);
   seen.add(name);
   if (!entry.kubeContext) throw new Error(`Environment ${name} has no kubeContext.`);
+  const namespace = entry.namespace ? String(entry.namespace) : "kafka";
   return {
     name,
     trust: canonicalTrust(entry.trust, name),
     kubeContext: String(entry.kubeContext),
-    namespace: entry.namespace ? String(entry.namespace) : "kafka",
+    namespace,
     kafka: entry.kafka ? String(entry.kafka) : "",
-    kafkaConnect: asList(entry.kafkaConnect),
+    kafkaConnect: asKafkaConnectList(entry.kafkaConnect, namespace),
     schemaRegistryUrl: entry.schemaRegistryUrl ? String(entry.schemaRegistryUrl) : "",
     bootstrapServers: asList(entry.bootstrapServers),
     mcp: asList(entry.mcp).map(normalizeServer),

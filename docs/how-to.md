@@ -120,7 +120,7 @@ Edit `config/clusters.json`. The file is a list of environments. `clusters` is a
       "kubeContext": "kind-lab",
       "namespace": "kafka",
       "kafka": "lab",
-      "kafkaConnect": ["lab-connect"],
+      "kafkaConnect": ["lab-connect", { "name": "lab-connect-bigquery", "namespace": "lab-connect-bigquery" }],
       "schemaRegistryUrl": "http://127.0.0.1:8081",
       "bootstrapServers": ["127.0.0.1:9093"],
       "mcp": ["schema-registry-lab"]
@@ -140,7 +140,11 @@ Edit `config/clusters.json`. The file is a list of environments. `clusters` is a
 }
 ```
 
-`name` is what `--cluster`, a schedule's `cluster`, and the incident's `cluster` field select. `kubeContext` is passed as `kubectl --context`. The CLI does not open the kubeconfig itself. `namespace` defaults to `kafka`. `kafka` is the Strimzi Kafka CR name. When it is set, health reads that CR, pods labeled `strimzi.io/cluster=<kafka>`, and events for that name. `kafkaConnect` is a list of KafkaConnect CR names in the same namespace; for each name, health also reads that KafkaConnect resource and its KafkaConnector resources (labeled `strimzi.io/cluster=<name>`), and reports Ready, replica counts, connector state, and failing tasks. Omit it, or leave it `[]`, to check Kafka only. Leave `schemaRegistryUrl` empty until you want a `GET /subjects` probe. `bootstrapServers` is how a `kafka-*` admin command is tied to this environment. `mcp` is the Pi MCP server id whose tools use this trust. The file is gitignored.
+`name` is what `--cluster`, a schedule's `cluster`, and the incident's `cluster` field select. `kubeContext` is passed as `kubectl --context`. The CLI does not open the kubeconfig itself. `namespace` defaults to `kafka`. `kafka` is the Strimzi Kafka CR name. When it is set, health reads that CR, pods labeled `strimzi.io/cluster=<kafka>`, and events for that name.
+
+`kafkaConnect` is a list of KafkaConnect CR names to also check. Each entry is either a bare string, meaning the KafkaConnect runs in this environment's own `namespace`, or `{ "name": "...", "namespace": "..." }` when the Connect cluster runs in a different namespace from the Kafka cluster, which is common for Strimzi. For each entry, health reads that KafkaConnect resource and its KafkaConnector resources (labeled `strimzi.io/cluster=<name>`) in that entry's namespace, and reports Ready, replica counts, connector state, and failing tasks. Omit `kafkaConnect`, or leave it `[]`, to check Kafka only.
+
+Leave `schemaRegistryUrl` empty until you want a `GET /subjects` probe. `bootstrapServers` is how a `kafka-*` admin command is tied to this environment. `mcp` is the Pi MCP server id whose tools use this trust. The file is gitignored.
 
 A `kubectl get kafkaconnect` or `kubectl get kafkaconnector` command still goes through the write gate like any other kubectl read: `read-only` and `ask` both allow it, since it's a `get`. Nothing extra to configure there.
 

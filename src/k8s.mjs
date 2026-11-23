@@ -106,16 +106,17 @@ function scopeToKafka(list, kafkaName) {
   return { ...list, items: list.items.filter((item) => belongsToKafka(item, kafkaName)) };
 }
 
-function kubeArgs(cluster, rest) {
+function kubeArgs(cluster, rest, namespace) {
   const args = ["--context", cluster.kubeContext];
-  if (cluster.namespace) args.push("-n", cluster.namespace);
+  const ns = namespace ?? cluster.namespace;
+  if (ns) args.push("-n", ns);
   return [...args, ...rest];
 }
 
-async function kubectlJson(cluster, args, execImpl) {
-  const { stdout } = await execImpl("kubectl", kubeArgs(cluster, args), {
-    timeout: 15_000,
-    maxBuffer: 2 * 1024 * 1024,
+async function kubectlJson(cluster, args, execImpl, namespace) {
+  const { stdout } = await execImpl("kubectl", kubeArgs(cluster, args, namespace), {
+    timeout: 20_000,
+    maxBuffer: 16 * 1024 * 1024,
     encoding: "utf8",
   });
   return JSON.parse(stdout);
@@ -131,16 +132,21 @@ export async function collectCluster(cluster, execImpl = execFileAsync) {
   ];
   const summarizers = [summarizeKafka, summarizePods, summarizeEvents];
   const scopeNames = [cluster.kafka, cluster.kafka, cluster.kafka];
+  const namespaces = [cluster.namespace, cluster.namespace, cluster.namespace];
 
-  // One KafkaConnect and one KafkaConnector get per configured Connect cluster name.
-  // Unconfigured environments (the default) make no extra calls.
-  for (const connectName of cluster.kafkaConnect ?? []) {
+  // One KafkaConnect and one KafkaConnector get per configured Connect cluster.
+  // Each entry carries its own namespace, which may differ from the Kafka
+  // cluster's. Unconfigured environments (the default) make no extra calls.
+  for (const connect of cluster.kafkaConnect ?? []) {
+    const ns = connect.namespace ?? cluster.namespace;
     calls.push(["get", "kafkaconnect", "-o", "json"]);
     summarizers.push(summarizeKafkaConnect);
-    scopeNames.push(connectName);
-    calls.push(["get", "kafkaconnector", "-l", `strimzi.io/cluster=${connectName}`, "-o", "json"]);
+    scopeNames.push(connect.name);
+    namespaces.push(ns);
+    calls.push(["get", "kafkaconnector", "-l", `strimzi.io/cluster=${connect.name}`, "-o", "json"]);
     summarizers.push(summarizeKafkaConnector);
     scopeNames.push("");
+    namespaces.push(ns);
   }
 
   const facts = [];
@@ -149,7 +155,7 @@ export async function collectCluster(cluster, execImpl = execFileAsync) {
 
   for (let i = 0; i < calls.length; i += 1) {
     try {
-      const json = scopeToKafka(redact(await kubectlJson(cluster, calls[i], execImpl)), scopeNames[i]);
+      const json = scopeToKafka(redact(await kubectlJson(cluster, calls[i], execImpl, namespaces[i])), scopeNames[i]);
       sawData = true;
       facts.push(...summarizers[i](json));
     } catch (error) {
