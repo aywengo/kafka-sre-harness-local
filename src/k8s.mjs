@@ -34,6 +34,41 @@ export function summarizeKafka(list) {
   });
 }
 
+export function summarizeKafkaConnect(list) {
+  const items = list?.items ?? [];
+  if (items.length === 0) return ["No KafkaConnect resources in this namespace."];
+  return items.map((item) => {
+    const name = item.metadata?.name ?? "(unnamed)";
+    const wantReplicas = item.spec?.replicas ?? "unknown";
+    const haveReplicas = item.status?.replicas ?? "unknown";
+    const conditions = item.status?.conditions ?? [];
+    const ready = conditions.find((c) => c.type === "Ready");
+    const readyText = ready ? `Ready=${ready.status}${ready.reason ? ` (${ready.reason})` : ""}` : "Ready condition missing";
+    const message = ready?.message ? `: ${String(ready.message).slice(0, 240)}` : "";
+    return `KafkaConnect ${name} replicas ${haveReplicas}/${wantReplicas}, ${readyText}${message}`;
+  });
+}
+
+export function summarizeKafkaConnector(list) {
+  const items = list?.items ?? [];
+  if (items.length === 0) return ["No KafkaConnector resources in this namespace."];
+  return items.map((item) => {
+    const name = item.metadata?.name ?? "(unnamed)";
+    const conditions = item.status?.conditions ?? [];
+    const ready = conditions.find((c) => c.type === "Ready");
+    const readyText = ready ? `Ready=${ready.status}${ready.reason ? ` (${ready.reason})` : ""}` : "Ready condition missing";
+    const connectorState = item.status?.connectorStatus?.connector?.state ?? "unknown";
+    const tasks = item.status?.connectorStatus?.tasks ?? [];
+    const failed = tasks.filter((task) => task.state && task.state !== "RUNNING");
+    const taskText = tasks.length === 0
+      ? "no tasks reported"
+      : failed.length === 0
+        ? `tasks ${tasks.length}/${tasks.length} running`
+        : `tasks not ready: ${failed.map((task) => `task-${task.id ?? "?"} ${task.state}`).join("; ")}`;
+    return `KafkaConnector ${name} ${readyText}, connector state ${connectorState}, ${taskText}`;
+  });
+}
+
 export function summarizePods(list) {
   const items = list?.items ?? [];
   if (items.length === 0) return ["No pods matched the Strimzi label."];
@@ -94,15 +129,27 @@ export async function collectCluster(cluster, execImpl = execFileAsync) {
     ["get", "pods", "-l", podLabel, "-o", "json"],
     ["get", "events", "--sort-by=.lastTimestamp", "-o", "json"],
   ];
+  const summarizers = [summarizeKafka, summarizePods, summarizeEvents];
+  const scopeNames = [cluster.kafka, cluster.kafka, cluster.kafka];
+
+  // One KafkaConnect and one KafkaConnector get per configured Connect cluster name.
+  // Unconfigured environments (the default) make no extra calls.
+  for (const connectName of cluster.kafkaConnect ?? []) {
+    calls.push(["get", "kafkaconnect", "-o", "json"]);
+    summarizers.push(summarizeKafkaConnect);
+    scopeNames.push(connectName);
+    calls.push(["get", "kafkaconnector", "-l", `strimzi.io/cluster=${connectName}`, "-o", "json"]);
+    summarizers.push(summarizeKafkaConnector);
+    scopeNames.push("");
+  }
+
   const facts = [];
   const errors = [];
   let sawData = false;
-  const labels = ["kafka", "pods", "events"];
-  const summarizers = [summarizeKafka, summarizePods, summarizeEvents];
 
   for (let i = 0; i < calls.length; i += 1) {
     try {
-      const json = scopeToKafka(redact(await kubectlJson(cluster, calls[i], execImpl)), cluster.kafka);
+      const json = scopeToKafka(redact(await kubectlJson(cluster, calls[i], execImpl)), scopeNames[i]);
       sawData = true;
       facts.push(...summarizers[i](json));
     } catch (error) {

@@ -60,6 +60,19 @@ test("kafka bootstrap servers and mcp servers select the environment", async () 
   assert.equal(prodList.allow, true);
 });
 
+test("kafkaConnect defaults to an empty list and accepts one or many names", () => {
+  const environments = listEnvironments({
+    environments: [
+      { name: "a", kubeContext: "ctx-a" },
+      { name: "b", kubeContext: "ctx-b", kafkaConnect: "connect-cluster" },
+      { name: "c", kubeContext: "ctx-c", kafkaConnect: ["connect-1", "connect-2"] },
+    ],
+  });
+  assert.deepEqual(environments[0].kafkaConnect, []);
+  assert.deepEqual(environments[1].kafkaConnect, ["connect-cluster"]);
+  assert.deepEqual(environments[2].kafkaConnect, ["connect-1", "connect-2"]);
+});
+
 test("trust aliases and the clusters key still load", () => {
   const environments = listEnvironments({
     clusters: [
