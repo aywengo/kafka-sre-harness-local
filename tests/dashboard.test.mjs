@@ -9,6 +9,9 @@ import {
   markSlackReviewed,
   probeModels,
   fetchOpenJiras,
+  findingsCountFrom,
+  severityOf,
+  renderDashboard,
 } from "../src/dashboard.mjs";
 
 const NOW = new Date("2026-11-20T18:00:00.000Z");
@@ -217,4 +220,40 @@ test("dashboard server binds loopback and serves status", async () => {
     () => createDashboardServer({ host: "0.0.0.0", paths }),
     /loopback/,
   );
+});
+
+test("findingsCountFrom reads the count out of an action summary", () => {
+  assert.equal(findingsCountFrom("strimzi-health live findings 0"), 0);
+  assert.equal(findingsCountFrom("strimzi-health live findings 3"), 3);
+  assert.equal(findingsCountFrom(""), 0);
+  assert.equal(findingsCountFrom(undefined), 0);
+});
+
+test("severityOf is green/orange/red/gray from the last action", () => {
+  assert.equal(severityOf({ last: null }), "unknown");
+  assert.equal(severityOf({ last: { ok: false, summary: "strimzi-health unread findings 0" } }), "bad");
+  assert.equal(severityOf({ last: { ok: true, summary: "strimzi-health live findings 0" } }), "ok");
+  assert.equal(severityOf({ last: { ok: true, summary: "strimzi-health live findings 2" } }), "warn");
+});
+
+test("renderDashboard shows a status dot and label per environment", () => {
+  const html = renderDashboard({
+    at: NOW.toISOString(),
+    when: "2026-11-20T18:00:00+00:00",
+    harness: { node: "v20", clusters: "ok", schedules: "ok", state: "ok", memory: "ok", outbox: "ok", slackToken: false, kubectl: true },
+    models: { configured: false, reason: "LOCAL_LLM_BASE_URL is unset.", model: "local", models: [], load: [] },
+    loops: [
+      { environment: "stg", trust: "ask", scheduleId: "stg-health", lastSuccess: "2026-11-20T17:45:00.000Z", due: false, last: { at: "2026-11-20T17:45:00.000Z", summary: "strimzi-health live findings 0", ok: true } },
+      { environment: "prod", trust: "read-only", scheduleId: "prod-health", lastSuccess: "", due: true, last: { at: "2026-11-20T17:00:00.000Z", summary: "strimzi-health live findings 2", ok: true } },
+      { environment: "dev", trust: "allow-all", scheduleId: "", lastSuccess: "", due: false, last: null },
+    ],
+    jira: { configured: false, reason: "unset" },
+    drafts: [],
+    flags: [],
+    proposals: [],
+  });
+  assert.match(html, /All good/);
+  assert.match(html, /Warnings/);
+  assert.match(html, /No check yet/);
+  assert.match(html, /2 findings/);
 });

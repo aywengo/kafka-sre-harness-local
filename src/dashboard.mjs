@@ -327,21 +327,54 @@ export async function collectStatus(options = {}) {
   };
 }
 
+// green: last check read the cluster and found nothing. orange: it read the
+// cluster but found something (findings > 0 in the action summary). red: the
+// cluster could not be read, or a run failed outright. gray: no check yet.
+export function findingsCountFrom(summary) {
+  const match = /findings (\d+)/.exec(summary || "");
+  return match ? Number(match[1]) : 0;
+}
+
+export function severityOf(row) {
+  if (!row.last) return "unknown";
+  if (row.last.ok === false) return "bad";
+  if (findingsCountFrom(row.last.summary) > 0) return "warn";
+  return "ok";
+}
+
+const SEVERITY = {
+  ok: { dot: "badge-ok", label: "All good" },
+  warn: { dot: "badge-warn", label: "Warnings" },
+  bad: { dot: "badge-bad", label: "Incident" },
+  unknown: { dot: "badge-unknown", label: "No check yet" },
+};
+
 export function renderDashboard(status) {
   const harness = status.harness;
   const models = status.models;
   const jira = status.jira;
   const trustClass = { "read-only": "badge-ok", ask: "badge-warn", "allow-all": "badge-bad" };
+
+  const summaryChips = status.loops.length
+    ? status.loops.map((row) => {
+      const severity = SEVERITY[severityOf(row)];
+      return `<span class="chip"><span class="dot ${severity.dot}"></span>${escapeHtml(row.environment)}${row.scheduleId ? ` <span class="dim">· ${escapeHtml(row.scheduleId)}</span>` : ""}</span>`;
+    }).join("")
+    : '<span class="dim">No environments loaded.</span>';
+
   const loopRows = status.loops.length
     ? status.loops.map((row) => {
+      const severity = SEVERITY[severityOf(row)];
+      const findings = row.last ? findingsCountFrom(row.last.summary) : 0;
+      const statusCell = `<span class="status"><span class="dot ${severity.dot}"></span>${escapeHtml(severity.label)}</span>`;
       const last = row.last
-        ? `${escapeHtml(row.last.at)} ${escapeHtml(row.last.summary)}${row.last.ok === false ? ' <span class="badge badge-bad">failed</span>' : ""}`
+        ? `${escapeHtml(row.last.at)} · ${escapeHtml(row.last.summary)}${row.last.ok === false ? ' <span class="badge badge-bad">failed</span>' : findings > 0 ? ` <span class="badge badge-warn">${findings} finding${findings === 1 ? "" : "s"}</span>` : ""}`
         : '<span class="dim">no action yet</span>';
       const trustBadge = `<span class="badge ${trustClass[row.trust] || "badge-warn"}">${escapeHtml(row.trust)}</span>`;
       const dueBadge = row.due ? '<span class="badge badge-warn">due</span>' : '<span class="badge badge-ok">waiting</span>';
-      return `<tr><td>${escapeHtml(row.environment)}</td><td>${trustBadge}</td><td>${escapeHtml(row.scheduleId || "-")}</td><td>${escapeHtml(row.lastSuccess || "-")}</td><td>${dueBadge}</td><td>${last}</td></tr>`;
+      return `<tr><td>${statusCell}</td><td>${escapeHtml(row.environment)}</td><td>${trustBadge}</td><td>${escapeHtml(row.scheduleId || "-")}</td><td>${escapeHtml(row.lastSuccess || "-")}</td><td>${dueBadge}</td><td>${last}</td></tr>`;
     }).join("")
-    : `<tr><td colspan="6">No environments loaded.</td></tr>`;
+    : `<tr><td colspan="7">No environments loaded.</td></tr>`;
   const modelList = models.models?.length
     ? models.models.map((id) => `<li>${escapeHtml(id)}${id === models.model ? " (configured)" : ""}</li>`).join("")
     : "<li>(none)</li>";
@@ -464,7 +497,23 @@ export function renderDashboard(status) {
     .badge-ok { color: var(--ok); background: var(--ok-bg); }
     .badge-warn { color: var(--warn); background: var(--warn-bg); }
     .badge-bad { color: var(--bad); background: var(--bad-bg); }
+    .badge-unknown { color: CanvasText; background: color-mix(in srgb, CanvasText 12%, transparent); }
     .dim { opacity: .6; }
+    .dot {
+      display: inline-block; width: .55rem; height: .55rem; border-radius: 50%;
+      margin-right: .4rem; vertical-align: middle;
+    }
+    .dot.badge-ok { background: var(--ok); }
+    .dot.badge-warn { background: var(--warn); }
+    .dot.badge-bad { background: var(--bad); }
+    .dot.badge-unknown { background: color-mix(in srgb, CanvasText 35%, transparent); }
+    .status { display: inline-flex; align-items: center; font-weight: 600; font-size: .85rem; }
+    .chips { display: flex; flex-wrap: wrap; gap: .5rem; margin-bottom: 1rem; }
+    .chip {
+      display: inline-flex; align-items: center;
+      font-size: .82rem; padding: .3rem .65rem; border-radius: 999px;
+      border: 1px solid var(--border); background: color-mix(in srgb, CanvasText 3%, transparent);
+    }
     .draft {
       border: 1px solid var(--border); border-radius: var(--radius);
       padding: .85rem 1rem; margin: 0 0 .85rem;
@@ -517,8 +566,9 @@ export function renderDashboard(status) {
 
   <section class="wide">
     <h2>Environment loops</h2>
+    <div class="chips">${summaryChips}</div>
     <table>
-      <thead><tr><th>Environment</th><th>Trust</th><th>Schedule</th><th>Last success</th><th>Due</th><th>Last action</th></tr></thead>
+      <thead><tr><th>Status</th><th>Environment</th><th>Trust</th><th>Schedule</th><th>Last success</th><th>Due</th><th>Last action</th></tr></thead>
       <tbody>${loopRows}</tbody>
     </table>
   </section>
