@@ -183,6 +183,7 @@ environments [--config config/clusters.json]
 slack [--config config/clusters.json] [--no-llm] [--watch]
 gate [--config config/clusters.json] -- kubectl …
 memory [--limit 20]
+memory flag|curate|accept …
 dashboard [--port 4173]
 ```
 

@@ -32,7 +32,7 @@ It writes `.state/schedules.json` by renaming a temp file into place. It stores 
 
 ## Where does the harness remember what it did?
 
-In `memory/`, which is gitignored. Each UTC month has `memory/actions/<YYYY-MM>/log.jsonl`. `memory/actions/index.json` lists the months. `memory/index.json` points at that index, at `memory/decisions.jsonl`, and at `memory/agent.md`. Decisions are architecture or infra choices. `agent.md` is how the agent should work next time. `node src/cli.mjs memory` prints the newest lines. The example shape is `examples/memory/`.
+In `memory/`, which is gitignored. Each UTC month has `memory/actions/<YYYY-MM>/log.jsonl`. `memory/actions/index.json` lists the months. `memory/index.json` points at that index, at `memory/decisions.jsonl`, `memory/flags.jsonl`, `memory/proposals/`, and `memory/agent.md`. Decisions are architecture or infra choices. Flags record missing or wrong knowledge and skill ideas. `memory curate` turns open flags into proposals. `memory accept <id>` creates a new skill directory after you name the id. `agent.md` is how the agent should work next time. `node src/cli.mjs memory` prints the newest lines. The example shape is `examples/memory/`.
 
 ## Is there a GUI?
 

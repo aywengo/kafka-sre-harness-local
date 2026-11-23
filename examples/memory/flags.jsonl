@@ -1,0 +1,1 @@
+{"id":"2026-11-20T17-15-00-000Z-gap-under-replication-count","at":"2026-11-20T17:15:00.000Z","kind":"gap","title":"under-replication count","detail":"The report does not include broker under-replicated partition counts.","status":"proposed","proposal":"2026-11-20T17-15-00-000Z-gap-under-replication-count.md","environment":"demo"}

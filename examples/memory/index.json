@@ -1,5 +1,7 @@
 {
   "actions": "actions/index.json",
   "decisions": "decisions.jsonl",
-  "agent": "agent.md"
+  "agent": "agent.md",
+  "flags": "flags.jsonl",
+  "proposals": "proposals/"
 }

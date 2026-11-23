@@ -1,12 +1,15 @@
 import assert from "node:assert/strict";
-import { mkdtemp, readFile } from "node:fs/promises";
+import { access, mkdir, mkdtemp, readFile, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import test from "node:test";
 import {
+  acceptProposal,
   addAgentNote,
   appendAction,
   appendDecision,
+  appendFlag,
+  curateFlags,
   memoryPaths,
   scrub,
   showMemory,
@@ -80,5 +83,61 @@ test("actions land in a month folder and the indexes point at them", async () =>
   await assert.rejects(
     () => appendDecision(dir, { topic: "yolo", title: "a", decision: "b", because: "c" }),
     /architecture or infra/,
+  );
+});
+
+test("flag curate and accept create a new skill without overwriting protected ones", async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), "kafka-sre-factory-"));
+  const repoRoot = await mkdtemp(path.join(tmpdir(), "kafka-sre-repo-"));
+  await mkdir(path.join(repoRoot, ".claude", "skills"), { recursive: true });
+  await mkdir(path.join(repoRoot, ".pi", "skills"), { recursive: true });
+
+  const flag = await appendFlag(dir, {
+    kind: "skill",
+    title: "rolling-update-check",
+    detail: "Check Strimzi rolling update progress from pod Ready conditions.",
+  }, NOW);
+  assert.equal(flag.status, "open");
+  assert.match(flag.id, /skill-rolling-update-check$/);
+
+  const created = await curateFlags(dir, { now: NOW, noLlm: true });
+  assert.equal(created.length, 1);
+  assert.equal(created[0].target, ".claude/skills/rolling-update-check");
+  const proposal = await readFile(path.join(dir, "proposals", `${flag.id}.md`), "utf8");
+  assert.match(proposal, /Target: \.claude\/skills\/rolling-update-check/);
+  assert.match(proposal, /Check Strimzi rolling update/);
+  const shown = await showMemory(dir, 10);
+  assert.match(shown, /## Flags/);
+  assert.match(shown, /proposed skill/);
+  assert.match(shown, /## Proposals/);
+
+  const accepted = await acceptProposal(dir, flag.id, { repoRoot, now: NOW });
+  assert.equal(accepted.target, ".claude/skills/rolling-update-check");
+  await access(path.join(repoRoot, ".claude", "skills", "rolling-update-check", "SKILL.md"));
+
+  await appendFlag(dir, {
+    kind: "skill",
+    title: "kafka-sre",
+    detail: "Must not overwrite the driver skill.",
+  }, NOW);
+  const protectedCreated = await curateFlags(dir, { now: NOW, noLlm: true });
+  assert.equal(protectedCreated.length, 1);
+  await assert.rejects(
+    () => acceptProposal(dir, protectedCreated[0].id, { repoRoot, now: NOW }),
+    /protected skill/,
+  );
+
+  await appendFlag(dir, {
+    kind: "gap",
+    title: "under-replication count",
+    detail: "The report does not include broker under-replicated partition counts.",
+  }, NOW);
+  const gap = await curateFlags(dir, { now: NOW, noLlm: true });
+  assert.equal(gap[0].target.startsWith(".pi/skills/"), true);
+
+  await writeFile(path.join(dir, "proposals", "evil.md"), "Target: ../etc/passwd\n", "utf8");
+  await assert.rejects(
+    () => acceptProposal(dir, "evil", { repoRoot, now: NOW }),
+    /Target under \.claude\/skills or \.pi\/skills|invalid/,
   );
 });

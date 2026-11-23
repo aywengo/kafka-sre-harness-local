@@ -1,6 +1,6 @@
 ---
 name: kafka-sre
-description: Drive the local Strimzi on-call CLI. Use when triaging an incident file, running a health check, listing environments and trust, classifying a kubectl or Kafka command, polling Slack drafts, running a schedule tick, reading harness memory, or opening the local dashboard.
+description: Drive the local Strimzi on-call CLI. Use when triaging an incident file, running a health check, listing environments and trust, classifying a kubectl or Kafka command, polling Slack drafts, running a schedule tick, reading harness memory, flagging knowledge gaps, curating skill proposals, or opening the local dashboard.
 ---
 
 # Kafka SRE CLI
@@ -17,12 +17,14 @@ Read it before answering.
 node src/cli.mjs memory --limit 10
 ```
 
-`memory/` is gitignored. `memory/index.json` names the three stores. The shape is in `examples/memory/`.
+`memory/` is gitignored. `memory/index.json` names the stores. The shape is in `examples/memory/`.
 
 | Store | Path | What it holds |
 | --- | --- | --- |
 | Actions | `memory/actions/<YYYY-MM>/log.jsonl`, listed by `memory/actions/index.json` | What the CLI did. A month folder holds that month's log. triage, health, tick, gate, and slack append a line. |
 | Decisions | `memory/decisions.jsonl` | An architecture or infra choice, recorded after the operator confirms it. |
+| Flags | `memory/flags.jsonl` | Missing or wrong knowledge (`gap`, `wrong`) and skill ideas (`skill`). |
+| Proposals | `memory/proposals/<id>.md` | Curated skill drafts. Accept only after the operator names the id. |
 | Agent | `memory/agent.md` | How this agent should work next time. Preferences and lessons. |
 
 The month id is UTC, the same month as the `at` field. `memory show` reads the newest month and walks backward only when the limit asks for more.
@@ -30,7 +32,12 @@ The month id is UTC, the same month as the `at` field. `memory show` reads the n
 ```bash
 node src/cli.mjs memory decision --topic infra --title "..." --decision "..." --because "..." --environment prod
 node src/cli.mjs memory agent --add "Paste Findings. Leave the Model section in the outbox."
+node src/cli.mjs memory flag --kind gap --title "..." --detail "..."
+node src/cli.mjs memory curate --no-llm
+node src/cli.mjs memory accept <id>
 ```
+
+When a check, field, or procedure is missing or wrong, record `memory flag` and keep working from the report. Do not edit skill files in that turn. Propose a new skill with `--kind skill`. Run `memory curate` when the operator asks. Run `memory accept` only after the operator names the proposal id. Accept creates a new directory under `.claude/skills` or `.pi/skills` and never overwrites `kafka-sre`, `strimzi-health`, `consumer-lag`, `schema-change`, or `incident-triage`.
 
 Cluster names, decisions, and working notes stay in this directory. Leave them out of any hosted or home-directory agent memory. The CLI scrubs tokens, PEM bodies, and webhook URLs before it writes.
 
@@ -54,13 +61,16 @@ A missing `config/clusters.json` stops the live commands. Say the file is missin
 | Slack DMs and @mentions | `node src/cli.mjs slack --config config/clusters.json --no-llm` |
 | Due schedules | `node src/cli.mjs tick --config config/clusters.json --no-llm` |
 | Recent memory | `node src/cli.mjs memory --limit 10` |
+| Flag a knowledge gap | `node src/cli.mjs memory flag --kind gap\|wrong\|skill --title "..." --detail "..."` |
+| Curate open flags | `node src/cli.mjs memory curate --no-llm` |
+| Accept a skill proposal | `node src/cli.mjs memory accept <id>` |
 | Local dashboard | `node src/cli.mjs dashboard` |
 
 `--no-llm` stays on unless the operator asked for the local model. The Model section restates the facts above it.
 
 ## Dashboard
 
-`dashboard` listens on `http://127.0.0.1:4173/` only. Open that page for harness health, local models, environment loop results, open Jiras, and Slack drafts waiting for review. Leave drafts unsent until the operator marks them reviewed on the page.
+`dashboard` listens on `http://127.0.0.1:4173/` only. Open that page for harness health, local models, environment loop results, open Jiras, knowledge flags and proposals, and Slack drafts waiting for review. Leave drafts unsent until the operator marks them reviewed on the page. Accept proposals from the CLI.
 
 ## Jira credentials
 

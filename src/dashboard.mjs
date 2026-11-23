@@ -3,7 +3,7 @@ import http from "node:http";
 import path from "node:path";
 import { listEnvironments } from "./environments.mjs";
 import { isLocalModelUrl } from "./llm.mjs";
-import { readRecentActions } from "./memory.mjs";
+import { listOpenFlags, listPendingProposals, readRecentActions } from "./memory.mjs";
 import { dueSchedules } from "./schedule.mjs";
 import { formatWarsaw } from "./time.mjs";
 
@@ -293,11 +293,13 @@ export async function collectStatus(options = {}) {
     }
   }
 
-  const [models, jira, drafts, kubectl] = await Promise.all([
+  const [models, jira, drafts, kubectl, flags, proposals] = await Promise.all([
     probeModels(env, fetchImpl),
     fetchOpenJiras(env, fetchImpl),
     listSlackDrafts(outboxPath),
     kubectlOnPath(),
+    memoryPath && await readable(memoryPath) ? listOpenFlags(memoryPath) : [],
+    memoryPath && await readable(memoryPath) ? listPendingProposals(memoryPath) : [],
   ]);
 
   return {
@@ -317,6 +319,8 @@ export async function collectStatus(options = {}) {
     loops,
     jira,
     drafts,
+    flags,
+    proposals,
   };
 }
 
@@ -356,6 +360,12 @@ export function renderDashboard(status) {
   <button type="button" data-draft="${escapeHtml(draft.file)}">Mark reviewed</button>
 </article>`).join("")
     : "<p>No drafts waiting for review.</p>";
+  const flagRows = (status.flags ?? []).length
+    ? status.flags.map((row) => `<tr><td>${escapeHtml(row.status)}</td><td>${escapeHtml(row.kind)}</td><td>${escapeHtml(row.title)}</td><td>${escapeHtml(row.id)}</td></tr>`).join("")
+    : `<tr><td colspan="4">No open flags.</td></tr>`;
+  const proposalRows = (status.proposals ?? []).length
+    ? status.proposals.map((row) => `<tr><td>${escapeHtml(row.id)}</td><td>${escapeHtml(row.target || "-")}</td><td>${escapeHtml(row.title)}</td></tr>`).join("")
+    : `<tr><td colspan="3">No pending proposals.</td></tr>`;
 
   return `<!doctype html>
 <html lang="en">
@@ -418,6 +428,20 @@ export function renderDashboard(status) {
       <thead><tr><th>Key</th><th>Summary</th><th>Status</th><th>Updated</th></tr></thead>
       <tbody>${jiraRows}</tbody>
     </table>
+  </section>
+
+  <section>
+    <h2>Knowledge flags</h2>
+    <table>
+      <thead><tr><th>Status</th><th>Kind</th><th>Title</th><th>Id</th></tr></thead>
+      <tbody>${flagRows}</tbody>
+    </table>
+    <h3>Proposals</h3>
+    <table>
+      <thead><tr><th>Id</th><th>Target</th><th>Title</th></tr></thead>
+      <tbody>${proposalRows}</tbody>
+    </table>
+    <p class="meta">Accept a proposal from the CLI: <code>node src/cli.mjs memory accept &lt;id&gt;</code></p>
   </section>
 
   <section>

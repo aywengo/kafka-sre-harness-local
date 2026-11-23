@@ -1,5 +1,6 @@
-import { appendFile, mkdir, readdir, readFile, rename, writeFile } from "node:fs/promises";
+import { access, appendFile, mkdir, readdir, readFile, rename, writeFile } from "node:fs/promises";
 import path from "node:path";
+import { summarize } from "./llm.mjs";
 import { formatWarsaw } from "./time.mjs";
 
 const PEM = /-----BEGIN [A-Z0-9 ]{1,40}-----[\s\S]*?-----END [A-Z0-9 ]{1,40}-----/g;
@@ -7,6 +8,15 @@ const SECRET_FLAG = /(--(?:token|password|kubeconfig|client-key|client-certifica
 const WEBHOOK = /https?:\/\/\S*(?:hooks\.slack\.com|webhook\.office\.com|outlook\.office\.com\/webhook)\S*/gi;
 const SLACK_TOKEN = /\bxox[baprs]-[A-Za-z0-9-]+\b/g;
 const MONTH = /^\d{4}-\d{2}$/;
+const FLAG_KINDS = new Set(["gap", "wrong", "skill"]);
+const SKILL_NAME = /^[a-z0-9]+(?:-[a-z0-9]+)*$/;
+const PROTECTED_SKILLS = new Set([
+  "kafka-sre",
+  "strimzi-health",
+  "consumer-lag",
+  "schema-change",
+  "incident-triage",
+]);
 
 const TOPICS = {
   architecture: "architecture",
@@ -18,6 +28,8 @@ const ROOT_INDEX = {
   actions: "actions/index.json",
   decisions: "decisions.jsonl",
   agent: "agent.md",
+  flags: "flags.jsonl",
+  proposals: "proposals/",
 };
 
 export function scrub(value) {
@@ -35,7 +47,212 @@ export function memoryPaths(dir) {
     actionsIndex: path.join(dir, "actions", "index.json"),
     decisions: path.join(dir, "decisions.jsonl"),
     agent: path.join(dir, "agent.md"),
+    flags: path.join(dir, "flags.jsonl"),
+    proposals: path.join(dir, "proposals"),
   };
+}
+
+function slug(value) {
+  return scrub(value)
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, "-")
+    .replace(/^-+|-+$/g, "")
+    .slice(0, 48) || "note";
+}
+
+function flagId(kind, title, now) {
+  const stamp = now.toISOString().replace(/[:.]/g, "-");
+  return `${stamp}-${kind}-${slug(title)}`.slice(0, 120);
+}
+
+async function writeJournal(file, rows) {
+  await mkdir(path.dirname(file), { recursive: true });
+  const tmp = `${file}.tmp`;
+  await writeFile(tmp, `${rows.map((row) => JSON.stringify(row)).join("\n")}${rows.length ? "\n" : ""}`, "utf8");
+  await rename(tmp, file);
+}
+
+export async function appendFlag(dir, fields, now = new Date()) {
+  const kind = String(fields.kind || "").trim().toLowerCase();
+  if (!FLAG_KINDS.has(kind)) throw new Error("A flag kind is gap, wrong, or skill.");
+  const title = scrub(fields.title || "").trim();
+  const detail = scrub(fields.detail || "").trim();
+  if (!title || !detail) throw new Error("A flag needs --title and --detail.");
+  const entry = {
+    id: flagId(kind, title, now),
+    at: now.toISOString(),
+    kind,
+    title,
+    detail,
+    status: "open",
+    proposal: "",
+    environment: scrub(fields.environment || ""),
+  };
+  await appendLine(memoryPaths(dir).flags, entry);
+  await ensureRootIndex(dir);
+  return entry;
+}
+
+function skillTarget(kind, title) {
+  const name = slug(title);
+  const root = kind === "skill" ? ".claude/skills" : ".pi/skills";
+  return `${root}/${name}`;
+}
+
+function proposalMarkdown(flag, body, target) {
+  const name = path.basename(target);
+  const description = scrub(flag.title).slice(0, 200);
+  const steps = body.trim() || flag.detail;
+  return [
+    "---",
+    `name: ${name}`,
+    `description: ${description}`,
+    "---",
+    "",
+    `# ${flag.title}`,
+    "",
+    `Target: ${target}`,
+    `Flag: ${flag.id}`,
+    `Kind: ${flag.kind}`,
+    "",
+    "## Steps",
+    "",
+    steps,
+    "",
+  ].join("\n");
+}
+
+async function proposalBody(flag, actions, options) {
+  const packet = [
+    `Flag kind: ${flag.kind}`,
+    `Title: ${flag.title}`,
+    `Detail: ${flag.detail}`,
+    "Recent actions:",
+    ...actions.slice(-5).map((row) => `- ${row.at} ${row.kind} ${row.environment}: ${row.summary}`),
+    "Restate only the gap or skill idea as short steps. Do not invent kubectl flags or commands.",
+  ].join("\n");
+  if (options.noLlm) {
+    return [
+      `1. Record what was missing or wrong: ${flag.detail}`,
+      "2. Confirm the facts against a tool result before quoting them.",
+      "3. Keep the procedure in this skill after the operator accepts the proposal.",
+    ].join("\n");
+  }
+  const model = await summarize(packet, options.llm ?? {});
+  if (model.used && model.text.trim()) return model.text.trim();
+  return [
+    `1. Record what was missing or wrong: ${flag.detail}`,
+    "2. Confirm the facts against a tool result before quoting them.",
+    `3. Model was unused (${model.reason || "skipped"}).`,
+  ].join("\n");
+}
+
+export async function curateFlags(dir, options = {}) {
+  const files = memoryPaths(dir);
+  const flags = await readJournal(files.flags);
+  const actions = await readRecentActions(dir, 20);
+  const now = options.now ?? new Date();
+  const created = [];
+  await mkdir(files.proposals, { recursive: true });
+  for (let i = 0; i < flags.length; i += 1) {
+    const flag = flags[i];
+    if (flag.status !== "open") continue;
+    const target = skillTarget(flag.kind, flag.title);
+    const body = await proposalBody(flag, actions, options);
+    const markdown = proposalMarkdown(flag, body, target);
+    const proposalFile = path.join(files.proposals, `${flag.id}.md`);
+    await writeFile(proposalFile, markdown, "utf8");
+    flags[i] = { ...flag, status: "proposed", proposal: `${flag.id}.md`, curatedAt: now.toISOString() };
+    created.push({ id: flag.id, file: proposalFile, target });
+  }
+  await writeJournal(files.flags, flags);
+  await ensureRootIndex(dir);
+  return created;
+}
+
+export function parseProposalTarget(markdown) {
+  const match = String(markdown).match(/^Target:\s*(\.(?:claude|pi)\/skills\/[a-z0-9]+(?:-[a-z0-9]+)*)\s*$/m);
+  return match ? match[1] : "";
+}
+
+export async function acceptProposal(dir, id, options = {}) {
+  const proposalId = String(id || "").trim();
+  if (!proposalId) throw new Error("memory accept needs a proposal id.");
+  if (proposalId.includes("/") || proposalId.includes("..") || proposalId.includes("\\")) {
+    throw new Error("Proposal id is invalid.");
+  }
+  const files = memoryPaths(dir);
+  const proposalPath = path.join(files.proposals, `${proposalId}.md`);
+  const markdown = await readFile(proposalPath, "utf8");
+  const target = parseProposalTarget(markdown);
+  if (!target) throw new Error("Proposal is missing a Target under .claude/skills or .pi/skills.");
+  const parts = target.split("/");
+  const tree = parts[0];
+  const name = parts[2];
+  if ((tree !== ".claude" && tree !== ".pi") || parts[1] !== "skills" || !SKILL_NAME.test(name)) {
+    throw new Error("Proposal target is invalid.");
+  }
+  if (PROTECTED_SKILLS.has(name)) {
+    throw new Error(`Refusing to overwrite protected skill ${name}.`);
+  }
+  const repoRoot = options.repoRoot || path.resolve(dir, "..");
+  const skillDir = path.resolve(repoRoot, target);
+  const allowedRoots = [
+    path.resolve(repoRoot, ".claude", "skills"),
+    path.resolve(repoRoot, ".pi", "skills"),
+  ];
+  if (!allowedRoots.some((root) => skillDir.startsWith(`${root}${path.sep}`))) {
+    throw new Error("Proposal target is outside the skill trees.");
+  }
+  try {
+    await access(skillDir);
+    throw new Error(`Skill ${name} already exists.`);
+  } catch (error) {
+    if (error.message?.includes("already exists")) throw error;
+    if (error.code !== "ENOENT") throw error;
+  }
+  await mkdir(skillDir, { recursive: true });
+  await writeFile(path.join(skillDir, "SKILL.md"), markdown, "utf8");
+  const flags = await readJournal(files.flags);
+  let found = false;
+  for (let i = 0; i < flags.length; i += 1) {
+    if (flags[i].id !== proposalId && flags[i].proposal !== `${proposalId}.md`) continue;
+    flags[i] = { ...flags[i], status: "accepted", acceptedAt: (options.now ?? new Date()).toISOString() };
+    found = true;
+  }
+  if (found) await writeJournal(files.flags, flags);
+  await ensureRootIndex(dir);
+  return { target, skillDir };
+}
+
+export async function listOpenFlags(dir) {
+  return (await readJournal(memoryPaths(dir).flags)).filter((row) => row.status === "open" || row.status === "proposed");
+}
+
+export async function listPendingProposals(dir) {
+  const files = memoryPaths(dir);
+  let names = [];
+  try {
+    names = await readdir(files.proposals);
+  } catch (error) {
+    if (error.code === "ENOENT") return [];
+    throw error;
+  }
+  const pending = [];
+  for (const name of names.sort().reverse()) {
+    if (!name.endsWith(".md")) continue;
+    const text = await readFile(path.join(files.proposals, name), "utf8");
+    const flags = await readJournal(files.flags);
+    const flag = flags.find((row) => row.proposal === name || `${row.id}.md` === name);
+    if (flag && flag.status === "accepted") continue;
+    pending.push({
+      id: name.replace(/\.md$/, ""),
+      file: name,
+      target: parseProposalTarget(text),
+      title: (text.match(/^#\s+(.+)$/m) || [])[1] || name,
+    });
+  }
+  return pending;
 }
 
 export function actionMonth(date) {
@@ -230,16 +447,43 @@ export function formatDecisions(rows, limit) {
   return lines;
 }
 
+export function formatFlags(rows, limit) {
+  const slice = rows.filter((row) => row.status === "open" || row.status === "proposed").slice(-limit);
+  if (slice.length === 0) return ["## Flags", "", "(none)", ""];
+  const lines = ["## Flags", ""];
+  for (const row of slice) {
+    lines.push(`- ${when(row.at)} ${row.status} ${row.kind}: ${row.title}`);
+    lines.push(`  ${row.id}`);
+    if (row.detail) lines.push(`  ${row.detail}`);
+  }
+  lines.push("");
+  return lines;
+}
+
+export function formatProposals(rows) {
+  if (rows.length === 0) return ["## Proposals", "", "(none)", ""];
+  const lines = ["## Proposals", ""];
+  for (const row of rows) {
+    lines.push(`- ${row.id}${row.target ? ` → ${row.target}` : ""}: ${row.title}`);
+  }
+  lines.push("");
+  return lines;
+}
+
 export async function showMemory(dir, limit) {
   const files = memoryPaths(dir);
-  const [actions, decisions, agent] = await Promise.all([
+  const [actions, decisions, agent, flags, proposals] = await Promise.all([
     readRecentActions(dir, limit),
     readJournal(files.decisions),
     readAgent(files.agent),
+    readJournal(files.flags),
+    listPendingProposals(dir),
   ]);
   const lines = [
     ...formatActions(actions, limit),
     ...formatDecisions(decisions, limit),
+    ...formatFlags(flags, limit),
+    ...formatProposals(proposals),
     "## Agent",
     "",
     agent.trim() || "(none)",

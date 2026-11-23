@@ -71,7 +71,7 @@ flowchart TB
 | Report, including incident text and up to 15 subject names | `outbox/*.md` | `deliver` includes `slack` or `teams` and the webhook is allowed, or you send the `.eml` yourself |
 | Slack DMs, @mentions, and thread replies | `outbox/slack-*.md` drafts, `Status: not sent` | You paste a draft back into Slack yourself |
 | Last success time | `.state/schedules.json` | You copy the file somewhere else |
-| Action log, infra and architecture decisions, agent notes | `memory/`, gitignored. Actions are `memory/actions/<YYYY-MM>/log.jsonl` | You copy the directory somewhere else |
+| Action log, infra and architecture decisions, flags, skill proposals, agent notes | `memory/`, gitignored. Actions are `memory/actions/<YYYY-MM>/log.jsonl` | You copy the directory somewhere else |
 | Model prompt | POST to a loopback `/chat/completions` | `LOCAL_LLM_ALLOW_REMOTE=1` and the URL is not loopback |
 
 Webhook posts set `redirect: "error"`. The model call does too. Webhook URLs are read from the environment and are not written into the report.
@@ -131,7 +131,7 @@ Brokers stay disabled until their environment is known. `kafka-sre-agents` is no
 | `src/clusters.mjs` | JSON load and environment lookup |
 | `src/environments.mjs` | Trust levels and which environment a command hits |
 | `src/policy.mjs` | Shared allow / confirm / block rules |
-| `src/memory.mjs` | Month action logs, decision journal, agent notes |
+| `src/memory.mjs` | Month action logs, decision journal, flags, skill proposals, agent notes |
 | `src/dashboard.mjs` | Loopback status page: harness, models, loops, Jira, Slack drafts |
 
 ## Deliberately absent

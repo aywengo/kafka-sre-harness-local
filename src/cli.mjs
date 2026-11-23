@@ -6,9 +6,12 @@ import { loadJson } from "./clusters.mjs";
 import { listenDashboard } from "./dashboard.mjs";
 import { enforceShell, listEnvironments } from "./environments.mjs";
 import {
+  acceptProposal,
   addAgentNote,
   appendAction,
   appendDecision,
+  appendFlag,
+  curateFlags,
   showMemory,
 } from "./memory.mjs";
 import { classifyShell } from "./policy.mjs";
@@ -123,7 +126,7 @@ async function main() {
   clusters --config config/clusters.example.json
   slack [--config config/clusters.json] [--state .state/slack.json] [--no-llm] [--watch]
   gate [--config config/clusters.json] -- kubectl get kafka -n kafka
-  memory [actions|decisions|agent|decision] [--memory memory]
+  memory [show|flag|curate|accept|decision|agent] [--memory memory]
   dashboard [--port 4173] [--config config/clusters.json]
 
 Each environment has trust read-only, ask, or allow-all. Times in reports are
@@ -131,7 +134,7 @@ Europe/Warsaw with a numeric offset. Slack, Teams, and email stay off unless
 the schedule lists them and the matching environment variable is set.
 The slack command reads DMs and @mentions only when SLACK_TOKEN is set, and
 it writes drafts locally.
-Actions, architecture and infra decisions, and agent notes stay in memory/.
+Actions, decisions, knowledge flags, skill proposals, and agent notes stay in memory/.
 The dashboard listens on 127.0.0.1 only.
 Real routes stay in config/clusters.json and config/schedules.json.
 `);
@@ -197,7 +200,39 @@ Real routes stay in config/clusters.json and config/schedules.json.
       process.stdout.write("agent: written\n");
       return;
     }
-    throw new Error(`Unknown memory command "${sub}". Try memory, memory decision, or memory agent.`);
+    if (sub === "flag") {
+      const entry = await appendFlag(dir, {
+        kind: flags.kind,
+        title: flags.title,
+        detail: flags.detail,
+        environment: flags.environment || "",
+      }, when);
+      process.stdout.write(`${entry.id} ${entry.kind}: ${entry.title}\n`);
+      return;
+    }
+    if (sub === "curate") {
+      const created = await curateFlags(dir, {
+        now: when,
+        noLlm: Boolean(flags["no-llm"]),
+      });
+      if (created.length === 0) {
+        process.stderr.write("memory: no open flags\n");
+        return;
+      }
+      for (const item of created) process.stdout.write(`${item.id} → ${item.target}\n`);
+      return;
+    }
+    if (sub === "accept") {
+      const id = positionals[1];
+      if (!id) throw new Error("memory accept needs a proposal id.");
+      const result = await acceptProposal(dir, id, {
+        now: when,
+        repoRoot: path.resolve("."),
+      });
+      process.stdout.write(`accepted ${result.target}\n`);
+      return;
+    }
+    throw new Error(`Unknown memory command "${sub}". Try memory, memory flag, memory curate, or memory accept.`);
   }
 
   if (cmd === "dashboard") {

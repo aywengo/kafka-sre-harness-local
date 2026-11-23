@@ -31,6 +31,7 @@ The page is `http://127.0.0.1:4173/`. It binds only to loopback. Panels:
 - Environment loops: trust, last schedule success, whether a schedule is due, and the newest `health` or `tick` action from `memory/`.
 - Open Jiras: off until `JIRA_BASE_URL`, `JIRA_EMAIL`, and `JIRA_API_TOKEN` are set. Then one `POST /rest/api/3/search/jql`. Optional `JIRA_JQL` overrides the default assignee filter. Create an API token in Atlassian account security settings. Do not read Chrome cookies or cache.
 - Slack drafts: every `outbox/slack-*.md` with `Status: not sent`. **Mark reviewed** rewrites that line to `Status: reviewed`. It does not post to Slack.
+- Knowledge flags and proposals: open flags and pending proposals from `memory/`. Accept stays on the CLI.
 
 ## Use OpenCode or Claude Code
 
@@ -50,10 +51,14 @@ memory/index.json
 memory/actions/index.json
 memory/actions/2026-11/log.jsonl
 memory/decisions.jsonl
+memory/flags.jsonl
+memory/proposals/<id>.md
 memory/agent.md
 ```
 
-`memory/index.json` points at the other three. Action logs are one file per UTC month. `memory/actions/index.json` lists those months, the line count, and the newest timestamp. A 15-minute tick stays inside that month file. Decisions are architecture or infra choices. `agent.md` is the agent's own working notes.
+`memory/index.json` points at the stores. Action logs are one file per UTC month. `memory/actions/index.json` lists those months, the line count, and the newest timestamp. A 15-minute tick stays inside that month file. Decisions are architecture or infra choices. `agent.md` is the agent's own working notes.
+
+The knowledge factory loop is flag → curate → accept:
 
 ```bash
 node src/cli.mjs memory --limit 10
@@ -61,7 +66,13 @@ node src/cli.mjs memory decision --topic infra --title "Keep prod read-only" \
   --decision "prod stays read-only." --because "A missing context must not inherit allow-all." \
   --environment prod
 node src/cli.mjs memory agent --add "Paste Findings. Leave the Model section in the outbox."
+node src/cli.mjs memory flag --kind gap --title "under-replication count" \
+  --detail "The report does not include broker under-replicated partition counts."
+node src/cli.mjs memory curate --no-llm
+node src/cli.mjs memory accept <id>
 ```
+
+`gap` and `wrong` flag missing or incorrect knowledge. `skill` proposes a new procedure. `curate` writes `memory/proposals/<id>.md` and does not edit skill files. `accept` creates a new directory under `.claude/skills` or `.pi/skills` only when that name does not exist and is not a protected skill. Improving an existing skill stays a hand edit.
 
 triage, health, tick, gate, and slack append an action line. The line is the playbook, the cluster read, and a finding count. It does not copy the incident text. Tokens, PEM bodies, and webhook URLs are scrubbed. Cluster facts stay in this directory rather than a hosted agent memory.
 
