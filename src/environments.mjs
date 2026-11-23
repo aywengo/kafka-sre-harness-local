@@ -53,6 +53,7 @@ function normalize(entry, seen) {
     kubeContext: String(entry.kubeContext),
     namespace: entry.namespace ? String(entry.namespace) : "kafka",
     kafka: entry.kafka ? String(entry.kafka) : "",
+    kafkaConnect: asList(entry.kafkaConnect),
     schemaRegistryUrl: entry.schemaRegistryUrl ? String(entry.schemaRegistryUrl) : "",
     bootstrapServers: asList(entry.bootstrapServers),
     mcp: asList(entry.mcp).map(normalizeServer),

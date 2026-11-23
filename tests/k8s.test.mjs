@@ -1,7 +1,14 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { classifyArgv } from "../src/policy.mjs";
-import { collectCluster, collectObserved, redact, summarizeKafka } from "../src/k8s.mjs";
+import {
+  collectCluster,
+  collectObserved,
+  redact,
+  summarizeKafka,
+  summarizeKafkaConnect,
+  summarizeKafkaConnector,
+} from "../src/k8s.mjs";
 
 const observed = {
   kafka: {
@@ -101,6 +108,101 @@ test("a named Strimzi Kafka is collected without its neighbors", async () => {
   assert.match(text, /demo-broker-0/);
   assert.equal(text.includes("other-broker-0"), false);
   assert.equal(calls.some((args) => args.includes("strimzi.io/cluster=demo")), true);
+});
+
+test("a KafkaConnect cluster reports replica counts and Ready", () => {
+  const ready = summarizeKafkaConnect({
+    items: [{ metadata: { name: "connect-cluster" }, spec: { replicas: 2 }, status: { replicas: 2, conditions: [{ type: "Ready", status: "True" }] } }],
+  });
+  assert.match(ready[0], /KafkaConnect connect-cluster replicas 2\/2, Ready=True/);
+
+  const notReady = summarizeKafkaConnect({
+    items: [{ metadata: { name: "connect-cluster" }, spec: { replicas: 2 }, status: { replicas: 1, conditions: [{ type: "Ready", status: "False", reason: "NotReady" }] } }],
+  });
+  assert.match(notReady[0], /replicas 1\/2/);
+  assert.match(notReady[0], /Ready=False \(NotReady\)/);
+
+  assert.deepEqual(summarizeKafkaConnect({ items: [] }), ["No KafkaConnect resources in this namespace."]);
+});
+
+test("a KafkaConnector reports Ready, connector state, and failed tasks", () => {
+  const healthy = summarizeKafkaConnector({
+    items: [{
+      metadata: { name: "sink-connector" },
+      status: {
+        conditions: [{ type: "Ready", status: "True" }],
+        connectorStatus: { connector: { state: "RUNNING" }, tasks: [{ id: 0, state: "RUNNING" }, { id: 1, state: "RUNNING" }] },
+      },
+    }],
+  });
+  assert.match(healthy[0], /KafkaConnector sink-connector Ready=True, connector state RUNNING, tasks 2\/2 running/);
+
+  const failing = summarizeKafkaConnector({
+    items: [{
+      metadata: { name: "sink-connector" },
+      status: {
+        conditions: [{ type: "Ready", status: "True" }],
+        connectorStatus: { connector: { state: "RUNNING" }, tasks: [{ id: 0, state: "RUNNING" }, { id: 1, state: "FAILED" }] },
+      },
+    }],
+  });
+  assert.match(failing[0], /tasks not ready: task-1 FAILED/);
+  assert.match(failing[0], /not ready/i);
+
+  assert.deepEqual(summarizeKafkaConnector({ items: [] }), ["No KafkaConnector resources in this namespace."]);
+});
+
+test("collectCluster adds no extra calls when kafkaConnect is unset", async () => {
+  const calls = [];
+  await collectCluster(
+    { name: "demo", kubeContext: "kind-strimzi", namespace: "kafka" },
+    async (bin, args) => {
+      calls.push(args);
+      return { stdout: JSON.stringify({ items: [] }) };
+    },
+  );
+  assert.equal(calls.length, 3);
+});
+
+test("collectCluster fetches KafkaConnect and KafkaConnector per configured name", async () => {
+  const calls = [];
+  const facts = await collectCluster(
+    { name: "demo", kubeContext: "kind-strimzi", namespace: "kafka", kafka: "demo", kafkaConnect: ["connect-cluster"] },
+    async (_bin, args) => {
+      calls.push(args);
+      if (args.includes("kafkaconnect")) {
+        return {
+          stdout: JSON.stringify({
+            items: [{
+              metadata: { name: "connect-cluster" },
+              spec: { replicas: 1 },
+              status: { replicas: 1, conditions: [{ type: "Ready", status: "True" }] },
+            }],
+          }),
+        };
+      }
+      if (args.includes("kafkaconnector")) {
+        return {
+          stdout: JSON.stringify({
+            items: [{
+              metadata: { name: "sink-connector" },
+              status: {
+                conditions: [{ type: "Ready", status: "True" }],
+                connectorStatus: { connector: { state: "RUNNING" }, tasks: [{ id: 0, state: "FAILED" }] },
+              },
+            }],
+          }),
+        };
+      }
+      return { stdout: JSON.stringify({ items: [] }) };
+    },
+  );
+  assert.equal(calls.length, 5);
+  assert.equal(calls.some((args) => args.includes("kafkaconnect")), true);
+  assert.equal(calls.some((args) => args.includes("kafkaconnector") && args.includes("strimzi.io/cluster=connect-cluster")), true);
+  const text = facts.lines.join("\n");
+  assert.match(text, /KafkaConnector sink-connector/);
+  assert.match(text, /tasks not ready: task-0 FAILED/);
 });
 
 test("a ready cluster is described without a failure word", () => {
