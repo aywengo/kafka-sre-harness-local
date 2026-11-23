@@ -167,7 +167,7 @@ test("collectCluster adds no extra calls when kafkaConnect is unset", async () =
 test("collectCluster fetches KafkaConnect and KafkaConnector per configured name", async () => {
   const calls = [];
   const facts = await collectCluster(
-    { name: "demo", kubeContext: "kind-strimzi", namespace: "kafka", kafka: "demo", kafkaConnect: ["connect-cluster"] },
+    { name: "demo", kubeContext: "kind-strimzi", namespace: "kafka", kafka: "demo", kafkaConnect: [{ name: "connect-cluster", namespace: "strimzi-connect" }] },
     async (_bin, args) => {
       calls.push(args);
       if (args.includes("kafkaconnect")) {
@@ -198,8 +198,13 @@ test("collectCluster fetches KafkaConnect and KafkaConnector per configured name
     },
   );
   assert.equal(calls.length, 5);
-  assert.equal(calls.some((args) => args.includes("kafkaconnect")), true);
-  assert.equal(calls.some((args) => args.includes("kafkaconnector") && args.includes("strimzi.io/cluster=connect-cluster")), true);
+  const connectCall = calls.find((args) => args.includes("kafkaconnect"));
+  const connectorCall = calls.find((args) => args.includes("kafkaconnector") && args.includes("strimzi.io/cluster=connect-cluster"));
+  assert.ok(connectCall);
+  assert.ok(connectorCall);
+  // The KafkaConnect cluster's own namespace is used, not the Kafka cluster's.
+  assert.deepEqual(connectCall.slice(0, 4), ["--context", "kind-strimzi", "-n", "strimzi-connect"]);
+  assert.deepEqual(connectorCall.slice(0, 4), ["--context", "kind-strimzi", "-n", "strimzi-connect"]);
   const text = facts.lines.join("\n");
   assert.match(text, /KafkaConnector sink-connector/);
   assert.match(text, /tasks not ready: task-0 FAILED/);

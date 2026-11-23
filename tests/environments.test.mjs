@@ -60,17 +60,24 @@ test("kafka bootstrap servers and mcp servers select the environment", async () 
   assert.equal(prodList.allow, true);
 });
 
-test("kafkaConnect defaults to an empty list and accepts one or many names", () => {
+test("kafkaConnect defaults to an empty list, accepts bare names, and accepts a different namespace per entry", () => {
   const environments = listEnvironments({
     environments: [
       { name: "a", kubeContext: "ctx-a" },
-      { name: "b", kubeContext: "ctx-b", kafkaConnect: "connect-cluster" },
-      { name: "c", kubeContext: "ctx-c", kafkaConnect: ["connect-1", "connect-2"] },
+      { name: "b", kubeContext: "ctx-b", namespace: "kafka", kafkaConnect: "connect-cluster" },
+      { name: "c", kubeContext: "ctx-c", namespace: "kafka", kafkaConnect: ["connect-1", { name: "connect-2", namespace: "strimzi-connect-2" }] },
     ],
   });
   assert.deepEqual(environments[0].kafkaConnect, []);
-  assert.deepEqual(environments[1].kafkaConnect, ["connect-cluster"]);
-  assert.deepEqual(environments[2].kafkaConnect, ["connect-1", "connect-2"]);
+  assert.deepEqual(environments[1].kafkaConnect, [{ name: "connect-cluster", namespace: "kafka" }]);
+  assert.deepEqual(environments[2].kafkaConnect, [
+    { name: "connect-1", namespace: "kafka" },
+    { name: "connect-2", namespace: "strimzi-connect-2" },
+  ]);
+  assert.throws(
+    () => listEnvironments({ environments: [{ name: "d", kubeContext: "ctx-d", kafkaConnect: [{ namespace: "ns" }] }] }),
+    /missing a name/,
+  );
 });
 
 test("trust aliases and the clusters key still load", () => {
