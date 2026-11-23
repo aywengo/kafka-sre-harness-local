@@ -331,12 +331,15 @@ export function renderDashboard(status) {
   const harness = status.harness;
   const models = status.models;
   const jira = status.jira;
+  const trustClass = { "read-only": "badge-ok", ask: "badge-warn", "allow-all": "badge-bad" };
   const loopRows = status.loops.length
     ? status.loops.map((row) => {
       const last = row.last
-        ? `${escapeHtml(row.last.at)} ${escapeHtml(row.last.summary)}${row.last.ok === false ? " failed" : ""}`
-        : "no action yet";
-      return `<tr><td>${escapeHtml(row.environment)}</td><td>${escapeHtml(row.trust)}</td><td>${escapeHtml(row.scheduleId || "-")}</td><td>${escapeHtml(row.lastSuccess || "-")}</td><td>${row.due ? "due" : "waiting"}</td><td>${last}</td></tr>`;
+        ? `${escapeHtml(row.last.at)} ${escapeHtml(row.last.summary)}${row.last.ok === false ? ' <span class="badge badge-bad">failed</span>' : ""}`
+        : '<span class="dim">no action yet</span>';
+      const trustBadge = `<span class="badge ${trustClass[row.trust] || "badge-warn"}">${escapeHtml(row.trust)}</span>`;
+      const dueBadge = row.due ? '<span class="badge badge-warn">due</span>' : '<span class="badge badge-ok">waiting</span>';
+      return `<tr><td>${escapeHtml(row.environment)}</td><td>${trustBadge}</td><td>${escapeHtml(row.scheduleId || "-")}</td><td>${escapeHtml(row.lastSuccess || "-")}</td><td>${dueBadge}</td><td>${last}</td></tr>`;
     }).join("")
     : `<tr><td colspan="6">No environments loaded.</td></tr>`;
   const modelList = models.models?.length
@@ -364,11 +367,16 @@ export function renderDashboard(status) {
 </article>`).join("")
     : "<p>No drafts waiting for review.</p>";
   const flagRows = (status.flags ?? []).length
-    ? status.flags.map((row) => `<tr><td>${escapeHtml(row.status)}</td><td>${escapeHtml(row.kind)}</td><td>${escapeHtml(row.title)}</td><td>${escapeHtml(row.id)}</td></tr>`).join("")
+    ? status.flags.map((row) => `<tr><td><span class="badge badge-warn">${escapeHtml(row.status)}</span></td><td>${escapeHtml(row.kind)}</td><td>${escapeHtml(row.title)}</td><td><code>${escapeHtml(row.id)}</code></td></tr>`).join("")
     : `<tr><td colspan="4">No open flags.</td></tr>`;
   const proposalRows = (status.proposals ?? []).length
     ? status.proposals.map((row) => `<tr><td>${escapeHtml(row.id)}</td><td>${escapeHtml(row.target || "-")}</td><td>${escapeHtml(row.title)}</td></tr>`).join("")
     : `<tr><td colspan="3">No pending proposals.</td></tr>`;
+
+  const harnessOk = (label, value, okText) => {
+    const ok = value === okText || value === true;
+    return `<li><span class="dim">${escapeHtml(label)}</span><span class="badge ${ok ? "badge-ok" : "badge-bad"}">${escapeHtml(String(value))}</span></li>`;
+  };
 
   return `<!doctype html>
 <html lang="en">
@@ -377,34 +385,124 @@ export function renderDashboard(status) {
   <title>kafka-sre dashboard</title>
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <style>
-    :root { color-scheme: light dark; font-family: ui-sans-serif, system-ui, sans-serif; }
-    body { margin: 1.5rem; line-height: 1.4; }
-    h1, h2 { margin: 0 0 .75rem; }
-    section { margin: 0 0 1.5rem; padding: 1rem; border: 1px solid color-mix(in srgb, CanvasText 20%, transparent); border-radius: .5rem; }
-    table { width: 100%; border-collapse: collapse; }
-    th, td { text-align: left; vertical-align: top; padding: .35rem .5rem; border-bottom: 1px solid color-mix(in srgb, CanvasText 15%, transparent); }
-    pre { white-space: pre-wrap; word-break: break-word; }
-    .meta { opacity: .75; margin-bottom: 1rem; }
-    .ok { color: #0a7; }
-    .bad { color: #c33; }
-    button { cursor: pointer; }
+    :root {
+      color-scheme: light dark;
+      --border: color-mix(in srgb, CanvasText 14%, transparent);
+      --border-strong: color-mix(in srgb, CanvasText 28%, transparent);
+      --surface: color-mix(in srgb, Canvas 97%, CanvasText 3%);
+      --ok: #1a8f5e; --ok-bg: color-mix(in srgb, #1a8f5e 16%, transparent);
+      --warn: #b4790e; --warn-bg: color-mix(in srgb, #b4790e 16%, transparent);
+      --bad: #c2362f; --bad-bg: color-mix(in srgb, #c2362f 16%, transparent);
+      --radius: 10px;
+      font-family: ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      line-height: 1.5;
+      background: Canvas;
+      color: CanvasText;
+    }
+    main {
+      max-width: 1100px;
+      margin: 0 auto;
+      padding: 1.5rem 1.25rem 3rem;
+      display: grid;
+      gap: 1.25rem;
+      grid-template-columns: repeat(auto-fit, minmax(420px, 1fr));
+      align-items: start;
+    }
+    header.top {
+      position: sticky; top: 0; z-index: 1;
+      background: Canvas;
+      border-bottom: 1px solid var(--border);
+      padding: 1rem 1.25rem;
+      display: flex; flex-wrap: wrap; align-items: baseline; gap: .5rem 1rem;
+    }
+    header.top h1 { margin: 0; font-size: 1.15rem; letter-spacing: -.01em; }
+    .meta { opacity: .65; font-size: .85rem; }
+    h2 { margin: 0 0 .85rem; font-size: 1rem; display: flex; align-items: center; gap: .5rem; }
+    h3 { margin: 1rem 0 .5rem; font-size: .8rem; text-transform: uppercase; letter-spacing: .04em; opacity: .65; }
+    section {
+      margin: 0; padding: 1.1rem 1.1rem 1.25rem;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+    }
+    section.wide { grid-column: 1 / -1; }
+    table { width: 100%; border-collapse: collapse; font-size: .88rem; }
+    th {
+      text-align: left; padding: .4rem .6rem;
+      font-size: .72rem; text-transform: uppercase; letter-spacing: .03em; opacity: .6;
+      border-bottom: 1px solid var(--border-strong);
+    }
+    td { text-align: left; vertical-align: top; padding: .5rem .6rem; border-bottom: 1px solid var(--border); }
+    tbody tr:last-child td { border-bottom: none; }
+    tbody tr:hover td { background: color-mix(in srgb, CanvasText 4%, transparent); }
+    pre {
+      white-space: pre-wrap; word-break: break-word;
+      background: color-mix(in srgb, CanvasText 5%, transparent);
+      border-radius: 6px; padding: .6rem .7rem; font-size: .85rem;
+    }
+    code {
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: .85em;
+      background: color-mix(in srgb, CanvasText 8%, transparent);
+      padding: .1rem .35rem; border-radius: 4px;
+    }
+    ul { margin: 0; padding: 0; list-style: none; }
+    section > ul > li {
+      display: flex; justify-content: space-between; gap: 1rem;
+      padding: .4rem 0; border-bottom: 1px solid var(--border);
+    }
+    section > ul > li:last-child { border-bottom: none; }
+    .badge {
+      display: inline-flex; align-items: center;
+      font-size: .72rem; font-weight: 600; letter-spacing: .02em;
+      padding: .15rem .5rem; border-radius: 999px; white-space: nowrap;
+    }
+    .badge-ok { color: var(--ok); background: var(--ok-bg); }
+    .badge-warn { color: var(--warn); background: var(--warn-bg); }
+    .badge-bad { color: var(--bad); background: var(--bad-bg); }
+    .dim { opacity: .6; }
+    .draft {
+      border: 1px solid var(--border); border-radius: var(--radius);
+      padding: .85rem 1rem; margin: 0 0 .85rem;
+      background: color-mix(in srgb, CanvasText 3%, transparent);
+    }
+    .draft:last-child { margin-bottom: 0; }
+    .draft h3 { margin: 0 0 .15rem; font-size: .85rem; text-transform: none; letter-spacing: 0; opacity: 1; }
+    button {
+      cursor: pointer; font: inherit; font-size: .82rem; font-weight: 600;
+      padding: .4rem .8rem; border-radius: 6px;
+      border: 1px solid var(--border-strong);
+      background: var(--surface); color: inherit;
+    }
+    button:hover { background: color-mix(in srgb, CanvasText 8%, transparent); }
+    a { color: inherit; }
+    @media (max-width: 460px) {
+      main { grid-template-columns: 1fr; }
+    }
   </style>
 </head>
 <body>
-  <h1>kafka-sre dashboard</h1>
-  <p class="meta">Updated ${escapeHtml(status.when)}. Loopback only. Refreshes every 15s.</p>
+  <header class="top">
+    <h1>kafka-sre dashboard</h1>
+    <span class="meta">Updated ${escapeHtml(status.when)} · loopback only · refreshes every 15s</span>
+  </header>
 
+  <main>
   <section>
     <h2>Harness</h2>
     <ul>
-      <li>Node ${escapeHtml(harness.node)}</li>
-      <li>clusters.json: ${escapeHtml(harness.clusters)}</li>
-      <li>schedules.json: ${escapeHtml(harness.schedules)}</li>
-      <li>.state/schedules.json: ${escapeHtml(harness.state)}</li>
-      <li>memory/: ${escapeHtml(harness.memory)}</li>
-      <li>outbox/: ${escapeHtml(harness.outbox)}</li>
-      <li>SLACK_TOKEN: ${harness.slackToken ? "set" : "unset"}</li>
-      <li>kubectl: ${harness.kubectl ? "on PATH" : "missing"}</li>
+      <li><span class="dim">Node</span><span>${escapeHtml(harness.node)}</span></li>
+      ${harnessOk("clusters.json", harness.clusters, "ok")}
+      ${harnessOk("schedules.json", harness.schedules, "ok")}
+      ${harnessOk(".state/schedules.json", harness.state, "ok")}
+      ${harnessOk("memory/", harness.memory, "ok")}
+      ${harnessOk("outbox/", harness.outbox, "ok")}
+      ${harnessOk("SLACK_TOKEN", harness.slackToken ? "set" : "unset", "set")}
+      ${harnessOk("kubectl", harness.kubectl ? "on PATH" : "missing", "on PATH")}
     </ul>
   </section>
 
@@ -417,7 +515,7 @@ export function renderDashboard(status) {
     <ul>${loadList}</ul>
   </section>
 
-  <section>
+  <section class="wide">
     <h2>Environment loops</h2>
     <table>
       <thead><tr><th>Environment</th><th>Trust</th><th>Schedule</th><th>Last success</th><th>Due</th><th>Last action</th></tr></thead>
@@ -425,7 +523,7 @@ export function renderDashboard(status) {
     </table>
   </section>
 
-  <section>
+  <section class="wide">
     <h2>Open Jiras</h2>
     <table>
       <thead><tr><th>Key</th><th>Summary</th><th>Status</th><th>Updated</th></tr></thead>
@@ -439,7 +537,10 @@ export function renderDashboard(status) {
       <thead><tr><th>Status</th><th>Kind</th><th>Title</th><th>Id</th></tr></thead>
       <tbody>${flagRows}</tbody>
     </table>
-    <h3>Proposals</h3>
+  </section>
+
+  <section>
+    <h2>Proposals</h2>
     <table>
       <thead><tr><th>Id</th><th>Target</th><th>Title</th></tr></thead>
       <tbody>${proposalRows}</tbody>
@@ -447,10 +548,11 @@ export function renderDashboard(status) {
     <p class="meta">Accept a proposal from the CLI: <code>node src/cli.mjs memory accept &lt;id&gt;</code></p>
   </section>
 
-  <section>
+  <section class="wide">
     <h2>Slack drafts</h2>
     ${draftCards}
   </section>
+  </main>
 
   <script>
     async function refresh() {
