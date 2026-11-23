@@ -226,6 +226,61 @@ export async function fetchOpenJiras(env = process.env, fetchImpl = globalThis.f
   return { configured: true, reason: "", issues };
 }
 
+const NO_FINDINGS_LINE = "No failing condition was present in the collected facts.";
+
+// Pull the "## Findings" bullet lines out of a triage/health report's own
+// markdown. Pure and synchronous so it is testable without touching disk.
+export function extractFindings(markdown) {
+  const lines = String(markdown ?? "").split("\n");
+  const start = lines.indexOf("## Findings");
+  if (start === -1) return [];
+  const findings = [];
+  for (let i = start + 1; i < lines.length; i += 1) {
+    const line = lines[i];
+    if (line.startsWith("## ")) break;
+    if (line.startsWith("- ")) findings.push(line.slice(2).trim());
+  }
+  return findings.filter((line) => line && line !== NO_FINDINGS_LINE);
+}
+
+const FINDING_CATEGORIES = [
+  [/^KafkaConnector /, "KafkaConnector task(s) not ready"],
+  [/^KafkaConnect /, "KafkaConnect cluster(s) not ready"],
+  [/^Kafka /, "Kafka cluster(s) not ready"],
+  [/^Pod /, "pod(s) not ready"],
+  [/^Warning /, "Warning event(s)"],
+];
+
+function categorizeFinding(line) {
+  for (const [pattern, label] of FINDING_CATEGORIES) {
+    if (pattern.test(line)) return label;
+  }
+  return "other finding(s)";
+}
+
+// A one-sentence rollup, e.g. "32 findings: 30 KafkaConnector task(s) not
+// ready, 2 pod(s) not ready." Pure and testable without disk access.
+export function summarizeFindingLines(findings) {
+  if (!findings || findings.length === 0) return "";
+  const counts = new Map();
+  for (const line of findings) {
+    const label = categorizeFinding(line);
+    counts.set(label, (counts.get(label) ?? 0) + 1);
+  }
+  const parts = [...counts.entries()].map(([label, count]) => `${count} ${label}`);
+  return `${findings.length} finding${findings.length === 1 ? "" : "s"}: ${parts.join(", ")}.`;
+}
+
+async function readFindingsFromReport(file) {
+  if (!file) return [];
+  try {
+    const text = await readFile(file, "utf8");
+    return extractFindings(text);
+  } catch {
+    return [];
+  }
+}
+
 function latestLoop(actions, environment, scheduleId) {
   for (let i = actions.length - 1; i >= 0; i -= 1) {
     const row = actions[i];
@@ -279,7 +334,7 @@ export async function collectStatus(options = {}) {
         scheduleId: "",
         lastSuccess: "",
         due: false,
-        last: last ? { at: last.at, summary: last.summary, ok: last.ok !== false } : null,
+        last: last ? { at: last.at, summary: last.summary, ok: last.ok !== false, ref: last.ref || "" } : null,
       });
       continue;
     }
@@ -291,10 +346,17 @@ export async function collectStatus(options = {}) {
         scheduleId: schedule.id,
         lastSuccess: state[schedule.id] || "",
         due: dueIds.has(schedule.id),
-        last: last ? { at: last.at, summary: last.summary, ok: last.ok !== false } : null,
+        last: last ? { at: last.at, summary: last.summary, ok: last.ok !== false, ref: last.ref || "" } : null,
       });
     }
   }
+
+  // Read the latest report's own Findings section for each loop that has one
+  // on disk. Best-effort: a missing or unreadable report just means no list.
+  await Promise.all(loops.map(async (loop) => {
+    if (!loop.last?.ref) return;
+    loop.last.findings = await readFindingsFromReport(loop.last.ref);
+  }));
 
   const [models, jira, drafts, kubectl, flags, proposals] = await Promise.all([
     probeModels(env, fetchImpl),
@@ -362,14 +424,26 @@ export function renderDashboard(status) {
     }).join("")
     : '<span class="dim">No environments loaded.</span>';
 
+  const FINDINGS_SHOWN = 50;
   const loopRows = status.loops.length
     ? status.loops.map((row) => {
       const severity = SEVERITY[severityOf(row)];
-      const findings = row.last ? findingsCountFrom(row.last.summary) : 0;
+      const findingLines = row.last?.findings ?? [];
+      const findingsCount = row.last ? findingsCountFrom(row.last.summary) : 0;
       const statusCell = `<span class="status"><span class="dot ${severity.dot}"></span>${escapeHtml(severity.label)}</span>`;
-      const last = row.last
-        ? `${escapeHtml(row.last.at)} · ${escapeHtml(row.last.summary)}${row.last.ok === false ? ' <span class="badge badge-bad">failed</span>' : findings > 0 ? ` <span class="badge badge-warn">${findings} finding${findings === 1 ? "" : "s"}</span>` : ""}`
+      const lastLine = row.last
+        ? `${escapeHtml(row.last.at)} · ${escapeHtml(row.last.summary)}${row.last.ok === false ? ' <span class="badge badge-bad">failed</span>' : ""}`
         : '<span class="dim">no action yet</span>';
+      const findingsBlock = findingLines.length
+        ? `<details class="findings">
+            <summary>${escapeHtml(summarizeFindingLines(findingLines))}</summary>
+            <ul>${findingLines.slice(0, FINDINGS_SHOWN).map((line) => `<li>${escapeHtml(line)}</li>`).join("")}</ul>
+            ${findingLines.length > FINDINGS_SHOWN ? `<p class="dim">+${findingLines.length - FINDINGS_SHOWN} more in the full report.</p>` : ""}
+          </details>`
+        : findingsCount > 0
+          ? `<p class="dim">${findingsCount} finding${findingsCount === 1 ? "" : "s"} (report not readable from here).</p>`
+          : "";
+      const last = `${lastLine}${findingsBlock}`;
       const trustBadge = `<span class="badge ${trustClass[row.trust] || "badge-warn"}">${escapeHtml(row.trust)}</span>`;
       const dueBadge = row.due ? '<span class="badge badge-warn">due</span>' : '<span class="badge badge-ok">waiting</span>';
       return `<tr><td>${statusCell}</td><td>${escapeHtml(row.environment)}</td><td>${trustBadge}</td><td>${escapeHtml(row.scheduleId || "-")}</td><td>${escapeHtml(row.lastSuccess || "-")}</td><td>${dueBadge}</td><td>${last}</td></tr>`;
@@ -514,6 +588,18 @@ export function renderDashboard(status) {
       font-size: .82rem; padding: .3rem .65rem; border-radius: 999px;
       border: 1px solid var(--border); background: color-mix(in srgb, CanvasText 3%, transparent);
     }
+    .findings {
+      margin-top: .4rem; font-size: .82rem;
+    }
+    .findings summary {
+      cursor: pointer; color: var(--warn); font-weight: 600;
+    }
+    .findings[open] summary { margin-bottom: .35rem; }
+    .findings ul {
+      margin: 0; padding-left: 1.1rem; list-style: disc;
+      max-height: 260px; overflow-y: auto;
+    }
+    .findings li { padding: .1rem 0; border-bottom: none; font-size: .82rem; }
     .draft {
       border: 1px solid var(--border); border-radius: var(--radius);
       padding: .85rem 1rem; margin: 0 0 .85rem;

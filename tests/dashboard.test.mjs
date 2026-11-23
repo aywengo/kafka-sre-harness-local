@@ -12,6 +12,8 @@ import {
   findingsCountFrom,
   severityOf,
   renderDashboard,
+  extractFindings,
+  summarizeFindingLines,
 } from "../src/dashboard.mjs";
 
 const NOW = new Date("2026-11-20T18:00:00.000Z");
@@ -256,4 +258,87 @@ test("renderDashboard shows a status dot and label per environment", () => {
   assert.match(html, /Warnings/);
   assert.match(html, /No check yet/);
   assert.match(html, /2 findings/);
+});
+
+test("extractFindings reads the Findings section and drops the no-findings placeholder", () => {
+  const report = [
+    "# Triage demo",
+    "",
+    "## What was observed",
+    "",
+    "- Kafka demo version 4.0.0, Ready=True",
+    "",
+    "## Findings",
+    "",
+    "- KafkaConnector sink-a Ready=True, connector state RUNNING, tasks not ready: task-0 FAILED",
+    "- KafkaConnector sink-b Ready=True, connector state RUNNING, tasks not ready: task-1 FAILED",
+    "",
+    "## Not checked",
+    "",
+    "- Broker under-replication was not counted from Kafka itself.",
+    "",
+  ].join("\n");
+  assert.deepEqual(extractFindings(report), [
+    "KafkaConnector sink-a Ready=True, connector state RUNNING, tasks not ready: task-0 FAILED",
+    "KafkaConnector sink-b Ready=True, connector state RUNNING, tasks not ready: task-1 FAILED",
+  ]);
+
+  const clean = [
+    "# Triage demo",
+    "",
+    "## Findings",
+    "",
+    "- No failing condition was present in the collected facts.",
+    "",
+    "## Not checked",
+    "",
+  ].join("\n");
+  assert.deepEqual(extractFindings(clean), []);
+  assert.deepEqual(extractFindings("no findings heading here"), []);
+});
+
+test("summarizeFindingLines rolls findings up into one sentence by resource kind", () => {
+  assert.equal(summarizeFindingLines([]), "");
+  const sentence = summarizeFindingLines([
+    "KafkaConnector sink-a tasks not ready: task-0 FAILED",
+    "KafkaConnector sink-b tasks not ready: task-1 FAILED",
+    "Pod demo-broker-0 phase Running, not ready: kafka CrashLoopBackOff",
+  ]);
+  assert.match(sentence, /^3 findings: /);
+  assert.match(sentence, /2 KafkaConnector task\(s\) not ready/);
+  assert.match(sentence, /1 pod\(s\) not ready/);
+});
+
+test("collectStatus attaches the Findings list from the referenced report file", async () => {
+  const paths = await fixture();
+  const reportFile = path.join(paths.outboxPath, "demo.md");
+  await writeFile(reportFile, [
+    "# Triage demo",
+    "",
+    "## Findings",
+    "",
+    "- KafkaConnector sink-a tasks not ready: task-0 FAILED",
+    "",
+    "## Not checked",
+    "",
+  ].join("\n"), "utf8");
+  await writeFile(path.join(paths.memoryPath, "actions", "2026-11", "log.jsonl"), `${JSON.stringify({
+    at: "2026-11-20T17:45:00.000Z",
+    kind: "health",
+    source: "cli",
+    environment: "demo",
+    ok: true,
+    summary: "strimzi-health live findings 1",
+    ref: reportFile,
+  })}\n`, "utf8");
+  const status = await collectStatus({
+    ...paths,
+    now: NOW,
+    env: {},
+    fetchImpl: async () => {
+      throw new Error("network should stay quiet");
+    },
+  });
+  const demo = status.loops.find((row) => row.environment === "demo");
+  assert.deepEqual(demo.last.findings, ["KafkaConnector sink-a tasks not ready: task-0 FAILED"]);
 });
