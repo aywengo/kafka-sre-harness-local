@@ -326,6 +326,38 @@ A schedule has an `id`, a `cluster` name from `config/clusters.json`, and either
 }
 ```
 
+### What a loop is, and how to add one
+
+A loop is one entry in `config/schedules.json`. It is one scheduled health check of one environment. Nothing else defines one.
+
+| Field | Required | Meaning |
+| --- | --- | --- |
+| `id` | yes | Names the loop, and is the key for its last-run stamp in `.state/schedules.json`. Keep it unique and stable. Renaming it makes a new loop that is due at once. |
+| `cluster` | yes | An environment name from `config/clusters.json`. An unknown name fails with the list of known ones. |
+| `every` or `dailyAt` | no | When it runs. Leave both out and it inherits the environment's `healthEvery` (15m by default). `every` is `15m`, `1h`, `1d`. `dailyAt` is `HH:MM` on the clock of `timezone` (default `Europe/Warsaw`). |
+| `playbook` | no | Defaults to `strimzi-health`. It labels the report and picks its fixed "Not checked" caveat. **It does not change what is read**: every loop runs the same read-only `kubectl get`s. |
+| `text` | no | The line under "What was reported", default `Scheduled <playbook> check.` Use it to tell loops apart. |
+| `deliver` | no | Defaults to `["local"]` (a file in `outbox/`). Anything else needs its webhook in the environment, which the cron job does not have. |
+
+A new loop, edit and save, no restart:
+
+```json
+{ "id": "prod-morning", "cluster": "prod", "dailyAt": "07:30", "text": "Morning Strimzi check.", "deliver": ["local"] }
+```
+
+The next cron firing picks it up (each run is a fresh process), and the dashboard reads the file on every update. A first run is due immediately for `every`, and at the first tick after the time for `dailyAt`. Several loops may point at one environment, each with its own row. A typo in one (`"every": "15 minutes"`) shows as a `schedule error` on its row and in `.state/tick.log`, and does not stop the others. It is retried at every tick until fixed.
+
+A loop that differs only by cadence or label is a config change. A loop that checks something new (consumer lag, say) is code: the checks live in `src/k8s.mjs` and `src/triage.mjs`, not in the schedule.
+
+### What starts a loop
+
+Only these:
+
+- **Cron**, every 15 minutes: `scripts/cron-tick.sh` runs `tick`, which runs every loop that is due and records its result. This is the only automatic trigger. Nothing runs in the background otherwise, and nothing runs while the machine sleeps. Loops catch up at the next tick after it wakes.
+- **You, by hand**: `node src/cli.mjs tick`, `node src/cli.mjs health --cluster <name>`, or **Run a health check now** on the dashboard. **Elaborate** also re-checks that environment before answering. These ignore the schedule and its stamp, but they share the loop lock, so a hand run and cron never overlap.
+
+A loop is due when `every` has elapsed since its last successful run (up to a minute early is allowed, so cron jitter cannot skip one), or, for `dailyAt`, once the time has passed and it has not run since. A run whose cluster could not be read is not stamped, so it is retried at the next tick.
+
 ### How often an environment is checked
 
 Set it per environment with `healthEvery` in `config/clusters.json`. It defaults to `15m`:
