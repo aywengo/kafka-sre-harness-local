@@ -1677,6 +1677,87 @@ test("each cause has a Copy button, visible without expanding it, and its handle
   [...html.matchAll(/<script>([\s\S]*?)<\/script>/g)].forEach((m) => new Function(m[1]));
 });
 
+// ---- disk findings on the dashboard ----
+
+const DISK_A = "Disk kraft-cluster-stg-kraft-broker-1 (data-0) 14.2% free, 111.7 of 786.4 GiB, below the 20% minimum";
+const DISK_B = "Disk kraft-cluster-stg-kraft-broker-2 (data-0) 17.9% free, 140.8 of 786.4 GiB, below the 20% minimum";
+const PROPOSALS = [
+  "Free space is under the 20% minimum on 2 brokers of stg-kraft-broker.",
+  "Option 1, rebalance onto the brokers that have room: kraft-cluster-stg-kraft-broker-5 (100.0% free) is mostly empty.",
+  "Option 2, increase the PVC size: in KafkaNodePool stg-kraft-broker raise storage volume 0 from 800Gi to about 900Gi.",
+];
+
+async function diskFixture({ proposals = PROPOSALS, notChecked = ["Broker disk space was not checked: Cloud Monitoring returned HTTP 403: denied"] } = {}) {
+  const paths = await fixture();
+  await writeFile(paths.configPath, JSON.stringify({ environments: [{ name: "stg", trust: "ask", kubeContext: "stg-ctx", namespace: "strimzi-kafka", kafka: "kraft-cluster" }] }), "utf8");
+  const report = path.join(paths.outboxPath, "stg-strimzi-health-1.md");
+  await writeFile(report, [
+    "## Findings", "", `- ${DISK_A}`, `- ${DISK_B}`, "",
+    ...(proposals.length ? ["## Proposed actions", "", ...proposals.map((l) => `- ${l}`), ""] : []),
+    "## Not checked", "", "- Broker under-replication was not counted from Kafka itself.", ...notChecked.map((l) => `- ${l}`), "",
+  ].join("\n"), "utf8");
+  await writeFile(path.join(paths.memoryPath, "actions", "2026-11", "log.jsonl"), `${JSON.stringify({
+    at: "2026-11-20T17:45:00.000Z", kind: "tick", source: "cli", environment: "stg", ok: true, summary: "strimzi-health live findings 2", ref: report,
+  })}\n`, "utf8");
+  return paths;
+}
+
+test("a low-disk cause shows the proposed actions under it, and says the harness only reads", async () => {
+  const paths = await diskFixture();
+  const status = await collectStatus({ ...paths, now: NOW, ...QUIET });
+  const last = status.loops[0].last;
+  assert.deepEqual(last.proposals, PROPOSALS);
+  assert.equal(last.groups[0].kind, "Disk");
+  assert.equal(last.groups[0].lines.length, 2);
+
+  const html = renderDashboard(status);
+  const cause = html.match(/<details class="cause[^"]*"[\s\S]*?<\/details>/)[0];
+  assert.match(cause, /<span class="count">2<\/span> <span class="kind">Disk<\/span> free space below the 20% minimum/);
+  assert.match(cause, /<div class="proposals"><h4>Proposed actions<\/h4><ul><li>Free space is under the 20% minimum/);
+  assert.match(cause, /<li>Option 2, increase the PVC size: in KafkaNodePool stg-kraft-broker raise storage volume 0 from 800Gi to about 900Gi\.<\/li>/);
+  assert.match(cause, /The harness only reads\. These are suggestions for you to carry out\./);
+  assert.match(cause, /class="copy-btn"/, "and the Copy button is there for a disk cause too");
+});
+
+test("proposals appear only under a disk cause, never under a connector cause", async () => {
+  const paths = await diskFixture();
+  const connectorLine = "KafkaConnector a-b (bic) Ready condition missing, connector state RUNNING, tasks not ready: task-0 FAILED: boom";
+  const report = path.join(paths.outboxPath, "stg-strimzi-health-1.md");
+  const text = await readFileRaw(report, "utf8");
+  await writeFile(report, text.replace("- Disk kraft-cluster-stg-kraft-broker-1", `- ${connectorLine}\n- Disk kraft-cluster-stg-kraft-broker-1`), "utf8");
+  const html = renderDashboard(await collectStatus({ ...paths, now: NOW, ...QUIET }));
+  const causes = html.match(/<details class="cause[^"]*"[\s\S]*?<\/details>/g);
+  assert.equal(causes.length, 2);
+  const [connector, disk] = [causes.find((c) => /KafkaConnector/.test(c)), causes.find((c) => /Disk/.test(c))];
+  assert.equal(connector.includes("Proposed actions"), false);
+  assert.equal(disk.includes("Proposed actions"), true);
+});
+
+test("a row says when disk space could not be measured, so a quiet row is not mistaken for a healthy disk", async () => {
+  const paths = await diskFixture({ proposals: [] });
+  const status = await collectStatus({ ...paths, now: NOW, ...QUIET });
+  assert.deepEqual(status.loops[0].last.diskNotes, ["Broker disk space was not checked: Cloud Monitoring returned HTTP 403: denied"]);
+  const html = renderDashboard(status);
+  assert.match(html, /<div class="dim disk-note">Broker disk space was not checked: Cloud Monitoring returned HTTP 403: denied<\/div>/);
+  // Notes about other things the check could not do are not shown on the row.
+  assert.equal(html.includes("under-replication was not counted"), false);
+
+  const clean = await diskFixture({ proposals: [], notChecked: [] });
+  assert.equal(renderDashboard(await collectStatus({ ...clean, now: NOW, ...QUIET })).includes("disk-note\">"), false);
+});
+
+test("Copy on a disk cause includes the proposals and reads nothing from the cluster", async () => {
+  const paths = await diskFixture();
+  const status = await collectStatus({ ...paths, now: NOW, ...QUIET });
+  let ran = false;
+  const bundle = await createBundle({ environment: "stg", key: status.loops[0].last.groups[0].key, ...paths, now: NOW, execImpl: async () => { ran = true; return { stdout: "[]" }; } });
+  assert.equal(ran, false, "there is no stack to fetch for a disk");
+  assert.equal(bundle.stack, null);
+  assert.match(bundle.markdown, /## Proposed actions\n\n- Free space is under the 20% minimum on 2 brokers of stg-kraft-broker\./);
+  assert.match(bundle.markdown, /- strimzi-kafka\/kraft-cluster-stg-kraft-broker-1: volume data-0, 14\.2% free/);
+  assert.match(bundle.markdown, /Scope: 2 objects fail this way/);
+});
+
 test("POST /api/check runs a health check and returns the report", async () => {
   const paths = await fixture();
   const server = createDashboardServer({

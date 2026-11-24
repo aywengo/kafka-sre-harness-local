@@ -8,6 +8,7 @@ const RESOURCE_NAME_PATTERNS = [
   /^KafkaConnect\s+(\S+)/,
   /^Kafka\s+(\S+)/,
   /^Pod\s+(\S+)/,
+  /^Disk\s+(\S+)/,
   /^Warning\s+\S+\s+on\s+(\S+?):/,
 ];
 
@@ -37,7 +38,7 @@ export function resourceLabel(line) {
 
 function kindOf(line) {
   const word = String(line).split(/\s+/, 1)[0];
-  return ["KafkaConnector", "KafkaConnect", "Kafka", "Pod", "Warning"].includes(word) ? word : "Other";
+  return ["KafkaConnector", "KafkaConnect", "Kafka", "Pod", "Disk", "Warning"].includes(word) ? word : "Other";
 }
 
 // Why one finding line is a finding, as a short phrase. For a connector this
@@ -76,6 +77,13 @@ export function findingCause(line) {
       return `not ready: ${[...new Set(reasons)].join(", ")}`;
     }
     return text.replace(/^Pod\s+\S+\s+/, "");
+  }
+
+  if (kind === "Disk") {
+    // The same on every broker under the minimum, whatever its percentage, so
+    // they group as one cause and one acknowledgement covers them.
+    const minimum = /below the (\d+)% minimum$/.exec(text);
+    return minimum ? `free space below the ${minimum[1]}% minimum` : text.replace(/^Disk\s+\S+\s+/, "");
   }
 
   if (kind === "Kafka" || kind === "KafkaConnect") {

@@ -177,3 +177,25 @@ test("secrets in a stack never reach the bundle", () => {
   assert.equal(md.includes("zzzzzzzzzzzzzzzzzz"), false);
   assert.ok(md.includes("Cannot perform union operation"), "the diagnosis survives");
 });
+
+const DISK_LINE = (n, pct) => `Disk kraft-cluster-stg-kraft-broker-${n} (data-0) ${pct}% free, ${(pct * 7.864).toFixed(1)} of 786.4 GiB, below the 20% minimum`;
+
+test("a disk cause is bundled with its brokers, their free space, and the proposed actions, with no stack to fetch", () => {
+  const md = buildBundle({
+    environment: ENV,
+    group: { key: "k", kind: "Disk", label: "free space below the 20% minimum", lines: [DISK_LINE(2, "17.9"), DISK_LINE(1, "14.2")], ack: null },
+    totalFindings: 2, check: null, stack: null,
+    proposals: ["Free space is under the 20% minimum on 2 brokers of stg-kraft-broker.", "Option 1, increase the PVC size: raise storage volume 0 from 800Gi to about 900Gi."],
+  });
+  assert.match(md, /^# Kafka incident: Disk — free space below the 20% minimum/);
+  assert.match(md, /- strimzi-kafka\/kraft-cluster-stg-kraft-broker-1: volume data-0, 14\.2% free \(111\.7 of 786\.4 GiB\)\n- strimzi-kafka\/kraft-cluster-stg-kraft-broker-2: volume data-0, 17\.9% free/);
+  assert.match(md, /## Proposed actions\n\n- Free space is under the 20% minimum on 2 brokers of stg-kraft-broker\.\n- Option 1, increase the PVC size/);
+  assert.match(md, /come from the harness, which only reads; none of them has been carried out\./);
+  assert.equal(md.includes("## Error stack"), false);
+  assert.match(md, /## Detail\n\nDisk findings carry a status message, not a stack trace/);
+});
+
+test("a bundle with no proposals has no empty section", () => {
+  const md = buildBundle({ environment: ENV, group: GROUP([line("a", "bic-connect-aiven-bigquery")]), totalFindings: 1, check: null, stack: STACK });
+  assert.equal(md.includes("## Proposed actions"), false);
+});

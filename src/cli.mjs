@@ -4,6 +4,7 @@ import path from "node:path";
 import { deliver } from "./channels.mjs";
 import { loadJson, resolveCluster } from "./clusters.mjs";
 import { runConnect } from "./connect.mjs";
+import { tokenProvider } from "./disk.mjs";
 import { listenDashboard } from "./dashboard.mjs";
 import { enforceShell, listEnvironments } from "./environments.mjs";
 import { LoopBusyError, withLoopLock } from "./lock.mjs";
@@ -102,6 +103,7 @@ async function runIncident(incident, flags, deliverTargets, extra = {}) {
     probeRegistry: Boolean(flags["probe-registry"]) || incident.playbook === "strimzi-health",
     now: flags.now ? new Date(flags.now) : new Date(),
     reachability: extra.reachability,
+    diskToken: extra.diskToken,
   });
   const results = await deliver(report, {
     targets: deliverTargets,
@@ -133,6 +135,8 @@ async function runTick(flags) {
   // Shared by every schedule in this run, so an environment that had to be
   // reconnected is reconnected once, not once per schedule.
   const reachability = new Map();
+  // One access token for the whole run's disk readings, not one per environment.
+  const diskToken = tokenProvider();
   const { state: next, results } = await runDue({
     // A schedule with no every/dailyAt of its own uses its environment's
     // healthEvery, 15m by default.
@@ -145,7 +149,7 @@ async function runTick(flags) {
         cluster: schedule.cluster,
         text: schedule.text || `Scheduled ${schedule.playbook || "strimzi-health"} check.`,
         playbook: schedule.playbook || "strimzi-health",
-      }, { ...flags, "probe-registry": true, now: now.toISOString(), memoryKind: "tick" }, schedule.deliver || ["local"], { reachability });
+      }, { ...flags, "probe-registry": true, now: now.toISOString(), memoryKind: "tick" }, schedule.deliver || ["local"], { reachability, diskToken });
       if (report.clusterRead === "unread") {
         throw new Error(report.gaps[0] || `${schedule.cluster} was not read.`);
       }

@@ -145,3 +145,25 @@ test("trust aliases and the clusters key still load", () => {
     /unknown trust/,
   );
 });
+
+test("diskFreeMinPercent defaults to 20, accepts 1 to 99, and rejects anything else when the config is read", () => {
+  const load = (value) => listEnvironments({ environments: [{ name: "x", kubeContext: "c", ...(value === undefined ? {} : { diskFreeMinPercent: value }) }] })[0].diskFreeMinPercent;
+  assert.equal(load(undefined), 20);
+  assert.equal(load(25), 25);
+  assert.equal(load("30"), 30);
+  assert.equal(load(1), 1);
+  assert.equal(load(99), 99);
+  for (const bad of [0, 100, -5, "lots", NaN, 20.5e9]) {
+    assert.throws(() => load(bad), /Environment x has an invalid diskFreeMinPercent/, String(bad));
+  }
+});
+
+test("monitoring is null (derive it), false (off), or a project and cluster; anything else is refused", () => {
+  const load = (value) => listEnvironments({ environments: [{ name: "x", kubeContext: "c", ...(value === undefined ? {} : { monitoring: value }) }] })[0].monitoring;
+  assert.equal(load(undefined), null);
+  assert.equal(load(false), false);
+  assert.deepEqual(load({ project: "p-123456", cluster: "c1" }), { project: "p-123456", cluster: "c1" });
+  assert.deepEqual(load({ cluster: "only" }), { cluster: "only" });
+  assert.deepEqual(load({}), {});
+  for (const bad of [true, "yes", 5, ["a"]]) assert.throws(() => load(bad), /Environment x has an invalid monitoring value/, JSON.stringify(bad));
+});

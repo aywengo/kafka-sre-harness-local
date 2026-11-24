@@ -358,6 +358,35 @@ Only these:
 
 A loop is due when `every` has elapsed since its last successful run (up to a minute early is allowed, so cron jitter cannot skip one), or, for `dailyAt`, once the time has passed and it has not run since. A run whose cluster could not be read is not stamped, so it is retried at the next tick.
 
+### Broker disk space
+
+Every check of a GKE environment also reads the free space on each **broker's data volume** and compares it with a minimum, 20% by default. A broker under it is a finding (kind `Disk`), grouped as one cause, and the report gets a **Proposed actions** section.
+
+- **Where the numbers come from.** Not from `kubectl`: on GKE the kubelet's volume stats (`nodes/proxy`) are refused by GKE's own policy, the brokers' metrics port is not reachable through the API server, and `kubectl exec df` is something this harness never does. They come from Google Managed Prometheus's `kubelet_volume_stats_*` in Cloud Monitoring, which holds the real filesystem figures the kubelet reports.
+- **What that needs.** The `gcloud` login you already use for `kubectl`, with permission to read Cloud Monitoring (`roles/monitoring.viewer`), and Managed Prometheus collecting kubelet metrics in the project. The project and cluster are taken from the kube context (`gke_<project>_<location>_<cluster>`). Which brokers to look at comes from `kubectl` (pods labelled `strimzi.io/broker-role=true`), and the volumes are matched to them by PVC name (`data-<n>-<pod>`).
+- **What it costs in trust.** It is a second data source and uses a credential, so it is kept narrow. The access token comes from `gcloud auth print-access-token`, is held in memory for ten minutes, and is never logged, stored, or written to a report or an error message. It is sent only to `monitoring.googleapis.com`, as a header (never in the URL), with redirects refused. The only request is a read-only `GET` of `timeSeries`, and the project, cluster and namespace that go into its filter are checked to be plain names first.
+- **A broker with no reading is never assumed fine.** It is named under **Not checked** (`No disk reading in the last 10 minutes for …`). If the check cannot run at all (no `gcloud` login, a 403, Managed Prometheus off, a non-GKE context), the report says so under **Not checked**, the dashboard row shows it, and the rest of the health check is unaffected. An unreadable disk is never reported as a problem.
+- **Not covered.** Controllers (their volumes are small and separate), per-topic sizes, and any trend: it compares today's free space with the minimum, and does not predict when a broker will cross it.
+
+Set it per environment in `config/clusters.json`:
+
+```json
+{ "name": "stg", "diskFreeMinPercent": 25 }
+{ "name": "kind-lab", "monitoring": false }
+{ "name": "odd", "monitoring": { "project": "other-project-123456", "cluster": "other-cluster" } }
+```
+
+`diskFreeMinPercent` is 1 to 99 (default 20) and is checked when the config is read. `monitoring: false` switches the check off for an environment (and says so under **Not checked**). A `monitoring` object names the project and cluster when they are not the ones in the kube context.
+
+**Proposed actions** are written from what was read, and are only ever suggestions: the harness reads and does not change anything. For a pool with brokers under the minimum they are, in this order, whichever apply:
+
+1. **Rebalance onto brokers that have room**, when other brokers of the pool are at least 70% free. Brokers that are mostly empty beside ones that are nearly full usually mean partitions were never spread onto them (newly added brokers, typically). It needs no extra capacity.
+2. **Increase the PVC size**: the node pool and volume to edit, its current size, and a new size that would leave about 40% free on the fullest broker at today's usage (rounded up to 50 GiB), plus whether the storage class allows volume expansion (read from the cluster).
+3. **Add brokers**: only when the pool's total data would not fit with 40% free on the brokers it already has. Otherwise the report says adding brokers is not needed and that it is the spread, not the capacity, that is uneven.
+4. **Limit retention**: lower `retention.ms` or `retention.bytes` on the largest topics, or the broker default, naming the retention the brokers currently default to (read from the Kafka resource; nothing else in its config is looked at). This harness does not measure per-topic size, so it says to find the largest topics first.
+
+On the dashboard the proposals appear under the low-disk cause, and **Copy** on that cause includes them.
+
 ### How often an environment is checked
 
 Set it per environment with `healthEvery` in `config/clusters.json`. It defaults to `15m`:
@@ -366,7 +395,7 @@ Set it per environment with `healthEvery` in `config/clusters.json`. It defaults
 { "name": "prod", "kubeContext": "prod-strimzi", "healthEvery": "1h" }
 ```
 
-A schedule that sets neither `every` nor `dailyAt` inherits its environment's `healthEvery`, so this is all a plain health schedule needs:
+An environment also has `diskFreeMinPercent` and `monitoring` (see [Broker disk space](#broker-disk-space)). A schedule that sets neither `every` nor `dailyAt` inherits its environment's `healthEvery`, so this is all a plain health schedule needs:
 
 ```json
 { "id": "prod-health", "cluster": "prod", "playbook": "strimzi-health", "deliver": ["local"] }

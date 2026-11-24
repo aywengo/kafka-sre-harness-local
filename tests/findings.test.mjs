@@ -122,3 +122,27 @@ test("groupFindings keeps same-named connectors as separate lines in one cause",
   assert.equal(groups[0].lines.length, 3);
   assert.deepEqual(groups[0].lines.map(resourceQualifier), ["bic-connect", "llb-connect", "example-connect"]);
 });
+
+const LOW = (broker, pct, min = 20) => `Disk kraft-cluster-stg-kraft-broker-${broker} (data-0) ${pct}% free, ${(pct * 7.864).toFixed(1)} of 786.4 GiB, below the ${min}% minimum`;
+
+test("every low-disk broker is one cause, whatever its percentage, and the kind is Disk", () => {
+  assert.equal(resourceNameFrom(LOW(1, "14.2")), "kraft-cluster-stg-kraft-broker-1");
+  assert.equal(findingCause(LOW(1, "14.2")), "free space below the 20% minimum");
+  assert.equal(causeKey(LOW(1, "14.2")), causeKey(LOW(2, "17.9")));
+  assert.equal(causeKey(LOW(1, "14.2")), "Disk|free space below the 20% minimum");
+  const groups = groupFindings([LOW(1, "14.2"), LOW(2, "17.9"), LOW(3, "9.0")]);
+  assert.equal(groups.length, 1);
+  assert.equal(groups[0].kind, "Disk");
+  assert.equal(groups[0].lines.length, 3);
+  // A different minimum is a different problem to acknowledge.
+  assert.notEqual(causeKey(LOW(1, "14.2", 20)), causeKey(LOW(1, "14.2", 30)));
+});
+
+test("a broker's disk finding is a new finding while it is low, and resolved once it recovers", () => {
+  const before = [LOW(1, "14.2"), LOW(2, "17.9")];
+  assert.deepEqual(diffFindings([LOW(1, "13.0"), LOW(2, "17.0")], before), { added: [], resolved: [] }, "the percentage drifting is not a change");
+  const worse = diffFindings([LOW(1, "13.0"), LOW(2, "17.0"), LOW(3, "19.0")], before);
+  assert.deepEqual(worse.added.map(resourceNameFrom), ["kraft-cluster-stg-kraft-broker-3"]);
+  const better = diffFindings([LOW(1, "13.0")], before);
+  assert.deepEqual(better.resolved.map(resourceNameFrom), ["kraft-cluster-stg-kraft-broker-2"]);
+});
