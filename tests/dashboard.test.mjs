@@ -676,6 +676,38 @@ test("the page holds its auto-reload while an action runs, and after it so outpu
   assert.equal((script.match(/endAction\(\);/g) ?? []).length, 3);
 });
 
+test("the dashboard uses each environment's cadence for the due badge and shows it", async () => {
+  const paths = await fixture();
+  await writeFile(paths.configPath, JSON.stringify({
+    environments: [
+      { name: "demo", kubeContext: "kind-strimzi" },
+      { name: "prod", kubeContext: "prod-ctx", healthEvery: "1h" },
+    ],
+  }), "utf8");
+  // No every/dailyAt on either schedule: both inherit from their environment.
+  await writeFile(paths.schedulesPath, JSON.stringify({
+    schedules: [
+      { id: "demo-health", cluster: "demo" },
+      { id: "prod-health", cluster: "prod" },
+    ],
+  }), "utf8");
+  // Both last ran 30 minutes before NOW.
+  const stamp = new Date(NOW.getTime() - 30 * 60_000).toISOString();
+  await writeFile(paths.statePath, JSON.stringify({ "demo-health": stamp, "prod-health": stamp }), "utf8");
+
+  const status = await collectStatus({ ...paths, now: NOW, env: {}, fetchImpl: async () => { throw new Error("quiet"); } });
+  const demo = status.loops.find((row) => row.scheduleId === "demo-health");
+  const prod = status.loops.find((row) => row.scheduleId === "prod-health");
+  assert.equal(demo.cadence, "every 15m");
+  assert.equal(demo.due, true, "30 minutes since a 15m check");
+  assert.equal(prod.cadence, "every 1h");
+  assert.equal(prod.due, false, "30 minutes since an hourly check");
+
+  const html = renderDashboard(status);
+  assert.match(html, /demo-health <span class="dim">· every 15m<\/span>/);
+  assert.match(html, /prod-health <span class="dim">· every 1h<\/span>/);
+});
+
 test("POST /api/check runs a health check and returns the report", async () => {
   const paths = await fixture();
   const server = createDashboardServer({

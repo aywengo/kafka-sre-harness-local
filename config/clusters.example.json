@@ -27,6 +27,7 @@
       "kubeContext": "prod-strimzi",
       "namespace": "kafka",
       "kafka": "payments",
+      "healthEvery": "1h",
       "schemaRegistryUrl": "",
       "bootstrapServers": ["payments-kafka-bootstrap.kafka.svc:9092"],
       "mcp": ["schema-registry-prod"],

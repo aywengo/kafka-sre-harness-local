@@ -12,10 +12,11 @@
 # To post from cron on purpose, add "slack" to that schedule's deliver list
 # AND export SLACK_WEBHOOK_URL here. Doing only one still posts nothing.
 #
-# Fire this every 5 minutes, not every 15. A schedule is due when its last
-# run is 15 minutes old, and the last run is stamped with the previous tick's
-# start time, so a 15-minute cron lands a few milliseconds early and quietly
-# runs every 30. tick only runs what is due, so more frequent is harmless.
+# Fire this as often as your shortest schedule: every 15 minutes for the
+# default 15m cadence. A schedule counts as due up to a minute early (see
+# dueSlackMs in src/time.mjs), so cron jitter cannot push a 15-minute schedule
+# to 30. Fire more often only for a shorter cadence (healthEvery of 5m needs
+# cron every 5) or to retry a failed schedule sooner than the next firing.
 
 cd "$(dirname "$0")/.." || exit 1
 mkdir -p .state

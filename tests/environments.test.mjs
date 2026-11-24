@@ -80,6 +80,24 @@ test("kafkaConnect defaults to an empty list, accepts bare names, and accepts a 
   );
 });
 
+test("healthEvery defaults to 15m, accepts 15m/1h/1d, and rejects a typo when the config is read", () => {
+  const environments = listEnvironments({
+    environments: [
+      { name: "a", kubeContext: "ctx-a" },
+      { name: "b", kubeContext: "ctx-b", healthEvery: "1h" },
+      { name: "c", kubeContext: "ctx-c", healthEvery: "1d" },
+    ],
+  });
+  assert.deepEqual(environments.map((env) => env.healthEvery), ["15m", "1h", "1d"]);
+  for (const bad of ["fifteen", "15", "15 minutes", "0.5h", "15s"]) {
+    assert.throws(
+      () => listEnvironments({ environments: [{ name: "x", kubeContext: "ctx", healthEvery: bad }] }),
+      /Environment x has an invalid healthEvery/,
+      bad,
+    );
+  }
+});
+
 test("connect defaults to null, accepts a command and args, and rejects a bad shape", () => {
   const environments = listEnvironments({
     environments: [

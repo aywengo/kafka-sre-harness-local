@@ -15,10 +15,21 @@ function withMemory(args, memory) {
   return [...args.slice(0, split), "--memory", memory, ...args.slice(split)];
 }
 
+// Every spawned command gets its own lock file unless a test passes one. The
+// default lives in the repo's .state/, which is the same file a real cron tick
+// holds, so sharing it would make tests fail whenever a tick was running.
+function withLock(args, dir) {
+  if (args.includes("--lock")) return args;
+  const split = args.indexOf("--");
+  const lock = ["--lock", path.join(dir, "loop.lock")];
+  if (split === -1) return [...args, ...lock];
+  return [...args.slice(0, split), ...lock, ...args.slice(split)];
+}
+
 async function run(args, env = process.env) {
   const memory = await mkdtemp(path.join(tmpdir(), "kafka-sre-mem-"));
   return new Promise((resolve) => {
-    const child = spawn(process.execPath, ["src/cli.mjs", ...withMemory(args, memory)], { cwd: root, env });
+    const child = spawn(process.execPath, ["src/cli.mjs", ...withLock(withMemory(args, memory), memory)], { cwd: root, env });
     let stdout = "";
     let stderr = "";
     child.stdout.on("data", (chunk) => { stdout += chunk; });
@@ -146,6 +157,53 @@ test("the lock is released after a command ends, so the next one runs", async ()
   assert.match(first.stderr, /no connect command configured/);
   const second = await run(["connect", "--cluster", "demo", "--lock", lock, "--config", "config/clusters.example.json"]);
   assert.match(second.stderr, /no connect command configured/, "not 'Another loop is running'");
+});
+
+async function tickFixture({ healthEvery, stampedMinutesAgo }) {
+  const dir = await mkdtemp(path.join(tmpdir(), "kafka-sre-cadence-"));
+  const { writeFile } = await import("node:fs/promises");
+  const now = new Date("2026-11-24T12:00:00.000Z");
+  await writeFile(path.join(dir, "clusters.json"), JSON.stringify({
+    environments: [{
+      name: "x",
+      kubeContext: "no-such-context-for-tests",
+      ...(healthEvery ? { healthEvery } : {}),
+    }],
+  }), "utf8");
+  // No every or dailyAt: the cadence has to come from the environment.
+  await writeFile(path.join(dir, "schedules.json"), JSON.stringify({
+    schedules: [{ id: "x-health", cluster: "x", playbook: "strimzi-health", deliver: ["local"] }],
+  }), "utf8");
+  await writeFile(path.join(dir, "state.json"), JSON.stringify({
+    "x-health": new Date(now.getTime() - stampedMinutesAgo * 60_000).toISOString(),
+  }), "utf8");
+  return [
+    "tick", "--no-llm", "--now", now.toISOString(),
+    "--config", path.join(dir, "clusters.json"),
+    "--schedules", path.join(dir, "schedules.json"),
+    "--state", path.join(dir, "state.json"),
+    "--outbox", path.join(dir, "outbox"),
+  ];
+}
+
+test("tick runs a schedule with no cadence of its own at 15m by default", async () => {
+  // Stamped 20 minutes ago: past the 15m default, so it is due. The context
+  // does not exist, so the read fails; what matters is that it was attempted.
+  const due = await run(await tickFixture({ stampedMinutesAgo: 20 }));
+  assert.match(due.stderr, /Ran 0 of 1 due schedule/);
+
+  // Stamped 10 minutes ago: not yet.
+  const notYet = await run(await tickFixture({ stampedMinutesAgo: 10 }));
+  assert.match(notYet.stderr, /No schedule was due\./);
+});
+
+test("tick honours a per-environment healthEvery", async () => {
+  // 20 minutes ago is due at the 15m default, but not for an hourly environment.
+  const hourly = await run(await tickFixture({ healthEvery: "1h", stampedMinutesAgo: 20 }));
+  assert.match(hourly.stderr, /No schedule was due\./);
+
+  const hourlyDue = await run(await tickFixture({ healthEvery: "1h", stampedMinutesAgo: 70 }));
+  assert.match(hourlyDue.stderr, /Ran 0 of 1 due schedule/);
 });
 
 test("the gate rejects a delete", async () => {
