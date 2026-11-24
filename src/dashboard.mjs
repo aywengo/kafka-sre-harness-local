@@ -330,6 +330,32 @@ export function summarizeFindingLines(findings) {
   return `${findings.length} finding${findings.length === 1 ? "" : "s"}: ${parts.join(", ")}.`;
 }
 
+const RESOURCE_NAME_PATTERNS = [
+  /^KafkaConnector\s+(\S+)/,
+  /^KafkaConnect\s+(\S+)/,
+  /^Kafka\s+(\S+)/,
+  /^Pod\s+(\S+)/,
+  /^Warning\s+\S+\s+on\s+(\S+?):/,
+];
+
+function resourceNameFrom(line) {
+  for (const pattern of RESOURCE_NAME_PATTERNS) {
+    const match = pattern.exec(line);
+    if (match) return match[1];
+  }
+  return null;
+}
+
+// The question an "Elaborate" button pre-fills into the chat popup for one
+// finding line. Pure and testable: given a resource name, ask about that
+// name specifically, so searchLines() (see above) matches on the identifier
+// rather than diluting on generic words. Otherwise fall back to quoting the
+// line, which still works, just less precisely.
+export function questionForFinding(line) {
+  const name = resourceNameFrom(line);
+  return name ? `What is the state of ${name}?` : `Tell me more about: ${line}`;
+}
+
 async function readReportText(file) {
   if (!file) return "";
   try {
@@ -700,6 +726,14 @@ const DASHBOARD_STYLE = `
       max-height: 260px; overflow-y: auto;
     }
     .findings li { padding: .1rem 0; border-bottom: none; font-size: .82rem; }
+    .elaborate-btn {
+      display: inline-flex; align-items: center; justify-content: center;
+      width: 1.2rem; height: 1.2rem; margin-left: .3rem; padding: 0;
+      font-size: .6rem; line-height: 1; border-radius: 4px;
+      border: 1px solid var(--border-strong); background: var(--surface); color: inherit;
+      opacity: .55; vertical-align: middle;
+    }
+    .elaborate-btn:hover { opacity: 1; background: color-mix(in srgb, CanvasText 8%, transparent); }
     .run-check {
       display: flex; flex-wrap: wrap; align-items: center; gap: .6rem;
       margin-top: 1rem; padding-top: 1rem; border-top: 1px solid var(--border);
@@ -888,6 +922,28 @@ function chatScript() {
         }
       });
     }
+
+    // An "Elaborate" button on the main dashboard opens this page (or
+    // re-navigates an already-open popup) with ?environment=...&question=...
+    // &auto=1. Prefill and ask it once, then drop the params so a manual
+    // reload of the popup does not re-ask the same question.
+    if (askForm) {
+      const params = new URLSearchParams(location.search);
+      const question = params.get("question");
+      if (question) {
+        const environment = params.get("environment");
+        const select = askForm.querySelector("select[name=environment]");
+        const input = askForm.querySelector("input[name=question]");
+        if (environment && select && [...select.options].some((opt) => opt.value === environment)) {
+          select.value = environment;
+        }
+        if (input) input.value = question;
+        history.replaceState(null, "", location.pathname);
+        if (params.get("auto") === "1" && askForm.requestSubmit) {
+          askForm.requestSubmit();
+        }
+      }
+    }
   `;
 }
 
@@ -947,7 +1003,7 @@ export function renderDashboard(status) {
       const findingsBlock = findingLines.length
         ? `<details class="findings">
             <summary>${escapeHtml(summarizeFindingLines(findingLines))}</summary>
-            <ul>${findingLines.slice(0, FINDINGS_SHOWN).map((line) => `<li>${escapeHtml(line)}</li>`).join("")}</ul>
+            <ul>${findingLines.slice(0, FINDINGS_SHOWN).map((line) => `<li>${escapeHtml(line)} <button type="button" class="elaborate-btn" title="Elaborate in chat" aria-label="Elaborate in chat" data-environment="${escapeHtml(row.environment)}" data-question="${escapeHtml(questionForFinding(line))}">▶</button></li>`).join("")}</ul>
             ${findingLines.length > FINDINGS_SHOWN ? `<p class="dim">+${findingLines.length - FINDINGS_SHOWN} more in the full report.</p>` : ""}
           </details>`
         : findingsCount > 0
@@ -1137,6 +1193,17 @@ export function renderDashboard(status) {
         window.open("/chat", "kafka-sre-chat", "width=440,height=640,resizable=yes,scrollbars=yes");
       });
     }
+    document.querySelectorAll(".elaborate-btn").forEach((button) => {
+      button.addEventListener("click", () => {
+        const environment = button.getAttribute("data-environment") || "*";
+        const question = button.getAttribute("data-question") || "";
+        const params = new URLSearchParams({ environment, question, auto: "1" });
+        // Reusing the window name both focuses an already-open popup and
+        // navigates it to the new question, so clicking a second finding
+        // while the popup is still open just asks the next thing in it.
+        window.open(\`/chat?\${params.toString()}\`, "kafka-sre-chat", "width=440,height=640,resizable=yes,scrollbars=yes");
+      });
+    });
     document.querySelectorAll("button[data-draft]").forEach((button) => {
       button.addEventListener("click", async () => {
         const file = button.getAttribute("data-draft");
