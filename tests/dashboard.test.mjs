@@ -778,6 +778,14 @@ test("renderChatPage renders a standalone chat form with no popup link and no re
   assert.equal(html.includes("setInterval(refresh"), false);
 });
 
+test("the chat panel has a Clear button wired to wipe the log and its saved history", () => {
+  const html = renderChatPage({ loops: [] });
+  assert.match(html, /id="clear-chat"/);
+  assert.match(html, /getElementById\("clear-chat"\)/);
+  assert.match(html, /chatHistory = \[\];/);
+  assert.match(html, /chatLog\.replaceChildren\(\);/);
+});
+
 test("GET /chat serves the standalone chat page and POST /api/ask still works from it", async () => {
   const paths = await fixture();
   const server = createDashboardServer({
