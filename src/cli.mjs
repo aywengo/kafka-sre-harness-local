@@ -6,6 +6,7 @@ import { loadJson, resolveCluster } from "./clusters.mjs";
 import { runConnect } from "./connect.mjs";
 import { listenDashboard } from "./dashboard.mjs";
 import { enforceShell, listEnvironments } from "./environments.mjs";
+import { LoopBusyError, withLoopLock } from "./lock.mjs";
 import {
   acceptProposal,
   addAgentNote,
@@ -49,6 +50,12 @@ function flagPath(flags, name, fallback) {
   return path.resolve(flags[name] || fallback);
 }
 
+// One lock for every command that reads a cluster or changes how it is
+// reached. See src/lock.mjs.
+function lockFile(flags) {
+  return path.resolve(flags.lock || ".state/loop.lock");
+}
+
 function memoryDir(flags) {
   return path.resolve(flags.memory || process.env.KAFKA_SRE_MEMORY || "memory");
 }
@@ -87,13 +94,14 @@ async function writeState(file, state) {
   await rename(tmp, file);
 }
 
-async function runIncident(incident, flags, deliverTargets) {
+async function runIncident(incident, flags, deliverTargets, extra = {}) {
   const config = await loadJson(flagPath(flags, "config", "config/clusters.json"));
   const report = await triage(incident, {
     config,
     noLlm: Boolean(flags["no-llm"]),
     probeRegistry: Boolean(flags["probe-registry"]) || incident.playbook === "strimzi-health",
     now: flags.now ? new Date(flags.now) : new Date(),
+    reachability: extra.reachability,
   });
   const results = await deliver(report, {
     targets: deliverTargets,
@@ -114,6 +122,42 @@ async function runIncident(incident, flags, deliverTargets) {
     ref: local?.file || "",
   });
   return report;
+}
+
+async function runTick(flags) {
+  const schedules = await loadJson(flagPath(flags, "schedules", "config/schedules.json"));
+  const stateFile = flagPath(flags, "state", ".state/schedules.json");
+  const state = await readState(stateFile);
+  const now = flags.now ? new Date(flags.now) : new Date();
+  // Shared by every schedule in this run, so an environment that had to be
+  // reconnected is reconnected once, not once per schedule.
+  const reachability = new Map();
+  const { state: next, results } = await runDue({
+    schedules: schedules.schedules ?? [],
+    state,
+    now,
+    run: async (schedule) => {
+      const report = await runIncident({
+        source: "schedule",
+        cluster: schedule.cluster,
+        text: schedule.text || `Scheduled ${schedule.playbook || "strimzi-health"} check.`,
+        playbook: schedule.playbook || "strimzi-health",
+      }, { ...flags, "probe-registry": true, now: now.toISOString(), memoryKind: "tick" }, schedule.deliver || ["local"], { reachability });
+      if (report.clusterRead === "unread") {
+        throw new Error(report.gaps[0] || `${schedule.cluster} was not read.`);
+      }
+      return report;
+    },
+  });
+  if (results.length === 0) {
+    process.stderr.write("No schedule was due.\n");
+    return;
+  }
+  await writeState(stateFile, next);
+  const failed = results.filter((item) => !item.ok);
+  for (const item of failed) process.stderr.write(`${item.id}: ${item.error}\n`);
+  process.stderr.write(`Ran ${results.length - failed.length} of ${results.length} due schedule(s).\n`);
+  if (failed.length > 0) process.exitCode = 1;
 }
 
 async function main() {
@@ -249,6 +293,7 @@ Real routes stay in config/clusters.json and config/schedules.json.
         statePath: flagPath(flags, "state", ".state/schedules.json"),
         memoryPath: memoryDir(flags),
         outboxPath: flagPath(flags, "outbox", "outbox"),
+        lockPath: lockFile(flags),
       },
     });
     const address = server.address();
@@ -269,7 +314,7 @@ Real routes stay in config/clusters.json and config/schedules.json.
     if (!flags.cluster) throw new Error("connect needs --cluster.");
     const config = await loadJson(flagPath(flags, "config", "config/clusters.json"));
     const environment = resolveCluster(config, flags.cluster);
-    const result = await runConnect(environment);
+    const result = await withLoopLock(lockFile(flags), "connect", () => runConnect(environment));
     process.stdout.write(result.stdout);
     if (result.stderr) process.stderr.write(result.stderr);
     await remember(flags, {
@@ -348,53 +393,31 @@ Real routes stay in config/clusters.json and config/schedules.json.
     if (!file) throw new Error("triage needs --file.");
     const incident = await loadJson(path.resolve(file));
     const targets = String(flags.deliver || incident.deliver || "local").split(",").filter(Boolean);
-    await runIncident(incident, flags, targets);
+    await withLoopLock(lockFile(flags), "triage", () => runIncident(incident, flags, targets));
     return;
   }
 
   if (cmd === "health") {
     if (!flags.cluster) throw new Error("health needs --cluster.");
     const targets = String(flags.deliver || "local").split(",").filter(Boolean);
-    await runIncident({
+    await withLoopLock(lockFile(flags), "health", () => runIncident({
       source: "schedule",
       cluster: flags.cluster,
       text: "Scheduled Strimzi health check.",
       playbook: "strimzi-health",
-    }, { ...flags, "probe-registry": true, memoryKind: "health" }, targets);
+    }, { ...flags, "probe-registry": true, memoryKind: "health" }, targets));
     return;
   }
 
   if (cmd === "tick") {
-    const schedules = await loadJson(flagPath(flags, "schedules", "config/schedules.json"));
-    const stateFile = flagPath(flags, "state", ".state/schedules.json");
-    const state = await readState(stateFile);
-    const now = flags.now ? new Date(flags.now) : new Date();
-    const { state: next, results } = await runDue({
-      schedules: schedules.schedules ?? [],
-      state,
-      now,
-      run: async (schedule) => {
-        const report = await runIncident({
-          source: "schedule",
-          cluster: schedule.cluster,
-          text: schedule.text || `Scheduled ${schedule.playbook || "strimzi-health"} check.`,
-          playbook: schedule.playbook || "strimzi-health",
-        }, { ...flags, "probe-registry": true, now: now.toISOString(), memoryKind: "tick" }, schedule.deliver || ["local"]);
-        if (report.clusterRead === "unread") {
-          throw new Error(report.gaps[0] || `${schedule.cluster} was not read.`);
-        }
-        return report;
-      },
-    });
-    if (results.length === 0) {
-      process.stderr.write("No schedule was due.\n");
-      return;
+    try {
+      await withLoopLock(lockFile(flags), "tick", () => runTick(flags));
+    } catch (error) {
+      // A tick that finds another loop running has nothing to do. It is not a
+      // failure, so cron stays quiet and the next tick tries again.
+      if (!(error instanceof LoopBusyError)) throw error;
+      process.stderr.write(`${error.message} Skipping this tick.\n`);
     }
-    await writeState(stateFile, next);
-    const failed = results.filter((item) => !item.ok);
-    for (const item of failed) process.stderr.write(`${item.id}: ${item.error}\n`);
-    process.stderr.write(`Ran ${results.length - failed.length} of ${results.length} due schedule(s).\n`);
-    if (failed.length > 0) process.exitCode = 1;
     return;
   }
 

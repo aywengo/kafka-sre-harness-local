@@ -50,9 +50,11 @@ function asKafkaConnectList(value, defaultNamespace) {
 // no reachability problem (or no such script) just omits it. command and
 // args are run with execFile, never a shell, so this is never parsed as a
 // shell command line regardless of what the script's own output or argv
-// contain. It is only ever run by an explicit "connect" action (the CLI
-// command or a dashboard button), never from tick or a schedule, since it
-// may need an interactive login the first time.
+// contain. It runs in two cases: an explicit "connect" (the CLI command or
+// the dashboard's Reconnect), and before a loop reads this environment, but
+// only when a cheap probe shows the cluster does not answer (see
+// ensureReachable in connect.mjs). Its stdin is closed, so a script that
+// stops to ask a question fails fast instead of hanging an unattended run.
 function asConnect(value, name) {
   if (value == null || value === "") return null;
   if (typeof value !== "object" || Array.isArray(value)) {

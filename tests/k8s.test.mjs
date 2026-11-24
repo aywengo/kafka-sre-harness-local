@@ -8,6 +8,7 @@ import {
   summarizeKafka,
   summarizeKafkaConnect,
   summarizeKafkaConnector,
+  rootCauseOf,
 } from "../src/k8s.mjs";
 
 const observed = {
@@ -188,6 +189,57 @@ test("a failed task's trace is surfaced, truncated to its first line", () => {
   });
   assert.equal(longSingleLine[0].includes("x".repeat(240) + "…"), true);
   assert.equal(longSingleLine[0].includes("x".repeat(241)), false);
+});
+
+// Shaped like a real failed BigQuery sink task on staging: a generic wrapper
+// first, the actual cause at the bottom of the chain, stack frames between.
+const BQ_TRACE = [
+  "org.apache.kafka.connect.errors.ConnectException: Exiting WorkerSinkTask due to unrecoverable exception.",
+  "\tat org.apache.kafka.connect.runtime.WorkerSinkTask.deliverMessages(WorkerSinkTask.java:636)",
+  "Caused by: com.wepay.kafka.connect.bigquery.exception.BigQueryConnectException: A write thread has failed with an unrecoverable error",
+  "\tat com.wepay.kafka.connect.bigquery.write.batch.KCBQThreadPoolExecutor.maybeThrowEncounteredErrors(KCBQThreadPoolExecutor.java:108)",
+  "Caused by: Failed to write rows to GCS",
+  "Caused by: java.lang.IllegalStateException: Cannot perform union operation on two fields having different datatypes. Field name is 'lines' and datatypes are 'RECORD' and 'STRING'.",
+  "\t... 3 more",
+].join("\n");
+
+test("rootCauseOf prefers the deepest Caused by over the generic wrapper line", () => {
+  assert.equal(
+    rootCauseOf(BQ_TRACE),
+    "java.lang.IllegalStateException: Cannot perform union operation on two fields having different datatypes. Field name is 'lines' and datatypes are 'RECORD' and 'STRING'.",
+  );
+  // No cause chain: fall back to the first line, with an ellipsis when more follows.
+  assert.equal(rootCauseOf("java.lang.OutOfMemoryError: heap\n\tat X.y(X.java:1)"), "java.lang.OutOfMemoryError: heap…");
+  assert.equal(rootCauseOf("java.lang.OutOfMemoryError: heap"), "java.lang.OutOfMemoryError: heap");
+  assert.equal(rootCauseOf(""), "");
+  assert.equal(rootCauseOf(undefined), "");
+  assert.equal(rootCauseOf("Caused by: " + "x".repeat(400)).length, 241);
+});
+
+test("a failed connector shows its real cause, and tasks failing the same way share one entry", () => {
+  const lines = summarizeKafkaConnector({
+    items: [{
+      metadata: { name: "sink" },
+      status: {
+        conditions: [],
+        connectorStatus: {
+          connector: { state: "RUNNING" },
+          tasks: [
+            { id: 0, state: "FAILED", trace: BQ_TRACE },
+            { id: 1, state: "FAILED", trace: BQ_TRACE },
+            { id: 2, state: "FAILED", trace: BQ_TRACE },
+            { id: 3, state: "FAILED" },
+            { id: 4, state: "RUNNING" },
+          ],
+        },
+      },
+    }],
+  });
+  const line = lines[0];
+  assert.match(line, /task-0, task-1, task-2 FAILED: java\.lang\.IllegalStateException: Cannot perform union operation/);
+  assert.match(line, /task-3 FAILED$/, "a task with no trace stays on its own");
+  assert.equal(line.includes("Exiting WorkerSinkTask"), false, "the generic wrapper is not what gets shown");
+  assert.equal((line.match(/Cannot perform union/g) ?? []).length, 1, "the shared cause appears once, not three times");
 });
 
 test("collectCluster adds no extra calls when kafkaConnect is unset", async () => {

@@ -68,3 +68,58 @@ test("a registry probe does not follow a redirect", async () => {
   assert.match(report.markdown, /orders-value/);
   assert.match(report.markdown, /Schema compatibility was not decided/);
 });
+
+const CONNECT_CONFIG = {
+  environments: [{
+    name: "stg",
+    kubeContext: "stg-ctx",
+    namespace: "kafka",
+    kafka: "demo",
+    connect: { command: "/opt/activate.sh", args: ["-project", "stg"] },
+  }],
+};
+
+test("triage reconnects a cluster that does not answer, then reads it and says so", async () => {
+  const calls = [];
+  let up = false;
+  const report = await triage(
+    { source: "schedule", cluster: "stg", text: "check", playbook: "strimzi-health" },
+    {
+      config: CONNECT_CONFIG,
+      noLlm: true,
+      execImpl: async (_bin, args) => {
+        calls.push(args.includes("/version") ? "probe" : "read");
+        if (args.includes("/version") && !up) throw new Error("refused");
+        return { stdout: JSON.stringify({ items: [] }) };
+      },
+      connectExecImpl: async () => {
+        calls.push("connect");
+        up = true;
+        return { stdout: "", stderr: "" };
+      },
+    },
+  );
+  assert.equal(report.clusterRead, "live");
+  assert.deepEqual(calls.slice(0, 3), ["probe", "connect", "probe"]);
+  assert.equal(calls.filter((call) => call === "read").length > 0, true);
+  assert.match(report.observed[0], /stg did not answer, so its connect command ran before this read/);
+});
+
+test("triage does not read a cluster that is still unreachable after connect", async () => {
+  const calls = [];
+  const report = await triage(
+    { source: "schedule", cluster: "stg", text: "check", playbook: "strimzi-health" },
+    {
+      config: CONNECT_CONFIG,
+      noLlm: true,
+      execImpl: async (_bin, args) => {
+        calls.push(args.includes("/version") ? "probe" : "read");
+        throw new Error("Error 403 (Forbidden)");
+      },
+      connectExecImpl: async () => ({ stdout: "", stderr: "" }),
+    },
+  );
+  assert.equal(report.clusterRead, "unread");
+  assert.equal(calls.includes("read"), false, "no resource read is attempted against an unreachable cluster");
+  assert.match(report.gaps[0], /stg is unreachable: still unreachable after connect/);
+});

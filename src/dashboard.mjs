@@ -6,6 +6,7 @@ import { loadJson, resolveCluster } from "./clusters.mjs";
 import { runConnect } from "./connect.mjs";
 import { listEnvironments } from "./environments.mjs";
 import { isLocalModelUrl, summarize } from "./llm.mjs";
+import { LoopBusyError, readLoopLock, withLoopLock } from "./lock.mjs";
 import { appendAction, listOpenFlags, listPendingProposals, readRecentActions } from "./memory.mjs";
 import { dueSchedules } from "./schedule.mjs";
 import { formatWarsaw } from "./time.mjs";
@@ -397,7 +398,12 @@ function latestLoop(actions, environment, scheduleId) {
 // click should not eat even that by default). Pass { noLlm: false } to opt
 // into the model from the dashboard, same report shape either way.
 export async function runHealthCheck(options) {
-  const { cluster, configPath, outboxPath, memoryPath, now, execImpl, fetchImpl, llm, noLlm = true } = options;
+  const { lockPath } = options;
+  return withLoopLock(lockPath, "dashboard check", () => runHealthCheckUnlocked(options));
+}
+
+async function runHealthCheckUnlocked(options) {
+  const { cluster, configPath, outboxPath, memoryPath, now, execImpl, connectExecImpl, fetchImpl, llm, noLlm = true } = options;
   if (!cluster || typeof cluster !== "string") throw new Error("cluster is required.");
   const config = await loadJson(configPath);
   const report = await triage({
@@ -411,6 +417,7 @@ export async function runHealthCheck(options) {
     probeRegistry: true,
     now: now ?? new Date(),
     execImpl,
+    connectExecImpl,
     fetchImpl,
     llm,
   });
@@ -525,6 +532,7 @@ export async function collectStatus(options = {}) {
     flags,
     proposals,
     connectableEnvironments: environments.filter((environment) => environment.connect).map((environment) => environment.name),
+    loopLock: await readLoopLock(options.lockPath, { now }),
   };
 }
 
@@ -532,6 +540,10 @@ export async function collectStatus(options = {}) {
 // connect.mjs) and record it in memory the same way a health check is, so
 // "it worked" or "it didn't" shows up in the action log either way.
 export async function runConnectAction(options) {
+  return withLoopLock(options.lockPath, "dashboard connect", () => runConnectActionUnlocked(options));
+}
+
+async function runConnectActionUnlocked(options) {
   const { cluster, configPath, memoryPath, now } = options;
   if (!cluster || typeof cluster !== "string") throw new Error("cluster is required.");
   const config = await loadJson(configPath);
@@ -1133,6 +1145,7 @@ export function renderDashboard(status) {
 
   <section class="wide">
     <h2>Environment loops</h2>
+    ${status.loopLock ? `<p class="meta"><span class="dot badge-warn"></span>A loop is running: ${escapeHtml(status.loopLock.owner)} (pid ${escapeHtml(status.loopLock.pid)}) since ${escapeHtml(status.loopLock.at)}. Run and Reconnect wait until it ends.</p>` : ""}
     <div class="chips">${summaryChips}</div>
     <table>
       <thead><tr><th>Status</th><th>Environment</th><th>Trust</th><th>Schedule</th><th>Last success</th><th>Due</th><th>Last action</th></tr></thead>
@@ -1191,8 +1204,21 @@ export function renderDashboard(status) {
   </main>
 
   <script>
+    // The page reloads itself every 15s to pick up new state. That reload
+    // used to land in the middle of a slow action (Reconnect can take a minute
+    // or more) and wipe its status and output, so it looked like nothing
+    // happened. Hold the reload while an action runs, and for a minute after
+    // it ends so its output can be read.
+    let actionsInFlight = 0;
+    let holdReloadUntil = 0;
+    function beginAction() { actionsInFlight += 1; }
+    function endAction() {
+      actionsInFlight = Math.max(0, actionsInFlight - 1);
+      holdReloadUntil = Date.now() + 60000;
+    }
     async function refresh() {
       try {
+        if (actionsInFlight > 0 || Date.now() < holdReloadUntil) return;
         // Don't yank the page out from under someone mid-question on the main
         // dashboard. The popup window ("Open in a window" above) has no
         // refresh loop at all, which is the sturdier fix; this is a cheap
@@ -1214,6 +1240,7 @@ export function renderDashboard(status) {
         const resultEl = document.getElementById("check-result");
         const cluster = new FormData(checkForm).get("cluster");
         button.disabled = true;
+        beginAction();
         statusEl.textContent = \`Running a health check on \${cluster}…\`;
         resultEl.hidden = true;
         try {
@@ -1234,6 +1261,7 @@ export function renderDashboard(status) {
           statusEl.textContent = \`Check failed: \${error.message}\`;
         } finally {
           button.disabled = false;
+          endAction();
         }
       });
     }
@@ -1246,7 +1274,8 @@ export function renderDashboard(status) {
         const resultEl = document.getElementById("connect-result");
         const cluster = new FormData(connectForm).get("cluster");
         button.disabled = true;
-        statusEl.textContent = \`Connecting \${cluster}…\`;
+        beginAction();
+        statusEl.textContent = \`Connecting \${cluster}… this can take a minute or more.\`;
         resultEl.hidden = true;
         try {
           const response = await fetch("/api/connect", {
@@ -1268,6 +1297,7 @@ export function renderDashboard(status) {
           statusEl.textContent = \`Connect failed: \${error.message}\`;
         } finally {
           button.disabled = false;
+          endAction();
         }
       });
     }
@@ -1283,6 +1313,7 @@ export function renderDashboard(status) {
         const question = button.getAttribute("data-question") || "";
         const originalLabel = button.textContent;
         button.disabled = true;
+        beginAction();
         button.textContent = "…";
         button.title = \`Refreshing \${environment} before asking…\`;
         try {
@@ -1304,6 +1335,7 @@ export function renderDashboard(status) {
           button.disabled = false;
           button.textContent = originalLabel;
           button.title = "Elaborate in chat";
+          endAction();
         }
         const params = new URLSearchParams({ environment, question, auto: "1" });
         // Reusing the window name both focuses an already-open popup and
@@ -1425,9 +1457,11 @@ export function createDashboardServer(options) {
             configPath: paths.configPath,
             outboxPath: paths.outboxPath,
             memoryPath: paths.memoryPath,
+            lockPath: paths.lockPath,
             now: options.now?.() ?? new Date(),
             fetchImpl: options.fetchImpl,
             execImpl: options.execImpl,
+            connectExecImpl: options.connectExecImpl,
           });
           res.writeHead(200, { "content-type": "application/json" });
           res.end(JSON.stringify({
@@ -1438,8 +1472,9 @@ export function createDashboardServer(options) {
             markdown: report.markdown,
           }));
         } catch (error) {
-          res.writeHead(400, { "content-type": "application/json" });
-          res.end(JSON.stringify({ ok: false, reason: error.message || "check failed" }));
+          const busy = error instanceof LoopBusyError;
+          res.writeHead(busy ? 409 : 400, { "content-type": "application/json" });
+          res.end(JSON.stringify({ ok: false, busy, reason: error.message || "check failed" }));
         }
         return;
       }
@@ -1459,14 +1494,16 @@ export function createDashboardServer(options) {
             cluster: body.cluster,
             configPath: paths.configPath,
             memoryPath: paths.memoryPath,
+            lockPath: paths.lockPath,
             now: options.now?.() ?? new Date(),
             execImpl: options.execImpl,
           });
           res.writeHead(200, { "content-type": "application/json" });
           res.end(JSON.stringify(result));
         } catch (error) {
-          res.writeHead(400, { "content-type": "application/json" });
-          res.end(JSON.stringify({ ok: false, reason: error.message || "connect failed" }));
+          const busy = error instanceof LoopBusyError;
+          res.writeHead(busy ? 409 : 400, { "content-type": "application/json" });
+          res.end(JSON.stringify({ ok: false, busy, reason: error.message || "connect failed" }));
         }
         return;
       }

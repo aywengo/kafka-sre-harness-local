@@ -598,6 +598,84 @@ test("POST /api/connect runs only the configured command and ignores one in the 
   }
 });
 
+test("a held loop lock makes Run and Reconnect answer 409, shows in status, and renders a notice", async () => {
+  const paths = await fixture();
+  await writeFile(paths.configPath, JSON.stringify({
+    environments: [
+      { name: "stg", kubeContext: "stg-ctx", connect: { command: "/opt/activate.sh" } },
+      { name: "demo", kubeContext: "kind-strimzi" },
+    ],
+  }), "utf8");
+  const lockPath = path.join(path.dirname(paths.configPath), "state", "loop.lock");
+  const withLock = { ...paths, lockPath };
+  let ran = 0;
+  const server = createDashboardServer({
+    host: "127.0.0.1",
+    paths: withLock,
+    env: {},
+    execImpl: async () => { ran += 1; return { stdout: JSON.stringify({ items: [] }), stderr: "" }; },
+    fetchImpl: async () => { throw new Error("quiet"); },
+    now: () => new Date(),
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const { port } = server.address();
+  const post = (route, body) => fetch(`http://127.0.0.1:${port}${route}`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify(body),
+  });
+  try {
+    // Free: a check runs and the lock is released afterwards.
+    const free = await post("/api/check", { cluster: "demo" });
+    assert.equal(free.status, 200);
+    assert.equal((await (await fetch(`http://127.0.0.1:${port}/api/status`)).json()).loopLock, null);
+
+    // Held by another loop (this process, so certainly alive).
+    const { acquireLoopLock } = await import("../src/lock.mjs");
+    const lock = await acquireLoopLock(lockPath, { owner: "tick" });
+    const before = ran;
+    const check = await post("/api/check", { cluster: "demo" });
+    assert.equal(check.status, 409);
+    const checkBody = await check.json();
+    assert.equal(checkBody.busy, true);
+    assert.match(checkBody.reason, /Another loop is running: tick/);
+    const connect = await post("/api/connect", { cluster: "stg" });
+    assert.equal(connect.status, 409);
+    assert.equal(ran, before, "a refused request must not touch the cluster or run the script");
+
+    const status = await (await fetch(`http://127.0.0.1:${port}/api/status`)).json();
+    assert.equal(status.loopLock.owner, "tick");
+    const page = await (await fetch(`http://127.0.0.1:${port}/`)).text();
+    assert.match(page, /A loop is running: tick/);
+    await lock.release();
+
+    const after = await post("/api/check", { cluster: "demo" });
+    assert.equal(after.status, 200, "free again once the holder releases");
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+  }
+});
+
+test("the page holds its auto-reload while an action runs, and after it so output can be read", () => {
+  const html = renderDashboard({
+    at: NOW.toISOString(),
+    when: "2026-11-20T18:00:00+00:00",
+    harness: { node: "v20", clusters: "ok", schedules: "ok", state: "ok", memory: "ok", outbox: "ok", slackToken: false, kubectl: true },
+    models: { configured: false, reason: "x", model: "local", models: [], load: [] },
+    loops: [{ environment: "stg", trust: "ask", scheduleId: "", lastSuccess: "", due: false, last: null }],
+    jira: { configured: false, reason: "unset" },
+    drafts: [], flags: [], proposals: [],
+    connectableEnvironments: ["stg"],
+    loopLock: null,
+  });
+  const script = [...html.matchAll(/<script>([\s\S]*?)<\/script>/g)].map((m) => m[1]).join("\n");
+  new Function(script);
+  assert.match(script, /if \(actionsInFlight > 0 \|\| Date\.now\(\) < holdReloadUntil\) return;/);
+  // Every slow action begins and ends one: check, connect, elaborate.
+  assert.equal((script.match(/beginAction\(\);/g) ?? []).length, 3);
+  assert.equal((script.match(/endAction\(\);/g) ?? []).length, 3);
+});
+
 test("POST /api/check runs a health check and returns the report", async () => {
   const paths = await fixture();
   const server = createDashboardServer({

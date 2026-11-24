@@ -50,22 +50,55 @@ export function summarizeKafkaConnect(list) {
 }
 
 // Kafka Connect's own task status carries a "trace" field on a FAILED task:
-// the exception's message and stack trace from the worker. It is often many
-// lines; keep only the first, which is normally the exception class and
-// message ("org.apache.kafka.connect.errors.ConnectException: ..."), and cap
-// it like any other free-text field this harness summarizes. A trace is
-// worker-generated free text, not a credential field by name, so it passes
-// through redact()'s field-name check same as any other status text -- but
-// it is also the least-controlled text this harness surfaces, since a
-// connector's own error message could in principle echo a secret it was
-// misconfigured with. Treat an elaborated trace with that in mind.
-function describeFailedTask(task) {
-  const base = `task-${task.id ?? "?"} ${task.state}`;
-  const trace = typeof task.trace === "string" ? task.trace.trim() : "";
-  if (!trace) return base;
-  const firstLine = trace.split("\n")[0].slice(0, 240);
-  const more = trace.length > firstLine.length;
-  return `${base}: ${firstLine}${more ? "…" : ""}`;
+// the worker's exception, with its whole cause chain and stack frames.
+//
+// The first line is nearly always a generic wrapper ("Exiting WorkerSinkTask
+// due to unrecoverable exception."), identical for every failure. The cause
+// worth reading is the deepest "Caused by:" line, so prefer that and fall back
+// to the first line only when the trace has no cause chain. Either way it is
+// one line, capped like any other free-text field this harness summarizes.
+//
+// A trace is worker-generated free text, not a credential field by name, so
+// redact()'s field-name check does not cover what it says. A connector's own
+// error message could in principle echo something it was misconfigured with.
+// Treat an elaborated trace with that in mind.
+const TRACE_LINE_MAX = 240;
+
+function clip(text) {
+  return text.length > TRACE_LINE_MAX ? `${text.slice(0, TRACE_LINE_MAX)}…` : text;
+}
+
+export function rootCauseOf(trace) {
+  const lines = typeof trace === "string" ? trace.split("\n").map((line) => line.trim()).filter(Boolean) : [];
+  if (lines.length === 0) return "";
+  const causes = lines.filter((line) => line.startsWith("Caused by:"));
+  if (causes.length > 0) return clip(causes[causes.length - 1].replace(/^Caused by:\s*/, ""));
+  const first = lines[0];
+  return lines.length > 1 && first.length <= TRACE_LINE_MAX ? `${first}…` : clip(first);
+}
+
+// "task-0, task-1 FAILED: <cause>": tasks that fail the same way share one
+// entry. A task with no trace stays on its own, as "task-2 FAILED".
+function describeFailedTasks(tasks) {
+  const entries = [];
+  const byCause = new Map();
+  for (const task of tasks) {
+    const id = `task-${task.id ?? "?"}`;
+    const cause = rootCauseOf(task.trace);
+    if (!cause) {
+      entries.push({ ids: [id], state: task.state, cause: "" });
+      continue;
+    }
+    const key = `${task.state}|${cause}`;
+    if (byCause.has(key)) {
+      byCause.get(key).ids.push(id);
+    } else {
+      const entry = { ids: [id], state: task.state, cause };
+      byCause.set(key, entry);
+      entries.push(entry);
+    }
+  }
+  return entries.map((entry) => `${entry.ids.join(", ")} ${entry.state}${entry.cause ? `: ${entry.cause}` : ""}`);
 }
 
 export function summarizeKafkaConnector(list) {
@@ -83,7 +116,7 @@ export function summarizeKafkaConnector(list) {
       ? "no tasks reported"
       : failed.length === 0
         ? `tasks ${tasks.length}/${tasks.length} running`
-        : `tasks not ready: ${failed.map(describeFailedTask).join("; ")}`;
+        : `tasks not ready: ${describeFailedTasks(failed).join("; ")}`;
     return `KafkaConnector ${name} ${readyText}, connector state ${connectorState}, ${taskText}`;
   });
 }
