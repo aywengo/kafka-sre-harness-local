@@ -1,0 +1,80 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import { causeKey, diffFindings, findingCause, findingKey, groupFindings, normalizeCause, resourceNameFrom } from "../src/findings.mjs";
+
+// Shaped like real staging and dev findings.
+const lines = (connector, field, tasks = "task-0, task-1, task-2") => `KafkaConnector ${connector} Ready condition missing, connector state RUNNING, tasks not ready: ${tasks} FAILED: java.lang.IllegalStateException: Cannot perform union operation on two fields having different datatypes. Field name is '${field}' and datatypes are 'RECORD' and 'STRING'.`;
+const BQ = (connector, dataset) => `KafkaConnector ${connector} Ready condition missing, connector state RUNNING, tasks not ready: task-0 FAILED: com.wepay.kafka.connect.bigquery.exception.BigQueryConnectException: Failed to write rows after BQ table creation or schema update within 30 attempts for: GenericData{classInfo=[datasetId, projectId, tableId], {datasetId=${dataset}, tableId…`;
+const AVRO = (uuid) => `KafkaConnector vt25-millilotto-events Ready condition missing, connector state RUNNING, tasks not ready: task-0 FAILED: org.apache.avro.SchemaParseException: Illegal character in: operator-${uuid}`;
+
+test("findingCause reads why a finding is a finding, for each kind", () => {
+  assert.match(findingCause(lines("a", "lines")), /^java\.lang\.IllegalStateException: Cannot perform union/);
+  assert.equal(findingCause("KafkaConnector s Ready condition missing, connector state RUNNING, tasks not ready: task-0 FAILED"), "FAILED with no error reported");
+  assert.equal(
+    findingCause("KafkaConnector s Ready=False (Failed), connector state RUNNING, tasks not ready: task-3 FAILED: one; task-0, task-1 FAILED: two"),
+    "two",
+    "the entry covering the most tasks wins",
+  );
+  assert.equal(findingCause("KafkaConnector s Ready=False (ConnectRestException), connector state FAILED, tasks 2/2 running"), "Ready=False (ConnectRestException), connector FAILED");
+  assert.equal(findingCause("Pod demo-broker-0 phase Running, not ready: kafka CrashLoopBackOff restarts 4"), "not ready: CrashLoopBackOff");
+  assert.equal(findingCause("Pod p phase Running, not ready: a CrashLoopBackOff restarts 1; b CrashLoopBackOff restarts 9"), "not ready: CrashLoopBackOff");
+  assert.equal(findingCause("Kafka demo version 4.0.0, Ready=False (NotReady): Under-replicated partitions"), "Ready=False (NotReady): Under-replicated partitions");
+  assert.equal(findingCause("KafkaConnect c replicas 1/2, Ready=False (NotReady)"), "Ready=False (NotReady)");
+  assert.equal(findingCause("Warning Unhealthy on demo-broker-0: Readiness probe failed"), "Unhealthy: Readiness probe failed");
+  assert.equal(findingCause("something else"), "something else");
+});
+
+test("normalizeCause blanks ids, object dumps and package names, but keeps what tells causes apart", () => {
+  assert.equal(normalizeCause(findingCause(AVRO("019d9ab9-03aa-7986-8faa-f1561feb26fc"))), "SchemaParseException: Illegal character in: operator-<id>");
+  assert.equal(
+    normalizeCause(findingCause(BQ("x", "kafka_vt02"))),
+    "BigQueryConnectException: Failed to write rows after BQ table creation or schema update within 30 attempts for: GenericData{…}",
+  );
+  assert.equal(normalizeCause("Closed {a {nested} b} then {x}"), "Closed {…} then {…}");
+  assert.equal(normalizeCause("offset 1234567 missing"), "offset <n> missing");
+  assert.equal(normalizeCause("within 30 attempts"), "within 30 attempts", "small numbers are part of the message");
+  assert.equal(normalizeCause("dial tcp 10.0.0.5:9092: refused"), "dial tcp 10.0.0.5:9092: refused", "an address is not a package name");
+  assert.notEqual(normalizeCause(findingCause(lines("a", "lines"))), normalizeCause(findingCause(lines("a", "flags"))), "a different field is a different cause");
+});
+
+test("groupFindings puts findings that fail the same way together, largest first", () => {
+  const all = [
+    lines("vt02-a", "lines"), lines("vt02-b", "lines"), lines("vt25-c", "lines"),
+    lines("vt02-d", "flags"),
+    BQ("vt02-e", "kafka_vt02"), BQ("vt25-f", "kafka_vt25"),
+    AVRO("019d9ab9-03aa-7986-8faa-f1561feb26fc"),
+    "Pod demo-broker-0 phase Running, not ready: kafka CrashLoopBackOff restarts 4",
+  ];
+  const groups = groupFindings(all);
+  assert.deepEqual(groups.map((g) => g.lines.length), [3, 2, 1, 1, 1, 1].slice(0, groups.length));
+  assert.equal(groups.length, 5);
+  assert.match(groups[0].label, /Field name is 'lines'/);
+  assert.equal(groups[0].kind, "KafkaConnector");
+  assert.match(groups[1].label, /^BigQueryConnectException/, "the two datasets fail the same way and group together");
+  assert.ok(groups.some((g) => g.kind === "Pod"));
+  assert.deepEqual(groupFindings([]), []);
+  assert.deepEqual(groupFindings(undefined), []);
+});
+
+test("causeKey is stable across ids, so an acknowledgement keeps matching", () => {
+  assert.equal(
+    causeKey(AVRO("019d9ab9-03aa-7986-8faa-f1561feb26fc")),
+    causeKey(AVRO("aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee")),
+  );
+  assert.equal(causeKey(lines("x", "lines")), causeKey(lines("y", "lines", "task-0")));
+  assert.match(causeKey(lines("x", "lines")), /^KafkaConnector\|/);
+});
+
+test("diffFindings reports new and resolved findings, ignoring a task id that changed", () => {
+  const before = [lines("vt02-a", "lines"), lines("vt02-b", "lines"), lines("vt02-c", "flags")];
+  const after = [
+    lines("vt02-a", "lines", "task-0"), // still failing the same way, different tasks
+    lines("vt02-b", "flags"), // same connector, now a different cause: new
+    lines("vt02-d", "lines"), // new connector
+  ];
+  const diff = diffFindings(after, before);
+  assert.deepEqual(diff.added.map(resourceNameFrom), ["vt02-b", "vt02-d"]);
+  assert.deepEqual(diff.resolved.map(resourceNameFrom), ["vt02-b", "vt02-c"]);
+  assert.deepEqual(diffFindings(before, before), { added: [], resolved: [] });
+  assert.equal(findingKey(lines("vt02-a", "lines")), findingKey(lines("vt02-a", "lines", "task-9")));
+});

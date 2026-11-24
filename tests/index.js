@@ -8,6 +8,7 @@ import "./connect.test.mjs";
 import "./cron-tick.test.mjs";
 import "./dashboard.test.mjs";
 import "./environments.test.mjs";
+import "./findings.test.mjs";
 import "./gate-extension.test.mjs";
 import "./k8s.test.mjs";
 import "./llm.test.mjs";

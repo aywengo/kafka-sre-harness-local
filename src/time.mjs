@@ -123,3 +123,53 @@ export function isDue(schedule, lastIso, now) {
   }
   throw new Error(`Schedule ${schedule.id} needs every or dailyAt.`);
 }
+
+// When a schedule next becomes due, by the same rule isDue uses (slack included).
+// A schedule that is due now, or has never run, answers `now`. Pair it with the
+// cron cadence to know when it will actually run: the first tick at or after it.
+export function nextDueAt(schedule, lastIso, now) {
+  const last = lastIso ? new Date(lastIso) : null;
+  if (schedule.every) {
+    if (!last || Number.isNaN(last.getTime())) return now;
+    const interval = parseEvery(schedule.every);
+    const at = new Date(last.getTime() + interval - dueSlackMs(interval));
+    return at < now ? now : at;
+  }
+  if (schedule.dailyAt) {
+    const timeZone = schedule.timezone || "Europe/Warsaw";
+    const today = zonedSlot(now, schedule.dailyAt, timeZone);
+    if (now < today) return today;
+    if (!last || last < today) return now;
+    return zonedSlot(new Date(now.getTime() + 86_400_000), schedule.dailyAt, timeZone);
+  }
+  return now;
+}
+
+// A schedule is overdue when its last success is older than twice its interval
+// (for dailyAt, a day and a half): cron stopped, the laptop slept, or every run
+// has been failing. A schedule that has never run is not overdue, just due.
+export function isOverdue(schedule, lastIso, now) {
+  if (!lastIso) return false;
+  const last = new Date(lastIso);
+  if (Number.isNaN(last.getTime())) return false;
+  const limit = schedule.every ? 2 * parseEvery(schedule.every) : 36 * 3_600_000;
+  return now.getTime() - last.getTime() > limit;
+}
+
+// "3 min ago", "2 h ago", "just now". Coarse on purpose: it is read at a glance.
+export function relativeAge(fromIso, now) {
+  const from = new Date(fromIso);
+  if (!fromIso || Number.isNaN(from.getTime())) return "";
+  const seconds = Math.max(0, Math.round((now.getTime() - from.getTime()) / 1000));
+  if (seconds < 45) return "just now";
+  const minutes = Math.round(seconds / 60);
+  if (minutes < 60) return `${minutes} min ago`;
+  const hours = Math.round(minutes / 60);
+  if (hours < 48) return `${hours} h ago`;
+  return `${Math.round(hours / 24)} d ago`;
+}
+
+// "06:00" on the Warsaw clock, the zone every report is written in.
+export function warsawClock(date) {
+  return new Intl.DateTimeFormat("en-GB", { timeZone: "Europe/Warsaw", hour: "2-digit", minute: "2-digit", hourCycle: "h23" }).format(date);
+}

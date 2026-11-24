@@ -1,16 +1,21 @@
-import { access, readdir, readFile, writeFile } from "node:fs/promises";
+import { access, readdir, readFile, stat, writeFile } from "node:fs/promises";
 import http from "node:http";
+import { userInfo } from "node:os";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 import { deliver } from "./channels.mjs";
 import { loadJson, resolveCluster } from "./clusters.mjs";
 import { runConnect } from "./connect.mjs";
 import { listEnvironments } from "./environments.mjs";
+import { diffFindings, groupFindings, resourceNameFrom } from "./findings.mjs";
 import { isLocalModelUrl, summarize } from "./llm.mjs";
 import { LoopBusyError, readLoopLock, withLoopLock } from "./lock.mjs";
 import {
   addAgentNote,
+  appendAck,
   appendAction,
   appendFlag,
+  listActiveAcks,
   listOpenFlags,
   listPendingProposals,
   memoryPaths,
@@ -20,11 +25,13 @@ import {
   scrub,
 } from "./memory.mjs";
 import { evaluateSchedules, resolveSchedules } from "./schedule.mjs";
-import { formatWarsaw } from "./time.mjs";
+import { formatWarsaw, isOverdue, nextDueAt, relativeAge, warsawClock } from "./time.mjs";
 import { triage } from "./triage.mjs";
 
 const DEFAULT_JQL = "assignee = currentUser() AND resolution = Unresolved ORDER BY updated DESC";
 const DRAFT_NAME = /^slack-[A-Za-z0-9]+-[0-9.]+\.md$/;
+// A triage report's file name, as channels.mjs writes it: <cluster>-<playbook>-<stamp>.md.
+const REPORT_NAME = /^[A-Za-z0-9][A-Za-z0-9._-]*\.md$/;
 
 export function escapeHtml(value) {
   return String(value ?? "")
@@ -335,21 +342,6 @@ export function summarizeFindingLines(findings) {
   return `${findings.length} finding${findings.length === 1 ? "" : "s"}: ${parts.join(", ")}.`;
 }
 
-const RESOURCE_NAME_PATTERNS = [
-  /^KafkaConnector\s+(\S+)/,
-  /^KafkaConnect\s+(\S+)/,
-  /^Kafka\s+(\S+)/,
-  /^Pod\s+(\S+)/,
-  /^Warning\s+\S+\s+on\s+(\S+?):/,
-];
-
-function resourceNameFrom(line) {
-  for (const pattern of RESOURCE_NAME_PATTERNS) {
-    const match = pattern.exec(line);
-    if (match) return match[1];
-  }
-  return null;
-}
 
 // The question an "Elaborate" button pre-fills into the chat popup for one
 // finding line. Pure and testable: given a resource name, ask about that
@@ -385,18 +377,6 @@ async function readFindingsFromReport(file) {
   return extractFindings(await readReportText(file));
 }
 
-function latestLoop(actions, environment, scheduleId) {
-  for (let i = actions.length - 1; i >= 0; i -= 1) {
-    const row = actions[i];
-    if (row.kind !== "health" && row.kind !== "tick") continue;
-    if (environment && row.environment && row.environment !== environment) continue;
-    if (scheduleId && row.ref && !String(row.ref).includes(scheduleId) && row.summary && !row.summary.includes(scheduleId)) {
-      // Prefer matching environment; schedule id is optional in the summary.
-    }
-    if (!environment || row.environment === environment) return row;
-  }
-  return null;
-}
 
 // Run the same read-only triage path as `node src/cli.mjs health --cluster
 // <name>`, triggered from the dashboard instead of a terminal. The cluster
@@ -413,7 +393,7 @@ function latestLoop(actions, environment, scheduleId) {
 // into the model from the dashboard, same report shape either way.
 export async function runHealthCheck(options) {
   const { lockPath } = options;
-  return withLoopLock(lockPath, "dashboard check", () => runHealthCheckUnlocked(options));
+  return withLoopLock(lockPath, "dashboard check", () => runHealthCheckUnlocked(options), { environment: String(options.cluster ?? "") });
 }
 
 async function runHealthCheckUnlocked(options) {
@@ -453,6 +433,51 @@ async function runHealthCheckUnlocked(options) {
   return report;
 }
 
+// The checks recorded for one environment, newest first: health runs, ticks
+// and dashboard checks alike, each with the report it wrote.
+function checksFor(actions, environment) {
+  return actions
+    .filter((row) => (row.kind === "health" || row.kind === "tick") && row.environment === environment)
+    .reverse();
+}
+
+// The report a check wrote, by file name, when it is in the outbox. A report
+// written somewhere else (a test, an --outbox elsewhere) is not linked.
+function reportName(ref, outboxPath) {
+  if (!ref || !outboxPath) return "";
+  const root = path.resolve(outboxPath);
+  const file = path.resolve(ref);
+  return path.dirname(file) === root && REPORT_NAME.test(path.basename(file)) ? path.basename(file) : "";
+}
+
+// Rounded up to the minute: a schedule due at 06:59:00.6 runs at the first
+// tick on or after it, which is the 07:00 tick, not "06:59".
+function ceilMinute(date) {
+  const ms = 60_000;
+  return new Date(Math.ceil(date.getTime() / ms) * ms);
+}
+
+const SRC_DIR = path.dirname(fileURLToPath(import.meta.url));
+
+// Whether the code this dashboard is running is older than the code on disk.
+// A long-running dashboard keeps the code it started with, so after a change
+// it can serve a page that disagrees with what tick does, or fail outright.
+export async function codeFreshness(startedAt, srcDir = SRC_DIR) {
+  if (!startedAt) return { stale: false, changedAt: "" };
+  let newest = 0;
+  try {
+    for (const name of await readdir(srcDir)) {
+      if (!name.endsWith(".mjs")) continue;
+      newest = Math.max(newest, (await stat(path.join(srcDir, name))).mtimeMs);
+    }
+  } catch {
+    return { stale: false, changedAt: "" };
+  }
+  return newest > startedAt.getTime()
+    ? { stale: true, changedAt: new Date(newest).toISOString() }
+    : { stale: false, changedAt: "" };
+}
+
 export async function collectStatus(options = {}) {
   const now = options.now ?? new Date();
   const env = options.env ?? process.env;
@@ -486,41 +511,78 @@ export async function collectStatus(options = {}) {
     ? await readRecentActions(memoryPath, 100)
     : [];
 
+  const acks = memoryPath && await readable(memoryPath) ? await listActiveAcks(memoryPath, now).catch(() => []) : [];
+  const ackFor = new Map(acks.map((row) => [`${row.environment}\u0000${row.key}`, row]));
+  const loopLock = await readLoopLock(options.lockPath, { now });
+
+  const lastOf = (row) => (row ? { at: row.at, summary: row.summary, ok: row.ok !== false, ref: row.ref || "" } : null);
   const loops = [];
   for (const environment of environments) {
+    const checks = checksFor(actions, environment.name);
+    const latest = checks[0] ?? null;
+    // The check before it that actually read the cluster, to diff against.
+    const previous = checks.slice(1).find((row) => row.ok !== false && row.ref && row.ref !== latest?.ref) ?? null;
+    const base = {
+      environment: environment.name,
+      trust: environment.trust,
+      last: lastOf(latest),
+      previous: previous ? { at: previous.at, ref: previous.ref } : null,
+      running: Boolean(loopLock && loopLock.environment === environment.name),
+    };
     const linked = schedules.filter((schedule) => schedule.cluster === environment.name);
     if (linked.length === 0) {
-      const last = latestLoop(actions, environment.name);
-      loops.push({
-        environment: environment.name,
-        trust: environment.trust,
-        scheduleId: "",
-        lastSuccess: "",
-        due: false,
-        last: last ? { at: last.at, summary: last.summary, ok: last.ok !== false, ref: last.ref || "" } : null,
-      });
+      loops.push({ ...base, scheduleId: "", lastSuccess: "", due: false });
       continue;
     }
     for (const schedule of linked) {
-      const last = latestLoop(actions, environment.name, schedule.id);
-      loops.push({
-        environment: environment.name,
-        trust: environment.trust,
+      const lastSuccess = state[schedule.id] || "";
+      const scheduleError = scheduleErrors.get(schedule.id) || "";
+      const row = {
+        ...base,
+        last: base.last ? { ...base.last } : null,
         scheduleId: schedule.id,
         cadence: schedule.every ? `every ${schedule.every}` : `daily ${schedule.dailyAt}`,
-        lastSuccess: state[schedule.id] || "",
+        lastSuccess,
         due: dueIds.has(schedule.id),
-        scheduleError: scheduleErrors.get(schedule.id) || "",
-        last: last ? { at: last.at, summary: last.summary, ok: last.ok !== false, ref: last.ref || "" } : null,
-      });
+        scheduleError,
+      };
+      if (!scheduleError) {
+        row.nextAt = ceilMinute(nextDueAt(schedule, lastSuccess || null, now)).toISOString();
+        row.overdue = isOverdue(schedule, lastSuccess || null, now);
+      }
+      // A tick holds the lock without naming an environment: it is running
+      // whatever is due.
+      if (loopLock && !loopLock.environment && loopLock.owner === "tick" && row.due) row.running = true;
+      loops.push(row);
     }
   }
 
   // Read the latest report's own Findings section for each loop that has one
-  // on disk. Best-effort: a missing or unreadable report just means no list.
+  // on disk, group it by cause, apply acknowledgements, and diff it against the
+  // previous check. Best-effort: a missing or unreadable report just means no
+  // list, and the row falls back to the count in the action summary.
+  const reports = new Map();
+  const findingsIn = (ref) => {
+    if (!reports.has(ref)) reports.set(ref, readFindingsFromReport(ref));
+    return reports.get(ref);
+  };
   await Promise.all(loops.map(async (loop) => {
     if (!loop.last?.ref) return;
-    loop.last.findings = await readFindingsFromReport(loop.last.ref);
+    const findings = await findingsIn(loop.last.ref);
+    loop.last.findings = findings;
+    loop.last.report = reportName(loop.last.ref, outboxPath);
+    loop.last.groups = groupFindings(findings).map((group) => {
+      const ack = ackFor.get(`${loop.environment}\u0000${group.key}`) ?? null;
+      return { ...group, ack: ack ? { by: ack.by, reason: ack.reason, until: ack.until, at: ack.at } : null };
+    });
+    loop.last.activeCount = loop.last.groups.filter((group) => !group.ack).reduce((sum, group) => sum + group.lines.length, 0);
+    loop.last.acknowledgedCount = findings.length - loop.last.activeCount;
+    if (loop.last.ok && loop.previous?.ref) {
+      const before = await findingsIn(loop.previous.ref);
+      const diff = diffFindings(findings, before);
+      loop.last.added = diff.added;
+      loop.last.resolved = diff.resolved;
+    }
   }));
 
   const [models, jira, drafts, kubectl, flags, proposals] = await Promise.all([
@@ -552,7 +614,8 @@ export async function collectStatus(options = {}) {
     flags,
     proposals,
     connectableEnvironments: environments.filter((environment) => environment.connect).map((environment) => environment.name),
-    loopLock: await readLoopLock(options.lockPath, { now }),
+    loopLock,
+    code: await codeFreshness(options.startedAt),
     ...(await recentKnowledge(memoryPath)),
   };
 }
@@ -575,7 +638,7 @@ async function recentKnowledge(memoryPath) {
 // connect.mjs) and record it in memory the same way a health check is, so
 // "it worked" or "it didn't" shows up in the action log either way.
 export async function runConnectAction(options) {
-  return withLoopLock(options.lockPath, "dashboard connect", () => runConnectActionUnlocked(options));
+  return withLoopLock(options.lockPath, "dashboard connect", () => runConnectActionUnlocked(options), { environment: String(options.cluster ?? "") });
 }
 
 async function runConnectActionUnlocked(options) {
@@ -836,6 +899,87 @@ export async function recordFlag(options) {
   return { id: entry.id, kind: entry.kind, title: entry.title };
 }
 
+// Who acknowledged something: the OS account the dashboard runs as. This is a
+// loopback-only page on one machine, so that is the person at the keyboard.
+function operatorName() {
+  try {
+    return process.env.USER || userInfo().username || "";
+  } catch {
+    return process.env.USER || "";
+  }
+}
+
+// Acknowledge one cause in one environment ("known, owned upstream"), or lift
+// that. Recorded in memory/acks.jsonl and in the action log, so it is clear who
+// did it and why. It expires after `days` (7 by default, 30 at most).
+export async function recordAck(options) {
+  const { memoryPath, configPath, environment, key, label, reason, days, now, lift = false } = options;
+  if (!memoryPath) throw new Error("Memory is not configured.");
+  if (!environment || environment === "*") throw new Error("An acknowledgement is for one environment.");
+  await assertKnownEnvironment(configPath, environment);
+  const cleanKey = String(key ?? "").trim();
+  if (!cleanKey || cleanKey.length > 600) throw new Error("An acknowledgement needs a cause of at most 600 characters.");
+  if (String(reason ?? "").length > MAX_NOTE) throw new Error(`A reason is at most ${MAX_NOTE} characters.`);
+  const when = now ?? new Date();
+  const by = operatorName();
+  const entry = await appendAck(memoryPath, {
+    action: lift ? "unack" : "ack", environment, key: cleanKey, label, reason, days, by,
+  }, when);
+  try {
+    await appendAction(memoryPath, {
+      kind: lift ? "unack" : "ack",
+      source: "dashboard",
+      environment,
+      ok: true,
+      summary: `${lift ? "lifted acknowledgement of" : "acknowledged"} ${oneLine(label || cleanKey, 160)}`,
+      ref: "",
+    }, when);
+  } catch {
+    // The acknowledgement itself is recorded; the action log line is extra.
+  }
+  return { at: entry.at, until: entry.until ?? "", by: entry.by };
+}
+
+// One report from the outbox, by file name, as a page. Only a plain file name
+// that matches how reports are named, directly in the outbox, is served.
+export async function readReport(outboxPath, name) {
+  if (!outboxPath || typeof name !== "string" || !REPORT_NAME.test(name) || name.startsWith("slack-")) {
+    const error = new Error("Not a report name.");
+    error.status = 400;
+    throw error;
+  }
+  const root = path.resolve(outboxPath);
+  const file = path.resolve(root, name);
+  if (path.dirname(file) !== root) {
+    const error = new Error("Not a report name.");
+    error.status = 400;
+    throw error;
+  }
+  try {
+    return await readFile(file, "utf8");
+  } catch {
+    const error = new Error("No such report.");
+    error.status = 404;
+    throw error;
+  }
+}
+
+export function renderReportPage(name, markdown) {
+  return `<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>${escapeHtml(name)}</title>
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <style>${DASHBOARD_STYLE}</style>
+</head>
+<body>
+  <header class="top"><h1>${escapeHtml(name)}</h1><a class="meta" href="/">back to the dashboard</a></header>
+  <main><section class="wide"><pre class="report">${escapeHtml(markdown)}</pre></section></main>
+</body>
+</html>`;
+}
+
 // A note for the agent that runs this harness, appended to memory/agent.md.
 export async function recordNote(options) {
   const { memoryPath, text, now } = options;
@@ -857,8 +1001,10 @@ export function findingsCountFrom(summary) {
 export function severityOf(row) {
   if (!row.last) return "unknown";
   if (row.last.ok === false) return "bad";
-  if (findingsCountFrom(row.last.summary) > 0) return "warn";
-  return "ok";
+  // When the report was read, acknowledged causes do not count. Otherwise fall
+  // back to the count the action log recorded.
+  const count = typeof row.last.activeCount === "number" ? row.last.activeCount : findingsCountFrom(row.last.summary);
+  return count > 0 ? "warn" : "ok";
 }
 
 const SEVERITY = {
@@ -1024,7 +1170,37 @@ const DASHBOARD_STYLE = `
       padding: .4rem 0; border-bottom: 1px solid var(--border);
     }
     .harness ul > li:last-child { border-bottom: none; }
-    .model-state { margin: 0; font-weight: 600; display: flex; align-items: center; }
+    .model-state { margin: 0; font-weight: 600; display: flex; align-items: center; gap: .1rem; }
+    .model-state .dim { font-weight: 400; margin-right: .5rem; }
+    /* Live-update wrappers must not add a box: their sections stay grid items. */
+    [data-live] { display: contents; }
+    .status-strip { padding: .8rem 1.1rem; }
+    .strip { display: flex; flex-wrap: wrap; align-items: flex-start; justify-content: space-between; gap: .6rem 2rem; }
+    .strip .harness { flex: 1 1 320px; }
+    .status-strip > .meta { margin: .6rem 0 0; }
+    .notice {
+      margin: 0 0 .7rem; padding: .5rem .7rem; border-radius: 6px; font-weight: 600;
+      background: var(--bad-bg); color: var(--bad);
+    }
+    table.loops td:nth-child(3), table.loops td:nth-child(4), table.loops td:nth-child(5) { white-space: nowrap; }
+    table.loops td:last-child { width: 50%; }
+    .change { margin-bottom: .2rem; }
+    .findings > summary { cursor: pointer; font-weight: 600; }
+    .cause { margin: .35rem 0 0 .2rem; }
+    .cause > summary { cursor: pointer; font-size: .82rem; }
+    .cause .count {
+      display: inline-block; min-width: 1.8rem; text-align: center; font-weight: 700;
+      border-radius: 999px; padding: 0 .35rem; background: var(--warn-bg); color: var(--warn);
+    }
+    .cause .kind { opacity: .55; font-size: .75rem; }
+    .cause.acked { opacity: .55; }
+    .cause.acked .count { background: color-mix(in srgb, CanvasText 10%, transparent); color: inherit; }
+    .cause ul { margin: .3rem 0 .2rem 1rem; padding-left: 1rem; list-style: disc; }
+    .cause li { font-size: .82rem; padding: .05rem 0; }
+    .ack-line { margin: .3rem 0 0 1rem; font-size: .78rem; }
+    .ack-btn, .unack-btn { font-size: .72rem; padding: .1rem .45rem; font-weight: 500; }
+    .knowledge-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(380px, 1fr)); gap: 0 2rem; }
+    pre.report { white-space: pre-wrap; font-size: .82rem; }
     .knowledge-list { list-style: none; margin: 0; padding: 0; font-size: .85rem; }
     .knowledge-list li { padding: .3rem 0; border-bottom: 1px solid var(--border); }
     .knowledge-list li:last-child { border-bottom: none; }
@@ -1387,6 +1563,7 @@ export function renderDashboard(status) {
   const harness = status.harness;
   const models = status.models;
   const jira = status.jira;
+  const now = new Date(status.at || Date.now());
   const trustClass = { "read-only": "badge-ok", ask: "badge-warn", "allow-all": "badge-bad" };
 
   const environmentNames = [...new Set(status.loops.map((row) => row.environment))];
@@ -1410,32 +1587,90 @@ export function renderDashboard(status) {
     : '<span class="dim">No environments loaded.</span>';
 
   const FINDINGS_SHOWN = 50;
+
+  // One finding: the resource it is about, the full line on hover, and its
+  // actions. "new" when the previous check did not have it.
+  const findingItem = (row, line, isNew) => {
+    const name = resourceNameFrom(line) ?? line;
+    return `<li title="${escapeHtml(line)}">${isNew ? '<span class="badge badge-warn">new</span> ' : ""}${escapeHtml(name)} <button type="button" class="elaborate-btn" title="Elaborate in chat" aria-label="Elaborate in chat" data-environment="${escapeHtml(row.environment)}" data-question="${escapeHtml(questionForFinding(line))}">▶</button> <button type="button" class="flag-btn" title="Flag as missing knowledge" aria-label="Flag as missing knowledge" data-environment="${escapeHtml(row.environment)}" data-title="${escapeHtml(findingFlagTitle(line))}" data-line="${escapeHtml(line)}">⚑</button></li>`;
+  };
+
+  // One cause: how many findings fail this way, what the error is, whether it
+  // is acknowledged, and the resources it affects.
+  const causeGroup = (row, group, added) => {
+    const ack = group.ack;
+    const ackLine = ack
+      ? `<p class="ack-line"><span class="badge badge-unknown">acknowledged</span> ${ack.by ? `by ${escapeHtml(ack.by)} ` : ""}until ${escapeHtml(String(ack.until).slice(0, 10))}: ${escapeHtml(ack.reason)} <button type="button" class="unack-btn" data-environment="${escapeHtml(row.environment)}" data-key="${escapeHtml(group.key)}">Lift</button></p>`
+      : `<p class="ack-line"><button type="button" class="ack-btn" data-environment="${escapeHtml(row.environment)}" data-key="${escapeHtml(group.key)}" data-label="${escapeHtml(group.label)}" title="Mark this cause as known, so it stops counting toward ${escapeHtml(row.environment)}'s warning colour for 7 days">Acknowledge</button></p>`;
+    const shown = group.lines.slice(0, FINDINGS_SHOWN);
+    return `<details class="cause${ack ? " acked" : ""}" data-persist="${escapeHtml(`cause:${row.environment}:${group.key}`)}">
+              <summary><span class="count">${group.lines.length}</span> <span class="kind">${escapeHtml(group.kind)}</span> ${escapeHtml(group.label)}${ack ? ' <span class="dim">· acknowledged</span>' : ""}</summary>
+              ${ackLine}
+              <ul>${shown.map((line) => findingItem(row, line, added.has(line))).join("")}</ul>
+              ${group.lines.length > FINDINGS_SHOWN ? `<p class="dim">+${group.lines.length - FINDINGS_SHOWN} more in the full report.</p>` : ""}
+            </details>`;
+  };
+
+  const findingsCell = (row) => {
+    if (!row.last) return '<span class="dim">no check yet</span>';
+    if (row.last.ok === false) return '<span class="badge badge-bad">cluster not read</span>';
+    const lines = row.last.findings;
+    if (!Array.isArray(lines)) {
+      const count = findingsCountFrom(row.last.summary);
+      return count > 0 ? `<span class="dim">${count} finding${count === 1 ? "" : "s"} (report not readable from here)</span>` : '<span class="dim">no findings</span>';
+    }
+    const added = new Set(row.last.added ?? []);
+    const resolved = row.last.resolved ?? [];
+    // collectStatus groups and applies acknowledgements; a status built some
+    // other way still renders, grouped here with nothing acknowledged.
+    const groups = row.last.groups ?? groupFindings(lines).map((group) => ({ ...group, ack: null }));
+    const change = row.previous && row.last.added
+      ? (added.size || resolved.length
+        ? `${added.size ? `<span class="badge badge-warn">+${added.size} new</span>` : ""}${resolved.length ? ` <span class="badge badge-ok" title="${escapeHtml(resolved.map((line) => resourceNameFrom(line) ?? line).join(", "))}">${resolved.length} resolved</span>` : ""} <span class="dim">since ${escapeHtml(warsawClock(new Date(row.previous.at)))}</span>`
+        : `<span class="dim">no change since ${escapeHtml(warsawClock(new Date(row.previous.at)))}</span>`)
+      : "";
+    if (lines.length === 0) return `<span class="dim">no findings</span> ${change}`;
+    const acknowledged = row.last.acknowledgedCount ? `, ${row.last.acknowledgedCount} acknowledged` : "";
+    const headline = `${lines.length} finding${lines.length === 1 ? "" : "s"} · ${groups.length} cause${groups.length === 1 ? "" : "s"}${acknowledged}`;
+    return `<div class="change">${change}</div>
+          <details class="findings" data-persist="${escapeHtml(`findings:${row.environment}:${row.scheduleId || "-"}`)}">
+            <summary>${escapeHtml(headline)}</summary>
+            ${groups.map((group) => causeGroup(row, group, added)).join("")}
+          </details>`;
+  };
+
+  // Checked: how long ago, with a link to the full report it wrote.
+  const checkedCell = (row) => {
+    if (!row.last) return '<span class="dim">never</span>';
+    const age = relativeAge(row.last.at, now) || row.last.at;
+    const link = row.last.report ? ` · <a href="/report?name=${encodeURIComponent(row.last.report)}" target="_blank" rel="noopener">report</a>` : "";
+    return `<span title="${escapeHtml(row.last.at)}">${escapeHtml(age)}</span>${link}`;
+  };
+
+  // Next: when the schedule runs again, or why it will not.
+  const nextCell = (row) => {
+    if (row.scheduleError) return `<span class="badge badge-bad">schedule error</span><div class="dim">${escapeHtml(row.scheduleError)}</div>`;
+    if (row.running) return '<span class="badge badge-warn">running</span>';
+    if (!row.scheduleId) return '<span class="dim">no schedule</span>';
+    const overdue = row.overdue
+      ? ` <span class="badge badge-warn" title="Last success ${escapeHtml(relativeAge(row.lastSuccess, now))}. Is cron running, or is every run failing?">overdue</span>`
+      : "";
+    if (row.due) return `<span class="badge badge-warn">due now</span>${overdue}`;
+    return `${row.nextAt ? `next ${escapeHtml(warsawClock(new Date(row.nextAt)))}` : ""}${overdue}`;
+  };
+
   const loopRows = status.loops.length
     ? status.loops.map((row) => {
       const severity = SEVERITY[severityOf(row)];
-      const findingLines = row.last?.findings ?? [];
-      const findingsCount = row.last ? findingsCountFrom(row.last.summary) : 0;
       const statusCell = `<span class="status"><span class="dot ${severity.dot}"></span>${escapeHtml(severity.label)}</span>`;
-      const lastLine = row.last
-        ? `${escapeHtml(row.last.at)} · ${escapeHtml(row.last.summary)}${row.last.ok === false ? ' <span class="badge badge-bad">failed</span>' : ""}`
-        : '<span class="dim">no action yet</span>';
-      const findingsBlock = findingLines.length
-        ? `<details class="findings" data-persist="${escapeHtml(`findings:${row.environment}:${row.scheduleId || "-"}`)}">
-            <summary>${escapeHtml(summarizeFindingLines(findingLines))}</summary>
-            <ul>${findingLines.slice(0, FINDINGS_SHOWN).map((line) => `<li>${escapeHtml(line)} <button type="button" class="elaborate-btn" title="Elaborate in chat" aria-label="Elaborate in chat" data-environment="${escapeHtml(row.environment)}" data-question="${escapeHtml(questionForFinding(line))}">▶</button> <button type="button" class="flag-btn" title="Flag as missing knowledge" aria-label="Flag as missing knowledge" data-environment="${escapeHtml(row.environment)}" data-title="${escapeHtml(findingFlagTitle(line))}" data-line="${escapeHtml(line)}">⚑</button></li>`).join("")}</ul>
-            ${findingLines.length > FINDINGS_SHOWN ? `<p class="dim">+${findingLines.length - FINDINGS_SHOWN} more in the full report.</p>` : ""}
-          </details>`
-        : findingsCount > 0
-          ? `<p class="dim">${findingsCount} finding${findingsCount === 1 ? "" : "s"} (report not readable from here).</p>`
-          : "";
-      const last = `${lastLine}${findingsBlock}`;
-      const trustBadge = `<span class="badge ${trustClass[row.trust] || "badge-warn"}">${escapeHtml(row.trust)}</span>`;
-      const dueBadge = row.scheduleError
-        ? `<span class="badge badge-bad">schedule error</span><div class="dim">${escapeHtml(row.scheduleError)}</div>`
-        : row.due ? '<span class="badge badge-warn">due</span>' : '<span class="badge badge-ok">waiting</span>';
-      return `<tr><td>${statusCell}</td><td>${escapeHtml(row.environment)}</td><td>${trustBadge}</td><td>${escapeHtml(row.scheduleId || "-")}${row.cadence ? ` <span class="dim">· ${escapeHtml(row.cadence)}</span>` : ""}</td><td>${escapeHtml(row.lastSuccess || "-")}</td><td>${dueBadge}</td><td>${last}</td></tr>`;
+      const trustBadge = `<span class="badge ${trustClass[row.trust] || "badge-warn"}" title="Write-gate trust">${escapeHtml(row.trust)}</span>`;
+      const schedule = row.scheduleId
+        ? `${escapeHtml(row.scheduleId)}${row.cadence ? ` <span class="dim">· ${escapeHtml(row.cadence)}</span>` : ""}`
+        : '<span class="dim">-</span>';
+      return `<tr><td>${statusCell}</td><td>${escapeHtml(row.environment)} ${trustBadge}</td><td>${schedule}</td><td>${checkedCell(row)}</td><td>${nextCell(row)}</td><td>${findingsCell(row)}</td></tr>`;
     }).join("")
-    : `<tr><td colspan="7">No environments loaded.</td></tr>`;
+    : '<tr><td colspan="6">No environments loaded.</td></tr>';
+
   const modelStatus = modelState(models);
   const modelDot = { ok: "badge-ok", bad: "badge-bad", unconfigured: "badge-unknown" }[modelStatus.state];
   const modelWord = { ok: "OK", bad: "Failing", unconfigured: "Not configured" }[modelStatus.state];
@@ -1455,6 +1690,9 @@ export function renderDashboard(status) {
   <button type="button" data-draft="${escapeHtml(draft.file)}">Mark reviewed</button>
 </article>`).join("")
     : "<p>No drafts waiting for review.</p>";
+  // Slack drafts only matter when Slack is in use: a token is set, or drafts
+  // are already waiting (written before the token was removed).
+  const showDrafts = Boolean(harness.slackToken) || status.drafts.length > 0;
   const flagRows = (status.flags ?? []).length
     ? status.flags.map((row) => `<tr><td><span class="badge badge-warn">${escapeHtml(row.status)}</span></td><td>${escapeHtml(row.kind)}</td><td>${escapeHtml(row.title)}</td><td><code>${escapeHtml(row.id)}</code></td></tr>`).join("")
     : `<tr><td colspan="4">No open flags.</td></tr>`;
@@ -1474,6 +1712,7 @@ export function renderDashboard(status) {
     return `<li><span class="dim">${escapeHtml(label)}</span><span class="badge ${tone}">${escapeHtml(String(value))}</span></li>`;
   };
   const harnessState = harnessSummary(harness);
+  const code = status.code ?? { stale: false };
 
   return `<!doctype html>
 <html lang="en">
@@ -1486,39 +1725,42 @@ export function renderDashboard(status) {
 <body>
   <header class="top">
     <h1>kafka-sre dashboard</h1>
-    <span class="meta">Updated ${escapeHtml(status.when)} · loopback only · refreshes every 15s</span>
+    <span class="meta"><span data-live="updated">Updated ${escapeHtml(status.when)}</span> · loopback only · updates every 15s</span>
   </header>
 
   <main>
-  <section>
-    <details class="harness" data-persist="harness"${harnessState.state === "bad" ? " open" : ""}>
-    <summary><span class="dot ${harnessState.state === "ok" ? "badge-ok" : "badge-bad"}" role="img" aria-label="${harnessState.state === "ok" ? "OK" : "Failing"}"></span>${escapeHtml(harnessState.line)}</summary>
-    <ul>
-      <li><span class="dim">Node</span><span>${escapeHtml(harness.node)}</span></li>
-      ${harnessOk("clusters.json", harness.clusters, "ok")}
-      ${harnessOk("schedules.json", harness.schedules, "ok")}
-      ${harnessOk(".state/schedules.json", harness.state, "ok")}
-      ${harnessOk("memory/", harness.memory, "ok")}
-      ${harnessOk("outbox/", harness.outbox, "ok")}
-      ${harnessOk("SLACK_TOKEN", harness.slackToken ? "set" : "unset", "set", true)}
-      ${harnessOk("kubectl", harness.kubectl ? "on PATH" : "missing", "on PATH")}
-    </ul>
-    </details>
+  <div data-live="status">
+  <section class="wide status-strip">
+    ${code.stale ? `<p class="notice"><span class="dot badge-bad"></span>This dashboard is running code from before a change at ${escapeHtml(warsawClock(new Date(code.changedAt)))}. Restart it, or it may disagree with what tick does.</p>` : ""}
+    <div class="strip">
+      <details class="harness" data-persist="harness"${harnessState.state === "bad" ? " open" : ""}>
+      <summary><span class="dot ${harnessState.state === "ok" ? "badge-ok" : "badge-bad"}" role="img" aria-label="${harnessState.state === "ok" ? "OK" : "Failing"}"></span>${escapeHtml(harnessState.line)}</summary>
+      <ul>
+        <li><span class="dim">Node</span><span>${escapeHtml(harness.node)}</span></li>
+        ${harnessOk("clusters.json", harness.clusters, "ok")}
+        ${harnessOk("schedules.json", harness.schedules, "ok")}
+        ${harnessOk(".state/schedules.json", harness.state, "ok")}
+        ${harnessOk("memory/", harness.memory, "ok")}
+        ${harnessOk("outbox/", harness.outbox, "ok")}
+        ${harnessOk("SLACK_TOKEN", harness.slackToken ? "set" : "unset", "set", true)}
+        ${harnessOk("kubectl", harness.kubectl ? "on PATH" : "missing", "on PATH")}
+      </ul>
+      </details>
+      <p class="model-state" title="${escapeHtml(modelStatus.detail)}"><span class="dim">Model</span><span class="dot ${modelDot}" role="img" aria-label="${escapeHtml(modelWord)}"></span>${escapeHtml(modelStatus.label)}</p>
+    </div>
+    ${status.loopLock ? `<p class="meta"><span class="dot badge-warn"></span>A loop is running: ${escapeHtml(status.loopLock.owner)}${status.loopLock.environment ? ` on ${escapeHtml(status.loopLock.environment)}` : ""} (pid ${escapeHtml(status.loopLock.pid)}) since ${escapeHtml(warsawClock(new Date(status.loopLock.at)))}. Run and Reconnect wait until it ends.</p>` : ""}
   </section>
-
-  <section>
-    <h2>Models</h2>
-    <p class="model-state" title="${escapeHtml(modelStatus.detail)}"><span class="dot ${modelDot}" role="img" aria-label="${escapeHtml(modelWord)}"></span>${escapeHtml(modelStatus.label)}</p>
-  </section>
+  </div>
 
   <section class="wide">
     <h2>Environment loops</h2>
-    ${status.loopLock ? `<p class="meta"><span class="dot badge-warn"></span>A loop is running: ${escapeHtml(status.loopLock.owner)} (pid ${escapeHtml(status.loopLock.pid)}) since ${escapeHtml(status.loopLock.at)}. Run and Reconnect wait until it ends.</p>` : ""}
+    <div data-live="loops">
     <div class="chips">${summaryChips}</div>
-    <table>
-      <thead><tr><th>Status</th><th>Environment</th><th>Trust</th><th>Schedule</th><th>Last success</th><th>Due</th><th>Last action</th></tr></thead>
+    <table class="loops">
+      <thead><tr><th>Status</th><th>Environment</th><th>Schedule</th><th>Checked</th><th>Next</th><th>Findings</th></tr></thead>
       <tbody>${loopRows}</tbody>
     </table>
+    </div>
     <form id="check-form" class="run-check">
       <select name="cluster" ${environmentOptions ? "" : "disabled"}>${environmentOptions || '<option value="">No environments loaded</option>'}</select>
       <button type="submit" ${environmentOptions ? "" : "disabled"}>Run a health check now</button>
@@ -1548,77 +1790,116 @@ export function renderDashboard(status) {
     </table>
   </section>` : ""}
 
-  <section>
+  <div data-live="knowledge">
+  <section class="wide">
     <h2>Knowledge</h2>
-    <h3>Flags</h3>
-    <table>
-      <thead><tr><th>Status</th><th>Kind</th><th>Title</th><th>Id</th></tr></thead>
-      <tbody>${flagRows}</tbody>
-    </table>
-    <h3>Decisions</h3>
-    <ul class="knowledge-list">${decisionItems}</ul>
-    <h3>Notes</h3>
-    <ul class="knowledge-list">${noteItems}</ul>
+    <div class="knowledge-grid">
+      <div>
+        <h3>Flags</h3>
+        <table>
+          <thead><tr><th>Status</th><th>Kind</th><th>Title</th><th>Id</th></tr></thead>
+          <tbody>${flagRows}</tbody>
+        </table>
+        <h3>Proposals</h3>
+        <table>
+          <thead><tr><th>Id</th><th>Target</th><th>Title</th></tr></thead>
+          <tbody>${proposalRows}</tbody>
+        </table>
+        <p class="meta">Turn open flags into proposals with <code>node src/cli.mjs memory curate</code>; accept one with <code>node src/cli.mjs memory accept &lt;id&gt;</code>.</p>
+      </div>
+      <div>
+        <h3>Decisions</h3>
+        <ul class="knowledge-list">${decisionItems}</ul>
+        <h3>Notes</h3>
+        <ul class="knowledge-list">${noteItems}</ul>
+      </div>
+    </div>
     <p class="meta">The chat reads these decisions, notes and open flags when you ask. Raise a flag with the ⚑ on a finding or a chat answer. A question the chat cannot match is flagged for you automatically.</p>
   </section>
+  </div>
 
-  <section>
-    <h2>Proposals</h2>
-    <table>
-      <thead><tr><th>Id</th><th>Target</th><th>Title</th></tr></thead>
-      <tbody>${proposalRows}</tbody>
-    </table>
-    <p class="meta">Accept a proposal from the CLI: <code>node src/cli.mjs memory accept &lt;id&gt;</code></p>
-  </section>
-
-  <section class="wide">
+  <div data-live="drafts">
+  ${showDrafts ? `<section class="wide">
     <h2>Slack drafts</h2>
     ${draftCards}
-  </section>
+  </section>` : ""}
+  </div>
   </main>
 
   <script>
-    // The page reloads itself every 15s to pick up new state. That reload
-    // used to land in the middle of a slow action (Reconnect can take a minute
-    // or more) and wipe its status and output, so it looked like nothing
-    // happened. Hold the reload while an action runs, and for a minute after
-    // it ends so its output can be read.
+    // Long actions (a check, Reconnect, Elaborate) pause the live update, so the
+    // rows they act on are not swapped out from under them.
     let actionsInFlight = 0;
-    let holdReloadUntil = 0;
     function beginAction() { actionsInFlight += 1; }
-    function endAction() {
-      actionsInFlight = Math.max(0, actionsInFlight - 1);
-      holdReloadUntil = Date.now() + 60000;
-    }
-    async function refresh() {
-      try {
-        if (actionsInFlight > 0 || Date.now() < holdReloadUntil) return;
-        // Don't yank the page out from under someone mid-question on the main
-        // dashboard. The popup window ("Open in a window" above) has no
-        // refresh loop at all, which is the sturdier fix; this is a cheap
-        // extra guard for the inline form.
-        const askInput = document.querySelector("#ask-form input[name=question]");
-        if (askInput && (document.activeElement === askInput || askInput.value)) return;
-        const response = await fetch("/api/status", { cache: "no-store" });
-        if (!response.ok) return;
-        location.reload();
-      } catch {}
-    }
-    setInterval(refresh, 15000);
-    // A <details> forgets it was opened when the page reloads, which happens
-    // every 15s. Remember each one by its data-persist key. A saved choice wins;
-    // with none, the server's default stands (the Harness pane opens itself when
-    // something is failing).
-    document.querySelectorAll("details[data-persist]").forEach((el) => {
-      const key = \`kafka-sre-open:\${el.getAttribute("data-persist")}\`;
-      let saved = null;
-      try { saved = localStorage.getItem(key); } catch {}
-      if (saved === "1") el.open = true;
-      else if (saved === "0") el.open = false;
-      el.addEventListener("toggle", () => {
-        try { localStorage.setItem(key, el.open ? "1" : "0"); } catch {}
+    function endAction() { actionsInFlight = Math.max(0, actionsInFlight - 1); }
+
+    // <persist>
+    // Which panes are open is remembered per pane, by its data-persist key. Only
+    // a choice the user made is saved: a pane the server opens (the Harness pane
+    // when something fails) or the live update swaps in also fires "toggle", and
+    // saving those would turn a default into a choice. A click on a summary
+    // (mouse or keyboard) marks the next toggle of that pane as the user's.
+    function openKey(el) { return "kafka-sre-open:" + el.getAttribute("data-persist"); }
+    function restoreOpen(root) {
+      root.querySelectorAll("details[data-persist]").forEach((el) => {
+        let saved = null;
+        try { saved = localStorage.getItem(openKey(el)); } catch {}
+        if (saved === "1") el.open = true;
+        else if (saved === "0") el.open = false;
       });
-    });
+    }
+    document.addEventListener("click", (event) => {
+      const summary = event.target && event.target.closest ? event.target.closest("summary") : null;
+      const details = summary ? summary.parentElement : null;
+      if (details && details.hasAttribute && details.hasAttribute("data-persist")) details.dataset.userToggle = "1";
+    }, true);
+    // "toggle" does not bubble, so listen in the capture phase.
+    document.addEventListener("toggle", (event) => {
+      const el = event.target;
+      if (!el || !el.hasAttribute || !el.hasAttribute("data-persist") || el.dataset.userToggle !== "1") return;
+      delete el.dataset.userToggle;
+      try { localStorage.setItem(openKey(el), el.open ? "1" : "0"); } catch {}
+    }, true);
+    // </persist>
+    restoreOpen(document);
+
+    // <live>
+    // Instead of reloading the whole page, fetch it and replace only the parts
+    // marked data-live. Forms, the chat, and any output they show are outside
+    // those parts, so nothing typed or printed is lost, and no scroll jump.
+    async function liveUpdate() {
+      if (document.hidden || actionsInFlight > 0) return;
+      let html;
+      try {
+        const response = await fetch(location.pathname + location.search, { cache: "no-store" });
+        if (!response.ok) return;
+        html = await response.text();
+      } catch {
+        return;
+      }
+      const fresh = new DOMParser().parseFromString(html, "text/html");
+      fresh.querySelectorAll("[data-live]").forEach((next) => {
+        const current = document.querySelector('[data-live="' + next.getAttribute("data-live") + '"]');
+        if (!current || current.innerHTML === next.innerHTML) return;
+        current.innerHTML = next.innerHTML;
+        restoreOpen(current);
+      });
+    }
+    setInterval(liveUpdate, 15000);
+    document.addEventListener("visibilitychange", () => { if (!document.hidden) liveUpdate(); });
+    // </live>
+
+    async function postJson(url, body) {
+      const response = await fetch(url, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify(body),
+      });
+      let result = {};
+      try { result = await response.json(); } catch {}
+      return { response, result };
+    }
+
     const checkForm = document.getElementById("check-form");
     if (checkForm) {
       checkForm.addEventListener("submit", async (event) => {
@@ -1632,17 +1913,12 @@ export function renderDashboard(status) {
         statusEl.textContent = \`Running a health check on \${cluster}…\`;
         resultEl.hidden = true;
         try {
-          const response = await fetch("/api/check", {
-            method: "POST",
-            headers: { "content-type": "application/json" },
-            body: JSON.stringify({ cluster }),
-          });
-          const body = await response.json();
-          if (!response.ok || !body.ok) {
-            statusEl.textContent = \`Check failed: \${body.reason || response.status}\`;
+          const { response, result } = await postJson("/api/check", { cluster });
+          if (!response.ok || !result.ok) {
+            statusEl.textContent = \`Check failed: \${result.reason || response.status}\`;
           } else {
-            statusEl.textContent = \`Done. \${body.findings.length} finding(s). Table refreshes in 15s.\`;
-            resultEl.textContent = body.markdown;
+            statusEl.textContent = \`Done. \${result.findings.length} finding(s).\`;
+            resultEl.textContent = result.markdown;
             resultEl.hidden = false;
           }
         } catch (error) {
@@ -1650,6 +1926,7 @@ export function renderDashboard(status) {
         } finally {
           button.disabled = false;
           endAction();
+          liveUpdate();
         }
       });
     }
@@ -1666,19 +1943,14 @@ export function renderDashboard(status) {
         statusEl.textContent = \`Connecting \${cluster}… this can take a minute or more.\`;
         resultEl.hidden = true;
         try {
-          const response = await fetch("/api/connect", {
-            method: "POST",
-            headers: { "content-type": "application/json" },
-            body: JSON.stringify({ cluster }),
-          });
-          const body = await response.json();
-          if (!response.ok || !body.ok) {
-            statusEl.textContent = \`Connect failed: \${body.reason || response.status}\`;
-            resultEl.textContent = [body.stdout, body.stderr].filter(Boolean).join("\\n");
+          const { response, result } = await postJson("/api/connect", { cluster });
+          if (!response.ok || !result.ok) {
+            statusEl.textContent = \`Connect failed: \${result.reason || response.status}\`;
+            resultEl.textContent = [result.stdout, result.stderr].filter(Boolean).join("\\n");
             resultEl.hidden = !resultEl.textContent;
           } else {
             statusEl.textContent = "Connected.";
-            resultEl.textContent = [body.stdout, body.stderr].filter(Boolean).join("\\n") || "(no output)";
+            resultEl.textContent = [result.stdout, result.stderr].filter(Boolean).join("\\n") || "(no output)";
             resultEl.hidden = false;
           }
         } catch (error) {
@@ -1686,6 +1958,7 @@ export function renderDashboard(status) {
         } finally {
           button.disabled = false;
           endAction();
+          liveUpdate();
         }
       });
     }
@@ -1695,79 +1968,93 @@ export function renderDashboard(status) {
         window.open("/chat", "kafka-sre-chat", "width=440,height=640,resizable=yes,scrollbars=yes");
       });
     }
-    document.querySelectorAll(".flag-btn").forEach((button) => {
-      button.addEventListener("click", async () => {
-        const text = window.prompt("What should the harness know about this? It is recorded as a gap flag for review.");
-        if (!text || !text.trim()) return;
-        button.disabled = true;
-        try {
-          const response = await fetch("/api/flag", {
-            method: "POST",
-            headers: { "content-type": "application/json" },
-            body: JSON.stringify({
-              kind: "gap",
-              title: button.getAttribute("data-title"),
-              detail: \`\${text.trim()}\\n\\nFinding: \${button.getAttribute("data-line")}\`,
-              environment: button.getAttribute("data-environment") || "",
-            }),
-          });
-          const result = await response.json();
-          button.textContent = result.ok ? "✓" : "!";
-          button.title = result.ok ? "Flagged" : \`Not flagged: \${result.reason}\`;
-        } catch (error) {
-          button.textContent = "!";
-          button.title = \`Not flagged: \${error.message}\`;
-        }
-      });
-    });
-    document.querySelectorAll(".elaborate-btn").forEach((button) => {
-      button.addEventListener("click", async () => {
-        const environment = button.getAttribute("data-environment") || "";
-        const question = button.getAttribute("data-question") || "";
-        const originalLabel = button.textContent;
-        button.disabled = true;
-        beginAction();
-        button.textContent = "…";
-        button.title = \`Refreshing \${environment} before asking…\`;
-        try {
-          // Re-read the cluster first, so the question is answered from a
-          // fact just fetched for it, not whatever was cached from the last
-          // "Run a health check now" -- which could predate this finding, or
-          // predate a code change to what gets summarized (e.g. the task
-          // trace a failed KafkaConnector task carries). The harness goes
-          // and looks, instead of asking the operator to click Refresh first.
-          await fetch("/api/check", {
-            method: "POST",
-            headers: { "content-type": "application/json" },
-            body: JSON.stringify({ cluster: environment }),
-          });
-        } catch {
-          // Best effort: still ask, against whatever facts already exist,
-          // rather than blocking the question on a cluster read that failed.
-        } finally {
-          button.disabled = false;
-          button.textContent = originalLabel;
-          button.title = "Elaborate in chat";
-          endAction();
-        }
-        const params = new URLSearchParams({ environment, question, auto: "1" });
-        // Reusing the window name both focuses an already-open popup and
-        // navigates it to the new question, so clicking a second finding
-        // while the popup is still open just asks the next thing in it.
-        window.open(\`/chat?\${params.toString()}\`, "kafka-sre-chat", "width=440,height=640,resizable=yes,scrollbars=yes");
-      });
-    });
-    document.querySelectorAll("button[data-draft]").forEach((button) => {
-      button.addEventListener("click", async () => {
-        const file = button.getAttribute("data-draft");
-        const response = await fetch("/api/review", {
-          method: "POST",
-          headers: { "content-type": "application/json" },
-          body: JSON.stringify({ file }),
+
+    // Buttons inside the live parts are swapped every update, so they are
+    // handled by one listener on the document rather than bound one by one.
+    async function flagFinding(button) {
+      const text = window.prompt("What should the harness know about this? It is recorded as a gap flag for review.");
+      if (!text || !text.trim()) return;
+      button.disabled = true;
+      try {
+        const { result } = await postJson("/api/flag", {
+          kind: "gap",
+          title: button.getAttribute("data-title"),
+          detail: \`\${text.trim()}\\n\\nFinding: \${button.getAttribute("data-line")}\`,
+          environment: button.getAttribute("data-environment") || "",
         });
-        if (response.ok) location.reload();
-        else button.textContent = "Review failed";
+        button.textContent = result.ok ? "✓" : "!";
+        button.title = result.ok ? "Flagged" : \`Not flagged: \${result.reason}\`;
+      } catch (error) {
+        button.textContent = "!";
+        button.title = \`Not flagged: \${error.message}\`;
+      }
+    }
+    async function elaborateFinding(button) {
+      const environment = button.getAttribute("data-environment") || "";
+      const question = button.getAttribute("data-question") || "";
+      button.disabled = true;
+      beginAction();
+      button.textContent = "…";
+      button.title = \`Refreshing \${environment} before asking…\`;
+      try {
+        // Re-read the cluster first, so the question is answered from a fact
+        // just fetched for it, not whatever the last check cached.
+        await postJson("/api/check", { cluster: environment });
+      } catch {
+        // Best effort: still ask, against whatever facts already exist.
+      } finally {
+        endAction();
+      }
+      const params = new URLSearchParams({ environment, question, auto: "1" });
+      // Reusing the window name focuses an open popup and asks the next thing in it.
+      window.open(\`/chat?\${params.toString()}\`, "kafka-sre-chat", "width=440,height=640,resizable=yes,scrollbars=yes");
+      liveUpdate();
+    }
+    async function acknowledgeCause(button) {
+      const label = button.getAttribute("data-label") || "this cause";
+      const reason = window.prompt(\`Why is this known, and who owns it? It stops counting toward the warning colour for 7 days.\\n\\n\${label}\`);
+      if (!reason || !reason.trim()) return;
+      button.disabled = true;
+      const { result } = await postJson("/api/ack", {
+        environment: button.getAttribute("data-environment"),
+        key: button.getAttribute("data-key"),
+        label,
+        reason: reason.trim(),
       });
+      if (!result.ok) { button.disabled = false; button.textContent = \`Not acknowledged: \${result.reason}\`; return; }
+      liveUpdate();
+    }
+    async function liftAcknowledgement(button) {
+      button.disabled = true;
+      const { result } = await postJson("/api/unack", {
+        environment: button.getAttribute("data-environment"),
+        key: button.getAttribute("data-key"),
+      });
+      if (!result.ok) { button.disabled = false; button.textContent = \`Not lifted: \${result.reason}\`; return; }
+      liveUpdate();
+    }
+    async function reviewDraft(button) {
+      const { response } = await postJson("/api/review", { file: button.getAttribute("data-draft") });
+      if (response.ok) liveUpdate();
+      else button.textContent = "Review failed";
+    }
+    const DELEGATED = [
+      [".elaborate-btn", elaborateFinding],
+      [".flag-btn", flagFinding],
+      [".ack-btn", acknowledgeCause],
+      [".unack-btn", liftAcknowledgement],
+      ["button[data-draft]", reviewDraft],
+    ];
+    document.addEventListener("click", (event) => {
+      if (!event.target || !event.target.closest) return;
+      for (const [selector, handler] of DELEGATED) {
+        const button = event.target.closest(selector);
+        if (button && !button.disabled) {
+          event.preventDefault();
+          handler(button);
+          return;
+        }
+      }
     });
   </script>
 </body>
@@ -1835,25 +2122,46 @@ export function createDashboardServer(options) {
     throw new Error("Dashboard binds only to loopback.");
   }
   const paths = options.paths;
+  // When this process started, to notice code that changed since. A test can
+  // pass its own; leaving it out turns the notice off.
+  const startedAt = options.startedAt === undefined ? new Date() : options.startedAt;
   const server = http.createServer(async (req, res) => {
     try {
       const url = new URL(req.url || "/", `http://${host}`);
       if (req.method === "GET" && (url.pathname === "/" || url.pathname === "/index.html")) {
-        const status = await collectStatus({ ...paths, now: options.now?.() ?? new Date(), env: options.env, fetchImpl: options.fetchImpl });
+        const status = await collectStatus({ ...paths, now: options.now?.() ?? new Date(), env: options.env, fetchImpl: options.fetchImpl, startedAt });
         const body = renderDashboard(status);
         res.writeHead(200, { "content-type": "text/html; charset=utf-8", "cache-control": "no-store" });
         res.end(body);
         return;
       }
+      if (req.method === "GET" && url.pathname === "/favicon.ico") {
+        // Browsers ask for this on every page; answer so it is not logged as an error.
+        res.writeHead(204, { "cache-control": "max-age=86400" });
+        res.end();
+        return;
+      }
+      if (req.method === "GET" && url.pathname === "/report") {
+        const name = url.searchParams.get("name") ?? "";
+        try {
+          const markdown = await readReport(paths.outboxPath, name);
+          res.writeHead(200, { "content-type": "text/html; charset=utf-8", "cache-control": "no-store", "x-content-type-options": "nosniff" });
+          res.end(renderReportPage(name, markdown));
+        } catch (error) {
+          res.writeHead(error.status ?? 500, { "content-type": "text/plain; charset=utf-8" });
+          res.end(error.message || "error");
+        }
+        return;
+      }
       if (req.method === "GET" && url.pathname === "/chat") {
-        const status = await collectStatus({ ...paths, now: options.now?.() ?? new Date(), env: options.env, fetchImpl: options.fetchImpl });
+        const status = await collectStatus({ ...paths, now: options.now?.() ?? new Date(), env: options.env, fetchImpl: options.fetchImpl, startedAt });
         const body = renderChatPage(status);
         res.writeHead(200, { "content-type": "text/html; charset=utf-8", "cache-control": "no-store" });
         res.end(body);
         return;
       }
       if (req.method === "GET" && url.pathname === "/api/status") {
-        const status = await collectStatus({ ...paths, now: options.now?.() ?? new Date(), env: options.env, fetchImpl: options.fetchImpl });
+        const status = await collectStatus({ ...paths, now: options.now?.() ?? new Date(), env: options.env, fetchImpl: options.fetchImpl, startedAt });
         res.writeHead(200, { "content-type": "application/json; charset=utf-8", "cache-control": "no-store" });
         res.end(JSON.stringify(status));
         return;
@@ -1943,6 +2251,35 @@ export function createDashboardServer(options) {
           const busy = error instanceof LoopBusyError;
           res.writeHead(busy ? 409 : 400, { "content-type": "application/json" });
           res.end(JSON.stringify({ ok: false, busy, reason: error.message || "connect failed" }));
+        }
+        return;
+      }
+      if (req.method === "POST" && (url.pathname === "/api/ack" || url.pathname === "/api/unack")) {
+        let body;
+        try {
+          body = await readJsonBody(req, MAX_BODY_BYTES);
+        } catch (error) {
+          res.writeHead(error.status ?? 400, { "content-type": "application/json" });
+          res.end(JSON.stringify({ ok: false, reason: error.message }));
+          return;
+        }
+        try {
+          const result = await recordAck({
+            memoryPath: paths.memoryPath,
+            configPath: paths.configPath,
+            environment: body.environment,
+            key: body.key,
+            label: body.label,
+            reason: body.reason,
+            days: body.days,
+            now: options.now?.() ?? new Date(),
+            lift: url.pathname === "/api/unack",
+          });
+          res.writeHead(200, { "content-type": "application/json" });
+          res.end(JSON.stringify({ ok: true, ...result }));
+        } catch (error) {
+          res.writeHead(400, { "content-type": "application/json" });
+          res.end(JSON.stringify({ ok: false, reason: error.message || "could not record" }));
         }
         return;
       }
