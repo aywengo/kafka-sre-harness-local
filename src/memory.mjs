@@ -33,14 +33,25 @@ const ROOT_INDEX = {
   proposals: "proposals/",
 };
 
-export function scrub(value) {
+// Remove what must never be stored or shared: PEM blocks, credential flags,
+// webhook URLs, Slack tokens. No length limit; each caller picks its own.
+export function redactSecrets(value) {
   return String(value ?? "")
     .replace(PEM, "[redacted]")
     .replace(SECRET_FLAG, "$1[redacted]")
     .replace(WEBHOOK, "[redacted]")
-    .replace(SLACK_TOKEN, "[redacted]")
-    .slice(0, 400);
+    .replace(SLACK_TOKEN, "[redacted]");
 }
+
+// For the short single-line fields of the logs: redacted, and cut at 400.
+export function scrub(value) {
+  return redactSecrets(value).slice(0, 400);
+}
+
+// Free text a person writes (a note, a flag's detail) is allowed to be longer
+// than a log field. It used to go through scrub() and lose everything past 400
+// characters without saying so.
+export const MAX_FREE_TEXT = 2000;
 
 export function memoryPaths(dir) {
   return {
@@ -78,7 +89,7 @@ export async function appendFlag(dir, fields, now = new Date()) {
   const kind = String(fields.kind || "").trim().toLowerCase();
   if (!FLAG_KINDS.has(kind)) throw new Error("A flag kind is gap, wrong, or skill.");
   const title = scrub(fields.title || "").trim();
-  const detail = scrub(fields.detail || "").trim();
+  const detail = redactSecrets(fields.detail || "").trim().slice(0, MAX_FREE_TEXT);
   if (!title || !detail) throw new Error("A flag needs --title and --detail.");
   const entry = {
     id: flagId(kind, title, now),
@@ -400,7 +411,7 @@ export async function readAgent(file) {
 }
 
 export async function addAgentNote(dir, text, now = new Date()) {
-  const note = scrub(text).trim();
+  const note = redactSecrets(text).trim().slice(0, MAX_FREE_TEXT);
   if (!note) throw new Error("An agent note needs text.");
   const file = memoryPaths(dir).agent;
   const existing = (await readAgent(file)).trim();

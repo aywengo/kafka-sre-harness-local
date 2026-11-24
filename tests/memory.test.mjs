@@ -175,3 +175,28 @@ test("acknowledgements: active until they expire or are lifted, validated, and s
   await appendAck(dir, { environment: "stg", key: "k", reason: "token xoxb-1234567890-secret here" }, t0);
   assert.equal((await readFile(pathModule.join(dir, "acks.jsonl"), "utf8")).includes("xoxb-1234567890"), false);
 });
+
+test("a note and a flag detail longer than a log field are kept whole, up to 2000, and still scrubbed", async () => {
+  const { mkdtemp, readFile } = await import("node:fs/promises");
+  const { tmpdir } = await import("node:os");
+  const pathModule = (await import("node:path")).default;
+  const { addAgentNote, appendFlag, MAX_FREE_TEXT, redactSecrets, scrub } = await import("../src/memory.mjs");
+  const dir = await mkdtemp(pathModule.join(tmpdir(), "kafka-sre-long-"));
+
+  assert.equal(MAX_FREE_TEXT, 2000);
+  await addAgentNote(dir, "N".repeat(1500));
+  assert.equal(((await readFile(pathModule.join(dir, "agent.md"), "utf8")).match(/N+/) ?? [""])[0].length, 1500, "the note is not cut at 400");
+
+  const flag = await appendFlag(dir, { kind: "gap", title: "t", detail: `${"D".repeat(1500)} xoxb-1234567890-secret` });
+  assert.ok(flag.detail.startsWith("D".repeat(1500)));
+  assert.equal(flag.detail.includes("xoxb-1234567890"), false, "still scrubbed");
+
+  await addAgentNote(dir, "X".repeat(5000));
+  const text = await readFile(pathModule.join(dir, "agent.md"), "utf8");
+  assert.equal(Math.max(...(text.match(/X+/g) ?? [""]).map((run) => run.length)), 2000, "capped at 2000, not unbounded");
+
+  // Log fields keep their 400 cap; redactSecrets alone has none.
+  assert.equal(scrub("x".repeat(900)).length, 400);
+  assert.equal(redactSecrets("x".repeat(900)).length, 900);
+  assert.equal(redactSecrets("a xoxb-12345-abc b"), "a [redacted] b");
+});
