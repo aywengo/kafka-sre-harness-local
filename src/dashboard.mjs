@@ -1048,13 +1048,13 @@ export function renderDashboard(status) {
     ${chatPanelHtml({ environmentNames, askEnvironmentOptions, showPopupLink: true })}
   </section>
 
-  <section class="wide">
+  ${jira.configured ? `<section class="wide">
     <h2>Open Jiras</h2>
     <table>
       <thead><tr><th>Key</th><th>Summary</th><th>Status</th><th>Updated</th></tr></thead>
       <tbody>${jiraRows}</tbody>
     </table>
-  </section>
+  </section>` : ""}
 
   <section>
     <h2>Knowledge flags</h2>
