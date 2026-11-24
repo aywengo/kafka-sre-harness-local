@@ -5,6 +5,7 @@
 import "./channels.test.mjs";
 import "./cli.test.mjs";
 import "./connect.test.mjs";
+import "./cron-tick.test.mjs";
 import "./dashboard.test.mjs";
 import "./environments.test.mjs";
 import "./gate-extension.test.mjs";
