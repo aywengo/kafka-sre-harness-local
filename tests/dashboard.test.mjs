@@ -617,6 +617,55 @@ test("answerQuestion rejects an unknown environment and requires a question", as
   );
 });
 
+test("answerQuestion gives the model 10 minutes by default, not the CLI's 30s", async () => {
+  const paths = await fixture();
+  await writeReport(paths.outboxPath, "demo.md", [
+    "## What was observed",
+    "",
+    "- Kafka demo version 4.0.0, Ready=True",
+    "",
+  ].join("\n"));
+  await writeFile(path.join(paths.memoryPath, "actions", "2026-11", "log.jsonl"), `${JSON.stringify({
+    at: "2026-11-20T17:45:00.000Z", kind: "health", source: "cli", environment: "demo", ok: true,
+    summary: "strimzi-health live findings 0", ref: path.join(paths.outboxPath, "demo.md"),
+  })}\n`, "utf8");
+
+  const seen = [];
+  const original = AbortSignal.timeout;
+  AbortSignal.timeout = (ms) => {
+    seen.push(ms);
+    return original.call(AbortSignal, ms);
+  };
+  try {
+    await answerQuestion({
+      question: "ready",
+      environment: "demo",
+      ...paths,
+      now: NOW,
+      env: {},
+      llm: {
+        baseUrl: "http://127.0.0.1:1",
+        fetchImpl: async () => ({ ok: true, async json() { return { choices: [{ message: { content: "ok" } }] }; } }),
+      },
+    });
+    await answerQuestion({
+      question: "ready",
+      environment: "demo",
+      ...paths,
+      now: NOW,
+      env: {},
+      llm: {
+        baseUrl: "http://127.0.0.1:1",
+        timeoutMs: 5_000,
+        fetchImpl: async () => ({ ok: true, async json() { return { choices: [{ message: { content: "ok" } }] }; } }),
+      },
+    });
+  } finally {
+    AbortSignal.timeout = original;
+  }
+  assert.deepEqual(seen, [600_000, 5_000]);
+});
+
 test("POST /api/ask answers from the cached report without running kubectl", async () => {
   const paths = await fixture();
   const reportFile = await writeReport(paths.outboxPath, "demo.md", [
