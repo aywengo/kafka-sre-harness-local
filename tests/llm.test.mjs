@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { isLocalModelUrl, stripThinking, summarize } from "../src/llm.mjs";
+import { DEFAULT_SYSTEM_PROMPT, isLocalModelUrl, stripThinking, summarize } from "../src/llm.mjs";
 
 test("only loopback model URLs are local", () => {
   assert.equal(isLocalModelUrl("http://127.0.0.1:11434/v1"), true);
@@ -78,4 +78,47 @@ test("timeoutMs is forwarded to AbortSignal.timeout, defaulting to 30s", async (
     AbortSignal.timeout = original;
   }
   assert.deepEqual(seen, [30_000, 600_000]);
+});
+
+test("the system prompt defaults to the harness's own guardrail text", async () => {
+  let body;
+  await summarize("facts", {
+    baseUrl: "http://127.0.0.1:11434/v1",
+    fetchImpl: async (_url, options) => {
+      body = JSON.parse(options.body);
+      return { ok: true, json: async () => ({ choices: [{ message: { content: "ok" } }] }) };
+    },
+  });
+  assert.equal(body.messages[0].role, "system");
+  assert.equal(body.messages[0].content, DEFAULT_SYSTEM_PROMPT);
+});
+
+test("LOCAL_LLM_SYSTEM_PROMPT overrides the default, and options.systemPrompt overrides both", async () => {
+  const previous = process.env.LOCAL_LLM_SYSTEM_PROMPT;
+  process.env.LOCAL_LLM_SYSTEM_PROMPT = "Reply tersely.";
+  try {
+    let body;
+    await summarize("facts", {
+      baseUrl: "http://127.0.0.1:11434/v1",
+      fetchImpl: async (_url, options) => {
+        body = JSON.parse(options.body);
+        return { ok: true, json: async () => ({ choices: [{ message: { content: "ok" } }] }) };
+      },
+    });
+    assert.equal(body.messages[0].content, "Reply tersely.");
+
+    let bodyWithExplicitOverride;
+    await summarize("facts", {
+      baseUrl: "http://127.0.0.1:11434/v1",
+      systemPrompt: "Explicit wins.",
+      fetchImpl: async (_url, options) => {
+        bodyWithExplicitOverride = JSON.parse(options.body);
+        return { ok: true, json: async () => ({ choices: [{ message: { content: "ok" } }] }) };
+      },
+    });
+    assert.equal(bodyWithExplicitOverride.messages[0].content, "Explicit wins.");
+  } finally {
+    if (previous === undefined) delete process.env.LOCAL_LLM_SYSTEM_PROMPT;
+    else process.env.LOCAL_LLM_SYSTEM_PROMPT = previous;
+  }
 });

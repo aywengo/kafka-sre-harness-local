@@ -15,6 +15,13 @@ export function stripThinking(text) {
   return text.replace(/<think>[\s\S]*?<\/think>/gi, "").trim();
 }
 
+// The harness's own guardrail text: the model is a note-taker, not an
+// operator, and has no tools. Override with LOCAL_LLM_SYSTEM_PROMPT or
+// options.systemPrompt for a different tone or house style, but a
+// replacement is sent verbatim -- it is still just the system message on a
+// tool-less chat completion, so it cannot grant the model a new capability.
+export const DEFAULT_SYSTEM_PROMPT = "You are a Kafka SRE note taker. Restate only the observations you are given. If a check was not run, say it was not run. Do not invent kubectl flags, Kafka configs, offsets, or remediation commands.";
+
 export async function summarize(packet, options = {}) {
   const baseUrl = options.baseUrl ?? process.env.LOCAL_LLM_BASE_URL ?? "";
   const model = options.model ?? process.env.LOCAL_LLM_MODEL ?? "local";
@@ -26,6 +33,7 @@ export async function summarize(packet, options = {}) {
   const fetchImpl = options.fetchImpl ?? globalThis.fetch;
   const apiKey = options.apiKey ?? process.env.LOCAL_LLM_API_KEY ?? "";
   const timeoutMs = options.timeoutMs ?? 30_000;
+  const systemPrompt = options.systemPrompt ?? process.env.LOCAL_LLM_SYSTEM_PROMPT ?? DEFAULT_SYSTEM_PROMPT;
   const root = baseUrl.replace(/\/$/, "");
   const headers = { "content-type": "application/json" };
   if (apiKey) headers.authorization = `Bearer ${apiKey}`;
@@ -39,10 +47,7 @@ export async function summarize(packet, options = {}) {
         temperature: 0,
         max_tokens: 600,
         messages: [
-          {
-            role: "system",
-            content: "You are a Kafka SRE note taker. Restate only the observations you are given. If a check was not run, say it was not run. Do not invent kubectl flags, Kafka configs, offsets, or remediation commands.",
-          },
+          { role: "system", content: systemPrompt },
           { role: "user", content: packet },
         ],
       }),

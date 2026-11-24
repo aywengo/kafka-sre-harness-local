@@ -385,6 +385,18 @@ The host must be `127.0.0.1`, `localhost`, `::1`, or a name ending in `.localhos
 
 Treat the Model section as a restatement. The sections above it are the facts. If a check was not run, the report says so.
 
+### The system prompt
+
+The default system message is: "You are a Kafka SRE note taker. Restate only the observations you are given. If a check was not run, say it was not run. Do not invent kubectl flags, Kafka configs, offsets, or remediation commands." It is the one guardrail keeping the model a note-taker rather than an advisor, since this CLI gives it no tools either way.
+
+Set `LOCAL_LLM_SYSTEM_PROMPT` to replace it, for every call `src/llm.mjs` makes (the CLI's `triage`/`health`/`tick` summarizer and the dashboard's "Run a health check now" and "Ask the harness"):
+
+```bash
+export LOCAL_LLM_SYSTEM_PROMPT="You are a terse Kafka SRE assistant. One sentence per fact. Never suggest a command."
+```
+
+A replacement is sent verbatim as the system message on a tool-less chat completion; it cannot grant the model kubectl access or a different capability, only a different tone or house style. Leave it unset to keep the harness's own wording.
+
 ## Run the tests
 
 ```bash
