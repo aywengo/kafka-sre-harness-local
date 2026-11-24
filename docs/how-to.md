@@ -33,7 +33,7 @@ The page is `http://127.0.0.1:4173/`. It binds only to loopback. Every 15 second
   - **Status**: green when the last check read the cluster and nothing counts against it, orange when something does, red when the cluster could not be read, gray before any check.
   - **Schedule**: its id and cadence. **Checked**: how long ago (hover for the exact time), with a **report** link to the full report that check wrote. Only reports in `outbox/` are linked and served.
   - **Next**: when it runs next on the Warsaw clock, rounded up to the minute it will actually run, or `running`, `due now`, a `schedule error` with the reason, and `overdue` when the last success is older than twice the cadence (cron stopped, the laptop slept, or every run is failing).
-  - **Findings**: grouped by cause, largest first. Findings that fail the same way share a group (ids, object dumps and Java package names are ignored when comparing, so 32 failed connectors on staging read as 6 causes). Each finding has ▶ to elaborate in the chat and ⚑ to flag missing knowledge. Above the list, what changed since the previous check that read the cluster: `+2 new` (marked `new` in the list), `1 resolved` (hover for which), or `no change since 06:45`.
+  - **Findings**: grouped by cause, largest first. Findings that fail the same way share a group (ids, object dumps and Java package names are ignored when comparing, so 32 failed connectors on staging read as 6 causes). A connector is shown as `name (connect-cluster)`: connector names are only unique within a Connect cluster, and clusters that run parallel pipelines reuse them (on prod, 298 of 664 names exist in more than one), so the name alone can be two different connectors. Each finding has ▶ to elaborate in the chat and ⚑ to flag missing knowledge. Above the list, what changed since the previous check that read the cluster: `+2 new` (marked `new` in the list), `1 resolved` (hover for which), or `no change since 06:45`.
   - **Acknowledge** on a cause marks it as known in that environment, with your reason and the account name the dashboard runs as. The group goes gray and stops counting toward the row's colour, so an environment whose only findings are acknowledged turns green. An acknowledgement lasts 7 days and then lapses on its own, so a known problem cannot stay hidden by being forgotten. **Lift** ends it early. Both are kept in `memory/acks.jsonl` and noted in the action log.
 - **Run a health check now**: pick an environment and run the same read-only path as `node src/cli.mjs health --cluster <name>`, from the page. It writes to the outbox and records the action, same as the CLI. The model is skipped here by default, so this returns in a few seconds regardless of how long the local model would take.
 - **Reconnect**: shown only when at least one environment has a `connect` command (see [Reach a cluster that needs a tunnel](#reach-a-cluster-that-needs-a-tunnel)). Pick an environment and it runs that command, then shows what the script printed.
@@ -211,6 +211,20 @@ What it does and does not do:
 - The script's stdin is closed. A script that stops to ask a question (a login, a choice) fails fast rather than hanging an unattended run. Run it by hand once to log in.
 - It is not part of the write gate. The gate classifies kubectl and Kafka commands, and this is your own local script, so what it may do is whatever you would let that script do from your terminal. Point it only at a script you trust.
 - The output is shown to you and nothing else reads it. Success or failure is recorded in `memory/` as a `connect` action, with the output left out.
+
+### A cluster with a DNS endpoint needs no script
+
+If `gcloud container clusters describe <cluster> --format="value(controlPlaneEndpointsConfig.dnsEndpointConfig.allowExternalTraffic)"` prints `True`, the cluster is reachable directly and a tunnel is not needed; only the kubeconfig entry has to be current. `activate_connection.sh` does that too, but on that path it also runs `gcloud config set project`, which switches your **default** gcloud project. Run unattended, that would silently make your default whatever environment last needed reconnecting, including prod. For such a cluster, point `connect` at the one command that refreshes just that entry, which `--project` scopes to the command:
+
+```json
+"connect": {
+  "command": "gcloud",
+  "args": ["container", "clusters", "get-credentials", "prod-example-cluster-gke",
+           "--project", "prod-example-123456", "--zone", "us-central1", "--dns-endpoint"]
+}
+```
+
+Use the script only for a cluster that does need the bastion tunnel.
 
 ### One loop at a time
 

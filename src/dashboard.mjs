@@ -7,7 +7,7 @@ import { deliver } from "./channels.mjs";
 import { loadJson, resolveCluster } from "./clusters.mjs";
 import { runConnect } from "./connect.mjs";
 import { listEnvironments } from "./environments.mjs";
-import { diffFindings, groupFindings, resourceNameFrom } from "./findings.mjs";
+import { diffFindings, groupFindings, resourceLabel, resourceNameFrom } from "./findings.mjs";
 import { isLocalModelUrl, summarize } from "./llm.mjs";
 import { LoopBusyError, readLoopLock, withLoopLock } from "./lock.mjs";
 import {
@@ -1591,7 +1591,7 @@ export function renderDashboard(status) {
   // One finding: the resource it is about, the full line on hover, and its
   // actions. "new" when the previous check did not have it.
   const findingItem = (row, line, isNew) => {
-    const name = resourceNameFrom(line) ?? line;
+    const name = resourceLabel(line);
     return `<li title="${escapeHtml(line)}">${isNew ? '<span class="badge badge-warn">new</span> ' : ""}${escapeHtml(name)} <button type="button" class="elaborate-btn" title="Elaborate in chat" aria-label="Elaborate in chat" data-environment="${escapeHtml(row.environment)}" data-question="${escapeHtml(questionForFinding(line))}">▶</button> <button type="button" class="flag-btn" title="Flag as missing knowledge" aria-label="Flag as missing knowledge" data-environment="${escapeHtml(row.environment)}" data-title="${escapeHtml(findingFlagTitle(line))}" data-line="${escapeHtml(line)}">⚑</button></li>`;
   };
 
@@ -1626,7 +1626,7 @@ export function renderDashboard(status) {
     const groups = row.last.groups ?? groupFindings(lines).map((group) => ({ ...group, ack: null }));
     const change = row.previous && row.last.added
       ? (added.size || resolved.length
-        ? `${added.size ? `<span class="badge badge-warn">+${added.size} new</span>` : ""}${resolved.length ? ` <span class="badge badge-ok" title="${escapeHtml(resolved.map((line) => resourceNameFrom(line) ?? line).join(", "))}">${resolved.length} resolved</span>` : ""} <span class="dim">since ${escapeHtml(warsawClock(new Date(row.previous.at)))}</span>`
+        ? `${added.size ? `<span class="badge badge-warn">+${added.size} new</span>` : ""}${resolved.length ? ` <span class="badge badge-ok" title="${escapeHtml(resolved.map((line) => resourceLabel(line)).join(", "))}">${resolved.length} resolved</span>` : ""} <span class="dim">since ${escapeHtml(warsawClock(new Date(row.previous.at)))}</span>`
         : `<span class="dim">no change since ${escapeHtml(warsawClock(new Date(row.previous.at)))}</span>`)
       : "";
     if (lines.length === 0) return `<span class="dim">no findings</span> ${change}`;
