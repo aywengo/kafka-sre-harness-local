@@ -152,6 +152,44 @@ test("a KafkaConnector reports Ready, connector state, and failed tasks", () => 
   assert.deepEqual(summarizeKafkaConnector({ items: [] }), ["No KafkaConnector resources in this namespace."]);
 });
 
+test("a failed task's trace is surfaced, truncated to its first line", () => {
+  const trace = "org.apache.kafka.connect.errors.ConnectException: Failed to find any class that implements Connector\n\tat org.apache.kafka.connect.runtime.isolation.Plugins.newConnector(Plugins.java:103)\n\tat org.apache.kafka.connect.runtime.Worker.startTask(Worker.java:579)";
+  const lines = summarizeKafkaConnector({
+    items: [{
+      metadata: { name: "sink-connector" },
+      status: {
+        conditions: [{ type: "Ready", status: "True" }],
+        connectorStatus: { connector: { state: "RUNNING" }, tasks: [{ id: 0, state: "FAILED", trace }] },
+      },
+    }],
+  });
+  assert.match(lines[0], /task-0 FAILED: org\.apache\.kafka\.connect\.errors\.ConnectException: Failed to find any class that implements Connector…/);
+  assert.equal(lines[0].includes("Plugins.newConnector"), false);
+
+  const noTrace = summarizeKafkaConnector({
+    items: [{
+      metadata: { name: "sink-connector" },
+      status: {
+        conditions: [{ type: "Ready", status: "True" }],
+        connectorStatus: { connector: { state: "RUNNING" }, tasks: [{ id: 0, state: "FAILED" }] },
+      },
+    }],
+  });
+  assert.match(noTrace[0], /task-0 FAILED(?!:)/);
+
+  const longSingleLine = summarizeKafkaConnector({
+    items: [{
+      metadata: { name: "sink-connector" },
+      status: {
+        conditions: [{ type: "Ready", status: "True" }],
+        connectorStatus: { connector: { state: "RUNNING" }, tasks: [{ id: 0, state: "FAILED", trace: "x".repeat(400) }] },
+      },
+    }],
+  });
+  assert.equal(longSingleLine[0].includes("x".repeat(240) + "…"), true);
+  assert.equal(longSingleLine[0].includes("x".repeat(241)), false);
+});
+
 test("collectCluster adds no extra calls when kafkaConnect is unset", async () => {
   const calls = [];
   await collectCluster(
