@@ -17,7 +17,7 @@ import {
   showMemory,
 } from "./memory.mjs";
 import { classifyShell } from "./policy.mjs";
-import { runDue } from "./schedule.mjs";
+import { resolveSchedules, runDue } from "./schedule.mjs";
 import { pollSlack } from "./slack.mjs";
 import { triage } from "./triage.mjs";
 
@@ -126,6 +126,7 @@ async function runIncident(incident, flags, deliverTargets, extra = {}) {
 
 async function runTick(flags) {
   const schedules = await loadJson(flagPath(flags, "schedules", "config/schedules.json"));
+  const config = await loadJson(flagPath(flags, "config", "config/clusters.json"));
   const stateFile = flagPath(flags, "state", ".state/schedules.json");
   const state = await readState(stateFile);
   const now = flags.now ? new Date(flags.now) : new Date();
@@ -133,7 +134,9 @@ async function runTick(flags) {
   // reconnected is reconnected once, not once per schedule.
   const reachability = new Map();
   const { state: next, results } = await runDue({
-    schedules: schedules.schedules ?? [],
+    // A schedule with no every/dailyAt of its own uses its environment's
+    // healthEvery, 15m by default.
+    schedules: resolveSchedules(schedules.schedules ?? [], listEnvironments(config)),
     state,
     now,
     run: async (schedule) => {

@@ -284,12 +284,28 @@ A schedule has an `id`, a `cluster` name from `config/clusters.json`, and either
 }
 ```
 
-`every` is a number plus `m`, `h`, or `d`, such as `15m`, `1h`, or `1d`. The first run is due immediately. Later runs are due after that interval from the last success. `dailyAt` is `HH:MM` on the clock of `timezone` (default `Europe/Warsaw`). It is due once `tick` runs at or after that slot, and the last success is before the slot. Cron has to fire more often than the shortest `every`, not at the same rate. The last run is stamped with the previous tick's start time, so a 15-minute cron lands a few milliseconds before the 15-minute mark, finds nothing due, and the schedule quietly runs every 30. Fire cron every 5 minutes. `tick` only runs what is due, so firing more often costs nothing.
+### How often an environment is checked
+
+Set it per environment with `healthEvery` in `config/clusters.json`. It defaults to `15m`:
+
+```json
+{ "name": "prod", "kubeContext": "prod-strimzi", "healthEvery": "1h" }
+```
+
+A schedule that sets neither `every` nor `dailyAt` inherits its environment's `healthEvery`, so this is all a plain health schedule needs:
+
+```json
+{ "id": "prod-health", "cluster": "prod", "playbook": "strimzi-health", "deliver": ["local"] }
+```
+
+An `every` or `dailyAt` on the schedule itself always wins, for the odd schedule that should differ from its environment. A typo in `healthEvery` fails when the config is read, not on a later tick. The dashboard's Schedule column shows the effective cadence and its "due" badge uses the same value `tick` does.
+
+`every` is a number plus `m`, `h`, or `d`, such as `15m`, `1h`, or `1d`. The first run is due immediately. Later runs are due after that interval from the last success. `dailyAt` is `HH:MM` on the clock of `timezone` (default `Europe/Warsaw`). It is due once `tick` runs at or after that slot, and the last success is before the slot. Fire cron as often as your shortest cadence. For the default 15 minutes that is `*/15`. A schedule counts as due up to a minute early (10% of its interval, capped at 60 seconds), because the last run is stamped with the previous tick's start time and cron fires with a little jitter: without that slack a tick sees 14m59.9s elapsed, skips, and a 15-minute schedule quietly runs every 30. `tick` only runs what is due, so firing more often is harmless. It is only needed for a shorter cadence, or to retry a failed schedule sooner than the next firing: an unreachable cluster is retried at the next tick, so with `*/15` that is 15 minutes later.
 
 Use `scripts/cron-tick.sh` rather than calling `tick` directly:
 
 ```cron
-*/5 * * * * PATH=/path/to/node/bin:/path/to/kubectl/bin:/path/to/google-cloud-sdk/bin:/usr/sbin:/sbin:/usr/bin:/bin /path/to/kafka-sre-harness-local/scripts/cron-tick.sh
+*/15 * * * * PATH=/path/to/node/bin:/path/to/kubectl/bin:/path/to/google-cloud-sdk/bin:/usr/sbin:/sbin:/usr/bin:/bin /path/to/kafka-sre-harness-local/scripts/cron-tick.sh
 ```
 
 Cron has a bare `PATH`, so list the directories holding `node`, `kubectl`, and (for GKE) `gke-gcloud-auth-plugin`. Keep `/usr/sbin` on it: on macOS `lsof` lives there, and a `connect` script that checks for its tools (the `activate_connection.sh` one does) fails with `tool lsof is not in $PATH` without it. What the script does:

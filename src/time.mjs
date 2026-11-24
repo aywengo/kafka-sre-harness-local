@@ -1,5 +1,18 @@
 const EVERY = /^(\d+)(m|h|d)$/;
 
+// How often an environment is checked when neither its schedule nor its own
+// healthEvery says otherwise.
+export const DEFAULT_EVERY = "15m";
+
+// A schedule is due slightly before its interval is up. The last run is stamped
+// with the previous tick's start time, and cron fires with a little jitter, so a
+// tick that is due "now" routinely sees 14m59.9s elapsed. Without slack that
+// tick is skipped and a 15-minute schedule quietly runs every 30. The slack is
+// small: 10% of the interval, capped at a minute.
+export function dueSlackMs(intervalMs) {
+  return Math.min(60_000, Math.floor(intervalMs / 10));
+}
+
 export function parseEvery(value) {
   const match = EVERY.exec(value);
   if (!match) throw new Error(`Unsupported interval "${value}". Use 15m, 1h, or 1d.`);
@@ -97,7 +110,8 @@ export function isDue(schedule, lastIso, now) {
   }
   if (schedule.every) {
     if (!last) return true;
-    return now.getTime() - last.getTime() >= parseEvery(schedule.every);
+    const interval = parseEvery(schedule.every);
+    return now.getTime() - last.getTime() >= interval - dueSlackMs(interval);
   }
   if (schedule.dailyAt) {
     const slot = zonedSlot(now, schedule.dailyAt, schedule.timezone || "Europe/Warsaw");

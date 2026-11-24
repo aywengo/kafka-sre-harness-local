@@ -1,4 +1,5 @@
 import { classifyShell, classifyTool, commandTarget, toolServer } from "./policy.mjs";
+import { DEFAULT_EVERY, parseEvery } from "./time.mjs";
 
 const TRUST_ALIASES = {
   "read-only": "read-only",
@@ -70,6 +71,20 @@ function asConnect(value, name) {
   return { command, args, timeoutMs };
 }
 
+// How often this environment is health-checked by a schedule that does not
+// set its own. "15m", "1h", "1d". Validated here so a typo fails when the config
+// is read, not on some tick hours later.
+function asHealthEvery(value, name) {
+  if (value == null || value === "") return DEFAULT_EVERY;
+  const text = String(value).trim();
+  try {
+    parseEvery(text);
+  } catch {
+    throw new Error(`Environment ${name} has an invalid healthEvery "${value}". Use 15m, 1h, or 1d.`);
+  }
+  return text;
+}
+
 export function canonicalTrust(value, name) {
   if (value == null || value === "") return "read-only";
   const key = String(value).trim().toLowerCase().replace(/[\s_]+/g, "-");
@@ -100,6 +115,7 @@ function normalize(entry, seen) {
     kafka: entry.kafka ? String(entry.kafka) : "",
     kafkaConnect: asKafkaConnectList(entry.kafkaConnect, namespace),
     connect: asConnect(entry.connect, name),
+    healthEvery: asHealthEvery(entry.healthEvery, name),
     schemaRegistryUrl: entry.schemaRegistryUrl ? String(entry.schemaRegistryUrl) : "",
     bootstrapServers: asList(entry.bootstrapServers),
     mcp: asList(entry.mcp).map(normalizeServer),

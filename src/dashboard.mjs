@@ -8,7 +8,7 @@ import { listEnvironments } from "./environments.mjs";
 import { isLocalModelUrl, summarize } from "./llm.mjs";
 import { LoopBusyError, readLoopLock, withLoopLock } from "./lock.mjs";
 import { appendAction, listOpenFlags, listPendingProposals, readRecentActions } from "./memory.mjs";
-import { dueSchedules } from "./schedule.mjs";
+import { dueSchedules, resolveSchedules } from "./schedule.mjs";
 import { formatWarsaw } from "./time.mjs";
 import { triage } from "./triage.mjs";
 
@@ -461,7 +461,7 @@ export async function collectStatus(options = {}) {
       clusters.reason = error.message || "invalid";
     }
   }
-  const schedules = schedulesFile.ok ? (schedulesFile.value.schedules ?? []) : [];
+  const schedules = resolveSchedules(schedulesFile.ok ? (schedulesFile.value.schedules ?? []) : [], environments);
   const state = stateFile.ok ? stateFile.value : {};
   const dueIds = new Set(dueSchedules(schedules, state, now).map((item) => item.id));
   const actions = memoryPath && await readable(memoryPath)
@@ -489,6 +489,7 @@ export async function collectStatus(options = {}) {
         environment: environment.name,
         trust: environment.trust,
         scheduleId: schedule.id,
+        cadence: schedule.every ? `every ${schedule.every}` : `daily ${schedule.dailyAt}`,
         lastSuccess: state[schedule.id] || "",
         due: dueIds.has(schedule.id),
         last: last ? { at: last.at, summary: last.summary, ok: last.ok !== false, ref: last.ref || "" } : null,
@@ -1066,7 +1067,7 @@ export function renderDashboard(status) {
       const last = `${lastLine}${findingsBlock}`;
       const trustBadge = `<span class="badge ${trustClass[row.trust] || "badge-warn"}">${escapeHtml(row.trust)}</span>`;
       const dueBadge = row.due ? '<span class="badge badge-warn">due</span>' : '<span class="badge badge-ok">waiting</span>';
-      return `<tr><td>${statusCell}</td><td>${escapeHtml(row.environment)}</td><td>${trustBadge}</td><td>${escapeHtml(row.scheduleId || "-")}</td><td>${escapeHtml(row.lastSuccess || "-")}</td><td>${dueBadge}</td><td>${last}</td></tr>`;
+      return `<tr><td>${statusCell}</td><td>${escapeHtml(row.environment)}</td><td>${trustBadge}</td><td>${escapeHtml(row.scheduleId || "-")}${row.cadence ? ` <span class="dim">· ${escapeHtml(row.cadence)}</span>` : ""}</td><td>${escapeHtml(row.lastSuccess || "-")}</td><td>${dueBadge}</td><td>${last}</td></tr>`;
     }).join("")
     : `<tr><td colspan="7">No environments loaded.</td></tr>`;
   const modelList = models.models?.length
