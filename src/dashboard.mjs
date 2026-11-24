@@ -1206,9 +1206,33 @@ export function renderDashboard(status) {
       });
     }
     document.querySelectorAll(".elaborate-btn").forEach((button) => {
-      button.addEventListener("click", () => {
-        const environment = button.getAttribute("data-environment") || "*";
+      button.addEventListener("click", async () => {
+        const environment = button.getAttribute("data-environment") || "";
         const question = button.getAttribute("data-question") || "";
+        const originalLabel = button.textContent;
+        button.disabled = true;
+        button.textContent = "…";
+        button.title = \`Refreshing \${environment} before asking…\`;
+        try {
+          // Re-read the cluster first, so the question is answered from a
+          // fact just fetched for it, not whatever was cached from the last
+          // "Run a health check now" -- which could predate this finding, or
+          // predate a code change to what gets summarized (e.g. the task
+          // trace a failed KafkaConnector task carries). The harness goes
+          // and looks, instead of asking the operator to click Refresh first.
+          await fetch("/api/check", {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify({ cluster: environment }),
+          });
+        } catch {
+          // Best effort: still ask, against whatever facts already exist,
+          // rather than blocking the question on a cluster read that failed.
+        } finally {
+          button.disabled = false;
+          button.textContent = originalLabel;
+          button.title = "Elaborate in chat";
+        }
         const params = new URLSearchParams({ environment, question, auto: "1" });
         // Reusing the window name both focuses an already-open popup and
         // navigates it to the new question, so clicking a second finding

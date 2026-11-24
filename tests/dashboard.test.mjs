@@ -321,6 +321,11 @@ test("renderDashboard puts an Elaborate button on every finding, wired to the ri
   assert.match(html, /class="elaborate-btn"/);
   assert.match(html, /data-environment="stg"/);
   assert.match(html, /data-question="What is the state of vt02-gtech-gesb-este-erp-noschema\?"/);
+  // Elaborate re-checks the cluster before asking, so the answer is never
+  // stuck reading whatever was cached before this finding (or before a code
+  // change to what gets summarized) existed.
+  assert.match(html, /querySelectorAll\(".elaborate-btn"\)/);
+  assert.match(html, /fetch\("\/api\/check"/);
 });
 
 test("renderDashboard shows the Open Jiras pane once Jira is configured", () => {
