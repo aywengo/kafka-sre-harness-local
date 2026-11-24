@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { dueSchedules, resolveSchedules, runDue } from "../src/schedule.mjs";
+import { dueSchedules, evaluateSchedules, resolveSchedules, runDue } from "../src/schedule.mjs";
 import { DEFAULT_EVERY, dueSlackMs, formatWarsaw } from "../src/time.mjs";
 
 const schedules = [
@@ -111,4 +111,49 @@ test("different environments run at their own cadence", () => {
   const at = (iso) => dueSchedules(resolved, state, new Date(iso)).map((item) => item.id);
   assert.deepEqual(at("2026-11-24T05:15:00.000Z"), ["dev-health"], "dev is due after 15m, prod is not");
   assert.deepEqual(at("2026-11-24T06:00:00.000Z"), ["dev-health", "prod-health"], "both after an hour");
+});
+
+test("a schedule with no cadence at all is reported, not thrown", () => {
+  // The exact failure from a dashboard started before cadence was inherited:
+  // a schedule with neither every nor dailyAt.
+  const { due, errors } = evaluateSchedules(
+    [{ id: "dev-health", cluster: "dev" }, { id: "ok", every: "15m", cluster: "demo" }],
+    {},
+    new Date("2026-11-24T05:00:00Z"),
+  );
+  assert.deepEqual(due.map((item) => item.id), ["ok"]);
+  assert.deepEqual(errors, [{ id: "dev-health", error: "Schedule dev-health needs every or dailyAt." }]);
+});
+
+test("one malformed schedule does not stop the healthy ones from running", async () => {
+  const ran = [];
+  const { state, results } = await runDue({
+    schedules: [
+      { id: "typo", every: "banana", cluster: "demo" },
+      { id: "no-cadence", cluster: "demo" },
+      { id: "healthy", every: "15m", cluster: "demo" },
+    ],
+    state: { typo: "2026-11-24T04:00:00.000Z" },
+    now: new Date("2026-11-24T05:00:00Z"),
+    run: async (schedule) => { ran.push(schedule.id); return "ok"; },
+  });
+  assert.deepEqual(ran, ["healthy"], "the healthy schedule still ran");
+  const by = Object.fromEntries(results.map((item) => [item.id, item]));
+  assert.equal(by.healthy.ok, true);
+  assert.equal(by.typo.ok, false);
+  assert.match(by.typo.error, /Unsupported interval "banana"/);
+  assert.equal(by["no-cadence"].ok, false);
+  assert.equal(state.healthy, "2026-11-24T05:00:00.000Z");
+  assert.equal(state.typo, "2026-11-24T04:00:00.000Z", "a bad schedule is never stamped, so it is retried");
+  assert.equal(state["no-cadence"], undefined);
+});
+
+test("a corrupt last-run stamp is reported for that schedule only", () => {
+  const { due, errors } = evaluateSchedules(
+    [{ id: "bad-stamp", every: "15m", cluster: "demo" }, { id: "ok", every: "15m", cluster: "demo" }],
+    { "bad-stamp": "not-a-date" },
+    new Date("2026-11-24T05:00:00Z"),
+  );
+  assert.deepEqual(due.map((item) => item.id), ["ok"]);
+  assert.match(errors[0].error, /Bad last-run timestamp for bad-stamp/);
 });
