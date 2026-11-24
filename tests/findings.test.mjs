@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { causeKey, diffFindings, findingCause, findingKey, groupFindings, normalizeCause, resourceNameFrom } from "../src/findings.mjs";
+import { causeKey, diffFindings, findingCause, findingKey, groupFindings, normalizeCause, resourceLabel, resourceNameFrom, resourceQualifier } from "../src/findings.mjs";
 
 // Shaped like real staging and dev findings.
 const lines = (connector, field, tasks = "task-0, task-1, task-2") => `KafkaConnector ${connector} Ready condition missing, connector state RUNNING, tasks not ready: ${tasks} FAILED: java.lang.IllegalStateException: Cannot perform union operation on two fields having different datatypes. Field name is '${field}' and datatypes are 'RECORD' and 'STRING'.`;
@@ -77,4 +77,48 @@ test("diffFindings reports new and resolved findings, ignoring a task id that ch
   assert.deepEqual(diff.resolved.map(resourceNameFrom), ["vt02-b", "vt02-c"]);
   assert.deepEqual(diffFindings(before, before), { added: [], resolved: [] });
   assert.equal(findingKey(lines("vt02-a", "lines")), findingKey(lines("vt02-a", "lines", "task-9")));
+});
+
+// The same connector name in two Connect clusters: two different connectors.
+const IN = (connect, connector = "orders-sink", cause = "Cannot read topic") => `KafkaConnector ${connector} (${connect}) Ready condition missing, connector state RUNNING, tasks not ready: task-0 FAILED: java.lang.IllegalStateException: ${cause}`;
+
+test("resourceQualifier and resourceLabel name the Connect cluster when there is one", () => {
+  assert.equal(resourceQualifier(IN("bic-connect")), "bic-connect");
+  assert.equal(resourceQualifier(lines("vt02-a", "lines")), "", "a line written before connectors carried it");
+  assert.equal(resourceQualifier("Pod demo-0 phase Running, not ready: kafka CrashLoopBackOff restarts 1"), "");
+  assert.equal(resourceLabel(IN("bic-connect")), "orders-sink (bic-connect)");
+  assert.equal(resourceLabel(lines("vt02-a", "lines")), "vt02-a");
+  assert.equal(resourceLabel("Pod demo-0 phase Running, not ready: kafka X restarts 1"), "demo-0");
+  assert.equal(resourceNameFrom(IN("bic-connect")), "orders-sink", "the name is still the first token");
+  // The cause is unaffected by the qualifier, so acknowledgements keep matching.
+  assert.equal(causeKey(IN("bic-connect")), causeKey(IN("llb-connect")));
+  assert.match(findingCause(IN("bic-connect")), /^java\.lang\.IllegalStateException: Cannot read topic$/);
+});
+
+test("same-named connectors in different Connect clusters are different findings", () => {
+  assert.notEqual(findingKey(IN("bic-connect")), findingKey(IN("llb-connect")));
+  assert.equal(findingKey(IN("bic-connect")), findingKey(IN("bic-connect")));
+});
+
+test("diff sees one of two same-named connectors recover, and a second one start failing", () => {
+  const both = [IN("bic-connect"), IN("llb-connect")];
+
+  // bic recovers, llb still fails: one resolved. Keyed on the name alone this read "no change".
+  const recovered = diffFindings([IN("llb-connect")], both);
+  assert.deepEqual(recovered.added, []);
+  assert.deepEqual(recovered.resolved.map(resourceLabel), ["orders-sink (bic-connect)"]);
+
+  // llb starts failing the same way while bic already was: one new. Keyed on the name alone it was invisible.
+  const spread = diffFindings(both, [IN("bic-connect")]);
+  assert.deepEqual(spread.added.map(resourceLabel), ["orders-sink (llb-connect)"]);
+  assert.deepEqual(spread.resolved, []);
+
+  assert.deepEqual(diffFindings(both, both), { added: [], resolved: [] });
+});
+
+test("groupFindings keeps same-named connectors as separate lines in one cause", () => {
+  const groups = groupFindings([IN("bic-connect"), IN("llb-connect"), IN("mimir-connect")]);
+  assert.equal(groups.length, 1);
+  assert.equal(groups[0].lines.length, 3);
+  assert.deepEqual(groups[0].lines.map(resourceQualifier), ["bic-connect", "llb-connect", "mimir-connect"]);
 });

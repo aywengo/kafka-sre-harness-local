@@ -117,7 +117,13 @@ export function summarizeKafkaConnector(list) {
       : failed.length === 0
         ? `tasks ${tasks.length}/${tasks.length} running`
         : `tasks not ready: ${describeFailedTasks(failed).join("; ")}`;
-    return `KafkaConnector ${name} ${readyText}, connector state ${connectorState}, ${taskText}`;
+    // Connector names are only unique within a Connect cluster, and clusters
+    // that run parallel pipelines reuse them (on prod, 298 of 664 names exist
+    // in more than one). Say which Connect cluster this one belongs to, or two
+    // different connectors read as the same line.
+    const connect = item.metadata?.labels?.["strimzi.io/cluster"];
+    const where = connect ? ` (${connect})` : "";
+    return `KafkaConnector ${name}${where} ${readyText}, connector state ${connectorState}, ${taskText}`;
   });
 }
 

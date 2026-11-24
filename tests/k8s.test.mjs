@@ -242,6 +242,23 @@ test("a failed connector shows its real cause, and tasks failing the same way sh
   assert.equal((line.match(/Cannot perform union/g) ?? []).length, 1, "the shared cause appears once, not three times");
 });
 
+test("a connector line says which Connect cluster it belongs to, so same-named connectors differ", () => {
+  const failing = (connect, namespace) => ({
+    metadata: { name: "orders-sink", namespace, labels: { "strimzi.io/cluster": connect } },
+    status: {
+      conditions: [{ type: "Ready", status: "True" }],
+      connectorStatus: { connector: { state: "RUNNING" }, tasks: [{ id: 0, state: "FAILED", trace: "Caused by: boom" }] },
+    },
+  });
+  const lines = summarizeKafkaConnector({ items: [failing("bic-connect", "strimzi-connect-bic"), failing("llb-connect", "strimzi-connect-llb")] });
+  assert.match(lines[0], /^KafkaConnector orders-sink \(bic-connect\) Ready=True/);
+  assert.match(lines[1], /^KafkaConnector orders-sink \(llb-connect\) Ready=True/);
+  assert.notEqual(lines[0], lines[1], "two different connectors are two different lines");
+  // Without the label (an older server, a fixture) the line is as it always was.
+  const plain = summarizeKafkaConnector({ items: [{ metadata: { name: "x" }, status: { conditions: [{ type: "Ready", status: "True" }], connectorStatus: { connector: { state: "RUNNING" }, tasks: [] } } }] });
+  assert.match(plain[0], /^KafkaConnector x Ready=True/);
+});
+
 test("collectCluster adds no extra calls when kafkaConnect is unset", async () => {
   const calls = [];
   await collectCluster(

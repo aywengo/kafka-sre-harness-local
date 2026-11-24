@@ -19,6 +19,22 @@ export function resourceNameFrom(line) {
   return null;
 }
 
+// The Connect cluster a KafkaConnector line names after its name, "(bic-connect)".
+// Empty for other kinds and for lines written before connectors carried it.
+export function resourceQualifier(line) {
+  const match = /^KafkaConnector\s+\S+\s+\(([^)\s]+)\)/.exec(String(line ?? ""));
+  return match ? match[1] : "";
+}
+
+// What to call a finding's resource on screen: the name, and the Connect
+// cluster when there is one, because the name alone can be two connectors.
+export function resourceLabel(line) {
+  const name = resourceNameFrom(line);
+  if (!name) return String(line ?? "");
+  const qualifier = resourceQualifier(line);
+  return qualifier ? `${name} (${qualifier})` : name;
+}
+
 function kindOf(line) {
   const word = String(line).split(/\s+/, 1)[0];
   return ["KafkaConnector", "KafkaConnect", "Kafka", "Pod", "Warning"].includes(word) ? word : "Other";
@@ -112,7 +128,8 @@ export function causeKey(line) {
 // from ones the previous check already had, so a task id changing on a
 // connector that is still failing the same way is not "new".
 export function findingKey(line) {
-  return `${resourceNameFrom(line) ?? normalizeCause(line)}|${causeKey(line)}`;
+  const qualifier = resourceQualifier(line);
+  return `${resourceNameFrom(line) ?? normalizeCause(line)}${qualifier ? `@${qualifier}` : ""}|${causeKey(line)}`;
 }
 
 // Findings that fail the same way, largest group first. `label` is readable
