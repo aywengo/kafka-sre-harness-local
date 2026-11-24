@@ -96,6 +96,18 @@ function asMinFreePercent(value, name) {
   return number;
 }
 
+// How many hours ahead a broker disk is projected to fall below the minimum
+// before it is a finding. 24 by default; 0 turns the forecast off, leaving only
+// the check on free space now.
+function asForecastHours(value, name) {
+  if (value == null || value === "") return 24;
+  const number = Number(value);
+  if (!Number.isInteger(number) || number < 0 || number > 168) {
+    throw new Error(`Environment ${name} has an invalid diskForecastHours "${value}". Use a whole number of hours from 0 to 168 (0 turns it off).`);
+  }
+  return number;
+}
+
 // Where disk readings come from: Cloud Monitoring, for the project and cluster
 // in the kube context unless this names others. false switches the check off.
 function asMonitoring(value, name) {
@@ -141,6 +153,7 @@ function normalize(entry, seen) {
     connect: asConnect(entry.connect, name),
     healthEvery: asHealthEvery(entry.healthEvery, name),
     diskFreeMinPercent: asMinFreePercent(entry.diskFreeMinPercent, name),
+    diskForecastHours: asForecastHours(entry.diskForecastHours, name),
     monitoring: asMonitoring(entry.monitoring, name),
     schemaRegistryUrl: entry.schemaRegistryUrl ? String(entry.schemaRegistryUrl) : "",
     bootstrapServers: asList(entry.bootstrapServers),

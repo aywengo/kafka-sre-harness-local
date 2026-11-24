@@ -2,12 +2,14 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { classifyArgv } from "../src/policy.mjs";
 import {
-  collectDisk, diskLine, evaluateDisk, fetchLatest, monitoringTarget, parseKubeContext, proposeDisk, quantityGiB, tokenProvider,
+  attachForecasts, collectDisk, diskLine, evaluateDisk, fetchHistory, fetchLatest, fitGrowth, hoursPhrase, monitoringTarget,
+  parseKubeContext, proposeDisk, quantityGiB, tokenProvider, urgency,
 } from "../src/disk.mjs";
 
 const GIB = 1024 ** 3;
 const CTX = "gke_stg-mimir-269610_europe-north1_stg-mimir-cluster-gke";
-const ENV = { name: "stg", kubeContext: CTX, namespace: "strimzi-kafka", kafka: "kraft-cluster", diskFreeMinPercent: 20 };
+// The forecast is off here: these tests are about the reading of free space now, and its stubs have one point per series.
+const ENV = { name: "stg", kubeContext: CTX, namespace: "strimzi-kafka", kafka: "kraft-cluster", diskFreeMinPercent: 20, diskForecastHours: 0 };
 const TOKEN = "ya29.a0AfH6SMBx-secret-token-value-1234567890abcdef";
 
 const reading = (pvc, free, total = 800 * GIB) => ({ pvc, free: (free / 100) * total, total });
@@ -287,4 +289,258 @@ test("the threshold is per environment, and a stricter one flags what a looser o
   assert.match(strict.lines[0], /below the 40% minimum$/);
   const dflt = await collectDisk({ ...ENV, diskFreeMinPercent: undefined }, { ...stubs({ frees: [19, 25] }) });
   assert.equal(dflt.rows.filter((r) => r.low).length, 1, "20 when nothing is set");
+});
+
+// ---- the forecast ----
+const HOUR = 3_600_000;
+const T0 = Date.parse("2026-11-24T12:00:00Z");
+
+// Points every 10 minutes for `hours`, from a function of elapsed hours.
+const points = (hours, valueAt, step = 1 / 6) => {
+  const out = [];
+  for (let h = 0; h <= hours + 1e-9; h += step) out.push({ t: T0 + Math.round(h * HOUR), v: valueAt(h) });
+  return out;
+};
+
+test("fitGrowth on a plain growing volume: rate, fit quality, and hours to the minimum", () => {
+  const cap = 800 * GIB;
+  const availableAt = (h) => cap - (400 + 50 * h) * GIB; // used = 400 + 50h
+  const fit = fitGrowth(points(6, availableAt), points(6, () => cap), { minFreePercent: 20 });
+  assert.equal(fit.ok, true);
+  assert.ok(Math.abs(fit.bytesPerHour / GIB - 50) < 0.01, `rate ${fit.bytesPerHour / GIB}`);
+  assert.ok(fit.rSquared > 0.999);
+  assert.equal(Math.round(fit.spanHours), 6);
+  // At the end used is 700 GiB; 640 is the limit, so it is already past it.
+  assert.equal(fit.hoursToMinimum, 0);
+  const early = fitGrowth(points(2, availableAt), points(2, () => cap), { minFreePercent: 20 });
+  // At 2h used is 500 GiB; 140 GiB left at 50 GiB/h is 2.8 hours.
+  assert.ok(Math.abs(early.hoursToMinimum - 2.8) < 0.01, `hours ${early.hoursToMinimum}`);
+});
+
+test("fitGrowth is not fooled by growing the PVC during the window, because it works from used bytes", () => {
+  // Used grows 20 GiB/h the whole time; at hour 3 the volume is grown from 500 to 800 GiB.
+  const capAt = (h) => (h < 3 ? 500 : 800) * GIB;
+  const availableAt = (h) => capAt(h) - (200 + 20 * h) * GIB;
+  const fit = fitGrowth(points(6, availableAt), points(6, capAt), { minFreePercent: 20 });
+  assert.equal(fit.ok, true);
+  assert.ok(Math.abs(fit.bytesPerHour / GIB - 20) < 0.01, "the resize does not look like growth or shrinkage");
+  // Judged against the volume as it is now (800 GiB), not as it was.
+  // used at the end = 320; limit = 640; 320 left at 20/h = 16 hours.
+  assert.ok(Math.abs(fit.hoursToMinimum - 16) < 0.05, `hours ${fit.hoursToMinimum}`);
+  // Free percentage alone would have gone UP at the resize and hidden the trend.
+  assert.ok(100 * availableAt(3.2) / capAt(3.2) > 100 * availableAt(2.8) / capAt(2.8));
+});
+
+test("fitGrowth says so when there is not enough history, and does not guess from a line that does not fit", () => {
+  const cap = 800 * GIB;
+  assert.deepEqual(fitGrowth([], [], { minFreePercent: 20 }), { ok: false, reason: "history" });
+  assert.equal(fitGrowth(points(1, () => cap / 2), points(1, () => cap), { minFreePercent: 20 }).reason, "history", "under two hours");
+  assert.equal(fitGrowth(points(6, () => cap / 2, 1.5), points(6, () => cap, 1.5), { minFreePercent: 20 }).reason, "history", "fewer than six points");
+
+  // A saw-tooth: Kafka fills and then deletes old segments. No honest line through it.
+  const saw = (h) => cap - (300 + 150 * (h % 1.5)) * GIB;
+  const erratic = fitGrowth(points(6, saw), points(6, () => cap), { minFreePercent: 20 });
+  assert.equal(erratic.ok, false);
+  assert.equal(erratic.reason, "erratic");
+  assert.ok(erratic.rSquared < 0.5);
+
+  // Flat is fine: a rate of about zero, never reaching the minimum.
+  const flat = fitGrowth(points(6, () => cap / 2), points(6, () => cap), { minFreePercent: 20 });
+  assert.equal(flat.ok, false, "a constant series has no line to describe (r-squared 0), so no forecast is made, rightly");
+  const falling = fitGrowth(points(6, (h) => cap - (500 - 30 * h) * GIB), points(6, () => cap), { minFreePercent: 20 });
+  assert.equal(falling.ok, true);
+  assert.equal(falling.hoursToMinimum, Infinity, "a volume that is emptying never reaches it");
+  assert.ok(falling.bytesPerHour < 0);
+});
+
+test("fitGrowth ignores impossible points and never divides by a zero capacity", () => {
+  const cap = 800 * GIB;
+  const avail = points(6, (h) => cap - (400 + 50 * h) * GIB);
+  avail[3] = { t: avail[3].t, v: -5 };
+  avail[4] = { t: avail[4].t, v: cap * 2 };
+  const fit = fitGrowth(avail, points(6, () => cap), { minFreePercent: 20 });
+  assert.equal(fit.ok, true);
+  assert.equal(fit.points, avail.length - 2, "the two impossible readings were dropped");
+  assert.equal(fitGrowth(points(6, () => 1), points(6, () => 0), { minFreePercent: 20 }).ok, false);
+});
+
+test("hoursPhrase and urgency are coarse and scale with how soon", () => {
+  assert.equal(hoursPhrase(0), "less than an hour");
+  assert.equal(hoursPhrase(0.7), "less than an hour");
+  assert.equal(hoursPhrase(1.2), "about 1 hour");
+  assert.equal(hoursPhrase(4.6), "about 5 hours");
+  assert.match(urgency(0.5), /^This is urgent: .* act now rather than plan\.$/);
+  assert.match(urgency(5), /^Plan this today/);
+  assert.match(urgency(20), /^There is time to plan this, but not much of it\.$/);
+});
+
+const SERIES = (pvc, pts) => ({ metric: { labels: { persistentvolumeclaim: pvc } }, points: pts.map((p) => ({ value: { doubleValue: p.v }, interval: { endTime: new Date(p.t).toISOString() } })) });
+
+test("fetchHistory asks for 10-minute means over the window, merges a pod that moved node, and orders by time", async () => {
+  const urls = [];
+  const fetchImpl = async (url, init) => {
+    urls.push({ url: String(url), init });
+    return { ok: true, json: async () => ({ timeSeries: [
+      SERIES("data-0-a", [{ t: T0 + 2 * HOUR, v: 3 }, { t: T0 + HOUR, v: 2 }]),
+      SERIES("data-0-a", [{ t: T0, v: 1 }]), // the same PVC from another node
+      SERIES("data-0-b", [{ t: T0, v: 9 }]),
+      { metric: { labels: {} }, points: [] },
+    ] }) };
+  };
+  const now = new Date(T0 + 6 * HOUR);
+  const result = await fetchHistory({ project: "stg-mimir-269610", cluster: "c", namespace: "n", metric: "m", token: TOKEN, fetchImpl, now });
+  assert.deepEqual(result.get("data-0-a").map((p) => p.v), [1, 2, 3], "merged across series, oldest first");
+  assert.deepEqual([...result.keys()], ["data-0-a", "data-0-b"]);
+  const params = new URL(urls[0].url).searchParams;
+  assert.equal(params.get("aggregation.alignmentPeriod"), "600s");
+  assert.equal(params.get("aggregation.perSeriesAligner"), "ALIGN_MEAN");
+  assert.equal(params.get("interval.startTime"), new Date(T0).toISOString(), "six hours back");
+  assert.equal(new URL(urls[0].url).origin, "https://monitoring.googleapis.com");
+  assert.equal(urls[0].init.redirect, "error");
+  assert.equal(urls[0].url.includes(TOKEN), false);
+  await assert.rejects(fetchHistory({ project: "p-123456", cluster: "c", namespace: "n", metric: "m", token: TOKEN, fetchImpl: async () => ({ ok: false, status: 403, json: async () => ({ error: { message: "no" } }) }) }), /HTTP 403: no/);
+});
+
+const rowOf = (pvc, freePercent, pod = "kraft-cluster-stg-kraft-broker-0") => ({
+  pod, pool: "stg-kraft-broker", pvc, volume: "data-0", volumeId: 0, freePercent, low: freePercent < 20,
+  availableBytes: (freePercent / 100) * 800 * GIB, capacityBytes: 800 * GIB, at: "x",
+});
+
+test("attachForecasts marks a broker projected only when it is not low yet and will cross the minimum within the horizon", () => {
+  const cap = 800 * GIB;
+  const history = (ratePerHour, startUsed) => ({
+    available: points(6, (h) => cap - (startUsed + ratePerHour * h) * GIB),
+    capacity: points(6, () => cap),
+  });
+  const rows = [rowOf("data-0-fast", 35, "fast"), rowOf("data-0-slow", 60, "slow"), rowOf("data-0-low", 10, "low"), rowOf("data-0-new", 100, "new")];
+  const fast = history(40, 100); // ends at 340 used: 300 to go at 40/h = 7.5h: within 24h
+  const slow = history(0.5, 300); // 16 days or so
+  const lowH = history(5, 600);
+  const avail = new Map([["data-0-fast", fast.available], ["data-0-slow", slow.available], ["data-0-low", lowH.available]]);
+  const capm = new Map([["data-0-fast", fast.capacity], ["data-0-slow", slow.capacity], ["data-0-low", lowH.capacity]]);
+  const { short } = attachForecasts(rows, avail, capm, { minFreePercent: 20, horizonHours: 24 });
+  const by = Object.fromEntries(rows.map((r) => [r.pod, r]));
+  assert.equal(by.fast.projected, true);
+  assert.ok(by.fast.forecast.hoursToMinimum > 7 && by.fast.forecast.hoursToMinimum < 8);
+  assert.equal(by.slow.projected, false, "growing, but nowhere near within a day");
+  assert.equal(by.low.projected, false, "already low is a different finding");
+  assert.equal(by.new.projected, false);
+  assert.deepEqual(short, ["new"], "a broker with no history is named, not forecast");
+  assert.equal(attachForecasts([rowOf("data-0-fast", 35, "fast")], avail, capm, { minFreePercent: 20, horizonHours: 6 }).rows[0].projected, false, "a shorter horizon does not flag it");
+});
+
+test("a projected broker's line says how fast it fills and when it crosses, and is a finding; a quiet one is unchanged", () => {
+  const fast = { ...rowOf("p", 32.2, "kraft-cluster-stg-kraft-broker-1"), projected: true, forecast: { bytesPerHour: 100.8 * GIB, hoursToMinimum: 1.2 } };
+  assert.equal(diskLine(fast, 20), "Disk kraft-cluster-stg-kraft-broker-1 (data-0) 32.2% free, 257.6 of 800.0 GiB, growing 100.8 GiB/h, projected below the 20% minimum in about 1 hour");
+  const soon = { ...fast, forecast: { bytesPerHour: 100 * GIB, hoursToMinimum: 0.4 } };
+  assert.match(diskLine(soon, 20), /projected below the 20% minimum in less than an hour$/);
+
+  const growing = { ...rowOf("p", 60, "kraft-cluster-stg-kraft-broker-2"), projected: false, forecast: { bytesPerHour: 12.34 * GIB, hoursToMinimum: 200 } };
+  assert.match(diskLine(growing, 20), /60\.0% free, 480\.0 of 800\.0 GiB, growing 12\.3 GiB\/h$/, "visible, but not a finding");
+  const noise = { ...growing, forecast: { bytesPerHour: 0.3 * GIB, hoursToMinimum: 5000 } };
+  assert.equal(diskLine(noise, 20), "Disk kraft-cluster-stg-kraft-broker-2 (data-0) 60.0% free, 480.0 of 800.0 GiB", "under 1 GiB/h is noise, not worth a number");
+  const low = { ...rowOf("p", 10, "b"), low: true, forecast: { bytesPerHour: 5 * GIB, hoursToMinimum: 0 } };
+  assert.match(diskLine(low, 20), /, below the 20% minimum$/, "already low keeps its own wording");
+});
+
+test("proposals for a filling pool say how soon, scale their tone, and say how long a bigger volume lasts", () => {
+  const filling = (frees, hours, rate = 100) => frees.map((f, i) => ({
+    ...rowOf(`data-0-kraft-cluster-stg-kraft-broker-${i}`, f, `kraft-cluster-stg-kraft-broker-${i}`),
+    projected: hours[i] != null, forecast: hours[i] != null ? { bytesPerHour: rate * GIB, hoursToMinimum: hours[i] } : null,
+  }));
+  const urgent = proposeDisk({ rows: filling([27, 31, 100], [0.5, 1.2, null]), minFreePercent: 20, facts: FACTS });
+  assert.match(urgent[0], /^At the rate they are filling, 2 brokers of stg-kraft-broker will fall under the 20% minimum: kraft-cluster-stg-kraft-broker-0 \(data-0\) 27\.0% free, growing 100\.0 GiB\/h, less than an hour; kraft-cluster-stg-kraft-broker-1 .* about 1 hour\. This is urgent: /);
+  assert.equal(/not yet an emergency/.test(urgent[0]), false);
+  assert.match(urgent[1], /^Option 1, rebalance onto the brokers that have room: kraft-cluster-stg-kraft-broker-2 \(100\.0% free\) are mostly empty while .* are filling fast\./);
+  assert.match(urgent.find((l) => /increase the PVC size/.test(l)), /At the current growth that lasts about \d+ days? before it is under the minimum again, so size it for the data, not only for today\./);
+
+  const calm = proposeDisk({ rows: filling([60, 61], [20, 22], 5), minFreePercent: 20, facts: FACTS });
+  assert.match(calm[0], /There is time to plan this, but not much of it\./);
+  const today = proposeDisk({ rows: filling([60, 61], [5, 9], 5), minFreePercent: 20, facts: FACTS });
+  assert.match(today[0], /Plan this today: /);
+
+  // Both kinds in one pool are described together.
+  const both = proposeDisk({ rows: [
+    { ...rowOf("data-0-a", 10, "a"), low: true, forecast: null, projected: false },
+    { ...rowOf("data-0-b", 30, "b"), low: false, projected: true, forecast: { bytesPerHour: 80 * GIB, hoursToMinimum: 2 } },
+  ], minFreePercent: 20, facts: FACTS });
+  assert.match(both[0], /^Free space is under the 20% minimum on 1 broker of stg-kraft-broker: a \(data-0\) 10\.0%\. At the rate they are filling, 1 broker of stg-kraft-broker will fall under the 20% minimum too: b /);
+});
+
+// ---- collectDisk with history ----
+function withHistory({ frees, ratePerHour, brokersN = frees.length, historyFails = false, calls = [] }) {
+  const base = stubs({ frees, brokersN, calls });
+  const cap = 800 * GIB;
+  return {
+    ...base,
+    fetchImpl: async (url) => {
+      const u = new URL(String(url));
+      if (!u.searchParams.has("aggregation.alignmentPeriod")) return base.fetchImpl(url);
+      if (historyFails) return { ok: false, status: 500, json: async () => ({ error: { message: "backend error" } }) };
+      const isAvailable = u.searchParams.get("filter").includes("available");
+      const now = Date.parse(u.searchParams.get("interval.endTime"));
+      return { ok: true, json: async () => ({ timeSeries: frees.map((f, i) => {
+        const usedNow = (1 - f / 100) * cap;
+        const rate = ratePerHour[i] * GIB;
+        const pts = [];
+        for (let m = 0; m <= 360; m += 10) {
+          const t = now - (360 - m) * 60_000;
+          const used = usedNow - rate * ((360 - m) / 60);
+          pts.push({ value: { doubleValue: isAvailable ? cap - used : cap }, interval: { endTime: new Date(t).toISOString() } });
+        }
+        return SERIES(pvcOf(i), pts.map((p) => ({ t: Date.parse(p.interval.endTime), v: p.value.doubleValue })));
+      }) }) };
+    },
+  };
+}
+
+test("collectDisk turns a filling broker into a finding and a proposal before it is low", async () => {
+  const env = { ...ENV, diskForecastHours: 24 };
+  const out = await collectDisk(env, { ...withHistory({ frees: [60, 45, 100], ratePerHour: [0, 60, 0], brokersN: 3 }), now: new Date("2026-11-24T18:05:00Z") });
+  // broker-1: 45% free is 440 GiB used of 800; the limit is 640; 200 to go at 60/h is 3.3 hours.
+  const projected = out.lines.filter((l) => /projected below/.test(l));
+  assert.equal(projected.length, 1);
+  assert.match(projected[0], /^Disk kraft-cluster-stg-kraft-broker-1 \(data-0\) 45\.0% free, .*growing 60\.0 GiB\/h, projected below the 20% minimum in about 3 hours$/);
+  assert.equal(out.rows.filter((r) => r.low).length, 0, "nothing is low yet");
+  assert.ok(out.proposals.length >= 3, "yet there are proposals");
+  assert.match(out.proposals[0], /^At the rate they are filling, 1 broker of stg-kraft-broker will fall under the 20% minimum: /);
+  assert.match(out.proposals.join("\n"), /Storage class standard-rwo allows volume expansion/);
+});
+
+test("collectDisk raises no alarm for volumes that are flat, and names brokers it could not forecast", async () => {
+  const out = await collectDisk({ ...ENV, diskForecastHours: 24 }, { ...withHistory({ frees: [60, 70], ratePerHour: [0.2, 0] }), now: new Date("2026-11-24T18:05:00Z") });
+  assert.equal(out.lines.some((l) => /projected/.test(l)), false);
+  assert.deepEqual(out.proposals, []);
+  assert.deepEqual(out.gaps, []);
+
+  // A broker that has a current reading but no history (added recently).
+  const base = withHistory({ frees: [60, 70], ratePerHour: [0.2, 0] });
+  const short = await collectDisk({ ...ENV, diskForecastHours: 24 }, { ...base, fetchImpl: async (url) => {
+    const u = new URL(String(url));
+    if (!u.searchParams.has("aggregation.alignmentPeriod")) return base.fetchImpl(url);
+    const real = await (await base.fetchImpl(url)).json();
+    real.timeSeries = real.timeSeries.map((t, i) => (i === 1 ? { ...t, points: t.points.slice(0, 2) } : t));
+    return { ok: true, json: async () => real };
+  } });
+  assert.match(short.gaps[0], /^No disk growth forecast for kraft-cluster-stg-kraft-broker-1: a forecast needs about 2 hours of history/);
+  assert.equal(short.lines.length, 2, "its current free space is still reported");
+});
+
+test("a forecast that cannot be made never costs the current reading", async () => {
+  const out = await collectDisk({ ...ENV, diskForecastHours: 24 }, { ...withHistory({ frees: [15, 60], ratePerHour: [1, 1], historyFails: true }) });
+  assert.match(out.gaps.at(-1), /^Disk growth was not forecast: Cloud Monitoring returned HTTP 500: backend error$/);
+  assert.equal(out.rows.filter((r) => r.low).length, 1, "the broker under the minimum is still found");
+  assert.equal(out.lines.length, 2);
+  assert.ok(out.proposals.length >= 3);
+});
+
+test("diskForecastHours: 0 switches the forecast off and makes no history request", async () => {
+  const requests = [];
+  const base = withHistory({ frees: [60, 45], ratePerHour: [0, 60] });
+  await collectDisk({ ...ENV, diskForecastHours: 0 }, { ...base, fetchImpl: async (url) => { requests.push(String(url)); return base.fetchImpl(url); } });
+  assert.equal(requests.some((u) => u.includes("aggregation.alignmentPeriod")), false);
+  assert.equal(requests.length, 2, "only the two readings of now");
+  const on = [];
+  await collectDisk({ ...ENV, diskForecastHours: 24 }, { ...base, fetchImpl: async (url) => { on.push(String(url)); return base.fetchImpl(url); } });
+  assert.equal(on.length, 4, "the two readings of now, and the two histories");
 });

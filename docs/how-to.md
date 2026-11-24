@@ -360,25 +360,41 @@ A loop is due when `every` has elapsed since its last successful run (up to a mi
 
 ### Broker disk space
 
-Every check of a GKE environment also reads the free space on each **broker's data volume** and compares it with a minimum, 20% by default. A broker under it is a finding (kind `Disk`), grouped as one cause, and the report gets a **Proposed actions** section.
+Every check of a GKE environment also reads the free space on each **broker's data volume** and compares it with a minimum, 20% by default. A broker under it is a finding (kind `Disk`), grouped as one cause, and the report gets a **Proposed actions** section. It also looks ahead: a broker that is not low yet but will be within a day is a finding too, so there is time to plan the fix.
 
 - **Where the numbers come from.** Not from `kubectl`: on GKE the kubelet's volume stats (`nodes/proxy`) are refused by GKE's own policy, the brokers' metrics port is not reachable through the API server, and `kubectl exec df` is something this harness never does. They come from Google Managed Prometheus's `kubelet_volume_stats_*` in Cloud Monitoring, which holds the real filesystem figures the kubelet reports.
 - **What that needs.** The `gcloud` login you already use for `kubectl`, with permission to read Cloud Monitoring (`roles/monitoring.viewer`), and Managed Prometheus collecting kubelet metrics in the project. The project and cluster are taken from the kube context (`gke_<project>_<location>_<cluster>`). Which brokers to look at comes from `kubectl` (pods labelled `strimzi.io/broker-role=true`), and the volumes are matched to them by PVC name (`data-<n>-<pod>`).
 - **What it costs in trust.** It is a second data source and uses a credential, so it is kept narrow. The access token comes from `gcloud auth print-access-token`, is held in memory for ten minutes, and is never logged, stored, or written to a report or an error message. It is sent only to `monitoring.googleapis.com`, as a header (never in the URL), with redirects refused. The only request is a read-only `GET` of `timeSeries`, and the project, cluster and namespace that go into its filter are checked to be plain names first.
 - **A broker with no reading is never assumed fine.** It is named under **Not checked** (`No disk reading in the last 10 minutes for …`). If the check cannot run at all (no `gcloud` login, a 403, Managed Prometheus off, a non-GKE context), the report says so under **Not checked**, the dashboard row shows it, and the rest of the health check is unaffected. An unreadable disk is never reported as a problem.
-- **Not covered.** Controllers (their volumes are small and separate), per-topic sizes, and any trend: it compares today's free space with the minimum, and does not predict when a broker will cross it.
+- **Not covered.** Controllers (their volumes are small and separate) and per-topic sizes.
+
+#### The forecast: warning before it is urgent
+
+Free space now is too late to act on: on stg a broker was at 56% free six hours before it became an emergency, filling at about 100 GiB an hour each, and the fix (a bigger volume and more brokers, under pressure) restarted brokers and disrupted the connectors. So each volume's growth is projected forward, and a broker that will fall under the minimum within `diskForecastHours` (24 by default) is a finding now, worded `... growing 100.8 GiB/h, projected below the 20% minimum in about 1 hour`. It is a separate cause from "already below the minimum" (so it can be acknowledged separately), it turns the row orange, and the proposals open by saying how soon and how urgent: *within hours, act now*, *plan this today*, or *there is time, but not much*.
+
+How it works, and where to be careful:
+
+- It fits a straight line through the last 6 hours of **used** bytes (capacity minus available) in 10-minute means. Using used bytes means growing a PVC partway through the window does not look like a change in the trend, and the volume is judged at its size now.
+- It needs about 2 hours of history. A broker added more recently is named under **Not checked** (`No disk growth forecast for …`) and still has its free space checked.
+- The line has to describe the data (R² of at least 0.5). Kafka deletes old segments, so a volume can saw-tooth, and a line through that would be a guess: it is then left without a forecast, silently, since this is usually a flat volume whose tiny drift is noise. **A saw-tooth volume that is genuinely filling can therefore be missed by the forecast; the check on free space now still catches it when it gets low.**
+- Growth under 1 GiB/h is not worth a number and is not shown. Faster growth is shown on the broker's line even when it is not a finding.
+- It is a straight line, not a prediction. Ingest comes in steps (flat, then a jump), so read "about 2 hours" as "soon", not as an appointment.
+- If the history cannot be read, the check on free space now is still reported, with a note under **Not checked**. `diskForecastHours: 0` turns the forecast off (no history is requested at all), and the maximum is 168 (a week).
+
+When a pool needs a bigger volume, the proposal also says how long the new size lasts at the current growth, so it is sized for the data and not only for today.
 
 Set it per environment in `config/clusters.json`:
 
 ```json
-{ "name": "stg", "diskFreeMinPercent": 25 }
+{ "name": "stg", "diskFreeMinPercent": 25, "diskForecastHours": 48 }
+{ "name": "dev", "diskForecastHours": 0 }
 { "name": "kind-lab", "monitoring": false }
 { "name": "odd", "monitoring": { "project": "other-project-123456", "cluster": "other-cluster" } }
 ```
 
-`diskFreeMinPercent` is 1 to 99 (default 20) and is checked when the config is read. `monitoring: false` switches the check off for an environment (and says so under **Not checked**). A `monitoring` object names the project and cluster when they are not the ones in the kube context.
+`diskFreeMinPercent` is 1 to 99 (default 20) and `diskForecastHours` is 0 to 168 (default 24); both are checked when the config is read. `monitoring: false` switches the check off for an environment (and says so under **Not checked**). A `monitoring` object names the project and cluster when they are not the ones in the kube context.
 
-**Proposed actions** are written from what was read, and are only ever suggestions: the harness reads and does not change anything. For a pool with brokers under the minimum they are, in this order, whichever apply:
+**Proposed actions** are written from what was read, and are only ever suggestions: the harness reads and does not change anything. For a pool with brokers under the minimum, or filling toward it, they are, in this order, whichever apply:
 
 1. **Rebalance onto brokers that have room**, when other brokers of the pool are at least 70% free. Brokers that are mostly empty beside ones that are nearly full usually mean partitions were never spread onto them (newly added brokers, typically). It needs no extra capacity.
 2. **Increase the PVC size**: the node pool and volume to edit, its current size, and a new size that would leave about 40% free on the fullest broker at today's usage (rounded up to 50 GiB), plus whether the storage class allows volume expansion (read from the cluster).

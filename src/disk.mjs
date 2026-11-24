@@ -27,6 +27,24 @@ export const TARGET_FREE_PERCENT = 40;
 const WINDOW_MINUTES = 10;
 // A broker with at least this much free is "roomy": there is space to spread data into.
 const ROOMY_FREE_PERCENT = 70;
+
+// The forecast. Free space now is not enough to act on: on stg a broker was at
+// 56% free six hours before it was an emergency, filling at about 100 GiB an hour.
+// So each volume's growth over the last few hours is projected forward, and a
+// broker that will cross the minimum within the horizon is a finding now, while
+// there is still time to plan a resize or a rebalance instead of doing it under
+// pressure. The growth is read from "used" bytes (capacity minus available), not
+// from the free percentage, so growing a PVC mid-window does not hide it.
+export const DEFAULT_FORECAST_HOURS = 24;
+const HISTORY_HOURS = 6;
+// A fit needs enough points over enough time, and has to describe the data:
+// Kafka deletes old segments, so usage can saw-tooth, and a line through that
+// would be a guess. Below this R-squared no forecast is made.
+const MIN_POINTS = 6;
+const MIN_SPAN_HOURS = 2;
+const MIN_R_SQUARED = 0.5;
+// Growth under this is noise, not a trend worth a number on every line.
+const MIN_GROWTH_GIB_PER_HOUR = 1;
 const GIB = 1024 ** 3;
 const MONITORING = "https://monitoring.googleapis.com/v3/projects";
 const PROJECT_ID = /^[a-z][a-z0-9-]{4,28}[a-z0-9]$/;
@@ -133,6 +151,111 @@ export async function fetchLatest({ project, cluster, namespace, metric, token, 
   return latest;
 }
 
+// The last few hours of one kubelet volume metric, per PVC, as 10-minute means:
+// Map(pvcName -> [{ t (ms), v }] oldest first). A pod that moved node has one
+// series per node, so they are merged by timestamp.
+export async function fetchHistory({ project, cluster, namespace, metric, token, fetchImpl = globalThis.fetch, now = new Date(), hours = HISTORY_HOURS }) {
+  const filter = `metric.type="prometheus.googleapis.com/${metric}/gauge" AND resource.labels.cluster="${cluster}" AND resource.labels.namespace="${namespace}"`;
+  const merged = new Map();
+  let pageToken = "";
+  for (let page = 0; page < 5; page += 1) {
+    const params = new URLSearchParams({
+      filter,
+      "interval.startTime": new Date(now.getTime() - hours * 3_600_000).toISOString(),
+      "interval.endTime": now.toISOString(),
+      "aggregation.alignmentPeriod": "600s",
+      "aggregation.perSeriesAligner": "ALIGN_MEAN",
+      pageSize: "500",
+    });
+    if (pageToken) params.set("pageToken", pageToken);
+    let response;
+    try {
+      response = await fetchImpl(`${MONITORING}/${project}/timeSeries?${params}`, {
+        headers: { authorization: `Bearer ${token}` },
+        redirect: "error",
+        signal: AbortSignal.timeout(30_000),
+      });
+    } catch (error) {
+      const timedOut = error?.name === "TimeoutError" || error?.name === "AbortError";
+      throw new Error(timedOut ? "Cloud Monitoring timed out." : "Cloud Monitoring was not reached.");
+    }
+    if (!response.ok) {
+      let detail = "";
+      try { detail = String((await response.json())?.error?.message ?? "").split("\n")[0].slice(0, 160); } catch { /* no body */ }
+      throw new Error(`Cloud Monitoring returned HTTP ${response.status}${detail ? `: ${detail}` : ""}`);
+    }
+    const body = await response.json();
+    for (const series of body?.timeSeries ?? []) {
+      const pvc = series?.metric?.labels?.persistentvolumeclaim;
+      if (!pvc) continue;
+      const byTime = merged.get(pvc) ?? new Map();
+      for (const point of series.points ?? []) {
+        const value = pointValue(point);
+        const t = Date.parse(point?.interval?.endTime);
+        if (Number.isFinite(value) && Number.isFinite(t)) byTime.set(t, value);
+      }
+      merged.set(pvc, byTime);
+    }
+    pageToken = body?.nextPageToken ?? "";
+    if (!pageToken) break;
+  }
+  return new Map([...merged].map(([pvc, byTime]) => [pvc, [...byTime].map(([t, v]) => ({ t, v })).sort((a, b) => a.t - b.t)]));
+}
+
+// How fast one volume's data is growing, and when that reaches the minimum.
+// A least-squares line through "used" bytes (capacity - available) at the
+// timestamps both series share. Returns { ok: false, reason } when there is not
+// enough history or the line does not describe it, so the caller can say so
+// instead of guessing.
+export function fitGrowth(availablePoints, capacityPoints, { minFreePercent }) {
+  const capacityAt = new Map(capacityPoints.map((p) => [p.t, p.v]));
+  const used = [];
+  for (const p of availablePoints) {
+    const cap = capacityAt.get(p.t);
+    if (cap > 0 && p.v >= 0 && p.v <= cap) used.push({ t: p.t, v: cap - p.v, cap });
+  }
+  if (used.length < MIN_POINTS) return { ok: false, reason: "history" };
+  const spanHours = (used.at(-1).t - used[0].t) / 3_600_000;
+  if (spanHours < MIN_SPAN_HOURS) return { ok: false, reason: "history" };
+
+  const xs = used.map((p) => (p.t - used[0].t) / 3_600_000);
+  const ys = used.map((p) => p.v);
+  const n = xs.length;
+  const mx = xs.reduce((a, b) => a + b, 0) / n;
+  const my = ys.reduce((a, b) => a + b, 0) / n;
+  let sxx = 0; let sxy = 0; let syy = 0;
+  for (let i = 0; i < n; i += 1) {
+    sxx += (xs[i] - mx) ** 2;
+    sxy += (xs[i] - mx) * (ys[i] - my);
+    syy += (ys[i] - my) ** 2;
+  }
+  const bytesPerHour = sxx > 0 ? sxy / sxx : 0;
+  const rSquared = sxx > 0 && syy > 0 ? (sxy * sxy) / (sxx * syy) : 0;
+  const last = used.at(-1);
+  // The volume's size now, which may have grown since the window began.
+  const limit = last.cap * (1 - minFreePercent / 100);
+  const remaining = limit - last.v;
+  const hoursToMinimum = remaining <= 0 ? 0 : bytesPerHour > 0 ? remaining / bytesPerHour : Infinity;
+  if (rSquared < MIN_R_SQUARED) return { ok: false, reason: "erratic", bytesPerHour, rSquared, spanHours, points: n };
+  return { ok: true, bytesPerHour, rSquared, spanHours, points: n, hoursToMinimum };
+}
+
+// Put each row's forecast on it. A row is "projected" when it is not low yet but
+// its growth reaches the minimum within the horizon. Brokers with too little
+// history are returned in `short` (a new broker has none); a fit that does not
+// describe the data is silently left without a forecast, since it is usually a
+// flat volume whose tiny drift is noise.
+export function attachForecasts(rows, availableHistory, capacityHistory, { minFreePercent, horizonHours }) {
+  const short = [];
+  for (const row of rows) {
+    const fit = fitGrowth(availableHistory.get(row.pvc) ?? [], capacityHistory.get(row.pvc) ?? [], { minFreePercent });
+    if (!fit.ok && fit.reason === "history") short.push(row.pod);
+    row.forecast = fit.ok ? fit : null;
+    row.projected = Boolean(fit.ok && !row.low && fit.bytesPerHour > 0 && fit.hoursToMinimum <= horizonHours);
+  }
+  return { rows, short: [...new Set(short)] };
+}
+
 // One row per broker data volume with a reading, and the brokers with none.
 // brokers: [{ pod, pool }]. A volume is "data-<n>-<pod>" (<n> is the JBOD id).
 export function evaluateDisk({ brokers, available, capacity, minFreePercent }) {
@@ -165,7 +288,28 @@ const gib = (bytes) => (bytes / GIB).toFixed(1);
 // resource-name reading finds it, and the low form is the one a finding is made of.
 export function diskLine(row, minFreePercent) {
   const base = `Disk ${row.pod} (${row.volume}) ${row.freePercent.toFixed(1)}% free, ${gib(row.availableBytes)} of ${gib(row.capacityBytes)} GiB`;
-  return row.low ? `${base}, below the ${minFreePercent}% minimum` : base;
+  if (row.low) return `${base}, below the ${minFreePercent}% minimum`;
+  const rate = row.forecast && row.forecast.bytesPerHour / GIB >= MIN_GROWTH_GIB_PER_HOUR
+    ? `, growing ${(row.forecast.bytesPerHour / GIB).toFixed(1)} GiB/h`
+    : "";
+  return row.projected
+    ? `${base}${rate}, projected below the ${minFreePercent}% minimum in ${hoursPhrase(row.forecast.hoursToMinimum)}`
+    : `${base}${rate}`;
+}
+
+// How much to say about time. The first broker to cross the minimum sets it.
+export function urgency(hours) {
+  if (hours < 3) return "This is urgent: the first of them crosses the minimum within hours, so act now rather than plan.";
+  if (hours < 12) return "Plan this today: the first of them crosses the minimum within the working day.";
+  return "There is time to plan this, but not much of it.";
+}
+
+// "less than an hour", "about 1 hour", "about 5 hours": coarse, because a
+// straight line through a few hours of data is not worth more precision.
+export function hoursPhrase(hours) {
+  if (hours < 1) return "less than an hour";
+  const rounded = Math.round(hours);
+  return `about ${rounded} hour${rounded === 1 ? "" : "s"}`;
 }
 
 // A Kubernetes quantity such as "800Gi" or "500G", in GiB. Null when it is a
@@ -187,13 +331,18 @@ function roundUpTo(value, step) {
 // storage class, whether that class allows expansion, and the retention the
 // brokers currently default to. Anything not known is left out, not guessed.
 export function proposeDisk({ rows, minFreePercent, facts = {} }) {
-  if (!rows.some((row) => row.low)) return [];
+  const needsAction = (row) => row.low || row.projected;
+  if (!rows.some(needsAction)) return [];
   const out = [];
-  const pools = [...new Set(rows.filter((row) => row.low).map((row) => row.pool || "(unknown pool)"))];
+  const pools = [...new Set(rows.filter(needsAction).map((row) => row.pool || "(unknown pool)"))];
   for (const pool of pools) {
     const poolRows = rows.filter((row) => (row.pool || "(unknown pool)") === pool);
     const poolLow = poolRows.filter((row) => row.low);
-    const worst = [...poolLow].sort((a, b) => a.freePercent - b.freePercent)[0];
+    const poolProjected = poolRows.filter((row) => row.projected);
+    const poolRisky = poolRows.filter(needsAction);
+    // The broker that needs room soonest: a low one by how little it has left,
+    // otherwise the one that will cross the minimum first.
+    const worst = [...poolRisky].sort((a, b) => (b.low - a.low) || (a.low ? a.freePercent - b.freePercent : a.forecast.hoursToMinimum - b.forecast.hoursToMinimum))[0];
     const label = pool === "(unknown pool)" ? "the broker pool" : `KafkaNodePool ${pool}`;
     const info = facts.pools?.[pool] ?? {};
     const count = new Set(poolRows.map((row) => row.pod)).size;
@@ -202,7 +351,16 @@ export function proposeDisk({ rows, minFreePercent, facts = {} }) {
     const poolFree = (100 * (totalCapacity - totalUsed)) / totalCapacity;
     const roomy = poolRows.filter((row) => !row.low && row.freePercent >= ROOMY_FREE_PERCENT);
 
-    out.push(`Free space is under the ${minFreePercent}% minimum on ${poolLow.length} broker${poolLow.length === 1 ? "" : "s"} of ${pool}: ${poolLow.map((row) => `${row.pod} (${row.volume}) ${row.freePercent.toFixed(1)}%`).join(", ")}. The pool as a whole has ${poolFree.toFixed(1)}% free.`);
+    const opening = [];
+    if (poolLow.length) {
+      opening.push(`Free space is under the ${minFreePercent}% minimum on ${poolLow.length} broker${poolLow.length === 1 ? "" : "s"} of ${pool}: ${poolLow.map((row) => `${row.pod} (${row.volume}) ${row.freePercent.toFixed(1)}%`).join(", ")}.`);
+    }
+    if (poolProjected.length) {
+      const soonest = [...poolProjected].sort((a, b) => a.forecast.hoursToMinimum - b.forecast.hoursToMinimum);
+      opening.push(`At the rate they are filling, ${poolProjected.length} broker${poolProjected.length === 1 ? "" : "s"} of ${pool} will fall under the ${minFreePercent}% minimum${poolLow.length ? " too" : ""}: ${soonest.map((row) => `${row.pod} (${row.volume}) ${row.freePercent.toFixed(1)}% free, growing ${(row.forecast.bytesPerHour / GIB).toFixed(1)} GiB/h, ${hoursPhrase(row.forecast.hoursToMinimum)}`).join("; ")}. ${urgency(soonest[0].forecast.hoursToMinimum)}`);
+    }
+    opening.push(`The pool as a whole has ${poolFree.toFixed(1)}% free.`);
+    out.push(opening.join(" "));
 
     const options = [];
 
@@ -210,7 +368,7 @@ export function proposeDisk({ rows, minFreePercent, facts = {} }) {
     // ones that are nearly full usually mean partitions have not been spread
     // onto them (newly added brokers, typically).
     if (roomy.length > 0) {
-      options.push(`rebalance onto the brokers that have room: ${roomy.map((row) => `${row.pod} (${row.freePercent.toFixed(1)}% free)`).join(", ")} are mostly empty while ${poolLow.map((row) => row.pod).join(", ")} are under the minimum. Run a Cruise Control KafkaRebalance (full) to spread partitions across them. That needs no extra capacity.`);
+      options.push(`rebalance onto the brokers that have room: ${roomy.map((row) => `${row.pod} (${row.freePercent.toFixed(1)}% free)`).join(", ")} are mostly empty while ${poolRisky.map((row) => row.pod).join(", ")} ${poolProjected.length ? (poolLow.length ? "are low or filling fast" : "are filling fast") : "are under the minimum"}. Run a Cruise Control KafkaRebalance (full) to spread partitions across them. That needs no extra capacity.`);
     }
 
     // A bigger volume: scale the request by what the worst volume needs to be
@@ -224,7 +382,13 @@ export function proposeDisk({ rows, minFreePercent, facts = {} }) {
       : info.allowVolumeExpansion === false
         ? `Storage class ${info.storageClass} does NOT allow volume expansion, so this means moving to a new pool on a larger volume instead.`
         : "Whether the storage class allows volume expansion could not be read, so check it first.";
-    options.push(`increase the PVC size: in ${label} raise storage volume ${worst.volumeId} ${grown && grown > requestGiB ? `from ${info.request} to about ${grown}Gi, which leaves roughly ${TARGET_FREE_PERCENT}% free on the fullest broker at today's usage` : "to a larger size"}. ${expansion}`);
+    // How long that new size lasts if the volume keeps filling at the rate it is.
+    const rate = worst.forecast?.bytesPerHour ?? 0;
+    const days = grown && grown > requestGiB && rate > 0
+      ? Math.max(1, Math.round((((1 - minFreePercent / 100) * worst.capacityBytes * (grown / requestGiB)) - used) / rate / 24))
+      : 0;
+    const runway = days ? ` At the current growth that lasts about ${days} day${days === 1 ? "" : "s"} before it is under the minimum again, so size it for the data, not only for today.` : "";
+    options.push(`increase the PVC size: in ${label} raise storage volume ${worst.volumeId} ${grown && grown > requestGiB ? `from ${info.request} to about ${grown}Gi, which leaves roughly ${TARGET_FREE_PERCENT}% free on the fullest broker at today's usage` : "to a larger size"}. ${expansion}${runway}`);
 
     // More brokers, but only if the pool's total data would not fit with
     // TARGET_FREE_PERCENT free on the brokers it has.
@@ -279,7 +443,8 @@ async function brokerPods(environment, execImpl) {
 // that fails just leaves that fact out.
 async function proposalFacts(environment, rows, brokers, execImpl) {
   const facts = { pools: {}, retention: {} };
-  const lowPools = [...new Set(rows.filter((row) => row.low).map((row) => row.pool))].filter(Boolean);
+  const needs = (row) => row.low || row.projected;
+  const lowPools = [...new Set(rows.filter(needs).map((row) => row.pool))].filter(Boolean);
   let pvcs = [];
   try {
     const selector = environment.kafka && isK8sName(environment.kafka) ? `strimzi.io/cluster=${environment.kafka}` : "strimzi.io/kind=Kafka";
@@ -287,7 +452,7 @@ async function proposalFacts(environment, rows, brokers, execImpl) {
   } catch { /* the proposal will not name a size */ }
   const classes = new Map();
   for (const pool of lowPools) {
-    const worst = rows.filter((row) => row.low && row.pool === pool).sort((a, b) => a.freePercent - b.freePercent)[0];
+    const worst = rows.filter((row) => needs(row) && row.pool === pool).sort((a, b) => a.freePercent - b.freePercent)[0];
     const pvc = pvcs.find((item) => item.metadata?.name === worst.pvc);
     const storageClass = pvc?.spec?.storageClassName ?? "";
     facts.pools[pool] = {
@@ -348,17 +513,35 @@ export async function collectDisk(environment, options = {}) {
 
   const { rows, unmeasured } = evaluateDisk({ brokers, available, capacity, minFreePercent });
   const gaps = [];
+  const horizonHours = environment.diskForecastHours ?? DEFAULT_FORECAST_HOURS;
   if (rows.length === 0) {
     gaps.push(`Broker disk space was not checked: Cloud Monitoring has no volume readings for ${environment.namespace} in the last ${WINDOW_MINUTES} minutes.`);
   } else if (unmeasured.length) {
     gaps.push(`No disk reading in the last ${WINDOW_MINUTES} minutes for ${unmeasured.join(", ")}, so their free space is unknown.`);
   }
-  const facts = rows.some((row) => row.low) ? await proposalFacts(environment, rows, brokers, execImpl) : {};
+  // The forecast is an addition to the reading above, so when it cannot be made
+  // the current free space is still checked and reported, with a note why.
+  if (horizonHours > 0 && rows.length > 0) {
+    try {
+      const bearer = await token();
+      const history = (metric) => fetchHistory({ ...target, namespace: environment.namespace, metric, token: bearer, fetchImpl, now });
+      const [availableHistory, capacityHistory] = await Promise.all([history("kubelet_volume_stats_available_bytes"), history("kubelet_volume_stats_capacity_bytes")]);
+      const { short } = attachForecasts(rows, availableHistory, capacityHistory, { minFreePercent, horizonHours });
+      if (short.length) {
+        gaps.push(`No disk growth forecast for ${short.join(", ")}: a forecast needs about ${MIN_SPAN_HOURS} hours of history, and a broker added more recently has less.`);
+      }
+    } catch (error) {
+      gaps.push(`Disk growth was not forecast: ${String(error?.message ?? error).split("\n")[0].slice(0, 200)}`);
+    }
+  }
+
+  const facts = rows.some((row) => row.low || row.projected) ? await proposalFacts(environment, rows, brokers, execImpl) : {};
   return {
     lines: rows.map((row) => diskLine(row, minFreePercent)),
     gaps,
     proposals: proposeDisk({ rows, minFreePercent, facts }),
     rows,
     minFreePercent,
+    horizonHours,
   };
 }

@@ -146,3 +146,28 @@ test("a broker's disk finding is a new finding while it is low, and resolved onc
   const better = diffFindings([LOW(1, "13.0")], before);
   assert.deepEqual(better.resolved.map(resourceNameFrom), ["kraft-cluster-stg-kraft-broker-2"]);
 });
+
+const PROJ = (broker, hours, rate = "100.8") => `Disk kraft-cluster-stg-kraft-broker-${broker} (data-0) 32.2% free, 253.5 of 786.4 GiB, growing ${rate} GiB/h, projected below the 20% minimum in ${hours}`;
+
+test("a projected broker is its own cause, the same for every broker and every hour count", () => {
+  assert.equal(resourceNameFrom(PROJ(1, "about 1 hour")), "kraft-cluster-stg-kraft-broker-1");
+  assert.equal(findingCause(PROJ(1, "about 1 hour")), "projected to fall below the 20% minimum");
+  assert.equal(causeKey(PROJ(1, "about 1 hour")), causeKey(PROJ(4, "less than an hour", "108.1")), "the hours and rate are not part of the cause");
+  assert.notEqual(causeKey(PROJ(1, "about 1 hour")), causeKey(LOW(1, "14.2")), "projected and already-low are different problems to acknowledge");
+  const groups = groupFindings([PROJ(0, "less than an hour"), PROJ(1, "about 1 hour"), PROJ(2, "about 2 hours"), LOW(3, "12.0")]);
+  assert.deepEqual(groups.map((g) => [g.kind, g.lines.length, g.label]), [
+    ["Disk", 3, "projected to fall below the 20% minimum"],
+    ["Disk", 1, "free space below the 20% minimum"],
+  ]);
+});
+
+test("a broker's projection counts down without becoming a new finding every check", () => {
+  // The estimate moves from "about 3 hours" to "about 2 hours" to "less than an hour": the same finding.
+  assert.deepEqual(diffFindings([PROJ(1, "about 2 hours", "101.5")], [PROJ(1, "about 3 hours", "99.0")]), { added: [], resolved: [] });
+  // A broker that starts filling is new; one that stops is resolved; one that tips into low is both.
+  const next = diffFindings([PROJ(1, "about 2 hours"), PROJ(2, "about 5 hours")], [PROJ(1, "about 3 hours")]);
+  assert.deepEqual(next.added.map(resourceNameFrom), ["kraft-cluster-stg-kraft-broker-2"]);
+  const tipped = diffFindings([LOW(1, "19.9")], [PROJ(1, "less than an hour")]);
+  assert.deepEqual(tipped.added.map(resourceNameFrom), ["kraft-cluster-stg-kraft-broker-1"]);
+  assert.deepEqual(tipped.resolved.map(resourceNameFrom), ["kraft-cluster-stg-kraft-broker-1"]);
+});

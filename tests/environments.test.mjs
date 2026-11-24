@@ -167,3 +167,15 @@ test("monitoring is null (derive it), false (off), or a project and cluster; any
   assert.deepEqual(load({}), {});
   for (const bad of [true, "yes", 5, ["a"]]) assert.throws(() => load(bad), /Environment x has an invalid monitoring value/, JSON.stringify(bad));
 });
+
+test("diskForecastHours defaults to 24, accepts whole hours from 0 to 168 (0 is off), and rejects anything else", () => {
+  const load = (value) => listEnvironments({ environments: [{ name: "x", kubeContext: "c", ...(value === undefined ? {} : { diskForecastHours: value }) }] })[0].diskForecastHours;
+  assert.equal(load(undefined), 24);
+  assert.equal(load(0), 0);
+  assert.equal(load(48), 48);
+  assert.equal(load("12"), 12);
+  assert.equal(load(168), 168);
+  for (const bad of [-1, 169, 1.5, "soon", NaN, 1e9]) {
+    assert.throws(() => load(bad), /Environment x has an invalid diskForecastHours/, String(bad));
+  }
+});

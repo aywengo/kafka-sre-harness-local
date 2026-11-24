@@ -83,7 +83,12 @@ export function findingCause(line) {
     // The same on every broker under the minimum, whatever its percentage, so
     // they group as one cause and one acknowledgement covers them.
     const minimum = /below the (\d+)% minimum$/.exec(text);
-    return minimum ? `free space below the ${minimum[1]}% minimum` : text.replace(/^Disk\s+\S+\s+/, "");
+    if (minimum) return `free space below the ${minimum[1]}% minimum`;
+    // The hours differ on every check and every broker, so they stay out of the
+    // cause: the same projection is one cause, and one acknowledgement covers it.
+    const projected = /projected below the (\d+)% minimum in /.exec(text);
+    if (projected) return `projected to fall below the ${projected[1]}% minimum`;
+    return text.replace(/^Disk\s+\S+\s+/, "");
   }
 
   if (kind === "Kafka" || kind === "KafkaConnect") {
