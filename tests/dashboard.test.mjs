@@ -11,6 +11,7 @@ import {
   modelState,
   harnessSummary,
   codeFreshness,
+  createBundle,
   readReport,
   fetchOpenJiras,
   findingsCountFrom,
@@ -1251,7 +1252,10 @@ test("only panes the user opens or closes are remembered, and they come back aft
   };
   const { restoreOpen } = new Function("document", "localStorage", `${code}\nreturn { restoreOpen };`)(document, localStorage);
   const makeDetails = (key, open) => ({ open, dataset: {}, parentElement: null, hasAttribute: (a) => a === "data-persist", getAttribute: () => key });
-  const summaryOf = (el) => ({ closest: () => ({ parentElement: el }) });
+  // A click on the summary text: closest("summary") finds it, closest("button") does not.
+  const summaryOf = (el) => ({ closest: (selector) => (selector === "button" ? null : { parentElement: el }) });
+  // A click on a button inside the summary (Copy): closest("button") finds one.
+  const buttonInSummary = (el) => ({ closest: (selector) => (selector === "button" ? {} : { parentElement: el }) });
   const userToggles = (el) => {
     listeners.click({ target: summaryOf(el) });
     el.open = !el.open;
@@ -1281,6 +1285,15 @@ test("only panes the user opens or closes are remembered, and they come back aft
   details.splice(0, details.length, findingsAgain);
   restoreOpen(document);
   assert.equal(findingsAgain.open, true);
+
+  // Clicking Copy (a button inside a summary) does not toggle the pane, so it
+  // must not arm the flag: a later toggle that the page itself causes (a live
+  // update restoring state) would otherwise be saved as the user's choice.
+  const cause = makeDetails("cause:stg:x", false);
+  listeners.click({ target: buttonInSummary(cause) });
+  cause.open = true;
+  listeners.toggle({ target: cause });
+  assert.equal(store.has("kafka-sre-open:cause:stg:x"), false, "a click on Copy is not a choice about the pane");
 
   // A pane nobody touched keeps the server's default.
   const untouched = makeDetails("cause:stg:x", false);
@@ -1506,6 +1519,162 @@ test("acknowledge and lift through the routes, recorded with who and why", async
   } finally {
     await new Promise((resolve) => server.close(resolve));
   }
+});
+
+// ---- Copy: a bundle for another assistant ----
+
+const BQ_TRACE = [
+  "org.apache.kafka.connect.errors.ConnectException: Exiting WorkerSinkTask due to unrecoverable exception.",
+  "\tat org.apache.kafka.connect.runtime.WorkerSinkTask.deliverMessages(WorkerSinkTask.java:658)",
+  "Caused by: java.lang.IllegalStateException: Cannot perform union operation on two fields having different datatypes. Field name is 'lines' and datatypes are 'RECORD' and 'STRING'.",
+].join("\n");
+const inConnect = (name, connect, field = "lines") => `KafkaConnector ${name} (${connect}) Ready condition missing, connector state RUNNING, tasks not ready: task-0, task-1 FAILED: java.lang.IllegalStateException: Cannot perform union operation on two fields having different datatypes. Field name is '${field}' and datatypes are 'RECORD' and 'STRING'.`;
+
+async function bundleFixture() {
+  const paths = await fixture();
+  await writeFile(paths.configPath, JSON.stringify({
+    environments: [{
+      name: "stg", trust: "ask", kubeContext: "stg-ctx", namespace: "strimzi-kafka", kafka: "kraft-cluster",
+      kafkaConnect: [{ name: "bic-connect", namespace: "strimzi-connect-bic" }, { name: "mimir-connect", namespace: "strimzi-connect" }],
+    }],
+  }), "utf8");
+  const found = [inConnect("vt02-a", "bic-connect"), inConnect("vt02-a", "mimir-connect"), inConnect("vt02-b", "bic-connect"), inConnect("vt25-c", "bic-connect", "flags")];
+  const report = path.join(paths.outboxPath, "stg-strimzi-health-1745.md");
+  await writeFile(report, ["## Findings", "", ...found.map((line) => `- ${line}`), "", "## Not checked", ""].join("\n"), "utf8");
+  await writeFile(path.join(paths.memoryPath, "actions", "2026-11", "log.jsonl"), `${JSON.stringify({
+    at: "2026-11-20T17:45:00.000Z", kind: "tick", source: "cli", environment: "stg", ok: true,
+    summary: "strimzi-health live findings 4", ref: report,
+  })}\n`, "utf8");
+  const status = await collectStatus({ ...paths, now: NOW, ...QUIET });
+  const groups = status.loops[0].last.groups;
+  return { paths, groups, lines: groups.find((group) => group.label.includes("'lines'")), flags: groups.find((group) => group.label.includes("'flags'")) };
+}
+
+const traceExec = (calls = []) => async (command, args) => {
+  calls.push([command, ...args]);
+  return { stdout: JSON.stringify([{ id: 0, state: "FAILED", trace: BQ_TRACE }, { id: 1, state: "FAILED", trace: BQ_TRACE }]) };
+};
+
+test("Copy builds a bundle for one cause from the latest check, reading the stack from one connector", async () => {
+  const { paths, lines } = await bundleFixture();
+  const calls = [];
+  const bundle = await createBundle({
+    environment: "stg", key: lines.key, ...paths, now: NOW, execImpl: traceExec(calls),
+  });
+  const md = bundle.markdown;
+  assert.equal(bundle.objects, 3);
+  assert.deepEqual(bundle.stack, { ok: true, reason: "" });
+  assert.match(md, /- Name: stg \(harness trust: ask\)/);
+  assert.match(md, /- Scope: 3 objects fail this way, of 4 findings/);
+  // Namespaces come from the environment's config, and the same name in two Connect clusters is two objects.
+  assert.match(md, /- strimzi-connect-bic\/vt02-a \(bic-connect\): FAILED tasks 0, 1/);
+  assert.match(md, /- strimzi-connect\/vt02-a \(mimir-connect\): FAILED tasks 0, 1/);
+  assert.match(md, /- strimzi-connect-bic\/vt02-b \(bic-connect\)/);
+  assert.equal(md.includes("vt25-c"), false, "an object with a different cause is not in this bundle");
+  assert.ok(md.includes(BQ_TRACE), "the full stack");
+  assert.match(md, /report stg-strimzi-health-1745\.md/);
+  // One read-only get, of one object's task status, in its own namespace. The
+  // representative is the first affected object in sorted order, so the choice is stable.
+  assert.equal(calls.length, 1);
+  assert.deepEqual(calls[0].slice(0, 9), ["kubectl", "--context", "stg-ctx", "--request-timeout=20s", "-n", "strimzi-connect-bic", "get", "kafkaconnector", "vt02-a"]);
+  assert.equal(calls[0].at(-1), "jsonpath={.status.connectorStatus.tasks}");
+  assert.match(md, /Error stack \(representative: strimzi-connect-bic\/vt02-a task 0, FAILED\)/);
+  assert.equal(bundle.bytes, Buffer.byteLength(md));
+});
+
+test("Copy includes an acknowledgement, and still produces a bundle when the stack cannot be read", async () => {
+  const { paths, lines } = await bundleFixture();
+  await appendAck(paths.memoryPath, { environment: "stg", key: lines.key, label: "x", reason: "owned by the producer team", by: "rome" }, NOW);
+  const failing = async () => { const e = new Error("x"); e.stderr = "Unable to connect to the server: timeout\nsecond"; throw e; };
+  const bundle = await createBundle({ environment: "stg", key: lines.key, ...paths, now: NOW, execImpl: failing });
+  assert.equal(bundle.stack.ok, false);
+  assert.match(bundle.stack.reason, /Unable to connect to the server: timeout/);
+  assert.match(bundle.markdown, /Status: acknowledged by rome until 2026-11-27: owned by the producer team/);
+  assert.match(bundle.markdown, /Not available: kubectl could not read it: Unable to connect to the server: timeout/);
+  assert.match(bundle.markdown, /Affected objects \(3\)/, "the rest is intact");
+});
+
+test("Copy refuses what it cannot answer for, with a reason", async () => {
+  const { paths, lines } = await bundleFixture();
+  const run = (extra) => createBundle({ environment: "stg", key: lines.key, ...paths, now: NOW, execImpl: traceExec(), ...extra });
+  await assert.rejects(() => run({ environment: "*" }), (e) => e.status === 400 && /one environment/.test(e.message));
+  await assert.rejects(() => run({ environment: "ghost" }), (e) => e.status === 400 && /Unknown environment "ghost"/.test(e.message));
+  await assert.rejects(() => run({ key: "KafkaConnector|something that is gone" }), (e) => e.status === 404 && /no longer in the latest check/.test(e.message));
+  await assert.rejects(() => run({ memoryPath: "" }), (e) => e.status === 400);
+  const empty = await fixture();
+  await writeFile(empty.configPath, JSON.stringify({ environments: [{ name: "stg", kubeContext: "c", namespace: "n" }] }), "utf8");
+  await assert.rejects(() => createBundle({ environment: "stg", key: "k", ...empty, now: NOW }), (e) => e.status === 404 && /no completed check/.test(e.message));
+});
+
+test("a cause that is not a connector is bundled without trying to read a stack", async () => {
+  const { paths } = await bundleFixture();
+  const pod = "Pod stg-broker-0 phase Running, not ready: kafka CrashLoopBackOff restarts 4";
+  const report = path.join(paths.outboxPath, "stg-pod.md");
+  await writeFile(report, `## Findings\n\n- ${pod}\n\n## Not checked\n`, "utf8");
+  await writeFile(path.join(paths.memoryPath, "actions", "2026-11", "log.jsonl"), `${JSON.stringify({
+    at: "2026-11-20T17:50:00.000Z", kind: "health", source: "cli", environment: "stg", ok: true, summary: "strimzi-health live findings 1", ref: report,
+  })}\n`, "utf8");
+  const status = await collectStatus({ ...paths, now: NOW, ...QUIET });
+  const group = status.loops[0].last.groups[0];
+  let ran = false;
+  const bundle = await createBundle({ environment: "stg", key: group.key, ...paths, now: NOW, execImpl: async () => { ran = true; return { stdout: "[]" }; } });
+  assert.equal(ran, false, "nothing was read from the cluster");
+  assert.equal(bundle.stack, null);
+  assert.match(bundle.markdown, /- strimzi-kafka\/stg-broker-0/);
+  assert.match(bundle.markdown, /Pod findings carry a status message, not a stack trace/);
+});
+
+test("the bundle route returns the text, and refuses a bad request", async () => {
+  const { paths, lines } = await bundleFixture();
+  const server = createDashboardServer({ host: "127.0.0.1", paths, ...QUIET, now: () => NOW, startedAt: null, execImpl: traceExec() });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const { port } = server.address();
+  const post = async (body) => {
+    const response = await fetch(`http://127.0.0.1:${port}/api/bundle`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
+    return { status: response.status, body: await response.json() };
+  };
+  try {
+    const ok = await post({ environment: "stg", key: lines.key });
+    assert.equal(ok.status, 200);
+    assert.equal(ok.body.ok, true);
+    assert.match(ok.body.markdown, /Affected objects \(3\)/);
+    assert.equal(ok.body.objects, 3);
+    assert.equal((await post({ environment: "ghost", key: lines.key })).status, 400);
+    assert.equal((await post({ environment: "stg", key: "gone" })).status, 404);
+    assert.equal((await post({ environment: "*", key: lines.key })).status, 400);
+    const huge = await fetch(`http://127.0.0.1:${port}/api/bundle`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ key: "x".repeat(70 * 1024) }) });
+    assert.equal(huge.status, 413);
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+  }
+});
+
+test("each cause has a Copy button, visible without expanding it, and its handler is wired", async () => {
+  const { paths, lines } = await bundleFixture();
+  const status = await collectStatus({ ...paths, now: NOW, ...QUIET });
+  const html = renderDashboard(status);
+  // Inside the summary, so it shows on the collapsed row.
+  const summary = html.match(/<summary><span class="count">3<\/span>[\s\S]*?<\/summary>/)[0];
+  assert.match(summary, /<button type="button" class="copy-btn" data-environment="stg" data-key="[^"]+"/);
+  assert.match(summary, /Tokens and webhook URLs are removed; read it before you share it/);
+  assert.equal(html.includes(`data-key="${lines.key.replace(/&/g, "&amp;").replace(/"/g, "&quot;")}"`), true);
+  assert.equal((html.match(/class="copy-btn"/g) ?? []).length, status.loops[0].last.groups.length, "one per cause");
+
+  assert.equal(html.includes('[".copy-btn", copyBundle]'), true);
+  const copy = html.slice(html.indexOf("async function copyBundle"), html.indexOf("async function reviewDraft"));
+  assert.match(copy, /postJson\("\/api\/bundle"/);
+  // The clipboard is handed a promise, so the click's permission survives the wait for the cluster read.
+  assert.match(copy, /new ClipboardItem\(\{ "text\/plain": blob \}\)/);
+  assert.match(copy, /navigator\.clipboard\.writeText/, "the fallback for browsers without it");
+  assert.match(copy, /showCopyFallback/, "and the text is shown if the clipboard is refused");
+  assert.match(copy, /beginAction\(\);[\s\S]*endAction\(\)/, "the live update waits for it");
+  // The manual-copy box sits outside every live part, so an update cannot remove it.
+  const box = html.indexOf('id="copy-fallback"');
+  assert.ok(box > 0);
+  const loopsRegion = html.indexOf('<div data-live="loops">');
+  const loopsEnd = html.indexOf("</table>", loopsRegion);
+  assert.ok(box > loopsEnd || box < loopsRegion, "not inside the swapped loops region");
+  [...html.matchAll(/<script>([\s\S]*?)<\/script>/g)].forEach((m) => new Function(m[1]));
 });
 
 test("POST /api/check runs a health check and returns the report", async () => {
