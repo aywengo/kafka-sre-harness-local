@@ -44,6 +44,30 @@ function asKafkaConnectList(value, defaultNamespace) {
   }).filter(Boolean);
 }
 
+// How to (re)establish network access to this environment's cluster before
+// reading it -- a bastion tunnel, an IAP port-forward, a VPN check script,
+// whatever the operator's own infra requires. Optional: an environment with
+// no reachability problem (or no such script) just omits it. command and
+// args are run with execFile, never a shell, so this is never parsed as a
+// shell command line regardless of what the script's own output or argv
+// contain. It is only ever run by an explicit "connect" action (the CLI
+// command or a dashboard button), never from tick or a schedule, since it
+// may need an interactive login the first time.
+function asConnect(value, name) {
+  if (value == null || value === "") return null;
+  if (typeof value !== "object" || Array.isArray(value)) {
+    throw new Error(`Environment ${name} has an invalid connect value. Use { "command": "...", "args": [...] }.`);
+  }
+  const command = String(value.command ?? "").trim();
+  if (!command) throw new Error(`Environment ${name} has a connect block with no command.`);
+  const args = asList(value.args);
+  const timeoutMs = value.timeoutMs != null ? Number(value.timeoutMs) : 120_000;
+  if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) {
+    throw new Error(`Environment ${name} has an invalid connect.timeoutMs.`);
+  }
+  return { command, args, timeoutMs };
+}
+
 export function canonicalTrust(value, name) {
   if (value == null || value === "") return "read-only";
   const key = String(value).trim().toLowerCase().replace(/[\s_]+/g, "-");
@@ -73,6 +97,7 @@ function normalize(entry, seen) {
     namespace,
     kafka: entry.kafka ? String(entry.kafka) : "",
     kafkaConnect: asKafkaConnectList(entry.kafkaConnect, namespace),
+    connect: asConnect(entry.connect, name),
     schemaRegistryUrl: entry.schemaRegistryUrl ? String(entry.schemaRegistryUrl) : "",
     bootstrapServers: asList(entry.bootstrapServers),
     mcp: asList(entry.mcp).map(normalizeServer),

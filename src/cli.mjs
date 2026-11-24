@@ -2,7 +2,8 @@
 import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { deliver } from "./channels.mjs";
-import { loadJson } from "./clusters.mjs";
+import { loadJson, resolveCluster } from "./clusters.mjs";
+import { runConnect } from "./connect.mjs";
 import { listenDashboard } from "./dashboard.mjs";
 import { enforceShell, listEnvironments } from "./environments.mjs";
 import {
@@ -124,6 +125,7 @@ async function main() {
   health --cluster demo [--config config/clusters.json] [--deliver local]
   tick [--schedules config/schedules.json] [--state .state/schedules.json]
   clusters --config config/clusters.example.json
+  connect --cluster demo [--config config/clusters.json]
   slack [--config config/clusters.json] [--state .state/slack.json] [--no-llm] [--watch]
   gate [--config config/clusters.json] -- kubectl get kafka -n kafka
   memory [show|flag|curate|accept|decision|agent] [--memory memory]
@@ -260,6 +262,24 @@ Real routes stay in config/clusters.json and config/schedules.json.
       const kafka = environment.kafka || "-";
       process.stdout.write(`${environment.name}\t${environment.trust}\t${environment.kubeContext}\t${environment.namespace}\t${kafka}\n`);
     }
+    return;
+  }
+
+  if (cmd === "connect") {
+    if (!flags.cluster) throw new Error("connect needs --cluster.");
+    const config = await loadJson(flagPath(flags, "config", "config/clusters.json"));
+    const environment = resolveCluster(config, flags.cluster);
+    const result = await runConnect(environment);
+    process.stdout.write(result.stdout);
+    if (result.stderr) process.stderr.write(result.stderr);
+    await remember(flags, {
+      kind: "connect",
+      environment: environment.name,
+      ok: result.ok,
+      summary: result.ok ? "connect ok" : "connect failed",
+      ref: "",
+    });
+    if (!result.ok) process.exitCode = 1;
     return;
   }
 

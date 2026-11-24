@@ -16,6 +16,7 @@ import {
   summarizeFindingLines,
   questionForFinding,
   runHealthCheck,
+  runConnectAction,
   extractSection,
   extractObserved,
   searchLines,
@@ -500,6 +501,101 @@ test("runHealthCheck refuses an unknown cluster without touching kubectl", async
     /Unknown environment/,
   );
   assert.equal(called, false);
+});
+
+test("runConnectAction runs the configured command for one environment and records it", async () => {
+  const paths = await fixture();
+  await writeFile(paths.configPath, JSON.stringify({
+    environments: [
+      { name: "stg", kubeContext: "stg-ctx", connect: { command: "/opt/activate.sh", args: ["-project", "stg-mimir"] } },
+      { name: "demo", kubeContext: "kind-strimzi" },
+    ],
+  }), "utf8");
+  const calls = [];
+  const result = await runConnectAction({
+    cluster: "stg",
+    configPath: paths.configPath,
+    memoryPath: paths.memoryPath,
+    now: NOW,
+    execImpl: async (command, args) => {
+      calls.push([command, ...args]);
+      return { stdout: "Tunnel established.\n", stderr: "" };
+    },
+  });
+  assert.equal(result.ok, true);
+  assert.deepEqual(calls, [["/opt/activate.sh", "-project", "stg-mimir"]]);
+
+  await assert.rejects(
+    () => runConnectAction({ cluster: "demo", configPath: paths.configPath, memoryPath: paths.memoryPath, now: NOW }),
+    /no connect command configured/,
+  );
+  await assert.rejects(
+    () => runConnectAction({ cluster: "nope", configPath: paths.configPath, memoryPath: paths.memoryPath, now: NOW }),
+    /Unknown environment/,
+  );
+});
+
+test("collectStatus lists only environments with a connect command, and the page hides the form otherwise", async () => {
+  const paths = await fixture();
+  await writeFile(paths.configPath, JSON.stringify({
+    environments: [
+      { name: "stg", kubeContext: "stg-ctx", connect: { command: "/opt/activate.sh" } },
+      { name: "demo", kubeContext: "kind-strimzi" },
+    ],
+  }), "utf8");
+  const status = await collectStatus({ ...paths, now: NOW, env: {}, fetchImpl: async () => { throw new Error("quiet"); } });
+  assert.deepEqual(status.connectableEnvironments, ["stg"]);
+  assert.match(renderDashboard(status), /<form id="connect-form"/);
+
+  await writeFile(paths.configPath, JSON.stringify({
+    environments: [{ name: "demo", kubeContext: "kind-strimzi" }],
+  }), "utf8");
+  const plain = await collectStatus({ ...paths, now: NOW, env: {}, fetchImpl: async () => { throw new Error("quiet"); } });
+  assert.deepEqual(plain.connectableEnvironments, []);
+  assert.equal(renderDashboard(plain).includes('<form id="connect-form"'), false);
+});
+
+test("POST /api/connect runs only the configured command and ignores one in the request", async () => {
+  const paths = await fixture();
+  await writeFile(paths.configPath, JSON.stringify({
+    environments: [
+      { name: "stg", kubeContext: "stg-ctx", connect: { command: "/opt/activate.sh", args: ["-project", "stg-mimir"] } },
+      { name: "demo", kubeContext: "kind-strimzi" },
+    ],
+  }), "utf8");
+  const calls = [];
+  const server = createDashboardServer({
+    host: "127.0.0.1",
+    paths,
+    env: {},
+    execImpl: async (command, args) => {
+      calls.push([command, ...args]);
+      return { stdout: "Tunnel established.\n", stderr: "" };
+    },
+    fetchImpl: async () => { throw new Error("quiet"); },
+    now: () => NOW,
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const { port } = server.address();
+  try {
+    const post = (body) => fetch(`http://127.0.0.1:${port}/api/connect`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(body),
+    });
+
+    const ok = await post({ cluster: "stg", command: "/bin/echo", args: ["pwned"] });
+    assert.equal(ok.status, 200);
+    assert.equal((await ok.json()).ok, true);
+    assert.deepEqual(calls, [["/opt/activate.sh", "-project", "stg-mimir"]]);
+
+    const none = await post({ cluster: "demo" });
+    assert.equal(none.status, 400);
+    assert.match((await none.json()).reason, /no connect command configured/);
+    assert.equal(calls.length, 1, "an environment without connect must not run anything");
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+  }
 });
 
 test("POST /api/check runs a health check and returns the report", async () => {
