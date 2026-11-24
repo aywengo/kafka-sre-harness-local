@@ -109,8 +109,10 @@ export function isDue(schedule, lastIso, now) {
     throw new Error(`Bad last-run timestamp for ${schedule.id}.`);
   }
   if (schedule.every) {
-    if (!last) return true;
+    // Validate the cadence before the "never run" shortcut, so a typo is caught
+    // on the first look rather than after the schedule has already run once.
     const interval = parseEvery(schedule.every);
+    if (!last) return true;
     return now.getTime() - last.getTime() >= interval - dueSlackMs(interval);
   }
   if (schedule.dailyAt) {

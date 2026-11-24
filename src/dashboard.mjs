@@ -8,7 +8,7 @@ import { listEnvironments } from "./environments.mjs";
 import { isLocalModelUrl, summarize } from "./llm.mjs";
 import { LoopBusyError, readLoopLock, withLoopLock } from "./lock.mjs";
 import { appendAction, listOpenFlags, listPendingProposals, readRecentActions } from "./memory.mjs";
-import { dueSchedules, resolveSchedules } from "./schedule.mjs";
+import { evaluateSchedules, resolveSchedules } from "./schedule.mjs";
 import { formatWarsaw } from "./time.mjs";
 import { triage } from "./triage.mjs";
 
@@ -463,7 +463,11 @@ export async function collectStatus(options = {}) {
   }
   const schedules = resolveSchedules(schedulesFile.ok ? (schedulesFile.value.schedules ?? []) : [], environments);
   const state = stateFile.ok ? stateFile.value : {};
-  const dueIds = new Set(dueSchedules(schedules, state, now).map((item) => item.id));
+  // Judged per schedule: one malformed entry shows as an error on its own row
+  // instead of failing the whole page (and the chat popup with it).
+  const evaluated = evaluateSchedules(schedules, state, now);
+  const dueIds = new Set(evaluated.due.map((item) => item.id));
+  const scheduleErrors = new Map(evaluated.errors.map((item) => [item.id, item.error]));
   const actions = memoryPath && await readable(memoryPath)
     ? await readRecentActions(memoryPath, 100)
     : [];
@@ -492,6 +496,7 @@ export async function collectStatus(options = {}) {
         cadence: schedule.every ? `every ${schedule.every}` : `daily ${schedule.dailyAt}`,
         lastSuccess: state[schedule.id] || "",
         due: dueIds.has(schedule.id),
+        scheduleError: scheduleErrors.get(schedule.id) || "",
         last: last ? { at: last.at, summary: last.summary, ok: last.ok !== false, ref: last.ref || "" } : null,
       });
     }
@@ -1066,7 +1071,9 @@ export function renderDashboard(status) {
           : "";
       const last = `${lastLine}${findingsBlock}`;
       const trustBadge = `<span class="badge ${trustClass[row.trust] || "badge-warn"}">${escapeHtml(row.trust)}</span>`;
-      const dueBadge = row.due ? '<span class="badge badge-warn">due</span>' : '<span class="badge badge-ok">waiting</span>';
+      const dueBadge = row.scheduleError
+        ? `<span class="badge badge-bad">schedule error</span><div class="dim">${escapeHtml(row.scheduleError)}</div>`
+        : row.due ? '<span class="badge badge-warn">due</span>' : '<span class="badge badge-ok">waiting</span>';
       return `<tr><td>${statusCell}</td><td>${escapeHtml(row.environment)}</td><td>${trustBadge}</td><td>${escapeHtml(row.scheduleId || "-")}${row.cadence ? ` <span class="dim">· ${escapeHtml(row.cadence)}</span>` : ""}</td><td>${escapeHtml(row.lastSuccess || "-")}</td><td>${dueBadge}</td><td>${last}</td></tr>`;
     }).join("")
     : `<tr><td colspan="7">No environments loaded.</td></tr>`;

@@ -708,6 +708,50 @@ test("the dashboard uses each environment's cadence for the due badge and shows 
   assert.match(html, /prod-health <span class="dim">· every 1h<\/span>/);
 });
 
+test("one malformed schedule shows an error on its row instead of taking the dashboard down", async () => {
+  const paths = await fixture();
+  await writeFile(paths.configPath, JSON.stringify({
+    environments: [
+      { name: "demo", kubeContext: "kind-strimzi" },
+      { name: "prod", kubeContext: "prod-ctx" },
+    ],
+  }), "utf8");
+  await writeFile(paths.schedulesPath, JSON.stringify({
+    schedules: [
+      { id: "demo-health", cluster: "demo", every: "banana" },
+      { id: "prod-health", cluster: "prod" },
+    ],
+  }), "utf8");
+  await writeFile(paths.statePath, JSON.stringify({}), "utf8");
+
+  // Used to throw "Schedule ... needs every or dailyAt" and fail the whole page.
+  const status = await collectStatus({ ...paths, now: NOW, env: {}, fetchImpl: async () => { throw new Error("quiet"); } });
+  const demo = status.loops.find((row) => row.scheduleId === "demo-health");
+  const prod = status.loops.find((row) => row.scheduleId === "prod-health");
+  assert.match(demo.scheduleError, /Unsupported interval "banana"/);
+  assert.equal(demo.due, false);
+  assert.equal(prod.scheduleError, "", "the healthy schedule is unaffected");
+  assert.equal(prod.due, true);
+
+  const html = renderDashboard(status);
+  assert.match(html, /schedule error/);
+  assert.match(html, /Unsupported interval/);
+  assert.match(html, /prod-health/);
+
+  // And through the real server: a 200 page, not a 500.
+  const server = createDashboardServer({ host: "127.0.0.1", paths, env: {}, fetchImpl: async () => { throw new Error("quiet"); }, now: () => NOW });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const { port } = server.address();
+  try {
+    for (const route of ["/", "/chat", "/api/status"]) {
+      const response = await fetch(`http://127.0.0.1:${port}${route}`);
+      assert.equal(response.status, 200, route);
+    }
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+  }
+});
+
 test("POST /api/check runs a health check and returns the report", async () => {
   const paths = await fixture();
   const server = createDashboardServer({
