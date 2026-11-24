@@ -10,9 +10,24 @@ export async function deliver(report, options) {
   const targets = options.targets?.length ? options.targets : ["local"];
   const dir = options.outbox;
   await mkdir(dir, { recursive: true });
-  const id = slug(report);
-  const file = path.join(dir, `${id}.md`);
-  await writeFile(file, report.markdown, "utf8");
+  // A report is named after its cluster, playbook and time. Two schedules for
+  // one environment that fall due in the same tick share all three, and the
+  // second used to overwrite the first, losing a report the action log still
+  // pointed at. Create the file exclusively and take -2, -3, ... when the name
+  // is taken, so the usual name is unchanged and nothing is overwritten.
+  const base = slug(report);
+  let id = base;
+  let file = path.join(dir, `${id}.md`);
+  for (let n = 2; ; n += 1) {
+    try {
+      await writeFile(file, report.markdown, { encoding: "utf8", flag: "wx" });
+      break;
+    } catch (error) {
+      if (error?.code !== "EEXIST") throw error;
+      id = `${base}-${n}`;
+      file = path.join(dir, `${id}.md`);
+    }
+  }
 
   const results = [{ target: "local", status: "written", file }];
   const fetchImpl = options.fetchImpl ?? globalThis.fetch;
