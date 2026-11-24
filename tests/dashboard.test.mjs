@@ -265,6 +265,28 @@ test("renderDashboard shows a status dot and label per environment", () => {
   assert.match(html, /Warnings/);
   assert.match(html, /No check yet/);
   assert.match(html, /2 findings/);
+  // Jira is unconfigured in this snapshot; the whole pane should be hidden,
+  // not shown empty with an "unset" reason row.
+  assert.equal(html.includes("Open Jiras"), false);
+});
+
+test("renderDashboard shows the Open Jiras pane once Jira is configured", () => {
+  const base = {
+    at: NOW.toISOString(),
+    when: "2026-11-20T18:00:00+00:00",
+    harness: { node: "v20", clusters: "ok", schedules: "ok", state: "ok", memory: "ok", outbox: "ok", slackToken: false, kubectl: true },
+    models: { configured: false, reason: "LOCAL_LLM_BASE_URL is unset.", model: "local", models: [], load: [] },
+    loops: [],
+    drafts: [],
+    flags: [],
+    proposals: [],
+  };
+  const configured = renderDashboard({ ...base, jira: { configured: true, reason: "", issues: [] } });
+  assert.match(configured, /Open Jiras/);
+
+  const erroring = renderDashboard({ ...base, jira: { configured: true, reason: "Jira returned HTTP 401.", issues: [] } });
+  assert.match(erroring, /Open Jiras/);
+  assert.match(erroring, /Jira returned HTTP 401\./);
 });
 
 test("extractFindings reads the Findings section and drops the no-findings placeholder", () => {
