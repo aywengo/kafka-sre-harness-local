@@ -284,11 +284,22 @@ A schedule has an `id`, a `cluster` name from `config/clusters.json`, and either
 }
 ```
 
-`every` is a number plus `m`, `h`, or `d`, such as `15m`, `1h`, or `1d`. The first run is due immediately. Later runs are due after that interval from the last success. `dailyAt` is `HH:MM` on the clock of `timezone` (default `Europe/Warsaw`). It is due once `tick` runs at or after that slot, and the last success is before the slot. Cron has to fire often enough to hit the shortest interval and to pass the morning slot. Every 15 minutes covers the example file.
+`every` is a number plus `m`, `h`, or `d`, such as `15m`, `1h`, or `1d`. The first run is due immediately. Later runs are due after that interval from the last success. `dailyAt` is `HH:MM` on the clock of `timezone` (default `Europe/Warsaw`). It is due once `tick` runs at or after that slot, and the last success is before the slot. Cron has to fire more often than the shortest `every`, not at the same rate. The last run is stamped with the previous tick's start time, so a 15-minute cron lands a few milliseconds before the 15-minute mark, finds nothing due, and the schedule quietly runs every 30. Fire cron every 5 minutes. `tick` only runs what is due, so firing more often costs nothing.
+
+Use `scripts/cron-tick.sh` rather than calling `tick` directly:
 
 ```cron
-*/15 * * * * cd /path/to/kafka-sre-harness-local && /usr/bin/node src/cli.mjs tick
+*/5 * * * * PATH=/path/to/node/bin:/path/to/kubectl/bin:/path/to/google-cloud-sdk/bin:/usr/bin:/bin /path/to/kafka-sre-harness-local/scripts/cron-tick.sh
 ```
+
+Cron has a bare `PATH`, so list the directories holding `node`, `kubectl`, and (for GKE) `gke-gcloud-auth-plugin`. What the script does:
+
+- It runs `tick --no-llm`, so a slow local model cannot stack up runs. Reports still go to `outbox/`.
+- It keeps only `tick`'s own messages in `.state/tick.log`, and writes nothing at all when nothing was due. The log rotates once at 1 MB. Check it when a schedule looks stuck.
+- It does **not** read `.env`. A cron job has no secrets in its environment, so it cannot post to Slack, Teams, or anywhere else that needs a URL or token, whatever a schedule's `deliver` says. Keep `deliver` to `["local"]` for a schedule that must never post. To post from cron on purpose you need both: `"slack"` in that schedule's `deliver`, and `SLACK_WEBHOOK_URL` exported in the script. Either alone posts nothing.
+- It exits with `tick`'s exit code, 0 when a tick is skipped because another loop holds the lock.
+
+An environment with a `connect` command can be reconnected by an unattended tick. That script's stdin is closed, so if your gcloud login has expired it fails fast instead of asking. The schedule stays unstamped and the reason lands in `.state/tick.log` until you log in again.
 
 Use the absolute path and the Node binary you mean. `tick` reads `config/schedules.json` and `config/clusters.json`, and writes `.state/schedules.json` after the due set finishes. The state value is the UTC timestamp of a successful run. A run that throws, or whose cluster read is `unread`, leaves that id unstamped so the next tick tries again. Other due schedules still run and can be stamped. If any due schedule fails, `tick` exits 1.
 
