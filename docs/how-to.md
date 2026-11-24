@@ -424,6 +424,38 @@ Skills, loaded when the question matches:
 
 `.pi/APPEND_SYSTEM.md` is appended to Pi's prompt: quote flags a tool returned, keep Secrets out of channel replies, and treat a replication throttle of 0 as the tightest throttle. Clearing a throttle is a separate action. Setting the rate to 0 does not clear it. Kafka datetimes you pass to a tool need an offset, for example `2026-11-20T09:00:00.000+01:00`.
 
+## Configure models and providers in Pi
+
+Pi reads providers from `~/.pi/agent/models.json`. One file can hold several providers. `/model` lists every model from every provider, and selects one.
+
+```json
+{
+  "providers": {
+    "omlx": {
+      "baseUrl": "http://127.0.0.1:8000/v1",
+      "api": "openai-completions",
+      "apiKey": "<key, or a dummy when the server has none>",
+      "models": [{ "id": "<id from GET /v1/models>", "contextWindow": 16384, "reasoning": false }]
+    }
+  }
+}
+```
+
+- `api` is `openai-completions` for Ollama, oMLX, and llama.cpp. It is `anthropic-messages` for an Anthropic-style gateway.
+- `apiKey` is sent as the bearer key. A local server with no key accepts a dummy. If the server has a key, use the real one. Keep the file mode at 600 and never commit it.
+- `id` must match what the server lists. [Ollama](#start-pi-on-ollama) and [oMLX](omlx.md) have ready snippets.
+- A hosted provider, such as a company LLM gateway, can sit in the same file. Pi sends everything in the session to it, including kubectl output. The CLI summarizer is separate and stays on loopback. Use a local model for live cluster work if cluster facts must stay on the machine.
+
+Pi's system prompt comes from files:
+
+| File | Effect |
+| --- | --- |
+| `.pi/APPEND_SYSTEM.md` | Appended to Pi's prompt for this repo. Committed. |
+| `~/.pi/agent/APPEND_SYSTEM.md` | Appended for every project. Use it for a personal persona. |
+| `.pi/SYSTEM.md` or `~/.pi/agent/SYSTEM.md` | Replaces Pi's default prompt, including its tool instructions. |
+
+Restart `pi` after a change. `LOCAL_LLM_SYSTEM_PROMPT` applies only to the CLI summarizer, not to Pi.
+
 ## Enable the Schema Registry MCP
 
 Both servers in `.pi/mcp.json` start with `"enabled": false`.
