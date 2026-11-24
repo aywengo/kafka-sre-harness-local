@@ -77,7 +77,15 @@ export async function ensureReachable(environment, options = {}) {
     const ran = await runConnect(environment, connectExecImpl);
     if (!ran.ok) {
       const why = (ran.stderr || ran.stdout || "no output").trim().split("\n").pop().slice(0, 200);
-      return { checked: true, reachable: false, connected: false, reason: `connect command failed: ${why}` };
+      // Keep why the probe failed too. Without it a log line says only that the
+      // connect command broke, and the original reason the cluster stopped
+      // answering is gone.
+      return {
+        checked: true,
+        reachable: false,
+        connected: false,
+        reason: `${first.reason || "no answer"}; the connect command then failed: ${why}`,
+      };
     }
     const second = await probeReachable(environment, execImpl);
     return second.ok
