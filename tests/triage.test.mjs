@@ -123,3 +123,83 @@ test("triage does not read a cluster that is still unreachable after connect", a
   assert.equal(calls.includes("read"), false, "no resource read is attempted against an unreachable cluster");
   assert.match(report.gaps[0], /stg is unreachable: still unreachable after connect/);
 });
+
+// ---- the disk check inside a health check ----
+const GIB = 1024 ** 3;
+const GKE = { environments: [{ name: "stg", kubeContext: "gke_stg-mimir-269610_europe-north1_stg-mimir-cluster-gke", namespace: "strimzi-kafka", kafka: "kraft-cluster", diskFreeMinPercent: 20 }] };
+
+function clusterAndDisk({ frees, calls = [], monitoringStatus = 200 }) {
+  const brokerPods = { items: frees.map((_, i) => ({ metadata: { name: `kraft-cluster-stg-kraft-broker-${i}`, labels: { "strimzi.io/pool-name": "stg-kraft-broker" } } })) };
+  const series = (kind) => ({ timeSeries: frees.map((f, i) => ({
+    metric: { labels: { persistentvolumeclaim: `data-0-kraft-cluster-stg-kraft-broker-${i}` } },
+    points: [{ value: { doubleValue: kind === "available" ? (f / 100) * 800 * GIB : 800 * GIB }, interval: { endTime: "2026-11-24T18:00:00Z" } }],
+  })) });
+  return {
+    execImpl: async (command, args) => {
+      calls.push(args);
+      if (args.includes("/version")) return { stdout: "{}" };
+      if (args.includes("-l") && args.some((a) => /broker-role/.test(a))) return { stdout: JSON.stringify(brokerPods) };
+      if (args.includes("pvc")) return { stdout: JSON.stringify({ items: frees.map((_, i) => ({ metadata: { name: `data-0-kraft-cluster-stg-kraft-broker-${i}` }, spec: { storageClassName: "standard-rwo", resources: { requests: { storage: "800Gi" } } } })) }) };
+      if (args.includes("storageclass")) return { stdout: "true" };
+      if (args.includes("kafka") && args.includes("kraft-cluster")) return { stdout: JSON.stringify({ spec: { kafka: { config: { "log.retention.hours": 168 } } } }) };
+      return { stdout: JSON.stringify({ items: [] }) };
+    },
+    diskFetchImpl: async (url) => monitoringStatus === 200
+      ? { ok: true, json: async () => series(String(url).includes("available") ? "available" : "capacity") }
+      : { ok: false, status: monitoringStatus, json: async () => ({ error: { message: "denied" } }) },
+    diskToken: async () => "ya29.fake-token-value-1234567890abcdef",
+  };
+}
+
+const HEALTH = { source: "schedule", cluster: "stg", text: "check", playbook: "strimzi-health" };
+
+test("a health check reports every broker's free space, and a healthy disk is not a finding", async () => {
+  const report = await triage(HEALTH, { config: GKE, noLlm: true, ...clusterAndDisk({ frees: [35, 40, 60] }) });
+  assert.equal(report.observed.filter((l) => /^Disk /.test(l)).length, 3);
+  assert.deepEqual(report.findings.filter((l) => /^Disk /.test(l)), []);
+  assert.deepEqual(report.proposals, []);
+  assert.equal(report.markdown.includes("## Proposed actions"), false, "no section when there is nothing to propose");
+  assert.equal(report.gaps.some((g) => /isk/.test(g)), false);
+});
+
+test("a broker under the minimum is a finding, with proposed actions in the report", async () => {
+  const report = await triage(HEALTH, { config: GKE, noLlm: true, ...clusterAndDisk({ frees: [12, 14, 100] }) });
+  const found = report.findings.filter((l) => /^Disk /.test(l));
+  assert.equal(found.length, 2);
+  assert.match(found[0], /^Disk kraft-cluster-stg-kraft-broker-0 \(data-0\) 12\.0% free, .*, below the 20% minimum$/);
+  assert.ok(report.proposals.length >= 3);
+  // The section sits between Findings and Not checked, as bullets.
+  const md = report.markdown;
+  assert.ok(md.indexOf("## Findings") < md.indexOf("## Proposed actions") && md.indexOf("## Proposed actions") < md.indexOf("## Not checked"));
+  assert.match(md, /- Option \d, increase the PVC size: in KafkaNodePool stg-kraft-broker raise storage volume 0 from 800Gi/);
+});
+
+test("when disk space cannot be read the health check still runs, and says so under Not checked", async () => {
+  const report = await triage(HEALTH, { config: GKE, noLlm: true, ...clusterAndDisk({ frees: [12], monitoringStatus: 403 }) });
+  assert.equal(report.clusterRead, "live");
+  assert.equal(report.findings.filter((l) => /^Disk /.test(l)).length, 0, "an unreadable disk is not reported as a problem");
+  assert.match(report.gaps.at(-1), /^Broker disk space was not checked: Cloud Monitoring returned HTTP 403: denied$/);
+  assert.match(report.markdown, /## Not checked[\s\S]*Broker disk space was not checked/);
+});
+
+test("a fixture and an unreachable cluster are never asked about disk space", async () => {
+  const [config, incident] = await Promise.all([
+    loadJson(new URL("../config/clusters.example.json", import.meta.url)),
+    loadJson(new URL("../incidents/example-lag.json", import.meta.url)),
+  ]);
+  const fixture = await triage(incident, { config, noLlm: true });
+  assert.equal(fixture.proposals.length, 0);
+  assert.equal(fixture.gaps.some((g) => /isk/.test(g)), false);
+
+  let touched = false;
+  const connectConfig = { environments: [{ ...GKE.environments[0], connect: { command: "/opt/connect.sh", args: [] } }] };
+  const unreachable = await triage(HEALTH, {
+    config: connectConfig, noLlm: true,
+    execImpl: async (_c, args) => { if (args.includes("/version")) throw new Error("refused"); touched = true; return { stdout: "{}" }; },
+    connectExecImpl: async () => ({ stdout: "", stderr: "" }),
+    diskFetchImpl: async () => { touched = true; throw new Error("must not be called"); },
+    diskToken: async () => { touched = true; throw new Error("must not be called"); },
+  });
+  assert.equal(unreachable.clusterRead, "unread");
+  assert.equal(touched, false);
+});

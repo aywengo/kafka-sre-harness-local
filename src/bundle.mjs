@@ -104,6 +104,8 @@ function objectLine(environment, line) {
   if (kind === "KafkaConnect") namespace = namespaceFor(environment, name) || environment.namespace;
   const where = namespace ? `${namespace}/${name}` : `${name} (namespace unknown: the report predates connectors naming their Connect cluster)`;
   const via = connect ? ` (${connect})` : "";
+  const disk = /^Disk \S+ \((\S+)\) ([\d.]+)% free, ([\d.]+ of [\d.]+ GiB)/.exec(String(line));
+  if (disk) return `- ${where}: volume ${disk[1]}, ${disk[2]}% free (${disk[3]})`;
   const tasks = failedTasksOf(line);
   const detail = tasks.length ? `: ${[...new Set(tasks.map((task) => task.state))].join("/")} task${tasks.length === 1 ? "" : "s"} ${tasks.map((task) => task.id).join(", ")}` : "";
   return `- ${where}${via}${detail}`;
@@ -112,7 +114,7 @@ function objectLine(environment, line) {
 // The markdown handed to the other assistant. `stack` is fetchTrace's result,
 // with `source` saying which object it came from, or null for a kind that has no
 // stack to fetch.
-export function buildBundle({ environment, group, totalFindings, check, stack, now = new Date() }) {
+export function buildBundle({ environment, group, totalFindings, check, stack, proposals = [], now = new Date() }) {
   const lines = [...group.lines].sort();
   const shown = lines.slice(0, MAX_OBJECTS);
   const out = [];
@@ -141,6 +143,11 @@ export function buildBundle({ environment, group, totalFindings, check, stack, n
   for (const line of shown) out.push(objectLine(environment, line));
   if (lines.length > shown.length) out.push(`- … and ${lines.length - shown.length} more of the same cause, not listed`);
   out.push("");
+
+  if (proposals.length) {
+    out.push("## Proposed actions", "", ...proposals.map((line) => `- ${line}`), "");
+    out.push("These come from the harness, which only reads; none of them has been carried out.", "");
+  }
 
   if (stack?.ok) {
     const { text, cut } = capStack(stack.trace);

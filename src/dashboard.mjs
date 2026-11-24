@@ -320,6 +320,7 @@ const FINDING_CATEGORIES = [
   [/^KafkaConnect /, "KafkaConnect cluster(s) not ready"],
   [/^Kafka /, "Kafka cluster(s) not ready"],
   [/^Pod /, "pod(s) not ready"],
+  [/^Disk /, "broker disk(s) low on space"],
   [/^Warning /, "Warning event(s)"],
 ];
 
@@ -563,14 +564,25 @@ export async function collectStatus(options = {}) {
   // previous check. Best-effort: a missing or unreadable report just means no
   // list, and the row falls back to the count in the action summary.
   const reports = new Map();
-  const findingsIn = (ref) => {
-    if (!reports.has(ref)) reports.set(ref, readFindingsFromReport(ref));
+  const partsOf = (ref) => {
+    if (!reports.has(ref)) {
+      reports.set(ref, readReportText(ref).then((text) => ({
+        findings: extractFindings(text),
+        proposals: extractSection(text, "## Proposed actions"),
+        // What the check could not look at; only the disk notes are surfaced on the row.
+        diskNotes: extractSection(text, "## Not checked").filter((line) => /disk/i.test(line)),
+      })));
+    }
     return reports.get(ref);
   };
+  const findingsIn = async (ref) => (await partsOf(ref)).findings;
   await Promise.all(loops.map(async (loop) => {
     if (!loop.last?.ref) return;
-    const findings = await findingsIn(loop.last.ref);
+    const parts = await partsOf(loop.last.ref);
+    const findings = parts.findings;
     loop.last.findings = findings;
+    loop.last.proposals = parts.proposals;
+    loop.last.diskNotes = parts.diskNotes;
     loop.last.report = reportName(loop.last.ref, outboxPath);
     loop.last.groups = groupFindings(findings).map((group) => {
       const ack = ackFor.get(`${loop.environment}\u0000${group.key}`) ?? null;
@@ -978,7 +990,8 @@ export async function createBundle(options) {
       if (stack.ok) stack.source = source;
     }
   }
-  const markdown = buildBundle({ environment, group, totalFindings: findings.length, check: { at: latest.at, report: reportName(latest.ref, options.outboxPath) }, stack, now: when });
+  const proposals = group.kind === "Disk" ? extractSection(await readReportText(latest.ref), "## Proposed actions") : [];
+  const markdown = buildBundle({ environment, group, totalFindings: findings.length, check: { at: latest.at, report: reportName(latest.ref, options.outboxPath) }, stack, proposals, now: when });
   return { markdown, bytes: Buffer.byteLength(markdown), objects: group.lines.length, stack: stack ? { ok: stack.ok, reason: stack.reason ?? "" } : null };
 }
 
@@ -1240,6 +1253,11 @@ const DASHBOARD_STYLE = `
     .cause ul { margin: .3rem 0 .2rem 1rem; padding-left: 1rem; list-style: disc; }
     .cause li { font-size: .82rem; padding: .05rem 0; }
     .ack-line { margin: .3rem 0 0 1rem; font-size: .78rem; }
+    .proposals { margin: .35rem 0 .35rem 1rem; padding: .5rem .7rem; border-left: 3px solid var(--warn); background: var(--warn-bg); border-radius: 0 6px 6px 0; }
+    .proposals h4 { margin: 0 0 .3rem; font-size: .78rem; text-transform: uppercase; letter-spacing: .04em; }
+    .proposals ul { margin: 0; padding-left: 1.1rem; list-style: disc; }
+    .proposals li { font-size: .82rem; padding: .15rem 0; }
+    .disk-note { font-size: .78rem; margin-top: .2rem; }
     .copy-btn { font-size: .72rem; padding: .1rem .45rem; font-weight: 500; margin-left: .4rem; }
     .copy-fallback textarea { width: 100%; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: .78rem; }
     .ack-btn, .unack-btn { font-size: .72rem; padding: .1rem .45rem; font-weight: 500; }
@@ -1647,15 +1665,21 @@ export function renderDashboard(status) {
       ? `<p class="ack-line"><span class="badge badge-unknown">acknowledged</span> ${ack.by ? `by ${escapeHtml(ack.by)} ` : ""}until ${escapeHtml(String(ack.until).slice(0, 10))}: ${escapeHtml(ack.reason)} <button type="button" class="unack-btn" data-environment="${escapeHtml(row.environment)}" data-key="${escapeHtml(group.key)}">Lift</button></p>`
       : `<p class="ack-line"><button type="button" class="ack-btn" data-environment="${escapeHtml(row.environment)}" data-key="${escapeHtml(group.key)}" data-label="${escapeHtml(group.label)}" title="Mark this cause as known, so it stops counting toward ${escapeHtml(row.environment)}'s warning colour for 7 days">Acknowledge</button></p>`;
     const shown = group.lines.slice(0, FINDINGS_SHOWN);
+    const proposals = group.kind === "Disk" && row.last?.proposals?.length
+      ? `<div class="proposals"><h4>Proposed actions</h4><ul>${row.last.proposals.map((line) => `<li>${escapeHtml(line)}</li>`).join("")}</ul><p class="dim">The harness only reads. These are suggestions for you to carry out.</p></div>`
+      : "";
     return `<details class="cause${ack ? " acked" : ""}" data-persist="${escapeHtml(`cause:${row.environment}:${group.key}`)}">
               <summary><span class="count">${group.lines.length}</span> <span class="kind">${escapeHtml(group.kind)}</span> ${escapeHtml(group.label)}${ack ? ' <span class="dim">· acknowledged</span>' : ""} <button type="button" class="copy-btn" data-environment="${escapeHtml(row.environment)}" data-key="${escapeHtml(group.key)}" title="Copy this cause for another assistant: the environment, the affected objects with namespaces, and the error stack. Tokens and webhook URLs are removed; read it before you share it.">Copy</button></summary>
               ${ackLine}
+              ${proposals}
               <ul>${shown.map((line) => findingItem(row, line, added.has(line))).join("")}</ul>
               ${group.lines.length > FINDINGS_SHOWN ? `<p class="dim">+${group.lines.length - FINDINGS_SHOWN} more in the full report.</p>` : ""}
             </details>`;
   };
 
-  const findingsCell = (row) => {
+  const diskNote = (row) => (row.last?.diskNotes ?? []).map((line) => `<div class="dim disk-note">${escapeHtml(line)}</div>`).join("");
+  const findingsCell = (row) => `${findingsCellBody(row)}${diskNote(row)}`;
+  const findingsCellBody = (row) => {
     if (!row.last) return '<span class="dim">no check yet</span>';
     if (row.last.ok === false) return '<span class="badge badge-bad">cluster not read</span>';
     const lines = row.last.findings;

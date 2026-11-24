@@ -37,6 +37,9 @@ export function renderReport(report) {
     "",
     ...(report.findings.length ? report.findings.map((line) => `- ${line}`) : ["- No failing condition was present in the collected facts."]),
     "",
+    ...(report.proposals?.length
+      ? ["## Proposed actions", "", ...report.proposals.map((line) => `- ${line}`), ""]
+      : []),
     "## Not checked",
     "",
     `- ${UNCHECKED[report.playbook] ?? UNCHECKED["strimzi-health"]}`,
@@ -57,6 +60,7 @@ export function findingsFrom(lines) {
   for (const line of lines) {
     if (/Ready=False/.test(line) || /not ready/i.test(line)) findings.push(line);
     else if (/^Warning /.test(line)) findings.push(line);
+    else if (/^Disk .*, below the \d+% minimum$/.test(line)) findings.push(line);
   }
   return findings;
 }

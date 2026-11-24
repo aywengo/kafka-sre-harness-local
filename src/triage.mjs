@@ -1,4 +1,5 @@
 import { ensureReachable } from "./connect.mjs";
+import { collectDisk } from "./disk.mjs";
 import { collectCluster, collectObserved } from "./k8s.mjs";
 import { probeRegistry } from "./registry.mjs";
 import { summarize } from "./llm.mjs";
@@ -41,8 +42,16 @@ export async function triage(incident, options) {
     ? await probeRegistry(scoped.schemaRegistryUrl, options.fetchImpl)
     : { checked: false, lines: [] };
 
-  const observed = [...clusterFacts.lines, ...registry.lines];
-  const gaps = [...clusterFacts.errors];
+  // Free space on the brokers' disks. Only for a live read of a reachable
+  // cluster: a fixture has no cluster to ask about, and an unreachable one
+  // cannot be listed. It never throws, and a check that cannot run says so
+  // under "Not checked".
+  const disk = incident.observed || unreachable
+    ? null
+    : await collectDisk(cluster, { execImpl: options.execImpl, fetchImpl: options.diskFetchImpl, token: options.diskToken, now: options.now });
+
+  const observed = [...clusterFacts.lines, ...(disk?.lines ?? []), ...registry.lines];
+  const gaps = [...clusterFacts.errors, ...(disk?.gaps ?? [])];
   if (playbook === "schema-registry" && !scoped.schemaRegistryUrl) {
     gaps.push("schemaRegistryUrl is empty, so the registry was not called.");
   }
@@ -73,6 +82,7 @@ export async function triage(incident, options) {
     clusterRead: clusterFacts.source,
     observed,
     findings,
+    proposals: disk?.proposals ?? [],
     gaps,
     model,
   };

@@ -85,6 +85,30 @@ function asHealthEvery(value, name) {
   return text;
 }
 
+// The least free space a broker data volume may have before it is a finding,
+// as a percentage. 20 unless the environment says otherwise.
+function asMinFreePercent(value, name) {
+  if (value == null || value === "") return 20;
+  const number = Number(value);
+  if (!Number.isFinite(number) || number < 1 || number > 99) {
+    throw new Error(`Environment ${name} has an invalid diskFreeMinPercent "${value}". Use a number from 1 to 99.`);
+  }
+  return number;
+}
+
+// Where disk readings come from: Cloud Monitoring, for the project and cluster
+// in the kube context unless this names others. false switches the check off.
+function asMonitoring(value, name) {
+  if (value == null || value === "") return null;
+  if (value === false) return false;
+  if (typeof value !== "object" || Array.isArray(value)) {
+    throw new Error(`Environment ${name} has an invalid monitoring value. Use false, or { "project": "...", "cluster": "..." }.`);
+  }
+  const project = value.project == null ? "" : String(value.project).trim();
+  const cluster = value.cluster == null ? "" : String(value.cluster).trim();
+  return { ...(project ? { project } : {}), ...(cluster ? { cluster } : {}) };
+}
+
 export function canonicalTrust(value, name) {
   if (value == null || value === "") return "read-only";
   const key = String(value).trim().toLowerCase().replace(/[\s_]+/g, "-");
@@ -116,6 +140,8 @@ function normalize(entry, seen) {
     kafkaConnect: asKafkaConnectList(entry.kafkaConnect, namespace),
     connect: asConnect(entry.connect, name),
     healthEvery: asHealthEvery(entry.healthEvery, name),
+    diskFreeMinPercent: asMinFreePercent(entry.diskFreeMinPercent, name),
+    monitoring: asMonitoring(entry.monitoring, name),
     schemaRegistryUrl: entry.schemaRegistryUrl ? String(entry.schemaRegistryUrl) : "",
     bootstrapServers: asList(entry.bootstrapServers),
     mcp: asList(entry.mcp).map(normalizeServer),
