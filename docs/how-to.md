@@ -289,10 +289,10 @@ A schedule has an `id`, a `cluster` name from `config/clusters.json`, and either
 Use `scripts/cron-tick.sh` rather than calling `tick` directly:
 
 ```cron
-*/5 * * * * PATH=/path/to/node/bin:/path/to/kubectl/bin:/path/to/google-cloud-sdk/bin:/usr/bin:/bin /path/to/kafka-sre-harness-local/scripts/cron-tick.sh
+*/5 * * * * PATH=/path/to/node/bin:/path/to/kubectl/bin:/path/to/google-cloud-sdk/bin:/usr/sbin:/sbin:/usr/bin:/bin /path/to/kafka-sre-harness-local/scripts/cron-tick.sh
 ```
 
-Cron has a bare `PATH`, so list the directories holding `node`, `kubectl`, and (for GKE) `gke-gcloud-auth-plugin`. What the script does:
+Cron has a bare `PATH`, so list the directories holding `node`, `kubectl`, and (for GKE) `gke-gcloud-auth-plugin`. Keep `/usr/sbin` on it: on macOS `lsof` lives there, and a `connect` script that checks for its tools (the `activate_connection.sh` one does) fails with `tool lsof is not in $PATH` without it. What the script does:
 
 - It runs `tick --no-llm`, so a slow local model cannot stack up runs. Reports still go to `outbox/`.
 - It keeps only `tick`'s own messages in `.state/tick.log`, and writes nothing at all when nothing was due. The log rotates once at 1 MB. Check it when a schedule looks stuck.

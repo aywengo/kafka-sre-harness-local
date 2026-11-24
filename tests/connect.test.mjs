@@ -107,7 +107,8 @@ test("ensureReachable reports a failed connect command without a second probe", 
   const h = harness(["down"], "fail");
   const result = await ensureReachable(STG, h);
   assert.equal(result.reachable, false);
-  assert.match(result.reason, /connect command failed: login required/);
+  assert.match(result.reason, /connect command then failed: login required/);
+  assert.match(result.reason, /^Error 403 \(Forbidden\)!!1;/, "the probe's own reason is kept, not just the connect failure");
   assert.deepEqual(h.calls.map((call) => call[0]), ["probe", "connect"]);
 });
 
