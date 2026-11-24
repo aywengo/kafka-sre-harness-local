@@ -586,96 +586,7 @@ const SEVERITY = {
   unknown: { dot: "badge-unknown", label: "No check yet" },
 };
 
-export function renderDashboard(status) {
-  const harness = status.harness;
-  const models = status.models;
-  const jira = status.jira;
-  const trustClass = { "read-only": "badge-ok", ask: "badge-warn", "allow-all": "badge-bad" };
-
-  const environmentNames = [...new Set(status.loops.map((row) => row.environment))];
-  const environmentOptions = environmentNames
-    .map((name) => `<option value="${escapeHtml(name)}">${escapeHtml(name)}</option>`)
-    .join("");
-  const askEnvironmentOptions = [
-    '<option value="*">* (all environments)</option>',
-    ...environmentNames.map((name) => `<option value="${escapeHtml(name)}">${escapeHtml(name)}</option>`),
-  ].join("");
-
-  const summaryChips = status.loops.length
-    ? status.loops.map((row) => {
-      const severity = SEVERITY[severityOf(row)];
-      return `<span class="chip"><span class="dot ${severity.dot}"></span>${escapeHtml(row.environment)}${row.scheduleId ? ` <span class="dim">· ${escapeHtml(row.scheduleId)}</span>` : ""}</span>`;
-    }).join("")
-    : '<span class="dim">No environments loaded.</span>';
-
-  const FINDINGS_SHOWN = 50;
-  const loopRows = status.loops.length
-    ? status.loops.map((row) => {
-      const severity = SEVERITY[severityOf(row)];
-      const findingLines = row.last?.findings ?? [];
-      const findingsCount = row.last ? findingsCountFrom(row.last.summary) : 0;
-      const statusCell = `<span class="status"><span class="dot ${severity.dot}"></span>${escapeHtml(severity.label)}</span>`;
-      const lastLine = row.last
-        ? `${escapeHtml(row.last.at)} · ${escapeHtml(row.last.summary)}${row.last.ok === false ? ' <span class="badge badge-bad">failed</span>' : ""}`
-        : '<span class="dim">no action yet</span>';
-      const findingsBlock = findingLines.length
-        ? `<details class="findings">
-            <summary>${escapeHtml(summarizeFindingLines(findingLines))}</summary>
-            <ul>${findingLines.slice(0, FINDINGS_SHOWN).map((line) => `<li>${escapeHtml(line)}</li>`).join("")}</ul>
-            ${findingLines.length > FINDINGS_SHOWN ? `<p class="dim">+${findingLines.length - FINDINGS_SHOWN} more in the full report.</p>` : ""}
-          </details>`
-        : findingsCount > 0
-          ? `<p class="dim">${findingsCount} finding${findingsCount === 1 ? "" : "s"} (report not readable from here).</p>`
-          : "";
-      const last = `${lastLine}${findingsBlock}`;
-      const trustBadge = `<span class="badge ${trustClass[row.trust] || "badge-warn"}">${escapeHtml(row.trust)}</span>`;
-      const dueBadge = row.due ? '<span class="badge badge-warn">due</span>' : '<span class="badge badge-ok">waiting</span>';
-      return `<tr><td>${statusCell}</td><td>${escapeHtml(row.environment)}</td><td>${trustBadge}</td><td>${escapeHtml(row.scheduleId || "-")}</td><td>${escapeHtml(row.lastSuccess || "-")}</td><td>${dueBadge}</td><td>${last}</td></tr>`;
-    }).join("")
-    : `<tr><td colspan="7">No environments loaded.</td></tr>`;
-  const modelList = models.models?.length
-    ? models.models.map((id) => `<li>${escapeHtml(id)}${id === models.model ? " (configured)" : ""}</li>`).join("")
-    : "<li>(none)</li>";
-  const loadList = models.loadReported
-    ? (models.load.length
-      ? models.load.map((item) => `<li>${escapeHtml(item.name)}${item.size ? ` ${escapeHtml(item.size)}` : ""}</li>`).join("")
-      : "<li>(idle)</li>")
-    : "<li>load was not reported</li>";
-  const jiraRows = !jira.configured
-    ? `<tr><td colspan="4">${escapeHtml(jira.reason)}</td></tr>`
-    : jira.reason
-      ? `<tr><td colspan="4">${escapeHtml(jira.reason)}</td></tr>`
-      : jira.issues.length
-        ? jira.issues.map((issue) => `<tr><td><a href="${escapeHtml(issue.url)}">${escapeHtml(issue.key)}</a></td><td>${escapeHtml(issue.summary)}</td><td>${escapeHtml(issue.status)}</td><td>${escapeHtml(issue.updated)}</td></tr>`).join("")
-        : `<tr><td colspan="4">No open issues.</td></tr>`;
-  const draftCards = status.drafts.length
-    ? status.drafts.map((draft) => `
-<article class="draft">
-  <h3>${escapeHtml(draft.file)}</h3>
-  <p>${escapeHtml(draft.when)} · ${escapeHtml(draft.kind)} · ${escapeHtml(draft.conversation)}</p>
-  <pre>${escapeHtml(draft.message)}</pre>
-  <button type="button" data-draft="${escapeHtml(draft.file)}">Mark reviewed</button>
-</article>`).join("")
-    : "<p>No drafts waiting for review.</p>";
-  const flagRows = (status.flags ?? []).length
-    ? status.flags.map((row) => `<tr><td><span class="badge badge-warn">${escapeHtml(row.status)}</span></td><td>${escapeHtml(row.kind)}</td><td>${escapeHtml(row.title)}</td><td><code>${escapeHtml(row.id)}</code></td></tr>`).join("")
-    : `<tr><td colspan="4">No open flags.</td></tr>`;
-  const proposalRows = (status.proposals ?? []).length
-    ? status.proposals.map((row) => `<tr><td>${escapeHtml(row.id)}</td><td>${escapeHtml(row.target || "-")}</td><td>${escapeHtml(row.title)}</td></tr>`).join("")
-    : `<tr><td colspan="3">No pending proposals.</td></tr>`;
-
-  const harnessOk = (label, value, okText) => {
-    const ok = value === okText || value === true;
-    return `<li><span class="dim">${escapeHtml(label)}</span><span class="badge ${ok ? "badge-ok" : "badge-bad"}">${escapeHtml(String(value))}</span></li>`;
-  };
-
-  return `<!doctype html>
-<html lang="en">
-<head>
-  <meta charset="utf-8">
-  <title>kafka-sre dashboard</title>
-  <meta name="viewport" content="width=device-width, initial-scale=1">
-  <style>
+const DASHBOARD_STYLE = `
     :root {
       color-scheme: light dark;
       --border: color-mix(in srgb, CanvasText 14%, transparent);
@@ -814,6 +725,12 @@ export function renderDashboard(status) {
     }
     .bubble.harness ul { list-style: disc; padding-left: 1.1rem; margin: .4rem 0 0; }
     .bubble.harness li { font-size: .85rem; padding: .05rem 0; }
+    .chat-popup-btn { margin-left: auto; font-size: .72rem; padding: .25rem .55rem; }
+    body.chat-popup { margin: 0; }
+    body.chat-popup main {
+      max-width: none; padding: .9rem; display: block;
+    }
+    body.chat-popup section { border: none; padding: 0; }
     .draft {
       border: 1px solid var(--border); border-radius: var(--radius);
       padding: .85rem 1rem; margin: 0 0 .85rem;
@@ -832,137 +749,10 @@ export function renderDashboard(status) {
     @media (max-width: 460px) {
       main { grid-template-columns: 1fr; }
     }
-  </style>
-</head>
-<body>
-  <header class="top">
-    <h1>kafka-sre dashboard</h1>
-    <span class="meta">Updated ${escapeHtml(status.when)} · loopback only · refreshes every 15s</span>
-  </header>
+`;
 
-  <main>
-  <section>
-    <h2>Harness</h2>
-    <ul>
-      <li><span class="dim">Node</span><span>${escapeHtml(harness.node)}</span></li>
-      ${harnessOk("clusters.json", harness.clusters, "ok")}
-      ${harnessOk("schedules.json", harness.schedules, "ok")}
-      ${harnessOk(".state/schedules.json", harness.state, "ok")}
-      ${harnessOk("memory/", harness.memory, "ok")}
-      ${harnessOk("outbox/", harness.outbox, "ok")}
-      ${harnessOk("SLACK_TOKEN", harness.slackToken ? "set" : "unset", "set")}
-      ${harnessOk("kubectl", harness.kubectl ? "on PATH" : "missing", "on PATH")}
-    </ul>
-  </section>
-
-  <section>
-    <h2>Models</h2>
-    <p>${models.configured ? escapeHtml(models.reason || `Configured ${models.model}${models.present ? " is listed." : "."}`) : escapeHtml(models.reason)}</p>
-    <h3>Available</h3>
-    <ul>${modelList}</ul>
-    <h3>Load</h3>
-    <ul>${loadList}</ul>
-  </section>
-
-  <section class="wide">
-    <h2>Environment loops</h2>
-    <div class="chips">${summaryChips}</div>
-    <table>
-      <thead><tr><th>Status</th><th>Environment</th><th>Trust</th><th>Schedule</th><th>Last success</th><th>Due</th><th>Last action</th></tr></thead>
-      <tbody>${loopRows}</tbody>
-    </table>
-    <form id="check-form" class="run-check">
-      <select name="cluster" ${environmentOptions ? "" : "disabled"}>${environmentOptions || '<option value="">No environments loaded</option>'}</select>
-      <button type="submit" ${environmentOptions ? "" : "disabled"}>Run a health check now</button>
-      <span id="check-status" class="dim"></span>
-    </form>
-    <p class="meta">Reads the cluster only, same as <code>kubectl get</code>. Skips the local model so this returns promptly.</p>
-    <pre id="check-result" hidden></pre>
-  </section>
-
-  <section class="wide">
-    <h2>Ask the harness</h2>
-    <p class="meta">Searches the latest completed health check per environment, findings and raw facts alike. It does not run kubectl itself &mdash; click "Run a health check now" above first for fresh data. The model, when reached, only restates the matched lines below it.</p>
-    <div id="chat-log" class="chat-log"></div>
-    <form id="ask-form" class="run-check">
-      <select name="environment" ${environmentNames.length ? "" : "disabled"}>${askEnvironmentOptions}</select>
-      <input type="text" name="question" placeholder="e.g. what's the state of vt02-gtech-gesb-este-erp-noschema?" autocomplete="off" ${environmentNames.length ? "" : "disabled"}>
-      <button type="submit" ${environmentNames.length ? "" : "disabled"}>Ask</button>
-    </form>
-  </section>
-
-  <section class="wide">
-    <h2>Open Jiras</h2>
-    <table>
-      <thead><tr><th>Key</th><th>Summary</th><th>Status</th><th>Updated</th></tr></thead>
-      <tbody>${jiraRows}</tbody>
-    </table>
-  </section>
-
-  <section>
-    <h2>Knowledge flags</h2>
-    <table>
-      <thead><tr><th>Status</th><th>Kind</th><th>Title</th><th>Id</th></tr></thead>
-      <tbody>${flagRows}</tbody>
-    </table>
-  </section>
-
-  <section>
-    <h2>Proposals</h2>
-    <table>
-      <thead><tr><th>Id</th><th>Target</th><th>Title</th></tr></thead>
-      <tbody>${proposalRows}</tbody>
-    </table>
-    <p class="meta">Accept a proposal from the CLI: <code>node src/cli.mjs memory accept &lt;id&gt;</code></p>
-  </section>
-
-  <section class="wide">
-    <h2>Slack drafts</h2>
-    ${draftCards}
-  </section>
-  </main>
-
-  <script>
-    async function refresh() {
-      try {
-        const response = await fetch("/api/status", { cache: "no-store" });
-        if (!response.ok) return;
-        location.reload();
-      } catch {}
-    }
-    setInterval(refresh, 15000);
-    const checkForm = document.getElementById("check-form");
-    if (checkForm) {
-      checkForm.addEventListener("submit", async (event) => {
-        event.preventDefault();
-        const button = checkForm.querySelector("button");
-        const statusEl = document.getElementById("check-status");
-        const resultEl = document.getElementById("check-result");
-        const cluster = new FormData(checkForm).get("cluster");
-        button.disabled = true;
-        statusEl.textContent = \`Running a health check on \${cluster}…\`;
-        resultEl.hidden = true;
-        try {
-          const response = await fetch("/api/check", {
-            method: "POST",
-            headers: { "content-type": "application/json" },
-            body: JSON.stringify({ cluster }),
-          });
-          const body = await response.json();
-          if (!response.ok || !body.ok) {
-            statusEl.textContent = \`Check failed: \${body.reason || response.status}\`;
-          } else {
-            statusEl.textContent = \`Done. \${body.findings.length} finding(s). Table refreshes in 15s.\`;
-            resultEl.textContent = body.markdown;
-            resultEl.hidden = false;
-          }
-        } catch (error) {
-          statusEl.textContent = \`Check failed: \${error.message}\`;
-        } finally {
-          button.disabled = false;
-        }
-      });
-    }
+function chatScript() {
+  return `
     const askForm = document.getElementById("ask-form");
     const chatLog = document.getElementById("chat-log");
 
@@ -1093,6 +883,255 @@ export function renderDashboard(status) {
         }
       });
     }
+  `;
+}
+
+// Shared by the main dashboard and the standalone /chat popup, so a question
+// typed in either place behaves identically. showPopupLink adds the "open in
+// a new window" button; the popup page itself does not need a link to spawn
+// another copy of itself.
+function chatPanelHtml({ environmentNames, askEnvironmentOptions, showPopupLink }) {
+  const popupButton = showPopupLink
+    ? '<button type="button" id="open-chat-popup" class="chat-popup-btn">Open in a window ↗</button>'
+    : "";
+  return `
+    <h2>Ask the harness${popupButton}</h2>
+    <p class="meta">Searches the latest completed health check per environment, findings and raw facts alike. It does not run kubectl itself &mdash; click "Run a health check now" above first for fresh data. The model, when reached, only restates the matched lines below it.</p>
+    <div id="chat-log" class="chat-log"></div>
+    <form id="ask-form" class="run-check">
+      <select name="environment" ${environmentNames.length ? "" : "disabled"}>${askEnvironmentOptions}</select>
+      <input type="text" name="question" placeholder="e.g. what's the state of vt02-gtech-gesb-este-erp-noschema?" autocomplete="off" ${environmentNames.length ? "" : "disabled"}>
+      <button type="submit" ${environmentNames.length ? "" : "disabled"}>Ask</button>
+    </form>
+    <script>${chatScript()}</script>
+  `;
+}
+
+export function renderDashboard(status) {
+  const harness = status.harness;
+  const models = status.models;
+  const jira = status.jira;
+  const trustClass = { "read-only": "badge-ok", ask: "badge-warn", "allow-all": "badge-bad" };
+
+  const environmentNames = [...new Set(status.loops.map((row) => row.environment))];
+  const environmentOptions = environmentNames
+    .map((name) => `<option value="${escapeHtml(name)}">${escapeHtml(name)}</option>`)
+    .join("");
+  const askEnvironmentOptions = [
+    '<option value="*">* (all environments)</option>',
+    ...environmentNames.map((name) => `<option value="${escapeHtml(name)}">${escapeHtml(name)}</option>`),
+  ].join("");
+
+  const summaryChips = status.loops.length
+    ? status.loops.map((row) => {
+      const severity = SEVERITY[severityOf(row)];
+      return `<span class="chip"><span class="dot ${severity.dot}"></span>${escapeHtml(row.environment)}${row.scheduleId ? ` <span class="dim">· ${escapeHtml(row.scheduleId)}</span>` : ""}</span>`;
+    }).join("")
+    : '<span class="dim">No environments loaded.</span>';
+
+  const FINDINGS_SHOWN = 50;
+  const loopRows = status.loops.length
+    ? status.loops.map((row) => {
+      const severity = SEVERITY[severityOf(row)];
+      const findingLines = row.last?.findings ?? [];
+      const findingsCount = row.last ? findingsCountFrom(row.last.summary) : 0;
+      const statusCell = `<span class="status"><span class="dot ${severity.dot}"></span>${escapeHtml(severity.label)}</span>`;
+      const lastLine = row.last
+        ? `${escapeHtml(row.last.at)} · ${escapeHtml(row.last.summary)}${row.last.ok === false ? ' <span class="badge badge-bad">failed</span>' : ""}`
+        : '<span class="dim">no action yet</span>';
+      const findingsBlock = findingLines.length
+        ? `<details class="findings">
+            <summary>${escapeHtml(summarizeFindingLines(findingLines))}</summary>
+            <ul>${findingLines.slice(0, FINDINGS_SHOWN).map((line) => `<li>${escapeHtml(line)}</li>`).join("")}</ul>
+            ${findingLines.length > FINDINGS_SHOWN ? `<p class="dim">+${findingLines.length - FINDINGS_SHOWN} more in the full report.</p>` : ""}
+          </details>`
+        : findingsCount > 0
+          ? `<p class="dim">${findingsCount} finding${findingsCount === 1 ? "" : "s"} (report not readable from here).</p>`
+          : "";
+      const last = `${lastLine}${findingsBlock}`;
+      const trustBadge = `<span class="badge ${trustClass[row.trust] || "badge-warn"}">${escapeHtml(row.trust)}</span>`;
+      const dueBadge = row.due ? '<span class="badge badge-warn">due</span>' : '<span class="badge badge-ok">waiting</span>';
+      return `<tr><td>${statusCell}</td><td>${escapeHtml(row.environment)}</td><td>${trustBadge}</td><td>${escapeHtml(row.scheduleId || "-")}</td><td>${escapeHtml(row.lastSuccess || "-")}</td><td>${dueBadge}</td><td>${last}</td></tr>`;
+    }).join("")
+    : `<tr><td colspan="7">No environments loaded.</td></tr>`;
+  const modelList = models.models?.length
+    ? models.models.map((id) => `<li>${escapeHtml(id)}${id === models.model ? " (configured)" : ""}</li>`).join("")
+    : "<li>(none)</li>";
+  const loadList = models.loadReported
+    ? (models.load.length
+      ? models.load.map((item) => `<li>${escapeHtml(item.name)}${item.size ? ` ${escapeHtml(item.size)}` : ""}</li>`).join("")
+      : "<li>(idle)</li>")
+    : "<li>load was not reported</li>";
+  const jiraRows = !jira.configured
+    ? `<tr><td colspan="4">${escapeHtml(jira.reason)}</td></tr>`
+    : jira.reason
+      ? `<tr><td colspan="4">${escapeHtml(jira.reason)}</td></tr>`
+      : jira.issues.length
+        ? jira.issues.map((issue) => `<tr><td><a href="${escapeHtml(issue.url)}">${escapeHtml(issue.key)}</a></td><td>${escapeHtml(issue.summary)}</td><td>${escapeHtml(issue.status)}</td><td>${escapeHtml(issue.updated)}</td></tr>`).join("")
+        : `<tr><td colspan="4">No open issues.</td></tr>`;
+  const draftCards = status.drafts.length
+    ? status.drafts.map((draft) => `
+<article class="draft">
+  <h3>${escapeHtml(draft.file)}</h3>
+  <p>${escapeHtml(draft.when)} · ${escapeHtml(draft.kind)} · ${escapeHtml(draft.conversation)}</p>
+  <pre>${escapeHtml(draft.message)}</pre>
+  <button type="button" data-draft="${escapeHtml(draft.file)}">Mark reviewed</button>
+</article>`).join("")
+    : "<p>No drafts waiting for review.</p>";
+  const flagRows = (status.flags ?? []).length
+    ? status.flags.map((row) => `<tr><td><span class="badge badge-warn">${escapeHtml(row.status)}</span></td><td>${escapeHtml(row.kind)}</td><td>${escapeHtml(row.title)}</td><td><code>${escapeHtml(row.id)}</code></td></tr>`).join("")
+    : `<tr><td colspan="4">No open flags.</td></tr>`;
+  const proposalRows = (status.proposals ?? []).length
+    ? status.proposals.map((row) => `<tr><td>${escapeHtml(row.id)}</td><td>${escapeHtml(row.target || "-")}</td><td>${escapeHtml(row.title)}</td></tr>`).join("")
+    : `<tr><td colspan="3">No pending proposals.</td></tr>`;
+
+  const harnessOk = (label, value, okText) => {
+    const ok = value === okText || value === true;
+    return `<li><span class="dim">${escapeHtml(label)}</span><span class="badge ${ok ? "badge-ok" : "badge-bad"}">${escapeHtml(String(value))}</span></li>`;
+  };
+
+  return `<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>kafka-sre dashboard</title>
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <style>${DASHBOARD_STYLE}</style>
+</head>
+<body>
+  <header class="top">
+    <h1>kafka-sre dashboard</h1>
+    <span class="meta">Updated ${escapeHtml(status.when)} · loopback only · refreshes every 15s</span>
+  </header>
+
+  <main>
+  <section>
+    <h2>Harness</h2>
+    <ul>
+      <li><span class="dim">Node</span><span>${escapeHtml(harness.node)}</span></li>
+      ${harnessOk("clusters.json", harness.clusters, "ok")}
+      ${harnessOk("schedules.json", harness.schedules, "ok")}
+      ${harnessOk(".state/schedules.json", harness.state, "ok")}
+      ${harnessOk("memory/", harness.memory, "ok")}
+      ${harnessOk("outbox/", harness.outbox, "ok")}
+      ${harnessOk("SLACK_TOKEN", harness.slackToken ? "set" : "unset", "set")}
+      ${harnessOk("kubectl", harness.kubectl ? "on PATH" : "missing", "on PATH")}
+    </ul>
+  </section>
+
+  <section>
+    <h2>Models</h2>
+    <p>${models.configured ? escapeHtml(models.reason || `Configured ${models.model}${models.present ? " is listed." : "."}`) : escapeHtml(models.reason)}</p>
+    <h3>Available</h3>
+    <ul>${modelList}</ul>
+    <h3>Load</h3>
+    <ul>${loadList}</ul>
+  </section>
+
+  <section class="wide">
+    <h2>Environment loops</h2>
+    <div class="chips">${summaryChips}</div>
+    <table>
+      <thead><tr><th>Status</th><th>Environment</th><th>Trust</th><th>Schedule</th><th>Last success</th><th>Due</th><th>Last action</th></tr></thead>
+      <tbody>${loopRows}</tbody>
+    </table>
+    <form id="check-form" class="run-check">
+      <select name="cluster" ${environmentOptions ? "" : "disabled"}>${environmentOptions || '<option value="">No environments loaded</option>'}</select>
+      <button type="submit" ${environmentOptions ? "" : "disabled"}>Run a health check now</button>
+      <span id="check-status" class="dim"></span>
+    </form>
+    <p class="meta">Reads the cluster only, same as <code>kubectl get</code>. Skips the local model so this returns promptly.</p>
+    <pre id="check-result" hidden></pre>
+  </section>
+
+  <section class="wide">
+    ${chatPanelHtml({ environmentNames, askEnvironmentOptions, showPopupLink: true })}
+  </section>
+
+  <section class="wide">
+    <h2>Open Jiras</h2>
+    <table>
+      <thead><tr><th>Key</th><th>Summary</th><th>Status</th><th>Updated</th></tr></thead>
+      <tbody>${jiraRows}</tbody>
+    </table>
+  </section>
+
+  <section>
+    <h2>Knowledge flags</h2>
+    <table>
+      <thead><tr><th>Status</th><th>Kind</th><th>Title</th><th>Id</th></tr></thead>
+      <tbody>${flagRows}</tbody>
+    </table>
+  </section>
+
+  <section>
+    <h2>Proposals</h2>
+    <table>
+      <thead><tr><th>Id</th><th>Target</th><th>Title</th></tr></thead>
+      <tbody>${proposalRows}</tbody>
+    </table>
+    <p class="meta">Accept a proposal from the CLI: <code>node src/cli.mjs memory accept &lt;id&gt;</code></p>
+  </section>
+
+  <section class="wide">
+    <h2>Slack drafts</h2>
+    ${draftCards}
+  </section>
+  </main>
+
+  <script>
+    async function refresh() {
+      try {
+        // Don't yank the page out from under someone mid-question on the main
+        // dashboard. The popup window ("Open in a window" above) has no
+        // refresh loop at all, which is the sturdier fix; this is a cheap
+        // extra guard for the inline form.
+        const askInput = document.querySelector("#ask-form input[name=question]");
+        if (askInput && (document.activeElement === askInput || askInput.value)) return;
+        const response = await fetch("/api/status", { cache: "no-store" });
+        if (!response.ok) return;
+        location.reload();
+      } catch {}
+    }
+    setInterval(refresh, 15000);
+    const checkForm = document.getElementById("check-form");
+    if (checkForm) {
+      checkForm.addEventListener("submit", async (event) => {
+        event.preventDefault();
+        const button = checkForm.querySelector("button");
+        const statusEl = document.getElementById("check-status");
+        const resultEl = document.getElementById("check-result");
+        const cluster = new FormData(checkForm).get("cluster");
+        button.disabled = true;
+        statusEl.textContent = \`Running a health check on \${cluster}…\`;
+        resultEl.hidden = true;
+        try {
+          const response = await fetch("/api/check", {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify({ cluster }),
+          });
+          const body = await response.json();
+          if (!response.ok || !body.ok) {
+            statusEl.textContent = \`Check failed: \${body.reason || response.status}\`;
+          } else {
+            statusEl.textContent = \`Done. \${body.findings.length} finding(s). Table refreshes in 15s.\`;
+            resultEl.textContent = body.markdown;
+            resultEl.hidden = false;
+          }
+        } catch (error) {
+          statusEl.textContent = \`Check failed: \${error.message}\`;
+        } finally {
+          button.disabled = false;
+        }
+      });
+    }
+    const openChatPopup = document.getElementById("open-chat-popup");
+    if (openChatPopup) {
+      openChatPopup.addEventListener("click", () => {
+        window.open("/chat", "kafka-sre-chat", "width=440,height=640,resizable=yes,scrollbars=yes");
+      });
+    }
     document.querySelectorAll("button[data-draft]").forEach((button) => {
       button.addEventListener("click", async () => {
         const file = button.getAttribute("data-draft");
@@ -1110,6 +1149,35 @@ export function renderDashboard(status) {
 </html>`;
 }
 
+// A standalone popup window for "Ask the harness", opened from the main
+// dashboard's own chat panel. It has no 15s auto-refresh, so a question in
+// progress here can never be interrupted by the harness's own status poll --
+// that interruption was the whole reason this page exists.
+export function renderChatPage(status) {
+  const environmentNames = [...new Set(status.loops.map((row) => row.environment))];
+  const askEnvironmentOptions = [
+    '<option value="*">* (all environments)</option>',
+    ...environmentNames.map((name) => `<option value="${escapeHtml(name)}">${escapeHtml(name)}</option>`),
+  ].join("");
+
+  return `<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Ask the harness</title>
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <style>${DASHBOARD_STYLE}</style>
+</head>
+<body class="chat-popup">
+  <main>
+  <section>
+    ${chatPanelHtml({ environmentNames, askEnvironmentOptions, showPopupLink: false })}
+  </section>
+  </main>
+</body>
+</html>`;
+}
+
 export function createDashboardServer(options) {
   const host = options.host || "127.0.0.1";
   if (host !== "127.0.0.1" && host !== "localhost" && host !== "::1") {
@@ -1122,6 +1190,13 @@ export function createDashboardServer(options) {
       if (req.method === "GET" && (url.pathname === "/" || url.pathname === "/index.html")) {
         const status = await collectStatus({ ...paths, now: options.now?.() ?? new Date(), env: options.env, fetchImpl: options.fetchImpl });
         const body = renderDashboard(status);
+        res.writeHead(200, { "content-type": "text/html; charset=utf-8", "cache-control": "no-store" });
+        res.end(body);
+        return;
+      }
+      if (req.method === "GET" && url.pathname === "/chat") {
+        const status = await collectStatus({ ...paths, now: options.now?.() ?? new Date(), env: options.env, fetchImpl: options.fetchImpl });
+        const body = renderChatPage(status);
         res.writeHead(200, { "content-type": "text/html; charset=utf-8", "cache-control": "no-store" });
         res.end(body);
         return;
