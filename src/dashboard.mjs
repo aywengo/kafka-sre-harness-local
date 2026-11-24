@@ -7,7 +7,8 @@ import { deliver } from "./channels.mjs";
 import { loadJson, resolveCluster } from "./clusters.mjs";
 import { runConnect } from "./connect.mjs";
 import { listEnvironments } from "./environments.mjs";
-import { diffFindings, groupFindings, resourceLabel, resourceNameFrom } from "./findings.mjs";
+import { buildBundle, fetchTrace, namespaceFor } from "./bundle.mjs";
+import { diffFindings, groupFindings, resourceLabel, resourceNameFrom, resourceQualifier } from "./findings.mjs";
 import { isLocalModelUrl, summarize } from "./llm.mjs";
 import { LoopBusyError, readLoopLock, withLoopLock } from "./lock.mjs";
 import {
@@ -940,6 +941,47 @@ export async function recordAck(options) {
   return { at: entry.at, until: entry.until ?? "", by: entry.by };
 }
 
+// The text for the Copy button on a cause: the cause, the environment, the
+// affected objects with their namespaces, and the error stack they share, for
+// handing to another assistant. The cause is looked up in the environment's
+// latest check, so what is copied is what the page showed. The stack is read
+// now, from one representative connector, because reports do not keep it; if
+// that read fails, the bundle is still returned, saying why it has no stack.
+export async function createBundle(options) {
+  const { environment: name, key, configPath, memoryPath, now, execImpl } = options;
+  if (!name || name === "*") throw Object.assign(new Error("A bundle is for one environment."), { status: 400 });
+  if (!memoryPath) throw Object.assign(new Error("Memory is not configured."), { status: 400 });
+  const environment = listEnvironments(await loadJson(configPath)).find((entry) => entry.name === name);
+  if (!environment) {
+    const known = listEnvironments(await loadJson(configPath)).map((entry) => entry.name).join(", ") || "(none)";
+    throw Object.assign(new Error(`Unknown environment "${name}". Known environments: ${known}.`), { status: 400 });
+  }
+  const when = now ?? new Date();
+  const latest = checksFor(await readRecentActions(memoryPath, 100), name)[0];
+  if (!latest?.ref) throw Object.assign(new Error(`There is no completed check of ${name} to take a cause from yet.`), { status: 404 });
+  const findings = await readFindingsFromReport(latest.ref);
+  const group = groupFindings(findings).find((candidate) => candidate.key === String(key ?? ""));
+  if (!group) throw Object.assign(new Error(`That cause is no longer in the latest check of ${name}. Reload the page.`), { status: 404 });
+  const ack = (await listActiveAcks(memoryPath, when).catch(() => [])).find((row) => row.environment === name && row.key === group.key);
+  group.ack = ack ? { by: ack.by, reason: ack.reason, until: ack.until } : null;
+
+  // One representative for the stack: the first connector of this cause whose
+  // Connect cluster has a known namespace.
+  let stack = null;
+  if (group.kind === "KafkaConnector") {
+    const line = [...group.lines].sort().find((candidate) => namespaceFor(environment, resourceQualifier(candidate)));
+    if (!line) {
+      stack = { ok: false, reason: "No affected connector names a Connect cluster this environment knows the namespace of (the report predates that), so none could be read." };
+    } else {
+      const source = { namespace: namespaceFor(environment, resourceQualifier(line)), name: resourceNameFrom(line) };
+      stack = await fetchTrace(environment, source, execImpl);
+      if (stack.ok) stack.source = source;
+    }
+  }
+  const markdown = buildBundle({ environment, group, totalFindings: findings.length, check: { at: latest.at, report: reportName(latest.ref, options.outboxPath) }, stack, now: when });
+  return { markdown, bytes: Buffer.byteLength(markdown), objects: group.lines.length, stack: stack ? { ok: stack.ok, reason: stack.reason ?? "" } : null };
+}
+
 // One report from the outbox, by file name, as a page. Only a plain file name
 // that matches how reports are named, directly in the outbox, is served.
 export async function readReport(outboxPath, name) {
@@ -1198,6 +1240,8 @@ const DASHBOARD_STYLE = `
     .cause ul { margin: .3rem 0 .2rem 1rem; padding-left: 1rem; list-style: disc; }
     .cause li { font-size: .82rem; padding: .05rem 0; }
     .ack-line { margin: .3rem 0 0 1rem; font-size: .78rem; }
+    .copy-btn { font-size: .72rem; padding: .1rem .45rem; font-weight: 500; margin-left: .4rem; }
+    .copy-fallback textarea { width: 100%; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: .78rem; }
     .ack-btn, .unack-btn { font-size: .72rem; padding: .1rem .45rem; font-weight: 500; }
     .knowledge-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(380px, 1fr)); gap: 0 2rem; }
     pre.report { white-space: pre-wrap; font-size: .82rem; }
@@ -1604,7 +1648,7 @@ export function renderDashboard(status) {
       : `<p class="ack-line"><button type="button" class="ack-btn" data-environment="${escapeHtml(row.environment)}" data-key="${escapeHtml(group.key)}" data-label="${escapeHtml(group.label)}" title="Mark this cause as known, so it stops counting toward ${escapeHtml(row.environment)}'s warning colour for 7 days">Acknowledge</button></p>`;
     const shown = group.lines.slice(0, FINDINGS_SHOWN);
     return `<details class="cause${ack ? " acked" : ""}" data-persist="${escapeHtml(`cause:${row.environment}:${group.key}`)}">
-              <summary><span class="count">${group.lines.length}</span> <span class="kind">${escapeHtml(group.kind)}</span> ${escapeHtml(group.label)}${ack ? ' <span class="dim">· acknowledged</span>' : ""}</summary>
+              <summary><span class="count">${group.lines.length}</span> <span class="kind">${escapeHtml(group.kind)}</span> ${escapeHtml(group.label)}${ack ? ' <span class="dim">· acknowledged</span>' : ""} <button type="button" class="copy-btn" data-environment="${escapeHtml(row.environment)}" data-key="${escapeHtml(group.key)}" title="Copy this cause for another assistant: the environment, the affected objects with namespaces, and the error stack. Tokens and webhook URLs are removed; read it before you share it.">Copy</button></summary>
               ${ackLine}
               <ul>${shown.map((line) => findingItem(row, line, added.has(line))).join("")}</ul>
               ${group.lines.length > FINDINGS_SHOWN ? `<p class="dim">+${group.lines.length - FINDINGS_SHOWN} more in the full report.</p>` : ""}
@@ -1761,6 +1805,10 @@ export function renderDashboard(status) {
       <tbody>${loopRows}</tbody>
     </table>
     </div>
+    <div id="copy-fallback" class="copy-fallback" hidden>
+      <p class="meta">The browser blocked the clipboard. Select all and copy:</p>
+      <textarea readonly rows="12"></textarea>
+    </div>
     <form id="check-form" class="run-check">
       <select name="cluster" ${environmentOptions ? "" : "disabled"}>${environmentOptions || '<option value="">No environments loaded</option>'}</select>
       <button type="submit" ${environmentOptions ? "" : "disabled"}>Run a health check now</button>
@@ -1849,6 +1897,10 @@ export function renderDashboard(status) {
       });
     }
     document.addEventListener("click", (event) => {
+      // A button inside a summary (Copy) does not toggle the pane, so it must
+      // not arm the flag: the next toggle, which could be a live update
+      // restoring state, would be taken for the user's.
+      if (event.target && event.target.closest && event.target.closest("button")) return;
       const summary = event.target && event.target.closest ? event.target.closest("summary") : null;
       const details = summary ? summary.parentElement : null;
       if (details && details.hasAttribute && details.hasAttribute("data-persist")) details.dataset.userToggle = "1";
@@ -2033,6 +2085,59 @@ export function renderDashboard(status) {
       if (!result.ok) { button.disabled = false; button.textContent = \`Not lifted: \${result.reason}\`; return; }
       liveUpdate();
     }
+    // The bundle is read from the cluster, which can take a few seconds, and a
+    // browser only lets a click write to the clipboard for a short while. So the
+    // clipboard is handed a promise for the text, which keeps the click's
+    // permission, rather than writing after the wait. Browsers without that
+    // fall back to writing afterwards, and if the clipboard is refused the text
+    // is shown to copy by hand.
+    function showCopyFallback(text) {
+      const box = document.getElementById("copy-fallback");
+      if (!box) return;
+      const area = box.querySelector("textarea");
+      area.value = text;
+      box.hidden = false;
+      area.focus();
+      area.select();
+    }
+    async function copyBundle(button) {
+      const original = button.textContent;
+      button.disabled = true;
+      beginAction();
+      button.textContent = "Copying…";
+      const request = postJson("/api/bundle", {
+        environment: button.getAttribute("data-environment"),
+        key: button.getAttribute("data-key"),
+      }).then(({ response, result }) => {
+        if (!response.ok || !result.ok) throw new Error(result.reason || \`HTTP \${response.status}\`);
+        return result;
+      });
+      let result = null;
+      try {
+        if (window.ClipboardItem && navigator.clipboard && navigator.clipboard.write) {
+          const blob = request.then((r) => { result = r; return new Blob([r.markdown], { type: "text/plain" }); });
+          await navigator.clipboard.write([new ClipboardItem({ "text/plain": blob })]);
+        } else {
+          result = await request;
+          await navigator.clipboard.writeText(result.markdown);
+        }
+        const kb = Math.max(1, Math.round(result.bytes / 1024));
+        button.textContent = result.stack && !result.stack.ok ? \`Copied ✓ (\${kb} KB, no stack)\` : \`Copied ✓ (\${kb} KB)\`;
+        button.title = result.stack && !result.stack.ok ? \`The stack could not be read: \${result.stack.reason}\` : "Copied.";
+      } catch (error) {
+        result = result || await request.catch(() => null);
+        if (result) {
+          showCopyFallback(result.markdown);
+          button.textContent = "Clipboard blocked, text below";
+        } else {
+          button.textContent = "Copy failed";
+          button.title = error.message;
+        }
+      } finally {
+        endAction();
+        setTimeout(() => { button.disabled = false; if (button.isConnected) button.textContent = original; }, 4000);
+      }
+    }
     async function reviewDraft(button) {
       const { response } = await postJson("/api/review", { file: button.getAttribute("data-draft") });
       if (response.ok) liveUpdate();
@@ -2043,6 +2148,7 @@ export function renderDashboard(status) {
       [".flag-btn", flagFinding],
       [".ack-btn", acknowledgeCause],
       [".unack-btn", liftAcknowledgement],
+      [".copy-btn", copyBundle],
       ["button[data-draft]", reviewDraft],
     ];
     document.addEventListener("click", (event) => {
@@ -2251,6 +2357,33 @@ export function createDashboardServer(options) {
           const busy = error instanceof LoopBusyError;
           res.writeHead(busy ? 409 : 400, { "content-type": "application/json" });
           res.end(JSON.stringify({ ok: false, busy, reason: error.message || "connect failed" }));
+        }
+        return;
+      }
+      if (req.method === "POST" && url.pathname === "/api/bundle") {
+        let body;
+        try {
+          body = await readJsonBody(req, MAX_BODY_BYTES);
+        } catch (error) {
+          res.writeHead(error.status ?? 400, { "content-type": "application/json" });
+          res.end(JSON.stringify({ ok: false, reason: error.message }));
+          return;
+        }
+        try {
+          const bundle = await createBundle({
+            environment: body.environment,
+            key: body.key,
+            configPath: paths.configPath,
+            memoryPath: paths.memoryPath,
+            outboxPath: paths.outboxPath,
+            now: options.now?.() ?? new Date(),
+            execImpl: options.execImpl,
+          });
+          res.writeHead(200, { "content-type": "application/json" });
+          res.end(JSON.stringify({ ok: true, ...bundle }));
+        } catch (error) {
+          res.writeHead(error.status ?? 400, { "content-type": "application/json" });
+          res.end(JSON.stringify({ ok: false, reason: error.message || "could not build the bundle" }));
         }
         return;
       }
