@@ -49,6 +49,25 @@ export function summarizeKafkaConnect(list) {
   });
 }
 
+// Kafka Connect's own task status carries a "trace" field on a FAILED task:
+// the exception's message and stack trace from the worker. It is often many
+// lines; keep only the first, which is normally the exception class and
+// message ("org.apache.kafka.connect.errors.ConnectException: ..."), and cap
+// it like any other free-text field this harness summarizes. A trace is
+// worker-generated free text, not a credential field by name, so it passes
+// through redact()'s field-name check same as any other status text -- but
+// it is also the least-controlled text this harness surfaces, since a
+// connector's own error message could in principle echo a secret it was
+// misconfigured with. Treat an elaborated trace with that in mind.
+function describeFailedTask(task) {
+  const base = `task-${task.id ?? "?"} ${task.state}`;
+  const trace = typeof task.trace === "string" ? task.trace.trim() : "";
+  if (!trace) return base;
+  const firstLine = trace.split("\n")[0].slice(0, 240);
+  const more = trace.length > firstLine.length;
+  return `${base}: ${firstLine}${more ? "…" : ""}`;
+}
+
 export function summarizeKafkaConnector(list) {
   const items = list?.items ?? [];
   if (items.length === 0) return ["No KafkaConnector resources in this namespace."];
@@ -64,7 +83,7 @@ export function summarizeKafkaConnector(list) {
       ? "no tasks reported"
       : failed.length === 0
         ? `tasks ${tasks.length}/${tasks.length} running`
-        : `tasks not ready: ${failed.map((task) => `task-${task.id ?? "?"} ${task.state}`).join("; ")}`;
+        : `tasks not ready: ${failed.map(describeFailedTask).join("; ")}`;
     return `KafkaConnector ${name} ${readyText}, connector state ${connectorState}, ${taskText}`;
   });
 }
