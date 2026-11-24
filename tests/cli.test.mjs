@@ -109,6 +109,45 @@ test("connect refuses an environment with no connect configured", async () => {
   assert.match(result.stderr, /no connect command configured/);
 });
 
+async function heldLock(owner) {
+  const dir = await mkdtemp(path.join(tmpdir(), "kafka-sre-busy-"));
+  const lock = path.join(dir, "loop.lock");
+  // Held by this test process, which is alive for as long as the test runs.
+  await import("node:fs/promises").then(({ writeFile }) => writeFile(lock, JSON.stringify({
+    owner, pid: process.pid, at: new Date().toISOString(), token: "t",
+  }), "utf8"));
+  return lock;
+}
+
+test("tick skips quietly with exit 0 when another loop holds the lock", async () => {
+  const lock = await heldLock("dashboard check");
+  const result = await run(["tick", "--lock", lock, "--schedules", "config/schedules.example.json", "--config", "config/clusters.example.json"]);
+  assert.equal(result.code, 0, result.stderr);
+  assert.match(result.stderr, /Another loop is running: dashboard check/);
+  assert.match(result.stderr, /Skipping this tick/);
+  assert.equal(result.stdout, "", "a skipped tick reads nothing and prints no report");
+});
+
+test("health and connect refuse with exit 1 when another loop holds the lock", async () => {
+  const lock = await heldLock("tick");
+  const health = await run(["health", "--cluster", "demo", "--lock", lock, "--config", "config/clusters.example.json", "--no-llm"]);
+  assert.equal(health.code, 1);
+  assert.match(health.stderr, /Another loop is running: tick/);
+
+  const connect = await run(["connect", "--cluster", "prod", "--lock", lock, "--config", "config/clusters.example.json"]);
+  assert.equal(connect.code, 1);
+  assert.match(connect.stderr, /Another loop is running: tick/);
+});
+
+test("the lock is released after a command ends, so the next one runs", async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), "kafka-sre-free-"));
+  const lock = path.join(dir, "loop.lock");
+  const first = await run(["connect", "--cluster", "demo", "--lock", lock, "--config", "config/clusters.example.json"]);
+  assert.match(first.stderr, /no connect command configured/);
+  const second = await run(["connect", "--cluster", "demo", "--lock", lock, "--config", "config/clusters.example.json"]);
+  assert.match(second.stderr, /no connect command configured/, "not 'Another loop is running'");
+});
+
 test("the gate rejects a delete", async () => {
   const result = await run(["gate", "--", "kubectl", "delete", "pod", "demo-broker-0"]);
   assert.equal(result.code, 1);

@@ -179,10 +179,21 @@ node src/cli.mjs connect --cluster stg
 What it does and does not do:
 
 - It is run with `execFile`, so `command` and `args` are an argv array and never a shell line. Chaining, pipes, and expansion in `args` are not interpreted.
-- It runs only when you ask. `tick`, `health`, and the schedules never call it, because a tunnel script may need an interactive login the first time and a cron run cannot answer it.
+- It runs in two cases. You ask for it (`connect`, or **Reconnect**). Or a loop is about to read that environment and the cluster does not answer: before each read, `tick`, `health`, `triage`, and the dashboard's check make one cheap `kubectl get --raw /version` call, and only if that fails do they run `connect` and look again. A cluster that answers never triggers it, and an environment with no `connect` block makes no extra call at all.
+- Within one `tick`, an environment is reconnected at most once however many schedules use it. If it is still unreachable afterwards the cluster is not read, the report says why, and the schedule is not stamped as having run, so the next tick tries again.
+- The script's stdin is closed. A script that stops to ask a question (a login, a choice) fails fast rather than hanging an unattended run. Run it by hand once to log in.
 - It is not part of the write gate. The gate classifies kubectl and Kafka commands, and this is your own local script, so what it may do is whatever you would let that script do from your terminal. Point it only at a script you trust.
 - The output is shown to you and nothing else reads it. Success or failure is recorded in `memory/` as a `connect` action, with the output left out.
-- If the script needs a login, run it once by hand first. The dashboard cannot answer a prompt.
+
+### One loop at a time
+
+`tick`, `health`, `triage`, `connect`, and the dashboard's **Run a health check now**, **Reconnect**, and **Elaborate** share one lock file, `.state/loop.lock` (`--lock <file>` changes it). Only one holds it at a time, because they interfere: the usual tunnel script uses a fixed local port and tears down the existing tunnel, so a connect in the middle of a read would cut that read off.
+
+- Inside one `tick`, schedules already run one after another. The lock is what stops two *processes* overlapping, for example a cron `tick` that is still going when the next one starts, or a button click during a tick.
+- A `tick` that finds the lock held prints who holds it, skips that run, and exits 0, so cron stays quiet and the next tick tries again.
+- `health`, `triage`, `connect`, and the dashboard buttons refuse instead (exit 1, or HTTP 409 with the reason). The dashboard shows who is running above the loops table.
+- A lock is taken over when its process is gone or it is older than 30 minutes, so a crash does not block every later run.
+- `tick` is not scheduled by this repo. Something has to call `node src/cli.mjs tick` on a timer, such as cron. Nothing is polling in the background otherwise, which is why a schedule can show as "due" for a long time.
 
 ## Trust per environment
 

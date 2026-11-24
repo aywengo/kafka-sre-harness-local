@@ -1,3 +1,4 @@
+import { ensureReachable } from "./connect.mjs";
 import { collectCluster, collectObserved } from "./k8s.mjs";
 import { probeRegistry } from "./registry.mjs";
 import { summarize } from "./llm.mjs";
@@ -12,9 +13,29 @@ export async function triage(incident, options) {
   const text = String(incident.text ?? "");
   const playbook = incident.playbook || classifyPlaybook(text);
 
+  // Before reading a live cluster, make sure it answers. An environment with a
+  // connect command and no answer gets that command run once, then is read.
+  // A fixture (incident.observed) never touches a cluster, so it skips this.
+  const reach = incident.observed
+    ? { checked: false, reachable: null, connected: false, reason: "" }
+    : await ensureReachable(cluster, {
+      cache: options.reachability,
+      execImpl: options.execImpl,
+      connectExecImpl: options.connectExecImpl,
+    });
+
+  const unreachable = reach.checked && !reach.reachable;
+  // An unreachable cluster is not read: every kubectl call would just wait out
+  // its own timeout. Report it as unread, which is also what keeps a schedule
+  // from being stamped as having run.
   const clusterFacts = incident.observed
     ? collectObserved(incident.observed)
-    : await collectCluster(scoped, options.execImpl);
+    : unreachable
+      ? { source: "unread", lines: [], errors: [`${cluster.name} is unreachable: ${reach.reason}`] }
+      : await collectCluster(scoped, options.execImpl);
+  if (reach.connected && reach.reachable) {
+    clusterFacts.lines.unshift(`${cluster.name} did not answer, so its connect command ran before this read.`);
+  }
 
   const registry = playbook === "schema-registry" || options.probeRegistry
     ? await probeRegistry(scoped.schemaRegistryUrl, options.fetchImpl)

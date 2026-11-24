@@ -10,6 +10,7 @@ import "./environments.test.mjs";
 import "./gate-extension.test.mjs";
 import "./k8s.test.mjs";
 import "./llm.test.mjs";
+import "./lock.test.mjs";
 import "./memory.test.mjs";
 import "./policy.test.mjs";
 import "./schedule.test.mjs";
