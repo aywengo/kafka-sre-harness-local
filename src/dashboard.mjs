@@ -765,6 +765,8 @@ const DASHBOARD_STYLE = `
     .bubble.harness ul { list-style: disc; padding-left: 1.1rem; margin: .4rem 0 0; }
     .bubble.harness li { font-size: .85rem; padding: .05rem 0; }
     .chat-popup-btn { margin-left: auto; font-size: .72rem; padding: .25rem .55rem; }
+    .clear-chat-btn { opacity: .65; }
+    .clear-chat-btn:hover { opacity: 1; }
     body.chat-popup { margin: 0; }
     body.chat-popup main {
       max-width: none; padding: .9rem; display: block;
@@ -882,6 +884,15 @@ function chatScript() {
     }
     chatLog.scrollTop = chatLog.scrollHeight;
 
+    const clearChatButton = document.getElementById("clear-chat");
+    if (clearChatButton) {
+      clearChatButton.addEventListener("click", () => {
+        chatHistory = [];
+        saveChatHistory(chatHistory);
+        chatLog.replaceChildren();
+      });
+    }
+
     if (askForm) {
       askForm.addEventListener("submit", async (event) => {
         event.preventDefault();
@@ -963,6 +974,7 @@ function chatPanelHtml({ environmentNames, askEnvironmentOptions, showPopupLink 
       <select name="environment" ${environmentNames.length ? "" : "disabled"}>${askEnvironmentOptions}</select>
       <input type="text" name="question" placeholder="e.g. what's the state of vt02-gtech-gesb-este-erp-noschema?" autocomplete="off" ${environmentNames.length ? "" : "disabled"}>
       <button type="submit" ${environmentNames.length ? "" : "disabled"}>Ask</button>
+      <button type="button" id="clear-chat" class="clear-chat-btn" title="Clear this chat">Clear</button>
     </form>
     <script>${chatScript()}</script>
   `;
