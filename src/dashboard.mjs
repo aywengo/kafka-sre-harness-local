@@ -965,6 +965,72 @@ export function renderDashboard(status) {
     }
     const askForm = document.getElementById("ask-form");
     const chatLog = document.getElementById("chat-log");
+
+    // The page auto-reloads every 15s (see refresh() above) to pick up new
+    // harness state, which would otherwise wipe this chat log the moment an
+    // answer lands. Persist it across reloads instead, capped to the most
+    // recent exchanges, scoped to this browser only (nothing is sent anywhere
+    // new; it is the same read-only facts the page already fetched).
+    const CHAT_KEY = "kafka-sre-chat-log";
+    const CHAT_LIMIT = 40;
+    function loadChatHistory() {
+      try {
+        const raw = localStorage.getItem(CHAT_KEY);
+        const parsed = raw ? JSON.parse(raw) : [];
+        return Array.isArray(parsed) ? parsed : [];
+      } catch {
+        return [];
+      }
+    }
+    function saveChatHistory(history) {
+      try {
+        localStorage.setItem(CHAT_KEY, JSON.stringify(history.slice(-CHAT_LIMIT)));
+      } catch {}
+    }
+    let chatHistory = loadChatHistory();
+
+    function renderAnswerInto(el, body) {
+      el.textContent = "";
+      if (body.model && body.model.used) {
+        const p = document.createElement("p");
+        p.style.margin = "0 0 .4rem";
+        p.textContent = body.model.text;
+        el.appendChild(p);
+      }
+      const ul = document.createElement("ul");
+      let any = false;
+      for (const result of body.results) {
+        if (!result.checked) {
+          const li = document.createElement("li");
+          li.textContent = \`\${result.environment}: no health check has been recorded yet.\`;
+          ul.appendChild(li);
+          any = true;
+          continue;
+        }
+        if (result.matches.length === 0) {
+          const li = document.createElement("li");
+          li.textContent = \`\${result.environment}: nothing in the last check (\${result.at}) matched.\`;
+          ul.appendChild(li);
+          any = true;
+          continue;
+        }
+        for (const line of result.matches) {
+          const li = document.createElement("li");
+          li.textContent = body.environment === "*" ? \`\${result.environment}: \${line}\` : line;
+          ul.appendChild(li);
+          any = true;
+        }
+      }
+      if (any) el.appendChild(ul);
+      if (!body.model?.used) {
+        const note = document.createElement("p");
+        note.className = "dim";
+        note.style.margin = ".4rem 0 0";
+        note.textContent = \`Model not used: \${body.model?.reason || "skipped"}.\`;
+        el.appendChild(note);
+      }
+    }
+
     function addBubble(kind, text) {
       const div = document.createElement("div");
       div.className = \`bubble \${kind}\`;
@@ -973,6 +1039,20 @@ export function renderDashboard(status) {
       chatLog.scrollTop = chatLog.scrollHeight;
       return div;
     }
+
+    // Replay anything saved from before this reload.
+    for (const entry of chatHistory) {
+      if (entry.kind === "you" || entry.kind === "error") {
+        addBubble(entry.kind === "you" ? "you" : "harness", entry.text);
+      } else if (entry.kind === "answer") {
+        const div = document.createElement("div");
+        div.className = "bubble harness";
+        renderAnswerInto(div, entry.body);
+        chatLog.appendChild(div);
+      }
+    }
+    chatLog.scrollTop = chatLog.scrollHeight;
+
     if (askForm) {
       askForm.addEventListener("submit", async (event) => {
         event.preventDefault();
@@ -983,6 +1063,8 @@ export function renderDashboard(status) {
         const environment = data.get("environment");
         if (!question) return;
         addBubble("you", question);
+        chatHistory.push({ kind: "you", text: question });
+        saveChatHistory(chatHistory);
         input.value = "";
         button.disabled = true;
         const pending = addBubble("harness", "Thinking…");
@@ -994,51 +1076,19 @@ export function renderDashboard(status) {
           });
           const body = await response.json();
           if (!response.ok || !body.ok) {
-            pending.textContent = \`Could not answer: \${body.reason || response.status}\`;
+            const text = \`Could not answer: \${body.reason || response.status}\`;
+            pending.textContent = text;
+            chatHistory.push({ kind: "error", text });
           } else {
-            pending.textContent = "";
-            if (body.model && body.model.used) {
-              const p = document.createElement("p");
-              p.style.margin = "0 0 .4rem";
-              p.textContent = body.model.text;
-              pending.appendChild(p);
-            }
-            const ul = document.createElement("ul");
-            let any = false;
-            for (const result of body.results) {
-              if (!result.checked) {
-                const li = document.createElement("li");
-                li.textContent = \`\${result.environment}: no health check has been recorded yet.\`;
-                ul.appendChild(li);
-                any = true;
-                continue;
-              }
-              if (result.matches.length === 0) {
-                const li = document.createElement("li");
-                li.textContent = \`\${result.environment}: nothing in the last check (\${result.at}) matched.\`;
-                ul.appendChild(li);
-                any = true;
-                continue;
-              }
-              for (const line of result.matches) {
-                const li = document.createElement("li");
-                li.textContent = body.environment === "*" ? \`\${result.environment}: \${line}\` : line;
-                ul.appendChild(li);
-                any = true;
-              }
-            }
-            if (any) pending.appendChild(ul);
-            if (!body.model?.used) {
-              const note = document.createElement("p");
-              note.className = "dim";
-              note.style.margin = ".4rem 0 0";
-              note.textContent = \`Model not used: \${body.model?.reason || "skipped"}.\`;
-              pending.appendChild(note);
-            }
+            renderAnswerInto(pending, body);
+            chatHistory.push({ kind: "answer", body });
           }
         } catch (error) {
-          pending.textContent = \`Could not answer: \${error.message}\`;
+          const text = \`Could not answer: \${error.message}\`;
+          pending.textContent = text;
+          chatHistory.push({ kind: "error", text });
         } finally {
+          saveChatHistory(chatHistory);
           button.disabled = false;
         }
       });
