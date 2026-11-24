@@ -1758,6 +1758,26 @@ test("Copy on a disk cause includes the proposals and reads nothing from the clu
   assert.match(bundle.markdown, /Scope: 2 objects fail this way/);
 });
 
+test("a broker that is filling fast shows as a cause with the proposals, and turns the row orange before anything is low", async () => {
+  const projected = "Disk kraft-cluster-stg-kraft-broker-1 (data-0) 32.2% free, 253.5 of 786.4 GiB, growing 100.8 GiB/h, projected below the 20% minimum in about 1 hour";
+  const paths = await fixture();
+  await writeFile(paths.configPath, JSON.stringify({ environments: [{ name: "stg", trust: "ask", kubeContext: "stg-ctx", namespace: "strimzi-kafka" }] }), "utf8");
+  const report = path.join(paths.outboxPath, "stg-strimzi-health-1.md");
+  await writeFile(report, ["## Findings", "", `- ${projected}`, "", "## Proposed actions", "", ...PROPOSALS.map((l) => `- ${l}`), "", "## Not checked", ""].join("\n"), "utf8");
+  await writeFile(path.join(paths.memoryPath, "actions", "2026-11", "log.jsonl"), `${JSON.stringify({
+    at: "2026-11-20T17:45:00.000Z", kind: "tick", source: "cli", environment: "stg", ok: true, summary: "strimzi-health live findings 1", ref: report,
+  })}\n`, "utf8");
+  const status = await collectStatus({ ...paths, now: NOW, ...QUIET });
+  const row = status.loops[0];
+  assert.equal(severityOf(row), "warn", "orange, with nothing under the minimum yet");
+  assert.equal(row.last.groups[0].label, "projected to fall below the 20% minimum");
+  const html = renderDashboard(status);
+  assert.match(html, /<span class="kind">Disk<\/span> projected to fall below the 20% minimum/);
+  assert.match(html, /<div class="proposals"><h4>Proposed actions<\/h4>/);
+  assert.match(html, /Option 1, rebalance onto the brokers that have room/);
+  assert.match(html, /<li title="[^"]*projected below the 20% minimum in about 1 hour">/, "the full line, with the countdown, is on hover");
+});
+
 test("POST /api/check runs a health check and returns the report", async () => {
   const paths = await fixture();
   const server = createDashboardServer({

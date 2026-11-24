@@ -126,7 +126,7 @@ test("triage does not read a cluster that is still unreachable after connect", a
 
 // ---- the disk check inside a health check ----
 const GIB = 1024 ** 3;
-const GKE = { environments: [{ name: "stg", kubeContext: "gke_stg-example-123456_us-central1_stg-example-cluster-gke", namespace: "strimzi-kafka", kafka: "kraft-cluster", diskFreeMinPercent: 20 }] };
+const GKE = { environments: [{ name: "stg", kubeContext: "gke_stg-example-123456_us-central1_stg-example-cluster-gke", namespace: "strimzi-kafka", kafka: "kraft-cluster", diskFreeMinPercent: 20, diskForecastHours: 0 }] };
 
 function clusterAndDisk({ frees, calls = [], monitoringStatus = 200 }) {
   const brokerPods = { items: frees.map((_, i) => ({ metadata: { name: `kraft-cluster-stg-kraft-broker-${i}`, labels: { "strimzi.io/pool-name": "stg-kraft-broker" } } })) };
@@ -202,4 +202,40 @@ test("a fixture and an unreachable cluster are never asked about disk space", as
   });
   assert.equal(unreachable.clusterRead, "unread");
   assert.equal(touched, false);
+});
+
+test("a broker that is not low but is filling fast is a finding in the health check, with proposals", async () => {
+  const frees = [60, 45, 100];
+  const calls = [];
+  const base = clusterAndDisk({ frees, calls });
+  const cap = 800 * GIB;
+  const gas = base.diskFetchImpl;
+  const history = {
+    ...base,
+    diskFetchImpl: async (url) => {
+      const u = new URL(String(url));
+      if (!u.searchParams.has("aggregation.alignmentPeriod")) return gas(url);
+      const isAvailable = u.searchParams.get("filter").includes("available");
+      const end = Date.parse(u.searchParams.get("interval.endTime"));
+      const rates = [0, 60, 0];
+      return { ok: true, json: async () => ({ timeSeries: frees.map((f, i) => ({
+        metric: { labels: { persistentvolumeclaim: `data-0-kraft-cluster-stg-kraft-broker-${i}` } },
+        points: Array.from({ length: 37 }, (_, k) => {
+          const t = end - (360 - k * 10) * 60_000;
+          const used = (1 - f / 100) * cap - rates[i] * GIB * ((360 - k * 10) / 60);
+          return { value: { doubleValue: isAvailable ? cap - used : cap }, interval: { endTime: new Date(t).toISOString() } };
+        }),
+      })) }) };
+    },
+  };
+  const config = { environments: [{ ...GKE.environments[0], diskForecastHours: 24 }] };
+  const report = await triage(HEALTH, { config, noLlm: true, ...history });
+  const projected = report.findings.filter((l) => /^Disk .*projected below/.test(l));
+  assert.equal(projected.length, 1, "the filling broker is a finding");
+  assert.match(projected[0], /^Disk kraft-cluster-stg-kraft-broker-1 \(data-0\) 45\.0% free, .*, growing 60\.0 GiB\/h, projected below the 20% minimum in about 3 hours$/);
+  assert.equal(report.findings.filter((l) => /below the 20% minimum$/.test(l)).length, 0, "none is low yet");
+  assert.match(report.markdown, /## Proposed actions\n\n- At the rate they are filling, 1 broker of stg-kraft-broker will fall under the 20% minimum/);
+  // The quiet brokers are in the observed facts but not the findings.
+  assert.equal(report.observed.filter((l) => /^Disk /.test(l)).length, 3);
+  assert.equal(report.findings.some((l) => /broker-0 /.test(l) && /^Disk/.test(l)), false);
 });
