@@ -14,6 +14,7 @@ import {
   renderDashboard,
   extractFindings,
   summarizeFindingLines,
+  questionForFinding,
   runHealthCheck,
   extractSection,
   extractObserved,
@@ -245,6 +246,33 @@ test("severityOf is green/orange/red/gray from the last action", () => {
   assert.equal(severityOf({ last: { ok: true, summary: "strimzi-health live findings 2" } }), "warn");
 });
 
+test("questionForFinding asks about the resource name, falling back to the raw line", () => {
+  assert.equal(
+    questionForFinding("KafkaConnector vt02-gtech-gesb-este-erp-noschema Ready condition missing, tasks not ready: task-0 FAILED"),
+    "What is the state of vt02-gtech-gesb-este-erp-noschema?",
+  );
+  assert.equal(
+    questionForFinding("KafkaConnect connect-cluster replicas 1/2, Ready=False (NotReady)"),
+    "What is the state of connect-cluster?",
+  );
+  assert.equal(
+    questionForFinding("Kafka demo version 4.0.0, Ready=False (NotReady)"),
+    "What is the state of demo?",
+  );
+  assert.equal(
+    questionForFinding("Pod demo-broker-0 phase Running, not ready: kafka CrashLoopBackOff restarts 4"),
+    "What is the state of demo-broker-0?",
+  );
+  assert.equal(
+    questionForFinding("Warning Unhealthy on demo-broker-0: Readiness probe failed"),
+    "What is the state of demo-broker-0?",
+  );
+  assert.equal(
+    questionForFinding("something unrecognized happened"),
+    "Tell me more about: something unrecognized happened",
+  );
+});
+
 test("renderDashboard shows a status dot and label per environment", () => {
   const html = renderDashboard({
     at: NOW.toISOString(),
@@ -268,6 +296,31 @@ test("renderDashboard shows a status dot and label per environment", () => {
   // Jira is unconfigured in this snapshot; the whole pane should be hidden,
   // not shown empty with an "unset" reason row.
   assert.equal(html.includes("Open Jiras"), false);
+});
+
+test("renderDashboard puts an Elaborate button on every finding, wired to the right environment and question", () => {
+  const html = renderDashboard({
+    at: NOW.toISOString(),
+    when: "2026-11-20T18:00:00+00:00",
+    harness: { node: "v20", clusters: "ok", schedules: "ok", state: "ok", memory: "ok", outbox: "ok", slackToken: false, kubectl: true },
+    models: { configured: false, reason: "LOCAL_LLM_BASE_URL is unset.", model: "local", models: [], load: [] },
+    loops: [
+      {
+        environment: "stg", trust: "ask", scheduleId: "stg-health", lastSuccess: "", due: false,
+        last: {
+          at: "2026-11-20T17:45:00.000Z", ok: true, summary: "strimzi-health live findings 1",
+          findings: ["KafkaConnector vt02-gtech-gesb-este-erp-noschema Ready condition missing, tasks not ready: task-0 FAILED"],
+        },
+      },
+    ],
+    jira: { configured: false, reason: "unset" },
+    drafts: [],
+    flags: [],
+    proposals: [],
+  });
+  assert.match(html, /class="elaborate-btn"/);
+  assert.match(html, /data-environment="stg"/);
+  assert.match(html, /data-question="What is the state of vt02-gtech-gesb-este-erp-noschema\?"/);
 });
 
 test("renderDashboard shows the Open Jiras pane once Jira is configured", () => {
