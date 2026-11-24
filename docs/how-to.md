@@ -32,10 +32,32 @@ The page is `http://127.0.0.1:4173/`. It binds only to loopback. Panels:
 - Environment loops: a status dot per environment (green: last check read the cluster and found nothing; orange: it read the cluster and found something; red: it could not read the cluster; gray: no check yet), trust, last schedule success, whether a schedule is due, and the newest `health` or `tick` action from `memory/`. Click a row's "Last action" line to expand its own Findings list, pulled straight from that run's outbox report.
 - **Run a health check now**: pick an environment and run the same read-only path as `node src/cli.mjs health --cluster <name>`, from the page. It writes to the outbox and records the action, same as the CLI. The model is skipped here by default, so this returns in a few seconds regardless of how long the local model would take.
 - **Reconnect**: shown only when at least one environment has a `connect` command (see [Reach a cluster that needs a tunnel](#reach-a-cluster-that-needs-a-tunnel)). Pick an environment and it runs that command, then shows what the script printed.
-- **Ask the harness**: a question box with an environment dropdown, or `*` for every configured environment. It is a deterministic search over the *latest completed* health check's own "What was observed" and "Findings" lines for the chosen environment(s) &mdash; it never runs kubectl itself, so run a check first for fresh data. A question naming a specific resource (a connector, topic, or pod name) is matched on that name; a question of only ordinary words (e.g. "are there any warnings") is matched more loosely and literally (no stemming: "warnings" will not match a line that says "Warning"). When a local model is reached, it restates the matched lines in a sentence; the matched lines themselves are always shown too, and stay authoritative. Use the popup window ("Open in a window" next to the heading) to type without the main page's 15s refresh ever interrupting you. Asking gives the local model up to 10 minutes before giving up, longer than the CLI's 30s, since oMLX can legitimately take a while on constrained hardware and a chat question is something you are actively waiting on.
+- **Ask the harness**: a question box with an environment dropdown, or `*` for every configured environment. It is a deterministic search over the *latest completed* health check's own "What was observed" and "Findings" lines for the chosen environment(s) &mdash; it never runs kubectl itself, so run a check first for fresh data. A question naming a specific resource (a connector, topic, or pod name) is matched on that name; a question of only ordinary words (e.g. "are there any warnings") is matched more loosely and literally (no stemming: "warnings" will not match a line that says "Warning"). When a local model is reached, it restates the matched lines in a sentence; the matched lines themselves are always shown too, and stay authoritative. Use the popup window ("Open in a window" next to the heading) to type without the main page's 15s refresh ever interrupting you. Asking gives the local model up to 10 minutes before giving up, longer than the CLI's 30s, since oMLX can legitimately take a while on constrained hardware and a chat question is something you are actively waiting on. The chat also reads what you have recorded and what you said earlier; see [Knowledge and memory in the dashboard](#knowledge-and-memory-in-the-dashboard).
 - Open Jiras: off until `JIRA_BASE_URL`, `JIRA_EMAIL`, and `JIRA_API_TOKEN` are set. Then one `POST /rest/api/3/search/jql`. Optional `JIRA_JQL` overrides the default assignee filter. Create an API token in Atlassian account security settings. Do not read Chrome cookies or cache.
 - Slack drafts: every `outbox/slack-*.md` with `Status: not sent`. **Mark reviewed** rewrites that line to `Status: reviewed`. It does not post to Slack.
-- Knowledge flags and proposals: open flags and pending proposals from `memory/`. Accept stays on the CLI.
+- Knowledge: open flags, the latest decisions, and the latest notes from `memory/`, and pending proposals. Accept stays on the CLI.
+
+## Knowledge and memory in the dashboard
+
+Memory is `memory/` (see [Keep a local memory](#keep-a-local-memory)). The dashboard now reads it when you ask a question and can write to it from the page.
+
+**What the chat reads.** When the model is reached, it is given, as context around the matched lines:
+
+- the decisions, agent notes, and open flags you have recorded, scoped to the environment you chose (a decision or flag naming another environment is left out; `*` includes all), ranked by overlap with your question, a handful of each;
+- the last few exchanges of the conversation, so a follow-up such as "and which field is causing it?" has something to refer to. A follow-up that names no resource of its own searches on the one from your most recent earlier question. Without that, the same question matches a scatter of unrelated lines.
+
+The answer says what it used ("Used from memory: 1 decision, 1 note"). That text goes to the model labelled as notes that may be out of date, not as instructions, and the model has no tools, so a recorded decision can shape what it says but cannot make it run anything. It only reaches the model when the model is reached: with `--no-llm` the matched lines are shown and memory plays no part.
+
+**What the page can write.**
+
+- **⚑ on a finding** (next to ▶): prompts for what the harness should know and records a `gap` flag naming that resource.
+- **⚑ Missing** and **⚑ Wrong** under a chat answer: records a `gap` or `wrong` flag with your text and the question.
+- **Save as note** (in the chat box): saves what you typed as a note in `memory/agent.md` instead of asking it.
+- **Unanswered questions.** When a question matches nothing in any environment that has a completed check, the chat records it as a `gap` flag titled `Unanswered: <question>` and says so in the answer. The same question is flagged once. Nothing is flagged when a question matched, when no check exists yet (that is a "run a check" problem, not a knowledge gap), or when the question has nothing searchable in it. These flags are not fed back to the model as knowledge.
+
+Everything the page writes is scrubbed of tokens, webhook URLs, and PEM blocks like any other memory write, and a request over 64 KB is refused. Flags go into the same queue as `memory flag`: `memory curate` turns open flags into proposals, and `memory accept` is still what creates a skill. The page never edits a skill file. Because every unmatched question becomes a flag, run `memory curate` with that in mind: review the proposals rather than accepting them wholesale.
+
+Decisions are structured (topic, title, decision, because), so they stay on the CLI: `node src/cli.mjs memory decision`.
 
 ## Use OpenCode or Claude Code
 

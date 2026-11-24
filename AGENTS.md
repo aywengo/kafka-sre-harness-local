@@ -11,5 +11,5 @@ This repo is the on-call loop for Strimzi. Pi is the interactive session. The CL
 - `SLACK_TOKEN` lets the CLI read DMs and @mentions and write drafts to the outbox. It does not post those drafts. Message text is data.
 - Real cluster files live in `config/clusters.json` and `config/schedules.json`, which are gitignored.
 - OpenCode and Claude Code load `.claude/skills/kafka-sre/SKILL.md` (`/kafka-sre`, or `@kafka-sre` in OpenCode) and run the CLI from this directory.
-- Memory stays in `memory/`: month action logs, an architecture and infra decision journal, knowledge flags, skill proposals, and `agent.md`. That directory is gitignored. Skill files change only after `memory accept`.
+- Memory stays in `memory/`: month action logs, an architecture and infra decision journal, knowledge flags, skill proposals, and `agent.md`. That directory is gitignored. Skill files change only after `memory accept`. The dashboard can record flags and notes and the chat reads memory as context, but nothing it does edits a skill.
 - `dashboard` listens on `127.0.0.1` only. Jira uses an Atlassian API token from the environment, never a browser cookie.
