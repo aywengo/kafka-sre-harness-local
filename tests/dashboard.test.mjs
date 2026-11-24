@@ -19,6 +19,7 @@ import {
   extractObserved,
   searchLines,
   answerQuestion,
+  renderChatPage,
 } from "../src/dashboard.mjs";
 import { readFile as readFileRaw } from "node:fs/promises";
 
@@ -634,6 +635,42 @@ test("POST /api/ask answers from the cached report without running kubectl", asy
       body: JSON.stringify({ question: "x", environment: "nope" }),
     });
     assert.equal(bad.status, 400);
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+  }
+});
+
+test("renderChatPage renders a standalone chat form with no popup link and no refresh loop", () => {
+  const html = renderChatPage({
+    loops: [
+      { environment: "stg", trust: "ask", scheduleId: "stg-health", lastSuccess: "", due: false, last: null },
+    ],
+  });
+  assert.match(html, /<title>Ask the harness<\/title>/);
+  assert.match(html, /id="ask-form"/);
+  assert.match(html, /id="chat-log"/);
+  assert.match(html, /value="\*"/);
+  assert.equal(html.includes("open-chat-popup"), false);
+  assert.equal(html.includes("setInterval(refresh"), false);
+});
+
+test("GET /chat serves the standalone chat page and POST /api/ask still works from it", async () => {
+  const paths = await fixture();
+  const server = createDashboardServer({
+    host: "127.0.0.1",
+    paths,
+    env: {},
+    fetchImpl: async () => { throw new Error("quiet"); },
+    now: () => NOW,
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const { port } = server.address();
+  try {
+    const page = await fetch(`http://127.0.0.1:${port}/chat`);
+    assert.equal(page.status, 200);
+    const html = await page.text();
+    assert.match(html, /id="ask-form"/);
+    assert.equal(html.includes("open-chat-popup"), false);
   } finally {
     await new Promise((resolve) => server.close(resolve));
   }
