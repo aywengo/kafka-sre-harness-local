@@ -8,6 +8,8 @@ import {
   createDashboardServer,
   markSlackReviewed,
   probeModels,
+  modelState,
+  harnessSummary,
   fetchOpenJiras,
   findingsCountFrom,
   severityOf,
@@ -124,29 +126,80 @@ test("status snapshot covers harness loops drafts and skips unset jira", async (
   assert.match(status.drafts[0].message, /demo broker restarted/);
 });
 
-test("model probe lists ids and ollama load when available", async () => {
+test("model probe lists the server's ids, and makes one request", async () => {
   const calls = [];
   const result = await probeModels(
     { LOCAL_LLM_BASE_URL: "http://127.0.0.1:11434/v1", LOCAL_LLM_MODEL: "qwen" },
     async (url) => {
       calls.push(String(url));
-      if (String(url).endsWith("/models")) {
-        return {
-          ok: true,
-          async json() { return { data: [{ id: "qwen" }, { id: "other" }] }; },
-        };
-      }
-      return {
-        ok: true,
-        async json() { return { models: [{ name: "qwen", size: 123 }] }; },
-      };
+      return { ok: true, async json() { return { data: [{ id: "qwen" }, { id: "other" }] }; } };
     },
   );
   assert.equal(result.present, true);
   assert.deepEqual(result.models, ["qwen", "other"]);
-  assert.equal(result.loadReported, true);
-  assert.equal(result.load[0].name, "qwen");
-  assert.equal(calls.some((url) => url.includes("/api/ps")), true);
+  assert.equal(calls.length, 1, "no second request for a load list nobody shows");
+  assert.equal(calls[0].endsWith("/models"), true);
+});
+
+test("modelState is green only when the configured model is listed, red when configured but failing, gray when unset", async () => {
+  const probe = (env, fetchImpl) => probeModels(env, fetchImpl);
+  const listing = (ids) => async () => ({ ok: true, async json() { return { data: ids.map((id) => ({ id })) }; } });
+  const env = { LOCAL_LLM_BASE_URL: "http://127.0.0.1:8000/v1", LOCAL_LLM_MODEL: "kafka-sre" };
+
+  const ok = modelState(await probe(env, listing(["kafka-sre", "other"])));
+  assert.deepEqual([ok.state, ok.label], ["ok", "kafka-sre"]);
+
+  const missing = modelState(await probe(env, listing(["other"])));
+  assert.deepEqual([missing.state, missing.label], ["bad", "kafka-sre"]);
+  assert.match(missing.detail, /Configured model kafka-sre is absent from \/models/);
+
+  const empty = modelState(await probe(env, listing([])));
+  assert.equal(empty.state, "bad", "a server that lists nothing is not healthy");
+
+  const unauthorized = modelState(await probe(env, async () => ({ ok: false, status: 401, async json() { return {}; } })));
+  assert.equal(unauthorized.state, "bad");
+  assert.match(unauthorized.detail, /Models HTTP 401/, "a wrong or missing API key shows up as red, with the reason on hover");
+
+  const down = modelState(await probe(env, async () => { throw new Error("ECONNREFUSED"); }));
+  assert.equal(down.state, "bad");
+  assert.match(down.detail, /not reached/);
+
+  const remote = modelState(await probe({ LOCAL_LLM_BASE_URL: "https://api.example.com/v1", LOCAL_LLM_MODEL: "x" }, listing(["x"])));
+  assert.equal(remote.state, "bad", "a URL that is not on this machine is refused, which is a failure");
+
+  const unset = modelState(await probe({}, listing([])));
+  assert.deepEqual([unset.state, unset.label], ["unconfigured", "No model configured"]);
+});
+
+test("the Models pane is just the model's name and a green or red state", () => {
+  const base = {
+    at: NOW.toISOString(), when: "2026-11-20T18:00:00+00:00",
+    harness: { node: "v20", clusters: "ok", schedules: "ok", state: "ok", memory: "ok", outbox: "ok", slackToken: false, kubectl: true },
+    loops: [], jira: { configured: false, reason: "unset" }, drafts: [], flags: [], proposals: [],
+  };
+  const pane = (models) => {
+    const html = renderDashboard({ ...base, models });
+    const match = html.match(/<h2>Models<\/h2>([\s\S]*?)<\/section>/);
+    assert.ok(match, "the Models pane is present");
+    return match[1];
+  };
+
+  const green = pane({ configured: true, reason: "", model: "kafka-sre-27b", present: true, models: ["kafka-sre-27b", "gemma-4", "qwen"] });
+  assert.match(green, /class="dot badge-ok"/);
+  assert.match(green, /aria-label="OK"/);
+  assert.match(green, /kafka-sre-27b/);
+  assert.equal(green.includes("gemma-4"), false, "the server's other models are not listed");
+  assert.equal(/Available|Load|<ul>|<h3>/.test(green), false, "no lists or sub-headings");
+
+  const red = pane({ configured: true, reason: "Models HTTP 401.", model: "kafka-sre-27b", present: false, models: [] });
+  assert.match(red, /class="dot badge-bad"/);
+  assert.match(red, /aria-label="Failing"/);
+  assert.match(red, /title="Models HTTP 401\."/, "why it is red is on hover, not on the page");
+  assert.equal(red.includes("Models HTTP 401.</"), false, "the reason is not printed in the pane");
+
+  const gray = pane({ configured: false, reason: "LOCAL_LLM_BASE_URL is unset.", model: "local", present: false, models: [] });
+  assert.match(gray, /class="dot badge-unknown"/);
+  assert.match(gray, /No model configured/);
 });
 
 test("jira stays skipped until credentials exist and then uses search/jql", async () => {
@@ -1052,6 +1105,113 @@ test("the dashboard lists recorded decisions and notes, and offers flag and note
   }
   assert.equal(findingFlagTitle("something unrecognised"), "Finding: something unrecognised");
   assert.match(findingFlagTitle(CONNECTOR_LINE), /^Finding: vt02-gtech-gesb-este-erp-noschema$/);
+});
+
+const HEALTHY = { node: "v22.1.0", clusters: "ok", schedules: "ok", state: "ok", memory: "ok", outbox: "ok", slackToken: false, kubectl: true };
+
+function harnessPage(harness, loops = []) {
+  return renderDashboard({
+    at: NOW.toISOString(), when: "2026-11-20T18:00:00+00:00", harness,
+    models: { configured: false, reason: "x", model: "local", present: false, models: [] },
+    loops, jira: { configured: false, reason: "unset" }, drafts: [], flags: [], proposals: [],
+  });
+}
+
+test("harnessSummary is one line: OK, or exactly what is wrong, and an unset Slack token is not a problem", () => {
+  assert.deepEqual(harnessSummary(HEALTHY), { state: "ok", problems: [], line: "Harness OK" });
+  assert.equal(harnessSummary({ ...HEALTHY, slackToken: true }).state, "ok");
+
+  const broken = harnessSummary({ ...HEALTHY, clusters: "missing", kubectl: false });
+  assert.equal(broken.state, "bad");
+  assert.deepEqual(broken.problems, ["clusters.json missing", "kubectl missing"]);
+  assert.equal(broken.line, "Harness: clusters.json missing, kubectl missing");
+
+  assert.deepEqual(harnessSummary({ ...HEALTHY, schedules: "unreadable", outbox: "missing" }).problems, ["schedules.json unreadable", "outbox/ missing"]);
+});
+
+test("the Harness pane is a collapsed one-liner when healthy, with the details still in it", () => {
+  const html = harnessPage(HEALTHY);
+  const pane = html.match(/<details class="harness"[\s\S]*?<\/details>/)[0];
+  assert.match(pane, /data-persist="harness">/);
+  assert.equal(/<details class="harness"[^>]*\sopen/.test(pane), false, "collapsed by default when nothing is wrong");
+  assert.match(pane, /<summary><span class="dot badge-ok" role="img" aria-label="OK"><\/span>Harness OK<\/summary>/);
+  // The details are there to expand.
+  for (const detail of ["v22.1.0", "clusters.json", "schedules.json", ".state/schedules.json", "memory/", "outbox/", "SLACK_TOKEN", "kubectl"]) {
+    assert.equal(pane.includes(detail), true, detail);
+  }
+  assert.equal(pane.includes("badge-bad"), false);
+  // An unset Slack token is shown as a neutral state, not a red failure.
+  assert.match(pane, /SLACK_TOKEN<\/span><span class="badge badge-unknown">unset/);
+});
+
+test("the Harness pane opens itself and says what is wrong when something is failing", () => {
+  const html = harnessPage({ ...HEALTHY, clusters: "missing", kubectl: false });
+  const pane = html.match(/<details class="harness"[\s\S]*?<\/details>/)[0];
+  assert.match(pane, /<details class="harness" data-persist="harness" open>/);
+  assert.match(pane, /class="dot badge-bad" role="img" aria-label="Failing"><\/span>Harness: clusters\.json missing, kubectl missing<\/summary>/);
+  assert.match(pane, /clusters\.json<\/span><span class="badge badge-bad">missing/);
+});
+
+test("expanded panes are remembered across the page's 15s reload", () => {
+  const loops = [{
+    environment: "stg", trust: "ask", scheduleId: "stg-health", lastSuccess: "", due: false,
+    last: { at: "2026-11-20T17:45:00.000Z", ok: true, summary: "strimzi-health live findings 1", findings: ["KafkaConnector a-b tasks not ready: task-0 FAILED"] },
+  }];
+  const html = harnessPage(HEALTHY, loops);
+  assert.match(html, /<details class="findings" data-persist="findings:stg:stg-health">/);
+
+  // Run the page's own restore code against a minimal DOM and a real-ish
+  // localStorage, across a simulated reload.
+  const marker = 'document.querySelectorAll("details[data-persist]")';
+  // The page has two scripts (the chat panel's own, and the main one); take the one with the restore code.
+  const script = [...html.matchAll(/<script>([\s\S]*?)<\/script>/g)].map((m) => m[1]).find((text) => text.includes(marker));
+  assert.ok(script, "the page carries the restore code");
+  const restore = script.slice(script.indexOf(marker));
+  // The forEach closes at four-space indent; the toggle handler inside it closes at six.
+  const closing = "\n    });\n";
+  const code = restore.slice(0, restore.indexOf(closing) + closing.length);
+  assert.ok(code.includes("localStorage.setItem"), "extracted the whole handler, not a fragment");
+
+  const store = new Map();
+  const localStorage = { getItem: (k) => (store.has(k) ? store.get(k) : null), setItem: (k, v) => store.set(k, v) };
+  const makeDetails = (key, open) => {
+    const listeners = {};
+    return { open, getAttribute: () => key, addEventListener: (type, fn) => { listeners[type] = fn; }, fire: (type) => listeners[type]() };
+  };
+  const load = (details) => new Function("document", "localStorage", code)(
+    { querySelectorAll: () => details }, localStorage,
+  );
+
+  // First load: nothing saved, the server's default stands.
+  const first = makeDetails("harness", false);
+  load([first]);
+  assert.equal(first.open, false);
+
+  // The user opens it. The toggle handler saves that.
+  first.open = true;
+  first.fire("toggle");
+  assert.equal(store.get("kafka-sre-open:harness"), "1");
+
+  // The page reloads: a fresh element comes back closed, and is reopened.
+  const afterReload = makeDetails("harness", false);
+  load([afterReload]);
+  assert.equal(afterReload.open, true, "an opened pane stays open after the reload");
+
+  // A pane the server opened (something failing) that the user then closed stays closed.
+  const failing = makeDetails("harness", true);
+  store.delete("kafka-sre-open:harness");
+  load([failing]);
+  assert.equal(failing.open, true, "with nothing saved the server's open state stands");
+  failing.open = false;
+  failing.fire("toggle");
+  const reloadedFailing = makeDetails("harness", true);
+  load([reloadedFailing]);
+  assert.equal(reloadedFailing.open, false, "the user's choice beats the server's default");
+
+  // Panes are independent of each other.
+  const other = makeDetails("findings:stg:stg-health", false);
+  load([other]);
+  assert.equal(other.open, false);
 });
 
 test("POST /api/check runs a health check and returns the report", async () => {

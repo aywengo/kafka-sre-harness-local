@@ -129,10 +129,10 @@ export async function probeModels(env = process.env, fetchImpl = globalThis.fetc
   const baseUrl = env.LOCAL_LLM_BASE_URL || "";
   const model = env.LOCAL_LLM_MODEL || "local";
   if (!baseUrl) {
-    return { configured: false, reason: "LOCAL_LLM_BASE_URL is unset.", model, models: [], load: [] };
+    return { configured: false, reason: "LOCAL_LLM_BASE_URL is unset.", model, present: false, models: [] };
   }
   if (!isLocalModelUrl(baseUrl) && env.LOCAL_LLM_ALLOW_REMOTE !== "1") {
-    return { configured: true, reason: "Model URL is not on this machine.", model, models: [], load: [] };
+    return { configured: true, reason: "Model URL is not on this machine.", model, present: false, models: [] };
   }
   const root = baseUrl.replace(/\/$/, "");
   const apiKey = env.LOCAL_LLM_API_KEY || "";
@@ -146,43 +146,35 @@ export async function probeModels(env = process.env, fetchImpl = globalThis.fetc
       signal: AbortSignal.timeout(5_000),
     });
     if (!response.ok) {
-      return { configured: true, reason: `Models HTTP ${response.status}.`, model, models: [], load: [] };
+      return { configured: true, reason: `Models HTTP ${response.status}.`, model, present: false, models: [] };
     }
     const body = await response.json();
     models = (body?.data ?? []).map((item) => item.id).filter(Boolean);
   } catch {
-    return { configured: true, reason: "Local model was not reached.", model, models: [], load: [] };
+    return { configured: true, reason: "Local model was not reached.", model, present: false, models: [] };
   }
   const present = models.includes(model);
   if (!present) reason = `Configured model ${model} is absent from /models.`;
-  let load = [];
-  let loadReported = false;
-  try {
-    const origin = new URL(root.endsWith("/v1") ? root.slice(0, -3) : root);
-    const response = await fetchImpl(new URL("/api/ps", origin), {
-      redirect: "error",
-      signal: AbortSignal.timeout(5_000),
-    });
-    if (response.ok) {
-      const body = await response.json();
-      load = (body?.models ?? []).map((item) => ({
-        name: item.name || item.model || "(unnamed)",
-        size: item.size || item.size_vram || "",
-      }));
-      loadReported = true;
-    }
-  } catch {
-    loadReported = false;
-  }
   return {
     configured: true,
     reason: reason || (models.length ? "" : "No models were listed."),
     model,
     present,
     models,
-    load,
-    loadReported,
   };
+}
+
+// green: the server answered and the configured model is one it lists.
+// red: it is configured but something is wrong (not reached, an HTTP error such
+// as a missing or wrong API key, a URL that is not on this machine, or the
+// configured model not being listed). gray: no model is configured at all,
+// which is a choice, not a failure. `detail` is why, for the hover text.
+export function modelState(models) {
+  if (!models?.configured) {
+    return { state: "unconfigured", label: "No model configured", detail: models?.reason || "LOCAL_LLM_BASE_URL is unset." };
+  }
+  if (models.present) return { state: "ok", label: models.model, detail: "Listed by the model server." };
+  return { state: "bad", label: models.model, detail: models.reason || "The configured model is not listed." };
 }
 
 export async function fetchOpenJiras(env = process.env, fetchImpl = globalThis.fetch) {
@@ -1024,6 +1016,15 @@ const DASHBOARD_STYLE = `
     .bubble.harness ul { list-style: disc; padding-left: 1.1rem; margin: .4rem 0 0; }
     .bubble.harness li { font-size: .85rem; padding: .05rem 0; }
     .chat-popup-btn { margin-left: auto; font-size: .72rem; padding: .25rem .55rem; }
+    .harness > summary { cursor: pointer; font-weight: 600; }
+    .harness[open] > summary { margin-bottom: .75rem; }
+    .harness ul { list-style: none; margin: 0; padding: 0; }
+    .harness ul > li {
+      display: flex; justify-content: space-between; gap: 1rem;
+      padding: .4rem 0; border-bottom: 1px solid var(--border);
+    }
+    .harness ul > li:last-child { border-bottom: none; }
+    .model-state { margin: 0; font-weight: 600; display: flex; align-items: center; }
     .knowledge-list { list-style: none; margin: 0; padding: 0; font-size: .85rem; }
     .knowledge-list li { padding: .3rem 0; border-bottom: 1px solid var(--border); }
     .knowledge-list li:last-child { border-bottom: none; }
@@ -1364,6 +1365,24 @@ function chatPanelHtml({ environmentNames, askEnvironmentOptions, showPopupLink 
   `;
 }
 
+// The one line the collapsed Harness pane shows. Only things that stop the
+// harness working count: its config files, memory, outbox, and kubectl.
+// SLACK_TOKEN is opt-in, so unset is a choice and never a problem here.
+export function harnessSummary(harness) {
+  const checks = [
+    ["clusters.json", harness.clusters],
+    ["schedules.json", harness.schedules],
+    [".state/schedules.json", harness.state],
+    ["memory/", harness.memory],
+    ["outbox/", harness.outbox],
+  ];
+  const problems = checks.filter(([, value]) => value !== "ok").map(([name, value]) => `${name} ${value}`);
+  if (!harness.kubectl) problems.push("kubectl missing");
+  return problems.length
+    ? { state: "bad", problems, line: `Harness: ${problems.join(", ")}` }
+    : { state: "ok", problems: [], line: "Harness OK" };
+}
+
 export function renderDashboard(status) {
   const harness = status.harness;
   const models = status.models;
@@ -1401,7 +1420,7 @@ export function renderDashboard(status) {
         ? `${escapeHtml(row.last.at)} · ${escapeHtml(row.last.summary)}${row.last.ok === false ? ' <span class="badge badge-bad">failed</span>' : ""}`
         : '<span class="dim">no action yet</span>';
       const findingsBlock = findingLines.length
-        ? `<details class="findings">
+        ? `<details class="findings" data-persist="${escapeHtml(`findings:${row.environment}:${row.scheduleId || "-"}`)}">
             <summary>${escapeHtml(summarizeFindingLines(findingLines))}</summary>
             <ul>${findingLines.slice(0, FINDINGS_SHOWN).map((line) => `<li>${escapeHtml(line)} <button type="button" class="elaborate-btn" title="Elaborate in chat" aria-label="Elaborate in chat" data-environment="${escapeHtml(row.environment)}" data-question="${escapeHtml(questionForFinding(line))}">▶</button> <button type="button" class="flag-btn" title="Flag as missing knowledge" aria-label="Flag as missing knowledge" data-environment="${escapeHtml(row.environment)}" data-title="${escapeHtml(findingFlagTitle(line))}" data-line="${escapeHtml(line)}">⚑</button></li>`).join("")}</ul>
             ${findingLines.length > FINDINGS_SHOWN ? `<p class="dim">+${findingLines.length - FINDINGS_SHOWN} more in the full report.</p>` : ""}
@@ -1417,14 +1436,9 @@ export function renderDashboard(status) {
       return `<tr><td>${statusCell}</td><td>${escapeHtml(row.environment)}</td><td>${trustBadge}</td><td>${escapeHtml(row.scheduleId || "-")}${row.cadence ? ` <span class="dim">· ${escapeHtml(row.cadence)}</span>` : ""}</td><td>${escapeHtml(row.lastSuccess || "-")}</td><td>${dueBadge}</td><td>${last}</td></tr>`;
     }).join("")
     : `<tr><td colspan="7">No environments loaded.</td></tr>`;
-  const modelList = models.models?.length
-    ? models.models.map((id) => `<li>${escapeHtml(id)}${id === models.model ? " (configured)" : ""}</li>`).join("")
-    : "<li>(none)</li>";
-  const loadList = models.loadReported
-    ? (models.load.length
-      ? models.load.map((item) => `<li>${escapeHtml(item.name)}${item.size ? ` ${escapeHtml(item.size)}` : ""}</li>`).join("")
-      : "<li>(idle)</li>")
-    : "<li>load was not reported</li>";
+  const modelStatus = modelState(models);
+  const modelDot = { ok: "badge-ok", bad: "badge-bad", unconfigured: "badge-unknown" }[modelStatus.state];
+  const modelWord = { ok: "OK", bad: "Failing", unconfigured: "Not configured" }[modelStatus.state];
   const jiraRows = !jira.configured
     ? `<tr><td colspan="4">${escapeHtml(jira.reason)}</td></tr>`
     : jira.reason
@@ -1454,10 +1468,12 @@ export function renderDashboard(status) {
     ? status.proposals.map((row) => `<tr><td>${escapeHtml(row.id)}</td><td>${escapeHtml(row.target || "-")}</td><td>${escapeHtml(row.title)}</td></tr>`).join("")
     : `<tr><td colspan="3">No pending proposals.</td></tr>`;
 
-  const harnessOk = (label, value, okText) => {
+  const harnessOk = (label, value, okText, optional = false) => {
     const ok = value === okText || value === true;
-    return `<li><span class="dim">${escapeHtml(label)}</span><span class="badge ${ok ? "badge-ok" : "badge-bad"}">${escapeHtml(String(value))}</span></li>`;
+    const tone = ok ? "badge-ok" : optional ? "badge-unknown" : "badge-bad";
+    return `<li><span class="dim">${escapeHtml(label)}</span><span class="badge ${tone}">${escapeHtml(String(value))}</span></li>`;
   };
+  const harnessState = harnessSummary(harness);
 
   return `<!doctype html>
 <html lang="en">
@@ -1475,7 +1491,8 @@ export function renderDashboard(status) {
 
   <main>
   <section>
-    <h2>Harness</h2>
+    <details class="harness" data-persist="harness"${harnessState.state === "bad" ? " open" : ""}>
+    <summary><span class="dot ${harnessState.state === "ok" ? "badge-ok" : "badge-bad"}" role="img" aria-label="${harnessState.state === "ok" ? "OK" : "Failing"}"></span>${escapeHtml(harnessState.line)}</summary>
     <ul>
       <li><span class="dim">Node</span><span>${escapeHtml(harness.node)}</span></li>
       ${harnessOk("clusters.json", harness.clusters, "ok")}
@@ -1483,18 +1500,15 @@ export function renderDashboard(status) {
       ${harnessOk(".state/schedules.json", harness.state, "ok")}
       ${harnessOk("memory/", harness.memory, "ok")}
       ${harnessOk("outbox/", harness.outbox, "ok")}
-      ${harnessOk("SLACK_TOKEN", harness.slackToken ? "set" : "unset", "set")}
+      ${harnessOk("SLACK_TOKEN", harness.slackToken ? "set" : "unset", "set", true)}
       ${harnessOk("kubectl", harness.kubectl ? "on PATH" : "missing", "on PATH")}
     </ul>
+    </details>
   </section>
 
   <section>
     <h2>Models</h2>
-    <p>${models.configured ? escapeHtml(models.reason || `Configured ${models.model}${models.present ? " is listed." : "."}`) : escapeHtml(models.reason)}</p>
-    <h3>Available</h3>
-    <ul>${modelList}</ul>
-    <h3>Load</h3>
-    <ul>${loadList}</ul>
+    <p class="model-state" title="${escapeHtml(modelStatus.detail)}"><span class="dot ${modelDot}" role="img" aria-label="${escapeHtml(modelWord)}"></span>${escapeHtml(modelStatus.label)}</p>
   </section>
 
   <section class="wide">
@@ -1591,6 +1605,20 @@ export function renderDashboard(status) {
       } catch {}
     }
     setInterval(refresh, 15000);
+    // A <details> forgets it was opened when the page reloads, which happens
+    // every 15s. Remember each one by its data-persist key. A saved choice wins;
+    // with none, the server's default stands (the Harness pane opens itself when
+    // something is failing).
+    document.querySelectorAll("details[data-persist]").forEach((el) => {
+      const key = \`kafka-sre-open:\${el.getAttribute("data-persist")}\`;
+      let saved = null;
+      try { saved = localStorage.getItem(key); } catch {}
+      if (saved === "1") el.open = true;
+      else if (saved === "0") el.open = false;
+      el.addEventListener("toggle", () => {
+        try { localStorage.setItem(key, el.open ? "1" : "0"); } catch {}
+      });
+    });
     const checkForm = document.getElementById("check-form");
     if (checkForm) {
       checkForm.addEventListener("submit", async (event) => {
