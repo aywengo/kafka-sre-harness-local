@@ -2,7 +2,8 @@ import { access, readdir, readFile, writeFile } from "node:fs/promises";
 import http from "node:http";
 import path from "node:path";
 import { deliver } from "./channels.mjs";
-import { loadJson } from "./clusters.mjs";
+import { loadJson, resolveCluster } from "./clusters.mjs";
+import { runConnect } from "./connect.mjs";
 import { listEnvironments } from "./environments.mjs";
 import { isLocalModelUrl, summarize } from "./llm.mjs";
 import { appendAction, listOpenFlags, listPendingProposals, readRecentActions } from "./memory.mjs";
@@ -523,7 +524,32 @@ export async function collectStatus(options = {}) {
     drafts,
     flags,
     proposals,
+    connectableEnvironments: environments.filter((environment) => environment.connect).map((environment) => environment.name),
   };
+}
+
+// Run the operator's own connect command for one environment (see
+// connect.mjs) and record it in memory the same way a health check is, so
+// "it worked" or "it didn't" shows up in the action log either way.
+export async function runConnectAction(options) {
+  const { cluster, configPath, memoryPath, now } = options;
+  if (!cluster || typeof cluster !== "string") throw new Error("cluster is required.");
+  const config = await loadJson(configPath);
+  const environment = resolveCluster(config, cluster);
+  const result = await runConnect(environment, options.execImpl);
+  try {
+    await appendAction(memoryPath, {
+      kind: "connect",
+      source: "dashboard",
+      environment: environment.name,
+      ok: result.ok,
+      summary: result.ok ? "connect ok" : "connect failed",
+      ref: "",
+    }, now ?? new Date());
+  } catch {
+    // Memory is best-effort from the dashboard, same as elsewhere.
+  }
+  return result;
 }
 
 // Pick, for one environment name, the freshest recorded health/tick action
@@ -994,6 +1020,10 @@ export function renderDashboard(status) {
     '<option value="*">* (all environments)</option>',
     ...environmentNames.map((name) => `<option value="${escapeHtml(name)}">${escapeHtml(name)}</option>`),
   ].join("");
+  const connectableEnvironments = status.connectableEnvironments ?? [];
+  const connectEnvironmentOptions = connectableEnvironments
+    .map((name) => `<option value="${escapeHtml(name)}">${escapeHtml(name)}</option>`)
+    .join("");
 
   const summaryChips = status.loops.length
     ? status.loops.map((row) => {
@@ -1115,6 +1145,14 @@ export function renderDashboard(status) {
     </form>
     <p class="meta">Reads the cluster only, same as <code>kubectl get</code>. Skips the local model so this returns promptly.</p>
     <pre id="check-result" hidden></pre>
+    ${connectableEnvironments.length ? `
+    <form id="connect-form" class="run-check">
+      <select name="cluster">${connectEnvironmentOptions}</select>
+      <button type="submit">Reconnect</button>
+      <span id="connect-status" class="dim"></span>
+    </form>
+    <p class="meta">Runs that environment's own <code>connect</code> command (configured in <code>config/clusters.json</code>) &mdash; a bastion tunnel, VPN check, or similar. It is your own local script; the harness only runs it, with the argv you configured.</p>
+    <pre id="connect-result" hidden></pre>` : ""}
   </section>
 
   <section class="wide">
@@ -1194,6 +1232,40 @@ export function renderDashboard(status) {
           }
         } catch (error) {
           statusEl.textContent = \`Check failed: \${error.message}\`;
+        } finally {
+          button.disabled = false;
+        }
+      });
+    }
+    const connectForm = document.getElementById("connect-form");
+    if (connectForm) {
+      connectForm.addEventListener("submit", async (event) => {
+        event.preventDefault();
+        const button = connectForm.querySelector("button");
+        const statusEl = document.getElementById("connect-status");
+        const resultEl = document.getElementById("connect-result");
+        const cluster = new FormData(connectForm).get("cluster");
+        button.disabled = true;
+        statusEl.textContent = \`Connecting \${cluster}…\`;
+        resultEl.hidden = true;
+        try {
+          const response = await fetch("/api/connect", {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify({ cluster }),
+          });
+          const body = await response.json();
+          if (!response.ok || !body.ok) {
+            statusEl.textContent = \`Connect failed: \${body.reason || response.status}\`;
+            resultEl.textContent = [body.stdout, body.stderr].filter(Boolean).join("\\n");
+            resultEl.hidden = !resultEl.textContent;
+          } else {
+            statusEl.textContent = "Connected.";
+            resultEl.textContent = [body.stdout, body.stderr].filter(Boolean).join("\\n") || "(no output)";
+            resultEl.hidden = false;
+          }
+        } catch (error) {
+          statusEl.textContent = \`Connect failed: \${error.message}\`;
         } finally {
           button.disabled = false;
         }
@@ -1368,6 +1440,33 @@ export function createDashboardServer(options) {
         } catch (error) {
           res.writeHead(400, { "content-type": "application/json" });
           res.end(JSON.stringify({ ok: false, reason: error.message || "check failed" }));
+        }
+        return;
+      }
+      if (req.method === "POST" && url.pathname === "/api/connect") {
+        const chunks = [];
+        for await (const chunk of req) chunks.push(chunk);
+        let body;
+        try {
+          body = JSON.parse(Buffer.concat(chunks).toString("utf8") || "{}");
+        } catch {
+          res.writeHead(400, { "content-type": "application/json" });
+          res.end(JSON.stringify({ ok: false, reason: "invalid json" }));
+          return;
+        }
+        try {
+          const result = await runConnectAction({
+            cluster: body.cluster,
+            configPath: paths.configPath,
+            memoryPath: paths.memoryPath,
+            now: options.now?.() ?? new Date(),
+            execImpl: options.execImpl,
+          });
+          res.writeHead(200, { "content-type": "application/json" });
+          res.end(JSON.stringify(result));
+        } catch (error) {
+          res.writeHead(400, { "content-type": "application/json" });
+          res.end(JSON.stringify({ ok: false, reason: error.message || "connect failed" }));
         }
         return;
       }

@@ -80,6 +80,36 @@ test("kafkaConnect defaults to an empty list, accepts bare names, and accepts a 
   );
 });
 
+test("connect defaults to null, accepts a command and args, and rejects a bad shape", () => {
+  const environments = listEnvironments({
+    environments: [
+      { name: "a", kubeContext: "ctx-a" },
+      {
+        name: "b",
+        kubeContext: "ctx-b",
+        connect: { command: "/opt/activate-connection/activate_connection.sh", args: ["-project", "stg-example-123456"] },
+      },
+      { name: "c", kubeContext: "ctx-c", connect: { command: "/bin/true", timeoutMs: 5000 } },
+    ],
+  });
+  assert.equal(environments[0].connect, null);
+  assert.deepEqual(environments[1].connect, {
+    command: "/opt/activate-connection/activate_connection.sh",
+    args: ["-project", "stg-example-123456"],
+    timeoutMs: 120_000,
+  });
+  assert.deepEqual(environments[2].connect, { command: "/bin/true", args: [], timeoutMs: 5000 });
+
+  assert.throws(
+    () => listEnvironments({ environments: [{ name: "d", kubeContext: "ctx-d", connect: "activate.sh" }] }),
+    /invalid connect value/,
+  );
+  assert.throws(
+    () => listEnvironments({ environments: [{ name: "e", kubeContext: "ctx-e", connect: { args: ["-x"] } }] }),
+    /no command/,
+  );
+});
+
 test("trust aliases and the clusters key still load", () => {
   const environments = listEnvironments({
     clusters: [

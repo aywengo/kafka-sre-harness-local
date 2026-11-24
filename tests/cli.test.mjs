@@ -74,6 +74,41 @@ test("the gate applies the environment trust from config", async () => {
   assert.match(lab.stdout, /^allow:/);
 });
 
+test("connect runs the environment's configured command and prints its output", async () => {
+  const configDir = await mkdtemp(path.join(tmpdir(), "kafka-sre-connect-"));
+  const configPath = path.join(configDir, "clusters.json");
+  await import("node:fs/promises").then(({ writeFile }) => writeFile(configPath, JSON.stringify({
+    environments: [{
+      name: "stg",
+      kubeContext: "stg-ctx",
+      connect: { command: "/bin/echo", args: ["Tunnel", "established."] },
+    }],
+  }), "utf8"));
+  const result = await run(["connect", "--cluster", "stg", "--config", configPath]);
+  assert.equal(result.code, 0, result.stderr);
+  assert.match(result.stdout, /Tunnel established\./);
+});
+
+test("connect exits non-zero and still reports when the command fails", async () => {
+  const configDir = await mkdtemp(path.join(tmpdir(), "kafka-sre-connect-"));
+  const configPath = path.join(configDir, "clusters.json");
+  await import("node:fs/promises").then(({ writeFile }) => writeFile(configPath, JSON.stringify({
+    environments: [{
+      name: "stg",
+      kubeContext: "stg-ctx",
+      connect: { command: "/bin/false", args: [] },
+    }],
+  }), "utf8"));
+  const result = await run(["connect", "--cluster", "stg", "--config", configPath]);
+  assert.equal(result.code, 1);
+});
+
+test("connect refuses an environment with no connect configured", async () => {
+  const result = await run(["connect", "--cluster", "demo", "--config", "config/clusters.example.json"]);
+  assert.equal(result.code, 1);
+  assert.match(result.stderr, /no connect command configured/);
+});
+
 test("the gate rejects a delete", async () => {
   const result = await run(["gate", "--", "kubectl", "delete", "pod", "demo-broker-0"]);
   assert.equal(result.code, 1);

@@ -57,6 +57,7 @@ A missing `config/clusters.json` stops the live commands. Say the file is missin
 | List environments and trust | `node src/cli.mjs environments --config config/clusters.json` |
 | Incident file | `node src/cli.mjs triage --file <path> --config config/clusters.json --no-llm` |
 | One cluster now | `node src/cli.mjs health --cluster <name> --config config/clusters.json --no-llm` |
+| Open a tunnel to a cluster | `node src/cli.mjs connect --cluster <name> --config config/clusters.json` |
 | Classify a command | `node src/cli.mjs gate --config config/clusters.json -- <argv>` |
 | Slack DMs and @mentions | `node src/cli.mjs slack --config config/clusters.json --no-llm` |
 | Due schedules | `node src/cli.mjs tick --config config/clusters.json --no-llm` |

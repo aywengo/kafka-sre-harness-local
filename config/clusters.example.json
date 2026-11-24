@@ -29,7 +29,8 @@
       "kafka": "payments",
       "schemaRegistryUrl": "",
       "bootstrapServers": ["payments-kafka-bootstrap.kafka.svc:9092"],
-      "mcp": ["schema-registry-prod"]
+      "mcp": ["schema-registry-prod"],
+      "connect": { "command": "/path/to/activate_connection.sh", "args": ["-project", "prod-example-project"] }
     }
   ]
 }

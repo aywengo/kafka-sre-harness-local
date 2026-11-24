@@ -7,6 +7,7 @@ Commands:
 ```text
 triage --file <incident.json> [--config config/clusters.json] [--no-llm] [--deliver local] [--outbox outbox]
 health --cluster <name> [--config config/clusters.json] [--no-llm] [--deliver local]
+connect --cluster <name> [--config config/clusters.json]
 tick [--schedules config/schedules.json] [--state .state/schedules.json] [--config config/clusters.json]
 clusters [--config config/clusters.example.json]
 environments [--config config/clusters.example.json]
@@ -30,6 +31,7 @@ The page is `http://127.0.0.1:4173/`. It binds only to loopback. Panels:
 - Models: `GET ${LOCAL_LLM_BASE_URL}/models` when the URL is loopback. Ollama load comes from `/api/ps` on the same origin when that call works. Loading this page never sends a chat completion by itself; the two actions below can.
 - Environment loops: a status dot per environment (green: last check read the cluster and found nothing; orange: it read the cluster and found something; red: it could not read the cluster; gray: no check yet), trust, last schedule success, whether a schedule is due, and the newest `health` or `tick` action from `memory/`. Click a row's "Last action" line to expand its own Findings list, pulled straight from that run's outbox report.
 - **Run a health check now**: pick an environment and run the same read-only path as `node src/cli.mjs health --cluster <name>`, from the page. It writes to the outbox and records the action, same as the CLI. The model is skipped here by default, so this returns in a few seconds regardless of how long the local model would take.
+- **Reconnect**: shown only when at least one environment has a `connect` command (see [Reach a cluster that needs a tunnel](#reach-a-cluster-that-needs-a-tunnel)). Pick an environment and it runs that command, then shows what the script printed.
 - **Ask the harness**: a question box with an environment dropdown, or `*` for every configured environment. It is a deterministic search over the *latest completed* health check's own "What was observed" and "Findings" lines for the chosen environment(s) &mdash; it never runs kubectl itself, so run a check first for fresh data. A question naming a specific resource (a connector, topic, or pod name) is matched on that name; a question of only ordinary words (e.g. "are there any warnings") is matched more loosely and literally (no stemming: "warnings" will not match a line that says "Warning"). When a local model is reached, it restates the matched lines in a sentence; the matched lines themselves are always shown too, and stay authoritative. Use the popup window ("Open in a window" next to the heading) to type without the main page's 15s refresh ever interrupting you. Asking gives the local model up to 10 minutes before giving up, longer than the CLI's 30s, since oMLX can legitimately take a while on constrained hardware and a chat question is something you are actively waiting on.
 - Open Jiras: off until `JIRA_BASE_URL`, `JIRA_EMAIL`, and `JIRA_API_TOKEN` are set. Then one `POST /rest/api/3/search/jql`. Optional `JIRA_JQL` overrides the default assignee filter. Create an API token in Atlassian account security settings. Do not read Chrome cookies or cache.
 - Slack drafts: every `outbox/slack-*.md` with `Status: not sent`. **Mark reviewed** rewrites that line to `Status: reviewed`. It does not post to Slack.
@@ -149,6 +151,38 @@ Edit `config/clusters.json`. The file is a list of environments. `clusters` is a
 Leave `schemaRegistryUrl` empty until you want a `GET /subjects` probe. `bootstrapServers` is how a `kafka-*` admin command is tied to this environment. `mcp` is the Pi MCP server id whose tools use this trust. The file is gitignored.
 
 A `kubectl get kafkaconnect` or `kubectl get kafkaconnector` command still goes through the write gate like any other kubectl read: `read-only` and `ask` both allow it, since it's a `get`. Nothing extra to configure there.
+
+## Reach a cluster that needs a tunnel
+
+Some clusters are only reachable after your own script runs: a bastion tunnel, an IAP port-forward, a VPN check. Give that environment a `connect` block and the harness will run it on request:
+
+```json
+{
+  "name": "stg",
+  "kubeContext": "gke_stg-example-123456_us-central1_stg-example-cluster-gke",
+  "connect": {
+    "command": "/Users/me/gitlab-projects/activate-connection/activate_connection.sh",
+    "args": ["-project", "stg-example-123456"],
+    "timeoutMs": 180000
+  }
+}
+```
+
+`command` is an absolute path to an executable and `args` is its argument list. `timeoutMs` is optional and defaults to 120000. Omit `connect` for an environment that needs nothing.
+
+Run it from the CLI, or with **Reconnect** on the dashboard:
+
+```bash
+node src/cli.mjs connect --cluster stg
+```
+
+What it does and does not do:
+
+- It is run with `execFile`, so `command` and `args` are an argv array and never a shell line. Chaining, pipes, and expansion in `args` are not interpreted.
+- It runs only when you ask. `tick`, `health`, and the schedules never call it, because a tunnel script may need an interactive login the first time and a cron run cannot answer it.
+- It is not part of the write gate. The gate classifies kubectl and Kafka commands, and this is your own local script, so what it may do is whatever you would let that script do from your terminal. Point it only at a script you trust.
+- The output is shown to you and nothing else reads it. Success or failure is recorded in `memory/` as a `connect` action, with the output left out.
+- If the script needs a login, run it once by hand first. The dashboard cannot answer a prompt.
 
 ## Trust per environment
 
