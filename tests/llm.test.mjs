@@ -56,3 +56,26 @@ test("a local model that cannot be reached does not throw", async () => {
   assert.equal(result.used, false);
   assert.match(result.reason, /not reached/);
 });
+
+test("timeoutMs is forwarded to AbortSignal.timeout, defaulting to 30s", async () => {
+  const seen = [];
+  const original = AbortSignal.timeout;
+  AbortSignal.timeout = (ms) => {
+    seen.push(ms);
+    return original.call(AbortSignal, ms);
+  };
+  try {
+    await summarize("facts", {
+      baseUrl: "http://127.0.0.1:11434/v1",
+      fetchImpl: async () => ({ ok: true, json: async () => ({ choices: [{ message: { content: "ok" } }] }) }),
+    });
+    await summarize("facts", {
+      baseUrl: "http://127.0.0.1:11434/v1",
+      timeoutMs: 10 * 60_000,
+      fetchImpl: async () => ({ ok: true, json: async () => ({ choices: [{ message: { content: "ok" } }] }) }),
+    });
+  } finally {
+    AbortSignal.timeout = original;
+  }
+  assert.deepEqual(seen, [30_000, 600_000]);
+});

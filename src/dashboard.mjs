@@ -557,9 +557,14 @@ export async function answerQuestion(options) {
     return result.matches.map((line) => `${result.environment}: ${line}`);
   });
   const packet = [`Question: ${question}`, "Facts from the most recent completed check per environment:", ...factLines.map((line) => `- ${line}`)].join("\n");
+  // A chat question is something a person is actively waiting on, unlike a
+  // scheduled tick, so give the local model much longer than the CLI's 30s
+  // default before giving up -- oMLX can legitimately take minutes on this
+  // Mac. The packet here is capped to a handful of matched lines (see
+  // searchLines), so this is "oMLX is slow" latency, not "a huge prompt".
   const model = noLlm
     ? { used: false, text: "", reason: "Skipped with --no-llm." }
-    : await summarize(packet, llm ?? {});
+    : await summarize(packet, { timeoutMs: 10 * 60_000, ...(llm ?? {}) });
 
   return { question, environment: wantAll ? "*" : environment, results, model };
 }

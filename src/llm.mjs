@@ -25,6 +25,7 @@ export async function summarize(packet, options = {}) {
 
   const fetchImpl = options.fetchImpl ?? globalThis.fetch;
   const apiKey = options.apiKey ?? process.env.LOCAL_LLM_API_KEY ?? "";
+  const timeoutMs = options.timeoutMs ?? 30_000;
   const root = baseUrl.replace(/\/$/, "");
   const headers = { "content-type": "application/json" };
   if (apiKey) headers.authorization = `Bearer ${apiKey}`;
@@ -46,7 +47,7 @@ export async function summarize(packet, options = {}) {
         ],
       }),
       redirect: "error",
-      signal: AbortSignal.timeout(30_000),
+      signal: AbortSignal.timeout(timeoutMs),
     });
   } catch (error) {
     const timedOut = error?.name === "TimeoutError" || error?.name === "AbortError";
