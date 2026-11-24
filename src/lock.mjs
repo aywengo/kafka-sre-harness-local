@@ -55,13 +55,15 @@ export async function readLoopLock(file, { now = new Date(), staleMs = DEFAULT_S
   if (!file) return null;
   const holder = await readHolder(file);
   if (!holder || isStale(holder, now, staleMs)) return null;
-  return { owner: holder.owner, pid: holder.pid, at: holder.at };
+  return { owner: holder.owner, pid: holder.pid, at: holder.at, environment: holder.environment ?? "" };
 }
 
-export async function acquireLoopLock(file, { owner, now = new Date(), staleMs = DEFAULT_STALE_MS } = {}) {
+// environment says which one is being read, so the dashboard can show that row
+// as running. Empty means "whatever is due" (tick) or not about one environment.
+export async function acquireLoopLock(file, { owner, environment = "", now = new Date(), staleMs = DEFAULT_STALE_MS } = {}) {
   await mkdir(path.dirname(file), { recursive: true });
   const token = randomBytes(8).toString("hex");
-  const body = JSON.stringify({ owner, pid: process.pid, at: now.toISOString(), token });
+  const body = JSON.stringify({ owner, environment, pid: process.pid, at: now.toISOString(), token });
 
   for (let attempt = 0; attempt < 2; attempt += 1) {
     try {

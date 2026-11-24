@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { dueSchedules, evaluateSchedules, resolveSchedules, runDue } from "../src/schedule.mjs";
-import { DEFAULT_EVERY, dueSlackMs, formatWarsaw } from "../src/time.mjs";
+import { DEFAULT_EVERY, dueSlackMs, formatWarsaw, isOverdue, nextDueAt, relativeAge, warsawClock } from "../src/time.mjs";
 
 const schedules = [
   { id: "health", every: "15m", cluster: "demo" },
@@ -156,4 +156,38 @@ test("a corrupt last-run stamp is reported for that schedule only", () => {
   );
   assert.deepEqual(due.map((item) => item.id), ["ok"]);
   assert.match(errors[0].error, /Bad last-run timestamp for bad-stamp/);
+});
+
+test("nextDueAt says when a schedule is next due, by the same rule as isDue", () => {
+  const now = new Date("2026-11-24T05:50:00Z");
+  // Slack included: a 15-minute schedule last run at 05:45:00.565 is due from 05:59:00.565.
+  assert.equal(nextDueAt({ every: "15m" }, "2026-11-24T05:45:00.565Z", now).toISOString(), "2026-11-24T05:59:00.565Z");
+  assert.equal(nextDueAt({ every: "15m" }, null, now).toISOString(), now.toISOString(), "never run: due now");
+  assert.equal(nextDueAt({ every: "15m" }, "2026-11-24T05:00:00Z", now).toISOString(), now.toISOString(), "past due: now");
+  // dailyAt 07:30 Warsaw is 06:30 UTC in November.
+  assert.equal(nextDueAt({ dailyAt: "07:30" }, null, now).toISOString(), "2026-11-24T06:30:00.000Z");
+  assert.equal(nextDueAt({ dailyAt: "07:30" }, "2026-11-24T06:31:00Z", new Date("2026-11-24T07:00:00Z")).toISOString(), "2026-11-25T06:30:00.000Z", "already ran today: tomorrow");
+  assert.equal(nextDueAt({ dailyAt: "07:30" }, "2026-11-23T06:31:00Z", new Date("2026-11-24T07:00:00Z")).toISOString(), "2026-11-24T07:00:00.000Z", "missed today's slot: now");
+});
+
+test("isOverdue flags a schedule whose last success is older than twice its interval", () => {
+  const now = new Date("2026-11-24T06:00:00Z");
+  assert.equal(isOverdue({ every: "15m" }, "2026-11-24T05:31:00Z", now), false);
+  assert.equal(isOverdue({ every: "15m" }, "2026-11-24T05:29:00Z", now), true);
+  assert.equal(isOverdue({ every: "15m" }, null, now), false, "never run is due, not overdue");
+  assert.equal(isOverdue({ every: "1h" }, "2026-11-24T04:30:00Z", now), false);
+  assert.equal(isOverdue({ dailyAt: "07:30" }, "2026-11-22T06:30:00Z", now), true);
+  assert.equal(isOverdue({ every: "15m" }, "not-a-date", now), false);
+});
+
+test("relativeAge and warsawClock are short and read at a glance", () => {
+  const now = new Date("2026-11-24T06:00:00Z");
+  assert.equal(relativeAge("2026-11-24T05:59:40Z", now), "just now");
+  assert.equal(relativeAge("2026-11-24T05:57:00Z", now), "3 min ago");
+  assert.equal(relativeAge("2026-11-24T03:00:00Z", now), "3 h ago");
+  assert.equal(relativeAge("2026-11-20T06:00:00Z", now), "4 d ago");
+  assert.equal(relativeAge("", now), "");
+  assert.equal(relativeAge("garbage", now), "");
+  assert.equal(warsawClock(new Date("2026-11-24T06:00:00Z")), "07:00");
+  assert.equal(warsawClock(new Date("2026-07-24T06:00:00Z")), "08:00", "summer time");
 });

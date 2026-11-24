@@ -317,7 +317,7 @@ Real routes stay in config/clusters.json and config/schedules.json.
     if (!flags.cluster) throw new Error("connect needs --cluster.");
     const config = await loadJson(flagPath(flags, "config", "config/clusters.json"));
     const environment = resolveCluster(config, flags.cluster);
-    const result = await withLoopLock(lockFile(flags), "connect", () => runConnect(environment));
+    const result = await withLoopLock(lockFile(flags), "connect", () => runConnect(environment), { environment: environment.name });
     process.stdout.write(result.stdout);
     if (result.stderr) process.stderr.write(result.stderr);
     await remember(flags, {
@@ -408,7 +408,7 @@ Real routes stay in config/clusters.json and config/schedules.json.
       cluster: flags.cluster,
       text: "Scheduled Strimzi health check.",
       playbook: "strimzi-health",
-    }, { ...flags, "probe-registry": true, memoryKind: "health" }, targets));
+    }, { ...flags, "probe-registry": true, memoryKind: "health" }, targets), { environment: String(flags.cluster) });
     return;
   }
 

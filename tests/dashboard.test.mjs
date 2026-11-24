@@ -10,6 +10,8 @@ import {
   probeModels,
   modelState,
   harnessSummary,
+  codeFreshness,
+  readReport,
   fetchOpenJiras,
   findingsCountFrom,
   severityOf,
@@ -33,7 +35,9 @@ import {
   renderChatPage,
 } from "../src/dashboard.mjs";
 import { readFile as readFileRaw } from "node:fs/promises";
-import { addAgentNote, appendDecision, appendFlag, listOpenFlags } from "../src/memory.mjs";
+import { addAgentNote, appendAck, appendDecision, appendFlag, listActiveAcks, listOpenFlags } from "../src/memory.mjs";
+import { causeKey } from "../src/findings.mjs";
+import { utimes } from "node:fs/promises";
 
 const NOW = new Date("2026-11-20T18:00:00.000Z");
 
@@ -177,31 +181,30 @@ test("the Models pane is just the model's name and a green or red state", () => 
     harness: { node: "v20", clusters: "ok", schedules: "ok", state: "ok", memory: "ok", outbox: "ok", slackToken: false, kubectl: true },
     loops: [], jira: { configured: false, reason: "unset" }, drafts: [], flags: [], proposals: [],
   };
-  const pane = (models) => {
+  const render = (models) => {
     const html = renderDashboard({ ...base, models });
-    const match = html.match(/<h2>Models<\/h2>([\s\S]*?)<\/section>/);
-    assert.ok(match, "the Models pane is present");
-    return match[1];
+    const match = html.match(/<p class="model-state"[\s\S]*?<\/p>/);
+    assert.ok(match, "the model line is present");
+    return { html, line: match[0] };
   };
 
-  const green = pane({ configured: true, reason: "", model: "kafka-sre-27b", present: true, models: ["kafka-sre-27b", "gemma-4", "qwen"] });
-  assert.match(green, /class="dot badge-ok"/);
-  assert.match(green, /aria-label="OK"/);
-  assert.match(green, /kafka-sre-27b/);
-  assert.equal(green.includes("gemma-4"), false, "the server's other models are not listed");
-  assert.equal(/Available|Load|<ul>|<h3>/.test(green), false, "no lists or sub-headings");
+  const green = render({ configured: true, reason: "", model: "kafka-sre-27b", present: true, models: ["kafka-sre-27b", "gemma-4", "qwen"] });
+  assert.match(green.line, /class="dot badge-ok"/);
+  assert.match(green.line, /aria-label="OK"/);
+  assert.match(green.line, /kafka-sre-27b/);
+  assert.equal(green.html.includes("gemma-4"), false, "the server's other models are not listed anywhere");
+  assert.equal(/Available|<h3>Load/.test(green.html), false, "no model lists");
 
-  const red = pane({ configured: true, reason: "Models HTTP 401.", model: "kafka-sre-27b", present: false, models: [] });
-  assert.match(red, /class="dot badge-bad"/);
-  assert.match(red, /aria-label="Failing"/);
-  assert.match(red, /title="Models HTTP 401\."/, "why it is red is on hover, not on the page");
-  assert.equal(red.includes("Models HTTP 401.</"), false, "the reason is not printed in the pane");
+  const red = render({ configured: true, reason: "Models HTTP 401.", model: "kafka-sre-27b", present: false, models: [] });
+  assert.match(red.line, /class="dot badge-bad"/);
+  assert.match(red.line, /aria-label="Failing"/);
+  assert.match(red.line, /title="Models HTTP 401\."/, "why it is red is on hover, not on the page");
+  assert.equal(red.line.includes("Models HTTP 401.</"), false, "the reason is not printed");
 
-  const gray = pane({ configured: false, reason: "LOCAL_LLM_BASE_URL is unset.", model: "local", present: false, models: [] });
-  assert.match(gray, /class="dot badge-unknown"/);
-  assert.match(gray, /No model configured/);
+  const gray = render({ configured: false, reason: "LOCAL_LLM_BASE_URL is unset.", model: "local", present: false, models: [] });
+  assert.match(gray.line, /class="dot badge-unknown"/);
+  assert.match(gray.line, /No model configured/);
 });
-
 test("jira stays skipped until credentials exist and then uses search/jql", async () => {
   const skipped = await fetchOpenJiras({}, async () => {
     throw new Error("should not call");
@@ -386,8 +389,10 @@ test("renderDashboard puts an Elaborate button on every finding, wired to the ri
   // Elaborate re-checks the cluster before asking, so the answer is never
   // stuck reading whatever was cached before this finding (or before a code
   // change to what gets summarized) existed.
-  assert.match(html, /querySelectorAll\(".elaborate-btn"\)/);
-  assert.match(html, /fetch\("\/api\/check"/);
+  assert.match(html, /\[".elaborate-btn", elaborateFinding\]/);
+  const elaborate = html.slice(html.indexOf("async function elaborateFinding"), html.indexOf("async function acknowledgeCause"));
+  assert.match(elaborate, /postJson\("\/api\/check", \{ cluster: environment \}\)/, "it re-checks the cluster before asking");
+  assert.ok(elaborate.indexOf('postJson("/api/check"') < elaborate.indexOf("window.open"), "the check comes first");
 });
 
 test("renderDashboard shows the Open Jiras pane once Jira is configured", () => {
@@ -717,26 +722,108 @@ test("a held loop lock makes Run and Reconnect answer 409, shows in status, and 
   }
 });
 
-test("the page holds its auto-reload while an action runs, and after it so output can be read", () => {
-  const html = renderDashboard({
-    at: NOW.toISOString(),
-    when: "2026-11-20T18:00:00+00:00",
+// The page's own client code between two marker comments, so a test runs what
+// the browser runs rather than a copy of it.
+function pageBlock(html, name) {
+  const script = [...html.matchAll(/<script>([\s\S]*?)<\/script>/g)].map((m) => m[1]).find((text) => text.includes(`// <${name}>`));
+  assert.ok(script, `the page carries the ${name} code`);
+  return script.slice(script.indexOf(`// <${name}>`), script.indexOf(`// </${name}>`));
+}
+
+// A <div data-live> region's own markup, nesting-aware.
+function liveRegion(html, name) {
+  const open = `<div data-live="${name}">`;
+  let at = html.indexOf(open);
+  assert.ok(at !== -1, `region ${name} exists`);
+  const start = at + open.length;
+  let depth = 1;
+  let i = start;
+  while (depth > 0) {
+    const nextOpen = html.indexOf("<div", i);
+    const nextClose = html.indexOf("</div>", i);
+    if (nextOpen !== -1 && nextOpen < nextClose) { depth += 1; i = nextOpen + 4; } else { depth -= 1; i = nextClose + 6; }
+  }
+  return html.slice(start, i - 6);
+}
+
+function pageFor(extra = {}) {
+  return renderDashboard({
+    at: NOW.toISOString(), when: "2026-11-20T18:00:00+00:00",
     harness: { node: "v20", clusters: "ok", schedules: "ok", state: "ok", memory: "ok", outbox: "ok", slackToken: false, kubectl: true },
-    models: { configured: false, reason: "x", model: "local", models: [], load: [] },
-    loops: [{ environment: "stg", trust: "ask", scheduleId: "", lastSuccess: "", due: false, last: null }],
-    jira: { configured: false, reason: "unset" },
-    drafts: [], flags: [], proposals: [],
-    connectableEnvironments: ["stg"],
-    loopLock: null,
+    models: { configured: false, reason: "x", model: "local", present: false, models: [] },
+    loops: [{
+      environment: "stg", trust: "ask", scheduleId: "stg-health", cadence: "every 15m", lastSuccess: "", due: false,
+      last: { at: "2026-11-20T17:45:00.000Z", ok: true, summary: "strimzi-health live findings 1", findings: ["KafkaConnector a-b tasks not ready: task-0 FAILED"] },
+    }],
+    jira: { configured: false, reason: "unset" }, drafts: [], flags: [], proposals: [],
+    connectableEnvironments: ["stg"], loopLock: null,
+    ...extra,
   });
-  const script = [...html.matchAll(/<script>([\s\S]*?)<\/script>/g)].map((m) => m[1]).join("\n");
-  new Function(script);
-  assert.match(script, /if \(actionsInFlight > 0 \|\| Date\.now\(\) < holdReloadUntil\) return;/);
-  // Every slow action begins and ends one: check, connect, elaborate.
-  assert.equal((script.match(/beginAction\(\);/g) ?? []).length, 3);
-  assert.equal((script.match(/endAction\(\);/g) ?? []).length, 3);
+}
+
+test("the page never reloads itself; forms, chat and their output sit outside the parts it swaps", () => {
+  const html = pageFor();
+  assert.equal(html.includes("location.reload"), false);
+  assert.match(html, /<span data-live="updated">Updated /, "the header's time is a live part too");
+  const regions = ["status", "loops", "knowledge", "drafts"];
+  const swapped = regions.map((name) => liveRegion(html, name)).join("\n");
+  for (const kept of ['id="ask-form"', 'id="check-form"', 'id="connect-form"', 'id="check-result"', 'id="connect-result"', 'id="chat-log"']) {
+    assert.equal(swapped.includes(kept), false, `${kept} must not be replaced by a live update`);
+    assert.equal(html.includes(kept), true, `${kept} is on the page`);
+  }
+  // The row buttons are inside a swapped part, so they must not rely on being bound one by one.
+  assert.equal(liveRegion(html, "loops").includes('class="elaborate-btn"'), true);
+  assert.equal(/querySelectorAll\("\.(elaborate|flag)-btn"\)\.forEach/.test(html), false);
+  for (const delegated of ['[".elaborate-btn", elaborateFinding]', '[".flag-btn", flagFinding]', '[".ack-btn", acknowledgeCause]', '[".unack-btn", liftAcknowledgement]', '["button[data-draft]", reviewDraft]']) {
+    assert.equal(html.includes(delegated), true, delegated);
+  }
 });
 
+test("a live update replaces only the live parts, restores open panes, and waits while an action runs", async () => {
+  const code = pageBlock(pageFor(), "live");
+  const element = (live, innerHTML) => ({ live, innerHTML, getAttribute: () => live });
+  const loops = element("loops", "old loops");
+  const status = element("status", "same status");
+  const stranger = element("unknown", "not on this page");
+  const fresh = [element("loops", "new loops"), element("status", "same status"), stranger];
+  const restored = [];
+  const fetched = [];
+  const run = (state) => new Function(
+    "document", "location", "fetch", "DOMParser", "restoreOpen", "setInterval", "state",
+    `${code}; state.liveUpdate = liveUpdate; let actionsInFlight = 0; return liveUpdate;`.replace("let actionsInFlight = 0;", ""),
+  );
+  const env = {
+    document: {
+      hidden: false,
+      addEventListener() {},
+      querySelector: (selector) => ({ '[data-live="loops"]': loops, '[data-live="status"]': status })[selector] ?? null,
+    },
+    location: { pathname: "/", search: "" },
+    fetch: async (url) => { fetched.push(url); return { ok: true, text: async () => "<html>" }; },
+    DOMParser: class { parseFromString() { return { querySelectorAll: () => fresh }; } },
+    restoreOpen: (root) => restored.push(root.live),
+  };
+  // actionsInFlight lives in the page's outer script; give the block its own.
+  const make = (inFlight) => new Function(
+    "document", "location", "fetch", "DOMParser", "restoreOpen", "setInterval",
+    `let actionsInFlight = ${inFlight};\n${code}\nreturn liveUpdate;`,
+  )(env.document, env.location, env.fetch, env.DOMParser, env.restoreOpen, () => 0);
+
+  await make(1)();
+  assert.equal(fetched.length, 0, "no update while an action is in flight");
+
+  env.document.hidden = true;
+  await make(0)();
+  assert.equal(fetched.length, 0, "no update while the tab is hidden");
+  env.document.hidden = false;
+
+  await make(0)();
+  assert.deepEqual(fetched, ["/"]);
+  assert.equal(loops.innerHTML, "new loops", "a changed part is replaced");
+  assert.equal(status.innerHTML, "same status");
+  assert.deepEqual(restored, ["loops"], "only the replaced part is touched, and its panes are restored");
+  void run;
+});
 test("the dashboard uses each environment's cadence for the due badge and shows it", async () => {
   const paths = await fixture();
   await writeFile(paths.configPath, JSON.stringify({
@@ -1152,66 +1239,273 @@ test("the Harness pane opens itself and says what is wrong when something is fai
   assert.match(pane, /clusters\.json<\/span><span class="badge badge-bad">missing/);
 });
 
-test("expanded panes are remembered across the page's 15s reload", () => {
-  const loops = [{
-    environment: "stg", trust: "ask", scheduleId: "stg-health", lastSuccess: "", due: false,
-    last: { at: "2026-11-20T17:45:00.000Z", ok: true, summary: "strimzi-health live findings 1", findings: ["KafkaConnector a-b tasks not ready: task-0 FAILED"] },
-  }];
-  const html = harnessPage(HEALTHY, loops);
-  assert.match(html, /<details class="findings" data-persist="findings:stg:stg-health">/);
-
-  // Run the page's own restore code against a minimal DOM and a real-ish
-  // localStorage, across a simulated reload.
-  const marker = 'document.querySelectorAll("details[data-persist]")';
-  // The page has two scripts (the chat panel's own, and the main one); take the one with the restore code.
-  const script = [...html.matchAll(/<script>([\s\S]*?)<\/script>/g)].map((m) => m[1]).find((text) => text.includes(marker));
-  assert.ok(script, "the page carries the restore code");
-  const restore = script.slice(script.indexOf(marker));
-  // The forEach closes at four-space indent; the toggle handler inside it closes at six.
-  const closing = "\n    });\n";
-  const code = restore.slice(0, restore.indexOf(closing) + closing.length);
-  assert.ok(code.includes("localStorage.setItem"), "extracted the whole handler, not a fragment");
-
+test("only panes the user opens or closes are remembered, and they come back after an update", () => {
+  const code = pageBlock(pageFor(), "persist");
   const store = new Map();
   const localStorage = { getItem: (k) => (store.has(k) ? store.get(k) : null), setItem: (k, v) => store.set(k, v) };
-  const makeDetails = (key, open) => {
-    const listeners = {};
-    return { open, getAttribute: () => key, addEventListener: (type, fn) => { listeners[type] = fn; }, fire: (type) => listeners[type]() };
+  const listeners = {};
+  const details = [];
+  const document = {
+    addEventListener: (type, fn) => { listeners[type] = fn; },
+    querySelectorAll: () => details,
   };
-  const load = (details) => new Function("document", "localStorage", code)(
-    { querySelectorAll: () => details }, localStorage,
-  );
+  const { restoreOpen } = new Function("document", "localStorage", `${code}\nreturn { restoreOpen };`)(document, localStorage);
+  const makeDetails = (key, open) => ({ open, dataset: {}, parentElement: null, hasAttribute: (a) => a === "data-persist", getAttribute: () => key });
+  const summaryOf = (el) => ({ closest: () => ({ parentElement: el }) });
+  const userToggles = (el) => {
+    listeners.click({ target: summaryOf(el) });
+    el.open = !el.open;
+    listeners.toggle({ target: el });
+  };
 
-  // First load: nothing saved, the server's default stands.
-  const first = makeDetails("harness", false);
-  load([first]);
-  assert.equal(first.open, false);
+  // The server opens the Harness pane because something failed. That toggle
+  // is not the user's, so nothing is saved.
+  const harness = makeDetails("harness", true);
+  listeners.toggle({ target: harness });
+  assert.equal(store.size, 0, "a default is not saved as a choice");
 
-  // The user opens it. The toggle handler saves that.
-  first.open = true;
-  first.fire("toggle");
-  assert.equal(store.get("kafka-sre-open:harness"), "1");
+  // The user closes it: saved.
+  userToggles(harness);
+  assert.equal(store.get("kafka-sre-open:harness"), "0");
 
-  // The page reloads: a fresh element comes back closed, and is reopened.
-  const afterReload = makeDetails("harness", false);
-  load([afterReload]);
-  assert.equal(afterReload.open, true, "an opened pane stays open after the reload");
+  // An update swaps in a fresh, server-opened pane; the user's choice wins.
+  const fresh = makeDetails("harness", true);
+  details.splice(0, details.length, fresh);
+  restoreOpen(document);
+  assert.equal(fresh.open, false);
 
-  // A pane the server opened (something failing) that the user then closed stays closed.
-  const failing = makeDetails("harness", true);
-  store.delete("kafka-sre-open:harness");
-  load([failing]);
-  assert.equal(failing.open, true, "with nothing saved the server's open state stands");
-  failing.open = false;
-  failing.fire("toggle");
-  const reloadedFailing = makeDetails("harness", true);
-  load([reloadedFailing]);
-  assert.equal(reloadedFailing.open, false, "the user's choice beats the server's default");
+  // The user opens a findings list; it survives the next swap.
+  const findings = makeDetails("findings:stg:stg-health", false);
+  userToggles(findings);
+  const findingsAgain = makeDetails("findings:stg:stg-health", false);
+  details.splice(0, details.length, findingsAgain);
+  restoreOpen(document);
+  assert.equal(findingsAgain.open, true);
 
-  // Panes are independent of each other.
-  const other = makeDetails("findings:stg:stg-health", false);
-  load([other]);
-  assert.equal(other.open, false);
+  // A pane nobody touched keeps the server's default.
+  const untouched = makeDetails("cause:stg:x", false);
+  details.splice(0, details.length, untouched);
+  restoreOpen(document);
+  assert.equal(untouched.open, false);
+});
+// ---- dashboard proposals: groups, change, age/next, running, links, acks, notices ----
+
+const LINES_A = "KafkaConnector vt02-a Ready condition missing, connector state RUNNING, tasks not ready: task-0 FAILED: java.lang.IllegalStateException: Cannot perform union operation on two fields having different datatypes. Field name is 'lines' and datatypes are 'RECORD' and 'STRING'.";
+const LINES_B = LINES_A.replace("vt02-a", "vt02-b");
+const FLAGS_C = LINES_A.replace("vt02-a", "vt02-c").replace("'lines'", "'flags'");
+
+async function writeCheck(paths, name, lines) {
+  const file = path.join(paths.outboxPath, name);
+  await writeFile(file, ["# Triage demo", "", "## Findings", "", ...(lines.length ? lines.map((line) => `- ${line}`) : ["- No failing condition was present in the collected facts."]), "", "## Not checked", ""].join("\n"), "utf8");
+  return file;
+}
+
+// demo: a check at 17:30 (A, B), a failed read at 17:40, a check at 17:45 (A, C).
+async function historyFixture() {
+  const paths = await fixture();
+  const older = await writeCheck(paths, "demo-strimzi-health-1730.md", [LINES_A, LINES_B]);
+  const latest = await writeCheck(paths, "demo-strimzi-health-1745.md", [LINES_A, FLAGS_C]);
+  const elsewhere = path.join(path.dirname(paths.outboxPath), "not-the-outbox.md");
+  await writeFile(elsewhere, "## Findings\n\n- No failing condition was present in the collected facts.\n", "utf8");
+  const rows = [
+    { at: "2026-11-20T17:30:00.000Z", kind: "tick", source: "cli", environment: "demo", ok: true, summary: "strimzi-health live findings 2", ref: older },
+    { at: "2026-11-20T17:40:00.000Z", kind: "health", source: "cli", environment: "demo", ok: false, summary: "strimzi-health unread findings 0", ref: "" },
+    { at: "2026-11-20T17:45:00.000Z", kind: "tick", source: "cli", environment: "demo", ok: true, summary: "strimzi-health live findings 2", ref: latest },
+    { at: "2026-11-20T17:50:00.000Z", kind: "health", source: "cli", environment: "prod", ok: true, summary: "strimzi-health live findings 0", ref: elsewhere },
+  ];
+  await writeFile(path.join(paths.memoryPath, "actions", "2026-11", "log.jsonl"), rows.map((row) => JSON.stringify(row)).join("\n") + "\n", "utf8");
+  return paths;
+}
+
+const QUIET = { env: {}, fetchImpl: async () => { throw new Error("quiet"); } };
+
+test("each environment shows what changed since its previous successful check", async () => {
+  const paths = await historyFixture();
+  const status = await collectStatus({ ...paths, now: NOW, ...QUIET });
+  const demo = status.loops.find((row) => row.environment === "demo");
+  assert.equal(demo.previous.at, "2026-11-20T17:30:00.000Z", "the failed read at 17:40 is skipped");
+  assert.deepEqual(demo.last.added, [FLAGS_C]);
+  assert.deepEqual(demo.last.resolved, [LINES_B]);
+  assert.equal(demo.last.groups.length, 2);
+  assert.equal(demo.last.report, "demo-strimzi-health-1745.md");
+
+  const prod = status.loops.find((row) => row.environment === "prod");
+  assert.equal(prod.last.report, "", "a report outside the outbox is not linked");
+  assert.equal(prod.previous, null);
+
+  const html = renderDashboard(status);
+  assert.match(html, /<span class="badge badge-warn">\+1 new<\/span>/);
+  assert.match(html, /title="vt02-b">1 resolved<\/span> <span class="dim">since 18:30<\/span>/);
+  assert.match(html, /<span class="badge badge-warn">new<\/span> vt02-c/);
+  assert.match(html, /2 findings · 2 causes/);
+  assert.match(html, /<a href="\/report\?name=demo-strimzi-health-1745\.md"/);
+});
+
+test("rows say how long ago they were checked and when they run next, rounded up to the tick", async () => {
+  const paths = await historyFixture();
+  const at = new Date("2026-11-20T17:50:00Z");
+  const status = await collectStatus({ ...paths, now: at, ...QUIET });
+  const demo = status.loops.find((row) => row.environment === "demo");
+  // Last success 17:45 + 15m - 60s slack = 17:59.
+  assert.equal(demo.nextAt, "2026-11-20T17:59:00.000Z");
+  assert.equal(demo.due, false);
+  assert.equal(demo.overdue, false);
+  const html = renderDashboard(status);
+  assert.match(html, /title="2026-11-20T17:45:00\.000Z">5 min ago<\/span>/);
+  assert.match(html, /next 18:59/, "on the Warsaw clock");
+
+  // Once that moment passes, it is due now rather than "next" in the past.
+  const due = await collectStatus({ ...paths, now: NOW, ...QUIET });
+  assert.equal(due.loops.find((row) => row.environment === "demo").due, true);
+  assert.match(renderDashboard(due), /<span class="badge badge-warn">due now<\/span>/);
+
+  // Two intervals without a success: overdue.
+  const late = await collectStatus({ ...paths, now: new Date("2026-11-20T18:30:00Z"), ...QUIET });
+  assert.equal(late.loops.find((row) => row.environment === "demo").overdue, true);
+  assert.match(renderDashboard(late), />overdue<\/span>/);
+});
+
+test("a row shows running while a loop holds the lock for it", async () => {
+  const paths = await historyFixture();
+  const lockPath = path.join(path.dirname(paths.configPath), "loop.lock");
+  const { acquireLoopLock } = await import("../src/lock.mjs");
+
+  const health = await acquireLoopLock(lockPath, { owner: "health", environment: "demo" });
+  let status = await collectStatus({ ...paths, lockPath, now: NOW, ...QUIET });
+  assert.equal(status.loops.find((row) => row.environment === "demo").running, true);
+  assert.equal(status.loops.find((row) => row.environment === "prod").running, false);
+  const html = renderDashboard(status);
+  assert.match(html, /<span class="badge badge-warn">running<\/span>/);
+  assert.match(html, /A loop is running: health on demo/);
+  await health.release();
+
+  // A tick names no environment: it is running whatever is due.
+  const tick = await acquireLoopLock(lockPath, { owner: "tick" });
+  status = await collectStatus({ ...paths, lockPath, now: new Date("2026-11-20T18:10:00Z"), ...QUIET });
+  const demo = status.loops.find((row) => row.environment === "demo");
+  assert.equal(demo.due, true);
+  assert.equal(demo.running, true);
+  await tick.release();
+});
+
+test("an acknowledged cause is greyed, stops counting toward the colour, and can be lifted", async () => {
+  const paths = await historyFixture();
+  const key = causeKey(FLAGS_C);
+  await appendAck(paths.memoryPath, { environment: "demo", key, label: "flags", reason: "owned upstream", by: "rome" }, NOW);
+
+  const status = await collectStatus({ ...paths, now: NOW, ...QUIET });
+  const demo = status.loops.find((row) => row.environment === "demo");
+  const acked = demo.last.groups.find((group) => group.key === key);
+  assert.equal(acked.ack.reason, "owned upstream");
+  assert.equal(demo.last.activeCount, 1, "only the unacknowledged finding counts");
+  assert.equal(demo.last.acknowledgedCount, 1);
+  assert.equal(severityOf(demo), "warn", "one finding is still unacknowledged");
+
+  const html = renderDashboard(status);
+  assert.match(html, /<details class="cause acked"/);
+  assert.match(html, /acknowledged<\/span> by rome until 2026-11-27: owned upstream <button type="button" class="unack-btn"/);
+  assert.match(html, /2 findings · 2 causes, 1 acknowledged/);
+
+  // Acknowledge the other cause too: the environment goes green.
+  await appendAck(paths.memoryPath, { environment: "demo", key: causeKey(LINES_A), label: "lines", reason: "also upstream" }, NOW);
+  const all = await collectStatus({ ...paths, now: NOW, ...QUIET });
+  assert.equal(severityOf(all.loops.find((row) => row.environment === "demo")), "ok");
+
+  // An acknowledgement in another environment does not apply here.
+  const other = await fixture();
+  await appendAck(other.memoryPath, { environment: "prod", key, reason: "x" }, NOW);
+  assert.equal((await listActiveAcks(other.memoryPath, NOW))[0].environment, "prod");
+});
+
+test("Slack drafts are hidden unless Slack is in use", () => {
+  const base = { harness: { ...HEALTHY } };
+  assert.equal(pageFor(base).includes("<h2>Slack drafts</h2>"), false);
+  assert.equal(pageFor({ harness: { ...HEALTHY, slackToken: true } }).includes("<h2>Slack drafts</h2>"), true);
+  const waiting = pageFor({ drafts: [{ file: "slack-C1-1.md", when: "w", kind: "mention", conversation: "c", message: "m" }] });
+  assert.equal(waiting.includes("<h2>Slack drafts</h2>"), true, "drafts already waiting are shown even with no token");
+});
+
+test("the page warns when the running code is older than the code on disk", async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), "kafka-sre-code-"));
+  const file = path.join(dir, "x.mjs");
+  await writeFile(file, "export {};\n", "utf8");
+  const started = new Date("2026-11-20T10:00:00Z");
+  await utimes(file, new Date("2026-11-20T09:00:00Z"), new Date("2026-11-20T09:00:00Z"));
+  assert.deepEqual(await codeFreshness(started, dir), { stale: false, changedAt: "" });
+  await utimes(file, new Date("2026-11-20T11:00:00Z"), new Date("2026-11-20T11:00:00Z"));
+  assert.deepEqual(await codeFreshness(started, dir), { stale: true, changedAt: "2026-11-20T11:00:00.000Z" });
+  assert.deepEqual(await codeFreshness(null, dir), { stale: false, changedAt: "" }, "off when the start time is unknown");
+  assert.deepEqual(await codeFreshness(started, path.join(dir, "missing")), { stale: false, changedAt: "" });
+
+  assert.match(pageFor({ code: { stale: true, changedAt: "2026-11-20T11:00:00.000Z" } }), /running code from before a change at 12:00\. Restart it/);
+  assert.equal(pageFor({ code: { stale: false } }).includes('class="notice"'), false);
+});
+
+test("the report route serves only report files from the outbox", async () => {
+  const paths = await historyFixture();
+  await writeFile(path.join(paths.outboxPath, "x.md"), "## Findings\n\n- <script>alert(1)</script>\n", "utf8");
+  assert.match(await readReport(paths.outboxPath, "demo-strimzi-health-1745.md"), /vt02-c/);
+  for (const bad of ["../clusters.json", "../not-the-outbox.md", "a/b.md", "x.txt", "slack-C1-200.000100.md", "", ".md"]) {
+    await assert.rejects(() => readReport(paths.outboxPath, bad), (error) => error.status === 400, bad);
+  }
+  await assert.rejects(() => readReport(paths.outboxPath, "nope.md"), (error) => error.status === 404);
+
+  const server = createDashboardServer({ host: "127.0.0.1", paths, ...QUIET, now: () => NOW, startedAt: null });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const { port } = server.address();
+  try {
+    const ok = await fetch(`http://127.0.0.1:${port}/report?name=x.md`);
+    assert.equal(ok.status, 200);
+    assert.equal(ok.headers.get("x-content-type-options"), "nosniff");
+    const page = await ok.text();
+    assert.match(page, /&lt;script&gt;alert\(1\)&lt;\/script&gt;/, "the report is escaped, not rendered");
+    assert.equal(page.includes("<script>alert(1)"), false);
+    assert.equal((await fetch(`http://127.0.0.1:${port}/report?name=..%2Fclusters.json`)).status, 400);
+    assert.equal((await fetch(`http://127.0.0.1:${port}/report?name=nope.md`)).status, 404);
+    assert.equal((await fetch(`http://127.0.0.1:${port}/favicon.ico`)).status, 204, "no 404 in the browser console");
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+  }
+});
+
+test("acknowledge and lift through the routes, recorded with who and why", async () => {
+  const paths = await historyFixture();
+  const server = createDashboardServer({ host: "127.0.0.1", paths, ...QUIET, now: () => NOW, startedAt: null });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const { port } = server.address();
+  const post = async (route, body) => {
+    const response = await fetch(`http://127.0.0.1:${port}${route}`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
+    return { status: response.status, body: await response.json() };
+  };
+  const key = causeKey(FLAGS_C);
+  try {
+    const ack = await post("/api/ack", { environment: "demo", key, label: "flags conflict", reason: "owned by the producer team" });
+    assert.equal(ack.status, 200);
+    assert.equal(ack.body.until, "2026-11-27T18:00:00.000Z");
+    let status = await (await fetch(`http://127.0.0.1:${port}/api/status`)).json();
+    assert.equal(status.loops.find((row) => row.environment === "demo").last.activeCount, 1);
+
+    const log = await readFileRaw(path.join(paths.memoryPath, "actions", "2026-11", "log.jsonl"), "utf8");
+    assert.match(log, /"kind":"ack".*acknowledged flags conflict/);
+
+    assert.equal((await post("/api/unack", { environment: "demo", key })).status, 200);
+    status = await (await fetch(`http://127.0.0.1:${port}/api/status`)).json();
+    assert.equal(status.loops.find((row) => row.environment === "demo").last.activeCount, 2);
+
+    for (const [body, reason] of [
+      [{ environment: "*", key, reason: "r" }, /one environment/],
+      [{ environment: "ghost", key, reason: "r" }, /Unknown environment/],
+      [{ environment: "demo", key, reason: "" }, /needs a reason/],
+      [{ environment: "demo", key: "", reason: "r" }, /at most 600/],
+      [{ environment: "demo", key, reason: "r", days: 90 }, /1 to 30 days/],
+    ]) {
+      const refused = await post("/api/ack", body);
+      assert.equal(refused.status, 400, JSON.stringify(body));
+      assert.match(refused.body.reason, reason);
+    }
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+  }
 });
 
 test("POST /api/check runs a health check and returns the report", async () => {
