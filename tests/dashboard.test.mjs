@@ -25,6 +25,8 @@ import {
   findingNoteLabel,
   parseAgentNotes,
   recordNote,
+  notePacket,
+  NOTE_SYSTEM_PROMPT,
   extractSection,
 } from "../src/dashboard.mjs";
 import { decodePrefill } from "../src/debug.mjs";
@@ -1875,7 +1877,7 @@ test("no route answers a page on another origin or a rebinding host", async () =
   });
   try {
     const body = { environment: "stg", key: lines.key, cluster: "stg", kind: "gap", title: "t", detail: "d", reason: "r", file: "slack-A1-1.md" };
-    for (const route of ["/api/ack", "/api/unack", "/api/note", "/api/dismiss", "/api/llm", "/api/curate", "/api/review", "/api/check", "/api/connect", "/api/bundle", "/api/dig", "/api/debug"]) {
+    for (const route of ["/api/ack", "/api/unack", "/api/note", "/api/dismiss", "/api/llm", "/api/curate", "/api/suggest-note", "/api/review", "/api/check", "/api/connect", "/api/bundle", "/api/dig", "/api/debug"]) {
       assert.equal(await post(route, body), 403, `${route} refuses a page on another origin`);
     }
     // Nothing happened: no acknowledgement, no note.
@@ -2225,5 +2227,123 @@ test("the Curate button is offered only with open flags and a model, and is wire
     const script = [...html.matchAll(/<script>([\s\S]*?)<\/script>/g)].map((m) => m[1]).join("\n");
     new Function(script);
     for (const needle of ["modelAction", 'route: "/api/curate"', '[".curate-btn", curateWithModel]']) assert.equal(script.includes(needle), true, needle);
+  });
+});
+
+test("Suggest a note gives the model the finding and what is already recorded, and nothing else", () => {
+  const line = "KafkaConnector vt02-a (east-connect) Ready condition missing, connector state RUNNING, tasks not ready: task-0 FAILED: java.lang.IllegalStateException: Cannot perform union. Field name is 'flags' and datatypes are 'A' and 'B'.";
+  const packet = notePacket({
+    environment: "stg",
+    lines: [line, line, line, line],
+    context: {
+      decisions: [{ at: "2026-11-20T10:00:00.000Z", title: "stg connectors read-only", decision: "Do not restart them.", because: "Fixed upstream." }],
+      notes: [{ at: "2026-11-21T10:00:00.000Z", text: "vt02-a: owned by team A,\nexpected until Friday." }],
+    },
+  });
+  assert.match(packet, /^Environment: stg/);
+  assert.equal((packet.match(/^- KafkaConnector vt02-a/gm) ?? []).length, 3, "at most three lines of the finding");
+  assert.match(packet, /The cause, as the harness groups it: IllegalStateException: Cannot perform union\. Field name is 'flags'/);
+  assert.match(packet, /What has already been recorded for this environment \(it may be out of date\):/);
+  assert.match(packet, /- Decision \(2026-11-20\): stg connectors read-only: Do not restart them\. Because Fixed upstream\./);
+  assert.match(packet, /- Note \(2026-11-21\): vt02-a: owned by team A, expected until Friday\./, "a note is flattened to one line");
+  assert.match(packet, /Write the note\.$/);
+  assert.match(notePacket({ environment: "stg", lines: [line] }), /Nothing has been recorded yet for this environment\./);
+  // The instructions hold the model to the facts, and say what it must not do.
+  for (const rule of ["Use only the facts you are given", "If something is not known, say that it is not known", "Do not suggest commands", "do not invent causes, owners, tickets or dates", "At most three sentences"]) {
+    assert.equal(NOTE_SYSTEM_PROMPT.includes(rule), true, rule);
+  }
+});
+
+test("Suggest a note asks the model about one finding and returns a draft, never saving it", async () => {
+  const { paths } = await bundleFixture();
+  await appendDecision(paths.memoryPath, { topic: "infra", title: "stg connectors read-only", decision: "Do not restart them.", because: "Fixed upstream.", environment: "stg" }, NOW);
+  await appendDecision(paths.memoryPath, { topic: "infra", title: "prod window", decision: "Changes only on Tuesdays.", because: "Change board.", environment: "prod" }, NOW);
+  const model = stubModelServer({ answer: "vt02-b fails to write to BigQuery. It is not known who owns it. The token is xoxb-1234567890-abcdef." });
+  await withDashboard(paths, { env: MODEL_ENV, fetchImpl: model.fetchImpl }, async ({ post }) => {
+    const ok = await post("/api/suggest-note", { environment: "stg", resource: "vt02-b (east-connect)" });
+    assert.equal(ok.status, 200);
+    assert.match(ok.body.text, /^vt02-b fails to write to BigQuery\. It is not known who owns it\./);
+    assert.equal(ok.body.text.includes("xoxb-"), false, "the model's words are scrubbed like any note");
+
+    assert.equal(model.calls.length, 1);
+    const sent = model.calls[0].body;
+    assert.equal(sent.messages[0].content, NOTE_SYSTEM_PROMPT, "the task's own instructions, not the note-taker prompt");
+    assert.equal(sent.max_tokens, 300);
+    assert.match(sent.messages[1].content, /Environment: stg/);
+    assert.match(sent.messages[1].content, /vt02-b \(east-connect\)/);
+    assert.match(sent.messages[1].content, /stg connectors read-only: Do not restart them/);
+    assert.equal(sent.messages[1].content.includes("prod window"), false, "another environment's decision is not shown to the model");
+    await assert.rejects(() => readFileRaw(path.join(paths.memoryPath, "agent.md"), "utf8"), /ENOENT/, "a suggestion is not saved");
+  });
+});
+
+test("Suggest a note says plainly what went wrong, and a long answer is cut", async () => {
+  const { paths } = await bundleFixture();
+  const model = stubModelServer({ answer: "x".repeat(1500) });
+  await withDashboard(paths, { env: MODEL_ENV, fetchImpl: model.fetchImpl }, async ({ post }) => {
+    assert.equal((await post("/api/suggest-note", { environment: "stg", resource: "vt02-b (east-connect)" })).body.text.length, 1000, "a draft is short");
+    const gone = await post("/api/suggest-note", { environment: "stg", resource: "not-a-finding (east-connect)" });
+    assert.equal(gone.status, 404);
+    assert.match(gone.body.reason, /no longer in the latest check of stg/);
+    assert.equal((await post("/api/suggest-note", { environment: "ghost", resource: "x" })).status, 400);
+    assert.match((await post("/api/suggest-note", { environment: "*", resource: "x" })).body.reason, /about one environment/);
+    assert.equal(model.calls.length, 1, "none of those reached the model");
+  });
+
+  const down = stubModelServer({ fail: true });
+  await withDashboard(paths, { env: MODEL_ENV, fetchImpl: down.fetchImpl }, async ({ post }) => {
+    const result = await post("/api/suggest-note", { environment: "stg", resource: "vt02-b (east-connect)" });
+    assert.equal(result.status, 502);
+    assert.match(result.body.reason, /Local model was not reached/);
+  });
+
+  await withDashboard(paths, { env: {}, fetchImpl: async () => { throw new Error("quiet"); } }, async ({ post }) => {
+    const none = await post("/api/suggest-note", { environment: "stg", resource: "vt02-b (east-connect)" });
+    assert.equal(none.status, 400);
+    assert.match(none.body.reason, /No model is configured/);
+  });
+
+  // An environment that has never been checked has no finding to write about.
+  const fresh = await fixture();
+  await writeFile(fresh.configPath, JSON.stringify({ environments: [{ name: "quiet", kubeContext: "k" }] }), "utf8");
+  await withDashboard(fresh, { env: MODEL_ENV, fetchImpl: stubModelServer().fetchImpl }, async ({ post }) => {
+    const noCheck = await post("/api/suggest-note", { environment: "quiet", resource: "x" });
+    assert.equal(noCheck.status, 404);
+    assert.match(noCheck.body.reason, /no completed check of quiet/);
+  });
+});
+
+test("Suggest a note shares the one model request at a time", async () => {
+  const { paths } = await bundleFixture();
+  let release;
+  const gate = new Promise((resolve) => { release = resolve; });
+  const model = stubModelServer({ gate });
+  await withDashboard(paths, { env: MODEL_ENV, fetchImpl: model.fetchImpl }, async ({ post }) => {
+    const running = post("/api/suggest-note", { environment: "stg", resource: "vt02-b (east-connect)" });
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    const other = await post("/api/suggest-note", { environment: "stg", resource: "vt02-b (east-connect)" });
+    assert.equal(other.status, 409);
+    release();
+    assert.equal((await running).status, 200);
+  });
+});
+
+test("the note button opens a dialog with a Suggest button only when there is a model, and the prompt box is gone", async () => {
+  const paths = await fixture();
+  await withDashboard(paths, { env: MODEL_ENV, fetchImpl: stubModelServer().fetchImpl }, async ({ page }) => {
+    const html = await page();
+    assert.match(html, /<dialog id="note-dialog" class="note-dialog">/);
+    assert.match(html, /<button type="button" id="note-suggest" class="ai-btn"/);
+    const script = [...html.matchAll(/<script>([\s\S]*?)<\/script>/g)].map((m) => m[1]).join("\n");
+    new Function(script);
+    for (const needle of ['postJson("/api/suggest-note"', 'postJson("/api/note"', "noteDialog.showModal()"]) assert.equal(script.includes(needle), true, needle);
+    const noteFinding = script.slice(script.indexOf("function noteFinding"), script.indexOf('document.getElementById("note-cancel")'));
+    assert.equal(noteFinding.includes("window.prompt"), false, "a note is written in the dialog, not a prompt box");
+    for (const region of ["status", "loops", "knowledge", "drafts"]) assert.equal(liveRegion(html, region).includes('id="note-dialog"'), false, `the dialog is outside the ${region} part, which the page swaps`);
+  });
+  await withDashboard(paths, { env: {}, fetchImpl: async () => { throw new Error("quiet"); } }, async ({ page }) => {
+    const html = await page();
+    assert.match(html, /<dialog id="note-dialog"/, "the dialog is there for a plain note");
+    assert.equal(html.includes('id="note-suggest"'), false, "but with no model there is nothing to suggest");
   });
 });
