@@ -336,3 +336,20 @@ test("a note can be tagged with an environment, and only a plain name is accepte
   }
   assert.equal((await readFile(path.join(dir, "agent.md"), "utf8")).includes("injected"), false);
 });
+
+test("curate handles at most the limit it is given, says which are drafts, and leaves the rest open", async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), "kafka-sre-curate-limit-"));
+  for (let i = 0; i < 5; i += 1) {
+    await appendFlag(dir, { kind: "gap", title: `flag number ${i}`, detail: "d" }, new Date(NOW.getTime() + i * 1000));
+  }
+  const first = await curateFlags(dir, { now: NOW, noLlm: true, limit: 3 });
+  assert.equal(first.length, 3);
+  assert.deepEqual(first.map((item) => item.draft), [true, true, true], "no model, so placeholders, so drafts");
+  assert.equal((await listOpenFlags(dir)).filter((flag) => flag.status === "open").length, 2, "two are still open");
+
+  const second = await curateFlags(dir, { now: NOW, llm: modelThatWrites("1. Read the topic sizes."), limit: 3 });
+  assert.equal(second.length, 2, "only what was left");
+  assert.deepEqual(second.map((item) => item.draft), [false, false], "steps a model wrote are not drafts");
+  assert.equal((await listOpenFlags(dir)).filter((flag) => flag.status === "open").length, 0);
+  assert.deepEqual(await curateFlags(dir, { now: NOW, noLlm: true, limit: 3 }), [], "nothing left to do");
+});

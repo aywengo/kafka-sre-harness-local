@@ -10,7 +10,7 @@ import { listEnvironments } from "./environments.mjs";
 import { buildBundle, fetchTrace, namespaceFor } from "./bundle.mjs";
 import { buildDebugPrompt, debugUrl, loadDebugConfig } from "./debug.mjs";
 import { launchDig, loadDigConfig } from "./dig.mjs";
-import { environmentProfile, probeEnv, resolveLlm, writeSelection } from "./models.mjs";
+import { environmentProfile, probeEnv, resolveLlm, summarizeOptions, writeSelection } from "./models.mjs";
 import { loadSlackConfig } from "./slack-source.mjs";
 import { diffFindings, groupFamilies, groupFindings, resourceLabel, resourceNameFrom, resourceQualifier } from "./findings.mjs";
 import { isLocalModelUrl } from "./llm.mjs";
@@ -19,6 +19,7 @@ import {
   appendAck,
   appendAction,
   addAgentNote,
+  curateFlags,
   dismissFlag,
   listActiveAcks,
   listOpenFlags,
@@ -575,6 +576,7 @@ export async function collectStatus(options = {}) {
     llm: {
       options: llm.profiles.map((profile) => ({ name: profile.name, label: profile.label, model: profile.model })),
       selected: llm.profile?.name ?? "",
+      available: Boolean(llm.profile) && !llm.error,
       how: llm.how,
       error: llm.error,
     },
@@ -779,6 +781,24 @@ async function llmStatus(paths, env) {
     const fallback = environmentProfile(env);
     return { profiles: fallback ? [fallback] : [], profile: fallback, how: "the LOCAL_LLM_* variables", error: error.message || "llm.json is wrong" };
   }
+}
+
+// The model for a task that the person asked for, or an error that says what is
+// missing. These tasks (curating flags, drafting a note, a digest, tidying notes)
+// run when a button is pressed, never on their own.
+async function modelForTask(paths, env) {
+  const llm = await llmStatus(paths, env);
+  if (llm.error) throw Object.assign(new Error(`config/llm.json is wrong: ${llm.error}`), { status: 400 });
+  if (!llm.profile) throw Object.assign(new Error("No model is configured. Set LOCAL_LLM_BASE_URL in .env, or list models in config/llm.json."), { status: 400 });
+  return llm.profile;
+}
+
+// What a model task is given: the chosen model's own settings, a longer wait than
+// a report summary gets (a person is waiting on purpose, and a big local model
+// can take a minute), and the task's own instructions in place of the note-taker
+// prompt. The model's own system prompt in llm.json is for report summaries.
+export function taskModelOptions(profile, { systemPrompt, maxTokens = 600, fetchImpl } = {}) {
+  return { ...summarizeOptions(profile), systemPrompt, maxTokens, timeoutMs: profile.timeoutMs ?? 120_000, ...(fetchImpl ? { fetchImpl } : {}) };
 }
 
 // Where the Slack source is set: beside the environments file, unless told.
@@ -1159,10 +1179,12 @@ const DASHBOARD_STYLE = `
     button[type="submit"]:hover { filter: brightness(1.08); color: #fff; background: var(--accent); }
     .model-state select { font: inherit; font-size: .88rem; font-weight: 600; padding: 0 .2rem; border: none; background: transparent; color: var(--text); max-width: 22rem; cursor: pointer; }
     .model-state select:focus { outline: 2px solid var(--accent); outline-offset: 2px; border-radius: 4px; }
+    .pane-actions { margin: .2rem 0 .6rem; }
+    .ai-btn { font-size: .8rem; padding: .3rem .75rem; border-radius: 9px; color: var(--accent); border-color: var(--accent); background: var(--accent-bg); }
     .env-actions { display: inline-flex; gap: .3rem; margin-left: .35rem; }
     .icon-btn { display: inline-flex; align-items: center; justify-content: center; width: 1.9rem; height: 1.9rem; padding: 0; font-size: 1.05rem; line-height: 1; border-radius: 8px; color: var(--muted); background: transparent; border: 1px solid var(--border); }
     .icon-btn:hover:not(:disabled) { color: var(--accent); border-color: var(--accent); background: var(--accent-bg); }
-    .action-output { margin-top: 1rem; padding: .8rem 1rem; background: var(--surface); border: 1px solid var(--border); border-left: 4px solid var(--border-strong); border-radius: 12px; box-shadow: var(--shadow); }
+    .action-output { position: fixed; right: 1.25rem; bottom: 1.25rem; z-index: 20; width: min(560px, calc(100vw - 2.5rem)); max-height: 70vh; overflow: auto; padding: .8rem 1rem; background: var(--surface); border: 1px solid var(--border); border-left: 4px solid var(--border-strong); border-radius: 12px; box-shadow: var(--shadow); }
     .action-output.ok { border-left-color: var(--ok); }
     .action-output.bad { border-left-color: var(--bad); }
     .action-head { display: flex; align-items: center; gap: .75rem; }
@@ -1450,6 +1472,7 @@ export function renderDashboard(status) {
   // token set, drafts waiting, or a poll recorded.
   const slackOff = status.slackSource?.source === "off";
   const showDrafts = !slackOff && (Boolean(harness.slackToken) || status.drafts.length > 0 || Boolean(status.slackSource) || Boolean(status.slack));
+  const openFlagCount = (status.flags ?? []).filter((row) => row.status === "open").length;
   const dismissButton = (id, title) => `<button type="button" class="dismiss-btn" data-id="${escapeHtml(id)}" title="${escapeHtml(title)}">Dismiss</button>`;
   const flagRows = (status.flags ?? []).length
     ? status.flags.map((row) => `<tr><td><span class="badge badge-warn">${escapeHtml(row.status)}</span></td><td>${escapeHtml(row.kind)}</td><td>${escapeHtml(row.title)}${row.environment ? ` <span class="dim">· ${escapeHtml(row.environment)}</span>` : ""}</td><td><code>${escapeHtml(row.id)}</code></td><td>${dismissButton(row.id, "Close this flag without making a skill of it. A proposal made from it is moved aside, not deleted.")}</td></tr>`).join("")
@@ -1546,11 +1569,12 @@ export function renderDashboard(status) {
           <tbody>${flagRows}</tbody>
         </table>
         <h3>Proposals</h3>
+        ${openFlagCount > 0 && status.llm?.available ? `<p class="pane-actions"><button type="button" class="ai-btn curate-btn" title="Turn up to three open flags into skill proposals, with the steps written by the model (${escapeHtml(status.llm.how ?? "")}). It can take a minute or more for each. Nothing is accepted: you still read a proposal and accept it from the command line.">✦ Curate with the model <span class="dim">(${openFlagCount} open)</span></button></p>` : ""}
         <table>
           <thead><tr><th>Id</th><th>Target</th><th>Title</th><th></th></tr></thead>
           <tbody>${proposalRows}</tbody>
         </table>
-        <p class="meta">Turn open flags into proposals with <code>node src/cli.mjs memory curate</code>; accept one with <code>node src/cli.mjs memory accept &lt;id&gt;</code>.</p>
+        <p class="meta">Turn open flags into proposals with the button above or <code>node src/cli.mjs memory curate</code>; accept one with <code>node src/cli.mjs memory accept &lt;id&gt;</code>.</p>
       </div>
       <div>
         <h3>Decisions</h3>
@@ -1672,6 +1696,40 @@ export function renderDashboard(status) {
       outputResult.textContent = body || "";
       outputResult.hidden = !body;
       outputBox.hidden = false;
+    }
+    // A button that asks the model for something runs through here: the panel says
+    // it is working, every model button waits, and updates pause until it is done.
+    async function modelAction(button, { title, working, route, body, describe }) {
+      const buttons = [...document.querySelectorAll(".ai-btn")];
+      buttons.forEach((b) => { b.disabled = true; });
+      beginAction();
+      showAction(title, working, "");
+      try {
+        const { response, result } = await postJson(route, body);
+        if (!response.ok || !result.ok) showAction(title, \`Failed: \${result.reason || response.status}\`, "bad");
+        else describe(result);
+      } catch (error) {
+        showAction(title, \`Failed: \${error.message}\`, "bad");
+      } finally {
+        buttons.forEach((b) => { b.disabled = false; });
+        endAction();
+        liveUpdate();
+      }
+    }
+    function curateWithModel(button) {
+      return modelAction(button, {
+        title: "Curate with the model",
+        working: "Writing proposals. The model can take a minute or more for each flag…",
+        route: "/api/curate",
+        body: {},
+        describe: (result) => {
+          const lines = result.created.map((item) => \`\${item.draft ? "DRAFT  " : "ready  "}\${item.target}\`).join("\\n");
+          const notes = [\`\${result.created.length} proposal(s) written\`];
+          if (result.drafts) notes.push(\`\${result.drafts} still a draft because the model did not answer\`);
+          if (result.remaining) notes.push(\`\${result.remaining} flag(s) left, press again for the next\`);
+          showAction("Curate with the model", notes.join("; ") + ".", result.drafts ? "bad" : "ok", lines + "\\n\\nRead a proposal in memory/proposals/ and accept it with: node src/cli.mjs memory accept <id>");
+        },
+      });
     }
     async function environmentAction(button, kind) {
       const environment = button.getAttribute("data-environment") || "";
@@ -1889,6 +1947,7 @@ export function renderDashboard(status) {
     }
     const DELEGATED = [
       [".note-btn", noteFinding],
+      [".curate-btn", curateWithModel],
       [".check-btn", (button) => environmentAction(button, "check")],
       [".connect-btn", (button) => environmentAction(button, "connect")],
       [".dismiss-btn", dismissKnowledge],
@@ -1950,6 +2009,18 @@ export function createDashboardServer(options) {
   // When this process started, to notice code that changed since. A test can
   // pass its own; leaving it out turns the notice off.
   const startedAt = options.startedAt === undefined ? new Date() : options.startedAt;
+  // The model answers one request at a time: a second click while one is running
+  // is told so, instead of queueing behind it on a server that is already busy.
+  let modelBusy = false;
+  const withModel = async (task) => {
+    if (modelBusy) throw Object.assign(new Error("The model is busy with another request. Try again when it finishes."), { status: 409 });
+    modelBusy = true;
+    try {
+      return await task();
+    } finally {
+      modelBusy = false;
+    }
+  };
   const server = http.createServer(async (req, res) => {
     try {
       const url = new URL(req.url || "/", `http://${host}`);
@@ -2211,6 +2282,29 @@ export function createDashboardServer(options) {
         } catch (error) {
           res.writeHead(400, { "content-type": "application/json" });
           res.end(JSON.stringify({ ok: false, reason: error.message || "could not record" }));
+        }
+        return;
+      }
+      if (req.method === "POST" && url.pathname === "/api/curate") {
+        try {
+          const result = await withModel(async () => {
+            const profile = await modelForTask(paths, options.env ?? process.env);
+            const before = (await listOpenFlags(paths.memoryPath)).filter((flag) => flag.status === "open");
+            if (before.length === 0) throw Object.assign(new Error("There are no open flags to curate."), { status: 400 });
+            // Some at a time: each is a call to the model, and the page is waiting.
+            const created = await curateFlags(paths.memoryPath, {
+              now: options.now?.() ?? new Date(),
+              limit: 3,
+              llm: taskModelOptions(profile, { systemPrompt: undefined, maxTokens: 600, fetchImpl: options.fetchImpl }),
+            });
+            const after = (await listOpenFlags(paths.memoryPath)).filter((flag) => flag.status === "open");
+            return { created: created.map((item) => ({ id: item.id, target: item.target, draft: item.draft })), drafts: created.filter((item) => item.draft).length, remaining: after.length };
+          });
+          res.writeHead(200, { "content-type": "application/json" });
+          res.end(JSON.stringify({ ok: true, ...result }));
+        } catch (error) {
+          res.writeHead(error.status ?? 400, { "content-type": "application/json" });
+          res.end(JSON.stringify({ ok: false, reason: error.message || "could not curate" }));
         }
         return;
       }
