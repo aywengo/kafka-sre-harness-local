@@ -30,6 +30,7 @@ import {
 import { decodePrefill } from "../src/debug.mjs";
 import { readFile as readFileRaw } from "node:fs/promises";
 import { addAgentNote, appendAck, appendDecision, appendFlag, curateFlags, listActiveAcks, listOpenFlags } from "../src/memory.mjs";
+import { readSelection } from "../src/models.mjs";
 import { causeKey } from "../src/findings.mjs";
 import { utimes } from "node:fs/promises";
 
@@ -1874,7 +1875,7 @@ test("no route answers a page on another origin or a rebinding host", async () =
   });
   try {
     const body = { environment: "stg", key: lines.key, cluster: "stg", kind: "gap", title: "t", detail: "d", reason: "r", file: "slack-A1-1.md" };
-    for (const route of ["/api/ack", "/api/unack", "/api/note", "/api/dismiss", "/api/review", "/api/check", "/api/connect", "/api/bundle", "/api/dig", "/api/debug"]) {
+    for (const route of ["/api/ack", "/api/unack", "/api/note", "/api/dismiss", "/api/llm", "/api/review", "/api/check", "/api/connect", "/api/bundle", "/api/dig", "/api/debug"]) {
       assert.equal(await post(route, body), 403, `${route} refuses a page on another origin`);
     }
     // Nothing happened: no acknowledgement, no note.
@@ -1959,4 +1960,87 @@ test("a cause bundle carries the decisions and notes recorded for its environmen
   assert.equal(markdown.includes("xoxb-"), false, "a secret in a note does not leave with the bundle");
   assert.match(markdown, /Note, [\d-]+, stg: vt02-a: owned by team A, expected until Friday\./, "a note for this environment says so");
   assert.equal(markdown.includes("prod-only note"), false, "another environment's note is left out");
+});
+
+test("the Model chip is a dropdown when several models are configured, and the choice is saved and followed", async () => {
+  const paths = await fixture();
+  const llmFile = path.join(path.dirname(paths.configPath), "llm.json");
+  const stateFile = path.join(path.dirname(paths.statePath), "llm-selection.json");
+  const env = { LOCAL_LLM_BASE_URL: "http://127.0.0.1:9000/v1", LOCAL_LLM_MODEL: "from-env" };
+  const probed = [];
+  const fetchImpl = async (url) => {
+    probed.push(String(url));
+    const ids = { 8000: ["big"], 11434: ["small"], 9000: ["from-env"] }[new URL(url).port] ?? [];
+    return { ok: true, status: 200, async json() { return { data: ids.map((id) => ({ id })) }; } };
+  };
+  const server = createDashboardServer({ host: "127.0.0.1", paths, env, fetchImpl, now: () => NOW, startedAt: null });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const { port } = server.address();
+  const page = async () => (await (await fetch(`http://127.0.0.1:${port}/`)).text());
+  const choose = async (body, raw) => {
+    const response = await fetch(`http://127.0.0.1:${port}/api/llm`, { method: "POST", headers: { "content-type": "application/json" }, body: raw ?? JSON.stringify(body) });
+    return { status: response.status, body: await response.json() };
+  };
+  const chip = (html) => html.match(/<p class="model-state"[\s\S]*?<\/p>/)[0];
+  const selectedOption = (html) => /<option value="([^"]+)" selected>/.exec(chip(html))?.[1];
+  try {
+    // No llm.json: the environment's model alone, so no dropdown, as it has always been.
+    const alone = chip(await page());
+    assert.equal(alone.includes("<select"), false);
+    assert.match(alone, /from-env/);
+
+    await writeFile(llmFile, JSON.stringify({ default: "omlx", models: [
+      { name: "omlx", label: "oMLX", baseUrl: "http://127.0.0.1:8000/v1", model: "big" },
+      { name: "ollama", baseUrl: "http://127.0.0.1:11434/v1", model: "small" },
+    ] }), "utf8");
+    const html = await page();
+    assert.match(chip(html), /<select id="model-select" aria-label="Model to use"/);
+    assert.deepEqual([...chip(html).matchAll(/<option value="([^"]+)"/g)].map((m) => m[1]), ["omlx", "ollama", "env"], "the file's models, then the environment's as the fallback");
+    assert.match(chip(html), /oMLX · big/);
+    assert.match(chip(html), /Environment \(LOCAL_LLM_\*\) · from-env/);
+    assert.equal(selectedOption(html), "omlx", "the file's default");
+    assert.equal(probed.at(-1).startsWith("http://127.0.0.1:8000/v1/models"), true, "the status checks the model in use");
+
+    // Choosing one is saved, used by the status, and offered as the selected one.
+    assert.deepEqual((await choose({ name: "ollama" })).body, { ok: true, selected: "ollama" });
+    assert.equal(await readSelection(stateFile), "ollama");
+    // The choice is its own file. Here the config and the state share a folder, as they can when
+    // --config and --state are given from one place, and saving a choice must leave the models alone.
+    assert.notEqual(stateFile, llmFile);
+    assert.equal(JSON.parse(await readFileRaw(llmFile, "utf8")).models.length, 2, "saving a choice does not touch the list of models");
+    const after = await page();
+    assert.equal(selectedOption(after), "ollama");
+    assert.equal(probed.at(-1).startsWith("http://127.0.0.1:11434/v1/models"), true, "the status now checks the chosen model");
+    assert.deepEqual((await choose({ name: "env" })).body, { ok: true, selected: "env" }, "the environment's model can be chosen too");
+
+    // Refused: an unknown name, a bad body. The saved choice is left as it was.
+    const unknown = await choose({ name: "ghost" });
+    assert.equal(unknown.status, 400);
+    assert.match(unknown.body.reason, /Unknown model "ghost"\. Choose one of: omlx, ollama, env/);
+    assert.equal((await choose(null, "{not json")).status, 400);
+    assert.equal(await readSelection(stateFile), "env");
+
+    // A config that is wrong is reported, the fallback model keeps working, and nothing can be chosen.
+    await writeFile(llmFile, JSON.stringify({ models: [{ name: "a", baseUrl: "nope" }] }), "utf8");
+    const broken = await page();
+    assert.match(broken, /<span class="badge badge-bad">llm\.json is wrong<\/span>/);
+    assert.equal(chip(broken).includes("<select"), false, "only the fallback is left to show");
+    assert.match(chip(broken), /from-env/);
+    const refused = await choose({ name: "env" });
+    assert.equal(refused.status, 400);
+    assert.match(refused.body.reason, /config\/llm\.json is wrong/);
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+  }
+});
+
+test("the page script wires the dropdown: updates wait while it is open, and a change is posted", async () => {
+  const paths = await fixture();
+  const status = await collectStatus({ ...paths, now: NOW, env: {}, fetchImpl: async () => { throw new Error("quiet"); } });
+  const html = renderDashboard(status);
+  const script = [...html.matchAll(/<script>([\s\S]*?)<\/script>/g)].map((m) => m[1]).join("\n");
+  new Function(script);
+  for (const needle of ['event.target.id === "model-select"', 'postJson("/api/llm"', '"focusin"', '"focusout"']) {
+    assert.equal(script.includes(needle), true, needle);
+  }
 });

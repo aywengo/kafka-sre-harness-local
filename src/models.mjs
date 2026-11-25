@@ -1,0 +1,183 @@
+import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
+import path from "node:path";
+
+// Which model the harness talks to. Several can be set in config/llm.json and
+// one chosen (from the dashboard's Model chip, or `--llm <name>` on a command);
+// the choice is kept in .state/llm-selection.json, a different file from this config
+// so that saving a choice can never overwrite the list of models;
+// the LOCAL_LLM_* variables stay as the model to fall back on, so a setup with no
+// config file works exactly as it always has.
+//
+//   { "default": "omlx",
+//     "models": [
+//       { "name": "omlx", "label": "oMLX (local)", "baseUrl": "http://127.0.0.1:8000/v1",
+//         "model": "my-model", "apiKeyEnv": "OMLX_API_KEY", "timeoutSeconds": 600 },
+//       { "name": "ollama", "baseUrl": "http://127.0.0.1:11434/v1", "model": "qwen" }
+//     ] }
+//
+// An API key is never written in the file. A model names the environment
+// variable that holds it (apiKeyEnv), so the key stays in .env with the others,
+// and a model with no apiKeyEnv sends no key, rather than some other model's.
+//
+// Which one is used, in order: the one chosen (saved in .state/llm-selection.json), the
+// file's "default", the LOCAL_LLM_* variables, then the first model in the file.
+
+export const ENV_PROFILE = "env";
+const NAME = /^[A-Za-z0-9][A-Za-z0-9._-]{0,40}$/;
+const ENV_NAME = /^[A-Za-z_][A-Za-z0-9_]{0,63}$/;
+
+// The config, or null when there is none (the environment is then the only
+// model). A file that exists but is wrong throws, saying what to fix.
+export async function loadLlmConfig(file) {
+  let raw;
+  try {
+    raw = await readFile(file, "utf8");
+  } catch (error) {
+    if (error?.code === "ENOENT") return null;
+    throw error;
+  }
+  let value;
+  try {
+    value = JSON.parse(raw);
+  } catch {
+    throw new Error(`${file} is not valid JSON.`);
+  }
+  return normalizeLlmConfig(value);
+}
+
+export function normalizeLlmConfig(value) {
+  if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error("llm config must be an object.");
+  if (value.enabled === false) return null;
+  if (!Array.isArray(value.models) || value.models.length === 0) throw new Error('llm config needs "models": a list with at least one model.');
+  const seen = new Set();
+  const models = value.models.map((entry, index) => {
+    const where = `llm config model ${index + 1}`;
+    if (!entry || typeof entry !== "object" || Array.isArray(entry)) throw new Error(`${where} must be an object.`);
+    if ("apiKey" in entry) throw new Error(`${where}: do not put an API key in the file. Put it in .env and name the variable with "apiKeyEnv".`);
+    const name = String(entry.name ?? "");
+    if (!NAME.test(name)) throw new Error(`${where} needs a "name" of letters, digits, dots, dashes or underscores.`);
+    if (name === ENV_PROFILE) throw new Error(`${where}: the name "${ENV_PROFILE}" is the LOCAL_LLM_* variables; pick another.`);
+    if (seen.has(name)) throw new Error(`llm config has two models named "${name}".`);
+    seen.add(name);
+    let url;
+    try {
+      url = new URL(String(entry.baseUrl ?? ""));
+    } catch {
+      throw new Error(`llm config model "${name}" needs "baseUrl", such as "http://127.0.0.1:8000/v1".`);
+    }
+    if (!/^https?:$/.test(url.protocol)) throw new Error(`llm config model "${name}": "baseUrl" must be http or https.`);
+    if (url.username || url.password) throw new Error(`llm config model "${name}": "baseUrl" must not contain a user name or password.`);
+    if (entry.apiKeyEnv !== undefined && !ENV_NAME.test(String(entry.apiKeyEnv))) throw new Error(`llm config model "${name}": "apiKeyEnv" is the name of an environment variable, such as "OMLX_API_KEY".`);
+    const seconds = entry.timeoutSeconds ?? undefined;
+    if (seconds !== undefined && (!Number.isFinite(seconds) || seconds < 1 || seconds > 3600)) throw new Error(`llm config model "${name}": "timeoutSeconds" must be between 1 and 3600.`);
+    if (entry.systemPrompt !== undefined && typeof entry.systemPrompt !== "string") throw new Error(`llm config model "${name}": "systemPrompt" must be text.`);
+    return {
+      name,
+      label: String(entry.label ?? name).slice(0, 80),
+      baseUrl: url.toString().replace(/\/$/, ""),
+      model: String(entry.model ?? "local"),
+      apiKeyEnv: entry.apiKeyEnv === undefined ? "" : String(entry.apiKeyEnv),
+      systemPrompt: entry.systemPrompt,
+      timeoutMs: seconds === undefined ? undefined : Math.round(seconds * 1000),
+      allowRemote: entry.allowRemote === true,
+    };
+  });
+  const fallback = value.default === undefined ? "" : String(value.default);
+  if (fallback && !seen.has(fallback) && fallback !== ENV_PROFILE) throw new Error(`llm config "default" names "${fallback}", which is not one of the models.`);
+  return { default: fallback, models };
+}
+
+// The LOCAL_LLM_* variables as a model, or null when no URL is set.
+export function environmentProfile(env = process.env) {
+  if (!env.LOCAL_LLM_BASE_URL) return null;
+  return {
+    name: ENV_PROFILE,
+    label: "Environment (LOCAL_LLM_*)",
+    baseUrl: env.LOCAL_LLM_BASE_URL,
+    model: env.LOCAL_LLM_MODEL || "local",
+    apiKey: env.LOCAL_LLM_API_KEY || "",
+    systemPrompt: env.LOCAL_LLM_SYSTEM_PROMPT || undefined,
+    timeoutMs: undefined,
+    allowRemote: env.LOCAL_LLM_ALLOW_REMOTE === "1",
+    source: "environment",
+  };
+}
+
+// Every model that can be chosen: those in the file, then the environment's.
+export function listProfiles(config, env = process.env) {
+  const profiles = (config?.models ?? []).map((entry) => ({
+    name: entry.name,
+    label: entry.label,
+    baseUrl: entry.baseUrl,
+    model: entry.model,
+    // Resolved from the named variable, and an empty string when there is none:
+    // never undefined, so nothing downstream falls back to another model's key.
+    apiKey: entry.apiKeyEnv ? String(env[entry.apiKeyEnv] ?? "") : "",
+    apiKeyEnv: entry.apiKeyEnv,
+    systemPrompt: entry.systemPrompt,
+    timeoutMs: entry.timeoutMs,
+    allowRemote: entry.allowRemote,
+    source: "config",
+  }));
+  const fromEnv = environmentProfile(env);
+  if (fromEnv) profiles.push(fromEnv);
+  return profiles;
+}
+
+export async function readSelection(file) {
+  try {
+    const value = JSON.parse(await readFile(file, "utf8"));
+    return typeof value?.selected === "string" ? value.selected : "";
+  } catch {
+    return "";
+  }
+}
+
+export async function writeSelection(file, name) {
+  await mkdir(path.dirname(file), { recursive: true });
+  const tmp = `${file}.tmp`;
+  await writeFile(tmp, `${JSON.stringify({ selected: name }, null, 2)}\n`, "utf8");
+  await rename(tmp, file);
+}
+
+// Which model is in use, and why. `name` is a choice made now (a --llm flag).
+export async function resolveLlm({ configFile, stateFile, env = process.env, name = "" }) {
+  const config = configFile ? await loadLlmConfig(configFile) : null;
+  const profiles = listProfiles(config, env);
+  const byName = (wanted) => profiles.find((profile) => profile.name === wanted);
+  if (name) {
+    const wanted = byName(name);
+    if (!wanted) throw new Error(`Unknown model "${name}". Choose one of: ${profiles.map((p) => p.name).join(", ") || "(none configured)"}.`);
+    return { profiles, profile: wanted, how: "chosen for this command", config };
+  }
+  const saved = stateFile ? await readSelection(stateFile) : "";
+  if (saved && byName(saved)) return { profiles, profile: byName(saved), how: "chosen", config };
+  const stale = saved && !byName(saved) ? ` ("${saved}" is no longer configured)` : "";
+  if (config?.default && byName(config.default)) return { profiles, profile: byName(config.default), how: `the default in llm.json${stale}`, config };
+  const fromEnv = byName(ENV_PROFILE);
+  if (fromEnv) return { profiles, profile: fromEnv, how: `the LOCAL_LLM_* variables${stale}`, config };
+  if (profiles[0]) return { profiles, profile: profiles[0], how: `the first model in llm.json${stale}`, config };
+  return { profiles, profile: null, how: "none configured", config };
+}
+
+// What summarize() takes. Every secret-bearing field is set explicitly, so a
+// model that has no key sends none instead of reading LOCAL_LLM_API_KEY.
+export function summarizeOptions(profile) {
+  if (!profile) return {};
+  const options = { baseUrl: profile.baseUrl, model: profile.model, apiKey: profile.apiKey ?? "", allowRemote: profile.allowRemote };
+  if (profile.systemPrompt !== undefined) options.systemPrompt = profile.systemPrompt;
+  if (profile.timeoutMs !== undefined) options.timeoutMs = profile.timeoutMs;
+  return options;
+}
+
+// The same model as the LOCAL_LLM_* variables, which is what the dashboard's
+// status probe reads.
+export function probeEnv(profile) {
+  if (!profile) return {};
+  return {
+    LOCAL_LLM_BASE_URL: profile.baseUrl,
+    LOCAL_LLM_MODEL: profile.model,
+    LOCAL_LLM_API_KEY: profile.apiKey ?? "",
+    LOCAL_LLM_ALLOW_REMOTE: profile.allowRemote ? "1" : "",
+  };
+}

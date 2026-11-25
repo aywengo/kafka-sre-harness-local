@@ -26,7 +26,8 @@ export async function summarize(packet, options = {}) {
   const baseUrl = options.baseUrl ?? process.env.LOCAL_LLM_BASE_URL ?? "";
   const model = options.model ?? process.env.LOCAL_LLM_MODEL ?? "local";
   if (!baseUrl) return { used: false, text: "", reason: "LOCAL_LLM_BASE_URL is unset." };
-  if (!isLocalModelUrl(baseUrl) && process.env.LOCAL_LLM_ALLOW_REMOTE !== "1") {
+  const allowRemote = options.allowRemote ?? process.env.LOCAL_LLM_ALLOW_REMOTE === "1";
+  if (!isLocalModelUrl(baseUrl) && !allowRemote) {
     return { used: false, text: "", reason: "Refusing a model endpoint that is not on this machine." };
   }
 

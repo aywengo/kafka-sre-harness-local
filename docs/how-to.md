@@ -28,7 +28,7 @@ node src/cli.mjs dashboard
 The page is `http://127.0.0.1:4173/`. It binds only to loopback, and it answers only its own page: a request whose `Host` is not this server's loopback address, or whose `Origin` is another site, gets a 403 before any route runs. That stops a web page open in the same browser from acknowledging a cause, running Reconnect or starting a check, and stops a rebinding hostname from reading the page. Every 15 seconds it fetches itself and replaces only the parts that show state (the overview, the environment cards, Knowledge, and Slack drafts), so what you type and any command output stay put, and nothing jumps. It pauses while a check, a reconnect, or Debug is running, and while the tab is hidden. Which panes you opened is remembered in your browser. If the code on disk is newer than the running dashboard, a red line at the top says to restart it. From top to bottom:
 
 - Overview: a headline that says which environments need a look (`stg needs attention`, with the number of active findings; acknowledged causes are not counted), or that all are healthy, or that one cannot be read. Beside it, the Harness one-liner and the Model one-liner. Harness reads `Harness OK`, or names what is wrong (`Harness: clusters.json missing, kubectl missing`) and opens itself when something is. Expand it for Node's version, whether `clusters.json`, `schedules.json`, `.state/schedules.json`, `memory/` and `outbox/` are readable, `kubectl` on `PATH`, and whether `SLACK_TOKEN` is set. An unset `SLACK_TOKEN` is shown in gray and never counts as a problem, because Slack is opt-in. When a loop is running, the strip says which, and on which environment.
-- Model (in the status strip): the configured model's name and a state. Green: the server answered one `GET ${LOCAL_LLM_BASE_URL}/models` and that model is in its list. Red: it is configured but failing, meaning the server was not reached, it answered an HTTP error (a missing or wrong `LOCAL_LLM_API_KEY` shows as 401), the URL is not on this machine, or the configured model is not listed. Hover the name for the reason. Gray: `LOCAL_LLM_BASE_URL` is unset. Loading this page never sends a chat completion by itself; the actions below can.
+- Model (in the status strip): the model in use and a state; a dropdown when `config/llm.json` lists more than one (see [Several models, and choosing one](#several-models-and-choosing-one)). Green: the server answered one `GET ${LOCAL_LLM_BASE_URL}/models` and that model is in its list. Red: it is configured but failing, meaning the server was not reached, it answered an HTTP error (a missing or wrong `LOCAL_LLM_API_KEY` shows as 401), the URL is not on this machine, or the configured model is not listed. Hover the name for the reason. Gray: `LOCAL_LLM_BASE_URL` is unset. Loading this page never sends a chat completion by itself; the actions below can.
 - Environments, one card per environment and schedule: a colour stripe, the number of active findings in large type, when it was checked and runs next, then its causes. Causes nobody has acknowledged come first and the list starts open; acknowledged ones sit in a collapsed group below. The page follows your system's light or dark setting:
   - **Status**: green when the last check read the cluster and nothing counts against it, orange when something does, red when the cluster could not be read, gray before any check.
   - **Schedule**: its id and cadence. **Checked**: how long ago (hover for the exact time), with a **report** link to the full report that check wrote. Only reports in `outbox/` are linked and served.
@@ -649,11 +649,36 @@ The host must be `127.0.0.1`, `localhost`, `::1`, or a name ending in `.localhos
 
 Treat the Model section as a restatement. The sections above it are the facts. If a check was not run, the report says so.
 
+### Several models, and choosing one
+
+With one model, the `LOCAL_LLM_*` variables above are all you need. To keep more than one and pick between them, list them in `config/llm.json` beside `clusters.json` (copy `config/llm.example.json`; it is gitignored once copied):
+
+```json
+{ "default": "omlx",
+  "models": [
+    { "name": "omlx", "label": "oMLX (local)", "baseUrl": "http://127.0.0.1:8000/v1",
+      "model": "my-model-id", "apiKeyEnv": "OMLX_API_KEY", "timeoutSeconds": 600 },
+    { "name": "ollama", "baseUrl": "http://127.0.0.1:11434/v1", "model": "my-ollama-model" } ] }
+```
+
+Each model has a `name` (letters, digits, dots, dashes, underscores), a `baseUrl`, and optionally a `label` for the dropdown, a `model` id (default `local`), a `systemPrompt` of its own, a `timeoutSeconds` (1 to 3600), and `allowRemote: true` for a server that is not on this machine (otherwise the same loopback rule as above applies). **A key is never written in the file**: a model names the environment variable that holds it with `apiKeyEnv`, so the key stays in `.env` with the others. A model with no `apiKeyEnv` sends no key at all; it does not borrow `LOCAL_LLM_API_KEY` from another model. A file that puts an `apiKey` in a model is refused.
+
+**`LOCAL_LLM_*` stays as the fallback.** It is always one of the choices, named `env`, listed last. Which model is used, in order:
+
+1. the one chosen, from the dashboard's Model chip (saved in `.state/llm-selection.json`) or `--llm <name>` on one command;
+2. the file's `"default"`;
+3. the `LOCAL_LLM_*` variables;
+4. the first model in the file.
+
+With no `config/llm.json`, only the environment's model exists, there is no dropdown, and nothing is different from before. A choice that names a model removed from the file falls back down the list, and the dropdown's hover text says why.
+
+The **Model chip** in the dashboard's top strip becomes a dropdown when there is more than one model to choose from. Choosing one saves it and the chip checks that model (green when the server answers and lists the model, as above). The choice applies to every command that calls a model: the report summary in `triage`, `health`, `tick` and `slack`, and the proposal text in `memory curate`. `--llm <name>` overrides it for one command, and an unknown name stops the command and lists the choices. A command that does not call a model (`--no-llm`, which is what cron uses) never reads the file. A `config/llm.json` that is wrong does not break the page: it shows `llm.json is wrong` with the reason, the `LOCAL_LLM_*` model is used meanwhile, and the dropdown is not offered until it is fixed. Pi has its own model list (`~/.pi/agent/models.json`); this one is only for the harness's own summaries.
+
 ### The system prompt
 
 The default system message is: "You are a Kafka SRE note taker. Restate only the observations you are given. If a check was not run, say it was not run. Do not invent kubectl flags, Kafka configs, offsets, or remediation commands." It is the one guardrail keeping the model a note-taker rather than an advisor, since this CLI gives it no tools either way.
 
-Set `LOCAL_LLM_SYSTEM_PROMPT` to replace it, for every call `src/llm.mjs` makes (the CLI's `triage`/`health`/`tick` summarizer and the dashboard's ↻ health check):
+Set `LOCAL_LLM_SYSTEM_PROMPT` to replace it, for every call `src/llm.mjs` makes (the CLI's `triage`/`health`/`tick` summarizer and the dashboard's ↻ health check). A model in `config/llm.json` can have a `systemPrompt` of its own, which wins for that model:
 
 ```bash
 export LOCAL_LLM_SYSTEM_PROMPT="You are a terse Kafka SRE assistant. One sentence per fact. Never suggest a command."
