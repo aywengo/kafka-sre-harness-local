@@ -5,8 +5,38 @@
       "every": "15m",
       "cluster": "demo",
       "playbook": "strimzi-health",
-      "deliver": ["local"],
-      "llm": true
+      "deliver": [
+        "local"
+      ],
+      "llm": true,
+      "alert": {
+        "when": "new-findings",
+        "deliver": [
+          "slack"
+        ],
+        "cooldown": "1h"
+      }
+    },
+    {
+      "id": "demo-connectors",
+      "after": "demo-health",
+      "cluster": "demo",
+      "check": "connectors",
+      "match": "^KafkaConnector",
+      "when": "new-findings",
+      "cooldown": "30m",
+      "deliver": [
+        "local"
+      ]
+    },
+    {
+      "id": "demo-disk",
+      "every": "1h",
+      "cluster": "demo",
+      "check": "disk",
+      "deliver": [
+        "local"
+      ]
     },
     {
       "id": "demo-morning",
@@ -15,7 +45,9 @@
       "cluster": "demo",
       "playbook": "strimzi-health",
       "text": "Morning Strimzi check.",
-      "deliver": ["local"]
+      "deliver": [
+        "local"
+      ]
     }
   ]
 }

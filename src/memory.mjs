@@ -380,6 +380,10 @@ export async function appendAction(dir, fields, now = new Date()) {
     summary: scrub(fields.summary || ""),
     ref: scrub(fields.ref || ""),
   };
+  // Which loop wrote this and what it checked, when it was a loop. Left out
+  // otherwise, so older readers and older rows are unaffected.
+  if (fields.schedule) entry.schedule = scrub(String(fields.schedule));
+  if (fields.check) entry.check = scrub(String(fields.check));
   const month = actionMonth(now);
   await appendLine(path.join(dir, "actions", month, "log.jsonl"), entry);
   await updateActionIndex(dir, month, entry.at);

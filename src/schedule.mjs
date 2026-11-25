@@ -8,7 +8,8 @@ import { DEFAULT_EVERY, isDue } from "./time.mjs";
 export function resolveSchedules(schedules, environments) {
   const byName = new Map((environments ?? []).map((environment) => [environment.name, environment]));
   return (schedules ?? []).map((schedule) => {
-    if (schedule.every || schedule.dailyAt) return schedule;
+    // A loop with no clock of its own ("after") is started by another loop, not by time.
+    if (schedule.every || schedule.dailyAt || schedule.after) return schedule;
     const every = byName.get(schedule.cluster)?.healthEvery ?? DEFAULT_EVERY;
     return { ...schedule, every };
   });

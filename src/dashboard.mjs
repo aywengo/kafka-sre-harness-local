@@ -37,6 +37,7 @@ import {
   writeDigest,
 } from "./memory.mjs";
 import { evaluateSchedules, resolveSchedules } from "./schedule.mjs";
+import { loopProblems } from "./loops.mjs";
 import { formatWarsaw, isOverdue, nextDueAt, relativeAge, warsawClock } from "./time.mjs";
 import { triage } from "./triage.mjs";
 
@@ -395,10 +396,37 @@ async function runHealthCheckUnlocked(options) {
 
 // The checks recorded for one environment, newest first: health runs, ticks
 // and dashboard checks alike, each with the report it wrote.
+// Only a full read counts: a loop that checks less (connectors, pods, ...) must
+// not stand for the environment, or its one section would replace the whole
+// picture. Rows from before loops had a check have none, and are full.
+const isFullCheck = (row) => !row.check || row.check === "health";
+
 function checksFor(actions, environment) {
   return actions
-    .filter((row) => (row.kind === "health" || row.kind === "tick") && row.environment === environment)
+    .filter((row) => (row.kind === "health" || row.kind === "tick") && row.environment === environment && isFullCheck(row))
     .reverse();
+}
+
+// What one loop wrote, newest first.
+function loopChecksFor(actions, scheduleId) {
+  return actions.filter((row) => row.kind === "tick" && row.schedule === scheduleId).reverse();
+}
+
+// Every report a cause or finding of an environment may be in, newest first:
+// the latest full check, then the latest of each narrower loop. Copy, Dig and a
+// note look through these in turn, so a finding a connectors loop made can be
+// handed on like any other.
+function reportRowsFor(actions, environment) {
+  const rows = [];
+  const full = checksFor(actions, environment)[0];
+  if (full?.ref) rows.push(full);
+  const seen = new Set();
+  for (const row of [...actions].reverse()) {
+    if (row.kind !== "tick" || row.environment !== environment || isFullCheck(row) || !row.schedule || seen.has(row.schedule)) continue;
+    seen.add(row.schedule);
+    if (row.ref) rows.push(row);
+  }
+  return rows;
 }
 
 // The report a check wrote, by file name, when it is in the outbox. A report
@@ -464,9 +492,12 @@ export async function collectStatus(options = {}) {
   const state = stateFile.ok ? stateFile.value : {};
   // Judged per schedule: one malformed entry shows as an error on its own row
   // instead of failing the whole page.
-  const evaluated = evaluateSchedules(schedules, state, now);
+  // A loop with no clock ("after") is started by another loop, not by time, so it
+  // is never due and is not judged by a clock.
+  const evaluated = evaluateSchedules(schedules.filter((schedule) => !schedule.after), state, now);
   const dueIds = new Set(evaluated.due.map((item) => item.id));
   const scheduleErrors = new Map(evaluated.errors.map((item) => [item.id, item.error]));
+  for (const [id, message] of loopProblems(schedules)) scheduleErrors.set(id, message);
   const actions = memoryPath && await readable(memoryPath)
     ? await readRecentActions(memoryPath, 100)
     : [];
@@ -495,18 +526,33 @@ export async function collectStatus(options = {}) {
       continue;
     }
     for (const schedule of linked) {
-      const lastSuccess = state[schedule.id] || "";
+      const check = typeof schedule.check === "string" ? schedule.check : "health";
+      const partial = check !== "health";
+      const triggered = Boolean(schedule.after);
       const scheduleError = scheduleErrors.get(schedule.id) || "";
+      // A loop that reads less, or that waits to be set off, shows its own last
+      // report. A full loop shows the environment's latest full check, as before.
+      const own = partial || triggered ? loopChecksFor(actions, schedule.id) : null;
+      const ownPrevious = own ? own.slice(1).find((row) => row.ok !== false && row.ref && row.ref !== own[0]?.ref) ?? null : null;
+      const lastSuccess = triggered ? (own?.find((row) => row.ok !== false)?.at ?? "") : (state[schedule.id] || "");
+      const clock = triggered
+        ? `after ${schedule.after}${schedule.when ? ` (${schedule.when})` : ""}`
+        : schedule.every ? `every ${schedule.every}` : `daily ${schedule.dailyAt}`;
       const row = {
         ...base,
-        last: base.last ? { ...base.last } : null,
+        last: own ? lastOf(own[0] ?? null) : (base.last ? { ...base.last } : null),
+        previous: own ? (ownPrevious ? { at: ownPrevious.at, ref: ownPrevious.ref } : null) : base.previous,
         scheduleId: schedule.id,
-        cadence: schedule.every ? `every ${schedule.every}` : `daily ${schedule.dailyAt}`,
+        check,
+        partial,
+        after: schedule.after || "",
+        alert: Boolean(schedule.alert),
+        cadence: `${clock}${partial ? ` · ${check}` : ""}`,
         lastSuccess,
-        due: dueIds.has(schedule.id),
+        due: triggered ? false : dueIds.has(schedule.id),
         scheduleError,
       };
-      if (!scheduleError) {
+      if (!scheduleError && !triggered) {
         row.nextAt = ceilMinute(nextDueAt(schedule, lastSuccess || null, now)).toISOString();
         row.overdue = isOverdue(schedule, lastSuccess || null, now);
       }
@@ -1081,10 +1127,16 @@ export async function createBundle(options) {
     throw Object.assign(new Error(`Unknown environment "${name}". Known environments: ${known}.`), { status: 400 });
   }
   const when = now ?? new Date();
-  const latest = checksFor(await readRecentActions(memoryPath, 100), name)[0];
-  if (!latest?.ref) throw Object.assign(new Error(`There is no completed check of ${name} to take a cause from yet.`), { status: 404 });
-  const findings = await readFindingsFromReport(latest.ref);
-  const group = groupFindings(findings).find((candidate) => candidate.key === String(key ?? ""));
+  const candidates = reportRowsFor(await readRecentActions(memoryPath, 100), name);
+  if (candidates.length === 0) throw Object.assign(new Error(`There is no completed check of ${name} to take a cause from yet.`), { status: 404 });
+  let latest = candidates[0];
+  let findings = [];
+  let group = null;
+  for (const candidate of candidates) {
+    findings = await readFindingsFromReport(candidate.ref);
+    group = groupFindings(findings).find((entry) => entry.key === String(key ?? "")) ?? null;
+    if (group) { latest = candidate; break; }
+  }
   if (!group) throw Object.assign(new Error(`That cause is no longer in the latest check of ${name}. Reload the page.`), { status: 404 });
   const ack = (await listActiveAcks(memoryPath, when).catch(() => [])).find((row) => row.environment === name && row.key === group.key);
   group.ack = ack ? { by: ack.by, reason: ack.reason, until: ack.until } : null;
@@ -1497,7 +1549,10 @@ export function renderDashboard(status) {
     const bad = namesWith("bad");
     const warn = namesWith("warn");
     const unknown = namesWith("unknown");
-    const total = status.loops.reduce((sum, row) => sum + activeOf(row), 0);
+    // A loop that reads less shows findings its environment's full check shows too,
+    // so it adds to the total only where there is no full loop to count instead.
+    const hasFull = new Set(status.loops.filter((row) => !row.partial).map((row) => row.environment));
+    const total = status.loops.reduce((sum, row) => sum + (row.partial && hasFull.has(row.environment) ? 0 : activeOf(row)), 0);
     const tail = unknown.length ? ` ${joinNames(unknown)} ${unknown.length === 1 ? "has" : "have"} not been checked yet.` : "";
     if (bad.length) {
       return { tone: "bad", headline: `${joinNames(bad)} ${bad.length === 1 ? "has" : "have"} an incident`, sub: `The cluster could not be read.${warn.length ? ` ${joinNames(warn)} also ${warn.length === 1 ? "has" : "have"} warnings.` : ""}${tail}` };
@@ -1609,6 +1664,7 @@ export function renderDashboard(status) {
     if (row.scheduleError) return `<span class="badge badge-bad">schedule error</span><div class="dim">${escapeHtml(row.scheduleError)}</div>`;
     if (row.running) return '<span class="badge badge-warn">running</span>';
     if (!row.scheduleId) return '<span class="dim">no schedule</span>';
+    if (row.after) return `<span class="dim" title="This loop has no clock. It runs when ${escapeHtml(row.after)} finds something.">when ${escapeHtml(row.after)} finds something</span>`;
     const overdue = row.overdue
       ? ` <span class="badge badge-warn" title="Last success ${escapeHtml(relativeAge(row.lastSuccess, now))}. Is cron running, or is every run failing?">overdue</span>`
       : "";
@@ -2784,9 +2840,13 @@ export function createDashboardServer(options) {
             const profile = await modelForTask(paths, options.env ?? process.env);
             const environment = await assertKnownEnvironment(paths.configPath, body.environment);
             if (!environment) throw Object.assign(new Error("A note is about one environment."), { status: 400 });
-            const latest = checksFor(await readRecentActions(paths.memoryPath, 100), environment)[0];
-            if (!latest?.ref) throw Object.assign(new Error(`There is no completed check of ${environment} to take the finding from yet.`), { status: 404 });
-            const lines = (await readFindingsFromReport(latest.ref)).filter((line) => resourceLabel(line) === String(body.resource ?? ""));
+            const candidates = reportRowsFor(await readRecentActions(paths.memoryPath, 100), environment);
+            if (candidates.length === 0) throw Object.assign(new Error(`There is no completed check of ${environment} to take the finding from yet.`), { status: 404 });
+            let lines = [];
+            for (const candidate of candidates) {
+              lines = (await readFindingsFromReport(candidate.ref)).filter((line) => resourceLabel(line) === String(body.resource ?? ""));
+              if (lines.length) break;
+            }
             if (lines.length === 0) throw Object.assign(new Error(`That finding is no longer in the latest check of ${environment}. Reload the page.`), { status: 404 });
             const context = await recentKnowledge(paths.memoryPath, environment);
             const answer = await summarize(notePacket({ environment, lines, context }), taskModelOptions(profile, { systemPrompt: NOTE_SYSTEM_PROMPT, maxTokens: 300, fetchImpl: options.fetchImpl }));

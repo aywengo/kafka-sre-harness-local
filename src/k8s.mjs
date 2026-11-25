@@ -180,7 +180,9 @@ async function kubectlJson(cluster, args, execImpl, namespace) {
   return JSON.parse(stdout);
 }
 
-export async function collectCluster(cluster, execImpl = execFileAsync) {
+// `only` is a set of parts (kafka, pods, events, connect) for a check that reads
+// less than everything; without it every part is read, as before.
+export async function collectCluster(cluster, execImpl = execFileAsync, only = null) {
   // Fixed kubectl gets. Incident text is never copied onto this argv.
   const podLabel = cluster.kafka ? `strimzi.io/cluster=${cluster.kafka}` : "strimzi.io/kind";
   const calls = [
@@ -191,6 +193,7 @@ export async function collectCluster(cluster, execImpl = execFileAsync) {
   const summarizers = [summarizeKafka, summarizePods, summarizeEvents];
   const scopeNames = [cluster.kafka, cluster.kafka, cluster.kafka];
   const namespaces = [cluster.namespace, cluster.namespace, cluster.namespace];
+  const partOf = ["kafka", "pods", "events"];
 
   // One KafkaConnect and one KafkaConnector get per configured Connect cluster.
   // Each entry carries its own namespace, which may differ from the Kafka
@@ -201,17 +204,25 @@ export async function collectCluster(cluster, execImpl = execFileAsync) {
     summarizers.push(summarizeKafkaConnect);
     scopeNames.push(connect.name);
     namespaces.push(ns);
+    partOf.push("connect");
     calls.push(["get", "kafkaconnector", "-l", `strimzi.io/cluster=${connect.name}`, "-o", "json"]);
     summarizers.push(summarizeKafkaConnector);
     scopeNames.push("");
     namespaces.push(ns);
+    partOf.push("connect");
+  }
+
+  const wanted = calls.map((_, index) => index).filter((index) => !only || only.has(partOf[index]));
+  if (wanted.length === 0) {
+    // A check that reads only Connect, on an environment that has none configured.
+    return { source: "unread", lines: [], errors: [`${cluster.name} has no Connect cluster configured, so there is nothing for this check to read.`] };
   }
 
   const facts = [];
   const errors = [];
   let sawData = false;
 
-  for (let i = 0; i < calls.length; i += 1) {
+  for (const i of wanted) {
     try {
       const json = scopeToKafka(redact(await kubectlJson(cluster, calls[i], execImpl, namespaces[i])), scopeNames[i]);
       sawData = true;

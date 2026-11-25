@@ -339,14 +339,17 @@ A schedule has an `id`, a `cluster` name from `config/clusters.json`, and either
 
 ### What a loop is, and how to add one
 
-A loop is one entry in `config/schedules.json`. It is one scheduled health check of one environment. Nothing else defines one.
+A loop is one entry in `config/schedules.json`. It is one scheduled check of one environment: the whole health check by default, or a narrower one you name (`check`). It runs on a clock, or because another loop found something (`after`), and it can speak up when it does (`alert`). Nothing else defines one.
 
 | Field | Required | Meaning |
 | --- | --- | --- |
 | `id` | yes | Names the loop, and is the key for its last-run stamp in `.state/schedules.json`. Keep it unique and stable. Renaming it makes a new loop that is due at once. |
 | `cluster` | yes | An environment name from `config/clusters.json`. An unknown name fails with the list of known ones. |
 | `every` or `dailyAt` | no | When it runs. Leave both out and it inherits the environment's `healthEvery` (15m by default). `every` is `15m`, `1h`, `1d`. `dailyAt` is `HH:MM` on the clock of `timezone` (default `Europe/Warsaw`). |
-| `playbook` | no | Defaults to `strimzi-health`. It labels the report and picks its fixed "Not checked" caveat. **It does not change what is read**: every loop runs the same read-only `kubectl get`s. |
+| `check` | no | What the loop reads: `health` (the default: everything), `connectors`, `pods`, `disk` or `registry`. See [Checks](#checks-what-a-loop-reads). |
+| `playbook` | no | Defaults to `strimzi-health`. It labels the report and picks its fixed "Not checked" caveat. **It does not change what is read**; `check` does. |
+| `after` | no | The id of another schedule of the same environment. This loop then has no clock: it runs when that one finds something. See [Loops that follow loops](#loops-that-follow-loops). Takes `when`, `match`, `min`, `cooldown`, and no `every` or `dailyAt`. |
+| `alert` | no | Deliver this loop's findings to Slack, Teams or email only when they cross a threshold. See [Alerts](#alerts). |
 | `text` | no | The line under "What was reported", default `Scheduled <playbook> check.` Use it to tell loops apart. |
 | `deliver` | no | Defaults to `["local"]` (a file in `outbox/`). Anything else needs its webhook in the environment, which the cron job does not have. |
 | `llm` | no | `true` makes this loop restate its report with the model (the report's *Model* section, and a request to the model server on every run). Default `false`: no model call. It must be `true` or `false`; anything else fails that loop, naming it. `tick --no-llm` overrides it, so one flag still turns the model off for a whole run. Which model is the one chosen in the dashboard or the default in `config/llm.json` (see [Several models](#several-models-and-choosing-one)). |
@@ -359,13 +362,58 @@ A new loop, edit and save, no restart:
 
 The next cron firing picks it up (each run is a fresh process), and the dashboard reads the file on every update. A first run is due immediately for `every`, and at the first tick after the time for `dailyAt`. Several loops may point at one environment, each with its own row. A typo in one (`"every": "15 minutes"`) shows as a `schedule error` on its row and in `.state/tick.log`, and does not stop the others. It is retried at every tick until fixed.
 
-A loop that differs only by cadence or label is a config change. A loop that checks something new (consumer lag, say) is code: the checks live in `src/k8s.mjs` and `src/triage.mjs`, not in the schedule.
+A loop that differs only by cadence, label, which check it runs, or what it reacts to is a config change. A loop that checks something new (consumer lag, say) is code: the checks live in `src/k8s.mjs` and `src/triage.mjs`, and are selected in `src/checks.mjs`, not defined in the schedule. A mistake in one loop's fields (an unknown `check`, an `after` that names nothing, a pattern that does not parse) is a `schedule error` on that loop's own row, and does not stop the others.
+
+### Checks: what a loop reads
+
+`check` selects a fixed, read-only part of what the harness already reads. It is never a command, and nothing a schedule says reaches an argv.
+
+| `check` | Reads |
+| --- | --- |
+| `health` | Everything: Kafka, pods, events, Connect, broker disk space and its forecast, the Schema Registry. The default, and what the dashboard shows as the environment's state. |
+| `connectors` | The KafkaConnect and KafkaConnector resources only. The environment must list `kafkaConnect`, or the loop says there is nothing to read. |
+| `pods` | The Strimzi pods and the Warning events. |
+| `disk` | Free space on the brokers' volumes, and the forecast. |
+| `registry` | The Schema Registry probe. |
+
+A narrower check is cheaper, so it can run more often than the full one: connectors every 5 minutes while health runs every 15. Its report says `Check: connectors` and that the rest of the environment was not read. On the dashboard it is a card of its own and **never replaces the environment's health picture**, and a cause only it found can still be copied, dug into, and noted. Consumer lag and topic sizes are not checks: they need a Kafka client, which this harness does not run.
+
+### Loops that follow loops
+
+A loop with `after` has no clock. It runs, in the same tick and under the same lock, right after the loop it names, when that loop's report meets its condition:
+
+```json
+{ "id": "prod-connectors", "cluster": "prod", "after": "prod-health", "check": "connectors",
+  "when": "new-findings", "match": "^KafkaConnector", "cooldown": "30m" }
+```
+
+| Field | Meaning |
+| --- | --- |
+| `when` | `new-findings` (the default): a finding the parent did not have the last time it read the cluster. A connector still failing the same way is not new, even if its task ids change. `findings`: any finding. `unread`: the parent could not read the environment (unreachable, no answer). |
+| `match` | A pattern (case-insensitive, up to 200 characters) a finding must match to count, for example `^KafkaConnector` or `FAILED`. |
+| `min` | How many matching findings it takes. Default 1. |
+| `cooldown` | The least time between two runs of this loop, `30m`, `1h`, `1d`. Default `1h`. |
+
+The follower reads the same environment as its parent (anything else is a schedule error), and its report opens with what set it off. Followers can chain (a follows b follows c); a loop that leads back to itself is refused. A follower that fails does not fail its parent, which is still stamped; the failure is listed and `tick` exits non-zero. It can only ever run a check from the list above, read-only, through the same gate: a trigger is a reason to look, never an action.
+
+### Alerts
+
+A loop's `deliver` says where every report goes (by default only a file). `alert` adds a second, quieter rule: send a short message **only when something crosses a threshold**.
+
+```json
+{ "id": "prod-health", "cluster": "prod", "every": "15m",
+  "alert": { "when": "new-findings", "match": "FAILED|CrashLoop", "min": 1, "cooldown": "1h", "deliver": ["slack"] } }
+```
+
+`when`, `match`, `min` and `cooldown` mean what they do for `after`. `deliver` is required and lists `slack`, `teams` and/or `email` (the webhook comes from the environment, like any delivery). The message is short: what matched (up to 10 lines), how many, and the loop. The same text is written to `outbox/` and recorded as an `alert` in the action log, so an alert that could not be sent (no webhook in cron's environment) is still on disk and says so in `.state/tick.log`. Use `"when": "unread"` to be told the environment cannot be read at all. "New" is measured from the loop's previous reading, so the first run after you add an alert counts every existing finding as new and may send one message; after that only changes do.
+
+The model can restate an alert's loop (`"llm": true`) in its report, but an alert's message is built from the findings only: no model words go into a page or a channel.
 
 ### What starts a loop
 
 Only these:
 
-- **Cron**, every 15 minutes: `scripts/cron-tick.sh` runs `tick`, which runs every loop that is due and records its result. This is the only automatic trigger. Nothing runs in the background otherwise, and nothing runs while the machine sleeps. Loops catch up at the next tick after it wakes.
+- **Cron**, every 15 minutes: `scripts/cron-tick.sh` runs `tick`, which runs every loop that is due and records its result. This is the only automatic trigger. A loop with `after` is not due on its own; it runs inside the tick of the loop it follows, when that loop finds something. What each loop saw last time, and when each follower or alert last fired, is kept in `.state/loops.json` beside the schedule stamps; deleting it makes every finding "new" once. Nothing runs in the background otherwise, and nothing runs while the machine sleeps. Loops catch up at the next tick after it wakes.
 - **You, by hand**: `node src/cli.mjs tick` (which, like cron, calls the model only for loops with `"llm": true`; it used to call it for every loop unless given `--no-llm`), `node src/cli.mjs health --cluster <name>`, or **↻** on the environment's card on the dashboard. These ignore the schedule and its stamp, but they share the loop lock, so a hand run and cron never overlap.
 
 A loop is due when `every` has elapsed since its last successful run (up to a minute early is allowed, so cron jitter cannot skip one), or, for `dailyAt`, once the time has passed and it has not run since. A run whose cluster could not be read is not stamped, so it is retried at the next tick.

@@ -23,6 +23,7 @@ export function renderReport(report) {
     `When: ${when}`,
     `Source: ${report.source}`,
     `Playbook: ${report.playbook}`,
+    ...(report.check && report.check !== "health" ? [`Check: ${report.check}`] : []),
     `Cluster read: ${report.clusterRead}`,
     "",
     "## What was reported",
