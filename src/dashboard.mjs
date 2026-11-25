@@ -10,7 +10,8 @@ import { runConnect } from "./connect.mjs";
 import { listEnvironments } from "./environments.mjs";
 import { buildBundle, fetchTrace, namespaceFor } from "./bundle.mjs";
 import { buildDebugPrompt, debugUrl, loadDebugConfig } from "./debug.mjs";
-import { launchDig, loadDigConfig } from "./dig.mjs";
+import { AGENT_PRESETS, launchDig, loadAgentConfig, loadDigConfig } from "./dig.mjs";
+import { DEFAULT_DEBUG_PREFACE } from "./debug.mjs";
 import { environmentProfile, probeEnv, resolveLlm, summarizeOptions, writeSelection } from "./models.mjs";
 import { loadSlackConfig } from "./slack-source.mjs";
 import { diffFindings, findingCause, groupFamilies, groupFindings, normalizeCause, resourceLabel, resourceNameFrom, resourceQualifier } from "./findings.mjs";
@@ -551,6 +552,7 @@ export async function collectStatus(options = {}) {
   const slack = await slackPollStatus(memoryPath);
   const slackSource = await slackSourceStatus(slackConfigPathFor(options));
   const debug = await debugStatus(debugPathFor(options), options);
+  const agents = await agentsStatus(options);
   const llm = await llmStatus(options, env);
   const [models, jira, drafts, kubectl, flags, proposals] = await Promise.all([
     probeModels(llm.profile ? probeEnv(llm.profile) : {}, fetchImpl),
@@ -579,6 +581,7 @@ export async function collectStatus(options = {}) {
     jira,
     dig,
     debug,
+    agents,
     llm: {
       options: llm.profiles.map((profile) => ({ name: profile.name, label: profile.label, model: profile.model })),
       selected: llm.profile?.name ?? "",
@@ -750,7 +753,7 @@ async function digStatus(file) {
   if (!file) return { enabled: false };
   try {
     const config = await loadDigConfig(file);
-    return config ? { enabled: true, command: config.command, directory: config.directory } : { enabled: false };
+    return config ? { enabled: true, label: config.label, command: config.command, directory: config.directory } : { enabled: false };
   } catch (error) {
     return { enabled: false, reason: error.message };
   }
@@ -997,13 +1000,42 @@ function harnessDirFor(paths) {
   return paths.configPath ? path.dirname(path.dirname(path.resolve(paths.configPath))) : "";
 }
 
+// The terminal agents beside Dig (Claude Code, OpenCode): each has its own file
+// beside the environments file, and its button is offered only when that file
+// is there. "{}" is enough, since the command, arguments and directory have
+// defaults. {"enabled": false} hides it again.
+function agentPathFor(paths, name) {
+  const key = `${name}Path`;
+  if (paths[key]) return paths[key];
+  return paths.configPath ? path.join(path.dirname(paths.configPath), AGENT_PRESETS[name].file) : "";
+}
+
+async function loadAgent(paths, name) {
+  const file = agentPathFor(paths, name);
+  if (!file) return null;
+  return loadAgentConfig(file, AGENT_PRESETS[name], { harnessDir: harnessDirFor(paths), preface: DEFAULT_DEBUG_PREFACE });
+}
+
+async function agentsStatus(paths) {
+  const result = {};
+  for (const name of Object.keys(AGENT_PRESETS)) {
+    try {
+      const config = await loadAgent(paths, name);
+      result[name] = config ? { enabled: true, label: config.label, command: config.command, directory: config.directory } : { enabled: false };
+    } catch (error) {
+      result[name] = { enabled: false, reason: error.message };
+    }
+  }
+  return result;
+}
+
 // Whether the Debug button is offered. Like Dig, a file that is there but wrong
 // turns the button off and says why, rather than failing on click.
 async function debugStatus(file, paths) {
   if (!file) return { enabled: false };
   try {
     const config = await loadDebugConfig(file, { harnessDir: harnessDirFor(paths) });
-    return config ? { enabled: true, url: config.url, cwd: config.cwd } : { enabled: false };
+    return config ? { enabled: true, label: config.label, url: config.url, cwd: config.cwd } : { enabled: false };
   } catch (error) {
     return { enabled: false, reason: error.message };
   }
@@ -1303,6 +1335,7 @@ const DASHBOARD_STYLE = `
     .cause .copy-btn { order: 3; }
     .cause .dig-btn { order: 4; }
     .cause .debug-btn { order: 5; }
+    .cause .agent-btn { order: 6; }
     .family { margin: .4rem 0 0; border: 1px solid var(--border); border-radius: 10px; background: var(--surface-2); }
     .family[open] { background: var(--surface); }
     .family > summary { cursor: pointer; padding: .6rem .75rem .65rem; display: flex; flex-wrap: wrap; align-items: center; gap: .3rem .55rem; line-height: 1.4; list-style: none; }
@@ -1375,9 +1408,11 @@ const DASHBOARD_STYLE = `
     .action-head .dim { flex: 1; }
     .action-output pre { margin: .7rem 0 0; max-height: 420px; overflow: auto; }
     .dismiss-btn { font-size: .72rem; padding: .1rem .5rem; font-weight: 600; border-radius: 7px; color: var(--muted); }
-    .copy-btn, .dig-btn, .debug-btn, .ack-btn, .unack-btn { font-size: .72rem; padding: .12rem .55rem; font-weight: 600; border-radius: 7px; }
+    .copy-btn, .dig-btn, .debug-btn, .agent-btn, .ack-btn, .unack-btn { font-size: .72rem; padding: .12rem .55rem; font-weight: 600; border-radius: 7px; }
     .cause .copy-btn { margin-left: auto; }
     .cause .copy-btn + .dig-btn, .cause .dig-btn + .debug-btn { margin-left: 0; }
+    .agent-btn { color: var(--muted); border-color: var(--border); background: var(--surface); }
+    .agent-claude { color: var(--warn); border-color: var(--warn); background: var(--warn-bg); }
     .debug-btn { color: var(--ok); border-color: var(--ok); background: var(--ok-bg); }
     .dig-btn { color: var(--accent); border-color: var(--accent); background: var(--accent-bg); }
     select, input[type="text"], textarea {
@@ -1487,7 +1522,7 @@ export function renderDashboard(status) {
       ? `<div class="proposals"><h4>Proposed actions</h4><ul>${row.last.proposals.map((line) => `<li>${escapeHtml(line)}</li>`).join("")}</ul><p class="dim">The harness only reads. These are suggestions for you to carry out.</p></div>`
       : "";
     return `<details class="cause${ack ? " acked" : ""}" data-persist="${escapeHtml(`cause:${row.environment}:${group.key}`)}">
-              <summary><span class="count">${group.lines.length}</span> <span class="kind">${escapeHtml(group.kind)}</span> <span class="label">${escapeHtml(group.label)}${ack ? ' <span class="dim">· acknowledged</span>' : ""}</span> <button type="button" class="copy-btn" data-environment="${escapeHtml(row.environment)}" data-key="${escapeHtml(group.key)}" title="Copy this cause for another assistant: the environment, the affected objects with namespaces, and the error stack. Tokens and webhook URLs are removed; read it before you share it.">Copy</button>${status.dig?.enabled ? ` <button type="button" class="dig-btn" data-environment="${escapeHtml(row.environment)}" data-key="${escapeHtml(group.key)}" title="Open a new terminal in ${escapeHtml(status.dig.directory)} and start ${escapeHtml(status.dig.command)} with this cause as its first prompt. Read-only here; the agent you start is yours to supervise.">Dig</button>` : ""}${status.debug?.enabled ? ` <button type="button" class="debug-btn" data-environment="${escapeHtml(row.environment)}" data-key="${escapeHtml(group.key)}" title="Open a new chat in the Pi web UI (${escapeHtml(status.debug.url)}) with this cause already typed into the message box. Nothing is sent until you press Enter, so read it first. Pi's write gate applies there.">Debug</button>` : ""}</summary>
+              <summary><span class="count">${group.lines.length}</span> <span class="kind">${escapeHtml(group.kind)}</span> <span class="label">${escapeHtml(group.label)}${ack ? ' <span class="dim">· acknowledged</span>' : ""}</span> <button type="button" class="copy-btn" data-environment="${escapeHtml(row.environment)}" data-key="${escapeHtml(group.key)}" title="Copy this cause for another assistant: the environment, the affected objects with namespaces, and the error stack. Tokens and webhook URLs are removed; read it before you share it.">Copy</button>${status.dig?.enabled ? ` <button type="button" class="dig-btn" data-environment="${escapeHtml(row.environment)}" data-key="${escapeHtml(group.key)}" title="Open a new terminal in ${escapeHtml(status.dig.directory)} and start ${escapeHtml(status.dig.command)} with this cause as its first prompt. Read-only here; the agent you start is yours to supervise.">${escapeHtml(status.dig.label ?? "Dig")}</button>` : ""}${status.debug?.enabled ? ` <button type="button" class="debug-btn" data-environment="${escapeHtml(row.environment)}" data-key="${escapeHtml(group.key)}" title="Open a new chat in the Pi web UI (${escapeHtml(status.debug.url)}) with this cause already typed into the message box. Nothing is sent until you press Enter, so read it first. Pi's write gate applies there.">${escapeHtml(status.debug.label ?? "Pi")}</button>` : ""}${Object.entries(status.agents ?? {}).filter(([, agent]) => agent.enabled).map(([name, agent]) => ` <button type="button" class="agent-btn agent-${escapeHtml(name)}" data-agent="${escapeHtml(name)}" data-environment="${escapeHtml(row.environment)}" data-key="${escapeHtml(group.key)}" title="Open a new terminal in ${escapeHtml(agent.directory)} and start ${escapeHtml(agent.command)} with this cause as its first prompt. ${name === "claude" ? "The project's write gate runs on every command it makes." : "Nothing here enforces the write gate on it: the prompt tells it to run the gate first, so keep to reading."}">${escapeHtml(agent.label)}</button>`).join("")}</summary>
               ${ackLine}
               ${proposals}
               <ul>${shown.map((line) => findingItem(row, line, added.has(line))).join("")}</ul>
@@ -2223,6 +2258,28 @@ export function renderDashboard(status) {
         setTimeout(() => { button.disabled = false; if (button.isConnected) button.textContent = original; }, 4000);
       }
     }
+    async function agentCause(button) {
+      const original = button.textContent;
+      button.disabled = true;
+      beginAction();
+      button.textContent = "Opening…";
+      try {
+        const { response, result } = await postJson("/api/agent", {
+          agent: button.getAttribute("data-agent"),
+          environment: button.getAttribute("data-environment"),
+          key: button.getAttribute("data-key"),
+        });
+        if (!response.ok || !result.ok) throw new Error(result.reason || \`HTTP \${response.status}\`);
+        button.textContent = "Opened ✓";
+        button.title = \`Started \${result.command} in \${result.directory}.\`;
+      } catch (error) {
+        button.textContent = original + " failed";
+        button.title = error.message;
+      } finally {
+        endAction();
+        setTimeout(() => { button.disabled = false; if (button.isConnected) button.textContent = original; }, 4000);
+      }
+    }
     async function debugCause(button) {
       const original = button.textContent;
       button.disabled = true;
@@ -2244,7 +2301,7 @@ export function renderDashboard(status) {
         button.title = "Opened a new Pi chat. The text is in its message box; read it, then press Enter.";
       } catch (error) {
         if (tab) tab.close();
-        button.textContent = "Debug failed";
+        button.textContent = original + " failed";
         button.title = error.message;
       } finally {
         endAction();
@@ -2309,6 +2366,7 @@ export function renderDashboard(status) {
       [".copy-btn", copyBundle],
       [".dig-btn", digCause],
       [".debug-btn", debugCause],
+      [".agent-btn", agentCause],
       ["button[data-draft]", reviewDraft],
     ];
     document.addEventListener("click", (event) => {
@@ -2546,6 +2604,49 @@ export function createDashboardServer(options) {
         }
         return;
       }
+      if (req.method === "POST" && url.pathname === "/api/agent") {
+        const reply = (code, payload) => {
+          res.writeHead(code, { "content-type": "application/json" });
+          res.end(JSON.stringify(payload));
+        };
+        if (!isSameOriginRequest(req, host, server.address().port)) {
+          reply(403, { ok: false, reason: "This only answers the dashboard page itself." });
+          return;
+        }
+        let body;
+        try {
+          body = await readJsonBody(req, MAX_BODY_BYTES);
+        } catch (error) {
+          reply(error.status ?? 400, { ok: false, reason: error.message });
+          return;
+        }
+        try {
+          // Which agents exist is fixed in code; the page only picks one.
+          const name = typeof body.agent === "string" && Object.hasOwn(AGENT_PRESETS, body.agent) ? body.agent : "";
+          if (!name) throw Object.assign(new Error(`Unknown agent. Known: ${Object.keys(AGENT_PRESETS).join(", ")}.`), { status: 400 });
+          const config = await loadAgent(paths, name);
+          if (!config) throw Object.assign(new Error(`${AGENT_PRESETS[name].label} is not set up: create config/${AGENT_PRESETS[name].file} (an empty {} is enough).`), { status: 404 });
+          const bundle = await createBundle({
+            environment: body.environment,
+            key: body.key,
+            configPath: paths.configPath,
+            memoryPath: paths.memoryPath,
+            outboxPath: paths.outboxPath,
+            now: options.now?.() ?? new Date(),
+            execImpl: options.execImpl,
+          });
+          const started = await launchDig(config, bundle.markdown, {
+            stateDir: paths.digStateDir || (paths.statePath ? path.dirname(paths.statePath) : ""),
+            now: options.now?.() ?? new Date(),
+            execImpl: options.digExecImpl,
+            platform: options.platform,
+          });
+          reply(200, { ok: true, agent: name, command: started.command, directory: started.directory, bytes: bundle.bytes, stack: bundle.stack });
+        } catch (error) {
+          reply(error.status ?? 400, { ok: false, reason: error.message || "could not start the agent" });
+        }
+        return;
+      }
       if (req.method === "POST" && url.pathname === "/api/debug") {
         const reply = (code, payload) => {
           res.writeHead(code, { "content-type": "application/json" });
@@ -2554,7 +2655,7 @@ export function createDashboardServer(options) {
         // Same rule as Dig: a page on another origin must not be able to make
         // this server read a cause and hand it on.
         if (!isSameOriginRequest(req, host, server.address().port)) {
-          reply(403, { ok: false, reason: "Debug only answers the dashboard page itself." });
+          reply(403, { ok: false, reason: "The Pi button only answers the dashboard page itself." });
           return;
         }
         let body;
@@ -2566,7 +2667,7 @@ export function createDashboardServer(options) {
         }
         try {
           const config = await loadDebugConfig(debugPathFor(paths), { harnessDir: harnessDirFor(paths) });
-          if (!config) throw Object.assign(new Error("Debug is not set up: create config/debug.json (see config/debug.example.json)."), { status: 404 });
+          if (!config) throw Object.assign(new Error("Pi is not set up: create config/debug.json (see config/debug.example.json)."), { status: 404 });
           const bundle = await createBundle({
             environment: body.environment,
             key: body.key,

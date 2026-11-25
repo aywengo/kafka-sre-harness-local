@@ -73,3 +73,24 @@ test("launch says why when it cannot open Terminal, and refuses off macOS", asyn
     execImpl: async () => { throw Object.assign(new Error("x"), { stderr: "not allowed to send keystrokes\nmore" }); },
   }), /Terminal could not be opened: not allowed to send keystrokes/);
 });
+
+test("an agent preset fills in the command, arguments and folder, so the config holds only what differs", async () => {
+  const { AGENT_PRESETS, buttonLabel, loadAgentConfig, normalizeAgentConfig } = await import("../src/dig.mjs");
+  const claude = normalizeAgentConfig({}, AGENT_PRESETS.claude, { harnessDir: "/repo", preface: "Diagnose first.", home: HOME });
+  assert.deepEqual([claude.label, claude.command, claude.args, claude.directory, claude.promptVia, claude.preface], ["Claude", "claude", [], "/repo", "argument", "Diagnose first."]);
+  const code = normalizeAgentConfig({ label: "Code", directory: "~/work", args: ["--prompt", "--model", "x"] }, AGENT_PRESETS.opencode, { harnessDir: "/repo", home: HOME });
+  assert.deepEqual([code.label, code.command, code.args, code.directory], ["Code", "opencode", ["--prompt", "--model", "x"], "/Users/someone/work"]);
+  assert.deepEqual(normalizeAgentConfig({}, AGENT_PRESETS.opencode, { harnessDir: "/repo" }).args, ["--prompt"], "OpenCode takes its prompt with a flag");
+  assert.equal(normalizeAgentConfig({ enabled: false }, AGENT_PRESETS.claude, { harnessDir: "/repo" }), null);
+  assert.throws(() => normalizeAgentConfig({ command: "a b" }, AGENT_PRESETS.claude, { harnessDir: "/repo" }), /no spaces or shell characters/);
+  assert.throws(() => normalizeAgentConfig([], AGENT_PRESETS.claude), /must be an object/);
+
+  assert.equal(buttonLabel(undefined, "Pi"), "Pi");
+  assert.equal(buttonLabel("  Code ", "x"), "Code");
+  for (const bad of ["a".repeat(21), "two\nlines", "<b>x</b>"]) assert.throws(() => buttonLabel(bad, "x"), /at most 20/, bad);
+
+  const dir = await mkdtemp(path.join(tmpdir(), "kafka-sre-agent-"));
+  assert.equal(await loadAgentConfig(path.join(dir, "claude.json"), AGENT_PRESETS.claude, { harnessDir: "/repo" }), null, "no file, no button");
+  await writeFile(path.join(dir, "claude.json"), "{ nope", "utf8");
+  await assert.rejects(() => loadAgentConfig(path.join(dir, "claude.json"), AGENT_PRESETS.claude), /not valid JSON/);
+});
