@@ -537,6 +537,7 @@ export async function collectStatus(options = {}) {
   }));
 
   const dig = await digStatus(digPathFor(options));
+  const slack = await slackPollStatus(memoryPath);
   const debug = await debugStatus(debugPathFor(options), options);
   const [models, jira, drafts, kubectl, flags, proposals] = await Promise.all([
     probeModels(env, fetchImpl),
@@ -565,6 +566,7 @@ export async function collectStatus(options = {}) {
     jira,
     dig,
     debug,
+    slack,
     drafts,
     flags,
     proposals,
@@ -724,6 +726,18 @@ async function digStatus(file) {
   } catch (error) {
     return { enabled: false, reason: error.message };
   }
+}
+
+// The Slack poller's last recorded run, from the action log: when, whether it
+// worked, and what it said. null when no poll is recorded. The poller is a
+// command someone has to start, and it can fail on an expired token, so the
+// page has to say which of those it is rather than show an empty list.
+async function slackPollStatus(memoryPath) {
+  if (!memoryPath || !(await readable(memoryPath))) return null;
+  const polls = (await readRecentActions(memoryPath, 1000)).filter((action) => action.kind === "slack");
+  const last = polls.at(-1);
+  if (!last) return null;
+  return { at: last.at, ok: last.ok !== false, summary: String(last.summary ?? "") };
 }
 
 // Where the Debug settings live: beside the environments file, unless told. The
@@ -1304,6 +1318,22 @@ export function renderDashboard(status) {
       : jira.issues.length
         ? jira.issues.map((issue) => `<tr><td><a href="${escapeHtml(issue.url)}">${escapeHtml(issue.key)}</a></td><td>${escapeHtml(issue.summary)}</td><td>${escapeHtml(issue.status)}</td><td>${escapeHtml(issue.updated)}</td></tr>`).join("")
         : `<tr><td colspan="4">No open issues.</td></tr>`;
+  const slackStatusLine = (() => {
+    const poll = status.slack;
+    if (!poll) {
+      return '<p class="meta"><span class="badge badge-unknown">poller not run</span> No Slack poll is recorded. Drafts only appear while <code>node src/cli.mjs slack --watch</code> is running. It reads your direct messages and mentions and never posts.</p>';
+    }
+    const age = relativeAge(poll.at, now) || poll.at;
+    if (!poll.ok) {
+      const expired = /token_expired|invalid_auth|not_authed|token_revoked|account_inactive/.test(poll.summary);
+      const hint = expired
+        ? " The token in SLACK_TOKEN has expired or been revoked. A rotating token (xoxe.xoxp-…) lasts about 12 hours and the harness cannot refresh it: replace it in .env and restart the poller."
+        : "";
+      return `<p class="meta"><span class="badge badge-bad">poll failed</span> ${escapeHtml(age)}: ${escapeHtml(poll.summary)}${escapeHtml(hint)}</p>`;
+    }
+    const stale = now.getTime() - new Date(poll.at).getTime() > 15 * 60_000;
+    return `<p class="meta"><span class="badge ${stale ? "badge-warn" : "badge-ok"}">${stale ? "stale" : "polling"}</span> Last poll ${escapeHtml(age)}${poll.summary ? ` (${escapeHtml(poll.summary)})` : ""}.${stale ? " Is the poller still running?" : ""}</p>`;
+  })();
   const draftCards = status.drafts.length
     ? status.drafts.map((draft) => `
 <article class="draft">
@@ -1461,6 +1491,7 @@ export function renderDashboard(status) {
   <div data-live="drafts">
   ${showDrafts ? `<section class="wide">
     <h2>Slack drafts</h2>
+    ${slackStatusLine}
     ${draftCards}
   </section>` : ""}
   </div>

@@ -49,7 +49,7 @@ The page is `http://127.0.0.1:4173/`. It binds only to loopback. Every 15 second
 - **Run a health check now**: pick an environment and run the same read-only path as `node src/cli.mjs health --cluster <name>`, from the page. It writes to the outbox and records the action, same as the CLI. The model is skipped here by default, so this returns in a few seconds regardless of how long the local model would take.
 - **Reconnect**: shown only when at least one environment has a `connect` command (see [Reach a cluster that needs a tunnel](#reach-a-cluster-that-needs-a-tunnel)). Pick an environment and it runs that command, then shows what the script printed.
 - Open Jiras: off until `JIRA_BASE_URL`, `JIRA_EMAIL`, and `JIRA_API_TOKEN` are set. Then one `POST /rest/api/3/search/jql`. Optional `JIRA_JQL` overrides the default assignee filter. Create an API token in Atlassian account security settings. Do not read Chrome cookies or cache.
-- Slack drafts: shown only when Slack is in use (`SLACK_TOKEN` is set, or drafts are already waiting). Every `outbox/slack-*.md` with `Status: not sent`. **Mark reviewed** rewrites that line to `Status: reviewed`. It does not post to Slack.
+- Slack drafts: shown only when Slack is in use (`SLACK_TOKEN` is set, or drafts are already waiting). A line above the list says what the poller last did, read from the action log: `poller not run` (no poll is recorded, so start `node src/cli.mjs slack --watch`), `polling` with how long ago, `stale` when the last good poll was over 15 minutes ago (is the poller still running?), or `poll failed` with the reason. An expired token says so and what to do. A failure is recorded once, not once a minute, in `--watch` mode. Every `outbox/slack-*.md` with `Status: not sent`. **Mark reviewed** rewrites that line to `Status: reviewed`. It does not post to Slack.
 - Knowledge: open flags and pending proposals, the latest decisions, and the latest notes from `memory/`. Curate and accept stay on the CLI.
 
 ## Knowledge and memory in the dashboard
@@ -471,6 +471,10 @@ A bot token sees direct messages with the bot, and messages that @mention the bo
 export SLACK_TOKEN
 node src/cli.mjs slack --no-llm
 ```
+
+Nothing starts the poller for you: cron runs only the health ticks, and `slack` is a command you start yourself, once for a single poll or with `--watch` to keep polling (every 60 seconds, `--interval` to change it). No poller means no drafts, however long you wait.
+
+**The token has to stay valid.** A token that starts `xoxe.xoxp-` is a rotating token and expires after about 12 hours; the harness has no way to refresh it (that needs the Slack app's client id and secret). When it expires, `slack` stops with `token_expired`. Use a token that does not rotate (a user token, `xoxp-…`, from a Slack app your workspace allows), or paste a fresh one into `.env` and restart the poller each day.
 
 The first run writes `.state/slack.json` with a cursor per conversation and drafts nothing. The next run drafts direct messages, @mentions, and thread replies newer than that cursor. Each draft is `outbox/slack-<channel>-<ts>.md` and starts with `Status: not sent`. Channel chatter that does not mention you is ignored.
 
