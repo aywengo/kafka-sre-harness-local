@@ -18,6 +18,7 @@ import {
   appendAck,
   appendAction,
   appendFlag,
+  dismissFlag,
   listActiveAcks,
   listOpenFlags,
   listPendingProposals,
@@ -1106,6 +1107,7 @@ const DASHBOARD_STYLE = `
     button:disabled { opacity: .5; cursor: default; }
     button[type="submit"], .primary { background: var(--accent); border-color: var(--accent); color: #fff; }
     button[type="submit"]:hover { filter: brightness(1.08); color: #fff; background: var(--accent); }
+    .dismiss-btn { font-size: .72rem; padding: .1rem .5rem; font-weight: 600; border-radius: 7px; color: var(--muted); }
     .copy-btn, .dig-btn, .debug-btn, .ack-btn, .unack-btn { font-size: .72rem; padding: .12rem .55rem; font-weight: 600; border-radius: 7px; }
     .cause .copy-btn { margin-left: auto; }
     .cause .copy-btn + .dig-btn, .cause .dig-btn + .debug-btn { margin-left: 0; }
@@ -1373,9 +1375,10 @@ export function renderDashboard(status) {
   // token set, drafts waiting, or a poll recorded.
   const slackOff = status.slackSource?.source === "off";
   const showDrafts = !slackOff && (Boolean(harness.slackToken) || status.drafts.length > 0 || Boolean(status.slackSource) || Boolean(status.slack));
+  const dismissButton = (id, title) => `<button type="button" class="dismiss-btn" data-id="${escapeHtml(id)}" title="${escapeHtml(title)}">Dismiss</button>`;
   const flagRows = (status.flags ?? []).length
-    ? status.flags.map((row) => `<tr><td><span class="badge badge-warn">${escapeHtml(row.status)}</span></td><td>${escapeHtml(row.kind)}</td><td>${escapeHtml(row.title)}</td><td><code>${escapeHtml(row.id)}</code></td></tr>`).join("")
-    : `<tr><td colspan="4">No open flags.</td></tr>`;
+    ? status.flags.map((row) => `<tr><td><span class="badge badge-warn">${escapeHtml(row.status)}</span></td><td>${escapeHtml(row.kind)}</td><td>${escapeHtml(row.title)}${row.environment ? ` <span class="dim">· ${escapeHtml(row.environment)}</span>` : ""}</td><td><code>${escapeHtml(row.id)}</code></td><td>${dismissButton(row.id, "Close this flag without making a skill of it. A proposal made from it is moved aside, not deleted.")}</td></tr>`).join("")
+    : `<tr><td colspan="5">No open flags.</td></tr>`;
   const decisionItems = (status.decisions ?? []).length
     ? status.decisions.map((row) => `<li><span class="dim">${escapeHtml(String(row.at).slice(0, 10))}${row.environment ? ` · ${escapeHtml(row.environment)}` : ""}</span> <strong>${escapeHtml(row.title)}</strong>: ${escapeHtml(row.decision)} <span class="dim">Because ${escapeHtml(row.because)}</span></li>`).join("")
     : '<li class="dim">No decisions recorded. Add one with <code>node src/cli.mjs memory decision</code>.</li>';
@@ -1383,8 +1386,8 @@ export function renderDashboard(status) {
     ? status.notes.map((row) => `<li><span class="dim">${escapeHtml(String(row.at).slice(0, 10))}</span> ${escapeHtml(row.text)}</li>`).join("")
     : '<li class="dim">No notes yet. Add one with <code>node src/cli.mjs memory agent --add &quot;text&quot;</code>.</li>';
   const proposalRows = (status.proposals ?? []).length
-    ? status.proposals.map((row) => `<tr><td>${escapeHtml(row.id)}</td><td>${escapeHtml(row.target || "-")}</td><td>${escapeHtml(row.title)}</td></tr>`).join("")
-    : `<tr><td colspan="3">No pending proposals.</td></tr>`;
+    ? status.proposals.map((row) => `<tr><td>${escapeHtml(row.id)}</td><td>${escapeHtml(row.target || "-")}</td><td>${escapeHtml(row.title)}</td><td>${dismissButton(row.id, "Put this proposal aside without accepting it. The file is moved to memory/proposals/dismissed/, not deleted.")}</td></tr>`).join("")
+    : `<tr><td colspan="4">No pending proposals.</td></tr>`;
 
   const harnessOk = (label, value, okText, optional = false) => {
     const ok = value === okText || value === true;
@@ -1486,12 +1489,12 @@ export function renderDashboard(status) {
       <div>
         <h3>Flags</h3>
         <table>
-          <thead><tr><th>Status</th><th>Kind</th><th>Title</th><th>Id</th></tr></thead>
+          <thead><tr><th>Status</th><th>Kind</th><th>Title</th><th>Id</th><th></th></tr></thead>
           <tbody>${flagRows}</tbody>
         </table>
         <h3>Proposals</h3>
         <table>
-          <thead><tr><th>Id</th><th>Target</th><th>Title</th></tr></thead>
+          <thead><tr><th>Id</th><th>Target</th><th>Title</th><th></th></tr></thead>
           <tbody>${proposalRows}</tbody>
         </table>
         <p class="meta">Turn open flags into proposals with <code>node src/cli.mjs memory curate</code>; accept one with <code>node src/cli.mjs memory accept &lt;id&gt;</code>.</p>
@@ -1809,6 +1812,23 @@ export function renderDashboard(status) {
         setTimeout(() => { button.disabled = false; if (button.isConnected) button.textContent = original; }, 4000);
       }
     }
+    async function dismissKnowledge(button) {
+      if (!window.confirm("Dismiss this? It is closed without making a skill. A proposal is moved aside, not deleted.")) return;
+      const original = button.textContent;
+      button.disabled = true;
+      beginAction();
+      try {
+        const { response, result } = await postJson("/api/dismiss", { id: button.getAttribute("data-id") });
+        if (!response.ok || !result.ok) throw new Error(result.reason || \`HTTP \${response.status}\`);
+        liveUpdate();
+      } catch (error) {
+        button.textContent = "Failed";
+        button.title = error.message;
+        setTimeout(() => { button.disabled = false; if (button.isConnected) button.textContent = original; }, 4000);
+      } finally {
+        endAction();
+      }
+    }
     async function reviewDraft(button) {
       const { response } = await postJson("/api/review", { file: button.getAttribute("data-draft") });
       if (response.ok) liveUpdate();
@@ -1816,6 +1836,7 @@ export function renderDashboard(status) {
     }
     const DELEGATED = [
       [".flag-btn", flagFinding],
+      [".dismiss-btn", dismissKnowledge],
       [".ack-btn", acknowledgeCause],
       [".unack-btn", liftAcknowledgement],
       [".copy-btn", copyBundle],
@@ -2135,6 +2156,26 @@ export function createDashboardServer(options) {
         } catch (error) {
           res.writeHead(400, { "content-type": "application/json" });
           res.end(JSON.stringify({ ok: false, reason: error.message || "could not record" }));
+        }
+        return;
+      }
+      if (req.method === "POST" && url.pathname === "/api/dismiss") {
+        let body;
+        try {
+          body = await readJsonBody(req, MAX_BODY_BYTES);
+        } catch (error) {
+          res.writeHead(error.status ?? 400, { "content-type": "application/json" });
+          res.end(JSON.stringify({ ok: false, reason: error.message }));
+          return;
+        }
+        try {
+          if (!paths.memoryPath) throw new Error("Memory is not configured.");
+          const result = await dismissFlag(paths.memoryPath, body.id, { now: options.now?.() ?? new Date() });
+          res.writeHead(200, { "content-type": "application/json" });
+          res.end(JSON.stringify({ ok: true, id: result.id, status: result.status }));
+        } catch (error) {
+          res.writeHead(400, { "content-type": "application/json" });
+          res.end(JSON.stringify({ ok: false, reason: error.message || "could not dismiss" }));
         }
         return;
       }

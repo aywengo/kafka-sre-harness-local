@@ -58,7 +58,7 @@ Memory is `memory/` (see [Keep a local memory](#keep-a-local-memory)). The Knowl
 
 The page writes one thing: **⚑ on a finding** prompts for what the harness should know and records a `gap` flag naming that resource. The dashboard used to have an "Ask the harness" chat that read this memory and could save notes; it was removed in favour of the Pi web UI (see **Debug** above), so no chat on the dashboard reads memory now. The CLI still does: `node src/cli.mjs memory`.
 
-What the page writes is scrubbed of tokens, webhook URLs, and PEM blocks like any other memory write, and a request over 64 KB is refused. Flags go into the same queue as `memory flag`: `memory curate` turns open flags into proposals, and `memory accept` is still what creates a skill. The page never edits a skill file.
+What the page writes is scrubbed of tokens, webhook URLs, and PEM blocks like any other memory write, and a request over 64 KB is refused. Flags go into the same queue as `memory flag`: `memory curate` turns open flags into proposals, and `memory accept` is still what creates a skill. The page never edits a skill file; it can only **Dismiss** a flag or proposal, which closes it and moves the proposal file aside.
 
 Decisions are structured (topic, title, decision, because), so they stay on the CLI: `node src/cli.mjs memory decision`. Notes are added with `node src/cli.mjs memory agent --add "text"`.
 
@@ -99,9 +99,14 @@ node src/cli.mjs memory flag --kind gap --title "under-replication count" \
   --detail "The report does not include broker under-replicated partition counts."
 node src/cli.mjs memory curate --no-llm
 node src/cli.mjs memory accept <id>
+node src/cli.mjs memory dismiss <id>
 ```
 
 `gap` and `wrong` flag missing or incorrect knowledge. `skill` proposes a new procedure. `curate` writes `memory/proposals/<id>.md` and does not edit skill files. `accept` creates a new directory under `.claude/skills` or `.pi/skills` only when that name does not exist and is not a protected skill. Improving an existing skill stays a hand edit.
+
+A proposal is a **draft** until it has real steps. Without a model (`--no-llm`, or one that could not be reached) `curate` can only write placeholder steps, so it marks the proposal with a `Status: DRAFT` line, and `accept` refuses it: edit `memory/proposals/<id>.md` (the steps, and a `description` that says when to use the skill, since that is what makes a skill get picked), delete the `Status: DRAFT` line, then accept. `accept <id> --force` accepts a draft as it is; put the id first, because a flag in front of it would take the id as its value. Steps a model wrote are not marked, though you still name the id to accept them. The description is written as a quoted string, so a title like `Finding: broker-0` is valid in the skill's front matter.
+
+`dismiss <id>` closes a flag without making a skill of it, by flag id or proposal id. It moves the proposal file to `memory/proposals/dismissed/` (nothing is deleted) and keeps the flag in the journal as `dismissed`. A flag that was already accepted into a skill cannot be dismissed. The dashboard's Knowledge pane has a **Dismiss** button on each flag and proposal that does the same.
 
 triage, health, tick, gate, and slack append an action line. The line is the playbook, the cluster read, and a finding count. It does not copy the incident text. Tokens, PEM bodies, and webhook URLs are scrubbed. Cluster facts stay in this directory rather than a hosted agent memory.
 

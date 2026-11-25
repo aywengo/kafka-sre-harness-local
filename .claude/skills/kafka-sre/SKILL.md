@@ -35,9 +35,10 @@ node src/cli.mjs memory agent --add "Paste Findings. Leave the Model section in 
 node src/cli.mjs memory flag --kind gap --title "..." --detail "..."
 node src/cli.mjs memory curate --no-llm
 node src/cli.mjs memory accept <id>
+node src/cli.mjs memory dismiss <id>
 ```
 
-When a check, field, or procedure is missing or wrong, record `memory flag` and keep working from the report. Do not edit skill files in that turn. Propose a new skill with `--kind skill`. Run `memory curate` when the operator asks. Run `memory accept` only after the operator names the proposal id. Accept creates a new directory under `.claude/skills` or `.pi/skills` and never overwrites `kafka-sre`, `strimzi-health`, `consumer-lag`, `schema-change`, or `incident-triage`.
+When a check, field, or procedure is missing or wrong, record `memory flag` and keep working from the report. Do not edit skill files in that turn. Propose a new skill with `--kind skill`. Run `memory curate` when the operator asks. Run `memory accept` only after the operator names the proposal id. A proposal marked `Status: DRAFT` has placeholder steps and is refused: it needs real steps and a description that says when to use the skill first. `memory dismiss <id>` closes a flag or proposal without making a skill. Accept creates a new directory under `.claude/skills` or `.pi/skills` and never overwrites `kafka-sre`, `strimzi-health`, `consumer-lag`, `schema-change`, or `incident-triage`.
 
 Cluster names, decisions, and working notes stay in this directory. Leave them out of any hosted or home-directory agent memory. The CLI scrubs tokens, PEM bodies, and webhook URLs before it writes.
 
@@ -65,6 +66,7 @@ A missing `config/clusters.json` stops the live commands. Say the file is missin
 | Flag a knowledge gap | `node src/cli.mjs memory flag --kind gap\|wrong\|skill --title "..." --detail "..."` |
 | Curate open flags | `node src/cli.mjs memory curate --no-llm` |
 | Accept a skill proposal | `node src/cli.mjs memory accept <id>` |
+| Dismiss a flag or proposal | `node src/cli.mjs memory dismiss <id>` |
 | Local dashboard | `node src/cli.mjs dashboard` |
 
 `--no-llm` stays on unless the operator asked for the local model. The Model section restates the facts above it.
