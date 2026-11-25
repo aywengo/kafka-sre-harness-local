@@ -648,3 +648,24 @@ export async function writeDigest(dir, environment, { text, sourceHash, model = 
   await rename(tmp, file);
   return digests[environment];
 }
+
+// Rewrite the notes file from a list of notes ({ at, environment, text }), in the
+// order given. Used when notes are tidied: merged or removed. Each is scrubbed and
+// bounded like a note added one at a time.
+export async function writeAgentNotes(dir, notes) {
+  const blocks = [];
+  for (const note of notes) {
+    const text = redactSecrets(note.text).trim().slice(0, MAX_FREE_TEXT);
+    if (!text) throw new Error("A note needs text.");
+    const environment = String(note.environment ?? "").trim();
+    if (environment && !NOTE_ENVIRONMENT.test(environment)) throw new Error("A note's environment is a name of letters, digits, dots, dashes or underscores.");
+    blocks.push(`## ${note.at}${environment ? ` [${environment}]` : ""}\n\n${text}\n`);
+  }
+  const file = memoryPaths(dir).agent;
+  const next = `# Agent memory\n\nLocal notes for the agent that runs this harness.\n\n${blocks.join("\n")}`;
+  await mkdir(path.dirname(file), { recursive: true });
+  const tmp = `${file}.tmp`;
+  await writeFile(tmp, next, "utf8");
+  await rename(tmp, file);
+  return blocks.length;
+}

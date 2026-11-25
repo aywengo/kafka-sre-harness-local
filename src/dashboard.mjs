@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { access, readdir, readFile, stat, writeFile } from "node:fs/promises";
 import http from "node:http";
 import { userInfo } from "node:os";
@@ -31,6 +32,7 @@ import {
   readDigests,
   readRecentActions,
   redactSecrets,
+  writeAgentNotes,
   writeDigest,
 } from "./memory.mjs";
 import { evaluateSchedules, resolveSchedules } from "./schedule.mjs";
@@ -877,6 +879,94 @@ async function digestsStatus(memoryPath, environmentNames) {
   return rows;
 }
 
+// Tidying notes. The model proposes; nothing changes until the operator picks
+// proposals and applies them. A note is named by its place and a hash of its
+// words, so a proposal made against one list of notes is refused against another.
+const TIDY_NOTES = 60;
+export const TIDY_SYSTEM_PROMPT = "You tidy an operator's notes about Kafka environments. Propose only two kinds of change. Remove a note that repeats another note, or that a later note plainly replaces. Merge two or more notes about the same thing and the same environment into one note that keeps every fact in them. Never invent facts, and leave alone any note you are not sure about. Answer with JSON only, no other words, in the form {\"actions\":[{\"action\":\"remove\",\"id\":\"<id>\",\"reason\":\"...\"},{\"action\":\"merge\",\"ids\":[\"<id>\",\"<id>\"],\"text\":\"the merged note\",\"reason\":\"...\"}]}. If nothing needs tidying answer {\"actions\":[]}.";
+
+export function noteIds(notes) {
+  return notes.map((note, index) => `${index + 1}-${createHash("sha256").update(`${note.at}\n${note.environment}\n${note.text}`).digest("hex").slice(0, 6)}`);
+}
+
+export function tidyPacket(notes, ids = noteIds(notes)) {
+  return [
+    "Notes (oldest first), each with its id:",
+    ...notes.map((note, index) => `[${ids[index]}] ${String(note.at).slice(0, 10)}${note.environment ? ` [${note.environment}]` : " [all environments]"}: ${oneLine(note.text, 600)}`),
+    "Answer with the JSON.",
+  ].join("\n");
+}
+
+// Read what the model said as a list of changes, keeping only those that make
+// sense against these notes: known ids, none used twice, a merge of two or more
+// notes about one environment with some text.
+export function parseTidy(answer, notes) {
+  const ids = noteIds(notes);
+  const known = new Map(ids.map((id, index) => [id, index]));
+  const text = String(answer ?? "");
+  let raw;
+  try {
+    raw = JSON.parse(text.slice(text.indexOf("{"), text.lastIndexOf("}") + 1)).actions;
+  } catch {
+    return { proposals: [], dropped: 0, unreadable: true };
+  }
+  if (!Array.isArray(raw)) return { proposals: [], dropped: 0, unreadable: true };
+  const used = new Set();
+  const proposals = [];
+  let dropped = 0;
+  for (const item of raw) {
+    const wanted = item?.action === "remove" ? [item.id] : item?.action === "merge" && Array.isArray(item.ids) ? item.ids : null;
+    const valid = wanted && wanted.every((id) => known.has(id)) && new Set(wanted).size === wanted.length && !wanted.some((id) => used.has(id));
+    const rows = valid ? wanted.map((id) => notes[known.get(id)]) : [];
+    const mergeText = typeof item?.text === "string" ? redactSecrets(item.text).trim().slice(0, MAX_NOTE) : "";
+    const sound = valid && (item.action === "remove" ? wanted.length === 1 : wanted.length >= 2 && mergeText && new Set(rows.map((row) => row.environment)).size === 1);
+    if (!sound) { dropped += 1; continue; }
+    wanted.forEach((id) => used.add(id));
+    proposals.push({
+      action: item.action,
+      ids: wanted,
+      reason: oneLine(item.reason ?? "", 300),
+      ...(item.action === "merge" ? { text: mergeText } : {}),
+      notes: wanted.map((id) => ({ id, at: notes[known.get(id)].at, environment: notes[known.get(id)].environment, text: notes[known.get(id)].text })),
+    });
+  }
+  return { proposals, dropped };
+}
+
+// Apply the proposals the operator chose, against the notes as they are now. Any
+// id that no longer names the same note refuses the whole change, with nothing
+// written. A merged note takes the place and time of the newest note it replaces.
+export async function applyTidy(memoryPath, actions) {
+  if (!memoryPath) throw new Error("Memory is not configured.");
+  if (!Array.isArray(actions) || actions.length === 0) throw Object.assign(new Error("Nothing was chosen to apply."), { status: 400 });
+  const notes = parseAgentNotes(await readAgent(memoryPaths(memoryPath).agent));
+  const ids = noteIds(notes);
+  const index = new Map(ids.map((id, position) => [id, position]));
+  const drop = new Set();
+  const replace = new Map();
+  for (const action of actions) {
+    const wanted = action?.action === "remove" ? [action.id] : action?.action === "merge" && Array.isArray(action.ids) ? action.ids : null;
+    if (!wanted || wanted.length === 0 || (action.action === "merge" && wanted.length < 2)) throw Object.assign(new Error("A change is a removal or a merge of two or more notes."), { status: 400 });
+    for (const id of wanted) {
+      if (!index.has(id)) throw Object.assign(new Error("The notes have changed since these were suggested. Run Tidy again."), { status: 409 });
+      if (drop.has(id)) throw Object.assign(new Error("A note can be in only one change."), { status: 400 });
+      drop.add(id);
+    }
+    if (action.action === "merge") {
+      const rows = wanted.map((id) => notes[index.get(id)]);
+      const text = String(action.text ?? "").trim();
+      if (!text) throw Object.assign(new Error("A merged note needs text."), { status: 400 });
+      if (new Set(rows.map((row) => row.environment)).size !== 1) throw Object.assign(new Error("Only notes about the same environment can be merged."), { status: 400 });
+      const newest = wanted.map((id) => index.get(id)).sort((a, b) => a - b).at(-1);
+      drop.delete(ids[newest]);
+      replace.set(newest, { at: notes[newest].at, environment: rows[0].environment, text });
+    }
+  }
+  const next = notes.flatMap((note, position) => (drop.has(ids[position]) ? [] : [replace.get(position) ?? note]));
+  await writeAgentNotes(memoryPath, next);
+  return { before: notes.length, after: next.length };
+}
+
 // Where the Slack source is set: beside the environments file, unless told.
 function slackConfigPathFor(paths) {
   if (paths.slackConfigPath) return paths.slackConfigPath;
@@ -1269,6 +1359,10 @@ const DASHBOARD_STYLE = `
     .digest-head .ai-btn { margin-left: auto; }
     .digest-text { margin: .35rem 0 0; font-size: .88rem; }
     .digest-text.stale { color: var(--muted); }
+    .tidy-dialog { width: min(680px, calc(100vw - 2rem)); max-height: 85vh; overflow: auto; }
+    .tidy-item { padding: .55rem 0; border-bottom: 1px solid var(--border); }
+    .tidy-item textarea { width: 100%; margin-top: .35rem; font: inherit; font-size: .88rem; }
+    .tidy-note { margin: .25rem 0 0 1.4rem; font-size: .85rem; color: var(--muted); }
     .pane-actions { margin: .2rem 0 .6rem; }
     .ai-btn { font-size: .8rem; padding: .3rem .75rem; border-radius: 9px; color: var(--accent); border-color: var(--accent); background: var(--accent-bg); }
     .env-actions { display: inline-flex; gap: .3rem; margin-left: .35rem; }
@@ -1682,6 +1776,7 @@ export function renderDashboard(status) {
         <ul class="knowledge-list">${decisionItems}</ul>
         <h3>Notes</h3>
         <ul class="knowledge-list">${noteItems}</ul>
+        ${(status.notes ?? []).length >= 2 && status.llm?.available ? `<p class="pane-actions"><button type="button" class="ai-btn tidy-btn" title="The model looks for notes that repeat each other or are replaced by a later one, and proposes removing or merging them. Nothing changes until you choose proposals and apply them.">✦ Tidy notes</button></p>` : ""}
         <h3>Briefs</h3>
         ${digestItems}
       </div>
@@ -1721,6 +1816,18 @@ export function renderDashboard(status) {
       </div>
     </form>
   </dialog>
+
+  ${status.llm?.available ? `<dialog id="tidy-dialog" class="note-dialog tidy-dialog">
+    <h3>Tidy notes</h3>
+    <p class="meta" id="tidy-help">The model proposes; nothing changes until you tick proposals and apply them. A merged note's words can be edited first.</p>
+    <div id="tidy-list"></div>
+    <p class="meta" id="tidy-status" role="status"></p>
+    <div class="note-actions">
+      <span class="spacer"></span>
+      <button type="button" id="tidy-close">Close</button>
+      <button type="button" id="tidy-apply" class="primary">Apply ticked</button>
+    </div>
+  </dialog>` : ""}
 
   <script>
     // Long actions (a check, Reconnect, Debug) pause the live update, so the
@@ -1833,6 +1940,82 @@ export function renderDashboard(status) {
         endAction();
         liveUpdate();
       }
+    }
+    const tidyDialog = document.getElementById("tidy-dialog");
+    function openTidy(proposals) {
+      const list = document.getElementById("tidy-list");
+      list.textContent = "";
+      document.getElementById("tidy-status").textContent = "";
+      proposals.forEach((proposal, position) => {
+        const box = document.createElement("div");
+        box.className = "tidy-item";
+        box.dataset.position = String(position);
+        const head = document.createElement("label");
+        const tick = document.createElement("input");
+        tick.type = "checkbox";
+        head.append(tick, " " + (proposal.action === "merge" ? "Merge " + proposal.notes.length + " notes into one" : "Remove this note") + (proposal.reason ? " (" + proposal.reason + ")" : ""));
+        box.append(head);
+        proposal.notes.forEach((note) => {
+          const row = document.createElement("p");
+          row.className = "tidy-note";
+          row.textContent = note.at.slice(0, 10) + (note.environment ? " [" + note.environment + "]" : "") + ": " + note.text;
+          box.append(row);
+        });
+        if (proposal.action === "merge") {
+          const area = document.createElement("textarea");
+          area.rows = 4;
+          area.maxLength = 2000;
+          area.value = proposal.text;
+          area.setAttribute("aria-label", "Merged note");
+          box.append(area);
+        }
+        list.append(box);
+      });
+      tidyDialog.showModal();
+    }
+    function tidyNotes(button) {
+      return modelAction(button, {
+        title: "Tidy notes",
+        working: "The model is reading the notes. This can take a minute or more…",
+        route: "/api/tidy-notes",
+        body: {},
+        describe: (result) => {
+          if (!result.proposals.length) {
+            showAction("Tidy notes", "Nothing to tidy: the model found no repeated or replaced notes" + (result.dropped ? " (" + result.dropped + " suggestion(s) it made did not hold up and were ignored)" : "") + ".", "ok");
+            return;
+          }
+          outputBox.hidden = true;
+          tidyDialog.proposals = result.proposals;
+          openTidy(result.proposals);
+        },
+      });
+    }
+    if (tidyDialog) {
+      document.getElementById("tidy-close").addEventListener("click", () => tidyDialog.close());
+      document.getElementById("tidy-apply").addEventListener("click", async () => {
+        const actions = [];
+        tidyDialog.querySelectorAll(".tidy-item").forEach((box) => {
+          if (!box.querySelector("input[type=checkbox]").checked) return;
+          const proposal = tidyDialog.proposals[Number(box.dataset.position)];
+          if (proposal.action === "remove") actions.push({ action: "remove", id: proposal.ids[0] });
+          else actions.push({ action: "merge", ids: proposal.ids, text: box.querySelector("textarea").value.trim() });
+        });
+        const status = document.getElementById("tidy-status");
+        if (!actions.length) { status.textContent = "Tick at least one proposal."; return; }
+        const apply = document.getElementById("tidy-apply");
+        apply.disabled = true;
+        try {
+          const { response, result } = await postJson("/api/tidy-apply", { actions });
+          if (!response.ok || !result.ok) throw new Error(result.reason || "HTTP " + response.status);
+          tidyDialog.close();
+          showAction("Tidy notes", "Applied: " + result.before + " notes became " + result.after + ".", "ok");
+          liveUpdate();
+        } catch (error) {
+          status.textContent = "Not applied: " + error.message;
+        } finally {
+          apply.disabled = false;
+        }
+      });
     }
     function writeBrief(button) {
       const environment = button.getAttribute("data-environment") || "";
@@ -2117,6 +2300,7 @@ export function renderDashboard(status) {
       [".note-btn", noteFinding],
       [".curate-btn", curateWithModel],
       [".digest-btn", writeBrief],
+      [".tidy-btn", tidyNotes],
       [".check-btn", (button) => environmentAction(button, "check")],
       [".connect-btn", (button) => environmentAction(button, "connect")],
       [".dismiss-btn", dismissKnowledge],
@@ -2506,6 +2690,44 @@ export function createDashboardServer(options) {
         } catch (error) {
           res.writeHead(error.status ?? 400, { "content-type": "application/json" });
           res.end(JSON.stringify({ ok: false, reason: error.message || "could not suggest a note" }));
+        }
+        return;
+      }
+      if (req.method === "POST" && url.pathname === "/api/tidy-notes") {
+        try {
+          await readJsonBody(req, MAX_BODY_BYTES);
+          const result = await withModel(async () => {
+            const profile = await modelForTask(paths, options.env ?? process.env);
+            const notes = parseAgentNotes(await readAgent(memoryPaths(paths.memoryPath).agent));
+            if (notes.length < 2) throw Object.assign(new Error("There are fewer than two notes, so there is nothing to tidy."), { status: 400 });
+            // Only the newest are read. Ids count from the start of the file, so the older ones keep theirs.
+            const offset = Math.max(0, notes.length - TIDY_NOTES);
+            const ids = noteIds(notes);
+            const answer = await summarize(tidyPacket(notes.slice(offset), ids.slice(offset)), taskModelOptions(profile, { systemPrompt: TIDY_SYSTEM_PROMPT, maxTokens: 900, fetchImpl: options.fetchImpl }));
+            if (!answer.used || !answer.text.trim()) throw Object.assign(new Error(answer.reason || "The model did not answer."), { status: 502 });
+            const parsed = parseTidy(answer.text, notes);
+            if (parsed.unreadable) throw Object.assign(new Error("The model's answer could not be read as a list of changes. Try again."), { status: 502 });
+            const allowed = new Set(ids.slice(offset));
+            const proposals = parsed.proposals.filter((proposal) => proposal.ids.every((id) => allowed.has(id)));
+            return { proposals, dropped: parsed.dropped + parsed.proposals.length - proposals.length, notes: notes.length };
+          });
+          res.writeHead(200, { "content-type": "application/json" });
+          res.end(JSON.stringify({ ok: true, ...result }));
+        } catch (error) {
+          res.writeHead(error.status ?? 400, { "content-type": "application/json" });
+          res.end(JSON.stringify({ ok: false, reason: error.message || "could not tidy notes" }));
+        }
+        return;
+      }
+      if (req.method === "POST" && url.pathname === "/api/tidy-apply") {
+        try {
+          const body = await readJsonBody(req, MAX_BODY_BYTES);
+          const result = await applyTidy(paths.memoryPath, body.actions);
+          res.writeHead(200, { "content-type": "application/json" });
+          res.end(JSON.stringify({ ok: true, ...result }));
+        } catch (error) {
+          res.writeHead(error.status ?? 400, { "content-type": "application/json" });
+          res.end(JSON.stringify({ ok: false, reason: error.message || "could not apply" }));
         }
         return;
       }
