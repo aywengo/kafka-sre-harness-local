@@ -20,7 +20,7 @@ import {
 } from "./memory.mjs";
 import { classifyShell } from "./policy.mjs";
 import { resolveSchedules, runDue } from "./schedule.mjs";
-import { alertMessage, readLoopState, runLoops, writeLoopState } from "./loops.mjs";
+import { alertMessage, describeLoops, readLoopState, runLoops, writeLoopState } from "./loops.mjs";
 import { loadModelEnv, resolveLlm, summarizeOptions } from "./models.mjs";
 import { pollSlack, tokenSource } from "./slack.mjs";
 import { commandSource, loadSlackConfig } from "./slack-source.mjs";
@@ -237,6 +237,7 @@ async function main() {
 
   triage --file incidents/example-lag.json [--config config/clusters.example.json] [--no-llm]
   health --cluster demo [--config config/clusters.json] [--deliver local]
+  loops [--schedules config/schedules.json] [--config config/clusters.json]   list every loop, and check them, without touching a cluster
   tick [--schedules config/schedules.json] [--state .state/schedules.json] [--loop-state .state/loops.json] [--no-llm] [--llm-env .env]
   clusters --config config/clusters.example.json
   connect --cluster demo [--config config/clusters.json]
@@ -520,6 +521,31 @@ Real routes stay in config/clusters.json and config/schedules.json.
     return;
   }
 
+  if (cmd === "loops") {
+    // Read-only: the files and the stamps, never a cluster. Exits 1 when any loop would not run.
+    const schedules = await loadJson(flagPath(flags, "schedules", "config/schedules.json"));
+    const config = await loadJson(flagPath(flags, "config", "config/clusters.json"));
+    const stateFile = flagPath(flags, "state", ".state/schedules.json");
+    const loops = describeLoops({
+      schedules: schedules.schedules ?? [],
+      environments: listEnvironments(config),
+      state: await readState(stateFile),
+      loopState: await readLoopState(flagPath(flags, "loop-state", path.join(path.dirname(stateFile), "loops.json"))),
+      now: flags.now ? new Date(flags.now) : new Date(),
+    });
+    if (loops.length === 0) process.stdout.write("(no loops)\n");
+    for (const loop of loops) {
+      process.stdout.write([
+        `${loop.id}  ${loop.cluster}  ${loop.clock}  check ${loop.check}${loop.llm ? "  model" : ""}`,
+        loop.when ? `  runs when: ${loop.when}` : "",
+        loop.alert ? `  alert: ${loop.alert}` : "",
+        `  last ${loop.last || "never"}${loop.next ? `, next ${loop.next}` : ""}`,
+        loop.problem ? `  PROBLEM: ${loop.problem}` : "",
+      ].filter(Boolean).join("\n") + "\n");
+    }
+    if (loops.some((loop) => loop.problem)) process.exitCode = 1;
+    return;
+  }
   if (cmd === "tick") {
     try {
       await withLoopLock(lockFile(flags), "tick", () => runTick(flags));

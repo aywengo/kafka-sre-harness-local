@@ -3,7 +3,7 @@ import path from "node:path";
 import { CHECK_NAMES } from "./checks.mjs";
 import { findingKey } from "./findings.mjs";
 import { runDue } from "./schedule.mjs";
-import { parseEvery } from "./time.mjs";
+import { nextDueAt, parseEvery } from "./time.mjs";
 
 // Loops that depend on each other, and loops that speak up.
 //
@@ -109,6 +109,47 @@ export function loopProblems(schedules) {
     }
   }
   return problems;
+}
+
+// What each loop is, as a list: for a person, or an agent, to read before
+// changing one. It reads the files and the stamps and nothing else, so it never
+// touches a cluster. `problems` is everything that would stop a loop running.
+export function describeLoops({ schedules, environments = [], state = {}, loopState = { seen: {}, fired: {} }, now }) {
+  const known = new Set(environments.map((environment) => environment.name));
+  const problems = loopProblems(schedules);
+  return (schedules ?? []).map((schedule) => {
+    const problem = problems.get(schedule.id) ?? (known.has(schedule.cluster) ? "" : `Schedule ${schedule.id}: "${schedule.cluster}" is not an environment. Known: ${[...known].join(", ") || "(none)"}.`);
+    let info = null;
+    try {
+      info = normalizeLoop(schedule, schedules);
+    } catch {
+      // The problem above says why.
+    }
+    const clock = schedule.after
+      ? `after ${schedule.after}`
+      : schedule.every ? `every ${schedule.every}` : schedule.dailyAt ? `daily ${schedule.dailyAt}` : "environment default";
+    let next = "";
+    if (!schedule.after && !problem) {
+      try {
+        next = nextDueAt(schedule.every || schedule.dailyAt ? schedule : { ...schedule, every: environments.find((e) => e.name === schedule.cluster)?.healthEvery ?? "15m" }, state[schedule.id] ?? null, now).toISOString();
+      } catch {
+        next = "";
+      }
+    }
+    return {
+      id: schedule.id,
+      cluster: schedule.cluster,
+      clock,
+      check: info?.check ?? (schedule.check ?? "health"),
+      when: info?.trigger ? `${info.trigger.when}${info.trigger.matchText ? ` /${info.trigger.matchText}/` : ""}${info.trigger.min > 1 ? ` x${info.trigger.min}` : ""}, cooldown ${info.trigger.cooldown}` : "",
+      alert: info?.alert ? `${info.alert.when}${info.alert.matchText ? ` /${info.alert.matchText}/` : ""}${info.alert.min > 1 ? ` x${info.alert.min}` : ""} -> ${info.alert.deliver.join(", ")}, cooldown ${info.alert.cooldown}` : "",
+      llm: schedule.llm === true,
+      deliver: schedule.deliver ?? ["local"],
+      last: schedule.after ? (loopState.fired?.[schedule.id] ?? "") : (state[schedule.id] ?? ""),
+      next,
+      problem,
+    };
+  });
 }
 
 // Whether a report meets a rule. `previousKeys` is what the same loop found the
