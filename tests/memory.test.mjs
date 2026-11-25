@@ -109,9 +109,9 @@ test("flag curate and accept create a new skill without overwriting protected on
 
   const created = await curateFlags(dir, { now: NOW, noLlm: true });
   assert.equal(created.length, 1);
-  assert.equal(created[0].target, ".claude/skills/rolling-update-check");
+  assert.equal(created[0].target, "skills/rolling-update-check");
   const proposal = await readFile(path.join(dir, "proposals", `${flag.id}.md`), "utf8");
-  assert.match(proposal, /Target: \.claude\/skills\/rolling-update-check/);
+  assert.match(proposal, /Target: skills\/rolling-update-check/);
   assert.match(proposal, /Check Strimzi rolling update/);
   const shown = await showMemory(dir, 10);
   assert.match(shown, /## Flags/);
@@ -122,8 +122,8 @@ test("flag curate and accept create a new skill without overwriting protected on
   assert.match(proposal, /^Status: DRAFT/m);
   await assert.rejects(() => acceptProposal(dir, flag.id, { repoRoot, now: NOW }), /still a draft/);
   const accepted = await acceptProposal(dir, flag.id, { repoRoot, now: NOW, force: true });
-  assert.equal(accepted.target, ".claude/skills/rolling-update-check");
-  await access(path.join(repoRoot, ".claude", "skills", "rolling-update-check", "SKILL.md"));
+  assert.equal(accepted.target, "skills/rolling-update-check");
+  await access(path.join(repoRoot, "skills", "rolling-update-check", "SKILL.md"));
 
   await appendFlag(dir, {
     kind: "skill",
@@ -143,12 +143,12 @@ test("flag curate and accept create a new skill without overwriting protected on
     detail: "The report does not include broker under-replicated partition counts.",
   }, NOW);
   const gap = await curateFlags(dir, { now: NOW, noLlm: true });
-  assert.equal(gap[0].target.startsWith(".pi/skills/"), true);
+  assert.equal(gap[0].target.startsWith("skills/"), true);
 
   await writeFile(path.join(dir, "proposals", "evil.md"), "Target: ../etc/passwd\n", "utf8");
   await assert.rejects(
     () => acceptProposal(dir, "evil", { repoRoot, now: NOW }),
-    /Target under \.claude\/skills or \.pi\/skills|invalid/,
+    /Target under skills\/|invalid/,
   );
 });
 
@@ -263,14 +263,14 @@ test("placeholder steps make a draft that cannot be accepted until someone write
     assert.match(error.message, /--force/);
     return true;
   });
-  await assert.rejects(() => access(path.join(repoRoot, ".pi", "skills", "disk-alerts")), /ENOENT/, "nothing was written");
+  await assert.rejects(() => access(path.join(repoRoot, "skills", "disk-alerts")), /ENOENT/, "nothing was written");
 
   // Writing the procedure and deleting the line makes it acceptable.
   const written = draft.replace(/^Status: DRAFT.*\n/m, "").replace(/## Steps[\s\S]*$/, "## Steps\n\n1. Read the topic sizes.\n2. Name the largest.\n");
   await writeFile(file, written, "utf8");
   const accepted = await acceptProposal(dir, flag.id, { repoRoot, now: NOW });
-  assert.equal(accepted.target, ".pi/skills/disk-alerts");
-  assert.equal((await readFile(path.join(repoRoot, ".pi", "skills", "disk-alerts", "SKILL.md"), "utf8")).includes("Status: DRAFT"), false);
+  assert.equal(accepted.target, "skills/disk-alerts");
+  assert.equal((await readFile(path.join(repoRoot, "skills", "disk-alerts", "SKILL.md"), "utf8")).includes("Status: DRAFT"), false);
 });
 
 test("steps a model wrote are not a draft, and a model that was not reached is", async () => {
@@ -281,7 +281,7 @@ test("steps a model wrote are not a draft, and a model that was not reached is",
   assert.match(fromModel, /Read the topic sizes/);
   assert.equal(/^Status: DRAFT/m.test(fromModel), false, "real steps are not a draft");
   const accepted = await acceptProposal(written.dir, flag.id, { repoRoot: written.repoRoot, now: NOW });
-  assert.equal(accepted.target, ".pi/skills/model-wrote-it", "and can be accepted as they are");
+  assert.equal(accepted.target, "skills/model-wrote-it", "and can be accepted as they are");
 
   const unreached = await factory();
   const other = await appendFlag(unreached.dir, { kind: "gap", title: "no model", detail: "d" }, NOW);
@@ -388,4 +388,23 @@ test("a digest is stored per environment, scrubbed and bounded, and replaced whe
   await assert.rejects(() => writeDigest(dir, "", { text: "t", sourceHash: "e" }), /one environment/);
   await writeFile(path.join(dir, "digests.json"), "not json", "utf8");
   assert.deepEqual(await readDigests(dir), {}, "a damaged file is no digests, not a crash");
+});
+
+test("a proposal written before skills were shared is accepted into skills/, and nothing outside it is", async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), "kafka-sre-legacy-"));
+  const repoRoot = dir;
+  const memory = path.join(dir, "memory");
+  await mkdir(path.join(memory, "proposals"), { recursive: true });
+  const body = (target) => `Target: ${target}\n\n---\nname: x\ndescription: "when to use x"\n---\n\n## Steps\n\n1. Look.\n`;
+  for (const [id, target] of [["old-claude", ".claude/skills/from-claude"], ["old-pi", ".pi/skills/from-pi"], ["new", "skills/from-new"]]) {
+    await writeFile(path.join(memory, "proposals", `${id}.md`), body(target), "utf8");
+    const accepted = await acceptProposal(memory, id, { repoRoot, now: NOW });
+    assert.equal(accepted.target, `skills/${target.split("/").pop()}`);
+    await access(path.join(repoRoot, "skills", target.split("/").pop(), "SKILL.md"));
+  }
+  for (const target of ["skills/../escape", "skills/a/b", ".claude/skills/../x", "other/skills/x"]) {
+    await writeFile(path.join(memory, "proposals", "bad.md"), body(target), "utf8");
+    await assert.rejects(() => acceptProposal(memory, "bad", { repoRoot, now: NOW }), /Target|invalid|outside/, target);
+  }
+  await assert.rejects(() => access(path.join(repoRoot, "escape")), /ENOENT/);
 });

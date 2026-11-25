@@ -15,6 +15,8 @@ The CLI finds and records the facts. Pi is where you work from them. The project
 
 ## The ways to use it
 
+The skills Pi loads are the shared set in `skills/`; `.pi/skills` is a link to it, as `.claude/skills` is for Claude Code. Pi and Claude Code both run commands through the write gate. The README's [Supported harnesses](../README.md#supported-harnesses) says which harnesses are supported and how each is guarded.
+
 **In a terminal.** Start `pi` in the project folder and `/trust` the project once, so `.pi/extensions/write-gate.js` and `.pi/skills/` load. The gate classifies every tool call and shell command before it runs: reads pass, anything that changes state or touches Secrets is held for your confirmation or blocked. See [Architecture](architecture.md#write-gate) and [FAQ](faq.md).
 
 **In the browser, the Pi web UI.** A local copy of `pi-rpc-web` serves a chat page on `http://127.0.0.1:7690/`. It is not part of this repository. It is a patched copy kept outside it, in `~/.local/share/kafka-sre/`, started by a small launcher that does three things: runs every Pi it spawns in this project's folder (so the gate and skills always apply), binds to loopback only, and never enables LAN mode. The patches make it read `#prefill=` (the text for the message box) and refuse requests from other web pages. Stock `pi-rpc-web` does neither, so do not run it unpatched. Pi chats are not saved by this launcher (`--no-session`).

@@ -4,7 +4,7 @@ Local on-call loop for Strimzi on Kubernetes. An SRE runs it from a bastion or a
 
 Two layers, already chosen:
 
-- **Pi** is the interactive session. It talks to a local model and to MCP.
+- **Pi** is the main interactive session. It talks to a local model and to MCP. Claude Code and OpenCode are supported too, [under the same gate](#supported-harnesses).
 - **This Node.js CLI** owns schedules, incident triage, read-only Kubernetes reads, and optional Slack, Teams, and email. It is not a second agent framework.
 
 Node.js 20 or newer. No npm dependencies.
@@ -17,9 +17,19 @@ Node.js 20 or newer. No npm dependencies.
 - [FAQ](docs/faq.md)
 - [Architecture](docs/architecture.md)
 
-## Why Pi
+## Supported harnesses
 
-Pi ([pi.dev](https://pi.dev), [badlogic/pi-mono](https://github.com/badlogic/pi-mono)) is the agent that owns the keyboard session. It runs local models through Ollama or the llama.cpp router, and it speaks MCP. Claude Code cannot run a local model, so it is not part of this loop. DeepSeek Harness can point at Ollama, but its normal path is the DeepSeek cloud, and its local adapter sits on Pi's provider library.
+Three, and only these: **Pi**, **Claude Code**, and **OpenCode**. This is a safety rule, not a matter of taste. The write gate, the skills and the rules in `AGENTS.md` protect a cluster only if something stops a tool call that breaks them, and that takes a hook into the harness's own tool-call path. Each harness here has one, or says plainly that it does not. Any other agent has none: its shell commands would reach `kubectl` unchecked. Do not point another agent at this repository or at these clusters.
+
+| Harness | Skills | Write gate |
+| --- | --- | --- |
+| [Pi](https://pi.dev) | `.pi/skills` | **Enforced.** `.pi/extensions/write-gate.js` checks every shell command and MCP call before it runs. `ask` environments prompt you. |
+| Claude Code | `.claude/skills` | **Enforced.** A `PreToolUse` hook (`.claude/settings.json`, `scripts/claude-gate.mjs`) runs the same policy on every Bash command and MCP call, and fails closed if it cannot decide. `ask` environments prompt you. |
+| OpenCode | `.claude/skills` | **Advisory only.** The skills and `AGENTS.md` tell it to run `node src/cli.mjs gate` first, but nothing stops it. Use it for reads, on `read-only` environments, until a blocking hook is added. |
+
+The skills are one set, in `skills/`. `.pi/skills` and `.claude/skills` are links to it, so a new skill reaches every harness at once. `memory accept` writes there.
+
+Pi is the primary one. It runs a local model through Ollama, oMLX or the llama.cpp router, and it speaks MCP. Claude Code and OpenCode use whatever model they are configured for: if cluster facts must stay on the machine, check where that model runs before you use them against a live cluster. See [Pi, and the models behind it](docs/pi.md).
 
 Pi does not own an inbox. pi-routines only fire inside a live session. pi-tag is a Slack coding bot. Schedules and pages belong to `src/cli.mjs`.
 
@@ -145,7 +155,7 @@ Model prose is untrusted. It invents kubectl flags and Strimzi fields. The "What
 
 ## Write gate
 
-The same rules apply to `node src/cli.mjs gate -- …` and to the Pi extension.
+The same rules apply to `node src/cli.mjs gate -- …`, to the Pi extension and to the Claude Code hook.
 
 Allowed without a prompt: `kubectl` and `oc` reads (`get`, `describe`, `logs`, and the other read verbs), `kubectl auth can-i`, `kubectl auth whoami`, and Kafka admin commands that only list, describe, or verify. MCP tools whose names start with `list_`, `get_`, `describe_`, `export_`, `compare_`, or `check_` are reads.
 
