@@ -1,5 +1,18 @@
 const EVERY = /^(\d+)(m|h|d)$/;
 
+// How often an environment is checked when neither its schedule nor its own
+// healthEvery says otherwise.
+export const DEFAULT_EVERY = "15m";
+
+// A schedule is due slightly before its interval is up. The last run is stamped
+// with the previous tick's start time, and cron fires with a little jitter, so a
+// tick that is due "now" routinely sees 14m59.9s elapsed. Without slack that
+// tick is skipped and a 15-minute schedule quietly runs every 30. The slack is
+// small: 10% of the interval, capped at a minute.
+export function dueSlackMs(intervalMs) {
+  return Math.min(60_000, Math.floor(intervalMs / 10));
+}
+
 export function parseEvery(value) {
   const match = EVERY.exec(value);
   if (!match) throw new Error(`Unsupported interval "${value}". Use 15m, 1h, or 1d.`);
@@ -96,8 +109,11 @@ export function isDue(schedule, lastIso, now) {
     throw new Error(`Bad last-run timestamp for ${schedule.id}.`);
   }
   if (schedule.every) {
+    // Validate the cadence before the "never run" shortcut, so a typo is caught
+    // on the first look rather than after the schedule has already run once.
+    const interval = parseEvery(schedule.every);
     if (!last) return true;
-    return now.getTime() - last.getTime() >= parseEvery(schedule.every);
+    return now.getTime() - last.getTime() >= interval - dueSlackMs(interval);
   }
   if (schedule.dailyAt) {
     const slot = zonedSlot(now, schedule.dailyAt, schedule.timezone || "Europe/Warsaw");
@@ -106,4 +122,54 @@ export function isDue(schedule, lastIso, now) {
     return last < slot;
   }
   throw new Error(`Schedule ${schedule.id} needs every or dailyAt.`);
+}
+
+// When a schedule next becomes due, by the same rule isDue uses (slack included).
+// A schedule that is due now, or has never run, answers `now`. Pair it with the
+// cron cadence to know when it will actually run: the first tick at or after it.
+export function nextDueAt(schedule, lastIso, now) {
+  const last = lastIso ? new Date(lastIso) : null;
+  if (schedule.every) {
+    if (!last || Number.isNaN(last.getTime())) return now;
+    const interval = parseEvery(schedule.every);
+    const at = new Date(last.getTime() + interval - dueSlackMs(interval));
+    return at < now ? now : at;
+  }
+  if (schedule.dailyAt) {
+    const timeZone = schedule.timezone || "Europe/Warsaw";
+    const today = zonedSlot(now, schedule.dailyAt, timeZone);
+    if (now < today) return today;
+    if (!last || last < today) return now;
+    return zonedSlot(new Date(now.getTime() + 86_400_000), schedule.dailyAt, timeZone);
+  }
+  return now;
+}
+
+// A schedule is overdue when its last success is older than twice its interval
+// (for dailyAt, a day and a half): cron stopped, the laptop slept, or every run
+// has been failing. A schedule that has never run is not overdue, just due.
+export function isOverdue(schedule, lastIso, now) {
+  if (!lastIso) return false;
+  const last = new Date(lastIso);
+  if (Number.isNaN(last.getTime())) return false;
+  const limit = schedule.every ? 2 * parseEvery(schedule.every) : 36 * 3_600_000;
+  return now.getTime() - last.getTime() > limit;
+}
+
+// "3 min ago", "2 h ago", "just now". Coarse on purpose: it is read at a glance.
+export function relativeAge(fromIso, now) {
+  const from = new Date(fromIso);
+  if (!fromIso || Number.isNaN(from.getTime())) return "";
+  const seconds = Math.max(0, Math.round((now.getTime() - from.getTime()) / 1000));
+  if (seconds < 45) return "just now";
+  const minutes = Math.round(seconds / 60);
+  if (minutes < 60) return `${minutes} min ago`;
+  const hours = Math.round(minutes / 60);
+  if (hours < 48) return `${hours} h ago`;
+  return `${Math.round(hours / 24)} d ago`;
+}
+
+// "06:00" on the Warsaw clock, the zone every report is written in.
+export function warsawClock(date) {
+  return new Intl.DateTimeFormat("en-GB", { timeZone: "Europe/Warsaw", hour: "2-digit", minute: "2-digit", hourCycle: "h23" }).format(date);
 }

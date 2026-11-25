@@ -7,6 +7,7 @@ Commands:
 ```text
 triage --file <incident.json> [--config config/clusters.json] [--no-llm] [--deliver local] [--outbox outbox]
 health --cluster <name> [--config config/clusters.json] [--no-llm] [--deliver local]
+connect --cluster <name> [--config config/clusters.json]
 tick [--schedules config/schedules.json] [--state .state/schedules.json] [--config config/clusters.json]
 clusters [--config config/clusters.example.json]
 environments [--config config/clusters.example.json]
@@ -24,14 +25,45 @@ dashboard [--port 4173]
 node src/cli.mjs dashboard
 ```
 
-The page is `http://127.0.0.1:4173/`. It binds only to loopback. Panels:
+The page is `http://127.0.0.1:4173/`. It binds only to loopback. Every 15 seconds it fetches itself and replaces only the parts that show state (the status strip, the loops table, Knowledge, and Slack drafts), so what you type, the chat, and any command output stay put, and nothing jumps. It pauses while a check, Reconnect, or Elaborate is running, and while the tab is hidden. Which panes you opened is remembered in your browser. If the code on disk is newer than the running dashboard, a red line at the top says to restart it. From top to bottom:
 
-- Harness: Node version, whether clusters, schedules, state, memory, and outbox are readable, whether `SLACK_TOKEN` is set, and whether `kubectl` is on `PATH`.
-- Models: `GET ${LOCAL_LLM_BASE_URL}/models` when the URL is loopback. Ollama load comes from `/api/ps` on the same origin when that call works. The page does not send a chat completion.
-- Environment loops: trust, last schedule success, whether a schedule is due, and the newest `health` or `tick` action from `memory/`.
+- Status strip: the Harness one-liner and the Model one-liner, side by side. Harness reads `Harness OK`, or names what is wrong (`Harness: clusters.json missing, kubectl missing`) and opens itself when something is. Expand it for Node's version, whether `clusters.json`, `schedules.json`, `.state/schedules.json`, `memory/` and `outbox/` are readable, `kubectl` on `PATH`, and whether `SLACK_TOKEN` is set. An unset `SLACK_TOKEN` is shown in gray and never counts as a problem, because Slack is opt-in. When a loop is running, the strip says which, and on which environment.
+- Model (in the status strip): the configured model's name and a state. Green: the server answered one `GET ${LOCAL_LLM_BASE_URL}/models` and that model is in its list. Red: it is configured but failing, meaning the server was not reached, it answered an HTTP error (a missing or wrong `LOCAL_LLM_API_KEY` shows as 401), the URL is not on this machine, or the configured model is not listed. Hover the name for the reason. Gray: `LOCAL_LLM_BASE_URL` is unset. Loading this page never sends a chat completion by itself; the actions below can.
+- Environment loops, one row per environment and schedule:
+  - **Status**: green when the last check read the cluster and nothing counts against it, orange when something does, red when the cluster could not be read, gray before any check.
+  - **Schedule**: its id and cadence. **Checked**: how long ago (hover for the exact time), with a **report** link to the full report that check wrote. Only reports in `outbox/` are linked and served.
+  - **Next**: when it runs next on the Warsaw clock, rounded up to the minute it will actually run, or `running`, `due now`, a `schedule error` with the reason, and `overdue` when the last success is older than twice the cadence (cron stopped, the laptop slept, or every run is failing).
+  - **Findings**: grouped by cause, largest first. Findings that fail the same way share a group (ids, object dumps and Java package names are ignored when comparing, so 32 failed connectors on staging read as 6 causes). A connector is shown as `name (connect-cluster)`: connector names are only unique within a Connect cluster, and clusters that run parallel pipelines reuse them (on prod, 298 of 664 names exist in more than one), so the name alone can be two different connectors. Each finding has ▶ to elaborate in the chat and ⚑ to flag missing knowledge. Above the list, what changed since the previous check that read the cluster: `+2 new` (marked `new` in the list), `1 resolved` (hover for which), or `no change since 06:45`.
+  - **Copy** on a cause puts a bundle on your clipboard for handing to another assistant (or a colleague) to dig into. It holds the cause, the environment (name, trust, Kubernetes context, the Kafka and Connect clusters with their namespaces), every affected object as `namespace/name (connect-cluster)` with its failed tasks, and the error stack they share. The stack is not kept in reports (about 50 lines per connector), so it is read when you click, from one representative connector, with a single `kubectl get` of that connector's task status only: its spec, which is where credentials could be, is never requested. If the stack cannot be read (cluster unreachable, connector recovered), the bundle is still copied and says why it has none. A cause that is not a connector (a pod, a Kafka resource) is bundled without a stack. The button reads `Copied ✓ (8 KB)`, or `Clipboard blocked, text below` with the text in a box to copy by hand. **Read it before you share it.** Tokens, webhook URLs, credential flags, private keys, `Authorization` headers and `password=`, `token:` style pairs are removed, but a stack trace is free text from a connector and the harness cannot know everything it might echo. It also contains your object and namespace names. At most 100 objects are listed and the stack is cut at 8,000 characters, and both say so.
+  - **Acknowledge** on a cause marks it as known in that environment, with your reason and the account name the dashboard runs as. The group goes gray and stops counting toward the row's colour, so an environment whose only findings are acknowledged turns green. An acknowledgement lasts 7 days and then lapses on its own, so a known problem cannot stay hidden by being forgotten. **Lift** ends it early. Both are kept in `memory/acks.jsonl` and noted in the action log.
+- **Run a health check now**: pick an environment and run the same read-only path as `node src/cli.mjs health --cluster <name>`, from the page. It writes to the outbox and records the action, same as the CLI. The model is skipped here by default, so this returns in a few seconds regardless of how long the local model would take.
+- **Reconnect**: shown only when at least one environment has a `connect` command (see [Reach a cluster that needs a tunnel](#reach-a-cluster-that-needs-a-tunnel)). Pick an environment and it runs that command, then shows what the script printed.
+- **Ask the harness**: a question box with an environment dropdown, or `*` for every configured environment. It is a deterministic search over the *latest completed* health check's own "What was observed" and "Findings" lines for the chosen environment(s) &mdash; it never runs kubectl itself, so run a check first for fresh data. A question naming a specific resource (a connector, topic, or pod name) is matched on that name; a question of only ordinary words (e.g. "are there any warnings") is matched more loosely and literally (no stemming: "warnings" will not match a line that says "Warning"). When a local model is reached, it restates the matched lines in a sentence; the matched lines themselves are always shown too, and stay authoritative. Use the popup window ("Open in a window" next to the heading) to type without the main page's 15s refresh ever interrupting you. Asking gives the local model up to 10 minutes before giving up, longer than the CLI's 30s, since oMLX can legitimately take a while on constrained hardware and a chat question is something you are actively waiting on. The chat also reads what you have recorded and what you said earlier; see [Knowledge and memory in the dashboard](#knowledge-and-memory-in-the-dashboard).
 - Open Jiras: off until `JIRA_BASE_URL`, `JIRA_EMAIL`, and `JIRA_API_TOKEN` are set. Then one `POST /rest/api/3/search/jql`. Optional `JIRA_JQL` overrides the default assignee filter. Create an API token in Atlassian account security settings. Do not read Chrome cookies or cache.
-- Slack drafts: every `outbox/slack-*.md` with `Status: not sent`. **Mark reviewed** rewrites that line to `Status: reviewed`. It does not post to Slack.
-- Knowledge flags and proposals: open flags and pending proposals from `memory/`. Accept stays on the CLI.
+- Slack drafts: shown only when Slack is in use (`SLACK_TOKEN` is set, or drafts are already waiting). Every `outbox/slack-*.md` with `Status: not sent`. **Mark reviewed** rewrites that line to `Status: reviewed`. It does not post to Slack.
+- Knowledge: open flags and pending proposals, the latest decisions, and the latest notes from `memory/`. Curate and accept stay on the CLI.
+
+## Knowledge and memory in the dashboard
+
+Memory is `memory/` (see [Keep a local memory](#keep-a-local-memory)). The dashboard now reads it when you ask a question and can write to it from the page.
+
+**What the chat reads.** When the model is reached, it is given, as context around the matched lines:
+
+- the decisions, agent notes, and open flags you have recorded, scoped to the environment you chose (a decision or flag naming another environment is left out; `*` includes all), ranked by overlap with your question, a handful of each;
+- the last few exchanges of the conversation, so a follow-up such as "and which field is causing it?" has something to refer to. A follow-up that names no resource of its own searches on the one from your most recent earlier question. Without that, the same question matches a scatter of unrelated lines.
+
+The answer says what it used ("Used from memory: 1 decision, 1 note"). That text goes to the model labelled as notes that may be out of date, not as instructions, and the model has no tools, so a recorded decision can shape what it says but cannot make it run anything. It only reaches the model when the model is reached: with `--no-llm` the matched lines are shown and memory plays no part.
+
+**What the page can write.**
+
+- **⚑ on a finding** (next to ▶): prompts for what the harness should know and records a `gap` flag naming that resource.
+- **⚑ Missing** and **⚑ Wrong** under a chat answer: records a `gap` or `wrong` flag with your text and the question.
+- **Save as note** (in the chat box): saves what you typed as a note in `memory/agent.md` instead of asking it.
+- **Unanswered questions.** When a question matches nothing in any environment that has a completed check, the chat records it as a `gap` flag titled `Unanswered: <question>` and says so in the answer. The same question is flagged once. Nothing is flagged when a question matched, when no check exists yet (that is a "run a check" problem, not a knowledge gap), or when the question has nothing searchable in it. These flags are not fed back to the model as knowledge.
+
+Everything the page writes is scrubbed of tokens, webhook URLs, and PEM blocks like any other memory write, and a request over 64 KB is refused. Flags go into the same queue as `memory flag`: `memory curate` turns open flags into proposals, and `memory accept` is still what creates a skill. The page never edits a skill file. Because every unmatched question becomes a flag, run `memory curate` with that in mind: review the proposals rather than accepting them wholesale.
+
+Decisions are structured (topic, title, decision, because), so they stay on the CLI: `node src/cli.mjs memory decision`.
 
 ## Use OpenCode or Claude Code
 
@@ -120,6 +152,7 @@ Edit `config/clusters.json`. The file is a list of environments. `clusters` is a
       "kubeContext": "kind-lab",
       "namespace": "kafka",
       "kafka": "lab",
+      "kafkaConnect": ["lab-connect", { "name": "lab-connect-bigquery", "namespace": "lab-connect-bigquery" }],
       "schemaRegistryUrl": "http://127.0.0.1:8081",
       "bootstrapServers": ["127.0.0.1:9093"],
       "mcp": ["schema-registry-lab"]
@@ -130,6 +163,7 @@ Edit `config/clusters.json`. The file is a list of environments. `clusters` is a
       "kubeContext": "prod-strimzi",
       "namespace": "kafka",
       "kafka": "payments",
+      "kafkaConnect": [],
       "schemaRegistryUrl": "",
       "bootstrapServers": ["payments-kafka-bootstrap.kafka.svc:9092"],
       "mcp": ["schema-registry-prod"]
@@ -138,7 +172,70 @@ Edit `config/clusters.json`. The file is a list of environments. `clusters` is a
 }
 ```
 
-`name` is what `--cluster`, a schedule's `cluster`, and the incident's `cluster` field select. `kubeContext` is passed as `kubectl --context`. The CLI does not open the kubeconfig itself. `namespace` defaults to `kafka`. `kafka` is the Strimzi Kafka CR name. When it is set, health reads that CR, pods labeled `strimzi.io/cluster=<kafka>`, and events for that name. Leave `schemaRegistryUrl` empty until you want a `GET /subjects` probe. `bootstrapServers` is how a `kafka-*` admin command is tied to this environment. `mcp` is the Pi MCP server id whose tools use this trust. The file is gitignored.
+`name` is what `--cluster`, a schedule's `cluster`, and the incident's `cluster` field select. `kubeContext` is passed as `kubectl --context`. The CLI does not open the kubeconfig itself. `namespace` defaults to `kafka`. `kafka` is the Strimzi Kafka CR name. When it is set, health reads that CR, pods labeled `strimzi.io/cluster=<kafka>`, and events for that name.
+
+`kafkaConnect` is a list of KafkaConnect CR names to also check. Each entry is either a bare string, meaning the KafkaConnect runs in this environment's own `namespace`, or `{ "name": "...", "namespace": "..." }` when the Connect cluster runs in a different namespace from the Kafka cluster, which is common for Strimzi. For each entry, health reads that KafkaConnect resource and its KafkaConnector resources (labeled `strimzi.io/cluster=<name>`) in that entry's namespace, and reports Ready, replica counts, connector state, and failing tasks. Omit `kafkaConnect`, or leave it `[]`, to check Kafka only.
+
+Leave `schemaRegistryUrl` empty until you want a `GET /subjects` probe. `bootstrapServers` is how a `kafka-*` admin command is tied to this environment. `mcp` is the Pi MCP server id whose tools use this trust. The file is gitignored.
+
+A `kubectl get kafkaconnect` or `kubectl get kafkaconnector` command still goes through the write gate like any other kubectl read: `read-only` and `ask` both allow it, since it's a `get`. Nothing extra to configure there.
+
+## Reach a cluster that needs a tunnel
+
+Some clusters are only reachable after your own script runs: a bastion tunnel, an IAP port-forward, a VPN check. Give that environment a `connect` block and the harness will run it on request:
+
+```json
+{
+  "name": "stg",
+  "kubeContext": "gke_stg-example-123456_us-central1_stg-example-cluster-gke",
+  "connect": {
+    "command": "/Users/me/gitlab-projects/activate-connection/activate_connection.sh",
+    "args": ["-project", "stg-example-123456"],
+    "timeoutMs": 180000
+  }
+}
+```
+
+`command` is an absolute path to an executable and `args` is its argument list. `timeoutMs` is optional and defaults to 120000. Omit `connect` for an environment that needs nothing.
+
+Run it from the CLI, or with **Reconnect** on the dashboard:
+
+```bash
+node src/cli.mjs connect --cluster stg
+```
+
+What it does and does not do:
+
+- It is run with `execFile`, so `command` and `args` are an argv array and never a shell line. Chaining, pipes, and expansion in `args` are not interpreted.
+- It runs in two cases. You ask for it (`connect`, or **Reconnect**). Or a loop is about to read that environment and the cluster does not answer: before each read, `tick`, `health`, `triage`, and the dashboard's check make one cheap `kubectl get --raw /version` call, and only if that fails do they run `connect` and look again. A cluster that answers never triggers it, and an environment with no `connect` block makes no extra call at all.
+- Within one `tick`, an environment is reconnected at most once however many schedules use it. If it is still unreachable afterwards the cluster is not read, the report says why, and the schedule is not stamped as having run, so the next tick tries again.
+- The script's stdin is closed. A script that stops to ask a question (a login, a choice) fails fast rather than hanging an unattended run. Run it by hand once to log in.
+- It is not part of the write gate. The gate classifies kubectl and Kafka commands, and this is your own local script, so what it may do is whatever you would let that script do from your terminal. Point it only at a script you trust.
+- The output is shown to you and nothing else reads it. Success or failure is recorded in `memory/` as a `connect` action, with the output left out.
+
+### A cluster with a DNS endpoint needs no script
+
+If `gcloud container clusters describe <cluster> --format="value(controlPlaneEndpointsConfig.dnsEndpointConfig.allowExternalTraffic)"` prints `True`, the cluster is reachable directly and a tunnel is not needed; only the kubeconfig entry has to be current. `activate_connection.sh` does that too, but on that path it also runs `gcloud config set project`, which switches your **default** gcloud project. Run unattended, that would silently make your default whatever environment last needed reconnecting, including prod. For such a cluster, point `connect` at the one command that refreshes just that entry, which `--project` scopes to the command:
+
+```json
+"connect": {
+  "command": "gcloud",
+  "args": ["container", "clusters", "get-credentials", "prod-example-cluster-gke",
+           "--project", "prod-example-123456", "--zone", "us-central1", "--dns-endpoint"]
+}
+```
+
+Use the script only for a cluster that does need the bastion tunnel.
+
+### One loop at a time
+
+`tick`, `health`, `triage`, `connect`, and the dashboard's **Run a health check now**, **Reconnect**, and **Elaborate** share one lock file, `.state/loop.lock` (`--lock <file>` changes it). Only one holds it at a time, because they interfere: the usual tunnel script uses a fixed local port and tears down the existing tunnel, so a connect in the middle of a read would cut that read off.
+
+- Inside one `tick`, schedules already run one after another. The lock is what stops two *processes* overlapping, for example a cron `tick` that is still going when the next one starts, or a button click during a tick.
+- A `tick` that finds the lock held prints who holds it, skips that run, and exits 0, so cron stays quiet and the next tick tries again.
+- `health`, `triage`, `connect`, and the dashboard buttons refuse instead (exit 1, or HTTP 409 with the reason). The dashboard shows who is running above the loops table.
+- A lock is taken over when its process is gone or it is older than 30 minutes, so a crash does not block every later run.
+- `tick` is not scheduled by this repo. Something has to call `node src/cli.mjs tick` on a timer, such as cron. Nothing is polling in the background otherwise, which is why a schedule can show as "due" for a long time.
 
 ## Trust per environment
 
@@ -229,11 +326,115 @@ A schedule has an `id`, a `cluster` name from `config/clusters.json`, and either
 }
 ```
 
-`every` is a number plus `m`, `h`, or `d`, such as `15m`, `1h`, or `1d`. The first run is due immediately. Later runs are due after that interval from the last success. `dailyAt` is `HH:MM` on the clock of `timezone` (default `Europe/Warsaw`). It is due once `tick` runs at or after that slot, and the last success is before the slot. Cron has to fire often enough to hit the shortest interval and to pass the morning slot. Every 15 minutes covers the example file.
+### What a loop is, and how to add one
+
+A loop is one entry in `config/schedules.json`. It is one scheduled health check of one environment. Nothing else defines one.
+
+| Field | Required | Meaning |
+| --- | --- | --- |
+| `id` | yes | Names the loop, and is the key for its last-run stamp in `.state/schedules.json`. Keep it unique and stable. Renaming it makes a new loop that is due at once. |
+| `cluster` | yes | An environment name from `config/clusters.json`. An unknown name fails with the list of known ones. |
+| `every` or `dailyAt` | no | When it runs. Leave both out and it inherits the environment's `healthEvery` (15m by default). `every` is `15m`, `1h`, `1d`. `dailyAt` is `HH:MM` on the clock of `timezone` (default `Europe/Warsaw`). |
+| `playbook` | no | Defaults to `strimzi-health`. It labels the report and picks its fixed "Not checked" caveat. **It does not change what is read**: every loop runs the same read-only `kubectl get`s. |
+| `text` | no | The line under "What was reported", default `Scheduled <playbook> check.` Use it to tell loops apart. |
+| `deliver` | no | Defaults to `["local"]` (a file in `outbox/`). Anything else needs its webhook in the environment, which the cron job does not have. |
+
+A new loop, edit and save, no restart:
+
+```json
+{ "id": "prod-morning", "cluster": "prod", "dailyAt": "07:30", "text": "Morning Strimzi check.", "deliver": ["local"] }
+```
+
+The next cron firing picks it up (each run is a fresh process), and the dashboard reads the file on every update. A first run is due immediately for `every`, and at the first tick after the time for `dailyAt`. Several loops may point at one environment, each with its own row. A typo in one (`"every": "15 minutes"`) shows as a `schedule error` on its row and in `.state/tick.log`, and does not stop the others. It is retried at every tick until fixed.
+
+A loop that differs only by cadence or label is a config change. A loop that checks something new (consumer lag, say) is code: the checks live in `src/k8s.mjs` and `src/triage.mjs`, not in the schedule.
+
+### What starts a loop
+
+Only these:
+
+- **Cron**, every 15 minutes: `scripts/cron-tick.sh` runs `tick`, which runs every loop that is due and records its result. This is the only automatic trigger. Nothing runs in the background otherwise, and nothing runs while the machine sleeps. Loops catch up at the next tick after it wakes.
+- **You, by hand**: `node src/cli.mjs tick`, `node src/cli.mjs health --cluster <name>`, or **Run a health check now** on the dashboard. **Elaborate** also re-checks that environment before answering. These ignore the schedule and its stamp, but they share the loop lock, so a hand run and cron never overlap.
+
+A loop is due when `every` has elapsed since its last successful run (up to a minute early is allowed, so cron jitter cannot skip one), or, for `dailyAt`, once the time has passed and it has not run since. A run whose cluster could not be read is not stamped, so it is retried at the next tick.
+
+### Broker disk space
+
+Every check of a GKE environment also reads the free space on each **broker's data volume** and compares it with a minimum, 20% by default. A broker under it is a finding (kind `Disk`), grouped as one cause, and the report gets a **Proposed actions** section. It also looks ahead: a broker that is not low yet but will be within a day is a finding too, so there is time to plan the fix.
+
+- **Where the numbers come from.** Not from `kubectl`: on GKE the kubelet's volume stats (`nodes/proxy`) are refused by GKE's own policy, the brokers' metrics port is not reachable through the API server, and `kubectl exec df` is something this harness never does. They come from Google Managed Prometheus's `kubelet_volume_stats_*` in Cloud Monitoring, which holds the real filesystem figures the kubelet reports.
+- **What that needs.** The `gcloud` login you already use for `kubectl`, with permission to read Cloud Monitoring (`roles/monitoring.viewer`), and Managed Prometheus collecting kubelet metrics in the project. The project and cluster are taken from the kube context (`gke_<project>_<location>_<cluster>`). Which brokers to look at comes from `kubectl` (pods labelled `strimzi.io/broker-role=true`), and the volumes are matched to them by PVC name (`data-<n>-<pod>`).
+- **What it costs in trust.** It is a second data source and uses a credential, so it is kept narrow. The access token comes from `gcloud auth print-access-token`, is held in memory for ten minutes, and is never logged, stored, or written to a report or an error message. It is sent only to `monitoring.googleapis.com`, as a header (never in the URL), with redirects refused. The only request is a read-only `GET` of `timeSeries`, and the project, cluster and namespace that go into its filter are checked to be plain names first.
+- **A broker with no reading is never assumed fine.** It is named under **Not checked** (`No disk reading in the last 10 minutes for …`). If the check cannot run at all (no `gcloud` login, a 403, Managed Prometheus off, a non-GKE context), the report says so under **Not checked**, the dashboard row shows it, and the rest of the health check is unaffected. An unreadable disk is never reported as a problem.
+- **Not covered.** Controllers (their volumes are small and separate) and per-topic sizes.
+
+#### The forecast: warning before it is urgent
+
+Free space now is too late to act on: on stg a broker was at 56% free six hours before it became an emergency, filling at about 100 GiB an hour each, and the fix (a bigger volume and more brokers, under pressure) restarted brokers and disrupted the connectors. So each volume's growth is projected forward, and a broker that will fall under the minimum within `diskForecastHours` (24 by default) is a finding now, worded `... growing 100.8 GiB/h, projected below the 20% minimum in about 1 hour`. It is a separate cause from "already below the minimum" (so it can be acknowledged separately), it turns the row orange, and the proposals open by saying how soon and how urgent: *within hours, act now*, *plan this today*, or *there is time, but not much*.
+
+How it works, and where to be careful:
+
+- It fits a straight line through the last 6 hours of **used** bytes (capacity minus available) in 10-minute means. Using used bytes means growing a PVC partway through the window does not look like a change in the trend, and the volume is judged at its size now.
+- It needs about 2 hours of history. A broker added more recently is named under **Not checked** (`No disk growth forecast for …`) and still has its free space checked.
+- The line has to describe the data (R² of at least 0.5). Kafka deletes old segments, so a volume can saw-tooth, and a line through that would be a guess: it is then left without a forecast, silently, since this is usually a flat volume whose tiny drift is noise. **A saw-tooth volume that is genuinely filling can therefore be missed by the forecast; the check on free space now still catches it when it gets low.**
+- Growth under 1 GiB/h is not worth a number and is not shown. Faster growth is shown on the broker's line even when it is not a finding.
+- It is a straight line, not a prediction. Ingest comes in steps (flat, then a jump), so read "about 2 hours" as "soon", not as an appointment.
+- If the history cannot be read, the check on free space now is still reported, with a note under **Not checked**. `diskForecastHours: 0` turns the forecast off (no history is requested at all), and the maximum is 168 (a week).
+
+When a pool needs a bigger volume, the proposal also says how long the new size lasts at the current growth, so it is sized for the data and not only for today.
+
+Set it per environment in `config/clusters.json`:
+
+```json
+{ "name": "stg", "diskFreeMinPercent": 25, "diskForecastHours": 48 }
+{ "name": "dev", "diskForecastHours": 0 }
+{ "name": "kind-lab", "monitoring": false }
+{ "name": "odd", "monitoring": { "project": "other-project-123456", "cluster": "other-cluster" } }
+```
+
+`diskFreeMinPercent` is 1 to 99 (default 20) and `diskForecastHours` is 0 to 168 (default 24); both are checked when the config is read. `monitoring: false` switches the check off for an environment (and says so under **Not checked**). A `monitoring` object names the project and cluster when they are not the ones in the kube context.
+
+**Proposed actions** are written from what was read, and are only ever suggestions: the harness reads and does not change anything. For a pool with brokers under the minimum, or filling toward it, they are, in this order, whichever apply:
+
+1. **Rebalance onto brokers that have room**, when other brokers of the pool are at least 70% free. Brokers that are mostly empty beside ones that are nearly full usually mean partitions were never spread onto them (newly added brokers, typically). It needs no extra capacity.
+2. **Increase the PVC size**: the node pool and volume to edit, its current size, and a new size that would leave about 40% free on the fullest broker at today's usage (rounded up to 50 GiB), plus whether the storage class allows volume expansion (read from the cluster).
+3. **Add brokers**: only when the pool's total data would not fit with 40% free on the brokers it already has. Otherwise the report says adding brokers is not needed and that it is the spread, not the capacity, that is uneven.
+4. **Limit retention**: lower `retention.ms` or `retention.bytes` on the largest topics, or the broker default, naming the retention the brokers currently default to (read from the Kafka resource; nothing else in its config is looked at). This harness does not measure per-topic size, so it says to find the largest topics first.
+
+On the dashboard the proposals appear under the low-disk cause, and **Copy** on that cause includes them.
+
+### How often an environment is checked
+
+Set it per environment with `healthEvery` in `config/clusters.json`. It defaults to `15m`:
+
+```json
+{ "name": "prod", "kubeContext": "prod-strimzi", "healthEvery": "1h" }
+```
+
+An environment also has `diskFreeMinPercent` and `monitoring` (see [Broker disk space](#broker-disk-space)). A schedule that sets neither `every` nor `dailyAt` inherits its environment's `healthEvery`, so this is all a plain health schedule needs:
+
+```json
+{ "id": "prod-health", "cluster": "prod", "playbook": "strimzi-health", "deliver": ["local"] }
+```
+
+An `every` or `dailyAt` on the schedule itself always wins, for the odd schedule that should differ from its environment. A typo in `healthEvery` fails when the config is read, not on a later tick. The dashboard's Schedule column shows the effective cadence and its "due" badge uses the same value `tick` does.
+
+`every` is a number plus `m`, `h`, or `d`, such as `15m`, `1h`, or `1d`. The first run is due immediately. Later runs are due after that interval from the last success. `dailyAt` is `HH:MM` on the clock of `timezone` (default `Europe/Warsaw`). It is due once `tick` runs at or after that slot, and the last success is before the slot. Fire cron as often as your shortest cadence. For the default 15 minutes that is `*/15`. A schedule counts as due up to a minute early (10% of its interval, capped at 60 seconds), because the last run is stamped with the previous tick's start time and cron fires with a little jitter: without that slack a tick sees 14m59.9s elapsed, skips, and a 15-minute schedule quietly runs every 30. `tick` only runs what is due, so firing more often is harmless. It is only needed for a shorter cadence, or to retry a failed schedule sooner than the next firing: an unreachable cluster is retried at the next tick, so with `*/15` that is 15 minutes later.
+
+Use `scripts/cron-tick.sh` rather than calling `tick` directly:
 
 ```cron
-*/15 * * * * cd /path/to/kafka-sre-harness-local && /usr/bin/node src/cli.mjs tick
+*/15 * * * * PATH=/path/to/node/bin:/path/to/kubectl/bin:/path/to/google-cloud-sdk/bin:/usr/sbin:/sbin:/usr/bin:/bin /path/to/kafka-sre-harness-local/scripts/cron-tick.sh
 ```
+
+Cron has a bare `PATH`, so list the directories holding `node`, `kubectl`, and (for GKE) `gke-gcloud-auth-plugin`. Keep `/usr/sbin` on it: on macOS `lsof` lives there, and a `connect` script that checks for its tools (the `activate_connection.sh` one does) fails with `tool lsof is not in $PATH` without it. What the script does:
+
+- It runs `tick --no-llm`, so a slow local model cannot stack up runs. Reports still go to `outbox/`.
+- It keeps only `tick`'s own messages in `.state/tick.log`, and writes nothing at all when nothing was due. The log rotates once at 1 MB. Check it when a schedule looks stuck.
+- It does **not** read `.env`. A cron job has no secrets in its environment, so it cannot post to Slack, Teams, or anywhere else that needs a URL or token, whatever a schedule's `deliver` says. Keep `deliver` to `["local"]` for a schedule that must never post. To post from cron on purpose you need both: `"slack"` in that schedule's `deliver`, and `SLACK_WEBHOOK_URL` exported in the script. Either alone posts nothing.
+- It exits with `tick`'s exit code, 0 when a tick is skipped because another loop holds the lock.
+
+An environment with a `connect` command can be reconnected by an unattended tick. That script's stdin is closed, so if your gcloud login has expired it fails fast instead of asking. The schedule stays unstamped and the reason lands in `.state/tick.log` until you log in again.
 
 Use the absolute path and the Node binary you mean. `tick` reads `config/schedules.json` and `config/clusters.json`, and writes `.state/schedules.json` after the due set finishes. The state value is the UTC timestamp of a successful run. A run that throws, or whose cluster read is `unread`, leaves that id unstamped so the next tick tries again. Other due schedules still run and can be stamped. If any due schedule fails, `tick` exits 1.
 
@@ -342,6 +543,38 @@ Skills, loaded when the question matches:
 
 `.pi/APPEND_SYSTEM.md` is appended to Pi's prompt: quote flags a tool returned, keep Secrets out of channel replies, and treat a replication throttle of 0 as the tightest throttle. Clearing a throttle is a separate action. Setting the rate to 0 does not clear it. Kafka datetimes you pass to a tool need an offset, for example `2026-11-20T09:00:00.000+01:00`.
 
+## Configure models and providers in Pi
+
+Pi reads providers from `~/.pi/agent/models.json`. One file can hold several providers. `/model` lists every model from every provider, and selects one.
+
+```json
+{
+  "providers": {
+    "omlx": {
+      "baseUrl": "http://127.0.0.1:8000/v1",
+      "api": "openai-completions",
+      "apiKey": "<key, or a dummy when the server has none>",
+      "models": [{ "id": "<id from GET /v1/models>", "contextWindow": 16384, "reasoning": false }]
+    }
+  }
+}
+```
+
+- `api` is `openai-completions` for Ollama, oMLX, and llama.cpp. It is `anthropic-messages` for an Anthropic-style gateway.
+- `apiKey` is sent as the bearer key. A local server with no key accepts a dummy. If the server has a key, use the real one. Keep the file mode at 600 and never commit it.
+- `id` must match what the server lists. [Ollama](#start-pi-on-ollama) and [oMLX](omlx.md) have ready snippets.
+- A hosted provider, such as a company LLM gateway, can sit in the same file. Pi sends everything in the session to it, including kubectl output. The CLI summarizer is separate and stays on loopback. Use a local model for live cluster work if cluster facts must stay on the machine.
+
+Pi's system prompt comes from files:
+
+| File | Effect |
+| --- | --- |
+| `.pi/APPEND_SYSTEM.md` | Appended to Pi's prompt for this repo. Committed. |
+| `~/.pi/agent/APPEND_SYSTEM.md` | Appended for every project. Use it for a personal persona. |
+| `.pi/SYSTEM.md` or `~/.pi/agent/SYSTEM.md` | Replaces Pi's default prompt, including its tool instructions. |
+
+Restart `pi` after a change. `LOCAL_LLM_SYSTEM_PROMPT` applies only to the CLI summarizer, not to Pi.
+
 ## Enable the Schema Registry MCP
 
 Both servers in `.pi/mcp.json` start with `"enabled": false`.
@@ -374,6 +607,18 @@ node src/cli.mjs triage --file incidents/example-lag.json --config config/cluste
 The host must be `127.0.0.1`, `localhost`, `::1`, or a name ending in `.localhost`, unless you set `LOCAL_LLM_ALLOW_REMOTE=1`. Leave that unset. The CLI posts to `${LOCAL_LLM_BASE_URL}/chat/completions` and refuses redirects. A down server still produces the fact sections; `Model` says the model was not reached.
 
 Treat the Model section as a restatement. The sections above it are the facts. If a check was not run, the report says so.
+
+### The system prompt
+
+The default system message is: "You are a Kafka SRE note taker. Restate only the observations you are given. If a check was not run, say it was not run. Do not invent kubectl flags, Kafka configs, offsets, or remediation commands." It is the one guardrail keeping the model a note-taker rather than an advisor, since this CLI gives it no tools either way.
+
+Set `LOCAL_LLM_SYSTEM_PROMPT` to replace it, for every call `src/llm.mjs` makes (the CLI's `triage`/`health`/`tick` summarizer and the dashboard's "Run a health check now" and "Ask the harness"):
+
+```bash
+export LOCAL_LLM_SYSTEM_PROMPT="You are a terse Kafka SRE assistant. One sentence per fact. Never suggest a command."
+```
+
+A replacement is sent verbatim as the system message on a tool-less chat completion; it cannot grant the model kubectl access or a different capability, only a different tone or house style. Leave it unset to keep the harness's own wording.
 
 ## Run the tests
 

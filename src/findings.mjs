@@ -1,0 +1,170 @@
+// Reading the finding lines a report already contains: what they are about,
+// why they failed, which ones fail the same way, and what changed between two
+// checks. Pure functions over the one-line summaries k8s.mjs writes, so they
+// work on any report in outbox/, old or new.
+
+const RESOURCE_NAME_PATTERNS = [
+  /^KafkaConnector\s+(\S+)/,
+  /^KafkaConnect\s+(\S+)/,
+  /^Kafka\s+(\S+)/,
+  /^Pod\s+(\S+)/,
+  /^Disk\s+(\S+)/,
+  /^Warning\s+\S+\s+on\s+(\S+?):/,
+];
+
+export function resourceNameFrom(line) {
+  for (const pattern of RESOURCE_NAME_PATTERNS) {
+    const match = pattern.exec(line);
+    if (match) return match[1];
+  }
+  return null;
+}
+
+// The Connect cluster a KafkaConnector line names after its name, "(bic-connect)".
+// Empty for other kinds and for lines written before connectors carried it.
+export function resourceQualifier(line) {
+  const match = /^KafkaConnector\s+\S+\s+\(([^)\s]+)\)/.exec(String(line ?? ""));
+  return match ? match[1] : "";
+}
+
+// What to call a finding's resource on screen: the name, and the Connect
+// cluster when there is one, because the name alone can be two connectors.
+export function resourceLabel(line) {
+  const name = resourceNameFrom(line);
+  if (!name) return String(line ?? "");
+  const qualifier = resourceQualifier(line);
+  return qualifier ? `${name} (${qualifier})` : name;
+}
+
+function kindOf(line) {
+  const word = String(line).split(/\s+/, 1)[0];
+  return ["KafkaConnector", "KafkaConnect", "Kafka", "Pod", "Disk", "Warning"].includes(word) ? word : "Other";
+}
+
+// Why one finding line is a finding, as a short phrase. For a connector this
+// is the error its tasks failed with (the cause k8s.mjs already picked out of
+// the trace); for a pod the container's waiting reason; for a resource its
+// Ready condition; for an event its reason and message.
+export function findingCause(line) {
+  const text = String(line ?? "").trim();
+  const kind = kindOf(text);
+
+  if (kind === "KafkaConnector") {
+    const tasks = /tasks not ready: (.+)$/.exec(text);
+    if (tasks) {
+      // "task-0, task-1 FAILED: <cause>; task-2 FAILED". Prefer the entry that
+      // covers the most tasks; an entry with no trace falls back to its state.
+      const entries = tasks[1].split(/; (?=task-)/).map((entry) => {
+        const match = /^((?:task-[\w?]+)(?:, task-[\w?]+)*) (\w+)(?:: (.*))?$/.exec(entry);
+        if (!match) return { count: 1, cause: entry };
+        return { count: match[1].split(", ").length, cause: match[3] || `${match[2]} with no error reported` };
+      });
+      entries.sort((a, b) => b.count - a.count);
+      return entries[0].cause;
+    }
+    const ready = /(Ready=False[^,]*|Ready condition missing)/.exec(text);
+    const state = /connector state (\w+)/.exec(text);
+    return [ready?.[1], state ? `connector ${state[1]}` : ""].filter(Boolean).join(", ") || text;
+  }
+
+  if (kind === "Pod") {
+    const notReady = /not ready: (.+)$/.exec(text);
+    if (notReady) {
+      const reasons = notReady[1].split("; ").map((part) => {
+        const words = part.replace(/\s+restarts\s+\d+$/, "").split(" ");
+        return words.length > 1 ? words.slice(1).join(" ") : words[0];
+      });
+      return `not ready: ${[...new Set(reasons)].join(", ")}`;
+    }
+    return text.replace(/^Pod\s+\S+\s+/, "");
+  }
+
+  if (kind === "Disk") {
+    // The same on every broker under the minimum, whatever its percentage, so
+    // they group as one cause and one acknowledgement covers them.
+    const minimum = /below the (\d+)% minimum$/.exec(text);
+    if (minimum) return `free space below the ${minimum[1]}% minimum`;
+    // The hours differ on every check and every broker, so they stay out of the
+    // cause: the same projection is one cause, and one acknowledgement covers it.
+    const projected = /projected below the (\d+)% minimum in /.exec(text);
+    if (projected) return `projected to fall below the ${projected[1]}% minimum`;
+    return text.replace(/^Disk\s+\S+\s+/, "");
+  }
+
+  if (kind === "Kafka" || kind === "KafkaConnect") {
+    const ready = /(Ready=False.*|Ready condition missing.*)$/.exec(text);
+    return ready ? ready[1] : text;
+  }
+
+  if (kind === "Warning") {
+    const event = /^Warning\s+(\S+)\s+on\s+\S+?:\s*(.*)$/.exec(text);
+    return event ? `${event[1]}: ${event[2]}` : text;
+  }
+
+  return text;
+}
+
+// The same cause, written so that two findings failing the same way compare
+// equal: ids, long numbers and object dumps are blanked, Java package names
+// are dropped, and a truncation ellipsis is removed. Field names and quoted values are kept, because "field 'lines'"
+// and "field 'flags'" are different problems with different owners.
+export function normalizeCause(cause) {
+  let text = String(cause ?? "").trim().replace(/…$/, "");
+  // "java.lang.IllegalStateException" reads as "IllegalStateException": the
+  // package is the same on every line and pushes the part that differs (which
+  // field, which table) off the end of the label.
+  text = text.replace(/\b(?:[a-z][a-z0-9_]*\.){2,}([A-Z][A-Za-z0-9_$]*)/g, "$1");
+  text = text.replace(/\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b/gi, "<id>");
+  text = text.replace(/\b[0-9a-f]{12,}\b/gi, "<id>");
+  text = text.replace(/\b\d{5,}\b/g, "<n>");
+  // Balanced braces, innermost first. A collapsed one becomes a marker with no
+  // braces in it, so the brace around it can collapse on the next pass; a
+  // "{…}" left in place would block that and keep the outer payload.
+  const HOLE = "\u0000";
+  let previous;
+  do {
+    previous = text;
+    text = text.replace(/\{[^{}]*\}/g, HOLE);
+  } while (text !== previous);
+  // Then a brace the 240-character cut left open, payload and all.
+  text = text.replace(/\{[^}]*$/, HOLE).replaceAll(HOLE, "{…}");
+  return text.replace(/\s+/g, " ").trim();
+}
+
+// One key per kind of problem: what an acknowledgement is attached to, and
+// what findings are grouped by.
+export function causeKey(line) {
+  return `${kindOf(line)}|${normalizeCause(findingCause(line))}`;
+}
+
+// One key per finding: the resource and its cause. Used to tell new findings
+// from ones the previous check already had, so a task id changing on a
+// connector that is still failing the same way is not "new".
+export function findingKey(line) {
+  const qualifier = resourceQualifier(line);
+  return `${resourceNameFrom(line) ?? normalizeCause(line)}${qualifier ? `@${qualifier}` : ""}|${causeKey(line)}`;
+}
+
+// Findings that fail the same way, largest group first. `label` is readable
+// and stable (the normalized cause); `kind` says what failed.
+export function groupFindings(lines) {
+  const groups = new Map();
+  for (const line of lines ?? []) {
+    const key = causeKey(line);
+    if (!groups.has(key)) {
+      groups.set(key, { key, kind: kindOf(line), label: normalizeCause(findingCause(line)), lines: [] });
+    }
+    groups.get(key).lines.push(line);
+  }
+  return [...groups.values()].sort((a, b) => b.lines.length - a.lines.length || a.label.localeCompare(b.label));
+}
+
+// What changed from the previous check to the latest one.
+export function diffFindings(latest, previous) {
+  const before = new Set((previous ?? []).map(findingKey));
+  const after = new Set((latest ?? []).map(findingKey));
+  return {
+    added: (latest ?? []).filter((line) => !before.has(findingKey(line))),
+    resolved: (previous ?? []).filter((line) => !after.has(findingKey(line))),
+  };
+}

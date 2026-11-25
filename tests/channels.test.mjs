@@ -108,3 +108,27 @@ test("loopback includes ::1 and public http is skipped", async () => {
     delete process.env.SLACK_WEBHOOK_URL;
   }
 });
+
+test("two reports with the same name never overwrite each other, and the first keeps the usual name", async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), "kafka-sre-same-"));
+  const make = (text) => ({ ...report(), markdown: `# Triage demo\n\n${text}\n` });
+  // Two schedules for one environment that fall due in the same tick.
+  const first = await deliver(make("Morning Strimzi check."), { targets: ["local"], outbox: dir });
+  const second = await deliver(make("Scheduled strimzi-health check."), { targets: ["local"], outbox: dir });
+  const third = await deliver(make("A third."), { targets: ["local"], outbox: dir });
+
+  assert.equal(path.basename(first[0].file), "demo-strimzi-health-2026-11-20T17-00-00-000Z.md", "the usual name is unchanged");
+  assert.equal(path.basename(second[0].file), "demo-strimzi-health-2026-11-20T17-00-00-000Z-2.md");
+  assert.equal(path.basename(third[0].file), "demo-strimzi-health-2026-11-20T17-00-00-000Z-3.md");
+  assert.match(await readFile(first[0].file, "utf8"), /Morning Strimzi check\./, "the first report survives");
+  assert.match(await readFile(second[0].file, "utf8"), /Scheduled strimzi-health check\./);
+  assert.match(await readFile(third[0].file, "utf8"), /A third\./);
+});
+
+test("an email draft follows its report's final name", async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), "kafka-sre-eml-"));
+  await deliver(report(), { targets: ["local"], outbox: dir });
+  const second = await deliver(report(), { targets: ["local", "email"], outbox: dir });
+  const eml = second.find((result) => result.target === "email");
+  assert.equal(path.basename(eml.file), "demo-strimzi-health-2026-11-20T17-00-00-000Z-2.eml");
+});

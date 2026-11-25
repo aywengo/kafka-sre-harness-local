@@ -29,17 +29,29 @@ const ROOT_INDEX = {
   decisions: "decisions.jsonl",
   agent: "agent.md",
   flags: "flags.jsonl",
+  acks: "acks.jsonl",
   proposals: "proposals/",
 };
 
-export function scrub(value) {
+// Remove what must never be stored or shared: PEM blocks, credential flags,
+// webhook URLs, Slack tokens. No length limit; each caller picks its own.
+export function redactSecrets(value) {
   return String(value ?? "")
     .replace(PEM, "[redacted]")
     .replace(SECRET_FLAG, "$1[redacted]")
     .replace(WEBHOOK, "[redacted]")
-    .replace(SLACK_TOKEN, "[redacted]")
-    .slice(0, 400);
+    .replace(SLACK_TOKEN, "[redacted]");
 }
+
+// For the short single-line fields of the logs: redacted, and cut at 400.
+export function scrub(value) {
+  return redactSecrets(value).slice(0, 400);
+}
+
+// Free text a person writes (a note, a flag's detail) is allowed to be longer
+// than a log field. It used to go through scrub() and lose everything past 400
+// characters without saying so.
+export const MAX_FREE_TEXT = 2000;
 
 export function memoryPaths(dir) {
   return {
@@ -48,6 +60,7 @@ export function memoryPaths(dir) {
     decisions: path.join(dir, "decisions.jsonl"),
     agent: path.join(dir, "agent.md"),
     flags: path.join(dir, "flags.jsonl"),
+    acks: path.join(dir, "acks.jsonl"),
     proposals: path.join(dir, "proposals"),
   };
 }
@@ -76,7 +89,7 @@ export async function appendFlag(dir, fields, now = new Date()) {
   const kind = String(fields.kind || "").trim().toLowerCase();
   if (!FLAG_KINDS.has(kind)) throw new Error("A flag kind is gap, wrong, or skill.");
   const title = scrub(fields.title || "").trim();
-  const detail = scrub(fields.detail || "").trim();
+  const detail = redactSecrets(fields.detail || "").trim().slice(0, MAX_FREE_TEXT);
   if (!title || !detail) throw new Error("A flag needs --title and --detail.");
   const entry = {
     id: flagId(kind, title, now),
@@ -398,7 +411,7 @@ export async function readAgent(file) {
 }
 
 export async function addAgentNote(dir, text, now = new Date()) {
-  const note = scrub(text).trim();
+  const note = redactSecrets(text).trim().slice(0, MAX_FREE_TEXT);
   if (!note) throw new Error("An agent note needs text.");
   const file = memoryPaths(dir).agent;
   const existing = (await readAgent(file)).trim();
@@ -490,4 +503,46 @@ export async function showMemory(dir, limit) {
     "",
   ];
   return lines.join("\n");
+}
+
+// Acknowledgements: "this problem in this environment is known, here is why".
+// An acknowledged cause still shows, greyed, but stops counting toward an
+// environment's warning colour. Every acknowledgement expires (7 days by
+// default), so a known problem cannot be hidden forever by being forgotten.
+// The journal is append-only: lifting one is a new "unack" line, not an edit.
+export const ACK_DAYS_DEFAULT = 7;
+const ACK_DAYS_MAX = 30;
+
+export async function appendAck(dir, fields, now = new Date()) {
+  const environment = scrub(fields.environment || "").trim();
+  const key = String(fields.key || "").trim();
+  if (!environment) throw new Error("An acknowledgement needs an environment.");
+  if (!key) throw new Error("An acknowledgement needs a cause.");
+  const action = fields.action === "unack" ? "unack" : "ack";
+  const entry = { at: now.toISOString(), action, environment, key, by: scrub(fields.by || "").trim() };
+  if (action === "ack") {
+    const reason = scrub(fields.reason || "").trim();
+    if (!reason) throw new Error("An acknowledgement needs a reason.");
+    const days = fields.days == null || fields.days === "" ? ACK_DAYS_DEFAULT : Number(fields.days);
+    if (!Number.isFinite(days) || days <= 0 || days > ACK_DAYS_MAX) {
+      throw new Error(`An acknowledgement lasts 1 to ${ACK_DAYS_MAX} days.`);
+    }
+    entry.reason = reason;
+    entry.label = scrub(fields.label || "").trim().slice(0, 300);
+    entry.until = new Date(now.getTime() + days * 86_400_000).toISOString();
+  }
+  await appendLine(memoryPaths(dir).acks, entry);
+  await ensureRootIndex(dir);
+  return entry;
+}
+
+// The acknowledgements in force now: the latest line per environment and cause,
+// when that line is an ack that has not expired.
+export async function listActiveAcks(dir, now = new Date()) {
+  const latest = new Map();
+  for (const row of await readJournal(memoryPaths(dir).acks)) {
+    if (!row?.environment || !row?.key) continue;
+    latest.set(`${row.environment}\u0000${row.key}`, row);
+  }
+  return [...latest.values()].filter((row) => row.action === "ack" && Date.parse(row.until) > now.getTime());
 }

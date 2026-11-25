@@ -2,13 +2,19 @@
 // this file. Importing the suite here is what makes that command run the tests.
 // Node 20 walks the directory and only executes *.test.mjs, so it ignores this
 // file. Add every new test file to the list below.
+import "./bundle.test.mjs";
 import "./channels.test.mjs";
 import "./cli.test.mjs";
+import "./connect.test.mjs";
+import "./cron-tick.test.mjs";
 import "./dashboard.test.mjs";
+import "./disk.test.mjs";
 import "./environments.test.mjs";
+import "./findings.test.mjs";
 import "./gate-extension.test.mjs";
 import "./k8s.test.mjs";
 import "./llm.test.mjs";
+import "./lock.test.mjs";
 import "./memory.test.mjs";
 import "./policy.test.mjs";
 import "./schedule.test.mjs";
