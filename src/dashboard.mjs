@@ -582,12 +582,15 @@ export async function collectStatus(options = {}) {
 }
 
 // The latest decisions and notes, newest first, for the Knowledge card.
-async function recentKnowledge(memoryPath) {
+async function recentKnowledge(memoryPath, scope = "") {
   if (!memoryPath || !(await readable(memoryPath))) return { decisions: [], notes: [] };
   try {
     const paths = memoryPaths(memoryPath);
+    const decisions = await readJournal(paths.decisions);
     return {
-      decisions: (await readJournal(paths.decisions)).slice(-5).reverse(),
+      // With a scope, only what applies to that environment: its own decisions and
+      // the ones that name no environment.
+      decisions: (scope ? decisions.filter((row) => !row.environment || row.environment === scope) : decisions).slice(-5).reverse(),
       notes: parseAgentNotes(await readAgent(paths.agent)).slice(-5).reverse(),
     };
   } catch {
@@ -840,7 +843,8 @@ export async function createBundle(options) {
     }
   }
   const proposals = group.kind === "Disk" ? extractSection(await readReportText(latest.ref), "## Proposed actions") : [];
-  const markdown = buildBundle({ environment, group, totalFindings: findings.length, check: { at: latest.at, report: reportName(latest.ref, options.outboxPath) }, stack, proposals, now: when });
+  const context = await recentKnowledge(memoryPath, name);
+  const markdown = buildBundle({ environment, group, totalFindings: findings.length, check: { at: latest.at, report: reportName(latest.ref, options.outboxPath) }, stack, proposals, context, now: when });
   return { markdown, bytes: Buffer.byteLength(markdown), objects: group.lines.length, stack: stack ? { ok: stack.ok, reason: stack.reason ?? "" } : null };
 }
 

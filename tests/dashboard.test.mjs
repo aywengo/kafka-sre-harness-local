@@ -1876,3 +1876,24 @@ test("the Knowledge pane can dismiss a flag and a proposal", async () => {
     await new Promise((resolve) => server.close(resolve));
   }
 });
+
+test("a cause bundle carries the decisions and notes recorded for its environment, and not another's", async () => {
+  const { paths, lines } = await bundleFixture();
+  const make = () => createBundle({ environment: "stg", key: lines.key, configPath: paths.configPath, memoryPath: paths.memoryPath, outboxPath: paths.outboxPath, now: NOW, execImpl: traceExec() });
+
+  const bare = await make();
+  assert.equal(bare.markdown.includes("Recorded context"), false, "nothing recorded, no section");
+
+  await appendDecision(paths.memoryPath, { topic: "infra", title: "stg connectors read-only", decision: "Do not restart them.", because: "Fixed upstream.", environment: "stg" }, NOW);
+  await appendDecision(paths.memoryPath, { topic: "infra", title: "prod window", decision: "Changes only on Tuesdays.", because: "Change board.", environment: "prod" }, NOW);
+  await appendDecision(paths.memoryPath, { topic: "architecture", title: "Diagnose first", decision: "Read before you change.", because: "Safety.", environment: "" }, NOW);
+  await addAgentNote(paths.memoryPath, "Read the deepest cause first. The token is xoxb-1234567890-abcdef.", NOW);
+
+  const { markdown } = await make();
+  assert.match(markdown, /## Recorded context/);
+  assert.match(markdown, /stg connectors read-only: Do not restart them\. Because Fixed upstream\./, "this environment's decision");
+  assert.match(markdown, /Diagnose first: Read before you change\./, "a decision that names no environment applies to all");
+  assert.equal(markdown.includes("prod window"), false, "another environment's decision is left out");
+  assert.match(markdown, /Note, [\d-]+: Read the deepest cause first\./);
+  assert.equal(markdown.includes("xoxb-"), false, "a secret in a note does not leave with the bundle");
+});
