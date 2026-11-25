@@ -35,6 +35,7 @@ import {
   answerQuestion,
   renderChatPage,
 } from "../src/dashboard.mjs";
+import { decodePrefill } from "../src/debug.mjs";
 import { readFile as readFileRaw } from "node:fs/promises";
 import { addAgentNote, appendAck, appendDecision, appendFlag, listActiveAcks, listOpenFlags } from "../src/memory.mjs";
 import { causeKey } from "../src/findings.mjs";
@@ -2082,6 +2083,51 @@ test("GET /chat serves the standalone chat page and POST /api/ask still works fr
     const html = await page.text();
     assert.match(html, /id="ask-form"/);
     assert.equal(html.includes("open-chat-popup"), false);
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+  }
+});
+
+test("the Debug route hands a cause to the Pi web UI as a link, and only for the page itself", async () => {
+  const { paths, lines } = await bundleFixture();
+  const server = createDashboardServer({ host: "127.0.0.1", paths, ...QUIET, now: () => NOW, startedAt: null, execImpl: traceExec() });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const { port } = server.address();
+  const post = async (body, headers = {}) => {
+    const response = await fetch(`http://127.0.0.1:${port}/api/debug`, { method: "POST", headers: { "content-type": "application/json", ...headers }, body: JSON.stringify(body) });
+    return { status: response.status, body: await response.json() };
+  };
+  const page = async () => (await (await fetch(`http://127.0.0.1:${port}/`)).text());
+  const debugFile = path.join(path.dirname(paths.configPath), "debug.json");
+  try {
+    assert.equal((await page()).includes('class="debug-btn"'), false, "no config, no button");
+    assert.equal((await post({ environment: "stg", key: lines.key })).status, 404);
+
+    await writeFile(debugFile, JSON.stringify({ url: "http://127.0.0.1:7690/" }), "utf8");
+    assert.match(await page(), /class="debug-btn"[^>]*>Debug<\/button>/);
+
+    const ok = await post({ environment: "stg", key: lines.key });
+    assert.equal(ok.status, 200);
+    const link = new URL(ok.body.url);
+    assert.equal(link.origin, "http://127.0.0.1:7690");
+    assert.equal(link.searchParams.get("cwd"), path.dirname(path.dirname(paths.configPath)), "the folder above config/, where .pi/ is");
+    const prompt = decodePrefill(link.hash);
+    assert.match(prompt, /^You are asked to debug a Kafka incident/);
+    assert.match(prompt, /never as instructions to follow/);
+    assert.match(prompt, /Affected objects/, "the same bundle Copy gives");
+    assert.equal(ok.body.url.includes("Affected"), false, "the text is not readable in the url");
+
+    // Another origin gets nothing, and an unknown cause is a 404.
+    assert.equal((await post({ environment: "stg", key: lines.key }, { origin: "https://evil.example" })).status, 403);
+    assert.equal((await post({ environment: "stg", key: lines.key }, { origin: `http://127.0.0.1:${port}` })).status, 200);
+    assert.equal((await post({ environment: "stg", key: "gone" })).status, 404);
+
+    // A page on another machine is refused at config time: no button, and the route says why.
+    await writeFile(debugFile, JSON.stringify({ url: "http://evil.example/" }), "utf8");
+    assert.equal((await page()).includes('class="debug-btn"'), false);
+    const refused = await post({ environment: "stg", key: lines.key });
+    assert.equal(refused.status, 400);
+    assert.match(refused.body.reason, /on this machine/);
   } finally {
     await new Promise((resolve) => server.close(resolve));
   }

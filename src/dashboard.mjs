@@ -8,6 +8,7 @@ import { loadJson, resolveCluster } from "./clusters.mjs";
 import { runConnect } from "./connect.mjs";
 import { listEnvironments } from "./environments.mjs";
 import { buildBundle, fetchTrace, namespaceFor } from "./bundle.mjs";
+import { buildDebugPrompt, debugUrl, loadDebugConfig } from "./debug.mjs";
 import { launchDig, loadDigConfig } from "./dig.mjs";
 import { diffFindings, groupFindings, resourceLabel, resourceNameFrom, resourceQualifier } from "./findings.mjs";
 import { isLocalModelUrl, summarize } from "./llm.mjs";
@@ -600,6 +601,7 @@ export async function collectStatus(options = {}) {
   }));
 
   const dig = await digStatus(digPathFor(options));
+  const debug = await debugStatus(debugPathFor(options), options);
   const [models, jira, drafts, kubectl, flags, proposals] = await Promise.all([
     probeModels(env, fetchImpl),
     fetchOpenJiras(env, fetchImpl),
@@ -626,6 +628,7 @@ export async function collectStatus(options = {}) {
     loops,
     jira,
     dig,
+    debug,
     drafts,
     flags,
     proposals,
@@ -974,6 +977,30 @@ async function digStatus(file) {
   }
 }
 
+// Where the Debug settings live: beside the environments file, unless told. The
+// project it starts the Pi chat in defaults to the folder above config/, which
+// is where .pi/ (and so the write gate) is.
+function debugPathFor(paths) {
+  if (paths.debugPath) return paths.debugPath;
+  return paths.configPath ? path.join(path.dirname(paths.configPath), "debug.json") : "";
+}
+
+function harnessDirFor(paths) {
+  return paths.configPath ? path.dirname(path.dirname(path.resolve(paths.configPath))) : "";
+}
+
+// Whether the Debug button is offered. Like Dig, a file that is there but wrong
+// turns the button off and says why, rather than failing on click.
+async function debugStatus(file, paths) {
+  if (!file) return { enabled: false };
+  try {
+    const config = await loadDebugConfig(file, { harnessDir: harnessDirFor(paths) });
+    return config ? { enabled: true, url: config.url, cwd: config.cwd } : { enabled: false };
+  } catch (error) {
+    return { enabled: false, reason: error.message };
+  }
+}
+
 // A page on another origin can send this server a POST (a simple form post, or
 // DNS rebinding) without the user's knowledge. Dig starts a process, so it only
 // answers requests whose Host is this server's own loopback address and whose
@@ -1269,7 +1296,7 @@ const DASHBOARD_STYLE = `
     }
     .cause .kind { color: var(--muted); font-size: .76rem; font-weight: 600; }
     .cause .label {
-      order: 5; flex: 1 1 100%; margin-left: 1.45rem; font-size: .86rem; font-weight: 500; word-break: break-word;
+      order: 6; flex: 1 1 100%; margin-left: 1.45rem; font-size: .86rem; font-weight: 500; word-break: break-word;
       display: -webkit-box; -webkit-line-clamp: 3; -webkit-box-orient: vertical; overflow: hidden;
     }
     .cause[open] .label { display: block; -webkit-line-clamp: unset; }
@@ -1277,6 +1304,7 @@ const DASHBOARD_STYLE = `
     .cause .kind { order: 2; }
     .cause .copy-btn { order: 3; }
     .cause .dig-btn { order: 4; }
+    .cause .debug-btn { order: 5; }
     .acked-group { margin-top: .6rem; }
     .acked-group > summary { cursor: pointer; color: var(--muted); font-size: .82rem; font-weight: 600; padding: .25rem 0; }
     .cause.acked { opacity: .6; }
@@ -1307,9 +1335,10 @@ const DASHBOARD_STYLE = `
     button:disabled { opacity: .5; cursor: default; }
     button[type="submit"], .primary { background: var(--accent); border-color: var(--accent); color: #fff; }
     button[type="submit"]:hover { filter: brightness(1.08); color: #fff; background: var(--accent); }
-    .copy-btn, .dig-btn, .ack-btn, .unack-btn { font-size: .72rem; padding: .12rem .55rem; font-weight: 600; border-radius: 7px; }
+    .copy-btn, .dig-btn, .debug-btn, .ack-btn, .unack-btn { font-size: .72rem; padding: .12rem .55rem; font-weight: 600; border-radius: 7px; }
     .cause .copy-btn { margin-left: auto; }
-    .cause .copy-btn + .dig-btn { margin-left: 0; }
+    .cause .copy-btn + .dig-btn, .cause .dig-btn + .debug-btn { margin-left: 0; }
+    .debug-btn { color: var(--ok); border-color: var(--ok); background: var(--ok-bg); }
     .dig-btn { color: var(--accent); border-color: var(--accent); background: var(--accent-bg); }
     select, input[type="text"], textarea {
       font: inherit; font-size: .88rem; padding: .42rem .6rem; border-radius: 9px;
@@ -1758,7 +1787,7 @@ export function renderDashboard(status) {
       ? `<div class="proposals"><h4>Proposed actions</h4><ul>${row.last.proposals.map((line) => `<li>${escapeHtml(line)}</li>`).join("")}</ul><p class="dim">The harness only reads. These are suggestions for you to carry out.</p></div>`
       : "";
     return `<details class="cause${ack ? " acked" : ""}" data-persist="${escapeHtml(`cause:${row.environment}:${group.key}`)}">
-              <summary><span class="count">${group.lines.length}</span> <span class="kind">${escapeHtml(group.kind)}</span> <span class="label">${escapeHtml(group.label)}${ack ? ' <span class="dim">· acknowledged</span>' : ""}</span> <button type="button" class="copy-btn" data-environment="${escapeHtml(row.environment)}" data-key="${escapeHtml(group.key)}" title="Copy this cause for another assistant: the environment, the affected objects with namespaces, and the error stack. Tokens and webhook URLs are removed; read it before you share it.">Copy</button>${status.dig?.enabled ? ` <button type="button" class="dig-btn" data-environment="${escapeHtml(row.environment)}" data-key="${escapeHtml(group.key)}" title="Open a new terminal in ${escapeHtml(status.dig.directory)} and start ${escapeHtml(status.dig.command)} with this cause as its first prompt. Read-only here; the agent you start is yours to supervise.">Dig</button>` : ""}</summary>
+              <summary><span class="count">${group.lines.length}</span> <span class="kind">${escapeHtml(group.kind)}</span> <span class="label">${escapeHtml(group.label)}${ack ? ' <span class="dim">· acknowledged</span>' : ""}</span> <button type="button" class="copy-btn" data-environment="${escapeHtml(row.environment)}" data-key="${escapeHtml(group.key)}" title="Copy this cause for another assistant: the environment, the affected objects with namespaces, and the error stack. Tokens and webhook URLs are removed; read it before you share it.">Copy</button>${status.dig?.enabled ? ` <button type="button" class="dig-btn" data-environment="${escapeHtml(row.environment)}" data-key="${escapeHtml(group.key)}" title="Open a new terminal in ${escapeHtml(status.dig.directory)} and start ${escapeHtml(status.dig.command)} with this cause as its first prompt. Read-only here; the agent you start is yours to supervise.">Dig</button>` : ""}${status.debug?.enabled ? ` <button type="button" class="debug-btn" data-environment="${escapeHtml(row.environment)}" data-key="${escapeHtml(group.key)}" title="Open a new chat in the Pi web UI (${escapeHtml(status.debug.url)}) with this cause already typed into the message box. Nothing is sent until you press Enter, so read it first. Pi's write gate applies there.">Debug</button>` : ""}</summary>
               ${ackLine}
               ${proposals}
               <ul>${shown.map((line) => findingItem(row, line, added.has(line))).join("")}</ul>
@@ -2317,6 +2346,34 @@ export function renderDashboard(status) {
         setTimeout(() => { button.disabled = false; if (button.isConnected) button.textContent = original; }, 4000);
       }
     }
+    async function debugCause(button) {
+      const original = button.textContent;
+      button.disabled = true;
+      beginAction();
+      button.textContent = "Opening…";
+      // The tab is opened now, inside the click, because a browser only allows
+      // that during the click; it is pointed at the chat once the text is ready.
+      const tab = window.open("about:blank", "_blank");
+      try {
+        if (!tab) throw new Error("The browser blocked the new tab. Allow pop-ups for this page and try again.");
+        const { response, result } = await postJson("/api/debug", {
+          environment: button.getAttribute("data-environment"),
+          key: button.getAttribute("data-key"),
+        });
+        if (!response.ok || !result.ok) throw new Error(result.reason || \`HTTP \${response.status}\`);
+        tab.opener = null;
+        tab.location.href = result.url;
+        button.textContent = "Opened ✓";
+        button.title = "Opened a new Pi chat. The text is in its message box; read it, then press Enter.";
+      } catch (error) {
+        if (tab) tab.close();
+        button.textContent = "Debug failed";
+        button.title = error.message;
+      } finally {
+        endAction();
+        setTimeout(() => { button.disabled = false; if (button.isConnected) button.textContent = original; }, 4000);
+      }
+    }
     async function reviewDraft(button) {
       const { response } = await postJson("/api/review", { file: button.getAttribute("data-draft") });
       if (response.ok) liveUpdate();
@@ -2329,6 +2386,7 @@ export function renderDashboard(status) {
       [".unack-btn", liftAcknowledgement],
       [".copy-btn", copyBundle],
       [".dig-btn", digCause],
+      [".debug-btn", debugCause],
       ["button[data-draft]", reviewDraft],
     ];
     document.addEventListener("click", (event) => {
@@ -2577,6 +2635,42 @@ export function createDashboardServer(options) {
           reply(200, { ok: true, command: started.command, directory: started.directory, promptVia: started.promptVia, bytes: bundle.bytes, stack: bundle.stack });
         } catch (error) {
           reply(error.status ?? 400, { ok: false, reason: error.message || "could not start the agent" });
+        }
+        return;
+      }
+      if (req.method === "POST" && url.pathname === "/api/debug") {
+        const reply = (code, payload) => {
+          res.writeHead(code, { "content-type": "application/json" });
+          res.end(JSON.stringify(payload));
+        };
+        // Same rule as Dig: a page on another origin must not be able to make
+        // this server read a cause and hand it on.
+        if (!isSameOriginRequest(req, host, server.address().port)) {
+          reply(403, { ok: false, reason: "Debug only answers the dashboard page itself." });
+          return;
+        }
+        let body;
+        try {
+          body = await readJsonBody(req, MAX_BODY_BYTES);
+        } catch (error) {
+          reply(error.status ?? 400, { ok: false, reason: error.message });
+          return;
+        }
+        try {
+          const config = await loadDebugConfig(debugPathFor(paths), { harnessDir: harnessDirFor(paths) });
+          if (!config) throw Object.assign(new Error("Debug is not set up: create config/debug.json (see config/debug.example.json)."), { status: 404 });
+          const bundle = await createBundle({
+            environment: body.environment,
+            key: body.key,
+            configPath: paths.configPath,
+            memoryPath: paths.memoryPath,
+            outboxPath: paths.outboxPath,
+            now: options.now?.() ?? new Date(),
+            execImpl: options.execImpl,
+          });
+          reply(200, { ok: true, url: debugUrl(config, buildDebugPrompt(config, bundle.markdown)), bytes: bundle.bytes, stack: bundle.stack });
+        } catch (error) {
+          reply(error.status ?? 400, { ok: false, reason: error.message || "could not prepare the chat" });
         }
         return;
       }
