@@ -110,8 +110,10 @@ export async function appendFlag(dir, fields, now = new Date()) {
 
 function skillTarget(kind, title) {
   const name = slug(title);
-  const root = kind === "skill" ? ".claude/skills" : ".pi/skills";
-  return `${root}/${name}`;
+  // One shared tree, linked from .claude/skills and .pi/skills, so a skill is
+  // available to every supported harness the moment it is accepted.
+  void kind;
+  return `skills/${name}`;
 }
 
 // A skill's front matter is YAML, and a title like "Finding: broker-0" has a
@@ -202,7 +204,7 @@ export async function curateFlags(dir, options = {}) {
 }
 
 export function parseProposalTarget(markdown) {
-  const match = String(markdown).match(/^Target:\s*(\.(?:claude|pi)\/skills\/[a-z0-9]+(?:-[a-z0-9]+)*)\s*$/m);
+  const match = String(markdown).match(/^Target:\s*((?:\.claude\/|\.pi\/)?skills\/[a-z0-9]+(?:-[a-z0-9]+)*)\s*$/m);
   return match ? match[1] : "";
 }
 
@@ -215,17 +217,18 @@ export async function acceptProposal(dir, id, options = {}) {
   const files = memoryPaths(dir);
   const proposalPath = path.join(files.proposals, `${proposalId}.md`);
   const markdown = await readFile(proposalPath, "utf8");
-  const target = parseProposalTarget(markdown);
-  if (!target) throw new Error("Proposal is missing a Target under .claude/skills or .pi/skills.");
+  // Proposals written before the skills were shared name .claude/skills or
+  // .pi/skills, which are links to skills/, so they are accepted into skills/.
+  const target = parseProposalTarget(markdown).replace(/^\.(?:claude|pi)\//, "");
+  if (!target) throw new Error("Proposal is missing a Target under skills/.");
   // Placeholder steps are not a procedure. Accepting them would add a skill that
   // looks real and says nothing, so the draft line has to be dealt with first.
   if (/^Status: DRAFT/m.test(markdown) && !options.force) {
     throw new Error(`Proposal ${proposalId} is still a draft: edit memory/proposals/${proposalId}.md (the steps, and a description that says when to use the skill), delete its "Status: DRAFT" line, then accept it. --force accepts it as it is.`);
   }
   const parts = target.split("/");
-  const tree = parts[0];
-  const name = parts[2];
-  if ((tree !== ".claude" && tree !== ".pi") || parts[1] !== "skills" || !SKILL_NAME.test(name)) {
+  const name = parts[1];
+  if (parts[0] !== "skills" || parts.length !== 2 || !SKILL_NAME.test(name)) {
     throw new Error("Proposal target is invalid.");
   }
   if (PROTECTED_SKILLS.has(name)) {
@@ -233,11 +236,8 @@ export async function acceptProposal(dir, id, options = {}) {
   }
   const repoRoot = options.repoRoot || path.resolve(dir, "..");
   const skillDir = path.resolve(repoRoot, target);
-  const allowedRoots = [
-    path.resolve(repoRoot, ".claude", "skills"),
-    path.resolve(repoRoot, ".pi", "skills"),
-  ];
-  if (!allowedRoots.some((root) => skillDir.startsWith(`${root}${path.sep}`))) {
+  const skillsRoot = path.resolve(repoRoot, "skills");
+  if (!skillDir.startsWith(`${skillsRoot}${path.sep}`)) {
     throw new Error("Proposal target is outside the skill trees.");
   }
   try {

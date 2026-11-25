@@ -69,8 +69,8 @@ Decisions are structured (topic, title, decision, because), so they stay on the 
 
 Start either tool in this repo. There is no harness window. The session is the UI, and the CLI is the action.
 
-- Claude Code: `/kafka-sre`, or ask for a triage, a health check, the write gate, or Slack drafts. The skill is `.claude/skills/kafka-sre/SKILL.md`. `CLAUDE.md` points at it.
-- OpenCode: `@kafka-sre`. OpenCode reads the same `.claude/skills` directory.
+- Claude Code: `/kafka-sre`, or ask for a triage, a health check, the write gate, or Slack drafts. The skill is `skills/kafka-sre/SKILL.md` (shared by every harness; `.claude/skills` and `.pi/skills` are links to `skills/`). `CLAUDE.md` points at it. A `PreToolUse` hook in `.claude/settings.json` runs every Bash command and MCP call through the write gate, as Pi's extension does, and fails closed: a command it cannot classify, or a config it cannot read, is refused. `ask` environments raise Claude Code's own permission prompt.
+- OpenCode: `@kafka-sre`. OpenCode reads the same `.claude/skills` directory. It has **no blocking hook** here, so the gate is advisory: the skill says to run `gate` first, and nothing stops it. Use OpenCode for reads, and not on an environment where a mistake costs anything.
 
 The skill runs `node src/cli.mjs` from this directory. Live checks use `config/clusters.json`. The example file stays the offline demo. A `block` or `deny` from `gate` stops the change. Slack drafts stay in `outbox/` with `Status: not sent`.
 
@@ -105,7 +105,7 @@ node src/cli.mjs memory accept <id>
 node src/cli.mjs memory dismiss <id>
 ```
 
-`gap` and `wrong` flag missing or incorrect knowledge. `skill` proposes a new procedure. `curate` writes `memory/proposals/<id>.md` and does not edit skill files. `accept` creates a new directory under `.claude/skills` or `.pi/skills` only when that name does not exist and is not a protected skill. Improving an existing skill stays a hand edit.
+`gap` and `wrong` flag missing or incorrect knowledge. `skill` proposes a new procedure. `curate` writes `memory/proposals/<id>.md` and does not edit skill files. `accept` creates a new directory under `skills/` (shared by every harness) only when that name does not exist and is not a protected skill. Improving an existing skill stays a hand edit.
 
 A proposal is a **draft** until it has real steps. Without a model (`--no-llm`, or one that could not be reached) `curate` can only write placeholder steps, so it marks the proposal with a `Status: DRAFT` line, and `accept` refuses it: edit `memory/proposals/<id>.md` (the steps, and a `description` that says when to use the skill, since that is what makes a skill get picked), delete the `Status: DRAFT` line, then accept. `accept <id> --force` accepts a draft as it is; put the id first, because a flag in front of it would take the id as its value. Steps a model wrote are not marked, though you still name the id to accept them. The description is written as a quoted string, so a title like `Finding: broker-0` is valid in the skill's front matter.
 

@@ -7,7 +7,7 @@ description: Drive the local Strimzi on-call CLI. Use when triaging an incident 
 
 Run every command from the directory that contains `src/cli.mjs`. The CLI is `node src/cli.mjs`. `node src/cli.mjs help` is the flag list. Cluster facts come from that CLI.
 
-Pi skills in `.pi/skills` belong to a Pi session. This skill is the driver for OpenCode and Claude Code.
+The skills in this folder are shared: Pi, Claude Code and OpenCode load the same files (`.pi/skills` and `.claude/skills` are links to `skills/`). This one is the driver for the CLI; the others are procedures to follow with it.
 
 ## Memory
 
@@ -39,7 +39,7 @@ node src/cli.mjs memory accept <id>
 node src/cli.mjs memory dismiss <id>
 ```
 
-When a check, field, or procedure is missing or wrong, record `memory flag` and keep working from the report. Do not edit skill files in that turn. Propose a new skill with `--kind skill`. Run `memory curate` when the operator asks. Run `memory accept` only after the operator names the proposal id. A proposal marked `Status: DRAFT` has placeholder steps and is refused: it needs real steps and a description that says when to use the skill first. `memory dismiss <id>` closes a flag or proposal without making a skill. Accept creates a new directory under `.claude/skills` or `.pi/skills` and never overwrites `kafka-sre`, `strimzi-health`, `consumer-lag`, `schema-change`, or `incident-triage`.
+When a check, field, or procedure is missing or wrong, record `memory flag` and keep working from the report. Do not edit skill files in that turn. Propose a new skill with `--kind skill`. Run `memory curate` when the operator asks. Run `memory accept` only after the operator names the proposal id. A proposal marked `Status: DRAFT` has placeholder steps and is refused: it needs real steps and a description that says when to use the skill first. `memory dismiss <id>` closes a flag or proposal without making a skill. Accept creates a new directory under `skills/` and never overwrites `kafka-sre`, `strimzi-health`, `consumer-lag`, `schema-change`, or `incident-triage`.
 
 Cluster names, decisions, and working notes stay in this directory. Leave them out of any hosted or home-directory agent memory. The CLI scrubs tokens, PEM bodies, and webhook URLs before it writes.
 
@@ -93,6 +93,8 @@ Run `gate` before a `kubectl`, `oc`, `helm`, or `kafka-*` command, with `--confi
 | `confirm` | Show the reason and wait. The matched environment is `ask`, or no environment file is loaded. |
 | `deny` | Stop. The environment is `read-only`, or the command matched nothing and the strictest trust is `read-only`. |
 | `block` | Stop. Secrets, tokens, exec, and shell chaining stay blocked on every trust level. |
+
+Pi and Claude Code also run every command through this same policy before it executes, and refuse what it refuses. Do not try to get around a refusal. Under any other harness, `gate` first is the only check, so never skip it.
 
 `gate` prints the kind and does not run the command. A command with no `--context` or `--bootstrap-server` uses the strictest trust in the file. Put `--context` and `-n` on kubectl.
 

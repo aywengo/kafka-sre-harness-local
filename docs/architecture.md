@@ -2,7 +2,7 @@
 
 Two layers, with a hard split of jobs.
 
-Pi is the interactive session. It runs a local model through Ollama, oMLX, or the llama.cpp router, loads the skills in `.pi/skills/`, and can call MCP. oMLX is the Apple Silicon server at `http://127.0.0.1:8000/v1`. See [oMLX](omlx.md). The CLI is the on-call loop: schedules, incident files, read-only Kubernetes, an optional registry probe, an optional one-shot summary, and delivery. The CLI is plain Node.js, zero dependencies, `"type": "module"`. It is not an agent framework and it does not keep a session open between cron runs.
+Pi is the interactive session. It runs a local model through Ollama, oMLX, or the llama.cpp router, loads the skills in `.pi/skills/` (a link to the shared `skills/`), and can call MCP. oMLX is the Apple Silicon server at `http://127.0.0.1:8000/v1`. See [oMLX](omlx.md). The CLI is the on-call loop: schedules, incident files, read-only Kubernetes, an optional registry probe, an optional one-shot summary, and delivery. The CLI is plain Node.js, zero dependencies, `"type": "module"`. It is not an agent framework and it does not keep a session open between cron runs.
 
 ```mermaid
 flowchart TB
@@ -107,7 +107,8 @@ MCP reads are tool names, after the `mcp__server__` prefix, that start with `lis
 | --- | --- |
 | `.pi/settings.json` | `defaultThinkingLevel` `off` |
 | `.pi/APPEND_SYSTEM.md` | Extra system prompt: quote tool output, keep Secrets out of replies, throttle 0 is tight |
-| `.pi/skills/*/SKILL.md` | Strimzi health, consumer lag, schema change, incident triage |
+| `skills/*/SKILL.md` | The one set of skills for every harness: the CLI driver, Strimzi health, consumer lag, schema change, incident triage. `.pi/skills` and `.claude/skills` are links to it |
+| `.claude/settings.json`, `scripts/claude-gate.mjs` | Claude Code's `PreToolUse` hook: the same policy as the Pi extension, through `src/gate-hook.mjs`, failing closed |
 | `.pi/mcp.json` | Schema Registry viewer and brokers image, both `enabled: false` |
 | `.pi/extensions/write-gate.js` | `tool_call` and `user_bash` hooks into `policy.mjs` |
 | `examples/models.ollama.json` | Copy or merge into `~/.pi/agent/models.json` |
@@ -137,4 +138,4 @@ Brokers stay disabled until their environment is known. `kafka-sre-agents` is no
 
 ## Deliberately absent
 
-No hosted LLM client and no database. The only UI is `node src/cli.mjs dashboard` on `127.0.0.1`. Schedule state is one JSON file. Delivery state is the outbox. Pi owns its own session. OpenCode and Claude Code use `.claude/skills/kafka-sre/SKILL.md` to run the CLI. The CLI owns the clock.
+No hosted LLM client and no database. The only UI is `node src/cli.mjs dashboard` on `127.0.0.1`. Schedule state is one JSON file. Delivery state is the outbox. Pi owns its own session. OpenCode and Claude Code use `skills/kafka-sre/SKILL.md` to run the CLI. The CLI owns the clock.
