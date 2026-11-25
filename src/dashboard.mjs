@@ -12,7 +12,7 @@ import { buildDebugPrompt, debugUrl, loadDebugConfig } from "./debug.mjs";
 import { launchDig, loadDigConfig } from "./dig.mjs";
 import { environmentProfile, probeEnv, resolveLlm, writeSelection } from "./models.mjs";
 import { loadSlackConfig } from "./slack-source.mjs";
-import { diffFindings, groupFindings, resourceLabel, resourceNameFrom, resourceQualifier } from "./findings.mjs";
+import { diffFindings, groupFamilies, groupFindings, resourceLabel, resourceNameFrom, resourceQualifier } from "./findings.mjs";
 import { isLocalModelUrl } from "./llm.mjs";
 import { LoopBusyError, readLoopLock, withLoopLock } from "./lock.mjs";
 import {
@@ -1115,6 +1115,18 @@ const DASHBOARD_STYLE = `
     .cause .copy-btn { order: 3; }
     .cause .dig-btn { order: 4; }
     .cause .debug-btn { order: 5; }
+    .family { margin: .4rem 0 0; border: 1px solid var(--border); border-radius: 10px; background: var(--surface-2); }
+    .family[open] { background: var(--surface); }
+    .family > summary { cursor: pointer; padding: .6rem .75rem .65rem; display: flex; flex-wrap: wrap; align-items: center; gap: .3rem .55rem; line-height: 1.4; list-style: none; }
+    .family > summary::-webkit-details-marker { display: none; }
+    .family > summary::before { content: "▸"; color: var(--muted); font-size: .85rem; width: .9rem; flex: none; }
+    .family[open] > summary::before { content: "▾"; }
+    .family .count { min-width: 1.9rem; text-align: center; font-weight: 700; font-size: .8rem; border-radius: 999px; padding: .05rem .5rem; background: var(--warn-bg); color: var(--warn); }
+    .family .kind { color: var(--muted); font-size: .76rem; font-weight: 600; }
+    .family > summary .label { order: 5; flex: 1 1 100%; margin-left: 1.45rem; font-size: .86rem; font-weight: 500; word-break: break-word; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
+    .family[open] > summary .label { display: block; -webkit-line-clamp: unset; }
+    .family > summary .fields { order: 6; flex: 1 1 100%; margin-left: 1.45rem; font-size: .8rem; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; color: var(--text); }
+    .family > .cause { margin: .35rem .6rem .55rem 1.2rem; }
     .acked-group { margin-top: .6rem; }
     .acked-group > summary { cursor: pointer; color: var(--muted); font-size: .82rem; font-weight: 600; padding: .25rem 0; }
     .cause.acked { opacity: .6; }
@@ -1277,6 +1289,25 @@ export function renderDashboard(status) {
             </details>`;
   };
 
+  // Causes that are one error hitting several things (they differ only in a
+  // quoted field name or datatype) shown as one row, with the fields listed under
+  // it and each cause still its own row inside, so Copy, Dig, Debug and
+  // acknowledging act on one cause as before. A cause with no siblings is just
+  // that cause.
+  const FIELDS_SHOWN = 6;
+  const familyGroup = (row, family, added) => {
+    const fields = family.fields.filter((field) => field.name);
+    const shown = fields.slice(0, FIELDS_SHOWN).map((field) => `${escapeHtml(field.name)}${field.lines > 1 ? ` <span class="dim">×${field.lines}</span>` : ""}`).join(" · ");
+    const more = fields.length > FIELDS_SHOWN ? ` <span class="dim">· +${fields.length - FIELDS_SHOWN} more</span>` : "";
+    return `<details class="family" data-persist="${escapeHtml(`family:${row.environment}:${family.key}`)}">
+              <summary><span class="count">${family.lines}</span> <span class="kind">${escapeHtml(family.kind)}</span> <span class="badge badge-unknown">same error · ${family.groups.length} different fields</span> <span class="label">${escapeHtml(family.label)}</span> <span class="fields" title="${escapeHtml(fields.map((field) => field.name).join(", "))}">${shown}${more}</span></summary>
+              ${family.groups.map((group) => causeGroup(row, group, added)).join("")}
+            </details>`;
+  };
+  const causeRows = (row, list, added) => groupFamilies(list)
+    .map((family) => (family.groups.length === 1 ? causeGroup(row, family.groups[0], added) : familyGroup(row, family, added)))
+    .join("");
+
   const diskNote = (row) => (row.last?.diskNotes ?? []).map((line) => `<div class="dim disk-note">${escapeHtml(line)}</div>`).join("");
   const findingsCell = (row) => `${findingsCellBody(row)}${diskNote(row)}`;
   const findingsCellBody = (row) => {
@@ -1308,10 +1339,10 @@ export function renderDashboard(status) {
     return `<div class="change">${change}</div>
           <details class="findings" data-persist="${escapeHtml(`findings:${row.environment}:${row.scheduleId || "-"}`)}"${hasActive ? " open" : ""}>
             <summary>${escapeHtml(headline)}</summary>
-            ${ordered.filter((group) => !group.ack).map((group) => causeGroup(row, group, added)).join("")}
+            ${causeRows(row, ordered.filter((group) => !group.ack), added)}
             ${ordered.some((group) => group.ack) ? `<details class="acked-group" data-persist="${escapeHtml(`acked:${row.environment}:${row.scheduleId || "-"}`)}">
               <summary>${ordered.filter((group) => group.ack).length} acknowledged cause${ordered.filter((group) => group.ack).length === 1 ? "" : "s"}</summary>
-              ${ordered.filter((group) => group.ack).map((group) => causeGroup(row, group, added)).join("")}
+              ${causeRows(row, ordered.filter((group) => group.ack), added)}
             </details>` : ""}
           </details>`;
   };
