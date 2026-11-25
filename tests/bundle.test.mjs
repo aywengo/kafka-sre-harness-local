@@ -233,3 +233,12 @@ test("nothing recorded means no section, and a long or secret-bearing note is cu
   assert.ok(noteLine.length <= 330, "one line, not the whole note");
   assert.equal(noisy.includes("second line"), false, "flattened to one line, so the cut is what is left");
 });
+
+test("a note for one environment says so in the bundle, and one for none does not", () => {
+  const text = buildBundle({
+    environment: ENV, group: GROUP([line("vt02-a", "east-connect-sink")]), totalFindings: 1, check: null, stack: null,
+    context: { decisions: [], notes: [{ at: "2026-11-21T09:00:00.000Z", environment: "stg", text: "Owned by team A." }, { at: "2026-11-20T09:00:00.000Z", environment: "", text: "Read the deepest cause first." }] },
+  });
+  assert.match(text, /- Note, 2026-11-21, stg: Owned by team A\./);
+  assert.match(text, /- Note, 2026-11-20: Read the deepest cause first\./);
+});

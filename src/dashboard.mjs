@@ -17,7 +17,7 @@ import { LoopBusyError, readLoopLock, withLoopLock } from "./lock.mjs";
 import {
   appendAck,
   appendAction,
-  appendFlag,
+  addAgentNote,
   dismissFlag,
   listActiveAcks,
   listOpenFlags,
@@ -296,10 +296,11 @@ export function summarizeFindingLines(findings) {
   return `${findings.length} finding${findings.length === 1 ? "" : "s"}: ${parts.join(", ")}.`;
 }
 
-// The title a ⚑ on a finding gives its flag: the resource it is about.
-export function findingFlagTitle(line) {
-  const name = resourceNameFrom(line);
-  return `Finding: ${name ?? oneLineText(line, 100)}`;
+// What a note on a finding is about: the resource, with its Connect cluster when
+// there is one, since the name alone can be two connectors.
+export function findingNoteLabel(line) {
+  const label = resourceLabel(line);
+  return label === String(line ?? "") ? oneLineText(line, 100) : label;
 }
 
 function oneLineText(text, max) {
@@ -587,11 +588,13 @@ async function recentKnowledge(memoryPath, scope = "") {
   try {
     const paths = memoryPaths(memoryPath);
     const decisions = await readJournal(paths.decisions);
+    const notes = parseAgentNotes(await readAgent(paths.agent));
+    // With a scope, only what applies to that environment: its own, and what names
+    // no environment. Without one, everything, newest first.
+    const applies = (row) => !scope || !row.environment || row.environment === scope;
     return {
-      // With a scope, only what applies to that environment: its own decisions and
-      // the ones that name no environment.
-      decisions: (scope ? decisions.filter((row) => !row.environment || row.environment === scope) : decisions).slice(-5).reverse(),
-      notes: parseAgentNotes(await readAgent(paths.agent)).slice(-5).reverse(),
+      decisions: decisions.filter(applies).slice(-5).reverse(),
+      notes: notes.filter(applies).slice(-5).reverse(),
     };
   } catch {
     return { decisions: [], notes: [] };
@@ -626,8 +629,6 @@ async function runConnectActionUnlocked(options) {
   return result;
 }
 
-const MAX_FLAG_TITLE = 200;
-const MAX_FLAG_DETAIL = 2000;
 const MAX_NOTE = 2000;
 
 function oneLine(text, max) {
@@ -642,9 +643,11 @@ export function parseAgentNotes(markdown) {
     .slice(1)
     .map((block) => {
       const newline = block.indexOf("\n");
-      return newline === -1
-        ? { at: block.trim(), text: "" }
-        : { at: block.slice(0, newline).trim(), text: block.slice(newline + 1).trim() };
+      const header = (newline === -1 ? block : block.slice(0, newline)).trim();
+      const text = newline === -1 ? "" : block.slice(newline + 1).trim();
+      // "<time>" or "<time> [environment]"
+      const match = /^(\S+)(?:\s+\[([^\]]+)\])?$/.exec(header);
+      return { at: match ? match[1] : header, environment: match?.[2] ?? "", text };
     })
     .filter((note) => note.text);
 }
@@ -659,21 +662,22 @@ async function assertKnownEnvironment(configPath, environment) {
   return environment;
 }
 
-// A flag the operator raises from the page: this finding or answer is missing
-// knowledge (gap), or wrong (wrong). It goes into the same review queue as a
-// flag from `memory flag`, and from there through curate and accept; nothing
-// here edits a skill. Text is scrubbed of tokens and webhooks like every other
-// memory write.
-export async function recordFlag(options) {
-  const { memoryPath, configPath, kind, title, detail, now } = options;
+// A note the operator leaves from the page about one finding. It is kept for that
+// environment and goes along when one of the environment's causes is handed to
+// an agent (see recentKnowledge). Scrubbed of tokens and webhooks like every other
+// memory write, and refused, not cut, when it is too long.
+export async function recordNote(options) {
+  const { memoryPath, configPath, now } = options;
   if (!memoryPath) throw new Error("Memory is not configured.");
-  const cleanTitle = String(title ?? "").trim();
-  const cleanDetail = String(detail ?? "").trim();
-  if (cleanTitle.length > MAX_FLAG_TITLE) throw new Error(`A flag title is at most ${MAX_FLAG_TITLE} characters.`);
-  if (cleanDetail.length > MAX_FLAG_DETAIL) throw new Error(`A flag detail is at most ${MAX_FLAG_DETAIL} characters.`);
+  const text = String(options.text ?? "").trim();
+  const resource = String(options.resource ?? "").replace(/\s+/g, " ").trim();
+  if (!text) throw new Error("A note needs text.");
+  if (resource.length > 200) throw new Error("A note's resource is at most 200 characters.");
+  const composed = resource ? `${resource}: ${text}` : text;
+  if (composed.length > MAX_NOTE) throw new Error(`A note, with the resource it is about, is at most ${MAX_NOTE} characters.`);
   const environment = await assertKnownEnvironment(configPath, options.environment);
-  const entry = await appendFlag(memoryPath, { kind, title: cleanTitle, detail: cleanDetail, environment }, now ?? new Date());
-  return { id: entry.id, kind: entry.kind, title: entry.title };
+  await addAgentNote(memoryPath, composed, now ?? new Date(), { environment });
+  return { environment };
 }
 
 // Who acknowledged something: the OS account the dashboard runs as. This is a
@@ -1095,12 +1099,12 @@ const DASHBOARD_STYLE = `
     .proposals h4 { margin: 0 0 .35rem; font-size: .72rem; text-transform: uppercase; letter-spacing: .07em; color: var(--warn); }
     .proposals ul { margin: 0; padding-left: 1.1rem; list-style: disc; max-height: none; }
     .proposals li { display: list-item; font-family: inherit; font-size: .86rem; padding: .15rem 0; word-break: normal; }
-    .flag-btn {
-      display: inline-flex; align-items: center; justify-content: center; width: 1.45rem; height: 1.45rem; margin-left: .15rem; padding: 0;
-      font-size: .66rem; line-height: 1; border-radius: 6px; color: var(--muted); background: transparent; border: 1px solid var(--border);
+    .note-btn {
+      display: inline-flex; align-items: center; justify-content: center; width: 1.65rem; height: 1.65rem; margin-left: .15rem; padding: 0;
+      font-size: .9rem; line-height: 1; border-radius: 6px; color: var(--muted); background: transparent; border: 1px solid var(--border);
     }
-    .flag-btn:hover { color: var(--accent); border-color: var(--accent); background: var(--accent-bg); }
-    .cause li .flag-btn { margin-left: auto; }
+    .note-btn:hover { color: var(--accent); border-color: var(--accent); background: var(--accent-bg); }
+    .cause li .note-btn { margin-left: auto; }
 
     /* Buttons and forms */
     button {
@@ -1222,7 +1226,7 @@ export function renderDashboard(status) {
   // actions. "new" when the previous check did not have it.
   const findingItem = (row, line, isNew) => {
     const name = resourceLabel(line);
-    return `<li title="${escapeHtml(line)}">${isNew ? '<span class="badge badge-warn">new</span> ' : ""}${escapeHtml(name)} <button type="button" class="flag-btn" title="Flag as missing knowledge" aria-label="Flag as missing knowledge" data-environment="${escapeHtml(row.environment)}" data-title="${escapeHtml(findingFlagTitle(line))}" data-line="${escapeHtml(line)}">⚑</button></li>`;
+    return `<li title="${escapeHtml(line)}">${isNew ? '<span class="badge badge-warn">new</span> ' : ""}${escapeHtml(name)} <button type="button" class="note-btn" title="Leave a note about this finding. It is kept for ${escapeHtml(row.environment)} and goes along when you hand one of its causes to an agent." aria-label="Leave a note about this finding" data-environment="${escapeHtml(row.environment)}" data-resource="${escapeHtml(findingNoteLabel(line))}">✎</button></li>`;
   };
 
   // One cause: how many findings fail this way, what the error is, whether it
@@ -1387,8 +1391,8 @@ export function renderDashboard(status) {
     ? status.decisions.map((row) => `<li><span class="dim">${escapeHtml(String(row.at).slice(0, 10))}${row.environment ? ` · ${escapeHtml(row.environment)}` : ""}</span> <strong>${escapeHtml(row.title)}</strong>: ${escapeHtml(row.decision)} <span class="dim">Because ${escapeHtml(row.because)}</span></li>`).join("")
     : '<li class="dim">No decisions recorded. Add one with <code>node src/cli.mjs memory decision</code>.</li>';
   const noteItems = (status.notes ?? []).length
-    ? status.notes.map((row) => `<li><span class="dim">${escapeHtml(String(row.at).slice(0, 10))}</span> ${escapeHtml(row.text)}</li>`).join("")
-    : '<li class="dim">No notes yet. Add one with <code>node src/cli.mjs memory agent --add &quot;text&quot;</code>.</li>';
+    ? status.notes.map((row) => `<li><span class="dim">${escapeHtml(String(row.at).slice(0, 10))}${row.environment ? ` · ${escapeHtml(row.environment)}` : ""}</span> ${escapeHtml(row.text)}</li>`).join("")
+    : '<li class="dim">No notes yet. Leave one with ✎ on a finding, or <code>node src/cli.mjs memory agent --add &quot;text&quot;</code>.</li>';
   const proposalRows = (status.proposals ?? []).length
     ? status.proposals.map((row) => `<tr><td>${escapeHtml(row.id)}</td><td>${escapeHtml(row.target || "-")}</td><td>${escapeHtml(row.title)}</td><td>${dismissButton(row.id, "Put this proposal aside without accepting it. The file is moved to memory/proposals/dismissed/, not deleted.")}</td></tr>`).join("")
     : `<tr><td colspan="4">No pending proposals.</td></tr>`;
@@ -1510,7 +1514,7 @@ export function renderDashboard(status) {
         <ul class="knowledge-list">${noteItems}</ul>
       </div>
     </div>
-    <p class="meta">Raise a flag with the ⚑ on a finding. Decisions and notes are added from the command line (<code>node src/cli.mjs memory</code>).</p>
+    <p class="meta">Leave a note with ✎ on a finding: it is kept for that environment and goes along when you hand one of its causes to an agent. Decisions and skill flags come from the command line (<code>node src/cli.mjs memory</code>).</p>
   </section>
   </div>
 
@@ -1673,22 +1677,19 @@ export function renderDashboard(status) {
     }
     // Buttons inside the live parts are swapped every update, so they are
     // handled by one listener on the document rather than bound one by one.
-    async function flagFinding(button) {
-      const text = window.prompt("What should the harness know about this? It is recorded as a gap flag for review.");
+    async function noteFinding(button) {
+      const environment = button.getAttribute("data-environment") || "";
+      const resource = button.getAttribute("data-resource") || "";
+      const text = window.prompt(\`A note about \${resource}. It is kept for \${environment} and goes along when you hand one of its causes to an agent.\`);
       if (!text || !text.trim()) return;
       button.disabled = true;
       try {
-        const { result } = await postJson("/api/flag", {
-          kind: "gap",
-          title: button.getAttribute("data-title"),
-          detail: \`\${text.trim()}\\n\\nFinding: \${button.getAttribute("data-line")}\`,
-          environment: button.getAttribute("data-environment") || "",
-        });
+        const { result } = await postJson("/api/note", { environment, resource, text: text.trim() });
         button.textContent = result.ok ? "✓" : "!";
-        button.title = result.ok ? "Flagged" : \`Not flagged: \${result.reason}\`;
+        button.title = result.ok ? "Note saved" : \`Not saved: \${result.reason}\`;
       } catch (error) {
         button.textContent = "!";
-        button.title = \`Not flagged: \${error.message}\`;
+        button.title = \`Not saved: \${error.message}\`;
       }
     }
     async function acknowledgeCause(button) {
@@ -1839,7 +1840,7 @@ export function renderDashboard(status) {
       else button.textContent = "Review failed";
     }
     const DELEGATED = [
-      [".flag-btn", flagFinding],
+      [".note-btn", noteFinding],
       [".dismiss-btn", dismissKnowledge],
       [".ack-btn", acknowledgeCause],
       [".unack-btn", liftAcknowledgement],
@@ -2183,7 +2184,7 @@ export function createDashboardServer(options) {
         }
         return;
       }
-      if (req.method === "POST" && url.pathname === "/api/flag") {
+      if (req.method === "POST" && url.pathname === "/api/note") {
         let body;
         try {
           body = await readJsonBody(req, MAX_BODY_BYTES);
@@ -2193,13 +2194,19 @@ export function createDashboardServer(options) {
           return;
         }
         try {
-          const common = { memoryPath: paths.memoryPath, now: options.now?.() ?? new Date() };
-          const result = await recordFlag({ ...common, configPath: paths.configPath, kind: body.kind, title: body.title, detail: body.detail, environment: body.environment });
+          const result = await recordNote({
+            memoryPath: paths.memoryPath,
+            configPath: paths.configPath,
+            environment: body.environment,
+            resource: body.resource,
+            text: body.text,
+            now: options.now?.() ?? new Date(),
+          });
           res.writeHead(200, { "content-type": "application/json" });
           res.end(JSON.stringify({ ok: true, ...result }));
         } catch (error) {
           res.writeHead(400, { "content-type": "application/json" });
-          res.end(JSON.stringify({ ok: false, reason: error.message || "could not record" }));
+          res.end(JSON.stringify({ ok: false, reason: error.message || "could not save the note" }));
         }
         return;
       }

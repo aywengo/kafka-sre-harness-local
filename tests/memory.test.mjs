@@ -322,3 +322,17 @@ test("dismissing closes a flag without a skill, moves its proposal aside, and ca
   assert.equal((await dismissFlag(dir, "orphan", { now: NOW })).status, "dismissed");
   await access(path.join(dir, "proposals", "dismissed", "orphan.md"));
 });
+
+test("a note can be tagged with an environment, and only a plain name is accepted as one", async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), "kafka-sre-notes-"));
+  await addAgentNote(dir, "applies everywhere", NOW);
+  await addAgentNote(dir, "about stg", NOW, { environment: "stg" });
+  const text = await readFile(path.join(dir, "agent.md"), "utf8");
+  assert.match(text, /## 2026-11-20T18:00:00\.000Z\n\napplies everywhere/);
+  assert.match(text, /## 2026-11-20T18:00:00\.000Z \[stg\]\n\nabout stg/);
+  // The name sits in a heading, so one that could end it and start another is refused.
+  for (const environment of ["stg]\n## injected", "a b", "../x", "[x]", "x".repeat(65)]) {
+    await assert.rejects(() => addAgentNote(dir, "x", NOW, { environment }), /environment is a name/, JSON.stringify(environment));
+  }
+  assert.equal((await readFile(path.join(dir, "agent.md"), "utf8")).includes("injected"), false);
+});

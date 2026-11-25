@@ -22,9 +22,9 @@ import {
   summarizeFindingLines,
   runHealthCheck,
   runConnectAction,
-  findingFlagTitle,
+  findingNoteLabel,
   parseAgentNotes,
-  recordFlag,
+  recordNote,
   extractSection,
 } from "../src/dashboard.mjs";
 import { decodePrefill } from "../src/debug.mjs";
@@ -707,9 +707,9 @@ test("the page never reloads itself; forms and their output sit outside the part
     assert.equal(html.includes(kept), true, `${kept} is on the page`);
   }
   // The row buttons are inside a swapped part, so they must not rely on being bound one by one.
-  assert.equal(liveRegion(html, "loops").includes('class="flag-btn"'), true);
-  assert.equal(/querySelectorAll\("\.flag-btn"\)\.forEach/.test(html), false);
-  for (const delegated of ['[".flag-btn", flagFinding]', '[".ack-btn", acknowledgeCause]', '[".unack-btn", liftAcknowledgement]', '["button[data-draft]", reviewDraft]']) {
+  assert.equal(liveRegion(html, "loops").includes('class="note-btn"'), true);
+  assert.equal(/querySelectorAll\("\.note-btn"\)\.forEach/.test(html), false);
+  for (const delegated of ['[".note-btn", noteFinding]', '[".ack-btn", acknowledgeCause]', '[".unack-btn", liftAcknowledgement]', '["button[data-draft]", reviewDraft]']) {
     assert.equal(html.includes(delegated), true, delegated);
   }
 });
@@ -865,73 +865,91 @@ test("parseAgentNotes reads the timestamped blocks and skips the header", () => 
   assert.equal(notes[1].text, "Second.\nOver two lines.");
   assert.deepEqual(parseAgentNotes(""), []);
   assert.deepEqual(parseAgentNotes("# just a title"), []);
+  // A note about one environment has its name after the time.
+  const tagged = parseAgentNotes("## 2026-11-22T09:00:00.000Z [stg]\n\nAbout stg.\n\n## 2026-11-23T09:00:00.000Z\n\nAbout all.\n");
+  assert.deepEqual(tagged.map((n) => [n.at, n.environment, n.text]), [
+    ["2026-11-22T09:00:00.000Z", "stg", "About stg."],
+    ["2026-11-23T09:00:00.000Z", "", "About all."],
+  ]);
+  assert.equal(notes[0].environment, "", "a note from before environments were recorded applies to all");
 });
 
-test("recordFlag validates, scrubs secrets, and writes to memory", async () => {
+test("recordNote validates, tags the environment, scrubs secrets, and refuses what it would have to cut", async () => {
   const paths = await fixture();
   const base = { memoryPath: paths.memoryPath, configPath: paths.configPath, now: NOW };
+  const agentFile = path.join(paths.memoryPath, "agent.md");
 
-  const flagged = await recordFlag({ ...base, kind: "wrong", title: "Finding: state of X", detail: "It said running but it is not.", environment: "demo" });
-  assert.equal(flagged.kind, "wrong");
-  const [stored] = await listOpenFlags(paths.memoryPath);
-  assert.equal(stored.environment, "demo");
+  const saved = await recordNote({ ...base, environment: "demo", resource: "vt02-a (bic)", text: "Owned by the data team; expected until Friday." });
+  assert.deepEqual(saved, { environment: "demo" });
+  const agent = await readFileRaw(agentFile, "utf8");
+  assert.match(agent, /## 2026-11-20T18:00:00\.000Z \[demo\]\n\nvt02-a \(bic\): Owned by the data team; expected until Friday\./);
+  const [note] = parseAgentNotes(agent);
+  assert.deepEqual([note.environment, note.text.startsWith("vt02-a (bic): ")], ["demo", true]);
 
-  const allEnv = await recordFlag({ ...base, kind: "gap", title: "Anywhere", detail: "d", environment: "*" });
-  assert.ok(allEnv.id);
-  assert.equal((await listOpenFlags(paths.memoryPath)).find((f) => f.id === allEnv.id).environment, "", "'*' means no particular environment");
+  // "*" and nothing mean no particular environment.
+  await recordNote({ ...base, environment: "*", text: "Applies everywhere." });
+  assert.equal(parseAgentNotes(await readFileRaw(agentFile, "utf8")).at(-1).environment, "");
 
-  await assert.rejects(() => recordFlag({ ...base, kind: "bogus", title: "t", detail: "d" }), /gap, wrong, or skill/);
-  await assert.rejects(() => recordFlag({ ...base, kind: "gap", title: "", detail: "d" }), /needs --title and --detail/);
-  await assert.rejects(() => recordFlag({ ...base, kind: "gap", title: "t", detail: "d", environment: "nope" }), /Unknown environment/);
-  await assert.rejects(() => recordFlag({ ...base, kind: "gap", title: "t".repeat(201), detail: "d" }), /title is at most 200/);
-  await assert.rejects(() => recordFlag({ ...base, kind: "gap", title: "t", detail: "d".repeat(2001) }), /detail is at most 2000/);
-  await assert.rejects(() => recordFlag({ ...base, memoryPath: "", kind: "gap", title: "t", detail: "d" }), /Memory is not configured/);
+  await assert.rejects(() => recordNote({ ...base, environment: "demo", text: "   " }), /needs text/);
+  await assert.rejects(() => recordNote({ ...base, environment: "nope", text: "t" }), /Unknown environment/);
+  await assert.rejects(() => recordNote({ ...base, memoryPath: "", environment: "demo", text: "t" }), /Memory is not configured/);
+  await assert.rejects(() => recordNote({ ...base, environment: "demo", resource: "r".repeat(201), text: "t" }), /resource is at most 200/);
+  // The resource is part of the note, so the two together are what is limited, and it is refused, not cut.
+  await assert.rejects(() => recordNote({ ...base, environment: "demo", resource: "r".repeat(100), text: "t".repeat(1950) }), /at most 2000/);
+  await recordNote({ ...base, environment: "demo", text: "n".repeat(2000) });
+  assert.equal((await readFileRaw(agentFile, "utf8")).includes("n".repeat(2000)), true, "exactly at the limit is kept whole");
 
   // Secrets are scrubbed like every other memory write.
-  await recordFlag({ ...base, kind: "gap", title: "leak xoxb-1234567890-abcdef", detail: "see https://hooks.slack.com/services/T0/B0/XXXX and --token hunter2" });
-  const flagsText = await readFileRaw(path.join(paths.memoryPath, "flags.jsonl"), "utf8");
-  assert.equal(/xox[bp]-\d/.test(flagsText), false);
-  assert.equal(flagsText.includes("hooks.slack.com"), false);
-  assert.equal(flagsText.includes("hunter2"), false);
+  await recordNote({ ...base, environment: "demo", text: "the token is xoxb-1234567890-abcdef, see https://hooks.slack.com/services/T0/B0/XXXX and --token hunter2" });
+  const scrubbed = await readFileRaw(agentFile, "utf8");
+  assert.equal(/xox[bp]-\d/.test(scrubbed), false);
+  assert.equal(scrubbed.includes("hooks.slack.com"), false);
+  assert.equal(scrubbed.includes("hunter2"), false);
 });
 
-test("the flag route records, refuses bad input, and refuses an oversized body", async () => {
+test("the note route saves, refuses bad input, and refuses an oversized body", async () => {
   const paths = await fixture();
+  const agentFile = path.join(paths.memoryPath, "agent.md");
   const server = createDashboardServer({ host: "127.0.0.1", paths, env: {}, fetchImpl: async () => { throw new Error("quiet"); }, now: () => NOW });
   await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
   const { port } = server.address();
   const post = (route, body, raw) => fetch(`http://127.0.0.1:${port}${route}`, {
     method: "POST", headers: { "content-type": "application/json" }, body: raw ?? JSON.stringify(body),
   });
+  const notes = async () => parseAgentNotes(await readFileRaw(agentFile, "utf8").catch(() => ""));
   try {
-    const flag = await post("/api/flag", { kind: "gap", title: "Finding: X", detail: "missing", environment: "demo" });
-    assert.equal(flag.status, 200);
-    assert.equal((await flag.json()).ok, true);
-    assert.equal((await listOpenFlags(paths.memoryPath)).length, 1);
+    const saved = await post("/api/note", { environment: "demo", resource: "vt02-a", text: "expected for now" });
+    assert.equal(saved.status, 200);
+    assert.deepEqual(await saved.json(), { ok: true, environment: "demo" });
+    assert.deepEqual((await notes()).map((n) => [n.environment, n.text]), [["demo", "vt02-a: expected for now"]]);
 
-    const badKind = await post("/api/flag", { kind: "nope", title: "t", detail: "d" });
-    assert.equal(badKind.status, 400);
-    assert.match((await badKind.json()).reason, /gap, wrong, or skill/);
-    const badEnv = await post("/api/flag", { kind: "gap", title: "t", detail: "d", environment: "ghost" });
+    const badEnv = await post("/api/note", { environment: "ghost", text: "t" });
     assert.equal(badEnv.status, 400);
-    assert.equal((await post("/api/flag", null, "{not json")).status, 400);
+    assert.match((await badEnv.json()).reason, /Unknown environment/);
+    assert.equal((await post("/api/note", { environment: "demo", text: "" })).status, 400);
+    assert.equal((await post("/api/note", null, "{not json")).status, 400);
 
-    const huge = await post("/api/flag", null, JSON.stringify({ kind: "gap", title: "t", detail: "x".repeat(70 * 1024) }));
+    const huge = await post("/api/note", null, JSON.stringify({ environment: "demo", text: "x".repeat(70 * 1024) }));
     assert.equal(huge.status, 413);
-    assert.equal((await listOpenFlags(paths.memoryPath)).length, 1, "nothing was recorded from a refused request");
-    assert.equal((await post("/api/note", { text: "remember this" })).status, 404, "the page no longer takes notes; they come from the command line");
+    const tooLong = await post("/api/note", { environment: "demo", text: "x".repeat(2001) });
+    assert.equal(tooLong.status, 400, "refused, not cut");
+    assert.equal((await notes()).length, 1, "nothing was recorded from a refused request");
+
+    assert.equal((await post("/api/flag", { kind: "gap", title: "t", detail: "d" })).status, 404, "the page no longer raises skill flags; those come from the command line");
   } finally {
     await new Promise((resolve) => server.close(resolve));
   }
 });
 
-test("the dashboard lists recorded decisions and notes, and offers flag capture", async () => {
+test("the dashboard lists recorded decisions and notes, and offers note capture", async () => {
   const paths = await fixture();
   await appendDecision(paths.memoryPath, { topic: "infra", title: "stg connectors read-only", decision: "Do not restart them.", because: "Fixed upstream.", environment: "stg" });
   await addAgentNote(paths.memoryPath, "Read the deepest cause first.");
+  await addAgentNote(paths.memoryPath, "Scoped note about stg.", new Date(), { environment: "stg" });
   const status = await collectStatus({ ...paths, now: NOW, env: {}, fetchImpl: async () => { throw new Error("quiet"); } });
   assert.equal(status.decisions[0].title, "stg connectors read-only");
-  assert.match(status.notes[0].text, /deepest cause/);
+  assert.match(status.notes[1].text, /deepest cause/);
+  assert.deepEqual(status.notes.map((n) => n.environment), ["stg", ""], "newest first, each with its environment");
 
   const html = renderDashboard({
     ...status,
@@ -943,22 +961,25 @@ test("the dashboard lists recorded decisions and notes, and offers flag capture"
   assert.match(html, /<h2>Knowledge<\/h2>/);
   assert.match(html, /stg connectors read-only<\/strong>: Do not restart them\./);
   assert.match(html, /Read the deepest cause first\./);
-  assert.match(html, /class="flag-btn"/);
-  assert.match(html, /data-title="Finding: vt02-gtech-gesb-este-erp-noschema"/);
+  assert.match(html, /<span class="dim">[\d-]+ · stg<\/span> Scoped note about stg\./, "a note shows which environment it is for");
+  assert.match(html, /class="note-btn"/);
+  assert.match(html, /data-resource="vt02-gtech-gesb-este-erp-noschema"/);
+  assert.equal(html.includes("flag-btn"), false, "no flag button: a flag is a skill proposal, made from the command line");
   assert.equal(html.includes("save-note"), false, "no chat, so no note box");
   assert.equal(html.includes("Ask the harness"), false);
 
   // Every script on the page still parses, and carries the new behaviour.
   const script = [...html.matchAll(/<script>([\s\S]*?)<\/script>/g)].map((m) => m[1]).join("\n");
   new Function(script);
-  for (const needle of ['postJson("/api/flag"']) {
+  for (const needle of ['postJson("/api/note"', "noteFinding"]) {
     assert.equal(script.includes(needle), true, needle);
   }
   for (const gone of ["conversationTurns", 'fetch("/api/note"', "elaborateFinding", "openChatPopup"]) {
     assert.equal(script.includes(gone), false, `${gone} is gone`);
   }
-  assert.equal(findingFlagTitle("something unrecognised"), "Finding: something unrecognised");
-  assert.match(findingFlagTitle(CONNECTOR_LINE), /^Finding: vt02-gtech-gesb-este-erp-noschema$/);
+  assert.equal(findingNoteLabel("something unrecognised"), "something unrecognised");
+  assert.equal(findingNoteLabel(CONNECTOR_LINE), "vt02-gtech-gesb-este-erp-noschema");
+  assert.equal(findingNoteLabel("KafkaConnector a (bic-connect) Ready condition missing"), "a (bic-connect)", "the Connect cluster tells two same-named connectors apart");
 });
 
 const HEALTHY = { node: "v22.1.0", clusters: "ok", schedules: "ok", state: "ok", memory: "ok", outbox: "ok", slackToken: false, kubectl: true };
@@ -1815,17 +1836,17 @@ test("no route answers a page on another origin or a rebinding host", async () =
   });
   try {
     const body = { environment: "stg", key: lines.key, cluster: "stg", kind: "gap", title: "t", detail: "d", reason: "r", file: "slack-A1-1.md" };
-    for (const route of ["/api/ack", "/api/unack", "/api/flag", "/api/dismiss", "/api/review", "/api/check", "/api/connect", "/api/bundle", "/api/dig", "/api/debug"]) {
+    for (const route of ["/api/ack", "/api/unack", "/api/note", "/api/dismiss", "/api/review", "/api/check", "/api/connect", "/api/bundle", "/api/dig", "/api/debug"]) {
       assert.equal(await post(route, body), 403, `${route} refuses a page on another origin`);
     }
-    // Nothing happened: no acknowledgement, no flag.
+    // Nothing happened: no acknowledgement, no note.
     assert.equal((await listActiveAcks(paths.memoryPath, NOW)).length, 0, "the acknowledgement was not recorded");
-    assert.equal((await listOpenFlags(paths.memoryPath)).length, 0, "the flag was not recorded");
+    await assert.rejects(() => readFileRaw(path.join(paths.memoryPath, "agent.md"), "utf8"), /ENOENT/, "the note was not recorded");
 
     // The page itself still works, with or without an Origin header.
     assert.equal((await fetch(`http://127.0.0.1:${port}/`)).status, 200);
-    assert.equal(await post.call(null, "/api/flag", { kind: "gap", title: "t", detail: "d" }), 403);
-    const own = await fetch(`http://127.0.0.1:${port}/api/flag`, { method: "POST", headers: { "content-type": "application/json", origin: `http://127.0.0.1:${port}` }, body: JSON.stringify({ kind: "gap", title: "t", detail: "d" }) });
+    assert.equal(await post.call(null, "/api/note", { environment: "stg", text: "t" }), 403);
+    const own = await fetch(`http://127.0.0.1:${port}/api/note`, { method: "POST", headers: { "content-type": "application/json", origin: `http://127.0.0.1:${port}` }, body: JSON.stringify({ environment: "stg", text: "t" }) });
     assert.equal(own.status, 200, "the page's own request is answered");
 
     // A rebinding hostname cannot read the page or the status either.
@@ -1841,7 +1862,7 @@ test("no route answers a page on another origin or a rebinding host", async () =
 
 test("the Knowledge pane can dismiss a flag and a proposal", async () => {
   const paths = await fixture();
-  const flag = await recordFlag({ memoryPath: paths.memoryPath, configPath: paths.configPath, now: NOW, kind: "gap", title: "Finding: stg-broker-0", detail: "Name the topic.", environment: "demo" });
+  const flag = await appendFlag(paths.memoryPath, { kind: "gap", title: "Finding: stg-broker-0", detail: "Name the topic.", environment: "demo" }, NOW);
   await curateFlags(paths.memoryPath, { now: NOW, noLlm: true });
   const server = createDashboardServer({ host: "127.0.0.1", paths, ...QUIET, now: () => NOW, startedAt: null });
   await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
@@ -1888,6 +1909,8 @@ test("a cause bundle carries the decisions and notes recorded for its environmen
   await appendDecision(paths.memoryPath, { topic: "infra", title: "prod window", decision: "Changes only on Tuesdays.", because: "Change board.", environment: "prod" }, NOW);
   await appendDecision(paths.memoryPath, { topic: "architecture", title: "Diagnose first", decision: "Read before you change.", because: "Safety.", environment: "" }, NOW);
   await addAgentNote(paths.memoryPath, "Read the deepest cause first. The token is xoxb-1234567890-abcdef.", NOW);
+  await addAgentNote(paths.memoryPath, "vt02-a: owned by team A, expected until Friday.", NOW, { environment: "stg" });
+  await addAgentNote(paths.memoryPath, "prod-only note that stg must not see.", NOW, { environment: "prod" });
 
   const { markdown } = await make();
   assert.match(markdown, /## Recorded context/);
@@ -1896,4 +1919,6 @@ test("a cause bundle carries the decisions and notes recorded for its environmen
   assert.equal(markdown.includes("prod window"), false, "another environment's decision is left out");
   assert.match(markdown, /Note, [\d-]+: Read the deepest cause first\./);
   assert.equal(markdown.includes("xoxb-"), false, "a secret in a note does not leave with the bundle");
+  assert.match(markdown, /Note, [\d-]+, stg: vt02-a: owned by team A, expected until Friday\./, "a note for this environment says so");
+  assert.equal(markdown.includes("prod-only note"), false, "another environment's note is left out");
 });

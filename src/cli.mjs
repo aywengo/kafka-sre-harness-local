@@ -253,7 +253,7 @@ Real routes stay in config/clusters.json and config/schedules.json.
         process.stdout.write(`${text}\n`);
         return;
       }
-      await addAgentNote(dir, flags.add, when);
+      await addAgentNote(dir, flags.add, when, { environment: flags.environment === true ? "" : flags.environment });
       process.stdout.write("agent: written\n");
       return;
     }
