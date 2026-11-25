@@ -2,6 +2,8 @@
 
 Run one incident on this machine. You need Node.js 20 or newer. You do not need a cluster, kubectl, Docker, or a model.
 
+[Pi](https://pi.dev) is the harness to use. Claude Code and OpenCode are the other two this repository supports. [`scripts/start.sh`](#run-the-dashboard) installs Pi when it is missing, then starts the dashboard and Pi web.
+
 From a checkout of this repo:
 
 ```bash
@@ -30,6 +32,49 @@ Check these lines:
 - `Model` says it was skipped.
 
 The markdown copy is the file named on stderr. `outbox/` is gitignored.
+
+## Run the dashboard
+
+The dashboard is the local page for harness health, each environment's last check, and Slack drafts waiting for review. Pi web is the chat beside it.
+
+From this directory:
+
+```bash
+scripts/start.sh
+```
+
+The script checks Node.js and Pi. Pi needs Node.js 22.19 or newer. When either is missing, Homebrew installs Node and npm installs Pi (`npm install -g --ignore-scripts @earendil-works/pi-coding-agent`). It does not use sudo. It then starts both pages. Ctrl-C stops what the script started. A page that is already up is left as it is.
+
+- Dashboard: `http://127.0.0.1:4173/`
+- Pi web: `http://127.0.0.1:7690/`
+
+Pi web stays on this machine. When `~/.local/share/kafka-sre/pi-web` exists, that launcher is the one started. Otherwise the published Pi web UI is installed and started, and LAN mode stays off.
+
+The steps below are the same thing by hand.
+
+1. Install a harness. Pi is the recommended one:
+
+   ```bash
+   npm install -g --ignore-scripts @earendil-works/pi-coding-agent
+   ```
+
+   Claude Code and OpenCode are the other two. Install one of those when that is the tool you already use. Pi and Claude Code run every command through the write gate. OpenCode does not, so keep it to reads. Which harnesses are supported, and how each is guarded, is in [Supported harnesses](../README.md#supported-harnesses). Starting Pi on a local model is [How-to: start Pi on Ollama](how-to.md#start-pi-on-ollama). Claude Code and OpenCode are [How-to: use OpenCode or Claude Code](how-to.md#use-opencode-or-claude-code).
+
+2. From this directory, start the page and leave the process running:
+
+   ```bash
+   node src/cli.mjs dashboard
+   ```
+
+   Stderr prints `dashboard: http://127.0.0.1:4173/`. Open that address. It listens on `127.0.0.1` only. `--port` chooses another port.
+
+3. The page reads `config/clusters.json`. With that file absent it still opens and says no environments are loaded. The synthetic environments are:
+
+   ```bash
+   node src/cli.mjs dashboard --config config/clusters.example.json
+   ```
+
+The Pi, Claude, and OpenCode buttons on a cause appear once `config/debug.json`, `config/claude.json`, or `config/opencode.json` exists. Copy each from the matching file in `config/` whose name ends in `.example.json`. What the rest of the page shows is in [How-to: open the local dashboard](how-to.md#open-the-local-dashboard).
 
 ## What to do next
 

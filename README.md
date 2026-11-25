@@ -11,7 +11,7 @@ Node.js 20 or newer. No npm dependencies.
 
 ## Docs
 
-- [Quick start](docs/quick-start.md) — example triage, no cluster and no model
+- [Quick start](docs/quick-start.md) — example triage, then the dashboard and Pi web
 - [How-to](docs/how-to.md) — environments, cron, channels, Pi, and the OpenCode / Claude Code skill
 - [Triage and incidents](docs/incidents.md) — how it helps from detection to the lesson, and its gaps
 - [Runbooks](docs/runbooks.md) — procedures for a finding, and the examples that ship
@@ -60,6 +60,14 @@ node src/cli.mjs triage \
 ```
 
 You should see `demo-broker-0`, `CrashLoopBackOff`, `Ready=False`, and a line that consumer lag was not read. `SHOULD_NOT_APPEAR` is a certificate planted in the fixture; it must not show up. A markdown file lands in `outbox/`. The same command is `npm run triage:example`.
+
+## Start the dashboard and Pi
+
+```bash
+scripts/start.sh
+```
+
+This checks Node.js and Pi, and installs whichever is missing when this machine can: Homebrew for Node.js 22.19 or newer, and `npm install -g --ignore-scripts @earendil-works/pi-coding-agent` for Pi. It does not use sudo. The dashboard is `http://127.0.0.1:4173/`. Pi web is `http://127.0.0.1:7690/`, on this machine only. Ctrl-C stops what the script started. The same steps by hand are in the [quick start](docs/quick-start.md#run-the-dashboard).
 
 ## Point clusters.json at your environments
 

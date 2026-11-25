@@ -6,7 +6,7 @@ How the harness helps from the first warning to the lesson afterwards, what it d
 
 | Stage | What helps | Where |
 | --- | --- | --- |
-| Detect | Loops run read-only checks on a clock, and alert when something new appears | [Loops](how-to.md#what-a-loop-is-and-how-to-add-one), [Alerts](how-to.md#alerts) |
+| Detect | Loops run read-only checks on a clock, and alert when that loop's rule matches | [Loops](how-to.md#what-a-loop-is-and-how-to-add-one), [Alerts](how-to.md#alerts) |
 | Triage | Findings grouped by cause, what is new, acknowledgements, the age of the last check | [Dashboard](how-to.md#open-the-local-dashboard) |
 | Diagnose | A bundle for one cause, an agent in a terminal or a chat, a runbook with read-only checks | [Runbooks](runbooks.md), [Pi](pi.md) |
 | Decide and act | The operator, through the write gate. The harness proposes and never acts. | [Write gate](../README.md#write-gate) |
@@ -20,31 +20,30 @@ Green is built and in the repository. Amber with a dashed edge is proposed and n
 ```mermaid
 flowchart TD
     subgraph DETECT["1 · Detect"]
-        cron["cron tick, every 15 min"]
-        loops["loops read one environment each<br/>health, connectors, pods, disk, registry"]
-        forecast["disk forecast<br/>projected below the minimum in N hours"]
-        follow["follow-up loop runs after its parent<br/>finds something new"]
+        cron["cron runs tick<br/>a loop is due on its own clock"]
+        loops["a due loop reads one environment<br/>health, connectors, pods, disk, registry<br/>a disk forecast is a finding of health and disk"]
+        follow["a follow-up of the same environment<br/>runs in this tick when the parent's rule matches"]
         lag["consumer lag, DLQ growth, partition health<br/>from a read-only Kafka client"]
         cron --> loops
-        loops --> forecast
-        loops --> follow
+        loops -->|rule matches| follow
         lag -.-> loops
     end
 
-    report["a user report, a page,<br/>or a Slack message"]
-    alert["alert: one short message to Slack, Teams or email<br/>only for new findings, or an unreadable environment"]
-    loops --> alert
-    forecast --> alert
-    follow --> alert
+    report["a user report or a page<br/>you open the dashboard"]
+    slackmsg["a Slack DM or @mention"]
+    alert["alert: one short message to Slack, Teams or email<br/>when that loop's rule matches, new findings by default"]
+    loops -->|rule matches| alert
+    follow -->|rule matches| alert
 
     subgraph TRIAGE["2 · Triage"]
         card["dashboard card per loop<br/>causes grouped, new against old"]
-        known{"known and<br/>acknowledged?"}
-        ack["acknowledge with a reason and an owner<br/>quiet for 7 days"]
+        known{"what do you do<br/>with this cause?"}
+        ack["acknowledge it, with a reason<br/>it still shows, and stops counting for 7 days, or 1 to 30"]
         open["open an incident<br/>owner, start time, timeline"]
         card --> known
-        known -->|yes| ack
-        known -->|no| open
+        known -->|acknowledge| ack
+        known -->|track it later| open
+        ack -->|until it expires| card
     end
     alert --> card
     report --> card
@@ -55,9 +54,9 @@ flowchart TD
         found{"cause found?"}
         rb --> agent
         agent --> found
-        found -->|"no, widen the check"| rb
+        found -->|"not yet, widen the check"| rb
     end
-    open --> rb
+    known -->|investigate| rb
 
     subgraph ACT["4 · Decide and act, the operator only"]
         decide["decide from the runbook's Decide table"]
@@ -67,62 +66,68 @@ flowchart TD
         change --> verify
     end
     found -->|yes| decide
-    found -->|"stuck"| escalate["escalate to the owner of the system"]
+    found -->|stuck| escalate["escalate to the owner of the system"]
     escalate --> decide
     verify -->|"still failing"| rb
 
     subgraph COMMS["5 · Communicate"]
-        draft["Slack draft reply from live facts<br/>left for a person to send"]
+        draft["Slack draft from live facts<br/>left for a person to send"]
         status["status update drawn from the timeline"]
     end
-    open --> draft
+    slackmsg --> draft
     open -.-> status
 
     subgraph LEARN["6 · Learn"]
         record["record a note, a decision or a flag<br/>scoped to the environment"]
-        newrb["a flag becomes a runbook or a skill"]
+        skill["a flag becomes a skill<br/>memory accept"]
+        writerb["you write the runbook<br/>in runbooks/"]
         summary["post-incident summary<br/>drafted from the timeline, edited by a person"]
-        record --> newrb
+        record --> skill
+        record --> writerb
         record -.-> summary
     end
     verify -->|resolved| record
-    newrb --> rb
+    rb -->|no runbook matches| record
+    skill --> rb
+    writerb --> rb
 
     classDef built fill:#e0f5ec,stroke:#0e9f6e,color:#0b3d2e
     classDef proposed fill:#fff4d6,stroke:#d9a400,stroke-dasharray:5 3,color:#4a3800
     classDef person fill:#eef1ff,stroke:#3d5afe,color:#1a2370
-    class cron,loops,forecast,follow,alert,card,ack,rb,agent,verify,draft,record,newrb built
+    class cron,loops,follow,alert,card,ack,rb,agent,verify,draft,record,skill built
     class lag,open,status,summary proposed
-    class report,known,found,decide,change,escalate person
+    class report,slackmsg,known,found,decide,change,escalate,writerb person
 ```
 
 How to read it:
 
-- **Detect to triage.** Loops feed alerts and the dashboard. A person's report enters at triage too, because a symptom a user sees is as good a start as a finding.
-- **The loop inside diagnose.** A cause that is not found, or a fix that does not hold, goes back to the runbook's Check with a wider look, not forward to a guess. A stuck diagnosis is handed to the owner of the system, who then decides.
+- **Detect to triage.** A due loop reads one environment. When its rule matches, it sends the alert and the card shows the cause. A disk forecast is a finding of the health or disk check, so it is paged only when that loop's alert matches the line. A user report is you opening that card. A Slack DM or @mention becomes a draft beside the card, not a card of its own.
+- **The choice on a cause.** Acknowledge it, and that cause stops counting toward the card's colour until the acknowledgement expires. Or investigate it: the runbook and the agent start from the card. Opening an incident, with an owner and a timeline, is proposed, and neither of those waits on it.
+- **The loop inside diagnose.** A cause that is not found, or a fix that does not hold, goes back to the runbook's Check with a wider look, not forward to a guess. A stuck diagnosis is handed to the owner of the system, who then decides. A finding with no runbook is a flag, recorded while you are still diagnosing.
 - **Only a person crosses into act.** The harness proposes and reads. The change, and the decision to make it, are the operator's, through the write gate.
-- **What is proposed.** Reading consumer lag and partition health through a read-only Kafka client, an incident that ties the pieces into one timeline, and the status update and post-incident summary drawn from that timeline. Everything else in green exists today.
+- **What is learned.** A note, a decision, or a flag can be written during the incident, and again after the next check shows the cause resolved. `memory accept` turns a flag into a skill. You write a runbook yourself, in `runbooks/`.
+- **What is proposed.** Reading consumer lag and partition health through a read-only Kafka client, an incident that ties the pieces into one timeline, and the status update and post-incident summary drawn from that timeline. Everything in green exists today.
 
 ## 1. Detect, before anyone is paged
 
-Cron runs `tick` every 15 minutes, and `tick` runs the loops that are due. A loop reads one environment: the whole health check by default, or a narrower `check` (`connectors`, `pods`, `disk`, `registry`) that can run more often.
+Cron runs `tick` often enough for the shortest loop, and `tick` runs the loops that are due. A loop with no `every` or `dailyAt` of its own uses its environment's `healthEvery`, 15 minutes unless that environment says otherwise. A loop reads one environment: the whole health check by default, or a narrower `check` (`connectors`, `pods`, `disk`, `registry`) that can run more often.
 
-- **Disk is the early warning.** A broker volume "projected below the 20% minimum in 3 h" is a finding while there is still time to plan a resize or a rebalance. It is a straight-line forecast from the last few hours, and says nothing when the data does not fit a line.
-- **A deeper look when something breaks.** A loop with `after` runs right after another one, in the same tick, when that one finds something new. For example, a connectors check follows the health check when a connector starts failing.
-- **Be told, without watching.** `alert` sends a short message to Slack, Teams or email only when findings cross a threshold: `new-findings` by default, narrowed by a pattern, with a cooldown. `when: "unread"` tells you the environment cannot be read at all.
+- **Disk is the early warning.** A broker volume "projected below the 20% minimum in 3 h" is a finding while there is still time to plan a resize or a rebalance. It is a straight-line forecast from the last few hours, and says nothing when the data does not fit a line. It belongs to the `health` and `disk` checks, not to a loop of its own, so it is paged only when that loop's alert matches the line.
+- **A deeper look when something breaks.** A loop with `after` runs right after another loop of the same environment, in the same tick, when the parent's rule matches. The default is something new (`new-findings`). It takes the same `when`, `match`, `min`, and `cooldown` as an alert. For example, a connectors check follows the health check when a connector starts failing.
+- **Be told, without watching.** `alert` sends a short message to Slack, Teams or email when the loop's rule matches. `when` is `new-findings` by default, `findings` for every current match, or `unread` when the environment cannot be read. A pattern and a minimum count narrow it, and a cooldown (an hour unless you set one) stops a repeat.
 - **An alert is built from findings only.** No model words go into a page or a channel.
 
 ## 2. Triage: what is wrong, how big, is it new
 
-Open the dashboard. Each environment is a card with the colour and the number that matter first.
+Open the dashboard. Each loop is a card, named for its environment, with the colour and the number that matter first.
 
 - **Causes, not lines.** Thirty-four failing connectors are usually a few causes. Findings that fail the same way share a group, and causes that differ only in a quoted field name share a row: "same error, 4 different fields".
 - **New against old.** Each check is compared with the previous one that read the cluster. `+2 new`, `1 resolved`, or `no change since 06:45`. A connector that keeps failing the same way is not new when its task id changes.
-- **Known things stay quiet.** **Acknowledge** a cause with a reason and an owner, and it stops colouring the environment for seven days, so a known problem cannot hide a new one.
+- **Known things stay quiet.** **Acknowledge** a cause with a reason and an owner. The cause still shows, and it stops counting toward the card's colour, so a known problem cannot hide a new one. Seven days is the default. You can set 1 to 30. When it expires, that cause counts again.
 - **How old is the picture.** The last check's time is on the card, and a loop that has not run in twice its interval is marked overdue. An environment that cannot be read is shown as an incident, not as healthy.
 - **Narrower loops do not replace the picture.** A connectors-only check is a card of its own and never stands for the environment, and is not counted twice in the headline.
 
-If you use the Slack source, a message that names exactly one environment is answered with a local draft built from a live read. Nothing is sent: a draft stays in `outbox/` until you review it.
+If you use the Slack source, a DM or an @mention is answered with a local draft. When the message names exactly one environment, the draft is built from a live read of that environment. A message that names none, or more than one, is still drafted, with the reason and no cluster read. Nothing is sent: a draft stays in `outbox/` until you review it. The draft does not become a card. The card stays the last health or tick run.
 
 ## 3. Diagnose
 
@@ -137,8 +142,8 @@ The harness does not act on a cluster, and no trigger or alert can make it. A ru
 
 ## 5. Communicate
 
-- An alert is one short message: what matched, how many, which loop.
-- A Slack draft is built from live facts and left for you to send.
+- An alert is one short message: what matched, how many, which loop. It already went out in Detect, when that loop's rule matched. It is not a step you take after triage.
+- A Slack draft is the reply to a DM or an @mention. When the message names one environment it is built from a live read, and it is left for you to send. It is not produced by opening an incident.
 - A bundle is scrubbed of tokens and webhook URLs before it leaves the harness, but read it before you share it.
 
 ## 6. Learn
@@ -147,7 +152,7 @@ During and after, record what you learned, so the next incident starts further a
 
 - A **decision** for a choice about architecture or infrastructure, with the reason.
 - A **note** for an environment or a finding, scoped to that environment so it travels with that environment's causes.
-- A **flag** when the harness lacks a check or reports one wrongly, which can become a skill. A missing procedure is a flag for a runbook.
+- A **flag** when the harness lacks a check or reports one wrongly. `memory accept` turns that flag into a skill. A missing procedure is yours to write as a runbook in `runbooks/`. A flag does not write one.
 - **Tidy notes** and **Write a brief** keep the record usable as it grows.
 
 ## What it does not do yet
