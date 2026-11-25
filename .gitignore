@@ -17,6 +17,6 @@ kubeconfig
 *.p12
 *.jks
 *.pfx
-runbooks/
+/runbooks/
 .DS_Store
 .idea/
