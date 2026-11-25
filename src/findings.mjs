@@ -159,6 +159,42 @@ export function groupFindings(lines) {
   return [...groups.values()].sort((a, b) => b.lines.length - a.lines.length || a.label.localeCompare(b.label));
 }
 
+// The coarser level above the causes: one error hitting several things. Causes
+// whose text differs only in what is quoted, a field name or a datatype, are the
+// same error, and the quoted parts are what tell them apart. So each quoted value
+// is blanked to find the family, and the first quoted value of each cause (the
+// field, for the usual "Field name is 'x'") is what is listed under it. It is only
+// a view: an acknowledgement still belongs to one cause, and the buttons on a
+// cause still act on that one.
+const QUOTED = /'[^']*'|"[^"]*"/g;
+
+export function causeFamily(label) {
+  return String(label ?? "").replace(QUOTED, "'…'");
+}
+
+function firstQuoted(label) {
+  const match = /'([^']*)'|"([^"]*)"/.exec(String(label ?? ""));
+  return match ? (match[1] ?? match[2] ?? "") : "";
+}
+
+// Causes grouped into families, largest first. A family of one is just that
+// cause; `groups` keeps each cause whole, and `fields` names what differs.
+export function groupFamilies(groups) {
+  const families = new Map();
+  for (const group of groups ?? []) {
+    const key = `${group.kind}|${causeFamily(group.label)}`;
+    if (!families.has(key)) families.set(key, { key, kind: group.kind, label: causeFamily(group.label), groups: [] });
+    families.get(key).groups.push(group);
+  }
+  return [...families.values()]
+    .map((family) => ({
+      ...family,
+      lines: family.groups.reduce((total, group) => total + group.lines.length, 0),
+      fields: family.groups.map((group) => ({ name: firstQuoted(group.label), lines: group.lines.length })),
+    }))
+    .sort((left, right) => right.lines - left.lines || left.label.localeCompare(right.label));
+}
+
 // What changed from the previous check to the latest one.
 export function diffFindings(latest, previous) {
   const before = new Set((previous ?? []).map(findingKey));

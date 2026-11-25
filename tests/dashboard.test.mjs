@@ -31,7 +31,7 @@ import { decodePrefill } from "../src/debug.mjs";
 import { readFile as readFileRaw } from "node:fs/promises";
 import { addAgentNote, appendAck, appendDecision, appendFlag, curateFlags, listActiveAcks, listOpenFlags } from "../src/memory.mjs";
 import { readSelection } from "../src/models.mjs";
-import { causeKey } from "../src/findings.mjs";
+import { causeKey, groupFindings } from "../src/findings.mjs";
 import { utimes } from "node:fs/promises";
 
 const NOW = new Date("2026-11-20T18:00:00.000Z");
@@ -2043,4 +2043,69 @@ test("the page script wires the dropdown: updates wait while it is open, and a c
   for (const needle of ['event.target.id === "model-select"', 'postJson("/api/llm"', '"focusin"', '"focusout"']) {
     assert.equal(script.includes(needle), true, needle);
   }
+});
+
+// One <details> element out of a page, with the ones nested inside it: from where it opens to
+// the </details> that closes it, counting depth, since a plain pattern would stop at the first inner one.
+function detailsBlock(html, opening) {
+  const start = html.indexOf(opening);
+  if (start === -1) return "";
+  const tags = /<details\b|<\/details>/g;
+  tags.lastIndex = start;
+  let depth = 0;
+  for (let match = tags.exec(html); match; match = tags.exec(html)) {
+    depth += match[0] === "</details>" ? -1 : 1;
+    if (depth === 0) return html.slice(start, match.index + match[0].length);
+  }
+  return "";
+}
+
+test("causes that are one error hitting several fields show as one family, with the fields listed", () => {
+  const unionLine = (field, a = "RECORD", b = "STRING") => `KafkaConnector c-${field} (core) Ready condition missing, connector state RUNNING, tasks not ready: task-0 FAILED: java.lang.IllegalStateException: Cannot perform union operation on two fields having different datatypes. Field name is '${field}' and datatypes are '${a}' and '${b}'.`;
+  const lonely = "KafkaConnector solo (core) Ready condition missing, connector state PAUSED, tasks not ready: task-0 FAILED: PAUSED with no error reported";
+  const html = pageFor({
+    loops: [{
+      environment: "stg", trust: "ask", scheduleId: "stg-health", lastSuccess: "", due: false,
+      last: { at: "2026-11-20T17:45:00.000Z", ok: true, summary: "strimzi-health live findings 5", findings: [unionLine("flags"), unionLine("flags"), unionLine("banId", "RECORD", "INTEGER"), unionLine("lines"), lonely] },
+    }],
+  });
+  const family = detailsBlock(html, '<details class="family"');
+  assert.equal((html.match(/<details class="family"/g) ?? []).length, 1, "one family; the cause with nothing like it stays a plain row");
+  assert.match(family, /<span class="count">4<\/span>/, "four lines in the family");
+  assert.match(family, /same error · 3 different fields/);
+  assert.match(family, /Field name is '…' and datatypes are '…' and '…'/, "the shared text, with what differs blanked");
+  assert.match(family, /<span class="fields"[^>]*>flags <span class="dim">×2<\/span> · banId · lines<\/span>/, "the fields under it, with a count where there is more than one");
+  // Each cause is still its own row inside, with its own buttons.
+  assert.equal((family.match(/<details class="cause"/g) ?? []).length, 3);
+  assert.equal((family.match(/class="copy-btn"/g) ?? []).length, 3, "Copy is per cause, as before");
+  // The row that stands alone is outside the family.
+  const afterFamily = html.slice(html.indexOf(family) + family.length);
+  assert.match(afterFamily, /PAUSED with no error reported/);
+  assert.equal(family.includes("PAUSED with no error"), false);
+  // The headline still counts causes, not families.
+  assert.match(html, /5 findings · 4 causes/);
+  // The page script still parses.
+  const script = [...html.matchAll(/<script>([\s\S]*?)<\/script>/g)].map((m) => m[1]).join("\n");
+  new Function(script);
+});
+
+test("acknowledging one cause of a family takes it out of the family and into the acknowledged group", () => {
+  const unionLine = (field) => `KafkaConnector c-${field} (core) Ready condition missing, connector state RUNNING, tasks not ready: task-0 FAILED: java.lang.IllegalStateException: Cannot perform union. Field name is '${field}' and datatypes are 'A' and 'B'.`;
+  const findings = [unionLine("flags"), unionLine("banId"), unionLine("lines")];
+  const groups = groupFindings(findings).map((group) => ({ ...group, ack: group.label.includes("'banId'") ? { by: "rome", reason: "owned upstream", until: "2026-11-27T00:00:00.000Z" } : null }));
+  const html = pageFor({
+    loops: [{
+      environment: "stg", trust: "ask", scheduleId: "stg-health", lastSuccess: "", due: false,
+      last: { at: "2026-11-20T17:45:00.000Z", ok: true, summary: "strimzi-health live findings 3", findings, groups, activeCount: 2, acknowledgedCount: 1 },
+    }],
+  });
+  const acked = detailsBlock(html, '<details class="acked-group"');
+  const family = detailsBlock(html, '<details class="family"');
+  assert.equal((html.match(/<details class="family"/g) ?? []).length, 1, "the two active causes are still a family");
+  assert.match(html, /same error · 2 different fields/);
+  assert.match(family, /<span class="fields"[^>]*>(flags · lines|lines · flags)<\/span>/, "only the active fields are listed");
+  assert.equal(family.includes("banId"), false, "the acknowledged one is not under the active family");
+  assert.match(acked, /1 acknowledged cause/);
+  assert.match(acked, /<details class="cause acked"/);
+  assert.equal(acked.includes('<details class="family"'), false, "a family of one is just its cause");
 });

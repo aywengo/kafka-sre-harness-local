@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { causeKey, diffFindings, findingCause, findingKey, groupFindings, normalizeCause, resourceLabel, resourceNameFrom, resourceQualifier } from "../src/findings.mjs";
+import { causeKey, diffFindings, findingCause, findingKey, groupFindings, normalizeCause, resourceLabel, resourceNameFrom, resourceQualifier, causeFamily, groupFamilies } from "../src/findings.mjs";
 
 // Shaped like real staging and dev findings.
 const lines = (connector, field, tasks = "task-0, task-1, task-2") => `KafkaConnector ${connector} Ready condition missing, connector state RUNNING, tasks not ready: ${tasks} FAILED: java.lang.IllegalStateException: Cannot perform union operation on two fields having different datatypes. Field name is '${field}' and datatypes are 'RECORD' and 'STRING'.`;
@@ -170,4 +170,51 @@ test("a broker's projection counts down without becoming a new finding every che
   const tipped = diffFindings([LOW(1, "19.9")], [PROJ(1, "less than an hour")]);
   assert.deepEqual(tipped.added.map(resourceNameFrom), ["kraft-cluster-stg-kraft-broker-1"]);
   assert.deepEqual(tipped.resolved.map(resourceNameFrom), ["kraft-cluster-stg-kraft-broker-1"]);
+});
+
+const union = (field, a = "RECORD", b = "STRING") => `KafkaConnector c-${field} (core) Ready condition missing, connector state RUNNING, tasks not ready: task-0 FAILED: java.lang.IllegalStateException: Cannot perform union operation on two fields having different datatypes. Field name is '${field}' and datatypes are '${a}' and '${b}'.`;
+
+test("causeFamily blanks what is quoted, so causes that differ only in a field are one error", () => {
+  const a = "IllegalStateException: Cannot perform union operation. Field name is 'flags' and datatypes are 'RECORD' and 'STRING'.";
+  const b = "IllegalStateException: Cannot perform union operation. Field name is 'banId' and datatypes are 'RECORD' and 'INTEGER'.";
+  assert.equal(causeFamily(a), causeFamily(b));
+  assert.equal(causeFamily(a), "IllegalStateException: Cannot perform union operation. Field name is '…' and datatypes are '…' and '…'.");
+  assert.equal(causeFamily('column "x" is missing'), "column '…' is missing", "double quotes too");
+  assert.equal(causeFamily("PAUSED with no error reported"), "PAUSED with no error reported", "nothing quoted, nothing changes");
+  assert.notEqual(causeFamily("failed to read 'a'"), causeFamily("failed to write 'a'"), "different words are different errors");
+  assert.equal(causeFamily(undefined), "");
+});
+
+test("groupFamilies joins causes that differ only in a quoted field, and lists the fields", () => {
+  const groups = groupFindings([
+    union("flags"), union("flags"), union("flags"), union("banId", "RECORD", "INTEGER"), union("lines"),
+    "KafkaConnector other (core) Ready condition missing, connector state RUNNING, tasks not ready: task-0 FAILED: PAUSED with no error reported",
+    "Disk b-1 (data-0) 21.0% free, 200.0 of 900.0 GiB, projected below the 20% minimum in about 3 hours",
+  ]);
+  assert.equal(groups.length, 5, "four causes of the union error, one paused, one disk: 6 would be wrong, the three flags merge");
+  const families = groupFamilies(groups);
+  assert.equal(families.length, 3, "the union error is one family; the others stand alone");
+  const [union_, ...rest] = families;
+  assert.equal(union_.lines, 5, "all five lines");
+  assert.equal(union_.groups.length, 3, "three causes: flags, banId, lines");
+  assert.deepEqual(union_.fields, [{ name: "flags", lines: 3 }, { name: "banId", lines: 1 }, { name: "lines", lines: 1 }], "what differs, largest first, with how many lines each");
+  assert.equal(union_.label, "IllegalStateException: Cannot perform union operation on two fields having different datatypes. Field name is '…' and datatypes are '…' and '…'.");
+  assert.equal(union_.kind, "KafkaConnector");
+  assert.deepEqual(rest.map((f) => [f.groups.length, f.fields.map((x) => x.name)]), [[1, [""]], [1, [""]]], "a cause with nothing quoted has no field to list");
+  // Each cause is kept whole inside, so what is done to one cause is done to that one.
+  assert.deepEqual(union_.groups.map((g) => g.lines.length), [3, 1, 1]);
+});
+
+test("causes of a different kind are never one family, and an empty list is none", () => {
+  const same = "failed on 'x'";
+  const groups = [
+    { key: "a", kind: "KafkaConnector", label: same, lines: ["l1"] },
+    { key: "b", kind: "Pod", label: "failed on 'y'", lines: ["l2"] },
+    { key: "c", kind: "KafkaConnector", label: "failed on 'z'", lines: ["l3", "l4"] },
+  ];
+  const families = groupFamilies(groups);
+  assert.equal(families.length, 2);
+  assert.deepEqual(families.map((f) => [f.kind, f.groups.length, f.lines]), [["KafkaConnector", 2, 3], ["Pod", 1, 1]]);
+  assert.deepEqual(groupFamilies([]), []);
+  assert.deepEqual(groupFamilies(undefined), []);
 });
