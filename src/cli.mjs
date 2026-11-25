@@ -350,6 +350,9 @@ Real routes stay in config/clusters.json and config/schedules.json.
     // Where messages come from: config/slack.json beside the environments file
     // says. Without one, the Slack API is used when SLACK_TOKEN is set.
     const slackConfig = await loadSlackConfig(flagPath(flags, "slack-config", path.join(path.dirname(configFile), "slack.json")));
+    if (slackConfig?.source === "off") {
+      throw new Error('Slack is turned off: config/slack.json has "enabled": false. Remove that line to turn it on.');
+    }
     const token = process.env.SLACK_TOKEN;
     if (slackConfig?.source !== "command" && !token) {
       throw new Error("Slack has no source: set SLACK_TOKEN, or create config/slack.json (see config/slack.example.json).");

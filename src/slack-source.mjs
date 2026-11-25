@@ -14,6 +14,10 @@ const execFileAsync = promisify(execFile);
 //       The Slack API, as the owner of SLACK_TOKEN. The default when the file is
 //       absent and SLACK_TOKEN is set.
 //
+//   { "enabled": false }
+//       Slack is off: the poller will not run and the dashboard shows no Slack
+//       panel, whether or not SLACK_TOKEN is set.
+//
 //   { "source": "command", "command": "my-slack-reader", "args": ["--recent"],
 //     "timeoutSeconds": 60 }
 //       Any program that prints recent messages and exits. The harness runs it
@@ -45,8 +49,9 @@ export const MAX_MESSAGES = 500;
 const MAX_OUTPUT_BYTES = 4 * 1024 * 1024;
 const DEFAULT_TIMEOUT_SECONDS = 60;
 
-// The config, or null when there is none (the token is then used if set). A
-// file that exists but is wrong throws, saying what to fix.
+// The config, or null when there is none (the token is then used if set). Slack
+// turned off in the file is { source: "off" }, which is not the same as no file:
+// it wins over a token. A file that exists but is wrong throws, saying what to fix.
 export async function loadSlackConfig(file) {
   let raw;
   try {
@@ -66,7 +71,7 @@ export async function loadSlackConfig(file) {
 
 export function normalizeSlackConfig(value) {
   if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error("slack config must be an object.");
-  if (value.enabled === false) return null;
+  if (value.enabled === false) return { source: "off" };
   const source = value.source ?? (value.command ? "command" : "token");
   if (!SOURCES.includes(source)) throw new Error(`slack config "source" must be one of: ${SOURCES.join(", ")}.`);
   if (source === "token") return { source: "token" };

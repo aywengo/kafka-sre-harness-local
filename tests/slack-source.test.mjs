@@ -52,7 +52,7 @@ test("the token is the default source, and a command needs a command", () => {
   assert.deepEqual(normalizeSlackConfig({}), { source: "token" });
   assert.deepEqual(normalizeSlackConfig({ source: "token", command: "ignored" }), { source: "token" });
   assert.deepEqual(normalizeSlackConfig({ command: "my-reader" }), { source: "command", command: "my-reader", args: [], timeoutMs: 60_000 });
-  assert.equal(normalizeSlackConfig({ enabled: false }), null);
+  assert.deepEqual(normalizeSlackConfig({ enabled: false }), { source: "off" }, "off is a state of its own, not 'no config'");
   const full = normalizeSlackConfig({ source: "command", command: "/opt/tools/read.sh", args: ["--recent", "a b"], timeoutSeconds: 5 });
   assert.deepEqual(full, { source: "command", command: "/opt/tools/read.sh", args: ["--recent", "a b"], timeoutMs: 5000 });
   assert.equal(normalizeSlackConfig({ command: "~/bin/read" }).command, path.join(os.homedir(), "bin/read"));
@@ -77,6 +77,8 @@ test("no file means no config; a broken file says what is wrong", async () => {
   await assert.rejects(() => loadSlackConfig(path.join(dir, "bad.json")), /not valid JSON/);
   await writeFile(path.join(dir, "ok.json"), JSON.stringify({ command: "my-reader" }), "utf8");
   assert.equal((await loadSlackConfig(path.join(dir, "ok.json"))).source, "command");
+  await writeFile(path.join(dir, "off.json"), JSON.stringify({ enabled: false, command: "ignored" }), "utf8");
+  assert.deepEqual(await loadSlackConfig(path.join(dir, "off.json")), { source: "off" }, "whatever else the file says");
 });
 
 test("the reader may print one array or one object per line, with a Slack ts or an ISO time", () => {

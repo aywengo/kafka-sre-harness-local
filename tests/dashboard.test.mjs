@@ -1766,3 +1766,34 @@ test("a configured Slack command shows the section without a token, and token ad
   assert.match(broken, /<span class="badge badge-bad">slack\.json is wrong<\/span>/);
   assert.match(broken, /needs &quot;command&quot;/);
 });
+
+test("turning Slack off in config hides the whole panel, whatever else is set", async () => {
+  const paths = await fixture();
+  const slackFile = path.join(path.dirname(paths.configPath), "slack.json");
+  const logFile = path.join(paths.memoryPath, "actions", "2026-11", "log.jsonl");
+  const poll = JSON.stringify({ at: new Date(NOW.getTime() - 60_000).toISOString(), kind: "slack", ok: true, summary: "marked 3" });
+  await writeFile(logFile, `${poll}\n`, "utf8");
+  const render = async () => {
+    const status = await collectStatus({ ...paths, now: NOW, env: { SLACK_TOKEN: "set" }, fetchImpl: async () => { throw new Error("quiet"); } });
+    return { status, html: renderDashboard(status) };
+  };
+
+  // Everything that would show it: a token, a draft waiting (the fixture has one), a recorded poll.
+  const on = await render();
+  assert.ok(on.status.drafts.length > 0, "the fixture has a draft waiting");
+  assert.match(on.html, /<h2>Slack drafts<\/h2>/);
+  assert.match(on.html, /SLACK_TOKEN/);
+
+  await writeFile(slackFile, JSON.stringify({ enabled: false }), "utf8");
+  const off = await render();
+  assert.equal(off.status.slackSource.source, "off");
+  for (const gone of ["<h2>Slack drafts</h2>", "SLACK_TOKEN", "Mark reviewed", "badge-ok\">polling", "poller not run", "data-draft="]) {
+    assert.equal(off.html.includes(gone), false, `${gone} is hidden when Slack is off`);
+  }
+  // The rest of the page is untouched, and the live part for drafts is still there to be empty.
+  assert.match(off.html, /<h2>Environments<\/h2>/);
+
+  // Taking the line out turns it back on.
+  await writeFile(slackFile, JSON.stringify({}), "utf8");
+  assert.match((await render()).html, /<h2>Slack drafts<\/h2>/);
+});
