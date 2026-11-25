@@ -6,8 +6,8 @@ import { classifyArgv } from "../src/policy.mjs";
 const ENV = {
   name: "stg", trust: "ask", kubeContext: "gke_stg_ctx", namespace: "strimzi-kafka", kafka: "kraft-cluster",
   kafkaConnect: [
-    { name: "example-connect", namespace: "strimzi-connect" },
-    { name: "bic-connect-aiven-bigquery", namespace: "strimzi-connect-bic" },
+    { name: "core-connect", namespace: "strimzi-connect" },
+    { name: "east-connect-sink", namespace: "strimzi-connect-east" },
   ],
 };
 const line = (name, connect, tasks = "task-0, task-1, task-2 FAILED: java.lang.IllegalStateException: Cannot perform union operation") =>
@@ -18,7 +18,7 @@ const TRACE = [
   "Caused by: java.lang.IllegalStateException: Cannot perform union operation on two fields having different datatypes. Field name is 'lines' and datatypes are 'RECORD' and 'STRING'.",
 ].join("\n");
 const GROUP = (lines, extra = {}) => ({ key: "k", kind: "KafkaConnector", label: "IllegalStateException: Cannot perform union operation", lines, ack: null, ...extra });
-const STACK = { ok: true, taskId: "0", state: "FAILED", trace: TRACE, source: { namespace: "strimzi-connect-bic", name: "vt02-a" } };
+const STACK = { ok: true, taskId: "0", state: "FAILED", trace: TRACE, source: { namespace: "strimzi-connect-east", name: "vt02-a" } };
 
 test("failedTasksOf reads the failed tasks a connector line names", () => {
   assert.deepEqual(failedTasksOf(line("a", "c")), [{ id: "0", state: "FAILED" }, { id: "1", state: "FAILED" }, { id: "2", state: "FAILED" }]);
@@ -28,13 +28,13 @@ test("failedTasksOf reads the failed tasks a connector line names", () => {
 });
 
 test("namespaceFor comes from the environment's Connect clusters, and is empty when unknown", () => {
-  assert.equal(namespaceFor(ENV, "bic-connect-aiven-bigquery"), "strimzi-connect-bic");
+  assert.equal(namespaceFor(ENV, "east-connect-sink"), "strimzi-connect-east");
   assert.equal(namespaceFor(ENV, "other"), "");
   assert.equal(namespaceFor({}, "x"), "");
 });
 
 test("a name from report text must look like a Kubernetes name before it reaches kubectl", () => {
-  for (const ok of ["vt02-gtech-gesb", "a", "a.b-c", "strimzi-connect-bic", "x1"]) assert.equal(isK8sName(ok), true, ok);
+  for (const ok of ["vt02-gtech-gesb", "a", "a.b-c", "strimzi-connect-east", "x1"]) assert.equal(isK8sName(ok), true, ok);
   // A leading dash would be read by kubectl as an option.
   for (const bad of ["--token=abc", "-n", "", "Upper", "a b", "a;b", "a$(x)", "a/b", ".a", "a.", 5, null, "x".repeat(300)]) assert.equal(isK8sName(bad), false, String(bad));
 });
@@ -45,12 +45,12 @@ test("fetchTrace reads only the task status, with a fixed argv, and picks a fail
     calls.push({ command, args, options });
     return { stdout: JSON.stringify([{ id: 0, state: "RUNNING" }, { id: 1, state: "FAILED", trace: TRACE }, { id: 2, state: "FAILED", trace: TRACE }]) };
   };
-  const result = await fetchTrace(ENV, { namespace: "strimzi-connect-bic", name: "vt02-a" }, exec);
+  const result = await fetchTrace(ENV, { namespace: "strimzi-connect-east", name: "vt02-a" }, exec);
   assert.deepEqual([result.ok, result.taskId, result.state, result.trace], [true, "1", "FAILED", TRACE]);
   assert.equal(calls.length, 1);
   assert.equal(calls[0].command, "kubectl");
   assert.deepEqual(calls[0].args, [
-    "--context", "gke_stg_ctx", "--request-timeout=20s", "-n", "strimzi-connect-bic",
+    "--context", "gke_stg_ctx", "--request-timeout=20s", "-n", "strimzi-connect-east",
     "get", "kafkaconnector", "vt02-a", "-o", "jsonpath={.status.connectorStatus.tasks}",
   ]);
   // The jsonpath asks for status only: the connector's spec, where credentials could be, is never requested.
@@ -98,7 +98,7 @@ test("scrubBundle removes tokens, webhooks, keys, credentials and auth headers, 
 test("the bundle has the cause, the environment, the objects with namespaces, and the stack", () => {
   const md = buildBundle({
     environment: ENV,
-    group: GROUP([line("vt02-b", "bic-connect-aiven-bigquery"), line("vt02-a", "bic-connect-aiven-bigquery"), line("vt25-c", "example-connect", "task-0 FAILED: x")]),
+    group: GROUP([line("vt02-b", "east-connect-sink"), line("vt02-a", "east-connect-sink"), line("vt25-c", "core-connect", "task-0 FAILED: x")]),
     totalFindings: 32,
     check: { at: "2026-11-24T05:45:00.000Z", report: "stg-strimzi-health-1.md" },
     stack: STACK,
@@ -109,13 +109,13 @@ test("the bundle has the cause, the environment, the objects with namespaces, an
   assert.match(md, /- Name: stg \(harness trust: ask\)/);
   assert.match(md, /- Kubernetes context: gke_stg_ctx/);
   assert.match(md, /- Kafka: kraft-cluster in namespace strimzi-kafka/);
-  assert.match(md, /- Connect clusters: example-connect \(namespace strimzi-connect\), bic-connect-aiven-bigquery \(namespace strimzi-connect-bic\)/);
+  assert.match(md, /- Connect clusters: core-connect \(namespace strimzi-connect\), east-connect-sink \(namespace strimzi-connect-east\)/);
   assert.match(md, /- Scope: 3 objects fail this way, of 32 findings/);
   assert.match(md, /## Affected objects \(3\)/);
   // Namespaced, sorted, with the Connect cluster and the failed tasks.
-  assert.match(md, /- strimzi-connect-bic\/vt02-a \(bic-connect-aiven-bigquery\): FAILED tasks 0, 1, 2\n- strimzi-connect-bic\/vt02-b/);
-  assert.match(md, /- strimzi-connect\/vt25-c \(example-connect\): FAILED task 0/);
-  assert.match(md, /## Error stack \(representative: strimzi-connect-bic\/vt02-a task 0, FAILED\)/);
+  assert.match(md, /- strimzi-connect-east\/vt02-a \(east-connect-sink\): FAILED tasks 0, 1, 2\n- strimzi-connect-east\/vt02-b/);
+  assert.match(md, /- strimzi-connect\/vt25-c \(core-connect\): FAILED task 0/);
+  assert.match(md, /## Error stack \(representative: strimzi-connect-east\/vt02-a task 0, FAILED\)/);
   assert.ok(md.includes(TRACE), "the whole stack, not a summary of it");
   assert.match(md, /The other 2 objects fail with the same root cause; their stack frames can differ\./);
   assert.match(md, /## Not included\n\nConnector configuration, container logs and Secrets are not read/);
@@ -125,7 +125,7 @@ test("the bundle has the cause, the environment, the objects with namespaces, an
 test("the bundle says how an acknowledged cause stands, and a single object reads naturally", () => {
   const md = buildBundle({
     environment: ENV,
-    group: GROUP([line("vt02-a", "bic-connect-aiven-bigquery")], { ack: { by: "rome", until: "2026-12-01T06:00:00.000Z", reason: "owned by the producer team" } }),
+    group: GROUP([line("vt02-a", "east-connect-sink")], { ack: { by: "rome", until: "2026-12-01T06:00:00.000Z", reason: "owned by the producer team" } }),
     totalFindings: 1, check: null, stack: STACK,
   });
   assert.match(md, /- Status: acknowledged by rome until 2026-12-01: owned by the producer team/);
@@ -134,7 +134,7 @@ test("the bundle says how an acknowledged cause stands, and a single object read
 });
 
 test("when the stack cannot be read the bundle still goes, and says why", () => {
-  const md = buildBundle({ environment: ENV, group: GROUP([line("vt02-a", "bic-connect-aiven-bigquery")]), totalFindings: 1, check: null,
+  const md = buildBundle({ environment: ENV, group: GROUP([line("vt02-a", "east-connect-sink")]), totalFindings: 1, check: null,
     stack: { ok: false, reason: "kubectl could not read it: Unable to connect to the server" } });
   assert.match(md, /## Error stack\n\nNot available: kubectl could not read it: Unable to connect to the server/);
   assert.match(md, /deepest `Caused by` line the harness recorded at check time/);
@@ -156,11 +156,11 @@ test("a connector line from before connectors named their Connect cluster is lis
 });
 
 test("a long list and a long stack are cut, and the cut is stated", () => {
-  const many = Array.from({ length: MAX_OBJECTS + 25 }, (_, i) => line(`vt${String(i).padStart(3, "0")}`, "bic-connect-aiven-bigquery"));
+  const many = Array.from({ length: MAX_OBJECTS + 25 }, (_, i) => line(`vt${String(i).padStart(3, "0")}`, "east-connect-sink"));
   const longStack = { ...STACK, trace: `${"\tat some.Frame(File.java:1)\n".repeat(600)}` };
   const md = buildBundle({ environment: ENV, group: GROUP(many), totalFindings: many.length, check: null, stack: longStack });
   assert.match(md, new RegExp(`## Affected objects \\(${MAX_OBJECTS + 25}\\)`));
-  assert.equal((md.match(/^- strimzi-connect-bic\/vt/gm) ?? []).length, MAX_OBJECTS);
+  assert.equal((md.match(/^- strimzi-connect-east\/vt/gm) ?? []).length, MAX_OBJECTS);
   assert.match(md, /… and 25 more of the same cause, not listed/);
   assert.match(md, new RegExp(`The stack was cut at ${MAX_STACK_CHARS} characters\\.`));
   const stack = md.split("```")[1];
@@ -170,7 +170,7 @@ test("a long list and a long stack are cut, and the cut is stated", () => {
 
 test("secrets in a stack never reach the bundle", () => {
   const md = buildBundle({
-    environment: ENV, group: GROUP([line("vt02-a", "bic-connect-aiven-bigquery")]), totalFindings: 1, check: null,
+    environment: ENV, group: GROUP([line("vt02-a", "east-connect-sink")]), totalFindings: 1, check: null,
     stack: { ...STACK, trace: `${TRACE}\nCaused by: connect failed with token: abc123def456ghi and Authorization: Bearer zzzzzzzzzzzzzzzzzz\n\tat X.y(X.java:1)` },
   });
   assert.equal(md.includes("abc123def456ghi"), false);
@@ -196,6 +196,6 @@ test("a disk cause is bundled with its brokers, their free space, and the propos
 });
 
 test("a bundle with no proposals has no empty section", () => {
-  const md = buildBundle({ environment: ENV, group: GROUP([line("a", "bic-connect-aiven-bigquery")]), totalFindings: 1, check: null, stack: STACK });
+  const md = buildBundle({ environment: ENV, group: GROUP([line("a", "east-connect-sink")]), totalFindings: 1, check: null, stack: STACK });
   assert.equal(md.includes("## Proposed actions"), false);
 });

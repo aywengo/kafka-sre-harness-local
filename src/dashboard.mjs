@@ -8,6 +8,7 @@ import { loadJson, resolveCluster } from "./clusters.mjs";
 import { runConnect } from "./connect.mjs";
 import { listEnvironments } from "./environments.mjs";
 import { buildBundle, fetchTrace, namespaceFor } from "./bundle.mjs";
+import { launchDig, loadDigConfig } from "./dig.mjs";
 import { diffFindings, groupFindings, resourceLabel, resourceNameFrom, resourceQualifier } from "./findings.mjs";
 import { isLocalModelUrl, summarize } from "./llm.mjs";
 import { LoopBusyError, readLoopLock, withLoopLock } from "./lock.mjs";
@@ -598,6 +599,7 @@ export async function collectStatus(options = {}) {
     }
   }));
 
+  const dig = await digStatus(digPathFor(options));
   const [models, jira, drafts, kubectl, flags, proposals] = await Promise.all([
     probeModels(env, fetchImpl),
     fetchOpenJiras(env, fetchImpl),
@@ -623,6 +625,7 @@ export async function collectStatus(options = {}) {
     models,
     loops,
     jira,
+    dig,
     drafts,
     flags,
     proposals,
@@ -953,6 +956,40 @@ export async function recordAck(options) {
   return { at: entry.at, until: entry.until ?? "", by: entry.by };
 }
 
+// Where the Dig settings live: beside the environments file, unless told.
+function digPathFor(paths) {
+  if (paths.digPath) return paths.digPath;
+  return paths.configPath ? path.join(path.dirname(paths.configPath), "dig.json") : "";
+}
+
+// Whether the Dig button is offered, and what it would run. A config that is
+// there but wrong turns the button off and says why, rather than failing on click.
+async function digStatus(file) {
+  if (!file) return { enabled: false };
+  try {
+    const config = await loadDigConfig(file);
+    return config ? { enabled: true, command: config.command, directory: config.directory } : { enabled: false };
+  } catch (error) {
+    return { enabled: false, reason: error.message };
+  }
+}
+
+// A page on another origin can send this server a POST (a simple form post, or
+// DNS rebinding) without the user's knowledge. Dig starts a process, so it only
+// answers requests whose Host is this server's own loopback address and whose
+// Origin, when the browser sends one, is the same.
+export function isSameOriginRequest(req, host, port) {
+  const own = new Set([`${host}:${port}`, `127.0.0.1:${port}`, `localhost:${port}`, `[::1]:${port}`]);
+  if (!own.has(String(req.headers.host ?? ""))) return false;
+  const origin = req.headers.origin;
+  if (origin === undefined) return true;
+  try {
+    return own.has(new URL(origin).host);
+  } catch {
+    return false;
+  }
+}
+
 // The text for the Copy button on a cause: the cause, the environment, the
 // affected objects with their namespaces, and the error stack they share, for
 // handing to another assistant. The cause is looked up in the environment's
@@ -1258,7 +1295,7 @@ const DASHBOARD_STYLE = `
     .proposals ul { margin: 0; padding-left: 1.1rem; list-style: disc; }
     .proposals li { font-size: .82rem; padding: .15rem 0; }
     .disk-note { font-size: .78rem; margin-top: .2rem; }
-    .copy-btn { font-size: .72rem; padding: .1rem .45rem; font-weight: 500; margin-left: .4rem; }
+    .copy-btn, .dig-btn { font-size: .72rem; padding: .1rem .45rem; font-weight: 500; margin-left: .4rem; }
     .copy-fallback textarea { width: 100%; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: .78rem; }
     .ack-btn, .unack-btn { font-size: .72rem; padding: .1rem .45rem; font-weight: 500; }
     .knowledge-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(380px, 1fr)); gap: 0 2rem; }
@@ -1669,7 +1706,7 @@ export function renderDashboard(status) {
       ? `<div class="proposals"><h4>Proposed actions</h4><ul>${row.last.proposals.map((line) => `<li>${escapeHtml(line)}</li>`).join("")}</ul><p class="dim">The harness only reads. These are suggestions for you to carry out.</p></div>`
       : "";
     return `<details class="cause${ack ? " acked" : ""}" data-persist="${escapeHtml(`cause:${row.environment}:${group.key}`)}">
-              <summary><span class="count">${group.lines.length}</span> <span class="kind">${escapeHtml(group.kind)}</span> ${escapeHtml(group.label)}${ack ? ' <span class="dim">· acknowledged</span>' : ""} <button type="button" class="copy-btn" data-environment="${escapeHtml(row.environment)}" data-key="${escapeHtml(group.key)}" title="Copy this cause for another assistant: the environment, the affected objects with namespaces, and the error stack. Tokens and webhook URLs are removed; read it before you share it.">Copy</button></summary>
+              <summary><span class="count">${group.lines.length}</span> <span class="kind">${escapeHtml(group.kind)}</span> ${escapeHtml(group.label)}${ack ? ' <span class="dim">· acknowledged</span>' : ""} <button type="button" class="copy-btn" data-environment="${escapeHtml(row.environment)}" data-key="${escapeHtml(group.key)}" title="Copy this cause for another assistant: the environment, the affected objects with namespaces, and the error stack. Tokens and webhook URLs are removed; read it before you share it.">Copy</button>${status.dig?.enabled ? ` <button type="button" class="dig-btn" data-environment="${escapeHtml(row.environment)}" data-key="${escapeHtml(group.key)}" title="Open a new terminal in ${escapeHtml(status.dig.directory)} and start ${escapeHtml(status.dig.command)} with this cause as its first prompt. Read-only here; the agent you start is yours to supervise.">Dig</button>` : ""}</summary>
               ${ackLine}
               ${proposals}
               <ul>${shown.map((line) => findingItem(row, line, added.has(line))).join("")}</ul>
@@ -2162,6 +2199,27 @@ export function renderDashboard(status) {
         setTimeout(() => { button.disabled = false; if (button.isConnected) button.textContent = original; }, 4000);
       }
     }
+    async function digCause(button) {
+      const original = button.textContent;
+      button.disabled = true;
+      beginAction();
+      button.textContent = "Opening…";
+      try {
+        const { response, result } = await postJson("/api/dig", {
+          environment: button.getAttribute("data-environment"),
+          key: button.getAttribute("data-key"),
+        });
+        if (!response.ok || !result.ok) throw new Error(result.reason || \`HTTP \${response.status}\`);
+        button.textContent = "Opened ✓";
+        button.title = \`Started \${result.command} in \${result.directory}.\`;
+      } catch (error) {
+        button.textContent = "Dig failed";
+        button.title = error.message;
+      } finally {
+        endAction();
+        setTimeout(() => { button.disabled = false; if (button.isConnected) button.textContent = original; }, 4000);
+      }
+    }
     async function reviewDraft(button) {
       const { response } = await postJson("/api/review", { file: button.getAttribute("data-draft") });
       if (response.ok) liveUpdate();
@@ -2173,6 +2231,7 @@ export function renderDashboard(status) {
       [".ack-btn", acknowledgeCause],
       [".unack-btn", liftAcknowledgement],
       [".copy-btn", copyBundle],
+      [".dig-btn", digCause],
       ["button[data-draft]", reviewDraft],
     ];
     document.addEventListener("click", (event) => {
@@ -2381,6 +2440,46 @@ export function createDashboardServer(options) {
           const busy = error instanceof LoopBusyError;
           res.writeHead(busy ? 409 : 400, { "content-type": "application/json" });
           res.end(JSON.stringify({ ok: false, busy, reason: error.message || "connect failed" }));
+        }
+        return;
+      }
+      if (req.method === "POST" && url.pathname === "/api/dig") {
+        const reply = (code, payload) => {
+          res.writeHead(code, { "content-type": "application/json" });
+          res.end(JSON.stringify(payload));
+        };
+        if (!isSameOriginRequest(req, host, server.address().port)) {
+          reply(403, { ok: false, reason: "Dig only answers the dashboard page itself." });
+          return;
+        }
+        let body;
+        try {
+          body = await readJsonBody(req, MAX_BODY_BYTES);
+        } catch (error) {
+          reply(error.status ?? 400, { ok: false, reason: error.message });
+          return;
+        }
+        try {
+          const config = await loadDigConfig(digPathFor(paths));
+          if (!config) throw Object.assign(new Error("Dig is not set up: create config/dig.json (see config/dig.example.json)."), { status: 404 });
+          const bundle = await createBundle({
+            environment: body.environment,
+            key: body.key,
+            configPath: paths.configPath,
+            memoryPath: paths.memoryPath,
+            outboxPath: paths.outboxPath,
+            now: options.now?.() ?? new Date(),
+            execImpl: options.execImpl,
+          });
+          const started = await launchDig(config, bundle.markdown, {
+            stateDir: paths.digStateDir || (paths.statePath ? path.dirname(paths.statePath) : ""),
+            now: options.now?.() ?? new Date(),
+            execImpl: options.digExecImpl,
+            platform: options.platform,
+          });
+          reply(200, { ok: true, command: started.command, directory: started.directory, promptVia: started.promptVia, bytes: bundle.bytes, stack: bundle.stack });
+        } catch (error) {
+          reply(error.status ?? 400, { ok: false, reason: error.message || "could not start the agent" });
         }
         return;
       }
