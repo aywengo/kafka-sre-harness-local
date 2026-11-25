@@ -2699,3 +2699,57 @@ test("the model chip probes a Messages API endpoint the way it expects, and says
   assert.equal(seen[0].url, "http://127.0.0.1:8000/v1/models");
   assert.equal(modelState(local).detail, "Listed by the model server.");
 });
+
+test("loops that read less, or wait to be set off, show their own report and never stand for the environment", async () => {
+  const { paths } = await bundleFixture();
+  const full = path.join(paths.outboxPath, "stg-strimzi-health-1745.md");
+  const narrow = path.join(paths.outboxPath, "stg-strimzi-health-1830.md");
+  await writeFile(narrow, ["## Findings", "", `- ${inConnect("vt99-z", "east-connect", "zzz")}`, "", "## Not checked", ""].join("\n"), "utf8");
+  await writeFile(paths.schedulesPath, JSON.stringify({ schedules: [
+    { id: "stg-health", cluster: "stg", every: "15m" },
+    { id: "stg-connectors", cluster: "stg", every: "1h", check: "connectors" },
+    { id: "stg-follow", cluster: "stg", after: "stg-health", check: "pods", when: "findings" },
+    { id: "stg-bad", cluster: "stg", every: "15m", check: "nope" },
+  ] }), "utf8");
+  await writeFile(path.join(paths.memoryPath, "actions", "2026-11", "log.jsonl"), [
+    { at: "2026-11-20T17:45:00.000Z", kind: "tick", source: "cli", environment: "stg", ok: true, summary: "strimzi-health live findings 4", ref: full, schedule: "stg-health", check: "health" },
+    { at: "2026-11-20T18:30:00.000Z", kind: "tick", source: "cli", environment: "stg", ok: true, summary: "strimzi-health live findings 1", ref: narrow, schedule: "stg-connectors", check: "connectors" },
+  ].map((row) => JSON.stringify(row)).join("\n") + "\n", "utf8");
+
+  const status = await collectStatus({ ...paths, now: NOW, ...QUIET });
+  const row = (id) => status.loops.find((loop) => loop.scheduleId === id);
+  assert.deepEqual(status.loops.map((loop) => loop.scheduleId), ["stg-health", "stg-connectors", "stg-follow", "stg-bad"]);
+
+  // The full loop still shows the full check, though a narrower one wrote the newest line.
+  assert.equal(row("stg-health").last.ref, full, "a connectors-only report does not replace the environment's health picture");
+  assert.equal(row("stg-health").last.findings.length, 4);
+  assert.equal(row("stg-health").partial, false);
+
+  // The narrower one shows its own, and says what it checks.
+  assert.equal(row("stg-connectors").last.ref, narrow);
+  assert.deepEqual(row("stg-connectors").last.findings.map((line) => /vt99-z/.test(line)), [true]);
+  assert.deepEqual([row("stg-connectors").partial, row("stg-connectors").check, row("stg-connectors").cadence], [true, "connectors", "every 1h · connectors"]);
+
+  // One that waits to be set off has no clock: never due, never overdue, and says what it waits for.
+  const follow = row("stg-follow");
+  assert.deepEqual([follow.after, follow.cadence, follow.due, follow.nextAt, follow.scheduleError], ["stg-health", "after stg-health (findings) · pods", false, undefined, ""]);
+  assert.equal(follow.last, null, "it has not run yet");
+
+  // A mistake in one loop is on its own row and stops nothing else.
+  assert.match(row("stg-bad").scheduleError, /^Schedule stg-bad: "check" must be one of/);
+  assert.equal(row("stg-health").scheduleError, "");
+
+  const html = renderDashboard(status);
+  assert.match(html, /when stg-health finds something/);
+  assert.match(html, /every 1h · connectors/);
+  assert.match(html, /4 active findings; acknowledged causes are not counted/, "the connectors loop's finding is not counted twice with the health loop's");
+
+  // A cause only the narrower loop found can be copied and handed on like any other.
+  const group = row("stg-connectors").last.groups[0];
+  const bundle = await createBundle({ environment: "stg", key: group.key, ...paths, now: NOW, execImpl: traceExec() });
+  assert.match(bundle.markdown, /vt99-z/);
+  assert.match(bundle.markdown, /report stg-strimzi-health-1830\.md/);
+  // And one the full check has still comes from the full check.
+  const fullGroup = row("stg-health").last.groups[0];
+  assert.match((await createBundle({ environment: "stg", key: fullGroup.key, ...paths, now: NOW, execImpl: traceExec() })).markdown, /report stg-strimzi-health-1745\.md/);
+});

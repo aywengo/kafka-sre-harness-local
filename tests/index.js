@@ -4,6 +4,7 @@
 // file. Add every new test file to the list below.
 import "./bundle.test.mjs";
 import "./channels.test.mjs";
+import "./checks.test.mjs";
 import "./cli.test.mjs";
 import "./connect.test.mjs";
 import "./cron-tick.test.mjs";
@@ -18,6 +19,7 @@ import "./gate-extension.test.mjs";
 import "./k8s.test.mjs";
 import "./llm.test.mjs";
 import "./lock.test.mjs";
+import "./loops.test.mjs";
 import "./memory.test.mjs";
 import "./models.test.mjs";
 import "./policy.test.mjs";

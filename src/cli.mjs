@@ -20,6 +20,7 @@ import {
 } from "./memory.mjs";
 import { classifyShell } from "./policy.mjs";
 import { resolveSchedules, runDue } from "./schedule.mjs";
+import { alertMessage, readLoopState, runLoops, writeLoopState } from "./loops.mjs";
 import { loadModelEnv, resolveLlm, summarizeOptions } from "./models.mjs";
 import { pollSlack, tokenSource } from "./slack.mjs";
 import { commandSource, loadSlackConfig } from "./slack-source.mjs";
@@ -145,6 +146,8 @@ async function runIncident(incident, flags, deliverTargets, extra = {}) {
     ok: report.clusterRead !== "unread",
     summary: `${report.playbook} ${report.clusterRead} findings ${report.findings.length}`,
     ref: local?.file || "",
+    schedule: flags.memorySchedule || "",
+    check: report.check || "",
   });
   return report;
 }
@@ -153,36 +156,65 @@ async function runTick(flags) {
   const schedules = await loadJson(flagPath(flags, "schedules", "config/schedules.json"));
   const config = await loadJson(flagPath(flags, "config", "config/clusters.json"));
   const stateFile = flagPath(flags, "state", ".state/schedules.json");
+  const loopFile = flagPath(flags, "loop-state", path.join(path.dirname(stateFile), "loops.json"));
+  const outbox = flagPath(flags, "outbox", "outbox");
   const state = await readState(stateFile);
+  const loopState = await readLoopState(loopFile);
   const now = flags.now ? new Date(flags.now) : new Date();
   // Shared by every schedule in this run, so an environment that had to be
   // reconnected is reconnected once, not once per schedule.
   const reachability = new Map();
   // One access token for the whole run's disk readings, not one per environment.
   const diskToken = tokenProvider();
-  const { state: next, results } = await runDue({
+  const { state: next, loopState: nextLoopState, results } = await runLoops({
     // A schedule with no every/dailyAt of its own uses its environment's
     // healthEvery, 15m by default.
     schedules: resolveSchedules(schedules.schedules ?? [], listEnvironments(config)),
     state,
+    loopState,
     now,
-    run: async (schedule) => {
+    run: async (schedule, { trigger }) => {
       // A schedule restates its report with the model only when it says so
       // ("llm": true), and never when tick is run with --no-llm.
       if (schedule.llm !== undefined && typeof schedule.llm !== "boolean") {
         throw new Error(`Schedule ${schedule.id}: "llm" must be true or false.`);
       }
       const useModel = schedule.llm === true && !flags["no-llm"];
-      const report = await runIncident({
-        source: "schedule",
+      const base = schedule.text || `Scheduled ${schedule.playbook || "strimzi-health"} check.`;
+      // A loop that was set off says by whom and for what, so its report reads on its own.
+      const text = trigger
+        ? `${base} Set off by ${trigger.parent} (${trigger.when}): ${trigger.lines.slice(0, 5).join(" | ")}`.slice(0, 1500)
+        : base;
+      // Never throws for an unread cluster: the loop runner decides what that means.
+      return runIncident({
+        source: trigger ? "trigger" : "schedule",
         cluster: schedule.cluster,
-        text: schedule.text || `Scheduled ${schedule.playbook || "strimzi-health"} check.`,
+        text,
         playbook: schedule.playbook || "strimzi-health",
-      }, { ...flags, "no-llm": !useModel, "probe-registry": true, now: now.toISOString(), memoryKind: "tick" }, schedule.deliver || ["local"], { reachability, diskToken });
-      if (report.clusterRead === "unread") {
-        throw new Error(report.gaps[0] || `${schedule.cluster} was not read.`);
+        check: schedule.check,
+      }, { ...flags, "no-llm": !useModel, "probe-registry": true, now: now.toISOString(), memoryKind: "tick", memorySchedule: schedule.id }, schedule.deliver || ["local"], { reachability, diskToken });
+    },
+    alert: async ({ schedule, report, lines, spec }) => {
+      const results = await deliver({
+        at: now.toISOString(),
+        cluster: report.cluster,
+        playbook: `${report.playbook}-alert`,
+        markdown: alertMessage({ schedule, report, lines, spec, ref: "" }),
+      }, { targets: spec.deliver, outbox });
+      const local = results.find((item) => item.target === "local");
+      for (const item of results) {
+        const why = item.reason ? ` (${item.reason})` : "";
+        process.stderr.write(`alert ${schedule.id}: ${item.target} ${item.status}${why}\n`);
       }
-      return report;
+      await remember({ ...flags, now: now.toISOString() }, {
+        kind: "alert",
+        environment: report.cluster,
+        ok: true,
+        summary: `${schedule.id}: ${lines.length} ${spec.when} -> ${spec.deliver.join(", ")}`,
+        ref: local?.file || "",
+        schedule: schedule.id,
+        check: report.check || "",
+      });
     },
   });
   if (results.length === 0) {
@@ -190,8 +222,10 @@ async function runTick(flags) {
     return;
   }
   await writeState(stateFile, next);
+  await writeLoopState(loopFile, nextLoopState);
   const failed = results.filter((item) => !item.ok);
   for (const item of failed) process.stderr.write(`${item.id}: ${item.error}\n`);
+  for (const item of results.filter((entry) => entry.ok && entry.triggeredBy)) process.stderr.write(`${item.id}: set off by ${item.triggeredBy}\n`);
   process.stderr.write(`Ran ${results.length - failed.length} of ${results.length} due schedule(s).\n`);
   if (failed.length > 0) process.exitCode = 1;
 }
@@ -203,7 +237,7 @@ async function main() {
 
   triage --file incidents/example-lag.json [--config config/clusters.example.json] [--no-llm]
   health --cluster demo [--config config/clusters.json] [--deliver local]
-  tick [--schedules config/schedules.json] [--state .state/schedules.json] [--no-llm] [--llm-env .env]
+  tick [--schedules config/schedules.json] [--state .state/schedules.json] [--loop-state .state/loops.json] [--no-llm] [--llm-env .env]
   clusters --config config/clusters.example.json
   connect --cluster demo [--config config/clusters.json]
   slack [--config config/clusters.json] [--slack-config config/slack.json] [--state .state/slack.json] [--no-llm] [--watch]
