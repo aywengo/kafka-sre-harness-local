@@ -12,6 +12,7 @@ import "./dashboard.test.mjs";
 import "./debug.test.mjs";
 import "./dig.test.mjs";
 import "./disk.test.mjs";
+import "./docs.test.mjs";
 import "./environments.test.mjs";
 import "./findings.test.mjs";
 import "./gate-hook.test.mjs";
