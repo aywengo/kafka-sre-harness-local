@@ -6,7 +6,7 @@ const KEPT_SUBTYPES = new Set(["bot_message", "file_share", "me_message", "threa
 const PAGE_CAP = 10;
 const THREAD_CAP = 20;
 
-function slackTs(date) {
+export function slackTs(date) {
   const ms = date.getTime();
   const sec = Math.floor(ms / 1000);
   const frac = String(ms % 1000).padStart(3, "0").padEnd(6, "0");
@@ -80,6 +80,7 @@ export function renderSlackDraft(draft) {
     `Conversation: ${where}`,
     `Kind: ${draft.kind}`,
     `From: ${draft.user || "(unknown)"}`,
+    ...(draft.permalink ? [`Link: ${draft.permalink}`] : []),
     "",
     "Paste Findings and Not checked. Leave the Model section out of Slack.",
     "",
@@ -214,41 +215,63 @@ async function messagesSince(conversation, oldest, token, fetchImpl) {
   return dedupe(collected).filter((message) => compareTs(message.ts, oldest) > 0);
 }
 
+// Where messages come from. A source answers four questions: who the person
+// is, which conversations there are, which messages in one are newer than a
+// cursor, and which of those are worth a draft. This one asks the Slack API as
+// the owner of SLACK_TOKEN. slack-source.mjs has one that runs a command the
+// person configures, for a setup where the harness holds no Slack token.
+export function tokenSource(token, fetchImpl = globalThis.fetch) {
+  return {
+    kind: "token",
+    async identify() {
+      const auth = await slackCall("auth.test", {}, token, fetchImpl, "POST");
+      if (!auth.user_id) throw new Error("Slack auth.test returned no user_id.");
+      return { userId: auth.user_id };
+    },
+    async conversations() {
+      const pages = await collectPages(
+        "users.conversations",
+        {
+          types: "im,mpim,public_channel,private_channel",
+          exclude_archived: "true",
+          limit: 200,
+        },
+        token,
+        fetchImpl,
+      );
+      return pages.flatMap((page) => page.channels ?? []);
+    },
+    messagesSince: (conversation, oldest) => messagesSince(conversation, oldest, token, fetchImpl),
+    // A conversation seen for the first time is marked at "now": history from
+    // before the poller started is not drafted.
+    initialCursor: (conversation, nowTs) => nowTs,
+    keep: (message, conversation, userId) => keepMessage(message, conversation, userId),
+  };
+}
+
 export async function pollSlack(options) {
-  const token = options.token;
-  const fetchImpl = options.fetchImpl ?? globalThis.fetch;
+  const token = options.token ?? "";
+  const source = options.source ?? tokenSource(token, options.fetchImpl ?? globalThis.fetch);
   const now = options.now ?? new Date();
   const nowTs = slackTs(now);
   const previous = options.state ?? {};
-  const auth = await slackCall("auth.test", {}, token, fetchImpl, "POST");
-  const userId = auth.user_id;
-  if (!userId) throw new Error("Slack auth.test returned no user_id.");
+  const { userId } = await source.identify();
   const cursors = previous.userId === userId ? { ...(previous.cursors ?? {}) } : {};
   const state = { userId, cursors };
-  const pages = await collectPages(
-    "users.conversations",
-    {
-      types: "im,mpim,public_channel,private_channel",
-      exclude_archived: "true",
-      limit: 200,
-    },
-    token,
-    fetchImpl,
-  );
-  const conversations = pages.flatMap((page) => page.channels ?? []);
+  const conversations = await source.conversations();
   const environments = listEnvironments(options.config);
   const drafts = [];
 
   for (const conversation of conversations) {
     if (!conversation?.id) continue;
     if (!state.cursors[conversation.id]) {
-      state.cursors[conversation.id] = nowTs;
+      state.cursors[conversation.id] = source.initialCursor(conversation, nowTs);
       continue;
     }
-    const messages = await messagesSince(conversation, state.cursors[conversation.id], token, fetchImpl);
+    const messages = await source.messagesSince(conversation, state.cursors[conversation.id]);
     let cursor = state.cursors[conversation.id];
     for (const message of messages) {
-      if (!keepMessage(message, conversation, userId)) {
+      if (!source.keep(message, conversation, userId)) {
         cursor = message.ts;
         state.cursors[conversation.id] = cursor;
         continue;
@@ -283,6 +306,7 @@ async function draftMessage(message, conversation, options) {
     channelName: conversation.name || "",
     kind: isDirect(conversation) ? "dm" : "mention",
     user: message.user || message.bot_id || "",
+    permalink: typeof message.permalink === "string" ? message.permalink : "",
     ts: message.ts,
     text,
     known: options.environments.map((environment) => environment.name),

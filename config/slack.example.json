@@ -1,0 +1,6 @@
+{
+  "source": "command",
+  "command": "/path/to/my-slack-reader",
+  "args": ["--recent"],
+  "timeoutSeconds": 60
+}

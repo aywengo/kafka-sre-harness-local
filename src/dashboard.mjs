@@ -10,6 +10,7 @@ import { listEnvironments } from "./environments.mjs";
 import { buildBundle, fetchTrace, namespaceFor } from "./bundle.mjs";
 import { buildDebugPrompt, debugUrl, loadDebugConfig } from "./debug.mjs";
 import { launchDig, loadDigConfig } from "./dig.mjs";
+import { loadSlackConfig } from "./slack-source.mjs";
 import { diffFindings, groupFindings, resourceLabel, resourceNameFrom, resourceQualifier } from "./findings.mjs";
 import { isLocalModelUrl } from "./llm.mjs";
 import { LoopBusyError, readLoopLock, withLoopLock } from "./lock.mjs";
@@ -538,6 +539,7 @@ export async function collectStatus(options = {}) {
 
   const dig = await digStatus(digPathFor(options));
   const slack = await slackPollStatus(memoryPath);
+  const slackSource = await slackSourceStatus(slackConfigPathFor(options));
   const debug = await debugStatus(debugPathFor(options), options);
   const [models, jira, drafts, kubectl, flags, proposals] = await Promise.all([
     probeModels(env, fetchImpl),
@@ -567,6 +569,7 @@ export async function collectStatus(options = {}) {
     dig,
     debug,
     slack,
+    slackSource,
     drafts,
     flags,
     proposals,
@@ -738,6 +741,24 @@ async function slackPollStatus(memoryPath) {
   const last = polls.at(-1);
   if (!last) return null;
   return { at: last.at, ok: last.ok !== false, summary: String(last.summary ?? "") };
+}
+
+// Where the Slack source is set: beside the environments file, unless told.
+function slackConfigPathFor(paths) {
+  if (paths.slackConfigPath) return paths.slackConfigPath;
+  return paths.configPath ? path.join(path.dirname(paths.configPath), "slack.json") : "";
+}
+
+// Which source the poller reads from, when config/slack.json says. A file that
+// is there but wrong is reported, since the poller will refuse to start on it.
+async function slackSourceStatus(file) {
+  if (!file) return null;
+  try {
+    const config = await loadSlackConfig(file);
+    return config ? { source: config.source, command: config.command ?? "" } : null;
+  } catch (error) {
+    return { error: error.message };
+  }
 }
 
 // Where the Debug settings live: beside the environments file, unless told. The
@@ -1320,12 +1341,15 @@ export function renderDashboard(status) {
         : `<tr><td colspan="4">No open issues.</td></tr>`;
   const slackStatusLine = (() => {
     const poll = status.slack;
+    if (status.slackSource?.error) {
+      return `<p class="meta"><span class="badge badge-bad">slack.json is wrong</span> ${escapeHtml(status.slackSource.error)}</p>`;
+    }
     if (!poll) {
       return '<p class="meta"><span class="badge badge-unknown">poller not run</span> No Slack poll is recorded. Drafts only appear while <code>node src/cli.mjs slack --watch</code> is running. It reads your direct messages and mentions and never posts.</p>';
     }
     const age = relativeAge(poll.at, now) || poll.at;
     if (!poll.ok) {
-      const expired = /token_expired|invalid_auth|not_authed|token_revoked|account_inactive/.test(poll.summary);
+      const expired = status.slackSource?.source !== "command" && /token_expired|invalid_auth|not_authed|token_revoked|account_inactive/.test(poll.summary);
       const hint = expired
         ? " The token in SLACK_TOKEN has expired or been revoked. A rotating token (xoxe.xoxp-…) lasts about 12 hours and the harness cannot refresh it: replace it in .env and restart the poller."
         : "";
@@ -1343,9 +1367,9 @@ export function renderDashboard(status) {
   <button type="button" data-draft="${escapeHtml(draft.file)}">Mark reviewed</button>
 </article>`).join("")
     : "<p>No drafts waiting for review.</p>";
-  // Slack drafts only matter when Slack is in use: a token is set, or drafts
-  // are already waiting (written before the token was removed).
-  const showDrafts = Boolean(harness.slackToken) || status.drafts.length > 0;
+  // Slack drafts only matter when Slack is in use: a token is set, a source is
+  // configured, a poll is recorded, or drafts are already waiting.
+  const showDrafts = Boolean(harness.slackToken) || status.drafts.length > 0 || Boolean(status.slackSource) || Boolean(status.slack);
   const flagRows = (status.flags ?? []).length
     ? status.flags.map((row) => `<tr><td><span class="badge badge-warn">${escapeHtml(row.status)}</span></td><td>${escapeHtml(row.kind)}</td><td>${escapeHtml(row.title)}</td><td><code>${escapeHtml(row.id)}</code></td></tr>`).join("")
     : `<tr><td colspan="4">No open flags.</td></tr>`;
@@ -1400,7 +1424,7 @@ export function renderDashboard(status) {
         ${harnessOk(".state/schedules.json", harness.state, "ok")}
         ${harnessOk("memory/", harness.memory, "ok")}
         ${harnessOk("outbox/", harness.outbox, "ok")}
-        ${harnessOk("SLACK_TOKEN", harness.slackToken ? "set" : "unset", "set", true)}
+        ${status.slackSource?.source === "command" ? "" : harnessOk("SLACK_TOKEN", harness.slackToken ? "set" : "unset", "set", true)}
         ${harnessOk("kubectl", harness.kubectl ? "on PATH" : "missing", "on PATH")}
       </ul>
       </details>

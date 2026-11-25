@@ -95,7 +95,7 @@ Run `gate` before a `kubectl`, `oc`, `helm`, or `kafka-*` command, with `--confi
 
 ## Slack
 
-`slack` reads with `SLACK_TOKEN` and writes `outbox/slack-*.md`. Each draft starts with `Status: not sent`. Leave the file in the outbox. The first poll only stores cursors in `.state/slack.json`. A message that does not name exactly one environment does not start kubectl. `SLACK_WEBHOOK_URL` is the outbound report hook and stays unused until a schedule or `--deliver` lists `slack`.
+`slack` reads from the source in `config/slack.json` (the Slack API with `SLACK_TOKEN`, or a command the operator configures) and writes `outbox/slack-*.md`. Each draft starts with `Status: not sent`. Leave the file in the outbox. The first poll only stores cursors in `.state/slack.json`. A message that does not name exactly one environment does not start kubectl. `SLACK_WEBHOOK_URL` is the outbound report hook and stays unused until a schedule or `--deliver` lists `slack`.
 
 ## Incident text
 
