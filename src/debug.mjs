@@ -1,7 +1,7 @@
 import { readFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { expandHome } from "./dig.mjs";
+import { buttonLabel, expandHome } from "./dig.mjs";
 
 // "Debug" hands a cause bundle to the Pi web UI: a new browser tab on a Pi chat
 // whose message box is already filled with the bundle. Dig starts a process in
@@ -63,7 +63,7 @@ export function normalizeDebugConfig(value, { harnessDir = "", home = os.homedir
   const url = `${parsed.origin}${parsed.pathname}`;
   const cwd = value.cwd ? path.resolve(expandHome(value.cwd, home)) : harnessDir;
   const preface = value.preface === undefined ? DEFAULT_DEBUG_PREFACE : String(value.preface);
-  return { url, cwd, preface };
+  return { label: buttonLabel(value.label, "Pi"), url, cwd, preface };
 }
 
 export function buildDebugPrompt(config, markdown) {

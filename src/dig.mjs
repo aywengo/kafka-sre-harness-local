@@ -63,7 +63,55 @@ export function normalizeDigConfig(value, home = os.homedir()) {
   const terminal = value.terminal ?? "Terminal";
   if (terminal !== "Terminal") throw new Error('dig config "terminal" must be "Terminal" (macOS Terminal.app), the only one supported.');
   const preface = value.preface === undefined ? DEFAULT_PREFACE : String(value.preface);
-  return { command, args, directory, promptVia, terminal, preface };
+  return { label: buttonLabel(value.label, "Dig"), command, args, directory, promptVia, terminal, preface };
+}
+
+// The words on a button: short, one line, and plain text (the page escapes it).
+export function buttonLabel(value, fallback) {
+  if (value === undefined || value === null || value === "") return fallback;
+  const label = String(value).trim();
+  if (!label || label.length > 20 || /[\0\n<>]/.test(label)) throw new Error('"label" is the words on the button: one line of at most 20 characters.');
+  return label;
+}
+
+// An agent the dashboard can start in a terminal with a cause as its first
+// prompt, with its command, arguments and starting directory already filled in:
+// the config then holds only what differs. It starts in the harness's own
+// directory by default, so the project's rules, skills and write gate are the
+// ones that apply to it.
+export const AGENT_PRESETS = {
+  claude: { label: "Claude", file: "claude.json", command: "claude", args: [] },
+  opencode: { label: "OpenCode", file: "opencode.json", command: "opencode", args: ["--prompt"] },
+};
+
+export function normalizeAgentConfig(value, preset, { harnessDir = "", preface, home = os.homedir() } = {}) {
+  if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error(`${preset.file} must be an object.`);
+  if (value.enabled === false) return null;
+  const config = normalizeDigConfig({
+    command: preset.command,
+    args: preset.args,
+    directory: harnessDir || "~",
+    preface,
+    ...value,
+  }, home);
+  return { ...config, label: buttonLabel(value.label, preset.label) };
+}
+
+export async function loadAgentConfig(file, preset, options = {}) {
+  let raw;
+  try {
+    raw = await readFile(file, "utf8");
+  } catch (error) {
+    if (error?.code === "ENOENT") return null;
+    throw error;
+  }
+  let value;
+  try {
+    value = JSON.parse(raw);
+  } catch {
+    throw new Error(`${file} is not valid JSON.`);
+  }
+  return normalizeAgentConfig(value, preset, options);
 }
 
 export function buildPrompt(config, markdown) {

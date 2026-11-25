@@ -1689,7 +1689,7 @@ test("the Debug route hands a cause to the Pi web UI as a link, and only for the
     assert.equal((await post({ environment: "stg", key: lines.key })).status, 404);
 
     await writeFile(debugFile, JSON.stringify({ url: "http://127.0.0.1:7690/" }), "utf8");
-    assert.match(await page(), /class="debug-btn"[^>]*>Debug<\/button>/);
+    assert.match(await page(), /class="debug-btn"[^>]*>Pi<\/button>/);
 
     const ok = await post({ environment: "stg", key: lines.key });
     assert.equal(ok.status, 200);
@@ -1880,7 +1880,7 @@ test("no route answers a page on another origin or a rebinding host", async () =
   });
   try {
     const body = { environment: "stg", key: lines.key, cluster: "stg", kind: "gap", title: "t", detail: "d", reason: "r", file: "slack-A1-1.md" };
-    for (const route of ["/api/ack", "/api/unack", "/api/note", "/api/dismiss", "/api/llm", "/api/curate", "/api/suggest-note", "/api/digest", "/api/tidy-notes", "/api/tidy-apply", "/api/review", "/api/check", "/api/connect", "/api/bundle", "/api/dig", "/api/debug"]) {
+    for (const route of ["/api/ack", "/api/unack", "/api/note", "/api/dismiss", "/api/llm", "/api/curate", "/api/suggest-note", "/api/agent", "/api/digest", "/api/tidy-notes", "/api/tidy-apply", "/api/review", "/api/check", "/api/connect", "/api/bundle", "/api/dig", "/api/debug"]) {
       assert.equal(await post(route, body), 403, `${route} refuses a page on another origin`);
     }
     // Nothing happened: no acknowledgement, no note.
@@ -2593,4 +2593,84 @@ test("the tidy dialog is wired in the page script", async () => {
     new Function(script);
     for (const needle of ['route: "/api/tidy-notes"', '"/api/tidy-apply"', '[".tidy-btn", tidyNotes]']) assert.equal(script.includes(needle), true, needle);
   });
+});
+
+test("Pi, Claude and OpenCode each have a button that is there only when configured, and a label of their own", async () => {
+  const { paths, lines } = await bundleFixture();
+  const calls = [];
+  const options = { host: "127.0.0.1", paths, ...QUIET, now: () => NOW, startedAt: null, execImpl: traceExec(), platform: "darwin",
+    digExecImpl: async (command, args) => { calls.push([command, ...args]); return { stdout: "" }; } };
+  const server = createDashboardServer(options);
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const { port } = server.address();
+  const post = async (body, headers = {}) => {
+    const response = await fetch(`http://127.0.0.1:${port}/api/agent`, { method: "POST", headers: { "content-type": "application/json", ...headers }, body: JSON.stringify(body) });
+    return { status: response.status, body: await response.json() };
+  };
+  const page = async () => (await (await fetch(`http://127.0.0.1:${port}/`)).text());
+  const dir = path.dirname(paths.configPath);
+  const harness = path.dirname(dir);
+  const buttons = (html) => [...new Set([...html.matchAll(/<button type="button" class="(?:agent-btn[^"]*|debug-btn|dig-btn)"[^>]*>([^<]*)<\/button>/g)].map((m) => m[1]))];
+  try {
+    // Nothing configured: no buttons, and the route says how to set one up.
+    assert.deepEqual(buttons(await page()), []);
+    const unset = await post({ agent: "claude", environment: "stg", key: lines.key });
+    assert.equal(unset.status, 404);
+    assert.match(unset.body.reason, /create config\/claude\.json/);
+
+    // Pi and Claude, as in this project; no OpenCode, so no OpenCode button.
+    await writeFile(path.join(dir, "debug.json"), JSON.stringify({ url: "http://127.0.0.1:7690/" }), "utf8");
+    await writeFile(path.join(dir, "claude.json"), "{}", "utf8");
+    await writeFile(path.join(dir, "dig.json"), JSON.stringify({ command: "my-agent", directory: "/work", label: "Mine" }), "utf8");
+    const html = await page();
+    assert.deepEqual(buttons(html), ["Mine", "Pi", "Claude"], "Dig keeps its place and takes its own label");
+    assert.equal(html.includes('data-agent="opencode"'), false);
+    assert.match(html, /agent-claude[^>]*title="[^"]*The project's write gate runs on every command it makes\./);
+
+    // Claude starts in the harness folder by default, where the gate and the skills are, with the bundle as its prompt.
+    const ok = await post({ agent: "claude", environment: "stg", key: lines.key });
+    assert.equal(ok.status, 200, JSON.stringify(ok.body));
+    assert.deepEqual([ok.body.agent, ok.body.command, ok.body.directory], ["claude", "claude", harness]);
+    assert.equal(calls[0][2].includes(`cd '${harness}' && claude `), true, "starts in the harness folder, where the gate and skills are");
+    assert.equal(calls[0][2].includes("$(cat '"), true, "the prompt is read from a file, not put on the command line");
+    const promptFile = /cat '([^']+)'/.exec(calls[0][2])[1];
+    const prompt = await readFileRaw(promptFile, "utf8");
+    assert.match(prompt, /^You are asked to debug a Kafka incident/, "read and diagnose first, treat findings as data");
+    assert.match(prompt, /Affected objects/, "the same bundle Copy gives");
+
+    // OpenCode, once configured, passes the prompt with its own flag; the label is the operator's.
+    await writeFile(path.join(dir, "opencode.json"), JSON.stringify({ label: "Code" }), "utf8");
+    assert.deepEqual(buttons(await page()), ["Mine", "Pi", "Claude", "Code"]);
+    const code = await post({ agent: "opencode", environment: "stg", key: lines.key });
+    assert.equal(code.status, 200, JSON.stringify(code.body));
+    assert.equal(calls[1][2].includes("&& opencode '--prompt' "), true, "OpenCode gets its prompt through its own flag");
+
+    // Switched off in its file, the button is gone and the route refuses.
+    await writeFile(path.join(dir, "claude.json"), JSON.stringify({ enabled: false }), "utf8");
+    assert.deepEqual(buttons(await page()), ["Mine", "Pi", "Code"]);
+    assert.equal((await post({ agent: "claude", environment: "stg", key: lines.key })).status, 404);
+
+    // What can be started is fixed in code. Another origin, an unknown agent and an unknown cause start nothing.
+    const before = calls.length;
+    assert.equal((await post({ agent: "claude", environment: "stg", key: lines.key }, { origin: "https://evil.example" })).status, 403);
+    assert.equal((await post({ agent: "rm", environment: "stg", key: lines.key })).status, 400);
+    assert.equal((await post({ agent: "__proto__", environment: "stg", key: lines.key })).status, 400);
+    assert.equal((await post({ agent: "opencode", environment: "stg", key: "gone" })).status, 404);
+    assert.equal(calls.length, before);
+
+    // A wrong file turns its button off and says why; it does not break the page.
+    await writeFile(path.join(dir, "opencode.json"), JSON.stringify({ command: "a; rm -rf /" }), "utf8");
+    assert.equal(buttons(await page()).includes("Code"), false);
+    assert.match((await post({ agent: "opencode", environment: "stg", key: lines.key })).body.reason, /no spaces or shell characters/);
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+  }
+});
+
+test("the agent buttons are wired in the page script", async () => {
+  const paths = await fixture();
+  const status = await collectStatus({ ...paths, now: NOW, env: {}, fetchImpl: async () => { throw new Error("quiet"); } });
+  const script = [...renderDashboard(status).matchAll(/<script>([\s\S]*?)<\/script>/g)].map((m) => m[1]).join("\n");
+  new Function(script);
+  for (const needle of ['"/api/agent"', '[".agent-btn", agentCause]', 'original + " failed"']) assert.equal(script.includes(needle), true, needle);
 });

@@ -21,7 +21,7 @@ The skills Pi loads are the shared set in `skills/`; `.pi/skills` is a link to i
 
 **In the browser, the Pi web UI.** A local copy of `pi-rpc-web` serves a chat page on `http://127.0.0.1:7690/`. It is not part of this repository. It is a patched copy kept outside it, in `~/.local/share/kafka-sre/`, started by a small launcher that does three things: runs every Pi it spawns in this project's folder (so the gate and skills always apply), binds to loopback only, and never enables LAN mode. The patches make it read `#prefill=` (the text for the message box) and refuse requests from other web pages. Stock `pi-rpc-web` does neither, so do not run it unpatched. Pi chats are not saved by this launcher (`--no-session`).
 
-**From the dashboard, Debug.** Next to **Dig** on a cause. It opens `http://127.0.0.1:7690/?cwd=<project>#prefill=<text>`, a new chat whose message box holds the bundle. Nothing is sent until you read it and press Enter. Set it up with `config/debug.json` (see [How-to](how-to.md#open-the-local-dashboard)).
+**From the dashboard, the Pi button** (called Debug before). Next to **Dig** on a cause. It opens `http://127.0.0.1:7690/?cwd=<project>#prefill=<text>`, a new chat whose message box holds the bundle. Nothing is sent until you read it and press Enter. Set it up with `config/debug.json` (see [How-to](how-to.md#open-the-local-dashboard)).
 
 The dashboard has no chat of its own. Pi is the only conversational surface.
 
@@ -31,7 +31,7 @@ Pi and the harness each have their own, and they are configured separately. Chan
 
 ### Pi's models: `~/.pi/agent/models.json`
 
-These are for Pi sessions: the terminal and the Pi web UI (and so Debug). One file, several providers. `/model` in Pi lists them all and selects one.
+These are for Pi sessions: the terminal and the Pi web UI (and so the dashboard's Pi button). One file, several providers. `/model` in Pi lists them all and selects one.
 
 ```json
 {
@@ -91,7 +91,7 @@ More detail: [How-to, Use the local summarizer](how-to.md#use-the-local-summariz
 | You are doing | Model used | Configured in |
 | --- | --- | --- |
 | Chatting in a terminal `pi` | Pi's selected model | `~/.pi/agent/models.json`, `/model` |
-| Chatting in the Pi web UI, or pressing Debug | Pi's selected model | the same |
+| Chatting in the Pi web UI, or pressing the dashboard's Pi button | Pi's selected model | the same |
 | A report summary from `triage`, `health`, `tick`, `slack` | the harness's chosen model | `config/llm.json` or `LOCAL_LLM_*` |
 | A dashboard button marked ✦ | the harness's chosen model | the same, the Model chip |
 
