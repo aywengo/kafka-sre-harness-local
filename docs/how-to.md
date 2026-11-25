@@ -25,7 +25,7 @@ dashboard [--port 4173]
 node src/cli.mjs dashboard
 ```
 
-The page is `http://127.0.0.1:4173/`. It binds only to loopback, and it answers only its own page: a request whose `Host` is not this server's loopback address, or whose `Origin` is another site, gets a 403 before any route runs. That stops a web page open in the same browser from acknowledging a cause, running Reconnect or starting a check, and stops a rebinding hostname from reading the page. Every 15 seconds it fetches itself and replaces only the parts that show state (the overview, the environment cards, Knowledge, and Slack drafts), so what you type and any command output stay put, and nothing jumps. It pauses while a check, Reconnect, or Debug is running, and while the tab is hidden. Which panes you opened is remembered in your browser. If the code on disk is newer than the running dashboard, a red line at the top says to restart it. From top to bottom:
+The page is `http://127.0.0.1:4173/`. It binds only to loopback, and it answers only its own page: a request whose `Host` is not this server's loopback address, or whose `Origin` is another site, gets a 403 before any route runs. That stops a web page open in the same browser from acknowledging a cause, running Reconnect or starting a check, and stops a rebinding hostname from reading the page. Every 15 seconds it fetches itself and replaces only the parts that show state (the overview, the environment cards, Knowledge, and Slack drafts), so what you type and any command output stay put, and nothing jumps. It pauses while a check, a reconnect, or Debug is running, and while the tab is hidden. Which panes you opened is remembered in your browser. If the code on disk is newer than the running dashboard, a red line at the top says to restart it. From top to bottom:
 
 - Overview: a headline that says which environments need a look (`stg needs attention`, with the number of active findings; acknowledged causes are not counted), or that all are healthy, or that one cannot be read. Beside it, the Harness one-liner and the Model one-liner. Harness reads `Harness OK`, or names what is wrong (`Harness: clusters.json missing, kubectl missing`) and opens itself when something is. Expand it for Node's version, whether `clusters.json`, `schedules.json`, `.state/schedules.json`, `memory/` and `outbox/` are readable, `kubectl` on `PATH`, and whether `SLACK_TOKEN` is set. An unset `SLACK_TOKEN` is shown in gray and never counts as a problem, because Slack is opt-in. When a loop is running, the strip says which, and on which environment.
 - Model (in the status strip): the configured model's name and a state. Green: the server answered one `GET ${LOCAL_LLM_BASE_URL}/models` and that model is in its list. Red: it is configured but failing, meaning the server was not reached, it answered an HTTP error (a missing or wrong `LOCAL_LLM_API_KEY` shows as 401), the URL is not on this machine, or the configured model is not listed. Hover the name for the reason. Gray: `LOCAL_LLM_BASE_URL` is unset. Loading this page never sends a chat completion by itself; the actions below can.
@@ -46,8 +46,9 @@ The page is `http://127.0.0.1:4173/`. It binds only to loopback, and it answers 
 
     The prefill needs a Pi web UI that reads `#prefill=`. Stock `pi-rpc-web` does not, and it also accepts requests from any web page, so do not run it unpatched. Without a page that reads `#prefill=`, the chat opens empty.
   - **Acknowledge** on a cause marks it as known in that environment, with your reason and the account name the dashboard runs as. The group goes gray and stops counting toward the row's colour, so an environment whose only findings are acknowledged turns green. An acknowledgement lasts 7 days and then lapses on its own, so a known problem cannot stay hidden by being forgotten. **Lift** ends it early. Both are kept in `memory/acks.jsonl` and noted in the action log.
-- **Run a health check now**: pick an environment and run the same read-only path as `node src/cli.mjs health --cluster <name>`, from the page. It writes to the outbox and records the action, same as the CLI. The model is skipped here by default, so this returns in a few seconds regardless of how long the local model would take.
-- **Reconnect**: shown only when at least one environment has a `connect` command (see [Reach a cluster that needs a tunnel](#reach-a-cluster-that-needs-a-tunnel)). Pick an environment and it runs that command, then shows what the script printed.
+- **↻ Run a health check** (an icon at the top right of each environment's card): runs the same read-only path as `node src/cli.mjs health --cluster <name>` for that environment, from the page. It writes to the outbox and records the action, same as the CLI. The model is skipped here by default, so this returns in a few seconds regardless of how long the local model would take.
+- **⇄ Reconnect** (the icon beside it): only on an environment that has a `connect` command (see [Reach a cluster that needs a tunnel](#reach-a-cluster-that-needs-a-tunnel)); it runs that command, then shows what the script printed. Hover an icon for what it does.
+- What either one says appears in a panel under the cards, with the report or the script's output, and a **×** to dismiss it. The panel is outside the parts that refresh themselves, so an update does not wipe it while you read. While one runs, every icon waits, because they share one lock.
 - Open Jiras: off until `JIRA_BASE_URL`, `JIRA_EMAIL`, and `JIRA_API_TOKEN` are set. Then one `POST /rest/api/3/search/jql`. Optional `JIRA_JQL` overrides the default assignee filter. Create an API token in Atlassian account security settings. Do not read Chrome cookies or cache.
 - Slack drafts: shown only when Slack is in use (`SLACK_TOKEN` is set, `config/slack.json` exists, a poll is recorded, or drafts are already waiting), and never when `config/slack.json` says `{ "enabled": false }`. A `config/slack.json` that is wrong shows as `slack.json is wrong` with the reason. A line above the list says what the poller last did, read from the action log: `poller not run` (no poll is recorded, so start `node src/cli.mjs slack --watch`), `polling` with how long ago, `stale` when the last good poll was over 15 minutes ago (is the poller still running?), or `poll failed` with the reason. An expired token says so and what to do. A failure is recorded once, not once a minute, in `--watch` mode. Every `outbox/slack-*.md` with `Status: not sent`. **Mark reviewed** rewrites that line to `Status: reviewed`. It does not post to Slack.
 - Knowledge: open flags and pending proposals, the latest decisions, and the latest notes from `memory/`. Curate and accept stay on the CLI.
@@ -202,7 +203,7 @@ Some clusters are only reachable after your own script runs: a bastion tunnel, a
 
 `command` is an absolute path to an executable and `args` is its argument list. `timeoutMs` is optional and defaults to 120000. Omit `connect` for an environment that needs nothing.
 
-Run it from the CLI, or with **Reconnect** on the dashboard:
+Run it from the CLI, or with the **⇄** icon on the environment's card:
 
 ```bash
 node src/cli.mjs connect --cluster stg
@@ -211,7 +212,7 @@ node src/cli.mjs connect --cluster stg
 What it does and does not do:
 
 - It is run with `execFile`, so `command` and `args` are an argv array and never a shell line. Chaining, pipes, and expansion in `args` are not interpreted.
-- It runs in two cases. You ask for it (`connect`, or **Reconnect**). Or a loop is about to read that environment and the cluster does not answer: before each read, `tick`, `health`, `triage`, and the dashboard's check make one cheap `kubectl get --raw /version` call, and only if that fails do they run `connect` and look again. A cluster that answers never triggers it, and an environment with no `connect` block makes no extra call at all.
+- It runs in two cases. You ask for it (`connect`, or **⇄ Reconnect**). Or a loop is about to read that environment and the cluster does not answer: before each read, `tick`, `health`, `triage`, and the dashboard's check make one cheap `kubectl get --raw /version` call, and only if that fails do they run `connect` and look again. A cluster that answers never triggers it, and an environment with no `connect` block makes no extra call at all.
 - Within one `tick`, an environment is reconnected at most once however many schedules use it. If it is still unreachable afterwards the cluster is not read, the report says why, and the schedule is not stamped as having run, so the next tick tries again.
 - The script's stdin is closed. A script that stops to ask a question (a login, a choice) fails fast rather than hanging an unattended run. Run it by hand once to log in.
 - It is not part of the write gate. The gate classifies kubectl and Kafka commands, and this is your own local script, so what it may do is whatever you would let that script do from your terminal. Point it only at a script you trust.
@@ -233,7 +234,7 @@ Use the script only for a cluster that does need the bastion tunnel.
 
 ### One loop at a time
 
-`tick`, `health`, `triage`, `connect`, and the dashboard's **Run a health check now** and **Reconnect** share one lock file, `.state/loop.lock` (`--lock <file>` changes it). Only one holds it at a time, because they interfere: the usual tunnel script uses a fixed local port and tears down the existing tunnel, so a connect in the middle of a read would cut that read off.
+`tick`, `health`, `triage`, `connect`, and the dashboard's **↻** and **⇄** icons share one lock file, `.state/loop.lock` (`--lock <file>` changes it). Only one holds it at a time, because they interfere: the usual tunnel script uses a fixed local port and tears down the existing tunnel, so a connect in the middle of a read would cut that read off.
 
 - Inside one `tick`, schedules already run one after another. The lock is what stops two *processes* overlapping, for example a cron `tick` that is still going when the next one starts, or a button click during a tick.
 - A `tick` that finds the lock held prints who holds it, skips that run, and exits 0, so cron stays quiet and the next tick tries again.
@@ -358,7 +359,7 @@ A loop that differs only by cadence or label is a config change. A loop that che
 Only these:
 
 - **Cron**, every 15 minutes: `scripts/cron-tick.sh` runs `tick`, which runs every loop that is due and records its result. This is the only automatic trigger. Nothing runs in the background otherwise, and nothing runs while the machine sleeps. Loops catch up at the next tick after it wakes.
-- **You, by hand**: `node src/cli.mjs tick`, `node src/cli.mjs health --cluster <name>`, or **Run a health check now** on the dashboard. These ignore the schedule and its stamp, but they share the loop lock, so a hand run and cron never overlap.
+- **You, by hand**: `node src/cli.mjs tick`, `node src/cli.mjs health --cluster <name>`, or **↻** on the environment's card on the dashboard. These ignore the schedule and its stamp, but they share the loop lock, so a hand run and cron never overlap.
 
 A loop is due when `every` has elapsed since its last successful run (up to a minute early is allowed, so cron jitter cannot skip one), or, for `dailyAt`, once the time has passed and it has not run since. A run whose cluster could not be read is not stamped, so it is retried at the next tick.
 
@@ -652,7 +653,7 @@ Treat the Model section as a restatement. The sections above it are the facts. I
 
 The default system message is: "You are a Kafka SRE note taker. Restate only the observations you are given. If a check was not run, say it was not run. Do not invent kubectl flags, Kafka configs, offsets, or remediation commands." It is the one guardrail keeping the model a note-taker rather than an advisor, since this CLI gives it no tools either way.
 
-Set `LOCAL_LLM_SYSTEM_PROMPT` to replace it, for every call `src/llm.mjs` makes (the CLI's `triage`/`health`/`tick` summarizer and the dashboard's "Run a health check now"):
+Set `LOCAL_LLM_SYSTEM_PROMPT` to replace it, for every call `src/llm.mjs` makes (the CLI's `triage`/`health`/`tick` summarizer and the dashboard's ↻ health check):
 
 ```bash
 export LOCAL_LLM_SYSTEM_PROMPT="You are a terse Kafka SRE assistant. One sentence per fact. Never suggest a command."

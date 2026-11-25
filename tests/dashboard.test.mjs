@@ -536,7 +536,7 @@ test("runConnectAction runs the configured command for one environment and recor
   );
 });
 
-test("collectStatus lists only environments with a connect command, and the page hides the form otherwise", async () => {
+test("collectStatus lists only environments with a connect command, and only their cards get a Reconnect icon", async () => {
   const paths = await fixture();
   await writeFile(paths.configPath, JSON.stringify({
     environments: [
@@ -546,14 +546,51 @@ test("collectStatus lists only environments with a connect command, and the page
   }), "utf8");
   const status = await collectStatus({ ...paths, now: NOW, env: {}, fetchImpl: async () => { throw new Error("quiet"); } });
   assert.deepEqual(status.connectableEnvironments, ["stg"]);
-  assert.match(renderDashboard(status), /<form id="connect-form"/);
+  const html = renderDashboard(status);
+  assert.match(html, /class="icon-btn connect-btn" data-environment="stg"/, "stg has a connect command");
+  assert.equal(/connect-btn" data-environment="demo"/.test(html), false, "demo has none, so no icon");
+  assert.match(html, /class="icon-btn check-btn" data-environment="stg"/, "every environment can be checked");
+  assert.match(html, /class="icon-btn check-btn" data-environment="demo"/);
 
   await writeFile(paths.configPath, JSON.stringify({
     environments: [{ name: "demo", kubeContext: "kind-strimzi" }],
   }), "utf8");
   const plain = await collectStatus({ ...paths, now: NOW, env: {}, fetchImpl: async () => { throw new Error("quiet"); } });
   assert.deepEqual(plain.connectableEnvironments, []);
-  assert.equal(renderDashboard(plain).includes('<form id="connect-form"'), false);
+  const plainHtml = renderDashboard(plain);
+  assert.equal(plainHtml.includes("connect-btn\" data-environment"), false, "no environment has one, so there is no Reconnect icon at all");
+  assert.match(plainHtml, /class="icon-btn check-btn" data-environment="demo"/);
+});
+
+test("the Actions pane is gone: a check and a reconnect are icons on each environment's card", async () => {
+  const paths = await fixture();
+  await writeFile(paths.configPath, JSON.stringify({
+    environments: [
+      { name: "stg", kubeContext: "stg-ctx", connect: { command: "/opt/activate.sh" } },
+      { name: "demo", kubeContext: "kind-strimzi" },
+    ],
+  }), "utf8");
+  const status = await collectStatus({ ...paths, now: NOW, env: {}, fetchImpl: async () => { throw new Error("quiet"); } });
+  const html = renderDashboard(status);
+  for (const gone of ["<h2>Actions</h2>", 'id="check-form"', 'id="connect-form"', '<select name="cluster"', "Run a health check now</button>"]) {
+    assert.equal(html.includes(gone), false, `${gone} is gone`);
+  }
+  // Each card has its own icons, inside its head, next to the environment's name.
+  const cards = html.match(/<article class="env [\s\S]*?<\/article>/g);
+  assert.equal(cards.length, 2);
+  const stg = cards.find((card) => card.includes("<h3>stg</h3>"));
+  const demo = cards.find((card) => card.includes("<h3>demo</h3>"));
+  assert.equal((stg.match(/class="icon-btn (check|connect)-btn"/g) ?? []).length, 2, "check and reconnect");
+  assert.equal((demo.match(/class="icon-btn (check|connect)-btn"/g) ?? []).length, 1, "check only");
+  assert.match(stg, /aria-label="Run a health check on stg"/, "an icon says what it does to a screen reader too");
+  assert.match(stg, /aria-label="Reconnect stg"/);
+  assert.match(stg, /title="Run a health check on stg now\. It reads the cluster only/);
+
+  // The script runs the right route for each, and its output has one place to go.
+  const script = [...html.matchAll(/<script>([\s\S]*?)<\/script>/g)].map((m) => m[1]).join("\n");
+  new Function(script);
+  assert.equal(script.includes('check ? "/api/check" : "/api/connect"'), true);
+  assert.match(html, /<div id="action-output" class="action-output" hidden>/);
 });
 
 test("POST /api/connect runs only the configured command and ignores one in the request", async () => {
@@ -702,14 +739,15 @@ test("the page never reloads itself; forms and their output sit outside the part
   assert.match(html, /<span data-live="updated">Updated /, "the header's time is a live part too");
   const regions = ["status", "loops", "knowledge", "drafts"];
   const swapped = regions.map((name) => liveRegion(html, name)).join("\n");
-  for (const kept of ['id="check-form"', 'id="connect-form"', 'id="check-result"', 'id="connect-result"']) {
+  for (const kept of ['id="action-output"', 'id="action-result"', 'id="copy-fallback"']) {
     assert.equal(swapped.includes(kept), false, `${kept} must not be replaced by a live update`);
     assert.equal(html.includes(kept), true, `${kept} is on the page`);
   }
   // The row buttons are inside a swapped part, so they must not rely on being bound one by one.
   assert.equal(liveRegion(html, "loops").includes('class="note-btn"'), true);
+  assert.equal(liveRegion(html, "loops").includes('class="icon-btn check-btn"'), true, "the check icon is on the card, which is swapped");
   assert.equal(/querySelectorAll\("\.note-btn"\)\.forEach/.test(html), false);
-  for (const delegated of ['[".note-btn", noteFinding]', '[".ack-btn", acknowledgeCause]', '[".unack-btn", liftAcknowledgement]', '["button[data-draft]", reviewDraft]']) {
+  for (const delegated of ['[".note-btn", noteFinding]', '[".check-btn", (button) => environmentAction(button, "check")]', '[".connect-btn", (button) => environmentAction(button, "connect")]', '[".ack-btn", acknowledgeCause]', '[".unack-btn", liftAcknowledgement]', '["button[data-draft]", reviewDraft]']) {
     assert.equal(html.includes(delegated), true, delegated);
   }
 });
