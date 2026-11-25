@@ -10,11 +10,14 @@ import {
   appendDecision,
   appendFlag,
   curateFlags,
+  digestSourceHash,
   dismissFlag,
   listOpenFlags,
   listPendingProposals,
   memoryPaths,
+  readDigests,
   scrub,
+  writeDigest,
   showMemory,
 } from "../src/memory.mjs";
 import { appendAck, listActiveAcks } from "../src/memory.mjs";
@@ -352,4 +355,37 @@ test("curate handles at most the limit it is given, says which are drafts, and l
   assert.deepEqual(second.map((item) => item.draft), [false, false], "steps a model wrote are not drafts");
   assert.equal((await listOpenFlags(dir)).filter((flag) => flag.status === "open").length, 0);
   assert.deepEqual(await curateFlags(dir, { now: NOW, noLlm: true, limit: 3 }), [], "nothing left to do");
+});
+
+test("a digest's hash changes with what it was written from, and with nothing else", () => {
+  const decision = { at: "2026-11-20T10:00:00.000Z", environment: "stg", title: "t", decision: "d", because: "b" };
+  const note = { at: "2026-11-21T10:00:00.000Z", environment: "", text: "a note" };
+  const base = digestSourceHash({ decisions: [decision], notes: [note] });
+  assert.equal(base, digestSourceHash({ decisions: [{ ...decision }], notes: [{ ...note }] }), "the same records, the same hash");
+  assert.match(base, /^[0-9a-f]{16}$/);
+  assert.notEqual(base, digestSourceHash({ decisions: [decision], notes: [] }), "a note less");
+  assert.notEqual(base, digestSourceHash({ decisions: [decision], notes: [note, { ...note, at: "2026-11-22T10:00:00.000Z", text: "another" }] }), "a note more");
+  assert.notEqual(base, digestSourceHash({ decisions: [decision], notes: [{ ...note, text: "a note, edited" }] }), "a note changed");
+  assert.notEqual(base, digestSourceHash({ decisions: [{ ...decision, decision: "other" }], notes: [note] }), "a decision changed");
+  assert.notEqual(base, digestSourceHash({ decisions: [{ ...decision, environment: "prod" }], notes: [note] }), "scoped to another environment");
+  assert.equal(digestSourceHash({}), digestSourceHash({ decisions: [], notes: [] }));
+});
+
+test("a digest is stored per environment, scrubbed and bounded, and replaced when written again", async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), "kafka-sre-digest-"));
+  assert.deepEqual(await readDigests(dir), {}, "none yet");
+  const first = await writeDigest(dir, "stg", { text: "  Stg connectors are read-only. The token is xoxb-1234567890-abcdef.  ", sourceHash: "aaaa", model: "m1", now: NOW });
+  assert.deepEqual([first.at, first.sourceHash, first.model], [NOW.toISOString(), "aaaa", "m1"]);
+  assert.equal(first.text.includes("xoxb-"), false, "scrubbed like any note");
+  assert.equal(first.text.startsWith("Stg connectors"), true, "trimmed");
+  await writeDigest(dir, "prod", { text: "Prod is read-only.", sourceHash: "bbbb", now: NOW });
+  assert.deepEqual(Object.keys(await readDigests(dir)).sort(), ["prod", "stg"]);
+  await writeDigest(dir, "stg", { text: "Newer.", sourceHash: "cccc", now: new Date(NOW.getTime() + 1000) });
+  const all = await readDigests(dir);
+  assert.deepEqual([all.stg.text, all.stg.sourceHash, all.prod.text], ["Newer.", "cccc", "Prod is read-only."], "one brief per environment, replaced");
+  assert.equal((await writeDigest(dir, "x", { text: "y".repeat(5000), sourceHash: "d" })).text.length, 1500, "bounded");
+  await assert.rejects(() => writeDigest(dir, "stg", { text: "   ", sourceHash: "e" }), /needs text/);
+  await assert.rejects(() => writeDigest(dir, "", { text: "t", sourceHash: "e" }), /one environment/);
+  await writeFile(path.join(dir, "digests.json"), "not json", "utf8");
+  assert.deepEqual(await readDigests(dir), {}, "a damaged file is no digests, not a crash");
 });

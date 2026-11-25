@@ -27,6 +27,8 @@ import {
   recordNote,
   notePacket,
   NOTE_SYSTEM_PROMPT,
+  digestPacket,
+  DIGEST_SYSTEM_PROMPT,
   extractSection,
 } from "../src/dashboard.mjs";
 import { decodePrefill } from "../src/debug.mjs";
@@ -1877,7 +1879,7 @@ test("no route answers a page on another origin or a rebinding host", async () =
   });
   try {
     const body = { environment: "stg", key: lines.key, cluster: "stg", kind: "gap", title: "t", detail: "d", reason: "r", file: "slack-A1-1.md" };
-    for (const route of ["/api/ack", "/api/unack", "/api/note", "/api/dismiss", "/api/llm", "/api/curate", "/api/suggest-note", "/api/review", "/api/check", "/api/connect", "/api/bundle", "/api/dig", "/api/debug"]) {
+    for (const route of ["/api/ack", "/api/unack", "/api/note", "/api/dismiss", "/api/llm", "/api/curate", "/api/suggest-note", "/api/digest", "/api/review", "/api/check", "/api/connect", "/api/bundle", "/api/dig", "/api/debug"]) {
       assert.equal(await post(route, body), 403, `${route} refuses a page on another origin`);
     }
     // Nothing happened: no acknowledgement, no note.
@@ -2346,4 +2348,105 @@ test("the note button opens a dialog with a Suggest button only when there is a 
     assert.match(html, /<dialog id="note-dialog"/, "the dialog is there for a plain note");
     assert.equal(html.includes('id="note-suggest"'), false, "but with no model there is nothing to suggest");
   });
+});
+
+test("a brief is written from one environment's records only, and the model is told to condense, not add", () => {
+  const packet = digestPacket({
+    environment: "stg",
+    decisions: [{ at: "2026-11-20T10:00:00.000Z", environment: "stg", title: "stg read-only", decision: "Do not restart them.", because: "Fixed upstream." }, { at: "2026-11-19T10:00:00.000Z", environment: "", title: "Diagnose first", decision: "Read before you change." }],
+    notes: [{ at: "2026-11-21T10:00:00.000Z", environment: "stg", text: "vt02-a is owned by team A,\nexpected until Friday." }],
+  });
+  assert.match(packet, /^Environment: stg/);
+  assert.match(packet, /- 2026-11-20 \[stg\]: stg read-only: Do not restart them\. Because Fixed upstream\./);
+  assert.match(packet, /- 2026-11-19 \[all environments\]: Diagnose first: Read before you change\./);
+  assert.match(packet, /- 2026-11-21 \[stg\]: vt02-a is owned by team A, expected until Friday\./, "a note is flattened to one line");
+  assert.match(digestPacket({ environment: "stg" }), /Decisions recorded \(oldest first\):\n- none\nNotes recorded \(oldest first\):\n- none/);
+  for (const rule of ["Use only what the records say", "say so when two records disagree", "Do not add advice, commands, causes, owners or dates", "at most six sentences"]) {
+    assert.equal(DIGEST_SYSTEM_PROMPT.includes(rule), true, rule);
+  }
+});
+
+test("a brief is written on request, kept, and only handed on with a cause while it matches the records", async () => {
+  const { paths, lines } = await bundleFixture();
+  await appendDecision(paths.memoryPath, { topic: "infra", title: "stg connectors read-only", decision: "Do not restart them.", because: "Fixed upstream.", environment: "stg" }, NOW);
+  await appendDecision(paths.memoryPath, { topic: "infra", title: "prod window", decision: "Changes only on Tuesdays.", because: "Change board.", environment: "prod" }, NOW);
+  await addAgentNote(paths.memoryPath, "vt02-a is owned by team A.", NOW, { environment: "stg" });
+  const model = stubModelServer({ answer: "Stg connectors are read-only and must not be restarted. vt02-a is owned by team A. The token is xoxb-1234567890-abcdef." });
+  const bundle = () => createBundle({ environment: "stg", key: lines.key, configPath: paths.configPath, memoryPath: paths.memoryPath, outboxPath: paths.outboxPath, now: NOW, execImpl: traceExec() });
+  await withDashboard(paths, { env: MODEL_ENV, fetchImpl: model.fetchImpl }, async ({ post, page }) => {
+    // Before a brief: the pane offers to write one, and the bundle has the records but no brief.
+    const before = await page();
+    assert.match(before, /<strong>stg<\/strong> <span class="dim">1 decision · 1 note<\/span>\s*<button type="button" class="ai-btn digest-btn" data-environment="stg"[^>]*>✦ Write a brief<\/button>/);
+    assert.equal((await bundle()).markdown.includes("Brief, written by a model"), false);
+
+    const ok = await post("/api/digest", { environment: "stg" });
+    assert.equal(ok.status, 200, JSON.stringify(ok.body));
+    assert.match(ok.body.text, /^Stg connectors are read-only and must not be restarted\./);
+    assert.equal(ok.body.text.includes("xoxb-"), false, "scrubbed");
+    const sent = model.calls[0].body;
+    assert.equal(sent.messages[0].content, DIGEST_SYSTEM_PROMPT);
+    assert.equal(sent.max_tokens, 400);
+    assert.match(sent.messages[1].content, /stg connectors read-only/);
+    assert.match(sent.messages[1].content, /vt02-a is owned by team A/);
+    assert.equal(sent.messages[1].content.includes("prod window"), false, "another environment's record is not shown to the model");
+
+    // Now it is kept, shown as up to date, and goes with a cause.
+    const fresh = await page();
+    assert.match(fresh, /<span class="badge badge-ok"[^>]*>up to date · [^<]+<\/span>/);
+    assert.match(fresh, /<p class="digest-text">Stg connectors are read-only/);
+    assert.match(fresh, />✦ Refresh<\/button>/);
+    assert.match((await bundle()).markdown, /Brief, written by a model from the records and so to be checked against them: Stg connectors are read-only/);
+
+    // Something is recorded after it: the brief is out of date, marked so, and no longer handed on.
+    await addAgentNote(paths.memoryPath, "A second note about stg.", new Date(NOW.getTime() + 60_000), { environment: "stg" });
+    const stale = await page();
+    assert.match(stale, /<span class="badge badge-warn"[^>]*>out of date · [^<]+<\/span>/);
+    assert.match(stale, /<p class="digest-text stale">/);
+    const staleBundle = (await bundle()).markdown;
+    assert.equal(staleBundle.includes("Brief, written by a model"), false, "an out-of-date brief is not handed on");
+    assert.match(staleBundle, /A second note about stg/, "the records themselves still are");
+
+    // A note for another environment does not make it stale; refreshing makes it current again.
+    await addAgentNote(paths.memoryPath, "A note about prod only.", new Date(NOW.getTime() + 120_000), { environment: "prod" });
+    assert.match(await page(), /out of date/);
+    assert.equal((await post("/api/digest", { environment: "stg" })).status, 200);
+    assert.match(await page(), /up to date/);
+    assert.match((await bundle()).markdown, /Brief, written by a model/);
+  });
+});
+
+test("a brief is refused with nothing recorded, with no model, or when the model does not answer, and stores nothing", async () => {
+  const { paths } = await bundleFixture();
+  const model = stubModelServer();
+  await withDashboard(paths, { env: MODEL_ENV, fetchImpl: model.fetchImpl }, async ({ post, page }) => {
+    const nothing = await post("/api/digest", { environment: "stg" });
+    assert.equal(nothing.status, 400);
+    assert.match(nothing.body.reason, /Nothing has been recorded for stg yet/);
+    assert.equal(model.calls.length, 0, "no records, so the model is not asked");
+    assert.equal((await post("/api/digest", { environment: "ghost" })).status, 400);
+    assert.match((await post("/api/digest", { environment: "*" })).body.reason, /about one environment/);
+    assert.match(await page(), /Nothing is recorded yet to brief\./);
+  });
+  await addAgentNote(paths.memoryPath, "something to brief", NOW, { environment: "stg" });
+  const down = stubModelServer({ fail: true });
+  await withDashboard(paths, { env: MODEL_ENV, fetchImpl: down.fetchImpl }, async ({ post }) => {
+    const failed = await post("/api/digest", { environment: "stg" });
+    assert.equal(failed.status, 502);
+    assert.match(failed.body.reason, /Local model was not reached/);
+    assert.deepEqual(await readFileRaw(path.join(paths.memoryPath, "digests.json"), "utf8").catch(() => "none"), "none", "a failed attempt stores nothing");
+  });
+  await withDashboard(paths, { env: {}, fetchImpl: async () => { throw new Error("quiet"); } }, async ({ post, page }) => {
+    assert.match((await post("/api/digest", { environment: "stg" })).body.reason, /No model is configured/);
+    assert.equal((await page()).includes('class="ai-btn digest-btn"'), false, "no model, no button; the records are still listed");
+    assert.match(await page(), /<strong>stg<\/strong> <span class="dim">0 decisions · 1 note<\/span>/);
+  });
+});
+
+test("the brief button is wired in the page script", async () => {
+  const paths = await fixture();
+  const status = await collectStatus({ ...paths, now: NOW, env: {}, fetchImpl: async () => { throw new Error("quiet"); } });
+  const html = renderDashboard(status);
+  const script = [...html.matchAll(/<script>([\s\S]*?)<\/script>/g)].map((m) => m[1]).join("\n");
+  new Function(script);
+  for (const needle of ['route: "/api/digest"', '[".digest-btn", writeBrief]']) assert.equal(script.includes(needle), true, needle);
 });
