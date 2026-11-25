@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { access, appendFile, mkdir, readdir, readFile, rename, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { summarize } from "./llm.mjs";
@@ -61,6 +62,7 @@ export function memoryPaths(dir) {
     agent: path.join(dir, "agent.md"),
     flags: path.join(dir, "flags.jsonl"),
     acks: path.join(dir, "acks.jsonl"),
+    digests: path.join(dir, "digests.json"),
     proposals: path.join(dir, "proposals"),
   };
 }
@@ -610,4 +612,39 @@ export async function listActiveAcks(dir, now = new Date()) {
     latest.set(`${row.environment}\u0000${row.key}`, row);
   }
   return [...latest.values()].filter((row) => row.action === "ack" && Date.parse(row.until) > now.getTime());
+}
+
+// A digest is a model's short brief of what is recorded about one environment. It
+// is kept with a hash of the records it was written from, so it can be told apart
+// from one that no longer matches them: a note added since makes it out of date,
+// and an out-of-date brief is never handed on as if it were current.
+export function digestSourceHash({ decisions = [], notes = [] }) {
+  const canonical = JSON.stringify({
+    d: decisions.map((row) => [row.at ?? "", row.environment ?? "", row.title ?? "", row.decision ?? "", row.because ?? ""]),
+    n: notes.map((row) => [row.at ?? "", row.environment ?? "", row.text ?? ""]),
+  });
+  return createHash("sha256").update(canonical).digest("hex").slice(0, 16);
+}
+
+export async function readDigests(dir) {
+  try {
+    const value = JSON.parse(await readFile(memoryPaths(dir).digests, "utf8"));
+    return value && typeof value === "object" && !Array.isArray(value) ? value : {};
+  } catch {
+    return {};
+  }
+}
+
+export async function writeDigest(dir, environment, { text, sourceHash, model = "", now = new Date() }) {
+  const clean = redactSecrets(text).trim().slice(0, 1500);
+  if (!clean) throw new Error("A digest needs text.");
+  if (!environment || typeof environment !== "string") throw new Error("A digest is for one environment.");
+  const digests = await readDigests(dir);
+  digests[environment] = { at: now.toISOString(), text: clean, sourceHash, model: String(model).slice(0, 80) };
+  const file = memoryPaths(dir).digests;
+  await mkdir(path.dirname(file), { recursive: true });
+  const tmp = `${file}.tmp`;
+  await writeFile(tmp, `${JSON.stringify(digests, null, 2)}\n`, "utf8");
+  await rename(tmp, file);
+  return digests[environment];
 }

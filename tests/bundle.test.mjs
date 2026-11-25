@@ -242,3 +242,24 @@ test("a note for one environment says so in the bundle, and one for none does no
   assert.match(text, /- Note, 2026-11-21, stg: Owned by team A\./);
   assert.match(text, /- Note, 2026-11-20: Read the deepest cause first\./);
 });
+
+test("a fresh brief goes first in the recorded context, said to be a model's, with the records after it", () => {
+  const context = {
+    brief: "Stg connectors are read-only. The data team owns the BigQuery tables.",
+    decisions: [{ at: "2026-11-20T10:00:00.000Z", environment: "stg", title: "stg read-only", decision: "Do not restart them." }],
+    notes: [],
+  };
+  const text = buildBundle({ environment: ENV, group: GROUP([line("vt02-a", "east-connect-sink")]), totalFindings: 1, check: null, stack: null, context });
+  const section = text.slice(text.indexOf("## Recorded context"), text.indexOf("## Affected objects"));
+  assert.match(section, /Brief, written by a model from the records and so to be checked against them: Stg connectors are read-only\./);
+  assert.ok(section.indexOf("Brief, written by a model") < section.indexOf("- Decision, 2026-11-20"), "the brief comes before the records it summarizes");
+
+  // Only a brief, with no records left to show, is still a section.
+  assert.match(buildBundle({ environment: ENV, group: GROUP([line("a", "east-connect-sink")]), totalFindings: 1, check: null, stack: null, context: { brief: "Only a brief." } }), /## Recorded context[\s\S]*Brief, written by a model/);
+  // No brief, none shown; a secret or a long one is handled like the rest of the bundle.
+  assert.equal(buildBundle({ environment: ENV, group: GROUP([line("a", "east-connect-sink")]), totalFindings: 1, check: null, stack: null, context: { brief: "  " } }).includes("Brief,"), false);
+  const noisy = buildBundle({ environment: ENV, group: GROUP([line("a", "east-connect-sink")]), totalFindings: 1, check: null, stack: null, context: { brief: `token xoxb-1234567890-abcdef ${"long ".repeat(200)}` } });
+  const briefLine = noisy.split("\n").find((l) => l.startsWith("Brief,"));
+  assert.equal(briefLine.includes("xoxb-"), false);
+  assert.equal(briefLine.endsWith("…"), true);
+});

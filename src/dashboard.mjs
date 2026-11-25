@@ -20,6 +20,7 @@ import {
   appendAction,
   addAgentNote,
   curateFlags,
+  digestSourceHash,
   dismissFlag,
   listActiveAcks,
   listOpenFlags,
@@ -27,8 +28,10 @@ import {
   memoryPaths,
   readAgent,
   readJournal,
+  readDigests,
   readRecentActions,
   redactSecrets,
+  writeDigest,
 } from "./memory.mjs";
 import { evaluateSchedules, resolveSchedules } from "./schedule.mjs";
 import { formatWarsaw, isOverdue, nextDueAt, relativeAge, warsawClock } from "./time.mjs";
@@ -581,6 +584,7 @@ export async function collectStatus(options = {}) {
       how: llm.how,
       error: llm.error,
     },
+    digests: await digestsStatus(memoryPath, [...new Set(loops.map((loop) => loop.environment))]),
     slack,
     slackSource,
     drafts,
@@ -826,6 +830,53 @@ export function notePacket({ environment, lines, context = {} }) {
   return out.join("\n");
 }
 
+// All that applies to one environment, oldest first, as far back as a brief reads:
+// its own decisions and notes, and those that name none.
+const DIGEST_RECORDS = 40;
+async function recordsFor(memoryPath, scope) {
+  const paths = memoryPaths(memoryPath);
+  const applies = (row) => !row.environment || row.environment === scope;
+  return {
+    decisions: (await readJournal(paths.decisions)).filter(applies).slice(-DIGEST_RECORDS),
+    notes: parseAgentNotes(await readAgent(paths.agent)).filter(applies).slice(-DIGEST_RECORDS),
+  };
+}
+
+// The instructions for a brief. It condenses; it does not add. A brief is kept
+// and handed on with a cause, so it is held to what the records say.
+export const DIGEST_SYSTEM_PROMPT = "You condense an operator's recorded decisions and notes about one Kafka environment into a short brief for whoever investigates a problem there next. Use only what the records say. Keep what was decided apart from what was merely noted, and say so when two records disagree. Do not add advice, commands, causes, owners or dates that the records do not give. Write at most six sentences.";
+
+export function digestPacket({ environment, decisions = [], notes = [] }) {
+  return [
+    `Environment: ${environment}`,
+    "Decisions recorded (oldest first):",
+    ...(decisions.length ? decisions.map((row) => `- ${String(row.at ?? "").slice(0, 10)}${row.environment ? ` [${row.environment}]` : " [all environments]"}: ${oneLineText(`${row.title}: ${row.decision}${row.because ? ` Because ${row.because}` : ""}`, 400)}`) : ["- none"]),
+    "Notes recorded (oldest first):",
+    ...(notes.length ? notes.map((row) => `- ${String(row.at ?? "").slice(0, 10)}${row.environment ? ` [${row.environment}]` : " [all environments]"}: ${oneLineText(row.text, 400)}`) : ["- none"]),
+    "Write the brief.",
+  ].join("\n");
+}
+
+// For the Knowledge pane: each environment's records, and its brief if there is
+// one, with whether that brief still matches them.
+async function digestsStatus(memoryPath, environmentNames) {
+  if (!memoryPath || !(await readable(memoryPath))) return [];
+  const stored = await readDigests(memoryPath);
+  const rows = [];
+  for (const environment of environmentNames) {
+    const records = await recordsFor(memoryPath, environment);
+    const digest = stored[environment];
+    if (!records.decisions.length && !records.notes.length && !digest) continue;
+    rows.push({
+      environment,
+      decisions: records.decisions.length,
+      notes: records.notes.length,
+      digest: digest ? { at: digest.at, text: digest.text, fresh: digest.sourceHash === digestSourceHash(records) } : null,
+    });
+  }
+  return rows;
+}
+
 // Where the Slack source is set: beside the environments file, unless told.
 function slackConfigPathFor(paths) {
   if (paths.slackConfigPath) return paths.slackConfigPath;
@@ -923,6 +974,8 @@ export async function createBundle(options) {
   }
   const proposals = group.kind === "Disk" ? extractSection(await readReportText(latest.ref), "## Proposed actions") : [];
   const context = await recentKnowledge(memoryPath, name);
+  const digest = (await readDigests(memoryPath))[name];
+  if (digest && digest.sourceHash === digestSourceHash(await recordsFor(memoryPath, name))) context.brief = digest.text;
   const markdown = buildBundle({ environment, group, totalFindings: findings.length, check: { at: latest.at, report: reportName(latest.ref, options.outboxPath) }, stack, proposals, context, now: when });
   return { markdown, bytes: Buffer.byteLength(markdown), objects: group.lines.length, stack: stack ? { ok: stack.ok, reason: stack.reason ?? "" } : null };
 }
@@ -1210,6 +1263,12 @@ const DASHBOARD_STYLE = `
     .note-dialog textarea { width: 100%; margin-top: .5rem; resize: vertical; font: inherit; font-size: .92rem; }
     .note-actions { display: flex; gap: .5rem; align-items: center; margin-top: .6rem; }
     .note-actions .spacer { flex: 1; }
+    .digest { padding: .55rem 0; border-bottom: 1px solid var(--border); }
+    .digest:last-child { border-bottom: none; }
+    .digest-head { display: flex; flex-wrap: wrap; align-items: center; gap: .3rem .6rem; }
+    .digest-head .ai-btn { margin-left: auto; }
+    .digest-text { margin: .35rem 0 0; font-size: .88rem; }
+    .digest-text.stale { color: var(--muted); }
     .pane-actions { margin: .2rem 0 .6rem; }
     .ai-btn { font-size: .8rem; padding: .3rem .75rem; border-radius: 9px; color: var(--accent); border-color: var(--accent); background: var(--accent-bg); }
     .env-actions { display: inline-flex; gap: .3rem; margin-left: .35rem; }
@@ -1514,6 +1573,17 @@ export function renderDashboard(status) {
   const noteItems = (status.notes ?? []).length
     ? status.notes.map((row) => `<li><span class="dim">${escapeHtml(String(row.at).slice(0, 10))}${row.environment ? ` · ${escapeHtml(row.environment)}` : ""}</span> ${escapeHtml(row.text)}</li>`).join("")
     : '<li class="dim">No notes yet. Leave one with ✎ on a finding, or <code>node src/cli.mjs memory agent --add &quot;text&quot;</code>.</li>';
+  const digestItems = (status.digests ?? []).length
+    ? status.digests.map((row) => {
+      const badge = !row.digest ? "" : row.digest.fresh
+        ? `<span class="badge badge-ok" title="Written from the records as they are now.">up to date · ${escapeHtml(relativeAge(row.digest.at, now) || row.digest.at)}</span>`
+        : `<span class="badge badge-warn" title="Something was recorded or changed after this was written, so it is not handed on with a cause until it is refreshed.">out of date · ${escapeHtml(relativeAge(row.digest.at, now) || row.digest.at)}</span>`;
+      const button = status.llm?.available && (row.decisions || row.notes)
+        ? ` <button type="button" class="ai-btn digest-btn" data-environment="${escapeHtml(row.environment)}" title="The model condenses ${escapeHtml(row.environment)}'s recorded decisions and notes into a short brief. It is kept, and goes with that environment's causes while it matches the records.">✦ ${row.digest ? "Refresh" : "Write a brief"}</button>`
+        : "";
+      return `<div class="digest"><div class="digest-head"><strong>${escapeHtml(row.environment)}</strong> <span class="dim">${row.decisions} decision${row.decisions === 1 ? "" : "s"} · ${row.notes} note${row.notes === 1 ? "" : "s"}</span> ${badge}${button}</div>${row.digest ? `<p class="digest-text${row.digest.fresh ? "" : " stale"}">${escapeHtml(row.digest.text)}</p>` : ""}</div>`;
+    }).join("")
+    : '<p class="dim">Nothing is recorded yet to brief.</p>';
   const proposalRows = (status.proposals ?? []).length
     ? status.proposals.map((row) => `<tr><td>${escapeHtml(row.id)}</td><td>${escapeHtml(row.target || "-")}</td><td>${escapeHtml(row.title)}</td><td>${dismissButton(row.id, "Put this proposal aside without accepting it. The file is moved to memory/proposals/dismissed/, not deleted.")}</td></tr>`).join("")
     : `<tr><td colspan="4">No pending proposals.</td></tr>`;
@@ -1612,6 +1682,8 @@ export function renderDashboard(status) {
         <ul class="knowledge-list">${decisionItems}</ul>
         <h3>Notes</h3>
         <ul class="knowledge-list">${noteItems}</ul>
+        <h3>Briefs</h3>
+        ${digestItems}
       </div>
     </div>
     <p class="meta">Leave a note with ✎ on a finding: it is kept for that environment and goes along when you hand one of its causes to an agent. Decisions and skill flags come from the command line (<code>node src/cli.mjs memory</code>).</p>
@@ -1761,6 +1833,17 @@ export function renderDashboard(status) {
         endAction();
         liveUpdate();
       }
+    }
+    function writeBrief(button) {
+      const environment = button.getAttribute("data-environment") || "";
+      const title = "Brief · " + environment;
+      return modelAction(button, {
+        title,
+        working: \`Writing a brief of what is recorded for \${environment}…\`,
+        route: "/api/digest",
+        body: { environment },
+        describe: (result) => showAction(title, "Brief written. It is kept, and goes with this environment's causes while it matches the records.", "ok", result.text),
+      });
     }
     function curateWithModel(button) {
       return modelAction(button, {
@@ -2033,6 +2116,7 @@ export function renderDashboard(status) {
     const DELEGATED = [
       [".note-btn", noteFinding],
       [".curate-btn", curateWithModel],
+      [".digest-btn", writeBrief],
       [".check-btn", (button) => environmentAction(button, "check")],
       [".connect-btn", (button) => environmentAction(button, "connect")],
       [".dismiss-btn", dismissKnowledge],
@@ -2422,6 +2506,42 @@ export function createDashboardServer(options) {
         } catch (error) {
           res.writeHead(error.status ?? 400, { "content-type": "application/json" });
           res.end(JSON.stringify({ ok: false, reason: error.message || "could not suggest a note" }));
+        }
+        return;
+      }
+      if (req.method === "POST" && url.pathname === "/api/digest") {
+        let body;
+        try {
+          body = await readJsonBody(req, MAX_BODY_BYTES);
+        } catch (error) {
+          res.writeHead(error.status ?? 400, { "content-type": "application/json" });
+          res.end(JSON.stringify({ ok: false, reason: error.message }));
+          return;
+        }
+        try {
+          const result = await withModel(async () => {
+            const profile = await modelForTask(paths, options.env ?? process.env);
+            const environment = await assertKnownEnvironment(paths.configPath, body.environment);
+            if (!environment) throw Object.assign(new Error("A brief is about one environment."), { status: 400 });
+            const records = await recordsFor(paths.memoryPath, environment);
+            if (!records.decisions.length && !records.notes.length) {
+              throw Object.assign(new Error(`Nothing has been recorded for ${environment} yet, so there is nothing to brief.`), { status: 400 });
+            }
+            const answer = await summarize(digestPacket({ environment, ...records }), taskModelOptions(profile, { systemPrompt: DIGEST_SYSTEM_PROMPT, maxTokens: 400, fetchImpl: options.fetchImpl }));
+            if (!answer.used || !answer.text.trim()) throw Object.assign(new Error(answer.reason || "The model did not answer."), { status: 502 });
+            const saved = await writeDigest(paths.memoryPath, environment, {
+              text: answer.text,
+              sourceHash: digestSourceHash(records),
+              model: profile.model,
+              now: options.now?.() ?? new Date(),
+            });
+            return { text: saved.text, at: saved.at };
+          });
+          res.writeHead(200, { "content-type": "application/json" });
+          res.end(JSON.stringify({ ok: true, ...result }));
+        } catch (error) {
+          res.writeHead(error.status ?? 400, { "content-type": "application/json" });
+          res.end(JSON.stringify({ ok: false, reason: error.message || "could not write the brief" }));
         }
         return;
       }
