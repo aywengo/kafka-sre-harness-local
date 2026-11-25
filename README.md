@@ -13,6 +13,7 @@ Node.js 20 or newer. No npm dependencies.
 
 - [Quick start](docs/quick-start.md) — example triage, no cluster and no model
 - [How-to](docs/how-to.md) — environments, cron, channels, Pi, and the OpenCode / Claude Code skill
+- [Runbooks](docs/runbooks.md) — procedures for a finding, and the examples that ship
 - [oMLX](docs/omlx.md) — Mac MLX server for Pi and the CLI summarizer
 - [FAQ](docs/faq.md)
 - [Architecture](docs/architecture.md)
