@@ -786,9 +786,9 @@ async function debugStatus(file, paths) {
 }
 
 // A page on another origin can send this server a POST (a simple form post, or
-// DNS rebinding) without the user's knowledge. Dig starts a process, so it only
-// answers requests whose Host is this server's own loopback address and whose
-// Origin, when the browser sends one, is the same.
+// DNS rebinding) without the user's knowledge. So the server only answers requests
+// whose Host is its own loopback address and whose Origin, when the browser sends
+// one, is the same. It is checked once, for every request, before any route runs.
 export function isSameOriginRequest(req, host, port) {
   const own = new Set([`${host}:${port}`, `127.0.0.1:${port}`, `localhost:${port}`, `[::1]:${port}`]);
   if (!own.has(String(req.headers.host ?? ""))) return false;
@@ -1877,6 +1877,16 @@ export function createDashboardServer(options) {
   const server = http.createServer(async (req, res) => {
     try {
       const url = new URL(req.url || "/", `http://${host}`);
+      // A page on another site can send this server a POST (a cross-site form post
+      // needs no permission, and the body is read as JSON whatever its content
+      // type) to acknowledge a cause, run the connect command, or start a check;
+      // and a rebinding hostname can read what it serves. Neither is the person at
+      // the dashboard, so nothing is answered unless the request is the page's own.
+      if (!isSameOriginRequest(req, host, server.address().port)) {
+        res.writeHead(403, { "content-type": "application/json" });
+        res.end(JSON.stringify({ ok: false, reason: "The dashboard only answers its own page." }));
+        return;
+      }
       if (req.method === "GET" && (url.pathname === "/" || url.pathname === "/index.html")) {
         const status = await collectStatus({ ...paths, now: options.now?.() ?? new Date(), env: options.env, fetchImpl: options.fetchImpl, startedAt });
         const body = renderDashboard(status);

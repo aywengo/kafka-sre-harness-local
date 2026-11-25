@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import http from "node:http";
 import { mkdtemp, mkdir, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -1796,4 +1797,44 @@ test("turning Slack off in config hides the whole panel, whatever else is set", 
   // Taking the line out turns it back on.
   await writeFile(slackFile, JSON.stringify({}), "utf8");
   assert.match((await render()).html, /<h2>Slack drafts<\/h2>/);
+});
+
+test("no route answers a page on another origin or a rebinding host", async () => {
+  const { paths, lines } = await bundleFixture();
+  const server = createDashboardServer({ host: "127.0.0.1", paths, ...QUIET, now: () => NOW, startedAt: null, execImpl: traceExec() });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const { port } = server.address();
+  const foreign = { "content-type": "text/plain", origin: "https://evil.example" };
+  // text/plain is what a cross-site form or fetch can send without any permission.
+  const post = async (route, body) => (await fetch(`http://127.0.0.1:${port}${route}`, { method: "POST", headers: foreign, body: JSON.stringify(body) })).status;
+  // fetch cannot set Host, so a rebinding request is made with http directly.
+  const withHost = (hostHeader, route = "/") => new Promise((resolve, reject) => {
+    const req = http.request({ host: "127.0.0.1", port, path: route, headers: { Host: hostHeader } }, (res) => { res.resume(); res.on("end", () => resolve(res.statusCode)); });
+    req.on("error", reject);
+    req.end();
+  });
+  try {
+    const body = { environment: "stg", key: lines.key, cluster: "stg", kind: "gap", title: "t", detail: "d", reason: "r", file: "slack-A1-1.md" };
+    for (const route of ["/api/ack", "/api/unack", "/api/flag", "/api/review", "/api/check", "/api/connect", "/api/bundle", "/api/dig", "/api/debug"]) {
+      assert.equal(await post(route, body), 403, `${route} refuses a page on another origin`);
+    }
+    // Nothing happened: no acknowledgement, no flag.
+    assert.equal((await listActiveAcks(paths.memoryPath, NOW)).length, 0, "the acknowledgement was not recorded");
+    assert.equal((await listOpenFlags(paths.memoryPath)).length, 0, "the flag was not recorded");
+
+    // The page itself still works, with or without an Origin header.
+    assert.equal((await fetch(`http://127.0.0.1:${port}/`)).status, 200);
+    assert.equal(await post.call(null, "/api/flag", { kind: "gap", title: "t", detail: "d" }), 403);
+    const own = await fetch(`http://127.0.0.1:${port}/api/flag`, { method: "POST", headers: { "content-type": "application/json", origin: `http://127.0.0.1:${port}` }, body: JSON.stringify({ kind: "gap", title: "t", detail: "d" }) });
+    assert.equal(own.status, 200, "the page's own request is answered");
+
+    // A rebinding hostname cannot read the page or the status either.
+    assert.equal(await withHost(`evil.example:${port}`), 403);
+    assert.equal(await withHost(`evil.example:${port}`, "/api/status"), 403);
+    assert.equal(await withHost("127.0.0.1:9999"), 403, "the right name on the wrong port");
+    assert.equal(await withHost(`localhost:${port}`), 200);
+    assert.equal((await fetch(`http://127.0.0.1:${port}/`, { headers: { origin: "https://evil.example" } })).status, 403, "a cross-origin read is refused too");
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+  }
 });
