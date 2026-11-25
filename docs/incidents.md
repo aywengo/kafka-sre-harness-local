@@ -13,6 +13,96 @@ How the harness helps from the first warning to the lesson afterwards, what it d
 | Communicate | Local drafts of replies from live facts, a short alert message | [Slack drafts](how-to.md#listen-to-slack-and-draft-a-reply) |
 | Learn | Decisions, notes, flags and acknowledgements kept with the environment | [Knowledge](how-to.md#knowledge-and-memory-in-the-dashboard) |
 
+## The flow
+
+Green is built and in the repository. Amber with a dashed edge is proposed and not built. Blue is a person's judgement or action. The harness never takes a step in the blue boxes for you.
+
+```mermaid
+flowchart TD
+    subgraph DETECT["1 · Detect"]
+        cron["cron tick, every 15 min"]
+        loops["loops read one environment each<br/>health, connectors, pods, disk, registry"]
+        forecast["disk forecast<br/>projected below the minimum in N hours"]
+        follow["follow-up loop runs after its parent<br/>finds something new"]
+        lag["consumer lag, DLQ growth, partition health<br/>from a read-only Kafka client"]
+        cron --> loops
+        loops --> forecast
+        loops --> follow
+        lag -.-> loops
+    end
+
+    report["a user report, a page,<br/>or a Slack message"]
+    alert["alert: one short message to Slack, Teams or email<br/>only for new findings, or an unreadable environment"]
+    loops --> alert
+    forecast --> alert
+    follow --> alert
+
+    subgraph TRIAGE["2 · Triage"]
+        card["dashboard card per loop<br/>causes grouped, new against old"]
+        known{"known and<br/>acknowledged?"}
+        ack["acknowledge with a reason and an owner<br/>quiet for 7 days"]
+        open["open an incident<br/>owner, start time, timeline"]
+        card --> known
+        known -->|yes| ack
+        known -->|no| open
+    end
+    alert --> card
+    report --> card
+
+    subgraph DIAGNOSE["3 · Diagnose, read only"]
+        rb["runbooks --match finding<br/>Check steps, each through the write gate"]
+        agent["hand one cause to an agent<br/>Copy, Dig, Pi, Claude, OpenCode"]
+        found{"cause found?"}
+        rb --> agent
+        agent --> found
+        found -->|"no, widen the check"| rb
+    end
+    open --> rb
+
+    subgraph ACT["4 · Decide and act, the operator only"]
+        decide["decide from the runbook's Decide table"]
+        change["make the change<br/>the gate holds it on ask, refuses it on read-only"]
+        verify["the next check shows it resolved"]
+        decide --> change
+        change --> verify
+    end
+    found -->|yes| decide
+    found -->|"stuck"| escalate["escalate to the owner of the system"]
+    escalate --> decide
+    verify -->|"still failing"| rb
+
+    subgraph COMMS["5 · Communicate"]
+        draft["Slack draft reply from live facts<br/>left for a person to send"]
+        status["status update drawn from the timeline"]
+    end
+    open --> draft
+    open -.-> status
+
+    subgraph LEARN["6 · Learn"]
+        record["record a note, a decision or a flag<br/>scoped to the environment"]
+        newrb["a flag becomes a runbook or a skill"]
+        summary["post-incident summary<br/>drafted from the timeline, edited by a person"]
+        record --> newrb
+        record -.-> summary
+    end
+    verify -->|resolved| record
+    newrb --> rb
+
+    classDef built fill:#e0f5ec,stroke:#0e9f6e,color:#0b3d2e
+    classDef proposed fill:#fff4d6,stroke:#d9a400,stroke-dasharray:5 3,color:#4a3800
+    classDef person fill:#eef1ff,stroke:#3d5afe,color:#1a2370
+    class cron,loops,forecast,follow,alert,card,ack,rb,agent,verify,draft,record,newrb built
+    class lag,open,status,summary proposed
+    class report,known,found,decide,change,escalate person
+```
+
+How to read it:
+
+- **Detect to triage.** Loops feed alerts and the dashboard. A person's report enters at triage too, because a symptom a user sees is as good a start as a finding.
+- **The loop inside diagnose.** A cause that is not found, or a fix that does not hold, goes back to the runbook's Check with a wider look, not forward to a guess. A stuck diagnosis is handed to the owner of the system, who then decides.
+- **Only a person crosses into act.** The harness proposes and reads. The change, and the decision to make it, are the operator's, through the write gate.
+- **What is proposed.** Reading consumer lag and partition health through a read-only Kafka client, an incident that ties the pieces into one timeline, and the status update and post-incident summary drawn from that timeline. Everything else in green exists today.
+
 ## 1. Detect, before anyone is paged
 
 Cron runs `tick` every 15 minutes, and `tick` runs the loops that are due. A loop reads one environment: the whole health check by default, or a narrower `check` (`connectors`, `pods`, `disk`, `registry`) that can run more often.
