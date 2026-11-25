@@ -19,3 +19,4 @@ kubeconfig
 *.pfx
 runbooks/
 .DS_Store
+.idea/
