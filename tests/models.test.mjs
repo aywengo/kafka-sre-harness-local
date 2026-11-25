@@ -9,6 +9,7 @@ import {
   environmentProfile,
   listProfiles,
   loadLlmConfig,
+  loadModelEnv,
   normalizeLlmConfig,
   probeEnv,
   readSelection,
@@ -198,4 +199,55 @@ test("the status probe reads the chosen model, and nothing when there is none", 
   assert.deepEqual(probeEnv(omlx), { LOCAL_LLM_BASE_URL: "http://127.0.0.1:8000/v1", LOCAL_LLM_MODEL: "big", LOCAL_LLM_API_KEY: "omlx-key", LOCAL_LLM_ALLOW_REMOTE: "" });
   assert.deepEqual(probeEnv(null), {});
   assert.equal(summarizeOptions(null) && Object.keys(summarizeOptions(null)).length, 0);
+});
+
+test("loadModelEnv reads only the model's variables from a .env, and never the rest", async () => {
+  const d = await dir();
+  const file = path.join(d, ".env");
+  await writeFile(file, [
+    "# a comment",
+    "SLACK_WEBHOOK_URL=https://hooks.example/secret",
+    "JIRA_API_TOKEN=jira-secret",
+    "export LOCAL_LLM_BASE_URL=http://127.0.0.1:8000/v1",
+    'LOCAL_LLM_MODEL="my model"   ',
+    "LOCAL_LLM_API_KEY='k#1' # trailing comment",
+    "LOCAL_LLM_TIMEOUT=5 # a note",
+    "OMLX_API_KEY=omlx-secret",
+    "OTHER_KEY=not-the-models",
+    "local_llm_lowercase=ignored",
+    "this is not an assignment",
+    "",
+  ].join("\n"), "utf8");
+  const configFile = path.join(d, "llm.json");
+  await writeFile(configFile, JSON.stringify({ models: [{ name: "a", baseUrl: "http://127.0.0.1:1/v1", apiKeyEnv: "OMLX_API_KEY" }] }), "utf8");
+
+  const env = {};
+  const loaded = await loadModelEnv(file, { env, configFile });
+  assert.deepEqual(env, {
+    LOCAL_LLM_BASE_URL: "http://127.0.0.1:8000/v1",
+    LOCAL_LLM_MODEL: "my model",
+    LOCAL_LLM_API_KEY: "k#1",
+    LOCAL_LLM_TIMEOUT: "5",
+    OMLX_API_KEY: "omlx-secret",
+  }, "the model's, with quotes and comments handled, and a key variable the config names");
+  assert.deepEqual(loaded.sort(), Object.keys(env).sort(), "it reports names, never values");
+  for (const never of ["SLACK_WEBHOOK_URL", "JIRA_API_TOKEN", "OTHER_KEY", "local_llm_lowercase"]) assert.equal(never in env, false, `${never} stays unread`);
+
+  // Without a config, a key variable that only the config names is not loaded either.
+  const bare = {};
+  await loadModelEnv(file, { env: bare });
+  assert.equal("OMLX_API_KEY" in bare, false);
+  assert.equal(bare.LOCAL_LLM_MODEL, "my model");
+
+  // What is already in the environment wins, unless it is empty.
+  const set = { LOCAL_LLM_MODEL: "from-env", LOCAL_LLM_BASE_URL: "" };
+  await loadModelEnv(file, { env: set });
+  assert.deepEqual([set.LOCAL_LLM_MODEL, set.LOCAL_LLM_BASE_URL], ["from-env", "http://127.0.0.1:8000/v1"]);
+
+  // No file is no error, and a config that is wrong only means no extra names.
+  assert.deepEqual(await loadModelEnv(path.join(d, "none.env"), { env: {} }), []);
+  await writeFile(configFile, "{nope", "utf8");
+  const tolerant = {};
+  await loadModelEnv(file, { env: tolerant, configFile });
+  assert.equal(tolerant.LOCAL_LLM_MODEL, "my model");
 });

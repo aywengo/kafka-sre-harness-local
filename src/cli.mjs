@@ -20,7 +20,7 @@ import {
 } from "./memory.mjs";
 import { classifyShell } from "./policy.mjs";
 import { resolveSchedules, runDue } from "./schedule.mjs";
-import { resolveLlm, summarizeOptions } from "./models.mjs";
+import { loadModelEnv, resolveLlm, summarizeOptions } from "./models.mjs";
 import { pollSlack, tokenSource } from "./slack.mjs";
 import { commandSource, loadSlackConfig } from "./slack-source.mjs";
 import { triage } from "./triage.mjs";
@@ -107,6 +107,12 @@ async function llmOptions(flags) {
   if (flags.llm === true) throw new Error("--llm needs a model name.");
   const configFile = flagPath(flags, "llm-config", path.join(path.dirname(flagPath(flags, "config", "config/clusters.json")), "llm.json"));
   const stateFile = flagPath(flags, "llm-state", ".state/llm-selection.json");
+  // For a run with no .env of its own (cron): read the model's variables, and only
+  // those, from the file named, and only now that a model is about to be used.
+  if (flags["llm-env"]) {
+    if (flags["llm-env"] === true) throw new Error("--llm-env needs a file.");
+    await loadModelEnv(path.resolve(flags["llm-env"]), { configFile });
+  }
   const { profile } = await resolveLlm({ configFile, stateFile, env: process.env, name: flags.llm || "" });
   return summarizeOptions(profile);
 }
@@ -161,12 +167,18 @@ async function runTick(flags) {
     state,
     now,
     run: async (schedule) => {
+      // A schedule restates its report with the model only when it says so
+      // ("llm": true), and never when tick is run with --no-llm.
+      if (schedule.llm !== undefined && typeof schedule.llm !== "boolean") {
+        throw new Error(`Schedule ${schedule.id}: "llm" must be true or false.`);
+      }
+      const useModel = schedule.llm === true && !flags["no-llm"];
       const report = await runIncident({
         source: "schedule",
         cluster: schedule.cluster,
         text: schedule.text || `Scheduled ${schedule.playbook || "strimzi-health"} check.`,
         playbook: schedule.playbook || "strimzi-health",
-      }, { ...flags, "probe-registry": true, now: now.toISOString(), memoryKind: "tick" }, schedule.deliver || ["local"], { reachability, diskToken });
+      }, { ...flags, "no-llm": !useModel, "probe-registry": true, now: now.toISOString(), memoryKind: "tick" }, schedule.deliver || ["local"], { reachability, diskToken });
       if (report.clusterRead === "unread") {
         throw new Error(report.gaps[0] || `${schedule.cluster} was not read.`);
       }
@@ -191,7 +203,7 @@ async function main() {
 
   triage --file incidents/example-lag.json [--config config/clusters.example.json] [--no-llm]
   health --cluster demo [--config config/clusters.json] [--deliver local]
-  tick [--schedules config/schedules.json] [--state .state/schedules.json]
+  tick [--schedules config/schedules.json] [--state .state/schedules.json] [--no-llm] [--llm-env .env]
   clusters --config config/clusters.example.json
   connect --cluster demo [--config config/clusters.json]
   slack [--config config/clusters.json] [--slack-config config/slack.json] [--state .state/slack.json] [--no-llm] [--watch]

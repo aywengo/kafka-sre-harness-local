@@ -5,7 +5,8 @@
       "every": "15m",
       "cluster": "demo",
       "playbook": "strimzi-health",
-      "deliver": ["local"]
+      "deliver": ["local"],
+      "llm": true
     },
     {
       "id": "demo-morning",

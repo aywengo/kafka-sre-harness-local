@@ -22,6 +22,7 @@ async function fakeRepo() {
     if (stub === "quiet") { process.stderr.write("No schedule was due.\\n"); }
     if (stub === "ran") { process.stdout.write("# FULL REPORT BODY\\n"); process.stderr.write("local: written outbox/x.md\\nRan 1 of 1 due schedule(s).\\n"); }
     if (stub === "fail") { process.stderr.write("stg-health: stg is unreachable\\nRan 0 of 1 due schedule(s).\\n"); process.exitCode = 1; }
+    if (stub === "args") { process.stderr.write("ARGS " + process.argv.slice(2).join(" ") + "\\nSLACK=" + (process.env.SLACK_WEBHOOK_URL ?? "unset") + " LLM=" + (process.env.LOCAL_LLM_BASE_URL ?? "unset") + "\\n"); }
     if (stub === "busy") { process.stderr.write("Another loop is running: tick (pid 1). Skipping this tick.\\n"); }
   `, "utf8");
   return root;
@@ -86,9 +87,35 @@ test("the log is rotated once it passes 1 MB", async () => {
   assert.ok((await stat(path.join(root, ".state", "tick.log"))).size < 1000, "a fresh log was started");
 });
 
-test("the wrapper never reads .env, so a cron run cannot hold a Slack webhook", async () => {
+test("the wrapper never sources .env: it only names the file, for tick to read the model's variables from", async () => {
   const source = await readFile(script, "utf8");
   const code = source.split("\n").filter((line) => !line.trim().startsWith("#")).join("\n");
-  assert.equal(/\.env\b|source |^\s*\. /m.test(code), false);
-  assert.match(code, /--no-llm/);
+  // No way for the file's contents to reach the environment from here.
+  assert.equal(/source |^\s*\. |set -a|export |\beval\b/m.test(code), false);
+  // .env appears only as a file to test for and as the path --llm-env is given.
+  const mentions = code.split("\n").filter((line) => /\.env\b/.test(line)).map((line) => line.trim());
+  assert.deepEqual(mentions, ['if [ -f .env ]; then llm_env="--llm-env .env"; fi']);
+  // The model is no longer switched off for the whole run: each schedule says whether it uses it.
+  assert.equal(/--no-llm/.test(code), false);
+});
+
+test("tick is told where the model's variables are, when there is an .env, and nothing else from it reaches the run", async () => {
+  const root = await fakeRepo();
+  await writeFile(path.join(root, ".env"), "SLACK_WEBHOOK_URL=https://hooks.example/secret\nLOCAL_LLM_BASE_URL=http://127.0.0.1:1/v1\n", "utf8");
+  const result = runWrapper(root, "args");
+  assert.equal(result.status, 0, result.stderr);
+  const log = await readLog(root);
+  assert.match(log, /ARGS tick --llm-env \.env/, "tick gets the file to read the model's variables from");
+  assert.match(log, /SLACK=unset/, "the webhook in .env did not reach the run's environment");
+  assert.match(log, /LLM=unset/, "the wrapper itself does not export the model's variables either; tick reads them");
+  assert.equal(/--no-llm/.test(log), false);
+});
+
+test("with no .env the wrapper passes no --llm-env, and a tick with no model still runs", async () => {
+  const root = await fakeRepo();
+  const result = runWrapper(root, "args");
+  assert.equal(result.status, 0, result.stderr);
+  const log = await readLog(root);
+  assert.match(log, /ARGS tick\n/);
+  assert.equal(log.includes("--llm-env"), false);
 });
