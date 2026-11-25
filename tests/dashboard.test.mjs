@@ -1728,3 +1728,41 @@ test("the Slack drafts section says whether the poller has run, worked, or faile
   assert.match(stale, /<span class="badge badge-warn">stale<\/span>/);
   assert.match(stale, /Is the poller still running\?/);
 });
+
+test("a configured Slack command shows the section without a token, and token advice only applies to a token", async () => {
+  const paths = await fixture();
+  const slackFile = path.join(path.dirname(paths.configPath), "slack.json");
+  const logFile = path.join(paths.memoryPath, "actions", "2026-11-20".slice(0, 7), "log.jsonl");
+  const env = {}; // no SLACK_TOKEN
+  const render = async (extra = {}) => {
+    const status = await collectStatus({ ...paths, now: NOW, env, fetchImpl: async () => { throw new Error("quiet"); } });
+    return renderDashboard({ ...status, drafts: [], ...extra });
+  };
+
+  // No token, no config, nothing waiting: Slack is not in use, so no section.
+  assert.equal((await render()).includes("<h2>Slack drafts</h2>"), false);
+
+  // A command source is Slack in use, even with no token set.
+  await writeFile(slackFile, JSON.stringify({ source: "command", command: "my-reader" }), "utf8");
+  const configured = await render();
+  assert.match(configured, /<h2>Slack drafts<\/h2>/);
+  assert.match(configured, /poller not run/);
+  assert.equal(configured.includes("SLACK_TOKEN"), false, "no SLACK_TOKEN row for a reader that holds no token");
+
+  // An expired-token message from a command is shown as it is, without advice about a token.
+  const failed = JSON.stringify({ at: new Date(NOW.getTime() - 60_000).toISOString(), kind: "slack", ok: false, summary: "The Slack reader failed: token_expired" });
+  await writeFile(logFile, `${failed}\n`, "utf8");
+  const commandFailure = await render();
+  assert.match(commandFailure, /poll failed<\/span> 1 min ago: The Slack reader failed: token_expired/);
+  assert.equal(commandFailure.includes("replace it in .env"), false);
+
+  // The same words from the token source do get the advice.
+  await writeFile(slackFile, JSON.stringify({ source: "token" }), "utf8");
+  assert.match(await render(), /replace it in \.env/);
+
+  // A config that is wrong is reported, since the poller refuses to start on it.
+  await writeFile(slackFile, JSON.stringify({ source: "command", command: "a b" }), "utf8");
+  const broken = await render();
+  assert.match(broken, /<span class="badge badge-bad">slack\.json is wrong<\/span>/);
+  assert.match(broken, /needs &quot;command&quot;/);
+});

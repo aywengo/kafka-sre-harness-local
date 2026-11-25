@@ -49,7 +49,7 @@ The page is `http://127.0.0.1:4173/`. It binds only to loopback. Every 15 second
 - **Run a health check now**: pick an environment and run the same read-only path as `node src/cli.mjs health --cluster <name>`, from the page. It writes to the outbox and records the action, same as the CLI. The model is skipped here by default, so this returns in a few seconds regardless of how long the local model would take.
 - **Reconnect**: shown only when at least one environment has a `connect` command (see [Reach a cluster that needs a tunnel](#reach-a-cluster-that-needs-a-tunnel)). Pick an environment and it runs that command, then shows what the script printed.
 - Open Jiras: off until `JIRA_BASE_URL`, `JIRA_EMAIL`, and `JIRA_API_TOKEN` are set. Then one `POST /rest/api/3/search/jql`. Optional `JIRA_JQL` overrides the default assignee filter. Create an API token in Atlassian account security settings. Do not read Chrome cookies or cache.
-- Slack drafts: shown only when Slack is in use (`SLACK_TOKEN` is set, or drafts are already waiting). A line above the list says what the poller last did, read from the action log: `poller not run` (no poll is recorded, so start `node src/cli.mjs slack --watch`), `polling` with how long ago, `stale` when the last good poll was over 15 minutes ago (is the poller still running?), or `poll failed` with the reason. An expired token says so and what to do. A failure is recorded once, not once a minute, in `--watch` mode. Every `outbox/slack-*.md` with `Status: not sent`. **Mark reviewed** rewrites that line to `Status: reviewed`. It does not post to Slack.
+- Slack drafts: shown only when Slack is in use (`SLACK_TOKEN` is set, `config/slack.json` exists, a poll is recorded, or drafts are already waiting). A `config/slack.json` that is wrong shows as `slack.json is wrong` with the reason. A line above the list says what the poller last did, read from the action log: `poller not run` (no poll is recorded, so start `node src/cli.mjs slack --watch`), `polling` with how long ago, `stale` when the last good poll was over 15 minutes ago (is the poller still running?), or `poll failed` with the reason. An expired token says so and what to do. A failure is recorded once, not once a minute, in `--watch` mode. Every `outbox/slack-*.md` with `Status: not sent`. **Mark reviewed** rewrites that line to `Status: reviewed`. It does not post to Slack.
 - Knowledge: open flags and pending proposals, the latest decisions, and the latest notes from `memory/`. Curate and accept stay on the CLI.
 
 ## Knowledge and memory in the dashboard
@@ -463,9 +463,40 @@ A webhook must be `https`, or `http`/`https` on `127.0.0.1`, `localhost`, `::1`,
 
 ## Listen to Slack and draft a reply
 
-`SLACK_TOKEN` is separate from `SLACK_WEBHOOK_URL`. The webhook only sends a finished report. The token lets `slack` read conversations and write a draft. Drafts are not posted.
+`SLACK_TOKEN` is separate from `SLACK_WEBHOOK_URL`. The webhook only sends a finished report. `slack` reads messages and writes a draft; drafts are not posted.
 
-A bot token sees direct messages with the bot, and messages that @mention the bot in channels the bot has joined. A user token sees your own direct messages, and messages that @mention you. Slack does not give a bot the other person's private DMs. The app needs these scopes: `channels:read`, `groups:read`, `im:read`, `mpim:read`, `channels:history`, `groups:history`, `im:history`, `mpim:history`.
+### Where messages come from
+
+`slack` reads from one source, set in `config/slack.json` beside `clusters.json` (copy `config/slack.example.json`; it is gitignored once copied). With no file it uses the token when `SLACK_TOKEN` is set.
+
+- `{ "source": "token" }`: the Slack API, as the owner of `SLACK_TOKEN`. Described below.
+- `{ "source": "command", "command": "/path/to/reader", "args": ["--recent"], "timeoutSeconds": 60 }`: any program you provide. The harness runs exactly that command with exactly those arguments (no shell, stdin closed, a timeout, 4 MB of output at most) once per poll and reads what it prints. It holds no Slack token and does not need to know what the program talks to, so a reader can sit on top of whatever Slack access your organisation already gives you. `command` is a name on `PATH` or an absolute path (`~/` is expanded), with no spaces or shell characters.
+
+A reader prints recent messages as JSON, either one array or one object per line:
+
+| Field | Required | Meaning |
+| --- | --- | --- |
+| `channel` | yes | Any stable id for the conversation. Cursors are kept per `channel`. |
+| `ts` or `time` | yes | `ts` is Slack-style `seconds.fraction` (`1700000000.000100`); `time` is an ISO date. |
+| `text` | yes | The message. One with no text is skipped. At most 4,000 characters are kept. |
+| `user` | no | Who wrote it. |
+| `channelName` | no | A name to show, such as `#oncall`. |
+| `direct` | no | `true` for a direct message; otherwise it is treated as a channel message. |
+| `permalink` | no | A link back to the message, shown in the draft. Only `http` and `https` are kept. |
+| `thread_ts` | no | The thread it belongs to. |
+
+The reader decides which messages matter, such as direct messages and mentions: every message it prints can be drafted. It may print the same recent messages on every run; a message is drafted once. The first poll only sets cursors (each conversation is marked at its newest message), so history from before the poller started is not drafted. A message with a missing or malformed field makes the poll fail with the message's number, and a reader that cannot run fails with a reason (`was not found`, `timed out`, or the first line of its error). Neither the reader's output nor a token is echoed in that reason. Changing the reader starts it afresh, so one reader's cursors are never applied to another.
+
+A minimal reader, to show the shape (it prints one message and exits):
+
+```sh
+#!/bin/sh
+printf '{"channel":"D01","ts":"%s.000100","text":"prod looks slow","user":"alex","direct":true}\n' "$(date +%s)"
+```
+
+### The token source
+
+This applies to the token source. A bot token sees direct messages with the bot, and messages that @mention the bot in channels the bot has joined. A user token sees your own direct messages, and messages that @mention you. Slack does not give a bot the other person's private DMs. The app needs these scopes: `channels:read`, `groups:read`, `im:read`, `mpim:read`, `channels:history`, `groups:history`, `im:history`, `mpim:history`.
 
 ```bash
 export SLACK_TOKEN
@@ -474,7 +505,7 @@ node src/cli.mjs slack --no-llm
 
 Nothing starts the poller for you: cron runs only the health ticks, and `slack` is a command you start yourself, once for a single poll or with `--watch` to keep polling (every 60 seconds, `--interval` to change it). No poller means no drafts, however long you wait.
 
-**The token has to stay valid.** A token that starts `xoxe.xoxp-` is a rotating token and expires after about 12 hours; the harness has no way to refresh it (that needs the Slack app's client id and secret). When it expires, `slack` stops with `token_expired`. Use a token that does not rotate (a user token, `xoxp-…`, from a Slack app your workspace allows), or paste a fresh one into `.env` and restart the poller each day.
+**The token has to stay valid** (token source only). A token that starts `xoxe.xoxp-` is a rotating token and expires after about 12 hours; the harness has no way to refresh it (that needs the Slack app's client id and secret). When it expires, `slack` stops with `token_expired`. Use a token that does not rotate (a user token, `xoxp-…`, from a Slack app your workspace allows), or paste a fresh one into `.env` and restart the poller each day.
 
 The first run writes `.state/slack.json` with a cursor per conversation and drafts nothing. The next run drafts direct messages, @mentions, and thread replies newer than that cursor. Each draft is `outbox/slack-<channel>-<ts>.md` and starts with `Status: not sent`. Channel chatter that does not mention you is ignored.
 

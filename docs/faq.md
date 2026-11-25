@@ -40,7 +40,7 @@ In `memory/`, which is gitignored. Each UTC month has `memory/actions/<YYYY-MM>/
 
 ## Can it read Slack and answer?
 
-`slack` polls with `SLACK_TOKEN`. It drafts a local reply for a direct message or an @mention, including a thread reply. It does not call `chat.postMessage`. The first poll only stores cursors in `.state/slack.json`. A message that does not name exactly one environment does not start kubectl. A bot token cannot read DMs you have with other people. Outbound reports still use `SLACK_WEBHOOK_URL` and only when a run lists `slack`.
+`slack` polls the source in `config/slack.json` (the Slack API with `SLACK_TOKEN`, or a command you configure). It drafts a local reply for a direct message or an @mention, including a thread reply. It does not call `chat.postMessage`. The first poll only stores cursors in `.state/slack.json`. A message that does not name exactly one environment does not start kubectl. A bot token cannot read DMs you have with other people. Outbound reports still use `SLACK_WEBHOOK_URL` and only when a run lists `slack`.
 
 ## Why was Slack or Teams skipped?
 

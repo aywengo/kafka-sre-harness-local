@@ -84,7 +84,7 @@ Use the real path and the `node` you want. `tick` reads `config/schedules.json` 
 To let a report leave the machine, add the channel on that schedule and export the URL in the cron environment:
 
 - `slack` on a schedule needs `SLACK_WEBHOOK_URL` and posts the report
-- `slack` as a command needs `SLACK_TOKEN`, reads DMs and @mentions, and writes a draft under `outbox/`. It does not post the draft. See [How-to: listen to Slack](docs/how-to.md#listen-to-slack-and-draft-a-reply)
+- `slack` as a command reads messages from `config/slack.json` (a token, or a command you configure), and writes a draft under `outbox/`. It does not post the draft. See [How-to: listen to Slack](docs/how-to.md#listen-to-slack-and-draft-a-reply)
 - `teams` needs `TEAMS_WEBHOOK_URL`
 - `email` writes `outbox/<report>.eml` and does not send it. `EMAIL_TO` fills the To header when you want one.
 

@@ -19,7 +19,8 @@ import {
 } from "./memory.mjs";
 import { classifyShell } from "./policy.mjs";
 import { resolveSchedules, runDue } from "./schedule.mjs";
-import { pollSlack } from "./slack.mjs";
+import { pollSlack, tokenSource } from "./slack.mjs";
+import { commandSource, loadSlackConfig } from "./slack-source.mjs";
 import { triage } from "./triage.mjs";
 
 function parseArgs(argv) {
@@ -81,7 +82,9 @@ async function readState(file) {
 
 async function writeSlackDraft(outbox, draft) {
   await mkdir(outbox, { recursive: true });
-  const channel = String(draft.channel).replace(/[^A-Za-z0-9]/g, "");
+  // The conversation id can come from a configured reader, so it is reduced to
+  // letters and digits for the file name, with a fallback if nothing is left.
+  const channel = String(draft.channel).replace(/[^A-Za-z0-9]/g, "") || "chat";
   const ts = String(draft.ts).replace(/[^0-9.]/g, "");
   const file = path.join(outbox, `slack-${channel}-${ts}.md`);
   await writeFile(file, draft.markdown, "utf8");
@@ -177,7 +180,7 @@ async function main() {
   tick [--schedules config/schedules.json] [--state .state/schedules.json]
   clusters --config config/clusters.example.json
   connect --cluster demo [--config config/clusters.json]
-  slack [--config config/clusters.json] [--state .state/slack.json] [--no-llm] [--watch]
+  slack [--config config/clusters.json] [--slack-config config/slack.json] [--state .state/slack.json] [--no-llm] [--watch]
   gate [--config config/clusters.json] -- kubectl get kafka -n kafka
   memory [show|flag|curate|accept|decision|agent] [--memory memory]
   dashboard [--port 4173] [--config config/clusters.json]
@@ -185,8 +188,8 @@ async function main() {
 Each environment has trust read-only, ask, or allow-all. Times in reports are
 Europe/Warsaw with a numeric offset. Slack, Teams, and email stay off unless
 the schedule lists them and the matching environment variable is set.
-The slack command reads DMs and @mentions only when SLACK_TOKEN is set, and
-it writes drafts locally.
+The slack command reads messages from the source in config/slack.json (the Slack
+API with SLACK_TOKEN, or a command you configure) and writes drafts locally.
 Actions, decisions, knowledge flags, skill proposals, and agent notes stay in memory/.
 The dashboard listens on 127.0.0.1 only.
 Real routes stay in config/clusters.json and config/schedules.json.
@@ -336,15 +339,24 @@ Real routes stay in config/clusters.json and config/schedules.json.
   }
 
   if (cmd === "slack") {
-    const token = process.env.SLACK_TOKEN;
-    if (!token) throw new Error("SLACK_TOKEN is unset. Slack listen stays off.");
     const interval = Number(flags.interval || 60);
     if (!Number.isFinite(interval) || interval < 15) {
       throw new Error("Slack poll interval must be at least 15 seconds.");
     }
-    const config = await loadJson(flagPath(flags, "config", "config/clusters.json"));
+    const configFile = flagPath(flags, "config", "config/clusters.json");
+    const config = await loadJson(configFile);
     const stateFile = flagPath(flags, "state", ".state/slack.json");
     const outbox = flagPath(flags, "outbox", "outbox");
+    // Where messages come from: config/slack.json beside the environments file
+    // says. Without one, the Slack API is used when SLACK_TOKEN is set.
+    const slackConfig = await loadSlackConfig(flagPath(flags, "slack-config", path.join(path.dirname(configFile), "slack.json")));
+    const token = process.env.SLACK_TOKEN;
+    if (slackConfig?.source !== "command" && !token) {
+      throw new Error("Slack has no source: set SLACK_TOKEN, or create config/slack.json (see config/slack.example.json).");
+    }
+    // One source per poll: a command source keeps what it read, and --watch
+    // must read again each time.
+    const makeSource = () => (slackConfig?.source === "command" ? commandSource(slackConfig) : tokenSource(token));
     // A poll that fails (an expired token, Slack unreachable) is recorded, so the
     // dashboard can say so instead of showing an empty list. In --watch mode the
     // same failure is recorded once, not once a minute.
@@ -353,7 +365,8 @@ Real routes stay in config/clusters.json and config/schedules.json.
       let result;
       try {
         result = await pollSlack({
-          token,
+          token: token || "",
+          source: makeSource(),
           config,
           state: await readState(stateFile),
           noLlm: Boolean(flags["no-llm"]),

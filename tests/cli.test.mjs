@@ -60,12 +60,13 @@ test("example triage exits clean and names the pod", async () => {
   assert.equal(index.latest, month);
 });
 
-test("slack stays off without a token", async () => {
+test("slack stays off without a source: no token and no config/slack.json", async () => {
   const env = { ...process.env };
   delete env.SLACK_TOKEN;
-  const result = await run(["slack", "--config", "config/clusters.example.json"], env);
+  // Pointed at a file that is not there, so a real config/slack.json on this machine cannot change the result.
+  const result = await run(["slack", "--config", "config/clusters.example.json", "--slack-config", "/nonexistent/slack.json"], env);
   assert.equal(result.code, 1);
-  assert.match(result.stderr, /SLACK_TOKEN is unset/);
+  assert.match(result.stderr, /Slack has no source: set SLACK_TOKEN, or create config\/slack\.json/);
 });
 
 test("the gate applies the environment trust from config", async () => {

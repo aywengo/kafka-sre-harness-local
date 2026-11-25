@@ -21,4 +21,5 @@ import "./memory.test.mjs";
 import "./policy.test.mjs";
 import "./schedule.test.mjs";
 import "./slack.test.mjs";
+import "./slack-source.test.mjs";
 import "./triage.test.mjs";
