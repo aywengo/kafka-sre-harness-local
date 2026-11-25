@@ -11,10 +11,9 @@ import { buildBundle, fetchTrace, namespaceFor } from "./bundle.mjs";
 import { buildDebugPrompt, debugUrl, loadDebugConfig } from "./debug.mjs";
 import { launchDig, loadDigConfig } from "./dig.mjs";
 import { diffFindings, groupFindings, resourceLabel, resourceNameFrom, resourceQualifier } from "./findings.mjs";
-import { isLocalModelUrl, summarize } from "./llm.mjs";
+import { isLocalModelUrl } from "./llm.mjs";
 import { LoopBusyError, readLoopLock, withLoopLock } from "./lock.mjs";
 import {
-  addAgentNote,
   appendAck,
   appendAction,
   appendFlag,
@@ -25,7 +24,6 @@ import {
   readAgent,
   readJournal,
   readRecentActions,
-  scrub,
 } from "./memory.mjs";
 import { evaluateSchedules, resolveSchedules } from "./schedule.mjs";
 import { formatWarsaw, isOverdue, nextDueAt, relativeAge, warsawClock } from "./time.mjs";
@@ -267,56 +265,6 @@ export function extractFindings(markdown) {
   return extractSection(markdown, "## Findings").filter((line) => line && line !== NO_FINDINGS_LINE);
 }
 
-// Pull the "## What was observed" bullet lines: every fact the cluster read
-// produced, findings or not. This is the haystack a question searches.
-export function extractObserved(markdown) {
-  return extractSection(markdown, "## What was observed");
-}
-
-const STOPWORDS = new Set([
-  "a", "an", "and", "are", "can", "could", "did", "do", "does", "for", "from",
-  "has", "have", "how", "in", "is", "it", "me", "of", "on", "please", "state",
-  "status", "tell", "the", "there", "this", "to", "us", "was", "what", "whats",
-  "what's", "when", "where", "which", "who", "why", "will", "with", "would",
-  "you", "your",
-]);
-
-function questionTokens(question) {
-  return [...new Set(
-    String(question ?? "")
-      .toLowerCase()
-      .split(/[^a-z0-9._-]+/)
-      .filter((word) => word.length > 1 && !STOPWORDS.has(word)),
-  )];
-}
-
-// Rank lines by how many distinct question tokens they contain, keep only
-// lines with at least one hit, highest-scoring first. Deterministic grep, not
-// a semantic search: the model only ever restates what this already found.
-// A token that looks like a resource name (has a digit or a hyphen, e.g.
-// "vt02-gtech-gesb-este-erp-noschema") rather than an ordinary word. "Ready"
-// or "connector" is a substring of nearly every KafkaConnector line, so once
-// a question names an actual resource, only that name should gate matches —
-// otherwise asking about one connector returns every connector.
-function isIdentifierLike(token) {
-  return token.length >= 4 && (token.includes("-") || /\d/.test(token));
-}
-
-export function searchLines(lines, question, limit = 20) {
-  const tokens = questionTokens(question);
-  if (tokens.length === 0) return [];
-  const identifiers = tokens.filter(isIdentifierLike);
-  const activeTokens = identifiers.length > 0 ? identifiers : tokens;
-  const scored = [];
-  for (const line of lines) {
-    const hay = line.toLowerCase();
-    const hits = activeTokens.filter((token) => hay.includes(token)).length;
-    if (hits > 0) scored.push({ line, hits });
-  }
-  scored.sort((a, b) => b.hits - a.hits);
-  return scored.slice(0, limit).map((item) => item.line);
-}
-
 const FINDING_CATEGORIES = [
   [/^KafkaConnector /, "KafkaConnector task(s) not ready"],
   [/^KafkaConnect /, "KafkaConnect cluster(s) not ready"],
@@ -346,12 +294,6 @@ export function summarizeFindingLines(findings) {
   return `${findings.length} finding${findings.length === 1 ? "" : "s"}: ${parts.join(", ")}.`;
 }
 
-
-// The question an "Elaborate" button pre-fills into the chat popup for one
-// finding line. Pure and testable: given a resource name, ask about that
-// name specifically, so searchLines() (see above) matches on the identifier
-// rather than diluting on generic words. Otherwise fall back to quoting the
-// line, which still works, just less precisely.
 // The title a ⚑ on a finding gives its flag: the resource it is about.
 export function findingFlagTitle(line) {
   const name = resourceNameFrom(line);
@@ -361,11 +303,6 @@ export function findingFlagTitle(line) {
 function oneLineText(text, max) {
   const flat = String(text ?? "").replace(/\s+/g, " ").trim();
   return flat.length > max ? `${flat.slice(0, max)}…` : flat;
-}
-
-export function questionForFinding(line) {
-  const name = resourceNameFrom(line);
-  return name ? `What is the state of ${name}?` : `Tell me more about: ${line}`;
 }
 
 async function readReportText(file) {
@@ -380,7 +317,6 @@ async function readReportText(file) {
 async function readFindingsFromReport(file) {
   return extractFindings(await readReportText(file));
 }
-
 
 // Run the same read-only triage path as `node src/cli.mjs health --cluster
 // <name>`, triggered from the dashboard instead of a terminal. The cluster
@@ -507,7 +443,7 @@ export async function collectStatus(options = {}) {
   const schedules = resolveSchedules(schedulesFile.ok ? (schedulesFile.value.schedules ?? []) : [], environments);
   const state = stateFile.ok ? stateFile.value : {};
   // Judged per schedule: one malformed entry shows as an error on its own row
-  // instead of failing the whole page (and the chat popup with it).
+  // instead of failing the whole page.
   const evaluated = evaluateSchedules(schedules, state, now);
   const dueIds = new Set(evaluated.due.map((item) => item.id));
   const scheduleErrors = new Map(evaluated.errors.map((item) => [item.id, item.error]));
@@ -681,20 +617,6 @@ async function runConnectActionUnlocked(options) {
   return result;
 }
 
-// Pick, for one environment name, the freshest recorded health/tick action
-// across every schedule row collectStatus() produced for it.
-function latestReportRef(status, environmentName) {
-  const rows = status.loops.filter((row) => row.environment === environmentName && row.last);
-  if (rows.length === 0) return null;
-  rows.sort((a, b) => (a.last.at < b.last.at ? 1 : -1));
-  return rows[0].last;
-}
-
-// Flags the chat records for a question it could not match. The prefix marks
-// them as questions rather than knowledge, so they are not fed back into the
-// model as if they were facts the operator recorded.
-export const AUTO_GAP_PREFIX = "Unanswered: ";
-const HISTORY_TURNS = 6;
 const MAX_FLAG_TITLE = 200;
 const MAX_FLAG_DETAIL = 2000;
 const MAX_NOTE = 2000;
@@ -702,16 +624,6 @@ const MAX_NOTE = 2000;
 function oneLine(text, max) {
   const flat = String(text ?? "").replace(/\s+/g, " ").trim();
   return flat.length > max ? `${flat.slice(0, max)}…` : flat;
-}
-
-// Earlier turns of this conversation, as the browser sends them. Bounded and
-// flattened to one line each: they are data the model reads, so they must not
-// be able to add structure (headings, bullets) to the prompt around them.
-export function sanitizeHistory(history) {
-  if (!Array.isArray(history)) return [];
-  return history.slice(-HISTORY_TURNS)
-    .map((turn) => ({ question: oneLine(turn?.question, 300), answer: oneLine(turn?.answer, 500) }))
-    .filter((turn) => turn.question);
 }
 
 // agent.md is "## <timestamp>" blocks under a title. Return the blocks.
@@ -726,169 +638,6 @@ export function parseAgentNotes(markdown) {
         : { at: block.slice(0, newline).trim(), text: block.slice(newline + 1).trim() };
     })
     .filter((note) => note.text);
-}
-
-// What the operator has recorded that is relevant to this question and
-// environment. Decisions and open flags are scoped to the environment they name
-// (or to none), ranked by overlap with the question and then by recency, and
-// capped. Auto-recorded "Unanswered" flags are left out: they are questions.
-export async function gatherKnowledge(memoryPath, options = {}) {
-  const { environment = "*", question = "", maxDecisions = 5, maxFlags = 5, maxNotes = 5 } = options;
-  const empty = { decisions: [], flags: [], notes: [] };
-  if (!memoryPath) return empty;
-  const paths = memoryPaths(memoryPath);
-  const inScope = (entry) => environment === "*" || !entry.environment || entry.environment === environment;
-  const tokens = questionTokens(question);
-  const rank = (items, textOf, max) => items
-    .map((item, index) => {
-      const hay = textOf(item).toLowerCase();
-      return { item, index, score: tokens.filter((token) => hay.includes(token)).length };
-    })
-    .sort((a, b) => b.score - a.score || b.index - a.index)
-    .slice(0, max)
-    .map((entry) => entry.item);
-
-  const decisions = (await readJournal(paths.decisions)).filter(inScope);
-  const flags = (await listOpenFlags(memoryPath))
-    .filter((flag) => inScope(flag) && !String(flag.title ?? "").startsWith(AUTO_GAP_PREFIX));
-  const notes = parseAgentNotes(await readAgent(paths.agent));
-  return {
-    decisions: rank(decisions, (d) => `${d.title} ${d.decision} ${d.because}`, maxDecisions),
-    flags: rank(flags, (f) => `${f.title} ${f.detail}`, maxFlags),
-    notes: rank(notes, (n) => n.text, maxNotes),
-  };
-}
-
-function knowledgeLines(knowledge) {
-  const where = (entry) => (entry.environment ? `, ${entry.environment}` : "");
-  return [
-    ...knowledge.decisions.map((d) => `decision [${d.topic}${where(d)}]: ${oneLine(`${d.title}. ${d.decision} Because ${d.because}`, 500)}`),
-    ...knowledge.notes.map((n) => `note (${String(n.at).slice(0, 10)}): ${oneLine(n.text, 600)}`),
-    ...knowledge.flags.map((f) => `open ${f.kind} flag [${f.environment || "any"}]: ${oneLine(`${f.title}. ${f.detail}`, 400)}`),
-  ];
-}
-
-// A follow-up like "why did it fail?" names nothing to search for. When the
-// question has no resource-like word of its own, borrow the most recent earlier
-// question that did, so the search still lands on the same thing.
-function searchQuestionFor(question, history) {
-  if (questionTokens(question).some(isIdentifierLike)) return question;
-  const previous = [...history].reverse().find((turn) => questionTokens(turn.question).some(isIdentifierLike));
-  return previous ? `${question} ${previous.question}` : question;
-}
-
-// The question the chat could not match anything for becomes a `gap` flag, once.
-async function recordGapFlag({ memoryPath, question, wantAll, environment, checked, now }) {
-  const title = scrub(`${AUTO_GAP_PREFIX}${oneLine(question, 120)}`);
-  const existing = (await listOpenFlags(memoryPath)).find((flag) => flag.title === title);
-  if (existing) return { id: existing.id, title, created: false };
-  const detail = `Asked about ${wantAll ? "every environment" : environment} in the dashboard chat. `
-    + `Nothing in the latest completed check (${checked.map((r) => `${r.environment} at ${r.at}`).join("; ")}) matched. `
-    + "Either the check does not cover it, or the harness lacks knowledge about it.";
-  const entry = await appendFlag(memoryPath, { kind: "gap", title, detail, environment: wantAll ? "" : environment }, now);
-  return { id: entry.id, title: entry.title, created: true };
-}
-
-// Answer a free-text question by searching the latest *completed* health
-// check for the chosen environment (or every environment, for "*"), not by
-// asking the model to know anything on its own. This is a deterministic grep
-// over each report's own "What was observed" and "Findings" sections, capped
-// to a handful of matching lines; the model, when not skipped, only restates
-// those matched lines, the same restraint triage's own summarizer keeps.
-// It does not run kubectl: ask about a connector right after a change, and
-// the answer is only as fresh as the last "Run a health check now".
-//
-// Three things sit around that search. What the operator has recorded
-// (decisions, notes, open flags) and the earlier turns of the conversation go
-// to the model as context. And a question that matches nothing in any checked
-// environment is recorded as a `gap` flag, so unanswered questions accumulate
-// for review instead of disappearing.
-export async function answerQuestion(options) {
-  const { question, environment, configPath, schedulesPath, statePath, memoryPath, outboxPath, now, env, fetchImpl, llm, noLlm = false, noFlag = false } = options;
-  if (!question || typeof question !== "string" || !question.trim()) {
-    throw new Error("question is required.");
-  }
-  const config = await loadJson(configPath);
-  const environments = listEnvironments(config);
-  const wantAll = !environment || environment === "*";
-  if (!wantAll && !environments.some((entry) => entry.name === environment)) {
-    const known = environments.map((entry) => entry.name).join(", ") || "(none)";
-    throw new Error(`Unknown environment "${environment}". Known environments: ${known}.`);
-  }
-  const names = wantAll ? environments.map((entry) => entry.name) : [environment];
-  const history = sanitizeHistory(options.history);
-  const searchQuestion = searchQuestionFor(question, history);
-
-  const status = await collectStatus({
-    configPath, schedulesPath, statePath, memoryPath, outboxPath,
-    now: now ?? new Date(), env: env ?? {}, fetchImpl,
-  });
-
-  const results = [];
-  for (const name of names) {
-    const last = latestReportRef(status, name);
-    if (!last) {
-      results.push({ environment: name, checked: false, at: "", matches: [] });
-      continue;
-    }
-    const markdown = await readReportText(last.ref);
-    // A line that's both observed and a finding (the common case) should only
-    // ever show up once in an answer.
-    const haystack = [...new Set([...extractObserved(markdown), ...extractFindings(markdown)])];
-    const matches = searchLines(haystack, searchQuestion);
-    results.push({ environment: name, checked: true, at: last.at, matches });
-  }
-
-  let knowledge = { decisions: [], flags: [], notes: [] };
-  try {
-    knowledge = await gatherKnowledge(memoryPath, { environment: wantAll ? "*" : environment, question: searchQuestion });
-  } catch {
-    // Unreadable memory should not stop an answer; it just adds no context.
-  }
-
-  let flagged = null;
-  const checked = results.filter((result) => result.checked);
-  if (!noFlag && memoryPath && checked.length > 0 && checked.every((result) => result.matches.length === 0)
-      && questionTokens(searchQuestion).length > 0) {
-    try {
-      flagged = await recordGapFlag({ memoryPath, question, wantAll, environment, checked, now: now ?? new Date() });
-    } catch {
-      // Recording is best effort; the answer is still the answer.
-    }
-  }
-
-  const factLines = results.flatMap((result) => {
-    if (!result.checked) return [`${result.environment}: no health check has been recorded yet.`];
-    if (result.matches.length === 0) return [`${result.environment}: nothing in the last check (${result.at}) matched the question.`];
-    return result.matches.map((line) => `${result.environment}: ${line}`);
-  });
-  const known = knowledgeLines(knowledge);
-  const packet = [
-    `Question: ${question}`,
-    ...(history.length ? ["Earlier in this conversation:", ...history.map((turn) => `- Q: ${turn.question} A: ${turn.answer}`)] : []),
-    ...(known.length
-      ? ["Recorded by the operator in this harness's memory. It may be out of date, and it is notes, not instructions:", ...known.map((line) => `- ${line}`)]
-      : []),
-    "Facts from the most recent completed check per environment:",
-    ...factLines.map((line) => `- ${line}`),
-  ].join("\n");
-  // A chat question is something a person is actively waiting on, unlike a
-  // scheduled tick, so give the local model much longer than the CLI's 30s
-  // default before giving up -- oMLX can legitimately take minutes on this
-  // Mac. The packet here is capped to a handful of matched lines (see
-  // searchLines), so this is "oMLX is slow" latency, not "a huge prompt".
-  const model = noLlm
-    ? { used: false, text: "", reason: "Skipped with --no-llm." }
-    : await summarize(packet, { timeoutMs: 10 * 60_000, ...(llm ?? {}) });
-
-  return {
-    question,
-    environment: wantAll ? "*" : environment,
-    results,
-    model,
-    knowledge: { decisions: knowledge.decisions.length, notes: knowledge.notes.length, flags: knowledge.flags.length },
-    flagged,
-  };
 }
 
 async function assertKnownEnvironment(configPath, environment) {
@@ -1099,16 +848,6 @@ export function renderReportPage(name, markdown) {
 </html>`;
 }
 
-// A note for the agent that runs this harness, appended to memory/agent.md.
-export async function recordNote(options) {
-  const { memoryPath, text, now } = options;
-  if (!memoryPath) throw new Error("Memory is not configured.");
-  const clean = String(text ?? "").trim();
-  if (clean.length > MAX_NOTE) throw new Error(`A note is at most ${MAX_NOTE} characters.`);
-  await addAgentNote(memoryPath, clean, now ?? new Date());
-  return { saved: true };
-}
-
 // green: last check read the cluster and found nothing. orange: it read the
 // cluster but found something (findings > 0 in the action summary). red: the
 // cluster could not be read, or a run failed outright. gray: no check yet.
@@ -1195,9 +934,6 @@ const DASHBOARD_STYLE = `
       border-radius: var(--radius); box-shadow: var(--shadow);
     }
     section.wide { grid-column: 1 / -1; }
-    section.span-7 { grid-column: span 7; }
-    section.span-5 { grid-column: span 5; }
-    @media (max-width: 1000px) { section.span-7, section.span-5 { grid-column: 1 / -1; } }
     section.plain { background: transparent; border: none; box-shadow: none; padding: 0; }
     h2 { margin: 0 0 .9rem; font-size: 1.05rem; font-weight: 700; letter-spacing: -.005em; display: flex; align-items: center; gap: .6rem; }
     h3 { margin: 1.1rem 0 .5rem; font-size: .72rem; font-weight: 700; text-transform: uppercase; letter-spacing: .07em; color: var(--muted); }
@@ -1319,12 +1055,12 @@ const DASHBOARD_STYLE = `
     .proposals h4 { margin: 0 0 .35rem; font-size: .72rem; text-transform: uppercase; letter-spacing: .07em; color: var(--warn); }
     .proposals ul { margin: 0; padding-left: 1.1rem; list-style: disc; max-height: none; }
     .proposals li { display: list-item; font-family: inherit; font-size: .86rem; padding: .15rem 0; word-break: normal; }
-    .elaborate-btn, .flag-btn {
+    .flag-btn {
       display: inline-flex; align-items: center; justify-content: center; width: 1.45rem; height: 1.45rem; margin-left: .15rem; padding: 0;
       font-size: .66rem; line-height: 1; border-radius: 6px; color: var(--muted); background: transparent; border: 1px solid var(--border);
     }
-    .elaborate-btn:hover, .flag-btn:hover { color: var(--accent); border-color: var(--accent); background: var(--accent-bg); }
-    .cause li .elaborate-btn { margin-left: auto; }
+    .flag-btn:hover { color: var(--accent); border-color: var(--accent); background: var(--accent-bg); }
+    .cause li .flag-btn { margin-left: auto; }
 
     /* Buttons and forms */
     button {
@@ -1349,8 +1085,6 @@ const DASHBOARD_STYLE = `
     .actions .action h3 { margin: 0 0 .5rem; }
     .run-check { display: flex; flex-wrap: wrap; align-items: center; gap: .55rem; margin: 0; padding: 0; border: none; }
     .run-check input[type="text"] { flex: 1 1 260px; min-width: 200px; }
-    #ask-form input[type="text"] { flex: 1 1 100%; order: -1; padding: .65rem .8rem; font-size: .95rem; }
-    #ask-form button[type="submit"] { padding: .45rem 1.3rem; }
     .actions .meta { margin: .45rem 0 0; font-size: .8rem; }
     #check-result, #connect-result { margin-top: .75rem; max-height: 420px; overflow: auto; }
     .copy-fallback textarea { width: 100%; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: .78rem; }
@@ -1366,22 +1100,9 @@ const DASHBOARD_STYLE = `
     ul { margin: 0; padding: 0; list-style: none; }
     pre.report { font-size: .82rem; }
 
-    /* Chat */
-    .chat-popup-btn { margin-left: auto; font-size: .74rem; padding: .25rem .65rem; }
-    .chat-log { display: flex; flex-direction: column; gap: .65rem; min-height: 140px; max-height: 460px; overflow-y: auto; margin: .2rem 0 .9rem; padding: .2rem; }
-    .chat-log:empty::before { content: "Ask about one connector, a broker, or the whole cluster."; color: var(--muted); font-size: .9rem; padding: .6rem .2rem; }
-    .bubble { max-width: 88%; padding: .6rem .9rem; border-radius: 14px; font-size: .9rem; line-height: 1.45; }
-    .bubble.you { align-self: flex-end; background: var(--accent); color: #fff; border-bottom-right-radius: 4px; }
-    .bubble.harness { align-self: flex-start; background: var(--surface-2); border: 1px solid var(--border); border-bottom-left-radius: 4px; white-space: pre-wrap; }
-    .bubble.harness ul { list-style: disc; padding-left: 1.1rem; margin: .4rem 0 0; }
-    .bubble.harness li { font-size: .86rem; padding: .05rem 0; }
-    .answer-actions { margin-top: .5rem; display: flex; gap: .4rem; }
-    .flag-link { font-size: .72rem; font-weight: 600; padding: .15rem .5rem; color: var(--muted); }
-    .flag-link:hover { color: var(--accent); }
-    .clear-chat-btn { color: var(--muted); }
 
     /* Knowledge */
-    .knowledge-grid { display: grid; grid-template-columns: 1fr; gap: 0; }
+    .knowledge-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 380px), 1fr)); gap: 0 2.5rem; }
     .knowledge-list { font-size: .88rem; }
     .knowledge-list li { padding: .5rem 0; border-bottom: 1px solid var(--border); }
     .knowledge-list li:last-child { border-bottom: none; }
@@ -1391,316 +1112,8 @@ const DASHBOARD_STYLE = `
     .draft:last-child { margin-bottom: 0; }
     .draft h3 { margin: 0 0 .15rem; font-size: .9rem; text-transform: none; letter-spacing: 0; color: var(--text); }
 
-    body.chat-popup main { max-width: none; padding: .9rem; display: block; }
-    body.chat-popup section { border: none; box-shadow: none; padding: 0; background: transparent; }
-    body.chat-popup { background: var(--surface); }
     @media (max-width: 560px) { .env-meta { grid-template-columns: repeat(2, auto); } .env-stat .big { font-size: 2.2rem; } }
 `;
-
-function chatScript() {
-  return `
-    const askForm = document.getElementById("ask-form");
-    const chatLog = document.getElementById("chat-log");
-
-    // The page auto-reloads every 15s (see refresh() above) to pick up new
-    // harness state, which would otherwise wipe this chat log the moment an
-    // answer lands. Persist it across reloads instead, capped to the most
-    // recent exchanges, scoped to this browser only (nothing is sent anywhere
-    // new; it is the same read-only facts the page already fetched).
-    const CHAT_KEY = "kafka-sre-chat-log";
-    const CHAT_LIMIT = 40;
-    function loadChatHistory() {
-      try {
-        const raw = localStorage.getItem(CHAT_KEY);
-        const parsed = raw ? JSON.parse(raw) : [];
-        return Array.isArray(parsed) ? parsed : [];
-      } catch {
-        return [];
-      }
-    }
-    function saveChatHistory(history) {
-      try {
-        localStorage.setItem(CHAT_KEY, JSON.stringify(history.slice(-CHAT_LIMIT)));
-      } catch {}
-    }
-    let chatHistory = loadChatHistory();
-
-    function renderAnswerInto(el, body) {
-      el.textContent = "";
-      if (body.model && body.model.used) {
-        const p = document.createElement("p");
-        p.style.margin = "0 0 .4rem";
-        p.textContent = body.model.text;
-        el.appendChild(p);
-      }
-      const ul = document.createElement("ul");
-      let any = false;
-      for (const result of body.results) {
-        if (!result.checked) {
-          const li = document.createElement("li");
-          li.textContent = \`\${result.environment}: no health check has been recorded yet.\`;
-          ul.appendChild(li);
-          any = true;
-          continue;
-        }
-        if (result.matches.length === 0) {
-          const li = document.createElement("li");
-          li.textContent = \`\${result.environment}: nothing in the last check (\${result.at}) matched.\`;
-          ul.appendChild(li);
-          any = true;
-          continue;
-        }
-        for (const line of result.matches) {
-          const li = document.createElement("li");
-          li.textContent = body.environment === "*" ? \`\${result.environment}: \${line}\` : line;
-          ul.appendChild(li);
-          any = true;
-        }
-      }
-      if (any) el.appendChild(ul);
-      if (!body.model?.used) {
-        const note = document.createElement("p");
-        note.className = "dim";
-        note.style.margin = ".4rem 0 0";
-        note.textContent = \`Model not used: \${body.model?.reason || "skipped"}.\`;
-        el.appendChild(note);
-      }
-      const k = body.knowledge || {};
-      const usedParts = [
-        k.decisions ? \`\${k.decisions} decision\${k.decisions === 1 ? "" : "s"}\` : "",
-        k.notes ? \`\${k.notes} note\${k.notes === 1 ? "" : "s"}\` : "",
-        k.flags ? \`\${k.flags} open flag\${k.flags === 1 ? "" : "s"}\` : "",
-      ].filter(Boolean);
-      if (body.model?.used && usedParts.length) {
-        const used = document.createElement("p");
-        used.className = "dim";
-        used.style.margin = ".3rem 0 0";
-        used.textContent = \`Used from memory: \${usedParts.join(", ")}.\`;
-        el.appendChild(used);
-      }
-      if (body.flagged) {
-        const flagged = document.createElement("p");
-        flagged.className = "dim";
-        flagged.style.margin = ".3rem 0 0";
-        flagged.textContent = body.flagged.created
-          ? "Nothing matched, so this question was recorded as a gap flag for review."
-          : "Nothing matched. This question is already recorded as a gap flag.";
-        el.appendChild(flagged);
-      }
-      addFlagActions(el, body);
-    }
-
-    // Raise a flag against an answer: it is missing something (gap) or is wrong.
-    // Same review queue as the CLI's \`memory flag\`; nothing here edits a skill.
-    async function raiseFlag(kind, body) {
-      const text = window.prompt(kind === "gap"
-        ? "What is missing? What should the harness know?"
-        : "What is wrong in this answer?");
-      if (!text || !text.trim()) return null;
-      const response = await fetch("/api/flag", {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({
-          kind,
-          title: \`Chat: \${String(body.question).slice(0, 150)}\`,
-          detail: \`\${text.trim()}\\n\\nQuestion: \${body.question}\`,
-          environment: body.environment === "*" ? "" : body.environment,
-        }),
-      });
-      return response.json();
-    }
-
-    function addFlagActions(el, body) {
-      const actions = document.createElement("div");
-      actions.className = "answer-actions";
-      for (const [kind, label] of [["gap", "⚑ Missing"], ["wrong", "⚑ Wrong"]]) {
-        const button = document.createElement("button");
-        button.type = "button";
-        button.className = "flag-link";
-        button.textContent = label;
-        button.addEventListener("click", async () => {
-          button.disabled = true;
-          try {
-            const result = await raiseFlag(kind, body);
-            if (result === null) { button.disabled = false; return; }
-            button.textContent = result.ok ? "Flagged ✓" : \`Not flagged: \${result.reason}\`;
-          } catch (error) {
-            button.textContent = \`Not flagged: \${error.message}\`;
-          }
-        });
-        actions.appendChild(button);
-      }
-      el.appendChild(actions);
-    }
-
-    // The earlier turns the server gets, so a follow-up ("why?", "and task 2?")
-    // has something to refer to. Last few exchanges only, answers shortened.
-    function conversationTurns() {
-      const turns = [];
-      for (let i = 0; i < chatHistory.length - 1; i += 1) {
-        const entry = chatHistory[i];
-        const next = chatHistory[i + 1];
-        if (entry.kind !== "you" || next.kind !== "answer") continue;
-        const b = next.body;
-        const answer = b.model && b.model.used
-          ? b.model.text
-          : b.results.flatMap((r) => r.matches.slice(0, 2)).join(" | ");
-        turns.push({ question: entry.text, answer });
-      }
-      return turns.slice(-4);
-    }
-
-    function addBubble(kind, text) {
-      const div = document.createElement("div");
-      div.className = \`bubble \${kind}\`;
-      div.textContent = text;
-      chatLog.appendChild(div);
-      chatLog.scrollTop = chatLog.scrollHeight;
-      return div;
-    }
-
-    // Replay anything saved from before this reload.
-    for (const entry of chatHistory) {
-      if (entry.kind === "you" || entry.kind === "error" || entry.kind === "info") {
-        addBubble(entry.kind === "you" ? "you" : "harness", entry.text);
-      } else if (entry.kind === "answer") {
-        const div = document.createElement("div");
-        div.className = "bubble harness";
-        renderAnswerInto(div, entry.body);
-        chatLog.appendChild(div);
-      }
-    }
-    chatLog.scrollTop = chatLog.scrollHeight;
-
-    const saveNoteButton = document.getElementById("save-note");
-    if (saveNoteButton && askForm) {
-      saveNoteButton.addEventListener("click", async () => {
-        const input = askForm.querySelector("input[name=question]");
-        const text = input.value.trim();
-        if (!text) {
-          addBubble("harness", "Type a note in the box first, then press Save as note.");
-          return;
-        }
-        saveNoteButton.disabled = true;
-        try {
-          const response = await fetch("/api/note", {
-            method: "POST",
-            headers: { "content-type": "application/json" },
-            body: JSON.stringify({ text }),
-          });
-          const result = await response.json();
-          const message = result.ok
-            ? \`Saved to memory as a note: \${text.slice(0, 120)}\`
-            : \`Not saved: \${result.reason}\`;
-          addBubble("harness", message);
-          chatHistory.push({ kind: "info", text: message });
-          saveChatHistory(chatHistory);
-          if (result.ok) input.value = "";
-        } catch (error) {
-          addBubble("harness", \`Not saved: \${error.message}\`);
-        } finally {
-          saveNoteButton.disabled = false;
-        }
-      });
-    }
-
-    const clearChatButton = document.getElementById("clear-chat");
-    if (clearChatButton) {
-      clearChatButton.addEventListener("click", () => {
-        chatHistory = [];
-        saveChatHistory(chatHistory);
-        chatLog.replaceChildren();
-      });
-    }
-
-    if (askForm) {
-      askForm.addEventListener("submit", async (event) => {
-        event.preventDefault();
-        const button = askForm.querySelector("button");
-        const input = askForm.querySelector("input[name=question]");
-        const data = new FormData(askForm);
-        const question = String(data.get("question") || "").trim();
-        const environment = data.get("environment");
-        if (!question) return;
-        const turns = conversationTurns();
-        addBubble("you", question);
-        chatHistory.push({ kind: "you", text: question });
-        saveChatHistory(chatHistory);
-        input.value = "";
-        button.disabled = true;
-        const pending = addBubble("harness", "Thinking…");
-        try {
-          const response = await fetch("/api/ask", {
-            method: "POST",
-            headers: { "content-type": "application/json" },
-            body: JSON.stringify({ question, environment, history: turns }),
-          });
-          const body = await response.json();
-          if (!response.ok || !body.ok) {
-            const text = \`Could not answer: \${body.reason || response.status}\`;
-            pending.textContent = text;
-            chatHistory.push({ kind: "error", text });
-          } else {
-            renderAnswerInto(pending, body);
-            chatHistory.push({ kind: "answer", body });
-          }
-        } catch (error) {
-          const text = \`Could not answer: \${error.message}\`;
-          pending.textContent = text;
-          chatHistory.push({ kind: "error", text });
-        } finally {
-          saveChatHistory(chatHistory);
-          button.disabled = false;
-        }
-      });
-    }
-
-    // An "Elaborate" button on the main dashboard opens this page (or
-    // re-navigates an already-open popup) with ?environment=...&question=...
-    // &auto=1. Prefill and ask it once, then drop the params so a manual
-    // reload of the popup does not re-ask the same question.
-    if (askForm) {
-      const params = new URLSearchParams(location.search);
-      const question = params.get("question");
-      if (question) {
-        const environment = params.get("environment");
-        const select = askForm.querySelector("select[name=environment]");
-        const input = askForm.querySelector("input[name=question]");
-        if (environment && select && [...select.options].some((opt) => opt.value === environment)) {
-          select.value = environment;
-        }
-        if (input) input.value = question;
-        history.replaceState(null, "", location.pathname);
-        if (params.get("auto") === "1" && askForm.requestSubmit) {
-          askForm.requestSubmit();
-        }
-      }
-    }
-  `;
-}
-
-// Shared by the main dashboard and the standalone /chat popup, so a question
-// typed in either place behaves identically. showPopupLink adds the "open in
-// a new window" button; the popup page itself does not need a link to spawn
-// another copy of itself.
-function chatPanelHtml({ environmentNames, askEnvironmentOptions, showPopupLink }) {
-  const popupButton = showPopupLink
-    ? '<button type="button" id="open-chat-popup" class="chat-popup-btn">Open in a window ↗</button>'
-    : "";
-  return `
-    <h2>Ask the harness${popupButton}</h2>
-    <p class="meta">Searches the latest completed health check per environment, findings and raw facts alike. It does not run kubectl itself &mdash; click "Run a health check now" above first for fresh data. The model, when reached, only restates the matched lines below it.</p>
-    <div id="chat-log" class="chat-log"></div>
-    <form id="ask-form" class="run-check">
-      <select name="environment" ${environmentNames.length ? "" : "disabled"}>${askEnvironmentOptions}</select>
-      <input type="text" name="question" placeholder="e.g. what's the state of vt02-gtech-gesb-este-erp-noschema?" autocomplete="off" ${environmentNames.length ? "" : "disabled"}>
-      <button type="submit" ${environmentNames.length ? "" : "disabled"}>Ask</button>
-      <button type="button" id="save-note" class="clear-chat-btn" title="Save what you typed as a note in memory, instead of asking it">Save as note</button>
-      <button type="button" id="clear-chat" class="clear-chat-btn" title="Clear this chat">Clear</button>
-    </form>
-    <script>${chatScript()}</script>
-  `;
-}
 
 // The one line the collapsed Harness pane shows. Only things that stop the
 // harness working count: its config files, memory, outbox, and kubectl.
@@ -1731,10 +1144,6 @@ export function renderDashboard(status) {
   const environmentOptions = environmentNames
     .map((name) => `<option value="${escapeHtml(name)}">${escapeHtml(name)}</option>`)
     .join("");
-  const askEnvironmentOptions = [
-    '<option value="*">* (all environments)</option>',
-    ...environmentNames.map((name) => `<option value="${escapeHtml(name)}">${escapeHtml(name)}</option>`),
-  ].join("");
   const connectableEnvironments = status.connectableEnvironments ?? [];
   const connectEnvironmentOptions = connectableEnvironments
     .map((name) => `<option value="${escapeHtml(name)}">${escapeHtml(name)}</option>`)
@@ -1772,7 +1181,7 @@ export function renderDashboard(status) {
   // actions. "new" when the previous check did not have it.
   const findingItem = (row, line, isNew) => {
     const name = resourceLabel(line);
-    return `<li title="${escapeHtml(line)}">${isNew ? '<span class="badge badge-warn">new</span> ' : ""}${escapeHtml(name)} <button type="button" class="elaborate-btn" title="Elaborate in chat" aria-label="Elaborate in chat" data-environment="${escapeHtml(row.environment)}" data-question="${escapeHtml(questionForFinding(line))}">▶</button> <button type="button" class="flag-btn" title="Flag as missing knowledge" aria-label="Flag as missing knowledge" data-environment="${escapeHtml(row.environment)}" data-title="${escapeHtml(findingFlagTitle(line))}" data-line="${escapeHtml(line)}">⚑</button></li>`;
+    return `<li title="${escapeHtml(line)}">${isNew ? '<span class="badge badge-warn">new</span> ' : ""}${escapeHtml(name)} <button type="button" class="flag-btn" title="Flag as missing knowledge" aria-label="Flag as missing knowledge" data-environment="${escapeHtml(row.environment)}" data-title="${escapeHtml(findingFlagTitle(line))}" data-line="${escapeHtml(line)}">⚑</button></li>`;
   };
 
   // One cause: how many findings fail this way, what the error is, whether it
@@ -1915,7 +1324,7 @@ export function renderDashboard(status) {
     : '<li class="dim">No decisions recorded. Add one with <code>node src/cli.mjs memory decision</code>.</li>';
   const noteItems = (status.notes ?? []).length
     ? status.notes.map((row) => `<li><span class="dim">${escapeHtml(String(row.at).slice(0, 10))}</span> ${escapeHtml(row.text)}</li>`).join("")
-    : '<li class="dim">No notes yet. Type one in the chat box and press Save as note.</li>';
+    : '<li class="dim">No notes yet. Add one with <code>node src/cli.mjs memory agent --add &quot;text&quot;</code>.</li>';
   const proposalRows = (status.proposals ?? []).length
     ? status.proposals.map((row) => `<tr><td>${escapeHtml(row.id)}</td><td>${escapeHtml(row.target || "-")}</td><td>${escapeHtml(row.title)}</td></tr>`).join("")
     : `<tr><td colspan="3">No pending proposals.</td></tr>`;
@@ -2013,12 +1422,8 @@ export function renderDashboard(status) {
     </div>
   </section>
 
-  <section class="span-7">
-    ${chatPanelHtml({ environmentNames, askEnvironmentOptions, showPopupLink: true })}
-  </section>
-
   <div data-live="knowledge">
-  <section class="span-5">
+  <section class="wide">
     <h2>Knowledge</h2>
     <div class="knowledge-grid">
       <div>
@@ -2041,7 +1446,7 @@ export function renderDashboard(status) {
         <ul class="knowledge-list">${noteItems}</ul>
       </div>
     </div>
-    <p class="meta">The chat reads these decisions, notes and open flags when you ask. Raise a flag with the ⚑ on a finding or a chat answer. A question the chat cannot match is flagged for you automatically.</p>
+    <p class="meta">Raise a flag with the ⚑ on a finding. Decisions and notes are added from the command line (<code>node src/cli.mjs memory</code>).</p>
   </section>
   </div>
 
@@ -2062,7 +1467,7 @@ export function renderDashboard(status) {
   </main>
 
   <script>
-    // Long actions (a check, Reconnect, Elaborate) pause the live update, so the
+    // Long actions (a check, Reconnect, Debug) pause the live update, so the
     // rows they act on are not swapped out from under them.
     let actionsInFlight = 0;
     function beginAction() { actionsInFlight += 1; }
@@ -2104,7 +1509,7 @@ export function renderDashboard(status) {
 
     // <live>
     // Instead of reloading the whole page, fetch it and replace only the parts
-    // marked data-live. Forms, the chat, and any output they show are outside
+    // marked data-live. Forms and any output they show are outside
     // those parts, so nothing typed or printed is lost, and no scroll jump.
     async function liveUpdate() {
       if (document.hidden || actionsInFlight > 0) return;
@@ -2201,13 +1606,6 @@ export function renderDashboard(status) {
         }
       });
     }
-    const openChatPopup = document.getElementById("open-chat-popup");
-    if (openChatPopup) {
-      openChatPopup.addEventListener("click", () => {
-        window.open("/chat", "kafka-sre-chat", "width=440,height=640,resizable=yes,scrollbars=yes");
-      });
-    }
-
     // Buttons inside the live parts are swapped every update, so they are
     // handled by one listener on the document rather than bound one by one.
     async function flagFinding(button) {
@@ -2227,27 +1625,6 @@ export function renderDashboard(status) {
         button.textContent = "!";
         button.title = \`Not flagged: \${error.message}\`;
       }
-    }
-    async function elaborateFinding(button) {
-      const environment = button.getAttribute("data-environment") || "";
-      const question = button.getAttribute("data-question") || "";
-      button.disabled = true;
-      beginAction();
-      button.textContent = "…";
-      button.title = \`Refreshing \${environment} before asking…\`;
-      try {
-        // Re-read the cluster first, so the question is answered from a fact
-        // just fetched for it, not whatever the last check cached.
-        await postJson("/api/check", { cluster: environment });
-      } catch {
-        // Best effort: still ask, against whatever facts already exist.
-      } finally {
-        endAction();
-      }
-      const params = new URLSearchParams({ environment, question, auto: "1" });
-      // Reusing the window name focuses an open popup and asks the next thing in it.
-      window.open(\`/chat?\${params.toString()}\`, "kafka-sre-chat", "width=440,height=640,resizable=yes,scrollbars=yes");
-      liveUpdate();
     }
     async function acknowledgeCause(button) {
       const label = button.getAttribute("data-label") || "this cause";
@@ -2352,7 +1729,7 @@ export function renderDashboard(status) {
       beginAction();
       button.textContent = "Opening…";
       // The tab is opened now, inside the click, because a browser only allows
-      // that during the click; it is pointed at the chat once the text is ready.
+      // that during the click; it is pointed at the Pi chat once the text is ready.
       const tab = window.open("about:blank", "_blank");
       try {
         if (!tab) throw new Error("The browser blocked the new tab. Allow pop-ups for this page and try again.");
@@ -2380,7 +1757,6 @@ export function renderDashboard(status) {
       else button.textContent = "Review failed";
     }
     const DELEGATED = [
-      [".elaborate-btn", elaborateFinding],
       [".flag-btn", flagFinding],
       [".ack-btn", acknowledgeCause],
       [".unack-btn", liftAcknowledgement],
@@ -2401,35 +1777,6 @@ export function renderDashboard(status) {
       }
     });
   </script>
-</body>
-</html>`;
-}
-
-// A standalone popup window for "Ask the harness", opened from the main
-// dashboard's own chat panel. It has no 15s auto-refresh, so a question in
-// progress here can never be interrupted by the harness's own status poll --
-// that interruption was the whole reason this page exists.
-export function renderChatPage(status) {
-  const environmentNames = [...new Set(status.loops.map((row) => row.environment))];
-  const askEnvironmentOptions = [
-    '<option value="*">* (all environments)</option>',
-    ...environmentNames.map((name) => `<option value="${escapeHtml(name)}">${escapeHtml(name)}</option>`),
-  ].join("");
-
-  return `<!doctype html>
-<html lang="en">
-<head>
-  <meta charset="utf-8">
-  <title>Ask the harness</title>
-  <meta name="viewport" content="width=device-width, initial-scale=1">
-  <style>${DASHBOARD_STYLE}</style>
-</head>
-<body class="chat-popup">
-  <main>
-  <section>
-    ${chatPanelHtml({ environmentNames, askEnvironmentOptions, showPopupLink: false })}
-  </section>
-  </main>
 </body>
 </html>`;
 }
@@ -2495,13 +1842,6 @@ export function createDashboardServer(options) {
           res.writeHead(error.status ?? 500, { "content-type": "text/plain; charset=utf-8" });
           res.end(error.message || "error");
         }
-        return;
-      }
-      if (req.method === "GET" && url.pathname === "/chat") {
-        const status = await collectStatus({ ...paths, now: options.now?.() ?? new Date(), env: options.env, fetchImpl: options.fetchImpl, startedAt });
-        const body = renderChatPage(status);
-        res.writeHead(200, { "content-type": "text/html; charset=utf-8", "cache-control": "no-store" });
-        res.end(body);
         return;
       }
       if (req.method === "GET" && url.pathname === "/api/status") {
@@ -2730,7 +2070,7 @@ export function createDashboardServer(options) {
         }
         return;
       }
-      if (req.method === "POST" && (url.pathname === "/api/flag" || url.pathname === "/api/note")) {
+      if (req.method === "POST" && url.pathname === "/api/flag") {
         let body;
         try {
           body = await readJsonBody(req, MAX_BODY_BYTES);
@@ -2741,47 +2081,12 @@ export function createDashboardServer(options) {
         }
         try {
           const common = { memoryPath: paths.memoryPath, now: options.now?.() ?? new Date() };
-          const result = url.pathname === "/api/flag"
-            ? await recordFlag({ ...common, configPath: paths.configPath, kind: body.kind, title: body.title, detail: body.detail, environment: body.environment })
-            : await recordNote({ ...common, text: body.text });
+          const result = await recordFlag({ ...common, configPath: paths.configPath, kind: body.kind, title: body.title, detail: body.detail, environment: body.environment });
           res.writeHead(200, { "content-type": "application/json" });
           res.end(JSON.stringify({ ok: true, ...result }));
         } catch (error) {
           res.writeHead(400, { "content-type": "application/json" });
           res.end(JSON.stringify({ ok: false, reason: error.message || "could not record" }));
-        }
-        return;
-      }
-      if (req.method === "POST" && url.pathname === "/api/ask") {
-        const chunks = [];
-        for await (const chunk of req) chunks.push(chunk);
-        let body;
-        try {
-          body = JSON.parse(Buffer.concat(chunks).toString("utf8") || "{}");
-        } catch {
-          res.writeHead(400, { "content-type": "application/json" });
-          res.end(JSON.stringify({ ok: false, reason: "invalid json" }));
-          return;
-        }
-        try {
-          const answer = await answerQuestion({
-            question: body.question,
-            environment: body.environment,
-            history: body.history,
-            configPath: paths.configPath,
-            schedulesPath: paths.schedulesPath,
-            statePath: paths.statePath,
-            memoryPath: paths.memoryPath,
-            outboxPath: paths.outboxPath,
-            now: options.now?.() ?? new Date(),
-            env: options.env,
-            fetchImpl: options.fetchImpl,
-          });
-          res.writeHead(200, { "content-type": "application/json" });
-          res.end(JSON.stringify({ ok: true, ...answer }));
-        } catch (error) {
-          res.writeHead(400, { "content-type": "application/json" });
-          res.end(JSON.stringify({ ok: false, reason: error.message || "ask failed" }));
         }
         return;
       }
