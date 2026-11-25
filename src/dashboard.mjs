@@ -1109,230 +1109,263 @@ const SEVERITY = {
 const DASHBOARD_STYLE = `
     :root {
       color-scheme: light dark;
-      --border: color-mix(in srgb, CanvasText 14%, transparent);
-      --border-strong: color-mix(in srgb, CanvasText 28%, transparent);
-      --surface: color-mix(in srgb, Canvas 97%, CanvasText 3%);
-      --ok: #1a8f5e; --ok-bg: color-mix(in srgb, #1a8f5e 16%, transparent);
-      --warn: #b4790e; --warn-bg: color-mix(in srgb, #b4790e 16%, transparent);
-      --bad: #c2362f; --bad-bg: color-mix(in srgb, #c2362f 16%, transparent);
-      --radius: 10px;
-      font-family: ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif;
+      --bg: #f3f4f8; --surface: #ffffff; --surface-2: #f7f8fb;
+      --text: #1a1f2b; --muted: #667085;
+      --border: #e3e6ee; --border-strong: #cdd2de;
+      --accent: #3d5afe; --accent-bg: #eef1ff;
+      --ok: #0e9f6e; --ok-bg: #e0f5ec;
+      --warn: #c26a00; --warn-bg: #fdf0da;
+      --bad: #d92d20; --bad-bg: #fde7e5;
+      --shadow: 0 1px 2px rgba(16, 24, 40, .06), 0 6px 18px rgba(16, 24, 40, .05);
+      --radius: 14px;
+      font: 15px/1.5 ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+      font-variant-numeric: tabular-nums;
+    }
+    @media (prefers-color-scheme: dark) {
+      :root {
+        --bg: #0d1117; --surface: #161b22; --surface-2: #1c222b;
+        --text: #e8ebf2; --muted: #98a1b3;
+        --border: #262d38; --border-strong: #38414f;
+        --accent: #8ea2ff; --accent-bg: #1c2340;
+        --ok: #3dd9a0; --ok-bg: #11332a;
+        --warn: #fbbf24; --warn-bg: #382c10;
+        --bad: #ff7b72; --bad-bg: #3d1b1b;
+        --shadow: 0 1px 2px rgba(0, 0, 0, .45), 0 8px 22px rgba(0, 0, 0, .28);
+      }
     }
     * { box-sizing: border-box; }
-    body {
-      margin: 0;
-      line-height: 1.5;
-      background: Canvas;
-      color: CanvasText;
-    }
-    main {
-      max-width: 1100px;
-      margin: 0 auto;
-      padding: 1.5rem 1.25rem 3rem;
-      display: grid;
-      gap: 1.25rem;
-      grid-template-columns: repeat(auto-fit, minmax(420px, 1fr));
-      align-items: start;
-    }
+    body { margin: 0; background: var(--bg); color: var(--text); }
+    a { color: var(--accent); text-decoration: none; }
+    a:hover { text-decoration: underline; }
+
+    /* Header */
     header.top {
-      position: sticky; top: 0; z-index: 1;
-      background: Canvas;
+      position: sticky; top: 0; z-index: 5;
+      display: flex; flex-wrap: wrap; align-items: center; gap: .4rem 1.25rem;
+      padding: .8rem max(1.25rem, calc((100% - 1240px) / 2 + 1.25rem));
+      background: color-mix(in srgb, var(--surface) 88%, transparent);
+      backdrop-filter: blur(10px);
       border-bottom: 1px solid var(--border);
-      padding: 1rem 1.25rem;
-      display: flex; flex-wrap: wrap; align-items: baseline; gap: .5rem 1rem;
     }
-    header.top h1 { margin: 0; font-size: 1.15rem; letter-spacing: -.01em; }
-    .meta { opacity: .65; font-size: .85rem; }
-    h2 { margin: 0 0 .85rem; font-size: 1rem; display: flex; align-items: center; gap: .5rem; }
-    h3 { margin: 1rem 0 .5rem; font-size: .8rem; text-transform: uppercase; letter-spacing: .04em; opacity: .65; }
+    header.top h1 { margin: 0; font-size: 1.1rem; font-weight: 700; letter-spacing: -.01em; }
+    header.top h1::before {
+      content: ""; display: inline-block; width: .7rem; height: .7rem; margin-right: .55rem;
+      border-radius: 3px; background: linear-gradient(135deg, var(--accent), var(--ok));
+    }
+    header.top .meta { margin-left: auto; }
+    .meta { color: var(--muted); font-size: .84rem; }
+    .dim { color: var(--muted); }
+
+    /* Page grid */
+    main {
+      max-width: 1240px; margin: 0 auto; padding: 1.5rem 1.25rem 3rem;
+      display: grid; gap: 1.25rem; grid-template-columns: repeat(12, minmax(0, 1fr)); align-items: start;
+    }
+    [data-live] { display: contents; }
     section {
-      margin: 0; padding: 1.1rem 1.1rem 1.25rem;
-      background: var(--surface);
-      border: 1px solid var(--border);
-      border-radius: var(--radius);
+      grid-column: 1 / -1; margin: 0; padding: 1.25rem 1.35rem 1.4rem;
+      background: var(--surface); border: 1px solid var(--border);
+      border-radius: var(--radius); box-shadow: var(--shadow);
     }
     section.wide { grid-column: 1 / -1; }
-    table { width: 100%; border-collapse: collapse; font-size: .88rem; }
-    th {
-      text-align: left; padding: .4rem .6rem;
-      font-size: .72rem; text-transform: uppercase; letter-spacing: .03em; opacity: .6;
-      border-bottom: 1px solid var(--border-strong);
+    section.span-7 { grid-column: span 7; }
+    section.span-5 { grid-column: span 5; }
+    @media (max-width: 1000px) { section.span-7, section.span-5 { grid-column: 1 / -1; } }
+    section.plain { background: transparent; border: none; box-shadow: none; padding: 0; }
+    h2 { margin: 0 0 .9rem; font-size: 1.05rem; font-weight: 700; letter-spacing: -.005em; display: flex; align-items: center; gap: .6rem; }
+    h3 { margin: 1.1rem 0 .5rem; font-size: .72rem; font-weight: 700; text-transform: uppercase; letter-spacing: .07em; color: var(--muted); }
+    h3:first-child { margin-top: 0; }
+
+    /* Overview band */
+    .status-strip { padding: 1rem 1.35rem; }
+    .overview { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: .9rem 2rem; }
+    .overall { display: flex; align-items: center; gap: .9rem; }
+    .overall .dot { width: 1.05rem; height: 1.05rem; margin: 0; box-shadow: 0 0 0 5px var(--halo, transparent); }
+    .overall.tone-ok { --halo: var(--ok-bg); }
+    .overall.tone-warn { --halo: var(--warn-bg); }
+    .overall.tone-bad { --halo: var(--bad-bg); }
+    .overall strong { display: block; font-size: 1.2rem; letter-spacing: -.01em; line-height: 1.25; }
+    .overall span.sub { color: var(--muted); font-size: .88rem; }
+    .strip { display: flex; flex-wrap: wrap; align-items: center; gap: .6rem 1.1rem; }
+    .strip .harness { flex: 0 1 auto; }
+    .status-strip > .meta { margin: .8rem 0 0; }
+    .notice {
+      margin: 0 0 .9rem; padding: .6rem .85rem; border-radius: 10px; font-weight: 600;
+      background: var(--bad-bg); color: var(--bad);
     }
-    td { text-align: left; vertical-align: top; padding: .5rem .6rem; border-bottom: 1px solid var(--border); }
-    tbody tr:last-child td { border-bottom: none; }
-    tbody tr:hover td { background: color-mix(in srgb, CanvasText 4%, transparent); }
-    pre {
-      white-space: pre-wrap; word-break: break-word;
-      background: color-mix(in srgb, CanvasText 5%, transparent);
-      border-radius: 6px; padding: .6rem .7rem; font-size: .85rem;
+    .harness { background: var(--surface-2); border: 1px solid var(--border); border-radius: 999px; padding: .3rem .85rem; }
+    .harness[open] { border-radius: var(--radius); padding: .6rem .95rem .45rem; min-width: 320px; }
+    .harness > summary { cursor: pointer; font-weight: 600; font-size: .88rem; list-style: none; display: flex; align-items: center; }
+    .harness > summary::-webkit-details-marker { display: none; }
+    .harness[open] > summary { margin-bottom: .6rem; }
+    .harness ul { list-style: none; margin: 0; padding: 0; }
+    .harness ul > li { display: flex; justify-content: space-between; gap: 1rem; padding: .35rem 0; border-bottom: 1px solid var(--border); font-size: .86rem; }
+    .harness ul > li:last-child { border-bottom: none; }
+    .model-state {
+      margin: 0; display: flex; align-items: center; gap: .1rem; font-weight: 600; font-size: .88rem;
+      background: var(--surface-2); border: 1px solid var(--border); border-radius: 999px; padding: .3rem .85rem;
     }
-    code {
-      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
-      font-size: .85em;
-      background: color-mix(in srgb, CanvasText 8%, transparent);
-      padding: .1rem .35rem; border-radius: 4px;
-    }
-    ul { margin: 0; padding: 0; list-style: none; }
-    section > ul > li {
-      display: flex; justify-content: space-between; gap: 1rem;
-      padding: .4rem 0; border-bottom: 1px solid var(--border);
-    }
-    section > ul > li:last-child { border-bottom: none; }
+    .model-state .dim { font-weight: 500; margin-right: .5rem; }
+
+    /* Status dots and badges */
+    .dot { display: inline-block; width: .6rem; height: .6rem; border-radius: 50%; margin-right: .45rem; vertical-align: middle; flex: none; }
+    .dot.badge-ok { background: var(--ok); }
+    .dot.badge-warn { background: var(--warn); }
+    .dot.badge-bad { background: var(--bad); }
+    .dot.badge-unknown { background: var(--border-strong); }
     .badge {
-      display: inline-flex; align-items: center;
-      font-size: .72rem; font-weight: 600; letter-spacing: .02em;
-      padding: .15rem .5rem; border-radius: 999px; white-space: nowrap;
+      display: inline-flex; align-items: center; font-size: .72rem; font-weight: 600; letter-spacing: .02em;
+      padding: .12rem .55rem; border-radius: 999px; white-space: nowrap;
     }
     .badge-ok { color: var(--ok); background: var(--ok-bg); }
     .badge-warn { color: var(--warn); background: var(--warn-bg); }
     .badge-bad { color: var(--bad); background: var(--bad-bg); }
-    .badge-unknown { color: CanvasText; background: color-mix(in srgb, CanvasText 12%, transparent); }
-    .dim { opacity: .6; }
-    .dot {
-      display: inline-block; width: .55rem; height: .55rem; border-radius: 50%;
-      margin-right: .4rem; vertical-align: middle;
+    .badge-unknown { color: var(--muted); background: var(--surface-2); border: 1px solid var(--border); }
+
+    /* Environment cards */
+    .section-head { display: flex; align-items: baseline; justify-content: space-between; gap: 1rem; margin: 0 0 .85rem; }
+    .section-head h2 { margin: 0; }
+    .env-grid { display: grid; gap: 1.1rem; grid-template-columns: repeat(auto-fit, minmax(min(100%, 380px), 1fr)); align-items: start; }
+    .env {
+      --tone: var(--border-strong); --tone-bg: var(--surface-2);
+      position: relative; padding: 1.15rem 1.25rem 1.1rem;
+      background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius);
+      box-shadow: var(--shadow); overflow: hidden;
     }
-    .dot.badge-ok { background: var(--ok); }
-    .dot.badge-warn { background: var(--warn); }
-    .dot.badge-bad { background: var(--bad); }
-    .dot.badge-unknown { background: color-mix(in srgb, CanvasText 35%, transparent); }
-    .status { display: inline-flex; align-items: center; font-weight: 600; font-size: .85rem; }
-    .chips { display: flex; flex-wrap: wrap; gap: .5rem; margin-bottom: 1rem; }
-    .chip {
-      display: inline-flex; align-items: center;
-      font-size: .82rem; padding: .3rem .65rem; border-radius: 999px;
-      border: 1px solid var(--border); background: color-mix(in srgb, CanvasText 3%, transparent);
-    }
-    .findings {
-      margin-top: .4rem; font-size: .82rem;
-    }
-    .findings summary {
-      cursor: pointer; color: var(--warn); font-weight: 600;
-    }
-    .findings[open] summary { margin-bottom: .35rem; }
-    .findings ul {
-      margin: 0; padding-left: 1.1rem; list-style: disc;
-      max-height: 260px; overflow-y: auto;
-    }
-    .findings li { padding: .1rem 0; border-bottom: none; font-size: .82rem; }
-    .elaborate-btn, .flag-btn {
-      display: inline-flex; align-items: center; justify-content: center;
-      width: 1.2rem; height: 1.2rem; margin-left: .3rem; padding: 0;
-      font-size: .6rem; line-height: 1; border-radius: 4px;
-      border: 1px solid var(--border-strong); background: var(--surface); color: inherit;
-      opacity: .55; vertical-align: middle;
-    }
-    .elaborate-btn:hover, .flag-btn:hover { opacity: 1; background: color-mix(in srgb, CanvasText 8%, transparent); }
-    .run-check {
-      display: flex; flex-wrap: wrap; align-items: center; gap: .6rem;
-      margin-top: 1rem; padding-top: 1rem; border-top: 1px solid var(--border);
-    }
-    .run-check select, .run-check input[type="text"] {
-      font: inherit; padding: .35rem .5rem; border-radius: 6px;
-      border: 1px solid var(--border-strong); background: var(--surface); color: inherit;
-    }
-    .run-check input[type="text"] { flex: 1 1 260px; min-width: 200px; }
-    #check-result {
-      margin-top: .75rem; max-height: 420px; overflow: auto;
-    }
-    .chat-log {
-      display: flex; flex-direction: column; gap: .6rem;
-      max-height: 420px; overflow-y: auto; margin-bottom: .25rem;
-    }
-    .chat-log:empty::before {
-      content: "Ask a question below, e.g. about one connector or cluster-wide.";
-      opacity: .55; font-size: .85rem;
-    }
-    .bubble { max-width: 85%; padding: .55rem .8rem; border-radius: 10px; font-size: .88rem; }
-    .bubble.you {
-      align-self: flex-end; background: color-mix(in srgb, CanvasText 10%, transparent);
-    }
-    .bubble.harness {
-      align-self: flex-start; border: 1px solid var(--border);
-      background: var(--surface); white-space: pre-wrap;
-    }
-    .bubble.harness ul { list-style: disc; padding-left: 1.1rem; margin: .4rem 0 0; }
-    .bubble.harness li { font-size: .85rem; padding: .05rem 0; }
-    .chat-popup-btn { margin-left: auto; font-size: .72rem; padding: .25rem .55rem; }
-    .harness > summary { cursor: pointer; font-weight: 600; }
-    .harness[open] > summary { margin-bottom: .75rem; }
-    .harness ul { list-style: none; margin: 0; padding: 0; }
-    .harness ul > li {
-      display: flex; justify-content: space-between; gap: 1rem;
-      padding: .4rem 0; border-bottom: 1px solid var(--border);
-    }
-    .harness ul > li:last-child { border-bottom: none; }
-    .model-state { margin: 0; font-weight: 600; display: flex; align-items: center; gap: .1rem; }
-    .model-state .dim { font-weight: 400; margin-right: .5rem; }
-    /* Live-update wrappers must not add a box: their sections stay grid items. */
-    [data-live] { display: contents; }
-    .status-strip { padding: .8rem 1.1rem; }
-    .strip { display: flex; flex-wrap: wrap; align-items: flex-start; justify-content: space-between; gap: .6rem 2rem; }
-    .strip .harness { flex: 1 1 320px; }
-    .status-strip > .meta { margin: .6rem 0 0; }
-    .notice {
-      margin: 0 0 .7rem; padding: .5rem .7rem; border-radius: 6px; font-weight: 600;
-      background: var(--bad-bg); color: var(--bad);
-    }
-    table.loops td:nth-child(3), table.loops td:nth-child(4), table.loops td:nth-child(5) { white-space: nowrap; }
-    table.loops td:last-child { width: 50%; }
-    .change { margin-bottom: .2rem; }
-    .findings > summary { cursor: pointer; font-weight: 600; }
-    .cause { margin: .35rem 0 0 .2rem; }
-    .cause > summary { cursor: pointer; font-size: .82rem; }
+    .env::before { content: ""; position: absolute; inset: 0 0 auto 0; height: 4px; background: var(--tone); }
+    .env.tone-ok { --tone: var(--ok); --tone-bg: var(--ok-bg); }
+    .env.tone-warn { --tone: var(--warn); --tone-bg: var(--warn-bg); }
+    .env.tone-bad { --tone: var(--bad); --tone-bg: var(--bad-bg); }
+    .env-head { display: flex; align-items: center; gap: .65rem; }
+    .env-head .dot { width: .9rem; height: .9rem; margin: 0; box-shadow: 0 0 0 4px var(--tone-bg); background: var(--tone); }
+    .env-head h3 { margin: 0; font-size: 1.3rem; font-weight: 700; letter-spacing: -.015em; text-transform: none; color: var(--text); }
+    .env-head .status { margin-left: auto; font-weight: 700; font-size: .8rem; color: var(--tone); background: var(--tone-bg); padding: .2rem .65rem; border-radius: 999px; }
+    .env-head .status .dot { display: none; }
+    .env-stat { display: flex; align-items: baseline; gap: .6rem; margin: .9rem 0 .15rem; }
+    .env-stat .big { font-size: 2.6rem; font-weight: 750; letter-spacing: -.03em; line-height: 1; color: var(--tone); }
+    .env-stat .what { font-weight: 600; }
+    .env-stat .more { color: var(--muted); font-size: .86rem; margin-left: auto; text-align: right; }
+    .env-meta { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: .55rem 1.2rem; margin: .85rem 0 .2rem; padding: .7rem 0; border-top: 1px solid var(--border); border-bottom: 1px solid var(--border); font-size: .86rem; }
+    .env-meta dt { color: var(--muted); font-size: .7rem; font-weight: 700; text-transform: uppercase; letter-spacing: .06em; }
+    .env-meta dd { margin: 0; }
+    .env-meta > div:last-child { grid-column: 1 / -1; }
+    .env-body { margin-top: .75rem; }
+    .env .change { margin: 0 0 .5rem; font-size: .86rem; }
+    .env .disk-note { margin-top: .4rem; font-size: .82rem; }
+
+    /* Causes and findings */
+    .findings { font-size: .88rem; }
+    .findings > summary { cursor: pointer; font-weight: 700; color: var(--text); padding: .3rem 0; }
+    .findings[open] > summary { margin-bottom: .3rem; }
+    .cause { margin: .4rem 0 0; border: 1px solid var(--border); border-radius: 10px; background: var(--surface-2); }
+    .cause[open] { background: var(--surface); }
+    .cause > summary { cursor: pointer; padding: .6rem .75rem .65rem; display: flex; flex-wrap: wrap; align-items: center; gap: .3rem .55rem; line-height: 1.4; list-style: none; }
+    .cause > summary::-webkit-details-marker { display: none; }
+    .cause > summary::before { content: "▸"; color: var(--muted); font-size: .85rem; width: .9rem; flex: none; }
+    .cause[open] > summary::before { content: "▾"; }
     .cause .count {
-      display: inline-block; min-width: 1.8rem; text-align: center; font-weight: 700;
-      border-radius: 999px; padding: 0 .35rem; background: var(--warn-bg); color: var(--warn);
+      min-width: 1.9rem; text-align: center; font-weight: 700; font-size: .8rem;
+      border-radius: 999px; padding: .05rem .5rem; background: var(--warn-bg); color: var(--warn);
     }
-    .cause .kind { opacity: .55; font-size: .75rem; }
-    .cause.acked { opacity: .55; }
-    .cause.acked .count { background: color-mix(in srgb, CanvasText 10%, transparent); color: inherit; }
-    .cause ul { margin: .3rem 0 .2rem 1rem; padding-left: 1rem; list-style: disc; }
-    .cause li { font-size: .82rem; padding: .05rem 0; }
-    .ack-line { margin: .3rem 0 0 1rem; font-size: .78rem; }
-    .proposals { margin: .35rem 0 .35rem 1rem; padding: .5rem .7rem; border-left: 3px solid var(--warn); background: var(--warn-bg); border-radius: 0 6px 6px 0; }
-    .proposals h4 { margin: 0 0 .3rem; font-size: .78rem; text-transform: uppercase; letter-spacing: .04em; }
-    .proposals ul { margin: 0; padding-left: 1.1rem; list-style: disc; }
-    .proposals li { font-size: .82rem; padding: .15rem 0; }
-    .disk-note { font-size: .78rem; margin-top: .2rem; }
-    .copy-btn, .dig-btn { font-size: .72rem; padding: .1rem .45rem; font-weight: 500; margin-left: .4rem; }
-    .copy-fallback textarea { width: 100%; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: .78rem; }
-    .ack-btn, .unack-btn { font-size: .72rem; padding: .1rem .45rem; font-weight: 500; }
-    .knowledge-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(380px, 1fr)); gap: 0 2rem; }
-    pre.report { white-space: pre-wrap; font-size: .82rem; }
-    .knowledge-list { list-style: none; margin: 0; padding: 0; font-size: .85rem; }
-    .knowledge-list li { padding: .3rem 0; border-bottom: 1px solid var(--border); }
-    .knowledge-list li:last-child { border-bottom: none; }
-    .answer-actions { margin-top: .4rem; display: flex; gap: .4rem; }
-    .flag-link {
-      font-size: .72rem; font-weight: 500; padding: .15rem .45rem; opacity: .6;
+    .cause .kind { color: var(--muted); font-size: .76rem; font-weight: 600; }
+    .cause .label {
+      order: 5; flex: 1 1 100%; margin-left: 1.45rem; font-size: .86rem; font-weight: 500; word-break: break-word;
+      display: -webkit-box; -webkit-line-clamp: 3; -webkit-box-orient: vertical; overflow: hidden;
     }
-    .flag-link:hover { opacity: 1; }
-    .clear-chat-btn { opacity: .65; }
-    .clear-chat-btn:hover { opacity: 1; }
-    body.chat-popup { margin: 0; }
-    body.chat-popup main {
-      max-width: none; padding: .9rem; display: block;
+    .cause[open] .label { display: block; -webkit-line-clamp: unset; }
+    .cause .count { order: 1; }
+    .cause .kind { order: 2; }
+    .cause .copy-btn { order: 3; }
+    .cause .dig-btn { order: 4; }
+    .acked-group { margin-top: .6rem; }
+    .acked-group > summary { cursor: pointer; color: var(--muted); font-size: .82rem; font-weight: 600; padding: .25rem 0; }
+    .cause.acked { opacity: .6; }
+    .cause.acked .count { background: var(--border); color: var(--muted); }
+    .cause > :not(summary) { margin-left: 1.6rem; margin-right: .7rem; }
+    .cause ul { margin: .35rem .7rem .6rem 1.6rem; padding: 0; list-style: none; max-height: 280px; overflow-y: auto; }
+    .cause li { display: flex; align-items: center; gap: .35rem; padding: .2rem .45rem; border-radius: 6px; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: .8rem; word-break: break-all; }
+    .cause li:hover { background: var(--surface-2); }
+    .cause li .badge { font-family: inherit; }
+    .ack-line { margin: .4rem 0 .2rem 1.6rem; font-size: .82rem; }
+    .proposals { margin: .5rem .7rem .5rem 1.6rem; padding: .65rem .85rem; border-left: 4px solid var(--warn); background: var(--warn-bg); border-radius: 0 10px 10px 0; }
+    .proposals h4 { margin: 0 0 .35rem; font-size: .72rem; text-transform: uppercase; letter-spacing: .07em; color: var(--warn); }
+    .proposals ul { margin: 0; padding-left: 1.1rem; list-style: disc; max-height: none; }
+    .proposals li { display: list-item; font-family: inherit; font-size: .86rem; padding: .15rem 0; word-break: normal; }
+    .elaborate-btn, .flag-btn {
+      display: inline-flex; align-items: center; justify-content: center; width: 1.45rem; height: 1.45rem; margin-left: .15rem; padding: 0;
+      font-size: .66rem; line-height: 1; border-radius: 6px; color: var(--muted); background: transparent; border: 1px solid var(--border);
     }
-    body.chat-popup section { border: none; padding: 0; }
-    .draft {
-      border: 1px solid var(--border); border-radius: var(--radius);
-      padding: .85rem 1rem; margin: 0 0 .85rem;
-      background: color-mix(in srgb, CanvasText 3%, transparent);
-    }
-    .draft:last-child { margin-bottom: 0; }
-    .draft h3 { margin: 0 0 .15rem; font-size: .85rem; text-transform: none; letter-spacing: 0; opacity: 1; }
+    .elaborate-btn:hover, .flag-btn:hover { color: var(--accent); border-color: var(--accent); background: var(--accent-bg); }
+    .cause li .elaborate-btn { margin-left: auto; }
+
+    /* Buttons and forms */
     button {
-      cursor: pointer; font: inherit; font-size: .82rem; font-weight: 600;
-      padding: .4rem .8rem; border-radius: 6px;
-      border: 1px solid var(--border-strong);
-      background: var(--surface); color: inherit;
+      cursor: pointer; font: inherit; font-size: .84rem; font-weight: 600; padding: .42rem .9rem; border-radius: 9px;
+      border: 1px solid var(--border-strong); background: var(--surface); color: var(--text);
     }
-    button:hover { background: color-mix(in srgb, CanvasText 8%, transparent); }
-    a { color: inherit; }
-    @media (max-width: 460px) {
-      main { grid-template-columns: 1fr; }
+    button:hover { border-color: var(--accent); color: var(--accent); background: var(--accent-bg); }
+    button:disabled { opacity: .5; cursor: default; }
+    button[type="submit"], .primary { background: var(--accent); border-color: var(--accent); color: #fff; }
+    button[type="submit"]:hover { filter: brightness(1.08); color: #fff; background: var(--accent); }
+    .copy-btn, .dig-btn, .ack-btn, .unack-btn { font-size: .72rem; padding: .12rem .55rem; font-weight: 600; border-radius: 7px; }
+    .cause .copy-btn { margin-left: auto; }
+    .cause .copy-btn + .dig-btn { margin-left: 0; }
+    .dig-btn { color: var(--accent); border-color: var(--accent); background: var(--accent-bg); }
+    select, input[type="text"], textarea {
+      font: inherit; font-size: .88rem; padding: .42rem .6rem; border-radius: 9px;
+      border: 1px solid var(--border-strong); background: var(--surface); color: var(--text);
     }
+    select:focus, input[type="text"]:focus { outline: 2px solid var(--accent); outline-offset: 1px; }
+    .actions { display: grid; gap: 1rem 2rem; grid-template-columns: repeat(auto-fit, minmax(min(100%, 420px), 1fr)); }
+    .actions .action h3 { margin: 0 0 .5rem; }
+    .run-check { display: flex; flex-wrap: wrap; align-items: center; gap: .55rem; margin: 0; padding: 0; border: none; }
+    .run-check input[type="text"] { flex: 1 1 260px; min-width: 200px; }
+    #ask-form input[type="text"] { flex: 1 1 100%; order: -1; padding: .65rem .8rem; font-size: .95rem; }
+    #ask-form button[type="submit"] { padding: .45rem 1.3rem; }
+    .actions .meta { margin: .45rem 0 0; font-size: .8rem; }
+    #check-result, #connect-result { margin-top: .75rem; max-height: 420px; overflow: auto; }
+    .copy-fallback textarea { width: 100%; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: .78rem; }
+
+    /* Tables, code */
+    table { width: 100%; border-collapse: collapse; font-size: .88rem; }
+    th { text-align: left; padding: .45rem .6rem; font-size: .7rem; font-weight: 700; text-transform: uppercase; letter-spacing: .06em; color: var(--muted); border-bottom: 1px solid var(--border-strong); }
+    td { text-align: left; vertical-align: top; padding: .55rem .6rem; border-bottom: 1px solid var(--border); }
+    tbody tr:last-child td { border-bottom: none; }
+    tbody tr:hover td { background: var(--surface-2); }
+    pre { white-space: pre-wrap; word-break: break-word; background: var(--surface-2); border: 1px solid var(--border); border-radius: 10px; padding: .75rem .9rem; font-size: .84rem; }
+    code { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: .84em; background: var(--surface-2); border: 1px solid var(--border); padding: .05rem .35rem; border-radius: 5px; }
+    ul { margin: 0; padding: 0; list-style: none; }
+    pre.report { font-size: .82rem; }
+
+    /* Chat */
+    .chat-popup-btn { margin-left: auto; font-size: .74rem; padding: .25rem .65rem; }
+    .chat-log { display: flex; flex-direction: column; gap: .65rem; min-height: 140px; max-height: 460px; overflow-y: auto; margin: .2rem 0 .9rem; padding: .2rem; }
+    .chat-log:empty::before { content: "Ask about one connector, a broker, or the whole cluster."; color: var(--muted); font-size: .9rem; padding: .6rem .2rem; }
+    .bubble { max-width: 88%; padding: .6rem .9rem; border-radius: 14px; font-size: .9rem; line-height: 1.45; }
+    .bubble.you { align-self: flex-end; background: var(--accent); color: #fff; border-bottom-right-radius: 4px; }
+    .bubble.harness { align-self: flex-start; background: var(--surface-2); border: 1px solid var(--border); border-bottom-left-radius: 4px; white-space: pre-wrap; }
+    .bubble.harness ul { list-style: disc; padding-left: 1.1rem; margin: .4rem 0 0; }
+    .bubble.harness li { font-size: .86rem; padding: .05rem 0; }
+    .answer-actions { margin-top: .5rem; display: flex; gap: .4rem; }
+    .flag-link { font-size: .72rem; font-weight: 600; padding: .15rem .5rem; color: var(--muted); }
+    .flag-link:hover { color: var(--accent); }
+    .clear-chat-btn { color: var(--muted); }
+
+    /* Knowledge */
+    .knowledge-grid { display: grid; grid-template-columns: 1fr; gap: 0; }
+    .knowledge-list { font-size: .88rem; }
+    .knowledge-list li { padding: .5rem 0; border-bottom: 1px solid var(--border); }
+    .knowledge-list li:last-child { border-bottom: none; }
+
+    /* Slack drafts */
+    .draft { border: 1px solid var(--border); border-radius: 12px; padding: .9rem 1.05rem; margin: 0 0 .85rem; background: var(--surface-2); }
+    .draft:last-child { margin-bottom: 0; }
+    .draft h3 { margin: 0 0 .15rem; font-size: .9rem; text-transform: none; letter-spacing: 0; color: var(--text); }
+
+    body.chat-popup main { max-width: none; padding: .9rem; display: block; }
+    body.chat-popup section { border: none; box-shadow: none; padding: 0; background: transparent; }
+    body.chat-popup { background: var(--surface); }
+    @media (max-width: 560px) { .env-meta { grid-template-columns: repeat(2, auto); } .env-stat .big { font-size: 2.2rem; } }
 `;
 
 function chatScript() {
@@ -1678,12 +1711,31 @@ export function renderDashboard(status) {
     .map((name) => `<option value="${escapeHtml(name)}">${escapeHtml(name)}</option>`)
     .join("");
 
-  const summaryChips = status.loops.length
-    ? status.loops.map((row) => {
-      const severity = SEVERITY[severityOf(row)];
-      return `<span class="chip"><span class="dot ${severity.dot}"></span>${escapeHtml(row.environment)}${row.scheduleId ? ` <span class="dim">· ${escapeHtml(row.scheduleId)}</span>` : ""}</span>`;
-    }).join("")
-    : '<span class="dim">No environments loaded.</span>';
+  // The headline over everything: which environments need a look, in one
+  // sentence, before any detail. Several loops can watch one environment, so
+  // the names are de-duplicated.
+  const activeOf = (row) => {
+    if (!row.last) return 0;
+    return typeof row.last.activeCount === "number" ? row.last.activeCount : findingsCountFrom(row.last.summary);
+  };
+  const namesWith = (severity) => [...new Set(status.loops.filter((row) => severityOf(row) === severity).map((row) => row.environment))];
+  const joinNames = (names) => (names.length <= 2 ? names.join(" and ") : `${names.slice(0, -1).join(", ")} and ${names[names.length - 1]}`);
+  const overview = (() => {
+    if (!status.loops.length) return { tone: "unknown", headline: "No environments loaded", sub: "Add one to config/clusters.json." };
+    const bad = namesWith("bad");
+    const warn = namesWith("warn");
+    const unknown = namesWith("unknown");
+    const total = status.loops.reduce((sum, row) => sum + activeOf(row), 0);
+    const tail = unknown.length ? ` ${joinNames(unknown)} ${unknown.length === 1 ? "has" : "have"} not been checked yet.` : "";
+    if (bad.length) {
+      return { tone: "bad", headline: `${joinNames(bad)} ${bad.length === 1 ? "has" : "have"} an incident`, sub: `The cluster could not be read.${warn.length ? ` ${joinNames(warn)} also ${warn.length === 1 ? "has" : "have"} warnings.` : ""}${tail}` };
+    }
+    if (warn.length) {
+      return { tone: "warn", headline: `${joinNames(warn)} ${warn.length === 1 ? "needs" : "need"} attention`, sub: `${total} active finding${total === 1 ? "" : "s"}; acknowledged causes are not counted.${tail}` };
+    }
+    if (unknown.length === status.loops.length) return { tone: "unknown", headline: "Waiting for the first check", sub: tail.trim() };
+    return { tone: "ok", headline: "All environments healthy", sub: `No active findings.${tail}` };
+  })();
 
   const FINDINGS_SHOWN = 50;
 
@@ -1706,7 +1758,7 @@ export function renderDashboard(status) {
       ? `<div class="proposals"><h4>Proposed actions</h4><ul>${row.last.proposals.map((line) => `<li>${escapeHtml(line)}</li>`).join("")}</ul><p class="dim">The harness only reads. These are suggestions for you to carry out.</p></div>`
       : "";
     return `<details class="cause${ack ? " acked" : ""}" data-persist="${escapeHtml(`cause:${row.environment}:${group.key}`)}">
-              <summary><span class="count">${group.lines.length}</span> <span class="kind">${escapeHtml(group.kind)}</span> ${escapeHtml(group.label)}${ack ? ' <span class="dim">· acknowledged</span>' : ""} <button type="button" class="copy-btn" data-environment="${escapeHtml(row.environment)}" data-key="${escapeHtml(group.key)}" title="Copy this cause for another assistant: the environment, the affected objects with namespaces, and the error stack. Tokens and webhook URLs are removed; read it before you share it.">Copy</button>${status.dig?.enabled ? ` <button type="button" class="dig-btn" data-environment="${escapeHtml(row.environment)}" data-key="${escapeHtml(group.key)}" title="Open a new terminal in ${escapeHtml(status.dig.directory)} and start ${escapeHtml(status.dig.command)} with this cause as its first prompt. Read-only here; the agent you start is yours to supervise.">Dig</button>` : ""}</summary>
+              <summary><span class="count">${group.lines.length}</span> <span class="kind">${escapeHtml(group.kind)}</span> <span class="label">${escapeHtml(group.label)}${ack ? ' <span class="dim">· acknowledged</span>' : ""}</span> <button type="button" class="copy-btn" data-environment="${escapeHtml(row.environment)}" data-key="${escapeHtml(group.key)}" title="Copy this cause for another assistant: the environment, the affected objects with namespaces, and the error stack. Tokens and webhook URLs are removed; read it before you share it.">Copy</button>${status.dig?.enabled ? ` <button type="button" class="dig-btn" data-environment="${escapeHtml(row.environment)}" data-key="${escapeHtml(group.key)}" title="Open a new terminal in ${escapeHtml(status.dig.directory)} and start ${escapeHtml(status.dig.command)} with this cause as its first prompt. Read-only here; the agent you start is yours to supervise.">Dig</button>` : ""}</summary>
               ${ackLine}
               ${proposals}
               <ul>${shown.map((line) => findingItem(row, line, added.has(line))).join("")}</ul>
@@ -1734,13 +1786,22 @@ export function renderDashboard(status) {
         ? `${added.size ? `<span class="badge badge-warn">+${added.size} new</span>` : ""}${resolved.length ? ` <span class="badge badge-ok" title="${escapeHtml(resolved.map((line) => resourceLabel(line)).join(", "))}">${resolved.length} resolved</span>` : ""} <span class="dim">since ${escapeHtml(warsawClock(new Date(row.previous.at)))}</span>`
         : `<span class="dim">no change since ${escapeHtml(warsawClock(new Date(row.previous.at)))}</span>`)
       : "";
-    if (lines.length === 0) return `<span class="dim">no findings</span> ${change}`;
+    if (lines.length === 0) return `<span class="dim">no findings${change ? " ·" : ""}</span> ${change}`;
     const acknowledged = row.last.acknowledgedCount ? `, ${row.last.acknowledgedCount} acknowledged` : "";
     const headline = `${lines.length} finding${lines.length === 1 ? "" : "s"} · ${groups.length} cause${groups.length === 1 ? "" : "s"}${acknowledged}`;
+    // Causes nobody has acknowledged come first; they are what needs a look.
+    // The list starts open when there is one, so the card says what is wrong
+    // without a click. A person's own open or closed choice still wins.
+    const ordered = [...groups].sort((a, b) => Number(Boolean(a.ack)) - Number(Boolean(b.ack)));
+    const hasActive = ordered.some((group) => !group.ack);
     return `<div class="change">${change}</div>
-          <details class="findings" data-persist="${escapeHtml(`findings:${row.environment}:${row.scheduleId || "-"}`)}">
+          <details class="findings" data-persist="${escapeHtml(`findings:${row.environment}:${row.scheduleId || "-"}`)}"${hasActive ? " open" : ""}>
             <summary>${escapeHtml(headline)}</summary>
-            ${groups.map((group) => causeGroup(row, group, added)).join("")}
+            ${ordered.filter((group) => !group.ack).map((group) => causeGroup(row, group, added)).join("")}
+            ${ordered.some((group) => group.ack) ? `<details class="acked-group" data-persist="${escapeHtml(`acked:${row.environment}:${row.scheduleId || "-"}`)}">
+              <summary>${ordered.filter((group) => group.ack).length} acknowledged cause${ordered.filter((group) => group.ack).length === 1 ? "" : "s"}</summary>
+              ${ordered.filter((group) => group.ack).map((group) => causeGroup(row, group, added)).join("")}
+            </details>` : ""}
           </details>`;
   };
 
@@ -1764,17 +1825,36 @@ export function renderDashboard(status) {
     return `${row.nextAt ? `next ${escapeHtml(warsawClock(new Date(row.nextAt)))}` : ""}${overdue}`;
   };
 
-  const loopRows = status.loops.length
+  // One card per loop: colour and the number that matters first, then when it
+  // was checked, then the causes.
+  const envCards = status.loops.length
     ? status.loops.map((row) => {
-      const severity = SEVERITY[severityOf(row)];
+      const level = severityOf(row);
+      const severity = SEVERITY[level];
       const statusCell = `<span class="status"><span class="dot ${severity.dot}"></span>${escapeHtml(severity.label)}</span>`;
-      const trustBadge = `<span class="badge ${trustClass[row.trust] || "badge-warn"}" title="Write-gate trust">${escapeHtml(row.trust)}</span>`;
+      const trustBadge = `<span class="badge ${trustClass[row.trust] || "badge-warn"}" title="Write-gate trust: ${escapeHtml(row.trust)}">${escapeHtml(row.trust)}</span>`;
       const schedule = row.scheduleId
         ? `${escapeHtml(row.scheduleId)}${row.cadence ? ` <span class="dim">· ${escapeHtml(row.cadence)}</span>` : ""}`
         : '<span class="dim">-</span>';
-      return `<tr><td>${statusCell}</td><td>${escapeHtml(row.environment)} ${trustBadge}</td><td>${schedule}</td><td>${checkedCell(row)}</td><td>${nextCell(row)}</td><td>${findingsCell(row)}</td></tr>`;
+      const active = activeOf(row);
+      const acknowledged = row.last?.acknowledgedCount ?? 0;
+      const stat = !row.last
+        ? '<span class="big">–</span><span class="what">no check yet</span>'
+        : row.last.ok === false
+          ? '<span class="big">!</span><span class="what">cluster not read</span>'
+          : `<span class="big">${active}</span><span class="what">active finding${active === 1 ? "" : "s"}</span>${acknowledged ? `<span class="more">${acknowledged} acknowledged</span>` : ""}`;
+      return `<article class="env tone-${level}">
+        <div class="env-head"><span class="dot ${severity.dot}"></span><h3>${escapeHtml(row.environment)}</h3>${trustBadge}${statusCell}</div>
+        <div class="env-stat">${stat}</div>
+        <dl class="env-meta">
+          <div><dt>Checked</dt><dd>${checkedCell(row)}</dd></div>
+          <div><dt>Next</dt><dd>${nextCell(row)}</dd></div>
+          <div><dt>Schedule</dt><dd>${schedule}</dd></div>
+        </dl>
+        <div class="env-body">${findingsCell(row)}</div>
+      </article>`;
     }).join("")
-    : '<tr><td colspan="6">No environments loaded.</td></tr>';
+    : '<p class="dim">No environments loaded.</p>';
 
   const modelStatus = modelState(models);
   const modelDot = { ok: "badge-ok", bad: "badge-bad", unconfigured: "badge-unknown" }[modelStatus.state];
@@ -1837,6 +1917,11 @@ export function renderDashboard(status) {
   <div data-live="status">
   <section class="wide status-strip">
     ${code.stale ? `<p class="notice"><span class="dot badge-bad"></span>This dashboard is running code from before a change at ${escapeHtml(warsawClock(new Date(code.changedAt)))}. Restart it, or it may disagree with what tick does.</p>` : ""}
+    <div class="overview">
+    <div class="overall tone-${overview.tone}">
+      <span class="dot ${{ ok: "badge-ok", warn: "badge-warn", bad: "badge-bad", unknown: "badge-unknown" }[overview.tone]}" role="img" aria-label="${escapeHtml(overview.headline)}"></span>
+      <div><strong>${escapeHtml(overview.headline)}</strong><span class="sub">${escapeHtml(overview.sub)}</span></div>
+    </div>
     <div class="strip">
       <details class="harness" data-persist="harness"${harnessState.state === "bad" ? " open" : ""}>
       <summary><span class="dot ${harnessState.state === "ok" ? "badge-ok" : "badge-bad"}" role="img" aria-label="${harnessState.state === "ok" ? "OK" : "Failing"}"></span>${escapeHtml(harnessState.line)}</summary>
@@ -1853,54 +1938,58 @@ export function renderDashboard(status) {
       </details>
       <p class="model-state" title="${escapeHtml(modelStatus.detail)}"><span class="dim">Model</span><span class="dot ${modelDot}" role="img" aria-label="${escapeHtml(modelWord)}"></span>${escapeHtml(modelStatus.label)}</p>
     </div>
+    </div>
     ${status.loopLock ? `<p class="meta"><span class="dot badge-warn"></span>A loop is running: ${escapeHtml(status.loopLock.owner)}${status.loopLock.environment ? ` on ${escapeHtml(status.loopLock.environment)}` : ""} (pid ${escapeHtml(status.loopLock.pid)}) since ${escapeHtml(warsawClock(new Date(status.loopLock.at)))}. Run and Reconnect wait until it ends.</p>` : ""}
   </section>
   </div>
 
-  <section class="wide">
-    <h2>Environment loops</h2>
+  <section class="wide plain">
+    <div class="section-head">
+      <h2>Environments</h2>
+      <span class="meta">Each is checked on its own schedule, one check at a time.</span>
+    </div>
     <div data-live="loops">
-    <div class="chips">${summaryChips}</div>
-    <table class="loops">
-      <thead><tr><th>Status</th><th>Environment</th><th>Schedule</th><th>Checked</th><th>Next</th><th>Findings</th></tr></thead>
-      <tbody>${loopRows}</tbody>
-    </table>
+    <div class="env-grid">${envCards}</div>
     </div>
     <div id="copy-fallback" class="copy-fallback" hidden>
       <p class="meta">The browser blocked the clipboard. Select all and copy:</p>
       <textarea readonly rows="12"></textarea>
     </div>
-    <form id="check-form" class="run-check">
-      <select name="cluster" ${environmentOptions ? "" : "disabled"}>${environmentOptions || '<option value="">No environments loaded</option>'}</select>
-      <button type="submit" ${environmentOptions ? "" : "disabled"}>Run a health check now</button>
-      <span id="check-status" class="dim"></span>
-    </form>
-    <p class="meta">Reads the cluster only, same as <code>kubectl get</code>. Skips the local model so this returns promptly.</p>
-    <pre id="check-result" hidden></pre>
-    ${connectableEnvironments.length ? `
-    <form id="connect-form" class="run-check">
-      <select name="cluster">${connectEnvironmentOptions}</select>
-      <button type="submit">Reconnect</button>
-      <span id="connect-status" class="dim"></span>
-    </form>
-    <p class="meta">Runs that environment's own <code>connect</code> command (configured in <code>config/clusters.json</code>) &mdash; a bastion tunnel, VPN check, or similar. It is your own local script; the harness only runs it, with the argv you configured.</p>
-    <pre id="connect-result" hidden></pre>` : ""}
   </section>
 
   <section class="wide">
+    <h2>Actions</h2>
+    <div class="actions">
+      <div class="action">
+        <h3>Health check</h3>
+        <form id="check-form" class="run-check">
+          <select name="cluster" ${environmentOptions ? "" : "disabled"}>${environmentOptions || '<option value="">No environments loaded</option>'}</select>
+          <button type="submit" ${environmentOptions ? "" : "disabled"}>Run a health check now</button>
+          <span id="check-status" class="dim"></span>
+        </form>
+        <p class="meta">Reads the cluster only, same as <code>kubectl get</code>. Skips the local model so this returns promptly.</p>
+        <pre id="check-result" hidden></pre>
+      </div>
+      ${connectableEnvironments.length ? `
+      <div class="action">
+        <h3>Connection</h3>
+        <form id="connect-form" class="run-check">
+          <select name="cluster">${connectEnvironmentOptions}</select>
+          <button type="submit">Reconnect</button>
+          <span id="connect-status" class="dim"></span>
+        </form>
+        <p class="meta">Runs that environment's own <code>connect</code> command (configured in <code>config/clusters.json</code>) &mdash; a bastion tunnel, VPN check, or similar. It is your own local script; the harness only runs it, with the argv you configured.</p>
+        <pre id="connect-result" hidden></pre>
+      </div>` : ""}
+    </div>
+  </section>
+
+  <section class="span-7">
     ${chatPanelHtml({ environmentNames, askEnvironmentOptions, showPopupLink: true })}
   </section>
 
-  ${jira.configured ? `<section class="wide">
-    <h2>Open Jiras</h2>
-    <table>
-      <thead><tr><th>Key</th><th>Summary</th><th>Status</th><th>Updated</th></tr></thead>
-      <tbody>${jiraRows}</tbody>
-    </table>
-  </section>` : ""}
-
   <div data-live="knowledge">
-  <section class="wide">
+  <section class="span-5">
     <h2>Knowledge</h2>
     <div class="knowledge-grid">
       <div>
@@ -1926,6 +2015,14 @@ export function renderDashboard(status) {
     <p class="meta">The chat reads these decisions, notes and open flags when you ask. Raise a flag with the ⚑ on a finding or a chat answer. A question the chat cannot match is flagged for you automatically.</p>
   </section>
   </div>
+
+  ${jira.configured ? `<section class="wide">
+    <h2>Open Jiras</h2>
+    <table>
+      <thead><tr><th>Key</th><th>Summary</th><th>Status</th><th>Updated</th></tr></thead>
+      <tbody>${jiraRows}</tbody>
+    </table>
+  </section>` : ""}
 
   <div data-live="drafts">
   ${showDrafts ? `<section class="wide">

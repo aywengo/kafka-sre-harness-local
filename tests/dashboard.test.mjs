@@ -1671,9 +1671,7 @@ test("each cause has a Copy button, visible without expanding it, and its handle
   // The manual-copy box sits outside every live part, so an update cannot remove it.
   const box = html.indexOf('id="copy-fallback"');
   assert.ok(box > 0);
-  const loopsRegion = html.indexOf('<div data-live="loops">');
-  const loopsEnd = html.indexOf("</table>", loopsRegion);
-  assert.ok(box > loopsEnd || box < loopsRegion, "not inside the swapped loops region");
+  assert.equal(liveRegion(html, "loops").includes('id="copy-fallback"'), false, "not inside the swapped loops region");
   [...html.matchAll(/<script>([\s\S]*?)<\/script>/g)].forEach((m) => new Function(m[1]));
 });
 
@@ -1712,7 +1710,7 @@ test("a low-disk cause shows the proposed actions under it, and says the harness
 
   const html = renderDashboard(status);
   const cause = html.match(/<details class="cause[^"]*"[\s\S]*?<\/details>/)[0];
-  assert.match(cause, /<span class="count">2<\/span> <span class="kind">Disk<\/span> free space below the 20% minimum/);
+  assert.match(cause, /<span class="count">2<\/span> <span class="kind">Disk<\/span> <span class="label">free space below the 20% minimum/);
   assert.match(cause, /<div class="proposals"><h4>Proposed actions<\/h4><ul><li>Free space is under the 20% minimum/);
   assert.match(cause, /<li>Option 2, increase the PVC size: in KafkaNodePool stg-kraft-broker raise storage volume 0 from 800Gi to about 900Gi\.<\/li>/);
   assert.match(cause, /The harness only reads\. These are suggestions for you to carry out\./);
@@ -1772,7 +1770,7 @@ test("a broker that is filling fast shows as a cause with the proposals, and tur
   assert.equal(severityOf(row), "warn", "orange, with nothing under the minimum yet");
   assert.equal(row.last.groups[0].label, "projected to fall below the 20% minimum");
   const html = renderDashboard(status);
-  assert.match(html, /<span class="kind">Disk<\/span> projected to fall below the 20% minimum/);
+  assert.match(html, /<span class="kind">Disk<\/span> <span class="label">projected to fall below the 20% minimum/);
   assert.match(html, /<div class="proposals"><h4>Proposed actions<\/h4>/);
   assert.match(html, /Option 1, rebalance onto the brokers that have room/);
   assert.match(html, /<li title="[^"]*projected below the 20% minimum in about 1 hour">/, "the full line, with the countdown, is on hover");
