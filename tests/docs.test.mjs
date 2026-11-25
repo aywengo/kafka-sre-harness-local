@@ -42,3 +42,42 @@ test("the pages that point at the runbooks and loops sections reach them", async
     assert.deepEqual(await brokenLinks(path.join(root, name)), [], name);
   }
 });
+
+test("the incident flow diagram is well formed: every box is declared, every edge ends somewhere, every style is used", async () => {
+  const doc = await readFile(path.join(root, "docs", "incidents.md"), "utf8");
+  const blocks = [...doc.matchAll(/```mermaid\n([\s\S]*?)```/g)].map((match) => match[1]);
+  assert.equal(blocks.length, 1);
+  const lines = blocks[0].split("\n").map((line) => line.trim()).filter(Boolean);
+  assert.equal(lines[0], "flowchart TD");
+
+  // Subgraphs open and close in pairs.
+  assert.equal(lines.filter((line) => /^subgraph /.test(line)).length, lines.filter((line) => line === "end").length);
+
+  // A box is declared by id["label"] or id{"label"}, in a subgraph or inline on an edge.
+  const subgraphs = new Set(lines.filter((line) => /^subgraph /.test(line)).map((line) => /^subgraph (\w+)/.exec(line)[1]));
+  const declared = new Set([...blocks[0].matchAll(/\b([A-Za-z][A-Za-z0-9]*)(?:\[|\{)"/g)].map((match) => match[1]).filter((id) => !subgraphs.has(id)));
+  // Every edge's two ends are boxes that were declared.
+  const edges = lines.filter((line) => /(-->|-\.->)/.test(line) && !line.startsWith("class"));
+  assert.ok(edges.length >= 20, "the diagram has its edges");
+  for (const edge of edges) {
+    const cleaned = edge.replace(/\|[^|]*\|/g, " ").replace(/\[[^\]]*\]|\{[^}]*\}/g, " ");
+    for (const id of cleaned.split(/-->|-\.->/).map((part) => part.trim()).filter(Boolean)) {
+      assert.equal(declared.has(id) || subgraphs.has(id), true, `${id} is used on an edge but never declared: ${edge}`);
+    }
+  }
+
+  // The three styles are defined, and every box is in exactly one of them.
+  const styled = new Map();
+  for (const line of lines.filter((entry) => entry.startsWith("class "))) {
+    const [, ids, style] = /^class ([\w,]+) (\w+)$/.exec(line);
+    for (const id of ids.split(",")) {
+      assert.equal(styled.has(id), false, `${id} has two styles`);
+      styled.set(id, style);
+    }
+  }
+  for (const style of ["built", "proposed", "person"]) assert.equal(lines.some((line) => line.startsWith(`classDef ${style} `)), true, `${style} is defined`);
+  assert.deepEqual([...declared].filter((id) => !styled.has(id)), [], "every box has a style");
+  assert.deepEqual([...styled.keys()].filter((id) => !declared.has(id)), [], "no style names a box that is not there");
+  // The proposed boxes are the ones the page says are not built.
+  assert.deepEqual([...styled].filter(([, style]) => style === "proposed").map(([id]) => id).sort(), ["lag", "open", "status", "summary"]);
+});
