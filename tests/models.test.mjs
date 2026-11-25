@@ -31,7 +31,7 @@ async function dir() {
 test("a config names its models, fills in what is left out, and keeps no secret", () => {
   const config = normalizeLlmConfig({ default: "omlx", models: MODELS });
   assert.equal(config.default, "omlx");
-  assert.deepEqual(config.models[0], { name: "omlx", label: "oMLX", baseUrl: "http://127.0.0.1:8000/v1", model: "big", apiKeyEnv: "OMLX_API_KEY", systemPrompt: undefined, timeoutMs: 600_000, allowRemote: false });
+  assert.deepEqual(config.models[0], { name: "omlx", label: "oMLX", baseUrl: "http://127.0.0.1:8000/v1", api: "openai", model: "big", apiKeyEnv: "OMLX_API_KEY", systemPrompt: undefined, timeoutMs: 600_000, allowRemote: false });
   assert.deepEqual([config.models[1].label, config.models[1].apiKeyEnv, config.models[1].timeoutMs], ["ollama", "", undefined], "the label is the name; no key variable means none");
   assert.equal(normalizeLlmConfig({ models: [{ name: "a", baseUrl: "http://x" }] }).models[0].model, "local");
   assert.equal(normalizeLlmConfig({ enabled: false, models: MODELS }), null);
@@ -196,7 +196,7 @@ test("a model that is not on this machine is refused unless it says it may be", 
 
 test("the status probe reads the chosen model, and nothing when there is none", () => {
   const [omlx] = listProfiles(normalizeLlmConfig({ models: MODELS }), ENV);
-  assert.deepEqual(probeEnv(omlx), { LOCAL_LLM_BASE_URL: "http://127.0.0.1:8000/v1", LOCAL_LLM_MODEL: "big", LOCAL_LLM_API_KEY: "omlx-key", LOCAL_LLM_ALLOW_REMOTE: "" });
+  assert.deepEqual(probeEnv(omlx), { LOCAL_LLM_BASE_URL: "http://127.0.0.1:8000/v1", LOCAL_LLM_API: "openai", LOCAL_LLM_MODEL: "big", LOCAL_LLM_API_KEY: "omlx-key", LOCAL_LLM_ALLOW_REMOTE: "" });
   assert.deepEqual(probeEnv(null), {});
   assert.equal(summarizeOptions(null) && Object.keys(summarizeOptions(null)).length, 0);
 });
@@ -250,4 +250,43 @@ test("loadModelEnv reads only the model's variables from a .env, and never the r
   const tolerant = {};
   await loadModelEnv(file, { env: tolerant, configFile });
   assert.equal(tolerant.LOCAL_LLM_MODEL, "my model");
+});
+
+test("a model says which API it speaks; openai is the default and anything else is refused", () => {
+  const claude = { name: "claude", api: "anthropic", baseUrl: "https://api.anthropic.com", model: "claude-sonnet-5-5", apiKeyEnv: "ANTHROPIC_API_KEY", allowRemote: true };
+  const config = normalizeLlmConfig({ models: [claude, MODELS[0]] });
+  assert.deepEqual(config.models.map((m) => m.api), ["anthropic", "openai"]);
+  assert.throws(() => normalizeLlmConfig({ models: [{ ...claude, api: "gemini" }] }), /"api" must be one of: openai, anthropic/);
+
+  const [profile] = listProfiles(config, { ANTHROPIC_API_KEY: "sk-ant-x" });
+  assert.equal(profile.api, "anthropic");
+  assert.equal(summarizeOptions(profile).api, "anthropic");
+  assert.equal(probeEnv(profile).LOCAL_LLM_API, "anthropic");
+  assert.equal(summarizeOptions(profile).apiKey, "sk-ant-x");
+
+  // The LOCAL_LLM_* model can say it too, and an unknown value is the default, not a surprise.
+  assert.equal(environmentProfile({ LOCAL_LLM_BASE_URL: "https://gw.example.com", LOCAL_LLM_API: "anthropic" }).api, "anthropic");
+  assert.equal(environmentProfile({ LOCAL_LLM_BASE_URL: "https://gw.example.com", LOCAL_LLM_API: "nonsense" }).api, "openai");
+  assert.equal(environmentProfile({ LOCAL_LLM_BASE_URL: "https://gw.example.com" }).api, "openai");
+});
+
+test("a key named by an anthropic model is read from .env for a cron run, like any other", async () => {
+  const d = await dir();
+  const configFile = path.join(d, "llm.json");
+  await writeFile(configFile, JSON.stringify({ models: [{ name: "claude", api: "anthropic", baseUrl: "https://api.anthropic.com", model: "m", apiKeyEnv: "ANTHROPIC_API_KEY", allowRemote: true }] }), "utf8");
+  const envFile = path.join(d, ".env");
+  await writeFile(envFile, "ANTHROPIC_API_KEY=sk-ant-x\nLOCAL_LLM_API=anthropic\nSLACK_WEBHOOK_URL=https://hooks.example.com/x\n", "utf8");
+  const env = {};
+  await loadModelEnv(envFile, { env, configFile });
+  assert.deepEqual(env, { ANTHROPIC_API_KEY: "sk-ant-x", LOCAL_LLM_API: "anthropic" }, "the key and the API, and nothing else");
+});
+
+test("the shipped config/llm.example.json is valid, carries no key, and shows both APIs", async () => {
+  const file = new URL("../config/llm.example.json", import.meta.url);
+  const config = normalizeLlmConfig(JSON.parse(await (await import("node:fs/promises")).readFile(file, "utf8")));
+  assert.equal(config.default, "omlx");
+  assert.deepEqual(config.models.map((m) => [m.name, m.api]), [["omlx", "openai"], ["ollama", "openai"], ["claude", "anthropic"], ["gateway", "anthropic"]]);
+  for (const hosted of config.models.filter((m) => m.api === "anthropic")) assert.equal(hosted.allowRemote, true, `${hosted.name} says it leaves the machine`);
+  assert.equal(config.models.filter((m) => m.allowRemote).length, 2, "only the hosted ones may leave");
+  assert.equal(JSON.stringify(config).includes("sk-"), false);
 });

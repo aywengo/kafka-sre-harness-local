@@ -149,7 +149,7 @@ export LOCAL_LLM_MODEL=qwen3.8:27b
 node src/cli.mjs triage --file incidents/example-lag.json --config config/clusters.example.json
 ```
 
-The base URL must be `127.0.0.1`, `localhost`, or `::1` unless you deliberately set `LOCAL_LLM_ALLOW_REMOTE=1`. Leave that unset. The CLI calls `${LOCAL_LLM_BASE_URL}/chat/completions` and does not follow redirects. If you run kafka-sre-llm instead of Ollama, point `LOCAL_LLM_BASE_URL` at that process's loopback `/v1` base.
+The base URL must be `127.0.0.1`, `localhost`, or `::1` unless you deliberately set `LOCAL_LLM_ALLOW_REMOTE=1`. Leave that unset. The CLI calls `${LOCAL_LLM_BASE_URL}/chat/completions` and does not follow redirects. A model that speaks Anthropic's Messages API (`api: anthropic` in `config/llm.json`, or `LOCAL_LLM_API=anthropic`) is supported too, but it is hosted: it needs an explicit `allowRemote`, and then what the harness sends it leaves the machine. See [Pi, and the models behind it](docs/pi.md). If you run kafka-sre-llm instead of Ollama, point `LOCAL_LLM_BASE_URL` at that process's loopback `/v1` base.
 
 Model prose is untrusted. It invents kubectl flags and Strimzi fields. The "What was observed" section is the fact list. The "Model" section is a restatement. If a check was not run, the report says it was not run.
 

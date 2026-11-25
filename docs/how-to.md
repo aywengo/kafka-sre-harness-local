@@ -652,7 +652,7 @@ export LOCAL_LLM_MODEL=qwen3.8:27b
 node src/cli.mjs triage --file incidents/example-lag.json --config config/clusters.example.json
 ```
 
-The host must be `127.0.0.1`, `localhost`, `::1`, or a name ending in `.localhost`, unless you set `LOCAL_LLM_ALLOW_REMOTE=1`. Leave that unset. The CLI posts to `${LOCAL_LLM_BASE_URL}/chat/completions` and refuses redirects. A down server still produces the fact sections; `Model` says the model was not reached.
+The host must be `127.0.0.1`, `localhost`, `::1`, or a name ending in `.localhost`, unless you set `LOCAL_LLM_ALLOW_REMOTE=1`. Leave that unset. The CLI posts to `${LOCAL_LLM_BASE_URL}/chat/completions` (or the Messages API path with `LOCAL_LLM_API=anthropic`, below) and refuses redirects. A down server still produces the fact sections; `Model` says the model was not reached.
 
 Treat the Model section as a restatement. The sections above it are the facts. If a check was not run, the report says so.
 
@@ -668,7 +668,9 @@ With one model, the `LOCAL_LLM_*` variables above are all you need. To keep more
     { "name": "ollama", "baseUrl": "http://127.0.0.1:11434/v1", "model": "my-ollama-model" } ] }
 ```
 
-Each model has a `name` (letters, digits, dots, dashes, underscores), a `baseUrl`, and optionally a `label` for the dropdown, a `model` id (default `local`), a `systemPrompt` of its own, a `timeoutSeconds` (1 to 3600), and `allowRemote: true` for a server that is not on this machine (otherwise the same loopback rule as above applies). **A key is never written in the file**: a model names the environment variable that holds it with `apiKeyEnv`, so the key stays in `.env` with the others. A model with no `apiKeyEnv` sends no key at all; it does not borrow `LOCAL_LLM_API_KEY` from another model. A file that puts an `apiKey` in a model is refused.
+Each model has a `name` (letters, digits, dots, dashes, underscores), a `baseUrl`, and optionally a `label` for the dropdown, a `model` id (default `local`), a `systemPrompt` of its own, a `timeoutSeconds` (1 to 3600), an `api` (`openai`, the default, or `anthropic`), and `allowRemote: true` for a server that is not on this machine (otherwise the same loopback rule as above applies). **A key is never written in the file**: a model names the environment variable that holds it with `apiKeyEnv`, so the key stays in `.env` with the others. A model with no `apiKeyEnv` sends no key at all; it does not borrow `LOCAL_LLM_API_KEY` from another model. A file that puts an `apiKey` in a model is refused.
+
+**A hosted model.** A model can speak Anthropic's Messages API instead of the OpenAI one: add `"api": "anthropic"`. The harness then posts to `<baseUrl>/v1/messages` (or `<baseUrl>/messages` when the URL already ends in `/v1`) with an `x-api-key` header and `anthropic-version: 2023-06-01`, and the dashboard's check reads `<baseUrl>/v1/models`. That fits Anthropic itself (`https://api.anthropic.com`) and any gateway that exposes the Messages API. It is one question and one answer: no tools are sent, whichever API it is. A hosted endpoint is not on this machine, so the model must say `"allowRemote": true`, or it is refused before any request is made. **Doing that sends what the ✦ buttons and the reports send, which is cluster facts and your notes, off this machine.** The Model chip says so on hover for any model that is not local. The key still comes from `apiKeyEnv` (for example `ANTHROPIC_API_KEY` in `.env`), never from the file. With the `LOCAL_LLM_*` variables the same choice is `LOCAL_LLM_API=anthropic`.
 
 **`LOCAL_LLM_*` stays as the fallback.** It is always one of the choices, named `env`, listed last. Which model is used, in order:
 

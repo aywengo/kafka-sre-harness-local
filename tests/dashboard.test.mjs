@@ -2674,3 +2674,28 @@ test("the agent buttons are wired in the page script", async () => {
   new Function(script);
   for (const needle of ['"/api/agent"', '[".agent-btn", agentCause]', 'original + " failed"']) assert.equal(script.includes(needle), true, needle);
 });
+
+test("the model chip probes a Messages API endpoint the way it expects, and says when the model is not on this machine", async () => {
+  const seen = [];
+  const fetchImpl = async (url, init) => { seen.push({ url: String(url), headers: init?.headers ?? {} }); return { ok: true, status: 200, async json() { return { data: [{ id: "claude-sonnet-5-5" }, { id: "claude-haiku-5-5" }] }; } }; };
+  const env = { LOCAL_LLM_BASE_URL: "https://api.anthropic.com", LOCAL_LLM_API: "anthropic", LOCAL_LLM_MODEL: "claude-sonnet-5-5", LOCAL_LLM_API_KEY: "sk-ant-x", LOCAL_LLM_ALLOW_REMOTE: "1" };
+  const models = await probeModels(env, fetchImpl);
+  assert.equal(seen[0].url, "https://api.anthropic.com/v1/models");
+  assert.equal(seen[0].headers["x-api-key"], "sk-ant-x");
+  assert.equal("authorization" in seen[0].headers, false);
+  assert.deepEqual([models.present, models.api, models.remote], [true, "anthropic", true]);
+  const state = modelState(models);
+  assert.equal(state.state, "ok");
+  assert.match(state.detail, /not on this machine: what the ✦ buttons send it leaves this machine/);
+
+  // Not allowed to leave: red, with the reason, and nothing was sent.
+  seen.length = 0;
+  const refused = await probeModels({ ...env, LOCAL_LLM_ALLOW_REMOTE: "" }, fetchImpl);
+  assert.equal(seen.length, 0);
+  assert.match(modelState(refused).detail, /not on this machine/);
+
+  // A local OpenAI-style model is as before, with no warning.
+  const local = await probeModels({ LOCAL_LLM_BASE_URL: "http://127.0.0.1:8000/v1", LOCAL_LLM_MODEL: "claude-sonnet-5-5" }, fetchImpl);
+  assert.equal(seen[0].url, "http://127.0.0.1:8000/v1/models");
+  assert.equal(modelState(local).detail, "Listed by the model server.");
+});

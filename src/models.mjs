@@ -1,5 +1,6 @@
 import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
 import path from "node:path";
+import { APIS } from "./llm.mjs";
 
 // Which model the harness talks to. Several can be set in config/llm.json and
 // one chosen (from the dashboard's Model chip, or `--llm <name>` on a command);
@@ -12,7 +13,9 @@ import path from "node:path";
 //     "models": [
 //       { "name": "omlx", "label": "oMLX (local)", "baseUrl": "http://127.0.0.1:8000/v1",
 //         "model": "my-model", "apiKeyEnv": "OMLX_API_KEY", "timeoutSeconds": 600 },
-//       { "name": "ollama", "baseUrl": "http://127.0.0.1:11434/v1", "model": "qwen" }
+//       { "name": "ollama", "baseUrl": "http://127.0.0.1:11434/v1", "model": "qwen" },
+//       { "name": "claude", "api": "anthropic", "baseUrl": "https://api.anthropic.com",
+//         "model": "claude-sonnet-5-5", "apiKeyEnv": "ANTHROPIC_API_KEY", "allowRemote": true }
 //     ] }
 //
 // An API key is never written in the file. A model names the environment
@@ -67,6 +70,8 @@ export function normalizeLlmConfig(value) {
     }
     if (!/^https?:$/.test(url.protocol)) throw new Error(`llm config model "${name}": "baseUrl" must be http or https.`);
     if (url.username || url.password) throw new Error(`llm config model "${name}": "baseUrl" must not contain a user name or password.`);
+    const api = entry.api === undefined ? "openai" : String(entry.api);
+    if (!APIS.includes(api)) throw new Error(`llm config model "${name}": "api" must be one of: ${APIS.join(", ")}.`);
     if (entry.apiKeyEnv !== undefined && !ENV_NAME.test(String(entry.apiKeyEnv))) throw new Error(`llm config model "${name}": "apiKeyEnv" is the name of an environment variable, such as "OMLX_API_KEY".`);
     const seconds = entry.timeoutSeconds ?? undefined;
     if (seconds !== undefined && (!Number.isFinite(seconds) || seconds < 1 || seconds > 3600)) throw new Error(`llm config model "${name}": "timeoutSeconds" must be between 1 and 3600.`);
@@ -75,6 +80,7 @@ export function normalizeLlmConfig(value) {
       name,
       label: String(entry.label ?? name).slice(0, 80),
       baseUrl: url.toString().replace(/\/$/, ""),
+      api,
       model: String(entry.model ?? "local"),
       apiKeyEnv: entry.apiKeyEnv === undefined ? "" : String(entry.apiKeyEnv),
       systemPrompt: entry.systemPrompt,
@@ -94,6 +100,7 @@ export function environmentProfile(env = process.env) {
     name: ENV_PROFILE,
     label: "Environment (LOCAL_LLM_*)",
     baseUrl: env.LOCAL_LLM_BASE_URL,
+    api: APIS.includes(env.LOCAL_LLM_API) ? env.LOCAL_LLM_API : "openai",
     model: env.LOCAL_LLM_MODEL || "local",
     apiKey: env.LOCAL_LLM_API_KEY || "",
     systemPrompt: env.LOCAL_LLM_SYSTEM_PROMPT || undefined,
@@ -109,6 +116,7 @@ export function listProfiles(config, env = process.env) {
     name: entry.name,
     label: entry.label,
     baseUrl: entry.baseUrl,
+    api: entry.api,
     model: entry.model,
     // Resolved from the named variable, and an empty string when there is none:
     // never undefined, so nothing downstream falls back to another model's key.
@@ -164,7 +172,7 @@ export async function resolveLlm({ configFile, stateFile, env = process.env, nam
 // model that has no key sends none instead of reading LOCAL_LLM_API_KEY.
 export function summarizeOptions(profile) {
   if (!profile) return {};
-  const options = { baseUrl: profile.baseUrl, model: profile.model, apiKey: profile.apiKey ?? "", allowRemote: profile.allowRemote };
+  const options = { baseUrl: profile.baseUrl, api: profile.api ?? "openai", model: profile.model, apiKey: profile.apiKey ?? "", allowRemote: profile.allowRemote };
   if (profile.systemPrompt !== undefined) options.systemPrompt = profile.systemPrompt;
   if (profile.timeoutMs !== undefined) options.timeoutMs = profile.timeoutMs;
   return options;
@@ -176,6 +184,7 @@ export function probeEnv(profile) {
   if (!profile) return {};
   return {
     LOCAL_LLM_BASE_URL: profile.baseUrl,
+    LOCAL_LLM_API: profile.api ?? "openai",
     LOCAL_LLM_MODEL: profile.model,
     LOCAL_LLM_API_KEY: profile.apiKey ?? "",
     LOCAL_LLM_ALLOW_REMOTE: profile.allowRemote ? "1" : "",
