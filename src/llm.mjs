@@ -46,7 +46,7 @@ export async function summarize(packet, options = {}) {
       body: JSON.stringify({
         model,
         temperature: 0,
-        max_tokens: 600,
+        max_tokens: options.maxTokens ?? 600,
         messages: [
           { role: "system", content: systemPrompt },
           { role: "user", content: packet },

@@ -1875,7 +1875,7 @@ test("no route answers a page on another origin or a rebinding host", async () =
   });
   try {
     const body = { environment: "stg", key: lines.key, cluster: "stg", kind: "gap", title: "t", detail: "d", reason: "r", file: "slack-A1-1.md" };
-    for (const route of ["/api/ack", "/api/unack", "/api/note", "/api/dismiss", "/api/llm", "/api/review", "/api/check", "/api/connect", "/api/bundle", "/api/dig", "/api/debug"]) {
+    for (const route of ["/api/ack", "/api/unack", "/api/note", "/api/dismiss", "/api/llm", "/api/curate", "/api/review", "/api/check", "/api/connect", "/api/bundle", "/api/dig", "/api/debug"]) {
       assert.equal(await post(route, body), 403, `${route} refuses a page on another origin`);
     }
     // Nothing happened: no acknowledgement, no note.
@@ -2108,4 +2108,122 @@ test("acknowledging one cause of a family takes it out of the family and into th
   assert.match(acked, /1 acknowledged cause/);
   assert.match(acked, /<details class="cause acked"/);
   assert.equal(acked.includes('<details class="family"'), false, "a family of one is just its cause");
+});
+
+// A model server for a dashboard test: it lists one model and answers a chat with `answer`,
+// optionally waiting on `gate` first so a test can hold a request open.
+function stubModelServer({ answer = "1. Read the topic sizes.\n2. Name the largest.", gate = null, fail = false } = {}) {
+  const calls = [];
+  const fetchImpl = async (url, init) => {
+    const href = String(url);
+    if (href.endsWith("/models")) return { ok: true, status: 200, async json() { return { data: [{ id: "stub" }] }; } };
+    calls.push({ href, body: init?.body ? JSON.parse(init.body) : null });
+    if (gate) await gate;
+    if (fail) throw new Error("not reached");
+    return { ok: true, status: 200, async json() { return { choices: [{ message: { content: answer } }] }; } };
+  };
+  return { calls, fetchImpl };
+}
+
+const MODEL_ENV = { LOCAL_LLM_BASE_URL: "http://127.0.0.1:8000/v1", LOCAL_LLM_MODEL: "stub" };
+
+async function withDashboard(paths, options, run) {
+  const server = createDashboardServer({ host: "127.0.0.1", paths, now: () => NOW, startedAt: null, ...options });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const { port } = server.address();
+  const post = async (route, body) => {
+    const response = await fetch(`http://127.0.0.1:${port}${route}`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body ?? {}) });
+    return { status: response.status, body: await response.json() };
+  };
+  const page = async () => (await (await fetch(`http://127.0.0.1:${port}/`)).text());
+  try {
+    await run({ post, page, port });
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+  }
+}
+
+async function openFlags(paths, count) {
+  for (let i = 0; i < count; i += 1) {
+    await appendFlag(paths.memoryPath, { kind: "gap", title: `flag number ${i}`, detail: "Name the topic.", environment: "demo" }, new Date(NOW.getTime() + i * 1000));
+  }
+}
+
+test("Curate with the model writes proposals with steps the model wrote, a few at a time", async () => {
+  const paths = await fixture();
+  await openFlags(paths, 5);
+  const model = stubModelServer();
+  await withDashboard(paths, { env: MODEL_ENV, fetchImpl: model.fetchImpl }, async ({ post, page }) => {
+    const first = await post("/api/curate");
+    assert.equal(first.status, 200);
+    assert.equal(first.body.created.length, 3, "three flags at a time");
+    assert.deepEqual([first.body.drafts, first.body.remaining], [0, 2]);
+    assert.equal(first.body.created.every((item) => item.draft === false), true);
+    assert.equal(model.calls.length, 3, "one request to the model per flag");
+    assert.match(model.calls[0].href, /\/chat\/completions$/);
+    const proposal = await readFileRaw(path.join(paths.memoryPath, "proposals", `${first.body.created[0].id}.md`), "utf8");
+    assert.match(proposal, /Read the topic sizes/);
+    assert.equal(/^Status: DRAFT/m.test(proposal), false, "a model's steps are not a draft");
+
+    const second = await post("/api/curate");
+    assert.deepEqual([second.body.created.length, second.body.remaining], [2, 0]);
+    assert.equal((await post("/api/curate")).status, 400, "nothing is left to curate");
+    assert.match((await post("/api/curate")).body.reason, /no open flags/);
+    assert.equal((await page()).includes('class="ai-btn curate-btn"'), false, "and the button is gone");
+  });
+});
+
+test("Curate with the model still writes the proposals when the model does not answer, as drafts, and says so", async () => {
+  const paths = await fixture();
+  await openFlags(paths, 2);
+  const model = stubModelServer({ fail: true });
+  await withDashboard(paths, { env: MODEL_ENV, fetchImpl: model.fetchImpl }, async ({ post }) => {
+    const result = await post("/api/curate");
+    assert.equal(result.status, 200);
+    assert.deepEqual([result.body.created.length, result.body.drafts], [2, 2], "both are placeholders, so both are drafts");
+    const proposal = await readFileRaw(path.join(paths.memoryPath, "proposals", `${result.body.created[0].id}.md`), "utf8");
+    assert.match(proposal, /^Status: DRAFT/m);
+    assert.match(proposal, /Model was unused/);
+  });
+});
+
+test("the model is asked for one thing at a time, and a missing model is said plainly", async () => {
+  const paths = await fixture();
+  await openFlags(paths, 3);
+  let release;
+  const gate = new Promise((resolve) => { release = resolve; });
+  const model = stubModelServer({ gate });
+  await withDashboard(paths, { env: MODEL_ENV, fetchImpl: model.fetchImpl }, async ({ post }) => {
+    const running = post("/api/curate");
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    const second = await post("/api/curate");
+    assert.equal(second.status, 409);
+    assert.match(second.body.reason, /model is busy with another request/);
+    release();
+    assert.equal((await running).status, 200);
+    assert.equal(model.calls.length, 3, "the refused request asked the model nothing");
+  });
+
+  const noModel = await fixture();
+  await openFlags(noModel, 1);
+  await withDashboard(noModel, { env: {}, fetchImpl: async () => { throw new Error("quiet"); } }, async ({ post, page }) => {
+    const refused = await post("/api/curate");
+    assert.equal(refused.status, 400);
+    assert.match(refused.body.reason, /No model is configured/);
+    assert.equal((await page()).includes('class="ai-btn curate-btn"'), false, "no model, so no button to press");
+  });
+});
+
+test("the Curate button is offered only with open flags and a model, and is wired in the page script", async () => {
+  const paths = await fixture();
+  const model = stubModelServer();
+  await withDashboard(paths, { env: MODEL_ENV, fetchImpl: model.fetchImpl }, async ({ page }) => {
+    assert.equal((await page()).includes('class="ai-btn curate-btn"'), false, "a model but no open flags");
+    await openFlags(paths, 2);
+    const html = await page();
+    assert.match(html, /class="ai-btn curate-btn"[^>]*>✦ Curate with the model <span class="dim">\(2 open\)<\/span>/);
+    const script = [...html.matchAll(/<script>([\s\S]*?)<\/script>/g)].map((m) => m[1]).join("\n");
+    new Function(script);
+    for (const needle of ["modelAction", 'route: "/api/curate"', '[".curate-btn", curateWithModel]']) assert.equal(script.includes(needle), true, needle);
+  });
 });

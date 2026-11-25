@@ -178,17 +178,21 @@ export async function curateFlags(dir, options = {}) {
   const actions = await readRecentActions(dir, 20);
   const now = options.now ?? new Date();
   const created = [];
+  // At most this many flags per call: each is a model call, and a page waiting on
+  // them should not wait on all of them at once. The rest stay open for the next call.
+  const limit = Number.isFinite(options.limit) ? options.limit : Infinity;
   await mkdir(files.proposals, { recursive: true });
   for (let i = 0; i < flags.length; i += 1) {
     const flag = flags[i];
     if (flag.status !== "open") continue;
+    if (created.length >= limit) break;
     const target = skillTarget(flag.kind, flag.title);
     const { text, draft } = await proposalBody(flag, actions, options);
     const markdown = proposalMarkdown(flag, text, target, draft);
     const proposalFile = path.join(files.proposals, `${flag.id}.md`);
     await writeFile(proposalFile, markdown, "utf8");
     flags[i] = { ...flag, status: "proposed", proposal: `${flag.id}.md`, curatedAt: now.toISOString() };
-    created.push({ id: flag.id, file: proposalFile, target });
+    created.push({ id: flag.id, file: proposalFile, target, draft });
   }
   await writeJournal(files.flags, flags);
   await ensureRootIndex(dir);

@@ -122,3 +122,15 @@ test("LOCAL_LLM_SYSTEM_PROMPT overrides the default, and options.systemPrompt ov
     else process.env.LOCAL_LLM_SYSTEM_PROMPT = previous;
   }
 });
+
+test("the length of the answer is the task's to set, and a report summary keeps its 600", async () => {
+  const bodies = [];
+  const fetchImpl = async (url, init) => {
+    bodies.push(JSON.parse(init.body));
+    return { ok: true, status: 200, async json() { return { choices: [{ message: { content: "ok" } }] }; } };
+  };
+  const base = { baseUrl: "http://127.0.0.1:1/v1", fetchImpl };
+  await summarize("facts", base);
+  await summarize("facts", { ...base, maxTokens: 1200 });
+  assert.deepEqual(bodies.map((body) => body.max_tokens), [600, 1200]);
+});
