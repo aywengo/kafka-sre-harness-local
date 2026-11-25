@@ -107,7 +107,7 @@ MCP reads are tool names, after the `mcp__server__` prefix, that start with `lis
 | --- | --- |
 | `.pi/settings.json` | `defaultThinkingLevel` `off` |
 | `.pi/APPEND_SYSTEM.md` | Extra system prompt: quote tool output, keep Secrets out of replies, throttle 0 is tight |
-| `skills/*/SKILL.md` | The one set of skills for every harness: the CLI driver, Strimzi health, consumer lag, schema change, incident triage. `.pi/skills` and `.claude/skills` are links to it |
+| `skills/*/SKILL.md` | The one set of skills for every harness: the CLI driver, Strimzi health, consumer lag, schema change, incident triage, loops (defining checks, follow-ups and alerts), and the knowledge base (what to record, where, and how). `.pi/skills` and `.claude/skills` are links to it |
 | `.claude/settings.json`, `scripts/claude-gate.mjs` | Claude Code's `PreToolUse` hook: the same policy as the Pi extension, through `src/gate-hook.mjs`, failing closed |
 | `.pi/mcp.json` | Schema Registry viewer and brokers image, both `enabled: false` |
 | `.pi/extensions/write-gate.js` | `tool_call` and `user_bash` hooks into `policy.mjs` |

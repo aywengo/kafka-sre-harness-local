@@ -364,6 +364,8 @@ The next cron firing picks it up (each run is a fresh process), and the dashboar
 
 A loop that differs only by cadence, label, which check it runs, or what it reacts to is a config change. A loop that checks something new (consumer lag, say) is code: the checks live in `src/k8s.mjs` and `src/triage.mjs`, and are selected in `src/checks.mjs`, not defined in the schedule. A mistake in one loop's fields (an unknown `check`, an `after` that names nothing, a pattern that does not parse) is a `schedule error` on that loop's own row, and does not stop the others.
 
+`node src/cli.mjs loops` lists every loop (its environment, clock, check, what sets it off, its alert, when it last ran and is next due) and checks them all without touching a cluster. It exits 1 and prints a `PROBLEM` line for any loop that would not run, so run it after editing the file. The shared `loops` skill teaches an agent the same procedure, and `knowledge-base` does it for what the harness remembers.
+
 ### Checks: what a loop reads
 
 `check` selects a fixed, read-only part of what the harness already reads. It is never a command, and nothing a schedule says reaches an argv.

@@ -7,7 +7,7 @@ description: Drive the local Strimzi on-call CLI. Use when triaging an incident 
 
 Run every command from the directory that contains `src/cli.mjs`. The CLI is `node src/cli.mjs`. `node src/cli.mjs help` is the flag list. Cluster facts come from that CLI.
 
-The skills in this folder are shared: Pi, Claude Code and OpenCode load the same files (`.pi/skills` and `.claude/skills` are links to `skills/`). This one is the driver for the CLI; the others are procedures to follow with it.
+The skills in this folder are shared: Pi, Claude Code and OpenCode load the same files (`.pi/skills` and `.claude/skills` are links to `skills/`). This one is the driver for the CLI; the others are procedures to follow with it. To define or explain a scheduled check, a follow-up check or an alert, load `loops`. To record, read or curate what the harness remembers, load `knowledge-base`.
 
 ## Memory
 
@@ -39,7 +39,7 @@ node src/cli.mjs memory accept <id>
 node src/cli.mjs memory dismiss <id>
 ```
 
-When a check, field, or procedure is missing or wrong, record `memory flag` and keep working from the report. Do not edit skill files in that turn. Propose a new skill with `--kind skill`. Run `memory curate` when the operator asks. Run `memory accept` only after the operator names the proposal id. A proposal marked `Status: DRAFT` has placeholder steps and is refused: it needs real steps and a description that says when to use the skill first. `memory dismiss <id>` closes a flag or proposal without making a skill. Accept creates a new directory under `skills/` and never overwrites `kafka-sre`, `strimzi-health`, `consumer-lag`, `schema-change`, or `incident-triage`.
+When a check, field, or procedure is missing or wrong, record `memory flag` and keep working from the report. Do not edit skill files in that turn. Propose a new skill with `--kind skill`. Run `memory curate` when the operator asks. Run `memory accept` only after the operator names the proposal id. A proposal marked `Status: DRAFT` has placeholder steps and is refused: it needs real steps and a description that says when to use the skill first. `memory dismiss <id>` closes a flag or proposal without making a skill. Accept creates a new directory under `skills/` and never overwrites `kafka-sre`, `strimzi-health`, `consumer-lag`, `schema-change`, `incident-triage`, `loops`, or `knowledge-base`.
 
 Cluster names, decisions, and working notes stay in this directory. Leave them out of any hosted or home-directory agent memory. The CLI scrubs tokens, PEM bodies, and webhook URLs before it writes.
 
@@ -63,6 +63,7 @@ A missing `config/clusters.json` stops the live commands. Say the file is missin
 | Classify a command | `node src/cli.mjs gate --config config/clusters.json -- <argv>` |
 | Slack DMs and @mentions | `node src/cli.mjs slack --config config/clusters.json --no-llm` |
 | Due schedules | `node src/cli.mjs tick --config config/clusters.json --no-llm` (a loop calls the model only with `"llm": true`; `--no-llm` overrides that). A loop may name a `check`, run `after` another loop, or `alert`: see docs/how-to.md |
+| List and check the loops | `node src/cli.mjs loops --config config/clusters.json` (reads files only, no cluster; exits 1 on a problem) |
 | Recent memory | `node src/cli.mjs memory --limit 10` |
 | Flag a knowledge gap | `node src/cli.mjs memory flag --kind gap\|wrong\|skill --title "..." --detail "..."` |
 | Curate open flags | `node src/cli.mjs memory curate --no-llm` |

@@ -17,6 +17,8 @@ const PROTECTED_SKILLS = new Set([
   "consumer-lag",
   "schema-change",
   "incident-triage",
+  "loops",
+  "knowledge-base",
 ]);
 
 const TOPICS = {

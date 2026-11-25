@@ -1,11 +1,12 @@
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import { mkdtemp, readFile, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { CHECK_NAMES, checkParts } from "../src/checks.mjs";
 import { findingKey } from "../src/findings.mjs";
-import { alertMessage, evaluateRule, loopProblems, normalizeLoop, readLoopState, runLoops, writeLoopState } from "../src/loops.mjs";
+import { alertMessage, describeLoops, evaluateRule, loopProblems, normalizeLoop, readLoopState, runLoops, writeLoopState } from "../src/loops.mjs";
 import { resolveSchedules } from "../src/schedule.mjs";
 
 const NOW = new Date("2026-11-24T12:00:00.000Z");
@@ -261,4 +262,45 @@ test("the shipped config/schedules.example.json is valid, and its loops use what
   assert.deepEqual(schedules.map((s) => normalizeLoop(s, schedules).check), ["health", "connectors", "disk", "health"]);
   assert.equal(schedules.filter((s) => s.after).length, 1, "one loop is set off by another");
   assert.equal(schedules.filter((s) => s.alert).length, 1, "one loop alerts");
+});
+
+test("loops lists each loop with what it checks, what sets it off, its alert, and when it runs next", () => {
+  const schedules = [
+    { id: "stg-health", cluster: "stg", every: "15m", llm: true, alert: { when: "findings", match: "FAILED", min: 2, deliver: ["slack", "email"], cooldown: "2h" } },
+    { id: "stg-connectors", cluster: "stg", after: "stg-health", check: "connectors", match: "^KafkaConnector", cooldown: "30m" },
+    { id: "stg-morning", cluster: "stg", dailyAt: "07:30" },
+    { id: "ghost", cluster: "nowhere", every: "1h" },
+    { id: "typo", cluster: "stg", every: "15m", check: "nope" },
+  ];
+  const stamp = new Date(NOW.getTime() - 5 * 60_000).toISOString();
+  const rows = describeLoops({ schedules, environments: [{ name: "stg", healthEvery: "1h" }], state: { "stg-health": stamp }, loopState: { seen: {}, fired: { "stg-connectors": "2026-11-24T10:00:00.000Z" } }, now: NOW });
+  const row = (id) => rows.find((r) => r.id === id);
+
+  assert.deepEqual([row("stg-health").clock, row("stg-health").check, row("stg-health").llm, row("stg-health").problem], ["every 15m", "health", true, ""]);
+  assert.equal(row("stg-health").alert, "findings /FAILED/ x2 -> slack, email, cooldown 2h");
+  assert.equal(row("stg-health").next, new Date(NOW.getTime() + 10 * 60_000 - 60_000).toISOString(), "ten minutes on, less the minute of slack a tick is allowed");
+  assert.deepEqual([row("stg-connectors").clock, row("stg-connectors").check, row("stg-connectors").when, row("stg-connectors").next], ["after stg-health", "connectors", "new-findings /^KafkaConnector/, cooldown 30m", ""]);
+  assert.equal(row("stg-connectors").last, "2026-11-24T10:00:00.000Z", "a follower's last run is when it last fired");
+  assert.equal(row("stg-morning").clock, "daily 07:30");
+  assert.match(row("ghost").problem, /"nowhere" is not an environment. Known: stg/);
+  assert.match(row("typo").problem, /"check" must be one of/);
+  assert.equal(row("typo").next, "", "a loop that would not run has no next time");
+});
+
+test("the loops command lists loops without touching a cluster, and fails on a problem", async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), "kafka-sre-loops-cli-"));
+  const run = (schedules) => {
+    return writeFile(path.join(dir, "schedules.json"), JSON.stringify({ schedules }), "utf8").then(() => spawnSync(process.execPath, [
+      "src/cli.mjs", "loops", "--now", NOW.toISOString(), "--config", "config/clusters.example.json", "--schedules", path.join(dir, "schedules.json"), "--state", path.join(dir, "none", "s.json"),
+    ], { cwd: path.resolve(path.dirname(new URL(import.meta.url).pathname), ".."), encoding: "utf8", env: { PATH: "/nonexistent" } }));
+  };
+  const good = await run([{ id: "a", cluster: "demo", every: "15m" }, { id: "b", cluster: "demo", after: "a", check: "connectors" }]);
+  assert.equal(good.status, 0, good.stderr);
+  assert.match(good.stdout, /^a  demo  every 15m  check health\n  last never, next /);
+  assert.match(good.stdout, /b  demo  after a  check connectors\n  runs when: new-findings, cooldown 1h\n  last never\n/);
+
+  const bad = await run([{ id: "a", cluster: "demo", every: "15m", check: "lag" }]);
+  assert.equal(bad.status, 1);
+  assert.match(bad.stdout, /PROBLEM: Schedule a: "check" must be one of: health, connectors, pods, disk, registry\./);
+  assert.equal((await run([])).stdout, "(no loops)\n");
 });
