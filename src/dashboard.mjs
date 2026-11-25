@@ -12,8 +12,8 @@ import { buildDebugPrompt, debugUrl, loadDebugConfig } from "./debug.mjs";
 import { launchDig, loadDigConfig } from "./dig.mjs";
 import { environmentProfile, probeEnv, resolveLlm, summarizeOptions, writeSelection } from "./models.mjs";
 import { loadSlackConfig } from "./slack-source.mjs";
-import { diffFindings, groupFamilies, groupFindings, resourceLabel, resourceNameFrom, resourceQualifier } from "./findings.mjs";
-import { isLocalModelUrl } from "./llm.mjs";
+import { diffFindings, findingCause, groupFamilies, groupFindings, normalizeCause, resourceLabel, resourceNameFrom, resourceQualifier } from "./findings.mjs";
+import { isLocalModelUrl, summarize } from "./llm.mjs";
 import { LoopBusyError, readLoopLock, withLoopLock } from "./lock.mjs";
 import {
   appendAck,
@@ -28,6 +28,7 @@ import {
   readAgent,
   readJournal,
   readRecentActions,
+  redactSecrets,
 } from "./memory.mjs";
 import { evaluateSchedules, resolveSchedules } from "./schedule.mjs";
 import { formatWarsaw, isOverdue, nextDueAt, relativeAge, warsawClock } from "./time.mjs";
@@ -801,6 +802,30 @@ export function taskModelOptions(profile, { systemPrompt, maxTokens = 600, fetch
   return { ...summarizeOptions(profile), systemPrompt, maxTokens, timeoutMs: profile.timeoutMs ?? 120_000, ...(fetchImpl ? { fetchImpl } : {}) };
 }
 
+// The instructions for a suggested note. It is a draft for a person to edit, so
+// it is held to the facts it is given, told to say what it does not know, and
+// kept short; it is never saved by itself.
+export const NOTE_SYSTEM_PROMPT = "You help an on-call engineer write a short note about one Kafka finding, to be kept with the environment's records and handed to whoever investigates it next. Use only the facts you are given. Say what the finding is in plain words and, only if the recorded context says so, who owns it or whether it is expected. If something is not known, say that it is not known. Do not suggest commands, restarts or changes, and do not invent causes, owners, tickets or dates. At most three sentences.";
+
+// What the model reads for a note: the finding, the cause as the harness groups
+// it, and what has already been recorded for this environment.
+export function notePacket({ environment, lines, context = {} }) {
+  const out = [
+    `Environment: ${environment}`,
+    "The finding, as the harness recorded it in the latest check:",
+    ...lines.slice(0, 3).map((line) => `- ${oneLineText(line, 600)}`),
+    `The cause, as the harness groups it: ${normalizeCause(findingCause(lines[0]))}`,
+  ];
+  const known = [
+    ...(context.decisions ?? []).map((row) => `- Decision (${String(row.at ?? "").slice(0, 10)}): ${oneLineText(`${row.title}: ${row.decision}${row.because ? ` Because ${row.because}` : ""}`, 300)}`),
+    ...(context.notes ?? []).map((row) => `- Note (${String(row.at ?? "").slice(0, 10)}): ${oneLineText(row.text, 300)}`),
+  ];
+  if (known.length) out.push("What has already been recorded for this environment (it may be out of date):", ...known);
+  else out.push("Nothing has been recorded yet for this environment.");
+  out.push("Write the note.");
+  return out.join("\n");
+}
+
 // Where the Slack source is set: beside the environments file, unless told.
 function slackConfigPathFor(paths) {
   if (paths.slackConfigPath) return paths.slackConfigPath;
@@ -1179,6 +1204,12 @@ const DASHBOARD_STYLE = `
     button[type="submit"]:hover { filter: brightness(1.08); color: #fff; background: var(--accent); }
     .model-state select { font: inherit; font-size: .88rem; font-weight: 600; padding: 0 .2rem; border: none; background: transparent; color: var(--text); max-width: 22rem; cursor: pointer; }
     .model-state select:focus { outline: 2px solid var(--accent); outline-offset: 2px; border-radius: 4px; }
+    .note-dialog { border: 1px solid var(--border); border-radius: 14px; padding: 1.1rem 1.25rem; width: min(560px, calc(100vw - 2rem)); background: var(--surface); color: var(--text); box-shadow: var(--shadow); }
+    .note-dialog::backdrop { background: rgba(10, 14, 22, .45); }
+    .note-dialog h3 { margin: 0 0 .25rem; font-size: 1rem; text-transform: none; letter-spacing: 0; color: var(--text); }
+    .note-dialog textarea { width: 100%; margin-top: .5rem; resize: vertical; font: inherit; font-size: .92rem; }
+    .note-actions { display: flex; gap: .5rem; align-items: center; margin-top: .6rem; }
+    .note-actions .spacer { flex: 1; }
     .pane-actions { margin: .2rem 0 .6rem; }
     .ai-btn { font-size: .8rem; padding: .3rem .75rem; border-radius: 9px; color: var(--accent); border-color: var(--accent); background: var(--accent-bg); }
     .env-actions { display: inline-flex; gap: .3rem; margin-left: .35rem; }
@@ -1604,6 +1635,21 @@ export function renderDashboard(status) {
   </div>
   </main>
 
+  <dialog id="note-dialog" class="note-dialog">
+    <form id="note-form" method="dialog">
+      <h3 id="note-title">A note</h3>
+      <p class="meta" id="note-help"></p>
+      <textarea id="note-text" rows="6" maxlength="2000" aria-label="Note" placeholder="What should whoever picks this up know?"></textarea>
+      <p class="meta" id="note-status" role="status"></p>
+      <div class="note-actions">
+        ${status.llm?.available ? '<button type="button" id="note-suggest" class="ai-btn" title="The model drafts a note from this finding and what is already recorded for the environment. You edit it before saving; it is never saved on its own.">✦ Suggest with the model</button>' : ""}
+        <span class="spacer"></span>
+        <button type="button" id="note-cancel">Cancel</button>
+        <button type="submit" id="note-save" class="primary">Save note</button>
+      </div>
+    </form>
+  </dialog>
+
   <script>
     // Long actions (a check, Reconnect, Debug) pause the live update, so the
     // rows they act on are not swapped out from under them.
@@ -1760,20 +1806,59 @@ export function renderDashboard(status) {
     }
     // Buttons inside the live parts are swapped every update, so they are
     // handled by one listener on the document rather than bound one by one.
-    async function noteFinding(button) {
-      const environment = button.getAttribute("data-environment") || "";
-      const resource = button.getAttribute("data-resource") || "";
-      const text = window.prompt(\`A note about \${resource}. It is kept for \${environment} and goes along when you hand one of its causes to an agent.\`);
-      if (!text || !text.trim()) return;
-      button.disabled = true;
+    // A note about a finding: a dialog, so the model's suggestion has somewhere to land
+    // and be edited before anything is saved.
+    const noteDialog = document.getElementById("note-dialog");
+    const noteText = document.getElementById("note-text");
+    const noteStatus = document.getElementById("note-status");
+    const noteSuggest = document.getElementById("note-suggest");
+    let noteTarget = null;
+    function noteFinding(button) {
+      noteTarget = { button, environment: button.getAttribute("data-environment") || "", resource: button.getAttribute("data-resource") || "" };
+      document.getElementById("note-title").textContent = \`A note about \${noteTarget.resource}\`;
+      document.getElementById("note-help").textContent = \`Kept for \${noteTarget.environment}. It goes along when you hand one of its causes to an agent.\`;
+      noteText.value = "";
+      noteStatus.textContent = "";
+      noteDialog.showModal();
+      noteText.focus();
+    }
+    document.getElementById("note-cancel").addEventListener("click", () => noteDialog.close());
+    document.getElementById("note-form").addEventListener("submit", async (event) => {
+      event.preventDefault();
+      if (!noteText.value.trim()) { noteStatus.textContent = "Write something first."; return; }
+      const save = document.getElementById("note-save");
+      save.disabled = true;
       try {
-        const { result } = await postJson("/api/note", { environment, resource, text: text.trim() });
-        button.textContent = result.ok ? "✓" : "!";
-        button.title = result.ok ? "Note saved" : \`Not saved: \${result.reason}\`;
+        const { response, result } = await postJson("/api/note", { environment: noteTarget.environment, resource: noteTarget.resource, text: noteText.value.trim() });
+        if (!response.ok || !result.ok) throw new Error(result.reason || \`HTTP \${response.status}\`);
+        noteDialog.close();
+        if (noteTarget.button.isConnected) { noteTarget.button.textContent = "✓"; noteTarget.button.title = "Note saved"; }
+        liveUpdate();
       } catch (error) {
-        button.textContent = "!";
-        button.title = \`Not saved: \${error.message}\`;
+        noteStatus.textContent = \`Not saved: \${error.message}\`;
+      } finally {
+        save.disabled = false;
       }
+    });
+    if (noteSuggest) {
+      noteSuggest.addEventListener("click", async () => {
+        if (noteText.value.trim() && !window.confirm("Replace what you typed with the model's suggestion?")) return;
+        noteSuggest.disabled = true;
+        beginAction();
+        noteStatus.textContent = "Asking the model… this can take a minute or more.";
+        try {
+          const { response, result } = await postJson("/api/suggest-note", { environment: noteTarget.environment, resource: noteTarget.resource });
+          if (!response.ok || !result.ok) throw new Error(result.reason || \`HTTP \${response.status}\`);
+          noteText.value = result.text;
+          noteStatus.textContent = "Suggested by the model. Edit it, then save, or cancel to throw it away.";
+          noteText.focus();
+        } catch (error) {
+          noteStatus.textContent = \`The model could not help: \${error.message}\`;
+        } finally {
+          noteSuggest.disabled = false;
+          endAction();
+        }
+      });
     }
     async function acknowledgeCause(button) {
       const label = button.getAttribute("data-label") || "this cause";
@@ -2305,6 +2390,38 @@ export function createDashboardServer(options) {
         } catch (error) {
           res.writeHead(error.status ?? 400, { "content-type": "application/json" });
           res.end(JSON.stringify({ ok: false, reason: error.message || "could not curate" }));
+        }
+        return;
+      }
+      if (req.method === "POST" && url.pathname === "/api/suggest-note") {
+        let body;
+        try {
+          body = await readJsonBody(req, MAX_BODY_BYTES);
+        } catch (error) {
+          res.writeHead(error.status ?? 400, { "content-type": "application/json" });
+          res.end(JSON.stringify({ ok: false, reason: error.message }));
+          return;
+        }
+        try {
+          const result = await withModel(async () => {
+            const profile = await modelForTask(paths, options.env ?? process.env);
+            const environment = await assertKnownEnvironment(paths.configPath, body.environment);
+            if (!environment) throw Object.assign(new Error("A note is about one environment."), { status: 400 });
+            const latest = checksFor(await readRecentActions(paths.memoryPath, 100), environment)[0];
+            if (!latest?.ref) throw Object.assign(new Error(`There is no completed check of ${environment} to take the finding from yet.`), { status: 404 });
+            const lines = (await readFindingsFromReport(latest.ref)).filter((line) => resourceLabel(line) === String(body.resource ?? ""));
+            if (lines.length === 0) throw Object.assign(new Error(`That finding is no longer in the latest check of ${environment}. Reload the page.`), { status: 404 });
+            const context = await recentKnowledge(paths.memoryPath, environment);
+            const answer = await summarize(notePacket({ environment, lines, context }), taskModelOptions(profile, { systemPrompt: NOTE_SYSTEM_PROMPT, maxTokens: 300, fetchImpl: options.fetchImpl }));
+            if (!answer.used || !answer.text.trim()) throw Object.assign(new Error(answer.reason || "The model did not answer."), { status: 502 });
+            // The model's words are untrusted text: scrubbed like any note, and kept short.
+            return { text: redactSecrets(answer.text).trim().slice(0, 1000) };
+          });
+          res.writeHead(200, { "content-type": "application/json" });
+          res.end(JSON.stringify({ ok: true, ...result }));
+        } catch (error) {
+          res.writeHead(error.status ?? 400, { "content-type": "application/json" });
+          res.end(JSON.stringify({ ok: false, reason: error.message || "could not suggest a note" }));
         }
         return;
       }
