@@ -1115,6 +1115,15 @@ const DASHBOARD_STYLE = `
     button:disabled { opacity: .5; cursor: default; }
     button[type="submit"], .primary { background: var(--accent); border-color: var(--accent); color: #fff; }
     button[type="submit"]:hover { filter: brightness(1.08); color: #fff; background: var(--accent); }
+    .env-actions { display: inline-flex; gap: .3rem; margin-left: .35rem; }
+    .icon-btn { display: inline-flex; align-items: center; justify-content: center; width: 1.9rem; height: 1.9rem; padding: 0; font-size: 1.05rem; line-height: 1; border-radius: 8px; color: var(--muted); background: transparent; border: 1px solid var(--border); }
+    .icon-btn:hover:not(:disabled) { color: var(--accent); border-color: var(--accent); background: var(--accent-bg); }
+    .action-output { margin-top: 1rem; padding: .8rem 1rem; background: var(--surface); border: 1px solid var(--border); border-left: 4px solid var(--border-strong); border-radius: 12px; box-shadow: var(--shadow); }
+    .action-output.ok { border-left-color: var(--ok); }
+    .action-output.bad { border-left-color: var(--bad); }
+    .action-head { display: flex; align-items: center; gap: .75rem; }
+    .action-head .dim { flex: 1; }
+    .action-output pre { margin: .7rem 0 0; max-height: 420px; overflow: auto; }
     .dismiss-btn { font-size: .72rem; padding: .1rem .5rem; font-weight: 600; border-radius: 7px; color: var(--muted); }
     .copy-btn, .dig-btn, .debug-btn, .ack-btn, .unack-btn { font-size: .72rem; padding: .12rem .55rem; font-weight: 600; border-radius: 7px; }
     .cause .copy-btn { margin-left: auto; }
@@ -1126,12 +1135,6 @@ const DASHBOARD_STYLE = `
       border: 1px solid var(--border-strong); background: var(--surface); color: var(--text);
     }
     select:focus, input[type="text"]:focus { outline: 2px solid var(--accent); outline-offset: 1px; }
-    .actions { display: grid; gap: 1rem 2rem; grid-template-columns: repeat(auto-fit, minmax(min(100%, 420px), 1fr)); }
-    .actions .action h3 { margin: 0 0 .5rem; }
-    .run-check { display: flex; flex-wrap: wrap; align-items: center; gap: .55rem; margin: 0; padding: 0; border: none; }
-    .run-check input[type="text"] { flex: 1 1 260px; min-width: 200px; }
-    .actions .meta { margin: .45rem 0 0; font-size: .8rem; }
-    #check-result, #connect-result { margin-top: .75rem; max-height: 420px; overflow: auto; }
     .copy-fallback textarea { width: 100%; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: .78rem; }
 
     /* Tables, code */
@@ -1185,14 +1188,7 @@ export function renderDashboard(status) {
   const now = new Date(status.at || Date.now());
   const trustClass = { "read-only": "badge-ok", ask: "badge-warn", "allow-all": "badge-bad" };
 
-  const environmentNames = [...new Set(status.loops.map((row) => row.environment))];
-  const environmentOptions = environmentNames
-    .map((name) => `<option value="${escapeHtml(name)}">${escapeHtml(name)}</option>`)
-    .join("");
   const connectableEnvironments = status.connectableEnvironments ?? [];
-  const connectEnvironmentOptions = connectableEnvironments
-    .map((name) => `<option value="${escapeHtml(name)}">${escapeHtml(name)}</option>`)
-    .join("");
 
   // The headline over everything: which environments need a look, in one
   // sentence, before any detail. Several loops can watch one environment, so
@@ -1308,6 +1304,10 @@ export function renderDashboard(status) {
     return `${row.nextAt ? `next ${escapeHtml(warsawClock(new Date(row.nextAt)))}` : ""}${overdue}`;
   };
 
+  // Run a health check now, and (where a connect command is set) Reconnect, as
+  // icons on the card of the environment they act on.
+  const environmentActions = (name) => `<span class="env-actions"><button type="button" class="icon-btn check-btn" data-environment="${escapeHtml(name)}" title="Run a health check on ${escapeHtml(name)} now. It reads the cluster only, like kubectl get, and skips the local model so it returns promptly." aria-label="Run a health check on ${escapeHtml(name)}">↻</button>${connectableEnvironments.includes(name) ? `<button type="button" class="icon-btn connect-btn" data-environment="${escapeHtml(name)}" title="Reconnect ${escapeHtml(name)}: run its own connect command (a tunnel or VPN script you configured). The harness only runs it, with the argv you set. It can take a minute or more." aria-label="Reconnect ${escapeHtml(name)}">⇄</button>` : ""}</span>`;
+
   // One card per loop: colour and the number that matters first, then when it
   // was checked, then the causes.
   const envCards = status.loops.length
@@ -1327,7 +1327,7 @@ export function renderDashboard(status) {
           ? '<span class="big">!</span><span class="what">cluster not read</span>'
           : `<span class="big">${active}</span><span class="what">active finding${active === 1 ? "" : "s"}</span>${acknowledged ? `<span class="more">${acknowledged} acknowledged</span>` : ""}`;
       return `<article class="env tone-${level}">
-        <div class="env-head"><span class="dot ${severity.dot}"></span><h3>${escapeHtml(row.environment)}</h3>${trustBadge}${statusCell}</div>
+        <div class="env-head"><span class="dot ${severity.dot}"></span><h3>${escapeHtml(row.environment)}</h3>${trustBadge}${statusCell}${environmentActions(row.environment)}</div>
         <div class="env-stat">${stat}</div>
         <dl class="env-meta">
           <div><dt>Checked</dt><dd>${checkedCell(row)}</dd></div>
@@ -1461,32 +1461,9 @@ export function renderDashboard(status) {
       <p class="meta">The browser blocked the clipboard. Select all and copy:</p>
       <textarea readonly rows="12"></textarea>
     </div>
-  </section>
-
-  <section class="wide">
-    <h2>Actions</h2>
-    <div class="actions">
-      <div class="action">
-        <h3>Health check</h3>
-        <form id="check-form" class="run-check">
-          <select name="cluster" ${environmentOptions ? "" : "disabled"}>${environmentOptions || '<option value="">No environments loaded</option>'}</select>
-          <button type="submit" ${environmentOptions ? "" : "disabled"}>Run a health check now</button>
-          <span id="check-status" class="dim"></span>
-        </form>
-        <p class="meta">Reads the cluster only, same as <code>kubectl get</code>. Skips the local model so this returns promptly.</p>
-        <pre id="check-result" hidden></pre>
-      </div>
-      ${connectableEnvironments.length ? `
-      <div class="action">
-        <h3>Connection</h3>
-        <form id="connect-form" class="run-check">
-          <select name="cluster">${connectEnvironmentOptions}</select>
-          <button type="submit">Reconnect</button>
-          <span id="connect-status" class="dim"></span>
-        </form>
-        <p class="meta">Runs that environment's own <code>connect</code> command (configured in <code>config/clusters.json</code>) &mdash; a bastion tunnel, VPN check, or similar. It is your own local script; the harness only runs it, with the argv you configured.</p>
-        <pre id="connect-result" hidden></pre>
-      </div>` : ""}
+    <div id="action-output" class="action-output" hidden>
+      <div class="action-head"><strong id="action-title"></strong><span id="action-status" class="dim"></span><button type="button" id="action-close" class="icon-btn" aria-label="Dismiss">×</button></div>
+      <pre id="action-result" hidden></pre>
     </div>
   </section>
 
@@ -1613,67 +1590,47 @@ export function renderDashboard(status) {
       return { response, result };
     }
 
-    const checkForm = document.getElementById("check-form");
-    if (checkForm) {
-      checkForm.addEventListener("submit", async (event) => {
-        event.preventDefault();
-        const button = checkForm.querySelector("button");
-        const statusEl = document.getElementById("check-status");
-        const resultEl = document.getElementById("check-result");
-        const cluster = new FormData(checkForm).get("cluster");
-        button.disabled = true;
-        beginAction();
-        statusEl.textContent = \`Running a health check on \${cluster}…\`;
-        resultEl.hidden = true;
-        try {
-          const { response, result } = await postJson("/api/check", { cluster });
-          if (!response.ok || !result.ok) {
-            statusEl.textContent = \`Check failed: \${result.reason || response.status}\`;
-          } else {
-            statusEl.textContent = \`Done. \${result.findings.length} finding(s).\`;
-            resultEl.textContent = result.markdown;
-            resultEl.hidden = false;
-          }
-        } catch (error) {
-          statusEl.textContent = \`Check failed: \${error.message}\`;
-        } finally {
-          button.disabled = false;
-          endAction();
-          liveUpdate();
-        }
-      });
+    // One panel says what the last action did. It sits outside the live parts, so
+    // the next update does not wipe it while it is being read.
+    const outputBox = document.getElementById("action-output");
+    const outputTitle = document.getElementById("action-title");
+    const outputStatus = document.getElementById("action-status");
+    const outputResult = document.getElementById("action-result");
+    document.getElementById("action-close").addEventListener("click", () => { outputBox.hidden = true; });
+    function showAction(title, text, tone, body) {
+      outputTitle.textContent = title;
+      outputStatus.textContent = text;
+      outputBox.className = "action-output" + (tone ? " " + tone : "");
+      outputResult.textContent = body || "";
+      outputResult.hidden = !body;
+      outputBox.hidden = false;
     }
-    const connectForm = document.getElementById("connect-form");
-    if (connectForm) {
-      connectForm.addEventListener("submit", async (event) => {
-        event.preventDefault();
-        const button = connectForm.querySelector("button");
-        const statusEl = document.getElementById("connect-status");
-        const resultEl = document.getElementById("connect-result");
-        const cluster = new FormData(connectForm).get("cluster");
-        button.disabled = true;
-        beginAction();
-        statusEl.textContent = \`Connecting \${cluster}… this can take a minute or more.\`;
-        resultEl.hidden = true;
-        try {
-          const { response, result } = await postJson("/api/connect", { cluster });
-          if (!response.ok || !result.ok) {
-            statusEl.textContent = \`Connect failed: \${result.reason || response.status}\`;
-            resultEl.textContent = [result.stdout, result.stderr].filter(Boolean).join("\\n");
-            resultEl.hidden = !resultEl.textContent;
-          } else {
-            statusEl.textContent = "Connected.";
-            resultEl.textContent = [result.stdout, result.stderr].filter(Boolean).join("\\n") || "(no output)";
-            resultEl.hidden = false;
-          }
-        } catch (error) {
-          statusEl.textContent = \`Connect failed: \${error.message}\`;
-        } finally {
-          button.disabled = false;
-          endAction();
-          liveUpdate();
+    async function environmentAction(button, kind) {
+      const environment = button.getAttribute("data-environment") || "";
+      const check = kind === "check";
+      const title = (check ? "Health check" : "Reconnect") + " · " + environment;
+      // Only one of these runs at a time (they share the loop lock), so every icon waits.
+      const icons = [...document.querySelectorAll(".check-btn, .connect-btn")];
+      icons.forEach((icon) => { icon.disabled = true; });
+      beginAction();
+      showAction(title, check ? \`Running a health check on \${environment}…\` : \`Connecting \${environment}… this can take a minute or more.\`, "");
+      try {
+        const { response, result } = await postJson(check ? "/api/check" : "/api/connect", { cluster: environment });
+        if (check) {
+          if (!response.ok || !result.ok) showAction(title, \`Failed: \${result.reason || response.status}\`, "bad");
+          else showAction(title, \`Done. \${result.findings.length} finding(s).\`, "ok", result.markdown);
+        } else {
+          const output = [result.stdout, result.stderr].filter(Boolean).join("\\n");
+          if (!response.ok || !result.ok) showAction(title, \`Failed: \${result.reason || response.status}\`, "bad", output);
+          else showAction(title, "Connected.", "ok", output || "(no output)");
         }
-      });
+      } catch (error) {
+        showAction(title, \`Failed: \${error.message}\`, "bad");
+      } finally {
+        icons.forEach((icon) => { icon.disabled = false; });
+        endAction();
+        liveUpdate();
+      }
     }
     // Buttons inside the live parts are swapped every update, so they are
     // handled by one listener on the document rather than bound one by one.
@@ -1841,6 +1798,8 @@ export function renderDashboard(status) {
     }
     const DELEGATED = [
       [".note-btn", noteFinding],
+      [".check-btn", (button) => environmentAction(button, "check")],
+      [".connect-btn", (button) => environmentAction(button, "connect")],
       [".dismiss-btn", dismissKnowledge],
       [".ack-btn", acknowledgeCause],
       [".unack-btn", liftAcknowledgement],
