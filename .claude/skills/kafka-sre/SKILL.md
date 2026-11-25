@@ -32,6 +32,7 @@ The month id is UTC, the same month as the `at` field. `memory show` reads the n
 ```bash
 node src/cli.mjs memory decision --topic infra --title "..." --decision "..." --because "..." --environment prod
 node src/cli.mjs memory agent --add "Paste Findings. Leave the Model section in the outbox."
+node src/cli.mjs memory agent --add "vt02-a is owned by team A." --environment stg   # a note for one environment
 node src/cli.mjs memory flag --kind gap --title "..." --detail "..."
 node src/cli.mjs memory curate --no-llm
 node src/cli.mjs memory accept <id>

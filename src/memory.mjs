@@ -464,12 +464,19 @@ export async function readAgent(file) {
   }
 }
 
-export async function addAgentNote(dir, text, now = new Date()) {
+// A note is kept in agent.md under a timestamp heading. A note about one
+// environment has its name after the timestamp, "## <time> [stg]", and goes along
+// only with that environment's causes; one without a name applies to all.
+const NOTE_ENVIRONMENT = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
+
+export async function addAgentNote(dir, text, now = new Date(), options = {}) {
   const note = redactSecrets(text).trim().slice(0, MAX_FREE_TEXT);
   if (!note) throw new Error("An agent note needs text.");
+  const environment = String(options.environment ?? "").trim();
+  if (environment && !NOTE_ENVIRONMENT.test(environment)) throw new Error("A note's environment is a name of letters, digits, dots, dashes or underscores.");
   const file = memoryPaths(dir).agent;
   const existing = (await readAgent(file)).trim();
-  const block = `## ${now.toISOString()}\n\n${note}\n`;
+  const block = `## ${now.toISOString()}${environment ? ` [${environment}]` : ""}\n\n${note}\n`;
   const next = existing
     ? `${existing}\n\n${block}`
     : `# Agent memory\n\nLocal notes for the agent that runs this harness.\n\n${block}`;

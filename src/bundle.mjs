@@ -159,7 +159,7 @@ export function buildBundle({ environment, group, totalFindings, check, stack, p
       const because = row.because ? ` Because ${row.because}` : "";
       out.push(`- Decision, ${String(row.at ?? "").slice(0, 10)}${row.environment ? `, ${row.environment}` : ""}: ${contextLine(`${row.title}: ${row.decision}${because}`)}`);
     }
-    for (const row of notes) out.push(`- Note, ${String(row.at ?? "").slice(0, 10)}: ${contextLine(row.text)}`);
+    for (const row of notes) out.push(`- Note, ${String(row.at ?? "").slice(0, 10)}${row.environment ? `, ${row.environment}` : ""}: ${contextLine(row.text)}`);
     out.push("");
   }
 
