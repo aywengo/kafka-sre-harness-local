@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import { access, readFile } from "node:fs/promises";
 import path from "node:path";
 import test from "node:test";
@@ -80,4 +81,30 @@ test("the incident flow diagram is well formed: every box is declared, every edg
   assert.deepEqual([...styled.keys()].filter((id) => !declared.has(id)), [], "no style names a box that is not there");
   // The proposed boxes are the ones the page says are not built.
   assert.deepEqual([...styled].filter(([, style]) => style === "proposed").map(([id]) => id).sort(), ["lag", "open", "status", "summary"]);
+});
+
+test(".env.example lists the variables the harness reads, holds no value, and is committed while .env is not", async () => {
+  const text = await readFile(path.join(root, ".env.example"), "utf8");
+  const active = [...text.matchAll(/^([A-Z][A-Z0-9_]*)=(.*)$/gm)].map((match) => ({ name: match[1], value: match[2] }));
+  const commented = [...text.matchAll(/^# ([A-Z][A-Z0-9_]*)=/gm)].map((match) => match[1]);
+
+  // Nothing is filled in, so an unedited copy changes nothing and no secret can be committed here.
+  assert.deepEqual(active.filter((entry) => entry.value !== ""), []);
+  assert.deepEqual(active.map((entry) => entry.name).sort(), [
+    "EMAIL_TO", "JIRA_API_TOKEN", "JIRA_BASE_URL", "JIRA_EMAIL", "JIRA_JQL", "KAFKA_SRE_MEMORY",
+    "LOCAL_LLM_ALLOW_REMOTE", "LOCAL_LLM_API_KEY", "LOCAL_LLM_BASE_URL", "LOCAL_LLM_MODEL", "LOCAL_LLM_SYSTEM_PROMPT",
+    "SLACK_TOKEN", "SLACK_WEBHOOK_URL", "TEAMS_WEBHOOK_URL",
+  ]);
+  assert.deepEqual(commented.sort(), ["LOCAL_LLM_API", "SLACK_REFRESH_TOKEN"]);
+  assert.equal(/xox[a-z]-|https?:\/\/[^\s]*[a-z0-9]{20,}|BEGIN [A-Z ]*KEY|[A-Za-z0-9_]{32,}/.test(text.replace(/GET \/v1\/models/g, "")), false, "nothing in it looks like a credential");
+
+  // Every variable the harness itself reads from the environment is in it (the ones it names, or LOCAL_LLM_* by prefix).
+  for (const name of ["SLACK_TOKEN", "SLACK_WEBHOOK_URL", "TEAMS_WEBHOOK_URL", "EMAIL_TO", "JIRA_BASE_URL", "JIRA_EMAIL", "JIRA_API_TOKEN", "JIRA_JQL", "KAFKA_SRE_MEMORY", "LOCAL_LLM_BASE_URL", "LOCAL_LLM_MODEL", "LOCAL_LLM_API_KEY", "LOCAL_LLM_ALLOW_REMOTE", "LOCAL_LLM_SYSTEM_PROMPT"]) {
+    assert.equal(text.includes(`${name}=`), true, name);
+  }
+
+  const ignored = (file) => spawnSync("git", ["check-ignore", "-q", file], { cwd: root });
+  if (spawnSync("git", ["rev-parse", "--is-inside-work-tree"], { cwd: root }).status !== 0) return;
+  assert.equal(ignored(".env.example").status, 1, ".env.example is committed");
+  assert.equal(ignored(".env").status, 0, ".env is not");
 });
