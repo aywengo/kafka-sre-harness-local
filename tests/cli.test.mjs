@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
+import http from "node:http";
 import { mkdtemp, readFile, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -241,6 +242,79 @@ test("tick honours a per-environment healthEvery", async () => {
 
   const hourlyDue = await run(await tickFixture({ healthEvery: "1h", stampedMinutesAgo: 70 }));
   assert.match(hourlyDue.stderr, /Ran 0 of 1 due schedule/);
+});
+
+// A model server on loopback that counts what it is asked, so a test can see whether a run called it.
+async function stubModel() {
+  const requests = [];
+  const server = http.createServer((req, res) => {
+    req.resume();
+    req.on("end", () => {
+      requests.push(req.url);
+      res.setHeader("content-type", "application/json");
+      res.end(JSON.stringify({ choices: [{ message: { content: "restated by the stub" } }] }));
+    });
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  return { requests, url: `http://127.0.0.1:${server.address().port}/v1`, close: () => new Promise((resolve) => server.close(resolve)) };
+}
+
+async function modelTickFixture(schedules) {
+  const dir = await mkdtemp(path.join(tmpdir(), "kafka-sre-sched-llm-"));
+  await writeFile(path.join(dir, "clusters.json"), JSON.stringify({ environments: [{ name: "x", kubeContext: "no-such-context-for-tests" }] }), "utf8");
+  await writeFile(path.join(dir, "schedules.json"), JSON.stringify({ schedules: schedules.map((s) => ({ cluster: "x", playbook: "strimzi-health", deliver: ["local"], every: "15m", ...s })) }), "utf8");
+  return {
+    dir,
+    args: (extra = []) => ["tick", "--now", "2026-11-24T12:00:00.000Z", "--config", path.join(dir, "clusters.json"), "--schedules", path.join(dir, "schedules.json"), "--state", path.join(dir, "state.json"), "--outbox", path.join(dir, "outbox"), ...extra],
+  };
+}
+
+test("a scheduled check calls the model only when its schedule says so", async () => {
+  const model = await stubModel();
+  try {
+    const env = { ...process.env, LOCAL_LLM_BASE_URL: model.url, LOCAL_LLM_MODEL: "stub", LOCAL_LLM_API_KEY: "" };
+    const fixture = await modelTickFixture([{ id: "plain" }, { id: "modeled", llm: true }]);
+
+    // Both are due (the cluster cannot be read, which does not stop the report being written). Only one asks the model.
+    const first = await run(fixture.args(), env);
+    assert.match(first.stderr, /Ran 0 of 2 due schedule/);
+    assert.deepEqual(model.requests, ["/v1/chat/completions"], "one schedule says llm: true, so exactly one request");
+
+    // --no-llm beats a schedule's own setting, which is what keeps a tick from calling the model at all.
+    await run(fixture.args(["--no-llm"]), env);
+    assert.equal(model.requests.length, 1, "no further request with --no-llm");
+
+    // Something that is not true or false is refused, naming the schedule, and asks nothing.
+    const bad = await modelTickFixture([{ id: "typo", llm: "yes" }]);
+    const refused = await run(bad.args(), env);
+    assert.match(refused.stderr, /Schedule typo: "llm" must be true or false\./);
+    assert.equal(model.requests.length, 1);
+  } finally {
+    await model.close();
+  }
+});
+
+test("--llm-env hands a run with no environment of its own the model's variables, and only those", async () => {
+  const model = await stubModel();
+  try {
+    const fixture = await modelTickFixture([{ id: "modeled", llm: true }]);
+    const envFile = path.join(fixture.dir, ".env");
+    await writeFile(envFile, `SLACK_WEBHOOK_URL=http://127.0.0.1:1/never\nLOCAL_LLM_BASE_URL=${model.url}\nLOCAL_LLM_MODEL=from-file\n`, "utf8");
+    // A cron-like environment: no model variables, no webhook.
+    const cron = { PATH: process.env.PATH, HOME: process.env.HOME };
+
+    const without = await run(fixture.args(), cron);
+    assert.equal(model.requests.length, 0, "no model variables and no --llm-env: the model is not reached");
+    assert.match(without.stderr, /Ran 0 of 1 due schedule/);
+
+    await run(fixture.args(["--llm-env", envFile]), cron);
+    assert.deepEqual(model.requests, ["/v1/chat/completions"], "the file gave tick the model's URL");
+
+    const noFile = await run(fixture.args(["--llm-env"]), cron);
+    assert.match(noFile.stderr, /--llm-env needs a file/);
+  } finally {
+    await model.close();
+  }
 });
 
 test("the gate rejects a delete", async () => {

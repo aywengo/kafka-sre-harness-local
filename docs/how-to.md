@@ -343,6 +343,7 @@ A loop is one entry in `config/schedules.json`. It is one scheduled health check
 | `playbook` | no | Defaults to `strimzi-health`. It labels the report and picks its fixed "Not checked" caveat. **It does not change what is read**: every loop runs the same read-only `kubectl get`s. |
 | `text` | no | The line under "What was reported", default `Scheduled <playbook> check.` Use it to tell loops apart. |
 | `deliver` | no | Defaults to `["local"]` (a file in `outbox/`). Anything else needs its webhook in the environment, which the cron job does not have. |
+| `llm` | no | `true` makes this loop restate its report with the model (the report's *Model* section, and a request to the model server on every run). Default `false`: no model call. It must be `true` or `false`; anything else fails that loop, naming it. `tick --no-llm` overrides it, so one flag still turns the model off for a whole run. Which model is the one chosen in the dashboard or the default in `config/llm.json` (see [Several models](#several-models-and-choosing-one)). |
 
 A new loop, edit and save, no restart:
 
@@ -359,7 +360,7 @@ A loop that differs only by cadence or label is a config change. A loop that che
 Only these:
 
 - **Cron**, every 15 minutes: `scripts/cron-tick.sh` runs `tick`, which runs every loop that is due and records its result. This is the only automatic trigger. Nothing runs in the background otherwise, and nothing runs while the machine sleeps. Loops catch up at the next tick after it wakes.
-- **You, by hand**: `node src/cli.mjs tick`, `node src/cli.mjs health --cluster <name>`, or **↻** on the environment's card on the dashboard. These ignore the schedule and its stamp, but they share the loop lock, so a hand run and cron never overlap.
+- **You, by hand**: `node src/cli.mjs tick` (which, like cron, calls the model only for loops with `"llm": true`; it used to call it for every loop unless given `--no-llm`), `node src/cli.mjs health --cluster <name>`, or **↻** on the environment's card on the dashboard. These ignore the schedule and its stamp, but they share the loop lock, so a hand run and cron never overlap.
 
 A loop is due when `every` has elapsed since its last successful run (up to a minute early is allowed, so cron jitter cannot skip one), or, for `dailyAt`, once the time has passed and it has not run since. A run whose cluster could not be read is not stamped, so it is retried at the next tick.
 
@@ -434,9 +435,9 @@ Use `scripts/cron-tick.sh` rather than calling `tick` directly:
 
 Cron has a bare `PATH`, so list the directories holding `node`, `kubectl`, and (for GKE) `gke-gcloud-auth-plugin`. Keep `/usr/sbin` on it: on macOS `lsof` lives there, and a `connect` script that checks for its tools (the `activate_connection.sh` one does) fails with `tool lsof is not in $PATH` without it. What the script does:
 
-- It runs `tick --no-llm`, so a slow local model cannot stack up runs. Reports still go to `outbox/`.
+- It runs `tick`, and a loop calls the model only if it has `"llm": true` (above). A slow model cannot stack up runs, because ticks share one lock and a tick that finds another running skips quietly; but a model call is inside the run, so a loop with `"llm": true` takes as long as the model does, up to the model's timeout (30 seconds each unless `timeoutSeconds` is set on it in `config/llm.json`). Reports still go to `outbox/`, and a model that is down or slow only leaves the report's *Model* section saying so.
 - It keeps only `tick`'s own messages in `.state/tick.log`, and writes nothing at all when nothing was due. The log rotates once at 1 MB. Check it when a schedule looks stuck.
-- It does **not** read `.env`. A cron job has no secrets in its environment, so it cannot post to Slack, Teams, or anywhere else that needs a URL or token, whatever a schedule's `deliver` says. Keep `deliver` to `["local"]` for a schedule that must never post. To post from cron on purpose you need both: `"slack"` in that schedule's `deliver`, and `SLACK_WEBHOOK_URL` exported in the script. Either alone posts nothing.
+- It does **not** read `.env` as a whole. A cron job has no secrets in its environment, so it cannot post to Slack, Teams, or anywhere else that needs a URL or token, whatever a schedule's `deliver` says. The one exception is the model: if there is a `.env`, the script runs `tick --llm-env .env`, and `tick` then reads from that file *only* the model's variables (`LOCAL_LLM_*`, and the key variables that `config/llm.json` names with `apiKeyEnv`), and only when a loop with `"llm": true` is about to use the model. Everything else in the file (`SLACK_WEBHOOK_URL`, Jira credentials) is left unread, and a variable already in the environment wins over the file. With no `.env`, no `--llm-env` is passed. Keep `deliver` to `["local"]` for a schedule that must never post. To post from cron on purpose you need both: `"slack"` in that schedule's `deliver`, and `SLACK_WEBHOOK_URL` exported in the script. Either alone posts nothing.
 - It exits with `tick`'s exit code, 0 when a tick is skipped because another loop holds the lock.
 
 An environment with a `connect` command can be reconnected by an unattended tick. That script's stdin is closed, so if your gcloud login has expired it fails fast instead of asking. The schedule stays unstamped and the reason lands in `.state/tick.log` until you log in again.

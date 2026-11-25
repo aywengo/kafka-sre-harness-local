@@ -62,7 +62,7 @@ A missing `config/clusters.json` stops the live commands. Say the file is missin
 | Open a tunnel to a cluster | `node src/cli.mjs connect --cluster <name> --config config/clusters.json` |
 | Classify a command | `node src/cli.mjs gate --config config/clusters.json -- <argv>` |
 | Slack DMs and @mentions | `node src/cli.mjs slack --config config/clusters.json --no-llm` |
-| Due schedules | `node src/cli.mjs tick --config config/clusters.json --no-llm` |
+| Due schedules | `node src/cli.mjs tick --config config/clusters.json --no-llm` (a loop calls the model only with `"llm": true`; `--no-llm` overrides that) |
 | Recent memory | `node src/cli.mjs memory --limit 10` |
 | Flag a knowledge gap | `node src/cli.mjs memory flag --kind gap\|wrong\|skill --title "..." --detail "..."` |
 | Curate open flags | `node src/cli.mjs memory curate --no-llm` |

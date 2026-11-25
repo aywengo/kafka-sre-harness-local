@@ -181,3 +181,49 @@ export function probeEnv(profile) {
     LOCAL_LLM_ALLOW_REMOTE: profile.allowRemote ? "1" : "",
   };
 }
+
+// A cron job has no business holding the rest of .env (a Slack webhook, a Jira
+// token), so it does not read it. It may still need to reach a model, whose URL
+// and key live there. This reads from a .env-style file only the model's
+// variables: LOCAL_LLM_*, and the variables a model in llm.json names as its key
+// (apiKeyEnv). Everything else in the file is left unread, a variable already in
+// the environment wins over the file, and no file is no error. It returns the
+// names it set, never the values.
+export async function loadModelEnv(file, { env = process.env, configFile = "" } = {}) {
+  let text;
+  try {
+    text = await readFile(file, "utf8");
+  } catch (error) {
+    if (error?.code === "ENOENT") return [];
+    throw error;
+  }
+  const keyNames = new Set();
+  if (configFile) {
+    try {
+      for (const model of (await loadLlmConfig(configFile))?.models ?? []) if (model.apiKeyEnv) keyNames.add(model.apiKeyEnv);
+    } catch {
+      // A config that is wrong is reported when the model is resolved; here it only means no extra names.
+    }
+  }
+  const loaded = [];
+  for (const line of text.split(/\r?\n/)) {
+    const match = /^\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*?)\s*$/.exec(line);
+    if (!match) continue;
+    const [, name, raw] = match;
+    if (!/^LOCAL_LLM_[A-Z0-9_]+$/.test(name) && !keyNames.has(name)) continue;
+    if (env[name] !== undefined && env[name] !== "") continue;
+    env[name] = unquoteEnvValue(raw);
+    loaded.push(name);
+  }
+  return loaded;
+}
+
+function unquoteEnvValue(raw) {
+  const quote = raw[0];
+  if (quote === '"' || quote === "'") {
+    const end = raw.indexOf(quote, 1);
+    return end === -1 ? raw.slice(1) : raw.slice(1, end);
+  }
+  // Unquoted: a " #" starts a comment.
+  return raw.replace(/\s+#.*$/, "");
+}
