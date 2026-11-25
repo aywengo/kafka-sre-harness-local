@@ -1687,3 +1687,44 @@ test("the Dig route starts the configured agent for a cause, and only for the pa
     await new Promise((resolve) => server.close(resolve));
   }
 });
+
+test("the Slack drafts section says whether the poller has run, worked, or failed", async () => {
+  const paths = await fixture();
+  const logFile = path.join(paths.memoryPath, "actions", "2026-11", "log.jsonl");
+  const minutesAgo = (n) => new Date(NOW.getTime() - n * 60_000).toISOString();
+  const pageWith = async (actions) => {
+    await writeFile(logFile, actions.map((action) => JSON.stringify(action)).join("\n") + (actions.length ? "\n" : ""), "utf8");
+    const status = await collectStatus({ ...paths, now: NOW, env: { SLACK_TOKEN: "set" }, fetchImpl: async () => { throw new Error("quiet"); } });
+    return renderDashboard(status);
+  };
+  const health = { at: minutesAgo(1), kind: "health", source: "cli", environment: "demo", ok: true, summary: "strimzi-health live findings 0" };
+
+  // Nothing recorded: say that nobody has started it, not that there is nothing to review.
+  const none = await pageWith([health]);
+  assert.match(none, /poller not run/);
+  assert.match(none, /node src\/cli\.mjs slack --watch/);
+
+  // An expired token is named, with what to do about it.
+  const expired = await pageWith([health, { at: minutesAgo(10), kind: "slack", ok: false, summary: "Slack auth.test token_expired." }]);
+  assert.match(expired, /<span class="badge badge-bad">poll failed<\/span> 10 min ago: Slack auth\.test token_expired\./);
+  assert.match(expired, /expired or been revoked/);
+  assert.match(expired, /replace it in \.env/);
+
+  // Another failure is shown as it is, without advice that does not apply.
+  const other = await pageWith([{ at: minutesAgo(3), kind: "slack", ok: false, summary: "Slack users.conversations ratelimited." }]);
+  assert.match(other, /poll failed<\/span> 3 min ago: Slack users\.conversations ratelimited\./);
+  assert.equal(other.includes("expired or been revoked"), false);
+
+  // The latest poll wins: a good one after a failure clears it.
+  const recovered = await pageWith([
+    { at: minutesAgo(20), kind: "slack", ok: false, summary: "Slack auth.test token_expired." },
+    { at: minutesAgo(5), kind: "slack", ok: true, summary: "marked 12" },
+  ]);
+  assert.match(recovered, /<span class="badge badge-ok">polling<\/span> Last poll 5 min ago \(marked 12\)\./);
+  assert.equal(recovered.includes("poll failed"), false);
+
+  // A poll that stopped coming is flagged, since the poller is a command that can die.
+  const stale = await pageWith([{ at: minutesAgo(120), kind: "slack", ok: true, summary: "marked 12" }]);
+  assert.match(stale, /<span class="badge badge-warn">stale<\/span>/);
+  assert.match(stale, /Is the poller still running\?/);
+});

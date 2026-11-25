@@ -345,15 +345,28 @@ Real routes stay in config/clusters.json and config/schedules.json.
     const config = await loadJson(flagPath(flags, "config", "config/clusters.json"));
     const stateFile = flagPath(flags, "state", ".state/slack.json");
     const outbox = flagPath(flags, "outbox", "outbox");
+    // A poll that fails (an expired token, Slack unreachable) is recorded, so the
+    // dashboard can say so instead of showing an empty list. In --watch mode the
+    // same failure is recorded once, not once a minute.
+    let lastRecordedFailure = "";
     const once = async () => {
-      const result = await pollSlack({
-        token,
-        config,
-        state: await readState(stateFile),
-        noLlm: Boolean(flags["no-llm"]),
-        now: flags.now ? new Date(flags.now) : new Date(),
-        writeDraft: (draft) => writeSlackDraft(outbox, draft),
-      });
+      let result;
+      try {
+        result = await pollSlack({
+          token,
+          config,
+          state: await readState(stateFile),
+          noLlm: Boolean(flags["no-llm"]),
+          now: flags.now ? new Date(flags.now) : new Date(),
+          writeDraft: (draft) => writeSlackDraft(outbox, draft),
+        });
+      } catch (error) {
+        const reason = String(error?.message || error).slice(0, 300);
+        if (reason !== lastRecordedFailure) await remember(flags, { kind: "slack", ok: false, summary: reason });
+        lastRecordedFailure = reason;
+        throw error;
+      }
+      lastRecordedFailure = "";
       await writeState(stateFile, result.state);
       for (const draft of result.drafts) process.stderr.write(`slack: drafted ${draft.file}\n`);
       if (result.drafts.length === 0) {
