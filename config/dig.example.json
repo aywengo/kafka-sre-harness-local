@@ -1,0 +1,7 @@
+{
+  "directory": "~/projects",
+  "command": "my-agent",
+  "args": [],
+  "promptVia": "argument",
+  "terminal": "Terminal"
+}

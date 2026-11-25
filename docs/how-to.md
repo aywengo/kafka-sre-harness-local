@@ -35,6 +35,13 @@ The page is `http://127.0.0.1:4173/`. It binds only to loopback. Every 15 second
   - **Next**: when it runs next on the Warsaw clock, rounded up to the minute it will actually run, or `running`, `due now`, a `schedule error` with the reason, and `overdue` when the last success is older than twice the cadence (cron stopped, the laptop slept, or every run is failing).
   - **Findings**: grouped by cause, largest first. Findings that fail the same way share a group (ids, object dumps and Java package names are ignored when comparing, so 32 failed connectors on staging read as 6 causes). A connector is shown as `name (connect-cluster)`: connector names are only unique within a Connect cluster, and clusters that run parallel pipelines reuse them (on prod, 298 of 664 names exist in more than one), so the name alone can be two different connectors. Each finding has ▶ to elaborate in the chat and ⚑ to flag missing knowledge. Above the list, what changed since the previous check that read the cluster: `+2 new` (marked `new` in the list), `1 resolved` (hover for which), or `no change since 06:45`.
   - **Copy** on a cause puts a bundle on your clipboard for handing to another assistant (or a colleague) to dig into. It holds the cause, the environment (name, trust, Kubernetes context, the Kafka and Connect clusters with their namespaces), every affected object as `namespace/name (connect-cluster)` with its failed tasks, and the error stack they share. The stack is not kept in reports (about 50 lines per connector), so it is read when you click, from one representative connector, with a single `kubectl get` of that connector's task status only: its spec, which is where credentials could be, is never requested. If the stack cannot be read (cluster unreachable, connector recovered), the bundle is still copied and says why it has none. A cause that is not a connector (a pod, a Kafka resource) is bundled without a stack. The button reads `Copied ✓ (8 KB)`, or `Clipboard blocked, text below` with the text in a box to copy by hand. **Read it before you share it.** Tokens, webhook URLs, credential flags, private keys, `Authorization` headers and `password=`, `token:` style pairs are removed, but a stack trace is free text from a connector and the harness cannot know everything it might echo. It also contains your object and namespace names. At most 100 objects are listed and the stack is cut at 8,000 characters, and both say so.
+  - **Dig**, next to Copy, hands the same bundle to another agent: it opens a new Terminal window in a directory you choose and starts your agent there with the bundle as its first prompt. The button appears only when `config/dig.json` exists (copy `config/dig.example.json`, which is gitignored once copied):
+
+    ```json
+    { "directory": "~/projects", "command": "my-agent", "args": [], "promptVia": "argument", "terminal": "Terminal" }
+    ```
+
+    `command` is the agent's executable (a name or path, no spaces or shell characters), `args` extra arguments, and `directory` where it starts (`~` is expanded). `promptVia` is `argument` (the prompt is the agent's first argument, read by the shell from a file) or `clipboard` (the prompt is put on the clipboard and you paste it with Cmd-V, for agents that do not take a prompt argument). `preface` replaces the opening instruction, which by default asks for a root cause and says not to change anything without asking. `"enabled": false` hides the button. The prompt is written to `.state/dig/` (mode 0600, removed after seven days) and never put on the command line. What runs comes only from this file: the page sends only the environment and the cause. The route also refuses a request whose Host or Origin is not the dashboard itself, so another web page cannot start your agent. Only macOS Terminal is supported. The same bundle rules as Copy apply, so the agent receives scrubbed text, but it is a process you then supervise: the harness does not limit what it does.
   - **Acknowledge** on a cause marks it as known in that environment, with your reason and the account name the dashboard runs as. The group goes gray and stops counting toward the row's colour, so an environment whose only findings are acknowledged turns green. An acknowledgement lasts 7 days and then lapses on its own, so a known problem cannot stay hidden by being forgotten. **Lift** ends it early. Both are kept in `memory/acks.jsonl` and noted in the action log.
 - **Run a health check now**: pick an environment and run the same read-only path as `node src/cli.mjs health --cluster <name>`, from the page. It writes to the outbox and records the action, same as the CLI. The model is skipped here by default, so this returns in a few seconds regardless of how long the local model would take.
 - **Reconnect**: shown only when at least one environment has a `connect` command (see [Reach a cluster that needs a tunnel](#reach-a-cluster-that-needs-a-tunnel)). Pick an environment and it runs that command, then shows what the script printed.
@@ -187,10 +194,10 @@ Some clusters are only reachable after your own script runs: a bastion tunnel, a
 ```json
 {
   "name": "stg",
-  "kubeContext": "gke_stg-mimir-269610_europe-north1_stg-mimir-cluster-gke",
+  "kubeContext": "gke_stg-example-123456_europe-north1_stg-example-cluster-gke",
   "connect": {
-    "command": "/Users/me/gitlab-projects/activate-connection/activate_connection.sh",
-    "args": ["-project", "stg-mimir-269610"],
+    "command": "/opt/tools/activate-connection/activate_connection.sh",
+    "args": ["-project", "stg-example-123456"],
     "timeoutMs": 180000
   }
 }
@@ -220,8 +227,8 @@ If `gcloud container clusters describe <cluster> --format="value(controlPlaneEnd
 ```json
 "connect": {
   "command": "gcloud",
-  "args": ["container", "clusters", "get-credentials", "prod-mimir-cluster-gke",
-           "--project", "prod-mimir-269610", "--zone", "europe-north1", "--dns-endpoint"]
+  "args": ["container", "clusters", "get-credentials", "prod-example-cluster-gke",
+           "--project", "prod-example-123456", "--zone", "europe-north1", "--dns-endpoint"]
 }
 ```
 

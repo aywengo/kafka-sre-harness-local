@@ -20,7 +20,7 @@ export function resourceNameFrom(line) {
   return null;
 }
 
-// The Connect cluster a KafkaConnector line names after its name, "(bic-connect)".
+// The Connect cluster a KafkaConnector line names after its name, "(east-connect)".
 // Empty for other kinds and for lines written before connectors carried it.
 export function resourceQualifier(line) {
   const match = /^KafkaConnector\s+\S+\s+\(([^)\s]+)\)/.exec(String(line ?? ""));
