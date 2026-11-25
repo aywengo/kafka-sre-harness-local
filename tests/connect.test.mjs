@@ -7,7 +7,7 @@ test("runConnect runs the configured command as argv, never a shell string", asy
   const result = await runConnect(
     {
       name: "stg",
-      connect: { command: "/opt/activate-connection/activate_connection.sh", args: ["-project", "stg-mimir-269610"], timeoutMs: 1000 },
+      connect: { command: "/opt/activate-connection/activate_connection.sh", args: ["-project", "stg-example-123456"], timeoutMs: 1000 },
     },
     async (command, args, options) => {
       calls.push({ command, args, options });
@@ -18,7 +18,7 @@ test("runConnect runs the configured command as argv, never a shell string", asy
   assert.equal(result.stdout, "Tunnel established.\n");
   assert.equal(calls.length, 1);
   assert.equal(calls[0].command, "/opt/activate-connection/activate_connection.sh");
-  assert.deepEqual(calls[0].args, ["-project", "stg-mimir-269610"]);
+  assert.deepEqual(calls[0].args, ["-project", "stg-example-123456"]);
   assert.equal(calls[0].options.timeout, 1000);
 });
 
@@ -47,7 +47,7 @@ test("runConnect refuses an environment with no connect configured", async () =>
 const STG = {
   name: "stg",
   kubeContext: "stg-ctx",
-  connect: { command: "/opt/activate.sh", args: ["-project", "stg-mimir"], timeoutMs: 1000 },
+  connect: { command: "/opt/activate.sh", args: ["-project", "stg-example"], timeoutMs: 1000 },
 };
 
 // A kubectl stub that answers per a script of outcomes, and records every call.
@@ -100,7 +100,7 @@ test("ensureReachable runs connect when the cluster does not answer, then looks 
   const result = await ensureReachable(STG, h);
   assert.deepEqual([result.reachable, result.connected], [true, true]);
   assert.deepEqual(h.calls.map((call) => call[0]), ["probe", "connect", "probe"]);
-  assert.deepEqual(h.calls[1].slice(1), ["/opt/activate.sh", "-project", "stg-mimir"]);
+  assert.deepEqual(h.calls[1].slice(1), ["/opt/activate.sh", "-project", "stg-example"]);
 });
 
 test("ensureReachable reports a failed connect command without a second probe", async () => {

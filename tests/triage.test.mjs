@@ -126,7 +126,7 @@ test("triage does not read a cluster that is still unreachable after connect", a
 
 // ---- the disk check inside a health check ----
 const GIB = 1024 ** 3;
-const GKE = { environments: [{ name: "stg", kubeContext: "gke_stg-mimir-269610_europe-north1_stg-mimir-cluster-gke", namespace: "strimzi-kafka", kafka: "kraft-cluster", diskFreeMinPercent: 20, diskForecastHours: 0 }] };
+const GKE = { environments: [{ name: "stg", kubeContext: "gke_stg-example-123456_europe-north1_stg-example-cluster-gke", namespace: "strimzi-kafka", kafka: "kraft-cluster", diskFreeMinPercent: 20, diskForecastHours: 0 }] };
 
 function clusterAndDisk({ frees, calls = [], monitoringStatus = 200 }) {
   const brokerPods = { items: frees.map((_, i) => ({ metadata: { name: `kraft-cluster-stg-kraft-broker-${i}`, labels: { "strimzi.io/pool-name": "stg-kraft-broker" } } })) };

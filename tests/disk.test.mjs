@@ -7,7 +7,7 @@ import {
 } from "../src/disk.mjs";
 
 const GIB = 1024 ** 3;
-const CTX = "gke_stg-mimir-269610_europe-north1_stg-mimir-cluster-gke";
+const CTX = "gke_stg-example-123456_europe-north1_stg-example-cluster-gke";
 // The forecast is off here: these tests are about the reading of free space now, and its stubs have one point per series.
 const ENV = { name: "stg", kubeContext: CTX, namespace: "strimzi-kafka", kafka: "kraft-cluster", diskFreeMinPercent: 20, diskForecastHours: 0 };
 const TOKEN = "ya29.a0AfH6SMBx-secret-token-value-1234567890abcdef";
@@ -21,16 +21,16 @@ const brokers = (n, pool = "stg-kraft-broker") => Array.from({ length: n }, (_, 
 const pvcOf = (i, vol = 0) => `data-${vol}-kraft-cluster-stg-kraft-broker-${i}`;
 
 test("a GKE kube context names its project and cluster; anything else does not", () => {
-  assert.deepEqual(parseKubeContext(CTX), { project: "stg-mimir-269610", location: "europe-north1", cluster: "stg-mimir-cluster-gke" });
+  assert.deepEqual(parseKubeContext(CTX), { project: "stg-example-123456", location: "europe-north1", cluster: "stg-example-cluster-gke" });
   assert.equal(parseKubeContext("kind-strimzi"), null);
   assert.equal(parseKubeContext(""), null);
   assert.equal(parseKubeContext(undefined), null);
 });
 
 test("monitoringTarget derives from the context, honours an override, can be switched off, and refuses odd names", () => {
-  assert.deepEqual(monitoringTarget(ENV), { ok: true, project: "stg-mimir-269610", cluster: "stg-mimir-cluster-gke" });
+  assert.deepEqual(monitoringTarget(ENV), { ok: true, project: "stg-example-123456", cluster: "stg-example-cluster-gke" });
   assert.deepEqual(monitoringTarget({ ...ENV, monitoring: { project: "other-project-123456", cluster: "other-cluster" } }), { ok: true, project: "other-project-123456", cluster: "other-cluster" });
-  assert.deepEqual(monitoringTarget({ ...ENV, monitoring: { cluster: "only-cluster" } }), { ok: true, project: "stg-mimir-269610", cluster: "only-cluster" }, "a partial override fills the rest from the context");
+  assert.deepEqual(monitoringTarget({ ...ENV, monitoring: { cluster: "only-cluster" } }), { ok: true, project: "stg-example-123456", cluster: "only-cluster" }, "a partial override fills the rest from the context");
 
   assert.match(monitoringTarget({ ...ENV, monitoring: false }).reason, /switched off/);
   assert.match(monitoringTarget({ ...ENV, kubeContext: "kind-strimzi" }).reason, /not a GKE context/);
@@ -79,14 +79,14 @@ test("fetchLatest asks one fixed host, read-only, with a validated filter, and k
       { metric: { labels: {} }, points: [point(1, "2026-11-24T18:05:00Z")] },
     ] }) };
   };
-  const result = await fetchLatest({ project: "stg-mimir-269610", cluster: "stg-mimir-cluster-gke", namespace: "strimzi-kafka", metric: "kubelet_volume_stats_available_bytes", token: TOKEN, fetchImpl, now: new Date("2026-11-24T18:10:00Z") });
+  const result = await fetchLatest({ project: "stg-example-123456", cluster: "stg-example-cluster-gke", namespace: "strimzi-kafka", metric: "kubelet_volume_stats_available_bytes", token: TOKEN, fetchImpl, now: new Date("2026-11-24T18:10:00Z") });
   assert.deepEqual([...result].map(([pvc, r]) => [pvc, r.value]), [["data-0-a", 10], ["data-0-b", 7]], "newest per PVC, int64 read, unusable points skipped");
 
   const [{ url, init }] = requests;
   const parsed = new URL(url);
   assert.equal(parsed.origin, "https://monitoring.googleapis.com", "the token only ever goes to this host");
-  assert.equal(parsed.pathname, "/v3/projects/stg-mimir-269610/timeSeries");
-  assert.equal(parsed.searchParams.get("filter"), 'metric.type="prometheus.googleapis.com/kubelet_volume_stats_available_bytes/gauge" AND resource.labels.cluster="stg-mimir-cluster-gke" AND resource.labels.namespace="strimzi-kafka"');
+  assert.equal(parsed.pathname, "/v3/projects/stg-example-123456/timeSeries");
+  assert.equal(parsed.searchParams.get("filter"), 'metric.type="prometheus.googleapis.com/kubelet_volume_stats_available_bytes/gauge" AND resource.labels.cluster="stg-example-cluster-gke" AND resource.labels.namespace="strimzi-kafka"');
   assert.equal(parsed.searchParams.get("interval.endTime"), "2026-11-24T18:10:00.000Z");
   assert.equal(parsed.searchParams.get("interval.startTime"), "2026-11-24T18:00:00.000Z");
   assert.equal(init.headers.authorization, `Bearer ${TOKEN}`);
@@ -388,7 +388,7 @@ test("fetchHistory asks for 10-minute means over the window, merges a pod that m
     ] }) };
   };
   const now = new Date(T0 + 6 * HOUR);
-  const result = await fetchHistory({ project: "stg-mimir-269610", cluster: "c", namespace: "n", metric: "m", token: TOKEN, fetchImpl, now });
+  const result = await fetchHistory({ project: "stg-example-123456", cluster: "c", namespace: "n", metric: "m", token: TOKEN, fetchImpl, now });
   assert.deepEqual(result.get("data-0-a").map((p) => p.v), [1, 2, 3], "merged across series, oldest first");
   assert.deepEqual([...result.keys()], ["data-0-a", "data-0-b"]);
   const params = new URL(urls[0].url).searchParams;

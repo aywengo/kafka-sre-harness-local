@@ -105,7 +105,7 @@ test("connect defaults to null, accepts a command and args, and rejects a bad sh
       {
         name: "b",
         kubeContext: "ctx-b",
-        connect: { command: "/opt/activate-connection/activate_connection.sh", args: ["-project", "stg-mimir-269610"] },
+        connect: { command: "/opt/activate-connection/activate_connection.sh", args: ["-project", "stg-example-123456"] },
       },
       { name: "c", kubeContext: "ctx-c", connect: { command: "/bin/true", timeoutMs: 5000 } },
     ],
@@ -113,7 +113,7 @@ test("connect defaults to null, accepts a command and args, and rejects a bad sh
   assert.equal(environments[0].connect, null);
   assert.deepEqual(environments[1].connect, {
     command: "/opt/activate-connection/activate_connection.sh",
-    args: ["-project", "stg-mimir-269610"],
+    args: ["-project", "stg-example-123456"],
     timeoutMs: 120_000,
   });
   assert.deepEqual(environments[2].connect, { command: "/bin/true", args: [], timeoutMs: 5000 });
