@@ -31,6 +31,7 @@ import {
   DIGEST_SYSTEM_PROMPT,
   extractSection,
 } from "../src/dashboard.mjs";
+import { applyTidy, noteIds, parseTidy, tidyPacket, TIDY_SYSTEM_PROMPT } from "../src/dashboard.mjs";
 import { decodePrefill } from "../src/debug.mjs";
 import { readFile as readFileRaw } from "node:fs/promises";
 import { addAgentNote, appendAck, appendDecision, appendFlag, curateFlags, listActiveAcks, listOpenFlags } from "../src/memory.mjs";
@@ -1879,7 +1880,7 @@ test("no route answers a page on another origin or a rebinding host", async () =
   });
   try {
     const body = { environment: "stg", key: lines.key, cluster: "stg", kind: "gap", title: "t", detail: "d", reason: "r", file: "slack-A1-1.md" };
-    for (const route of ["/api/ack", "/api/unack", "/api/note", "/api/dismiss", "/api/llm", "/api/curate", "/api/suggest-note", "/api/digest", "/api/review", "/api/check", "/api/connect", "/api/bundle", "/api/dig", "/api/debug"]) {
+    for (const route of ["/api/ack", "/api/unack", "/api/note", "/api/dismiss", "/api/llm", "/api/curate", "/api/suggest-note", "/api/digest", "/api/tidy-notes", "/api/tidy-apply", "/api/review", "/api/check", "/api/connect", "/api/bundle", "/api/dig", "/api/debug"]) {
       assert.equal(await post(route, body), 403, `${route} refuses a page on another origin`);
     }
     // Nothing happened: no acknowledgement, no note.
@@ -2449,4 +2450,147 @@ test("the brief button is wired in the page script", async () => {
   const script = [...html.matchAll(/<script>([\s\S]*?)<\/script>/g)].map((m) => m[1]).join("\n");
   new Function(script);
   for (const needle of ['route: "/api/digest"', '[".digest-btn", writeBrief]']) assert.equal(script.includes(needle), true, needle);
+});
+
+async function tidyFixture(extra = []) {
+  const { paths } = await bundleFixture();
+  const at = (n) => new Date(NOW.getTime() + n * 60_000);
+  await addAgentNote(paths.memoryPath, "vt02-a is owned by team A.", at(1), { environment: "stg" });
+  await addAgentNote(paths.memoryPath, "vt02-a belongs to team A, who know about it.", at(2), { environment: "stg" });
+  await addAgentNote(paths.memoryPath, "Prod changes only on Tuesdays.", at(3), { environment: "prod" });
+  await addAgentNote(paths.memoryPath, "Prod changes only on Tuesdays.", at(4), { environment: "prod" });
+  for (const [n, text] of extra) await addAgentNote(paths.memoryPath, text, at(n), {});
+  const notes = parseAgentNotes(await readFileRaw(path.join(paths.memoryPath, "agent.md"), "utf8"));
+  return { paths, notes, ids: noteIds(notes) };
+}
+
+test("tidy proposals are kept only when they make sense against the notes", async () => {
+  const { notes, ids } = await tidyFixture();
+  const good = JSON.stringify({ actions: [
+    { action: "merge", ids: [ids[0], ids[1]], text: "vt02-a is owned by team A, who know about it. Token xoxb-1234567890-abcdef.", reason: "same fact" },
+    { action: "remove", id: ids[2], reason: "repeated" },
+  ] });
+  const parsed = parseTidy(`Here you go:\n${good}\nDone.`, notes);
+  assert.equal(parsed.proposals.length, 2);
+  assert.equal(parsed.dropped, 0);
+  assert.equal(parsed.proposals[0].action, "merge");
+  assert.equal(parsed.proposals[0].text.includes("xoxb-"), false, "scrubbed");
+  assert.deepEqual(parsed.proposals[0].notes.map((n) => n.id), [ids[0], ids[1]]);
+  assert.equal(parsed.proposals[1].notes[0].text, "Prod changes only on Tuesdays.");
+
+  const bad = JSON.stringify({ actions: [
+    { action: "remove", id: "9-ffffff" },
+    { action: "remove", id: ids[0] },
+    { action: "remove", id: ids[0] },
+    { action: "merge", ids: [ids[1]], text: "one only" },
+    { action: "merge", ids: [ids[1], ids[3]], text: "across environments" },
+    { action: "merge", ids: [ids[2], ids[3]], text: "" },
+    { action: "delete", id: ids[3] },
+    "nonsense",
+  ] });
+  const kept = parseTidy(bad, notes);
+  assert.deepEqual(kept.proposals.map((p) => p.ids), [[ids[0]]], "only the first removal of a note stands");
+  assert.equal(kept.dropped, 7);
+  assert.equal(parseTidy("I could not decide.", notes).unreadable, true);
+  assert.equal(parseTidy('{"actions": "none"}', notes).unreadable, true);
+  assert.deepEqual(parseTidy('{"actions": []}', notes), { proposals: [], dropped: 0 });
+  assert.match(tidyPacket(notes), new RegExp(`\\[${ids[0]}\\] 2026-\\d\\d-\\d\\d \\[stg\\]: vt02-a is owned by team A\\.`));
+  assert.equal(TIDY_SYSTEM_PROMPT.includes("Never invent facts"), true);
+});
+
+test("tidy changes are applied to the notes as they are, or refused and nothing written", async () => {
+  const { paths, notes, ids } = await tidyFixture();
+  const file = path.join(paths.memoryPath, "agent.md");
+  const original = await readFileRaw(file, "utf8");
+
+  // Stale ids, a merge across environments, a merge with no text, a note used twice: refused, file untouched.
+  await assert.rejects(() => applyTidy(paths.memoryPath, [{ action: "remove", id: "1-000000" }]), (e) => e.status === 409);
+  await assert.rejects(() => applyTidy(paths.memoryPath, [{ action: "merge", ids: [ids[1], ids[3]], text: "x" }]), /same environment/);
+  await assert.rejects(() => applyTidy(paths.memoryPath, [{ action: "merge", ids: [ids[0], ids[1]], text: " " }]), /needs text/);
+  await assert.rejects(() => applyTidy(paths.memoryPath, [{ action: "remove", id: ids[0] }, { action: "remove", id: ids[0] }]), /only one change/);
+  await assert.rejects(() => applyTidy(paths.memoryPath, []), (e) => e.status === 400);
+  assert.equal(await readFileRaw(file, "utf8"), original, "nothing written");
+
+  const done = await applyTidy(paths.memoryPath, [
+    { action: "merge", ids: [ids[0], ids[1]], text: "vt02-a is owned by team A, who know about it." },
+    { action: "remove", id: ids[2] },
+  ]);
+  assert.deepEqual(done, { before: 4, after: 2 });
+  const after = parseAgentNotes(await readFileRaw(file, "utf8"));
+  assert.deepEqual(after.map((n) => [n.at, n.environment, n.text]), [
+    [notes[1].at, "stg", "vt02-a is owned by team A, who know about it."],
+    [notes[3].at, "prod", "Prod changes only on Tuesdays."],
+  ], "a merged note takes the newest one's place and time, and keeps its environment");
+  assert.match(await readFileRaw(file, "utf8"), /^# Agent memory/);
+  // The same proposal again is stale now.
+  await assert.rejects(() => applyTidy(paths.memoryPath, [{ action: "remove", id: ids[2] }]), (e) => e.status === 409);
+});
+
+test("notes are tidied from the page: the model proposes, nothing changes until the operator applies", async () => {
+  const { paths, ids } = await tidyFixture();
+  const file = path.join(paths.memoryPath, "agent.md");
+  const original = await readFileRaw(file, "utf8");
+  const answer = JSON.stringify({ actions: [{ action: "remove", id: ids[2], reason: "repeats the next note" }, { action: "remove", id: "7-abcdef", reason: "made up" }] });
+  const model = stubModelServer({ answer });
+  await withDashboard(paths, { env: MODEL_ENV, fetchImpl: model.fetchImpl }, async ({ post, page }) => {
+    assert.match(await page(), /class="ai-btn tidy-btn"/);
+    assert.match(await page(), /<dialog id="tidy-dialog"/);
+    const asked = await post("/api/tidy-notes", {});
+    assert.equal(asked.status, 200, JSON.stringify(asked.body));
+    assert.equal(asked.body.proposals.length, 1, "the made-up id is ignored");
+    assert.equal(asked.body.dropped, 1);
+    assert.deepEqual(asked.body.proposals[0].ids, [ids[2]]);
+    const sent = model.calls[0].body;
+    assert.equal(sent.messages[0].content, TIDY_SYSTEM_PROMPT);
+    assert.equal(sent.max_tokens, 900);
+    assert.match(sent.messages[1].content, new RegExp(`\\[${ids[0]}\\]`));
+    assert.equal(await readFileRaw(file, "utf8"), original, "asking changes nothing");
+
+    const applied = await post("/api/tidy-apply", { actions: [{ action: "remove", id: ids[2] }] });
+    assert.deepEqual([applied.status, applied.body.before, applied.body.after], [200, 4, 3]);
+    assert.equal((await post("/api/tidy-apply", { actions: [{ action: "remove", id: ids[2] }] })).status, 409, "stale after the change");
+  });
+});
+
+test("tidying notes says what went wrong, and there is no button without a model or with fewer than two notes", async () => {
+  const { paths } = await bundleFixture();
+  await withDashboard(paths, { env: MODEL_ENV, fetchImpl: stubModelServer().fetchImpl }, async ({ post, page }) => {
+    assert.equal((await page()).includes('class="ai-btn tidy-btn"'), false, "no notes");
+    assert.match((await post("/api/tidy-notes", {})).body.reason, /fewer than two notes/);
+  });
+  await addAgentNote(paths.memoryPath, "one", NOW, {});
+  await addAgentNote(paths.memoryPath, "two", new Date(NOW.getTime() + 1000), {});
+  await withDashboard(paths, { env: MODEL_ENV, fetchImpl: stubModelServer({ answer: "no idea" }).fetchImpl }, async ({ post, page }) => {
+    assert.match(await page(), /class="ai-btn tidy-btn"/);
+    const unreadable = await post("/api/tidy-notes", {});
+    assert.equal(unreadable.status, 502);
+    assert.match(unreadable.body.reason, /could not be read/);
+    const none = await post("/api/tidy-notes", {});
+    assert.equal(none.status, 502);
+  });
+  await withDashboard(paths, { env: MODEL_ENV, fetchImpl: stubModelServer({ answer: '{"actions":[]}' }).fetchImpl }, async ({ post }) => {
+    const nothing = await post("/api/tidy-notes", {});
+    assert.deepEqual([nothing.status, nothing.body.proposals], [200, []]);
+  });
+  await withDashboard(paths, { env: MODEL_ENV, fetchImpl: stubModelServer({ fail: true }).fetchImpl }, async ({ post }) => {
+    assert.equal((await post("/api/tidy-notes", {})).status, 502);
+  });
+  await withDashboard(paths, { env: {}, fetchImpl: async () => { throw new Error("quiet"); } }, async ({ post, page }) => {
+    assert.match((await post("/api/tidy-notes", {})).body.reason, /No model is configured/);
+    const html = await page();
+    assert.equal(html.includes('class="ai-btn tidy-btn"'), false);
+    assert.equal(html.includes('id="tidy-dialog"'), false);
+  });
+});
+
+test("the tidy dialog is wired in the page script", async () => {
+  const { paths } = await bundleFixture();
+  await addAgentNote(paths.memoryPath, "one", NOW, {});
+  await addAgentNote(paths.memoryPath, "two", new Date(NOW.getTime() + 1000), {});
+  await withDashboard(paths, { env: MODEL_ENV, fetchImpl: stubModelServer().fetchImpl }, async ({ page }) => {
+    const html = await page();
+    const script = [...html.matchAll(/<script>([\s\S]*?)<\/script>/g)].map((m) => m[1]).join("\n");
+    new Function(script);
+    for (const needle of ['route: "/api/tidy-notes"', '"/api/tidy-apply"', '[".tidy-btn", tidyNotes]']) assert.equal(script.includes(needle), true, needle);
+  });
 });
