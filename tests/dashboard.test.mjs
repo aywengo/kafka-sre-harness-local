@@ -29,7 +29,7 @@ import {
 } from "../src/dashboard.mjs";
 import { decodePrefill } from "../src/debug.mjs";
 import { readFile as readFileRaw } from "node:fs/promises";
-import { addAgentNote, appendAck, appendDecision, appendFlag, listActiveAcks, listOpenFlags } from "../src/memory.mjs";
+import { addAgentNote, appendAck, appendDecision, appendFlag, curateFlags, listActiveAcks, listOpenFlags } from "../src/memory.mjs";
 import { causeKey } from "../src/findings.mjs";
 import { utimes } from "node:fs/promises";
 
@@ -1815,7 +1815,7 @@ test("no route answers a page on another origin or a rebinding host", async () =
   });
   try {
     const body = { environment: "stg", key: lines.key, cluster: "stg", kind: "gap", title: "t", detail: "d", reason: "r", file: "slack-A1-1.md" };
-    for (const route of ["/api/ack", "/api/unack", "/api/flag", "/api/review", "/api/check", "/api/connect", "/api/bundle", "/api/dig", "/api/debug"]) {
+    for (const route of ["/api/ack", "/api/unack", "/api/flag", "/api/dismiss", "/api/review", "/api/check", "/api/connect", "/api/bundle", "/api/dig", "/api/debug"]) {
       assert.equal(await post(route, body), 403, `${route} refuses a page on another origin`);
     }
     // Nothing happened: no acknowledgement, no flag.
@@ -1834,6 +1834,44 @@ test("no route answers a page on another origin or a rebinding host", async () =
     assert.equal(await withHost("127.0.0.1:9999"), 403, "the right name on the wrong port");
     assert.equal(await withHost(`localhost:${port}`), 200);
     assert.equal((await fetch(`http://127.0.0.1:${port}/`, { headers: { origin: "https://evil.example" } })).status, 403, "a cross-origin read is refused too");
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+  }
+});
+
+test("the Knowledge pane can dismiss a flag and a proposal", async () => {
+  const paths = await fixture();
+  const flag = await recordFlag({ memoryPath: paths.memoryPath, configPath: paths.configPath, now: NOW, kind: "gap", title: "Finding: stg-broker-0", detail: "Name the topic.", environment: "demo" });
+  await curateFlags(paths.memoryPath, { now: NOW, noLlm: true });
+  const server = createDashboardServer({ host: "127.0.0.1", paths, ...QUIET, now: () => NOW, startedAt: null });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const { port } = server.address();
+  const post = async (body, raw) => {
+    const response = await fetch(`http://127.0.0.1:${port}/api/dismiss`, { method: "POST", headers: { "content-type": "application/json" }, body: raw ?? JSON.stringify(body) });
+    return { status: response.status, body: await response.json() };
+  };
+  try {
+    const page = await (await fetch(`http://127.0.0.1:${port}/`)).text();
+    const buttons = page.match(/<button type="button" class="dismiss-btn" data-id="[^"]+"/g) ?? [];
+    assert.equal(buttons.length, 2, "one on the flag row and one on its proposal row");
+    assert.equal(buttons.every((b) => b.includes(flag.id)), true);
+    assert.match(page, /· demo<\/span>/, "the flag says which environment it is about");
+    assert.match(page, /\[\["\.dismiss-btn", dismissKnowledge\]|\[".dismiss-btn", dismissKnowledge\]/);
+
+    assert.equal((await post({ id: "no-such-flag" })).status, 400);
+    assert.match((await post({ id: "no-such-flag" })).body.reason, /No flag or proposal/);
+    assert.equal((await post({}, "{not json")).status, 400);
+    assert.equal((await listOpenFlags(paths.memoryPath)).length, 1, "nothing changed yet");
+
+    const done = await post({ id: flag.id });
+    assert.equal(done.status, 200);
+    assert.deepEqual([done.body.ok, done.body.status], [true, "dismissed"]);
+    assert.equal((await listOpenFlags(paths.memoryPath)).length, 0);
+    const after = await (await fetch(`http://127.0.0.1:${port}/`)).text();
+    assert.equal(after.includes("dismiss-btn\" data-id"), false, "both rows are gone from the pane");
+    assert.match(after, /No open flags\./);
+    assert.match(after, /No pending proposals\./);
+    assert.equal((await post({ id: flag.id })).status, 400, "dismissing twice is refused");
   } finally {
     await new Promise((resolve) => server.close(resolve));
   }

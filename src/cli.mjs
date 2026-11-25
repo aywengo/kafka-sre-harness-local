@@ -10,6 +10,7 @@ import { enforceShell, listEnvironments } from "./environments.mjs";
 import { LoopBusyError, withLoopLock } from "./lock.mjs";
 import {
   acceptProposal,
+  dismissFlag,
   addAgentNote,
   appendAction,
   appendDecision,
@@ -182,7 +183,7 @@ async function main() {
   connect --cluster demo [--config config/clusters.json]
   slack [--config config/clusters.json] [--slack-config config/slack.json] [--state .state/slack.json] [--no-llm] [--watch]
   gate [--config config/clusters.json] -- kubectl get kafka -n kafka
-  memory [show|flag|curate|accept|decision|agent] [--memory memory]
+  memory [show|flag|curate|accept|dismiss|decision|agent] [--memory memory]
   dashboard [--port 4173] [--config config/clusters.json]
 
 Each environment has trust read-only, ask, or allow-all. Times in reports are
@@ -284,11 +285,19 @@ Real routes stay in config/clusters.json and config/schedules.json.
       const result = await acceptProposal(dir, id, {
         now: when,
         repoRoot: path.resolve("."),
+        force: Boolean(flags.force),
       });
       process.stdout.write(`accepted ${result.target}\n`);
       return;
     }
-    throw new Error(`Unknown memory command "${sub}". Try memory, memory flag, memory curate, or memory accept.`);
+    if (sub === "dismiss") {
+      const id = positionals[1];
+      if (!id) throw new Error("memory dismiss needs a flag or proposal id.");
+      const result = await dismissFlag(dir, id, { now: when });
+      process.stdout.write(`dismissed ${result.id}\n`);
+      return;
+    }
+    throw new Error(`Unknown memory command "${sub}". Try memory, memory flag, memory curate, memory accept, or memory dismiss.`);
   }
 
   if (cmd === "dashboard") {

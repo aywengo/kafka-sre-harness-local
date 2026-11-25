@@ -112,14 +112,19 @@ function skillTarget(kind, title) {
   return `${root}/${name}`;
 }
 
-function proposalMarkdown(flag, body, target) {
+// A skill's front matter is YAML, and a title like "Finding: broker-0" has a
+// colon and a space in it, which an unquoted YAML value cannot. The description
+// is written as a quoted string, which is valid for any title.
+export const DRAFT_LINE = "Status: DRAFT. Replace the steps with a real procedure and the description with when to use this skill, then delete this line. `memory accept` refuses a draft.";
+
+function proposalMarkdown(flag, body, target, draft) {
   const name = path.basename(target);
   const description = scrub(flag.title).slice(0, 200);
   const steps = body.trim() || flag.detail;
   return [
     "---",
     `name: ${name}`,
-    `description: ${description}`,
+    `description: ${JSON.stringify(description)}`,
     "---",
     "",
     `# ${flag.title}`,
@@ -127,6 +132,7 @@ function proposalMarkdown(flag, body, target) {
     `Target: ${target}`,
     `Flag: ${flag.id}`,
     `Kind: ${flag.kind}`,
+    ...(draft ? [DRAFT_LINE] : []),
     "",
     "## Steps",
     "",
@@ -145,19 +151,25 @@ async function proposalBody(flag, actions, options) {
     "Restate only the gap or skill idea as short steps. Do not invent kubectl flags or commands.",
   ].join("\n");
   if (options.noLlm) {
-    return [
-      `1. Record what was missing or wrong: ${flag.detail}`,
-      "2. Confirm the facts against a tool result before quoting them.",
-      "3. Keep the procedure in this skill after the operator accepts the proposal.",
-    ].join("\n");
+    return {
+      draft: true,
+      text: [
+        `1. Record what was missing or wrong: ${flag.detail}`,
+        "2. Confirm the facts against a tool result before quoting them.",
+        "3. Keep the procedure in this skill after the operator accepts the proposal.",
+      ].join("\n"),
+    };
   }
   const model = await summarize(packet, options.llm ?? {});
-  if (model.used && model.text.trim()) return model.text.trim();
-  return [
-    `1. Record what was missing or wrong: ${flag.detail}`,
-    "2. Confirm the facts against a tool result before quoting them.",
-    `3. Model was unused (${model.reason || "skipped"}).`,
-  ].join("\n");
+  if (model.used && model.text.trim()) return { draft: false, text: model.text.trim() };
+  return {
+    draft: true,
+    text: [
+      `1. Record what was missing or wrong: ${flag.detail}`,
+      "2. Confirm the facts against a tool result before quoting them.",
+      `3. Model was unused (${model.reason || "skipped"}).`,
+    ].join("\n"),
+  };
 }
 
 export async function curateFlags(dir, options = {}) {
@@ -171,8 +183,8 @@ export async function curateFlags(dir, options = {}) {
     const flag = flags[i];
     if (flag.status !== "open") continue;
     const target = skillTarget(flag.kind, flag.title);
-    const body = await proposalBody(flag, actions, options);
-    const markdown = proposalMarkdown(flag, body, target);
+    const { text, draft } = await proposalBody(flag, actions, options);
+    const markdown = proposalMarkdown(flag, text, target, draft);
     const proposalFile = path.join(files.proposals, `${flag.id}.md`);
     await writeFile(proposalFile, markdown, "utf8");
     flags[i] = { ...flag, status: "proposed", proposal: `${flag.id}.md`, curatedAt: now.toISOString() };
@@ -199,6 +211,11 @@ export async function acceptProposal(dir, id, options = {}) {
   const markdown = await readFile(proposalPath, "utf8");
   const target = parseProposalTarget(markdown);
   if (!target) throw new Error("Proposal is missing a Target under .claude/skills or .pi/skills.");
+  // Placeholder steps are not a procedure. Accepting them would add a skill that
+  // looks real and says nothing, so the draft line has to be dealt with first.
+  if (/^Status: DRAFT/m.test(markdown) && !options.force) {
+    throw new Error(`Proposal ${proposalId} is still a draft: edit memory/proposals/${proposalId}.md (the steps, and a description that says when to use the skill), delete its "Status: DRAFT" line, then accept it. --force accepts it as it is.`);
+  }
   const parts = target.split("/");
   const tree = parts[0];
   const name = parts[2];
@@ -236,6 +253,43 @@ export async function acceptProposal(dir, id, options = {}) {
   if (found) await writeJournal(files.flags, flags);
   await ensureRootIndex(dir);
   return { target, skillDir };
+}
+
+// Close a flag without making a skill of it: a proposal nobody wants, or a note
+// that was only ever for the person who raised it. The flag stays in the journal
+// as dismissed, and its proposal file is moved aside, not deleted.
+export async function dismissFlag(dir, id, options = {}) {
+  const flagId = String(id || "").trim();
+  if (!flagId) throw new Error("memory dismiss needs a flag or proposal id.");
+  if (flagId.includes("/") || flagId.includes("..") || flagId.includes("\\")) throw new Error("Flag id is invalid.");
+  const files = memoryPaths(dir);
+  const now = options.now ?? new Date();
+  const flags = await readJournal(files.flags);
+  const index = flags.findIndex((row) => row.id === flagId || row.proposal === `${flagId}.md`);
+  const moveProposal = async (name) => {
+    const dismissedDir = path.join(files.proposals, "dismissed");
+    await mkdir(dismissedDir, { recursive: true });
+    try {
+      await rename(path.join(files.proposals, name), path.join(dismissedDir, name));
+      return true;
+    } catch (error) {
+      if (error.code === "ENOENT") return false;
+      throw error;
+    }
+  };
+  if (index === -1) {
+    // A proposal file with no flag behind it (written by hand) can still be put aside.
+    if (await moveProposal(`${flagId}.md`)) return { id: flagId, status: "dismissed", at: now.toISOString() };
+    throw new Error(`No flag or proposal "${flagId}".`);
+  }
+  const flag = flags[index];
+  if (flag.status === "accepted") throw new Error("That flag was already accepted into a skill, so it cannot be dismissed.");
+  if (flag.status === "dismissed") throw new Error("That flag is already dismissed.");
+  if (flag.proposal) await moveProposal(flag.proposal);
+  flags[index] = { ...flag, status: "dismissed", dismissedAt: now.toISOString() };
+  await writeJournal(files.flags, flags);
+  await ensureRootIndex(dir);
+  return flags[index];
 }
 
 export async function listOpenFlags(dir) {

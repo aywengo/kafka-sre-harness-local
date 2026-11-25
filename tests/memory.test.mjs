@@ -10,6 +10,9 @@ import {
   appendDecision,
   appendFlag,
   curateFlags,
+  dismissFlag,
+  listOpenFlags,
+  listPendingProposals,
   memoryPaths,
   scrub,
   showMemory,
@@ -112,7 +115,10 @@ test("flag curate and accept create a new skill without overwriting protected on
   assert.match(shown, /proposed skill/);
   assert.match(shown, /## Proposals/);
 
-  const accepted = await acceptProposal(dir, flag.id, { repoRoot, now: NOW });
+  // curate without a model writes placeholder steps, which are a draft: accepting one as it is is refused.
+  assert.match(proposal, /^Status: DRAFT/m);
+  await assert.rejects(() => acceptProposal(dir, flag.id, { repoRoot, now: NOW }), /still a draft/);
+  const accepted = await acceptProposal(dir, flag.id, { repoRoot, now: NOW, force: true });
   assert.equal(accepted.target, ".claude/skills/rolling-update-check");
   await access(path.join(repoRoot, ".claude", "skills", "rolling-update-check", "SKILL.md"));
 
@@ -124,7 +130,7 @@ test("flag curate and accept create a new skill without overwriting protected on
   const protectedCreated = await curateFlags(dir, { now: NOW, noLlm: true });
   assert.equal(protectedCreated.length, 1);
   await assert.rejects(
-    () => acceptProposal(dir, protectedCreated[0].id, { repoRoot, now: NOW }),
+    () => acceptProposal(dir, protectedCreated[0].id, { repoRoot, now: NOW, force: true }),
     /protected skill/,
   );
 
@@ -199,4 +205,120 @@ test("a note and a flag detail longer than a log field are kept whole, up to 200
   assert.equal(scrub("x".repeat(900)).length, 400);
   assert.equal(redactSecrets("x".repeat(900)).length, 900);
   assert.equal(redactSecrets("a xoxb-12345-abc b"), "a [redacted] b");
+});
+
+// ---- the knowledge pipeline: what a flag becomes, and how it ends
+
+function modelThatWrites(text) {
+  return {
+    baseUrl: "http://127.0.0.1:1",
+    fetchImpl: async () => ({ ok: true, status: 200, async json() { return { choices: [{ message: { content: text } }] }; } }),
+  };
+}
+
+async function factory() {
+  const dir = await mkdtemp(path.join(tmpdir(), "kafka-sre-knowledge-"));
+  const repoRoot = await mkdtemp(path.join(tmpdir(), "kafka-sre-knowledge-repo-"));
+  await mkdir(path.join(repoRoot, ".claude", "skills"), { recursive: true });
+  await mkdir(path.join(repoRoot, ".pi", "skills"), { recursive: true });
+  return { dir, repoRoot };
+}
+
+test("a proposal's front matter is valid YAML even when the title has a colon in it", async () => {
+  const { dir } = await factory();
+  // The dashboard's flag button titles every flag "Finding: <resource>".
+  const flag = await appendFlag(dir, { kind: "gap", title: "Finding: stg-kraft-broker-0", detail: "Name the topic that fills the disk.", environment: "stg" }, NOW);
+  await curateFlags(dir, { now: NOW, noLlm: true });
+  const proposal = await readFile(path.join(dir, "proposals", `${flag.id}.md`), "utf8");
+  const description = /^description: (.*)$/m.exec(proposal)[1];
+  assert.equal(description.startsWith('"'), true, "a quoted string, so ': ' inside is fine");
+  assert.equal(JSON.parse(description), "Finding: stg-kraft-broker-0");
+  assert.equal(/^name: [a-z0-9-]+$/m.test(proposal), true);
+  // Nothing in the front matter is an unquoted value with ": " in it.
+  const front = proposal.split("---")[1].trim().split("\n");
+  for (const line of front) {
+    const value = line.slice(line.indexOf(":") + 1).trim();
+    assert.equal(!/^["'|>]/.test(value) && /: /.test(value), false, line);
+  }
+  // A title with quotes and a backslash round-trips too.
+  const tricky = await appendFlag(dir, { kind: "gap", title: 'say "hi" \\ there: ok', detail: "d" }, new Date(NOW.getTime() + 1000));
+  await curateFlags(dir, { now: NOW, noLlm: true });
+  const trickyProposal = await readFile(path.join(dir, "proposals", `${tricky.id}.md`), "utf8");
+  assert.equal(JSON.parse(/^description: (.*)$/m.exec(trickyProposal)[1]), 'say "hi" \\ there: ok');
+});
+
+test("placeholder steps make a draft that cannot be accepted until someone writes the procedure", async () => {
+  const { dir, repoRoot } = await factory();
+  const flag = await appendFlag(dir, { kind: "gap", title: "disk alerts", detail: "Name the topic." }, NOW);
+  await curateFlags(dir, { now: NOW, noLlm: true });
+  const file = path.join(dir, "proposals", `${flag.id}.md`);
+  const draft = await readFile(file, "utf8");
+  assert.match(draft, /^Status: DRAFT\./m);
+
+  await assert.rejects(() => acceptProposal(dir, flag.id, { repoRoot, now: NOW }), (error) => {
+    assert.match(error.message, /still a draft/);
+    assert.match(error.message, /--force/);
+    return true;
+  });
+  await assert.rejects(() => access(path.join(repoRoot, ".pi", "skills", "disk-alerts")), /ENOENT/, "nothing was written");
+
+  // Writing the procedure and deleting the line makes it acceptable.
+  const written = draft.replace(/^Status: DRAFT.*\n/m, "").replace(/## Steps[\s\S]*$/, "## Steps\n\n1. Read the topic sizes.\n2. Name the largest.\n");
+  await writeFile(file, written, "utf8");
+  const accepted = await acceptProposal(dir, flag.id, { repoRoot, now: NOW });
+  assert.equal(accepted.target, ".pi/skills/disk-alerts");
+  assert.equal((await readFile(path.join(repoRoot, ".pi", "skills", "disk-alerts", "SKILL.md"), "utf8")).includes("Status: DRAFT"), false);
+});
+
+test("steps a model wrote are not a draft, and a model that was not reached is", async () => {
+  const written = await factory();
+  const flag = await appendFlag(written.dir, { kind: "gap", title: "model wrote it", detail: "d" }, NOW);
+  await curateFlags(written.dir, { now: NOW, llm: modelThatWrites("1. Read the topic sizes.\n2. Name the largest.") });
+  const fromModel = await readFile(path.join(written.dir, "proposals", `${flag.id}.md`), "utf8");
+  assert.match(fromModel, /Read the topic sizes/);
+  assert.equal(/^Status: DRAFT/m.test(fromModel), false, "real steps are not a draft");
+  const accepted = await acceptProposal(written.dir, flag.id, { repoRoot: written.repoRoot, now: NOW });
+  assert.equal(accepted.target, ".pi/skills/model-wrote-it", "and can be accepted as they are");
+
+  const unreached = await factory();
+  const other = await appendFlag(unreached.dir, { kind: "gap", title: "no model", detail: "d" }, NOW);
+  await curateFlags(unreached.dir, { now: NOW, llm: { baseUrl: "" } });
+  const placeholder = await readFile(path.join(unreached.dir, "proposals", `${other.id}.md`), "utf8");
+  assert.match(placeholder, /^Status: DRAFT/m, "a model that was not reached leaves placeholders, so a draft");
+  assert.match(placeholder, /Model was unused/);
+});
+
+test("dismissing closes a flag without a skill, moves its proposal aside, and cannot be undone by accident", async () => {
+  const { dir, repoRoot } = await factory();
+  const plain = await appendFlag(dir, { kind: "gap", title: "never curated", detail: "d" }, NOW);
+  const proposed = await appendFlag(dir, { kind: "gap", title: "curated then dropped", detail: "d" }, new Date(NOW.getTime() + 1000));
+  await curateFlags(dir, { now: NOW, noLlm: true });
+  assert.equal((await listOpenFlags(dir)).length, 2);
+  assert.equal((await listPendingProposals(dir)).length, 2);
+
+  const closed = await dismissFlag(dir, proposed.id, { now: NOW });
+  assert.equal(closed.status, "dismissed");
+  assert.equal(closed.dismissedAt, NOW.toISOString());
+  assert.deepEqual((await listOpenFlags(dir)).map((row) => row.id), [plain.id].filter((id) => id), "only the one that was never dismissed is left");
+  // It was curated together with the other, so the other has a proposal as well; the dismissed one's is gone from the list.
+  const pending = await listPendingProposals(dir);
+  assert.equal(pending.some((row) => row.id === proposed.id), false);
+  await access(path.join(dir, "proposals", "dismissed", `${proposed.id}.md`));
+  await assert.rejects(() => access(path.join(dir, "proposals", `${proposed.id}.md`)), /ENOENT/);
+
+  await assert.rejects(() => dismissFlag(dir, proposed.id, { now: NOW }), /already dismissed/);
+  await assert.rejects(() => dismissFlag(dir, "no-such-flag", { now: NOW }), /No flag or proposal/);
+  await assert.rejects(() => dismissFlag(dir, "../x", { now: NOW }), /invalid/);
+  await assert.rejects(() => dismissFlag(dir, "", { now: NOW }), /needs a flag or proposal id/);
+  // A dismissed proposal cannot be accepted; its file is no longer where accept looks.
+  await assert.rejects(() => acceptProposal(dir, proposed.id, { repoRoot, now: NOW, force: true }), /ENOENT/);
+
+  // A flag that became a skill cannot be dismissed.
+  await acceptProposal(dir, plain.id, { repoRoot, now: NOW, force: true });
+  await assert.rejects(() => dismissFlag(dir, plain.id, { now: NOW }), /already accepted/);
+
+  // A proposal file with no flag behind it can still be put aside, by its name.
+  await writeFile(path.join(dir, "proposals", "orphan.md"), "# orphan\n", "utf8");
+  assert.equal((await dismissFlag(dir, "orphan", { now: NOW })).status, "dismissed");
+  await access(path.join(dir, "proposals", "dismissed", "orphan.md"));
 });
