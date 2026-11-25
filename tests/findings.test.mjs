@@ -1,0 +1,173 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import { causeKey, diffFindings, findingCause, findingKey, groupFindings, normalizeCause, resourceLabel, resourceNameFrom, resourceQualifier } from "../src/findings.mjs";
+
+// Shaped like real staging and dev findings.
+const lines = (connector, field, tasks = "task-0, task-1, task-2") => `KafkaConnector ${connector} Ready condition missing, connector state RUNNING, tasks not ready: ${tasks} FAILED: java.lang.IllegalStateException: Cannot perform union operation on two fields having different datatypes. Field name is '${field}' and datatypes are 'RECORD' and 'STRING'.`;
+const BQ = (connector, dataset) => `KafkaConnector ${connector} Ready condition missing, connector state RUNNING, tasks not ready: task-0 FAILED: com.wepay.kafka.connect.bigquery.exception.BigQueryConnectException: Failed to write rows after BQ table creation or schema update within 30 attempts for: GenericData{classInfo=[datasetId, projectId, tableId], {datasetId=${dataset}, tableId…`;
+const AVRO = (uuid) => `KafkaConnector vt25-millilotto-events Ready condition missing, connector state RUNNING, tasks not ready: task-0 FAILED: org.apache.avro.SchemaParseException: Illegal character in: operator-${uuid}`;
+
+test("findingCause reads why a finding is a finding, for each kind", () => {
+  assert.match(findingCause(lines("a", "lines")), /^java\.lang\.IllegalStateException: Cannot perform union/);
+  assert.equal(findingCause("KafkaConnector s Ready condition missing, connector state RUNNING, tasks not ready: task-0 FAILED"), "FAILED with no error reported");
+  assert.equal(
+    findingCause("KafkaConnector s Ready=False (Failed), connector state RUNNING, tasks not ready: task-3 FAILED: one; task-0, task-1 FAILED: two"),
+    "two",
+    "the entry covering the most tasks wins",
+  );
+  assert.equal(findingCause("KafkaConnector s Ready=False (ConnectRestException), connector state FAILED, tasks 2/2 running"), "Ready=False (ConnectRestException), connector FAILED");
+  assert.equal(findingCause("Pod demo-broker-0 phase Running, not ready: kafka CrashLoopBackOff restarts 4"), "not ready: CrashLoopBackOff");
+  assert.equal(findingCause("Pod p phase Running, not ready: a CrashLoopBackOff restarts 1; b CrashLoopBackOff restarts 9"), "not ready: CrashLoopBackOff");
+  assert.equal(findingCause("Kafka demo version 4.0.0, Ready=False (NotReady): Under-replicated partitions"), "Ready=False (NotReady): Under-replicated partitions");
+  assert.equal(findingCause("KafkaConnect c replicas 1/2, Ready=False (NotReady)"), "Ready=False (NotReady)");
+  assert.equal(findingCause("Warning Unhealthy on demo-broker-0: Readiness probe failed"), "Unhealthy: Readiness probe failed");
+  assert.equal(findingCause("something else"), "something else");
+});
+
+test("normalizeCause blanks ids, object dumps and package names, but keeps what tells causes apart", () => {
+  assert.equal(normalizeCause(findingCause(AVRO("019d9ab9-03aa-7986-8faa-f1561feb26fc"))), "SchemaParseException: Illegal character in: operator-<id>");
+  assert.equal(
+    normalizeCause(findingCause(BQ("x", "kafka_vt02"))),
+    "BigQueryConnectException: Failed to write rows after BQ table creation or schema update within 30 attempts for: GenericData{…}",
+  );
+  assert.equal(normalizeCause("Closed {a {nested} b} then {x}"), "Closed {…} then {…}");
+  assert.equal(normalizeCause("offset 1234567 missing"), "offset <n> missing");
+  assert.equal(normalizeCause("within 30 attempts"), "within 30 attempts", "small numbers are part of the message");
+  assert.equal(normalizeCause("dial tcp 10.0.0.5:9092: refused"), "dial tcp 10.0.0.5:9092: refused", "an address is not a package name");
+  assert.notEqual(normalizeCause(findingCause(lines("a", "lines"))), normalizeCause(findingCause(lines("a", "flags"))), "a different field is a different cause");
+});
+
+test("groupFindings puts findings that fail the same way together, largest first", () => {
+  const all = [
+    lines("vt02-a", "lines"), lines("vt02-b", "lines"), lines("vt25-c", "lines"),
+    lines("vt02-d", "flags"),
+    BQ("vt02-e", "kafka_vt02"), BQ("vt25-f", "kafka_vt25"),
+    AVRO("019d9ab9-03aa-7986-8faa-f1561feb26fc"),
+    "Pod demo-broker-0 phase Running, not ready: kafka CrashLoopBackOff restarts 4",
+  ];
+  const groups = groupFindings(all);
+  assert.deepEqual(groups.map((g) => g.lines.length), [3, 2, 1, 1, 1, 1].slice(0, groups.length));
+  assert.equal(groups.length, 5);
+  assert.match(groups[0].label, /Field name is 'lines'/);
+  assert.equal(groups[0].kind, "KafkaConnector");
+  assert.match(groups[1].label, /^BigQueryConnectException/, "the two datasets fail the same way and group together");
+  assert.ok(groups.some((g) => g.kind === "Pod"));
+  assert.deepEqual(groupFindings([]), []);
+  assert.deepEqual(groupFindings(undefined), []);
+});
+
+test("causeKey is stable across ids, so an acknowledgement keeps matching", () => {
+  assert.equal(
+    causeKey(AVRO("019d9ab9-03aa-7986-8faa-f1561feb26fc")),
+    causeKey(AVRO("aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee")),
+  );
+  assert.equal(causeKey(lines("x", "lines")), causeKey(lines("y", "lines", "task-0")));
+  assert.match(causeKey(lines("x", "lines")), /^KafkaConnector\|/);
+});
+
+test("diffFindings reports new and resolved findings, ignoring a task id that changed", () => {
+  const before = [lines("vt02-a", "lines"), lines("vt02-b", "lines"), lines("vt02-c", "flags")];
+  const after = [
+    lines("vt02-a", "lines", "task-0"), // still failing the same way, different tasks
+    lines("vt02-b", "flags"), // same connector, now a different cause: new
+    lines("vt02-d", "lines"), // new connector
+  ];
+  const diff = diffFindings(after, before);
+  assert.deepEqual(diff.added.map(resourceNameFrom), ["vt02-b", "vt02-d"]);
+  assert.deepEqual(diff.resolved.map(resourceNameFrom), ["vt02-b", "vt02-c"]);
+  assert.deepEqual(diffFindings(before, before), { added: [], resolved: [] });
+  assert.equal(findingKey(lines("vt02-a", "lines")), findingKey(lines("vt02-a", "lines", "task-9")));
+});
+
+// The same connector name in two Connect clusters: two different connectors.
+const IN = (connect, connector = "orders-sink", cause = "Cannot read topic") => `KafkaConnector ${connector} (${connect}) Ready condition missing, connector state RUNNING, tasks not ready: task-0 FAILED: java.lang.IllegalStateException: ${cause}`;
+
+test("resourceQualifier and resourceLabel name the Connect cluster when there is one", () => {
+  assert.equal(resourceQualifier(IN("bic-connect")), "bic-connect");
+  assert.equal(resourceQualifier(lines("vt02-a", "lines")), "", "a line written before connectors carried it");
+  assert.equal(resourceQualifier("Pod demo-0 phase Running, not ready: kafka CrashLoopBackOff restarts 1"), "");
+  assert.equal(resourceLabel(IN("bic-connect")), "orders-sink (bic-connect)");
+  assert.equal(resourceLabel(lines("vt02-a", "lines")), "vt02-a");
+  assert.equal(resourceLabel("Pod demo-0 phase Running, not ready: kafka X restarts 1"), "demo-0");
+  assert.equal(resourceNameFrom(IN("bic-connect")), "orders-sink", "the name is still the first token");
+  // The cause is unaffected by the qualifier, so acknowledgements keep matching.
+  assert.equal(causeKey(IN("bic-connect")), causeKey(IN("llb-connect")));
+  assert.match(findingCause(IN("bic-connect")), /^java\.lang\.IllegalStateException: Cannot read topic$/);
+});
+
+test("same-named connectors in different Connect clusters are different findings", () => {
+  assert.notEqual(findingKey(IN("bic-connect")), findingKey(IN("llb-connect")));
+  assert.equal(findingKey(IN("bic-connect")), findingKey(IN("bic-connect")));
+});
+
+test("diff sees one of two same-named connectors recover, and a second one start failing", () => {
+  const both = [IN("bic-connect"), IN("llb-connect")];
+
+  // bic recovers, llb still fails: one resolved. Keyed on the name alone this read "no change".
+  const recovered = diffFindings([IN("llb-connect")], both);
+  assert.deepEqual(recovered.added, []);
+  assert.deepEqual(recovered.resolved.map(resourceLabel), ["orders-sink (bic-connect)"]);
+
+  // llb starts failing the same way while bic already was: one new. Keyed on the name alone it was invisible.
+  const spread = diffFindings(both, [IN("bic-connect")]);
+  assert.deepEqual(spread.added.map(resourceLabel), ["orders-sink (llb-connect)"]);
+  assert.deepEqual(spread.resolved, []);
+
+  assert.deepEqual(diffFindings(both, both), { added: [], resolved: [] });
+});
+
+test("groupFindings keeps same-named connectors as separate lines in one cause", () => {
+  const groups = groupFindings([IN("bic-connect"), IN("llb-connect"), IN("mimir-connect")]);
+  assert.equal(groups.length, 1);
+  assert.equal(groups[0].lines.length, 3);
+  assert.deepEqual(groups[0].lines.map(resourceQualifier), ["bic-connect", "llb-connect", "mimir-connect"]);
+});
+
+const LOW = (broker, pct, min = 20) => `Disk kraft-cluster-stg-kraft-broker-${broker} (data-0) ${pct}% free, ${(pct * 7.864).toFixed(1)} of 786.4 GiB, below the ${min}% minimum`;
+
+test("every low-disk broker is one cause, whatever its percentage, and the kind is Disk", () => {
+  assert.equal(resourceNameFrom(LOW(1, "14.2")), "kraft-cluster-stg-kraft-broker-1");
+  assert.equal(findingCause(LOW(1, "14.2")), "free space below the 20% minimum");
+  assert.equal(causeKey(LOW(1, "14.2")), causeKey(LOW(2, "17.9")));
+  assert.equal(causeKey(LOW(1, "14.2")), "Disk|free space below the 20% minimum");
+  const groups = groupFindings([LOW(1, "14.2"), LOW(2, "17.9"), LOW(3, "9.0")]);
+  assert.equal(groups.length, 1);
+  assert.equal(groups[0].kind, "Disk");
+  assert.equal(groups[0].lines.length, 3);
+  // A different minimum is a different problem to acknowledge.
+  assert.notEqual(causeKey(LOW(1, "14.2", 20)), causeKey(LOW(1, "14.2", 30)));
+});
+
+test("a broker's disk finding is a new finding while it is low, and resolved once it recovers", () => {
+  const before = [LOW(1, "14.2"), LOW(2, "17.9")];
+  assert.deepEqual(diffFindings([LOW(1, "13.0"), LOW(2, "17.0")], before), { added: [], resolved: [] }, "the percentage drifting is not a change");
+  const worse = diffFindings([LOW(1, "13.0"), LOW(2, "17.0"), LOW(3, "19.0")], before);
+  assert.deepEqual(worse.added.map(resourceNameFrom), ["kraft-cluster-stg-kraft-broker-3"]);
+  const better = diffFindings([LOW(1, "13.0")], before);
+  assert.deepEqual(better.resolved.map(resourceNameFrom), ["kraft-cluster-stg-kraft-broker-2"]);
+});
+
+const PROJ = (broker, hours, rate = "100.8") => `Disk kraft-cluster-stg-kraft-broker-${broker} (data-0) 32.2% free, 253.5 of 786.4 GiB, growing ${rate} GiB/h, projected below the 20% minimum in ${hours}`;
+
+test("a projected broker is its own cause, the same for every broker and every hour count", () => {
+  assert.equal(resourceNameFrom(PROJ(1, "about 1 hour")), "kraft-cluster-stg-kraft-broker-1");
+  assert.equal(findingCause(PROJ(1, "about 1 hour")), "projected to fall below the 20% minimum");
+  assert.equal(causeKey(PROJ(1, "about 1 hour")), causeKey(PROJ(4, "less than an hour", "108.1")), "the hours and rate are not part of the cause");
+  assert.notEqual(causeKey(PROJ(1, "about 1 hour")), causeKey(LOW(1, "14.2")), "projected and already-low are different problems to acknowledge");
+  const groups = groupFindings([PROJ(0, "less than an hour"), PROJ(1, "about 1 hour"), PROJ(2, "about 2 hours"), LOW(3, "12.0")]);
+  assert.deepEqual(groups.map((g) => [g.kind, g.lines.length, g.label]), [
+    ["Disk", 3, "projected to fall below the 20% minimum"],
+    ["Disk", 1, "free space below the 20% minimum"],
+  ]);
+});
+
+test("a broker's projection counts down without becoming a new finding every check", () => {
+  // The estimate moves from "about 3 hours" to "about 2 hours" to "less than an hour": the same finding.
+  assert.deepEqual(diffFindings([PROJ(1, "about 2 hours", "101.5")], [PROJ(1, "about 3 hours", "99.0")]), { added: [], resolved: [] });
+  // A broker that starts filling is new; one that stops is resolved; one that tips into low is both.
+  const next = diffFindings([PROJ(1, "about 2 hours"), PROJ(2, "about 5 hours")], [PROJ(1, "about 3 hours")]);
+  assert.deepEqual(next.added.map(resourceNameFrom), ["kraft-cluster-stg-kraft-broker-2"]);
+  const tipped = diffFindings([LOW(1, "19.9")], [PROJ(1, "less than an hour")]);
+  assert.deepEqual(tipped.added.map(resourceNameFrom), ["kraft-cluster-stg-kraft-broker-1"]);
+  assert.deepEqual(tipped.resolved.map(resourceNameFrom), ["kraft-cluster-stg-kraft-broker-1"]);
+});

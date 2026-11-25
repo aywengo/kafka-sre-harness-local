@@ -14,6 +14,7 @@ import {
   scrub,
   showMemory,
 } from "../src/memory.mjs";
+import { appendAck, listActiveAcks } from "../src/memory.mjs";
 
 const NOW = new Date("2026-11-20T18:00:00.000Z");
 
@@ -140,4 +141,62 @@ test("flag curate and accept create a new skill without overwriting protected on
     () => acceptProposal(dir, "evil", { repoRoot, now: NOW }),
     /Target under \.claude\/skills or \.pi\/skills|invalid/,
   );
+});
+
+test("acknowledgements: active until they expire or are lifted, validated, and scrubbed", async () => {
+  const { mkdtemp, readFile } = await import("node:fs/promises");
+  const { tmpdir } = await import("node:os");
+  const pathModule = (await import("node:path")).default;
+  const dir = await mkdtemp(pathModule.join(tmpdir(), "kafka-sre-acks-"));
+  const t0 = new Date("2026-11-24T06:00:00Z");
+  const day = 86_400_000;
+
+  const entry = await appendAck(dir, { environment: "stg", key: "KafkaConnector|x", label: "x", reason: "owned upstream", by: "rome" }, t0);
+  assert.equal(entry.until, new Date(t0.getTime() + 7 * day).toISOString(), "7 days by default");
+  assert.equal((await listActiveAcks(dir, t0)).length, 1);
+  assert.equal((await listActiveAcks(dir, new Date(t0.getTime() + 8 * day))).length, 0, "expired");
+
+  await appendAck(dir, { environment: "stg", key: "KafkaConnector|y", reason: "known", days: 1 }, t0);
+  assert.equal((await listActiveAcks(dir, new Date(t0.getTime() + 2 * day))).map((row) => row.key).join(), "KafkaConnector|x");
+
+  await appendAck(dir, { environment: "stg", key: "KafkaConnector|x", action: "unack" }, new Date(t0.getTime() + 1000));
+  assert.equal((await listActiveAcks(dir, t0)).some((row) => row.key === "KafkaConnector|x"), false, "lifted");
+
+  // The same cause in another environment is a separate acknowledgement.
+  await appendAck(dir, { environment: "dev", key: "KafkaConnector|x", reason: "dev only" }, t0);
+  assert.deepEqual((await listActiveAcks(dir, t0)).map((row) => row.environment).sort(), ["dev", "stg"]);
+
+  await assert.rejects(() => appendAck(dir, { environment: "stg", key: "k" }, t0), /needs a reason/);
+  await assert.rejects(() => appendAck(dir, { environment: "", key: "k", reason: "r" }, t0), /needs an environment/);
+  await assert.rejects(() => appendAck(dir, { environment: "stg", key: "", reason: "r" }, t0), /needs a cause/);
+  await assert.rejects(() => appendAck(dir, { environment: "stg", key: "k", reason: "r", days: 31 }, t0), /1 to 30 days/);
+  await assert.rejects(() => appendAck(dir, { environment: "stg", key: "k", reason: "r", days: 0 }, t0), /1 to 30 days/);
+
+  await appendAck(dir, { environment: "stg", key: "k", reason: "token xoxb-1234567890-secret here" }, t0);
+  assert.equal((await readFile(pathModule.join(dir, "acks.jsonl"), "utf8")).includes("xoxb-1234567890"), false);
+});
+
+test("a note and a flag detail longer than a log field are kept whole, up to 2000, and still scrubbed", async () => {
+  const { mkdtemp, readFile } = await import("node:fs/promises");
+  const { tmpdir } = await import("node:os");
+  const pathModule = (await import("node:path")).default;
+  const { addAgentNote, appendFlag, MAX_FREE_TEXT, redactSecrets, scrub } = await import("../src/memory.mjs");
+  const dir = await mkdtemp(pathModule.join(tmpdir(), "kafka-sre-long-"));
+
+  assert.equal(MAX_FREE_TEXT, 2000);
+  await addAgentNote(dir, "N".repeat(1500));
+  assert.equal(((await readFile(pathModule.join(dir, "agent.md"), "utf8")).match(/N+/) ?? [""])[0].length, 1500, "the note is not cut at 400");
+
+  const flag = await appendFlag(dir, { kind: "gap", title: "t", detail: `${"D".repeat(1500)} xoxb-1234567890-secret` });
+  assert.ok(flag.detail.startsWith("D".repeat(1500)));
+  assert.equal(flag.detail.includes("xoxb-1234567890"), false, "still scrubbed");
+
+  await addAgentNote(dir, "X".repeat(5000));
+  const text = await readFile(pathModule.join(dir, "agent.md"), "utf8");
+  assert.equal(Math.max(...(text.match(/X+/g) ?? [""]).map((run) => run.length)), 2000, "capped at 2000, not unbounded");
+
+  // Log fields keep their 400 cap; redactSecrets alone has none.
+  assert.equal(scrub("x".repeat(900)).length, 400);
+  assert.equal(redactSecrets("x".repeat(900)).length, 900);
+  assert.equal(redactSecrets("a xoxb-12345-abc b"), "a [redacted] b");
 });

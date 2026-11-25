@@ -1,14 +1,38 @@
-import { access, readdir, readFile, writeFile } from "node:fs/promises";
+import { access, readdir, readFile, stat, writeFile } from "node:fs/promises";
 import http from "node:http";
+import { userInfo } from "node:os";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
+import { deliver } from "./channels.mjs";
+import { loadJson, resolveCluster } from "./clusters.mjs";
+import { runConnect } from "./connect.mjs";
 import { listEnvironments } from "./environments.mjs";
-import { isLocalModelUrl } from "./llm.mjs";
-import { listOpenFlags, listPendingProposals, readRecentActions } from "./memory.mjs";
-import { dueSchedules } from "./schedule.mjs";
-import { formatWarsaw } from "./time.mjs";
+import { buildBundle, fetchTrace, namespaceFor } from "./bundle.mjs";
+import { diffFindings, groupFindings, resourceLabel, resourceNameFrom, resourceQualifier } from "./findings.mjs";
+import { isLocalModelUrl, summarize } from "./llm.mjs";
+import { LoopBusyError, readLoopLock, withLoopLock } from "./lock.mjs";
+import {
+  addAgentNote,
+  appendAck,
+  appendAction,
+  appendFlag,
+  listActiveAcks,
+  listOpenFlags,
+  listPendingProposals,
+  memoryPaths,
+  readAgent,
+  readJournal,
+  readRecentActions,
+  scrub,
+} from "./memory.mjs";
+import { evaluateSchedules, resolveSchedules } from "./schedule.mjs";
+import { formatWarsaw, isOverdue, nextDueAt, relativeAge, warsawClock } from "./time.mjs";
+import { triage } from "./triage.mjs";
 
 const DEFAULT_JQL = "assignee = currentUser() AND resolution = Unresolved ORDER BY updated DESC";
 const DRAFT_NAME = /^slack-[A-Za-z0-9]+-[0-9.]+\.md$/;
+// A triage report's file name, as channels.mjs writes it: <cluster>-<playbook>-<stamp>.md.
+const REPORT_NAME = /^[A-Za-z0-9][A-Za-z0-9._-]*\.md$/;
 
 export function escapeHtml(value) {
   return String(value ?? "")
@@ -113,57 +137,52 @@ export async function probeModels(env = process.env, fetchImpl = globalThis.fetc
   const baseUrl = env.LOCAL_LLM_BASE_URL || "";
   const model = env.LOCAL_LLM_MODEL || "local";
   if (!baseUrl) {
-    return { configured: false, reason: "LOCAL_LLM_BASE_URL is unset.", model, models: [], load: [] };
+    return { configured: false, reason: "LOCAL_LLM_BASE_URL is unset.", model, present: false, models: [] };
   }
   if (!isLocalModelUrl(baseUrl) && env.LOCAL_LLM_ALLOW_REMOTE !== "1") {
-    return { configured: true, reason: "Model URL is not on this machine.", model, models: [], load: [] };
+    return { configured: true, reason: "Model URL is not on this machine.", model, present: false, models: [] };
   }
   const root = baseUrl.replace(/\/$/, "");
+  const apiKey = env.LOCAL_LLM_API_KEY || "";
+  const headers = apiKey ? { authorization: `Bearer ${apiKey}` } : {};
   let models = [];
   let reason = "";
   try {
     const response = await fetchImpl(`${root}/models`, {
+      headers,
       redirect: "error",
       signal: AbortSignal.timeout(5_000),
     });
     if (!response.ok) {
-      return { configured: true, reason: `Models HTTP ${response.status}.`, model, models: [], load: [] };
+      return { configured: true, reason: `Models HTTP ${response.status}.`, model, present: false, models: [] };
     }
     const body = await response.json();
     models = (body?.data ?? []).map((item) => item.id).filter(Boolean);
   } catch {
-    return { configured: true, reason: "Local model was not reached.", model, models: [], load: [] };
+    return { configured: true, reason: "Local model was not reached.", model, present: false, models: [] };
   }
   const present = models.includes(model);
   if (!present) reason = `Configured model ${model} is absent from /models.`;
-  let load = [];
-  let loadReported = false;
-  try {
-    const origin = new URL(root.endsWith("/v1") ? root.slice(0, -3) : root);
-    const response = await fetchImpl(new URL("/api/ps", origin), {
-      redirect: "error",
-      signal: AbortSignal.timeout(5_000),
-    });
-    if (response.ok) {
-      const body = await response.json();
-      load = (body?.models ?? []).map((item) => ({
-        name: item.name || item.model || "(unnamed)",
-        size: item.size || item.size_vram || "",
-      }));
-      loadReported = true;
-    }
-  } catch {
-    loadReported = false;
-  }
   return {
     configured: true,
     reason: reason || (models.length ? "" : "No models were listed."),
     model,
     present,
     models,
-    load,
-    loadReported,
   };
+}
+
+// green: the server answered and the configured model is one it lists.
+// red: it is configured but something is wrong (not reached, an HTTP error such
+// as a missing or wrong API key, a URL that is not on this machine, or the
+// configured model not being listed). gray: no model is configured at all,
+// which is a choice, not a failure. `detail` is why, for the hover text.
+export function modelState(models) {
+  if (!models?.configured) {
+    return { state: "unconfigured", label: "No model configured", detail: models?.reason || "LOCAL_LLM_BASE_URL is unset." };
+  }
+  if (models.present) return { state: "ok", label: models.model, detail: "Listed by the model server." };
+  return { state: "bad", label: models.model, detail: models.reason || "The configured model is not listed." };
 }
 
 export async function fetchOpenJiras(env = process.env, fetchImpl = globalThis.fetch) {
@@ -223,17 +242,242 @@ export async function fetchOpenJiras(env = process.env, fetchImpl = globalThis.f
   return { configured: true, reason: "", issues };
 }
 
-function latestLoop(actions, environment, scheduleId) {
-  for (let i = actions.length - 1; i >= 0; i -= 1) {
-    const row = actions[i];
-    if (row.kind !== "health" && row.kind !== "tick") continue;
-    if (environment && row.environment && row.environment !== environment) continue;
-    if (scheduleId && row.ref && !String(row.ref).includes(scheduleId) && row.summary && !row.summary.includes(scheduleId)) {
-      // Prefer matching environment; schedule id is optional in the summary.
-    }
-    if (!environment || row.environment === environment) return row;
+const NO_FINDINGS_LINE = "No failing condition was present in the collected facts.";
+
+// Pull the bullet lines out from under one "## <Heading>" in a triage/health
+// report's own markdown, stopping at the next heading. Pure and synchronous.
+export function extractSection(markdown, heading) {
+  const lines = String(markdown ?? "").split("\n");
+  const start = lines.indexOf(heading);
+  if (start === -1) return [];
+  const section = [];
+  for (let i = start + 1; i < lines.length; i += 1) {
+    const line = lines[i];
+    if (line.startsWith("## ")) break;
+    if (line.startsWith("- ")) section.push(line.slice(2).trim());
   }
-  return null;
+  return section;
+}
+
+// Pull the "## Findings" bullet lines out of a triage/health report's own
+// markdown. Pure and synchronous so it is testable without touching disk.
+export function extractFindings(markdown) {
+  return extractSection(markdown, "## Findings").filter((line) => line && line !== NO_FINDINGS_LINE);
+}
+
+// Pull the "## What was observed" bullet lines: every fact the cluster read
+// produced, findings or not. This is the haystack a question searches.
+export function extractObserved(markdown) {
+  return extractSection(markdown, "## What was observed");
+}
+
+const STOPWORDS = new Set([
+  "a", "an", "and", "are", "can", "could", "did", "do", "does", "for", "from",
+  "has", "have", "how", "in", "is", "it", "me", "of", "on", "please", "state",
+  "status", "tell", "the", "there", "this", "to", "us", "was", "what", "whats",
+  "what's", "when", "where", "which", "who", "why", "will", "with", "would",
+  "you", "your",
+]);
+
+function questionTokens(question) {
+  return [...new Set(
+    String(question ?? "")
+      .toLowerCase()
+      .split(/[^a-z0-9._-]+/)
+      .filter((word) => word.length > 1 && !STOPWORDS.has(word)),
+  )];
+}
+
+// Rank lines by how many distinct question tokens they contain, keep only
+// lines with at least one hit, highest-scoring first. Deterministic grep, not
+// a semantic search: the model only ever restates what this already found.
+// A token that looks like a resource name (has a digit or a hyphen, e.g.
+// "vt02-gtech-gesb-este-erp-noschema") rather than an ordinary word. "Ready"
+// or "connector" is a substring of nearly every KafkaConnector line, so once
+// a question names an actual resource, only that name should gate matches —
+// otherwise asking about one connector returns every connector.
+function isIdentifierLike(token) {
+  return token.length >= 4 && (token.includes("-") || /\d/.test(token));
+}
+
+export function searchLines(lines, question, limit = 20) {
+  const tokens = questionTokens(question);
+  if (tokens.length === 0) return [];
+  const identifiers = tokens.filter(isIdentifierLike);
+  const activeTokens = identifiers.length > 0 ? identifiers : tokens;
+  const scored = [];
+  for (const line of lines) {
+    const hay = line.toLowerCase();
+    const hits = activeTokens.filter((token) => hay.includes(token)).length;
+    if (hits > 0) scored.push({ line, hits });
+  }
+  scored.sort((a, b) => b.hits - a.hits);
+  return scored.slice(0, limit).map((item) => item.line);
+}
+
+const FINDING_CATEGORIES = [
+  [/^KafkaConnector /, "KafkaConnector task(s) not ready"],
+  [/^KafkaConnect /, "KafkaConnect cluster(s) not ready"],
+  [/^Kafka /, "Kafka cluster(s) not ready"],
+  [/^Pod /, "pod(s) not ready"],
+  [/^Disk /, "broker disk(s) low on space"],
+  [/^Warning /, "Warning event(s)"],
+];
+
+function categorizeFinding(line) {
+  for (const [pattern, label] of FINDING_CATEGORIES) {
+    if (pattern.test(line)) return label;
+  }
+  return "other finding(s)";
+}
+
+// A one-sentence rollup, e.g. "32 findings: 30 KafkaConnector task(s) not
+// ready, 2 pod(s) not ready." Pure and testable without disk access.
+export function summarizeFindingLines(findings) {
+  if (!findings || findings.length === 0) return "";
+  const counts = new Map();
+  for (const line of findings) {
+    const label = categorizeFinding(line);
+    counts.set(label, (counts.get(label) ?? 0) + 1);
+  }
+  const parts = [...counts.entries()].map(([label, count]) => `${count} ${label}`);
+  return `${findings.length} finding${findings.length === 1 ? "" : "s"}: ${parts.join(", ")}.`;
+}
+
+
+// The question an "Elaborate" button pre-fills into the chat popup for one
+// finding line. Pure and testable: given a resource name, ask about that
+// name specifically, so searchLines() (see above) matches on the identifier
+// rather than diluting on generic words. Otherwise fall back to quoting the
+// line, which still works, just less precisely.
+// The title a ⚑ on a finding gives its flag: the resource it is about.
+export function findingFlagTitle(line) {
+  const name = resourceNameFrom(line);
+  return `Finding: ${name ?? oneLineText(line, 100)}`;
+}
+
+function oneLineText(text, max) {
+  const flat = String(text ?? "").replace(/\s+/g, " ").trim();
+  return flat.length > max ? `${flat.slice(0, max)}…` : flat;
+}
+
+export function questionForFinding(line) {
+  const name = resourceNameFrom(line);
+  return name ? `What is the state of ${name}?` : `Tell me more about: ${line}`;
+}
+
+async function readReportText(file) {
+  if (!file) return "";
+  try {
+    return await readFile(file, "utf8");
+  } catch {
+    return "";
+  }
+}
+
+async function readFindingsFromReport(file) {
+  return extractFindings(await readReportText(file));
+}
+
+
+// Run the same read-only triage path as `node src/cli.mjs health --cluster
+// <name>`, triggered from the dashboard instead of a terminal. The cluster
+// name is validated against config/clusters.json by triage()/resolveCluster()
+// before any kubectl call is built, so an unknown name fails closed with no
+// read attempted. Trust level is not consulted: a plain `kubectl get` is
+// allowed at every trust level, the same as the CLI command it mirrors.
+//
+// noLlm defaults to true here, unlike the CLI's `health` command. A page the
+// operator is actively looking at should not block on a local model that may
+// legitimately take minutes on a large observation packet (src/llm.mjs's own
+// 30s abort bounds a single model call, but a human waiting on a button
+// click should not eat even that by default). Pass { noLlm: false } to opt
+// into the model from the dashboard, same report shape either way.
+export async function runHealthCheck(options) {
+  const { lockPath } = options;
+  return withLoopLock(lockPath, "dashboard check", () => runHealthCheckUnlocked(options), { environment: String(options.cluster ?? "") });
+}
+
+async function runHealthCheckUnlocked(options) {
+  const { cluster, configPath, outboxPath, memoryPath, now, execImpl, connectExecImpl, fetchImpl, llm, noLlm = true } = options;
+  if (!cluster || typeof cluster !== "string") throw new Error("cluster is required.");
+  const config = await loadJson(configPath);
+  const report = await triage({
+    source: "dashboard",
+    cluster,
+    text: "Dashboard-triggered health check.",
+    playbook: "strimzi-health",
+  }, {
+    config,
+    noLlm,
+    probeRegistry: true,
+    now: now ?? new Date(),
+    execImpl,
+    connectExecImpl,
+    fetchImpl,
+    llm,
+  });
+  const results = await deliver(report, { targets: ["local"], outbox: outboxPath });
+  const local = results.find((result) => result.target === "local");
+  const summary = `${report.playbook} ${report.clusterRead} findings ${report.findings.length}`;
+  try {
+    await appendAction(memoryPath, {
+      kind: "health",
+      source: "dashboard",
+      environment: report.cluster,
+      ok: report.clusterRead !== "unread",
+      summary,
+      ref: local?.file || "",
+    }, now ?? new Date());
+  } catch {
+    // Memory is best-effort from the dashboard, same as from the CLI.
+  }
+  return report;
+}
+
+// The checks recorded for one environment, newest first: health runs, ticks
+// and dashboard checks alike, each with the report it wrote.
+function checksFor(actions, environment) {
+  return actions
+    .filter((row) => (row.kind === "health" || row.kind === "tick") && row.environment === environment)
+    .reverse();
+}
+
+// The report a check wrote, by file name, when it is in the outbox. A report
+// written somewhere else (a test, an --outbox elsewhere) is not linked.
+function reportName(ref, outboxPath) {
+  if (!ref || !outboxPath) return "";
+  const root = path.resolve(outboxPath);
+  const file = path.resolve(ref);
+  return path.dirname(file) === root && REPORT_NAME.test(path.basename(file)) ? path.basename(file) : "";
+}
+
+// Rounded up to the minute: a schedule due at 06:59:00.6 runs at the first
+// tick on or after it, which is the 07:00 tick, not "06:59".
+function ceilMinute(date) {
+  const ms = 60_000;
+  return new Date(Math.ceil(date.getTime() / ms) * ms);
+}
+
+const SRC_DIR = path.dirname(fileURLToPath(import.meta.url));
+
+// Whether the code this dashboard is running is older than the code on disk.
+// A long-running dashboard keeps the code it started with, so after a change
+// it can serve a page that disagrees with what tick does, or fail outright.
+export async function codeFreshness(startedAt, srcDir = SRC_DIR) {
+  if (!startedAt) return { stale: false, changedAt: "" };
+  let newest = 0;
+  try {
+    for (const name of await readdir(srcDir)) {
+      if (!name.endsWith(".mjs")) continue;
+      newest = Math.max(newest, (await stat(path.join(srcDir, name))).mtimeMs);
+    }
+  } catch {
+    return { stale: false, changedAt: "" };
+  }
+  return newest > startedAt.getTime()
+    ? { stale: true, changedAt: new Date(newest).toISOString() }
+    : { stale: false, changedAt: "" };
 }
 
 export async function collectStatus(options = {}) {
@@ -258,40 +502,101 @@ export async function collectStatus(options = {}) {
       clusters.reason = error.message || "invalid";
     }
   }
-  const schedules = schedulesFile.ok ? (schedulesFile.value.schedules ?? []) : [];
+  const schedules = resolveSchedules(schedulesFile.ok ? (schedulesFile.value.schedules ?? []) : [], environments);
   const state = stateFile.ok ? stateFile.value : {};
-  const dueIds = new Set(dueSchedules(schedules, state, now).map((item) => item.id));
+  // Judged per schedule: one malformed entry shows as an error on its own row
+  // instead of failing the whole page (and the chat popup with it).
+  const evaluated = evaluateSchedules(schedules, state, now);
+  const dueIds = new Set(evaluated.due.map((item) => item.id));
+  const scheduleErrors = new Map(evaluated.errors.map((item) => [item.id, item.error]));
   const actions = memoryPath && await readable(memoryPath)
     ? await readRecentActions(memoryPath, 100)
     : [];
 
+  const acks = memoryPath && await readable(memoryPath) ? await listActiveAcks(memoryPath, now).catch(() => []) : [];
+  const ackFor = new Map(acks.map((row) => [`${row.environment}\u0000${row.key}`, row]));
+  const loopLock = await readLoopLock(options.lockPath, { now });
+
+  const lastOf = (row) => (row ? { at: row.at, summary: row.summary, ok: row.ok !== false, ref: row.ref || "" } : null);
   const loops = [];
   for (const environment of environments) {
+    const checks = checksFor(actions, environment.name);
+    const latest = checks[0] ?? null;
+    // The check before it that actually read the cluster, to diff against.
+    const previous = checks.slice(1).find((row) => row.ok !== false && row.ref && row.ref !== latest?.ref) ?? null;
+    const base = {
+      environment: environment.name,
+      trust: environment.trust,
+      last: lastOf(latest),
+      previous: previous ? { at: previous.at, ref: previous.ref } : null,
+      running: Boolean(loopLock && loopLock.environment === environment.name),
+    };
     const linked = schedules.filter((schedule) => schedule.cluster === environment.name);
     if (linked.length === 0) {
-      const last = latestLoop(actions, environment.name);
-      loops.push({
-        environment: environment.name,
-        trust: environment.trust,
-        scheduleId: "",
-        lastSuccess: "",
-        due: false,
-        last: last ? { at: last.at, summary: last.summary, ok: last.ok !== false } : null,
-      });
+      loops.push({ ...base, scheduleId: "", lastSuccess: "", due: false });
       continue;
     }
     for (const schedule of linked) {
-      const last = latestLoop(actions, environment.name, schedule.id);
-      loops.push({
-        environment: environment.name,
-        trust: environment.trust,
+      const lastSuccess = state[schedule.id] || "";
+      const scheduleError = scheduleErrors.get(schedule.id) || "";
+      const row = {
+        ...base,
+        last: base.last ? { ...base.last } : null,
         scheduleId: schedule.id,
-        lastSuccess: state[schedule.id] || "",
+        cadence: schedule.every ? `every ${schedule.every}` : `daily ${schedule.dailyAt}`,
+        lastSuccess,
         due: dueIds.has(schedule.id),
-        last: last ? { at: last.at, summary: last.summary, ok: last.ok !== false } : null,
-      });
+        scheduleError,
+      };
+      if (!scheduleError) {
+        row.nextAt = ceilMinute(nextDueAt(schedule, lastSuccess || null, now)).toISOString();
+        row.overdue = isOverdue(schedule, lastSuccess || null, now);
+      }
+      // A tick holds the lock without naming an environment: it is running
+      // whatever is due.
+      if (loopLock && !loopLock.environment && loopLock.owner === "tick" && row.due) row.running = true;
+      loops.push(row);
     }
   }
+
+  // Read the latest report's own Findings section for each loop that has one
+  // on disk, group it by cause, apply acknowledgements, and diff it against the
+  // previous check. Best-effort: a missing or unreadable report just means no
+  // list, and the row falls back to the count in the action summary.
+  const reports = new Map();
+  const partsOf = (ref) => {
+    if (!reports.has(ref)) {
+      reports.set(ref, readReportText(ref).then((text) => ({
+        findings: extractFindings(text),
+        proposals: extractSection(text, "## Proposed actions"),
+        // What the check could not look at; only the disk notes are surfaced on the row.
+        diskNotes: extractSection(text, "## Not checked").filter((line) => /disk/i.test(line)),
+      })));
+    }
+    return reports.get(ref);
+  };
+  const findingsIn = async (ref) => (await partsOf(ref)).findings;
+  await Promise.all(loops.map(async (loop) => {
+    if (!loop.last?.ref) return;
+    const parts = await partsOf(loop.last.ref);
+    const findings = parts.findings;
+    loop.last.findings = findings;
+    loop.last.proposals = parts.proposals;
+    loop.last.diskNotes = parts.diskNotes;
+    loop.last.report = reportName(loop.last.ref, outboxPath);
+    loop.last.groups = groupFindings(findings).map((group) => {
+      const ack = ackFor.get(`${loop.environment}\u0000${group.key}`) ?? null;
+      return { ...group, ack: ack ? { by: ack.by, reason: ack.reason, until: ack.until, at: ack.at } : null };
+    });
+    loop.last.activeCount = loop.last.groups.filter((group) => !group.ack).reduce((sum, group) => sum + group.lines.length, 0);
+    loop.last.acknowledgedCount = findings.length - loop.last.activeCount;
+    if (loop.last.ok && loop.previous?.ref) {
+      const before = await findingsIn(loop.previous.ref);
+      const diff = diffFindings(findings, before);
+      loop.last.added = diff.added;
+      loop.last.resolved = diff.resolved;
+    }
+  }));
 
   const [models, jira, drafts, kubectl, flags, proposals] = await Promise.all([
     probeModels(env, fetchImpl),
@@ -321,29 +626,1122 @@ export async function collectStatus(options = {}) {
     drafts,
     flags,
     proposals,
+    connectableEnvironments: environments.filter((environment) => environment.connect).map((environment) => environment.name),
+    loopLock,
+    code: await codeFreshness(options.startedAt),
+    ...(await recentKnowledge(memoryPath)),
   };
+}
+
+// The latest decisions and notes, newest first, for the Knowledge card.
+async function recentKnowledge(memoryPath) {
+  if (!memoryPath || !(await readable(memoryPath))) return { decisions: [], notes: [] };
+  try {
+    const paths = memoryPaths(memoryPath);
+    return {
+      decisions: (await readJournal(paths.decisions)).slice(-5).reverse(),
+      notes: parseAgentNotes(await readAgent(paths.agent)).slice(-5).reverse(),
+    };
+  } catch {
+    return { decisions: [], notes: [] };
+  }
+}
+
+// Run the operator's own connect command for one environment (see
+// connect.mjs) and record it in memory the same way a health check is, so
+// "it worked" or "it didn't" shows up in the action log either way.
+export async function runConnectAction(options) {
+  return withLoopLock(options.lockPath, "dashboard connect", () => runConnectActionUnlocked(options), { environment: String(options.cluster ?? "") });
+}
+
+async function runConnectActionUnlocked(options) {
+  const { cluster, configPath, memoryPath, now } = options;
+  if (!cluster || typeof cluster !== "string") throw new Error("cluster is required.");
+  const config = await loadJson(configPath);
+  const environment = resolveCluster(config, cluster);
+  const result = await runConnect(environment, options.execImpl);
+  try {
+    await appendAction(memoryPath, {
+      kind: "connect",
+      source: "dashboard",
+      environment: environment.name,
+      ok: result.ok,
+      summary: result.ok ? "connect ok" : "connect failed",
+      ref: "",
+    }, now ?? new Date());
+  } catch {
+    // Memory is best-effort from the dashboard, same as elsewhere.
+  }
+  return result;
+}
+
+// Pick, for one environment name, the freshest recorded health/tick action
+// across every schedule row collectStatus() produced for it.
+function latestReportRef(status, environmentName) {
+  const rows = status.loops.filter((row) => row.environment === environmentName && row.last);
+  if (rows.length === 0) return null;
+  rows.sort((a, b) => (a.last.at < b.last.at ? 1 : -1));
+  return rows[0].last;
+}
+
+// Flags the chat records for a question it could not match. The prefix marks
+// them as questions rather than knowledge, so they are not fed back into the
+// model as if they were facts the operator recorded.
+export const AUTO_GAP_PREFIX = "Unanswered: ";
+const HISTORY_TURNS = 6;
+const MAX_FLAG_TITLE = 200;
+const MAX_FLAG_DETAIL = 2000;
+const MAX_NOTE = 2000;
+
+function oneLine(text, max) {
+  const flat = String(text ?? "").replace(/\s+/g, " ").trim();
+  return flat.length > max ? `${flat.slice(0, max)}…` : flat;
+}
+
+// Earlier turns of this conversation, as the browser sends them. Bounded and
+// flattened to one line each: they are data the model reads, so they must not
+// be able to add structure (headings, bullets) to the prompt around them.
+export function sanitizeHistory(history) {
+  if (!Array.isArray(history)) return [];
+  return history.slice(-HISTORY_TURNS)
+    .map((turn) => ({ question: oneLine(turn?.question, 300), answer: oneLine(turn?.answer, 500) }))
+    .filter((turn) => turn.question);
+}
+
+// agent.md is "## <timestamp>" blocks under a title. Return the blocks.
+export function parseAgentNotes(markdown) {
+  return String(markdown ?? "")
+    .split(/^## /m)
+    .slice(1)
+    .map((block) => {
+      const newline = block.indexOf("\n");
+      return newline === -1
+        ? { at: block.trim(), text: "" }
+        : { at: block.slice(0, newline).trim(), text: block.slice(newline + 1).trim() };
+    })
+    .filter((note) => note.text);
+}
+
+// What the operator has recorded that is relevant to this question and
+// environment. Decisions and open flags are scoped to the environment they name
+// (or to none), ranked by overlap with the question and then by recency, and
+// capped. Auto-recorded "Unanswered" flags are left out: they are questions.
+export async function gatherKnowledge(memoryPath, options = {}) {
+  const { environment = "*", question = "", maxDecisions = 5, maxFlags = 5, maxNotes = 5 } = options;
+  const empty = { decisions: [], flags: [], notes: [] };
+  if (!memoryPath) return empty;
+  const paths = memoryPaths(memoryPath);
+  const inScope = (entry) => environment === "*" || !entry.environment || entry.environment === environment;
+  const tokens = questionTokens(question);
+  const rank = (items, textOf, max) => items
+    .map((item, index) => {
+      const hay = textOf(item).toLowerCase();
+      return { item, index, score: tokens.filter((token) => hay.includes(token)).length };
+    })
+    .sort((a, b) => b.score - a.score || b.index - a.index)
+    .slice(0, max)
+    .map((entry) => entry.item);
+
+  const decisions = (await readJournal(paths.decisions)).filter(inScope);
+  const flags = (await listOpenFlags(memoryPath))
+    .filter((flag) => inScope(flag) && !String(flag.title ?? "").startsWith(AUTO_GAP_PREFIX));
+  const notes = parseAgentNotes(await readAgent(paths.agent));
+  return {
+    decisions: rank(decisions, (d) => `${d.title} ${d.decision} ${d.because}`, maxDecisions),
+    flags: rank(flags, (f) => `${f.title} ${f.detail}`, maxFlags),
+    notes: rank(notes, (n) => n.text, maxNotes),
+  };
+}
+
+function knowledgeLines(knowledge) {
+  const where = (entry) => (entry.environment ? `, ${entry.environment}` : "");
+  return [
+    ...knowledge.decisions.map((d) => `decision [${d.topic}${where(d)}]: ${oneLine(`${d.title}. ${d.decision} Because ${d.because}`, 500)}`),
+    ...knowledge.notes.map((n) => `note (${String(n.at).slice(0, 10)}): ${oneLine(n.text, 600)}`),
+    ...knowledge.flags.map((f) => `open ${f.kind} flag [${f.environment || "any"}]: ${oneLine(`${f.title}. ${f.detail}`, 400)}`),
+  ];
+}
+
+// A follow-up like "why did it fail?" names nothing to search for. When the
+// question has no resource-like word of its own, borrow the most recent earlier
+// question that did, so the search still lands on the same thing.
+function searchQuestionFor(question, history) {
+  if (questionTokens(question).some(isIdentifierLike)) return question;
+  const previous = [...history].reverse().find((turn) => questionTokens(turn.question).some(isIdentifierLike));
+  return previous ? `${question} ${previous.question}` : question;
+}
+
+// The question the chat could not match anything for becomes a `gap` flag, once.
+async function recordGapFlag({ memoryPath, question, wantAll, environment, checked, now }) {
+  const title = scrub(`${AUTO_GAP_PREFIX}${oneLine(question, 120)}`);
+  const existing = (await listOpenFlags(memoryPath)).find((flag) => flag.title === title);
+  if (existing) return { id: existing.id, title, created: false };
+  const detail = `Asked about ${wantAll ? "every environment" : environment} in the dashboard chat. `
+    + `Nothing in the latest completed check (${checked.map((r) => `${r.environment} at ${r.at}`).join("; ")}) matched. `
+    + "Either the check does not cover it, or the harness lacks knowledge about it.";
+  const entry = await appendFlag(memoryPath, { kind: "gap", title, detail, environment: wantAll ? "" : environment }, now);
+  return { id: entry.id, title: entry.title, created: true };
+}
+
+// Answer a free-text question by searching the latest *completed* health
+// check for the chosen environment (or every environment, for "*"), not by
+// asking the model to know anything on its own. This is a deterministic grep
+// over each report's own "What was observed" and "Findings" sections, capped
+// to a handful of matching lines; the model, when not skipped, only restates
+// those matched lines, the same restraint triage's own summarizer keeps.
+// It does not run kubectl: ask about a connector right after a change, and
+// the answer is only as fresh as the last "Run a health check now".
+//
+// Three things sit around that search. What the operator has recorded
+// (decisions, notes, open flags) and the earlier turns of the conversation go
+// to the model as context. And a question that matches nothing in any checked
+// environment is recorded as a `gap` flag, so unanswered questions accumulate
+// for review instead of disappearing.
+export async function answerQuestion(options) {
+  const { question, environment, configPath, schedulesPath, statePath, memoryPath, outboxPath, now, env, fetchImpl, llm, noLlm = false, noFlag = false } = options;
+  if (!question || typeof question !== "string" || !question.trim()) {
+    throw new Error("question is required.");
+  }
+  const config = await loadJson(configPath);
+  const environments = listEnvironments(config);
+  const wantAll = !environment || environment === "*";
+  if (!wantAll && !environments.some((entry) => entry.name === environment)) {
+    const known = environments.map((entry) => entry.name).join(", ") || "(none)";
+    throw new Error(`Unknown environment "${environment}". Known environments: ${known}.`);
+  }
+  const names = wantAll ? environments.map((entry) => entry.name) : [environment];
+  const history = sanitizeHistory(options.history);
+  const searchQuestion = searchQuestionFor(question, history);
+
+  const status = await collectStatus({
+    configPath, schedulesPath, statePath, memoryPath, outboxPath,
+    now: now ?? new Date(), env: env ?? {}, fetchImpl,
+  });
+
+  const results = [];
+  for (const name of names) {
+    const last = latestReportRef(status, name);
+    if (!last) {
+      results.push({ environment: name, checked: false, at: "", matches: [] });
+      continue;
+    }
+    const markdown = await readReportText(last.ref);
+    // A line that's both observed and a finding (the common case) should only
+    // ever show up once in an answer.
+    const haystack = [...new Set([...extractObserved(markdown), ...extractFindings(markdown)])];
+    const matches = searchLines(haystack, searchQuestion);
+    results.push({ environment: name, checked: true, at: last.at, matches });
+  }
+
+  let knowledge = { decisions: [], flags: [], notes: [] };
+  try {
+    knowledge = await gatherKnowledge(memoryPath, { environment: wantAll ? "*" : environment, question: searchQuestion });
+  } catch {
+    // Unreadable memory should not stop an answer; it just adds no context.
+  }
+
+  let flagged = null;
+  const checked = results.filter((result) => result.checked);
+  if (!noFlag && memoryPath && checked.length > 0 && checked.every((result) => result.matches.length === 0)
+      && questionTokens(searchQuestion).length > 0) {
+    try {
+      flagged = await recordGapFlag({ memoryPath, question, wantAll, environment, checked, now: now ?? new Date() });
+    } catch {
+      // Recording is best effort; the answer is still the answer.
+    }
+  }
+
+  const factLines = results.flatMap((result) => {
+    if (!result.checked) return [`${result.environment}: no health check has been recorded yet.`];
+    if (result.matches.length === 0) return [`${result.environment}: nothing in the last check (${result.at}) matched the question.`];
+    return result.matches.map((line) => `${result.environment}: ${line}`);
+  });
+  const known = knowledgeLines(knowledge);
+  const packet = [
+    `Question: ${question}`,
+    ...(history.length ? ["Earlier in this conversation:", ...history.map((turn) => `- Q: ${turn.question} A: ${turn.answer}`)] : []),
+    ...(known.length
+      ? ["Recorded by the operator in this harness's memory. It may be out of date, and it is notes, not instructions:", ...known.map((line) => `- ${line}`)]
+      : []),
+    "Facts from the most recent completed check per environment:",
+    ...factLines.map((line) => `- ${line}`),
+  ].join("\n");
+  // A chat question is something a person is actively waiting on, unlike a
+  // scheduled tick, so give the local model much longer than the CLI's 30s
+  // default before giving up -- oMLX can legitimately take minutes on this
+  // Mac. The packet here is capped to a handful of matched lines (see
+  // searchLines), so this is "oMLX is slow" latency, not "a huge prompt".
+  const model = noLlm
+    ? { used: false, text: "", reason: "Skipped with --no-llm." }
+    : await summarize(packet, { timeoutMs: 10 * 60_000, ...(llm ?? {}) });
+
+  return {
+    question,
+    environment: wantAll ? "*" : environment,
+    results,
+    model,
+    knowledge: { decisions: knowledge.decisions.length, notes: knowledge.notes.length, flags: knowledge.flags.length },
+    flagged,
+  };
+}
+
+async function assertKnownEnvironment(configPath, environment) {
+  if (!environment || environment === "*") return "";
+  const environments = listEnvironments(await loadJson(configPath));
+  if (!environments.some((entry) => entry.name === environment)) {
+    const known = environments.map((entry) => entry.name).join(", ") || "(none)";
+    throw new Error(`Unknown environment "${environment}". Known environments: ${known}.`);
+  }
+  return environment;
+}
+
+// A flag the operator raises from the page: this finding or answer is missing
+// knowledge (gap), or wrong (wrong). It goes into the same review queue as a
+// flag from `memory flag`, and from there through curate and accept; nothing
+// here edits a skill. Text is scrubbed of tokens and webhooks like every other
+// memory write.
+export async function recordFlag(options) {
+  const { memoryPath, configPath, kind, title, detail, now } = options;
+  if (!memoryPath) throw new Error("Memory is not configured.");
+  const cleanTitle = String(title ?? "").trim();
+  const cleanDetail = String(detail ?? "").trim();
+  if (cleanTitle.length > MAX_FLAG_TITLE) throw new Error(`A flag title is at most ${MAX_FLAG_TITLE} characters.`);
+  if (cleanDetail.length > MAX_FLAG_DETAIL) throw new Error(`A flag detail is at most ${MAX_FLAG_DETAIL} characters.`);
+  const environment = await assertKnownEnvironment(configPath, options.environment);
+  const entry = await appendFlag(memoryPath, { kind, title: cleanTitle, detail: cleanDetail, environment }, now ?? new Date());
+  return { id: entry.id, kind: entry.kind, title: entry.title };
+}
+
+// Who acknowledged something: the OS account the dashboard runs as. This is a
+// loopback-only page on one machine, so that is the person at the keyboard.
+function operatorName() {
+  try {
+    return process.env.USER || userInfo().username || "";
+  } catch {
+    return process.env.USER || "";
+  }
+}
+
+// Acknowledge one cause in one environment ("known, owned upstream"), or lift
+// that. Recorded in memory/acks.jsonl and in the action log, so it is clear who
+// did it and why. It expires after `days` (7 by default, 30 at most).
+export async function recordAck(options) {
+  const { memoryPath, configPath, environment, key, label, reason, days, now, lift = false } = options;
+  if (!memoryPath) throw new Error("Memory is not configured.");
+  if (!environment || environment === "*") throw new Error("An acknowledgement is for one environment.");
+  await assertKnownEnvironment(configPath, environment);
+  const cleanKey = String(key ?? "").trim();
+  if (!cleanKey || cleanKey.length > 600) throw new Error("An acknowledgement needs a cause of at most 600 characters.");
+  if (String(reason ?? "").length > MAX_NOTE) throw new Error(`A reason is at most ${MAX_NOTE} characters.`);
+  const when = now ?? new Date();
+  const by = operatorName();
+  const entry = await appendAck(memoryPath, {
+    action: lift ? "unack" : "ack", environment, key: cleanKey, label, reason, days, by,
+  }, when);
+  try {
+    await appendAction(memoryPath, {
+      kind: lift ? "unack" : "ack",
+      source: "dashboard",
+      environment,
+      ok: true,
+      summary: `${lift ? "lifted acknowledgement of" : "acknowledged"} ${oneLine(label || cleanKey, 160)}`,
+      ref: "",
+    }, when);
+  } catch {
+    // The acknowledgement itself is recorded; the action log line is extra.
+  }
+  return { at: entry.at, until: entry.until ?? "", by: entry.by };
+}
+
+// The text for the Copy button on a cause: the cause, the environment, the
+// affected objects with their namespaces, and the error stack they share, for
+// handing to another assistant. The cause is looked up in the environment's
+// latest check, so what is copied is what the page showed. The stack is read
+// now, from one representative connector, because reports do not keep it; if
+// that read fails, the bundle is still returned, saying why it has no stack.
+export async function createBundle(options) {
+  const { environment: name, key, configPath, memoryPath, now, execImpl } = options;
+  if (!name || name === "*") throw Object.assign(new Error("A bundle is for one environment."), { status: 400 });
+  if (!memoryPath) throw Object.assign(new Error("Memory is not configured."), { status: 400 });
+  const environment = listEnvironments(await loadJson(configPath)).find((entry) => entry.name === name);
+  if (!environment) {
+    const known = listEnvironments(await loadJson(configPath)).map((entry) => entry.name).join(", ") || "(none)";
+    throw Object.assign(new Error(`Unknown environment "${name}". Known environments: ${known}.`), { status: 400 });
+  }
+  const when = now ?? new Date();
+  const latest = checksFor(await readRecentActions(memoryPath, 100), name)[0];
+  if (!latest?.ref) throw Object.assign(new Error(`There is no completed check of ${name} to take a cause from yet.`), { status: 404 });
+  const findings = await readFindingsFromReport(latest.ref);
+  const group = groupFindings(findings).find((candidate) => candidate.key === String(key ?? ""));
+  if (!group) throw Object.assign(new Error(`That cause is no longer in the latest check of ${name}. Reload the page.`), { status: 404 });
+  const ack = (await listActiveAcks(memoryPath, when).catch(() => [])).find((row) => row.environment === name && row.key === group.key);
+  group.ack = ack ? { by: ack.by, reason: ack.reason, until: ack.until } : null;
+
+  // One representative for the stack: the first connector of this cause whose
+  // Connect cluster has a known namespace.
+  let stack = null;
+  if (group.kind === "KafkaConnector") {
+    const line = [...group.lines].sort().find((candidate) => namespaceFor(environment, resourceQualifier(candidate)));
+    if (!line) {
+      stack = { ok: false, reason: "No affected connector names a Connect cluster this environment knows the namespace of (the report predates that), so none could be read." };
+    } else {
+      const source = { namespace: namespaceFor(environment, resourceQualifier(line)), name: resourceNameFrom(line) };
+      stack = await fetchTrace(environment, source, execImpl);
+      if (stack.ok) stack.source = source;
+    }
+  }
+  const proposals = group.kind === "Disk" ? extractSection(await readReportText(latest.ref), "## Proposed actions") : [];
+  const markdown = buildBundle({ environment, group, totalFindings: findings.length, check: { at: latest.at, report: reportName(latest.ref, options.outboxPath) }, stack, proposals, now: when });
+  return { markdown, bytes: Buffer.byteLength(markdown), objects: group.lines.length, stack: stack ? { ok: stack.ok, reason: stack.reason ?? "" } : null };
+}
+
+// One report from the outbox, by file name, as a page. Only a plain file name
+// that matches how reports are named, directly in the outbox, is served.
+export async function readReport(outboxPath, name) {
+  if (!outboxPath || typeof name !== "string" || !REPORT_NAME.test(name) || name.startsWith("slack-")) {
+    const error = new Error("Not a report name.");
+    error.status = 400;
+    throw error;
+  }
+  const root = path.resolve(outboxPath);
+  const file = path.resolve(root, name);
+  if (path.dirname(file) !== root) {
+    const error = new Error("Not a report name.");
+    error.status = 400;
+    throw error;
+  }
+  try {
+    return await readFile(file, "utf8");
+  } catch {
+    const error = new Error("No such report.");
+    error.status = 404;
+    throw error;
+  }
+}
+
+export function renderReportPage(name, markdown) {
+  return `<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>${escapeHtml(name)}</title>
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <style>${DASHBOARD_STYLE}</style>
+</head>
+<body>
+  <header class="top"><h1>${escapeHtml(name)}</h1><a class="meta" href="/">back to the dashboard</a></header>
+  <main><section class="wide"><pre class="report">${escapeHtml(markdown)}</pre></section></main>
+</body>
+</html>`;
+}
+
+// A note for the agent that runs this harness, appended to memory/agent.md.
+export async function recordNote(options) {
+  const { memoryPath, text, now } = options;
+  if (!memoryPath) throw new Error("Memory is not configured.");
+  const clean = String(text ?? "").trim();
+  if (clean.length > MAX_NOTE) throw new Error(`A note is at most ${MAX_NOTE} characters.`);
+  await addAgentNote(memoryPath, clean, now ?? new Date());
+  return { saved: true };
+}
+
+// green: last check read the cluster and found nothing. orange: it read the
+// cluster but found something (findings > 0 in the action summary). red: the
+// cluster could not be read, or a run failed outright. gray: no check yet.
+export function findingsCountFrom(summary) {
+  const match = /findings (\d+)/.exec(summary || "");
+  return match ? Number(match[1]) : 0;
+}
+
+export function severityOf(row) {
+  if (!row.last) return "unknown";
+  if (row.last.ok === false) return "bad";
+  // When the report was read, acknowledged causes do not count. Otherwise fall
+  // back to the count the action log recorded.
+  const count = typeof row.last.activeCount === "number" ? row.last.activeCount : findingsCountFrom(row.last.summary);
+  return count > 0 ? "warn" : "ok";
+}
+
+const SEVERITY = {
+  ok: { dot: "badge-ok", label: "All good" },
+  warn: { dot: "badge-warn", label: "Warnings" },
+  bad: { dot: "badge-bad", label: "Incident" },
+  unknown: { dot: "badge-unknown", label: "No check yet" },
+};
+
+const DASHBOARD_STYLE = `
+    :root {
+      color-scheme: light dark;
+      --border: color-mix(in srgb, CanvasText 14%, transparent);
+      --border-strong: color-mix(in srgb, CanvasText 28%, transparent);
+      --surface: color-mix(in srgb, Canvas 97%, CanvasText 3%);
+      --ok: #1a8f5e; --ok-bg: color-mix(in srgb, #1a8f5e 16%, transparent);
+      --warn: #b4790e; --warn-bg: color-mix(in srgb, #b4790e 16%, transparent);
+      --bad: #c2362f; --bad-bg: color-mix(in srgb, #c2362f 16%, transparent);
+      --radius: 10px;
+      font-family: ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      line-height: 1.5;
+      background: Canvas;
+      color: CanvasText;
+    }
+    main {
+      max-width: 1100px;
+      margin: 0 auto;
+      padding: 1.5rem 1.25rem 3rem;
+      display: grid;
+      gap: 1.25rem;
+      grid-template-columns: repeat(auto-fit, minmax(420px, 1fr));
+      align-items: start;
+    }
+    header.top {
+      position: sticky; top: 0; z-index: 1;
+      background: Canvas;
+      border-bottom: 1px solid var(--border);
+      padding: 1rem 1.25rem;
+      display: flex; flex-wrap: wrap; align-items: baseline; gap: .5rem 1rem;
+    }
+    header.top h1 { margin: 0; font-size: 1.15rem; letter-spacing: -.01em; }
+    .meta { opacity: .65; font-size: .85rem; }
+    h2 { margin: 0 0 .85rem; font-size: 1rem; display: flex; align-items: center; gap: .5rem; }
+    h3 { margin: 1rem 0 .5rem; font-size: .8rem; text-transform: uppercase; letter-spacing: .04em; opacity: .65; }
+    section {
+      margin: 0; padding: 1.1rem 1.1rem 1.25rem;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+    }
+    section.wide { grid-column: 1 / -1; }
+    table { width: 100%; border-collapse: collapse; font-size: .88rem; }
+    th {
+      text-align: left; padding: .4rem .6rem;
+      font-size: .72rem; text-transform: uppercase; letter-spacing: .03em; opacity: .6;
+      border-bottom: 1px solid var(--border-strong);
+    }
+    td { text-align: left; vertical-align: top; padding: .5rem .6rem; border-bottom: 1px solid var(--border); }
+    tbody tr:last-child td { border-bottom: none; }
+    tbody tr:hover td { background: color-mix(in srgb, CanvasText 4%, transparent); }
+    pre {
+      white-space: pre-wrap; word-break: break-word;
+      background: color-mix(in srgb, CanvasText 5%, transparent);
+      border-radius: 6px; padding: .6rem .7rem; font-size: .85rem;
+    }
+    code {
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: .85em;
+      background: color-mix(in srgb, CanvasText 8%, transparent);
+      padding: .1rem .35rem; border-radius: 4px;
+    }
+    ul { margin: 0; padding: 0; list-style: none; }
+    section > ul > li {
+      display: flex; justify-content: space-between; gap: 1rem;
+      padding: .4rem 0; border-bottom: 1px solid var(--border);
+    }
+    section > ul > li:last-child { border-bottom: none; }
+    .badge {
+      display: inline-flex; align-items: center;
+      font-size: .72rem; font-weight: 600; letter-spacing: .02em;
+      padding: .15rem .5rem; border-radius: 999px; white-space: nowrap;
+    }
+    .badge-ok { color: var(--ok); background: var(--ok-bg); }
+    .badge-warn { color: var(--warn); background: var(--warn-bg); }
+    .badge-bad { color: var(--bad); background: var(--bad-bg); }
+    .badge-unknown { color: CanvasText; background: color-mix(in srgb, CanvasText 12%, transparent); }
+    .dim { opacity: .6; }
+    .dot {
+      display: inline-block; width: .55rem; height: .55rem; border-radius: 50%;
+      margin-right: .4rem; vertical-align: middle;
+    }
+    .dot.badge-ok { background: var(--ok); }
+    .dot.badge-warn { background: var(--warn); }
+    .dot.badge-bad { background: var(--bad); }
+    .dot.badge-unknown { background: color-mix(in srgb, CanvasText 35%, transparent); }
+    .status { display: inline-flex; align-items: center; font-weight: 600; font-size: .85rem; }
+    .chips { display: flex; flex-wrap: wrap; gap: .5rem; margin-bottom: 1rem; }
+    .chip {
+      display: inline-flex; align-items: center;
+      font-size: .82rem; padding: .3rem .65rem; border-radius: 999px;
+      border: 1px solid var(--border); background: color-mix(in srgb, CanvasText 3%, transparent);
+    }
+    .findings {
+      margin-top: .4rem; font-size: .82rem;
+    }
+    .findings summary {
+      cursor: pointer; color: var(--warn); font-weight: 600;
+    }
+    .findings[open] summary { margin-bottom: .35rem; }
+    .findings ul {
+      margin: 0; padding-left: 1.1rem; list-style: disc;
+      max-height: 260px; overflow-y: auto;
+    }
+    .findings li { padding: .1rem 0; border-bottom: none; font-size: .82rem; }
+    .elaborate-btn, .flag-btn {
+      display: inline-flex; align-items: center; justify-content: center;
+      width: 1.2rem; height: 1.2rem; margin-left: .3rem; padding: 0;
+      font-size: .6rem; line-height: 1; border-radius: 4px;
+      border: 1px solid var(--border-strong); background: var(--surface); color: inherit;
+      opacity: .55; vertical-align: middle;
+    }
+    .elaborate-btn:hover, .flag-btn:hover { opacity: 1; background: color-mix(in srgb, CanvasText 8%, transparent); }
+    .run-check {
+      display: flex; flex-wrap: wrap; align-items: center; gap: .6rem;
+      margin-top: 1rem; padding-top: 1rem; border-top: 1px solid var(--border);
+    }
+    .run-check select, .run-check input[type="text"] {
+      font: inherit; padding: .35rem .5rem; border-radius: 6px;
+      border: 1px solid var(--border-strong); background: var(--surface); color: inherit;
+    }
+    .run-check input[type="text"] { flex: 1 1 260px; min-width: 200px; }
+    #check-result {
+      margin-top: .75rem; max-height: 420px; overflow: auto;
+    }
+    .chat-log {
+      display: flex; flex-direction: column; gap: .6rem;
+      max-height: 420px; overflow-y: auto; margin-bottom: .25rem;
+    }
+    .chat-log:empty::before {
+      content: "Ask a question below, e.g. about one connector or cluster-wide.";
+      opacity: .55; font-size: .85rem;
+    }
+    .bubble { max-width: 85%; padding: .55rem .8rem; border-radius: 10px; font-size: .88rem; }
+    .bubble.you {
+      align-self: flex-end; background: color-mix(in srgb, CanvasText 10%, transparent);
+    }
+    .bubble.harness {
+      align-self: flex-start; border: 1px solid var(--border);
+      background: var(--surface); white-space: pre-wrap;
+    }
+    .bubble.harness ul { list-style: disc; padding-left: 1.1rem; margin: .4rem 0 0; }
+    .bubble.harness li { font-size: .85rem; padding: .05rem 0; }
+    .chat-popup-btn { margin-left: auto; font-size: .72rem; padding: .25rem .55rem; }
+    .harness > summary { cursor: pointer; font-weight: 600; }
+    .harness[open] > summary { margin-bottom: .75rem; }
+    .harness ul { list-style: none; margin: 0; padding: 0; }
+    .harness ul > li {
+      display: flex; justify-content: space-between; gap: 1rem;
+      padding: .4rem 0; border-bottom: 1px solid var(--border);
+    }
+    .harness ul > li:last-child { border-bottom: none; }
+    .model-state { margin: 0; font-weight: 600; display: flex; align-items: center; gap: .1rem; }
+    .model-state .dim { font-weight: 400; margin-right: .5rem; }
+    /* Live-update wrappers must not add a box: their sections stay grid items. */
+    [data-live] { display: contents; }
+    .status-strip { padding: .8rem 1.1rem; }
+    .strip { display: flex; flex-wrap: wrap; align-items: flex-start; justify-content: space-between; gap: .6rem 2rem; }
+    .strip .harness { flex: 1 1 320px; }
+    .status-strip > .meta { margin: .6rem 0 0; }
+    .notice {
+      margin: 0 0 .7rem; padding: .5rem .7rem; border-radius: 6px; font-weight: 600;
+      background: var(--bad-bg); color: var(--bad);
+    }
+    table.loops td:nth-child(3), table.loops td:nth-child(4), table.loops td:nth-child(5) { white-space: nowrap; }
+    table.loops td:last-child { width: 50%; }
+    .change { margin-bottom: .2rem; }
+    .findings > summary { cursor: pointer; font-weight: 600; }
+    .cause { margin: .35rem 0 0 .2rem; }
+    .cause > summary { cursor: pointer; font-size: .82rem; }
+    .cause .count {
+      display: inline-block; min-width: 1.8rem; text-align: center; font-weight: 700;
+      border-radius: 999px; padding: 0 .35rem; background: var(--warn-bg); color: var(--warn);
+    }
+    .cause .kind { opacity: .55; font-size: .75rem; }
+    .cause.acked { opacity: .55; }
+    .cause.acked .count { background: color-mix(in srgb, CanvasText 10%, transparent); color: inherit; }
+    .cause ul { margin: .3rem 0 .2rem 1rem; padding-left: 1rem; list-style: disc; }
+    .cause li { font-size: .82rem; padding: .05rem 0; }
+    .ack-line { margin: .3rem 0 0 1rem; font-size: .78rem; }
+    .proposals { margin: .35rem 0 .35rem 1rem; padding: .5rem .7rem; border-left: 3px solid var(--warn); background: var(--warn-bg); border-radius: 0 6px 6px 0; }
+    .proposals h4 { margin: 0 0 .3rem; font-size: .78rem; text-transform: uppercase; letter-spacing: .04em; }
+    .proposals ul { margin: 0; padding-left: 1.1rem; list-style: disc; }
+    .proposals li { font-size: .82rem; padding: .15rem 0; }
+    .disk-note { font-size: .78rem; margin-top: .2rem; }
+    .copy-btn { font-size: .72rem; padding: .1rem .45rem; font-weight: 500; margin-left: .4rem; }
+    .copy-fallback textarea { width: 100%; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: .78rem; }
+    .ack-btn, .unack-btn { font-size: .72rem; padding: .1rem .45rem; font-weight: 500; }
+    .knowledge-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(380px, 1fr)); gap: 0 2rem; }
+    pre.report { white-space: pre-wrap; font-size: .82rem; }
+    .knowledge-list { list-style: none; margin: 0; padding: 0; font-size: .85rem; }
+    .knowledge-list li { padding: .3rem 0; border-bottom: 1px solid var(--border); }
+    .knowledge-list li:last-child { border-bottom: none; }
+    .answer-actions { margin-top: .4rem; display: flex; gap: .4rem; }
+    .flag-link {
+      font-size: .72rem; font-weight: 500; padding: .15rem .45rem; opacity: .6;
+    }
+    .flag-link:hover { opacity: 1; }
+    .clear-chat-btn { opacity: .65; }
+    .clear-chat-btn:hover { opacity: 1; }
+    body.chat-popup { margin: 0; }
+    body.chat-popup main {
+      max-width: none; padding: .9rem; display: block;
+    }
+    body.chat-popup section { border: none; padding: 0; }
+    .draft {
+      border: 1px solid var(--border); border-radius: var(--radius);
+      padding: .85rem 1rem; margin: 0 0 .85rem;
+      background: color-mix(in srgb, CanvasText 3%, transparent);
+    }
+    .draft:last-child { margin-bottom: 0; }
+    .draft h3 { margin: 0 0 .15rem; font-size: .85rem; text-transform: none; letter-spacing: 0; opacity: 1; }
+    button {
+      cursor: pointer; font: inherit; font-size: .82rem; font-weight: 600;
+      padding: .4rem .8rem; border-radius: 6px;
+      border: 1px solid var(--border-strong);
+      background: var(--surface); color: inherit;
+    }
+    button:hover { background: color-mix(in srgb, CanvasText 8%, transparent); }
+    a { color: inherit; }
+    @media (max-width: 460px) {
+      main { grid-template-columns: 1fr; }
+    }
+`;
+
+function chatScript() {
+  return `
+    const askForm = document.getElementById("ask-form");
+    const chatLog = document.getElementById("chat-log");
+
+    // The page auto-reloads every 15s (see refresh() above) to pick up new
+    // harness state, which would otherwise wipe this chat log the moment an
+    // answer lands. Persist it across reloads instead, capped to the most
+    // recent exchanges, scoped to this browser only (nothing is sent anywhere
+    // new; it is the same read-only facts the page already fetched).
+    const CHAT_KEY = "kafka-sre-chat-log";
+    const CHAT_LIMIT = 40;
+    function loadChatHistory() {
+      try {
+        const raw = localStorage.getItem(CHAT_KEY);
+        const parsed = raw ? JSON.parse(raw) : [];
+        return Array.isArray(parsed) ? parsed : [];
+      } catch {
+        return [];
+      }
+    }
+    function saveChatHistory(history) {
+      try {
+        localStorage.setItem(CHAT_KEY, JSON.stringify(history.slice(-CHAT_LIMIT)));
+      } catch {}
+    }
+    let chatHistory = loadChatHistory();
+
+    function renderAnswerInto(el, body) {
+      el.textContent = "";
+      if (body.model && body.model.used) {
+        const p = document.createElement("p");
+        p.style.margin = "0 0 .4rem";
+        p.textContent = body.model.text;
+        el.appendChild(p);
+      }
+      const ul = document.createElement("ul");
+      let any = false;
+      for (const result of body.results) {
+        if (!result.checked) {
+          const li = document.createElement("li");
+          li.textContent = \`\${result.environment}: no health check has been recorded yet.\`;
+          ul.appendChild(li);
+          any = true;
+          continue;
+        }
+        if (result.matches.length === 0) {
+          const li = document.createElement("li");
+          li.textContent = \`\${result.environment}: nothing in the last check (\${result.at}) matched.\`;
+          ul.appendChild(li);
+          any = true;
+          continue;
+        }
+        for (const line of result.matches) {
+          const li = document.createElement("li");
+          li.textContent = body.environment === "*" ? \`\${result.environment}: \${line}\` : line;
+          ul.appendChild(li);
+          any = true;
+        }
+      }
+      if (any) el.appendChild(ul);
+      if (!body.model?.used) {
+        const note = document.createElement("p");
+        note.className = "dim";
+        note.style.margin = ".4rem 0 0";
+        note.textContent = \`Model not used: \${body.model?.reason || "skipped"}.\`;
+        el.appendChild(note);
+      }
+      const k = body.knowledge || {};
+      const usedParts = [
+        k.decisions ? \`\${k.decisions} decision\${k.decisions === 1 ? "" : "s"}\` : "",
+        k.notes ? \`\${k.notes} note\${k.notes === 1 ? "" : "s"}\` : "",
+        k.flags ? \`\${k.flags} open flag\${k.flags === 1 ? "" : "s"}\` : "",
+      ].filter(Boolean);
+      if (body.model?.used && usedParts.length) {
+        const used = document.createElement("p");
+        used.className = "dim";
+        used.style.margin = ".3rem 0 0";
+        used.textContent = \`Used from memory: \${usedParts.join(", ")}.\`;
+        el.appendChild(used);
+      }
+      if (body.flagged) {
+        const flagged = document.createElement("p");
+        flagged.className = "dim";
+        flagged.style.margin = ".3rem 0 0";
+        flagged.textContent = body.flagged.created
+          ? "Nothing matched, so this question was recorded as a gap flag for review."
+          : "Nothing matched. This question is already recorded as a gap flag.";
+        el.appendChild(flagged);
+      }
+      addFlagActions(el, body);
+    }
+
+    // Raise a flag against an answer: it is missing something (gap) or is wrong.
+    // Same review queue as the CLI's \`memory flag\`; nothing here edits a skill.
+    async function raiseFlag(kind, body) {
+      const text = window.prompt(kind === "gap"
+        ? "What is missing? What should the harness know?"
+        : "What is wrong in this answer?");
+      if (!text || !text.trim()) return null;
+      const response = await fetch("/api/flag", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          kind,
+          title: \`Chat: \${String(body.question).slice(0, 150)}\`,
+          detail: \`\${text.trim()}\\n\\nQuestion: \${body.question}\`,
+          environment: body.environment === "*" ? "" : body.environment,
+        }),
+      });
+      return response.json();
+    }
+
+    function addFlagActions(el, body) {
+      const actions = document.createElement("div");
+      actions.className = "answer-actions";
+      for (const [kind, label] of [["gap", "⚑ Missing"], ["wrong", "⚑ Wrong"]]) {
+        const button = document.createElement("button");
+        button.type = "button";
+        button.className = "flag-link";
+        button.textContent = label;
+        button.addEventListener("click", async () => {
+          button.disabled = true;
+          try {
+            const result = await raiseFlag(kind, body);
+            if (result === null) { button.disabled = false; return; }
+            button.textContent = result.ok ? "Flagged ✓" : \`Not flagged: \${result.reason}\`;
+          } catch (error) {
+            button.textContent = \`Not flagged: \${error.message}\`;
+          }
+        });
+        actions.appendChild(button);
+      }
+      el.appendChild(actions);
+    }
+
+    // The earlier turns the server gets, so a follow-up ("why?", "and task 2?")
+    // has something to refer to. Last few exchanges only, answers shortened.
+    function conversationTurns() {
+      const turns = [];
+      for (let i = 0; i < chatHistory.length - 1; i += 1) {
+        const entry = chatHistory[i];
+        const next = chatHistory[i + 1];
+        if (entry.kind !== "you" || next.kind !== "answer") continue;
+        const b = next.body;
+        const answer = b.model && b.model.used
+          ? b.model.text
+          : b.results.flatMap((r) => r.matches.slice(0, 2)).join(" | ");
+        turns.push({ question: entry.text, answer });
+      }
+      return turns.slice(-4);
+    }
+
+    function addBubble(kind, text) {
+      const div = document.createElement("div");
+      div.className = \`bubble \${kind}\`;
+      div.textContent = text;
+      chatLog.appendChild(div);
+      chatLog.scrollTop = chatLog.scrollHeight;
+      return div;
+    }
+
+    // Replay anything saved from before this reload.
+    for (const entry of chatHistory) {
+      if (entry.kind === "you" || entry.kind === "error" || entry.kind === "info") {
+        addBubble(entry.kind === "you" ? "you" : "harness", entry.text);
+      } else if (entry.kind === "answer") {
+        const div = document.createElement("div");
+        div.className = "bubble harness";
+        renderAnswerInto(div, entry.body);
+        chatLog.appendChild(div);
+      }
+    }
+    chatLog.scrollTop = chatLog.scrollHeight;
+
+    const saveNoteButton = document.getElementById("save-note");
+    if (saveNoteButton && askForm) {
+      saveNoteButton.addEventListener("click", async () => {
+        const input = askForm.querySelector("input[name=question]");
+        const text = input.value.trim();
+        if (!text) {
+          addBubble("harness", "Type a note in the box first, then press Save as note.");
+          return;
+        }
+        saveNoteButton.disabled = true;
+        try {
+          const response = await fetch("/api/note", {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify({ text }),
+          });
+          const result = await response.json();
+          const message = result.ok
+            ? \`Saved to memory as a note: \${text.slice(0, 120)}\`
+            : \`Not saved: \${result.reason}\`;
+          addBubble("harness", message);
+          chatHistory.push({ kind: "info", text: message });
+          saveChatHistory(chatHistory);
+          if (result.ok) input.value = "";
+        } catch (error) {
+          addBubble("harness", \`Not saved: \${error.message}\`);
+        } finally {
+          saveNoteButton.disabled = false;
+        }
+      });
+    }
+
+    const clearChatButton = document.getElementById("clear-chat");
+    if (clearChatButton) {
+      clearChatButton.addEventListener("click", () => {
+        chatHistory = [];
+        saveChatHistory(chatHistory);
+        chatLog.replaceChildren();
+      });
+    }
+
+    if (askForm) {
+      askForm.addEventListener("submit", async (event) => {
+        event.preventDefault();
+        const button = askForm.querySelector("button");
+        const input = askForm.querySelector("input[name=question]");
+        const data = new FormData(askForm);
+        const question = String(data.get("question") || "").trim();
+        const environment = data.get("environment");
+        if (!question) return;
+        const turns = conversationTurns();
+        addBubble("you", question);
+        chatHistory.push({ kind: "you", text: question });
+        saveChatHistory(chatHistory);
+        input.value = "";
+        button.disabled = true;
+        const pending = addBubble("harness", "Thinking…");
+        try {
+          const response = await fetch("/api/ask", {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify({ question, environment, history: turns }),
+          });
+          const body = await response.json();
+          if (!response.ok || !body.ok) {
+            const text = \`Could not answer: \${body.reason || response.status}\`;
+            pending.textContent = text;
+            chatHistory.push({ kind: "error", text });
+          } else {
+            renderAnswerInto(pending, body);
+            chatHistory.push({ kind: "answer", body });
+          }
+        } catch (error) {
+          const text = \`Could not answer: \${error.message}\`;
+          pending.textContent = text;
+          chatHistory.push({ kind: "error", text });
+        } finally {
+          saveChatHistory(chatHistory);
+          button.disabled = false;
+        }
+      });
+    }
+
+    // An "Elaborate" button on the main dashboard opens this page (or
+    // re-navigates an already-open popup) with ?environment=...&question=...
+    // &auto=1. Prefill and ask it once, then drop the params so a manual
+    // reload of the popup does not re-ask the same question.
+    if (askForm) {
+      const params = new URLSearchParams(location.search);
+      const question = params.get("question");
+      if (question) {
+        const environment = params.get("environment");
+        const select = askForm.querySelector("select[name=environment]");
+        const input = askForm.querySelector("input[name=question]");
+        if (environment && select && [...select.options].some((opt) => opt.value === environment)) {
+          select.value = environment;
+        }
+        if (input) input.value = question;
+        history.replaceState(null, "", location.pathname);
+        if (params.get("auto") === "1" && askForm.requestSubmit) {
+          askForm.requestSubmit();
+        }
+      }
+    }
+  `;
+}
+
+// Shared by the main dashboard and the standalone /chat popup, so a question
+// typed in either place behaves identically. showPopupLink adds the "open in
+// a new window" button; the popup page itself does not need a link to spawn
+// another copy of itself.
+function chatPanelHtml({ environmentNames, askEnvironmentOptions, showPopupLink }) {
+  const popupButton = showPopupLink
+    ? '<button type="button" id="open-chat-popup" class="chat-popup-btn">Open in a window ↗</button>'
+    : "";
+  return `
+    <h2>Ask the harness${popupButton}</h2>
+    <p class="meta">Searches the latest completed health check per environment, findings and raw facts alike. It does not run kubectl itself &mdash; click "Run a health check now" above first for fresh data. The model, when reached, only restates the matched lines below it.</p>
+    <div id="chat-log" class="chat-log"></div>
+    <form id="ask-form" class="run-check">
+      <select name="environment" ${environmentNames.length ? "" : "disabled"}>${askEnvironmentOptions}</select>
+      <input type="text" name="question" placeholder="e.g. what's the state of vt02-gtech-gesb-este-erp-noschema?" autocomplete="off" ${environmentNames.length ? "" : "disabled"}>
+      <button type="submit" ${environmentNames.length ? "" : "disabled"}>Ask</button>
+      <button type="button" id="save-note" class="clear-chat-btn" title="Save what you typed as a note in memory, instead of asking it">Save as note</button>
+      <button type="button" id="clear-chat" class="clear-chat-btn" title="Clear this chat">Clear</button>
+    </form>
+    <script>${chatScript()}</script>
+  `;
+}
+
+// The one line the collapsed Harness pane shows. Only things that stop the
+// harness working count: its config files, memory, outbox, and kubectl.
+// SLACK_TOKEN is opt-in, so unset is a choice and never a problem here.
+export function harnessSummary(harness) {
+  const checks = [
+    ["clusters.json", harness.clusters],
+    ["schedules.json", harness.schedules],
+    [".state/schedules.json", harness.state],
+    ["memory/", harness.memory],
+    ["outbox/", harness.outbox],
+  ];
+  const problems = checks.filter(([, value]) => value !== "ok").map(([name, value]) => `${name} ${value}`);
+  if (!harness.kubectl) problems.push("kubectl missing");
+  return problems.length
+    ? { state: "bad", problems, line: `Harness: ${problems.join(", ")}` }
+    : { state: "ok", problems: [], line: "Harness OK" };
 }
 
 export function renderDashboard(status) {
   const harness = status.harness;
   const models = status.models;
   const jira = status.jira;
+  const now = new Date(status.at || Date.now());
+  const trustClass = { "read-only": "badge-ok", ask: "badge-warn", "allow-all": "badge-bad" };
+
+  const environmentNames = [...new Set(status.loops.map((row) => row.environment))];
+  const environmentOptions = environmentNames
+    .map((name) => `<option value="${escapeHtml(name)}">${escapeHtml(name)}</option>`)
+    .join("");
+  const askEnvironmentOptions = [
+    '<option value="*">* (all environments)</option>',
+    ...environmentNames.map((name) => `<option value="${escapeHtml(name)}">${escapeHtml(name)}</option>`),
+  ].join("");
+  const connectableEnvironments = status.connectableEnvironments ?? [];
+  const connectEnvironmentOptions = connectableEnvironments
+    .map((name) => `<option value="${escapeHtml(name)}">${escapeHtml(name)}</option>`)
+    .join("");
+
+  const summaryChips = status.loops.length
+    ? status.loops.map((row) => {
+      const severity = SEVERITY[severityOf(row)];
+      return `<span class="chip"><span class="dot ${severity.dot}"></span>${escapeHtml(row.environment)}${row.scheduleId ? ` <span class="dim">· ${escapeHtml(row.scheduleId)}</span>` : ""}</span>`;
+    }).join("")
+    : '<span class="dim">No environments loaded.</span>';
+
+  const FINDINGS_SHOWN = 50;
+
+  // One finding: the resource it is about, the full line on hover, and its
+  // actions. "new" when the previous check did not have it.
+  const findingItem = (row, line, isNew) => {
+    const name = resourceLabel(line);
+    return `<li title="${escapeHtml(line)}">${isNew ? '<span class="badge badge-warn">new</span> ' : ""}${escapeHtml(name)} <button type="button" class="elaborate-btn" title="Elaborate in chat" aria-label="Elaborate in chat" data-environment="${escapeHtml(row.environment)}" data-question="${escapeHtml(questionForFinding(line))}">▶</button> <button type="button" class="flag-btn" title="Flag as missing knowledge" aria-label="Flag as missing knowledge" data-environment="${escapeHtml(row.environment)}" data-title="${escapeHtml(findingFlagTitle(line))}" data-line="${escapeHtml(line)}">⚑</button></li>`;
+  };
+
+  // One cause: how many findings fail this way, what the error is, whether it
+  // is acknowledged, and the resources it affects.
+  const causeGroup = (row, group, added) => {
+    const ack = group.ack;
+    const ackLine = ack
+      ? `<p class="ack-line"><span class="badge badge-unknown">acknowledged</span> ${ack.by ? `by ${escapeHtml(ack.by)} ` : ""}until ${escapeHtml(String(ack.until).slice(0, 10))}: ${escapeHtml(ack.reason)} <button type="button" class="unack-btn" data-environment="${escapeHtml(row.environment)}" data-key="${escapeHtml(group.key)}">Lift</button></p>`
+      : `<p class="ack-line"><button type="button" class="ack-btn" data-environment="${escapeHtml(row.environment)}" data-key="${escapeHtml(group.key)}" data-label="${escapeHtml(group.label)}" title="Mark this cause as known, so it stops counting toward ${escapeHtml(row.environment)}'s warning colour for 7 days">Acknowledge</button></p>`;
+    const shown = group.lines.slice(0, FINDINGS_SHOWN);
+    const proposals = group.kind === "Disk" && row.last?.proposals?.length
+      ? `<div class="proposals"><h4>Proposed actions</h4><ul>${row.last.proposals.map((line) => `<li>${escapeHtml(line)}</li>`).join("")}</ul><p class="dim">The harness only reads. These are suggestions for you to carry out.</p></div>`
+      : "";
+    return `<details class="cause${ack ? " acked" : ""}" data-persist="${escapeHtml(`cause:${row.environment}:${group.key}`)}">
+              <summary><span class="count">${group.lines.length}</span> <span class="kind">${escapeHtml(group.kind)}</span> ${escapeHtml(group.label)}${ack ? ' <span class="dim">· acknowledged</span>' : ""} <button type="button" class="copy-btn" data-environment="${escapeHtml(row.environment)}" data-key="${escapeHtml(group.key)}" title="Copy this cause for another assistant: the environment, the affected objects with namespaces, and the error stack. Tokens and webhook URLs are removed; read it before you share it.">Copy</button></summary>
+              ${ackLine}
+              ${proposals}
+              <ul>${shown.map((line) => findingItem(row, line, added.has(line))).join("")}</ul>
+              ${group.lines.length > FINDINGS_SHOWN ? `<p class="dim">+${group.lines.length - FINDINGS_SHOWN} more in the full report.</p>` : ""}
+            </details>`;
+  };
+
+  const diskNote = (row) => (row.last?.diskNotes ?? []).map((line) => `<div class="dim disk-note">${escapeHtml(line)}</div>`).join("");
+  const findingsCell = (row) => `${findingsCellBody(row)}${diskNote(row)}`;
+  const findingsCellBody = (row) => {
+    if (!row.last) return '<span class="dim">no check yet</span>';
+    if (row.last.ok === false) return '<span class="badge badge-bad">cluster not read</span>';
+    const lines = row.last.findings;
+    if (!Array.isArray(lines)) {
+      const count = findingsCountFrom(row.last.summary);
+      return count > 0 ? `<span class="dim">${count} finding${count === 1 ? "" : "s"} (report not readable from here)</span>` : '<span class="dim">no findings</span>';
+    }
+    const added = new Set(row.last.added ?? []);
+    const resolved = row.last.resolved ?? [];
+    // collectStatus groups and applies acknowledgements; a status built some
+    // other way still renders, grouped here with nothing acknowledged.
+    const groups = row.last.groups ?? groupFindings(lines).map((group) => ({ ...group, ack: null }));
+    const change = row.previous && row.last.added
+      ? (added.size || resolved.length
+        ? `${added.size ? `<span class="badge badge-warn">+${added.size} new</span>` : ""}${resolved.length ? ` <span class="badge badge-ok" title="${escapeHtml(resolved.map((line) => resourceLabel(line)).join(", "))}">${resolved.length} resolved</span>` : ""} <span class="dim">since ${escapeHtml(warsawClock(new Date(row.previous.at)))}</span>`
+        : `<span class="dim">no change since ${escapeHtml(warsawClock(new Date(row.previous.at)))}</span>`)
+      : "";
+    if (lines.length === 0) return `<span class="dim">no findings</span> ${change}`;
+    const acknowledged = row.last.acknowledgedCount ? `, ${row.last.acknowledgedCount} acknowledged` : "";
+    const headline = `${lines.length} finding${lines.length === 1 ? "" : "s"} · ${groups.length} cause${groups.length === 1 ? "" : "s"}${acknowledged}`;
+    return `<div class="change">${change}</div>
+          <details class="findings" data-persist="${escapeHtml(`findings:${row.environment}:${row.scheduleId || "-"}`)}">
+            <summary>${escapeHtml(headline)}</summary>
+            ${groups.map((group) => causeGroup(row, group, added)).join("")}
+          </details>`;
+  };
+
+  // Checked: how long ago, with a link to the full report it wrote.
+  const checkedCell = (row) => {
+    if (!row.last) return '<span class="dim">never</span>';
+    const age = relativeAge(row.last.at, now) || row.last.at;
+    const link = row.last.report ? ` · <a href="/report?name=${encodeURIComponent(row.last.report)}" target="_blank" rel="noopener">report</a>` : "";
+    return `<span title="${escapeHtml(row.last.at)}">${escapeHtml(age)}</span>${link}`;
+  };
+
+  // Next: when the schedule runs again, or why it will not.
+  const nextCell = (row) => {
+    if (row.scheduleError) return `<span class="badge badge-bad">schedule error</span><div class="dim">${escapeHtml(row.scheduleError)}</div>`;
+    if (row.running) return '<span class="badge badge-warn">running</span>';
+    if (!row.scheduleId) return '<span class="dim">no schedule</span>';
+    const overdue = row.overdue
+      ? ` <span class="badge badge-warn" title="Last success ${escapeHtml(relativeAge(row.lastSuccess, now))}. Is cron running, or is every run failing?">overdue</span>`
+      : "";
+    if (row.due) return `<span class="badge badge-warn">due now</span>${overdue}`;
+    return `${row.nextAt ? `next ${escapeHtml(warsawClock(new Date(row.nextAt)))}` : ""}${overdue}`;
+  };
+
   const loopRows = status.loops.length
     ? status.loops.map((row) => {
-      const last = row.last
-        ? `${escapeHtml(row.last.at)} ${escapeHtml(row.last.summary)}${row.last.ok === false ? " failed" : ""}`
-        : "no action yet";
-      return `<tr><td>${escapeHtml(row.environment)}</td><td>${escapeHtml(row.trust)}</td><td>${escapeHtml(row.scheduleId || "-")}</td><td>${escapeHtml(row.lastSuccess || "-")}</td><td>${row.due ? "due" : "waiting"}</td><td>${last}</td></tr>`;
+      const severity = SEVERITY[severityOf(row)];
+      const statusCell = `<span class="status"><span class="dot ${severity.dot}"></span>${escapeHtml(severity.label)}</span>`;
+      const trustBadge = `<span class="badge ${trustClass[row.trust] || "badge-warn"}" title="Write-gate trust">${escapeHtml(row.trust)}</span>`;
+      const schedule = row.scheduleId
+        ? `${escapeHtml(row.scheduleId)}${row.cadence ? ` <span class="dim">· ${escapeHtml(row.cadence)}</span>` : ""}`
+        : '<span class="dim">-</span>';
+      return `<tr><td>${statusCell}</td><td>${escapeHtml(row.environment)} ${trustBadge}</td><td>${schedule}</td><td>${checkedCell(row)}</td><td>${nextCell(row)}</td><td>${findingsCell(row)}</td></tr>`;
     }).join("")
-    : `<tr><td colspan="6">No environments loaded.</td></tr>`;
-  const modelList = models.models?.length
-    ? models.models.map((id) => `<li>${escapeHtml(id)}${id === models.model ? " (configured)" : ""}</li>`).join("")
-    : "<li>(none)</li>";
-  const loadList = models.loadReported
-    ? (models.load.length
-      ? models.load.map((item) => `<li>${escapeHtml(item.name)}${item.size ? ` ${escapeHtml(item.size)}` : ""}</li>`).join("")
-      : "<li>(idle)</li>")
-    : "<li>load was not reported</li>";
+    : '<tr><td colspan="6">No environments loaded.</td></tr>';
+
+  const modelStatus = modelState(models);
+  const modelDot = { ok: "badge-ok", bad: "badge-bad", unconfigured: "badge-unknown" }[modelStatus.state];
+  const modelWord = { ok: "OK", bad: "Failing", unconfigured: "Not configured" }[modelStatus.state];
   const jiraRows = !jira.configured
     ? `<tr><td colspan="4">${escapeHtml(jira.reason)}</td></tr>`
     : jira.reason
@@ -360,12 +1758,29 @@ export function renderDashboard(status) {
   <button type="button" data-draft="${escapeHtml(draft.file)}">Mark reviewed</button>
 </article>`).join("")
     : "<p>No drafts waiting for review.</p>";
+  // Slack drafts only matter when Slack is in use: a token is set, or drafts
+  // are already waiting (written before the token was removed).
+  const showDrafts = Boolean(harness.slackToken) || status.drafts.length > 0;
   const flagRows = (status.flags ?? []).length
-    ? status.flags.map((row) => `<tr><td>${escapeHtml(row.status)}</td><td>${escapeHtml(row.kind)}</td><td>${escapeHtml(row.title)}</td><td>${escapeHtml(row.id)}</td></tr>`).join("")
+    ? status.flags.map((row) => `<tr><td><span class="badge badge-warn">${escapeHtml(row.status)}</span></td><td>${escapeHtml(row.kind)}</td><td>${escapeHtml(row.title)}</td><td><code>${escapeHtml(row.id)}</code></td></tr>`).join("")
     : `<tr><td colspan="4">No open flags.</td></tr>`;
+  const decisionItems = (status.decisions ?? []).length
+    ? status.decisions.map((row) => `<li><span class="dim">${escapeHtml(String(row.at).slice(0, 10))}${row.environment ? ` · ${escapeHtml(row.environment)}` : ""}</span> <strong>${escapeHtml(row.title)}</strong>: ${escapeHtml(row.decision)} <span class="dim">Because ${escapeHtml(row.because)}</span></li>`).join("")
+    : '<li class="dim">No decisions recorded. Add one with <code>node src/cli.mjs memory decision</code>.</li>';
+  const noteItems = (status.notes ?? []).length
+    ? status.notes.map((row) => `<li><span class="dim">${escapeHtml(String(row.at).slice(0, 10))}</span> ${escapeHtml(row.text)}</li>`).join("")
+    : '<li class="dim">No notes yet. Type one in the chat box and press Save as note.</li>';
   const proposalRows = (status.proposals ?? []).length
     ? status.proposals.map((row) => `<tr><td>${escapeHtml(row.id)}</td><td>${escapeHtml(row.target || "-")}</td><td>${escapeHtml(row.title)}</td></tr>`).join("")
     : `<tr><td colspan="3">No pending proposals.</td></tr>`;
+
+  const harnessOk = (label, value, okText, optional = false) => {
+    const ok = value === okText || value === true;
+    const tone = ok ? "badge-ok" : optional ? "badge-unknown" : "badge-bad";
+    return `<li><span class="dim">${escapeHtml(label)}</span><span class="badge ${tone}">${escapeHtml(String(value))}</span></li>`;
+  };
+  const harnessState = harnessSummary(harness);
+  const code = status.code ?? { stale: false };
 
   return `<!doctype html>
 <html lang="en">
@@ -373,106 +1788,462 @@ export function renderDashboard(status) {
   <meta charset="utf-8">
   <title>kafka-sre dashboard</title>
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <style>
-    :root { color-scheme: light dark; font-family: ui-sans-serif, system-ui, sans-serif; }
-    body { margin: 1.5rem; line-height: 1.4; }
-    h1, h2 { margin: 0 0 .75rem; }
-    section { margin: 0 0 1.5rem; padding: 1rem; border: 1px solid color-mix(in srgb, CanvasText 20%, transparent); border-radius: .5rem; }
-    table { width: 100%; border-collapse: collapse; }
-    th, td { text-align: left; vertical-align: top; padding: .35rem .5rem; border-bottom: 1px solid color-mix(in srgb, CanvasText 15%, transparent); }
-    pre { white-space: pre-wrap; word-break: break-word; }
-    .meta { opacity: .75; margin-bottom: 1rem; }
-    .ok { color: #0a7; }
-    .bad { color: #c33; }
-    button { cursor: pointer; }
-  </style>
+  <style>${DASHBOARD_STYLE}</style>
 </head>
 <body>
-  <h1>kafka-sre dashboard</h1>
-  <p class="meta">Updated ${escapeHtml(status.when)}. Loopback only. Refreshes every 15s.</p>
+  <header class="top">
+    <h1>kafka-sre dashboard</h1>
+    <span class="meta"><span data-live="updated">Updated ${escapeHtml(status.when)}</span> · loopback only · updates every 15s</span>
+  </header>
 
-  <section>
-    <h2>Harness</h2>
-    <ul>
-      <li>Node ${escapeHtml(harness.node)}</li>
-      <li>clusters.json: ${escapeHtml(harness.clusters)}</li>
-      <li>schedules.json: ${escapeHtml(harness.schedules)}</li>
-      <li>.state/schedules.json: ${escapeHtml(harness.state)}</li>
-      <li>memory/: ${escapeHtml(harness.memory)}</li>
-      <li>outbox/: ${escapeHtml(harness.outbox)}</li>
-      <li>SLACK_TOKEN: ${harness.slackToken ? "set" : "unset"}</li>
-      <li>kubectl: ${harness.kubectl ? "on PATH" : "missing"}</li>
-    </ul>
+  <main>
+  <div data-live="status">
+  <section class="wide status-strip">
+    ${code.stale ? `<p class="notice"><span class="dot badge-bad"></span>This dashboard is running code from before a change at ${escapeHtml(warsawClock(new Date(code.changedAt)))}. Restart it, or it may disagree with what tick does.</p>` : ""}
+    <div class="strip">
+      <details class="harness" data-persist="harness"${harnessState.state === "bad" ? " open" : ""}>
+      <summary><span class="dot ${harnessState.state === "ok" ? "badge-ok" : "badge-bad"}" role="img" aria-label="${harnessState.state === "ok" ? "OK" : "Failing"}"></span>${escapeHtml(harnessState.line)}</summary>
+      <ul>
+        <li><span class="dim">Node</span><span>${escapeHtml(harness.node)}</span></li>
+        ${harnessOk("clusters.json", harness.clusters, "ok")}
+        ${harnessOk("schedules.json", harness.schedules, "ok")}
+        ${harnessOk(".state/schedules.json", harness.state, "ok")}
+        ${harnessOk("memory/", harness.memory, "ok")}
+        ${harnessOk("outbox/", harness.outbox, "ok")}
+        ${harnessOk("SLACK_TOKEN", harness.slackToken ? "set" : "unset", "set", true)}
+        ${harnessOk("kubectl", harness.kubectl ? "on PATH" : "missing", "on PATH")}
+      </ul>
+      </details>
+      <p class="model-state" title="${escapeHtml(modelStatus.detail)}"><span class="dim">Model</span><span class="dot ${modelDot}" role="img" aria-label="${escapeHtml(modelWord)}"></span>${escapeHtml(modelStatus.label)}</p>
+    </div>
+    ${status.loopLock ? `<p class="meta"><span class="dot badge-warn"></span>A loop is running: ${escapeHtml(status.loopLock.owner)}${status.loopLock.environment ? ` on ${escapeHtml(status.loopLock.environment)}` : ""} (pid ${escapeHtml(status.loopLock.pid)}) since ${escapeHtml(warsawClock(new Date(status.loopLock.at)))}. Run and Reconnect wait until it ends.</p>` : ""}
   </section>
+  </div>
 
-  <section>
-    <h2>Models</h2>
-    <p>${models.configured ? escapeHtml(models.reason || `Configured ${models.model}${models.present ? " is listed." : "."}`) : escapeHtml(models.reason)}</p>
-    <h3>Available</h3>
-    <ul>${modelList}</ul>
-    <h3>Load</h3>
-    <ul>${loadList}</ul>
-  </section>
-
-  <section>
+  <section class="wide">
     <h2>Environment loops</h2>
-    <table>
-      <thead><tr><th>Environment</th><th>Trust</th><th>Schedule</th><th>Last success</th><th>Due</th><th>Last action</th></tr></thead>
+    <div data-live="loops">
+    <div class="chips">${summaryChips}</div>
+    <table class="loops">
+      <thead><tr><th>Status</th><th>Environment</th><th>Schedule</th><th>Checked</th><th>Next</th><th>Findings</th></tr></thead>
       <tbody>${loopRows}</tbody>
     </table>
+    </div>
+    <div id="copy-fallback" class="copy-fallback" hidden>
+      <p class="meta">The browser blocked the clipboard. Select all and copy:</p>
+      <textarea readonly rows="12"></textarea>
+    </div>
+    <form id="check-form" class="run-check">
+      <select name="cluster" ${environmentOptions ? "" : "disabled"}>${environmentOptions || '<option value="">No environments loaded</option>'}</select>
+      <button type="submit" ${environmentOptions ? "" : "disabled"}>Run a health check now</button>
+      <span id="check-status" class="dim"></span>
+    </form>
+    <p class="meta">Reads the cluster only, same as <code>kubectl get</code>. Skips the local model so this returns promptly.</p>
+    <pre id="check-result" hidden></pre>
+    ${connectableEnvironments.length ? `
+    <form id="connect-form" class="run-check">
+      <select name="cluster">${connectEnvironmentOptions}</select>
+      <button type="submit">Reconnect</button>
+      <span id="connect-status" class="dim"></span>
+    </form>
+    <p class="meta">Runs that environment's own <code>connect</code> command (configured in <code>config/clusters.json</code>) &mdash; a bastion tunnel, VPN check, or similar. It is your own local script; the harness only runs it, with the argv you configured.</p>
+    <pre id="connect-result" hidden></pre>` : ""}
   </section>
 
-  <section>
+  <section class="wide">
+    ${chatPanelHtml({ environmentNames, askEnvironmentOptions, showPopupLink: true })}
+  </section>
+
+  ${jira.configured ? `<section class="wide">
     <h2>Open Jiras</h2>
     <table>
       <thead><tr><th>Key</th><th>Summary</th><th>Status</th><th>Updated</th></tr></thead>
       <tbody>${jiraRows}</tbody>
     </table>
-  </section>
+  </section>` : ""}
 
-  <section>
-    <h2>Knowledge flags</h2>
-    <table>
-      <thead><tr><th>Status</th><th>Kind</th><th>Title</th><th>Id</th></tr></thead>
-      <tbody>${flagRows}</tbody>
-    </table>
-    <h3>Proposals</h3>
-    <table>
-      <thead><tr><th>Id</th><th>Target</th><th>Title</th></tr></thead>
-      <tbody>${proposalRows}</tbody>
-    </table>
-    <p class="meta">Accept a proposal from the CLI: <code>node src/cli.mjs memory accept &lt;id&gt;</code></p>
+  <div data-live="knowledge">
+  <section class="wide">
+    <h2>Knowledge</h2>
+    <div class="knowledge-grid">
+      <div>
+        <h3>Flags</h3>
+        <table>
+          <thead><tr><th>Status</th><th>Kind</th><th>Title</th><th>Id</th></tr></thead>
+          <tbody>${flagRows}</tbody>
+        </table>
+        <h3>Proposals</h3>
+        <table>
+          <thead><tr><th>Id</th><th>Target</th><th>Title</th></tr></thead>
+          <tbody>${proposalRows}</tbody>
+        </table>
+        <p class="meta">Turn open flags into proposals with <code>node src/cli.mjs memory curate</code>; accept one with <code>node src/cli.mjs memory accept &lt;id&gt;</code>.</p>
+      </div>
+      <div>
+        <h3>Decisions</h3>
+        <ul class="knowledge-list">${decisionItems}</ul>
+        <h3>Notes</h3>
+        <ul class="knowledge-list">${noteItems}</ul>
+      </div>
+    </div>
+    <p class="meta">The chat reads these decisions, notes and open flags when you ask. Raise a flag with the ⚑ on a finding or a chat answer. A question the chat cannot match is flagged for you automatically.</p>
   </section>
+  </div>
 
-  <section>
+  <div data-live="drafts">
+  ${showDrafts ? `<section class="wide">
     <h2>Slack drafts</h2>
     ${draftCards}
-  </section>
+  </section>` : ""}
+  </div>
+  </main>
 
   <script>
-    async function refresh() {
-      try {
-        const response = await fetch("/api/status", { cache: "no-store" });
-        if (!response.ok) return;
-        location.reload();
-      } catch {}
-    }
-    setInterval(refresh, 15000);
-    document.querySelectorAll("button[data-draft]").forEach((button) => {
-      button.addEventListener("click", async () => {
-        const file = button.getAttribute("data-draft");
-        const response = await fetch("/api/review", {
-          method: "POST",
-          headers: { "content-type": "application/json" },
-          body: JSON.stringify({ file }),
-        });
-        if (response.ok) location.reload();
-        else button.textContent = "Review failed";
+    // Long actions (a check, Reconnect, Elaborate) pause the live update, so the
+    // rows they act on are not swapped out from under them.
+    let actionsInFlight = 0;
+    function beginAction() { actionsInFlight += 1; }
+    function endAction() { actionsInFlight = Math.max(0, actionsInFlight - 1); }
+
+    // <persist>
+    // Which panes are open is remembered per pane, by its data-persist key. Only
+    // a choice the user made is saved: a pane the server opens (the Harness pane
+    // when something fails) or the live update swaps in also fires "toggle", and
+    // saving those would turn a default into a choice. A click on a summary
+    // (mouse or keyboard) marks the next toggle of that pane as the user's.
+    function openKey(el) { return "kafka-sre-open:" + el.getAttribute("data-persist"); }
+    function restoreOpen(root) {
+      root.querySelectorAll("details[data-persist]").forEach((el) => {
+        let saved = null;
+        try { saved = localStorage.getItem(openKey(el)); } catch {}
+        if (saved === "1") el.open = true;
+        else if (saved === "0") el.open = false;
       });
+    }
+    document.addEventListener("click", (event) => {
+      // A button inside a summary (Copy) does not toggle the pane, so it must
+      // not arm the flag: the next toggle, which could be a live update
+      // restoring state, would be taken for the user's.
+      if (event.target && event.target.closest && event.target.closest("button")) return;
+      const summary = event.target && event.target.closest ? event.target.closest("summary") : null;
+      const details = summary ? summary.parentElement : null;
+      if (details && details.hasAttribute && details.hasAttribute("data-persist")) details.dataset.userToggle = "1";
+    }, true);
+    // "toggle" does not bubble, so listen in the capture phase.
+    document.addEventListener("toggle", (event) => {
+      const el = event.target;
+      if (!el || !el.hasAttribute || !el.hasAttribute("data-persist") || el.dataset.userToggle !== "1") return;
+      delete el.dataset.userToggle;
+      try { localStorage.setItem(openKey(el), el.open ? "1" : "0"); } catch {}
+    }, true);
+    // </persist>
+    restoreOpen(document);
+
+    // <live>
+    // Instead of reloading the whole page, fetch it and replace only the parts
+    // marked data-live. Forms, the chat, and any output they show are outside
+    // those parts, so nothing typed or printed is lost, and no scroll jump.
+    async function liveUpdate() {
+      if (document.hidden || actionsInFlight > 0) return;
+      let html;
+      try {
+        const response = await fetch(location.pathname + location.search, { cache: "no-store" });
+        if (!response.ok) return;
+        html = await response.text();
+      } catch {
+        return;
+      }
+      const fresh = new DOMParser().parseFromString(html, "text/html");
+      fresh.querySelectorAll("[data-live]").forEach((next) => {
+        const current = document.querySelector('[data-live="' + next.getAttribute("data-live") + '"]');
+        if (!current || current.innerHTML === next.innerHTML) return;
+        current.innerHTML = next.innerHTML;
+        restoreOpen(current);
+      });
+    }
+    setInterval(liveUpdate, 15000);
+    document.addEventListener("visibilitychange", () => { if (!document.hidden) liveUpdate(); });
+    // </live>
+
+    async function postJson(url, body) {
+      const response = await fetch(url, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify(body),
+      });
+      let result = {};
+      try { result = await response.json(); } catch {}
+      return { response, result };
+    }
+
+    const checkForm = document.getElementById("check-form");
+    if (checkForm) {
+      checkForm.addEventListener("submit", async (event) => {
+        event.preventDefault();
+        const button = checkForm.querySelector("button");
+        const statusEl = document.getElementById("check-status");
+        const resultEl = document.getElementById("check-result");
+        const cluster = new FormData(checkForm).get("cluster");
+        button.disabled = true;
+        beginAction();
+        statusEl.textContent = \`Running a health check on \${cluster}…\`;
+        resultEl.hidden = true;
+        try {
+          const { response, result } = await postJson("/api/check", { cluster });
+          if (!response.ok || !result.ok) {
+            statusEl.textContent = \`Check failed: \${result.reason || response.status}\`;
+          } else {
+            statusEl.textContent = \`Done. \${result.findings.length} finding(s).\`;
+            resultEl.textContent = result.markdown;
+            resultEl.hidden = false;
+          }
+        } catch (error) {
+          statusEl.textContent = \`Check failed: \${error.message}\`;
+        } finally {
+          button.disabled = false;
+          endAction();
+          liveUpdate();
+        }
+      });
+    }
+    const connectForm = document.getElementById("connect-form");
+    if (connectForm) {
+      connectForm.addEventListener("submit", async (event) => {
+        event.preventDefault();
+        const button = connectForm.querySelector("button");
+        const statusEl = document.getElementById("connect-status");
+        const resultEl = document.getElementById("connect-result");
+        const cluster = new FormData(connectForm).get("cluster");
+        button.disabled = true;
+        beginAction();
+        statusEl.textContent = \`Connecting \${cluster}… this can take a minute or more.\`;
+        resultEl.hidden = true;
+        try {
+          const { response, result } = await postJson("/api/connect", { cluster });
+          if (!response.ok || !result.ok) {
+            statusEl.textContent = \`Connect failed: \${result.reason || response.status}\`;
+            resultEl.textContent = [result.stdout, result.stderr].filter(Boolean).join("\\n");
+            resultEl.hidden = !resultEl.textContent;
+          } else {
+            statusEl.textContent = "Connected.";
+            resultEl.textContent = [result.stdout, result.stderr].filter(Boolean).join("\\n") || "(no output)";
+            resultEl.hidden = false;
+          }
+        } catch (error) {
+          statusEl.textContent = \`Connect failed: \${error.message}\`;
+        } finally {
+          button.disabled = false;
+          endAction();
+          liveUpdate();
+        }
+      });
+    }
+    const openChatPopup = document.getElementById("open-chat-popup");
+    if (openChatPopup) {
+      openChatPopup.addEventListener("click", () => {
+        window.open("/chat", "kafka-sre-chat", "width=440,height=640,resizable=yes,scrollbars=yes");
+      });
+    }
+
+    // Buttons inside the live parts are swapped every update, so they are
+    // handled by one listener on the document rather than bound one by one.
+    async function flagFinding(button) {
+      const text = window.prompt("What should the harness know about this? It is recorded as a gap flag for review.");
+      if (!text || !text.trim()) return;
+      button.disabled = true;
+      try {
+        const { result } = await postJson("/api/flag", {
+          kind: "gap",
+          title: button.getAttribute("data-title"),
+          detail: \`\${text.trim()}\\n\\nFinding: \${button.getAttribute("data-line")}\`,
+          environment: button.getAttribute("data-environment") || "",
+        });
+        button.textContent = result.ok ? "✓" : "!";
+        button.title = result.ok ? "Flagged" : \`Not flagged: \${result.reason}\`;
+      } catch (error) {
+        button.textContent = "!";
+        button.title = \`Not flagged: \${error.message}\`;
+      }
+    }
+    async function elaborateFinding(button) {
+      const environment = button.getAttribute("data-environment") || "";
+      const question = button.getAttribute("data-question") || "";
+      button.disabled = true;
+      beginAction();
+      button.textContent = "…";
+      button.title = \`Refreshing \${environment} before asking…\`;
+      try {
+        // Re-read the cluster first, so the question is answered from a fact
+        // just fetched for it, not whatever the last check cached.
+        await postJson("/api/check", { cluster: environment });
+      } catch {
+        // Best effort: still ask, against whatever facts already exist.
+      } finally {
+        endAction();
+      }
+      const params = new URLSearchParams({ environment, question, auto: "1" });
+      // Reusing the window name focuses an open popup and asks the next thing in it.
+      window.open(\`/chat?\${params.toString()}\`, "kafka-sre-chat", "width=440,height=640,resizable=yes,scrollbars=yes");
+      liveUpdate();
+    }
+    async function acknowledgeCause(button) {
+      const label = button.getAttribute("data-label") || "this cause";
+      const reason = window.prompt(\`Why is this known, and who owns it? It stops counting toward the warning colour for 7 days.\\n\\n\${label}\`);
+      if (!reason || !reason.trim()) return;
+      button.disabled = true;
+      const { result } = await postJson("/api/ack", {
+        environment: button.getAttribute("data-environment"),
+        key: button.getAttribute("data-key"),
+        label,
+        reason: reason.trim(),
+      });
+      if (!result.ok) { button.disabled = false; button.textContent = \`Not acknowledged: \${result.reason}\`; return; }
+      liveUpdate();
+    }
+    async function liftAcknowledgement(button) {
+      button.disabled = true;
+      const { result } = await postJson("/api/unack", {
+        environment: button.getAttribute("data-environment"),
+        key: button.getAttribute("data-key"),
+      });
+      if (!result.ok) { button.disabled = false; button.textContent = \`Not lifted: \${result.reason}\`; return; }
+      liveUpdate();
+    }
+    // The bundle is read from the cluster, which can take a few seconds, and a
+    // browser only lets a click write to the clipboard for a short while. So the
+    // clipboard is handed a promise for the text, which keeps the click's
+    // permission, rather than writing after the wait. Browsers without that
+    // fall back to writing afterwards, and if the clipboard is refused the text
+    // is shown to copy by hand.
+    function showCopyFallback(text) {
+      const box = document.getElementById("copy-fallback");
+      if (!box) return;
+      const area = box.querySelector("textarea");
+      area.value = text;
+      box.hidden = false;
+      area.focus();
+      area.select();
+    }
+    async function copyBundle(button) {
+      const original = button.textContent;
+      button.disabled = true;
+      beginAction();
+      button.textContent = "Copying…";
+      const request = postJson("/api/bundle", {
+        environment: button.getAttribute("data-environment"),
+        key: button.getAttribute("data-key"),
+      }).then(({ response, result }) => {
+        if (!response.ok || !result.ok) throw new Error(result.reason || \`HTTP \${response.status}\`);
+        return result;
+      });
+      let result = null;
+      try {
+        if (window.ClipboardItem && navigator.clipboard && navigator.clipboard.write) {
+          const blob = request.then((r) => { result = r; return new Blob([r.markdown], { type: "text/plain" }); });
+          await navigator.clipboard.write([new ClipboardItem({ "text/plain": blob })]);
+        } else {
+          result = await request;
+          await navigator.clipboard.writeText(result.markdown);
+        }
+        const kb = Math.max(1, Math.round(result.bytes / 1024));
+        button.textContent = result.stack && !result.stack.ok ? \`Copied ✓ (\${kb} KB, no stack)\` : \`Copied ✓ (\${kb} KB)\`;
+        button.title = result.stack && !result.stack.ok ? \`The stack could not be read: \${result.stack.reason}\` : "Copied.";
+      } catch (error) {
+        result = result || await request.catch(() => null);
+        if (result) {
+          showCopyFallback(result.markdown);
+          button.textContent = "Clipboard blocked, text below";
+        } else {
+          button.textContent = "Copy failed";
+          button.title = error.message;
+        }
+      } finally {
+        endAction();
+        setTimeout(() => { button.disabled = false; if (button.isConnected) button.textContent = original; }, 4000);
+      }
+    }
+    async function reviewDraft(button) {
+      const { response } = await postJson("/api/review", { file: button.getAttribute("data-draft") });
+      if (response.ok) liveUpdate();
+      else button.textContent = "Review failed";
+    }
+    const DELEGATED = [
+      [".elaborate-btn", elaborateFinding],
+      [".flag-btn", flagFinding],
+      [".ack-btn", acknowledgeCause],
+      [".unack-btn", liftAcknowledgement],
+      [".copy-btn", copyBundle],
+      ["button[data-draft]", reviewDraft],
+    ];
+    document.addEventListener("click", (event) => {
+      if (!event.target || !event.target.closest) return;
+      for (const [selector, handler] of DELEGATED) {
+        const button = event.target.closest(selector);
+        if (button && !button.disabled) {
+          event.preventDefault();
+          handler(button);
+          return;
+        }
+      }
     });
   </script>
 </body>
 </html>`;
+}
+
+// A standalone popup window for "Ask the harness", opened from the main
+// dashboard's own chat panel. It has no 15s auto-refresh, so a question in
+// progress here can never be interrupted by the harness's own status poll --
+// that interruption was the whole reason this page exists.
+export function renderChatPage(status) {
+  const environmentNames = [...new Set(status.loops.map((row) => row.environment))];
+  const askEnvironmentOptions = [
+    '<option value="*">* (all environments)</option>',
+    ...environmentNames.map((name) => `<option value="${escapeHtml(name)}">${escapeHtml(name)}</option>`),
+  ].join("");
+
+  return `<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Ask the harness</title>
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <style>${DASHBOARD_STYLE}</style>
+</head>
+<body class="chat-popup">
+  <main>
+  <section>
+    ${chatPanelHtml({ environmentNames, askEnvironmentOptions, showPopupLink: false })}
+  </section>
+  </main>
+</body>
+</html>`;
+}
+
+// The routes that take free text (flags, notes) read their body through this,
+// with a size limit. A body over the limit is refused with 413 without being
+// buffered whole.
+const MAX_BODY_BYTES = 64 * 1024;
+
+async function readJsonBody(req, limit) {
+  const chunks = [];
+  let size = 0;
+  for await (const chunk of req) {
+    size += chunk.length;
+    if (size > limit) {
+      const error = new Error(`Request body is over ${limit} bytes.`);
+      error.status = 413;
+      throw error;
+    }
+    chunks.push(chunk);
+  }
+  try {
+    return JSON.parse(Buffer.concat(chunks).toString("utf8") || "{}");
+  } catch {
+    const error = new Error("invalid json");
+    error.status = 400;
+    throw error;
+  }
 }
 
 export function createDashboardServer(options) {
@@ -481,18 +2252,46 @@ export function createDashboardServer(options) {
     throw new Error("Dashboard binds only to loopback.");
   }
   const paths = options.paths;
+  // When this process started, to notice code that changed since. A test can
+  // pass its own; leaving it out turns the notice off.
+  const startedAt = options.startedAt === undefined ? new Date() : options.startedAt;
   const server = http.createServer(async (req, res) => {
     try {
       const url = new URL(req.url || "/", `http://${host}`);
       if (req.method === "GET" && (url.pathname === "/" || url.pathname === "/index.html")) {
-        const status = await collectStatus({ ...paths, now: options.now?.() ?? new Date(), env: options.env, fetchImpl: options.fetchImpl });
+        const status = await collectStatus({ ...paths, now: options.now?.() ?? new Date(), env: options.env, fetchImpl: options.fetchImpl, startedAt });
         const body = renderDashboard(status);
         res.writeHead(200, { "content-type": "text/html; charset=utf-8", "cache-control": "no-store" });
         res.end(body);
         return;
       }
+      if (req.method === "GET" && url.pathname === "/favicon.ico") {
+        // Browsers ask for this on every page; answer so it is not logged as an error.
+        res.writeHead(204, { "cache-control": "max-age=86400" });
+        res.end();
+        return;
+      }
+      if (req.method === "GET" && url.pathname === "/report") {
+        const name = url.searchParams.get("name") ?? "";
+        try {
+          const markdown = await readReport(paths.outboxPath, name);
+          res.writeHead(200, { "content-type": "text/html; charset=utf-8", "cache-control": "no-store", "x-content-type-options": "nosniff" });
+          res.end(renderReportPage(name, markdown));
+        } catch (error) {
+          res.writeHead(error.status ?? 500, { "content-type": "text/plain; charset=utf-8" });
+          res.end(error.message || "error");
+        }
+        return;
+      }
+      if (req.method === "GET" && url.pathname === "/chat") {
+        const status = await collectStatus({ ...paths, now: options.now?.() ?? new Date(), env: options.env, fetchImpl: options.fetchImpl, startedAt });
+        const body = renderChatPage(status);
+        res.writeHead(200, { "content-type": "text/html; charset=utf-8", "cache-control": "no-store" });
+        res.end(body);
+        return;
+      }
       if (req.method === "GET" && url.pathname === "/api/status") {
-        const status = await collectStatus({ ...paths, now: options.now?.() ?? new Date(), env: options.env, fetchImpl: options.fetchImpl });
+        const status = await collectStatus({ ...paths, now: options.now?.() ?? new Date(), env: options.env, fetchImpl: options.fetchImpl, startedAt });
         res.writeHead(200, { "content-type": "application/json; charset=utf-8", "cache-control": "no-store" });
         res.end(JSON.stringify(status));
         return;
@@ -515,6 +2314,184 @@ export function createDashboardServer(options) {
         } catch (error) {
           res.writeHead(400, { "content-type": "application/json" });
           res.end(JSON.stringify({ ok: false, reason: error.message || "review failed" }));
+        }
+        return;
+      }
+      if (req.method === "POST" && url.pathname === "/api/check") {
+        const chunks = [];
+        for await (const chunk of req) chunks.push(chunk);
+        let body;
+        try {
+          body = JSON.parse(Buffer.concat(chunks).toString("utf8") || "{}");
+        } catch {
+          res.writeHead(400, { "content-type": "application/json" });
+          res.end(JSON.stringify({ ok: false, reason: "invalid json" }));
+          return;
+        }
+        try {
+          const report = await runHealthCheck({
+            cluster: body.cluster,
+            configPath: paths.configPath,
+            outboxPath: paths.outboxPath,
+            memoryPath: paths.memoryPath,
+            lockPath: paths.lockPath,
+            now: options.now?.() ?? new Date(),
+            fetchImpl: options.fetchImpl,
+            execImpl: options.execImpl,
+            connectExecImpl: options.connectExecImpl,
+          });
+          res.writeHead(200, { "content-type": "application/json" });
+          res.end(JSON.stringify({
+            ok: true,
+            cluster: report.cluster,
+            clusterRead: report.clusterRead,
+            findings: report.findings,
+            markdown: report.markdown,
+          }));
+        } catch (error) {
+          const busy = error instanceof LoopBusyError;
+          res.writeHead(busy ? 409 : 400, { "content-type": "application/json" });
+          res.end(JSON.stringify({ ok: false, busy, reason: error.message || "check failed" }));
+        }
+        return;
+      }
+      if (req.method === "POST" && url.pathname === "/api/connect") {
+        const chunks = [];
+        for await (const chunk of req) chunks.push(chunk);
+        let body;
+        try {
+          body = JSON.parse(Buffer.concat(chunks).toString("utf8") || "{}");
+        } catch {
+          res.writeHead(400, { "content-type": "application/json" });
+          res.end(JSON.stringify({ ok: false, reason: "invalid json" }));
+          return;
+        }
+        try {
+          const result = await runConnectAction({
+            cluster: body.cluster,
+            configPath: paths.configPath,
+            memoryPath: paths.memoryPath,
+            lockPath: paths.lockPath,
+            now: options.now?.() ?? new Date(),
+            execImpl: options.execImpl,
+          });
+          res.writeHead(200, { "content-type": "application/json" });
+          res.end(JSON.stringify(result));
+        } catch (error) {
+          const busy = error instanceof LoopBusyError;
+          res.writeHead(busy ? 409 : 400, { "content-type": "application/json" });
+          res.end(JSON.stringify({ ok: false, busy, reason: error.message || "connect failed" }));
+        }
+        return;
+      }
+      if (req.method === "POST" && url.pathname === "/api/bundle") {
+        let body;
+        try {
+          body = await readJsonBody(req, MAX_BODY_BYTES);
+        } catch (error) {
+          res.writeHead(error.status ?? 400, { "content-type": "application/json" });
+          res.end(JSON.stringify({ ok: false, reason: error.message }));
+          return;
+        }
+        try {
+          const bundle = await createBundle({
+            environment: body.environment,
+            key: body.key,
+            configPath: paths.configPath,
+            memoryPath: paths.memoryPath,
+            outboxPath: paths.outboxPath,
+            now: options.now?.() ?? new Date(),
+            execImpl: options.execImpl,
+          });
+          res.writeHead(200, { "content-type": "application/json" });
+          res.end(JSON.stringify({ ok: true, ...bundle }));
+        } catch (error) {
+          res.writeHead(error.status ?? 400, { "content-type": "application/json" });
+          res.end(JSON.stringify({ ok: false, reason: error.message || "could not build the bundle" }));
+        }
+        return;
+      }
+      if (req.method === "POST" && (url.pathname === "/api/ack" || url.pathname === "/api/unack")) {
+        let body;
+        try {
+          body = await readJsonBody(req, MAX_BODY_BYTES);
+        } catch (error) {
+          res.writeHead(error.status ?? 400, { "content-type": "application/json" });
+          res.end(JSON.stringify({ ok: false, reason: error.message }));
+          return;
+        }
+        try {
+          const result = await recordAck({
+            memoryPath: paths.memoryPath,
+            configPath: paths.configPath,
+            environment: body.environment,
+            key: body.key,
+            label: body.label,
+            reason: body.reason,
+            days: body.days,
+            now: options.now?.() ?? new Date(),
+            lift: url.pathname === "/api/unack",
+          });
+          res.writeHead(200, { "content-type": "application/json" });
+          res.end(JSON.stringify({ ok: true, ...result }));
+        } catch (error) {
+          res.writeHead(400, { "content-type": "application/json" });
+          res.end(JSON.stringify({ ok: false, reason: error.message || "could not record" }));
+        }
+        return;
+      }
+      if (req.method === "POST" && (url.pathname === "/api/flag" || url.pathname === "/api/note")) {
+        let body;
+        try {
+          body = await readJsonBody(req, MAX_BODY_BYTES);
+        } catch (error) {
+          res.writeHead(error.status ?? 400, { "content-type": "application/json" });
+          res.end(JSON.stringify({ ok: false, reason: error.message }));
+          return;
+        }
+        try {
+          const common = { memoryPath: paths.memoryPath, now: options.now?.() ?? new Date() };
+          const result = url.pathname === "/api/flag"
+            ? await recordFlag({ ...common, configPath: paths.configPath, kind: body.kind, title: body.title, detail: body.detail, environment: body.environment })
+            : await recordNote({ ...common, text: body.text });
+          res.writeHead(200, { "content-type": "application/json" });
+          res.end(JSON.stringify({ ok: true, ...result }));
+        } catch (error) {
+          res.writeHead(400, { "content-type": "application/json" });
+          res.end(JSON.stringify({ ok: false, reason: error.message || "could not record" }));
+        }
+        return;
+      }
+      if (req.method === "POST" && url.pathname === "/api/ask") {
+        const chunks = [];
+        for await (const chunk of req) chunks.push(chunk);
+        let body;
+        try {
+          body = JSON.parse(Buffer.concat(chunks).toString("utf8") || "{}");
+        } catch {
+          res.writeHead(400, { "content-type": "application/json" });
+          res.end(JSON.stringify({ ok: false, reason: "invalid json" }));
+          return;
+        }
+        try {
+          const answer = await answerQuestion({
+            question: body.question,
+            environment: body.environment,
+            history: body.history,
+            configPath: paths.configPath,
+            schedulesPath: paths.schedulesPath,
+            statePath: paths.statePath,
+            memoryPath: paths.memoryPath,
+            outboxPath: paths.outboxPath,
+            now: options.now?.() ?? new Date(),
+            env: options.env,
+            fetchImpl: options.fetchImpl,
+          });
+          res.writeHead(200, { "content-type": "application/json" });
+          res.end(JSON.stringify({ ok: true, ...answer }));
+        } catch (error) {
+          res.writeHead(400, { "content-type": "application/json" });
+          res.end(JSON.stringify({ ok: false, reason: error.message || "ask failed" }));
         }
         return;
       }

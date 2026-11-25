@@ -34,6 +34,99 @@ export function summarizeKafka(list) {
   });
 }
 
+export function summarizeKafkaConnect(list) {
+  const items = list?.items ?? [];
+  if (items.length === 0) return ["No KafkaConnect resources in this namespace."];
+  return items.map((item) => {
+    const name = item.metadata?.name ?? "(unnamed)";
+    const wantReplicas = item.spec?.replicas ?? "unknown";
+    const haveReplicas = item.status?.replicas ?? "unknown";
+    const conditions = item.status?.conditions ?? [];
+    const ready = conditions.find((c) => c.type === "Ready");
+    const readyText = ready ? `Ready=${ready.status}${ready.reason ? ` (${ready.reason})` : ""}` : "Ready condition missing";
+    const message = ready?.message ? `: ${String(ready.message).slice(0, 240)}` : "";
+    return `KafkaConnect ${name} replicas ${haveReplicas}/${wantReplicas}, ${readyText}${message}`;
+  });
+}
+
+// Kafka Connect's own task status carries a "trace" field on a FAILED task:
+// the worker's exception, with its whole cause chain and stack frames.
+//
+// The first line is nearly always a generic wrapper ("Exiting WorkerSinkTask
+// due to unrecoverable exception."), identical for every failure. The cause
+// worth reading is the deepest "Caused by:" line, so prefer that and fall back
+// to the first line only when the trace has no cause chain. Either way it is
+// one line, capped like any other free-text field this harness summarizes.
+//
+// A trace is worker-generated free text, not a credential field by name, so
+// redact()'s field-name check does not cover what it says. A connector's own
+// error message could in principle echo something it was misconfigured with.
+// Treat an elaborated trace with that in mind.
+const TRACE_LINE_MAX = 240;
+
+function clip(text) {
+  return text.length > TRACE_LINE_MAX ? `${text.slice(0, TRACE_LINE_MAX)}…` : text;
+}
+
+export function rootCauseOf(trace) {
+  const lines = typeof trace === "string" ? trace.split("\n").map((line) => line.trim()).filter(Boolean) : [];
+  if (lines.length === 0) return "";
+  const causes = lines.filter((line) => line.startsWith("Caused by:"));
+  if (causes.length > 0) return clip(causes[causes.length - 1].replace(/^Caused by:\s*/, ""));
+  const first = lines[0];
+  return lines.length > 1 && first.length <= TRACE_LINE_MAX ? `${first}…` : clip(first);
+}
+
+// "task-0, task-1 FAILED: <cause>": tasks that fail the same way share one
+// entry. A task with no trace stays on its own, as "task-2 FAILED".
+function describeFailedTasks(tasks) {
+  const entries = [];
+  const byCause = new Map();
+  for (const task of tasks) {
+    const id = `task-${task.id ?? "?"}`;
+    const cause = rootCauseOf(task.trace);
+    if (!cause) {
+      entries.push({ ids: [id], state: task.state, cause: "" });
+      continue;
+    }
+    const key = `${task.state}|${cause}`;
+    if (byCause.has(key)) {
+      byCause.get(key).ids.push(id);
+    } else {
+      const entry = { ids: [id], state: task.state, cause };
+      byCause.set(key, entry);
+      entries.push(entry);
+    }
+  }
+  return entries.map((entry) => `${entry.ids.join(", ")} ${entry.state}${entry.cause ? `: ${entry.cause}` : ""}`);
+}
+
+export function summarizeKafkaConnector(list) {
+  const items = list?.items ?? [];
+  if (items.length === 0) return ["No KafkaConnector resources in this namespace."];
+  return items.map((item) => {
+    const name = item.metadata?.name ?? "(unnamed)";
+    const conditions = item.status?.conditions ?? [];
+    const ready = conditions.find((c) => c.type === "Ready");
+    const readyText = ready ? `Ready=${ready.status}${ready.reason ? ` (${ready.reason})` : ""}` : "Ready condition missing";
+    const connectorState = item.status?.connectorStatus?.connector?.state ?? "unknown";
+    const tasks = item.status?.connectorStatus?.tasks ?? [];
+    const failed = tasks.filter((task) => task.state && task.state !== "RUNNING");
+    const taskText = tasks.length === 0
+      ? "no tasks reported"
+      : failed.length === 0
+        ? `tasks ${tasks.length}/${tasks.length} running`
+        : `tasks not ready: ${describeFailedTasks(failed).join("; ")}`;
+    // Connector names are only unique within a Connect cluster, and clusters
+    // that run parallel pipelines reuse them (on prod, 298 of 664 names exist
+    // in more than one). Say which Connect cluster this one belongs to, or two
+    // different connectors read as the same line.
+    const connect = item.metadata?.labels?.["strimzi.io/cluster"];
+    const where = connect ? ` (${connect})` : "";
+    return `KafkaConnector ${name}${where} ${readyText}, connector state ${connectorState}, ${taskText}`;
+  });
+}
+
 export function summarizePods(list) {
   const items = list?.items ?? [];
   if (items.length === 0) return ["No pods matched the Strimzi label."];
@@ -71,16 +164,17 @@ function scopeToKafka(list, kafkaName) {
   return { ...list, items: list.items.filter((item) => belongsToKafka(item, kafkaName)) };
 }
 
-function kubeArgs(cluster, rest) {
+function kubeArgs(cluster, rest, namespace) {
   const args = ["--context", cluster.kubeContext];
-  if (cluster.namespace) args.push("-n", cluster.namespace);
+  const ns = namespace ?? cluster.namespace;
+  if (ns) args.push("-n", ns);
   return [...args, ...rest];
 }
 
-async function kubectlJson(cluster, args, execImpl) {
-  const { stdout } = await execImpl("kubectl", kubeArgs(cluster, args), {
-    timeout: 15_000,
-    maxBuffer: 2 * 1024 * 1024,
+async function kubectlJson(cluster, args, execImpl, namespace) {
+  const { stdout } = await execImpl("kubectl", kubeArgs(cluster, args, namespace), {
+    timeout: 20_000,
+    maxBuffer: 16 * 1024 * 1024,
     encoding: "utf8",
   });
   return JSON.parse(stdout);
@@ -94,15 +188,32 @@ export async function collectCluster(cluster, execImpl = execFileAsync) {
     ["get", "pods", "-l", podLabel, "-o", "json"],
     ["get", "events", "--sort-by=.lastTimestamp", "-o", "json"],
   ];
+  const summarizers = [summarizeKafka, summarizePods, summarizeEvents];
+  const scopeNames = [cluster.kafka, cluster.kafka, cluster.kafka];
+  const namespaces = [cluster.namespace, cluster.namespace, cluster.namespace];
+
+  // One KafkaConnect and one KafkaConnector get per configured Connect cluster.
+  // Each entry carries its own namespace, which may differ from the Kafka
+  // cluster's. Unconfigured environments (the default) make no extra calls.
+  for (const connect of cluster.kafkaConnect ?? []) {
+    const ns = connect.namespace ?? cluster.namespace;
+    calls.push(["get", "kafkaconnect", "-o", "json"]);
+    summarizers.push(summarizeKafkaConnect);
+    scopeNames.push(connect.name);
+    namespaces.push(ns);
+    calls.push(["get", "kafkaconnector", "-l", `strimzi.io/cluster=${connect.name}`, "-o", "json"]);
+    summarizers.push(summarizeKafkaConnector);
+    scopeNames.push("");
+    namespaces.push(ns);
+  }
+
   const facts = [];
   const errors = [];
   let sawData = false;
-  const labels = ["kafka", "pods", "events"];
-  const summarizers = [summarizeKafka, summarizePods, summarizeEvents];
 
   for (let i = 0; i < calls.length; i += 1) {
     try {
-      const json = scopeToKafka(redact(await kubectlJson(cluster, calls[i], execImpl)), cluster.kafka);
+      const json = scopeToKafka(redact(await kubectlJson(cluster, calls[i], execImpl, namespaces[i])), scopeNames[i]);
       sawData = true;
       facts.push(...summarizers[i](json));
     } catch (error) {

@@ -39,16 +39,17 @@ flowchart TB
 1. Load `config/schedules.json` and `.state/schedules.json`.
 2. Keep schedules whose `every` interval has elapsed, or whose `dailyAt` slot in `timezone` (default `Europe/Warsaw`) is now and has not succeeded yet.
 3. For each due schedule, build an incident with `source: schedule`, the schedule's cluster, playbook, and text, and run the same triage path as `health`.
-4. Resolve the environment name in `config/clusters.json` to a kube context, namespace, Strimzi Kafka name, and optional `schemaRegistryUrl`.
-5. `kubectl get` the Kafka resource, pods labeled `strimzi.io/cluster=<kafka>` (or `strimzi.io/kind` when the name is empty), and events. Keep items for that Kafka. Redact, then summarize conditions, unready containers, and Warning events.
-6. `GET /subjects` when the probe is on and a URL is set.
-7. Choose findings from lines that show `Ready=False`, a not-ready pod, or a Warning.
-8. Optionally POST the fact packet to the loopback model. Strip `<think>` blocks. On failure, keep the facts and record why the model was unused.
-9. Render markdown. `When:` is Europe/Warsaw with a numeric offset.
-10. Write the markdown to the outbox. Post Slack or Teams, or write an `.eml`, only for channels listed on that schedule.
-11. Stamp the schedule id with the UTC timestamp when the report exists and `Cluster read` is not `unread`.
+4. Resolve the environment name in `config/clusters.json` to a kube context, namespace, Strimzi Kafka name, optional `kafkaConnect` entries, and optional `schemaRegistryUrl`.
+5. `kubectl get` the Kafka resource, pods labeled `strimzi.io/cluster=<kafka>` (or `strimzi.io/kind` when the name is empty), and events. Keep items for that Kafka. Redact, then summarize conditions, unready containers, and Warning events. For each `kafkaConnect` entry, also `kubectl get` the KafkaConnect resource (filtered to that name) and its KafkaConnector resources (labeled `strimzi.io/cluster=<name>`) in that entry's own namespace, which may differ from the Kafka cluster's, and summarize Ready, replica counts, connector state, and task state. A connector line names its Connect cluster (`name (connect-cluster)`), since names repeat across Connect clusters. A failed task's own `trace` (the worker's exception message and stack trace) is included, truncated to its first line. An environment with no `kafkaConnect` entries makes no extra calls.
+6. For a GKE environment, read each broker's data-volume free space from Cloud Monitoring (Managed Prometheus `kubelet_volume_stats_*`; see [Broker disk space](how-to.md#broker-disk-space)), after listing the broker pods with `kubectl get`. A volume under the environment's minimum, or projected to be within `diskForecastHours` from the last six hours of growth, becomes a `Disk` finding and the report gains a Proposed actions section. A broker with no reading, or a check that cannot run, goes under Not checked.
+7. `GET /subjects` when the probe is on and a URL is set.
+8. Choose findings from lines that show `Ready=False`, a not-ready pod, a Warning, or a broker disk under its minimum.
+9. Optionally POST the fact packet to the loopback model. Strip `<think>` blocks. On failure, keep the facts and record why the model was unused.
+10. Render markdown. `When:` is Europe/Warsaw with a numeric offset.
+11. Write the markdown to the outbox. Post Slack or Teams, or write an `.eml`, only for channels listed on that schedule.
+12. Stamp the schedule id with the UTC timestamp when the report exists and `Cluster read` is not `unread`.
 
-`triage --file` is the same path from step 4, with two differences. An `observed` object replaces step 5 and sets `Cluster read` to `fixture`. The registry probe runs when the incident's `playbook` field is `strimzi-health`, when the playbook is `schema-registry`, or when `--probe-registry` is set. Text that only falls through to `strimzi-health` does not probe.
+`triage --file` is the same path from step 4, with two differences. An `observed` object replaces steps 5 and 6 (a fixture has no cluster to ask about disk space) and sets `Cluster read` to `fixture`. The registry probe runs when the incident's `playbook` field is `strimzi-health`, when the playbook is `schema-registry`, or when `--probe-registry` is set. Text that only falls through to `strimzi-health` does not probe.
 
 ## Report
 
