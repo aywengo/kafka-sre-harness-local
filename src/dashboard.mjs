@@ -1369,7 +1369,10 @@ export function renderDashboard(status) {
     : "<p>No drafts waiting for review.</p>";
   // Slack drafts only matter when Slack is in use: a token is set, a source is
   // configured, a poll is recorded, or drafts are already waiting.
-  const showDrafts = Boolean(harness.slackToken) || status.drafts.length > 0 || Boolean(status.slackSource) || Boolean(status.slack);
+  // Turned off in config/slack.json beats everything else: no panel, even with a
+  // token set, drafts waiting, or a poll recorded.
+  const slackOff = status.slackSource?.source === "off";
+  const showDrafts = !slackOff && (Boolean(harness.slackToken) || status.drafts.length > 0 || Boolean(status.slackSource) || Boolean(status.slack));
   const flagRows = (status.flags ?? []).length
     ? status.flags.map((row) => `<tr><td><span class="badge badge-warn">${escapeHtml(row.status)}</span></td><td>${escapeHtml(row.kind)}</td><td>${escapeHtml(row.title)}</td><td><code>${escapeHtml(row.id)}</code></td></tr>`).join("")
     : `<tr><td colspan="4">No open flags.</td></tr>`;
@@ -1424,7 +1427,7 @@ export function renderDashboard(status) {
         ${harnessOk(".state/schedules.json", harness.state, "ok")}
         ${harnessOk("memory/", harness.memory, "ok")}
         ${harnessOk("outbox/", harness.outbox, "ok")}
-        ${status.slackSource?.source === "command" ? "" : harnessOk("SLACK_TOKEN", harness.slackToken ? "set" : "unset", "set", true)}
+        ${["command", "off"].includes(status.slackSource?.source) ? "" : harnessOk("SLACK_TOKEN", harness.slackToken ? "set" : "unset", "set", true)}
         ${harnessOk("kubectl", harness.kubectl ? "on PATH" : "missing", "on PATH")}
       </ul>
       </details>

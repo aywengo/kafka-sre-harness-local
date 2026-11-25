@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import { mkdtemp, readFile } from "node:fs/promises";
+import { mkdtemp, readFile, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import test from "node:test";
@@ -67,6 +67,19 @@ test("slack stays off without a source: no token and no config/slack.json", asyn
   const result = await run(["slack", "--config", "config/clusters.example.json", "--slack-config", "/nonexistent/slack.json"], env);
   assert.equal(result.code, 1);
   assert.match(result.stderr, /Slack has no source: set SLACK_TOKEN, or create config\/slack\.json/);
+});
+
+test("slack refuses to run when config/slack.json turns it off, even with a token set", async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), "slack-off-"));
+  const file = path.join(dir, "slack.json");
+  await writeFile(file, JSON.stringify({ enabled: false }), "utf8");
+  // A token is set, and would be used if the file did not say off. The run must stop before any request.
+  const env = { ...process.env, SLACK_TOKEN: "xoxp-not-a-real-token" };
+  const result = await run(["slack", "--config", "config/clusters.example.json", "--slack-config", file, "--state", path.join(dir, "state.json")], env);
+  assert.equal(result.code, 1);
+  assert.match(result.stderr, /Slack is turned off: config\/slack\.json has "enabled": false/);
+  assert.equal(result.stderr.includes("xoxp-not-a-real-token"), false);
+  await assert.rejects(() => readFile(path.join(dir, "state.json"), "utf8"), /ENOENT/, "nothing was polled, so no state was written");
 });
 
 test("the gate applies the environment trust from config", async () => {
