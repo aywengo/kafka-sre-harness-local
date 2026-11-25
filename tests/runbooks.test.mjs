@@ -159,5 +159,15 @@ test("the page about runbooks names every example, and says where yours go", asy
   const doc = await readFile(path.join(root, "docs", "runbooks.md"), "utf8");
   for (const name of await readdir(EXAMPLES)) assert.equal(doc.includes(`\`${name}\``), true, `${name} is in docs/runbooks.md`);
   assert.match(doc, /`runbooks\/` \| Your own\./);
-  assert.equal((await readFile(path.join(root, ".gitignore"), "utf8")).split("\n").includes("runbooks/"), true, "the folder for your own is not committed");
+  assert.equal((await readFile(path.join(root, ".gitignore"), "utf8")).split("\n").includes("/runbooks/"), true, "the folder for your own is not committed");
+});
+
+test("what ships is not ignored by git, and the folder for your own still is", () => {
+  const ignored = (file) => spawnSync("git", ["check-ignore", "-q", file], { cwd: root }).status;
+  const probe = spawnSync("git", ["rev-parse", "--is-inside-work-tree"], { cwd: root });
+  if (probe.status !== 0) return; // not a git checkout (an exported copy): nothing to check
+  // A bare "runbooks/" in .gitignore also hides examples/runbooks and skills/runbooks, silently, at git add.
+  assert.equal(ignored("examples/runbooks/connector-task-failed.md"), 1, "the examples are committed");
+  assert.equal(ignored("skills/runbooks/SKILL.md"), 1, "the skill is committed");
+  assert.equal(ignored("runbooks/our-own.md"), 0, "your own are not");
 });
