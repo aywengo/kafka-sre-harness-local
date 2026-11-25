@@ -19,6 +19,7 @@ const PROTECTED_SKILLS = new Set([
   "incident-triage",
   "loops",
   "knowledge-base",
+  "runbooks",
 ]);
 
 const TOPICS = {

@@ -20,6 +20,8 @@ import {
 } from "./memory.mjs";
 import { classifyShell } from "./policy.mjs";
 import { resolveSchedules, runDue } from "./schedule.mjs";
+import { fileURLToPath } from "node:url";
+import { loadRunbooks, matchRunbooks } from "./runbooks.mjs";
 import { alertMessage, describeLoops, readLoopState, runLoops, writeLoopState } from "./loops.mjs";
 import { loadModelEnv, resolveLlm, summarizeOptions } from "./models.mjs";
 import { pollSlack, tokenSource } from "./slack.mjs";
@@ -238,6 +240,7 @@ async function main() {
   triage --file incidents/example-lag.json [--config config/clusters.example.json] [--no-llm]
   health --cluster demo [--config config/clusters.json] [--deliver local]
   loops [--schedules config/schedules.json] [--config config/clusters.json]   list every loop, and check them, without touching a cluster
+  runbooks [--match "<finding line>"] [--dir runbooks] [--examples examples/runbooks]   list runbooks, or find the one for a finding
   tick [--schedules config/schedules.json] [--state .state/schedules.json] [--loop-state .state/loops.json] [--no-llm] [--llm-env .env]
   clusters --config config/clusters.example.json
   connect --cluster demo [--config config/clusters.json]
@@ -521,6 +524,31 @@ Real routes stay in config/clusters.json and config/schedules.json.
     return;
   }
 
+  if (cmd === "runbooks") {
+    // The operator's own (runbooks/, not committed) come first and hide an example of the same name.
+    const own = flagPath(flags, "dir", "runbooks");
+    const examples = flagPath(flags, "examples", path.join(path.dirname(fileURLToPath(import.meta.url)), "..", "examples", "runbooks"));
+    const all = await loadRunbooks([{ dir: own, source: "own" }, { dir: examples, source: "example" }]);
+    if (flags.match !== undefined) {
+      if (flags.match === true) throw new Error("--match needs the finding line.");
+      const hits = matchRunbooks(all.filter((runbook) => runbook.problems.length === 0), flags.match);
+      if (hits.length === 0) {
+        process.stdout.write("No runbook matches. Do not make up a procedure: say so, and flag it with `memory flag --kind gap`.\n");
+        process.exitCode = 1;
+        return;
+      }
+      for (const runbook of hits) {
+        process.stdout.write(`${runbook.file}  (${runbook.source})\n  ${runbook.title}\n  check:\n${runbook.check.map((command) => `    ${command}`).join("\n")}\n`);
+      }
+      return;
+    }
+    if (all.length === 0) process.stdout.write("(no runbooks)\n");
+    for (const runbook of all) {
+      process.stdout.write(`${runbook.name}  (${runbook.source})  ${runbook.shownAs || "?"}  /${runbook.appliesTo}/\n  ${runbook.title}\n${runbook.problems.map((problem) => `  PROBLEM: ${problem}\n`).join("")}`);
+    }
+    if (all.some((runbook) => runbook.problems.length > 0)) process.exitCode = 1;
+    return;
+  }
   if (cmd === "loops") {
     // Read-only: the files and the stamps, never a cluster. Exits 1 when any loop would not run.
     const schedules = await loadJson(flagPath(flags, "schedules", "config/schedules.json"));

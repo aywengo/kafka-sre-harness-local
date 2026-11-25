@@ -14,7 +14,7 @@ test("the skills are one real folder, and each harness's skills folder is a link
     assert.equal(await realpath(link), await realpath(shared), `${path.relative(root, link)} leads to skills/`);
   }
   const names = (await readdir(shared)).sort();
-  assert.deepEqual(names, ["consumer-lag", "incident-triage", "kafka-sre", "knowledge-base", "loops", "schema-change", "strimzi-health"]);
+  assert.deepEqual(names, ["consumer-lag", "incident-triage", "kafka-sre", "knowledge-base", "loops", "runbooks", "schema-change", "strimzi-health"]);
 });
 
 test("every skill has front matter naming itself and saying when to use it", async () => {
