@@ -44,7 +44,7 @@ Pi does not own an inbox. pi-routines only fire inside a live session. pi-tag is
 | `outbox/` | Markdown reports, and `.eml` drafts when email is listed. Gitignored. |
 | `.state/schedules.json` | Last successful run of each schedule. Gitignored. |
 
-`config/*.example.json` and `incidents/example-lag.json` are synthetic. Copy them. Do not commit a kubeconfig, a webhook URL, or a customer runbook. `runbooks/` is gitignored for that reason.
+`config/*.example.json` and `incidents/example-lag.json` are synthetic. Copy them. `.env.example` lists every environment variable the harness reads, with every value empty: `cp .env.example .env`, then fill in what you use. Do not commit a kubeconfig, a webhook URL, or a customer runbook. `runbooks/` is gitignored for that reason.
 
 Slack, Teams, and email send only when a schedule lists them and the matching variable is set. The default delivery is the local outbox.
 
