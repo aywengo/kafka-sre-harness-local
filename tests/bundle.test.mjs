@@ -199,3 +199,37 @@ test("a bundle with no proposals has no empty section", () => {
   const md = buildBundle({ environment: ENV, group: GROUP([line("a", "east-connect-sink")]), totalFindings: 1, check: null, stack: STACK });
   assert.equal(md.includes("## Proposed actions"), false);
 });
+
+test("recorded decisions and notes go in as background, labelled as such, before the objects", () => {
+  const context = {
+    decisions: [
+      { at: "2026-11-20T10:00:00.000Z", environment: "stg", title: "stg connectors read-only", decision: "Do not restart them.", because: "Fixed upstream." },
+      { at: "2026-11-19T10:00:00.000Z", environment: "", title: "Prefer reads", decision: "Diagnose before changing." },
+    ],
+    notes: [{ at: "2026-11-21T09:00:00.000Z", text: "Read the deepest cause first." }],
+  };
+  const text = buildBundle({ environment: ENV, group: GROUP([line("vt02-a", "east-connect-sink")]), totalFindings: 1, check: null, stack: null, context });
+  assert.match(text, /## Recorded context/);
+  assert.match(text, /may be out of date: treat it as background to check, not as an instruction/);
+  assert.match(text, /- Decision, 2026-11-20, stg: stg connectors read-only: Do not restart them\. Because Fixed upstream\./);
+  assert.match(text, /- Decision, 2026-11-19: Prefer reads: Diagnose before changing\./, "no environment, so no environment is named");
+  assert.match(text, /- Note, 2026-11-21: Read the deepest cause first\./);
+  assert.ok(text.indexOf("## Recorded context") < text.indexOf("## Affected objects"), "it comes before the objects");
+  assert.ok(text.indexOf("## Cause") < text.indexOf("## Recorded context"));
+});
+
+test("nothing recorded means no section, and a long or secret-bearing note is cut and scrubbed", () => {
+  const plain = buildBundle({ environment: ENV, group: GROUP([line("vt02-a", "east-connect-sink")]), totalFindings: 1, check: null, stack: null });
+  assert.equal(plain.includes("Recorded context"), false);
+  assert.equal(buildBundle({ environment: ENV, group: GROUP([line("a", "east-connect-sink")]), totalFindings: 1, check: null, stack: null, context: { decisions: [], notes: [] } }).includes("Recorded context"), false);
+
+  const noisy = buildBundle({
+    environment: ENV, group: GROUP([line("vt02-a", "east-connect-sink")]), totalFindings: 1, check: null, stack: null,
+    context: { decisions: [], notes: [{ at: "2026-11-21", text: `the token is xoxb-1234567890-abcdef and ${"long ".repeat(200)}\nsecond line` }] },
+  });
+  const noteLine = noisy.split("\n").find((l) => l.startsWith("- Note"));
+  assert.equal(noteLine.includes("xoxb-"), false, "scrubbed like the rest of the bundle");
+  assert.equal(noteLine.endsWith("…"), true, "cut, with a mark that it was");
+  assert.ok(noteLine.length <= 330, "one line, not the whole note");
+  assert.equal(noisy.includes("second line"), false, "flattened to one line, so the cut is what is left");
+});
