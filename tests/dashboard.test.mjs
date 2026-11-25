@@ -1535,10 +1535,10 @@ async function bundleFixture() {
   await writeFile(paths.configPath, JSON.stringify({
     environments: [{
       name: "stg", trust: "ask", kubeContext: "stg-ctx", namespace: "strimzi-kafka", kafka: "kraft-cluster",
-      kafkaConnect: [{ name: "bic-connect", namespace: "strimzi-connect-bic" }, { name: "example-connect", namespace: "strimzi-connect" }],
+      kafkaConnect: [{ name: "east-connect", namespace: "strimzi-connect-east" }, { name: "core-connect", namespace: "strimzi-connect" }],
     }],
   }), "utf8");
-  const found = [inConnect("vt02-a", "bic-connect"), inConnect("vt02-a", "example-connect"), inConnect("vt02-b", "bic-connect"), inConnect("vt25-c", "bic-connect", "flags")];
+  const found = [inConnect("vt02-a", "east-connect"), inConnect("vt02-a", "core-connect"), inConnect("vt02-b", "east-connect"), inConnect("vt25-c", "east-connect", "flags")];
   const report = path.join(paths.outboxPath, "stg-strimzi-health-1745.md");
   await writeFile(report, ["## Findings", "", ...found.map((line) => `- ${line}`), "", "## Not checked", ""].join("\n"), "utf8");
   await writeFile(path.join(paths.memoryPath, "actions", "2026-11", "log.jsonl"), `${JSON.stringify({
@@ -1567,18 +1567,18 @@ test("Copy builds a bundle for one cause from the latest check, reading the stac
   assert.match(md, /- Name: stg \(harness trust: ask\)/);
   assert.match(md, /- Scope: 3 objects fail this way, of 4 findings/);
   // Namespaces come from the environment's config, and the same name in two Connect clusters is two objects.
-  assert.match(md, /- strimzi-connect-bic\/vt02-a \(bic-connect\): FAILED tasks 0, 1/);
-  assert.match(md, /- strimzi-connect\/vt02-a \(example-connect\): FAILED tasks 0, 1/);
-  assert.match(md, /- strimzi-connect-bic\/vt02-b \(bic-connect\)/);
+  assert.match(md, /- strimzi-connect-east\/vt02-a \(east-connect\): FAILED tasks 0, 1/);
+  assert.match(md, /- strimzi-connect\/vt02-a \(core-connect\): FAILED tasks 0, 1/);
+  assert.match(md, /- strimzi-connect-east\/vt02-b \(east-connect\)/);
   assert.equal(md.includes("vt25-c"), false, "an object with a different cause is not in this bundle");
   assert.ok(md.includes(BQ_TRACE), "the full stack");
   assert.match(md, /report stg-strimzi-health-1745\.md/);
   // One read-only get, of one object's task status, in its own namespace. The
   // representative is the first affected object in sorted order, so the choice is stable.
   assert.equal(calls.length, 1);
-  assert.deepEqual(calls[0].slice(0, 9), ["kubectl", "--context", "stg-ctx", "--request-timeout=20s", "-n", "strimzi-connect-bic", "get", "kafkaconnector", "vt02-a"]);
+  assert.deepEqual(calls[0].slice(0, 9), ["kubectl", "--context", "stg-ctx", "--request-timeout=20s", "-n", "strimzi-connect", "get", "kafkaconnector", "vt02-a"]);
   assert.equal(calls[0].at(-1), "jsonpath={.status.connectorStatus.tasks}");
-  assert.match(md, /Error stack \(representative: strimzi-connect-bic\/vt02-a task 0, FAILED\)/);
+  assert.match(md, /Error stack \(representative: strimzi-connect\/vt02-a task 0, FAILED\)/);
   assert.equal(bundle.bytes, Buffer.byteLength(md));
 });
 
@@ -1846,7 +1846,7 @@ test("searchLines ranks lines by matching question tokens and drops stopwords", 
   const lines = [
     "Kafka demo version 4.0.0, Ready=True",
     "KafkaConnector vt02-gtech-gesb-este-erp-noschema Ready condition missing, tasks not ready: task-0 FAILED",
-    "KafkaConnector vt25-example-data-events Ready=True, connector state RUNNING, tasks 3/3 running",
+    "KafkaConnector vt25-acme-orders-events Ready=True, connector state RUNNING, tasks 3/3 running",
   ];
   const matches = searchLines(lines, "what's the state of vt02-gtech-gesb-este-erp-noschema?");
   assert.deepEqual(matches, [lines[1]]);
@@ -1857,7 +1857,7 @@ test("searchLines ranks lines by matching question tokens and drops stopwords", 
 test("searchLines does not let a generic word like 'connector' dilute an identifier match", () => {
   const lines = [
     "KafkaConnector vt02-gtech-gesb-este-erp-noschema Ready condition missing, connector state RUNNING, tasks not ready: task-0 FAILED",
-    "KafkaConnector vt25-example-data-events Ready=True, connector state RUNNING, tasks 3/3 running",
+    "KafkaConnector vt25-acme-orders-events Ready=True, connector state RUNNING, tasks 3/3 running",
     "KafkaConnector vt02-analytics-fop2-events-bets-pubsub Ready=True, connector state RUNNING, tasks 1/1 running",
   ];
   const matches = searchLines(lines, "what is the state of vt02-gtech-gesb-este-erp-noschema connector?");
@@ -2084,6 +2084,42 @@ test("GET /chat serves the standalone chat page and POST /api/ask still works fr
     const html = await page.text();
     assert.match(html, /id="ask-form"/);
     assert.equal(html.includes("open-chat-popup"), false);
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+  }
+});
+
+test("the Dig route starts the configured agent for a cause, and only for the page itself", async () => {
+  const { paths, lines } = await bundleFixture();
+  const digCalls = [];
+  const options = { host: "127.0.0.1", paths, ...QUIET, now: () => NOW, startedAt: null, execImpl: traceExec(), platform: "darwin",
+    digExecImpl: async (command, args) => { digCalls.push([command, ...args]); return { stdout: "" }; } };
+  const server = createDashboardServer(options);
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const { port } = server.address();
+  const post = async (body, headers = {}) => {
+    const response = await fetch(`http://127.0.0.1:${port}/api/dig`, { method: "POST", headers: { "content-type": "application/json", ...headers }, body: JSON.stringify(body) });
+    return { status: response.status, body: await response.json() };
+  };
+  try {
+    const page = async () => (await (await fetch(`http://127.0.0.1:${port}/`)).text());
+    assert.equal((await page()).includes('class="dig-btn"'), false, "no config, no button");
+    assert.equal((await post({ environment: "stg", key: lines.key })).status, 404);
+
+    await writeFile(path.join(path.dirname(paths.configPath), "dig.json"), JSON.stringify({ command: "my-agent", directory: "/work" }), "utf8");
+    assert.match(await page(), /class="dig-btn"[^>]*>Dig<\/button>/);
+
+    const ok = await post({ environment: "stg", key: lines.key });
+    assert.equal(ok.status, 200);
+    assert.equal(ok.body.command, "my-agent");
+    assert.equal(digCalls.length, 1);
+    assert.match(digCalls[0][2], /cd '\/work' && my-agent/);
+
+    // A request from another origin starts nothing.
+    assert.equal((await post({ environment: "stg", key: lines.key }, { origin: "https://evil.example" })).status, 403);
+    assert.equal((await post({ environment: "stg", key: lines.key }, { origin: `http://127.0.0.1:${port}` })).status, 200);
+    assert.equal((await post({ environment: "stg", key: "gone" })).status, 404);
+    assert.equal(digCalls.length, 2);
   } finally {
     await new Promise((resolve) => server.close(resolve));
   }

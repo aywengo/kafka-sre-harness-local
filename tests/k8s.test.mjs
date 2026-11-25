@@ -250,9 +250,9 @@ test("a connector line says which Connect cluster it belongs to, so same-named c
       connectorStatus: { connector: { state: "RUNNING" }, tasks: [{ id: 0, state: "FAILED", trace: "Caused by: boom" }] },
     },
   });
-  const lines = summarizeKafkaConnector({ items: [failing("bic-connect", "strimzi-connect-bic"), failing("llb-connect", "strimzi-connect-llb")] });
-  assert.match(lines[0], /^KafkaConnector orders-sink \(bic-connect\) Ready=True/);
-  assert.match(lines[1], /^KafkaConnector orders-sink \(llb-connect\) Ready=True/);
+  const lines = summarizeKafkaConnector({ items: [failing("east-connect", "strimzi-connect-east"), failing("west-connect", "strimzi-connect-west")] });
+  assert.match(lines[0], /^KafkaConnector orders-sink \(east-connect\) Ready=True/);
+  assert.match(lines[1], /^KafkaConnector orders-sink \(west-connect\) Ready=True/);
   assert.notEqual(lines[0], lines[1], "two different connectors are two different lines");
   // Without the label (an older server, a fixture) the line is as it always was.
   const plain = summarizeKafkaConnector({ items: [{ metadata: { name: "x" }, status: { conditions: [{ type: "Ready", status: "True" }], connectorStatus: { connector: { state: "RUNNING" }, tasks: [] } } }] });
