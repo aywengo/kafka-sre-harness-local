@@ -18,6 +18,7 @@ import "./k8s.test.mjs";
 import "./llm.test.mjs";
 import "./lock.test.mjs";
 import "./memory.test.mjs";
+import "./models.test.mjs";
 import "./policy.test.mjs";
 import "./schedule.test.mjs";
 import "./slack.test.mjs";

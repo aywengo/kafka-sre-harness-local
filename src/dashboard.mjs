@@ -10,6 +10,7 @@ import { listEnvironments } from "./environments.mjs";
 import { buildBundle, fetchTrace, namespaceFor } from "./bundle.mjs";
 import { buildDebugPrompt, debugUrl, loadDebugConfig } from "./debug.mjs";
 import { launchDig, loadDigConfig } from "./dig.mjs";
+import { environmentProfile, probeEnv, resolveLlm, writeSelection } from "./models.mjs";
 import { loadSlackConfig } from "./slack-source.mjs";
 import { diffFindings, groupFindings, resourceLabel, resourceNameFrom, resourceQualifier } from "./findings.mjs";
 import { isLocalModelUrl } from "./llm.mjs";
@@ -543,8 +544,9 @@ export async function collectStatus(options = {}) {
   const slack = await slackPollStatus(memoryPath);
   const slackSource = await slackSourceStatus(slackConfigPathFor(options));
   const debug = await debugStatus(debugPathFor(options), options);
+  const llm = await llmStatus(options, env);
   const [models, jira, drafts, kubectl, flags, proposals] = await Promise.all([
-    probeModels(env, fetchImpl),
+    probeModels(llm.profile ? probeEnv(llm.profile) : {}, fetchImpl),
     fetchOpenJiras(env, fetchImpl),
     listSlackDrafts(outboxPath),
     kubectlOnPath(),
@@ -570,6 +572,12 @@ export async function collectStatus(options = {}) {
     jira,
     dig,
     debug,
+    llm: {
+      options: llm.profiles.map((profile) => ({ name: profile.name, label: profile.label, model: profile.model })),
+      selected: llm.profile?.name ?? "",
+      how: llm.how,
+      error: llm.error,
+    },
     slack,
     slackSource,
     drafts,
@@ -749,6 +757,28 @@ async function slackPollStatus(memoryPath) {
   const last = polls.at(-1);
   if (!last) return null;
   return { at: last.at, ok: last.ok !== false, summary: String(last.summary ?? "") };
+}
+
+// Where the models are listed (beside the environments file, unless told) and
+// where the choice among them is kept (beside the other state).
+function llmPathsFor(paths) {
+  return {
+    configFile: paths.llmConfigPath || (paths.configPath ? path.join(path.dirname(paths.configPath), "llm.json") : ""),
+    stateFile: paths.llmStatePath || (paths.statePath ? path.join(path.dirname(paths.statePath), "llm-selection.json") : ""),
+  };
+}
+
+// The model in use and the ones to choose from. A config/llm.json that is wrong
+// does not break the page: it is reported, and the LOCAL_LLM_* model (the
+// fallback) is used meanwhile.
+async function llmStatus(paths, env) {
+  const { configFile, stateFile } = llmPathsFor(paths);
+  try {
+    return { ...(await resolveLlm({ configFile, stateFile, env })), error: "" };
+  } catch (error) {
+    const fallback = environmentProfile(env);
+    return { profiles: fallback ? [fallback] : [], profile: fallback, how: "the LOCAL_LLM_* variables", error: error.message || "llm.json is wrong" };
+  }
 }
 
 // Where the Slack source is set: beside the environments file, unless told.
@@ -1115,6 +1145,8 @@ const DASHBOARD_STYLE = `
     button:disabled { opacity: .5; cursor: default; }
     button[type="submit"], .primary { background: var(--accent); border-color: var(--accent); color: #fff; }
     button[type="submit"]:hover { filter: brightness(1.08); color: #fff; background: var(--accent); }
+    .model-state select { font: inherit; font-size: .88rem; font-weight: 600; padding: 0 .2rem; border: none; background: transparent; color: var(--text); max-width: 22rem; cursor: pointer; }
+    .model-state select:focus { outline: 2px solid var(--accent); outline-offset: 2px; border-radius: 4px; }
     .env-actions { display: inline-flex; gap: .3rem; margin-left: .35rem; }
     .icon-btn { display: inline-flex; align-items: center; justify-content: center; width: 1.9rem; height: 1.9rem; padding: 0; font-size: 1.05rem; line-height: 1; border-radius: 8px; color: var(--muted); background: transparent; border: 1px solid var(--border); }
     .icon-btn:hover:not(:disabled) { color: var(--accent); border-color: var(--accent); background: var(--accent-bg); }
@@ -1340,6 +1372,10 @@ export function renderDashboard(status) {
     : '<p class="dim">No environments loaded.</p>';
 
   const modelStatus = modelState(models);
+  const modelChoices = status.llm?.options ?? [];
+  const modelLabel = modelChoices.length > 1
+    ? `<select id="model-select" aria-label="Model to use" title="Which model the harness uses for report summaries and skill proposals, here and on the command line. ${escapeHtml(status.llm.how ?? "")}.">${modelChoices.map((choice) => `<option value="${escapeHtml(choice.name)}"${choice.name === status.llm.selected ? " selected" : ""}>${escapeHtml(choice.label)}${choice.model ? ` · ${escapeHtml(choice.model)}` : ""}</option>`).join("")}</select>`
+    : escapeHtml(modelStatus.label);
   const modelDot = { ok: "badge-ok", bad: "badge-bad", unconfigured: "badge-unknown" }[modelStatus.state];
   const modelWord = { ok: "OK", bad: "Failing", unconfigured: "Not configured" }[modelStatus.state];
   const jiraRows = !jira.configured
@@ -1442,7 +1478,8 @@ export function renderDashboard(status) {
         ${harnessOk("kubectl", harness.kubectl ? "on PATH" : "missing", "on PATH")}
       </ul>
       </details>
-      <p class="model-state" title="${escapeHtml(modelStatus.detail)}"><span class="dim">Model</span><span class="dot ${modelDot}" role="img" aria-label="${escapeHtml(modelWord)}"></span>${escapeHtml(modelStatus.label)}</p>
+      <p class="model-state" title="${escapeHtml(modelStatus.detail)}"><span class="dim">Model</span><span class="dot ${modelDot}" role="img" aria-label="${escapeHtml(modelWord)}"></span>${modelLabel}</p>
+      ${status.llm?.error ? `<p class="meta"><span class="badge badge-bad">llm.json is wrong</span> ${escapeHtml(status.llm.error)}</p>` : ""}
     </div>
     </div>
     ${status.loopLock ? `<p class="meta"><span class="dot badge-warn"></span>A loop is running: ${escapeHtml(status.loopLock.owner)}${status.loopLock.environment ? ` on ${escapeHtml(status.loopLock.environment)}` : ""} (pid ${escapeHtml(status.loopLock.pid)}) since ${escapeHtml(warsawClock(new Date(status.loopLock.at)))}. Run and Reconnect wait until it ends.</p>` : ""}
@@ -1791,6 +1828,29 @@ export function renderDashboard(status) {
         endAction();
       }
     }
+    // The model dropdown. A swap would close it, so updates wait while it has focus.
+    let modelFocused = false;
+    document.addEventListener("focusin", (event) => {
+      if (event.target && event.target.id === "model-select" && !modelFocused) { modelFocused = true; beginAction(); }
+    });
+    document.addEventListener("focusout", (event) => {
+      if (event.target && event.target.id === "model-select" && modelFocused) { modelFocused = false; endAction(); }
+    });
+    document.addEventListener("change", async (event) => {
+      const select = event.target;
+      if (!select || select.id !== "model-select") return;
+      select.disabled = true;
+      try {
+        const { response, result } = await postJson("/api/llm", { name: select.value });
+        if (!response.ok || !result.ok) throw new Error(result.reason || \`HTTP \${response.status}\`);
+      } catch (error) {
+        window.alert(\`Could not change the model: \${error.message}\`);
+      } finally {
+        select.disabled = false;
+        select.blur();
+        liveUpdate();
+      }
+    });
     async function reviewDraft(button) {
       const { response } = await postJson("/api/review", { file: button.getAttribute("data-draft") });
       if (response.ok) liveUpdate();
@@ -2120,6 +2180,32 @@ export function createDashboardServer(options) {
         } catch (error) {
           res.writeHead(400, { "content-type": "application/json" });
           res.end(JSON.stringify({ ok: false, reason: error.message || "could not record" }));
+        }
+        return;
+      }
+      if (req.method === "POST" && url.pathname === "/api/llm") {
+        let body;
+        try {
+          body = await readJsonBody(req, MAX_BODY_BYTES);
+        } catch (error) {
+          res.writeHead(error.status ?? 400, { "content-type": "application/json" });
+          res.end(JSON.stringify({ ok: false, reason: error.message }));
+          return;
+        }
+        try {
+          const llm = await llmStatus(paths, options.env ?? process.env);
+          if (llm.error) throw new Error(`config/llm.json is wrong: ${llm.error}`);
+          if (!llm.profiles.some((profile) => profile.name === body.name)) {
+            throw new Error(`Unknown model "${String(body.name).slice(0, 60)}". Choose one of: ${llm.profiles.map((profile) => profile.name).join(", ") || "(none configured)"}.`);
+          }
+          const { stateFile } = llmPathsFor(paths);
+          if (!stateFile) throw new Error("There is nowhere to keep the choice.");
+          await writeSelection(stateFile, body.name);
+          res.writeHead(200, { "content-type": "application/json" });
+          res.end(JSON.stringify({ ok: true, selected: body.name }));
+        } catch (error) {
+          res.writeHead(400, { "content-type": "application/json" });
+          res.end(JSON.stringify({ ok: false, reason: error.message || "could not change the model" }));
         }
         return;
       }

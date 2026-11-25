@@ -82,6 +82,29 @@ test("slack refuses to run when config/slack.json turns it off, even with a toke
   await assert.rejects(() => readFile(path.join(dir, "state.json"), "utf8"), /ENOENT/, "nothing was polled, so no state was written");
 });
 
+test("--llm names a configured model, and an unknown one stops the command before it runs", async () => {
+  const outbox = await mkdtemp(path.join(tmpdir(), "kafka-sre-llm-cli-"));
+  const base = ["triage", "--file", "incidents/example-lag.json", "--config", "config/clusters.example.json", "--outbox", outbox];
+  const unknown = await run([...base, "--llm", "nope"]);
+  assert.equal(unknown.code, 1);
+  assert.match(unknown.stderr, /Unknown model "nope"\. Choose one of:/);
+  const noValue = await run([...base, "--llm"]);
+  assert.equal(noValue.code, 1);
+  assert.match(noValue.stderr, /--llm needs a model name/);
+  // A command that does not call a model never reads the model config, so --no-llm is not tripped up by it.
+  const skipped = await run([...base, "--no-llm", "--llm", "nope"]);
+  assert.equal(skipped.code, 0, skipped.stderr);
+});
+
+test("a model config that is wrong stops a command that needs a model, and says which file", async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), "kafka-sre-llm-bad-"));
+  const bad = path.join(dir, "llm.json");
+  await writeFile(bad, JSON.stringify({ models: [{ name: "a", baseUrl: "nope" }] }), "utf8");
+  const result = await run(["triage", "--file", "incidents/example-lag.json", "--config", "config/clusters.example.json", "--outbox", dir, "--llm-config", bad]);
+  assert.equal(result.code, 1);
+  assert.match(result.stderr, /llm config model "a" needs "baseUrl"/);
+});
+
 test("the gate applies the environment trust from config", async () => {
   const prod = await run([
     "gate",

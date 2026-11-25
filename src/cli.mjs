@@ -20,6 +20,7 @@ import {
 } from "./memory.mjs";
 import { classifyShell } from "./policy.mjs";
 import { resolveSchedules, runDue } from "./schedule.mjs";
+import { resolveLlm, summarizeOptions } from "./models.mjs";
 import { pollSlack, tokenSource } from "./slack.mjs";
 import { commandSource, loadSlackConfig } from "./slack-source.mjs";
 import { triage } from "./triage.mjs";
@@ -99,11 +100,23 @@ async function writeState(file, state) {
   await rename(tmp, file);
 }
 
+// The model a command talks to: --llm <name>, else the one chosen on the
+// dashboard (.state/llm.json), else the default in config/llm.json, else the
+// LOCAL_LLM_* variables. See src/models.mjs.
+async function llmOptions(flags) {
+  if (flags.llm === true) throw new Error("--llm needs a model name.");
+  const configFile = flagPath(flags, "llm-config", path.join(path.dirname(flagPath(flags, "config", "config/clusters.json")), "llm.json"));
+  const stateFile = flagPath(flags, "llm-state", ".state/llm-selection.json");
+  const { profile } = await resolveLlm({ configFile, stateFile, env: process.env, name: flags.llm || "" });
+  return summarizeOptions(profile);
+}
+
 async function runIncident(incident, flags, deliverTargets, extra = {}) {
   const config = await loadJson(flagPath(flags, "config", "config/clusters.json"));
   const report = await triage(incident, {
     config,
     noLlm: Boolean(flags["no-llm"]),
+    llm: flags["no-llm"] ? undefined : await llmOptions(flags),
     probeRegistry: Boolean(flags["probe-registry"]) || incident.playbook === "strimzi-health",
     now: flags.now ? new Date(flags.now) : new Date(),
     reachability: extra.reachability,
@@ -185,6 +198,9 @@ async function main() {
   gate [--config config/clusters.json] -- kubectl get kafka -n kafka
   memory [show|flag|curate|accept|dismiss|decision|agent] [--memory memory]
   dashboard [--port 4173] [--config config/clusters.json]
+
+To choose the model: config/llm.json lists them, --llm <name> picks one for a command,
+and the dashboard's Model chip picks the one the others use (kept in .state/llm-selection.json). LOCAL_LLM_* is the fallback.
 
 Each environment has trust read-only, ask, or allow-all. Times in reports are
 Europe/Warsaw with a numeric offset. Slack, Teams, and email stay off unless
@@ -271,6 +287,7 @@ Real routes stay in config/clusters.json and config/schedules.json.
       const created = await curateFlags(dir, {
         now: when,
         noLlm: Boolean(flags["no-llm"]),
+        llm: flags["no-llm"] ? undefined : await llmOptions(flags),
       });
       if (created.length === 0) {
         process.stderr.write("memory: no open flags\n");
@@ -313,6 +330,8 @@ Real routes stay in config/clusters.json and config/schedules.json.
         memoryPath: memoryDir(flags),
         outboxPath: flagPath(flags, "outbox", "outbox"),
         lockPath: lockFile(flags),
+        llmConfigPath: flags["llm-config"] ? path.resolve(flags["llm-config"]) : undefined,
+        llmStatePath: flags["llm-state"] ? path.resolve(flags["llm-state"]) : undefined,
       },
     });
     const address = server.address();
@@ -382,6 +401,7 @@ Real routes stay in config/clusters.json and config/schedules.json.
           config,
           state: await readState(stateFile),
           noLlm: Boolean(flags["no-llm"]),
+          llm: flags["no-llm"] ? undefined : await llmOptions(flags),
           now: flags.now ? new Date(flags.now) : new Date(),
           writeDraft: (draft) => writeSlackDraft(outbox, draft),
         });
