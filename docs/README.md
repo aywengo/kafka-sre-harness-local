@@ -2,7 +2,7 @@
 
 Operator notes for the local Strimzi on-call loop. Real cluster names, kube contexts, schedules, and channel routes stay in gitignored files.
 
-- [Quick start](quick-start.md) — run the example incident on this machine, with no cluster and no model.
+- [Quick start](quick-start.md) — the example incident, then the dashboard and Pi web.
 - [How-to](how-to.md) — environments and trust, cron, channels, the local dashboard, Pi, and the OpenCode / Claude Code skill.
 - [Pi](pi.md) — what Pi is for here, the terminal and web UI, the Pi button, and how to configure Pi's models and the harness's models.
 - [Triage and incidents](incidents.md) — how the harness helps from the first warning to the lesson, what it leaves to you, and what it does not do yet.
