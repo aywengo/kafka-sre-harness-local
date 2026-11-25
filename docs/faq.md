@@ -52,7 +52,7 @@ It writes an `.eml` draft next to the markdown report. You send it from your mai
 
 ## Can the model call OpenAI, DeepSeek, or another remote API?
 
-The CLI refuses a `LOCAL_LLM_BASE_URL` whose host is not loopback, unless `LOCAL_LLM_ALLOW_REMOTE=1`. Leave that unset. Pi's Ollama example points at `http://127.0.0.1:11434/v1`. An oMLX server on a Mac uses `http://127.0.0.1:8000/v1`. The steps are in [oMLX](omlx.md). The CLI sends no API key by default, so oMLX stays on loopback with no key configured. Set `LOCAL_LLM_API_KEY` if oMLX requires one; the CLI then sends `Authorization: Bearer <value>` on `/chat/completions` and the dashboard sends it on `/models`.
+The CLI refuses a `LOCAL_LLM_BASE_URL` whose host is not loopback, unless `LOCAL_LLM_ALLOW_REMOTE=1`. Leave that unset: a hosted model, including one on Anthropic's API (`LOCAL_LLM_API=anthropic`, or `"api": "anthropic"` in `config/llm.json`), receives the facts and notes the harness sends it. Pi's Ollama example points at `http://127.0.0.1:11434/v1`. An oMLX server on a Mac uses `http://127.0.0.1:8000/v1`. The steps are in [oMLX](omlx.md). The CLI sends no API key by default, so oMLX stays on loopback with no key configured. Set `LOCAL_LLM_API_KEY` if oMLX requires one; the CLI then sends `Authorization: Bearer <value>` on `/chat/completions` and the dashboard sends it on `/models`.
 
 ## The Model section invented a kubectl flag. Which part do I trust?
 

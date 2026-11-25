@@ -14,6 +14,25 @@
       "label": "Ollama (local)",
       "baseUrl": "http://127.0.0.1:11434/v1",
       "model": "my-ollama-model"
+    },
+    {
+      "name": "claude",
+      "label": "Claude (hosted, leaves this machine)",
+      "api": "anthropic",
+      "baseUrl": "https://api.anthropic.com",
+      "model": "claude-sonnet-5-5",
+      "apiKeyEnv": "ANTHROPIC_API_KEY",
+      "allowRemote": true,
+      "timeoutSeconds": 120
+    },
+    {
+      "name": "gateway",
+      "label": "Company gateway (Messages API)",
+      "api": "anthropic",
+      "baseUrl": "https://llm-gateway.example.com",
+      "model": "my-gateway-model-id",
+      "apiKeyEnv": "GATEWAY_API_KEY",
+      "allowRemote": true
     }
   ]
 }

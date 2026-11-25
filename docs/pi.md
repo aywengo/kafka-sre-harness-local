@@ -63,7 +63,7 @@ Pi's system prompt for this project comes from `.pi/APPEND_SYSTEM.md` (committed
 
 ### The harness's models: `config/llm.json`, or `LOCAL_LLM_*`
 
-These are for the CLI and the dashboard: the restated report in `triage`, `health`, `tick` and `slack`, **Curate with the model**, **Suggest with the model**, **Write a brief**, **Tidy notes**, and scheduled checks that opt in. Each is one question and one answer, with no tools, so the model is never able to run anything.
+These are the dashboard's own models, kept apart from Pi, Claude Code and OpenCode, which each have their own model setup in their own tools and are not managed here. They are for the CLI and the dashboard: the restated report in `triage`, `health`, `tick` and `slack`, **Curate with the model**, **Suggest with the model**, **Write a brief**, **Tidy notes**, and scheduled checks that opt in. Each is one question and one answer, with no tools, so the model is never able to run anything.
 
 Copy `config/llm.example.json` to `config/llm.json` (gitignored once copied), and list the models:
 
@@ -76,9 +76,10 @@ Copy `config/llm.example.json` to `config/llm.json` (gitignored once copied), an
 ```
 
 - A key is **never written in this file**. `apiKeyEnv` names an environment variable (in `.env`, which the harness loads but you never commit) that holds it. A model with no `apiKeyEnv` sends no key.
-- `baseUrl` must be on this machine (`127.0.0.1`, `localhost`, `::1`), unless that one model sets `allowRemote: true`. Leave it off to keep cluster facts local.
+- `api` is `openai` (the default: oMLX, Ollama, llama.cpp, most gateways) or `anthropic` (Anthropic's Messages API, or a gateway that exposes it). `config/llm.example.json` has both kinds.
+- `baseUrl` must be on this machine (`127.0.0.1`, `localhost`, `::1`), unless that one model sets `allowRemote: true`. A hosted model, Anthropic's included, is never on this machine, so it needs `allowRemote: true`, and then the facts and notes the ✦ buttons and reports send **leave this machine**. Leave it off to keep cluster facts local.
 - `timeoutSeconds` is how long each call may take. A 27B local model takes about 30 seconds per answer, so give the slow ones a generous value.
-- **`LOCAL_LLM_BASE_URL`, `LOCAL_LLM_MODEL` and `LOCAL_LLM_API_KEY` are the fallback**, always one of the choices (named `env`). With no `config/llm.json` they are the only model.
+- **`LOCAL_LLM_BASE_URL`, `LOCAL_LLM_MODEL`, `LOCAL_LLM_API_KEY` and `LOCAL_LLM_API` are the fallback**, always one of the choices (named `env`). With no `config/llm.json` they are the only model.
 
 Which one is used, in order: the one you chose (the **Model** chip in the dashboard's top strip, or `--llm <name>` on one command), then `"default"` in the file, then `LOCAL_LLM_*`, then the first model in the file. With more than one to choose from, the chip is a dropdown, and your choice is saved in `.state/llm-selection.json`.
 

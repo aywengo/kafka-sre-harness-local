@@ -73,7 +73,7 @@ flowchart TB
 | Slack DMs, @mentions, and thread replies | `outbox/slack-*.md` drafts, `Status: not sent` | You paste a draft back into Slack yourself |
 | Last success time | `.state/schedules.json` | You copy the file somewhere else |
 | Action log, infra and architecture decisions, flags, skill proposals, agent notes | `memory/`, gitignored. Actions are `memory/actions/<YYYY-MM>/log.jsonl` | You copy the directory somewhere else |
-| Model prompt | POST to a loopback `/chat/completions` | `LOCAL_LLM_ALLOW_REMOTE=1` and the URL is not loopback |
+| Model prompt | POST to a loopback `/chat/completions`, or `/v1/messages` for `api: anthropic` | `LOCAL_LLM_ALLOW_REMOTE=1` and the URL is not loopback |
 
 Webhook posts set `redirect: "error"`. The model call does too. Webhook URLs are read from the environment and are not written into the report.
 

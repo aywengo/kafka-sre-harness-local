@@ -11,6 +11,28 @@ export function isLocalModelUrl(raw) {
   return LOOPBACK.has(url.hostname) || url.hostname.endsWith(".localhost");
 }
 
+// Two wire formats. "openai" is /chat/completions, which oMLX, Ollama, llama.cpp
+// and most gateways speak. "anthropic" is the Messages API, which Anthropic and
+// gateways in front of it speak: a model that answers there needs no translation
+// layer. Both are one question and one answer, with no tools.
+export const APIS = ["openai", "anthropic"];
+export const ANTHROPIC_VERSION = "2023-06-01";
+
+// Where a request goes and how it is signed. An Anthropic base URL may or may
+// not end in /v1; the path is the same either way.
+export function modelRequest(api, root, apiKey, kind) {
+  const base = root.replace(/\/$/, "");
+  if (api === "anthropic") {
+    const v1 = /\/v1$/.test(base) ? base : `${base}/v1`;
+    const headers = { "anthropic-version": ANTHROPIC_VERSION };
+    if (apiKey) headers["x-api-key"] = apiKey;
+    return { url: `${v1}/${kind === "chat" ? "messages" : "models"}`, headers };
+  }
+  const headers = {};
+  if (apiKey) headers.authorization = `Bearer ${apiKey}`;
+  return { url: `${base}/${kind === "chat" ? "chat/completions" : "models"}`, headers };
+}
+
 export function stripThinking(text) {
   return text.replace(/<think>[\s\S]*?<\/think>/gi, "").trim();
 }
@@ -36,22 +58,19 @@ export async function summarize(packet, options = {}) {
   const timeoutMs = options.timeoutMs ?? 30_000;
   const systemPrompt = options.systemPrompt ?? process.env.LOCAL_LLM_SYSTEM_PROMPT ?? DEFAULT_SYSTEM_PROMPT;
   const root = baseUrl.replace(/\/$/, "");
-  const headers = { "content-type": "application/json" };
-  if (apiKey) headers.authorization = `Bearer ${apiKey}`;
+  const api = options.api ?? process.env.LOCAL_LLM_API ?? "openai";
+  if (!APIS.includes(api)) return { used: false, text: "", reason: `Unknown model API "${api}". Use one of: ${APIS.join(", ")}.` };
+  const request = modelRequest(api, root, apiKey, "chat");
+  const maxTokens = options.maxTokens ?? 600;
+  const payload = api === "anthropic"
+    ? { model, temperature: 0, max_tokens: maxTokens, system: systemPrompt, messages: [{ role: "user", content: packet }] }
+    : { model, temperature: 0, max_tokens: maxTokens, messages: [{ role: "system", content: systemPrompt }, { role: "user", content: packet }] };
   let response;
   try {
-    response = await fetchImpl(`${root}/chat/completions`, {
+    response = await fetchImpl(request.url, {
       method: "POST",
-      headers,
-      body: JSON.stringify({
-        model,
-        temperature: 0,
-        max_tokens: options.maxTokens ?? 600,
-        messages: [
-          { role: "system", content: systemPrompt },
-          { role: "user", content: packet },
-        ],
-      }),
+      headers: { "content-type": "application/json", ...request.headers },
+      body: JSON.stringify(payload),
       redirect: "error",
       signal: AbortSignal.timeout(timeoutMs),
     });
@@ -63,7 +82,11 @@ export async function summarize(packet, options = {}) {
     return { used: false, text: "", reason: `Local model returned HTTP ${response.status}.` };
   }
   const body = await response.json();
-  const text = stripThinking(body?.choices?.[0]?.message?.content ?? "");
+  // The Messages API answers with a list of blocks; only the text ones are the answer.
+  const raw = api === "anthropic"
+    ? (Array.isArray(body?.content) ? body.content.filter((block) => block?.type === "text").map((block) => block.text ?? "").join("") : "")
+    : body?.choices?.[0]?.message?.content ?? "";
+  const text = stripThinking(raw);
   if (!text) return { used: false, text: "", reason: "Local model returned an empty answer." };
   return { used: true, text, reason: `${model} via ${root}` };
 }

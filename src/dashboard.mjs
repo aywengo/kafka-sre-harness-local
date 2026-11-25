@@ -15,7 +15,7 @@ import { DEFAULT_DEBUG_PREFACE } from "./debug.mjs";
 import { environmentProfile, probeEnv, resolveLlm, summarizeOptions, writeSelection } from "./models.mjs";
 import { loadSlackConfig } from "./slack-source.mjs";
 import { diffFindings, findingCause, groupFamilies, groupFindings, normalizeCause, resourceLabel, resourceNameFrom, resourceQualifier } from "./findings.mjs";
-import { isLocalModelUrl, summarize } from "./llm.mjs";
+import { APIS, isLocalModelUrl, modelRequest, summarize } from "./llm.mjs";
 import { LoopBusyError, readLoopLock, withLoopLock } from "./lock.mjs";
 import {
   appendAck,
@@ -153,14 +153,14 @@ export async function probeModels(env = process.env, fetchImpl = globalThis.fetc
   if (!isLocalModelUrl(baseUrl) && env.LOCAL_LLM_ALLOW_REMOTE !== "1") {
     return { configured: true, reason: "Model URL is not on this machine.", model, present: false, models: [] };
   }
-  const root = baseUrl.replace(/\/$/, "");
-  const apiKey = env.LOCAL_LLM_API_KEY || "";
-  const headers = apiKey ? { authorization: `Bearer ${apiKey}` } : {};
+  const api = APIS.includes(env.LOCAL_LLM_API) ? env.LOCAL_LLM_API : "openai";
+  const remote = !isLocalModelUrl(baseUrl);
+  const request = modelRequest(api, baseUrl, env.LOCAL_LLM_API_KEY || "", "models");
   let models = [];
   let reason = "";
   try {
-    const response = await fetchImpl(`${root}/models`, {
-      headers,
+    const response = await fetchImpl(request.url, {
+      headers: request.headers,
       redirect: "error",
       signal: AbortSignal.timeout(5_000),
     });
@@ -180,6 +180,8 @@ export async function probeModels(env = process.env, fetchImpl = globalThis.fetc
     model,
     present,
     models,
+    api,
+    remote,
   };
 }
 
@@ -192,7 +194,13 @@ export function modelState(models) {
   if (!models?.configured) {
     return { state: "unconfigured", label: "No model configured", detail: models?.reason || "LOCAL_LLM_BASE_URL is unset." };
   }
-  if (models.present) return { state: "ok", label: models.model, detail: "Listed by the model server." };
+  if (models.present) {
+    return {
+      state: "ok",
+      label: models.model,
+      detail: models.remote ? "Listed by the model server. It is not on this machine: what the ✦ buttons send it leaves this machine." : "Listed by the model server.",
+    };
+  }
   return { state: "bad", label: models.model, detail: models.reason || "The configured model is not listed." };
 }
 
