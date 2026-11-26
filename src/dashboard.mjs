@@ -42,7 +42,8 @@ import {
 } from "./memory.mjs";
 import { evaluateSchedules, resolveSchedules } from "./schedule.mjs";
 import { loadFeatures } from "./features.mjs";
-import { exportBrief } from "./briefs.mjs";
+import { exportBrief, exportJournalBrief } from "./briefs.mjs";
+import { AUTO_BRIEF_CHOICES, autoBriefLabel, autoBriefStatus, autoBriefStep, loadAutoBriefDefault, normalizeInterval, startAutoBrief, writeAutoBrief } from "./auto-brief.mjs";
 import { collectKnowledge, readKnowledgeFile, renderKnowledgePage } from "./knowledge-page.mjs";
 import { FRIENDLY_STYLE } from "./style.mjs";
 import { loopProblems } from "./loops.mjs";
@@ -642,6 +643,7 @@ export async function collectStatus(options = {}) {
     features: featureSettings.features,
     featuresError: featureSettings.error,
     stateBrief: await stateBriefStatus(stateBriefPathFor(options), loops),
+    autoBrief: await autoBriefInfo(options, now),
     digests: knowledgeOn ? await digestsStatus(memoryPath, [...new Set(loops.map((loop) => loop.environment))], now) : [],
     slack,
     slackSource,
@@ -831,6 +833,26 @@ async function keepBrief(outboxPath, brief) {
   } catch {
     return "";
   }
+}
+
+// An automatic briefing is kept in the journal, in the folder of the day it was written.
+async function keepJournalBrief(outboxPath, brief) {
+  try {
+    const kept = await exportJournalBrief(outboxPath, brief);
+    return kept.written ? path.basename(kept.file) : "";
+  } catch {
+    return "";
+  }
+}
+
+// Where the auto-brief choice is kept, beside the other state, and what the page is told of it.
+function autoBriefPathFor(paths) {
+  return paths.autoBriefPath || (paths.statePath ? path.join(path.dirname(paths.statePath), "auto-brief.json") : "");
+}
+
+async function autoBriefInfo(paths, now) {
+  const fallback = await loadAutoBriefDefault(featuresPathFor(paths));
+  return autoBriefStatus({ file: autoBriefPathFor(paths), defaultInterval: fallback.interval, defaultError: fallback.error, now });
 }
 
 // Where the dashboard's feature settings are: beside the environments file, unless told.
@@ -1492,6 +1514,7 @@ const DASHBOARD_STYLE = `
     .copy-md-btn { width: 1.6rem; height: 1.6rem; font-size: .62rem; font-weight: 700; letter-spacing: -.03em; flex: none; }
     .state-brief-text { margin: .45rem 0 0; font-size: .92rem; white-space: pre-line; }
     .state-brief-text.stale { color: var(--muted); }
+    .auto-brief { display: flex; flex-wrap: wrap; align-items: center; gap: .3rem .6rem; margin-top: .55rem; font-size: .85rem; }
     .tidy-dialog { width: min(680px, calc(100vw - 2rem)); max-height: 85vh; overflow: auto; }
     .tidy-item { padding: .55rem 0; border-bottom: 1px solid var(--border); }
     .tidy-item textarea { width: 100%; margin-top: .35rem; font: inherit; font-size: .88rem; }
@@ -1610,16 +1633,36 @@ export function renderDashboard(status) {
   const stateBriefBlock = (() => {
     const brief = status.stateBrief;
     const canAsk = status.llm?.available && status.loops.some((row) => row.last);
+    // How often it is written by itself, and what came of the last time. The control is there with a
+    // model, or while a choice is set that cannot be kept for lack of one.
+    const auto = status.autoBrief;
+    const clockOf = (iso) => warsawClock(new Date(iso));
+    const lastText = !auto?.lastResult ? "" : ({
+      written: `last ${clockOf(auto.lastResult.at)}: written`,
+      unchanged: `last ${clockOf(auto.lastResult.at)}: nothing had changed, so none written`,
+      nothing: `last ${clockOf(auto.lastResult.at)}: ${escapeHtml(auto.lastResult.detail || "nothing to brief yet")}`,
+      failed: `<span class="badge badge-bad">failed ${clockOf(auto.lastResult.at)}</span> ${escapeHtml(auto.lastResult.detail)}`,
+    }[auto.lastResult.status] ?? "");
+    const autoLine = !auto ? "" : auto.error
+      ? `<span class="badge badge-bad">dashboard.json is wrong</span> ${escapeHtml(auto.error)}`
+      : auto.interval === "disabled"
+        ? "Off. Press Brief the state when you want one."
+        : !status.llm?.available
+          ? '<span class="badge badge-bad">needs a model</span> nothing can be written without one'
+          : [`${new Date(auto.nextAt).getTime() <= now.getTime() ? "due at the next look" : `next about ${clockOf(auto.nextAt)}`}${auto.fromConfig ? " (from config/dashboard.json)" : ""}`, lastText].filter(Boolean).join(" · ");
+    const autoControl = auto && (status.llm?.available || auto.interval !== "disabled")
+      ? `<div class="auto-brief"><label for="auto-brief-select">Auto-brief</label> <select id="auto-brief-select" aria-label="How often a briefing is written by itself" title="The dashboard writes the briefing by itself this often, only when something has changed, and keeps each in the journal. It runs while the dashboard does.">${AUTO_BRIEF_CHOICES.map((choice) => `<option value="${choice}"${auto.interval === choice ? " selected" : ""}>${escapeHtml(autoBriefLabel(choice))}</option>`).join("")}</select> <span class="dim">${autoLine}</span></div>`
+      : "";
     const button = canAsk
       ? ` <button type="button" class="ai-btn state-brief-btn" title="The model reads what the checks below found, for every environment, and writes a short briefing: which needs a look first, what is new, what is old or unreadable (${escapeHtml(status.llm.how ?? "")}). It can take a minute. It runs only when you press this.">✦ ${brief ? "Brief again" : "Brief the state"}</button>`
       : "";
-    if (!brief && !button) return "";
+    if (!brief && !button && !autoControl) return "";
     const age = brief ? relativeAge(brief.at, now) || brief.at : "";
     const badge = !brief ? "" : brief.fresh
       ? `<span class="badge badge-ok" title="No check has found anything different since this was written.">matches the checks · ${escapeHtml(age)}</span>`
       : `<span class="badge badge-warn" title="A check, an acknowledgement or a loop has changed since this was written. It describes the state at that time.">state has changed since · ${escapeHtml(age)}</span>`;
     const answerMeta = brief ? `Written by a model${brief.model ? ` (${brief.model})` : ""} on ${formatWarsaw(new Date(brief.at))} from the environment checks. The checks are the facts.` : "";
-    return `<div class="state-brief" data-answer data-answer-title="State briefing" data-answer-meta="${escapeHtml(answerMeta)}"><div class="state-brief-head"><strong>Briefing</strong> <span class="dim">written by a model from the checks below${brief?.model ? ` (${escapeHtml(brief.model)})` : ""}; the checks are the facts</span> ${badge}${brief ? COPY_BUTTONS : ""}${button}</div>${brief ? `<p class="state-brief-text${brief.fresh ? "" : " stale"}" data-answer-text>${escapeHtml(brief.text)}</p>` : ""}</div>`;
+    return `<div class="state-brief" data-answer data-answer-title="State briefing" data-answer-meta="${escapeHtml(answerMeta)}"><div class="state-brief-head"><strong>Briefing</strong> <span class="dim">written by a model from the checks below${brief?.model ? ` (${escapeHtml(brief.model)})` : ""}; the checks are the facts</span> ${badge}${brief ? COPY_BUTTONS : ""}${button}</div>${brief ? `<p class="state-brief-text${brief.fresh ? "" : " stale"}" data-answer-text>${escapeHtml(brief.text)}</p>` : ""}${autoControl}</div>`;
   })();
 
   const FINDINGS_SHOWN = 50;
@@ -2539,20 +2582,21 @@ export function renderDashboard(status) {
     // The model dropdown. A swap would close it, so updates wait while it has focus.
     let modelFocused = false;
     document.addEventListener("focusin", (event) => {
-      if (event.target && event.target.id === "model-select" && !modelFocused) { modelFocused = true; beginAction(); }
+      if (event.target && (event.target.id === "model-select" || event.target.id === "auto-brief-select") && !modelFocused) { modelFocused = true; beginAction(); }
     });
     document.addEventListener("focusout", (event) => {
-      if (event.target && event.target.id === "model-select" && modelFocused) { modelFocused = false; endAction(); }
+      if (event.target && (event.target.id === "model-select" || event.target.id === "auto-brief-select") && modelFocused) { modelFocused = false; endAction(); }
     });
     document.addEventListener("change", async (event) => {
       const select = event.target;
-      if (!select || select.id !== "model-select") return;
+      if (!select || (select.id !== "model-select" && select.id !== "auto-brief-select")) return;
+      const auto = select.id === "auto-brief-select";
       select.disabled = true;
       try {
-        const { response, result } = await postJson("/api/llm", { name: select.value });
+        const { response, result } = auto ? await postJson("/api/auto-brief", { interval: select.value }) : await postJson("/api/llm", { name: select.value });
         if (!response.ok || !result.ok) throw new Error(result.reason || \`HTTP \${response.status}\`);
       } catch (error) {
-        window.alert(\`Could not change the model: \${error.message}\`);
+        window.alert(\`Could not change the \${auto ? "auto-brief" : "model"}: \${error.message}\`);
       } finally {
         select.disabled = false;
         select.blur();
@@ -2646,6 +2690,30 @@ export function createDashboardServer(options) {
       modelBusy = false;
     }
   };
+  // The state briefing, written from the checks the page shows, by the button (auto: false) or by the
+  // timer (auto: true). The timer's skips a briefing when nothing has changed since the last, and keeps
+  // what it writes in the journal; the button's always writes, and keeps it in outbox/briefs.
+  const makeStateBrief = ({ auto }) => withModel(async () => {
+    const profile = await modelForTask(paths, options.env ?? process.env);
+    const now = options.now?.() ?? new Date();
+    const status = await collectStatus({ ...paths, now, env: options.env, fetchImpl: options.fetchImpl, startedAt });
+    if (status.loops.length === 0) throw Object.assign(new Error("No environments are loaded, so there is nothing to brief."), { status: 400 });
+    if (!hasChecks(status.loops)) throw Object.assign(new Error("Nothing has been checked yet, so there is nothing to brief."), { status: 400 });
+    const fingerprint = stateFingerprint(status.loops);
+    if (auto) {
+      const stored = await readStateBrief(stateBriefPathFor(paths));
+      if (stored && stored.fingerprint === fingerprint) return { skipped: "unchanged" };
+    }
+    const running = status.loopLock ? `${status.loopLock.owner}${status.loopLock.environment ? ` on ${status.loopLock.environment}` : ""}` : "";
+    const answer = await summarize(statePacket(status.loops, { now, running }), taskModelOptions(profile, { systemPrompt: STATE_BRIEF_SYSTEM_PROMPT, maxTokens: 500, fetchImpl: options.fetchImpl }));
+    if (!answer.used || !answer.text.trim()) throw Object.assign(new Error(answer.reason || "The model did not answer."), { status: 502 });
+    const saved = await writeStateBrief(stateBriefPathFor(paths), { text: answer.text, fingerprint, model: profile.model, now });
+    const file = auto
+      ? await keepJournalBrief(paths.outboxPath, { at: saved.at, text: saved.text, model: saved.model, every: (await autoBriefInfo(paths, now)).interval })
+      : await keepBrief(paths.outboxPath, { kind: "state", at: saved.at, text: saved.text, model: saved.model });
+    return { text: saved.text, at: saved.at, model: saved.model, file };
+  });
+
   const server = http.createServer(async (req, res) => {
     try {
       const url = new URL(req.url || "/", `http://${host}`);
@@ -3090,24 +3158,27 @@ export function createDashboardServer(options) {
       if (req.method === "POST" && url.pathname === "/api/state-brief") {
         try {
           await readJsonBody(req, MAX_BODY_BYTES);
-          const result = await withModel(async () => {
-            const profile = await modelForTask(paths, options.env ?? process.env);
-            const now = options.now?.() ?? new Date();
-            const status = await collectStatus({ ...paths, now, env: options.env, fetchImpl: options.fetchImpl, startedAt });
-            if (status.loops.length === 0) throw Object.assign(new Error("No environments are loaded, so there is nothing to brief."), { status: 400 });
-            if (!hasChecks(status.loops)) throw Object.assign(new Error("Nothing has been checked yet, so there is nothing to brief."), { status: 400 });
-            const running = status.loopLock ? `${status.loopLock.owner}${status.loopLock.environment ? ` on ${status.loopLock.environment}` : ""}` : "";
-            const answer = await summarize(statePacket(status.loops, { now, running }), taskModelOptions(profile, { systemPrompt: STATE_BRIEF_SYSTEM_PROMPT, maxTokens: 500, fetchImpl: options.fetchImpl }));
-            if (!answer.used || !answer.text.trim()) throw Object.assign(new Error(answer.reason || "The model did not answer."), { status: 502 });
-            const saved = await writeStateBrief(stateBriefPathFor(paths), { text: answer.text, fingerprint: stateFingerprint(status.loops), model: profile.model, now });
-            const file = await keepBrief(paths.outboxPath, { kind: "state", at: saved.at, text: saved.text, model: saved.model });
-            return { text: saved.text, at: saved.at, model: saved.model, file };
-          });
+          const result = await makeStateBrief({ auto: false });
           res.writeHead(200, { "content-type": "application/json" });
           res.end(JSON.stringify({ ok: true, ...result }));
         } catch (error) {
           res.writeHead(error.status ?? 400, { "content-type": "application/json" });
           res.end(JSON.stringify({ ok: false, reason: error.message || "could not write the briefing" }));
+        }
+        return;
+      }
+      if (req.method === "POST" && url.pathname === "/api/auto-brief") {
+        try {
+          const body = await readJsonBody(req, MAX_BODY_BYTES);
+          const interval = normalizeInterval(body.interval);
+          const file = autoBriefPathFor(paths);
+          if (!file) throw new Error("There is nowhere to keep the choice.");
+          await writeAutoBrief(file, { interval });
+          res.writeHead(200, { "content-type": "application/json" });
+          res.end(JSON.stringify({ ok: true, interval, label: autoBriefLabel(interval) }));
+        } catch (error) {
+          res.writeHead(error.status ?? 400, { "content-type": "application/json" });
+          res.end(JSON.stringify({ ok: false, reason: error.message || "could not change the auto-brief" }));
         }
         return;
       }
@@ -3259,6 +3330,33 @@ export function createDashboardServer(options) {
       res.end(error.message || "error");
     }
   });
+
+  // Auto-brief: look at the clock every half minute, and write a briefing when one is due. It stops with the server.
+  const autoBrief = startAutoBrief({
+    tickMs: options.autoBriefTickMs ?? 30_000,
+    onError: () => {},
+    step: async () => {
+      const now = options.now?.() ?? new Date();
+      const fallback = await loadAutoBriefDefault(featuresPathFor(paths));
+      await autoBriefStep({
+        now,
+        file: autoBriefPathFor(paths),
+        defaultInterval: fallback.interval,
+        generate: async () => {
+          try {
+            const result = await makeStateBrief({ auto: true });
+            if (result.skipped) return { status: "unchanged", detail: "Nothing has changed since the last briefing." };
+            return { status: "written", detail: result.file ? `Kept in the journal as ${result.file}.` : "" };
+          } catch (error) {
+            if (error.status === 409) return { status: "busy", detail: error.message };
+            if (/Nothing has been checked yet|No environments are loaded/.test(error.message)) return { status: "nothing", detail: error.message.replace(/, so there is nothing to brief\.$/, ".") };
+            return { status: "failed", detail: error.message || "could not write the briefing" };
+          }
+        },
+      });
+    },
+  });
+  server.on("close", () => autoBrief.stop());
   return server;
 }
 

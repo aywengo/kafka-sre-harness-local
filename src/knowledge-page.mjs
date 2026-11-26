@@ -1,5 +1,7 @@
 import { readdir, readFile } from "node:fs/promises";
 import path from "node:path";
+import { warsawClock } from "./time.mjs";
+import { JOURNAL_BRIEF_NAME } from "./briefs.mjs";
 import { loadRunbooks } from "./runbooks.mjs";
 import { listOpenFlags, listPendingProposals, NOTE_STATES, PROTECTED_SKILLS, readNotes } from "./memory.mjs";
 
@@ -88,7 +90,9 @@ export async function collectKnowledge({ memoryPath, outboxPath, skillsDirs = []
       for (const entry of inside.filter((item) => item.isDirectory()).sort((left, right) => left.name.localeCompare(right.name))) {
         if ((await names(path.join(root, day, entry.name))).some((file) => file.name === "brief.md")) envs.push(entry.name);
       }
-      journal.push({ day, hasAll, environments: envs });
+      // The briefings the dashboard wrote by itself that day, oldest first.
+      const briefs = (await names(path.join(root, day, "briefs"))).filter((entry) => entry.isFile() && JOURNAL_BRIEF_NAME.test(entry.name)).map((entry) => entry.name).sort();
+      journal.push({ day, hasAll, environments: envs, briefs });
     }
   }
   const briefs = outboxPath
@@ -105,6 +109,11 @@ export async function collectKnowledge({ memoryPath, outboxPath, skillsDirs = []
 // A journal or brief file the page may show: a strict list of shapes, then a check that the
 // resolved path is still inside the folder it belongs to.
 const JOURNAL_FILE = /^(\d{4}-\d{2}-\d{2})(?:\/([A-Za-z0-9][A-Za-z0-9._-]*))?\/brief\.md$/;
+const JOURNAL_BRIEFING = /^(\d{4}-\d{2}-\d{2})\/briefs\/([0-9T-]+Z-state\.md)$/;
+const clockOfName = (name) => {
+  const [, date, hh, mm, ss, ms] = JOURNAL_BRIEF_NAME.exec(name);
+  return warsawClock(new Date(`${date}T${hh}:${mm}:${ss}.${ms}Z`));
+};
 const BRIEF_FILE = /^[A-Za-z0-9][A-Za-z0-9._-]*\.md$/;
 
 export async function readKnowledgeFile({ outboxPath, kind, rel }) {
@@ -114,10 +123,12 @@ export async function readKnowledgeFile({ outboxPath, kind, rel }) {
   let root;
   let title;
   if (kind === "journal") {
-    const match = JOURNAL_FILE.exec(text);
-    if (!match || match[2] === "..") throw fail(400, "That is not a journal file.");
+    const briefing = JOURNAL_BRIEFING.exec(text);
+    const match = briefing ? null : JOURNAL_FILE.exec(text);
+    if (briefing && !JOURNAL_BRIEF_NAME.test(briefing[2])) throw fail(400, "That is not a journal file.");
+    if (!briefing && (!match || match[2] === "..")) throw fail(400, "That is not a journal file.");
     root = path.join(outboxPath, "journal");
-    title = `Journal ${match[1]}${match[2] ? ` · ${match[2]}` : " · all environments"}`;
+    title = briefing ? `Journal ${briefing[1]} · briefing at ${clockOfName(briefing[2])}` : `Journal ${match[1]}${match[2] ? ` · ${match[2]}` : " · all environments"}`;
   } else if (kind === "briefs") {
     if (!BRIEF_FILE.test(text) || text.includes("..")) throw fail(400, "That is not a briefing file.");
     root = path.join(outboxPath, "briefs");
@@ -270,7 +281,7 @@ export function renderKnowledgePage(data, { style, now = new Date() }) {
 
   const link = (kind, rel, label) => `<a href="/knowledge/file?kind=${kind}&amp;path=${encodeURIComponent(rel)}">${escapeHtml(label)}</a>`;
   const journalRows = data.journal.length
-    ? data.journal.map((day) => `<li><strong>${escapeHtml(day.day)}</strong> ${day.hasAll ? link("journal", `${day.day}/brief.md`, "all environments") : ""}${day.environments.map((name) => ` · ${link("journal", `${day.day}/${name}/brief.md`, name)}`).join("")}</li>`).join("")
+    ? data.journal.map((day) => `<li><strong>${escapeHtml(day.day)}</strong> ${day.hasAll ? link("journal", `${day.day}/brief.md`, "all environments") : ""}${day.environments.map((name) => ` · ${link("journal", `${day.day}/${name}/brief.md`, name)}`).join("")}${day.briefs?.length ? ` · <span class="dim">automatic briefings:</span> ${day.briefs.map((name) => link("journal", `${day.day}/briefs/${name}`, clockOfName(name))).join(", ")}` : ""}</li>`).join("")
     : '<li class="dim">No journal yet. <code>node src/cli.mjs journal</code> writes today\'s.</li>';
   const briefRows = data.briefs.length
     ? data.briefs.map((name) => `<li>${link("briefs", name, name.replace(/\.md$/, ""))}</li>`).join("")

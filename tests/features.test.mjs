@@ -44,4 +44,6 @@ test("the shipped config/dashboard.example.json is valid and has everything off"
   const value = JSON.parse(await readFile(new URL("../config/dashboard.example.json", import.meta.url), "utf8"));
   assert.deepEqual(normalizeFeatures(value), { knowledge: false });
   assert.deepEqual(Object.keys(value.features), FEATURE_NAMES, "it lists every feature there is");
+  const { normalizeInterval } = await import("../src/auto-brief.mjs");
+  assert.equal(normalizeInterval(value.autoBrief), "disabled", "and starts auto-brief off, with a value that is one of the choices");
 });

@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
-import { briefFileName, briefMarkdown, environmentBriefDoc, exportBrief, stamp, stateBriefDoc } from "../src/briefs.mjs";
+import { briefFileName, briefMarkdown, environmentBriefDoc, exportBrief, exportJournalBrief, JOURNAL_BRIEF_NAME, stamp, stateBriefDoc } from "../src/briefs.mjs";
 import { writeDigest } from "../src/memory.mjs";
 import { writeStateBrief } from "../src/state-brief.mjs";
 
@@ -87,4 +87,26 @@ test("briefs export keeps what is already kept, once, and says what it did", asy
   assert.equal((second.stdout.match(/^already there  /gm) ?? []).length, 3, "the second run adds nothing");
   assert.equal((await readdir(path.join(outbox, "briefs"))).length, 3);
   assert.match(spawnSync(process.execPath, ["src/cli.mjs", "briefs", "nope"], { cwd: root, encoding: "utf8" }).stderr, /takes one subcommand: export/);
+});
+
+test("a briefing written by itself is kept in the journal, in the folder of its Warsaw day, and never overwritten", async () => {
+  const outbox = await mkdtemp(path.join(tmpdir(), "kafka-sre-jbrief-"));
+  const first = await exportJournalBrief(outbox, { at: "2026-11-26T09:49:16.123Z", text: "stg needs a look.", model: "m1", every: "15m" });
+  assert.equal(first.written, true);
+  assert.equal(first.file, path.join(outbox, "journal", "2026-11-26", "briefs", "2026-11-26T09-49-16-123Z-state.md"));
+  assert.equal(JOURNAL_BRIEF_NAME.test("2026-11-26T09-49-16-123Z-state.md"), true);
+  assert.equal(await readFile(first.file, "utf8"), "# State briefing\n\nstg needs a look.\n\n*Written by a model (m1), automatically (every 15 min), on 2026-11-26T10:49:16.123+01:00 Europe/Warsaw from the environment checks. The checks are the facts.*\n");
+
+  // 23:30 UTC on the 25th is half past midnight on the 26th in Warsaw: the 26th's folder.
+  const late = await exportJournalBrief(outbox, { at: "2026-11-25T23:30:00.000Z", text: "late." });
+  assert.equal(path.basename(path.dirname(path.dirname(late.file))), "2026-11-26");
+  assert.match(await readFile(late.file, "utf8"), /\*Written by a model, automatically, on 2026-11-26T00:30:00\.000\+01:00 Europe\/Warsaw/, "no model name and no interval: nothing is made up");
+
+  // The same moment is the same file: left alone. Nothing to keep, or nowhere, is said.
+  await writeFile(first.file, "edited\n", "utf8");
+  assert.deepEqual([(await exportJournalBrief(outbox, { at: "2026-11-26T09:49:16.123Z", text: "x" })).written, await readFile(first.file, "utf8")], [false, "edited\n"]);
+  assert.equal((await exportJournalBrief(outbox, { at: AT, text: "  " })).written, false);
+  assert.match((await exportJournalBrief("", { at: AT, text: "x" })).reason, /no outbox/);
+  assert.deepEqual((await readdir(path.join(outbox, "journal", "2026-11-26", "briefs"))).sort(), ["2026-11-25T23-30-00-000Z-state.md", "2026-11-26T09-49-16-123Z-state.md"]);
+  assert.equal(JOURNAL_BRIEF_NAME.test("2026-11-26T09-49-16-123Z-env-stg.md"), false, "an environment's brief is not one of these");
 });

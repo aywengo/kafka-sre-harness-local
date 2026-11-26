@@ -1,9 +1,10 @@
 import { createHash } from "node:crypto";
-import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
+import { mkdir, readdir, readFile, rename, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { diffFindings, extractFindings, findingKey, groupFindings, resourceLabel } from "./findings.mjs";
 import { memoryPaths, noteId, noteLifecycle, parseAgentNotes, readActionsSince, readAgent, readJournal, readNoteEvents } from "./memory.mjs";
 import { FRIENDLY_STYLE } from "./style.mjs";
+import { JOURNAL_BRIEFS_DIR, JOURNAL_BRIEF_NAME } from "./briefs.mjs";
 import { dayBounds, warsawClock } from "./time.mjs";
 
 // A journal of each day, kept as files:
@@ -77,7 +78,7 @@ const digest = (value) => createHash("sha256").update(JSON.stringify(value)).dig
 // A file is kept while its facts and the way they are written are the same. Change what the
 // files look like (a heading, a line's wording) and raise this, so every file is written again
 // the next time it is looked at, rather than keeping the old wording until its facts change.
-export const JOURNAL_FORMAT = 3;
+export const JOURNAL_FORMAT = 4;
 export const fingerprint = (facts) => digest({ format: JOURNAL_FORMAT, facts });
 
 // What the harness recorded about one environment on one day.
@@ -183,13 +184,18 @@ function noteLife(notes, noteEvents, day, inScope) {
 }
 
 // What was recorded for all environments at once, on that day.
-export function collectGlobalDay({ day, notes = [], noteEvents = [], decisions = [] }) {
+export function collectGlobalDay({ day, notes = [], noteEvents = [], decisions = [], briefNames = [] }) {
   const { start, end } = dayBounds(day);
   const life = noteLife(notes, noteEvents, day, (row) => !row.environment);
   const unscoped = (rows) => rows.filter((row) => !row.environment && Date.parse(row.at) >= start.getTime() && Date.parse(row.at) < end.getTime());
   return {
     notes: life.events,
     notesOpen: life.open,
+    // The automatic briefings kept for the day, by the time in their names.
+    briefs: briefNames.filter((name) => JOURNAL_BRIEF_NAME.test(name)).sort().map((name) => {
+      const [, date, hh, mm, ss, ms] = JOURNAL_BRIEF_NAME.exec(name);
+      return { at: `${date}T${hh}:${mm}:${ss}.${ms}Z`, name };
+    }),
     decisions: unscoped(decisions).map((row) => ({ at: row.at, title: oneLine(row.title, 200), decision: oneLine(row.decision, 400), because: oneLine(row.because, 400) })),
   };
 }
@@ -300,6 +306,10 @@ export function renderAllDay({ day, environments, global }, summary = null) {
     "",
   ];
   if (global.decisions.length) out.push("## Decisions for all environments", "", ...global.decisions.map(decisionLine), "");
+  if (global.briefs?.length) {
+    out.push(`## State briefings (${global.briefs.length})`, "", "*Written by a model, automatically, while the dashboard was running; each is a file of its own.*", "",
+      ...global.briefs.map((row) => `- ${clock(row.at)} [${row.name}](${JOURNAL_BRIEFS_DIR}/${row.name})`), "");
+  }
   out.push(marker({ day, environments, global }, summary).trimEnd(), "");
   return out.join("\n");
 }
@@ -343,7 +353,7 @@ async function writeFileAtomic(file, text) {
 }
 
 export function isEmptyDay({ environments, global }) {
-  return global.notes.length === 0 && global.decisions.length === 0 && environments.every((facts) => (
+  return global.notes.length === 0 && global.decisions.length === 0 && (global.briefs?.length ?? 0) === 0 && environments.every((facts) => (
     facts.checks.total === 0 && facts.newFindings.length === 0 && facts.resolved.length === 0 && facts.acks.length === 0
     && facts.notes.length === 0 && facts.decisions.length === 0 && facts.checks.alerts.length === 0
   ));
@@ -364,6 +374,12 @@ export async function writeJournalDay({ outbox, memoryPath, environments, day, r
   const wantModel = typeof summarize === "function";
   const root = path.join(outbox, JOURNAL_DIR, day);
   const results = [];
+  let briefNames = [];
+  try {
+    briefNames = (await readdir(path.join(root, JOURNAL_BRIEFS_DIR))).filter((name) => JOURNAL_BRIEF_NAME.test(name));
+  } catch (error) {
+    if (error?.code !== "ENOENT") throw error;
+  }
 
   const decide = async (file, facts, packet, render, kind) => {
     const existing = await readExisting(file);
@@ -385,7 +401,7 @@ export async function writeJournalDay({ outbox, memoryPath, environments, day, r
 
   const collected = [];
   for (const environment of environments) collected.push(await collectEnvironmentDay({ environment, day, actions, acks, notes, noteEvents, decisions, readFindings }));
-  const all = { day, environments: collected, global: collectGlobalDay({ day, notes, noteEvents, decisions }) };
+  const all = { day, environments: collected, global: collectGlobalDay({ day, notes, noteEvents, decisions, briefNames }) };
   // A day on which nothing at all was recorded (the harness was not running yet) has no journal.
   if (skipIfEmpty && isEmptyDay(all)) return [];
   for (const facts of collected) {

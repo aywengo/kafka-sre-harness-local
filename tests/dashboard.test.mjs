@@ -1884,7 +1884,7 @@ test("no route answers a page on another origin or a rebinding host", async () =
   });
   try {
     const body = { environment: "stg", key: lines.key, cluster: "stg", kind: "gap", title: "t", detail: "d", reason: "r", file: "slack-A1-1.md" };
-    for (const route of ["/api/ack", "/api/unack", "/api/note", "/api/dismiss", "/api/llm", "/api/curate", "/api/suggest-note", "/api/agent", "/api/state-brief", "/api/digest", "/api/tidy-notes", "/api/tidy-apply", "/api/review", "/api/check", "/api/connect", "/api/bundle", "/api/dig", "/api/debug"]) {
+    for (const route of ["/api/ack", "/api/unack", "/api/note", "/api/dismiss", "/api/llm", "/api/curate", "/api/suggest-note", "/api/agent", "/api/auto-brief", "/api/state-brief", "/api/digest", "/api/tidy-notes", "/api/tidy-apply", "/api/review", "/api/check", "/api/connect", "/api/bundle", "/api/dig", "/api/debug"]) {
       assert.equal(await post(route, body), 403, `${route} refuses a page on another origin`);
     }
     // Nothing happened: no acknowledgement, no note.
@@ -3106,5 +3106,161 @@ test("a note can be saved from the page with an until, and the page says when it
     const bad = await post("/api/note", { environment: "stg", text: "x", until: "someday" });
     assert.equal(bad.status, 400);
     assert.match(bad.body.reason, /is a day, YYYY-MM-DD/);
+  });
+});
+
+const waitFor = async (check, what, ms = 4000) => {
+  const end = Date.now() + ms;
+  for (;;) {
+    const value = await check();
+    if (value) return value;
+    if (Date.now() > end) assert.fail(`timed out waiting for ${what}`);
+    await new Promise((resolve) => setTimeout(resolve, 15));
+  }
+};
+
+test("the dashboard writes the state briefing by itself on the interval chosen, only when something changed, and keeps each in the journal", async () => {
+  const { paths } = await bundleFixture();
+  const journalBriefs = path.join(paths.outboxPath, "journal", "2026-11-20", "briefs");
+  const list = async () => (await readdirFile(journalBriefs).catch(() => [])).sort();
+  const autoFile = path.join(path.dirname(paths.statePath), "auto-brief.json");
+  const lastResult = async () => JSON.parse(await readFileRaw(autoFile, "utf8").catch(() => "{}")).lastResult ?? null;
+  let clock = new Date(NOW);
+  const model = stubModelServer({ answer: "stg needs a look first. Everything else is as the cards say." });
+  await withDashboard(paths, { env: MODEL_ENV, fetchImpl: model.fetchImpl, autoBriefTickMs: 15, now: () => clock }, async ({ post, page }) => {
+    // Disabled to begin with: the model is not asked, however long the timer runs.
+    await new Promise((resolve) => setTimeout(resolve, 120));
+    assert.equal(model.calls.length, 0);
+    assert.match(await page(), /<select id="auto-brief-select"[^>]*>[\s\S]*<option value="disabled" selected>Disabled<\/option>/);
+    assert.match(await page(), /Off\. Press Brief the state when you want one\./);
+
+    // Choosing 5 minutes: it writes the first at once, since it never has.
+    const chosen = await post("/api/auto-brief", { interval: "5m" });
+    assert.deepEqual([chosen.status, chosen.body.interval, chosen.body.label], [200, "5m", "5 min"]);
+    const first = await waitFor(async () => (await list())[0], "the first briefing");
+    assert.equal(first, "2026-11-20T18-00-00-000Z-state.md", "named by the moment it was written, in the folder of that Warsaw day");
+    const text = await readFileRaw(path.join(journalBriefs, first), "utf8");
+    assert.match(text, /^# State briefing\n\nstg needs a look first\. Everything else is as the cards say\.\n\n\*Written by a model \(stub\), automatically \(every 5 min\), on 2026-11-20T19:00:00\.000\+01:00 Europe\/Warsaw from the environment checks\. The checks are the facts\.\*\n$/);
+    assert.equal(model.calls.length, 1);
+    assert.equal(model.calls[0].body.messages[0].content, STATE_BRIEF_SYSTEM_PROMPT, "the same briefing the button writes");
+    await waitFor(async () => (await lastResult())?.status === "written", "the result to be kept");
+    assert.match(await readFileRaw(path.join(path.dirname(paths.statePath), "state-brief.json"), "utf8"), /stg needs a look first/, "the page's briefing is this one");
+    await assert.rejects(() => readdirFile(path.join(paths.outboxPath, "briefs")), /ENOENT/, "automatic ones go to the journal, not to outbox/briefs");
+
+    // The page says what it is doing.
+    const shown = await page();
+    assert.match(shown, /<option value="5m" selected>5 min<\/option>/);
+    assert.match(shown, /next about 19:0\d · last 19:00: written/);
+
+    // Five minutes on and nothing has changed: it looks, finds the state the same, and writes nothing.
+    clock = new Date(NOW.getTime() + 6 * 60_000);
+    await waitFor(async () => (await lastResult())?.status === "unchanged", "an unchanged look");
+    assert.equal(model.calls.length, 1, "the model was not asked");
+    assert.deepEqual(await list(), [first]);
+    assert.match(await page(), /last 19:06: nothing had changed, so none written/);
+
+    // A check finds something different: the next one writes a second briefing.
+    const report = path.join(paths.outboxPath, "stg-strimzi-health-1900.md");
+    await writeFile(report, ["## Findings", "", `- ${inConnect("vt77-q", "east-connect", "other")}`, "", "## Not checked", ""].join("\n"), "utf8");
+    const log = path.join(paths.memoryPath, "actions", "2026-11", "log.jsonl");
+    await writeFile(log, `${await readFileRaw(log, "utf8")}${JSON.stringify({ at: "2026-11-20T18:07:00.000Z", kind: "tick", source: "cli", environment: "stg", ok: true, summary: "strimzi-health live findings 1", ref: report })}\n`, "utf8");
+    clock = new Date(NOW.getTime() + 12 * 60_000);
+    const second = await waitFor(async () => (await list()).find((name) => name !== first), "a second briefing");
+    assert.equal(second, "2026-11-20T18-12-00-000Z-state.md");
+    assert.equal(model.calls.length, 2);
+    assert.deepEqual(await list(), [first, second], "the first is kept, untouched");
+
+    // Turned off: a day on, nothing is written.
+    assert.equal((await post("/api/auto-brief", { interval: "disabled" })).status, 200);
+    clock = new Date(NOW.getTime() + 24 * 3_600_000);
+    await new Promise((resolve) => setTimeout(resolve, 150));
+    assert.equal(model.calls.length, 2);
+    assert.deepEqual(await list(), [first, second]);
+  });
+});
+
+test("a choice is refused when it is not one of the ones offered, and every one offered is accepted", async () => {
+  const { paths } = await bundleFixture();
+  const model = stubModelServer();
+  await withDashboard(paths, { env: MODEL_ENV, fetchImpl: model.fetchImpl, autoBriefTickMs: 3_600_000 }, async ({ post }) => {
+    for (const bad of ["2h", "", "always", null, 5]) {
+      const response = await post("/api/auto-brief", { interval: bad });
+      assert.equal(response.status, 400, String(bad));
+      assert.match(response.body.reason, /Auto-brief is one of: disabled, 5m, 15m, 30m, 1h, 3h, 6h, 12h, 1d\./);
+    }
+    for (const choice of ["5m", "15m", "30m", "1h", "3h", "6h", "12h", "1d", "disabled"]) assert.equal((await post("/api/auto-brief", { interval: choice })).status, 200, choice);
+  });
+});
+
+test("a model in use is not an attempt: the briefing waits for it, then sees that nothing has changed", async () => {
+  const { paths } = await bundleFixture();
+  const autoFile = path.join(path.dirname(paths.statePath), "auto-brief.json");
+  let open;
+  const gate = new Promise((resolve) => { open = resolve; });
+  const model = stubModelServer({ answer: "stg needs a look.", gate });
+  await withDashboard(paths, { env: MODEL_ENV, fetchImpl: model.fetchImpl, autoBriefTickMs: 15 }, async ({ post }) => {
+    // The person presses Brief the state, and the model is held mid-answer.
+    const manual = post("/api/state-brief", {});
+    await waitFor(() => model.calls.length === 1, "the model to be asked");
+    assert.equal((await post("/api/auto-brief", { interval: "5m" })).status, 200);
+    await new Promise((resolve) => setTimeout(resolve, 200));
+    const busy = JSON.parse(await readFileRaw(autoFile, "utf8"));
+    assert.equal(busy.lastAttemptAt, undefined === busy.lastAttemptAt ? undefined : "", "being busy was not an attempt");
+    assert.equal(model.calls.length, 1, "and nothing else was asked of it");
+    open();
+    assert.equal((await manual).status, 200);
+    // Now it is free: the look finds the briefing the person just had written still matches, and writes none.
+    const done = await waitFor(async () => { const value = JSON.parse(await readFileRaw(autoFile, "utf8")); return value.lastResult?.status === "unchanged" ? value : null; }, "the look that follows");
+    assert.equal(model.calls.length, 1);
+    assert.match(done.lastResult.detail, /Nothing has changed since the last briefing/);
+  });
+});
+
+test("with no model the timer says so and does not try again until the next interval", async () => {
+  const { paths } = await bundleFixture();
+  const autoFile = path.join(path.dirname(paths.statePath), "auto-brief.json");
+  await writeFile(autoFile, JSON.stringify({ interval: "1h" }), "utf8");
+  await withDashboard(paths, { env: {}, fetchImpl: async () => { throw new Error("quiet"); }, autoBriefTickMs: 15 }, async ({ page }) => {
+    const failed = await waitFor(async () => { const value = JSON.parse(await readFileRaw(autoFile, "utf8")); return value.lastResult?.status === "failed" ? value : null; }, "a failed look");
+    assert.match(failed.lastResult.detail, /No model is configured/);
+    const stamp = failed.lastAttemptAt;
+    await new Promise((resolve) => setTimeout(resolve, 150));
+    assert.equal(JSON.parse(await readFileRaw(autoFile, "utf8")).lastAttemptAt, stamp, "not every look");
+    const html = await page();
+    assert.match(html, /<span class="badge badge-bad">needs a model<\/span> nothing can be written without one/);
+    assert.match(html, /<option value="1h" selected>1 hour<\/option>/, "the choice is shown while there is no model, so it can be seen and changed");
+  });
+  // With nothing chosen and no model, the control is not offered at all.
+  const { paths: bare } = await bundleFixture();
+  await withDashboard(bare, { env: {}, fetchImpl: async () => { throw new Error("quiet"); }, autoBriefTickMs: 3_600_000 }, async ({ page }) => {
+    assert.equal((await page()).includes('id="auto-brief-select"'), false);
+  });
+});
+
+test("the config can start auto-brief at an interval, a choice on the page beats it, and a mistake there is shown", async () => {
+  const { paths } = await bundleFixture();
+  const dashboardFile = path.join(path.dirname(paths.configPath), "dashboard.json");
+  await writeFile(dashboardFile, JSON.stringify({ features: { knowledge: true }, autoBrief: "30m" }), "utf8");
+  const model = stubModelServer({ answer: "stg needs a look." });
+  await withDashboard(paths, { env: MODEL_ENV, fetchImpl: model.fetchImpl, autoBriefTickMs: 3_600_000 }, async ({ post, page }) => {
+    assert.match(await page(), /<option value="30m" selected>30 min<\/option>[\s\S]*\(from config\/dashboard\.json\)/);
+    await post("/api/auto-brief", { interval: "disabled" });
+    const chosen = await page();
+    assert.match(chosen, /<option value="disabled" selected>Disabled<\/option>/);
+    assert.equal(chosen.includes("(from config/dashboard.json)"), false, "the page's choice is the one that counts");
+    await writeFile(dashboardFile, JSON.stringify({ autoBrief: "2h" }), "utf8");
+    assert.match(await page(), /<span class="badge badge-bad">dashboard\.json is wrong<\/span> dashboard config &quot;autoBrief&quot; is wrong\. Auto-brief is one of/);
+  });
+});
+
+test("the auto-brief dropdown is wired in the page script, and keeps its list open while it has focus", async () => {
+  const { paths } = await bundleFixture();
+  await withDashboard(paths, { env: MODEL_ENV, fetchImpl: stubModelServer().fetchImpl, autoBriefTickMs: 3_600_000 }, async ({ page }) => {
+    const html = await page();
+    const options = [...html.match(/<select id="auto-brief-select"[\s\S]*?<\/select>/)[0].matchAll(/<option value="([^"]+)"[^>]*>([^<]+)<\/option>/g)].map((m) => [m[1], m[2]]);
+    assert.deepEqual(options, [["disabled", "Disabled"], ["5m", "5 min"], ["15m", "15 min"], ["30m", "30 min"], ["1h", "1 hour"], ["3h", "3 hours"], ["6h", "6 hours"], ["12h", "12 hours"], ["1d", "1 day"]]);
+    const script = [...html.matchAll(/<script>([\s\S]*?)<\/script>/g)].map((m) => m[1]).join("\n");
+    new Function(script);
+    for (const needle of ['"/api/auto-brief"', 'select.id !== "auto-brief-select"', 'event.target.id === "auto-brief-select"', "Could not change the"]) assert.equal(script.includes(needle), true, needle);
   });
 });

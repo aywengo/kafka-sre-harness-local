@@ -77,6 +77,8 @@ async function fill(paths) {
   await writeFile(path.join(paths.outboxPath, "journal", "2026-11-26", "brief.md"), "# All environments: 2026-11-26\n\nA <b>day</b>.\n", "utf8");
   await writeFile(path.join(paths.outboxPath, "journal", "2026-11-26", "stg", "brief.md"), "# stg: 2026-11-26\n", "utf8");
   await writeFile(path.join(paths.outboxPath, "journal", "2026-11-25", "brief.md"), "# All environments: 2026-11-25\n", "utf8");
+  await mkdir(path.join(paths.outboxPath, "journal", "2026-11-26", "briefs"), { recursive: true });
+  await writeFile(path.join(paths.outboxPath, "journal", "2026-11-26", "briefs", "2026-11-26T09-49-16-123Z-state.md"), "# State briefing\n\nAn <b>automatic</b> one.\n", "utf8");
   await mkdir(path.join(paths.outboxPath, "briefs"), { recursive: true });
   await writeFile(path.join(paths.outboxPath, "briefs", "2026-11-26T09-49-16-123Z-state.md"), "# State briefing\n\nstg needs a look.\n", "utf8");
 }
@@ -172,6 +174,10 @@ test("the page lists flags, proposals with the command to accept them, skills, r
     assert.match(page, /<strong>2026-11-26<\/strong> <a href="\/knowledge\/file\?kind=journal&amp;path=2026-11-26%2Fbrief\.md">all environments<\/a> · <a href="\/knowledge\/file\?kind=journal&amp;path=2026-11-26%2Fstg%2Fbrief\.md">stg<\/a>/);
     assert.ok(page.indexOf("2026-11-26<") < page.indexOf("2026-11-25<"), "newest day first");
     assert.match(page, /kind=briefs&amp;path=2026-11-26T09-49-16-123Z-state\.md">2026-11-26T09-49-16-123Z-state<\/a>/);
+    assert.match(page, /<span class="dim">automatic briefings:<\/span> <a href="\/knowledge\/file\?kind=journal&amp;path=2026-11-26%2Fbriefs%2F2026-11-26T09-49-16-123Z-state\.md">10:49<\/a>/);
+    const quietDay = page.slice(page.indexOf("<li><strong>2026-11-25</strong>"), page.indexOf("</li>", page.indexOf("<li><strong>2026-11-25</strong>")));
+    assert.match(quietDay, /all environments/);
+    assert.equal(quietDay.includes("automatic briefings"), false, "a day with none lists none");
   });
 });
 
@@ -186,6 +192,10 @@ test("only a journal or briefing file can be shown, and nothing outside its fold
     assert.match(ok.text, /A &lt;b&gt;day&lt;\/b&gt;\./, "shown as text");
     assert.match((await get("/knowledge/file?kind=journal&path=2026-11-26/stg/brief.md")).text, /<title>Journal 2026-11-26 · stg<\/title>/);
     assert.match((await get("/knowledge/file?kind=briefs&path=2026-11-26T09-49-16-123Z-state.md")).text, /stg needs a look\./);
+    const auto = await get("/knowledge/file?kind=journal&path=2026-11-26/briefs/2026-11-26T09-49-16-123Z-state.md");
+    assert.equal(auto.status, 200);
+    assert.match(auto.text, /<title>Journal 2026-11-26 · briefing at 10:49<\/title>/);
+    assert.match(auto.text, /An &lt;b&gt;automatic&lt;\/b&gt; one\./, "shown as text");
 
     for (const [route, status] of [
       ["/knowledge/file?kind=journal&path=../secret.md", 400],
@@ -197,6 +207,11 @@ test("only a journal or briefing file can be shown, and nothing outside its fold
       ["/knowledge/file?kind=briefs&path=..", 400],
       ["/knowledge/file?kind=reports&path=secret.md", 400],
       ["/knowledge/file?kind=journal", 400],
+      ["/knowledge/file?kind=journal&path=2026-11-26/briefs/..%2Fbrief.md", 400],
+      ["/knowledge/file?kind=journal&path=2026-11-26/briefs/notes.md", 400],
+      ["/knowledge/file?kind=journal&path=2026-11-26/briefs/2026-11-26T09-49-16-123Z-env-stg.md", 400],
+      ["/knowledge/file?kind=journal&path=2026-11-26/briefs/2026-11-26T09-49-16-123Z-state.md.bak", 400],
+      ["/knowledge/file?kind=journal&path=2026-11-26/briefs/2026-11-26T11-00-00-000Z-state.md", 404],
       ["/knowledge/file?kind=journal&path=2026-11-24/brief.md", 404],
       ["/knowledge/file?kind=briefs&path=nope.md", 404],
     ]) assert.equal((await get(route)).status, status, route);
