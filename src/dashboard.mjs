@@ -38,6 +38,7 @@ import {
 } from "./memory.mjs";
 import { evaluateSchedules, resolveSchedules } from "./schedule.mjs";
 import { loopProblems } from "./loops.mjs";
+import { hasChecks, readStateBrief, STATE_BRIEF_SYSTEM_PROMPT, stateFingerprint, statePacket, writeStateBrief } from "./state-brief.mjs";
 import { formatWarsaw, isOverdue, nextDueAt, relativeAge, warsawClock } from "./time.mjs";
 import { triage } from "./triage.mjs";
 
@@ -643,6 +644,7 @@ export async function collectStatus(options = {}) {
       how: llm.how,
       error: llm.error,
     },
+    stateBrief: await stateBriefStatus(stateBriefPathFor(options), loops),
     digests: await digestsStatus(memoryPath, [...new Set(loops.map((loop) => loop.environment))]),
     slack,
     slackSource,
@@ -823,6 +825,17 @@ async function slackPollStatus(memoryPath) {
   const last = polls.at(-1);
   if (!last) return null;
   return { at: last.at, ok: last.ok !== false, summary: String(last.summary ?? "") };
+}
+
+// The briefing on the environments' state, kept beside the other state files, and
+// whether the checks still say what it was written from.
+function stateBriefPathFor(paths) {
+  return paths.stateBriefPath || (paths.statePath ? path.join(path.dirname(paths.statePath), "state-brief.json") : "");
+}
+
+async function stateBriefStatus(file, loops) {
+  const stored = await readStateBrief(file);
+  return stored ? { at: stored.at, text: stored.text, model: stored.model, fresh: stored.fingerprint === stateFingerprint(loops) } : null;
 }
 
 // Where the models are listed (beside the environments file, unless told) and
@@ -1452,6 +1465,11 @@ const DASHBOARD_STYLE = `
     .digest-head .ai-btn { margin-left: auto; }
     .digest-text { margin: .35rem 0 0; font-size: .88rem; }
     .digest-text.stale { color: var(--muted); }
+    .state-brief { margin: .6rem 0 0; padding: .7rem .9rem; border: 1px solid var(--border); border-radius: 12px; background: var(--surface); }
+    .state-brief-head { display: flex; flex-wrap: wrap; align-items: center; gap: .3rem .6rem; }
+    .state-brief-head .ai-btn { margin-left: auto; }
+    .state-brief-text { margin: .45rem 0 0; font-size: .92rem; white-space: pre-line; }
+    .state-brief-text.stale { color: var(--muted); }
     .tidy-dialog { width: min(680px, calc(100vw - 2rem)); max-height: 85vh; overflow: auto; }
     .tidy-item { padding: .55rem 0; border-bottom: 1px solid var(--border); }
     .tidy-item textarea { width: 100%; margin-top: .35rem; font: inherit; font-size: .88rem; }
@@ -1562,6 +1580,23 @@ export function renderDashboard(status) {
     }
     if (unknown.length === status.loops.length) return { tone: "unknown", headline: "Waiting for the first check", sub: tail.trim() };
     return { tone: "ok", headline: "All environments healthy", sub: `No active findings.${tail}` };
+  })();
+
+  // A model's briefing on the state, kept from the last time it was asked for. It
+  // sits above the cards it is about, says it was written by a model, and says
+  // whether the checks have moved on since. The button is there only with a model.
+  const stateBriefBlock = (() => {
+    const brief = status.stateBrief;
+    const canAsk = status.llm?.available && status.loops.some((row) => row.last);
+    const button = canAsk
+      ? ` <button type="button" class="ai-btn state-brief-btn" title="The model reads what the checks below found, for every environment, and writes a short briefing: which needs a look first, what is new, what is old or unreadable (${escapeHtml(status.llm.how ?? "")}). It can take a minute. It runs only when you press this.">✦ ${brief ? "Brief again" : "Brief the state"}</button>`
+      : "";
+    if (!brief && !button) return "";
+    const age = brief ? relativeAge(brief.at, now) || brief.at : "";
+    const badge = !brief ? "" : brief.fresh
+      ? `<span class="badge badge-ok" title="No check has found anything different since this was written.">matches the checks · ${escapeHtml(age)}</span>`
+      : `<span class="badge badge-warn" title="A check, an acknowledgement or a loop has changed since this was written. It describes the state at that time.">state has changed since · ${escapeHtml(age)}</span>`;
+    return `<div class="state-brief"><div class="state-brief-head"><strong>Briefing</strong> <span class="dim">written by a model from the checks below${brief?.model ? ` (${escapeHtml(brief.model)})` : ""}; the checks are the facts</span> ${badge}${button}</div>${brief ? `<p class="state-brief-text${brief.fresh ? "" : " stale"}">${escapeHtml(brief.text)}</p>` : ""}</div>`;
   })();
 
   const FINDINGS_SHOWN = 50;
@@ -1830,6 +1865,7 @@ export function renderDashboard(status) {
       ${status.llm?.error ? `<p class="meta"><span class="badge badge-bad">llm.json is wrong</span> ${escapeHtml(status.llm.error)}</p>` : ""}
     </div>
     </div>
+    ${stateBriefBlock}
     ${status.loopLock ? `<p class="meta"><span class="dot badge-warn"></span>A loop is running: ${escapeHtml(status.loopLock.owner)}${status.loopLock.environment ? ` on ${escapeHtml(status.loopLock.environment)}` : ""} (pid ${escapeHtml(status.loopLock.pid)}) since ${escapeHtml(warsawClock(new Date(status.loopLock.at)))}. Run and Reconnect wait until it ends.</p>` : ""}
   </section>
   </div>
@@ -2114,6 +2150,15 @@ export function renderDashboard(status) {
         } finally {
           apply.disabled = false;
         }
+      });
+    }
+    function briefState(button) {
+      return modelAction(button, {
+        title: "Brief the state",
+        working: "The model is reading the checks. This can take a minute or more…",
+        route: "/api/state-brief",
+        body: {},
+        describe: () => showAction("Brief the state", "Written. It is above the environments, labelled as a model's, and marked when the checks move on.", "ok"),
       });
     }
     function writeBrief(button) {
@@ -2422,6 +2467,7 @@ export function renderDashboard(status) {
       [".curate-btn", curateWithModel],
       [".digest-btn", writeBrief],
       [".tidy-btn", tidyNotes],
+      [".state-brief-btn", briefState],
       [".check-btn", (button) => environmentAction(button, "check")],
       [".connect-btn", (button) => environmentAction(button, "connect")],
       [".dismiss-btn", dismissKnowledge],
@@ -2897,6 +2943,29 @@ export function createDashboardServer(options) {
         } catch (error) {
           res.writeHead(error.status ?? 400, { "content-type": "application/json" });
           res.end(JSON.stringify({ ok: false, reason: error.message || "could not apply" }));
+        }
+        return;
+      }
+      if (req.method === "POST" && url.pathname === "/api/state-brief") {
+        try {
+          await readJsonBody(req, MAX_BODY_BYTES);
+          const result = await withModel(async () => {
+            const profile = await modelForTask(paths, options.env ?? process.env);
+            const now = options.now?.() ?? new Date();
+            const status = await collectStatus({ ...paths, now, env: options.env, fetchImpl: options.fetchImpl, startedAt });
+            if (status.loops.length === 0) throw Object.assign(new Error("No environments are loaded, so there is nothing to brief."), { status: 400 });
+            if (!hasChecks(status.loops)) throw Object.assign(new Error("Nothing has been checked yet, so there is nothing to brief."), { status: 400 });
+            const running = status.loopLock ? `${status.loopLock.owner}${status.loopLock.environment ? ` on ${status.loopLock.environment}` : ""}` : "";
+            const answer = await summarize(statePacket(status.loops, { now, running }), taskModelOptions(profile, { systemPrompt: STATE_BRIEF_SYSTEM_PROMPT, maxTokens: 500, fetchImpl: options.fetchImpl }));
+            if (!answer.used || !answer.text.trim()) throw Object.assign(new Error(answer.reason || "The model did not answer."), { status: 502 });
+            const saved = await writeStateBrief(stateBriefPathFor(paths), { text: answer.text, fingerprint: stateFingerprint(status.loops), model: profile.model, now });
+            return { text: saved.text, at: saved.at, model: saved.model };
+          });
+          res.writeHead(200, { "content-type": "application/json" });
+          res.end(JSON.stringify({ ok: true, ...result }));
+        } catch (error) {
+          res.writeHead(error.status ?? 400, { "content-type": "application/json" });
+          res.end(JSON.stringify({ ok: false, reason: error.message || "could not write the briefing" }));
         }
         return;
       }

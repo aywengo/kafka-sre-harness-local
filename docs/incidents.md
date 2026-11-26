@@ -124,6 +124,7 @@ Open the dashboard. Each loop is a card, named for its environment, with the col
 - **Causes, not lines.** Thirty-four failing connectors are usually a few causes. Findings that fail the same way share a group, and causes that differ only in a quoted field name share a row: "same error, 4 different fields".
 - **New against old.** Each check is compared with the previous one that read the cluster. `+2 new`, `1 resolved`, or `no change since 06:45`. A connector that keeps failing the same way is not new when its task id changes.
 - **Known things stay quiet.** **Acknowledge** a cause with a reason and an owner. The cause still shows, and it stops counting toward the card's colour, so a known problem cannot hide a new one. Seven days is the default. You can set 1 to 30. When it expires, that cause counts again.
+- **A briefing, on request.** **Brief the state** at the top of the page has the model write a few sentences on all the environments from what the cards show: which needs a look first, what is new, what is old or unreadable. It is labelled as a model's, and marked *state has changed since* once the checks move on. The cards stay the facts.
 - **How old is the picture.** The last check's time is on the card, and a loop that has not run in twice its interval is marked overdue. An environment that cannot be read is shown as an incident, not as healthy.
 - **Narrower loops do not replace the picture.** A connectors-only check is a card of its own and never stands for the environment, and is not counted twice in the headline.
 
