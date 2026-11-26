@@ -31,6 +31,10 @@ The knowledge base is `memory/`, local and not committed. It holds what the oper
 
 Curate, Suggest a note, Write a brief, Tidy notes, and Brief the state ask the chosen model for a draft. The last one briefs the live state of the environments from the checks, not the records, and is kept only as a labelled aside to the cards. Each draft is the operator's to accept: a suggested note fills a box, a brief is stored with a fingerprint of its records and goes out with a cause only while it still matches them, and Tidy proposes merges and removals that change nothing until ticked and applied. Do not press them for the operator, and do not treat what they produced as fact.
 
+## The journal
+
+The harness also writes a journal of each day, in `outbox/journal/<day>/`, for each environment and for all of them: new and resolved findings, acknowledgements, notes, and what was open at the end. It is built from the records above and from the checks, so it is the place to read what a day held. Read it; do not write or edit it. A file is rewritten when its facts change, and a note you want in it goes in through the CLI (`memory agent`) like any other.
+
 ## Keep it here
 
 Cluster names, decisions and working notes stay in this directory. Leave them out of any hosted or home-directory agent memory.

@@ -19,6 +19,7 @@ import "./features.test.mjs";
 import "./findings.test.mjs";
 import "./gate-hook.test.mjs";
 import "./gate-extension.test.mjs";
+import "./journal.test.mjs";
 import "./k8s.test.mjs";
 import "./llm.test.mjs";
 import "./lock.test.mjs";

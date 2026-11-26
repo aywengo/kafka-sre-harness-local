@@ -469,6 +469,35 @@ export async function readRecentActions(dir, limit) {
   return collected;
 }
 
+// Every action at or after a time, oldest first. The log is kept by UTC month, so this
+// reads the months from that one to the newest and keeps the rows that are late enough.
+export async function readActionsSince(dir, sinceIso) {
+  const since = Date.parse(sinceIso);
+  if (!Number.isFinite(since)) throw new Error("readActionsSince needs a time.");
+  const firstMonth = new Date(since).toISOString().slice(0, 7);
+  const months = [...await monthShards(dir)].filter((shard) => shard.id >= firstMonth).sort((left, right) => left.id.localeCompare(right.id));
+  const rows = [];
+  for (const shard of months) rows.push(...await readJournal(path.join(dir, "actions", shard.file)));
+  return rows.filter((row) => Date.parse(row.at) >= since);
+}
+
+// agent.md is "## <timestamp>" blocks under a title, or "## <timestamp> [environment]".
+// Return the blocks.
+export function parseAgentNotes(markdown) {
+  return String(markdown ?? "")
+    .split(/^## /m)
+    .slice(1)
+    .map((block) => {
+      const newline = block.indexOf("\n");
+      const header = (newline === -1 ? block : block.slice(0, newline)).trim();
+      const text = newline === -1 ? "" : block.slice(newline + 1).trim();
+      // "<time>" or "<time> [environment]"
+      const match = /^(\S+)(?:\s+\[([^\]]+)\])?$/.exec(header);
+      return { at: match ? match[1] : header, environment: match?.[2] ?? "", text };
+    })
+    .filter((note) => note.text);
+}
+
 export async function readAgent(file) {
   try {
     return await readFile(file, "utf8");

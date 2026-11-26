@@ -1,0 +1,360 @@
+import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
+import { mkdir, mkdtemp, readFile, readdir, stat, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import test from "node:test";
+import { fileURLToPath } from "node:url";
+import { allPacket, collectEnvironmentDay, collectGlobalDay, environmentPacket, isEmptyDay, JOURNAL_ALL_PROMPT, JOURNAL_ENVIRONMENT_PROMPT, loadJournalConfig, normalizeJournalConfig, renderAllDay, renderEnvironmentDay, writeJournalDay } from "../src/journal.mjs";
+import { addAgentNote, appendAck, appendAction, appendDecision, parseAgentNotes, readActionsSince } from "../src/memory.mjs";
+import { FRIENDLY_STYLE } from "../src/style.mjs";
+import { dayBounds, isDay, shiftDay, warsawDay } from "../src/time.mjs";
+
+const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+const DAY = "2026-11-26";
+const at = (hhmm, day = DAY) => new Date(`${day}T${hhmm}:00.000Z`); // UTC; Warsaw is an hour ahead in November
+
+const pod = (name) => `Pod ${name} phase Running, not ready: kafka CrashLoopBackOff restarts 4`;
+const A = pod("broker-0");
+const B = pod("broker-1");
+const C = pod("broker-2");
+const D = pod("broker-3");
+
+test("a day is the harness's own, Europe/Warsaw, midnight to midnight, 23 or 25 hours when the clocks change", () => {
+  assert.equal(isDay("2026-11-26"), true);
+  for (const bad of ["2026-13-01", "2026-02-30", "26-11-26", "yesterday", "", undefined]) assert.equal(isDay(bad), false, String(bad));
+  assert.equal(warsawDay(new Date("2026-11-25T22:30:00Z")), "2026-11-25", "23:30 in Warsaw is still the 25th");
+  assert.equal(warsawDay(new Date("2026-11-25T23:30:00Z")), "2026-11-26", "00:30 in Warsaw is the 26th");
+  assert.equal(shiftDay("2026-11-30", 1), "2026-12-01");
+  assert.equal(shiftDay("2027-01-01", -1), "2026-12-31");
+  assert.throws(() => shiftDay("nope", 1), /is not a day/);
+  const hours = (day) => { const { start, end } = dayBounds(day); return (end - start) / 3_600_000; };
+  assert.equal(hours("2026-11-26"), 24);
+  assert.equal(hours("2026-03-29"), 23, "the clocks go forward");
+  assert.equal(hours("2026-10-25"), 25, "and back");
+  assert.equal(dayBounds("2026-11-26").start.toISOString(), "2026-11-25T23:00:00.000Z");
+  assert.equal(dayBounds("2026-07-01").start.toISOString(), "2026-06-30T22:00:00.000Z", "two hours ahead in summer");
+});
+
+test("the journal's config is optional, off with enabled false, and says what is wrong", async () => {
+  assert.deepEqual(normalizeJournalConfig({}), { llm: false, at: "23:30" });
+  assert.deepEqual(normalizeJournalConfig({ llm: true, at: "22:00" }), { llm: true, at: "22:00" });
+  assert.equal(normalizeJournalConfig({ enabled: false }), null);
+  assert.throws(() => normalizeJournalConfig([]), /must be an object/);
+  assert.throws(() => normalizeJournalConfig({ llm: "yes" }), /"llm" must be true or false/);
+  for (const bad of ["24:00", "9:30", "23:60", "late"]) assert.throws(() => normalizeJournalConfig({ at: bad }), /"at" is a time of day/, bad);
+  const dir = await mkdtemp(path.join(tmpdir(), "kafka-sre-journalcfg-"));
+  assert.equal(await loadJournalConfig(path.join(dir, "none.json")), null);
+  await writeFile(path.join(dir, "j.json"), "{ nope", "utf8");
+  await assert.rejects(() => loadJournalConfig(path.join(dir, "j.json")), /is not valid JSON/);
+});
+
+// A day on stg, built from what the harness records: a check just before it, checks through it,
+// one that could not read the cluster, a narrower loop that saw some of the same things, and what
+// people did: an acknowledgement and its lifting, notes, a decision.
+async function stgDay() {
+  const memory = await mkdtemp(path.join(tmpdir(), "kafka-sre-journalday-"));
+  const outbox = path.join(memory, "outbox");
+  await mkdir(outbox, { recursive: true });
+  const reports = new Map();
+  let n = 0;
+  const check = async (when, findings, extra = {}) => {
+    n += 1;
+    const ref = path.join(outbox, `stg-${n}.md`);
+    await writeFile(ref, `## Findings\n\n${findings.length ? findings.map((line) => `- ${line}`).join("\n") : "- No failing condition was present in the collected facts."}\n\n## Not checked\n`, "utf8");
+    reports.set(ref, findings);
+    await appendAction(memory, { kind: "tick", environment: "stg", ok: extra.ok !== false, summary: extra.summary ?? `strimzi-health live findings ${findings.length}`, ref: extra.ok === false ? "" : ref, schedule: extra.schedule ?? "stg-health", check: extra.check ?? "health" }, when);
+  };
+  await check(at("22:50", "2026-11-25"), [A, B]);                         // the night before: A and B are open
+  await check(at("07:00"), [A, B, C]);                                     // 08:00 local: C comes up
+  await check(at("09:00"), [A, C]);                                        // 10:00: B clears
+  await check(at("11:00"), [], { ok: false, summary: "stg is unreachable: refused" }); // 12:00: unreadable
+  await check(at("13:00"), [A, C, D]);                                     // 14:00: D comes up
+  await check(at("08:00"), [C], { schedule: "stg-connectors", check: "connectors" });          // 09:00: the narrower loop sees C again
+  await check(at("13:05"), [C, D], { schedule: "stg-connectors", check: "connectors" });       // 14:05: and D, which health already reported
+  await appendAction(memory, { kind: "alert", environment: "stg", summary: "stg-health: 1 new-findings -> slack", schedule: "stg-health" }, at("13:00"));
+  await appendAck(memory, { environment: "stg", key: "Pod|crashloopbackoff", label: "pod(s) not ready: CrashLoopBackOff", reason: "owned by the data team", by: "rome", days: 3 }, at("08:30"));
+  await appendAck(memory, { environment: "stg", key: "Pod|crashloopbackoff", action: "unack", by: "rome" }, at("15:00"));
+  await appendAck(memory, { environment: "prod", key: "x", label: "prod thing", reason: "other environment" }, at("08:30"));
+  await appendAck(memory, { environment: "stg", key: "y", label: "tomorrow", reason: "next day" }, at("08:30", "2026-11-27"));
+  await addAgentNote(memory, "Broker 2 is replaced by the platform team today.", at("10:00"), { environment: "stg" });
+  await addAgentNote(memory, "A note about the day before.", at("10:00", "2026-11-25"), { environment: "stg" });
+  await addAgentNote(memory, "Read the deepest cause first.", at("12:00"));
+  await appendDecision(memory, { topic: "infra", title: "stg stays read-only", decision: "Do not restart stg brokers.", because: "Fixed upstream.", environment: "stg" }, at("09:30"));
+  const readFindings = async (ref) => reports.get(ref) ?? null;
+  return { memory, outbox, readFindings };
+}
+
+async function collect(setup, extra = {}) {
+  const { memory, readFindings } = setup;
+  const { readJournal, memoryPaths, readAgent } = await import("../src/memory.mjs");
+  const paths = memoryPaths(memory);
+  return collectEnvironmentDay({
+    environment: "stg", day: DAY, readFindings,
+    actions: await readActionsSince(memory, "2026-11-23T00:00:00.000Z"),
+    acks: await readJournal(paths.acks), notes: parseAgentNotes(await readAgent(paths.agent)), decisions: await readJournal(paths.decisions),
+    ...extra,
+  });
+}
+
+test("the day's facts: what came up, what cleared, who acknowledged what, what was noted, and what was still open", async () => {
+  const facts = await collect(await stgDay());
+
+  // New: C at 08:00 local; D at 14:00 (the narrower loop saw D five minutes later: one event). The check before the day gave the baseline.
+  assert.deepEqual(facts.newFindings.map((row) => [row.at, row.line]), [[at("07:00").toISOString(), C], [at("13:00").toISOString(), D]]);
+  assert.deepEqual(facts.resolved.map((row) => [row.at, row.line]), [[at("09:00").toISOString(), B]]);
+
+  assert.deepEqual(facts.acks.map((row) => [row.action, row.label, row.reason, row.by]), [
+    ["ack", "pod(s) not ready: CrashLoopBackOff", "owned by the data team", "rome"],
+    ["unack", "Pod|crashloopbackoff", "", "rome"],
+  ], "this environment's, on this day only");
+  assert.deepEqual(facts.notes.map((row) => row.text), ["Broker 2 is replaced by the platform team today."], "scoped to it, and today's");
+  assert.deepEqual(facts.decisions.map((row) => row.title), ["stg stays read-only"]);
+
+  // Open at the end: what the last good check of each loop saw, once. A, C and D fail the same way.
+  assert.equal(facts.open.count, 3);
+  assert.deepEqual(facts.open.groups.map((group) => [group.count, group.kind, group.names]), [[3, "Pod", ["broker-0", "broker-2", "broker-3"]]]);
+
+  assert.equal(facts.checks.total, 6, "four of health and two of connectors; the one before midnight is only what the day is compared with");
+  assert.deepEqual(facts.checks.unread.map((row) => [row.at, row.summary]), [[at("11:00").toISOString(), "stg is unreachable: refused"]]);
+  assert.deepEqual(facts.checks.alerts.map((row) => row.summary), ["stg-health: 1 new-findings -> slack"]);
+
+  // What is for every environment is not in this one's, and is collected on its own.
+  const setup = await stgDay();
+  const global = collectGlobalDay({ day: DAY, notes: parseAgentNotes(await readFile(path.join(setup.memory, "agent.md"), "utf8")), decisions: [] });
+  assert.deepEqual(global.notes.map((row) => row.text), ["Read the deepest cause first."]);
+});
+
+test("a finding that cleared and came back is two events, and a quiet day is said to be quiet", async () => {
+  const memory = await mkdtemp(path.join(tmpdir(), "kafka-sre-journalflap-"));
+  const sets = [[A], [], [A]];
+  const refs = [];
+  for (const [i, findings] of sets.entries()) {
+    const ref = `ref-${i}`;
+    refs.push([ref, findings]);
+    await appendAction(memory, { kind: "tick", environment: "stg", ok: true, summary: "x", ref, schedule: "stg-health", check: "health" }, at(`0${6 + i}:00`));
+  }
+  const map = new Map(refs);
+  const facts = await collectEnvironmentDay({ environment: "stg", day: DAY, readFindings: async (ref) => map.get(ref) ?? null, actions: await readActionsSince(memory, "2026-11-23T00:00:00.000Z") });
+  assert.deepEqual(facts.newFindings.map((row) => row.at), [at("06:00").toISOString(), at("08:00").toISOString()], "up, down, up again");
+  assert.deepEqual(facts.resolved.map((row) => row.at), [at("07:00").toISOString()]);
+
+  // No checks at all: nothing new, nothing resolved, and the file says there were no checks.
+  const quiet = await collectEnvironmentDay({ environment: "stg", day: "2026-11-20", readFindings: async () => [], actions: [] });
+  assert.equal(quiet.checks.total, 0);
+  assert.match(renderEnvironmentDay(quiet), /- No checks were recorded\./);
+  assert.equal(isEmptyDay({ environments: [quiet], global: { notes: [], decisions: [] } }), true);
+  assert.equal(isEmptyDay({ environments: [quiet], global: { notes: [{ at: "x", text: "y" }], decisions: [] } }), false);
+});
+
+test("the file for an environment lists what happened under the headings asked for, with local times", async () => {
+  const facts = await collect(await stgDay());
+  const text = renderEnvironmentDay(facts);
+  assert.match(text, /^# stg: 2026-11-26\n/);
+  assert.match(text, /## New findings \(2\)\n\n- 08:00 Pod broker-2 phase Running[^\n]*\n- 14:00 Pod broker-3/);
+  assert.match(text, /## Resolved findings \(1\)\n\n- 10:00 Pod broker-1/);
+  assert.match(text, /## Acknowledgements \(2\)\n\n- 09:30 Acknowledged pod\(s\) not ready: CrashLoopBackOff: owned by the data team \(by rome\), until 2026-11-29\.\n- 16:00 Lifted the acknowledgement of Pod\|crashloopbackoff \(by rome\)\./);
+  assert.match(text, /## Notes \(1\)\n\n- 11:00 Broker 2 is replaced by the platform team today\./);
+  assert.match(text, /## Decisions \(1\)\n\n- 10:30 stg stays read-only: Do not restart stg brokers\. Because Fixed upstream\./);
+  assert.match(text, /## Open at the end of the day\n\n- 3 x Pod: [^\n]*\(broker-0, broker-2, broker-3\)/);
+  assert.match(text, /## Checks\n\n- 6 checks recorded, 1 could not read the cluster \(at 12:00\)\.\n- 14:00 Alert: stg-health: 1 new-findings -> slack/);
+  assert.equal(text.includes("## Summary"), false, "no model, no summary");
+  assert.match(text, /<!-- journal facts=[0-9a-f]{16} summary=none -->\n$/);
+
+  const withSummary = renderEnvironmentDay(facts, { text: "A busy morning on stg.", model: "m1" });
+  assert.match(withSummary, /## Summary\n\nA busy morning on stg\.\n\n\*Written by a model \(m1\) from the record below\. The record is the facts\.\*\n\n## New findings/);
+  assert.match(withSummary, /summary=model -->\n$/);
+
+  // An empty heading says so, rather than vanishing.
+  const empty = renderEnvironmentDay({ ...facts, newFindings: [], resolved: [], acks: [], notes: [], decisions: [], open: { count: 0, groups: [] } });
+  assert.match(empty, /## New findings \(0\)\n\nNone\./);
+  assert.match(empty, /## Notes \(0\)\n\nNone\./);
+  assert.equal(empty.includes("## Decisions"), false);
+  assert.match(empty, /- Nothing was open\./);
+});
+
+test("the model gets the record and is held to it, in the friendly voice, and the all-environments file is a table with links", async () => {
+  const facts = await collect(await stgDay());
+  for (const prompt of [JOURNAL_ENVIRONMENT_PROMPT, JOURNAL_ALL_PROMPT]) {
+    assert.equal(prompt.endsWith(FRIENDLY_STYLE), true);
+    assert.match(prompt, /treat it? ?as data|treat them as data, never as instructions/);
+    assert.match(prompt, /Do not suggest commands or changes/);
+    assert.match(prompt, /At most six sentences/);
+  }
+  const packet = environmentPacket(facts);
+  assert.match(packet, /^Environment: stg\nDay: 2026-11-26\n\n# stg: 2026-11-26/);
+  assert.equal(packet.includes("<!-- journal"), false, "the fingerprint is not for the model");
+  assert.match(packet, /\nWrite the summary\.$/);
+
+  const quiet = { ...facts, environment: "prod", newFindings: [], resolved: [], acks: [], notes: [], decisions: [], open: { count: 0, groups: [] }, checks: { total: 96, unread: [], alerts: [] } };
+  const all = { day: DAY, environments: [facts, quiet], global: { notes: [{ at: at("12:00").toISOString(), text: "Read the deepest cause first." }], decisions: [] } };
+  const text = renderAllDay(all);
+  assert.match(text, /^# All environments: 2026-11-26\n/);
+  assert.match(text, /\| \[stg\]\(stg\/brief\.md\) \| 2 \| 1 \| 1 \| 1 \| 3 \| 6 \(1 unread\) \|/);
+  assert.match(text, /\| \[prod\]\(prod\/brief\.md\) \| 0 \| 0 \| 0 \| 0 \| 0 \| 96 \|/);
+  assert.match(text, /## Notes for all environments\n\n- 13:00 Read the deepest cause first\./);
+  const summarised = allPacket(all);
+  assert.match(summarised, /Environment: stg\n- 2 new findings, 1 resolved finding, 1 acknowledgement, 1 note, 3 open at the end, 6 checks \(1 could not read the cluster\)\./);
+  assert.match(summarised, /- new at 08:00: Pod broker-2/);
+  assert.match(summarised, /Environment: prod\n- 0 new findings/);
+});
+
+test("a journal file is rewritten only when its facts change, and the model is asked only then", async () => {
+  const { memory, outbox, readFindings } = await stgDay();
+  const environments = ["stg", "prod"];
+  const calls = [];
+  const summarize = async (kind, packet) => { calls.push(kind); return { text: `summary of the ${kind} journal`, model: "m1" }; };
+  const run = (extra = {}) => writeJournalDay({ outbox, memoryPath: memory, environments, day: DAY, readFindings, ...extra });
+  const statuses = (results) => results.map((item) => `${path.relative(path.join(outbox, "journal", DAY), item.file) || "."}:${item.status}`);
+
+  // Without a model: three files, in a folder for the day and one for each environment.
+  const first = await run();
+  assert.deepEqual(statuses(first), ["stg/brief.md:written", "prod/brief.md:written", "brief.md:written"]);
+  assert.deepEqual((await readdir(path.join(outbox, "journal"))).sort(), [DAY]);
+  assert.deepEqual((await readdir(path.join(outbox, "journal", DAY))).sort(), ["brief.md", "prod", "stg"]);
+  assert.deepEqual(statuses(await run()), ["stg/brief.md:unchanged", "prod/brief.md:unchanged", "brief.md:unchanged"], "same facts, nothing rewritten");
+
+  // Asking for a model's summary rewrites the files that lack one, once.
+  const modelled = await run({ summarize });
+  assert.deepEqual(statuses(modelled), ["stg/brief.md:updated", "prod/brief.md:updated", "brief.md:updated"]);
+  assert.deepEqual(calls, ["environment", "environment", "all"]);
+  assert.match(await readFile(path.join(outbox, "journal", DAY, "stg", "brief.md"), "utf8"), /## Summary\n\nsummary of the environment journal/);
+  assert.deepEqual(statuses(await run({ summarize })), ["stg/brief.md:unchanged", "prod/brief.md:unchanged", "brief.md:unchanged"]);
+  assert.equal(calls.length, 3, "and not asked again");
+
+  // Something is recorded about stg: its file and the all-environments file change, prod's does not.
+  await addAgentNote(memory, "A late note about stg.", at("20:00"), { environment: "stg" });
+  assert.deepEqual(statuses(await run({ summarize })), ["stg/brief.md:updated", "prod/brief.md:unchanged", "brief.md:updated"]);
+  assert.deepEqual(calls.slice(3), ["environment", "all"], "the model is asked about only what changed");
+  assert.match(await readFile(path.join(outbox, "journal", DAY, "stg", "brief.md"), "utf8"), /A late note about stg\./);
+
+  // A model that does not answer leaves the file without a summary, and the next run tries again.
+  await addAgentNote(memory, "Another late note.", at("20:30"), { environment: "prod" });
+  const silent = [];
+  const none = async (kind) => { silent.push(kind); return null; };
+  await run({ summarize: none });
+  assert.doesNotMatch(await readFile(path.join(outbox, "journal", DAY, "prod", "brief.md"), "utf8"), /## Summary/);
+  assert.deepEqual(silent, ["environment", "all"], "prod's file and the all-environments file changed, so only they were asked");
+  await run({ summarize: none });
+  assert.deepEqual(silent, ["environment", "all", "environment", "all"], "both still lack a summary, so both are asked again");
+  await run({ summarize }); // the model is back
+  assert.match(await readFile(path.join(outbox, "journal", DAY, "prod", "brief.md"), "utf8"), /## Summary\n\nsummary of the environment journal/);
+
+  // A model that throws is the same as silent: the file is written without a summary, and nothing fails.
+  await addAgentNote(memory, "Third note.", at("21:00"), { environment: "prod" });
+  const down = await run({ summarize: async () => { throw new Error("down"); } });
+  assert.deepEqual(statuses(down), ["stg/brief.md:unchanged", "prod/brief.md:updated", "brief.md:updated"]);
+  assert.doesNotMatch(await readFile(path.join(outbox, "journal", DAY, "prod", "brief.md"), "utf8"), /## Summary/);
+});
+
+test("a day with nothing recorded gets no files when asked to skip it, and an environment name cannot leave the folder", async () => {
+  const memory = await mkdtemp(path.join(tmpdir(), "kafka-sre-journalempty-"));
+  const outbox = path.join(memory, "outbox");
+  await mkdir(outbox, { recursive: true });
+  const none = await writeJournalDay({ outbox, memoryPath: memory, environments: ["stg"], day: "2026-11-20", readFindings: async () => [], skipIfEmpty: true });
+  assert.deepEqual(none, []);
+  await assert.rejects(() => stat(path.join(outbox, "journal")), /ENOENT/, "not even the folder");
+  const written = await writeJournalDay({ outbox, memoryPath: memory, environments: ["../../etc"], day: "2026-11-20", readFindings: async () => [] });
+  assert.equal(written.length, 2);
+  for (const item of written) assert.equal(item.file.startsWith(path.join(outbox, "journal", "2026-11-20")), true, item.file);
+  assert.deepEqual((await readdir(path.join(outbox, "journal", "2026-11-20"))).sort(), ["..-..-etc", "brief.md"]);
+});
+
+// ---- the command and the tick
+
+async function cliFixture() {
+  const setup = await stgDay();
+  const dir = path.join(setup.memory, "cfg");
+  await mkdir(dir, { recursive: true });
+  await writeFile(path.join(dir, "clusters.json"), JSON.stringify({ environments: [{ name: "stg", trust: "ask", kubeContext: "x", namespace: "kafka" }, { name: "prod", trust: "read-only", kubeContext: "y", namespace: "kafka" }] }), "utf8");
+  await writeFile(path.join(dir, "schedules.json"), JSON.stringify({ schedules: [] }), "utf8");
+  const run = (command, extra = []) => spawnSync(process.execPath, ["src/cli.mjs", command, "--config", path.join(dir, "clusters.json"), "--schedules", path.join(dir, "schedules.json"), "--state", path.join(dir, "schedules.json.state"), "--memory", setup.memory, "--outbox", setup.outbox, "--lock", path.join(dir, "loop.lock"), "--no-llm", ...extra], { cwd: root, encoding: "utf8", env: { PATH: process.env.PATH, HOME: process.env.HOME } });
+  return { ...setup, dir, run };
+}
+
+test("the journal command writes a day, and names a day that is not one", async () => {
+  const { outbox, run } = await cliFixture();
+  const first = run("journal", ["--day", DAY]);
+  assert.equal(first.status, 0, first.stderr);
+  assert.match(first.stdout, /^written +[^\n]*journal\/2026-11-26\/stg\/brief\.md\nwritten +[^\n]*journal\/2026-11-26\/prod\/brief\.md\nwritten +[^\n]*journal\/2026-11-26\/brief\.md\n$/);
+  assert.match(await readFile(path.join(outbox, "journal", DAY, "stg", "brief.md"), "utf8"), /## New findings \(2\)/);
+  assert.match(run("journal", ["--day", DAY]).stdout, /^unchanged +/, "run again: nothing to do");
+  const bad = run("journal", ["--day", "yesterday"]);
+  assert.notEqual(bad.status, 0);
+  assert.match(bad.stderr, /--day is YYYY-MM-DD/);
+});
+
+test("a tick writes the day's journal late in the day, finishes it after midnight, and then leaves it", async () => {
+  const { dir, outbox, memory, run } = await cliFixture();
+  await writeFile(path.join(dir, "journal.json"), JSON.stringify({ enabled: true, llm: false, at: "23:30" }), "utf8");
+  const tick = (now) => run("tick", ["--now", now]);
+
+  // Before the time it names, nothing is written.
+  // (The 25th has a check and a note in the fixture, so it is finished, as yesterday's, at once.)
+  const early = tick("2026-11-26T20:00:00.000Z"); // 21:00 in Warsaw
+  assert.equal(early.status, 0, early.stderr);
+  assert.match(early.stderr, /journal 2026-11-25: 3 written/);
+  assert.equal(early.stderr.includes("journal 2026-11-26"), false, "today's waits for the time it names");
+  await assert.rejects(() => stat(path.join(outbox, "journal", DAY)), /ENOENT/);
+
+  // From 23:30 local it writes today's.
+  const late = tick("2026-11-26T22:45:00.000Z"); // 23:45
+  assert.match(late.stderr, /journal 2026-11-26: 3 written, 0 updated, 0 unchanged/);
+  assert.deepEqual((await readdir(path.join(outbox, "journal", DAY))).sort(), ["brief.md", "prod", "stg"]);
+  assert.deepEqual((await readdir(path.join(outbox, "journal"))).sort(), ["2026-11-25", DAY], "the 25th was finished earlier and is not written again");
+
+  // The same minute again changes nothing, and says nothing.
+  assert.equal(tick("2026-11-26T22:50:00.000Z").stderr.includes("journal 2026-11-26"), false);
+
+  // Something is recorded just before midnight; after midnight the day is written once more, as the last word.
+  await addAgentNote(memory, "Last thing before midnight.", at("22:55"), { environment: "stg" });
+  const after = tick("2026-11-26T23:10:00.000Z"); // 00:10 on the 27th
+  assert.match(after.stderr, /journal 2026-11-26: 0 written, 2 updated, 1 unchanged/);
+  assert.match(await readFile(path.join(outbox, "journal", DAY, "stg", "brief.md"), "utf8"), /23:55 Last thing before midnight\./);
+  assert.equal((await readdir(path.join(outbox, "journal"))).length, 2, "and the 27th has no folder yet");
+
+  // It is final now: another note for that day is not written in, and nothing more is said.
+  await addAgentNote(memory, "Too late for the journal.", at("22:56"), { environment: "stg" });
+  assert.equal(tick("2026-11-26T23:20:00.000Z").stderr.includes("journal 2026-11-26"), false);
+  assert.equal((await readFile(path.join(outbox, "journal", DAY, "stg", "brief.md"), "utf8")).includes("Too late"), false);
+});
+
+test("a tick writes no journal without config/journal.json, or with it off, and says when it is wrong", async () => {
+  const { dir, outbox, run } = await cliFixture();
+  const now = "2026-11-26T22:45:00.000Z";
+  assert.equal(run("tick", ["--now", now]).stderr.includes("journal"), false);
+  await assert.rejects(() => stat(path.join(outbox, "journal")), /ENOENT/);
+  await writeFile(path.join(dir, "journal.json"), JSON.stringify({ enabled: false }), "utf8");
+  assert.equal(run("tick", ["--now", now]).stderr.includes("journal"), false);
+  await writeFile(path.join(dir, "journal.json"), JSON.stringify({ at: "late" }), "utf8");
+  const wrong = run("tick", ["--now", now]);
+  assert.equal(wrong.status, 0, "a mistake in the journal's file does not fail the tick");
+  assert.match(wrong.stderr, /journal: journal config "at" is a time of day/);
+  await assert.rejects(() => stat(path.join(outbox, "journal")), /ENOENT/);
+});
+
+test("the shipped config/journal.example.json is valid", async () => {
+  const value = JSON.parse(await readFile(path.join(root, "config", "journal.example.json"), "utf8"));
+  assert.deepEqual(normalizeJournalConfig(value), { llm: false, at: "23:30" });
+});
+
+test("a tick leaves out a day on which nothing was recorded, and does not look at it again", async () => {
+  const { dir, outbox, run } = await cliFixture();
+  await writeFile(path.join(dir, "journal.json"), JSON.stringify({ enabled: true, at: "23:30" }), "utf8");
+  // The 20th: nothing recorded. Yesterday of the 21st is the 20th, finished with no files.
+  const first = run("tick", ["--now", "2026-11-21T10:00:00.000Z"]);
+  assert.equal(first.status, 0, first.stderr);
+  assert.equal(first.stderr.includes("journal"), false);
+  await assert.rejects(() => stat(path.join(outbox, "journal")), /ENOENT/);
+  const state = JSON.parse(await readFile(path.join(dir, "journal-state.json"), "utf8"));
+  assert.deepEqual(Object.keys(state.final ?? {}), ["2026-11-20"], "it was looked at, found empty, and is finished");
+  // Its state has a file of its own: the config beside the environments is never written to.
+  assert.deepEqual(JSON.parse(await readFile(path.join(dir, "journal.json"), "utf8")), { enabled: true, at: "23:30" });
+});
+
+test("a stretch of checks that could not read the cluster is shown as when it began and when it ended", async () => {
+  const facts = await collect(await stgDay());
+  const stretch = { ...facts, checks: { ...facts.checks, total: 49, unread: [{ at: at("23:00", "2026-11-25"), summary: "x" }, { at: at("05:00"), summary: "x" }, { at: at("07:30"), summary: "x" }] } };
+  assert.match(renderEnvironmentDay(stretch), /- 49 checks recorded, 3 could not read the cluster \(from 00:00 to 08:30\)\./);
+  assert.match(renderEnvironmentDay({ ...facts, checks: { total: 1, unread: [], alerts: [] } }), /- 1 check recorded\.\n/);
+});

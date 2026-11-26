@@ -14,6 +14,7 @@ Node.js 20 or newer. No npm dependencies.
 - [Quick start](docs/quick-start.md) — example triage, then the dashboard and Pi web
 - [How-to](docs/how-to.md) — environments, cron, channels, Pi, and the OpenCode / Claude Code skill
 - [Triage and incidents](docs/incidents.md) — how it helps from detection to the lesson, and its gaps
+- [The journal](docs/journal.md) — a daily record per environment, in outbox/journal/
 - [Runbooks](docs/runbooks.md) — procedures for a finding, and the examples that ship
 - [oMLX](docs/omlx.md) — Mac MLX server for Pi and the CLI summarizer
 - [FAQ](docs/faq.md)

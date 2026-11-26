@@ -16,6 +16,7 @@ import {
   appendDecision,
   appendFlag,
   curateFlags,
+  redactSecrets,
   readDigests,
   showMemory,
 } from "./memory.mjs";
@@ -23,6 +24,9 @@ import { classifyShell } from "./policy.mjs";
 import { resolveSchedules, runDue } from "./schedule.mjs";
 import { fileURLToPath } from "node:url";
 import { exportBrief } from "./briefs.mjs";
+import { JOURNAL_ALL_PROMPT, JOURNAL_ENVIRONMENT_PROMPT, loadJournalConfig, writeJournalDay } from "./journal.mjs";
+import { summarize } from "./llm.mjs";
+import { isDay, shiftDay, warsawClock, warsawDay } from "./time.mjs";
 import { readStateBrief } from "./state-brief.mjs";
 import { loadRunbooks, matchRunbooks } from "./runbooks.mjs";
 import { alertMessage, describeLoops, readLoopState, runLoops, writeLoopState } from "./loops.mjs";
@@ -157,6 +161,79 @@ async function runIncident(incident, flags, deliverTargets, extra = {}) {
   return report;
 }
 
+// ---- the journal: a file for each environment and one for all of them, for each day
+
+function journalConfigFile(flags) {
+  return flagPath(flags, "journal-config", path.join(path.dirname(flagPath(flags, "config", "config/clusters.json")), "journal.json"));
+}
+
+// Asks the chosen model for the short summary at the top of a journal file. A model
+// that does not answer is no summary, and the file is written without one.
+async function journalSummarizer(flags) {
+  const options = await llmOptions(flags);
+  return async (kind, packet) => {
+    const answer = await summarize(packet, {
+      ...options,
+      systemPrompt: kind === "all" ? JOURNAL_ALL_PROMPT : JOURNAL_ENVIRONMENT_PROMPT,
+      maxTokens: 400,
+      timeoutMs: options.timeoutMs ?? 120_000,
+    });
+    return answer.used && answer.text.trim() ? { text: redactSecrets(answer.text).trim().slice(0, 1500), model: options.model ?? "" } : null;
+  };
+}
+
+async function writeJournal(flags, day, { useModel, skipIfEmpty }) {
+  const config = await loadJson(flagPath(flags, "config", "config/clusters.json"));
+  return writeJournalDay({
+    outbox: flagPath(flags, "outbox", "outbox"),
+    memoryPath: memoryDir(flags),
+    environments: listEnvironments(config).map((environment) => environment.name),
+    day,
+    summarize: useModel ? await journalSummarizer(flags) : undefined,
+    skipIfEmpty,
+  });
+}
+
+// What a tick does about the journal, when config/journal.json is there. From the time it
+// names (23:30 by default) it writes today's, and it rewrites that only if the day's facts
+// change. After midnight it writes yesterday's once more, as the last word, and never again.
+// A day on which nothing was recorded gets no files.
+async function runJournalStep(flags) {
+  let config;
+  try {
+    config = await loadJournalConfig(journalConfigFile(flags));
+  } catch (error) {
+    process.stderr.write(`journal: ${error.message}\n`);
+    return;
+  }
+  if (!config) return;
+  const now = flags.now ? new Date(flags.now) : new Date();
+  const stateFile = flagPath(flags, "journal-state", path.join(path.dirname(flagPath(flags, "state", ".state/schedules.json")), "journal-state.json"));
+  const state = await readState(stateFile);
+  const finals = state.final && typeof state.final === "object" ? state.final : {};
+  const today = warsawDay(now);
+  const days = [];
+  const yesterday = shiftDay(today, -1);
+  if (!finals[yesterday]) days.push({ day: yesterday, final: true });
+  if (warsawClock(now) >= config.at) days.push({ day: today, final: false });
+  const useModel = config.llm === true && !flags["no-llm"];
+  for (const entry of days) {
+    try {
+      const results = await writeJournal(flags, entry.day, { useModel, skipIfEmpty: true });
+      const count = (status) => results.filter((item) => item.status === status).length;
+      if (count("written") + count("updated") > 0) {
+        process.stderr.write(`journal ${entry.day}: ${count("written")} written, ${count("updated")} updated, ${count("unchanged")} unchanged\n`);
+      }
+      if (entry.final) finals[entry.day] = true;
+    } catch (error) {
+      process.stderr.write(`journal ${entry.day}: ${error.message}\n`);
+    }
+  }
+  // A fortnight of finished days is enough to remember.
+  const keep = Object.fromEntries(Object.entries(finals).filter(([day]) => isDay(day) && day >= shiftDay(today, -14)));
+  await writeState(stateFile, { ...state, final: keep });
+}
+
 async function runTick(flags) {
   const schedules = await loadJson(flagPath(flags, "schedules", "config/schedules.json"));
   const config = await loadJson(flagPath(flags, "config", "config/clusters.json"));
@@ -244,6 +321,7 @@ async function main() {
   health --cluster demo [--config config/clusters.json] [--deliver local]
   loops [--schedules config/schedules.json] [--config config/clusters.json]   list every loop, and check them, without touching a cluster
   briefs export [--outbox outbox] [--state .state/schedules.json] [--memory memory]   keep the briefings already kept as dated Markdown files in outbox/briefs/
+  journal [--day YYYY-MM-DD] [--no-llm] [--summaries]   write the day's journal: a file for each environment and one for all, in outbox/journal/
   runbooks [--match "<finding line>"] [--dir runbooks] [--examples examples/runbooks]   list runbooks, or find the one for a finding
   tick [--schedules config/schedules.json] [--state .state/schedules.json] [--loop-state .state/loops.json] [--no-llm] [--llm-env .env]
   clusters --config config/clusters.example.json
@@ -528,6 +606,18 @@ Real routes stay in config/clusters.json and config/schedules.json.
     return;
   }
 
+  if (cmd === "journal") {
+    const today = warsawDay(flags.now ? new Date(flags.now) : new Date());
+    const day = flags.day === undefined ? today : String(flags.day);
+    if (!isDay(day)) throw new Error(`--day is YYYY-MM-DD, such as ${today}.`);
+    // The model writes the summaries when config/journal.json says "llm": true, or --summaries asks for them
+    // once; --no-llm always leaves it out.
+    const config = await loadJournalConfig(journalConfigFile(flags));
+    const useModel = !flags["no-llm"] && (flags.summaries === true || config?.llm === true);
+    const results = await writeJournal(flags, day, { useModel, skipIfEmpty: false });
+    for (const item of results) process.stdout.write(`${item.status.padEnd(9)} ${path.relative(process.cwd(), item.file) || item.file}\n`);
+    return;
+  }
   if (cmd === "briefs") {
     // The page keeps only the latest briefing of each kind. New ones are exported as they are written;
     // this exports the ones already there, once: a file is named by when its briefing was written.
@@ -599,7 +689,10 @@ Real routes stay in config/clusters.json and config/schedules.json.
   }
   if (cmd === "tick") {
     try {
-      await withLoopLock(lockFile(flags), "tick", () => runTick(flags));
+      await withLoopLock(lockFile(flags), "tick", async () => {
+        await runTick(flags);
+        await runJournalStep(flags);
+      });
     } catch (error) {
       // A tick that finds another loop running has nothing to do. It is not a
       // failure, so cron stays quiet and the next tick tries again.
