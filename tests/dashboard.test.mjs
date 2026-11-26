@@ -7,6 +7,7 @@ import test from "node:test";
 import {
   collectStatus,
   createDashboardServer,
+  listSlackDrafts,
   markSlackReviewed,
   probeModels,
   modelState,
@@ -38,7 +39,7 @@ import { readFile as readFileRaw } from "node:fs/promises";
 import { addAgentNote, appendAck, appendDecision, appendFlag, curateFlags, listActiveAcks, listOpenFlags } from "../src/memory.mjs";
 import { readSelection } from "../src/models.mjs";
 import { causeKey, groupFindings } from "../src/findings.mjs";
-import { unlink as unlinkFile, utimes } from "node:fs/promises";
+import { readdir as readdirFile, unlink as unlinkFile, utimes } from "node:fs/promises";
 
 const NOW = new Date("2026-11-20T18:00:00.000Z");
 
@@ -2962,8 +2963,9 @@ test("the result panel can hold a model's answer too: Brief the state puts its t
   const paths = await fixture();
   const status = await collectStatus({ ...paths, now: NOW, env: {}, fetchImpl: async () => { throw new Error("quiet"); } });
   const script = [...renderDashboard(status).matchAll(/<script>([\s\S]*?)<\/script>/g)].map((m) => m[1]).join("\n");
-  assert.match(script, /describe: \(result\) => showAction\("Brief the state", [^)]*"ok", result\.text, "text"\)/);
-  assert.match(script, /describe: \(result\) => showAction\(title, "Brief written\.[^)]*"ok", result\.text, "text"\)/, "and so does Write a brief");
+  assert.match(script, /describe: \(result\) => showAction\("Brief the state", .*?keptNote\(result\), "ok", result\.text, "text"\)/);
+  assert.match(script, /describe: \(result\) => showAction\(title, "Brief written\..*?keptNote\(result\), "ok", result\.text, "text"\)/, "and so does Write a brief");
+  assert.match(script, /function keptNote\(result\) \{\s*return result\.file \? " Kept as outbox\/briefs\/" \+ result\.file \+ "\." : "";/);
 });
 
 test("each copy icon has a Markdown twin, with a heading and a line saying a model wrote it", async () => {
@@ -2992,5 +2994,66 @@ test("each copy icon has a Markdown twin, with a heading and a line saying a mod
     for (const needle of ['[".copy-md-btn", copyMarkdown]', "outputCopyMd.hidden = !body", 'dataset.format = format === "text" ? "text" : "code"', 'source.dataset.format === "code"', 'root.getAttribute("data-answer-title")', 'while (body.includes(fence)) fence += "\\u0060"']) {
       assert.equal(script.includes(needle), true, needle);
     }
+  });
+});
+
+test("every briefing the model writes is also kept as a dated Markdown file in outbox/briefs", async () => {
+  const { paths } = await bundleFixture();
+  await addAgentNote(paths.memoryPath, "vt02-a is owned by team A.", NOW, { environment: "stg" });
+  const briefs = path.join(paths.outboxPath, "briefs");
+  const listing = async () => (await readdirFile(briefs).catch(() => [])).sort();
+  const clock = [new Date("2026-11-26T09:49:16.123Z"), new Date("2026-11-26T09:52:00.456Z"), new Date("2026-11-26T10:30:00.789Z")];
+  let tick = 0;
+  const model = stubModelServer({ answer: "stg needs a look first.\nprod is healthy." });
+  await withDashboard(paths, { env: MODEL_ENV, fetchImpl: model.fetchImpl, now: () => clock[Math.min(tick, 2)] }, async ({ post }) => {
+    assert.deepEqual(await listing(), [], "nothing is kept before there is a briefing");
+
+    const first = await post("/api/state-brief", {});
+    assert.equal(first.status, 200, JSON.stringify(first.body));
+    assert.equal(first.body.file, "2026-11-26T09-49-16-123Z-state.md", "named by the moment it was written, UTC, first");
+    const text = await readFileRaw(path.join(briefs, first.body.file), "utf8");
+    assert.match(text, /^# State briefing\n\nstg needs a look first\.\nprod is healthy\.\n\n\*Written by a model \(stub\) on 2026-11-26T10:49:16\.123\+01:00 Europe\/Warsaw from the environment checks\. The checks are the facts\.\*\n$/);
+
+    // An environment's brief is kept too, under its own name.
+    tick = 1;
+    const env = await post("/api/digest", { environment: "stg" });
+    assert.equal(env.status, 200, JSON.stringify(env.body));
+    assert.equal(env.body.file, "2026-11-26T09-52-00-456Z-env-stg.md");
+    assert.match(await readFileRaw(path.join(briefs, env.body.file), "utf8"), /^# Brief: stg\n\nstg needs a look first\.[\s\S]*\*Written by a model \(stub\) on [^*]* from what is recorded for stg\. Check it against the records\.\*\n$/);
+
+    // The page keeps only the latest briefing; the folder keeps them all.
+    tick = 2;
+    const second = await post("/api/state-brief", {});
+    assert.equal(second.body.file, "2026-11-26T10-30-00-789Z-state.md");
+    assert.deepEqual(await listing(), ["2026-11-26T09-49-16-123Z-state.md", "2026-11-26T09-52-00-456Z-env-stg.md", "2026-11-26T10-30-00-789Z-state.md"]);
+    assert.match(await readFileRaw(path.join(briefs, "2026-11-26T09-49-16-123Z-state.md"), "utf8"), /^# State briefing/, "the earlier one is untouched");
+
+    // A briefing that was not written is not kept.
+    const noModel = await post("/api/digest", { environment: "ghost" });
+    assert.equal(noModel.status, 400);
+  });
+  assert.equal((await listing()).length, 3, "refused and failed attempts left nothing");
+});
+
+test("a briefing is still written when the file cannot be kept, and the outbox listings do not mind the folder", async () => {
+  const { paths } = await bundleFixture();
+  // The folder's name is taken by a file, so it cannot be made.
+  await writeFile(path.join(paths.outboxPath, "briefs"), "in the way", "utf8");
+  const model = stubModelServer({ answer: "All as the cards say." });
+  await withDashboard(paths, { env: MODEL_ENV, fetchImpl: model.fetchImpl }, async ({ post, page }) => {
+    const ok = await post("/api/state-brief", {});
+    assert.equal(ok.status, 200);
+    assert.equal(ok.body.file, "", "no file, and no failure");
+    assert.match(await page(), /<p class="state-brief-text[^"]*" data-answer-text>All as the cards say\./, "the page has it either way");
+  });
+  // And with the folder there, the Slack draft list and the page carry on as before.
+  const { paths: other } = await bundleFixture();
+  const model2 = stubModelServer({ answer: "Fine." });
+  const draftsBefore = await listSlackDrafts(other.outboxPath);
+  await withDashboard(other, { env: MODEL_ENV, fetchImpl: model2.fetchImpl }, async ({ post, page }) => {
+    assert.equal((await post("/api/state-brief", {})).status, 200);
+    assert.equal((await readdirFile(path.join(other.outboxPath, "briefs"))).length, 1, "the folder is there now");
+    assert.equal((await page()).includes("class=\"env-grid\""), true);
+    assert.deepEqual(await listSlackDrafts(other.outboxPath), draftsBefore, "and the drafts listing is the same as before it");
   });
 });

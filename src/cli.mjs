@@ -16,11 +16,14 @@ import {
   appendDecision,
   appendFlag,
   curateFlags,
+  readDigests,
   showMemory,
 } from "./memory.mjs";
 import { classifyShell } from "./policy.mjs";
 import { resolveSchedules, runDue } from "./schedule.mjs";
 import { fileURLToPath } from "node:url";
+import { exportBrief } from "./briefs.mjs";
+import { readStateBrief } from "./state-brief.mjs";
 import { loadRunbooks, matchRunbooks } from "./runbooks.mjs";
 import { alertMessage, describeLoops, readLoopState, runLoops, writeLoopState } from "./loops.mjs";
 import { loadModelEnv, resolveLlm, summarizeOptions } from "./models.mjs";
@@ -240,6 +243,7 @@ async function main() {
   triage --file incidents/example-lag.json [--config config/clusters.example.json] [--no-llm]
   health --cluster demo [--config config/clusters.json] [--deliver local]
   loops [--schedules config/schedules.json] [--config config/clusters.json]   list every loop, and check them, without touching a cluster
+  briefs export [--outbox outbox] [--state .state/schedules.json] [--memory memory]   keep the briefings already kept as dated Markdown files in outbox/briefs/
   runbooks [--match "<finding line>"] [--dir runbooks] [--examples examples/runbooks]   list runbooks, or find the one for a finding
   tick [--schedules config/schedules.json] [--state .state/schedules.json] [--loop-state .state/loops.json] [--no-llm] [--llm-env .env]
   clusters --config config/clusters.example.json
@@ -524,6 +528,25 @@ Real routes stay in config/clusters.json and config/schedules.json.
     return;
   }
 
+  if (cmd === "briefs") {
+    // The page keeps only the latest briefing of each kind. New ones are exported as they are written;
+    // this exports the ones already there, once: a file is named by when its briefing was written.
+    if ((positionals[0] || "export") !== "export") throw new Error("briefs takes one subcommand: export.");
+    const outbox = flagPath(flags, "outbox", "outbox");
+    const stateDir = path.dirname(flagPath(flags, "state", ".state/schedules.json"));
+    const kept = [];
+    const state = await readStateBrief(path.join(stateDir, "state-brief.json"));
+    if (state) kept.push({ kind: "state", at: state.at, text: state.text, model: state.model });
+    for (const [environment, digest] of Object.entries(await readDigests(memoryDir(flags)))) {
+      kept.push({ kind: "environment", scope: environment, at: digest.at, text: digest.text, model: digest.model ?? "" });
+    }
+    if (kept.length === 0) process.stdout.write("(no briefings are kept)\n");
+    for (const brief of kept) {
+      const result = await exportBrief(outbox, brief);
+      process.stdout.write(`${result.written ? "exported" : "already there"}  ${path.relative(process.cwd(), result.file) || result.file}\n`);
+    }
+    return;
+  }
   if (cmd === "runbooks") {
     // The operator's own (runbooks/, not committed) come first and hide an example of the same name.
     const own = flagPath(flags, "dir", "runbooks");
