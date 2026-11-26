@@ -484,3 +484,34 @@ test("a note put away or expired shows up in the journal files when they are wri
   await writeJournalDay({ outbox, memoryPath: memory, environments: ["stg"], day: "2026-11-27", readFindings: async () => [] });
   assert.match(await readFile(path.join(outbox, "journal", "2026-11-27", "stg", "brief.md"), "utf8"), /- 00:00 Expired: Holds through tonight\. \(it held until 2026-11-26\)/);
 });
+
+test("the day's file for all environments lists the briefings the dashboard wrote that day, and they count as the day having happened", async () => {
+  const names = ["2026-11-26T10-30-00-000Z-state.md", "2026-11-26T09-49-16-123Z-state.md", "2026-11-26T09-52-00-456Z-env-stg.md", "notes.txt"];
+  const global = collectGlobalDay({ day: DAY, notes: [], noteEvents: [], decisions: [], briefNames: names });
+  assert.deepEqual(global.briefs.map((row) => row.name), ["2026-11-26T09-49-16-123Z-state.md", "2026-11-26T10-30-00-000Z-state.md"], "oldest first, and only the automatic state briefings");
+  const text = renderAllDay({ day: DAY, environments: [], global });
+  assert.match(text, /## State briefings \(2\)\n\n\*Written by a model, automatically, while the dashboard was running; each is a file of its own\.\*\n\n- 10:49 \[2026-11-26T09-49-16-123Z-state\.md\]\(briefs\/2026-11-26T09-49-16-123Z-state\.md\)\n- 11:30 \[2026-11-26T10-30-00-000Z-state\.md\]\(briefs\/2026-11-26T10-30-00-000Z-state\.md\)\n/);
+  assert.equal(renderAllDay({ day: DAY, environments: [], global: collectGlobalDay({ day: DAY }) }).includes("State briefings"), false, "none, no section");
+  assert.equal(isEmptyDay({ environments: [], global: collectGlobalDay({ day: DAY }) }), true);
+  assert.equal(isEmptyDay({ environments: [], global }), false, "a day with briefings is not an empty one");
+});
+
+test("writing a day's journal picks up the briefings in its folder, and a new one makes the file be written again", async () => {
+  const { exportJournalBrief } = await import("../src/briefs.mjs");
+  const memory = await mkdtemp(path.join(tmpdir(), "kafka-sre-journalbriefs-"));
+  const outbox = path.join(memory, "outbox");
+  await mkdir(outbox, { recursive: true });
+  const run = () => writeJournalDay({ outbox, memoryPath: memory, environments: [], day: DAY, readFindings: async () => [] });
+  assert.deepEqual(await run(), [{ file: path.join(outbox, "journal", DAY, "brief.md"), status: "written" }]);
+  assert.deepEqual((await run()).map((item) => item.status), ["unchanged"]);
+  await exportJournalBrief(outbox, { at: "2026-11-26T09:49:16.123Z", text: "stg needs a look.", model: "m1", every: "5m" });
+  assert.deepEqual((await run()).map((item) => item.status), ["updated"], "a briefing is a fact about the day");
+  assert.match(await readFile(path.join(outbox, "journal", DAY, "brief.md"), "utf8"), /- 10:49 \[2026-11-26T09-49-16-123Z-state\.md\]\(briefs\/2026-11-26T09-49-16-123Z-state\.md\)/);
+  assert.deepEqual((await run()).map((item) => item.status), ["unchanged"]);
+  // A day with only briefings in it is not skipped as empty.
+  const lone = await mkdtemp(path.join(tmpdir(), "kafka-sre-journallone-"));
+  await mkdir(path.join(lone, "outbox"), { recursive: true });
+  await exportJournalBrief(path.join(lone, "outbox"), { at: "2026-11-26T09:49:16.123Z", text: "x" });
+  const kept = await writeJournalDay({ outbox: path.join(lone, "outbox"), memoryPath: lone, environments: [], day: DAY, readFindings: async () => [], skipIfEmpty: true });
+  assert.equal(kept.length, 1);
+});

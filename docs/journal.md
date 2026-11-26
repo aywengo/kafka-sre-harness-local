@@ -6,6 +6,7 @@ A journal of each day, kept as files: for each environment, and for all of them 
 outbox/journal/
   2026-11-26/
     brief.md          all environments, for the day
+    briefs/           the state briefings the dashboard wrote by itself that day (auto-brief)
     stg/brief.md      one environment, for the day
     prod/brief.md
     dev/brief.md
@@ -25,6 +26,8 @@ Each environment's file lists, with the time of each (Europe/Warsaw):
 - **Checks**: how many ran, how many could not read the cluster and when that stretch began and ended, and any alert that was sent.
 
 The file for all environments is a table with one row per environment (new, resolved, acknowledged, notes added, notes changed, open at the end, checks), each linking to its own file, followed by what happened to the notes that name no environment, and the decisions that were written for all environments. A note's life is described in [the how-to](how-to.md#a-notes-life).
+
+- **State briefings**, in the file for all environments: the briefings the dashboard wrote by itself that day, with the time of each and a link to its file in `briefs/`. They are written by [auto-brief](how-to.md#knowledge-and-memory-in-the-dashboard) while the dashboard is running, a day's folder holds every one of them, and a day with only briefings is not an empty day. A briefing is a fact about the day, so writing one makes the day's file be written again.
 
 A narrower loop, such as a connectors-only check, is compared with its own previous check, and a finding that two loops both saw is one event. Findings are compared with the last good check before midnight, so the day starts from where the night left it.
 
@@ -67,4 +70,4 @@ A day is the harness's own calendar day, Europe/Warsaw, local midnight to midnig
 
 The journal holds what the harness recorded, and nothing it would have to guess. If the harness was not running, or its tunnel was down, the day says so under *Checks*, and findings from that time are not there to report. The journal does not replace the dashboard's view of now: it is the record of the day that has gone.
 
-It is separate from `outbox/briefs/`, which keeps every briefing the model has written on request. A journal is written on a schedule, per day, and its facts do not need a model.
+It is separate from `outbox/briefs/`, which keeps every briefing the model has written on request; the ones written by auto-brief are in the journal's `briefs/` folders instead. A journal is written on a schedule, per day, and its facts do not need a model.

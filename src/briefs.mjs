@@ -1,6 +1,7 @@
 import { mkdir, writeFile } from "node:fs/promises";
 import path from "node:path";
-import { formatWarsaw } from "./time.mjs";
+import { autoBriefLabel } from "./auto-brief.mjs";
+import { formatWarsaw, warsawDay } from "./time.mjs";
 
 // Every briefing the model writes successfully is also kept as a Markdown file in
 // outbox/briefs/, named by the time it was written, so there is a dated record of
@@ -58,6 +59,32 @@ export async function exportBrief(outbox, { kind, scope = "", at, text, model = 
   const dir = path.join(outbox, BRIEFS_DIR);
   await mkdir(dir, { recursive: true });
   const file = path.join(dir, briefFileName({ kind, scope, at }));
+  try {
+    await writeFile(file, briefMarkdown(doc), { encoding: "utf8", flag: "wx" });
+    return { file, written: true };
+  } catch (error) {
+    if (error?.code === "EEXIST") return { file, written: false, reason: "Already exported." };
+    throw error;
+  }
+}
+
+// An automatic briefing is kept in the journal, in the folder of the day it was written (Europe/Warsaw):
+//   outbox/journal/2026-11-26/briefs/2026-11-26T09-49-16-123Z-state.md
+// Named by the moment it was written, like the others, and never overwritten.
+export const JOURNAL_BRIEFS_DIR = "briefs";
+export const JOURNAL_BRIEF_NAME = /^(\d{4}-\d{2}-\d{2})T(\d{2})-(\d{2})-(\d{2})-(\d{3})Z-state\.md$/;
+
+export async function exportJournalBrief(outbox, { at, text, model = "", every = "" }) {
+  if (!outbox) return { file: "", written: false, reason: "There is no outbox to keep it in." };
+  if (!text || !String(text).trim()) return { file: "", written: false, reason: "There was nothing to keep." };
+  const doc = {
+    title: "State briefing",
+    text,
+    meta: `Written by a model${model ? ` (${model})` : ""}, automatically${every ? ` (every ${autoBriefLabel(every)})` : ""}, on ${formatWarsaw(new Date(at))} from the environment checks. The checks are the facts.`,
+  };
+  const dir = path.join(outbox, "journal", warsawDay(new Date(at)), JOURNAL_BRIEFS_DIR);
+  await mkdir(dir, { recursive: true });
+  const file = path.join(dir, briefFileName({ kind: "state", at }));
   try {
     await writeFile(file, briefMarkdown(doc), { encoding: "utf8", flag: "wx" });
     return { file, written: true };
