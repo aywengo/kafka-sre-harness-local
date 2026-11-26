@@ -28,6 +28,7 @@ import {
   listOpenFlags,
   listPendingProposals,
   memoryPaths,
+  listOpenNotes,
   parseAgentNotes,
   readAgent,
   readJournal,
@@ -638,7 +639,7 @@ export async function collectStatus(options = {}) {
     features: featureSettings.features,
     featuresError: featureSettings.error,
     stateBrief: await stateBriefStatus(stateBriefPathFor(options), loops),
-    digests: knowledgeOn ? await digestsStatus(memoryPath, [...new Set(loops.map((loop) => loop.environment))]) : [],
+    digests: knowledgeOn ? await digestsStatus(memoryPath, [...new Set(loops.map((loop) => loop.environment))], now) : [],
     slack,
     slackSource,
     drafts,
@@ -647,17 +648,17 @@ export async function collectStatus(options = {}) {
     connectableEnvironments: environments.filter((environment) => environment.connect).map((environment) => environment.name),
     loopLock,
     code: await codeFreshness(options.startedAt),
-    ...(knowledgeOn ? await recentKnowledge(memoryPath) : { decisions: [], notes: [] }),
+    ...(knowledgeOn ? await recentKnowledge(memoryPath, "", now) : { decisions: [], notes: [] }),
   };
 }
 
 // The latest decisions and notes, newest first, for the Knowledge card.
-async function recentKnowledge(memoryPath, scope = "") {
+async function recentKnowledge(memoryPath, scope = "", now = new Date()) {
   if (!memoryPath || !(await readable(memoryPath))) return { decisions: [], notes: [] };
   try {
     const paths = memoryPaths(memoryPath);
     const decisions = await readJournal(paths.decisions);
-    const notes = parseAgentNotes(await readAgent(paths.agent));
+    const notes = await listOpenNotes(memoryPath, now);
     // With a scope, only what applies to that environment: its own, and what names
     // no environment. Without one, everything, newest first.
     const applies = (row) => !scope || !row.environment || row.environment === scope;
@@ -732,7 +733,7 @@ export async function recordNote(options) {
   const composed = resource ? `${resource}: ${text}` : text;
   if (composed.length > MAX_NOTE) throw new Error(`A note, with the resource it is about, is at most ${MAX_NOTE} characters.`);
   const environment = await assertKnownEnvironment(configPath, options.environment);
-  await addAgentNote(memoryPath, composed, now ?? new Date(), { environment });
+  await addAgentNote(memoryPath, composed, now ?? new Date(), { environment, until: options.until });
   return { environment };
 }
 
@@ -916,12 +917,12 @@ export function notePacket({ environment, lines, context = {} }) {
 // All that applies to one environment, oldest first, as far back as a brief reads:
 // its own decisions and notes, and those that name none.
 const DIGEST_RECORDS = 40;
-async function recordsFor(memoryPath, scope) {
+async function recordsFor(memoryPath, scope, now = new Date()) {
   const paths = memoryPaths(memoryPath);
   const applies = (row) => !row.environment || row.environment === scope;
   return {
     decisions: (await readJournal(paths.decisions)).filter(applies).slice(-DIGEST_RECORDS),
-    notes: parseAgentNotes(await readAgent(paths.agent)).filter(applies).slice(-DIGEST_RECORDS),
+    notes: (await listOpenNotes(memoryPath, now)).filter(applies).slice(-DIGEST_RECORDS),
   };
 }
 
@@ -942,12 +943,12 @@ export function digestPacket({ environment, decisions = [], notes = [] }) {
 
 // For the Knowledge pane: each environment's records, and its brief if there is
 // one, with whether that brief still matches them.
-async function digestsStatus(memoryPath, environmentNames) {
+async function digestsStatus(memoryPath, environmentNames, now = new Date()) {
   if (!memoryPath || !(await readable(memoryPath))) return [];
   const stored = await readDigests(memoryPath);
   const rows = [];
   for (const environment of environmentNames) {
-    const records = await recordsFor(memoryPath, environment);
+    const records = await recordsFor(memoryPath, environment, now);
     const digest = stored[environment];
     if (!records.decisions.length && !records.notes.length && !digest) continue;
     rows.push({
@@ -1040,7 +1041,8 @@ export async function applyTidy(memoryPath, actions) {
       if (new Set(rows.map((row) => row.environment)).size !== 1) throw Object.assign(new Error("Only notes about the same environment can be merged."), { status: 400 });
       const newest = wanted.map((id) => index.get(id)).sort((a, b) => a - b).at(-1);
       drop.delete(ids[newest]);
-      replace.set(newest, { at: notes[newest].at, environment: rows[0].environment, text });
+      const untils = rows.map((row) => row.until);
+      replace.set(newest, { at: notes[newest].at, environment: rows[0].environment, until: untils.every(Boolean) ? [...untils].sort().at(-1) : "", text });
     }
   }
   const next = notes.flatMap((note, position) => (drop.has(ids[position]) ? [] : [replace.get(position) ?? note]));
@@ -1179,10 +1181,10 @@ export async function createBundle(options) {
     }
   }
   const proposals = group.kind === "Disk" ? extractSection(await readReportText(latest.ref), "## Proposed actions") : [];
-  const context = await recentKnowledge(memoryPath, name);
+  const context = await recentKnowledge(memoryPath, name, when);
   const knowledgeOn = (await loadFeatures(featuresPathFor({ configPath }))).features.knowledge;
   const digest = knowledgeOn ? (await readDigests(memoryPath))[name] : null;
-  if (digest && digest.sourceHash === digestSourceHash(await recordsFor(memoryPath, name))) context.brief = digest.text;
+  if (digest && digest.sourceHash === digestSourceHash(await recordsFor(memoryPath, name, when))) context.brief = digest.text;
   const markdown = buildBundle({ environment, group, totalFindings: findings.length, check: { at: latest.at, report: reportName(latest.ref, options.outboxPath) }, stack, proposals, context, now: when });
   return { markdown, bytes: Buffer.byteLength(markdown), objects: group.lines.length, stack: stack ? { ok: stack.ok, reason: stack.reason ?? "" } : null };
 }
@@ -2996,7 +2998,7 @@ export function createDashboardServer(options) {
               if (lines.length) break;
             }
             if (lines.length === 0) throw Object.assign(new Error(`That finding is no longer in the latest check of ${environment}. Reload the page.`), { status: 404 });
-            const context = await recentKnowledge(paths.memoryPath, environment);
+            const context = await recentKnowledge(paths.memoryPath, environment, options.now?.() ?? new Date());
             const answer = await summarize(notePacket({ environment, lines, context }), taskModelOptions(profile, { systemPrompt: NOTE_SYSTEM_PROMPT, maxTokens: 300, fetchImpl: options.fetchImpl }));
             if (!answer.used || !answer.text.trim()) throw Object.assign(new Error(answer.reason || "The model did not answer."), { status: 502 });
             // The model's words are untrusted text: scrubbed like any note, and kept short.
@@ -3086,7 +3088,7 @@ export function createDashboardServer(options) {
             const profile = await modelForTask(paths, options.env ?? process.env);
             const environment = await assertKnownEnvironment(paths.configPath, body.environment);
             if (!environment) throw Object.assign(new Error("A brief is about one environment."), { status: 400 });
-            const records = await recordsFor(paths.memoryPath, environment);
+            const records = await recordsFor(paths.memoryPath, environment, options.now?.() ?? new Date());
             if (!records.decisions.length && !records.notes.length) {
               throw Object.assign(new Error(`Nothing has been recorded for ${environment} yet, so there is nothing to brief.`), { status: 400 });
             }
@@ -3171,6 +3173,7 @@ export function createDashboardServer(options) {
             environment: body.environment,
             resource: body.resource,
             text: body.text,
+            until: body.until,
             now: options.now?.() ?? new Date(),
           });
           res.writeHead(200, { "content-type": "application/json" });

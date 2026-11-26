@@ -12,7 +12,7 @@ The knowledge base is `memory/`, local and not committed. It holds what the oper
 | It is | Record it as | How |
 | --- | --- | --- |
 | A choice about architecture or infrastructure the operator confirmed | a decision | `memory decision --topic architecture\|infra --title ... --decision ... --because ... [--environment <name>]` |
-| A fact or lesson about one environment or finding ("vt02-a is owned by team A until Friday") | a note for that environment | `memory agent --add "..." --environment <name>`, or ✎ on the finding in the dashboard |
+| A fact or lesson about one environment or finding ("vt02-a is owned by team A until Friday") | a note for that environment, with an end date if it is only true for a while | `memory agent --add "..." --environment <name> [--until YYYY-MM-DD \| --days N]`, or ✎ on the finding in the dashboard |
 | How the agent should work next time | a note for no environment | `memory agent --add "..."` |
 | The harness lacks a check or field, or reports one wrongly | a flag | `memory flag --kind gap\|wrong --title ... --detail ...` |
 | A procedure worth repeating | a skill flag, then a proposal | `memory flag --kind skill ...`, then `memory curate` when asked |
@@ -26,6 +26,15 @@ The knowledge base is `memory/`, local and not committed. It holds what the oper
 4. Write each entry so it can be used cold. One fact per note, the resource named as the report names it, no command in it, no secret. Leave out tokens, webhook URLs, certificate bodies, and the names of real people or companies: say the team or the role. The CLI scrubs tokens and webhooks, but do not rely on that.
 5. Change memory only through the CLI or the dashboard. Do not edit `memory/` files by hand: the CLI scrubs, bounds, and writes them atomically.
 6. Missing or wrong knowledge is a flag, and you keep working from the report. Do not write a skill in that turn. Run `memory curate` only when asked. Run `memory accept <id>` only after the operator names the proposal id, and read the proposal first: a `Status: DRAFT` has placeholder steps and is refused until it has real ones and a description that says when to use it. `memory dismiss <id>` closes a flag or proposal without making a skill.
+
+## A note's life
+
+A note is open, expired (its `--until` day has passed, by itself), archived, or promoted. Only an open note goes out with a bundle or into a brief. Look at them with `memory notes` (`--state all`, `--environment <name>`, `--expiring 3`).
+
+- Give a note an end date when it is only true for a while (an owner for this week, a known outage). Do not leave a temporary fact open for ever: it keeps going out after it stops being true.
+- When a note is no longer true or no longer needed, archive it with a reason: `memory notes archive <id> --reason "..."`. Do that when the operator says so, not on your own judgement.
+- When a note turns out to be a standing choice, promote it to a decision (`memory notes promote <id> --to decision --topic infra --because "..."`). When it is a procedure worth repeating, promote it to a skill idea (`--to skill --title ...`), which `memory curate` and `memory accept` then handle as a flag. The operator confirms the reason for a decision, and names the proposal id to accept a skill.
+- An archived, expired or promoted note can be restored: `memory notes restore <id>`.
 
 ## What the dashboard's model buttons do
 

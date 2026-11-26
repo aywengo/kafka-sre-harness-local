@@ -77,7 +77,45 @@ The page writes two things. **✎ on a finding** asks for a note and saves it fo
 
 What the page writes is scrubbed of tokens, webhook URLs, and PEM blocks like any other memory write, and a request over 64 KB is refused. A note longer than 2,000 characters (with the resource name it starts with) is refused rather than cut. Flags come from `memory flag`: `memory curate` turns open flags into proposals, and `memory accept` is still what creates a skill. The page never edits a skill file; it can only **Dismiss** a flag or proposal, which closes it and moves the proposal file aside.
 
-Decisions are structured (topic, title, decision, because), so they stay on the CLI: `node src/cli.mjs memory decision`. Notes are added with `node src/cli.mjs memory agent --add "text"`.
+Decisions are structured (topic, title, decision, because), so they stay on the CLI: `node src/cli.mjs memory decision`. Notes are added with `node src/cli.mjs memory agent --add "text"`, and a note has a life: see [A note's life](#a-notes-life).
+
+## A note's life
+
+A note is only ever added to `memory/agent.md`. What becomes of it afterwards is a line in `memory/notes.jsonl`, so nothing is rewritten or lost. A note is in one of four states:
+
+| State | Meaning | Goes out in a bundle, a brief, the pane? |
+| --- | --- | --- |
+| **open** | The default. | Yes. It is the only state that does. |
+| **expired** | Its `until` day has passed. It happens by itself, like an acknowledgement. | No |
+| **archived** | Put away by a person: no longer true, or no longer needed. | No |
+| **promoted** | Turned into something else, which now carries it. The note keeps a pointer. | No |
+
+A note can say how long it holds when it is written. `--until 2026-12-01` is the last day it holds, Europe/Warsaw, and `--days 3` is three days from today; after that day it expires by itself:
+
+```bash
+node src/cli.mjs memory agent --add "vt02-a is owned by team A." --environment stg --days 3
+```
+
+Then:
+
+```bash
+node src/cli.mjs memory notes                          # the open ones, each with its id
+node src/cli.mjs memory notes --state all              # every state; also open, expired, archived, promoted
+node src/cli.mjs memory notes --environment stg        # what applies to stg: its own, and those naming none
+node src/cli.mjs memory notes --expiring 3             # open notes that stop holding within three days
+node src/cli.mjs memory notes archive <id> --reason "fixed upstream"
+node src/cli.mjs memory notes restore <id>             # back to open, with no end date
+node src/cli.mjs memory notes restore <id> --days 7    # back to open, or extend an open one
+node src/cli.mjs memory notes promote <id> --to decision --topic infra --because "agreed with the owner"
+node src/cli.mjs memory notes promote <id> --to skill --title oom-killed-broker
+```
+
+A note is named by a ten-character id, shown in the list. The first four characters or more are enough when they fit one note. The id comes from what the note says and when, so it does not change when Tidy rewrites the file.
+
+- **Promote to a decision** records a decision from the note: the title defaults to its first sentence, the decision is its text, the environment is kept, and `--because` and `--topic` are required, because a decision needs a reason. **Promote to a skill** raises a skill flag with the note as its detail, which `memory curate` and `memory accept` then turn into a skill the usual way. The thing is made first, so a note is never marked promoted to something that was refused. A runbook is written by hand, so a note is not promoted to one.
+- **Restoring** an archived, expired or promoted note makes it open again. An expired note comes back with the date you give, or with no end date, or it would expire again at once. An open note can be extended the same way. An archived note cannot be archived again, and a promoted one has to be restored first.
+- **The journal** still lists a note on the day it was written, whatever became of it since.
+- **What the readers see.** A bundle, a brief's records, the `memory show` listing and the Knowledge pane use open notes only, so archiving or expiring a note makes a kept brief go out of date. The ✎ on a finding takes the same `until` through `POST /api/note`.
 
 ## Use OpenCode or Claude Code
 
