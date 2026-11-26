@@ -46,7 +46,7 @@ Curate, Suggest a note, Write a brief, Tidy notes, and Brief the state ask the c
 
 ## The journal
 
-The harness also writes a journal of each day, in `outbox/journal/<day>/`, for each environment and for all of them: new and resolved findings, acknowledgements, notes, and what was open at the end. It is built from the records above and from the checks, so it is the place to read what a day held. Read it; do not write or edit it. A file is rewritten when its facts change, and a note you want in it goes in through the CLI (`memory agent`) like any other.
+The harness also writes a journal of each day, in `outbox/journal/<day>/`, for each environment and for all of them: new and resolved findings, acknowledgements, notes, and what was open at the end. It is built from the records above and from the checks, so it is the place to read what a day held. A note's whole life is in it, each step on the day it happened: added, expired, archived, restored, extended, promoted. Read it; do not write or edit it. A file is rewritten when its facts change, and a note you want in it goes in through the CLI (`memory agent`) like any other.
 
 ## Keep it here
 

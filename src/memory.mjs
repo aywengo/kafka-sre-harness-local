@@ -558,7 +558,7 @@ export function noteId(note) {
   return createHash("sha256").update(`${note.at}\u0000${note.environment ?? ""}\u0000${note.text}`).digest("hex").slice(0, 10);
 }
 
-async function readNoteEvents(dir) {
+export async function readNoteEvents(dir) {
   return (await readJournal(memoryPaths(dir).notes)).filter((row) => row?.id && NOTE_ACTIONS.has(row.action));
 }
 
@@ -581,6 +581,64 @@ export async function readNotes(dir, now = new Date()) {
     if (state === "open" && until && now.getTime() >= dayBounds(until).end.getTime()) state = "expired";
     return { id, at: note.at, environment: note.environment, text: note.text, until, state, ...detail };
   });
+}
+
+// Everything that happened to the notes, in order, up to a time: each is added, then expires by
+// itself, is archived, restored, extended or promoted. Worked out from agent.md and the event log,
+// like a state is, so it is the same however often it is asked. An expiry is the moment its "until"
+// day ended (midnight, Europe/Warsaw), and happens only if the note was still open then; one that
+// was archived, promoted or extended first never expires at that moment.
+//   -> { events: [{ id, at, kind, environment, text, until, reason, to, ref, by }], openIds: Set }
+// `openIds` is the notes that are open at the horizon. The horizon is exclusive: an expiry exactly
+// at it belongs to what comes after.
+export function noteLifecycle(notes, rawEvents, horizon) {
+  const limit = horizon.getTime();
+  const byId = new Map();
+  for (const event of rawEvents) {
+    if (!event?.id || !NOTE_ACTIONS.has(event.action)) continue;
+    if (!byId.has(event.id)) byId.set(event.id, []);
+    byId.get(event.id).push(event);
+  }
+  const events = [];
+  const openIds = new Set();
+  for (const note of notes) {
+    const id = noteId(note);
+    const common = { id, environment: note.environment, text: note.text };
+    const added = Date.parse(note.at);
+    if (!(added < limit)) continue;
+    events.push({ ...common, at: note.at, kind: "added", until: note.until });
+    let until = note.until;
+    let state = "open";
+    const expiry = () => (until ? dayBounds(until).end.getTime() : Infinity);
+    const expire = (before) => {
+      if (state === "open" && expiry() <= before && expiry() < limit) {
+        events.push({ ...common, at: new Date(expiry()).toISOString(), kind: "expired", until });
+        state = "expired";
+      }
+    };
+    for (const event of (byId.get(id) ?? []).sort((left, right) => Date.parse(left.at) - Date.parse(right.at))) {
+      const at = Date.parse(event.at);
+      if (!(at < limit)) break;
+      expire(at);
+      const by = event.by ?? "";
+      if (event.action === "archive") {
+        events.push({ ...common, at: event.at, kind: "archived", reason: event.reason ?? "", by });
+        state = "archived";
+      } else if (event.action === "promote") {
+        events.push({ ...common, at: event.at, kind: "promoted", to: event.to, ref: event.ref ?? "", by });
+        state = "promoted";
+      } else {
+        const wasOpen = state === "open";
+        until = event.until ?? "";
+        events.push({ ...common, at: event.at, kind: wasOpen ? "extended" : "restored", until, by });
+        state = "open";
+      }
+    }
+    expire(limit);
+    if (state === "open") openIds.add(id);
+  }
+  events.sort((left, right) => Date.parse(left.at) - Date.parse(right.at));
+  return { events, openIds };
 }
 
 export async function listOpenNotes(dir, now = new Date()) {

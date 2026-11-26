@@ -7,7 +7,7 @@ import test from "node:test";
 import { fileURLToPath } from "node:url";
 import {
   addAgentNote, appendNoteEvent, findNote, formatNotes, listOpenNotes, noteId, parseAgentNotes, promoteNote, readAgent, readJournal,
-  readNotes, showMemory, writeAgentNotes, memoryPaths,
+  readNotes, showMemory, writeAgentNotes, memoryPaths, noteLifecycle,
 } from "../src/memory.mjs";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
@@ -230,4 +230,32 @@ test("memory agent takes --until or --days, and memory notes lists, archives, re
   assert.match(cli(memory, ["notes", "archive"]).stderr, /needs a note id/);
   assert.match(cli(memory, ["notes", "archive", "zzzz"]).stderr, /No note starts with "zzzz"/);
   assert.match(cli(memory, ["notes", "shred", "abcd"]).stderr, /takes one of: list, archive, restore, promote/);
+});
+
+test("a note's whole life is worked out in order, up to a horizon that is not included", () => {
+  const note = { at: "2026-11-20T10:00:00.000Z", environment: "stg", until: "2026-11-22", text: "A note." };
+  const id = noteId(note);
+  const kinds = (events) => events.map((event) => `${event.kind}@${event.at.slice(0, 16)}`);
+  // Added, then expired as the 23rd begins in Warsaw (22:00... 23:00 UTC), then restored with no end, then archived.
+  const rawEvents = [
+    { id, action: "restore", at: "2026-11-25T09:00:00.000Z", until: "", by: "rome" },
+    { id, action: "archive", at: "2026-11-26T09:00:00.000Z", reason: "done" },
+    { id: "ffffffffff", action: "archive", at: "2026-11-26T09:00:00.000Z" },
+    { id, action: "delete", at: "2026-11-26T10:00:00.000Z" },
+  ];
+  const full = noteLifecycle([note], rawEvents, new Date("2026-12-01T00:00:00.000Z"));
+  assert.deepEqual(kinds(full.events), ["added@2026-11-20T10:00", "expired@2026-11-22T23:00", "restored@2026-11-25T09:00", "archived@2026-11-26T09:00"], "an event of another note, and one that is no action, are ignored");
+  assert.equal(full.openIds.has(id), false);
+
+  // The horizon is not included: something at the horizon belongs to what comes after it.
+  const atExpiry = noteLifecycle([note], [], new Date("2026-11-22T23:00:00.000Z"));
+  assert.deepEqual(kinds(atExpiry.events), ["added@2026-11-20T10:00"], "its expiry is at the horizon, so not yet");
+  assert.equal(atExpiry.openIds.has(id), true);
+  assert.deepEqual(kinds(noteLifecycle([note], [], new Date("2026-11-22T23:00:00.001Z")).events), ["added@2026-11-20T10:00", "expired@2026-11-22T23:00"]);
+  assert.deepEqual(noteLifecycle([note], [], new Date("2026-11-20T10:00:00.000Z")).events, [], "not yet written at the horizon");
+
+  // Extended before it ends: it does not expire at the old time.
+  const extended = noteLifecycle([note], [{ id, action: "restore", at: "2026-11-21T09:00:00.000Z", until: "2026-12-10" }], new Date("2026-11-30T00:00:00.000Z"));
+  assert.deepEqual(kinds(extended.events), ["added@2026-11-20T10:00", "extended@2026-11-21T09:00"]);
+  assert.equal(extended.openIds.has(id), true);
 });

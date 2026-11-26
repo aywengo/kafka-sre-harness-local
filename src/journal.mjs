@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { diffFindings, extractFindings, findingKey, groupFindings, resourceLabel } from "./findings.mjs";
-import { memoryPaths, parseAgentNotes, readActionsSince, readAgent, readJournal } from "./memory.mjs";
+import { memoryPaths, noteId, noteLifecycle, parseAgentNotes, readActionsSince, readAgent, readJournal, readNoteEvents } from "./memory.mjs";
 import { FRIENDLY_STYLE } from "./style.mjs";
 import { dayBounds, warsawClock } from "./time.mjs";
 
@@ -77,14 +77,15 @@ const digest = (value) => createHash("sha256").update(JSON.stringify(value)).dig
 // A file is kept while its facts and the way they are written are the same. Change what the
 // files look like (a heading, a line's wording) and raise this, so every file is written again
 // the next time it is looked at, rather than keeping the old wording until its facts change.
-export const JOURNAL_FORMAT = 2;
+export const JOURNAL_FORMAT = 3;
 export const fingerprint = (facts) => digest({ format: JOURNAL_FORMAT, facts });
 
 // What the harness recorded about one environment on one day.
 //   actions     every action from before the day on (the day's, and the check before it)
 //   readFindings(ref) the finding lines of a report, or null when the report is gone
-export async function collectEnvironmentDay({ environment, day, actions, acks = [], notes = [], decisions = [], readFindings }) {
+export async function collectEnvironmentDay({ environment, day, actions, acks = [], notes = [], noteEvents = [], decisions = [], readFindings }) {
   const { start, end } = dayBounds(day);
+  const life = noteLife(notes, noteEvents, day, (row) => row.environment === environment);
   const inDay = (iso) => Date.parse(iso) >= start.getTime() && Date.parse(iso) < end.getTime();
   const mine = actions.filter((row) => row.environment === environment);
 
@@ -155,19 +156,40 @@ export async function collectEnvironmentDay({ environment, day, actions, acks = 
     newFindings,
     resolved,
     acks: scoped(acks).map((row) => ({ at: row.at, action: row.action === "unack" ? "unack" : "ack", label: oneLine(row.label || row.key, 200), reason: oneLine(row.reason, 300), by: row.by || "", until: row.until || "" })),
-    notes: scoped(notes).map((row) => ({ at: row.at, text: oneLine(row.text, 600) })),
+    notes: life.events,
+    notesOpen: life.open,
     decisions: scoped(decisions).map((row) => ({ at: row.at, title: oneLine(row.title, 200), decision: oneLine(row.decision, 400), because: oneLine(row.because, 400) })),
     open: { count: open.length, groups: openGroups },
     checks: { total, unread, alerts: mine.filter((row) => row.kind === "alert" && inDay(row.at)).map((row) => ({ at: row.at, summary: oneLine(row.summary, 200) })) },
   };
 }
 
-// What was recorded for all environments at once, on that day.
-export function collectGlobalDay({ day, notes = [], decisions = [] }) {
+// What happened to the notes of one scope on one day: each was added, or expired by itself, or was
+// archived, restored, extended or promoted, with the time of it; and how many are open when the day ends.
+function noteLife(notes, noteEvents, day, inScope) {
   const { start, end } = dayBounds(day);
+  const { events, openIds } = noteLifecycle(notes, noteEvents, end);
+  const scoped = new Set(notes.filter(inScope).map(noteId));
+  return {
+    events: events
+      .filter((event) => scoped.has(event.id) && Date.parse(event.at) >= start.getTime())
+      .map((event) => ({
+        at: event.at, kind: event.kind, text: oneLine(event.text, event.kind === "added" ? 600 : 200),
+        ...(event.until !== undefined ? { until: event.until } : {}), ...(event.reason ? { reason: oneLine(event.reason, 200) } : {}),
+        ...(event.to ? { to: event.to, ref: oneLine(event.ref, 200) } : {}), ...(event.by ? { by: event.by } : {}),
+      })),
+    open: [...scoped].filter((id) => openIds.has(id)).length,
+  };
+}
+
+// What was recorded for all environments at once, on that day.
+export function collectGlobalDay({ day, notes = [], noteEvents = [], decisions = [] }) {
+  const { start, end } = dayBounds(day);
+  const life = noteLife(notes, noteEvents, day, (row) => !row.environment);
   const unscoped = (rows) => rows.filter((row) => !row.environment && Date.parse(row.at) >= start.getTime() && Date.parse(row.at) < end.getTime());
   return {
-    notes: unscoped(notes).map((row) => ({ at: row.at, text: oneLine(row.text, 600) })),
+    notes: life.events,
+    notesOpen: life.open,
     decisions: unscoped(decisions).map((row) => ({ at: row.at, title: oneLine(row.title, 200), decision: oneLine(row.decision, 400), because: oneLine(row.because, 400) })),
   };
 }
@@ -177,6 +199,28 @@ const unreadWindow = (rows) => (rows.length === 1 ? `at ${clock(rows[0].at)}` : 
 
 const plural = (n, word) => `${n} ${word}${n === 1 ? "" : "s"}`;
 const list = (items) => (items.length ? items : ["None."]);
+
+// One thing that happened to a note, as a line: what it was, the note, and the detail that matters.
+function noteLine(row) {
+  const who = row.by ? `by ${row.by}` : "";
+  const detail = (...parts) => { const kept = parts.filter(Boolean); return kept.length ? ` (${kept.join("; ")})` : ""; };
+  switch (row.kind) {
+    case "added": return `- ${clock(row.at)} Added: ${row.text}${row.until ? ` (holds until ${row.until})` : ""}`;
+    case "expired": return `- ${clock(row.at)} Expired: ${row.text} (it held until ${row.until})`;
+    case "archived": return `- ${clock(row.at)} Archived: ${row.text}${detail(row.reason, who)}`;
+    case "restored": return `- ${clock(row.at)} Restored: ${row.text}${detail(row.until ? `holds until ${row.until}` : "no end date", who)}`;
+    case "extended": return `- ${clock(row.at)} Extended: ${row.text}${detail(`now holds until ${row.until}`, who)}`;
+    case "promoted": return `- ${clock(row.at)} Promoted to ${row.to}: ${row.text}${detail(row.ref, who)}`;
+    default: return `- ${clock(row.at)} ${row.text}`;
+  }
+}
+
+// The Notes section's lines: what happened, then how many are open at the end of the day.
+function noteLines(notes, open) {
+  const lines = notes.map(noteLine);
+  if (lines.length || open) lines.push(`- ${plural(open, "note")} open at the end of the day.`);
+  return list(lines);
+}
 
 function decisionLine(row) {
   return `- ${clock(row.at)} ${row.title}: ${row.decision}${row.because ? ` Because ${row.because}` : ""}`;
@@ -212,7 +256,7 @@ export function renderEnvironmentDay(facts, summary = null) {
     "",
     `## Notes (${facts.notes.length})`,
     "",
-    ...list(facts.notes.map((row) => `- ${clock(row.at)} ${row.text}`)),
+    ...noteLines(facts.notes, facts.notesOpen),
     "",
   ];
   if (facts.decisions.length) out.push(`## Decisions (${facts.decisions.length})`, "", ...facts.decisions.map(decisionLine), "");
@@ -235,7 +279,9 @@ export function renderEnvironmentDay(facts, summary = null) {
 }
 
 export function renderAllDay({ day, environments, global }, summary = null) {
-  const rows = environments.map((facts) => `| [${facts.environment}](${safeName(facts.environment)}/brief.md) | ${facts.newFindings.length} | ${facts.resolved.length} | ${facts.acks.filter((row) => row.action === "ack").length} | ${facts.notes.length} | ${facts.open.count} | ${facts.checks.total}${facts.checks.unread.length ? ` (${facts.checks.unread.length} unread)` : ""} |`);
+  const added = (facts) => facts.notes.filter((row) => row.kind === "added").length;
+  const changed = (facts) => facts.notes.length - added(facts);
+  const rows = environments.map((facts) => `| [${facts.environment}](${safeName(facts.environment)}/brief.md) | ${facts.newFindings.length} | ${facts.resolved.length} | ${facts.acks.filter((row) => row.action === "ack").length} | ${added(facts)} | ${changed(facts)} | ${facts.open.count} | ${facts.checks.total}${facts.checks.unread.length ? ` (${facts.checks.unread.length} unread)` : ""} |`);
   const out = [
     `# All environments: ${day}`,
     "",
@@ -244,13 +290,13 @@ export function renderAllDay({ day, environments, global }, summary = null) {
     ...summaryBlock(summary),
     "## At a glance",
     "",
-    "| Environment | New | Resolved | Acknowledged | Notes | Open at the end | Checks |",
-    "| --- | --- | --- | --- | --- | --- | --- |",
-    ...(rows.length ? rows : ["| (no environments) | | | | | | |"]),
+    "| Environment | New | Resolved | Acknowledged | Notes added | Notes changed | Open at the end | Checks |",
+    "| --- | --- | --- | --- | --- | --- | --- | --- |",
+    ...(rows.length ? rows : ["| (no environments) | | | | | | | |"]),
     "",
     "## Notes for all environments",
     "",
-    ...list(global.notes.map((row) => `- ${clock(row.at)} ${row.text}`)),
+    ...noteLines(global.notes, global.notesOpen),
     "",
   ];
   if (global.decisions.length) out.push("## Decisions for all environments", "", ...global.decisions.map(decisionLine), "");
@@ -269,12 +315,13 @@ export function environmentPacket(facts) {
 export function allPacket({ day, environments, global }) {
   const blocks = environments.map((facts) => [
     `Environment: ${facts.environment}`,
-    `- ${plural(facts.newFindings.length, "new finding")}, ${plural(facts.resolved.length, "resolved finding")}, ${plural(facts.acks.filter((row) => row.action === "ack").length, "acknowledgement")}, ${plural(facts.notes.length, "note")}, ${facts.open.count} open at the end, ${plural(facts.checks.total, "check")}${facts.checks.unread.length ? ` (${facts.checks.unread.length} could not read the cluster)` : ""}.`,
+    `- ${plural(facts.newFindings.length, "new finding")}, ${plural(facts.resolved.length, "resolved finding")}, ${plural(facts.acks.filter((row) => row.action === "ack").length, "acknowledgement")}, ${plural(facts.notes.filter((row) => row.kind === "added").length, "note")} added, ${facts.notes.length - facts.notes.filter((row) => row.kind === "added").length} changed, ${facts.open.count} open at the end, ${plural(facts.checks.total, "check")}${facts.checks.unread.length ? ` (${facts.checks.unread.length} could not read the cluster)` : ""}.`,
     ...facts.newFindings.slice(0, 5).map((row) => `- new at ${clock(row.at)}: ${row.line}`),
     ...facts.resolved.slice(0, 5).map((row) => `- resolved at ${clock(row.at)}: ${row.line}`),
     ...facts.open.groups.slice(0, 5).map((group) => `- open: ${group.count} x ${group.kind}: ${group.label}`),
+    ...facts.notes.filter((row) => row.kind !== "added").slice(0, 5).map((row) => `- note ${row.kind} at ${clock(row.at)}: ${row.text}`),
   ].join("\n"));
-  return `Day: ${day}\n\n${blocks.join("\n\n") || "(no environments)"}\n\n${global.notes.length || global.decisions.length ? `For all environments: ${plural(global.notes.length, "note")}, ${plural(global.decisions.length, "decision")}.\n\n` : ""}Write the summary.`;
+  return `Day: ${day}\n\n${blocks.join("\n\n") || "(no environments)"}\n\n${global.notes.length || global.decisions.length ? `For all environments: ${plural(global.notes.length, "note event")}, ${plural(global.decisions.length, "decision")}.\n\n` : ""}Write the summary.`;
 }
 
 async function readExisting(file) {
@@ -312,6 +359,7 @@ export async function writeJournalDay({ outbox, memoryPath, environments, day, r
   const actions = await readActionsSince(memoryPath, new Date(start.getTime() - 3 * 86_400_000).toISOString());
   const acks = await readJournal(paths.acks);
   const notes = parseAgentNotes(await readAgent(paths.agent));
+  const noteEvents = await readNoteEvents(memoryPath);
   const decisions = await readJournal(paths.decisions);
   const wantModel = typeof summarize === "function";
   const root = path.join(outbox, JOURNAL_DIR, day);
@@ -336,8 +384,8 @@ export async function writeJournalDay({ outbox, memoryPath, environments, day, r
   };
 
   const collected = [];
-  for (const environment of environments) collected.push(await collectEnvironmentDay({ environment, day, actions, acks, notes, decisions, readFindings }));
-  const all = { day, environments: collected, global: collectGlobalDay({ day, notes, decisions }) };
+  for (const environment of environments) collected.push(await collectEnvironmentDay({ environment, day, actions, acks, notes, noteEvents, decisions, readFindings }));
+  const all = { day, environments: collected, global: collectGlobalDay({ day, notes, noteEvents, decisions }) };
   // A day on which nothing at all was recorded (the harness was not running yet) has no journal.
   if (skipIfEmpty && isEmptyDay(all)) return [];
   for (const facts of collected) {
