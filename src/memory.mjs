@@ -11,7 +11,7 @@ const SLACK_TOKEN = /\bxox[baprs]-[A-Za-z0-9-]+\b/g;
 const MONTH = /^\d{4}-\d{2}$/;
 const FLAG_KINDS = new Set(["gap", "wrong", "skill"]);
 const SKILL_NAME = /^[a-z0-9]+(?:-[a-z0-9]+)*$/;
-const PROTECTED_SKILLS = new Set([
+export const PROTECTED_SKILLS = new Set([
   "kafka-sre",
   "strimzi-health",
   "consumer-lag",

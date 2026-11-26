@@ -36,6 +36,10 @@ A note is open, expired (its `--until` day has passed, by itself), archived, or 
 - When a note turns out to be a standing choice, promote it to a decision (`memory notes promote <id> --to decision --topic infra --because "..."`). When it is a procedure worth repeating, promote it to a skill idea (`--to skill --title ...`), which `memory curate` and `memory accept` then handle as a flag. The operator confirms the reason for a decision, and names the proposal id to accept a skill.
 - An archived, expired or promoted note can be restored: `memory notes restore <id>`.
 
+## The Knowledge page
+
+With the Knowledge beta on, `/knowledge` on the dashboard lists notes by state, flags, proposals, skills, runbooks, the journal and the briefings, and archives, restores, extends and promotes a note and dismisses a flag. It does what the CLI does and nothing more. It never accepts a proposal: that stays with `memory accept <id>` and the operator naming the id.
+
 ## What the dashboard's model buttons do
 
 Curate, Suggest a note, Write a brief, Tidy notes, and Brief the state ask the chosen model for a draft. The last one briefs the live state of the environments from the checks, not the records, and is kept only as a labelled aside to the cards. Each draft is the operator's to accept: a suggested note fills a box, a brief is stored with a fingerprint of its records and goes out with a cause only while it still matches them, and Tidy proposes merges and removals that change nothing until ticked and applied. Do not press them for the operator, and do not treat what they produced as fact.

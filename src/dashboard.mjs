@@ -28,8 +28,10 @@ import {
   listOpenFlags,
   listPendingProposals,
   memoryPaths,
+  appendNoteEvent,
   listOpenNotes,
   parseAgentNotes,
+  promoteNote,
   readAgent,
   readJournal,
   readDigests,
@@ -41,6 +43,7 @@ import {
 import { evaluateSchedules, resolveSchedules } from "./schedule.mjs";
 import { loadFeatures } from "./features.mjs";
 import { exportBrief } from "./briefs.mjs";
+import { collectKnowledge, readKnowledgeFile, renderKnowledgePage } from "./knowledge-page.mjs";
 import { FRIENDLY_STYLE } from "./style.mjs";
 import { loopProblems } from "./loops.mjs";
 import { hasChecks, readStateBrief, STATE_BRIEF_SYSTEM_PROMPT, stateFingerprint, statePacket, writeStateBrief } from "./state-brief.mjs";
@@ -837,7 +840,8 @@ function featuresPathFor(paths) {
 }
 
 // The routes that belong to the Knowledge feature. With it off they answer 404 and do nothing.
-const KNOWLEDGE_ROUTES = new Set(["/api/note", "/api/dismiss", "/api/curate", "/api/suggest-note", "/api/digest", "/api/tidy-notes", "/api/tidy-apply"]);
+const NOTE_ROUTES = new Set(["/api/note-archive", "/api/note-restore", "/api/note-promote"]);
+const KNOWLEDGE_ROUTES = new Set(["/api/note-archive", "/api/note-restore", "/api/note-promote", "/api/note", "/api/dismiss", "/api/curate", "/api/suggest-note", "/api/digest", "/api/tidy-notes", "/api/tidy-apply"]);
 
 // The briefing on the environments' state, kept beside the other state files, and
 // whether the checks still say what it was written from.
@@ -1855,6 +1859,7 @@ export function renderDashboard(status) {
 <body>
   <header class="top">
     <h1>kafka-sre dashboard</h1>
+    ${status.features?.knowledge ? '<a class="meta" href="/knowledge">Knowledge</a>' : ""}
     <span class="meta"><span data-live="updated">Updated ${escapeHtml(status.when)}</span> · loopback only · updates every 15s</span>
   </header>
 
@@ -2666,6 +2671,38 @@ export function createDashboardServer(options) {
         res.end(JSON.stringify({ ok: false, reason: "Knowledge is off. It is still being tried out: turn it on with { \"features\": { \"knowledge\": true } } in config/dashboard.json." }));
         return;
       }
+      if (req.method === "GET" && (url.pathname === "/knowledge" || url.pathname === "/knowledge/file")) {
+        if (!(await loadFeatures(featuresPathFor(paths))).features.knowledge) {
+          res.writeHead(404, { "content-type": "text/html; charset=utf-8" });
+          res.end(renderReportPage("Knowledge is off", "The Knowledge page is still being tried out. Turn it on with { \"features\": { \"knowledge\": true } } in config/dashboard.json."));
+          return;
+        }
+        try {
+          if (url.pathname === "/knowledge/file") {
+            const file = await readKnowledgeFile({ outboxPath: paths.outboxPath, kind: url.searchParams.get("kind"), rel: url.searchParams.get("path") });
+            res.writeHead(200, { "content-type": "text/html; charset=utf-8", "cache-control": "no-store", "x-content-type-options": "nosniff" });
+            res.end(renderReportPage(file.title, file.markdown));
+            return;
+          }
+          const parent = path.dirname(path.resolve(paths.memoryPath));
+          const data = await collectKnowledge({
+            memoryPath: paths.memoryPath,
+            outboxPath: paths.outboxPath,
+            // Where `memory accept` writes a skill, and where a person keeps their own runbooks; and the ones that ship.
+            skillsDirs: paths.skillsDirs ?? [path.join(parent, "skills"), path.join(parent, ".claude", "skills")],
+            runbookDirs: paths.runbookDirs ?? [{ dir: path.join(parent, "runbooks"), source: "own" }, { dir: path.join(SRC_DIR, "..", "examples", "runbooks"), source: "example" }],
+            environments: listEnvironments(await loadJson(paths.configPath)).map((environment) => environment.name),
+            query: { state: url.searchParams.get("state") ?? "", environment: url.searchParams.get("environment") ?? "" },
+            now: options.now?.() ?? new Date(),
+          });
+          res.writeHead(200, { "content-type": "text/html; charset=utf-8", "cache-control": "no-store", "x-content-type-options": "nosniff" });
+          res.end(renderKnowledgePage(data, { style: DASHBOARD_STYLE, now: options.now?.() ?? new Date() }));
+        } catch (error) {
+          res.writeHead(error.status ?? 500, { "content-type": "text/plain; charset=utf-8" });
+          res.end(error.message || "error");
+        }
+        return;
+      }
       if (req.method === "GET" && url.pathname === "/favicon.ico") {
         // Browsers ask for this on every page; answer so it is not logged as an error.
         res.writeHead(204, { "cache-control": "max-age=86400" });
@@ -3154,6 +3191,37 @@ export function createDashboardServer(options) {
         } catch (error) {
           res.writeHead(400, { "content-type": "application/json" });
           res.end(JSON.stringify({ ok: false, reason: error.message || "could not dismiss" }));
+        }
+        return;
+      }
+      if (req.method === "POST" && NOTE_ROUTES.has(url.pathname)) {
+        let body;
+        try {
+          body = await readJsonBody(req, MAX_BODY_BYTES);
+        } catch (error) {
+          res.writeHead(error.status ?? 400, { "content-type": "application/json" });
+          res.end(JSON.stringify({ ok: false, reason: error.message }));
+          return;
+        }
+        try {
+          if (!paths.memoryPath) throw new Error("Memory is not configured.");
+          if (typeof body.id !== "string" || body.id.length > 64) throw new Error("A note is named by its id.");
+          const text = (value, max) => String(value ?? "").slice(0, max);
+          const now = options.now?.() ?? new Date();
+          const by = operatorName();
+          let note;
+          if (url.pathname === "/api/note-archive") {
+            ({ note } = await appendNoteEvent(paths.memoryPath, body.id, { action: "archive", reason: text(body.reason, 300), by }, now));
+          } else if (url.pathname === "/api/note-restore") {
+            ({ note } = await appendNoteEvent(paths.memoryPath, body.id, { action: "restore", until: text(body.until, 20), by }, now));
+          } else {
+            ({ note } = await promoteNote(paths.memoryPath, body.id, { to: text(body.to, 20), topic: text(body.topic, 20), title: text(body.title, 200), because: text(body.because, 2000), by }, now));
+          }
+          res.writeHead(200, { "content-type": "application/json" });
+          res.end(JSON.stringify({ ok: true, id: note.id }));
+        } catch (error) {
+          res.writeHead(400, { "content-type": "application/json" });
+          res.end(JSON.stringify({ ok: false, reason: error.message || "could not change the note" }));
         }
         return;
       }

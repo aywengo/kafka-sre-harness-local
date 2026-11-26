@@ -151,6 +151,7 @@ The harness does not act on a cluster, and no trigger or alert can make it. A ru
 
 During and after, record what you learned, so the next incident starts further along:
 
+- Notes, flags, proposals, skills and runbooks are looked after on the Knowledge page (a beta; see [the how-to](how-to.md#the-knowledge-page)): put a note away when it stops being true, or promote it to a decision or a skill idea.
 - Each day's record is written for you: the [journal](journal.md) in `outbox/journal/<day>/` lists, per environment and for all of them, what came up, what cleared, what was acknowledged and noted, and what was still open when the day ended.
 - A **decision** for a choice about architecture or infrastructure, with the reason.
 - A **note** for an environment or a finding, scoped to that environment so it travels with that environment's causes.

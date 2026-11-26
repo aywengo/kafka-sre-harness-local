@@ -67,7 +67,7 @@ The page is `http://127.0.0.1:4173/`. It binds only to loopback, and it answers 
 { "features": { "knowledge": true } }
 ```
 
-The file is read on every request, so there is no restart. A file that is wrong turns every beta part off and says so at the top of the page. Nothing else changes with it off: the memory in `memory/`, the CLI commands that write it (`memory decision`, `memory agent`, `memory flag`, ...), the *Recorded context* in a bundle, acknowledgements, and **Brief the state** all work as before. With it on, the pane carries a *beta* mark.
+With it on, the header of the dashboard links to [the Knowledge page](#the-knowledge-page). The file is read on every request, so there is no restart. A file that is wrong turns every beta part off and says so at the top of the page. Nothing else changes with it off: the memory in `memory/`, the CLI commands that write it (`memory decision`, `memory agent`, `memory flag`, ...), the *Recorded context* in a bundle, acknowledgements, and **Brief the state** all work as before. With it on, the pane carries a *beta* mark.
 
 Memory is `memory/` (see [Keep a local memory](#keep-a-local-memory)). The Knowledge pane shows what is in it: open flags, pending proposals, the latest decisions, and the latest notes. Curate and accept stay on the CLI.
 
@@ -78,6 +78,18 @@ The page writes two things. **✎ on a finding** asks for a note and saves it fo
 What the page writes is scrubbed of tokens, webhook URLs, and PEM blocks like any other memory write, and a request over 64 KB is refused. A note longer than 2,000 characters (with the resource name it starts with) is refused rather than cut. Flags come from `memory flag`: `memory curate` turns open flags into proposals, and `memory accept` is still what creates a skill. The page never edits a skill file; it can only **Dismiss** a flag or proposal, which closes it and moves the proposal file aside.
 
 Decisions are structured (topic, title, decision, because), so they stay on the CLI: `node src/cli.mjs memory decision`. Notes are added with `node src/cli.mjs memory agent --add "text"`, and a note has a life: see [A note's life](#a-notes-life).
+
+## The Knowledge page
+
+`/knowledge` is where notes, flags, proposals, skills, runbooks, the journal and the briefings are looked after. The main dashboard says what is happening now; this page is for reading, deciding and putting things away, which is slower work and wants room. It is part of the Knowledge beta, so it exists only when `config/dashboard.json` turns Knowledge on (otherwise it answers 404 and says how), and it is linked from the header of the main page.
+
+- **Notes.** A table of notes with their id, the environment, the state and when it ends, and the full text. A form at the top adds one, for an environment or for all, with an optional day it holds until. Filter by state (open is the default; expired, archived, promoted, all) and by environment (that environment's own, and those naming none). Each state offers what makes sense: an open note can be **Extended**, **Promoted** (into a decision, or a skill idea; a dialog asks for the reason a decision needs) or **Archived** (with an optional reason); an expired one can be **Restored** or **Archived**; one put away or promoted can be **Restored**. Each is the same function as the command (`memory notes ...`; see [A note's life](#a-notes-life)), so nothing is done here that the command line cannot do, and who did it is recorded.
+- **Flags and proposals.** Open flags with **Dismiss**, and each pending proposal in full, marked when it is still a draft. A proposal is **accepted by the command**, `node src/cli.mjs memory accept <id>`, which the page shows: accepting writes a skill file, so the page never does.
+- **Skills.** What is installed, with what each is for, and which are protected from being overwritten by `memory accept`. It lists the skills where `memory accept` writes them, in the folder above `memory/`.
+- **Runbooks.** Yours and the examples, with what each is for, and what is wrong with any that break the format.
+- **Journal and briefings.** The days of the [journal](journal.md), newest first, each linking to the file for all environments and for each environment, and the briefings kept in `outbox/briefs/`. A file is shown as text. Only those two kinds of file can be opened, by a strict list of names, and never anything outside their folders.
+
+The page changes things only through `POST` routes that answer the dashboard page itself (a request from another site or another host name is refused), and they are all off with Knowledge.
 
 ## A note's life
 
