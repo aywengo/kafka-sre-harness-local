@@ -38,7 +38,7 @@ import { readFile as readFileRaw } from "node:fs/promises";
 import { addAgentNote, appendAck, appendDecision, appendFlag, curateFlags, listActiveAcks, listOpenFlags } from "../src/memory.mjs";
 import { readSelection } from "../src/models.mjs";
 import { causeKey, groupFindings } from "../src/findings.mjs";
-import { utimes } from "node:fs/promises";
+import { unlink as unlinkFile, utimes } from "node:fs/promises";
 
 const NOW = new Date("2026-11-20T18:00:00.000Z");
 
@@ -57,6 +57,8 @@ async function fixture() {
       { name: "prod", trust: "read-only", kubeContext: "prod-strimzi", namespace: "kafka" },
     ],
   }), "utf8");
+  // Knowledge is off unless config/dashboard.json turns it on; most of these tests are about it.
+  await writeFile(path.join(root, "dashboard.json"), JSON.stringify({ features: { knowledge: true } }), "utf8");
   await writeFile(schedulesPath, JSON.stringify({
     schedules: [
       { id: "demo-health", every: "15m", cluster: "demo", playbook: "strimzi-health", deliver: ["local"] },
@@ -734,7 +736,7 @@ function pageFor(extra = {}) {
       environment: "stg", trust: "ask", scheduleId: "stg-health", cadence: "every 15m", lastSuccess: "", due: false,
       last: { at: "2026-11-20T17:45:00.000Z", ok: true, summary: "strimzi-health live findings 1", findings: ["KafkaConnector a-b tasks not ready: task-0 FAILED"] },
     }],
-    jira: { configured: false, reason: "unset" }, drafts: [], flags: [], proposals: [],
+    jira: { configured: false, reason: "unset" }, drafts: [], flags: [], proposals: [], features: { knowledge: true },
     connectableEnvironments: ["stg"], loopLock: null,
     ...extra,
   });
@@ -1003,7 +1005,7 @@ test("the dashboard lists recorded decisions and notes, and offers note capture"
       last: { at: "2026-11-20T17:45:00.000Z", ok: true, summary: "strimzi-health live findings 1", findings: [CONNECTOR_LINE] },
     }],
   });
-  assert.match(html, /<h2>Knowledge<\/h2>/);
+  assert.match(html, /<h2>Knowledge <span class="badge badge-unknown"[^>]*>beta<\/span><\/h2>/);
   assert.match(html, /stg connectors read-only<\/strong>: Do not restart them\./);
   assert.match(html, /Read the deepest cause first\./);
   assert.match(html, /<span class="dim">[\d-]+ · stg<\/span> Scoped note about stg\./, "a note shows which environment it is for");
@@ -2847,5 +2849,66 @@ test("a kept briefing is still shown with no model, without a button, and the bu
     const script = [...html.matchAll(/<script>([\s\S]*?)<\/script>/g)].map((m) => m[1]).join("\n");
     new Function(script);
     for (const needle of ['route: "/api/state-brief"', '[".state-brief-btn", briefState]']) assert.equal(script.includes(needle), true, needle);
+  });
+});
+
+
+test("the Knowledge pane is off by default: no pane, no note buttons, no dialogs, no model buttons, and its routes say so", async () => {
+  const { paths, lines } = await bundleFixture();
+  const dashboardFile = path.join(path.dirname(paths.configPath), "dashboard.json");
+  await appendDecision(paths.memoryPath, { topic: "infra", title: "stg connectors read-only", decision: "Do not restart them.", because: "Fixed upstream.", environment: "stg" });
+  await addAgentNote(paths.memoryPath, "A note about stg.", NOW, { environment: "stg" });
+  await appendFlag(paths.memoryPath, { kind: "gap", title: "a gap", detail: "something missing" }, NOW);
+  const model = stubModelServer();
+  await withDashboard(paths, { env: MODEL_ENV, fetchImpl: model.fetchImpl }, async ({ post, page }) => {
+    // On, as the fixture sets it: the pane, with its beta mark, and what hangs off it.
+    const on = await page();
+    for (const present of ['data-live="knowledge"', 'class="note-btn"', 'id="note-dialog"', 'class="badge badge-unknown" title="Still being tried out']) assert.equal(on.includes(present), true, present);
+
+    // Off: remove the file. It is read on every request, so no restart is needed.
+    await unlinkFile(dashboardFile);
+    const off = await page();
+    for (const gone of ['data-live="knowledge"', "<h2>Knowledge", 'class="note-btn"', 'id="note-dialog"', 'id="tidy-dialog"', "class=\"ai-btn curate-btn\"", "class=\"ai-btn digest-btn\"", "class=\"ai-btn tidy-btn\"", "Recorded decisions"]) {
+      assert.equal(off.includes(gone), false, `${gone} is gone`);
+    }
+    const script = [...off.matchAll(/<script>([\s\S]*?)<\/script>/g)].map((m) => m[1]).join("\n");
+    new Function(script);
+    assert.equal(off.includes('class="env-grid"'), true, "the rest of the page is untouched");
+
+    // Its routes do nothing and say why, for every one of them.
+    for (const route of ["/api/note", "/api/dismiss", "/api/curate", "/api/suggest-note", "/api/digest", "/api/tidy-notes", "/api/tidy-apply"]) {
+      const refused = await post(route, { environment: "stg", text: "x", id: "x", resource: "x" });
+      assert.equal(refused.status, 404, route);
+      assert.match(refused.body.reason, /Knowledge is off\. It is still being tried out: turn it on with .*config\/dashboard\.json/, route);
+    }
+    assert.equal(model.calls.length, 0, "the model was not asked");
+
+    // What is not Knowledge keeps working: the state briefing, acknowledgements, a check.
+    assert.equal((await post("/api/state-brief", {})).status, 200);
+    assert.equal((await post("/api/ack", { environment: "stg", key: lines.key, label: "x", reason: "known" })).status, 200);
+  });
+  const status = await collectStatus({ ...paths, now: NOW, ...QUIET });
+  assert.deepEqual([status.features.knowledge, status.flags, status.proposals, status.decisions, status.notes, status.digests], [false, [], [], [], [], []], "nothing from the pane is even gathered");
+});
+
+test("a kept brief goes out with a cause only while Knowledge is on, and a wrong dashboard.json turns it off and says so", async () => {
+  const { paths, lines } = await bundleFixture();
+  const dashboardFile = path.join(path.dirname(paths.configPath), "dashboard.json");
+  await addAgentNote(paths.memoryPath, "vt02-a is owned by team A.", NOW, { environment: "stg" });
+  const model = stubModelServer({ answer: "Stg connectors are read-only." });
+  const bundle = () => createBundle({ environment: "stg", key: lines.key, configPath: paths.configPath, memoryPath: paths.memoryPath, outboxPath: paths.outboxPath, now: NOW, execImpl: traceExec() });
+  await withDashboard(paths, { env: MODEL_ENV, fetchImpl: model.fetchImpl }, async ({ post, page }) => {
+    assert.equal((await post("/api/digest", { environment: "stg" })).status, 200);
+    assert.match((await bundle()).markdown, /Brief, written by a model/);
+
+    await writeFile(dashboardFile, JSON.stringify({ features: { knowledge: false } }), "utf8");
+    const off = await bundle();
+    assert.equal(off.markdown.includes("Brief, written by a model"), false, "the brief stays in memory but is not handed on");
+    assert.match(off.markdown, /vt02-a is owned by team A/, "the records themselves still are");
+
+    await writeFile(dashboardFile, "{ nope", "utf8");
+    const wrong = await page();
+    assert.match(wrong, /<span class="badge badge-bad">dashboard\.json is wrong<\/span>[^<]*is not valid JSON\. Every beta part stays off until it is fixed\./);
+    assert.equal(wrong.includes('data-live="knowledge"'), false);
   });
 });

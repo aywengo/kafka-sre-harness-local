@@ -57,9 +57,17 @@ The page is `http://127.0.0.1:4173/`. It binds only to loopback, and it answers 
 - What either one says appears in a panel under the cards, with the report or the script's output, and a **×** to dismiss it. The panel is outside the parts that refresh themselves, so an update does not wipe it while you read. While one runs, every icon waits, because they share one lock.
 - Open Jiras: off until `JIRA_BASE_URL`, `JIRA_EMAIL`, and `JIRA_API_TOKEN` are set. Then one `POST /rest/api/3/search/jql`. Optional `JIRA_JQL` overrides the default assignee filter. Create an API token in Atlassian account security settings. Do not read Chrome cookies or cache.
 - Slack drafts: shown only when Slack is in use (`SLACK_TOKEN` is set, `config/slack.json` exists, a poll is recorded, or drafts are already waiting), and never when `config/slack.json` says `{ "enabled": false }`. A `config/slack.json` that is wrong shows as `slack.json is wrong` with the reason. A line above the list says what the poller last did, read from the action log: `poller not run` (no poll is recorded, so start `node src/cli.mjs slack --watch`), `polling` with how long ago, `stale` when the last good poll was over 15 minutes ago (is the poller still running?), or `poll failed` with the reason. An expired token says so and what to do. A failure is recorded once, not once a minute, in `--watch` mode. Every `outbox/slack-*.md` with `Status: not sent`. **Mark reviewed** rewrites that line to `Status: reviewed`. It does not post to Slack.
-- Knowledge: open flags and pending proposals, the latest decisions, and the latest notes from `memory/`. Curate and accept stay on the CLI.
+- Knowledge (a beta, **off by default**, see below): open flags and pending proposals, the latest decisions, and the latest notes from `memory/`. Curate and accept stay on the CLI.
 
 ## Knowledge and memory in the dashboard
+
+**This part of the dashboard is a beta, and it is off.** Until `config/dashboard.json` turns it on there is no Knowledge pane, no ✎ note button on a finding, no note dialog, and none of the buttons that ask the model about the records (curate, suggest a note, write a brief, tidy notes). Their routes answer 404 "Knowledge is off" and call nothing, and a kept brief is not handed on with a cause. To try it, copy `config/dashboard.example.json` to `config/dashboard.json` and set it to true:
+
+```json
+{ "features": { "knowledge": true } }
+```
+
+The file is read on every request, so there is no restart. A file that is wrong turns every beta part off and says so at the top of the page. Nothing else changes with it off: the memory in `memory/`, the CLI commands that write it (`memory decision`, `memory agent`, `memory flag`, ...), the *Recorded context* in a bundle, acknowledgements, and **Brief the state** all work as before. With it on, the pane carries a *beta* mark.
 
 Memory is `memory/` (see [Keep a local memory](#keep-a-local-memory)). The Knowledge pane shows what is in it: open flags, pending proposals, the latest decisions, and the latest notes. Curate and accept stay on the CLI.
 

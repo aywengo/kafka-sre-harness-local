@@ -14,6 +14,7 @@ import "./dig.test.mjs";
 import "./disk.test.mjs";
 import "./docs.test.mjs";
 import "./environments.test.mjs";
+import "./features.test.mjs";
 import "./findings.test.mjs";
 import "./gate-hook.test.mjs";
 import "./gate-extension.test.mjs";
