@@ -14,7 +14,7 @@ import { AGENT_PRESETS, launchDig, loadAgentConfig, loadDigConfig } from "./dig.
 import { DEFAULT_DEBUG_PREFACE } from "./debug.mjs";
 import { environmentProfile, probeEnv, resolveLlm, summarizeOptions, writeSelection } from "./models.mjs";
 import { loadSlackConfig } from "./slack-source.mjs";
-import { diffFindings, findingCause, groupFamilies, groupFindings, normalizeCause, resourceLabel, resourceNameFrom, resourceQualifier } from "./findings.mjs";
+import { diffFindings, findingCause, groupFamilies, groupFindings, normalizeCause, resourceLabel, resourceNameFrom, resourceQualifier, extractFindings, extractSection } from "./findings.mjs";
 import { APIS, isLocalModelUrl, modelRequest, summarize } from "./llm.mjs";
 import { LoopBusyError, readLoopLock, withLoopLock } from "./lock.mjs";
 import {
@@ -28,6 +28,7 @@ import {
   listOpenFlags,
   listPendingProposals,
   memoryPaths,
+  parseAgentNotes,
   readAgent,
   readJournal,
   readDigests,
@@ -266,28 +267,13 @@ export async function fetchOpenJiras(env = process.env, fetchImpl = globalThis.f
   return { configured: true, reason: "", issues };
 }
 
-const NO_FINDINGS_LINE = "No failing condition was present in the collected facts.";
 
 // Pull the bullet lines out from under one "## <Heading>" in a triage/health
 // report's own markdown, stopping at the next heading. Pure and synchronous.
-export function extractSection(markdown, heading) {
-  const lines = String(markdown ?? "").split("\n");
-  const start = lines.indexOf(heading);
-  if (start === -1) return [];
-  const section = [];
-  for (let i = start + 1; i < lines.length; i += 1) {
-    const line = lines[i];
-    if (line.startsWith("## ")) break;
-    if (line.startsWith("- ")) section.push(line.slice(2).trim());
-  }
-  return section;
-}
+export { extractFindings, extractSection };
 
 // Pull the "## Findings" bullet lines out of a triage/health report's own
 // markdown. Pure and synchronous so it is testable without touching disk.
-export function extractFindings(markdown) {
-  return extractSection(markdown, "## Findings").filter((line) => line && line !== NO_FINDINGS_LINE);
-}
 
 const FINDING_CATEGORIES = [
   [/^KafkaConnector /, "KafkaConnector task(s) not ready"],
@@ -719,21 +705,8 @@ function oneLine(text, max) {
   return flat.length > max ? `${flat.slice(0, max)}…` : flat;
 }
 
-// agent.md is "## <timestamp>" blocks under a title. Return the blocks.
-export function parseAgentNotes(markdown) {
-  return String(markdown ?? "")
-    .split(/^## /m)
-    .slice(1)
-    .map((block) => {
-      const newline = block.indexOf("\n");
-      const header = (newline === -1 ? block : block.slice(0, newline)).trim();
-      const text = newline === -1 ? "" : block.slice(newline + 1).trim();
-      // "<time>" or "<time> [environment]"
-      const match = /^(\S+)(?:\s+\[([^\]]+)\])?$/.exec(header);
-      return { at: match ? match[1] : header, environment: match?.[2] ?? "", text };
-    })
-    .filter((note) => note.text);
-}
+// The parser lives with the notes, in memory.mjs; the dashboard has always exported it.
+export { parseAgentNotes };
 
 async function assertKnownEnvironment(configPath, environment) {
   if (!environment || environment === "*") return "";

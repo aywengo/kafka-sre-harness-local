@@ -39,7 +39,7 @@ test("the page on triage and incidents links to things that exist, and is linked
 });
 
 test("the pages that point at the runbooks and loops sections reach them", async () => {
-  for (const name of ["docs/runbooks.md", "docs/pi.md", "docs/README.md"]) {
+  for (const name of ["docs/runbooks.md", "docs/pi.md", "docs/README.md", "docs/journal.md"]) {
     assert.deepEqual(await brokenLinks(path.join(root, name)), [], name);
   }
 });

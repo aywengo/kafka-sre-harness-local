@@ -151,6 +151,7 @@ The harness does not act on a cluster, and no trigger or alert can make it. A ru
 
 During and after, record what you learned, so the next incident starts further along:
 
+- Each day's record is written for you: the [journal](journal.md) in `outbox/journal/<day>/` lists, per environment and for all of them, what came up, what cleared, what was acknowledged and noted, and what was still open when the day ended.
 - A **decision** for a choice about architecture or infrastructure, with the reason.
 - A **note** for an environment or a finding, scoped to that environment so it travels with that environment's causes.
 - A **flag** when the harness lacks a check or reports one wrongly. `memory accept` turns that flag into a skill. A missing procedure is yours to write as a runbook in `runbooks/`. A flag does not write one.
@@ -162,7 +163,7 @@ During and after, record what you learned, so the next incident starts further a
 | --- | --- |
 | **No incident object.** Findings, notes, reports and agent sessions are not tied into one timeline with a start, an owner and an end. | The action log, the reports in `outbox/` and your notes hold the pieces. Reconstruct from them. |
 | **No consumer lag, DLQ growth or partition health.** These are often the first symptoms users report. They need a Kafka client, which the harness does not run. | Read them from a trusted Kafka client outside the harness. Runbooks say so under *Not checked*. |
-| **No handover or post-incident summary.** | Everything needed is recorded, but nothing drafts the "what happened, what we did, what we learned" text. |
+| **No handover or post-incident summary.** | The daily [journal](journal.md) is the record of each day, with an optional model summary. Nothing drafts a text for one incident across days. |
 | **15-minute granularity.** Cron is the heartbeat. | A fast-moving problem can run ahead of it. Run `health --cluster <name>` or press ↻ for a read now. |
 | **Alerts leave the machine only if the webhook is there.** Cron does not load `.env`. | Without the webhook the alert is still written to `outbox/`, and the log says the send was skipped. |
 

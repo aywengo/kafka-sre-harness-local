@@ -204,3 +204,24 @@ export function diffFindings(latest, previous) {
     resolved: (previous ?? []).filter((line) => !after.has(findingKey(line))),
   };
 }
+
+// The bullet lines of one "## Heading" section of a report.
+export function extractSection(markdown, heading) {
+  const lines = String(markdown ?? "").split("\n");
+  const start = lines.indexOf(heading);
+  if (start === -1) return [];
+  const section = [];
+  for (let i = start + 1; i < lines.length; i += 1) {
+    const line = lines[i];
+    if (line.startsWith("## ")) break;
+    if (line.startsWith("- ")) section.push(line.slice(2).trim());
+  }
+  return section;
+}
+
+const NO_FINDINGS_LINE = "No failing condition was present in the collected facts.";
+
+// The finding lines a report lists, without the line that says there were none.
+export function extractFindings(markdown) {
+  return extractSection(markdown, "## Findings").filter((line) => line && line !== NO_FINDINGS_LINE);
+}

@@ -173,3 +173,35 @@ export function relativeAge(fromIso, now) {
 export function warsawClock(date) {
   return new Intl.DateTimeFormat("en-GB", { timeZone: "Europe/Warsaw", hour: "2-digit", minute: "2-digit", hourCycle: "h23" }).format(date);
 }
+
+// The harness's own calendar day: Europe/Warsaw, the clock its reports use. A day is
+// "YYYY-MM-DD", runs from local midnight to the next, and so is 23 or 25 hours long
+// when the clocks change.
+const DAY_ZONE = "Europe/Warsaw";
+const DAY = /^(\d{4})-(\d{2})-(\d{2})$/;
+
+export function isDay(value) {
+  const match = DAY.exec(String(value ?? ""));
+  if (!match) return false;
+  const [year, month, day] = match.slice(1).map(Number);
+  const date = new Date(Date.UTC(year, month - 1, day));
+  return date.getUTCFullYear() === year && date.getUTCMonth() === month - 1 && date.getUTCDate() === day;
+}
+
+export function warsawDay(date) {
+  const bag = partsInZone(date, DAY_ZONE);
+  return `${bag.year}-${bag.month}-${bag.day}`;
+}
+
+export function shiftDay(day, days) {
+  if (!isDay(day)) throw new Error(`"${day}" is not a day. A day is YYYY-MM-DD.`);
+  const [year, month, d] = day.split("-").map(Number);
+  return new Date(Date.UTC(year, month - 1, d + days)).toISOString().slice(0, 10);
+}
+
+// The instants a day starts and ends: [start, end).
+export function dayBounds(day) {
+  if (!isDay(day)) throw new Error(`"${day}" is not a day. A day is YYYY-MM-DD.`);
+  const noon = (value) => new Date(`${value}T12:00:00.000Z`);
+  return { start: zonedSlot(noon(day), "00:00", DAY_ZONE), end: zonedSlot(noon(shiftDay(day, 1)), "00:00", DAY_ZONE) };
+}
