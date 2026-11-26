@@ -38,6 +38,7 @@ import {
 } from "./memory.mjs";
 import { evaluateSchedules, resolveSchedules } from "./schedule.mjs";
 import { loadFeatures } from "./features.mjs";
+import { exportBrief } from "./briefs.mjs";
 import { FRIENDLY_STYLE } from "./style.mjs";
 import { loopProblems } from "./loops.mjs";
 import { hasChecks, readStateBrief, STATE_BRIEF_SYSTEM_PROMPT, stateFingerprint, statePacket, writeStateBrief } from "./state-brief.mjs";
@@ -843,6 +844,17 @@ const COPY_ANSWER_BUTTON = `<button type="button" class="icon-btn copy-answer-bt
 const COPY_MD_ICON = "M↓";
 const COPY_MD_BUTTON = `<button type="button" class="icon-btn copy-md-btn" aria-label="Copy as Markdown" title="Copy as Markdown, with a heading and a line saying a model wrote it">${COPY_MD_ICON}</button>`;
 const COPY_BUTTONS = `${COPY_ANSWER_BUTTON}${COPY_MD_BUTTON}`;
+
+// A briefing that was written is also kept as a dated Markdown file in outbox/briefs/.
+// Not being able to keep the file never fails the briefing: the page has it either way.
+async function keepBrief(outboxPath, brief) {
+  try {
+    const kept = await exportBrief(outboxPath, brief);
+    return kept.written ? path.basename(kept.file) : "";
+  } catch {
+    return "";
+  }
+}
 
 // Where the dashboard's feature settings are: beside the environments file, unless told.
 function featuresPathFor(paths) {
@@ -2194,13 +2206,16 @@ export function renderDashboard(status) {
         }
       });
     }
+    function keptNote(result) {
+      return result.file ? " Kept as outbox/briefs/" + result.file + "." : "";
+    }
     function briefState(button) {
       return modelAction(button, {
         title: "Brief the state",
         working: "The model is reading the checks. This can take a minute or more…",
         route: "/api/state-brief",
         body: {},
-        describe: (result) => showAction("Brief the state", "Written. It is above the environments, labelled as a model's, and marked when the checks move on.", "ok", result.text, "text"),
+        describe: (result) => showAction("Brief the state", "Written. It is above the environments, labelled as a model's, and marked when the checks move on." + keptNote(result), "ok", result.text, "text"),
       });
     }
     function writeBrief(button) {
@@ -2211,7 +2226,7 @@ export function renderDashboard(status) {
         working: \`Writing a brief of what is recorded for \${environment}…\`,
         route: "/api/digest",
         body: { environment },
-        describe: (result) => showAction(title, "Brief written. It is kept, and goes with this environment's causes while it matches the records.", "ok", result.text, "text"),
+        describe: (result) => showAction(title, "Brief written. It is kept, and goes with this environment's causes while it matches the records." + keptNote(result), "ok", result.text, "text"),
       });
     }
     function curateWithModel(button) {
@@ -3073,7 +3088,8 @@ export function createDashboardServer(options) {
             const answer = await summarize(statePacket(status.loops, { now, running }), taskModelOptions(profile, { systemPrompt: STATE_BRIEF_SYSTEM_PROMPT, maxTokens: 500, fetchImpl: options.fetchImpl }));
             if (!answer.used || !answer.text.trim()) throw Object.assign(new Error(answer.reason || "The model did not answer."), { status: 502 });
             const saved = await writeStateBrief(stateBriefPathFor(paths), { text: answer.text, fingerprint: stateFingerprint(status.loops), model: profile.model, now });
-            return { text: saved.text, at: saved.at, model: saved.model };
+            const file = await keepBrief(paths.outboxPath, { kind: "state", at: saved.at, text: saved.text, model: saved.model });
+            return { text: saved.text, at: saved.at, model: saved.model, file };
           });
           res.writeHead(200, { "content-type": "application/json" });
           res.end(JSON.stringify({ ok: true, ...result }));
@@ -3109,7 +3125,8 @@ export function createDashboardServer(options) {
               model: profile.model,
               now: options.now?.() ?? new Date(),
             });
-            return { text: saved.text, at: saved.at };
+            const file = await keepBrief(paths.outboxPath, { kind: "environment", scope: environment, at: saved.at, text: saved.text, model: saved.model });
+            return { text: saved.text, at: saved.at, file };
           });
           res.writeHead(200, { "content-type": "application/json" });
           res.end(JSON.stringify({ ok: true, ...result }));
