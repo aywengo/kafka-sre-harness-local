@@ -20,11 +20,11 @@ Each environment's file lists, with the time of each (Europe/Warsaw):
 - **New findings**: findings that were not in that environment's previous check. A connector that keeps failing the same way is not new when its task id changes.
 - **Resolved findings**: findings that were in the previous check and are gone, including ones that cleared and came back (two events).
 - **Acknowledgements**: acknowledged and lifted, with the reason, who, and until when.
-- **Notes**: notes written for that environment that day. **Decisions**, when there were any.
+- **Notes**: everything that happened to the environment's notes that day, with its time: **added** (and until when it holds), **expired** by itself as its end day finished, **archived** (with the reason), **restored**, **extended** and **promoted** (to a decision or a skill idea), then how many notes were still open at the end of the day. An expiry is shown on the day it happens, which is the day *after* the note's last day, at 00:00. A note that was archived or promoted before its end day never expires. **Decisions**, when there were any.
 - **Open at the end of the day**: what the last good check still showed, grouped by cause.
 - **Checks**: how many ran, how many could not read the cluster and when that stretch began and ended, and any alert that was sent.
 
-The file for all environments is a table with one row per environment (new, resolved, acknowledged, notes, open at the end, checks), each linking to its own file, followed by the notes and decisions that were written for all environments.
+The file for all environments is a table with one row per environment (new, resolved, acknowledged, notes added, notes changed, open at the end, checks), each linking to its own file, followed by what happened to the notes that name no environment, and the decisions that were written for all environments. A note's life is described in [the how-to](how-to.md#a-notes-life).
 
 A narrower loop, such as a connectors-only check, is compared with its own previous check, and a finding that two loops both saw is one event. Findings are compared with the last good check before midnight, so the day starts from where the night left it.
 

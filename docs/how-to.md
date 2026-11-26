@@ -126,7 +126,7 @@ A note is named by a ten-character id, shown in the list. The first four charact
 
 - **Promote to a decision** records a decision from the note: the title defaults to its first sentence, the decision is its text, the environment is kept, and `--because` and `--topic` are required, because a decision needs a reason. **Promote to a skill** raises a skill flag with the note as its detail, which `memory curate` and `memory accept` then turn into a skill the usual way. The thing is made first, so a note is never marked promoted to something that was refused. A runbook is written by hand, so a note is not promoted to one.
 - **Restoring** an archived, expired or promoted note makes it open again. An expired note comes back with the date you give, or with no end date, or it would expire again at once. An open note can be extended the same way. An archived note cannot be archived again, and a promoted one has to be restored first.
-- **The journal** still lists a note on the day it was written, whatever became of it since.
+- **The journal** lists every step of a note's life on the day it happened: added, expired, archived, restored, extended, promoted. A note put away is still in the file of the day it was written, and what became of it is in the file of the day that happened.
 - **What the readers see.** A bundle, a brief's records, the `memory show` listing and the Knowledge pane use open notes only, so archiving or expiring a note makes a kept brief go out of date. The ✎ on a finding takes the same `until` through `POST /api/note`.
 
 ## Use OpenCode or Claude Code

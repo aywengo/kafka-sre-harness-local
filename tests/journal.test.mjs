@@ -155,7 +155,7 @@ test("the file for an environment lists what happened under the headings asked f
   assert.match(text, /## New findings \(2\)\n\n- 08:00 Pod broker-2 phase Running[^\n]*\n- 14:00 Pod broker-3/);
   assert.match(text, /## Resolved findings \(1\)\n\n- 10:00 Pod broker-1/);
   assert.match(text, /## Acknowledgements \(2\)\n\n- 09:30 Acknowledged pod\(s\) not ready: CrashLoopBackOff: owned by the data team \(by rome\), until 2026-11-29\.\n- 16:00 Lifted the acknowledgement of Pod\|crashloopbackoff \(by rome\)\./);
-  assert.match(text, /## Notes \(1\)\n\n- 11:00 Broker 2 is replaced by the platform team today\./);
+  assert.match(text, /## Notes \(1\)\n\n- 11:00 Added: Broker 2 is replaced by the platform team today\.\n- 2 notes open at the end of the day\./);
   assert.match(text, /## Decisions \(1\)\n\n- 10:30 stg stays read-only: Do not restart stg brokers\. Because Fixed upstream\./);
   assert.match(text, /## Open at the end of the day\n\n- 3 x Pod: [^\n]*\(broker-0, broker-2, broker-3\)/);
   assert.match(text, /## Checks\n\n- 6 checks recorded, 1 could not read the cluster \(at 12:00\)\.\n- 14:00 Alert: stg-health: 1 new-findings -> slack/);
@@ -169,7 +169,8 @@ test("the file for an environment lists what happened under the headings asked f
   // An empty heading says so, rather than vanishing.
   const empty = renderEnvironmentDay({ ...facts, newFindings: [], resolved: [], acks: [], notes: [], decisions: [], open: { count: 0, groups: [] } });
   assert.match(empty, /## New findings \(0\)\n\nNone\./);
-  assert.match(empty, /## Notes \(0\)\n\nNone\./);
+  assert.match(empty, /## Notes \(0\)\n\n- 2 notes open at the end of the day\./, "no event, but notes still open, says so");
+  assert.match(renderEnvironmentDay({ ...facts, notes: [], notesOpen: 0 }), /## Notes \(0\)\n\nNone\./);
   assert.equal(empty.includes("## Decisions"), false);
   assert.match(empty, /- Nothing was open\./);
 });
@@ -187,15 +188,15 @@ test("the model gets the record and is held to it, in the friendly voice, and th
   assert.equal(packet.includes("<!-- journal"), false, "the fingerprint is not for the model");
   assert.match(packet, /\nWrite the summary\.$/);
 
-  const quiet = { ...facts, environment: "prod", newFindings: [], resolved: [], acks: [], notes: [], decisions: [], open: { count: 0, groups: [] }, checks: { total: 96, unread: [], alerts: [] } };
-  const all = { day: DAY, environments: [facts, quiet], global: { notes: [{ at: at("12:00").toISOString(), text: "Read the deepest cause first." }], decisions: [] } };
+  const quiet = { ...facts, environment: "prod", newFindings: [], resolved: [], acks: [], notes: [], notesOpen: 0, decisions: [], open: { count: 0, groups: [] }, checks: { total: 96, unread: [], alerts: [] } };
+  const all = { day: DAY, environments: [facts, quiet], global: { notes: [{ at: at("12:00").toISOString(), kind: "added", text: "Read the deepest cause first." }], notesOpen: 1, decisions: [] } };
   const text = renderAllDay(all);
   assert.match(text, /^# All environments: 2026-11-26\n/);
-  assert.match(text, /\| \[stg\]\(stg\/brief\.md\) \| 2 \| 1 \| 1 \| 1 \| 3 \| 6 \(1 unread\) \|/);
-  assert.match(text, /\| \[prod\]\(prod\/brief\.md\) \| 0 \| 0 \| 0 \| 0 \| 0 \| 96 \|/);
-  assert.match(text, /## Notes for all environments\n\n- 13:00 Read the deepest cause first\./);
+  assert.match(text, /\| \[stg\]\(stg\/brief\.md\) \| 2 \| 1 \| 1 \| 1 \| 0 \| 3 \| 6 \(1 unread\) \|/);
+  assert.match(text, /\| \[prod\]\(prod\/brief\.md\) \| 0 \| 0 \| 0 \| 0 \| 0 \| 0 \| 96 \|/);
+  assert.match(text, /## Notes for all environments\n\n- 13:00 Added: Read the deepest cause first\.\n- 1 note open at the end of the day\./);
   const summarised = allPacket(all);
-  assert.match(summarised, /Environment: stg\n- 2 new findings, 1 resolved finding, 1 acknowledgement, 1 note, 3 open at the end, 6 checks \(1 could not read the cluster\)\./);
+  assert.match(summarised, /Environment: stg\n- 2 new findings, 1 resolved finding, 1 acknowledgement, 1 note added, 0 changed, 3 open at the end, 6 checks \(1 could not read the cluster\)\./);
   assert.match(summarised, /- new at 08:00: Pod broker-2/);
   assert.match(summarised, /Environment: prod\n- 0 new findings/);
 });
@@ -311,7 +312,7 @@ test("a tick writes the day's journal late in the day, finishes it after midnigh
   await addAgentNote(memory, "Last thing before midnight.", at("22:55"), { environment: "stg" });
   const after = tick("2026-11-26T23:10:00.000Z"); // 00:10 on the 27th
   assert.match(after.stderr, /journal 2026-11-26: 0 written, 2 updated, 1 unchanged/);
-  assert.match(await readFile(path.join(outbox, "journal", DAY, "stg", "brief.md"), "utf8"), /23:55 Last thing before midnight\./);
+  assert.match(await readFile(path.join(outbox, "journal", DAY, "stg", "brief.md"), "utf8"), /23:55 Added: Last thing before midnight\./);
   assert.equal((await readdir(path.join(outbox, "journal"))).length, 2, "and the 27th has no folder yet");
 
   // It is final now: another note for that day is not written in, and nothing more is said.
@@ -379,4 +380,107 @@ test("a file is kept while its facts and the way they are written are the same, 
   const again = await run();
   assert.equal(again.find((item) => item.file === file).status, "updated");
   assert.equal((await readFile(file, "utf8")).includes("facts=0000000000000000"), false);
+});
+
+// ---- a note's life, in the journal
+
+// Notes in different stages of their life around the 26th: expired by itself, put away, extended,
+// promoted, restored, one that will expire tonight, and one put away before it could expire.
+async function notesLife() {
+  const { appendNoteEvent, readNotes: readAll, promoteNote } = await import("../src/memory.mjs");
+  const memory = await mkdtemp(path.join(tmpdir(), "kafka-sre-notelife-"));
+  const noteAt = (iso) => new Date(iso);
+  await addAgentNote(memory, "Expires as the 26th begins.", noteAt("2026-11-25T10:00:00.000Z"), { environment: "stg", until: "2026-11-25" });
+  await addAgentNote(memory, "Put away at noon.", noteAt("2026-11-26T09:00:00.000Z"), { environment: "stg" });
+  await addAgentNote(memory, "Extended before it ended.", noteAt("2026-11-24T10:00:00.000Z"), { environment: "stg", until: "2026-11-26" });
+  await addAgentNote(memory, "Became a decision.", noteAt("2026-11-26T09:10:00.000Z"), { environment: "stg" });
+  await addAgentNote(memory, "Came back.", noteAt("2026-11-20T10:00:00.000Z"), { environment: "stg", until: "2026-11-22" });
+  await addAgentNote(memory, "Holds through tonight.", noteAt("2026-11-26T13:00:00.000Z"), { environment: "stg", until: "2026-11-26" });
+  await addAgentNote(memory, "Put away before it could end.", noteAt("2026-11-24T10:00:00.000Z"), { environment: "stg", until: "2026-11-26" });
+  await addAgentNote(memory, "For everyone, put away.", noteAt("2026-11-26T09:20:00.000Z"));
+  const find = async (text, now) => (await readAll(memory, now)).find((note) => note.text === text);
+  const noon = noteAt("2026-11-26T11:00:00.000Z");
+  await appendNoteEvent(memory, (await find("Put away at noon.", noon)).id, { action: "archive", reason: "wrong", by: "rome" }, noteAt("2026-11-26T11:00:00.000Z"));
+  await appendNoteEvent(memory, (await find("Extended before it ended.", noon)).id, { action: "restore", until: "2026-12-05", by: "rome" }, noteAt("2026-11-26T07:00:00.000Z"));
+  await promoteNote(memory, (await find("Became a decision.", noon)).id, { to: "decision", topic: "infra", because: "Agreed.", by: "rome" }, noteAt("2026-11-26T12:00:00.000Z"));
+  await appendNoteEvent(memory, (await find("Came back.", noteAt("2026-12-01T00:00:00.000Z"))).id, { action: "restore", by: "rome" }, noteAt("2026-11-26T13:00:00.000Z"));
+  await appendNoteEvent(memory, (await find("Put away before it could end.", noon)).id, { action: "archive", reason: "done" }, noteAt("2026-11-25T12:00:00.000Z"));
+  await appendNoteEvent(memory, (await find("For everyone, put away.", noon)).id, { action: "archive", reason: "stale" }, noteAt("2026-11-26T10:00:00.000Z"));
+  const { memoryPaths: paths, readAgent: agent, readJournal: journal, readNoteEvents } = await import("../src/memory.mjs");
+  return { memory, notes: parseAgentNotes(await agent(paths(memory).agent)), noteEvents: await readNoteEvents(memory), journal };
+}
+
+test("the journal shows each thing that happened to a note, on the day it happened", async () => {
+  const { notes, noteEvents } = await notesLife();
+  const collectDay = (day) => collectEnvironmentDay({ environment: "stg", day, actions: [], notes, noteEvents, readFindings: async () => [] });
+
+  const day = await collectDay("2026-11-26");
+  // Warsaw is an hour ahead, so "as the 26th begins" is 00:00 local, which is 23:00 UTC on the 25th.
+  assert.deepEqual(day.notes.map((row) => [clock(row.at), row.kind, row.text]), [
+    ["00:00", "expired", "Expires as the 26th begins."],
+    ["08:00", "extended", "Extended before it ended."],
+    ["10:00", "added", "Put away at noon."],
+    ["10:10", "added", "Became a decision."],
+    ["12:00", "archived", "Put away at noon."],
+    ["13:00", "promoted", "Became a decision."],
+    ["14:00", "restored", "Came back."],
+    ["14:00", "added", "Holds through tonight."],
+  ], "in the order they happened");
+  assert.equal(day.notesOpen, 3, "open when the day ends: extended, came back, holds through tonight");
+
+  // It is not in the day before: it had not expired yet. A note put away before its end never expires.
+  const before = await collectDay("2026-11-25");
+  assert.deepEqual(before.notes.map((row) => [row.kind, row.text]), [["added", "Expires as the 26th begins."], ["archived", "Put away before it could end."]]);
+  assert.equal(before.notes.some((row) => row.kind === "expired"), false, "nothing expired on the 25th");
+
+  // Tonight's note expires as the 27th begins, and is in that day's file, not the 26th's.
+  const next = await collectDay("2026-11-27");
+  assert.deepEqual(next.notes.map((row) => [clock(row.at), row.kind, row.text]), [["00:00", "expired", "Holds through tonight."]]);
+  assert.equal(next.notesOpen, 2);
+  assert.equal(day.notes.some((row) => row.kind === "expired" && row.text === "Holds through tonight."), false);
+});
+
+function clock(iso) {
+  return new Date(new Date(iso).getTime() + 3_600_000).toISOString().slice(11, 16);
+}
+
+test("the file says it in words: added, expired, archived, restored, extended, promoted, and how many stay open", async () => {
+  const { notes, noteEvents } = await notesLife();
+  const facts = await collectEnvironmentDay({ environment: "stg", day: "2026-11-26", actions: [], notes, noteEvents, readFindings: async () => [] });
+  const text = renderEnvironmentDay(facts);
+  assert.match(text, /## Notes \(8\)\n/);
+  assert.match(text, /- 00:00 Expired: Expires as the 26th begins\. \(it held until 2026-11-25\)\n/);
+  assert.match(text, /- 08:00 Extended: Extended before it ended\. \(now holds until 2026-12-05; by rome\)\n/);
+  assert.match(text, /- 10:00 Added: Put away at noon\.\n/);
+  assert.match(text, /- 12:00 Archived: Put away at noon\. \(wrong; by rome\)\n/);
+  assert.match(text, /- 13:00 Promoted to decision: Became a decision\. \(decision: Became a decision\.; by rome\)\n/);
+  assert.match(text, /- 14:00 Restored: Came back\. \(no end date; by rome\)\n/);
+  assert.match(text, /- 14:00 Added: Holds through tonight\. \(holds until 2026-11-26\)\n/);
+  assert.match(text, /- 3 notes open at the end of the day\.\n/);
+
+  // What is for everyone has its own lifecycle in the file for all environments, and the table counts added and changed.
+  const global = collectGlobalDay({ day: "2026-11-26", notes, noteEvents });
+  assert.deepEqual(global.notes.map((row) => [row.kind, row.text]), [["added", "For everyone, put away."], ["archived", "For everyone, put away."]]);
+  assert.equal(global.notesOpen, 0);
+  const all = renderAllDay({ day: "2026-11-26", environments: [facts], global });
+  assert.match(all, /\| \[stg\]\(stg\/brief\.md\) \| 0 \| 0 \| 0 \| 3 \| 5 \| 0 \| 0 \|/, "three added, five changed");
+  assert.match(all, /## Notes for all environments\n\n- 10:20 Added: For everyone, put away\.\n- 11:00 Archived: For everyone, put away\. \(stale\)\n- 0 notes open at the end of the day\./);
+
+  // The model is told of the changes, not only the additions.
+  assert.match(allPacket({ day: "2026-11-26", environments: [facts], global }), /- note expired at 00:00: Expires as the 26th begins\./);
+  assert.match(allPacket({ day: "2026-11-26", environments: [facts], global }), /3 notes added, 5 changed/);
+});
+
+test("a note put away or expired shows up in the journal files when they are written", async () => {
+  const { memory } = await notesLife();
+  const outbox = path.join(memory, "outbox");
+  await mkdir(outbox, { recursive: true });
+  await writeJournalDay({ outbox, memoryPath: memory, environments: ["stg"], day: "2026-11-26", readFindings: async () => [] });
+  const stg = await readFile(path.join(outbox, "journal", "2026-11-26", "stg", "brief.md"), "utf8");
+  assert.match(stg, /Expired: Expires as the 26th begins\./);
+  assert.match(stg, /Archived: Put away at noon\./);
+  assert.match(await readFile(path.join(outbox, "journal", "2026-11-26", "brief.md"), "utf8"), /Archived: For everyone, put away\./);
+  // The next day has the expiry of the note that held through the 26th.
+  await writeJournalDay({ outbox, memoryPath: memory, environments: ["stg"], day: "2026-11-27", readFindings: async () => [] });
+  assert.match(await readFile(path.join(outbox, "journal", "2026-11-27", "stg", "brief.md"), "utf8"), /- 00:00 Expired: Holds through tonight\. \(it held until 2026-11-26\)/);
 });
