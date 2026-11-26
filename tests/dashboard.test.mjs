@@ -2338,7 +2338,7 @@ test("the note button opens a dialog with a Suggest button only when there is a 
   const paths = await fixture();
   await withDashboard(paths, { env: MODEL_ENV, fetchImpl: stubModelServer().fetchImpl }, async ({ page }) => {
     const html = await page();
-    assert.match(html, /<dialog id="note-dialog" class="note-dialog" data-answer>/);
+    assert.match(html, /<dialog id="note-dialog" class="note-dialog" data-answer data-answer-title="Suggested note" data-answer-meta="Drafted by a model. Edit it before it is saved.">/);
     assert.match(html, /<button type="button" id="note-suggest" class="ai-btn"/);
     const script = [...html.matchAll(/<script>([\s\S]*?)<\/script>/g)].map((m) => m[1]).join("\n");
     new Function(script);
@@ -2921,7 +2921,7 @@ test("what a model wrote has a copy icon beside it, which copies that text and n
     // Nothing written yet: no briefing, so nothing to copy there.
     const none = await page();
     assert.equal(none.includes('<p class="state-brief-text'), false);
-    const emptyBlock = none.slice(none.indexOf('<div class="state-brief" data-answer>'), none.indexOf('class="env-grid"'));
+    const emptyBlock = none.slice(none.indexOf('<div class="state-brief" data-answer'), none.indexOf('class="env-grid"'));
     assert.match(emptyBlock, /Brief the state/, "the block is there, with its button");
     assert.equal(emptyBlock.includes("copy-answer-btn"), false, "but with no briefing there is nothing to copy");
 
@@ -2931,13 +2931,13 @@ test("what a model wrote has a copy icon beside it, which copies that text and n
     const button = /<button type="button" class="icon-btn copy-answer-btn" aria-label="Copy to clipboard" title="Copy to clipboard"><svg[^>]*>.*?<\/svg><\/button>/s;
 
     // The state briefing: icon in its header, text marked, inside one marked block.
-    const brief = html.slice(html.indexOf('<div class="state-brief" data-answer>'), html.indexOf('class="env-grid"'));
+    const brief = html.slice(html.indexOf('<div class="state-brief" data-answer'), html.indexOf('class="env-grid"'));
     assert.match(brief, button);
     assert.match(brief, /<p class="state-brief-text" data-answer-text>stg needs a look\.<\/p>/);
     assert.equal((brief.match(/data-answer-text/g) ?? []).length, 1, "one thing to copy per block");
 
     // An environment's brief in the Knowledge pane.
-    const digest = html.slice(html.indexOf('<div class="digest" data-answer>'));
+    const digest = html.slice(html.indexOf('<div class="digest" data-answer'));
     assert.match(digest.slice(0, digest.indexOf('<p class="digest-text"')), button);
     assert.match(digest, /<p class="digest-text" data-answer-text>Stg connectors are read-only\.|<p class="digest-text" data-answer-text>stg needs a look\./);
 
@@ -2952,7 +2952,7 @@ test("what a model wrote has a copy icon beside it, which copies that text and n
     // One handler for all of them, with the fallbacks, and the panel shows its icon with its result.
     const script = [...html.matchAll(/<script>([\s\S]*?)<\/script>/g)].map((m) => m[1]).join("\n");
     new Function(script);
-    for (const needle of ['[".copy-answer-btn", copyAnswer]', "navigator.clipboard.writeText(text)", 'document.execCommand("copy")', 'closest("[data-answer]")', 'querySelector("[data-answer-text]")', "outputCopy.hidden = !body", "showCopyFallback(text)", "result.text)"]) {
+    for (const needle of ['[".copy-answer-btn", copyAnswer]', "navigator.clipboard.writeText(text)", 'document.execCommand("copy")', 'closest("[data-answer]")', 'querySelector("[data-answer-text]")', "outputCopy.hidden = !body", "showCopyFallback(text)", 'result.text, "text")']) {
       assert.equal(script.includes(needle), true, needle);
     }
   });
@@ -2962,6 +2962,35 @@ test("the result panel can hold a model's answer too: Brief the state puts its t
   const paths = await fixture();
   const status = await collectStatus({ ...paths, now: NOW, env: {}, fetchImpl: async () => { throw new Error("quiet"); } });
   const script = [...renderDashboard(status).matchAll(/<script>([\s\S]*?)<\/script>/g)].map((m) => m[1]).join("\n");
-  assert.match(script, /describe: \(result\) => showAction\("Brief the state", [^)]*"ok", result\.text\)/);
-  assert.match(script, /describe: \(result\) => showAction\(title, "Brief written\.[^)]*"ok", result\.text\)/, "and so does Write a brief");
+  assert.match(script, /describe: \(result\) => showAction\("Brief the state", [^)]*"ok", result\.text, "text"\)/);
+  assert.match(script, /describe: \(result\) => showAction\(title, "Brief written\.[^)]*"ok", result\.text, "text"\)/, "and so does Write a brief");
+});
+
+test("each copy icon has a Markdown twin, with a heading and a line saying a model wrote it", async () => {
+  const { paths } = await bundleFixture();
+  await addAgentNote(paths.memoryPath, "vt02-a is owned by team A.", NOW, { environment: "stg" });
+  const model = stubModelServer({ answer: "stg needs a look." });
+  await withDashboard(paths, { env: MODEL_ENV, fetchImpl: model.fetchImpl }, async ({ post, page }) => {
+    assert.equal((await post("/api/state-brief", {})).status, 200);
+    assert.equal((await post("/api/digest", { environment: "stg" })).status, 200);
+    const html = await page();
+    const md = /<button type="button" class="icon-btn copy-md-btn" aria-label="Copy as Markdown" title="[^"]*">M↓<\/button>/;
+
+    const brief = html.slice(html.indexOf('<div class="state-brief" data-answer'), html.indexOf('class="env-grid"'));
+    assert.match(brief, /data-answer-title="State briefing" data-answer-meta="Written by a model \(stub\) on 2026-11-\d\d[^"]* from the environment checks\. The checks are the facts\."/);
+    assert.match(brief, new RegExp(`copy-answer-btn[^]*?${md.source}`), "the Markdown icon follows the plain one");
+
+    const digest = html.slice(html.indexOf('<div class="digest" data-answer'));
+    assert.match(digest, /data-answer-title="Brief: stg" data-answer-meta="Written by a model \(stub\) on [^"]* from what is recorded for stg\. Check it against the records\."/);
+    assert.match(digest.slice(0, digest.indexOf('<p class="digest-text"')), md);
+
+    assert.match(html, /<button type="button" id="action-copy-md" class="icon-btn copy-md-btn"[^>]*hidden>M↓<\/button>/, "the panel's, hidden until there is a result");
+    assert.match(html, /<button type="button" id="note-copy-md" class="icon-btn copy-md-btn"/);
+
+    const script = [...html.matchAll(/<script>([\s\S]*?)<\/script>/g)].map((m) => m[1]).join("\n");
+    new Function(script);
+    for (const needle of ['[".copy-md-btn", copyMarkdown]', "outputCopyMd.hidden = !body", 'dataset.format = format === "text" ? "text" : "code"', 'source.dataset.format === "code"', 'root.getAttribute("data-answer-title")', 'while (body.includes(fence)) fence += "\\u0060"']) {
+      assert.equal(script.includes(needle), true, needle);
+    }
+  });
 });
