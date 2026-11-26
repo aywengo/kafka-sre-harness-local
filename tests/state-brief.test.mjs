@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { mkdtemp, writeFile } from "node:fs/promises";
+import { readDigests, writeDigest } from "../src/memory.mjs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import test from "node:test";
@@ -101,4 +102,24 @@ test("a briefing is kept, scrubbed and bounded, and a damaged file is no briefin
     await writeFile(file, bad, "utf8");
     assert.equal(await readStateBrief(file), null, bad);
   }
+});
+
+test("a stored briefing keeps its line breaks, tidied, and a wall of text is put one sentence to a line", async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), "kafka-sre-statebrief-lines-"));
+  const file = path.join(dir, "state-brief.json");
+  const own = await writeStateBrief(file, { text: "Stg needs a look first.   \r\n\r\n\r\n\r\nProd is healthy.\nDev is quiet.", fingerprint: "a", now: NOW });
+  assert.equal(own.text, "Stg needs a look first.\n\nProd is healthy.\nDev is quiet.");
+  assert.equal((await readStateBrief(file)).text, own.text, "and read back the same");
+  const wall = await writeStateBrief(file, { text: "Stg needs a look first. Three connectors fail the same way. Prod is healthy. Dev is quiet.", fingerprint: "b", now: NOW });
+  assert.equal(wall.text, "Stg needs a look first.\nThree connectors fail the same way.\nProd is healthy.\nDev is quiet.");
+  // Scrubbed before it is laid out, so a secret cannot survive on a line of its own.
+  assert.equal((await writeStateBrief(file, { text: "One.\nToken xoxb-1234567890-abcdef here.\nThree.", fingerprint: "c", now: NOW })).text.includes("xoxb-"), false);
+});
+
+test("an environment's brief is laid out the same way", async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), "kafka-sre-digestlines-"));
+  const kept = await writeDigest(dir, "stg", { text: "Stg connectors are read-only. Do not restart them. Team A owns vt02-a. Expected until Friday.", sourceHash: "h", now: NOW });
+  assert.equal(kept.text, "Stg connectors are read-only.\nDo not restart them.\nTeam A owns vt02-a.\nExpected until Friday.");
+  assert.equal((await readDigests(dir)).stg.text, kept.text);
+  assert.equal((await writeDigest(dir, "prod", { text: "Prod is read-only.\n\nChanges on Tuesdays.", sourceHash: "h", now: NOW })).text, "Prod is read-only.\n\nChanges on Tuesdays.");
 });

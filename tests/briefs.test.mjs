@@ -110,3 +110,12 @@ test("a briefing written by itself is kept in the journal, in the folder of its 
   assert.deepEqual((await readdir(path.join(outbox, "journal", "2026-11-26", "briefs"))).sort(), ["2026-11-25T23-30-00-000Z-state.md", "2026-11-26T09-49-16-123Z-state.md"]);
   assert.equal(JOURNAL_BRIEF_NAME.test("2026-11-26T09-49-16-123Z-env-stg.md"), false, "an environment's brief is not one of these");
 });
+
+test("the Markdown of a briefing makes each line a paragraph, in a file and in the journal", async () => {
+  assert.equal(briefMarkdown({ title: "T", text: "one\ntwo\n\nthree", meta: "m" }), "# T\n\none\n\ntwo\n\nthree\n\n*m*\n");
+  const outbox = await mkdtemp(path.join(tmpdir(), "kafka-sre-briefs-lines-"));
+  const kept = await exportBrief(outbox, { kind: "state", at: AT, text: "Stg needs a look first.\nProd is healthy.", model: "m1" });
+  assert.match(await readFile(kept.file, "utf8"), /^# State briefing\n\nStg needs a look first\.\n\nProd is healthy\.\n\n\*Written by a model/);
+  const auto = await exportJournalBrief(outbox, { at: AT, text: "Stg needs a look first.\nProd is healthy.", model: "m1", every: "5m" });
+  assert.match(await readFile(auto.file, "utf8"), /^# State briefing\n\nStg needs a look first\.\n\nProd is healthy\.\n\n\*Written by a model/);
+});

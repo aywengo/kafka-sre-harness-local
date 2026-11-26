@@ -26,3 +26,29 @@ export const FRIENDLY_STYLE = [
   "Leave out throat-clearing openers (\"here's the thing\", \"it's worth noting\"), \"not X, it's Y\" contrasts, closing recaps, a final line that tries to sound deep, em dashes, bold text and headings.",
   `Never use these words or phrases: ${BANNED_WORDS.join(", ")}.`,
 ].join(" ");
+
+// A briefing is read at a glance, so it is laid out in short paragraphs, not one block. The
+// prompts ask for that. This is for the answer that comes back anyway: the text is tidied (line
+// endings, runs of blank lines, trailing spaces) and, only when it has no line break at all and is
+// three sentences or more, put one sentence to a line. A text that already has its own breaks is
+// left as the model wrote it.
+export function tidyBriefText(text) {
+  let out = String(text ?? "")
+    .replace(/\r\n?/g, "\n")
+    .split("\n")
+    .map((line) => line.replace(/\s+$/, ""))
+    .join("\n")
+    .replace(/\n{3,}/g, "\n\n")
+    .trim();
+  if (!out.includes("\n")) {
+    const sentences = out.split(/(?<=[.!?])\s+(?=[A-Z\[(])/);
+    if (sentences.length >= 3) out = sentences.join("\n");
+  }
+  return out;
+}
+
+// In Markdown a single line break is not one: the lines run together. For a file, or text to paste into
+// a ticket, each line becomes a paragraph of its own, so it reads as it does on the page.
+export function markdownParagraphs(text) {
+  return String(text ?? "").replace(/([^\n])\n(?!\n|$)/g, "$1\n\n");
+}

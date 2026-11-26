@@ -954,7 +954,7 @@ async function recordsFor(memoryPath, scope, now = new Date()) {
 
 // The instructions for a brief. It condenses; it does not add. A brief is kept
 // and handed on with a cause, so it is held to what the records say.
-export const DIGEST_SYSTEM_PROMPT = "You condense an operator's recorded decisions and notes about one Kafka environment into a short brief for whoever investigates a problem there next. Use only what the records say. Keep what was decided apart from what was merely noted, and say so when two records disagree. Do not add advice, commands, causes, owners or dates that the records do not give. Write at most six sentences." + " " + FRIENDLY_STYLE;
+export const DIGEST_SYSTEM_PROMPT = "You condense an operator's recorded decisions and notes about one Kafka environment into a short brief for whoever investigates a problem there next. Use only what the records say. Keep what was decided apart from what was merely noted, and say so when two records disagree. Do not add advice, commands, causes, owners or dates that the records do not give. Write at most six sentences, in short paragraphs with a blank line between them, never one block of text." + " " + FRIENDLY_STYLE;
 
 export function digestPacket({ environment, decisions = [], notes = [] }) {
   return [
@@ -1503,7 +1503,7 @@ const DASHBOARD_STYLE = `
     .digest:last-child { border-bottom: none; }
     .digest-head { display: flex; flex-wrap: wrap; align-items: center; gap: .3rem .6rem; }
     .digest-head .ai-btn { margin-left: auto; }
-    .digest-text { margin: .35rem 0 0; font-size: .88rem; }
+    .digest-text { margin: .35rem 0 0; font-size: .88rem; white-space: pre-line; }
     .digest-text.stale { color: var(--muted); }
     .state-brief { margin: .6rem 0 0; padding: .7rem .9rem; border: 1px solid var(--border); border-radius: 12px; background: var(--surface); }
     .state-brief-head { display: flex; flex-wrap: wrap; align-items: center; gap: .3rem .6rem; }
@@ -2441,6 +2441,9 @@ export function renderDashboard(status) {
         let fence = "\\u0060\\u0060\\u0060";
         while (body.includes(fence)) fence += "\\u0060";
         body = fence + "\\n" + body + "\\n" + fence;
+      } else {
+        // In Markdown a single line break is not one, so each line becomes a paragraph, as in the files.
+        body = body.replace(/([^\\n])\\n(?!\\n)/g, "$1\\n\\n");
       }
       await copyAndTick(button, (title ? "## " + title + "\\n\\n" : "") + body + (meta ? "\\n\\n*" + meta + "*" : "") + "\\n");
     }

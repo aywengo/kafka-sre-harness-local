@@ -6,7 +6,8 @@ import { fileURLToPath } from "node:url";
 import { DEFAULT_SYSTEM_PROMPT } from "../src/llm.mjs";
 import { NOTE_SYSTEM_PROMPT, DIGEST_SYSTEM_PROMPT, TIDY_SYSTEM_PROMPT } from "../src/dashboard.mjs";
 import { STATE_BRIEF_SYSTEM_PROMPT } from "../src/state-brief.mjs";
-import { BANNED_WORDS, FRIENDLY_STYLE } from "../src/style.mjs";
+import { BANNED_WORDS, FRIENDLY_STYLE, markdownParagraphs, tidyBriefText } from "../src/style.mjs";
+import { JOURNAL_ALL_PROMPT, JOURNAL_ENVIRONMENT_PROMPT } from "../src/journal.mjs";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 
@@ -43,4 +44,47 @@ test("every prompt that makes the model write words for a person carries the sty
   }
   // The prompt that must answer in JSON does not, so nothing pulls it towards prose.
   assert.equal(TIDY_SYSTEM_PROMPT.includes("friendly"), false);
+});
+
+test("a briefing's text is tidied, and a wall of sentences is put one to a line, but text with its own breaks is left alone", () => {
+  // Line endings, trailing spaces and runs of blank lines.
+  assert.equal(tidyBriefText("stg needs a look.   \r\nprod is fine.\r\n\r\n\r\n\r\nQuiet elsewhere.  \n"), "stg needs a look.\nprod is fine.\n\nQuiet elsewhere.");
+  assert.equal(tidyBriefText("  one\n\n\n\ntwo  "), "one\n\ntwo");
+  assert.equal(tidyBriefText(""), "");
+  assert.equal(tidyBriefText(undefined), "");
+
+  // The model's own layout is kept, however it is laid out.
+  const own = "Stg needs a look first.\n\nProd is healthy. Dev is quiet.\nLab was not checked.";
+  assert.equal(tidyBriefText(own), own);
+
+  // One block of three sentences or more is split, one sentence to a line.
+  assert.equal(tidyBriefText("Stg needs a look first. Three connectors fail the same way. Prod is healthy. Dev is quiet."), "Stg needs a look first.\nThree connectors fail the same way.\nProd is healthy.\nDev is quiet.");
+  // Fewer than three, and a full stop that is not the end of a sentence, are left.
+  assert.equal(tidyBriefText("Stg needs a look. Prod is healthy."), "Stg needs a look. Prod is healthy.");
+  const versions = "Kafka 4.0.0 runs on stg. The broker is at 80.5% free. everything else is quiet. See broker-0.";
+  assert.equal(tidyBriefText(versions), "Kafka 4.0.0 runs on stg.\nThe broker is at 80.5% free. everything else is quiet.\nSee broker-0.", "a number's dot and a lower-case start do not split");
+  assert.equal(tidyBriefText("Is stg ok? Yes it is! Nothing else to say. Done."), "Is stg ok?\nYes it is!\nNothing else to say.\nDone.");
+});
+
+test("for Markdown, each line becomes a paragraph, so the file reads as the page does", () => {
+  assert.equal(markdownParagraphs("one\ntwo\nthree"), "one\n\ntwo\n\nthree");
+  assert.equal(markdownParagraphs("one\n\ntwo\nthree"), "one\n\ntwo\n\nthree", "a blank line already there is not doubled");
+  assert.equal(markdownParagraphs("one line"), "one line");
+  assert.equal(markdownParagraphs(""), "");
+  assert.equal(markdownParagraphs("a\nb\n"), "a\n\nb\n", "a final newline is left");
+});
+
+test("the prompts that make a briefing ask for short paragraphs with blank lines, and the others do not", () => {
+  for (const [name, prompt] of [["state briefing", STATE_BRIEF_SYSTEM_PROMPT], ["environment brief", DIGEST_SYSTEM_PROMPT], ["journal, one environment", JOURNAL_ENVIRONMENT_PROMPT], ["journal, all", JOURNAL_ALL_PROMPT]]) {
+    assert.match(prompt, /blank line between (paragraphs|them)/, name);
+    assert.match(prompt, /never one block of text/, name);
+    assert.equal(prompt.endsWith(FRIENDLY_STYLE), true, `${name} still ends with the style`);
+  }
+  assert.match(STATE_BRIEF_SYSTEM_PROMPT, /the environment that needs attention most in a paragraph of its own, then one short line for each of the others/);
+  assert.match(STATE_BRIEF_SYSTEM_PROMPT, /at most eight short sentences/, "the limit is still there");
+  assert.match(DIGEST_SYSTEM_PROMPT, /at most six sentences/);
+  assert.match(JOURNAL_ENVIRONMENT_PROMPT, /At most six sentences, in short paragraphs: one for what came up and what cleared/);
+  assert.match(JOURNAL_ALL_PROMPT, /a short line for each environment where something happened, the quiet ones together on the last line/);
+  // A note is one paragraph, and a report's restatement is not a briefing: neither is told to make paragraphs.
+  assert.equal(/blank line/.test(NOTE_SYSTEM_PROMPT) || /blank line/.test(DEFAULT_SYSTEM_PROMPT), false);
 });
