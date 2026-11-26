@@ -18,6 +18,12 @@ import {
   curateFlags,
   redactSecrets,
   readDigests,
+  appendNoteEvent,
+  formatNotes,
+  NOTE_STATES,
+  PROMOTE_TARGETS,
+  promoteNote,
+  readNotes,
   showMemory,
 } from "./memory.mjs";
 import { classifyShell } from "./policy.mjs";
@@ -125,6 +131,69 @@ async function llmOptions(flags) {
   }
   const { profile } = await resolveLlm({ configFile, stateFile, env: process.env, name: flags.llm || "" });
   return summarizeOptions(profile);
+}
+
+// How long a note holds, from --until (a day) or --days (that many days from today, Europe/Warsaw).
+function noteUntil(flags, now) {
+  if (flags.until !== undefined && flags.days !== undefined) throw new Error("Give --until or --days, not both.");
+  if (flags.until !== undefined) {
+    if (flags.until === true) throw new Error("--until needs a day, such as 2026-12-01.");
+    return String(flags.until);
+  }
+  if (flags.days !== undefined) {
+    const days = Number(flags.days);
+    if (flags.days === true || !Number.isInteger(days) || days < 0 || days > 365) throw new Error("--days is a whole number of days, 0 to 365.");
+    return shiftDay(warsawDay(now), days);
+  }
+  return "";
+}
+
+// memory notes: see them, put one away, bring it back, or turn it into something else.
+async function runNotes(dir, positionals, flags, now) {
+  const action = positionals[1] || "list";
+  const by = process.env.USER || "";
+  if (action === "list") {
+    const state = flags.state === undefined ? "open" : String(flags.state);
+    if (state !== "all" && !NOTE_STATES.includes(state)) throw new Error(`--state is one of: ${[...NOTE_STATES, "all"].join(", ")}.`);
+    let notes = await readNotes(dir, now);
+    if (state !== "all") notes = notes.filter((note) => note.state === state);
+    if (typeof flags.environment === "string") notes = notes.filter((note) => !note.environment || note.environment === flags.environment);
+    if (flags.expiring !== undefined) {
+      const within = flags.expiring === true ? 3 : Number(flags.expiring);
+      if (!Number.isInteger(within) || within < 0) throw new Error("--expiring is a number of days, such as 3.");
+      const limit = shiftDay(warsawDay(now), within);
+      notes = notes.filter((note) => note.state === "open" && note.until && note.until <= limit);
+    }
+    process.stdout.write(`${formatNotes(notes, { now }).join("\n")}\n`);
+    return;
+  }
+  const ref = positionals[2];
+  if (!ref) throw new Error(`memory notes ${action} needs a note id (see: memory notes).`);
+  if (action === "archive") {
+    const { note } = await appendNoteEvent(dir, ref, { action: "archive", reason: flags.reason === true ? "" : flags.reason, by }, now);
+    process.stdout.write(`archived ${note.id}\n`);
+    return;
+  }
+  if (action === "restore") {
+    const until = noteUntil(flags, now);
+    const { note, event } = await appendNoteEvent(dir, ref, { action: "restore", until, by }, now);
+    process.stdout.write(`restored ${note.id}${event.until ? `, until ${event.until}` : ", with no end date"}\n`);
+    return;
+  }
+  if (action === "promote") {
+    if (!PROMOTE_TARGETS.includes(flags.to)) throw new Error(`--to is one of: ${PROMOTE_TARGETS.join(", ")}.`);
+    const result = await promoteNote(dir, ref, {
+      to: flags.to,
+      topic: flags.topic,
+      title: flags.title === true ? "" : flags.title,
+      decision: flags.decision === true ? "" : flags.decision,
+      because: flags.because === true ? "" : flags.because,
+      by,
+    }, now);
+    process.stdout.write(`promoted ${result.note.id} to ${result.pointer}\n`);
+    return;
+  }
+  throw new Error(`memory notes takes one of: list, archive, restore, promote.`);
 }
 
 async function runIncident(incident, flags, deliverTargets, extra = {}) {
@@ -328,7 +397,10 @@ async function main() {
   connect --cluster demo [--config config/clusters.json]
   slack [--config config/clusters.json] [--slack-config config/slack.json] [--state .state/slack.json] [--no-llm] [--watch]
   gate [--config config/clusters.json] -- kubectl get kafka -n kafka
-  memory [show|flag|curate|accept|dismiss|decision|agent] [--memory memory]
+  memory [show|flag|curate|accept|dismiss|decision|agent|notes] [--memory memory]
+  memory agent --add "..." [--environment stg] [--until YYYY-MM-DD | --days N]   a note, optionally for a few days only
+  memory notes [list [--state open|expired|archived|promoted|all] [--environment e] [--expiring [N]]]
+  memory notes archive <id> [--reason "..."] | restore <id> [--until D | --days N] | promote <id> --to decision|skill ...
   dashboard [--port 4173] [--config config/clusters.json]
 
 To choose the model: config/llm.json lists them, --llm <name> picks one for a command,
@@ -401,8 +473,13 @@ Real routes stay in config/clusters.json and config/schedules.json.
         process.stdout.write(`${text}\n`);
         return;
       }
-      await addAgentNote(dir, flags.add, when, { environment: flags.environment === true ? "" : flags.environment });
-      process.stdout.write("agent: written\n");
+      const until = noteUntil(flags, when);
+      await addAgentNote(dir, flags.add, when, { environment: flags.environment === true ? "" : flags.environment, until });
+      process.stdout.write(`agent: written${until ? `, until ${until}` : ""}\n`);
+      return;
+    }
+    if (sub === "notes") {
+      await runNotes(dir, positionals, flags, when);
       return;
     }
     if (sub === "flag") {

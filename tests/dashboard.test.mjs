@@ -36,7 +36,7 @@ import { applyTidy, noteIds, parseTidy, tidyPacket, TIDY_SYSTEM_PROMPT } from ".
 import { STATE_BRIEF_SYSTEM_PROMPT } from "../src/state-brief.mjs";
 import { decodePrefill } from "../src/debug.mjs";
 import { readFile as readFileRaw } from "node:fs/promises";
-import { addAgentNote, appendAck, appendDecision, appendFlag, curateFlags, listActiveAcks, listOpenFlags } from "../src/memory.mjs";
+import { addAgentNote, appendAck, appendDecision, appendFlag, appendNoteEvent, curateFlags, listActiveAcks, listOpenFlags, promoteNote, readNotes } from "../src/memory.mjs";
 import { readSelection } from "../src/models.mjs";
 import { causeKey, groupFindings } from "../src/findings.mjs";
 import { readdir as readdirFile, unlink as unlinkFile, utimes } from "node:fs/promises";
@@ -3055,5 +3055,56 @@ test("a briefing is still written when the file cannot be kept, and the outbox l
     assert.equal((await readdirFile(path.join(other.outboxPath, "briefs"))).length, 1, "the folder is there now");
     assert.equal((await page()).includes("class=\"env-grid\""), true);
     assert.deepEqual(await listSlackDrafts(other.outboxPath), draftsBefore, "and the drafts listing is the same as before it");
+  });
+});
+
+test("only a note that is open goes out: not an archived, an expired or a promoted one, in a bundle, the status, or a brief", async () => {
+  const { paths, lines } = await bundleFixture();
+  const tick = (n) => new Date(NOW.getTime() + n * 1000);
+  await addAgentNote(paths.memoryPath, "Open note about stg.", tick(1), { environment: "stg" });
+  await addAgentNote(paths.memoryPath, "Archived note about stg.", tick(2), { environment: "stg" });
+  await addAgentNote(paths.memoryPath, "Holds until the 20th.", tick(3), { environment: "stg", until: "2026-11-20" });
+  await addAgentNote(paths.memoryPath, "Promoted note about stg.", tick(4), { environment: "stg" });
+  const find = async (text) => (await readNotes(paths.memoryPath, NOW)).find((note) => note.text === text);
+  await appendNoteEvent(paths.memoryPath, (await find("Archived note about stg.")).id, { action: "archive", reason: "wrong" }, tick(5));
+  await promoteNote(paths.memoryPath, (await find("Promoted note about stg.")).id, { to: "skill", title: "stg-skill" }, tick(6));
+
+  const bundle = (now) => createBundle({ environment: "stg", key: lines.key, ...paths, now, execImpl: traceExec() });
+  const atNow = (await bundle(NOW)).markdown;
+  assert.match(atNow, /Open note about stg\./);
+  assert.match(atNow, /Holds until the 20th\./, "its last day is the 20th, and it is the 20th");
+  assert.equal(atNow.includes("Archived note"), false);
+  assert.equal(atNow.includes("Promoted note"), false, "a promoted note is carried by what it became");
+  const later = (await bundle(new Date("2026-11-22T10:00:00.000Z"))).markdown;
+  assert.match(later, /Open note about stg\./);
+  assert.equal(later.includes("Holds until the 20th"), false, "two days on, it has expired by itself");
+
+  // The status the page is drawn from, and what a brief is written from, agree.
+  const status = await collectStatus({ ...paths, now: NOW, ...QUIET });
+  assert.deepEqual(status.notes.map((note) => note.text).sort(), ["Holds until the 20th.", "Open note about stg."]);
+  const model = stubModelServer({ answer: "Stg has one open note." });
+  await withDashboard(paths, { env: MODEL_ENV, fetchImpl: model.fetchImpl }, async ({ post, page }) => {
+    assert.equal((await post("/api/digest", { environment: "stg" })).status, 200);
+    const sent = model.calls[0].body.messages[1].content;
+    assert.match(sent, /Open note about stg\./);
+    assert.equal(/Archived note|Promoted note/.test(sent), false, "the model is not shown what is put away");
+    assert.match(await page(), /badge-ok[^>]*>up to date/);
+
+    // Putting a note away changes what the brief was written from, so it is marked out of date.
+    await appendNoteEvent(paths.memoryPath, (await find("Open note about stg.")).id, { action: "archive", reason: "done" }, tick(10));
+    assert.match(await page(), /badge-warn[^>]*>out of date/);
+  });
+});
+
+test("a note can be saved from the page with an until, and the page says when it stops holding", async () => {
+  const { paths } = await bundleFixture();
+  await withDashboard(paths, { env: {}, fetchImpl: async () => { throw new Error("quiet"); } }, async ({ post }) => {
+    const ok = await post("/api/note", { environment: "stg", resource: "vt02-a", text: "Owned by team A.", until: "2026-11-27" });
+    assert.equal(ok.status, 200, JSON.stringify(ok.body));
+    const [note] = await readNotes(paths.memoryPath, NOW);
+    assert.deepEqual([note.environment, note.until, note.text], ["stg", "2026-11-27", "vt02-a: Owned by team A."]);
+    const bad = await post("/api/note", { environment: "stg", text: "x", until: "someday" });
+    assert.equal(bad.status, 400);
+    assert.match(bad.body.reason, /is a day, YYYY-MM-DD/);
   });
 });

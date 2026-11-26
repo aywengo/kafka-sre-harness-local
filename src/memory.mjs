@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import { access, appendFile, mkdir, readdir, readFile, rename, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { summarize } from "./llm.mjs";
-import { formatWarsaw } from "./time.mjs";
+import { dayBounds, formatWarsaw, isDay, warsawDay } from "./time.mjs";
 
 const PEM = /-----BEGIN [A-Z0-9 ]{1,40}-----[\s\S]*?-----END [A-Z0-9 ]{1,40}-----/g;
 const SECRET_FLAG = /(--(?:token|password|kubeconfig|client-key|client-certificate)\s*(?:=|\s+)\s*)(\S+)/gi;
@@ -33,6 +33,7 @@ const ROOT_INDEX = {
   actions: "actions/index.json",
   decisions: "decisions.jsonl",
   agent: "agent.md",
+  notes: "notes.jsonl",
   flags: "flags.jsonl",
   acks: "acks.jsonl",
   proposals: "proposals/",
@@ -64,6 +65,7 @@ export function memoryPaths(dir) {
     actionsIndex: path.join(dir, "actions", "index.json"),
     decisions: path.join(dir, "decisions.jsonl"),
     agent: path.join(dir, "agent.md"),
+    notes: path.join(dir, "notes.jsonl"),
     flags: path.join(dir, "flags.jsonl"),
     acks: path.join(dir, "acks.jsonl"),
     digests: path.join(dir, "digests.json"),
@@ -491,9 +493,9 @@ export function parseAgentNotes(markdown) {
       const newline = block.indexOf("\n");
       const header = (newline === -1 ? block : block.slice(0, newline)).trim();
       const text = newline === -1 ? "" : block.slice(newline + 1).trim();
-      // "<time>" or "<time> [environment]"
-      const match = /^(\S+)(?:\s+\[([^\]]+)\])?$/.exec(header);
-      return { at: match ? match[1] : header, environment: match?.[2] ?? "", text };
+      // "<time>", "<time> [environment]", and either with " until=YYYY-MM-DD" after it
+      const match = /^(\S+)(?:\s+\[([^\]]+)\])?(?:\s+until=(\d{4}-\d{2}-\d{2}))?$/.exec(header);
+      return { at: match ? match[1] : header, environment: match?.[2] ?? "", until: match?.[3] ?? "", text };
     })
     .filter((note) => note.text);
 }
@@ -517,9 +519,15 @@ export async function addAgentNote(dir, text, now = new Date(), options = {}) {
   if (!note) throw new Error("An agent note needs text.");
   const environment = String(options.environment ?? "").trim();
   if (environment && !NOTE_ENVIRONMENT.test(environment)) throw new Error("A note's environment is a name of letters, digits, dots, dashes or underscores.");
+  // "until" is the last day a note holds, Europe/Warsaw. After it the note stops going out, on its own.
+  const until = String(options.until ?? "").trim();
+  if (until) {
+    if (!isDay(until)) throw new Error("A note's until is a day, YYYY-MM-DD.");
+    if (until < warsawDay(now)) throw new Error("A note's until cannot be before today.");
+  }
   const file = memoryPaths(dir).agent;
   const existing = (await readAgent(file)).trim();
-  const block = `## ${now.toISOString()}${environment ? ` [${environment}]` : ""}\n\n${note}\n`;
+  const block = `## ${now.toISOString()}${environment ? ` [${environment}]` : ""}${until ? ` until=${until}` : ""}\n\n${note}\n`;
   const next = existing
     ? `${existing}\n\n${block}`
     : `# Agent memory\n\nLocal notes for the agent that runs this harness.\n\n${block}`;
@@ -527,6 +535,145 @@ export async function addAgentNote(dir, text, now = new Date(), options = {}) {
   await writeFile(file, next, "utf8");
   await ensureRootIndex(dir);
   return next;
+}
+
+// A note's life. Notes are only ever added to agent.md. What happens to one afterwards is
+// a line in notes.jsonl, so nothing is rewritten or lost:
+//
+//   open      the default, and the only state that goes out with a bundle, into a brief,
+//             and into the Knowledge page's list of what is current
+//   expired   its "until" day has passed. It happens by itself, like an acknowledgement
+//   archived  put away by a person: no longer true, or no longer needed
+//   promoted  turned into something else, which now carries it: a decision, or a skill idea
+//             (a flag) that is curated into a skill. The note keeps a pointer to it.
+//
+// A person can restore an archived, expired or promoted note, and extend an open one. The
+// journal of the day a note was written still lists it, whatever became of it since.
+export const NOTE_STATES = ["open", "expired", "archived", "promoted"];
+const NOTE_ACTIONS = new Set(["archive", "restore", "promote"]);
+export const PROMOTE_TARGETS = ["decision", "skill"];
+
+// A note's name, from what it says and when: the same after the file is rewritten.
+export function noteId(note) {
+  return createHash("sha256").update(`${note.at}\u0000${note.environment ?? ""}\u0000${note.text}`).digest("hex").slice(0, 10);
+}
+
+async function readNoteEvents(dir) {
+  return (await readJournal(memoryPaths(dir).notes)).filter((row) => row?.id && NOTE_ACTIONS.has(row.action));
+}
+
+// Every note with its state now. Expiry is judged here, not stored.
+export async function readNotes(dir, now = new Date()) {
+  const notes = parseAgentNotes(await readAgent(memoryPaths(dir).agent));
+  const latest = new Map();
+  for (const event of await readNoteEvents(dir)) latest.set(event.id, event);
+  return notes.map((note) => {
+    const id = noteId(note);
+    const event = latest.get(id);
+    let until = note.until;
+    let state = "open";
+    let detail = {};
+    if (event) {
+      if (event.action === "restore") until = event.until ?? "";
+      if (event.action === "archive") { state = "archived"; detail = { reason: event.reason ?? "", changedAt: event.at }; }
+      if (event.action === "promote") { state = "promoted"; detail = { to: event.to, ref: event.ref ?? "", changedAt: event.at }; }
+    }
+    if (state === "open" && until && now.getTime() >= dayBounds(until).end.getTime()) state = "expired";
+    return { id, at: note.at, environment: note.environment, text: note.text, until, state, ...detail };
+  });
+}
+
+export async function listOpenNotes(dir, now = new Date()) {
+  return (await readNotes(dir, now)).filter((note) => note.state === "open");
+}
+
+// One note, by its id or by the start of it (at least four characters, and only one match).
+export async function findNote(dir, ref, now = new Date()) {
+  const wanted = String(ref ?? "").trim().toLowerCase();
+  if (wanted.length < 4) throw new Error("A note is named by its id, or the first four characters or more of it.");
+  const matches = (await readNotes(dir, now)).filter((note) => note.id.startsWith(wanted));
+  if (matches.length === 0) throw new Error(`No note starts with "${wanted}".`);
+  if (matches.length > 1) throw new Error(`More than one note starts with "${wanted}". Use more of the id.`);
+  return matches[0];
+}
+
+function checkUntil(until, now) {
+  if (!isDay(until)) throw new Error("until is a day, YYYY-MM-DD.");
+  if (until < warsawDay(now)) throw new Error("until cannot be before today.");
+}
+
+function firstSentence(text, max = 80) {
+  const flat = String(text).replace(/\s+/g, " ").trim();
+  const cut = /^(.{10,}?[.!?])(\s|$)/.exec(flat)?.[1] ?? flat;
+  return cut.length > max ? `${cut.slice(0, max - 1).trimEnd()}…` : cut;
+}
+
+// Archive, restore or promote one note. Each is a line; each has to make sense for the note's state.
+export async function appendNoteEvent(dir, ref, fields, now = new Date()) {
+  const action = String(fields.action ?? "");
+  if (!NOTE_ACTIONS.has(action)) throw new Error("A note is archived, restored, or promoted.");
+  const note = await findNote(dir, ref, now);
+  const event = { at: now.toISOString(), id: note.id, action, by: scrub(fields.by || "").trim() };
+  if (action === "archive") {
+    if (note.state === "archived") throw new Error("That note is already archived.");
+    if (note.state === "promoted") throw new Error("That note was promoted; restore it first if it should be archived instead.");
+    event.reason = scrub(fields.reason || "").trim();
+  } else if (action === "restore") {
+    const until = String(fields.until ?? "").trim();
+    if (note.state === "open" && !until) throw new Error("That note is already open. Give an until to extend it.");
+    if (until) checkUntil(until, now);
+    // Restoring clears the expiry unless a new one is given, or it would expire again at once.
+    event.until = until;
+  } else {
+    if (note.state === "archived" || note.state === "promoted") throw new Error(`That note is ${note.state}; restore it first.`);
+    if (!PROMOTE_TARGETS.includes(fields.to)) throw new Error(`A note is promoted to: ${PROMOTE_TARGETS.join(", ")}.`);
+    event.to = fields.to;
+    event.ref = scrub(fields.ref || "").trim();
+  }
+  await appendLine(memoryPaths(dir).notes, event);
+  await ensureRootIndex(dir);
+  return { note, event };
+}
+
+// Turn a note into a decision, or into a skill idea (a flag) that is curated into a skill the usual
+// way, and mark the note as promoted with a pointer to what it became. The thing is made first,
+// so a note is never marked promoted to something that was refused.
+export async function promoteNote(dir, ref, fields, now = new Date()) {
+  const note = await findNote(dir, ref, now);
+  if (note.state === "archived" || note.state === "promoted") throw new Error(`That note is ${note.state}; restore it first.`);
+  let pointer;
+  let created;
+  if (fields.to === "decision") {
+    created = await appendDecision(dir, {
+      topic: fields.topic,
+      title: fields.title || firstSentence(note.text),
+      decision: fields.decision || note.text,
+      because: fields.because,
+      environment: note.environment,
+    }, now);
+    pointer = `decision: ${created.title}`;
+  } else if (fields.to === "skill") {
+    created = await appendFlag(dir, { kind: "skill", title: fields.title || firstSentence(note.text), detail: note.text, environment: note.environment }, now);
+    pointer = `flag: ${created.id}`;
+  } else {
+    throw new Error(`A note is promoted to: ${PROMOTE_TARGETS.join(", ")}.`);
+  }
+  const { event } = await appendNoteEvent(dir, note.id, { action: "promote", to: fields.to, ref: pointer, by: fields.by }, now);
+  return { note, event, created, pointer };
+}
+
+export function formatNotes(notes, { now = new Date() } = {}) {
+  if (notes.length === 0) return ["(none)"];
+  return notes.map((note) => {
+    const scope = note.environment ? ` [${note.environment}]` : "";
+    const life = note.state === "open"
+      ? (note.until ? `open until ${note.until}` : "open")
+      : note.state === "expired" ? `expired ${note.until}`
+        : note.state === "archived" ? `archived${note.reason ? `: ${note.reason}` : ""}`
+          : `promoted to ${note.to} (${note.ref})`;
+    const text = note.text.replace(/\s+/g, " ").trim();
+    return `${note.id}  ${String(note.at).slice(0, 10)}${scope}  ${life}\n    ${text.length > 160 ? `${text.slice(0, 160)}…` : text}`;
+  });
 }
 
 function when(at) {
@@ -589,13 +736,15 @@ export function formatProposals(rows) {
 
 export async function showMemory(dir, limit) {
   const files = memoryPaths(dir);
-  const [actions, decisions, agent, flags, proposals] = await Promise.all([
+  const [actions, decisions, notes, flags, proposals] = await Promise.all([
     readRecentActions(dir, limit),
     readJournal(files.decisions),
-    readAgent(files.agent),
+    readNotes(dir),
     readJournal(files.flags),
     listPendingProposals(dir),
   ]);
+  const open = notes.filter((note) => note.state === "open");
+  const away = notes.length - open.length;
   const lines = [
     ...formatActions(actions, limit),
     ...formatDecisions(decisions, limit),
@@ -603,7 +752,8 @@ export async function showMemory(dir, limit) {
     ...formatProposals(proposals),
     "## Agent",
     "",
-    agent.trim() || "(none)",
+    ...(open.length ? open.slice(-limit).flatMap((note) => formatNotes([note])) : ["(none)"]),
+    ...(away ? ["", `${away} more ${away === 1 ? "note is" : "notes are"} expired, archived or promoted: node src/cli.mjs memory notes --state all`] : []),
     "",
   ];
   return lines.join("\n");
@@ -696,7 +846,8 @@ export async function writeAgentNotes(dir, notes) {
     if (!text) throw new Error("A note needs text.");
     const environment = String(note.environment ?? "").trim();
     if (environment && !NOTE_ENVIRONMENT.test(environment)) throw new Error("A note's environment is a name of letters, digits, dots, dashes or underscores.");
-    blocks.push(`## ${note.at}${environment ? ` [${environment}]` : ""}\n\n${text}\n`);
+    const until = note.until && isDay(note.until) ? note.until : "";
+    blocks.push(`## ${note.at}${environment ? ` [${environment}]` : ""}${until ? ` until=${until}` : ""}\n\n${text}\n`);
   }
   const file = memoryPaths(dir).agent;
   const next = `# Agent memory\n\nLocal notes for the agent that runs this harness.\n\n${blocks.join("\n")}`;
