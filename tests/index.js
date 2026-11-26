@@ -28,5 +28,6 @@ import "./runbooks.test.mjs";
 import "./schedule.test.mjs";
 import "./skills-layout.test.mjs";
 import "./slack.test.mjs";
+import "./state-brief.test.mjs";
 import "./slack-source.test.mjs";
 import "./triage.test.mjs";

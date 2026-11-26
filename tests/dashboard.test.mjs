@@ -32,6 +32,7 @@ import {
   extractSection,
 } from "../src/dashboard.mjs";
 import { applyTidy, noteIds, parseTidy, tidyPacket, TIDY_SYSTEM_PROMPT } from "../src/dashboard.mjs";
+import { STATE_BRIEF_SYSTEM_PROMPT } from "../src/state-brief.mjs";
 import { decodePrefill } from "../src/debug.mjs";
 import { readFile as readFileRaw } from "node:fs/promises";
 import { addAgentNote, appendAck, appendDecision, appendFlag, curateFlags, listActiveAcks, listOpenFlags } from "../src/memory.mjs";
@@ -1880,7 +1881,7 @@ test("no route answers a page on another origin or a rebinding host", async () =
   });
   try {
     const body = { environment: "stg", key: lines.key, cluster: "stg", kind: "gap", title: "t", detail: "d", reason: "r", file: "slack-A1-1.md" };
-    for (const route of ["/api/ack", "/api/unack", "/api/note", "/api/dismiss", "/api/llm", "/api/curate", "/api/suggest-note", "/api/agent", "/api/digest", "/api/tidy-notes", "/api/tidy-apply", "/api/review", "/api/check", "/api/connect", "/api/bundle", "/api/dig", "/api/debug"]) {
+    for (const route of ["/api/ack", "/api/unack", "/api/note", "/api/dismiss", "/api/llm", "/api/curate", "/api/suggest-note", "/api/agent", "/api/state-brief", "/api/digest", "/api/tidy-notes", "/api/tidy-apply", "/api/review", "/api/check", "/api/connect", "/api/bundle", "/api/dig", "/api/debug"]) {
       assert.equal(await post(route, body), 403, `${route} refuses a page on another origin`);
     }
     // Nothing happened: no acknowledgement, no note.
@@ -2752,4 +2753,99 @@ test("loops that read less, or wait to be set off, show their own report and nev
   // And one the full check has still comes from the full check.
   const fullGroup = row("stg-health").last.groups[0];
   assert.match((await createBundle({ environment: "stg", key: fullGroup.key, ...paths, now: NOW, execImpl: traceExec() })).markdown, /report stg-strimzi-health-1745\.md/);
+});
+
+test("a briefing on the state is written from what the checks found, kept, and marked when the checks move on", async () => {
+  const { paths } = await bundleFixture();
+  const briefFile = path.join(path.dirname(paths.statePath), "state-brief.json");
+  const model = stubModelServer({ answer: "stg needs a look: 3 connectors fail the same way. Token xoxb-1234567890-abcdef." });
+  await withDashboard(paths, { env: MODEL_ENV, fetchImpl: model.fetchImpl }, async ({ post, page }) => {
+    const before = await page();
+    assert.match(before, /class="ai-btn state-brief-btn"[^>]*>✦ Brief the state<\/button>/);
+    assert.equal(before.includes('class="state-brief-text'), false, "no briefing yet");
+
+    const ok = await post("/api/state-brief", {});
+    assert.equal(ok.status, 200, JSON.stringify(ok.body));
+    assert.equal(ok.body.text.includes("xoxb-"), false, "scrubbed");
+    assert.match(ok.body.text, /^stg needs a look/);
+    const sent = model.calls[0].body;
+    assert.equal(sent.messages[0].content, STATE_BRIEF_SYSTEM_PROMPT);
+    assert.equal(sent.max_tokens, 500);
+    assert.match(sent.messages[1].content, /Environment: stg \(write-gate trust: ask\)/);
+    assert.match(sent.messages[1].content, /4 active findings/);
+    assert.match(sent.messages[1].content, /Causes, largest first:/);
+    assert.equal(sent.messages[1].content.includes("xoxb-"), false);
+    assert.match(await readFileRaw(briefFile, "utf8"), /"fingerprint"/);
+
+    // It is above the cards, labelled as a model's, and current while the checks are unchanged.
+    const fresh = await page();
+    assert.match(fresh, /<strong>Briefing<\/strong> <span class="dim">written by a model from the checks below \(stub\); the checks are the facts<\/span> <span class="badge badge-ok"[^>]*>matches the checks · /);
+    assert.match(fresh, /<p class="state-brief-text">stg needs a look/);
+    assert.match(fresh, />✦ Brief again<\/button>/);
+    assert.ok(fresh.indexOf("state-brief-text") < fresh.indexOf('class="env-grid"'), "above the environments it is about");
+
+    // A newer check finds something different: the briefing is marked as describing an earlier state.
+    const report = path.join(paths.outboxPath, "stg-strimzi-health-1900.md");
+    await writeFile(report, ["## Findings", "", `- ${inConnect("vt77-q", "east-connect", "other")}`, "", "## Not checked", ""].join("\n"), "utf8");
+    const log = path.join(paths.memoryPath, "actions", "2026-11", "log.jsonl");
+    await writeFile(log, `${await readFileRaw(log, "utf8")}${JSON.stringify({ at: "2026-11-20T19:00:00.000Z", kind: "tick", source: "cli", environment: "stg", ok: true, summary: "strimzi-health live findings 1", ref: report })}\n`, "utf8");
+    const stale = await page();
+    assert.match(stale, /<span class="badge badge-warn"[^>]*>state has changed since · /);
+    assert.match(stale, /<p class="state-brief-text stale">/);
+
+    // Asking again writes one that matches.
+    assert.equal((await post("/api/state-brief", {})).status, 200);
+    assert.match(await page(), /matches the checks/);
+  });
+});
+
+test("a briefing is refused with nothing checked, with no environments, with no model, or when the model does not answer, and keeps nothing", async () => {
+  const { paths } = await bundleFixture();
+  const log = path.join(paths.memoryPath, "actions", "2026-11", "log.jsonl");
+  const kept = await readFileRaw(log, "utf8");
+
+  await writeFile(log, "", "utf8");
+  const quiet = stubModelServer();
+  await withDashboard(paths, { env: MODEL_ENV, fetchImpl: quiet.fetchImpl }, async ({ post, page }) => {
+    const nothing = await post("/api/state-brief", {});
+    assert.equal(nothing.status, 400);
+    assert.match(nothing.body.reason, /Nothing has been checked yet/);
+    assert.equal(quiet.calls.length, 0, "nothing to say, so the model is not asked");
+    assert.equal((await page()).includes('class="ai-btn state-brief-btn"'), false, "and no button to press");
+  });
+
+  await writeFile(log, kept, "utf8");
+  await writeFile(paths.configPath, JSON.stringify({ environments: [] }), "utf8");
+  await withDashboard(paths, { env: MODEL_ENV, fetchImpl: quiet.fetchImpl }, async ({ post }) => {
+    assert.match((await post("/api/state-brief", {})).body.reason, /No environments are loaded/);
+  });
+
+  const { paths: again } = await bundleFixture();
+  const down = stubModelServer({ fail: true });
+  await withDashboard(again, { env: MODEL_ENV, fetchImpl: down.fetchImpl }, async ({ post }) => {
+    const failed = await post("/api/state-brief", {});
+    assert.equal(failed.status, 502);
+    assert.match(failed.body.reason, /Local model was not reached/);
+  });
+  assert.equal(await readFileRaw(path.join(path.dirname(again.statePath), "state-brief.json"), "utf8").catch(() => "none"), "none", "a failed attempt keeps nothing");
+  await withDashboard(again, { env: {}, fetchImpl: async () => { throw new Error("quiet"); } }, async ({ post, page }) => {
+    assert.match((await post("/api/state-brief", {})).body.reason, /No model is configured/);
+    assert.equal((await page()).includes('class="ai-btn state-brief-btn"'), false);
+  });
+});
+
+test("a kept briefing is still shown with no model, without a button, and the button is wired in the page script", async () => {
+  const { paths } = await bundleFixture();
+  const model = stubModelServer({ answer: "Everything is as the cards say." });
+  await withDashboard(paths, { env: MODEL_ENV, fetchImpl: model.fetchImpl }, async ({ post }) => {
+    assert.equal((await post("/api/state-brief", {})).status, 200);
+  });
+  await withDashboard(paths, { env: {}, fetchImpl: async () => { throw new Error("quiet"); } }, async ({ page }) => {
+    const html = await page();
+    assert.match(html, /<p class="state-brief-text[^"]*">Everything is as the cards say\./);
+    assert.equal(html.includes('class="ai-btn state-brief-btn"'), false, "a record, not a request");
+    const script = [...html.matchAll(/<script>([\s\S]*?)<\/script>/g)].map((m) => m[1]).join("\n");
+    new Function(script);
+    for (const needle of ['route: "/api/state-brief"', '[".state-brief-btn", briefState]']) assert.equal(script.includes(needle), true, needle);
+  });
 });

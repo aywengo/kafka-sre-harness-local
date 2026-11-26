@@ -29,7 +29,7 @@ The knowledge base is `memory/`, local and not committed. It holds what the oper
 
 ## What the dashboard's model buttons do
 
-Curate, Suggest a note, Write a brief, and Tidy notes ask the chosen model for a draft. Each draft is the operator's to accept: a suggested note fills a box, a brief is stored with a fingerprint of its records and goes out with a cause only while it still matches them, and Tidy proposes merges and removals that change nothing until ticked and applied. Do not press them for the operator, and do not treat what they produced as fact.
+Curate, Suggest a note, Write a brief, Tidy notes, and Brief the state ask the chosen model for a draft. The last one briefs the live state of the environments from the checks, not the records, and is kept only as a labelled aside to the cards. Each draft is the operator's to accept: a suggested note fills a box, a brief is stored with a fingerprint of its records and goes out with a cause only while it still matches them, and Tidy proposes merges and removals that change nothing until ticked and applied. Do not press them for the operator, and do not treat what they produced as fact.
 
 ## Keep it here
 
