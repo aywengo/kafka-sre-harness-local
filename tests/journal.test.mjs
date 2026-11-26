@@ -5,7 +5,8 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
-import { allPacket, collectEnvironmentDay, collectGlobalDay, environmentPacket, isEmptyDay, JOURNAL_ALL_PROMPT, JOURNAL_ENVIRONMENT_PROMPT, loadJournalConfig, normalizeJournalConfig, renderAllDay, renderEnvironmentDay, writeJournalDay } from "../src/journal.mjs";
+import { createHash } from "node:crypto";
+import { allPacket, collectEnvironmentDay, collectGlobalDay, environmentPacket, fingerprint, isEmptyDay, JOURNAL_FORMAT, JOURNAL_ALL_PROMPT, JOURNAL_ENVIRONMENT_PROMPT, loadJournalConfig, normalizeJournalConfig, renderAllDay, renderEnvironmentDay, writeJournalDay } from "../src/journal.mjs";
 import { addAgentNote, appendAck, appendAction, appendDecision, parseAgentNotes, readActionsSince } from "../src/memory.mjs";
 import { FRIENDLY_STYLE } from "../src/style.mjs";
 import { dayBounds, isDay, shiftDay, warsawDay } from "../src/time.mjs";
@@ -357,4 +358,25 @@ test("a stretch of checks that could not read the cluster is shown as when it be
   const stretch = { ...facts, checks: { ...facts.checks, total: 49, unread: [{ at: at("23:00", "2026-11-25"), summary: "x" }, { at: at("05:00"), summary: "x" }, { at: at("07:30"), summary: "x" }] } };
   assert.match(renderEnvironmentDay(stretch), /- 49 checks recorded, 3 could not read the cluster \(from 00:00 to 08:30\)\./);
   assert.match(renderEnvironmentDay({ ...facts, checks: { total: 1, unread: [], alerts: [] } }), /- 1 check recorded\.\n/);
+});
+
+test("a file is kept while its facts and the way they are written are the same, so a new wording rewrites it", async () => {
+  const facts = await collect(await stgDay());
+  const bare = createHash("sha256").update(JSON.stringify(facts)).digest("hex").slice(0, 16);
+  const marked = /facts=([0-9a-f]{16})/.exec(renderEnvironmentDay(facts))[1];
+  assert.equal(marked, fingerprint(facts));
+  assert.notEqual(marked, bare, "the format is part of the fingerprint");
+  assert.equal(createHash("sha256").update(JSON.stringify({ format: JOURNAL_FORMAT, facts })).digest("hex").slice(0, 16), marked);
+  assert.notEqual(createHash("sha256").update(JSON.stringify({ format: JOURNAL_FORMAT + 1, facts })).digest("hex").slice(0, 16), marked, "another format is another fingerprint");
+
+  // A file written with an older format has another fingerprint, so it is rewritten.
+  const setup = await stgDay();
+  const run = () => writeJournalDay({ outbox: setup.outbox, memoryPath: setup.memory, environments: ["stg"], day: DAY, readFindings: setup.readFindings });
+  await run();
+  const file = path.join(setup.outbox, "journal", DAY, "stg", "brief.md");
+  const old = (await readFile(file, "utf8")).replace(/facts=[0-9a-f]{16}/, "facts=0000000000000000");
+  await writeFile(file, old, "utf8");
+  const again = await run();
+  assert.equal(again.find((item) => item.file === file).status, "updated");
+  assert.equal((await readFile(file, "utf8")).includes("facts=0000000000000000"), false);
 });
