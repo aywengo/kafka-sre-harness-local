@@ -74,6 +74,12 @@ const streamOf = (row) => (isFull(row) ? "health" : row.schedule || row.check);
 const safeName = (name) => String(name).replace(/[^A-Za-z0-9._-]/g, "-").replace(/^-+|-+$/g, "") || "unknown";
 const digest = (value) => createHash("sha256").update(JSON.stringify(value)).digest("hex").slice(0, 16);
 
+// A file is kept while its facts and the way they are written are the same. Change what the
+// files look like (a heading, a line's wording) and raise this, so every file is written again
+// the next time it is looked at, rather than keeping the old wording until its facts change.
+export const JOURNAL_FORMAT = 2;
+export const fingerprint = (facts) => digest({ format: JOURNAL_FORMAT, facts });
+
 // What the harness recorded about one environment on one day.
 //   actions     every action from before the day on (the day's, and the check before it)
 //   readFindings(ref) the finding lines of a report, or null when the report is gone
@@ -181,7 +187,7 @@ function summaryBlock(summary) {
 }
 
 const MARKER = /<!-- journal facts=([0-9a-f]{16}) summary=(model|none) -->\s*$/;
-const marker = (facts, summary) => `<!-- journal facts=${digest(facts)} summary=${summary?.text ? "model" : "none"} -->\n`;
+const marker = (facts, summary) => `<!-- journal facts=${fingerprint(facts)} summary=${summary?.text ? "model" : "none"} -->\n`;
 
 export function renderEnvironmentDay(facts, summary = null) {
   const out = [
@@ -313,8 +319,7 @@ export async function writeJournalDay({ outbox, memoryPath, environments, day, r
 
   const decide = async (file, facts, packet, render, kind) => {
     const existing = await readExisting(file);
-    const fingerprint = digest(facts);
-    if (existing && existing.facts === fingerprint && (existing.summary === "model" || !wantModel)) {
+    if (existing && existing.facts === fingerprint(facts) && (existing.summary === "model" || !wantModel)) {
       results.push({ file, status: "unchanged" });
       return;
     }
