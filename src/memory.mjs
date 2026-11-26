@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import { access, appendFile, mkdir, readdir, readFile, rename, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { summarize } from "./llm.mjs";
+import { tidyBriefText } from "./style.mjs";
 import { dayBounds, formatWarsaw, isDay, warsawDay } from "./time.mjs";
 
 const PEM = /-----BEGIN [A-Z0-9 ]{1,40}-----[\s\S]*?-----END [A-Z0-9 ]{1,40}-----/g;
@@ -881,7 +882,7 @@ export async function readDigests(dir) {
 }
 
 export async function writeDigest(dir, environment, { text, sourceHash, model = "", now = new Date() }) {
-  const clean = redactSecrets(text).trim().slice(0, 1500);
+  const clean = tidyBriefText(redactSecrets(text)).slice(0, 1500);
   if (!clean) throw new Error("A digest needs text.");
   if (!environment || typeof environment !== "string") throw new Error("A digest is for one environment.");
   const digests = await readDigests(dir);

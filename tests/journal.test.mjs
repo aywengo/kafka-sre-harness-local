@@ -515,3 +515,11 @@ test("writing a day's journal picks up the briefings in its folder, and a new on
   const kept = await writeJournalDay({ outbox: path.join(lone, "outbox"), memoryPath: lone, environments: [], day: DAY, readFindings: async () => [], skipIfEmpty: true });
   assert.equal(kept.length, 1);
 });
+
+test("a model's summary at the top of a journal file keeps its paragraphs when the file is read as Markdown", async () => {
+  const facts = await collect(await stgDay());
+  const text = renderEnvironmentDay(facts, { text: "A busy morning on stg.\nBroker 3 came up at 14:00.\n\nNothing else is open.", model: "m1" });
+  assert.match(text, /## Summary\n\nA busy morning on stg\.\n\nBroker 3 came up at 14:00\.\n\nNothing else is open\.\n\n\*Written by a model \(m1\)/);
+  const all = renderAllDay({ day: DAY, environments: [facts], global: { notes: [], notesOpen: 0, decisions: [], briefs: [] } }, { text: "Stg: a busy day.\nProd: quiet.", model: "m1" });
+  assert.match(all, /## Summary\n\nStg: a busy day\.\n\nProd: quiet\.\n\n\*Written/);
+});

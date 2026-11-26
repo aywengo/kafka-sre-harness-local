@@ -1,6 +1,7 @@
 import { mkdir, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { autoBriefLabel } from "./auto-brief.mjs";
+import { markdownParagraphs } from "./style.mjs";
 import { formatWarsaw, warsawDay } from "./time.mjs";
 
 // Every briefing the model writes successfully is also kept as a Markdown file in
@@ -31,7 +32,7 @@ export function briefFileName({ kind, scope = "", at }) {
 // italic line saying a model wrote it. `level` is the heading depth: 1 for a file
 // that stands alone, 2 for a piece to paste into something else.
 export function briefMarkdown({ title, text, meta, level = 1 }) {
-  return `${"#".repeat(level)} ${title}\n\n${String(text).trim()}${meta ? `\n\n*${meta}*` : ""}\n`;
+  return `${"#".repeat(level)} ${title}\n\n${markdownParagraphs(String(text).trim())}${meta ? `\n\n*${meta}*` : ""}\n`;
 }
 
 export function stateBriefDoc({ text, at, model = "" }) {

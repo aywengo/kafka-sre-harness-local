@@ -32,6 +32,7 @@ import { fileURLToPath } from "node:url";
 import { exportBrief } from "./briefs.mjs";
 import { JOURNAL_ALL_PROMPT, JOURNAL_ENVIRONMENT_PROMPT, loadJournalConfig, writeJournalDay } from "./journal.mjs";
 import { summarize } from "./llm.mjs";
+import { tidyBriefText } from "./style.mjs";
 import { isDay, shiftDay, warsawClock, warsawDay } from "./time.mjs";
 import { readStateBrief } from "./state-brief.mjs";
 import { loadRunbooks, matchRunbooks } from "./runbooks.mjs";
@@ -247,7 +248,7 @@ async function journalSummarizer(flags) {
       maxTokens: 400,
       timeoutMs: options.timeoutMs ?? 120_000,
     });
-    return answer.used && answer.text.trim() ? { text: redactSecrets(answer.text).trim().slice(0, 1500), model: options.model ?? "" } : null;
+    return answer.used && answer.text.trim() ? { text: tidyBriefText(redactSecrets(answer.text)).slice(0, 1500), model: options.model ?? "" } : null;
   };
 }
 

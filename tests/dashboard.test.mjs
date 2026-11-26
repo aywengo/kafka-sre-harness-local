@@ -3012,7 +3012,7 @@ test("every briefing the model writes is also kept as a dated Markdown file in o
     assert.equal(first.status, 200, JSON.stringify(first.body));
     assert.equal(first.body.file, "2026-11-26T09-49-16-123Z-state.md", "named by the moment it was written, UTC, first");
     const text = await readFileRaw(path.join(briefs, first.body.file), "utf8");
-    assert.match(text, /^# State briefing\n\nstg needs a look first\.\nprod is healthy\.\n\n\*Written by a model \(stub\) on 2026-11-26T10:49:16\.123\+01:00 Europe\/Warsaw from the environment checks\. The checks are the facts\.\*\n$/);
+    assert.match(text, /^# State briefing\n\nstg needs a look first\.\n\nprod is healthy\.\n\n\*Written by a model \(stub\) on 2026-11-26T10:49:16\.123\+01:00 Europe\/Warsaw from the environment checks\. The checks are the facts\.\*\n$/);
 
     // An environment's brief is kept too, under its own name.
     tick = 1;
@@ -3262,5 +3262,23 @@ test("the auto-brief dropdown is wired in the page script, and keeps its list op
     const script = [...html.matchAll(/<script>([\s\S]*?)<\/script>/g)].map((m) => m[1]).join("\n");
     new Function(script);
     for (const needle of ['"/api/auto-brief"', 'select.id !== "auto-brief-select"', 'event.target.id === "auto-brief-select"', "Could not change the"]) assert.equal(script.includes(needle), true, needle);
+  });
+});
+
+test("a briefing is shown with its line breaks, in the state briefing, an environment's brief and the panel, and copied as Markdown with paragraphs", async () => {
+  const { paths } = await bundleFixture();
+  await addAgentNote(paths.memoryPath, "vt02-a is owned by team A.", NOW, { environment: "stg" });
+  const model = stubModelServer({ answer: "Stg needs a look first.\n\nProd is healthy.\nDev is quiet." });
+  await withDashboard(paths, { env: MODEL_ENV, fetchImpl: model.fetchImpl }, async ({ post, page }) => {
+    assert.equal((await post("/api/state-brief", {})).status, 200);
+    assert.equal((await post("/api/digest", { environment: "stg" })).status, 200);
+    const html = await page();
+    assert.match(html, /\.state-brief-text \{[^}]*white-space: pre-line/);
+    assert.match(html, /\.digest-text \{[^}]*white-space: pre-line/);
+    assert.match(html, /<p class="state-brief-text" data-answer-text>Stg needs a look first\.\n\nProd is healthy\.\nDev is quiet\.<\/p>/, "the breaks are in the text, which is shown as it is");
+    assert.match(html, /<p class="digest-text" data-answer-text>Stg needs a look first\.\n\nProd is healthy\.\nDev is quiet\.<\/p>/);
+    const script = [...html.matchAll(/<script>([\s\S]*?)<\/script>/g)].map((m) => m[1]).join("\n");
+    new Function(script);
+    assert.equal(script.includes('body = body.replace(/([^\\n])\\n(?!\\n)/g, "$1\\n\\n");'), true, "the Markdown copy turns each line into a paragraph");
   });
 });
