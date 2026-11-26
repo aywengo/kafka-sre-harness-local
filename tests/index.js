@@ -31,4 +31,5 @@ import "./skills-layout.test.mjs";
 import "./slack.test.mjs";
 import "./state-brief.test.mjs";
 import "./slack-source.test.mjs";
+import "./style.test.mjs";
 import "./triage.test.mjs";

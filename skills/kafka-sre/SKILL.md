@@ -48,7 +48,7 @@ Cluster names, decisions, and working notes stay in this directory. Leave them o
 1. Read memory. Done when the latest actions, decisions, and agent notes are in context, or the command shows `(none)`.
 2. Pick one command from the table below. Done when the command is `environments`, `triage`, `health`, `gate`, `slack`, `tick`, `memory`, `dashboard`, or `help`.
 3. Run it with the config file the operator named. When they name none, use `config/clusters.json` for `triage`, `health`, `gate`, `slack`, `tick`, and `dashboard`. Done when stdout, stderr, and the exit code are in the conversation.
-4. Answer from the report. "What was observed" and "Findings" are the facts. "Not checked" and a skipped Model section stay labeled as not run. Done when every number and field in the reply appears in that output.
+4. Answer from the report. "What was observed" and "Findings" are the facts. "Not checked" and a skipped Model section stay labeled as not run. Done when every number and field in the reply appears in that output. Write it in plain, friendly prose, following the `no-ai-slop` skill.
 
 A missing `config/clusters.json` stops the live commands. Say the file is missing. `config/clusters.example.json` is synthetic and is the right config only for the example incident.
 

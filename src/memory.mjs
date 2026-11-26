@@ -20,6 +20,7 @@ const PROTECTED_SKILLS = new Set([
   "loops",
   "knowledge-base",
   "runbooks",
+  "no-ai-slop",
 ]);
 
 const TOPICS = {

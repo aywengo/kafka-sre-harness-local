@@ -38,6 +38,7 @@ import {
 } from "./memory.mjs";
 import { evaluateSchedules, resolveSchedules } from "./schedule.mjs";
 import { loadFeatures } from "./features.mjs";
+import { FRIENDLY_STYLE } from "./style.mjs";
 import { loopProblems } from "./loops.mjs";
 import { hasChecks, readStateBrief, STATE_BRIEF_SYSTEM_PROMPT, stateFingerprint, statePacket, writeStateBrief } from "./state-brief.mjs";
 import { formatWarsaw, isOverdue, nextDueAt, relativeAge, warsawClock } from "./time.mjs";
@@ -837,6 +838,11 @@ async function slackPollStatus(memoryPath) {
 // inside the nearest element marked data-answer.
 const COPY_ICON = '<svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.5"><rect x="5.5" y="5.5" width="8" height="8" rx="1.5"/><path d="M10.5 3.5v-1a1 1 0 0 0-1-1h-7a1 1 0 0 0-1 1v7a1 1 0 0 0 1 1h1"/></svg>';
 const COPY_ANSWER_BUTTON = `<button type="button" class="icon-btn copy-answer-btn" aria-label="Copy to clipboard" title="Copy to clipboard">${COPY_ICON}</button>`;
+// The same words as Markdown: a heading, the text, and a line saying a model wrote it, so it
+// can be pasted into a ticket, a pull request or a chat with its origin attached.
+const COPY_MD_ICON = "M↓";
+const COPY_MD_BUTTON = `<button type="button" class="icon-btn copy-md-btn" aria-label="Copy as Markdown" title="Copy as Markdown, with a heading and a line saying a model wrote it">${COPY_MD_ICON}</button>`;
+const COPY_BUTTONS = `${COPY_ANSWER_BUTTON}${COPY_MD_BUTTON}`;
 
 // Where the dashboard's feature settings are: beside the environments file, unless told.
 function featuresPathFor(paths) {
@@ -901,7 +907,7 @@ export function taskModelOptions(profile, { systemPrompt, maxTokens = 600, fetch
 // The instructions for a suggested note. It is a draft for a person to edit, so
 // it is held to the facts it is given, told to say what it does not know, and
 // kept short; it is never saved by itself.
-export const NOTE_SYSTEM_PROMPT = "You help an on-call engineer write a short note about one Kafka finding, to be kept with the environment's records and handed to whoever investigates it next. Use only the facts you are given. Say what the finding is in plain words and, only if the recorded context says so, who owns it or whether it is expected. If something is not known, say that it is not known. Do not suggest commands, restarts or changes, and do not invent causes, owners, tickets or dates. At most three sentences.";
+export const NOTE_SYSTEM_PROMPT = "You help an on-call engineer write a short note about one Kafka finding, to be kept with the environment's records and handed to whoever investigates it next. Use only the facts you are given. Say what the finding is in plain words and, only if the recorded context says so, who owns it or whether it is expected. If something is not known, say that it is not known. Do not suggest commands, restarts or changes, and do not invent causes, owners, tickets or dates. At most three sentences." + " " + FRIENDLY_STYLE;
 
 // What the model reads for a note: the finding, the cause as the harness groups
 // it, and what has already been recorded for this environment.
@@ -936,7 +942,7 @@ async function recordsFor(memoryPath, scope) {
 
 // The instructions for a brief. It condenses; it does not add. A brief is kept
 // and handed on with a cause, so it is held to what the records say.
-export const DIGEST_SYSTEM_PROMPT = "You condense an operator's recorded decisions and notes about one Kafka environment into a short brief for whoever investigates a problem there next. Use only what the records say. Keep what was decided apart from what was merely noted, and say so when two records disagree. Do not add advice, commands, causes, owners or dates that the records do not give. Write at most six sentences.";
+export const DIGEST_SYSTEM_PROMPT = "You condense an operator's recorded decisions and notes about one Kafka environment into a short brief for whoever investigates a problem there next. Use only what the records say. Keep what was decided apart from what was merely noted, and say so when two records disagree. Do not add advice, commands, causes, owners or dates that the records do not give. Write at most six sentences." + " " + FRIENDLY_STYLE;
 
 export function digestPacket({ environment, decisions = [], notes = [] }) {
   return [
@@ -963,7 +969,7 @@ async function digestsStatus(memoryPath, environmentNames) {
       environment,
       decisions: records.decisions.length,
       notes: records.notes.length,
-      digest: digest ? { at: digest.at, text: digest.text, fresh: digest.sourceHash === digestSourceHash(records) } : null,
+      digest: digest ? { at: digest.at, text: digest.text, model: digest.model ?? "", fresh: digest.sourceHash === digestSourceHash(records) } : null,
     });
   }
   return rows;
@@ -1491,7 +1497,8 @@ const DASHBOARD_STYLE = `
     .state-brief-head .ai-btn { margin-left: auto; }
     .copy-answer-btn { width: 1.6rem; height: 1.6rem; font-size: .8rem; flex: none; }
     .state-brief-head .copy-answer-btn, .digest-head .copy-answer-btn { margin-left: auto; }
-    .state-brief-head .copy-answer-btn + .ai-btn, .digest-head .copy-answer-btn + .ai-btn { margin-left: 0; }
+    .state-brief-head .copy-md-btn + .ai-btn, .digest-head .copy-md-btn + .ai-btn { margin-left: 0; }
+    .copy-md-btn { width: 1.6rem; height: 1.6rem; font-size: .62rem; font-weight: 700; letter-spacing: -.03em; flex: none; }
     .state-brief-text { margin: .45rem 0 0; font-size: .92rem; white-space: pre-line; }
     .state-brief-text.stale { color: var(--muted); }
     .tidy-dialog { width: min(680px, calc(100vw - 2rem)); max-height: 85vh; overflow: auto; }
@@ -1620,7 +1627,8 @@ export function renderDashboard(status) {
     const badge = !brief ? "" : brief.fresh
       ? `<span class="badge badge-ok" title="No check has found anything different since this was written.">matches the checks · ${escapeHtml(age)}</span>`
       : `<span class="badge badge-warn" title="A check, an acknowledgement or a loop has changed since this was written. It describes the state at that time.">state has changed since · ${escapeHtml(age)}</span>`;
-    return `<div class="state-brief" data-answer><div class="state-brief-head"><strong>Briefing</strong> <span class="dim">written by a model from the checks below${brief?.model ? ` (${escapeHtml(brief.model)})` : ""}; the checks are the facts</span> ${badge}${brief ? COPY_ANSWER_BUTTON : ""}${button}</div>${brief ? `<p class="state-brief-text${brief.fresh ? "" : " stale"}" data-answer-text>${escapeHtml(brief.text)}</p>` : ""}</div>`;
+    const answerMeta = brief ? `Written by a model${brief.model ? ` (${brief.model})` : ""} on ${formatWarsaw(new Date(brief.at))} from the environment checks. The checks are the facts.` : "";
+    return `<div class="state-brief" data-answer data-answer-title="State briefing" data-answer-meta="${escapeHtml(answerMeta)}"><div class="state-brief-head"><strong>Briefing</strong> <span class="dim">written by a model from the checks below${brief?.model ? ` (${escapeHtml(brief.model)})` : ""}; the checks are the facts</span> ${badge}${brief ? COPY_BUTTONS : ""}${button}</div>${brief ? `<p class="state-brief-text${brief.fresh ? "" : " stale"}" data-answer-text>${escapeHtml(brief.text)}</p>` : ""}</div>`;
   })();
 
   const FINDINGS_SHOWN = 50;
@@ -1833,7 +1841,8 @@ export function renderDashboard(status) {
       const button = status.llm?.available && (row.decisions || row.notes)
         ? ` <button type="button" class="ai-btn digest-btn" data-environment="${escapeHtml(row.environment)}" title="The model condenses ${escapeHtml(row.environment)}'s recorded decisions and notes into a short brief. It is kept, and goes with that environment's causes while it matches the records.">✦ ${row.digest ? "Refresh" : "Write a brief"}</button>`
         : "";
-      return `<div class="digest" data-answer><div class="digest-head"><strong>${escapeHtml(row.environment)}</strong> <span class="dim">${row.decisions} decision${row.decisions === 1 ? "" : "s"} · ${row.notes} note${row.notes === 1 ? "" : "s"}</span> ${badge}${row.digest ? COPY_ANSWER_BUTTON : ""}${button}</div>${row.digest ? `<p class="digest-text${row.digest.fresh ? "" : " stale"}" data-answer-text>${escapeHtml(row.digest.text)}</p>` : ""}</div>`;
+      const answerMeta = row.digest ? `Written by a model${row.digest.model ? ` (${row.digest.model})` : ""} on ${formatWarsaw(new Date(row.digest.at))} from what is recorded for ${row.environment}. Check it against the records.` : "";
+      return `<div class="digest" data-answer data-answer-title="${escapeHtml(`Brief: ${row.environment}`)}" data-answer-meta="${escapeHtml(answerMeta)}"><div class="digest-head"><strong>${escapeHtml(row.environment)}</strong> <span class="dim">${row.decisions} decision${row.decisions === 1 ? "" : "s"} · ${row.notes} note${row.notes === 1 ? "" : "s"}</span> ${badge}${row.digest ? COPY_BUTTONS : ""}${button}</div>${row.digest ? `<p class="digest-text${row.digest.fresh ? "" : " stale"}" data-answer-text>${escapeHtml(row.digest.text)}</p>` : ""}</div>`;
     }).join("")
     : '<p class="dim">Nothing is recorded yet to brief.</p>';
   const proposalRows = (status.proposals ?? []).length
@@ -1908,7 +1917,7 @@ export function renderDashboard(status) {
       <textarea readonly rows="12"></textarea>
     </div>
     <div id="action-output" class="action-output" data-answer hidden>
-      <div class="action-head"><strong id="action-title"></strong><span id="action-status" class="dim"></span><button type="button" id="action-copy" class="icon-btn copy-answer-btn" aria-label="Copy to clipboard" title="Copy the result to the clipboard" hidden>${COPY_ICON}</button><button type="button" id="action-close" class="icon-btn" aria-label="Dismiss">×</button></div>
+      <div class="action-head"><strong id="action-title"></strong><span id="action-status" class="dim"></span><button type="button" id="action-copy" class="icon-btn copy-answer-btn" aria-label="Copy to clipboard" title="Copy the result to the clipboard" hidden>${COPY_ICON}</button><button type="button" id="action-copy-md" class="icon-btn copy-md-btn" aria-label="Copy as Markdown" title="Copy as Markdown, with the title" hidden>${COPY_MD_ICON}</button><button type="button" id="action-close" class="icon-btn" aria-label="Dismiss">×</button></div>
       <pre id="action-result" data-answer-text hidden></pre>
     </div>
   </section>
@@ -1962,7 +1971,7 @@ export function renderDashboard(status) {
   </div>
   </main>
 
-  ${status.features?.knowledge ? `<dialog id="note-dialog" class="note-dialog" data-answer>
+  ${status.features?.knowledge ? `<dialog id="note-dialog" class="note-dialog" data-answer data-answer-title="Suggested note" data-answer-meta="Drafted by a model. Edit it before it is saved.">
     <form id="note-form" method="dialog">
       <h3 id="note-title">A note</h3>
       <p class="meta" id="note-help"></p>
@@ -1971,7 +1980,7 @@ export function renderDashboard(status) {
       <div class="note-actions">
         ${status.llm?.available ? '<button type="button" id="note-suggest" class="ai-btn" title="The model drafts a note from this finding and what is already recorded for the environment. You edit it before saving; it is never saved on its own.">✦ Suggest with the model</button>' : ""}
         <span class="spacer"></span>
-        ${COPY_ANSWER_BUTTON.replace('class="icon-btn copy-answer-btn"', 'id="note-copy" class="icon-btn copy-answer-btn"')}
+        ${COPY_ANSWER_BUTTON.replace('class="icon-btn copy-answer-btn"', 'id="note-copy" class="icon-btn copy-answer-btn"')}${COPY_MD_BUTTON.replace('class="icon-btn copy-md-btn"', 'id="note-copy-md" class="icon-btn copy-md-btn"')}
         <button type="button" id="note-cancel">Cancel</button>
         <button type="submit" id="note-save" class="primary">Save note</button>
       </div>
@@ -2075,14 +2084,19 @@ export function renderDashboard(status) {
     const outputStatus = document.getElementById("action-status");
     const outputResult = document.getElementById("action-result");
     const outputCopy = document.getElementById("action-copy");
+    const outputCopyMd = document.getElementById("action-copy-md");
     document.getElementById("action-close").addEventListener("click", () => { outputBox.hidden = true; });
-    function showAction(title, text, tone, body) {
+    // format is "text" for a model's answer (paragraphs), and otherwise the body is command
+    // or check output, which a Markdown copy puts in a code block.
+    function showAction(title, text, tone, body, format) {
       outputTitle.textContent = title;
       outputStatus.textContent = text;
       outputBox.className = "action-output" + (tone ? " " + tone : "");
       outputResult.textContent = body || "";
       outputResult.hidden = !body;
       outputCopy.hidden = !body;
+      outputCopyMd.hidden = !body;
+      outputResult.dataset.format = format === "text" ? "text" : "code";
       outputBox.hidden = false;
     }
     // A button that asks the model for something runs through here: the panel says
@@ -2186,7 +2200,7 @@ export function renderDashboard(status) {
         working: "The model is reading the checks. This can take a minute or more…",
         route: "/api/state-brief",
         body: {},
-        describe: (result) => showAction("Brief the state", "Written. It is above the environments, labelled as a model's, and marked when the checks move on.", "ok", result.text),
+        describe: (result) => showAction("Brief the state", "Written. It is above the environments, labelled as a model's, and marked when the checks move on.", "ok", result.text, "text"),
       });
     }
     function writeBrief(button) {
@@ -2197,7 +2211,7 @@ export function renderDashboard(status) {
         working: \`Writing a brief of what is recorded for \${environment}…\`,
         route: "/api/digest",
         body: { environment },
-        describe: (result) => showAction(title, "Brief written. It is kept, and goes with this environment's causes while it matches the records.", "ok", result.text),
+        describe: (result) => showAction(title, "Brief written. It is kept, and goes with this environment's causes while it matches the records.", "ok", result.text, "text"),
       });
     }
     function curateWithModel(button) {
@@ -2352,11 +2366,14 @@ export function renderDashboard(status) {
         return false;
       }
     }
-    async function copyAnswer(button) {
+    // What is next to a copy button: the model's text, the block it is in, and the text itself.
+    function answerOf(button) {
       const root = button.closest("[data-answer]");
       const source = root ? root.querySelector("[data-answer-text]") : null;
       const text = source ? (source.value !== undefined ? source.value : source.textContent) : "";
-      if (!text || !text.trim()) return;
+      return { root, source, text: text || "" };
+    }
+    async function copyAndTick(button, text) {
       const saved = button.innerHTML;
       if (await copyText(text)) {
         button.textContent = "✓";
@@ -2366,7 +2383,28 @@ export function renderDashboard(status) {
         button.title = "The browser would not let the page use the clipboard. The text is in the box below the page.";
         showCopyFallback(text);
       }
-      setTimeout(() => { if (button.isConnected) { button.innerHTML = saved; button.title = "Copy to clipboard"; } }, 1800);
+      const original = button.classList.contains("copy-md-btn") ? "Copy as Markdown" : "Copy to clipboard";
+      setTimeout(() => { if (button.isConnected) { button.innerHTML = saved; button.title = original; } }, 1800);
+    }
+    async function copyAnswer(button) {
+      const { text } = answerOf(button);
+      if (!text.trim()) return;
+      await copyAndTick(button, text);
+    }
+    // The same words as Markdown: a heading, the text (command output in a code block, so
+    // it keeps its lines), and a line in italics saying where it came from.
+    async function copyMarkdown(button) {
+      const { root, source, text } = answerOf(button);
+      if (!text.trim()) return;
+      const title = root.getAttribute("data-answer-title") || (root.id === "action-output" ? outputTitle.textContent : "");
+      const meta = root.getAttribute("data-answer-meta") || "";
+      let body = text.trim();
+      if (source.dataset.format === "code") {
+        let fence = "\\u0060\\u0060\\u0060";
+        while (body.includes(fence)) fence += "\\u0060";
+        body = fence + "\\n" + body + "\\n" + fence;
+      }
+      await copyAndTick(button, (title ? "## " + title + "\\n\\n" : "") + body + (meta ? "\\n\\n*" + meta + "*" : "") + "\\n");
     }
     function showCopyFallback(text) {
       const box = document.getElementById("copy-fallback");
@@ -2538,6 +2576,7 @@ export function renderDashboard(status) {
       [".tidy-btn", tidyNotes],
       [".state-brief-btn", briefState],
       [".copy-answer-btn", copyAnswer],
+      [".copy-md-btn", copyMarkdown],
       [".check-btn", (button) => environmentAction(button, "check")],
       [".connect-btn", (button) => environmentAction(button, "connect")],
       [".dismiss-btn", dismissKnowledge],

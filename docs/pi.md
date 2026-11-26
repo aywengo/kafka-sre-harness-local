@@ -59,6 +59,8 @@ These are for Pi sessions: the terminal and the Pi web UI (and so the dashboard'
 - **Where the text goes.** Pi sends the whole session to its model, including command output. A local provider keeps cluster facts on the machine. A hosted one does not. Use a local model for live cluster work if that matters, and a hosted one for work that does not touch cluster output.
 - Restart `pi` (and the Pi web UI's launcher) after editing. Ready snippets: [Ollama](how-to.md#start-pi-on-ollama), [oMLX](omlx.md).
 
+Answers the dashboard's model writes use the same friendly, plain voice as the `no-ai-slop` skill that the agents load (see [How-to](how-to.md#knowledge-and-memory-in-the-dashboard)).
+
 Pi's system prompt for this project comes from `.pi/APPEND_SYSTEM.md` (committed); `~/.pi/agent/APPEND_SYSTEM.md` adds a personal one for every project.
 
 ### The harness's models: `config/llm.json`, or `LOCAL_LLM_*`

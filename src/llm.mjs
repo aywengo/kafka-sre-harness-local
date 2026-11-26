@@ -1,3 +1,5 @@
+import { FRIENDLY_STYLE } from "./style.mjs";
+
 const LOOPBACK = new Set(["127.0.0.1", "localhost", "::1"]);
 
 export function isLocalModelUrl(raw) {
@@ -42,7 +44,7 @@ export function stripThinking(text) {
 // options.systemPrompt for a different tone or house style, but a
 // replacement is sent verbatim -- it is still just the system message on a
 // tool-less chat completion, so it cannot grant the model a new capability.
-export const DEFAULT_SYSTEM_PROMPT = "You are a Kafka SRE note taker. Restate only the observations you are given. If a check was not run, say it was not run. Do not invent kubectl flags, Kafka configs, offsets, or remediation commands.";
+export const DEFAULT_SYSTEM_PROMPT = "You are a Kafka SRE note taker. Restate only the observations you are given. If a check was not run, say it was not run. Do not invent kubectl flags, Kafka configs, offsets, or remediation commands." + " " + FRIENDLY_STYLE;
 
 export async function summarize(packet, options = {}) {
   const baseUrl = options.baseUrl ?? process.env.LOCAL_LLM_BASE_URL ?? "";
