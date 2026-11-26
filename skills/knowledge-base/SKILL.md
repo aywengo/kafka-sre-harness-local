@@ -5,7 +5,7 @@ description: Read, record, and curate what the harness remembers about environme
 
 # Knowledge base
 
-The knowledge base is `memory/`, local and not committed. It holds what the operator has told the harness, so the next person or agent does not start from nothing. The CLI writes it (`node src/cli.mjs memory ...`, listed in `kafka-sre`), and the dashboard's Knowledge pane shows it.
+The knowledge base is `memory/`, local and not committed. It holds what the operator has told the harness, so the next person or agent does not start from nothing. The CLI writes it (`node src/cli.mjs memory ...`, listed in `kafka-sre`), and the dashboard's Knowledge pane shows it. That pane is a beta and is off unless `config/dashboard.json` turns it on, so do not assume the operator can see it or use its buttons; the CLI always works.
 
 ## What goes where
 

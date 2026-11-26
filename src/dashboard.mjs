@@ -37,6 +37,7 @@ import {
   writeDigest,
 } from "./memory.mjs";
 import { evaluateSchedules, resolveSchedules } from "./schedule.mjs";
+import { loadFeatures } from "./features.mjs";
 import { loopProblems } from "./loops.mjs";
 import { hasChecks, readStateBrief, STATE_BRIEF_SYSTEM_PROMPT, stateFingerprint, statePacket, writeStateBrief } from "./state-brief.mjs";
 import { formatWarsaw, isOverdue, nextDueAt, relativeAge, warsawClock } from "./time.mjs";
@@ -603,6 +604,8 @@ export async function collectStatus(options = {}) {
     }
   }));
 
+  const featureSettings = await loadFeatures(featuresPathFor(options));
+  const knowledgeOn = featureSettings.features.knowledge;
   const dig = await digStatus(digPathFor(options));
   const slack = await slackPollStatus(memoryPath);
   const slackSource = await slackSourceStatus(slackConfigPathFor(options));
@@ -644,17 +647,19 @@ export async function collectStatus(options = {}) {
       how: llm.how,
       error: llm.error,
     },
+    features: featureSettings.features,
+    featuresError: featureSettings.error,
     stateBrief: await stateBriefStatus(stateBriefPathFor(options), loops),
-    digests: await digestsStatus(memoryPath, [...new Set(loops.map((loop) => loop.environment))]),
+    digests: knowledgeOn ? await digestsStatus(memoryPath, [...new Set(loops.map((loop) => loop.environment))]) : [],
     slack,
     slackSource,
     drafts,
-    flags,
-    proposals,
+    flags: knowledgeOn ? flags : [],
+    proposals: knowledgeOn ? proposals : [],
     connectableEnvironments: environments.filter((environment) => environment.connect).map((environment) => environment.name),
     loopLock,
     code: await codeFreshness(options.startedAt),
-    ...(await recentKnowledge(memoryPath)),
+    ...(knowledgeOn ? await recentKnowledge(memoryPath) : { decisions: [], notes: [] }),
   };
 }
 
@@ -826,6 +831,15 @@ async function slackPollStatus(memoryPath) {
   if (!last) return null;
   return { at: last.at, ok: last.ok !== false, summary: String(last.summary ?? "") };
 }
+
+// Where the dashboard's feature settings are: beside the environments file, unless told.
+function featuresPathFor(paths) {
+  if (paths.featuresPath) return paths.featuresPath;
+  return paths.configPath ? path.join(path.dirname(paths.configPath), "dashboard.json") : "";
+}
+
+// The routes that belong to the Knowledge feature. With it off they answer 404 and do nothing.
+const KNOWLEDGE_ROUTES = new Set(["/api/note", "/api/dismiss", "/api/curate", "/api/suggest-note", "/api/digest", "/api/tidy-notes", "/api/tidy-apply"]);
 
 // The briefing on the environments' state, kept beside the other state files, and
 // whether the checks still say what it was written from.
@@ -1169,7 +1183,8 @@ export async function createBundle(options) {
   }
   const proposals = group.kind === "Disk" ? extractSection(await readReportText(latest.ref), "## Proposed actions") : [];
   const context = await recentKnowledge(memoryPath, name);
-  const digest = (await readDigests(memoryPath))[name];
+  const knowledgeOn = (await loadFeatures(featuresPathFor({ configPath }))).features.knowledge;
+  const digest = knowledgeOn ? (await readDigests(memoryPath))[name] : null;
   if (digest && digest.sourceHash === digestSourceHash(await recordsFor(memoryPath, name))) context.brief = digest.text;
   const markdown = buildBundle({ environment, group, totalFindings: findings.length, check: { at: latest.at, report: reportName(latest.ref, options.outboxPath) }, stack, proposals, context, now: when });
   return { markdown, bytes: Buffer.byteLength(markdown), objects: group.lines.length, stack: stack ? { ok: stack.ok, reason: stack.reason ?? "" } : null };
@@ -1605,7 +1620,7 @@ export function renderDashboard(status) {
   // actions. "new" when the previous check did not have it.
   const findingItem = (row, line, isNew) => {
     const name = resourceLabel(line);
-    return `<li title="${escapeHtml(line)}">${isNew ? '<span class="badge badge-warn">new</span> ' : ""}${escapeHtml(name)} <button type="button" class="note-btn" title="Leave a note about this finding. It is kept for ${escapeHtml(row.environment)} and goes along when you hand one of its causes to an agent." aria-label="Leave a note about this finding" data-environment="${escapeHtml(row.environment)}" data-resource="${escapeHtml(findingNoteLabel(line))}">✎</button></li>`;
+    return `<li title="${escapeHtml(line)}">${isNew ? '<span class="badge badge-warn">new</span> ' : ""}${escapeHtml(name)} ${status.features?.knowledge ? `<button type="button" class="note-btn" title="Leave a note about this finding. It is kept for ${escapeHtml(row.environment)} and goes along when you hand one of its causes to an agent." aria-label="Leave a note about this finding" data-environment="${escapeHtml(row.environment)}" data-resource="${escapeHtml(findingNoteLabel(line))}">✎</button>` : ""}</li>`;
   };
 
   // One cause: how many findings fail this way, what the error is, whether it
@@ -1863,6 +1878,7 @@ export function renderDashboard(status) {
       </details>
       <p class="model-state" title="${escapeHtml(modelStatus.detail)}"><span class="dim">Model</span><span class="dot ${modelDot}" role="img" aria-label="${escapeHtml(modelWord)}"></span>${modelLabel}</p>
       ${status.llm?.error ? `<p class="meta"><span class="badge badge-bad">llm.json is wrong</span> ${escapeHtml(status.llm.error)}</p>` : ""}
+      ${status.featuresError ? `<p class="meta"><span class="badge badge-bad">dashboard.json is wrong</span> ${escapeHtml(status.featuresError)} Every beta part stays off until it is fixed.</p>` : ""}
     </div>
     </div>
     ${stateBriefBlock}
@@ -1888,9 +1904,9 @@ export function renderDashboard(status) {
     </div>
   </section>
 
-  <div data-live="knowledge">
+  ${status.features?.knowledge ? `<div data-live="knowledge">
   <section class="wide">
-    <h2>Knowledge</h2>
+    <h2>Knowledge <span class="badge badge-unknown" title="Still being tried out. It is on because config/dashboard.json turns it on.">beta</span></h2>
     <div class="knowledge-grid">
       <div>
         <h3>Flags</h3>
@@ -1918,7 +1934,7 @@ export function renderDashboard(status) {
     </div>
     <p class="meta">Leave a note with ✎ on a finding: it is kept for that environment and goes along when you hand one of its causes to an agent. Decisions and skill flags come from the command line (<code>node src/cli.mjs memory</code>).</p>
   </section>
-  </div>
+  </div>` : ""}
 
   ${jira.configured ? `<section class="wide">
     <h2>Open Jiras</h2>
@@ -1937,7 +1953,7 @@ export function renderDashboard(status) {
   </div>
   </main>
 
-  <dialog id="note-dialog" class="note-dialog">
+  ${status.features?.knowledge ? `<dialog id="note-dialog" class="note-dialog">
     <form id="note-form" method="dialog">
       <h3 id="note-title">A note</h3>
       <p class="meta" id="note-help"></p>
@@ -1950,9 +1966,9 @@ export function renderDashboard(status) {
         <button type="submit" id="note-save" class="primary">Save note</button>
       </div>
     </form>
-  </dialog>
+  </dialog>` : ""}
 
-  ${status.llm?.available ? `<dialog id="tidy-dialog" class="note-dialog tidy-dialog">
+  ${status.llm?.available && status.features?.knowledge ? `<dialog id="tidy-dialog" class="note-dialog tidy-dialog">
     <h3>Tidy notes</h3>
     <p class="meta" id="tidy-help">The model proposes; nothing changes until you tick proposals and apply them. A merged note's words can be edited first.</p>
     <div id="tidy-list"></div>
@@ -2232,8 +2248,8 @@ export function renderDashboard(status) {
       noteDialog.showModal();
       noteText.focus();
     }
-    document.getElementById("note-cancel").addEventListener("click", () => noteDialog.close());
-    document.getElementById("note-form").addEventListener("submit", async (event) => {
+    document.getElementById("note-cancel")?.addEventListener("click", () => noteDialog.close());
+    document.getElementById("note-form")?.addEventListener("submit", async (event) => {
       event.preventDefault();
       if (!noteText.value.trim()) { noteStatus.textContent = "Write something first."; return; }
       const save = document.getElementById("note-save");
@@ -2560,6 +2576,11 @@ export function createDashboardServer(options) {
         const body = renderDashboard(status);
         res.writeHead(200, { "content-type": "text/html; charset=utf-8", "cache-control": "no-store" });
         res.end(body);
+        return;
+      }
+      if (req.method === "POST" && KNOWLEDGE_ROUTES.has(url.pathname) && !(await loadFeatures(featuresPathFor(paths))).features.knowledge) {
+        res.writeHead(404, { "content-type": "application/json" });
+        res.end(JSON.stringify({ ok: false, reason: "Knowledge is off. It is still being tried out: turn it on with { \"features\": { \"knowledge\": true } } in config/dashboard.json." }));
         return;
       }
       if (req.method === "GET" && url.pathname === "/favicon.ico") {

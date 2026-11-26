@@ -135,7 +135,7 @@ If you use the Slack source, a DM or an @mention is answered with a local draft.
 - **One cause, handed on.** **Copy** puts a bundle on the clipboard. **Dig**, **Pi**, **Claude** and **OpenCode** start an agent with it as the first prompt. The bundle holds the cause, the environment and its trust, the affected objects with namespaces, the error stack, and what you have already recorded for that environment: decisions, notes, and a model-written brief while it still matches the records. The agent starts with what you knew, not from nothing.
 - **A procedure for the finding.** `node src/cli.mjs runbooks --match "<finding line>"` finds the runbook and prints its read-only checks. Each runbook says how to confirm the finding, how to read the result, what the operator would change, and what to record. If none applies, the answer is to say so and flag the gap.
 - **Reads only.** Pi and Claude Code run every command through the write gate before it executes. A secret, a shell chain, `exec` and a write are refused or held according to the environment's trust. OpenCode is advisory only, so keep it to reads.
-- **The model helps with words, not facts.** It can restate a report, draft a note about a finding, and write a brief. Each is a draft you accept, and each is labelled as written by a model.
+- **The model helps with words, not facts.** It can restate a report and brief the state of the environments. With the Knowledge beta turned on in `config/dashboard.json`, it can also draft a note about a finding and write a brief of what is recorded. Each is a draft you accept, and each is labelled as written by a model.
 
 ## 4. Decide and act
 
@@ -154,7 +154,7 @@ During and after, record what you learned, so the next incident starts further a
 - A **decision** for a choice about architecture or infrastructure, with the reason.
 - A **note** for an environment or a finding, scoped to that environment so it travels with that environment's causes.
 - A **flag** when the harness lacks a check or reports one wrongly. `memory accept` turns that flag into a skill. A missing procedure is yours to write as a runbook in `runbooks/`. A flag does not write one.
-- **Tidy notes** and **Write a brief** keep the record usable as it grows.
+- With the Knowledge beta on (`config/dashboard.json`, off by default), **Tidy notes** and **Write a brief** keep the record usable as it grows. The records themselves are written from the CLI either way.
 
 ## What it does not do yet
 
