@@ -832,6 +832,12 @@ async function slackPollStatus(memoryPath) {
   return { at: last.at, ok: last.ok !== false, summary: String(last.summary ?? "") };
 }
 
+// The words a model wrote can be copied with one small button beside them. The
+// button copies only the model's text, from the element marked data-answer-text
+// inside the nearest element marked data-answer.
+const COPY_ICON = '<svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.5"><rect x="5.5" y="5.5" width="8" height="8" rx="1.5"/><path d="M10.5 3.5v-1a1 1 0 0 0-1-1h-7a1 1 0 0 0-1 1v7a1 1 0 0 0 1 1h1"/></svg>';
+const COPY_ANSWER_BUTTON = `<button type="button" class="icon-btn copy-answer-btn" aria-label="Copy to clipboard" title="Copy to clipboard">${COPY_ICON}</button>`;
+
 // Where the dashboard's feature settings are: beside the environments file, unless told.
 function featuresPathFor(paths) {
   if (paths.featuresPath) return paths.featuresPath;
@@ -1483,6 +1489,9 @@ const DASHBOARD_STYLE = `
     .state-brief { margin: .6rem 0 0; padding: .7rem .9rem; border: 1px solid var(--border); border-radius: 12px; background: var(--surface); }
     .state-brief-head { display: flex; flex-wrap: wrap; align-items: center; gap: .3rem .6rem; }
     .state-brief-head .ai-btn { margin-left: auto; }
+    .copy-answer-btn { width: 1.6rem; height: 1.6rem; font-size: .8rem; flex: none; }
+    .state-brief-head .copy-answer-btn, .digest-head .copy-answer-btn { margin-left: auto; }
+    .state-brief-head .copy-answer-btn + .ai-btn, .digest-head .copy-answer-btn + .ai-btn { margin-left: 0; }
     .state-brief-text { margin: .45rem 0 0; font-size: .92rem; white-space: pre-line; }
     .state-brief-text.stale { color: var(--muted); }
     .tidy-dialog { width: min(680px, calc(100vw - 2rem)); max-height: 85vh; overflow: auto; }
@@ -1611,7 +1620,7 @@ export function renderDashboard(status) {
     const badge = !brief ? "" : brief.fresh
       ? `<span class="badge badge-ok" title="No check has found anything different since this was written.">matches the checks · ${escapeHtml(age)}</span>`
       : `<span class="badge badge-warn" title="A check, an acknowledgement or a loop has changed since this was written. It describes the state at that time.">state has changed since · ${escapeHtml(age)}</span>`;
-    return `<div class="state-brief"><div class="state-brief-head"><strong>Briefing</strong> <span class="dim">written by a model from the checks below${brief?.model ? ` (${escapeHtml(brief.model)})` : ""}; the checks are the facts</span> ${badge}${button}</div>${brief ? `<p class="state-brief-text${brief.fresh ? "" : " stale"}">${escapeHtml(brief.text)}</p>` : ""}</div>`;
+    return `<div class="state-brief" data-answer><div class="state-brief-head"><strong>Briefing</strong> <span class="dim">written by a model from the checks below${brief?.model ? ` (${escapeHtml(brief.model)})` : ""}; the checks are the facts</span> ${badge}${brief ? COPY_ANSWER_BUTTON : ""}${button}</div>${brief ? `<p class="state-brief-text${brief.fresh ? "" : " stale"}" data-answer-text>${escapeHtml(brief.text)}</p>` : ""}</div>`;
   })();
 
   const FINDINGS_SHOWN = 50;
@@ -1824,7 +1833,7 @@ export function renderDashboard(status) {
       const button = status.llm?.available && (row.decisions || row.notes)
         ? ` <button type="button" class="ai-btn digest-btn" data-environment="${escapeHtml(row.environment)}" title="The model condenses ${escapeHtml(row.environment)}'s recorded decisions and notes into a short brief. It is kept, and goes with that environment's causes while it matches the records.">✦ ${row.digest ? "Refresh" : "Write a brief"}</button>`
         : "";
-      return `<div class="digest"><div class="digest-head"><strong>${escapeHtml(row.environment)}</strong> <span class="dim">${row.decisions} decision${row.decisions === 1 ? "" : "s"} · ${row.notes} note${row.notes === 1 ? "" : "s"}</span> ${badge}${button}</div>${row.digest ? `<p class="digest-text${row.digest.fresh ? "" : " stale"}">${escapeHtml(row.digest.text)}</p>` : ""}</div>`;
+      return `<div class="digest" data-answer><div class="digest-head"><strong>${escapeHtml(row.environment)}</strong> <span class="dim">${row.decisions} decision${row.decisions === 1 ? "" : "s"} · ${row.notes} note${row.notes === 1 ? "" : "s"}</span> ${badge}${row.digest ? COPY_ANSWER_BUTTON : ""}${button}</div>${row.digest ? `<p class="digest-text${row.digest.fresh ? "" : " stale"}" data-answer-text>${escapeHtml(row.digest.text)}</p>` : ""}</div>`;
     }).join("")
     : '<p class="dim">Nothing is recorded yet to brief.</p>';
   const proposalRows = (status.proposals ?? []).length
@@ -1898,9 +1907,9 @@ export function renderDashboard(status) {
       <p class="meta">The browser blocked the clipboard. Select all and copy:</p>
       <textarea readonly rows="12"></textarea>
     </div>
-    <div id="action-output" class="action-output" hidden>
-      <div class="action-head"><strong id="action-title"></strong><span id="action-status" class="dim"></span><button type="button" id="action-close" class="icon-btn" aria-label="Dismiss">×</button></div>
-      <pre id="action-result" hidden></pre>
+    <div id="action-output" class="action-output" data-answer hidden>
+      <div class="action-head"><strong id="action-title"></strong><span id="action-status" class="dim"></span><button type="button" id="action-copy" class="icon-btn copy-answer-btn" aria-label="Copy to clipboard" title="Copy the result to the clipboard" hidden>${COPY_ICON}</button><button type="button" id="action-close" class="icon-btn" aria-label="Dismiss">×</button></div>
+      <pre id="action-result" data-answer-text hidden></pre>
     </div>
   </section>
 
@@ -1953,15 +1962,16 @@ export function renderDashboard(status) {
   </div>
   </main>
 
-  ${status.features?.knowledge ? `<dialog id="note-dialog" class="note-dialog">
+  ${status.features?.knowledge ? `<dialog id="note-dialog" class="note-dialog" data-answer>
     <form id="note-form" method="dialog">
       <h3 id="note-title">A note</h3>
       <p class="meta" id="note-help"></p>
-      <textarea id="note-text" rows="6" maxlength="2000" aria-label="Note" placeholder="What should whoever picks this up know?"></textarea>
+      <textarea id="note-text" rows="6" maxlength="2000" aria-label="Note" placeholder="What should whoever picks this up know?" data-answer-text></textarea>
       <p class="meta" id="note-status" role="status"></p>
       <div class="note-actions">
         ${status.llm?.available ? '<button type="button" id="note-suggest" class="ai-btn" title="The model drafts a note from this finding and what is already recorded for the environment. You edit it before saving; it is never saved on its own.">✦ Suggest with the model</button>' : ""}
         <span class="spacer"></span>
+        ${COPY_ANSWER_BUTTON.replace('class="icon-btn copy-answer-btn"', 'id="note-copy" class="icon-btn copy-answer-btn"')}
         <button type="button" id="note-cancel">Cancel</button>
         <button type="submit" id="note-save" class="primary">Save note</button>
       </div>
@@ -2064,6 +2074,7 @@ export function renderDashboard(status) {
     const outputTitle = document.getElementById("action-title");
     const outputStatus = document.getElementById("action-status");
     const outputResult = document.getElementById("action-result");
+    const outputCopy = document.getElementById("action-copy");
     document.getElementById("action-close").addEventListener("click", () => { outputBox.hidden = true; });
     function showAction(title, text, tone, body) {
       outputTitle.textContent = title;
@@ -2071,6 +2082,7 @@ export function renderDashboard(status) {
       outputBox.className = "action-output" + (tone ? " " + tone : "");
       outputResult.textContent = body || "";
       outputResult.hidden = !body;
+      outputCopy.hidden = !body;
       outputBox.hidden = false;
     }
     // A button that asks the model for something runs through here: the panel says
@@ -2174,7 +2186,7 @@ export function renderDashboard(status) {
         working: "The model is reading the checks. This can take a minute or more…",
         route: "/api/state-brief",
         body: {},
-        describe: () => showAction("Brief the state", "Written. It is above the environments, labelled as a model's, and marked when the checks move on.", "ok"),
+        describe: (result) => showAction("Brief the state", "Written. It is above the environments, labelled as a model's, and marked when the checks move on.", "ok", result.text),
       });
     }
     function writeBrief(button) {
@@ -2315,6 +2327,47 @@ export function renderDashboard(status) {
     // permission, rather than writing after the wait. Browsers without that
     // fall back to writing afterwards, and if the clipboard is refused the text
     // is shown to copy by hand.
+    // Copy what a model wrote, which is the text next to the button and nothing else.
+    // The clipboard API first; where a browser refuses it, the older route; and where
+    // that fails too, the text is shown in the box below the page to copy by hand.
+    async function copyText(text) {
+      try {
+        await navigator.clipboard.writeText(text);
+        return true;
+      } catch {
+        // fall through
+      }
+      try {
+        const area = document.createElement("textarea");
+        area.value = text;
+        area.setAttribute("readonly", "");
+        area.style.position = "fixed";
+        area.style.opacity = "0";
+        document.body.appendChild(area);
+        area.select();
+        const copied = document.execCommand("copy");
+        area.remove();
+        return copied;
+      } catch {
+        return false;
+      }
+    }
+    async function copyAnswer(button) {
+      const root = button.closest("[data-answer]");
+      const source = root ? root.querySelector("[data-answer-text]") : null;
+      const text = source ? (source.value !== undefined ? source.value : source.textContent) : "";
+      if (!text || !text.trim()) return;
+      const saved = button.innerHTML;
+      if (await copyText(text)) {
+        button.textContent = "✓";
+        button.title = "Copied";
+      } else {
+        button.textContent = "!";
+        button.title = "The browser would not let the page use the clipboard. The text is in the box below the page.";
+        showCopyFallback(text);
+      }
+      setTimeout(() => { if (button.isConnected) { button.innerHTML = saved; button.title = "Copy to clipboard"; } }, 1800);
+    }
     function showCopyFallback(text) {
       const box = document.getElementById("copy-fallback");
       if (!box) return;
@@ -2484,6 +2537,7 @@ export function renderDashboard(status) {
       [".digest-btn", writeBrief],
       [".tidy-btn", tidyNotes],
       [".state-brief-btn", briefState],
+      [".copy-answer-btn", copyAnswer],
       [".check-btn", (button) => environmentAction(button, "check")],
       [".connect-btn", (button) => environmentAction(button, "connect")],
       [".dismiss-btn", dismissKnowledge],
