@@ -184,8 +184,9 @@ export function matchEnvironments(environments, target) {
   if (target.kubeContext) {
     return environments.filter((env) => {
       if (env.kubeContext !== target.kubeContext) return false;
-      if (target.namespace && env.namespace !== target.namespace) return false;
-      return true;
+      if (!target.namespace) return true;
+      if (env.namespace === target.namespace) return true;
+      return env.kafkaConnect.some((connect) => connect.namespace === target.namespace);
     });
   }
   return [];
