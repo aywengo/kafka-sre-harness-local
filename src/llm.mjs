@@ -10,7 +10,9 @@ export function isLocalModelUrl(raw) {
     return false;
   }
   if (url.protocol !== "http:" && url.protocol !== "https:") return false;
-  return LOOPBACK.has(url.hostname) || url.hostname.endsWith(".localhost");
+  // Node reports the IPv6 loopback hostname as "[::1]".
+  const host = url.hostname.startsWith("[") && url.hostname.endsWith("]") ? url.hostname.slice(1, -1) : url.hostname;
+  return LOOPBACK.has(host) || host.endsWith(".localhost");
 }
 
 // Two wire formats. "openai" is /chat/completions, which oMLX, Ollama, llama.cpp
@@ -46,13 +48,93 @@ export function stripThinking(text) {
 // tool-less chat completion, so it cannot grant the model a new capability.
 export const DEFAULT_SYSTEM_PROMPT = "You are a Kafka SRE note taker. Restate only the observations you are given. If a check was not run, say it was not run. Do not invent kubectl flags, Kafka configs, offsets, or remediation commands." + " " + FRIENDLY_STYLE;
 
-export async function summarize(packet, options = {}) {
+// A provider error is a connection failure, a timeout, or one of these HTTP
+// statuses. A successful answer, an empty answer, any other HTTP status, a
+// refusal, and a thrown programming error are not provider errors.
+const PROVIDER_STATUS = new Set([429, 500, 502, 503, 504]);
+
+// System and undici codes for a dropped or refused connection. A programming
+// error has none of these, so it must not be read as "the model was not reached".
+const NETWORK_CODES = new Set([
+  "EAI_AGAIN",
+  "EADDRNOTAVAIL",
+  "ECONNABORTED",
+  "ECONNREFUSED",
+  "ECONNRESET",
+  "EHOSTDOWN",
+  "EHOSTUNREACH",
+  "ENETDOWN",
+  "ENETUNREACH",
+  "ENOTFOUND",
+  "EPIPE",
+  "ETIMEDOUT",
+  "UND_ERR_BODY_TIMEOUT",
+  "UND_ERR_CLOSED",
+  "UND_ERR_CONNECT_TIMEOUT",
+  "UND_ERR_HEADERS_TIMEOUT",
+  "UND_ERR_SOCKET",
+]);
+
+function isNetworkError(error) {
+  if (!error || typeof error !== "object") return false;
+  if (typeof error.code === "string" && NETWORK_CODES.has(error.code)) return true;
+  if (Array.isArray(error.errors) && error.errors.some((item) => isNetworkError(item))) return true;
+  return false;
+}
+
+function isTimeoutError(error) {
+  return error?.name === "TimeoutError" || error?.name === "AbortError";
+}
+
+// TimeoutError and AbortError are timeouts. A connection failure is the error
+// fetch throws, whose cause (or a cause further down) is a network error.
+// The thrown error itself being a TypeError or a ReferenceError is not enough.
+function transportKind(error) {
+  let current = error;
+  for (let depth = 0; current && depth < 5; depth += 1) {
+    if (isTimeoutError(current)) return "timeout";
+    if (depth > 0 && isNetworkError(current)) return "connection";
+    current = current.cause;
+  }
+  return null;
+}
+
+function transportResult(error) {
+  const kind = transportKind(error);
+  if (!kind) return null;
+  return {
+    used: false,
+    text: "",
+    reason: kind === "timeout" ? "Local model timed out." : "Local model was not reached.",
+    providerError: true,
+  };
+}
+
+// The question's own settings, copied onto whichever model runs. The model's
+// URL, key, API and timeout stay on that model.
+function endpointCall(endpoint, shared) {
+  const options = { ...endpoint };
+  if (shared.fetchImpl) options.fetchImpl = shared.fetchImpl;
+  if (Object.prototype.hasOwnProperty.call(shared, "systemPrompt")) options.systemPrompt = shared.systemPrompt;
+  if (shared.maxTokens !== undefined) options.maxTokens = shared.maxTokens;
+  if (options.timeoutMs === undefined && shared.timeoutMs !== undefined) options.timeoutMs = shared.timeoutMs;
+  return options;
+}
+
+function publicResult(result) {
+  const { providerError, ...rest } = result;
+  return rest;
+}
+
+// One call to one model. `providerError` is for hybrid routing and is removed
+// before the result leaves summarize().
+async function completeOne(packet, options) {
   const baseUrl = options.baseUrl ?? process.env.LOCAL_LLM_BASE_URL ?? "";
   const model = options.model ?? process.env.LOCAL_LLM_MODEL ?? "local";
-  if (!baseUrl) return { used: false, text: "", reason: "LOCAL_LLM_BASE_URL is unset." };
+  if (!baseUrl) return { used: false, text: "", reason: "LOCAL_LLM_BASE_URL is unset.", providerError: false };
   const allowRemote = options.allowRemote ?? process.env.LOCAL_LLM_ALLOW_REMOTE === "1";
   if (!isLocalModelUrl(baseUrl) && !allowRemote) {
-    return { used: false, text: "", reason: "Refusing a model endpoint that is not on this machine." };
+    return { used: false, text: "", reason: "Refusing a model endpoint that is not on this machine.", providerError: false };
   }
 
   const fetchImpl = options.fetchImpl ?? globalThis.fetch;
@@ -61,34 +143,68 @@ export async function summarize(packet, options = {}) {
   const systemPrompt = options.systemPrompt ?? process.env.LOCAL_LLM_SYSTEM_PROMPT ?? DEFAULT_SYSTEM_PROMPT;
   const root = baseUrl.replace(/\/$/, "");
   const api = options.api ?? process.env.LOCAL_LLM_API ?? "openai";
-  if (!APIS.includes(api)) return { used: false, text: "", reason: `Unknown model API "${api}". Use one of: ${APIS.join(", ")}.` };
+  if (!APIS.includes(api)) return { used: false, text: "", reason: `Unknown model API "${api}". Use one of: ${APIS.join(", ")}.`, providerError: false };
   const request = modelRequest(api, root, apiKey, "chat");
   const maxTokens = options.maxTokens ?? 600;
   const payload = api === "anthropic"
     ? { model, temperature: 0, max_tokens: maxTokens, system: systemPrompt, messages: [{ role: "user", content: packet }] }
     : { model, temperature: 0, max_tokens: maxTokens, messages: [{ role: "system", content: systemPrompt }, { role: "user", content: packet }] };
+  // Request setup stays outside the transport catch. An invalid timeout throws
+  // here (TypeError or RangeError) and must not be reported as a provider error.
+  const signal = AbortSignal.timeout(timeoutMs);
+  const encoded = JSON.stringify(payload);
   let response;
   try {
     response = await fetchImpl(request.url, {
       method: "POST",
       headers: { "content-type": "application/json", ...request.headers },
-      body: JSON.stringify(payload),
+      body: encoded,
       redirect: "error",
-      signal: AbortSignal.timeout(timeoutMs),
+      signal,
     });
   } catch (error) {
-    const timedOut = error?.name === "TimeoutError" || error?.name === "AbortError";
-    return { used: false, text: "", reason: timedOut ? "Local model timed out." : "Local model was not reached." };
+    const failure = transportResult(error);
+    if (!failure) throw error;
+    return failure;
   }
   if (!response.ok) {
-    return { used: false, text: "", reason: `Local model returned HTTP ${response.status}.` };
+    return { used: false, text: "", reason: `Local model returned HTTP ${response.status}.`, providerError: PROVIDER_STATUS.has(response.status) };
   }
-  const body = await response.json();
+  let body;
+  try {
+    body = await response.json();
+  } catch (error) {
+    // Invalid JSON is a programming error. A timeout or a dropped connection
+    // while reading the body is a provider error, same as the request itself.
+    if (error instanceof SyntaxError || error?.name === "SyntaxError") throw error;
+    const failure = transportResult(error);
+    if (!failure) throw error;
+    return failure;
+  }
   // The Messages API answers with a list of blocks; only the text ones are the answer.
   const raw = api === "anthropic"
     ? (Array.isArray(body?.content) ? body.content.filter((block) => block?.type === "text").map((block) => block.text ?? "").join("") : "")
     : body?.choices?.[0]?.message?.content ?? "";
   const text = stripThinking(raw);
-  if (!text) return { used: false, text: "", reason: "Local model returned an empty answer." };
-  return { used: true, text, reason: `${model} via ${root}` };
+  if (!text) return { used: false, text: "", reason: "Local model returned an empty answer.", providerError: false };
+  return { used: true, text, reason: `${model} via ${root}`, model, providerError: false };
+}
+
+// One question, one answer. mode "single" (and a missing mode) calls the
+// selected model and does not fall back. mode "hybrid" tries the remote model
+// first, then the local model after a provider error. private: true is a
+// kubectl log, a pod log, or other sensitive tool output: hybrid sends that
+// only to the local model. The packets in triage, the journal, memory curate,
+// and the dashboard (state brief, note, tidy, digest) are reduced facts and
+// records, so those callers leave private unset.
+export async function summarize(packet, options = {}) {
+  if (options.mode !== "hybrid") return publicResult(await completeOne(packet, options));
+  if (options.private === true) {
+    if (!options.local) return { used: false, text: "", reason: "Hybrid mode has no local model for a private call." };
+    return publicResult(await completeOne(packet, endpointCall(options.local, options)));
+  }
+  if (!options.remote || !options.local) return { used: false, text: "", reason: "Hybrid mode needs a local model and a remote model." };
+  const remoteResult = await completeOne(packet, endpointCall(options.remote, options));
+  if (!remoteResult.providerError) return publicResult(remoteResult);
+  return publicResult(await completeOne(packet, endpointCall(options.local, options)));
 }

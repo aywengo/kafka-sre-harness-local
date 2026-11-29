@@ -1,0 +1,25 @@
+{
+  "mode": "hybrid",
+  "local": "omlx",
+  "remote": "claude",
+  "models": [
+    {
+      "name": "omlx",
+      "label": "oMLX (local)",
+      "baseUrl": "http://127.0.0.1:8000/v1",
+      "model": "my-model-id",
+      "apiKeyEnv": "OMLX_API_KEY",
+      "timeoutSeconds": 600
+    },
+    {
+      "name": "claude",
+      "label": "Claude (hosted, leaves this machine)",
+      "api": "anthropic",
+      "baseUrl": "https://api.anthropic.com",
+      "model": "claude-sonnet-5-5",
+      "apiKeyEnv": "ANTHROPIC_API_KEY",
+      "allowRemote": true,
+      "timeoutSeconds": 120
+    }
+  ]
+}

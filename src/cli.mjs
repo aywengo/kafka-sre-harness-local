@@ -37,7 +37,7 @@ import { isDay, shiftDay, warsawClock, warsawDay } from "./time.mjs";
 import { readStateBrief } from "./state-brief.mjs";
 import { loadRunbooks, matchRunbooks } from "./runbooks.mjs";
 import { alertMessage, describeLoops, readLoopState, runLoops, writeLoopState } from "./loops.mjs";
-import { loadModelEnv, resolveLlm, summarizeOptions } from "./models.mjs";
+import { loadModelEnv, modelRequestOptions, resolveLlm } from "./models.mjs";
 import { pollSlack, tokenSource } from "./slack.mjs";
 import { commandSource, loadSlackConfig } from "./slack-source.mjs";
 import { triage } from "./triage.mjs";
@@ -130,8 +130,8 @@ async function llmOptions(flags) {
     if (flags["llm-env"] === true) throw new Error("--llm-env needs a file.");
     await loadModelEnv(path.resolve(flags["llm-env"]), { configFile });
   }
-  const { profile } = await resolveLlm({ configFile, stateFile, env: process.env, name: flags.llm || "" });
-  return summarizeOptions(profile);
+  const resolved = await resolveLlm({ configFile, stateFile, env: process.env, name: flags.llm || "" });
+  return modelRequestOptions(resolved);
 }
 
 // How long a note holds, from --until (a day) or --days (that many days from today, Europe/Warsaw).
@@ -248,7 +248,7 @@ async function journalSummarizer(flags) {
       maxTokens: 400,
       timeoutMs: options.timeoutMs ?? 120_000,
     });
-    return answer.used && answer.text.trim() ? { text: tidyBriefText(redactSecrets(answer.text)).slice(0, 1500), model: options.model ?? "" } : null;
+    return answer.used && answer.text.trim() ? { text: tidyBriefText(redactSecrets(answer.text)).slice(0, 1500), model: answer.model || options.model || "" } : null;
   };
 }
 
@@ -404,8 +404,11 @@ async function main() {
   memory notes archive <id> [--reason "..."] | restore <id> [--until D | --days N] | promote <id> --to decision|skill ...
   dashboard [--port 4173] [--config config/clusters.json]
 
-To choose the model: config/llm.json lists them, --llm <name> picks one for a command,
-and the dashboard's Model chip picks the one the others use (kept in .state/llm-selection.json). LOCAL_LLM_* is the fallback.
+To choose the model: config/llm.json lists them. single (the default when mode is
+omitted) uses --llm <name> or the dashboard's Model chip and does not fall back.
+hybrid uses the file's local and remote: a private call stays on local, and an
+ordinary summary tries remote first. The choice is kept in .state/llm-selection.json.
+LOCAL_LLM_* is the fallback when there is no file.
 
 Each environment has trust read-only, ask, or allow-all. Times in reports are
 Europe/Warsaw with a numeric offset. Slack, Teams, and email stay off unless

@@ -12,7 +12,7 @@ import { buildBundle, fetchTrace, namespaceFor } from "./bundle.mjs";
 import { buildDebugPrompt, debugUrl, loadDebugConfig } from "./debug.mjs";
 import { AGENT_PRESETS, launchDig, loadAgentConfig, loadDigConfig } from "./dig.mjs";
 import { DEFAULT_DEBUG_PREFACE } from "./debug.mjs";
-import { environmentProfile, probeEnv, resolveLlm, summarizeOptions, writeSelection } from "./models.mjs";
+import { environmentProfile, modelRequestOptions, probeEnv, resolveLlm, summarizeOptions, writeSelection } from "./models.mjs";
 import { loadSlackConfig } from "./slack-source.mjs";
 import { diffFindings, findingCause, groupFamilies, groupFindings, normalizeCause, resourceLabel, resourceNameFrom, resourceQualifier, extractFindings, extractSection } from "./findings.mjs";
 import { APIS, isLocalModelUrl, modelRequest, summarize } from "./llm.mjs";
@@ -637,8 +637,13 @@ export async function collectStatus(options = {}) {
       options: llm.profiles.map((profile) => ({ name: profile.name, label: profile.label, model: profile.model })),
       selected: llm.profile?.name ?? "",
       available: Boolean(llm.profile) && !llm.error,
-      how: llm.how,
+      how: llm.config?.mode === "hybrid"
+        ? `hybrid: an ordinary summary tries ${llm.config.remote} first, and a private call stays on ${llm.config.local}`
+        : llm.how,
       error: llm.error,
+      mode: llm.config?.mode === "hybrid" ? "hybrid" : "single",
+      local: llm.config?.mode === "hybrid" ? llm.config.local : "",
+      remote: llm.config?.mode === "hybrid" ? llm.config.remote : "",
     },
     features: featureSettings.features,
     featuresError: featureSettings.error,
@@ -905,7 +910,7 @@ async function modelForTask(paths, env) {
   const llm = await llmStatus(paths, env);
   if (llm.error) throw Object.assign(new Error(`config/llm.json is wrong: ${llm.error}`), { status: 400 });
   if (!llm.profile) throw Object.assign(new Error("No model is configured. Set LOCAL_LLM_BASE_URL in .env, or list models in config/llm.json."), { status: 400 });
-  return llm.profile;
+  return { ...llm.profile, call: modelRequestOptions(llm) };
 }
 
 // What a model task is given: the chosen model's own settings, a longer wait than
@@ -913,7 +918,13 @@ async function modelForTask(paths, env) {
 // can take a minute), and the task's own instructions in place of the note-taker
 // prompt. The model's own system prompt in llm.json is for report summaries.
 export function taskModelOptions(profile, { systemPrompt, maxTokens = 600, fetchImpl } = {}) {
-  return { ...summarizeOptions(profile), systemPrompt, maxTokens, timeoutMs: profile.timeoutMs ?? 120_000, ...(fetchImpl ? { fetchImpl } : {}) };
+  const timeoutMs = profile.timeoutMs ?? 120_000;
+  const shared = { systemPrompt, maxTokens, timeoutMs, ...(fetchImpl ? { fetchImpl } : {}) };
+  if (profile.call?.mode === "hybrid") {
+    const apply = (endpoint) => ({ ...endpoint, ...shared, timeoutMs: endpoint?.timeoutMs ?? timeoutMs });
+    return { mode: "hybrid", local: apply(profile.call.local), remote: apply(profile.call.remote), ...shared };
+  }
+  return { ...summarizeOptions(profile), ...shared };
 }
 
 // The instructions for a suggested note. It is a draft for a person to edit, so
@@ -1818,8 +1829,11 @@ export function renderDashboard(status) {
 
   const modelStatus = modelState(models);
   const modelChoices = status.llm?.options ?? [];
+  const modelTitle = status.llm?.mode === "hybrid"
+    ? `Hybrid uses both. An ordinary summary tries ${status.llm.remote} first. After a provider error it calls ${status.llm.local}. A private call goes only to ${status.llm.local}. This menu does not change that.`
+    : `Which model the harness uses for report summaries and skill proposals, here and on the command line. ${status.llm?.how ?? ""}.`;
   const modelLabel = modelChoices.length > 1
-    ? `<select id="model-select" aria-label="Model to use" title="Which model the harness uses for report summaries and skill proposals, here and on the command line. ${escapeHtml(status.llm.how ?? "")}.">${modelChoices.map((choice) => `<option value="${escapeHtml(choice.name)}"${choice.name === status.llm.selected ? " selected" : ""}>${escapeHtml(choice.label)}${choice.model ? ` · ${escapeHtml(choice.model)}` : ""}</option>`).join("")}</select>`
+    ? `<select id="model-select" aria-label="Model to use" title="${escapeHtml(modelTitle)}">${modelChoices.map((choice) => `<option value="${escapeHtml(choice.name)}"${choice.name === status.llm.selected ? " selected" : ""}>${escapeHtml(choice.label)}${choice.model ? ` · ${escapeHtml(choice.model)}` : ""}</option>`).join("")}</select>`
     : escapeHtml(modelStatus.label);
   const modelDot = { ok: "badge-ok", bad: "badge-bad", unconfigured: "badge-unknown" }[modelStatus.state];
   const modelWord = { ok: "OK", bad: "Failing", unconfigured: "Not configured" }[modelStatus.state];
@@ -2719,7 +2733,7 @@ export function createDashboardServer(options) {
     const running = status.loopLock ? `${status.loopLock.owner}${status.loopLock.environment ? ` on ${status.loopLock.environment}` : ""}` : "";
     const answer = await summarize(statePacket(status.loops, { now, running }), taskModelOptions(profile, { systemPrompt: STATE_BRIEF_SYSTEM_PROMPT, maxTokens: 500, fetchImpl: options.fetchImpl }));
     if (!answer.used || !answer.text.trim()) throw Object.assign(new Error(answer.reason || "The model did not answer."), { status: 502 });
-    const saved = await writeStateBrief(stateBriefPathFor(paths), { text: answer.text, fingerprint, model: profile.model, now });
+    const saved = await writeStateBrief(stateBriefPathFor(paths), { text: answer.text, fingerprint, model: answer.model || profile.model, now });
     const file = auto
       ? await keepJournalBrief(paths.outboxPath, { at: saved.at, text: saved.text, model: saved.model, every: (await autoBriefInfo(paths, now)).interval })
       : await keepBrief(paths.outboxPath, { kind: "state", at: saved.at, text: saved.text, model: saved.model });
@@ -3217,7 +3231,7 @@ export function createDashboardServer(options) {
             const saved = await writeDigest(paths.memoryPath, environment, {
               text: answer.text,
               sourceHash: digestSourceHash(records),
-              model: profile.model,
+              model: answer.model || profile.model,
               now: options.now?.() ?? new Date(),
             });
             const file = await keepBrief(paths.outboxPath, { kind: "environment", scope: environment, at: saved.at, text: saved.text, model: saved.model });

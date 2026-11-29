@@ -1,15 +1,16 @@
 import assert from "node:assert/strict";
-import { mkdtemp, writeFile } from "node:fs/promises";
+import { mkdtemp, readFile, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import test from "node:test";
-import { summarize } from "../src/llm.mjs";
+import { isLocalModelUrl, summarize } from "../src/llm.mjs";
 import {
   ENV_PROFILE,
   environmentProfile,
   listProfiles,
   loadLlmConfig,
   loadModelEnv,
+  modelRequestOptions,
   normalizeLlmConfig,
   probeEnv,
   readSelection,
@@ -31,6 +32,7 @@ async function dir() {
 test("a config names its models, fills in what is left out, and keeps no secret", () => {
   const config = normalizeLlmConfig({ default: "omlx", models: MODELS });
   assert.equal(config.default, "omlx");
+  assert.deepEqual([config.mode, config.local, config.remote], ["single", "", ""], "a missing mode is single and does not require local or remote");
   assert.deepEqual(config.models[0], { name: "omlx", label: "oMLX", baseUrl: "http://127.0.0.1:8000/v1", api: "openai", model: "big", apiKeyEnv: "OMLX_API_KEY", systemPrompt: undefined, timeoutMs: 600_000, allowRemote: false });
   assert.deepEqual([config.models[1].label, config.models[1].apiKeyEnv, config.models[1].timeoutMs], ["ollama", "", undefined], "the label is the name; no key variable means none");
   assert.equal(normalizeLlmConfig({ models: [{ name: "a", baseUrl: "http://x" }] }).models[0].model, "local");
@@ -285,8 +287,136 @@ test("the shipped config/llm.example.json is valid, carries no key, and shows bo
   const file = new URL("../config/llm.example.json", import.meta.url);
   const config = normalizeLlmConfig(JSON.parse(await (await import("node:fs/promises")).readFile(file, "utf8")));
   assert.equal(config.default, "omlx");
+  assert.equal(config.mode, "single", "the shipped example has no mode, so it stays single");
   assert.deepEqual(config.models.map((m) => [m.name, m.api]), [["omlx", "openai"], ["ollama", "openai"], ["claude", "anthropic"], ["gateway", "anthropic"]]);
   for (const hosted of config.models.filter((m) => m.api === "anthropic")) assert.equal(hosted.allowRemote, true, `${hosted.name} says it leaves the machine`);
   assert.equal(config.models.filter((m) => m.allowRemote).length, 2, "only the hosted ones may leave");
   assert.equal(JSON.stringify(config).includes("sk-"), false);
+});
+
+const HOSTED = { name: "claude", api: "anthropic", baseUrl: "https://api.anthropic.com", model: "claude-sonnet-5-5", apiKeyEnv: "ANTHROPIC_API_KEY", allowRemote: true };
+const HYBRID_MODELS = [
+  { name: "omlx", baseUrl: "http://127.0.0.1:8000/v1", model: "local-id", apiKeyEnv: "OMLX_API_KEY" },
+  { name: "ollama", baseUrl: "http://127.0.0.1:11434/v1", model: "small" },
+  HOSTED,
+];
+
+test("single does not require local or remote, and hybrid rejects a pair that is not local plus allowRemote", () => {
+  const loopback = { name: "omlx", baseUrl: "http://127.0.0.1:8000/v1" };
+  assert.equal(normalizeLlmConfig({ mode: "single", models: [loopback] }).mode, "single");
+  assert.deepEqual(
+    [normalizeLlmConfig({ mode: "single", local: "missing", remote: "also", models: [loopback] }).local, normalizeLlmConfig({ models: [HOSTED] }).mode],
+    ["", "single"],
+    "names on a single file are ignored, and a missing mode is single",
+  );
+  assert.throws(() => normalizeLlmConfig({ mode: "both", models: [loopback] }), /"mode" must be "single" or "hybrid"/);
+  assert.throws(() => normalizeLlmConfig({ mode: "hybrid", models: HYBRID_MODELS }), /needs "local"/);
+  assert.throws(() => normalizeLlmConfig({ mode: "hybrid", local: "omlx", models: HYBRID_MODELS }), /needs "remote"/);
+  assert.throws(() => normalizeLlmConfig({ mode: "hybrid", local: "gone", remote: "claude", models: HYBRID_MODELS }), /"local" names "gone"/);
+  assert.throws(() => normalizeLlmConfig({ mode: "hybrid", local: "omlx", remote: "gone", models: HYBRID_MODELS }), /"remote" names "gone"/);
+  assert.throws(() => normalizeLlmConfig({ mode: "hybrid", local: "claude", remote: "claude", models: HYBRID_MODELS }), /not a loopback model/);
+  assert.throws(() => normalizeLlmConfig({ mode: "hybrid", local: "ollama", remote: "omlx", models: HYBRID_MODELS }), /must set "allowRemote": true/);
+  const oddLocal = { name: "box", baseUrl: "http://omlx.localhost:8000/v1", model: "m" };
+  const v6 = { name: "v6", baseUrl: "http://[::1]:11434/v1", model: "m" };
+  assert.equal(normalizeLlmConfig({ mode: "hybrid", local: "box", remote: "claude", models: [oddLocal, HOSTED] }).local, "box");
+  assert.equal(normalizeLlmConfig({ mode: "hybrid", local: "v6", remote: "claude", models: [v6, HOSTED] }).remote, "claude");
+  const hybrid = normalizeLlmConfig({ mode: "hybrid", local: "omlx", remote: "claude", default: "ollama", models: HYBRID_MODELS });
+  assert.deepEqual([hybrid.mode, hybrid.local, hybrid.remote, hybrid.default], ["hybrid", "omlx", "claude", "ollama"]);
+  assert.equal(isLocalModelUrl(hybrid.models.find((model) => model.name === "omlx").baseUrl), true);
+  assert.equal(hybrid.models.find((model) => model.name === "claude").allowRemote, true);
+});
+
+test("single calls only the selected model, and hybrid keeps a private call on the local model", async () => {
+  const env = { OMLX_API_KEY: "omlx-key", ANTHROPIC_API_KEY: "remote-key" };
+  const singleConfig = normalizeLlmConfig({ mode: "single", default: "omlx", models: HYBRID_MODELS });
+  const profiles = listProfiles(singleConfig, env);
+  const single = modelRequestOptions({ profile: profiles.find((profile) => profile.name === "omlx"), profiles, config: singleConfig });
+  assert.equal(single.mode, undefined);
+  assert.equal("local" in single, false);
+  assert.equal(single.baseUrl, "http://127.0.0.1:8000/v1");
+  let calls = 0;
+  const refused = await summarize("facts", {
+    ...single,
+    private: true,
+    local: { baseUrl: "http://127.0.0.1:9/v1", model: "other" },
+    fetchImpl: async () => { calls += 1; return { ok: false, status: 503 }; },
+  });
+  assert.equal(calls, 1, "single does not fall back, and private does not add a second model");
+  assert.match(refused.reason, /HTTP 503/);
+
+  const hybridConfig = normalizeLlmConfig({ mode: "hybrid", local: "omlx", remote: "claude", models: HYBRID_MODELS });
+  const hybridProfiles = listProfiles(hybridConfig, env);
+  const hybrid = modelRequestOptions({ profile: hybridProfiles[0], profiles: hybridProfiles, config: hybridConfig });
+  assert.equal(hybrid.mode, "hybrid");
+  assert.equal(hybrid.local.apiKey, "omlx-key");
+  assert.equal(hybrid.remote.apiKey, "remote-key");
+  assert.equal(hybrid.remote.allowRemote, true);
+
+  const ordinarySeen = [];
+  const ordinary = await summarize("ordinary facts", {
+    ...hybrid,
+    fetchImpl: async (url, init) => {
+      ordinarySeen.push({ url: String(url), apiKey: init.headers["x-api-key"], body: JSON.parse(init.body) });
+      return { ok: true, status: 200, async json() { return { content: [{ type: "text", text: "from remote" }] }; } };
+    },
+  });
+  assert.equal(ordinary.text, "from remote");
+  assert.equal(ordinary.model, "claude-sonnet-5-5");
+  assert.deepEqual(ordinarySeen.map((call) => call.url), ["https://api.anthropic.com/v1/messages"]);
+  assert.equal(ordinarySeen[0].apiKey, "remote-key");
+  assert.equal(ordinarySeen[0].body.messages[0].content, "ordinary facts");
+
+  const fell = [];
+  const fellBack = await summarize("ordinary facts", {
+    ...hybrid,
+    fetchImpl: async (url, init) => {
+      fell.push({ url: String(url), authorization: init.headers.authorization });
+      if (fell.length === 1) return { ok: false, status: 503 };
+      return { ok: true, status: 200, async json() { return { choices: [{ message: { content: "from local" } }] }; } };
+    },
+  });
+  assert.equal(fellBack.text, "from local");
+  assert.equal(fellBack.model, "local-id");
+  assert.deepEqual(fell.map((call) => call.url), ["https://api.anthropic.com/v1/messages", "http://127.0.0.1:8000/v1/chat/completions"]);
+  assert.equal(fell[1].authorization, "Bearer omlx-key");
+
+  const priv = [];
+  const privateCall = await summarize("kubectl logs for the broker", {
+    ...hybrid,
+    private: true,
+    fetchImpl: async (url, init) => {
+      priv.push({ url: String(url), authorization: init.headers.authorization });
+      return { ok: false, status: 503 };
+    },
+  });
+  assert.match(privateCall.reason, /HTTP 503/);
+  assert.deepEqual(priv.map((call) => call.url), ["http://127.0.0.1:8000/v1/chat/completions"], "a private call never reaches the remote model, even when the local model fails");
+  assert.deepEqual(priv.map((call) => call.authorization), ["Bearer omlx-key"]);
+});
+
+test("the mode examples are valid, carry no key, and name single and hybrid", async () => {
+  const read = async (name) => {
+    const text = await readFile(new URL(`../config/${name}`, import.meta.url), "utf8");
+    assert.equal(/"apiKey"\s*:/.test(text), false, `${name} has no key field`);
+    assert.equal(text.includes("sk-"), false, `${name} has no key value`);
+    return normalizeLlmConfig(JSON.parse(text));
+  };
+  const local = await read("llm.single-local.example.json");
+  assert.equal(local.mode, "single");
+  assert.equal(local.default, "omlx");
+  assert.deepEqual(local.models.map((model) => model.name), ["omlx", "ollama"]);
+  assert.equal(local.models.every((model) => isLocalModelUrl(model.baseUrl) && model.allowRemote === false), true);
+
+  const remote = await read("llm.single-remote.example.json");
+  assert.equal(remote.mode, "single");
+  assert.equal(remote.default, "claude");
+  assert.equal(remote.models.length, 1);
+  assert.equal(remote.models[0].allowRemote, true);
+  assert.equal(isLocalModelUrl(remote.models[0].baseUrl), false);
+
+  const hybrid = await read("llm.hybrid.example.json");
+  assert.deepEqual([hybrid.mode, hybrid.local, hybrid.remote], ["hybrid", "omlx", "claude"]);
+  assert.equal(hybrid.models.find((model) => model.name === "omlx").baseUrl, "http://127.0.0.1:8000/v1");
+  assert.equal(hybrid.models.find((model) => model.name === "claude").allowRemote, true);
+  assert.equal(isLocalModelUrl(hybrid.models.find((model) => model.name === "claude").baseUrl), false);
 });

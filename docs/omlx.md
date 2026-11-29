@@ -1,6 +1,6 @@
 # Run the local model on oMLX
 
-[oMLX](https://github.com/jundot/omlx) is an MLX inference server for Apple Silicon. It speaks the OpenAI chat API on loopback, which is the only model URL this harness accepts. Pi uses it as the interactive model. The CLI uses it as the optional one-shot summarizer. oMLX does not replace the CLI, and it does not run the Schema Registry MCP. That MCP stays in Pi.
+[oMLX](https://github.com/jundot/omlx) is an MLX inference server for Apple Silicon. It speaks the OpenAI chat API on loopback. Choosing omlx or ollama is the local place, and choosing a hosted model is the remote place. See [single and hybrid](pi.md#one-place-or-both). Pi uses it as the interactive model. The CLI uses it as the optional one-shot summarizer. oMLX does not replace the CLI, and it does not run the Schema Registry MCP. That MCP stays in Pi.
 
 Use this on a Mac. A Linux bastion keeps the [Ollama](how-to.md#start-pi-on-ollama) path. oMLX needs Apple Silicon and macOS 15 or newer.
 

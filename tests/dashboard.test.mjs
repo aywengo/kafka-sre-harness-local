@@ -2139,7 +2139,11 @@ function stubModelServer({ answer = "1. Read the topic sizes.\n2. Name the large
     if (href.endsWith("/models")) return { ok: true, status: 200, async json() { return { data: [{ id: "stub" }] }; } };
     calls.push({ href, body: init?.body ? JSON.parse(init.body) : null });
     if (gate) await gate;
-    if (fail) throw new Error("not reached");
+    if (fail) {
+      const cause = new Error("connect ECONNREFUSED");
+      cause.code = "ECONNREFUSED";
+      throw new TypeError("fetch failed", { cause });
+    }
     return { ok: true, status: 200, async json() { return { choices: [{ message: { content: answer } }] }; } };
   };
   return { calls, fetchImpl };

@@ -1,6 +1,6 @@
 import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
 import path from "node:path";
-import { APIS } from "./llm.mjs";
+import { APIS, isLocalModelUrl } from "./llm.mjs";
 
 // Which model the harness talks to. Several can be set in config/llm.json and
 // one chosen (from the dashboard's Model chip, or `--llm <name>` on a command);
@@ -8,6 +8,19 @@ import { APIS } from "./llm.mjs";
 // so that saving a choice can never overwrite the list of models;
 // the LOCAL_LLM_* variables stay as the model to fall back on, so a setup with no
 // config file works exactly as it always has.
+//
+// "mode" is "single" or "hybrid". Missing mode means single, so a current file
+// keeps calling the one selected model and nothing else. single is one place:
+// the selected model is the only call, with no fallback. A loopback baseUrl
+// (127.0.0.1, localhost, ::1, or a name ending in .localhost) is local.
+// allowRemote true is remote. Choosing omlx or ollama is the local place, and
+// choosing a hosted model is the remote place.
+//
+// hybrid uses both, and both are required. "local" names a local model in the
+// list (ollama or omlx). "remote" names a remote model in the list. A private
+// call (private: true on summarize) goes only to the local model. An ordinary
+// summary tries the remote model first, then the local model after a provider
+// error.
 //
 //   { "default": "omlx",
 //     "models": [
@@ -22,8 +35,9 @@ import { APIS } from "./llm.mjs";
 // variable that holds it (apiKeyEnv), so the key stays in .env with the others,
 // and a model with no apiKeyEnv sends no key, rather than some other model's.
 //
-// Which one is used, in order: the one chosen (saved in .state/llm-selection.json), the
-// file's "default", the LOCAL_LLM_* variables, then the first model in the file.
+// In single mode, which one is used, in order: the one chosen (saved in
+// .state/llm-selection.json), the file's "default", the LOCAL_LLM_* variables,
+// then the first model in the file. hybrid does not use that choice for the call.
 
 export const ENV_PROFILE = "env";
 const NAME = /^[A-Za-z0-9][A-Za-z0-9._-]{0,40}$/;
@@ -90,7 +104,22 @@ export function normalizeLlmConfig(value) {
   });
   const fallback = value.default === undefined ? "" : String(value.default);
   if (fallback && !seen.has(fallback) && fallback !== ENV_PROFILE) throw new Error(`llm config "default" names "${fallback}", which is not one of the models.`);
-  return { default: fallback, models };
+  const mode = value.mode === undefined ? "single" : value.mode;
+  if (mode !== "single" && mode !== "hybrid") throw new Error('llm config "mode" must be "single" or "hybrid".');
+  // single does not require "local" or "remote". hybrid does, and each name
+  // has to be the kind of model it claims.
+  if (mode !== "hybrid") return { mode, local: "", remote: "", default: fallback, models };
+  const localName = typeof value.local === "string" ? value.local : "";
+  const remoteName = typeof value.remote === "string" ? value.remote : "";
+  if (!localName) throw new Error('llm config mode "hybrid" needs "local": the name of a loopback model in the list.');
+  if (!seen.has(localName)) throw new Error(`llm config "local" names "${localName}", which is not one of the models.`);
+  if (!remoteName) throw new Error('llm config mode "hybrid" needs "remote": the name of a model with "allowRemote": true.');
+  if (!seen.has(remoteName)) throw new Error(`llm config "remote" names "${remoteName}", which is not one of the models.`);
+  const localModel = models.find((entry) => entry.name === localName);
+  const remoteModel = models.find((entry) => entry.name === remoteName);
+  if (!isLocalModelUrl(localModel.baseUrl)) throw new Error(`llm config "local" "${localName}" is not a loopback model. A loopback baseUrl is 127.0.0.1, localhost, ::1, or a name ending in .localhost.`);
+  if (remoteModel.allowRemote !== true) throw new Error(`llm config "remote" "${remoteName}" must set "allowRemote": true.`);
+  return { mode, local: localName, remote: remoteName, default: fallback, models };
 }
 
 // The LOCAL_LLM_* variables as a model, or null when no URL is set.
@@ -176,6 +205,20 @@ export function summarizeOptions(profile) {
   if (profile.systemPrompt !== undefined) options.systemPrompt = profile.systemPrompt;
   if (profile.timeoutMs !== undefined) options.timeoutMs = profile.timeoutMs;
   return options;
+}
+
+// What a command passes to summarize(). single (and a missing mode) is the
+// selected model alone. hybrid carries the named local and remote models, and
+// summarize() decides which one runs.
+export function modelRequestOptions({ profile, profiles = [], config = null } = {}) {
+  const selected = summarizeOptions(profile);
+  if (config?.mode !== "hybrid") return selected;
+  const byName = (name) => profiles.find((item) => item.name === name);
+  return {
+    mode: "hybrid",
+    local: summarizeOptions(byName(config.local)),
+    remote: summarizeOptions(byName(config.remote)),
+  };
 }
 
 // The same model as the LOCAL_LLM_* variables, which is what the dashboard's

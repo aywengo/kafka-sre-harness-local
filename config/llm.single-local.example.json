@@ -1,0 +1,20 @@
+{
+  "mode": "single",
+  "default": "omlx",
+  "models": [
+    {
+      "name": "omlx",
+      "label": "oMLX (local)",
+      "baseUrl": "http://127.0.0.1:8000/v1",
+      "model": "my-model-id",
+      "apiKeyEnv": "OMLX_API_KEY",
+      "timeoutSeconds": 600
+    },
+    {
+      "name": "ollama",
+      "label": "Ollama (local)",
+      "baseUrl": "http://127.0.0.1:11434/v1",
+      "model": "my-ollama-model"
+    }
+  ]
+}

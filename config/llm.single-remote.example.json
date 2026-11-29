@@ -1,0 +1,16 @@
+{
+  "mode": "single",
+  "default": "claude",
+  "models": [
+    {
+      "name": "claude",
+      "label": "Claude (hosted, leaves this machine)",
+      "api": "anthropic",
+      "baseUrl": "https://api.anthropic.com",
+      "model": "claude-sonnet-5-5",
+      "apiKeyEnv": "ANTHROPIC_API_KEY",
+      "allowRemote": true,
+      "timeoutSeconds": 120
+    }
+  ]
+}

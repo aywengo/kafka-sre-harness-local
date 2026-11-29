@@ -5,8 +5,11 @@ import { ANTHROPIC_VERSION, DEFAULT_SYSTEM_PROMPT, isLocalModelUrl, modelRequest
 test("only loopback model URLs are local", () => {
   assert.equal(isLocalModelUrl("http://127.0.0.1:11434/v1"), true);
   assert.equal(isLocalModelUrl("http://localhost:8765/v1"), true);
+  assert.equal(isLocalModelUrl("http://[::1]:8000/v1"), true);
+  assert.equal(isLocalModelUrl("http://omlx.localhost:8000/v1"), true);
   assert.equal(isLocalModelUrl("https://api.deepseek.com/v1"), false);
   assert.equal(isLocalModelUrl("http://10.0.0.5:11434/v1"), false);
+  assert.equal(isLocalModelUrl("http://localhost.example.com/v1"), false);
 });
 
 test("a remote model is refused before any request", async () => {
@@ -46,11 +49,23 @@ test("thinking blocks are removed from a local answer", async () => {
   assert.equal(stripThinking("<think>x</think>y"), "y");
 });
 
+function connectionFailure(code = "ECONNREFUSED") {
+  const cause = new Error(`connect ${code}`);
+  cause.code = code;
+  return new TypeError("fetch failed", { cause });
+}
+
+function namedFailure(name) {
+  const error = new Error(name);
+  error.name = name;
+  return error;
+}
+
 test("a local model that cannot be reached does not throw", async () => {
   const result = await summarize("facts", {
     baseUrl: "http://127.0.0.1:11434/v1",
     fetchImpl: async () => {
-      throw new Error("connect ECONNREFUSED");
+      throw connectionFailure();
     },
   });
   assert.equal(result.used, false);
@@ -170,6 +185,195 @@ test("a hosted Messages API endpoint is still refused unless that model says it 
   const refused = await summarize("facts", { api: "anthropic", baseUrl: "https://api.anthropic.com", apiKey: "sk-ant-x", allowRemote: false, fetchImpl: async () => { called = true; return { ok: true }; } });
   assert.equal(called, false);
   assert.match(refused.reason, /not on this machine/);
+});
+
+const LOCAL = { baseUrl: "http://127.0.0.1:8000/v1", model: "local-id", apiKey: "local-key" };
+const REMOTE = { baseUrl: "https://llm.example.com/v1", model: "hosted", apiKey: "remote-key", allowRemote: true };
+
+function hybridCall(fetchImpl) {
+  return { mode: "hybrid", local: LOCAL, remote: REMOTE, fetchImpl };
+}
+
+function answer(text) {
+  return { ok: true, status: 200, async json() { return { choices: [{ message: { content: text } }] }; } };
+}
+
+test("single calls the selected model once and does not fall back", async () => {
+  let calls = 0;
+  const result = await summarize("facts", {
+    mode: "single",
+    private: true,
+    ...REMOTE,
+    local: LOCAL,
+    fetchImpl: async () => {
+      calls += 1;
+      return { ok: false, status: 503 };
+    },
+  });
+  assert.equal(calls, 1);
+  assert.equal(result.used, false);
+  assert.match(result.reason, /HTTP 503/);
+  assert.equal("providerError" in result, false);
+
+  calls = 0;
+  const missed = await summarize("facts", {
+    ...REMOTE,
+    local: LOCAL,
+    fetchImpl: async () => {
+      calls += 1;
+      throw connectionFailure();
+    },
+  });
+  assert.equal(calls, 1, "a missing mode is single, so a connection failure stays on that model");
+  assert.match(missed.reason, /not reached/);
+});
+
+test("hybrid sends an ordinary summary to the remote model, and a private call only to the local model", async () => {
+  const seen = [];
+  const ordinary = await summarize("ordinary facts", hybridCall(async (url, init) => {
+    seen.push({ url: String(url), body: JSON.parse(init.body), authorization: init.headers.authorization });
+    return answer("from remote");
+  }));
+  assert.equal(ordinary.used, true);
+  assert.equal(ordinary.text, "from remote");
+  assert.equal(ordinary.model, "hosted");
+  assert.equal(seen.length, 1);
+  assert.equal(seen[0].url, "https://llm.example.com/v1/chat/completions");
+  assert.equal(seen[0].authorization, "Bearer remote-key");
+  assert.equal(seen[0].body.model, "hosted");
+  assert.equal(seen[0].body.messages.at(-1).content, "ordinary facts");
+
+  const priv = [];
+  const onlyLocal = await summarize("kubectl logs for the broker", {
+    ...hybridCall(async (url, init) => {
+      priv.push({ url: String(url), authorization: init.headers.authorization, packet: JSON.parse(init.body).messages.at(-1).content });
+      return { ok: false, status: 500 };
+    }),
+    private: true,
+  });
+  assert.equal(onlyLocal.used, false);
+  assert.match(onlyLocal.reason, /HTTP 500/);
+  assert.deepEqual(priv.map((call) => call.url), ["http://127.0.0.1:8000/v1/chat/completions"]);
+  assert.equal(priv[0].authorization, "Bearer local-key");
+  assert.equal(priv[0].packet, "kubectl logs for the broker");
+});
+
+test("hybrid falls back to the local model only after a provider error", async () => {
+  for (const status of [429, 500, 502, 503, 504]) {
+    const seen = [];
+    const result = await summarize("facts", hybridCall(async (url) => {
+      seen.push(String(url));
+      if (seen.length === 1) return { ok: false, status };
+      return answer("from local");
+    }));
+    assert.equal(result.text, "from local", `HTTP ${status} falls back`);
+    assert.equal(result.model, "local-id");
+    assert.deepEqual(seen, ["https://llm.example.com/v1/chat/completions", "http://127.0.0.1:8000/v1/chat/completions"]);
+  }
+
+  for (const failure of [connectionFailure(), namedFailure("TimeoutError"), namedFailure("AbortError")]) {
+    const seen = [];
+    const result = await summarize("facts", hybridCall(async (url) => {
+      seen.push(String(url));
+      if (seen.length === 1) throw failure;
+      return answer("from local");
+    }));
+    assert.equal(result.text, "from local", failure.cause?.code ?? failure.name);
+    assert.equal(seen.length, 2);
+  }
+
+  for (const status of [400, 401, 403, 404]) {
+    let calls = 0;
+    const result = await summarize("facts", hybridCall(async () => {
+      calls += 1;
+      return { ok: false, status };
+    }));
+    assert.equal(calls, 1, `HTTP ${status} does not fall back`);
+    assert.match(result.reason, new RegExp(`HTTP ${status}`));
+  }
+
+  let emptyCalls = 0;
+  const empty = await summarize("facts", hybridCall(async () => {
+    emptyCalls += 1;
+    return answer("   ");
+  }));
+  assert.equal(emptyCalls, 1);
+  assert.match(empty.reason, /empty answer/);
+
+  let thrown = 0;
+  await assert.rejects(() => summarize("facts", hybridCall(async () => {
+    thrown += 1;
+    return { ok: true, status: 200, json: async () => { throw new SyntaxError("not json"); } };
+  })), SyntaxError);
+  assert.equal(thrown, 1, "a programming error does not fall back");
+
+  let refused = 0;
+  const blocked = await summarize("facts", {
+    mode: "hybrid",
+    remote: { ...REMOTE, allowRemote: false },
+    local: LOCAL,
+    fetchImpl: async () => { refused += 1; return answer("nope"); },
+  });
+  assert.equal(refused, 0, "a refusal is not a provider error");
+  assert.match(blocked.reason, /not on this machine/);
+});
+
+test("a fetchImpl ReferenceError does not fall back, and a connection or timeout still does", async () => {
+  let calls = 0;
+  await assert.rejects(() => summarize("facts", hybridCall(async () => {
+    calls += 1;
+    throw new ReferenceError("fetchImpl is not defined");
+  })), ReferenceError);
+  assert.equal(calls, 1, "a ReferenceError stays on the remote call");
+
+  for (const [timeoutMs, name] of [["slow", "TypeError"], [-1, "RangeError"]]) {
+    calls = 0;
+    await assert.rejects(() => summarize("facts", {
+      ...hybridCall(async () => { calls += 1; return answer("unused"); }),
+      timeoutMs,
+    }), { name });
+    assert.equal(calls, 0, `timeoutMs ${timeoutMs} fails before either model is called`);
+  }
+
+  for (const failure of [connectionFailure(), namedFailure("TimeoutError"), namedFailure("AbortError")]) {
+    const seen = [];
+    const result = await summarize("facts", hybridCall(async (url) => {
+      seen.push(String(url));
+      if (seen.length === 1) throw failure;
+      return answer("from local");
+    }));
+    assert.equal(result.text, "from local", failure.cause?.code ?? failure.name);
+    assert.equal(result.model, "local-id");
+    assert.deepEqual(seen, ["https://llm.example.com/v1/chat/completions", "http://127.0.0.1:8000/v1/chat/completions"]);
+  }
+});
+
+test("a body read that times out or drops the connection falls back, and invalid JSON does not", async () => {
+  for (const failure of [namedFailure("TimeoutError"), namedFailure("AbortError"), connectionFailure("ECONNRESET")]) {
+    const seen = [];
+    const result = await summarize("facts", hybridCall(async (url) => {
+      seen.push(String(url));
+      if (seen.length === 1) return { ok: true, status: 200, async json() { throw failure; } };
+      return answer("from local");
+    }));
+    assert.equal(result.text, "from local", failure.cause?.code ?? failure.name);
+    assert.equal(result.model, "local-id");
+    assert.deepEqual(seen, ["https://llm.example.com/v1/chat/completions", "http://127.0.0.1:8000/v1/chat/completions"]);
+  }
+
+  let calls = 0;
+  await assert.rejects(() => summarize("facts", hybridCall(async () => {
+    calls += 1;
+    return { ok: true, status: 200, json: async () => { throw new SyntaxError("Unexpected token i in JSON at position 0"); } };
+  })), SyntaxError);
+  assert.equal(calls, 1, "invalid JSON rejects without calling the local model");
+
+  calls = 0;
+  await assert.rejects(() => summarize("facts", hybridCall(async () => {
+    calls += 1;
+    return { ok: true, status: 200, json: async () => { throw new TypeError("body is not a stream"); } };
+  })), TypeError);
+  assert.equal(calls, 1, "a programming error while reading the body does not fall back");
 });
 
 test("the OpenAI wire format is unchanged, and the paths of both APIs are as documented", () => {

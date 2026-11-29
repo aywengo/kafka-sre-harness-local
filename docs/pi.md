@@ -83,7 +83,22 @@ Copy `config/llm.example.json` to `config/llm.json` (gitignored once copied), an
 - `timeoutSeconds` is how long each call may take. A 27B local model takes about 30 seconds per answer, so give the slow ones a generous value.
 - **`LOCAL_LLM_BASE_URL`, `LOCAL_LLM_MODEL`, `LOCAL_LLM_API_KEY` and `LOCAL_LLM_API` are the fallback**, always one of the choices (named `env`). With no `config/llm.json` they are the only model.
 
-Which one is used, in order: the one you chose (the **Model** chip in the dashboard's top strip, or `--llm <name>` on one command), then `"default"` in the file, then `LOCAL_LLM_*`, then the first model in the file. With more than one to choose from, the chip is a dropdown, and your choice is saved in `.state/llm-selection.json`.
+### One place or both
+
+`config/llm.json` takes `"mode": "single"` or `"hybrid"`. A missing mode means single, so a current file keeps calling the one selected model and nothing else.
+
+single is one place. The selected model is the only call. It does not fall back to another model. A loopback baseUrl (`127.0.0.1`, `localhost`, `::1`, or a name ending in `.localhost`) is local. `allowRemote: true` is remote. Choosing omlx or ollama is the local place, and choosing a hosted model is the remote place.
+
+hybrid uses both, and both are required:
+
+- `"local"` names a local model in the list (ollama or omlx).
+- `"remote"` names a remote model in the list.
+
+A private call goes only to the local model. The harness never calls the remote model for it. A call is private when the caller passes `private: true`. Set that on a summarize path whose packet is kubectl logs, pod logs, or other sensitive tool output. The report, journal, brief, note, and proposal packets are reduced facts and records, so those calls stay ordinary. An ordinary summary tries the remote model first. After a provider error, it calls the local model. A provider error is a connection failure, a timeout, or HTTP 429, 500, 502, 503, or 504. A successful answer, an empty answer, and a programming error do not fall back.
+
+Examples, with placeholder model ids and no keys: [single, on this machine](../config/llm.single-local.example.json), [single, hosted](../config/llm.single-remote.example.json), and [hybrid](../config/llm.hybrid.example.json). `config/llm.example.json` stays a valid list of both kinds.
+
+In single mode, which one is used, in order: the one you chose (the **Model** chip in the dashboard's top strip, or `--llm <name>` on one command), then `"default"` in the file, then `LOCAL_LLM_*`, then the first model in the file. With more than one to choose from, the chip is a dropdown, and your choice is saved in `.state/llm-selection.json`. hybrid does not use that choice for the call. It uses the `local` and `remote` names in the file.
 
 Scheduled checks use the model only when the schedule says `"llm": true`; `tick --no-llm` overrides it for one run. The cron wrapper loads only `LOCAL_LLM_*` and the variables `apiKeyEnv` names from `.env`, and nothing else from it.
 
@@ -95,7 +110,8 @@ More detail: [How-to, Use the local summarizer](how-to.md#use-the-local-summariz
 | --- | --- | --- |
 | Chatting in a terminal `pi` | Pi's selected model | `~/.pi/agent/models.json`, `/model` |
 | Chatting in the Pi web UI, or pressing the dashboard's Pi button | Pi's selected model | the same |
-| A report summary from `triage`, `health`, `tick`, `slack` | the harness's chosen model | `config/llm.json` or `LOCAL_LLM_*` |
-| A dashboard button marked ✦ | the harness's chosen model | the same, the Model chip |
+| A report summary from `triage`, `health`, `tick`, `slack` | single: the chosen model. hybrid: the remote model, then the local model after a provider error | `config/llm.json` or `LOCAL_LLM_*` |
+| A dashboard button marked ✦ | the same | the same, the Model chip |
+| A private summary (kubectl logs, pod logs, or other sensitive tool output) | hybrid: the local model only. single: the chosen model | the same |
 
 A model that is down is never fatal to the harness. Reports still carry every fact section, with the *Model* line saying the model was not reached, and a ✦ button says plainly that it failed and changes nothing.
