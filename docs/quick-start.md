@@ -48,7 +48,7 @@ The script checks Node.js and Pi. Pi needs Node.js 22.19 or newer. When either i
 - Dashboard: `http://127.0.0.1:4173/`
 - Pi web: `http://127.0.0.1:7690/`
 
-Pi web stays on this machine. When `~/.local/share/kafka-sre/pi-web` exists, that launcher is the one started. Otherwise the published Pi web UI is installed and started, and LAN mode stays off.
+Pi web stays on this machine, and LAN mode stays off. It is the published `pi-rpc-web` page behind `scripts/pi-web.mjs`, which runs every chat in this project with its write gate, answers only its own page, and fills the message box when the dashboard's Pi button opens it ([Pi](pi.md#the-ways-to-use-it) has the details). Its first start fetches `pi-rpc-web` from npm. When `~/.local/share/kafka-sre/pi-web` exists, that launcher is started instead.
 
 The steps below are the same thing by hand.
 

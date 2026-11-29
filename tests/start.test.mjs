@@ -31,7 +31,10 @@ exit 1
   await writeFile(path.join(bin, "node"), `#!/bin/sh
 if [ "$1" = "-p" ]; then echo "$NODE_REPORT"; exit 0; fi
 echo "node $*" >> "$CALLS"
-touch "$UP_DASH"
+case "$1" in
+  scripts/pi-web.mjs) touch "$UP_PI" ;;
+  *) touch "$UP_DASH" ;;
+esac
 sleep 30
 `, "utf8");
   await writeFile(path.join(bin, "pi"), `#!/bin/sh
@@ -97,21 +100,22 @@ test("a page that is already up is left running", async () => {
   assert.equal(result.status, 0, result.stderr + result.stdout);
   const log = await calls(root);
   assert.equal(log.includes("node src/cli.mjs"), false);
-  assert.equal(log.includes("pi --approve"), false);
+  assert.equal(log.includes("scripts/pi-web.mjs"), false);
   assert.equal(log.includes("npm "), false);
   assert.match(result.stdout, /dashboard already/);
   assert.match(result.stdout, /Pi web already/);
 });
 
-test("starts the dashboard and loopback Pi web, and installs the extension when it is missing", async () => {
+test("starts the dashboard, and Pi web through the project's launcher, never stock pi-rpc-web on its own", async () => {
   const { root, bin } = await fakeRepo();
   const result = run(root, bin, { env: { PI_LIST: "" } });
   assert.equal(result.status, 0, result.stderr + result.stdout);
   const log = await calls(root);
   assert.match(log, /node src\/cli\.mjs dashboard --port 4173/);
-  assert.match(log, /pi install npm:pi-rpc-web --no-approve/);
-  assert.match(log, /pi --approve --mode rpc --no-session --rpc-web/);
-  assert.equal(log.includes("--rpc-web-lan"), false);
+  assert.match(log, /node scripts\/pi-web\.mjs/);
+  // The launcher loads pi-rpc-web itself, behind its own checks; nothing is installed into Pi's settings.
+  assert.equal(log.includes("pi install"), false);
+  assert.equal(log.includes("--rpc-web"), false);
   assert.match(result.stdout, /http:\/\/127\.0\.0\.1:4173\//);
   assert.match(result.stdout, /http:\/\/127\.0\.0\.1:7690\//);
 });
@@ -130,7 +134,7 @@ sleep 30
   assert.equal(result.status, 0, result.stderr + result.stdout);
   const log = await calls(root);
   assert.match(log, /launcher/);
-  assert.equal(log.includes("pi --approve"), false);
+  assert.equal(log.includes("scripts/pi-web.mjs"), false);
   assert.equal(log.includes("pi install"), false);
 });
 

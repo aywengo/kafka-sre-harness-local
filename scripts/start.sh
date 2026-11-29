@@ -7,10 +7,11 @@
 # docs give. It does not use sudo. When neither Homebrew nor npm can do it,
 # it stops and says what to install.
 #
-# Pi web listens on 127.0.0.1 only. LAN mode is never turned on. A patched
-# launcher at ~/.local/share/kafka-sre/pi-web (see docs/pi.md) is used when it
-# is there: that copy reads #prefill= and refuses another page. Without it,
-# the published pi-rpc-web extension is installed and started instead.
+# Pi web listens on 127.0.0.1 only. LAN mode is never turned on. It is started
+# with scripts/pi-web.mjs, which puts the published pi-rpc-web extension behind
+# a page that reads #prefill=, refuses other web pages, and runs every chat in
+# this project with its write gate (see docs/pi.md). A launcher of your own at
+# ~/.local/share/kafka-sre/pi-web, or PI_WEB_LAUNCHER, is used instead when set.
 # Ctrl-C stops whatever this script started. Something already listening is
 # left running.
 
@@ -163,17 +164,10 @@ else
     note "starting Pi web with ${LAUNCHER}"
     start_bg .state/pi-web.log "$LAUNCHER"
   else
-    note "The patched Pi web launcher is not at ${LAUNCHER}."
-    note "Starting the published Pi web UI on 127.0.0.1 only. It has no #prefill= and does not check that the request came from its own page. See docs/pi.md."
-    if ! pi list 2>/dev/null | grep -q 'pi-rpc-web'; then
-      note "Installing the pi-rpc-web extension."
-      # --no-approve keeps this install from stopping on the project's trust prompt.
-      pi install npm:pi-rpc-web --no-approve
-    fi
-    # --approve loads this repo's write gate and skills for this run.
-    # --rpc-web-lan is deliberately absent: that flag binds every interface.
-    note "starting Pi web at ${pi_url}"
-    start_bg .state/pi-web.log pi --approve --mode rpc --no-session --rpc-web
+    # It fetches pi-rpc-web on its first start, so the wait can be longer then.
+    # --rpc-web-lan is never passed: that flag binds every interface.
+    note "starting Pi web at ${pi_url} with scripts/pi-web.mjs"
+    start_bg .state/pi-web.log node scripts/pi-web.mjs
   fi
   wait_url "$pi_url" "${pids##* }"
 fi

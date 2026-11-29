@@ -29,6 +29,7 @@ import "./loops.test.mjs";
 import "./memory.test.mjs";
 import "./models.test.mjs";
 import "./notes.test.mjs";
+import "./pi-web.test.mjs";
 import "./policy.test.mjs";
 import "./runbooks.test.mjs";
 import "./schedule.test.mjs";
