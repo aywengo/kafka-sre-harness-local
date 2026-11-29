@@ -28,6 +28,9 @@ fi
 DASHBOARD_PORT="${DASHBOARD_PORT:-4173}"
 PI_WEB_PORT="${PI_WEB_PORT:-7690}"
 WAIT_SECONDS="${KAFKA_SRE_WAIT_SECONDS:-20}"
+# Pi web's first start fetches pi-rpc-web before the front stops answering 503,
+# matching START_TIMEOUT_MS in scripts/pi-web.mjs. The dashboard stays at 20s.
+PI_WEB_WAIT_SECONDS="${KAFKA_SRE_PI_WEB_WAIT_SECONDS:-120}"
 LAUNCHER="${PI_WEB_LAUNCHER:-${HOME}/.local/share/kafka-sre/pi-web}"
 
 # Pids this script started, space-separated. Already-running servers stay out
@@ -115,8 +118,9 @@ up() {
 wait_url() {
   local url=$1
   local pid=$2
+  local limit=${3:-$WAIT_SECONDS}
   local i=0
-  while [ "$i" -lt "$WAIT_SECONDS" ]; do
+  while [ "$i" -lt "$limit" ]; do
     if up "$url"; then
       return 0
     fi
@@ -150,7 +154,7 @@ if up "$dashboard_url"; then
 else
   note "starting dashboard at ${dashboard_url}"
   start_bg .state/dashboard.log node src/cli.mjs dashboard --port "$DASHBOARD_PORT"
-  wait_url "$dashboard_url" "${pids##* }"
+  wait_url "$dashboard_url" "${pids##* }" "$WAIT_SECONDS"
 fi
 
 if up "$pi_url"; then
@@ -164,12 +168,11 @@ else
     note "starting Pi web with ${LAUNCHER}"
     start_bg .state/pi-web.log "$LAUNCHER"
   else
-    # It fetches pi-rpc-web on its first start, so the wait can be longer then.
     # --rpc-web-lan is never passed: that flag binds every interface.
     note "starting Pi web at ${pi_url} with scripts/pi-web.mjs"
     start_bg .state/pi-web.log node scripts/pi-web.mjs
   fi
-  wait_url "$pi_url" "${pids##* }"
+  wait_url "$pi_url" "${pids##* }" "$PI_WEB_WAIT_SECONDS"
 fi
 
 note "dashboard: ${dashboard_url}"

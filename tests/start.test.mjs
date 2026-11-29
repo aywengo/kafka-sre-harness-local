@@ -82,6 +82,7 @@ function run(root, bin, { pathBins = [bin], env = {} } = {}) {
       PI_LIST: "pi-rpc-web",
       KAFKA_SRE_NO_WAIT: "1",
       KAFKA_SRE_WAIT_SECONDS: "2",
+      KAFKA_SRE_PI_WEB_WAIT_SECONDS: "2",
       ...env,
     },
     encoding: "utf8",
@@ -117,6 +118,34 @@ test("starts the dashboard, and Pi web through the project's launcher, never sto
   assert.equal(log.includes("pi install"), false);
   assert.equal(log.includes("--rpc-web"), false);
   assert.match(result.stdout, /http:\/\/127\.0\.0\.1:4173\//);
+  assert.match(result.stdout, /http:\/\/127\.0\.0\.1:7690\//);
+});
+
+// Pi web's first start can stay on 503 while it fetches pi-rpc-web. The dashboard
+// wait is shorter; this case is ready only after that budget would have expired.
+test("waits longer for Pi web than for the dashboard while the launcher starts", async () => {
+  const { root, bin } = await fakeRepo();
+  await writeFile(path.join(root, "up-dash"), "", "utf8");
+  await writeFile(path.join(bin, "node"), `#!/bin/sh
+if [ "$1" = "-p" ]; then echo "$NODE_REPORT"; exit 0; fi
+echo "node $*" >> "$CALLS"
+case "$1" in
+  scripts/pi-web.mjs)
+    sleep 3
+    touch "$UP_PI"
+    ;;
+  *)
+    touch "$UP_DASH"
+    ;;
+esac
+sleep 30
+`, "utf8");
+  await chmod(path.join(bin, "node"), 0o755);
+  const result = run(root, bin, {
+    env: { KAFKA_SRE_WAIT_SECONDS: "1", KAFKA_SRE_PI_WEB_WAIT_SECONDS: "5" },
+  });
+  assert.equal(result.status, 0, result.stderr + result.stdout);
+  assert.match(await calls(root), /node scripts\/pi-web\.mjs/);
   assert.match(result.stdout, /http:\/\/127\.0\.0\.1:7690\//);
 });
 
