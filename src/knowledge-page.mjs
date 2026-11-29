@@ -310,7 +310,7 @@ export function renderKnowledgePage(data, { style, now = new Date() }) {
   </style>
 </head>
 <body>
-  <header class="top"><h1>Knowledge <span class="badge badge-unknown" title="Still being tried out. It is on because config/dashboard.json turns it on.">beta</span></h1><a class="meta" href="/">back to the dashboard</a></header>
+  <header class="top"><h1>Knowledge <span class="badge badge-unknown" title="Still being tried out. It is on because config/dashboard.json turns it on.">beta</span></h1><a class="meta" href="/">back to the dashboard</a><p class="disclaimer">Read every answer before you act on it.</p></header>
   <main>
   <p id="kb-status" class="meta kb-status" role="status"></p>
 

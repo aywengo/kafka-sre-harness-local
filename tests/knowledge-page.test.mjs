@@ -112,6 +112,7 @@ test("the page shows the notes by state and environment, with the actions each s
   await withServer(paths, async ({ get }) => {
     const page = (await get("/knowledge")).text;
     assert.match(page, /<h1>Knowledge <span class="badge badge-unknown"[^>]*>beta<\/span><\/h1>/);
+    assert.match(page, /<p class="disclaimer">Read every answer before you act on it\.<\/p>/);
     assert.match(page, /open 2 · expired 1 · archived 1 · promoted 1\. Only open notes go out/);
 
     // The default is the notes that are open: its own and those naming no environment.

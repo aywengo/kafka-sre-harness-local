@@ -15,6 +15,7 @@ import {
   codeFreshness,
   createBundle,
   readReport,
+  renderReportPage,
   fetchOpenJiras,
   findingsCountFrom,
   severityOf,
@@ -742,6 +743,16 @@ function pageFor(extra = {}) {
     ...extra,
   });
 }
+
+test("the sticky header tells you to read every answer before you act on it", () => {
+  const line = '<p class="disclaimer">Read every answer before you act on it.</p>';
+  const html = pageFor();
+  const header = html.slice(html.indexOf('<header class="top">'), html.indexOf("</header>"));
+  assert.equal(header.includes(line), true);
+  assert.equal(liveRegion(html, "status").includes("disclaimer"), false, "a live update must not replace the banner");
+  const report = renderReportPage("demo.md", "# report");
+  assert.equal(report.slice(report.indexOf("<header"), report.indexOf("</header>")).includes(line), true);
+});
 
 test("the page never reloads itself; forms and their output sit outside the parts it swaps", () => {
   const html = pageFor();

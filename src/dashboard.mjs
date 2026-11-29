@@ -1239,6 +1239,8 @@ export async function readReport(outboxPath, name) {
   }
 }
 
+const ANSWER_DISCLAIMER = `<p class="disclaimer">Read every answer before you act on it.</p>`;
+
 export function renderReportPage(name, markdown) {
   return `<!doctype html>
 <html lang="en">
@@ -1249,7 +1251,7 @@ export function renderReportPage(name, markdown) {
   <style>${DASHBOARD_STYLE}</style>
 </head>
 <body>
-  <header class="top"><h1>${escapeHtml(name)}</h1><a class="meta" href="/">back to the dashboard</a></header>
+  <header class="top"><h1>${escapeHtml(name)}</h1><a class="meta" href="/">back to the dashboard</a>${ANSWER_DISCLAIMER}</header>
   <main><section class="wide"><pre class="report">${escapeHtml(markdown)}</pre></section></main>
 </body>
 </html>`;
@@ -1326,6 +1328,12 @@ const DASHBOARD_STYLE = `
       border-radius: 3px; background: linear-gradient(135deg, var(--accent), var(--ok));
     }
     header.top .meta { margin-left: auto; }
+    .disclaimer {
+      flex: 1 0 100%; margin: .25rem 0 0; padding: .4rem .85rem;
+      border-radius: 8px; border: 1px solid color-mix(in srgb, var(--warn) 40%, transparent);
+      background: var(--warn-bg); color: var(--text);
+      font-size: .86rem; font-weight: 600; text-align: center;
+    }
     .meta { color: var(--muted); font-size: .84rem; }
     .dim { color: var(--muted); }
 
@@ -1904,6 +1912,7 @@ export function renderDashboard(status) {
     <h1>kafka-sre dashboard</h1>
     ${status.features?.knowledge ? '<a class="meta" href="/knowledge">Knowledge</a>' : ""}
     <span class="meta"><span data-live="updated">Updated ${escapeHtml(status.when)}</span> · loopback only · updates every 15s</span>
+    ${ANSWER_DISCLAIMER}
   </header>
 
   <main>
