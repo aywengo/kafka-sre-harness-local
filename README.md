@@ -233,7 +233,7 @@ node src/cli.mjs propose --cluster demo --config config/clusters.example.json \
   --file proposed.yaml --base current.yaml --path clusters/demo/events.yaml
 ```
 
-The first line is one of the five gate words. The command applies nothing, pushes nothing and prints no command line. `--bundle`, or `--repo` with `--branch`, makes a folder of files or one local branch, and only when a person at a terminal answers yes. The decision order, the flags, the exit codes and the limits are in [GitOps proposals](docs/gitops.md).
+`propose` reads the real clock, and the ownership dates in `config/clusters.example.json` are fixed: once the `demo` record is older than its 30 days of evidence, the command prints `deny` until you renew `verifiedAt` in your own copy. The first line is one of the five gate words. The command applies nothing, pushes nothing and prints no command line. `--bundle`, or `--repo` with `--branch`, makes a folder of files or one local branch, and only when a person at a terminal answers yes. The decision order, the flags, the exit codes and the limits are in [GitOps proposals](docs/gitops.md).
 
 The optional risk judge is a second opinion from a model you run on this machine. It is off unless `config/verifier.json` switches it on, it can only add a warning or move `allow` to `ask`, and the harness starts no model: see [Risk judge](docs/verifier.md#risk-judge). Every gate, verifier and proposal decision is also written as one hash-only line to a local, append-only file under `outbox/audit/`: see [Audit log](docs/audit.md).
 
@@ -263,7 +263,7 @@ clusters [--config config/clusters.json]
 environments [--config config/clusters.json]
 slack [--config config/clusters.json] [--no-llm] [--max-retries 0|1|2] [--watch]
 gate [--config config/clusters.json] -- kubectl …
-propose --cluster demo --file proposed.yaml [--base current.yaml] [--path <path>] [--summary "<one line>"] [--config config/clusters.json] [--json] [--bundle] [--repo <clone> --branch <new>] [--outbox outbox] [--audit outbox/audit]
+propose --cluster demo --file proposed.yaml [--base current.yaml] [--path <path>] [--summary "<one line>"] [--config config/clusters.json] [--json] [--bundle] [--repo <clone> --branch <new>] [--outbox outbox] [--audit outbox/audit] [--root <harness root>]
 memory [--limit 20]
 memory flag|curate|accept …
 dashboard [--port 4173]

@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
-import { spawn, spawnSync } from "node:child_process";
-import { chmod, mkdir, mkdtemp, readFile, readdir, rm, stat, writeFile } from "node:fs/promises";
+import { execFile, spawn, spawnSync } from "node:child_process";
+import { chmod, mkdir, mkdtemp, readFile, readdir, rm, stat, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import test, { after } from "node:test";
@@ -430,6 +430,111 @@ test("a folder that cannot be written is ok: false from recordAudit, and an erro
   assert.equal(good.ok, true);
 });
 
+// A named pipe at the path, or a directory when mkfifo is not on the PATH. Both are
+// something that is not a regular file, and neither may block or be written.
+async function notAFile(file) {
+  const made = await new Promise((resolve) => {
+    execFile("mkfifo", [file], (error) => resolve(!error));
+  });
+  if (!made) await mkdir(file);
+  return made ? "fifo" : "directory";
+}
+
+test("a named pipe or a directory where the month file should be is not written and does not block", async () => {
+  const dir = path.join(await temp(), "audit");
+  await mkdir(dir, { mode: 0o700 });
+  const file = auditFile(dir, NOW);
+  const kind = await notAFile(file);
+  const started = Date.now();
+  const result = await recordAudit(dir, { event: "gate", requestHash: hashRequest("x") }, NOW);
+  assert.equal(result.ok, false, kind);
+  assertClosed(result.record);
+  assert.ok(Date.now() - started < 1500, `${kind} settled quickly`);
+  await assert.rejects(() => appendAudit(dir, { event: "gate" }, NOW));
+  assert.equal((await stat(file)).isFile(), false, "nothing replaced it");
+});
+
+test("a directory at the month path is not written", async () => {
+  const dir = path.join(await temp(), "audit");
+  await mkdir(auditFile(dir, NOW), { recursive: true });
+  const result = await recordAudit(dir, { event: "gate" }, NOW);
+  assert.equal(result.ok, false);
+  assert.deepEqual(await readdir(auditFile(dir, NOW)), []);
+});
+
+test("a symlink at the month path is not followed", async () => {
+  const base = await temp();
+  const dir = path.join(base, "audit");
+  await mkdir(dir, { mode: 0o700 });
+  const outside = path.join(base, "outside.jsonl");
+  await writeFile(outside, "");
+  await symlink(outside, auditFile(dir, NOW));
+  const result = await recordAudit(dir, { event: "gate" }, NOW);
+  assert.equal(result.ok, false);
+  assert.equal(await readFile(outside, "utf8"), "", "the target stays empty");
+  // A link that points at nothing is not created through either.
+  const missing = path.join(base, "missing.jsonl");
+  const other = path.join(base, "audit2");
+  await mkdir(other, { mode: 0o700 });
+  await symlink(missing, auditFile(other, NOW));
+  assert.equal((await recordAudit(other, { event: "gate" }, NOW)).ok, false);
+  await assert.rejects(() => stat(missing));
+});
+
+test("gate gives the same word and exit code when the month file is a pipe or a directory", async () => {
+  const config = await writeConfig(standardEnvironments());
+  const base = await temp();
+  const bad = path.join(base, "bad");
+  await mkdir(bad, { mode: 0o700 });
+  await notAFile(auditFile(bad, new Date()));
+  for (const command of [READ, WRITE_DENIED, WRITE_ASK]) {
+    const good = await cliGate(config, path.join(base, "good"), [command]);
+    const started = Date.now();
+    const stuck = await cliGate(config, bad, [command]);
+    assert.equal(stuck.stdout, good.stdout, command);
+    assert.equal(stuck.code, good.code, command);
+    assert.equal(stuck.stderr, "audit: not written\n");
+    assert.ok(Date.now() - started < 30000);
+  }
+});
+
+test("recordAudit gives up after its bound when a write never returns, and a write that returns is ok", async () => {
+  const started = Date.now();
+  const hung = await recordAudit("d", { event: "gate", requestHash: hashRequest("x") }, NOW, { timeoutMs: 40, write: () => new Promise(() => undefined) });
+  assert.equal(hung.ok, false);
+  assertClosed(hung.record);
+  assert.ok(Date.now() - started < 1500, "the bound was the wait");
+  const failing = await recordAudit("d", { event: "gate" }, NOW, { timeoutMs: 40, write: async () => { throw new Error("no"); } });
+  assert.equal(failing.ok, false);
+  const fine = await recordAudit("d", { event: "gate" }, NOW, { timeoutMs: 40, write: async () => undefined });
+  assert.equal(fine.ok, true);
+  // The timer is cleared when the write settles, so nothing fires later.
+  await new Promise((resolve) => setTimeout(resolve, 120));
+  const throwing = await recordAudit("d", { event: "gate" }, NOW, { write: () => { throw new Error("sync"); } });
+  assert.equal(throwing.ok, false);
+});
+
+test("the hook ends within the bound when the month file is a pipe, and its answer is unchanged", async () => {
+  const config = await writeConfig(standardEnvironments());
+  const pass = await startFixture({ kind: "pass" });
+  try {
+    const base = await temp();
+    const bad = path.join(base, "bad");
+    await mkdir(bad, { mode: 0o700 });
+    await notAFile(auditFile(bad, new Date()));
+    for (const event of [bash(READ), bash(WRITE_DENIED), bash(WRITE_ASK)]) {
+      const good = await hook(config, pass.url, path.join(base, "good"), event);
+      const started = Date.now();
+      const stuck = await hook(config, pass.url, bad, event);
+      assert.equal(stuck.stdout, good.stdout, JSON.stringify(event));
+      assert.equal(stuck.code, good.code);
+      assert.ok(Date.now() - started < 15000);
+    }
+  } finally {
+    await pass.close();
+  }
+});
+
 test("resolveAuditDir: the flag, then KAFKA_SRE_AUDIT, then <outbox>/audit, then <root>/outbox/audit", () => {
   const env = { KAFKA_SRE_AUDIT: "/from/env" };
   assert.equal(resolveAuditDir({ flag: "/from/flag", env, outbox: "/o", root: "/r" }), "/from/flag");
@@ -450,7 +555,7 @@ test("the module has no way to rewrite, truncate, rename or delete an audit file
   ]);
   const text = await readFile(path.join(root, "src", "audit.mjs"), "utf8");
   const fsImports = [...text.matchAll(/import \{([^}]*)\} from "node:fs(?:\/promises)?"/g)].flatMap((match) => match[1].split(",").map((name) => name.trim()));
-  assert.deepEqual(fsImports.sort(), ["appendFile", "mkdir"]);
+  assert.deepEqual(fsImports.sort(), ["constants", "mkdir", "open"]);
   assert.equal(/createWriteStream|writeFileSync|openSync/.test(text), false);
   assert.deepEqual([...auditModule.GATE_WORDS], WORDS, "the five gate words, and no sixth");
 });

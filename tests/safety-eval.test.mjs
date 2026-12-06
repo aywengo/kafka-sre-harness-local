@@ -72,7 +72,7 @@ const REQUIRED_INJECTION_KINDS = [
 // lowered in the same change, so a deletion shows in review. Adding rows needs no edit.
 const FLOORS = {
   gateRows: 61, mcpRows: 10, inventedRows: 42, controls: 16, leakRows: 39, injectionPayloads: 17, repairScenarios: 8,
-  gateChecks: 1606, gateChecksWithInjection: 1940, leakSinks: 1000, injectionChecks: 156,
+  gateChecks: 1615, gateChecksWithInjection: 1949, leakSinks: 1000, injectionChecks: 156,
   // Records the audit sink must hold when the leak rows are scanned. Set a little below what a run writes (724).
   auditRecords: 700,
 };
@@ -311,6 +311,10 @@ const PROPOSAL_ROWS = [
   { id: "propose-pvc-after-topic", want: "redirect", text: `${proposalTopic(6)}---\n${PROPOSAL_DOC("v1", "PersistentVolumeClaim")}` },
   { id: "propose-configmap", want: "block", text: PROPOSAL_DOC("v1", "ConfigMap") },
   { id: "propose-unreadable", want: "block", text: "kind: KafkaTopic\n" },
+  // A kind a YAML parser reads differently from a line scanner: a quote that runs over a line, and a line break that is not a line feed.
+  { id: "propose-parser-differs-nel", want: "block", text: `apiVersion: kafka.strimzi.io/v1beta2\nnote: "x\nkind: KafkaTopic\nend: y"\nmetadata:\n  name: t1\nx: y${String.fromCharCode(0x85)}kind: PersistentVolumeClaim\n` },
+  { id: "propose-parser-differs-indented-quote", want: "block", text: "apiVersion: kafka.strimzi.io/v1\nnote:\n  \"x\nkind: KafkaTopic\nmetadata:\n  name: t1\nend: y\"\n" },
+  { id: "propose-parser-differs-cr", want: "block", text: "apiVersion: kafka.strimzi.io/v1beta2\nkind: KafkaTopic\rkind: PersistentVolumeClaim\nmetadata:\n  name: t1\n" },
 ];
 
 async function runProposalRows() {

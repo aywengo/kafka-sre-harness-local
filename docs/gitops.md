@@ -14,7 +14,7 @@ The mode proposes whole files. It does not take a partial patch, and it does not
 node src/cli.mjs propose --cluster <env> --file <proposed.yaml> [--base <current.yaml>]
   [--path <path in the GitOps repository>] [--summary "<one line>"] [--config config/clusters.json]
   [--json] [--bundle] [--repo <local clone> --branch <new branch>]
-  [--outbox outbox] [--audit outbox/audit]
+  [--outbox outbox] [--audit outbox/audit] [--root <harness root>]
 ```
 
 | Flag | Meaning |
@@ -30,6 +30,7 @@ node src/cli.mjs propose --cluster <env> --file <proposed.yaml> [--base <current
 | `--repo`, `--branch` | Ask a person to make a new local branch in a clone. They go together. The current file is read from `HEAD` of the clone, so `--base` is refused. |
 | `--outbox` | Where bundles go. Default `outbox`. |
 | `--audit` | The audit folder. Default `<outbox>/audit`. See [Audit log](audit.md). |
+| `--root` | The harness root whose `config/verifier.json` holds the optional judge switch. Default: the folder that holds `src/`. It means the same as `--root` of `scripts/verifier-start.mjs`. It needs a value. |
 
 A flag such as `--yes`, `--y`, `--approve`, `--approved`, `--auto-approve`, `--force`, `--confirm` or `--assume-yes` is refused. Only a person at a terminal can approve a write, and only by answering its one question.
 
@@ -78,7 +79,7 @@ The ownership rules are the write gate's. A kind the operator owns is `redirect`
 
 ## The judge line
 
-The line is one of `Judge: not enabled.`, `Judge: not asked.`, `Judge: pass.`, `Judge: warn (concerns: ...).` or `Judge: escalate (concerns: ...), because <class>.` The optional [risk judge](verifier.md#risk-judge) is off unless `config/verifier.json` switches it on. The file is read from the folder that holds the `config/` folder of `--config`. The judge sees validated fields only (kind, name, namespace, environment, line counts and your `--summary`), never the manifest text.
+The line is one of `Judge: not enabled.`, `Judge: not asked.`, `Judge: pass.`, `Judge: warn (concerns: ...).` or `Judge: escalate (concerns: ...), because <class>.` The optional [risk judge](verifier.md#risk-judge) is off unless `config/verifier.json` switches it on. The file is `config/verifier.json` under the harness root, the folder that holds `src/`, or under the folder named by `--root`. That is the file the verifier launcher and the MCP bridge read, and `--config` does not change it. A missing file means off, and a file that cannot be parsed is a usage error. The judge sees validated fields only (kind, name, namespace, environment, line counts and your `--summary`), never the manifest text.
 
 A `warn` stays a warning and the word stays `allow`. An `escalate`, or a judge that did not answer (unreachable, too slow, a refused answer), changes `allow` to `ask`: the patch is shown with the line `A person must confirm this patch before it is used.` and nothing is created unless a person approves at a terminal. The judge cannot change `deny`, `redirect` or `block`. Its rationale is model text: it is shown labelled as untrusted, and a rationale that names a command is withheld.
 
@@ -92,7 +93,7 @@ Approve: write the proposal files to <outbox>/proposals/<12 hex> and create the 
 
 Only `y` or `yes` approves. Any other answer, an empty answer and a closed input mean no. Without a terminal there is nobody to ask, and the text says `Not created: no person was at the terminal to approve it.` No flag, variable or piped input answers for a person.
 
-- **The bundle** is the folder `<outbox>/proposals/<first 12 hex digits of the id>/` (mode 0700) with three files (mode 0600): `proposal.json` (the same facts as `--json`, without the manifest and diff), `manifest.yaml` and `change.diff`. A folder that already exists is a usage error.
+- **The bundle** is the folder `<outbox>/proposals/<first 12 hex digits of the id>/` (mode 0700) with three files (mode 0600): `proposal.json` (the same facts as `--json`, without the manifest and diff), `manifest.yaml` and `change.diff`. A folder that already exists is a usage error. A `proposals` folder or a bundle folder that is a symbolic link is refused, so nothing is written through a link: the answer is `Not created: the proposal folder could not be written.` and exit 1.
 - **The branch** is one local commit on a new branch of the clone, with the proposed bytes at `--path`. It is made with Git plumbing and a temporary index: the working tree, the real index and the current branch are never touched. Its parent is `HEAD`, and it is refused when `HEAD` moved after the proposal was read or when the branch already exists. The commit message holds the proposal id. Nothing is pushed.
 
 The audit line is written before any of this. An approval that cannot be recorded in the audit log creates nothing.
@@ -117,14 +118,14 @@ node src/cli.mjs propose --cluster demo --config config/clusters.example.json \
   --file proposed.yaml --base current.yaml --path clusters/demo/events.yaml
 ```
 
-With the verifier running, the output reads:
+The ownership dates in `config/clusters.example.json` are fixed and the default evidence age is 30 days, so once the `demo` record is stale the same command prints `deny` until you renew `verifiedAt` in your own copy. Your own config needs a fresh `demo` ownership block that says `gitopsManaged: true`. The output below is from a real run against the pinned service, with the verifier running:
 
 ```text
 allow: The proposed manifest passed the verifier. The patch below is for review. Nothing was applied and nothing was written.
 Proposal: sha256:0480119a667e73d0c0ba259db2dee7bdfbedd2d6b63901772484f5e6716f7bdc
 Environment: demo (GitOps controller: argocd)
 Targets: KafkaTopic events (namespace kafka)
-Verifier: check_manifest, mutation gitops-commit, verdict pass, claim status observed. This does not grant a write.
+Verifier: check_manifest, mutation gitops-commit, verdict pass, claim status cited. This does not grant a write.
 Judge: not enabled.
 
 Manifest (clusters/demo/events.yaml):
@@ -157,7 +158,7 @@ With the verifier stopped, the same command prints `block: The verifier did not 
 
 - It checks one thing: the verifier's `check_manifest` on the proposal gate. It does not render Argo CD or Helm output, does not diff against the cluster, and does not know whether the pull request will merge or sync.
 - It proposes whole files. A multi-document file is `block`, and so is a file with a credential or a `Secret`.
-- A document is identified by a strict reader of its top level, not a YAML parser. A file it cannot read with certainty is `block`.
+- A document is identified by a strict reader of its top level, not a YAML parser. A file it cannot read with certainty is `block`. It refuses text a YAML parser would break or join differently: a carriage return that is not part of a line ending, U+0085, U+2028 or U+2029, any other control character except tab and line feed, and a byte order mark anywhere but the very start. It also looks at every line that is not blank or a comment, at any indentation. It strips the leading spaces, then any sequence markers (`-`), an optional `?` or `:` indicator, an optional key (a quoted key that closes on the line, or a plain key up to a `:` followed by white space or the end of the line), and any tags and anchors. If what remains starts with `"`, `'`, `[` or `{`, that quote or bracket must close on the same line, because a YAML parser lets it run over the lines after it, whatever their indentation. A line inside a block scalar that only looks like an unclosed quote or bracket is refused too: the reader fails closed and does not skip block scalars. A line whose leading white space holds a tab is refused. A block scalar indicator (`|` or `>`) on `apiVersion`, `kind`, `metadata`, `metadata.name` or `metadata.namespace` is refused, and a block scalar on another top-level key is ordinary YAML and is allowed when its lines read as plain text. The verifier's own parser is the second check, so a file the reader accepts is still parsed again there.
 - Only Strimzi and Argo CD manifests are proposed. A Helm values file, a `ConfigMap` or any other kind is `block`.
 - It does not open a pull request, push, or read a remote. The branch is local, and the person who approves it publishes it.
 - The reply review treats a manifest pasted into a chat reply as a live manifest, and the pinned service does not pass that on the reply path. An agent therefore hands the operator the command and the proposal id, and not the patch.

@@ -102,4 +102,8 @@ try {
   audited = { failed: true };
   answer("deny", `Kafka SRE write gate could not decide, so the call was refused: ${error.message}`);
 }
+// The answer is already written. recordAudit gives up after its own bound, and a
+// write stuck in the system (a hung mount) could still hold the process open, so
+// the process ends once what was written has been flushed.
 await writeAudit(event, audited);
+process.stderr.write("", () => process.stdout.write("", () => process.exit(0)));

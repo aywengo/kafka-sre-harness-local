@@ -463,9 +463,10 @@ async function main() {
   slack [--config config/clusters.json] [--slack-config config/slack.json] [--state .state/slack.json] [--no-llm] [--watch] [--max-retries 0|1|2]
   gate [--config config/clusters.json] [--audit outbox/audit] -- kubectl get kafka -n kafka
   propose --cluster demo --file proposed.yaml [--base current.yaml] [--path <path in the GitOps repository>] [--summary "<one line>"]
-                      [--config config/clusters.json] [--json] [--bundle] [--repo <local clone> --branch <new branch>] [--outbox outbox] [--audit outbox/audit]
+                      [--config config/clusters.json] [--json] [--bundle] [--repo <local clone> --branch <new branch>] [--outbox outbox] [--audit outbox/audit] [--root <harness root>]
                       checks a Strimzi or Argo CD manifest with the verifier and prints it with a Git diff; it applies nothing and publishes nothing,
-                      and --bundle or --repo/--branch make files or a local branch only when a person answers yes at the terminal
+                      and --bundle or --repo/--branch make files or a local branch only when a person answers yes at the terminal;
+                      the optional judge is read from config/verifier.json under the harness root, or under --root, as the launcher reads it
   memory [show|flag|curate|accept|dismiss|decision|agent|notes] [--memory memory]
   memory agent --add "..." [--environment stg] [--until YYYY-MM-DD | --days N]   a note, optionally for a few days only
   memory notes [list [--state open|expired|archived|promoted|all] [--environment e] [--expiring [N]]]
@@ -532,8 +533,12 @@ Real routes stay in config/clusters.json and config/schedules.json.
     // The clock is the real one, as for gate. The one yes or no is asked only at a terminal, and no flag answers it.
     const args = proposeArgs(flags);
     const confirm = terminalConfirm({ input: process.stdin, output: process.stdout, prompt: args.json ? process.stderr : process.stdout });
+    // The judge file is config/verifier.json under the harness root (the folder that holds src/), or under --root,
+    // the same file the launcher reads. It is not derived from --config.
+    const harnessRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
     const result = await runProposal(args, {
       now: new Date(),
+      judgeRoot: args.root ? path.resolve(args.root) : harnessRoot,
       env: process.env,
       confirm: confirm ?? undefined,
       out: (chunk) => process.stdout.write(chunk),

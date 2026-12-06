@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
-import { appendFile, mkdir } from "node:fs/promises";
+import { constants } from "node:fs";
+import { mkdir, open } from "node:fs/promises";
 import path from "node:path";
 import { ONTOLOGY_PIN } from "./ontology-pin.mjs";
 import { scrubText } from "./scrub.mjs";
@@ -252,6 +253,16 @@ export function guardRecord(record) {
   };
 }
 
+// The longest recordAudit waits for a write. A write that never returns (a hung
+// mount) is then a failed write, so no caller waits on it for ever.
+const AUDIT_TIMEOUT_MS = 2000;
+
+// Append only, never follow a symlink, and never block on a named pipe: with
+// O_NONBLOCK an open for writing on a pipe with no reader fails at once. A flag a
+// platform lacks counts as zero.
+const OPEN_FLAGS = (constants.O_WRONLY ?? 0) | (constants.O_APPEND ?? 0) | (constants.O_CREAT ?? 0)
+  | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0);
+
 async function writeRecord(dir, record, now) {
   if (typeof dir !== "string" || dir === "") throw new Error("The audit directory is not set.");
   // The parents (the outbox, where reports land) keep the default mode. Only the
@@ -262,10 +273,17 @@ async function writeRecord(dir, record, now) {
   } catch (error) {
     if (error?.code !== "EEXIST") throw error;
   }
-  await appendFile(auditFile(dir, now), `${JSON.stringify(record)}\n`, { encoding: "utf8", mode: 0o600, flag: "a" });
+  const handle = await open(auditFile(dir, now), OPEN_FLAGS, 0o600);
+  try {
+    // Only a regular file is written to: not a pipe, a socket, a device or a directory.
+    if (!(await handle.stat()).isFile()) throw new Error("The audit file is not a regular file.");
+    await handle.appendFile(`${JSON.stringify(record)}\n`, "utf8");
+  } finally {
+    await handle.close();
+  }
 }
 
-// One line, one appendFile call, in append mode. Throws when it cannot write.
+// One line, written through one handle in append mode. Throws when it cannot write.
 export async function appendAudit(dir, fields, now = new Date()) {
   const record = buildAuditRecord(fields, now);
   await writeRecord(dir, record, now);
@@ -273,15 +291,28 @@ export async function appendAudit(dir, fields, now = new Date()) {
 }
 
 // Never throws. A failed write is { ok: false } and changes nothing else: the
-// caller keeps its gate word, its exit code and its output.
-export async function recordAudit(dir, fields, now = new Date()) {
+// caller keeps its gate word, its exit code and its output. The whole write is
+// bounded by a timer. options: { timeoutMs, write } let a test shorten the bound
+// or replace the writer.
+export async function recordAudit(dir, fields, now = new Date(), options = {}) {
   let record = null;
+  let timer = null;
   try {
     record = buildAuditRecord(fields, now);
-    await writeRecord(dir, record, now);
+    const write = typeof options?.write === "function" ? options.write : writeRecord;
+    const limit = Number.isFinite(options?.timeoutMs) && options.timeoutMs > 0 ? options.timeoutMs : AUDIT_TIMEOUT_MS;
+    const bound = new Promise((_, reject) => {
+      timer = setTimeout(() => reject(new Error("The audit write timed out.")), limit);
+    });
+    const work = Promise.resolve().then(() => write(dir, record, now));
+    // If the timer wins, a later failure of the write has nobody to tell.
+    work.catch(() => undefined);
+    await Promise.race([work, bound]);
     return { ok: true, record };
   } catch {
     return { ok: false, record };
+  } finally {
+    clearTimeout(timer);
   }
 }
 

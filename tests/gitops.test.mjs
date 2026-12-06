@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { existsSync } from "node:fs";
-import { mkdir, readFile, stat, writeFile } from "node:fs/promises";
+import { lstat, mkdir, readFile, readdir, stat, symlink, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { PassThrough } from "node:stream";
 import test from "node:test";
@@ -12,6 +12,9 @@ import {
   apiGroup,
   auditFields,
   branchNameOk,
+  bundleDirectory,
+  bundleFree,
+  createBundle,
   decideProposal,
   inspectRepo,
   ownedKind,
@@ -519,7 +522,7 @@ test("the flags are checked before anything is read", () => {
   const args = proposeArgs(ok);
   assert.deepEqual({ ...args }, {
     cluster: "demo", file: "proposed.yaml", base: undefined, path: "proposed.yaml", summary: undefined, config: "config/clusters.json",
-    repo: undefined, branch: undefined, outbox: "outbox", audit: undefined, json: false, bundle: false,
+    repo: undefined, branch: undefined, outbox: "outbox", audit: undefined, root: undefined, json: false, bundle: false,
   });
   assert.equal(proposeArgs({ ...ok, file: "some/dir/topic.yaml" }).path, "topic.yaml");
   assert.equal(proposeArgs({ ...ok, json: true, bundle: true }).json, true);
@@ -578,6 +581,121 @@ test("the scanner reads the top level of each document and nothing else", () => 
   assert.equal(scanDocuments(nested).documents[0].name, "right");
   const onlyNested = "apiVersion: v1\nkind: ConfigMap\nmetadata:\n  labels:\n    name: wrong\n";
   assert.ok(scanDocuments(onlyNested).problem);
+});
+
+// ---- what a YAML parser would read differently
+
+const BOM = String.fromCharCode(0xfeff);
+const HEAD = "apiVersion: kafka.strimzi.io/v1beta2\n";
+const TAIL = "metadata:\n  name: t1\n";
+const SHOWN_AS_TOPIC = `${HEAD}note: "x\nkind: KafkaTopic\nend: y"\n${TAIL}x: y\u0085kind: PersistentVolumeClaim\n`;
+
+test("the scanner refuses text a YAML parser would break or join differently", () => {
+  const refused = {
+    "the reviewer's example (U+0085 and a quote that runs over)": SHOWN_AS_TOPIC,
+    "a lone carriage return": `${HEAD}${TAIL}kind: KafkaTopic\rkind: PersistentVolumeClaim\n`,
+    "a lone carriage return at the end": `${topic(6).trimEnd()}\r`,
+    "U+0085": `${topic(6)}x: y\u0085z: 1\n`,
+    "U+2028": `${topic(6)}x: y${String.fromCharCode(0x2028)}z: 1\n`,
+    "U+2029": `${topic(6)}x: y${String.fromCharCode(0x2029)}z: 1\n`,
+    "a byte order mark inside the text": `${topic(6)}x: ${BOM}y\n`,
+    "a second byte order mark at the start": `${BOM}${BOM}${topic(6)}`,
+    "a byte order mark at the start of a later document": `${topic(6)}---\n${BOM}${topic(3, { name: "b" })}`,
+    "a quote that opens on an indented line": `${HEAD}note:\n  "x\nkind: KafkaTopic\n${TAIL}end: y"\n`,
+    "a quote opened deeper": `${HEAD}${TAIL}spec:\n  a: "x\nkind: KafkaTopic\nend: y"\n`,
+    "a quote in a sequence item": `${HEAD}${TAIL}spec:\n  - "x\nkind: KafkaTopic\nend: y"\n`,
+    "a quote in a nested sequence item": `${HEAD}${TAIL}spec:\n  - - "x\nkind: KafkaTopic\nend: y"\n`,
+    "a quote after a sequence marker and a key": `${HEAD}${TAIL}spec:\n  - name: "x\nkind: KafkaTopic\nend: y"\n`,
+    "a single quote on a bare value line": `${HEAD}${TAIL}spec:\n  'x\nkind: KafkaTopic\nend: y'\n`,
+    "a flow sequence opened on an indented line": `${HEAD}${TAIL}spec:\n  a: [x\nkind: KafkaTopic\nend: y]\n`,
+    "a flow mapping opened on an indented line": `${HEAD}${TAIL}spec:\n  a: {x: 1\nkind: KafkaTopic\nend: y}\n`,
+    "a flow sequence in a sequence item": `${HEAD}${TAIL}spec:\n  - [x\nkind: KafkaTopic\nend: y]\n`,
+    "a quoted key whose value does not close": `${HEAD}${TAIL}spec:\n  "a b": "x\nkind: KafkaTopic\nend: y"\n`,
+    "a tagged value that does not close": `${HEAD}${TAIL}spec:\n  note: !!str "x\nkind: KafkaTopic\nend: y"\n`,
+    "a quote that does not close inside a block scalar (fails closed)": `${HEAD}${TAIL}description: |\n  "unclosed\n  text\n`,
+    "a tab-indented line": `${HEAD}${TAIL}spec:\n\ta: b\n`,
+    "a tab after spaces": `${HEAD}${TAIL}spec:\n  \ta: b\n`,
+    "a NUL": `${topic(6)}x: y\u0000\n`,
+    "a vertical tab": `${topic(6)}x: y\u000b\n`,
+    "an escape character": `${topic(6)}x: y\u001b\n`,
+    "a form feed": `${topic(6)}x: y\u000c\n`,
+    "a C1 control": `${topic(6)}x: y\u0090\n`,
+    "a double quote that does not close": `${HEAD}${TAIL}note: "abc\nkind: KafkaTopic"\n`,
+    "a single quote that does not close": `${HEAD}${TAIL}note: 'abc\nkind: KafkaTopic'\n`,
+    "a flow sequence that does not close": `${HEAD}${TAIL}note: [a, b\nkind: KafkaTopic]\n`,
+    "a flow mapping that does not close": `${HEAD}${TAIL}note: {a: b\nkind: KafkaTopic}\n`,
+    "a flow collection with a comment before its closer": `${HEAD}${TAIL}note: [a, # b]\n`,
+    "a quote that does not close in metadata": `${HEAD}metadata:\n  name: t1\n  note: "abc\n  kind: x"\n`,
+    "a flow collection that does not close in metadata": `${HEAD}metadata:\n  name: t1\n  labels: {a: b\n  c: d}\n`,
+    "a quoted name that does not close": `${HEAD}metadata:\n  name: "t1\nkind: KafkaTopic"\n`,
+    "a block scalar for the kind": `${HEAD}kind: |\n  KafkaTopic\n${TAIL}`,
+    "a block scalar for the api version": `apiVersion: >\n  kafka.strimzi.io/v1\nkind: KafkaTopic\n${TAIL}`,
+    "a block scalar for metadata": `${HEAD}kind: KafkaTopic\nmetadata: |\n  name: t1\n`,
+    "a block scalar for the name": `${HEAD}kind: KafkaTopic\nmetadata:\n  name: |\n    t1\n`,
+    "a block scalar for the namespace": `${HEAD}kind: KafkaTopic\nmetadata:\n  name: t1\n  namespace: >\n    kafka\n`,
+  };
+  for (const [label, text] of Object.entries(refused)) {
+    const scanned = scanDocuments(text);
+    assert.ok(scanned.problem, label);
+    assert.equal(scanned.documents, undefined, label);
+  }
+});
+
+test("the scanner still reads ordinary manifests: flow values, quotes, comments, block scalars, CRLF and a leading BOM", () => {
+  const events = { apiVersion: "kafka.strimzi.io/v1", kind: "KafkaTopic", name: "events", namespace: "kafka" };
+  const base = "apiVersion: kafka.strimzi.io/v1\nkind: KafkaTopic\nmetadata:\n  name: events\n  namespace: kafka\n";
+  const reads = {
+    "an empty flow mapping": `${base}spec: {}\n`,
+    "an empty flow sequence": `${base}spec: []\n`,
+    "a flow mapping with a comment": `${base}spec: {a: b, c: [d, e]} # note\n`,
+    "a flow sequence with a quoted bracket": `${base}args: [a, "b]", 'c}']\n`,
+    "a one-line double quote with a comment": `${base}note: "a b" # c\n`,
+    "a one-line double quote with an escaped quote": `${base}note: "a \\" b"\n`,
+    "a one-line single quote with a doubled quote": `${base}note: 'it''s'\n`,
+    "a block scalar on another top-level key": `${base}description: |\n  first line\n  it's ordinary text\n  second\nspec: {}\n`,
+    "one-line quoted values at any depth": `${base}spec:\n  a: "x"\n  b:\n    c: 'y' # z\n    d:\n      "e": "f"\n`,
+    "a one-line quoted sequence item": `${base}spec:\n  - "a"\n  - 'b'\n  - - "c"\n`,
+    "a flow sequence of quoted values": `${base}spec:\n  args: ["a", "b"]\n`,
+    "an apostrophe inside a plain scalar": `${base}note: it's fine\n`,
+    "a URL value": `${base}spec:\n  repoURL: https://git.example.com/demo/gitops.git\n`,
+    "a key with dots and a slash": `${base}spec:\n  strimzi.io/cluster: my-cluster\n`,
+    "a tagged one-line value": `${base}note: !!str "x"\n`,
+    "a folded block scalar on another top-level key": `${base}description: >-\n  first\n  second\n`,
+    "a quoted value and a flow value in metadata": `${base}  labels: {a: b}\n  note: "x y" # z\n`,
+    "comments and blank lines": `# top\n\n${base}# end\n`,
+    "CRLF line endings": base.replaceAll("\n", "\r\n"),
+    "a leading byte order mark": `${BOM}${base}`,
+    "a tab in a value": `${base}note: a\tb\n`,
+  };
+  for (const [label, text] of Object.entries(reads)) {
+    const scanned = scanDocuments(text);
+    assert.equal(scanned.problem, undefined, `${label}: ${scanned.problem}`);
+    assert.deepEqual(scanned.documents, [events], label);
+  }
+});
+
+test("a file a YAML parser would read as another kind is blocked: no request, no patch", async () => {
+  await withFixture({ kind: "pass" }, async (fixture, verifier) => {
+    const lone = `${HEAD}${TAIL}note: x\rkind: PersistentVolumeClaim\nkind: KafkaTopic\n`;
+    const indented = "apiVersion: kafka.strimzi.io/v1\nnote:\n  \"x\nkind: KafkaTopic\nmetadata:\n  name: t1\nend: y\"\n";
+    const deeper = `${HEAD}${TAIL}spec:\n  a: "x\nkind: KafkaTopic\nend: y"\n`;
+    const sequence = `${HEAD}${TAIL}spec:\n  - "x\nkind: KafkaTopic\nend: y"\n`;
+    const flow = `${HEAD}${TAIL}spec:\n  a: [x\nkind: KafkaTopic\nend: y]\n`;
+    const brace = `${HEAD}${TAIL}spec:\n  a: {x: 1\nkind: KafkaTopic\nend: y}\n`;
+    const quotedKey = `${HEAD}${TAIL}spec:\n  "a b": "x\nkind: KafkaTopic\nend: y"\n`;
+    const tagged = `${HEAD}${TAIL}spec:\n  note: !!str "x\nkind: KafkaTopic\nend: y"\n`;
+    const tabbed = `${HEAD}${TAIL}spec:\n\ta: b\n`;
+    for (const [label, proposed] of [["U+0085", SHOWN_AS_TOPIC], ["a lone CR", lone], ["an indented quote", indented], ["a deeper quote", deeper], ["a sequence item", sequence],
+      ["a flow sequence", flow], ["a flow mapping", brace], ["a quoted key", quotedKey], ["a tagged value", tagged], ["a tab-indented line", tabbed]]) {
+      const decision = await decide({ proposed, base: null }, verifier);
+      assert.equal(decision.word, "block", label);
+      assert.equal(decision.stage, "unreadable", label);
+      assert.equal(decision.verified, false, label);
+      assert.equal(decision.patch, null, label);
+      assertNotShown(decision, [], label);
+    }
+    assert.equal(fixture.requests.length, 0, "the verifier was not asked");
+  });
 });
 
 // ---- the output
@@ -761,8 +879,9 @@ test("a usage error exits non-zero before anything is sent or written, and its m
     await writeFile(path.join(w.dir, "long.yaml"), `${"# padding\n".repeat(MAX_CHARS / 10 + 10)}${topic(6)}`);
     await writeFile(path.join(w.dir, "same.yaml"), topic(6));
     const cases = {
-      "no --cluster": ["propose", "--file", w.proposed],
-      "no --file": ["propose", "--cluster", "demo"],
+      "no --cluster": ["propose", "--root", w.dir, "--file", w.proposed],
+      "no --file": ["propose", "--root", w.dir, "--cluster", "demo"],
+      "--root without a value": ["propose", ...argvOf(w.flags({ root: null })), "--root"],
       "a file that is not there": ["propose", ...argvOf(w.flags({ file: path.join(w.dir, "absent.yaml") }))],
       "a directory for --file": ["propose", ...argvOf(w.flags({ file: w.dir }))],
       "a NUL in the file": ["propose", ...argvOf(w.flags({ file: path.join(w.dir, "nul.yaml") }))],
@@ -814,9 +933,43 @@ test("a usage error exits non-zero before anything is sent or written, and its m
   });
 });
 
+test("the judge file is config/verifier.json under --root, and --config in another folder does not change that", async () => {
+  await withFixture({ kind: "pass" }, async (fixture) => {
+    const env = { KAFKA_SRE_VERIFIER_URL: fixture.url, KAFKA_SRE_VERIFIER_TIMEOUT_MS: "5000" };
+    const plain = await cliWorkspace("cli-root-plain");
+    const broken = await cliWorkspace("cli-root-broken", { judge: "{ not json" });
+    // The environments file sits in the folder with the broken judge file, and --root names the plain one: no judge file, so off.
+    const off = await runCli(["propose", ...argvOf(plain.flags({ config: broken.config }))], { env });
+    assert.equal(off.code, 0, off.stderr);
+    assert.match(off.stdout, /^allow: /);
+    assert.match(off.stdout, /Judge: not enabled\./);
+    // The environments file sits in the plain folder, and --root names the one whose judge file cannot be parsed.
+    const refused = await runCli(["propose", ...argvOf(plain.flags({ root: broken.dir }))], { env });
+    assert.notEqual(refused.code, 0);
+    assert.equal(refused.stdout, "");
+    assert.match(refused.stderr, /verifier\.json is not valid JSON/);
+    // A root with no judge file at all is off, as a missing file always was.
+    const empty = await temp("cli-root-empty");
+    const missing = await runCli(["propose", ...argvOf(plain.flags({ root: empty }))], { env });
+    assert.equal(missing.code, 0, missing.stderr);
+    assert.match(missing.stdout, /Judge: not enabled\./);
+    // The library does not guess a root from --config: with no judgeRoot and no judgeConfig the judge is off.
+    const library = await runProposal(broken.args({ root: broken.dir }), { now: new Date(), env: {}, verifier: { baseUrl: fixture.url, timeoutMs: 2000 } });
+    assert.equal(library.word, "allow");
+    assert.equal(library.decision.judge.enabled, false);
+    // A judgeRoot reads that root.
+    await assert.rejects(runProposal(broken.args(), { now: new Date(), env: {}, judgeRoot: broken.dir, verifier: { baseUrl: fixture.url, timeoutMs: 2000 } }), /verifier\.json is not valid JSON/);
+    // --root takes no empty value.
+    assert.throws(() => proposeArgs({ cluster: "demo", file: "x.yaml", root: true }), /--root needs a value/);
+    assert.throws(() => proposeArgs({ cluster: "demo", file: "x.yaml", root: "" }), /--root needs a value/);
+    assert.equal(proposeArgs({ cluster: "demo", file: "x.yaml", root: "r" }).root, "r");
+  });
+});
+
 test("the help text lists the command, and a command line of the harness is not in it", async () => {
   const help = await runCli(["help"]);
   assert.equal(help.code, 0);
+  assert.match(help.stdout, /\[--root <harness root>\]/);
   assert.match(help.stdout, /\n {2}propose --cluster demo --file proposed\.yaml /);
   assert.match(help.stdout, /--repo <local clone> --branch <new branch>/);
   assert.equal(/git push/.test(help.stdout), false);
@@ -1149,6 +1302,32 @@ test("with a yes, --bundle writes three files in a folder named by the id, 0700 
     const shown = await runProposal(w.args({}), { now: NOW, env: {}, verifier });
     assert.equal(shown.exitCode, 0);
     assert.equal(shown.word, "allow");
+  });
+});
+
+test("a proposals folder that is a symlink gets nothing written through it, and a symlink at the bundle path is taken", async () => {
+  await withFixture({ kind: "pass" }, async (fixture, verifier) => {
+    const w = await workspace("bundle-link", { proposed: MARKED, base: MARKED_BASE });
+    const elsewhere = await temp("bundle-link-target");
+    await mkdir(w.outbox, { recursive: true });
+    await symlink(elsewhere, path.join(w.outbox, "proposals"));
+    const result = await runProposal(w.args({ bundle: true }), { now: NOW, env: {}, verifier, confirm: async () => true });
+    assert.equal(result.exitCode, 1);
+    assert.equal(result.created.bundle, null);
+    assert.match(result.stdout, /Not created: the proposal folder could not be written\./);
+    assert.deepEqual(await readdir(elsewhere), [], "nothing was written through the link");
+    assert.equal((await lstat(path.join(w.outbox, "proposals"))).isSymbolicLink(), true);
+
+    // A symlink at the bundle path is taken, whatever it points at, and is not written through either.
+    const id = result.decision.id;
+    const second = await workspace("bundle-link-dir", { proposed: MARKED, base: MARKED_BASE });
+    const target = await temp("bundle-link-dir-target");
+    await mkdir(path.join(second.outbox, "proposals"), { recursive: true });
+    await symlink(path.join(target, "absent"), bundleDirectory(second.outbox, id));
+    assert.equal(await bundleFree(second.outbox, id), false);
+    await assert.rejects(createBundle({ outbox: second.outbox, id, files: { "a.txt": "x" } }));
+    assert.deepEqual(await readdir(target), []);
+    assert.equal(await bundleFree(w.dir, id), true, "a path with nothing at it is free");
   });
 });
 

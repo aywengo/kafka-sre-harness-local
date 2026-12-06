@@ -86,7 +86,7 @@ If a record cannot be written, the decision, the exit code and the output stay a
 
 ## Append-only and local
 
-The writer opens the file in append mode and writes one line with one call. The module has no function that rewrites, truncates, renames or deletes a file. Nothing is sent anywhere. Rotate or remove old months yourself; the harness will not.
+The writer opens the file in append mode, without following a symbolic link and without waiting on a named pipe, checks that it is a regular file, and writes one line through that handle. A named pipe, a socket, a device, a directory or a symbolic link at the month path is not written, and the record counts as not written. The whole write is bounded by a timer of 2000 ms, so a write that never returns (a hung mount) is also not written, and the caller goes on. The Claude Code hook ends once that bound has passed. The module has no function that rewrites, truncates, renames or deletes a file. Nothing is sent anywhere. Rotate or remove old months yourself; the harness will not.
 
 Read it as one JSON object per line:
 

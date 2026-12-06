@@ -122,7 +122,8 @@ export async function workspace(label, { proposed = topic(6), base = topic(3), v
     ...files,
     // The flags of a run, as the CLI parses them, with the defaults of this workspace.
     flags(extra = {}) {
-      const flags = { cluster: "demo", file: files.proposed, config: files.config, outbox: files.outbox, audit: files.audit, path: PATH_IN_REPO, ...extra };
+      // --root is the workspace, so a run through the CLI reads this workspace's judge file (or none) and never the developer's own.
+      const flags = { cluster: "demo", file: files.proposed, config: files.config, outbox: files.outbox, audit: files.audit, path: PATH_IN_REPO, root: dir, ...extra };
       if (base !== null && extra.repo === undefined && extra.base === undefined) flags.base = files.base;
       for (const key of Object.keys(flags)) if (flags[key] === null) delete flags[key];
       return flags;

@@ -11,7 +11,7 @@
 // asks, records the audit line and only then writes.
 
 import { execFile } from "node:child_process";
-import { chmod, mkdir, mkdtemp, rm, stat, readFile, writeFile } from "node:fs/promises";
+import { chmod, lstat, mkdir, mkdtemp, rm, stat, readFile, writeFile } from "node:fs/promises";
 import { devNull, tmpdir } from "node:os";
 import path from "node:path";
 import { createInterface } from "node:readline";
@@ -105,6 +105,7 @@ export function proposeArgs(flags) {
     branch: text("branch"),
     outbox: text("outbox") ?? "outbox",
     audit: text("audit"),
+    root: text("root"),
     json: bare("json"),
     bundle: bare("bundle"),
   };
@@ -226,9 +227,117 @@ function readDocument(lines) {
   return { apiVersion, kind, name, namespace };
 }
 
+// A YAML parser breaks a line on more than a line feed and lets a quoted value or a flow collection run
+// over several lines, so a file can show this scanner one kind and a parser another. Text that could
+// do that is refused before it is read, and the verifier's own parser is the second check.
+const LONE_CR = /\r(?!\n)/;
+// The byte order mark, from its code point so that the source holds no invisible character.
+const BOM = String.fromCharCode(0xfeff);
+const BOM_AT_START = new RegExp(`^${BOM}`);
+// U+0085 is a C1 control and is refused with them. U+2028 and U+2029 are built from their code points.
+const UNICODE_BREAK = new RegExp(`[${String.fromCharCode(0x2028, 0x2029)}]`);
+// A C0 control other than tab, line feed and the carriage return of a CRLF pair.
+const C0_CONTROL = /[\u0000-\u0008\u000b\u000c\u000e-\u001f]/;
+const C1_CONTROL = /[\u0080-\u009f]/;
+
+function oddCharacters(text) {
+  if (LONE_CR.test(text)) return "The file holds a carriage return that is not part of a line ending.";
+  if (UNICODE_BREAK.test(text)) return "The file holds a line separator (U+0085, U+2028 or U+2029) that a YAML parser reads as a line break.";
+  if (C0_CONTROL.test(text) || C1_CONTROL.test(text)) return "The file holds a control character.";
+  if (text.includes(BOM)) return "The file holds a byte order mark that is not at its start.";
+  return null;
+}
+
+// True when a value that starts with [ or { closes on its own line (a trailing comment is fine).
+function flowClosed(value) {
+  const stack = [];
+  let quote = null;
+  for (let index = 0; index < value.length; index += 1) {
+    const char = value[index];
+    if (quote) {
+      if (quote === '"' && char === "\\") index += 1;
+      else if (char === quote) {
+        if (quote === "'" && value[index + 1] === "'") index += 1;
+        else quote = null;
+      }
+    } else if (char === '"' || char === "'") {
+      quote = char;
+    } else if (char === "[" || char === "{") {
+      stack.push(char === "[" ? "]" : "}");
+    } else if (char === "]" || char === "}") {
+      if (stack.pop() !== char) return false;
+      if (stack.length === 0) return /^[ \t]*(?:#.*)?$/.test(value.slice(index + 1));
+    } else if (char === "#" && (index === 0 || /[ \t]/.test(value[index - 1]))) {
+      return false;
+    }
+  }
+  return false;
+}
+
+// Whether a value on a key line ends on that line: a quote that opens must close, and so must a flow collection.
+function endsOnItsLine(rest) {
+  const value = String(rest ?? "").trim();
+  if (value.startsWith('"')) return /^"(?:[^"\\]|\\.)*"[ \t]*(?:#.*)?$/.test(value);
+  if (value.startsWith("'")) return /^'(?:[^']|'')*'[ \t]*(?:#.*)?$/.test(value);
+  if (value.startsWith("[") || value.startsWith("{")) return flowClosed(value);
+  return true;
+}
+
+const IDENTITY_KEYS = ["apiVersion", "kind", "metadata", "name", "namespace"];
+const MULTILINE_PROBLEM = "A quoted value or a flow collection runs over more than one line, so the file cannot be read with certainty.";
+const TAB_PROBLEM = "A line is indented with a tab, so the file cannot be read with certainty.";
+const CLOSED_DOUBLE_KEY = /^"(?:[^"\\]|\\.)*"[ \t]*:(?:[ \t]+|$)/;
+const CLOSED_SINGLE_KEY = /^'(?:[^']|'')*'[ \t]*:(?:[ \t]+|$)/;
+const PLAIN_KEY = /^.*?:(?:[ \t]+|$)/;
+
+// What a line holds as its value, as far as a YAML parser would start one: after sequence markers, a
+// complex-key indicator, a key, and tags and anchors.
+function valueOfLine(line) {
+  let rest = line.replace(/^ +/, "");
+  while (/^-[ \t]+/.test(rest)) rest = rest.replace(/^-[ \t]+/, "");
+  rest = rest.replace(/^[?:][ \t]+/, "");
+  // A quote or a bracket that opens the line is a value, unless it is a quoted key that closes on the line.
+  const opens = /^["'[{]/.test(rest);
+  const key = CLOSED_DOUBLE_KEY.exec(rest) ?? CLOSED_SINGLE_KEY.exec(rest) ?? (opens ? null : PLAIN_KEY.exec(rest));
+  if (key) rest = rest.slice(key[0].length);
+  while (/^[!&]\S*(?:[ \t]+|$)/.test(rest)) rest = rest.replace(/^[!&]\S*(?:[ \t]+|$)/, "");
+  return rest;
+}
+
+// A fixed sentence when a line of the document could start a quote or a flow collection that does not end
+// on that line, since a parser lets one run over lines at any indentation, or when a line is tab-indented.
+// It looks at every line, a block scalar's too, and refuses what only looks like an unclosed quote: it fails closed.
+// A block scalar on a key that names the document is refused too, as it is not read.
+function runsOver(lines) {
+  const refuse = (name) => `The value of ${name} is a block scalar, so it cannot be read with certainty.`;
+  for (const line of lines) {
+    if (blank(line)) continue;
+    if (/^[ \t]*\t/.test(line)) return TAB_PROBLEM;
+    if (!endsOnItsLine(valueOfLine(line))) return MULTILINE_PROBLEM;
+  }
+  for (let index = 0; index < lines.length; index += 1) {
+    const found = blank(lines[index]) || /^[ \t]/.test(lines[index]) ? null : TOP_KEY.exec(lines[index]);
+    if (!found) continue;
+    const rest = found[2] ?? "";
+    if (IDENTITY_KEYS.includes(found[1]) && /^[|>]/.test(rest.trim())) return refuse(found[1]);
+    if (found[1] === "metadata") {
+      const children = metadataChildren(lines, index);
+      if (!children) continue;
+      for (const [name, value] of children) {
+        if (IDENTITY_KEYS.includes(name) && /^[|>]/.test(value.trim())) return refuse(`metadata.${name}`);
+      }
+    }
+  }
+  return null;
+}
+
 // { documents } or { problem }. The problem is a fixed sentence.
 export function scanDocuments(text) {
-  const lines = String(text).split("\n").map((line) => (line.endsWith("\r") ? line.slice(0, -1) : line));
+  // A byte order mark at the very start is skipped, as a parser skips it.
+  const whole = String(text).replace(BOM_AT_START, "");
+  const odd = oddCharacters(whole);
+  if (odd) return { problem: odd };
+  const lines = whole.split("\n").map((line) => (line.endsWith("\r") ? line.slice(0, -1) : line));
   const groups = [[]];
   for (const line of lines) {
     if (line.startsWith("---")) {
@@ -245,6 +354,8 @@ export function scanDocuments(text) {
   if (held.length > MAX_DOCUMENTS) return { problem: `The file holds more than ${MAX_DOCUMENTS} documents.` };
   const documents = [];
   for (const group of held) {
+    const over = runsOver(group);
+    if (over) return { problem: over };
     const found = readDocument(group);
     if (!found) return { problem: "A document has no apiVersion, kind and metadata.name that can be read at its top level." };
     documents.push(found);
@@ -771,20 +882,29 @@ export function bundleDirectory(outbox, id) {
   return path.join(path.resolve(outbox), "proposals", id.slice("sha256:".length, "sha256:".length + 12));
 }
 
+// A symlink at the bundle path counts as taken, whatever it points at.
 export async function bundleFree(outbox, id) {
   try {
-    await stat(bundleDirectory(outbox, id));
+    await lstat(bundleDirectory(outbox, id));
     return false;
   } catch (error) {
     return error?.code === "ENOENT";
   }
 }
 
+async function realDirectory(dir) {
+  const info = await lstat(dir);
+  if (info.isSymbolicLink() || !info.isDirectory()) throw new Error("Not a real directory.");
+}
+
 // proposal.json, manifest.yaml and change.diff in <outbox>/proposals/<12 hex>/, the folder 0700 and the files 0600.
+// Neither the proposals folder nor the new folder may be a symlink, so nothing is written through a link.
 export async function createBundle({ outbox, id, files }) {
   const dir = bundleDirectory(outbox, id);
   await mkdir(path.dirname(dir), { recursive: true });
+  await realDirectory(path.dirname(dir));
   await mkdir(dir, { mode: 0o700 });
+  await realDirectory(dir);
   await chmod(dir, 0o700);
   const names = Object.keys(files);
   for (const name of names) await writeFile(path.join(dir, name), files[name], { encoding: "utf8", mode: 0o600, flag: "wx" });
@@ -810,12 +930,6 @@ export function terminalConfirm({ input = process.stdin, output = process.stdout
 }
 
 // ---- the command ---------------------------------------------------------------------------------------------
-
-// The judge file sits beside the environments file: config/verifier.json under the folder that holds config/.
-function judgeRootOf(configFile) {
-  const dir = path.dirname(path.resolve(configFile));
-  return path.basename(dir) === "config" ? path.dirname(dir) : dir;
-}
 
 async function readAll(args, options) {
   const read = options.readInput ?? readInputFile;
@@ -849,7 +963,7 @@ function requestedWhat(args) {
 
 // Runs the command: usage checks, the decision, the preview, the one question, the audit line, the writes.
 // args: proposeArgs(flags). options: { now, verifier, env, confirm, out, err, auditDir, readInput,
-// runGit, gitEnv, judgeConfig }. Resolves to { exitCode, word, reason, decision, stdout, created, audit }.
+// runGit, gitEnv, judgeConfig, judgeRoot }. Resolves to { exitCode, word, reason, decision, stdout, created, audit }.
 // A usage error rejects before anything is sent or written.
 export async function runProposal(args, options = {}) {
   const now = options.now instanceof Date ? options.now : new Date();
@@ -864,7 +978,9 @@ export async function runProposal(args, options = {}) {
   const inputs = await readAll(args, options);
   const config = await loadJson(path.resolve(args.config));
   const environments = listEnvironments(config);
-  const judgeConfig = options.judgeConfig ?? await loadRiskJudgeConfig(judgeRootOf(args.config));
+  // The judge file is config/verifier.json under the root the caller names, as the launcher reads it.
+  // A caller that names none gets the judge off. The root is never guessed from --config.
+  const judgeConfig = options.judgeConfig ?? (options.judgeRoot ? await loadRiskJudgeConfig(path.resolve(options.judgeRoot)) : { enabled: false });
   if (args.bundle && !(await bundleFree(args.outbox, proposalId({ base: inputs.base, cluster: args.cluster, path: args.path, proposed: inputs.proposed })))) {
     throw new Error("The proposal folder already exists. Nothing was written.");
   }
