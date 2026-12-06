@@ -208,7 +208,7 @@ What does not:
 - `uvx` fetches the pinned service from GitHub the first time it runs. That is an install, not overlay traffic.
 - Any local process that can reach the loopback port can read overlay text.
 - The service scans overlay files for credentials as a safety net. Credentials do not belong in runbooks.
-- A lookup result is a tool result, so it goes to whatever model drives the session. Pi with a local model keeps it on this machine. Claude Code and OpenCode run a hosted model, so an overlay record that a lookup returns, and a `--cite` report the agent reads, leave the machine with the conversation, the same as a runbook the agent opens from `runbooks/`. Use Pi with a local model when runbooks must not leave.
+- A lookup result is a tool result, so it goes to whatever model drives the session. Pi with a local model keeps it on this machine. Claude Code runs a hosted model, and Pi or OpenCode may be pointed at a hosted one, so an overlay record that a lookup returns, and a `--cite` report the agent reads, leave the machine with the conversation, the same as a runbook the agent opens from `runbooks/`. Use Pi with a local model when runbooks must not leave.
 - The service does not ship the public knowledge bundle. The launcher passes only `--overlay-dir`. A public bundle is served only when you start the service by hand with `--bundle-dir`.
 
 ## Evidence labels

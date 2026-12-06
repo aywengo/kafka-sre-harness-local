@@ -890,6 +890,46 @@ test("model text that holds the sentence gets no paragraph, and --no-llm gets no
   assert.equal(none.markdown.includes("Not restated by the model"), false);
 });
 
+test("a condition of 700 characters outside the basic plane is cut by code points, never inside a pair", async () => {
+  const [record] = citedRecords(lookupEnvelope([overlayRecord({ conditions: ["\u{1F600}".repeat(700)] })]));
+  const [condition] = record.conditions;
+  assert.equal(condition.endsWith(" [cut]"), true);
+  assert.equal(Array.from(condition).length <= 600, true);
+  assert.equal(/[\ud800-\udbff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[\udc00-\udfff]/.test(condition), false, "no lone surrogate");
+  assert.equal(record.heldMore, true);
+});
+
+test("--cite with a value changes nothing for gate, tick and the other commands", async () => {
+  const allowed = await cli(["gate", "kubectl", "get", "pods", "--cite", "x"]);
+  assert.equal(allowed.code, 0, allowed.stderr);
+  assert.match(allowed.stdout, /^allow:/);
+  const denied = await cli(["gate", "kubectl", "delete", "pod", "x", "--cite", "y"]);
+  assert.equal(denied.code, 1);
+  assert.match(denied.stdout, /^deny:/);
+  const separated = await cli(["gate", "--", "kubectl", "get", "pods", "--cite", "x"]);
+  assert.equal(separated.code, 0, separated.stderr);
+  assert.match(separated.stdout, /^allow:/);
+
+  const fixture = await startFixture({ kind: "pass", details: lookupDetails([overlayRecord()]) });
+  try {
+    const dir = await mkdtemp(path.join(tmpdir(), "kafka-sre-ev-tick-"));
+    await writeFile(path.join(dir, "clusters.json"), JSON.stringify({ environments: [{ name: "x", kubeContext: "no-such-context-for-tests" }] }), "utf8");
+    await writeFile(path.join(dir, "schedules.json"), JSON.stringify({ schedules: [{ id: "x-health", cluster: "x", playbook: "strimzi-health", deliver: ["local"], every: "15m" }] }), "utf8");
+    const result = await cli([
+      "tick", "--no-llm", "--cite", "x", "--now", "2026-11-24T12:00:00.000Z",
+      "--config", path.join(dir, "clusters.json"),
+      "--schedules", path.join(dir, "schedules.json"),
+      "--state", path.join(dir, "state.json"),
+      "--outbox", path.join(dir, "outbox"),
+    ], { KAFKA_SRE_VERIFIER_URL: fixture.url });
+    assert.match(result.stderr, /due schedule/, result.stderr);
+    assert.doesNotMatch(result.stderr, /--cite takes no value/);
+    assert.equal(fixture.requests.length, 0);
+  } finally {
+    await fixture.close();
+  }
+});
+
 test("--cite takes no value: any word after it is an error before anything is read", async () => {
   const fixture = await startFixture({ kind: "pass", details: lookupDetails([overlayRecord()]) });
   try {
@@ -901,7 +941,7 @@ test("--cite takes no value: any word after it is an error before anything is re
       assert.match(result.stderr, /--cite takes no value\./, value);
       assert.equal(result.stdout, "", value);
     }
-    const health = await cli(["health", "--cluster", "demo", "--config", "config/clusters.example.json", "--no-llm", "--outbox", outbox, "--cite", "false"], { KAFKA_SRE_VERIFIER_URL: fixture.url });
+    const health = await cli(["health", "--cluster", "demo", "--config", "config/clusters.example.json", "--no-llm", "--outbox", outbox, "--cite", "true"], { KAFKA_SRE_VERIFIER_URL: fixture.url });
     assert.notEqual(health.code, 0);
     assert.match(health.stderr, /--cite takes no value\./);
     assert.equal(fixture.requests.length, 0);

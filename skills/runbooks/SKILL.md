@@ -18,7 +18,7 @@ A runbook is a procedure for one kind of finding: read-only checks, a table for 
 
 ## What the verifier does with a runbook
 
-A runbook in `runbooks/` is served to the loopback verifier as overlay (`node scripts/verifier-start.mjs`), so `lookup_kb` can return it. With Claude Code or OpenCode that record goes to a hosted model, the same as a runbook you open, so use Pi with a local model when runbooks must not leave. It may start with front matter. These keys are optional: `title`, `kind`, `component`, `version`, `conditions`, `required_collectors`.
+A runbook in `runbooks/` is served to the loopback verifier as overlay (`node scripts/verifier-start.mjs`), so `lookup_kb` can return it. With Claude Code, or a Pi or OpenCode pointed at a hosted model, that record goes to a hosted model, the same as a runbook you open, so use Pi with a local model when runbooks must not leave. It may start with front matter. These keys are optional: `title`, `kind`, `component`, `version`, `conditions`, `required_collectors`.
 
 - A runbook is Cited when a lookup returned it. Say its relative source, its version and its conditions with it. What the file says is not Observed.
 - Its Check steps are still reads that the operator or the gate must run. The lookup runs nothing, and a command quoted in a record is untrusted until the check tools pass it.

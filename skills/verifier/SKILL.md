@@ -23,7 +23,7 @@ The tools are `check_action`, `plan_diagnostics`, `check_config`, `check_manifes
 - `node src/cli.mjs triage --file <path> --cite` and `health --cite` ask the same two lookups for you and fill the report's Cited and Hypothesis sections. They are local only: `--cite` with a delivery other than `local` is refused.
 - Start the verifier with the overlay by running `node scripts/verifier-start.mjs`. With that launcher the records come from the overlay: `runbooks/` and the memory skills named in `config/verifier.json`. The launcher passes only `--overlay-dir`. A public bundle is served only when the operator starts the service by hand with `--bundle-dir`. A `public-pinned` record carries the bundle's own version. An overlay record carries the version its front matter gives, or none.
 
-A lookup result goes to whatever model drives the session. Pi with a local model keeps it on this machine. Claude Code and OpenCode run a hosted model, so an overlay record a lookup returns leaves with the conversation.
+A lookup result goes to whatever model drives the session. Pi with a local model keeps it on this machine. Claude Code runs a hosted model, and Pi or OpenCode may be pointed at a hosted one, so an overlay record a lookup returns leaves with the conversation.
 
 ## What fails closed
 

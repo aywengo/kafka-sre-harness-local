@@ -46,8 +46,10 @@ function plainLine(value, max) {
 function conditionLine(value) {
   if (typeof value !== "string") return { text: "", cut: false };
   const line = oneLine(value);
-  if (line.length <= MAX_CONDITION) return { text: line, cut: false };
-  return { text: `${line.slice(0, MAX_CONDITION - CUT_MARK.length).trim()}${CUT_MARK}`, cut: true };
+  // By code points, so a surrogate pair is never split.
+  const points = Array.from(line);
+  if (points.length <= MAX_CONDITION) return { text: line, cut: false };
+  return { text: `${points.slice(0, MAX_CONDITION - CUT_MARK.length).join("").trim()}${CUT_MARK}`, cut: true };
 }
 
 // A collector id is an ontology id. Anything with a space, a quote or a

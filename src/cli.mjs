@@ -205,6 +205,13 @@ function maxRetriesFlag(flags) {
   return flags["max-retries"];
 }
 
+// parseArgs gives a flag the next word that is not a flag, so "--cite false"
+// arrives as the string "false". Only a bare --cite is true. Checked by triage
+// and health only, first, before anything is read.
+function requireBareCite(flags) {
+  if (flags.cite !== undefined && flags.cite !== true) throw new Error("--cite takes no value.");
+}
+
 // --cite asks the loopback verifier and puts overlay text (runbooks, memory
 // skills) in the report. That report stays in the local outbox. Refused before
 // anything is read or called.
@@ -406,9 +413,6 @@ async function runTick(flags) {
 
 async function main() {
   const { cmd, flags, positionals } = parseArgs(process.argv.slice(2));
-  // parseArgs gives a flag the next word that is not a flag, so "--cite false"
-  // arrives as the string "false". Only a bare --cite is true.
-  if (flags.cite !== undefined && flags.cite !== true) throw new Error("--cite takes no value.");
   if (!cmd || cmd === "help" || flags.help) {
     process.stdout.write(`kafka-sre — local read-only Strimzi on-call loop
 
@@ -707,6 +711,7 @@ Real routes stay in config/clusters.json and config/schedules.json.
   }
 
   if (cmd === "triage") {
+    requireBareCite(flags);
     maxRetriesFlag(flags);
     const file = flags.file;
     if (!file) throw new Error("triage needs --file.");
@@ -718,6 +723,7 @@ Real routes stay in config/clusters.json and config/schedules.json.
   }
 
   if (cmd === "health") {
+    requireBareCite(flags);
     maxRetriesFlag(flags);
     if (!flags.cluster) throw new Error("health needs --cluster.");
     const targets = String(flags.deliver || "local").split(",").filter(Boolean);
