@@ -679,7 +679,11 @@ test("the pinned verifier checks command, manifest_yaml, and scope plus config",
     "127.0.0.1",
     "--port",
     "0",
-  ], { detached: true, stdio: ["ignore", "ignore", "pipe"] });
+  ], {
+    detached: true,
+    stdio: ["ignore", "ignore", "pipe"],
+    env: { ...process.env, GIT_TERMINAL_PROMPT: "0" },
+  });
   let stderr = "";
   let settled = false;
   const stop = () => {
