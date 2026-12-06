@@ -1,5 +1,5 @@
 import { FRIENDLY_STYLE } from "./style.mjs";
-import { canRetry, findingNames, namesStill, repairFeedback, requireMaxRetries, strictestVerdict, verificationRecord } from "./verifier-repair.mjs";
+import { canRetry, findingNames, mergeNames, namesStill, repairFeedback, requireMaxRetries, strictestVerdict, verificationRecord } from "./verifier-repair.mjs";
 
 const LOOPBACK = new Set(["127.0.0.1", "localhost", "::1"]);
 
@@ -232,6 +232,7 @@ export async function summarizeWithRepair(packet, options = {}, repair = {}) {
   let current = await review(answer.text);
   const initialVerdict = strictestVerdict(current.checks);
   let retries = 0;
+  let names = [];
   let outcome = "fail-closed";
   for (let attempt = 0; attempt <= maxRetries; attempt += 1) {
     const failing = current.checks.some((check) => check.verdict !== "pass");
@@ -246,7 +247,7 @@ export async function summarizeWithRepair(packet, options = {}, repair = {}) {
     const feedback = repairFeedback(current.checks, { attempt: retries + 1, maxRetries });
     if (!feedback) break;
     retries += 1;
-    const names = findingNames(current.checks);
+    names = mergeNames(names, findingNames(current.checks));
     const next = await summarize(`${packet}\n\n${feedback.text}`, options);
     // A model that did not answer leaves the last reviewed text, which is
     // already quarantined, and the last verdict the verifier gave.

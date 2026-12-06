@@ -12,6 +12,7 @@ import {
   nextRepairStep,
   pendingRepairBanner,
   reviewFailureBanner,
+  withheldRepairBanner,
 } from "../src/verifier-repair.mjs";
 import { startFixture } from "./verifier-fixture.mjs";
 
@@ -272,6 +273,31 @@ describe("nextRepairStep", () => {
     assert.equal(spent.action, "fail-closed");
     assert.deepEqual(spent.record, { maxRetries: 2, retries: 2, initialVerdict: "repair", finalVerdict: "repair", outcome: "fail-closed", timeoutMs: null });
     assert.deepEqual(spent.state, { retries: 2, initialVerdict: "repair", closed: true, names: ["retention.bogus.ms"] });
+  });
+
+  test("repair: names are kept across attempts, distinct, oldest first, cut at 16", () => {
+    const other = { ...plain, findings: [{ code: CODE, rule: RULE, name: "retention.other.ms", alternative: null, redirect_target: null }] };
+    const second = nextRepairStep([other], open(1), 2);
+    assert.equal(second.action, "repair");
+    assert.deepEqual(second.state.names, ["retention.bogus.ms", "retention.other.ms"]);
+    // A name already kept is not added again.
+    const same = nextRepairStep([plain, other], open(1), 2);
+    assert.deepEqual(same.state.names, ["retention.bogus.ms", "retention.other.ms"]);
+    // The first answer's name still counts after the second failed on another name.
+    const third = nextRepairStep([], second.state, 2, { text: "Set retention.bogus.ms to 1 on the topic." });
+    assert.equal(third.action, "fail-closed");
+    assert.equal(third.stillNames, true);
+    assert.deepEqual(third.record, { maxRetries: 2, retries: 2, initialVerdict: "repair", finalVerdict: "repair", outcome: "fail-closed", timeoutMs: null });
+    assert.deepEqual(third.state, { retries: 2, initialVerdict: "repair", closed: true, names: ["retention.bogus.ms", "retention.other.ms"] });
+    // A reply that names neither is withdrawn.
+    assert.equal(nextRepairStep([], second.state, 2, { text: "Leave it alone." }).record.outcome, "withdrawn");
+    // The list never grows past 16, and the oldest names stay.
+    const full = Array.from({ length: 16 }, (_, i) => `retention.k${i}.ms`);
+    const capped = nextRepairStep([other], open(1, "repair", full), 2);
+    assert.equal(capped.action, "repair");
+    assert.deepEqual(capped.state.names, full);
+    const room = nextRepairStep([other], open(1, "repair", full.slice(0, 15)), 2);
+    assert.deepEqual(room.state.names, [...full.slice(0, 15), "retention.other.ms"]);
   });
 
   test("fail-closed: a hard failure, a timeout and a quarantined check are never retried", () => {
@@ -749,6 +775,9 @@ describe("Claude Code Stop hook repair", () => {
       assert.equal(run.stdout.includes(token), false);
       assert.equal(run.stdout.includes("repair attempt"), false);
       assert.equal(run.reason.includes("retention.bogus.ms"), false);
+      assert.ok(run.reason.endsWith(`\n\n${withheldRepairBanner("repair")}`), run.reason);
+      assert.equal(run.reason.includes("Failure mode"), false, "not the malformed-reply banner");
+      for (const never of [token, "The topic is under replicated", "retention", CODE, RULE, "ksre:x/"]) assert.equal(run.reason.includes(never), false, never);
       const rows = await readRows(box.memory);
       assert.equal(rows.length, 1);
       assert.deepEqual(rowShape(rows[0]), { retries: 0, maxRetries: 1, initial: "repair", final: "repair", outcome: "fail-closed" });

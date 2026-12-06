@@ -171,6 +171,17 @@ export function findingNames(checks) {
   return names;
 }
 
+// The names kept so far followed by the new ones not already present, oldest
+// first, cut at 16.
+export function mergeNames(existing, added) {
+  const out = [];
+  for (const name of [...(Array.isArray(existing) ? existing : []), ...(Array.isArray(added) ? added : [])]) {
+    if (out.length >= MAX_FINDINGS) break;
+    if (typeof name === "string" && !out.includes(name)) out.push(name);
+  }
+  return out;
+}
+
 // True when the text holds any of the names as a substring.
 export function namesStill(text, names) {
   if (typeof text !== "string" || !Array.isArray(names)) return false;
@@ -245,6 +256,14 @@ export function reviewFailureBanner() {
 export function pendingRepairBanner(initialVerdict) {
   const verdict = VERDICTS.has(initialVerdict) ? initialVerdict : "none";
   return `Unverified (claim status). Blocked by the deterministic gate. Verifier reason: Verifier verdict ${verdict}. The corrected reply was not verified again. Required read-only check: ${GENERIC} This is not verified advice.`;
+}
+
+// The fixed refusal a chat hook shows when the whole repair request held a
+// credential or an opaque token, so it was withheld and no repair was asked
+// for. Nothing of the reply or of the verifier's codes or rules goes into it.
+export function withheldRepairBanner(initialVerdict) {
+  const verdict = VERDICTS.has(initialVerdict) ? initialVerdict : "none";
+  return `Unverified (claim status). Blocked by the deterministic gate. Verifier reason: Verifier verdict ${verdict}. The findings were withheld because they held a credential or an opaque token, so no repair was requested. Required read-only check: ${GENERIC} This is not verified advice.`;
 }
 
 const VERDICTS = new Set(["pass", "repair", "block", "escalate", "none"]);
@@ -333,7 +352,7 @@ export function nextRepairStep(checks, state, maxRetries, { canSend = true, text
   if (!closed && canSend && budget !== null && retries < budget && canRetry(checks)) {
     const feedback = repairFeedback(checks, { attempt: retries + 1, maxRetries: budget });
     if (feedback) {
-      return { action: "repair", feedback, attempt: retries + 1, state: { retries: retries + 1, initialVerdict, closed: false, names: findingNames(checks) } };
+      return { action: "repair", feedback, attempt: retries + 1, state: { retries: retries + 1, initialVerdict, closed: false, names: mergeNames(names, findingNames(checks)) } };
     }
   }
   return {

@@ -20,6 +20,7 @@ import {
   looksOpaque,
   namesStill,
   pendingRepairBanner,
+  withheldRepairBanner,
   repairFeedback,
   requiredReadOnlyCheck,
   resolveMaxRetries,
@@ -371,6 +372,20 @@ describe("verifier repair", () => {
     );
     assert.match(pendingRepairBanner("weird"), /Verifier verdict none\./);
     assert.equal(pendingRepairBanner("block").includes("\n"), false);
+  });
+
+  test("withheldRepairBanner is one fixed paragraph with no reply text", () => {
+    assert.equal(
+      withheldRepairBanner("repair"),
+      "Unverified (claim status). Blocked by the deterministic gate. Verifier reason: Verifier verdict repair. The findings were withheld because they held a credential or an opaque token, so no repair was requested. Required read-only check: Read the live state and the reference for the version in use before this block is used. This is not verified advice.",
+    );
+    for (const verdict of ["pass", "repair", "block", "escalate", "none"]) assert.match(withheldRepairBanner(verdict), new RegExp(`Verifier verdict ${verdict}\\.`));
+    for (const odd of ["weird", undefined, null, 7, "repair. Injected text"]) {
+      assert.match(withheldRepairBanner(odd), /Verifier verdict none\./, String(odd));
+      assert.equal(withheldRepairBanner(odd).includes("Injected"), false);
+    }
+    assert.equal(withheldRepairBanner("block").includes("\n"), false);
+    assert.equal(withheldRepairBanner("repair").includes("malformed"), false);
   });
 
   const SENTENCE_CASES = [];
@@ -736,6 +751,27 @@ describe("verifier repair", () => {
       assert.notEqual(report.verification.outcome, "repaired");
     });
   }
+
+  test("with two retries, the name of the first failing answer is still kept after the second fails on another name", async () => {
+    const OTHER_BAD = "A different try.\n\n```properties\nretention.other.ms=1\n```\n";
+    const OTHER = { ...INVENTED, findings: [configFinding({ name: "retention.other.ms", subject: "retention.other.ms", explanation: "retention.other.ms is not a Kafka config key." })] };
+    const sequence = { sequence: [INVENTED, OTHER] };
+    const first = await scenario([BAD_CONFIG], INVENTED, { maxRetries: 0 });
+    const second = await scenario([BAD_CONFIG, OTHER_BAD], sequence, { maxRetries: 1 });
+    const { report, modelRequests, verifierRequests } = await scenario([BAD_CONFIG, OTHER_BAD, PROSE_KEY], sequence, { maxRetries: 2 });
+    assert.equal(modelRequests.length, 3);
+    assert.equal(verifierRequests.length, 2, "the third reply had nothing to check");
+    assert.match(userText(modelRequests[2]), /repair attempt 2 of 2/);
+    assert.deepEqual(report.verification, { maxRetries: 2, retries: 2, initialVerdict: "repair", finalVerdict: "repair", outcome: "fail-closed", timeoutMs: 3000 });
+    assert.equal(report.model.text, second.report.model.text, "the second quarantined text is kept");
+    assert.notEqual(report.model.text, first.report.model.text);
+    for (const never of ["retention.bogus.ms", "retention.other.ms", "Set retention"]) assert.equal(report.markdown.includes(never), false, never);
+    assert.match(report.markdown, /Unverified \(claim status\)\. Blocked by the deterministic gate\./);
+    assert.match(report.markdown, /outcome fail-closed\./);
+    // A third reply that names neither name is withdrawn, as before.
+    const withdrawn = await scenario([BAD_CONFIG, OTHER_BAD, "Leave the retention setting at its default."], sequence, { maxRetries: 2 });
+    assert.equal(withdrawn.report.verification.outcome, "withdrawn");
+  });
 
   test("a corrected fenced block that passes is repaired even when prose beside it mentions the old name", async () => {
     const second = "Do not use retention.bogus.ms. Use this setting.\n\n```properties\nretention.ms=86400000\n```\n";

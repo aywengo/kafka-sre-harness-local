@@ -33,6 +33,7 @@ import {
   storedNames,
   verificationRecord,
   verificationSummary,
+  withheldRepairBanner,
 } from "../src/verifier-repair.mjs";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
@@ -211,7 +212,7 @@ async function decide(event) {
     return `Kafka SRE verifier: the corrected reply still names an item the verifier did not pass, and nothing in it could be checked again, so it is not verified advice. Remove it, or restate it under this quarantine and do not call it verified.\n\n${pendingRepairBanner(step.record.initialVerdict)}`;
   }
   const refused = maxRetries === null ? "The KAFKA_SRE_VERIFIER_MAX_RETRIES setting was refused and must be 0, 1, or 2, so no repair was attempted. " : "";
-  const shown = withheld ? reviewFailureBanner() : reviewed.text;
+  const shown = withheld ? withheldRepairBanner(step.record.initialVerdict) : reviewed.text;
   return `Kafka SRE verifier: ${refused}the reply has a command, config, or manifest that is not verified advice. Restate it with this quarantine and do not call it verified.\n\n${shown}`;
 }
 
