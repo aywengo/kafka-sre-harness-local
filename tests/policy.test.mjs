@@ -863,6 +863,13 @@ test("the verifier's manifest is data, and plan_diagnostics is a read", () => {
   assert.equal(classifyTool(tool, { manifest }).allow, true);
   assert.equal(classifyTool(tool, { manifest: "apiVersion: v1\nkind: ConfigMap\ndata:\n  token: opaque-value\n" }).kind, "block");
   assert.equal(classifyTool(tool, { manifest: "data: { token: opaque-value }" }).kind, "block");
+  const yaml = "apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: example\ndata:\n  note: hello\n";
+  assert.equal(classifyTool(tool, { manifest_yaml: yaml }).allow, true);
+  assert.equal(classifyTool(tool, { manifest_yaml: "'token': 'opaque-value'" }).kind, "block");
+  assert.equal(classifyTool(tool, { manifest_yaml: '"token": opaque-value' }).kind, "block");
+  assert.equal(classifyTool(tool, { manifest_yaml: "https://user:secret@example.com/path" }).kind, "block");
+  assert.equal(classifyTool(tool, { manifest_yaml: "Authorization: Basic AAAAAAAAAAAAAAAA" }).kind, "block");
+  assert.equal(classifyTool(tool, { manifest_yaml: "eyJhbGciOiJI.eyJzdWIiOiJX.signature1" }).kind, "block");
   assert.equal(classifyTool("mcp__schema-registry__check_manifest", { manifest }).kind, "block", "another server's multiline text is still a shell fragment");
   assert.equal(classifyTool("mcp__kafka-sre-verifier__plan_diagnostics", { symptom: "ksre:symptom/broker-not-ready" }).allow, true);
   assert.equal(classifyTool("mcp__kafka-sre-verifier__plan_diagnostics", { symptom: "ksre:symptom/x; rm" }).kind, "block");

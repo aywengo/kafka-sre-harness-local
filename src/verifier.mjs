@@ -1,10 +1,13 @@
 // Loopback client for kafka-sre-verifier-mcp. The service is not copied into
-// this repo. check_action and plan_diagnostics speak wire contract v1. The
-// response shape of check_config, check_manifest, and check_command is not in
-// that contract (it is still being built). A reply is trusted only when it
-// matches the shared envelope: an explicit verdict, violation codes, a claim
-// status, and the pinned ontology. Anything else fails closed. unverified is
-// a claim status, never a verdict. Only a pass on tool-execution may run.
+// this repo. All five Phase 1 tools speak wire contract v1 at VERIFIER_COMMIT.
+// A reply is trusted only when the HTTP status is 200 and the body is the
+// shared envelope: an explicit verdict, violation codes, a claim status, and
+// the pinned ontology. Anything else fails closed. unverified is a claim
+// status, never a verdict. Only a pass on tool-execution may run.
+
+// Merge commit of kafka-sre-verifier-mcp pull request 7. docs/verifier.md
+// names this same commit.
+export const VERIFIER_COMMIT = "10e27be4af557d732a9c7c0a5ec84d2643d434bb";
 
 import { ONTOLOGY_PIN, isOntologyLine } from "./ontology-pin.mjs";
 
@@ -281,9 +284,12 @@ function sensitiveKey(key) {
 
 // A manifest arrives as text. The same key names that refuse an object refuse
 // a YAML or JSON line, so a token value is not posted and not kept in a reply.
-function serializedCredential(text) {
+// Single-quoted pairs and a quoted key with an unquoted value count too.
+export function serializedCredential(text) {
   const patterns = [
     /"([^"\\\n]{1,100})"\s*:\s*"([^"\n]*)"/g,
+    /['"]([^"'\\\n]{1,100})['"]\s*:\s*['"]([^"'\n]*)['"]/g,
+    /['"]([^"'\\\n]{1,100})['"]\s*:\s*([^"'\s,}\n#][^,}\n]*)/g,
     /(?:^|\n)[ \t]*([A-Za-z][A-Za-z0-9_.:-]{0,100})[ \t]*:[ \t]*([^\s,}\n#][^\n,}]*)/g,
     /[{,]\s*([A-Za-z][A-Za-z0-9_.:-]{0,100})\s*:\s*([^\s,}\n#][^,}\n]*)/g,
   ];
@@ -397,6 +403,21 @@ function requestBody(tool, args, gateContext) {
   delete source.api_version;
   delete source.expected_ontology_version;
   delete source.expected_bundle_digest;
+  // The pinned service names these fields. Older callers used argv, a string
+  // manifest, and kind. Those are rewritten so the body matches the contract.
+  if (tool === "check_command") {
+    if (source.command === undefined && source.argv !== undefined) source.command = source.argv;
+    delete source.argv;
+  }
+  if (tool === "check_manifest" && source.manifest_yaml === undefined && typeof source.manifest === "string") {
+    source.manifest_yaml = source.manifest;
+    delete source.manifest;
+  }
+  if (tool === "check_config") {
+    if (source.scope === undefined && typeof source.kind === "string") source.scope = source.kind;
+    delete source.kind;
+    if (source.scope === undefined) source.scope = "topic";
+  }
   const body = {
     ...source,
     api_version: "1",
@@ -451,7 +472,12 @@ export async function callVerifier(tool, args, options = {}) {
   try {
     parsed = JSON.parse(text);
   } catch {
-    return { envelope: failClosed(tool, gateContext, "malformed"), sent: true, request: body };
+    return { envelope: failClosed(tool, gateContext, "malformed"), sent: true, request: body, status: response.status };
+  }
+  // A pass is accepted only on HTTP 200. Any other status fails closed, even
+  // when the body parses as a pass envelope.
+  if (response.status !== 200) {
+    return { envelope: failClosed(tool, gateContext, "malformed"), sent: true, request: body, status: response.status };
   }
   return { envelope: settleReply(tool, gateContext, parsed, body), sent: true, request: body, status: response.status };
 }

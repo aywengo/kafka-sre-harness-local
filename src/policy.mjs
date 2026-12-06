@@ -1,3 +1,5 @@
+import { serializedCredential } from "./verifier.mjs";
+
 /**
  * Read-only gate for kubectl, oc, helm, and Kafka admin CLIs.
  *
@@ -1547,12 +1549,21 @@ export function toolServer(toolName) {
 function manifestArgumentProblem(args) {
   if (args === undefined || args === null) return "";
   if (typeof args !== "object" || Array.isArray(args)) return "The tool arguments are not an object.";
-  const { manifest, ...rest } = args;
+  const { manifest, manifest_yaml, ...rest } = args;
   const restProblem = forbiddenInArguments(rest);
   if (restProblem) return restProblem;
-  if (manifest === undefined) return "";
-  if (typeof manifest !== "string") return "The manifest argument is not text.";
-  if (holdsManifestCredential(manifest)) return "A tool argument carries a password, token, secret or credential value.";
+  for (const value of [manifest, manifest_yaml]) {
+    if (value === undefined) continue;
+    if (typeof value === "string") {
+      if (holdsManifestCredential(value)) return "A tool argument carries a password, token, secret or credential value.";
+      continue;
+    }
+    if (value && typeof value === "object" && !Array.isArray(value)) {
+      if (holdsManifestCredential(JSON.stringify(value))) return "A tool argument carries a password, token, secret or credential value.";
+      continue;
+    }
+    return "The manifest argument is not text.";
+  }
   return "";
 }
 
@@ -1561,19 +1572,10 @@ function holdsManifestCredential(text) {
   if (/PRIVATE KEY-----/i.test(text)) return true;
   if (/password\s*[:=]\s*\S/i.test(text)) return true;
   if (/bearer\s+[A-Za-z0-9+/=._~-]{16,}/i.test(text)) return true;
-  const patterns = [
-    /"([^"\\\n]{1,100})"\s*:\s*"([^"\n]*)"/g,
-    /(?:^|\n)[ \t]*([A-Za-z][A-Za-z0-9_.:-]{0,100})[ \t]*:[ \t]*([^\s,}\n#][^\n,}]*)/g,
-    /[{,]\s*([A-Za-z][A-Za-z0-9_.:-]{0,100})\s*:\s*([^\s,}\n#][^,}\n]*)/g,
-  ];
-  for (const pattern of patterns) {
-    for (const match of text.matchAll(pattern)) {
-      const value = match[2].trim().replace(/^["']|["']$/g, "");
-      if (!value || value === "~" || value === "null") continue;
-      if (isCredentialName(match[1])) return true;
-    }
-  }
-  return false;
+  if (/basic\s+[A-Za-z0-9+/=._~-]{16,}/i.test(text)) return true;
+  if (/eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}/.test(text)) return true;
+  if (/:\/\/[^/\s:@]+:[^/\s@]+@/.test(text)) return true;
+  return serializedCredential(text);
 }
 
 // What is wrong with one string argument of an MCP tool, or "".

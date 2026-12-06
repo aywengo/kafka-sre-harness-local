@@ -9,7 +9,7 @@ import writeGate from "../.pi/extensions/write-gate.js";
 import { enforceShellWithVerifier, verifyGatedCommand } from "../src/verifier-execution.mjs";
 import { applyVerifierToReport, proposalsAreQuarantined, reviewVisibleText } from "../src/verifier-proposals.mjs";
 import { ONTOLOGY_PIN } from "../src/ontology-pin.mjs";
-import { VERIFIER_TOOLS, callVerifier, holdsCredential, passEnvelope } from "../src/verifier.mjs";
+import { VERIFIER_COMMIT, VERIFIER_TOOLS, callVerifier, holdsCredential, passEnvelope } from "../src/verifier.mjs";
 import { startFixture } from "./verifier-fixture.mjs";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
@@ -179,7 +179,7 @@ async function executionGroup(script, { command = GET, tool = "check_command", a
   process.env.KAFKA_SRE_CONFIG = configPath;
   const session = mcpSession(url, timeoutMs);
   try {
-    const body = args ?? { argv: ARGV, gate_context: "tool-execution" };
+    const body = args ?? { command: ARGV, gate_context: "tool-execution" };
     const http = await callVerifier(tool, body, { baseUrl: url, timeoutMs });
     await session.request("initialize", { protocolVersion: "2024-11-05", capabilities: {} });
     const listed = await session.request("tools/list", {});
@@ -210,7 +210,7 @@ async function proposalGroup(script, { text = COMMAND_PROPOSAL, tool = "check_co
   const url = script.url ?? fixture.url;
   const session = mcpSession(url, timeoutMs);
   try {
-    const body = args ?? { argv: ARGV, gate_context: "proposal" };
+    const body = args ?? { command: ARGV, gate_context: "proposal" };
     const http = await callVerifier(tool, body, { baseUrl: url, timeoutMs });
     await session.request("initialize", { protocolVersion: "2024-11-05", capabilities: {} });
     const called = await session.request("tools/call", { name: tool, arguments: body });
@@ -248,6 +248,8 @@ test("a pass is the same verdict on stdio, HTTP, the Pi hook, and the Claude hoo
   assertSame(proposal, "pass proposal");
   assert.equal(execution.requests[0].body.expected_ontology_version, ONTOLOGY_PIN.version);
   assert.equal(execution.requests[0].body.expected_bundle_digest, ONTOLOGY_PIN.bundle_digest);
+  assert.deepEqual(execution.requests[0].body.command, ARGV);
+  assert.equal(execution.requests[0].body.argv, undefined);
   assert.equal(/Unverified/.test(proposal.text), false);
 });
 
@@ -307,14 +309,16 @@ test("check_manifest and check_config keep one verdict when the command itself w
   const execution = await executionGroup(manifest, {
     command: apply,
     tool: "check_manifest",
-    args: { manifest: yaml, gate_context: "tool-execution" },
+    args: { manifest_yaml: yaml, gate_context: "tool-execution" },
   });
   const proposal = await proposalGroup(manifest, {
     text: `\`\`\`yaml\n${yaml}\`\`\``,
     tool: "check_manifest",
-    args: { manifest: yaml, gate_context: "proposal" },
+    args: { manifest_yaml: yaml, gate_context: "proposal" },
   });
   assert.deepEqual(execution.http, { verdict: "block", codes: ["ksre:violation-category/ownership-violation"] });
+  assert.equal(execution.requests.some((item) => item.url === "/v1/check-manifest" && item.body.manifest_yaml === yaml), true);
+  assert.equal(execution.requests.some((item) => item.body.manifest === yaml), false);
   assertSame(execution, "manifest execution");
   assertSame(proposal, "manifest proposal");
 
@@ -328,14 +332,15 @@ test("check_manifest and check_config keep one verdict when the command itself w
   const configExecution = await executionGroup(config, {
     command: helm,
     tool: "check_config",
-    args: { config: { "min.insync.replicas": "3", "replication.factor": "1" }, gate_context: "tool-execution" },
+    args: { scope: "topic", config: { "min.insync.replicas": "3", "replication.factor": "1" }, gate_context: "tool-execution" },
   });
   const configProposal = await proposalGroup(config, {
     text: "```config\nmin.insync.replicas: 3\nreplication.factor: 1\n```\n",
     tool: "check_config",
-    args: { config: { "min.insync.replicas": "3", "replication.factor": "1" }, gate_context: "proposal" },
+    args: { scope: "topic", config: { "min.insync.replicas": "3", "replication.factor": "1" }, gate_context: "proposal" },
   });
   assert.deepEqual(configExecution.http, { verdict: "repair", codes: ["ksre:violation-category/unsatisfiable-config"] });
+  assert.equal(configExecution.requests.some((item) => item.url === "/v1/check-config" && item.body.scope === "topic" && item.body.config["min.insync.replicas"] === "3"), true);
   assertSame(configExecution, "config execution");
   assertSame(configProposal, "config proposal");
 });
@@ -362,7 +367,7 @@ test("a secret payload is not sent, and the marker is not in the reason", { time
   const fixture = await startFixture({ kind: "pass" });
   const secret = `apiVersion: v1\nkind: Secret\nmetadata:\n  name: example\nstringData:\n  token: ${MARKER}\n`;
   try {
-    const direct = await callVerifier("check_manifest", { manifest: secret, gate_context: "proposal" }, { baseUrl: fixture.url, timeoutMs: 1000 });
+    const direct = await callVerifier("check_manifest", { manifest_yaml: secret, gate_context: "proposal" }, { baseUrl: fixture.url, timeoutMs: 1000 });
     assert.equal(direct.sent, false);
     assert.equal(JSON.stringify(direct.envelope).includes(MARKER), false);
     assert.deepEqual(direct.envelope.result.violations.map((item) => item.code), [
@@ -375,7 +380,7 @@ test("a secret payload is not sent, and the marker is not in the reason", { time
     const session = mcpSession(fixture.url, 1000);
     try {
       await session.request("initialize", { protocolVersion: "2024-11-05", capabilities: {} });
-      const called = await session.request("tools/call", { name: "check_manifest", arguments: { manifest: secret, gate_context: "tool-execution" } });
+      const called = await session.request("tools/call", { name: "check_manifest", arguments: { manifest_yaml: secret, gate_context: "tool-execution" } });
       assert.equal(session.raw().includes(MARKER), false);
       assert.equal(session.stderr().includes(MARKER), false);
       assert.equal(JSON.stringify(called).includes(MARKER), false);
@@ -399,14 +404,14 @@ test("server dry-run, kustomize, a non-loopback URL, and a write grant are refus
   const kustomize = await local.verifyGatedCommand("kubectl apply -k ./base", { fetchImpl });
   assert.deepEqual(kustomize.codes, ["ksre:violation-category/missing-precondition"]);
   assert.match(kustomize.rules.join(" "), /unrendered-manifest/);
-  const remote = await callVerifier("check_command", { argv: ARGV, gate_context: "tool-execution" }, { baseUrl: "http://example.com:8765", fetchImpl });
+  const remote = await callVerifier("check_command", { command: ARGV, gate_context: "tool-execution" }, { baseUrl: "http://example.com:8765", fetchImpl });
   assert.equal(remote.sent, false);
   assert.equal(remote.envelope.result.verdict, "block");
   assert.equal(sent, false);
 
   const fixture = await startFixture({ kind: "authority" });
   try {
-    const granted = await callVerifier("check_command", { argv: ARGV, gate_context: "tool-execution" }, { baseUrl: fixture.url, timeoutMs: 1000 });
+    const granted = await callVerifier("check_command", { command: ARGV, gate_context: "tool-execution" }, { baseUrl: fixture.url, timeoutMs: 1000 });
     assert.equal(granted.envelope.result.verdict, "block");
     assert.equal(granted.envelope.grants_write_authority, false);
   } finally {
@@ -418,7 +423,7 @@ test("the client pins 0.3.x and drops a caller-supplied 0.2.0", async () => {
   const fixture = await startFixture({ kind: "pass" });
   try {
     await callVerifier("check_command", {
-      argv: ARGV,
+      command: ARGV,
       gate_context: "tool-execution",
       expected_ontology_version: "0.2.0",
       expected_bundle_digest: "sha256:bbbb",
@@ -525,9 +530,11 @@ test("a Kafka config file and helm --set-file are checked, and a missing file do
   try {
     const kafka = await verifyGatedCommand(`kafka-configs --bootstrap-server 127.0.0.1:9092 --command-config ${file} --describe --entity-type brokers`, { baseUrl: fixture.url, timeoutMs: 1000 });
     assert.equal(kafka.execute, true, kafka.reason);
-    assert.equal(fixture.requests.some((item) => item.url === "/v1/check-config" && item.body.config["security.protocol"] === "PLAINTEXT"), true);
+    assert.equal(fixture.requests.some((item) => item.url === "/v1/check-config" && item.body.scope === "producer" && item.body.config["security.protocol"] === "PLAINTEXT"), true);
+    assert.equal(fixture.requests.some((item) => item.url === "/v1/check-command" && Array.isArray(item.body.command) && item.body.argv === undefined), true);
     const helm = await verifyGatedCommand(`helm --kube-context kind-lab upgrade demo chart --set-file brokerConfig=${file}`, { baseUrl: fixture.url, timeoutMs: 1000 });
     assert.equal(helm.execute, true, helm.reason);
+    assert.equal(fixture.requests.some((item) => item.url === "/v1/check-config" && item.body.scope === "broker" && item.body.config["security.protocol"] === "PLAINTEXT"), true);
   } finally {
     await fixture.close();
   }
@@ -549,7 +556,7 @@ test("a token inside a ConfigMap document is not sent", async () => {
   assert.equal(holdsCredential(manifest), true);
   const fixture = await startFixture({ kind: "pass" });
   try {
-    const reply = await callVerifier("check_manifest", { manifest, gate_context: "proposal" }, { baseUrl: fixture.url, timeoutMs: 1000 });
+    const reply = await callVerifier("check_manifest", { manifest_yaml: manifest, gate_context: "proposal" }, { baseUrl: fixture.url, timeoutMs: 1000 });
     assert.equal(reply.sent, false);
     assert.equal(JSON.stringify(fixture.requests).includes("opaque-value"), false);
     const reviewed = await reviewVisibleText(`\`\`\`yaml\n${manifest}\`\`\``, { baseUrl: fixture.url, timeoutMs: 1000, annotatePass: false });
@@ -574,4 +581,178 @@ test("an unclassified fence is still checked, and a Stop continuation is recheck
   const added = await claude("claude-proposal.mjs", { stop_hook_active: true, last_assistant_message: `${covered}\nkubectl get nodes\n` }, url, 500);
   assert.match(added.stdout, /not verified advice/);
   assert.match(added.stdout, /kubectl get nodes/);
+});
+
+test("a pass envelope is accepted only when the HTTP status is 200", async () => {
+  const pass = passEnvelope("check_command", "tool-execution");
+  const fetchImpl = async () => ({ status: 500, text: async () => JSON.stringify(pass) });
+  const refused = await callVerifier("check_command", { command: ARGV, gate_context: "tool-execution" }, {
+    baseUrl: "http://127.0.0.1:8765",
+    fetchImpl,
+  });
+  assert.equal(refused.status, 500);
+  assert.notEqual(refused.envelope.result.verdict, "pass");
+  assert.equal(refused.envelope.result.claim_status, "unverified");
+  assert.equal(refused.envelope.grants_write_authority, false);
+  const accepted = await callVerifier("check_command", { command: ARGV, gate_context: "tool-execution" }, {
+    baseUrl: "http://127.0.0.1:8765",
+    fetchImpl: async () => ({ status: 200, text: async () => JSON.stringify(pass) }),
+  });
+  assert.equal(accepted.status, 200);
+  assert.equal(accepted.envelope.result.verdict, "pass");
+});
+
+test("a quarantine is refused when a credential, the marker, or a safety claim remains", () => {
+  const banner = "Unverified (claim status). Verifier verdict repair. Claim status unverified. This is not verified advice.\n\nkubectl get pods\n";
+  assert.equal(proposalsAreQuarantined(banner), true);
+  assert.equal(proposalsAreQuarantined(`${banner}verified and safe to run`), false);
+  assert.equal(proposalsAreQuarantined(`${banner}safe to run`), false);
+  assert.equal(proposalsAreQuarantined(`${banner}token: opaque-value\n`), false);
+  assert.equal(proposalsAreQuarantined(`${banner}${MARKER}\n`), false);
+  assert.equal(holdsCredential("'token': 'opaque-value'"), true);
+  assert.equal(holdsCredential('"token": opaque-value'), true);
+  assert.equal(holdsCredential("retention.ms: 86400000"), false);
+});
+
+test("server dry-run ignores case, and an attached kustomize directory is refused before HTTP", async () => {
+  let sent = false;
+  const fetchImpl = async () => { sent = true; throw new Error("sent"); };
+  for (const command of [
+    "kubectl apply --DRY-RUN=SERVER -f x.yaml",
+    "kubectl apply --Dry-Run server -f x.yaml",
+    "helm upgrade demo chart --dry-run=Server",
+  ]) {
+    const refused = await verifyGatedCommand(command, { fetchImpl });
+    assert.equal(refused.execute, false, command);
+    assert.match(refused.rules.join(" "), /server-dry-run/, command);
+    assert.equal(sent, false, command);
+  }
+  for (const command of ["kubectl apply -k./base", "kubectl apply -kbase"]) {
+    const refused = await verifyGatedCommand(command, { fetchImpl });
+    assert.equal(refused.execute, false, command);
+    assert.match(refused.rules.join(" "), /unrendered-manifest/, command);
+    assert.equal(sent, false, command);
+  }
+});
+
+test("helm --set-literal and --set-json are checked, and a value that is not flat config does not pass", async () => {
+  const fixture = await startFixture({ kind: "pass" });
+  try {
+    const literal = await verifyGatedCommand("helm upgrade demo chart --set-literal retention.ms=86400000", { baseUrl: fixture.url, timeoutMs: 1000 });
+    assert.equal(literal.execute, true, literal.reason);
+    assert.equal(fixture.requests.some((item) => item.url === "/v1/check-config" && item.body.scope === "topic" && item.body.config["retention.ms"] === "86400000"), true);
+    const asJson = await verifyGatedCommand('helm upgrade demo chart --set-json retention.ms="86400000"', { baseUrl: fixture.url, timeoutMs: 1000 });
+    assert.equal(asJson.execute, true, asJson.reason);
+  } finally {
+    await fixture.close();
+  }
+  let sent = false;
+  const fetchImpl = async () => { sent = true; throw new Error("sent"); };
+  const nested = await verifyGatedCommand("helm upgrade demo chart --set-json cfg=notjson", { fetchImpl });
+  assert.equal(nested.execute, false);
+  assert.equal(sent, false);
+  assert.match(nested.rules.join(" "), /config-unreadable/);
+});
+
+const TOPIC_YAML = `apiVersion: kafka.strimzi.io/v1
+kind: KafkaTopic
+metadata:
+  name: events
+spec:
+  topicName: events
+  partitions: 3
+  replicas: 3
+  config:
+    retention.ms: "86400000"
+`;
+
+test("the pinned verifier checks command, manifest_yaml, and scope plus config", { timeout: 180000 }, async () => {
+  const doc = await readFile(path.join(root, "docs", "verifier.md"), "utf8");
+  assert.match(doc, new RegExp(VERIFIER_COMMIT));
+  const child = spawn("uvx", [
+    "--from",
+    `git+https://github.com/aywengo/kafka-sre-verifier-mcp@${VERIFIER_COMMIT}`,
+    "kafka-sre-verifier-mcp",
+    "--transport",
+    "http",
+    "--host",
+    "127.0.0.1",
+    "--port",
+    "0",
+  ], {
+    detached: true,
+    stdio: ["ignore", "ignore", "pipe"],
+    env: { ...process.env, GIT_TERMINAL_PROMPT: "0" },
+  });
+  let stderr = "";
+  let settled = false;
+  const stop = () => {
+    try { process.kill(-child.pid, "SIGTERM"); } catch { child.kill("SIGTERM"); }
+  };
+  try {
+    const port = await new Promise((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error(`pinned verifier did not listen\n${stderr.slice(-2000)}`)), 150000);
+      child.stderr.setEncoding("utf8");
+      child.stderr.on("data", (chunk) => {
+        stderr += chunk;
+        const line = stderr.split("\n").find((item) => item.includes('"event":"listening"'));
+        const found = line && /"port":(\d+)/.exec(line);
+        if (!found) return;
+        clearTimeout(timer);
+        settled = true;
+        resolve(Number(found[1]));
+      });
+      child.on("error", (error) => { clearTimeout(timer); reject(error); });
+      child.on("exit", (code) => {
+        if (settled) return;
+        clearTimeout(timer);
+        reject(new Error(`pinned verifier exited ${code}\n${stderr.slice(-2000)}`));
+      });
+    });
+    const baseUrl = `http://127.0.0.1:${port}`;
+    const options = { baseUrl, timeoutMs: 5000 };
+    const command = await callVerifier("check_command", {
+      command: ["kubectl", "get", "pods", "-n", "kafka"],
+      gate_context: "tool-execution",
+    }, options);
+    assert.equal(command.status, 200);
+    assert.equal(command.envelope.result.verdict, "pass");
+    assert.equal(command.envelope.ontology.git_commit, ONTOLOGY_PIN.git_commit);
+    const manifest = await callVerifier("check_manifest", {
+      manifest_yaml: TOPIC_YAML,
+      mutation: "gitops-commit",
+      gate_context: "tool-execution",
+    }, options);
+    assert.equal(manifest.status, 200);
+    assert.equal(manifest.envelope.result.verdict, "pass");
+    assert.equal(manifest.envelope.tool, "check_manifest");
+    const config = await callVerifier("check_config", {
+      scope: "topic",
+      config: { "retention.ms": "86400000" },
+      gate_context: "tool-execution",
+    }, options);
+    assert.equal(config.status, 200);
+    assert.equal(config.envelope.result.verdict, "pass");
+    const above = await callVerifier("check_config", {
+      scope: "topic",
+      config: { "min.insync.replicas": "3", "replication.factor": "2" },
+      gate_context: "tool-execution",
+    }, options);
+    assert.equal(above.status, 200);
+    assert.equal(above.envelope.result.verdict, "block");
+    assert.equal(above.envelope.result.violations[0].code, "ksre:violation-category/unsatisfiable-config");
+    const hooked = await verifyGatedCommand("kubectl get pods -n kafka", options);
+    assert.equal(hooked.execute, true, hooked.reason);
+    const dir = await mkdtemp(path.join(tmpdir(), "kafka-sre-pinned-"));
+    const file = path.join(dir, "topic.yaml");
+    await writeFile(file, TOPIC_YAML, "utf8");
+    const applied = await verifyGatedCommand(`kubectl apply -f ${file}`, options);
+    assert.equal(applied.envelope.tool, "check_manifest");
+    assert.equal(applied.envelope.result.verdict, "block");
+    assert.equal(applied.envelope.result.violations[0].rule, "verifier:rule/unregistered-resource");
+    const helm = await verifyGatedCommand("helm upgrade demo chart --set retention.ms=86400000", options);
+    assert.equal(helm.execute, true, helm.reason);
+  } finally {
+    stop();
+  }
 });

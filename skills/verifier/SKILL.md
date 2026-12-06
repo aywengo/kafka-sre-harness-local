@@ -21,7 +21,7 @@ These become `block` before a command runs, and `repair` with the claim status `
 
 `kubectl --dry-run=server` and `kubectl apply -k` are refused here. The check stays offline. A Secret, a password, or a token is not sent.
 
-`check_config`, `check_manifest`, and `check_command` are not in the published wire contract yet. A reply is accepted only when it matches the shared envelope. Anything else is a failure.
+`check_command` sends `command`, `check_manifest` sends `manifest_yaml`, and `check_config` sends `scope` plus `config`. A pass is accepted only when the HTTP status is 200 and the body is the shared envelope. Anything else is a failure. `lookup_fact_frames` is not registered.
 
 ## What you do
 
