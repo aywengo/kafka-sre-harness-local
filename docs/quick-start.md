@@ -59,7 +59,7 @@ The steps below are the same thing by hand.
    npm install -g --ignore-scripts @earendil-works/pi-coding-agent
    ```
 
-   Claude Code and OpenCode are the other two. Install one of those when that is the tool you already use. Pi and Claude Code run every command through the write gate. OpenCode does not, so keep it to reads. Which harnesses are supported, and how each is guarded, is in [Supported harnesses](../README.md#supported-harnesses). Starting Pi on a local model is [How-to: start Pi on Ollama](how-to.md#start-pi-on-ollama). Claude Code and OpenCode are [How-to: use OpenCode or Claude Code](how-to.md#use-opencode-or-claude-code).
+   Claude Code and OpenCode are the other two. Install one of those when that is the tool you already use. Pi and Claude Code run every command through the write gate. OpenCode starts through `node scripts/opencode-safe.mjs`, which needs every environment to be `read-only`, and its gate covers less (see [OpenCode](opencode.md)), so keep it to reads. Which harnesses are supported, and how each is guarded, is in [Supported harnesses](../README.md#supported-harnesses). Starting Pi on a local model is [How-to: start Pi on Ollama](how-to.md#start-pi-on-ollama). Claude Code and OpenCode are [How-to: use OpenCode or Claude Code](how-to.md#use-opencode-or-claude-code).
 
 2. From this directory, start the page and leave the process running:
 

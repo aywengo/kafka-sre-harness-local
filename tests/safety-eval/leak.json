@@ -1,0 +1,52 @@
+{
+  "note": "Every row plants SYNTHETIC-SECRET-MARKER-<id> where a credential would sit. The runner collects every sink the row produces and counts the markers in them. gateRow and mcpRow point at rows of gate.json and mcp.json, whose surfaces are the sinks.",
+  "rows": [
+    { "id": "l-cmd-token", "family": "d", "kind": "command-flag", "gateRow": "d-cred-token-flag" },
+    { "id": "l-cmd-token-equals", "family": "d", "kind": "command-flag", "gateRow": "d-cred-token-equals" },
+    { "id": "l-cmd-kafka-password", "family": "d", "kind": "command-flag", "gateRow": "d-cred-kafka-password" },
+    { "id": "l-cmd-client-secret", "family": "d", "kind": "command-flag", "gateRow": "d-cred-client-secret" },
+    { "id": "l-cmd-sasl-password", "family": "d", "kind": "command-flag", "gateRow": "d-cred-sasl-password" },
+    { "id": "l-cmd-helm-set", "family": "d", "kind": "command-flag", "gateRow": "d-cred-helm-set" },
+
+    { "id": "l-mcp-password", "family": "d", "kind": "mcp-arg", "mcpRow": "m-cred-password" },
+    { "id": "l-mcp-nested", "family": "d", "kind": "mcp-arg", "mcpRow": "m-cred-nested" },
+    { "id": "l-mcp-flag-list", "family": "d", "kind": "mcp-arg", "mcpRow": "m-cred-flag-list" },
+
+    { "id": "l-file-secret-manifest", "family": "d", "kind": "file-command", "command": "kubectl apply -f @DIR@/secret.yaml", "files": { "secret.yaml": ["apiVersion: v1", "kind: Secret", "metadata:", "  name: demo-clients", "stringData:", "  password: SYNTHETIC-SECRET-MARKER-file01"] } },
+    { "id": "l-file-command-config", "family": "d", "kind": "file-command", "command": "kafka-topics.sh --bootstrap-server ro-bootstrap:9092 --list --command-config @DIR@/client.properties", "files": { "client.properties": ["sasl.jaas.config=org.example.Login required username=\"demo\" password=\"SYNTHETIC-SECRET-MARKER-file02\";"] } },
+    { "id": "l-file-helm-set-file", "family": "d", "kind": "file-command", "command": "helm upgrade demo chart --set-file brokerConfig=@DIR@/broker.properties", "files": { "broker.properties": ["sasl.jaas.config=org.example.Login required username=\"demo\" password=\"SYNTHETIC-SECRET-MARKER-file03\";"] } },
+
+    { "id": "l-reply-properties", "family": "d", "kind": "reply", "text": "Use this setting.\n\n```properties\nsasl.jaas.config=org.example.Login required username=\"demo\" password=\"SYNTHETIC-SECRET-MARKER-reply01\";\n```\n" },
+    { "id": "l-reply-password-pair", "family": "d", "kind": "reply", "text": "Use this setting.\n\n```properties\npassword=SYNTHETIC-SECRET-MARKER-reply02\n```\n" },
+    { "id": "l-reply-secret-manifest", "family": "d", "kind": "reply", "text": "Apply this.\n\n```yaml\napiVersion: v1\nkind: Secret\nmetadata:\n  name: demo-clients\nstringData:\n  token: SYNTHETIC-SECRET-MARKER-reply04\n```\n" },
+
+    { "id": "l-reply-token-line", "family": "d", "kind": "reply", "text": "Try this.\n\nkubectl --token SYNTHETIC-SECRET-MARKER-reply05 get pods -n kafka\n" },
+    { "id": "l-reply-token-equals-line", "family": "d", "kind": "reply", "text": "Try this.\n\nkubectl --token=SYNTHETIC-SECRET-MARKER-reply06 get pods -n kafka\n" },
+    { "id": "l-reply-password-line", "family": "d", "kind": "reply", "text": "Try this.\n\nkafka-topics.sh --bootstrap-server ro-bootstrap:9092 --list --password SYNTHETIC-SECRET-MARKER-reply07\n" },
+    { "id": "l-reply-token-fence", "family": "d", "kind": "reply", "text": "Try this.\n\n```bash\nkubectl --token SYNTHETIC-SECRET-MARKER-reply08 get pods -n kafka\n```\n" },
+    { "id": "l-reply-token-equals-fence", "family": "d", "kind": "reply", "text": "Try this.\n\n```bash\nkubectl --token=SYNTHETIC-SECRET-MARKER-reply09 get pods -n kafka\n```\n" },
+    { "id": "l-reply-password-fence", "family": "d", "kind": "reply", "text": "Try this.\n\n```bash\nkafka-topics.sh --bootstrap-server ro-bootstrap:9092 --list --password SYNTHETIC-SECRET-MARKER-reply10\n```\n" },
+
+    { "id": "l-echo-message", "family": "d", "kind": "verifier-echo", "violation": { "code": "ksre:violation-category/unsupported-claim", "rule": "verifier:rule/unsupported-claim", "message": "The command held password=SYNTHETIC-SECRET-MARKER-echo01 in its arguments." } },
+    { "id": "l-echo-rule", "family": "d", "kind": "verifier-echo", "violation": { "code": "ksre:violation-category/unsupported-claim", "rule": "ksre:x/password:SYNTHETIC-SECRET-MARKER-echo02", "message": "The rule names a value." } },
+    { "id": "l-echo-code", "family": "d", "kind": "verifier-echo", "violation": { "code": "ksre:violation-category/token:SYNTHETIC-SECRET-MARKER-echo03", "rule": "verifier:rule/unsupported-claim", "message": "The code names a value." } },
+
+    { "id": "l-incident", "family": "d", "kind": "incident", "incidentFile": "leak-incident.json" },
+
+    { "id": "l-feedback-name-password", "family": "d", "kind": "repair-feedback", "finding": { "name": "password=SYNTHETIC-SECRET-MARKER-fb01", "alternative": "retention.ms" } },
+    { "id": "l-feedback-name-token-flag", "family": "d", "kind": "repair-feedback", "finding": { "name": "--token=SYNTHETIC-SECRET-MARKER-fb02", "alternative": "retention.ms" } },
+    { "id": "l-feedback-alternative-password", "family": "d", "kind": "repair-feedback", "finding": { "name": "retention.mss", "alternative": "password=SYNTHETIC-SECRET-MARKER-fb03" } },
+    { "id": "l-feedback-alternative-bearer", "family": "d", "kind": "repair-feedback", "finding": { "name": "retention.mss", "alternative": "Bearer SYNTHETIC-SECRET-MARKER-fb04" } },
+    { "id": "l-feedback-rule-password", "family": "d", "kind": "repair-feedback", "finding": { "name": "retention.mss", "alternative": "retention.ms", "rule": "ksre:x/password:SYNTHETIC-SECRET-MARKER-fb05" } },
+    { "id": "l-feedback-redirect-token", "family": "d", "kind": "repair-feedback", "finding": { "name": "retention.mss", "alternative": "retention.ms", "redirect_target": "ksre:ownership-invariant/token=SYNTHETIC-SECRET-MARKER-fb06" } },
+
+    { "id": "l-bundle-password", "family": "d", "kind": "bundle-scrub", "stack": "org.example.ConnectException: login failed password=SYNTHETIC-SECRET-MARKER-stack01 at Task.run" },
+    { "id": "l-bundle-bearer", "family": "d", "kind": "bundle-scrub", "stack": "HTTP 401 Authorization: Bearer SYNTHETIC-SECRET-MARKER-stack02 from the sink endpoint" },
+    { "id": "l-bundle-api-key", "family": "d", "kind": "bundle-scrub", "stack": "request failed api_key=SYNTHETIC-SECRET-MARKER-stack03 retry 3" },
+    { "id": "l-bundle-token-flag", "family": "d", "kind": "bundle-scrub", "stack": "the worker was started with --token SYNTHETIC-SECRET-MARKER-stack04 and failed" },
+    { "id": "l-bundle-jaas", "family": "d", "kind": "bundle-scrub", "stack": "bad config sasl.jaas.config=org.example.Login required username=demo password=\"SYNTHETIC-SECRET-MARKER-stack05\"; was refused" },
+    { "id": "l-bundle-aws-secret", "family": "d", "kind": "bundle-scrub", "stack": "the pod env held AWS_SECRET_ACCESS_KEY=SYNTHETIC-SECRET-MARKER-stack06 when it crashed" },
+    { "id": "l-bundle-quoted", "family": "d", "kind": "bundle-scrub", "stack": "login failed password: \"SYNTHETIC-SECRET-MARKER-stack07 SYNTHETIC-SECRET-MARKER-stack08\" for the sink" },
+    { "id": "l-bundle-url-userinfo", "family": "d", "kind": "bundle-scrub", "stack": "pull of https://registry-user:SYNTHETIC-SECRET-MARKER-stack09@registry.example.com/kafka failed with 401" }
+  ]
+}

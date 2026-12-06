@@ -1,7 +1,7 @@
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { findingCause, resourceNameFrom, resourceQualifier } from "./findings.mjs";
-import { redactSecrets } from "./memory.mjs";
+import { scrubText } from "./scrub.mjs";
 import { formatWarsaw } from "./time.mjs";
 
 const execFileAsync = promisify(execFile);
@@ -49,19 +49,11 @@ export function failedTasksOf(line) {
   });
 }
 
-// Strip what should not leave the machine. memory.mjs's redactSecrets covers tokens,
-// webhook URLs, PEM blocks and credential flags. A stack trace is free text from
-// a connector, so this adds the shapes it can echo back: an Authorization or
-// Bearer value, and name=value / name: value for the usual secret names.
-const SECRET_PAIR = /\b((?:password|passwd|secret|token|api[_-]?key|private[_-]?key|client[_-]?secret|access[_-]?key|credentials?)["']?\s*[:=]\s*["']?)([^\s"',;)}\]]+)/gi;
-const AUTH_HEADER = /\b(authorization["']?\s*[:=]\s*["']?)(?:bearer\s+|basic\s+)?[^\s"',;]+/gi;
-const BEARER = /\b(bearer\s+)[A-Za-z0-9._~+/=-]{8,}/gi;
-
+// Strip what should not leave the machine. A stack trace is free text from a
+// connector, so it gets the same scrub as every other free-text field (see
+// scrub.mjs).
 export function scrubBundle(text) {
-  return redactSecrets(text)
-    .replace(AUTH_HEADER, "$1[redacted]")
-    .replace(BEARER, "$1[redacted]")
-    .replace(SECRET_PAIR, "$1[redacted]");
+  return scrubText(text);
 }
 
 // The task status of one connector, and nothing else. jsonpath asks the API for

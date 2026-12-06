@@ -12,6 +12,7 @@ import {
   localRefusal,
   verdictOf,
 } from "./verifier.mjs";
+import { holdsCredentialFlag } from "./scrub.mjs";
 import { looksOpaque, requiredReadOnlyCheck, safeFindings } from "./verifier-repair.mjs";
 
 const REASON_VERDICTS = new Set(["pass", "repair", "block", "escalate"]);
@@ -81,8 +82,29 @@ function findProposals(text) {
       spans.push({ start, end, kind: "command", text: match[1].trim() });
     }
   }
+  addIndentedCommands(text, spans);
   spans.sort((a, b) => a.start - b.start);
   return spans;
+}
+
+// A command a reply shows indented, quoted, as a list item, or behind a wrapper
+// (sudo, env, VAR=value, a path). LINE_COMMAND only sees a line that starts with
+// the tool, so these were shown unchecked. Only lines no span covers are read.
+// "#" is not a prompt: it is a heading and a shell comment.
+const LINE_PREFIX = /^[ \t]*(?:>[ \t]*)*(?:(?:[-*+]|\d+[.)])[ \t]+)?(?:\$[ \t]+)?/;
+const WRAPPED_COMMAND = /^(?:(?:(?:sudo|env)(?:[ \t]+-{1,2}[A-Za-z][\w-]*(?:=\S+)?)*|[A-Za-z_][A-Za-z0-9_]*=\S*)[ \t]+)*(?:\S*\/)?(?:kubectl|oc|helm|kafka-[a-z0-9-]+)(?![\w-])/;
+
+function addIndentedCommands(text, spans) {
+  for (const line of text.matchAll(/^.*$/gm)) {
+    const from = line.index;
+    const to = from + line[0].length;
+    if (spans.some((span) => from < span.end && to > span.start)) continue;
+    const prefix = LINE_PREFIX.exec(line[0])[0];
+    const rest = line[0].slice(prefix.length);
+    if (!WRAPPED_COMMAND.test(rest)) continue;
+    const trimmed = rest.trimEnd();
+    spans.push({ start: from + prefix.length, end: from + prefix.length + trimmed.length, kind: "command", text: trimmed });
+  }
 }
 
 function scopeFromKeys(config) {
@@ -101,7 +123,7 @@ function scopeFromKeys(config) {
 // is not that quarantine.
 export function proposalsAreQuarantined(text) {
   const source = typeof text === "string" ? text : "";
-  if (holdsCredential(source) || MARKER_IN(source)) return false;
+  if (holdsCredential(source) || holdsCredentialFlag(source) || MARKER_IN(source)) return false;
   if (/verified and safe to run|safe to run/i.test(source)) return false;
   const spans = findProposals(source);
   if (spans.length === 0) return false;
@@ -134,7 +156,7 @@ function scrubClaims(text) {
 async function reviewOne(span, options) {
   const gateContext = "proposal";
   if (span.kind === "command") {
-    if (holdsCredential(span.text)) return summaryOf(credentialEnvelope("check_command", gateContext));
+    if (holdsCredential(span.text) || holdsCredentialFlag(span.text)) return summaryOf(credentialEnvelope("check_command", gateContext));
     const review = await verifyGatedCommand(span.text, { ...options, gateContext });
     if (!review.checked) return summaryOf(localRefusal("check_command", gateContext, "config-unreadable", "ksre:violation-category/missing-precondition"));
     return review;

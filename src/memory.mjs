@@ -2,13 +2,10 @@ import { createHash } from "node:crypto";
 import { access, appendFile, mkdir, readdir, readFile, rename, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { summarize } from "./llm.mjs";
+import { redactSecrets, scrubText } from "./scrub.mjs";
 import { tidyBriefText } from "./style.mjs";
 import { dayBounds, formatWarsaw, isDay, warsawDay } from "./time.mjs";
 
-const PEM = /-----BEGIN [A-Z0-9 ]{1,40}-----[\s\S]*?-----END [A-Z0-9 ]{1,40}-----/g;
-const SECRET_FLAG = /(--(?:token|password|kubeconfig|client-key|client-certificate)\s*(?:=|\s+)\s*)(\S+)/gi;
-const WEBHOOK = /https?:\/\/\S*(?:hooks\.slack\.com|webhook\.office\.com|outlook\.office\.com\/webhook)\S*/gi;
-const SLACK_TOKEN = /\bxox[baprs]-[A-Za-z0-9-]+\b/g;
 const MONTH = /^\d{4}-\d{2}$/;
 const FLAG_KINDS = new Set(["gap", "wrong", "skill"]);
 const SKILL_NAME = /^[a-z0-9]+(?:-[a-z0-9]+)*$/;
@@ -41,19 +38,13 @@ const ROOT_INDEX = {
   proposals: "proposals/",
 };
 
-// Remove what must never be stored or shared: PEM blocks, credential flags,
-// webhook URLs, Slack tokens. No length limit; each caller picks its own.
-export function redactSecrets(value) {
-  return String(value ?? "")
-    .replace(PEM, "[redacted]")
-    .replace(SECRET_FLAG, "$1[redacted]")
-    .replace(WEBHOOK, "[redacted]")
-    .replace(SLACK_TOKEN, "[redacted]");
-}
+// redactSecrets lives in scrub.mjs, a leaf module, so k8s.mjs can use it too.
+export { redactSecrets };
 
-// For the short single-line fields of the logs: redacted, and cut at 400.
+// For the short single-line fields of the logs: scrubbed by shape (flags, name=value,
+// Authorization and Bearer values), and cut at 400.
 export function scrub(value) {
-  return redactSecrets(value).slice(0, 400);
+  return scrubText(value).slice(0, 400);
 }
 
 // Free text a person writes (a note, a flag's detail) is allowed to be longer

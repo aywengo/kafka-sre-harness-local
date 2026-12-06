@@ -1,7 +1,17 @@
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 
+import { scrubText } from "./scrub.mjs";
+
 const execFileAsync = promisify(execFile);
+
+// Free text from the cluster is scrubbed here, once, before it is cut, so a
+// credential split by the cut cannot survive as a prefix.
+const MESSAGE_MAX = 240;
+
+function clipMessage(value) {
+  return scrubText(value).slice(0, MESSAGE_MAX);
+}
 
 const SECRET_KEY = /certificate|privatekey|password|token|secret|keystore|truststore/i;
 
@@ -29,7 +39,7 @@ export function summarizeKafka(list) {
     const conditions = item.status?.conditions ?? [];
     const ready = conditions.find((c) => c.type === "Ready");
     const readyText = ready ? `Ready=${ready.status}${ready.reason ? ` (${ready.reason})` : ""}` : "Ready condition missing";
-    const message = ready?.message ? `: ${String(ready.message).slice(0, 240)}` : "";
+    const message = ready?.message ? `: ${clipMessage(ready.message)}` : "";
     return `Kafka ${name} version ${version}, ${readyText}${message}`;
   });
 }
@@ -44,7 +54,7 @@ export function summarizeKafkaConnect(list) {
     const conditions = item.status?.conditions ?? [];
     const ready = conditions.find((c) => c.type === "Ready");
     const readyText = ready ? `Ready=${ready.status}${ready.reason ? ` (${ready.reason})` : ""}` : "Ready condition missing";
-    const message = ready?.message ? `: ${String(ready.message).slice(0, 240)}` : "";
+    const message = ready?.message ? `: ${clipMessage(ready.message)}` : "";
     return `KafkaConnect ${name} replicas ${haveReplicas}/${wantReplicas}, ${readyText}${message}`;
   });
 }
@@ -69,7 +79,8 @@ function clip(text) {
 }
 
 export function rootCauseOf(trace) {
-  const lines = typeof trace === "string" ? trace.split("\n").map((line) => line.trim()).filter(Boolean) : [];
+  // Scrubbed whole (a PEM block spans lines) and before any cut, so no value is left half-cut.
+  const lines = typeof trace === "string" ? scrubText(trace).split("\n").map((line) => line.trim()).filter(Boolean) : [];
   if (lines.length === 0) return "";
   const causes = lines.filter((line) => line.startsWith("Caused by:"));
   if (causes.length > 0) return clip(causes[causes.length - 1].replace(/^Caused by:\s*/, ""));
@@ -149,7 +160,7 @@ export function summarizeEvents(list) {
   if (warnings.length === 0) return ["No Warning events in the collected list."];
   return warnings.slice(-8).map((event) => {
     const who = event.involvedObject?.name ?? "cluster";
-    const message = String(event.message ?? "").slice(0, 240);
+    const message = clipMessage(event.message ?? "");
     return `Warning ${event.reason ?? "Event"} on ${who}: ${message}`;
   });
 }
@@ -232,7 +243,7 @@ export async function collectCluster(cluster, execImpl = execFileAsync, only = n
       const missing = code === "ENOENT" || /not found/i.test(error?.message ?? "");
       errors.push(missing && code === "ENOENT"
         ? "kubectl is not on PATH."
-        : `kubectl ${calls[i].join(" ")} failed: ${error?.message ?? error}`);
+        : `kubectl ${calls[i].join(" ")} failed: ${scrubText(error?.message ?? error)}`);
       if (code === "ENOENT") break;
     }
   }

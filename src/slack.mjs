@@ -1,4 +1,5 @@
 import { listEnvironments } from "./environments.mjs";
+import { scrubText } from "./scrub.mjs";
 import { triage } from "./triage.mjs";
 import { formatWarsaw } from "./time.mjs";
 
@@ -298,7 +299,9 @@ export async function pollSlack(options) {
 }
 
 async function draftMessage(message, conversation, options) {
-  const text = messageText(message);
+  // The message is scrubbed at the source: the draft shows it even when no
+  // triage runs, and the draft file is kept.
+  const text = scrubText(messageText(message));
   const hits = environmentsNamedIn(text, options.environments);
   const base = {
     at: options.now.toISOString(),

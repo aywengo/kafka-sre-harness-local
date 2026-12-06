@@ -902,6 +902,132 @@ test("helm --set-literal and --set-json are checked, and a value that is not fla
   assert.match(nested.rules.join(" "), /config-unreadable/);
 });
 
+const BOOT = "--bootstrap-server ro-bootstrap:9092";
+
+async function configCalls(command, script = { kind: "pass" }) {
+  const fixture = await startFixture(script);
+  try {
+    const result = await verifyGatedCommand(command, { baseUrl: fixture.url, timeoutMs: 1000 });
+    return { result, requests: fixture.requests, configs: fixture.requests.filter((item) => item.url === "/v1/check-config").map((item) => item.body) };
+  } finally {
+    await fixture.close();
+  }
+}
+
+test("kafka-configs --add-config and kafka-topics --config send their pairs to check_config with the scope", async () => {
+  const cases = [
+    [`kafka-configs ${BOOT} --alter --entity-type topics --entity-name orders --add-config retention.ms=1`, "topic", { "retention.ms": "1" }],
+    [`kafka-configs ${BOOT} --alter --entity-type topics --entity-name orders --add-config=retention.ms=1,segment.bytes=1048576`, "topic", { "retention.ms": "1", "segment.bytes": "1048576" }],
+    [`kafka-configs ${BOOT} --alter --entity-type brokers --entity-name 0 --add-config log.cleaner.threads=2`, "broker", { "log.cleaner.threads": "2" }],
+    [`kafka-configs ${BOOT} --alter --entity-type brokers --entity-default --add-config log.cleaner.threads=2`, "broker", { "log.cleaner.threads": "2" }],
+    [`kafka-configs ${BOOT} --alter --topic orders --add-config retention.ms=1`, "topic", { "retention.ms": "1" }],
+    [`kafka-configs ${BOOT} --alter --broker 0 --add-config log.cleaner.threads=2`, "broker", { "log.cleaner.threads": "2" }],
+    [`kafka-configs ${BOOT} --alter --broker-defaults --add-config log.cleaner.threads=2`, "broker", { "log.cleaner.threads": "2" }],
+    [`kafka-configs.sh ${BOOT} --alter --entity-type topics --entity-name orders --add-config retention.ms=1 --add-config segment.bytes=2`, "topic", { "retention.ms": "1", "segment.bytes": "2" }],
+    [`kafka-topics ${BOOT} --create --topic orders --partitions 3 --replication-factor 3 --config retention.ms=1`, "topic", { "retention.ms": "1" }],
+    [`kafka-topics ${BOOT} --create --topic orders --config=retention.ms=1 --config segment.bytes=2`, "topic", { "retention.ms": "1", "segment.bytes": "2" }],
+  ];
+  for (const [command, scope, config] of cases) {
+    const { result, configs } = await configCalls(command);
+    assert.equal(result.execute, true, `${command}: ${result.reason}`);
+    assert.equal(configs.length, 1, command);
+    assert.equal(configs[0].scope, scope, command);
+    assert.deepEqual(configs[0].config, config, command);
+    assert.equal(configs[0].gate_context, "tool-execution", command);
+  }
+});
+
+test("a bracketed list value is sent without its brackets and is split on commas outside them", async () => {
+  const { result, configs } = await configCalls(`kafka-configs ${BOOT} --alter --entity-type topics --entity-name orders --add-config 'cleanup.policy=[compact,delete],retention.ms=1'`);
+  assert.equal(result.execute, true, result.reason);
+  assert.deepEqual(configs.map((item) => item.config), [{ "cleanup.policy": "compact,delete", "retention.ms": "1" }]);
+  const topics = await configCalls(`kafka-topics ${BOOT} --create --topic orders --config 'cleanup.policy=[compact,delete]'`);
+  assert.deepEqual(topics.configs.map((item) => item.config), [{ "cleanup.policy": "compact,delete" }]);
+});
+
+test("kafka-topics --config keeps commas in its value, one key=value per flag", async () => {
+  const { result, configs } = await configCalls(`kafka-topics ${BOOT} --alter --topic orders --config follower.replication.throttled.replicas=0:1,1:2`);
+  assert.equal(result.execute, true, result.reason);
+  assert.deepEqual(configs.map((item) => item.config), [{ "follower.replication.throttled.replicas": "0:1,1:2" }]);
+  const twice = await configCalls(`kafka-topics ${BOOT} --alter --topic orders --config retention.ms=1 --config leader.replication.throttled.replicas=0:1,1:2`);
+  assert.deepEqual(twice.configs.map((item) => item.config), [{ "retention.ms": "1", "leader.replication.throttled.replicas": "0:1,1:2" }]);
+});
+
+test("a check_config that does not pass stops a kafka command, and it is sent after check_command", async () => {
+  const script = { kind: "verdict", only: "check_config", verdict: "repair", violations: EXCEEDS.violations };
+  for (const command of [
+    `kafka-configs ${BOOT} --alter --entity-type topics --entity-name orders --add-config retention.mss=1`,
+    `kafka-topics ${BOOT} --create --topic orders --config retention.mss=1`,
+  ]) {
+    const { result, requests } = await configCalls(command, script);
+    assert.equal(result.execute, false, command);
+    assert.equal(result.verdict, "repair", command);
+    assert.deepEqual(requests.map((item) => item.url), ["/v1/check-command", "/v1/check-config"], command);
+  }
+});
+
+test("a broken --add-config or --config is refused locally before anything is sent", async () => {
+  let sent = false;
+  const fetchImpl = async () => { sent = true; throw new Error("sent"); };
+  const prefix = `kafka-configs ${BOOT} --alter --entity-type topics --entity-name orders`;
+  for (const command of [
+    `${prefix} --add-config`,
+    `${prefix} --add-config=`,
+    `${prefix} --add-config ''`,
+    `${prefix} --add-config retention.ms`,
+    `${prefix} --add-config retention.ms=1,segment.bytes`,
+    `${prefix} --add-config =1`,
+    `${prefix} --add-config retention.ms=1,`,
+    `${prefix} --add-config 'cleanup.policy=[compact,delete'`,
+    `${prefix} --add-config retention.ms=`,
+    `kafka-topics ${BOOT} --create --topic orders --config`,
+    `kafka-topics ${BOOT} --create --topic orders --config retention.ms`,
+    `kafka-topics ${BOOT} --create --topic orders --config=`,
+  ]) {
+    const refused = await verifyGatedCommand(command, { fetchImpl });
+    assert.equal(refused.execute, false, command);
+    assert.match(refused.rules.join(" "), /config-unreadable/, command);
+    assert.deepEqual(refused.codes, ["ksre:violation-category/missing-precondition"], command);
+    assert.equal(sent, false, command);
+  }
+});
+
+test("another entity type, or a scope that cannot be told, sends no check_config and is not refused", async () => {
+  for (const command of [
+    `kafka-configs ${BOOT} --alter --entity-type users --entity-name demo --add-config producer_byte_rate=1024`,
+    `kafka-configs ${BOOT} --alter --entity-type clients --entity-name demo --add-config consumer_byte_rate=1024`,
+    `kafka-configs ${BOOT} --alter --entity-type ips --entity-name 127.0.0.1 --add-config connection_creation_rate=10`,
+    `kafka-configs ${BOOT} --alter --entity-type client-metrics --entity-name demo --add-config interval.ms=1000`,
+    `kafka-configs ${BOOT} --alter --entity-type groups --entity-name demo --add-config consumer.session.timeout.ms=45000`,
+    `kafka-configs ${BOOT} --alter --entity-type broker-loggers --entity-name 0 --add-config kafka.log.LogCleaner=DEBUG`,
+    `kafka-configs ${BOOT} --alter --user demo --add-config producer_byte_rate=1024`,
+    `kafka-configs ${BOOT} --alter --add-config retention.ms=1`,
+    `kafka-configs ${BOOT} --alter --entity-type topics --entity-type users --add-config retention.ms=1`,
+    `kafka-configs ${BOOT} --alter --entity-type topics --entity-type brokers --add-config retention.ms=1`,
+    // Not readable as pairs, but not ours to refuse either.
+    `kafka-configs ${BOOT} --alter --entity-type users --entity-name demo --add-config`,
+  ]) {
+    const { result, configs, requests } = await configCalls(command);
+    assert.equal(result.execute, true, `${command}: ${result.reason}`);
+    assert.equal(configs.length, 0, command);
+    assert.deepEqual(requests.map((item) => item.url), ["/v1/check-command"], command);
+  }
+});
+
+test("a kafka command without these flags sends exactly the requests it did before", async () => {
+  for (const command of [
+    `kafka-topics ${BOOT} --list`,
+    `kafka-topics ${BOOT} --describe --topic orders`,
+    `kafka-configs ${BOOT} --describe --entity-type topics --entity-name orders`,
+    `kafka-configs ${BOOT} --alter --entity-type topics --entity-name orders --delete-config retention.ms`,
+    `kafka-consumer-groups ${BOOT} --describe --group demo`,
+  ]) {
+    const { result, requests } = await configCalls(command);
+    assert.equal(result.execute, true, `${command}: ${result.reason}`);
+    assert.deepEqual(requests.map((item) => item.url), ["/v1/check-command"], command);
+  }
+});
+
 const TOPIC_YAML = `apiVersion: kafka.strimzi.io/v1
 kind: KafkaTopic
 metadata:
@@ -1000,6 +1126,20 @@ test("the pinned verifier checks command, manifest_yaml, and scope plus config",
     assert.equal(applied.envelope.result.violations[0].rule, "verifier:rule/unregistered-resource");
     const helm = await verifyGatedCommand("helm upgrade demo chart --set retention.ms=86400000", options);
     assert.equal(helm.execute, true, helm.reason);
+
+    // A config key inside a Kafka flag value is checked, as it is for helm --set.
+    // Argv arrays, so the brackets of a list value are not read as a glob.
+    const kafkaConfigs = (pairs) => ["kafka-configs", "--bootstrap-server", "ro-bootstrap:9092", "--alter", "--entity-type", "topics", "--entity-name", "orders", "--add-config", pairs];
+    const kafkaTopics = (pairs) => ["kafka-topics", "--bootstrap-server", "ro-bootstrap:9092", "--create", "--topic", "orders", "--partitions", "3", "--replication-factor", "3", "--config", pairs];
+    for (const argv of [kafkaConfigs("retention.mss=1"), kafkaTopics("retention.mss=1")]) {
+      const invented = await verifyGatedCommand(argv, options);
+      assert.equal(invented.execute, false, argv.join(" "));
+      assert.match(invented.rules.join(" "), /verifier:rule\/invented-config-key/, argv.join(" "));
+    }
+    for (const argv of [kafkaConfigs("retention.ms=86400000"), kafkaTopics("retention.ms=86400000"), kafkaConfigs("cleanup.policy=[compact]")]) {
+      const real = await verifyGatedCommand(argv, options);
+      assert.equal(real.execute, true, `${argv.join(" ")}: ${real.reason}`);
+    }
 
     // No overlay and no bundle: the real answer to a lookup is kb-not-loaded, a repair that is unverified.
     for (const [tool, args] of [["lookup_kb", { query: "broker disk" }], ["lookup_fact_frames", { component: "kafka" }]]) {
