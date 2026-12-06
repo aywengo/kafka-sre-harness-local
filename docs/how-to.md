@@ -694,6 +694,18 @@ node scripts/verifier-start.mjs
 
 The first line stages the overlay and prints the `uvx` command without starting anything. The second starts the service on `http://127.0.0.1:8765`, or on the loopback address in `KAFKA_SRE_VERIFIER_URL`. It needs `uvx`. The first run fetches the pinned service from GitHub. To add a memory skill, copy `config/verifier.example.json` to `config/verifier.json` and list the skill name under `overlay.skills`. See [Overlay](verifier.md#overlay).
 
+The same file holds the one switch for the optional risk judge, `riskJudge.enabled`. It is off unless you set it to `true` and name a model that you already run on this machine. When it is on, the launcher also passes the judge flags to the service. Only `propose` calls the judge. See [Risk judge](verifier.md#risk-judge).
+
+## Propose a change to a GitOps-managed environment
+
+When an environment's ownership block says `gitopsManaged: true`, the gate answers `redirect` to a live change. Write the full proposed manifest to a file and run `propose`:
+
+```bash
+node src/cli.mjs propose --cluster demo --config config/clusters.json --file proposed.yaml --base current.yaml --path clusters/demo/events.yaml
+```
+
+It needs the verifier running (see above). The first line is the gate word. Only an `allow` or an `ask` prints the checked manifest and a diff, and nothing is applied or pushed. To keep the proposal as files or as a local branch, add `--bundle`, or `--repo <clone> --branch <new branch>`, and answer the one question at the terminal. See [GitOps proposals](gitops.md).
+
 ## Cite what the knowledge base says
 
 `--cite` asks the running verifier what its knowledge base holds for the report, and fills the Cited and Hypothesis sections:

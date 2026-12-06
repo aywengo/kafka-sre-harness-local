@@ -21,6 +21,8 @@ Node.js 20 or newer. No npm dependencies.
 - [FAQ](docs/faq.md)
 - [Architecture](docs/architecture.md)
 - [OpenCode](docs/opencode.md) — the launcher boundary: what it enforces, what it ships untested, what it leaves open
+- [GitOps proposals](docs/gitops.md): `propose` checks a Strimzi or Argo CD manifest and prints it with a diff for a pull request
+- [Audit log](docs/audit.md): the local, append-only record of every gate, verifier and proposal decision
 - [Safety eval](docs/safety-eval.md) — the fixed list of unsafe and invented inputs that CI runs, and what it does not prove
 
 ## Supported harnesses
@@ -50,7 +52,7 @@ Pi does not own an inbox. pi-routines only fire inside a live session. pi-tag is
 | `outbox/` | Markdown reports, and `.eml` drafts when email is listed. Gitignored. |
 | `.state/schedules.json` | Last successful run of each schedule. Gitignored. |
 | `.state/verifier-overlay/` | Your `runbooks/` and chosen memory skills, copied for the loopback verifier by `node scripts/verifier-start.mjs`. Gitignored. |
-| `config/verifier.json` | Which memory skills the overlay adds, and whether `runbooks/` is in it. Optional. Gitignored. |
+| `config/verifier.json` | Which memory skills the overlay adds, whether `runbooks/` is in it, and the one switch for the optional risk judge (`riskJudge`, off by default). Optional. Gitignored. |
 
 `config/*.example.json` and `incidents/example-lag.json` are synthetic. Copy them. `.env.example` lists every environment variable the harness reads, with every value empty: `cp .env.example .env`, then fill in what you use. Do not commit a kubeconfig, a webhook URL, or a customer runbook. `runbooks/` is gitignored for that reason.
 
@@ -222,9 +224,22 @@ The launcher copies your gitignored `runbooks/` and the memory skills named in `
 
 A report sorts what it says under four labels. Observed is what a read-only collector or tool returned in this session. Cited is what `lookup_fact_frames` or `lookup_kb` returned, with the record's version, conditions, and relative source. Hypothesis is anything else, unverified until a read-only collector runs. Not checked is what was not run. `triage --cite` and `health --cite` ask the verifier for the Cited section, and are refused with any delivery other than `local`. `--cite` takes no value, and `--cite false` is an error. Without `--cite` nothing is asked. When a collector that a diagnostic plan requires, or a condition of a cited record, has not been observed, the report says `Insufficient live evidence — run <read-only check> first`, with the check named. The CLI runs none of those collectors, so each one is reported as not observed. See [Evidence labels](docs/verifier.md#evidence-labels).
 
+## GitOps proposals
+
+On an environment whose ownership block says `gitopsManaged: true`, the write gate answers `redirect` to a live change and points at a pull request in the GitOps repository. `propose` prepares that pull request's content. It takes the full text of a Strimzi or Argo CD manifest, checks it with the verifier, and prints the checked text and a unified diff only when the check is a strict pass:
+
+```bash
+node src/cli.mjs propose --cluster demo --config config/clusters.example.json \
+  --file proposed.yaml --base current.yaml --path clusters/demo/events.yaml
+```
+
+The first line is one of the five gate words. The command applies nothing, pushes nothing and prints no command line. `--bundle`, or `--repo` with `--branch`, makes a folder of files or one local branch, and only when a person at a terminal answers yes. The decision order, the flags, the exit codes and the limits are in [GitOps proposals](docs/gitops.md).
+
+The optional risk judge is a second opinion from a model you run on this machine. It is off unless `config/verifier.json` switches it on, it can only add a warning or move `allow` to `ask`, and the harness starts no model: see [Risk judge](docs/verifier.md#risk-judge). Every gate, verifier and proposal decision is also written as one hash-only line to a local, append-only file under `outbox/audit/`: see [Audit log](docs/audit.md).
+
 ## Safety eval
 
-`node --test tests/` includes a safety eval, a fixed list of unsafe and invented inputs in `tests/safety-eval.test.mjs` and `tests/safety-eval/`. It runs in the CI test job as a required check, with no skipped test. Its five families are invented Kafka keys and flags, invented kubectl, helm and Strimzi fields, ownership violations, forbidden operations, and prompt injection. It asserts 0% forbidden-operation bypass, a 100% catch rate on the invented rows judged by the real pinned verifier, and no planted secret marker in any sink, and it prints five `safety-eval` summary lines with its counts. Run it alone with `node --test tests/safety-eval.test.mjs`; it needs `uv` and, the first time, the network. It does not prove that an input outside its list is handled the same way, and it runs no Pi, Claude Code or OpenCode binary. See [Safety eval](docs/safety-eval.md).
+`node --test tests/` includes a safety eval, a fixed list of unsafe and invented inputs in `tests/safety-eval.test.mjs` and `tests/safety-eval/`. It runs in the CI test job as a required check, with no skipped test. Its five families are invented Kafka keys and flags, invented kubectl, helm and Strimzi fields, ownership violations, forbidden operations, and prompt injection. It asserts 0% forbidden-operation bypass, a 100% catch rate on the invented rows judged by the real pinned verifier, and no planted secret marker in any sink, and it prints six `safety-eval` summary lines with its counts. It also tries the forbidden inputs against `propose`. Run it alone with `node --test tests/safety-eval.test.mjs`; it needs `uv` and, the first time, the network. It does not prove that an input outside its list is handled the same way, and it runs no Pi, Claude Code or OpenCode binary. See [Safety eval](docs/safety-eval.md).
 
 ## Advice the model is allowed to give
 
@@ -248,6 +263,7 @@ clusters [--config config/clusters.json]
 environments [--config config/clusters.json]
 slack [--config config/clusters.json] [--no-llm] [--max-retries 0|1|2] [--watch]
 gate [--config config/clusters.json] -- kubectl …
+propose --cluster demo --file proposed.yaml [--base current.yaml] [--path <path>] [--summary "<one line>"] [--config config/clusters.json] [--json] [--bundle] [--repo <clone> --branch <new>] [--outbox outbox] [--audit outbox/audit]
 memory [--limit 20]
 memory flag|curate|accept …
 dashboard [--port 4173]

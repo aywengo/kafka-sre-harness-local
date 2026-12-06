@@ -121,7 +121,7 @@ MCP reads are tool names, after the `mcp__server__` prefix, that start with `lis
 | --- | --- |
 | `.pi/settings.json` | `defaultThinkingLevel` `off` |
 | `.pi/APPEND_SYSTEM.md` | Extra system prompt: quote tool output, sort statements under Observed, Cited, Hypothesis, and Not checked, keep Secrets out of replies, throttle 0 is tight |
-| `skills/*/SKILL.md` | The one set of skills for every harness: the CLI driver, Strimzi health, consumer lag, schema change, incident triage, loops (defining checks, follow-ups and alerts), the knowledge base (what to record, where, and how), runbooks (finding by finding: read-only checks, what it means, what the operator changes), and `no-ai-slop` (how to write a reply, from a third party under the MIT license; see its `SOURCE.md`). `.pi/skills` and `.claude/skills` are links to it |
+| `skills/*/SKILL.md` | The one set of skills for every harness: the CLI driver, Strimzi health, consumer lag, schema change, incident triage, loops (defining checks, follow-ups and alerts), the knowledge base (what to record, where, and how), runbooks (finding by finding: read-only checks, what it means, what the operator changes), gitops-remediation (a manifest change as a pull request, through `propose`), and `no-ai-slop` (how to write a reply, from a third party under the MIT license; see its `SOURCE.md`). `.pi/skills` and `.claude/skills` are links to it |
 | `.claude/settings.json`, `scripts/claude-gate.mjs` | Claude Code's `PreToolUse` hook: the same policy as the Pi extension, through `src/gate-hook.mjs`, failing closed |
 | `.pi/mcp.json` | Schema Registry viewer and brokers image, both `enabled: false`, and the bridge to the loopback verifier (`scripts/verifier-mcp.mjs`) |
 | `.pi/extensions/write-gate.js` | `tool_call` and `user_bash` hooks into `policy.mjs`; Pi's own `edit` and `write`, and any tool it does not know, are an `ask` |
@@ -150,6 +150,10 @@ Brokers stay disabled until their environment is known. `kafka-sre-agents` is no
 | `src/verifier.mjs` | Loopback client for the eight verifier tools |
 | `src/verifier-overlay.mjs` | Stages `runbooks/` and memory skills as the overlay, and builds the launch command |
 | `src/evidence.mjs`, `src/evidence-lookup.mjs` | The Observed, Cited, Hypothesis, and Not checked rules, and the `--cite` lookups |
+| `src/gitops.mjs` | The `propose` command: the decision order, the preview, the one question for a person, and the bundle and local branch it may create |
+| `src/unified-diff.mjs` | A unified diff of two texts, and its line counts, for a proposal |
+| `src/risk-judge.mjs` | The optional risk judge: when to ask `evaluate_risk`, and how its answer can move `allow` to `ask` and never lower a word |
+| `src/audit.mjs` | The local, append-only audit log: one hash-only line for each gate, verifier and proposal decision |
 | `src/memory.mjs` | Month action logs, decision journal, flags, skill proposals, agent notes |
 | `src/dashboard.mjs` | Loopback status page: harness, models, loops, Jira, Slack drafts |
 

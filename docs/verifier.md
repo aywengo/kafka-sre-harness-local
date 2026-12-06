@@ -266,7 +266,7 @@ How the answer changes the gate word:
 
 A warning stays a warning. A judge that cannot answer (unreachable, too slow, an answer the service refuses, or a service started without a judge) is a concern, because you asked for a review, so `allow` becomes `ask`. The review can raise `allow` to `ask` and nothing else. It cannot lower any word, and an unknown word comes back as `block`. No reply of `evaluate_risk` permits execution.
 
-The command hooks (Claude Code, Pi, the OpenCode shims) and `gate` never call the judge, and no existing flow does. `applyJudgeToGate` and `judgeAuditFields` are there for the GitOps proposal mode that comes next.
+The command hooks (Claude Code, Pi, the OpenCode shims) and `gate` never call the judge, and no existing flow does. The one caller is the GitOps proposal mode (`node src/cli.mjs propose`, see [GitOps proposals](gitops.md)), which uses `applyJudgeToGate` and `judgeAuditFields` and sends the judge validated fields only.
 
 ## Evidence labels
 

@@ -75,6 +75,7 @@ Each writes at most one record for one decision.
 | Claude Code hook (`scripts/claude-gate.mjs`) | A call the gate does not allow, a command the verifier checked, and every MCP tool call. Not a plain allowed command the gate has no opinion on (`ls`), not a tool the gate skips (Read, Edit), and not an event that cannot be parsed. The gate's own word is kept even though the hook's answer is `deny` for a redirect and a block. |
 | Pi (`.pi/extensions/write-gate.js`) | The same rule, in `tool_call` and `user_bash`. A Pi file tool (`edit`, `write`) or an unknown tool put to the operator is a decision, recorded as `request_kind: file-tool`. An `mcp__` tool stays `mcp-tool`. |
 | OpenCode shim (`gateArgv`) | Every decision, including a refusal because the environments file does not hold. |
+| `propose` | One `proposal` record for each run, before anything is written. See [A proposal record](#a-proposal-record). |
 | `triage`, `health` and `tick` | One `report` record for each run: `request_kind: incident`, the incident hash, the environment, the collectors that ran, and the final verdict of the report's model check when it has one. |
 
 A `collector` is listed when it ran and answered: Kafka, pod, event and Connect reads through kubectl (Connect only where a Connect cluster is configured), the broker disk reading when it returned a value, and the registry probe when the registry answered. A fixture incident is data and runs none.
@@ -99,6 +100,21 @@ or with `jq -c . outbox/audit/2026-12.jsonl`.
 
 A later cloud service is planned to hold an audit event with a timestamp, a request hash, the tool or endpoint, the bundle and ontology versions, the matched rules and the final verdict. The fields above use those names and carry the same facts: `timestamp`, `request_hash`, `tool`, `ontology` with its bundle digest, `verifier.rules` and `final_verdict`. This page describes only the local file. The harness does not call that service, does not send a record to it and does not depend on it. A record is a complete line on its own, so the file can be read or shipped later by something else without changing the harness.
 
-## Proposals and the judge
+## A proposal record
 
-`event: proposal` and `tool: propose` are reserved, and the `judge` object is always present, so a later change can write proposals and judge verdicts through the same module without changing the shape.
+`node src/cli.mjs propose` (see [GitOps proposals](gitops.md)) writes one record for each run, whether or not anything was created:
+
+| Field | Value |
+| --- | --- |
+| `event`, `source`, `tool`, `request_kind` | `proposal`, `cli`, `propose`, `proposal` |
+| `request_hash` | The proposal id: the hash of the environment, the path, the proposed text and the current text. The text itself is never stored. |
+| `environment`, `environment_matched` | The environment name, only when the config knows it. An unknown name is operator free text, so `environment` is `null`, and so is `environment_matched`. |
+| `gate` | `action` is the word the run ended on (`allow`, `ask`, `deny`, `redirect` or `block`; a run that asked for `--bundle` or `--repo` on a verified proposal is `ask`). `ownership` is `fresh`, `stale` or `missing` when the run got that far, and `redirect_invariant` is set for a kind the operator owns. |
+| `verifier` | The `check_manifest` answer: `called`, `verdict`, `claim_status`, `codes`, `rules` and `failure_mode`. `called` is false when the run stopped before the verifier. |
+| `judge` | `enabled`, `called`, `status` and `verdict` of the optional [risk judge](verifier.md#risk-judge). With the judge off, or not asked, it is the not-enabled shape. The judge's rationale is never written. |
+| `final_verdict` | The same word as `gate.action`. |
+| `operator` | `decision` is `approved` or `rejected` when a person answered the one question, and `not-asked` otherwise. |
+
+The line is written before any file or branch is created. If the line cannot be written, the run says `audit: not written` on stderr, and an approval is not acted on: nothing is created. A run that did not ask for a write is unchanged by a failed audit write.
+
+A record holds no manifest, no diff, no path, no summary and no branch name.

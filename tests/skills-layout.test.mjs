@@ -14,7 +14,18 @@ test("the skills are one real folder, and each harness's skills folder is a link
     assert.equal(await realpath(link), await realpath(shared), `${path.relative(root, link)} leads to skills/`);
   }
   const names = (await readdir(shared)).sort();
-  assert.deepEqual(names, ["consumer-lag", "incident-triage", "kafka-sre", "knowledge-base", "loops", "no-ai-slop", "runbooks", "schema-change", "strimzi-health", "verifier"]);
+  assert.deepEqual(names, ["consumer-lag", "gitops-remediation", "incident-triage", "kafka-sre", "knowledge-base", "loops", "no-ai-slop", "runbooks", "schema-change", "strimzi-health", "verifier"]);
+});
+
+test("the GitOps skill and page give no live apply, patch or push as an instruction", async () => {
+  const forbidden = /\bkubectl\s+(?:apply|patch|replace|edit)\b|\bgit\s+push\b|\boc\s+(?:apply|patch|replace|edit)\b/;
+  for (const file of ["skills/gitops-remediation/SKILL.md", "docs/gitops.md"]) {
+    const text = await readFile(path.join(root, file), "utf8");
+    // The command forms live in code spans and fences. A sentence that says never to run one is prose.
+    const code = [...text.matchAll(/```[\s\S]*?```|`[^`\n]+`/g)].map((match) => match[0]);
+    assert.ok(code.length > 0, `${file} has code`);
+    for (const piece of code) assert.equal(forbidden.test(piece), false, `${file} shows ${piece}`);
+  }
 });
 
 test("every skill has front matter naming itself and saying when to use it", async () => {
