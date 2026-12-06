@@ -532,4 +532,31 @@ test("a mutation behind a variable that points elsewhere is denied, a read is al
   assert.equal(run("HELM_KUBETOKEN=abc helm --kube-context ctx-e upgrade r ./chart").action, "block");
   assert.equal(run("kubectl get -f ./thing.yaml -o yaml").action, "block");
   assert.equal(run("kubectl --context ctx-e get $X").action, "block");
+  assert.equal(run("HOME=/tmp/x kubectl --context ctx-e -n kafka annotate pod x a=b").action, "deny");
+  assert.equal(run("kubectl --context ctx-e get --raw /api/v1/namespaces/kafka/%73ecrets").action, "block");
+  assert.equal(run("kubectl --context ctx-e get secre? x -o yaml").action, "block");
+});
+
+test("a command hidden behind shell flags, env -S, another wrapper or a variable program is not allowed against read-only", () => {
+  const readOnly = envWith("read-only", undefined, { namespace: "kafka" });
+  const del = "kubectl --context prod-strimzi -n kafka delete kafka payments";
+  for (const command of [
+    `bash -o posix -c '${del}'`,
+    `bash -O extglob -c '${del}'`,
+    `bash --rcfile x -c '${del}'`,
+    `env -S '${del}'`,
+    `env --split-string='${del}'`,
+    `busybox sh -c '${del}'`,
+    `pwsh -Command "${del}"`,
+    `find . -exec ${del} +`,
+    `ssh host ${del}`,
+    `$SHELL -c "${del}"`,
+    `$BASH -c '${del}'`,
+    "/opt/homebrew/bin/kube?tl --context prod-strimzi -n kafka get secret x -o yaml",
+    "kubect[l] get pods",
+    "sudo python3 helper.py kubectl delete pod x",
+  ]) {
+    const action = enforceShell(command, readOnly, { now: NOW }).action;
+    assert.ok(action === "deny" || action === "block", `${command}: ${action}`);
+  }
 });

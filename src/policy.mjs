@@ -16,11 +16,14 @@
 const META = /[;&|`<>]|\n|\$\(|\$\{|\$'/;
 
 // A credential in a command-line flag name or value (kubectl, oc, helm, Kafka tools).
-const CREDENTIAL_NAME = /token|password|passwd|secret|credential/i;
-const CREDENTIAL_ASSIGN = /(?:password|passwd|token|secret|credential)=/i;
+const CREDENTIAL_WORDS = "token|password|passwd|secret|credential|authorization|api[-_ ]?key|bearer|passphrase|private[-_ ]?key";
+const CREDENTIAL_NAME = new RegExp(CREDENTIAL_WORDS, "i");
+const CREDENTIAL_ASSIGN = new RegExp(`(?:${CREDENTIAL_WORDS})=`, "i");
 
 // A credential in an MCP tool argument: a key, or a string value.
-const ARGUMENT_KEY = /token|password|passwd|secret|credential|authorization|api[-_ ]?key|bearer|passphrase|private[-_ ]?key/i;
+const ARGUMENT_KEY = new RegExp(CREDENTIAL_WORDS, "i");
+// A key that is one of these words, alone or as a part (set-cookie, x_auth).
+const ARGUMENT_KEY_PARTS = new Set(["cookie", "cookies", "auth", "cred", "creds"]);
 const ARGUMENT_CREDENTIAL_VALUE = /(?:password|passwd|token|secret|credential)\s*[:=]/i;
 const CREDENTIAL_FLAG_TEXT = /(?:^|\s)--(?:token|password)(?:=|\s|$)/i;
 
@@ -206,11 +209,11 @@ const MCP_BLOCKED_NAME_PARTS = new Set([
   "shells",
   "rsh",
   "ssh",
-  "command",
-  "commands",
-  "script",
-  "scripts",
 ]);
+
+// These name code only together with a verb that runs it: run_command, eval_script. get_commands reads.
+const MCP_CODE_NAME_PARTS = new Set(["command", "commands", "script", "scripts", "code"]);
+const MCP_RUN_PARTS = new Set(["run", "eval"]);
 
 export function tokenize(command) {
   const out = [];
@@ -318,11 +321,34 @@ function gatedKind(token) {
   return "";
 }
 
-const SHELLS = new Set(["bash", "sh", "zsh"]);
+// An unquoted ?, * or [ : a shell expands it against the file names of the working directory, so the
+// word the program receives is not the word that was written. Quote-aware, like the brace scan.
+function hasUnquotedGlob(command) {
+  let quote = null;
+  for (const c of command) {
+    if (quote) {
+      if (c === quote) quote = null;
+    } else if (c === '"' || c === "'") {
+      quote = c;
+    } else if (c === "?" || c === "*" || c === "[") {
+      return true;
+    }
+  }
+  return false;
+}
 
-// Programs that run the rest of their command line.
+const SHELLS = new Set(["bash", "sh", "zsh", "dash", "ksh", "fish", "pwsh", "powershell"]);
+const POWERSHELLS = new Set(["pwsh", "powershell"]);
+// Shell flags that take a value of their own, so `bash -o posix -c '...'` finds its -c.
+const SHELL_VALUE_FLAGS = ["-o", "-O", "+o", "+O", "--rcfile", "--init-file"];
+const POWERSHELL_VALUE_FLAGS = [
+  "-executionpolicy", "-ep", "-workingdirectory", "-wd", "-configurationname", "-inputformat", "-outputformat",
+  "-version", "-windowstyle", "-settingsfile", "-custompipename",
+];
+
+// Programs that run the rest of their command line, and the flags of their own that take a value.
 const WRAPPER_VALUE_FLAGS = {
-  env: ["-u", "--unset", "-C", "--chdir", "-S", "--split-string"],
+  env: ["-u", "--unset", "-C", "--chdir"],
   command: [],
   exec: ["-a"],
   sudo: ["-u", "-g", "-C", "-h", "-p", "-r", "-t", "-U", "-D", "-R", "--user", "--group", "--host", "--prompt", "--role", "--type", "--other-user", "--chdir", "--chroot"],
@@ -335,7 +361,24 @@ const WRAPPER_VALUE_FLAGS = {
   watch: ["-n", "--interval"],
   stdbuf: [],
   setsid: [],
+  busybox: [],
+  caffeinate: ["-t", "-w"],
+  arch: ["-e", "-d"],
+  ionice: ["-c", "-n", "-p", "-P", "-u", "--class", "--classdata", "--pid", "--pgid", "--uid"],
+  flock: ["-w", "-E", "--timeout", "--conflict-exit-code"],
+  script: ["-t", "-T", "-I", "-O", "-B", "-E", "-o", "-m"],
+  chrt: [],
+  taskset: ["-c", "--cpu-list"],
+  find: [],
+  ssh: ["-b", "-c", "-D", "-E", "-e", "-F", "-I", "-i", "-J", "-L", "-l", "-m", "-O", "-o", "-p", "-Q", "-R", "-S", "-W", "-w"],
+  parallel: ["-j", "-n", "-N", "-a", "-S", "-L", "-I", "-d", "--jobs", "--max-args", "--arg-file", "--sshlogin", "--delimiter"],
 };
+
+// A wrapper whose first word after its flags is not the program: flock FILE cmd, script FILE cmd, chrt PRIORITY
+// cmd, taskset MASK cmd (not with -c), ssh HOST cmd.
+const WRAPPER_SKIPS_WORD = new Set(["flock", "script", "chrt", "taskset", "ssh"]);
+// A flag after which the rest is a command line in one string.
+const WRAPPER_SCRIPT_FLAGS = { flock: ["-c", "--command"], script: ["-c", "--command"] };
 
 function wrapperName(token) {
   for (const name of binaryNames(token)) {
@@ -344,19 +387,38 @@ function wrapperName(token) {
   return "";
 }
 
-// What a wrapper runs: { argv } the words after its own flags, { script } the string of `sh -c`,
-// or { lookup } for `command -v`.
+// What a wrapper runs: { argv } the words after its own flags, { script } a command line in one string
+// (`sh -c`, `env -S`), or { lookup } for `command -v`.
 function unwrap(wrapper, tokens) {
   if (SHELLS.has(wrapper)) {
+    const powershell = POWERSHELLS.has(wrapper);
     for (let i = 0; i < tokens.length; i += 1) {
       const token = tokens[i];
-      if (!token.startsWith("-")) return { argv: tokens.slice(i) };
+      if (powershell) {
+        if (/^-c(?:o(?:m(?:m(?:a(?:n(?:d)?)?)?)?)?)?$/i.test(token)) return { script: tokens.slice(i + 1).join(" ") };
+        if (!token.startsWith("-")) return { argv: tokens.slice(i) };
+        if (POWERSHELL_VALUE_FLAGS.includes(token.toLowerCase())) i += 1;
+        continue;
+      }
+      if (SHELL_VALUE_FLAGS.includes(token)) {
+        i += 1;
+        continue;
+      }
+      if (token.startsWith("--rcfile=") || token.startsWith("--init-file=")) continue;
+      if (!token.startsWith("-") && !token.startsWith("+")) return { argv: tokens.slice(i) };
       if (/^-[A-Za-z]*c[A-Za-z]*$/.test(token) || token === "--command") return { script: tokens[i + 1] ?? "" };
     }
     return { argv: [] };
   }
+  if (wrapper === "find") {
+    const at = tokens.findIndex((token) => ["-exec", "-execdir", "-ok", "-okdir"].includes(token));
+    if (at === -1) return { argv: [], assigns: [] };
+    return { argv: tokens.slice(at + 1).filter((token) => token !== "{}" && token !== "+"), assigns: [] };
+  }
   const valueFlags = WRAPPER_VALUE_FLAGS[wrapper];
+  const scriptFlags = WRAPPER_SCRIPT_FLAGS[wrapper] ?? [];
   const assigns = [];
+  let usedCpuList = false;
   let i = 0;
   while (i < tokens.length) {
     const token = tokens[i];
@@ -370,39 +432,65 @@ function unwrap(wrapper, tokens) {
       continue;
     }
     if (!token.startsWith("-")) break;
+    if (wrapper === "env") {
+      // env -S 'command line': the value is the command to run.
+      if (token === "-S" || token === "--split-string") return { script: tokens[i + 1] ?? "", assigns };
+      if (token.startsWith("--split-string=")) return { script: token.slice("--split-string=".length), assigns };
+      if (/^-S./.test(token)) return { script: token.slice(2), assigns };
+    }
+    if (scriptFlags.includes(token)) return { script: tokens[i + 1] ?? "", assigns };
     if (wrapper === "command" && (token === "-v" || token === "-V")) return { lookup: true };
+    if (wrapper === "taskset" && (token === "-c" || token === "--cpu-list")) usedCpuList = true;
     i += token.includes("=") || !valueFlags.includes(token) ? 1 : 2;
   }
+  if (WRAPPER_SKIPS_WORD.has(wrapper) && !usedCpuList) i += 1;
   let argv = tokens.slice(i);
   if (wrapper === "timeout" && /^\d+(?:\.\d+)?[smhd]?$/.test(argv[0] ?? "")) argv = argv.slice(1);
   return { argv, assigns };
 }
 
+// The program word cannot be read: a variable, or a glob that a shell expands.
+function dynamicWord(word) {
+  return /[$?*[]/.test(word);
+}
+
+// Does any word, or any whitespace-separated word inside a token (a quoted string), name a gated binary?
+function namesGated(tokens) {
+  return tokens.some((token) => token.split(/\s+/).some((word) => word && gatedKind(word)));
+}
+
 // Which gated command the words run, looking through env, sudo, timeout, `sh -c "..."` and the like.
 // Returns { kind: "kube" | "helm" | "kafka", cmd } with the arguments' backslashes removed, or
-// { kind: "fragment" } (a shell fragment inside a `-c` string), { kind: "unclear" } (a wrapper
-// followed by words that cannot be lined up, one of which is a gated binary), or { kind: "" }.
+// { kind: "fragment" } (a shell fragment inside a `-c` string), { kind: "dynamic" } (the program word
+// holds a variable or a glob), { kind: "unclear" } (a shell or wrapper that runs words which cannot be
+// lined up, one of which names a gated binary), or { kind: "" }.
 // A gated result also carries `assigns`: the NAME=value words that were set in front of the command,
-// on its own line or through `env`.
-function resolveArgv(argv, depth = 0) {
+// on its own line or through `env`; and `glob`: the command line has an unquoted ?, * or [.
+function resolveArgv(argv, depth = 0, glob = false) {
   const cmd = stripAssignments(argv);
   if (!cmd.length) return { kind: "" };
   const lead = argv.slice(0, argv.length - cmd.length);
+  if (dynamicWord(cmd[0])) return { kind: "dynamic" };
   const kind = gatedKind(cmd[0]);
-  if (kind) return { kind, cmd: [cmd[0], ...cmd.slice(1).map((token) => token.replace(/\\/g, ""))], assigns: lead };
+  if (kind) return { kind, cmd: [cmd[0], ...cmd.slice(1).map((token) => token.replace(/\\/g, ""))], assigns: lead, glob };
   const wrapper = wrapperName(cmd[0]);
   if (!wrapper) return { kind: "" };
   if (depth > 5) return { kind: "unclear" };
   const inner = unwrap(wrapper, cmd.slice(1));
   if (inner.lookup) return { kind: "" };
+  const innerAssigns = inner.assigns ?? [];
   if (inner.script !== undefined) {
     if (shellFragment(inner.script)) return { kind: "fragment" };
-    const nested = resolveArgv(tokenize(inner.script), depth + 1);
-    return nested.assigns ? { ...nested, assigns: [...lead, ...nested.assigns] } : nested;
+    const nested = resolveArgv(tokenize(inner.script), depth + 1, glob || hasUnquotedGlob(inner.script));
+    if (nested.assigns) return { ...nested, assigns: [...lead, ...innerAssigns, ...nested.assigns] };
+    if (nested.kind) return nested;
+    return namesGated(cmd.slice(1)) ? { kind: "unclear" } : { kind: "" };
   }
-  const resolved = resolveArgv(inner.argv, depth + 1);
-  if (resolved.kind) return resolved.assigns ? { ...resolved, assigns: [...lead, ...inner.assigns, ...resolved.assigns] } : resolved;
-  return inner.argv.some((token) => gatedKind(token)) ? { kind: "unclear" } : { kind: "" };
+  const resolved = resolveArgv(inner.argv, depth + 1, glob);
+  if (resolved.assigns) return { ...resolved, assigns: [...lead, ...innerAssigns, ...resolved.assigns] };
+  if (resolved.kind) return resolved;
+  // A list always has gaps: a shell or wrapper that names a gated binary anywhere is not run unseen.
+  return namesGated(cmd.slice(1)) ? { kind: "unclear" } : { kind: "" };
 }
 
 function stripAssignments(argv) {
@@ -488,6 +576,10 @@ function classifyKube(tokens) {
   const credential = credentialInTokens(tokens);
   if (credential) return block(credential);
   if (tokens.some(tokenIsSecretPath)) return block("Refusing to read or write Secrets.");
+  // A percent-encoded word can hide a path (/api/v1/namespaces/kafka/%73ecrets).
+  if (tokens.some((token) => /%[0-9a-f]{2}/i.test(token))) {
+    return block("Refusing a percent-encoded word in a kubectl or oc command: it can hide a Secret path.");
+  }
 
   const parsed = kubeParts(tokens);
   if (parsed.unlocated) {
@@ -600,17 +692,26 @@ function block(reason) {
   return { allow: false, kind: "block", reason, actionClass: null };
 }
 
-export function classifyArgv(argv) {
+// `glob` says the command line the words came from has an unquoted ?, * or [ (classifyShell finds out;
+// a fixed argv has no shell and no glob).
+export function classifyArgv(argv, glob = false) {
   if (!argv.length) return block("Empty command.");
   if (!stripAssignments(argv).length) return block("Empty command.");
-  const resolved = resolveArgv(argv);
+  const resolved = resolveArgv(argv, 0, glob);
   if (resolved.kind === "fragment") {
     return block("Refusing shell chaining, substitution, or redirection. Run one command.");
   }
+  if (resolved.kind === "dynamic") {
+    return confirm("The program word holds a variable or a glob, so the gate cannot tell which program runs. Write the program name out.", "destructive");
+  }
   if (resolved.kind === "unclear") {
-    return confirm("A wrapper runs a cluster or Kafka command that the gate cannot line up. Run the command on its own.", "destructive");
+    return confirm("A shell or wrapper runs a cluster or Kafka command that the gate cannot line up. Run the command on its own.", "destructive");
   }
   if (resolved.kind === "kube" || resolved.kind === "helm" || resolved.kind === "kafka") {
+    // A glob is expanded against the files of the working directory: secre? may become secrets.
+    if (resolved.glob) {
+      return block("Refusing an unquoted ?, * or [ in a cluster or Kafka command: a shell may expand it to another word. Quote it.");
+    }
     // A variable can hold anything (a Secret kind, a flag), so no gated command may use one.
     if (argv.some((token) => token.includes("$"))) {
       return block("Refusing a shell variable or substitution ($) in a cluster or Kafka command: the gate cannot see what it holds.");
@@ -632,7 +733,7 @@ export function classifyShell(command) {
   if (shellFragment(command)) {
     return block("Refusing shell chaining, substitution, brace expansion, or redirection. Run one command.");
   }
-  return classifyArgv(tokenize(command));
+  return classifyArgv(tokenize(command), hasUnquotedGlob(command));
 }
 
 // ---- which environment does a command reach? --------------------------------------------------------
@@ -697,7 +798,7 @@ export function commandTarget(command) {
   }
   // A variable set in front of the command can point it at another cluster.
   if (resolved.kind !== "kafka") {
-    const names = ["KUBECONFIG", "HELM_KUBECONTEXT", "HELM_KUBEAPISERVER", "HELM_NAMESPACE", "HELM_KUBETOKEN"];
+    const names = ["HOME", "KUBECONFIG", "HELM_KUBECONTEXT", "HELM_KUBEAPISERVER", "HELM_NAMESPACE", "HELM_KUBETOKEN"];
     const set = resolved.assigns.map((token) => token.split("=")[0]).find((name) => names.includes(name.toUpperCase()));
     if (set) reasons.push(`${set} is set in front of the command and points it at another cluster`);
   }
@@ -827,7 +928,9 @@ function forbiddenInString(text) {
   if (lower === "secret" || lower === "secrets" || lower.startsWith("secret/") || lower.startsWith("secrets/") || tokenIsSecretPath(text)) {
     return "A tool argument names a Secret.";
   }
-  if (/^bearer\s/.test(lower)) return "A tool argument carries a bearer token.";
+  if (resourceIsSecret(text.trim())) return "A tool argument names a Secret.";
+  if (/^(?:basic|bearer)\s/.test(lower)) return "A tool argument carries an authorization header value.";
+  if (/:\/\/[^/\s?#]*@/.test(text)) return "A tool argument is a URL with user information.";
   if (ARGUMENT_CREDENTIAL_VALUE.test(text) || CREDENTIAL_FLAG_TEXT.test(text)) {
     return "A tool argument carries a password, token, secret or credential value.";
   }
@@ -848,7 +951,10 @@ function forbiddenInArguments(value, depth = 0) {
   }
   if (value && typeof value === "object") {
     for (const [key, item] of Object.entries(value)) {
-      if (ARGUMENT_KEY.test(key)) return `A tool argument is named "${key}", which carries a credential.`;
+      if (META.test(key)) return "A tool argument name holds a shell fragment (chaining, substitution, or redirection).";
+      if (ARGUMENT_KEY.test(key) || key.toLowerCase().split(/[^a-z0-9]+/).some((part) => ARGUMENT_KEY_PARTS.has(part))) {
+        return `A tool argument is named "${key}", which carries a credential.`;
+      }
       const found = forbiddenInArguments(item, depth + 1);
       if (found) return found;
     }
@@ -863,7 +969,11 @@ export function classifyTool(toolName, toolArguments) {
   }
   const leaf = toolName.split("__").slice(2).join("__").toLowerCase();
   if (leaf.includes("secret")) return block(`MCP tool ${leaf} reads or writes Secrets.`);
-  if (leaf.split(/[^a-z0-9]+/).some((part) => MCP_BLOCKED_NAME_PARTS.has(part))) {
+  const nameParts = leaf.split(/[^a-z0-9]+/);
+  if (
+    nameParts.some((part) => MCP_BLOCKED_NAME_PARTS.has(part))
+    || (nameParts.some((part) => MCP_CODE_NAME_PARTS.has(part)) && nameParts.some((part) => MCP_RUN_PARTS.has(part)))
+  ) {
     return block(`MCP tool ${leaf} can run code or open a session on a node.`);
   }
   const found = forbiddenInArguments(toolArguments ?? {});

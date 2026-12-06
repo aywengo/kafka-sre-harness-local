@@ -177,8 +177,46 @@ test("an mcp tool that reads secrets or runs code is blocked by name", () => {
   for (const tool of ["execute_query", "run_command", "execute_command", "shell", "open_shell", "ssh_to_broker", "rsh_pod", "run_script", "exec_script"]) {
     assert.equal(classifyTool(`mcp__brokers__${tool}`).kind, "block", tool);
   }
-  assert.equal(classifyTool("mcp__brokers__get_commands_help").kind, "block", "commands is a name part");
   assert.equal(classifyTool("mcp__brokers__list_topics").allow, true);
+});
+
+test("command, script and code block a tool name only together with run or eval", () => {
+  for (const tool of ["run_command", "run_script", "eval_code", "run_code", "eval_script", "execute_command"]) {
+    assert.equal(classifyTool(`mcp__brokers__${tool}`).kind, "block", tool);
+  }
+  for (const tool of ["get_commands", "get_schema_by_command_id", "get_commands_help", "list_scripts", "get_code_owner"]) {
+    assert.equal(classifyTool(`mcp__brokers__${tool}`).allow, true, tool);
+  }
+});
+
+test("more MCP arguments that carry a credential, a Secret or a shell fragment are blocked", () => {
+  const tool = "mcp__brokers__get_schema";
+  for (const args of [
+    { resource: "secrets.v1" },
+    { resource: "secret" },
+    { auth: "Basic EXAMPLE" },
+    { header: "Bearer EXAMPLE" },
+    { cookie: "a=b" },
+    { auth: "x" },
+    { cred: "x" },
+    { credentials: "x" },
+    { url: "https://user:EXAMPLE@example.invalid" },
+    { url: "https://user@example.invalid/x" },
+    { "a;b": 1 },
+    { nested: { "a|b": 1 } },
+    { apiKey: "x" },
+  ]) {
+    assert.equal(classifyTool(tool, args).kind, "block", JSON.stringify(args));
+  }
+  for (const args of [
+    { subject: "orders-value" },
+    { author: "jane" },
+    { url: "https://example.invalid/x" },
+    { note: "basically fine" },
+    { resource: "secretary" },
+  ]) {
+    assert.equal(classifyTool(tool, args).allow, true, JSON.stringify(args));
+  }
 });
 
 test("ownership redirect: deleting a PersistentVolumeClaim is R2, managed or not", () => {
@@ -654,4 +692,164 @@ test("a variable set in front of a gated command points it somewhere else", () =
   ]) {
     assert.equal(kind(command), "block", command);
   }
+});
+
+const DELETE = "kubectl --context prod-strimzi -n kafka delete kafka payments";
+const isDestructive = (command) => {
+  const result = classifyShell(command);
+  return result.kind === "confirm" && result.actionClass === "destructive";
+};
+
+test("shell flags that take a value do not hide the -c string", () => {
+  for (const flags of ["-o posix", "-O extglob", "+o posix", "+O extglob", "--rcfile x", "--init-file x", "--rcfile=x", "-o posix -O extglob"]) {
+    assert.ok(isDestructive(`bash ${flags} -c '${DELETE}'`), flags);
+  }
+  assert.equal(kind("bash -o posix -c 'kubectl --context prod-strimzi -n kafka get pods'"), "read");
+  assert.equal(kind("bash -o posix -c 'echo hi'"), "read");
+});
+
+test("env -S and --split-string run the command line they hold", () => {
+  assert.ok(isDestructive(`env -S '${DELETE}'`));
+  assert.ok(isDestructive(`env --split-string='${DELETE}'`));
+  assert.ok(isDestructive(`env -S'${DELETE}'`));
+  assert.ok(isDestructive(`env FOO=1 -S '${DELETE}'`));
+  assert.equal(kind("env -S 'kubectl --context prod-strimzi -n kafka get pods'"), "read");
+  assert.match(commandTarget("env -S 'KUBECONFIG=x kubectl annotate pod x a=b'").ambiguous ?? "", /KUBECONFIG/);
+});
+
+test("more shells and wrappers are read through", () => {
+  for (const prefix of [
+    "dash -c", "ksh -c", "fish -c", "pwsh -c", "pwsh -Command", "pwsh -command", "powershell -Command", "powershell -command", "powershell -NoProfile -command",
+    "pwsh -ExecutionPolicy Bypass -Command", "busybox sh -c", "sudo bash -c", "zsh -c",
+  ]) {
+    assert.ok(isDestructive(`${prefix} "${DELETE}"`), prefix);
+  }
+  for (const prefix of [
+    "caffeinate -i", "caffeinate -t 60", "arch -arm64", "arch -x86_64", "ionice -c 3", "ionice -n 7", "flock -x /tmp/lock", "flock /tmp/lock",
+    "script -q /dev/null", "chrt 10", "chrt -r 10", "taskset 0x1", "taskset -c 0", "find . -exec", "find . -name x -execdir", "ssh host", "ssh -p 22 host",
+    "ssh -i key -l me host", "parallel",
+  ]) {
+    const command = prefix.startsWith("find") ? `${prefix} ${DELETE} +` : `${prefix} ${DELETE}`;
+    assert.ok(isDestructive(command), command);
+  }
+  assert.equal(kind("caffeinate -i kubectl --context prod-strimzi -n kafka get pods"), "read");
+  assert.equal(kind("ssh host kubectl --context prod-strimzi -n kafka get pods"), "read");
+  assert.equal(kind("find . -exec kubectl get pods +"), "read");
+  assert.equal(kind("find . -name x"), "read");
+  assert.equal(kind("flock /tmp/lock kubectl get secret x"), "block", "the wrapped command is classified");
+});
+
+test("a shell or wrapper that names a gated binary it cannot line up is destructive, and other commands are left alone", () => {
+  for (const command of [
+    "sudo python3 helper.py kubectl delete pod x",
+    "time python3 helper.py kubectl delete pod x",
+    "bash -c 'python3 helper.py kubectl delete pod x'",
+    "sh -c 'echo kubectl'",
+    "timeout 5 sh -c 'echo kubectl'",
+    "nohup make kubectl",
+    "env FOO=1 node run.js 'kubectl delete pod x'",
+    "xargs echo oc",
+    "watch -n 5 echo helm",
+    "bash script.sh kafka-topics.sh",
+  ]) {
+    assert.ok(isDestructive(command), command);
+  }
+  for (const command of [
+    "grep kubectl README.md",
+    'git commit -m "kubectl delete handling"',
+    "node src/cli.mjs gate -- kubectl delete pod x",
+    "echo kubectl delete pod x",
+    "command -v kubectl",
+    "sudo ls /tmp",
+    "bash -c 'echo hi'",
+  ]) {
+    assert.equal(kind(command), "read", command);
+  }
+});
+
+test("a variable or a glob in the program word is destructive, for every command", () => {
+  for (const command of [
+    `$SHELL -c "${DELETE}"`,
+    `$BASH -c '${DELETE}'`,
+    "/opt/homebrew/bin/kube?tl --context prod-strimzi -n kafka get secret x -o yaml",
+    "kubect[l] get pods",
+    "kubect* get pods",
+    "sudo $X get pods",
+    "FOO=1 $X get pods",
+    "env $X get pods",
+    "echo=1 $HOME/bin/tool",
+    "/opt/homebrew/bin/kube?tl get pods",
+  ]) {
+    assert.ok(isDestructive(command), command);
+  }
+  for (const command of ["./scripts/start.sh", "node src/cli.mjs triage", "echo $HOME", "ls $HOME/work", "ls *.txt"]) {
+    assert.equal(kind(command), "read", command);
+  }
+});
+
+test("an unquoted ?, * or [ in a gated command is blocked, and a quoted one is not", () => {
+  for (const command of [
+    "kubectl get secre? x -o yaml",
+    "kubectl get secret[s]",
+    "kubectl get s*crets",
+    "oc get secre? x",
+    "helm get val*es r",
+    "kafka-topics.sh --list --bootstrap-server b:9092 --topic t*",
+    "sudo kubectl get secre? x",
+    "bash -c 'kubectl get secre? x'",
+    'bash -c "kubectl get s*crets"',
+    "kubectl get pods -l app=k?fka",
+    "kubectl get pods -o jsonpath={.items[*].metadata.name}",
+  ]) {
+    assert.equal(kind(command), "block", command);
+  }
+  for (const command of [
+    "kubectl get pods -o jsonpath='{.items[*].metadata.name}'",
+    'kubectl get pods -o jsonpath="{.items[*].metadata.name}"',
+    "kubectl get pods -o custom-columns='NAME:.metadata.name'",
+    "kubectl get pods -o custom-columns=NAME:.metadata.name",
+    "bash -c \"kubectl get pods -o jsonpath='{.items[*].metadata.name}'\"",
+    "kubectl get pods -n kafka",
+    "ls *.txt",
+    "echo secre?",
+  ]) {
+    assert.equal(kind(command), "read", command);
+  }
+});
+
+test("a credential-like word in a flag name or a name=value pair is blocked on a command line", () => {
+  for (const command of [
+    "helm --kube-context kind-lab upgrade r ./c -n kafka --set auth.apiKey=EXAMPLE",
+    "helm upgrade r ./c --set api_key=x",
+    "helm upgrade r ./c --set api-key=x",
+    "helm upgrade r ./c --set tls.passphrase=x",
+    "helm upgrade r ./c --set a.bearer=x",
+    "helm upgrade r ./c --set a.authorization=x",
+    "helm upgrade r ./c --set a.privateKey=x",
+    "helm upgrade r ./c --api-key x",
+    "kubectl get pods --api-key=x",
+    "kubectl get pods --passphrase x",
+    "kubectl get pods --bearer x",
+    "kubectl get pods --authorization x",
+    "kubectl get pods --private-key x",
+    "kafka-topics.sh --list --bootstrap-server b:9092 --api-key=x",
+  ]) {
+    assert.equal(kind(command), "block", command);
+  }
+  assert.equal(kind("helm upgrade r ./c --set replicas=3"), "confirm");
+});
+
+test("HOME moves the default kubeconfig, and a percent-encoded word can hide a Secret path", () => {
+  assert.match(commandTarget("HOME=/tmp/x kubectl --context kind-lab -n kafka annotate pod x a=b").ambiguous ?? "", /HOME/);
+  assert.match(commandTarget("env HOME=/tmp/x helm upgrade r ./c").ambiguous ?? "", /HOME/);
+  assert.equal(commandTarget("kubectl --context kind-lab annotate pod x a=b").ambiguous, undefined);
+  for (const command of [
+    "kubectl get --raw /api/v1/namespaces/kafka/%73ecrets",
+    "oc get --raw /api/v1/namespaces/kafka/%73ecrets",
+    "kubectl get pods -l a=%41",
+    "sudo kubectl get --raw /api/v1/namespaces/kafka/%53ecrets",
+  ]) {
+    assert.equal(kind(command), "block", command);
+  }
+  assert.equal(kind("kubectl get pods -n kafka"), "read");
 });
