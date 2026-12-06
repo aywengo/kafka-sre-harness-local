@@ -209,6 +209,10 @@ export default function writeGate(pi, options = {}) {
     if (event?.message?.role !== "assistant") return undefined;
     const text = assistantText(event.message);
     if (!text) return undefined;
+    // Taken before any await: a reply that began while a repair was awaiting its
+    // echo was written before the model saw the follow-up, even if the echo
+    // arrives while this reply is still being reviewed.
+    const awaitedAtStart = awaitingEcho;
     let reviewed;
     try {
       reviewed = await review(text);
@@ -231,7 +235,7 @@ export default function writeGate(pi, options = {}) {
     // A repair was sent and its echo has not been seen, so the model has not
     // answered it yet. A failing reply is still shown quarantined, and nothing
     // else happens: no record, no second repair, no state change.
-    if (awaitingEcho !== null && !repairState.closed) {
+    if (awaitedAtStart !== null && !repairState.closed) {
       if (reviewed.text === text) return undefined;
       return { message: replaceAssistantText(event.message, reviewed.text) };
     }

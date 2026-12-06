@@ -1264,6 +1264,51 @@ describe("Pi message_end repair", () => {
     });
   });
 
+  test("(j) a reply whose review was in flight when the echo arrived is still a reply from before the echo", { timeout: 30000 }, async () => {
+    await withScenario({ sequence: [INVENTED, PASS, PASS] }, async ({ box, fixture }) => {
+      const held = deferred();
+      const reached = deferred();
+      let calls = 0;
+      const handlers = {};
+      const sent = [];
+      writeGate({ on(name, fn) { handlers[name] = fn; }, sendUserMessage: (...args) => { sent.push(args); } }, {
+        now: NOW,
+        verifierUrl: fixture.url,
+        verifierTimeoutMs: 3000,
+        memoryDir: box.memory,
+        maxRetries: 2,
+        verifierFetch: async (...args) => {
+          calls += 1;
+          if (calls === 2) {
+            reached.resolve();
+            await held.promise;
+          }
+          return fetch(...args);
+        },
+      });
+      // R1 fails and the follow-up T is sent.
+      await handlers.message_end({ message: asst(BAD_CONFIG) });
+      assert.equal(sent.length, 1);
+      // R2 was written before the model saw T. Its review is held at the verifier.
+      const second = handlers.message_end({ message: asst(GOOD_CONFIG) });
+      await reached.promise;
+      // The echo of T arrives while R2 is still being reviewed.
+      assert.equal(await handlers.message_end({ message: user(sent[0][0]) }), undefined);
+      held.resolve();
+      assert.equal(await second, undefined, "R2 is passed through unchanged");
+      assert.equal(sent.length, 1, "no second follow-up");
+      const early = await readRows(box.memory);
+      assert.equal(early.some((row) => row.verifier.outcome === "repaired" || row.verifier.outcome === "withdrawn"), false, "R2 settled nothing");
+      assert.deepEqual(early, []);
+      // A real reply to T decides the repair, once.
+      assert.equal(await handlers.message_end({ message: asst(GOOD_CONFIG) }), undefined);
+      const rows = await readRows(box.memory);
+      assert.equal(rows.length, 1);
+      assert.deepEqual(rowShape(rows[0]), { retries: 1, maxRetries: 2, initial: "repair", final: "pass", outcome: "repaired" });
+      assert.equal(sent.length, 1);
+    });
+  });
+
   test("(j) a real operator message or a rejected send ends the wait for the echo", { timeout: 30000 }, async () => {
     await withScenario({ sequence: [INVENTED, PASS] }, async ({ box, fixture }) => {
       const { handlers, sent } = piGate(box, fixture.url, { maxRetries: 1 });
