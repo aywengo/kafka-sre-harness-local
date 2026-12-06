@@ -585,6 +585,65 @@ describe("verifier repair", () => {
     }
   });
 
+  // A rule may be "ksre:" plus up to 200 free characters, so the verifier's own
+  // reason can carry a token. It is not shown and the block is never retried.
+  const WITHHELD = (verdict) => `Verifier verdict ${verdict}. The verifier's codes and rules were withheld because they held a credential or an opaque token.`;
+  const TOKEN = "FAKEFAKEFAKEFAKEFAKE0123456789";
+  const PASSWORD_VALUE = "not-a-real-value";
+  const WITHHELD_SCRIPTS = [
+    ["an opaque token in a rule", { ...INVENTED, violations: [violation(CODE, `ksre:x/${TOKEN}`)] }, TOKEN],
+    ["an opaque token in a code", { ...INVENTED, violations: [violation(`ksre:violation-category/${TOKEN}`, RULE)] }, TOKEN],
+    ["a credential in a rule", { ...INVENTED, violations: [violation(CODE, `ksre:x/password:${PASSWORD_VALUE}`)] }, PASSWORD_VALUE],
+  ];
+
+  for (const [label, script, secret] of WITHHELD_SCRIPTS) {
+    for (const maxRetries of [0, 1, 2]) {
+      test(`a verifier reason with ${label} is withheld and never retried (max retries ${maxRetries})`, async () => {
+        const { report, modelRequests, verifierRequests } = await scenario([BAD_CONFIG, GOOD_CONFIG], script, { maxRetries });
+        assert.equal(modelRequests.length, 1, "one model call");
+        assert.equal(verifierRequests.length, 1);
+        assert.deepEqual(report.verification, { maxRetries, retries: 0, initialVerdict: "repair", finalVerdict: "repair", outcome: "fail-closed", timeoutMs: 3000 });
+        assert.equal(report.verifier[0].reasonWithheld, true);
+        assert.equal(report.verifier[0].reason, WITHHELD("repair"));
+        assert.equal(isRetryableCheck(report.verifier[0]), false);
+        assert.ok(report.markdown.includes(`Verifier reason: ${WITHHELD("repair")} Required read-only check: `));
+        assert.equal(report.markdown.includes("retention.bogus.ms"), false, "the block is stripped");
+        for (const text of [report.markdown, report.model.text]) {
+          assert.equal(text.includes(secret), false);
+          assert.equal(text.includes("ksre:x/"), false);
+        }
+      });
+    }
+  }
+
+  test("a reason that is not withheld is the one formatVerifierReason gives, byte for byte", async () => {
+    const fixture = await startFixture(INVENTED);
+    try {
+      const reviewed = await reviewVisibleText(BAD_CONFIG, { baseUrl: fixture.url, gateContext: "proposal" });
+      const [check] = reviewed.checks;
+      const reason = formatVerifierReason({ result: { verdict: "repair", claim_status: "cited", quarantined: false, violations: [{ code: CODE, rule: RULE }] } });
+      assert.equal(check.reason, reason);
+      assert.equal(check.reasonWithheld, undefined);
+      assert.equal(looksOpaque(check.reason), false);
+      assert.ok(reviewed.text.includes(`Verifier reason: ${reason} Required read-only check: `));
+    } finally {
+      await fixture.close();
+    }
+  });
+
+  test("isRetryableCheck refuses a check whose reason was withheld, and a finding's code is held to the opaque test", () => {
+    const plain = { verdict: "repair", failureMode: null, quarantined: false, rules: [RULE], codes: [CODE] };
+    assert.equal(isRetryableCheck(plain), true);
+    assert.equal(isRetryableCheck({ ...plain, reasonWithheld: false }), true);
+    assert.equal(isRetryableCheck({ ...plain, reasonWithheld: true }), false);
+    assert.equal(canRetry([{ ...plain, reasonWithheld: true }]), false);
+    const opaque = `ksre:violation-category/${"a".repeat(24)}1`;
+    const found = safeFindings({ details: { findings: [{ code: opaque, rule: RULE, name: "retention.bogus.ms" }] } })[0];
+    assert.equal(found.code, null);
+    assert.equal(found.rule, RULE);
+    assert.equal(safeFindings({ details: { findings: [{ code: CODE, rule: RULE }] } })[0].code, CODE);
+  });
+
   // ---- (d) (e) a verifier that cannot be trusted
 
   test("(d) a verifier that times out fails closed at once", async () => {

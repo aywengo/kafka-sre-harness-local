@@ -9,10 +9,10 @@ import { fileURLToPath } from "node:url";
 import writeGate from "../.pi/extensions/write-gate.js";
 import { enforceShellWithVerifier, verifyGatedCommand } from "../src/verifier-execution.mjs";
 import { summarizeWithRepair } from "../src/llm.mjs";
-import { canRetry, isRetryableCheck, repairFeedback } from "../src/verifier-repair.mjs";
+import { canRetry, isRetryableCheck, looksOpaque, repairFeedback } from "../src/verifier-repair.mjs";
 import { applyVerifierToReport,proposalsAreQuarantined, reviewVisibleText } from "../src/verifier-proposals.mjs";
 import { ONTOLOGY_PIN } from "../src/ontology-pin.mjs";
-import { VERIFIER_COMMIT, VERIFIER_TOOLS, callVerifier, holdsCredential, passEnvelope } from "../src/verifier.mjs";
+import { VERIFIER_COMMIT, VERIFIER_TOOLS, callVerifier, formatVerifierReason, holdsCredential, passEnvelope } from "../src/verifier.mjs";
 import { startFixture } from "./verifier-fixture.mjs";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
@@ -823,6 +823,25 @@ test("the pinned verifier checks command, manifest_yaml, and scope plus config",
     assert.equal(failed.verification.retries, 0);
     assert.equal(failed.verification.finalVerdict, "escalate");
     assert.equal(failed.verification.outcome, "fail-closed");
+
+    // The real codes and rules are shown as they were, never withheld. The check
+    // does not carry the envelope, so the reason is compared with the one built
+    // from the verdict, claim status, codes and rules the check does carry.
+    for (const [real, code, rule] of [
+      [check, "ksre:violation-category/invented-config-key", null],
+      [flagged.checks[0], "ksre:violation-category/invented-config-key", "verifier:rule/invented-flag"],
+      [closed.checks[0], "ksre:violation-category/availability-risk", null],
+    ]) {
+      const violations = real.codes.map((item, index) => ({ code: item, rule: real.rules[index] }));
+      const expected = formatVerifierReason({ result: { verdict: real.verdict, claim_status: real.claimStatus, quarantined: real.quarantined, violations } });
+      assert.equal(real.reason, expected);
+      assert.notEqual(real.reasonWithheld, true);
+      assert.equal(looksOpaque(real.reason), false, real.reason);
+      assert.equal(holdsCredential(real.reason), false, real.reason);
+      assert.ok(real.reason.includes(code), real.reason);
+      if (rule !== null) assert.ok(real.reason.includes(rule), real.reason);
+      for (const item of real.rules) assert.ok(real.reason.includes(item), item);
+    }
   } finally {
     stop();
   }

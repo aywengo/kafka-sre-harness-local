@@ -12,7 +12,20 @@ import {
   localRefusal,
   verdictOf,
 } from "./verifier.mjs";
-import { requiredReadOnlyCheck, safeFindings } from "./verifier-repair.mjs";
+import { looksOpaque, requiredReadOnlyCheck, safeFindings } from "./verifier-repair.mjs";
+
+const REASON_VERDICTS = new Set(["pass", "repair", "block", "escalate"]);
+
+// The verifier's reason as it is shown, computed once for a check. A rule may
+// hold up to 200 free characters, so a reason that looks like a credential or
+// an opaque token is replaced by a fixed sentence, and the check is marked so
+// it is never retried.
+function reasonOf(review) {
+  const reason = review.envelope ? formatVerifierReason(review.envelope) : (typeof review.reason === "string" ? review.reason : null);
+  if (reason === null || (!holdsCredential(reason) && !looksOpaque(reason))) return { reason, withheld: false };
+  const verdict = REASON_VERDICTS.has(review.envelope?.result?.verdict) ? review.envelope.result.verdict : "none";
+  return { reason: `Verifier verdict ${verdict}. The verifier's codes and rules were withheld because they held a credential or an opaque token.`, withheld: true };
+}
 
 const FENCE = /```([A-Za-z0-9_-]*)\n([\s\S]*?)```/g;
 const LINE_COMMAND = /^(?:\$\s*)?((?:kubectl|oc|helm|kafka-[a-z0-9-]+)\b.*)$/gm;
@@ -103,8 +116,8 @@ function summaryOf(envelope) {
 // gave it: the claim status is only recorded (in checks[].claimStatus), never
 // rewritten. "This is not verified advice." stays the last sentence, because
 // proposalsAreQuarantined looks for it just before a retained block.
-function banner(envelope, readOnlyCheck) {
-  return `Unverified (claim status). Blocked by the deterministic gate. Verifier reason: ${formatVerifierReason(envelope)} Required read-only check: ${readOnlyCheck} This is not verified advice.`;
+function banner(reason, readOnlyCheck) {
+  return `Unverified (claim status). Blocked by the deterministic gate. Verifier reason: ${reason} Required read-only check: ${readOnlyCheck} This is not verified advice.`;
 }
 
 function passNote(envelope) {
@@ -140,13 +153,13 @@ async function reviewOne(span, options) {
   return summaryOf(reply.envelope);
 }
 
-function renderSpan(span, review, annotatePass, readOnlyCheck, strip) {
+function renderSpan(span, review, annotatePass, readOnlyCheck, strip, reason) {
   const secret = review.rules?.includes("ksre:forbidden-operation/credential-in-arguments");
   if (review.verdict === "pass" && annotatePass) {
     return `${passNote(review.envelope)}\n\n${span.text}`;
   }
   if (review.verdict === "pass") return null;
-  const head = banner(review.envelope, readOnlyCheck);
+  const head = banner(reason, readOnlyCheck);
   // strip drops the block itself: only the banner is left in its place.
   if (strip || secret || MARKER_IN(span.text)) return head;
   return `${head}\n\n${span.text}`;
@@ -172,10 +185,12 @@ export async function reviewVisibleText(text, options = {}) {
     const review = await reviewOne(span, options);
     const findings = safeFindings(review.envelope);
     const readOnlyCheck = review.verdict === "pass" ? null : requiredReadOnlyCheck(span.kind, { ...review, findings });
+    const { reason, withheld } = reasonOf(review);
     checks.push({
       kind: span.kind,
       verdict: review.verdict,
-      reason: typeof review.reason === "string" ? review.reason : null,
+      reason,
+      ...(withheld ? { reasonWithheld: true } : {}),
       codes: review.codes,
       rules: review.rules,
       claimStatus: review.claimStatus,
@@ -184,7 +199,7 @@ export async function reviewVisibleText(text, options = {}) {
       findings,
       readOnlyCheck,
     });
-    const rendered = renderSpan(span, review, annotatePass, readOnlyCheck, options.strip === true);
+    const rendered = renderSpan(span, review, annotatePass, readOnlyCheck, options.strip === true, reason);
     const chunk = source.slice(cursor, span.start);
     out += failed ? scrubClaims(chunk) : chunk;
     if (rendered === null) out += source.slice(span.start, span.end);

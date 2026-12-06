@@ -154,7 +154,7 @@ async function decide(event) {
   // when it is the quarantine already shown. Anything else, including a
   // repeated or new command, is checked again.
   const pending = state.closed === false && state.initialVerdict !== null;
-  if (!text) {
+  if (!text.trim()) {
     // A pending repair answered with nothing: there is nothing to show, so the
     // stop goes through, and the turn is settled once as fail-closed.
     if (continuation && pending) {

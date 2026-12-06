@@ -12,7 +12,6 @@ import {
   nextRepairStep,
   pendingRepairBanner,
   reviewFailureBanner,
-  withheldRepairBanner,
 } from "../src/verifier-repair.mjs";
 import { startFixture } from "./verifier-fixture.mjs";
 
@@ -23,6 +22,10 @@ const NOW = new Date("2026-12-06T08:00:00Z");
 const CODE = "ksre:violation-category/invented-config-key";
 const RULE = "verifier:rule/invented-config-key";
 const FAKE = "FAKE-NOT-A-SECRET-123";
+
+const TOKEN = "FAKEFAKEFAKEFAKEFAKE0123456789";
+const PASSWORD_VALUE = "not-a-real-value";
+const WITHHELD = (verdict) => `Verifier verdict ${verdict}. The verifier's codes and rules were withheld because they held a credential or an opaque token.`;
 
 const BAD_CONFIG = "The topic is under replicated. Try this setting.\n\n```properties\nretention.bogus.ms=1\n```\n";
 const OTHER_BAD_CONFIG = "A different try.\n\n```properties\nretention.other.ms=1\n```\n";
@@ -46,6 +49,11 @@ const INVENTED = {
     explanation: "retention.bogus.ms is not a Kafka config key.",
   }],
 };
+const WITHHELD_SCRIPTS = [
+  ["an opaque token in a rule", { ...INVENTED, violations: [violation(CODE, `ksre:x/${TOKEN}`)] }, TOKEN],
+  ["an opaque token in a code", { ...INVENTED, violations: [violation(`ksre:violation-category/${TOKEN}`, RULE)] }, TOKEN],
+  ["a credential in a rule", { ...INVENTED, violations: [violation(CODE, `ksre:x/password:${PASSWORD_VALUE}`)] }, PASSWORD_VALUE],
+];
 const BLOCK = { kind: "scripted", verdict: "block", claim: "observed", violations: [violation("ksre:violation-category/unsupported-claim", "verifier:rule/unsupported-claim")] };
 const ESCALATE = { ...BLOCK, verdict: "escalate" };
 const PASS = { kind: "pass" };
@@ -763,32 +771,70 @@ describe("Claude Code Stop hook repair", () => {
     });
   });
 
-  test("(n) a repair request that holds an opaque token is not sent: fail-closed, no retry, and the token is not shown", { timeout: 30000 }, async () => {
-    const token = "FAKEFAKEFAKEFAKEFAKE0123456789";
-    const tokenRule = `ksre:x/${token}`;
-    const script = { ...INVENTED, violations: [violation(CODE, tokenRule)] };
-    await withScenario(script, async ({ box, fixture }) => {
-      const run = await stop(box, { session_id: "session-n", last_assistant_message: BAD_CONFIG }, { url: fixture.url });
-      assert.equal(run.status, 0, run.stderr);
-      assert.ok(isFailClosed(run), run.reason);
-      assert.equal(isRepair(run, 1, 1), false);
-      assert.equal(run.stdout.includes(token), false);
-      assert.equal(run.stdout.includes("repair attempt"), false);
-      assert.equal(run.reason.includes("retention.bogus.ms"), false);
-      assert.ok(run.reason.endsWith(`\n\n${withheldRepairBanner("repair")}`), run.reason);
-      assert.equal(run.reason.includes("Failure mode"), false, "not the malformed-reply banner");
-      for (const never of [token, "The topic is under replicated", "retention", CODE, RULE, "ksre:x/"]) assert.equal(run.reason.includes(never), false, never);
-      const rows = await readRows(box.memory);
-      assert.equal(rows.length, 1);
-      assert.deepEqual(rowShape(rows[0]), { retries: 0, maxRetries: 1, initial: "repair", final: "repair", outcome: "fail-closed" });
-      assert.equal(JSON.stringify(rows).includes(token), false);
-      for (const name of await readdir(box.state)) {
-        const stored = await readFile(path.join(box.state, name), "utf8");
-        assert.equal(stored.includes(token), false);
-        assert.equal(JSON.parse(stored).closed, true);
-      }
+  test("(m) a reply that is only whitespace is treated like an empty one", { timeout: 30000 }, async () => {
+    for (const blank of [" ", "\n\n", " \t\r\n "]) {
+      await withScenario(INVENTED, async ({ box, fixture }) => {
+        const first = await stop(box, { session_id: "session-ws", last_assistant_message: BAD_CONFIG }, { url: fixture.url });
+        assert.ok(isRepair(first, 1, 1), first.reason);
+        const second = await stop(box, { session_id: "session-ws", stop_hook_active: true, last_assistant_message: blank }, { url: fixture.url });
+        assert.equal(second.status, 0, second.stderr);
+        assert.equal(second.stdout, "");
+        assert.equal(fixture.requests.length, 1, "nothing was sent to the verifier");
+        const rows = await readRows(box.memory);
+        assert.equal(rows.length, 1);
+        assert.deepEqual(rowShape(rows[0]), { retries: 1, maxRetries: 1, initial: "repair", final: "repair", outcome: "fail-closed" });
+        const [name] = await readdir(box.state);
+        assert.deepEqual(JSON.parse(await readFile(path.join(box.state, name), "utf8")), { retries: 1, initialVerdict: "repair", closed: true, names: ["retention.bogus.ms"] });
+      });
+    }
+    await withScenario(PASS, async ({ box, fixture }) => {
+      const run = await stop(box, { session_id: "session-ws2", last_assistant_message: "  \n" }, { url: fixture.url });
+      assert.equal(run.stdout, "");
+      assert.deepEqual(await readRows(box.memory), []);
+      await assert.rejects(() => readdir(box.state), { code: "ENOENT" });
     });
   });
+
+  // (n) The verifier's own reason can carry a token (a rule is "ksre:" plus up to
+  // 200 free characters). It is not shown, the block is never retried, and the
+  // turn is blocked once with a quarantine that holds none of it.
+  for (const [label, script, secret] of WITHHELD_SCRIPTS) {
+    for (const maxRetries of ["1", "0"]) {
+      test(`(n) a verifier reason with ${label} is withheld: one block, no retry, nothing of it shown (max retries ${maxRetries})`, { timeout: 30000 }, async () => {
+        await withScenario(script, async ({ box, fixture }) => {
+          const env = { KAFKA_SRE_VERIFIER_MAX_RETRIES: maxRetries };
+          const options = { url: fixture.url, env };
+          const run = await stop(box, { session_id: "session-n", last_assistant_message: BAD_CONFIG }, options);
+          assert.equal(run.status, 0, run.stderr);
+          assert.ok(isFailClosed(run), run.reason);
+          assert.equal(isRepair(run, 1, 1), false);
+          assert.equal(run.stdout.includes("repair attempt"), false);
+          assert.ok(run.reason.includes(`Verifier reason: ${WITHHELD("repair")} Required read-only check: `), run.reason);
+          assert.equal(run.reason.includes("Failure mode"), false, "not the malformed-reply banner");
+          for (const never of [secret, CODE, RULE, "ksre:x/"]) assert.equal(run.stdout.includes(never), false, never);
+          const rows = await readRows(box.memory);
+          assert.equal(rows.length, 1);
+          assert.deepEqual(rowShape(rows[0]), { retries: 0, maxRetries: Number(maxRetries), initial: "repair", final: "repair", outcome: "fail-closed" });
+          assert.equal(JSON.stringify(rows).includes(secret), false);
+          const files = await readdir(box.state);
+          assert.equal(files.length, 1);
+          assert.match(files[0], /^[0-9a-f]{32}\.json$/);
+          const stored = await readFile(path.join(box.state, files[0]), "utf8");
+          assert.equal(stored.includes(secret), false);
+          assert.deepEqual(JSON.parse(stored), { retries: 0, initialVerdict: "repair", closed: true, names: [] });
+
+          // The same failing block repeated in the continuation is the closed turn: blocked again, nothing shown, no second row.
+          const again = await stop(box, { session_id: "session-n", stop_hook_active: true, last_assistant_message: BAD_CONFIG }, options);
+          assert.equal(again.status, 0, again.stderr);
+          assert.ok(isFailClosed(again), again.reason);
+          assert.ok(again.reason.includes(WITHHELD("repair")), again.reason);
+          for (const never of [secret, CODE, RULE, "ksre:x/"]) assert.equal(again.stdout.includes(never), false, never);
+          assert.equal((await readRows(box.memory)).length, 1, "the closed turn is logged once");
+          assert.equal(fixture.requests.length, 2);
+        });
+      });
+    }
+  }
 
   test("(i) a repaired reply that edits the block under the banner is reviewed, not accepted", { timeout: 30000 }, async () => {
     await withScenario(INVENTED, async ({ box, fixture }) => {
@@ -1139,20 +1185,109 @@ describe("Pi message_end repair", () => {
     });
   });
 
-  test("(g) a sendUserMessage that rejects rolls the state and the feedback back", { timeout: 30000 }, async () => {
-    await withScenario(INVENTED, async ({ box, fixture }) => {
-      const gate = piGate(box, fixture.url, { maxRetries: 1, send: () => Promise.reject(new Error("no session")) });
-      const failed = await gate.handlers.message_end({ message: asst(BAD_CONFIG) });
-      assert.equal(gate.sent.length, 1);
-      assert.match(textOf(failed), /Unverified \(claim status\)/);
-      assert.equal(textOf(failed).includes("repair attempt"), false);
+  // Pi may have delivered a follow-up whose send promise rejected. Its echo is
+  // then ours, in either shape Pi uses for a user message, and it keeps the
+  // closed state: the model's reply to it gets no second repair.
+  const echoShapes = [
+    ["a plain string", (text) => ({ role: "user", content: text })],
+    ["a list of text parts", (text) => ({ role: "user", content: [{ type: "text", text }] })],
+  ];
+  for (const [label, echo] of echoShapes) {
+    test(`(g) a sendUserMessage that rejects closes the turn and the echo of it (${label}) is still ours`, { timeout: 30000 }, async () => {
+      await withScenario(INVENTED, async ({ box, fixture }) => {
+        const gate = piGate(box, fixture.url, { maxRetries: 1, send: () => Promise.reject(new Error("no session")) });
+        const failed = await gate.handlers.message_end({ message: asst(BAD_CONFIG) });
+        assert.equal(gate.sent.length, 1);
+        assert.match(textOf(failed), /Unverified \(claim status\)/);
+        assert.equal(textOf(failed).includes("repair attempt"), false);
+        const rows = await readRows(box.memory);
+        assert.equal(rows.length, 1);
+        assert.deepEqual(rowShape(rows[0]), { retries: 0, maxRetries: 1, initial: "repair", final: "repair", outcome: "fail-closed" });
+        // The feedback is still remembered, so its echo does not reset the turn.
+        assert.equal(await gate.handlers.message_end({ message: echo(gate.sent[0][0]) }), undefined);
+        const reply = await gate.handlers.message_end({ message: asst(BAD_CONFIG) });
+        assert.equal(gate.sent.length, 1, "the reply to the echo gets no second repair");
+        assert.match(textOf(reply), /Unverified \(claim status\)/);
+        assert.equal((await readRows(box.memory)).length, 1, "the closed turn writes no second row");
+        // A real operator message is a new prompt with a new budget.
+        assert.equal(await gate.handlers.message_end({ message: user("A new question.") }), undefined);
+        await gate.handlers.message_end({ message: asst(BAD_CONFIG) });
+        assert.equal(gate.sent.length, 2, "a new operator prompt has a new budget, so it tried again");
+      });
+    });
+  }
+
+  test("an echo is recognised whether Pi gives the text as a string or as a list of parts", { timeout: 30000 }, async () => {
+    for (const [label, echo] of echoShapes) {
+      await withScenario(INVENTED, async ({ box, fixture }) => {
+        const { handlers, sent } = piGate(box, fixture.url, { maxRetries: 2 });
+        await handlers.message_end({ message: asst(BAD_CONFIG) });
+        assert.equal(sent.length, 1, label);
+        assert.equal(await handlers.message_end({ message: echo(sent[0][0]) }), undefined);
+        await handlers.message_end({ message: asst(BAD_CONFIG) });
+        assert.equal(sent.length, 2, `${label}: the echo kept the turn, so this is attempt 2`);
+        assert.match(sent[1][0], /repair attempt 2 of 2/, label);
+      });
+    }
+  });
+
+  test("(j) a reply that arrives before the echo of the follow-up does not settle the repair", { timeout: 30000 }, async () => {
+    await withScenario({ sequence: [INVENTED, INVENTED, PASS, PASS] }, async ({ box, fixture }) => {
+      const { handlers, sent } = piGate(box, fixture.url, { maxRetries: 2 });
+      await handlers.message_end({ message: asst(BAD_CONFIG) });
+      assert.equal(sent.length, 1);
+      // The follow-up is queued until the run ends, so these replies are older than it.
+      const stillBad = await handlers.message_end({ message: asst(BAD_CONFIG) });
+      assert.match(textOf(stillBad), /Unverified \(claim status\)/);
+      assert.equal(textOf(stillBad).includes("retention.bogus.ms=1"), true, "shown quarantined, as a fail-closed display");
+      assert.equal(textOf(stillBad).includes("repair attempt"), false);
+      assert.equal(await handlers.message_end({ message: asst(GOOD_CONFIG) }), undefined, "a passing reply is left as it is");
+      assert.equal(await handlers.message_end({ message: asst("Leave the retention setting at its default.") }), undefined, "so is one with nothing to check");
+      assert.equal(sent.length, 1, "no second follow-up");
+      assert.deepEqual(await readRows(box.memory), [], "no row until the echo was seen");
+      // After the echo the reply decides the repair, as before.
+      assert.equal(await handlers.message_end({ message: user(sent[0][0]) }), undefined);
+      assert.equal(await handlers.message_end({ message: asst(GOOD_CONFIG) }), undefined);
       const rows = await readRows(box.memory);
       assert.equal(rows.length, 1);
-      assert.deepEqual(rowShape(rows[0]), { retries: 0, maxRetries: 1, initial: "repair", final: "repair", outcome: "fail-closed" });
-      // The feedback is no longer remembered, so its text is a new operator prompt.
-      assert.equal(await gate.handlers.message_end({ message: user(gate.sent[0][0]) }), undefined);
-      await gate.handlers.message_end({ message: asst(BAD_CONFIG) });
-      assert.equal(gate.sent.length, 2, "a new operator prompt has a new budget, so it tried again");
+      assert.deepEqual(rowShape(rows[0]), { retries: 1, maxRetries: 2, initial: "repair", final: "pass", outcome: "repaired" });
+    });
+    // After the echo, nothing to check is withdrawn.
+    await withScenario(INVENTED, async ({ box, fixture }) => {
+      const { handlers, sent } = piGate(box, fixture.url);
+      await handlers.message_end({ message: asst(BAD_CONFIG) });
+      assert.equal(await handlers.message_end({ message: asst("Leave the retention setting at its default.") }), undefined);
+      assert.deepEqual(await readRows(box.memory), []);
+      await handlers.message_end({ message: user(sent[0][0]) });
+      assert.equal(await handlers.message_end({ message: asst("Leave the retention setting at its default.") }), undefined);
+      assert.deepEqual(rowShape((await readRows(box.memory))[0]), { retries: 1, maxRetries: 1, initial: "repair", final: "none", outcome: "withdrawn" });
+    });
+  });
+
+  test("(j) a real operator message or a rejected send ends the wait for the echo", { timeout: 30000 }, async () => {
+    await withScenario({ sequence: [INVENTED, PASS] }, async ({ box, fixture }) => {
+      const { handlers, sent } = piGate(box, fixture.url, { maxRetries: 1 });
+      await handlers.message_end({ message: asst(BAD_CONFIG) });
+      assert.equal(sent.length, 1);
+      await handlers.message_end({ message: user("A new question.") });
+      // The operator spoke, so the next reply answers the operator and is not held back.
+      assert.equal(await handlers.message_end({ message: asst(GOOD_CONFIG) }), undefined);
+      assert.deepEqual(await readRows(box.memory), [], "nothing was pending after the reset");
+    });
+    await withScenario({ sequence: [INVENTED, INVENTED] }, async ({ box, fixture }) => {
+      let reject;
+      const gate = piGate(box, fixture.url, { maxRetries: 2, send: () => new Promise((_, fail) => { reject = fail; }) });
+      const first = gate.handlers.message_end({ message: asst(BAD_CONFIG) });
+      while (gate.sent.length === 0) await new Promise((resolve) => setImmediate(resolve));
+      reject(new Error("no session"));
+      assert.match(textOf(await first), /Unverified \(claim status\)/);
+      const rows = await readRows(box.memory);
+      assert.equal(rows.length, 1);
+      assert.equal(rows[0].verifier.outcome, "fail-closed");
+      // The turn is closed and the wait is over: a failing reply is the plain quarantine, with no second follow-up.
+      assert.match(textOf(await gate.handlers.message_end({ message: asst(BAD_CONFIG) })), /Unverified \(claim status\)/);
+      assert.equal(gate.sent.length, 1);
+      assert.equal((await readRows(box.memory)).length, 1);
     });
   });
 
@@ -1245,6 +1380,29 @@ describe("Pi message_end repair", () => {
     });
   });
 
+  for (const [label, script, secret] of WITHHELD_SCRIPTS) {
+    for (const maxRetries of [1, 2, 0]) {
+      test(`(n) a verifier reason with ${label} is withheld: nothing is shown or sent (max retries ${maxRetries})`, { timeout: 30000 }, async () => {
+        await withScenario(script, async ({ box, fixture }) => {
+          const { handlers, sent } = piGate(box, fixture.url, { maxRetries });
+          const result = await handlers.message_end({ message: asst(BAD_CONFIG) });
+          assert.equal(sent.length, 0, "no follow-up");
+          const shown = textOf(result);
+          assert.ok(shown.includes(`Verifier reason: ${WITHHELD("repair")} Required read-only check: `), shown);
+          assert.equal(shown.includes("repair attempt"), false);
+          for (const never of [secret, CODE, RULE, "ksre:x/"]) assert.equal(shown.includes(never), false, never);
+          const again = await handlers.message_end({ message: asst(BAD_CONFIG) });
+          assert.equal(sent.length, 0, "the closed turn sends nothing");
+          assert.equal(textOf(again).includes(secret), false);
+          const rows = await readRows(box.memory);
+          assert.equal(rows.length, 1);
+          assert.deepEqual(rowShape(rows[0]), { retries: 0, maxRetries, initial: "repair", final: "repair", outcome: "fail-closed" });
+          assert.equal(JSON.stringify(rows).includes(secret), false);
+        });
+      });
+    }
+  }
+
   test("(h) a refused setting says so in the replaced text and sends nothing", { timeout: 30000 }, async () => {
     await withScenario(INVENTED, async ({ box, fixture }) => {
       const gate = piGate(box, fixture.url, { maxRetries: 9 });
@@ -1261,5 +1419,132 @@ describe("Pi message_end repair", () => {
       const valid = piGate(box, fixture.url, { maxRetries: 0 });
       assert.equal(textOf(await valid.handlers.message_end({ message: asst(BAD_CONFIG) })).includes("was refused"), false);
     });
+  });
+});
+
+// Every sequence of up to 5 events against the fake pi and the fixture verifier.
+// The send of a follow-up is a promise the test settles itself, so a rejection
+// can come before or after the echo, and a reply can arrive while the handler
+// of the message that sent the follow-up is still waiting.
+const SEQUENCE_EVENTS = ["fail", "pass", "none", "echo", "reject", "operator"];
+const SEQUENCE_LENGTH = 5;
+const OUTCOMES = new Set(["verified", "repaired", "withdrawn", "nothing-to-check", "fail-closed"]);
+const REPLY = { fail: BAD_CONFIG, pass: GOOD_CONFIG, none: "Leave the retention setting at its default." };
+
+function deferred() {
+  const out = {};
+  out.promise = new Promise((resolve, reject) => { out.resolve = resolve; out.reject = reject; });
+  return out;
+}
+
+function* allSequences(length) {
+  const pick = (prefix) => (function* walk() {
+    if (prefix.length > 0) yield prefix;
+    if (prefix.length === length) return;
+    for (const event of SEQUENCE_EVENTS) yield* pick([...prefix, event]);
+  })();
+  yield* pick([]);
+}
+
+async function runSequence(sequence, maxRetries, { fixture, memory }) {
+  const label = `${sequence.join(",")} (max retries ${maxRetries})`;
+  fixture.script.sequence = sequence.filter((event) => event === "fail" || event === "pass").map((event) => (event === "fail" ? INVENTED : PASS));
+  fixture.requests.length = 0;
+  const handlers = {};
+  const sends = [];
+  let signal = deferred();
+  const pi = {
+    on(name, fn) { handlers[name] = fn; },
+    sendUserMessage(text) {
+      const record = { text, done: deferred(), settled: false, awaiting: true, echoed: false, handler: null, kind: "fail" };
+      sends.push(record);
+      signal.resolve();
+      return record.done.promise;
+    },
+  };
+  writeGate(pi, { now: NOW, verifierUrl: fixture.url, verifierTimeoutMs: 3000, memoryDir: memory, maxRetries });
+
+  let operatorBase = 0;
+  let rowsSeen = 0;
+  const checkRows = async (kind, wasAwaiting) => {
+    const rows = await readRows(memory);
+    for (const row of rows.slice(rowsSeen)) {
+      const outcome = row.verifier?.outcome;
+      assert.ok(OUTCOMES.has(outcome), `${label}: outcome ${outcome}`);
+      assert.equal(row.kind, "verifier-repair", label);
+      if (wasAwaiting) assert.equal(outcome === "repaired" || outcome === "withdrawn", false, `${label}: ${outcome} between a send and its echo`);
+      // A repaired row is written for a reply that had at least one check and all passed.
+      if (outcome === "repaired") assert.equal(kind, "pass", `${label}: repaired for a ${kind} reply`);
+      if (outcome === "withdrawn") assert.equal(kind, "none", `${label}: withdrawn for a ${kind} reply`);
+    }
+    rowsSeen = rows.length;
+  };
+
+  for (const [index, event] of sequence.entries()) {
+    const awaiting = sends.some((record) => record.awaiting);
+    if (event === "fail" || event === "pass" || event === "none") {
+      signal = deferred();
+      const handler = handlers.message_end({ message: asst(REPLY[event]) });
+      const first = await Promise.race([handler.then(() => "done"), signal.promise.then(() => "sent")]);
+      if (first === "sent") {
+        sends.at(-1).handler = handler;
+        sends.at(-1).kind = event;
+      }
+      await checkRows(event, awaiting);
+    } else if (event === "echo") {
+      const last = sends.at(-1);
+      if (last && !last.echoed) {
+        last.echoed = true;
+        last.awaiting = false;
+        const message = index % 2 === 0 ? { role: "user", content: last.text } : user(last.text);
+        assert.equal(await handlers.message_end({ message }), undefined, label);
+      }
+    } else if (event === "reject") {
+      const last = sends.at(-1);
+      if (last && !last.settled) {
+        last.settled = true;
+        last.awaiting = false;
+        last.done.reject(new Error("no session"));
+        await last.handler;
+        await checkRows(last.kind, awaiting);
+      }
+    } else {
+      operatorBase = sends.length;
+      for (const record of sends) record.awaiting = false;
+      assert.equal(await handlers.message_end({ message: user(`Operator question ${index}`) }), undefined, label);
+    }
+    assert.ok(sends.length - operatorBase <= maxRetries, `${label}: ${sends.length - operatorBase} follow-ups since the last operator message`);
+  }
+  for (const record of sends) {
+    if (record.settled) continue;
+    record.settled = true;
+    record.done.resolve();
+    await record.handler;
+  }
+  await checkRows("fail", false);
+  assert.ok(sends.length - operatorBase <= maxRetries, label);
+}
+
+describe("Pi message_end sequences", () => {
+  test("every sequence of up to 5 events keeps the retry bound and never settles a repair before its echo", { timeout: 1800000 }, async () => {
+    const all = [...allSequences(SEQUENCE_LENGTH)];
+    assert.equal(all.length, 6 + 36 + 216 + 1296 + 7776, "the full set of sequences of length 1 to 5");
+    const dir = await mkdtemp(path.join(tmpdir(), "kafka-sre-repair-sequences-"));
+    const script = { sequence: [] };
+    const fixture = await startFixture(script);
+    fixture.script = script;
+    try {
+      let run = 0;
+      for (const maxRetries of [1, 2]) {
+        for (const sequence of all) {
+          run += 1;
+          await runSequence(sequence, maxRetries, { fixture, memory: path.join(dir, `memory-${run}`) });
+        }
+      }
+      assert.equal(run, 2 * all.length);
+    } finally {
+      await fixture.close();
+      await rm(dir, { recursive: true, force: true });
+    }
   });
 });

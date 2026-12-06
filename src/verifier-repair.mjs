@@ -47,6 +47,8 @@ export function isRetryableCheck(check) {
   if (!check || check.verdict !== "repair") return false;
   if (check.failureMode !== null && check.failureMode !== undefined) return false;
   if (check.quarantined === true) return false;
+  // The reason was withheld because it held a credential or an opaque token.
+  if (check.reasonWithheld === true) return false;
   const rules = Array.isArray(check.rules) ? check.rules : [];
   if (rules.some((rule) => String(rule).startsWith("ksre:forbidden-operation/"))) return false;
   const codes = Array.isArray(check.codes) ? check.codes : [];
@@ -98,7 +100,7 @@ function pickShort(value, pattern, maxLength = Infinity) {
 function cleanFinding(item) {
   if (!item || typeof item !== "object" || Array.isArray(item)) return null;
   const finding = {
-    code: pick(item.code, CODE),
+    code: pickShort(item.code, CODE),
     rule: pickShort(item.rule, RULE),
     name: pickShort(item.name, NAME, MAX_FIELD_LENGTH),
     alternative: pickShort(item.alternative, ALTERNATIVE, MAX_FIELD_LENGTH),

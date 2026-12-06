@@ -125,6 +125,11 @@ export default function writeGate(pi, options = {}) {
   let repairState = freshRepairState();
   const sentFeedback = [];
   const MAX_SENT_FEEDBACK = 4;
+  // The feedback text of a follow-up that was sent and not yet seen back, or
+  // null. A follow-up is queued until the current run ends, so a reply that
+  // arrives before its echo was written before the model saw the feedback. It
+  // is reviewed and shown, but it never settles the repair.
+  let awaitingEcho = null;
 
   // A failed write never changes what the gate decides.
   async function logRepair(record) {
@@ -189,10 +194,16 @@ export default function writeGate(pi, options = {}) {
   pi.on("message_end", async (event) => {
     if (event?.message?.role === "user") {
       // Our own follow-up keeps the turn's state. Anything else is a new
-      // operator prompt and starts a new budget.
+      // operator prompt and starts a new budget. The text is read the same way
+      // for a plain string and for a list of text parts.
       const echoed = sentFeedback.indexOf(assistantText(event.message));
-      if (echoed !== -1) sentFeedback.splice(echoed, 1);
-      else repairState = freshRepairState();
+      if (echoed !== -1) {
+        const [seen] = sentFeedback.splice(echoed, 1);
+        if (seen === awaitingEcho) awaitingEcho = null;
+      } else {
+        repairState = freshRepairState();
+        awaitingEcho = null;
+      }
       return undefined;
     }
     if (event?.message?.role !== "assistant") return undefined;
@@ -217,6 +228,13 @@ export default function writeGate(pi, options = {}) {
       return { message: replaceAssistantText(event.message, reviewFailureBanner()) };
     }
     if (!reviewed) return undefined;
+    // A repair was sent and its echo has not been seen, so the model has not
+    // answered it yet. A failing reply is still shown quarantined, and nothing
+    // else happens: no record, no second repair, no state change.
+    if (awaitingEcho !== null && !repairState.closed) {
+      if (reviewed.text === text) return undefined;
+      return { message: replaceAssistantText(event.message, reviewed.text) };
+    }
     const canSend = typeof pi.sendUserMessage === "function";
     const before = repairState;
     let step = nextRepairStep(reviewed.checks, before, maxRetries, { canSend, text });
@@ -227,10 +245,12 @@ export default function writeGate(pi, options = {}) {
       repairState = step.state;
       sentFeedback.push(feedbackText);
       if (sentFeedback.length > MAX_SENT_FEEDBACK) sentFeedback.shift();
+      awaitingEcho = feedbackText;
       try {
         const sent = pi.sendUserMessage(feedbackText, { deliverAs: "followUp" });
         if (sent && typeof sent.then === "function") await sent;
       } catch {
+        if (awaitingEcho === feedbackText) awaitingEcho = null;
         const at = sentFeedback.lastIndexOf(feedbackText);
         // The follow-up was already delivered when another handler changed the
         // state or the echo took the text off the list. That handler settled
@@ -240,7 +260,8 @@ export default function writeGate(pi, options = {}) {
           if (reviewed.text === text) return undefined;
           return { message: replaceAssistantText(event.message, reviewed.text) };
         }
-        sentFeedback.splice(at, 1);
+        // The text stays remembered. Pi may have delivered the follow-up, and
+        // its echo must then be taken for ours, not for a new operator prompt.
         repairState = before;
         step = nextRepairStep(reviewed.checks, before, maxRetries, { canSend: false, text });
       }
