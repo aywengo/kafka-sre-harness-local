@@ -167,14 +167,40 @@ async function readInputFile(file, label) {
 const TOP_KEY = /^([A-Za-z_][A-Za-z0-9_.-]*)[ \t]*:(?:[ \t]+(.*))?$/;
 const CHILD_KEY = /^ *([A-Za-z_][A-Za-z0-9_./-]*)[ \t]*:(?:[ \t]+(.*))?$/;
 
+// Only a space and a tab are blanks to YAML. JavaScript trim() also strips U+00A0, U+2003 and U+3000,
+// which a parser keeps as part of a plain scalar.
+function stripBlanks(text) {
+  return text.replace(/^[ \t]+/, "").replace(/[ \t]+$/, "");
+}
+
+const NON_STRING_PROBLEM = "The value of apiVersion, kind, metadata.name or metadata.namespace would be read by YAML as a number, a boolean, null or a date, so it must be quoted to be a name.";
+const YAML_BOOL_OR_NULL = /^(?:y|n|yes|no|on|off|true|false|null|~)$/i;
+const YAML_INT = /^[-+]?(?:0[xX][0-9a-fA-F_]+|0[oO][0-7_]+|0[bB][01_]+|[0-9][0-9_]*(?::[0-9]+)*)$/;
+const YAML_FLOAT = /^[-+]?(?:[0-9][0-9_]*(?:\.[0-9_]*)?|\.[0-9_]+)(?:[eE][-+]?[0-9]+)?$/;
+const YAML_FLOAT_60 = /^[-+]?[0-9][0-9_]*(?::[0-9]+)+\.[0-9_]*$/;
+const YAML_INF_NAN = /^[-+]?\.(?:inf|nan)$/i;
+const YAML_DATE = /^[0-9]{4}-[0-9]{1,2}-[0-9]{1,2}(?:[Tt ].*)?$/;
+
+// True when YAML 1.1 would not read this plain scalar as a string. When in doubt it says true.
+function plainIsNotString(value) {
+  return [YAML_BOOL_OR_NULL, YAML_INT, YAML_FLOAT, YAML_FLOAT_60, YAML_INF_NAN, YAML_DATE].some((pattern) => pattern.test(value));
+}
+
+// { text, plain } or null when the value cannot be read with certainty.
 function scalarOf(rest) {
   if (typeof rest !== "string") return null;
-  const value = rest.trim();
-  if (value.startsWith('"')) return /^"([^"\\]*)"[ \t]*(?:#.*)?$/.exec(value)?.[1] ?? null;
-  if (value.startsWith("'")) return /^'([^']*)'[ \t]*(?:#.*)?$/.exec(value)?.[1] ?? null;
-  const plainValue = value.replace(/[ \t]+#.*$/, "").trim();
+  const value = stripBlanks(rest);
+  if (value.startsWith('"')) {
+    const text = /^"([^"\\]*)"[ \t]*(?:#.*)?$/.exec(value)?.[1];
+    return text === undefined ? null : { text, plain: false };
+  }
+  if (value.startsWith("'")) {
+    const text = /^'([^']*)'[ \t]*(?:#.*)?$/.exec(value)?.[1];
+    return text === undefined ? null : { text, plain: false };
+  }
+  const plainValue = stripBlanks(value.replace(/[ \t]+#.*$/, ""));
   if (plainValue === "" || plainValue.startsWith("#") || /^[[{&*!|>%@`'"]/.test(plainValue) || /:(?:[ \t]|$)/.test(plainValue)) return null;
-  return plainValue;
+  return { text: plainValue, plain: true };
 }
 
 function blank(line) {
@@ -230,20 +256,24 @@ function readDocument(lines) {
     if (!found || top.has(found[1])) return null;
     top.set(found[1], { rest: found[2] ?? "", index });
   }
-  const apiVersion = scalarOf(top.get("apiVersion")?.rest);
-  const kind = scalarOf(top.get("kind")?.rest);
+  const apiScalar = scalarOf(top.get("apiVersion")?.rest);
+  const kindScalar = scalarOf(top.get("kind")?.rest);
   const metadata = top.get("metadata");
-  if (!apiVersion || !API_VERSION.test(apiVersion) || !kind || !KIND.test(kind) || !metadata) return null;
-  if (metadata.rest.replace(/^#.*$/, "").trim() !== "") return null;
+  if (!apiScalar || !API_VERSION.test(apiScalar.text) || !kindScalar || !KIND.test(kindScalar.text) || !metadata) return null;
+  if (stripBlanks(metadata.rest.replace(/^#.*$/, "")) !== "") return null;
   const children = metadataChildren(lines, metadata.index);
   if (!children) return null;
-  const name = scalarOf(children.get("name")?.rest);
-  if (!name || !NAME.test(name)) return null;
-  let namespace = null;
-  if (children.has("namespace")) {
-    namespace = scalarOf(children.get("namespace").rest);
-    if (!namespace || !NAME.test(namespace)) return null;
+  const nameScalar = scalarOf(children.get("name")?.rest);
+  if (!nameScalar || !NAME.test(nameScalar.text)) return null;
+  const namespaceScalar = children.has("namespace") ? scalarOf(children.get("namespace").rest) : null;
+  if (children.has("namespace") && (!namespaceScalar || !NAME.test(namespaceScalar.text))) return null;
+  for (const scalar of [apiScalar, kindScalar, nameScalar, namespaceScalar]) {
+    if (scalar?.plain && plainIsNotString(scalar.text)) return { problem: NON_STRING_PROBLEM };
   }
+  const apiVersion = apiScalar.text;
+  const kind = kindScalar.text;
+  const name = nameScalar.text;
+  const namespace = namespaceScalar ? namespaceScalar.text : null;
   if (continuesBelow(lines, top.get("apiVersion").index, 0) || continuesBelow(lines, top.get("kind").index, 0)) return { problem: CONTINUED_PROBLEM };
   for (const key of ["name", "namespace"]) {
     const child = children.get(key);
@@ -351,12 +381,12 @@ function runsOver(lines) {
     const found = blank(lines[index]) || /^[ \t]/.test(lines[index]) ? null : TOP_KEY.exec(lines[index]);
     if (!found) continue;
     const rest = found[2] ?? "";
-    if (IDENTITY_KEYS.includes(found[1]) && /^[|>]/.test(rest.trim())) return refuse(found[1]);
+    if (IDENTITY_KEYS.includes(found[1]) && /^[|>]/.test(stripBlanks(rest))) return refuse(found[1]);
     if (found[1] === "metadata") {
       const children = metadataChildren(lines, index);
       if (!children) continue;
       for (const [name, value] of children) {
-        if (IDENTITY_KEYS.includes(name) && /^[|>]/.test(value.rest.trim())) return refuse(`metadata.${name}`);
+        if (IDENTITY_KEYS.includes(name) && /^[|>]/.test(stripBlanks(value.rest))) return refuse(`metadata.${name}`);
       }
     }
   }

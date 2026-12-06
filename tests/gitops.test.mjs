@@ -743,6 +743,82 @@ test("a continued apiVersion, kind, name or namespace is refused, and a deeper l
   assert.equal(scanDocuments(fine).problem, undefined);
 });
 
+const IDENTITY_DOC = (api, kind, name, namespace) => `apiVersion: ${api}\nkind: ${kind}\nmetadata:\n  name: ${name}\n  namespace: ${namespace}\n`;
+
+test("a value with Unicode white space after it is not read as the trimmed name", () => {
+  const spaces = [0xa0, 0x2003, 0x3000].map((code) => String.fromCharCode(code));
+  for (const space of spaces) {
+    const docs = {
+      apiVersion: IDENTITY_DOC(`kafka.strimzi.io/v1beta2${space}`, "KafkaTopic", "orders", "kafka"),
+      kind: IDENTITY_DOC("kafka.strimzi.io/v1beta2", `KafkaTopic${space}`, "orders", "kafka"),
+      name: IDENTITY_DOC("kafka.strimzi.io/v1beta2", "KafkaTopic", `orders${space}`, "kafka"),
+      namespace: IDENTITY_DOC("kafka.strimzi.io/v1beta2", "KafkaTopic", "orders", `kafka${space}`),
+    };
+    for (const [key, text] of Object.entries(docs)) {
+      const scanned = scanDocuments(text);
+      const label = `${key} U+${space.charCodeAt(0).toString(16)}`;
+      assert.match(scanned.problem ?? "", /no apiVersion, kind and metadata.name that can be read at its top level/, label);
+      assert.equal(scanned.documents, undefined, label);
+    }
+  }
+  // A tab or a space after the value is still a blank.
+  assert.equal(scanDocuments(IDENTITY_DOC("v1", "ConfigMap", "orders \t", "kafka")).documents[0].name, "orders");
+});
+
+test("a plain identity value that YAML would not read as a string is refused, a quoted one is read", () => {
+  const plain = ["12345", "on", "On", "ON", "Yes", "yes", "y", "N", "no", "off", "true", "False", "null", "Null", "NULL", "~", "1.5", "0x1F", "1e3", "0o17", "0b101", "017", "+12", "1_000", "1:30", "2026-12-06", "2026-12-06 10:00:00", "2026-12-06T10:00:00Z"];
+  for (const value of plain) {
+    for (const [label, text] of [
+      ["name", IDENTITY_DOC("kafka.strimzi.io/v1beta2", "KafkaTopic", value, "kafka")],
+      ["namespace", IDENTITY_DOC("kafka.strimzi.io/v1beta2", "KafkaTopic", "orders", value)],
+      ["kind", IDENTITY_DOC("kafka.strimzi.io/v1beta2", value, "orders", "kafka")],
+      ["apiVersion", IDENTITY_DOC(value, "KafkaTopic", "orders", "kafka")],
+    ]) {
+      const scanned = scanDocuments(text);
+      // A value that fails the pattern anyway is refused as unreadable; the rest by the fixed sentence.
+      assert.ok(scanned.problem, `${label}: ${value}`);
+      assert.equal(scanned.documents, undefined, `${label}: ${value}`);
+    }
+    const named = scanDocuments(IDENTITY_DOC("kafka.strimzi.io/v1beta2", "KafkaTopic", value, "kafka"));
+    if (/^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(value)) assert.match(named.problem, /number, a boolean, null or a date/, value);
+  }
+  for (const value of ["12345", "on", "null", "2026-12-06"]) {
+    for (const quote of ['"', "'"]) {
+      const scanned = scanDocuments(IDENTITY_DOC("kafka.strimzi.io/v1beta2", "KafkaTopic", `${quote}${value}${quote}`, "kafka"));
+      assert.equal(scanned.problem, undefined, value);
+      assert.equal(scanned.documents[0].name, value);
+    }
+  }
+  const kindYes = scanDocuments(IDENTITY_DOC("kafka.strimzi.io/v1beta2", "Yes", "orders", "kafka"));
+  assert.match(kindYes.problem, /number, a boolean, null or a date/);
+  for (const name of ["orders", "my-cluster", "events.v1", "a1", "kafka", "n1", "yes-no", "1a"]) {
+    const scanned = scanDocuments(IDENTITY_DOC("kafka.strimzi.io/v1beta2", "KafkaTopic", name, "kafka"));
+    assert.equal(scanned.problem, undefined, name);
+    assert.equal(scanned.documents[0].name, name);
+  }
+  assert.equal(scanDocuments(IDENTITY_DOC("v1", "ConfigMap", "a", "b")).problem, undefined);
+});
+
+test("an identity value that YAML reads as another type, or with Unicode white space, is blocked: no request, no patch", async () => {
+  await withFixture({ kind: "pass" }, async (fixture, verifier) => {
+    const emDash = String.fromCharCode(0x2003);
+    const cases = {
+      "an integer name": IDENTITY_DOC("kafka.strimzi.io/v1beta2", "KafkaTopic", "12345", "kafka"),
+      "a boolean namespace": IDENTITY_DOC("kafka.strimzi.io/v1beta2", "KafkaTopic", "orders", "on"),
+      "a name with U+2003": IDENTITY_DOC("kafka.strimzi.io/v1beta2", "KafkaTopic", `orders${emDash}`, "kafka"),
+    };
+    for (const [label, proposed] of Object.entries(cases)) {
+      const decision = await decide({ proposed, base: null }, verifier);
+      assert.equal(decision.word, "block", label);
+      assert.equal(decision.stage, "unreadable", label);
+      assert.equal(decision.verified, false, label);
+      assert.equal(decision.patch, null, label);
+      assertNotShown(decision, [], label);
+    }
+    assert.equal(fixture.requests.length, 0, "the verifier was not asked");
+  });
+});
+
 test("a quote or a bracket that a parser could open is found under sequence markers, complex indicators, anchors and tags", () => {
   const refused = [
     '? &a "k: y', '- &a "k: y', '- !!str "k: y', ': - "k', 'key: &a !!str "x', '- - ? "x', '? - "x', ': &a [x', "- ? &a !!str 'x",

@@ -164,6 +164,7 @@ With the verifier stopped, the same command prints `block: The verifier did not 
   - A carriage return that is not part of a line ending, U+0085, U+2028, U+2029, a control character other than tab and line feed (U+007F included), a tab in the indentation, and a byte order mark anywhere but the very start are refused.
   - A quote or a bracket that opens a value and does not close on its line is refused at any depth, and also inside a block scalar, because a parser lets it run over the lines after it. The reader looks past sequence markers, `?` and `:` indicators, tags, anchors and keys to find it.
   - A continued `apiVersion`, `kind`, `metadata.name` or `metadata.namespace` (a deeper line right after it) is refused, and so is a block scalar on one of them.
+  - An `apiVersion`, `kind`, `metadata.name` or `metadata.namespace` that YAML would read as a number, a boolean, null or a date, or that holds a character outside printable ASCII, is refused. Quoting the value makes it a string.
   - The verifier's own parser is the second check, so a file the reader accepts is parsed again there.
 
   This refuses some ordinary files: a quoted string wrapped over two lines, a flow list split over lines, and multi-line JSON inside a block scalar, such as Helm values in an Argo CD Application. Write them on one line or in block style and they are read.
