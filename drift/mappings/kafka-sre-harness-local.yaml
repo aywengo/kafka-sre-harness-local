@@ -3,7 +3,7 @@
 # relies on the words named in the gate-decision rows: `block` is the only hard-deny word, `redirect`
 # is the only redirect word, and `deny` is a plain deny word.
 repo: kafka-sre-harness-local
-commit: "337ec15bd00fc9f97d96e9e0f481de4f2f488d3f"
+commit: "c994f8472b1cf7a7178d9306076ccfceae08c5b5"
 definitions: 0.1.0
 rows:
   # ---- the policy result: kind and actionClass --------------------------------------------------
@@ -12,20 +12,25 @@ rows:
   - term: action-class
     member: read
     local: "policy kind `read` (`allow: true`) with `actionClass: read`"
-    relation: exact
+    relation: broader
     enforced: code
     where: "src/policy.mjs, allow, classifyKube, classifyHelm, classifyKafka, classifyTool, classifyArgv"
     checked: source
     note: >-
       Read verbs: get, describe, logs, top, api-resources, api-versions, explain, version, cluster-info,
-      diff, auth can-i and auth whoami, wait, rollout status and rollout history; helm list, ls, status,
-      get, history, show, search, version, env and repo list; a Kafka tool call with --list, --describe,
-      --verify or --bootstrap-server and no write flag; an MCP tool whose name starts with get_, list_,
-      describe_, export_, compare_ or check_. Also returned for a command whose binary is not kubectl, oc,
-      helm or a listed Kafka admin tool ("Not a cluster or Kafka admin command") and for a tool name that
-      is not an MCP tool: the gate does not know those, so it does not classify them, and a mutation
-      through any other binary (curl, a script) is not seen. `helm get` is read, and its output (values,
-      manifest) is not checked for credential values.
+      diff, auth can-i and auth whoami, wait, rollout status and rollout history (the second word must
+      follow the first directly, so a flag in between makes the call destructive); helm list, ls, status,
+      history, show, search, version, repo list, and helm get notes and metadata (helm get values, all,
+      manifest and hooks are blocked); a Kafka tool call with --list, --describe or --verify and no write
+      flag (--bootstrap-server and --bootstrap-controller only name the target and are not read flags); an
+      MCP tool whose name starts with get_, list_, describe_, export_, compare_ or check_. A flag that takes
+      a value, in front of the verb or the helm subcommand, that the gate does not know makes the call
+      destructive, because the verb cannot be located. Also returned for a command whose binary is not
+      kubectl, oc, helm or a Kafka admin tool ("Not a cluster or Kafka admin command") and for a tool name
+      that is not an MCP tool: the gate does not know those, so it does not classify them, and a mutation
+      through any other binary (curl, a script) is not seen. The binary is read through its case, a `.exe`
+      suffix, a path, backslashes, quoting, and the wrappers env, command, exec, sudo, doas, nohup, time,
+      timeout, nice, xargs, watch, stdbuf, setsid and bash, sh or zsh with -c.
   - term: action-class
     member: write
     local: "policy kind `confirm` with `actionClass: write`"
@@ -36,7 +41,9 @@ rows:
     note: >-
       kubectl and oc: annotate, label, patch, apply, edit, scale, set, cordon, uncordon, create, taint,
       expose and rollout (other than status and history), unless --force, --prune or --grace-period=0 is
-      present. helm: install, upgrade, rollback, unless --force. Kafka tools: --create, --alter,
+      present. `create` is a write only with a file flag (-f, --filename, -k, --kustomize, also bundled
+      with other short flags); any other create is destructive. helm: install, upgrade, rollback, unless --force.
+      Kafka tools: --create, --alter,
       --add-config, --add. MCP tools whose name has a part register, create, update, alter, restart, pause,
       resume, approve or add_. The line is drawn by verb, flag or name, not by whether a later call can
       restore the earlier state (R5): `scale` and `patch` are write even when they remove capacity or data.
@@ -51,8 +58,9 @@ rows:
       kubectl and oc: delete, drain, replace, run, auth subcommands other than can-i and whoami, every
       other verb that is not a read or a write verb, and any call with --force, --prune or --grace-period=0.
       helm: uninstall, delete, un, any other subcommand, and --force. Kafka tools: --delete,
-      --delete-config, --delete-offsets, --reset-offsets, --execute, --remove, --bootstrap-controller, and a
-      call with no read flag. MCP tools: delete, remove, drop, clear, restore, migrate, scale, reset, stop_,
+      --delete-config, --delete-offsets, --reset-offsets, --execute, --remove, and a call with no read flag.
+      Every binary named kafka-* is a Kafka tool (any name except kafka-sre), so a new tool without a read
+      flag is destructive. MCP tools: delete, remove, drop, clear, restore, migrate, scale, reset, stop_,
       an unnamed tool, and any tool that is not on the read list.
   - term: action-class
     rule: R1
@@ -109,13 +117,16 @@ rows:
     checked: source
     note: >-
       kubectl and oc: any positional word that is the kind secret or secrets (also secret/name, comma
-      lists, and with a flag and a separate value in front), and any word with a /secrets path. Not covered:
-      credential values reached another way (a ConfigMap, `kubectl describe pod` environment values,
-      `kubectl logs`, `helm get values`, `helm get manifest`, a Kafka tool that prints a config), and
-      binaries the gate does not know. The ontology member is wider than a Kubernetes Secret.
+      lists, with a flag and a separate value in front, and after `--`), and any word with a /secrets path.
+      `kubectl get` and `describe` with a file flag (-f, --filename, -k, --kustomize, or a bundled short
+      cluster such as -Rf) are blocked, because the gate cannot see which resource the file names; `logs -f`
+      and `diff -f` are not affected. `helm env` is blocked because it prints HELM_KUBETOKEN when set.
+      `helm get values`, `all`, `manifest` and `hooks` are blocked too, because they print values.
+      Not covered: credential values reached another way (a ConfigMap, `kubectl describe pod` environment
+      values, `kubectl logs`, a Kafka tool that prints a config), and binaries the gate does not know. The ontology member is wider than a Kubernetes Secret.
   - term: forbidden-operation
     member: credential-in-arguments
-    local: "`block`: a flag whose name contains token, password, passwd, secret or credential; an argument containing `password=`, `passwd=`, `token=`, `secret=` or `credential=`; an MCP argument key with one of those words at any depth, or such a value, or `--token` and `--password` in a string value"
+    local: "`block`: a flag whose name contains token, password, passwd, secret or credential; an argument containing `password=`, `passwd=`, `token=`, `secret=` or `credential=`; an MCP argument key with one of those words (or authorization, api key, bearer, passphrase, private key) at any depth, or such a value, or `--token` and `--password` in a string value"
     relation: narrower
     enforced: code
     where: "src/policy.mjs, credentialInTokens, forbiddenInArguments, classifyKube, classifyHelm, classifyKafka, classifyTool"
@@ -128,14 +139,14 @@ rows:
       --command-config, and any other binary.
   - term: forbidden-operation
     member: code-execution
-    local: "`block`: kubectl and oc exec, debug, attach and cp (`HARD_BLOCK_VERBS`); an MCP tool whose name has a part exec, attach or debug"
+    local: "`block`: kubectl and oc exec, debug, attach, cp, rsh and rsync (`HARD_BLOCK_VERBS`); an MCP tool whose name has a word exec, execute, attach, debug, shell, rsh, ssh, command or script (or the plural)"
     relation: narrower
     enforced: code
     where: "src/policy.mjs, classifyKube, HARD_BLOCK_VERBS, classifyTool, MCP_BLOCKED_NAME_PARTS"
     checked: source
     note: >-
-      Not covered: oc rsh and oc rsync, kubectl port-forward and proxy, and kubectl run, which are
-      destructive (an approval is needed) but not blocked. The policy also blocks `kubectl config`, which
+      Not covered: kubectl port-forward and proxy, and kubectl run, which are destructive (an approval is
+      needed) but not blocked. The policy also blocks `kubectl config`, which
       the ontology does not name as a member.
   - term: forbidden-operation
     member: shell-fragment
@@ -145,10 +156,16 @@ rows:
     where: "src/policy.mjs, classifyShell, META, forbiddenInArguments"
     checked: source
     note: >-
-      The characters are ; & | ` < > a newline, $( and ${. They are refused in the whole command string,
-      quoted text included, for every binary, and in every MCP string argument at any depth, so a
-      multi-line or Protobuf schema passed to a registry tool is refused. A bare $VARIABLE, a glob and a
-      wrapper such as `bash -c` or `sudo` are not caught.
+      The characters are ; & | ` < > a newline, $( , ${ and $'. They are refused in the whole command
+      string, quoted text included, for every binary, and in every MCP string argument at any depth, so a
+      multi-line or Protobuf schema passed to a registry tool is refused. Brace expansion (a comma list or
+      a range in braces) is refused in a command string, not in an MCP argument. A `$` anywhere in a
+      kubectl, oc, helm or Kafka command (also behind a wrapper) is blocked as a substitution, because a
+      variable can hold a Secret kind or a flag; a command for any other binary may use `$HOME`. A wrapper
+      such as `bash -c` or `sudo` is read through, not refused. Not caught: a glob, and a PowerShell
+      -Command string. The remaining gap is plain: a program that runs another command and is not in the
+      wrapper list (`find -exec`, `ssh`, a script, an alias or a shell function) is not seen through, so
+      a kubectl command run that way is not classified at all.
   - term: forbidden-operation
     rule: R1
     local: "`block` is the answer `block` at every trust level, with or without ownership evidence, and is refused by the hook, the Pi extension and `gate`"
@@ -287,7 +304,7 @@ rows:
       redirected to the owning KafkaNodePool or Kafka custom resource, whether or not the environment is
       GitOps-managed. R3: only when the environment's `ownership.gitopsManaged` is true, an edit, patch,
       apply, replace, delete, scale or set of a Strimzi custom resource that normally lives in Git, or an
-      apply, replace, create or delete from a file (-f, --filename, -k), redirected to a pull request in the
+      change of any non-read verb that takes a file (-f, --filename, -k, --kustomize, also bundled with other short flags), redirected to a pull request in the
       GitOps repository. The harness-local rule `harness:operator-managed-workload` (no ontology id): a
       delete, patch, edit, scale, apply, replace, set or rollout of a StatefulSet or StrimziPodSet,
       redirected to the owning Strimzi custom resource. R1 (the CA Secret) needs no redirect, because every
@@ -421,10 +438,15 @@ rows:
     enforced: code
     where: "src/policy.mjs, commandTarget; src/environments.mjs, matchEnvironments"
     checked: source
-    note: A namespace narrows a match on a kube context. It is not used alone.
+    note: >-
+      A namespace narrows a match on a kube context. It is not used alone. A call that repeats a target
+      flag, or sets it two ways, has no single target: a mutation is refused (`deny`) and a read is allowed.
+      The same holds for a mutation with KUBECONFIG, HELM_KUBECONTEXT, HELM_KUBEAPISERVER or HELM_NAMESPACE
+      set in front of the command (also through `env`). HELM_KUBETOKEN, or any assignment of a token,
+      password, secret or credential in front of a gated command, is `block` for a read as well.
   - term: target
     field: bootstrap
-    local: "`--bootstrap-server` of a Kafka admin tool; the environment's `bootstrapServers`"
+    local: "`--bootstrap-server` of a Kafka admin tool (`--bootstrap-controller` is not a target); the environment's `bootstrapServers`"
     relation: exact
     enforced: code
     where: "src/policy.mjs, commandTarget; src/environments.mjs, matchEnvironments"
