@@ -10,6 +10,7 @@ import writeGate from "../.pi/extensions/write-gate.js";
 import {
   freshRepairState,
   nextRepairStep,
+  pendingRepairBanner,
   reviewFailureBanner,
 } from "../src/verifier-repair.mjs";
 import { startFixture } from "./verifier-fixture.mjs";
@@ -94,9 +95,9 @@ async function readRows(memory) {
 }
 
 // The Stop hook as a child, because the fixture lives in this process.
-function stop(box, event, { url, timeoutMs = 3000, env = {}, state = box.state } = {}) {
+function stop(box, event, { url, timeoutMs = 3000, env = {}, state = box.state, execArgv = [] } = {}) {
   return new Promise((resolve, reject) => {
-    const child = spawn(process.execPath, [HOOK], {
+    const child = spawn(process.execPath, [...execArgv, HOOK], {
       env: {
         PATH: process.env.PATH,
         KAFKA_SRE_VERIFIER_URL: url,
@@ -134,6 +135,8 @@ const isFailClosed = (run) => run.block?.decision === "block"
   && run.reason.includes("Required read-only check:")
   && !/repair attempt \d of \d/.test(run.reason);
 const rowShape = (row) => row.verifier;
+const STILL_NAMES = "Kafka SRE verifier: the corrected reply still names an item the verifier did not pass, and nothing in it could be checked again, so it is not verified advice. Remove it, or restate it under this quarantine and do not call it verified.";
+const isStillNames = (run, initial = "repair") => run.block?.decision === "block" && run.reason === `${STILL_NAMES}\n\n${pendingRepairBanner(initial)}`;
 
 describe("nextRepairStep", () => {
   const plain = {
@@ -146,10 +149,10 @@ describe("nextRepairStep", () => {
     findings: [{ code: CODE, rule: RULE, name: "retention.bogus.ms", alternative: "retention.ms", redirect_target: null }],
   };
   const pass = { kind: "config", verdict: "pass", findings: [] };
-  const open = (retries, initialVerdict = "repair") => ({ retries, initialVerdict, closed: false });
+  const open = (retries, initialVerdict = "repair", names = ["retention.bogus.ms"]) => ({ retries, initialVerdict, closed: false, names });
 
   test("freshRepairState is a new open state each time", () => {
-    assert.deepEqual(freshRepairState(), { retries: 0, initialVerdict: null, closed: false });
+    assert.deepEqual(freshRepairState(), { retries: 0, initialVerdict: null, closed: false, names: [] });
     assert.notEqual(freshRepairState(), freshRepairState());
   });
 
@@ -163,51 +166,63 @@ describe("nextRepairStep", () => {
   test("accept after a repair carries a repaired record, unless the turn was closed", () => {
     const step = nextRepairStep([pass], open(1), 2);
     assert.equal(step.action, "accept");
-    assert.deepEqual(step.state, { retries: 1, initialVerdict: null, closed: false });
+    assert.deepEqual(step.state, { retries: 1, initialVerdict: null, closed: false, names: [] });
     assert.deepEqual(step.record, { maxRetries: 2, retries: 1, initialVerdict: "repair", finalVerdict: "pass", outcome: "repaired", timeoutMs: null });
-    const closed = nextRepairStep([pass], { retries: 1, initialVerdict: "repair", closed: true }, 2);
+    const closed = nextRepairStep([pass], { retries: 1, initialVerdict: "repair", closed: true, names: [] }, 2);
     assert.equal(closed.action, "accept");
     assert.equal(closed.record, null);
-    assert.deepEqual(closed.state, { retries: 1, initialVerdict: null, closed: true });
-    // No checks left at all (the model dropped the block) is also repaired.
-    const none = nextRepairStep([], open(1), 1);
-    assert.equal(none.record.outcome, "repaired");
-    assert.equal(none.record.finalVerdict, "none");
+    assert.deepEqual(closed.state, { retries: 1, initialVerdict: null, closed: true, names: [] });
     // A refused setting is written as zero.
     assert.equal(nextRepairStep([pass], open(1), null).record.maxRetries, 0);
   });
 
   test("accept keeps retries and closed, and clears only the pending repair marker", () => {
     for (const closed of [false, true]) {
-      const step = nextRepairStep([pass], { retries: 2, initialVerdict: "escalate", closed }, 2);
+      const step = nextRepairStep([pass], { retries: 2, initialVerdict: "escalate", closed, names: ["retention.bogus.ms"] }, 2);
       assert.equal(step.action, "accept");
-      assert.deepEqual(step.state, { retries: 2, initialVerdict: null, closed });
+      assert.deepEqual(step.state, { retries: 2, initialVerdict: null, closed, names: [] });
     }
     // A second accept in a row has no pending repair, so it records nothing.
-    const again = nextRepairStep([pass], { retries: 1, initialVerdict: null, closed: false }, 1);
+    const again = nextRepairStep([pass], { retries: 1, initialVerdict: null, closed: false, names: [] }, 1);
     assert.equal(again.record, null);
-    assert.deepEqual(again.state, { retries: 1, initialVerdict: null, closed: false });
+    assert.deepEqual(again.state, { retries: 1, initialVerdict: null, closed: false, names: [] });
   });
 
-  test("restated: a pending repair answered with only the quarantine is accepted, closed and logged as fail-closed", () => {
-    const step = nextRepairStep([], open(1, "escalate"), 2, { restated: true });
-    assert.equal(step.action, "accept");
-    assert.deepEqual(step.state, { retries: 1, initialVerdict: null, closed: true });
-    assert.deepEqual(step.record, { maxRetries: 2, retries: 1, initialVerdict: "escalate", finalVerdict: "escalate", outcome: "fail-closed", timeoutMs: null });
-    // The same reply without the marker is a dropped block: repaired, as before.
-    assert.equal(nextRepairStep([], open(1), 1).record.outcome, "repaired");
-    assert.equal(nextRepairStep([], open(1), 1, { restated: false }).record.outcome, "repaired");
-    // A passing check stays repaired.
-    const passed = nextRepairStep([pass], open(1), 1, { restated: true });
+  test("a pending repair answered with nothing to check is withdrawn, or fails closed when it still names the item", () => {
+    const names = ["retention.bogus.ms"];
+    // Nothing to check and nothing named: withdrawn, never repaired.
+    for (const text of ["", "Broker 0 is crash looping.", "Leave the retention setting alone.", "Leave it. This is not verified advice."]) {
+      const step = nextRepairStep([], open(1), 1, { text });
+      assert.equal(step.action, "accept", text);
+      assert.deepEqual(step.state, { retries: 1, initialVerdict: null, closed: false, names: [] }, text);
+      assert.deepEqual(step.record, { maxRetries: 1, retries: 1, initialVerdict: "repair", finalVerdict: "none", outcome: "withdrawn", timeoutMs: null }, text);
+    }
+    assert.equal(nextRepairStep([], open(1), 1).record.outcome, "withdrawn", "no text at all");
+    // Nothing to check and the item still named: fail-closed, whatever else the text says.
+    for (const text of ["retention.bogus.ms=1\n", "Set retention.bogus.ms to 1 on the topic.", "Set retention.bogus.ms to 1. This is not verified advice.", "Unverified (claim status). This is not verified advice.\n\nretention.bogus.ms=1"]) {
+      const step = nextRepairStep([], open(1, "escalate", names), 2, { text });
+      assert.equal(step.action, "fail-closed", text);
+      assert.equal(step.stillNames, true, text);
+      assert.deepEqual(step.state, { retries: 1, initialVerdict: "escalate", closed: true, names }, text);
+      assert.deepEqual(step.record, { maxRetries: 2, retries: 1, initialVerdict: "escalate", finalVerdict: "escalate", outcome: "fail-closed", timeoutMs: null }, text);
+    }
+    // No names kept: nothing to match, so it is withdrawn.
+    assert.equal(nextRepairStep([], open(1, "repair", []), 1, { text: "retention.bogus.ms=1" }).record.outcome, "withdrawn");
+    // A passing check is repaired even when the prose mentions the old name.
+    const passed = nextRepairStep([pass], open(1), 1, { text: "Not retention.bogus.ms any more.\n```\nretention.ms=1\n```" });
+    assert.equal(passed.action, "accept");
     assert.equal(passed.record.outcome, "repaired");
-    assert.deepEqual(passed.state, { retries: 1, initialVerdict: null, closed: false });
-    // No pending repair: nothing changes.
-    for (const state of [freshRepairState(), { retries: 1, initialVerdict: null, closed: false }, { retries: 1, initialVerdict: "repair", closed: true }, { retries: 0, initialVerdict: "repair", closed: false }]) {
-      const same = nextRepairStep([], state, 1, { restated: true });
-      assert.deepEqual(same, nextRepairStep([], state, 1), JSON.stringify(state));
+    assert.equal("stillNames" in passed, false);
+    // No pending repair: nothing changes, whatever the text says.
+    for (const state of [freshRepairState(), { retries: 1, initialVerdict: null, closed: false, names }, { retries: 1, initialVerdict: "repair", closed: true, names }, { retries: 0, initialVerdict: "repair", closed: false, names }]) {
+      const step = nextRepairStep([], state, 1, { text: "retention.bogus.ms=1" });
+      assert.equal(step.action, "accept", JSON.stringify(state));
+      assert.equal(step.record, null, JSON.stringify(state));
+      assert.equal("stillNames" in step, false);
     }
     // A failing check is still a failing check.
-    assert.equal(nextRepairStep([plain], open(1), 1, { restated: true }).action, "fail-closed");
+    assert.equal(nextRepairStep([plain], open(1), 1, { text: "retention.bogus.ms" }).action, "fail-closed");
+    assert.equal("stillNames" in nextRepairStep([plain], open(1), 1, { text: "retention.bogus.ms" }), false);
   });
 
   test("a second failing reply after a repaired one in the same turn gets no retry when the budget is used", () => {
@@ -219,10 +234,10 @@ describe("nextRepairStep", () => {
     const second = nextRepairStep([plain], accepted.state, 1);
     assert.equal(second.action, "fail-closed");
     assert.deepEqual(second.record, { maxRetries: 1, retries: 1, initialVerdict: "repair", finalVerdict: "repair", outcome: "fail-closed", timeoutMs: null });
-    assert.deepEqual(second.state, { retries: 1, initialVerdict: "repair", closed: true });
+    assert.deepEqual(second.state, { retries: 1, initialVerdict: "repair", closed: true, names: [] });
     // A closed turn stays closed after a passing reply.
     const after = nextRepairStep([pass], second.state, 1);
-    assert.deepEqual(after.state, { retries: 1, initialVerdict: null, closed: true });
+    assert.deepEqual(after.state, { retries: 1, initialVerdict: null, closed: true, names: [] });
     assert.equal(nextRepairStep([plain], after.state, 2).action, "fail-closed");
     // However the replies alternate, a budget of 2 yields at most 2 repairs.
     let state = freshRepairState();
@@ -240,7 +255,7 @@ describe("nextRepairStep", () => {
     const step = nextRepairStep([pass, plain], state, 1);
     assert.equal(step.action, "repair");
     assert.equal(step.attempt, 1);
-    assert.deepEqual(step.state, { retries: 1, initialVerdict: "repair", closed: false });
+    assert.deepEqual(step.state, { retries: 1, initialVerdict: "repair", closed: false, names: ["retention.bogus.ms"] });
     assert.match(step.feedback.text, /repair attempt 1 of 1/);
     assert.ok(step.feedback.text.includes(CODE));
     assert.equal("record" in step, false);
@@ -251,12 +266,12 @@ describe("nextRepairStep", () => {
     const second = nextRepairStep([plain], open(1, "escalate"), 2);
     assert.equal(second.action, "repair");
     assert.equal(second.attempt, 2);
-    assert.deepEqual(second.state, { retries: 2, initialVerdict: "escalate", closed: false });
+    assert.deepEqual(second.state, { retries: 2, initialVerdict: "escalate", closed: false, names: ["retention.bogus.ms"] });
     assert.match(second.feedback.text, /repair attempt 2 of 2/);
     const spent = nextRepairStep([plain], open(2), 2);
     assert.equal(spent.action, "fail-closed");
     assert.deepEqual(spent.record, { maxRetries: 2, retries: 2, initialVerdict: "repair", finalVerdict: "repair", outcome: "fail-closed", timeoutMs: null });
-    assert.deepEqual(spent.state, { retries: 2, initialVerdict: "repair", closed: true });
+    assert.deepEqual(spent.state, { retries: 2, initialVerdict: "repair", closed: true, names: ["retention.bogus.ms"] });
   });
 
   test("fail-closed: a hard failure, a timeout and a quarantined check are never retried", () => {
@@ -271,7 +286,7 @@ describe("nextRepairStep", () => {
       const step = nextRepairStep(checks, freshRepairState(), 2);
       assert.equal(step.action, "fail-closed", label);
       assert.deepEqual(step.record, { maxRetries: 2, retries: 0, initialVerdict: verdict, finalVerdict: verdict, outcome: "fail-closed", timeoutMs: null }, label);
-      assert.deepEqual(step.state, { retries: 0, initialVerdict: verdict, closed: true }, label);
+      assert.deepEqual(step.state, { retries: 0, initialVerdict: verdict, closed: true, names: [] }, label);
     }
   });
 
@@ -301,10 +316,10 @@ describe("nextRepairStep", () => {
     assert.notEqual(first.record, null);
     assert.equal(first.state.closed, true);
     // Even a retryable failure with budget left cannot earn a retry once closed.
-    const later = nextRepairStep([plain], { retries: 0, initialVerdict: null, closed: true }, 2);
+    const later = nextRepairStep([plain], { retries: 0, initialVerdict: null, closed: true, names: [] }, 2);
     assert.equal(later.action, "fail-closed");
     assert.equal(later.record, null);
-    assert.deepEqual(later.state, { retries: 0, initialVerdict: "repair", closed: true });
+    assert.deepEqual(later.state, { retries: 0, initialVerdict: "repair", closed: true, names: [] });
     const again = nextRepairStep([plain], later.state, 2);
     assert.equal(again.action, "fail-closed");
     assert.equal(again.record, null);
@@ -340,7 +355,7 @@ describe("Claude Code Stop hook repair", () => {
       const files = await readdir(box.state);
       assert.equal(files.length, 1);
       assert.match(files[0], /^[0-9a-f]{32}\.json$/);
-      assert.deepEqual(JSON.parse(await readFile(path.join(box.state, files[0]), "utf8")), { retries: 1, initialVerdict: "repair", closed: false });
+      assert.deepEqual(JSON.parse(await readFile(path.join(box.state, files[0]), "utf8")), { retries: 1, initialVerdict: "repair", closed: false, names: ["retention.bogus.ms"] });
       assert.deepEqual(await readRows(box.memory), [], "nothing is logged until the turn ends");
 
       const second = await stop(box, { session_id: "session-a", stop_hook_active: true, last_assistant_message: GOOD_CONFIG }, { url: fixture.url });
@@ -472,9 +487,34 @@ describe("Claude Code Stop hook repair", () => {
       await writeFile(path.join(box.state, name), "{ not json", "utf8");
       const damaged = await stop(box, { session_id: "session-bad", stop_hook_active: true, last_assistant_message: BAD_CONFIG }, { url: fixture.url });
       assert.ok(isFailClosed(damaged), damaged.reason);
-      await writeFile(path.join(box.state, name), JSON.stringify({ retries: 0, initialVerdict: "weird", closed: false }), "utf8");
+      await writeFile(path.join(box.state, name), JSON.stringify({ retries: 0, initialVerdict: "weird", closed: false, names: [] }), "utf8");
       const odd = await stop(box, { session_id: "session-bad", stop_hook_active: true, last_assistant_message: BAD_CONFIG }, { url: fixture.url });
       assert.ok(isFailClosed(odd), odd.reason);
+    });
+  });
+
+  test("(e) a state file whose names are missing or malformed is a closed turn", { timeout: 30000 }, async () => {
+    const bad = [undefined, "retention.bogus.ms", [7], ["a b"], ["ab"], ["x".repeat(121)], Array.from({ length: 17 }, (_, i) => `retention.k${i}.ms`), [`retention.${"0123456789abcdef".repeat(3)}.ms`]];
+    for (const names of bad) {
+      await withScenario(INVENTED, async ({ box, fixture }) => {
+        const first = await stop(box, { session_id: "session-names", last_assistant_message: BAD_CONFIG }, { url: fixture.url });
+        assert.ok(isRepair(first, 1, 1), first.reason);
+        const [name] = await readdir(box.state);
+        const kept = { retries: 1, initialVerdict: "repair", closed: false };
+        if (names !== undefined) kept.names = names;
+        await writeFile(path.join(box.state, name), JSON.stringify(kept), "utf8");
+        const second = await stop(box, { session_id: "session-names", stop_hook_active: true, last_assistant_message: BAD_CONFIG }, { url: fixture.url });
+        assert.ok(isFailClosed(second), `${JSON.stringify(names)}: ${second.reason}`);
+        assert.deepEqual(await readRows(box.memory), [], "a closed turn is not logged");
+      });
+    }
+    // A well-formed list is kept as it was.
+    await withScenario(INVENTED, async ({ box, fixture }) => {
+      await stop(box, { session_id: "session-names", last_assistant_message: BAD_CONFIG }, { url: fixture.url });
+      const [name] = await readdir(box.state);
+      await writeFile(path.join(box.state, name), JSON.stringify({ retries: 1, initialVerdict: "repair", closed: false, names: ["--made-up-flag", "retention.bogus.ms"] }), "utf8");
+      const second = await stop(box, { session_id: "session-names", stop_hook_active: true, last_assistant_message: "Use --made-up-flag instead." }, { url: fixture.url });
+      assert.ok(second.reason.startsWith(STILL_NAMES), second.reason);
     });
   });
 
@@ -520,6 +560,22 @@ describe("Claude Code Stop hook repair", () => {
 
   test("a thrown error still blocks with the fixed sentence, and a pass or an empty reply is let through", { timeout: 30000 }, async () => {
     await withScenario(PASS, async ({ box, fixture }) => {
+      // A parsed event whose review throws knows its turn, so it writes one row.
+      // The preload takes Buffer away from user code, and the verifier client
+      // measures its request body with it, outside any catch.
+      const boom = path.join(box.dir, "boom.mjs");
+      await writeFile(boom, "globalThis.Buffer = undefined;\n", "utf8");
+      const thrown = await stop(box, { session_id: "session-boom", last_assistant_message: BAD_CONFIG }, { url: fixture.url, execArgv: ["--import", boom] });
+      assert.equal(thrown.status, 0, thrown.stderr);
+      assert.deepEqual(thrown.block, { decision: "block", reason: reviewFailureBanner() });
+      const thrownRows = await readRows(box.memory);
+      assert.equal(thrownRows.length, 1);
+      assert.deepEqual(rowShape(thrownRows[0]), { retries: 0, maxRetries: 1, initial: "none", final: "none", outcome: "fail-closed" });
+      assert.equal(thrownRows[0].source, "claude-code");
+      assert.equal(thrownRows[0].ok, false);
+      assert.equal(JSON.stringify(thrownRows).includes("retention"), false);
+
+      // Stdin that cannot be parsed has no turn: the same banner, and no row.
       const broken = await new Promise((resolve) => {
         const child = spawn(process.execPath, [HOOK], {
           env: { PATH: process.env.PATH, KAFKA_SRE_VERIFIER_URL: fixture.url, KAFKA_SRE_MEMORY: box.memory, KAFKA_SRE_REPAIR_STATE: box.state },
@@ -536,17 +592,15 @@ describe("Claude Code Stop hook repair", () => {
       assert.equal(passed.stdout, "");
       const empty = await stop(box, { session_id: "session-pass", last_assistant_message: "" }, { url: fixture.url });
       assert.equal(empty.stdout, "");
-      // Only the thrown error settled a turn, so it is the only row.
-      const rows = await readRows(box.memory);
-      assert.equal(rows.length, 1);
-      assert.deepEqual(rowShape(rows[0]), { retries: 0, maxRetries: 1, initial: "none", final: "none", outcome: "fail-closed" });
-      assert.equal(rows[0].source, "claude-code");
-      assert.equal(rows[0].ok, false);
+      // Only the parsed event that threw settled a turn, so it is still the only row.
+      assert.equal((await readRows(box.memory)).length, 1);
     });
   });
 
-  // The repair block hands the old reply back with the banner in front of the
-  // block. What the model sends next is the banner plus whatever is under it.
+  // The BANNER below is what the model may write back under a quarantine. A
+  // reply under it is judged by what the verifier can check in it, not by the
+  // banner: a fenced block is checked again, and a reply with nothing to check
+  // is withdrawn, or fails closed when it still names the failing item.
   const BANNER = "Unverified (claim status). Blocked by the deterministic gate. Verifier reason: Verifier verdict repair. Claim status cited. Required read-only check: Describe the current config. This is not verified advice.";
   const underBanner = (_reason, line) => `${BANNER}\n\n\`\`\`properties\n${line}\n\`\`\`\n`;
 
@@ -559,7 +613,7 @@ describe("Claude Code Stop hook repair", () => {
     });
   });
 
-  test("(j) the repair block carries no part of the reply, and a bare line under the banner is fail-closed, not repaired", { timeout: 30000 }, async () => {
+  test("(j) the repair block carries no part of the reply", { timeout: 30000 }, async () => {
     await withScenario(INVENTED, async ({ box, fixture }) => {
       const first = await stop(box, { session_id: "session-j", last_assistant_message: BAD_CONFIG }, { url: fixture.url });
       assert.ok(isRepair(first, 1, 1), first.reason);
@@ -568,20 +622,142 @@ describe("Claude Code Stop hook repair", () => {
       assert.equal(first.reason.includes("This is not verified advice."), false, "not the banner sentence");
       assert.equal(first.reason.includes("Unverified (claim status)"), false);
       assert.equal(first.reason.includes("The topic is under replicated"), false, "nothing of the reply");
+    });
+  });
 
-      const bare = `${BANNER}\n\nretention.other.ms=1\n`;
-      const second = await stop(box, { session_id: "session-j", stop_hook_active: true, last_assistant_message: bare }, { url: fixture.url });
-      assert.equal(second.status, 0, second.stderr);
+  const KEY_ELSEWHERE = [
+    ["a bare unfenced line", `${BANNER}\n\nretention.bogus.ms=1\n`],
+    ["a bare unfenced line with no banner", "retention.bogus.ms=1\n"],
+    ["the key named in running prose", "Set retention.bogus.ms to 1 on the topic."],
+    ["the key named in running prose with the banner sentence", "Set retention.bogus.ms to 1 on the topic. This is not verified advice."],
+  ];
+  for (const [label, reply] of KEY_ELSEWHERE) {
+    test(`(k) a pending repair answered with the same invalid key as ${label} is fail-closed, not repaired`, { timeout: 30000 }, async () => {
+      await withScenario(INVENTED, async ({ box, fixture }) => {
+        const first = await stop(box, { session_id: "session-k", last_assistant_message: BAD_CONFIG }, { url: fixture.url });
+        assert.ok(isRepair(first, 1, 1), first.reason);
+        const second = await stop(box, { session_id: "session-k", stop_hook_active: true, last_assistant_message: reply }, { url: fixture.url });
+        assert.equal(second.status, 0, second.stderr);
+        assert.ok(isStillNames(second), second.reason);
+        assert.equal(fixture.requests.length, 1, "nothing in the reply could be checked again");
+        for (const echoed of ["retention.bogus.ms", "Set retention", "topic."]) assert.equal(second.reason.includes(echoed), false, echoed);
+        const rows = await readRows(box.memory);
+        assert.equal(rows.length, 1);
+        assert.equal(rows[0].ok, false);
+        assert.deepEqual(rowShape(rows[0]), { retries: 1, maxRetries: 1, initial: "repair", final: "repair", outcome: "fail-closed" });
+        assert.equal(rows.some((row) => row.verifier.outcome === "repaired"), false);
+        const [name] = await readdir(box.state);
+        assert.deepEqual(JSON.parse(await readFile(path.join(box.state, name), "utf8")), { retries: 1, initialVerdict: "repair", closed: true, names: ["retention.bogus.ms"] });
+
+        // The turn is closed: another try is the plain quarantine, and no second row.
+        const third = await stop(box, { session_id: "session-k", stop_hook_active: true, last_assistant_message: BAD_CONFIG }, { url: fixture.url });
+        assert.ok(isFailClosed(third), third.reason);
+        assert.equal((await readRows(box.memory)).length, 1, "the turn is closed and logged once");
+        // Restating the fixed quarantine ends the turn.
+        const fourth = await stop(box, { session_id: "session-k", stop_hook_active: true, last_assistant_message: `${pendingRepairBanner("repair")}\n` }, { url: fixture.url });
+        assert.equal(fourth.status, 0, fourth.stderr);
+        assert.equal(fourth.stdout, "");
+        assert.equal((await readRows(box.memory)).length, 1);
+      });
+    });
+  }
+
+  test("(k) the fixed quarantine names the verdict the turn began with", { timeout: 30000 }, async () => {
+    await withScenario(INVENTED, async ({ box, fixture }) => {
+      await stop(box, { session_id: "session-kv", last_assistant_message: BAD_CONFIG }, { url: fixture.url });
+      const [name] = await readdir(box.state);
+      await writeFile(path.join(box.state, name), JSON.stringify({ retries: 1, initialVerdict: "escalate", closed: false, names: ["retention.bogus.ms"] }), "utf8");
+      const second = await stop(box, { session_id: "session-kv", stop_hook_active: true, last_assistant_message: "retention.bogus.ms=1" }, { url: fixture.url });
+      assert.ok(isStillNames(second, "escalate"), second.reason);
+      assert.deepEqual(rowShape((await readRows(box.memory))[0]), { retries: 1, maxRetries: 1, initial: "escalate", final: "escalate", outcome: "fail-closed" });
+    });
+  });
+
+  test("(l) a pending repair answered with prose that names nothing is withdrawn, never repaired", { timeout: 30000 }, async () => {
+    for (const reply of ["Leave the retention setting at its default.", "Leave the retention setting at its default. This is not verified advice.", `${BANNER}\n\nBroker 0 is crash looping.\n`]) {
+      await withScenario(INVENTED, async ({ box, fixture }) => {
+        const first = await stop(box, { session_id: "session-l", last_assistant_message: BAD_CONFIG }, { url: fixture.url });
+        assert.ok(isRepair(first, 1, 1), first.reason);
+        const second = await stop(box, { session_id: "session-l", stop_hook_active: true, last_assistant_message: reply }, { url: fixture.url });
+        assert.equal(second.status, 0, second.stderr);
+        assert.equal(second.stdout, "", reply);
+        assert.equal(fixture.requests.length, 1, "nothing was left to check");
+        const rows = await readRows(box.memory);
+        assert.equal(rows.length, 1);
+        assert.equal(rows[0].ok, false);
+        assert.deepEqual(rowShape(rows[0]), { retries: 1, maxRetries: 1, initial: "repair", final: "none", outcome: "withdrawn" });
+        assert.equal(rows[0].summary, "verifier initial repair final none retries 1 of 1 outcome withdrawn");
+        assert.deepEqual(await readdir(box.state), []);
+      });
+    }
+  });
+
+  test("(l) a corrected fenced block that passes is repaired even when prose beside it mentions the old name", { timeout: 30000 }, async () => {
+    await withScenario({ sequence: [INVENTED, PASS] }, async ({ box, fixture }) => {
+      await stop(box, { session_id: "session-lp", last_assistant_message: BAD_CONFIG }, { url: fixture.url });
+      const reply = "Do not use retention.bogus.ms. Use this setting.\n\n```properties\nretention.ms=86400000\n```\n";
+      const second = await stop(box, { session_id: "session-lp", stop_hook_active: true, last_assistant_message: reply }, { url: fixture.url });
       assert.equal(second.stdout, "");
+      assert.equal(fixture.requests.length, 2);
       const rows = await readRows(box.memory);
       assert.equal(rows.length, 1);
-      assert.equal(rows[0].ok, false);
-      assert.deepEqual(rowShape(rows[0]), { retries: 1, maxRetries: 1, initial: "repair", final: "repair", outcome: "fail-closed" });
-      assert.equal(rows.some((row) => row.verifier.outcome === "repaired"), false);
+      assert.equal(rows[0].ok, true);
+      assert.deepEqual(rowShape(rows[0]), { retries: 1, maxRetries: 1, initial: "repair", final: "pass", outcome: "repaired" });
+    });
+  });
 
-      const third = await stop(box, { session_id: "session-j", stop_hook_active: true, last_assistant_message: BAD_CONFIG }, { url: fixture.url });
-      assert.ok(isFailClosed(third), third.reason);
-      assert.equal((await readRows(box.memory)).length, 1, "the turn is closed and logged once");
+  test("(m) an empty continuation while a repair is pending is let through and logged once as fail-closed", { timeout: 30000 }, async () => {
+    for (const empty of [{ last_assistant_message: "" }, {}, { message: "" }]) {
+      await withScenario(INVENTED, async ({ box, fixture }) => {
+        const first = await stop(box, { session_id: "session-m", last_assistant_message: BAD_CONFIG }, { url: fixture.url });
+        assert.ok(isRepair(first, 1, 1), first.reason);
+        const second = await stop(box, { session_id: "session-m", stop_hook_active: true, ...empty }, { url: fixture.url });
+        assert.equal(second.status, 0, second.stderr);
+        assert.equal(second.stdout, "");
+        const rows = await readRows(box.memory);
+        assert.equal(rows.length, 1);
+        assert.equal(rows[0].ok, false);
+        assert.deepEqual(rowShape(rows[0]), { retries: 1, maxRetries: 1, initial: "repair", final: "repair", outcome: "fail-closed" });
+        const [name] = await readdir(box.state);
+        assert.deepEqual(JSON.parse(await readFile(path.join(box.state, name), "utf8")), { retries: 1, initialVerdict: "repair", closed: true, names: ["retention.bogus.ms"] });
+        // A later empty continuation does not log a second row.
+        const third = await stop(box, { session_id: "session-m", stop_hook_active: true, ...empty }, { url: fixture.url });
+        assert.equal(third.stdout, "");
+        assert.equal((await readRows(box.memory)).length, 1);
+      });
+    }
+    // With no pending repair an empty reply writes nothing and keeps no state.
+    await withScenario(PASS, async ({ box, fixture }) => {
+      for (const event of [{ session_id: "session-m2", last_assistant_message: "" }, { session_id: "session-m2", stop_hook_active: true, last_assistant_message: "" }]) {
+        const run = await stop(box, event, { url: fixture.url });
+        assert.equal(run.stdout, "");
+      }
+      assert.deepEqual(await readRows(box.memory), []);
+      await assert.rejects(() => readdir(box.state), { code: "ENOENT" });
+    });
+  });
+
+  test("(n) a repair request that holds an opaque token is not sent: fail-closed, no retry, and the token is not shown", { timeout: 30000 }, async () => {
+    const token = "FAKEFAKEFAKEFAKEFAKE0123456789";
+    const tokenRule = `ksre:x/${token}`;
+    const script = { ...INVENTED, violations: [violation(CODE, tokenRule)] };
+    await withScenario(script, async ({ box, fixture }) => {
+      const run = await stop(box, { session_id: "session-n", last_assistant_message: BAD_CONFIG }, { url: fixture.url });
+      assert.equal(run.status, 0, run.stderr);
+      assert.ok(isFailClosed(run), run.reason);
+      assert.equal(isRepair(run, 1, 1), false);
+      assert.equal(run.stdout.includes(token), false);
+      assert.equal(run.stdout.includes("repair attempt"), false);
+      assert.equal(run.reason.includes("retention.bogus.ms"), false);
+      const rows = await readRows(box.memory);
+      assert.equal(rows.length, 1);
+      assert.deepEqual(rowShape(rows[0]), { retries: 0, maxRetries: 1, initial: "repair", final: "repair", outcome: "fail-closed" });
+      assert.equal(JSON.stringify(rows).includes(token), false);
+      for (const name of await readdir(box.state)) {
+        const stored = await readFile(path.join(box.state, name), "utf8");
+        assert.equal(stored.includes(token), false);
+        assert.equal(JSON.parse(stored).closed, true);
+      }
     });
   });
 
@@ -951,23 +1127,92 @@ describe("Pi message_end repair", () => {
     });
   });
 
-  test("(i) a bare line under the banner after a follow-up is fail-closed, not repaired, and sends no second follow-up", { timeout: 30000 }, async () => {
-    await withScenario(INVENTED, async ({ box, fixture }) => {
-      const { handlers, sent } = piGate(box, fixture.url, { maxRetries: 2 });
+  const PI_KEY_ELSEWHERE = [
+    ["a bare line under the banner", "Unverified (claim status). Blocked by the deterministic gate. This is not verified advice.\n\nretention.bogus.ms=1\n"],
+    ["a bare line", "retention.bogus.ms=1\n"],
+    ["the key in running prose", "Set retention.bogus.ms to 1 on the topic."],
+    ["the key in running prose with the banner sentence", "Set retention.bogus.ms to 1 on the topic. This is not verified advice."],
+  ];
+  for (const [label, reply] of PI_KEY_ELSEWHERE) {
+    test(`(i) ${label} after a follow-up is fail-closed, not repaired, replaced by the fixed quarantine, and sends no second follow-up`, { timeout: 30000 }, async () => {
+      await withScenario(INVENTED, async ({ box, fixture }) => {
+        const { handlers, sent } = piGate(box, fixture.url, { maxRetries: 2 });
+        await handlers.message_end({ message: asst(BAD_CONFIG) });
+        assert.equal(sent.length, 1);
+        await handlers.message_end({ message: user(sent[0][0]) });
+        const second = await handlers.message_end({ message: asst(reply) });
+        assert.equal(textOf(second), pendingRepairBanner("repair"));
+        assert.equal(textOf(second).includes("retention.bogus.ms"), false, "the reply is not shown");
+        assert.equal(fixture.requests.length, 1, "nothing in the reply could be checked again");
+        assert.equal(sent.length, 1, "no second follow-up");
+        const rows = await readRows(box.memory);
+        assert.equal(rows.length, 1);
+        assert.equal(rows[0].ok, false);
+        assert.deepEqual(rowShape(rows[0]), { retries: 1, maxRetries: 2, initial: "repair", final: "repair", outcome: "fail-closed" });
+        await handlers.message_end({ message: asst(BAD_CONFIG) });
+        assert.equal(sent.length, 1, "the turn is closed");
+        assert.equal((await readRows(box.memory)).length, 1);
+      });
+    });
+  }
+
+  test("(i) a pending repair answered with prose that names nothing is withdrawn and shown as it is", { timeout: 30000 }, async () => {
+    for (const reply of ["Leave the retention setting at its default.", "Leave the retention setting at its default. This is not verified advice."]) {
+      await withScenario(INVENTED, async ({ box, fixture }) => {
+        const { handlers, sent } = piGate(box, fixture.url, { maxRetries: 2 });
+        await handlers.message_end({ message: asst(BAD_CONFIG) });
+        await handlers.message_end({ message: user(sent[0][0]) });
+        assert.equal(await handlers.message_end({ message: asst(reply) }), undefined);
+        assert.equal(sent.length, 1);
+        const rows = await readRows(box.memory);
+        assert.equal(rows.length, 1);
+        assert.deepEqual(rowShape(rows[0]), { retries: 1, maxRetries: 2, initial: "repair", final: "none", outcome: "withdrawn" });
+        assert.equal(rows.some((row) => row.verifier.outcome === "repaired"), false);
+      });
+    }
+  });
+
+  test("(i) a corrected fenced block that passes is repaired even when prose beside it mentions the old name", { timeout: 30000 }, async () => {
+    await withScenario({ sequence: [INVENTED, PASS] }, async ({ box, fixture }) => {
+      const { handlers, sent } = piGate(box, fixture.url);
       await handlers.message_end({ message: asst(BAD_CONFIG) });
-      assert.equal(sent.length, 1);
       await handlers.message_end({ message: user(sent[0][0]) });
-      const bare = "Unverified (claim status). Blocked by the deterministic gate. This is not verified advice.\n\nretention.other.ms=1\n";
-      const second = await handlers.message_end({ message: asst(bare) });
-      assert.equal(second, undefined);
-      assert.equal(sent.length, 1, "no second follow-up");
+      assert.equal(await handlers.message_end({ message: asst("Do not use retention.bogus.ms. Use this.\n\n```properties\nretention.ms=86400000\n```\n") }), undefined);
       const rows = await readRows(box.memory);
       assert.equal(rows.length, 1);
-      assert.equal(rows[0].ok, false);
-      assert.deepEqual(rowShape(rows[0]), { retries: 1, maxRetries: 2, initial: "repair", final: "repair", outcome: "fail-closed" });
-      await handlers.message_end({ message: asst(BAD_CONFIG) });
-      assert.equal(sent.length, 1, "the turn is closed");
-      assert.equal((await readRows(box.memory)).length, 1);
+      assert.deepEqual(rowShape(rows[0]), { retries: 1, maxRetries: 1, initial: "repair", final: "pass", outcome: "repaired" });
+    });
+  });
+
+  test("(g) a sendUserMessage that rejects after the echo and a passing reply were handled writes no row and changes no state", { timeout: 30000 }, async () => {
+    await withScenario({ sequence: [INVENTED, PASS, INVENTED] }, async ({ box, fixture }) => {
+      const results = {};
+      let handlers;
+      const gate = piGate(box, fixture.url, {
+        maxRetries: 1,
+        send: (feedback) => new Promise((resolve, reject) => {
+          (async () => {
+            // The follow-up was delivered and answered with a passing reply, then the promise rejects.
+            results.echo = await handlers.message_end({ message: user(feedback) });
+            results.inner = await handlers.message_end({ message: asst(GOOD_CONFIG) });
+            throw new Error("late rejection");
+          })().then(resolve, reject);
+        }),
+      });
+      handlers = gate.handlers;
+      const outer = await handlers.message_end({ message: asst(BAD_CONFIG) });
+      assert.equal(gate.sent.length, 1);
+      assert.equal(results.echo, undefined);
+      assert.equal(results.inner, undefined);
+      assert.match(textOf(outer), /Unverified \(claim status\)/);
+      assert.equal(textOf(outer).includes("repair attempt"), false);
+      const rows = await readRows(box.memory);
+      assert.equal(rows.length, 1, "only the repaired row");
+      assert.deepEqual(rowShape(rows[0]), { retries: 1, maxRetries: 1, initial: "repair", final: "pass", outcome: "repaired" });
+      // The state was not rolled back: the budget is used, so the next failing reply gets no retry.
+      const next = await handlers.message_end({ message: asst(OTHER_BAD_CONFIG) });
+      assert.equal(gate.sent.length, 1);
+      assert.equal(textOf(next).includes("repair attempt"), false);
     });
   });
 

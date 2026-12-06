@@ -379,7 +379,7 @@ async function updateActionIndex(dir, month, at) {
 }
 
 const VERIFIER_VERDICTS = new Set(["pass", "repair", "block", "escalate", "none"]);
-const VERIFIER_OUTCOMES = new Set(["verified", "repaired", "nothing-to-check", "fail-closed"]);
+const VERIFIER_OUTCOMES = new Set(["verified", "repaired", "withdrawn", "nothing-to-check", "fail-closed"]);
 
 function verifierRecord(value) {
   if (!value || typeof value !== "object" || Array.isArray(value)) return null;

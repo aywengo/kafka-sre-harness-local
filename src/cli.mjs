@@ -396,8 +396,6 @@ async function runTick(flags) {
 
 async function main() {
   const { cmd, flags, positionals } = parseArgs(process.argv.slice(2));
-  // Checked once for every command, before anything else runs.
-  maxRetriesFlag(flags);
   if (!cmd || cmd === "help" || flags.help) {
     process.stdout.write(`kafka-sre — local read-only Strimzi on-call loop
 
@@ -605,6 +603,8 @@ Real routes stay in config/clusters.json and config/schedules.json.
   }
 
   if (cmd === "slack") {
+    // Read by this command only, so it is refused here, before any file is read.
+    maxRetriesFlag(flags);
     const interval = Number(flags.interval || 60);
     if (!Number.isFinite(interval) || interval < 15) {
       throw new Error("Slack poll interval must be at least 15 seconds.");
@@ -693,6 +693,7 @@ Real routes stay in config/clusters.json and config/schedules.json.
   }
 
   if (cmd === "triage") {
+    maxRetriesFlag(flags);
     const file = flags.file;
     if (!file) throw new Error("triage needs --file.");
     const incident = await loadJson(path.resolve(file));
@@ -702,6 +703,7 @@ Real routes stay in config/clusters.json and config/schedules.json.
   }
 
   if (cmd === "health") {
+    maxRetriesFlag(flags);
     if (!flags.cluster) throw new Error("health needs --cluster.");
     const targets = String(flags.deliver || "local").split(",").filter(Boolean);
     await withLoopLock(lockFile(flags), "health", () => runIncident({
@@ -795,6 +797,7 @@ Real routes stay in config/clusters.json and config/schedules.json.
     return;
   }
   if (cmd === "tick") {
+    maxRetriesFlag(flags);
     try {
       await withLoopLock(lockFile(flags), "tick", async () => {
         await runTick(flags);

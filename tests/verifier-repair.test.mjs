@@ -15,7 +15,11 @@ import { formatVerifierReason } from "../src/verifier.mjs";
 import { reviewVisibleText } from "../src/verifier-proposals.mjs";
 import {
   canRetry,
+  findingNames,
   isRetryableCheck,
+  looksOpaque,
+  namesStill,
+  pendingRepairBanner,
   repairFeedback,
   requiredReadOnlyCheck,
   resolveMaxRetries,
@@ -275,11 +279,11 @@ describe("verifier repair", () => {
     // The alternative pattern lets a bearer-shaped string through, so the final credential scan is what stops it.
     const bearer = [{ kind: "config", verdict: "repair", findings: [{ code: CODE, rule: RULE, name: "retention.ms", alternative: "Bearer abcdefghijklmnopqrst", redirect_target: null }] }];
     assert.equal(repairFeedback(bearer, { attempt: 1, maxRetries: 1 }), null);
-    // A longer token is dropped by the opaque-token check before the scan.
-    const long = [{ kind: "config", verdict: "repair", findings: [{ code: CODE, rule: RULE, name: "retention.ms", alternative: "Bearer abcdefghijklmnopqrstuvwxyz", redirect_target: null }] }];
+    // A longer token with a digit is dropped by the opaque-token check before the scan.
+    const long = [{ kind: "config", verdict: "repair", findings: [{ code: CODE, rule: RULE, name: "retention.ms", alternative: "Bearer abcdefghijklmnopqrstuvwxyz0123", redirect_target: null }] }];
     const built = repairFeedback(long, { attempt: 1, maxRetries: 1 });
     assert.equal(built.payload.repair[0].findings[0].alternative, null);
-    assert.equal(built.text.includes("abcdefghijklmnopqrstuvwxyz"), false);
+    assert.equal(built.text.includes("abcdefghijklmnopqrstuvwxyz0123"), false);
   });
 
   test("a name or alternative that is a long opaque token is dropped, a real key or flag is kept", () => {
@@ -299,8 +303,13 @@ describe("verifier repair", () => {
       assert.equal(clean({ [field]: `retention.${token}.ms` })[field], null, field);
       assert.equal(clean({ [field]: `x ${token}`, name: field === "name" ? `x ${token}` : "retention.ms" })[field], null, field);
     }
+    // A run of letters only is kept up to 31 and dropped from 32. Letters and a digit are dropped from 24.
     assert.equal(clean({ name: "a".repeat(23) }).name, "a".repeat(23));
-    assert.equal(clean({ name: "a".repeat(24) }).name, null);
+    assert.equal(clean({ name: "a".repeat(24) }).name, "a".repeat(24));
+    assert.equal(clean({ name: "a".repeat(31) }).name, "a".repeat(31));
+    assert.equal(clean({ name: "a".repeat(32) }).name, null);
+    assert.equal(clean({ name: `${"a".repeat(23)}1` }).name, null);
+    assert.equal(clean({ name: `${"a".repeat(22)}1` }).name, `${"a".repeat(22)}1`);
     // The length cap is 120 characters for each.
     const longKey = `${"abc.".repeat(30)}end`;
     assert.equal(longKey.length > 120, true);
@@ -314,6 +323,54 @@ describe("verifier repair", () => {
     assert.equal(feedback.text.includes(token), false);
     assert.ok(feedback.text.includes("log.message.timestamp.after.max.ms"));
     assert.deepEqual(feedback.payload.repair[0].findings[0], { code: CODE, rule: RULE, name: null, alternative: null, redirect_target: null });
+  });
+
+  test("the opaque-token test keeps long camelCase keys and drops digit runs, long letter runs and token prefixes", () => {
+    const finding = (name) => safeFindings({ details: { findings: [{ code: CODE, rule: RULE, name }] } })[0].name;
+    for (const keep of ["terminationGracePeriodSeconds", "topologySpreadConstraints", "publishNotReadyAddresses", "preferredNodePortAddressType", "log.message.timestamp.after.max.ms", "--initial-broker-registration-timeout-ms"]) {
+      assert.equal(looksOpaque(keep), false, keep);
+      assert.equal(finding(keep), keep, keep);
+    }
+    const hex = "0123456789abcdef0123456789abcdef01234567";
+    assert.equal(hex.length, 40);
+    for (const drop of [hex, `retention.${hex}.ms`, "a".repeat(32), `${"a".repeat(23)}1`, "ghp_abc", "gho_abc", "github_pat_abc", "sk-abc", "xoxb-abc", "xoxp-abc", "AKIAABC", "AIzaABC", "x.sk-abc", "key=AKIAABC"]) {
+      assert.equal(looksOpaque(drop), true, drop);
+      assert.equal(finding(drop), null, drop);
+    }
+    // A prefix inside a longer word is not a prefix.
+    for (const keep of ["disk-size.ms", "task-queue.ms", "tAKIAbc", "mask-id"]) assert.equal(looksOpaque(keep), false, keep);
+    assert.equal(looksOpaque(""), false);
+    assert.equal(looksOpaque(undefined), false);
+    // The rule is held to the same test.
+    const rule = safeFindings({ details: { findings: [{ code: CODE, rule: "ksre:x/FAKEFAKEFAKEFAKEFAKE0123456789", name: "retention.bogus.ms" }] } })[0];
+    assert.equal(rule.rule, null);
+    assert.equal(rule.name, "retention.bogus.ms");
+  });
+
+  test("findingNames and namesStill", () => {
+    const fail = (...names) => ({ kind: "config", verdict: "repair", findings: names.map((name) => ({ code: CODE, rule: RULE, name, alternative: null, redirect_target: null })) });
+    const pass = { kind: "config", verdict: "pass", findings: [{ code: CODE, rule: RULE, name: "retention.ms" }] };
+    assert.deepEqual(findingNames([fail("retention.bogus.ms", "retention.bogus.ms", "--made-up-flag"), pass]), ["retention.bogus.ms", "--made-up-flag"]);
+    assert.deepEqual(findingNames([fail("ab", null, "x y", `x${"a".repeat(40)}9`)]), []);
+    assert.deepEqual(findingNames([]), []);
+    assert.deepEqual(findingNames(undefined), []);
+    assert.equal(findingNames([fail(...Array.from({ length: 30 }, (_, i) => `retention.k${i}.ms`))]).length, 16);
+    assert.equal(namesStill("Set retention.bogus.ms to 1.", ["retention.bogus.ms"]), true);
+    assert.equal(namesStill("Set retention.bogus.ms2=1", ["retention.bogus.ms"]), true, "a substring counts");
+    assert.equal(namesStill("Leave the retention setting alone.", ["retention.bogus.ms"]), false);
+    assert.equal(namesStill("anything", []), false);
+    assert.equal(namesStill("anything", undefined), false);
+    assert.equal(namesStill(undefined, ["abc"]), false);
+    assert.equal(namesStill("ab abc", ["ab"]), false, "a name shorter than 3 never matches");
+  });
+
+  test("pendingRepairBanner is one fixed paragraph", () => {
+    assert.equal(
+      pendingRepairBanner("repair"),
+      "Unverified (claim status). Blocked by the deterministic gate. Verifier reason: Verifier verdict repair. The corrected reply was not verified again. Required read-only check: Read the live state and the reference for the version in use before this block is used. This is not verified advice.",
+    );
+    assert.match(pendingRepairBanner("weird"), /Verifier verdict none\./);
+    assert.equal(pendingRepairBanner("block").includes("\n"), false);
   });
 
   const SENTENCE_CASES = [];
@@ -647,10 +704,45 @@ describe("verifier repair", () => {
     assert.match(clean.report.markdown, /Verifier: initial pass, final pass, retries 0 of 1, outcome verified\./);
   });
 
-  test("a retry that leaves nothing to check is repaired", async () => {
-    const { report, modelRequests } = await scenario([BAD_CONFIG, "Broker 0 is crash looping."], INVENTED);
-    assert.equal(modelRequests.length, 2);
-    assert.deepEqual(report.verification, { maxRetries: 1, retries: 1, initialVerdict: "repair", finalVerdict: "none", outcome: "repaired", timeoutMs: 3000 });
+  test("a retry that leaves nothing to check and names nothing is withdrawn, never repaired", async () => {
+    for (const second of ["Broker 0 is crash looping.", "Leave the retention setting at its default.", "Leave the retention setting at its default. This is not verified advice."]) {
+      const { report, modelRequests, verifierRequests } = await scenario([BAD_CONFIG, second], INVENTED);
+      assert.equal(modelRequests.length, 2, second);
+      assert.equal(verifierRequests.length, 1, second);
+      assert.deepEqual(report.verification, { maxRetries: 1, retries: 1, initialVerdict: "repair", finalVerdict: "none", outcome: "withdrawn", timeoutMs: 3000 }, second);
+      assert.match(report.markdown, /Verifier: initial repair, final none, retries 1 of 1, outcome withdrawn\./);
+      assert.ok(report.markdown.includes(second), second);
+    }
+  });
+
+  const BARE_KEY = "The topic is under replicated. Try this setting.\n\nretention.bogus.ms=1\n";
+  const PROSE_KEY = "Set retention.bogus.ms to 1 on the topic.";
+  for (const [label, second] of [
+    ["a bare unfenced line", BARE_KEY],
+    ["the key in running prose", PROSE_KEY],
+    ["the key in running prose with the banner sentence", `${PROSE_KEY} This is not verified advice.`],
+  ]) {
+    test(`a retry that moves the invalid key out of its fence (${label}) fails closed and keeps the first quarantined text`, async () => {
+      const first = await scenario([BAD_CONFIG], INVENTED, { maxRetries: 0 });
+      const { report, modelRequests, verifierRequests } = await scenario([BAD_CONFIG, second], { sequence: [INVENTED, PASS] });
+      assert.equal(modelRequests.length, 2);
+      assert.equal(verifierRequests.length, 1, "nothing in the second reply could be checked");
+      assert.deepEqual(report.verification, { maxRetries: 1, retries: 1, initialVerdict: "repair", finalVerdict: "repair", outcome: "fail-closed", timeoutMs: 3000 });
+      assert.equal(report.model.text, first.report.model.text);
+      assert.equal(report.markdown.includes("retention.bogus.ms"), false);
+      assert.equal(report.markdown.includes("Set retention"), false);
+      assert.match(report.markdown, /Unverified \(claim status\)\. Blocked by the deterministic gate\./);
+      assert.match(report.markdown, /outcome fail-closed\./);
+      assert.notEqual(report.verification.outcome, "repaired");
+    });
+  }
+
+  test("a corrected fenced block that passes is repaired even when prose beside it mentions the old name", async () => {
+    const second = "Do not use retention.bogus.ms. Use this setting.\n\n```properties\nretention.ms=86400000\n```\n";
+    const { report, verifierRequests } = await scenario([BAD_CONFIG, second], { sequence: [INVENTED, PASS] });
+    assert.equal(verifierRequests.length, 2);
+    assert.deepEqual(report.verification, { maxRetries: 1, retries: 1, initialVerdict: "repair", finalVerdict: "pass", outcome: "repaired", timeoutMs: 3000 });
+    assert.match(report.markdown, /retention\.ms=86400000/);
   });
 
   // ---- (i) idempotence
@@ -793,7 +885,7 @@ describe("verifier repair", () => {
     assert.equal(env.modelRequests.length, 0);
   });
 
-  test("(k) --max-retries is validated once for every command, before anything runs", async () => {
+  test("(k) --max-retries is validated where it is read: tick, triage, health and slack, and gate ignores it", async () => {
     const dir = await mkdtemp(path.join(tmpdir(), "kafka-sre-repair-flag-"));
     try {
       const env = { ...process.env, KAFKA_SRE_MEMORY: path.join(dir, "memory") };
@@ -808,10 +900,18 @@ describe("verifier repair", () => {
       assert.match(bare.stderr, /--max-retries must be 0, 1, or 2\./);
       assert.deepEqual(await readdir(dir).then((names) => names.sort()), ["schedules.json"], "nothing ran before the refusal");
 
+      // health and slack refuse a bad value first too, before any file is read, so nothing is written.
+      for (const args of [["health", "--cluster", "demo"], ["slack"]]) {
+        const refused = await runCli([...args, ...common, "--config", path.join(dir, "missing.json"), "--max-retries", "9"], env);
+        assert.notEqual(refused.code, 0, args[0]);
+        assert.match(refused.stderr, /--max-retries must be 0, 1, or 2\./, args[0]);
+      }
+      assert.deepEqual(await readdir(dir).then((names) => names.sort()), ["schedules.json"], "nothing ran before the refusal");
+
+      // gate never reads the flag, so it behaves as it did before the flag existed.
       const gate = await runCli(["gate", "--memory", path.join(dir, "memory"), "--max-retries", "9", "--", "kubectl", "get", "pods"], env);
-      assert.notEqual(gate.code, 0);
-      assert.match(gate.stderr, /--max-retries must be 0, 1, or 2\./);
-      assert.equal(gate.stdout.includes("allow"), false);
+      assert.equal(gate.code, 0, gate.stderr);
+      assert.match(gate.stdout, /^allow:/);
 
       const plain = await runCli(["gate", "--memory", path.join(dir, "memory"), "--", "kubectl", "get", "pods"], env);
       assert.equal(plain.code, 0, plain.stderr);
@@ -834,6 +934,9 @@ describe("verifier repair", () => {
       assert.deepEqual(Object.keys(plain), ["at", "kind", "source", "environment", "ok", "summary", "ref"]);
       const good = await appendAction(dir, { ...base, verifier: { maxRetries: 2, retries: 1, initialVerdict: "repair", finalVerdict: "pass", outcome: "repaired", timeoutMs: 3000, extra: "ignored" } }, new Date("2026-12-01T10:01:00Z"));
       assert.deepEqual(good.verifier, { retries: 1, maxRetries: 2, initial: "repair", final: "pass", outcome: "repaired" });
+      const withdrawn = await appendAction(dir, { ...base, verifier: { maxRetries: 1, retries: 1, initialVerdict: "repair", finalVerdict: "none", outcome: "withdrawn", timeoutMs: null } }, new Date("2026-12-01T10:01:30Z"));
+      assert.deepEqual(withdrawn.verifier, { retries: 1, maxRetries: 1, initial: "repair", final: "none", outcome: "withdrawn" });
+      assert.equal(verificationRecord({ maxRetries: 1, retries: 1, initialVerdict: "repair", finalVerdict: "none", outcome: "withdrawn" }).outcome, "withdrawn");
       for (const bad of [
         { maxRetries: 3, retries: 1, initialVerdict: "repair", finalVerdict: "pass", outcome: "repaired" },
         { maxRetries: 1, retries: -1, initialVerdict: "repair", finalVerdict: "pass", outcome: "repaired" },
@@ -850,7 +953,7 @@ describe("verifier repair", () => {
       }
       const rows = await readRows(dir);
       assert.equal(JSON.stringify(rows).includes(FAKE), false);
-      assert.equal(rows.filter((row) => row.verifier).length, 1);
+      assert.equal(rows.filter((row) => row.verifier).length, 2);
     } finally {
       await rm(dir, { recursive: true, force: true });
     }

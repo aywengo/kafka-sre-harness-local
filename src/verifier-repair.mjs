@@ -73,15 +73,25 @@ function pick(value, pattern) {
   return typeof value === "string" && pattern.test(value) ? value : null;
 }
 
-// A value that fits its pattern can still be a long opaque token. Real Kafka
-// keys and CLI flags are dotted or hyphenated short words, so a run of 24 or
-// more letters and digits is dropped, and a name or alternative is capped.
-const OPAQUE_RUN = /[A-Za-z0-9]{24,}/;
+// A value that fits its pattern can still be an opaque token. Real Kafka keys
+// and CLI flags are dotted or hyphenated words, and a long camelCase key is all
+// letters, so a token is: a run of 24 or more letters and digits that holds a
+// digit, a run of 32 or more letters, or a known token prefix at the start or
+// after a non-letter. A name or alternative is also capped in length.
+const ALNUM_RUN = /[A-Za-z0-9]{24,}/g;
+const LETTER_RUN = /[A-Za-z]{32,}/;
+const TOKEN_PREFIX = /(?:^|[^A-Za-z])(?:ghp_|gho_|github_pat_|sk-|xoxb-|xoxp-|AKIA|AIza)/;
 const MAX_FIELD_LENGTH = 120;
+
+export function looksOpaque(text) {
+  const value = typeof text === "string" ? text : String(text ?? "");
+  if (TOKEN_PREFIX.test(value) || LETTER_RUN.test(value)) return true;
+  return (value.match(ALNUM_RUN) ?? []).some((run) => /[0-9]/.test(run));
+}
 
 function pickShort(value, pattern, maxLength = Infinity) {
   const picked = pick(value, pattern);
-  if (picked === null || picked.length > maxLength || OPAQUE_RUN.test(picked)) return null;
+  if (picked === null || picked.length > maxLength || looksOpaque(picked)) return null;
   return picked;
 }
 
@@ -89,7 +99,7 @@ function cleanFinding(item) {
   if (!item || typeof item !== "object" || Array.isArray(item)) return null;
   const finding = {
     code: pick(item.code, CODE),
-    rule: pick(item.rule, RULE),
+    rule: pickShort(item.rule, RULE),
     name: pickShort(item.name, NAME, MAX_FIELD_LENGTH),
     alternative: pickShort(item.alternative, ALTERNATIVE, MAX_FIELD_LENGTH),
     redirect_target: pickShort(item.redirect_target, REDIRECT),
@@ -147,6 +157,36 @@ function failingEntries(checks) {
   return entries;
 }
 
+// The distinct, already cleaned names the failing checks were about: at least
+// 3 characters, at most 16. They are the keys and flags a reply must not keep
+// naming once a repair was asked for.
+export function findingNames(checks) {
+  const names = [];
+  for (const entry of failingEntries(checks)) {
+    for (const finding of entry.findings) {
+      if (names.length >= MAX_FINDINGS) return names;
+      if (typeof finding.name === "string" && finding.name.length >= 3 && !names.includes(finding.name)) names.push(finding.name);
+    }
+  }
+  return names;
+}
+
+// True when the text holds any of the names as a substring.
+export function namesStill(text, names) {
+  if (typeof text !== "string" || !Array.isArray(names)) return false;
+  return names.some((name) => typeof name === "string" && name.length >= 3 && text.includes(name));
+}
+
+// A list of names as a hook keeps it between two replies: at most 16 values,
+// each a valid name of 3 to 120 characters. Anything else is null.
+export function storedNames(value) {
+  if (!Array.isArray(value) || value.length > MAX_FINDINGS) return null;
+  for (const name of value) {
+    if (typeof name !== "string" || name.length < 3 || name.length > MAX_FIELD_LENGTH || !NAME.test(name) || looksOpaque(name)) return null;
+  }
+  return [...value];
+}
+
 export function repairFeedback(checks, { attempt, maxRetries } = {}) {
   const repair = failingEntries(checks);
   if (repair.length === 0) return null;
@@ -199,8 +239,18 @@ export function reviewFailureBanner() {
   return `Unverified (claim status). Blocked by the deterministic gate. Verifier reason: ${reason} Required read-only check: ${check} This is not verified advice.`;
 }
 
+// The fixed refusal a chat hook shows when a repair was asked for and the next
+// reply had nothing to check but still named the failing item. No reply text
+// goes into it.
+export function pendingRepairBanner(initialVerdict) {
+  const verdict = VERDICTS.has(initialVerdict) ? initialVerdict : "none";
+  return `Unverified (claim status). Blocked by the deterministic gate. Verifier reason: Verifier verdict ${verdict}. The corrected reply was not verified again. Required read-only check: ${GENERIC} This is not verified advice.`;
+}
+
 const VERDICTS = new Set(["pass", "repair", "block", "escalate", "none"]);
-const OUTCOMES = new Set(["verified", "repaired", "nothing-to-check", "fail-closed"]);
+// withdrawn: a repair was requested and the next reply had no command, config
+// or manifest at all, so there was nothing left to check.
+const OUTCOMES = new Set(["verified", "repaired", "withdrawn", "nothing-to-check", "fail-closed"]);
 
 export function verificationRecord({ maxRetries, retries, initialVerdict, finalVerdict, outcome, timeoutMs } = {}) {
   return {
@@ -219,7 +269,7 @@ export function verificationSummary(record) {
 
 // The per-turn state a chat hook keeps between two replies of one turn.
 export function freshRepairState() {
-  return { retries: 0, initialVerdict: null, closed: false };
+  return { retries: 0, initialVerdict: null, closed: false, names: [] };
 }
 
 // One decision for one reply the hook has just checked. Pure: the caller keeps
@@ -227,16 +277,21 @@ export function freshRepairState() {
 // null for a setting that was refused, which means no retry. A turn that has
 // failed closed stays closed, so a later reply cannot earn another retry. The
 // retries used also survive a passing reply: the caller starts a new turn with
-// freshRepairState(), and nothing else refills the budget.
+// freshRepairState(), and nothing else refills the budget. names are the keys
+// and flags the pending repair was about, from findingNames(); text is the
+// reply being decided, used only to see whether it still names one of them.
 //   accept      the reply has no failing check; retries and closed are kept.
-//               With restated true, a pending repair and no check at all, the
-//               reply only repeats the banner: closed, logged as fail-closed.
+//               A pending repair is recorded as repaired when the reply has at
+//               least one check and all pass, and as withdrawn when it has no
+//               check at all. A reply with no check that still names a failing
+//               item is not accepted: it fails closed with stillNames true.
 //   repair      ask the model again with feedback; state is the new state
 //   fail-closed show the quarantined text; state is the closed state
-export function nextRepairStep(checks, state, maxRetries, { canSend = true, restated = false } = {}) {
+export function nextRepairStep(checks, state, maxRetries, { canSend = true, text = "" } = {}) {
   const current = state && typeof state === "object" ? state : { ...freshRepairState(), closed: true };
   const retries = Number.isInteger(current.retries) && current.retries >= 0 ? current.retries : 0;
   const closed = current.closed === true;
+  const names = Array.isArray(current.names) ? current.names.filter((name) => typeof name === "string").slice(0, MAX_FINDINGS) : [];
   const budget = Number.isInteger(maxRetries) && maxRetries >= 0 && maxRetries <= MAX_RETRIES_LIMIT ? maxRetries : null;
   const final = strictestVerdict(checks);
   const failing = Array.isArray(checks) && checks.some((check) => check?.verdict !== "pass");
@@ -252,35 +307,38 @@ export function nextRepairStep(checks, state, maxRetries, { canSend = true, rest
     // Only the pending repair marker is cleared. The budget and the closed flag
     // belong to the turn, so a passing reply never refills them.
     const pending = current.initialVerdict !== null && retries > 0 && !closed;
-    // A reply under the banner with nothing the verifier could check only
-    // repeats the quarantine. It is let through as labelled, never counted as
-    // repaired, and the turn is closed.
-    if (restated === true && pending && Array.isArray(checks) && checks.length === 0) {
-      return {
-        action: "accept",
-        state: { retries, initialVerdict: null, closed: true },
-        record: verificationRecord({
-          maxRetries: budget ?? 0,
-          retries,
-          initialVerdict: current.initialVerdict,
-          finalVerdict: current.initialVerdict,
-          outcome: "fail-closed",
-        }),
-      };
+    const empty = !Array.isArray(checks) || checks.length === 0;
+    if (pending && empty) {
+      // Nothing was left to check. A reply that still names the failing item is
+      // not verified advice, so it is closed like a failed repair.
+      if (namesStill(text, names)) {
+        return {
+          action: "fail-closed",
+          state: { retries, initialVerdict: current.initialVerdict, closed: true, names },
+          record: verificationRecord({
+            maxRetries: budget ?? 0,
+            retries,
+            initialVerdict: current.initialVerdict,
+            finalVerdict: current.initialVerdict,
+            outcome: "fail-closed",
+          }),
+          stillNames: true,
+        };
+      }
+      return { action: "accept", state: { retries, initialVerdict: null, closed, names: [] }, record: record("withdrawn") };
     }
-    const repaired = pending;
-    return { action: "accept", state: { retries, initialVerdict: null, closed }, record: repaired ? record("repaired") : null };
+    return { action: "accept", state: { retries, initialVerdict: null, closed, names: [] }, record: pending ? record("repaired") : null };
   }
   const initialVerdict = current.initialVerdict ?? final;
   if (!closed && canSend && budget !== null && retries < budget && canRetry(checks)) {
     const feedback = repairFeedback(checks, { attempt: retries + 1, maxRetries: budget });
     if (feedback) {
-      return { action: "repair", feedback, attempt: retries + 1, state: { retries: retries + 1, initialVerdict, closed: false } };
+      return { action: "repair", feedback, attempt: retries + 1, state: { retries: retries + 1, initialVerdict, closed: false, names: findingNames(checks) } };
     }
   }
   return {
     action: "fail-closed",
-    state: { retries, initialVerdict, closed: true },
+    state: { retries, initialVerdict, closed: true, names },
     record: closed ? null : record("fail-closed"),
   };
 }

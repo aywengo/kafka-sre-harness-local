@@ -5,7 +5,7 @@ import { enforceShell, enforceTool, listEnvironments } from "../../src/environme
 import { verifyGatedCommand } from "../../src/verifier-execution.mjs";
 import { appendAction } from "../../src/memory.mjs";
 import { reviewVisibleText } from "../../src/verifier-proposals.mjs";
-import { freshRepairState, nextRepairStep, resolveMaxRetries, reviewFailureBanner, verificationRecord, verificationSummary } from "../../src/verifier-repair.mjs";
+import { freshRepairState, nextRepairStep, pendingRepairBanner, resolveMaxRetries, reviewFailureBanner, verificationRecord, verificationSummary } from "../../src/verifier-repair.mjs";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../..");
 
@@ -219,9 +219,7 @@ export default function writeGate(pi, options = {}) {
     if (!reviewed) return undefined;
     const canSend = typeof pi.sendUserMessage === "function";
     const before = repairState;
-    // A reply that carries the banner or its closing sentence is labelled as not verified.
-    const restated = /Unverified \(claim status\)|This is not verified advice\./.test(text);
-    let step = nextRepairStep(reviewed.checks, before, maxRetries, { canSend, restated });
+    let step = nextRepairStep(reviewed.checks, before, maxRetries, { canSend, text });
     if (step.action === "repair") {
       // The state and the remembered feedback are updated before the call, so
       // an echo or a reply that arrives before the promise settles sees them.
@@ -234,9 +232,17 @@ export default function writeGate(pi, options = {}) {
         if (sent && typeof sent.then === "function") await sent;
       } catch {
         const at = sentFeedback.lastIndexOf(feedbackText);
-        if (at !== -1) sentFeedback.splice(at, 1);
-        if (repairState === step.state) repairState = before;
-        step = nextRepairStep(reviewed.checks, before, maxRetries, { canSend: false, restated });
+        // The follow-up was already delivered when another handler changed the
+        // state or the echo took the text off the list. That handler settled
+        // the turn, so no row is written and no state changes here: only this
+        // message is shown quarantined.
+        if (repairState !== step.state || at === -1) {
+          if (reviewed.text === text) return undefined;
+          return { message: replaceAssistantText(event.message, reviewed.text) };
+        }
+        sentFeedback.splice(at, 1);
+        repairState = before;
+        step = nextRepairStep(reviewed.checks, before, maxRetries, { canSend: false, text });
       }
     }
     if (step.action === "repair") {
@@ -249,6 +255,9 @@ export default function writeGate(pi, options = {}) {
       return undefined;
     }
     await logRepair(step.record);
+    // The reply had nothing to check but still names the failing item, so it is
+    // not shown at all: only the fixed quarantine is.
+    if (step.stillNames === true) return { message: replaceAssistantText(event.message, pendingRepairBanner(step.record.initialVerdict)) };
     const refused = maxRetries === null ? "\n\nThe max retries setting was refused and must be 0, 1, or 2, so no repair was attempted." : "";
     const shown = `${reviewed.text}${refused}`;
     if (shown === text) return undefined;

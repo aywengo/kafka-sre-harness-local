@@ -1,5 +1,5 @@
 import { FRIENDLY_STYLE } from "./style.mjs";
-import { canRetry, repairFeedback, requireMaxRetries, strictestVerdict, verificationRecord } from "./verifier-repair.mjs";
+import { canRetry, findingNames, namesStill, repairFeedback, requireMaxRetries, strictestVerdict, verificationRecord } from "./verifier-repair.mjs";
 
 const LOOPBACK = new Set(["127.0.0.1", "localhost", "::1"]);
 
@@ -236,7 +236,9 @@ export async function summarizeWithRepair(packet, options = {}, repair = {}) {
   for (let attempt = 0; attempt <= maxRetries; attempt += 1) {
     const failing = current.checks.some((check) => check.verdict !== "pass");
     if (!failing) {
-      if (attempt > 0) outcome = "repaired";
+      // A retry whose reply has nothing to check was not verified again, so it
+      // is withdrawn, never repaired.
+      if (attempt > 0) outcome = current.checks.length === 0 ? "withdrawn" : "repaired";
       else outcome = current.checks.length === 0 ? "nothing-to-check" : "verified";
       break;
     }
@@ -244,12 +246,17 @@ export async function summarizeWithRepair(packet, options = {}, repair = {}) {
     const feedback = repairFeedback(current.checks, { attempt: retries + 1, maxRetries });
     if (!feedback) break;
     retries += 1;
+    const names = findingNames(current.checks);
     const next = await summarize(`${packet}\n\n${feedback.text}`, options);
     // A model that did not answer leaves the last reviewed text, which is
     // already quarantined, and the last verdict the verifier gave.
     if (!next.used) break;
+    const reviewed = await review(next.text);
+    // A reply with nothing to check that still names the failing item is not
+    // verified advice. It is treated like a retry the model did not answer.
+    if (reviewed.checks.length === 0 && namesStill(next.text, names)) break;
     answer = next;
-    current = await review(answer.text);
+    current = reviewed;
   }
   return {
     ...answer,

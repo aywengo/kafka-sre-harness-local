@@ -9,29 +9,34 @@
 //
 // The hook can only let the stop through or block it, so the retry count of a
 // turn lives in a small state file keyed by the session. Nothing from the reply
-// is written there or to the action log. A continuation is accepted early when
-// the quarantine is already in the reply and no repair is pending. A pending
-// repair is always checked again.
+// is written there or to the action log (the state keeps only the names of the
+// failing keys and flags). A continuation is accepted early when the quarantine
+// is already in the reply and no repair is pending. A pending repair is checked
+// again whenever the reply has something to check. A reply with nothing to
+// check is never logged as repaired, and one that still names the failing item
+// is blocked once more with a fixed quarantine.
 
 import { createHash } from "node:crypto";
 import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { appendAction } from "../src/memory.mjs";
+import { holdsCredential } from "../src/verifier.mjs";
 import { proposalsAreQuarantined, reviewVisibleText } from "../src/verifier-proposals.mjs";
 import {
   freshRepairState,
+  looksOpaque,
   nextRepairStep,
+  pendingRepairBanner,
   resolveMaxRetries,
   reviewFailureBanner,
+  storedNames,
   verificationRecord,
   verificationSummary,
 } from "../src/verifier-repair.mjs";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
-// A reply that carries the banner or its closing sentence is labelled as not verified.
-const RESTATED = /Unverified \(claim status\)|This is not verified advice\./;
-const VERDICTS =new Set(["pass", "repair", "block", "escalate", "none"]);
+const VERDICTS = new Set(["pass", "repair", "block", "escalate", "none"]);
 
 async function readStdin() {
   let text = "";
@@ -53,7 +58,7 @@ function stateFileFor(event) {
   return { dir, file: path.join(dir, `${name}.json`) };
 }
 
-const closedState = () => ({ retries: 0, initialVerdict: null, closed: true });
+const closedState = () => ({ retries: 0, initialVerdict: null, closed: true, names: [] });
 
 // A missing, unreadable or malformed file is a closed turn with no retries.
 async function loadState(location) {
@@ -65,7 +70,9 @@ async function loadState(location) {
       && (value.initialVerdict === null || VERDICTS.has(value.initialVerdict))
       && typeof value.closed === "boolean";
     if (!ok) return closedState();
-    return { retries: value.retries, initialVerdict: value.initialVerdict, closed: value.closed };
+    const names = storedNames(value.names);
+    if (names === null) return closedState();
+    return { retries: value.retries, initialVerdict: value.initialVerdict, closed: value.closed, names };
   } catch {
     return closedState();
   }
@@ -110,21 +117,23 @@ async function log(record) {
 // What the hook knows about the turn so far, for the catch-all below.
 const turn = { location: null, state: null };
 
-// The review itself threw, so the turn is closed. One fail-closed row is
-// written unless the turn was already closed. Nothing here can change the
-// decision, so every step is fail-soft.
+// Something threw, so the turn is closed. One fail-closed row is written when
+// the turn's state is known (the event was parsed and the state loaded) and the
+// turn was not already closed. Stdin that could not be parsed has no turn, so
+// it writes no row. Nothing here can change the decision, so every step is
+// fail-soft.
 async function settleFailure() {
   try {
     const state = turn.state;
-    if (state?.closed === true) return;
+    if (!state || state.closed === true) return;
     await log(verificationRecord({
       maxRetries: resolveMaxRetries() ?? 0,
-      retries: state?.retries ?? 0,
-      initialVerdict: state?.initialVerdict ?? "none",
+      retries: state.retries,
+      initialVerdict: state.initialVerdict ?? "none",
       finalVerdict: "none",
       outcome: "fail-closed",
     }));
-    if (state) await saveState(turn.location, { ...state, closed: true });
+    await saveState(turn.location, { ...state, closed: true });
   } catch {
     // Not written.
   }
@@ -133,26 +142,40 @@ async function settleFailure() {
 // The text of the block, or null to let the stop through.
 async function decide(event) {
   const text = assistantText(event);
-  if (!text) return null;
-  const continuation = event.stop_hook_active === true;
+  const continuation = event?.stop_hook_active === true;
   const location = stateFileFor(event);
   const state = continuation ? await loadState(location) : freshRepairState();
   turn.location = location;
   turn.state = state;
   // A repair is pending when the state is open and a first verdict is kept.
-  // Its reply is always checked again, whatever the banner in front of the
-  // block says, so the outcome is logged. A continuation of a closed or absent
-  // state is accepted when it is the quarantine already shown. Anything else,
-  // including a repeated or new command, is checked again.
+  // Its reply is checked again whenever it has something to check, so the
+  // outcome is logged. A continuation of a closed or absent state is accepted
+  // when it is the quarantine already shown. Anything else, including a
+  // repeated or new command, is checked again.
   const pending = state.closed === false && state.initialVerdict !== null;
+  if (!text) {
+    // A pending repair answered with nothing: there is nothing to show, so the
+    // stop goes through, and the turn is settled once as fail-closed.
+    if (continuation && pending) {
+      turn.state = { ...state, closed: true };
+      await saveState(location, turn.state);
+      await log(verificationRecord({
+        maxRetries: resolveMaxRetries() ?? 0,
+        retries: state.retries,
+        initialVerdict: state.initialVerdict,
+        finalVerdict: state.initialVerdict,
+        outcome: "fail-closed",
+      }));
+    }
+    return null;
+  }
   if (continuation && !pending && proposalsAreQuarantined(text)) {
     await dropState(location);
     return null;
   }
   const maxRetries = resolveMaxRetries();
   const reviewed = await reviewVisibleText(text, { annotatePass: false });
-  const restated = RESTATED.test(text);
-  let step = nextRepairStep(reviewed.checks, state, maxRetries, { canSend: location !== null, restated });
+  let step = nextRepairStep(reviewed.checks, state, maxRetries, { canSend: location !== null, text });
 
   if (step.action === "accept") {
     turn.state = step.state;
@@ -161,25 +184,35 @@ async function decide(event) {
     return null;
   }
 
+  // Set when the whole repair request held a credential or an opaque token, so
+  // it was not sent and nothing of the verifier's reason is shown either.
+  let withheld = false;
   if (step.action === "repair") {
+    // Nothing of the reply goes back: one fixed line per failing check.
+    const lines = reviewed.checks
+      .filter((check) => check.verdict !== "pass")
+      .map((check) => `Check ${check.kind}: ${check.reason ?? "Verifier verdict " + check.verdict + "."}`);
+    const request = `Kafka SRE verifier: repair attempt ${step.attempt} of ${maxRetries}. Answer again with the block corrected from the findings below, or left out. Do not repeat the banner or the failing block in the corrected reply. Write the corrected block fresh, or leave it out. ${step.feedback.text}\n\n${lines.join("\n")}`;
+    // The request is scanned as a whole, with the verifier's own reason lines.
+    withheld = holdsCredential(request) || looksOpaque(request);
     // The count is stored before the block, so a hook that cannot remember
     // never asks twice.
-    if (await saveState(location, step.state)) {
+    if (!withheld && await saveState(location, step.state)) {
       turn.state = step.state;
-      // Nothing of the reply goes back: one fixed line per failing check.
-      const lines = reviewed.checks
-        .filter((check) => check.verdict !== "pass")
-        .map((check) => `Check ${check.kind}: ${check.reason ?? "Verifier verdict " + check.verdict + "."}`);
-      return `Kafka SRE verifier: repair attempt ${step.attempt} of ${maxRetries}. Answer again with the block corrected from the findings below, or left out. Do not repeat the banner or the failing block in the corrected reply. Write the corrected block fresh, or leave it out. ${step.feedback.text}\n\n${lines.join("\n")}`;
+      return request;
     }
-    step = nextRepairStep(reviewed.checks, state, maxRetries, { canSend: false, restated });
+    step = nextRepairStep(reviewed.checks, state, maxRetries, { canSend: false, text });
   }
 
   turn.state = step.state;
   await saveState(location, step.state);
   await log(step.record);
+  if (step.stillNames === true) {
+    return `Kafka SRE verifier: the corrected reply still names an item the verifier did not pass, and nothing in it could be checked again, so it is not verified advice. Remove it, or restate it under this quarantine and do not call it verified.\n\n${pendingRepairBanner(step.record.initialVerdict)}`;
+  }
   const refused = maxRetries === null ? "The KAFKA_SRE_VERIFIER_MAX_RETRIES setting was refused and must be 0, 1, or 2, so no repair was attempted. " : "";
-  return `Kafka SRE verifier: ${refused}the reply has a command, config, or manifest that is not verified advice. Restate it with this quarantine and do not call it verified.\n\n${reviewed.text}`;
+  const shown = withheld ? reviewFailureBanner() : reviewed.text;
+  return `Kafka SRE verifier: ${refused}the reply has a command, config, or manifest that is not verified advice. Restate it with this quarantine and do not call it verified.\n\n${shown}`;
 }
 
 let reason = null;
