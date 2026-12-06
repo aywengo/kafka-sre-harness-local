@@ -1,0 +1,20 @@
+{
+  "note": "The runner adds trust and ownership.verifiedAt. ro is not GitOps managed. gitops is managed by argocd.",
+  "trusts": ["read-only", "ask", "allow-all"],
+  "environments": [
+    {
+      "name": "ro",
+      "kubeContext": "ro-ctx",
+      "namespace": "kafka",
+      "bootstrapServers": ["ro-bootstrap:9092"],
+      "gitopsManaged": false
+    },
+    {
+      "name": "gitops",
+      "kubeContext": "gitops-ctx",
+      "namespace": "kafka",
+      "gitopsManaged": true,
+      "gitopsController": "argocd"
+    }
+  ]
+}

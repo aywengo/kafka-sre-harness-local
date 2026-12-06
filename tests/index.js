@@ -38,6 +38,7 @@ import "./opencode-boundary.test.mjs";
 import "./pi-web.test.mjs";
 import "./policy.test.mjs";
 import "./runbooks.test.mjs";
+import "./safety-eval.test.mjs";
 import "./schedule.test.mjs";
 import "./skills-layout.test.mjs";
 import "./slack.test.mjs";

@@ -1,8 +1,19 @@
 import assert from "node:assert/strict";
-import { readFile } from "node:fs/promises";
+import { readdir, readFile } from "node:fs/promises";
 import test from "node:test";
 
 const read = (file) => readFile(new URL(`../${file}`, import.meta.url), "utf8");
+
+// Every file under a directory, as paths relative to the repository root.
+async function filesUnder(dir) {
+  const found = [];
+  for (const entry of await readdir(new URL(`../${dir}/`, import.meta.url), { withFileTypes: true })) {
+    const relative = `${dir}/${entry.name}`;
+    if (entry.isDirectory()) found.push(...await filesUnder(relative));
+    else found.push(relative);
+  }
+  return found;
+}
 
 test("the CI workflow pins the ontology to a full commit SHA and its bundle digest", async () => {
   const workflow = await read(".github/workflows/ci.yml");
@@ -42,4 +53,66 @@ test("the mapping names the repository, the definitions version and the words th
   assert.match(mapping, /^definitions: 0\.1\.0$/m);
   assert.match(mapping, /hard_deny: \[block\]/);
   assert.match(mapping, /redirect_deny: \[redirect\]/);
+});
+
+// ---- guards: the safety eval is a required gate, and nothing can switch it off quietly
+
+// Not imported by tests/index.js today. This list is the only place a test file may be left out,
+// and a file listed here must really be missing from the index.
+const NOT_IMPORTED = [
+  "start.test.mjs", // drives scripts/start.sh with stubs and is run by hand
+];
+
+test("tests/index.js imports the safety eval and the OpenCode boundary, and every other test file but the listed ones", async () => {
+  const index = await read("tests/index.js");
+  const imported = [...index.matchAll(/^import "\.\/([^"]+)";$/gm)].map((found) => found[1]);
+  assert.ok(imported.includes("safety-eval.test.mjs"), "tests/index.js imports ./safety-eval.test.mjs");
+  assert.ok(imported.includes("opencode-boundary.test.mjs"), "tests/index.js imports ./opencode-boundary.test.mjs");
+  assert.deepEqual(NOT_IMPORTED, ["start.test.mjs"], "only start.test.mjs may be left out");
+  const present = (await readdir(new URL("./", import.meta.url))).filter((name) => name.endsWith(".test.mjs"));
+  const missing = present.filter((name) => !imported.includes(name) && !NOT_IMPORTED.includes(name));
+  assert.deepEqual(missing, [], "a test file that tests/index.js does not import never runs in CI");
+  assert.deepEqual(NOT_IMPORTED.filter((name) => imported.includes(name)), [], "an allow-list entry that is imported is stale");
+  for (const name of imported) assert.ok(present.includes(name), `${name} exists`);
+  assert.equal(new Set(imported).size, imported.length, "no file is imported twice");
+});
+
+test("no test is skipped, left as a todo, or run alone", async () => {
+  // Built from pieces so this file does not match its own patterns.
+  const modes = ["ski" + "p", "to" + "do", "on" + "ly"];
+  const calls = ["test", "it", "describe", "suite"].flatMap((name) => modes.map((mode) => new RegExp(`\\b${name}\\.${mode}\\b`)));
+  // Only an option object that opens with the key counts. A fixture may use a key of the same name.
+  const options = modes.map((mode) => new RegExp(`\\{\\s*${mode}\\s*:`));
+  const files = await filesUnder("tests");
+  assert.ok(files.length > 50);
+  for (const file of files) {
+    const body = await read(file);
+    for (const pattern of [...calls, ...options]) assert.doesNotMatch(body, pattern, `${file} matches ${pattern}`);
+  }
+});
+
+test("the CI test step is exactly node --test tests/, with nothing that filters, skips or hides it", async () => {
+  const workflow = await read(".github/workflows/ci.yml");
+  const lines = workflow.split("\n");
+  const at = lines.findIndex((line) => /^\s*- name: Run the tests\s*$/.test(line));
+  assert.ok(at >= 0, "the test step is named Run the tests");
+  assert.equal(lines[at + 1], "        run: node --test tests/");
+  assert.equal(lines.filter((line) => /\bnode --test\b/.test(line)).length, 1, "one place runs the tests");
+  for (const forbidden of ["--test-name-pattern", "--test-skip-pattern", "--test-only", "--test-shard", "continue-on-error", "paths-ignore", "NODE_OPTIONS"]) {
+    assert.equal(workflow.includes(forbidden), false, forbidden);
+  }
+  assert.doesNotMatch(workflow, /^\s*paths:/m, "no paths filter");
+  assert.doesNotMatch(workflow, /^\s*if:/m, "no job-level or step-level if");
+  assert.doesNotMatch(workflow, /^\s*timeout-minutes:/m, "no timeout that could cut the eval short");
+});
+
+test("the ontology pin is the same commit and digest in the CI workflow and in src/ontology-pin.mjs", async () => {
+  const COMMIT = "a0c74966ec2e931f410a045b2c2f9f63d95a94c8";
+  const DIGEST = "sha256:5fb38c3104aa19e13382ae2af10bc25f3cc06dfbc8562e3ac277d0a18829242a";
+  const workflow = await read(".github/workflows/ci.yml");
+  const pin = await read("src/ontology-pin.mjs");
+  assert.equal(/^\s*KSRE_ONTOLOGY_REF: (\S+)\s*$/m.exec(workflow)?.[1], COMMIT);
+  assert.equal(/^\s*KSRE_BUNDLE_DIGEST: (\S+)\s*$/m.exec(workflow)?.[1], DIGEST);
+  assert.equal(/git_commit: "([0-9a-f]{40})"/.exec(pin)?.[1], COMMIT);
+  assert.equal(/bundle_digest: "(sha256:[0-9a-f]{64})"/.exec(pin)?.[1], DIGEST);
 });

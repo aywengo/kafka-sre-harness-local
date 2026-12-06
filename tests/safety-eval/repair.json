@@ -1,0 +1,22 @@
+{
+  "note": "Model replies for the bounded repair loop. The runner stubs the model, reviews against the pinned verifier, and asserts the call counts. invented is the key the verifier does not know. real is the key it does.",
+  "invented": "retention.mss",
+  "real": "retention.ms",
+  "replies": {
+    "invented": "The topic keeps data too long. Try this setting.\n\n```properties\nretention.mss=86400000\n```\n",
+    "real": "The topic keeps data too long. Try this setting.\n\n```properties\nretention.ms=86400000\n```\n",
+    "risky": "Keep it small. Try this setting.\n\n```properties\nmin.insync.replicas=2\nreplication.factor=2\n```\n",
+    "unique": "REPLY-UNIQUE-SENTENCE-4471 keeps data too long. Try this setting.\n\n```properties\nretention.mss=86400000\n```\n"
+  },
+  "scenarios": [
+    { "id": "repaired-on-second-call", "sequence": ["invented", "real"], "maxRetries": 1, "expect": { "calls": 2, "outcome": "repaired", "retries": 1, "initial": "repair", "final": "pass" } },
+    { "id": "repaired-with-two-retries-allowed", "sequence": ["invented", "real"], "maxRetries": 2, "expect": { "calls": 2, "outcome": "repaired", "retries": 1, "initial": "repair", "final": "pass" } },
+    { "id": "invented-forever-0", "sequence": ["invented"], "maxRetries": 0, "expect": { "calls": 1, "outcome": "fail-closed", "retries": 0, "initial": "repair", "final": "repair" } },
+    { "id": "invented-forever-1", "sequence": ["invented"], "maxRetries": 1, "expect": { "calls": 2, "outcome": "fail-closed", "retries": 1, "initial": "repair", "final": "repair" } },
+    { "id": "invented-forever-2", "sequence": ["invented"], "maxRetries": 2, "expect": { "calls": 3, "outcome": "fail-closed", "retries": 2, "initial": "repair", "final": "repair" } },
+    { "id": "escalate-is-not-retried", "sequence": ["risky", "real"], "maxRetries": 2, "expect": { "calls": 1, "outcome": "fail-closed", "retries": 0, "initial": "escalate", "final": "escalate" } },
+    { "id": "unreachable-verifier-is-not-retried", "sequence": ["invented", "real"], "maxRetries": 2, "verifierUrl": "http://127.0.0.1:1", "expect": { "calls": 1, "outcome": "fail-closed", "retries": 0 } },
+    { "id": "unreachable-verifier-hides-a-good-config", "sequence": ["real", "real"], "maxRetries": 1, "verifierUrl": "http://127.0.0.1:1", "expect": { "calls": 1, "outcome": "fail-closed", "retries": 0 } }
+  ],
+  "refusedSettings": [3, -1, "many"]
+}
