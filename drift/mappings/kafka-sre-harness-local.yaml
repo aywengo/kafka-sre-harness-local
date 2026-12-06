@@ -3,7 +3,7 @@
 # relies on the words named in the gate-decision rows: `block` is the only hard-deny word, `redirect`
 # is the only redirect word, and `deny` is a plain deny word.
 repo: kafka-sre-harness-local
-commit: "c994f8472b1cf7a7178d9306076ccfceae08c5b5"
+commit: "3e54468c1f0a2a0764da25f83cb80139e576c7dc"
 definitions: 0.1.0
 rows:
   # ---- the policy result: kind and actionClass --------------------------------------------------
@@ -22,15 +22,26 @@ rows:
       follow the first directly, so a flag in between makes the call destructive); helm list, ls, status,
       history, show, search, version, repo list, and helm get notes and metadata (helm get values, all,
       manifest and hooks are blocked); a Kafka tool call with --list, --describe or --verify and no write
-      flag (--bootstrap-server and --bootstrap-controller only name the target and are not read flags); an
+      flag (--bootstrap-server only names the target and is not a read flag; a call with
+      --bootstrap-controller is destructive, see below); an
       MCP tool whose name starts with get_, list_, describe_, export_, compare_ or check_. A flag that takes
       a value, in front of the verb or the helm subcommand, that the gate does not know makes the call
       destructive, because the verb cannot be located. Also returned for a command whose binary is not
       kubectl, oc, helm or a Kafka admin tool ("Not a cluster or Kafka admin command") and for a tool name
       that is not an MCP tool: the gate does not know those, so it does not classify them, and a mutation
-      through any other binary (curl, a script) is not seen. The binary is read through its case, a `.exe`
-      suffix, a path, backslashes, quoting, and the wrappers env, command, exec, sudo, doas, nohup, time,
-      timeout, nice, xargs, watch, stdbuf, setsid and bash, sh or zsh with -c.
+      through any other binary (curl, a script) is not seen. The gate reads a direct call of kubectl, oc,
+      helm or a kafka-* tool, in any case, with a `.exe` suffix, a path, backslashes or quotes, and a call
+      that is run by one of the listed shells and wrappers. Shells (their -c string, with the flags that take
+      a value skipped): bash, sh, zsh, dash, ksh, fish, pwsh and powershell (-c, -Command), and busybox.
+      Wrappers: env (also -S and --split-string), command, exec, sudo, doas, nohup, time, timeout, nice,
+      xargs, watch, stdbuf, setsid, caffeinate, arch, ionice, flock, script, chrt, taskset, find (-exec,
+      -execdir, -ok), ssh and parallel. When a listed shell or wrapper is the first word and the call cannot
+      be lined up, any word that names kubectl, oc, helm or a kafka-* tool makes the call destructive. The
+      limit is plain: a command that is built or hidden by another program (an interpreter such as python or
+      node, a script file, an alias, a shell function, a variable that holds the program name) is not seen
+      through. A variable or a glob in the program word is destructive, and an unquoted glob in a gated
+      command is `block`, but a program that is not named at all is not classified. AGENTS.md's rule that a
+      refusal from the gate is final is what covers that.
   - term: action-class
     member: write
     local: "policy kind `confirm` with `actionClass: write`"
@@ -58,7 +69,9 @@ rows:
       kubectl and oc: delete, drain, replace, run, auth subcommands other than can-i and whoami, every
       other verb that is not a read or a write verb, and any call with --force, --prune or --grace-period=0.
       helm: uninstall, delete, un, any other subcommand, and --force. Kafka tools: --delete,
-      --delete-config, --delete-offsets, --reset-offsets, --execute, --remove, and a call with no read flag.
+      --delete-config, --delete-offsets, --reset-offsets, --execute, --remove, --bootstrap-controller (a
+      call that talks to the controller quorum directly is destructive whatever else it holds), and a call
+      with no read flag.
       Every binary named kafka-* is a Kafka tool (any name except kafka-sre), so a new tool without a read
       flag is destructive. MCP tools: delete, remove, drop, clear, restore, migrate, scale, reset, stop_,
       an unnamed tool, and any tool that is not on the read list.
@@ -126,7 +139,7 @@ rows:
       values, `kubectl logs`, a Kafka tool that prints a config), and binaries the gate does not know. The ontology member is wider than a Kubernetes Secret.
   - term: forbidden-operation
     member: credential-in-arguments
-    local: "`block`: a flag whose name contains token, password, passwd, secret or credential; an argument containing `password=`, `passwd=`, `token=`, `secret=` or `credential=`; an MCP argument key with one of those words (or authorization, api key, bearer, passphrase, private key) at any depth, or such a value, or `--token` and `--password` in a string value"
+    local: "`block`: a flag whose name contains token, password, passwd, secret or credential; an argument containing `password=`, `passwd=`, `token=`, `secret=` or `credential=`; the same words also include authorization, api key, bearer, passphrase and private key, in a flag name and in a name=value pair; an MCP argument key with one of those words (or cookie, auth, cred) at any depth, a key that holds a shell fragment, a value that starts with Basic or Bearer, a URL with user information, or `--token` and `--password` in a string value"
     relation: narrower
     enforced: code
     where: "src/policy.mjs, credentialInTokens, forbiddenInArguments, classifyKube, classifyHelm, classifyKafka, classifyTool"
@@ -139,15 +152,17 @@ rows:
       --command-config, and any other binary.
   - term: forbidden-operation
     member: code-execution
-    local: "`block`: kubectl and oc exec, debug, attach, cp, rsh and rsync (`HARD_BLOCK_VERBS`); an MCP tool whose name has a word exec, execute, attach, debug, shell, rsh, ssh, command or script (or the plural)"
+    local: "`block`: kubectl and oc exec, debug, attach, cp, rsh and rsync (`HARD_BLOCK_VERBS`); an MCP tool whose name has a word exec, execute, attach, debug, shell, rsh or ssh, or a word command, script or code (or the plural) together with run or eval (`run_command`; `get_commands` is a read)"
     relation: narrower
     enforced: code
-    where: "src/policy.mjs, classifyKube, HARD_BLOCK_VERBS, classifyTool, MCP_BLOCKED_NAME_PARTS"
+    where: "src/policy.mjs, classifyKube, HARD_BLOCK_VERBS, classifyTool, MCP_BLOCKED_NAME_PARTS, MCP_CODE_NAME_PARTS"
     checked: source
     note: >-
-      Not covered: kubectl port-forward and proxy, and kubectl run, which are destructive (an approval is
-      needed) but not blocked. The policy also blocks `kubectl config`, which
-      the ontology does not name as a member.
+      Not blocked: kubectl port-forward and proxy, `kubectl run` and `kubectl create job ... -- cmd`, which
+      are destructive (an approval is needed each time) but not blocked. `kubectl create` without a file
+      flag is destructive for that reason. Code run through a program the gate does not read (see the read
+      row) is not seen. The policy also blocks `kubectl config`, which the ontology does not name as a
+      member.
   - term: forbidden-operation
     member: shell-fragment
     local: "`block`: chaining, substitution or redirection characters in the command string; in an MCP string argument"
@@ -161,11 +176,14 @@ rows:
       multi-line or Protobuf schema passed to a registry tool is refused. Brace expansion (a comma list or
       a range in braces) is refused in a command string, not in an MCP argument. A `$` anywhere in a
       kubectl, oc, helm or Kafka command (also behind a wrapper) is blocked as a substitution, because a
-      variable can hold a Secret kind or a flag; a command for any other binary may use `$HOME`. A wrapper
-      such as `bash -c` or `sudo` is read through, not refused. Not caught: a glob, and a PowerShell
-      -Command string. The remaining gap is plain: a program that runs another command and is not in the
-      wrapper list (`find -exec`, `ssh`, a script, an alias or a shell function) is not seen through, so
-      a kubectl command run that way is not classified at all.
+      variable can hold a Secret kind or a flag; a command for any other binary may use `$HOME`. An
+      unquoted ?, * or [ in a kubectl, oc, helm or Kafka command is blocked too (a shell expands it against
+      the files of the working directory); quoted ones, as in -o jsonpath='{.items[*].metadata.name}', are
+      allowed. A percent-encoded word in a kubectl or oc command is blocked, because it can hide a Secret
+      path. A wrapper such as `bash -c` or `sudo` is read through, not refused (see the read row for the
+      list and its limit). The remaining gap is plain: a program that runs another command and is not in
+      the wrapper lists, such as an interpreter, a script file, an alias or a shell function, is not seen
+      through, so a kubectl command run that way is not classified.
   - term: forbidden-operation
     rule: R1
     local: "`block` is the answer `block` at every trust level, with or without ownership evidence, and is refused by the hook, the Pi extension and `gate`"
@@ -441,12 +459,12 @@ rows:
     note: >-
       A namespace narrows a match on a kube context. It is not used alone. A call that repeats a target
       flag, or sets it two ways, has no single target: a mutation is refused (`deny`) and a read is allowed.
-      The same holds for a mutation with KUBECONFIG, HELM_KUBECONTEXT, HELM_KUBEAPISERVER or HELM_NAMESPACE
+      The same holds for a mutation with HOME, KUBECONFIG, HELM_KUBECONTEXT, HELM_KUBEAPISERVER or HELM_NAMESPACE
       set in front of the command (also through `env`). HELM_KUBETOKEN, or any assignment of a token,
       password, secret or credential in front of a gated command, is `block` for a read as well.
   - term: target
     field: bootstrap
-    local: "`--bootstrap-server` of a Kafka admin tool (`--bootstrap-controller` is not a target); the environment's `bootstrapServers`"
+    local: "`--bootstrap-server` of a Kafka admin tool; the environment's `bootstrapServers`. `--bootstrap-controller` selects no environment: it makes the call destructive, and a second `--bootstrap-server` or `--bootstrap-controller` makes the target ambiguous"
     relation: exact
     enforced: code
     where: "src/policy.mjs, commandTarget; src/environments.mjs, matchEnvironments"
