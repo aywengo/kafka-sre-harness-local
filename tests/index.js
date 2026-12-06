@@ -3,6 +3,7 @@
 // Node 20 walks the directory and only executes *.test.mjs, so it ignores this
 // file. Add every new test file to the list below.
 import "./briefs.test.mjs";
+import "./audit.test.mjs";
 import "./auto-brief.test.mjs";
 import "./bundle.test.mjs";
 import "./channels.test.mjs";

@@ -70,7 +70,7 @@ function piHandlers(url, timeoutMs) {
   const handlers = {};
   writeGate({
     on(name, fn) { handlers[name] = fn; },
-  }, { now: NOW, verifierUrl: url, verifierTimeoutMs: timeoutMs, memoryDir: path.join(scratch, "memory") });
+  }, { now: NOW, verifierUrl: url, verifierTimeoutMs: timeoutMs, memoryDir: path.join(scratch, "memory"), auditDir: path.join(scratch, "audit") });
   return handlers;
 }
 
@@ -144,6 +144,7 @@ function claude(script, input, url, timeoutMs) {
         KAFKA_SRE_VERIFIER_URL: url,
         KAFKA_SRE_VERIFIER_TIMEOUT_MS: String(timeoutMs),
         KAFKA_SRE_MEMORY: path.join(scratch, "memory"),
+        KAFKA_SRE_AUDIT: path.join(scratch, "audit"),
         KAFKA_SRE_REPAIR_STATE: path.join(scratch, "repair-state"),
       },
       stdio: ["pipe", "pipe", "pipe"],

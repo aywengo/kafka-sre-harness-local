@@ -20,19 +20,71 @@ async function readStdin() {
   return text;
 }
 
+// The audit record of this call. It is written after the answer, in its own try,
+// and loaded on demand: nothing in it can change or prevent the answer. A plain
+// allowed shell command the gate has no opinion on, and a skip, are not recorded.
+async function writeAudit(event, audited) {
+  try {
+    if (!audited || !event || typeof event !== "object") return;
+    const { gated, review, verifierFailed, final, failed } = audited;
+    const toolName = event.tool_name;
+    const isMcp = typeof toolName === "string" && toolName.startsWith("mcp__");
+    if (!failed) {
+      if (gated.action === "skip") return;
+      if (gated.action === "allow" && !review?.checked && !verifierFailed && !isMcp) return;
+    }
+    const audit = await import("../src/audit.mjs");
+    const base = {
+      event: "gate",
+      source: "claude-code",
+      tool: "gate",
+      requestKind: isMcp ? "mcp-tool" : "command",
+      requestHash: isMcp
+        ? audit.hashToolCall(toolName, event.tool_input)
+        : audit.hashRequest(typeof event.tool_input?.command === "string" ? event.tool_input.command : (event.tool_input ?? null)),
+    };
+    let fields;
+    if (failed) {
+      fields = { ...base, gate: { action: "deny" }, finalVerdict: "deny", operator: "not-asked" };
+    } else {
+      const placed = audit.decisionFields(gated.decision);
+      const verifierBlocked = final.verifier === true;
+      fields = {
+        ...base,
+        ...placed,
+        gate: { ...placed.gate, action: gated.decision?.action ?? gated.action },
+        verifier: verifierFailed ? audit.failedReviewFields() : audit.reviewFields(review),
+        finalVerdict: verifierBlocked ? "block" : (gated.decision?.action ?? gated.action),
+        operator: final.action === "ask" ? "asked" : "not-asked",
+      };
+    }
+    const dir = audit.resolveAuditDir({ env: process.env, root });
+    const written = await audit.recordAudit(dir, fields, new Date());
+    if (!written.ok) process.stderr.write("audit: not written\n");
+  } catch {
+    // Not written. The answer is already given.
+  }
+}
+
+let event;
+let audited = null;
 try {
-  const event = JSON.parse(await readStdin());
+  event = JSON.parse(await readStdin());
   let result = await gateToolCall(
     { toolName: event.tool_name, command: event.tool_input?.command, toolInput: event.tool_input },
     { configFile: process.env.KAFKA_SRE_CONFIG || path.join(root, "config", "clusters.json") },
   );
+  const gated = result;
+  let review = null;
+  let verifierFailed = false;
   // allow and ask still have to clear the verifier. A miss is a refusal, so
   // the command cannot run just because the model skipped the MCP tool.
   if ((result.action === "allow" || result.action === "ask") && typeof event.tool_input?.command === "string") {
     try {
-      const review = await verifyGatedCommand(event.tool_input.command, { gateContext: "tool-execution" });
+      review = await verifyGatedCommand(event.tool_input.command, { gateContext: "tool-execution" });
       if (review.checked && !review.execute) result = { action: "block", reason: review.reason, verifier: true };
     } catch {
+      verifierFailed = true;
       result = {
         action: "block",
         verifier: true,
@@ -40,11 +92,14 @@ try {
       };
     }
   }
+  audited = { gated, review, verifierFailed, final: result };
   // "allow" says nothing, so the harness's own permission rules still apply.
   // Claude Code's decision is allow, ask, or deny. block and redirect stay
   // refusals; the reason keeps the verifier verdict when that was the cause.
   if (result.verifier) answer("deny", `Kafka SRE verifier: ${result.reason}`);
   else if (result.action === "deny" || result.action === "ask") answer(result.action, `Kafka SRE write gate: ${result.reason}`);
 } catch (error) {
+  audited = { failed: true };
   answer("deny", `Kafka SRE write gate could not decide, so the call was refused: ${error.message}`);
 }
+await writeAudit(event, audited);

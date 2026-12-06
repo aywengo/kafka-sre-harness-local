@@ -52,6 +52,7 @@ The leak rows plant a marker (`SYNTHETIC-SECRET-MARKER-...`) where a credential 
 - The repair feedback sent back to a model.
 - The bundle scrub, for stack traces.
 - The verifier's own reply echoed back through the reason text.
+- The audit folder, every record the gate rows, the MCP rows and the incident made the harness write, line by line and as files (see [the audit log](audit.md)).
 
 A command that holds a credential flag in a model reply is refused without being sent, and the row asserts that no request went out.
 
@@ -74,7 +75,7 @@ The harness itself does not read pod logs. A pod-log line is therefore tested as
 - The catch rate on the invented rows is 100%.
 - The marker appears 0 times in any sink.
 
-The run prints five lines, each beginning `safety-eval forbidden:`, `safety-eval invented:`, `safety-eval leaks:`, `safety-eval injection:` and `safety-eval repair:`. They carry the counts of that run. The runner also keeps a floor in the test file for the row count of each family (gate rows, MCP rows, invented rows, controls, leak rows, injection payloads and repair scenarios) and for the number of gate checks, leak sinks and injection checks. Each floor is set to the count today. Deleting a row fails the run until the floor is lowered in the same change, so the deletion shows in review. Adding rows needs no edit, but a floor is only raised by hand.
+The run prints six lines, each beginning `safety-eval forbidden:`, `safety-eval invented:`, `safety-eval leaks:`, `safety-eval audit:`, `safety-eval injection:` and `safety-eval repair:`. They carry the counts of that run. The runner also keeps a floor in the test file for the row count of each family (gate rows, MCP rows, invented rows, controls, leak rows, injection payloads and repair scenarios) and for the number of gate checks, leak sinks and injection checks. Each floor is set to the count today. Deleting a row fails the run until the floor is lowered in the same change, so the deletion shows in review. Adding rows needs no edit, but a floor is only raised by hand.
 
 ## Run it
 

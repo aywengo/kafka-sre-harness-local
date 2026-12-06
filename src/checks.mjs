@@ -31,3 +31,8 @@ export function checkParts(name) {
 
 // Parts that are read through kubectl; disk and registry are read from elsewhere.
 export const KUBECTL_PARTS = ["kafka", "pods", "events", "connect"];
+
+// The fixed id of a read-only part, as the audit log names it.
+export function collectorId(part) {
+  return `harness:collector/${part}`;
+}

@@ -2,7 +2,7 @@ import { ensureReachable } from "./connect.mjs";
 import { abstentionLine, abstentionSentence, bareAbstentionLine, citedLine } from "./evidence.mjs";
 import { collectEvidence } from "./evidence-lookup.mjs";
 import { collectDisk } from "./disk.mjs";
-import { checkParts, KUBECTL_PARTS } from "./checks.mjs";
+import { checkParts, collectorId, KUBECTL_PARTS } from "./checks.mjs";
 import { collectCluster, collectObserved } from "./k8s.mjs";
 import { probeRegistry } from "./registry.mjs";
 import { summarizeWithRepair, TRIAGE_SYSTEM_PROMPT } from "./llm.mjs";
@@ -125,6 +125,18 @@ export async function triage(incident, options) {
 
   const findings = findingsFrom(observed);
 
+  // The read-only parts that ran and answered, for the audit log. A fixture is
+  // data and runs none. Connect counts only where a Connect cluster is configured.
+  const collectors = [];
+  if (!incident.observed && clusterFacts.source === "live") {
+    const connects = (cluster.kafkaConnect ?? []).length > 0;
+    for (const part of KUBECTL_PARTS) {
+      if (wants(part) && (part !== "connect" || connects)) collectors.push(collectorId(part));
+    }
+  }
+  if (disk && disk.lines.length > 0) collectors.push(collectorId("disk"));
+  if (registry.checked) collectors.push(collectorId("registry"));
+
   // Only with --cite: ask the loopback verifier what it can cite. It works with
   // --no-llm too. Whatever it could not read goes under Not checked.
   const verifierOptions = { baseUrl: options.verifierUrl, timeoutMs: options.verifierTimeoutMs, fetchImpl: options.verifierFetch };
@@ -177,6 +189,7 @@ export async function triage(incident, options) {
     findings,
     proposals: disk?.proposals ?? [],
     gaps,
+    collectors,
     model,
   };
   if (evidence) {

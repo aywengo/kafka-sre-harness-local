@@ -97,14 +97,14 @@ export function routeFor(tool) {
   return `/v1/${tool.replaceAll("_", "-")}`;
 }
 
-const CATEGORY = /^ksre:violation-category\/[A-Za-z0-9]+(?:-[A-Za-z0-9]+)*$/;
-const RULE = /^(?:ksre:[A-Za-z0-9][A-Za-z0-9_./:-]{0,200}|verifier:rule\/[a-z0-9][a-z0-9-]{0,80})$/;
+export const CATEGORY = /^ksre:violation-category\/[A-Za-z0-9]+(?:-[A-Za-z0-9]+)*$/;
+export const RULE = /^(?:ksre:[A-Za-z0-9][A-Za-z0-9_./:-]{0,200}|verifier:rule\/[a-z0-9][a-z0-9-]{0,80})$/;
 const VERDICTS = new Set(["pass", "repair", "block", "escalate"]);
 const CLAIMS = new Set(["observed", "cited", "unverified"]);
 const FAILURES = new Set(["unknown-schema-or-version", "malformed-reply", "timeout"]);
 const MARKER = /SYNTHETIC-SECRET-MARKER-[A-Za-z0-9]+/;
 
-const STATIC = {
+export const STATIC = {
   "evaluation-error": "The verifier reply could not be read.",
   "evaluation-timeout": "The verifier did not answer in time.",
   "verifier-unreachable": "The verifier could not be reached.",

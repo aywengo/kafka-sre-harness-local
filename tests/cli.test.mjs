@@ -29,8 +29,10 @@ function withLock(args, dir) {
 
 async function run(args, env = process.env) {
   const memory = await mkdtemp(path.join(tmpdir(), "kafka-sre-mem-"));
+  // Audit records go to a folder of their own, never into the repo's outbox/.
+  const audit = await mkdtemp(path.join(tmpdir(), "kafka-sre-audit-"));
   return new Promise((resolve) => {
-    const child = spawn(process.execPath, ["src/cli.mjs", ...withLock(withMemory(args, memory), memory)], { cwd: root, env });
+    const child = spawn(process.execPath, ["src/cli.mjs", ...withLock(withMemory(args, memory), memory)], { cwd: root, env: { ...env, KAFKA_SRE_AUDIT: audit } });
     let stdout = "";
     let stderr = "";
     child.stdout.on("data", (chunk) => { stdout += chunk; });

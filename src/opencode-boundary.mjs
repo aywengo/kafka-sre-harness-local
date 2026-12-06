@@ -2,6 +2,7 @@ import { constants } from "node:fs";
 import { access, chmod, lstat, mkdir, mkdtemp, readFile, readdir, realpath, stat, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { isDeepStrictEqual } from "node:util";
+import { decisionFields, failedReviewFields, hashRequest, recordAudit, reviewFields } from "./audit.mjs";
 import { shellQuote } from "./dig.mjs";
 import { enforceArgv, listEnvironments } from "./environments.mjs";
 import { verifyGatedCommand } from "./verifier-execution.mjs";
@@ -107,32 +108,61 @@ export function checkOpenCodeVersion(text) {
 // file is read again on every call, so a file edited mid-session fails closed.
 // The verifier is given the same list the gate saw: no word is quoted back into
 // a string, because re-quoting is where a bypass would hide.
-export async function gateArgv(argv, { configFile, now = new Date(), verify } = {}) {
+// When auditDir is given, every decision leaves one audit record there (see
+// src/audit.mjs). The record never changes the returned value.
+export async function gateArgv(argv, { configFile, now = new Date(), verify, auditDir } = {}) {
   const verifyArgv = verify ?? ((words) => verifyGatedCommand(words, { gateContext: "tool-execution" }));
+  const settle = async (result, parts = {}) => {
+    await auditArgv(auditDir, argv, result, parts, now);
+    return result;
+  };
   if (!Array.isArray(argv) || argv.length === 0 || argv.some((word) => typeof word !== "string")) {
-    return { run: false, word: "block", reason: "The command could not be read, so it was not run.", source: "gate" };
+    return settle({ run: false, word: "block", reason: "The command could not be read, so it was not run.", source: "gate" });
   }
   const loaded = await checkEnvironmentConfig(configFile);
-  if (!loaded.ok) return { run: false, word: "block", reason: loaded.reason, source: "config" };
+  if (!loaded.ok) return settle({ run: false, word: "block", reason: loaded.reason, source: "config" });
 
   const decision = enforceArgv(argv, loaded.environments, { now });
   if (decision.action !== "allow") {
     const word = decision.action;
     const reason = word === "ask" ? `${decision.reason} An ask cannot be put to the operator here, so it was refused.` : decision.reason;
-    return { run: false, word, reason, source: "gate" };
+    return settle({ run: false, word, reason, source: "gate" }, { decision });
   }
 
   let review;
   try {
     review = await verifyArgv(argv);
   } catch {
-    return { run: false, word: "block", reason: VERIFIER_FAILURE, source: "verifier" };
+    return settle({ run: false, word: "block", reason: VERIFIER_FAILURE, source: "verifier" }, { decision, failed: true });
   }
   if (review?.checked !== true || review.execute !== true) {
     const reason = review?.checked === true && review.reason ? review.reason : "The verifier did not check the command, so it was not run.";
-    return { run: false, word: "block", reason, source: "verifier" };
+    return settle({ run: false, word: "block", reason, source: "verifier" }, { decision, review });
   }
-  return { run: true, word: "allow", reason: decision.reason ?? "", source: "verifier" };
+  return settle({ run: true, word: "allow", reason: decision.reason ?? "", source: "verifier" }, { decision, review });
+}
+
+// One record for one decision. It never throws. A command is hashed as its
+// words joined by a space, so the same command hashes the same at every entry point.
+async function auditArgv(dir, argv, result, { decision, review, failed = false }, now) {
+  if (!dir) return;
+  try {
+    const placed = decisionFields(decision);
+    await recordAudit(dir, {
+      event: "gate",
+      source: "opencode",
+      tool: "gate",
+      requestKind: "command",
+      requestHash: hashRequest(Array.isArray(argv) && argv.every((word) => typeof word === "string") ? argv.join(" ") : argv),
+      ...placed,
+      gate: { ...placed.gate, action: decision?.action ?? (result.source === "gate" ? result.word : null) },
+      verifier: failed ? failedReviewFields() : reviewFields(review),
+      finalVerdict: result.word,
+      operator: "not-asked",
+    }, now);
+  } catch {
+    // Not written. The decision is already made.
+  }
 }
 
 // ---- the shims ---------------------------------------------------------------------------------------

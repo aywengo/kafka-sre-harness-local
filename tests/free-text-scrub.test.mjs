@@ -278,7 +278,7 @@ test("the CLI prints and writes none of the five synthetic secrets", async () =>
       "--outbox", outbox,
       "--memory", memory,
       "--lock", path.join(dir, "loop.lock"),
-    ], { cwd: root, env: process.env });
+    ], { cwd: root, env: { ...process.env, KAFKA_SRE_AUDIT: path.join(dir, "audit") } });
     let stdout = "";
     let stderr = "";
     child.stdout.on("data", (chunk) => { stdout += chunk; });

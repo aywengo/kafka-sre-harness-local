@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
 import path from "node:path";
+import { decisionFields, hashRequest, recordAudit, resolveAuditDir } from "./audit.mjs";
 import { deliver } from "./channels.mjs";
 import { loadJson, resolveCluster } from "./clusters.mjs";
 import { runConnect } from "./connect.mjs";
@@ -88,6 +89,37 @@ async function remember(flags, fields) {
   } catch {
     process.stderr.write("memory: not written\n");
   }
+}
+
+// One audit record. --audit <dir>, else KAFKA_SRE_AUDIT, else <outbox>/audit.
+// A failed write is said on stderr and changes nothing else.
+async function audit(flags, fields) {
+  let written;
+  try {
+    const dir = resolveAuditDir({ flag: flags.audit, env: process.env, outbox: flagPath(flags, "outbox", "outbox") });
+    written = await recordAudit(dir, fields, new Date());
+  } catch {
+    written = { ok: false };
+  }
+  if (!written.ok) process.stderr.write("audit: not written\n");
+}
+
+// A report run asks no gate question. It records the incident's hash, the
+// environment, the read-only parts that answered, and the model check's final word.
+function reportAudit(incident, report, flags) {
+  const tool = ["health", "tick"].includes(flags.memoryKind) ? flags.memoryKind : "triage";
+  const final = report.verification?.finalVerdict;
+  return {
+    event: "report",
+    source: "cli",
+    tool,
+    requestKind: "incident",
+    requestHash: hashRequest(incident),
+    environment: [report.cluster],
+    collectors: report.collectors,
+    verifier: report.verification ? { called: true, verdict: final === "none" ? null : final } : { called: false },
+    operator: "not-asked",
+  };
 }
 
 async function readState(file) {
@@ -257,6 +289,7 @@ async function runIncident(incident, flags, deliverTargets, extra = {}) {
     check: report.check || "",
     verifier: report.verification,
   });
+  await audit(flags, reportAudit(incident, report, flags));
   return report;
 }
 
@@ -427,7 +460,7 @@ async function main() {
   clusters --config config/clusters.example.json
   connect --cluster demo [--config config/clusters.json]
   slack [--config config/clusters.json] [--slack-config config/slack.json] [--state .state/slack.json] [--no-llm] [--watch] [--max-retries 0|1|2]
-  gate [--config config/clusters.json] -- kubectl get kafka -n kafka
+  gate [--config config/clusters.json] [--audit outbox/audit] -- kubectl get kafka -n kafka
   memory [show|flag|curate|accept|dismiss|decision|agent|notes] [--memory memory]
   memory agent --add "..." [--environment stg] [--until YYYY-MM-DD | --days N]   a note, optionally for a few days only
   memory notes [list [--state open|expired|archived|promoted|all] [--environment e] [--expiring [N]]]
@@ -474,6 +507,17 @@ Real routes stay in config/clusters.json and config/schedules.json.
       environment: decision.environment || "",
       ok: decision.action === "allow",
       summary: `${decision.action} ${command}`,
+    });
+    await audit(flags, {
+      event: "gate",
+      source: "cli",
+      tool: "gate",
+      requestKind: "command",
+      requestHash: hashRequest(command),
+      ...decisionFields(decision),
+      verifier: { called: false },
+      finalVerdict: decision.action,
+      operator: "not-asked",
     });
     process.exitCode = decision.action === "allow" ? 0 : 1;
     return;

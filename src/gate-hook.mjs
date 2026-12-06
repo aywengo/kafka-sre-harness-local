@@ -39,7 +39,8 @@ export async function gateToolCall({ toolName, command, toolInput }, { configFil
     : enforceTool(toolName, loaded.environments, { now, arguments: toolInput });
 
   // The decision's action is the whole answer. Only an allow runs and only an ask is put to the operator.
-  if (decision.action === "allow") return { action: "allow", reason: decision.reason ?? "" };
-  if (decision.action === "ask") return { action: "ask", reason: decision.reason };
-  return { action: "deny", reason: decision.reason };
+  // decision is the gate's own word (redirect and block are told apart there), kept for the audit record.
+  if (decision.action === "allow") return { action: "allow", reason: decision.reason ?? "", decision };
+  if (decision.action === "ask") return { action: "ask", reason: decision.reason, decision };
+  return { action: "deny", reason: decision.reason, decision };
 }

@@ -1,6 +1,7 @@
 import { readFile } from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { decisionFields, failedReviewFields, hashRequest, hashToolCall, recordAudit, resolveAuditDir, reviewFields } from "../../src/audit.mjs";
 import { enforceShell, enforceTool, listEnvironments } from "../../src/environments.mjs";
 import { verifyGatedCommand } from "../../src/verifier-execution.mjs";
 import { appendAction } from "../../src/memory.mjs";
@@ -51,15 +52,32 @@ function fileChange(toolName, input) {
 
 // The decision's action is the whole answer: allow runs, ask goes to the operator
 // (and is refused when there is no UI), anything else is refused with the reason.
+// operator is what the audit record says about the question: approved or rejected
+// when the operator answered it, not-asked otherwise.
 async function verdict(decision, ctx) {
-  if (decision.action === "allow") return { proceed: true };
+  if (decision.action === "allow") return { proceed: true, operator: "not-asked" };
   if (decision.action === "ask" && ctx?.hasUI && ctx.ui?.confirm) {
     const title = decision.title ?? (decision.environment ? `Write on ${decision.environment}` : "Kafka write");
     const ok = await ctx.ui.confirm(title, decision.reason);
-    if (ok) return { proceed: true };
-    return { proceed: false, reason: "Blocked by the operator." };
+    if (ok) return { proceed: true, operator: "approved" };
+    return { proceed: false, reason: "Blocked by the operator.", operator: "rejected" };
   }
-  return { proceed: false, reason: decision.reason };
+  return { proceed: false, reason: decision.reason, operator: "not-asked" };
+}
+
+// What the audit log hashes for a call: a shell command is hashed as its text,
+// any other tool as its name plus its canonical arguments.
+function auditRequest(toolName, input, command) {
+  const shell = toolName === "bash" || toolName === "powershell" || toolName === "user_bash";
+  const mcp = typeof toolName === "string" && toolName.startsWith("mcp__");
+  const kind = shell ? "command" : mcp ? "mcp-tool" : "file-tool";
+  try {
+    if (shell) return { kind, hash: hashRequest(typeof command === "string" ? command : { tool: toolName, arguments: input ?? null }), mcp };
+    return { kind, hash: hashToolCall(toolName, input), mcp };
+  } catch {
+    // Arguments that cannot be written as JSON have no hash. The decision does not wait on that.
+    return { kind, hash: null, mcp };
+  }
 }
 
 function cancelled(reason) {
@@ -147,27 +165,68 @@ export default function writeGate(pi, options = {}) {
     }
   }
 
+  // The decision after the verifier, with what led to it: the gate's own decision
+  // and the verifier's review, or that the verifier call itself failed.
   async function withVerifier(decision, command) {
-    if (decision.action !== "allow" && decision.action !== "ask") return decision;
+    const gated = { decision, original: decision, review: null, failed: false };
+    if (decision.action !== "allow" && decision.action !== "ask") return gated;
     let result;
     try {
       result = await verify(command);
     } catch {
-      return { ...decision, action: "block", reason: "Verifier verdict block. Claim status unverified. Violation codes: ksre:violation-category/verifier-failure. Rules: verifier:rule/evaluation-error. Failure mode malformed-reply." };
+      return { ...gated, failed: true, decision: { ...decision, action: "block", reason: "Verifier verdict block. Claim status unverified. Violation codes: ksre:violation-category/verifier-failure. Rules: verifier:rule/evaluation-error. Failure mode malformed-reply." } };
     }
-    if (!result?.checked || result.execute) return decision;
-    return { ...decision, action: "block", reason: result.reason };
+    if (!result?.checked || result.execute) return { ...gated, review: result ?? null };
+    return { ...gated, review: result, decision: { ...decision, action: "block", reason: result.reason } };
   }
+
+  // One audit record, never thrown and never awaited into the decision's result.
+  // A call is recorded when the gate did not allow it, the verifier checked it,
+  // or it is an MCP tool. A plain allowed command the gate has no opinion on is not.
+  async function record(request, { original, final, operator, review = null, failed = false }) {
+    try {
+      if (original.action === "allow" && !review?.checked && !failed && !request.mcp) return;
+      const placed = decisionFields(original);
+      await recordAudit(auditDir(), {
+        event: "gate",
+        source: "pi",
+        tool: "gate",
+        requestKind: request.kind,
+        requestHash: request.hash,
+        ...placed,
+        gate: { ...placed.gate, action: original.action },
+        verifier: failed ? failedReviewFields() : reviewFields(review),
+        finalVerdict: final.action,
+        operator,
+      }, now());
+    } catch {
+      // Not written. The decision is already made.
+    }
+  }
+
+  function auditDir() {
+    return resolveAuditDir({ flag: options.auditDir, env: process.env, root });
+  }
+
+  const refused = { action: "deny" };
 
   pi.on("tool_call", async (event, ctx) => {
     const loaded = await loadEnvironments();
-    if (loaded && !Array.isArray(loaded)) return { block: true, reason: loaded.error };
+    if (loaded && !Array.isArray(loaded)) {
+      if (!READ_ONLY_TOOLS.has(event.toolName)) await record(auditRequest(event.toolName, event.input, event.input?.command), { original: refused, final: refused, operator: "not-asked" });
+      return { block: true, reason: loaded.error };
+    }
     const environments = Array.isArray(loaded) ? loaded : null;
     let decision;
+    let checked = null;
     if (event.toolName === "bash" || event.toolName === "powershell") {
       // A command that is not text cannot be gated, so it is refused, as the Claude Code hook does.
-      if (typeof event.input?.command !== "string") return { block: true, reason: "The command could not be read, so it was not run." };
-      decision = await withVerifier(enforceShell(event.input.command, environments, { now: now() }), event.input.command);
+      if (typeof event.input?.command !== "string") {
+        await record(auditRequest(event.toolName, event.input, undefined), { original: refused, final: refused, operator: "not-asked" });
+        return { block: true, reason: "The command could not be read, so it was not run." };
+      }
+      checked = await withVerifier(enforceShell(event.input.command, environments, { now: now() }), event.input.command);
+      decision = checked.decision;
     } else if (typeof event.toolName === "string" && event.toolName.startsWith("mcp__")) {
       decision = enforceTool(event.toolName, environments, { now: now(), arguments: event.input });
     } else if (READ_ONLY_TOOLS.has(event.toolName)) {
@@ -176,15 +235,33 @@ export default function writeGate(pi, options = {}) {
       decision = fileChange(event.toolName, event.input);
     }
     const result = await verdict(decision, ctx);
+    await record(auditRequest(event.toolName, event.input, event.input?.command), {
+      original: checked?.original ?? decision,
+      final: decision,
+      operator: result.operator,
+      review: checked?.review,
+      failed: checked?.failed,
+    });
     if (result.proceed) return undefined;
     return { block: true, reason: result.reason };
   });
 
   pi.on("user_bash", async (event, ctx) => {
     const loaded = await loadEnvironments();
-    if (loaded && !Array.isArray(loaded)) return cancelled(loaded.error);
+    if (loaded && !Array.isArray(loaded)) {
+      await record(auditRequest("user_bash", null, event.command), { original: refused, final: refused, operator: "not-asked" });
+      return cancelled(loaded.error);
+    }
     const environments = Array.isArray(loaded) ? loaded : null;
-    const result = await verdict(await withVerifier(enforceShell(event.command, environments, { now: now() }), event.command), ctx);
+    const checked = await withVerifier(enforceShell(event.command, environments, { now: now() }), event.command);
+    const result = await verdict(checked.decision, ctx);
+    await record(auditRequest("user_bash", null, event.command), {
+      original: checked.original,
+      final: checked.decision,
+      operator: result.operator,
+      review: checked.review,
+      failed: checked.failed,
+    });
     if (result.proceed) return undefined;
     return cancelled(result.reason);
   });
