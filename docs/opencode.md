@@ -17,9 +17,9 @@ The full form is:
 node scripts/opencode-safe.mjs [--check] [--opencode-bin <name-or-path>] [--] [opencode args...]
 ```
 
-`--check` and `--opencode-bin` are the launcher's own, and only before the first other argument. Everything else goes to OpenCode untouched. `--check` runs every check and writes the shims, prints one `ok:` line for each step, and does not start OpenCode. Run it first on a new machine. `--opencode-bin` names the OpenCode binary when it is not called `opencode` or not on PATH.
+`--check` and `--opencode-bin` are the launcher's own, and only before the first other argument. Everything else goes to OpenCode untouched. `--check` runs every check and writes the shims, prints one `ok:` line for each step, removes its shim folder and does not start OpenCode. Run it first on a new machine. `--opencode-bin` names the OpenCode binary when it is not called `opencode` or not on PATH. The base name of the binary must start with `opencode` (case does not matter, and an extension such as `.exe` is ignored).
 
-The launcher starts OpenCode in the project folder, with `.state/opencode-shims` first on PATH and `KAFKA_SRE_CONFIG` set to the environments file it checked.
+Each launch makes its own fresh folder under `.state/opencode-shims`, writes the shims there, and starts OpenCode in the project folder with that folder first on PATH and `KAFKA_SRE_CONFIG` set to the environments file it checked. The launcher removes its own folder when OpenCode exits and when `--check` ends. It never deletes anything in another launch's folder, so a second launch or a `--check` from a shell with a different PATH leaves a running session's shims alone.
 
 ## What the launcher refuses
 
@@ -29,14 +29,15 @@ A refusal is one line, `Kafka SRE OpenCode boundary: refused: <reason>`, and exi
 | --- | --- |
 | Platform | The system is Windows. The shims are POSIX `sh` files. |
 | Environments file | `KAFKA_SRE_CONFIG` (or `config/clusters.json`) does not exist, does not parse, holds no environment, or holds any environment whose trust is not `read-only`. The reason names the environments that are not. |
-| `opencode.json` | The committed file lost its rule that asks before `shell`, lost its rule that asks before `edit`, or has a later rule that allows either. |
-| Other project config | `opencode.jsonc`, `.opencode/opencode.json` or `.opencode/opencode.jsonc` exists. OpenCode may let it override `opencode.json`, and it is not checked. |
-| Binary | The OpenCode binary is not on PATH (or not at the path given), or sits in the shim folder. |
+| `opencode.json` | The file is not exactly the shipped one: two rules, `shell` then `edit`, each with resource `*` and effect `ask`, and no other key. Any extra key, rule, other order or other value (an earlier allow, another letter case, a `permission`, `agent`, `mcp` or `plugin` entry) is refused, and the reason says the file differs from the shipped policy. |
+| Other project config | `opencode.jsonc`, `.opencode/opencode.json`, `.opencode/opencode.jsonc`, `.opencode/plugin` or `.opencode/plugins` exists. OpenCode may let it override `opencode.json` or load code, and it is not checked. |
+| Binary | The base name of the binary does not start with `opencode`, it is not on PATH (or not at the path given), or it sits in the shim folder. |
 | Version | `--version` does not print a version, or prints one below 2. The rule list in `opencode.json` is the OpenCode 2 format. |
+| Shim folder | `.state` or `.state/opencode-shims` exists and is a symbolic link or is not a directory. This is checked before the launch folder is made. |
 
 ## What a shim does
 
-The shim folder holds one small `sh` file for `kubectl`, `oc`, `helm` and every `kafka-*` tool found on PATH at launch. A shim runs the same write gate (`enforceArgv`) and the same loopback verifier check (`verifyGatedCommand`) that Pi and Claude Code call, and starts the real binary only when the gate says `allow` and the verifier passes.
+The launch's shim folder holds one small `sh` file for `kubectl`, `oc`, `helm` and every `kafka-*` tool found on PATH at launch. A shim runs the same write gate (`enforceArgv`) and the same loopback verifier check (`verifyGatedCommand`) that Pi and Claude Code call, and starts the real binary only when the gate says `allow` and the verifier passes.
 
 - Anything else is refused with exit 126 and one line on stderr: `Kafka SRE write gate: <word>: <reason>` or `Kafka SRE verifier: block: <reason>`. An `ask` is a refusal here, because no one can be asked.
 - The environments file is read again on every call. If someone changes an environment to `ask` or `allow-all` during a session, every command stops.
@@ -52,13 +53,15 @@ Three tiers, kept apart on purpose.
 
 Enforced, and tested here. The launcher's refusals and the shims' decisions. `tests/opencode-boundary.test.mjs` runs the launcher against a fake `opencode` binary, and runs the shim files against fake `kubectl`, `helm` and `kafka-topics.sh` binaries with a stand-in verifier. What those tests show: OpenCode is not started when a check fails. A write, a Secret read, `exec`, `config view --raw`, `create token`, `helm get values`, a credential flag and an ownership violation never reach the real binary through a shim. A read reaches it only after a verifier pass. Arguments arrive unchanged.
 
-Shipped, but never run against OpenCode. `opencode.json`, which asks before every shell command and every edit. No test starts a real OpenCode, so nothing here shows that OpenCode honours those rules, and a global OpenCode config can add rules after them. The launcher only checks that the committed file was not weakened.
+Shipped, but never run against OpenCode. `opencode.json`, which asks before every shell command and every edit. No test starts a real OpenCode, so nothing here shows that OpenCode honours those rules, and a global OpenCode config can add rules after them. The launcher checks that the file is exactly the shipped one. It cannot show that OpenCode honours it, or that a global config adds nothing.
 
 Not covered:
 
 - OpenCode started without the launcher (plain `opencode`). Only `opencode.json` and the skill's rule apply.
 - A command that names the binary by path (`/usr/local/bin/kubectl`, `bin/kafka-topics.sh`), sets PATH itself, or runs behind something that resets PATH (`sudo`). A shell that rebuilds PATH on start (a login shell) can also put the real binary first.
 - Any other cluster client: k9s, `curl` against the API server, a language client.
+- A command that sets `KAFKA_SRE_VERIFIER_URL` or `KAFKA_SRE_CONFIG` in front of itself. That changes which loopback verifier or which environments file the shim reads. The file must still be all read-only, so the write gate still refuses writes.
+- Stale per-launch shim folders left behind by a launcher that was killed. They are not cleaned up.
 - A `kafka-*` tool that was not on PATH at launch. Install it first, then start the launcher again.
 - MCP servers configured in OpenCode. No gate sees an MCP call there.
 - OpenCode's own file tools. Only the `opencode.json` ask rule applies.
@@ -72,11 +75,11 @@ Ask OpenCode to run this, or run it in OpenCode's shell:
 command -v kubectl
 ```
 
-It must print a path under `.state/opencode-shims`. If it prints anything else, stop: the real binary is first on PATH and nothing gates it.
+It must print a path in this launch's own folder, a `launch-` folder under `.state/opencode-shims`. If it prints anything else, stop: the real binary is first on PATH and nothing gates it.
 
 ## The dashboard button
 
-The OpenCode button always runs the launcher. A `command` in `config/opencode.json` names the OpenCode binary the launcher starts (`--opencode-bin`). It is no longer a way to run something else. `args` still default to `--prompt`. The button starts it in a Terminal window like Dig, with the same refusals, so a config with an `ask` or `allow-all` environment shows the refusal line in that window. See [How-to: open the local dashboard](how-to.md#open-the-local-dashboard).
+The OpenCode button always runs the launcher. A `command` in `config/opencode.json` names the OpenCode binary the launcher starts (`--opencode-bin`), and that binary must be an OpenCode binary (its base name starts with `opencode`). The launcher refuses any other name. `args` still default to `--prompt`. The button starts it in a Terminal window like Dig, with the same refusals, so a config with an `ask` or `allow-all` environment shows the refusal line in that window. See [How-to: open the local dashboard](how-to.md#open-the-local-dashboard).
 
 ## Why a launcher and not a plugin
 

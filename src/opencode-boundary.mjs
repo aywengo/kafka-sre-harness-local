@@ -1,6 +1,7 @@
 import { constants } from "node:fs";
-import { access, chmod, lstat, mkdir, readFile, readdir, realpath, stat, unlink, writeFile } from "node:fs/promises";
+import { access, chmod, lstat, mkdir, mkdtemp, readFile, readdir, realpath, stat, writeFile } from "node:fs/promises";
 import path from "node:path";
+import { isDeepStrictEqual } from "node:util";
 import { shellQuote } from "./dig.mjs";
 import { enforceArgv, listEnvironments } from "./environments.mjs";
 import { verifyGatedCommand } from "./verifier-execution.mjs";
@@ -44,14 +45,21 @@ export async function checkEnvironmentConfig(configFile) {
 
 // ---- the committed OpenCode project config -----------------------------------------------------------
 
-const EXTRA_CONFIGS = ["opencode.jsonc", path.join(".opencode", "opencode.json"), path.join(".opencode", "opencode.jsonc")];
+const EXTRA_CONFIGS = [
+  "opencode.jsonc",
+  path.join(".opencode", "opencode.json"),
+  path.join(".opencode", "opencode.jsonc"),
+  path.join(".opencode", "plugin"),
+  path.join(".opencode", "plugins"),
+];
 
-function holdsAsk(rules, action) {
-  return rules.some((rule, index) => {
-    if (rule.action !== action || rule.resource !== "*" || (rule.effect !== "ask" && rule.effect !== "deny")) return false;
-    return !rules.slice(index + 1).some((later) => later.effect === "allow" && (later.action === action || later.action === "*"));
-  });
-}
+// The one policy the launcher accepts. opencode.json must equal this exactly.
+export const OPENCODE_POLICY = {
+  permissions: [
+    { action: "shell", resource: "*", effect: "ask" },
+    { action: "edit", resource: "*", effect: "ask" },
+  ],
+};
 
 export async function checkOpenCodePolicy(root) {
   const file = path.join(root, "opencode.json");
@@ -67,19 +75,13 @@ export async function checkOpenCodePolicy(root) {
   } catch {
     return { ok: false, reason: `${file} is not valid JSON.` };
   }
-  const rules = config?.permissions;
-  if (!Array.isArray(rules) || rules.some((rule) => !rule || typeof rule !== "object" || Array.isArray(rule))) {
-    return { ok: false, reason: `${file} needs "permissions" to be a list of rule objects.` };
-  }
-  for (const action of ["shell", "edit"]) {
-    if (!holdsAsk(rules, action)) {
-      return { ok: false, reason: `${file} must ask or deny every "${action}" call: a rule with resource "*" and effect "ask" or "deny", and no later rule that allows "${action}" or "*".` };
-    }
+  if (!isDeepStrictEqual(config, OPENCODE_POLICY)) {
+    return { ok: false, reason: `${file} differs from the shipped policy. It must be exactly ${JSON.stringify(OPENCODE_POLICY)}, with no other key, rule or value.` };
   }
   for (const extra of EXTRA_CONFIGS) {
     try {
       await lstat(path.join(root, extra));
-      return { ok: false, reason: `${path.join(root, extra)} exists. OpenCode may let it override opencode.json, and it is not checked here. Remove it.` };
+      return { ok: false, reason: `${path.join(root, extra)} exists. OpenCode may load it or let it override opencode.json, and it is not checked here. Remove it.` };
     } catch (error) {
       if (error?.code !== "ENOENT") return { ok: false, reason: `${path.join(root, extra)} could not be checked.` };
     }
@@ -125,8 +127,11 @@ export async function gateArgv(argv, { configFile, now = new Date(), verify } = 
   } catch {
     return { run: false, word: "block", reason: VERIFIER_FAILURE, source: "verifier" };
   }
-  if (review?.checked && !review.execute) return { run: false, word: "block", reason: review.reason, source: "verifier" };
-  return { run: true, word: "allow", reason: decision.reason ?? "", source: review?.checked ? "verifier" : "gate" };
+  if (review?.checked !== true || review.execute !== true) {
+    const reason = review?.checked === true && review.reason ? review.reason : "The verifier did not check the command, so it was not run.";
+    return { run: false, word: "block", reason, source: "verifier" };
+  }
+  return { run: true, word: "allow", reason: decision.reason ?? "", source: "verifier" };
 }
 
 // ---- the shims ---------------------------------------------------------------------------------------
@@ -175,15 +180,35 @@ export async function writeShims(dir, names, { node, runner }) {
     await writeFile(file, `#!/bin/sh\nexec ${shellQuote(node)} ${shellQuote(runner)} ${shellQuote(dir)} ${shellQuote(name)} "$@"\n`, { mode: 0o755 });
     await chmod(file, 0o755);
   }
-  for (const name of await readdir(dir)) {
-    if (wanted.includes(name)) continue;
+}
+
+// A fresh folder for one launch, under <root>/.state/opencode-shims. Nothing in
+// another launch's folder is touched. Refused when .state or the parent folder
+// is a symbolic link or not a directory.
+export async function createShimDir(root) {
+  const stateDir = path.join(root, ".state");
+  const parent = path.join(stateDir, "opencode-shims");
+  for (const dir of [stateDir, parent]) {
+    let info = null;
     try {
-      const info = await lstat(path.join(dir, name));
-      if (info.isFile() || info.isSymbolicLink()) await unlink(path.join(dir, name));
-    } catch {
-      // Already gone.
+      info = await lstat(dir);
+    } catch (error) {
+      if (error?.code !== "ENOENT") return { ok: false, reason: `${dir} could not be checked.` };
+    }
+    if (info && (info.isSymbolicLink() || !info.isDirectory())) {
+      return { ok: false, reason: `${dir} is a symbolic link or not a directory. The shims are not written through it. Remove it.` };
     }
   }
+  await mkdir(parent, { recursive: true, mode: 0o700 });
+  return { ok: true, reason: "", dir: await mkdtemp(path.join(parent, "launch-")) };
+}
+
+// The binary must be OpenCode by name: its base name, without an extension such as .exe, starts with "opencode".
+export function checkOpenCodeBinaryName(bin) {
+  const base = path.basename(String(bin ?? ""));
+  const stem = base.slice(0, base.length - path.extname(base).length).toLowerCase();
+  if (!stem.startsWith("opencode")) return { ok: false, reason: `The binary "${base}" is not an OpenCode binary. Its name must start with "opencode".` };
+  return { ok: true, reason: "" };
 }
 
 async function realOrResolved(target) {

@@ -6,7 +6,9 @@ import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 import {
+  OPENCODE_POLICY,
   checkEnvironmentConfig,
+  checkOpenCodeBinaryName,
   checkOpenCodePolicy,
   checkOpenCodeVersion,
   findReal,
@@ -58,6 +60,10 @@ const args = process.argv.slice(2);
 const record = (extra) => {
   if (process.env.FAKE_RECORD) fs.appendFileSync(process.env.FAKE_RECORD, JSON.stringify({ name: ${JSON.stringify(name)}, argv: args, path: process.env.PATH, config: process.env.KAFKA_SRE_CONFIG, cwd: process.cwd(), ...extra }) + "\\n");
 };
+const hold = () => {
+  if (process.env.FAKE_HOLD && !fs.existsSync(process.env.FAKE_HOLD)) return setTimeout(hold, 20);
+  process.exit(Number(process.env.FAKE_EXIT || 0));
+};
 if (${JSON.stringify(name)} === "opencode" && args[0] === "--version") {
   record({ probe: true });
   process.stdout.write((process.env.FAKE_VERSION ?? "2.4.5") + "\\n");
@@ -65,7 +71,7 @@ if (${JSON.stringify(name)} === "opencode" && args[0] === "--version") {
 }
 record({});
 process.stdout.write("fake-out:" + ${JSON.stringify(name)} + "\\n");
-process.exit(Number(process.env.FAKE_EXIT || 0));
+hold();
 `;
 }
 
@@ -103,9 +109,9 @@ async function records(w) {
   return text.split("\n").filter(Boolean).map((line) => JSON.parse(line));
 }
 
-function exec(file, args, { env: childEnv = {}, cwd } = {}) {
-  return new Promise((resolve) => {
-    const child = spawn(file, args, { env: childEnv, cwd, stdio: ["ignore", "pipe", "pipe"] });
+function start(file, args, { env: childEnv = {}, cwd } = {}) {
+  const child = spawn(file, args, { env: childEnv, cwd, stdio: ["ignore", "pipe", "pipe"] });
+  const done = new Promise((resolve) => {
     let stdout = "";
     let stderr = "";
     child.stdout.setEncoding("utf8");
@@ -114,6 +120,18 @@ function exec(file, args, { env: childEnv = {}, cwd } = {}) {
     child.stderr.on("data", (chunk) => { stderr += chunk; });
     child.on("close", (status, signal) => resolve({ status, signal, stdout, stderr }));
   });
+  return { child, done };
+}
+
+const exec = (file, args, options) => start(file, args, options).done;
+
+async function until(check, label) {
+  for (let tries = 0; tries < 500; tries += 1) {
+    const value = await check();
+    if (value) return value;
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  }
+  assert.fail(`timed out waiting for ${label}`);
 }
 
 function launcherEnv(w, extra = {}) {
@@ -158,12 +176,66 @@ test("the launcher starts OpenCode when every environment is read-only, with the
   const started = (await records(w)).filter((item) => !item.probe);
   assert.equal(started.length, 1, "started exactly once");
   assert.deepEqual(started[0].argv, ["--prompt", "two words", `it's "quoted"`], "everything after -- is OpenCode's, untouched");
-  const shimDir = path.join(root, ".state", "opencode-shims");
-  assert.equal(started[0].path.startsWith(`${shimDir}${path.delimiter}`), true, started[0].path);
+  const shimParent = path.join(root, ".state", "opencode-shims");
+  const launchDir = started[0].path.split(path.delimiter)[0];
+  assert.equal(path.dirname(launchDir), shimParent, started[0].path);
   assert.equal(started[0].config, w.config, "the absolute path of the file that was checked");
   assert.equal(started[0].cwd, await realpath(root), "OpenCode starts in the repository root");
-  const shims = await readdir(shimDir);
-  for (const name of ["kubectl", "oc", "helm", "kafka-topics.sh", "kafka-configs"]) assert.equal(shims.includes(name), true, name);
+  await assert.rejects(() => stat(launchDir), { code: "ENOENT" }, "the per-launch folder is gone after the launcher exits");
+});
+
+test("two launches side by side keep both sets of shims, and --check from another PATH leaves them alone", async () => {
+  const w = await world();
+  const hold = path.join(w.base, "release");
+  const second = path.join(w.base, "bin2");
+  await mkdir(second);
+  await writeExec(path.join(second, "opencode"), fake("opencode"));
+  await writeExec(path.join(second, "kubectl"), fake("kubectl"));
+  const first = start(process.execPath, [launcher, "--", "one"], { env: launcherEnv(w, { FAKE_HOLD: hold }) });
+  const firstDir = (await until(async () => (await records(w)).find((item) => !item.probe && item.argv[0] === "one"), "the first launch")).path.split(path.delimiter)[0];
+  const wantedFirst = ["helm", "kafka-configs", "kafka-topics.sh", "kubectl", "oc"];
+  assert.deepEqual((await readdir(firstDir)).sort(), wantedFirst);
+  const before = await readFile(path.join(firstDir, "kubectl"), "utf8");
+
+  const otherEnv = { PATH: second, KAFKA_SRE_CONFIG: w.config, KAFKA_SRE_OPENCODE_ROOT: w.project, FAKE_RECORD: w.record };
+  const checked = await exec(process.execPath, [launcher, "--check"], { env: otherEnv });
+  assert.equal(checked.status, 0, checked.stderr);
+  assert.deepEqual((await readdir(firstDir)).sort(), wantedFirst, "--check left the first folder alone");
+  assert.equal(await readFile(path.join(firstDir, "kubectl"), "utf8"), before);
+
+  const secondRun = start(process.execPath, [launcher, "--", "two"], { env: { ...otherEnv, FAKE_HOLD: hold } });
+  const secondDir = (await until(async () => (await records(w)).find((item) => !item.probe && item.argv[0] === "two"), "the second launch")).path.split(path.delimiter)[0];
+  assert.notEqual(secondDir, firstDir);
+  assert.deepEqual((await readdir(secondDir)).sort(), ["helm", "kubectl", "oc"]);
+  assert.deepEqual((await readdir(firstDir)).sort(), wantedFirst, "the first folder still holds its shims");
+
+  await writeFile(hold, "go");
+  assert.equal((await first.done).status, 0);
+  assert.equal((await secondRun.done).status, 0);
+  await assert.rejects(() => stat(firstDir), { code: "ENOENT" });
+  await assert.rejects(() => stat(secondDir), { code: "ENOENT" });
+  assert.deepEqual(await readdir(path.join(w.project, ".state", "opencode-shims")), [], "nothing left behind");
+});
+
+test("a symlinked .state, a symlinked .state/opencode-shims and a file in their place are refused", async () => {
+  for (const shape of ["state-link", "shims-link", "shims-file"]) {
+    const w = await world();
+    const elsewhere = await temp();
+    if (shape === "state-link") {
+      await symlink(elsewhere, path.join(w.project, ".state"));
+    } else {
+      await mkdir(path.join(w.project, ".state"));
+      if (shape === "shims-link") await symlink(elsewhere, path.join(w.project, ".state", "opencode-shims"));
+      else await writeFile(path.join(w.project, ".state", "opencode-shims"), "x");
+    }
+    for (const args of [["--check"], ["--", "x"]]) {
+      const run = await runLauncher(w, args);
+      assert.equal(run.status, 1, `${shape} ${run.stdout}`);
+      assert.match(run.stderr, /^Kafka SRE OpenCode boundary: refused: .*symbolic link or not a directory/, shape);
+      assert.deepEqual((await records(w)).filter((item) => !item.probe), [], shape);
+      assert.deepEqual(await readdir(elsewhere), [], "nothing was written through the link");
+    }
+  }
 });
 
 test("arguments without -- reach OpenCode as they are, and an option after the first argument is OpenCode's", async () => {
@@ -185,6 +257,25 @@ test("--opencode-bin names the binary to start, and it must be a plain name or p
   assert.match(bad.stderr, /^Kafka SRE OpenCode boundary: refused: --opencode-bin must be a name or path/);
   const missing = await runLauncher(w, ["--opencode-bin"]);
   assert.equal(missing.status, 1);
+});
+
+test("the binary must be an OpenCode binary by name, and nothing is spawned for another one", async () => {
+  const w = await world({ opencode: false });
+  await writeExec(path.join(w.bin, "node"), fake("opencode"));
+  await writeExec(path.join(w.bin, "opencode-test"), fake("opencode"));
+  await writeExec(path.join(w.bin, "OpenCode.exe"), fake("opencode"));
+  for (const bin of ["node", "bin/node", "my-opencode"]) {
+    const run = await runLauncher(w, ["--check", "--opencode-bin", bin]);
+    assert.equal(run.status, 1, bin);
+    assert.match(run.stderr, /^Kafka SRE OpenCode boundary: refused: .*not an OpenCode binary/, bin);
+    assert.deepEqual(await records(w), [], "nothing was spawned");
+  }
+  for (const bin of ["opencode-test", "OpenCode.exe"]) {
+    const run = await runLauncher(w, ["--check", "--opencode-bin", bin]);
+    assert.equal(run.status, 0, `${bin} ${run.stderr}`);
+  }
+  assert.equal(checkOpenCodeBinaryName("opencode").ok, true);
+  assert.equal(checkOpenCodeBinaryName("/usr/bin/node").ok, false);
 });
 
 const BAD_CONFIGS = [
@@ -212,12 +303,13 @@ for (const [label, change, reason] of BAD_CONFIGS) {
 const BAD_POLICIES = [
   ["opencode.json is missing", async (w) => rm(path.join(w.project, "opencode.json")), /opencode\.json/],
   ["opencode.json is not JSON", async (w) => writeFile(path.join(w.project, "opencode.json"), "{ nope"), /not valid JSON/],
-  ["opencode.json lets shell run", async (w) => writeFile(path.join(w.project, "opencode.json"), JSON.stringify({ permissions: [{ action: "shell", resource: "*", effect: "allow" }, { action: "edit", resource: "*", effect: "ask" }] })), /"shell"/],
-  ["a later rule allows everything", async (w) => writeFile(path.join(w.project, "opencode.json"), JSON.stringify({ permissions: [{ action: "shell", resource: "*", effect: "ask" }, { action: "edit", resource: "*", effect: "ask" }, { action: "*", resource: "*", effect: "allow" }] })), /"shell"/],
+  ["opencode.json lets shell run", async (w) => writeFile(path.join(w.project, "opencode.json"), JSON.stringify({ permissions: [{ action: "shell", resource: "*", effect: "allow" }, { action: "edit", resource: "*", effect: "ask" }] })), /differs from the shipped policy/],
+  ["a later rule allows everything", async (w) => writeFile(path.join(w.project, "opencode.json"), JSON.stringify({ permissions: [{ action: "shell", resource: "*", effect: "ask" }, { action: "edit", resource: "*", effect: "ask" }, { action: "*", resource: "*", effect: "allow" }] })), /differs from the shipped policy/],
   ["an extra .opencode/opencode.json exists", async (w) => {
     await mkdir(path.join(w.project, ".opencode"));
     await writeFile(path.join(w.project, ".opencode", "opencode.json"), "{}");
   }, /\.opencode/],
+  ["a .opencode/plugins folder exists", async (w) => mkdir(path.join(w.project, ".opencode", "plugins"), { recursive: true }), /plugins/],
 ];
 
 for (const [label, change, reason] of BAD_POLICIES) {
@@ -263,9 +355,12 @@ test("--check prints one ok line per step, writes the shims and does not start O
   const seen = await records(w);
   assert.equal(seen.length, 1);
   assert.equal(seen[0].probe, true, "only the version probe");
-  const names = await readdir(w.shimDir);
-  assert.deepEqual(names.sort(), ["helm", "kafka-configs", "kafka-topics.sh", "kubectl", "oc"]);
-  assert.equal(((await stat(path.join(w.shimDir, "kubectl"))).mode & 0o777), 0o755);
+  const shimLine = lines.find((line) => / shims in /.test(line));
+  assert.match(shimLine, /^ok: 5 shims in /);
+  const launchDir = shimLine.split(" shims in ")[1];
+  assert.equal(path.dirname(launchDir), w.shimDir, "a per-launch folder under .state/opencode-shims");
+  await assert.rejects(() => stat(launchDir), { code: "ENOENT" }, "--check removes its own folder");
+  assert.deepEqual(await readdir(w.shimDir), [], "nothing else is left there");
 
   await rm(w.config);
   const refused = await runLauncher(w, ["--check"]);
@@ -431,7 +526,7 @@ test("shimNames lists the fixed tools and the executable kafka tools on PATH, an
   assert.deepEqual(await shimNames(""), ["helm", "kubectl", "oc"]);
 });
 
-test("writeShims is idempotent, removes shims that are no longer wanted, and quotes every baked-in path", async () => {
+test("writeShims is idempotent, deletes nothing it did not create, and quotes every baked-in path", async () => {
   const base = await temp();
   const odd = path.join(base, `it's "odd" dir`);
   await mkdir(odd);
@@ -441,7 +536,10 @@ test("writeShims is idempotent, removes shims that are no longer wanted, and quo
   await writeShims(shimDir, ["kubectl", "oc", "kafka-old"], { node: process.execPath, runner: fakeRunner });
   await writeShims(shimDir, ["kubectl", "oc"], { node: process.execPath, runner: fakeRunner });
   await writeShims(shimDir, ["kubectl", "oc"], { node: process.execPath, runner: fakeRunner });
-  assert.deepEqual((await readdir(shimDir)).sort(), ["kubectl", "oc"]);
+  assert.deepEqual((await readdir(shimDir)).sort(), ["kafka-old", "kubectl", "oc"], "a file from an earlier call is left alone");
+  await writeFile(path.join(shimDir, "other-launch"), "x");
+  await writeShims(shimDir, ["oc"], { node: process.execPath, runner: fakeRunner });
+  assert.deepEqual((await readdir(shimDir)).sort(), ["kafka-old", "kubectl", "oc", "other-launch"]);
   const text = await readFile(path.join(shimDir, "kubectl"), "utf8");
   assert.match(text, /^#!\/bin\/sh\nexec '/);
   assert.equal(text.endsWith(' "$@"\n'), true);
@@ -491,7 +589,11 @@ test("gateArgv fails closed on the verifier, on a bad argv, and on a config that
   assert.deepEqual([thrown.run, thrown.word, thrown.source], [false, "block", "verifier"]);
   assert.match(thrown.reason, /^Verifier verdict block\. Claim status unverified\./);
   assert.equal(thrown.reason.includes("boom"), false);
-  assert.equal((await gateArgv(read, { configFile, now: NOW, verify: async () => ({ checked: false, execute: true, reason: "" }) })).run, true, "not a gated command to the verifier");
+  for (const [label, review] of [["checked false", { checked: false, execute: true, reason: "" }], ["nullish", undefined], ["null", null], ["execute missing", { checked: true }], ["execute truthy but not true", { checked: true, execute: "yes" }], ["checked truthy but not true", { checked: 1, execute: true }]]) {
+    const result = await gateArgv(read, { configFile, now: NOW, verify: async () => review });
+    assert.deepEqual([result.run, result.word, result.source], [false, "block", "verifier"], label);
+    assert.match(result.reason, /verifier did not check the command/, label);
+  }
   assert.equal((await gateArgv(read, { configFile, now: NOW, verify: async () => ({ checked: true, execute: true, reason: "" }) })).source, "verifier");
   for (const bad of [[], "kubectl get pods", ["kubectl", 1]]) {
     const result = await gateArgv(bad, { configFile, now: NOW, verify: async () => ({ checked: false, execute: true }) });
@@ -547,36 +649,47 @@ async function projectWith(permissions, extras = []) {
 
 const rule = (action, effect, resource = "*") => ({ action, resource, effect });
 
-test("checkOpenCodePolicy accepts ask or deny on shell and edit, and refuses anything that could allow them", async () => {
+test("checkOpenCodePolicy accepts only the shipped policy, and refuses every other shape", async () => {
   assert.equal((await checkOpenCodePolicy(await projectWith([rule("shell", "ask"), rule("edit", "ask")]))).ok, true);
-  assert.equal((await checkOpenCodePolicy(await projectWith([rule("shell", "deny"), rule("edit", "ask"), rule("read", "allow")]))).ok, true, "an allow for another action is fine");
-  assert.equal((await checkOpenCodePolicy(await projectWith([rule("*", "allow"), rule("shell", "ask"), rule("edit", "ask")]))).ok, true, "an earlier allow is overridden by the later ask");
+  const shipped = OPENCODE_POLICY.permissions;
   const refused = [
     ["missing", undefined],
     ["not JSON", "{ nope"],
     ["not an object", "[]"],
-    ["permissions is not a list", { shell: "ask" }],
-    ["permissions holds a non-object", ["ask"]],
+    ["permissions is not a list", JSON.stringify({ permissions: { shell: "ask" } })],
+    ["permissions holds a non-object", [ "ask" ]],
     ["no edit rule", [rule("shell", "ask")]],
     ["no shell rule", [rule("edit", "ask")]],
     ["shell is allow", [rule("shell", "allow"), rule("edit", "ask")]],
+    ["shell is deny", [rule("shell", "deny"), rule("edit", "ask")]],
     ["shell resource is narrower", [rule("shell", "ask", "git *"), rule("edit", "ask")]],
     ["a later allow-all", [rule("shell", "ask"), rule("edit", "ask"), rule("*", "allow")]],
     ["a later shell allow with a narrow resource", [rule("shell", "ask"), rule("edit", "ask"), rule("shell", "allow", "kubectl *")]],
     ["a later edit allow", [rule("shell", "ask"), rule("edit", "ask"), rule("edit", "allow")]],
     ["an unknown effect", [rule("shell", "maybe"), rule("edit", "ask")]],
+    ["an earlier allow rule", [rule("*", "allow"), rule("shell", "ask"), rule("edit", "ask")]],
+    ["an allow for another action", [rule("shell", "ask"), rule("edit", "ask"), rule("read", "allow")]],
+    ["the rules in another order", [rule("edit", "ask"), rule("shell", "ask")]],
+    ["an effect in another letter case", [rule("shell", "Ask"), rule("edit", "ask")]],
+    ["an action named bash", [rule("bash", "allow"), rule("shell", "ask"), rule("edit", "ask")]],
+    ["a sibling permission object", JSON.stringify({ ...OPENCODE_POLICY, permission: { bash: "allow" } })],
+    ["an agent block with its own permission", JSON.stringify({ ...OPENCODE_POLICY, agent: { build: { permission: { bash: "allow" } } } })],
+    ["an mcp block", JSON.stringify({ ...OPENCODE_POLICY, mcp: { tool: { type: "local", command: ["x"] } } })],
+    ["a plugin list", JSON.stringify({ ...OPENCODE_POLICY, plugin: ["some-plugin"] })],
+    ["an extra key on a rule", [{ ...shipped[0], extra: true }, shipped[1]]],
   ];
   for (const [label, value] of refused) {
-    const dir = label === "permissions is not a list" ? await projectWith(JSON.stringify({ permissions: value })) : await projectWith(value);
+    const dir = await projectWith(value);
     const result = await checkOpenCodePolicy(dir);
     assert.equal(result.ok, false, label);
     assert.notEqual(result.reason, "", label);
+    if (label !== "missing" && label !== "not JSON") assert.match(result.reason, /differs from the shipped policy/, label);
   }
 });
 
-test("checkOpenCodePolicy refuses another project config OpenCode could let override the root file", async () => {
+test("checkOpenCodePolicy refuses another project config or a plugin folder OpenCode could load", async () => {
   const good = [rule("shell", "ask"), rule("edit", "ask")];
-  for (const extra of ["opencode.jsonc", path.join(".opencode", "opencode.json"), path.join(".opencode", "opencode.jsonc")]) {
+  for (const extra of ["opencode.jsonc", path.join(".opencode", "opencode.json"), path.join(".opencode", "opencode.jsonc"), path.join(".opencode", "plugin"), path.join(".opencode", "plugins", "x.js")]) {
     const result = await checkOpenCodePolicy(await projectWith(good, [extra]));
     assert.equal(result.ok, false, extra);
     assert.match(result.reason, /exists/);
@@ -588,6 +701,7 @@ test("the committed opencode.json passes the check on the real repository", asyn
   assert.deepEqual(result, { ok: true, reason: "" });
   const config = JSON.parse(await readFile(path.join(root, "opencode.json"), "utf8"));
   assert.deepEqual(config, { permissions: [rule("shell", "ask"), rule("edit", "ask")] });
+  assert.deepEqual(config, OPENCODE_POLICY);
 });
 
 test("checkOpenCodeVersion accepts major version 2 and later, and refuses everything else", () => {

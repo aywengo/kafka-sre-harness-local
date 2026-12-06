@@ -10,23 +10,27 @@
 //   1. this is not Windows (the shims are POSIX sh files)
 //   2. every environment in the environments file is read-only
 //   3. the committed opencode.json asks before a command or an edit
-//   4. the OpenCode binary is on PATH
+//   4. the OpenCode binary has a name that starts with "opencode" and is on PATH
 //   5. it is OpenCode 2 or later
-// Then the shims are written under .state/opencode-shims and OpenCode starts
-// with that directory first on PATH. A shim runs the write gate and the
+// Then a fresh folder for this launch is made under .state/opencode-shims (a
+// symbolic link or a non-directory there is refused), the shims are written
+// into it, and OpenCode starts with that folder first on PATH. The launcher
+// removes its own folder when OpenCode exits and when --check ends, and never
+// touches another launch's folder. A shim runs the write gate and the
 // verifier before it starts kubectl, oc, helm or a kafka-* tool.
 // --check does every step except starting OpenCode.
 //
-// KAFKA_SRE_OPENCODE_ROOT names another project folder. Tests use it; it changes
-// where opencode.json, .state and the working directory are, and nothing else.
+// KAFKA_SRE_OPENCODE_ROOT names another project folder. It is meant for tests
+// and is honoured whenever it is set. It changes where opencode.json, .state
+// and the working directory are, and nothing else.
 import { spawn } from "node:child_process";
-import { mkdir, realpath, stat, access } from "node:fs/promises";
+import { realpath, rm, stat, access } from "node:fs/promises";
 import { constants } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { COMMAND } from "../src/dig.mjs";
-import { checkEnvironmentConfig, checkOpenCodePolicy, checkOpenCodeVersion, findReal, shimNames, writeShims } from "../src/opencode-boundary.mjs";
+import { checkEnvironmentConfig, checkOpenCodeBinaryName, checkOpenCodePolicy, checkOpenCodeVersion, createShimDir, findReal, shimNames, writeShims } from "../src/opencode-boundary.mjs";
 
 const harnessRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const root = path.resolve(process.env.KAFKA_SRE_OPENCODE_ROOT || harnessRoot);
@@ -75,6 +79,8 @@ async function isExecutable(file) {
 async function resolveBinary(value, shimDir) {
   const wanted = value ?? "opencode";
   if (!COMMAND.test(wanted)) refuse('--opencode-bin must be a name or path, with no spaces or shell characters.');
+  const named = checkOpenCodeBinaryName(wanted);
+  if (!named.ok) refuse(named.reason);
   const found = wanted.includes("/") ? path.resolve(wanted) : await findReal(wanted, process.env.PATH, shimDir);
   if (!found || !(await isExecutable(found))) refuse(`OpenCode was not found (${wanted}). Install OpenCode 2 or later and put it on PATH.`);
   let real = found;
@@ -83,7 +89,9 @@ async function resolveBinary(value, shimDir) {
   } catch {
     // The path as found is used.
   }
-  if (path.dirname(real) === (await realpath(shimDir).catch(() => path.resolve(shimDir)))) refuse("The OpenCode binary is in the shim directory.");
+  const shims = await realpath(shimDir).catch(() => path.resolve(shimDir));
+  const inside = path.relative(shims, path.dirname(real));
+  if (inside === "" || (!inside.startsWith("..") && !path.isAbsolute(inside))) refuse("The OpenCode binary is in the shim directory.");
   return found;
 }
 
@@ -133,21 +141,30 @@ async function main() {
   if (!policy.ok) refuse(policy.reason);
   say("opencode.json asks before a command or an edit");
 
-  const stateDir = path.join(root, ".state");
-  const shimDir = path.join(stateDir, "opencode-shims");
-  const binary = await resolveBinary(bin, shimDir);
+  const shimParent = path.join(root, ".state", "opencode-shims");
+  const binary = await resolveBinary(bin, shimParent);
   say(`OpenCode found at ${binary}`);
 
   const version = checkOpenCodeVersion(await probeVersion(binary));
   if (!version.ok) refuse(version.reason);
   say(`OpenCode ${version.version}`);
 
-  await mkdir(stateDir, { recursive: true, mode: 0o700 });
-  const names = await shimNames(process.env.PATH);
-  await writeShims(shimDir, names, { node: process.execPath, runner });
-  say(`${names.length} shims in ${shimDir}`);
-  if (check) return 0;
+  const made = await createShimDir(root);
+  if (!made.ok) refuse(made.reason);
+  const shimDir = made.dir;
+  try {
+    const names = await shimNames(process.env.PATH);
+    await writeShims(shimDir, names, { node: process.execPath, runner });
+    say(`${names.length} shims in ${shimDir}`);
+    if (check) return 0;
+    return await startOpenCode(binary, rest, shimDir, configFile);
+  } finally {
+    // Only this launch's own folder is removed.
+    await rm(shimDir, { recursive: true, force: true }).catch(() => {});
+  }
+}
 
+function startOpenCode(binary, rest, shimDir, configFile) {
   return new Promise((resolve) => {
     const child = spawn(binary, rest, {
       cwd: root,
