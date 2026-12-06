@@ -4,7 +4,7 @@
 // pass becomes block, including a verifier that cannot be reached.
 
 import { readFile, stat } from "node:fs/promises";
-import { gatedCommands } from "./policy.mjs";
+import { gatedCommands, locatedVerb } from "./policy.mjs";
 import { enforceShell } from "./environments.mjs";
 import {
   callVerifier,
@@ -33,12 +33,12 @@ function family(argv) {
 }
 
 function verbOf(argv) {
-  for (let i = 1; i < argv.length; i += 1) {
-    const token = argv[i];
-    if (token === "--") return "";
-    if (!token.startsWith("-")) return token;
-  }
-  return "";
+  return locatedVerb(argv);
+}
+
+function isKafka(argv) {
+  const name = baseName(argv[0] ?? "").toLowerCase().replace(/\.(?:exe|sh|bat)$/, "");
+  return name.startsWith("kafka-") && !name.startsWith("kafka-sre");
 }
 
 // -f on kubectl logs follows the stream. Everywhere else it names a file.
@@ -57,7 +57,11 @@ function manifestPaths(argv) {
     if (token === "-k" || token === "--kustomize" || token.startsWith("--kustomize=")) kustomize = true;
     if (follow && (token === "-f" || token === "--follow")) continue;
     // A short cluster that hides -f (-ffile.yaml, -Rf) is a file the check cannot see.
-    if (!token.startsWith("--") && /^-[A-Za-z]*f/.test(token) && token !== "-f") broken = true;
+    // A cluster whose first letter takes a value (-lfoo=bar, -nkafka) is that flag, not a file.
+    if (!token.startsWith("--") && /^-[A-Za-z]*f/.test(token) && token !== "-f") {
+      const letters = /^-([A-Za-z]+)/.exec(token)?.[1] ?? "";
+      if (!letters[0] || !"lnocpsv".includes(letters[0])) broken = true;
+    }
     if (token === "-f" || token === "--filename" || token === "--values") {
       const next = argv[i + 1];
       if (!next || next === "--" || next.startsWith("-")) broken = true;
@@ -98,6 +102,68 @@ function setValues(argv) {
   return { values: seen ? values : null, broken };
 }
 
+const KAFKA_CONFIG_FLAGS = ["--command-config", "--consumer.config", "--producer.config", "--consumer-config", "--producer-config"];
+
+function flagFiles(argv, names) {
+  const files = [];
+  let broken = false;
+  for (let i = 1; i < argv.length; i += 1) {
+    const token = argv[i];
+    if (token === "--") break;
+    const eq = token.indexOf("=");
+    const name = eq === -1 ? token : token.slice(0, eq);
+    if (!names.includes(name)) continue;
+    const value = eq === -1 ? argv[i + 1] : token.slice(eq + 1);
+    if (eq === -1) i += 1;
+    if (!value || value === "--" || value.startsWith("-")) broken = true;
+    else files.push(value);
+  }
+  return { files, broken };
+}
+
+function kafkaConfigPaths(argv) {
+  if (!isKafka(argv)) return { files: [], broken: false };
+  return flagFiles(argv, KAFKA_CONFIG_FLAGS);
+}
+
+function setFiles(argv) {
+  if (family(argv) !== "helm") return { entries: [], broken: false };
+  const entries = [];
+  let broken = false;
+  const take = (raw) => {
+    if (!raw) {
+      broken = true;
+      return;
+    }
+    for (const part of raw.split(",")) {
+      const eq = part.indexOf("=");
+      if (eq <= 0 || !part.slice(eq + 1)) broken = true;
+      else entries.push(part.slice(eq + 1));
+    }
+  };
+  for (let i = 1; i < argv.length; i += 1) {
+    const token = argv[i];
+    if (token === "--") break;
+    if (token === "--set-file") {
+      take(argv[i + 1]);
+      i += 1;
+    } else if (token.startsWith("--set-file=")) take(token.slice("--set-file=".length));
+  }
+  return { entries, broken };
+}
+
+function parseProperties(text) {
+  const config = {};
+  for (const raw of text.split("\n")) {
+    const line = raw.trim();
+    if (!line || line.startsWith("#") || line.startsWith(";")) continue;
+    const eq = line.indexOf("=");
+    if (eq <= 0) return null;
+    config[line.slice(0, eq).trim()] = line.slice(eq + 1).trim();
+  }
+  return Object.keys(config).length ? config : null;
+}
+
 function checked(value) {
   const summary = verdictOf(value);
   return {
@@ -121,27 +187,39 @@ const NOT_OURS = {
   reason: "",
 };
 
-async function readManifest(file, options) {
-  if (file === "-" || file === "") return { envelope: localRefusal("check_manifest", options.gateContext, "manifest-unreadable", "ksre:violation-category/missing-precondition") };
+async function readTextFile(file, options, tool, rule) {
+  const refuse = () => ({ envelope: localRefusal(tool, options.gateContext, rule, "ksre:violation-category/missing-precondition") });
+  if (file === "-" || file === "") return refuse();
   const read = options.readFileImpl ?? readFile;
   const statImpl = options.statImpl ?? stat;
   let info;
   try {
     info = await statImpl(file);
   } catch {
-    return { envelope: localRefusal("check_manifest", options.gateContext, "manifest-unreadable", "ksre:violation-category/missing-precondition") };
+    return refuse();
   }
-  if (!info.isFile() || info.size > MAX_MANIFEST_BYTES) {
-    return { envelope: localRefusal("check_manifest", options.gateContext, "manifest-unreadable", "ksre:violation-category/missing-precondition") };
-  }
+  if (!info.isFile() || info.size > MAX_MANIFEST_BYTES) return refuse();
   let text;
   try {
     text = await read(file, "utf8");
   } catch {
-    return { envelope: localRefusal("check_manifest", options.gateContext, "manifest-unreadable", "ksre:violation-category/missing-precondition") };
+    return refuse();
   }
-  if (text.includes("\0") || holdsCredential(text)) return { envelope: credentialEnvelope("check_manifest", options.gateContext) };
+  if (text.includes("\0")) return refuse();
+  if (holdsCredential(text)) return { envelope: credentialEnvelope(tool, options.gateContext) };
   return { text };
+}
+
+async function readManifest(file, options) {
+  return readTextFile(file, options, "check_manifest", "manifest-unreadable");
+}
+
+async function readProperties(file, options) {
+  const loaded = await readTextFile(file, options, "check_config", "config-unreadable");
+  if (loaded.envelope) return loaded;
+  const config = parseProperties(loaded.text);
+  if (!config) return { envelope: localRefusal("check_config", options.gateContext, "config-unreadable", "ksre:violation-category/missing-precondition") };
+  return { config };
 }
 
 export async function verifyGatedCommand(command, options = {}) {
@@ -166,7 +244,11 @@ export async function verifyGatedCommand(command, options = {}) {
       return checked(localRefusal("check_manifest", gateContext, files.kustomize ? "unrendered-manifest" : "manifest-unreadable", "ksre:violation-category/missing-precondition"));
     }
     const sets = setValues(argv);
-    if (sets.broken) return checked(localRefusal("check_config", gateContext, "config-unreadable", "ksre:violation-category/missing-precondition"));
+    const kafkaFiles = kafkaConfigPaths(argv);
+    const helmFiles = setFiles(argv);
+    if (sets.broken || kafkaFiles.broken || helmFiles.broken) {
+      return checked(localRefusal("check_config", gateContext, "config-unreadable", "ksre:violation-category/missing-precondition"));
+    }
 
     const commandReply = await callVerifier("check_command", { argv, gate_context: gateContext }, withGate);
     if (!commandReply.envelope || commandReply.envelope.result?.verdict !== "pass") return checked(commandReply.envelope);
@@ -178,6 +260,12 @@ export async function verifyGatedCommand(command, options = {}) {
     }
     if (sets.values) {
       const configReply = await callVerifier("check_config", { config: sets.values, gate_context: gateContext }, withGate);
+      if (configReply.envelope.result?.verdict !== "pass") return checked(configReply.envelope);
+    }
+    for (const file of [...kafkaFiles.files, ...helmFiles.entries]) {
+      const loaded = await readProperties(file, withGate);
+      if (loaded.envelope) return checked(loaded.envelope);
+      const configReply = await callVerifier("check_config", { config: loaded.config, gate_context: gateContext }, withGate);
       if (configReply.envelope.result?.verdict !== "pass") return checked(configReply.envelope);
     }
     passed = commandReply.envelope;

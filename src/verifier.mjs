@@ -274,6 +274,29 @@ function nonEmpty(value) {
   return !(value === null || value === false || value === true || value === "" || (typeof value === "object" && value && Object.keys(value).length === 0));
 }
 
+function sensitiveKey(key) {
+  const normalised = normalKey(key);
+  return SENSITIVE_PART.test(normalised) || SENSITIVE_EXACT.has(normalised) || String(key).toLowerCase().endsWith(".key");
+}
+
+// A manifest arrives as text. The same key names that refuse an object refuse
+// a YAML or JSON line, so a token value is not posted and not kept in a reply.
+function serializedCredential(text) {
+  const patterns = [
+    /"([^"\\\n]{1,100})"\s*:\s*"([^"\n]*)"/g,
+    /(?:^|\n)[ \t]*([A-Za-z][A-Za-z0-9_.:-]{0,100})[ \t]*:[ \t]*([^\s,}\n#][^\n,}]*)/g,
+    /[{,]\s*([A-Za-z][A-Za-z0-9_.:-]{0,100})\s*:\s*([^\s,}\n#][^,}\n]*)/g,
+  ];
+  for (const pattern of patterns) {
+    for (const match of text.matchAll(pattern)) {
+      const value = match[2].trim().replace(/^["']|["']$/g, "");
+      if (!value || value === "~" || value === "null") continue;
+      if (sensitiveKey(match[1])) return true;
+    }
+  }
+  return false;
+}
+
 // The same shapes the verifier refuses, caught here so a secret is not sent
 // and cannot come back in an error line.
 export function holdsCredential(value) {
@@ -288,6 +311,7 @@ export function holdsCredential(value) {
       else if (/eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}/.test(node)) found = true;
       else if (/:\/\/[^/\s:@]+:[^/\s@]+@/.test(node)) found = true;
       else if (/kind["']?\s*:\s*["']?secret\b/i.test(node) && /stringData|\bdata\b/i.test(node)) found = true;
+      else if (serializedCredential(node)) found = true;
       return;
     }
     if (Array.isArray(node)) {

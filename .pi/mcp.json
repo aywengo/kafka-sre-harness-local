@@ -27,7 +27,7 @@
       "command": "node",
       "args": ["scripts/verifier-mcp.mjs"],
       "description": "Loopback verifier for check_action, plan_diagnostics, check_config, check_manifest, and check_command. It forwards to http://127.0.0.1:8765. lookup_fact_frames is not registered.",
-      "exposure": "loopback"
+      "exposure": "direct"
     },
     "brokers": {
       "enabled": false,

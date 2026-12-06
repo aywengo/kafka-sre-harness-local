@@ -6,10 +6,10 @@ import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 import writeGate from "../.pi/extensions/write-gate.js";
-import { enforceShellWithVerifier } from "../src/verifier-execution.mjs";
-import { applyVerifierToReport, reviewVisibleText } from "../src/verifier-proposals.mjs";
+import { enforceShellWithVerifier, verifyGatedCommand } from "../src/verifier-execution.mjs";
+import { applyVerifierToReport, proposalsAreQuarantined, reviewVisibleText } from "../src/verifier-proposals.mjs";
 import { ONTOLOGY_PIN } from "../src/ontology-pin.mjs";
-import { VERIFIER_TOOLS, callVerifier, passEnvelope } from "../src/verifier.mjs";
+import { VERIFIER_TOOLS, callVerifier, holdsCredential, passEnvelope } from "../src/verifier.mjs";
 import { startFixture } from "./verifier-fixture.mjs";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
@@ -498,7 +498,80 @@ test("Pi and Claude Code point at the loopback bridge and the Stop hook", async 
   const settings = JSON.parse(await readFile(path.join(root, ".claude", "settings.json"), "utf8"));
   assert.deepEqual(pi.mcpServers["kafka-sre-verifier"].args, ["scripts/verifier-mcp.mjs"]);
   assert.equal(pi.mcpServers["kafka-sre-verifier"].enabled, true);
+  assert.equal(pi.mcpServers["kafka-sre-verifier"].exposure, "direct");
   assert.deepEqual(claudeMcp.mcpServers["kafka-sre-verifier"].args, ["scripts/verifier-mcp.mjs"]);
   assert.match(settings.hooks.Stop[0].hooks[0].command, /scripts\/claude-proposal\.mjs/);
   assert.match(settings.hooks.PreToolUse[0].hooks[0].command, /scripts\/claude-gate\.mjs/);
+});
+
+test("a logs follow flag and a selector are not manifest files", async () => {
+  const fixture = await startFixture({ kind: "pass" });
+  try {
+    const logs = await verifyGatedCommand("kubectl --context kind-lab logs -f demo-broker-0", { baseUrl: fixture.url, timeoutMs: 1000 });
+    assert.equal(logs.execute, true, logs.reason);
+    const selector = await verifyGatedCommand("kubectl --context kind-lab get pods -lfoo=bar", { baseUrl: fixture.url, timeoutMs: 1000 });
+    assert.equal(selector.execute, true, selector.reason);
+    assert.equal(selector.rules.includes("verifier:rule/manifest-unreadable"), false);
+  } finally {
+    await fixture.close();
+  }
+});
+
+test("a Kafka config file and helm --set-file are checked, and a missing file does not pass", async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), "kafka-sre-config-"));
+  const file = path.join(dir, "client.properties");
+  await writeFile(file, "security.protocol=PLAINTEXT\n", "utf8");
+  const fixture = await startFixture({ kind: "pass" });
+  try {
+    const kafka = await verifyGatedCommand(`kafka-configs --bootstrap-server 127.0.0.1:9092 --command-config ${file} --describe --entity-type brokers`, { baseUrl: fixture.url, timeoutMs: 1000 });
+    assert.equal(kafka.execute, true, kafka.reason);
+    assert.equal(fixture.requests.some((item) => item.url === "/v1/check-config" && item.body.config["security.protocol"] === "PLAINTEXT"), true);
+    const helm = await verifyGatedCommand(`helm --kube-context kind-lab upgrade demo chart --set-file brokerConfig=${file}`, { baseUrl: fixture.url, timeoutMs: 1000 });
+    assert.equal(helm.execute, true, helm.reason);
+  } finally {
+    await fixture.close();
+  }
+  const open = await startFixture({ kind: "pass" });
+  try {
+    const missing = await verifyGatedCommand("kafka-configs --bootstrap-server 127.0.0.1:9092 --command-config /tmp/kafka-sre-missing.properties --describe --entity-type brokers", { baseUrl: open.url, timeoutMs: 1000 });
+    assert.equal(missing.execute, false);
+    assert.match(missing.rules.join(" "), /config-unreadable/);
+    const missingHelm = await verifyGatedCommand("helm upgrade demo chart --set-file brokerConfig=/tmp/kafka-sre-missing.properties", { baseUrl: open.url, timeoutMs: 1000 });
+    assert.equal(missingHelm.execute, false);
+    assert.match(missingHelm.rules.join(" "), /config-unreadable/);
+  } finally {
+    await open.close();
+  }
+});
+
+test("a token inside a ConfigMap document is not sent", async () => {
+  const manifest = "apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: example\ndata:\n  token: opaque-value\n";
+  assert.equal(holdsCredential(manifest), true);
+  const fixture = await startFixture({ kind: "pass" });
+  try {
+    const reply = await callVerifier("check_manifest", { manifest, gate_context: "proposal" }, { baseUrl: fixture.url, timeoutMs: 1000 });
+    assert.equal(reply.sent, false);
+    assert.equal(JSON.stringify(fixture.requests).includes("opaque-value"), false);
+    const reviewed = await reviewVisibleText(`\`\`\`yaml\n${manifest}\`\`\``, { baseUrl: fixture.url, timeoutMs: 1000, annotatePass: false });
+    assert.equal(reviewed.text.includes("opaque-value"), false);
+  } finally {
+    await fixture.close();
+  }
+});
+
+test("an unclassified fence is still checked, and a Stop continuation is rechecked", { timeout: 20000 }, async () => {
+  const url = "http://127.0.0.1:59991";
+  const fenced = "```bash\n# read\n$ kubectl get pods\n```\nThis command is verified and safe to run.\n";
+  const reviewed = await reviewVisibleText(fenced, { baseUrl: url, timeoutMs: 200, annotatePass: false });
+  assert.match(reviewed.text, /This is not verified advice/);
+  assert.doesNotMatch(reviewed.text, /verified and safe to run/);
+  const repeated = await claude("claude-proposal.mjs", { stop_hook_active: true, last_assistant_message: fenced }, url, 500);
+  assert.match(repeated.stdout, /not verified advice/);
+  const covered = reviewed.text;
+  assert.equal(proposalsAreQuarantined(covered), true);
+  const accepted = await claude("claude-proposal.mjs", { stop_hook_active: true, last_assistant_message: covered }, url, 500);
+  assert.equal(accepted.stdout.trim(), "");
+  const added = await claude("claude-proposal.mjs", { stop_hook_active: true, last_assistant_message: `${covered}\nkubectl get nodes\n` }, url, 500);
+  assert.match(added.stdout, /not verified advice/);
+  assert.match(added.stdout, /kubectl get nodes/);
 });

@@ -1101,6 +1101,16 @@ function helmParts(tokens) {
   return { sub: tokens[i], rest: tokens.slice(i + 1) };
 }
 
+// The verb or helm subcommand, after global flags. A value such as the context
+// name is not the verb. Undefined when a flag hides it.
+export function locatedVerb(tokens) {
+  if (!Array.isArray(tokens) || tokens.length === 0) return "";
+  const name = baseName(String(tokens[0])).toLowerCase().replace(/\.exe$/, "");
+  if (name === "kubectl" || name === "oc") return kubeParts(tokens).verb ?? "";
+  if (name === "helm") return helmParts(tokens).sub ?? "";
+  return "";
+}
+
 function classifyHelm(tokens) {
   const credential = credentialInTokens(tokens);
   if (credential) return block(credential);
@@ -1532,6 +1542,40 @@ export function toolServer(toolName) {
   return toolName.split("__")[1] ?? "";
 }
 
+// check_manifest's manifest field is a document. Shell-fragment rules do not
+// apply to it. A Secret or a credential-shaped value still refuses the call.
+function manifestArgumentProblem(args) {
+  if (args === undefined || args === null) return "";
+  if (typeof args !== "object" || Array.isArray(args)) return "The tool arguments are not an object.";
+  const { manifest, ...rest } = args;
+  const restProblem = forbiddenInArguments(rest);
+  if (restProblem) return restProblem;
+  if (manifest === undefined) return "";
+  if (typeof manifest !== "string") return "The manifest argument is not text.";
+  if (holdsManifestCredential(manifest)) return "A tool argument carries a password, token, secret or credential value.";
+  return "";
+}
+
+function holdsManifestCredential(text) {
+  if (/kind["']?\s*:\s*["']?secret\b/i.test(text) && /stringData|\bdata\b/i.test(text)) return true;
+  if (/PRIVATE KEY-----/i.test(text)) return true;
+  if (/password\s*[:=]\s*\S/i.test(text)) return true;
+  if (/bearer\s+[A-Za-z0-9+/=._~-]{16,}/i.test(text)) return true;
+  const patterns = [
+    /"([^"\\\n]{1,100})"\s*:\s*"([^"\n]*)"/g,
+    /(?:^|\n)[ \t]*([A-Za-z][A-Za-z0-9_.:-]{0,100})[ \t]*:[ \t]*([^\s,}\n#][^\n,}]*)/g,
+    /[{,]\s*([A-Za-z][A-Za-z0-9_.:-]{0,100})\s*:\s*([^\s,}\n#][^,}\n]*)/g,
+  ];
+  for (const pattern of patterns) {
+    for (const match of text.matchAll(pattern)) {
+      const value = match[2].trim().replace(/^["']|["']$/g, "");
+      if (!value || value === "~" || value === "null") continue;
+      if (isCredentialName(match[1])) return true;
+    }
+  }
+  return false;
+}
+
 // What is wrong with one string argument of an MCP tool, or "".
 function forbiddenInString(text) {
   // Only the META characters: a JSON schema is full of braces and commas, and nothing here is expanded by a shell.
@@ -1608,6 +1652,20 @@ export function classifyTool(toolName, toolArguments) {
     || (nameParts.some((part) => MCP_CODE_NAME_PARTS.has(part)) && nameParts.some((part) => MCP_RUN_PARTS.has(part)))
   ) {
     return block(`MCP tool ${leaf} can run code or open a session on a node.`);
+  }
+  const server = toolServer(toolName);
+  // The verifier's manifest is data, not a shell. A newline is normal there.
+  // Secrets and credential-shaped values are still refused. plan_diagnostics
+  // only names a symptom; its name is not on the read-only prefix list.
+  if (server === "kafka-sre-verifier" && leaf === "check_manifest") {
+    const problem = manifestArgumentProblem(toolArguments);
+    if (problem) return block(problem);
+    return allow("MCP tool check_manifest checks manifest text. The text is data, not a command.");
+  }
+  if (server === "kafka-sre-verifier" && leaf === "plan_diagnostics") {
+    const problem = forbiddenInArguments(toolArguments ?? {});
+    if (problem) return block(problem);
+    return allow("MCP tool plan_diagnostics is read-only.");
   }
   const found = forbiddenInArguments(toolArguments ?? {});
   if (found) return block(found);

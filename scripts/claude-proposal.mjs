@@ -2,9 +2,9 @@
 // Claude Code Stop hook. A reply that offers a command, manifest, or config
 // the verifier did not pass is not left as advice: the turn is asked to
 // restate it under the quarantine banner. A passing check is left as it is.
-// stop_hook_active avoids wrapping the same reply again.
+// A continuation is accepted only when that quarantine is already in the reply.
 
-import { reviewVisibleText } from "../src/verifier-proposals.mjs";
+import { proposalsAreQuarantined, reviewVisibleText } from "../src/verifier-proposals.mjs";
 
 async function readStdin() {
   let text = "";
@@ -21,9 +21,11 @@ function assistantText(event) {
 try {
   const raw = await readStdin();
   const event = raw.trim() ? JSON.parse(raw) : {};
-  if (event.stop_hook_active === true) process.exit(0);
   const text = assistantText(event);
   if (!text) process.exit(0);
+  // A continuation is accepted only when it is the quarantine already shown.
+  // Anything else, including a repeated or new command, is checked again.
+  if (event.stop_hook_active === true && proposalsAreQuarantined(text)) process.exit(0);
   const reviewed = await reviewVisibleText(text, { annotatePass: false });
   const failed = reviewed.checks.some((check) => check.verdict !== "pass");
   if (!failed) process.exit(0);

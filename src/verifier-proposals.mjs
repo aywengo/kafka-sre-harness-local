@@ -54,7 +54,10 @@ function findProposals(text) {
     spans.push({ start: match.index, end: match.index + match[0].length, ...found });
     covered.push([match.index, match.index + match[0].length]);
   }
-  const hidden = text.replace(FENCE, (block) => " ".repeat(block.length));
+  // Only a fence that was classified is hidden. A bash fence that starts with
+  // a comment or "$ kubectl" stays visible so the command is still checked.
+  let hidden = text;
+  for (const span of spans) hidden = `${hidden.slice(0, span.start)}${" ".repeat(span.end - span.start)}${hidden.slice(span.end)}`;
   for (const pattern of [LINE_COMMAND, INLINE_COMMAND]) {
     for (const match of hidden.matchAll(pattern)) {
       const start = match.index + (match[0].length - match[1].length);
@@ -66,6 +69,16 @@ function findProposals(text) {
   }
   spans.sort((a, b) => a.start - b.start);
   return spans;
+}
+
+// True when every command, manifest, and config is already under the
+// quarantine sentence. A continuation that only repeats that text is not
+// checked again, so the Stop hook does not loop. A new command is not covered.
+export function proposalsAreQuarantined(text) {
+  const source = typeof text === "string" ? text : "";
+  const spans = findProposals(source);
+  if (spans.length === 0) return false;
+  return spans.every((span) => /This is not verified advice\.\s*$/.test(source.slice(Math.max(0, span.start - 500), span.start)));
 }
 
 function summaryOf(envelope) {
