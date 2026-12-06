@@ -15,6 +15,12 @@ const UNCHECKED = {
   "strimzi-health": "Broker under-replication was not counted from Kafka itself. The Ready condition is the Kubernetes view, not a partition report.",
 };
 
+// One plain line after the model text, only when the answer was checked.
+function verifierLine(verification) {
+  if (!verification) return "";
+  return `\n\nVerifier: initial ${verification.initialVerdict}, final ${verification.finalVerdict}, retries ${verification.retries} of ${verification.maxRetries}, outcome ${verification.outcome}.`;
+}
+
 export function renderReport(report) {
   const when = formatWarsaw(new Date(report.at));
   const lines = [
@@ -49,7 +55,7 @@ export function renderReport(report) {
     "## Model",
     "",
     report.model.used
-      ? `A local model restated the facts below. The sections above stay authoritative.\n\n${report.model.text}`
+      ? `A local model restated the facts below. The sections above stay authoritative.\n\n${report.model.text}${verifierLine(report.verification)}`
       : `Not used. ${report.model.reason}`,
     "",
   ];

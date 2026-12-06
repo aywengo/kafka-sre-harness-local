@@ -1,4 +1,5 @@
 import { FRIENDLY_STYLE } from "./style.mjs";
+import { canRetry, repairFeedback, requireMaxRetries, strictestVerdict, verificationRecord } from "./verifier-repair.mjs";
 
 const LOOPBACK = new Set(["127.0.0.1", "localhost", "::1"]);
 
@@ -207,4 +208,53 @@ export async function summarize(packet, options = {}) {
   const remoteResult = await completeOne(packet, endpointCall(options.remote, options));
   if (!remoteResult.providerError) return publicResult(remoteResult);
   return publicResult(await completeOne(packet, endpointCall(options.local, options)));
+}
+
+// summarize() followed by a bounded repair loop. repair.review is the
+// deterministic verifier pass, injected by the caller: (text) => ({ text, checks }),
+// already rendered so a failing block is stripped and a verifier that cannot be
+// trusted is a fail-closed check. This module never talks to the verifier.
+//
+// At most maxRetries (0, 1 or 2) more model calls are made, and only when every
+// failing check is a plain repair a model could fix. A hard block, an escalate,
+// a secret, or a fail-closed check (timeout, unreachable, malformed) stops the
+// loop at once. Whatever remains failing is shown only as the reviewed text,
+// where the block is already replaced by its banner.
+export async function summarizeWithRepair(packet, options = {}, repair = {}) {
+  const maxRetries = requireMaxRetries({ maxRetries: repair.maxRetries });
+  const review = repair.review;
+  const record = (retries, initialVerdict, finalVerdict, outcome) =>
+    verificationRecord({ maxRetries, retries, initialVerdict, finalVerdict, outcome, timeoutMs: repair.timeoutMs });
+
+  let answer = await summarize(packet, options);
+  if (!answer.used) return { ...answer, verification: record(0, "none", "none", "nothing-to-check") };
+
+  let current = await review(answer.text);
+  const initialVerdict = strictestVerdict(current.checks);
+  let retries = 0;
+  let outcome = "fail-closed";
+  for (let attempt = 0; attempt <= maxRetries; attempt += 1) {
+    const failing = current.checks.some((check) => check.verdict !== "pass");
+    if (!failing) {
+      if (attempt > 0) outcome = "repaired";
+      else outcome = current.checks.length === 0 ? "nothing-to-check" : "verified";
+      break;
+    }
+    if (retries >= maxRetries || !canRetry(current.checks)) break;
+    const feedback = repairFeedback(current.checks, { attempt: retries + 1, maxRetries });
+    if (!feedback) break;
+    retries += 1;
+    const next = await summarize(`${packet}\n\n${feedback.text}`, options);
+    // A model that did not answer leaves the last reviewed text, which is
+    // already quarantined, and the last verdict the verifier gave.
+    if (!next.used) break;
+    answer = next;
+    current = await review(answer.text);
+  }
+  return {
+    ...answer,
+    text: current.text,
+    checks: current.checks,
+    verification: record(retries, initialVerdict, strictestVerdict(current.checks), outcome),
+  };
 }

@@ -382,6 +382,7 @@ async function runHealthCheckUnlocked(options) {
       ok: report.clusterRead !== "unread",
       summary,
       ref: local?.file || "",
+      verifier: report.verification,
     }, now ?? new Date());
   } catch {
     // Memory is best-effort from the dashboard, same as from the CLI.

@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
+import { rmSync } from "node:fs";
 import { mkdtemp, readFile, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -13,6 +14,10 @@ import { VERIFIER_COMMIT, VERIFIER_TOOLS, callVerifier, holdsCredential, passEnv
 import { startFixture } from "./verifier-fixture.mjs";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+// The hooks log what they decide and the Stop hook keeps a per-session state
+// file. Both go here, never into the repo's memory/ or .state/.
+const scratch = await mkdtemp(path.join(tmpdir(), "kafka-sre-hooks-"));
+process.on("exit", () => rmSync(scratch, { recursive: true, force: true }));
 const configPath = path.join(root, "config", "clusters.example.json");
 const NOW = new Date("2026-12-06T08:00:00Z");
 const GET = "kubectl --context kind-lab get pods -n kafka";
@@ -62,7 +67,7 @@ function piHandlers(url, timeoutMs) {
   const handlers = {};
   writeGate({
     on(name, fn) { handlers[name] = fn; },
-  }, { now: NOW, verifierUrl: url, verifierTimeoutMs: timeoutMs });
+  }, { now: NOW, verifierUrl: url, verifierTimeoutMs: timeoutMs, memoryDir: path.join(scratch, "memory") });
   return handlers;
 }
 
@@ -135,6 +140,8 @@ function claude(script, input, url, timeoutMs) {
         KAFKA_SRE_CONFIG: configPath,
         KAFKA_SRE_VERIFIER_URL: url,
         KAFKA_SRE_VERIFIER_TIMEOUT_MS: String(timeoutMs),
+        KAFKA_SRE_MEMORY: path.join(scratch, "memory"),
+        KAFKA_SRE_REPAIR_STATE: path.join(scratch, "repair-state"),
       },
       stdio: ["pipe", "pipe", "pipe"],
     });

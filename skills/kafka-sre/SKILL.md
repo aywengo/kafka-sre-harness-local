@@ -74,7 +74,7 @@ A missing `config/clusters.json` stops the live commands. Say the file is missin
 | Dismiss a flag or proposal | `node src/cli.mjs memory dismiss <id>` |
 | Local dashboard | `node src/cli.mjs dashboard` |
 
-`--no-llm` stays on unless the operator asked for the local model. The Model section restates the facts above it.
+`--no-llm` stays on unless the operator asked for the local model. With a model, `triage`, `health`, `tick` and `slack` take `--max-retries <0|1|2>` (default 1): how many times a verifier `repair` on the model's answer goes back to the model. The Model section restates the facts above it.
 
 ## Dashboard
 

@@ -12,6 +12,7 @@ import {
   localRefusal,
   verdictOf,
 } from "./verifier.mjs";
+import { requiredReadOnlyCheck, safeFindings } from "./verifier-repair.mjs";
 
 const FENCE = /```([A-Za-z0-9_-]*)\n([\s\S]*?)```/g;
 const LINE_COMMAND = /^(?:\$\s*)?((?:kubectl|oc|helm|kafka-[a-z0-9-]+)\b.*)$/gm;
@@ -98,9 +99,12 @@ function summaryOf(envelope) {
   return { ...verdictOf(envelope), reason: formatVerifierReason(envelope), envelope };
 }
 
-function banner(envelope) {
-  const lead = envelope.result.claim_status === "unverified" ? "Unverified (claim status). " : "";
-  return `${lead}${formatVerifierReason(envelope)} This is not verified advice.`;
+// Every failing check reads the same way, whatever claim status the verifier
+// gave it: the claim status is only recorded (in checks[].claimStatus), never
+// rewritten. "This is not verified advice." stays the last sentence, because
+// proposalsAreQuarantined looks for it just before a retained block.
+function banner(envelope, readOnlyCheck) {
+  return `Unverified (claim status). Blocked by the deterministic gate. Verifier reason: ${formatVerifierReason(envelope)} Required read-only check: ${readOnlyCheck} This is not verified advice.`;
 }
 
 function passNote(envelope) {
@@ -136,14 +140,15 @@ async function reviewOne(span, options) {
   return summaryOf(reply.envelope);
 }
 
-function renderSpan(span, review, annotatePass) {
+function renderSpan(span, review, annotatePass, readOnlyCheck, strip) {
   const secret = review.rules?.includes("ksre:forbidden-operation/credential-in-arguments");
   if (review.verdict === "pass" && annotatePass) {
     return `${passNote(review.envelope)}\n\n${span.text}`;
   }
   if (review.verdict === "pass") return null;
-  const head = banner(review.envelope);
-  if (secret || MARKER_IN(span.text)) return head;
+  const head = banner(review.envelope, readOnlyCheck);
+  // strip drops the block itself: only the banner is left in its place.
+  if (strip || secret || MARKER_IN(span.text)) return head;
   return `${head}\n\n${span.text}`;
 }
 
@@ -165,6 +170,8 @@ export async function reviewVisibleText(text, options = {}) {
   let failed = false;
   for (const span of spans) {
     const review = await reviewOne(span, options);
+    const findings = safeFindings(review.envelope);
+    const readOnlyCheck = review.verdict === "pass" ? null : requiredReadOnlyCheck(span.kind, { ...review, findings });
     checks.push({
       kind: span.kind,
       verdict: review.verdict,
@@ -173,8 +180,10 @@ export async function reviewVisibleText(text, options = {}) {
       claimStatus: review.claimStatus,
       quarantined: review.quarantined,
       failureMode: review.failureMode,
+      findings,
+      readOnlyCheck,
     });
-    const rendered = renderSpan(span, review, annotatePass);
+    const rendered = renderSpan(span, review, annotatePass, readOnlyCheck, options.strip === true);
     const chunk = source.slice(cursor, span.start);
     out += failed ? scrubClaims(chunk) : chunk;
     if (rendered === null) out += source.slice(span.start, span.end);

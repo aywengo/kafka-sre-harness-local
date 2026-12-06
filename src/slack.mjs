@@ -327,6 +327,7 @@ async function draftMessage(message, conversation, options) {
   }, {
     config: options.config,
     noLlm: Boolean(options.noLlm),
+    maxRetries: options.maxRetries,
     llm: options.llm,
     now: options.now,
     execImpl: options.execImpl,

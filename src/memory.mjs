@@ -378,6 +378,24 @@ async function updateActionIndex(dir, month, at) {
   return index;
 }
 
+const VERIFIER_VERDICTS = new Set(["pass", "repair", "block", "escalate", "none"]);
+const VERIFIER_OUTCOMES = new Set(["verified", "repaired", "nothing-to-check", "fail-closed"]);
+
+function verifierRecord(value) {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return null;
+  const small = (number) => Number.isInteger(number) && number >= 0 && number <= 2;
+  if (!small(value.retries) || !small(value.maxRetries)) return null;
+  if (!VERIFIER_VERDICTS.has(value.initialVerdict) || !VERIFIER_VERDICTS.has(value.finalVerdict)) return null;
+  if (!VERIFIER_OUTCOMES.has(value.outcome)) return null;
+  return {
+    retries: value.retries,
+    maxRetries: value.maxRetries,
+    initial: value.initialVerdict,
+    final: value.finalVerdict,
+    outcome: value.outcome,
+  };
+}
+
 export async function appendAction(dir, fields, now = new Date()) {
   const entry = {
     at: now.toISOString(),
@@ -392,6 +410,10 @@ export async function appendAction(dir, fields, now = new Date()) {
   // otherwise, so older readers and older rows are unaffected.
   if (fields.schedule) entry.schedule = scrub(String(fields.schedule));
   if (fields.check) entry.check = scrub(String(fields.check));
+  // The verifier's repair record, when a model answer was checked. Only whole
+  // numbers and the fixed words are kept; anything else drops the field.
+  const verifier = verifierRecord(fields.verifier);
+  if (verifier) entry.verifier = verifier;
   const month = actionMonth(now);
   await appendLine(path.join(dir, "actions", month, "log.jsonl"), entry);
   await updateActionIndex(dir, month, entry.at);

@@ -793,6 +793,8 @@ The host must be `127.0.0.1`, `localhost`, `::1`, or a name ending in `.localhos
 
 Treat the Model section as a restatement. The sections above it are the facts. If a check was not run, the report says so.
 
+If the model's answer holds a command, config, or manifest, the loopback verifier checks it. On a `repair` verdict, the harness sends the verifier's findings back and asks the model once more. `--max-retries <0|1|2>` on `triage`, `health`, `tick`, and `slack` sets how many times (default 1, 0 turns retries off, anything else is refused before a model is called). `KAFKA_SRE_VERIFIER_MAX_RETRIES` sets the same for the Pi and Claude Code hooks. A block that still fails is replaced by a notice with a required read-only check. The last line of the Model section tells you what happened, for example `Verifier: initial repair, final pass, retries 1 of 1, outcome repaired.` A report with no such line had nothing to check. See [Repair loop](verifier.md#repair-loop).
+
 ### Several models, and choosing one
 
 With one model, the `LOCAL_LLM_*` variables above are all you need. To keep more than one and pick between them, list them in `config/llm.json` beside `clusters.json` (copy `config/llm.example.json`; it is gitignored once copied):

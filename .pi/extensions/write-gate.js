@@ -3,7 +3,9 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { enforceShell, enforceTool, listEnvironments } from "../../src/environments.mjs";
 import { verifyGatedCommand } from "../../src/verifier-execution.mjs";
+import { appendAction } from "../../src/memory.mjs";
 import { reviewVisibleText } from "../../src/verifier-proposals.mjs";
+import { freshRepairState, nextRepairStep, resolveMaxRetries, reviewFailureBanner, verificationSummary } from "../../src/verifier-repair.mjs";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../..");
 
@@ -113,6 +115,33 @@ export default function writeGate(pi, options = {}) {
     readFileImpl: options.readFileImpl,
   }));
 
+  // A reply the verifier asks to have repaired is sent back to the model as a
+  // follow-up message, at most maxRetries times per operator prompt. null (a
+  // refused setting) means none. The feedback texts sent and not yet seen back
+  // are remembered so the user message Pi echoes for one is not mistaken for a
+  // new operator prompt. Only a new operator prompt refills the budget.
+  const maxRetries = resolveMaxRetries({ maxRetries: options.maxRetries });
+  const memoryDir = options.memoryDir ?? path.resolve(process.env.KAFKA_SRE_MEMORY || path.join(root, "memory"));
+  let repairState = freshRepairState();
+  const sentFeedback = [];
+  const MAX_SENT_FEEDBACK = 4;
+
+  // A failed write never changes what the gate decides.
+  async function logRepair(record) {
+    if (!record) return;
+    try {
+      await appendAction(memoryDir, {
+        kind: "verifier-repair",
+        source: "pi",
+        ok: record.outcome === "repaired",
+        summary: verificationSummary(record),
+        verifier: record,
+      });
+    } catch {
+      // Not written.
+    }
+  }
+
   async function withVerifier(decision, command) {
     if (decision.action !== "allow" && decision.action !== "ask") return decision;
     let result;
@@ -158,6 +187,14 @@ export default function writeGate(pi, options = {}) {
   // After the assistant message is final, a command or config that did not
   // pass the verifier is rewritten so it is not shown as verified advice.
   pi.on("message_end", async (event) => {
+    if (event?.message?.role === "user") {
+      // Our own follow-up keeps the turn's state. Anything else is a new
+      // operator prompt and starts a new budget.
+      const echoed = sentFeedback.indexOf(assistantText(event.message));
+      if (echoed !== -1) sentFeedback.splice(echoed, 1);
+      else repairState = freshRepairState();
+      return undefined;
+    }
     if (event?.message?.role !== "assistant") return undefined;
     const text = assistantText(event.message);
     if (!text) return undefined;
@@ -166,11 +203,33 @@ export default function writeGate(pi, options = {}) {
       reviewed = await review(text);
     } catch {
       if (!/```|\bkubectl\b|\bhelm\b|\boc\b|\bkafka-[a-z0-9-]+\b|apiVersion/.test(text)) return undefined;
-      const refused = "Unverified (claim status). Verifier verdict repair. Claim status unverified. Quarantined. Violation codes: ksre:violation-category/verifier-failure. Rules: verifier:rule/evaluation-error. Failure mode malformed-reply. This is not verified advice.";
-      return { message: replaceAssistantText(event.message, refused) };
+      repairState = { ...repairState, closed: true };
+      return { message: replaceAssistantText(event.message, reviewFailureBanner()) };
     }
-    if (!reviewed || reviewed.text === text) return undefined;
-    if (!reviewed.checks?.some((check) => check.verdict !== "pass")) return undefined;
+    if (!reviewed) return undefined;
+    const canSend = typeof pi.sendUserMessage === "function";
+    let step = nextRepairStep(reviewed.checks, repairState, maxRetries, { canSend });
+    if (step.action === "repair") {
+      try {
+        const sent = pi.sendUserMessage(step.feedback.text, { deliverAs: "followUp" });
+        if (sent && typeof sent.then === "function") await sent;
+      } catch {
+        step = nextRepairStep(reviewed.checks, repairState, maxRetries, { canSend: false });
+      }
+    }
+    repairState = step.state;
+    if (step.action === "accept") {
+      await logRepair(step.record);
+      return undefined;
+    }
+    if (step.action === "repair") {
+      sentFeedback.push(step.feedback.text);
+      if (sentFeedback.length > MAX_SENT_FEEDBACK) sentFeedback.shift();
+      const note = `Kafka SRE verifier: repair attempt ${step.attempt} of ${maxRetries} was requested from the model.`;
+      return { message: replaceAssistantText(event.message, `${reviewed.text}\n\n${note}`) };
+    }
+    await logRepair(step.record);
+    if (reviewed.text === text) return undefined;
     return { message: replaceAssistantText(event.message, reviewed.text) };
   });
 }

@@ -10,7 +10,7 @@ uvx --from git+https://github.com/aywengo/kafka-sre-verifier-mcp@10e27be4af557d7
 
 The default is `http://127.0.0.1:8765`. `KAFKA_SRE_VERIFIER_URL` replaces it and must be `http` on `127.0.0.1`, `localhost`, or `::1`, with no user, password, or path. `KAFKA_SRE_VERIFIER_TIMEOUT_MS` is the wait, from 50 to 30000, default 3000. An empty value leaves the default. A URL that is not loopback is not called.
 
-If that process is down, Pi and Claude Code refuse the command. `node src/cli.mjs gate` does not call the verifier. It only prints the write-gate action. The CLI's own reads, including triage and health, do not call it either. A report does, when the model text or a proposal line contains a command, a manifest, or a config. `--no-llm` has no model text to check. OpenCode has no hook, so a suggestion there is not checked.
+If that process is down, Pi and Claude Code refuse the command. `node src/cli.mjs gate` does not call the verifier. It only prints the write-gate action. The CLI's own reads, including triage and health, do not call it either. A report does, when the model text or a proposal line contains a command, a manifest, or a config, and it may ask the model once more first (see [Repair loop](#repair-loop)). `--no-llm` has no model text to check. OpenCode has no hook, so a suggestion there is not checked.
 
 ## Tools
 
@@ -37,7 +37,7 @@ kafka-sre-ontology `0.3.0` at `a0c74966ec2e931f410a045b2c2f9f63d95a94c8`, bundle
 | What happened | Before a command runs | In a reply or a report |
 | --- | --- | --- |
 | Verdict `pass`, claim not `unverified`, no violations | The write gate's `allow` or `ask` stands | The text is left as it is |
-| `repair`, `block`, or `escalate` | `block`. The command does not run | Quarantine banner. Not verified advice |
+| `repair`, `block`, or `escalate` | `block`. The command does not run | A report may retry a `repair` first (see [Repair loop](#repair-loop)). What still fails gets the quarantine banner, with the required read-only check. Not verified advice |
 | Unknown ontology, bad digest, `0.2.0` | `block` | `repair`, claim `unverified` |
 | Timeout, unreachable, a status other than 200, or a reply that is not the envelope | `block` | `repair`, claim `unverified`, quarantined |
 | Secret, password, token, or a Secret manifest | `block`. The body is not sent | The body is omitted from the banner |
@@ -45,4 +45,53 @@ kafka-sre-ontology `0.3.0` at `a0c74966ec2e931f410a045b2c2f9f63d95a94c8`, bundle
 
 The write gate still runs first. `deny`, `redirect`, and `block` are unchanged and are not sent to the verifier. A read through `sudo` or `ssh` stays `allow` when it is a read. A mutation through those wrappers stays `deny`. A Secret stays `block`. Exit 0 is still only `allow`, and only from `gate`. The verifier does not add a sixth word.
 
+A command that is about to run is never retried. Anything short of a pass is still `block` there, in Pi (`tool_call`, `user_bash`) and in the Claude Code `PreToolUse` hook.
+
 A command that was not checked cannot be shown as verified. The chat hook rewrites it (Pi) or stops the turn (Claude Code) with the verdict, the claim status, and the violation codes. "Verified and safe to run" does not survive a failed check.
+
+## Repair loop
+
+A model answer in a report (triage, health, tick, slack, when a model is used) is checked as before. When the verifier's verdict on a command, config, or manifest in that answer is `repair`, the harness sends the verifier's structured findings back to the model, asks once more, and checks the new answer with the same deterministic verifier.
+
+`maxRetries` is 1 by default and can be 0, 1, or 2. Anything else is refused, never clamped: the CLI exits non-zero before a model is called. Set it with `--max-retries <0|1|2>` on `triage`, `health`, `tick`, and `slack`, or with `KAFKA_SRE_VERIFIER_MAX_RETRIES` (the hooks read only the variable). One answer costs at most 1 + `maxRetries` model calls. Each verifier call waits at most `KAFKA_SRE_VERIFIER_TIMEOUT_MS` (default 3000 ms, from 50 to 30000).
+
+| What happened | Retried? | Result |
+| --- | --- | --- |
+| `repair` the verifier itself gave, with no failure mode, not quarantined, no forbidden-operation or secret-exposure violation | Yes, up to `maxRetries` | The new answer is checked again |
+| `block` or `escalate` | No | Fail closed |
+| A credential or secret hit | No. Nothing is sent anywhere | Fail closed |
+| Timeout, unreachable, a status other than 200, or a reply that is not the envelope | No, even with retries left | Fail closed at once |
+| Several blocks in one answer, and any one cannot be retried | No block is retried | Fail closed |
+
+What goes back to the model is, for each failing block, its kind (command, config, or manifest), the verdict, and for each finding the violation code, the rule, the offending key or flag name, the `alternative` (the closest valid key or flag), and the `redirect_target` (the owning resource), when the verifier gave them. Each field is checked against the pinned output-schema pattern first and dropped if it does not match. The previous answer, the failing block's text, and the verifier's messages and explanations are not sent. Feedback that looks like it holds a credential is not sent, and then there is no retry.
+
+When a block still fails after the last retry, or was never eligible, the report drops it and puts one paragraph in its place:
+
+1. `Unverified (claim status).`
+2. `Blocked by the deterministic gate.`
+3. `Verifier reason:` the verdict, claim status, violation codes, and rules, exactly as before.
+4. `Required read-only check:` one fixed sentence.
+5. `This is not verified advice.`
+
+`Unverified (claim status)` describes the block as advice. The verifier's own claim status for its finding, for example `cited`, is still printed unchanged inside the verifier reason. `unverified` is still never a verdict.
+
+The read-only check sentence is written by the harness, not by the model and not by the verifier. For a config, it says to describe the current config and compare each key with the Kafka reference for the version in use. For a command, read the tool's built-in help and confirm each flag exists. For a manifest, read the live resource and its CRD schema. For a verifier failure, confirm the verifier answers on loopback and check again. For a credential, remove it and check again. When the verifier gave a redirect target, the sentence also names the owner the change belongs to.
+
+If the model does not answer the retry (down, timeout, empty), the first answer stays, with its block already replaced by the paragraph above.
+
+A report whose model text had something to check carries `verification`: `maxRetries`, `retries`, `initialVerdict`, `finalVerdict`, `outcome` (`verified`, `repaired`, or `fail-closed`), and `timeoutMs`. The Model section ends with one line such as `Verifier: initial repair, final pass, retries 1 of 1, outcome repaired.` The action log row (`memory/actions/<month>/log.jsonl`) gets a `verifier` object with `retries`, `maxRetries`, `initial`, `final`, and `outcome`. A verdict of `none` means the text had nothing left to check. A report made with `--no-llm`, with a model that did not answer, or with a model answer that has no command, config, or manifest in it has no such line and no such field.
+
+### In Pi and Claude Code
+
+The same idea applies per turn in the chat hooks. In the chat hooks the failing block stays under the banner as a quarantine, while a report drops the block.
+
+- Claude Code (the `Stop` hook, `scripts/claude-proposal.mjs`): a reply whose command, config, or manifest gets a retryable `repair` goes back to the session with the same structured findings, at most `KAFKA_SRE_VERIFIER_MAX_RETRIES` times per turn (default 1). After that, or for a block, escalate, secret, or a verifier that cannot be trusted, the hook asks for the quarantine as before and offers no further repair in that turn. The count is kept per session in `.state/verifier-repair/` (`KAFKA_SRE_REPAIR_STATE` moves it). If the count cannot be read or written, or the event has no session id, there are zero retries.
+- Pi (`message_end` in `.pi/extensions/write-gate.js`): the reply is replaced by the quarantined text, and one follow-up message with the findings is sent to the model (`pi.sendUserMessage` with `deliverAs: "followUp"`). The budget is per operator prompt: a reply that passes in between does not refill it, and only a new message from the operator starts a fresh budget. If Pi cannot send a follow-up, there are zero retries.
+
+Each settled outcome is one row in the action log with kind `verifier-repair`, and source `claude-code` or `pi`.
+
+### What does not change
+
+The write gate and its five words are unchanged. Exit 0 is still only `allow`, and only from `gate`. `node src/cli.mjs gate` still does not call the verifier. OpenCode has no hook, so nothing is checked or repaired there. No new verifier tool is registered: the five tools stay, and `lookup_fact_frames` is still not registered. The verifier commit and the ontology pin are unchanged.
+
+The pure parts (the cap, what may be retried, the structured feedback, the read-only check sentence, the record) are in `src/verifier-repair.mjs`. The loop is `summarizeWithRepair` in `src/llm.mjs`, and `src/triage.mjs` wires them.

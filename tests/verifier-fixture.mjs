@@ -31,6 +31,8 @@ function scripted(tool, gate, script) {
   body.result.quarantined = false;
   body.result.violations = script.violations;
   delete body.result.failure_mode;
+  // passEnvelope's details is {}. findings go there, as the live service does.
+  if (Array.isArray(script.findings)) body.details = { findings: script.findings };
   return body;
 }
 
@@ -48,11 +50,16 @@ export async function startFixture(script = { kind: "pass" }) {
         body = {};
       }
       requests.push({ url: req.url, body });
-      if (script.hang) return;
+      // script.sequence: request i (0-based, counted across every route) uses
+      // sequence[min(i, length - 1)]. A script in it may hang.
+      const current = Array.isArray(script.sequence) && script.sequence.length
+        ? script.sequence[Math.min(requests.length - 1, script.sequence.length - 1)]
+        : script;
+      if (current.hang) return;
       const name = String(req.url.split("?")[0]).replace("/v1/", "").replaceAll("-", "_");
       const tool = TOOLS.includes(name) ? name : "check_command";
       const gate = tool === "plan_diagnostics" ? "proposal" : (body.gate_context === "proposal" ? "proposal" : "tool-execution");
-      const chosen = script.only && script.only !== tool ? { kind: "pass" } : script;
+      const chosen = current.only && current.only !== tool ? { kind: "pass" } : current;
       const payload = chosen.kind === "pass" || !chosen.kind ? passEnvelope(tool, gate) : scripted(tool, gate, chosen);
       res.writeHead(200, { "content-type": "application/json" });
       res.end(JSON.stringify(payload));
