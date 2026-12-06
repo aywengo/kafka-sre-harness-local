@@ -102,6 +102,29 @@ test("the pinned service: what it answers to a Strimzi manifest, an invented fie
   }
 });
 
+// A file the line scanner would name a KafkaTopic and PyYAML reads as a v1 PersistentVolumeClaim, which the
+// pinned service passes. The scanner refuses it before the service is asked.
+const INDENTED_ROOT = [
+  "  apiVersion: v1", "  kind: PersistentVolumeClaim", "  metadata:", "    name: data-my-cluster-kafka-0", "    namespace: kafka",
+  "    annotations:", '      ? &a "k: y', "apiVersion: kafka.strimzi.io/v1beta2", "kind: KafkaTopic", "metadata:", "  name: orders", '  labels: x"',
+  "      : v", "  spec:", "    accessModes:", "      - ReadWriteOnce", "",
+].join("\n");
+
+test("the pinned service: a file with an indented root and a quote that swallows first-column lines is blocked before the service is asked", { timeout: 600000 }, async () => {
+  const service = await startPinnedVerifier();
+  try {
+    const result = await decide(service, { proposed: INDENTED_ROOT, base: null });
+    assert.equal(result.decision.word, "block");
+    assert.equal(result.decision.stage, "unreadable");
+    assert.equal(result.decision.verified, false);
+    assert.equal(result.decision.patch, null);
+    assert.equal(result.decision.verification, null);
+    assert.equal(result.calls.length, 0);
+  } finally {
+    service.stop();
+  }
+});
+
 test("reviewVisibleText today: a relayed YAML fence is checked as a live manifest and withheld, and a diff fence is not checked", { timeout: 600000 }, async () => {
   const service = await startPinnedVerifier();
   try {

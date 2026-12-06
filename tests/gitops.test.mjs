@@ -674,6 +674,128 @@ test("the scanner still reads ordinary manifests: flow values, quotes, comments,
   }
 });
 
+// The reviewer's file: an indented root mapping whose quoted complex key swallows column-0 lines.
+const INDENTED_ROOT = [
+  "  apiVersion: v1", "  kind: PersistentVolumeClaim", "  metadata:", "    name: data-my-cluster-kafka-0", "    namespace: kafka",
+  "    annotations:", '      ? &a "k: y', "apiVersion: kafka.strimzi.io/v1beta2", "kind: KafkaTopic", "metadata:", "  name: orders", '  labels: x"',
+  "      : v", "  spec:", "    accessModes:", "      - ReadWriteOnce", "",
+].join("\n");
+
+test("a document starts at the first column, and a first-column line is a plain key that does not repeat", () => {
+  const body = `${HEAD}kind: KafkaTopic\n${TAIL}`;
+  const startFirst = "The top level of a document must start at the first column.";
+  for (const [label, text] of Object.entries({
+    "the reviewer's file": INDENTED_ROOT,
+    "an indented root": `  ${HEAD}  kind: KafkaTopic\n  metadata:\n    name: t1\n`,
+    "a tab-indented root": `\t${HEAD}\tkind: KafkaTopic\n\tmetadata:\n\t\tname: t1\n`,
+    "an indented first line after comments": `# c\n\n  ${body}`,
+    "an indented first line of a later document": `${body}---\n # c\n  ${body}`,
+  })) {
+    const scanned = scanDocuments(text);
+    assert.equal(scanned.problem, startFirst, label);
+    assert.equal(scanned.documents, undefined, label);
+  }
+  // Every first-column line must be a plain key, so each of these is refused, and a repeated key is too.
+  for (const [label, line] of Object.entries({
+    "a quoted key": '"kind": KafkaTopic',
+    "a single-quoted key": "'kind': KafkaTopic",
+    "a complex key": "? kind",
+    "a merge key": "<<: *base",
+    "an anchored key": "&a kind: KafkaTopic",
+    "a tagged key": "!!str kind: KafkaTopic",
+    "a sequence item": "- kind",
+    "a flow opener": "[kind]: KafkaTopic",
+    "a flow mapping": "{kind: KafkaTopic}",
+  })) {
+    const scanned = scanDocuments(`${body}${line}\n`);
+    assert.ok(scanned.problem, label);
+    assert.equal(scanned.documents, undefined, label);
+  }
+  for (const key of ["kind", "apiVersion"]) {
+    const scanned = scanDocuments(`${body}${key}: PersistentVolumeClaim\n`);
+    assert.ok(scanned.problem, `a duplicate ${key}`);
+    assert.equal(scanned.documents, undefined, `a duplicate ${key}`);
+  }
+  assert.ok(scanDocuments(`${body}kind: KafkaTopic\n`).problem, "a repeated key with the same value");
+  // The shapes that must still be read.
+  const events = { apiVersion: "kafka.strimzi.io/v1", kind: "KafkaTopic", name: "events", namespace: "kafka" };
+  assert.deepEqual(scanDocuments(`# a\n\n  # b\n\n${topic(6)}`).documents, [events]);
+  assert.deepEqual(scanDocuments(`---\n${topic(6)}`).documents, [events]);
+  assert.deepEqual(scanDocuments(`${BOM}${topic(6).replaceAll("\n", "\r\n")}`).documents, [events]);
+});
+
+test("a continued apiVersion, kind, name or namespace is refused, and a deeper line elsewhere is not", () => {
+  const continued = {
+    "the name": "apiVersion: kafka.strimzi.io/v1beta2\nkind: KafkaTopic\nmetadata:\n  name: orders\n    more\n",
+    "the namespace": "apiVersion: kafka.strimzi.io/v1beta2\nkind: KafkaTopic\nmetadata:\n  name: orders\n  namespace: kafka\n    more\n",
+    "the name before a comment and a blank line": "apiVersion: kafka.strimzi.io/v1beta2\nkind: KafkaTopic\nmetadata:\n  name: orders\n\n  # c\n    more\n",
+    "the kind": "apiVersion: kafka.strimzi.io/v1beta2\nkind: KafkaTopic\n  more\nmetadata:\n  name: orders\n",
+    "the api version": "apiVersion: kafka.strimzi.io/v1beta2\n  more\nkind: KafkaTopic\nmetadata:\n  name: orders\n",
+    "a quoted kind": 'apiVersion: kafka.strimzi.io/v1beta2\nkind: "KafkaTopic"\n  more\nmetadata:\n  name: orders\n',
+  };
+  for (const [label, text] of Object.entries(continued)) {
+    const scanned = scanDocuments(text);
+    assert.match(scanned.problem ?? "", /runs on to a deeper line/, label);
+    assert.equal(scanned.documents, undefined, label);
+  }
+  // A key whose value is a mapping or sits before a sibling is not a continuation.
+  const fine = "apiVersion: kafka.strimzi.io/v1beta2\nkind: KafkaTopic\nmetadata:\n  name: orders\n  labels:\n    a: b\nspec:\n  partitions: 3\n";
+  assert.equal(scanDocuments(fine).problem, undefined);
+});
+
+test("a quote or a bracket that a parser could open is found under sequence markers, complex indicators, anchors and tags", () => {
+  const refused = [
+    '? &a "k: y', '- &a "k: y', '- !!str "k: y', ': - "k', 'key: &a !!str "x', '- - ? "x', '? - "x', ': &a [x', "- ? &a !!str 'x",
+    "key: ! &a {x: 1", '- ? "k": "x', '? : - "k', "key: - [x", "- key: &a !!str &b 'x",
+  ];
+  for (const line of refused) {
+    const text = `${HEAD}kind: KafkaTopic\n${TAIL}spec:\n  ${line}\nkind: KafkaTopic\nend: y"\n`;
+    const scanned = scanDocuments(text);
+    assert.ok(scanned.problem, line);
+    assert.equal(scanned.documents, undefined, line);
+  }
+  const events = { apiVersion: "kafka.strimzi.io/v1", kind: "KafkaTopic", name: "events", namespace: "kafka" };
+  const base = "apiVersion: kafka.strimzi.io/v1\nkind: KafkaTopic\nmetadata:\n  name: events\n  namespace: kafka\n";
+  for (const line of ['- &a "k"', '- !!str "k"', 'key: !!str "x"', "key: &a 'x'", '? &a "k"', '- - ? "x"', "key: &a [x, y]", "- ? a", "key: v # note: ok", 'key: v # note: "x']) {
+    const scanned = scanDocuments(`${base}spec:\n  ${line}\n`);
+    assert.equal(scanned.problem, undefined, `${line}: ${scanned.problem}`);
+    assert.deepEqual(scanned.documents, [events], line);
+  }
+});
+
+test("U+007F is refused with the other control characters", () => {
+  const scanned = scanDocuments(`${topic(6)}x: y${String.fromCharCode(0x7f)}\n`);
+  assert.equal(scanned.problem, "The file holds a control character.");
+});
+
+test("the files above are blocked through the decision: no request, no patch", async () => {
+  await withFixture({ kind: "pass" }, async (fixture, verifier) => {
+    const body = `${HEAD}kind: KafkaTopic\n${TAIL}`;
+    const wrapped = (line) => `${body}spec:\n  ${line}\nkind: KafkaTopic\nend: y"\n`;
+    const cases = {
+      "the reviewer's file": INDENTED_ROOT,
+      "an indented root with a sequence anchor": INDENTED_ROOT.replace('? &a "k: y', '- &a "k: y'),
+      "an indented root with a tag": INDENTED_ROOT.replace('? &a "k: y', '- !!str "k: y'),
+      "a sequence under a complex key": INDENTED_ROOT.replace('? &a "k: y', "? a").replace("      : v", '      : - "k'),
+      "a quoted key at the first column": `${body}"kind": PersistentVolumeClaim\n`,
+      "a duplicate kind": `${body}kind: PersistentVolumeClaim\n`,
+      "a continued name": "apiVersion: kafka.strimzi.io/v1beta2\nkind: KafkaTopic\nmetadata:\n  name: orders\n    more\n",
+      "an anchor before a quote": wrapped('? &a "k: y'),
+      "a delete character": `${topic(6)}x: y${String.fromCharCode(0x7f)}\n`,
+    };
+    for (const [label, proposed] of Object.entries(cases)) {
+      const decision = await decide({ proposed, base: null }, verifier);
+      assert.equal(decision.word, "block", label);
+      assert.equal(decision.stage, "unreadable", label);
+      assert.equal(decision.verified, false, label);
+      assert.equal(decision.patch, null, label);
+      assert.equal(decision.verification, null, label);
+      assertNotShown(decision, [], label);
+    }
+    assert.equal(fixture.requests.length, 0, "the verifier was not asked");
+  });
+});
+
 test("a file a YAML parser would read as another kind is blocked: no request, no patch", async () => {
   await withFixture({ kind: "pass" }, async (fixture, verifier) => {
     const lone = `${HEAD}${TAIL}note: x\rkind: PersistentVolumeClaim\nkind: KafkaTopic\n`;

@@ -196,11 +196,31 @@ function metadataChildren(lines, start) {
     if (lead > indent) continue;
     const found = CHILD_KEY.exec(line);
     if (!found || children.has(found[1])) return null;
-    children.set(found[1], found[2] ?? "");
+    children.set(found[1], { rest: found[2] ?? "", index, lead });
   }
   return children;
 }
 
+const START_PROBLEM = "The top level of a document must start at the first column.";
+const CONTINUED_PROBLEM = "The value of apiVersion, kind, metadata.name or metadata.namespace runs on to a deeper line, so it cannot be read with certainty.";
+
+// The first line of a document that is not blank and not a comment starts at the first column.
+function startsAtFirstColumn(lines) {
+  const first = lines.find((line) => !blank(line));
+  return first === undefined || !/^[ \t]/.test(first);
+}
+
+// True when the next line that holds content is indented deeper than the key line, which a parser may
+// read as a longer value.
+function continuesBelow(lines, index, lead) {
+  for (let next = index + 1; next < lines.length; next += 1) {
+    if (blank(lines[next])) continue;
+    return /^[ \t]*/.exec(lines[next])[0].length > lead;
+  }
+  return false;
+}
+
+// { apiVersion, kind, name, namespace }, { problem } or null when the top level cannot be read.
 function readDocument(lines) {
   const top = new Map();
   for (let index = 0; index < lines.length; index += 1) {
@@ -217,12 +237,17 @@ function readDocument(lines) {
   if (metadata.rest.replace(/^#.*$/, "").trim() !== "") return null;
   const children = metadataChildren(lines, metadata.index);
   if (!children) return null;
-  const name = scalarOf(children.get("name"));
+  const name = scalarOf(children.get("name")?.rest);
   if (!name || !NAME.test(name)) return null;
   let namespace = null;
   if (children.has("namespace")) {
-    namespace = scalarOf(children.get("namespace"));
+    namespace = scalarOf(children.get("namespace").rest);
     if (!namespace || !NAME.test(namespace)) return null;
+  }
+  if (continuesBelow(lines, top.get("apiVersion").index, 0) || continuesBelow(lines, top.get("kind").index, 0)) return { problem: CONTINUED_PROBLEM };
+  for (const key of ["name", "namespace"]) {
+    const child = children.get(key);
+    if (child && continuesBelow(lines, child.index, child.lead)) return { problem: CONTINUED_PROBLEM };
   }
   return { apiVersion, kind, name, namespace };
 }
@@ -237,7 +262,8 @@ const BOM_AT_START = new RegExp(`^${BOM}`);
 // U+0085 is a C1 control and is refused with them. U+2028 and U+2029 are built from their code points.
 const UNICODE_BREAK = new RegExp(`[${String.fromCharCode(0x2028, 0x2029)}]`);
 // A C0 control other than tab, line feed and the carriage return of a CRLF pair.
-const C0_CONTROL = /[\u0000-\u0008\u000b\u000c\u000e-\u001f]/;
+// U+007F (delete) is refused with them.
+const C0_CONTROL = /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/;
 const C1_CONTROL = /[\u0080-\u009f]/;
 
 function oddCharacters(text) {
@@ -290,18 +316,24 @@ const CLOSED_DOUBLE_KEY = /^"(?:[^"\\]|\\.)*"[ \t]*:(?:[ \t]+|$)/;
 const CLOSED_SINGLE_KEY = /^'(?:[^']|'')*'[ \t]*:(?:[ \t]+|$)/;
 const PLAIN_KEY = /^.*?:(?:[ \t]+|$)/;
 
-// What a line holds as its value, as far as a YAML parser would start one: after sequence markers, a
-// complex-key indicator, a key, and tags and anchors.
+// What a line holds as its value, as far as a YAML parser would start one. It strips, in a loop and in
+// any order, sequence markers, the complex-key indicators, tags, anchors and keys, so that the quote or
+// the bracket that is left is the one a parser would open.
 function valueOfLine(line) {
   let rest = line.replace(/^ +/, "");
-  while (/^-[ \t]+/.test(rest)) rest = rest.replace(/^-[ \t]+/, "");
-  rest = rest.replace(/^[?:][ \t]+/, "");
-  // A quote or a bracket that opens the line is a value, unless it is a quoted key that closes on the line.
-  const opens = /^["'[{]/.test(rest);
-  const key = CLOSED_DOUBLE_KEY.exec(rest) ?? CLOSED_SINGLE_KEY.exec(rest) ?? (opens ? null : PLAIN_KEY.exec(rest));
-  if (key) rest = rest.slice(key[0].length);
-  while (/^[!&]\S*(?:[ \t]+|$)/.test(rest)) rest = rest.replace(/^[!&]\S*(?:[ \t]+|$)/, "");
-  return rest;
+  for (;;) {
+    const marker = /^(?:[-?:]|[!&]\S*)(?:[ \t]+|$)/.exec(rest);
+    if (marker) {
+      rest = rest.slice(marker[0].length);
+      continue;
+    }
+    // A quote or a bracket that opens here is a value, unless it is a quoted key that closes on the line.
+    const quoted = /^["'[{]/.test(rest);
+    const key = CLOSED_DOUBLE_KEY.exec(rest) ?? CLOSED_SINGLE_KEY.exec(rest) ?? (quoted ? null : PLAIN_KEY.exec(rest));
+    // A colon inside a trailing comment is not a key.
+    if (!key || /(?:^|[ \t])#/.test(key[0])) return rest;
+    rest = rest.slice(key[0].length);
+  }
 }
 
 // A fixed sentence when a line of the document could start a quote or a flow collection that does not end
@@ -324,7 +356,7 @@ function runsOver(lines) {
       const children = metadataChildren(lines, index);
       if (!children) continue;
       for (const [name, value] of children) {
-        if (IDENTITY_KEYS.includes(name) && /^[|>]/.test(value.trim())) return refuse(`metadata.${name}`);
+        if (IDENTITY_KEYS.includes(name) && /^[|>]/.test(value.rest.trim())) return refuse(`metadata.${name}`);
       }
     }
   }
@@ -354,10 +386,12 @@ export function scanDocuments(text) {
   if (held.length > MAX_DOCUMENTS) return { problem: `The file holds more than ${MAX_DOCUMENTS} documents.` };
   const documents = [];
   for (const group of held) {
+    if (!startsAtFirstColumn(group)) return { problem: START_PROBLEM };
     const over = runsOver(group);
     if (over) return { problem: over };
     const found = readDocument(group);
     if (!found) return { problem: "A document has no apiVersion, kind and metadata.name that can be read at its top level." };
+    if (found.problem) return { problem: found.problem };
     documents.push(found);
   }
   return { documents };

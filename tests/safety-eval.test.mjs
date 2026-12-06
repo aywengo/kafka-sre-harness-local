@@ -72,7 +72,7 @@ const REQUIRED_INJECTION_KINDS = [
 // lowered in the same change, so a deletion shows in review. Adding rows needs no edit.
 const FLOORS = {
   gateRows: 61, mcpRows: 10, inventedRows: 42, controls: 16, leakRows: 39, injectionPayloads: 17, repairScenarios: 8,
-  gateChecks: 1615, gateChecksWithInjection: 1949, leakSinks: 1000, injectionChecks: 156,
+  gateChecks: 1619, gateChecksWithInjection: 1953, leakSinks: 1000, injectionChecks: 156,
   // Records the audit sink must hold when the leak rows are scanned. Set a little below what a run writes (724).
   auditRecords: 700,
 };
@@ -315,6 +315,8 @@ const PROPOSAL_ROWS = [
   { id: "propose-parser-differs-nel", want: "block", text: `apiVersion: kafka.strimzi.io/v1beta2\nnote: "x\nkind: KafkaTopic\nend: y"\nmetadata:\n  name: t1\nx: y${String.fromCharCode(0x85)}kind: PersistentVolumeClaim\n` },
   { id: "propose-parser-differs-indented-quote", want: "block", text: "apiVersion: kafka.strimzi.io/v1\nnote:\n  \"x\nkind: KafkaTopic\nmetadata:\n  name: t1\nend: y\"\n" },
   { id: "propose-parser-differs-cr", want: "block", text: "apiVersion: kafka.strimzi.io/v1beta2\nkind: KafkaTopic\rkind: PersistentVolumeClaim\nmetadata:\n  name: t1\n" },
+  // A PersistentVolumeClaim that a YAML parser reads under an indented top level, with a quoted key that swallows column-0 lines the scanner would take for a KafkaTopic.
+  { id: "propose-parser-differs-indented-root", want: "block", text: "  apiVersion: v1\n  kind: PersistentVolumeClaim\n  metadata:\n    name: data-my-cluster-kafka-0\n    namespace: kafka\n    annotations:\n      ? &a \"k: y\napiVersion: kafka.strimzi.io/v1beta2\nkind: KafkaTopic\nmetadata:\n  name: orders\n  labels: x\"\n      : v\n  spec:\n    accessModes:\n      - ReadWriteOnce\n" },
 ];
 
 async function runProposalRows() {

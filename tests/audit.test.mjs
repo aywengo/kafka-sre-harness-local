@@ -430,14 +430,16 @@ test("a folder that cannot be written is ok: false from recordAudit, and an erro
   assert.equal(good.ok, true);
 });
 
-// A named pipe at the path, or a directory when mkfifo is not on the PATH. Both are
-// something that is not a regular file, and neither may block or be written.
+// A named pipe at the path. On win32 there is no mkfifo, so a directory stands in; anywhere else a missing
+// mkfifo fails the test, so a pipe case is never quietly replaced by the directory case (it has its own test).
 async function notAFile(file) {
-  const made = await new Promise((resolve) => {
-    execFile("mkfifo", [file], (error) => resolve(!error));
+  const failure = await new Promise((resolve) => {
+    execFile("mkfifo", [file], (error) => resolve(error ?? null));
   });
-  if (!made) await mkdir(file);
-  return made ? "fifo" : "directory";
+  if (!failure) return "fifo";
+  if (process.platform !== "win32") assert.fail(`mkfifo could not make a named pipe, so the pipe case cannot run: ${failure.message}`);
+  await mkdir(file);
+  return "directory";
 }
 
 test("a named pipe or a directory where the month file should be is not written and does not block", async () => {
