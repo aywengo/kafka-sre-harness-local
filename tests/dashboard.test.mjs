@@ -2662,7 +2662,16 @@ test("Pi, Claude and OpenCode each have a button that is there only when configu
     assert.deepEqual(buttons(await page()), ["Mine", "Pi", "Claude", "Code"]);
     const code = await post({ agent: "opencode", environment: "stg", key: lines.key });
     assert.equal(code.status, 200, JSON.stringify(code.body));
-    assert.equal(calls[1][2].includes("&& opencode '--prompt' "), true, "OpenCode gets its prompt through its own flag");
+    const launcher = path.join(harness, "scripts", "opencode-safe.mjs");
+    assert.equal(calls[1][2].includes(`&& node '${launcher}' '--' '--prompt' \\"$(cat '`), true, "OpenCode starts through the launcher and gets its prompt through its own flag");
+    assert.equal(calls[1][2].includes("&& opencode "), false, "never the bare binary");
+
+    // A command in the file names the binary the launcher starts, and the launcher still runs first.
+    await writeFile(path.join(dir, "opencode.json"), JSON.stringify({ label: "Code", command: "opencode-nightly" }), "utf8");
+    assert.equal((await post({ agent: "opencode", environment: "stg", key: lines.key })).status, 200);
+    assert.equal(calls[2][2].includes(`&& node '${launcher}' '--opencode-bin' 'opencode-nightly' '--' '--prompt' \\"$(cat '`), true);
+    assert.equal(calls[2][2].includes("&& opencode-nightly "), false, "the named command is never run directly");
+    await writeFile(path.join(dir, "opencode.json"), JSON.stringify({ label: "Code" }), "utf8");
 
     // Switched off in its file, the button is gone and the route refuses.
     await writeFile(path.join(dir, "claude.json"), JSON.stringify({ enabled: false }), "utf8");

@@ -79,8 +79,12 @@ test("an agent preset fills in the command, arguments and folder, so the config 
   const claude = normalizeAgentConfig({}, AGENT_PRESETS.claude, { harnessDir: "/repo", preface: "Diagnose first.", home: HOME });
   assert.deepEqual([claude.label, claude.command, claude.args, claude.directory, claude.promptVia, claude.preface], ["Claude", "claude", [], "/repo", "argument", "Diagnose first."]);
   const code = normalizeAgentConfig({ label: "Code", directory: "~/work", args: ["--prompt", "--model", "x"] }, AGENT_PRESETS.opencode, { harnessDir: "/repo", home: HOME });
-  assert.deepEqual([code.label, code.command, code.args, code.directory], ["Code", "opencode", ["--prompt", "--model", "x"], "/Users/someone/work"]);
-  assert.deepEqual(normalizeAgentConfig({}, AGENT_PRESETS.opencode, { harnessDir: "/repo" }).args, ["--prompt"], "OpenCode takes its prompt with a flag");
+  const launcher = "/repo/scripts/opencode-safe.mjs";
+  assert.deepEqual([code.label, code.command, code.args, code.directory], ["Code", "node", [launcher, "--", "--prompt", "--model", "x"], "/Users/someone/work"], "OpenCode always starts through the launcher, and its own arguments follow --");
+  assert.deepEqual(normalizeAgentConfig({}, AGENT_PRESETS.opencode, { harnessDir: "/repo" }).args, [launcher, "--", "--prompt"], "OpenCode takes its prompt with a flag");
+  const nightly = normalizeAgentConfig({ command: "opencode-nightly" }, AGENT_PRESETS.opencode, { harnessDir: "/repo" });
+  assert.deepEqual([nightly.command, nightly.args], ["node", [launcher, "--opencode-bin", "opencode-nightly", "--", "--prompt"]], "a command names the binary the launcher starts, never one that runs directly");
+  assert.throws(() => normalizeAgentConfig({ command: "a; rm -rf /" }, AGENT_PRESETS.opencode, { harnessDir: "/repo" }), /no spaces or shell characters/);
   assert.equal(normalizeAgentConfig({ enabled: false }, AGENT_PRESETS.claude, { harnessDir: "/repo" }), null);
   assert.throws(() => normalizeAgentConfig({ command: "a b" }, AGENT_PRESETS.claude, { harnessDir: "/repo" }), /no spaces or shell characters/);
   assert.throws(() => normalizeAgentConfig([], AGENT_PRESETS.claude), /must be an object/);

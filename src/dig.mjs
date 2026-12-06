@@ -2,6 +2,7 @@ import { execFile } from "node:child_process";
 import { mkdir, readFile, readdir, stat, unlink, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 
 const execFileAsync = promisify(execFile);
@@ -22,7 +23,8 @@ export const DEFAULT_PREFACE = [
 
 const PROMPT_VIA = ["argument", "clipboard"];
 // An executable by name or path. Anything a shell would read as syntax is out.
-const COMMAND = /^[A-Za-z0-9_][A-Za-z0-9_./-]*$/;
+export const COMMAND = /^[A-Za-z0-9_][A-Za-z0-9_./-]*$/;
+const HARNESS_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const PROMPT_KEEP_MS = 7 * 24 * 3600 * 1000;
 
 export function expandHome(value, home = os.homedir()) {
@@ -81,7 +83,10 @@ export function buttonLabel(value, fallback) {
 // ones that apply to it.
 export const AGENT_PRESETS = {
   claude: { label: "Claude", file: "claude.json", command: "claude", args: [] },
-  opencode: { label: "OpenCode", file: "opencode.json", command: "opencode", args: ["--prompt"] },
+  // A preset with a launcher never runs its command directly. The button runs
+  // `node <launcher> [--opencode-bin <command>] -- <args>`, and the launcher
+  // starts the command only after its checks pass.
+  opencode: { label: "OpenCode", file: "opencode.json", command: "opencode", args: ["--prompt"], launcher: "scripts/opencode-safe.mjs" },
 };
 
 export function normalizeAgentConfig(value, preset, { harnessDir = "", preface, home = os.homedir() } = {}) {
@@ -94,7 +99,12 @@ export function normalizeAgentConfig(value, preset, { harnessDir = "", preface, 
     preface,
     ...value,
   }, home);
-  return { ...config, label: buttonLabel(value.label, preset.label) };
+  const label = buttonLabel(value.label, preset.label);
+  if (!preset.launcher) return { ...config, label };
+  // config.command was checked above, so it is safe to hand on as a plain argument.
+  const launcher = path.resolve(harnessDir || HARNESS_ROOT, preset.launcher);
+  const named = value.command === undefined ? [] : ["--opencode-bin", config.command];
+  return { ...config, label, command: "node", args: [launcher, ...named, "--", ...config.args] };
 }
 
 export async function loadAgentConfig(file, preset, options = {}) {

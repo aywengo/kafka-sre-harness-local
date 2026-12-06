@@ -1,0 +1,210 @@
+import { constants } from "node:fs";
+import { access, chmod, lstat, mkdir, readFile, readdir, realpath, stat, unlink, writeFile } from "node:fs/promises";
+import path from "node:path";
+import { shellQuote } from "./dig.mjs";
+import { enforceArgv, listEnvironments } from "./environments.mjs";
+import { verifyGatedCommand } from "./verifier-execution.mjs";
+
+// The boundary around OpenCode. OpenCode has no hook this repository can rely on
+// to stop a tool call, so the boundary is a launcher that refuses to start it
+// unless every check passes, and a directory of shims first on PATH. A shim runs
+// the same policy Pi and Claude Code call and starts the real binary only when
+// the answer is allow and the verifier passes. Everything here fails closed.
+
+// The same text scripts/claude-gate.mjs gives when the verifier call itself fails.
+const VERIFIER_FAILURE = "Verifier verdict block. Claim status unverified. Violation codes: ksre:violation-category/verifier-failure. Rules: verifier:rule/evaluation-error. Failure mode malformed-reply.";
+
+const ALWAYS_SHIMMED = ["kubectl", "oc", "helm"];
+const KAFKA_TOOL = /^kafka-[a-z0-9-]+(?:\.sh)?$/;
+const SHIM_NAME = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
+
+// ---- the environments file ---------------------------------------------------------------------------
+
+export async function checkEnvironmentConfig(configFile) {
+  let text;
+  try {
+    text = await readFile(configFile, "utf8");
+  } catch (error) {
+    if (error?.code === "ENOENT") return { ok: false, reason: `The environments file ${configFile} does not exist. OpenCode runs only against a file that says every environment is read-only.` };
+    return { ok: false, reason: `The environments file ${configFile} could not be read.` };
+  }
+  let environments;
+  try {
+    environments = listEnvironments(JSON.parse(text));
+  } catch (error) {
+    return { ok: false, reason: `The environments file ${configFile} is not usable: ${error?.message || "it is invalid"}` };
+  }
+  if (environments.length === 0) return { ok: false, reason: `The environments file ${configFile} holds no environment, so there is nothing that says read-only.` };
+  const open = environments.filter((env) => env.trust !== "read-only");
+  if (open.length > 0) {
+    return { ok: false, reason: `OpenCode runs only when every environment is read-only. Not read-only: ${open.map((env) => `${env.name} (${env.trust})`).join(", ")}.` };
+  }
+  return { ok: true, environments };
+}
+
+// ---- the committed OpenCode project config -----------------------------------------------------------
+
+const EXTRA_CONFIGS = ["opencode.jsonc", path.join(".opencode", "opencode.json"), path.join(".opencode", "opencode.jsonc")];
+
+function holdsAsk(rules, action) {
+  return rules.some((rule, index) => {
+    if (rule.action !== action || rule.resource !== "*" || (rule.effect !== "ask" && rule.effect !== "deny")) return false;
+    return !rules.slice(index + 1).some((later) => later.effect === "allow" && (later.action === action || later.action === "*"));
+  });
+}
+
+export async function checkOpenCodePolicy(root) {
+  const file = path.join(root, "opencode.json");
+  let text;
+  try {
+    text = await readFile(file, "utf8");
+  } catch {
+    return { ok: false, reason: `${file} is missing or unreadable. It holds the rule that makes OpenCode ask before it runs a command or edits a file.` };
+  }
+  let config;
+  try {
+    config = JSON.parse(text);
+  } catch {
+    return { ok: false, reason: `${file} is not valid JSON.` };
+  }
+  const rules = config?.permissions;
+  if (!Array.isArray(rules) || rules.some((rule) => !rule || typeof rule !== "object" || Array.isArray(rule))) {
+    return { ok: false, reason: `${file} needs "permissions" to be a list of rule objects.` };
+  }
+  for (const action of ["shell", "edit"]) {
+    if (!holdsAsk(rules, action)) {
+      return { ok: false, reason: `${file} must ask or deny every "${action}" call: a rule with resource "*" and effect "ask" or "deny", and no later rule that allows "${action}" or "*".` };
+    }
+  }
+  for (const extra of EXTRA_CONFIGS) {
+    try {
+      await lstat(path.join(root, extra));
+      return { ok: false, reason: `${path.join(root, extra)} exists. OpenCode may let it override opencode.json, and it is not checked here. Remove it.` };
+    } catch (error) {
+      if (error?.code !== "ENOENT") return { ok: false, reason: `${path.join(root, extra)} could not be checked.` };
+    }
+  }
+  return { ok: true, reason: "" };
+}
+
+// ---- the OpenCode version ----------------------------------------------------------------------------
+
+// The permissions rule list is the V2 schema, so only a major version of 2 or more is accepted.
+export function checkOpenCodeVersion(text) {
+  const match = /^(?:opencode\s+)?v?(\d+)\.(\d+)\.(\d+)(?:[-+][0-9A-Za-z.+-]*)?$/i.exec(String(text ?? "").trim());
+  if (!match) return { ok: false, reason: "The OpenCode version could not be read from its --version output.", version: null };
+  const version = `${match[1]}.${match[2]}.${match[3]}`;
+  if (Number(match[1]) < 2) return { ok: false, reason: `OpenCode ${version} is too old. The boundary needs OpenCode 2 or later, whose project config uses the permissions rule list.`, version };
+  return { ok: true, reason: "", version };
+}
+
+// ---- the gate ----------------------------------------------------------------------------------------
+
+// The decision for one command that is already a list of words. The environments
+// file is read again on every call, so a file edited mid-session fails closed.
+// The verifier is given the same list the gate saw: no word is quoted back into
+// a string, because re-quoting is where a bypass would hide.
+export async function gateArgv(argv, { configFile, now = new Date(), verify } = {}) {
+  const verifyArgv = verify ?? ((words) => verifyGatedCommand(words, { gateContext: "tool-execution" }));
+  if (!Array.isArray(argv) || argv.length === 0 || argv.some((word) => typeof word !== "string")) {
+    return { run: false, word: "block", reason: "The command could not be read, so it was not run.", source: "gate" };
+  }
+  const loaded = await checkEnvironmentConfig(configFile);
+  if (!loaded.ok) return { run: false, word: "block", reason: loaded.reason, source: "config" };
+
+  const decision = enforceArgv(argv, loaded.environments, { now });
+  if (decision.action !== "allow") {
+    const word = decision.action;
+    const reason = word === "ask" ? `${decision.reason} An ask cannot be put to the operator here, so it was refused.` : decision.reason;
+    return { run: false, word, reason, source: "gate" };
+  }
+
+  let review;
+  try {
+    review = await verifyArgv(argv);
+  } catch {
+    return { run: false, word: "block", reason: VERIFIER_FAILURE, source: "verifier" };
+  }
+  if (review?.checked && !review.execute) return { run: false, word: "block", reason: review.reason, source: "verifier" };
+  return { run: true, word: "allow", reason: decision.reason ?? "", source: review?.checked ? "verifier" : "gate" };
+}
+
+// ---- the shims ---------------------------------------------------------------------------------------
+
+async function isExecutableFile(file) {
+  try {
+    if (!(await stat(file)).isFile()) return false;
+    await access(file, constants.X_OK);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function pathEntries(pathValue) {
+  return String(pathValue ?? "").split(path.delimiter).filter((entry) => entry !== "");
+}
+
+export async function shimNames(pathValue) {
+  const names = new Set(ALWAYS_SHIMMED);
+  for (const dir of pathEntries(pathValue)) {
+    let entries;
+    try {
+      entries = await readdir(dir);
+    } catch {
+      continue;
+    }
+    for (const name of entries) {
+      if (!KAFKA_TOOL.test(name) || name.startsWith("kafka-sre")) continue;
+      if (await isExecutableFile(path.join(dir, name))) names.add(name);
+    }
+  }
+  return [...names].sort();
+}
+
+// One small sh file per name. Every baked-in path is single-quoted, and the
+// arguments are passed on as they came ("$@"), never joined or split again.
+export async function writeShims(dir, names, { node, runner }) {
+  const wanted = [...new Set(names)];
+  for (const name of wanted) {
+    if (!SHIM_NAME.test(name)) throw new Error(`"${name}" cannot be a shim name.`);
+  }
+  await mkdir(dir, { recursive: true, mode: 0o700 });
+  for (const name of wanted) {
+    const file = path.join(dir, name);
+    await writeFile(file, `#!/bin/sh\nexec ${shellQuote(node)} ${shellQuote(runner)} ${shellQuote(dir)} ${shellQuote(name)} "$@"\n`, { mode: 0o755 });
+    await chmod(file, 0o755);
+  }
+  for (const name of await readdir(dir)) {
+    if (wanted.includes(name)) continue;
+    try {
+      const info = await lstat(path.join(dir, name));
+      if (info.isFile() || info.isSymbolicLink()) await unlink(path.join(dir, name));
+    } catch {
+      // Already gone.
+    }
+  }
+}
+
+async function realOrResolved(target) {
+  try {
+    return await realpath(target);
+  } catch {
+    return path.resolve(target);
+  }
+}
+
+// The first executable called `name` on PATH that is not in the shim directory.
+export async function findReal(name, pathValue, shimDir) {
+  if (!SHIM_NAME.test(String(name))) return null;
+  const shims = await realOrResolved(shimDir);
+  for (const entry of pathEntries(pathValue)) {
+    const dir = path.resolve(entry);
+    if ((await realOrResolved(dir)) === shims) continue;
+    const candidate = path.join(dir, name);
+    if (!(await isExecutableFile(candidate))) continue;
+    if (path.dirname(await realOrResolved(candidate)) === shims) continue;
+    return candidate;
+  }
+  return null;
+}
