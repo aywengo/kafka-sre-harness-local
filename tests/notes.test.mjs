@@ -164,20 +164,20 @@ test("a note promoted to a decision or to a skill idea is marked, with a pointer
 
 test("notes are listed with their state and what became of them, and memory show shows the current ones", async () => {
   const memory = await dir();
-  await addAgentNote(memory, "Current note.", T0, { environment: "stg", until: "2026-11-30" });
+  await addAgentNote(memory, "Current note.", T0, { environment: "stg", until: "2099-12-31" });
   await addAgentNote(memory, "Put away.", at("2026-11-26T09:01:00.000Z"));
   await addAgentNote(memory, "Gone by itself.", at("2026-11-20T09:01:00.000Z"), { until: "2026-11-22" });
   const notes = await readNotes(memory, T0);
   await appendNoteEvent(memory, notes[1].id, { action: "archive", reason: "wrong" }, T0);
   const all = await readNotes(memory, T0);
   const lines = formatNotes(all).join("\n");
-  assert.match(lines, /[0-9a-f]{10}  2026-11-26 \[stg\]  open until 2026-11-30\n    Current note\./);
+  assert.match(lines, /[0-9a-f]{10}  2026-11-26 \[stg\]  open until 2099-12-31\n    Current note\./);
   assert.match(lines, /archived: wrong\n    Put away\./);
   assert.match(lines, /expired 2026-11-22\n    Gone by itself\./);
   assert.deepEqual(formatNotes([]), ["(none)"]);
 
   const shown = await showMemory(memory, 20);
-  assert.match(shown, /## Agent\n\n[0-9a-f]{10}  2026-11-26 \[stg\]  open until 2026-11-30\n    Current note\./);
+  assert.match(shown, /## Agent\n\n[0-9a-f]{10}  2026-11-26 \[stg\]  open until 2099-12-31\n    Current note\./);
   assert.equal(shown.includes("Put away."), false, "a note put away is not in what is shown");
   assert.match(shown, /2 more notes are expired, archived or promoted: node src\/cli\.mjs memory notes --state all/);
 });
