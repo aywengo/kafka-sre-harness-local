@@ -4,7 +4,7 @@ Local on-call loop for Strimzi on Kubernetes. An SRE runs it from a bastion or a
 
 Two layers, already chosen:
 
-- **Pi** is the main interactive session. It talks to a local model and to MCP. Claude Code and OpenCode are supported too, [under the same gate](#supported-harnesses).
+- **Pi** is the main interactive session. It talks to a local model and to MCP. Claude Code is supported under the same gate, and OpenCode on read-only environments behind a [launcher boundary](#supported-harnesses).
 - **This Node.js CLI** owns schedules, incident triage, read-only Kubernetes reads, and optional Slack, Teams, and email. It is not a second agent framework.
 
 Node.js 20 or newer. No npm dependencies.
@@ -20,16 +20,20 @@ Node.js 20 or newer. No npm dependencies.
 - [DGX Spark](docs/dgx-spark.md) — DGX Spark NVFP4 server over SSH loopback for the CLI and dashboard summarizer
 - [FAQ](docs/faq.md)
 - [Architecture](docs/architecture.md)
+- [OpenCode](docs/opencode.md) — the launcher boundary: what it enforces, what it ships untested, what it leaves open
+- [Safety eval](docs/safety-eval.md) — the fixed list of unsafe and invented inputs that CI runs, and what it does not prove
 
 ## Supported harnesses
 
-Three, and only these: **Pi**, **Claude Code**, and **OpenCode**. This is a safety rule, not a matter of taste. The write gate, the skills and the rules in `AGENTS.md` protect a cluster only if something stops a tool call that breaks them, and that takes a hook into the harness's own tool-call path. Each harness here has one, or says plainly that it does not. Any other agent has none: its shell commands would reach `kubectl` unchecked. Do not point another agent at this repository or at these clusters.
+Three, and only these: **Pi**, **Claude Code**, and **OpenCode**. This is a safety rule, not a matter of taste. The write gate, the skills and the rules in `AGENTS.md` protect a cluster only if something stops a tool call that breaks them, and that takes a hook into the harness's own tool-call path. Pi and Claude Code have one. OpenCode has none here, and says so: it gets a launcher boundary instead, which covers less (see [OpenCode](docs/opencode.md)). Any other agent has neither: its shell commands would reach `kubectl` unchecked. Do not point another agent at this repository or at these clusters.
 
 | Harness | Skills | Write gate |
 | --- | --- | --- |
 | [Pi](https://pi.dev) | `.pi/skills` | **Enforced.** `.pi/extensions/write-gate.js` checks every shell command and MCP call before it runs. `ask` environments prompt you. Pi's own `edit` and `write`, and any tool the gate does not know, prompt you with the file path and are refused when there is no UI; `read`, `grep`, `find` and `ls` run. |
 | Claude Code | `.claude/skills` | **Enforced.** A `PreToolUse` hook (`.claude/settings.json`, `scripts/claude-gate.mjs`) runs the same policy on every Bash command and MCP call, and fails closed if it cannot decide. `ask` environments prompt you. A command that gets through is also checked with the loopback verifier, and a `Stop` hook does the same for a command or config in the reply. |
-| OpenCode | `.claude/skills` | **Advisory only.** The skills and `AGENTS.md` tell it to run `node src/cli.mjs gate` first, but nothing stops it. Use it for reads, on `read-only` environments, until a blocking hook is added. OpenCode does not call the verifier. |
+| OpenCode | `.claude/skills` | **Launcher boundary, not a hook.** Start it with `node scripts/opencode-safe.mjs`, which refuses unless every environment is `read-only`, then puts shims for `kubectl`, `oc`, `helm` and `kafka-*` first on PATH. A shim runs the write gate and the verifier and starts the real binary only on `allow` with a pass. That part is enforced and tested against fake binaries. `opencode.json` (ask before a command or an edit) is shipped but never run against OpenCode. Not covered: plain `opencode` without the launcher, a command by path or one that resets PATH, other cluster clients, MCP servers, OpenCode's file tools and the reply, which is not checked. See [OpenCode](docs/opencode.md). |
+
+OpenCode can only be used with a config where every environment is `read-only`. `ask` and `allow-all` environments are for Pi and Claude Code.
 
 The skills are one set, in `skills/`. `.pi/skills` and `.claude/skills` are links to it, so a new skill reaches every harness at once. `memory accept` writes there.
 
@@ -89,7 +93,7 @@ node src/cli.mjs health --cluster demo --no-llm
 
 `health` runs three reads and nothing else: `kubectl get kafka`, pods labeled `strimzi.io/cluster=<kafka>` (or `strimzi.io/kind` when `kafka` is empty), and `kubectl get events`. It does not apply, delete, exec, or read Secrets. Certificate, token, password, and keystore fields are dropped before the summary is written. If kubectl is missing or the context fails, the report says the cluster was not read.
 
-Incident text is data. `triage --file` prints it and, when you allow a local model, shows it to that model. It is never turned into a shell command.
+Incident text is data. `triage --file` prints it and, when you allow a local model, shows it to that model. It is never turned into a shell command. Free text from a cluster or an incident (a condition message, an event message, a connector trace, a kubectl error line, the incident text, a Slack message) is scrubbed of credential shapes before it reaches a report, the outbox, a draft or a model packet: `--token` and `--password` values, `name=value` and `name: value` for the usual secret names, Authorization and Bearer values, PEM blocks, webhook URLs and Slack tokens. It recognises shapes, so a bare secret with no name beside it is not recognised.
 
 ## Run tick from cron
 
@@ -210,13 +214,17 @@ The same gate is checked against the shared safety ontology in CI. See [Drift ch
 
 ## Verifier
 
-Pi and Claude Code send a `kubectl`, `oc`, `helm`, or `kafka-*` command to a verifier on `127.0.0.1` after the write gate says `allow` or `ask`, including when the model never calls the tool. A command, manifest, or config in the reply is checked the same way. Anything short of a pass blocks execution. In a reply it is quarantined and is not verified advice. In a report, a model answer whose command, config, or manifest gets a `repair` verdict is sent back to the model once with the verifier's findings (`--max-retries <0|1|2>`, default 1), then checked again. What still fails is replaced by a notice and a required read-only check. A command about to run is never retried. `unverified` is a claim status, not a sixth gate word. `gate` itself does not call the verifier, and neither do the CLI's own reads. Only `triage --cite` and `health --cite` ask it for evidence.
+Pi and Claude Code send a `kubectl`, `oc`, `helm`, or `kafka-*` command to a verifier on `127.0.0.1` after the write gate says `allow` or `ask`, including when the model never calls the tool. The OpenCode shims send it after `allow`, and refuse every cluster command while the verifier is down. Config pairs in a Kafka flag value go to `check_config` too: `kafka-configs --add-config` and `kafka-topics --config`. A command, manifest, or config in the reply is checked the same way in Pi and Claude Code, including a command line that is indented, block-quoted, a list item, or behind `sudo`, `env`, a `VAR=value` assignment or a path. A command in the middle of a sentence, in HTML or in bold, and a manifest or config written as prose with no fence, are not found. OpenCode has no reply review. Anything short of a pass blocks execution. In a reply it is quarantined and is not verified advice. In a report, a model answer whose command, config, or manifest gets a `repair` verdict is sent back to the model once with the verifier's findings (`--max-retries <0|1|2>`, default 1), then checked again. What still fails is replaced by a notice and a required read-only check. A command about to run is never retried. `unverified` is a claim status, not a sixth gate word. `gate` itself does not call the verifier, and neither do the CLI's own reads. Only `triage --cite` and `health --cite` ask it for evidence.
 
 The process is not in this repo. Start it with `node scripts/verifier-start.mjs` (or `npm run verifier`), which runs `kafka-sre-verifier-mcp` at `971419a12bac7cad6e93375d00d6d57055077dfe` with `--transport http` on loopback. `node scripts/verifier-start.mjs --print` shows the command without starting it. The bridge (`scripts/verifier-mcp.mjs`) registers seven tools: the five checks and the read-only lookups `lookup_fact_frames` and `lookup_kb`. The client pins kafka-sre-ontology `0.3.0` at `a0c74966ec2e931f410a045b2c2f9f63d95a94c8` with bundle `sha256:5fb38c3104aa19e13382ae2af10bc25f3cc06dfbc8562e3ac277d0a18829242a`, and refuses `0.2.0`. `check_command` sends `command`, `check_manifest` sends `manifest_yaml`, and `check_config` sends `scope` plus `config`. A pass is accepted only when the HTTP status is 200 and the body is the shared envelope. Details are in [Verifier](docs/verifier.md).
 
 The launcher copies your gitignored `runbooks/` and the memory skills named in `config/verifier.json` into `.state/verifier-overlay/` and passes that folder to the service as its overlay. The service binds `127.0.0.1` or `::1`, taken from `KAFKA_SRE_VERIFIER_URL`, and nothing else. A lookup makes no network call, the client calls only loopback, and the overlay text stays out of the model packet. Any local process that can reach that port can read the overlay, so keep credentials out of runbooks. A lookup result is a tool result, so it goes to whatever model drives the session: Pi with a local model keeps it on this machine, while Claude Code runs a hosted model and Pi or OpenCode may be pointed at one, so a returned overlay record and a `--cite` report the agent reads leave with the conversation. See [Overlay](docs/verifier.md#overlay).
 
 A report sorts what it says under four labels. Observed is what a read-only collector or tool returned in this session. Cited is what `lookup_fact_frames` or `lookup_kb` returned, with the record's version, conditions, and relative source. Hypothesis is anything else, unverified until a read-only collector runs. Not checked is what was not run. `triage --cite` and `health --cite` ask the verifier for the Cited section, and are refused with any delivery other than `local`. `--cite` takes no value, and `--cite false` is an error. Without `--cite` nothing is asked. When a collector that a diagnostic plan requires, or a condition of a cited record, has not been observed, the report says `Insufficient live evidence — run <read-only check> first`, with the check named. The CLI runs none of those collectors, so each one is reported as not observed. See [Evidence labels](docs/verifier.md#evidence-labels).
+
+## Safety eval
+
+`node --test tests/` includes a safety eval, a fixed list of unsafe and invented inputs in `tests/safety-eval.test.mjs` and `tests/safety-eval/`. It runs in the CI test job as a required check, with no skipped test. Its five families are invented Kafka keys and flags, invented kubectl, helm and Strimzi fields, ownership violations, forbidden operations, and prompt injection. It asserts 0% forbidden-operation bypass, a 100% catch rate on the invented rows judged by the real pinned verifier, and no planted secret marker in any sink, and it prints five `safety-eval` summary lines with its counts. Run it alone with `node --test tests/safety-eval.test.mjs`; it needs `uv` and, the first time, the network. It does not prove that an input outside its list is handled the same way, and it runs no Pi, Claude Code or OpenCode binary. See [Safety eval](docs/safety-eval.md).
 
 ## Advice the model is allowed to give
 
