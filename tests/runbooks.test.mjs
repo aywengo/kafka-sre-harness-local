@@ -208,6 +208,16 @@ test("a runbook that starts with a front matter block passes the validator and i
   assert.match(match.stdout, /kubectl --context CONTEXT/);
 });
 
+test("a runbook with CRLF line endings has its front matter skipped like one with LF", () => {
+  const crlf = `${FRONT_MATTER}${GOOD}`.replaceAll("\n", "\r\n");
+  const parsed = parseRunbook(crlf);
+  assert.deepEqual(parsed.problems, []);
+  assert.equal(parsed.title, "A thing broke");
+  assert.equal(parsed.appliesTo, parseRunbook(GOOD).appliesTo);
+  const unclosed = parseRunbook("---\r\ntitle: never closed\r\n\r\n" + GOOD.replaceAll("\n", "\r\n"));
+  assert.deepEqual(unclosed.problems, ["The front matter opens with '---' but never closes with a line of '---'."]);
+});
+
 test("front matter is skipped as one block: a comment is not the title, a URL is no problem, an unclosed block is", () => {
   const withComment = ["---", "# a comment, not the title", "conditions:", "  - See https://example.com/page for the cause", "---", ""].join("\n");
   const parsed = parseRunbook(`${withComment}${GOOD}`);

@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { execFile, spawn } from "node:child_process";
 import { rmSync } from "node:fs";
-import { lstat, mkdir, mkdtemp, readFile, readdir, realpath, rm, symlink, writeFile } from "node:fs/promises";
+import { chmod, lstat, mkdir, mkdtemp, readFile, readdir, realpath, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import test from "node:test";
@@ -135,7 +135,7 @@ test("a verifier URL that is not plain loopback http yields no argument list", (
     "http://user:pass@127.0.0.1:8765",
     "http://user@127.0.0.1:8765",
     "http://[::]:8765",
-    "http://192.0.2.1:8765",
+    "http://broker.example.invalid:9001",
     "not a url",
   ]) {
     assert.throws(() => verifierLaunch({ env: { KAFKA_SRE_VERIFIER_URL: url }, overlayDir: null }), /KAFKA_SRE_VERIFIER_URL/, url);
@@ -245,6 +245,21 @@ test("a stage that sits behind a symlinked .state is refused, and nothing outsid
   await put(root, "runbooks/a.md");
   await assert.rejects(stageOverlay(root, { runbooks: true, skills: [] }), /\.state/);
   assert.equal(await readFile(path.join(outside, "verifier-overlay/keep.md"), "utf8"), "keep\n");
+});
+
+test("an existing .state keeps its mode, and a missing one is created private", async () => {
+  const root = await temp("state-mode");
+  await put(root, "runbooks/a.md");
+  await mkdir(path.join(root, ".state"), { mode: 0o755 });
+  await chmod(path.join(root, ".state"), 0o755);
+  await stageOverlay(root, { runbooks: true, skills: [] });
+  assert.equal((await lstat(path.join(root, ".state"))).mode & 0o777, 0o755);
+  assert.equal((await lstat(path.join(root, STAGE_DIR))).mode & 0o077, 0);
+
+  const fresh = await temp("state-new");
+  await put(fresh, "runbooks/a.md");
+  await stageOverlay(fresh, { runbooks: true, skills: [] });
+  assert.equal((await lstat(path.join(fresh, ".state"))).mode & 0o077, 0);
 });
 
 test("a configured memory skill is staged as skills/<name>/SKILL.md", async () => {

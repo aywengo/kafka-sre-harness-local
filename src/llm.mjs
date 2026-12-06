@@ -58,7 +58,7 @@ export const DEFAULT_SYSTEM_PROMPT = NOTE_TAKER + " " + FRIENDLY_STYLE;
 
 // The triage summarizer's prompt. It answers, so it carries the contract.
 // triage passes it as defaultSystemPrompt, which an operator's override beats.
-export const TRIAGE_SYSTEM_PROMPT = NOTE_TAKER + " " + EVIDENCE_CONTRACT + " " + FRIENDLY_STYLE;
+export const TRIAGE_SYSTEM_PROMPT = NOTE_TAKER + " " + FRIENDLY_STYLE + " " + EVIDENCE_CONTRACT;
 
 // A provider error is a connection failure, a timeout, or one of these HTTP
 // statuses. A successful answer, an empty answer, any other HTTP status, a

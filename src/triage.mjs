@@ -1,5 +1,5 @@
 import { ensureReachable } from "./connect.mjs";
-import { abstentionLine, bareAbstentionLine, citedLine } from "./evidence.mjs";
+import { abstentionLine, abstentionSentence, bareAbstentionLine, citedLine } from "./evidence.mjs";
 import { collectEvidence } from "./evidence-lookup.mjs";
 import { collectDisk } from "./disk.mjs";
 import { checkParts, KUBECTL_PARTS } from "./checks.mjs";
@@ -17,14 +17,33 @@ import { resolveCluster } from "./clusters.mjs";
 // record is left out, and an overlay precondition is only the bare sentence
 // with its collector id. One with no collector is left out. The report file
 // stays local and holds all of it.
-export function evidencePacketLines(evidence) {
+function packetMissing(evidence) {
   const overlayPaths = new Set(evidence.cited.filter((record) => record.provenance === "org-overlay").map((record) => record.source.path));
-  const cited = evidence.cited.filter((record) => record.provenance !== "org-overlay").map(citedLine);
   const missing = [];
   for (const item of evidence.preconditions) {
-    const line = overlayPaths.has(item.from) ? bareAbstentionLine(item) : abstentionLine(item);
-    if (line && !missing.includes(line)) missing.push(line);
+    const overlay = overlayPaths.has(item.from);
+    const line = overlay ? bareAbstentionLine(item) : abstentionLine(item);
+    if (line && !missing.some((entry) => entry.line === line)) missing.push({ line, sentence: abstentionSentence(item) });
   }
+  return missing;
+}
+
+// The abstention sentences the model packet asks it to repeat, in order.
+export function packetAbstentions(evidence) {
+  if (!evidence) return [];
+  return [...new Set(packetMissing(evidence).map((entry) => entry.sentence))];
+}
+
+// Which of those sentences the model text does not hold.
+export function omittedAbstentions(evidence, modelText) {
+  const squash = (value) => String(value).replace(/\s+/g, " ");
+  const text = squash(modelText);
+  return packetAbstentions(evidence).filter((sentence) => !text.includes(squash(sentence)));
+}
+
+export function evidencePacketLines(evidence) {
+  const cited = evidence.cited.filter((record) => record.provenance !== "org-overlay").map(citedLine);
+  const missing = packetMissing(evidence).map((entry) => entry.line);
   return [
     "Cited:",
     ...(cited.length ? cited.map((line) => `- ${line}`) : ["- None."]),
@@ -177,6 +196,11 @@ export async function triage(incident, options) {
   if (verification && model.used) {
     report.verifier = modelChecks;
     if (verification.outcome !== "nothing-to-check") report.verification = verification;
+  }
+  // The harness writes this itself, after the review, and the verifier never sees it.
+  if (evidence && model.used) {
+    const omitted = omittedAbstentions(evidence, model.text);
+    if (omitted.length) report.modelOmitted = omitted;
   }
   report.markdown = renderReport(report);
   return report;

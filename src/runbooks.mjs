@@ -54,8 +54,10 @@ export function parseRunbook(markdown) {
   // runbook. Its lines are blanked, not removed, so positions stay the file's.
   let text = String(markdown ?? "");
   const rows = text.split("\n");
-  if (rows[0] === "---") {
-    const close = rows.indexOf("---", 1);
+  // A CRLF file leaves a "\r" at the end of each row.
+  const bare = (row) => (row.endsWith("\r") ? row.slice(0, -1) : row);
+  if (bare(rows[0]) === "---") {
+    const close = rows.findIndex((row, index) => index > 0 && bare(row) === "---");
     if (close === -1) problems.push("The front matter opens with '---' but never closes with a line of '---'.");
     else text = [...rows.slice(0, close + 1).map(() => ""), ...rows.slice(close + 1)].join("\n");
   }

@@ -22,6 +22,12 @@ function verifierLine(verification) {
   return `\n\nVerifier: initial ${verification.initialVerdict}, final ${verification.finalVerdict}, retries ${verification.retries} of ${verification.maxRetries}, outcome ${verification.outcome}.`;
 }
 
+// A harness-written paragraph: the abstention sentences the model left out.
+function omittedParagraph(report) {
+  if (!report.model?.used || !report.modelOmitted?.length) return "";
+  return `\n\nNot restated by the model: ${report.modelOmitted.map((sentence) => `${sentence}.`).join(" ")}`;
+}
+
 // The Cited section: what a lookup grounded, or why nothing was cited. The
 // reason a --cite run found nothing is under Not checked.
 function citedBullets(report) {
@@ -82,7 +88,7 @@ export function renderReport(report) {
     "## Model",
     "",
     report.model.used
-      ? `A local model restated the facts below. The sections above stay authoritative.\n\n${report.model.text}${verifierLine(report.verification)}`
+      ? `A local model restated the facts below. The sections above stay authoritative.\n\n${report.model.text}${verifierLine(report.verification)}${omittedParagraph(report)}`
       : `Not used. ${report.model.reason}`,
     "",
   ];

@@ -60,7 +60,13 @@ function addGap(gaps, line) {
 
 function lookupResult(tool, reply, gaps) {
   const kind = classify(reply);
-  if (kind === "answered") return citedRecords(reply.envelope);
+  if (kind === "answered") {
+    const stats = { badSource: 0 };
+    const records = citedRecords(reply.envelope, stats);
+    if (stats.badSource > 0) addGap(gaps, "A lookup record had a source the report cannot cite.");
+    if (records.length === 0) addGap(gaps, "The lookup answered with no record the report can cite.");
+    return records;
+  }
   if (kind === "nohit-match") addGap(gaps, "No knowledge-base record matched.");
   else if (kind === "nohit-not-loaded") addGap(gaps, "No knowledge base is loaded in the verifier.");
   else addGap(gaps, UNANSWERED[tool]);
@@ -96,6 +102,8 @@ export async function collectEvidence({ playbook, findings, symptom } = {}, veri
       take(lookupResult("lookup_fact_frames", await ask("lookup_fact_frames", { symptom, limit: 10 }, verifierOptions), gaps));
     }
   }
+
+  if (records.some((record) => record.heldMore)) addGap(gaps, "A cited record held more than the report shows.");
 
   return {
     asked: true,

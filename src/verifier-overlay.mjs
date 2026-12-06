@@ -87,7 +87,7 @@ async function removeStage(root) {
   if (stateStat.isSymbolicLink() || !stateStat.isDirectory()) throw new Error(".state is not a plain directory.");
   const realState = await realpath(stateDir);
   const stage = path.join(realState, "verifier-overlay");
-  if (path.dirname(stage) !== realState || !stage.startsWith(`${realState}${path.sep}`)) throw new Error("The stage path is outside .state.");
+  if (!stage.startsWith(`${realState}${path.sep}`)) throw new Error("The stage path is outside .state.");
   await rm(stage, { recursive: true, force: true });
 }
 
@@ -169,7 +169,8 @@ export async function stageOverlay(root, config = DEFAULT_OVERLAY_CONFIG) {
   await removeStage(root);
   const counts = { files: 0, skipped: 0 };
   const stage = path.join(root, STAGE_DIR);
-  await ensureDir(path.join(root, ".state"));
+  // An existing .state is the operator's: its mode is left alone.
+  await mkdir(path.join(root, ".state"), { recursive: true, mode: 0o700 });
   await ensureDir(stage);
   if (settings.runbooks) {
     const source = path.join(root, "runbooks");

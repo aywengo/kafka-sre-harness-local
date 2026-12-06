@@ -306,6 +306,8 @@ export function envelopeProblem(tool, gateContext, body) {
   if (unknown && result.verdict !== "block") return "malformed";
   // A lookup no-hit (repair, unverified, kb-no-match or kb-not-loaded) is a
   // valid envelope. Only the records are checked here.
+  // A lookup that passes has found a record, so its claim is cited.
+  if (LOOKUP_SET.has(tool) && result.verdict === "pass" && result.claim_status !== "cited") return "malformed";
   if (LOOKUP_SET.has(tool) && body.details?.records !== undefined) return recordsProblem(body.details.records);
   return null;
 }

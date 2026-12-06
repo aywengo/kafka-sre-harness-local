@@ -20,36 +20,76 @@ export function abstention(check) {
   return `Insufficient live evidence ${EM_DASH} run ${check} first`;
 }
 
-export const MAX_TITLE = 160;
-export const MAX_CONDITION = 200;
-export const MAX_CONDITIONS = 8;
-export const MAX_COLLECTORS = 8;
+// The service allows 16 conditions and 16 collectors for a record.
+export const MAX_TITLE = 300;
+export const MAX_CONDITION = 600;
+export const MAX_CONDITIONS = 16;
+export const MAX_COLLECTORS = 16;
+export const CUT_MARK = " [cut]";
 
-// One line, no backticks, no double quotes, no control characters, cut short.
-function plainLine(value, max) {
-  if (typeof value !== "string") return "";
+function oneLine(value) {
   return value
     .replace(/[\u0000-\u001f\u007f-\u009f\u2028\u2029]/g, " ")
     .replace(/`/g, "")
     .replace(/"/g, "'")
     .replace(/\s+/g, " ")
-    .trim()
-    .slice(0, max)
     .trim();
+}
+
+// One line, no backticks, no double quotes, no control characters, cut short.
+function plainLine(value, max) {
+  if (typeof value !== "string") return "";
+  return oneLine(value).slice(0, max).trim();
+}
+
+// Like plainLine, but a line over the cap ends with " [cut]" so the cut shows.
+function conditionLine(value) {
+  if (typeof value !== "string") return { text: "", cut: false };
+  const line = oneLine(value);
+  if (line.length <= MAX_CONDITION) return { text: line, cut: false };
+  return { text: `${line.slice(0, MAX_CONDITION - CUT_MARK.length).trim()}${CUT_MARK}`, cut: true };
 }
 
 // A collector id is an ontology id. Anything with a space, a quote or a
 // control character is not one.
 const COLLECTOR_ID = /^ksre:[A-Za-z0-9][A-Za-z0-9_./:-]{0,120}$/;
 
+// { ids, cut }: cut is true when an id was left out because the list was over
+// the cap or because an entry is not an id.
 function collectorIds(value) {
-  if (!Array.isArray(value)) return [];
-  const out = [];
+  if (!Array.isArray(value)) return { ids: [], cut: false };
+  const ids = [];
+  let cut = false;
   for (const item of value) {
-    if (typeof item === "string" && COLLECTOR_ID.test(item) && !out.includes(item)) out.push(item);
-    if (out.length >= MAX_COLLECTORS) break;
+    if (typeof item !== "string" || !COLLECTOR_ID.test(item)) {
+      cut = true;
+      continue;
+    }
+    if (ids.includes(item)) continue;
+    if (ids.length >= MAX_COLLECTORS) {
+      cut = true;
+      continue;
+    }
+    ids.push(item);
   }
-  return out;
+  return { ids, cut };
+}
+
+// A path component a report may print: no space, quote, backtick or leading dot.
+const SOURCE_PART = /^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$/;
+
+function citableSource(path) {
+  return Boolean(relativeSourcePath(path)) && path.split("/").every((part) => SOURCE_PART.test(part));
+}
+
+// Only a record the harness can show to be public is public. The provenance a
+// reply reports is not trusted: an overlay id or a path under runbooks/ or
+// skills/ is private whatever the reply says.
+function isPublic(record, sourcePath) {
+  return record.provenance === "public-pinned"
+    && !record.id.startsWith("overlay:")
+    && !sourcePath.startsWith("runbooks/")
+    && !sourcePath.startsWith("skills/");
 }
 
 function linesOf(value) {
@@ -66,7 +106,10 @@ function isCitedLookup(envelope) {
 
 // The records of a lookup that passed and cited, reduced to what may be cited.
 // Anything else (a no-hit, a failure, a malformed reply) gives [].
-export function citedRecords(envelope) {
+// A record whose source cannot be cited is dropped and counted in
+// stats.badSource, so the caller can say so. A record that held more than the
+// report shows carries heldMore: true.
+export function citedRecords(envelope, stats = { badSource: 0 }) {
   if (!isCitedLookup(envelope)) return [];
   const records = envelope.details?.records;
   if (!Array.isArray(records)) return [];
@@ -76,23 +119,29 @@ export function citedRecords(envelope) {
     if (typeof record.id !== "string" || record.id === "") continue;
     const source = record.source;
     if (!source || typeof source !== "object" || !relativeSourcePath(source.path)) continue;
-    const conditions = (Array.isArray(record.conditions) ? record.conditions : [])
-      .map((item) => plainLine(item, MAX_CONDITION))
-      .filter(Boolean)
-      .slice(0, MAX_CONDITIONS);
+    if (!citableSource(source.path)) {
+      stats.badSource += 1;
+      continue;
+    }
+    let heldMore = false;
+    const lines = (Array.isArray(record.conditions) ? record.conditions : []).map(conditionLine).filter((item) => item.text);
+    if (lines.some((item) => item.cut) || lines.length > MAX_CONDITIONS) heldMore = true;
+    const conditions = lines.slice(0, MAX_CONDITIONS).map((item) => item.text);
+    const collectors = collectorIds(record.required_collectors);
+    if (collectors.cut) heldMore = true;
     const version = typeof record.version === "string" ? plainLine(record.version, 40) : "";
     const component = typeof record.component === "string" ? plainLine(record.component, 40) : "";
     out.push({
       id: record.id.slice(0, 300),
-      // Private by default: only the exact string "public-pinned" is public.
-      provenance: record.provenance === "public-pinned" ? "public-pinned" : "org-overlay",
+      provenance: isPublic(record, source.path) ? "public-pinned" : "org-overlay",
       kind: plainLine(typeof record.kind === "string" ? record.kind : "", 40) || "note",
       component: component || null,
       version: version || null,
       conditions,
-      requiredCollectors: collectorIds(record.required_collectors),
+      requiredCollectors: collectors.ids,
       title: plainLine(record.title, MAX_TITLE),
       source: { path: source.path, lines: linesOf(source.lines) },
+      ...(heldMore ? { heldMore: true } : {}),
     });
   }
   return out;
@@ -111,7 +160,7 @@ export function planChecks(envelope) {
       if (item && item.read_only === true && typeof item.id === "string" && COLLECTOR_ID.test(item.id) && !checks.includes(item.id)) checks.push(item.id);
     }
   }
-  return { checks, rootCauses: collectorIds(plan.candidate_root_causes) };
+  return { checks, rootCauses: collectorIds(plan.candidate_root_causes).ids };
 }
 
 // A precondition is { check, condition, from }. check is a collector id or
@@ -159,22 +208,30 @@ export function citedLine(record) {
   return COMMAND_START.test(line) ? `Source: ${line}` : line;
 }
 
-// With a check: the sentence, then a short one naming the condition and where
-// it came from. Without one: the sentence names the condition and never a
-// collector.
-export function abstentionLine(item) {
+// The abstention sentence for a precondition, with no closing period. With no
+// check it points at the record's source and never repeats the condition text,
+// which is untrusted and stays on the Cited line.
+export function abstentionSentence(item) {
   if (item.check === null || item.check === undefined) {
-    return `${abstention(`a read-only check of "${item.condition ?? "the missing condition"}"`)}.`;
+    return abstention(`a read-only check of the condition in ${item.from}`);
   }
+  return abstention(item.check);
+}
+
+// With a check: the sentence, then a short one naming the condition and where
+// it came from. Without one: the sentence names the source path only.
+export function abstentionLine(item) {
+  if (item.check === null || item.check === undefined) return `${abstentionSentence(item)}.`;
   const detail = item.condition
     ? `The condition is "${item.condition}", from ${item.from}.`
     : `Named by ${item.from}.`;
-  return `${abstention(item.check)}. ${detail}`;
+  return `${abstentionSentence(item)}. ${detail}`;
 }
 
 // The same sentence with nothing but the collector id, for text that must not
-// carry private wording. A precondition with no check has no such form.
+// carry private wording. A precondition with no check has no such form: its
+// sentence names a source path, which is private for an overlay record.
 export function bareAbstentionLine(item) {
   if (item.check === null || item.check === undefined) return null;
-  return `${abstention(item.check)}.`;
+  return `${abstentionSentence(item)}.`;
 }

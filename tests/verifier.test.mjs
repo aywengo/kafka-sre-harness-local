@@ -539,6 +539,31 @@ test("a lookup no-hit is a repair that is unverified, not a failure envelope", a
   }
 });
 
+test("a lookup pass must cite: any other claim status fails closed", async () => {
+  for (const claim of ["observed", "unverified"]) {
+    const fixture = await startFixture({ kind: "custom", verdict: "pass", claim, violations: [], details: lookupDetails([lookupRecord()]) });
+    try {
+      for (const [tool, args] of [["lookup_kb", { query: "disk" }], ["lookup_fact_frames", { component: "kafka" }]]) {
+        const reply = await callVerifier(tool, args, { baseUrl: fixture.url, timeoutMs: 1000 });
+        const label = `${tool} ${claim}`;
+        assert.notEqual(reply.envelope.result.verdict, "pass", label);
+        assert.equal(reply.envelope.result.failure_mode, "malformed-reply", label);
+        assert.equal(reply.envelope.details.records, undefined, label);
+      }
+    } finally {
+      await fixture.close();
+    }
+  }
+  const cited = await startFixture({ kind: "pass", details: lookupDetails([lookupRecord()]) });
+  try {
+    const reply = await callVerifier("lookup_kb", { query: "disk" }, { baseUrl: cited.url, timeoutMs: 1000 });
+    assert.equal(reply.envelope.result.verdict, "pass");
+    assert.equal(reply.envelope.result.claim_status, "cited");
+  } finally {
+    await cited.close();
+  }
+});
+
 test("a lookup record that points outside its folder fails closed", async () => {
   const bad = [
     { source: { path: "/etc/passwd" } },

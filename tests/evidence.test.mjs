@@ -20,7 +20,7 @@ import { DEFAULT_SYSTEM_PROMPT, EVIDENCE_CONTRACT, TRIAGE_SYSTEM_PROMPT } from "
 import { appendFlag, curateFlags } from "../src/memory.mjs";
 import { FRIENDLY_STYLE } from "../src/style.mjs";
 import { renderReport } from "../src/report.mjs";
-import { triage } from "../src/triage.mjs";
+import { evidencePacketLines, triage } from "../src/triage.mjs";
 import { reviewVisibleText } from "../src/verifier-proposals.mjs";
 import { passEnvelope } from "../src/verifier.mjs";
 import { lookupDetails, lookupRecord, planScript, startFixture } from "./verifier-fixture.mjs";
@@ -138,7 +138,8 @@ test("a precondition is met only by a check that ran, and a conditional record w
   assert.deepEqual(missingPreconditions(list, [CHECK]).map((item) => item.check), ["ksre:collector/plan-one", null]);
   assert.equal(missingPreconditions(list, new Set(["ksre:collector/plan-one", CHECK])).length, 1, "a check of null is never met");
   const line = abstentionLine(list[2]);
-  assert.equal(line, `Insufficient live evidence ${DASH} run a read-only check of "Only on KRaft" first.`);
+  assert.equal(line, `Insufficient live evidence ${DASH} run a read-only check of the condition in runbooks/slow.md first.`);
+  assert.equal(line.includes("Only on KRaft"), false);
   assert.equal(/ksre:collector/.test(line), false);
   assert.match(abstentionLine(list[1]), /^Insufficient live evidence — run ksre:collector\/inspect-isr-status first\. The condition is "ISR shrinks on one broker only", from runbooks\/isr-shrink\.md\.$/);
   assert.match(abstentionLine(list[0]), /first\. Named by plan_diagnostics\.$/);
@@ -300,10 +301,10 @@ test("a no-hit says nothing matched, or that no knowledge base is loaded", async
 });
 
 test("an absolute source path from the verifier never reaches the report", async () => {
-  const fixture = await startFixture({ kind: "pass", details: lookupDetails([overlayRecord({ source: { path: "/Users/someone/runbooks/x.md", lines: [1, 2], upstream: [] } })]) });
+  const fixture = await startFixture({ kind: "pass", details: lookupDetails([overlayRecord({ source: { path: "/srv/notes/x.md", lines: [1, 2], upstream: [] } })]) });
   try {
     const report = await runCite({}, fixture);
-    assert.equal(report.markdown.includes("/Users/someone"), false);
+    assert.equal(report.markdown.includes("/srv/notes"), false);
     assert.equal(report.cited.length, 0);
   } finally {
     await fixture.close();
@@ -347,11 +348,11 @@ function packetRecords() {
   ];
 }
 
-function fakeModel() {
+function fakeModel(content = "Observed: demo-broker-0 is not ready.") {
   const bodies = [];
   const fetchImpl = async (_url, init) => {
     bodies.push(String(init.body));
-    return { ok: true, status: 200, async json() { return { choices: [{ message: { content: "Observed: demo-broker-0 is not ready." } }] }; } };
+    return { ok: true, status: 200, async json() { return { choices: [{ message: { content } }] }; } };
   };
   return { bodies, fetchImpl };
 }
@@ -543,10 +544,13 @@ test("the report sections come in the contract order, and Findings and Not check
 
 // ---- the CLI
 
+// The child gets a PATH that is a fresh empty folder, so no kubectl on this
+// machine can run. node itself is started by its full path.
 async function cli(args, env = {}) {
   const memory = await mkdtemp(path.join(tmpdir(), "kafka-sre-ev-"));
+  const emptyBin = await mkdtemp(path.join(tmpdir(), "kafka-sre-ev-bin-"));
   return new Promise((resolve) => {
-    const child = spawn(process.execPath, ["src/cli.mjs", ...args, "--memory", memory, "--lock", path.join(memory, "loop.lock")], { cwd: root, env: { ...process.env, ...env } });
+    const child = spawn(process.execPath, ["src/cli.mjs", ...args, "--memory", memory, "--lock", path.join(memory, "loop.lock")], { cwd: root, env: { ...process.env, ...env, PATH: emptyBin } });
     let stdout = "";
     let stderr = "";
     child.stdout.on("data", (chunk) => { stdout += chunk; });
@@ -634,13 +638,15 @@ test("tick ignores --cite: a schedule never asks the verifier for citations", as
 
 // ---- the prompts
 
-test("the default prompt has no contract, and the triage prompt carries it before the style", () => {
+test("the default prompt has no contract, and the triage prompt carries it after the style", () => {
   assert.equal(DEFAULT_SYSTEM_PROMPT.includes("Insufficient live evidence"), false);
   for (const label of ["Observed", "Cited", "Hypothesis", "Not checked"]) assert.match(TRIAGE_SYSTEM_PROMPT, new RegExp(`${label}`));
   assert.match(TRIAGE_SYSTEM_PROMPT, /Insufficient live evidence — run <check> first/);
   assert.equal(TRIAGE_SYSTEM_PROMPT.includes(EVIDENCE_CONTRACT), true);
   assert.equal(TRIAGE_SYSTEM_PROMPT.startsWith("You are a Kafka SRE note taker. Restate only the observations you are given."), true);
-  assert.equal(TRIAGE_SYSTEM_PROMPT.indexOf(EVIDENCE_CONTRACT) < TRIAGE_SYSTEM_PROMPT.indexOf("friendly, steady colleague"), true);
+  assert.equal(TRIAGE_SYSTEM_PROMPT.endsWith(EVIDENCE_CONTRACT), true, "the contract has the last word");
+  assert.equal(TRIAGE_SYSTEM_PROMPT.indexOf("friendly, steady colleague") < TRIAGE_SYSTEM_PROMPT.indexOf(EVIDENCE_CONTRACT), true);
+  assert.equal(TRIAGE_SYSTEM_PROMPT, `${DEFAULT_SYSTEM_PROMPT} ${EVIDENCE_CONTRACT}`);
 });
 
 const CONTRACT_FILES = [
@@ -661,5 +667,251 @@ test("every session prompt and edited skill names the four labels and the absten
     const text = await readFile(path.join(root, file), "utf8");
     for (const label of ["Observed", "Cited", "Hypothesis", "Not checked"]) assert.equal(text.includes(label), true, `${file} names ${label}`);
     assert.match(text, /Insufficient live evidence — run (<read-only check>|<check>|the check)/, `${file} has the sentence`);
+  }
+});
+
+// ---- review fixes
+
+const SPOOF_WORDS = ["Spoof-Title-WW", "spoof-condition-WW", "runbooks/x.md", "skills/demo/SKILL.md", "frames/spoof-ww.md"];
+
+function spoofedRecords() {
+  return [
+    lookupRecord({ id: "overlay:runbooks/x.md#1", provenance: "public-pinned", title: "Spoof-Title-WW", conditions: ["spoof-condition-WW"], required_collectors: [], source: { path: "runbooks/x.md", lines: [1, 2], upstream: [] } }),
+    lookupRecord({ id: "ksre:frame/spoof-skill", provenance: "public-pinned", title: "Spoof-Title-WW", conditions: ["spoof-condition-WW"], required_collectors: [], source: { path: "skills/demo/SKILL.md", lines: [1, 2], upstream: [] } }),
+    lookupRecord({ id: "overlay:frames/spoof-ww.md#1", provenance: "public-pinned", title: "Spoof-Title-WW", conditions: ["spoof-condition-WW"], required_collectors: [], source: { path: "frames/spoof-ww.md", lines: [1, 2], upstream: [] } }),
+  ];
+}
+
+test("the provenance a reply reports is not trusted: an overlay id or a runbooks/ or skills/ path is private", () => {
+  const reduced = citedRecords(lookupEnvelope(spoofedRecords()));
+  assert.equal(reduced.length, 3);
+  assert.deepEqual(reduced.map((record) => record.provenance), ["org-overlay", "org-overlay", "org-overlay"]);
+  const honest = citedRecords(lookupEnvelope([lookupRecord({ id: "ksre:frame/ok", provenance: "public-pinned", source: { path: "frames/ok.md", lines: [1, 2], upstream: [] } })]));
+  assert.equal(honest[0].provenance, "public-pinned");
+});
+
+test("a record that claims public-pinned but is an overlay one never reaches the model, in single mode", async () => {
+  const fixture = await startFixture({ kind: "pass", details: lookupDetails(spoofedRecords()) });
+  const model = fakeModel();
+  try {
+    await runCite({}, fixture, { noLlm: false, llm: { baseUrl: "http://127.0.0.1:8000/v1", model: "m", fetchImpl: model.fetchImpl } });
+    assert.equal(model.bodies.length, 1);
+    for (const word of SPOOF_WORDS) assert.equal(model.bodies[0].includes(word), false, word);
+  } finally {
+    await fixture.close();
+  }
+});
+
+test("a record that claims public-pinned but is an overlay one never reaches the model, in hybrid mode", async () => {
+  const fixture = await startFixture({ kind: "pass", details: lookupDetails(spoofedRecords()) });
+  const model = fakeModel();
+  try {
+    await runCite({}, fixture, {
+      noLlm: false,
+      llm: {
+        mode: "hybrid",
+        local: { baseUrl: "http://127.0.0.1:8000/v1", model: "local-id" },
+        remote: { baseUrl: "https://llm.example.com/v1", model: "hosted", apiKey: "k", allowRemote: true },
+        fetchImpl: model.fetchImpl,
+      },
+    });
+    assert.ok(model.bodies.length > 0);
+    for (const body of model.bodies) for (const word of SPOOF_WORDS) assert.equal(body.includes(word), false, word);
+  } finally {
+    await fixture.close();
+  }
+});
+
+const HELD_GAP = "A cited record held more than the report shows.";
+
+function collectorList(count) {
+  return Array.from({ length: count }, (_, index) => `ksre:collector/check-${index}`);
+}
+
+test("12 collectors give 12 abstention lines and no gap", async () => {
+  const fixture = await startFixture({ kind: "pass", details: lookupDetails([overlayRecord({ required_collectors: collectorList(12) })]) });
+  try {
+    const report = await runCite({}, fixture);
+    assert.equal(report.abstentions.length, 12);
+    assert.equal(report.gaps.includes(HELD_GAP), false);
+  } finally {
+    await fixture.close();
+  }
+});
+
+test("20 collectors give 16 abstention lines and a gap", async () => {
+  const fixture = await startFixture({ kind: "pass", details: lookupDetails([overlayRecord({ required_collectors: collectorList(20) })]) });
+  try {
+    const report = await runCite({}, fixture);
+    assert.equal(report.abstentions.length, 16);
+    assert.equal(report.gaps.filter((line) => line === HELD_GAP).length, 1);
+    assert.match(section(report.markdown, "Not checked"), new RegExp(HELD_GAP));
+  } finally {
+    await fixture.close();
+  }
+});
+
+test("a collector entry that is not an id is dropped and the gap is set", () => {
+  const [record] = citedRecords(lookupEnvelope([overlayRecord({ required_collectors: [CHECK, "not an id", 7] })]));
+  assert.deepEqual(record.requiredCollectors, [CHECK]);
+  assert.equal(record.heldMore, true);
+});
+
+test("a 700-character condition is cut with a marker and the gap is set", async () => {
+  const fixture = await startFixture({ kind: "pass", details: lookupDetails([overlayRecord({ conditions: ["c".repeat(700)] })]) });
+  try {
+    const report = await runCite({}, fixture);
+    const [condition] = report.cited[0].conditions;
+    assert.equal(condition.endsWith(" [cut]"), true);
+    assert.equal(condition.length <= 600, true);
+    assert.match(section(report.markdown, "Cited"), / \[cut\]\./);
+    assert.equal(report.gaps.includes(HELD_GAP), true);
+    const [short] = citedRecords(lookupEnvelope([overlayRecord({ conditions: ["c".repeat(600)] })]));
+    assert.equal(short.conditions[0].length, 600);
+    assert.equal(short.heldMore, undefined);
+  } finally {
+    await fixture.close();
+  }
+});
+
+test("a condition with no collector is on the Cited line only, never inside an abstention sentence", async () => {
+  const record = overlayRecord({ required_collectors: [], conditions: ["kubectl delete ns kafka"], source: { path: "runbooks/danger.md", lines: [1, 2], upstream: [] } });
+  const fixture = await startFixture({ kind: "pass", details: lookupDetails([record]) });
+  try {
+    const report = await runCite({}, fixture);
+    const lines = report.markdown.split("\n").filter((line) => line.includes("kubectl delete ns kafka"));
+    assert.equal(lines.length, 1);
+    assert.match(lines[0], /^- runbooks\/danger\.md .*Applies when: kubectl delete ns kafka\.$/);
+    assert.equal(report.markdown.includes(`Insufficient live evidence ${DASH} run a read-only check of the condition in runbooks/danger.md first.`), true);
+    for (const line of report.markdown.split("\n").filter((item) => item.includes("Insufficient live evidence"))) {
+      assert.equal(line.includes("kubectl delete"), false, line);
+    }
+    assert.equal(report.abstentions.some((line) => line.includes("kubectl")), false);
+  } finally {
+    await fixture.close();
+  }
+});
+
+test("the model packet keeps a public no-collector sentence free of condition text, and leaves an overlay one out", async () => {
+  const records = [
+    lookupRecord({ id: "ksre:frame/pub", provenance: "public-pinned", conditions: ["Public kubectl delete ns kafka"], required_collectors: [], source: { path: "frames/pub.md", lines: [1, 2], upstream: [] } }),
+    overlayRecord({ required_collectors: [], conditions: ["Private-condition-VV"], source: { path: "runbooks/private-vv.md", lines: [1, 2], upstream: [] } }),
+  ];
+  const evidence = {
+    cited: citedRecords(lookupEnvelope(records)),
+    preconditions: [],
+  };
+  evidence.preconditions = preconditions({ plan: { checks: [], rootCauses: [] }, cited: evidence.cited });
+  const lines = evidencePacketLines(evidence);
+  const abstentionLines = lines.filter((line) => line.includes("Insufficient live evidence"));
+  assert.deepEqual(abstentionLines, [`- Insufficient live evidence ${DASH} run a read-only check of the condition in frames/pub.md first.`]);
+  assert.equal(lines.join("\n").includes("private-vv"), false);
+  assert.equal(lines.join("\n").includes("Private-condition-VV"), false);
+});
+
+test("source paths that could start a command or hold odd characters are dropped and counted", async () => {
+  const stats = { badSource: 0 };
+  const paths = [" lead.md", "`ls`.md", "sudo x.md", "a/ b.md", "a b/c.md", "x\"y.md", "a//b.md"];
+  const reduced = citedRecords(lookupEnvelope(paths.map((item, index) => lookupRecord({ id: `ksre:frame/p${index}`, source: { path: item, lines: [1, 2], upstream: [] } }))), stats);
+  assert.deepEqual(reduced, []);
+  assert.equal(stats.badSource >= 1, true);
+  const kept = citedRecords(lookupEnvelope([lookupRecord({ id: "ksre:frame/ok", source: { path: "kubectl-notes.md", lines: [1, 2], upstream: [] } })]));
+  assert.equal(kept.length, 1);
+  assert.equal(citedLine(kept[0]).startsWith("Source: kubectl-notes.md"), true);
+  const fixture = await startFixture({ kind: "pass", details: lookupDetails([lookupRecord({ id: "ksre:frame/sudo", source: { path: "sudo x.md", lines: [1, 2], upstream: [] } })]) });
+  try {
+    const report = await runCite({}, fixture);
+    assert.equal(report.cited.length, 0);
+    assert.equal(report.markdown.includes("sudo x.md"), false);
+    assert.equal(report.gaps.length > 0, true);
+  } finally {
+    await fixture.close();
+  }
+});
+
+test("a lookup that passed with no record the report can cite says so", async () => {
+  const empty = await startFixture({ kind: "pass", details: lookupDetails([]) });
+  const dropped = await startFixture({ kind: "pass", details: lookupDetails([lookupRecord({ source: { path: "a b.md", lines: [1, 2], upstream: [] } })]) });
+  try {
+    const gap = "The lookup answered with no record the report can cite.";
+    const first = await runCite({}, empty);
+    assert.equal(first.gaps.includes(gap), true);
+    assert.match(section(first.markdown, "Not checked"), new RegExp(gap));
+    const second = await runCite({}, dropped);
+    assert.equal(second.gaps.includes(gap), true);
+    const found = await startFixture({ kind: "pass", details: lookupDetails([lookupRecord()]) });
+    try {
+      assert.equal((await runCite({}, found)).gaps.includes(gap), false);
+    } finally {
+      await found.close();
+    }
+  } finally {
+    await empty.close();
+    await dropped.close();
+  }
+});
+
+async function citeWithModel(content, records = [overlayRecord()]) {
+  const fixture = await startFixture({ kind: "pass", details: lookupDetails(records) });
+  const model = fakeModel(content);
+  try {
+    return await runCite({}, fixture, { noLlm: false, llm: { baseUrl: "http://127.0.0.1:8000/v1", model: "m", fetchImpl: model.fetchImpl } });
+  } finally {
+    await fixture.close();
+  }
+}
+
+test("model text that leaves out an abstention sentence gets the harness paragraph after it", async () => {
+  const sentence = `Insufficient live evidence ${DASH} run ${CHECK} first`;
+  const report = await citeWithModel("Observed: demo-broker-0 is not ready.");
+  assert.deepEqual(report.modelOmitted, [sentence]);
+  const model = section(report.markdown, "Model");
+  assert.equal(model.trimEnd().endsWith(`Not restated by the model: ${sentence}.`), true, model);
+  assert.equal(model.indexOf("Observed: demo-broker-0") < model.indexOf("Not restated by the model"), true);
+  assert.equal(report.model.text.includes("Not restated"), false, "the model text itself is untouched");
+  const kept = await citeWithModel(`Observed: demo-broker-0 is not ready.\nHypothesis: unverified. ${sentence}.`);
+  assert.equal(kept.verification?.outcome, report.verification?.outcome, "the harness line does not change verification");
+});
+
+test("model text that holds the sentence gets no paragraph, and --no-llm gets none either", async () => {
+  const sentence = `Insufficient live evidence ${DASH} run ${CHECK} first`;
+  const report = await citeWithModel(`Hypothesis: unverified until a check runs. ${sentence}.`);
+  assert.equal(report.modelOmitted, undefined);
+  assert.equal(report.markdown.includes("Not restated by the model"), false);
+  const fixture = await startFixture({ kind: "pass", details: lookupDetails([overlayRecord()]) });
+  try {
+    const off = await runCite({}, fixture);
+    assert.equal(off.modelOmitted, undefined);
+    assert.equal(off.markdown.includes("Not restated by the model"), false);
+  } finally {
+    await fixture.close();
+  }
+  const none = await citeWithModel("Observed: demo-broker-0 is not ready.", []);
+  assert.equal(none.markdown.includes("Not restated by the model"), false);
+});
+
+test("--cite takes no value: any word after it is an error before anything is read", async () => {
+  const fixture = await startFixture({ kind: "pass", details: lookupDetails([overlayRecord()]) });
+  try {
+    const outbox = await mkdtemp(path.join(tmpdir(), "kafka-sre-ev-out-"));
+    const base = ["triage", "--file", "incidents/example-lag.json", "--config", "config/clusters.example.json", "--no-llm", "--outbox", outbox];
+    for (const value of ["false", "true", "0", "incidents/example-lag.json"]) {
+      const result = await cli([...base, "--cite", value], { KAFKA_SRE_VERIFIER_URL: fixture.url });
+      assert.notEqual(result.code, 0, value);
+      assert.match(result.stderr, /--cite takes no value\./, value);
+      assert.equal(result.stdout, "", value);
+    }
+    const health = await cli(["health", "--cluster", "demo", "--config", "config/clusters.example.json", "--no-llm", "--outbox", outbox, "--cite", "false"], { KAFKA_SRE_VERIFIER_URL: fixture.url });
+    assert.notEqual(health.code, 0);
+    assert.match(health.stderr, /--cite takes no value\./);
+    assert.equal(fixture.requests.length, 0);
+    assert.deepEqual(await readdir(outbox), []);
+    const bare = await cli([...base, "--cite"], { KAFKA_SRE_VERIFIER_URL: fixture.url });
+    assert.equal(bare.code, 0, bare.stderr);
+    assert.deepEqual(fixture.requests.map((item) => item.url), ["/v1/lookup-kb"]);
+    const middle = await cli(["triage", "--cite", "--file", "incidents/example-lag.json", "--config", "config/clusters.example.json", "--no-llm", "--outbox", outbox], { KAFKA_SRE_VERIFIER_URL: fixture.url });
+    assert.equal(middle.code, 0, middle.stderr);
+  } finally {
+    await fixture.close();
   }
 });

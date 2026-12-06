@@ -406,6 +406,9 @@ async function runTick(flags) {
 
 async function main() {
   const { cmd, flags, positionals } = parseArgs(process.argv.slice(2));
+  // parseArgs gives a flag the next word that is not a flag, so "--cite false"
+  // arrives as the string "false". Only a bare --cite is true.
+  if (flags.cite !== undefined && flags.cite !== true) throw new Error("--cite takes no value.");
   if (!cmd || cmd === "help" || flags.help) {
     process.stdout.write(`kafka-sre — local read-only Strimzi on-call loop
 

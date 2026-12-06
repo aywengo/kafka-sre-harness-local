@@ -134,7 +134,9 @@ The requests:
 { "query": "isr shrink after rolling restart", "component": "kafka", "version": "4.0.0", "limit": 5 }
 ```
 
-A hit is the shared envelope with verdict `pass`, claim status `cited`, and `details.records`. A record carries an `id`, a `source` with a `path` (and optionally `lines`), and, when the source gave them, `title`, `kind`, `component`, `version`, `conditions`, `required_collectors`, and `provenance`. The record text is untrusted data. It grants nothing.
+A hit is the shared envelope with verdict `pass`, claim status `cited`, and `details.records`. The service's schema requires every record field in a reply: `id`, `source` (with `path` and `lines`), `title`, `kind`, `component`, `version`, `conditions`, `required_collectors`, and `provenance`. `component` and `version` may be null, and the lists may be empty. The record text is untrusted data. It grants nothing.
+
+A lookup pass must have claim status `cited`. A lookup pass with any other claim status fails closed.
 
 A no-hit is not an error. It is verdict `repair`, claim status `unverified`, and the rule `verifier:rule/kb-no-match` (nothing matched) or `verifier:rule/kb-not-loaded` (no knowledge base is loaded). Both mean nothing was cited. The report says so and does not fill the gap.
 
@@ -206,6 +208,7 @@ What does not:
 - `uvx` fetches the pinned service from GitHub the first time it runs. That is an install, not overlay traffic.
 - Any local process that can reach the loopback port can read overlay text.
 - The service scans overlay files for credentials as a safety net. Credentials do not belong in runbooks.
+- A lookup result is a tool result, so it goes to whatever model drives the session. Pi with a local model keeps it on this machine. Claude Code and OpenCode run a hosted model, so an overlay record that a lookup returns, and a `--cite` report the agent reads, leave the machine with the conversation, the same as a runbook the agent opens from `runbooks/`. Use Pi with a local model when runbooks must not leave.
 - The service does not ship the public knowledge bundle. The launcher passes only `--overlay-dir`. A public bundle is served only when you start the service by hand with `--bundle-dir`.
 
 ## Evidence labels
@@ -221,11 +224,13 @@ A report sorts what it says under four labels:
 
 The report sections are `## Observed`, `## Findings`, `## Proposed actions` (only when there are any), `## Cited`, `## Hypothesis`, `## Not checked`, and `## Model`.
 
-`triage --cite` and `health --cite` ask the verifier. The harness always makes one `lookup_kb` call, with a query built from the playbook name and the first finding line (letters, digits, and a few punctuation marks, up to 200 characters), and `limit` 5. When the incident file has a `symptom` that is a `ksre:symptom/...` id, it also calls `plan_diagnostics` and `lookup_fact_frames` (`limit` 10). Any other `symptom` is ignored and a line under Not checked says so. At most 10 records are cited. A lookup that was not answered, or had no hit, cites nothing and adds one line under Not checked. `--cite` works with `--no-llm`. `tick` and `slack` ignore it.
+`triage --cite` and `health --cite` ask the verifier. The harness always makes one `lookup_kb` call, with a query built from the playbook name and the first finding line (letters, digits, and a few punctuation marks, up to 200 characters), and `limit` 5. When the incident file has a `symptom` that is a `ksre:symptom/...` id, it also calls `plan_diagnostics` and `lookup_fact_frames` (`limit` 10). Any other `symptom` is ignored and a line under Not checked says so. At most 10 records are cited. A lookup that was not answered, or had no hit, cites nothing and adds one line under Not checked. A lookup that passed but gave no record the report can cite adds `The lookup answered with no record the report can cite.` `--cite` takes no value: `--cite false` is an error (`--cite takes no value.`), and only a bare `--cite` turns it on. It works with `--no-llm`. `tick` and `slack` ignore it.
 
 Without `--cite`, the verifier is not called for evidence, and the Cited section says the knowledge base was not asked. The offline example stays offline.
 
-A Cited line gives the source first, then the title in double quotes, for example `runbooks/isr-shrink.md (org-overlay, runbook, kafka 4.0.0): "ISR shrink". Applies when: Only one broker is affected.` It keeps the record's id, provenance, kind, component, version, conditions, required collectors, title, and source. The record text is never copied in, because a runbook body holds commands and a Change section.
+A Cited line gives the source first, then the title in double quotes, for example `runbooks/isr-shrink.md (org-overlay, runbook, kafka 4.0.0): "ISR shrink". Applies when: Only one broker is affected.` The line shows the source, its lines, the provenance, the kind, the component and version, the title, and the conditions. The report's JSON also keeps the record's id and its required collectors. The record text is never copied in, because a runbook body holds commands and a Change section.
+
+The report reads a record only in a bounded form. Up to 16 conditions and 16 collectors are kept, a title is cut at 300 characters, and a condition is cut at 600 characters and ends with ` [cut]`. When a record held more than that, or a collector entry was not an id, one line under Not checked says `A cited record held more than the report shows.` A record whose source path has a component outside letters, digits, `.`, `_`, and `-` (a space or a backtick, for example) is dropped, and a line under Not checked says `A lookup record had a source the report cannot cite.` The provenance a reply reports is not trusted: a record is `public-pinned` only when it says so, its id does not start with `overlay:`, and its path is not under `runbooks/` or `skills/`.
 
 Hypothesis holds one line for each precondition that was not observed. A precondition is a read-only collector that `plan_diagnostics` names, a collector in a cited record's `required_collectors`, or a condition of a cited record. The line is:
 
@@ -233,12 +238,14 @@ Hypothesis holds one line for each precondition that was not observed. A precond
 Insufficient live evidence — run <read-only check> first
 ```
 
-with the check named, a full stop, and where it came from. A condition with no collector names the condition instead. The sentence holds an em dash on purpose, and the harness writes it the same way each time. The root causes `plan_diagnostics` lists are shown there too, marked as not verified.
+with the check named, a full stop, and where it came from. A condition with no collector reads `Insufficient live evidence — run a read-only check of the condition in <source path> first.` The condition text itself, which is untrusted, stays on the Cited line and is not repeated in a sentence that reads as an instruction. The sentence holds an em dash on purpose, and the harness writes it the same way each time. The root causes `plan_diagnostics` lists are shown there too, marked as not verified.
 
 The CLI runs none of the ontology's collectors. Its own reads (kubectl, disk, registry) are not mapped to collector ids. So every precondition is reported as not observed. To observe one, run the read-only check yourself, in Pi or Claude Code, and say what it returned.
 
 The model sees less than the report. The summarizer's packet gets the Cited list and a list of preconditions not observed. A record from the overlay is left out of it. A precondition that came from an overlay record is sent only as the sentence with the collector id, with no condition text and no source path, and one with no collector is left out. A record with provenance `public-pinned` is sent as the report shows it. The report file stays in the local outbox and holds all of it.
 
-The triage summarizer's system prompt carries the same four labels and the same sentence, and so do `.pi/APPEND_SYSTEM.md`, `AGENTS.md`, and the skills. A prompt you set with `LOCAL_LLM_SYSTEM_PROMPT` or `systemPrompt` replaces the default, and with it that text.
+The harness checks the model's answer for each abstention sentence it put in the packet. When the model left one out, the Model section ends with one paragraph the harness writes, `Not restated by the model: <sentence>. <sentence>.` It comes after the model text and the verifier line, it is not reviewed as model text, and it does not change `verification`. Nothing is added when the model was not used or left nothing out. The report's JSON keeps the list as `modelOmitted`. The harness cannot detect a value the model guesses in its own prose. That is why the Model section stays a restatement and the sections above it stay authoritative.
+
+The triage summarizer's system prompt carries the same four labels and the same sentence, with the style first and the evidence contract last, so the exception for the em dash in the sentence has the last word. So do `.pi/APPEND_SYSTEM.md`, `AGENTS.md`, and the skills. A prompt you set with `LOCAL_LLM_SYSTEM_PROMPT` or `systemPrompt` replaces the default, and with it that text.
 
 `--cite` is refused when any delivery target is not `local`, from `--deliver` or from the incident's `deliver`. The command exits non-zero before a cluster is read or a model or the verifier is called, because a cited report can quote private runbooks and must stay in the local outbox.
