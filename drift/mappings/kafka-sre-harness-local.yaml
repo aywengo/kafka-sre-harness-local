@@ -3,7 +3,7 @@
 # relies on the words named in the gate-decision rows: `block` is the only hard-deny word, `redirect`
 # is the only redirect word, and `deny` is a plain deny word.
 repo: kafka-sre-harness-local
-commit: "3e54468c1f0a2a0764da25f83cb80139e576c7dc"
+commit: "a29531808271bc505899a1ea71c5a3dcc23abac8"
 definitions: 0.1.0
 rows:
   # ---- the policy result: kind and actionClass --------------------------------------------------
