@@ -1,6 +1,6 @@
 # Verifier
 
-Pi and Claude Code ask a loopback verifier before a `kubectl`, `oc`, `helm`, or `kafka-*` command runs, and before a command, manifest, or config in a reply is left as advice. The service is [kafka-sre-verifier-mcp](https://github.com/aywengo/kafka-sre-verifier-mcp) at `971419a12bac7cad6e93375d00d6d57055077dfe` (the merge of pull request 8). This repo does not copy that code. It speaks HTTP to `127.0.0.1` only. The OpenCode shims ask it before a command too, but OpenCode's replies are not checked.
+Pi and Claude Code ask a loopback verifier before a `kubectl`, `oc`, `helm`, or `kafka-*` command runs, and before a command, manifest, or config in a reply is left as advice. The service is [kafka-sre-verifier-mcp](https://github.com/aywengo/kafka-sre-verifier-mcp) at `8f4e6d3498874d6a8b75b44325dadf53875b435b` (the merge of pull request 9). This repo does not copy that code. It speaks HTTP to `127.0.0.1` only. The OpenCode shims ask it before a command too, but OpenCode's replies are not checked.
 
 Start it with the launcher. It serves your own runbooks and memory skills to the lookup tools (see [Overlay](#overlay)):
 
@@ -11,7 +11,7 @@ node scripts/verifier-start.mjs
 `npm run verifier` is the same command. The launcher binds the host and port of `KAFKA_SRE_VERIFIER_URL` (`127.0.0.1`, or `::1` when the URL says so, never another address) and needs `uvx` on the path. To start the service by hand without the overlay, bound to loopback:
 
 ```bash
-uvx --from git+https://github.com/aywengo/kafka-sre-verifier-mcp@971419a12bac7cad6e93375d00d6d57055077dfe kafka-sre-verifier-mcp --transport http
+uvx --from git+https://github.com/aywengo/kafka-sre-verifier-mcp@8f4e6d3498874d6a8b75b44325dadf53875b435b kafka-sre-verifier-mcp --transport http
 ```
 
 Add `--overlay-dir <folder>` to serve a folder of your own, or `--bundle-dir <folder>` to serve a public knowledge bundle. The launcher passes only `--overlay-dir`.
@@ -22,7 +22,7 @@ If that process is down, Pi and Claude Code refuse the command, and so does ever
 
 ## Tools
 
-`.pi/mcp.json` and `.mcp.json` start `node scripts/verifier-mcp.mjs`. That process registers seven tools and forwards each call:
+`.pi/mcp.json` and `.mcp.json` start `node scripts/verifier-mcp.mjs`. That process registers eight tools and forwards each call: five checks, two read-only lookups, and the optional secondary risk evaluator.
 
 | Tool | Route | What it checks |
 | --- | --- | --- |
@@ -33,8 +33,11 @@ If that process is down, Pi and Claude Code refuse the command, and so does ever
 | `check_config` | `POST /v1/check-config` | A config snippet, including helm `--set`. The body fields are `scope` (`broker`, `topic`, `producer`, `consumer`, or `connect`) and `config`. |
 | `lookup_fact_frames` | `POST /v1/lookup-fact-frames` | Conditional fact frames for a `component`, a `config_key`, or a `symptom`. Read-only. Published. See [Knowledge-base lookups](#knowledge-base-lookups). |
 | `lookup_kb` | `POST /v1/lookup-kb` | Ranked retrieval over the same records for a `query`. Read-only. Published. |
+| `evaluate_risk` | `POST /v1/evaluate-risk` | An optional, strictly secondary review of a proposal that a deterministic check already passed. Published. Needs `gate_context`, the `deterministic_result` of that check, and the `proposal`. |
 
-The pinned server implements all seven. This client sends `command`, `manifest_yaml`, or `scope` plus `config`, with `api_version`, `gate_context` (the two lookups send none), and the ontology pin. A reply is accepted only when the HTTP status is 200 and the body is the shared envelope from contract v1: `api_version` `"1"`, `tool`, `result` (verdict, violations, claim status, gate, contract version, bundle digest), a `details` object, `ontology`, and `grants_write_authority: false`. For these three tools, `details` carries `pinned_version`, `catalogue_commit`, and `findings`. A reply that is not that envelope fails closed. A status other than 200 fails closed, including a body that would otherwise be a pass. `kubectl --dry-run=server` and `--dry-run server` are refused here without caring about case, and are not sent. A kustomize directory is not sent, including one glued on as `-k./base`. A config snippet with no scope named by the command is checked as `topic`. Config pairs in a Kafka flag value are sent to `check_config` too: `kafka-configs --add-config` (scope from `--entity-type topics` or `brokers`, or from `--topic`, `--broker` or `--broker-defaults`; other entity types are not sent) and `kafka-topics --config` (scope `topic`). A value that cannot be read as `key=value` pairs is refused before anything is sent.
+The pinned server implements all eight. This client sends `command`, `manifest_yaml`, or `scope` plus `config`, with `api_version`, `gate_context` (the two lookups send none), and the ontology pin. A reply is accepted only when the HTTP status is 200 and the body is the shared envelope from contract v1: `api_version` `"1"`, `tool`, `result` (verdict, violations, claim status, gate, contract version, bundle digest), a `details` object, `ontology`, and `grants_write_authority: false`. For these three tools, `details` carries `pinned_version`, `catalogue_commit`, and `findings`. A reply that is not that envelope fails closed. A status other than 200 fails closed, including a body that would otherwise be a pass. `kubectl --dry-run=server` and `--dry-run server` are refused here without caring about case, and are not sent. A kustomize directory is not sent, including one glued on as `-k./base`. A config snippet with no scope named by the command is checked as `topic`. Config pairs in a Kafka flag value are sent to `check_config` too: `kafka-configs --add-config` (scope from `--entity-type topics` or `brokers`, or from `--topic`, `--broker` or `--broker-defaults`; other entity types are not sent) and `kafka-topics --config` (scope `topic`). A value that cannot be read as `key=value` pairs is refused before anything is sent.
+
+`evaluate_risk` answers `judge-not-enabled` (a `repair` on a proposal, a `block` on a tool call) unless the service was started with a judge. The client trusts its reply under its own rules, because the reply may carry what no other tool's may. A `result.judge` member is accepted only as `{action, note}` with the action `annotate` or `escalate`. `deterministic_verdict` may be `pass` while `verdict` is `escalate`, and only when the judge action is `escalate`. `claim_status` and `quarantined` may be absent. `details.judge` must be the closed object of the published output, with `requires_human_confirmation` true exactly when the verdict is `escalate`. The reply must keep the pinned ontology, the digest, `grants_write_authority: false`, and the request's `gate_context`. A reply weaker than the verdict of the request's `deterministic_result` (`pass`, then `escalate`, `repair`, `block`) is not trusted, so the review can keep or raise a verdict and never lower one. When that result said `block`, every envelope the client builds for the call (credential, unreachable, timeout, malformed, bad status, oversize, a reply that lowers) is `block` on either gate, where other tools give `repair` on a proposal. `gate_context` has no default: a call without exactly `proposal` or `tool-execution` is not sent. The wait is the normal timeout plus a judge budget, `judgeTimeoutMs` (50 to 30000, default 2000), because the service allows its own deadline plus the judge's. The proposal and the context are checked for echo in the reply, and the passed-through result is not. No reply of this tool permits execution, whatever its verdict.
 
 ## Ontology pin
 
@@ -146,6 +149,8 @@ A lookup reply may be up to 1 MiB (1048576 bytes), because a page of long record
 
 The write gate treats the two lookups as reads only on the server `kafka-sre-verifier`. The arguments are scanned first, at any depth, for shell fragments, credentials, and Secrets, and then held to the published input shape: no member the schema does not name, the `limit` bounds above, the `component` list, the patterns for `config_key`, `symptom`, `version`, and the digests, and the "at least one of" rule. A bad argument is `block`. A clean one is `allow`. On any other server these names are not on the read-only list, so they stay destructive calls that the environment's trust decides, as before. The five gate words and the exit codes are unchanged, and exit 0 is still only `allow`.
 
+`evaluate_risk` is a read on this server only, and only after its arguments pass the same scan and are held to its published input: only the listed members, `gate_context` as one of the two words, a `deterministic_result` with no `judge` member and one of the four verdict words, a closed `proposal` with its length and item limits, and an optional closed `context`. A bad argument is `block`. On any other server the name keeps the default answer.
+
 ## Overlay
 
 The overlay is your own knowledge, served to the lookups from this machine. `node scripts/verifier-start.mjs` builds it and starts the pinned service with it.
@@ -183,7 +188,7 @@ node scripts/verifier-start.mjs --print
 It stages the overlay, checks the config and the URL, prints one JSON line, and exits 0. `--root <folder>` points it at another repository root. With one runbook staged, the line is:
 
 ```json
-{"command":"uvx","args":["--from","git+https://github.com/aywengo/kafka-sre-verifier-mcp@971419a12bac7cad6e93375d00d6d57055077dfe","kafka-sre-verifier-mcp","--transport","http","--host","127.0.0.1","--port","8765","--overlay-dir",".state/verifier-overlay"]}
+{"command":"uvx","args":["--from","git+https://github.com/aywengo/kafka-sre-verifier-mcp@8f4e6d3498874d6a8b75b44325dadf53875b435b","kafka-sre-verifier-mcp","--transport","http","--host","127.0.0.1","--port","8765","--overlay-dir",".state/verifier-overlay"]}
 ```
 
 Stderr says how many files were staged and how many were skipped. Without a runbook or skill, the line has no `--overlay-dir`.

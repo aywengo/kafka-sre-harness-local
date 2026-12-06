@@ -6,7 +6,59 @@ import { createServer } from "node:http";
 import { passEnvelope } from "../src/verifier.mjs";
 
 const LOOKUPS = ["lookup_fact_frames", "lookup_kb"];
-const TOOLS = ["check_action", "plan_diagnostics", "check_config", "check_manifest", "check_command", ...LOOKUPS];
+const TOOLS = ["check_action", "plan_diagnostics", "check_config", "check_manifest", "check_command", ...LOOKUPS, "evaluate_risk"];
+
+// The details.judge of an evaluate_risk reply. The default is what the service
+// answers when it was started without a judge.
+export function riskJudge(overrides = {}) {
+  return {
+    advisory: null,
+    called: false,
+    enabled: false,
+    fail_safe: null,
+    failure: null,
+    impact: null,
+    requires_human_confirmation: false,
+    status: "not-enabled",
+    verdict: null,
+    ...overrides,
+  };
+}
+
+export const RISK_CHECKLIST = Object.freeze([
+  { id: "missing-caveats", status: "ok" },
+  { id: "ambiguous-blast-radius", status: "concern" },
+  { id: "contradicts-telemetry", status: "not-applicable" },
+  { id: "missing-rollback", status: "ok" },
+  { id: "scope-exceeds-request", status: "ok" },
+]);
+
+const JUDGE_NOT_ENABLED = {
+  code: "ksre:violation-category/missing-precondition",
+  category: "ksre:violation-category/missing-precondition",
+  rule: "verifier:rule/judge-not-enabled",
+  message: "The optional risk judge is not enabled in this service.",
+};
+
+// An evaluate_risk envelope in the shape of the pinned service. The default is
+// the judge-not-enabled answer on a proposal. A test names what differs.
+export function riskEnvelope({ gate = "proposal", verdict = "repair", deterministic = verdict, violations, claim = "unverified", quarantined = false, judge, judgeDetails } = {}) {
+  const body = passEnvelope("evaluate_risk", gate);
+  body.result = {
+    ...body.result,
+    gate_context: gate,
+    verdict,
+    deterministic_verdict: deterministic,
+    violations: violations ?? (verdict === "pass" ? [] : [{ ...JUDGE_NOT_ENABLED }]),
+  };
+  if (claim === null) delete body.result.claim_status;
+  else body.result.claim_status = claim;
+  if (quarantined === null) delete body.result.quarantined;
+  else body.result.quarantined = quarantined;
+  if (judge) body.result.judge = judge;
+  body.details = { judge: riskJudge(judgeDetails) };
+  return body;
+}
 
 // The shape the pinned service answers a lookup with: details.kb, a page of
 // records, and the match counts.
@@ -131,6 +183,12 @@ export async function startFixture(script = { kind: "pass" }) {
       // A tool it does not name gets a plain pass.
       const current = picked.byTool ? (picked.byTool[tool] ?? { kind: "pass" }) : picked;
       if (current.hang) return;
+      // script.risk: the exact reply to an evaluate_risk call, or a function of its request body.
+      if (tool === "evaluate_risk" && current.risk !== undefined) {
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify(typeof current.risk === "function" ? current.risk(body) : current.risk));
+        return;
+      }
       const lookup = LOOKUPS.includes(tool);
       const gate = tool === "plan_diagnostics" || lookup ? "proposal" : (body.gate_context === "proposal" ? "proposal" : "tool-execution");
       const chosen = current.only && current.only !== tool ? { kind: "pass" } : current;

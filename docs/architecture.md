@@ -113,7 +113,7 @@ A write is a kubectl verb such as `annotate`, `label`, `patch`, `apply`, `scale`
 
 `block` covers Secrets and `--raw` paths under `/secret` or `/secrets`, `kubectl config`, `--token`, `--password`, `exec`, `debug`, `attach`, `cp`, and shell metacharacters.
 
-MCP reads are tool names, after the `mcp__server__` prefix, that start with `list_`, `get_`, `describe_`, `export_`, `compare_`, or `check_`. A write word in the name (`register`, `delete`, `update`, `add_`, `stop_`, and the others in the policy file) makes it a write or destructive call even if the name also starts with `get_` or `list_`. The one named exception is `lookup_fact_frames` and `lookup_kb` on the server `kafka-sre-verifier`: after the argument scan and a check against the published input shape they are reads, and a bad argument is `block`. On another server they are not on the list.
+MCP reads are tool names, after the `mcp__server__` prefix, that start with `list_`, `get_`, `describe_`, `export_`, `compare_`, or `check_`. A write word in the name (`register`, `delete`, `update`, `add_`, `stop_`, and the others in the policy file) makes it a write or destructive call even if the name also starts with `get_` or `list_`. The named exceptions are `lookup_fact_frames`, `lookup_kb`, and `evaluate_risk` on the server `kafka-sre-verifier`: after the argument scan and a check against the published input shape they are reads, and a bad argument is `block`. On another server they are not on the list.
 
 ## Pi files
 
@@ -147,7 +147,7 @@ Brokers stay disabled until their environment is known. `kafka-sre-agents` is no
 | `src/clusters.mjs` | JSON load and environment lookup |
 | `src/environments.mjs` | Trust levels and which environment a command hits |
 | `src/policy.mjs` | Shared allow / confirm / block rules |
-| `src/verifier.mjs` | Loopback client for the seven verifier tools |
+| `src/verifier.mjs` | Loopback client for the eight verifier tools |
 | `src/verifier-overlay.mjs` | Stages `runbooks/` and memory skills as the overlay, and builds the launch command |
 | `src/evidence.mjs`, `src/evidence-lookup.mjs` | The Observed, Cited, Hypothesis, and Not checked rules, and the `--cite` lookups |
 | `src/memory.mjs` | Month action logs, decision journal, flags, skill proposals, agent notes |

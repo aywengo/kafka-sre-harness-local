@@ -5,7 +5,7 @@ description: Check a Kafka command, config snippet, or Strimzi manifest with the
 
 # Verifier
 
-The verifier is a separate process on `127.0.0.1`. This repo does not contain it. Pi and Claude Code start `scripts/verifier-mcp.mjs`, which forwards seven tools to that process: five checks and the read-only lookups `lookup_fact_frames` and `lookup_kb`.
+The verifier is a separate process on `127.0.0.1`. This repo does not contain it. Pi and Claude Code start `scripts/verifier-mcp.mjs`, which forwards eight tools to that process: five checks, the read-only lookups `lookup_fact_frames` and `lookup_kb`, and the optional `evaluate_risk`, a secondary review that can keep or raise a verdict and never lower one.
 
 The tools are `check_action`, `plan_diagnostics`, `check_config`, `check_manifest`, and `check_command`. Call one when you are about to run a command or put a config in the reply. The hook also calls the verifier when you do not. A miss blocks the command. A miss in a reply is quarantined and is not verified advice.
 

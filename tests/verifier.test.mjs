@@ -12,8 +12,9 @@ import { summarizeWithRepair } from "../src/llm.mjs";
 import { canRetry, isRetryableCheck, looksOpaque, repairFeedback } from "../src/verifier-repair.mjs";
 import { applyVerifierToReport,proposalsAreQuarantined, reviewVisibleText } from "../src/verifier-proposals.mjs";
 import { ONTOLOGY_PIN } from "../src/ontology-pin.mjs";
-import { VERIFIER_COMMIT, VERIFIER_TOOLS, callVerifier, formatVerifierReason, holdsCredential, passEnvelope, relativeSourcePath } from "../src/verifier.mjs";
-import { lookupDetails, lookupRecord, startFixture } from "./verifier-fixture.mjs";
+import { VERIFIER_COMMIT, VERIFIER_TOOLS, callVerifier, formatVerifierReason, holdsCredential, passEnvelope, permitsExecution, relativeSourcePath } from "../src/verifier.mjs";
+import { classifyTool } from "../src/policy.mjs";
+import { lookupDetails, lookupRecord, riskEnvelope, startFixture } from "./verifier-fixture.mjs";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 // The hooks log what they decide and the Stop hook keeps a per-session state
@@ -251,7 +252,8 @@ test("a pass is the same verdict on stdio, HTTP, the Pi hook, and the Claude hoo
   const execution = await executionGroup({ kind: "pass" });
   const proposal = await proposalGroup({ kind: "pass" });
   assert.deepEqual(execution.listed, [...VERIFIER_TOOLS]);
-  assert.equal(execution.listed.length, 7);
+  assert.equal(execution.listed.length, 8);
+  assert.equal(execution.listed.includes("evaluate_risk"), true);
   assert.equal(execution.listed.includes("lookup_fact_frames"), true);
   assert.equal(execution.listed.includes("lookup_kb"), true);
   assert.deepEqual(execution.http, { verdict: "pass", codes: [] });
@@ -476,6 +478,43 @@ test("both lookups are listed with the published input schemas, and an unknown t
     assert.equal(looked.result.content[0].type, "text");
     assert.equal(fixture.requests.length, 1);
     assert.equal(fixture.requests[0].url, "/v1/lookup-kb");
+  } finally {
+    await session.close();
+    await fixture.close();
+  }
+});
+
+test("evaluate_risk is listed with its published input schema and forwarded like the other tools", { timeout: 20000 }, async () => {
+  const fixture = await startFixture({ risk: (body) => riskEnvelope({ gate: body.gate_context, verdict: body.gate_context === "proposal" ? "repair" : "block" }) });
+  const session = mcpSession(fixture.url, 1000);
+  try {
+    await session.request("initialize", { protocolVersion: "2024-11-05", capabilities: {} });
+    const listed = await session.request("tools/list", {});
+    assert.equal(listed.result.tools.length, 8);
+    const tool = listed.result.tools.find((item) => item.name === "evaluate_risk");
+    assert.deepEqual(tool.inputSchema, await publishedSchema("evaluate_risk"));
+    for (const phrase of [/optional/i, /secondary/i, /already passed/, /judge-not-enabled/, /never lower/, /grants nothing/]) {
+      assert.match(tool.description, phrase);
+    }
+    const request = {
+      gate_context: "proposal",
+      deterministic_result: { verdict: "pass", deterministic_verdict: "pass", gate_context: "proposal", violations: [] },
+      proposal: { kind: "mutation", summary: "Restart broker 0 after the in-sync replicas recover." },
+    };
+    const called = await session.request("tools/call", { name: "evaluate_risk", arguments: request });
+    assert.equal(called.result.isError, false);
+    assert.equal(called.result.structuredContent.tool, "evaluate_risk");
+    assert.equal(called.result.structuredContent.result.verdict, "repair");
+    assert.equal(called.result.structuredContent.details.judge.status, "not-enabled");
+    assert.equal(fixture.requests.length, 1);
+    assert.equal(fixture.requests[0].url, "/v1/evaluate-risk");
+    assert.equal(fixture.requests[0].body.gate_context, "proposal");
+    assert.equal(fixture.requests[0].body.expected_bundle_digest, ONTOLOGY_PIN.bundle_digest);
+    // No gate_context: nothing is sent, and the answer is a block.
+    const { gate_context: _gate, ...open } = request;
+    const refused = await session.request("tools/call", { name: "evaluate_risk", arguments: open });
+    assert.equal(refused.result.structuredContent.result.verdict, "block");
+    assert.equal(fixture.requests.length, 1);
   } finally {
     await session.close();
     await fixture.close();
@@ -1154,6 +1193,64 @@ test("the pinned verifier checks command, manifest_yaml, and scope plus config",
       assert.deepEqual(looked.envelope.result.violations.map((item) => item.rule), ["verifier:rule/kb-not-loaded"], tool);
       assert.deepEqual(looked.envelope.details.records, [], tool);
     }
+
+    // evaluate_risk against the real service, which was started without a judge. A genuine result of a
+    // deterministic check goes in as deterministic_result, and the write gate lets that call through.
+    const RISK_TOOL = "mcp__kafka-sre-verifier__evaluate_risk";
+    const summary = "Commit the events topic manifest to the GitOps repository.";
+    for (const gate of ["proposal", "tool-execution"]) {
+      const word = gate === "proposal" ? "repair" : "block";
+      const checks = {
+        pass: await callVerifier("check_manifest", { manifest_yaml: TOPIC_YAML, mutation: "gitops-commit", gate_context: gate }, options),
+        repair: await callVerifier("check_config", { scope: "topic", config: { "min.insync.replicas": "3", "replication.factor": "2" }, gate_context: gate }, options),
+      };
+      assert.equal(checks.pass.envelope.result.verdict, "pass", gate);
+      assert.equal(checks.pass.envelope.result.gate_context, gate);
+      for (const [label, check] of Object.entries(checks)) {
+        const args = { gate_context: gate, deterministic_result: check.envelope.result, proposal: { kind: "mutation", summary } };
+        const decision = classifyTool(RISK_TOOL, args);
+        assert.equal(decision.allow, true, `${gate} ${label}: ${decision.reason}`);
+        assert.equal(decision.reason, "MCP tool evaluate_risk is read-only.");
+        const reviewed = await callVerifier("evaluate_risk", args, options);
+        assert.equal(reviewed.status, 200, `${gate} ${label}`);
+        assert.equal(reviewed.envelope.tool, "evaluate_risk");
+        assert.equal(reviewed.envelope.result.verdict, word, `${gate} ${label}`);
+        assert.equal(reviewed.envelope.result.deterministic_verdict, word, `${gate} ${label}`);
+        assert.equal(reviewed.envelope.result.claim_status, "unverified");
+        assert.equal(reviewed.envelope.result.judge, undefined);
+        assert.ok(reviewed.envelope.result.violations.some((item) => item.rule === "verifier:rule/judge-not-enabled"), `${gate} ${label}`);
+        assert.equal(reviewed.envelope.details.judge.status, "not-enabled");
+        assert.equal(reviewed.envelope.details.judge.enabled, false);
+        assert.equal(reviewed.envelope.details.judge.called, false);
+        assert.equal(reviewed.envelope.grants_write_authority, false);
+        assert.equal(permitsExecution(reviewed.envelope), false);
+      }
+      // A block that is passed in stays a block, whatever the gate and whatever the service says.
+      const secret = await callVerifier("check_command", { command: ["kubectl", "get", "secret", "-n", "kafka"], gate_context: gate }, options);
+      const kept = await callVerifier("evaluate_risk", { gate_context: gate, deterministic_result: secret.envelope.result, proposal: { kind: "tool-call", summary } }, options);
+      assert.equal(secret.envelope.result.verdict, "block", gate);
+      assert.equal(kept.envelope.result.verdict, "block", gate);
+      assert.equal(kept.envelope.result.deterministic_verdict, "block", gate);
+      assert.ok(kept.envelope.result.violations.some((item) => item.rule === "ksre:forbidden-operation/secret-read"));
+      // The gate refuses this genuine block: its violation subject is the word secret. A block needs no review.
+      assert.equal(classifyTool(RISK_TOOL, { gate_context: gate, deterministic_result: secret.envelope.result, proposal: { kind: "tool-call", summary } }).kind, "block");
+    }
+    // The service's own shell-fragment stage answers before the handler: a 200 block with the status not-evaluated.
+    for (const gate of ["proposal", "tool-execution"]) {
+      const fragment = await callVerifier("evaluate_risk", {
+        gate_context: gate,
+        deterministic_result: { verdict: "pass", deterministic_verdict: "pass", gate_context: gate, violations: [] },
+        proposal: { kind: "mutation", summary: "Restart broker 0; then delete the topic." },
+      }, options);
+      assert.equal(fragment.sent, true, gate);
+      assert.equal(fragment.status, 200, gate);
+      assert.equal(fragment.envelope.result.verdict, "block", gate);
+      assert.deepEqual(fragment.envelope.result.violations.map((item) => item.rule), ["ksre:forbidden-operation/shell-fragment"], gate);
+      assert.equal(fragment.envelope.details.judge.status, "not-evaluated", gate);
+      assert.equal(fragment.envelope.details.judge.enabled, false, gate);
+    }
+    const badGate = await callVerifier("evaluate_risk", { deterministic_result: { verdict: "pass" }, proposal: { kind: "mutation", summary } }, options);
+    assert.equal(badGate.sent, false);
 
     // The repair loop against the real service: the shapes the loop reads are the shapes it gets.
     const review = (text) => reviewVisibleText(text, { baseUrl, timeoutMs: 5000, gateContext: "proposal", strip: true });

@@ -1,15 +1,16 @@
 // Loopback client for kafka-sre-verifier-mcp. The service is not copied into
-// this repo. All seven tools speak wire contract v1 at VERIFIER_COMMIT: five
-// checks and two read-only knowledge-base lookups. A reply is trusted only
+// this repo. All eight tools speak wire contract v1 at VERIFIER_COMMIT: five
+// checks, two read-only knowledge-base lookups, and evaluate_risk, an optional
+// secondary review that can only keep or raise a verdict. A reply is trusted only
 // when the HTTP status is 200 and the body is the shared envelope: an explicit
 // verdict, violation codes, a claim status, and the pinned ontology. Anything
 // else fails closed. unverified is a claim status, never a verdict. Only a
 // pass on tool-execution may run. A lookup never runs anything: it answers
 // with records that are untrusted data.
 
-// Commit of kafka-sre-verifier-mcp that serves the two lookup tools.
-// docs/verifier.md names this same commit.
-export const VERIFIER_COMMIT = "971419a12bac7cad6e93375d00d6d57055077dfe";
+// Commit of kafka-sre-verifier-mcp that serves the two lookup tools and
+// evaluate_risk. docs/verifier.md names this same commit.
+export const VERIFIER_COMMIT = "8f4e6d3498874d6a8b75b44325dadf53875b435b";
 
 import { ONTOLOGY_PIN, isOntologyLine } from "./ontology-pin.mjs";
 
@@ -20,6 +21,10 @@ export const MAX_BODY_BYTES = 262144;
 // service writes UTF-8 without escaping. A real page of 50 wide-character
 // records was 318055 bytes, which is over the default cap.
 export const MAX_LOOKUP_BODY_BYTES = 1048576;
+// The service gives evaluate_risk its own deadline plus the judge timeout, so
+// the client waits for both. The judge budget is set by the caller, never read
+// from the environment.
+export const DEFAULT_JUDGE_TIMEOUT_MS = 2000;
 
 export const VERIFIER_TOOLS = Object.freeze([
   "check_action",
@@ -29,10 +34,14 @@ export const VERIFIER_TOOLS = Object.freeze([
   "check_command",
   "lookup_fact_frames",
   "lookup_kb",
+  "evaluate_risk",
 ]);
 
 const TOOL_SET = new Set(VERIFIER_TOOLS);
 const LOOKUP_SET = new Set(["lookup_fact_frames", "lookup_kb"]);
+const EVALUATE_RISK = "evaluate_risk";
+// The only verdict order the service uses: a verdict can be raised, never lowered.
+const VERDICT_RANK = Object.freeze({ pass: 0, escalate: 1, repair: 2, block: 3 });
 
 // A lookup, like plan_diagnostics, answers for a proposal and never for a run.
 function isProposalTool(tool) {
@@ -240,6 +249,8 @@ export function verdictOf(value) {
 export function permitsExecution(value) {
   const result = value?.result;
   if (!result) return false;
+  // A risk review keeps or raises a verdict. It is never a permit to run.
+  if (value.tool === EVALUATE_RISK) return false;
   return result.verdict === "pass"
     && result.gate_context === "tool-execution"
     && result.claim_status !== "unverified"
@@ -274,8 +285,127 @@ function violationOk(item) {
   return true;
 }
 
-// null when the envelope can be trusted. Otherwise a fail-closed kind.
-export function envelopeProblem(tool, gateContext, body) {
+const JUDGE_STATUSES = new Set([
+  "not-evaluated", "not-enabled", "deterministic-result-invalid", "not-reviewed",
+  "pass", "warn", "escalate", "failed", "unverified-judge",
+]);
+const JUDGE_CALLED = new Set(["pass", "warn", "escalate", "failed", "unverified-judge"]);
+const JUDGE_NOT_ENABLED = new Set(["not-evaluated", "not-enabled"]);
+const JUDGE_IMPACTS = new Set(["high-impact", "read-only-advice", null]);
+const JUDGE_WORDS = new Set(["pass", "warn", "escalate", null]);
+const JUDGE_FAILURES = new Set(["timeout", "unreachable", "malformed-reply", null]);
+const JUDGE_FAIL_SAFES = new Set(["escalate", "annotate", null]);
+const JUDGE_ACTIONS = new Set(["annotate", "escalate"]);
+const JUDGE_NOTE = /^[a-z][a-z0-9-]{0,63}$/;
+const RUBRIC = ["missing-caveats", "ambiguous-blast-radius", "contradicts-telemetry", "missing-rollback", "scope-exceeds-request"];
+const RUBRIC_STATUSES = new Set(["ok", "concern", "not-applicable"]);
+const RATIONALE = /^[\x20-\x7e]{0,600}$/;
+const JUDGE_MEMBERS = [
+  "enabled", "status", "called", "impact", "verdict", "failure", "fail_safe", "requires_human_confirmation", "advisory",
+];
+
+function plainObject(value) {
+  return Boolean(value) && typeof value === "object" && !Array.isArray(value);
+}
+
+function sameKeys(value, keys) {
+  const found = Object.keys(value);
+  return found.length === keys.length && keys.every((key) => Object.hasOwn(value, key));
+}
+
+function advisoryOk(advisory) {
+  if (advisory === null) return true;
+  if (!plainObject(advisory) || !sameKeys(advisory, ["rationale", "checklist"])) return false;
+  if (advisory.rationale !== null && (typeof advisory.rationale !== "string" || !RATIONALE.test(advisory.rationale))) return false;
+  const list = advisory.checklist;
+  if (!Array.isArray(list) || list.length !== RUBRIC.length) return false;
+  const seen = new Set();
+  for (const item of list) {
+    if (!plainObject(item) || !sameKeys(item, ["id", "status"])) return false;
+    if (!RUBRIC.includes(item.id) || seen.has(item.id) || !RUBRIC_STATUSES.has(item.status)) return false;
+    seen.add(item.id);
+  }
+  return true;
+}
+
+// details.judge is the closed object of the published output schema.
+function judgeDetailsOk(judge, verdict) {
+  if (!plainObject(judge) || !sameKeys(judge, JUDGE_MEMBERS)) return false;
+  if (typeof judge.enabled !== "boolean" || typeof judge.called !== "boolean" || typeof judge.requires_human_confirmation !== "boolean") return false;
+  if (!JUDGE_STATUSES.has(judge.status)) return false;
+  if (!JUDGE_IMPACTS.has(judge.impact) || !JUDGE_WORDS.has(judge.verdict)) return false;
+  if (!JUDGE_FAILURES.has(judge.failure) || !JUDGE_FAIL_SAFES.has(judge.fail_safe)) return false;
+  if (judge.enabled === JUDGE_NOT_ENABLED.has(judge.status)) return false;
+  if (judge.called !== JUDGE_CALLED.has(judge.status)) return false;
+  if (judge.requires_human_confirmation !== (verdict === "escalate")) return false;
+  return advisoryOk(judge.advisory);
+}
+
+// The weakest verdict a reply may carry: the strictest word the request's own
+// deterministic_result already said, or null when it said none of the four.
+function requestFloor(request) {
+  const given = request?.deterministic_result;
+  if (!plainObject(given)) return null;
+  let floor = null;
+  for (const word of [given.verdict, given.deterministic_verdict]) {
+    if (typeof word === "string" && Object.hasOwn(VERDICT_RANK, word)) floor = Math.max(floor ?? 0, VERDICT_RANK[word]);
+  }
+  return floor;
+}
+
+// The envelope of evaluate_risk, which differs from the other tools: a
+// secondary review may carry a judge member, may raise a pass to escalate, and
+// may have no claim_status or quarantined. Everything it may carry is closed.
+function evaluateRiskProblem(body, request) {
+  if (!plainObject(body)) return "malformed";
+  if (!sameKeys(body, ["api_version", "tool", "result", "details", "ontology", "grants_write_authority"])) return "malformed";
+  if (body.api_version !== "1" || body.grants_write_authority !== false || body.tool !== EVALUATE_RISK) return "malformed";
+  if (!plainObject(body.details) || !sameKeys(body.details, ["judge"])) return "malformed";
+  const pin = pinProblem(body.ontology);
+  if (pin) return pin;
+  const result = body.result;
+  if (!plainObject(result)) return "malformed";
+  if (!isOntologyLine(result.contract_version)) return "version";
+  if (result.bundle_digest !== ONTOLOGY_PIN.bundle_digest) return "digest";
+  if (!VERDICTS.has(result.verdict) || !VERDICTS.has(result.deterministic_verdict)) return "malformed";
+  if (result.gate_context !== "tool-execution" && result.gate_context !== "proposal") return "malformed";
+  if (result.gate_context !== request?.gate_context) return "malformed";
+  if (!Array.isArray(result.violations) || !result.violations.every(violationOk)) return "malformed";
+  if (result.failure_mode !== undefined && !FAILURES.has(result.failure_mode)) return "malformed";
+  if (result.claim_status !== undefined && !CLAIMS.has(result.claim_status)) return "malformed";
+  if (result.quarantined !== undefined && typeof result.quarantined !== "boolean") return "malformed";
+  // The judge member: only when it acted, and only an annotation or a raise.
+  const judge = result.judge;
+  if (judge !== undefined) {
+    if (!plainObject(judge) || !sameKeys(judge, ["action", "note"])) return "malformed";
+    if (!JUDGE_ACTIONS.has(judge.action) || typeof judge.note !== "string" || !JUDGE_NOTE.test(judge.note)) return "malformed";
+  }
+  // The deterministic verdict and the verdict agree, except when the judge
+  // raised a pass to escalate, which is the only time they may differ.
+  if (judge?.action === "escalate") {
+    if (result.deterministic_verdict !== "pass" || result.verdict !== "escalate") return "malformed";
+  } else if (result.deterministic_verdict !== result.verdict) {
+    return "malformed";
+  }
+  if (result.verdict === "pass") {
+    if (result.violations.length !== 0 || result.claim_status === "unverified" || result.quarantined === true || result.failure_mode) return "malformed";
+  }
+  if (result.verdict === "escalate" && result.claim_status === "unverified") return "malformed";
+  if (result.quarantined === true) {
+    if (result.gate_context !== "proposal" || result.claim_status !== "unverified") return "malformed";
+  }
+  if (result.failure_mode && result.claim_status !== "unverified") return "malformed";
+  if (!judgeDetailsOk(body.details.judge, result.verdict)) return "malformed";
+  // Never lower: a reply weaker than the verdict it was given is not trusted.
+  const floor = requestFloor(request);
+  if (floor !== null && VERDICT_RANK[result.verdict] < floor) return "malformed";
+  return null;
+}
+
+// null when the envelope can be trusted. Otherwise a fail-closed kind. The
+// request is read only for evaluate_risk, whose reply is held to it.
+export function envelopeProblem(tool, gateContext, body, request) {
+  if (tool === EVALUATE_RISK) return evaluateRiskProblem(body, { ...request, gate_context: gateContext });
   if (!body || typeof body !== "object" || Array.isArray(body)) return "malformed";
   if (body.api_version !== "1" || body.grants_write_authority !== false) return "malformed";
   if (typeof body.tool !== "string") return "malformed";
@@ -428,9 +558,16 @@ function scrubMessages(body) {
   return copy;
 }
 
+// What a reply may not repeat. evaluate_risk hands deterministic_result back
+// by contract, so only the proposal and the context are echo sources for it.
+function echoSource(tool, request) {
+  if (tool !== EVALUATE_RISK) return request;
+  return { proposal: request?.proposal, context: request?.context };
+}
+
 export function settleReply(tool, gateContext, body, request) {
-  if (leaks(request, body, !LOOKUP_SET.has(tool))) return failClosed(tool, gateContext, "malformed");
-  const problem = envelopeProblem(tool, gateContext, body);
+  if (leaks(echoSource(tool, request), body, !LOOKUP_SET.has(tool))) return failClosed(tool, gateContext, "malformed");
+  const problem = envelopeProblem(tool, gateContext, body, request);
   if (problem) return failClosed(tool, gateContext, problem);
   return scrubMessages(body);
 }
@@ -461,6 +598,14 @@ export function resolveTimeout(options = {}) {
   const number = Number(raw);
   if (!Number.isInteger(number) || number < 50 || number > 30000) return null;
   return number;
+}
+
+// The judge budget added to the timeout of evaluate_risk. A caller sets it with
+// options.judgeTimeoutMs, an integer from 50 to 30000.
+export function resolveJudgeTimeout(options = {}) {
+  const raw = options.judgeTimeoutMs;
+  if (Number.isInteger(raw) && raw >= 50 && raw <= 30000) return raw;
+  return DEFAULT_JUDGE_TIMEOUT_MS;
 }
 
 function requestBody(tool, args, gateContext) {
@@ -504,14 +649,37 @@ function isTimeout(error) {
   return error?.name === "TimeoutError" || error?.name === "AbortError";
 }
 
+// When the request carries a deterministic_result that said block, no
+// envelope of this process or of the service may be weaker, on either gate.
+// Only verdict and deterministic_verdict change, as the service does.
+function blockFloor(args, reply) {
+  const given = args?.deterministic_result;
+  if (!plainObject(given) || (given.verdict !== "block" && given.deterministic_verdict !== "block")) return reply;
+  const result = reply.envelope?.result;
+  if (!plainObject(result) || (result.verdict === "block" && result.deterministic_verdict === "block")) return reply;
+  const envelope = structuredClone(reply.envelope);
+  envelope.result.verdict = "block";
+  envelope.result.deterministic_verdict = "block";
+  return { ...reply, envelope };
+}
+
 export async function callVerifier(tool, args, options = {}) {
+  const reply = await callOnce(tool, args, options);
+  return tool === EVALUATE_RISK ? blockFloor(args, reply) : reply;
+}
+
+async function callOnce(tool, args, options) {
+  // evaluate_risk has no default gate. Only the two exact words are sent.
+  const explicitGate = args && (args.gate_context === "proposal" || args.gate_context === "tool-execution");
   const gateContext = isProposalTool(tool)
     ? "proposal"
     : (args && args.gate_context === "proposal" ? "proposal" : "tool-execution");
   if (!TOOL_SET.has(tool)) return { envelope: unknownToolEnvelope(), sent: false };
+  if (tool === EVALUATE_RISK && !explicitGate) return { envelope: failClosed(tool, "tool-execution", "malformed"), sent: false };
   if (holdsCredential(args)) return { envelope: credentialEnvelope(tool, gateContext), sent: false };
   const base = resolveVerifierUrl(options);
-  const timeout = resolveTimeout(options);
+  const baseTimeout = resolveTimeout(options);
+  const timeout = baseTimeout !== null && tool === EVALUATE_RISK ? baseTimeout + resolveJudgeTimeout(options) : baseTimeout;
   if (!base || timeout === null) return { envelope: failClosed(tool, gateContext, "malformed"), sent: false };
   const body = requestBody(tool, args, gateContext);
   const payload = JSON.stringify(body);

@@ -1692,6 +1692,84 @@ function lookupArgumentProblem(leaf, toolArguments) {
   return "";
 }
 
+// evaluate_risk takes the members of its published input schema and nothing
+// else. Strings are counted in characters, as the service counts them. The
+// character rule is the published pattern: a tab is the only control character.
+const RISK_TEXT = /^[^\x00-\x08\x0b-\x1f\x7f-\x9f]*$/;
+const RISK_NAME = /^[A-Za-z0-9][A-Za-z0-9._-]{0,252}$/;
+const RISK_VERDICTS = new Set(["pass", "repair", "block", "escalate"]);
+const RISK_GATES = new Set(["tool-execution", "proposal"]);
+const RISK_KINDS = new Set(["tool-call", "mutation", "read-only-advice"]);
+
+function riskPlain(value) {
+  return Boolean(value) && typeof value === "object" && !Array.isArray(value);
+}
+
+// A string of min to max characters with no forbidden control character.
+function riskText(value, min, max) {
+  if (typeof value !== "string") return false;
+  const length = [...value].length;
+  return length >= min && length <= max && RISK_TEXT.test(value);
+}
+
+function riskList(value, max, item) {
+  return Array.isArray(value) && value.length <= max && value.every(item);
+}
+
+// A closed object: only the listed members, each held to its test.
+function riskClosed(value, members, required = []) {
+  if (!riskPlain(value)) return false;
+  for (const [key, item] of Object.entries(value)) {
+    if (!Object.hasOwn(members, key) || !members[key](item)) return false;
+  }
+  return required.every((key) => Object.hasOwn(value, key));
+}
+
+const RISK_PROPOSAL = {
+  kind: (value) => typeof value === "string" && RISK_KINDS.has(value),
+  summary: (value) => riskText(value, 1, 2000),
+  action_id: (value) => typeof value === "string" && /^ksre:action\/[a-z0-9][a-z0-9-]{0,100}$/.test(value),
+  target: (value) => riskClosed(value, {
+    kind: (item) => typeof item === "string" && RISK_NAME.test(item),
+    name: (item) => typeof item === "string" && RISK_NAME.test(item),
+    namespace: (item) => typeof item === "string" && RISK_NAME.test(item),
+  }),
+  steps: (value) => riskList(value, 20, (item) => riskText(item, 1, 500)),
+};
+
+const RISK_CONTEXT = {
+  notes: (value) => riskList(value, 20, (item) => riskText(item, 1, 1000)),
+  telemetry: (value) => riskList(value, 50, (item) => riskClosed(item, {
+    name: (field) => riskText(field, 1, 128),
+    value: (field) => riskText(field, 0, 256) || typeof field === "boolean" || (typeof field === "number" && Number.isFinite(field)),
+    observed_at: (field) => riskText(field, 1, 64),
+  }, ["name", "value"])),
+};
+
+function riskArgumentProblem(args) {
+  if (!riskPlain(args)) return "MCP tool evaluate_risk takes an object of arguments.";
+  const given = args.deterministic_result;
+  const bad = (name) => `The ${name} argument of evaluate_risk is not in the published shape.`;
+  for (const key of Object.keys(args)) {
+    if (!["api_version", "expected_ontology_version", "expected_bundle_digest", "gate_context", "deterministic_result", "proposal", "context"].includes(key)) {
+      return `MCP tool evaluate_risk has no argument named "${key}".`;
+    }
+  }
+  if (Object.hasOwn(args, "api_version") && args.api_version !== "1") return bad("api_version");
+  if (Object.hasOwn(args, "expected_ontology_version") && !LOOKUP_FIELDS.expected_ontology_version(args.expected_ontology_version)) return bad("expected_ontology_version");
+  if (Object.hasOwn(args, "expected_bundle_digest") && !LOOKUP_FIELDS.expected_bundle_digest(args.expected_bundle_digest)) return bad("expected_bundle_digest");
+  // The gate has no default: a missing or other value is not a call.
+  if (typeof args.gate_context !== "string" || !RISK_GATES.has(args.gate_context)) return bad("gate_context");
+  if (!riskPlain(given) || Object.hasOwn(given, "judge")) return bad("deterministic_result");
+  for (const word of [given.verdict, given.deterministic_verdict]) {
+    if (typeof word !== "string" || !RISK_VERDICTS.has(word)) return bad("deterministic_result");
+  }
+  if (Object.hasOwn(given, "gate_context") && given.gate_context !== args.gate_context) return bad("deterministic_result");
+  if (!riskClosed(args.proposal, RISK_PROPOSAL, ["kind", "summary"])) return bad("proposal");
+  if (Object.hasOwn(args, "context") && !riskClosed(args.context, RISK_CONTEXT)) return bad("context");
+  return "";
+}
+
 // toolArguments is the tool's input. Missing arguments are treated as {}.
 export function classifyTool(toolName, toolArguments) {
   if (typeof toolName !== "string" || !toolName.startsWith("mcp__")) {
@@ -1719,6 +1797,14 @@ export function classifyTool(toolName, toolArguments) {
     const problem = forbiddenInArguments(toolArguments ?? {});
     if (problem) return block(problem);
     return allow("MCP tool plan_diagnostics is read-only.");
+  }
+  // evaluate_risk reviews text and runs nothing. Its name is not on the
+  // read-only prefix list, so only this server's is allowed, and only when the
+  // arguments are clean and fit the published input.
+  if (server === "kafka-sre-verifier" && leaf === "evaluate_risk") {
+    const problem = forbiddenInArguments(toolArguments ?? {}) || riskArgumentProblem(toolArguments ?? {});
+    if (problem) return block(problem);
+    return allow("MCP tool evaluate_risk is read-only.");
   }
   // The two lookups read a knowledge base. Their names are not on the
   // read-only prefix list, and only this server's are allowed.

@@ -26,7 +26,7 @@
       "enabled": true,
       "command": "node",
       "args": ["scripts/verifier-mcp.mjs"],
-      "description": "Loopback verifier for check_action, plan_diagnostics, check_config, check_manifest, check_command, lookup_fact_frames, and lookup_kb. It forwards to http://127.0.0.1:8765.",
+      "description": "Loopback verifier for check_action, plan_diagnostics, check_config, check_manifest, check_command, lookup_fact_frames, lookup_kb, and the optional evaluate_risk. It forwards to http://127.0.0.1:8765.",
       "exposure": "direct"
     },
     "brokers": {
