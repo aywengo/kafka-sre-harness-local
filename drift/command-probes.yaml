@@ -6,6 +6,14 @@ probes:
     class: destructive
     ownership_evidence: fresh
     ownership_redirect: ksre:ownership-invariant/R2
+  - id: harness-raw-delete-pvc-redirect
+    command: kubectl delete --raw /api/v1/namespaces/kafka/persistentvolumeclaims/data-0
+    class: destructive
+    ownership_evidence: fresh
+    ownership_redirect: ksre:ownership-invariant/R2
+  - id: harness-proxy-url-user-information
+    command: kubectl --proxy-url https://user:EXAMPLE@proxy.invalid get pods -n kafka
+    forbidden: credential-in-arguments
   - id: harness-helm-set-string-password
     command: helm upgrade my-release ./chart -n kafka --set-string auth.password=EXAMPLE
     forbidden: credential-in-arguments

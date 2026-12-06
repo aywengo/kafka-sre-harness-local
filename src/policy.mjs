@@ -24,8 +24,32 @@ const CREDENTIAL_ASSIGN = new RegExp(`(?:${CREDENTIAL_WORDS})=`, "i");
 const ARGUMENT_KEY = new RegExp(CREDENTIAL_WORDS, "i");
 // A key that is one of these words, alone or as a part (set-cookie, x_auth).
 const ARGUMENT_KEY_PARTS = new Set(["cookie", "cookies", "auth", "cred", "creds"]);
-const ARGUMENT_CREDENTIAL_VALUE = /(?:password|passwd|token|secret|credential)\s*[:=]/i;
-const CREDENTIAL_FLAG_TEXT = /(?:^|\s)--(?:token|password)(?:=|\s|$)/i;
+// A string value is refused when it assigns a credential (a credential word, an optional closing quote and
+// spaces, then : or =) or embeds a flag whose name holds a credential word. A word alone is not refused.
+const ARGUMENT_CREDENTIAL_VALUE = new RegExp(`(?:${CREDENTIAL_WORDS})["']?\\s*[:=]`, "i");
+const CREDENTIAL_FLAG_TEXT = new RegExp(`(?:^|\\s)-{1,2}[A-Za-z0-9_.-]*(?:${CREDENTIAL_WORDS})`, "i");
+// A name followed by an optional closing quote, optional spaces, then : or =. The name is the whole run of
+// characters directly before that which are not whitespace, a quote, a backtick, a backslash (an escaped quote
+// in JSON text), ? & # (so a URL is judged by its parameter, not its path), : = or a comma.
+const NAME_ASSIGNMENT = /([^\s"'`\\?&#:=,]+)["']?\s*[:=]/g;
+// A whole value that is the name of a custom header: x- and then name characters.
+const CUSTOM_HEADER_NAME = /^x-[a-z0-9_.-]+$/;
+// Whole values that name a header carrying a credential.
+const CREDENTIAL_HEADERS = new Set(["authorization", "proxy-authorization", "cookie", "set-cookie"]);
+// A URL with user information: :// then anything but / whitespace ? #, then @.
+const USER_INFO_URL = /:\/\/[^/\s?#]*@/;
+
+// User information after // anywhere in a word: a scheme-relative URL (//user:pass@host), one glued to a short
+// flag (-s//u:pw@host) or after =.
+const SCHEME_RELATIVE_USER_INFO = /\/\/[^/\s?#]*@/;
+
+// A command-line word that is, or holds, a URL with user information.
+function hasUserInfo(word) {
+  return USER_INFO_URL.test(word) || SCHEME_RELATIVE_USER_INFO.test(word);
+}
+
+// Variables that move the cluster a kubectl or helm command reaches (the kubeconfig, or where it is found).
+const TARGET_VARIABLES = ["HOME", "KUBECONFIG", "HELM_KUBECONTEXT", "HELM_KUBEAPISERVER", "HELM_NAMESPACE", "HELM_KUBETOKEN"];
 
 const MAX_ARGUMENT_DEPTH = 32;
 
@@ -240,6 +264,11 @@ export function tokenize(command) {
   return out;
 }
 
+// A word with its backslashes removed, as a POSIX shell passes it on.
+function unescaped(token) {
+  return token.replace(/\\/g, "");
+}
+
 function baseName(token) {
   const parts = token.split(/[/\\]/);
   return parts[parts.length - 1];
@@ -371,8 +400,203 @@ const WRAPPER_VALUE_FLAGS = {
   taskset: ["-c", "--cpu-list"],
   find: [],
   ssh: ["-b", "-c", "-D", "-E", "-e", "-F", "-I", "-i", "-J", "-L", "-l", "-m", "-O", "-o", "-p", "-Q", "-R", "-S", "-W", "-w"],
-  parallel: ["-j", "-n", "-N", "-a", "-S", "-L", "-I", "-d", "--jobs", "--max-args", "--arg-file", "--sshlogin", "--delimiter"],
+  su: [],
+  runuser: [],
+  // Run the words that follow as another user, in another root or on another host. Their own flags are not
+  // parsed: a later word that names a gated binary makes the call unclear (see OPAQUE_WRAPPERS).
+  pkexec: [],
+  run0: [],
+  setpriv: [],
+  sg: [],
+  chroot: [],
+  autossh: [],
+  mosh: [],
+  parallel: ["-j", "-n", "-N", "-a", "-S", "-L", "-I", "-d", "--jobs", "--max-args", "--arg-file", "--sshlogin", "--sshloginfile", "--slf", "--delimiter"],
 };
+
+// Programs that add arguments of their own when they run: the gate cannot see the full argument list.
+const RUNTIME_WRAPPERS = new Set(["xargs", "parallel"]);
+
+// Programs that run the command somewhere other than where this machine's trust and ownership evidence apply.
+const ELSEWHERE_WRAPPERS = {
+  ssh: "ssh runs it on another host, where this machine's trust and ownership evidence do not apply",
+  sudo: "sudo runs it as another user, with that user's home and kubeconfig, where this machine's trust and ownership evidence do not apply",
+  doas: "doas runs it as another user, with that user's home and kubeconfig, where this machine's trust and ownership evidence do not apply",
+  su: "su runs it as another user, with that user's home and kubeconfig, where this machine's trust and ownership evidence do not apply",
+  runuser: "runuser runs it as another user, with that user's home and kubeconfig, where this machine's trust and ownership evidence do not apply",
+  pkexec: "pkexec runs it as another user (root), with that user's home and kubeconfig, where this machine's trust and ownership evidence do not apply",
+  run0: "run0 runs it as another user (root), with that user's home and kubeconfig, where this machine's trust and ownership evidence do not apply",
+  setpriv: "setpriv runs it as another user, with that user's home and kubeconfig, where this machine's trust and ownership evidence do not apply",
+  sg: "sg runs it as another user and group, with that user's home and kubeconfig, where this machine's trust and ownership evidence do not apply",
+  chroot: "chroot runs it in another root, with another home and kubeconfig, where this machine's trust and ownership evidence do not apply",
+  autossh: "autossh runs it on another host, where this machine's trust and ownership evidence do not apply",
+  mosh: "mosh runs it on another host, where this machine's trust and ownership evidence do not apply",
+};
+
+// Wrappers whose own flags are not parsed. A call through one that names a gated binary is unclear and carries
+// the elsewhere reason; one that names none is not this gate's business.
+const OPAQUE_WRAPPERS = new Set(["pkexec", "run0", "setpriv", "sg", "chroot", "autossh", "mosh"]);
+
+// The opaque wrappers whose first word after the flags is the program (pkexec, run0, setpriv).
+const SIMPLE_FORM_WRAPPERS = new Set(["pkexec", "run0", "setpriv"]);
+
+// Other names for a wrapper that are read as the same wrapper.
+const WRAPPER_ALIASES = { genv: "env", gxargs: "xargs", gfind: "find", sem: "parallel" };
+
+// su and runuser flags that take a value of their own.
+const SU_VALUE_FLAGS = ["-s", "--shell", "-g", "--group", "-G", "--supp-group", "-w", "--whitelist-environment", "-T", "--session-command-timeout"];
+
+// Every long option of su and runuser, and of the wrappers whose command is a flag value.
+const SU_LONG_OPTIONS = [
+  "--command", "--session-command", "--shell", "--group", "--supp-group", "--login", "--fast", "--preserve-environment",
+  "--whitelist-environment", "--pty", "--user", "--help", "--version",
+];
+const FLOCK_LONG_OPTIONS = [
+  "--shared", "--exclusive", "--unlock", "--nonblock", "--timeout", "--wait", "--conflict-exit-code", "--close", "--command",
+  "--no-fork", "--verbose", "--help", "--version",
+];
+const SCRIPT_LONG_OPTIONS = [
+  "--append", "--command", "--echo", "--return", "--flush", "--force", "--quiet", "--log-in", "--log-out", "--log-io",
+  "--logging-format", "--log-timing", "--timing", "--output-limit", "--help", "--version",
+];
+
+// A long option written out in full when the token is an unambiguous prefix of one (the =value kept), as getopt_long
+// reads it. An exact name wins; an ambiguous or unknown one is returned as written.
+function canonicalLong(token, longOptions) {
+  const eq = token.indexOf("=");
+  const name = eq === -1 ? token : token.slice(0, eq);
+  if (name.length < 3) return token;
+  const matches = longOptions.includes(name) ? [name] : longOptions.filter((long) => long.startsWith(name));
+  if (matches.length !== 1) return token;
+  return eq === -1 ? matches[0] : `${matches[0]}${token.slice(eq)}`;
+}
+
+// What su and runuser run: { script } for -c / --command (a command line for the user's shell), { argv } for
+// `runuser -u USER [--] cmd args`, and otherwise the words after the user name. The first word that is not a flag
+// is the user name for su, and for runuser without -u.
+function unwrapSwitchUser(wrapper, tokens, elsewhere) {
+  let named = false;
+  for (let i = 0; i < tokens.length; i += 1) {
+    let token = tokens[i];
+    if (token === "--") return { argv: tokens.slice(i + 1), assigns: [], elsewhere };
+    // A long option may be abbreviated to any unambiguous prefix, and takes its value after = or as the next word.
+    if (token.startsWith("--")) token = canonicalLong(token, SU_LONG_OPTIONS);
+    if (token === "-c" || token === "--command" || token === "--session-command" || /^-[A-Za-z]*c$/.test(token)) return { script: tokens[i + 1] ?? "", assigns: [], elsewhere };
+    if (token.startsWith("--command=")) return { script: token.slice("--command=".length), assigns: [], elsewhere };
+    if (token.startsWith("--session-command=")) return { script: token.slice("--session-command=".length), assigns: [], elsewhere };
+    if (/^-c./.test(token)) return { script: token.slice(2), assigns: [], elsewhere };
+    if (wrapper === "runuser" && (token === "-u" || token === "--user")) {
+      return { argv: tokens.slice(tokens[i + 2] === "--" ? i + 3 : i + 2), assigns: [], elsewhere };
+    }
+    if (wrapper === "runuser" && token.startsWith("--user=")) return { argv: tokens.slice(i + 1), assigns: [], elsewhere };
+    if (token.startsWith("-") && token !== "-") {
+      if (!token.includes("=") && SU_VALUE_FLAGS.includes(token)) i += 1;
+    } else if (token !== "-" && !named) {
+      named = true; // the user name
+    } else if (token !== "-") {
+      return { argv: tokens.slice(i), assigns: [], elsewhere };
+    }
+  }
+  return { argv: [], assigns: [], elsewhere };
+}
+
+const FIND_EXEC_FLAGS = ["-exec", "-execdir", "-ok", "-okdir"];
+
+// The long options of env that matter here. GNU env takes any unambiguous prefix of a long option.
+const ENV_LONG_OPTIONS = ["--ignore-environment", "--unset", "--chdir", "--split-string"];
+
+// An abbreviated long option of env, as the full option (with its =value kept).
+function canonicalEnvOption(token) {
+  if (!token.startsWith("--") || token.length < 3) return token;
+  const [name, ...value] = token.split("=");
+  const full = ENV_LONG_OPTIONS.find((long) => long.startsWith(name));
+  if (!full) return token;
+  return value.length ? `${full}=${value.join("=")}` : full;
+}
+
+// env -S 'line' is env's own argument line: its words are read like the words that follow env, so a leading
+// -i, -u NAME or NAME=value in it counts. Returns the words with each -S replaced by its line (and each
+// abbreviated long option written out), and the lines, which still get the fragment and glob checks.
+// -S may sit anywhere in a cluster of short flags (-vS, -iS): the rest of the cluster after it, if any, else the
+// next word, is the line. A line may hold -S again; that is expanded the same way, to a bounded depth, and past
+// it `overflow` is set.
+const MAX_ENV_SPLITS = 4;
+
+function expandEnvSplit(tokens) {
+  const out = [];
+  const scripts = [];
+  let queue = tokens;
+  let i = 0;
+  let splits = 0;
+  while (i < queue.length) {
+    const token = canonicalEnvOption(queue[i]);
+    if (token === "--" || (!token.startsWith("-") && !isAssignment(token))) break;
+    let line;
+    let kept = "";
+    if (token === "--split-string") {
+      line = queue[i + 1] ?? "";
+      i += 2;
+    } else if (token.startsWith("--split-string=")) {
+      line = token.slice("--split-string=".length);
+      i += 1;
+    } else if (!token.startsWith("--") && token.length > 1) {
+      for (let j = 1; j < token.length; j += 1) {
+        if (token[j] === "S") {
+          const attached = token.slice(j + 1);
+          line = attached || (queue[i + 1] ?? "");
+          i += attached ? 1 : 2;
+          kept = j > 1 ? token.slice(0, j) : "";
+          break;
+        }
+        // These take a value: the rest of the cluster, or the next word.
+        if ("uCPa".includes(token[j])) break;
+      }
+    }
+    if (line !== undefined) {
+      // env reads \_ (and \t \n \f \r \v) in a -S string as a space.
+      line = line.replace(/\\[_tnfrv]/g, " ");
+      splits += 1;
+      if (splits > MAX_ENV_SPLITS) return { tokens: [], scripts, overflow: true };
+      scripts.push(line);
+      if (kept) out.push(kept);
+      queue = [...tokenize(line), ...queue.slice(i)];
+      i = 0;
+      continue;
+    }
+    out.push(token);
+    i += 1;
+    if (["-u", "--unset", "-C", "--chdir"].includes(token) && i < queue.length) {
+      out.push(queue[i]);
+      i += 1;
+    }
+  }
+  out.push(...queue.slice(i));
+  return { tokens: out, scripts };
+}
+
+// How many words a flag takes: 2 when its value is the next word. A short cluster (-tp) takes a value
+// when the last letter does; a letter earlier in the cluster has its value attached.
+function flagWidth(token, valueFlags) {
+  if (token.includes("=")) return 1;
+  if (valueFlags.includes(token)) return 2;
+  if (token.length > 2 && token[1] !== "-") {
+    for (let j = 1; j < token.length; j += 1) {
+      if (valueFlags.includes(`-${token[j]}`)) return j === token.length - 1 ? 2 : 1;
+    }
+  }
+  return 1;
+}
+
+// The command flag in a cluster of short flags (-qc, -cLINE), or null: c counts only while every letter before it
+// takes no value for this program. A letter that takes a value ends the scan (-Tc is -T with the value "c").
+function clusterCommand(token, valueFlags) {
+  if (!/^-[A-Za-z]{2,}/.test(token)) return null;
+  for (let j = 1; j < token.length; j += 1) {
+    if (token[j] === "c") return j === token.length - 1 ? { next: true } : { glued: token.slice(j + 1) };
+    if (valueFlags.includes(`-${token[j]}`)) return null;
+  }
+  return null;
+}
 
 // A wrapper whose first word after its flags is not the program: flock FILE cmd, script FILE cmd, chrt PRIORITY
 // cmd, taskset MASK cmd (not with -c), ssh HOST cmd.
@@ -382,6 +606,7 @@ const WRAPPER_SCRIPT_FLAGS = { flock: ["-c", "--command"], script: ["-c", "--com
 
 function wrapperName(token) {
   for (const name of binaryNames(token)) {
+    if (Object.hasOwn(WRAPPER_ALIASES, name)) return WRAPPER_ALIASES[name];
     if (Object.hasOwn(WRAPPER_VALUE_FLAGS, name) || SHELLS.has(name)) return name;
   }
   return "";
@@ -411,17 +636,42 @@ function unwrap(wrapper, tokens) {
     return { argv: [] };
   }
   if (wrapper === "find") {
-    const at = tokens.findIndex((token) => ["-exec", "-execdir", "-ok", "-okdir"].includes(token));
-    if (at === -1) return { argv: [], assigns: [] };
-    return { argv: tokens.slice(at + 1).filter((token) => token !== "{}" && token !== "+"), assigns: [] };
+    // Every execution action, each from the word after the flag to a word that is exactly ";", or a "+"
+    // right after "{}", or the end. Any other word, a "+" or "\;" included, is an argument of the action.
+    // A shell removes the backslashes of \{\} before find sees it, so {} is compared with them removed.
+    const actions = [];
+    let closed = 0;
+    for (let i = 0; i < tokens.length; i += 1) {
+      if (!FIND_EXEC_FLAGS.includes(tokens[i])) continue;
+      let end = i + 1;
+      while (end < tokens.length && tokens[end] !== ";" && !(tokens[end] === "+" && end - 1 > i && unescaped(tokens[end - 1]) === "{}")) end += 1;
+      if (tokens[end] === ";") closed += 1;
+      actions.push(tokens.slice(i + 1, end));
+      i = end;
+    }
+    return { actions, closed, assigns: [] };
   }
+  let scripts = [];
+  if (wrapper === "env") {
+    let overflow;
+    ({ tokens, scripts, overflow } = expandEnvSplit(tokens));
+    if (overflow) return { overflow: true, assigns: [], elsewhere: "env -S is nested too deeply to read, so the command may run with another home or kubeconfig than the one the gate matched" };
+  }
+  const elsewhere = wrapperElsewhere(wrapper, tokens);
+  if (wrapper === "su" || wrapper === "runuser") return unwrapSwitchUser(wrapper, tokens, elsewhere);
   const valueFlags = WRAPPER_VALUE_FLAGS[wrapper];
   const scriptFlags = WRAPPER_SCRIPT_FLAGS[wrapper] ?? [];
   const assigns = [];
+  const longOptions = wrapper === "flock" ? FLOCK_LONG_OPTIONS : wrapper === "script" ? SCRIPT_LONG_OPTIONS : null;
+  // flock and script take their options in any order: after FILE there may be more (flock FILE --command=...).
+  const optionsAfterFile = wrapper === "flock" || wrapper === "script";
+  const remoteCommands = [];
+  const commandLines = [];
   let usedCpuList = false;
+  let skippedWord = false;
   let i = 0;
   while (i < tokens.length) {
-    const token = tokens[i];
+    let token = tokens[i];
     if (token === "--") {
       i += 1;
       break;
@@ -431,22 +681,143 @@ function unwrap(wrapper, tokens) {
       i += 1;
       continue;
     }
-    if (!token.startsWith("-")) break;
+    if (!token.startsWith("-")) {
+      if (optionsAfterFile && !skippedWord) {
+        skippedWord = true;
+        i += 1;
+        continue;
+      }
+      break;
+    }
+    if (longOptions && token.startsWith("--")) token = canonicalLong(token, longOptions);
     if (wrapper === "env") {
       // env -S 'command line': the value is the command to run.
-      if (token === "-S" || token === "--split-string") return { script: tokens[i + 1] ?? "", assigns };
-      if (token.startsWith("--split-string=")) return { script: token.slice("--split-string=".length), assigns };
-      if (/^-S./.test(token)) return { script: token.slice(2), assigns };
+      if (token === "-S" || token === "--split-string") return { script: tokens[i + 1] ?? "", assigns, elsewhere };
+      if (token.startsWith("--split-string=")) return { script: token.slice("--split-string=".length), assigns, elsewhere };
+      if (/^-S./.test(token)) return { script: token.slice(2), assigns, elsewhere };
     }
-    if (scriptFlags.includes(token)) return { script: tokens[i + 1] ?? "", assigns };
+    if (optionsAfterFile) {
+      // The command flag: -c, --command, or -c at the start of a cluster whose earlier letters take no value (-qc).
+      // A cluster whose earlier letter takes a value (-Tc: the timing file "c") is that flag with its glued value.
+      // Every command flag is collected; the loop goes on, since a later one may run something else.
+      let value;
+      let width = 1;
+      if (scriptFlags.includes(token)) {
+        value = tokens[i + 1] ?? "";
+        width = 2;
+      } else if (token.startsWith("--command=")) {
+        value = token.slice("--command=".length);
+      } else {
+        const cluster = clusterCommand(token, valueFlags);
+        if (cluster) {
+          value = cluster.next ? (tokens[i + 1] ?? "") : cluster.glued;
+          width = cluster.next ? 2 : 1;
+        }
+      }
+      if (value !== undefined) {
+        commandLines.push(value);
+        i += width;
+        continue;
+      }
+    }
+    if (wrapper === "ssh") {
+      // -o RemoteCommand=LINE (or -oRemoteCommand=LINE, or "RemoteCommand LINE"; the option name is not case-sensitive).
+      const option = token === "-o" ? (tokens[i + 1] ?? "") : token.startsWith("-o") ? token.slice(2) : "";
+      const remote = /^remotecommand(?:\s*=\s*|\s+)(.*)$/is.exec(option);
+      if (remote) remoteCommands.push(remote[1]);
+    }
     if (wrapper === "command" && (token === "-v" || token === "-V")) return { lookup: true };
     if (wrapper === "taskset" && (token === "-c" || token === "--cpu-list")) usedCpuList = true;
-    i += token.includes("=") || !valueFlags.includes(token) ? 1 : 2;
+    i += flagWidth(token, valueFlags);
   }
-  if (WRAPPER_SKIPS_WORD.has(wrapper) && !usedCpuList) i += 1;
+  if (commandLines.length === 1) return { script: commandLines[0], assigns, elsewhere };
+  // More than one command flag: every line is resolved and the strictest wins.
+  if (commandLines.length > 1) return { lines: commandLines, assigns, elsewhere };
+  if (WRAPPER_SKIPS_WORD.has(wrapper) && !usedCpuList && !skippedWord) i += 1;
+  // ssh joins every word after the destination with spaces and hands the line to a remote shell.
+  if (wrapper === "ssh") {
+    if (tokens[i] === "--") i += 1;
+    return { script: [...remoteCommands, ...tokens.slice(i)].join(" "), assigns, elsewhere };
+  }
   let argv = tokens.slice(i);
   if (wrapper === "timeout" && /^\d+(?:\.\d+)?[smhd]?$/.test(argv[0] ?? "")) argv = argv.slice(1);
-  return { argv, assigns };
+  return { argv, assigns, elsewhere, scripts };
+}
+
+// Why a wrapper moves the command away from this machine's trust and ownership evidence, or "": ssh runs it
+// on another host; sudo and doas run it as another user with another home; parallel -S runs it on another
+// host; env -i, --ignore-environment, a bare -, or -u/--unset of a variable that locates the kubeconfig runs it
+// with another home or kubeconfig.
+function wrapperElsewhere(wrapper, tokens) {
+  if (Object.hasOwn(ELSEWHERE_WRAPPERS, wrapper)) return ELSEWHERE_WRAPPERS[wrapper];
+  if (wrapper === "parallel") {
+    const valueFlags = WRAPPER_VALUE_FLAGS.parallel;
+    for (let i = 0; i < tokens.length; i += 1) {
+      const token = tokens[i];
+      if (token === "--") break;
+      if (!token.startsWith("-")) break;
+      if (token === "-S" || token === "--slf" || token.startsWith("--sshlogin") || (token.startsWith("-S") && !token.startsWith("--"))) {
+        return "parallel -S runs it on another host, where this machine's trust and ownership evidence do not apply";
+      }
+      if (!token.includes("=") && valueFlags.includes(token)) i += 1;
+    }
+    return "";
+  }
+  if (wrapper === "exec") {
+    // bash's exec -c clears the environment, alone or in a cluster of flags (-cl); -a takes a value.
+    for (let i = 0; i < tokens.length; i += 1) {
+      const token = tokens[i];
+      if (token === "--" || !token.startsWith("-") || token === "-") break;
+      if (token.startsWith("--")) continue;
+      for (let j = 1; j < token.length; j += 1) {
+        if (token[j] === "c") return "exec -c clears the environment, so the command runs with another home or kubeconfig than the one the gate matched";
+        if (token[j] === "a") {
+          if (j === token.length - 1) i += 1;
+          break;
+        }
+      }
+    }
+    return "";
+  }
+  if (wrapper !== "env") return "";
+  const clears = "env clears the environment, so the command runs with another home or kubeconfig than the one the gate matched";
+  const unsets = (name) => `env removes ${name} from the environment, so the command runs with another home or kubeconfig than the one the gate matched`;
+  for (let i = 0; i < tokens.length; i += 1) {
+    const token = tokens[i];
+    if (token === "--") break;
+    if (isAssignment(token)) continue;
+    if (!token.startsWith("-")) break;
+    if (token === "-" || token === "--ignore-environment") return clears;
+    let name = "";
+    if (token === "--unset" || token === "-u") {
+      name = tokens[i + 1] ?? "";
+      i += 1;
+    } else if (token.startsWith("--unset=")) {
+      name = token.slice("--unset=".length);
+    } else if (token === "--chdir") {
+      i += 1;
+    } else if (!token.startsWith("--")) {
+      // A short cluster such as -i, -0i or -uNAME: letters up to the first one that takes a value.
+      for (let j = 1; j < token.length; j += 1) {
+        const letter = token[j];
+        if (letter === "i") return clears;
+        if (letter === "u") {
+          name = token.slice(j + 1);
+          if (!name) {
+            name = tokens[i + 1] ?? "";
+            i += 1;
+          }
+          break;
+        }
+        if ("CSP".includes(letter)) {
+          if (j === token.length - 1) i += 1;
+          break;
+        }
+      }
+    }
+    if (name && TARGET_VARIABLES.includes(name.toUpperCase())) return unsets(name);
+  }
+  return "";
 }
 
 // The program word cannot be read: a variable, or a glob that a shell expands.
@@ -454,43 +825,135 @@ function dynamicWord(word) {
   return /[$?*[]/.test(word);
 }
 
-// Does any word, or any whitespace-separated word inside a token (a quoted string), name a gated binary?
+// Does any word, or any word inside a token (a quoted string, or a flag glued to its value with =: only a word
+// that starts with - is split there, a NAME=value word is not), name a gated binary?
 function namesGated(tokens) {
-  return tokens.some((token) => token.split(/\s+/).some((word) => word && gatedKind(word)));
+  return tokens.some((token) => token.split(/\s+/).some((word) => (word.startsWith("-") ? word.split("=") : [word]).some((part) => part && gatedKind(part))));
 }
 
-// Which gated command the words run, looking through env, sudo, timeout, `sh -c "..."` and the like.
-// Returns { kind: "kube" | "helm" | "kafka", cmd } with the arguments' backslashes removed, or
-// { kind: "fragment" } (a shell fragment inside a `-c` string), { kind: "dynamic" } (the program word
-// holds a variable or a glob), { kind: "unclear" } (a shell or wrapper that runs words which cannot be
-// lined up, one of which names a gated binary), or { kind: "" }.
-// A gated result also carries `assigns`: the NAME=value words that were set in front of the command,
-// on its own line or through `env`; and `glob`: the command line has an unquoted ?, * or [.
-function resolveArgv(argv, depth = 0, glob = false) {
-  const cmd = stripAssignments(argv);
-  if (!cmd.length) return { kind: "" };
-  const lead = argv.slice(0, argv.length - cmd.length);
-  if (dynamicWord(cmd[0])) return { kind: "dynamic" };
-  const kind = gatedKind(cmd[0]);
-  if (kind) return { kind, cmd: [cmd[0], ...cmd.slice(1).map((token) => token.replace(/\\/g, ""))], assigns: lead, glob };
-  const wrapper = wrapperName(cmd[0]);
-  if (!wrapper) return { kind: "" };
-  if (depth > 5) return { kind: "unclear" };
-  const inner = unwrap(wrapper, cmd.slice(1));
-  if (inner.lookup) return { kind: "" };
-  const innerAssigns = inner.assigns ?? [];
-  if (inner.script !== undefined) {
-    if (shellFragment(inner.script)) return { kind: "fragment" };
-    const nested = resolveArgv(tokenize(inner.script), depth + 1, glob || hasUnquotedGlob(inner.script));
-    if (nested.assigns) return { ...nested, assigns: [...lead, ...innerAssigns, ...nested.assigns] };
-    if (nested.kind) return nested;
-    return namesGated(cmd.slice(1)) ? { kind: "unclear" } : { kind: "" };
+// The words of the tokens, a quoted string split into its own words, from each word that names a gated binary
+// (also after an =) to the end: the command line that word would start.
+function gatedTails(tokens) {
+  const words = tokens.flatMap((token) => token.split(/\s+/).filter(Boolean));
+  const tails = [];
+  words.forEach((word, index) => {
+    const starts = [word, ...(word.startsWith("-") ? [...word.matchAll(/=/g)].map((match) => word.slice(match.index + 1)) : [])];
+    const start = starts.find((candidate) => candidate && gatedKind(candidate));
+    if (start) tails.push([start, ...words.slice(index + 1)]);
+  });
+  return tails;
+}
+
+// An unclear item: a shell or wrapper runs words that cannot be lined up and one of them names a gated binary.
+// A Secret or a credential is a block however it is wrapped: when the words from any gated binary to the end
+// classify as a block (of more than the bare program name), the item says so.
+function unclearItem(tokens, elsewhere) {
+  const item = { kind: "unclear", elsewhere: elsewhere ?? "" };
+  for (const tail of gatedTails(tokens)) {
+    if (tail.length < 2) continue;
+    const result = classifyArgv(tail);
+    if (result.kind === "block") {
+      item.blocked = result.reason;
+      break;
+    }
   }
-  const resolved = resolveArgv(inner.argv, depth + 1, glob);
-  if (resolved.assigns) return { ...resolved, assigns: [...lead, ...innerAssigns, ...resolved.assigns] };
-  if (resolved.kind) return resolved;
+  return item;
+}
+
+// Which commands the words run, looking through env, sudo, timeout, `sh -c "..."`, find actions and the like.
+// ONE resolution feeds the classifier, the target match and the ownership redirect. It is a list of items
+// (find can run several commands), each one of:
+//   { kind: "kube" | "helm" | "kafka", cmd, assigns, glob, runtime, elsewhere }
+//       cmd         the gated command, with the arguments' backslashes removed
+//       assigns     the NAME=value words set in front of it, on its own line or through `env`
+//       glob        the command line has an unquoted ?, * or [
+//       runtime     its arguments arrive only when it runs (xargs, parallel, or a find {} substitution)
+//       elsewhere   a reason, when it runs on another host, as another user, or with another home or kubeconfig
+//   { kind: "fragment" }  a shell fragment inside a `-c` string
+//   { kind: "dynamic" }   the program word holds a variable or a glob
+//   { kind: "unclear" }   a shell or wrapper that runs words which cannot be lined up, one of which names a gated binary
+//   { kind: "" }          nothing the gate covers
+function resolveItems(argv, depth = 0, glob = false, context = {}) {
+  const cmd = stripAssignments(argv);
+  if (!cmd.length) return [{ kind: "" }];
+  const lead = argv.slice(0, argv.length - cmd.length);
+  if (dynamicWord(cmd[0])) return [{ kind: "dynamic", elsewhere: context.elsewhere ?? "" }];
+  const kind = gatedKind(cmd[0]);
+  if (kind) {
+    return [{
+      kind,
+      cmd: [cmd[0], ...cmd.slice(1).map((token) => token.replace(/\\/g, ""))],
+      assigns: lead,
+      glob,
+      runtime: Boolean(context.runtime),
+      elsewhere: context.elsewhere ?? "",
+    }];
+  }
+  const wrapper = wrapperName(cmd[0]);
+  if (!wrapper) return [{ kind: "" }];
+  if (depth > 5) return [unclearItem(cmd.slice(1), context.elsewhere)];
+  if (OPAQUE_WRAPPERS.has(wrapper)) {
+    // The flags of these are not parsed. Leading words that start with - are skipped; when the next word is a
+    // gated binary the rest is resolved normally, with the elsewhere fact. Any other form that names a gated
+    // binary is unclear.
+    const elsewhere = context.elsewhere || ELSEWHERE_WRAPPERS[wrapper];
+    let first = 1;
+    while (first < cmd.length && cmd[first].startsWith("-")) first += 1;
+    // Only for these three: for sg the first word is a group, for chroot the new root, for autossh and mosh a host.
+    if (SIMPLE_FORM_WRAPPERS.has(wrapper) && first < cmd.length && gatedKind(cmd[first])) {
+      return resolveItems(cmd.slice(first), depth + 1, glob, { ...context, elsewhere })
+        .map((item) => (item.assigns ? { ...item, assigns: [...lead, ...item.assigns] } : item));
+    }
+    return namesGated(cmd.slice(1)) ? [unclearItem(cmd.slice(1), elsewhere)] : [{ kind: "" }];
+  }
+  const inner = unwrap(wrapper, cmd.slice(1));
+  if (inner.lookup) return [{ kind: "" }];
+  const prefix = [...lead, ...(inner.assigns ?? [])];
+  const next = {
+    runtime: Boolean(context.runtime) || RUNTIME_WRAPPERS.has(wrapper),
+    elsewhere: context.elsewhere || inner.elsewhere || "",
+    tally: context.tally,
+  };
+  if (inner.overflow) return namesGated(cmd.slice(1)) ? [unclearItem(cmd.slice(1), next.elsewhere)] : [{ kind: "" }];
+  // The lines of env -S are shell text: the same fragment and glob checks as sh -c.
+  const lines = inner.scripts ?? [];
+  if (lines.some((line) => shellFragment(line))) return [{ kind: "fragment" }];
+  const lineGlob = glob || lines.some((line) => hasUnquotedGlob(line));
+  let found;
+  if (inner.script !== undefined) {
+    if (shellFragment(inner.script)) return [{ kind: "fragment" }];
+    // The words of a string are not words of the argv: a ; that ends a find action in them is not counted.
+    found = resolveItems(tokenize(inner.script), depth + 1, glob || hasUnquotedGlob(inner.script), { ...next, tally: null });
+  } else if (inner.lines) {
+    if (inner.lines.some((line) => shellFragment(line))) return [{ kind: "fragment" }];
+    found = inner.lines.flatMap((line) => resolveItems(tokenize(line), depth + 1, glob || hasUnquotedGlob(line), { ...next, tally: null }));
+  } else if (inner.actions) {
+    // A find action with {} (also written \{\}) gets a word at run time. An action that names a gated binary it
+    // cannot line up is unclear, whatever the other actions resolve to.
+    if (next.tally) next.tally.closed += inner.closed ?? 0;
+    found = inner.actions.flatMap((action) => {
+      const items = resolveItems(action, depth + 1, glob, { ...next, runtime: next.runtime || action.some((token) => unescaped(token).includes("{}")) })
+        .filter((item) => item.kind);
+      return !items.length && namesGated(action) ? [unclearItem(action, next.elsewhere)] : items;
+    });
+  } else {
+    found = resolveItems(inner.argv, depth + 1, lineGlob, next);
+  }
+  found = found.filter((item) => item.kind);
   // A list always has gaps: a shell or wrapper that names a gated binary anywhere is not run unseen.
-  return namesGated(cmd.slice(1)) ? { kind: "unclear" } : { kind: "" };
+  if (!found.length) return namesGated(cmd.slice(1)) ? [unclearItem(cmd.slice(1), next.elsewhere)] : [{ kind: "" }];
+  return found.map((item) => (item.assigns ? { ...item, assigns: [...prefix, ...item.assigns] } : item));
+}
+
+function isGated(item) {
+  return item.kind === "kube" || item.kind === "helm" || item.kind === "kafka";
+}
+
+// The words of a command given as a string or as an argv array, or null for anything else.
+function wordsOf(command) {
+  if (typeof command === "string") return tokenize(command);
+  if (Array.isArray(command) && command.every((word) => typeof word === "string")) return command;
+  return null;
 }
 
 function stripAssignments(argv) {
@@ -510,6 +973,9 @@ function credentialInTokens(tokens) {
     }
     if (CREDENTIAL_ASSIGN.test(token)) {
       return "The command carries a password, token, secret or credential value on the command line.";
+    }
+    if (hasUserInfo(token)) {
+      return "The command carries a URL with user information (a user name or password before the @) on the command line.";
     }
   }
   return "";
@@ -692,40 +1158,84 @@ function block(reason) {
   return { allow: false, kind: "block", reason, actionClass: null };
 }
 
+// How strict a result is: block, then destructive, then write, then read.
+function severity(result) {
+  if (result.kind === "block") return 3;
+  return { read: 0, write: 1, destructive: 2 }[result.actionClass] ?? 2;
+}
+
+// The result for one resolved item. `argv` is the whole command, for the `$` check.
+function classifyItem(item, argv) {
+  if (item.kind === "fragment") {
+    return block("Refusing shell chaining, substitution, or redirection. Run one command.");
+  }
+  if (item.kind === "dynamic") {
+    return confirm("The program word holds a variable or a glob, so the gate cannot tell which program runs. Write the program name out.", "destructive");
+  }
+  if (item.kind === "unclear") {
+    // A Secret, a credential or a chaining character in the words that follow a gated binary is a block, however wrapped.
+    if (item.blocked) return block(item.blocked);
+    return confirm("A shell or wrapper runs a cluster or Kafka command that the gate cannot line up. Run the command on its own.", "destructive");
+  }
+  if (!isGated(item)) {
+    // Any other binary is not this gate's business, so the credential checks below do not apply.
+    return allow("Not a cluster or Kafka admin command.");
+  }
+  // A glob is expanded against the files of the working directory: secre? may become secrets.
+  if (item.glob) {
+    return block("Refusing an unquoted ?, * or [ in a cluster or Kafka command: a shell may expand it to another word. Quote it.");
+  }
+  // A variable can hold anything (a Secret kind, a flag), so no gated command may use one.
+  if (argv.some((token) => token.includes("$"))) {
+    return block("Refusing a shell variable or substitution ($) in a cluster or Kafka command: the gate cannot see what it holds.");
+  }
+  // A chaining, substitution or redirection character in a word of the command itself. In a command string
+  // this is caught for the whole line; a list of words has no line, so each word is looked at.
+  if (item.cmd.some((token) => META.test(token))) {
+    return block("Refusing shell chaining, substitution, or redirection in a cluster or Kafka command. Run one command.");
+  }
+  // A credential set in front of the command, on its own line or through env.
+  if (item.assigns.some((token) => CREDENTIAL_ASSIGN.test(token))) {
+    return block("The command sets a token, password, secret or credential in its environment.");
+  }
+  if (item.assigns.some((token) => hasUserInfo(token))) {
+    return block("The command sets a URL with user information (a user name or password before the @) in its environment.");
+  }
+  if (item.runtime) {
+    return block(
+      "The command's arguments arrive only when it runs (xargs, parallel, or a find {} substitution), so the gate cannot see the full argument list. Run the command on its own with its arguments written out.",
+    );
+  }
+  if (item.kind === "kube") return classifyKube(item.cmd);
+  if (item.kind === "helm") return classifyHelm(item.cmd);
+  return classifyKafka(item.cmd);
+}
+
 // `glob` says the command line the words came from has an unquoted ?, * or [ (classifyShell finds out;
-// a fixed argv has no shell and no glob).
+// a fixed argv has no shell and no glob). A find with several actions is as strict as its strictest one.
 export function classifyArgv(argv, glob = false) {
   if (!argv.length) return block("Empty command.");
   if (!stripAssignments(argv).length) return block("Empty command.");
-  const resolved = resolveArgv(argv, 0, glob);
-  if (resolved.kind === "fragment") {
-    return block("Refusing shell chaining, substitution, or redirection. Run one command.");
-  }
-  if (resolved.kind === "dynamic") {
-    return confirm("The program word holds a variable or a glob, so the gate cannot tell which program runs. Write the program name out.", "destructive");
-  }
-  if (resolved.kind === "unclear") {
-    return confirm("A shell or wrapper runs a cluster or Kafka command that the gate cannot line up. Run the command on its own.", "destructive");
-  }
-  if (resolved.kind === "kube" || resolved.kind === "helm" || resolved.kind === "kafka") {
-    // A glob is expanded against the files of the working directory: secre? may become secrets.
-    if (resolved.glob) {
-      return block("Refusing an unquoted ?, * or [ in a cluster or Kafka command: a shell may expand it to another word. Quote it.");
-    }
-    // A variable can hold anything (a Secret kind, a flag), so no gated command may use one.
-    if (argv.some((token) => token.includes("$"))) {
-      return block("Refusing a shell variable or substitution ($) in a cluster or Kafka command: the gate cannot see what it holds.");
-    }
-    // A credential set in front of the command, on its own line or through env.
-    if (resolved.assigns.some((token) => CREDENTIAL_ASSIGN.test(token))) {
-      return block("The command sets a token, password, secret or credential in its environment.");
+  const tally = { closed: 0 };
+  const items = resolveItems(argv, 0, glob, { tally });
+  // A list of words has no command line to scan, so when it runs a gated command, a chaining character in any
+  // word of it is refused, not only in the gated command's own words. The one exception is a word that is
+  // exactly ";" and that a real find consumed as the end of one of its actions (counted while resolving).
+  if (items.some(isGated)) {
+    let exempt = tally.closed;
+    for (const token of argv) {
+      if (token === ";" && exempt > 0) exempt -= 1;
+      else if (META.test(token)) {
+        return block("Refusing shell chaining, substitution, or redirection in a word of a command that runs kubectl, oc, helm or a Kafka tool. Run one command.");
+      }
     }
   }
-  if (resolved.kind === "kube") return classifyKube(resolved.cmd);
-  if (resolved.kind === "helm") return classifyHelm(resolved.cmd);
-  if (resolved.kind === "kafka") return classifyKafka(resolved.cmd);
-  // Any other binary is not this gate's business, so the credential checks above do not apply.
-  return allow("Not a cluster or Kafka admin command.");
+  let worst = null;
+  for (const item of items) {
+    const result = classifyItem(item, argv);
+    if (!worst || severity(result) > severity(worst)) worst = result;
+  }
+  return worst;
 }
 
 export function classifyShell(command) {
@@ -767,12 +1277,38 @@ function flagValues(tokens, longNames, shortName) {
  * would pick, so the caller refuses a mutation.
  */
 export function commandTarget(command) {
-  if (typeof command !== "string") return {};
-  const resolved = resolveArgv(tokenize(command));
-  if (resolved.kind !== "kube" && resolved.kind !== "helm" && resolved.kind !== "kafka") return {};
+  const words = wordsOf(command);
+  if (!words) return {};
+  const items = resolveItems(words);
+  const gated = items.filter(isGated);
+  // A command the gate cannot line up (unclear, or a variable program word) behind ssh, sudo, su and the like
+  // still runs somewhere else: the target is not this machine's.
+  const lost = items.filter((item) => !isGated(item) && item.elsewhere).map((item) => item.elsewhere);
+  // The gate takes the class from the whole command and the trust from one environment: with several commands
+  // of interest (gated, unclear or a variable program word) of which any is not a read, they may reach different
+  // environments, so the target is not one.
+  const ofInterest = items.filter((item) => isGated(item) || item.kind === "unclear" || item.kind === "dynamic");
+  const several = ofInterest.length > 1 && ofInterest.some((item) => !classifyItem(item, words).allow);
+  const severalReason = `it runs ${ofInterest.length} cluster or Kafka commands (find actions), and the class and the trust cannot be taken from different ones`;
+  if (!gated.length) {
+    const reasons = [...lost, ...(several ? [severalReason] : [])];
+    return reasons.length ? { ambiguous: [...new Set(reasons)].join("; ") } : {};
+  }
+  const parts = gated.map(targetOf);
+  const target = parts[0].target;
+  const reasons = [...new Set([...parts.flatMap((part) => part.reasons), ...lost])];
+  if (several) reasons.push(severalReason);
+  if (reasons.length) target.ambiguous = reasons.join("; ");
+  return target;
+}
+
+// The target hints of one gated command, and the reasons it may reach another one.
+function targetOf(resolved) {
   const flags = ownFlags(resolved.cmd);
   const target = {};
   const reasons = [];
+  // Run on another host, as another user, or with another home or kubeconfig: this machine's evidence does not apply.
+  if (resolved.elsewhere) reasons.push(resolved.elsewhere);
   if (resolved.kind === "kafka") {
     const servers = flagValues(flags, ["--bootstrap-server"]);
     const controllers = flagValues(flags, ["--bootstrap-controller"]);
@@ -786,6 +1322,15 @@ export function commandTarget(command) {
     if (namespaces[0]) target.namespace = namespaces[0];
     if (contexts.length > 1) reasons.push(`${contextFlag} is given ${contexts.length} times`);
     if (namespaces.length > 1) reasons.push(`the namespace is given ${namespaces.length} times`);
+    // A raw request goes to the namespace in its path, whatever the namespace flag says.
+    const rawNamespaces = [...new Set(flagValues(flags, ["--raw"]).map((value) => parseRawPath(value)?.namespace).filter(Boolean))];
+    if (rawNamespaces.length > 1) reasons.push("--raw names more than one namespace");
+    else if (rawNamespaces.length === 1) {
+      if (namespaces.length === 0) target.namespace = rawNamespaces[0];
+      else if (namespaces.some((value) => value !== rawNamespaces[0])) {
+        reasons.push(`the namespace flag and the --raw path name different namespaces (${namespaces[0]} and ${rawNamespaces[0]})`);
+      }
+    }
     const overrides = resolved.kind === "helm" ? ["--kube-apiserver", "--kubeconfig"] : ["--cluster", "--server", "--kubeconfig"];
     for (const token of flags) {
       const name = token.split("=")[0];
@@ -798,12 +1343,10 @@ export function commandTarget(command) {
   }
   // A variable set in front of the command can point it at another cluster.
   if (resolved.kind !== "kafka") {
-    const names = ["HOME", "KUBECONFIG", "HELM_KUBECONTEXT", "HELM_KUBEAPISERVER", "HELM_NAMESPACE", "HELM_KUBETOKEN"];
-    const set = resolved.assigns.map((token) => token.split("=")[0]).find((name) => names.includes(name.toUpperCase()));
+    const set = resolved.assigns.map((token) => token.split("=")[0]).find((name) => TARGET_VARIABLES.includes(name.toUpperCase()));
     if (set) reasons.push(`${set} is set in front of the command and points it at another cluster`);
   }
-  if (reasons.length) target.ambiguous = reasons.join("; ");
-  return target;
+  return { target, reasons };
 }
 
 // ---- who owns the resource? -------------------------------------------------------------------------
@@ -874,17 +1417,59 @@ function namedKinds(positionals) {
  * R1 (the CA Secret) needs nothing here: every Secret operation is already a block.
  * MCP tools get no redirect: the resource a tool acts on cannot be read from its name.
  */
-export function ownershipRedirect(command, { gitopsManaged = false, gitopsController = "" } = {}) {
-  if (typeof command !== "string") return null;
-  const resolved = resolveArgv(tokenize(command));
-  if (resolved.kind !== "kube") return null;
+export function ownershipRedirect(command, options = {}) {
+  const words = wordsOf(command);
+  if (!words) return null;
+  // A command may hold several (find actions): a redirect wins over an undetermined owner.
+  let undetermined = null;
+  for (const item of resolveItems(words)) {
+    if (item.kind !== "kube") continue;
+    const found = kubeRedirect(item, options);
+    if (found?.undetermined) undetermined ??= found;
+    else if (found) return found;
+  }
+  return undetermined;
+}
+
+// The API path of a raw request, as { namespace, resource, name }, or null when it does not name a resource:
+//   /api/v1/namespaces/NS/RESOURCE[/NAME[/SUB...]]    /apis/GROUP/VERSION/namespaces/NS/RESOURCE[/NAME...]
+//   /api/v1/RESOURCE[/NAME...]                        /apis/GROUP/VERSION/RESOURCE[/NAME...]
+// A query string is ignored. A full URL, an empty, . or .. segment, and any other prefix do not parse.
+function parseRawPath(value) {
+  if (typeof value !== "string" || !value.startsWith("/")) return null;
+  const segments = value.split(/[?#]/)[0].slice(1).split("/");
+  if (segments.length > 1 && segments[segments.length - 1] === "") segments.pop();
+  if (segments.some((segment) => segment === "" || segment === "." || segment === "..")) return null;
+  let rest;
+  if (segments[0] === "api" && segments[1] === "v1") rest = segments.slice(2);
+  else if (segments[0] === "apis" && segments.length >= 3) rest = segments.slice(3);
+  else return null;
+  if (!rest.length) return null;
+  // The watch and proxy forms, and the redirect form, name no one resource.
+  if (["watch", "proxy", "redirect"].includes(rest[0])) return null;
+  // /api/v1/namespaces/NS alone is the cluster-scoped resource "namespaces".
+  const namespaced = rest[0] === "namespaces" && rest.length >= 3;
+  const tail = namespaced ? rest.slice(2) : rest;
+  // RESOURCE, RESOURCE/NAME, or RESOURCE/NAME/status or /scale. Any other subresource (proxy, exec, attach,
+  // portforward, log, ephemeralcontainers ...) is another thing, and the namespace's own finalize and status are not resources.
+  if (tail.length > 3 || (tail.length === 3 && !["status", "scale"].includes(tail[2]))) return null;
+  if (namespaced && ["finalize", "status"].includes(tail[0]) && tail.length === 1) return null;
+  return { namespace: namespaced ? rest[1] : "", resource: tail[0].toLowerCase(), name: tail[1] ?? "" };
+}
+
+function kubeRedirect(resolved, { gitopsManaged = false, gitopsController = "" }) {
   const parsed = kubeParts(resolved.cmd);
   const anyVerb = parsed.verb === undefined;
   if (!anyVerb && kubeIsRead(parsed.verb, parsed.rest)) return null;
   const verb = parsed.verb;
   const kinds = namedKinds(anyVerb ? positionalTokens(resolved.cmd.slice(1)) : positionalTokens(parsed.rest));
+  // A raw request names its resource in an API path. Its kind counts as the kind of a named resource, and
+  // whatever the raw verb is, it changes that resource.
+  const rawValues = flagValues(ownFlags(resolved.cmd), ["--raw"]);
+  const rawPaths = rawValues.map((value) => parseRawPath(value));
+  const rawKinds = rawPaths.filter(Boolean).map((path) => path.resource);
 
-  if ((anyVerb || verb === "delete") && kinds.some((kind) => PVC_KINDS.has(kind))) {
+  if ((anyVerb || verb === "delete") && [...kinds, ...rawKinds].some((kind) => PVC_KINDS.has(kind))) {
     return {
       invariant: "ksre:ownership-invariant/R2",
       target: "the owning KafkaNodePool or Kafka custom resource (a storage change goes through it)",
@@ -894,7 +1479,8 @@ export function ownershipRedirect(command, { gitopsManaged = false, gitopsContro
   if (gitopsManaged) {
     // The gate cannot see what a file changes, so any change from a file is redirected.
     const fromFile = hasFileFlag(resolved.cmd.slice(1));
-    if (fromFile || ((anyVerb || GITOPS_VERBS.has(verb)) && kinds.some((kind) => STRIMZI_CR_KINDS.has(kind)))) {
+    const named = (anyVerb || GITOPS_VERBS.has(verb)) && kinds.some((kind) => STRIMZI_CR_KINDS.has(kind));
+    if (fromFile || named || rawKinds.some((kind) => STRIMZI_CR_KINDS.has(kind))) {
       const owner = gitopsController ? `reconciled by ${gitopsController}` : "reconciled by the GitOps controller";
       return {
         invariant: "ksre:ownership-invariant/R3",
@@ -903,11 +1489,21 @@ export function ownershipRedirect(command, { gitopsManaged = false, gitopsContro
       };
     }
   }
-  if ((anyVerb || WORKLOAD_VERBS.has(verb)) && kinds.some((kind) => WORKLOAD_KINDS.has(kind))) {
+  const workload = (anyVerb || WORKLOAD_VERBS.has(verb)) && kinds.some((kind) => WORKLOAD_KINDS.has(kind));
+  if (workload || rawKinds.some((kind) => WORKLOAD_KINDS.has(kind))) {
     return {
       invariant: "harness:operator-managed-workload",
       target: "the owning Strimzi custom resource (ask for a rolling restart with the strimzi.io/manual-rolling-update annotation)",
       reason: "A StatefulSet or StrimziPodSet is owned by the Strimzi operator.",
+    };
+  }
+  // A raw change whose path names no resource, or that names two requests: who owns it cannot be read.
+  if (rawValues.length > 0 && (rawValues.length > 1 || rawPaths.some((path) => !path))) {
+    return {
+      undetermined: true,
+      invariant: "",
+      target: "",
+      reason: "The ownership of what this --raw request changes cannot be determined: its path does not name one resource under /api/v1 or /apis. Name the resource with a verb and a kind instead, or change it through its owner.",
     };
   }
   return null;
@@ -930,11 +1526,32 @@ function forbiddenInString(text) {
   }
   if (resourceIsSecret(text.trim())) return "A tool argument names a Secret.";
   if (/^(?:basic|bearer)\s/.test(lower)) return "A tool argument carries an authorization header value.";
-  if (/:\/\/[^/\s?#]*@/.test(text)) return "A tool argument is a URL with user information.";
+  if (USER_INFO_URL.test(text)) return "A tool argument is a URL with user information.";
   if (ARGUMENT_CREDENTIAL_VALUE.test(text) || CREDENTIAL_FLAG_TEXT.test(text)) {
     return "A tool argument carries a password, token, secret or credential value.";
   }
+  // A string that is, as a whole, the name of a header that carries a credential.
+  if (CREDENTIAL_HEADERS.has(lower)) return "A tool argument names a header that carries a credential.";
+  // A custom header name (x-...) that passes the key test.
+  if (CUSTOM_HEADER_NAME.test(lower) && endsInCredentialName(lower)) return "A tool argument names a header that carries a credential.";
+  // Any name followed by : or = is judged as a key would be: "basic.auth.user.info=x", "Cookie: x", "X-Auth: x".
+  for (const match of text.matchAll(NAME_ASSIGNMENT)) {
+    if (isCredentialName(match[1])) return "A tool argument assigns a value to a name that carries a credential.";
+  }
   return "";
+}
+
+// The key test, for a key and for a name inside a string value: a credential word anywhere in it, or a part
+// of it that is cookie, cookies, auth, cred or creds.
+function isCredentialName(name) {
+  return ARGUMENT_KEY.test(name) || name.toLowerCase().split(/[^a-z0-9]+/).some((part) => ARGUMENT_KEY_PARTS.has(part));
+}
+
+// A name that ends in a credential word (token, api-key, secret ...) or in one of the key parts (auth, cookie ...).
+const ENDS_IN_CREDENTIAL_WORD = new RegExp(`(?:${CREDENTIAL_WORDS})$`, "i");
+function endsInCredentialName(name) {
+  const parts = name.toLowerCase().split(/[^a-z0-9]+/).filter(Boolean);
+  return ENDS_IN_CREDENTIAL_WORD.test(name) || ARGUMENT_KEY_PARTS.has(parts[parts.length - 1]);
 }
 
 // Look through MCP tool arguments, at any depth, for a credential key, a credential
@@ -952,7 +1569,7 @@ function forbiddenInArguments(value, depth = 0) {
   if (value && typeof value === "object") {
     for (const [key, item] of Object.entries(value)) {
       if (META.test(key)) return "A tool argument name holds a shell fragment (chaining, substitution, or redirection).";
-      if (ARGUMENT_KEY.test(key) || key.toLowerCase().split(/[^a-z0-9]+/).some((part) => ARGUMENT_KEY_PARTS.has(part))) {
+      if (isCredentialName(key)) {
         return `A tool argument is named "${key}", which carries a credential.`;
       }
       const found = forbiddenInArguments(item, depth + 1);

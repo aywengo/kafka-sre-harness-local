@@ -681,7 +681,7 @@ node src/cli.mjs gate -- kubectl delete pod demo-broker-0
 node src/cli.mjs gate -- kubectl get secret demo-user
 ```
 
-The get and the logs print `allow`. The delete prints `deny`. The secret prints `block`. Pi applies `config/clusters.json` on the `bash` tool and on `!` shell commands. See [Trust per environment](#trust-per-environment) and [Architecture: write gate](architecture.md#write-gate).
+With several words after `--`, `gate` takes them as the shell passed them, so a quoted `-o jsonpath='{.items[*].metadata.name}'` is `allow`. One argument holding a whole command line is judged as a string, where an unquoted `?`, `*` or `[` is `block`. The get and the logs print `allow`. The delete prints `deny`. The secret prints `block`. Pi applies `config/clusters.json` on the `bash` tool and on `!` shell commands. See [Trust per environment](#trust-per-environment) and [Architecture: write gate](architecture.md#write-gate).
 
 ## Start Pi on Ollama
 

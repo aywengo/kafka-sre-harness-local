@@ -1,4 +1,4 @@
-import { classifyShell, classifyTool, commandTarget, ownershipRedirect, toolServer } from "./policy.mjs";
+import { classifyArgv, classifyShell, classifyTool, commandTarget, ownershipRedirect, toolServer } from "./policy.mjs";
 import { DEFAULT_EVERY, parseEvery } from "./time.mjs";
 
 const TRUST_ALIASES = {
@@ -280,7 +280,7 @@ export function decide(decision, environments, target, { now = new Date(), redir
       kind: "deny",
       action: "deny",
       actionClass: decision.actionClass,
-      reason: `The target cannot be resolved to one environment (${target.ambiguous}). Name it with one --context (or one --bootstrap-server) only, and no other target flag. ${decision.reason}`,
+      reason: `The target cannot be resolved to one environment (${target.ambiguous}). Run the command here, as this user and with this home, naming its target with one --context (or one --bootstrap-server) only, and no other target flag. ${decision.reason}`,
     };
   }
 
@@ -314,6 +314,16 @@ export function decide(decision, environments, target, { now = new Date(), redir
     };
   }
   const redirect = redirectFor(evidence);
+  // A raw change whose path names no resource: there is no owner to redirect to, so it is refused.
+  if (redirect?.undetermined) {
+    return {
+      ...placed,
+      allow: false,
+      kind: "deny",
+      action: "deny",
+      reason: `${redirect.reason} ${decision.reason}`,
+    };
+  }
   if (redirect) {
     return {
       ...placed,
@@ -365,6 +375,17 @@ export function enforceShell(command, environments, options = {}) {
   return decide(classifyShell(command), environments, commandTarget(command), {
     now: options.now,
     redirectFor: (evidence) => ownershipRedirect(command, evidence),
+  });
+}
+
+// The same decision for a command that is already a list of words (the shell has split and unquoted it), so
+// no glob or brace scan applies. The environment match and the ownership redirect are the string path's.
+// options: { now = new Date() }
+export function enforceArgv(argv, environments, options = {}) {
+  const words = Array.isArray(argv) && argv.every((word) => typeof word === "string") ? argv : [];
+  return decide(classifyArgv(words, false), environments, commandTarget(words), {
+    now: options.now,
+    redirectFor: (evidence) => ownershipRedirect(words, evidence),
   });
 }
 
