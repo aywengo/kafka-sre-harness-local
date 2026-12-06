@@ -270,7 +270,7 @@ async function cliFixture() {
   await mkdir(dir, { recursive: true });
   await writeFile(path.join(dir, "clusters.json"), JSON.stringify({ environments: [{ name: "stg", trust: "ask", kubeContext: "x", namespace: "kafka" }, { name: "prod", trust: "read-only", kubeContext: "y", namespace: "kafka" }] }), "utf8");
   await writeFile(path.join(dir, "schedules.json"), JSON.stringify({ schedules: [] }), "utf8");
-  const run = (command, extra = []) => spawnSync(process.execPath, ["src/cli.mjs", command, "--config", path.join(dir, "clusters.json"), "--schedules", path.join(dir, "schedules.json"), "--state", path.join(dir, "schedules.json.state"), "--memory", setup.memory, "--outbox", setup.outbox, "--lock", path.join(dir, "loop.lock"), "--no-llm", ...extra], { cwd: root, encoding: "utf8", env: { PATH: process.env.PATH, HOME: process.env.HOME } });
+  const run = (command, extra = []) => spawnSync(process.execPath, ["src/cli.mjs", command, "--config", path.join(dir, "clusters.json"), "--schedules", path.join(dir, "schedules.json"), "--state", path.join(dir, "schedules.json.state"), "--memory", setup.memory, "--outbox", setup.outbox, "--lock", path.join(dir, "loop.lock"), "--no-llm", ...extra], { cwd: root, encoding: "utf8", env: { PATH: process.env.PATH, HOME: process.env.HOME, KAFKA_SRE_AUDIT: path.join(dir, "audit") } });
   return { ...setup, dir, run };
 }
 

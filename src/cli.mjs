@@ -1,12 +1,14 @@
 #!/usr/bin/env node
 import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
 import path from "node:path";
+import { decisionFields, hashRequest, recordAudit, resolveAuditDir } from "./audit.mjs";
 import { deliver } from "./channels.mjs";
 import { loadJson, resolveCluster } from "./clusters.mjs";
 import { runConnect } from "./connect.mjs";
 import { tokenProvider } from "./disk.mjs";
 import { listenDashboard } from "./dashboard.mjs";
 import { enforceArgv, enforceShell, listEnvironments } from "./environments.mjs";
+import { proposeArgs, runProposal, terminalConfirm } from "./gitops.mjs";
 import { LoopBusyError, withLoopLock } from "./lock.mjs";
 import {
   acceptProposal,
@@ -88,6 +90,37 @@ async function remember(flags, fields) {
   } catch {
     process.stderr.write("memory: not written\n");
   }
+}
+
+// One audit record. --audit <dir>, else KAFKA_SRE_AUDIT, else <outbox>/audit.
+// A failed write is said on stderr and changes nothing else.
+async function audit(flags, fields) {
+  let written;
+  try {
+    const dir = resolveAuditDir({ flag: flags.audit, env: process.env, outbox: flagPath(flags, "outbox", "outbox") });
+    written = await recordAudit(dir, fields, new Date());
+  } catch {
+    written = { ok: false };
+  }
+  if (!written.ok) process.stderr.write("audit: not written\n");
+}
+
+// A report run asks no gate question. It records the incident's hash, the
+// environment, the read-only parts that answered, and the model check's final word.
+function reportAudit(incident, report, flags) {
+  const tool = ["health", "tick"].includes(flags.memoryKind) ? flags.memoryKind : "triage";
+  const final = report.verification?.finalVerdict;
+  return {
+    event: "report",
+    source: "cli",
+    tool,
+    requestKind: "incident",
+    requestHash: hashRequest(incident),
+    environment: [report.cluster],
+    collectors: report.collectors,
+    verifier: report.verification ? { called: true, verdict: final === "none" ? null : final } : { called: false },
+    operator: "not-asked",
+  };
 }
 
 async function readState(file) {
@@ -257,6 +290,7 @@ async function runIncident(incident, flags, deliverTargets, extra = {}) {
     check: report.check || "",
     verifier: report.verification,
   });
+  await audit(flags, reportAudit(incident, report, flags));
   return report;
 }
 
@@ -427,7 +461,12 @@ async function main() {
   clusters --config config/clusters.example.json
   connect --cluster demo [--config config/clusters.json]
   slack [--config config/clusters.json] [--slack-config config/slack.json] [--state .state/slack.json] [--no-llm] [--watch] [--max-retries 0|1|2]
-  gate [--config config/clusters.json] -- kubectl get kafka -n kafka
+  gate [--config config/clusters.json] [--audit outbox/audit] -- kubectl get kafka -n kafka
+  propose --cluster demo --file proposed.yaml [--base current.yaml] [--path <path in the GitOps repository>] [--summary "<one line>"]
+                      [--config config/clusters.json] [--json] [--bundle] [--repo <local clone> --branch <new branch>] [--outbox outbox] [--audit outbox/audit] [--root <harness root>]
+                      checks a Strimzi or Argo CD manifest with the verifier and prints it with a Git diff; it applies nothing and publishes nothing,
+                      and --bundle or --repo/--branch make files or a local branch only when a person answers yes at the terminal;
+                      the optional judge is read from config/verifier.json under the harness root, or under --root, as the launcher reads it
   memory [show|flag|curate|accept|dismiss|decision|agent|notes] [--memory memory]
   memory agent --add "..." [--environment stg] [--until YYYY-MM-DD | --days N]   a note, optionally for a few days only
   memory notes [list [--state open|expired|archived|promoted|all] [--environment e] [--expiring [N]]]
@@ -475,7 +514,37 @@ Real routes stay in config/clusters.json and config/schedules.json.
       ok: decision.action === "allow",
       summary: `${decision.action} ${command}`,
     });
+    await audit(flags, {
+      event: "gate",
+      source: "cli",
+      tool: "gate",
+      requestKind: "command",
+      requestHash: hashRequest(command),
+      ...decisionFields(decision),
+      verifier: { called: false },
+      finalVerdict: decision.action,
+      operator: "not-asked",
+    });
     process.exitCode = decision.action === "allow" ? 0 : 1;
+    return;
+  }
+
+  if (cmd === "propose") {
+    // The clock is the real one, as for gate. The one yes or no is asked only at a terminal, and no flag answers it.
+    const args = proposeArgs(flags);
+    const confirm = terminalConfirm({ input: process.stdin, output: process.stdout, prompt: args.json ? process.stderr : process.stdout });
+    // The judge file is config/verifier.json under the harness root (the folder that holds src/), or under --root,
+    // the same file the launcher reads. It is not derived from --config.
+    const harnessRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+    const result = await runProposal(args, {
+      now: new Date(),
+      judgeRoot: args.root ? path.resolve(args.root) : harnessRoot,
+      env: process.env,
+      confirm: confirm ?? undefined,
+      out: (chunk) => process.stdout.write(chunk),
+      err: (chunk) => process.stderr.write(chunk),
+    });
+    process.exitCode = result.exitCode;
     return;
   }
 

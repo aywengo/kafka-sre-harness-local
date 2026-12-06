@@ -546,11 +546,13 @@ test("remark 6: the namespace of a raw path is the target's namespace, and a dif
 
 async function cli(args) {
   const memory = await mkdtemp(path.join(tmpdir(), "kafka-sre-followup-"));
+  // Audit records go to a folder of their own, never into the repo's outbox/.
+  const audit = await mkdtemp(path.join(tmpdir(), "kafka-sre-followup-audit-"));
   // --memory goes before `--`, so it is a flag of gate and not a word of the command it judges.
   const split = args.indexOf("--");
   const full = split === -1 ? [...args, "--memory", memory] : [...args.slice(0, split), "--memory", memory, ...args.slice(split)];
   return new Promise((resolve) => {
-    const child = spawn(process.execPath, ["src/cli.mjs", ...full], { cwd: root });
+    const child = spawn(process.execPath, ["src/cli.mjs", ...full], { cwd: root, env: { ...process.env, KAFKA_SRE_AUDIT: audit } });
     let stdout = "";
     let stderr = "";
     child.stdout.on("data", (chunk) => { stdout += chunk; });

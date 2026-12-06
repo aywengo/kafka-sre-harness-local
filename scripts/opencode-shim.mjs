@@ -12,6 +12,7 @@ import { spawn } from "node:child_process";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { resolveAuditDir } from "../src/audit.mjs";
 import { findReal, gateArgv } from "../src/opencode-boundary.mjs";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
@@ -48,7 +49,10 @@ function run(file, args) {
 async function main() {
   const [shimDir, name, ...args] = process.argv.slice(2);
   if (!shimDir || !name) return finish(126, "Kafka SRE write gate: block: the shim was started without its directory and name, so the command was not run.");
-  const result = await gateArgv([name, ...args], { configFile: process.env.KAFKA_SRE_CONFIG || path.join(root, "config", "clusters.json") });
+  const result = await gateArgv([name, ...args], {
+    configFile: process.env.KAFKA_SRE_CONFIG || path.join(root, "config", "clusters.json"),
+    auditDir: resolveAuditDir({ env: process.env, root }),
+  });
   if (!result.run) {
     return finish(126, result.source === "verifier" ? `Kafka SRE verifier: block: ${result.reason}` : `Kafka SRE write gate: ${result.word}: ${result.reason}`);
   }

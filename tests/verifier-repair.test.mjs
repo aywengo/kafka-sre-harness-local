@@ -880,9 +880,11 @@ describe("verifier repair", () => {
 
   // ---- (k) through the CLI
 
-  function runCli(args, env) {
+  async function runCli(args, env) {
+    // Audit records go to a folder of their own, never into the repo's outbox/.
+    const audit = await mkdtemp(path.join(tmpdir(), "kafka-sre-repair-audit-"));
     return new Promise((resolve) => {
-      const child = spawn(process.execPath, ["src/cli.mjs", ...args], { cwd: root, env });
+      const child = spawn(process.execPath, ["src/cli.mjs", ...args], { cwd: root, env: { ...env, KAFKA_SRE_AUDIT: audit } });
       let stdout = "";
       let stderr = "";
       child.stdout.on("data", (chunk) => { stdout += chunk; });

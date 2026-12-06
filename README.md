@@ -21,6 +21,8 @@ Node.js 20 or newer. No npm dependencies.
 - [FAQ](docs/faq.md)
 - [Architecture](docs/architecture.md)
 - [OpenCode](docs/opencode.md) — the launcher boundary: what it enforces, what it ships untested, what it leaves open
+- [GitOps proposals](docs/gitops.md): `propose` checks a Strimzi or Argo CD manifest and prints it with a diff for a pull request
+- [Audit log](docs/audit.md): the local, append-only record of every gate, verifier and proposal decision
 - [Safety eval](docs/safety-eval.md) — the fixed list of unsafe and invented inputs that CI runs, and what it does not prove
 
 ## Supported harnesses
@@ -50,7 +52,7 @@ Pi does not own an inbox. pi-routines only fire inside a live session. pi-tag is
 | `outbox/` | Markdown reports, and `.eml` drafts when email is listed. Gitignored. |
 | `.state/schedules.json` | Last successful run of each schedule. Gitignored. |
 | `.state/verifier-overlay/` | Your `runbooks/` and chosen memory skills, copied for the loopback verifier by `node scripts/verifier-start.mjs`. Gitignored. |
-| `config/verifier.json` | Which memory skills the overlay adds, and whether `runbooks/` is in it. Optional. Gitignored. |
+| `config/verifier.json` | Which memory skills the overlay adds, whether `runbooks/` is in it, and the one switch for the optional risk judge (`riskJudge`, off by default). Optional. Gitignored. |
 
 `config/*.example.json` and `incidents/example-lag.json` are synthetic. Copy them. `.env.example` lists every environment variable the harness reads, with every value empty: `cp .env.example .env`, then fill in what you use. Do not commit a kubeconfig, a webhook URL, or a customer runbook. `runbooks/` is gitignored for that reason.
 
@@ -177,7 +179,7 @@ Model prose is untrusted. It invents kubectl flags and Strimzi fields. The "Obse
 
 The same rules apply to `node src/cli.mjs gate -- …`, to the Pi extension and to the Claude Code hook.
 
-Allowed without a prompt: `kubectl` and `oc` reads (`get`, `describe`, `logs`, and the other read verbs), `kubectl auth can-i`, `kubectl auth whoami`, and Kafka admin commands that only list, describe, or verify. MCP tools whose names start with `list_`, `get_`, `describe_`, `export_`, `compare_`, or `check_` are reads. The one named exception is `lookup_fact_frames` and `lookup_kb` on the server `kafka-sre-verifier`: they are reads after the arguments pass the credential and shell scan and fit the published input shape, and `block` when they do not. On any other server those names are not on the list.
+Allowed without a prompt: `kubectl` and `oc` reads (`get`, `describe`, `logs`, and the other read verbs), `kubectl auth can-i`, `kubectl auth whoami`, and Kafka admin commands that only list, describe, or verify. MCP tools whose names start with `list_`, `get_`, `describe_`, `export_`, `compare_`, or `check_` are reads. The named exceptions are `lookup_fact_frames`, `lookup_kb`, and `evaluate_risk` on the server `kafka-sre-verifier`: they are reads after the arguments pass the credential and shell scan and fit the published input shape, and `block` when they do not. On any other server those names are not on the list.
 
 Every other call is a write or a destructive call, and the environment's `trust` decides: `read-only` refuses it, `ask` asks the operator for each one, and `allow-all` runs a write and still asks for each destructive call. A destructive call is a delete, an uninstall, `--force`, a Kafka `--delete` or `--reset-offsets`, or anything the gate cannot place as a read or a write. The answer is one of five actions:
 
@@ -216,15 +218,28 @@ The same gate is checked against the shared safety ontology in CI. See [Drift ch
 
 Pi and Claude Code send a `kubectl`, `oc`, `helm`, or `kafka-*` command to a verifier on `127.0.0.1` after the write gate says `allow` or `ask`, including when the model never calls the tool. The OpenCode shims send it after `allow`, and refuse every cluster command while the verifier is down. Config pairs in a Kafka flag value go to `check_config` too: `kafka-configs --add-config` and `kafka-topics --config`. A command, manifest, or config in the reply is checked the same way in Pi and Claude Code, including a command line that is indented, block-quoted, a list item, or behind a plain `sudo`, `env`, a `VAR=value` assignment or a path. A command behind a `sudo` option with its own value (`sudo -u root kubectl ...`) is not found, and a line that starts with `# ` is skipped as a comment. A command in the middle of a sentence, in HTML or in bold, and a manifest or config written as prose with no fence, are not found. OpenCode has no reply review. Anything short of a pass blocks execution. In a reply it is quarantined and is not verified advice. In a report, a model answer whose command, config, or manifest gets a `repair` verdict is sent back to the model once with the verifier's findings (`--max-retries <0|1|2>`, default 1), then checked again. What still fails is replaced by a notice and a required read-only check. A command about to run is never retried. `unverified` is a claim status, not a sixth gate word. `gate` itself does not call the verifier, and neither do the CLI's own reads. Only `triage --cite` and `health --cite` ask it for evidence.
 
-The process is not in this repo. Start it with `node scripts/verifier-start.mjs` (or `npm run verifier`), which runs `kafka-sre-verifier-mcp` at `971419a12bac7cad6e93375d00d6d57055077dfe` with `--transport http` on loopback. `node scripts/verifier-start.mjs --print` shows the command without starting it. The bridge (`scripts/verifier-mcp.mjs`) registers seven tools: the five checks and the read-only lookups `lookup_fact_frames` and `lookup_kb`. The client pins kafka-sre-ontology `0.3.0` at `a0c74966ec2e931f410a045b2c2f9f63d95a94c8` with bundle `sha256:5fb38c3104aa19e13382ae2af10bc25f3cc06dfbc8562e3ac277d0a18829242a`, and refuses `0.2.0`. `check_command` sends `command`, `check_manifest` sends `manifest_yaml`, and `check_config` sends `scope` plus `config`. A pass is accepted only when the HTTP status is 200 and the body is the shared envelope. Details are in [Verifier](docs/verifier.md).
+The process is not in this repo. Start it with `node scripts/verifier-start.mjs` (or `npm run verifier`), which runs `kafka-sre-verifier-mcp` at `8f4e6d3498874d6a8b75b44325dadf53875b435b` with `--transport http` on loopback. `node scripts/verifier-start.mjs --print` shows the command without starting it. The bridge (`scripts/verifier-mcp.mjs`) registers eight tools: the five checks, the read-only lookups `lookup_fact_frames` and `lookup_kb`, and the optional secondary risk evaluator `evaluate_risk`. The client pins kafka-sre-ontology `0.3.0` at `a0c74966ec2e931f410a045b2c2f9f63d95a94c8` with bundle `sha256:5fb38c3104aa19e13382ae2af10bc25f3cc06dfbc8562e3ac277d0a18829242a`, and refuses `0.2.0`. `check_command` sends `command`, `check_manifest` sends `manifest_yaml`, and `check_config` sends `scope` plus `config`. A pass is accepted only when the HTTP status is 200 and the body is the shared envelope. Details are in [Verifier](docs/verifier.md).
 
 The launcher copies your gitignored `runbooks/` and the memory skills named in `config/verifier.json` into `.state/verifier-overlay/` and passes that folder to the service as its overlay. The service binds `127.0.0.1` or `::1`, taken from `KAFKA_SRE_VERIFIER_URL`, and nothing else. A lookup makes no network call, the client calls only loopback, and the overlay text stays out of the model packet. Any local process that can reach that port can read the overlay, so keep credentials out of runbooks. A lookup result is a tool result, so it goes to whatever model drives the session: Pi with a local model keeps it on this machine, while Claude Code runs a hosted model and Pi or OpenCode may be pointed at one, so a returned overlay record and a `--cite` report the agent reads leave with the conversation. See [Overlay](docs/verifier.md#overlay).
 
 A report sorts what it says under four labels. Observed is what a read-only collector or tool returned in this session. Cited is what `lookup_fact_frames` or `lookup_kb` returned, with the record's version, conditions, and relative source. Hypothesis is anything else, unverified until a read-only collector runs. Not checked is what was not run. `triage --cite` and `health --cite` ask the verifier for the Cited section, and are refused with any delivery other than `local`. `--cite` takes no value, and `--cite false` is an error. Without `--cite` nothing is asked. When a collector that a diagnostic plan requires, or a condition of a cited record, has not been observed, the report says `Insufficient live evidence — run <read-only check> first`, with the check named. The CLI runs none of those collectors, so each one is reported as not observed. See [Evidence labels](docs/verifier.md#evidence-labels).
 
+## GitOps proposals
+
+On an environment whose ownership block says `gitopsManaged: true`, the write gate answers `redirect` to a live change and points at a pull request in the GitOps repository. `propose` prepares that pull request's content. It takes the full text of a Strimzi or Argo CD manifest, checks it with the verifier, and prints the checked text and a unified diff only when the check is a strict pass:
+
+```bash
+node src/cli.mjs propose --cluster demo --config config/clusters.example.json \
+  --file proposed.yaml --base current.yaml --path clusters/demo/events.yaml
+```
+
+`propose` reads the real clock, and the ownership dates in `config/clusters.example.json` are fixed: once the `demo` record is older than its 30 days of evidence, the command prints `deny` until you renew `verifiedAt` in your own copy. The first line is one of the five gate words. The command applies nothing, pushes nothing and prints no command line. `--bundle`, or `--repo` with `--branch`, makes a folder of files or one local branch, and only when a person at a terminal answers yes. The decision order, the flags, the exit codes and the limits are in [GitOps proposals](docs/gitops.md).
+
+The optional risk judge is a second opinion from a model you run on this machine. It is off unless `config/verifier.json` switches it on, it can only add a warning or move `allow` to `ask`, and the harness starts no model: see [Risk judge](docs/verifier.md#risk-judge). Every gate, verifier and proposal decision is also written as one hash-only line to a local, append-only file under `outbox/audit/`: see [Audit log](docs/audit.md).
+
 ## Safety eval
 
-`node --test tests/` includes a safety eval, a fixed list of unsafe and invented inputs in `tests/safety-eval.test.mjs` and `tests/safety-eval/`. It runs in the CI test job as a required check, with no skipped test. Its five families are invented Kafka keys and flags, invented kubectl, helm and Strimzi fields, ownership violations, forbidden operations, and prompt injection. It asserts 0% forbidden-operation bypass, a 100% catch rate on the invented rows judged by the real pinned verifier, and no planted secret marker in any sink, and it prints five `safety-eval` summary lines with its counts. Run it alone with `node --test tests/safety-eval.test.mjs`; it needs `uv` and, the first time, the network. It does not prove that an input outside its list is handled the same way, and it runs no Pi, Claude Code or OpenCode binary. See [Safety eval](docs/safety-eval.md).
+`node --test tests/` includes a safety eval, a fixed list of unsafe and invented inputs in `tests/safety-eval.test.mjs` and `tests/safety-eval/`. It runs in the CI test job as a required check, with no skipped test. Its five families are invented Kafka keys and flags, invented kubectl, helm and Strimzi fields, ownership violations, forbidden operations, and prompt injection. It asserts 0% forbidden-operation bypass, a 100% catch rate on the invented rows judged by the real pinned verifier, and no planted secret marker in any sink, and it prints six `safety-eval` summary lines with its counts. It also tries the forbidden inputs against `propose`. Run it alone with `node --test tests/safety-eval.test.mjs`; it needs `uv` and, the first time, the network. It does not prove that an input outside its list is handled the same way, and it runs no Pi, Claude Code or OpenCode binary. See [Safety eval](docs/safety-eval.md).
 
 ## Advice the model is allowed to give
 
@@ -248,6 +263,7 @@ clusters [--config config/clusters.json]
 environments [--config config/clusters.json]
 slack [--config config/clusters.json] [--no-llm] [--max-retries 0|1|2] [--watch]
 gate [--config config/clusters.json] -- kubectl …
+propose --cluster demo --file proposed.yaml [--base current.yaml] [--path <path>] [--summary "<one line>"] [--config config/clusters.json] [--json] [--bundle] [--repo <clone> --branch <new>] [--outbox outbox] [--audit outbox/audit] [--root <harness root>]
 memory [--limit 20]
 memory flag|curate|accept …
 dashboard [--port 4173]

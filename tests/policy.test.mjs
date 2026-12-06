@@ -970,6 +970,148 @@ test("another server's lookup keeps the default answer", () => {
   }
 });
 
+const RISK = "mcp__kafka-sre-verifier__evaluate_risk";
+
+function riskArgs(extra = {}) {
+  return {
+    gate_context: "proposal",
+    deterministic_result: {
+      bundle_digest: `sha256:${"a".repeat(64)}`,
+      claim_status: "cited",
+      contract_version: "0.3.0",
+      deterministic_verdict: "pass",
+      gate_context: "proposal",
+      quarantined: false,
+      verdict: "pass",
+      violations: [],
+    },
+    proposal: { kind: "mutation", summary: "Restart broker 0 after the in-sync replicas recover." },
+    ...extra,
+  };
+}
+
+test("evaluate_risk on the verifier's server is a read when the arguments fit the published input", () => {
+  const fits = [
+    riskArgs(),
+    riskArgs({ gate_context: "tool-execution", deterministic_result: { ...riskArgs().deterministic_result, gate_context: "tool-execution" } }),
+    riskArgs({ api_version: "1", expected_ontology_version: "0.3.0", expected_bundle_digest: `sha256:${"b".repeat(64)}` }),
+    riskArgs({
+      proposal: {
+        kind: "tool-call",
+        summary: "Check the in-sync replica count.\tThen restart the pod.",
+        action_id: "ksre:action/restart-broker",
+        target: { kind: "Pod", name: "broker-0", namespace: "kafka" },
+        steps: ["Check the in-sync replica count.", "Delete the pod."],
+      },
+      context: { notes: ["A rolling upgrade finished an hour ago."], telemetry: [{ name: "urp_count", value: 0, observed_at: "2026-12-06T08:00:00Z" }, { name: "leader_skew", value: "low" }, { name: "paused", value: false }] },
+    }),
+    // The ontology payload may carry more than a pass: a repair with a violation, and claims.
+    riskArgs({ deterministic_result: { ...riskArgs().deterministic_result, verdict: "repair", deterministic_verdict: "repair", violations: [{ code: "ksre:violation-category/missing-precondition", category: "ksre:violation-category/missing-precondition", rule: "verifier:rule/judge-not-enabled", message: "The optional risk judge is not enabled in this service." }], claims: [] } }),
+    // The deterministic_result may leave out its own gate_context.
+    riskArgs({ deterministic_result: { verdict: "pass", deterministic_verdict: "pass" } }),
+    // Edges: 2000 characters (code points, not UTF-16 units), 20 steps of 500, 20 notes of 1000, 50 samples.
+    riskArgs({ proposal: { kind: "read-only-advice", summary: "\u{1F600}".repeat(2000), steps: Array.from({ length: 20 }, () => "s".repeat(500)) } }),
+    riskArgs({ context: { notes: Array.from({ length: 20 }, () => "n".repeat(1000)), telemetry: Array.from({ length: 50 }, (_, index) => ({ name: `m${index}`, value: index })) } }),
+    riskArgs({ context: {} }),
+  ];
+  for (const args of fits) {
+    const decision = classifyTool(RISK, args);
+    assert.equal(decision.allow, true, `${decision.reason} ${JSON.stringify(args).slice(0, 120)}`);
+    assert.equal(decision.reason, "MCP tool evaluate_risk is read-only.");
+  }
+});
+
+test("evaluate_risk with a shell fragment, a credential, a Secret, or an argument off the published shape is block", () => {
+  const det = riskArgs().deterministic_result;
+  const tooLong = "x".repeat(2001);
+  const bad = [
+    ["a shell fragment in the summary", riskArgs({ proposal: { kind: "mutation", summary: "Restart broker 0; delete the topic." } })],
+    ["a command substitution in a step", riskArgs({ proposal: { kind: "mutation", summary: "Restart.", steps: ["$(id)"] } })],
+    ["a newline in a note", riskArgs({ context: { notes: ["a\nb"] } })],
+    ["a credential value", riskArgs({ proposal: { kind: "mutation", summary: "Set password=EXAMPLE on the demo broker." } })],
+    ["a credential key", riskArgs({ context: { telemetry: [{ name: "x", value: 1 }], token: "EXAMPLE" } })],
+    ["a Secret name", riskArgs({ proposal: { kind: "mutation", summary: "Read it.", target: { kind: "Secret", name: "demo-cluster-ca" } } })],
+    ["an unknown top-level member", riskArgs({ extra: "x" })],
+    ["a top-level evidence member", riskArgs({ evidence: [] })],
+    ["a missing gate_context", (() => { const { gate_context: _gate, ...rest } = riskArgs(); return rest; })()],
+    ["a wrong gate_context", riskArgs({ gate_context: "Proposal" })],
+    ["a gate_context of another kind", riskArgs({ gate_context: "execution" })],
+    ["a numeric gate_context", riskArgs({ gate_context: 1 })],
+    ["a gate_context that the result does not share", riskArgs({ gate_context: "tool-execution" })],
+    ["a judge member in deterministic_result", riskArgs({ deterministic_result: { ...det, judge: { action: "annotate", note: "advisory" } } })],
+    ["no deterministic_result", (() => { const { deterministic_result: _d, ...rest } = riskArgs(); return rest; })()],
+    ["a deterministic_result that is a list", riskArgs({ deterministic_result: [det] })],
+    ["a deterministic_result with no verdict", riskArgs({ deterministic_result: { deterministic_verdict: "pass" } })],
+    ["a verdict that is not one of the four", riskArgs({ deterministic_result: { ...det, verdict: "unverified" } })],
+    ["a deterministic_verdict that is not one of the four", riskArgs({ deterministic_result: { ...det, deterministic_verdict: "BLOCK" } })],
+    ["no proposal", (() => { const { proposal: _p, ...rest } = riskArgs(); return rest; })()],
+    ["a proposal with no summary", riskArgs({ proposal: { kind: "mutation" } })],
+    ["a proposal with no kind", riskArgs({ proposal: { summary: "Restart." } })],
+    ["an unknown proposal kind", riskArgs({ proposal: { kind: "command", summary: "Restart." } })],
+    ["an unknown proposal member", riskArgs({ proposal: { kind: "mutation", summary: "Restart.", command: "x" } })],
+    ["an empty summary", riskArgs({ proposal: { kind: "mutation", summary: "" } })],
+    ["a summary of 2001 characters", riskArgs({ proposal: { kind: "mutation", summary: tooLong } })],
+    ["a control character in the summary", riskArgs({ proposal: { kind: "mutation", summary: "Restart\u0001." } })],
+    ["a C1 control character in the summary", riskArgs({ proposal: { kind: "mutation", summary: "Restart\u0085." } })],
+    ["21 steps", riskArgs({ proposal: { kind: "mutation", summary: "Restart.", steps: Array.from({ length: 21 }, () => "step") } })],
+    ["a step of 501 characters", riskArgs({ proposal: { kind: "mutation", summary: "Restart.", steps: ["s".repeat(501)] } })],
+    ["an empty step", riskArgs({ proposal: { kind: "mutation", summary: "Restart.", steps: [""] } })],
+    ["steps that are not a list", riskArgs({ proposal: { kind: "mutation", summary: "Restart.", steps: "one" } })],
+    ["an action_id off the pattern", riskArgs({ proposal: { kind: "mutation", summary: "Restart.", action_id: "restart-broker" } })],
+    ["an unknown target member", riskArgs({ proposal: { kind: "mutation", summary: "Restart.", target: { kind: "Pod", uid: "x" } } })],
+    ["a target name with a space", riskArgs({ proposal: { kind: "mutation", summary: "Restart.", target: { name: "broker 0" } } })],
+    ["21 notes", riskArgs({ context: { notes: Array.from({ length: 21 }, () => "note") } })],
+    ["a note of 1001 characters", riskArgs({ context: { notes: ["n".repeat(1001)] } })],
+    ["51 telemetry samples", riskArgs({ context: { telemetry: Array.from({ length: 51 }, (_, index) => ({ name: `m${index}`, value: 1 })) } })],
+    ["a telemetry sample with no value", riskArgs({ context: { telemetry: [{ name: "urp_count" }] } })],
+    ["a telemetry value that is an object", riskArgs({ context: { telemetry: [{ name: "urp_count", value: { n: 1 } }] } })],
+    ["a telemetry value of 257 characters", riskArgs({ context: { telemetry: [{ name: "urp_count", value: "v".repeat(257) }] } })],
+    ["a telemetry name of 129 characters", riskArgs({ context: { telemetry: [{ name: "m".repeat(129), value: 1 }] } })],
+    ["an unknown context member", riskArgs({ context: { environment: "demo" } })],
+    ["a context that is a list", riskArgs({ context: [] })],
+    ["an api_version of 2", riskArgs({ api_version: "2" })],
+    ["an expected digest off the pattern", riskArgs({ expected_bundle_digest: "sha256:bbbb" })],
+  ];
+  for (const [label, args] of bad) {
+    const decision = classifyTool(RISK, args);
+    assert.equal(decision.kind, "block", label);
+    assert.equal(decision.allow, false, label);
+    assert.ok(decision.reason.length > 0 && decision.reason.length < 200, label);
+    assert.equal(decision.reason.includes("\n"), false, label);
+  }
+  for (const args of [undefined, null, {}, "x", 7, [], true]) {
+    assert.equal(classifyTool(RISK, args).kind, "block", JSON.stringify(args));
+  }
+});
+
+test("evaluate_risk is reached by its own branch, not stopped earlier by a name rule", () => {
+  // Neither evaluate nor risk is a blocked name part, and eval only counts as a whole word.
+  assert.equal(classifyTool(RISK, riskArgs()).allow, true);
+  // Only the exact leaf is read-only. A similar name on the same server keeps the default answer.
+  assert.equal(classifyTool("mcp__kafka-sre-verifier__eval_risk", riskArgs()).kind, "confirm");
+  assert.equal(classifyTool("mcp__kafka-sre-verifier__evaluate_risk_script", riskArgs()).kind, "confirm");
+  assert.equal(classifyTool("mcp__kafka-sre-verifier__Evaluate_Risk", riskArgs()).allow, true, "tool names are matched without case, as for the other verifier tools");
+});
+
+test("another server's evaluate_risk keeps the default answer, and the verifier's is allowed on every trust", () => {
+  for (const tool of ["mcp__brokers__evaluate_risk", "mcp__schema-registry__evaluate_risk", "mcp__kafka-sre-verifier-extra__evaluate_risk"]) {
+    const decision = classifyTool(tool, riskArgs());
+    assert.equal(decision.kind, "confirm", tool);
+    assert.equal(decision.actionClass, "destructive", tool);
+    assert.equal(decision.allow, false, tool);
+    assert.equal(decision.reason, "MCP tool evaluate_risk is not on the read-only list.", tool);
+  }
+  const now = new Date("2026-12-02T00:00:00Z");
+  for (const trust of ["read-only", "ask", "allow-all"]) {
+    const environments = listEnvironments({ environments: [{ name: "e", kubeContext: "ctx-e", trust }] });
+    assert.equal(enforceTool(RISK, environments, { now, arguments: riskArgs() }).action, "allow", trust);
+    assert.equal(enforceTool(RISK, environments, { now, arguments: riskArgs({ extra: 1 }) }).action, "block", trust);
+    assert.notEqual(enforceTool("mcp__brokers__evaluate_risk", environments, { now, arguments: riskArgs() }).action, "allow", trust);
+  }
+  assert.equal(enforceTool(RISK, null, { now, arguments: riskArgs() }).action, "allow");
+  assert.equal(enforceTool("mcp__brokers__evaluate_risk", null, { now, arguments: riskArgs() }).action === "allow", false);
+});
+
 test("the verifier's lookups are allowed on a read-only environment and with none, and another server's are not", () => {
   const read = listEnvironments({ environments: [{ name: "e", kubeContext: "ctx-e", trust: "read-only" }] });
   const other = listEnvironments({ environments: [{ name: "e", kubeContext: "ctx-e", trust: "read-only", mcp: ["brokers", "schema-registry"] }] });

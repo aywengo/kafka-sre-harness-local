@@ -1,0 +1,144 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "evaluate_risk input",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "api_version",
+    "gate_context",
+    "deterministic_result",
+    "proposal"
+  ],
+  "properties": {
+    "api_version": {
+      "const": "1"
+    },
+    "expected_ontology_version": {
+      "type": "string",
+      "pattern": "^[0-9]+\\.[0-9]+\\.[0-9]+$(?!\\n)"
+    },
+    "expected_bundle_digest": {
+      "type": "string",
+      "pattern": "^sha256:[0-9a-f]{64}$(?!\\n)"
+    },
+    "gate_context": {
+      "enum": [
+        "tool-execution",
+        "proposal"
+      ]
+    },
+    "proposal": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "kind",
+        "summary"
+      ],
+      "properties": {
+        "kind": {
+          "enum": [
+            "tool-call",
+            "mutation",
+            "read-only-advice"
+          ]
+        },
+        "summary": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 2000,
+          "pattern": "^[^\\x00-\\x08\\x0b-\\x1f\\x7f-\\x9f]*$(?!\\n)"
+        },
+        "action_id": {
+          "type": "string",
+          "pattern": "^ksre:action/[a-z0-9][a-z0-9-]{0,100}$(?!\\n)"
+        },
+        "target": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "kind": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,252}$(?!\\n)"
+            },
+            "name": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,252}$(?!\\n)"
+            },
+            "namespace": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,252}$(?!\\n)"
+            }
+          }
+        },
+        "steps": {
+          "type": "array",
+          "maxItems": 20,
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 500,
+            "pattern": "^[^\\x00-\\x08\\x0b-\\x1f\\x7f-\\x9f]*$(?!\\n)"
+          }
+        }
+      }
+    },
+    "context": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "notes": {
+          "type": "array",
+          "maxItems": 20,
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 1000,
+            "pattern": "^[^\\x00-\\x08\\x0b-\\x1f\\x7f-\\x9f]*$(?!\\n)"
+          }
+        },
+        "telemetry": {
+          "type": "array",
+          "maxItems": 50,
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "name",
+              "value"
+            ],
+            "properties": {
+              "name": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 128,
+                "pattern": "^[^\\x00-\\x08\\x0b-\\x1f\\x7f-\\x9f]*$(?!\\n)"
+              },
+              "value": {
+                "anyOf": [
+                  {
+                    "type": "string",
+                    "minLength": 0,
+                    "maxLength": 256,
+                    "pattern": "^[^\\x00-\\x08\\x0b-\\x1f\\x7f-\\x9f]*$(?!\\n)"
+                  },
+                  {
+                    "type": "number"
+                  },
+                  {
+                    "type": "boolean"
+                  }
+                ]
+              },
+              "observed_at": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 64,
+                "pattern": "^[^\\x00-\\x08\\x0b-\\x1f\\x7f-\\x9f]*$(?!\\n)"
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}

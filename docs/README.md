@@ -15,4 +15,6 @@ Operator notes for the local Strimzi on-call loop. Real cluster names, kube cont
 - [Drift check](drift.md) — how the write gate is checked against the shared safety ontology, how to run it, and what a green run does not prove.
 - [Verifier](verifier.md) — the loopback check Pi and Claude Code run on commands, manifests, and config before execution and before a reply counts as advice.
 - [OpenCode](opencode.md) — the launcher that starts OpenCode only on read-only environments, the shims in front of kubectl, helm and the Kafka tools, and what stays uncovered.
+- [Audit log](audit.md): the local, append-only record of every gate and verifier decision, what a line holds, what it never holds, and which decision points write it.
+- [GitOps proposals](gitops.md): `propose`, which checks a Strimzi or Argo CD manifest with the verifier and prints it with a diff for a pull request, the decision order, what a person can approve, and its limits.
 - [Safety eval](safety-eval.md) — the fixed list of unsafe and invented inputs the test job runs, how to run it alone, and what a green run does not prove.

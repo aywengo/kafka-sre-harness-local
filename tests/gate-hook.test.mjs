@@ -118,6 +118,8 @@ test("the tool input reaches the gate, so a credential or shell fragment in it i
 
 let verifierUrl;
 let verifierServer;
+// The hook's audit records go here, never into the repo's outbox/.
+const auditDir = path.join(await mkdtemp(path.join(tmpdir(), "kafka-sre-gate-audit-")), "audit");
 
 const PASS_TOOLS = new Set(["check_action", "plan_diagnostics", "check_config", "check_manifest", "check_command"]);
 
@@ -153,7 +155,7 @@ test.after(async () => {
 function runHook(input, env = {}) {
   return new Promise((resolve) => {
     const child = spawn(process.execPath, [hook], {
-      env: { PATH: process.env.PATH, KAFKA_SRE_VERIFIER_URL: verifierUrl, ...env },
+      env: { PATH: process.env.PATH, KAFKA_SRE_VERIFIER_URL: verifierUrl, KAFKA_SRE_AUDIT: auditDir, ...env },
       stdio: ["pipe", "pipe", "pipe"],
     });
     let stdout = "";

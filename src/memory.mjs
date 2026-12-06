@@ -20,6 +20,7 @@ export const PROTECTED_SKILLS = new Set([
   "runbooks",
   "no-ai-slop",
   "verifier",
+  "gitops-remediation",
 ]);
 
 const TOPICS = {

@@ -10,6 +10,8 @@ const NOW = new Date("2026-12-02T00:00:00Z");
 
 // A reply the gate rewrites is logged; that log goes here, never into the repo.
 const memoryDir = path.join(await mkdtemp(path.join(tmpdir(), "kafka-sre-gate-memory-")), "memory");
+// The gate's audit records go here, never into the repo's outbox/.
+const auditDir = path.join(await mkdtemp(path.join(tmpdir(), "kafka-sre-gate-audit-")), "audit");
 
 function load(options = {}) {
   const handlers = {};
@@ -17,7 +19,7 @@ function load(options = {}) {
   // stub keeps a read that the gate allows from depending on a live service.
   writeGate({
     on(name, fn) { handlers[name] = fn; },
-  }, { now: NOW, memoryDir, verifyExecution: async () => ({ checked: false, execute: true }), ...options });
+  }, { now: NOW, memoryDir, auditDir, verifyExecution: async () => ({ checked: false, execute: true }), ...options });
   return handlers;
 }
 

@@ -140,7 +140,8 @@ test("a tick runs a loop, sets off the one that follows, alerts once, and record
     { id: "stg-health", cluster: "stg", every: "15m", deliver: ["local"], alert: { when: "new-findings", deliver: ["slack"] } },
     { id: "stg-connectors", cluster: "stg", after: "stg-health", check: "connectors", match: "^KafkaConnector", deliver: ["local"] },
   ] }), "utf8");
-  const env = { PATH: `${bin}:${process.env.PATH}`, HOME: process.env.HOME };
+  // The tick's audit records go beside the outbox, so the outbox holds only what the test counts.
+  const env = { PATH: `${bin}:${process.env.PATH}`, HOME: process.env.HOME, KAFKA_SRE_AUDIT: path.join(dir, "audit") };
   const memory = path.join(dir, "memory");
   const args = (now) => ["--no-llm", "--now", now, "--config", path.join(dir, "clusters.json"), "--schedules", path.join(dir, "schedules.json"), "--state", path.join(dir, "state.json"), "--outbox", path.join(dir, "outbox"), "--memory", memory, "--lock", path.join(dir, "loop.lock")];
 

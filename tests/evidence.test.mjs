@@ -550,7 +550,7 @@ async function cli(args, env = {}) {
   const memory = await mkdtemp(path.join(tmpdir(), "kafka-sre-ev-"));
   const emptyBin = await mkdtemp(path.join(tmpdir(), "kafka-sre-ev-bin-"));
   return new Promise((resolve) => {
-    const child = spawn(process.execPath, ["src/cli.mjs", ...args, "--memory", memory, "--lock", path.join(memory, "loop.lock")], { cwd: root, env: { ...process.env, ...env, PATH: emptyBin } });
+    const child = spawn(process.execPath, ["src/cli.mjs", ...args, "--memory", memory, "--lock", path.join(memory, "loop.lock")], { cwd: root, env: { ...process.env, ...env, PATH: emptyBin, KAFKA_SRE_AUDIT: path.join(emptyBin, "audit") } });
     let stdout = "";
     let stderr = "";
     child.stdout.on("data", (chunk) => { stdout += chunk; });

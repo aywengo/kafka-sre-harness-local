@@ -89,6 +89,8 @@ async function world({ environments = [env()], opencode = true } = {}) {
     project: path.join(base, "project"),
     record: path.join(base, "record.jsonl"),
     config: path.join(base, "clusters.json"),
+    // The shim's audit records go here, never into the repo's outbox/.
+    audit: path.join(base, "audit"),
   };
   w.shimDir = path.join(w.project, ".state", "opencode-shims");
   await mkdir(w.bin);
@@ -136,7 +138,7 @@ async function until(check, label) {
 }
 
 function launcherEnv(w, extra = {}) {
-  return { PATH: w.bin, KAFKA_SRE_CONFIG: w.config, KAFKA_SRE_OPENCODE_ROOT: w.project, FAKE_RECORD: w.record, ...extra };
+  return { PATH: w.bin, KAFKA_SRE_CONFIG: w.config, KAFKA_SRE_OPENCODE_ROOT: w.project, FAKE_RECORD: w.record, KAFKA_SRE_AUDIT: w.audit, ...extra };
 }
 
 const runLauncher = (w, args, extra) => exec(process.execPath, [launcher, ...args], { env: launcherEnv(w, extra) });
@@ -151,7 +153,7 @@ async function shimWorld(options) {
 
 function runShim(w, name, args, { url, extra = {}, pathValue } = {}) {
   return exec(path.join(w.shimDir, name), args, {
-    env: { PATH: pathValue ?? `${w.shimDir}${path.delimiter}${w.bin}`, KAFKA_SRE_CONFIG: w.config, KAFKA_SRE_VERIFIER_URL: url, FAKE_RECORD: w.record, ...extra },
+    env: { PATH: pathValue ?? `${w.shimDir}${path.delimiter}${w.bin}`, KAFKA_SRE_CONFIG: w.config, KAFKA_SRE_VERIFIER_URL: url, FAKE_RECORD: w.record, KAFKA_SRE_AUDIT: w.audit, ...extra },
   });
 }
 
@@ -187,7 +189,7 @@ test("the launcher starts OpenCode when every environment is read-only, with the
   // A job the session left behind still has this folder first on PATH: the shim still gates it.
   await rm(w.record);
   await withFixture({ kind: "pass" }, async (fixture) => {
-    const shimEnv = { PATH: `${launchDir}${path.delimiter}${w.bin}`, KAFKA_SRE_CONFIG: w.config, KAFKA_SRE_VERIFIER_URL: fixture.url, FAKE_RECORD: w.record };
+    const shimEnv = { PATH: `${launchDir}${path.delimiter}${w.bin}`, KAFKA_SRE_CONFIG: w.config, KAFKA_SRE_VERIFIER_URL: fixture.url, FAKE_RECORD: w.record, KAFKA_SRE_AUDIT: w.audit };
     const write = await exec(path.join(launchDir, "kubectl"), [...READ.slice(0, 4), "delete", "pod", "x"], { env: shimEnv });
     assert.equal(write.status, 126, write.stderr);
     assert.deepEqual(await records(w), [], "the write never reached the real binary");
@@ -210,7 +212,7 @@ test("two launches side by side keep both sets of shims, and --check from anothe
   assert.deepEqual((await readdir(firstDir)).sort(), wantedFirst);
   const before = await readFile(path.join(firstDir, "kubectl"), "utf8");
 
-  const otherEnv = { PATH: second, KAFKA_SRE_CONFIG: w.config, KAFKA_SRE_OPENCODE_ROOT: w.project, FAKE_RECORD: w.record };
+  const otherEnv = { PATH: second, KAFKA_SRE_CONFIG: w.config, KAFKA_SRE_OPENCODE_ROOT: w.project, FAKE_RECORD: w.record, KAFKA_SRE_AUDIT: w.audit };
   const checked = await exec(process.execPath, [launcher, "--check"], { env: otherEnv });
   assert.equal(checked.status, 0, checked.stderr);
   assert.deepEqual((await readdir(firstDir)).sort(), wantedFirst, "--check left the first folder alone");
@@ -324,7 +326,7 @@ test("a shim from one launch never resolves to another launch's shim", async () 
   assert.equal(await findReal("kubectl", pathValue, launchA), path.join(w.bin, "kubectl"));
   assert.equal(await findReal("kubectl", pathValue, launchB), path.join(w.bin, "kubectl"));
   await withFixture({ kind: "pass" }, async (fixture) => {
-    const run = await exec(path.join(launchB, "kubectl"), READ, { env: { PATH: pathValue, KAFKA_SRE_CONFIG: w.config, KAFKA_SRE_VERIFIER_URL: fixture.url, FAKE_RECORD: w.record } });
+    const run = await exec(path.join(launchB, "kubectl"), READ, { env: { PATH: pathValue, KAFKA_SRE_CONFIG: w.config, KAFKA_SRE_VERIFIER_URL: fixture.url, FAKE_RECORD: w.record, KAFKA_SRE_AUDIT: w.audit } });
     assert.equal(run.status, 0, run.stderr);
     assert.deepEqual((await records(w)).map((item) => item.argv), [READ], "the fake binary ran exactly once");
   });

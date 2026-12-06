@@ -7,7 +7,7 @@ description: Drive the local Strimzi on-call CLI. Use when triaging an incident 
 
 Run every command from the directory that contains `src/cli.mjs`. The CLI is `node src/cli.mjs`. `node src/cli.mjs help` is the flag list. Cluster facts come from that CLI.
 
-The skills in this folder are shared: Pi, Claude Code and OpenCode load the same files (`.pi/skills` and `.claude/skills` are links to `skills/`). This one is the driver for the CLI; the others are procedures to follow with it. To define or explain a scheduled check, a follow-up check or an alert, load `loops`. To record, read or curate what the harness remembers, load `knowledge-base`. For what to do about a finding, load `runbooks`.
+The skills in this folder are shared: Pi, Claude Code and OpenCode load the same files (`.pi/skills` and `.claude/skills` are links to `skills/`). This one is the driver for the CLI; the others are procedures to follow with it. To define or explain a scheduled check, a follow-up check or an alert, load `loops`. To record, read or curate what the harness remembers, load `knowledge-base`. For what to do about a finding, load `runbooks`. For a change to a Strimzi or Argo CD manifest on a GitOps-managed environment, where the gate answers `redirect`, load `gitops-remediation`.
 
 ## Memory
 
@@ -41,14 +41,14 @@ node src/cli.mjs memory accept <id>
 node src/cli.mjs memory dismiss <id>
 ```
 
-When a check, field, or procedure is missing or wrong, record `memory flag` and keep working from the report. Do not edit skill files in that turn. Propose a new skill with `--kind skill`. Run `memory curate` when the operator asks. Run `memory accept` only after the operator names the proposal id. A proposal marked `Status: DRAFT` has placeholder steps and is refused: it needs real steps and a description that says when to use the skill first. `memory dismiss <id>` closes a flag or proposal without making a skill. Accept creates a new directory under `skills/` and never overwrites `kafka-sre`, `strimzi-health`, `consumer-lag`, `schema-change`, `incident-triage`, `loops`, `knowledge-base`, `runbooks`, `no-ai-slop`, or `verifier`.
+When a check, field, or procedure is missing or wrong, record `memory flag` and keep working from the report. Do not edit skill files in that turn. Propose a new skill with `--kind skill`. Run `memory curate` when the operator asks. Run `memory accept` only after the operator names the proposal id. A proposal marked `Status: DRAFT` has placeholder steps and is refused: it needs real steps and a description that says when to use the skill first. `memory dismiss <id>` closes a flag or proposal without making a skill. Accept creates a new directory under `skills/` and never overwrites `kafka-sre`, `strimzi-health`, `consumer-lag`, `schema-change`, `incident-triage`, `loops`, `knowledge-base`, `runbooks`, `no-ai-slop`, `verifier`, or `gitops-remediation`.
 
 Cluster names, decisions, and working notes stay in this directory. Leave them out of any hosted or home-directory agent memory. The CLI scrubs tokens, PEM bodies, and webhook URLs before it writes.
 
 ## Steps
 
 1. Read memory. Done when the latest actions, decisions, and agent notes are in context, or the command shows `(none)`.
-2. Pick one command from the table below. Done when the command is `environments`, `triage`, `health`, `gate`, `slack`, `tick`, `memory`, `dashboard`, or `help`.
+2. Pick one command from the table below. Done when the command is `environments`, `triage`, `health`, `gate`, `propose`, `slack`, `tick`, `memory`, `dashboard`, or `help`.
 3. Run it with the config file the operator named. When they name none, use `config/clusters.json` for `triage`, `health`, `gate`, `slack`, `tick`, and `dashboard`. Done when stdout, stderr, and the exit code are in the conversation.
 4. Answer from the report. "Observed" and "Findings" are the facts. "Cited" holds what a knowledge-base lookup returned, with its version, conditions and relative source, and it is never Observed. "Hypothesis" is unverified until a read-only collector runs, and it carries the line `Insufficient live evidence — run <read-only check> first` for each required check that was not observed. "Not checked" and a skipped Model section stay labeled as not run. Done when every number and field in the reply appears in that output. Write it in plain, friendly prose, following the `no-ai-slop` skill.
 
@@ -63,6 +63,7 @@ A missing `config/clusters.json` stops the live commands. Say the file is missin
 | One cluster now | `node src/cli.mjs health --cluster <name> --config config/clusters.json --no-llm` |
 | Open a tunnel to a cluster | `node src/cli.mjs connect --cluster <name> --config config/clusters.json` |
 | Classify a command | `node src/cli.mjs gate --config config/clusters.json -- <argv>` |
+| Propose a manifest change as a pull request | `node src/cli.mjs propose --cluster <name> --file <proposed.yaml> [--base <current.yaml>] [--path <path in the GitOps repository>] --config config/clusters.json` (checks the file with the verifier and prints a diff; applies and pushes nothing; read the first line for the word; see the `gitops-remediation` skill) |
 | Slack DMs and @mentions | `node src/cli.mjs slack --config config/clusters.json --no-llm` |
 | Due schedules | `node src/cli.mjs tick --config config/clusters.json --no-llm` (a loop calls the model only with `"llm": true`; `--no-llm` overrides that). A loop may name a `check`, run `after` another loop, or `alert`: see docs/how-to.md |
 | Find the runbook for a finding | `node src/cli.mjs runbooks --match "<finding line>"` (lists them all without `--match`; exits 1 when none matches or one is malformed) |
