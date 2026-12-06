@@ -45,8 +45,11 @@ rows:
       blocks the whole line). Backslashes are removed before `{}` is looked for, so `\{\}` is `{}`. Every word
       of the action is classified. The strictest action decides, so a later
       delete is never a read. An action that names a gated binary but cannot be lined up is unclear and
-      destructive even when another action resolves), ssh and parallel. flock and script also read
-      `--command=LINE` and its abbreviations, and an option after FILE; ssh also reads `-o RemoteCommand=LINE`
+      destructive even when another action resolves), ssh and parallel. flock and script run on this machine, as
+      the same user (they are not elsewhere wrappers: their command takes the local trust answer). They read
+      `--command=LINE` and its abbreviations, an option after FILE, and `-c` in a cluster of short flags only
+      while every letter before it takes no value (`-qc`; in `-Tc` T takes the value c). Every command flag
+      is resolved and the strictest wins. ssh also reads `-o RemoteCommand=LINE`
       (any case, also `-oRemoteCommand=LINE`) as the remote command line, `host -- cmd`, and
       clusters of short flags (`-tp 22`), as do sudo and the others (`-iu root`). env reads -S anywhere in a cluster
       of short flags (-vS) and again inside its own line, to a depth of four, and past that the call is unclear.
@@ -63,13 +66,17 @@ rows:
       and a mutation is `deny` at every trust level (see the target rows). `parallel -S` is not in that list:
       its arguments arrive at run time, so a gated command behind it is `block`, which wins. A command the
       gate cannot line up (the unclear result, or a variable program word) behind one of them is destructive and its target is ambiguous
-      too. Behind pkexec, run0, setpriv, sg, chroot, autossh and mosh (their flags are not parsed) the gate
+      too. Behind pkexec, run0 and setpriv (their flags are not parsed) the gate
       skips the leading words that start with `-`: when the next word is a gated binary the rest is read
       normally with the elsewhere fact (so `pkexec kubectl get pods` is a read and a mutation is `deny`), and
-      any other form that names a gated binary is unclear with the elsewhere reason. For every unclear result,
+      any other form that names a gated binary is unclear with the elsewhere reason. Behind sg (the first word
+      is a group), chroot (the new root), autossh and mosh (a host) there is no simple form: the first word is
+      not the program, so any call that names a gated binary is unclear with the elsewhere reason (a read or a
+      mutation is `deny`), and one that names none (`chroot /x ls`) is not classified. For every unclear result,
       under any wrapper, the words from each word that names a gated binary (also one glued to a flag with =)
       to the end are classified as a command, and when one is a `block` the result is `block`: a Secret read
-      is a block however it is wrapped. A bare `kubectl` at the end is not such a tail. The rest is
+      is a block however it is wrapped. A bare `kubectl` at the end is not such a tail. Only a word that starts
+      with - is split at an =; a NAME=value word is not (`sudo make TOOL=kubectl install` is not refused). The rest is
       refused even when it changes nothing (`sudo cp kubectl /usr/local/bin/`, `ssh host which kubectl`).
       `node src/cli.mjs gate` with
       several words after `--` judges them as words (an argv path: no glob or brace scan, since the shell
@@ -190,10 +197,12 @@ rows:
       --flag=value and --flag value forms and `helm --set auth.password=X`. An MCP string value is judged by the
       key test (one shared function). In a string, a NAME is the whole run of characters directly before an
       optional closing quote, optional spaces and a `:` or `=`, that are not whitespace, a quote, a backslash,
-      `:`, `=` or `,`; the NAME is judged as a key is (`apiKey=X`, `api-key: X`, `"password": "X"`,
+      `?`, `&`, `#`, `:`, `=` or `,` (a URL with a query string is judged by its parameter name, not its path);
+      the NAME is judged as a key is (`apiKey=X`, `api-key: X`, `"password": "X"`,
       `basic.auth.user.info=X`, `headers[cookie]=X`, `auth/basic=X`, `Authorization: Bearer X`). A whole value
       equal to authorization, proxy-authorization, cookie or set-cookie is `block`, and so is a whole value
-      that is a header name starting with `x-` and passing the key test (`X-Auth-Token`, `x-api-key`). A name
+      that is a header name starting with `x-` and ending in a credential word or key part (`X-Auth-Token`,
+      `x-api-key`, `X-Auth`; `x-auth-events` is a read). A name
       with a space before the separator (`X-Auth Header: X`) is not covered. So a schema or description that
       holds `"token": ` is refused; a credential word with no : or = after it is not. Command-line arguments
       use the flag form (`--sasl-password X`). A URL with user
@@ -532,8 +541,9 @@ rows:
       run through ssh (another host), sudo, doas, su, runuser, pkexec, run0, setpriv, sg, chroot, autossh or mosh (another user and home), or env with -i,
       --ignore-environment, a bare - or -u/--unset of one of those variables has no single local target
       either: it is `deny` at every trust level, because no config field lets the evidence cover another
-      host, user or home (the simple form behind pkexec, run0 and setpriv is read through like sudo; any
-      other form behind a wrapper whose flags are not parsed is unclear and refused). So is a find with
+      host, user or home (the simple form behind pkexec, run0 and setpriv only is read through like sudo; any
+      other form behind a wrapper whose flags are not parsed, and every form of sg, chroot, autossh and mosh
+      that names a gated binary, is unclear and refused). So is a find with
       more than one command of interest (gated, unclear or a variable program word) when any of them is not a read. A `--raw`
       path names a namespace: with no namespace flag it is the target's namespace, and a namespace flag that
       differs makes the target ambiguous.

@@ -30,8 +30,8 @@ const ARGUMENT_CREDENTIAL_VALUE = new RegExp(`(?:${CREDENTIAL_WORDS})["']?\\s*[:
 const CREDENTIAL_FLAG_TEXT = new RegExp(`(?:^|\\s)-{1,2}[A-Za-z0-9_.-]*(?:${CREDENTIAL_WORDS})`, "i");
 // A name followed by an optional closing quote, optional spaces, then : or =. The name is the whole run of
 // characters directly before that which are not whitespace, a quote, a backtick, a backslash (an escaped quote
-// in JSON text), : = or a comma.
-const NAME_ASSIGNMENT = /([^\s"'`\\:=,]+)["']?\s*[:=]/g;
+// in JSON text), ? & # (so a URL is judged by its parameter, not its path), : = or a comma.
+const NAME_ASSIGNMENT = /([^\s"'`\\?&#:=,]+)["']?\s*[:=]/g;
 // A whole value that is the name of a custom header: x- and then name characters.
 const CUSTOM_HEADER_NAME = /^x-[a-z0-9_.-]+$/;
 // Whole values that name a header carrying a credential.
@@ -437,6 +437,9 @@ const ELSEWHERE_WRAPPERS = {
 // the elsewhere reason; one that names none is not this gate's business.
 const OPAQUE_WRAPPERS = new Set(["pkexec", "run0", "setpriv", "sg", "chroot", "autossh", "mosh"]);
 
+// The opaque wrappers whose first word after the flags is the program (pkexec, run0, setpriv).
+const SIMPLE_FORM_WRAPPERS = new Set(["pkexec", "run0", "setpriv"]);
+
 // Other names for a wrapper that are read as the same wrapper.
 const WRAPPER_ALIASES = { genv: "env", gxargs: "xargs", gfind: "find", sem: "parallel" };
 
@@ -550,6 +553,8 @@ function expandEnvSplit(tokens) {
       }
     }
     if (line !== undefined) {
+      // env reads \_ (and \t \n \f \r \v) in a -S string as a space.
+      line = line.replace(/\\[_tnfrv]/g, " ");
       splits += 1;
       if (splits > MAX_ENV_SPLITS) return { tokens: [], scripts, overflow: true };
       scripts.push(line);
@@ -580,6 +585,17 @@ function flagWidth(token, valueFlags) {
     }
   }
   return 1;
+}
+
+// The command flag in a cluster of short flags (-qc, -cLINE), or null: c counts only while every letter before it
+// takes no value for this program. A letter that takes a value ends the scan (-Tc is -T with the value "c").
+function clusterCommand(token, valueFlags) {
+  if (!/^-[A-Za-z]{2,}/.test(token)) return null;
+  for (let j = 1; j < token.length; j += 1) {
+    if (token[j] === "c") return j === token.length - 1 ? { next: true } : { glued: token.slice(j + 1) };
+    if (valueFlags.includes(`-${token[j]}`)) return null;
+  }
+  return null;
 }
 
 // A wrapper whose first word after its flags is not the program: flock FILE cmd, script FILE cmd, chrt PRIORITY
@@ -650,6 +666,7 @@ function unwrap(wrapper, tokens) {
   // flock and script take their options in any order: after FILE there may be more (flock FILE --command=...).
   const optionsAfterFile = wrapper === "flock" || wrapper === "script";
   const remoteCommands = [];
+  const commandLines = [];
   let usedCpuList = false;
   let skippedWord = false;
   let i = 0;
@@ -679,10 +696,30 @@ function unwrap(wrapper, tokens) {
       if (token.startsWith("--split-string=")) return { script: token.slice("--split-string=".length), assigns, elsewhere };
       if (/^-S./.test(token)) return { script: token.slice(2), assigns, elsewhere };
     }
-    if (scriptFlags.includes(token)) return { script: tokens[i + 1] ?? "", assigns, elsewhere };
-    if (optionsAfterFile && token.startsWith("--command=")) return { script: token.slice("--command=".length), assigns, elsewhere };
-    // -c in a cluster of short flags (-qc): its value is the next word.
-    if (scriptFlags.includes("-c") && /^-[A-Za-z]+c$/.test(token)) return { script: tokens[i + 1] ?? "", assigns, elsewhere };
+    if (optionsAfterFile) {
+      // The command flag: -c, --command, or -c at the start of a cluster whose earlier letters take no value (-qc).
+      // A cluster whose earlier letter takes a value (-Tc: the timing file "c") is that flag with its glued value.
+      // Every command flag is collected; the loop goes on, since a later one may run something else.
+      let value;
+      let width = 1;
+      if (scriptFlags.includes(token)) {
+        value = tokens[i + 1] ?? "";
+        width = 2;
+      } else if (token.startsWith("--command=")) {
+        value = token.slice("--command=".length);
+      } else {
+        const cluster = clusterCommand(token, valueFlags);
+        if (cluster) {
+          value = cluster.next ? (tokens[i + 1] ?? "") : cluster.glued;
+          width = cluster.next ? 2 : 1;
+        }
+      }
+      if (value !== undefined) {
+        commandLines.push(value);
+        i += width;
+        continue;
+      }
+    }
     if (wrapper === "ssh") {
       // -o RemoteCommand=LINE (or -oRemoteCommand=LINE, or "RemoteCommand LINE"; the option name is not case-sensitive).
       const option = token === "-o" ? (tokens[i + 1] ?? "") : token.startsWith("-o") ? token.slice(2) : "";
@@ -693,6 +730,9 @@ function unwrap(wrapper, tokens) {
     if (wrapper === "taskset" && (token === "-c" || token === "--cpu-list")) usedCpuList = true;
     i += flagWidth(token, valueFlags);
   }
+  if (commandLines.length === 1) return { script: commandLines[0], assigns, elsewhere };
+  // More than one command flag: every line is resolved and the strictest wins.
+  if (commandLines.length > 1) return { lines: commandLines, assigns, elsewhere };
   if (WRAPPER_SKIPS_WORD.has(wrapper) && !usedCpuList && !skippedWord) i += 1;
   // ssh joins every word after the destination with spaces and hands the line to a remote shell.
   if (wrapper === "ssh") {
@@ -785,10 +825,10 @@ function dynamicWord(word) {
   return /[$?*[]/.test(word);
 }
 
-// Does any word, or any word inside a token (a quoted string, or a flag glued to its value with =), name a
-// gated binary?
+// Does any word, or any word inside a token (a quoted string, or a flag glued to its value with =: only a word
+// that starts with - is split there, a NAME=value word is not), name a gated binary?
 function namesGated(tokens) {
-  return tokens.some((token) => token.split(/[\s=]+/).some((word) => word && gatedKind(word)));
+  return tokens.some((token) => token.split(/\s+/).some((word) => (word.startsWith("-") ? word.split("=") : [word]).some((part) => part && gatedKind(part))));
 }
 
 // The words of the tokens, a quoted string split into its own words, from each word that names a gated binary
@@ -797,7 +837,7 @@ function gatedTails(tokens) {
   const words = tokens.flatMap((token) => token.split(/\s+/).filter(Boolean));
   const tails = [];
   words.forEach((word, index) => {
-    const starts = [word, ...[...word.matchAll(/=/g)].map((match) => word.slice(match.index + 1))];
+    const starts = [word, ...(word.startsWith("-") ? [...word.matchAll(/=/g)].map((match) => word.slice(match.index + 1)) : [])];
     const start = starts.find((candidate) => candidate && gatedKind(candidate));
     if (start) tails.push([start, ...words.slice(index + 1)]);
   });
@@ -859,7 +899,8 @@ function resolveItems(argv, depth = 0, glob = false, context = {}) {
     const elsewhere = context.elsewhere || ELSEWHERE_WRAPPERS[wrapper];
     let first = 1;
     while (first < cmd.length && cmd[first].startsWith("-")) first += 1;
-    if (first < cmd.length && gatedKind(cmd[first])) {
+    // Only for these three: for sg the first word is a group, for chroot the new root, for autossh and mosh a host.
+    if (SIMPLE_FORM_WRAPPERS.has(wrapper) && first < cmd.length && gatedKind(cmd[first])) {
       return resolveItems(cmd.slice(first), depth + 1, glob, { ...context, elsewhere })
         .map((item) => (item.assigns ? { ...item, assigns: [...lead, ...item.assigns] } : item));
     }
@@ -883,6 +924,9 @@ function resolveItems(argv, depth = 0, glob = false, context = {}) {
     if (shellFragment(inner.script)) return [{ kind: "fragment" }];
     // The words of a string are not words of the argv: a ; that ends a find action in them is not counted.
     found = resolveItems(tokenize(inner.script), depth + 1, glob || hasUnquotedGlob(inner.script), { ...next, tally: null });
+  } else if (inner.lines) {
+    if (inner.lines.some((line) => shellFragment(line))) return [{ kind: "fragment" }];
+    found = inner.lines.flatMap((line) => resolveItems(tokenize(line), depth + 1, glob || hasUnquotedGlob(line), { ...next, tally: null }));
   } else if (inner.actions) {
     // A find action with {} (also written \{\}) gets a word at run time. An action that names a gated binary it
     // cannot line up is unclear, whatever the other actions resolve to.
@@ -1489,7 +1533,7 @@ function forbiddenInString(text) {
   // A string that is, as a whole, the name of a header that carries a credential.
   if (CREDENTIAL_HEADERS.has(lower)) return "A tool argument names a header that carries a credential.";
   // A custom header name (x-...) that passes the key test.
-  if (CUSTOM_HEADER_NAME.test(lower) && isCredentialName(lower)) return "A tool argument names a header that carries a credential.";
+  if (CUSTOM_HEADER_NAME.test(lower) && endsInCredentialName(lower)) return "A tool argument names a header that carries a credential.";
   // Any name followed by : or = is judged as a key would be: "basic.auth.user.info=x", "Cookie: x", "X-Auth: x".
   for (const match of text.matchAll(NAME_ASSIGNMENT)) {
     if (isCredentialName(match[1])) return "A tool argument assigns a value to a name that carries a credential.";
@@ -1501,6 +1545,13 @@ function forbiddenInString(text) {
 // of it that is cookie, cookies, auth, cred or creds.
 function isCredentialName(name) {
   return ARGUMENT_KEY.test(name) || name.toLowerCase().split(/[^a-z0-9]+/).some((part) => ARGUMENT_KEY_PARTS.has(part));
+}
+
+// A name that ends in a credential word (token, api-key, secret ...) or in one of the key parts (auth, cookie ...).
+const ENDS_IN_CREDENTIAL_WORD = new RegExp(`(?:${CREDENTIAL_WORDS})$`, "i");
+function endsInCredentialName(name) {
+  const parts = name.toLowerCase().split(/[^a-z0-9]+/).filter(Boolean);
+  return ENDS_IN_CREDENTIAL_WORD.test(name) || ARGUMENT_KEY_PARTS.has(parts[parts.length - 1]);
 }
 
 // Look through MCP tool arguments, at any depth, for a credential key, a credential

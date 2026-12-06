@@ -1037,7 +1037,7 @@ test("remark 1: a name is the whole run of characters before : or =, and an x- h
     { h: "x-api-key" },
     { h: "X-Auth" },
     { h: "  X-Amz-Security-Token  " },
-    { h: "X-Cookie-Value" },
+    { h: "x-session-cookie" },
   ]) {
     assert.equal(classifyTool(tool, args).kind, "block", JSON.stringify(args));
   }
@@ -1102,4 +1102,126 @@ test("remark 7: only a ; word that a real find consumed as the end of an action 
   assert.equal(classifyArgv(["find", ".", "-exec", "kubectl", "get", "pods", ";"]).allow, true);
   assert.equal(classifyArgv(["find", ".", "-exec", "kubectl", "get", "pods", ";", "-exec", "kubectl", "get", "nodes", ";"]).allow, true);
   assert.equal(classifyArgv(["nice", "find", ".", "-exec", "kubectl", "get", "pods", ";"]).allow, true);
+});
+
+// ---- third review: items 1 to 5 ------------------------------------------------------------------------------
+
+test("remark 3: in flock and script a letter that takes a value ends the command flag, and every command flag counts", () => {
+  const READ = "kubectl --context ctx-e get pods";
+  const PVC = "kubectl --context ctx-e delete pvc d";
+  for (const command of [
+    `script -Tc '${READ}' -c '${PVC}'`,
+    `script -Bc '${READ}' -c '${PVC}'`,
+    `script -Ic '${READ}' -c '${PVC}'`,
+    `script -Oc '${READ}' -c '${PVC}'`,
+    `script -qTc '${READ}' -c '${PVC}'`,
+    `flock -wc '${READ}' -c '${PVC}'`,
+    `flock -w 5 /tmp/l -c '${READ}' -c '${PVC}'`,
+    `script -c '${READ}' -c '${PVC}' /dev/null`,
+    `script -c '${PVC}' --command='${READ}' /dev/null`,
+  ]) {
+    for (const trust of ["allow-all", "ask", "read-only"]) {
+      const action = gate(command, envWith(trust)).action;
+      assert.ok(["deny", "redirect"].includes(action), `${trust}: ${command}: ${action}`);
+    }
+  }
+  assert.equal(gate(`script -qc '${READ}' /dev/null`).action, "allow");
+  assert.equal(gate(`script -q -c '${READ}' /dev/null`).action, "allow");
+  assert.equal(gate(`flock -w 5 /tmp/l -c '${READ}'`).action, "allow");
+  assert.equal(gate(`flock -nc '${READ}' /tmp/l`).action, "allow");
+  // A glued value is the flag's value, not a command: -Tc is a timing file named c.
+  assert.equal(classifyShell("script -Tc /dev/null").allow, true);
+});
+
+test("remark 3: a gated binary after a NAME=value word is not split, only one glued to a flag is", () => {
+  for (const command of [
+    "sudo make TOOL=kubectl install",
+    "sudo make KUBECTL=kubectl",
+    "ssh h make KUBECTL=kubectl deploy",
+    "timeout 5 make TOOL=kubectl",
+    "timeout 5 env KUBECTL=kubectl make",
+  ]) {
+    assert.equal(classifyShell(command).allow, true, command);
+    assert.equal(gate(command).action, "allow", command);
+  }
+  for (const command of [
+    "su --session-command=kubectl --context ctx-e get pods",
+    "sudo --foo=kubectl get pods",
+    "ssh h --opt=kubectl",
+  ]) {
+    assert.equal(classifyShell(command).allow, false, command);
+  }
+});
+
+test("remark 1: a name stops at ?, & and #, so a URL or path is judged by its parameter, and an x- header must end in a credential word", () => {
+  const tool = "mcp__sr__get_subjects";
+  for (const value of [
+    "http://sr:8081/subjects/auth-events-value/versions?deleted=true",
+    "subjects/token-service-value/versions/latest?x=1",
+    "/api/auth?page=1",
+    "https://grafana/d/auth-events?var-x=1",
+    "dashboards/credentials-rotation?from=now-1h",
+    "x-auth-events",
+    "x-request-id",
+  ]) {
+    assert.equal(classifyTool(tool, { v: value }).allow, true, value);
+  }
+  for (const value of [
+    "https://sr.invalid/x?token=EXAMPLE",
+    "a=1&password=EXAMPLE",
+    "page#cookie=EXAMPLE",
+    "headers[cookie]=EXAMPLE",
+    "(auth)=EXAMPLE",
+    "auth/basic=EXAMPLE",
+    "X-Auth-Token",
+    "x-api-key",
+    "X-Auth",
+    "x-amz-security-token",
+    "x-session-cookie",
+  ]) {
+    assert.equal(classifyTool(tool, { v: value }).kind, "block", value);
+  }
+});
+
+test("remark 3: env -S reads \\_ and the other escapes as a space, so the line is split as env splits it", () => {
+  const plain = "kubectl --context ctx-e delete pvc d";
+  const escaped = "kubectl\\_--context\\_ctx-e\\_delete\\_pvc\\_d";
+  for (const trust of ["allow-all", "ask", "read-only"]) {
+    const environments = envWith(trust);
+    for (const separator of ["\\_", "\\t", "\\n", "\\f", "\\r", "\\v"]) {
+      const line = plain.split(" ").join(separator);
+      const decision = gate(`env -S '${line}'`, environments);
+      assert.equal(decision.action, gate(plain, environments).action, `${trust}: ${separator}`);
+      assert.notEqual(decision.action, "allow", `${trust}: ${separator}`);
+    }
+    assert.equal(gate(`env -S '${escaped}'`, environments).action, gate(plain, environments).action, trust);
+  }
+  assert.equal(gate("env -S 'kubectl\\_--context\\_ctx-e\\_-n\\_kafka\\_get\\_pods'").action, "allow");
+  assert.equal(gate("env -S 'kubectl\\_--context\\_ctx-e\\_get\\_secrets'").action, "block");
+  assert.equal(gate("env -S '-i\\_kubectl\\_--context\\_ctx-e\\_annotate\\_pod\\_x\\_a=b'").action, "deny");
+});
+
+test("remark 3: only pkexec, run0 and setpriv are read through; for sg, chroot, autossh and mosh the first word is not the program", () => {
+  for (const command of [
+    "chroot kubectl get --context ctx-e delete pvc d",
+    "sg kubectl get pods",
+    "mosh -- kubectl --context ctx-e get pods",
+    "chroot -- kubectl --context ctx-e get pods",
+    "autossh kubectl get pods",
+    "mosh host kubectl --context ctx-e get pods",
+    "sg staff kubectl --context ctx-e get pods",
+  ]) {
+    assert.equal(classifyShell(command).allow, false, command);
+    for (const trust of ["allow-all", "ask", "read-only"]) {
+      assert.equal(gate(command, envWith(trust)).action, "deny", `${trust}: ${command}`);
+    }
+  }
+  for (const command of ["chroot /x kubectl get secrets", "autossh -M 0 host kubectl --context ctx-e get secrets", "sg staff kubectl get secrets", "mosh -- kubectl get secrets"]) {
+    assert.equal(gate(command).action, "block", command);
+  }
+  assert.equal(gate("pkexec kubectl --context ctx-e get pods").action, "allow");
+  assert.equal(gate("run0 -u r kubectl --context ctx-e get pods").action, "deny");
+  for (const command of ["chroot /x ls", "sg staff ls", "mosh host ls", "autossh -M 0 host ls"]) {
+    assert.equal(gate(command).action, "allow", command);
+  }
 });
