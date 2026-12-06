@@ -8,7 +8,9 @@ import test from "node:test";
 import { fileURLToPath } from "node:url";
 import writeGate from "../.pi/extensions/write-gate.js";
 import { enforceShellWithVerifier, verifyGatedCommand } from "../src/verifier-execution.mjs";
-import { applyVerifierToReport, proposalsAreQuarantined, reviewVisibleText } from "../src/verifier-proposals.mjs";
+import { summarizeWithRepair } from "../src/llm.mjs";
+import { canRetry, isRetryableCheck, repairFeedback } from "../src/verifier-repair.mjs";
+import { applyVerifierToReport,proposalsAreQuarantined, reviewVisibleText } from "../src/verifier-proposals.mjs";
 import { ONTOLOGY_PIN } from "../src/ontology-pin.mjs";
 import { VERIFIER_COMMIT, VERIFIER_TOOLS, callVerifier, holdsCredential, passEnvelope } from "../src/verifier.mjs";
 import { startFixture } from "./verifier-fixture.mjs";
@@ -759,6 +761,68 @@ test("the pinned verifier checks command, manifest_yaml, and scope plus config",
     assert.equal(applied.envelope.result.violations[0].rule, "verifier:rule/unregistered-resource");
     const helm = await verifyGatedCommand("helm upgrade demo chart --set retention.ms=86400000", options);
     assert.equal(helm.execute, true, helm.reason);
+
+    // The repair loop against the real service: the shapes the loop reads are the shapes it gets.
+    const review = (text) => reviewVisibleText(text, { baseUrl, timeoutMs: 5000, gateContext: "proposal", strip: true });
+    const fence = (line) => `Try this setting.\n\n\`\`\`properties\n${line}\n\`\`\`\n`;
+    const model = (...answers) => {
+      const calls = [];
+      const fetchImpl = async (url, init) => {
+        calls.push(JSON.parse(init.body).messages.at(-1).content);
+        const content = answers[Math.min(calls.length - 1, answers.length - 1)];
+        return { ok: true, status: 200, json: async () => ({ choices: [{ message: { content } }] }) };
+      };
+      return { calls, llm: { baseUrl: "http://127.0.0.1:1", model: "demo-model", api: "openai", fetchImpl, timeoutMs: 5000 } };
+    };
+    const INVENTED_KEY = "retention.mss";
+    const REAL_KEY = "retention.ms";
+    const bad = fence(`${INVENTED_KEY}=86400000`);
+    const good = fence(`${REAL_KEY}=86400000`);
+    const invented = await review(bad);
+    assert.equal(invented.checks.length, 1);
+    const [check] = invented.checks;
+    assert.equal(check.verdict, "repair");
+    assert.equal(check.failureMode, null);
+    assert.equal(check.quarantined, false);
+    assert.equal(isRetryableCheck(check), true);
+    assert.ok(check.codes.includes("ksre:violation-category/invented-config-key"));
+    const finding = check.findings.find((item) => item.name === INVENTED_KEY);
+    assert.equal(finding.alternative, REAL_KEY);
+    assert.match(invented.text, /Unverified \(claim status\)\..*Required read-only check: .*This is not verified advice\./s);
+    assert.equal(invented.text.includes(`${INVENTED_KEY}=`), false);
+    const feedback = repairFeedback(invented.checks, { attempt: 1, maxRetries: 1 });
+    assert.notEqual(feedback, null);
+    for (const needed of [INVENTED_KEY, REAL_KEY, finding.code, finding.rule]) assert.ok(feedback.text.includes(needed), needed);
+
+    const flagged = await review("Describe it with this line.\n\nkubectl get kafka demo -n kafka --made-up-flag\n");
+    // The real service files an invented flag under the invented-config-key code, with its own flag rule and no alternative.
+    assert.equal(flagged.checks.length, 1);
+    assert.equal(flagged.checks[0].verdict, "repair");
+    assert.equal(isRetryableCheck(flagged.checks[0]), true);
+    assert.deepEqual(flagged.checks[0].codes, ["ksre:violation-category/invented-config-key"]);
+    assert.deepEqual(flagged.checks[0].rules, ["verifier:rule/invented-flag"]);
+    assert.equal(flagged.checks[0].findings[0].name, "--made-up-flag");
+
+    const loop = model(bad, good);
+    const repaired = await summarizeWithRepair("packet", loop.llm, { maxRetries: 1, review, timeoutMs: 5000 });
+    assert.equal(loop.calls.length, 2);
+    assert.deepEqual(repaired.verification, { maxRetries: 1, retries: 1, initialVerdict: "repair", finalVerdict: "pass", outcome: "repaired", timeoutMs: 5000 });
+    assert.ok(repaired.text.includes(`${REAL_KEY}=86400000`));
+    assert.equal(repaired.text.includes(`${INVENTED_KEY}=`), false);
+    assert.equal(repaired.text.includes("Unverified"), false);
+
+    const risky = fence("min.insync.replicas=2\nreplication.factor=2");
+    const closed = await review(risky);
+    assert.equal(closed.checks.length, 1);
+    assert.equal(closed.checks[0].verdict, "escalate");
+    assert.deepEqual(closed.checks[0].codes, ["ksre:violation-category/availability-risk"]);
+    assert.equal(canRetry(closed.checks), false);
+    const stopped = model(risky, good);
+    const failed = await summarizeWithRepair("packet", stopped.llm, { maxRetries: 1, review, timeoutMs: 5000 });
+    assert.equal(stopped.calls.length, 1);
+    assert.equal(failed.verification.retries, 0);
+    assert.equal(failed.verification.finalVerdict, "escalate");
+    assert.equal(failed.verification.outcome, "fail-closed");
   } finally {
     stop();
   }
