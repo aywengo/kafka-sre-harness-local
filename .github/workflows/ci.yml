@@ -54,12 +54,12 @@ jobs:
 
       - name: Check the ontology bundle digest
         run: |
-          digest="$(uvx --from ./.ontology ksre bundle --root .ontology)"
+          digest="$(uv run --project .ontology --locked ksre bundle --root .ontology)"
           echo "bundle digest: ${digest}"
           test "${digest}" = "${KSRE_BUNDLE_DIGEST}"
 
       - name: Validate the mapping
-        run: uvx --from ./.ontology ksre validate --definitions .ontology/definitions --mappings drift/mappings
+        run: uv run --project .ontology --locked ksre validate --definitions .ontology/definitions --mappings drift/mappings
 
       - name: Check drift against the ontology
-        run: uvx --from ./.ontology ksre drift --config drift/drift.config.yaml
+        run: uv run --project .ontology --locked ksre drift --config drift/drift.config.yaml

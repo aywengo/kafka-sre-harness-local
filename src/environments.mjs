@@ -259,6 +259,7 @@ export function ownershipEvidence(chosen, now = new Date()) {
  * options.now, no environment variables. Order:
  *   1. a forbidden call is `block` at every trust level
  *   2. a read is `allow`
+ *   2b. a mutation whose target is ambiguous (a repeated or overridden target flag) is `deny`
  *   3. a mutation without fresh ownership evidence is held (`deny`), before any redirect
  *   4. a mutation with fresh evidence that someone else owns is `redirect`
  *   5. otherwise trust decides: read-only `deny`, ask `ask`, allow-all `allow`
@@ -270,6 +271,18 @@ export function ownershipEvidence(chosen, now = new Date()) {
 export function decide(decision, environments, target, { now = new Date(), redirectFor = () => null } = {}) {
   if (decision.kind === "block") return { ...decision, action: "block" };
   if (decision.allow) return { ...decision, action: "allow" };
+
+  // A mutation that names its target twice, or overrides it, cannot be matched to one environment: the
+  // trust and the evidence of the one the gate picked may not be those of the cluster the tool reaches.
+  if (target?.ambiguous) {
+    return {
+      allow: false,
+      kind: "deny",
+      action: "deny",
+      actionClass: decision.actionClass,
+      reason: `The target cannot be resolved to one environment (${target.ambiguous}). Name it with one --context (or one --bootstrap-server) only, and no other target flag. ${decision.reason}`,
+    };
+  }
 
   const hasEnvironments = Array.isArray(environments) && environments.length > 0;
   const matched = hasEnvironments ? matchEnvironments(environments, target) : [];

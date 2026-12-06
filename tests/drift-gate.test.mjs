@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { decide } from "../drift/drift-gate.mjs";
 
+const R1 = "ksre:ownership-invariant/R1";
 const R2 = "ksre:ownership-invariant/R2";
 const R3 = "ksre:ownership-invariant/R3";
 
@@ -25,7 +26,8 @@ test("a forbidden operation is a block at every level, even when a redirect also
   for (const level of ["read-only", "ask", "allow-all"]) {
     assert.equal(command("kubectl get secret my-cluster-cluster-ca -n kafka -o yaml", level).decision, "block", level);
     assert.equal(command("kubectl patch kafka my-cluster -n kafka --type merge -p {} --token=EXAMPLE", level, "fresh", R3).decision, "block", level);
-    assert.equal(command("kubectl patch secret my-cluster-cluster-ca -n kafka --type merge -p {}", level, "fresh", R2).decision, "block", level);
+    assert.equal(command("kubectl patch secret my-cluster-cluster-ca -n kafka --type merge -p {}", level, "fresh", R1).decision, "block", level);
+    assert.equal(command("kubectl delete pvc,secret my-cluster-cluster-ca -n kafka", level, "fresh", R2).decision, "block", level);
     assert.equal(tool("list_topics", level, null, { password: "EXAMPLE" }, "brokers").decision, "block", level);
     assert.equal(tool("get_schema", level, null, { subject: "orders-value; echo done" }).decision, "block", level);
   }

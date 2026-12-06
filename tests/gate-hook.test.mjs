@@ -73,7 +73,7 @@ test("evidence that is stale holds the call at the hook, and the clock is the in
 
 test("with no environments file, a mutation is refused (there is no ownership evidence) and a read is allowed", async () => {
   const missing = path.join(await mkdtemp(path.join(tmpdir(), "kafka-sre-gate-")), "none.json");
-  const gate = (command, env = {}) => gateToolCall({ toolName: "Bash", command }, { configFile: missing, env, now: NOW });
+  const gate = (command) => gateToolCall({ toolName: "Bash", command }, { configFile: missing, now: NOW });
   const refused = await gate("kubectl delete pod x -n kafka");
   assert.equal(refused.action, "deny");
   assert.match(refused.reason, /ownership evidence/i);

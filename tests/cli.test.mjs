@@ -106,28 +106,52 @@ test("a model config that is wrong stops a command that needs a model, and says 
   assert.match(result.stderr, /llm config model "a" needs "baseUrl"/);
 });
 
-test("the gate applies the environment trust from config", async () => {
+test("the gate applies the environment trust from config, with the real clock", async () => {
+  // The clock cannot be set from the command line, so the evidence here is dated today.
+  const dir = await mkdtemp(path.join(tmpdir(), "kafka-sre-gate-config-"));
+  const config = path.join(dir, "clusters.json");
+  const today = new Date().toISOString();
+  await writeFile(config, JSON.stringify({
+    environments: [
+      { name: "lab", trust: "allow-all", kubeContext: "kind-lab", namespace: "kafka", ownership: { verifiedAt: today, gitopsManaged: false } },
+      { name: "prod", trust: "read-only", kubeContext: "prod-strimzi", namespace: "kafka" },
+    ],
+  }), "utf8");
   const prod = await run([
     "gate",
-    "--config", "config/clusters.example.json", "--now", "2026-12-02",
+    "--config", config,
     "--", "kubectl", "--context", "prod-strimzi", "-n", "kafka", "delete", "kafka", "payments",
   ]);
   assert.equal(prod.code, 1);
   assert.match(prod.stdout, /^deny:/);
   const lab = await run([
     "gate",
-    "--config", "config/clusters.example.json", "--now", "2026-12-02",
+    "--config", config,
     "--", "kubectl", "--context", "kind-lab", "-n", "kafka", "annotate", "pod", "lab-broker-0", "example=true",
   ]);
   assert.equal(lab.code, 0, lab.stdout);
   assert.match(lab.stdout, /^allow:/);
   const destructive = await run([
     "gate",
-    "--config", "config/clusters.example.json", "--now", "2026-12-02",
+    "--config", config,
     "--", "kubectl", "--context", "kind-lab", "-n", "kafka", "delete", "pod", "lab-broker-0",
   ]);
   assert.equal(destructive.code, 1);
   assert.match(destructive.stdout, /^ask:/);
+  // --now is not a way to set the clock: a date in the past makes no difference.
+  const stale = await run([
+    "gate",
+    "--config", config, "--now", "2020-01-01",
+    "--", "kubectl", "--context", "kind-lab", "-n", "kafka", "annotate", "pod", "lab-broker-0", "example=true",
+  ]);
+  assert.match(stale.stdout, /^allow:/);
+  // The example file's records are dated, so once they are stale every mutation prints deny.
+  const example = await run([
+    "gate",
+    "--config", "config/clusters.example.json",
+    "--", "kubectl", "--context", "prod-strimzi", "-n", "kafka", "delete", "kafka", "payments",
+  ]);
+  assert.match(example.stdout, /^deny:/);
 });
 
 test("connect runs the environment's configured command and prints its output", async () => {

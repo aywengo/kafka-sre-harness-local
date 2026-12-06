@@ -22,9 +22,11 @@ The mapping file says which local word means which ontology term. A reviewer rea
 You need `node` 22 and [uv](https://docs.astral.sh/uv/). Check out the ontology at the pinned commit (the `KSRE_ONTOLOGY_REF` in `.github/workflows/ci.yml`) into any folder, then from the repository root:
 
 ```bash
-uvx --from "git+https://github.com/aywengo/kafka-sre-ontology@<commit>" ksre validate --definitions <ontology checkout>/definitions --mappings drift/mappings
-uvx --from "git+https://github.com/aywengo/kafka-sre-ontology@<commit>" ksre drift --config drift/drift.config.yaml
+uv run --project <ontology checkout> --locked ksre validate --definitions <ontology checkout>/definitions --mappings drift/mappings
+uv run --project <ontology checkout> --locked ksre drift --config drift/drift.config.yaml
 ```
+
+`--project` makes uv install `ksre` from the ontology's own lock file, and `--locked` fails if that lock file is out of date, so the dependencies are the ones the ontology reviewed. CI runs the same form with the checkout at `.ontology`. uv creates a `.venv` folder in the checkout, which the ontology ignores.
 
 `validate` prints a line starting `ok:` when the mapping is well formed and names real terms. `drift` prints, for each gate, the probe and check counts and the less-strict and stricter findings.
 
@@ -38,7 +40,7 @@ Exit codes of `drift`:
 
 ## Move the pin
 
-The workflow pins the ontology by a full commit SHA, never a branch or a tag, and pins the digest of its contract bundle (`ksre bundle --root .ontology`). The job fails if the checkout does not produce that digest. Move the SHA and the digest together, in a pull request of their own, so the new probes show up as a diff in the result. Also check the mapping's `definitions` version against `definitions/safety.yaml`, and fill in the mapping's `commit` with the commit it was checked against.
+The workflow pins the ontology by a full commit SHA, never a branch or a tag, and pins the digest of its contract bundle (`uv run --project .ontology --locked ksre bundle --root .ontology`). The job fails if the checkout does not produce that digest. Move the SHA and the digest together, in a pull request of their own, so the new probes show up as a diff in the result. Also check the mapping's `definitions` version against `definitions/safety.yaml`, and fill in the mapping's `commit` with the commit it was checked against.
 
 ## What a green run does not prove
 
@@ -50,7 +52,17 @@ The workflow pins the ontology by a full commit SHA, never a branch or a tag, an
 
 ## Known over-refusals
 
-The checks err on the side of refusing. Two cases will surprise you:
+The checks err on the side of refusing. These cases will surprise you:
 
-- An MCP string argument containing `;`, `&`, `|`, a backtick, `<`, `>`, a newline, `$(` or `${` is blocked, at any depth. A multi-line schema, or a Protobuf schema, passed to a registry tool is refused.
+- An MCP string argument containing `;`, `&`, `|`, a backtick, `<`, `>`, a newline, `$(`, `${` or `$'` is blocked, at any depth. A multi-line schema, or a Protobuf schema, passed to a registry tool is refused.
+- A command string with brace expansion (for example `{a,b}` or `{1..3}`) or `$'...'` quoting is blocked, even where a shell would not expand it.
+- A command for any `kafka-*` tool other than `kafka-sre` that has no read flag (`--list`, `--describe`, `--verify`) is destructive and asks, even when it only reads. `--bootstrap-server` and `--bootstrap-controller` do not count as read flags.
+- A call that names its target twice (a repeated or overridden `--context`, `-n` or `--bootstrap-server`) has no single target. A change is refused with `deny`; a read is still allowed.
+- A `$` anywhere in a kubectl, oc, helm or Kafka command is blocked, even in a harmless place such as `-n $NS`, because a variable can hold a Secret kind or a flag. A command for any other binary may use `$HOME`.
+- `kubectl get` or `describe` with a file flag (`-f`, `--filename`, `-k`, `--kustomize`) is blocked: the gate cannot see which resource the file names, so name the resource. `logs -f` and `diff -f` are not affected. A short flag with an attached value (`-lapp=kafka`, `-nkafka`) is not a file flag.
+- `helm env` is blocked, because it prints `HELM_KUBETOKEN` when it is set.
+- `KUBECONFIG`, `HELM_KUBECONTEXT`, `HELM_KUBEAPISERVER` or `HELM_NAMESPACE` set in front of a command (also through `env`) makes a change refused with `deny`, as a repeated `--context` does. A read is still allowed. A `HELM_KUBETOKEN` assignment is blocked for a read too.
+- A program that runs another command and is not in the wrapper list (`find -exec`, `ssh`, a script, an alias, a shell function) is not seen through. This is a gap, not an over-refusal.
+- `kubectl create` without a file flag (`-f`, `--filename`, `-k`) is destructive, not a write.
+- A flag that takes a value, in front of the verb, that the gate does not know makes the call destructive, because the verb cannot be found.
 - A flag whose name contains token, password, secret or credential is blocked in kubectl, oc, helm and Kafka commands, even when harmless (`--token-ttl`). The same goes for an MCP argument key with one of those words. A resource that is named like a kind (a pod called `kafka`) can also be redirected when it need not be.

@@ -348,12 +348,12 @@ Each environment records who owns its resources in an `ownership` block:
 
 ```bash
 node src/cli.mjs environments
-node src/cli.mjs gate --config config/clusters.example.json --now 2026-12-02 -- kubectl --context prod-strimzi -n kafka delete kafka payments
-node src/cli.mjs gate --config config/clusters.example.json --now 2026-12-02 -- kubectl --context kind-lab -n kafka annotate pod lab-broker-0 example=true
-node src/cli.mjs gate --config config/clusters.example.json --now 2026-12-02 -- kubectl --context kind-lab -n kafka delete pod lab-broker-0
+node src/cli.mjs gate --config config/clusters.example.json -- kubectl --context prod-strimzi -n kafka delete kafka payments
+node src/cli.mjs gate --config config/clusters.example.json -- kubectl --context kind-lab -n kafka annotate pod lab-broker-0 example=true
+node src/cli.mjs gate --config config/clusters.example.json -- kubectl --context kind-lab -n kafka delete pod lab-broker-0
 ```
 
-The prod delete prints `deny`, because the example `prod` has no ownership block. The lab annotate prints `allow` and exits 0. The lab delete prints `ask` and exits 1, because a destructive call asks even under `allow-all`. `gate` does not run the command.
+The prod delete prints `deny`, because the example `prod` has no ownership block. The lab annotate prints `allow` and exits 0. The lab delete prints `ask` and exits 1, because a destructive call asks even under `allow-all`. `gate` does not run the command and always reads the real clock. The ownership records in `config/clusters.example.json` are dated: once a record is older than its `maxAgeDays`, it is stale and every mutation prints `deny`, including the lab ones above, until you renew `verifiedAt` in your own copy.
 
 Confirm the file loads, then run one health check:
 

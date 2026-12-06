@@ -456,3 +456,80 @@ test("mcp tool arguments reach the gate and a forbidden argument is a block at e
   // A tool is never redirected: its target cannot be read from its name.
   assert.equal(enforceTool("mcp__schema_registry__patch_kafka_resource", envWith("allow-all", { ...OWNED, gitopsManaged: true }, { mcp: ["schema-registry"] }), { now: NOW }).action, "ask");
 });
+
+test("a mutation with an ambiguous target is refused at every trust level and with no environment, and a read is not", () => {
+  const lab = { name: "lab", kubeContext: "kind-lab", namespace: "kafka", ownership: OWNED };
+  const prod = { name: "prod", kubeContext: "prod-strimzi", namespace: "kafka", trust: "read-only" };
+  const mutations = [
+    "kubectl --context kind-lab --context prod-strimzi -n kafka annotate pod x a=b",
+    "kubectl --context=kind-lab --context=prod-strimzi -n kafka annotate pod x a=b",
+    "kubectl --context kind-lab -n kafka -n other annotate pod x a=b",
+    "kubectl --context kind-lab -n kafka --server https://127.0.0.1:6443 annotate pod x a=b",
+    "kubectl --context kind-lab -n kafka --cluster prod annotate pod x a=b",
+    "kubectl --context kind-lab -n kafka --kubeconfig other.yaml delete pod x",
+    "helm --kube-context kind-lab --kube-context prod-strimzi -n kafka upgrade r ./chart",
+    "helm --kube-context kind-lab --kube-apiserver https://127.0.0.1:6443 -n kafka upgrade r ./chart",
+    "kafka-topics.sh --bootstrap-server 127.0.0.1:9093 --bootstrap-server 127.0.0.1:9094 --create --topic t",
+    "kafka-topics.sh --bootstrap-server 127.0.0.1:9093 --bootstrap-controller 127.0.0.1:9094 --create --topic t",
+  ];
+  for (const trust of ["read-only", "ask", "allow-all"]) {
+    const environments = listEnvironments({ environments: [{ ...lab, trust, bootstrapServers: ["127.0.0.1:9093"] }, prod] });
+    for (const command of mutations) {
+      const decision = enforceShell(command, environments, { now: NOW });
+      assert.equal(decision.action, "deny", `${trust} ${command}`);
+      assert.equal(decision.kind, "deny");
+      assert.equal(decision.allow, false);
+      assert.match(decision.reason, /cannot be resolved to one environment/);
+      assert.match(decision.reason, /one --context \(or one --bootstrap-server\) only/);
+    }
+  }
+  for (const environments of [null, []]) {
+    for (const command of mutations) assert.equal(enforceShell(command, environments, { now: NOW }).action, "deny", command);
+  }
+  // The same command with a single target is fine, and a read with a repeated target is unaffected.
+  const environments = listEnvironments({ environments: [{ ...lab, trust: "allow-all" }] });
+  assert.equal(enforceShell("kubectl --context kind-lab -n kafka annotate pod x a=b", environments, { now: NOW }).action, "allow");
+  assert.equal(enforceShell("kubectl --context kind-lab --context prod-strimzi -n kafka get pods", environments, { now: NOW }).action, "allow");
+  // A forbidden call is still a block.
+  assert.equal(enforceShell("kubectl --context kind-lab --context prod-strimzi get secret x", environments, { now: NOW }).action, "block");
+});
+
+test("wrapped commands, other spellings and an unlocated verb take the same decision as the plain command", () => {
+  const environments = envWith("allow-all", { ...OWNED, gitopsManaged: true });
+  const run = (command) => enforceShell(command, environments, { now: NOW });
+  assert.equal(run("env kubectl --context ctx-e annotate pod x a=b").action, "allow");
+  assert.equal(run("env kubectl --context ctx-e delete pod x").action, "ask");
+  assert.equal(run("Kubectl --context ctx-e annotate pod x a=b").action, "allow");
+  assert.equal(run("kubectl --context ctx-e -n kafka patch --type merge -p {} -- kafka my-cluster").action, "redirect");
+  assert.equal(run("kubectl --context ctx-e apply -Rf ./manifests -n kafka").action, "redirect");
+  assert.equal(run("sudo kubectl --context ctx-e delete pvc data-0").redirect.invariant, "ksre:ownership-invariant/R2");
+  assert.equal(run("kubectl --context ctx-e scale --replicas=0 -- sts/my-cluster-broker").action, "redirect");
+  assert.equal(run("kubectl --context ctx-e --profile-output get delete pod x").action, "ask");
+  assert.equal(run("kubectl --context ctx-e --profile-output delete pvc data-0").action, "redirect");
+  const readOnly = envWith("read-only", OWNED);
+  assert.equal(enforceShell("kubectl --context ctx-e --profile-output get delete pod x -n kafka", readOnly, { now: NOW }).action, "deny");
+  assert.equal(enforceShell("helm --kube-context ctx-e --kube-tls-server-name status uninstall r -n kafka", readOnly, { now: NOW }).action, "deny");
+  // The workload rule applies whatever the trust, and a redirect is a refusal too.
+  assert.equal(enforceShell("kubectl --context ctx-e rollout --profile-output status restart sts/x -n kafka", readOnly, { now: NOW }).action, "redirect");
+  assert.equal(enforceShell("kubectl --context ctx-e rollout --profile-output status restart deployment/x -n kafka", readOnly, { now: NOW }).action, "deny");
+  assert.equal(enforceShell("kubectl --context ctx-e -n kafka get -o yaml -- secret x", readOnly, { now: NOW }).action, "block");
+});
+
+test("a mutation behind a variable that points elsewhere is denied, a read is allowed, and a token is blocked", () => {
+  const environments = envWith("allow-all", OWNED, { namespace: "kafka" });
+  const run = (command) => enforceShell(command, environments, { now: NOW });
+  for (const command of [
+    "KUBECONFIG=other.kubeconfig kubectl --context ctx-e -n kafka annotate pod x a=b",
+    "env KUBECONFIG=other.kubeconfig kubectl --context ctx-e -n kafka annotate pod x a=b",
+  ]) {
+    const decision = run(command);
+    assert.equal(decision.action, "deny", command);
+    assert.match(decision.reason, /cannot be resolved to one environment/, command);
+  }
+  assert.equal(run("kubectl --context ctx-e -n kafka annotate pod x a=b").action, "allow");
+  assert.equal(run("KUBECONFIG=other.kubeconfig kubectl --context ctx-e -n kafka get pods").action, "allow");
+  assert.equal(run("HELM_KUBETOKEN=abc helm list").action, "block");
+  assert.equal(run("HELM_KUBETOKEN=abc helm --kube-context ctx-e upgrade r ./chart").action, "block");
+  assert.equal(run("kubectl get -f ./thing.yaml -o yaml").action, "block");
+  assert.equal(run("kubectl --context ctx-e get $X").action, "block");
+});

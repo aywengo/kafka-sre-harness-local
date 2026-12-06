@@ -425,7 +425,8 @@ Real routes stay in config/clusters.json and config/schedules.json.
     const command = positionals.join(" ");
     // Without --config there is no environment, so there is no ownership evidence and a mutation is refused.
     const environments = flags.config ? listEnvironments(await loadJson(flagPath(flags, "config", "config/clusters.json"))) : null;
-    const decision = enforceShell(command, environments, { now: flags.now ? new Date(flags.now) : new Date() });
+    // The clock is always the real one: a caller must not be able to set the time that judges the evidence.
+    const decision = enforceShell(command, environments, { now: new Date() });
     process.stdout.write(`${decision.action}: ${decision.reason}\n`);
     await remember(flags, {
       kind: "gate",

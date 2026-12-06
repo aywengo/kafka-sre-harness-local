@@ -134,6 +134,16 @@ test("the Pi write gate honors environment trust and ownership evidence", async 
       assert.equal((await call({ password: "EXAMPLE" })).block, true);
       assert.equal((await call({ subject: "orders-value; echo done" })).block, true);
 
+      // A shell call whose command is not text cannot be gated, so it is refused, not let through.
+      for (const toolName of ["bash", "powershell"]) {
+        for (const input of [{ command: 42 }, { command: ["kubectl", "delete"] }, {}, undefined, null]) {
+          const refused = await handlers.tool_call({ toolName, input }, ctx);
+          assert.equal(refused?.block, true, `${toolName} ${JSON.stringify(input)}`);
+          assert.match(refused.reason, /could not be read/);
+        }
+      }
+      assert.equal(await handlers.tool_call({ toolName: "read", input: { path: "x" } }, ctx), undefined, "other tools are not the gate's");
+
       const userBash = (command) => handlers.user_bash({ command }, ctx);
       assert.equal(await userBash("kubectl --context kind-lab -n kafka get pods"), undefined);
       const refused = await userBash("kubectl --context kind-lab -n kafka delete pod x");

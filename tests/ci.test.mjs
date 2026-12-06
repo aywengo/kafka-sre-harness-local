@@ -14,9 +14,11 @@ test("the CI workflow pins the ontology to a full commit SHA and its bundle dige
 
 test("the CI workflow runs the drift check and the mapping check, and nothing may fail quietly", async () => {
   const workflow = await read(".github/workflows/ci.yml");
-  assert.match(workflow, /ksre drift --config drift\/drift\.config\.yaml/);
-  assert.match(workflow, /ksre validate --definitions \.ontology\/definitions --mappings drift\/mappings/);
-  assert.match(workflow, /ksre bundle --root \.ontology/);
+  // ksre runs from the ontology's own lock file, so its dependencies are the ones that were reviewed.
+  assert.match(workflow, /uv run --project \.ontology --locked ksre drift --config drift\/drift\.config\.yaml/);
+  assert.match(workflow, /uv run --project \.ontology --locked ksre validate --definitions \.ontology\/definitions --mappings drift\/mappings/);
+  assert.match(workflow, /uv run --project \.ontology --locked ksre bundle --root \.ontology/);
+  assert.doesNotMatch(workflow, /uvx/);
   assert.match(workflow, /node --test tests\//);
   assert.doesNotMatch(workflow, /continue-on-error/);
   assert.match(workflow, /pull_request:/);

@@ -57,7 +57,9 @@ export default function writeGate(pi, options = {}) {
     if (loaded && !Array.isArray(loaded)) return { block: true, reason: loaded.error };
     const environments = Array.isArray(loaded) ? loaded : null;
     let decision;
-    if ((event.toolName === "bash" || event.toolName === "powershell") && typeof event.input?.command === "string") {
+    if (event.toolName === "bash" || event.toolName === "powershell") {
+      // A command that is not text cannot be gated, so it is refused, as the Claude Code hook does.
+      if (typeof event.input?.command !== "string") return { block: true, reason: "The command could not be read, so it was not run." };
       decision = enforceShell(event.input.command, environments, { now: now() });
     } else if (typeof event.toolName === "string" && event.toolName.startsWith("mcp__")) {
       decision = enforceTool(event.toolName, environments, { now: now(), arguments: event.input });
