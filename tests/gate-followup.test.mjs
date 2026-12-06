@@ -88,7 +88,7 @@ test("remark 2: a later find action that mutates is never a read", () => {
   const unclear = classifyArgv(["find", ".", "-exec", "kubectl", "--context", "ctx-e", "get", "pods", ";", "-exec", "python3", "h.py", "kubectl", "delete", "pod", "x", ";"]);
   assert.notEqual(unclear.actionClass, "read");
   assert.equal(unclear.actionClass, "destructive");
-  assert.equal(argvGate(["find", ".", "-exec", "kubectl", "--context", "ctx-e", "get", "pods", ";", "-exec", "python3", "h.py", "kubectl", "delete", "pod", "x", ";"]).action, "ask");
+  assert.equal(argvGate(["find", ".", "-exec", "kubectl", "--context", "ctx-e", "get", "pods", ";", "-exec", "python3", "h.py", "kubectl", "delete", "pod", "x", ";"]).action, "deny");
 });
 
 test("remark 2: a find action ends at a ; word, or at a + after {}, and every other word belongs to it", () => {
@@ -570,8 +570,12 @@ test("remark 7: gate with several words keeps their boundaries, so a quoted json
   const result = await cli(["gate", "--", "kubectl", "get", "pods", "-o", "jsonpath={.items[*].metadata.name}"]);
   assert.match(result.stdout, /^allow:/);
   assert.equal(result.code, 0, result.stdout);
-  const joined = await cli(["gate", "--", "kubectl", "get", "pods", "-o", "custom-columns=NAME:.metadata.name"]);
-  assert.match(joined.stdout, /^allow:/);
+  // Joined into one string, a jsonpath in braces is a brace expansion with a comma; as separate words it is one argument.
+  const braces = "jsonpath={.items[0].metadata.name,.items[1].metadata.name}";
+  assert.equal(classifyShell(`kubectl get pods -o ${braces}`).kind, "block");
+  const separate = await cli(["gate", "--", "kubectl", "get", "pods", "-o", braces]);
+  assert.match(separate.stdout, /^allow:/);
+  assert.equal(separate.code, 0, separate.stdout);
 });
 
 test("remark 7: gate with one string keeps the string path, so an unquoted glob is still a block", async () => {
@@ -642,7 +646,7 @@ test("remark 7: enforceArgv classifies words with the same target matching and r
   assert.equal(run(["find", ".", "-exec", "kubectl", "get", "pods", ";", "-exec", "kubectl", "get", "nodes", ";"]).action, "allow");
 });
 
-test("remark 7: classifyArgv checks the chaining characters in the tokens of a gated command only", () => {
+test("remark 7: classifyArgv checks the chaining characters in every word of an argv that runs a gated command, and a find ; word is the exception", () => {
   for (const argv of [
     ["kubectl", "get", "pods", ";", "rm"],
     ["kubectl", "get", "pods&"],
@@ -784,8 +788,22 @@ test("remark 3: env -S and abbreviated long options are read by the env logic, a
 });
 
 test("remark 3: pkexec, run0, setpriv, sg, chroot, autossh and mosh run words as another user or host", () => {
-  const names = ["pkexec", "run0", "setpriv --reuid=1000", "sg admin -c", "chroot /x", "autossh host", "mosh host --"];
-  for (const prefix of names) {
+  // The simple form (leading flags, then the gated binary) is read through, with the elsewhere fact.
+  for (const prefix of ["pkexec", "run0", "setpriv --reuid=1000", "pkexec --disable-internal-agent"]) {
+    for (const body of [ANNOTATE, DELETE_POD]) {
+      for (const trust of ["allow-all", "ask"]) {
+        const decision = gate(`${prefix} ${body}`, envWith(trust));
+        assert.equal(decision.action, "deny", `${trust}: ${prefix} ${body}`);
+        assert.match(decision.reason, /cannot be resolved to one environment/, prefix);
+      }
+    }
+    assert.equal(classifyShell(`${prefix} ${LOCAL_READ}`).allow, true, prefix);
+    assert.equal(gate(`${prefix} ${LOCAL_READ}`).action, "allow", prefix);
+    assert.equal(gate(`${prefix} ${LOCAL_SECRET}`).action, "block", prefix);
+    assert.match(commandTarget(`${prefix} ${ANNOTATE}`).ambiguous ?? "", /another (?:user|host)|root/, prefix);
+  }
+  // Any other form that names a gated binary is unclear and refused, except that a Secret is always a block.
+  for (const prefix of ["sg admin -c", "chroot /x", "autossh host", "autossh -M 0 host", "mosh host --", "pkexec --user bob"]) {
     for (const body of [ANNOTATE, DELETE_POD, LOCAL_READ]) {
       const command = prefix.endsWith("-c") ? `${prefix} '${body}'` : `${prefix} ${body}`;
       assert.equal(classifyShell(command).actionClass, "destructive", command);
@@ -796,6 +814,8 @@ test("remark 3: pkexec, run0, setpriv, sg, chroot, autossh and mosh run words as
         assert.match(decision.reason, /cannot be resolved to one environment/, command);
       }
     }
+    const secret = prefix.endsWith("-c") ? `${prefix} '${LOCAL_SECRET}'` : `${prefix} ${LOCAL_SECRET}`;
+    assert.equal(gate(secret).action, "block", secret);
     assert.match(commandTarget(`${prefix} ${ANNOTATE}`).ambiguous ?? "", /another (?:user|host)|root/, prefix);
   }
   for (const command of ["pkexec ls", "run0 ls -la", "setpriv --reuid=1000 ls", "sg admin -c ls", "chroot /x ls", "autossh host ls", "mosh host -- ls"]) {
@@ -856,4 +876,230 @@ test("remark 7: gate with a first word that holds spaces is judged as one comman
   const log = await readFile(path.join(read.memory, "actions", month, "log.jsonl"), "utf8");
   assert.match(log, /allow kubectl get pods -n kafka/);
   assert.equal(log.includes("--memory"), false);
+});
+
+// ---- second review: items 1 to 9 ---------------------------------------------------------------------------
+
+test("remark 4: an escaped brace is a brace to the shell, so a find action with it is a block", () => {
+  for (const command of [
+    "find secrets -maxdepth 0 -exec kubectl --context ctx-e get -o yaml \\{\\} +",
+    "find secrets -maxdepth 0 -exec kubectl --context ctx-e get -o yaml {\\} +",
+    "find secrets -maxdepth 0 -exec kubectl --context ctx-e get -o yaml \\{} +",
+    "find . -exec kubectl --context ctx-e delete pod \\{\\} +",
+    "find . -exec kubectl --context ctx-e delete pod x-\\{\\} +",
+  ]) {
+    assert.equal(classifyShell(command).kind, "block", command);
+    assert.equal(gate(command).action, "block", command);
+  }
+  // An escaped plus or semicolon still is an ordinary argument or a chaining character, as before.
+  assert.equal(classifyShell("find . -exec kubectl --context ctx-e get pods +").allow, true);
+});
+
+test("remark 3: su and runuser read --command, --session-command and their abbreviations, with = or a separate value", () => {
+  for (const trust of ["allow-all", "ask", "read-only"]) {
+    const environments = envWith(trust);
+    for (const command of [
+      "su --session-command='kubectl --context ctx-e annotate pod x a=b'",
+      "su --comm='kubectl --context ctx-e annotate pod x a=b'",
+      "su --command 'kubectl --context ctx-e annotate pod x a=b'",
+      "su --se='kubectl --context ctx-e annotate pod x a=b' root",
+      "su --sess 'kubectl --context ctx-e annotate pod x a=b'",
+      "su root --session-command='kubectl --context ctx-e annotate pod x a=b'",
+      "runuser -l r --comm='kubectl --context ctx-e annotate pod x a=b'",
+      "runuser -l r --command='kubectl --context ctx-e annotate pod x a=b'",
+      "runuser r --session-command='kubectl --context ctx-e annotate pod x a=b'",
+    ]) {
+      const decision = gate(command, environments);
+      assert.equal(decision.action, "deny", `${trust}: ${command}`);
+      assert.match(decision.reason, /cannot be resolved to one environment/, command);
+    }
+  }
+  assert.equal(gate("su --session-command='kubectl --context ctx-e delete pvc d'").action, "deny");
+  for (const command of [
+    "su --comm='kubectl --context ctx-e get secrets'",
+    "runuser -l r --comm='kubectl --context ctx-e get secrets'",
+    "su --session-command='kubectl --context ctx-e get secrets'",
+  ]) {
+    assert.equal(gate(command).action, "block", command);
+  }
+  assert.equal(gate("su --comm='kubectl --context ctx-e -n kafka get pods'").action, "allow");
+  assert.equal(gate("su --command=ls").action, "allow");
+});
+
+test("remark 3: flock and script read --command in the = form and abbreviated, and ssh reads -o RemoteCommand", () => {
+  for (const command of [
+    "flock /tmp/l --command='kubectl --context ctx-e annotate pod x a=b'",
+    "flock /tmp/l --comm='kubectl --context ctx-e annotate pod x a=b'",
+    "flock --com 'kubectl --context ctx-e annotate pod x a=b' /tmp/l",
+    "script -q --command='kubectl --context ctx-e annotate pod x a=b' /dev/null",
+    "script -q --comm='kubectl --context ctx-e annotate pod x a=b' /dev/null",
+    "script -qc 'kubectl --context ctx-e annotate pod x a=b' /dev/null",
+  ]) {
+    assert.equal(classifyShell(command).actionClass, "write", command);
+    assert.equal(gate(command).action, "allow", command);
+  }
+  assert.equal(gate("flock /tmp/l --command='kubectl --context ctx-e delete pvc d'").action, "redirect");
+  assert.equal(gate("script -q --command='kubectl --context ctx-e get secrets' /dev/null").action, "block");
+  for (const command of [
+    "ssh -o RemoteCommand='kubectl --context ctx-e annotate pod x a=b' h",
+    "ssh -oRemoteCommand='kubectl --context ctx-e annotate pod x a=b' h",
+    "ssh -o remotecommand='kubectl --context ctx-e annotate pod x a=b' h",
+    "ssh -o 'RemoteCommand kubectl --context ctx-e annotate pod x a=b' h",
+    "ssh -o RemoteCommand='kubectl --context ctx-e delete pvc d' h",
+  ]) {
+    for (const trust of ["allow-all", "ask"]) {
+      assert.equal(gate(command, envWith(trust)).action, "deny", `${trust}: ${command}`);
+    }
+  }
+  assert.equal(gate("ssh -o RemoteCommand='kubectl --context ctx-e get secrets' h").action, "block");
+  assert.equal(gate("ssh -o RemoteCommand='kubectl --context ctx-e get pods' h").action, "allow");
+  assert.equal(gate("ssh -o StrictHostKeyChecking=no h ls").action, "allow");
+});
+
+test("remark 3: a gated binary glued to a flag with = makes the call at least unclear, never not-a-cluster", () => {
+  for (const command of [
+    "sudo --foo=kubectl get pods",
+    "su --shell=/bin/sh --weird='kubectl --context ctx-e get pods'",
+    "ssh h --opt=kubectl",
+    "nohup --x=/usr/bin/kubectl",
+  ]) {
+    const result = classifyShell(command);
+    assert.notEqual(result.reason, "Not a cluster or Kafka admin command.", command);
+    assert.equal(result.allow, false, command);
+  }
+  assert.equal(classifyShell("sudo --foo=bar ls").allow, true);
+  assert.equal(classifyShell("env FOO=bar ls").allow, true);
+});
+
+test("remark 3: env -S in a cluster of short flags, and nested -S, are read by the env logic", () => {
+  for (const command of [
+    `env -vS -i ${ANNOTATE}`,
+    `env -vS-i ${ANNOTATE}`,
+    `env -vS '-u KUBECONFIG' ${ANNOTATE}`,
+    `env -S '-vS -i' ${ANNOTATE}`,
+    `env -S '-S -i' ${ANNOTATE}`,
+    `env -S '-S -S -i' ${ANNOTATE}`,
+    `env -iS '${LOCAL_WRITE}'`,
+    `env --split-string='-vS -i' ${ANNOTATE}`,
+    `genv -vS -i ${ANNOTATE}`,
+  ]) {
+    for (const trust of ["allow-all", "ask"]) {
+      const decision = gate(command, envWith(trust));
+      assert.equal(decision.action, "deny", `${trust}: ${command}`);
+      assert.match(decision.reason, /cannot be resolved to one environment/, command);
+    }
+  }
+  assert.equal(gate(`env -vS '-u FOO' ${ANNOTATE}`).action, "allow");
+  assert.equal(gate(`env -vS-v ${ANNOTATE}`).action, "allow");
+  assert.equal(gate(`env -S '-vS -i' ${LOCAL_SECRET}`).action, "block");
+  // Past the bound the result is unclear, so a mutation is refused and a call that names nothing is left alone.
+  const deep = `env -S '${"-S ".repeat(12)}-v' ${ANNOTATE}`;
+  assert.equal(classifyShell(deep).actionClass, "destructive");
+  assert.equal(gate(deep).action, "deny");
+  assert.equal(classifyShell(`env -S '${"-S ".repeat(12)}-v' ls`).allow, true);
+});
+
+test("remark 2: a mixed find takes its class and its trust from the same place, so a mutation is ambiguous", () => {
+  const two = listEnvironments({
+    environments: [
+      { name: "dev", kubeContext: "ctx-dev", namespace: "kafka", trust: "allow-all", ownership: OWNED },
+      { name: "prod", kubeContext: "ctx-prod", namespace: "kafka", trust: "read-only", ownership: OWNED },
+    ],
+  });
+  const mixed = ["find", ".", "-exec", "python3", "h.py", "kubectl", "--context", "ctx-prod", "delete", "pod", "x", "{}", "+", "-exec", "kubectl", "--context", "ctx-dev", "get", "pods"];
+  assert.match(commandTarget(mixed).ambiguous ?? "", /\S/);
+  for (const trust of ["allow-all", "ask", "read-only"]) {
+    const environments = listEnvironments({
+      environments: [
+        { name: "dev", kubeContext: "ctx-dev", namespace: "kafka", trust, ownership: OWNED },
+        { name: "prod", kubeContext: "ctx-prod", namespace: "kafka", trust: "read-only", ownership: OWNED },
+      ],
+    });
+    assert.equal(argvGate(mixed, environments).action, "deny", trust);
+  }
+  assert.equal(argvGate(mixed, two).action, "deny");
+  // An unclear action and a dynamic program word count like a gated one.
+  const dynamic = ["find", ".", "-exec", "$X", "delete", "pod", "x", ";", "-exec", "kubectl", "--context", "ctx-dev", "get", "pods", ";"];
+  assert.match(commandTarget(dynamic).ambiguous ?? "", /\S/);
+  // Reads only, or one command alone, stay as they were.
+  assert.equal(commandTarget(["find", ".", "-exec", "kubectl", "--context", "ctx-dev", "get", "pods", ";", "-exec", "kubectl", "--context", "ctx-dev", "get", "nodes", ";"]).ambiguous, undefined);
+});
+
+test("remark 1: a name is the whole run of characters before : or =, and an x- header name that passes the key test is a block", () => {
+  const tool = "mcp__sr__get_subjects";
+  for (const args of [
+    { a: "headers[cookie]=EXAMPLE" },
+    { a: "(auth)=EXAMPLE" },
+    { a: "auth/basic=EXAMPLE" },
+    { a: "x.cookie.value:EXAMPLE" },
+    { a: "{headers[cookie]: x}" },
+    { headers: [["X-Auth-Token", "EXAMPLE"]] },
+    { h: "x-api-key" },
+    { h: "X-Auth" },
+    { h: "  X-Amz-Security-Token  " },
+    { h: "X-Cookie-Value" },
+  ]) {
+    assert.equal(classifyTool(tool, args).kind, "block", JSON.stringify(args));
+  }
+  for (const args of [
+    { topic: "payment-tokens" },
+    { topic: "auth-events" },
+    { h: "x-request-id" },
+    { h: "x-forwarded-for" },
+    { note: "note, author: jane" },
+    { note: "X-Auth Header: EXAMPLE" },
+  ]) {
+    assert.equal(classifyTool(tool, args).allow, true, JSON.stringify(args));
+  }
+});
+
+test("remark 3: a command behind a wrapper whose flags are not parsed is read through only in the simple form, and a Secret is a block however it is wrapped", () => {
+  for (const command of [
+    `pkexec ${LOCAL_SECRET}`,
+    "chroot /x kubectl get secrets",
+    "autossh -M 0 host kubectl --context ctx-e get secrets",
+    "runuser -u r -s /bin/sh -- kubectl --context ctx-e get secrets",
+    "runuser -u r -g wheel kubectl --context ctx-e get secrets",
+    "sudo python3 h.py kubectl get secret x",
+    "sg admin -c 'kubectl get secrets'",
+    "sudo nice -n 5 kubectl --context ctx-e -n kafka get --token=EXAMPLE pods",
+  ]) {
+    assert.equal(classifyShell(command).kind, "block", command);
+    assert.equal(gate(command).action, "block", command);
+  }
+  assert.equal(gate(`pkexec ${LOCAL_READ}`).action, "allow");
+  assert.equal(gate(`pkexec ${LOCAL_WRITE}`).action, "deny");
+  assert.equal(gate(`pkexec -- ${LOCAL_READ}`).action, "allow");
+  // A tail that is only the program name is not a Secret read: it stays unclear and refused.
+  assert.equal(classifyShell("ssh host which kubectl").actionClass, "destructive");
+  assert.equal(classifyShell("sudo cp kubectl /usr/local/bin/").actionClass, "destructive");
+});
+
+test("remark 5: a user-information URL glued to a short flag, or anywhere in a word of a gated command, is a block", () => {
+  for (const command of [
+    "kubectl --context ctx-e get pods -s//u:pw@h.invalid",
+    "kubectl --context ctx-e get pods -sx//u:pw@h.invalid",
+    "kubectl --context ctx-e get pods --proxy-url=x//u:pw@h.invalid",
+    "kubectl --context ctx-e get pods -o jsonpath=a//u@b",
+  ]) {
+    assert.equal(classifyShell(command).kind, "block", command);
+  }
+  assert.equal(classifyShell("kubectl --context ctx-e get pods -s//h.invalid/a@b").allow, true);
+  assert.equal(classifyShell("curl -s//u:pw@h.invalid").allow, true);
+});
+
+test("remark 7: only a ; word that a real find consumed as the end of an action is exempt in an argv", () => {
+  const tail = ["kubectl", "--context", "ctx-e", "delete", "ns", "kafka"];
+  for (const argv of [
+    ["sh", "-c", "kubectl --context ctx-e get pods", "-exec", ";", ...tail],
+    ["sh", "-c", "kubectl --context ctx-e get pods", "find", "-exec", ";", ...tail],
+    ["kubectl", "--context", "ctx-e", "get", "pods", "-exec", ";"],
+    ["find", ".", "-exec", "kubectl", "get", "pods", ";", ";"],
+    ["env", "-exec", "kubectl", "get", "pods", ";"],
+  ]) {
+    assert.equal(classifyArgv(argv).kind, "block", JSON.stringify(argv));
+  }
+  assert.equal(classifyArgv(["find", ".", "-exec", "kubectl", "get", "pods", ";"]).allow, true);
+  assert.equal(classifyArgv(["find", ".", "-exec", "kubectl", "get", "pods", ";", "-exec", "kubectl", "get", "nodes", ";"]).allow, true);
+  assert.equal(classifyArgv(["nice", "find", ".", "-exec", "kubectl", "get", "pods", ";"]).allow, true);
 });

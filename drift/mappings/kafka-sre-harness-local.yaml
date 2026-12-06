@@ -35,14 +35,22 @@ rows:
       a value skipped): bash, sh, zsh, dash, ksh, fish, pwsh and powershell (-c, -Command), and busybox.
       Wrappers: env (also genv; -S and --split-string are read by the env logic, long options may be
       abbreviated), command, exec (also -c), sudo, doas, su and runuser (-c, -u, a user
-      name, -l and -), pkexec, run0, setpriv, sg, chroot, autossh and mosh (their flags are not parsed), nohup, time, timeout, nice,
+      name, -l and -; --command and --session-command, in --flag value and --flag=value form and as any
+      unambiguous abbreviation), pkexec, run0, setpriv, sg, chroot, autossh and mosh (their flags are not
+      parsed), nohup, time, timeout, nice,
       xargs, watch, stdbuf, setsid, caffeinate, arch, ionice, flock, script, chrt, taskset, find (-exec,
       -execdir, -ok and -okdir: every action is read. An action ends only at a word that is exactly `;`, or
-      at a `+` whose previous word is `{}`, or at the end; a `+` or `\;` anywhere else is an ordinary argument
-      of the action, and every word of the action is classified. The strictest action decides, so a later
+      at a `+` whose previous word is `{}`, or at the end; a `+` anywhere else is an ordinary argument
+      of the action, and so is a `\;` word in a list of words (in a command string a `;` of any kind
+      blocks the whole line). Backslashes are removed before `{}` is looked for, so `\{\}` is `{}`. Every word
+      of the action is classified. The strictest action decides, so a later
       delete is never a read. An action that names a gated binary but cannot be lined up is unclear and
-      destructive even when another action resolves), ssh and parallel. ssh also reads `host -- cmd` and
-      clusters of short flags (`-tp 22`), as do sudo and the others (`-iu root`). xargs, parallel and a find
+      destructive even when another action resolves), ssh and parallel. flock and script also read
+      `--command=LINE` and its abbreviations, and an option after FILE; ssh also reads `-o RemoteCommand=LINE`
+      (any case, also `-oRemoteCommand=LINE`) as the remote command line, `host -- cmd`, and
+      clusters of short flags (`-tp 22`), as do sudo and the others (`-iu root`). env reads -S anywhere in a cluster
+      of short flags (-vS) and again inside its own line, to a depth of four, and past that the call is unclear.
+      xargs, parallel and a find
       action with {} (as a word or inside a word) add arguments when they run, so a kubectl, oc, helm or
       kafka-* command behind them is `block`: the gate cannot see the full argument list. A program that is not gated stays
       "Not a cluster or Kafka admin command" behind them. ssh joins every word after its destination with
@@ -55,12 +63,18 @@ rows:
       and a mutation is `deny` at every trust level (see the target rows). `parallel -S` is not in that list:
       its arguments arrive at run time, so a gated command behind it is `block`, which wins. A command the
       gate cannot line up (the unclear result, or a variable program word) behind one of them is destructive and its target is ambiguous
-      too; behind the wrappers whose flags are not parsed, a later word that names a gated binary gives
-      unclear with the elsewhere reason. This over-refuses a command that changes nothing
-      (`sudo cp kubectl /usr/local/bin/`, `ssh host which kubectl`). `node src/cli.mjs gate` with
+      too. Behind pkexec, run0, setpriv, sg, chroot, autossh and mosh (their flags are not parsed) the gate
+      skips the leading words that start with `-`: when the next word is a gated binary the rest is read
+      normally with the elsewhere fact (so `pkexec kubectl get pods` is a read and a mutation is `deny`), and
+      any other form that names a gated binary is unclear with the elsewhere reason. For every unclear result,
+      under any wrapper, the words from each word that names a gated binary (also one glued to a flag with =)
+      to the end are classified as a command, and when one is a `block` the result is `block`: a Secret read
+      is a block however it is wrapped. A bare `kubectl` at the end is not such a tail. The rest is
+      refused even when it changes nothing (`sudo cp kubectl /usr/local/bin/`, `ssh host which kubectl`).
+      `node src/cli.mjs gate` with
       several words after `--` judges them as words (an argv path: no glob or brace scan, since the shell
       already removed the quotes; when the argv resolves to a gated command, a chaining character or `$` in any
-      word is `block`, except a word that is exactly `;` closing a find action); one word, or a first word
+      word is `block`, except a word that is exactly `;` which a real find consumed as the end of an action); one word, or a first word
       that holds whitespace (the words are then joined with spaces), is a command line in a string and gets the string path. When a listed shell or
       wrapper is the first word and the call cannot
       be lined up, any word that names kubectl, oc, helm or a kafka-* tool makes the call destructive. The
@@ -173,16 +187,20 @@ rows:
     checked: source
     note: >-
       Applies to kubectl, oc, helm, the listed Kafka admin tools and MCP tool arguments. Covers the bare,
-      --flag=value and --flag value forms and `helm --set auth.password=X`. An MCP string value uses the
-      predicate as a key (one shared function): any NAME followed by an optional closing quote, optional
-      spaces, then `:` or `=` is judged as a key (`apiKey=X`, `api-key: X`, `"password": "X"`,
-      `basic.auth.user.info=X`, `Authorization: Bearer X`), and a whole value equal to authorization,
-      proxy-authorization, cookie or set-cookie is `block`. So a schema or description that
+      --flag=value and --flag value forms and `helm --set auth.password=X`. An MCP string value is judged by the
+      key test (one shared function). In a string, a NAME is the whole run of characters directly before an
+      optional closing quote, optional spaces and a `:` or `=`, that are not whitespace, a quote, a backslash,
+      `:`, `=` or `,`; the NAME is judged as a key is (`apiKey=X`, `api-key: X`, `"password": "X"`,
+      `basic.auth.user.info=X`, `headers[cookie]=X`, `auth/basic=X`, `Authorization: Bearer X`). A whole value
+      equal to authorization, proxy-authorization, cookie or set-cookie is `block`, and so is a whole value
+      that is a header name starting with `x-` and passing the key test (`X-Auth-Token`, `x-api-key`). A name
+      with a space before the separator (`X-Auth Header: X`) is not covered. So a schema or description that
       holds `"token": ` is refused; a credential word with no : or = after it is not. Command-line arguments
       use the flag form (`--sasl-password X`). A URL with user
       information (`https://user:X@host`) in any argument of a kubectl, oc, helm or Kafka command, as
       `--flag value`, `--flag=value` or a positional word, or in an assignment in front of the command
-      (also through env), is `block`; so is a scheme-relative one (`--server=//u:X@host`). Over-refuses a harmless flag such
+      (also through env), is `block`; so is `//` followed by user information and `@` anywhere in a word of one
+      (`--server=//u:X@host`, `-s//u:X@host`). Over-refuses a harmless flag such
       as --token-ttl. Not covered: a credential that is a JSON value without an equals sign (for example a
       kubectl patch body that names a password key), a credential in a file named by -f, --values or
       --command-config, and any other binary.
@@ -514,7 +532,9 @@ rows:
       run through ssh (another host), sudo, doas, su, runuser, pkexec, run0, setpriv, sg, chroot, autossh or mosh (another user and home), or env with -i,
       --ignore-environment, a bare - or -u/--unset of one of those variables has no single local target
       either: it is `deny` at every trust level, because no config field lets the evidence cover another
-      host, user or home. So is a find with more than one gated action when any of them mutates. A `--raw`
+      host, user or home (the simple form behind pkexec, run0 and setpriv is read through like sudo; any
+      other form behind a wrapper whose flags are not parsed is unclear and refused). So is a find with
+      more than one command of interest (gated, unclear or a variable program word) when any of them is not a read. A `--raw`
       path names a namespace: with no namespace flag it is the target's namespace, and a namespace flag that
       differs makes the target ambiguous.
   - term: target
