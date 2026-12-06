@@ -396,6 +396,8 @@ async function runTick(flags) {
 
 async function main() {
   const { cmd, flags, positionals } = parseArgs(process.argv.slice(2));
+  // Checked once for every command, before anything else runs.
+  maxRetriesFlag(flags);
   if (!cmd || cmd === "help" || flags.help) {
     process.stdout.write(`kafka-sre — local read-only Strimzi on-call loop
 

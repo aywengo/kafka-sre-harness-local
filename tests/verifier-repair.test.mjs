@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { createServer } from "node:http";
-import { mkdtemp, readdir, readFile, rm } from "node:fs/promises";
+import { mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, test } from "node:test";
@@ -273,8 +273,47 @@ describe("verifier repair", () => {
 
   test("repairFeedback refuses to build feedback that holds a credential", () => {
     // The alternative pattern lets a bearer-shaped string through, so the final credential scan is what stops it.
-    const bearer = [{ kind: "config", verdict: "repair", findings: [{ code: CODE, rule: RULE, name: "retention.ms", alternative: "Bearer abcdefghijklmnopqrstuvwxyz", redirect_target: null }] }];
+    const bearer = [{ kind: "config", verdict: "repair", findings: [{ code: CODE, rule: RULE, name: "retention.ms", alternative: "Bearer abcdefghijklmnopqrst", redirect_target: null }] }];
     assert.equal(repairFeedback(bearer, { attempt: 1, maxRetries: 1 }), null);
+    // A longer token is dropped by the opaque-token check before the scan.
+    const long = [{ kind: "config", verdict: "repair", findings: [{ code: CODE, rule: RULE, name: "retention.ms", alternative: "Bearer abcdefghijklmnopqrstuvwxyz", redirect_target: null }] }];
+    const built = repairFeedback(long, { attempt: 1, maxRetries: 1 });
+    assert.equal(built.payload.repair[0].findings[0].alternative, null);
+    assert.equal(built.text.includes("abcdefghijklmnopqrstuvwxyz"), false);
+  });
+
+  test("a name or alternative that is a long opaque token is dropped, a real key or flag is kept", () => {
+    const token = "Zq8Xk2Lm9Wp4Vn7Bt3Hr6Yc1Dg5Fj0Sa8Ne2Uo1x";
+    assert.equal(token.length, 40);
+    const finding = (extra) => ({ code: CODE, rule: RULE, ...extra });
+    const clean = (extra) => safeFindings({ details: { findings: [finding(extra)] } })[0];
+    for (const real of ["log.message.timestamp.after.max.ms", "retention.ms", "replica.lag.time.max.ms"]) {
+      assert.equal(clean({ name: real }).name, real, real);
+    }
+    for (const flag of ["--initial-broker-registration-timeout-ms", "--bootstrap-server"]) {
+      assert.equal(clean({ alternative: flag }).alternative, flag, flag);
+      assert.equal(clean({ name: flag }).name, flag, flag);
+    }
+    for (const field of ["name", "alternative"]) {
+      assert.equal(clean({ [field]: token })[field], null, field);
+      assert.equal(clean({ [field]: `retention.${token}.ms` })[field], null, field);
+      assert.equal(clean({ [field]: `x ${token}`, name: field === "name" ? `x ${token}` : "retention.ms" })[field], null, field);
+    }
+    assert.equal(clean({ name: "a".repeat(23) }).name, "a".repeat(23));
+    assert.equal(clean({ name: "a".repeat(24) }).name, null);
+    // The length cap is 120 characters for each.
+    const longKey = `${"abc.".repeat(30)}end`;
+    assert.equal(longKey.length > 120, true);
+    assert.equal(clean({ name: longKey }).name, null);
+    assert.equal(clean({ name: `${"abc.".repeat(29)}abc` }).name.length, 119);
+    assert.equal(clean({ alternative: `${"ab, ".repeat(31)}ab` }).alternative, null);
+    assert.equal(clean({ redirect_target: `ksre:ownership-invariant/${token}` }).redirect_target, null);
+    // The feedback sent to the model does not carry the token.
+    const checks = [{ kind: "config", verdict: "repair", findings: [finding({ name: `retention.${token}.ms`, alternative: token, redirect_target: `ksre:ownership-invariant/${token}` }), finding({ name: "retention.ms", alternative: "log.message.timestamp.after.max.ms" })] }];
+    const feedback = repairFeedback(checks, { attempt: 1, maxRetries: 1 });
+    assert.equal(feedback.text.includes(token), false);
+    assert.ok(feedback.text.includes("log.message.timestamp.after.max.ms"));
+    assert.deepEqual(feedback.payload.repair[0].findings[0], { code: CODE, rule: RULE, name: null, alternative: null, redirect_target: null });
   });
 
   const SENTENCE_CASES = [];
@@ -752,6 +791,34 @@ describe("verifier repair", () => {
     const env = await cliScenario([GOOD_CONFIG], PASS, ["--no-llm"], { KAFKA_SRE_VERIFIER_MAX_RETRIES: "9" });
     assert.equal(env.code, 0, env.stderr);
     assert.equal(env.modelRequests.length, 0);
+  });
+
+  test("(k) --max-retries is validated once for every command, before anything runs", async () => {
+    const dir = await mkdtemp(path.join(tmpdir(), "kafka-sre-repair-flag-"));
+    try {
+      const env = { ...process.env };
+      const schedules = path.join(dir, "schedules.json");
+      await writeFile(schedules, JSON.stringify({ schedules: [] }), "utf8");
+      const common = ["--schedules", schedules, "--state", path.join(dir, "schedules-state.json"), "--loop-state", path.join(dir, "loops.json"), "--lock", path.join(dir, "loop.lock"), "--memory", path.join(dir, "memory"), "--outbox", path.join(dir, "outbox")];
+      const tick = await runCli(["tick", ...common, "--max-retries", "9"], env);
+      assert.notEqual(tick.code, 0);
+      assert.match(tick.stderr, /--max-retries must be 0, 1, or 2\./);
+      const bare = await runCli(["tick", ...common, "--max-retries"], env);
+      assert.notEqual(bare.code, 0);
+      assert.match(bare.stderr, /--max-retries must be 0, 1, or 2\./);
+      assert.deepEqual(await readdir(dir).then((names) => names.sort()), ["schedules.json"], "nothing ran before the refusal");
+
+      const gate = await runCli(["gate", "--max-retries", "9", "--", "kubectl", "get", "pods"], env);
+      assert.notEqual(gate.code, 0);
+      assert.match(gate.stderr, /--max-retries must be 0, 1, or 2\./);
+      assert.equal(gate.stdout.includes("allow"), false);
+
+      const plain = await runCli(["gate", "--", "kubectl", "get", "pods"], env);
+      assert.equal(plain.code, 0, plain.stderr);
+      assert.match(plain.stdout, /allow/);
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
   });
 
   // ---- (l) the action log

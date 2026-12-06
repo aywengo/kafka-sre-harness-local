@@ -73,14 +73,26 @@ function pick(value, pattern) {
   return typeof value === "string" && pattern.test(value) ? value : null;
 }
 
+// A value that fits its pattern can still be a long opaque token. Real Kafka
+// keys and CLI flags are dotted or hyphenated short words, so a run of 24 or
+// more letters and digits is dropped, and a name or alternative is capped.
+const OPAQUE_RUN = /[A-Za-z0-9]{24,}/;
+const MAX_FIELD_LENGTH = 120;
+
+function pickShort(value, pattern, maxLength = Infinity) {
+  const picked = pick(value, pattern);
+  if (picked === null || picked.length > maxLength || OPAQUE_RUN.test(picked)) return null;
+  return picked;
+}
+
 function cleanFinding(item) {
   if (!item || typeof item !== "object" || Array.isArray(item)) return null;
   const finding = {
     code: pick(item.code, CODE),
     rule: pick(item.rule, RULE),
-    name: pick(item.name, NAME),
-    alternative: pick(item.alternative, ALTERNATIVE),
-    redirect_target: pick(item.redirect_target, REDIRECT),
+    name: pickShort(item.name, NAME, MAX_FIELD_LENGTH),
+    alternative: pickShort(item.alternative, ALTERNATIVE, MAX_FIELD_LENGTH),
+    redirect_target: pickShort(item.redirect_target, REDIRECT),
   };
   return Object.values(finding).every((value) => value === null) ? null : finding;
 }
@@ -99,7 +111,7 @@ export function safeFindings(envelope) {
       if (!clean) continue;
       if (clean.redirect_target === null) {
         const match = violations.find((violation) => violation?.code === item.code && violation?.rule === item.rule);
-        clean.redirect_target = pick(match?.redirect_target, REDIRECT);
+        clean.redirect_target = pickShort(match?.redirect_target, REDIRECT);
       }
       out.push(clean);
     }
@@ -174,7 +186,7 @@ export function requiredReadOnlyCheck(kind, check = {}) {
   let sentence = BY_KIND[kind] ?? GENERIC;
   if (isCredentialCheck(check)) sentence = CREDENTIAL;
   else if (check?.failureMode !== null && check?.failureMode !== undefined) sentence = FAIL_CLOSED;
-  const target = (Array.isArray(check?.findings) ? check.findings : []).map((item) => pick(item?.redirect_target, REDIRECT)).find(Boolean);
+  const target = (Array.isArray(check?.findings) ? check.findings : []).map((item) => pickShort(item?.redirect_target, REDIRECT)).find(Boolean);
   if (target) sentence += ` The change belongs to ${target}. Read that owner first.`;
   return sentence;
 }
@@ -216,10 +228,12 @@ export function freshRepairState() {
 // failed closed stays closed, so a later reply cannot earn another retry. The
 // retries used also survive a passing reply: the caller starts a new turn with
 // freshRepairState(), and nothing else refills the budget.
-//   accept      the reply has no failing check; retries and closed are kept
+//   accept      the reply has no failing check; retries and closed are kept.
+//               With restated true, a pending repair and no check at all, the
+//               reply only repeats the banner: closed, logged as fail-closed.
 //   repair      ask the model again with feedback; state is the new state
 //   fail-closed show the quarantined text; state is the closed state
-export function nextRepairStep(checks, state, maxRetries, { canSend = true } = {}) {
+export function nextRepairStep(checks, state, maxRetries, { canSend = true, restated = false } = {}) {
   const current = state && typeof state === "object" ? state : { ...freshRepairState(), closed: true };
   const retries = Number.isInteger(current.retries) && current.retries >= 0 ? current.retries : 0;
   const closed = current.closed === true;
@@ -237,7 +251,24 @@ export function nextRepairStep(checks, state, maxRetries, { canSend = true } = {
   if (!failing) {
     // Only the pending repair marker is cleared. The budget and the closed flag
     // belong to the turn, so a passing reply never refills them.
-    const repaired = current.initialVerdict !== null && retries > 0 && !closed;
+    const pending = current.initialVerdict !== null && retries > 0 && !closed;
+    // A reply under the banner with nothing the verifier could check only
+    // repeats the quarantine. It is let through as labelled, never counted as
+    // repaired, and the turn is closed.
+    if (restated === true && pending && Array.isArray(checks) && checks.length === 0) {
+      return {
+        action: "accept",
+        state: { retries, initialVerdict: null, closed: true },
+        record: verificationRecord({
+          maxRetries: budget ?? 0,
+          retries,
+          initialVerdict: current.initialVerdict,
+          finalVerdict: current.initialVerdict,
+          outcome: "fail-closed",
+        }),
+      };
+    }
+    const repaired = pending;
     return { action: "accept", state: { retries, initialVerdict: null, closed }, record: repaired ? record("repaired") : null };
   }
   const initialVerdict = current.initialVerdict ?? final;

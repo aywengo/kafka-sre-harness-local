@@ -5,7 +5,7 @@ import { enforceShell, enforceTool, listEnvironments } from "../../src/environme
 import { verifyGatedCommand } from "../../src/verifier-execution.mjs";
 import { appendAction } from "../../src/memory.mjs";
 import { reviewVisibleText } from "../../src/verifier-proposals.mjs";
-import { freshRepairState, nextRepairStep, resolveMaxRetries, reviewFailureBanner, verificationSummary } from "../../src/verifier-repair.mjs";
+import { freshRepairState, nextRepairStep, resolveMaxRetries, reviewFailureBanner, verificationRecord, verificationSummary } from "../../src/verifier-repair.mjs";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../..");
 
@@ -203,33 +203,55 @@ export default function writeGate(pi, options = {}) {
       reviewed = await review(text);
     } catch {
       if (!/```|\bkubectl\b|\bhelm\b|\boc\b|\bkafka-[a-z0-9-]+\b|apiVersion/.test(text)) return undefined;
+      // One fail-closed row per turn, and none when the turn was already closed.
+      if (!repairState.closed) {
+        await logRepair(verificationRecord({
+          maxRetries: maxRetries ?? 0,
+          retries: repairState.retries,
+          initialVerdict: repairState.initialVerdict ?? "none",
+          finalVerdict: "none",
+          outcome: "fail-closed",
+        }));
+      }
       repairState = { ...repairState, closed: true };
       return { message: replaceAssistantText(event.message, reviewFailureBanner()) };
     }
     if (!reviewed) return undefined;
     const canSend = typeof pi.sendUserMessage === "function";
-    let step = nextRepairStep(reviewed.checks, repairState, maxRetries, { canSend });
+    const before = repairState;
+    // A reply that carries the banner or its closing sentence is labelled as not verified.
+    const restated = /Unverified \(claim status\)|This is not verified advice\./.test(text);
+    let step = nextRepairStep(reviewed.checks, before, maxRetries, { canSend, restated });
     if (step.action === "repair") {
+      // The state and the remembered feedback are updated before the call, so
+      // an echo or a reply that arrives before the promise settles sees them.
+      const feedbackText = step.feedback.text;
+      repairState = step.state;
+      sentFeedback.push(feedbackText);
+      if (sentFeedback.length > MAX_SENT_FEEDBACK) sentFeedback.shift();
       try {
-        const sent = pi.sendUserMessage(step.feedback.text, { deliverAs: "followUp" });
+        const sent = pi.sendUserMessage(feedbackText, { deliverAs: "followUp" });
         if (sent && typeof sent.then === "function") await sent;
       } catch {
-        step = nextRepairStep(reviewed.checks, repairState, maxRetries, { canSend: false });
+        const at = sentFeedback.lastIndexOf(feedbackText);
+        if (at !== -1) sentFeedback.splice(at, 1);
+        if (repairState === step.state) repairState = before;
+        step = nextRepairStep(reviewed.checks, before, maxRetries, { canSend: false, restated });
       }
     }
-    repairState = step.state;
+    if (step.action === "repair") {
+      const note = `Kafka SRE verifier: repair attempt ${step.attempt} of ${maxRetries} was requested from the model.`;
+      return { message: replaceAssistantText(event.message, `${reviewed.text}\n\n${note}`) };
+    }
+    if (repairState === before) repairState = step.state;
     if (step.action === "accept") {
       await logRepair(step.record);
       return undefined;
     }
-    if (step.action === "repair") {
-      sentFeedback.push(step.feedback.text);
-      if (sentFeedback.length > MAX_SENT_FEEDBACK) sentFeedback.shift();
-      const note = `Kafka SRE verifier: repair attempt ${step.attempt} of ${maxRetries} was requested from the model.`;
-      return { message: replaceAssistantText(event.message, `${reviewed.text}\n\n${note}`) };
-    }
     await logRepair(step.record);
-    if (reviewed.text === text) return undefined;
-    return { message: replaceAssistantText(event.message, reviewed.text) };
+    const refused = maxRetries === null ? "\n\nThe max retries setting was refused and must be 0, 1, or 2, so no repair was attempted." : "";
+    const shown = `${reviewed.text}${refused}`;
+    if (shown === text) return undefined;
+    return { message: replaceAssistantText(event.message, shown) };
   });
 }

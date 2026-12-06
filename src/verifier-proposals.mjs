@@ -175,6 +175,7 @@ export async function reviewVisibleText(text, options = {}) {
     checks.push({
       kind: span.kind,
       verdict: review.verdict,
+      reason: typeof review.reason === "string" ? review.reason : null,
       codes: review.codes,
       rules: review.rules,
       claimStatus: review.claimStatus,
