@@ -170,18 +170,30 @@ const READ = ["--context", "ro-ctx", "-n", "kafka", "get", "pods"];
 test("the launcher starts OpenCode when every environment is read-only, with the shims first on PATH", async () => {
   const w = await world();
   const configured = await exec(process.execPath, [launcher, "--", "--prompt", "two words", `it's "quoted"`], {
-    env: { PATH: w.bin, KAFKA_SRE_CONFIG: w.config, FAKE_RECORD: w.record, FAKE_EXIT: "7" },
+    env: launcherEnv(w, { FAKE_EXIT: "7" }),
   });
   assert.equal(configured.status, 7, configured.stderr);
   const started = (await records(w)).filter((item) => !item.probe);
   assert.equal(started.length, 1, "started exactly once");
   assert.deepEqual(started[0].argv, ["--prompt", "two words", `it's "quoted"`], "everything after -- is OpenCode's, untouched");
-  const shimParent = path.join(root, ".state", "opencode-shims");
   const launchDir = started[0].path.split(path.delimiter)[0];
-  assert.equal(path.dirname(launchDir), shimParent, started[0].path);
+  assert.equal(path.dirname(launchDir), w.shimDir, started[0].path);
   assert.equal(started[0].config, w.config, "the absolute path of the file that was checked");
-  assert.equal(started[0].cwd, await realpath(root), "OpenCode starts in the repository root");
-  await assert.rejects(() => stat(launchDir), { code: "ENOENT" }, "the per-launch folder is gone after the launcher exits");
+  assert.equal(started[0].cwd, w.project, "OpenCode starts in the project folder");
+  const kept = await readdir(launchDir);
+  for (const name of ["kubectl", "oc", "helm", "kafka-topics.sh", "kafka-configs"]) assert.equal(kept.includes(name), true, `${name} stays after OpenCode exits`);
+
+  // A job the session left behind still has this folder first on PATH: the shim still gates it.
+  await rm(w.record);
+  await withFixture({ kind: "pass" }, async (fixture) => {
+    const shimEnv = { PATH: `${launchDir}${path.delimiter}${w.bin}`, KAFKA_SRE_CONFIG: w.config, KAFKA_SRE_VERIFIER_URL: fixture.url, FAKE_RECORD: w.record };
+    const write = await exec(path.join(launchDir, "kubectl"), [...READ.slice(0, 4), "delete", "pod", "x"], { env: shimEnv });
+    assert.equal(write.status, 126, write.stderr);
+    assert.deepEqual(await records(w), [], "the write never reached the real binary");
+    const read = await exec(path.join(launchDir, "kubectl"), READ, { env: shimEnv });
+    assert.equal(read.status, 0, read.stderr);
+    assert.deepEqual((await records(w)).map((item) => item.argv), [READ]);
+  });
 });
 
 test("two launches side by side keep both sets of shims, and --check from another PATH leaves them alone", async () => {
@@ -212,9 +224,9 @@ test("two launches side by side keep both sets of shims, and --check from anothe
   await writeFile(hold, "go");
   assert.equal((await first.done).status, 0);
   assert.equal((await secondRun.done).status, 0);
-  await assert.rejects(() => stat(firstDir), { code: "ENOENT" });
-  await assert.rejects(() => stat(secondDir), { code: "ENOENT" });
-  assert.deepEqual(await readdir(path.join(w.project, ".state", "opencode-shims")), [], "nothing left behind");
+  assert.deepEqual((await readdir(firstDir)).sort(), wantedFirst, "the folders stay after OpenCode exits");
+  assert.deepEqual((await readdir(secondDir)).sort(), ["helm", "kubectl", "oc"]);
+  assert.deepEqual((await readdir(path.join(w.project, ".state", "opencode-shims"))).sort(), [path.basename(firstDir), path.basename(secondDir)].sort(), "the --check run left no folder of its own");
 });
 
 test("a symlinked .state, a symlinked .state/opencode-shims and a file in their place are refused", async () => {

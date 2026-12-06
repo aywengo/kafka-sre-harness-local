@@ -17,9 +17,9 @@ The full form is:
 node scripts/opencode-safe.mjs [--check] [--opencode-bin <name-or-path>] [--] [opencode args...]
 ```
 
-`--check` and `--opencode-bin` are the launcher's own, and only before the first other argument. Everything else goes to OpenCode untouched. `--check` runs every check and writes the shims, prints one `ok:` line for each step, removes its shim folder and does not start OpenCode. Run it first on a new machine. `--opencode-bin` names the OpenCode binary when it is not called `opencode` or not on PATH. The base name of the binary must start with `opencode` (case does not matter, and an extension such as `.exe` is ignored).
+`--check` and `--opencode-bin` are the launcher's own, and only before the first other argument. Everything else goes to OpenCode untouched. `--check` runs every check and writes the shims, prints one `ok:` line for each step, removes its own shim folder and does not start OpenCode. Run it first on a new machine. `--opencode-bin` names the OpenCode binary when it is not called `opencode` or not on PATH. The base name of the binary must start with `opencode` (case does not matter, and an extension such as `.exe` is ignored).
 
-Each launch makes its own fresh folder under `.state/opencode-shims`, writes the shims there, and starts OpenCode in the project folder with that folder first on PATH and `KAFKA_SRE_CONFIG` set to the environments file it checked. The launcher removes its own folder when OpenCode exits and when `--check` ends. It never deletes anything in another launch's folder, so a second launch or a `--check` from a shell with a different PATH leaves a running session's shims alone.
+Each launch makes its own fresh folder under `.state/opencode-shims`, writes the shims there, and starts OpenCode in the project folder with that folder first on PATH and `KAFKA_SRE_CONFIG` set to the environments file it checked. The folder stays after OpenCode exits, on purpose. A job the session left behind, such as a delayed background job, keeps a PATH whose first entry is that folder, so its shims keep running the gate and the verifier. The launcher removes a folder only after `--check`, or when a step fails before OpenCode starts. It never deletes anything in another launch's folder, so a second launch or a `--check` from a shell with a different PATH leaves a running session's shims alone. Nothing prunes old folders, because a later launch cannot know whether a job from an earlier session is still running. They pile up under `.state/opencode-shims`. Delete them by hand when no session and no job from one is running.
 
 ## What the launcher refuses
 
@@ -61,7 +61,7 @@ Not covered:
 - A command that names the binary by path (`/usr/local/bin/kubectl`, `bin/kafka-topics.sh`), sets PATH itself, or runs behind something that resets PATH (`sudo`). A shell that rebuilds PATH on start (a login shell) can also put the real binary first.
 - Any other cluster client: k9s, `curl` against the API server, a language client.
 - A command that sets `KAFKA_SRE_VERIFIER_URL` or `KAFKA_SRE_CONFIG` in front of itself. That changes which loopback verifier or which environments file the shim reads. The file must still be all read-only, so the write gate still refuses writes.
-- Stale per-launch shim folders left behind by a launcher that was killed. They are not cleaned up.
+- Old per-launch shim folders. They are kept on purpose and never pruned, so they pile up until someone deletes them by hand.
 - A `kafka-*` tool that was not on PATH at launch. Install it first, then start the launcher again.
 - MCP servers configured in OpenCode. No gate sees an MCP call there.
 - OpenCode's own file tools. Only the `opencode.json` ask rule applies.

@@ -14,9 +14,11 @@
 //   5. it is OpenCode 2 or later
 // Then a fresh folder for this launch is made under .state/opencode-shims (a
 // symbolic link or a non-directory there is refused), the shims are written
-// into it, and OpenCode starts with that folder first on PATH. The launcher
-// removes its own folder when OpenCode exits and when --check ends, and never
-// touches another launch's folder. A shim runs the write gate and the
+// into it, and OpenCode starts with that folder first on PATH. The folder stays
+// after OpenCode exits, on purpose: a job the session left behind keeps that
+// PATH, and its shims keep running the gate. The launcher removes its folder
+// only after --check or when a step fails before OpenCode starts. Nothing
+// prunes old folders, and a launch never touches another launch's folder. A shim runs the write gate and the
 // verifier before it starts kubectl, oc, helm or a kafka-* tool.
 // --check does every step except starting OpenCode.
 //
@@ -152,15 +154,20 @@ async function main() {
   const made = await createShimDir(root);
   if (!made.ok) refuse(made.reason);
   const shimDir = made.dir;
+  // The folder is kept once OpenCode has been started, so a job the session left
+  // behind, whose PATH still names it, stays gated. It is removed only after
+  // --check or when a step fails before OpenCode starts. Only this launch's own
+  // folder is ever removed.
+  let started = false;
   try {
     const names = await shimNames(process.env.PATH);
     await writeShims(shimDir, names, { node: process.execPath, runner });
     say(`${names.length} shims in ${shimDir}`);
     if (check) return 0;
+    started = true;
     return await startOpenCode(binary, rest, shimDir, configFile);
   } finally {
-    // Only this launch's own folder is removed.
-    await rm(shimDir, { recursive: true, force: true }).catch(() => {});
+    if (!started) await rm(shimDir, { recursive: true, force: true }).catch(() => {});
   }
 }
 
