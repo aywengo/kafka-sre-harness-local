@@ -11,4 +11,6 @@ The on-call loop in this repo does not query consumer groups. Lag is known only 
 
 `kafka-consumer-groups.sh --bootstrap-server <host:port> --describe --group <group>`
 
+A lag number is Observed only when a tool returned it in this session. A Cited record never stands in for it, a guess is a Hypothesis (unverified until a read-only collector runs), and an unread lag goes under Not checked as `Insufficient live evidence — run <read-only check> first`.
+
 If that command is not available, say the lag number is unknown. Then use `strimzi-health` to see whether the brokers themselves are NotReady. A climbing lag report plus a NotReady broker is a broker problem until the group describe says otherwise.

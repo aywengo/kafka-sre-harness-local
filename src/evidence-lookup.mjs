@@ -1,0 +1,107 @@
+// Asks the loopback verifier what it can cite for one incident. The calls go
+// through callVerifier, so every reply is checked as the envelope before it is
+// read, and nothing here throws: a verifier that is down, slow or wrong adds a
+// line to gaps and cites nothing. Incident text is data and never becomes a
+// command. Record text is never read.
+
+import { citedRecords, missingPreconditions, planChecks, preconditions } from "./evidence.mjs";
+import { callVerifier } from "./verifier.mjs";
+
+export const MAX_QUERY = 200;
+export const MAX_CITED = 10;
+const SYMPTOM = /^ksre:symptom\/[a-z0-9][a-z0-9-]{0,100}$/;
+
+// The CLI runs none of the ontology's collectors, so the set of checks observed
+// in this session is empty and every precondition is reported as missing. The
+// harness's own reads (kubectl, disk, registry) are not mapped to collector ids.
+const OBSERVED_CHECKS = Object.freeze([]);
+
+const UNANSWERED = {
+  lookup_kb: "The knowledge base was not asked: the verifier did not answer on loopback.",
+  plan_diagnostics: "The diagnostic plan was not read: the verifier did not answer on loopback.",
+  lookup_fact_frames: "The fact frames were not read: the verifier did not answer on loopback.",
+};
+
+export function buildQuery(playbook, findings) {
+  const first = Array.isArray(findings) && typeof findings[0] === "string" ? findings[0] : "";
+  const text = `${String(playbook ?? "").replaceAll("-", " ")} ${first}`
+    .replace(/[^A-Za-z0-9 ._%/=-]/g, " ")
+    .replace(/\s+/g, " ")
+    .trim()
+    .slice(0, MAX_QUERY)
+    .trim();
+  return text || "kafka";
+}
+
+async function ask(tool, args, options) {
+  try {
+    return await callVerifier(tool, args, options);
+  } catch {
+    return null;
+  }
+}
+
+// "answered", "nohit-match", "nohit-not-loaded", or "unanswered".
+function classify(reply) {
+  const result = reply?.envelope?.result;
+  if (!reply || reply.sent !== true || !result || result.failure_mode || result.quarantined) return "unanswered";
+  if (result.verdict === "pass" && result.claim_status === "cited") return "answered";
+  const rules = Array.isArray(result.violations) ? result.violations.map((item) => item.rule) : [];
+  if (result.verdict === "repair" && result.claim_status === "unverified") {
+    if (rules.includes("verifier:rule/kb-not-loaded")) return "nohit-not-loaded";
+    if (rules.includes("verifier:rule/kb-no-match")) return "nohit-match";
+  }
+  return "unanswered";
+}
+
+function addGap(gaps, line) {
+  if (!gaps.includes(line)) gaps.push(line);
+}
+
+function lookupResult(tool, reply, gaps) {
+  const kind = classify(reply);
+  if (kind === "answered") return citedRecords(reply.envelope);
+  if (kind === "nohit-match") addGap(gaps, "No knowledge-base record matched.");
+  else if (kind === "nohit-not-loaded") addGap(gaps, "No knowledge base is loaded in the verifier.");
+  else addGap(gaps, UNANSWERED[tool]);
+  return [];
+}
+
+// Always one lookup_kb call. With a symptom id on the incident, also one
+// plan_diagnostics and one lookup_fact_frames call. Returns
+// { asked, cited, preconditions, rootCauses, gaps }, where preconditions are
+// the ones not observed.
+export async function collectEvidence({ playbook, findings, symptom } = {}, verifierOptions = {}) {
+  const gaps = [];
+  const records = [];
+  const take = (list) => {
+    for (const record of list) {
+      if (records.length >= MAX_CITED) return;
+      if (!records.some((item) => item.id === record.id)) records.push(record);
+    }
+  };
+
+  take(lookupResult("lookup_kb", await ask("lookup_kb", { query: buildQuery(playbook, findings), limit: 5 }, verifierOptions), gaps));
+
+  let plan = { checks: [], rootCauses: [] };
+  if (symptom !== undefined && symptom !== null && symptom !== "") {
+    if (typeof symptom !== "string" || !SYMPTOM.test(symptom)) {
+      gaps.push("The incident symptom was ignored because it is not a ksre:symptom id.");
+    } else {
+      const planned = await ask("plan_diagnostics", { symptom }, verifierOptions);
+      if (classify(planned) === "answered") plan = planChecks(planned.envelope);
+      else if (planned?.sent === true && planned.envelope?.result?.verdict === "repair" && !planned.envelope.result.failure_mode) {
+        addGap(gaps, "The verifier has no diagnostic plan for the incident symptom.");
+      } else addGap(gaps, UNANSWERED.plan_diagnostics);
+      take(lookupResult("lookup_fact_frames", await ask("lookup_fact_frames", { symptom, limit: 10 }, verifierOptions), gaps));
+    }
+  }
+
+  return {
+    asked: true,
+    cited: records,
+    preconditions: missingPreconditions(preconditions({ plan, cited: records }), OBSERVED_CHECKS),
+    rootCauses: plan.rootCauses,
+    gaps,
+  };
+}

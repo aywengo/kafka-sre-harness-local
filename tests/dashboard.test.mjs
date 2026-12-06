@@ -364,7 +364,7 @@ test("extractFindings reads the Findings section and drops the no-findings place
   const report = [
     "# Triage demo",
     "",
-    "## What was observed",
+    "## Observed",
     "",
     "- Kafka demo version 4.0.0, Ready=True",
     "",
@@ -901,7 +901,7 @@ const CONNECTOR_LINE = "KafkaConnector vt02-gtech-gesb-este-erp-noschema Ready c
 // Put a completed check for "demo" on disk, the way a real run leaves one.
 async function seedCheck(paths, lines = [CONNECTOR_LINE]) {
   const file = path.join(paths.outboxPath, "demo.md");
-  await writeFile(file, ["## What was observed", "", ...lines.map((line) => `- ${line}`), "", "## Findings", "", ...lines.map((line) => `- ${line}`), ""].join("\n"), "utf8");
+  await writeFile(file, ["## Observed", "", ...lines.map((line) => `- ${line}`), "", "## Findings", "", ...lines.map((line) => `- ${line}`), ""].join("\n"), "utf8");
   await writeFile(path.join(paths.memoryPath, "actions", "2026-11", "log.jsonl"), `${JSON.stringify({
     at: "2026-11-20T17:45:00.000Z", kind: "health", source: "cli", environment: "demo", ok: true,
     summary: `strimzi-health live findings ${lines.length}`, ref: file,
@@ -1666,7 +1666,7 @@ test("extractSection pulls bullets from under one heading", () => {
   const report = [
     "# Triage demo",
     "",
-    "## What was observed",
+    "## Observed",
     "",
     "- Kafka demo version 4.0.0, Ready=True",
     "- KafkaConnector vt02-gtech-gesb-este-erp-noschema Ready condition missing, tasks not ready: task-0 FAILED",

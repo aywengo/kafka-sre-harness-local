@@ -18,6 +18,7 @@ import "./disk.test.mjs";
 import "./docs.test.mjs";
 import "./drift-gate.test.mjs";
 import "./environments.test.mjs";
+import "./evidence.test.mjs";
 import "./features.test.mjs";
 import "./findings.test.mjs";
 import "./gate-followup.test.mjs";

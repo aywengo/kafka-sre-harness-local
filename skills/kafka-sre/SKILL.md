@@ -50,7 +50,7 @@ Cluster names, decisions, and working notes stay in this directory. Leave them o
 1. Read memory. Done when the latest actions, decisions, and agent notes are in context, or the command shows `(none)`.
 2. Pick one command from the table below. Done when the command is `environments`, `triage`, `health`, `gate`, `slack`, `tick`, `memory`, `dashboard`, or `help`.
 3. Run it with the config file the operator named. When they name none, use `config/clusters.json` for `triage`, `health`, `gate`, `slack`, `tick`, and `dashboard`. Done when stdout, stderr, and the exit code are in the conversation.
-4. Answer from the report. "What was observed" and "Findings" are the facts. "Not checked" and a skipped Model section stay labeled as not run. Done when every number and field in the reply appears in that output. Write it in plain, friendly prose, following the `no-ai-slop` skill.
+4. Answer from the report. "Observed" and "Findings" are the facts. "Cited" holds what a knowledge-base lookup returned, with its version, conditions and relative source, and it is never Observed. "Hypothesis" is unverified until a read-only collector runs, and it carries the line `Insufficient live evidence — run <read-only check> first` for each required check that was not observed. "Not checked" and a skipped Model section stay labeled as not run. Done when every number and field in the reply appears in that output. Write it in plain, friendly prose, following the `no-ai-slop` skill.
 
 A missing `config/clusters.json` stops the live commands. Say the file is missing. `config/clusters.example.json` is synthetic and is the right config only for the example incident.
 
@@ -73,6 +73,8 @@ A missing `config/clusters.json` stops the live commands. Say the file is missin
 | Accept a skill proposal | `node src/cli.mjs memory accept <id>` |
 | Dismiss a flag or proposal | `node src/cli.mjs memory dismiss <id>` |
 | Local dashboard | `node src/cli.mjs dashboard` |
+
+`triage` and `health` take `--cite`, which asks the loopback verifier for cited records (`lookup_kb`, and with an incident `symptom` id also `plan_diagnostics` and `lookup_fact_frames`). Without it the verifier is not called and the Cited section says so. The records can quote the operator's own runbooks, so `--cite` is refused together with any delivery other than `local`, whether from `--deliver` or from the incident's `deliver`. `tick` and `slack` do not take `--cite` and ignore it. The CLI runs none of the ontology's collectors, so every precondition a lookup names is reported as not observed.
 
 `--no-llm` stays on unless the operator asked for the local model. With a model, `triage`, `health`, `tick` and `slack` take `--max-retries <0|1|2>` (default 1): how many times a verifier `repair` on the model's answer goes back to the model. The Model section restates the facts above it.
 

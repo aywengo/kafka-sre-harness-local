@@ -42,6 +42,26 @@ export function lookupDetails(records = [lookupRecord()]) {
   };
 }
 
+// A plan_diagnostics pass: the shape of the service's details.plan.
+export function planScript(collectors = ["ksre:collector/inspect-isr-status"], rootCauses = ["ksre:state/isr-shrink"]) {
+  return {
+    kind: "plan",
+    verdict: "pass",
+    claim: "cited",
+    violations: [],
+    details: {
+      plan: {
+        symptom_id: "ksre:symptom/under-replicated-partitions",
+        collectors: collectors.map((id) => ({ id, read_only: true })),
+        premature_actions_to_avoid: [],
+        steps: [],
+        upstream_states: [],
+        candidate_root_causes: rootCauses,
+      },
+    },
+  };
+}
+
 function scripted(tool, gate, script) {
   if (script.kind === "malformed") return { nope: true };
   const body = passEnvelope(tool, gate);
@@ -102,12 +122,15 @@ export async function startFixture(script = { kind: "pass" }) {
       requests.push({ url: req.url, body });
       // script.sequence: request i (0-based, counted across every route) uses
       // sequence[min(i, length - 1)]. A script in it may hang.
-      const current = Array.isArray(script.sequence) && script.sequence.length
+      const picked = Array.isArray(script.sequence) && script.sequence.length
         ? script.sequence[Math.min(requests.length - 1, script.sequence.length - 1)]
         : script;
-      if (current.hang) return;
       const name = String(req.url.split("?")[0]).replace("/v1/", "").replaceAll("-", "_");
       const tool = TOOLS.includes(name) ? name : "check_command";
+      // script.byTool: { <tool>: <script> } answers each tool its own way.
+      // A tool it does not name gets a plain pass.
+      const current = picked.byTool ? (picked.byTool[tool] ?? { kind: "pass" }) : picked;
+      if (current.hang) return;
       const lookup = LOOKUPS.includes(tool);
       const gate = tool === "plan_diagnostics" || lookup ? "proposal" : (body.gate_context === "proposal" ? "proposal" : "tool-execution");
       const chosen = current.only && current.only !== tool ? { kind: "pass" } : current;

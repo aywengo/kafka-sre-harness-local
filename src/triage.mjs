@@ -1,14 +1,37 @@
 import { ensureReachable } from "./connect.mjs";
+import { abstentionLine, bareAbstentionLine, citedLine } from "./evidence.mjs";
+import { collectEvidence } from "./evidence-lookup.mjs";
 import { collectDisk } from "./disk.mjs";
 import { checkParts, KUBECTL_PARTS } from "./checks.mjs";
 import { collectCluster, collectObserved } from "./k8s.mjs";
 import { probeRegistry } from "./registry.mjs";
-import { summarizeWithRepair } from "./llm.mjs";
+import { summarizeWithRepair, TRIAGE_SYSTEM_PROMPT } from "./llm.mjs";
 import { classifyPlaybook, findingsFrom, renderReport } from "./report.mjs";
 import { applyVerifierToReport, reviewVisibleText } from "./verifier-proposals.mjs";
 import { requireMaxRetries } from "./verifier-repair.mjs";
 import { resolveTimeout } from "./verifier.mjs";
 import { resolveCluster } from "./clusters.mjs";
+
+// What the model may see of the evidence. Overlay text (title, conditions,
+// source path) never leaves the machine through the model call: an overlay
+// record is left out, and an overlay precondition is only the bare sentence
+// with its collector id. One with no collector is left out. The report file
+// stays local and holds all of it.
+export function evidencePacketLines(evidence) {
+  const overlayPaths = new Set(evidence.cited.filter((record) => record.provenance === "org-overlay").map((record) => record.source.path));
+  const cited = evidence.cited.filter((record) => record.provenance !== "org-overlay").map(citedLine);
+  const missing = [];
+  for (const item of evidence.preconditions) {
+    const line = overlayPaths.has(item.from) ? bareAbstentionLine(item) : abstentionLine(item);
+    if (line && !missing.includes(line)) missing.push(line);
+  }
+  return [
+    "Cited:",
+    ...(cited.length ? cited.map((line) => `- ${line}`) : ["- None."]),
+    "Preconditions not observed:",
+    ...(missing.length ? missing.map((line) => `- ${line}`) : ["- None."]),
+  ];
+}
 
 export async function triage(incident, options) {
   // An out-of-range --max-retries or environment value is refused before the
@@ -80,6 +103,15 @@ export async function triage(incident, options) {
   }
 
   const findings = findingsFrom(observed);
+
+  // Only with --cite: ask the loopback verifier what it can cite. It works with
+  // --no-llm too. Whatever it could not read goes under Not checked.
+  const verifierOptions = { baseUrl: options.verifierUrl, timeoutMs: options.verifierTimeoutMs, fetchImpl: options.verifierFetch };
+  const evidence = options.cite
+    ? await collectEvidence({ playbook, findings, symptom: incident.symptom }, verifierOptions)
+    : null;
+  if (evidence) gaps.push(...evidence.gaps);
+
   const packet = [
     `Cluster: ${scoped.name}`,
     `Namespace: ${scoped.namespace}`,
@@ -89,6 +121,7 @@ export async function triage(incident, options) {
     ...observed.map((line) => `- ${line}`),
     "Gaps:",
     ...gaps.map((line) => `- ${line}`),
+    ...(evidence ? evidencePacketLines(evidence) : []),
   ].join("\n");
 
   // Without --no-llm the model answer is checked, and a block the verifier asks
@@ -102,8 +135,7 @@ export async function triage(incident, options) {
     model = { used: false, text: "", reason: "Skipped with --no-llm." };
   } else {
     const timeoutMs = resolveTimeout({ timeoutMs: options.verifierTimeoutMs });
-    const verifierOptions = { baseUrl: options.verifierUrl, timeoutMs: options.verifierTimeoutMs, fetchImpl: options.verifierFetch };
-    const answered = await summarizeWithRepair(packet, options.llm ?? {}, {
+    const answered = await summarizeWithRepair(packet, { ...(options.llm ?? {}), defaultSystemPrompt: TRIAGE_SYSTEM_PROMPT }, {
       maxRetries,
       timeoutMs,
       review: (text) => reviewVisibleText(text, { ...verifierOptions, strip: true, gateContext: "proposal" }),
@@ -126,6 +158,12 @@ export async function triage(incident, options) {
     gaps,
     model,
   };
+  if (evidence) {
+    report.evidenceAsked = true;
+    report.cited = evidence.cited;
+    report.abstentions = [...new Set(evidence.preconditions.map(abstentionLine))];
+    report.rootCauses = evidence.rootCauses;
+  }
   // The model text is already reviewed. Only the proposals are left, so a
   // report with no model text goes through the same call as before.
   const reviewed = await applyVerifierToReport({ ...report, model: { ...model, used: false } }, {
