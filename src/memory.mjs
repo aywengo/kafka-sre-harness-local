@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import { access, appendFile, mkdir, readdir, readFile, rename, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { summarize } from "./llm.mjs";
-import { redactSecrets } from "./scrub.mjs";
+import { redactSecrets, scrubText } from "./scrub.mjs";
 import { tidyBriefText } from "./style.mjs";
 import { dayBounds, formatWarsaw, isDay, warsawDay } from "./time.mjs";
 
@@ -41,9 +41,10 @@ const ROOT_INDEX = {
 // redactSecrets lives in scrub.mjs, a leaf module, so k8s.mjs can use it too.
 export { redactSecrets };
 
-// For the short single-line fields of the logs: redacted, and cut at 400.
+// For the short single-line fields of the logs: scrubbed by shape (flags, name=value,
+// Authorization and Bearer values), and cut at 400.
 export function scrub(value) {
-  return redactSecrets(value).slice(0, 400);
+  return scrubText(value).slice(0, 400);
 }
 
 // Free text a person writes (a note, a flag's detail) is allowed to be longer

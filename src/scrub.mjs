@@ -24,6 +24,15 @@ const SECRET_PAIR = /\b((?:password|passwd|secret|token|api[_-]?key|private[_-]?
 const AUTH_HEADER = /\b(authorization["']?\s*[:=]\s*["']?)(?:bearer\s+|basic\s+)?[^\s"',;]+/gi;
 const BEARER = /\b(bearer\s+)[A-Za-z0-9._~+/=-]{8,}/gi;
 
+// A flag whose name holds a credential word and that is followed by a value,
+// as --token VALUE, --token=VALUE or --password VALUE. The value is not looked
+// at. A flag with no credential word in its name, like --tail 5, is not caught.
+const CREDENTIAL_FLAG = /(?:^|\s)--?[A-Za-z0-9_.-]*(?:token|password|passwd|secret|credential|passphrase|api[_-]?key|apikey|private[_-]?key|bearer|authorization)[A-Za-z0-9_.-]*(?:=|\s+)\S/i;
+
+export function holdsCredentialFlag(text) {
+  return CREDENTIAL_FLAG.test(String(text ?? ""));
+}
+
 export function scrubText(text) {
   return redactSecrets(text)
     .replace(AUTH_HEADER, "$1[redacted]")

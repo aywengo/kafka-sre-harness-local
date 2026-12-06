@@ -12,6 +12,7 @@ import {
   localRefusal,
   verdictOf,
 } from "./verifier.mjs";
+import { holdsCredentialFlag } from "./scrub.mjs";
 import { looksOpaque, requiredReadOnlyCheck, safeFindings } from "./verifier-repair.mjs";
 
 const REASON_VERDICTS = new Set(["pass", "repair", "block", "escalate"]);
@@ -122,7 +123,7 @@ function scopeFromKeys(config) {
 // is not that quarantine.
 export function proposalsAreQuarantined(text) {
   const source = typeof text === "string" ? text : "";
-  if (holdsCredential(source) || MARKER_IN(source)) return false;
+  if (holdsCredential(source) || holdsCredentialFlag(source) || MARKER_IN(source)) return false;
   if (/verified and safe to run|safe to run/i.test(source)) return false;
   const spans = findProposals(source);
   if (spans.length === 0) return false;
@@ -155,7 +156,7 @@ function scrubClaims(text) {
 async function reviewOne(span, options) {
   const gateContext = "proposal";
   if (span.kind === "command") {
-    if (holdsCredential(span.text)) return summaryOf(credentialEnvelope("check_command", gateContext));
+    if (holdsCredential(span.text) || holdsCredentialFlag(span.text)) return summaryOf(credentialEnvelope("check_command", gateContext));
     const review = await verifyGatedCommand(span.text, { ...options, gateContext });
     if (!review.checked) return summaryOf(localRefusal("check_command", gateContext, "config-unreadable", "ksre:violation-category/missing-precondition"));
     return review;

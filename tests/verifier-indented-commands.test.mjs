@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { proposalsAreQuarantined, reviewVisibleText } from "../src/verifier-proposals.mjs";
+import { startFixture } from "./verifier-fixture.mjs";
 
 const CMD = "kubectl delete kafkatopic orders -n kafka";
 // Nothing listens here, so every check is not a pass and the block is quarantined.
@@ -42,6 +43,45 @@ for (const [name, line] of Object.entries(SHAPES)) {
     assert.match(reviewed.text, /Tell me what it prints\./);
   });
 }
+
+const FLAG_MARK = "SYNTHETIC-SECRET-MARKER-flag01";
+const FLAG_COMMANDS = {
+  "token with a space": `kubectl --token ${FLAG_MARK} get pods`,
+  "token with equals": `kubectl --token=${FLAG_MARK} get pods`,
+  "password on a Kafka tool": `kafka-topics.sh --bootstrap-server x:9092 --list --password ${FLAG_MARK}`,
+};
+
+for (const [name, command] of Object.entries(FLAG_COMMANDS)) {
+  for (const [place, reply] of [["a bare line", `Try this.\n\n${command}\n`], ["a bash fence", `Try this.\n\n\`\`\`bash\n${command}\n\`\`\`\n`]]) {
+    test(`a credential flag (${name}) in ${place} is refused and never sent`, async () => {
+      const fixture = await startFixture({ kind: "pass" });
+      try {
+        const reviewed = await reviewVisibleText(reply, { baseUrl: fixture.url, timeoutMs: 1000, strip: true });
+        assert.equal(fixture.requests.length, 0, "nothing was sent");
+        assert.equal(reviewed.verified, false);
+        assert.equal(reviewed.checks.length, 1);
+        assert.ok(reviewed.checks[0].rules.includes("ksre:forbidden-operation/credential-in-arguments"));
+        assert.equal(reviewed.text.includes(FLAG_MARK), false, "no marker");
+        assert.equal(reviewed.text.includes(command), false, "no command");
+        assert.equal(reviewed.text.includes(SENTENCE), true, "the banner is there");
+        assert.equal(proposalsAreQuarantined(reply), false, "the reply is not the quarantine");
+      } finally {
+        await fixture.close();
+      }
+    });
+  }
+}
+
+test("a command with no credential flag is still sent and passes", async () => {
+  const fixture = await startFixture({ kind: "pass" });
+  try {
+    const reviewed = await reviewVisibleText("Try this.\n\nkubectl get pods -n kafka --tail 5\n", { baseUrl: fixture.url, timeoutMs: 1000, strip: true });
+    assert.ok(fixture.requests.length > 0, "the verifier was asked");
+    assert.equal(reviewed.verified, true);
+  } finally {
+    await fixture.close();
+  }
+});
 
 test("without strip the command is kept after the banner, and the result still counts as quarantined", async () => {
   const reviewed = await reviewVisibleText(`Step one.\n\n  sudo ${CMD}\n`, { ...OPTIONS, strip: false });

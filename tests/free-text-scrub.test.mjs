@@ -1,14 +1,14 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import { mkdtemp, readdir, readFile, writeFile } from "node:fs/promises";
+import { mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 import { loadJson } from "../src/clusters.mjs";
-import { redactSecrets } from "../src/memory.mjs";
+import { appendAction, redactSecrets } from "../src/memory.mjs";
 import { collectCluster, rootCauseOf, summarizeEvents, summarizeKafka, summarizeKafkaConnect, summarizeKafkaConnector } from "../src/k8s.mjs";
-import { scrubText } from "../src/scrub.mjs";
+import { holdsCredentialFlag, scrubText } from "../src/scrub.mjs";
 import { triage } from "../src/triage.mjs";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
@@ -207,4 +207,28 @@ test("the CLI prints and writes none of the five synthetic secrets", async () =>
   const remembered = await readTree(memory);
   assert.ok(remembered.length > 0, "the memory has a log");
   assert.equal(remembered.includes(MARK), false, "memory");
+});
+
+test("an action log summary keeps no credential in a flag, a name: value pair or an Authorization header", async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), "ksre-action-scrub-"));
+  try {
+    const summary = `allow helm upgrade demo chart --set auth.password=${MARK}-x token: ${MARK}-y Authorization: Bearer ${MARK}-zzzzzzzz -n kafka`;
+    await appendAction(dir, { kind: "gate", source: "cli", environment: "ro", summary }, new Date("2026-12-06T08:00:00Z"));
+    const written = await readTree(dir);
+    assert.ok(written.length > 0, "the action log was written");
+    assert.equal(written.includes(MARK), false, "no marker is kept");
+    assert.match(written, /allow helm upgrade demo chart/);
+    assert.match(written, /-n kafka/);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("holdsCredentialFlag sees a credential flag with a value and leaves other flags alone", () => {
+  for (const text of ["kubectl --token abc get pods", "kubectl --token=abc get pods", "kafka-topics.sh --list --password abc", "tool -api-key=abc", "tool --client-secret abc", "tool --Authorization abc"]) {
+    assert.equal(holdsCredentialFlag(text), true, text);
+  }
+  for (const text of ["kubectl get pods --tail 5", "kubectl get pods -n kafka", "kafka-topics.sh --bootstrap-server x:9092 --list", "kubectl get secret", "kubectl --token"]) {
+    assert.equal(holdsCredentialFlag(text), false, text);
+  }
 });
