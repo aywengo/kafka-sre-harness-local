@@ -207,3 +207,18 @@ test("a runbook that starts with a front matter block passes the validator and i
   assert.match(match.stdout, /A thing broke/);
   assert.match(match.stdout, /kubectl --context CONTEXT/);
 });
+
+test("front matter is skipped as one block: a comment is not the title, a URL is no problem, an unclosed block is", () => {
+  const withComment = ["---", "# a comment, not the title", "conditions:", "  - See https://example.com/page for the cause", "---", ""].join("\n");
+  const parsed = parseRunbook(`${withComment}${GOOD}`);
+  assert.equal(parsed.title, "A thing broke");
+  assert.deepEqual(parsed.problems, []);
+
+  const unclosed = parseRunbook(`---\ntitle: never closed\n\n${GOOD}`);
+  assert.deepEqual(unclosed.problems, ["The front matter opens with '---' but never closes with a line of '---'."]);
+
+  // Only a block on the very first line counts, and a runbook without one is unchanged.
+  assert.deepEqual(parseRunbook(GOOD).problems, []);
+  assert.equal(parseRunbook(`\n${withComment}${GOOD}`).title, "a comment, not the title", "a block that is not first is not skipped");
+  assert.equal(parseRunbook(GOOD).title, "A thing broke");
+});

@@ -49,8 +49,16 @@ function kindOf(command) {
 // A runbook, read: its parts, and every way it breaks the format. `problems` is
 // empty for a runbook that is fit to publish or to follow.
 export function parseRunbook(markdown) {
-  const text = String(markdown ?? "");
   const problems = [];
+  // One leading front matter block (the verifier reads it) is not part of the
+  // runbook. Its lines are blanked, not removed, so positions stay the file's.
+  let text = String(markdown ?? "");
+  const rows = text.split("\n");
+  if (rows[0] === "---") {
+    const close = rows.indexOf("---", 1);
+    if (close === -1) problems.push("The front matter opens with '---' but never closes with a line of '---'.");
+    else text = [...rows.slice(0, close + 1).map(() => ""), ...rows.slice(close + 1)].join("\n");
+  }
   const title = /^# (.+)$/m.exec(text)?.[1]?.trim() ?? "";
   if (!title) problems.push("It needs a title: a first line starting with '# '.");
 
