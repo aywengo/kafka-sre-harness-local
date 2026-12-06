@@ -1379,7 +1379,8 @@ function targetOf(resolved) {
 
 // ---- who owns the resource? -------------------------------------------------------------------------
 
-const PVC_KINDS = new Set(["pvc", "pvcs", "persistentvolumeclaim", "persistentvolumeclaims"]);
+// Exported read-only for the proposal mode, which reads the same kinds out of a manifest.
+export const PVC_KINDS = new Set(["pvc", "pvcs", "persistentvolumeclaim", "persistentvolumeclaims"]);
 
 // Strimzi custom resources that normally live in Git, with their plurals and short names.
 const STRIMZI_CR_KINDS = new Set([
@@ -1395,7 +1396,7 @@ const STRIMZI_CR_KINDS = new Set([
   "kb",
 ]);
 
-const WORKLOAD_KINDS = new Set(["statefulset", "statefulsets", "sts", "strimzipodset", "strimzipodsets", "sps"]);
+export const WORKLOAD_KINDS = new Set(["statefulset", "statefulsets", "sts", "strimzipodset", "strimzipodsets", "sps"]);
 
 const GITOPS_VERBS = new Set(["edit", "patch", "apply", "replace", "delete", "scale", "set"]);
 const WORKLOAD_VERBS = new Set(["delete", "patch", "edit", "scale", "apply", "replace", "set", "rollout"]);

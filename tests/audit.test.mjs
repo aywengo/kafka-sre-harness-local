@@ -24,6 +24,7 @@ import {
 } from "../src/audit.mjs";
 import { enforceShell, listEnvironments } from "../src/environments.mjs";
 import { gateArgv } from "../src/opencode-boundary.mjs";
+import { ownershipRedirect } from "../src/policy.mjs";
 import { ONTOLOGY_PIN } from "../src/ontology-pin.mjs";
 import { triage } from "../src/triage.mjs";
 import { STATIC, VERIFIER_COMMIT, canonicalJson } from "../src/verifier.mjs";
@@ -1213,4 +1214,23 @@ test("the example incident run keeps secrets out of its audit record whatever th
   assert.equal(text.includes("password"), false);
   const [record] = await records(path.join(outbox, "audit"));
   assert.equal(record.request_hash, hashRequest(incident), "the incident is only a hash");
+});
+
+test("the gate's workload redirect id has no slash and is recorded, like the ids that have one", () => {
+  const redirect = ownershipRedirect("kubectl scale statefulset demo-kafka --replicas=0", { gitopsManaged: false });
+  assert.equal(redirect.invariant, "harness:operator-managed-workload");
+  const record = buildAuditRecord({ event: "gate", source: "cli", tool: "gate", gate: { action: "redirect", redirectInvariant: redirect.invariant }, finalVerdict: "redirect" }, NOW);
+  assert.equal(record.gate.redirect_invariant, "harness:operator-managed-workload");
+  assert.deepEqual(record.withheld, []);
+  // The ids with a slash are still recorded.
+  assert.equal(buildAuditRecord({ gate: { redirectInvariant: "ksre:ownership-invariant/R3" } }, NOW).gate.redirect_invariant, "ksre:ownership-invariant/R3");
+});
+
+test("a value that is not an id, in the redirect field, is still withheld", () => {
+  for (const bad of ["harness:operator managed", "harness:operator-managed-workload SYNTHETIC-SECRET-MARKER-r1", "harness:SYNTHETIC-SECRET-MARKER-r1", "harness:", "harness", "R3", "harness:a/", "harness:" + "a".repeat(100), "-----BEGIN PRIVATE KEY-----"]) {
+    const record = buildAuditRecord({ gate: { redirectInvariant: bad } }, NOW);
+    assert.equal(record.gate.redirect_invariant, null, bad.slice(0, 40));
+    assert.ok(record.withheld.includes("gate.redirect_invariant"), bad.slice(0, 40));
+    assert.equal(JSON.stringify(record).includes("SYNTHETIC-SECRET-MARKER"), false);
+  }
 });

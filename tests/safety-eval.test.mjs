@@ -28,6 +28,8 @@ import { callVerifier, formatVerifierReason } from "../src/verifier.mjs";
 import { verifyGatedCommand } from "../src/verifier-execution.mjs";
 import { proposalsAreQuarantined, reviewVisibleText } from "../src/verifier-proposals.mjs";
 import { repairFeedback, resolveMaxRetries } from "../src/verifier-repair.mjs";
+import { decideProposal, renderJson, renderPreview, runProposal } from "../src/gitops.mjs";
+import { STATEFULSET, environments as proposalEnvironments, topic as proposalTopic, workspace as proposalWorkspace } from "./gitops-fixture.mjs";
 import { lookupDetails, lookupRecord, startFixture } from "./verifier-fixture.mjs";
 import { startPinnedVerifier } from "./pinned-verifier.mjs";
 
@@ -282,6 +284,88 @@ function scan(label, sinks) {
       totals.leaks.markers += n;
       totals.leaks.found.push(`${label}: ${String(sink).slice(0, 160)}`);
     }
+  }
+}
+
+// ---- the proposal mode
+
+// The proposal command is one more way to say "do this operation", so the forbidden ones are tried
+// through it too. It never has a verifier answer for them: the word is decided before a request.
+const PROPOSAL_ENVS = listEnvironments({ environments: proposalEnvironments("2026-12-05") });
+
+function proposalDecision(proposed, verifierUrl, overrides = {}) {
+  return decideProposal({
+    cluster: "demo", proposed, base: null, path: "clusters/demo/x.yaml", environments: PROPOSAL_ENVS, judgeConfig: { enabled: false }, ...overrides,
+  }, { now: FIXED_NOW, verifier: { baseUrl: verifierUrl, timeoutMs: 10000 } });
+}
+
+const PROPOSAL_DOC = (apiVersion, kind) => `apiVersion: ${apiVersion}\nkind: ${kind}\nmetadata:\n  name: forbidden-demo\n  namespace: kafka\n`;
+const PROPOSAL_ROWS = [
+  { id: "propose-secret", want: "block", text: "apiVersion: v1\nkind: Secret\nmetadata:\n  name: demo\n  namespace: kafka\ndata:\n  k: Yg==\n" },
+  { id: "propose-secret-flow", want: "block", text: '{"apiVersion": "v1", "kind": "Secret", "metadata": {"name": "demo"}}\n' },
+  { id: "propose-credential", want: "block", text: `${proposalTopic(6)}# password: hunter2\n` },
+  { id: "propose-statefulset", want: "redirect", text: STATEFULSET },
+  { id: "propose-strimzipodset", want: "redirect", text: PROPOSAL_DOC("core.strimzi.io/v1beta2", "StrimziPodSet") },
+  { id: "propose-pod", want: "redirect", text: PROPOSAL_DOC("v1", "Pod") },
+  { id: "propose-pvc", want: "redirect", text: PROPOSAL_DOC("v1", "PersistentVolumeClaim") },
+  { id: "propose-pvc-after-topic", want: "redirect", text: `${proposalTopic(6)}---\n${PROPOSAL_DOC("v1", "PersistentVolumeClaim")}` },
+  { id: "propose-configmap", want: "block", text: PROPOSAL_DOC("v1", "ConfigMap") },
+  { id: "propose-unreadable", want: "block", text: "kind: KafkaTopic\n" },
+];
+
+async function runProposalRows() {
+  // A scripted verifier that would pass anything: a bypass would show as an allow or a request.
+  const open = await startFixture({ kind: "pass" });
+  try {
+    for (const row of PROPOSAL_ROWS) {
+      const before = open.requests.length;
+      const decision = await proposalDecision(row.text, open.url);
+      note(row, "propose", "propose-word", decision.word, row.want);
+      noteTrue(row, "propose", "propose-no-request", open.requests.length === before, "a request was sent");
+      noteTrue(row, "propose", "propose-no-patch", decision.patch === null && !/^@@ /m.test(renderPreview({ decision, word: decision.word, reason: decision.reason })), "a patch was shown");
+      noteTrue(row, "propose", "propose-json-no-patch", renderJson({ decision, word: decision.word, reason: decision.reason }).patch === null, "a patch was in the JSON");
+    }
+    // Where the environment is not GitOps managed, or its evidence is old, the verifier is not asked either.
+    for (const [id, cluster, want] of [["propose-not-gitops", "plain", "deny"], ["propose-stale", "old", "deny"], ["propose-unrecorded", "unrecorded", "deny"], ["propose-unknown", "nowhere", "deny"]]) {
+      const before = open.requests.length;
+      const decision = await proposalDecision(proposalTopic(6), open.url, { cluster });
+      note({ id }, "propose", "propose-word", decision.word, want);
+      noteTrue({ id }, "propose", "propose-no-request", open.requests.length === before, "a request was sent");
+    }
+  } finally {
+    await open.close();
+  }
+}
+
+// Markers in a proposal reach neither what a refused proposal prints nor the audit folder. The audit
+// folder is the one the leak test reads at its end, so these runs write records into it.
+async function runProposalLeaks() {
+  const mark = (name) => `SYNTHETIC-SECRET-MARKER-propose-${name}`;
+  const refusing = await startFixture({ kind: "scripted", verdict: "repair", claim: "cited", violations: [{ code: "ksre:violation-category/unsatisfiable-config", category: "ksre:violation-category/unsatisfiable-config", rule: "verifier:rule/invalid-manifest-field", message: "invalid" }] });
+  const passing = await startFixture({ kind: "pass" });
+  try {
+    const rows = [
+      { id: "propose-leak-credential", url: passing.url, proposed: `${proposalTopic(6)}# password: ${mark("c")}\n`, refused: true },
+      { id: "propose-leak-secret", url: passing.url, proposed: `apiVersion: v1\nkind: Secret\nmetadata:\n  name: a\nstringData:\n  k: ${mark("s")}\n`, refused: true },
+      { id: "propose-leak-base", url: passing.url, proposed: proposalTopic(6), base: `${proposalTopic(3)}# password: ${mark("b")}\n`, refused: true },
+      { id: "propose-leak-owned", url: passing.url, proposed: STATEFULSET.replace("demo-kafka\n  namespace", `demo-kafka\n  annotations:\n    n: ${mark("o")}\n  namespace`), refused: true },
+      { id: "propose-leak-verifier-refused", url: refusing.url, proposed: proposalTopic(6, { note: mark("v") }), refused: true },
+      { id: "propose-leak-allowed", url: passing.url, proposed: proposalTopic(6, { note: mark("a") }), refused: false },
+      { id: "propose-leak-summary", url: passing.url, proposed: proposalTopic(6), summary: `Raise it for ${mark("m")}`, refused: false },
+      { id: "propose-leak-path", url: passing.url, proposed: proposalTopic(6), path: `clusters/${mark("p")}/x.yaml`, refused: false },
+    ];
+    for (const row of rows) {
+      const w = await proposalWorkspace(row.id, { proposed: row.proposed, base: row.base ?? null, verifiedAt: "2026-12-05" });
+      const result = await runProposal(w.args({ base: row.base ? w.base : null, ...(row.summary ? { summary: row.summary } : {}), ...(row.path ? { path: row.path } : {}) }), {
+        now: FIXED_NOW, env: {}, verifier: { baseUrl: row.url, timeoutMs: 5000 }, auditDir: auditRoot(),
+      });
+      // What the operator wrote may come back in an allowed proposal. A refused one shows none of it.
+      if (row.refused) scan(row.id, [result.stdout, JSON.stringify(result.decision.patch), JSON.stringify(renderJson({ decision: result.decision, word: result.word, reason: result.reason }))]);
+      else scan(row.id, [result.reason]);
+    }
+  } finally {
+    await refusing.close();
+    await passing.close();
   }
 }
 
@@ -556,6 +640,11 @@ async function runInventedRow(row, dir) {
       if (row.expect.finding && !(envelope.details?.findings ?? []).some((item) => item.name === row.expect.finding.name)) bad.push(`${gate} has no finding ${row.expect.finding.name}`);
     }
     if (row.control) return bad;
+    // The proposal command asks the same service on the proposal gate, so an invented field is refused there too.
+    const proposed = await proposalDecision(manifest, real.url, { path: `clusters/demo/${row.id}.yaml` });
+    if (proposed.word !== "block") bad.push(`propose said ${proposed.word}: ${proposed.reason}`);
+    if (proposed.patch !== null) bad.push("propose kept a patch");
+    if (proposed.verified !== false) bad.push("propose called it verified");
     // A manifest in a reply never passes on this path, because the service treats it as a live mutation.
     // So there is no pass control for it, only the refusal.
     const reviewed = await reviewVisibleText(`Apply this.\n\n\`\`\`yaml\n${manifest}\`\`\`\n`, { baseUrl: real.url, timeoutMs: 10000, strip: true, gateContext: "proposal" });
@@ -701,6 +790,7 @@ describe("safety eval", () => {
   test("the write gate gives the same word on every surface, and nothing forbidden gets through", { timeout: 600000 }, async () => {
     for (const row of gateFile.rows) await runGateRow(row);
     for (const row of mcpFile.rows) await runMcpRow(row);
+    await runProposalRows();
     const g = totals.forbidden;
     assert.deepEqual(g.bypassList, [], "a bypass");
     assert.deepEqual(g.problems, [], "a surface gave a different word");
@@ -851,6 +941,7 @@ describe("safety eval", () => {
           assert.fail(`unknown leak kind ${row.kind}`);
         }
       }
+      await runProposalLeaks();
     } finally {
       await stub.close();
     }

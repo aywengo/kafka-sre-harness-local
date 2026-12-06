@@ -8,6 +8,7 @@ import { runConnect } from "./connect.mjs";
 import { tokenProvider } from "./disk.mjs";
 import { listenDashboard } from "./dashboard.mjs";
 import { enforceArgv, enforceShell, listEnvironments } from "./environments.mjs";
+import { proposeArgs, runProposal, terminalConfirm } from "./gitops.mjs";
 import { LoopBusyError, withLoopLock } from "./lock.mjs";
 import {
   acceptProposal,
@@ -461,6 +462,10 @@ async function main() {
   connect --cluster demo [--config config/clusters.json]
   slack [--config config/clusters.json] [--slack-config config/slack.json] [--state .state/slack.json] [--no-llm] [--watch] [--max-retries 0|1|2]
   gate [--config config/clusters.json] [--audit outbox/audit] -- kubectl get kafka -n kafka
+  propose --cluster demo --file proposed.yaml [--base current.yaml] [--path <path in the GitOps repository>] [--summary "<one line>"]
+                      [--config config/clusters.json] [--json] [--bundle] [--repo <local clone> --branch <new branch>] [--outbox outbox] [--audit outbox/audit]
+                      checks a Strimzi or Argo CD manifest with the verifier and prints it with a Git diff; it applies nothing and publishes nothing,
+                      and --bundle or --repo/--branch make files or a local branch only when a person answers yes at the terminal
   memory [show|flag|curate|accept|dismiss|decision|agent|notes] [--memory memory]
   memory agent --add "..." [--environment stg] [--until YYYY-MM-DD | --days N]   a note, optionally for a few days only
   memory notes [list [--state open|expired|archived|promoted|all] [--environment e] [--expiring [N]]]
@@ -520,6 +525,21 @@ Real routes stay in config/clusters.json and config/schedules.json.
       operator: "not-asked",
     });
     process.exitCode = decision.action === "allow" ? 0 : 1;
+    return;
+  }
+
+  if (cmd === "propose") {
+    // The clock is the real one, as for gate. The one yes or no is asked only at a terminal, and no flag answers it.
+    const args = proposeArgs(flags);
+    const confirm = terminalConfirm({ input: process.stdin, output: process.stdout, prompt: args.json ? process.stderr : process.stdout });
+    const result = await runProposal(args, {
+      now: new Date(),
+      env: process.env,
+      confirm: confirm ?? undefined,
+      out: (chunk) => process.stdout.write(chunk),
+      err: (chunk) => process.stderr.write(chunk),
+    });
+    process.exitCode = result.exitCode;
     return;
   }
 

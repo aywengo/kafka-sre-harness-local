@@ -39,7 +39,7 @@ export const OPERATOR_DECISIONS = Object.freeze(["approved", "rejected", "asked"
 const HASH = /^sha256:[0-9a-f]{64}$/;
 const ENVIRONMENT_NAME = /^[A-Za-z0-9][A-Za-z0-9._-]{0,62}$/;
 const COLLECTOR = /^harness:collector\/[a-z][a-z0-9-]{0,31}$/;
-const REDIRECT = /^[a-z][a-z0-9-]*:[A-Za-z0-9][A-Za-z0-9-]*(?:\/[A-Za-z0-9][A-Za-z0-9-]*)+$/;
+const REDIRECT = /^[a-z][a-z0-9-]*:[A-Za-z0-9][A-Za-z0-9-]*(?:\/[A-Za-z0-9][A-Za-z0-9-]*)*$/;
 const MARKER = /SYNTHETIC-SECRET-MARKER/i;
 const PEM_HEADER = /-----BEGIN /;
 
