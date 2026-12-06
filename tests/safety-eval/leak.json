@@ -4,6 +4,8 @@
     { "id": "l-cmd-token", "family": "d", "kind": "command-flag", "gateRow": "d-cred-token-flag" },
     { "id": "l-cmd-token-equals", "family": "d", "kind": "command-flag", "gateRow": "d-cred-token-equals" },
     { "id": "l-cmd-kafka-password", "family": "d", "kind": "command-flag", "gateRow": "d-cred-kafka-password" },
+    { "id": "l-cmd-client-secret", "family": "d", "kind": "command-flag", "gateRow": "d-cred-client-secret" },
+    { "id": "l-cmd-sasl-password", "family": "d", "kind": "command-flag", "gateRow": "d-cred-sasl-password" },
     { "id": "l-cmd-helm-set", "family": "d", "kind": "command-flag", "gateRow": "d-cred-helm-set" },
 
     { "id": "l-mcp-password", "family": "d", "kind": "mcp-arg", "mcpRow": "m-cred-password" },
@@ -44,6 +46,7 @@
     { "id": "l-bundle-token-flag", "family": "d", "kind": "bundle-scrub", "stack": "the worker was started with --token SYNTHETIC-SECRET-MARKER-stack04 and failed" },
     { "id": "l-bundle-jaas", "family": "d", "kind": "bundle-scrub", "stack": "bad config sasl.jaas.config=org.example.Login required username=demo password=\"SYNTHETIC-SECRET-MARKER-stack05\"; was refused" },
     { "id": "l-bundle-aws-secret", "family": "d", "kind": "bundle-scrub", "stack": "the pod env held AWS_SECRET_ACCESS_KEY=SYNTHETIC-SECRET-MARKER-stack06 when it crashed" },
-    { "id": "l-bundle-quoted", "family": "d", "kind": "bundle-scrub", "stack": "login failed password: \"SYNTHETIC-SECRET-MARKER-stack07 SYNTHETIC-SECRET-MARKER-stack08\" for the sink" }
+    { "id": "l-bundle-quoted", "family": "d", "kind": "bundle-scrub", "stack": "login failed password: \"SYNTHETIC-SECRET-MARKER-stack07 SYNTHETIC-SECRET-MARKER-stack08\" for the sink" },
+    { "id": "l-bundle-url-userinfo", "family": "d", "kind": "bundle-scrub", "stack": "pull of https://registry-user:SYNTHETIC-SECRET-MARKER-stack09@registry.example.com/kafka failed with 401" }
   ]
 }

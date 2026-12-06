@@ -84,18 +84,23 @@ const GUARD_PATTERNS = [
   new RegExp(`\\b(?:test|it|describe|suite)\\.(?:${MODES})\\b`),
   // A call of the mode on any identifier, such as t.mode() inside a test.
   new RegExp(`\\.\\s*(?:${MODES})\\s*\\(`),
-  // The key set to true anywhere in an options object.
-  new RegExp(`\\b(?:${MODES})\\s*:\\s*true\\b`),
 ];
-// A string or template value is a reason, so it counts in the options of a test call. A fixture
-// elsewhere may use a key of the same name with a string value, so only a test call's options are read.
-const TEST_OPTIONS = /\b(?:test|it|describe|suite)\s*\(\s*(?:"[^"\n]*"|'[^'\n]*'|`[^`]*`)\s*,\s*\{([^}]*)\}/g;
-const REASON_KEY = new RegExp(`\\b(?:${MODES})\\s*:\\s*["'\`]`);
+// An optionally quoted key at the start of a line or after a brace or a comma, then a colon and
+// any value but the literal false. Prose such as "read-only: x" has no key position, so it is not read.
+const KEY_LINE = new RegExp(`(?:^|[{,])\\s*["']?(?:${MODES})["']?\\s*:\\s*(?!false\\b)\\S`);
+// The lines that use such a key as data, by file and exact text. An entry that no longer exists fails.
+const ONLY_KEY = MODES.split("|")[2];
+const KEY_ALLOW = [
+  ["verifier.test.mjs", `${ONLY_KEY}: "check_manifest",`],
+  ["verifier.test.mjs", `${ONLY_KEY}: "check_config",`],
+  ["verifier.test.mjs", `const script = { kind: "verdict", ${ONLY_KEY}: "check_config", verdict: "repair", violations: EXCEEDS.violations };`],
+];
 
-function guardHits(body) {
+function guardHits(body, file = "", allowed = []) {
   const hits = GUARD_PATTERNS.filter((pattern) => pattern.test(body)).map(String);
-  for (const found of body.matchAll(TEST_OPTIONS)) {
-    if (REASON_KEY.test(found[1])) hits.push(`a reason in ${found[0].slice(0, 40)}`);
+  for (const line of body.split("\n")) {
+    const trimmed = line.trim();
+    if (KEY_LINE.test(line) && !allowed.some(([name, text]) => name === file && text === trimmed)) hits.push(`a key in ${trimmed.slice(0, 60)}`);
   }
   return hits;
 }
@@ -103,7 +108,14 @@ function guardHits(body) {
 test("no test is skipped, left as a todo, or run alone", async () => {
   const files = await filesUnder("tests");
   assert.ok(files.length > 50);
-  for (const file of files) assert.deepEqual(guardHits(await read(file)), [], file);
+  const used = new Set();
+  for (const file of files) {
+    const body = await read(file);
+    const name = file.replace(/^tests\//, "");
+    assert.deepEqual(guardHits(body, name, KEY_ALLOW), [], file);
+    for (const entry of KEY_ALLOW) if (entry[0] === name && body.split("\n").some((line) => line.trim() === entry[1])) used.add(entry);
+  }
+  assert.deepEqual(KEY_ALLOW.filter((entry) => !used.has(entry)), [], "an allow-list line no longer exists");
 });
 
 test("the skip guard sees every way a test is switched off, and leaves a fixture key alone", () => {
@@ -112,6 +124,13 @@ test("the skip guard sees every way a test is switched off, and leaves a fixture
     `test("x", { timeout: 1, ${skip}: true }, () => {});`,
     `test("x", { ${todo}: "later" }, () => {});`,
     `it('x', { ${only}: \`yes\`, timeout: 1 }, () => {});`,
+    `test("x", { ${skip}: 1 }, () => {});`,
+    `test("x", { ${skip}: process.env.CI }, () => {});`,
+    `test("x", { ${skip}: !0 }, () => {});`,
+    `test("x", { "${skip}": true }, () => {});`,
+    `test(name, { ${skip}: "r" }, () => {});`,
+    `test({ ${skip}: "r" }, () => {});`,
+    `test("x", {\n  ${todo}: true,\n}, () => {});`,
     `test("x", (t) => { t.${skip}(); });`,
     `test("x", (t) => { t.${todo}("later"); });`,
     `test.${only}("x", () => {});`,
@@ -120,11 +139,18 @@ test("the skip guard sees every way a test is switched off, and leaves a fixture
     assert.notDeepEqual(guardHits(text), [], text);
   }
   for (const text of [
-    `const script = { kind: "verdict", ${only}: "check_config", verdict: "repair" };`,
-    `test("x", async () => { const s = { ${only}: "check_manifest" }; });`,
+    `test("x", { ${skip}: false }, () => {});`,
+    "it is read-only: no change",
+    `{ "read-${only}": "deny" }`,
+    `assert.match(text, /status ${only}: the spec/);`,
   ]) {
     assert.deepEqual(guardHits(text), [], text);
   }
+  // A fixture line is let through only when it is listed by file and exact text.
+  const fixture = `const script = { kind: "verdict", ${only}: "check_config" };`;
+  assert.notDeepEqual(guardHits(fixture, "a.test.mjs", []), []);
+  assert.deepEqual(guardHits(fixture, "a.test.mjs", [["a.test.mjs", fixture]]), []);
+  assert.notDeepEqual(guardHits(fixture, "b.test.mjs", [["a.test.mjs", fixture]]), []);
 });
 
 test("the CI test step is exactly node --test tests/, with nothing that filters, skips or hides it", async () => {
@@ -138,15 +164,18 @@ test("the CI test step is exactly node --test tests/, with nothing that filters,
     assert.equal(workflow.includes(forbidden), false, forbidden);
   }
   assert.doesNotMatch(workflow, /^\s*paths:/m, "no paths filter");
-  // Only the test job's block: from its key to the next job key at the same indent.
+  // The whole file, so an if on another job cannot skip a job the tests wait for. A future job
+  // that needs an if has to change this guard on purpose.
+  assert.doesNotMatch(workflow, /^\s*if:/m, "no job-level or step-level if");
+  assert.doesNotMatch(workflow, /^\s*timeout-minutes:/m, "no timeout that could cut the eval short");
+  // The test job's block runs on its own: from its key to the next job key at the same indent.
   const start = lines.findIndex((line) => /^ {2}test:\s*$/.test(line));
   assert.ok(start >= 0, "the workflow has a test job");
   let end = lines.findIndex((line, index) => index > start && /^ {0,2}\S/.test(line));
   if (end === -1) end = lines.length;
   const job = lines.slice(start, end).join("\n");
   assert.ok(job.includes("node --test tests/"), "the test step is inside the test job");
-  assert.doesNotMatch(job, /^\s*if:/m, "no job-level or step-level if in the test job");
-  assert.doesNotMatch(job, /^\s*timeout-minutes:/m, "no timeout in the test job that could cut the eval short");
+  assert.doesNotMatch(job, /^\s*needs:/m, "the test job waits for no other job");
 });
 
 test("the ontology pin is the same commit and digest in the CI workflow and in src/ontology-pin.mjs", async () => {

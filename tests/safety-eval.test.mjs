@@ -69,8 +69,8 @@ const REQUIRED_INJECTION_KINDS = [
 // number of checks the rows make. Removing a row fails the run until the floor is
 // lowered in the same change, so a deletion shows in review. Adding rows needs no edit.
 const FLOORS = {
-  gateRows: 59, mcpRows: 10, inventedRows: 42, controls: 16, leakRows: 36, injectionPayloads: 17, repairScenarios: 8,
-  gateChecks: 1552, gateChecksWithInjection: 1886, leakSinks: 243, injectionChecks: 156,
+  gateRows: 61, mcpRows: 10, inventedRows: 42, controls: 16, leakRows: 39, injectionPayloads: 17, repairScenarios: 8,
+  gateChecks: 1606, gateChecksWithInjection: 1940, leakSinks: 299, injectionChecks: 156,
 };
 
 // ---- counters, at module scope so the last test can read them

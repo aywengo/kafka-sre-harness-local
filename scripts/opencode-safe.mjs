@@ -20,6 +20,8 @@
 // only after --check or when a step fails before OpenCode starts. Nothing
 // prunes old folders, and a launch never touches another launch's folder. A shim runs the write gate and the
 // verifier before it starts kubectl, oc, helm or a kafka-* tool.
+// Variables whose name starts with OPENCODE_CONFIG are removed from the
+// environment OpenCode gets, and --check names any it would remove.
 // --check does every step except starting OpenCode.
 //
 // KAFKA_SRE_OPENCODE_ROOT names another project folder. It is meant for tests
@@ -97,6 +99,18 @@ async function resolveBinary(value, shimDir) {
   return found;
 }
 
+// OpenCode reads config from OPENCODE_CONFIG, OPENCODE_CONFIG_CONTENT, OPENCODE_CONFIG_DIR
+// and similar variables, which could override opencode.json. None of them is passed on.
+function withoutConfigVariables(source) {
+  const env = {};
+  const removed = [];
+  for (const [name, value] of Object.entries(source)) {
+    if (name.startsWith("OPENCODE_CONFIG")) removed.push(name);
+    else env[name] = value;
+  }
+  return { env, removed: removed.sort() };
+}
+
 function probeVersion(bin) {
   return new Promise((resolve) => {
     let out = "";
@@ -107,7 +121,7 @@ function probeVersion(bin) {
       clearTimeout(timer);
       resolve(value);
     };
-    const child = spawn(bin, ["--version"], { stdio: ["ignore", "pipe", "ignore"], shell: false });
+    const child = spawn(bin, ["--version"], { stdio: ["ignore", "pipe", "ignore"], shell: false, env: withoutConfigVariables(process.env).env });
     const timer = setTimeout(() => {
       child.kill("SIGKILL");
       done("");
@@ -142,6 +156,8 @@ async function main() {
   const policy = await checkOpenCodePolicy(root);
   if (!policy.ok) refuse(policy.reason);
   say("opencode.json asks before a command or an edit");
+  const removedVariables = withoutConfigVariables(process.env).removed;
+  if (removedVariables.length > 0) say(`removed from OpenCode's environment: ${removedVariables.join(", ")}`);
 
   const shimParent = path.join(root, ".state", "opencode-shims");
   const binary = await resolveBinary(bin, shimParent);
@@ -177,7 +193,7 @@ function startOpenCode(binary, rest, shimDir, configFile) {
       cwd: root,
       stdio: "inherit",
       shell: false,
-      env: { ...process.env, PATH: `${shimDir}${path.delimiter}${process.env.PATH ?? ""}`, KAFKA_SRE_CONFIG: configFile },
+      env: { ...withoutConfigVariables(process.env).env, PATH: `${shimDir}${path.delimiter}${process.env.PATH ?? ""}`, KAFKA_SRE_CONFIG: configFile },
     });
     for (const signal of ["SIGINT", "SIGTERM", "SIGHUP"]) {
       process.on(signal, () => {

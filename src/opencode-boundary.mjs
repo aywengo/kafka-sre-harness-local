@@ -75,7 +75,8 @@ export async function checkOpenCodePolicy(root) {
   } catch {
     return { ok: false, reason: `${file} is not valid JSON.` };
   }
-  if (!isDeepStrictEqual(config, OPENCODE_POLICY)) {
+  // JSON.parse keeps the last of two equal keys, so the text itself must match too.
+  if (!isDeepStrictEqual(config, OPENCODE_POLICY) || text.replace(/\s+/g, "") !== JSON.stringify(OPENCODE_POLICY)) {
     return { ok: false, reason: `${file} differs from the shipped policy. It must be exactly ${JSON.stringify(OPENCODE_POLICY)}, with no other key, rule or value.` };
   }
   for (const extra of EXTRA_CONFIGS) {
@@ -188,6 +189,9 @@ export async function writeShims(dir, names, { node, runner }) {
 export async function createShimDir(root) {
   const stateDir = path.join(root, ".state");
   const parent = path.join(stateDir, "opencode-shims");
+  if (root.includes(path.delimiter)) {
+    return { ok: false, reason: `The project folder path contains "${path.delimiter}", the PATH separator, so the shim folder cannot be one PATH entry. Use a folder whose path has none.` };
+  }
   for (const dir of [stateDir, parent]) {
     let info = null;
     try {
@@ -219,16 +223,33 @@ async function realOrResolved(target) {
   }
 }
 
-// The first executable called `name` on PATH that is not in the shim directory.
+const SHIM_PARENT_NAME = "opencode-shims";
+
+// The folder that holds every launch's shim folder, when `shimDir` is a launch
+// folder or that parent itself. Otherwise the given folder alone is the shim area.
+function shimArea(shimDir) {
+  const given = path.resolve(shimDir);
+  if (path.basename(given) === SHIM_PARENT_NAME) return given;
+  if (path.basename(path.dirname(given)) === SHIM_PARENT_NAME) return path.dirname(given);
+  return given;
+}
+
+function isWithin(area, target) {
+  const relative = path.relative(area, target);
+  return relative === "" || (!relative.startsWith("..") && !path.isAbsolute(relative));
+}
+
+// The first executable called `name` on PATH that is not in any launch's shim
+// folder, so two launches whose folders are both on PATH never find each other.
 export async function findReal(name, pathValue, shimDir) {
   if (!SHIM_NAME.test(String(name))) return null;
-  const shims = await realOrResolved(shimDir);
+  const area = await realOrResolved(shimArea(shimDir));
   for (const entry of pathEntries(pathValue)) {
     const dir = path.resolve(entry);
-    if ((await realOrResolved(dir)) === shims) continue;
+    if (isWithin(area, await realOrResolved(dir))) continue;
     const candidate = path.join(dir, name);
     if (!(await isExecutableFile(candidate))) continue;
-    if (path.dirname(await realOrResolved(candidate)) === shims) continue;
+    if (isWithin(area, path.dirname(await realOrResolved(candidate)))) continue;
     return candidate;
   }
   return null;

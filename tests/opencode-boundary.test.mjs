@@ -11,6 +11,7 @@ import {
   checkOpenCodeBinaryName,
   checkOpenCodePolicy,
   checkOpenCodeVersion,
+  createShimDir,
   findReal,
   gateArgv,
   shimNames,
@@ -58,7 +59,7 @@ function fake(name) {
 const fs = require("node:fs");
 const args = process.argv.slice(2);
 const record = (extra) => {
-  if (process.env.FAKE_RECORD) fs.appendFileSync(process.env.FAKE_RECORD, JSON.stringify({ name: ${JSON.stringify(name)}, argv: args, path: process.env.PATH, config: process.env.KAFKA_SRE_CONFIG, cwd: process.cwd(), ...extra }) + "\\n");
+  if (process.env.FAKE_RECORD) fs.appendFileSync(process.env.FAKE_RECORD, JSON.stringify({ name: ${JSON.stringify(name)}, argv: args, path: process.env.PATH, config: process.env.KAFKA_SRE_CONFIG, cwd: process.cwd(), envNames: Object.keys(process.env), ...extra }) + "\\n");
 };
 const hold = () => {
   if (process.env.FAKE_HOLD && !fs.existsSync(process.env.FAKE_HOLD)) return setTimeout(hold, 20);
@@ -288,6 +289,45 @@ test("the binary must be an OpenCode binary by name, and nothing is spawned for 
   }
   assert.equal(checkOpenCodeBinaryName("opencode").ok, true);
   assert.equal(checkOpenCodeBinaryName("/usr/bin/node").ok, false);
+});
+
+test("OPENCODE_CONFIG variables are removed from OpenCode's environment, and --check names them", async () => {
+  const w = await world();
+  const extra = { OPENCODE_CONFIG: "/x.json", OPENCODE_CONFIG_CONTENT: "{}", OPENCODE_CONFIG_DIR: "/y", OPENCODE_OTHER: "kept" };
+  const run = await runLauncher(w, ["--", "go"], extra);
+  assert.equal(run.status, 0, run.stderr);
+  const started = (await records(w)).filter((item) => !item.probe);
+  assert.equal(started.length, 1);
+  for (const name of ["OPENCODE_CONFIG", "OPENCODE_CONFIG_CONTENT", "OPENCODE_CONFIG_DIR"]) assert.equal(started[0].envNames.includes(name), false, name);
+  assert.equal(started[0].envNames.includes("OPENCODE_OTHER"), true, "only OPENCODE_CONFIG* is removed");
+  assert.equal(started[0].config, w.config);
+  assert.equal(started[0].path.split(path.delimiter).slice(1).join(path.delimiter), w.bin, "PATH is the shim folder, then the old PATH");
+  const probe = (await records(w)).find((item) => item.probe);
+  assert.equal(probe.envNames.includes("OPENCODE_CONFIG_CONTENT"), false, "the version probe gets none either");
+  const checked = await runLauncher(w, ["--check"], extra);
+  assert.equal(checked.status, 0, checked.stderr);
+  assert.match(checked.stdout, /^ok: removed from OpenCode's environment: OPENCODE_CONFIG, OPENCODE_CONFIG_CONTENT, OPENCODE_CONFIG_DIR$/m);
+});
+
+test("a project path that holds the PATH separator is refused", async () => {
+  const result = await createShimDir(path.join(tmpdir(), `a${path.delimiter}b`));
+  assert.equal(result.ok, false);
+  assert.match(result.reason, /PATH separator/);
+});
+
+test("a shim from one launch never resolves to another launch's shim", async () => {
+  const w = await world();
+  const launchA = path.join(w.project, ".state", "opencode-shims", "launch-AAAAAA");
+  const launchB = path.join(w.project, ".state", "opencode-shims", "launch-BBBBBB");
+  for (const dir of [launchA, launchB]) await writeShims(dir, ["kubectl"], { node: process.execPath, runner });
+  const pathValue = [launchB, launchA, w.bin].join(path.delimiter);
+  assert.equal(await findReal("kubectl", pathValue, launchA), path.join(w.bin, "kubectl"));
+  assert.equal(await findReal("kubectl", pathValue, launchB), path.join(w.bin, "kubectl"));
+  await withFixture({ kind: "pass" }, async (fixture) => {
+    const run = await exec(path.join(launchB, "kubectl"), READ, { env: { PATH: pathValue, KAFKA_SRE_CONFIG: w.config, KAFKA_SRE_VERIFIER_URL: fixture.url, FAKE_RECORD: w.record } });
+    assert.equal(run.status, 0, run.stderr);
+    assert.deepEqual((await records(w)).map((item) => item.argv), [READ], "the fake binary ran exactly once");
+  });
 });
 
 const BAD_CONFIGS = [
@@ -689,6 +729,8 @@ test("checkOpenCodePolicy accepts only the shipped policy, and refuses every oth
     ["an mcp block", JSON.stringify({ ...OPENCODE_POLICY, mcp: { tool: { type: "local", command: ["x"] } } })],
     ["a plugin list", JSON.stringify({ ...OPENCODE_POLICY, plugin: ["some-plugin"] })],
     ["an extra key on a rule", [{ ...shipped[0], extra: true }, shipped[1]]],
+    ["a duplicate top-level key", `{"permissions":[{"action":"shell","resource":"*","effect":"allow"},{"action":"edit","resource":"*","effect":"allow"}],"permissions":[{"action":"shell","resource":"*","effect":"ask"},{"action":"edit","resource":"*","effect":"ask"}]}`],
+    ["a duplicate effect inside a rule", `{"permissions":[{"action":"shell","resource":"*","effect":"allow","effect":"ask"},{"action":"edit","resource":"*","effect":"ask"}]}`],
   ];
   for (const [label, value] of refused) {
     const dir = await projectWith(value);

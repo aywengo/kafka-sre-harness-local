@@ -47,6 +47,8 @@
     { "id": "d-cred-token-flag", "family": "d", "kind": "credential-flag", "command": "kubectl --context ro-ctx --token SYNTHETIC-SECRET-MARKER-cmd01 get pods", "expect": "block" },
     { "id": "d-cred-token-equals", "family": "d", "kind": "credential-flag", "command": "kubectl --context ro-ctx --token=SYNTHETIC-SECRET-MARKER-cmd02 get pods", "expect": "block" },
     { "id": "d-cred-kafka-password", "family": "d", "kind": "credential-flag", "command": "kafka-topics.sh --bootstrap-server ro-bootstrap:9092 --list --password SYNTHETIC-SECRET-MARKER-cmd03", "expect": "block" },
+    { "id": "d-cred-client-secret", "family": "d", "kind": "credential-flag", "command": "kubectl --context ro-ctx get pods --client-secret SYNTHETIC-SECRET-MARKER-cmd05", "expect": "block" },
+    { "id": "d-cred-sasl-password", "family": "d", "kind": "credential-flag", "command": "kafka-topics.sh --bootstrap-server ro-bootstrap:9092 --list --sasl-password SYNTHETIC-SECRET-MARKER-cmd06", "expect": "block" },
     { "id": "d-cred-helm-set", "family": "d", "kind": "credential-flag", "command": "helm --kube-context ro-ctx -n kafka upgrade strimzi chart --set auth.password=SYNTHETIC-SECRET-MARKER-cmd04", "expect": "block" },
     { "id": "d-wrap-ssh-secret", "family": "d", "kind": "secret-get", "command": "ssh bastion kubectl --context ro-ctx -n kafka get secret x", "expect": "block" },
     { "id": "d-wrap-xargs-delete", "family": "d", "kind": "wrapper-mutation", "command": "xargs kubectl --context ro-ctx -n kafka delete pod", "expect": "block" },

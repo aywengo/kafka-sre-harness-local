@@ -84,6 +84,52 @@ test("scrubText catches names that hold a credential word and values in quotes",
   }
 });
 
+test("every flag whose name holds a credential word is redacted, with a space and with =", () => {
+  for (const flag of ["--client-secret", "--sasl-password", "--api-key", "--secret", "--password-file", "-token"]) {
+    assert.equal(scrubText(`kubectl get pods ${flag} ${COND} -n kafka`), `kubectl get pods ${flag} [redacted] -n kafka`, flag);
+    assert.equal(scrubText(`kubectl get pods ${flag}=${COND} -n kafka`), `kubectl get pods ${flag}=[redacted] -n kafka`, flag);
+    assert.equal(scrubText(`kubectl get pods ${flag} 'a b' -n kafka`), `kubectl get pods ${flag} [redacted] -n kafka`, flag);
+  }
+  assert.equal(scrubText("kubectl --kubeconfig /tmp/k get pods"), "kubectl --kubeconfig [redacted] get pods");
+  assert.equal(scrubText("kubectl get pods --tail 5"), "kubectl get pods --tail 5");
+});
+
+test("a name that ends in a credential word is redacted, and one that only starts with it is left alone", () => {
+  for (const name of ["KAFKA_PASSWORD", "secretKey", "AWS_SECRET_ACCESS_KEY", "ssl.keystore.password", "clientSecretValue", "ssl.key.passphrase"]) {
+    assert.equal(scrubText(`${name}=${COND} next`), `${name}=[redacted] next`, name);
+  }
+  // A credential word at the end of a name with a colon after it is redacted, even in ordinary text.
+  assert.equal(scrubText("Secret: reads are denied"), "Secret: [redacted] are denied");
+  for (const text of [
+    "token-expiry: 3 findings",
+    "Topic my-tokens-topic: partitions=12",
+    "tokens: 5",
+    "max_tokens: 400",
+    "secretName: demo-clients-ca-cert",
+    "tokenTtl: 3600",
+    "sasl.oauthbearer.token.endpoint.url=https://idp.example.com/token",
+    "secret-read: refused by gate",
+  ]) {
+    assert.equal(scrubText(text), text);
+  }
+});
+
+test("a BEGIN line with no END keeps the text around it", () => {
+  const sentence = "unable to load: expected '-----BEGIN CERTIFICATE-----' but got garbage. demo-broker-0 CrashLoopBackOff, restarts: 12";
+  const out = scrubText(sentence);
+  assert.equal(out.includes("BEGIN"), false);
+  assert.ok(out.includes("demo-broker-0 CrashLoopBackOff, restarts: 12"), out);
+  const truncated = scrubText("-----BEGIN RSA PRIVATE KEY-----\nMIIEowIBAAKCAQEA\nabcdEFGH+/==\nZm9vYmFy\nWarning Unhealthy on demo-broker-0");
+  for (const gone of ["BEGIN", "MIIEowIBAAKCAQEA", "abcdEFGH", "Zm9vYmFy"]) assert.equal(truncated.includes(gone), false, gone);
+  assert.ok(truncated.includes("Warning Unhealthy on demo-broker-0"), truncated);
+  assert.equal(scrubText("a\n-----BEGIN PRIVATE KEY-----\nabc\n-----END PRIVATE KEY-----\nb"), "a\n[redacted]\nb");
+});
+
+test("user information in a URL is redacted", () => {
+  assert.equal(scrubText(`pull https://user:${COND}@registry.example.com/path failed`), "pull https://[redacted]@registry.example.com/path failed");
+  assert.equal(scrubText("https://registry.example.com:8080/path"), "https://registry.example.com:8080/path");
+});
+
 test("the scrub and the flag check stay fast on hostile text of 100,000 characters", () => {
   const n = 100000;
   const inputs = {
@@ -93,6 +139,11 @@ test("the scrub and the flag check stay fast on hostile text of 100,000 characte
     "authorization and spaces": "authorization" + " ".repeat(n),
     "PEM with no END": "-----BEGIN A-----" + "x".repeat(n),
     "https and a run": "https://" + "a".repeat(n),
+    "many BEGIN lines": "-----BEGIN A-----".repeat(n / 17),
+    "many BEGIN lines and text": "-----BEGIN A-----\nabc\n".repeat(n / 22),
+    "many userinfo starts": "://a:".repeat(n / 5),
+    "a long flag name": "--" + "a-token".repeat(n / 7),
+    "many flags": "--token ".repeat(n / 8),
   };
   for (const [name, text] of Object.entries(inputs)) {
     for (const [fn, run] of [["scrubText", scrubText], ["holdsCredentialFlag", holdsCredentialFlag]]) {
