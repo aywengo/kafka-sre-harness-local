@@ -6,7 +6,11 @@ import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 import { classifyArgv, classifyShell, classifyTool, commandTarget, ownershipRedirect } from "../src/policy.mjs";
-import { enforceArgv, enforceShell, enforceTool, listEnvironments } from "../src/environments.mjs";
+// The module is imported whole, so that on code without enforceArgv each test fails on its own assertion
+// and the file still loads.
+import * as gateModule from "../src/environments.mjs";
+
+const { enforceShell, enforceTool, listEnvironments } = gateModule;
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 
@@ -24,7 +28,10 @@ function envWith(trust = "allow-all", ownership = OWNED) {
 }
 
 const gate = (command, environments = envWith()) => enforceShell(command, environments, { now: NOW });
-const argvGate = (argv, environments = envWith()) => enforceArgv(argv, environments, { now: NOW });
+const argvGate = (argv, environments = envWith()) => {
+  assert.equal(typeof gateModule.enforceArgv, "function", "enforceArgv is exported");
+  return gateModule.enforceArgv(argv, environments, { now: NOW });
+};
 
 // ---- remark 1: MCP string values use the shared credential vocabulary -----------------------------------
 
