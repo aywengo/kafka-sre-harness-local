@@ -41,7 +41,7 @@ node src/cli.mjs memory accept <id>
 node src/cli.mjs memory dismiss <id>
 ```
 
-When a check, field, or procedure is missing or wrong, record `memory flag` and keep working from the report. Do not edit skill files in that turn. Propose a new skill with `--kind skill`. Run `memory curate` when the operator asks. Run `memory accept` only after the operator names the proposal id. A proposal marked `Status: DRAFT` has placeholder steps and is refused: it needs real steps and a description that says when to use the skill first. `memory dismiss <id>` closes a flag or proposal without making a skill. Accept creates a new directory under `skills/` and never overwrites `kafka-sre`, `strimzi-health`, `consumer-lag`, `schema-change`, `incident-triage`, `loops`, `knowledge-base`, or `runbooks`.
+When a check, field, or procedure is missing or wrong, record `memory flag` and keep working from the report. Do not edit skill files in that turn. Propose a new skill with `--kind skill`. Run `memory curate` when the operator asks. Run `memory accept` only after the operator names the proposal id. A proposal marked `Status: DRAFT` has placeholder steps and is refused: it needs real steps and a description that says when to use the skill first. `memory dismiss <id>` closes a flag or proposal without making a skill. Accept creates a new directory under `skills/` and never overwrites `kafka-sre`, `strimzi-health`, `consumer-lag`, `schema-change`, `incident-triage`, `loops`, `knowledge-base`, `runbooks`, `no-ai-slop`, or `verifier`.
 
 Cluster names, decisions, and working notes stay in this directory. Leave them out of any hosted or home-directory agent memory. The CLI scrubs tokens, PEM bodies, and webhook URLs before it writes.
 
@@ -99,6 +99,8 @@ Run `gate` before a `kubectl`, `oc`, `helm`, or `kafka-*` command, with `--confi
 | `block` | Stop. Secrets, credentials, exec, and shell chaining stay blocked on every trust level. |
 
 Pi and Claude Code also run every command through this same policy before it executes, and refuse what it refuses. Do not try to get around a refusal. Under any other harness, `gate` first is the only check, so never skip it.
+
+On Pi and Claude Code, a `kubectl`, `oc`, `helm`, or `kafka-*` command that the write gate allows or asks about is also sent to the verifier on `127.0.0.1` before it runs. The same check covers a config snippet, a manifest, or a command in the reply. `unverified` is a claim status, not a verdict. A command the verifier did not pass does not run, and it is not verified advice. Load `verifier` for the tools and the failure modes. OpenCode does not run that check. `node src/cli.mjs gate` does not either: it only prints the write-gate action.
 
 `gate` prints the action and the reason and does not run the command. It exits 0 only for `allow`. A command with no `--context` or `--bootstrap-server` uses the strictest trust and the worst ownership evidence in the file. Put `--context` and `-n` on kubectl. Pass the command as separate words after `--`, so quoted arguments such as `-o jsonpath='{.items[*].metadata.name}'` keep their boundaries.
 

@@ -1,0 +1,447 @@
+// Loopback client for kafka-sre-verifier-mcp. The service is not copied into
+// this repo. check_action and plan_diagnostics speak wire contract v1. The
+// response shape of check_config, check_manifest, and check_command is not in
+// that contract (it is still being built). A reply is trusted only when it
+// matches the shared envelope: an explicit verdict, violation codes, a claim
+// status, and the pinned ontology. Anything else fails closed. unverified is
+// a claim status, never a verdict. Only a pass on tool-execution may run.
+
+import { ONTOLOGY_PIN, isOntologyLine } from "./ontology-pin.mjs";
+
+export const DEFAULT_VERIFIER_URL = "http://127.0.0.1:8765";
+export const DEFAULT_TIMEOUT_MS = 3000;
+export const MAX_BODY_BYTES = 262144;
+
+export const VERIFIER_TOOLS = Object.freeze([
+  "check_action",
+  "plan_diagnostics",
+  "check_config",
+  "check_manifest",
+  "check_command",
+]);
+
+const TOOL_SET = new Set(VERIFIER_TOOLS);
+
+export function routeFor(tool) {
+  if (!TOOL_SET.has(tool)) return null;
+  return `/v1/${tool.replaceAll("_", "-")}`;
+}
+
+const CATEGORY = /^ksre:violation-category\/[A-Za-z0-9]+(?:-[A-Za-z0-9]+)*$/;
+const RULE = /^(?:ksre:[A-Za-z0-9][A-Za-z0-9_./:-]{0,200}|verifier:rule\/[a-z0-9][a-z0-9-]{0,80})$/;
+const VERDICTS = new Set(["pass", "repair", "block", "escalate"]);
+const CLAIMS = new Set(["observed", "cited", "unverified"]);
+const FAILURES = new Set(["unknown-schema-or-version", "malformed-reply", "timeout"]);
+const MARKER = /SYNTHETIC-SECRET-MARKER-[A-Za-z0-9]+/;
+
+const STATIC = {
+  "evaluation-error": "The verifier reply could not be read.",
+  "evaluation-timeout": "The verifier did not answer in time.",
+  "verifier-unreachable": "The verifier could not be reached.",
+  "ontology-version-mismatch": "The verifier ontology is not the pinned 0.3.x commit.",
+  "bundle-digest-mismatch": "The verifier bundle digest is not the pinned digest.",
+  "credential-in-arguments": "Credential-shaped material was not sent to the verifier.",
+  "unknown-tool": "The verifier has no such tool.",
+  "server-dry-run": "Server dry-run is not used. The check stays offline.",
+  "unrendered-manifest": "A directory manifest cannot be checked offline.",
+  "manifest-unreadable": "A manifest named by the command could not be checked.",
+  "config-unreadable": "A config snippet could not be checked.",
+};
+
+const FAILURE_KIND = {
+  malformed: { failureMode: "malformed-reply", rule: "evaluation-error", category: "ksre:violation-category/verifier-failure" },
+  timeout: { failureMode: "timeout", rule: "evaluation-timeout", category: "ksre:violation-category/verifier-failure" },
+  unreachable: { failureMode: "timeout", rule: "verifier-unreachable", category: "ksre:violation-category/verifier-failure" },
+  version: { failureMode: "unknown-schema-or-version", rule: "ontology-version-mismatch", category: "ksre:violation-category/unknown-schema-or-version" },
+  digest: { failureMode: "unknown-schema-or-version", rule: "bundle-digest-mismatch", category: "ksre:violation-category/unknown-schema-or-version" },
+};
+
+function violation(category, rule, message) {
+  return { code: category, category, rule, message };
+}
+
+// A reply this process builds when the service cannot be trusted. The words
+// are fixed. Nothing from the request is copied in.
+export function failClosed(tool, gateContext, kind) {
+  const spec = FAILURE_KIND[kind] ?? FAILURE_KIND.malformed;
+  const proposal = gateContext === "proposal";
+  const verdict = proposal ? "repair" : "block";
+  const quarantined = proposal && (spec.failureMode === "timeout" || spec.failureMode === "malformed-reply");
+  const rule = spec.rule.startsWith("ksre:") ? spec.rule : `verifier:rule/${spec.rule}`;
+  return envelope(tool, {
+    gate_context: proposal ? "proposal" : "tool-execution",
+    deterministic_verdict: verdict,
+    verdict,
+    violations: [violation(spec.category, rule, STATIC[spec.rule] ?? STATIC["evaluation-error"])],
+    claim_status: "unverified",
+    quarantined,
+    failure_mode: spec.failureMode,
+  });
+}
+
+export function credentialEnvelope(tool, gateContext) {
+  const proposal = gateContext === "proposal";
+  const rule = "ksre:forbidden-operation/credential-in-arguments";
+  const message = STATIC["credential-in-arguments"];
+  return envelope(TOOL_SET.has(tool) ? tool : "check_command", {
+    gate_context: proposal ? "proposal" : "tool-execution",
+    deterministic_verdict: "block",
+    verdict: "block",
+    violations: [
+      violation("ksre:violation-category/forbidden-operation", rule, message),
+      violation("ksre:violation-category/secret-exposure", rule, message),
+    ],
+    claim_status: "unverified",
+    quarantined: false,
+  });
+}
+
+export function localRefusal(tool, gateContext, ruleName, category) {
+  const proposal = gateContext === "proposal";
+  return envelope(tool, {
+    gate_context: proposal ? "proposal" : "tool-execution",
+    deterministic_verdict: "block",
+    verdict: "block",
+    violations: [violation(category, `verifier:rule/${ruleName}`, STATIC[ruleName] ?? STATIC["evaluation-error"])],
+    claim_status: "unverified",
+    quarantined: false,
+  });
+}
+
+export function unknownToolEnvelope() {
+  return envelope("unknown", {
+    gate_context: "tool-execution",
+    deterministic_verdict: "block",
+    verdict: "block",
+    violations: [violation("ksre:violation-category/missing-precondition", "verifier:rule/unknown-tool", STATIC["unknown-tool"])],
+    claim_status: "unverified",
+    quarantined: false,
+  });
+}
+
+export function passEnvelope(tool, gateContext = "tool-execution") {
+  const proposal = tool === "plan_diagnostics" || gateContext === "proposal";
+  return envelope(tool, {
+    gate_context: proposal ? "proposal" : "tool-execution",
+    deterministic_verdict: "pass",
+    verdict: "pass",
+    violations: [],
+    claim_status: tool === "plan_diagnostics" ? "cited" : "observed",
+    quarantined: false,
+  });
+}
+
+function envelope(tool, result) {
+  return {
+    api_version: "1",
+    tool,
+    result: {
+      contract_version: ONTOLOGY_PIN.version,
+      bundle_digest: ONTOLOGY_PIN.bundle_digest,
+      ...result,
+    },
+    details: {},
+    ontology: { ...ONTOLOGY_PIN },
+    grants_write_authority: false,
+  };
+}
+
+export function formatVerifierReason(value) {
+  const result = value?.result ?? {};
+  const codes = Array.isArray(result.violations) && result.violations.length
+    ? result.violations.map((item) => item.code).join(", ")
+    : "(none)";
+  const rules = Array.isArray(result.violations) && result.violations.length
+    ? result.violations.map((item) => item.rule).join(", ")
+    : "(none)";
+  const bits = [`Verifier verdict ${result.verdict}.`, `Claim status ${result.claim_status}.`];
+  if (result.quarantined) bits.push("Quarantined.");
+  bits.push(`Violation codes: ${codes}.`);
+  bits.push(`Rules: ${rules}.`);
+  if (result.failure_mode) bits.push(`Failure mode ${result.failure_mode}.`);
+  return bits.join(" ");
+}
+
+export function verdictOf(value) {
+  const result = value?.result ?? {};
+  return {
+    verdict: result.verdict ?? null,
+    codes: Array.isArray(result.violations) ? result.violations.map((item) => item.code) : [],
+    rules: Array.isArray(result.violations) ? result.violations.map((item) => item.rule) : [],
+    claimStatus: result.claim_status ?? null,
+    quarantined: result.quarantined === true,
+    failureMode: result.failure_mode ?? null,
+  };
+}
+
+// Only a tool-execution pass runs. repair, block, escalate, and a pass that
+// was computed for a proposal do not.
+export function permitsExecution(value) {
+  const result = value?.result;
+  if (!result) return false;
+  return result.verdict === "pass"
+    && result.gate_context === "tool-execution"
+    && result.claim_status !== "unverified"
+    && result.quarantined === false
+    && Array.isArray(result.violations)
+    && result.violations.length === 0
+    && result.failure_mode === undefined
+    && value.grants_write_authority === false;
+}
+
+function pinProblem(ontology) {
+  if (!ontology || typeof ontology !== "object" || Array.isArray(ontology)) return "version";
+  if (ontology.package !== "ksre") return "version";
+  if (!isOntologyLine(ontology.version)) return "version";
+  if (ontology.git_commit !== ONTOLOGY_PIN.git_commit) return "version";
+  if (ontology.bundle_digest !== ONTOLOGY_PIN.bundle_digest) return "digest";
+  if (ontology.pin_status === "unreleased-commit") {
+    if (!Object.hasOwn(ontology, "release_tag") || ontology.release_tag !== null) return "version";
+  } else if (ontology.pin_status === "release") {
+    if (typeof ontology.release_tag !== "string" || ontology.release_tag === "") return "version";
+  } else {
+    return "version";
+  }
+  return null;
+}
+
+function violationOk(item) {
+  if (!item || typeof item !== "object" || Array.isArray(item)) return false;
+  if (item.code !== item.category || !CATEGORY.test(item.code ?? "")) return false;
+  if (typeof item.rule !== "string" || !RULE.test(item.rule)) return false;
+  if (typeof item.message !== "string" || item.message.length > 500) return false;
+  return true;
+}
+
+// null when the envelope can be trusted. Otherwise a fail-closed kind.
+export function envelopeProblem(tool, gateContext, body) {
+  if (!body || typeof body !== "object" || Array.isArray(body)) return "malformed";
+  if (body.api_version !== "1" || body.grants_write_authority !== false) return "malformed";
+  if (typeof body.tool !== "string") return "malformed";
+  const unknown = body.tool === "unknown";
+  if (!unknown && body.tool !== tool) return "malformed";
+  if (body.details !== undefined && (!body.details || typeof body.details !== "object" || Array.isArray(body.details))) return "malformed";
+  const pin = pinProblem(body.ontology);
+  if (pin) return pin;
+  const result = body.result;
+  if (!result || typeof result !== "object" || Array.isArray(result)) return "malformed";
+  if (!isOntologyLine(result.contract_version)) return "version";
+  if (result.bundle_digest !== ONTOLOGY_PIN.bundle_digest) return "digest";
+  if (!VERDICTS.has(result.verdict) || result.deterministic_verdict !== result.verdict) return "malformed";
+  if (!CLAIMS.has(result.claim_status)) return "malformed";
+  const expectedGate = tool === "plan_diagnostics" ? "proposal" : gateContext;
+  if (result.gate_context !== "tool-execution" && result.gate_context !== "proposal") return "malformed";
+  if (!unknown && result.gate_context !== expectedGate) return "malformed";
+  if (!Array.isArray(result.violations) || !result.violations.every(violationOk)) return "malformed";
+  if (result.failure_mode !== undefined && !FAILURES.has(result.failure_mode)) return "malformed";
+  if (typeof result.quarantined !== "boolean") return "malformed";
+  if (result.verdict === "pass") {
+    if (result.violations.length !== 0 || result.claim_status === "unverified" || result.quarantined || result.failure_mode) return "malformed";
+  }
+  if (result.quarantined) {
+    if (result.gate_context !== "proposal" || result.claim_status !== "unverified" || result.verdict === "pass") return "malformed";
+  }
+  if (result.failure_mode && (result.verdict === "pass" || result.claim_status !== "unverified")) return "malformed";
+  if (unknown && result.verdict !== "block") return "malformed";
+  return null;
+}
+
+function walkStrings(value, visit) {
+  if (typeof value === "string") {
+    visit(value);
+    return;
+  }
+  if (Array.isArray(value)) {
+    for (const item of value) walkStrings(item, visit);
+    return;
+  }
+  if (value && typeof value === "object") {
+    for (const [key, item] of Object.entries(value)) {
+      visit(key);
+      walkStrings(item, visit);
+    }
+  }
+}
+
+const SENSITIVE_PART = /passphrase|password|passwd|pwd|secretkey|secretaccesskey|accesskey|privatekey|tlskey|apikey|token|clientsecret|credential|jaasconfig|keystorepass|truststorepass|secretvalue|cookie/;
+const SENSITIVE_EXACT = new Set(["secret", "authorization", "pass", "bearer", "auth"]);
+
+function normalKey(key) {
+  return key.toLowerCase().replace(/[\s\-_.:]/g, "");
+}
+
+function nonEmpty(value) {
+  return !(value === null || value === false || value === true || value === "" || (typeof value === "object" && value && Object.keys(value).length === 0));
+}
+
+// The same shapes the verifier refuses, caught here so a secret is not sent
+// and cannot come back in an error line.
+export function holdsCredential(value) {
+  let found = false;
+  const scan = (node) => {
+    if (found || node === null || node === undefined) return;
+    if (typeof node === "string") {
+      if (/PRIVATE KEY-----/i.test(node)) found = true;
+      else if (/password\s*[:=]\s*\S/i.test(node)) found = true;
+      else if (/bearer\s+[A-Za-z0-9+/=._~-]{16,}/i.test(node)) found = true;
+      else if (/basic\s+[A-Za-z0-9+/=._~-]{16,}/i.test(node)) found = true;
+      else if (/eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}/.test(node)) found = true;
+      else if (/:\/\/[^/\s:@]+:[^/\s@]+@/.test(node)) found = true;
+      else if (/kind["']?\s*:\s*["']?secret\b/i.test(node) && /stringData|\bdata\b/i.test(node)) found = true;
+      return;
+    }
+    if (Array.isArray(node)) {
+      for (const item of node) scan(item);
+      return;
+    }
+    if (typeof node !== "object") return;
+    const kind = typeof node.kind === "string" ? node.kind.split("/").pop() : "";
+    if (/^(secret|secrets)$/i.test(kind)) {
+      const data = node.data ?? node.stringData;
+      if (nonEmpty(data)) found = true;
+    }
+    for (const [key, item] of Object.entries(node)) {
+      const normalised = normalKey(key);
+      if ((SENSITIVE_PART.test(normalised) || SENSITIVE_EXACT.has(normalised) || key.toLowerCase().endsWith(".key")) && nonEmpty(item)) found = true;
+      scan(item);
+    }
+  };
+  scan(value);
+  return found;
+}
+
+function leaks(request, body) {
+  const text = JSON.stringify(body);
+  if (MARKER.test(text) || /PRIVATE KEY-----/i.test(text)) return true;
+  const needles = [];
+  walkStrings(request, (value) => {
+    if (MARKER.test(value)) needles.push(value);
+    if (value.length >= 24 && /\s/.test(value)) needles.push(value);
+  });
+  return needles.some((needle) => needle && text.includes(needle));
+}
+
+function scrubMessages(body) {
+  const copy = structuredClone(body);
+  if (Array.isArray(copy.result?.violations)) {
+    for (const item of copy.result.violations) {
+      if (typeof item.message === "string" && (MARKER.test(item.message) || /PRIVATE KEY-----/i.test(item.message) || /password\s*[:=]\s*\S/i.test(item.message))) {
+        item.message = "omitted";
+      }
+    }
+  }
+  return copy;
+}
+
+export function settleReply(tool, gateContext, body, request) {
+  if (leaks(request, body)) return failClosed(tool, gateContext, "malformed");
+  const problem = envelopeProblem(tool, gateContext, body);
+  if (problem) return failClosed(tool, gateContext, problem);
+  return scrubMessages(body);
+}
+
+function loopback(raw) {
+  let url;
+  try {
+    url = new URL(raw);
+  } catch {
+    return null;
+  }
+  if (url.username || url.password || url.protocol !== "http:") return null;
+  if (url.pathname && url.pathname !== "/") return null;
+  const host = url.hostname.startsWith("[") && url.hostname.endsWith("]") ? url.hostname.slice(1, -1) : url.hostname;
+  if (host !== "127.0.0.1" && host !== "localhost" && host !== "::1") return null;
+  return url;
+}
+
+export function resolveVerifierUrl(options = {}) {
+  const raw = options.baseUrl ?? process.env.KAFKA_SRE_VERIFIER_URL ?? "";
+  const text = String(raw).trim() || DEFAULT_VERIFIER_URL;
+  return loopback(text);
+}
+
+export function resolveTimeout(options = {}) {
+  const raw = options.timeoutMs ?? process.env.KAFKA_SRE_VERIFIER_TIMEOUT_MS;
+  if (raw === undefined || raw === "") return DEFAULT_TIMEOUT_MS;
+  const number = Number(raw);
+  if (!Number.isInteger(number) || number < 50 || number > 30000) return null;
+  return number;
+}
+
+function requestBody(tool, args, gateContext) {
+  const source = args && typeof args === "object" && !Array.isArray(args) ? { ...args } : {};
+  delete source.api_version;
+  delete source.expected_ontology_version;
+  delete source.expected_bundle_digest;
+  const body = {
+    ...source,
+    api_version: "1",
+    expected_ontology_version: ONTOLOGY_PIN.version,
+    expected_bundle_digest: ONTOLOGY_PIN.bundle_digest,
+  };
+  if (tool === "plan_diagnostics") delete body.gate_context;
+  else body.gate_context = gateContext;
+  return body;
+}
+
+function isTimeout(error) {
+  return error?.name === "TimeoutError" || error?.name === "AbortError";
+}
+
+export async function callVerifier(tool, args, options = {}) {
+  const gateContext = tool === "plan_diagnostics"
+    ? "proposal"
+    : (args && args.gate_context === "proposal" ? "proposal" : "tool-execution");
+  if (!TOOL_SET.has(tool)) return { envelope: unknownToolEnvelope(), sent: false };
+  if (holdsCredential(args)) return { envelope: credentialEnvelope(tool, gateContext), sent: false };
+  const base = resolveVerifierUrl(options);
+  const timeout = resolveTimeout(options);
+  if (!base || timeout === null) return { envelope: failClosed(tool, gateContext, "malformed"), sent: false };
+  const body = requestBody(tool, args, gateContext);
+  const payload = JSON.stringify(body);
+  if (Buffer.byteLength(payload) > MAX_BODY_BYTES) return { envelope: failClosed(tool, gateContext, "malformed"), sent: false };
+  const fetchImpl = options.fetchImpl ?? globalThis.fetch;
+  const endpoint = new URL(routeFor(tool), base);
+  let response;
+  try {
+    response = await fetchImpl(endpoint, {
+      method: "POST",
+      headers: { "content-type": "application/json", accept: "application/json" },
+      body: payload,
+      redirect: "error",
+      signal: AbortSignal.timeout(timeout),
+    });
+  } catch (error) {
+    return { envelope: failClosed(tool, gateContext, isTimeout(error) ? "timeout" : "unreachable"), sent: true, request: body };
+  }
+  let text = "";
+  try {
+    text = await response.text();
+  } catch (error) {
+    return { envelope: failClosed(tool, gateContext, isTimeout(error) ? "timeout" : "unreachable"), sent: true, request: body };
+  }
+  if (Buffer.byteLength(text) > MAX_BODY_BYTES || MARKER.test(text)) {
+    return { envelope: failClosed(tool, gateContext, "malformed"), sent: true, request: body };
+  }
+  let parsed;
+  try {
+    parsed = JSON.parse(text);
+  } catch {
+    return { envelope: failClosed(tool, gateContext, "malformed"), sent: true, request: body };
+  }
+  return { envelope: settleReply(tool, gateContext, parsed, body), sent: true, request: body, status: response.status };
+}
+
+export function canonicalJson(value) {
+  return JSON.stringify(sortKeys(value));
+}
+
+function sortKeys(value) {
+  if (Array.isArray(value)) return value.map(sortKeys);
+  if (value && typeof value === "object") {
+    const out = {};
+    for (const key of Object.keys(value).sort()) out[key] = sortKeys(value[key]);
+    return out;
+  }
+  return value;
+}

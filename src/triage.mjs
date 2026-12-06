@@ -5,6 +5,7 @@ import { collectCluster, collectObserved } from "./k8s.mjs";
 import { probeRegistry } from "./registry.mjs";
 import { summarize } from "./llm.mjs";
 import { classifyPlaybook, findingsFrom, renderReport } from "./report.mjs";
+import { applyVerifierToReport } from "./verifier-proposals.mjs";
 import { resolveCluster } from "./clusters.mjs";
 
 export async function triage(incident, options) {
@@ -104,6 +105,12 @@ export async function triage(incident, options) {
     gaps,
     model,
   };
+  const reviewed = await applyVerifierToReport(report, {
+    baseUrl: options.verifierUrl,
+    timeoutMs: options.verifierTimeoutMs,
+    fetchImpl: options.verifierFetch,
+  });
+  Object.assign(report, reviewed);
   report.markdown = renderReport(report);
   return report;
 }

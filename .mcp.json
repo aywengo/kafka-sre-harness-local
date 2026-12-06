@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "kafka-sre-verifier": {
+      "command": "node",
+      "args": ["scripts/verifier-mcp.mjs"]
+    }
+  }
+}

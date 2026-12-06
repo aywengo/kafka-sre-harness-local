@@ -1246,6 +1246,22 @@ export function classifyShell(command) {
   return classifyArgv(tokenize(command), hasUnquotedGlob(command));
 }
 
+// The kubectl, oc, helm, or Kafka argv a command actually runs, after wrappers
+// the write gate already understands (sudo, ssh, env). Empty when this gate
+// does not cover the command. The verifier uses the same split, so a read it
+// allows is the same argv the verifier sees.
+export function gatedCommands(command) {
+  const argv = wordsOf(command);
+  if (!argv || argv.length === 0) return [];
+  const glob = typeof command === "string" ? hasUnquotedGlob(command) : false;
+  const items = resolveItems(stripAssignments(argv), 0, glob, { tally: { closed: 0 } });
+  const commands = [];
+  for (const item of items) {
+    if (item.kind === "kube" || item.kind === "helm" || item.kind === "kafka") commands.push(item.cmd);
+  }
+  return commands;
+}
+
 // ---- which environment does a command reach? --------------------------------------------------------
 
 // The tokens a gated program reads as its own flags: those before `--`.

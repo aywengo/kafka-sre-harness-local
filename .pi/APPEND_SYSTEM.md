@@ -10,4 +10,6 @@ Kafka timestamps that you pass to a tool include a numeric offset, for example 2
 
 Do not paste certificates, passwords, or Secret data into a reply that will be copied into Slack, Teams, or email.
 
+A kubectl, helm, or Kafka command is checked by the loopback verifier before it runs, even when you do not call the tool. A config, manifest, or command in your reply is checked the same way. If the check did not pass, the command does not run and the reply is not verified advice. `unverified` is a claim status, not a verdict. Do not present an unchecked command as verified.
+
 At the start of a session, read `memory/index.json`, the latest month under `memory/actions/`, `memory/decisions.jsonl`, `memory/flags.jsonl`, `memory/proposals/`, and `memory/agent.md` when those files exist. Record an architecture or infra choice with `node src/cli.mjs memory decision`. Keep working notes in `memory/agent.md`. When a check, field, or procedure is missing or wrong, run `node src/cli.mjs memory flag --kind gap|wrong|skill --title "..." --detail "..."` and keep working from the report. Do not edit skill files in that turn. Run `memory curate` when the operator asks. Run `memory accept <id>` only after the operator names the proposal id. Leave cluster facts out of any hosted memory.

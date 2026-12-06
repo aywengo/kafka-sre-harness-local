@@ -12,3 +12,4 @@ Operator notes for the local Strimzi on-call loop. Real cluster names, kube cont
 - [FAQ](faq.md) — schedules that stay due, skipped webhooks, playbooks, and the write gate.
 - [Architecture](architecture.md) — the Pi session, the CLI, and where facts are allowed to go.
 - [Drift check](drift.md) — how the write gate is checked against the shared safety ontology, how to run it, and what a green run does not prove.
+- [Verifier](verifier.md) — the loopback check Pi and Claude Code run on commands, manifests, and config before execution and before a reply counts as advice.

@@ -34,6 +34,8 @@ flowchart TB
 
 `gate` on the CLI only decides and never runs the command. In Pi, `.pi/extensions/write-gate.js` decides and can block the tool call. The Claude Code hook does the same through `src/gate-hook.mjs`. All three take their answer from one function, `enforceShell` or `enforceTool` in `src/environments.mjs`. MCP and the model are reachable from Pi with tools. The CLI's model call has no tools: one chat completion that restates a packet of facts.
 
+When that answer is `allow` or `ask`, Pi and Claude Code make one more check before the command runs. `src/verifier.mjs` posts to the loopback verifier. `scripts/verifier-mcp.mjs` exposes the same client as MCP. A verdict other than `pass`, or no usable reply, blocks the command. The same client reads commands, manifests, and config snippets out of a reply and out of a report (`src/verifier-proposals.mjs`). `deny`, `redirect`, and `block` are not sent. The CLI's own `kubectl get` calls are not sent. See [Verifier](verifier.md).
+
 ## What a tick does
 
 1. Load `config/schedules.json` and `.state/schedules.json`.

@@ -1,11 +1,13 @@
 import assert from "node:assert/strict";
-import { spawnSync } from "node:child_process";
+import { spawn } from "node:child_process";
 import { mkdtemp, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
+import { createServer } from "node:http";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 import { gateToolCall } from "../src/gate-hook.mjs";
+import { passEnvelope } from "../src/verifier.mjs";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const hook = path.join(root, "scripts", "claude-gate.mjs");
@@ -114,9 +116,57 @@ test("the tool input reaches the gate, so a credential or shell fragment in it i
   assert.equal((await call({ subject: "orders-value; echo done" })).action, "deny");
 });
 
+let verifierUrl;
+let verifierServer;
+
+const PASS_TOOLS = new Set(["check_action", "plan_diagnostics", "check_config", "check_manifest", "check_command"]);
+
+test.before(async () => {
+  // The hook now asks the verifier before an allow or an ask. These cases are
+  // about the write gate, so the stand-in answers pass and keeps that decision.
+  const server = createServer((req, res) => {
+    const name = req.url.split("?")[0].replace("/v1/", "").replaceAll("-", "_");
+    const chunks = [];
+    req.on("data", (chunk) => chunks.push(chunk));
+    req.on("end", () => {
+      let gate = "tool-execution";
+      try {
+        const body = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+        if (body.gate_context === "proposal") gate = "proposal";
+      } catch { /* the pass envelope still names a gate */ }
+      const tool = PASS_TOOLS.has(name) ? name : "check_command";
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify(passEnvelope(tool, tool === "plan_diagnostics" ? "proposal" : gate)));
+    });
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  verifierUrl = `http://127.0.0.1:${server.address().port}`;
+  verifierServer = server;
+});
+
+test.after(async () => {
+  if (verifierServer) await new Promise((resolve) => verifierServer.close(resolve));
+});
+
+// Async on purpose. spawnSync would block this process, and the stand-in
+// verifier could not answer until the hook gave up.
 function runHook(input, env = {}) {
-  const run = spawnSync(process.execPath, [hook], { input, encoding: "utf8", env: { PATH: process.env.PATH, ...env } });
-  return { status: run.status, stdout: run.stdout, stderr: run.stderr, answer: run.stdout.trim() ? JSON.parse(run.stdout).hookSpecificOutput : null };
+  return new Promise((resolve) => {
+    const child = spawn(process.execPath, [hook], {
+      env: { PATH: process.env.PATH, KAFKA_SRE_VERIFIER_URL: verifierUrl, ...env },
+      stdio: ["pipe", "pipe", "pipe"],
+    });
+    let stdout = "";
+    let stderr = "";
+    child.stdout.setEncoding("utf8");
+    child.stderr.setEncoding("utf8");
+    child.stdout.on("data", (chunk) => { stdout += chunk; });
+    child.stderr.on("data", (chunk) => { stderr += chunk; });
+    child.on("exit", (status) => {
+      resolve({ status, stdout, stderr, answer: stdout.trim() ? JSON.parse(stdout).hookSpecificOutput : null });
+    });
+    child.stdin.end(input);
+  });
 }
 
 test("the Claude Code hook answers deny, ask, or nothing, in the shape Claude Code reads", async () => {
@@ -124,35 +174,35 @@ test("the Claude Code hook answers deny, ask, or nothing, in the shape Claude Co
   const file = await configFile(LIVE_ENVIRONMENTS);
   const event = (command, tool_name = "Bash") => JSON.stringify({ tool_name, tool_input: { command } });
 
-  const denied = runHook(event("kubectl --context prod-strimzi delete pod x -n kafka"), { KAFKA_SRE_CONFIG: file });
+  const denied = await runHook(event("kubectl --context prod-strimzi delete pod x -n kafka"), { KAFKA_SRE_CONFIG: file });
   assert.equal(denied.status, 0, "the answer is the JSON, not an exit code");
   assert.equal(denied.answer.hookEventName, "PreToolUse");
   assert.equal(denied.answer.permissionDecision, "deny");
   assert.match(denied.answer.permissionDecisionReason, /^Kafka SRE write gate: .*prod/);
 
-  assert.equal(runHook(event("kubectl --context kind-strimzi delete pod x -n kafka"), { KAFKA_SRE_CONFIG: file }).answer.permissionDecision, "ask");
-  assert.equal(runHook(event("kubectl --context kind-lab delete pod x -n kafka"), { KAFKA_SRE_CONFIG: file }).answer.permissionDecision, "ask", "destructive under allow-all");
-  assert.equal(runHook(event("kubectl --context kind-lab annotate pod x a=b -n kafka"), { KAFKA_SRE_CONFIG: file }).stdout, "", "a write under allow-all says nothing");
+  assert.equal((await runHook(event("kubectl --context kind-strimzi delete pod x -n kafka"), { KAFKA_SRE_CONFIG: file })).answer.permissionDecision, "ask");
+  assert.equal((await runHook(event("kubectl --context kind-lab delete pod x -n kafka"), { KAFKA_SRE_CONFIG: file })).answer.permissionDecision, "ask", "destructive under allow-all");
+  assert.equal((await runHook(event("kubectl --context kind-lab annotate pod x a=b -n kafka"), { KAFKA_SRE_CONFIG: file })).stdout, "", "a write under allow-all says nothing");
 
   // The tool input reaches the gate: a credential in an MCP tool's arguments is refused.
   const tool = (tool_input) => runHook(JSON.stringify({ tool_name: "mcp__schema-registry__get_subjects", tool_input }), { KAFKA_SRE_CONFIG: file });
-  assert.equal(tool({ subject: "orders-value" }).stdout, "");
-  assert.equal(tool({ password: "EXAMPLE" }).answer.permissionDecision, "deny");
+  assert.equal((await tool({ subject: "orders-value" })).stdout, "");
+  assert.equal((await tool({ password: "EXAMPLE" })).answer.permissionDecision, "deny");
 
   // An allowed call and an unrelated tool say nothing, so Claude Code's own permission rules decide.
-  assert.equal(runHook(event("kubectl --context prod-strimzi get pods -n kafka"), { KAFKA_SRE_CONFIG: file }).stdout, "");
-  assert.equal(runHook(JSON.stringify({ tool_name: "Read", tool_input: { file_path: "x" } }), { KAFKA_SRE_CONFIG: file }).stdout, "");
+  assert.equal((await runHook(event("kubectl --context prod-strimzi get pods -n kafka"), { KAFKA_SRE_CONFIG: file })).stdout, "");
+  assert.equal((await runHook(JSON.stringify({ tool_name: "Read", tool_input: { file_path: "x" } }), { KAFKA_SRE_CONFIG: file })).stdout, "");
 });
 
 test("the Claude Code hook fails closed on input it cannot read and on a broken config", async () => {
-  const garbage = runHook("not json at all");
+  const garbage = await runHook("not json at all");
   assert.equal(garbage.status, 0);
   assert.equal(garbage.answer.permissionDecision, "deny");
   assert.match(garbage.answer.permissionDecisionReason, /could not decide/);
-  assert.equal(runHook("").answer.permissionDecision, "deny", "no input");
+  assert.equal((await runHook("")).answer.permissionDecision, "deny", "no input");
 
   const broken = await configFile("{ nope");
-  const refused = runHook(JSON.stringify({ tool_name: "Bash", tool_input: { command: "kubectl get pods" } }), { KAFKA_SRE_CONFIG: broken });
+  const refused = await runHook(JSON.stringify({ tool_name: "Bash", tool_input: { command: "kubectl get pods" } }), { KAFKA_SRE_CONFIG: broken });
   assert.equal(refused.answer.permissionDecision, "deny");
 });
 

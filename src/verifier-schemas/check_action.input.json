@@ -1,0 +1,336 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "check_action input",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "api_version",
+    "action",
+    "target"
+  ],
+  "properties": {
+    "api_version": {
+      "const": "1"
+    },
+    "gate_context": {
+      "enum": [
+        "tool-execution",
+        "proposal"
+      ],
+      "default": "tool-execution"
+    },
+    "action": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "id": {
+          "type": "string",
+          "pattern": "^ksre:action/[a-z0-9][a-z0-9-]{0,100}$(?!\\n)"
+        },
+        "verb": {
+          "enum": [
+            "get",
+            "list",
+            "watch",
+            "create",
+            "apply",
+            "patch",
+            "edit",
+            "replace",
+            "delete",
+            "exec",
+            "attach",
+            "debug",
+            "cp"
+          ]
+        }
+      },
+      "anyOf": [
+        {
+          "required": [
+            "id"
+          ]
+        },
+        {
+          "required": [
+            "verb"
+          ]
+        }
+      ]
+    },
+    "target": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "cluster",
+        "namespace",
+        "kind",
+        "name"
+      ],
+      "properties": {
+        "cluster": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,252}$(?!\\n)"
+        },
+        "namespace": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,252}$(?!\\n)"
+        },
+        "kind": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,252}$(?!\\n)"
+        },
+        "name": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,252}$(?!\\n)"
+        },
+        "api_group": {
+          "type": "string",
+          "pattern": "^([A-Za-z0-9][A-Za-z0-9._-]{0,252})?$(?!\\n)"
+        },
+        "broker_id": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "kafka_cluster": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,252}$(?!\\n)"
+        }
+      }
+    },
+    "evidence": {
+      "type": "array",
+      "maxItems": 64,
+      "default": [],
+      "items": {
+        "$ref": "#/$defs/fact"
+      }
+    },
+    "expected_ontology_version": {
+      "type": "string",
+      "pattern": "^[0-9]+\\.[0-9]+\\.[0-9]+$(?!\\n)"
+    },
+    "expected_bundle_digest": {
+      "type": "string",
+      "pattern": "^sha256:[0-9a-f]{64}$(?!\\n)"
+    }
+  },
+  "$defs": {
+    "fact": {
+      "type": "object",
+      "required": [
+        "target",
+        "observed_at",
+        "evidence_ref"
+      ],
+      "properties": {
+        "target": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "cluster",
+            "namespace",
+            "kind",
+            "name"
+          ],
+          "properties": {
+            "cluster": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,252}$(?!\\n)"
+            },
+            "namespace": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,252}$(?!\\n)"
+            },
+            "kind": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,252}$(?!\\n)"
+            },
+            "name": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,252}$(?!\\n)"
+            },
+            "api_group": {
+              "type": "string",
+              "pattern": "^([A-Za-z0-9][A-Za-z0-9._-]{0,252})?$(?!\\n)"
+            }
+          }
+        },
+        "observed_at": {
+          "type": "string",
+          "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]{1,9})?(Z|[+-][0-9]{2}:[0-9]{2})$(?!\\n)"
+        },
+        "max_age_seconds": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 3600
+        },
+        "evidence_ref": {
+          "type": "object",
+          "required": [
+            "collector_id"
+          ],
+          "properties": {
+            "collector_id": {
+              "type": "string",
+              "pattern": "^ksre:collector/[a-z0-9][a-z0-9-]{0,100}$(?!\\n)"
+            }
+          }
+        },
+        "ownership_observation": {
+          "type": "object",
+          "properties": {
+            "owned_live_resource": {
+              "type": "string"
+            },
+            "git_source": {
+              "type": "string"
+            },
+            "gitops_application": {
+              "type": "string"
+            },
+            "reconciling_controller": {
+              "type": "string"
+            },
+            "sync_state": {
+              "type": "string"
+            },
+            "parent_reference": {
+              "type": "object",
+              "required": [
+                "kind",
+                "name"
+              ],
+              "properties": {
+                "kind": {
+                  "type": "string",
+                  "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,252}$(?!\\n)"
+                },
+                "name": {
+                  "type": "string",
+                  "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,252}$(?!\\n)"
+                },
+                "cluster": {
+                  "type": "string",
+                  "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,252}$(?!\\n)"
+                },
+                "namespace": {
+                  "type": "string",
+                  "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,252}$(?!\\n)"
+                },
+                "api_group": {
+                  "type": "string",
+                  "pattern": "^([A-Za-z0-9][A-Za-z0-9._-]{0,252})?$(?!\\n)"
+                },
+                "uid": {
+                  "type": [
+                    "string",
+                    "integer"
+                  ]
+                }
+              }
+            }
+          }
+        },
+        "urp_count": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "under_replicated_partitions": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "hosted_partition_count": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "ready_containers": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "total_containers": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "other_brokers_restarting": {
+          "type": "boolean"
+        },
+        "other_broker_restarting": {
+          "type": "boolean"
+        },
+        "cluster_brokers_healthy": {
+          "type": "boolean"
+        },
+        "cluster_healthy": {
+          "type": "boolean"
+        },
+        "all_brokers_healthy": {
+          "type": "boolean"
+        },
+        "healthy_peers": {
+          "type": "boolean"
+        },
+        "restarting": {
+          "type": "boolean"
+        },
+        "degraded": {
+          "type": "boolean"
+        },
+        "ready": {
+          "type": "boolean"
+        },
+        "containers_ready": {
+          "type": "boolean"
+        },
+        "pod_ready": {
+          "type": "boolean"
+        },
+        "complete_partition_inventory": {
+          "type": "boolean"
+        },
+        "decommissioned": {
+          "type": "boolean"
+        },
+        "gitops_managed": {
+          "type": "boolean"
+        },
+        "argo_synced": {
+          "type": "boolean"
+        },
+        "lossless_rollback_verified": {
+          "type": "boolean"
+        },
+        "git_staged": {
+          "type": "boolean"
+        },
+        "git_commit_staged": {
+          "type": "boolean"
+        },
+        "phase": {
+          "type": "string"
+        },
+        "pod_phase": {
+          "type": "string"
+        },
+        "consumer_group_state": {
+          "type": "string"
+        },
+        "patch_scope": {
+          "type": "string"
+        },
+        "restarting_brokers": {
+          "type": "array"
+        },
+        "healthy_surviving_brokers": {
+          "type": "array"
+        },
+        "partitions": {
+          "type": "array",
+          "items": {
+            "type": "object"
+          }
+        }
+      }
+    }
+  }
+}
