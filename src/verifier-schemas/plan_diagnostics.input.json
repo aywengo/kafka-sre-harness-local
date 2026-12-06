@@ -1,0 +1,27 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "plan_diagnostics input",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "api_version",
+    "symptom"
+  ],
+  "properties": {
+    "api_version": {
+      "const": "1"
+    },
+    "symptom": {
+      "type": "string",
+      "pattern": "^ksre:symptom/[a-z0-9][a-z0-9-]{0,100}$(?!\\n)"
+    },
+    "expected_ontology_version": {
+      "type": "string",
+      "pattern": "^[0-9]+\\.[0-9]+\\.[0-9]+$(?!\\n)"
+    },
+    "expected_bundle_digest": {
+      "type": "string",
+      "pattern": "^sha256:[0-9a-f]{64}$(?!\\n)"
+    }
+  }
+}

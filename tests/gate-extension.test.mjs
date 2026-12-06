@@ -8,11 +8,13 @@ import writeGate from "../.pi/extensions/write-gate.js";
 // The clock is injected, so the evidence below (dated the day before) never goes stale.
 const NOW = new Date("2026-12-02T00:00:00Z");
 
-function load() {
+function load(options = {}) {
   const handlers = {};
+  // These tests are the write gate. The verifier is a separate check; a pass
+  // stub keeps a read that the gate allows from depending on a live service.
   writeGate({
     on(name, fn) { handlers[name] = fn; },
-  }, { now: NOW });
+  }, { now: NOW, verifyExecution: async () => ({ checked: false, execute: true }), ...options });
   return handlers;
 }
 

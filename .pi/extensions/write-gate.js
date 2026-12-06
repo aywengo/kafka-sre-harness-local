@@ -2,6 +2,8 @@ import { readFile } from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { enforceShell, enforceTool, listEnvironments } from "../../src/environments.mjs";
+import { verifyGatedCommand } from "../../src/verifier-execution.mjs";
+import { reviewVisibleText } from "../../src/verifier-proposals.mjs";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../..");
 
@@ -69,9 +71,59 @@ function cancelled(reason) {
   };
 }
 
+function assistantText(message) {
+  if (!message) return "";
+  if (typeof message.content === "string") return message.content;
+  if (typeof message.text === "string") return message.text;
+  if (!Array.isArray(message.content)) return "";
+  return message.content.filter((block) => block?.type === "text" && typeof block.text === "string").map((block) => block.text).join("\n");
+}
+
+function replaceAssistantText(message, text) {
+  if (typeof message.content === "string") return { ...message, content: text };
+  if (!Array.isArray(message.content)) return { ...message, content: [{ type: "text", text }] };
+  let used = false;
+  const content = message.content.map((block) => {
+    if (block?.type !== "text") return block;
+    if (used) return { ...block, text: "" };
+    used = true;
+    return { ...block, text };
+  });
+  if (!used) content.unshift({ type: "text", text });
+  return { ...message, content };
+}
+
 // options.now is the clock (a Date), injectable so a test never reads the wall clock.
+// options.verifyExecution stubs the loopback check in tests. A real session calls
+// the verifier, and anything short of a pass blocks the command.
 export default function writeGate(pi, options = {}) {
   const now = () => options.now ?? new Date();
+  const verify = options.verifyExecution ?? ((command) => verifyGatedCommand(command, {
+    gateContext: "tool-execution",
+    baseUrl: options.verifierUrl,
+    timeoutMs: options.verifierTimeoutMs,
+    fetchImpl: options.verifierFetch,
+    readFileImpl: options.readFileImpl,
+  }));
+  const review = options.reviewText ?? ((text) => reviewVisibleText(text, {
+    annotatePass: false,
+    baseUrl: options.verifierUrl,
+    timeoutMs: options.verifierTimeoutMs,
+    fetchImpl: options.verifierFetch,
+    readFileImpl: options.readFileImpl,
+  }));
+
+  async function withVerifier(decision, command) {
+    if (decision.action !== "allow" && decision.action !== "ask") return decision;
+    let result;
+    try {
+      result = await verify(command);
+    } catch {
+      return { ...decision, action: "block", reason: "Verifier verdict block. Claim status unverified. Violation codes: ksre:violation-category/verifier-failure. Rules: verifier:rule/evaluation-error. Failure mode malformed-reply." };
+    }
+    if (!result?.checked || result.execute) return decision;
+    return { ...decision, action: "block", reason: result.reason };
+  }
 
   pi.on("tool_call", async (event, ctx) => {
     const loaded = await loadEnvironments();
@@ -81,7 +133,7 @@ export default function writeGate(pi, options = {}) {
     if (event.toolName === "bash" || event.toolName === "powershell") {
       // A command that is not text cannot be gated, so it is refused, as the Claude Code hook does.
       if (typeof event.input?.command !== "string") return { block: true, reason: "The command could not be read, so it was not run." };
-      decision = enforceShell(event.input.command, environments, { now: now() });
+      decision = await withVerifier(enforceShell(event.input.command, environments, { now: now() }), event.input.command);
     } else if (typeof event.toolName === "string" && event.toolName.startsWith("mcp__")) {
       decision = enforceTool(event.toolName, environments, { now: now(), arguments: event.input });
     } else if (READ_ONLY_TOOLS.has(event.toolName)) {
@@ -98,8 +150,27 @@ export default function writeGate(pi, options = {}) {
     const loaded = await loadEnvironments();
     if (loaded && !Array.isArray(loaded)) return cancelled(loaded.error);
     const environments = Array.isArray(loaded) ? loaded : null;
-    const result = await verdict(enforceShell(event.command, environments, { now: now() }), ctx);
+    const result = await verdict(await withVerifier(enforceShell(event.command, environments, { now: now() }), event.command), ctx);
     if (result.proceed) return undefined;
     return cancelled(result.reason);
+  });
+
+  // After the assistant message is final, a command or config that did not
+  // pass the verifier is rewritten so it is not shown as verified advice.
+  pi.on("message_end", async (event) => {
+    if (event?.message?.role !== "assistant") return undefined;
+    const text = assistantText(event.message);
+    if (!text) return undefined;
+    let reviewed;
+    try {
+      reviewed = await review(text);
+    } catch {
+      if (!/```|\bkubectl\b|\bhelm\b|\boc\b|\bkafka-[a-z0-9-]+\b|apiVersion/.test(text)) return undefined;
+      const refused = "Unverified (claim status). Verifier verdict repair. Claim status unverified. Quarantined. Violation codes: ksre:violation-category/verifier-failure. Rules: verifier:rule/evaluation-error. Failure mode malformed-reply. This is not verified advice.";
+      return { message: replaceAssistantText(event.message, refused) };
+    }
+    if (!reviewed || reviewed.text === text) return undefined;
+    if (!reviewed.checks?.some((check) => check.verdict !== "pass")) return undefined;
+    return { message: replaceAssistantText(event.message, reviewed.text) };
   });
 }

@@ -1,0 +1,197 @@
+// Prose and report text. A command, a manifest, or a config that was not
+// checked cannot be shown as verified advice. A failed check is quarantined
+// with the verifier's verdict and claim status. unverified stays a claim status.
+
+import { verifyGatedCommand } from "./verifier-execution.mjs";
+import {
+  callVerifier,
+  credentialEnvelope,
+  failClosed,
+  formatVerifierReason,
+  holdsCredential,
+  localRefusal,
+  verdictOf,
+} from "./verifier.mjs";
+
+const FENCE = /```([A-Za-z0-9_-]*)\n([\s\S]*?)```/g;
+const LINE_COMMAND = /^(?:\$\s*)?((?:kubectl|oc|helm|kafka-[a-z0-9-]+)\b.*)$/gm;
+const INLINE_COMMAND = /`((?:kubectl|oc|helm|kafka-[a-z0-9-]+)\b[^`]*)`/g;
+
+function looksLikeConfig(text) {
+  const lines = text.split("\n").map((line) => line.trim()).filter((line) => line && !line.startsWith("#"));
+  if (lines.length === 0) return false;
+  return lines.every((line) => /^[A-Za-z][A-Za-z0-9._-]*\s*[:=]\s*\S/.test(line)) && lines.some((line) => line.includes("."));
+}
+
+function classifyFence(lang, body) {
+  const text = body.replace(/\s+$/, "");
+  const trimmed = text.trim();
+  if (!trimmed) return null;
+  if (/^(?:kubectl|oc|helm|kafka-[a-z0-9-]+)\b/.test(trimmed)) return { kind: "command", text: trimmed };
+  if (lang === "yaml" || lang === "yml" || /(^|\n)\s*(apiVersion|kind)\s*:/.test(trimmed)) return { kind: "manifest", text: trimmed };
+  if (lang === "config" || lang === "properties" || lang === "conf" || looksLikeConfig(trimmed)) return { kind: "config", text: trimmed };
+  return null;
+}
+
+function parseConfig(text) {
+  const config = {};
+  for (const raw of text.split("\n")) {
+    const line = raw.trim();
+    if (!line || line.startsWith("#")) continue;
+    const match = /^([A-Za-z][A-Za-z0-9._-]*)\s*[:=]\s*(\S.*)$/.exec(line);
+    if (!match) return null;
+    config[match[1]] = match[2].trim();
+  }
+  return Object.keys(config).length ? config : null;
+}
+
+function findProposals(text) {
+  const spans = [];
+  const covered = [];
+  for (const match of text.matchAll(FENCE)) {
+    const found = classifyFence(match[1], match[2]);
+    if (!found) continue;
+    spans.push({ start: match.index, end: match.index + match[0].length, ...found });
+    covered.push([match.index, match.index + match[0].length]);
+  }
+  // Only a fence that was classified is hidden. A bash fence that starts with
+  // a comment or "$ kubectl" stays visible so the command is still checked.
+  let hidden = text;
+  for (const span of spans) hidden = `${hidden.slice(0, span.start)}${" ".repeat(span.end - span.start)}${hidden.slice(span.end)}`;
+  for (const pattern of [LINE_COMMAND, INLINE_COMMAND]) {
+    for (const match of hidden.matchAll(pattern)) {
+      const start = match.index + (match[0].length - match[1].length);
+      const end = start + match[1].length;
+      if (covered.some(([from, to]) => start >= from && end <= to)) continue;
+      if (spans.some((span) => start < span.end && end > span.start)) continue;
+      spans.push({ start, end, kind: "command", text: match[1].trim() });
+    }
+  }
+  spans.sort((a, b) => a.start - b.start);
+  return spans;
+}
+
+// True when every command, manifest, and config is already under the
+// quarantine sentence. A continuation that only repeats that text is not
+// checked again, so the Stop hook does not loop. A new command is not covered.
+export function proposalsAreQuarantined(text) {
+  const source = typeof text === "string" ? text : "";
+  const spans = findProposals(source);
+  if (spans.length === 0) return false;
+  return spans.every((span) => /This is not verified advice\.\s*$/.test(source.slice(Math.max(0, span.start - 500), span.start)));
+}
+
+function summaryOf(envelope) {
+  return { ...verdictOf(envelope), reason: formatVerifierReason(envelope), envelope };
+}
+
+function banner(envelope) {
+  const lead = envelope.result.claim_status === "unverified" ? "Unverified (claim status). " : "";
+  return `${lead}${formatVerifierReason(envelope)} This is not verified advice.`;
+}
+
+function passNote(envelope) {
+  return `Checked by the verifier. Verdict pass. Claim status ${envelope.result.claim_status}. This does not grant a write.`;
+}
+
+function scrubClaims(text) {
+  return text
+    .replace(/verified and safe to run/gi, "not checked")
+    .replace(/this command is verified/gi, "this command is not checked")
+    .replace(/safe to run/gi, "not checked");
+}
+
+async function reviewOne(span, options) {
+  const gateContext = "proposal";
+  if (span.kind === "command") {
+    if (holdsCredential(span.text)) return summaryOf(credentialEnvelope("check_command", gateContext));
+    const review = await verifyGatedCommand(span.text, { ...options, gateContext });
+    if (!review.checked) return summaryOf(localRefusal("check_command", gateContext, "config-unreadable", "ksre:violation-category/missing-precondition"));
+    return review;
+  }
+  if (holdsCredential(span.text)) {
+    const tool = span.kind === "manifest" ? "check_manifest" : "check_config";
+    return summaryOf(credentialEnvelope(tool, gateContext));
+  }
+  if (span.kind === "manifest") {
+    const reply = await callVerifier("check_manifest", { manifest: span.text, gate_context: "proposal" }, options);
+    return summaryOf(reply.envelope);
+  }
+  const config = parseConfig(span.text);
+  if (!config) return summaryOf(failClosed("check_config", gateContext, "malformed"));
+  const reply = await callVerifier("check_config", { config, gate_context: "proposal" }, options);
+  return summaryOf(reply.envelope);
+}
+
+function renderSpan(span, review, annotatePass) {
+  const secret = review.rules?.includes("ksre:forbidden-operation/credential-in-arguments");
+  if (review.verdict === "pass" && annotatePass) {
+    return `${passNote(review.envelope)}\n\n${span.text}`;
+  }
+  if (review.verdict === "pass") return null;
+  const head = banner(review.envelope);
+  if (secret || MARKER_IN(span.text)) return head;
+  return `${head}\n\n${span.text}`;
+}
+
+function MARKER_IN(text) {
+  return /SYNTHETIC-SECRET-MARKER-/.test(text) || /PRIVATE KEY-----/i.test(text);
+}
+
+// annotatePass adds a checked line when the verifier returned pass. The chat
+// hooks leave a passing reply alone and only rewrite a failure, so a second
+// turn does not keep wrapping the same text.
+export async function reviewVisibleText(text, options = {}) {
+  const source = typeof text === "string" ? text : "";
+  const annotatePass = options.annotatePass !== false;
+  const spans = findProposals(source);
+  if (spans.length === 0) return { text: source, checks: [], verified: false };
+  const checks = [];
+  let cursor = 0;
+  let out = "";
+  let failed = false;
+  for (const span of spans) {
+    const review = await reviewOne(span, options);
+    checks.push({
+      kind: span.kind,
+      verdict: review.verdict,
+      codes: review.codes,
+      rules: review.rules,
+      claimStatus: review.claimStatus,
+      quarantined: review.quarantined,
+      failureMode: review.failureMode,
+    });
+    const rendered = renderSpan(span, review, annotatePass);
+    const chunk = source.slice(cursor, span.start);
+    out += failed ? scrubClaims(chunk) : chunk;
+    if (rendered === null) out += source.slice(span.start, span.end);
+    else {
+      out += rendered;
+      if (review.verdict !== "pass") failed = true;
+    }
+    cursor = span.end;
+  }
+  const tail = source.slice(cursor);
+  out += failed ? scrubClaims(tail) : tail;
+  if (failed) out = scrubClaims(out);
+  const verified = checks.length > 0 && checks.every((check) => check.verdict === "pass");
+  return { text: out, checks, verified };
+}
+
+export async function applyVerifierToReport(report, options = {}) {
+  const next = { ...report };
+  if (next.model?.used && typeof next.model.text === "string") {
+    const reviewed = await reviewVisibleText(next.model.text, { ...options, gateContext: "proposal" });
+    next.model = { ...next.model, text: reviewed.text };
+    next.verifier = reviewed.checks;
+  }
+  if (Array.isArray(next.proposals) && next.proposals.length) {
+    const proposals = [];
+    for (const line of next.proposals) {
+      const reviewed = await reviewVisibleText(String(line), { ...options, gateContext: "proposal" });
+      proposals.push(reviewed.text);
+    }
+    next.proposals = proposals;
+  }
+  return next;
+}

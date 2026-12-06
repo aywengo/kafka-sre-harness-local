@@ -22,6 +22,7 @@ export const PROTECTED_SKILLS = new Set([
   "knowledge-base",
   "runbooks",
   "no-ai-slop",
+  "verifier",
 ]);
 
 const TOPICS = {

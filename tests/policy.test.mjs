@@ -856,3 +856,15 @@ test("HOME moves the default kubeconfig, and a percent-encoded word can hide a S
   }
   assert.equal(kind("kubectl get pods -n kafka"), "read");
 });
+
+test("the verifier's manifest is data, and plan_diagnostics is a read", () => {
+  const manifest = "apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: example\ndata:\n  note: hello\n";
+  const tool = "mcp__kafka-sre-verifier__check_manifest";
+  assert.equal(classifyTool(tool, { manifest }).allow, true);
+  assert.equal(classifyTool(tool, { manifest: "apiVersion: v1\nkind: ConfigMap\ndata:\n  token: opaque-value\n" }).kind, "block");
+  assert.equal(classifyTool(tool, { manifest: "data: { token: opaque-value }" }).kind, "block");
+  assert.equal(classifyTool("mcp__schema-registry__check_manifest", { manifest }).kind, "block", "another server's multiline text is still a shell fragment");
+  assert.equal(classifyTool("mcp__kafka-sre-verifier__plan_diagnostics", { symptom: "ksre:symptom/broker-not-ready" }).allow, true);
+  assert.equal(classifyTool("mcp__kafka-sre-verifier__plan_diagnostics", { symptom: "ksre:symptom/x; rm" }).kind, "block");
+  assert.equal(classifyTool("mcp__brokers__plan_diagnostics", { symptom: "ksre:symptom/broker-not-ready" }).kind, "confirm");
+});

@@ -27,8 +27,8 @@ Three, and only these: **Pi**, **Claude Code**, and **OpenCode**. This is a safe
 | Harness | Skills | Write gate |
 | --- | --- | --- |
 | [Pi](https://pi.dev) | `.pi/skills` | **Enforced.** `.pi/extensions/write-gate.js` checks every shell command and MCP call before it runs. `ask` environments prompt you. Pi's own `edit` and `write`, and any tool the gate does not know, prompt you with the file path and are refused when there is no UI; `read`, `grep`, `find` and `ls` run. |
-| Claude Code | `.claude/skills` | **Enforced.** A `PreToolUse` hook (`.claude/settings.json`, `scripts/claude-gate.mjs`) runs the same policy on every Bash command and MCP call, and fails closed if it cannot decide. `ask` environments prompt you. |
-| OpenCode | `.claude/skills` | **Advisory only.** The skills and `AGENTS.md` tell it to run `node src/cli.mjs gate` first, but nothing stops it. Use it for reads, on `read-only` environments, until a blocking hook is added. |
+| Claude Code | `.claude/skills` | **Enforced.** A `PreToolUse` hook (`.claude/settings.json`, `scripts/claude-gate.mjs`) runs the same policy on every Bash command and MCP call, and fails closed if it cannot decide. `ask` environments prompt you. A command that gets through is also checked with the loopback verifier, and a `Stop` hook does the same for a command or config in the reply. |
+| OpenCode | `.claude/skills` | **Advisory only.** The skills and `AGENTS.md` tell it to run `node src/cli.mjs gate` first, but nothing stops it. Use it for reads, on `read-only` environments, until a blocking hook is added. OpenCode does not call the verifier. |
 
 The skills are one set, in `skills/`. `.pi/skills` and `.claude/skills` are links to it, so a new skill reaches every harness at once. `memory accept` writes there.
 
@@ -204,6 +204,12 @@ node src/cli.mjs gate --config config/clusters.example.json -- kubectl --context
 The get prints `allow` and exits 0. The prod delete prints `deny` and exits 1, because the example `prod` has no ownership block. Without `--config` there is no environment, so a delete prints `deny` as well. `gate` prints the action, a colon and the reason, and does not run the command. With several words after `--`, `gate` judges them as the shell passed them, so `-o jsonpath='{.items[*].metadata.name}'` is allowed; one quoted argument holding a whole command line is judged as a string, where an unquoted `?`, `*` or `[` is blocked. `gate` reads the real clock, and the ownership dates in `config/clusters.example.json` are fixed: once one is older than its `maxAgeDays`, every change prints `deny` with a stale-evidence reason until you renew `verifiedAt`.
 
 The same gate is checked against the shared safety ontology in CI. See [Drift check](docs/drift.md).
+
+## Verifier
+
+Pi and Claude Code send a `kubectl`, `oc`, `helm`, or `kafka-*` command to a verifier on `127.0.0.1` after the write gate says `allow` or `ask`, including when the model never calls the tool. A command, manifest, or config in the reply is checked the same way. Anything short of a pass blocks execution. In a reply it is quarantined and is not verified advice. `unverified` is a claim status, not a sixth gate word. `gate` itself does not call the verifier, and neither do the CLI's own reads.
+
+The process is not in this repo. Start `kafka-sre-verifier-mcp` at `fdecd1e0a31f15fe46283e3e68ffebd78d3889e3` with `--transport http`. The client pins kafka-sre-ontology `0.3.0` at `a0c74966ec2e931f410a045b2c2f9f63d95a94c8` with bundle `sha256:5fb38c3104aa19e13382ae2af10bc25f3cc06dfbc8562e3ac277d0a18829242a`, and refuses `0.2.0`. `check_config`, `check_manifest`, and `check_command` are not in that server's published contract. A reply is trusted only when it matches the shared envelope. `lookup_fact_frames` is not registered. Details are in [Verifier](docs/verifier.md).
 
 ## Advice the model is allowed to give
 
