@@ -5,7 +5,7 @@ description: Check a Kafka command, config snippet, or Strimzi manifest with the
 
 # Verifier
 
-The verifier is a separate process on `127.0.0.1`. This repo does not contain it. Pi and Claude Code start `scripts/verifier-mcp.mjs`, which forwards five tools to that process. `lookup_fact_frames` is not one of them.
+The verifier is a separate process on `127.0.0.1`. This repo does not contain it. Pi and Claude Code start `scripts/verifier-mcp.mjs`, which forwards seven tools to that process: five checks and the read-only lookups `lookup_fact_frames` and `lookup_kb`.
 
 The tools are `check_action`, `plan_diagnostics`, `check_config`, `check_manifest`, and `check_command`. Call one when you are about to run a command or put a config in the reply. The hook also calls the verifier when you do not. A miss blocks the command. A miss in a reply is quarantined and is not verified advice.
 
@@ -21,7 +21,7 @@ These become `block` before a command runs, and `repair` with the claim status `
 
 `kubectl --dry-run=server` and `kubectl apply -k` are refused here. The check stays offline. A Secret, a password, or a token is not sent.
 
-`check_command` sends `command`, `check_manifest` sends `manifest_yaml`, and `check_config` sends `scope` plus `config`. A pass is accepted only when the HTTP status is 200 and the body is the shared envelope. Anything else is a failure. `lookup_fact_frames` is not registered.
+`check_command` sends `command`, `check_manifest` sends `manifest_yaml`, and `check_config` sends `scope` plus `config`. A pass is accepted only when the HTTP status is 200 and the body is the shared envelope. Anything else is a failure.
 
 ## What you do
 

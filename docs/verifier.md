@@ -1,11 +1,11 @@
 # Verifier
 
-Pi and Claude Code ask a loopback verifier before a `kubectl`, `oc`, `helm`, or `kafka-*` command runs, and before a command, manifest, or config in a reply is left as advice. The service is [kafka-sre-verifier-mcp](https://github.com/aywengo/kafka-sre-verifier-mcp) at `10e27be4af557d732a9c7c0a5ec84d2643d434bb` (the merge of pull request 7). This repo does not copy that code. It speaks HTTP to `127.0.0.1` only.
+Pi and Claude Code ask a loopback verifier before a `kubectl`, `oc`, `helm`, or `kafka-*` command runs, and before a command, manifest, or config in a reply is left as advice. The service is [kafka-sre-verifier-mcp](https://github.com/aywengo/kafka-sre-verifier-mcp) at `971419a12bac7cad6e93375d00d6d57055077dfe` (the merge of pull request 7). This repo does not copy that code. It speaks HTTP to `127.0.0.1` only.
 
 Start it yourself, bound to loopback:
 
 ```bash
-uvx --from git+https://github.com/aywengo/kafka-sre-verifier-mcp@10e27be4af557d732a9c7c0a5ec84d2643d434bb kafka-sre-verifier-mcp --transport http
+uvx --from git+https://github.com/aywengo/kafka-sre-verifier-mcp@971419a12bac7cad6e93375d00d6d57055077dfe kafka-sre-verifier-mcp --transport http
 ```
 
 The default is `http://127.0.0.1:8765`. `KAFKA_SRE_VERIFIER_URL` replaces it and must be `http` on `127.0.0.1`, `localhost`, or `::1`, with no user, password, or path. `KAFKA_SRE_VERIFIER_TIMEOUT_MS` is the wait, from 50 to 30000, default 3000. An empty value leaves the default. A URL that is not loopback is not called.

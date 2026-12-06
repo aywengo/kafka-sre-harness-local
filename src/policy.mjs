@@ -1641,6 +1641,57 @@ function forbiddenInArguments(value, depth = 0) {
   return "";
 }
 
+// The verifier's two lookups take the members of their published input
+// schemas and nothing else. api_version and the expected_* pins are set by the
+// client, so a caller may omit them. Strings are counted in characters.
+const LOOKUP_COMPONENTS = new Set(["kafka", "strimzi", "argocd", "kubernetes"]);
+const LOOKUP_FIELDS = {
+  api_version: (value) => value === "1",
+  expected_ontology_version: (value) => typeof value === "string" && /^[0-9]+\.[0-9]+\.[0-9]+$/.test(value),
+  expected_bundle_digest: (value) => typeof value === "string" && /^sha256:[0-9a-f]{64}$/.test(value),
+  expected_kb_manifest_sha256: (value) => typeof value === "string" && /^[0-9a-f]{64}$/.test(value),
+  component: (value) => typeof value === "string" && LOOKUP_COMPONENTS.has(value),
+  version: (value) => typeof value === "string" && /^[0-9A-Za-z][0-9A-Za-z.+-]{0,31}$/.test(value),
+};
+const LOOKUP_SHAPES = {
+  lookup_fact_frames: {
+    maxLimit: 50,
+    fields: {
+      ...LOOKUP_FIELDS,
+      config_key: (value) => typeof value === "string" && /^[A-Za-z][A-Za-z0-9._-]{0,200}$/.test(value),
+      symptom: (value) => typeof value === "string" && /^ksre:symptom\/[a-z0-9][a-z0-9-]{0,100}$/.test(value),
+    },
+    needsOne: ["component", "config_key", "symptom"],
+  },
+  lookup_kb: {
+    maxLimit: 10,
+    fields: {
+      ...LOOKUP_FIELDS,
+      query: (value) => typeof value === "string" && [...value].length >= 1 && [...value].length <= 512,
+    },
+    needsOne: ["query"],
+  },
+};
+
+// "" when the arguments fit the published shape, otherwise the reason they do not.
+function lookupArgumentProblem(leaf, toolArguments) {
+  const shape = LOOKUP_SHAPES[leaf];
+  const args = toolArguments ?? {};
+  if (!args || typeof args !== "object" || Array.isArray(args)) return `MCP tool ${leaf} takes an object of arguments.`;
+  for (const [key, value] of Object.entries(args)) {
+    if (key === "limit") {
+      if (!Number.isInteger(value) || value < 1 || value > shape.maxLimit) return `MCP tool ${leaf} takes a limit from 1 to ${shape.maxLimit}.`;
+    } else if (!Object.hasOwn(shape.fields, key)) {
+      return `MCP tool ${leaf} has no argument named "${key}".`;
+    } else if (!shape.fields[key](value)) {
+      return `The ${key} argument of ${leaf} is not in the published shape.`;
+    }
+  }
+  if (!shape.needsOne.some((key) => Object.hasOwn(args, key))) return `MCP tool ${leaf} needs ${shape.needsOne.join(" or ")}.`;
+  if (Object.hasOwn(args, "version") && !Object.hasOwn(args, "component")) return `The version argument of ${leaf} needs a component.`;
+  return "";
+}
+
 // toolArguments is the tool's input. Missing arguments are treated as {}.
 export function classifyTool(toolName, toolArguments) {
   if (typeof toolName !== "string" || !toolName.startsWith("mcp__")) {
@@ -1668,6 +1719,13 @@ export function classifyTool(toolName, toolArguments) {
     const problem = forbiddenInArguments(toolArguments ?? {});
     if (problem) return block(problem);
     return allow("MCP tool plan_diagnostics is read-only.");
+  }
+  // The two lookups read a knowledge base. Their names are not on the
+  // read-only prefix list, and only this server's are allowed.
+  if (server === "kafka-sre-verifier" && Object.hasOwn(LOOKUP_SHAPES, leaf)) {
+    const problem = forbiddenInArguments(toolArguments ?? {}) || lookupArgumentProblem(leaf, toolArguments);
+    if (problem) return block(problem);
+    return allow(`MCP tool ${leaf} is read-only.`);
   }
   const found = forbiddenInArguments(toolArguments ?? {});
   if (found) return block(found);

@@ -1,0 +1,74 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "lookup_fact_frames input",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "api_version"
+  ],
+  "properties": {
+    "api_version": {
+      "const": "1"
+    },
+    "expected_ontology_version": {
+      "type": "string",
+      "pattern": "^[0-9]+\\.[0-9]+\\.[0-9]+$(?!\\n)"
+    },
+    "expected_bundle_digest": {
+      "type": "string",
+      "pattern": "^sha256:[0-9a-f]{64}$(?!\\n)"
+    },
+    "expected_kb_manifest_sha256": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$(?!\\n)"
+    },
+    "component": {
+      "enum": [
+        "kafka",
+        "strimzi",
+        "argocd",
+        "kubernetes"
+      ]
+    },
+    "version": {
+      "type": "string",
+      "pattern": "^[0-9A-Za-z][0-9A-Za-z.+-]{0,31}$(?!\\n)"
+    },
+    "config_key": {
+      "type": "string",
+      "pattern": "^[A-Za-z][A-Za-z0-9._-]{0,200}$(?!\\n)"
+    },
+    "symptom": {
+      "type": "string",
+      "pattern": "^ksre:symptom/[a-z0-9][a-z0-9-]{0,100}$(?!\\n)"
+    },
+    "limit": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 50,
+      "default": 20
+    }
+  },
+  "anyOf": [
+    {
+      "required": [
+        "component"
+      ]
+    },
+    {
+      "required": [
+        "config_key"
+      ]
+    },
+    {
+      "required": [
+        "symptom"
+      ]
+    }
+  ],
+  "dependentRequired": {
+    "version": [
+      "component"
+    ]
+  }
+}

@@ -5,11 +5,60 @@
 import { createServer } from "node:http";
 import { passEnvelope } from "../src/verifier.mjs";
 
-const TOOLS = ["check_action", "plan_diagnostics", "check_config", "check_manifest", "check_command"];
+const LOOKUPS = ["lookup_fact_frames", "lookup_kb"];
+const TOOLS = ["check_action", "plan_diagnostics", "check_config", "check_manifest", "check_command", ...LOOKUPS];
+
+// The shape the pinned service answers a lookup with: details.kb, a page of
+// records, and the match counts.
+export function lookupRecord(overrides = {}) {
+  return {
+    component: null,
+    conditions: [],
+    id: "overlay:broker-disk-low.md#1",
+    kind: "note",
+    match: "lexical",
+    provenance: "org-overlay",
+    rank: 1,
+    required_collectors: [],
+    source: { lines: [1, 5], path: "broker-disk-low.md", upstream: [] },
+    text: "A broker's disk is low, or will be soon.",
+    text_truncated: false,
+    title: "A broker's disk is low, or will be soon",
+    version: null,
+    ...overrides,
+  };
+}
+
+export function lookupDetails(records = [lookupRecord()]) {
+  return {
+    kb: {
+      bundle: null,
+      overlay: { digest: "a".repeat(64), files: 1, records: records.length, refused: { entry: 0, malformed: 0, secret_shaped: 0 } },
+    },
+    matches_by_provenance: { "org-overlay": records.length, "public-pinned": 0 },
+    records,
+    total_matches: records.length,
+    truncated: false,
+  };
+}
 
 function scripted(tool, gate, script) {
   if (script.kind === "malformed") return { nope: true };
   const body = passEnvelope(tool, gate);
+  if (script.kind === "nohit") {
+    const rule = script.rule ?? "verifier:rule/kb-no-match";
+    body.result.verdict = "repair";
+    body.result.deterministic_verdict = "repair";
+    body.result.claim_status = "unverified";
+    body.result.violations = [{
+      code: "ksre:violation-category/missing-precondition",
+      category: "ksre:violation-category/missing-precondition",
+      rule,
+      message: rule.endsWith("kb-not-loaded") ? "No knowledge base is loaded in this service." : "No record of the loaded knowledge base matches the request.",
+    }];
+    body.details = lookupDetails([]);
+    return body;
+  }
   if (script.kind === "version") {
     body.ontology = { ...body.ontology, version: "0.2.0" };
     body.result.contract_version = "0.2.0";
@@ -33,6 +82,7 @@ function scripted(tool, gate, script) {
   delete body.result.failure_mode;
   // passEnvelope's details is {}. findings go there, as the live service does.
   if (Array.isArray(script.findings)) body.details = { findings: script.findings };
+  if (script.details !== undefined) body.details = script.details;
   return body;
 }
 
@@ -58,9 +108,12 @@ export async function startFixture(script = { kind: "pass" }) {
       if (current.hang) return;
       const name = String(req.url.split("?")[0]).replace("/v1/", "").replaceAll("-", "_");
       const tool = TOOLS.includes(name) ? name : "check_command";
-      const gate = tool === "plan_diagnostics" ? "proposal" : (body.gate_context === "proposal" ? "proposal" : "tool-execution");
+      const lookup = LOOKUPS.includes(tool);
+      const gate = tool === "plan_diagnostics" || lookup ? "proposal" : (body.gate_context === "proposal" ? "proposal" : "tool-execution");
       const chosen = current.only && current.only !== tool ? { kind: "pass" } : current;
-      const payload = chosen.kind === "pass" || !chosen.kind ? passEnvelope(tool, gate) : scripted(tool, gate, chosen);
+      let payload = chosen.kind === "pass" || !chosen.kind ? passEnvelope(tool, gate) : scripted(tool, gate, chosen);
+      // A plain pass on a lookup carries a record, as the real service does.
+      if (lookup && (chosen.kind === "pass" || !chosen.kind)) payload.details = chosen.details ?? lookupDetails();
       res.writeHead(200, { "content-type": "application/json" });
       res.end(JSON.stringify(payload));
     });
