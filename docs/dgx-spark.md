@@ -53,7 +53,7 @@ Confirm a short completion returns plain text (no reasoning block):
 ```bash
 curl -sS http://127.0.0.1:18090/v1/chat/completions \
   -H 'content-type: application/json' \
-  -d '{"model":"kafka-sre-gemma4-31b-nvfp4","temperature":0,"max_tokens":32,"messages":[{"role":"user","content":"Reply with the word ok."}]}'
+  -d '{"model":"kafka-sre-gemma4-31b-nvfp4","temperature":0,"max_tokens":32,"chat_template_kwargs":{"enable_thinking":false},"messages":[{"role":"user","content":"Reply with the word ok."}]}'
 ```
 
 ## 3. Point the harness CLI and dashboard at it
@@ -76,16 +76,16 @@ Add a `spark-nvfp4` entry to your gitignored `config/llm.json` (copied from `con
 }
 ```
 
-Or use the environment-variable fallback (no `config/llm.json` needed):
+Or use the environment-variable fallback against the example incident (no `config/llm.json` or live cluster needed):
 
 ```bash
 LOCAL_LLM_BASE_URL=http://127.0.0.1:18090/v1 \
 LOCAL_LLM_MODEL=kafka-sre-gemma4-31b-nvfp4 \
 LOCAL_LLM_API=openai \
-node src/cli.mjs health
+node src/cli.mjs triage --file incidents/example-lag.json --config config/clusters.example.json
 ```
 
-Leave `LOCAL_LLM_API_KEY` unset unless you configure `--api-key` on vLLM. A model server that is down or a closed tunnel is never fatal to the harness: reports still render every fact section and state that the model was not reached.
+Note that the `LOCAL_LLM_*` environment fallback has no timeout setting and uses the client's 30-second default. Prefer `config/llm.json` with `"timeoutSeconds": 120` for routine runs, since this server decodes at about 10 tokens/s and the summarizer allows up to 600 output tokens. Leave `LOCAL_LLM_API_KEY` unset unless you configure `--api-key` on vLLM. A model server that is down or a closed tunnel is never fatal to the harness: reports still render every fact section and state that the model was not reached.
 
 ## Why not Pi yet
 
