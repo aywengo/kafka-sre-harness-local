@@ -163,3 +163,112 @@ test("the Pi write gate honors environment trust and ownership evidence", async 
     else process.env.KAFKA_SRE_CONFIG = saved;
   }
 });
+
+test("the Pi write gate asks before pi's own file tools and any tool it does not know, and lets the read-only ones run", async (t) => {
+  const saved = process.env.KAFKA_SRE_CONFIG;
+  // An allow-all environment with fresh evidence: a file change is still put to the operator.
+  process.env.KAFKA_SRE_CONFIG = await configWith([
+    { name: "lab", trust: "allow-all", kubeContext: "kind-lab", namespace: "kafka", ownership: OWNED },
+  ]);
+  const asked = [];
+  const confirm = (answer) => ({ hasUI: true, ui: { confirm: async (title, reason) => { asked.push([title, reason]); return answer; } } });
+  const edit = { toolName: "edit", input: { path: "config/schedules.json", edits: [{ oldText: "a", newText: "b" }] } };
+  const write = { toolName: "write", input: { path: "runbooks/disk-low.md", content: "# Disk low\n" } };
+
+  try {
+    await t.test("edit and write run when the operator confirms, and the prompt names the tool and the path", async () => {
+      asked.length = 0;
+      const handlers = load();
+      assert.equal(await handlers.tool_call(edit, confirm(true)), undefined);
+      assert.equal(await handlers.tool_call(write, confirm(true)), undefined);
+      assert.equal(asked.length, 2);
+      assert.equal(asked[0][0], "Pi edit");
+      assert.match(asked[0][1], /The edit tool changes a file\. Target path: "config\/schedules\.json"/);
+      assert.equal(asked[1][0], "Pi write");
+      assert.match(asked[1][1], /The write tool changes a file\. Target path: "runbooks\/disk-low\.md"/);
+    });
+
+    await t.test("edit and write are blocked when the operator refuses", async () => {
+      asked.length = 0;
+      const handlers = load();
+      for (const call of [edit, write]) {
+        const refused = await handlers.tool_call(call, confirm(false));
+        assert.equal(refused.block, true, call.toolName);
+        assert.match(refused.reason, /Blocked by the operator/);
+      }
+      assert.equal(asked.length, 2);
+    });
+
+    await t.test("edit and write are refused with no UI, and with a UI that cannot confirm, with the tool and the path in the reason", async () => {
+      const handlers = load();
+      for (const ctx of [{ hasUI: false }, { hasUI: true, ui: {} }, undefined]) {
+        const editRefused = await handlers.tool_call(edit, ctx);
+        assert.equal(editRefused.block, true);
+        assert.match(editRefused.reason, /The edit tool changes a file\. Target path: "config\/schedules\.json"\. It runs only when the operator approves it\./);
+        const writeRefused = await handlers.tool_call(write, ctx);
+        assert.equal(writeRefused.block, true);
+        assert.match(writeRefused.reason, /The write tool changes a file\. Target path: "runbooks\/disk-low\.md"/);
+      }
+      // A path is quoted, so a line break in it cannot pose as a second line of the prompt.
+      const odd = await handlers.tool_call({ toolName: "write", input: { path: "a\nb", content: "" } }, { hasUI: false });
+      assert.match(odd.reason, /Target path: "a\\nb"\./);
+      const noPath = await handlers.tool_call({ toolName: "write", input: { content: "" } }, { hasUI: false });
+      assert.equal(noPath.block, true);
+      assert.match(noPath.reason, /Target path: no path the gate could read\./);
+    });
+
+    await t.test("pi's read-only tools run without a question, with or without a UI", async () => {
+      asked.length = 0;
+      const handlers = load();
+      const reads = [
+        { toolName: "read", input: { path: "README.md" } },
+        { toolName: "grep", input: { pattern: "trust", path: "src" } },
+        { toolName: "find", input: { pattern: "*.mjs", path: "src" } },
+        { toolName: "ls", input: { path: "." } },
+      ];
+      for (const call of reads) {
+        assert.equal(await handlers.tool_call(call, { hasUI: false }), undefined, call.toolName);
+        assert.equal(await handlers.tool_call(call, confirm(false)), undefined, call.toolName);
+      }
+      assert.equal(asked.length, 0, "a read is never put to the operator");
+    });
+
+    await t.test("a tool name the gate does not know is held like edit and write", async () => {
+      asked.length = 0;
+      const handlers = load();
+      for (const toolName of ["codemode", "tool_search", "read_mcp_resource", "my_extension_tool", "Edit", "WRITE"]) {
+        const call = { toolName, input: { path: "notes.md" } };
+        const refused = await handlers.tool_call(call, { hasUI: false });
+        assert.equal(refused?.block, true, toolName);
+        assert.match(refused.reason, new RegExp(`The ${toolName} tool is not one the write gate knows`));
+        assert.match(refused.reason, /Target path: "notes\.md"/);
+        assert.equal((await handlers.tool_call(call, confirm(false))).block, true, toolName);
+        assert.equal(await handlers.tool_call(call, confirm(true)), undefined, toolName);
+      }
+      assert.equal(asked.length, 12);
+      assert.equal(asked[0][0], "Pi codemode");
+      for (const toolName of [undefined, null, "", 42]) {
+        const refused = await handlers.tool_call({ toolName, input: {} }, { hasUI: false });
+        assert.equal(refused?.block, true, String(toolName));
+        assert.match(refused.reason, /A tool call with no name is not one the write gate knows/);
+      }
+    });
+
+    await t.test("bash and MCP calls keep their own answers, and never get the file prompt", async () => {
+      asked.length = 0;
+      const handlers = load();
+      assert.equal(await handlers.tool_call({ toolName: "bash", input: { command: "kubectl --context kind-lab -n kafka get pods" } }, confirm(false)), undefined);
+      assert.equal(await handlers.tool_call({ toolName: "bash", input: { command: "kubectl --context kind-lab -n kafka annotate pod x a=b" } }, { hasUI: false }), undefined);
+      const secret = await handlers.tool_call({ toolName: "bash", input: { command: "kubectl --context kind-lab get secret x" } }, confirm(true));
+      assert.equal(secret.block, true);
+      assert.doesNotMatch(secret.reason, /write gate knows|changes a file/);
+      const mcp = await handlers.tool_call({ toolName: "mcp__schema_registry__delete_subject", input: { subject: "orders-value" } }, { hasUI: false });
+      assert.equal(mcp.block, true);
+      assert.doesNotMatch(mcp.reason, /write gate knows|changes a file/);
+      assert.equal(asked.length, 0);
+    });
+  } finally {
+    if (saved === undefined) delete process.env.KAFKA_SRE_CONFIG;
+    else process.env.KAFKA_SRE_CONFIG = saved;
+  }
+});

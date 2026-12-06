@@ -118,7 +118,7 @@ MCP reads are tool names, after the `mcp__server__` prefix, that start with `lis
 | `skills/*/SKILL.md` | The one set of skills for every harness: the CLI driver, Strimzi health, consumer lag, schema change, incident triage, loops (defining checks, follow-ups and alerts), the knowledge base (what to record, where, and how), runbooks (finding by finding: read-only checks, what it means, what the operator changes), and `no-ai-slop` (how to write a reply, from a third party under the MIT license; see its `SOURCE.md`). `.pi/skills` and `.claude/skills` are links to it |
 | `.claude/settings.json`, `scripts/claude-gate.mjs` | Claude Code's `PreToolUse` hook: the same policy as the Pi extension, through `src/gate-hook.mjs`, failing closed |
 | `.pi/mcp.json` | Schema Registry viewer and brokers image, both `enabled: false` |
-| `.pi/extensions/write-gate.js` | `tool_call` and `user_bash` hooks into `policy.mjs` |
+| `.pi/extensions/write-gate.js` | `tool_call` and `user_bash` hooks into `policy.mjs`; Pi's own `edit` and `write`, and any tool it does not know, are an `ask` |
 | `examples/models.ollama.json` | Copy or merge into `~/.pi/agent/models.json` |
 | `AGENTS.md` | Short rules loaded with the project |
 

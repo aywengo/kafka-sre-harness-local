@@ -24,12 +24,33 @@ async function loadEnvironments() {
   }
 }
 
+// Pi's own tools (pi 1.8.0): read, bash, powershell, edit, write, grep, find and ls. These four only
+// read (they are pi's own read-only set), so they run without a question.
+const READ_ONLY_TOOLS = new Set(["read", "grep", "find", "ls"]);
+// These two change files. Any other tool name the gate does not know is put to the operator the same
+// way, so a tool added later is held, not let through.
+const FILE_TOOLS = new Set(["edit", "write"]);
+
+// An edit, a write, or a tool the gate does not know is an ask that names the tool and its target path.
+function fileChange(toolName, input) {
+  const named = typeof toolName === "string" && toolName !== "";
+  const tool = named ? `The ${toolName} tool` : "A tool call with no name";
+  const raw = typeof input?.path === "string" && input.path !== "" ? input.path : null;
+  const target = raw === null ? "no path the gate could read" : JSON.stringify(raw.length > 200 ? `${raw.slice(0, 200)}...` : raw);
+  const what = FILE_TOOLS.has(toolName) ? "changes a file" : "is not one the write gate knows, so it is held like a file change";
+  return {
+    action: "ask",
+    title: named ? `Pi ${toolName}` : "Pi tool",
+    reason: `${tool} ${what}. Target path: ${target}. It runs only when the operator approves it.`,
+  };
+}
+
 // The decision's action is the whole answer: allow runs, ask goes to the operator
 // (and is refused when there is no UI), anything else is refused with the reason.
 async function verdict(decision, ctx) {
   if (decision.action === "allow") return { proceed: true };
   if (decision.action === "ask" && ctx?.hasUI && ctx.ui?.confirm) {
-    const title = decision.environment ? `Write on ${decision.environment}` : "Kafka write";
+    const title = decision.title ?? (decision.environment ? `Write on ${decision.environment}` : "Kafka write");
     const ok = await ctx.ui.confirm(title, decision.reason);
     if (ok) return { proceed: true };
     return { proceed: false, reason: "Blocked by the operator." };
@@ -63,8 +84,10 @@ export default function writeGate(pi, options = {}) {
       decision = enforceShell(event.input.command, environments, { now: now() });
     } else if (typeof event.toolName === "string" && event.toolName.startsWith("mcp__")) {
       decision = enforceTool(event.toolName, environments, { now: now(), arguments: event.input });
-    } else {
+    } else if (READ_ONLY_TOOLS.has(event.toolName)) {
       return undefined;
+    } else {
+      decision = fileChange(event.toolName, event.input);
     }
     const result = await verdict(decision, ctx);
     if (result.proceed) return undefined;
