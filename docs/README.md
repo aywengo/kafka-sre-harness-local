@@ -9,6 +9,7 @@ Operator notes for the local Strimzi on-call loop. Real cluster names, kube cont
 - [The journal](journal.md) — a file for each day, for each environment and for all of them: what came up, what cleared, what was acknowledged and noted.
 - [Runbooks](runbooks.md) — what a runbook is here, its format, how to find one for a finding, and the four that ship as examples.
 - [oMLX](omlx.md) — run Pi and the CLI summarizer on a local MLX server.
+- [DGX Spark](dgx-spark.md) — run the CLI and dashboard summarizer on a DGX Spark NVFP4 server over an SSH loopback tunnel (summarizer only; Pi tool-calling awaits M10).
 - [FAQ](faq.md) — schedules that stay due, skipped webhooks, playbooks, and the write gate.
 - [Architecture](architecture.md) — the Pi session, the CLI, and where facts are allowed to go.
 - [Drift check](drift.md) — how the write gate is checked against the shared safety ontology, how to run it, and what a green run does not prove.
