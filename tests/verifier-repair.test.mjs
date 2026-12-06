@@ -796,7 +796,7 @@ describe("verifier repair", () => {
   test("(k) --max-retries is validated once for every command, before anything runs", async () => {
     const dir = await mkdtemp(path.join(tmpdir(), "kafka-sre-repair-flag-"));
     try {
-      const env = { ...process.env };
+      const env = { ...process.env, KAFKA_SRE_MEMORY: path.join(dir, "memory") };
       const schedules = path.join(dir, "schedules.json");
       await writeFile(schedules, JSON.stringify({ schedules: [] }), "utf8");
       const common = ["--schedules", schedules, "--state", path.join(dir, "schedules-state.json"), "--loop-state", path.join(dir, "loops.json"), "--lock", path.join(dir, "loop.lock"), "--memory", path.join(dir, "memory"), "--outbox", path.join(dir, "outbox")];
@@ -808,14 +808,16 @@ describe("verifier repair", () => {
       assert.match(bare.stderr, /--max-retries must be 0, 1, or 2\./);
       assert.deepEqual(await readdir(dir).then((names) => names.sort()), ["schedules.json"], "nothing ran before the refusal");
 
-      const gate = await runCli(["gate", "--max-retries", "9", "--", "kubectl", "get", "pods"], env);
+      const gate = await runCli(["gate", "--memory", path.join(dir, "memory"), "--max-retries", "9", "--", "kubectl", "get", "pods"], env);
       assert.notEqual(gate.code, 0);
       assert.match(gate.stderr, /--max-retries must be 0, 1, or 2\./);
       assert.equal(gate.stdout.includes("allow"), false);
 
-      const plain = await runCli(["gate", "--", "kubectl", "get", "pods"], env);
+      const plain = await runCli(["gate", "--memory", path.join(dir, "memory"), "--", "kubectl", "get", "pods"], env);
       assert.equal(plain.code, 0, plain.stderr);
       assert.match(plain.stdout, /allow/);
+      // The row went to the temp memory, not the repo's.
+      assert.match(await readFile(path.join(dir, "memory", "actions", (await readdir(path.join(dir, "memory", "actions"))).find((name) => /^\d{4}-\d{2}$/.test(name)), "log.jsonl"), "utf8"), /allow kubectl get pods/);
     } finally {
       await rm(dir, { recursive: true, force: true });
     }
