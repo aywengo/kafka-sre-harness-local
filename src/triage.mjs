@@ -11,6 +11,7 @@ import { applyVerifierToReport, reviewVisibleText } from "./verifier-proposals.m
 import { requireMaxRetries } from "./verifier-repair.mjs";
 import { resolveTimeout } from "./verifier.mjs";
 import { resolveCluster } from "./clusters.mjs";
+import { scrubText } from "./scrub.mjs";
 
 // What the model may see of the evidence. Overlay text (title, conditions,
 // source path) never leaves the machine through the model call: an overlay
@@ -59,8 +60,9 @@ export async function triage(incident, options) {
   const cluster = resolveCluster(options.config, incident.cluster);
   const namespace = incident.namespace || cluster.namespace;
   const scoped = { ...cluster, namespace };
-  // Incident text is a report, never a command line.
-  const text = String(incident.text ?? "");
+  // Incident text is a report, never a command line. It is free text from a
+  // person or a chat, so it is scrubbed here, once, before any sink sees it.
+  const text = scrubText(incident.text);
   const playbook = incident.playbook || classifyPlaybook(text);
   // A loop can ask for a narrower read than the whole environment (see
   // checks.mjs). Without one, everything is read, as it always was. An unknown

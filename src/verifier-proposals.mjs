@@ -81,8 +81,29 @@ function findProposals(text) {
       spans.push({ start, end, kind: "command", text: match[1].trim() });
     }
   }
+  addIndentedCommands(text, spans);
   spans.sort((a, b) => a.start - b.start);
   return spans;
+}
+
+// A command a reply shows indented, quoted, as a list item, or behind a wrapper
+// (sudo, env, VAR=value, a path). LINE_COMMAND only sees a line that starts with
+// the tool, so these were shown unchecked. Only lines no span covers are read.
+// "#" is not a prompt: it is a heading and a shell comment.
+const LINE_PREFIX = /^[ \t]*(?:>[ \t]*)*(?:(?:[-*+]|\d+[.)])[ \t]+)?(?:\$[ \t]+)?/;
+const WRAPPED_COMMAND = /^(?:(?:(?:sudo|env)(?:[ \t]+-{1,2}[A-Za-z][\w-]*(?:=\S+)?)*|[A-Za-z_][A-Za-z0-9_]*=\S*)[ \t]+)*(?:\S*\/)?(?:kubectl|oc|helm|kafka-[a-z0-9-]+)(?![\w-])/;
+
+function addIndentedCommands(text, spans) {
+  for (const line of text.matchAll(/^.*$/gm)) {
+    const from = line.index;
+    const to = from + line[0].length;
+    if (spans.some((span) => from < span.end && to > span.start)) continue;
+    const prefix = LINE_PREFIX.exec(line[0])[0];
+    const rest = line[0].slice(prefix.length);
+    if (!WRAPPED_COMMAND.test(rest)) continue;
+    const trimmed = rest.trimEnd();
+    spans.push({ start: from + prefix.length, end: from + prefix.length + trimmed.length, kind: "command", text: trimmed });
+  }
 }
 
 function scopeFromKeys(config) {

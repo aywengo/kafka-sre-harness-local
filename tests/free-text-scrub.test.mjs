@@ -1,0 +1,210 @@
+import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
+import { mkdtemp, readdir, readFile, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import test from "node:test";
+import { fileURLToPath } from "node:url";
+import { loadJson } from "../src/clusters.mjs";
+import { redactSecrets } from "../src/memory.mjs";
+import { collectCluster, rootCauseOf, summarizeEvents, summarizeKafka, summarizeKafkaConnect, summarizeKafkaConnector } from "../src/k8s.mjs";
+import { scrubText } from "../src/scrub.mjs";
+import { triage } from "../src/triage.mjs";
+
+const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+const MARK = "SYNTHETIC-SECRET-MARKER";
+const COND = `${MARK}-cond01`;
+const EVENT_BEARER = `${MARK}-event01abc`;
+const EVENT_KEY = `${MARK}-event02`;
+const TEXT_PASSWORD = `${MARK}-text01`;
+const TEXT_TOKEN = `${MARK}-text02`;
+const ALL = [COND, EVENT_BEARER, EVENT_KEY, TEXT_PASSWORD, TEXT_TOKEN];
+
+function incidentFile() {
+  return {
+    cluster: "demo",
+    text: `Brokers are down. password=${TEXT_PASSWORD} and I ran kubectl --token ${TEXT_TOKEN} get pods`,
+    observed: {
+      kafka: {
+        items: [{
+          metadata: { name: "demo" },
+          status: {
+            kafkaVersion: "4.0.0",
+            conditions: [{ type: "Ready", status: "False", reason: "NotReady", message: `Login failed for sasl.jaas.config password=${COND} on listener` }],
+          },
+        }],
+      },
+      pods: { items: [] },
+      events: {
+        items: [{
+          type: "Warning",
+          reason: "Unhealthy",
+          involvedObject: { name: "demo-kafka-0" },
+          message: `Readiness probe failed: Authorization: Bearer ${EVENT_BEARER} and api_key=${EVENT_KEY}`,
+        }],
+      },
+    },
+  };
+}
+
+test("scrubText catches the credential shapes and keeps ordinary text", () => {
+  assert.equal(scrubText(`password=${COND}`), "password=[redacted]");
+  assert.equal(scrubText(`Authorization: Bearer ${EVENT_BEARER}`), "Authorization: [redacted]");
+  assert.equal(scrubText(`curl -H "Bearer ${EVENT_BEARER}" x`).includes(EVENT_BEARER), false);
+  assert.equal(scrubText(`kubectl --token ${TEXT_TOKEN} get pods`), "kubectl --token [redacted] get pods");
+  assert.equal(scrubText(`client_secret: ${COND}`), "client_secret: [redacted]");
+  const harmless = [
+    "Under-replicated partitions",
+    "Readiness probe failed",
+    "token bucket exhausted",
+    "Secret demo-cluster-ca-cert was not found",
+    "Back-off restarting failed container kafka in pod demo-kafka-0",
+    "Liveness probe failed: HTTP probe failed with statuscode: 500",
+    "",
+  ];
+  for (const line of harmless) assert.equal(scrubText(line), line);
+  assert.equal(scrubText(undefined), "");
+  assert.equal(scrubText(null), "");
+});
+
+test("scrubText keeps everything redactSecrets removes, so scrubBundle behaves as before", () => {
+  const dirty = `a xoxb-12345-abc b -----BEGIN PRIVATE KEY-----\nabc\n-----END PRIVATE KEY----- --token=${COND}`;
+  assert.equal(scrubText(dirty).includes("xoxb-12345-abc"), false);
+  assert.equal(scrubText(dirty).includes(COND), false);
+  assert.equal(redactSecrets("a xoxb-12345-abc b"), "a [redacted] b");
+});
+
+test("a condition message on a Kafka resource is scrubbed", () => {
+  const list = { items: [{ metadata: { name: "demo" }, status: { conditions: [{ type: "Ready", status: "False", message: `Login failed password=${COND} on listener` }] } }] };
+  const [line] = summarizeKafka(list);
+  assert.equal(line.includes(COND), false);
+  assert.match(line, /password=\[redacted\] on listener/);
+});
+
+test("a condition message on a KafkaConnect resource is scrubbed", () => {
+  const list = { items: [{ metadata: { name: "demo-connect" }, status: { conditions: [{ type: "Ready", status: "False", message: `Auth failed: Authorization: Bearer ${EVENT_BEARER}` }] } }] };
+  const [line] = summarizeKafkaConnect(list);
+  assert.equal(line.includes(EVENT_BEARER), false);
+  assert.match(line, /\[redacted\]/);
+});
+
+test("a Warning event message is scrubbed", () => {
+  const list = { items: [{ type: "Warning", reason: "Unhealthy", involvedObject: { name: "demo-kafka-0" }, message: `probe failed api_key=${EVENT_KEY}` }] };
+  const [line] = summarizeEvents(list);
+  assert.equal(line.includes(EVENT_KEY), false);
+  assert.match(line, /api_key=\[redacted\]/);
+});
+
+test("a value is scrubbed before the 240 character cut, not after", () => {
+  const padding = "x".repeat(215);
+  const list = { items: [{ type: "Warning", reason: "Unhealthy", involvedObject: { name: "demo-kafka-0" }, message: `${padding} password=${COND}` }] };
+  const [line] = summarizeEvents(list);
+  // Cut after the scrub, the value is gone whole. Cut before it, a prefix of it would be left.
+  assert.equal(line.includes("SYNTHETIC"), false);
+  assert.equal(line.includes("MARKER"), false);
+});
+
+test("a connector trace line is scrubbed, whether it is a cause or the first line", () => {
+  const cause = rootCauseOf(`org.apache.kafka.connect.errors.ConnectException: wrapper\nCaused by: java.io.IOException: bad login password=${COND}\n\tat a.b.C(C.java:1)`);
+  assert.equal(cause.includes(COND), false);
+  assert.match(cause, /password=\[redacted\]/);
+  const first = rootCauseOf(`Failed with token: ${TEXT_TOKEN}\n\tat a.b.C(C.java:1)`);
+  assert.equal(first.includes(TEXT_TOKEN), false);
+  const lines = summarizeKafkaConnector({
+    items: [{
+      metadata: { name: "sink" },
+      status: {
+        conditions: [{ type: "Ready", status: "True" }],
+        connectorStatus: { connector: { state: "RUNNING" }, tasks: [{ id: 0, state: "FAILED", trace: `X: boom\nCaused by: Y: secret=${COND}` }] },
+      },
+    }],
+  });
+  assert.equal(lines[0].includes(COND), false);
+});
+
+test("a kubectl error message that echoes a credential is scrubbed", async () => {
+  const result = await collectCluster(
+    { name: "demo", kubeContext: "ro-ctx", namespace: "kafka" },
+    async () => { throw new Error(`Unable to connect: token=${COND}`); },
+  );
+  assert.equal(result.errors.join("\n").includes(COND), false);
+  assert.match(result.errors.join("\n"), /token=\[redacted\]/);
+});
+
+test("triage keeps all five synthetic secrets out of the report and the model packet", async () => {
+  const config = await loadJson(new URL("../config/clusters.example.json", import.meta.url));
+  const bodies = [];
+  const report = await triage(incidentFile(), {
+    config,
+    llm: {
+      baseUrl: "http://127.0.0.1:11434/v1",
+      model: "demo-model",
+      timeoutMs: 5000,
+      fetchImpl: async (_url, init) => {
+        bodies.push(init.body);
+        return { ok: true, json: async () => ({ choices: [{ message: { content: "The brokers are not ready." } }] }) };
+      },
+    },
+    verifierUrl: "http://127.0.0.1:1",
+    verifierTimeoutMs: 500,
+    execImpl: async () => { throw new Error("kubectl should not run for a fixture"); },
+  });
+  assert.equal(bodies.length, 1, "the model was asked once");
+  const surfaces = {
+    markdown: report.markdown,
+    text: report.text,
+    observed: JSON.stringify(report.observed),
+    findings: JSON.stringify(report.findings),
+    report: JSON.stringify(report),
+    request: bodies.join("\n"),
+  };
+  for (const [where, value] of Object.entries(surfaces)) {
+    for (const secret of ALL) assert.equal(value.includes(secret), false, `${secret} reached ${where}`);
+    assert.equal(value.includes(MARK), false, `a marker prefix reached ${where}`);
+  }
+  assert.match(report.markdown, /password=\[redacted\]/);
+  assert.match(report.text, /--token \[redacted\] get pods/);
+  assert.match(bodies[0], /Brokers are down/);
+});
+
+async function readTree(dir) {
+  const parts = [];
+  for (const entry of await readdir(dir, { recursive: true, withFileTypes: true })) {
+    if (entry.isFile()) parts.push(await readFile(path.join(entry.parentPath ?? entry.path, entry.name), "utf8"));
+  }
+  return parts.join("\n");
+}
+
+test("the CLI prints and writes none of the five synthetic secrets", async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), "kafka-sre-scrub-"));
+  const file = path.join(dir, "incident.json");
+  await writeFile(file, JSON.stringify(incidentFile()));
+  const outbox = path.join(dir, "outbox");
+  const memory = path.join(dir, "memory");
+  const result = await new Promise((resolve) => {
+    const child = spawn(process.execPath, [
+      "src/cli.mjs", "triage",
+      "--file", file,
+      "--config", "config/clusters.example.json",
+      "--no-llm",
+      "--outbox", outbox,
+      "--memory", memory,
+      "--lock", path.join(dir, "loop.lock"),
+    ], { cwd: root, env: process.env });
+    let stdout = "";
+    let stderr = "";
+    child.stdout.on("data", (chunk) => { stdout += chunk; });
+    child.stderr.on("data", (chunk) => { stderr += chunk; });
+    child.on("close", (code) => resolve({ code, stdout, stderr }));
+  });
+  assert.equal(result.code, 0, result.stderr);
+  assert.match(result.stdout, /password=\[redacted\]/);
+  assert.equal(result.stdout.includes(MARK), false, "stdout");
+  assert.equal(result.stderr.includes(MARK), false, "stderr");
+  const written = await readTree(outbox);
+  assert.ok(written.length > 0, "the outbox has a file");
+  assert.equal(written.includes(MARK), false, "outbox");
+  const remembered = await readTree(memory);
+  assert.ok(remembered.length > 0, "the memory has a log");
+  assert.equal(remembered.includes(MARK), false, "memory");
+});

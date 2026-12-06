@@ -140,6 +140,102 @@ function kafkaConfigPaths(argv) {
   return flagFiles(argv, KAFKA_CONFIG_FLAGS);
 }
 
+// The pinned check_command reads flag names only. A config key inside a flag
+// value (--add-config retention.mss=1) is checked here, with check_config.
+// kafka-configs takes its scope from --entity-type or a shortcut flag. Quotas,
+// logger names and the like are not in the config catalogue, so any other
+// entity, or one that cannot be told, is not sent and not refused.
+const ENTITY_SCOPES = { topics: "topic", brokers: "broker" };
+const SHORTCUT_SCOPES = { "--topic": "topic", "--broker": "broker", "--broker-defaults": "broker" };
+const OTHER_ENTITY_FLAG = /^--(?:user|client|ip|group|client-metrics|broker-logger)(?:-defaults)?$/;
+
+function inlineFlagValues(argv, names) {
+  const values = [];
+  for (let i = 1; i < argv.length; i += 1) {
+    const token = String(argv[i]);
+    if (token === "--") break;
+    const eq = token.indexOf("=");
+    const name = eq === -1 ? token : token.slice(0, eq);
+    if (!names.includes(name)) continue;
+    if (eq === -1) {
+      values.push(argv[i + 1]);
+      i += 1;
+    } else {
+      values.push(token.slice(eq + 1));
+    }
+  }
+  return values;
+}
+
+function configsScope(argv) {
+  const found = new Set();
+  for (const type of inlineFlagValues(argv, ["--entity-type"])) found.add(ENTITY_SCOPES[String(type)] ?? "other");
+  for (let i = 1; i < argv.length; i += 1) {
+    const token = String(argv[i]);
+    if (token === "--") break;
+    const name = token.split("=")[0];
+    if (Object.hasOwn(SHORTCUT_SCOPES, name)) found.add(SHORTCUT_SCOPES[name]);
+    else if (OTHER_ENTITY_FLAG.test(name)) found.add("other");
+  }
+  if (found.size !== 1) return "";
+  const [scope] = found;
+  return scope === "other" ? "" : scope;
+}
+
+// Split on commas outside brackets. Null when the brackets do not balance.
+function splitPairs(raw) {
+  const parts = [];
+  let depth = 0;
+  let start = 0;
+  for (let i = 0; i < raw.length; i += 1) {
+    const char = raw[i];
+    if (char === "[") depth += 1;
+    else if (char === "]") {
+      depth -= 1;
+      if (depth < 0) return null;
+    } else if (char === "," && depth === 0) {
+      parts.push(raw.slice(start, i));
+      start = i + 1;
+    }
+  }
+  if (depth !== 0) return null;
+  parts.push(raw.slice(start));
+  return parts;
+}
+
+function kafkaInlineConfigs(argv) {
+  if (!isKafka(argv)) return { checks: [], broken: false };
+  const tool = baseName(argv[0]).toLowerCase().replace(/\.(?:exe|sh|bat)$/, "");
+  let flag;
+  let scope;
+  if (tool === "kafka-configs") {
+    flag = "--add-config";
+    scope = configsScope(argv);
+  } else if (tool === "kafka-topics") {
+    flag = "--config";
+    scope = "topic";
+  } else {
+    return { checks: [], broken: false };
+  }
+  if (!scope) return { checks: [], broken: false };
+  const raws = inlineFlagValues(argv, [flag]);
+  if (raws.length === 0) return { checks: [], broken: false };
+  const config = {};
+  for (const raw of raws) {
+    const parts = typeof raw === "string" && raw !== "--" && !raw.startsWith("-") ? splitPairs(raw) : null;
+    if (!parts) return { checks: [], broken: true };
+    for (const part of parts) {
+      const eq = part.indexOf("=");
+      if (eq <= 0) return { checks: [], broken: true };
+      let value = part.slice(eq + 1);
+      if (value.startsWith("[") && value.endsWith("]")) value = value.slice(1, -1);
+      if (!value) return { checks: [], broken: true };
+      config[part.slice(0, eq)] = value;
+    }
+  }
+  return { checks: [{ scope, config }], broken: false };
+}
+
 function setFiles(argv) {
   if (family(argv) !== "helm") return { entries: [], broken: false };
   const entries = [];
@@ -353,7 +449,8 @@ export async function verifyGatedCommand(command, options = {}) {
     const literals = literalValues(argv);
     const kafkaFiles = kafkaConfigPaths(argv);
     const helmFiles = setFiles(argv);
-    if (sets.broken || literals.broken || kafkaFiles.broken || helmFiles.broken) {
+    const kafkaInline = kafkaInlineConfigs(argv);
+    if (sets.broken || literals.broken || kafkaFiles.broken || helmFiles.broken || kafkaInline.broken) {
       return checked(localRefusal("check_config", gateContext, "config-unreadable", "ksre:violation-category/missing-precondition"));
     }
     const inline = { ...(sets.values ?? {}), ...(literals.values ?? {}) };
@@ -370,6 +467,14 @@ export async function verifyGatedCommand(command, options = {}) {
       const configReply = await callVerifier("check_config", {
         scope: scopeFor(argv, Object.keys(inline).join(" ")),
         config: inline,
+        gate_context: gateContext,
+      }, withGate);
+      if (configReply.envelope.result?.verdict !== "pass") return checked(configReply.envelope);
+    }
+    for (const entry of kafkaInline.checks) {
+      const configReply = await callVerifier("check_config", {
+        scope: entry.scope,
+        config: entry.config,
         gate_context: gateContext,
       }, withGate);
       if (configReply.envelope.result?.verdict !== "pass") return checked(configReply.envelope);
