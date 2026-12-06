@@ -8,7 +8,8 @@
       "kafka": "lab",
       "schemaRegistryUrl": "http://127.0.0.1:8081",
       "bootstrapServers": ["127.0.0.1:9093"],
-      "mcp": ["schema-registry-lab"]
+      "mcp": ["schema-registry-lab"],
+      "ownership": { "verifiedAt": "2026-12-01", "gitopsManaged": false }
     },
     {
       "name": "demo",
@@ -19,7 +20,8 @@
       "kafkaConnect": [{ "name": "demo-connect", "namespace": "kafka-connect" }],
       "schemaRegistryUrl": "http://127.0.0.1:8081",
       "bootstrapServers": ["127.0.0.1:9092"],
-      "mcp": ["schema-registry"]
+      "mcp": ["schema-registry"],
+      "ownership": { "verifiedAt": "2026-12-01", "gitopsManaged": true, "gitopsController": "argocd" }
     },
     {
       "name": "prod",

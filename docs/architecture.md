@@ -32,7 +32,7 @@ flowchart TB
   cli --> chat
 ```
 
-`gate` on the CLI only classifies. In Pi, `.pi/extensions/write-gate.js` classifies and can block the tool call. MCP and the model are reachable from Pi with tools. The CLI's model call has no tools: one chat completion that restates a packet of facts.
+`gate` on the CLI only decides and never runs the command. In Pi, `.pi/extensions/write-gate.js` decides and can block the tool call. The Claude Code hook does the same through `src/gate-hook.mjs`. All three take their answer from one function, `enforceShell` or `enforceTool` in `src/environments.mjs`. MCP and the model are reachable from Pi with tools. The CLI's model call has no tools: one chat completion that restates a packet of facts.
 
 ## What a tick does
 
@@ -81,25 +81,33 @@ The collector's argv is fixed. Incident text is interpolated into the markdown a
 
 ## Write gate
 
-`src/policy.mjs` returns three kinds:
+`src/policy.mjs` classifies a call: kind `read`, `confirm` or `block`, and an `actionClass` of `read`, `write` or `destructive`. Anything not known to be a read or a write is destructive. `src/environments.mjs` (`decide`) turns that into one answer, the `action`, in this order:
 
-| Kind | Meaning |
-| --- | --- |
-| `read` | Pi may run it. `gate` exits 0. |
-| `allow` | The matched environment is `allow-all`, so a confirm-class mutation runs with no prompt. `gate` exits 0. |
-| `confirm` | The matched environment is `ask`. Pi prompts. With no environment file, this is the legacy `KAFKA_SRE_ALLOW_WRITES=1` prompt. `gate` exits 1. |
-| `deny` | The matched environment is `read-only`, or the command matched no environment and the strictest trust is `read-only`. `gate` exits 1. |
-| `block` | Secrets, tokens, exec, or shell chaining. Trust does not unlock it. `gate` exits 1. |
+1. A forbidden call is `block`, at every trust level.
+2. A read is `allow`.
+3. A write or destructive call without fresh ownership evidence is `deny` (a hold), at every trust level, and also when no environment is configured.
+4. With fresh evidence, a call that someone else owns is `redirect`.
+5. Otherwise trust decides: `read-only` is `deny`, `ask` is `ask`, and `allow-all` is `allow` for a write and `ask` for a destructive call.
 
-`config/clusters.json` is a list of environments (`environments`, or `clusters` as an alias). Each entry is one kube context, one Strimzi Kafka name, an optional registry URL, bootstrap servers, and MCP server ids, plus `trust`: `read-only` (the default), `ask`, or `allow-all`. kubectl and helm match on context and namespace. Kafka admin CLIs match on `--bootstrap-server`. MCP tools match on the server id. A target that matches nothing uses the strictest trust in the file.
+| Action | Meaning | `gate` exit |
+| --- | --- | --- |
+| `allow` | Run it. | 0 |
+| `ask` | The operator approves that call first. Pi uses its confirm dialog and refuses without a UI. Claude Code raises its own prompt. | 1 |
+| `deny` | Refused: `read-only` trust, or ownership evidence that is missing or stale. | 1 |
+| `redirect` | Refused: the reason names the owner's change path (the owning custom resource, or a pull request in the GitOps repository). | 1 |
+| `block` | Secrets, credentials, exec, or shell chaining. Nothing unlocks it. | 1 |
 
-Reads for `kubectl` and `oc`: `get`, `describe`, `logs`, `top`, `api-resources`, `api-versions`, `explain`, `version`, `cluster-info`, `diff`, `wait`, plus `auth can-i` and `auth whoami`. Other `auth` subcommands, including `reconcile`, are `confirm`. `helm` list, `ls`, status, get, history, show, search, version, env, and `helm repo list` are reads. Kafka admin binaries are reads when the argv includes `--list`, `--describe`, `--verify`, or `--bootstrap-server`, and none of the write flags (`--create`, `--delete`, `--alter`, `--reset-offsets`, `--execute`, and the others in `src/policy.mjs`). A write flag wins.
+The result also carries `kind` (`read`, `allow`, `confirm`, `deny` or `block`), `actionClass`, `trust`, `environment`, `ownership` (`missing`, `stale` or `fresh`) and, for a redirect, `redirect: { invariant, target }`. The hook and the Pi extension map `allow` to run, `ask` to a prompt, and everything else to a refusal with the reason. None of them holds a second copy of the trust logic.
 
-`confirm` covers other kubectl verbs, helm installs, Kafka write flags, and MCP tools that are outside the read prefixes.
+`config/clusters.json` is a list of environments (`environments`, or `clusters` as an alias). Each entry is one kube context, one Strimzi Kafka name, an optional registry URL, bootstrap servers, and MCP server ids, plus `trust`: `read-only` (the default), `ask`, or `allow-all`, and an optional `ownership` block (`verifiedAt`, `gitopsManaged`, `gitopsController`, `maxAgeDays`) that records when the operator last confirmed who owns the cluster's resources. No block, or a block older than `maxAgeDays` (default 30), is missing or stale evidence. kubectl and helm match on context and namespace. Kafka admin CLIs match on `--bootstrap-server`. MCP tools match on the server id. A target that matches nothing uses the strictest trust and the worst ownership evidence in the file. How the answers are checked against the shared safety ontology is in [Drift check](drift.md).
+
+Reads for `kubectl` and `oc`: `get`, `describe`, `logs`, `top`, `api-resources`, `api-versions`, `explain`, `version`, `cluster-info`, `diff`, `wait`, plus `auth can-i` and `auth whoami`. `rollout status` and `rollout history` are reads too. Other `auth` subcommands, including `reconcile`, are destructive. `helm` list, `ls`, status, get, history, show, search, version, env, and `helm repo list` are reads. Kafka admin binaries are reads when the argv includes `--list`, `--describe`, `--verify`, or `--bootstrap-server`, and none of the write flags (`--create`, `--delete`, `--alter`, `--reset-offsets`, `--execute`, and the others in `src/policy.mjs`). A write flag wins.
+
+A write is a kubectl verb such as `annotate`, `label`, `patch`, `apply`, `scale` or `rollout restart`, a `helm install`, `upgrade` or `rollback`, a Kafka `--create`, `--alter`, `--add-config` or `--add`, or an MCP tool named for `register`, `create`, `update`, `alter`, `pause`, `resume`, `restart` or `approve`. Everything else that is not a read is destructive: `delete`, `drain`, `helm uninstall`, Kafka `--delete` and `--reset-offsets`, any call with `--force`, and any MCP tool not on the read list. The class of an MCP tool is inferred from its name, so a tool that is not on the read list is treated as destructive.
 
 `block` covers Secrets and `--raw` paths under `/secret` or `/secrets`, `kubectl config`, `--token`, `--password`, `exec`, `debug`, `attach`, `cp`, and shell metacharacters.
 
-MCP reads are tool names, after the `mcp__server__` prefix, that start with `list_`, `get_`, `describe_`, `export_`, `compare_`, or `check_`. A write word in the name (`register`, `delete`, `update`, `add_`, `stop_`, and the others in the policy file) is `confirm` even if the name also starts with `get_` or `list_`.
+MCP reads are tool names, after the `mcp__server__` prefix, that start with `list_`, `get_`, `describe_`, `export_`, `compare_`, or `check_`. A write word in the name (`register`, `delete`, `update`, `add_`, `stop_`, and the others in the policy file) makes it a write or destructive call even if the name also starts with `get_` or `list_`.
 
 ## Pi files
 

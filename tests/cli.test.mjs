@@ -109,18 +109,25 @@ test("a model config that is wrong stops a command that needs a model, and says 
 test("the gate applies the environment trust from config", async () => {
   const prod = await run([
     "gate",
-    "--config", "config/clusters.example.json",
+    "--config", "config/clusters.example.json", "--now", "2026-12-02",
     "--", "kubectl", "--context", "prod-strimzi", "-n", "kafka", "delete", "kafka", "payments",
   ]);
   assert.equal(prod.code, 1);
   assert.match(prod.stdout, /^deny:/);
   const lab = await run([
     "gate",
-    "--config", "config/clusters.example.json",
-    "--", "kubectl", "--context", "kind-lab", "-n", "kafka", "delete", "pod", "lab-broker-0",
+    "--config", "config/clusters.example.json", "--now", "2026-12-02",
+    "--", "kubectl", "--context", "kind-lab", "-n", "kafka", "annotate", "pod", "lab-broker-0", "example=true",
   ]);
   assert.equal(lab.code, 0, lab.stdout);
   assert.match(lab.stdout, /^allow:/);
+  const destructive = await run([
+    "gate",
+    "--config", "config/clusters.example.json", "--now", "2026-12-02",
+    "--", "kubectl", "--context", "kind-lab", "-n", "kafka", "delete", "pod", "lab-broker-0",
+  ]);
+  assert.equal(destructive.code, 1);
+  assert.match(destructive.stdout, /^ask:/);
 });
 
 test("connect runs the environment's configured command and prints its output", async () => {
@@ -317,8 +324,8 @@ test("--llm-env hands a run with no environment of its own the model's variables
   }
 });
 
-test("the gate rejects a delete", async () => {
+test("the gate rejects a delete, because with no environment there is no ownership evidence", async () => {
   const result = await run(["gate", "--", "kubectl", "delete", "pod", "demo-broker-0"]);
   assert.equal(result.code, 1);
-  assert.match(result.stdout, /confirm/);
+  assert.match(result.stdout, /^deny:.*ownership evidence/);
 });

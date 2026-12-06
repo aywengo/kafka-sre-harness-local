@@ -328,21 +328,32 @@ Use the script only for a cluster that does need the bastion tunnel.
 
 `trust` is `read-only`, `ask`, or `allow-all`. Omit it and the environment is `read-only`. `allow_all` and `ask for approval` are accepted spellings.
 
-| Trust | Reads | Mutations the gate calls confirm | Secrets, exec, tokens, shell chaining |
-| --- | --- | --- | --- |
-| `read-only` | allowed | denied, no prompt | denied |
-| `ask` | allowed | Pi asks, then runs only if you accept | denied |
-| `allow-all` | allowed | run without a prompt | denied |
+| Trust | Reads | A write (annotate, patch, apply, helm upgrade, Kafka `--create`) | A destructive call (delete, uninstall, `--force`, Kafka `--delete`, `--reset-offsets`) | Secrets, exec, credentials, shell chaining |
+| --- | --- | --- | --- | --- |
+| `read-only` | allowed | denied, no prompt | denied, no prompt | denied |
+| `ask` | allowed | asks, then runs only if you accept | asks, then runs only if you accept | denied |
+| `allow-all` | allowed | runs without a prompt | asks for each call | denied |
 
-The Pi write gate reads `config/clusters.json` (or `KAFKA_SRE_CONFIG`). A kubectl or helm command is matched on `--context` and namespace. A Kafka admin command is matched on `--bootstrap-server`. An MCP tool is matched on the server id. A command that names no environment, or names one that is not in the file, uses the strictest trust in the file. Put `--context` on every kubectl command.
+All of this assumes fresh ownership evidence. Without it every write and destructive call is denied at every trust level, and a change to a resource someone else owns is redirected to that owner.
+
+The Pi write gate reads `config/clusters.json` (or `KAFKA_SRE_CONFIG`). A kubectl or helm command is matched on `--context` and namespace. A Kafka admin command is matched on `--bootstrap-server`. An MCP tool is matched on the server id. A command that names no environment, or names one that is not in the file, uses the strictest trust and the worst ownership evidence in the file. Put `--context` on every kubectl command.
+
+Each environment records who owns its resources in an `ownership` block:
+
+```json
+"ownership": { "verifiedAt": "2026-12-01", "gitopsManaged": false }
+```
+
+`verifiedAt` is an ISO date or date-time: when you last confirmed who owns the cluster's resources. `gitopsManaged` is true or false, with no default. `gitopsController` (for example `"argocd"`) is optional and only names the controller in the reason. `maxAgeDays` is optional, 1 to 365, default 30. The evidence is fresh until `maxAgeDays` after `verifiedAt` and stale after that, and also stale when `verifiedAt` is more than a day in the future. An environment with no block is missing evidence. Renew the date after you re-check the ownership, and set `gitopsManaged` to true if the Strimzi resources are applied by a GitOps controller. If it is true, a direct change to a Strimzi custom resource or an apply from a file is redirected to a pull request in the GitOps repository. See [Drift check](drift.md) for how this is checked against the shared safety ontology.
 
 ```bash
 node src/cli.mjs environments
-node src/cli.mjs gate --config config/clusters.example.json -- kubectl --context prod-strimzi -n kafka delete kafka payments
-node src/cli.mjs gate --config config/clusters.example.json -- kubectl --context kind-lab -n kafka delete pod lab-broker-0
+node src/cli.mjs gate --config config/clusters.example.json --now 2026-12-02 -- kubectl --context prod-strimzi -n kafka delete kafka payments
+node src/cli.mjs gate --config config/clusters.example.json --now 2026-12-02 -- kubectl --context kind-lab -n kafka annotate pod lab-broker-0 example=true
+node src/cli.mjs gate --config config/clusters.example.json --now 2026-12-02 -- kubectl --context kind-lab -n kafka delete pod lab-broker-0
 ```
 
-The prod delete prints `deny`. The lab delete prints `allow` and exits 0. `gate` still does not run the command. `KAFKA_SRE_ALLOW_WRITES=1` is only the fallback when no environment file is loaded. It does not raise a `read-only` environment, and it does not unlock a hard block.
+The prod delete prints `deny`, because the example `prod` has no ownership block. The lab annotate prints `allow` and exits 0. The lab delete prints `ask` and exits 1, because a destructive call asks even under `allow-all`. `gate` does not run the command.
 
 Confirm the file loads, then run one health check:
 
@@ -661,7 +672,7 @@ The message has to name one environment from `config/clusters.json`, for example
 
 ## Ask the gate about a command
 
-`gate` classifies one command and does not run it. Exit 0 means `read` or `allow`. Exit 1 means `confirm`, `deny`, or `block`. Pass `--config` when you want the environment trust applied. Without it, `gate` prints the raw class, so a delete is `confirm`.
+`gate` decides one command and does not run it. It prints the action, a colon and the reason. Exit 0 means `allow`: run it. Exit 1 means `ask`, `deny`, `redirect` or `block`: do not run it unless the action is `ask` and the operator approves that command. Pass `--config` to apply an environment file. Without it there is no environment and so no ownership evidence: reads are `allow`, forbidden calls are `block`, and every change is `deny`.
 
 ```bash
 node src/cli.mjs gate -- kubectl --context kind-strimzi -n kafka get kafka
@@ -670,7 +681,7 @@ node src/cli.mjs gate -- kubectl delete pod demo-broker-0
 node src/cli.mjs gate -- kubectl get secret demo-user
 ```
 
-The delete prints `confirm`. The secret prints `block`. Pi applies `config/clusters.json` on the `bash` tool and on `!` shell commands. See [Trust per environment](#trust-per-environment) and [Architecture: write gate](architecture.md#write-gate).
+The get and the logs print `allow`. The delete prints `deny`. The secret prints `block`. Pi applies `config/clusters.json` on the `bash` tool and on `!` shell commands. See [Trust per environment](#trust-per-environment) and [Architecture: write gate](architecture.md#write-gate).
 
 ## Start Pi on Ollama
 

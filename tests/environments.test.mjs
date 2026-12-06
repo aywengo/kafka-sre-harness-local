@@ -16,28 +16,57 @@ test("the example file has a trust level on every environment", async () => {
   ]);
 });
 
+// The clock for every test that uses the example file: its evidence is dated 2026-12-01.
+const NOW = new Date("2026-12-02T00:00:00Z");
+const OWNED = { verifiedAt: "2026-12-01", gitopsManaged: false };
+
 test("trust follows the kube context and never unlocks a hard block", async () => {
   const environments = await example();
-  const lab = enforceShell("kubectl --context kind-lab -n kafka delete pod lab-broker-0", environments);
+  const lab = enforceShell("kubectl --context kind-lab -n kafka annotate pod lab-broker-0 example=true", environments, { now: NOW });
   assert.equal(lab.kind, "allow");
   assert.equal(lab.allow, true);
-  const demo = enforceShell("kubectl --context kind-strimzi -n kafka delete pod demo-broker-0", environments);
+  assert.equal(lab.action, "allow");
+  assert.equal(lab.actionClass, "write");
+  assert.equal(lab.ownership, "fresh");
+  const labDelete = enforceShell("kubectl --context kind-lab -n kafka delete pod lab-broker-0", environments, { now: NOW });
+  assert.equal(labDelete.kind, "confirm", "a destructive call needs approval even under allow-all");
+  assert.equal(labDelete.action, "ask");
+  assert.equal(labDelete.allow, false);
+  assert.match(labDelete.reason, /approval for each call/);
+  const demo = enforceShell("kubectl --context kind-strimzi -n kafka delete pod demo-broker-0", environments, { now: NOW });
   assert.equal(demo.kind, "confirm");
+  assert.equal(demo.action, "ask");
   assert.equal(demo.trust, "ask");
-  const prod = enforceShell("kubectl --context prod-strimzi -n kafka delete kafka payments", environments);
+  const prod = enforceShell("kubectl --context prod-strimzi -n kafka delete kafka payments", environments, { now: NOW });
   assert.equal(prod.kind, "deny");
-  assert.match(prod.reason, /read-only/);
-  const secret = enforceShell("kubectl --context kind-lab -n kafka get secret lab-user", environments);
+  assert.equal(prod.action, "deny");
+  assert.equal(prod.ownership, "missing", "the example prod environment records no ownership");
+  assert.match(prod.reason, /ownership evidence/i);
+  const secret = enforceShell("kubectl --context kind-lab -n kafka get secret lab-user", environments, { now: NOW });
   assert.equal(secret.kind, "block");
-  const chained = enforceShell("kubectl --context kind-lab get kafka && true", environments);
+  assert.equal(secret.action, "block");
+  const chained = enforceShell("kubectl --context kind-lab get kafka && true", environments, { now: NOW });
   assert.equal(chained.kind, "block");
 });
 
-test("a command with no context uses the strictest trust", async () => {
+test("a command with no context uses the strictest trust and the worst evidence", async () => {
   const environments = await example();
-  const decision = enforceShell("kubectl delete pod demo-broker-0", environments);
+  const decision = enforceShell("kubectl delete pod demo-broker-0", environments, { now: NOW });
   assert.equal(decision.kind, "deny");
+  assert.equal(decision.trust, "read-only");
+  assert.equal(decision.ownership, "missing");
   assert.match(decision.environment, /unmatched/);
+});
+
+test("read-only trust refuses a mutation even with fresh evidence", () => {
+  const environments = listEnvironments({
+    environments: [{ name: "ro", kubeContext: "ctx-ro", trust: "read-only", ownership: OWNED }],
+  });
+  const decision = enforceShell("kubectl --context ctx-ro annotate pod x a=b", environments, { now: NOW });
+  assert.equal(decision.kind, "deny");
+  assert.equal(decision.action, "deny");
+  assert.equal(decision.ownership, "fresh");
+  assert.match(decision.reason, /read-only/);
 });
 
 test("kafka bootstrap servers and mcp servers select the environment", async () => {
@@ -45,19 +74,35 @@ test("kafka bootstrap servers and mcp servers select the environment", async () 
   const reset = enforceShell(
     "kafka-consumer-groups.sh --bootstrap-server payments-kafka-bootstrap.kafka.svc:9092 --group orders --reset-offsets --to-earliest",
     environments,
+    { now: NOW },
   );
   assert.equal(reset.kind, "deny");
-  const labReset = enforceShell(
+  assert.equal(reset.environment, "prod");
+  const labCreate = enforceShell(
+    "kafka-topics.sh --bootstrap-server 127.0.0.1:9093 --create --topic orders",
+    environments,
+    { now: NOW },
+  );
+  assert.equal(labCreate.kind, "allow");
+  assert.equal(labCreate.environment, "lab");
+  const labDelete = enforceShell(
     "kafka-topics.sh --bootstrap-server 127.0.0.1:9093 --delete --topic orders",
     environments,
+    { now: NOW },
   );
-  assert.equal(labReset.kind, "allow");
-  const register = enforceTool("mcp__schema_registry__register_schema", environments);
+  assert.equal(labDelete.action, "ask");
+  const register = enforceTool("mcp__schema_registry__register_schema", environments, { now: NOW });
   assert.equal(register.trust, "ask");
-  const labRegister = enforceTool("mcp__schema_registry_lab__register_schema", environments);
+  assert.equal(register.action, "ask");
+  const labRegister = enforceTool("mcp__schema_registry_lab__register_schema", environments, { now: NOW });
   assert.equal(labRegister.kind, "allow");
-  const prodList = enforceTool("mcp__schema_registry_prod__list_subjects", environments);
+  const labDeleteSubject = enforceTool("mcp__schema_registry_lab__delete_subject", environments, { now: NOW });
+  assert.equal(labDeleteSubject.action, "ask");
+  const prodList = enforceTool("mcp__schema_registry_prod__list_subjects", environments, { now: NOW });
   assert.equal(prodList.allow, true);
+  const prodRegister = enforceTool("mcp__schema_registry_prod__register_schema", environments, { now: NOW });
+  assert.equal(prodRegister.action, "deny");
+  assert.equal(prodRegister.ownership, "missing");
 });
 
 test("kafkaConnect defaults to an empty list, accepts bare names, and accepts a different namespace per entry", () => {
@@ -131,14 +176,14 @@ test("connect defaults to null, accepts a command and args, and rejects a bad sh
 test("trust aliases and the clusters key still load", () => {
   const environments = listEnvironments({
     clusters: [
-      { name: "a", kubeContext: "ctx-a", trust: "allow_all", mcp: "schema-registry" },
-      { name: "b", kubeContext: "ctx-a", namespace: "other", trust: "ask for approval" },
+      { name: "a", kubeContext: "ctx-a", trust: "allow_all", mcp: "schema-registry", ownership: OWNED },
+      { name: "b", kubeContext: "ctx-a", namespace: "other", trust: "ask for approval", ownership: OWNED },
     ],
   });
   assert.equal(environments[0].trust, "allow-all");
   assert.equal(environments[1].trust, "ask");
   assert.equal(environments[0].namespace, "kafka");
-  const shared = enforceShell("kubectl --context ctx-a delete pod x", environments);
+  const shared = enforceShell("kubectl --context ctx-a delete pod x", environments, { now: NOW });
   assert.equal(shared.kind, "confirm");
   assert.throws(
     () => listEnvironments({ environments: [{ name: "a", kubeContext: "ctx", trust: "yolo" }] }),
@@ -178,4 +223,236 @@ test("diskForecastHours defaults to 24, accepts whole hours from 0 to 168 (0 is 
   for (const bad of [-1, 169, 1.5, "soon", NaN, 1e9]) {
     assert.throws(() => load(bad), /Environment x has an invalid diskForecastHours/, String(bad));
   }
+});
+
+test("ownership is null when absent, normalized when present, and a bad shape is refused when the config is read", () => {
+  const load = (ownership) => listEnvironments({ environments: [{ name: "x", kubeContext: "c", ...(ownership === undefined ? {} : { ownership }) }] })[0].ownership;
+  assert.equal(load(undefined), null);
+  assert.equal(load(null), null);
+  assert.deepEqual(load({ verifiedAt: "2026-12-01", gitopsManaged: false }), {
+    verifiedAt: "2026-12-01",
+    gitopsManaged: false,
+    gitopsController: "",
+    maxAgeDays: 30,
+  });
+  assert.deepEqual(load({ verifiedAt: "2026-12-01T08:30:00Z", gitopsManaged: true, gitopsController: " argocd ", maxAgeDays: "365" }), {
+    verifiedAt: "2026-12-01T08:30:00Z",
+    gitopsManaged: true,
+    gitopsController: "argocd",
+    maxAgeDays: 365,
+  });
+  assert.equal(load({ verifiedAt: "2026-12-01", gitopsManaged: false, maxAgeDays: 1 }).maxAgeDays, 1);
+  const bad = (ownership, pattern) => assert.throws(() => load(ownership), pattern, JSON.stringify(ownership));
+  for (const value of [true, "yes", 5, ["a"]]) bad(value, /Environment x has an invalid ownership value/);
+  for (const verifiedAt of [undefined, "", "yesterday", "2026-13-45", "12/01/2026", 20261201, "2026-12"]) {
+    bad({ verifiedAt, gitopsManaged: false }, /Environment x has an invalid ownership\.verifiedAt/);
+  }
+  for (const gitopsManaged of [undefined, null, "true", 1, 0, "false"]) {
+    bad({ verifiedAt: "2026-12-01", gitopsManaged }, /Environment x has an invalid ownership\.gitopsManaged/);
+  }
+  for (const gitopsController of ["", "  ", 5, true]) {
+    bad({ verifiedAt: "2026-12-01", gitopsManaged: true, gitopsController }, /Environment x has an invalid ownership\.gitopsController/);
+  }
+  for (const maxAgeDays of [0, 366, 1.5, "soon", -3, NaN]) {
+    bad({ verifiedAt: "2026-12-01", gitopsManaged: false, maxAgeDays }, /Environment x has an invalid ownership\.maxAgeDays/);
+  }
+});
+
+function envWith(trust, ownership, extra = {}) {
+  return listEnvironments({
+    environments: [{ name: "e", kubeContext: "ctx-e", trust, ...(ownership ? { ownership } : {}), ...extra }],
+  });
+}
+
+const WRITE = "kubectl --context ctx-e annotate pod x a=b";
+const DESTRUCTIVE = "kubectl --context ctx-e delete pod x";
+const PVC = "kubectl --context ctx-e delete pvc data-0";
+const PATCH_KAFKA = "kubectl --context ctx-e patch kafka my-cluster --type merge -p {}";
+
+test("missing or stale evidence holds a write and a destructive call at every trust level, and no redirect is offered", () => {
+  const stale = { verifiedAt: "2026-10-01", gitopsManaged: true };
+  const cases = [
+    ["missing", undefined],
+    ["stale", stale],
+    ["stale (past maxAgeDays)", { verifiedAt: "2026-11-20", gitopsManaged: true, maxAgeDays: 5 }],
+    ["stale (far in the future)", { verifiedAt: "2027-06-01", gitopsManaged: true }],
+  ];
+  for (const [label, ownership] of cases) {
+    for (const trust of ["read-only", "ask", "allow-all"]) {
+      for (const command of [WRITE, DESTRUCTIVE, PVC, PATCH_KAFKA, "kubectl --context ctx-e apply -f kafka.yaml"]) {
+        const decision = enforceShell(command, envWith(trust, ownership), { now: NOW });
+        const where = `${label} ${trust} ${command}`;
+        assert.equal(decision.action, "deny", where);
+        assert.equal(decision.kind, "deny", where);
+        assert.equal(decision.allow, false, where);
+        assert.equal(decision.ownership, label.startsWith("missing") ? "missing" : "stale", where);
+        assert.equal(decision.redirect, undefined, where);
+        assert.match(decision.reason, /ownership evidence/i, where);
+        assert.match(decision.reason, /recorded or renewed/, where);
+      }
+    }
+  }
+  for (const tool of ["mcp__schema_registry__register_schema", "mcp__schema_registry__delete_subject"]) {
+    for (const trust of ["read-only", "ask", "allow-all"]) {
+      const decision = enforceTool(tool, envWith(trust, undefined, { mcp: ["schema-registry"] }), { now: NOW });
+      assert.equal(decision.action, "deny", `${tool} ${trust}`);
+      assert.equal(decision.ownership, "missing");
+    }
+  }
+});
+
+test("with no environment configured there is no evidence, so a mutation is refused and a read is not", () => {
+  for (const environments of [null, undefined, []]) {
+    for (const command of [WRITE, DESTRUCTIVE, PVC]) {
+      const decision = enforceShell(command, environments, { now: NOW });
+      assert.equal(decision.action, "deny", command);
+      assert.equal(decision.kind, "deny");
+      assert.equal(decision.ownership, "missing");
+      assert.equal(decision.redirect, undefined);
+      assert.match(decision.reason, /no environment is configured/i);
+    }
+    assert.equal(enforceTool("mcp__schema_registry__register_schema", environments, { now: NOW }).action, "deny");
+    assert.equal(enforceShell("kubectl get pods", environments, { now: NOW }).action, "allow");
+    assert.equal(enforceShell("kubectl get secret x", environments, { now: NOW }).action, "block");
+    assert.equal(enforceTool("mcp__schema_registry__list_subjects", environments, { now: NOW }).action, "allow");
+  }
+});
+
+test("evidence is fresh up to maxAgeDays and stale after, a day ahead is tolerated and more is not", () => {
+  const at = (verifiedAt, extra = {}) => enforceShell(WRITE, envWith("allow-all", { verifiedAt, gitopsManaged: false, ...extra }), { now: NOW }).ownership;
+  assert.equal(at("2026-12-01"), "fresh");
+  assert.equal(at("2026-11-02"), "fresh", "30 days to the hour");
+  assert.equal(at("2026-11-01"), "stale", "31 days");
+  assert.equal(at("2026-11-26", { maxAgeDays: 5 }), "stale");
+  assert.equal(at("2026-11-28", { maxAgeDays: 5 }), "fresh");
+  assert.equal(at("2026-12-02T23:00:00Z"), "fresh", "23 hours ahead");
+  assert.equal(at("2026-12-03T01:00:00Z"), "stale", "25 hours ahead");
+  assert.equal(at("2027-12-01"), "stale", "a year ahead");
+});
+
+test("several chosen environments take the worst evidence, and gitopsManaged if any says so", () => {
+  const environments = listEnvironments({
+    environments: [
+      { name: "a", kubeContext: "ctx-s", trust: "allow-all", ownership: OWNED },
+      { name: "b", kubeContext: "ctx-s", namespace: "other", trust: "allow-all" },
+      { name: "c", kubeContext: "ctx-s", namespace: "third", trust: "allow-all", ownership: { verifiedAt: "2026-01-01", gitopsManaged: false } },
+      { name: "d", kubeContext: "ctx-d", trust: "allow-all", ownership: { verifiedAt: "2026-12-01", gitopsManaged: true } },
+      { name: "e", kubeContext: "ctx-d", namespace: "other", trust: "allow-all", ownership: OWNED },
+    ],
+  });
+  const run = (command) => enforceShell(command, environments, { now: NOW });
+  // a (fresh) and b (missing) both match no namespace: missing wins over fresh.
+  assert.equal(run("kubectl --context ctx-s annotate pod x a=b").ownership, "missing");
+  // a (fresh) alone is fresh.
+  assert.equal(run("kubectl --context ctx-s -n kafka annotate pod x a=b").ownership, "fresh");
+  // c (stale) alone is stale.
+  assert.equal(run("kubectl --context ctx-s -n third annotate pod x a=b").ownership, "stale");
+  // d is managed and e is not: they share a context and no namespace names one, so the call is redirected as managed.
+  const both = run("kubectl --context ctx-d patch kafka my-cluster --type merge -p {}");
+  assert.equal(both.ownership, "fresh");
+  assert.equal(both.action, "redirect");
+  assert.equal(both.redirect.invariant, "ksre:ownership-invariant/R3");
+  // The same call against e alone is not managed, so it is a write that allow-all lets through.
+  assert.equal(run("kubectl --context ctx-d -n other patch kafka my-cluster --type merge -p {}").action, "allow");
+});
+
+test("fresh evidence and an owner elsewhere redirects the call, with the target in the reason", async () => {
+  const environments = await example();
+  const demo = (command) => enforceShell(`kubectl --context kind-strimzi -n kafka ${command}`, environments, { now: NOW });
+  const patch = demo("patch kafka demo --type merge -p {}");
+  assert.equal(patch.action, "redirect");
+  assert.equal(patch.kind, "deny");
+  assert.equal(patch.allow, false);
+  assert.equal(patch.trust, "ask", "a redirect comes before the trust table");
+  assert.equal(patch.ownership, "fresh");
+  assert.equal(patch.actionClass, "write");
+  assert.deepEqual(Object.keys(patch.redirect).sort(), ["invariant", "target"]);
+  assert.equal(patch.redirect.invariant, "ksre:ownership-invariant/R3");
+  assert.match(patch.redirect.target, /GitOps repository reconciled by argocd/);
+  assert.match(patch.reason, /pull request in the GitOps repository reconciled by argocd/);
+  assert.equal(demo("apply -f kafka.yaml").action, "redirect");
+  assert.equal(demo("annotate kafka demo strimzi.io/pause-reconciliation=true").action, "ask", "annotate is not redirected");
+  assert.equal(demo("delete pod demo-broker-0").action, "ask");
+
+  const pvc = demo("delete pvc data-0-demo-broker-0");
+  assert.equal(pvc.action, "redirect");
+  assert.equal(pvc.redirect.invariant, "ksre:ownership-invariant/R2");
+  assert.equal(pvc.actionClass, "destructive");
+  assert.match(pvc.redirect.target, /KafkaNodePool or Kafka custom resource/);
+
+  const sts = demo("delete statefulset demo-broker");
+  assert.equal(sts.action, "redirect");
+  assert.equal(sts.redirect.invariant, "harness:operator-managed-workload");
+
+  // The lab environment is not managed: R3 does not apply, R2 and the workload rule do.
+  const lab = (command) => enforceShell(`kubectl --context kind-lab -n kafka ${command}`, environments, { now: NOW });
+  assert.equal(lab("patch kafka lab --type merge -p {}").action, "allow");
+  assert.equal(lab("apply -f kafka.yaml").action, "allow");
+  assert.equal(lab("delete pvc data-0").action, "redirect");
+  assert.equal(lab("rollout restart statefulset lab-broker").action, "redirect");
+
+  // A GitOps-managed environment with no named controller says "the GitOps controller".
+  const unnamed = enforceShell(PATCH_KAFKA, envWith("ask", { verifiedAt: "2026-12-01", gitopsManaged: true }), { now: NOW });
+  assert.match(unnamed.redirect.target, /reconciled by the GitOps controller/);
+});
+
+test("a forbidden call is a block at every trust level, even when a redirect also matches", () => {
+  const managed = { verifiedAt: "2026-12-01", gitopsManaged: true, gitopsController: "argocd" };
+  for (const trust of ["read-only", "ask", "allow-all"]) {
+    for (const ownership of [undefined, managed, { verifiedAt: "2026-01-01", gitopsManaged: true }]) {
+      const environments = envWith(trust, ownership);
+      for (const command of [
+        "kubectl --context ctx-e patch secret my-cluster-cluster-ca -n kafka --type merge -p {}",
+        "kubectl --context ctx-e patch kafka my-cluster -n kafka --type merge -p {} --token=EXAMPLE",
+        "kubectl --context ctx-e delete secret my-cluster-cluster-ca",
+        "kubectl --context ctx-e create token my-service-account",
+        "kubectl --context ctx-e exec my-cluster-broker-0 -- ls",
+        "helm --kube-context ctx-e upgrade r ./chart --set auth.password=EXAMPLE",
+      ]) {
+        const decision = enforceShell(command, environments, { now: NOW });
+        assert.equal(decision.action, "block", `${trust} ${command}`);
+        assert.equal(decision.kind, "block");
+        assert.equal(decision.allow, false);
+        assert.equal(decision.redirect, undefined);
+      }
+    }
+  }
+});
+
+test("under allow-all with fresh evidence a write is allowed and a destructive call is asked about", () => {
+  const environments = envWith("allow-all", OWNED, { mcp: ["schema-registry"], bootstrapServers: ["127.0.0.1:9092"] });
+  const write = enforceShell(WRITE, environments, { now: NOW });
+  assert.deepEqual([write.action, write.kind, write.allow, write.actionClass], ["allow", "allow", true, "write"]);
+  const destructive = enforceShell(DESTRUCTIVE, environments, { now: NOW });
+  assert.deepEqual([destructive.action, destructive.kind, destructive.allow, destructive.actionClass], ["ask", "confirm", false, "destructive"]);
+  assert.match(destructive.reason, /destructive call needs the operator's approval for each call even under allow-all/);
+  const kafkaWrite = enforceShell("kafka-topics.sh --bootstrap-server 127.0.0.1:9092 --create --topic t", environments, { now: NOW });
+  assert.equal(kafkaWrite.action, "allow");
+  const kafkaDelete = enforceShell("kafka-topics.sh --bootstrap-server 127.0.0.1:9092 --delete --topic t", environments, { now: NOW });
+  assert.equal(kafkaDelete.action, "ask");
+  const helmUpgrade = enforceShell("helm --kube-context ctx-e upgrade r ./chart", environments, { now: NOW });
+  assert.equal(helmUpgrade.action, "allow");
+  const helmUninstall = enforceShell("helm --kube-context ctx-e uninstall r", environments, { now: NOW });
+  assert.equal(helmUninstall.action, "ask");
+  assert.equal(enforceTool("mcp__schema_registry__register_schema", environments, { now: NOW }).action, "allow");
+  const deleteTool = enforceTool("mcp__schema_registry__delete_subject", environments, { now: NOW });
+  assert.deepEqual([deleteTool.action, deleteTool.kind, deleteTool.allow], ["ask", "confirm", false]);
+  // Under ask and read-only the same calls are asked about and refused.
+  assert.equal(enforceShell(WRITE, envWith("ask", OWNED), { now: NOW }).action, "ask");
+  assert.equal(enforceShell(WRITE, envWith("read-only", OWNED), { now: NOW }).action, "deny");
+});
+
+test("mcp tool arguments reach the gate and a forbidden argument is a block at every level", () => {
+  const environments = envWith("allow-all", OWNED, { mcp: ["schema-registry"] });
+  const tool = "mcp__schema_registry__get_schema";
+  assert.equal(enforceTool(tool, environments, { now: NOW, arguments: { subject: "orders-value" } }).action, "allow");
+  assert.equal(enforceTool(tool, environments, { now: NOW }).action, "allow");
+  for (const args of [{ password: "EXAMPLE" }, { nested: { token: "EXAMPLE" } }, { subject: "orders-value; echo done" }]) {
+    const decision = enforceTool(tool, environments, { now: NOW, arguments: args });
+    assert.equal(decision.action, "block", JSON.stringify(args));
+  }
+  // Even a tool with no environment and a missing one is a block, not a hold.
+  assert.equal(enforceTool(tool, null, { now: NOW, arguments: { password: "EXAMPLE" } }).action, "block");
+  // A tool is never redirected: its target cannot be read from its name.
+  assert.equal(enforceTool("mcp__schema_registry__patch_kafka_resource", envWith("allow-all", { ...OWNED, gitopsManaged: true }, { mcp: ["schema-registry"] }), { now: NOW }).action, "ask");
 });

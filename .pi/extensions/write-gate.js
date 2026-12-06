@@ -24,13 +24,11 @@ async function loadEnvironments() {
   }
 }
 
+// The decision's action is the whole answer: allow runs, ask goes to the operator
+// (and is refused when there is no UI), anything else is refused with the reason.
 async function verdict(decision, ctx) {
-  if (decision.allow) return { proceed: true };
-  if (decision.kind === "block" || decision.kind === "deny") {
-    return { proceed: false, reason: decision.reason };
-  }
-  const asks = decision.trust === "ask" || (decision.trust == null && process.env.KAFKA_SRE_ALLOW_WRITES === "1");
-  if (asks && ctx?.hasUI && ctx.ui?.confirm) {
+  if (decision.action === "allow") return { proceed: true };
+  if (decision.action === "ask" && ctx?.hasUI && ctx.ui?.confirm) {
     const title = decision.environment ? `Write on ${decision.environment}` : "Kafka write";
     const ok = await ctx.ui.confirm(title, decision.reason);
     if (ok) return { proceed: true };
@@ -50,16 +48,19 @@ function cancelled(reason) {
   };
 }
 
-export default function writeGate(pi) {
+// options.now is the clock (a Date), injectable so a test never reads the wall clock.
+export default function writeGate(pi, options = {}) {
+  const now = () => options.now ?? new Date();
+
   pi.on("tool_call", async (event, ctx) => {
     const loaded = await loadEnvironments();
     if (loaded && !Array.isArray(loaded)) return { block: true, reason: loaded.error };
     const environments = Array.isArray(loaded) ? loaded : null;
     let decision;
     if ((event.toolName === "bash" || event.toolName === "powershell") && typeof event.input?.command === "string") {
-      decision = enforceShell(event.input.command, environments);
+      decision = enforceShell(event.input.command, environments, { now: now() });
     } else if (typeof event.toolName === "string" && event.toolName.startsWith("mcp__")) {
-      decision = enforceTool(event.toolName, environments);
+      decision = enforceTool(event.toolName, environments, { now: now(), arguments: event.input });
     } else {
       return undefined;
     }
@@ -72,7 +73,7 @@ export default function writeGate(pi) {
     const loaded = await loadEnvironments();
     if (loaded && !Array.isArray(loaded)) return cancelled(loaded.error);
     const environments = Array.isArray(loaded) ? loaded : null;
-    const result = await verdict(enforceShell(event.command, environments), ctx);
+    const result = await verdict(enforceShell(event.command, environments, { now: now() }), ctx);
     if (result.proceed) return undefined;
     return cancelled(result.reason);
   });
