@@ -51,6 +51,34 @@ node src/cli.mjs runbooks --match "Pod demo-broker-0 phase Running, not ready: k
 
 `--match` takes a finding line and prints the runbook for it with its Check commands. It exits 1 and says so when none applies. The right answer then is to say there is no runbook and to flag the gap with `memory flag --kind gap`, not to improvise one. The shared `runbooks` skill teaches an agent to do exactly this, and to write a new runbook.
 
+## The verifier overlay
+
+`node scripts/verifier-start.mjs` copies `runbooks/` into `.state/verifier-overlay/` and starts the loopback verifier with that folder, so `lookup_kb` can return your runbooks. It stays on this machine: the service binds loopback, and `triage --cite` is refused with any delivery other than `local`. Examples under `examples/runbooks/` are not served. Copy one into `runbooks/` first. Restart the launcher after you change a runbook. [Overlay](verifier.md#overlay) has the rules.
+
+A runbook may start with front matter, one block between `---` lines on the first line. All keys are optional: `title`, `kind` (`runbook`, `note`, `postmortem`, `topology`, or `fact`), `component` (`kafka`, `strimzi`, `argocd`, or `kubernetes`), `version` (needs `component`), `conditions`, and `required_collectors` (ids from the pinned ontology). A runbook without front matter is served as a note with no conditions. The format check skips the block.
+
+The top of `runbooks/isr-shrink.md`:
+
+```markdown
+---
+title: ISR shrink on one broker
+kind: runbook
+component: kafka
+version: 4.0.0
+conditions:
+  - Only one broker is affected
+required_collectors:
+  - ksre:collector/inspect-isr-status
+---
+
+# ISR shrink on one broker
+
+Applies to: `in-sync replicas`
+Shown as: finding
+```
+
+When a lookup returns this runbook, the report cites `runbooks/isr-shrink.md` with its version and condition, and says `Insufficient live evidence — run ksre:collector/inspect-isr-status first` until that check has run. The CLI runs no collectors, so it always says that. What the runbook says is Cited, never Observed, and the Check steps still run under the write gate. Credentials do not belong in a runbook.
+
 ## The examples
 
 | File | For | Covers |

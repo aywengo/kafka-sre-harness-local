@@ -45,6 +45,8 @@ Pi does not own an inbox. pi-routines only fire inside a live session. pi-tag is
 | `config/schedules.json` | When to check, and which channels may receive the report. Gitignored. |
 | `outbox/` | Markdown reports, and `.eml` drafts when email is listed. Gitignored. |
 | `.state/schedules.json` | Last successful run of each schedule. Gitignored. |
+| `.state/verifier-overlay/` | Your `runbooks/` and chosen memory skills, copied for the loopback verifier by `node scripts/verifier-start.mjs`. Gitignored. |
+| `config/verifier.json` | Which memory skills the overlay adds, and whether `runbooks/` is in it. Optional. Gitignored. |
 
 `config/*.example.json` and `incidents/example-lag.json` are synthetic. Copy them. `.env.example` lists every environment variable the harness reads, with every value empty: `cp .env.example .env`, then fill in what you use. Do not commit a kubeconfig, a webhook URL, or a customer runbook. `runbooks/` is gitignored for that reason.
 
@@ -61,7 +63,7 @@ node src/cli.mjs triage \
   --no-llm
 ```
 
-You should see `demo-broker-0`, `CrashLoopBackOff`, `Ready=False`, and a line that consumer lag was not read. `SHOULD_NOT_APPEAR` is a certificate planted in the fixture; it must not show up. A markdown file lands in `outbox/`. The same command is `npm run triage:example`.
+You should see `demo-broker-0`, `CrashLoopBackOff`, `Ready=False`, and a line that consumer lag was not read. `SHOULD_NOT_APPEAR` is a certificate planted in the fixture; it must not show up. A markdown file lands in `outbox/`. The same command is `npm run triage:example`. The report also has Cited and Hypothesis sections. Nothing is asked of the verifier without `--cite`, so they say nothing was cited.
 
 ## Start the dashboard and Pi
 
@@ -165,13 +167,13 @@ The base URL must be `127.0.0.1`, `localhost`, or `::1` unless you deliberately 
 
 `config/llm.json` takes `"mode": "single"` or `"hybrid"`. A missing mode means single, so a current file keeps calling the one selected model and nothing else. single is one place. The selected model is the only call. It does not fall back to another model. A loopback baseUrl (`127.0.0.1`, `localhost`, `::1`, or a name ending in `.localhost`) is local. `allowRemote: true` is remote. Choosing omlx or ollama is the local place, and choosing a hosted model is the remote place. hybrid uses both, and both are required: `"local"` names a local model in the list (ollama or omlx), and `"remote"` names a remote model in the list. A private call goes only to the local model. The harness never calls the remote model for it. A call is private when the caller passes `private: true`, on a summarize path whose packet is kubectl logs, pod logs, or other sensitive tool output. The report, journal, brief, note, and proposal packets are reduced facts and records, so those calls stay ordinary. An ordinary summary tries the remote model first. After a provider error, it calls the local model. A provider error is a connection failure, a timeout, or HTTP 429, 500, 502, 503, or 504. A successful answer, an empty answer, and a programming error do not fall back. The examples are [single, on this machine](config/llm.single-local.example.json), [single, hosted](config/llm.single-remote.example.json), and [hybrid](config/llm.hybrid.example.json). `config/llm.example.json` stays valid. More detail is in [One place or both](docs/pi.md#one-place-or-both).
 
-Model prose is untrusted. It invents kubectl flags and Strimzi fields. The "What was observed" section is the fact list. The "Model" section is a restatement. If a check was not run, the report says it was not run.
+Model prose is untrusted. It invents kubectl flags and Strimzi fields. The "Observed" section is the fact list. The "Model" section is a restatement. If a check was not run, the report says it was not run.
 
 ## Write gate
 
 The same rules apply to `node src/cli.mjs gate -- …`, to the Pi extension and to the Claude Code hook.
 
-Allowed without a prompt: `kubectl` and `oc` reads (`get`, `describe`, `logs`, and the other read verbs), `kubectl auth can-i`, `kubectl auth whoami`, and Kafka admin commands that only list, describe, or verify. MCP tools whose names start with `list_`, `get_`, `describe_`, `export_`, `compare_`, or `check_` are reads.
+Allowed without a prompt: `kubectl` and `oc` reads (`get`, `describe`, `logs`, and the other read verbs), `kubectl auth can-i`, `kubectl auth whoami`, and Kafka admin commands that only list, describe, or verify. MCP tools whose names start with `list_`, `get_`, `describe_`, `export_`, `compare_`, or `check_` are reads. The one named exception is `lookup_fact_frames` and `lookup_kb` on the server `kafka-sre-verifier`: they are reads after the arguments pass the credential and shell scan and fit the published input shape, and `block` when they do not. On any other server those names are not on the list.
 
 Every other call is a write or a destructive call, and the environment's `trust` decides: `read-only` refuses it, `ask` asks the operator for each one, and `allow-all` runs a write and still asks for each destructive call. A destructive call is a delete, an uninstall, `--force`, a Kafka `--delete` or `--reset-offsets`, or anything the gate cannot place as a read or a write. The answer is one of five actions:
 
@@ -208,9 +210,13 @@ The same gate is checked against the shared safety ontology in CI. See [Drift ch
 
 ## Verifier
 
-Pi and Claude Code send a `kubectl`, `oc`, `helm`, or `kafka-*` command to a verifier on `127.0.0.1` after the write gate says `allow` or `ask`, including when the model never calls the tool. A command, manifest, or config in the reply is checked the same way. Anything short of a pass blocks execution. In a reply it is quarantined and is not verified advice. In a report, a model answer whose command, config, or manifest gets a `repair` verdict is sent back to the model once with the verifier's findings (`--max-retries <0|1|2>`, default 1), then checked again. What still fails is replaced by a notice and a required read-only check. A command about to run is never retried. `unverified` is a claim status, not a sixth gate word. `gate` itself does not call the verifier, and neither do the CLI's own reads.
+Pi and Claude Code send a `kubectl`, `oc`, `helm`, or `kafka-*` command to a verifier on `127.0.0.1` after the write gate says `allow` or `ask`, including when the model never calls the tool. A command, manifest, or config in the reply is checked the same way. Anything short of a pass blocks execution. In a reply it is quarantined and is not verified advice. In a report, a model answer whose command, config, or manifest gets a `repair` verdict is sent back to the model once with the verifier's findings (`--max-retries <0|1|2>`, default 1), then checked again. What still fails is replaced by a notice and a required read-only check. A command about to run is never retried. `unverified` is a claim status, not a sixth gate word. `gate` itself does not call the verifier, and neither do the CLI's own reads. Only `triage --cite` and `health --cite` ask it for evidence.
 
-The process is not in this repo. Start `kafka-sre-verifier-mcp` at `971419a12bac7cad6e93375d00d6d57055077dfe` with `--transport http`. The client pins kafka-sre-ontology `0.3.0` at `a0c74966ec2e931f410a045b2c2f9f63d95a94c8` with bundle `sha256:5fb38c3104aa19e13382ae2af10bc25f3cc06dfbc8562e3ac277d0a18829242a`, and refuses `0.2.0`. `check_command` sends `command`, `check_manifest` sends `manifest_yaml`, and `check_config` sends `scope` plus `config`. A pass is accepted only when the HTTP status is 200 and the body is the shared envelope. `lookup_fact_frames` is not registered. Details are in [Verifier](docs/verifier.md).
+The process is not in this repo. Start it with `node scripts/verifier-start.mjs` (or `npm run verifier`), which runs `kafka-sre-verifier-mcp` at `971419a12bac7cad6e93375d00d6d57055077dfe` with `--transport http` on loopback. `node scripts/verifier-start.mjs --print` shows the command without starting it. The client registers seven tools: the five checks and the read-only lookups `lookup_fact_frames` and `lookup_kb`. The client pins kafka-sre-ontology `0.3.0` at `a0c74966ec2e931f410a045b2c2f9f63d95a94c8` with bundle `sha256:5fb38c3104aa19e13382ae2af10bc25f3cc06dfbc8562e3ac277d0a18829242a`, and refuses `0.2.0`. `check_command` sends `command`, `check_manifest` sends `manifest_yaml`, and `check_config` sends `scope` plus `config`. A pass is accepted only when the HTTP status is 200 and the body is the shared envelope. Details are in [Verifier](docs/verifier.md).
+
+The launcher copies your gitignored `runbooks/` and the memory skills named in `config/verifier.json` into `.state/verifier-overlay/` and passes that folder to the service as its overlay. The service binds `127.0.0.1` or `::1`, taken from `KAFKA_SRE_VERIFIER_URL`, and nothing else. A lookup makes no network call, the client calls only loopback, and the overlay text stays out of the model packet. Any local process that can reach that port can read the overlay, so keep credentials out of runbooks. See [Overlay](docs/verifier.md#overlay).
+
+A report sorts what it says under four labels. Observed is what a read-only collector or tool returned in this session. Cited is what `lookup_fact_frames` or `lookup_kb` returned, with the record's version, conditions, and relative source. Hypothesis is anything else, unverified until a read-only collector runs. Not checked is what was not run. `triage --cite` and `health --cite` ask the verifier for the Cited section, and are refused with any delivery other than `local`. Without `--cite` nothing is asked. When a collector that a diagnostic plan requires, or a condition of a cited record, has not been observed, the report says `Insufficient live evidence — run <read-only check> first`, with the check named. The CLI runs none of those collectors, so each one is reported as not observed. See [Evidence labels](docs/verifier.md#evidence-labels).
 
 ## Advice the model is allowed to give
 
@@ -227,8 +233,8 @@ node --test tests/
 ## Commands
 
 ```text
-triage --file incidents/example-lag.json [--config config/clusters.json] [--no-llm] [--max-retries 0|1|2] [--deliver local]
-health --cluster demo [--config config/clusters.json] [--no-llm] [--max-retries 0|1|2]
+triage --file incidents/example-lag.json [--config config/clusters.json] [--no-llm] [--max-retries 0|1|2] [--cite] [--deliver local]
+health --cluster demo [--config config/clusters.json] [--no-llm] [--max-retries 0|1|2] [--cite]
 tick [--schedules config/schedules.json] [--state .state/schedules.json] [--max-retries 0|1|2]
 clusters [--config config/clusters.json]
 environments [--config config/clusters.json]

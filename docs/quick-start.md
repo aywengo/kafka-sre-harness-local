@@ -29,6 +29,7 @@ Check these lines:
 - `Consumer lag was not read`. The report must not contain a lag number. The fixture does not have one, and the CLI does not query consumer groups.
 - The certificate planted in the fixture is the text `SHOULD_NOT_APPEAR`. It must be absent.
 - `When:` is Europe/Warsaw with a numeric offset, for example `2026-11-20T18:00:00.000+01:00 Europe/Warsaw`.
+- `Cited` says nothing was cited, and `Hypothesis` is empty. Nothing is asked of the verifier without `--cite`.
 - `Model` says it was skipped.
 
 The markdown copy is the file named on stderr. `outbox/` is gitignored.

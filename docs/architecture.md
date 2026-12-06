@@ -34,7 +34,7 @@ flowchart TB
 
 `gate` on the CLI only decides and never runs the command. In Pi, `.pi/extensions/write-gate.js` decides and can block the tool call. The Claude Code hook does the same through `src/gate-hook.mjs`. All three take their answer from one function, `enforceShell` or `enforceTool` in `src/environments.mjs`. MCP and the model are reachable from Pi with tools. The CLI's model call has no tools: one chat completion that restates a packet of facts.
 
-When that answer is `allow` or `ask`, Pi and Claude Code make one more check before the command runs. `src/verifier.mjs` posts to the loopback verifier. `scripts/verifier-mcp.mjs` exposes the same client as MCP. A verdict other than `pass`, or no usable reply, blocks the command. The same client reads commands, manifests, and config snippets out of a reply and out of a report (`src/verifier-proposals.mjs`). `deny`, `redirect`, and `block` are not sent. The CLI's own `kubectl get` calls are not sent. In a report, a retryable `repair` on the model's answer goes back to the model with structured findings, at most `maxRetries` times (default 1): `summarizeWithRepair` in `src/llm.mjs` runs the loop, `src/verifier-repair.mjs` holds the pure parts, and `src/triage.mjs` wires them. See [Verifier](verifier.md).
+When that answer is `allow` or `ask`, Pi and Claude Code make one more check before the command runs. `src/verifier.mjs` posts to the loopback verifier. `scripts/verifier-mcp.mjs` exposes the same client as MCP. A verdict other than `pass`, or no usable reply, blocks the command. The same client reads commands, manifests, and config snippets out of a reply and out of a report (`src/verifier-proposals.mjs`). `deny`, `redirect`, and `block` are not sent. The CLI's own `kubectl get` calls are not sent. In a report, a retryable `repair` on the model's answer goes back to the model with structured findings, at most `maxRetries` times (default 1): `summarizeWithRepair` in `src/llm.mjs` runs the loop, `src/verifier-repair.mjs` holds the pure parts, and `src/triage.mjs` wires them. With `--cite`, `triage` and `health` also ask the verifier for `lookup_kb` and, for an incident with a `symptom` id, `plan_diagnostics` and `lookup_fact_frames` (`src/evidence-lookup.mjs`, `src/evidence.mjs`). The service can serve an overlay of your own runbooks and memory skills, staged by `scripts/verifier-start.mjs` through `src/verifier-overlay.mjs`, on loopback only. See [Verifier](verifier.md).
 
 ## What a tick does
 
@@ -58,9 +58,12 @@ When that answer is `allow` or `ask`, Pi and Claude Code make one more check bef
 | Section | Source |
 | --- | --- |
 | What was reported | Incident or schedule text, unchanged |
-| What was observed | Summarized kubectl JSON, plus registry lines |
+| Observed | Summarized kubectl JSON, plus registry lines |
 | Findings | Failing Ready conditions, not-ready pods, Warning events |
-| Not checked | A fixed sentence for the playbook, plus kubectl or config errors |
+| Proposed actions | Only when there are any, for example a broker disk under its minimum |
+| Cited | What `lookup_kb` or `lookup_fact_frames` returned, with version, conditions, and relative source. Filled only with `--cite`. See [Evidence labels](verifier.md#evidence-labels) |
+| Hypothesis | A line for each required collector or record condition that was not observed, as `Insufficient live evidence — run <read-only check> first`. Unverified |
+| Not checked | A fixed sentence for the playbook, plus kubectl or config errors, and any lookup that was not answered |
 | Model | Restatement, or the reason it was unused |
 
 `Cluster read` is `fixture`, `live`, or `unread`. Playbooks are `consumer-lag`, `schema-registry`, `pod-not-ready`, and `strimzi-health`. See [How a playbook is chosen](how-to.md#how-a-playbook-is-chosen).
@@ -74,6 +77,7 @@ When that answer is `allow` or `ask`, Pi and Claude Code make one more check bef
 | Report, including incident text and up to 15 subject names | `outbox/*.md` | `deliver` includes `slack` or `teams` and the webhook is allowed, or you send the `.eml` yourself |
 | Slack DMs, @mentions, and thread replies | `outbox/slack-*.md` drafts, `Status: not sent` | You paste a draft back into Slack yourself |
 | Last success time | `.state/schedules.json` | You copy the file somewhere else |
+| Verifier overlay: copies of `runbooks/` and chosen memory skills | `.state/verifier-overlay/`, gitignored, served on loopback | You copy the folder, or a local process reads the loopback port |
 | Action log, infra and architecture decisions, flags, skill proposals, agent notes | `memory/`, gitignored. Actions are `memory/actions/<YYYY-MM>/log.jsonl` | You copy the directory somewhere else |
 | Model prompt | POST to a loopback `/chat/completions`, or `/v1/messages` for `api: anthropic` | `LOCAL_LLM_ALLOW_REMOTE=1` and the URL is not loopback |
 
@@ -109,17 +113,17 @@ A write is a kubectl verb such as `annotate`, `label`, `patch`, `apply`, `scale`
 
 `block` covers Secrets and `--raw` paths under `/secret` or `/secrets`, `kubectl config`, `--token`, `--password`, `exec`, `debug`, `attach`, `cp`, and shell metacharacters.
 
-MCP reads are tool names, after the `mcp__server__` prefix, that start with `list_`, `get_`, `describe_`, `export_`, `compare_`, or `check_`. A write word in the name (`register`, `delete`, `update`, `add_`, `stop_`, and the others in the policy file) makes it a write or destructive call even if the name also starts with `get_` or `list_`.
+MCP reads are tool names, after the `mcp__server__` prefix, that start with `list_`, `get_`, `describe_`, `export_`, `compare_`, or `check_`. A write word in the name (`register`, `delete`, `update`, `add_`, `stop_`, and the others in the policy file) makes it a write or destructive call even if the name also starts with `get_` or `list_`. The one named exception is `lookup_fact_frames` and `lookup_kb` on the server `kafka-sre-verifier`: after the argument scan and a check against the published input shape they are reads, and a bad argument is `block`. On another server they are not on the list.
 
 ## Pi files
 
 | Path | Role |
 | --- | --- |
 | `.pi/settings.json` | `defaultThinkingLevel` `off` |
-| `.pi/APPEND_SYSTEM.md` | Extra system prompt: quote tool output, keep Secrets out of replies, throttle 0 is tight |
+| `.pi/APPEND_SYSTEM.md` | Extra system prompt: quote tool output, sort statements under Observed, Cited, Hypothesis, and Not checked, keep Secrets out of replies, throttle 0 is tight |
 | `skills/*/SKILL.md` | The one set of skills for every harness: the CLI driver, Strimzi health, consumer lag, schema change, incident triage, loops (defining checks, follow-ups and alerts), the knowledge base (what to record, where, and how), runbooks (finding by finding: read-only checks, what it means, what the operator changes), and `no-ai-slop` (how to write a reply, from a third party under the MIT license; see its `SOURCE.md`). `.pi/skills` and `.claude/skills` are links to it |
 | `.claude/settings.json`, `scripts/claude-gate.mjs` | Claude Code's `PreToolUse` hook: the same policy as the Pi extension, through `src/gate-hook.mjs`, failing closed |
-| `.pi/mcp.json` | Schema Registry viewer and brokers image, both `enabled: false` |
+| `.pi/mcp.json` | Schema Registry viewer and brokers image, both `enabled: false`, and the bridge to the loopback verifier (`scripts/verifier-mcp.mjs`) |
 | `.pi/extensions/write-gate.js` | `tool_call` and `user_bash` hooks into `policy.mjs`; Pi's own `edit` and `write`, and any tool it does not know, are an `ask` |
 | `examples/models.ollama.json` | Copy or merge into `~/.pi/agent/models.json` |
 | `AGENTS.md` | Short rules loaded with the project |
@@ -143,6 +147,9 @@ Brokers stay disabled until their environment is known. `kafka-sre-agents` is no
 | `src/clusters.mjs` | JSON load and environment lookup |
 | `src/environments.mjs` | Trust levels and which environment a command hits |
 | `src/policy.mjs` | Shared allow / confirm / block rules |
+| `src/verifier.mjs` | Loopback client for the seven verifier tools |
+| `src/verifier-overlay.mjs` | Stages `runbooks/` and memory skills as the overlay, and builds the launch command |
+| `src/evidence.mjs`, `src/evidence-lookup.mjs` | The Observed, Cited, Hypothesis, and Not checked rules, and the `--cite` lookups |
 | `src/memory.mjs` | Month action logs, decision journal, flags, skill proposals, agent notes |
 | `src/dashboard.mjs` | Loopback status page: harness, models, loops, Jira, Slack drafts |
 
