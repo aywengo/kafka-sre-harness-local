@@ -6,7 +6,7 @@ import { loadJson, resolveCluster } from "./clusters.mjs";
 import { runConnect } from "./connect.mjs";
 import { tokenProvider } from "./disk.mjs";
 import { listenDashboard } from "./dashboard.mjs";
-import { enforceShell, listEnvironments } from "./environments.mjs";
+import { enforceArgv, enforceShell, listEnvironments } from "./environments.mjs";
 import { LoopBusyError, withLoopLock } from "./lock.mjs";
 import {
   acceptProposal,
@@ -426,7 +426,12 @@ Real routes stay in config/clusters.json and config/schedules.json.
     // Without --config there is no environment, so there is no ownership evidence and a mutation is refused.
     const environments = flags.config ? listEnvironments(await loadJson(flagPath(flags, "config", "config/clusters.json"))) : null;
     // The clock is always the real one: a caller must not be able to set the time that judges the evidence.
-    const decision = enforceShell(command, environments, { now: new Date() });
+    // Several words arrive with their boundaries (the caller's shell already removed the quotes), so they are
+    // judged as words. One word is a whole command line in a string, and is judged as a string.
+    // A first word that holds spaces is a command line in a string, with more words after it: judge the joined line.
+    const decision = positionals.length >= 2 && !/\s/.test(positionals[0])
+      ? enforceArgv(positionals, environments, { now: new Date() })
+      : enforceShell(command, environments, { now: new Date() });
     process.stdout.write(`${decision.action}: ${decision.reason}\n`);
     await remember(flags, {
       kind: "gate",

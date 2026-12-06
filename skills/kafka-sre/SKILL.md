@@ -100,7 +100,7 @@ Run `gate` before a `kubectl`, `oc`, `helm`, or `kafka-*` command, with `--confi
 
 Pi and Claude Code also run every command through this same policy before it executes, and refuse what it refuses. Do not try to get around a refusal. Under any other harness, `gate` first is the only check, so never skip it.
 
-`gate` prints the action and the reason and does not run the command. It exits 0 only for `allow`. A command with no `--context` or `--bootstrap-server` uses the strictest trust and the worst ownership evidence in the file. Put `--context` and `-n` on kubectl.
+`gate` prints the action and the reason and does not run the command. It exits 0 only for `allow`. A command with no `--context` or `--bootstrap-server` uses the strictest trust and the worst ownership evidence in the file. Put `--context` and `-n` on kubectl. Pass the command as separate words after `--`, so quoted arguments such as `-o jsonpath='{.items[*].metadata.name}'` keep their boundaries.
 
 ## Slack
 

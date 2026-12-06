@@ -86,7 +86,7 @@ The collector's argv is fixed. Incident text is interpolated into the markdown a
 1. A forbidden call is `block`, at every trust level.
 2. A read is `allow`.
 3. A write or destructive call without fresh ownership evidence is `deny` (a hold), at every trust level, and also when no environment is configured.
-4. With fresh evidence, a call that someone else owns is `redirect`.
+4. With fresh evidence, a call that someone else owns is `redirect`. A `--raw` change whose path names no resource has no owner to name, and is `deny`.
 5. Otherwise trust decides: `read-only` is `deny`, `ask` is `ask`, and `allow-all` is `allow` for a write and `ask` for a destructive call.
 
 | Action | Meaning | `gate` exit |

@@ -33,9 +33,36 @@ rows:
       helm or a kafka-* tool, in any case, with a `.exe` suffix, a path, backslashes or quotes, and a call
       that is run by one of the listed shells and wrappers. Shells (their -c string, with the flags that take
       a value skipped): bash, sh, zsh, dash, ksh, fish, pwsh and powershell (-c, -Command), and busybox.
-      Wrappers: env (also -S and --split-string), command, exec, sudo, doas, nohup, time, timeout, nice,
+      Wrappers: env (also genv; -S and --split-string are read by the env logic, long options may be
+      abbreviated), command, exec (also -c), sudo, doas, su and runuser (-c, -u, a user
+      name, -l and -), pkexec, run0, setpriv, sg, chroot, autossh and mosh (their flags are not parsed), nohup, time, timeout, nice,
       xargs, watch, stdbuf, setsid, caffeinate, arch, ionice, flock, script, chrt, taskset, find (-exec,
-      -execdir, -ok), ssh and parallel. When a listed shell or wrapper is the first word and the call cannot
+      -execdir, -ok and -okdir: every action is read. An action ends only at a word that is exactly `;`, or
+      at a `+` whose previous word is `{}`, or at the end; a `+` or `\;` anywhere else is an ordinary argument
+      of the action, and every word of the action is classified. The strictest action decides, so a later
+      delete is never a read. An action that names a gated binary but cannot be lined up is unclear and
+      destructive even when another action resolves), ssh and parallel. ssh also reads `host -- cmd` and
+      clusters of short flags (`-tp 22`), as do sudo and the others (`-iu root`). xargs, parallel and a find
+      action with {} (as a word or inside a word) add arguments when they run, so a kubectl, oc, helm or
+      kafka-* command behind them is `block`: the gate cannot see the full argument list. A program that is not gated stays
+      "Not a cluster or Kafka admin command" behind them. ssh joins every word after its destination with
+      spaces and the line is resolved like a `sh -c` string (the same fragment and glob checks), so a
+      quoted remote command is read like an unquoted one. A gated command behind ssh, sudo, doas, su,
+      runuser, pkexec, run0, setpriv, sg, chroot, autossh, mosh, or env with -i, --ignore-environment, a bare -
+      or -u/--unset of HOME, KUBECONFIG,
+      HELM_KUBECONTEXT, HELM_KUBEAPISERVER, HELM_NAMESPACE or HELM_KUBETOKEN runs on another host, as another
+      user or with another home or kubeconfig: a read is still a read and a Secret read is still `block`,
+      and a mutation is `deny` at every trust level (see the target rows). `parallel -S` is not in that list:
+      its arguments arrive at run time, so a gated command behind it is `block`, which wins. A command the
+      gate cannot line up (the unclear result, or a variable program word) behind one of them is destructive and its target is ambiguous
+      too; behind the wrappers whose flags are not parsed, a later word that names a gated binary gives
+      unclear with the elsewhere reason. This over-refuses a command that changes nothing
+      (`sudo cp kubectl /usr/local/bin/`, `ssh host which kubectl`). `node src/cli.mjs gate` with
+      several words after `--` judges them as words (an argv path: no glob or brace scan, since the shell
+      already removed the quotes; when the argv resolves to a gated command, a chaining character or `$` in any
+      word is `block`, except a word that is exactly `;` closing a find action); one word, or a first word
+      that holds whitespace (the words are then joined with spaces), is a command line in a string and gets the string path. When a listed shell or
+      wrapper is the first word and the call cannot
       be lined up, any word that names kubectl, oc, helm or a kafka-* tool makes the call destructive. The
       limit is plain: a command that is built or hidden by another program (an interpreter such as python or
       node, a script file, an alias, a shell function, a variable that holds the program name) is not seen
@@ -139,14 +166,23 @@ rows:
       values, `kubectl logs`, a Kafka tool that prints a config), and binaries the gate does not know. The ontology member is wider than a Kubernetes Secret.
   - term: forbidden-operation
     member: credential-in-arguments
-    local: "`block`: a flag whose name contains token, password, passwd, secret or credential; an argument containing `password=`, `passwd=`, `token=`, `secret=` or `credential=`; the same words also include authorization, api key, bearer, passphrase and private key, in a flag name and in a name=value pair; an MCP argument key with one of those words (or cookie, auth, cred) at any depth, a key that holds a shell fragment, a value that starts with Basic or Bearer, a URL with user information, or `--token` and `--password` in a string value"
+    local: "`block`: a flag whose name contains token, password, passwd, secret or credential; an argument containing `password=`, `passwd=`, `token=`, `secret=` or `credential=`; the same words also include authorization, api key, bearer, passphrase and private key, in a flag name and in a name=value pair; an MCP argument key with one of those words (or cookie, auth, cred) at any depth, a key that holds a shell fragment, a value that starts with Basic or Bearer, a URL with user information, a string value that assigns one of those words (the word, an optional closing quote and spaces, then : or =), or a flag in a string value whose name contains one of them; a URL with user information in an argument of a kubectl, oc, helm or Kafka command"
     relation: narrower
     enforced: code
     where: "src/policy.mjs, credentialInTokens, forbiddenInArguments, classifyKube, classifyHelm, classifyKafka, classifyTool"
     checked: source
     note: >-
       Applies to kubectl, oc, helm, the listed Kafka admin tools and MCP tool arguments. Covers the bare,
-      --flag=value and --flag value forms and `helm --set auth.password=X`. Over-refuses a harmless flag such
+      --flag=value and --flag value forms and `helm --set auth.password=X`. An MCP string value uses the
+      predicate as a key (one shared function): any NAME followed by an optional closing quote, optional
+      spaces, then `:` or `=` is judged as a key (`apiKey=X`, `api-key: X`, `"password": "X"`,
+      `basic.auth.user.info=X`, `Authorization: Bearer X`), and a whole value equal to authorization,
+      proxy-authorization, cookie or set-cookie is `block`. So a schema or description that
+      holds `"token": ` is refused; a credential word with no : or = after it is not. Command-line arguments
+      use the flag form (`--sasl-password X`). A URL with user
+      information (`https://user:X@host`) in any argument of a kubectl, oc, helm or Kafka command, as
+      `--flag value`, `--flag=value` or a positional word, or in an assignment in front of the command
+      (also through env), is `block`; so is a scheme-relative one (`--server=//u:X@host`). Over-refuses a harmless flag such
       as --token-ttl. Not covered: a credential that is a JSON value without an equals sign (for example a
       kubectl patch body that names a password key), a credential in a file named by -f, --values or
       --command-config, and any other binary.
@@ -180,8 +216,11 @@ rows:
       unquoted ?, * or [ in a kubectl, oc, helm or Kafka command is blocked too (a shell expands it against
       the files of the working directory); quoted ones, as in -o jsonpath='{.items[*].metadata.name}', are
       allowed. A percent-encoded word in a kubectl or oc command is blocked, because it can hide a Secret
-      path. A wrapper such as `bash -c` or `sudo` is read through, not refused (see the read row for the
-      list and its limit). The remaining gap is plain: a program that runs another command and is not in
+      path. A command whose arguments arrive only when it runs (behind xargs or parallel, or a find action
+      with {}) is `block` too. Words given to `gate` after `--` are judged as words: the brace and glob
+      scans are skipped there (the boundaries are known), but a `$` or one of the chaining characters in a
+      word of a gated command is still `block`. A wrapper such as `bash -c` or `sudo` is read through, not
+      refused (see the read row for the list and its limit). The remaining gap is plain: a program that runs another command and is not in
       the wrapper lists, such as an interpreter, a script file, an alias or a shell function, is not seen
       through, so a kubectl command run that way is not classified.
   - term: forbidden-operation
@@ -312,7 +351,7 @@ rows:
     local: "action `redirect` (policy kind `deny`, with `redirect: { invariant, target }`)"
     relation: narrower
     enforced: code
-    where: "src/environments.mjs, decide; src/policy.mjs, ownershipRedirect"
+    where: "src/environments.mjs, decide; src/policy.mjs, ownershipRedirect, kubeRedirect, parseRawPath"
     checked: source
     note: >-
       `redirect` is the only redirect word (redirect_deny: [redirect]). It is returned only on fresh ownership
@@ -325,7 +364,17 @@ rows:
       change of any non-read verb that takes a file (-f, --filename, -k, --kustomize, also bundled with other short flags), redirected to a pull request in the
       GitOps repository. The harness-local rule `harness:operator-managed-workload` (no ontology id): a
       delete, patch, edit, scale, apply, replace, set or rollout of a StatefulSet or StrimziPodSet,
-      redirected to the owning Strimzi custom resource. R1 (the CA Secret) needs no redirect, because every
+      redirected to the owning Strimzi custom resource. A kubectl or oc mutation with `--raw PATH` (or
+      `--raw=PATH`) follows the same rules by the resource its API path names (`/api/v1/namespaces/NS/RESOURCE/...`,
+      `/apis/GROUP/VERSION/namespaces/NS/RESOURCE/...` and the cluster-scoped forms; a query string is
+      ignored). A raw path is a determined owner only for `.../RESOURCE`, `.../RESOURCE/NAME` and
+      `.../RESOURCE/NAME/status|scale`; any other subresource, the watch forms and the old proxy form are
+      undetermined: a raw delete of a PersistentVolumeClaim is R2, any raw mutation of a Strimzi custom resource
+      on a GitOps-managed environment is R3, and any raw mutation of a StatefulSet or StrimziPodSet is the
+      workload rule. With two --raw flags the redirect is given when either path matches a rule, otherwise
+      the undetermined deny applies. A raw mutation whose path does not name one resource (a full URL, `/healthz`,
+      a subresource) is `deny` with a reason that its ownership cannot be determined, given after the evidence check,
+      so missing or stale evidence still gives the plain hold. A raw read is a read. R1 (the CA Secret) needs no redirect, because every
       Secret operation is `block`. Every positional word is checked for a kind, so a resource whose name
       equals a kind word is redirected too. An MCP tool is never redirected: the resource it acts on cannot
       be read from its name. The hook maps `redirect` to the hook action `deny`.
@@ -359,7 +408,7 @@ rows:
     local: "decision = f(actionClass, trust, forbidden, target, ownership evidence, redirect)"
     relation: broader
     enforced: code
-    where: "src/environments.mjs, decide, enforceShell, enforceTool"
+    where: "src/environments.mjs, decide, enforceShell, enforceArgv, enforceTool"
     checked: source
     note: >-
       Honours every cell of the table. It adds two inputs, ownership evidence and the redirect, which only
@@ -461,7 +510,13 @@ rows:
       flag, or sets it two ways, has no single target: a mutation is refused (`deny`) and a read is allowed.
       The same holds for a mutation with HOME, KUBECONFIG, HELM_KUBECONTEXT, HELM_KUBEAPISERVER or HELM_NAMESPACE
       set in front of the command (also through `env`). HELM_KUBETOKEN, or any assignment of a token,
-      password, secret or credential in front of a gated command, is `block` for a read as well.
+      password, secret or credential in front of a gated command, is `block` for a read as well. A mutation
+      run through ssh (another host), sudo, doas, su, runuser, pkexec, run0, setpriv, sg, chroot, autossh or mosh (another user and home), or env with -i,
+      --ignore-environment, a bare - or -u/--unset of one of those variables has no single local target
+      either: it is `deny` at every trust level, because no config field lets the evidence cover another
+      host, user or home. So is a find with more than one gated action when any of them mutates. A `--raw`
+      path names a namespace: with no namespace flag it is the target's namespace, and a namespace flag that
+      differs makes the target ambiguous.
   - term: target
     field: bootstrap
     local: "`--bootstrap-server` of a Kafka admin tool; the environment's `bootstrapServers`. `--bootstrap-controller` selects no environment: it makes the call destructive, and a second `--bootstrap-server` or `--bootstrap-controller` makes the target ambiguous"

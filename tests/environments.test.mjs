@@ -502,7 +502,9 @@ test("wrapped commands, other spellings and an unlocated verb take the same deci
   assert.equal(run("Kubectl --context ctx-e annotate pod x a=b").action, "allow");
   assert.equal(run("kubectl --context ctx-e -n kafka patch --type merge -p {} -- kafka my-cluster").action, "redirect");
   assert.equal(run("kubectl --context ctx-e apply -Rf ./manifests -n kafka").action, "redirect");
-  assert.equal(run("sudo kubectl --context ctx-e delete pvc data-0").redirect.invariant, "ksre:ownership-invariant/R2");
+  assert.equal(run("env kubectl --context ctx-e delete pvc data-0").redirect.invariant, "ksre:ownership-invariant/R2");
+  // sudo runs it as another user, with that user's home and evidence: a mutation is denied, not redirected.
+  assert.equal(run("sudo kubectl --context ctx-e delete pvc data-0").action, "deny");
   assert.equal(run("kubectl --context ctx-e scale --replicas=0 -- sts/my-cluster-broker").action, "redirect");
   assert.equal(run("kubectl --context ctx-e --profile-output get delete pod x").action, "ask");
   assert.equal(run("kubectl --context ctx-e --profile-output delete pvc data-0").action, "redirect");

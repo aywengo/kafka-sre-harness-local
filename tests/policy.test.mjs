@@ -422,8 +422,6 @@ test("shell spellings of a gated binary are still gated", () => {
     "time kubectl delete pod x",
     "nice kubectl delete pod x",
     "nice -n 5 kubectl delete pod x",
-    "xargs kubectl delete pod",
-    "xargs -n 1 kubectl delete pod",
     "watch kubectl delete pod x",
     "watch -n 2 kubectl delete pod x",
     "stdbuf -oL kubectl delete pod x",
@@ -437,6 +435,10 @@ test("shell spellings of a gated binary are still gated", () => {
     "env kafka-topics.sh --bootstrap-server x --delete --topic t",
   ]) {
     assert.equal(classifyShell(command).actionClass, "destructive", command);
+  }
+  // xargs and parallel add arguments when they run, so a gated command behind them is a block, not a delete.
+  for (const command of ["xargs kubectl delete pod", "xargs -n 1 kubectl delete pod"]) {
+    assert.equal(kind(command), "block", command);
   }
   assert.equal(klass("env kubectl annotate pod x a=b"), "write");
   assert.equal(classifyShell("env kubectl get pods").allow, true);
@@ -727,12 +729,13 @@ test("more shells and wrappers are read through", () => {
   for (const prefix of [
     "caffeinate -i", "caffeinate -t 60", "arch -arm64", "arch -x86_64", "ionice -c 3", "ionice -n 7", "flock -x /tmp/lock", "flock /tmp/lock",
     "script -q /dev/null", "chrt 10", "chrt -r 10", "taskset 0x1", "taskset -c 0", "find . -exec", "find . -name x -execdir", "ssh host", "ssh -p 22 host",
-    "ssh -i key -l me host", "parallel",
+    "ssh -i key -l me host",
   ]) {
     const command = prefix.startsWith("find") ? `${prefix} ${DELETE} +` : `${prefix} ${DELETE}`;
     assert.ok(isDestructive(command), command);
   }
   assert.equal(kind("caffeinate -i kubectl --context prod-strimzi -n kafka get pods"), "read");
+  assert.equal(kind(`parallel ${DELETE}`), "block", "parallel adds arguments when it runs");
   assert.equal(kind("ssh host kubectl --context prod-strimzi -n kafka get pods"), "read");
   assert.equal(kind("find . -exec kubectl get pods +"), "read");
   assert.equal(kind("find . -name x"), "read");
