@@ -11,3 +11,4 @@ Operator notes for the local Strimzi on-call loop. Real cluster names, kube cont
 - [oMLX](omlx.md) — run Pi and the CLI summarizer on a local MLX server.
 - [FAQ](faq.md) — schedules that stay due, skipped webhooks, playbooks, and the write gate.
 - [Architecture](architecture.md) — the Pi session, the CLI, and where facts are allowed to go.
+- [Drift check](drift.md) — how the write gate is checked against the shared safety ontology, how to run it, and what a green run does not prove.

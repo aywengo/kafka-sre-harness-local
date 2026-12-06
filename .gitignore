@@ -18,5 +18,8 @@ kubeconfig
 *.jks
 *.pfx
 /runbooks/
+
+# The ontology checkout the drift job makes (see .github/workflows/ci.yml).
+/.ontology/
 .DS_Store
 .idea/
