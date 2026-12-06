@@ -9,6 +9,7 @@
   },
   "scripts": {
     "test": "node --test tests/",
+    "verifier": "node scripts/verifier-start.mjs",
     "triage:example": "node src/cli.mjs triage --file incidents/example-lag.json --config config/clusters.example.json --no-llm --outbox outbox"
   },
   "engines": {

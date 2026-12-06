@@ -588,6 +588,29 @@ test("a lookup record that points outside its folder fails closed", async () => 
   }
 });
 
+test("a public frame id is any safe string, and an id that leaves its folder is refused", async () => {
+  for (const id of ["kafka:log.retention.ms", "synth-kafka-0002", "overlay:runbooks/a.md#2"]) {
+    const fixture = await startFixture({ kind: "pass", details: lookupDetails([lookupRecord({ id })]) });
+    try {
+      const reply = await callVerifier("lookup_fact_frames", { component: "kafka" }, { baseUrl: fixture.url, timeoutMs: 1000 });
+      assert.equal(reply.envelope.result.verdict, "pass", id);
+      assert.equal(reply.envelope.details.records[0].id, id);
+    } finally {
+      await fixture.close();
+    }
+  }
+  for (const id of ["", "/etc/x", "~/x", "C:\\x", "C:/x", "file:///x", "a/../b", "..", "a\\b", "a\nb"]) {
+    const fixture = await startFixture({ kind: "pass", details: lookupDetails([lookupRecord({ id })]) });
+    try {
+      const reply = await callVerifier("lookup_fact_frames", { component: "kafka" }, { baseUrl: fixture.url, timeoutMs: 1000 });
+      assert.equal(reply.envelope.result.failure_mode, "malformed-reply", JSON.stringify(id));
+      assert.equal(reply.envelope.details.records, undefined, JSON.stringify(id));
+    } finally {
+      await fixture.close();
+    }
+  }
+});
+
 test("relativeSourcePath accepts relative paths and refuses every way out", () => {
   for (const value of ["note.md", "runbooks/isr-shrink.md", "a b/c.md", "a.b/c..d"]) assert.equal(relativeSourcePath(value), true, value);
   for (const value of ["", "/a", "\\a", "a\\b", "~", "~/a", "C:", "c:/a", "C:\\a", "..", ".", "a/..", "a/./b", "a//b", "a/", "file:a", "http://a/b", "a\u0000b", "a\nb", 3, null, undefined, ["a"], {}]) {

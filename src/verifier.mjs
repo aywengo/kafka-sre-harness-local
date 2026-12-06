@@ -54,12 +54,20 @@ export function relativeSourcePath(value) {
   return value.split("/").every((part) => part !== "" && part !== "." && part !== "..");
 }
 
-// A record id looks like overlay:<path>#<n>. The path part is tested.
+// An overlay record id looks like overlay:<path>#<n>, and its path part is
+// tested as a source path. Any other id is a public bundle frame id, which is
+// any string that is not a way out of a folder, and may hold a colon.
 function recordIdOk(value) {
-  if (typeof value !== "string") return false;
-  const rest = value.startsWith("overlay:") ? value.slice("overlay:".length) : value;
-  const hash = rest.indexOf("#");
-  return relativeSourcePath(hash === -1 ? rest : rest.slice(0, hash));
+  if (typeof value !== "string" || value === "") return false;
+  if (value.startsWith("overlay:")) {
+    const rest = value.slice("overlay:".length);
+    const hash = rest.indexOf("#");
+    return relativeSourcePath(hash === -1 ? rest : rest.slice(0, hash));
+  }
+  if (/[\\\u0000-\u001f\u007f]/.test(value)) return false;
+  if (value.startsWith("/") || value.startsWith("~")) return false;
+  if (/^[A-Za-z]:[\\/]/.test(value) || /^[A-Za-z][A-Za-z0-9+.-]*:\/\//.test(value)) return false;
+  return !value.split("/").includes("..");
 }
 
 function recordsProblem(records) {
