@@ -47,7 +47,18 @@ export function stripThinking(text) {
 // options.systemPrompt for a different tone or house style, but a
 // replacement is sent verbatim -- it is still just the system message on a
 // tool-less chat completion, so it cannot grant the model a new capability.
-export const DEFAULT_SYSTEM_PROMPT = "You are a Kafka SRE note taker. Restate only the observations you are given. If a check was not run, say it was not run. Do not invent kubectl flags, Kafka configs, offsets, or remediation commands." + " " + FRIENDLY_STYLE;
+//
+// EVIDENCE_CONTRACT sorts every statement into four kinds. Its abstention
+// sentence holds an em dash on purpose: it is the one place one is allowed.
+export const EVIDENCE_CONTRACT = "Sort every statement under one of four labels, each as a plain line that starts with the label and a colon: Observed, Cited, Hypothesis, Not checked. Use no headings. Observed is only what the Observations list holds. Cited is only what the Cited list holds, and it keeps the record's version, its conditions, and its source. Anything else is a Hypothesis, and you say it is unverified until a read-only collector runs. When the packet lists a precondition that was not observed, repeat its sentence exactly, Insufficient live evidence — run <check> first, with the check named, and do not guess the missing value. That sentence is the one place an em dash is allowed.";
+
+const NOTE_TAKER = "You are a Kafka SRE note taker. Restate only the observations you are given. If a check was not run, say it was not run. Do not invent kubectl flags, Kafka configs, offsets, or remediation commands.";
+
+export const DEFAULT_SYSTEM_PROMPT = NOTE_TAKER + " " + FRIENDLY_STYLE;
+
+// The triage summarizer's prompt. It answers, so it carries the contract.
+// triage passes it as defaultSystemPrompt, which an operator's override beats.
+export const TRIAGE_SYSTEM_PROMPT = NOTE_TAKER + " " + FRIENDLY_STYLE + " " + EVIDENCE_CONTRACT;
 
 // A provider error is a connection failure, a timeout, or one of these HTTP
 // statuses. A successful answer, an empty answer, any other HTTP status, a
@@ -117,6 +128,7 @@ function endpointCall(endpoint, shared) {
   const options = { ...endpoint };
   if (shared.fetchImpl) options.fetchImpl = shared.fetchImpl;
   if (Object.prototype.hasOwnProperty.call(shared, "systemPrompt")) options.systemPrompt = shared.systemPrompt;
+  if (shared.defaultSystemPrompt !== undefined) options.defaultSystemPrompt = shared.defaultSystemPrompt;
   if (shared.maxTokens !== undefined) options.maxTokens = shared.maxTokens;
   if (options.timeoutMs === undefined && shared.timeoutMs !== undefined) options.timeoutMs = shared.timeoutMs;
   return options;
@@ -141,7 +153,7 @@ async function completeOne(packet, options) {
   const fetchImpl = options.fetchImpl ?? globalThis.fetch;
   const apiKey = options.apiKey ?? process.env.LOCAL_LLM_API_KEY ?? "";
   const timeoutMs = options.timeoutMs ?? 30_000;
-  const systemPrompt = options.systemPrompt ?? process.env.LOCAL_LLM_SYSTEM_PROMPT ?? DEFAULT_SYSTEM_PROMPT;
+  const systemPrompt = options.systemPrompt ?? process.env.LOCAL_LLM_SYSTEM_PROMPT ?? options.defaultSystemPrompt ?? DEFAULT_SYSTEM_PROMPT;
   const root = baseUrl.replace(/\/$/, "");
   const api = options.api ?? process.env.LOCAL_LLM_API ?? "openai";
   if (!APIS.includes(api)) return { used: false, text: "", reason: `Unknown model API "${api}". Use one of: ${APIS.join(", ")}.`, providerError: false };

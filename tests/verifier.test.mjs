@@ -12,8 +12,8 @@ import { summarizeWithRepair } from "../src/llm.mjs";
 import { canRetry, isRetryableCheck, looksOpaque, repairFeedback } from "../src/verifier-repair.mjs";
 import { applyVerifierToReport,proposalsAreQuarantined, reviewVisibleText } from "../src/verifier-proposals.mjs";
 import { ONTOLOGY_PIN } from "../src/ontology-pin.mjs";
-import { VERIFIER_COMMIT, VERIFIER_TOOLS, callVerifier, formatVerifierReason, holdsCredential, passEnvelope } from "../src/verifier.mjs";
-import { startFixture } from "./verifier-fixture.mjs";
+import { VERIFIER_COMMIT, VERIFIER_TOOLS, callVerifier, formatVerifierReason, holdsCredential, passEnvelope, relativeSourcePath } from "../src/verifier.mjs";
+import { lookupDetails, lookupRecord, startFixture } from "./verifier-fixture.mjs";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 // The hooks log what they decide and the Stop hook keeps a per-session state
@@ -251,7 +251,9 @@ test("a pass is the same verdict on stdio, HTTP, the Pi hook, and the Claude hoo
   const execution = await executionGroup({ kind: "pass" });
   const proposal = await proposalGroup({ kind: "pass" });
   assert.deepEqual(execution.listed, [...VERIFIER_TOOLS]);
-  assert.equal(execution.listed.includes("lookup_fact_frames"), false);
+  assert.equal(execution.listed.length, 7);
+  assert.equal(execution.listed.includes("lookup_fact_frames"), true);
+  assert.equal(execution.listed.includes("lookup_kb"), true);
   assert.deepEqual(execution.http, { verdict: "pass", codes: [] });
   assertSame(execution, "pass execution");
   assertSame(proposal, "pass proposal");
@@ -445,20 +447,257 @@ test("the client pins 0.3.x and drops a caller-supplied 0.2.0", async () => {
   }
 });
 
-test("lookup_fact_frames is not registered and a call fails closed without HTTP", { timeout: 20000 }, async () => {
+async function publishedSchema(name) {
+  return JSON.parse(await readFile(path.join(root, "src", "verifier-schemas", `${name}.input.json`), "utf8"));
+}
+
+test("both lookups are listed with the published input schemas, and an unknown tool still gets no HTTP", { timeout: 20000 }, async () => {
   const fixture = await startFixture({ kind: "pass" });
   const session = mcpSession(fixture.url, 1000);
   try {
     await session.request("initialize", { protocolVersion: "2024-11-05", capabilities: {} });
     const listed = await session.request("tools/list", {});
     assert.deepEqual(listed.result.tools.map((item) => item.name), [...VERIFIER_TOOLS]);
-    const called = await session.request("tools/call", { name: "lookup_fact_frames", arguments: { query: "lag" } });
+    for (const name of ["lookup_fact_frames", "lookup_kb"]) {
+      const tool = listed.result.tools.find((item) => item.name === name);
+      assert.deepEqual(tool.inputSchema, await publishedSchema(name), name);
+      assert.match(tool.description, /Read-only/, name);
+    }
+    const called = await session.request("tools/call", { name: "lookup_nothing", arguments: { query: "lag" } });
     assert.equal(called.result.structuredContent.tool, "unknown");
     assert.equal(called.result.structuredContent.result.verdict, "block");
     assert.equal(called.result.isError, false);
     assert.equal(fixture.requests.length, 0);
+    const looked = await session.request("tools/call", { name: "lookup_kb", arguments: { query: "disk", limit: 3 } });
+    assert.equal(looked.result.isError, false);
+    assert.equal(looked.result.structuredContent.tool, "lookup_kb");
+    assert.equal(looked.result.structuredContent.result.verdict, "pass");
+    assert.equal(looked.result.structuredContent.details.records.length, 1);
+    assert.equal(looked.result.content[0].type, "text");
+    assert.equal(fixture.requests.length, 1);
+    assert.equal(fixture.requests[0].url, "/v1/lookup-kb");
   } finally {
     await session.close();
+    await fixture.close();
+  }
+});
+
+test("a lookup sends no gate_context and no context, and sends the ontology pin", async () => {
+  const fixture = await startFixture({ kind: "pass" });
+  try {
+    const kb = await callVerifier("lookup_kb", {
+      query: "broker disk",
+      limit: 2,
+      gate_context: "tool-execution",
+      context: { environment: "demo" },
+      expected_ontology_version: "0.2.0",
+    }, { baseUrl: fixture.url, timeoutMs: 1000 });
+    const frames = await callVerifier("lookup_fact_frames", {
+      component: "kafka",
+      gate_context: "proposal",
+      context: {},
+    }, { baseUrl: fixture.url, timeoutMs: 1000 });
+    assert.deepEqual(fixture.requests.map((item) => item.url), ["/v1/lookup-kb", "/v1/lookup-fact-frames"]);
+    for (const { body } of fixture.requests) {
+      assert.equal(Object.hasOwn(body, "gate_context"), false);
+      assert.equal(Object.hasOwn(body, "context"), false);
+      assert.equal(body.api_version, "1");
+      assert.equal(body.expected_ontology_version, ONTOLOGY_PIN.version);
+      assert.equal(body.expected_bundle_digest, ONTOLOGY_PIN.bundle_digest);
+    }
+    assert.equal(fixture.requests[0].body.query, "broker disk");
+    assert.equal(fixture.requests[0].body.limit, 2);
+    assert.equal(fixture.requests[1].body.component, "kafka");
+    for (const reply of [kb, frames]) {
+      assert.equal(reply.envelope.result.verdict, "pass");
+      assert.equal(reply.envelope.result.claim_status, "cited");
+      assert.equal(reply.envelope.result.gate_context, "proposal");
+      assert.equal(reply.envelope.details.records[0].id, "overlay:broker-disk-low.md#1");
+    }
+  } finally {
+    await fixture.close();
+  }
+});
+
+test("a lookup no-hit is a repair that is unverified, not a failure envelope", async () => {
+  for (const rule of ["verifier:rule/kb-no-match", "verifier:rule/kb-not-loaded"]) {
+    const fixture = await startFixture({ kind: "nohit", rule });
+    try {
+      for (const [tool, args] of [["lookup_kb", { query: "nothing" }], ["lookup_fact_frames", { symptom: "ksre:symptom/consumer-lag-spike" }]]) {
+        const reply = await callVerifier(tool, args, { baseUrl: fixture.url, timeoutMs: 1000 });
+        assert.equal(reply.status, 200);
+        assert.equal(reply.envelope.result.verdict, "repair", tool);
+        assert.equal(reply.envelope.result.claim_status, "unverified", tool);
+        assert.equal(reply.envelope.result.failure_mode, undefined, tool);
+        assert.equal(reply.envelope.result.quarantined, false, tool);
+        assert.deepEqual(reply.envelope.result.violations.map((item) => item.rule), [rule], tool);
+        assert.deepEqual(reply.envelope.details.records, [], tool);
+      }
+    } finally {
+      await fixture.close();
+    }
+  }
+});
+
+test("a lookup pass must cite: any other claim status fails closed", async () => {
+  for (const claim of ["observed", "unverified"]) {
+    const fixture = await startFixture({ kind: "custom", verdict: "pass", claim, violations: [], details: lookupDetails([lookupRecord()]) });
+    try {
+      for (const [tool, args] of [["lookup_kb", { query: "disk" }], ["lookup_fact_frames", { component: "kafka" }]]) {
+        const reply = await callVerifier(tool, args, { baseUrl: fixture.url, timeoutMs: 1000 });
+        const label = `${tool} ${claim}`;
+        assert.notEqual(reply.envelope.result.verdict, "pass", label);
+        assert.equal(reply.envelope.result.failure_mode, "malformed-reply", label);
+        assert.equal(reply.envelope.details.records, undefined, label);
+      }
+    } finally {
+      await fixture.close();
+    }
+  }
+  const cited = await startFixture({ kind: "pass", details: lookupDetails([lookupRecord()]) });
+  try {
+    const reply = await callVerifier("lookup_kb", { query: "disk" }, { baseUrl: cited.url, timeoutMs: 1000 });
+    assert.equal(reply.envelope.result.verdict, "pass");
+    assert.equal(reply.envelope.result.claim_status, "cited");
+  } finally {
+    await cited.close();
+  }
+});
+
+test("a lookup record that points outside its folder fails closed", async () => {
+  const bad = [
+    { source: { path: "/etc/passwd" } },
+    { source: { path: "\\\\host\\share\\note.md" } },
+    { source: { path: "notes\\note.md" } },
+    { source: { path: "../note.md" } },
+    { source: { path: "notes/../../note.md" } },
+    { source: { path: "./note.md" } },
+    { source: { path: "~/note.md" } },
+    { source: { path: "C:note.md" } },
+    { source: { path: "file:///note.md" } },
+    { source: { path: "https://example.invalid/note.md" } },
+    { source: { path: 7 } },
+    { source: { path: null } },
+    { source: "note.md" },
+    { id: "overlay:/abs/note.md#1" },
+    { id: "overlay:../note.md#1" },
+    { id: "overlay:a\\b.md#1" },
+    { id: 7 },
+  ];
+  for (const override of bad) {
+    const fixture = await startFixture({ kind: "pass", details: lookupDetails([lookupRecord(override)]) });
+    try {
+      const reply = await callVerifier("lookup_kb", { query: "disk" }, { baseUrl: fixture.url, timeoutMs: 1000 });
+      const label = JSON.stringify(override);
+      assert.notEqual(reply.envelope.result.verdict, "pass", label);
+      assert.equal(reply.envelope.result.claim_status, "unverified", label);
+      assert.equal(reply.envelope.result.failure_mode, "malformed-reply", label);
+      assert.equal(reply.envelope.details.records, undefined, label);
+    } finally {
+      await fixture.close();
+    }
+  }
+  const notAnArray = await startFixture({ kind: "pass", details: { ...lookupDetails(), records: { id: "x" } } });
+  try {
+    const reply = await callVerifier("lookup_fact_frames", { component: "kafka" }, { baseUrl: notAnArray.url, timeoutMs: 1000 });
+    assert.equal(reply.envelope.result.failure_mode, "malformed-reply");
+  } finally {
+    await notAnArray.close();
+  }
+  const notObjects = await startFixture({ kind: "pass", details: { ...lookupDetails(), records: ["overlay:a.md#1"] } });
+  try {
+    const reply = await callVerifier("lookup_fact_frames", { component: "kafka" }, { baseUrl: notObjects.url, timeoutMs: 1000 });
+    assert.equal(reply.envelope.result.failure_mode, "malformed-reply");
+  } finally {
+    await notObjects.close();
+  }
+});
+
+test("a public frame id is any safe string, and an id that leaves its folder is refused", async () => {
+  for (const id of ["kafka:log.retention.ms", "synth-kafka-0002", "overlay:runbooks/a.md#2"]) {
+    const fixture = await startFixture({ kind: "pass", details: lookupDetails([lookupRecord({ id })]) });
+    try {
+      const reply = await callVerifier("lookup_fact_frames", { component: "kafka" }, { baseUrl: fixture.url, timeoutMs: 1000 });
+      assert.equal(reply.envelope.result.verdict, "pass", id);
+      assert.equal(reply.envelope.details.records[0].id, id);
+    } finally {
+      await fixture.close();
+    }
+  }
+  for (const id of ["", "/etc/x", "~/x", "C:\\x", "C:/x", "file:///x", "a/../b", "..", "a\\b", "a\nb"]) {
+    const fixture = await startFixture({ kind: "pass", details: lookupDetails([lookupRecord({ id })]) });
+    try {
+      const reply = await callVerifier("lookup_fact_frames", { component: "kafka" }, { baseUrl: fixture.url, timeoutMs: 1000 });
+      assert.equal(reply.envelope.result.failure_mode, "malformed-reply", JSON.stringify(id));
+      assert.equal(reply.envelope.details.records, undefined, JSON.stringify(id));
+    } finally {
+      await fixture.close();
+    }
+  }
+});
+
+test("relativeSourcePath accepts relative paths and refuses every way out", () => {
+  for (const value of ["note.md", "runbooks/isr-shrink.md", "a b/c.md", "a.b/c..d"]) assert.equal(relativeSourcePath(value), true, value);
+  for (const value of ["", "/a", "\\a", "a\\b", "~", "~/a", "C:", "c:/a", "C:\\a", "..", ".", "a/..", "a/./b", "a//b", "a/", "file:a", "http://a/b", "a\u0000b", "a\nb", 3, null, undefined, ["a"], {}]) {
+    assert.equal(relativeSourcePath(value), false, String(value));
+  }
+});
+
+test("a full lookup page of wide text is accepted, and a lookup reply may repeat the query", async () => {
+  const wide = "障".repeat(2000);
+  const records = Array.from({ length: 50 }, (_, index) => lookupRecord({ id: `overlay:note-${index}.md#1`, rank: index + 1, text: wide, source: { lines: [1, 9], path: `note-${index}.md`, upstream: [] } }));
+  const phrase = "Broker disk is low on every node today";
+  const echoed = lookupRecord({ id: "overlay:echo.md#1", text: phrase });
+  const fixture = await startFixture({ kind: "pass", details: lookupDetails([...records, echoed]) });
+  try {
+    const reply = await callVerifier("lookup_fact_frames", { component: "kafka", limit: 50 }, { baseUrl: fixture.url, timeoutMs: 5000 });
+    assert.ok(Buffer.byteLength(JSON.stringify(reply.envelope)) > 262144);
+    assert.equal(reply.envelope.result.verdict, "pass");
+    assert.equal(reply.envelope.details.records.length, 51);
+    const asked = await callVerifier("lookup_kb", { query: phrase }, { baseUrl: fixture.url, timeoutMs: 5000 });
+    assert.equal(asked.envelope.result.verdict, "pass");
+  } finally {
+    await fixture.close();
+  }
+  // A check tool keeps the lower cap.
+  const huge = await startFixture({ ...EXCEEDS, details: { findings: [], pad: "x".repeat(300000) } });
+  try {
+    const reply = await callVerifier("check_command", { command: ARGV, gate_context: "tool-execution" }, { baseUrl: huge.url, timeoutMs: 5000 });
+    assert.equal(reply.envelope.result.failure_mode, "malformed-reply");
+  } finally {
+    await huge.close();
+  }
+});
+
+test("a lookup to a non-loopback verifier URL fails closed without HTTP", async () => {
+  const fixture = await startFixture({ kind: "pass" });
+  let sent = false;
+  const fetchImpl = async () => { sent = true; throw new Error("sent"); };
+  try {
+    for (const [tool, args] of [["lookup_kb", { query: "disk" }], ["lookup_fact_frames", { component: "kafka" }]]) {
+      const reply = await callVerifier(tool, args, { baseUrl: "http://verifier.example.invalid:8765", timeoutMs: 1000, fetchImpl });
+      assert.equal(reply.sent, false, tool);
+      assert.notEqual(reply.envelope.result.verdict, "pass", tool);
+      assert.equal(reply.envelope.result.claim_status, "unverified", tool);
+    }
+    const saved = process.env.KAFKA_SRE_VERIFIER_URL;
+    process.env.KAFKA_SRE_VERIFIER_URL = "http://verifier.example.invalid:8765";
+    try {
+      const viaEnv = await callVerifier("lookup_kb", { query: "disk" }, { fetchImpl });
+      assert.equal(viaEnv.sent, false);
+      assert.notEqual(viaEnv.envelope.result.verdict, "pass");
+    } finally {
+      if (saved === undefined) delete process.env.KAFKA_SRE_VERIFIER_URL;
+      else process.env.KAFKA_SRE_VERIFIER_URL = saved;
+    }
+    assert.equal(sent, false);
+    assert.equal(fixture.requests.length, 0);
+    const unknown = await callVerifier("lookup_nothing", { query: "disk" }, { baseUrl: fixture.url });
+    assert.equal(unknown.sent, false);
+    assert.equal(unknown.envelope.tool, "unknown");
+    assert.equal(unknown.envelope.result.verdict, "block");
+    assert.equal(fixture.requests.length, 0);
+  } finally {
     await fixture.close();
   }
 });
@@ -761,6 +1000,20 @@ test("the pinned verifier checks command, manifest_yaml, and scope plus config",
     assert.equal(applied.envelope.result.violations[0].rule, "verifier:rule/unregistered-resource");
     const helm = await verifyGatedCommand("helm upgrade demo chart --set retention.ms=86400000", options);
     assert.equal(helm.execute, true, helm.reason);
+
+    // No overlay and no bundle: the real answer to a lookup is kb-not-loaded, a repair that is unverified.
+    for (const [tool, args] of [["lookup_kb", { query: "broker disk" }], ["lookup_fact_frames", { component: "kafka" }]]) {
+      const looked = await callVerifier(tool, { ...args, gate_context: "tool-execution", context: { note: "dropped" } }, options);
+      assert.equal(looked.status, 200, tool);
+      assert.equal(looked.envelope.tool, tool);
+      assert.equal(looked.envelope.result.verdict, "repair", tool);
+      assert.equal(looked.envelope.result.claim_status, "unverified", tool);
+      assert.equal(looked.envelope.result.gate_context, "proposal", tool);
+      assert.equal(looked.envelope.result.failure_mode, undefined, tool);
+      assert.equal(looked.envelope.result.quarantined, false, tool);
+      assert.deepEqual(looked.envelope.result.violations.map((item) => item.rule), ["verifier:rule/kb-not-loaded"], tool);
+      assert.deepEqual(looked.envelope.details.records, [], tool);
+    }
 
     // The repair loop against the real service: the shapes the loop reads are the shapes it gets.
     const review = (text) => reviewVisibleText(text, { baseUrl, timeoutMs: 5000, gateContext: "proposal", strip: true });

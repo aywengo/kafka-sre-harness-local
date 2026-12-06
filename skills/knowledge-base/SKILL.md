@@ -48,6 +48,10 @@ Curate, Suggest a note, Write a brief, Tidy notes, and Brief the state ask the c
 
 The harness also writes a journal of each day, in `outbox/journal/<day>/`, for each environment and for all of them: new and resolved findings, acknowledgements, notes, and what was open at the end. It is built from the records above and from the checks, so it is the place to read what a day held. A note's whole life is in it, each step on the day it happened: added, expired, archived, restored, extended, promoted. Read it; do not write or edit it. A file is rewritten when its facts change, and a note you want in it goes in through the CLI (`memory agent`) like any other.
 
+## What the verifier serves from it
+
+A memory skill named in `config/verifier.json` (`overlay.skills`) is served to the loopback verifier the same way as `runbooks/`, as overlay, when it is started with `node scripts/verifier-start.mjs`. The skills that ship with the repo are not. A record from there is Cited when a lookup returned it, with its version, conditions and relative source. It is never Observed, and a note in it is background to check, so a claim that rests only on it is a Hypothesis, unverified until a read-only collector runs. When a condition of a cited record was not observed, answer `Insufficient live evidence — run <read-only check> first`, and list what was not run under Not checked.
+
 ## Keep it here
 
 Cluster names, decisions and working notes stay in this directory. Leave them out of any hosted or home-directory agent memory.

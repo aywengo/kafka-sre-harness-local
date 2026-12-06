@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { enforceTool, listEnvironments } from "../src/environments.mjs";
 import { classifyShell, classifyTool, commandTarget, ownershipRedirect } from "../src/policy.mjs";
 
 test("read-only kubectl is allowed", () => {
@@ -874,4 +875,115 @@ test("the verifier's manifest is data, and plan_diagnostics is a read", () => {
   assert.equal(classifyTool("mcp__kafka-sre-verifier__plan_diagnostics", { symptom: "ksre:symptom/broker-not-ready" }).allow, true);
   assert.equal(classifyTool("mcp__kafka-sre-verifier__plan_diagnostics", { symptom: "ksre:symptom/x; rm" }).kind, "block");
   assert.equal(classifyTool("mcp__brokers__plan_diagnostics", { symptom: "ksre:symptom/broker-not-ready" }).kind, "confirm");
+});
+
+const LOOKUP_KB = "mcp__kafka-sre-verifier__lookup_kb";
+const LOOKUP_FRAMES = "mcp__kafka-sre-verifier__lookup_fact_frames";
+
+test("the verifier's two lookups are reads when the arguments fit the published shape", () => {
+  const fits = [
+    [LOOKUP_KB, { query: "broker disk is low" }],
+    [LOOKUP_KB, { query: "x".repeat(512), limit: 10, component: "strimzi", version: "1.3.1" }],
+    [LOOKUP_KB, { api_version: "1", query: "lag", expected_ontology_version: "0.3.0" }],
+    [LOOKUP_FRAMES, { component: "kafka" }],
+    [LOOKUP_FRAMES, { component: "kubernetes", version: "1.31", limit: 50 }],
+    [LOOKUP_FRAMES, { config_key: "min.insync.replicas" }],
+    [LOOKUP_FRAMES, { symptom: "ksre:symptom/consumer-lag-spike", limit: 1 }],
+  ];
+  for (const [tool, args] of fits) {
+    const decision = classifyTool(tool, args);
+    assert.equal(decision.allow, true, `${tool} ${JSON.stringify(args)}`);
+    assert.match(decision.reason, /is read-only\.$/);
+  }
+  assert.equal(classifyTool(LOOKUP_KB, { query: "lag" }).reason, "MCP tool lookup_kb is read-only.");
+});
+
+test("a lookup with no arguments is not allowed, because both schemas need one", () => {
+  for (const tool of [LOOKUP_KB, LOOKUP_FRAMES]) {
+    for (const args of [undefined, null, {}]) {
+      assert.notEqual(classifyTool(tool, args).allow, true, `${tool} ${JSON.stringify(args)}`);
+      assert.equal(classifyTool(tool, args).kind, "block");
+    }
+  }
+});
+
+test("a lookup with a shell fragment or a credential-named key is blocked", () => {
+  for (const query of ["disk; rm -rf x", "disk && echo done", "disk | cat", "$(id)", "disk > out", "a\nb"]) {
+    assert.equal(classifyTool(LOOKUP_KB, { query }).kind, "block", JSON.stringify(query));
+  }
+  assert.equal(classifyTool(LOOKUP_FRAMES, { config_key: "a;b" }).kind, "block");
+  for (const tool of [LOOKUP_KB, LOOKUP_FRAMES]) {
+    for (const key of ["password", "token", "api_key", "authorization"]) {
+      const decision = classifyTool(tool, { query: "lag", component: "kafka", [key]: "EXAMPLE" });
+      assert.equal(decision.kind, "block", `${tool} ${key}`);
+      assert.match(decision.reason, /carries a credential/);
+    }
+  }
+});
+
+test("a lookup with an unknown key, a wrong type, or a value outside the schema does not allow", () => {
+  const bad = [
+    [LOOKUP_KB, { query: "lag", extra: "x" }],
+    [LOOKUP_KB, { query: "lag", gate_context: "proposal" }],
+    [LOOKUP_KB, { query: "lag", context: {} }],
+    [LOOKUP_KB, { query: 5 }],
+    [LOOKUP_KB, { query: ["lag"] }],
+    [LOOKUP_KB, { query: "" }],
+    [LOOKUP_KB, { query: "x".repeat(513) }],
+    [LOOKUP_KB, { query: "lag", limit: 0 }],
+    [LOOKUP_KB, { query: "lag", limit: 11 }],
+    [LOOKUP_KB, { query: "lag", limit: 2.5 }],
+    [LOOKUP_KB, { query: "lag", limit: "5" }],
+    [LOOKUP_KB, { query: "lag", component: "brokers" }],
+    [LOOKUP_KB, { query: "lag", version: "1.3.1" }],
+    [LOOKUP_KB, { query: "lag", component: "kafka", version: "not valid" }],
+    [LOOKUP_KB, { query: "lag", api_version: "2" }],
+    [LOOKUP_KB, { component: "kafka" }],
+    [LOOKUP_FRAMES, { limit: 5 }],
+    [LOOKUP_FRAMES, { query: "lag" }],
+    [LOOKUP_FRAMES, { component: "kafka", limit: 51 }],
+    [LOOKUP_FRAMES, { component: "kafka", limit: 0 }],
+    [LOOKUP_FRAMES, { symptom: "consumer-lag-spike" }],
+    [LOOKUP_FRAMES, { symptom: "ksre:symptom/Upper" }],
+    [LOOKUP_FRAMES, { config_key: "1bad" }],
+    [LOOKUP_FRAMES, { config_key: `a${"b".repeat(201)}` }],
+    [LOOKUP_FRAMES, { version: "1.3.1" }],
+    [LOOKUP_FRAMES, { component: ["kafka"] }],
+  ];
+  for (const [tool, args] of bad) {
+    const decision = classifyTool(tool, args);
+    assert.notEqual(decision.allow, true, `${tool} ${JSON.stringify(args)}`);
+    assert.equal(decision.kind, "block", `${tool} ${JSON.stringify(args)}`);
+    assert.ok(decision.reason.length > 0 && decision.reason.length < 200);
+  }
+  for (const args of ["lag", 7, ["lag"], true]) {
+    assert.equal(classifyTool(LOOKUP_KB, args).kind, "block", JSON.stringify(args));
+  }
+});
+
+test("another server's lookup keeps the default answer", () => {
+  for (const tool of ["mcp__brokers__lookup_kb", "mcp__schema-registry__lookup_fact_frames", "mcp__kafka-sre-verifier-extra__lookup_kb"]) {
+    const decision = classifyTool(tool, { query: "lag" });
+    assert.equal(decision.kind, "confirm", tool);
+    assert.equal(decision.actionClass, "destructive", tool);
+    assert.equal(decision.allow, false, tool);
+  }
+});
+
+test("the verifier's lookups are allowed on a read-only environment and with none, and another server's are not", () => {
+  const read = listEnvironments({ environments: [{ name: "e", kubeContext: "ctx-e", trust: "read-only" }] });
+  const other = listEnvironments({ environments: [{ name: "e", kubeContext: "ctx-e", trust: "read-only", mcp: ["brokers", "schema-registry"] }] });
+  const now = new Date("2026-12-02T00:00:00Z");
+  for (const environments of [read, null, undefined, []]) {
+    assert.equal(enforceTool(LOOKUP_KB, environments, { now, arguments: { query: "lag" } }).action, "allow");
+    assert.equal(enforceTool(LOOKUP_FRAMES, environments, { now, arguments: { component: "kafka" } }).action, "allow");
+    assert.equal(enforceTool(LOOKUP_KB, environments, { now, arguments: { query: "lag", extra: 1 } }).action, "block");
+    assert.equal(enforceTool(LOOKUP_KB, environments, { now, arguments: { query: "lag; id" } }).action, "block");
+  }
+  for (const environments of [other, null, undefined, []]) {
+    for (const tool of ["mcp__brokers__lookup_kb", "mcp__schema-registry__lookup_fact_frames"]) {
+      const action = enforceTool(tool, environments, { now, arguments: { query: "lag", component: "kafka" } }).action;
+      assert.notEqual(action, "allow", tool);
+    }
+  }
 });

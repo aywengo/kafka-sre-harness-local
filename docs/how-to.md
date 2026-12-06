@@ -683,6 +683,28 @@ node src/cli.mjs gate -- kubectl get secret demo-user
 
 With several words after `--`, `gate` takes them as the shell passed them, so a quoted `-o jsonpath='{.items[*].metadata.name}'` is `allow`. One argument holding a whole command line is judged as a string, where an unquoted `?`, `*` or `[` is `block`. The get and the logs print `allow`. The delete prints `deny`. The secret prints `block`. Pi applies `config/clusters.json` on the `bash` tool and on `!` shell commands. See [Trust per environment](#trust-per-environment) and [Architecture: write gate](architecture.md#write-gate).
 
+## Start the verifier with your runbooks
+
+Pi and Claude Code need the loopback verifier before they run a command. The launcher starts it and serves your `runbooks/` and the memory skills named in `config/verifier.json` as its overlay:
+
+```bash
+node scripts/verifier-start.mjs --print
+node scripts/verifier-start.mjs
+```
+
+The first line stages the overlay and prints the `uvx` command without starting anything. The second starts the service on `http://127.0.0.1:8765`, or on the loopback address in `KAFKA_SRE_VERIFIER_URL`. It needs `uvx`. The first run fetches the pinned service from GitHub. To add a memory skill, copy `config/verifier.example.json` to `config/verifier.json` and list the skill name under `overlay.skills`. See [Overlay](verifier.md#overlay).
+
+## Cite what the knowledge base says
+
+`--cite` asks the running verifier what its knowledge base holds for the report, and fills the Cited and Hypothesis sections:
+
+```bash
+node src/cli.mjs triage --file incidents/example-lag.json --config config/clusters.example.json --no-llm --cite
+node src/cli.mjs health --cluster demo --no-llm --cite
+```
+
+With no verifier running, or an empty overlay, the report says so under Not checked and cites nothing. Add `"symptom": "ksre:symptom/<name>"` to the incident file to also get the read-only collectors that confirm it. Each one the CLI did not observe is a line `Insufficient live evidence — run <read-only check> first`. The flag is refused with any `--deliver` other than `local`, because the report can quote your private runbooks. `tick` and `slack` ignore it. See [Evidence labels](verifier.md#evidence-labels).
+
 ## Start Pi on Ollama
 
 Pi is the interactive session. Install it from [pi.dev](https://pi.dev):

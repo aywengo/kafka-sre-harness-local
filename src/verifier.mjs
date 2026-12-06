@@ -1,19 +1,25 @@
 // Loopback client for kafka-sre-verifier-mcp. The service is not copied into
-// this repo. All five Phase 1 tools speak wire contract v1 at VERIFIER_COMMIT.
-// A reply is trusted only when the HTTP status is 200 and the body is the
-// shared envelope: an explicit verdict, violation codes, a claim status, and
-// the pinned ontology. Anything else fails closed. unverified is a claim
-// status, never a verdict. Only a pass on tool-execution may run.
+// this repo. All seven tools speak wire contract v1 at VERIFIER_COMMIT: five
+// checks and two read-only knowledge-base lookups. A reply is trusted only
+// when the HTTP status is 200 and the body is the shared envelope: an explicit
+// verdict, violation codes, a claim status, and the pinned ontology. Anything
+// else fails closed. unverified is a claim status, never a verdict. Only a
+// pass on tool-execution may run. A lookup never runs anything: it answers
+// with records that are untrusted data.
 
-// Merge commit of kafka-sre-verifier-mcp pull request 7. docs/verifier.md
-// names this same commit.
-export const VERIFIER_COMMIT = "10e27be4af557d732a9c7c0a5ec84d2643d434bb";
+// Commit of kafka-sre-verifier-mcp that serves the two lookup tools.
+// docs/verifier.md names this same commit.
+export const VERIFIER_COMMIT = "971419a12bac7cad6e93375d00d6d57055077dfe";
 
 import { ONTOLOGY_PIN, isOntologyLine } from "./ontology-pin.mjs";
 
 export const DEFAULT_VERIFIER_URL = "http://127.0.0.1:8765";
 export const DEFAULT_TIMEOUT_MS = 3000;
 export const MAX_BODY_BYTES = 262144;
+// A lookup page can hold 50 records of 2000 characters of text each, and the
+// service writes UTF-8 without escaping. A real page of 50 wide-character
+// records was 318055 bytes, which is over the default cap.
+export const MAX_LOOKUP_BODY_BYTES = 1048576;
 
 export const VERIFIER_TOOLS = Object.freeze([
   "check_action",
@@ -21,9 +27,61 @@ export const VERIFIER_TOOLS = Object.freeze([
   "check_config",
   "check_manifest",
   "check_command",
+  "lookup_fact_frames",
+  "lookup_kb",
 ]);
 
 const TOOL_SET = new Set(VERIFIER_TOOLS);
+const LOOKUP_SET = new Set(["lookup_fact_frames", "lookup_kb"]);
+
+// A lookup, like plan_diagnostics, answers for a proposal and never for a run.
+function isProposalTool(tool) {
+  return tool === "plan_diagnostics" || LOOKUP_SET.has(tool);
+}
+
+function bodyLimit(tool) {
+  return LOOKUP_SET.has(tool) ? MAX_LOOKUP_BODY_BYTES : MAX_BODY_BYTES;
+}
+
+// True when value is a relative path with no way out of its folder: no leading
+// slash or backslash, no ~ start, no drive prefix, no URL scheme, no backslash,
+// no control character, and no empty, "." or ".." component.
+export function relativeSourcePath(value) {
+  if (typeof value !== "string" || value === "") return false;
+  if (/[\\\u0000-\u001f\u007f]/.test(value)) return false;
+  if (value.startsWith("/") || value.startsWith("~")) return false;
+  if (/^[A-Za-z][A-Za-z0-9+.-]*:/.test(value)) return false;
+  return value.split("/").every((part) => part !== "" && part !== "." && part !== "..");
+}
+
+// An overlay record id looks like overlay:<path>#<n>, and its path part is
+// tested as a source path. Any other id is a public bundle frame id, which is
+// any string that is not a way out of a folder, and may hold a colon.
+function recordIdOk(value) {
+  if (typeof value !== "string" || value === "") return false;
+  if (value.startsWith("overlay:")) {
+    const rest = value.slice("overlay:".length);
+    const hash = rest.indexOf("#");
+    return relativeSourcePath(hash === -1 ? rest : rest.slice(0, hash));
+  }
+  if (/[\\\u0000-\u001f\u007f]/.test(value)) return false;
+  if (value.startsWith("/") || value.startsWith("~")) return false;
+  if (/^[A-Za-z]:[\\/]/.test(value) || /^[A-Za-z][A-Za-z0-9+.-]*:\/\//.test(value)) return false;
+  return !value.split("/").includes("..");
+}
+
+function recordsProblem(records) {
+  if (!Array.isArray(records)) return "malformed";
+  for (const record of records) {
+    if (!record || typeof record !== "object" || Array.isArray(record)) return "malformed";
+    if (!recordIdOk(record.id)) return "malformed";
+    if (record.source !== undefined) {
+      if (!record.source || typeof record.source !== "object" || Array.isArray(record.source)) return "malformed";
+      if (!relativeSourcePath(record.source.path)) return "malformed";
+    }
+  }
+  return null;
+}
 
 export function routeFor(tool) {
   if (!TOOL_SET.has(tool)) return null;
@@ -123,13 +181,13 @@ export function unknownToolEnvelope() {
 }
 
 export function passEnvelope(tool, gateContext = "tool-execution") {
-  const proposal = tool === "plan_diagnostics" || gateContext === "proposal";
+  const proposal = isProposalTool(tool) || gateContext === "proposal";
   return envelope(tool, {
     gate_context: proposal ? "proposal" : "tool-execution",
     deterministic_verdict: "pass",
     verdict: "pass",
     violations: [],
-    claim_status: tool === "plan_diagnostics" ? "cited" : "observed",
+    claim_status: isProposalTool(tool) ? "cited" : "observed",
     quarantined: false,
   });
 }
@@ -232,7 +290,7 @@ export function envelopeProblem(tool, gateContext, body) {
   if (result.bundle_digest !== ONTOLOGY_PIN.bundle_digest) return "digest";
   if (!VERDICTS.has(result.verdict) || result.deterministic_verdict !== result.verdict) return "malformed";
   if (!CLAIMS.has(result.claim_status)) return "malformed";
-  const expectedGate = tool === "plan_diagnostics" ? "proposal" : gateContext;
+  const expectedGate = isProposalTool(tool) ? "proposal" : gateContext;
   if (result.gate_context !== "tool-execution" && result.gate_context !== "proposal") return "malformed";
   if (!unknown && result.gate_context !== expectedGate) return "malformed";
   if (!Array.isArray(result.violations) || !result.violations.every(violationOk)) return "malformed";
@@ -246,6 +304,11 @@ export function envelopeProblem(tool, gateContext, body) {
   }
   if (result.failure_mode && (result.verdict === "pass" || result.claim_status !== "unverified")) return "malformed";
   if (unknown && result.verdict !== "block") return "malformed";
+  // A lookup no-hit (repair, unverified, kb-no-match or kb-not-loaded) is a
+  // valid envelope. Only the records are checked here.
+  // A lookup that passes has found a record, so its claim is cited.
+  if (LOOKUP_SET.has(tool) && result.verdict === "pass" && result.claim_status !== "cited") return "malformed";
+  if (LOOKUP_SET.has(tool) && body.details?.records !== undefined) return recordsProblem(body.details.records);
   return null;
 }
 
@@ -340,9 +403,11 @@ export function holdsCredential(value) {
   return found;
 }
 
-function leaks(request, body) {
+function leaks(request, body, echoes = true) {
   const text = JSON.stringify(body);
   if (MARKER.test(text) || /PRIVATE KEY-----/i.test(text)) return true;
+  // A lookup reply quotes stored text, which may repeat words of the query.
+  if (!echoes) return false;
   const needles = [];
   walkStrings(request, (value) => {
     if (MARKER.test(value)) needles.push(value);
@@ -364,7 +429,7 @@ function scrubMessages(body) {
 }
 
 export function settleReply(tool, gateContext, body, request) {
-  if (leaks(request, body)) return failClosed(tool, gateContext, "malformed");
+  if (leaks(request, body, !LOOKUP_SET.has(tool))) return failClosed(tool, gateContext, "malformed");
   const problem = envelopeProblem(tool, gateContext, body);
   if (problem) return failClosed(tool, gateContext, problem);
   return scrubMessages(body);
@@ -424,8 +489,14 @@ function requestBody(tool, args, gateContext) {
     expected_ontology_version: ONTOLOGY_PIN.version,
     expected_bundle_digest: ONTOLOGY_PIN.bundle_digest,
   };
-  if (tool === "plan_diagnostics") delete body.gate_context;
-  else body.gate_context = gateContext;
+  // The lookup schemas have no gate_context and no context member, and the
+  // service refuses a request with a member its schema does not name.
+  if (isProposalTool(tool)) {
+    delete body.gate_context;
+    if (LOOKUP_SET.has(tool)) delete body.context;
+  } else {
+    body.gate_context = gateContext;
+  }
   return body;
 }
 
@@ -434,7 +505,7 @@ function isTimeout(error) {
 }
 
 export async function callVerifier(tool, args, options = {}) {
-  const gateContext = tool === "plan_diagnostics"
+  const gateContext = isProposalTool(tool)
     ? "proposal"
     : (args && args.gate_context === "proposal" ? "proposal" : "tool-execution");
   if (!TOOL_SET.has(tool)) return { envelope: unknownToolEnvelope(), sent: false };
@@ -465,7 +536,7 @@ export async function callVerifier(tool, args, options = {}) {
   } catch (error) {
     return { envelope: failClosed(tool, gateContext, isTimeout(error) ? "timeout" : "unreachable"), sent: true, request: body };
   }
-  if (Buffer.byteLength(text) > MAX_BODY_BYTES || MARKER.test(text)) {
+  if (Buffer.byteLength(text) > bodyLimit(tool) || MARKER.test(text)) {
     return { envelope: failClosed(tool, gateContext, "malformed"), sent: true, request: body };
   }
   let parsed;

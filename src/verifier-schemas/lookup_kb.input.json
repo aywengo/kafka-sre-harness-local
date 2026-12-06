@@ -1,0 +1,55 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "lookup_kb input",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "api_version",
+    "query"
+  ],
+  "properties": {
+    "api_version": {
+      "const": "1"
+    },
+    "expected_ontology_version": {
+      "type": "string",
+      "pattern": "^[0-9]+\\.[0-9]+\\.[0-9]+$(?!\\n)"
+    },
+    "expected_bundle_digest": {
+      "type": "string",
+      "pattern": "^sha256:[0-9a-f]{64}$(?!\\n)"
+    },
+    "expected_kb_manifest_sha256": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$(?!\\n)"
+    },
+    "query": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 512
+    },
+    "component": {
+      "enum": [
+        "kafka",
+        "strimzi",
+        "argocd",
+        "kubernetes"
+      ]
+    },
+    "version": {
+      "type": "string",
+      "pattern": "^[0-9A-Za-z][0-9A-Za-z.+-]{0,31}$(?!\\n)"
+    },
+    "limit": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 10,
+      "default": 5
+    }
+  },
+  "dependentRequired": {
+    "version": [
+      "component"
+    ]
+  }
+}

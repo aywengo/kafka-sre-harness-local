@@ -1,20 +1,28 @@
 # Verifier
 
-Pi and Claude Code ask a loopback verifier before a `kubectl`, `oc`, `helm`, or `kafka-*` command runs, and before a command, manifest, or config in a reply is left as advice. The service is [kafka-sre-verifier-mcp](https://github.com/aywengo/kafka-sre-verifier-mcp) at `10e27be4af557d732a9c7c0a5ec84d2643d434bb` (the merge of pull request 7). This repo does not copy that code. It speaks HTTP to `127.0.0.1` only.
+Pi and Claude Code ask a loopback verifier before a `kubectl`, `oc`, `helm`, or `kafka-*` command runs, and before a command, manifest, or config in a reply is left as advice. The service is [kafka-sre-verifier-mcp](https://github.com/aywengo/kafka-sre-verifier-mcp) at `971419a12bac7cad6e93375d00d6d57055077dfe` (the merge of pull request 8). This repo does not copy that code. It speaks HTTP to `127.0.0.1` only.
 
-Start it yourself, bound to loopback:
+Start it with the launcher. It serves your own runbooks and memory skills to the lookup tools (see [Overlay](#overlay)):
 
 ```bash
-uvx --from git+https://github.com/aywengo/kafka-sre-verifier-mcp@10e27be4af557d732a9c7c0a5ec84d2643d434bb kafka-sre-verifier-mcp --transport http
+node scripts/verifier-start.mjs
 ```
+
+`npm run verifier` is the same command. The launcher binds the host and port of `KAFKA_SRE_VERIFIER_URL` (`127.0.0.1`, or `::1` when the URL says so, never another address) and needs `uvx` on the path. To start the service by hand without the overlay, bound to loopback:
+
+```bash
+uvx --from git+https://github.com/aywengo/kafka-sre-verifier-mcp@971419a12bac7cad6e93375d00d6d57055077dfe kafka-sre-verifier-mcp --transport http
+```
+
+Add `--overlay-dir <folder>` to serve a folder of your own, or `--bundle-dir <folder>` to serve a public knowledge bundle. The launcher passes only `--overlay-dir`.
 
 The default is `http://127.0.0.1:8765`. `KAFKA_SRE_VERIFIER_URL` replaces it and must be `http` on `127.0.0.1`, `localhost`, or `::1`, with no user, password, or path. `KAFKA_SRE_VERIFIER_TIMEOUT_MS` is the wait, from 50 to 30000, default 3000. An empty value leaves the default. A URL that is not loopback is not called.
 
-If that process is down, Pi and Claude Code refuse the command. `node src/cli.mjs gate` does not call the verifier. It only prints the write-gate action. The CLI's own reads, including triage and health, do not call it either. A report does, when the model text or a proposal line contains a command, a manifest, or a config, and it may ask the model once more first (see [Repair loop](#repair-loop)). `--no-llm` has no model text to check. OpenCode has no hook, so a suggestion there is not checked.
+If that process is down, Pi and Claude Code refuse the command. `node src/cli.mjs gate` does not call the verifier. It only prints the write-gate action. The CLI's own reads, including triage and health, do not call it either. `triage --cite` and `health --cite` do, for the knowledge-base lookups (see [Evidence labels](#evidence-labels)). A report also does, when the model text or a proposal line contains a command, a manifest, or a config, and it may ask the model once more first (see [Repair loop](#repair-loop)). `--no-llm` has no model text to check. OpenCode has no hook, so a suggestion there is not checked.
 
 ## Tools
 
-`.pi/mcp.json` and `.mcp.json` start `node scripts/verifier-mcp.mjs`. That process registers five tools and forwards each call:
+`.pi/mcp.json` and `.mcp.json` start `node scripts/verifier-mcp.mjs`. That process registers seven tools and forwards each call:
 
 | Tool | Route | What it checks |
 | --- | --- | --- |
@@ -23,10 +31,10 @@ If that process is down, Pi and Claude Code refuse the command. `node src/cli.mj
 | `check_command` | `POST /v1/check-command` | A kubectl, helm, or Kafka command. The body field is `command` (a string or an array of strings). |
 | `check_manifest` | `POST /v1/check-manifest` | A manifest file or a YAML block. The body field is `manifest_yaml`. |
 | `check_config` | `POST /v1/check-config` | A config snippet, including helm `--set`. The body fields are `scope` (`broker`, `topic`, `producer`, `consumer`, or `connect`) and `config`. |
+| `lookup_fact_frames` | `POST /v1/lookup-fact-frames` | Conditional fact frames for a `component`, a `config_key`, or a `symptom`. Read-only. Published. See [Knowledge-base lookups](#knowledge-base-lookups). |
+| `lookup_kb` | `POST /v1/lookup-kb` | Ranked retrieval over the same records for a `query`. Read-only. Published. |
 
-`lookup_fact_frames` is not registered.
-
-The pinned server implements all five. This client sends `command`, `manifest_yaml`, or `scope` plus `config`, with `api_version`, `gate_context`, and the ontology pin. A reply is accepted only when the HTTP status is 200 and the body is the shared envelope from contract v1: `api_version` `"1"`, `tool`, `result` (verdict, violations, claim status, gate, contract version, bundle digest), a `details` object, `ontology`, and `grants_write_authority: false`. For these three tools, `details` carries `pinned_version`, `catalogue_commit`, and `findings`. A reply that is not that envelope fails closed. A status other than 200 fails closed, including a body that would otherwise be a pass. `kubectl --dry-run=server` and `--dry-run server` are refused here without caring about case, and are not sent. A kustomize directory is not sent, including one glued on as `-k./base`. A config snippet with no scope named by the command is checked as `topic`.
+The pinned server implements all seven. This client sends `command`, `manifest_yaml`, or `scope` plus `config`, with `api_version`, `gate_context` (the two lookups send none), and the ontology pin. A reply is accepted only when the HTTP status is 200 and the body is the shared envelope from contract v1: `api_version` `"1"`, `tool`, `result` (verdict, violations, claim status, gate, contract version, bundle digest), a `details` object, `ontology`, and `grants_write_authority: false`. For these three tools, `details` carries `pinned_version`, `catalogue_commit`, and `findings`. A reply that is not that envelope fails closed. A status other than 200 fails closed, including a body that would otherwise be a pass. `kubectl --dry-run=server` and `--dry-run server` are refused here without caring about case, and are not sent. A kustomize directory is not sent, including one glued on as `-k./base`. A config snippet with no scope named by the command is checked as `topic`.
 
 ## Ontology pin
 
@@ -105,6 +113,139 @@ Limits:
 
 ### What does not change
 
-The write gate and its five words are unchanged. Exit 0 is still only `allow`, and only from `gate`. `node src/cli.mjs gate` still does not call the verifier. OpenCode has no hook, so nothing is checked or repaired there. No new verifier tool is registered: the five tools stay, and `lookup_fact_frames` is still not registered. The verifier commit and the ontology pin are unchanged.
+The write gate and its five words are unchanged. Exit 0 is still only `allow`, and only from `gate`. `node src/cli.mjs gate` still does not call the verifier. OpenCode has no hook, so nothing is checked or repaired there. The repair loop registers no tool of its own. The ontology pin is unchanged.
 
 The pure parts (the cap, what may be retried, the structured feedback, the read-only check sentence, the record) are in `src/verifier-repair.mjs`. The loop is `summarizeWithRepair` in `src/llm.mjs`, and `src/triage.mjs` wires them.
+
+## Knowledge-base lookups
+
+`lookup_fact_frames` and `lookup_kb` read a knowledge base. They run nothing. Both answer for a proposal: the client sends no `gate_context` and no `context`, because the published input shapes name neither, and the service refuses a member its schema does not name. A lookup pass therefore never permits execution.
+
+The requests:
+
+| Tool | Required | Optional |
+| --- | --- | --- |
+| `lookup_kb` | `query`, 1 to 512 characters | `component`, `version` (needs `component`), `limit` 1 to 10 (service default 5) |
+| `lookup_fact_frames` | at least one of `component`, `config_key`, `symptom` | the other two, `version` (needs `component`), `limit` 1 to 50 (service default 20) |
+
+`component` is `kafka`, `strimzi`, `argocd`, or `kubernetes`. `symptom` is an ontology id such as `ksre:symptom/<name>`. The client adds `api_version`, the ontology version, and the bundle digest. A call from Pi or Claude Code looks like this:
+
+```json
+{ "query": "isr shrink after rolling restart", "component": "kafka", "version": "4.0.0", "limit": 5 }
+```
+
+A hit is the shared envelope with verdict `pass`, claim status `cited`, and `details.records`. The service's schema requires every record field in a reply: `id`, `source` (with `path` and `lines`), `title`, `kind`, `component`, `version`, `conditions`, `required_collectors`, and `provenance`. `component` and `version` may be null, and the lists may be empty. The record text is untrusted data. It grants nothing.
+
+A lookup pass must have claim status `cited`. A lookup pass with any other claim status fails closed.
+
+A no-hit is not an error. It is verdict `repair`, claim status `unverified`, and the rule `verifier:rule/kb-no-match` (nothing matched) or `verifier:rule/kb-not-loaded` (no knowledge base is loaded). Both mean nothing was cited. The report says so and does not fill the gap.
+
+Paths stay relative. A record whose `source.path` is absolute, starts with `~`, has a drive letter or a URL scheme, holds a backslash or a control character, or has an empty, `.`, or `..` component fails closed. So does a record `id` that is such a path, or `overlay:<path>#<n>` with such a path. A bundle frame id may hold a colon.
+
+A lookup reply may be up to 1 MiB (1048576 bytes), because a page of long records is larger than a check. A check reply keeps 262144 bytes. A request is never larger than 262144 bytes. A reply over its limit fails closed. A lookup reply may repeat words of the query, so the check that refuses a reply that echoes the request is not applied to it. A private key block in a reply still fails it.
+
+The write gate treats the two lookups as reads only on the server `kafka-sre-verifier`. The arguments are scanned first, at any depth, for shell fragments, credentials, and Secrets, and then held to the published input shape: no member the schema does not name, the `limit` bounds above, the `component` list, the patterns for `config_key`, `symptom`, `version`, and the digests, and the "at least one of" rule. A bad argument is `block`. A clean one is `allow`. On any other server these names are not on the read-only list, so they stay destructive calls that the environment's trust decides, as before. The five gate words and the exit codes are unchanged, and exit 0 is still only `allow`.
+
+## Overlay
+
+The overlay is your own knowledge, served to the lookups from this machine. `node scripts/verifier-start.mjs` builds it and starts the pinned service with it.
+
+What is staged, into `.state/verifier-overlay/` (gitignored), rebuilt from empty on every run:
+
+- `runbooks/`, the gitignored folder of your own runbooks, unless `overlay.runbooks` is `false`.
+- `skills/<name>/SKILL.md` for each name in `overlay.skills`. These are the memory skills (the ones `memory accept` writes). A skill that ships with the repo is refused.
+
+Only regular files ending in `.md`, `.yaml`, or `.yml` are copied, each at most 262144 bytes, in folders at most 8 deep, with names that match `^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$`. A symlink is never followed, and a symlinked `runbooks/` is skipped. Hidden files, other suffixes, and other file kinds are skipped and counted. The staged folder is mode 0700 and each file 0600. The service reads the overlay when it starts, so restart the launcher after you change a runbook.
+
+`config/verifier.json` is optional and gitignored. `config/verifier.example.json` is the default:
+
+```json
+{
+  "overlay": {
+    "runbooks": true,
+    "skills": []
+  }
+}
+```
+
+A missing file means that default. A file that cannot be read, is not valid JSON, or has an unknown key stops the launcher with exit 1 and one line on stderr. So does a skill name that is bad, repeated, shipped with the repo, or has no `skills/<name>/SKILL.md` file.
+
+When nothing is staged (no runbooks, no skills), the launcher leaves no stage behind and leaves `--overlay-dir` out. The service then answers `verifier:rule/kb-not-loaded`.
+
+The service is bound to loopback only. The launcher takes the host from `KAFKA_SRE_VERIFIER_URL` (`127.0.0.1` for `127.0.0.1` or `localhost`, `::1` for `::1`) and the port from the same URL (80 when the URL names none). A URL that is not loopback stops it. No flag or variable names another bind address. The overlay path on the command line is relative, and the service runs with the repository as its working directory.
+
+Check what it would run, without starting anything:
+
+```bash
+node scripts/verifier-start.mjs --print
+```
+
+It stages the overlay, checks the config and the URL, prints one JSON line, and exits 0. `--root <folder>` points it at another repository root. With one runbook staged, the line is:
+
+```json
+{"command":"uvx","args":["--from","git+https://github.com/aywengo/kafka-sre-verifier-mcp@971419a12bac7cad6e93375d00d6d57055077dfe","kafka-sre-verifier-mcp","--transport","http","--host","127.0.0.1","--port","8765","--overlay-dir",".state/verifier-overlay"]}
+```
+
+Stderr says how many files were staged and how many were skipped. Without a runbook or skill, the line has no `--overlay-dir`.
+
+A record keeps its source relative to the overlay: `runbooks/isr-shrink.md` or `skills/<name>/SKILL.md`. A runbook may start with front matter. All keys are optional:
+
+| Key | Value |
+| --- | --- |
+| `title` | The name shown in a citation |
+| `kind` | `runbook`, `note`, `postmortem`, `topology`, or `fact` |
+| `component` | `kafka`, `strimzi`, `argocd`, or `kubernetes` |
+| `version` | A version of that component. Needs `component` |
+| `conditions` | A list of when the record applies |
+| `required_collectors` | A list of collector ids from the pinned ontology, for example `ksre:collector/inspect-isr-status` |
+
+A runbook with no front matter is served as a note with no conditions. See [Runbooks](runbooks.md#the-verifier-overlay) for an example.
+
+What stays on this machine: the service makes no network call to answer a lookup, the client calls only loopback, overlay text is kept out of the model packet (see below), and `--cite` is refused with any delivery other than `local`.
+
+What does not:
+
+- `uvx` fetches the pinned service from GitHub the first time it runs. That is an install, not overlay traffic.
+- Any local process that can reach the loopback port can read overlay text.
+- The service scans overlay files for credentials as a safety net. Credentials do not belong in runbooks.
+- A lookup result is a tool result, so it goes to whatever model drives the session. Pi with a local model keeps it on this machine. Claude Code runs a hosted model, and Pi or OpenCode may be pointed at a hosted one, so an overlay record that a lookup returns, and a `--cite` report the agent reads, leave the machine with the conversation, the same as a runbook the agent opens from `runbooks/`. Use Pi with a local model when runbooks must not leave.
+- The service does not ship the public knowledge bundle. The launcher passes only `--overlay-dir`. A public bundle is served only when you start the service by hand with `--bundle-dir`.
+
+## Evidence labels
+
+A report sorts what it says under four labels:
+
+| Label | What it holds |
+| --- | --- |
+| Observed | What a read-only collector or tool returned in this session |
+| Cited | What `lookup_fact_frames` or `lookup_kb` returned, with the record's version, conditions, and relative source. Never Observed |
+| Hypothesis | Anything else. Unverified until a read-only collector runs |
+| Not checked | What was not run or could not be read |
+
+The report sections are `## Observed`, `## Findings`, `## Proposed actions` (only when there are any), `## Cited`, `## Hypothesis`, `## Not checked`, and `## Model`.
+
+`triage --cite` and `health --cite` ask the verifier. The harness always makes one `lookup_kb` call, with a query built from the playbook name and the first finding line (letters, digits, and a few punctuation marks, up to 200 characters), and `limit` 5. When the incident file has a `symptom` that is a `ksre:symptom/...` id, it also calls `plan_diagnostics` and `lookup_fact_frames` (`limit` 10). Any other `symptom` is ignored and a line under Not checked says so. At most 10 records are cited. A lookup that was not answered, or had no hit, cites nothing and adds one line under Not checked. A lookup that passed but gave no record the report can cite adds `The lookup answered with no record the report can cite.` `--cite` takes no value: `--cite false` is an error (`--cite takes no value.`), and only a bare `--cite` turns it on. It works with `--no-llm`. `tick` and `slack` ignore it.
+
+Without `--cite`, the verifier is not called for evidence, and the Cited section says the knowledge base was not asked. The offline example stays offline.
+
+A Cited line gives the source first, then the title in double quotes, for example `runbooks/isr-shrink.md (org-overlay, runbook, kafka 4.0.0): "ISR shrink". Applies when: Only one broker is affected.` The line shows the source, its lines, the provenance, the kind, the component and version, the title, and the conditions. The report's JSON also keeps the record's id and its required collectors. The record text is never copied in, because a runbook body holds commands and a Change section.
+
+The report reads a record only in a bounded form. Up to 16 conditions and 16 collectors are kept, a title is cut at 300 characters, and a condition is cut at 600 characters and ends with ` [cut]`. When a record held more than that, or a collector entry was not an id, one line under Not checked says `A cited record held more than the report shows.` A record whose source path has a component outside letters, digits, `.`, `_`, and `-` (a space or a backtick, for example) is dropped, and a line under Not checked says `A lookup record had a source the report cannot cite.` The provenance a reply reports is not trusted: a record is `public-pinned` only when it says so, its id does not start with `overlay:`, and its path is not under `runbooks/` or `skills/`.
+
+Hypothesis holds one line for each precondition that was not observed. A precondition is a read-only collector that `plan_diagnostics` names, a collector in a cited record's `required_collectors`, or a condition of a cited record. The line is:
+
+```text
+Insufficient live evidence — run <read-only check> first
+```
+
+with the check named, a full stop, and where it came from. A condition with no collector reads `Insufficient live evidence — run a read-only check of the condition in <source path> first.` The condition text itself, which is untrusted, stays on the Cited line and is not repeated in a sentence that reads as an instruction. The sentence holds an em dash on purpose, and the harness writes it the same way each time. The root causes `plan_diagnostics` lists are shown there too, marked as not verified.
+
+The CLI runs none of the ontology's collectors. Its own reads (kubectl, disk, registry) are not mapped to collector ids. So every precondition is reported as not observed. To observe one, run the read-only check yourself, in Pi or Claude Code, and say what it returned.
+
+The model sees less than the report. The summarizer's packet gets the Cited list and a list of preconditions not observed. A record from the overlay is left out of it. A precondition that came from an overlay record is sent only as the sentence with the collector id, with no condition text and no source path, and one with no collector is left out. A record with provenance `public-pinned` is sent as the report shows it. The report file stays in the local outbox and holds all of it.
+
+The harness checks the model's answer for each abstention sentence it put in the packet. When the model left one out, the Model section ends with one paragraph the harness writes, `Not restated by the model: <sentence>. <sentence>.` It comes after the model text and the verifier line, it is not reviewed as model text, and it does not change `verification`. Nothing is added when the model was not used or left nothing out. The report's JSON keeps the list as `modelOmitted`. The harness cannot detect a value the model guesses in its own prose. That is why the Model section stays a restatement and the sections above it stay authoritative.
+
+The triage summarizer's system prompt carries the same four labels and the same sentence, with the style first and the evidence contract last, so the exception for the em dash in the sentence has the last word. So do `.pi/APPEND_SYSTEM.md`, `AGENTS.md`, and the skills. A prompt you set with `LOCAL_LLM_SYSTEM_PROMPT` or `systemPrompt` replaces the default, and with it that text.
+
+`--cite` is refused when any delivery target is not `local`, from `--deliver` or from the incident's `deliver`. The command exits non-zero before a cluster is read or a model or the verifier is called, because a cited report can quote private runbooks and must stay in the local outbox.

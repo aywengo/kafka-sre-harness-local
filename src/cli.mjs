@@ -205,6 +205,22 @@ function maxRetriesFlag(flags) {
   return flags["max-retries"];
 }
 
+// parseArgs gives a flag the next word that is not a flag, so "--cite false"
+// arrives as the string "false". Only a bare --cite is true. Checked by triage
+// and health only, first, before anything is read.
+function requireBareCite(flags) {
+  if (flags.cite !== undefined && flags.cite !== true) throw new Error("--cite takes no value.");
+}
+
+// --cite asks the loopback verifier and puts overlay text (runbooks, memory
+// skills) in the report. That report stays in the local outbox. Refused before
+// anything is read or called.
+function refuseCiteOffMachine(flags, targets) {
+  if (flags.cite && targets.some((target) => target !== "local")) {
+    throw new Error("--cite is local only: a report that cites the local overlay stays in the local outbox.");
+  }
+}
+
 async function runIncident(incident, flags, deliverTargets, extra = {}) {
   const config = await loadJson(flagPath(flags, "config", "config/clusters.json"));
   // The flag is checked even with --no-llm, where it has no other effect.
@@ -213,6 +229,7 @@ async function runIncident(incident, flags, deliverTargets, extra = {}) {
     config,
     maxRetries,
     noLlm: Boolean(flags["no-llm"]),
+    cite: Boolean(flags.cite),
     llm: flags["no-llm"] ? undefined : await llmOptions(flags),
     probeRegistry: Boolean(flags["probe-registry"]) || incident.playbook === "strimzi-health",
     now: flags.now ? new Date(flags.now) : new Date(),
@@ -356,7 +373,7 @@ async function runTick(flags) {
         text,
         playbook: schedule.playbook || "strimzi-health",
         check: schedule.check,
-      }, { ...flags, "no-llm": !useModel, "probe-registry": true, now: now.toISOString(), memoryKind: "tick", memorySchedule: schedule.id }, schedule.deliver || ["local"], { reachability, diskToken });
+      }, { ...flags, cite: false, "no-llm": !useModel, "probe-registry": true, now: now.toISOString(), memoryKind: "tick", memorySchedule: schedule.id }, schedule.deliver || ["local"], { reachability, diskToken });
     },
     alert: async ({ schedule, report, lines, spec }) => {
       const results = await deliver({
@@ -399,8 +416,9 @@ async function main() {
   if (!cmd || cmd === "help" || flags.help) {
     process.stdout.write(`kafka-sre — local read-only Strimzi on-call loop
 
-  triage --file incidents/example-lag.json [--config config/clusters.example.json] [--no-llm] [--max-retries 0|1|2]
-  health --cluster demo [--config config/clusters.json] [--deliver local] [--max-retries 0|1|2]
+  triage --file incidents/example-lag.json [--config config/clusters.example.json] [--no-llm] [--max-retries 0|1|2] [--cite]
+  health --cluster demo [--config config/clusters.json] [--deliver local] [--max-retries 0|1|2] [--cite]
+                      --cite asks the loopback verifier for cited records, local delivery only
   loops [--schedules config/schedules.json] [--config config/clusters.json]   list every loop, and check them, without touching a cluster
   briefs export [--outbox outbox] [--state .state/schedules.json] [--memory memory]   keep the briefings already kept as dated Markdown files in outbox/briefs/
   journal [--day YYYY-MM-DD] [--no-llm] [--summaries]   write the day's journal: a file for each environment and one for all, in outbox/journal/
@@ -693,19 +711,23 @@ Real routes stay in config/clusters.json and config/schedules.json.
   }
 
   if (cmd === "triage") {
+    requireBareCite(flags);
     maxRetriesFlag(flags);
     const file = flags.file;
     if (!file) throw new Error("triage needs --file.");
     const incident = await loadJson(path.resolve(file));
     const targets = String(flags.deliver || incident.deliver || "local").split(",").filter(Boolean);
+    refuseCiteOffMachine(flags, targets);
     await withLoopLock(lockFile(flags), "triage", () => runIncident(incident, flags, targets));
     return;
   }
 
   if (cmd === "health") {
+    requireBareCite(flags);
     maxRetriesFlag(flags);
     if (!flags.cluster) throw new Error("health needs --cluster.");
     const targets = String(flags.deliver || "local").split(",").filter(Boolean);
+    refuseCiteOffMachine(flags, targets);
     await withLoopLock(lockFile(flags), "health", () => runIncident({
       source: "schedule",
       cluster: flags.cluster,

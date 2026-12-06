@@ -1,3 +1,4 @@
+import { citedLine } from "./evidence.mjs";
 import { formatWarsaw } from "./time.mjs";
 
 export function classifyPlaybook(text) {
@@ -21,6 +22,28 @@ function verifierLine(verification) {
   return `\n\nVerifier: initial ${verification.initialVerdict}, final ${verification.finalVerdict}, retries ${verification.retries} of ${verification.maxRetries}, outcome ${verification.outcome}.`;
 }
 
+// A harness-written paragraph: the abstention sentences the model left out.
+function omittedParagraph(report) {
+  if (!report.model?.used || !report.modelOmitted?.length) return "";
+  return `\n\nNot restated by the model: ${report.modelOmitted.map((sentence) => `${sentence}.`).join(" ")}`;
+}
+
+// The Cited section: what a lookup grounded, or why nothing was cited. The
+// reason a --cite run found nothing is under Not checked.
+function citedBullets(report) {
+  if (!report.evidenceAsked) return ["- Nothing was cited. The knowledge base was not asked. triage --cite and health --cite ask the loopback verifier."];
+  const records = report.cited ?? [];
+  return records.length ? records.map((record) => `- ${citedLine(record)}`) : ["- Nothing was cited."];
+}
+
+// The Hypothesis section: an abstention line for each precondition that was not
+// observed, and the root causes the plan named, none of them verified.
+function hypothesisBullets(report) {
+  const bullets = (report.abstentions ?? []).map((line) => `- ${line}`);
+  if (report.rootCauses?.length) bullets.push(`- Candidate root causes from plan_diagnostics, none verified: ${report.rootCauses.join(", ")}.`);
+  return bullets.length ? bullets : ["- None."];
+}
+
 export function renderReport(report) {
   const when = formatWarsaw(new Date(report.at));
   const lines = [
@@ -36,7 +59,7 @@ export function renderReport(report) {
     "",
     report.text.trim() || "(empty)",
     "",
-    "## What was observed",
+    "## Observed",
     "",
     ...(report.observed.length ? report.observed.map((line) => `- ${line}`) : ["- Nothing was collected."]),
     "",
@@ -47,6 +70,16 @@ export function renderReport(report) {
     ...(report.proposals?.length
       ? ["## Proposed actions", "", ...report.proposals.map((line) => `- ${line}`), ""]
       : []),
+    "## Cited",
+    "",
+    ...citedBullets(report),
+    "",
+    "## Hypothesis",
+    "",
+    "Each line here is unverified until a read-only collector runs.",
+    "",
+    ...hypothesisBullets(report),
+    "",
     "## Not checked",
     "",
     `- ${UNCHECKED[report.playbook] ?? UNCHECKED["strimzi-health"]}`,
@@ -55,7 +88,7 @@ export function renderReport(report) {
     "## Model",
     "",
     report.model.used
-      ? `A local model restated the facts below. The sections above stay authoritative.\n\n${report.model.text}${verifierLine(report.verification)}`
+      ? `A local model restated the facts below. The sections above stay authoritative.\n\n${report.model.text}${verifierLine(report.verification)}${omittedParagraph(report)}`
       : `Not used. ${report.model.reason}`,
     "",
   ];

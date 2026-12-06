@@ -56,7 +56,7 @@ The CLI refuses a `LOCAL_LLM_BASE_URL` whose host is not loopback, unless `LOCAL
 
 ## The Model section invented a kubectl flag. Which part do I trust?
 
-The observed section, the findings, and the gaps. The model is told to restate those and it still invents flags and Strimzi fields. A fine-tune of the measured model without retrieval did not beat `qwen3.8:27b`. Thinking stays off: Pi's `defaultThinkingLevel` is `off`, and the Ollama entry sets `reasoning` to false.
+The Observed section, the findings, the Cited lines when `--cite` ran, and the gaps. The model is told to restate those and it still invents flags and Strimzi fields. A fine-tune of the measured model without retrieval did not beat `qwen3.8:27b`. Thinking stays off: Pi's `defaultThinkingLevel` is `off`, and the Ollama entry sets `reasoning` to false.
 
 ## What kubectl commands does health run?
 

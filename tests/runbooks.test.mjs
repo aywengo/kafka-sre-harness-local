@@ -171,3 +171,64 @@ test("what ships is not ignored by git, and the folder for your own still is", (
   assert.equal(ignored("skills/runbooks/SKILL.md"), 1, "the skill is committed");
   assert.equal(ignored("runbooks/our-own.md"), 0, "your own are not");
 });
+
+// The loopback verifier reads optional front matter from a runbook. The format
+// check and the match must see the runbook as they do without it.
+const FRONT_MATTER = [
+  "---",
+  "title: A thing broke, with front matter",
+  "kind: runbook",
+  "component: kafka",
+  "version: 4.0.0",
+  "conditions:",
+  "  - Only one broker is affected",
+  "required_collectors:",
+  "  - ksre:collector/inspect-isr-status",
+  "---",
+  "",
+].join("\n");
+
+test("a runbook that starts with a front matter block passes the validator and is matched", async () => {
+  assert.deepEqual(parseRunbook(`${FRONT_MATTER}${GOOD}`).problems, []);
+  assert.equal(parseRunbook(`${FRONT_MATTER}${GOOD}`).title, "A thing broke");
+  assert.equal(parseRunbook(`${FRONT_MATTER}${GOOD}`).appliesTo, parseRunbook(GOOD).appliesTo);
+
+  const dir = await mkdtemp(path.join(tmpdir(), "kafka-sre-fm-"));
+  const own = path.join(dir, "own");
+  await mkdir(own);
+  await writeFile(path.join(own, "front.md"), `${FRONT_MATTER}${GOOD}`, "utf8");
+  const none = path.join(dir, "none");
+  const list = spawnSync(process.execPath, ["src/cli.mjs", "runbooks", "--dir", own, "--examples", none], { cwd: root, encoding: "utf8" });
+  assert.equal(list.status, 0, list.stdout + list.stderr);
+  assert.equal(list.stdout.includes("PROBLEM"), false);
+  const match = spawnSync(process.execPath, ["src/cli.mjs", "runbooks", "--dir", own, "--examples", none, "--match", "Pod demo-broker-0 phase Running, not ready: kafka CrashLoopBackOff restarts 4"], { cwd: root, encoding: "utf8" });
+  assert.equal(match.status, 0, match.stdout + match.stderr);
+  assert.match(match.stdout, /front\.md/);
+  assert.match(match.stdout, /A thing broke/);
+  assert.match(match.stdout, /kubectl --context CONTEXT/);
+});
+
+test("a runbook with CRLF line endings has its front matter skipped like one with LF", () => {
+  const crlf = `${FRONT_MATTER}${GOOD}`.replaceAll("\n", "\r\n");
+  const parsed = parseRunbook(crlf);
+  assert.deepEqual(parsed.problems, []);
+  assert.equal(parsed.title, "A thing broke");
+  assert.equal(parsed.appliesTo, parseRunbook(GOOD).appliesTo);
+  const unclosed = parseRunbook("---\r\ntitle: never closed\r\n\r\n" + GOOD.replaceAll("\n", "\r\n"));
+  assert.deepEqual(unclosed.problems, ["The front matter opens with '---' but never closes with a line of '---'."]);
+});
+
+test("front matter is skipped as one block: a comment is not the title, a URL is no problem, an unclosed block is", () => {
+  const withComment = ["---", "# a comment, not the title", "conditions:", "  - See https://example.com/page for the cause", "---", ""].join("\n");
+  const parsed = parseRunbook(`${withComment}${GOOD}`);
+  assert.equal(parsed.title, "A thing broke");
+  assert.deepEqual(parsed.problems, []);
+
+  const unclosed = parseRunbook(`---\ntitle: never closed\n\n${GOOD}`);
+  assert.deepEqual(unclosed.problems, ["The front matter opens with '---' but never closes with a line of '---'."]);
+
+  // Only a block on the very first line counts, and a runbook without one is unchanged.
+  assert.deepEqual(parseRunbook(GOOD).problems, []);
+  assert.equal(parseRunbook(`\n${withComment}${GOOD}`).title, "a comment, not the title", "a block that is not first is not skipped");
+  assert.equal(parseRunbook(GOOD).title, "A thing broke");
+});
