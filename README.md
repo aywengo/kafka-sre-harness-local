@@ -208,7 +208,7 @@ The same gate is checked against the shared safety ontology in CI. See [Drift ch
 
 ## Verifier
 
-Pi and Claude Code send a `kubectl`, `oc`, `helm`, or `kafka-*` command to a verifier on `127.0.0.1` after the write gate says `allow` or `ask`, including when the model never calls the tool. A command, manifest, or config in the reply is checked the same way. Anything short of a pass blocks execution. In a reply it is quarantined and is not verified advice. `unverified` is a claim status, not a sixth gate word. `gate` itself does not call the verifier, and neither do the CLI's own reads.
+Pi and Claude Code send a `kubectl`, `oc`, `helm`, or `kafka-*` command to a verifier on `127.0.0.1` after the write gate says `allow` or `ask`, including when the model never calls the tool. A command, manifest, or config in the reply is checked the same way. Anything short of a pass blocks execution. In a reply it is quarantined and is not verified advice. In a report, a model answer whose command, config, or manifest gets a `repair` verdict is sent back to the model once with the verifier's findings (`--max-retries <0|1|2>`, default 1), then checked again. What still fails is replaced by a notice and a required read-only check. A command about to run is never retried. `unverified` is a claim status, not a sixth gate word. `gate` itself does not call the verifier, and neither do the CLI's own reads.
 
 The process is not in this repo. Start `kafka-sre-verifier-mcp` at `10e27be4af557d732a9c7c0a5ec84d2643d434bb` with `--transport http`. The client pins kafka-sre-ontology `0.3.0` at `a0c74966ec2e931f410a045b2c2f9f63d95a94c8` with bundle `sha256:5fb38c3104aa19e13382ae2af10bc25f3cc06dfbc8562e3ac277d0a18829242a`, and refuses `0.2.0`. `check_command` sends `command`, `check_manifest` sends `manifest_yaml`, and `check_config` sends `scope` plus `config`. A pass is accepted only when the HTTP status is 200 and the body is the shared envelope. `lookup_fact_frames` is not registered. Details are in [Verifier](docs/verifier.md).
 
@@ -227,12 +227,12 @@ node --test tests/
 ## Commands
 
 ```text
-triage --file incidents/example-lag.json [--config config/clusters.json] [--no-llm] [--deliver local]
-health --cluster demo [--config config/clusters.json] [--no-llm]
-tick [--schedules config/schedules.json] [--state .state/schedules.json]
+triage --file incidents/example-lag.json [--config config/clusters.json] [--no-llm] [--max-retries 0|1|2] [--deliver local]
+health --cluster demo [--config config/clusters.json] [--no-llm] [--max-retries 0|1|2]
+tick [--schedules config/schedules.json] [--state .state/schedules.json] [--max-retries 0|1|2]
 clusters [--config config/clusters.json]
 environments [--config config/clusters.json]
-slack [--config config/clusters.json] [--no-llm] [--watch]
+slack [--config config/clusters.json] [--no-llm] [--max-retries 0|1|2] [--watch]
 gate [--config config/clusters.json] -- kubectl …
 memory [--limit 20]
 memory flag|curate|accept …

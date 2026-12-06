@@ -1,10 +1,43 @@
 #!/usr/bin/env node
 // Claude Code Stop hook. A reply that offers a command, manifest, or config
-// the verifier did not pass is not left as advice: the turn is asked to
-// restate it under the quarantine banner. A passing check is left as it is.
-// A continuation is accepted only when that quarantine is already in the reply.
+// the verifier did not pass is not left as advice. When the failure is a plain
+// repair a model could fix, the turn is blocked once or twice (see
+// KAFKA_SRE_VERIFIER_MAX_RETRIES) with the verifier's findings, so Claude can
+// answer again with the block corrected or left out. Anything else, or a turn
+// that has used its budget, is blocked with the quarantine and the instruction
+// to restate it so. A passing check is left as it is.
+//
+// The hook can only let the stop through or block it, so the retry count of a
+// turn lives in a small state file keyed by the session. Nothing from the reply
+// is written there or to the action log (the state keeps only the names of the
+// failing keys and flags). A continuation is accepted early when the quarantine
+// is already in the reply and no repair is pending. A pending repair is checked
+// again whenever the reply has something to check. A reply with nothing to
+// check is never logged as repaired, and one that still names the failing item
+// is blocked once more with a fixed quarantine.
 
+import { createHash } from "node:crypto";
+import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import { appendAction } from "../src/memory.mjs";
+import { holdsCredential } from "../src/verifier.mjs";
 import { proposalsAreQuarantined, reviewVisibleText } from "../src/verifier-proposals.mjs";
+import {
+  freshRepairState,
+  looksOpaque,
+  nextRepairStep,
+  pendingRepairBanner,
+  resolveMaxRetries,
+  reviewFailureBanner,
+  storedNames,
+  verificationRecord,
+  verificationSummary,
+  withheldRepairBanner,
+} from "../src/verifier-repair.mjs";
+
+const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+const VERDICTS = new Set(["pass", "repair", "block", "escalate", "none"]);
 
 async function readStdin() {
   let text = "";
@@ -18,22 +51,179 @@ function assistantText(event) {
   return "";
 }
 
+function stateFileFor(event) {
+  const id = event?.session_id;
+  if (typeof id !== "string" || id === "") return null;
+  const dir = path.resolve(process.env.KAFKA_SRE_REPAIR_STATE || path.join(root, ".state", "verifier-repair"));
+  const name = createHash("sha256").update(id).digest("hex").slice(0, 32);
+  return { dir, file: path.join(dir, `${name}.json`) };
+}
+
+const closedState = () => ({ retries: 0, initialVerdict: null, closed: true, names: [] });
+
+// A missing, unreadable or malformed file is a closed turn with no retries.
+async function loadState(location) {
+  if (!location) return closedState();
+  try {
+    const value = JSON.parse(await readFile(location.file, "utf8"));
+    const ok = value && typeof value === "object" && !Array.isArray(value)
+      && Number.isInteger(value.retries) && value.retries >= 0 && value.retries <= 2
+      && (value.initialVerdict === null || VERDICTS.has(value.initialVerdict))
+      && typeof value.closed === "boolean";
+    if (!ok) return closedState();
+    const names = storedNames(value.names);
+    if (names === null) return closedState();
+    return { retries: value.retries, initialVerdict: value.initialVerdict, closed: value.closed, names };
+  } catch {
+    return closedState();
+  }
+}
+
+async function saveState(location, state) {
+  if (!location) return false;
+  try {
+    await mkdir(location.dir, { recursive: true });
+    await writeFile(location.file, `${JSON.stringify(state)}\n`, "utf8");
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+async function dropState(location) {
+  if (!location) return;
+  try {
+    await rm(location.file, { force: true });
+  } catch {
+    // A file that cannot be removed is ignored on the next new turn.
+  }
+}
+
+// A failed write never changes what the hook decides.
+async function log(record) {
+  if (!record) return;
+  try {
+    await appendAction(path.resolve(process.env.KAFKA_SRE_MEMORY || path.join(root, "memory")), {
+      kind: "verifier-repair",
+      source: "claude-code",
+      ok: record.outcome === "repaired",
+      summary: verificationSummary(record),
+      verifier: record,
+    });
+  } catch {
+    // Not written.
+  }
+}
+
+// What the hook knows about the turn so far, for the catch-all below.
+const turn = { location: null, state: null };
+
+// Something threw, so the turn is closed. One fail-closed row is written when
+// the turn's state is known (the event was parsed and the state loaded) and the
+// turn was not already closed. Stdin that could not be parsed has no turn, so
+// it writes no row. Nothing here can change the decision, so every step is
+// fail-soft.
+async function settleFailure() {
+  try {
+    const state = turn.state;
+    if (!state || state.closed === true) return;
+    await log(verificationRecord({
+      maxRetries: resolveMaxRetries() ?? 0,
+      retries: state.retries,
+      initialVerdict: state.initialVerdict ?? "none",
+      finalVerdict: "none",
+      outcome: "fail-closed",
+    }));
+    await saveState(turn.location, { ...state, closed: true });
+  } catch {
+    // Not written.
+  }
+}
+
+// The text of the block, or null to let the stop through.
+async function decide(event) {
+  const text = assistantText(event);
+  const continuation = event?.stop_hook_active === true;
+  const location = stateFileFor(event);
+  const state = continuation ? await loadState(location) : freshRepairState();
+  turn.location = location;
+  turn.state = state;
+  // A repair is pending when the state is open and a first verdict is kept.
+  // Its reply is checked again whenever it has something to check, so the
+  // outcome is logged. A continuation of a closed or absent state is accepted
+  // when it is the quarantine already shown. Anything else, including a
+  // repeated or new command, is checked again.
+  const pending = state.closed === false && state.initialVerdict !== null;
+  if (!text.trim()) {
+    // A pending repair answered with nothing: there is nothing to show, so the
+    // stop goes through, and the turn is settled once as fail-closed.
+    if (continuation && pending) {
+      turn.state = { ...state, closed: true };
+      await saveState(location, turn.state);
+      await log(verificationRecord({
+        maxRetries: resolveMaxRetries() ?? 0,
+        retries: state.retries,
+        initialVerdict: state.initialVerdict,
+        finalVerdict: state.initialVerdict,
+        outcome: "fail-closed",
+      }));
+    }
+    return null;
+  }
+  if (continuation && !pending && proposalsAreQuarantined(text)) {
+    await dropState(location);
+    return null;
+  }
+  const maxRetries = resolveMaxRetries();
+  const reviewed = await reviewVisibleText(text, { annotatePass: false });
+  let step = nextRepairStep(reviewed.checks, state, maxRetries, { canSend: location !== null, text });
+
+  if (step.action === "accept") {
+    turn.state = step.state;
+    await dropState(location);
+    await log(step.record);
+    return null;
+  }
+
+  // Set when the whole repair request held a credential or an opaque token, so
+  // it was not sent and nothing of the verifier's reason is shown either.
+  let withheld = false;
+  if (step.action === "repair") {
+    // Nothing of the reply goes back: one fixed line per failing check.
+    const lines = reviewed.checks
+      .filter((check) => check.verdict !== "pass")
+      .map((check) => `Check ${check.kind}: ${check.reason ?? "Verifier verdict " + check.verdict + "."}`);
+    const request = `Kafka SRE verifier: repair attempt ${step.attempt} of ${maxRetries}. Answer again with the block corrected from the findings below, or left out. Do not repeat the banner or the failing block in the corrected reply. Write the corrected block fresh, or leave it out. ${step.feedback.text}\n\n${lines.join("\n")}`;
+    // The request is scanned as a whole, with the verifier's own reason lines.
+    withheld = holdsCredential(request) || looksOpaque(request);
+    // The count is stored before the block, so a hook that cannot remember
+    // never asks twice.
+    if (!withheld && await saveState(location, step.state)) {
+      turn.state = step.state;
+      return request;
+    }
+    step = nextRepairStep(reviewed.checks, state, maxRetries, { canSend: false, text });
+  }
+
+  turn.state = step.state;
+  await saveState(location, step.state);
+  await log(step.record);
+  if (step.stillNames === true) {
+    return `Kafka SRE verifier: the corrected reply still names an item the verifier did not pass, and nothing in it could be checked again, so it is not verified advice. Remove it, or restate it under this quarantine and do not call it verified.\n\n${pendingRepairBanner(step.record.initialVerdict)}`;
+  }
+  const refused = maxRetries === null ? "The KAFKA_SRE_VERIFIER_MAX_RETRIES setting was refused and must be 0, 1, or 2, so no repair was attempted. " : "";
+  const shown = withheld ? withheldRepairBanner(step.record.initialVerdict) : reviewed.text;
+  return `Kafka SRE verifier: ${refused}the reply has a command, config, or manifest that is not verified advice. Restate it with this quarantine and do not call it verified.\n\n${shown}`;
+}
+
+let reason = null;
 try {
   const raw = await readStdin();
-  const event = raw.trim() ? JSON.parse(raw) : {};
-  const text = assistantText(event);
-  if (!text) process.exit(0);
-  // A continuation is accepted only when it is the quarantine already shown.
-  // Anything else, including a repeated or new command, is checked again.
-  if (event.stop_hook_active === true && proposalsAreQuarantined(text)) process.exit(0);
-  const reviewed = await reviewVisibleText(text, { annotatePass: false });
-  const failed = reviewed.checks.some((check) => check.verdict !== "pass");
-  if (!failed) process.exit(0);
-  const reason = `Kafka SRE verifier: the reply has a command, config, or manifest that is not verified advice. Restate it with this quarantine and do not call it verified.\n\n${reviewed.text}`.slice(0, 8000);
-  process.stdout.write(`${JSON.stringify({ decision: "block", reason })}\n`);
+  reason = await decide(raw.trim() ? JSON.parse(raw) : {});
 } catch {
-  process.stdout.write(`${JSON.stringify({
-    decision: "block",
-    reason: "Kafka SRE verifier: the reply could not be checked, so it is not verified advice. Unverified (claim status). Verifier verdict repair. Claim status unverified. Quarantined. Violation codes: ksre:violation-category/verifier-failure. Rules: verifier:rule/evaluation-error. Failure mode malformed-reply.",
-  })}\n`);
+  await settleFailure();
+  reason = reviewFailureBanner();
+}
+if (reason !== null) {
+  process.stdout.write(`${JSON.stringify({ decision: "block", reason: reason.slice(0, 8000) })}\n`);
 }

@@ -92,7 +92,7 @@ test(".env.example lists the variables the harness reads, holds no value, and is
   assert.deepEqual(active.filter((entry) => entry.value !== ""), []);
   assert.deepEqual(active.map((entry) => entry.name).sort(), [
     "EMAIL_TO", "JIRA_API_TOKEN", "JIRA_BASE_URL", "JIRA_EMAIL", "JIRA_JQL", "KAFKA_SRE_MEMORY",
-    "KAFKA_SRE_VERIFIER_TIMEOUT_MS", "KAFKA_SRE_VERIFIER_URL",
+    "KAFKA_SRE_REPAIR_STATE", "KAFKA_SRE_VERIFIER_MAX_RETRIES", "KAFKA_SRE_VERIFIER_TIMEOUT_MS", "KAFKA_SRE_VERIFIER_URL",
     "LOCAL_LLM_ALLOW_REMOTE", "LOCAL_LLM_API_KEY", "LOCAL_LLM_BASE_URL", "LOCAL_LLM_MODEL", "LOCAL_LLM_SYSTEM_PROMPT",
     "SLACK_TOKEN", "SLACK_WEBHOOK_URL", "TEAMS_WEBHOOK_URL",
   ]);
@@ -100,7 +100,7 @@ test(".env.example lists the variables the harness reads, holds no value, and is
   assert.equal(/xox[a-z]-|https?:\/\/[^\s]*[a-z0-9]{20,}|BEGIN [A-Z ]*KEY|[A-Za-z0-9_]{32,}/.test(text.replace(/GET \/v1\/models/g, "")), false, "nothing in it looks like a credential");
 
   // Every variable the harness itself reads from the environment is in it (the ones it names, or LOCAL_LLM_* by prefix).
-  for (const name of ["SLACK_TOKEN", "SLACK_WEBHOOK_URL", "TEAMS_WEBHOOK_URL", "EMAIL_TO", "JIRA_BASE_URL", "JIRA_EMAIL", "JIRA_API_TOKEN", "JIRA_JQL", "KAFKA_SRE_MEMORY", "KAFKA_SRE_VERIFIER_URL", "KAFKA_SRE_VERIFIER_TIMEOUT_MS", "LOCAL_LLM_BASE_URL", "LOCAL_LLM_MODEL", "LOCAL_LLM_API_KEY", "LOCAL_LLM_ALLOW_REMOTE", "LOCAL_LLM_SYSTEM_PROMPT"]) {
+  for (const name of ["SLACK_TOKEN", "SLACK_WEBHOOK_URL", "TEAMS_WEBHOOK_URL", "EMAIL_TO", "JIRA_BASE_URL", "JIRA_EMAIL", "JIRA_API_TOKEN", "JIRA_JQL", "KAFKA_SRE_MEMORY", "KAFKA_SRE_VERIFIER_URL", "KAFKA_SRE_VERIFIER_TIMEOUT_MS", "KAFKA_SRE_VERIFIER_MAX_RETRIES", "KAFKA_SRE_REPAIR_STATE", "LOCAL_LLM_BASE_URL", "LOCAL_LLM_MODEL", "LOCAL_LLM_API_KEY", "LOCAL_LLM_ALLOW_REMOTE", "LOCAL_LLM_SYSTEM_PROMPT"]) {
     assert.equal(text.includes(`${name}=`), true, name);
   }
 

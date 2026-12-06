@@ -28,4 +28,6 @@ These become `block` before a command runs, and `repair` with the claim status `
 1. Keep the verifier running on `http://127.0.0.1:8765` before a Pi or Claude Code session that will run kubectl, helm, or a Kafka command. `KAFKA_SRE_VERIFIER_URL` can point at another loopback port.
 2. Prefer the MCP tool when you want the violation codes before you answer. The hook repeats the check either way.
 3. When the reply says quarantined, or the claim status is `unverified`, say that the command was not checked. Do not call it verified, and do not run it.
-4. OpenCode does not run this hook. Use `node src/cli.mjs gate` there for the write gate, and do not treat an OpenCode suggestion as checked by the verifier.
+4. When the hook answers with a repair attempt, correct exactly what the findings list, using the `alternative` or the `redirect_target`, or leave that block out. Add nothing else. The hook retries a `repair` at most `KAFKA_SRE_VERIFIER_MAX_RETRIES` times per turn (default 1). A block, escalate, secret, or an unreachable verifier gets no retry.
+5. After a fail-closed answer, restate your reply under the quarantine and offer the required read-only check it names. Do not offer a workaround.
+6. OpenCode does not run this hook. Use `node src/cli.mjs gate` there for the write gate, and do not treat an OpenCode suggestion as checked by the verifier.

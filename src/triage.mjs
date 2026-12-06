@@ -3,12 +3,17 @@ import { collectDisk } from "./disk.mjs";
 import { checkParts, KUBECTL_PARTS } from "./checks.mjs";
 import { collectCluster, collectObserved } from "./k8s.mjs";
 import { probeRegistry } from "./registry.mjs";
-import { summarize } from "./llm.mjs";
+import { summarizeWithRepair } from "./llm.mjs";
 import { classifyPlaybook, findingsFrom, renderReport } from "./report.mjs";
-import { applyVerifierToReport } from "./verifier-proposals.mjs";
+import { applyVerifierToReport, reviewVisibleText } from "./verifier-proposals.mjs";
+import { requireMaxRetries } from "./verifier-repair.mjs";
+import { resolveTimeout } from "./verifier.mjs";
 import { resolveCluster } from "./clusters.mjs";
 
 export async function triage(incident, options) {
+  // An out-of-range --max-retries or environment value is refused before the
+  // cluster is read and before any model call.
+  const maxRetries = options.noLlm ? undefined : requireMaxRetries({ maxRetries: options.maxRetries });
   const cluster = resolveCluster(options.config, incident.cluster);
   const namespace = incident.namespace || cluster.namespace;
   const scoped = { ...cluster, namespace };
@@ -86,9 +91,25 @@ export async function triage(incident, options) {
     ...gaps.map((line) => `- ${line}`),
   ].join("\n");
 
-  const model = options.noLlm
-    ? { used: false, text: "", reason: "Skipped with --no-llm." }
-    : await summarize(packet, options.llm ?? {});
+  // Without --no-llm the model answer is checked, and a block the verifier asks
+  // to have repaired goes back to the model a bounded number of times (see
+  // summarizeWithRepair). The harness's own proposal lines have no model to
+  // repair them, so they are reviewed once below, as before.
+  let model;
+  let verification;
+  let modelChecks;
+  if (options.noLlm) {
+    model = { used: false, text: "", reason: "Skipped with --no-llm." };
+  } else {
+    const timeoutMs = resolveTimeout({ timeoutMs: options.verifierTimeoutMs });
+    const verifierOptions = { baseUrl: options.verifierUrl, timeoutMs: options.verifierTimeoutMs, fetchImpl: options.verifierFetch };
+    const answered = await summarizeWithRepair(packet, options.llm ?? {}, {
+      maxRetries,
+      timeoutMs,
+      review: (text) => reviewVisibleText(text, { ...verifierOptions, strip: true, gateContext: "proposal" }),
+    });
+    ({ verification, checks: modelChecks, ...model } = answered);
+  }
 
   const report = {
     at: (options.now ?? new Date()).toISOString(),
@@ -105,12 +126,20 @@ export async function triage(incident, options) {
     gaps,
     model,
   };
-  const reviewed = await applyVerifierToReport(report, {
+  // The model text is already reviewed. Only the proposals are left, so a
+  // report with no model text goes through the same call as before.
+  const reviewed = await applyVerifierToReport({ ...report, model: { ...model, used: false } }, {
     baseUrl: options.verifierUrl,
     timeoutMs: options.verifierTimeoutMs,
     fetchImpl: options.verifierFetch,
   });
-  Object.assign(report, reviewed);
+  report.proposals = reviewed.proposals;
+  // A report whose model did not answer, or whose answer had nothing to check,
+  // renders and logs as it did before the verifier record existed.
+  if (verification && model.used) {
+    report.verifier = modelChecks;
+    if (verification.outcome !== "nothing-to-check") report.verification = verification;
+  }
   report.markdown = renderReport(report);
   return report;
 }

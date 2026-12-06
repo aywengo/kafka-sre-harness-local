@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
+import { rmSync } from "node:fs";
 import { mkdtemp, readFile, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -7,12 +8,18 @@ import test from "node:test";
 import { fileURLToPath } from "node:url";
 import writeGate from "../.pi/extensions/write-gate.js";
 import { enforceShellWithVerifier, verifyGatedCommand } from "../src/verifier-execution.mjs";
-import { applyVerifierToReport, proposalsAreQuarantined, reviewVisibleText } from "../src/verifier-proposals.mjs";
+import { summarizeWithRepair } from "../src/llm.mjs";
+import { canRetry, isRetryableCheck, looksOpaque, repairFeedback } from "../src/verifier-repair.mjs";
+import { applyVerifierToReport,proposalsAreQuarantined, reviewVisibleText } from "../src/verifier-proposals.mjs";
 import { ONTOLOGY_PIN } from "../src/ontology-pin.mjs";
-import { VERIFIER_COMMIT, VERIFIER_TOOLS, callVerifier, holdsCredential, passEnvelope } from "../src/verifier.mjs";
+import { VERIFIER_COMMIT, VERIFIER_TOOLS, callVerifier, formatVerifierReason, holdsCredential, passEnvelope } from "../src/verifier.mjs";
 import { startFixture } from "./verifier-fixture.mjs";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+// The hooks log what they decide and the Stop hook keeps a per-session state
+// file. Both go here, never into the repo's memory/ or .state/.
+const scratch = await mkdtemp(path.join(tmpdir(), "kafka-sre-hooks-"));
+process.on("exit", () => rmSync(scratch, { recursive: true, force: true }));
 const configPath = path.join(root, "config", "clusters.example.json");
 const NOW = new Date("2026-12-06T08:00:00Z");
 const GET = "kubectl --context kind-lab get pods -n kafka";
@@ -62,7 +69,7 @@ function piHandlers(url, timeoutMs) {
   const handlers = {};
   writeGate({
     on(name, fn) { handlers[name] = fn; },
-  }, { now: NOW, verifierUrl: url, verifierTimeoutMs: timeoutMs });
+  }, { now: NOW, verifierUrl: url, verifierTimeoutMs: timeoutMs, memoryDir: path.join(scratch, "memory") });
   return handlers;
 }
 
@@ -135,6 +142,8 @@ function claude(script, input, url, timeoutMs) {
         KAFKA_SRE_CONFIG: configPath,
         KAFKA_SRE_VERIFIER_URL: url,
         KAFKA_SRE_VERIFIER_TIMEOUT_MS: String(timeoutMs),
+        KAFKA_SRE_MEMORY: path.join(scratch, "memory"),
+        KAFKA_SRE_REPAIR_STATE: path.join(scratch, "repair-state"),
       },
       stdio: ["pipe", "pipe", "pipe"],
     });
@@ -752,6 +761,87 @@ test("the pinned verifier checks command, manifest_yaml, and scope plus config",
     assert.equal(applied.envelope.result.violations[0].rule, "verifier:rule/unregistered-resource");
     const helm = await verifyGatedCommand("helm upgrade demo chart --set retention.ms=86400000", options);
     assert.equal(helm.execute, true, helm.reason);
+
+    // The repair loop against the real service: the shapes the loop reads are the shapes it gets.
+    const review = (text) => reviewVisibleText(text, { baseUrl, timeoutMs: 5000, gateContext: "proposal", strip: true });
+    const fence = (line) => `Try this setting.\n\n\`\`\`properties\n${line}\n\`\`\`\n`;
+    const model = (...answers) => {
+      const calls = [];
+      const fetchImpl = async (url, init) => {
+        calls.push(JSON.parse(init.body).messages.at(-1).content);
+        const content = answers[Math.min(calls.length - 1, answers.length - 1)];
+        return { ok: true, status: 200, json: async () => ({ choices: [{ message: { content } }] }) };
+      };
+      return { calls, llm: { baseUrl: "http://127.0.0.1:1", model: "demo-model", api: "openai", fetchImpl, timeoutMs: 5000 } };
+    };
+    const INVENTED_KEY = "retention.mss";
+    const REAL_KEY = "retention.ms";
+    const bad = fence(`${INVENTED_KEY}=86400000`);
+    const good = fence(`${REAL_KEY}=86400000`);
+    const invented = await review(bad);
+    assert.equal(invented.checks.length, 1);
+    const [check] = invented.checks;
+    assert.equal(check.verdict, "repair");
+    assert.equal(check.failureMode, null);
+    assert.equal(check.quarantined, false);
+    assert.equal(isRetryableCheck(check), true);
+    assert.ok(check.codes.includes("ksre:violation-category/invented-config-key"));
+    const finding = check.findings.find((item) => item.name === INVENTED_KEY);
+    assert.equal(finding.alternative, REAL_KEY);
+    assert.match(invented.text, /Unverified \(claim status\)\..*Required read-only check: .*This is not verified advice\./s);
+    assert.equal(invented.text.includes(`${INVENTED_KEY}=`), false);
+    const feedback = repairFeedback(invented.checks, { attempt: 1, maxRetries: 1 });
+    assert.notEqual(feedback, null);
+    for (const needed of [INVENTED_KEY, REAL_KEY, finding.code, finding.rule]) assert.ok(feedback.text.includes(needed), needed);
+
+    const flagged = await review("Describe it with this line.\n\nkubectl get kafka demo -n kafka --made-up-flag\n");
+    // The real service files an invented flag under the invented-config-key code, with its own flag rule and no alternative.
+    assert.equal(flagged.checks.length, 1);
+    assert.equal(flagged.checks[0].verdict, "repair");
+    assert.equal(isRetryableCheck(flagged.checks[0]), true);
+    assert.deepEqual(flagged.checks[0].codes, ["ksre:violation-category/invented-config-key"]);
+    assert.deepEqual(flagged.checks[0].rules, ["verifier:rule/invented-flag"]);
+    assert.equal(flagged.checks[0].findings[0].name, "--made-up-flag");
+
+    const loop = model(bad, good);
+    const repaired = await summarizeWithRepair("packet", loop.llm, { maxRetries: 1, review, timeoutMs: 5000 });
+    assert.equal(loop.calls.length, 2);
+    assert.deepEqual(repaired.verification, { maxRetries: 1, retries: 1, initialVerdict: "repair", finalVerdict: "pass", outcome: "repaired", timeoutMs: 5000 });
+    assert.ok(repaired.text.includes(`${REAL_KEY}=86400000`));
+    assert.equal(repaired.text.includes(`${INVENTED_KEY}=`), false);
+    assert.equal(repaired.text.includes("Unverified"), false);
+
+    const risky = fence("min.insync.replicas=2\nreplication.factor=2");
+    const closed = await review(risky);
+    assert.equal(closed.checks.length, 1);
+    assert.equal(closed.checks[0].verdict, "escalate");
+    assert.deepEqual(closed.checks[0].codes, ["ksre:violation-category/availability-risk"]);
+    assert.equal(canRetry(closed.checks), false);
+    const stopped = model(risky, good);
+    const failed = await summarizeWithRepair("packet", stopped.llm, { maxRetries: 1, review, timeoutMs: 5000 });
+    assert.equal(stopped.calls.length, 1);
+    assert.equal(failed.verification.retries, 0);
+    assert.equal(failed.verification.finalVerdict, "escalate");
+    assert.equal(failed.verification.outcome, "fail-closed");
+
+    // The real codes and rules are shown as they were, never withheld. The check
+    // does not carry the envelope, so the reason is compared with the one built
+    // from the verdict, claim status, codes and rules the check does carry.
+    for (const [real, code, rule] of [
+      [check, "ksre:violation-category/invented-config-key", null],
+      [flagged.checks[0], "ksre:violation-category/invented-config-key", "verifier:rule/invented-flag"],
+      [closed.checks[0], "ksre:violation-category/availability-risk", null],
+    ]) {
+      const violations = real.codes.map((item, index) => ({ code: item, rule: real.rules[index] }));
+      const expected = formatVerifierReason({ result: { verdict: real.verdict, claim_status: real.claimStatus, quarantined: real.quarantined, violations } });
+      assert.equal(real.reason, expected);
+      assert.notEqual(real.reasonWithheld, true);
+      assert.equal(looksOpaque(real.reason), false, real.reason);
+      assert.equal(holdsCredential(real.reason), false, real.reason);
+      assert.ok(real.reason.includes(code), real.reason);
+      if (rule !== null) assert.ok(real.reason.includes(rule), real.reason);
+      for (const item of real.rules) assert.ok(real.reason.includes(item), item);
+    }
   } finally {
     stop();
   }

@@ -40,6 +40,7 @@ import { loadModelEnv, modelRequestOptions, resolveLlm } from "./models.mjs";
 import { pollSlack, tokenSource } from "./slack.mjs";
 import { commandSource, loadSlackConfig } from "./slack-source.mjs";
 import { triage } from "./triage.mjs";
+import { resolveMaxRetries } from "./verifier-repair.mjs";
 
 function parseArgs(argv) {
   const [cmd, ...rest] = argv;
@@ -196,10 +197,21 @@ async function runNotes(dir, positionals, flags, now) {
   throw new Error(`memory notes takes one of: list, archive, restore, promote.`);
 }
 
+// --max-retries is how many times a block the verifier asks to repair goes back
+// to the model: 0, 1 or 2. It is refused before any model is called.
+function maxRetriesFlag(flags) {
+  if (flags["max-retries"] === undefined) return undefined;
+  if (resolveMaxRetries({ maxRetries: flags["max-retries"] }) === null) throw new Error("--max-retries must be 0, 1, or 2.");
+  return flags["max-retries"];
+}
+
 async function runIncident(incident, flags, deliverTargets, extra = {}) {
   const config = await loadJson(flagPath(flags, "config", "config/clusters.json"));
+  // The flag is checked even with --no-llm, where it has no other effect.
+  const maxRetries = maxRetriesFlag(flags);
   const report = await triage(incident, {
     config,
+    maxRetries,
     noLlm: Boolean(flags["no-llm"]),
     llm: flags["no-llm"] ? undefined : await llmOptions(flags),
     probeRegistry: Boolean(flags["probe-registry"]) || incident.playbook === "strimzi-health",
@@ -226,6 +238,7 @@ async function runIncident(incident, flags, deliverTargets, extra = {}) {
     ref: local?.file || "",
     schedule: flags.memorySchedule || "",
     check: report.check || "",
+    verifier: report.verification,
   });
   return report;
 }
@@ -386,16 +399,16 @@ async function main() {
   if (!cmd || cmd === "help" || flags.help) {
     process.stdout.write(`kafka-sre — local read-only Strimzi on-call loop
 
-  triage --file incidents/example-lag.json [--config config/clusters.example.json] [--no-llm]
-  health --cluster demo [--config config/clusters.json] [--deliver local]
+  triage --file incidents/example-lag.json [--config config/clusters.example.json] [--no-llm] [--max-retries 0|1|2]
+  health --cluster demo [--config config/clusters.json] [--deliver local] [--max-retries 0|1|2]
   loops [--schedules config/schedules.json] [--config config/clusters.json]   list every loop, and check them, without touching a cluster
   briefs export [--outbox outbox] [--state .state/schedules.json] [--memory memory]   keep the briefings already kept as dated Markdown files in outbox/briefs/
   journal [--day YYYY-MM-DD] [--no-llm] [--summaries]   write the day's journal: a file for each environment and one for all, in outbox/journal/
   runbooks [--match "<finding line>"] [--dir runbooks] [--examples examples/runbooks]   list runbooks, or find the one for a finding
-  tick [--schedules config/schedules.json] [--state .state/schedules.json] [--loop-state .state/loops.json] [--no-llm] [--llm-env .env]
+  tick [--schedules config/schedules.json] [--state .state/schedules.json] [--loop-state .state/loops.json] [--no-llm] [--llm-env .env] [--max-retries 0|1|2]
   clusters --config config/clusters.example.json
   connect --cluster demo [--config config/clusters.json]
-  slack [--config config/clusters.json] [--slack-config config/slack.json] [--state .state/slack.json] [--no-llm] [--watch]
+  slack [--config config/clusters.json] [--slack-config config/slack.json] [--state .state/slack.json] [--no-llm] [--watch] [--max-retries 0|1|2]
   gate [--config config/clusters.json] -- kubectl get kafka -n kafka
   memory [show|flag|curate|accept|dismiss|decision|agent|notes] [--memory memory]
   memory agent --add "..." [--environment stg] [--until YYYY-MM-DD | --days N]   a note, optionally for a few days only
@@ -408,6 +421,11 @@ omitted) uses --llm <name> or the dashboard's Model chip and does not fall back.
 hybrid uses the file's local and remote: a private call stays on local, and an
 ordinary summary tries remote first. The choice is kept in .state/llm-selection.json.
 LOCAL_LLM_* is the fallback when there is no file.
+
+A model answer is checked by the verifier. A block it asks to have repaired goes back
+to the model with the verifier's findings, at most --max-retries times (0, 1 or 2, one by
+default, KAFKA_SRE_VERIFIER_MAX_RETRIES when the flag is absent). A block that is still
+failing is replaced by a banner and is never shown as advice.
 
 Each environment has trust read-only, ask, or allow-all. Times in reports are
 Europe/Warsaw with a numeric offset. Slack, Teams, and email stay off unless
@@ -585,6 +603,8 @@ Real routes stay in config/clusters.json and config/schedules.json.
   }
 
   if (cmd === "slack") {
+    // Read by this command only, so it is refused here, before any file is read.
+    maxRetriesFlag(flags);
     const interval = Number(flags.interval || 60);
     if (!Number.isFinite(interval) || interval < 15) {
       throw new Error("Slack poll interval must be at least 15 seconds.");
@@ -619,6 +639,7 @@ Real routes stay in config/clusters.json and config/schedules.json.
           config,
           state: await readState(stateFile),
           noLlm: Boolean(flags["no-llm"]),
+          maxRetries: maxRetriesFlag(flags),
           llm: flags["no-llm"] ? undefined : await llmOptions(flags),
           now: flags.now ? new Date(flags.now) : new Date(),
           writeDraft: (draft) => writeSlackDraft(outbox, draft),
@@ -672,6 +693,7 @@ Real routes stay in config/clusters.json and config/schedules.json.
   }
 
   if (cmd === "triage") {
+    maxRetriesFlag(flags);
     const file = flags.file;
     if (!file) throw new Error("triage needs --file.");
     const incident = await loadJson(path.resolve(file));
@@ -681,6 +703,7 @@ Real routes stay in config/clusters.json and config/schedules.json.
   }
 
   if (cmd === "health") {
+    maxRetriesFlag(flags);
     if (!flags.cluster) throw new Error("health needs --cluster.");
     const targets = String(flags.deliver || "local").split(",").filter(Boolean);
     await withLoopLock(lockFile(flags), "health", () => runIncident({
@@ -774,6 +797,7 @@ Real routes stay in config/clusters.json and config/schedules.json.
     return;
   }
   if (cmd === "tick") {
+    maxRetriesFlag(flags);
     try {
       await withLoopLock(lockFile(flags), "tick", async () => {
         await runTick(flags);

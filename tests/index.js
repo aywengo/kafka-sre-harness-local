@@ -43,3 +43,5 @@ import "./slack-source.test.mjs";
 import "./style.test.mjs";
 import "./triage.test.mjs";
 import "./verifier.test.mjs";
+import "./verifier-repair.test.mjs";
+import "./verifier-repair-hooks.test.mjs";
