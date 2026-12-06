@@ -17,6 +17,7 @@ Node.js 20 or newer. No npm dependencies.
 - [The journal](docs/journal.md) — a daily record per environment, in outbox/journal/
 - [Runbooks](docs/runbooks.md) — procedures for a finding, and the examples that ship
 - [oMLX](docs/omlx.md) — Mac MLX server for Pi and the CLI summarizer
+- [DGX Spark](docs/dgx-spark.md) — DGX Spark NVFP4 server over SSH loopback for the CLI and dashboard summarizer
 - [FAQ](docs/faq.md)
 - [Architecture](docs/architecture.md)
 
