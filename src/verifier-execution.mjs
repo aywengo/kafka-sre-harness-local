@@ -41,6 +41,20 @@ function isKafka(argv) {
   return name.startsWith("kafka-") && !name.startsWith("kafka-sre");
 }
 
+function isServerDryRun(token, next) {
+  const lower = String(token).toLowerCase();
+  if (lower === "--dry-run=server") return true;
+  return lower === "--dry-run" && String(next ?? "").toLowerCase() === "server";
+}
+
+// -k alone, --kustomize, or the directory glued on (-k./base, -kbase).
+function isKustomize(token) {
+  const text = String(token);
+  const lower = text.toLowerCase();
+  if (lower === "-k" || lower === "--kustomize" || lower.startsWith("--kustomize=")) return true;
+  return !text.startsWith("--") && text.length > 2 && lower.startsWith("-k");
+}
+
 // -f on kubectl logs follows the stream. Everywhere else it names a file.
 function manifestPaths(argv) {
   const kind = family(argv);
@@ -53,8 +67,8 @@ function manifestPaths(argv) {
   for (let i = 1; i < argv.length; i += 1) {
     const token = argv[i];
     if (token === "--") break;
-    if (token === "--dry-run=server" || (token === "--dry-run" && argv[i + 1] === "server")) dryRunServer = true;
-    if (token === "-k" || token === "--kustomize" || token.startsWith("--kustomize=")) kustomize = true;
+    if (isServerDryRun(token, argv[i + 1])) dryRunServer = true;
+    if (isKustomize(token)) kustomize = true;
     if (follow && (token === "-f" || token === "--follow")) continue;
     // A short cluster that hides -f (-ffile.yaml, -Rf) is a file the check cannot see.
     // A cluster whose first letter takes a value (-lfoo=bar, -nkafka) is that flag, not a file.
@@ -105,7 +119,7 @@ function setValues(argv) {
 const KAFKA_CONFIG_FLAGS = ["--command-config", "--consumer.config", "--producer.config", "--consumer-config", "--producer-config"];
 
 function flagFiles(argv, names) {
-  const files = [];
+  const entries = [];
   let broken = false;
   for (let i = 1; i < argv.length; i += 1) {
     const token = argv[i];
@@ -116,13 +130,13 @@ function flagFiles(argv, names) {
     const value = eq === -1 ? argv[i + 1] : token.slice(eq + 1);
     if (eq === -1) i += 1;
     if (!value || value === "--" || value.startsWith("-")) broken = true;
-    else files.push(value);
+    else entries.push({ flag: name, path: value });
   }
-  return { files, broken };
+  return { entries, broken };
 }
 
 function kafkaConfigPaths(argv) {
-  if (!isKafka(argv)) return { files: [], broken: false };
+  if (!isKafka(argv)) return { entries: [], broken: false };
   return flagFiles(argv, KAFKA_CONFIG_FLAGS);
 }
 
@@ -138,7 +152,7 @@ function setFiles(argv) {
     for (const part of raw.split(",")) {
       const eq = part.indexOf("=");
       if (eq <= 0 || !part.slice(eq + 1)) broken = true;
-      else entries.push(part.slice(eq + 1));
+      else entries.push({ key: part.slice(0, eq), path: part.slice(eq + 1) });
     }
   };
   for (let i = 1; i < argv.length; i += 1) {
@@ -150,6 +164,98 @@ function setFiles(argv) {
     } else if (token.startsWith("--set-file=")) take(token.slice("--set-file=".length));
   }
   return { entries, broken };
+}
+
+const CONFIG_KEY = /^[A-Za-z][A-Za-z0-9._-]{0,200}$/;
+
+function flatConfigValue(value) {
+  if (typeof value === "string") return value.length > 0 && value.length <= 4096 ? value : null;
+  if (typeof value === "boolean") return value ? "true" : "false";
+  if (typeof value === "number" && Number.isFinite(value)) return String(value);
+  return null;
+}
+
+// --set-json and --set-literal are values, not files. A value that can be a
+// flat config is checked. Anything else fails closed.
+function literalValues(argv) {
+  if (family(argv) !== "helm") return { values: null, broken: false };
+  const values = {};
+  let seen = false;
+  let broken = false;
+  const take = (raw, kind) => {
+    seen = true;
+    if (!raw) {
+      broken = true;
+      return;
+    }
+    const eq = raw.indexOf("=");
+    if (eq <= 0) {
+      broken = true;
+      return;
+    }
+    const key = raw.slice(0, eq);
+    const rest = raw.slice(eq + 1);
+    if (kind === "literal") {
+      if (!CONFIG_KEY.test(key) || rest.length === 0 || rest.length > 4096) broken = true;
+      else values[key] = rest;
+      return;
+    }
+    let parsed;
+    try {
+      parsed = JSON.parse(rest);
+    } catch {
+      broken = true;
+      return;
+    }
+    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+      const pairs = Object.entries(parsed);
+      if (pairs.length === 0) {
+        broken = true;
+        return;
+      }
+      for (const [child, value] of pairs) {
+        const flat = flatConfigValue(value);
+        if (!CONFIG_KEY.test(child) || flat === null) {
+          broken = true;
+          return;
+        }
+        values[child] = flat;
+      }
+      return;
+    }
+    const flat = flatConfigValue(parsed);
+    if (!CONFIG_KEY.test(key) || flat === null) broken = true;
+    else values[key] = flat;
+  };
+  for (let i = 1; i < argv.length; i += 1) {
+    const token = argv[i];
+    if (token === "--") break;
+    if (token === "--set-literal" || token === "--set-json") {
+      take(argv[i + 1], token === "--set-json" ? "json" : "literal");
+      i += 1;
+    } else if (token.startsWith("--set-literal=")) take(token.slice("--set-literal=".length), "literal");
+    else if (token.startsWith("--set-json=")) take(token.slice("--set-json=".length), "json");
+  }
+  return { values: seen ? values : null, broken };
+}
+
+// scope is required by the pinned check_config. The name comes from the flag
+// or the helm key. A snippet with no such hint is checked as topic, which is
+// where min.insync.replicas and replication.factor are compared.
+function scopeFor(argv, label = "") {
+  const hint = String(label).toLowerCase();
+  if (hint.includes("producer")) return "producer";
+  if (hint.includes("consumer")) return "consumer";
+  if (hint.includes("connect")) return "connect";
+  if (hint.includes("broker")) return "broker";
+  if (hint.includes("topic")) return "topic";
+  if (hint.includes("command-config") || hint.includes("command.config")) return "producer";
+  const name = baseName(argv[0] ?? "").toLowerCase().replace(/\.(?:exe|sh|bat)$/, "");
+  if (name.includes("console-producer")) return "producer";
+  if (name.includes("console-consumer") || name.includes("consumer-group")) return "consumer";
+  if (name.includes("connect")) return "connect";
+  if (name.startsWith("kafka-topics")) return "topic";
+  return "topic";
 }
 
 function parseProperties(text) {
@@ -244,28 +350,42 @@ export async function verifyGatedCommand(command, options = {}) {
       return checked(localRefusal("check_manifest", gateContext, files.kustomize ? "unrendered-manifest" : "manifest-unreadable", "ksre:violation-category/missing-precondition"));
     }
     const sets = setValues(argv);
+    const literals = literalValues(argv);
     const kafkaFiles = kafkaConfigPaths(argv);
     const helmFiles = setFiles(argv);
-    if (sets.broken || kafkaFiles.broken || helmFiles.broken) {
+    if (sets.broken || literals.broken || kafkaFiles.broken || helmFiles.broken) {
       return checked(localRefusal("check_config", gateContext, "config-unreadable", "ksre:violation-category/missing-precondition"));
     }
+    const inline = { ...(sets.values ?? {}), ...(literals.values ?? {}) };
 
-    const commandReply = await callVerifier("check_command", { argv, gate_context: gateContext }, withGate);
+    const commandReply = await callVerifier("check_command", { command: argv, gate_context: gateContext }, withGate);
     if (!commandReply.envelope || commandReply.envelope.result?.verdict !== "pass") return checked(commandReply.envelope);
     for (const file of files.files) {
       const loaded = await readManifest(file, withGate);
       if (loaded.envelope) return checked(loaded.envelope);
-      const manifestReply = await callVerifier("check_manifest", { manifest: loaded.text, gate_context: gateContext }, withGate);
+      const manifestReply = await callVerifier("check_manifest", { manifest_yaml: loaded.text, gate_context: gateContext }, withGate);
       if (manifestReply.envelope.result?.verdict !== "pass") return checked(manifestReply.envelope);
     }
-    if (sets.values) {
-      const configReply = await callVerifier("check_config", { config: sets.values, gate_context: gateContext }, withGate);
+    if (Object.keys(inline).length) {
+      const configReply = await callVerifier("check_config", {
+        scope: scopeFor(argv, Object.keys(inline).join(" ")),
+        config: inline,
+        gate_context: gateContext,
+      }, withGate);
       if (configReply.envelope.result?.verdict !== "pass") return checked(configReply.envelope);
     }
-    for (const file of [...kafkaFiles.files, ...helmFiles.entries]) {
-      const loaded = await readProperties(file, withGate);
+    const configFiles = [
+      ...kafkaFiles.entries.map((entry) => ({ label: entry.flag, path: entry.path })),
+      ...helmFiles.entries.map((entry) => ({ label: entry.key, path: entry.path })),
+    ];
+    for (const entry of configFiles) {
+      const loaded = await readProperties(entry.path, withGate);
       if (loaded.envelope) return checked(loaded.envelope);
-      const configReply = await callVerifier("check_config", { config: loaded.config, gate_context: gateContext }, withGate);
+      const configReply = await callVerifier("check_config", {
+        scope: scopeFor(argv, entry.label),
+        config: loaded.config,
+        gate_context: gateContext,
+      }, withGate);
       if (configReply.envelope.result?.verdict !== "pass") return checked(configReply.envelope);
     }
     passed = commandReply.envelope;

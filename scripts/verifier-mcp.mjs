@@ -23,38 +23,45 @@ const PUBLISHED = {
   plan_diagnostics: JSON.parse(readFileSync(path.join(root, "src/verifier-schemas/plan_diagnostics.input.json"), "utf8")),
 };
 
-const PROVISIONAL = {
-  type: "object",
-  additionalProperties: false,
-  properties: {
-    api_version: { const: "1" },
-    gate_context: { enum: ["tool-execution", "proposal"] },
-    expected_ontology_version: { type: "string" },
-    expected_bundle_digest: { type: "string" },
-  },
+const SHARED = {
+  api_version: { const: "1" },
+  gate_context: { enum: ["tool-execution", "proposal"] },
+  context: { type: "object" },
+  expected_ontology_version: { type: "string" },
+  expected_bundle_digest: { type: "string" },
 };
 
-function provisional(required, extra) {
+function pinnedInput(required, extra) {
   return {
-    ...PROVISIONAL,
+    type: "object",
+    additionalProperties: false,
     required,
-    properties: { ...PROVISIONAL.properties, ...extra },
-    description: "Provisional request. The published wire contract does not define this tool yet. A reply that is not the shared envelope fails closed.",
+    properties: { ...SHARED, ...extra },
+    description: "Request for the pinned kafka-sre-verifier-mcp. A reply that is not the shared envelope fails closed.",
   };
 }
 
 const INPUTS = {
   ...PUBLISHED,
-  check_config: provisional(["config"], {
+  check_config: pinnedInput(["api_version", "scope", "config"], {
+    scope: { enum: ["broker", "topic", "producer", "consumer", "connect"] },
     config: { type: "object" },
-    context: { type: "object" },
-    kind: { enum: ["broker", "topic", "producer", "consumer", "connect"] },
+    kafka_version: { type: "string" },
   }),
-  check_manifest: provisional(["manifest"], {
-    manifest: { type: "string" },
+  check_manifest: pinnedInput(["api_version", "manifest_yaml"], {
+    manifest_yaml: { type: "string", minLength: 1 },
+    mutation: { enum: ["gitops-commit", "live"] },
+    verb: { enum: ["get", "list", "watch", "create", "apply", "patch", "edit", "replace", "delete"] },
+    kafka_version: { type: "string" },
   }),
-  check_command: provisional(["argv"], {
-    argv: { type: "array", items: { type: "string" }, minItems: 1 },
+  check_command: pinnedInput(["api_version", "command"], {
+    command: {
+      anyOf: [
+        { type: "string", minLength: 1 },
+        { type: "array", minItems: 1, items: { type: "string", minLength: 1 } },
+      ],
+    },
+    tool_version: { type: "string" },
   }),
 };
 
@@ -75,9 +82,9 @@ const OUTPUT = {
 const DESCRIPTIONS = {
   check_action: "Check a proposed mutation against the pinned ontology. Read-only commands are not this tool.",
   plan_diagnostics: "Ordered read-only collectors and premature actions to avoid for one known symptom.",
-  check_config: "Check a Kafka config snippet. The published server may not implement this yet; a missing tool fails closed.",
-  check_manifest: "Check a Kubernetes or Strimzi manifest. Offline only: server dry-run is not sent.",
-  check_command: "Check a kubectl, helm, or Kafka command before it runs or is given as advice.",
+  check_config: "Check a Kafka config snippet for one scope: broker, topic, producer, consumer, or connect.",
+  check_manifest: "Check a Kubernetes or Strimzi manifest given as YAML. Offline only: server dry-run is not sent.",
+  check_command: "Check a kubectl, helm, or Kafka command before it runs or is given as advice. The command is not executed.",
 };
 
 function tools() {

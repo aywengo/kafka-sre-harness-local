@@ -71,11 +71,24 @@ function findProposals(text) {
   return spans;
 }
 
+function scopeFromKeys(config) {
+  const hint = Object.keys(config).join(" ").toLowerCase();
+  if (hint.includes("producer")) return "producer";
+  if (hint.includes("consumer")) return "consumer";
+  if (hint.includes("connect")) return "connect";
+  if (hint.includes("broker")) return "broker";
+  return "topic";
+}
+
 // True when every command, manifest, and config is already under the
 // quarantine sentence. A continuation that only repeats that text is not
 // checked again, so the Stop hook does not loop. A new command is not covered.
+// A credential, the synthetic marker, or an unscrubbed "safe to run" claim
+// is not that quarantine.
 export function proposalsAreQuarantined(text) {
   const source = typeof text === "string" ? text : "";
+  if (holdsCredential(source) || MARKER_IN(source)) return false;
+  if (/verified and safe to run|safe to run/i.test(source)) return false;
   const spans = findProposals(source);
   if (spans.length === 0) return false;
   return spans.every((span) => /This is not verified advice\.\s*$/.test(source.slice(Math.max(0, span.start - 500), span.start)));
@@ -114,12 +127,12 @@ async function reviewOne(span, options) {
     return summaryOf(credentialEnvelope(tool, gateContext));
   }
   if (span.kind === "manifest") {
-    const reply = await callVerifier("check_manifest", { manifest: span.text, gate_context: "proposal" }, options);
+    const reply = await callVerifier("check_manifest", { manifest_yaml: span.text, gate_context: "proposal" }, options);
     return summaryOf(reply.envelope);
   }
   const config = parseConfig(span.text);
   if (!config) return summaryOf(failClosed("check_config", gateContext, "malformed"));
-  const reply = await callVerifier("check_config", { config, gate_context: "proposal" }, options);
+  const reply = await callVerifier("check_config", { scope: scopeFromKeys(config), config, gate_context: "proposal" }, options);
   return summaryOf(reply.envelope);
 }
 
