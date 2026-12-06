@@ -10,6 +10,7 @@ import { readFileSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { createInterface } from "node:readline";
+import { judgeCallOptions } from "../src/risk-judge.mjs";
 import {
   VERIFIER_TOOLS,
   callVerifier,
@@ -150,7 +151,7 @@ async function handle(message) {
     if (typeof name !== "string" || !VERIFIER_TOOLS.includes(name) || (args !== undefined && (typeof args !== "object" || Array.isArray(args)))) {
       envelope = unknownToolEnvelope();
     } else {
-      const reply = await callVerifier(name, args ?? {}, {});
+      const reply = await callVerifier(name, args ?? {}, name === "evaluate_risk" ? await judgeCallOptions(root) : {});
       envelope = reply.envelope;
     }
     send({ jsonrpc: "2.0", id, result: toolResult(envelope) });

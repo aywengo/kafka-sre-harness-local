@@ -1,7 +1,9 @@
 #!/usr/bin/env node
 // Starts the pinned kafka-sre-verifier-mcp on loopback with the harness's own
 // private knowledge as its overlay: runbooks/ and the memory skills named in
-// config/verifier.json, staged under .state/verifier-overlay/.
+// config/verifier.json, staged under .state/verifier-overlay/. When
+// config/verifier.json has riskJudge.enabled, the optional judge flags are
+// passed too. With the judge off, the command is the same as without it.
 //
 //   node scripts/verifier-start.mjs [--print] [--root <dir>]
 //
@@ -17,7 +19,7 @@
 import { spawn } from "node:child_process";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { loadOverlayConfig, stageOverlay, verifierLaunch } from "../src/verifier-overlay.mjs";
+import { loadVerifierConfig, stageOverlay, verifierLaunch } from "../src/verifier-overlay.mjs";
 
 function usage(message) {
   process.stderr.write(`${message}\nUsage: node scripts/verifier-start.mjs [--print] [--root <dir>]\n`);
@@ -35,9 +37,12 @@ for (let index = 0; index < argv.length; index += 1) {
 
 let launch;
 try {
-  const config = await loadOverlayConfig(root);
-  const staged = await stageOverlay(root, config);
-  launch = verifierLaunch({ env: process.env, overlayDir: staged.dir });
+  const config = await loadVerifierConfig(root);
+  const staged = await stageOverlay(root, config.overlay);
+  launch = verifierLaunch({ env: process.env, overlayDir: staged.dir, riskJudge: config.riskJudge });
+  if (config.riskJudge.enabled) {
+    process.stderr.write(`verifier risk judge: on, ${config.riskJudge.timeoutMs} ms budget, loopback endpoint from config/verifier.json\n`);
+  }
   const skipped = staged.skipped ? `, ${staged.skipped} skipped` : "";
   process.stderr.write(staged.dir === null
     ? "verifier overlay: no runbooks or skills found, so lookups will answer that no knowledge base is loaded\n"

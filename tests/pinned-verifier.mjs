@@ -7,8 +7,10 @@ import { VERIFIER_COMMIT } from "../src/verifier.mjs";
 
 const START_TIMEOUT_MS = 150000;
 
-// Resolves to { url, stop() }. stop() ends the whole process group.
-export function startPinnedVerifier() {
+// Resolves to { url, stop() }. stop() ends the whole process group. extraArgs
+// are more service arguments, for example the risk judge flags. The host and
+// port stay as they are here: loopback, any free port.
+export function startPinnedVerifier(extraArgs = []) {
   const child = spawn("uvx", [
     "--from",
     `git+https://github.com/aywengo/kafka-sre-verifier-mcp@${VERIFIER_COMMIT}`,
@@ -19,6 +21,7 @@ export function startPinnedVerifier() {
     "127.0.0.1",
     "--port",
     "0",
+    ...extraArgs,
   ], {
     detached: true,
     stdio: ["ignore", "ignore", "pipe"],

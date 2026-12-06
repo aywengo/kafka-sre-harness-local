@@ -14,7 +14,7 @@ node scripts/verifier-start.mjs
 uvx --from git+https://github.com/aywengo/kafka-sre-verifier-mcp@8f4e6d3498874d6a8b75b44325dadf53875b435b kafka-sre-verifier-mcp --transport http
 ```
 
-Add `--overlay-dir <folder>` to serve a folder of your own, or `--bundle-dir <folder>` to serve a public knowledge bundle. The launcher passes only `--overlay-dir`.
+Add `--overlay-dir <folder>` to serve a folder of your own, or `--bundle-dir <folder>` to serve a public knowledge bundle. The launcher passes `--overlay-dir`, and the four judge flags only when you switch the judge on (see [Risk judge](#risk-judge)).
 
 The default is `http://127.0.0.1:8765`. `KAFKA_SRE_VERIFIER_URL` replaces it and must be `http` on `127.0.0.1`, `localhost`, or `::1`, with no user, password, or path. `KAFKA_SRE_VERIFIER_TIMEOUT_MS` is the wait, from 50 to 30000, default 3000. An empty value leaves the default. A URL that is not loopback is not called.
 
@@ -169,11 +169,14 @@ Only regular files ending in `.md`, `.yaml`, or `.yml` are copied, each at most 
   "overlay": {
     "runbooks": true,
     "skills": []
+  },
+  "riskJudge": {
+    "enabled": false
   }
 }
 ```
 
-A missing file means that default. A file that cannot be read, is not valid JSON, or has an unknown key stops the launcher with exit 1 and one line on stderr. So does a skill name that is bad, repeated, shipped with the repo, or has no `skills/<name>/SKILL.md` file.
+A missing file means that default. A file that cannot be read, is not valid JSON, or has an unknown key stops the launcher with exit 1 and one line on stderr. The `riskJudge` key is the optional second opinion described in [Risk judge](#risk-judge). So does a skill name that is bad, repeated, shipped with the repo, or has no `skills/<name>/SKILL.md` file.
 
 When nothing is staged (no runbooks, no skills), the launcher leaves no stage behind and leaves `--overlay-dir` out. The service then answers `verifier:rule/kb-not-loaded`.
 
@@ -191,7 +194,7 @@ It stages the overlay, checks the config and the URL, prints one JSON line, and 
 {"command":"uvx","args":["--from","git+https://github.com/aywengo/kafka-sre-verifier-mcp@8f4e6d3498874d6a8b75b44325dadf53875b435b","kafka-sre-verifier-mcp","--transport","http","--host","127.0.0.1","--port","8765","--overlay-dir",".state/verifier-overlay"]}
 ```
 
-Stderr says how many files were staged and how many were skipped. Without a runbook or skill, the line has no `--overlay-dir`.
+Stderr says how many files were staged and how many were skipped. Without a runbook or skill, the line has no `--overlay-dir`. With the risk judge off, the line is the one above and nothing about the judge is added.
 
 A record keeps its source relative to the overlay: `runbooks/isr-shrink.md` or `skills/<name>/SKILL.md`. A runbook may start with front matter. All keys are optional:
 
@@ -214,7 +217,56 @@ What does not:
 - Any local process that can reach the loopback port can read overlay text.
 - The service scans overlay files for credentials as a safety net. Credentials do not belong in runbooks.
 - A lookup result is a tool result, so it goes to whatever model drives the session. Pi with a local model keeps it on this machine. Claude Code runs a hosted model, and Pi or OpenCode may be pointed at a hosted one, so an overlay record that a lookup returns, and a `--cite` report the agent reads, leave the machine with the conversation, the same as a runbook the agent opens from `runbooks/`. Use Pi with a local model when runbooks must not leave.
-- The service does not ship the public knowledge bundle. The launcher passes only `--overlay-dir`. A public bundle is served only when you start the service by hand with `--bundle-dir`.
+- The service does not ship the public knowledge bundle. The launcher passes no `--bundle-dir`. A public bundle is served only when you start the service by hand with `--bundle-dir`.
+
+## Risk judge
+
+The risk judge is an optional second opinion on a high-impact proposal that the deterministic checks already passed. A model that you run on this machine reads the proposal and says `pass`, `warn` or `escalate`. It is off by default. The harness starts no model and ships none: you point it at an OpenAI-compatible endpoint that you already run.
+
+One switch in `config/verifier.json` turns it on, for both the launcher and the harness client. There is no environment variable and no command-line flag for it.
+
+```json
+{
+  "riskJudge": {
+    "enabled": true,
+    "url": "http://127.0.0.1:8081/v1",
+    "model": "judge-model",
+    "timeoutMs": 2000
+  }
+}
+```
+
+- `enabled` is required and must be `true` or `false`. A missing file, a missing `riskJudge` key, or `false` means off.
+- `url` and `model` are required when `enabled` is `true`. The URL must be `http` on exactly `127.0.0.1`, `localhost` or `[::1]`, with an optional port from 1 to 65535 and optional path segments of letters, digits, `.`, `_`, `~` and `-`. A query, a fragment, user information, whitespace, a `.` or `..` segment, `https` and anything over 2048 characters are refused. The model matches `^[A-Za-z0-9][A-Za-z0-9._:/@+-]{0,199}$`. The endpoint must be on this machine.
+- `timeoutMs` is the judge's budget, an integer from 50 to 30000, default 2000.
+- `url`, `model` and `timeoutMs` are checked whenever they are present, also when `enabled` is `false`. An error line never repeats the URL or the model.
+- A file that cannot be read or parsed stops the launcher. It never reads as "off" for someone who switched the judge on.
+
+With the judge on, the launcher adds `--enable-risk-judge --judge-url <url> --judge-model <model> --judge-timeout-ms <n>` after the overlay argument. The line from `--print` ends like this:
+
+```json
+{"command":"uvx","args":["--from","git+https://github.com/aywengo/kafka-sre-verifier-mcp@8f4e6d3498874d6a8b75b44325dadf53875b435b","kafka-sre-verifier-mcp","--transport","http","--host","127.0.0.1","--port","8765","--enable-risk-judge","--judge-url","http://127.0.0.1:8081/v1","--judge-model","judge-model","--judge-timeout-ms","2000"]}
+```
+
+The bridge (`scripts/verifier-mcp.mjs`) gives `evaluate_risk` the same `timeoutMs` as its extra wait when the file is readable and the judge is on, and the default otherwise. It never turns anything on.
+
+`src/risk-judge.mjs` asks only when all of these hold: the judge is on, the gate word is `allow` or `ask`, the deterministic result is a strict pass for the same gate (no violation, claim not `unverified`, not quarantined, no failure mode, no write authority, and not itself an `evaluate_risk` answer), and the proposal is high impact. Read-only advice with no `action_id` and no `steps` on the proposal gate is the only low-impact case, as in the contract. Otherwise it makes no request. A `block`, `deny` or `redirect` never reaches the judge. A proposal that is outside the published shape, holds `;`, `&`, `|`, a backtick, `<`, `>`, `$`, a carriage return, a line feed, a synthetic secret marker or a PEM header, or holds a credential shape is not sent either, and counts as a concern.
+
+What the judge is sent, by the service: the proposal, the context and the gate, as data it is told not to obey. It is never sent the deterministic result, the ontology pin, a credential or anything from the environment. The judge's rationale is text a model wrote. The harness keeps it only as data to show, after `scrubText`, and never writes it to the audit log.
+
+How the answer changes the gate word:
+
+| Gate word | Judge `pass` | Judge `warn` | Judge `escalate`, or no answer |
+| --- | --- | --- | --- |
+| `allow` | `allow` | `allow` | `ask` |
+| `ask` | `ask` | `ask` | `ask` |
+| `deny` | `deny` | `deny` | `deny` |
+| `redirect` | `redirect` | `redirect` | `redirect` |
+| `block` | `block` | `block` | `block` |
+
+A warning stays a warning. A judge that cannot answer (unreachable, too slow, an answer the service refuses, or a service started without a judge) is a concern, because you asked for a review, so `allow` becomes `ask`. The review can raise `allow` to `ask` and nothing else. It cannot lower any word, and an unknown word comes back as `block`. No reply of `evaluate_risk` permits execution.
+
+The command hooks (Claude Code, Pi, the OpenCode shims) and `gate` never call the judge, and no existing flow does. `applyJudgeToGate` and `judgeAuditFields` are there for the GitOps proposal mode that comes next.
 
 ## Evidence labels
 

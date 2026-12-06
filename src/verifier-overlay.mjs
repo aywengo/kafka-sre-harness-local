@@ -9,10 +9,11 @@ import { constants } from "node:fs";
 import { chmod, lstat, mkdir, open, readdir, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { PROTECTED_SKILLS } from "./memory.mjs";
+import { CONFIG_FILE, DEFAULT_RISK_JUDGE, parseRiskJudgeConfig } from "./risk-judge-config.mjs";
 import { VERIFIER_COMMIT, relativeSourcePath, resolveVerifierUrl } from "./verifier.mjs";
 
 export const STAGE_DIR = ".state/verifier-overlay";
-export const CONFIG_FILE = "config/verifier.json";
+export { CONFIG_FILE };
 export const MAX_FILE_BYTES = 262144;
 export const MAX_DEPTH = 8;
 export const NAME_RULE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$/;
@@ -25,12 +26,7 @@ function plain(value) {
   return Boolean(value) && typeof value === "object" && !Array.isArray(value);
 }
 
-// Checks the parsed shape. Returns { runbooks, skills } or throws one short line.
-export function parseOverlayConfig(value) {
-  if (!plain(value)) throw new Error(`${CONFIG_FILE} must be a JSON object.`);
-  for (const key of Object.keys(value)) {
-    if (key !== "overlay") throw new Error(`${CONFIG_FILE} has an unknown key: ${key}.`);
-  }
+function parseOverlaySection(value) {
   if (value.overlay === undefined) return { runbooks: true, skills: [] };
   if (!plain(value.overlay)) throw new Error(`${CONFIG_FILE} overlay must be an object.`);
   for (const key of Object.keys(value.overlay)) {
@@ -50,14 +46,32 @@ export function parseOverlayConfig(value) {
   return { runbooks, skills: [...skills] };
 }
 
-// A missing file means the defaults. A file that cannot be read or parsed is an error.
-export async function loadOverlayConfig(root) {
+// The whole file: the overlay and the risk judge switch. Returns
+// { overlay, riskJudge } or throws one short line.
+export function parseVerifierConfig(value) {
+  if (!plain(value)) throw new Error(`${CONFIG_FILE} must be a JSON object.`);
+  for (const key of Object.keys(value)) {
+    if (key !== "overlay" && key !== "riskJudge") throw new Error(`${CONFIG_FILE} has an unknown key: ${key}.`);
+  }
+  return { overlay: parseOverlaySection(value), riskJudge: parseRiskJudgeConfig(value.riskJudge) };
+}
+
+// Checks the parsed shape. Returns { runbooks, skills } or throws one short line.
+// A riskJudge key is checked too, and is not part of the result.
+export function parseOverlayConfig(value) {
+  return parseVerifierConfig(value).overlay;
+}
+
+// A missing file means the defaults (the judge is off). A file that cannot be
+// read or parsed is an error, so it never reads as "off" for an operator who
+// switched the judge on.
+export async function loadVerifierConfig(root) {
   const file = path.join(root, CONFIG_FILE);
   let text;
   try {
     text = await readFile(file, "utf8");
   } catch (error) {
-    if (error?.code === "ENOENT") return { runbooks: true, skills: [] };
+    if (error?.code === "ENOENT") return parseVerifierConfig({});
     throw new Error(`${CONFIG_FILE} could not be read.`);
   }
   let parsed;
@@ -66,7 +80,11 @@ export async function loadOverlayConfig(root) {
   } catch {
     throw new Error(`${CONFIG_FILE} is not valid JSON.`);
   }
-  return parseOverlayConfig(parsed);
+  return parseVerifierConfig(parsed);
+}
+
+export async function loadOverlayConfig(root) {
+  return (await loadVerifierConfig(root)).overlay;
 }
 
 async function statOrNull(file) {
@@ -198,8 +216,10 @@ export async function stageOverlay(root, config = DEFAULT_OVERLAY_CONFIG) {
 
 // The command that starts the pinned service. The host is only ever loopback,
 // taken from the verifier URL the harness itself accepts. No option, flag or
-// variable names another bind address. The overlay path stays relative.
-export function verifierLaunch({ env = process.env, overlayDir = null, port } = {}) {
+// variable names another bind address. The overlay path stays relative. The
+// judge flags are added only for a riskJudge that is enabled, and the same
+// rules that read the config are applied again before they are written.
+export function verifierLaunch({ env = process.env, overlayDir = null, port, riskJudge = DEFAULT_RISK_JUDGE } = {}) {
   const url = resolveVerifierUrl({ baseUrl: env.KAFKA_SRE_VERIFIER_URL ?? "" });
   if (!url) throw new Error("KAFKA_SRE_VERIFIER_URL must be http on 127.0.0.1, localhost or ::1, with no path or user information.");
   const bare = url.hostname.startsWith("[") ? url.hostname.slice(1, -1) : url.hostname;
@@ -221,6 +241,10 @@ export function verifierLaunch({ env = process.env, overlayDir = null, port } = 
   if (overlayDir !== null) {
     if (typeof overlayDir !== "string" || !relativeSourcePath(overlayDir)) throw new Error("The overlay path must be relative.");
     args.push("--overlay-dir", overlayDir);
+  }
+  const judge = parseRiskJudgeConfig(riskJudge);
+  if (judge.enabled) {
+    args.push("--enable-risk-judge", "--judge-url", judge.url, "--judge-model", judge.model, "--judge-timeout-ms", String(judge.timeoutMs));
   }
   return { command: "uvx", args };
 }

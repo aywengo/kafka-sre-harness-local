@@ -1746,6 +1746,13 @@ const RISK_CONTEXT = {
   }, ["name", "value"])),
 };
 
+// True when proposal and context fit the published shape. The context may be
+// left out. The risk-judge hook uses this before it sends anything.
+export function riskInputsFit(proposal, context) {
+  return riskClosed(proposal, RISK_PROPOSAL, ["kind", "summary"])
+    && (context === undefined || riskClosed(context, RISK_CONTEXT));
+}
+
 function riskArgumentProblem(args) {
   if (!riskPlain(args)) return "MCP tool evaluate_risk takes an object of arguments.";
   const given = args.deterministic_result;
