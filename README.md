@@ -26,7 +26,7 @@ Three, and only these: **Pi**, **Claude Code**, and **OpenCode**. This is a safe
 
 | Harness | Skills | Write gate |
 | --- | --- | --- |
-| [Pi](https://pi.dev) | `.pi/skills` | **Enforced.** `.pi/extensions/write-gate.js` checks every shell command and MCP call before it runs. `ask` environments prompt you. |
+| [Pi](https://pi.dev) | `.pi/skills` | **Enforced.** `.pi/extensions/write-gate.js` checks every shell command and MCP call before it runs. `ask` environments prompt you. Pi's own `edit` and `write`, and any tool the gate does not know, prompt you with the file path and are refused when there is no UI; `read`, `grep`, `find` and `ls` run. |
 | Claude Code | `.claude/skills` | **Enforced.** A `PreToolUse` hook (`.claude/settings.json`, `scripts/claude-gate.mjs`) runs the same policy on every Bash command and MCP call, and fails closed if it cannot decide. `ask` environments prompt you. |
 | OpenCode | `.claude/skills` | **Advisory only.** The skills and `AGENTS.md` tell it to run `node src/cli.mjs gate` first, but nothing stops it. Use it for reads, on `read-only` environments, until a blocking hook is added. |
 
