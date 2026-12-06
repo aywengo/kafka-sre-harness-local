@@ -222,7 +222,10 @@ function kafkaInlineConfigs(argv) {
   if (raws.length === 0) return { checks: [], broken: false };
   const config = {};
   for (const raw of raws) {
-    const parts = typeof raw === "string" && raw !== "--" && !raw.startsWith("-") ? splitPairs(raw) : null;
+    // kafka-topics takes one key=value per --config and the value may hold commas.
+    // kafka-configs takes a comma separated list, with brackets around a list value.
+    const readable = typeof raw === "string" && raw !== "--" && !raw.startsWith("-");
+    const parts = !readable ? null : tool === "kafka-topics" ? [raw] : splitPairs(raw);
     if (!parts) return { checks: [], broken: true };
     for (const part of parts) {
       const eq = part.indexOf("=");

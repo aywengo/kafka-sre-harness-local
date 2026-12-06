@@ -67,6 +67,43 @@ test("scrubText catches the credential shapes and keeps ordinary text", () => {
   assert.equal(scrubText(null), "");
 });
 
+test("scrubText catches names that hold a credential word and values in quotes", () => {
+  assert.equal(scrubText("KAFKA_PASSWORD=hunter2"), "KAFKA_PASSWORD=[redacted]");
+  assert.equal(scrubText("AWS_SECRET_ACCESS_KEY=abc"), "AWS_SECRET_ACCESS_KEY=[redacted]");
+  assert.equal(scrubText("secretKey=abc"), "secretKey=[redacted]");
+  assert.equal(scrubText("clientSecretValue: abc"), "clientSecretValue: [redacted]");
+  assert.equal(scrubText('password: "hunter two"'), "password: [redacted]");
+  assert.equal(scrubText("password: 'hunter two' next"), "password: [redacted] next");
+  assert.equal(scrubText("kubectl --password 'hunter two' get pods"), "kubectl --password [redacted] get pods");
+  assert.equal(scrubText('kubectl --token="hunter two" get pods'), "kubectl --token=[redacted] get pods");
+  for (const text of ["hunter two", "two'", "two\""]) {
+    assert.equal(scrubText(`password: "hunter two" --password 'hunter two'`).includes(text), false, text);
+  }
+  for (const control of ["retention.ms=86400000", "kubectl get pods -n kafka", "partitions: 3", "Ready=False"]) {
+    assert.equal(scrubText(control), control);
+  }
+});
+
+test("the scrub and the flag check stay fast on hostile text of 100,000 characters", () => {
+  const n = 100000;
+  const inputs = {
+    "--token and spaces": "--token" + " ".repeat(n),
+    "--token repeated": " --" + "token".repeat(n / 5),
+    "password and spaces": "password" + " ".repeat(n),
+    "authorization and spaces": "authorization" + " ".repeat(n),
+    "PEM with no END": "-----BEGIN A-----" + "x".repeat(n),
+    "https and a run": "https://" + "a".repeat(n),
+  };
+  for (const [name, text] of Object.entries(inputs)) {
+    for (const [fn, run] of [["scrubText", scrubText], ["holdsCredentialFlag", holdsCredentialFlag]]) {
+      const started = performance.now();
+      run(text);
+      const ms = performance.now() - started;
+      assert.ok(ms < 500, `${fn} took ${Math.round(ms)} ms on ${name}`);
+    }
+  }
+});
+
 test("scrubText keeps everything redactSecrets removes, so scrubBundle behaves as before", () => {
   const dirty = `a xoxb-12345-abc b -----BEGIN PRIVATE KEY-----\nabc\n-----END PRIVATE KEY----- --token=${COND}`;
   assert.equal(scrubText(dirty).includes("xoxb-12345-abc"), false);

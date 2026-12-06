@@ -88,7 +88,7 @@ The read-only check sentence is written by the harness, not by the model and not
 
 If the model does not answer the retry (down, timeout, empty), the first answer stays, with its block already replaced by the paragraph above.
 
-The checker sees code fences, backticked text that starts with `kubectl`, `oc`, `helm`, or `kafka-*`, and a command line that starts with one of them, also when the line is indented, block-quoted, a list item, or behind `sudo`, `env`, a `VAR=value` assignment or a path. A command in the middle of a sentence, in HTML or in bold, and a manifest or config written as prose with no fence, are not seen. A key or command written in running prose is not seen, as before this feature. So the retry is judged like this:
+The checker sees code fences, backticked text that starts with `kubectl`, `oc`, `helm`, or `kafka-*`, and a command line that starts with one of them, also when the line is indented, block-quoted, a list item, or behind a plain `sudo`, `env`, a `VAR=value` assignment or a path. A command behind a `sudo` option with its own value (`sudo -u root kubectl get pods`) is not seen, and a line that starts with `# ` is skipped as a comment. A command in the middle of a sentence, in HTML or in bold, and a manifest or config written as prose with no fence, are not seen. A key or command written in running prose is not seen, as before this feature. So the retry is judged like this:
 
 - The new answer has at least one check and every check passes: `repaired`.
 - The new answer has at least one failing check: it is retried again, or it fails closed.

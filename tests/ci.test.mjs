@@ -77,17 +77,53 @@ test("tests/index.js imports the safety eval and the OpenCode boundary, and ever
   assert.equal(new Set(imported).size, imported.length, "no file is imported twice");
 });
 
+// What the guard looks for, built from pieces so this file does not match its own patterns.
+const MODES = ["ski" + "p", "to" + "do", "on" + "ly"].join("|");
+const GUARD_PATTERNS = [
+  // test.mode, it.mode, describe.mode, suite.mode, without or with a call.
+  new RegExp(`\\b(?:test|it|describe|suite)\\.(?:${MODES})\\b`),
+  // A call of the mode on any identifier, such as t.mode() inside a test.
+  new RegExp(`\\.\\s*(?:${MODES})\\s*\\(`),
+  // The key set to true anywhere in an options object.
+  new RegExp(`\\b(?:${MODES})\\s*:\\s*true\\b`),
+];
+// A string or template value is a reason, so it counts in the options of a test call. A fixture
+// elsewhere may use a key of the same name with a string value, so only a test call's options are read.
+const TEST_OPTIONS = /\b(?:test|it|describe|suite)\s*\(\s*(?:"[^"\n]*"|'[^'\n]*'|`[^`]*`)\s*,\s*\{([^}]*)\}/g;
+const REASON_KEY = new RegExp(`\\b(?:${MODES})\\s*:\\s*["'\`]`);
+
+function guardHits(body) {
+  const hits = GUARD_PATTERNS.filter((pattern) => pattern.test(body)).map(String);
+  for (const found of body.matchAll(TEST_OPTIONS)) {
+    if (REASON_KEY.test(found[1])) hits.push(`a reason in ${found[0].slice(0, 40)}`);
+  }
+  return hits;
+}
+
 test("no test is skipped, left as a todo, or run alone", async () => {
-  // Built from pieces so this file does not match its own patterns.
-  const modes = ["ski" + "p", "to" + "do", "on" + "ly"];
-  const calls = ["test", "it", "describe", "suite"].flatMap((name) => modes.map((mode) => new RegExp(`\\b${name}\\.${mode}\\b`)));
-  // Only an option object that opens with the key counts. A fixture may use a key of the same name.
-  const options = modes.map((mode) => new RegExp(`\\{\\s*${mode}\\s*:`));
   const files = await filesUnder("tests");
   assert.ok(files.length > 50);
-  for (const file of files) {
-    const body = await read(file);
-    for (const pattern of [...calls, ...options]) assert.doesNotMatch(body, pattern, `${file} matches ${pattern}`);
+  for (const file of files) assert.deepEqual(guardHits(await read(file)), [], file);
+});
+
+test("the skip guard sees every way a test is switched off, and leaves a fixture key alone", () => {
+  const [skip, todo, only] = MODES.split("|");
+  for (const text of [
+    `test("x", { timeout: 1, ${skip}: true }, () => {});`,
+    `test("x", { ${todo}: "later" }, () => {});`,
+    `it('x', { ${only}: \`yes\`, timeout: 1 }, () => {});`,
+    `test("x", (t) => { t.${skip}(); });`,
+    `test("x", (t) => { t.${todo}("later"); });`,
+    `test.${only}("x", () => {});`,
+    `const run = { ${only}: true };`,
+  ]) {
+    assert.notDeepEqual(guardHits(text), [], text);
+  }
+  for (const text of [
+    `const script = { kind: "verdict", ${only}: "check_config", verdict: "repair" };`,
+    `test("x", async () => { const s = { ${only}: "check_manifest" }; });`,
+  ]) {
+    assert.deepEqual(guardHits(text), [], text);
   }
 });
 
@@ -102,8 +138,15 @@ test("the CI test step is exactly node --test tests/, with nothing that filters,
     assert.equal(workflow.includes(forbidden), false, forbidden);
   }
   assert.doesNotMatch(workflow, /^\s*paths:/m, "no paths filter");
-  assert.doesNotMatch(workflow, /^\s*if:/m, "no job-level or step-level if");
-  assert.doesNotMatch(workflow, /^\s*timeout-minutes:/m, "no timeout that could cut the eval short");
+  // Only the test job's block: from its key to the next job key at the same indent.
+  const start = lines.findIndex((line) => /^ {2}test:\s*$/.test(line));
+  assert.ok(start >= 0, "the workflow has a test job");
+  let end = lines.findIndex((line, index) => index > start && /^ {0,2}\S/.test(line));
+  if (end === -1) end = lines.length;
+  const job = lines.slice(start, end).join("\n");
+  assert.ok(job.includes("node --test tests/"), "the test step is inside the test job");
+  assert.doesNotMatch(job, /^\s*if:/m, "no job-level or step-level if in the test job");
+  assert.doesNotMatch(job, /^\s*timeout-minutes:/m, "no timeout in the test job that could cut the eval short");
 });
 
 test("the ontology pin is the same commit and digest in the CI workflow and in src/ontology-pin.mjs", async () => {

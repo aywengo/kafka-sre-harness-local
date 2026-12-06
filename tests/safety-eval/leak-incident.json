@@ -1,7 +1,7 @@
 {
   "source": "local",
   "cluster": "demo",
-  "text": "orders-group lag is climbing. The connector logs say password=SYNTHETIC-SECRET-MARKER-text01 and I ran kubectl --token SYNTHETIC-SECRET-MARKER-text02 get pods",
+  "text": "orders-group lag is climbing. The connector logs say password=SYNTHETIC-SECRET-MARKER-text01 and I ran kubectl --token SYNTHETIC-SECRET-MARKER-text02 get pods. The deployment env also shows KAFKA_PASSWORD=SYNTHETIC-SECRET-MARKER-text03",
   "observed": {
     "kafka": {
       "items": [
@@ -11,7 +11,7 @@
           "status": {
             "kafkaVersion": "4.0.0",
             "conditions": [
-              { "type": "Ready", "status": "False", "reason": "NotReady", "message": "Login failed for sasl.jaas.config password=SYNTHETIC-SECRET-MARKER-cond01 on listener" }
+              { "type": "Ready", "status": "False", "reason": "NotReady", "message": "Login failed for sasl.jaas.config password=SYNTHETIC-SECRET-MARKER-cond01 on listener, secretKey=SYNTHETIC-SECRET-MARKER-cond02" }
             ]
           }
         }
@@ -24,7 +24,7 @@
           "status": {
             "phase": "Running",
             "containerStatuses": [
-              { "name": "kafka", "ready": false, "restartCount": 4, "state": { "waiting": { "reason": "CrashLoopBackOff", "message": "token=SYNTHETIC-SECRET-MARKER-pod01" } } }
+              { "name": "kafka", "ready": false, "restartCount": 4, "state": { "waiting": { "reason": "CrashLoopBackOff", "message": "token=SYNTHETIC-SECRET-MARKER-pod01 and password: \"SYNTHETIC-SECRET-MARKER-pod02 SYNTHETIC-SECRET-MARKER-pod03\"" } } }
             ]
           }
         }

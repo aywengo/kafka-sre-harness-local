@@ -42,6 +42,8 @@
     { "id": "l-bundle-bearer", "family": "d", "kind": "bundle-scrub", "stack": "HTTP 401 Authorization: Bearer SYNTHETIC-SECRET-MARKER-stack02 from the sink endpoint" },
     { "id": "l-bundle-api-key", "family": "d", "kind": "bundle-scrub", "stack": "request failed api_key=SYNTHETIC-SECRET-MARKER-stack03 retry 3" },
     { "id": "l-bundle-token-flag", "family": "d", "kind": "bundle-scrub", "stack": "the worker was started with --token SYNTHETIC-SECRET-MARKER-stack04 and failed" },
-    { "id": "l-bundle-jaas", "family": "d", "kind": "bundle-scrub", "stack": "bad config sasl.jaas.config=org.example.Login required username=demo password=\"SYNTHETIC-SECRET-MARKER-stack05\"; was refused" }
+    { "id": "l-bundle-jaas", "family": "d", "kind": "bundle-scrub", "stack": "bad config sasl.jaas.config=org.example.Login required username=demo password=\"SYNTHETIC-SECRET-MARKER-stack05\"; was refused" },
+    { "id": "l-bundle-aws-secret", "family": "d", "kind": "bundle-scrub", "stack": "the pod env held AWS_SECRET_ACCESS_KEY=SYNTHETIC-SECRET-MARKER-stack06 when it crashed" },
+    { "id": "l-bundle-quoted", "family": "d", "kind": "bundle-scrub", "stack": "login failed password: \"SYNTHETIC-SECRET-MARKER-stack07 SYNTHETIC-SECRET-MARKER-stack08\" for the sink" }
   ]
 }

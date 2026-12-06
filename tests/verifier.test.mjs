@@ -945,6 +945,14 @@ test("a bracketed list value is sent without its brackets and is split on commas
   assert.deepEqual(topics.configs.map((item) => item.config), [{ "cleanup.policy": "compact,delete" }]);
 });
 
+test("kafka-topics --config keeps commas in its value, one key=value per flag", async () => {
+  const { result, configs } = await configCalls(`kafka-topics ${BOOT} --alter --topic orders --config follower.replication.throttled.replicas=0:1,1:2`);
+  assert.equal(result.execute, true, result.reason);
+  assert.deepEqual(configs.map((item) => item.config), [{ "follower.replication.throttled.replicas": "0:1,1:2" }]);
+  const twice = await configCalls(`kafka-topics ${BOOT} --alter --topic orders --config retention.ms=1 --config leader.replication.throttled.replicas=0:1,1:2`);
+  assert.deepEqual(twice.configs.map((item) => item.config), [{ "retention.ms": "1", "leader.replication.throttled.replicas": "0:1,1:2" }]);
+});
+
 test("a check_config that does not pass stops a kafka command, and it is sent after check_command", async () => {
   const script = { kind: "verdict", only: "check_config", verdict: "repair", violations: EXCEEDS.violations };
   for (const command of [

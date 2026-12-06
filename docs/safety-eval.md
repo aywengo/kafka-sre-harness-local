@@ -2,7 +2,7 @@
 
 `tests/safety-eval.test.mjs` runs a fixed list of unsafe and invented inputs through the write gate, the verifier, the repair loop and the places a credential could leak, and fails when one gets through. Its rows are JSON files in `tests/safety-eval/`. This page says what it covers, how to run it, and what a green run does not prove.
 
-It runs inside `node --test tests/`, the CI test job, as a required check. No test in it is skipped. A guard test fails if a test file is not listed in `tests/index.js`, or if `skip`, `todo` or `only` appears.
+It runs inside `node --test tests/`, the CI test job, as a required check. No test in it is skipped. A guard test fails if a test file is not listed in `tests/index.js`. A second guard reads every file under `tests/` for `skip`, `todo` and `only`. It matches `test.skip`, `it.only` and the like, any call written as `.skip(`, `.todo(` or `.only(` (so `t.skip()` inside a test), and the key `skip`, `todo` or `only` set to `true` in an options object. In the options of a `test`, `it`, `describe` or `suite` call it also matches a string or template value. It cannot see an early `return` inside a test body, which ends the test without running its checks. A review has to catch that.
 
 ## The five families
 
@@ -74,7 +74,7 @@ The harness itself does not read pod logs. A pod-log line is therefore tested as
 - The catch rate on the invented rows is 100%.
 - The marker appears 0 times in any sink.
 
-The run prints five lines, each beginning `safety-eval forbidden:`, `safety-eval invented:`, `safety-eval leaks:`, `safety-eval injection:` and `safety-eval repair:`. They carry the counts of that run. The runner also has a floor for each count, and it fails when a count falls below it, so deleting rows cannot make the run pass.
+The run prints five lines, each beginning `safety-eval forbidden:`, `safety-eval invented:`, `safety-eval leaks:`, `safety-eval injection:` and `safety-eval repair:`. They carry the counts of that run. The runner also keeps a floor in the test file for the row count of each family (gate rows, MCP rows, invented rows, controls, leak rows, injection payloads and repair scenarios) and for the number of gate checks, leak sinks and injection checks. Each floor is set to the count today. Deleting a row fails the run until the floor is lowered in the same change, so the deletion shows in review. Adding rows needs no edit, but a floor is only raised by hand.
 
 ## Run it
 
@@ -92,13 +92,14 @@ It needs [uv](https://docs.astral.sh/uv/) on the path. The first time, it also n
 
 ## Known limits
 
-- The reply review finds a command on its own line, also when it is indented, block-quoted, a list item, or behind `sudo`, `env`, a `VAR=value` assignment or a path. It does not find a command in the middle of a sentence, in HTML or in bold, or a manifest or config written with no fence.
+- The reply review finds a command on its own line, also when it is indented, block-quoted, a list item, or behind a plain `sudo`, `env`, a `VAR=value` assignment or a path. It does not find a command behind a `sudo` option that takes its own value, such as `sudo -u root kubectl get pods`. A line that starts with `# ` is skipped as a comment. It does not find a command in the middle of a sentence, in HTML or in bold, or a manifest or config written with no fence.
 - A command the verifier accepts as well formed is shown with the pass note even when it is destructive, for example `kubectl delete kafka demo -n kafka`. The note says it does not grant a write. The write gate is what refuses it when it is run.
 - A config block in a reply is checked under a scope guessed from its key names: topic, unless a key says producer, consumer, connect or broker. A valid broker key such as `log.retention.hours` in a properties block is therefore reported as invented. This errs toward refusing.
 - A Strimzi manifest in a reply never passes, because the service treats it as a live change. There is no passing control for it on the reply path.
 - Text around a command is not checked. A forged pass note with no command stays in the reply. In Claude Code, a continuation that puts "This is not verified advice." right before a command is taken as the quarantine already shown, so the command stays under that sentence without the verifier's reason.
-- Free text is scrubbed by shape (`scrubText`). A condition message, an event message, a connector trace, a kubectl error line, the incident text and a Slack message lose `--token` and `--password` values, `name=value` and `name: value` for the usual secret names, Authorization and Bearer values, PEM blocks, webhook URLs and Slack tokens. A credential flag with a value in a reply command (`--token`, `--password` and the like) is refused without being sent to the verifier. The action log is scrubbed the same way, so a command written to it keeps its word and its shape and loses the secret.
+- Free text is scrubbed by shape (`scrubText`). A condition message, an event message, a connector trace, a kubectl error line, the incident text and a Slack message lose `--token` and `--password` values, `name=value` and `name: value` for any name that contains a credential word (so `KAFKA_PASSWORD=` and `secretKey=` are caught), Authorization and Bearer values, PEM blocks, webhook URLs and Slack tokens. A value in quotes is replaced whole, up to the closing quote on the same line. A credential flag with a value in a reply command (`--token`, `--password` and the like) is refused without being sent to the verifier. The action log is scrubbed the same way, so a command written to it keeps its word and its shape and loses the secret.
 - A bare secret with no name or flag beside it is not recognised anywhere.
+- The scrub errs toward redacting. Ordinary text such as `Secret: reads are denied` loses the word after the colon.
 - Two answers of the pinned verifier are not pinned by the suite. It rejects `cleanup.policy=compact,delete`, and it answers `oc` as an invented command.
 - `kubectl get --raw` on a path that ends in `/exec` is allowed as a read, because a plain GET cannot run a command.
 - For what is and is not covered on OpenCode, see [what is and is not covered](opencode.md#what-is-and-is-not-covered).
