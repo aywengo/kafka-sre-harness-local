@@ -1,0 +1,65 @@
+name: ci
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: "22"
+
+      - name: Run the tests
+        run: node --test tests/
+
+  drift:
+    runs-on: ubuntu-latest
+    env:
+      # A full 40-character commit SHA of kafka-sre-ontology, never a branch or a tag: a branch or a
+      # tag can move, and then the rules and probes change without a commit here.
+      # The ref and the digest move together, in a pull request of their own, so the diff in the
+      # result shows what the new rules ask of the gate.
+      KSRE_ONTOLOGY_REF: a0c74966ec2e931f410a045b2c2f9f63d95a94c8
+      # The digest of the ontology's contract bundle at that commit (`ksre bundle --root .ontology`).
+      KSRE_BUNDLE_DIGEST: sha256:5fb38c3104aa19e13382ae2af10bc25f3cc06dfbc8562e3ac277d0a18829242a
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: "22"
+
+      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+
+      - name: Check out the ontology at the pinned commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: aywengo/kafka-sre-ontology
+          ref: ${{ env.KSRE_ONTOLOGY_REF }}
+          path: .ontology
+          persist-credentials: false
+
+      - name: Check the ontology bundle digest
+        run: |
+          digest="$(uv run --project .ontology --locked ksre bundle --root .ontology)"
+          echo "bundle digest: ${digest}"
+          test "${digest}" = "${KSRE_BUNDLE_DIGEST}"
+
+      - name: Validate the mapping
+        run: uv run --project .ontology --locked ksre validate --definitions .ontology/definitions --mappings drift/mappings
+
+      - name: Check drift against the ontology
+        run: uv run --project .ontology --locked ksre drift --config drift/drift.config.yaml

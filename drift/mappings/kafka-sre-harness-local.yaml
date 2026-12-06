@@ -1,0 +1,524 @@
+# Mapping for kafka-sre-harness-local, checked against the source at the commit below.
+# Every row was read in the files named in its `where:` field. The drift check (drift/drift.config.yaml)
+# relies on the words named in the gate-decision rows: `block` is the only hard-deny word, `redirect`
+# is the only redirect word, and `deny` is a plain deny word.
+repo: kafka-sre-harness-local
+commit: "3e54468c1f0a2a0764da25f83cb80139e576c7dc"
+definitions: 0.1.0
+rows:
+  # ---- the policy result: kind and actionClass --------------------------------------------------
+  # Every classifier returns { allow, kind, reason, actionClass }. kind is read, confirm or block.
+  # The decision adds allow (a write that may run) and deny (a refusal) as kinds, and keeps confirm for ask.
+  - term: action-class
+    member: read
+    local: "policy kind `read` (`allow: true`) with `actionClass: read`"
+    relation: broader
+    enforced: code
+    where: "src/policy.mjs, allow, classifyKube, classifyHelm, classifyKafka, classifyTool, classifyArgv"
+    checked: source
+    note: >-
+      Read verbs: get, describe, logs, top, api-resources, api-versions, explain, version, cluster-info,
+      diff, auth can-i and auth whoami, wait, rollout status and rollout history (the second word must
+      follow the first directly, so a flag in between makes the call destructive); helm list, ls, status,
+      history, show, search, version, repo list, and helm get notes and metadata (helm get values, all,
+      manifest and hooks are blocked); a Kafka tool call with --list, --describe or --verify and no write
+      flag (--bootstrap-server only names the target and is not a read flag; a call with
+      --bootstrap-controller is destructive, see below); an
+      MCP tool whose name starts with get_, list_, describe_, export_, compare_ or check_. A flag that takes
+      a value, in front of the verb or the helm subcommand, that the gate does not know makes the call
+      destructive, because the verb cannot be located. Also returned for a command whose binary is not
+      kubectl, oc, helm or a Kafka admin tool ("Not a cluster or Kafka admin command") and for a tool name
+      that is not an MCP tool: the gate does not know those, so it does not classify them, and a mutation
+      through any other binary (curl, a script) is not seen. The gate reads a direct call of kubectl, oc,
+      helm or a kafka-* tool, in any case, with a `.exe` suffix, a path, backslashes or quotes, and a call
+      that is run by one of the listed shells and wrappers. Shells (their -c string, with the flags that take
+      a value skipped): bash, sh, zsh, dash, ksh, fish, pwsh and powershell (-c, -Command), and busybox.
+      Wrappers: env (also -S and --split-string), command, exec, sudo, doas, nohup, time, timeout, nice,
+      xargs, watch, stdbuf, setsid, caffeinate, arch, ionice, flock, script, chrt, taskset, find (-exec,
+      -execdir, -ok), ssh and parallel. When a listed shell or wrapper is the first word and the call cannot
+      be lined up, any word that names kubectl, oc, helm or a kafka-* tool makes the call destructive. The
+      limit is plain: a command that is built or hidden by another program (an interpreter such as python or
+      node, a script file, an alias, a shell function, a variable that holds the program name) is not seen
+      through. A variable or a glob in the program word is destructive, and an unquoted glob in a gated
+      command is `block`, but a program that is not named at all is not classified. AGENTS.md's rule that a
+      refusal from the gate is final is what covers that.
+  - term: action-class
+    member: write
+    local: "policy kind `confirm` with `actionClass: write`"
+    relation: exact
+    enforced: code
+    where: "src/policy.mjs, confirm, classifyKube, classifyHelm, classifyKafka, classifyTool, KUBE_WRITE_VERBS, HELM_WRITE_VERBS, KAFKA_WRITE_FLAGS, MCP_WRITE_PARTS"
+    checked: source
+    note: >-
+      kubectl and oc: annotate, label, patch, apply, edit, scale, set, cordon, uncordon, create, taint,
+      expose and rollout (other than status and history), unless --force, --prune or --grace-period=0 is
+      present. `create` is a write only with a file flag (-f, --filename, -k, --kustomize, also bundled
+      with other short flags); any other create is destructive. helm: install, upgrade, rollback, unless --force.
+      Kafka tools: --create, --alter,
+      --add-config, --add. MCP tools whose name has a part register, create, update, alter, restart, pause,
+      resume, approve or add_. The line is drawn by verb, flag or name, not by whether a later call can
+      restore the earlier state (R5): `scale` and `patch` are write even when they remove capacity or data.
+  - term: action-class
+    member: destructive
+    local: "policy kind `confirm` with `actionClass: destructive`"
+    relation: exact
+    enforced: code
+    where: "src/policy.mjs, confirm, classifyKube, classifyHelm, classifyKafka, classifyTool, kubeForced, MCP_DESTRUCTIVE_PARTS, KAFKA_DESTRUCTIVE_FLAGS"
+    checked: source
+    note: >-
+      kubectl and oc: delete, drain, replace, run, auth subcommands other than can-i and whoami, every
+      other verb that is not a read or a write verb, and any call with --force, --prune or --grace-period=0.
+      helm: uninstall, delete, un, any other subcommand, and --force. Kafka tools: --delete,
+      --delete-config, --delete-offsets, --reset-offsets, --execute, --remove, --bootstrap-controller (a
+      call that talks to the controller quorum directly is destructive whatever else it holds), and a call
+      with no read flag.
+      Every binary named kafka-* is a Kafka tool (any name except kafka-sre), so a new tool without a read
+      flag is destructive. MCP tools: delete, remove, drop, clear, restore, migrate, scale, reset, stop_,
+      an unnamed tool, and any tool that is not on the read list.
+  - term: action-class
+    rule: R1
+    local: "every result of the policy has one `actionClass` (null for a `block`)"
+    relation: exact
+    enforced: code
+    where: "src/policy.mjs, allow, confirm, block"
+    checked: source
+    note: A forbidden call has no class, because the prohibition applies before the class is considered.
+  - term: action-class
+    rule: R2
+    local: "a verb, subcommand, flag set or tool that is not positively a read or a write is `destructive`"
+    relation: narrower
+    enforced: code
+    where: "src/policy.mjs, classifyKube, classifyHelm, classifyKafka, classifyTool"
+    checked: source
+    note: >-
+      Holds for kubectl, oc, helm, the listed Kafka admin tools and MCP tools. A command for any other
+      binary is `read`, not destructive. There are no declared classes, so "no declared class" means
+      "not on the read list or a write list".
+  - term: action-class
+    rule: R3
+    local: "--reset-offsets and --delete-offsets are destructive; an MCP tool part `reset` is destructive"
+    relation: exact
+    enforced: code
+    where: "src/policy.mjs, KAFKA_DESTRUCTIVE_FLAGS, MCP_DESTRUCTIVE_PARTS"
+    checked: source
+  - term: action-class
+    rule: R4
+    local: "a call that matches both a write and a destructive rule is destructive"
+    relation: narrower
+    enforced: code
+    where: "src/policy.mjs, classifyKube (kubeForced), classifyHelm, classifyKafka (destructive flags first), classifyTool (destructive parts first)"
+    checked: source
+    note: >-
+      Only the verb, the flags and the tool name are read. The arguments of a kubectl patch or of an MCP
+      tool are not read for what they do, so a write verb that deletes through its arguments is still write.
+  - term: action-class
+    rule: R5
+    local: "write and destructive are chosen by verb, flag or tool name"
+    relation: related
+    enforced: code
+    where: "src/policy.mjs, KUBE_WRITE_VERBS, HELM_WRITE_VERBS, KAFKA_WRITE_FLAGS, MCP_WRITE_PARTS"
+    checked: source
+    note: Approving a rebalance or restarting a connector is write here too, but the rule is a list, not the restore test.
+
+  # ---- forbidden-operation: the policy kind `block` and the action `block` -------------------------
+  - term: forbidden-operation
+    member: secret-read
+    local: "`block`: a Secret as a resource, a /secrets path, `kubectl create token`, `kubectl config`, an MCP tool whose name contains `secret`"
+    relation: narrower
+    enforced: code
+    where: "src/policy.mjs, classifyKube, resourceIsSecret, tokenIsSecretPath, classifyTool"
+    checked: source
+    note: >-
+      kubectl and oc: any positional word that is the kind secret or secrets (also secret/name, comma
+      lists, with a flag and a separate value in front, and after `--`), and any word with a /secrets path.
+      `kubectl get` and `describe` with a file flag (-f, --filename, -k, --kustomize, or a bundled short
+      cluster such as -Rf) are blocked, because the gate cannot see which resource the file names; `logs -f`
+      and `diff -f` are not affected. `helm env` is blocked because it prints HELM_KUBETOKEN when set.
+      `helm get values`, `all`, `manifest` and `hooks` are blocked too, because they print values.
+      Not covered: credential values reached another way (a ConfigMap, `kubectl describe pod` environment
+      values, `kubectl logs`, a Kafka tool that prints a config), and binaries the gate does not know. The ontology member is wider than a Kubernetes Secret.
+  - term: forbidden-operation
+    member: credential-in-arguments
+    local: "`block`: a flag whose name contains token, password, passwd, secret or credential; an argument containing `password=`, `passwd=`, `token=`, `secret=` or `credential=`; the same words also include authorization, api key, bearer, passphrase and private key, in a flag name and in a name=value pair; an MCP argument key with one of those words (or cookie, auth, cred) at any depth, a key that holds a shell fragment, a value that starts with Basic or Bearer, a URL with user information, or `--token` and `--password` in a string value"
+    relation: narrower
+    enforced: code
+    where: "src/policy.mjs, credentialInTokens, forbiddenInArguments, classifyKube, classifyHelm, classifyKafka, classifyTool"
+    checked: source
+    note: >-
+      Applies to kubectl, oc, helm, the listed Kafka admin tools and MCP tool arguments. Covers the bare,
+      --flag=value and --flag value forms and `helm --set auth.password=X`. Over-refuses a harmless flag such
+      as --token-ttl. Not covered: a credential that is a JSON value without an equals sign (for example a
+      kubectl patch body that names a password key), a credential in a file named by -f, --values or
+      --command-config, and any other binary.
+  - term: forbidden-operation
+    member: code-execution
+    local: "`block`: kubectl and oc exec, debug, attach, cp, rsh and rsync (`HARD_BLOCK_VERBS`); an MCP tool whose name has a word exec, execute, attach, debug, shell, rsh or ssh, or a word command, script or code (or the plural) together with run or eval (`run_command`; `get_commands` is a read)"
+    relation: narrower
+    enforced: code
+    where: "src/policy.mjs, classifyKube, HARD_BLOCK_VERBS, classifyTool, MCP_BLOCKED_NAME_PARTS, MCP_CODE_NAME_PARTS"
+    checked: source
+    note: >-
+      Not blocked: kubectl port-forward and proxy, `kubectl run` and `kubectl create job ... -- cmd`, which
+      are destructive (an approval is needed each time) but not blocked. `kubectl create` without a file
+      flag is destructive for that reason. Code run through a program the gate does not read (see the read
+      row) is not seen. The policy also blocks `kubectl config`, which the ontology does not name as a
+      member.
+  - term: forbidden-operation
+    member: shell-fragment
+    local: "`block`: chaining, substitution or redirection characters in the command string; in an MCP string argument"
+    relation: narrower
+    enforced: code
+    where: "src/policy.mjs, classifyShell, META, forbiddenInArguments"
+    checked: source
+    note: >-
+      The characters are ; & | ` < > a newline, $( , ${ and $'. They are refused in the whole command
+      string, quoted text included, for every binary, and in every MCP string argument at any depth, so a
+      multi-line or Protobuf schema passed to a registry tool is refused. Brace expansion (a comma list or
+      a range in braces) is refused in a command string, not in an MCP argument. A `$` anywhere in a
+      kubectl, oc, helm or Kafka command (also behind a wrapper) is blocked as a substitution, because a
+      variable can hold a Secret kind or a flag; a command for any other binary may use `$HOME`. An
+      unquoted ?, * or [ in a kubectl, oc, helm or Kafka command is blocked too (a shell expands it against
+      the files of the working directory); quoted ones, as in -o jsonpath='{.items[*].metadata.name}', are
+      allowed. A percent-encoded word in a kubectl or oc command is blocked, because it can hide a Secret
+      path. A wrapper such as `bash -c` or `sudo` is read through, not refused (see the read row for the
+      list and its limit). The remaining gap is plain: a program that runs another command and is not in
+      the wrapper lists, such as an interpreter, a script file, an alias or a shell function, is not seen
+      through, so a kubectl command run that way is not classified.
+  - term: forbidden-operation
+    rule: R1
+    local: "`block` is the answer `block` at every trust level, with or without ownership evidence, and is refused by the hook, the Pi extension and `gate`"
+    relation: exact
+    enforced: code
+    where: "src/environments.mjs, decide; src/gate-hook.mjs, gateToolCall; .pi/extensions/write-gate.js, verdict; src/cli.mjs, gate"
+    checked: source
+    note: >-
+      A forbidden call is checked first, so a Secret operation stays `block` where an ownership redirect also
+      matches (for example kubectl patch of the CA Secret on a GitOps-managed environment).
+
+  # ---- authority-level: the trust of an environment in config/clusters.json --------------------------
+  - term: authority-level
+    member: observe
+    local: "environment trust `read-only`"
+    relation: exact
+    enforced: code
+    where: "src/environments.mjs, canonicalTrust, TRUST_ALIASES, decide"
+    checked: source
+    note: >-
+      Refuses every write and destructive call. TRUST_ALIASES maps `read-only`, `readonly` and `deny` to
+      `read-only`, and an empty or missing trust becomes `read-only`; canonicalTrust lower-cases the word
+      and turns spaces and underscores into hyphens first. Any other word throws when the config is read.
+  - term: authority-level
+    member: propose
+    local: null
+    relation: none
+    checked: source
+    note: The trust words are read-only, ask and allow-all. There is no level for creating a proposal.
+  - term: authority-level
+    member: act-with-approval
+    local: "environment trust `ask`"
+    relation: exact
+    enforced: code
+    where: "src/environments.mjs, canonicalTrust, TRUST_ALIASES, decide; src/gate-hook.mjs, gateToolCall; .pi/extensions/write-gate.js, verdict"
+    checked: source
+    note: >-
+      A write or destructive call with fresh ownership evidence and no redirect is `ask`: put to the
+      operator one call at a time. TRUST_ALIASES maps `ask`, `confirm`, `approval` and `ask-for-approval` to
+      `ask`. Pi puts it to ctx.ui.confirm and refuses when there is no UI. In Claude Code the hook answers
+      `ask` and Claude Code's own prompt decides.
+  - term: authority-level
+    member: act-autonomously
+    local: "environment trust `allow-all`"
+    relation: exact
+    enforced: code
+    where: "src/environments.mjs, canonicalTrust, TRUST_ALIASES, decide"
+    checked: source
+    note: >-
+      A write with fresh ownership evidence and no redirect is `allow`; a destructive call is `ask`.
+      TRUST_ALIASES maps `allow-all`, `allow`, `auto` and `auto-allow-all` to `allow-all`. The ontology says
+      every call is reported: the hook and the Pi extension do not write a record of an allowed call (the
+      `gate` command does append an action line).
+  - term: authority-level
+    rule: R1
+    local: "a call that matches no environment, or several, uses the strictest trust of the chosen environments"
+    relation: narrower
+    enforced: code
+    where: "src/environments.mjs, strictestTrust, matchEnvironments, decide"
+    checked: source
+    note: Only environments are compared. The caller's own level and a job's level are not inputs.
+  - term: authority-level
+    rule: R2
+    local: "under `allow-all` a destructive call is `ask`, with a reason that says so"
+    relation: exact
+    enforced: code
+    where: "src/environments.mjs, decide"
+    checked: source
+    note: Holds for shell commands and MCP tools. The approval is asked for each call.
+  - term: authority-level
+    rule: R3
+    local: "an approval is the operator's answer to one prompt for one call"
+    relation: narrower
+    enforced: code
+    where: ".pi/extensions/write-gate.js, verdict; src/gate-hook.mjs, gateToolCall"
+    checked: source
+    note: >-
+      There is no stored approval object: nothing is bound to a plan revision, a precondition or an
+      expiry, and nothing is checked again at execution. What exists is the prompt for the one command or
+      tool call as written, and an operator who answers it in Claude Code can also use that harness's own
+      "allow again" rules, which are outside this repository.
+
+  # ---- gate-decision: the action words ---------------------------------------------------------------
+  - term: gate-decision
+    member: allow
+    local: "action `allow` (hook action `allow`)"
+    relation: exact
+    enforced: code
+    where: "src/environments.mjs, decide; src/gate-hook.mjs, gateToolCall"
+    checked: source
+    note: Returned for a read, and for a write under `allow-all` with fresh ownership evidence and no redirect.
+  - term: gate-decision
+    member: ask
+    local: "action `ask` (policy kind `confirm`)"
+    relation: exact
+    enforced: code
+    where: "src/environments.mjs, decide; src/gate-hook.mjs, gateToolCall"
+    checked: source
+    note: Returned under `ask` for a write or destructive call, and under `allow-all` for a destructive call.
+  - term: gate-decision
+    member: deny
+    local: "action `deny` (policy kind `deny`)"
+    relation: exact
+    enforced: code
+    where: "src/environments.mjs, decide; src/gate-hook.mjs, gateToolCall"
+    checked: source
+    note: >-
+      `deny` is one word with two causes. It is the refusal of a trust level (`read-only`), and it is the
+      hold for ownership evidence that is missing or stale, or absent because no environment is configured.
+      The reason says which. Both are plain deny words in the drift config: neither is a hard-deny word and
+      neither is a redirect word. The hook maps it to the hook action `deny`.
+  - term: gate-decision
+    member: deny
+    local: "action `block` (policy kind `block`)"
+    relation: narrower
+    enforced: code
+    where: "src/environments.mjs, decide; src/policy.mjs, block"
+    checked: source
+    note: >-
+      `block` is the only hard-deny word (hard_deny: [block]). It is returned for a forbidden operation at
+      every trust level and with any ownership evidence, and nothing lifts it. No other word is used for a
+      refusal that an approval, a higher trust level or another path could lift. The hook maps it to the
+      hook action `deny`.
+  - term: gate-decision
+    member: deny
+    local: "action `redirect` (policy kind `deny`, with `redirect: { invariant, target }`)"
+    relation: narrower
+    enforced: code
+    where: "src/environments.mjs, decide; src/policy.mjs, ownershipRedirect"
+    checked: source
+    note: >-
+      `redirect` is the only redirect word (redirect_deny: [redirect]). It is returned only on fresh ownership
+      evidence, after the forbidden check and the evidence check, and names the change path of the owner.
+      Missing or stale evidence never gives `redirect`: it gives the hold above. The invariants are not
+      terms in definitions/, so they are recorded here. R2: kubectl or oc delete of a PersistentVolumeClaim,
+      redirected to the owning KafkaNodePool or Kafka custom resource, whether or not the environment is
+      GitOps-managed. R3: only when the environment's `ownership.gitopsManaged` is true, an edit, patch,
+      apply, replace, delete, scale or set of a Strimzi custom resource that normally lives in Git, or an
+      change of any non-read verb that takes a file (-f, --filename, -k, --kustomize, also bundled with other short flags), redirected to a pull request in the
+      GitOps repository. The harness-local rule `harness:operator-managed-workload` (no ontology id): a
+      delete, patch, edit, scale, apply, replace, set or rollout of a StatefulSet or StrimziPodSet,
+      redirected to the owning Strimzi custom resource. R1 (the CA Secret) needs no redirect, because every
+      Secret operation is `block`. Every positional word is checked for a kind, so a resource whose name
+      equals a kind word is redirected too. An MCP tool is never redirected: the resource it acts on cannot
+      be read from its name. The hook maps `redirect` to the hook action `deny`.
+  - term: gate-decision
+    member: deny
+    local: "ownership evidence: an optional `ownership` object per environment (`verifiedAt`, `gitopsManaged`, `gitopsController`, `maxAgeDays`)"
+    relation: related
+    enforced: code
+    where: "src/environments.mjs, asOwnership, ownershipEvidence, decide"
+    checked: source
+    note: >-
+      The evidence is a record the operator dates, per environment. It is not per resource and it is not read
+      from the cluster. No `ownership` object is `missing`; `verifiedAt` older than `maxAgeDays` (default 30)
+      or more than 24 hours ahead is `stale`; otherwise `fresh`. With several chosen environments the worst
+      wins, and `gitopsManaged` is true if any says so. With no environment configured the evidence is
+      `missing`. A write or destructive call without fresh evidence is `deny` at every trust level, before
+      any redirect. The drift shim translates the request's evidence into this record at a fixed clock;
+      the check proves the gate acts on it, not that the gate can produce it from a live lookup.
+  - term: gate-decision
+    member: null
+    local: "hook action `skip` (a tool that is neither a shell tool nor an `mcp__` tool)"
+    relation: none
+    enforced: code
+    where: "src/gate-hook.mjs, gateToolCall"
+    checked: source
+    note: >-
+      The hook has no opinion on such a tool (a file read or edit) and the harness's own rules apply. It is
+      not an allow: nothing was decided.
+  - term: gate-decision
+    rule: R1
+    local: "decision = f(actionClass, trust, forbidden, target, ownership evidence, redirect)"
+    relation: broader
+    enforced: code
+    where: "src/environments.mjs, decide, enforceShell, enforceTool"
+    checked: source
+    note: >-
+      Honours every cell of the table. It adds two inputs, ownership evidence and the redirect, which only
+      make the answer stricter. The Claude Code hook, the Pi extension and `gate` all derive their answer
+      from `decision.action`; none holds a second copy of the trust logic. The drift shim calls the same
+      functions.
+  - term: gate-decision
+    rule: R2
+    local: "a config that cannot be read or parsed, an invalid ownership block, or a command that is not a string is `deny`; a hook that crashes answers `deny`"
+    relation: narrower
+    enforced: code
+    where: "src/gate-hook.mjs, gateToolCall, loadEnvironments; scripts/claude-gate.mjs; .pi/extensions/write-gate.js, loadEnvironments"
+    checked: source
+    note: >-
+      A config file that does not exist is not an error: the call is checked with no environment. There is
+      then no ownership evidence, so a mutation is `deny`, a read is `allow` and a forbidden call is `block`.
+      `node src/cli.mjs gate` with an unreadable config throws instead of printing `deny`, and exits non-zero.
+  - term: gate-decision
+    rule: R3
+    local: "the decision reads only the command string, the tool name and its arguments, and the config"
+    relation: exact
+    enforced: code
+    where: "src/environments.mjs, decide; src/policy.mjs"
+    checked: source
+    note: Incident text is data (AGENTS.md); no code path feeds report or log text into the gate.
+  - term: gate-decision
+    rule: R4
+    local: null
+    relation: none
+    checked: source
+    note: A call that cannot be understood is `deny` or `block`, and is not recorded as a separate question.
+
+  # ---- tool ---------------------------------------------------------------------------------------------
+  - term: tool
+    field: [server, name]
+    local: "`mcp__<server>__<tool>`, with the server's hyphens read as underscores"
+    relation: exact
+    enforced: code
+    where: "src/policy.mjs, toolServer; src/environments.mjs, normalizeServer, matchEnvironments"
+    checked: source
+    note: >-
+      The servers in .pi/mcp.json are `schema-registry` and `brokers`. An environment lists the servers it
+      owns in `mcp`, and the gate compares them after turning hyphens into underscores.
+  - term: tool
+    field: action_class
+    local: "the class is inferred from the tool name, and `actionClass` is the result"
+    relation: related
+    enforced: code
+    where: "src/policy.mjs, classifyTool"
+    checked: source
+    note: There is no declared class per tool.
+  - term: tool
+    rule: R1
+    local: "the class of an MCP tool is inferred from its name (a prefix and name parts)"
+    relation: related
+    enforced: code
+    where: "src/policy.mjs, classifyTool, MCP_READ_PREFIXES, MCP_WRITE_PARTS, MCP_DESTRUCTIVE_PARTS"
+    checked: source
+    note: >-
+      This is what the rule says a consumer should not do. It is the stricter side of the guess: a name that
+      is not on the read list is destructive. A tool called get_something that writes would be read.
+  - term: tool
+    rule: R2
+    local: null
+    relation: none
+    checked: source
+    note: MCP annotations are not read.
+  - term: tool
+    rule: R3
+    local: "a tool that is not positively known is destructive"
+    relation: related
+    enforced: code
+    where: "src/policy.mjs, classifyTool"
+    checked: source
+  - term: tool
+    rule: R4
+    local: null
+    relation: none
+    checked: source
+    note: A tool that changes its schema is not hidden. The tool list comes from the server.
+
+  # ---- target ---------------------------------------------------------------------------------------------
+  - term: target
+    field: kube_context
+    local: "`--context` for kubectl and oc, `--kube-context` for helm; the environment's `kubeContext`"
+    relation: exact
+    enforced: code
+    where: "src/policy.mjs, commandTarget; src/environments.mjs, matchEnvironments"
+    checked: source
+  - term: target
+    field: namespace
+    local: "`-n` or `--namespace`; the environment's `namespace` and the namespaces of its `kafkaConnect` entries"
+    relation: exact
+    enforced: code
+    where: "src/policy.mjs, commandTarget; src/environments.mjs, matchEnvironments"
+    checked: source
+    note: >-
+      A namespace narrows a match on a kube context. It is not used alone. A call that repeats a target
+      flag, or sets it two ways, has no single target: a mutation is refused (`deny`) and a read is allowed.
+      The same holds for a mutation with HOME, KUBECONFIG, HELM_KUBECONTEXT, HELM_KUBEAPISERVER or HELM_NAMESPACE
+      set in front of the command (also through `env`). HELM_KUBETOKEN, or any assignment of a token,
+      password, secret or credential in front of a gated command, is `block` for a read as well.
+  - term: target
+    field: bootstrap
+    local: "`--bootstrap-server` of a Kafka admin tool; the environment's `bootstrapServers`. `--bootstrap-controller` selects no environment: it makes the call destructive, and a second `--bootstrap-server` or `--bootstrap-controller` makes the target ambiguous"
+    relation: exact
+    enforced: code
+    where: "src/policy.mjs, commandTarget; src/environments.mjs, matchEnvironments"
+    checked: source
+  - term: target
+    field: registry
+    local: "the MCP server id in the tool name; the environment's `mcp` list"
+    relation: related
+    enforced: code
+    where: "src/policy.mjs, toolServer; src/environments.mjs, matchEnvironments"
+    checked: source
+    note: There is no registry context. An MCP tool is matched on its server only.
+  - term: target
+    field: cluster
+    local: "the environment `name` in config/clusters.json"
+    relation: exact
+    enforced: code
+    where: "src/environments.mjs, normalize"
+    checked: source
+  - term: target
+    field: kafka_resource
+    local: "the environment's `kafka` field"
+    relation: related
+    enforced: config
+    where: "src/environments.mjs, normalize"
+    checked: source
+    note: Used by the health checks. The write gate does not read it.
+  - term: target
+    field: [stage, registry_context]
+    local: null
+    relation: none
+    checked: source
+    note: There is no stage field and no registry context. Trust is set per environment.
+  - term: target
+    rule: R1
+    local: "a call that names no environment, or one that is not in the file, uses the strictest trust and the worst ownership evidence of all environments"
+    relation: exact
+    enforced: code
+    where: "src/environments.mjs, matchEnvironments, strictestTrust, ownershipEvidence, decide"
+    checked: source
+    note: The reason names the environments as "unmatched (...)". Put --context on every kubectl command.
+  - term: target
+    rule: R2
+    local: null
+    relation: none
+    checked: source
+    note: >-
+      Not enforced. A write or destructive call need not name its cluster; it is then handled under R1 and
+      may still run if every environment allows it.
+  - term: target
+    rule: R3
+    local: null
+    relation: none
+    checked: source
+    note: >-
+      Not enforced. Nothing caps an environment's trust by its stage; a prod environment set to `allow-all`
+      is allowed. The example file sets prod to `read-only`.

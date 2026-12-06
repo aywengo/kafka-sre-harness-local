@@ -172,16 +172,38 @@ The same rules apply to `node src/cli.mjs gate -- …`, to the Pi extension and 
 
 Allowed without a prompt: `kubectl` and `oc` reads (`get`, `describe`, `logs`, and the other read verbs), `kubectl auth can-i`, `kubectl auth whoami`, and Kafka admin commands that only list, describe, or verify. MCP tools whose names start with `list_`, `get_`, `describe_`, `export_`, `compare_`, or `check_` are reads.
 
-Mutations follow the environment's `trust`. `read-only` denies them. `ask` prompts in Pi and then runs the command only if you accept. `allow-all` runs them with no prompt. The command is matched by `--context` and namespace, by `--bootstrap-server`, or by the MCP server id. A command that names no environment uses the strictest trust in the file. `KAFKA_SRE_ALLOW_WRITES=1` is the prompt switch only when Pi has no environment file.
+Every other call is a write or a destructive call, and the environment's `trust` decides: `read-only` refuses it, `ask` asks the operator for each one, and `allow-all` runs a write and still asks for each destructive call. A destructive call is a delete, an uninstall, `--force`, a Kafka `--delete` or `--reset-offsets`, or anything the gate cannot place as a read or a write. The answer is one of five actions:
 
-Never unlocked, on every trust level: Secrets (including `kubectl get --raw` paths under `/secrets`), `--token`, `--password`, `kubectl exec`, `debug`, `attach`, `cp`, and shell chaining (`;`, `&&`, `|`, `` ` ``, `$()`, `${}`, redirects).
+| Action | Meaning | `gate` exit |
+| --- | --- | --- |
+| `allow` | Run it. | 0 |
+| `ask` | The operator approves that call first. Pi puts it to the confirm dialog and refuses when there is no UI. | 1 |
+| `deny` | Refused: the environment is `read-only`, or ownership evidence is missing or stale. | 1 |
+| `redirect` | Refused: someone else owns the resource. The reason names where to make the change. | 1 |
+| `block` | Refused, and nothing lifts it. | 1 |
+
+The command is matched by `--context` and namespace, by `--bootstrap-server`, or by the MCP server id. A command that names no environment uses the strictest trust and the worst ownership evidence in the file.
+
+A change needs fresh ownership evidence at every trust level. An environment records it in `config/clusters.json`:
+
+```json
+"ownership": { "verifiedAt": "2026-12-01", "gitopsManaged": true, "gitopsController": "argocd", "maxAgeDays": 30 }
+```
+
+`verifiedAt` (an ISO date) and `gitopsManaged` (true or false) are required, with no default. `gitopsController` is optional and only names the controller in the reason. `maxAgeDays` is optional, 1 to 365, default 30. The evidence is stale when `verifiedAt` is older than that or more than a day ahead. An environment with no `ownership` block, a stale one, or no environment file at all refuses every change with `deny`, until the operator records or renews it. Re-check who owns the resources, then update `verifiedAt`.
+
+With fresh evidence, three kinds of change are `redirect`: deleting a PersistentVolumeClaim (change the owning KafkaNodePool or Kafka resource), changing a StatefulSet or StrimziPodSet (change the owning Strimzi resource; ask for a rolling restart with the `strimzi.io/manual-rolling-update` annotation), and, when `gitopsManaged` is true, editing, patching, applying, replacing, deleting or scaling a Strimzi custom resource, or changing anything from a file with any verb that is not a read (make a pull request in the GitOps repository instead). `annotate` and `label` are not redirected. MCP tools are never redirected.
+
+Never unlocked, on every trust level: Secrets (including `kubectl get --raw` paths under `/secrets`), `kubectl create token`, `kubectl exec`, `debug`, `attach`, `cp`, `rsh`, `rsync`, `helm get values`, `all`, `manifest` and `hooks`, shell chaining (`;`, `&&`, `|`, `` ` ``, `$()`, `${}`, `$'...'`, brace expansion, redirects, and a `$` or an unquoted `?`, `*` or `[` in a kubectl, oc, helm or Kafka command), and credentials: a flag whose name contains token, password, secret, credential, authorization, api key, bearer, passphrase or private key, and a value such as `password=...` in a kubectl, oc, helm or Kafka command. For an MCP tool the same applies to the argument keys and string values, at any depth, and to tools whose name has the word secret, exec, execute, attach, debug, shell, rsh or ssh, or the word command, script or code together with run or eval. A harmless flag such as `--token-ttl` is refused too.
 
 ```bash
 node src/cli.mjs gate -- kubectl get kafka -n kafka
 node src/cli.mjs gate --config config/clusters.example.json -- kubectl --context prod-strimzi -n kafka delete kafka payments
 ```
 
-The get prints `read` and exits 0. The prod delete prints `deny` and exits 1. Without `--config`, a delete prints `confirm` and exits 1. `gate` does not run the command.
+The get prints `allow` and exits 0. The prod delete prints `deny` and exits 1, because the example `prod` has no ownership block. Without `--config` there is no environment, so a delete prints `deny` as well. `gate` prints the action, a colon and the reason, and does not run the command. `gate` reads the real clock, and the ownership dates in `config/clusters.example.json` are fixed: once one is older than its `maxAgeDays`, every change prints `deny` with a stale-evidence reason until you renew `verifiedAt`.
+
+The same gate is checked against the shared safety ontology in CI. See [Drift check](docs/drift.md).
 
 ## Advice the model is allowed to give
 

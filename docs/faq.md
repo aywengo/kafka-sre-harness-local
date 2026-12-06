@@ -68,11 +68,11 @@ Put one object per environment in `config/clusters.json`. Each has its own kube 
 
 ## What does trust change?
 
-`read-only` denies mutations. `ask` makes Pi prompt before a mutation. `allow-all` runs those mutations without a prompt. Secrets, `kubectl exec` / `debug` / `attach` / `cp`, `--token`, `--password`, and shell chaining stay denied on every trust level, including `allow-all`. A command with no `--context` or `--bootstrap-server` is judged by the strictest environment in the file.
+`read-only` denies mutations. `ask` makes Pi prompt before a mutation. `allow-all` runs a write without a prompt, but still asks for each destructive call (a delete, an uninstall, `--force`, a Kafka `--delete` or `--reset-offsets`). Every mutation also needs fresh ownership evidence in the environment's `ownership` block, or it is denied at every trust level. Secrets, `kubectl exec` / `debug` / `attach` / `cp`, credentials on a command line or in tool arguments, and shell chaining stay denied on every trust level, including `allow-all`. A command with no `--context` or `--bootstrap-server` is judged by the strictest environment in the file.
 
 ## Will it show a certificate or a Secret?
 
-Summaries drop object fields whose names match certificate, private key, password, token, secret, keystore, or truststore, and they replace PEM bodies with `[redacted]`. The collector does not `kubectl get secret`. The gate blocks `kubectl get secret`, `Secret`, and `--raw` URLs under `/secrets` or `/secret`. `kubectl config` is blocked. `--token` and `--password` on the command line are blocked. Environment trust does not unlock those, and neither does `KAFKA_SRE_ALLOW_WRITES=1`.
+Summaries drop object fields whose names match certificate, private key, password, token, secret, keystore, or truststore, and they replace PEM bodies with `[redacted]`. The collector does not `kubectl get secret`. The gate blocks `kubectl get secret`, `Secret`, and `--raw` URLs under `/secrets` or `/secret`. `kubectl config` and `kubectl create token` are blocked. A flag whose name contains token, password, secret or credential, and a value such as `password=...`, are blocked in kubectl, oc, helm and Kafka commands, so `helm --set auth.password=...` is refused. An MCP tool's argument keys and string values get the same check at any depth, and an MCP string with a shell character (`;`, `&`, `|`, a backtick, `<`, `>`, a newline, `$(` or `${`) is blocked. Environment trust does not unlock those.
 
 A Ready message that merely contains the word "certificate" is still a message. Field names and PEM blocks are what get removed.
 
@@ -86,7 +86,7 @@ The public repo URL returned 404. This tree does not guess an entrypoint. Cluste
 
 ## Does `gate` run the command?
 
-No. It prints `read`, `allow`, `confirm`, `deny`, or `block` and exits. With `--config`, the kind follows that file's trust. Pi uses the same rules before the `bash` tool, the PowerShell tool, and a `!` command. `ask` runs the command only after you accept the prompt. `block` and `deny` never run.
+No. It prints `allow`, `ask`, `deny`, `redirect`, or `block` and exits. With `--config`, the action follows that file's trust and ownership evidence. Pi uses the same rules before the `bash` tool, the PowerShell tool, and a `!` command. `ask` runs the command only after you accept the prompt. `deny`, `redirect` and `block` never run.
 
 Shell chaining is `block` even around a read: `;`, `&&`, `|`, backticks, `$()`, `${}`, and redirects. Run one command.
 

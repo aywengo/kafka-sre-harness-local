@@ -24,7 +24,9 @@ async function loadEnvironments(configFile) {
   }
 }
 
-export async function gateToolCall({ toolName, command }, { configFile, env = process.env }) {
+// toolInput is the tool's input for an MCP tool (its arguments are checked for
+// credentials and shell fragments). now is injectable so a test never reads the clock.
+export async function gateToolCall({ toolName, command, toolInput }, { configFile, now = new Date() }) {
   const isShell = toolName === "Bash" || toolName === "bash" || toolName === "powershell";
   const isMcp = typeof toolName === "string" && toolName.startsWith("mcp__");
   if (!isShell && !isMcp) return { action: "skip", reason: "" };
@@ -32,12 +34,12 @@ export async function gateToolCall({ toolName, command }, { configFile, env = pr
 
   const loaded = await loadEnvironments(configFile);
   if (loaded.error) return { action: "deny", reason: loaded.error };
-  const decision = isShell ? enforceShell(command, loaded.environments) : enforceTool(toolName, loaded.environments);
+  const decision = isShell
+    ? enforceShell(command, loaded.environments, { now })
+    : enforceTool(toolName, loaded.environments, { now, arguments: toolInput });
 
-  if (decision.allow) return { action: "allow", reason: decision.reason ?? "" };
-  if (decision.kind === "block" || decision.kind === "deny") return { action: "deny", reason: decision.reason };
-  // A write on an environment that asks, or one with no environment configured and
-  // writes explicitly enabled, goes to the operator to confirm. Anything else is refused.
-  const asks = decision.trust === "ask" || (decision.trust == null && env.KAFKA_SRE_ALLOW_WRITES === "1");
-  return { action: asks ? "ask" : "deny", reason: decision.reason };
+  // The decision's action is the whole answer. Only an allow runs and only an ask is put to the operator.
+  if (decision.action === "allow") return { action: "allow", reason: decision.reason ?? "" };
+  if (decision.action === "ask") return { action: "ask", reason: decision.reason };
+  return { action: "deny", reason: decision.reason };
 }

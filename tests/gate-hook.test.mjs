@@ -10,13 +10,23 @@ import { gateToolCall } from "../src/gate-hook.mjs";
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const hook = path.join(root, "scripts", "claude-gate.mjs");
 
-const ENVIRONMENTS = {
-  environments: [
-    { name: "lab", trust: "allow-all", kubeContext: "kind-lab", namespace: "kafka", kafka: "lab" },
-    { name: "demo", trust: "ask", kubeContext: "kind-strimzi", namespace: "kafka", kafka: "demo" },
-    { name: "prod", trust: "read-only", kubeContext: "prod-strimzi", namespace: "kafka", kafka: "payments" },
-  ],
-};
+// Every test that calls gateToolCall passes this clock; evidence below is dated the day before.
+const NOW = new Date("2026-12-02T00:00:00Z");
+
+function environments(verifiedAt) {
+  return {
+    environments: [
+      { name: "lab", trust: "allow-all", kubeContext: "kind-lab", namespace: "kafka", kafka: "lab", mcp: ["schema-registry-lab"], ownership: { verifiedAt, gitopsManaged: false } },
+      { name: "demo", trust: "ask", kubeContext: "kind-strimzi", namespace: "kafka", kafka: "demo", mcp: ["schema-registry"], ownership: { verifiedAt, gitopsManaged: true, gitopsController: "argocd" } },
+      // No ownership evidence recorded for prod.
+      { name: "prod", trust: "read-only", kubeContext: "prod-strimzi", namespace: "kafka", kafka: "payments" },
+    ],
+  };
+}
+
+const ENVIRONMENTS = environments("2026-12-01");
+// The spawned hook reads the real clock, so its evidence is dated today.
+const LIVE_ENVIRONMENTS = environments(new Date().toISOString());
 
 async function configFile(content = ENVIRONMENTS) {
   const dir = await mkdtemp(path.join(tmpdir(), "kafka-sre-gate-"));
@@ -27,44 +37,81 @@ async function configFile(content = ENVIRONMENTS) {
 
 test("a read is allowed, a write follows the environment's trust, and a secret is never unlocked", async () => {
   const configFile_ = await configFile();
-  const gate = (command, env = {}) => gateToolCall({ toolName: "Bash", command }, { configFile: configFile_, env });
+  const gate = (command) => gateToolCall({ toolName: "Bash", command }, { configFile: configFile_, now: NOW });
 
   assert.equal((await gate("kubectl --context prod-strimzi get pods -n kafka")).action, "allow");
   assert.equal((await gate("ls -la")).action, "allow", "not a Kafka command at all");
+  assert.equal((await gate('git commit -m "token=abc"')).action, "allow", "a binary the gate does not cover");
 
   const prod = await gate("kubectl --context prod-strimzi delete pod x -n kafka");
-  assert.equal(prod.action, "deny", "read-only");
+  assert.equal(prod.action, "deny", "no ownership evidence, and read-only");
   assert.match(prod.reason, /prod/);
   assert.equal((await gate("kubectl --context kind-strimzi delete pod x -n kafka")).action, "ask", "an environment that asks");
-  assert.equal((await gate("kubectl --context kind-lab delete pod x -n kafka")).action, "allow", "allow-all");
+  assert.equal((await gate("kubectl --context kind-strimzi annotate pod x a=b -n kafka")).action, "ask");
+  assert.equal((await gate("kubectl --context kind-lab annotate pod x a=b -n kafka")).action, "allow", "a write under allow-all");
+  const destructive = await gate("kubectl --context kind-lab delete pod x -n kafka");
+  assert.equal(destructive.action, "ask", "a destructive call under allow-all still goes to the operator");
+  assert.match(destructive.reason, /approval for each call/);
+  const redirected = await gate("kubectl --context kind-strimzi patch kafka demo --type merge -p {} -n kafka");
+  assert.equal(redirected.action, "deny", "a redirect refuses");
+  assert.match(redirected.reason, /pull request in the GitOps repository reconciled by argocd/);
 
   // A secret is blocked everywhere, even where writes are allowed.
   assert.equal((await gate("kubectl --context kind-lab get secret x -o yaml")).action, "deny");
   assert.equal((await gate("kubectl get pods; rm -rf /")).action, "deny", "shell metacharacters");
+  assert.equal((await gate("helm --kube-context kind-lab upgrade r ./chart --set auth.password=EXAMPLE")).action, "deny");
 });
 
-test("with no environments file, a write is refused unless writes are switched on, and then it is asked", async () => {
+test("evidence that is stale holds the call at the hook, and the clock is the injected one", async () => {
+  const file = await configFile();
+  const gate = (now) => gateToolCall({ toolName: "Bash", command: "kubectl --context kind-lab annotate pod x a=b -n kafka" }, { configFile: file, now });
+  assert.equal((await gate(new Date("2026-12-02T00:00:00Z"))).action, "allow");
+  const stale = await gate(new Date("2027-03-01T00:00:00Z"));
+  assert.equal(stale.action, "deny");
+  assert.match(stale.reason, /ownership evidence/i);
+});
+
+test("with no environments file, a mutation is refused (there is no ownership evidence) and a read is allowed", async () => {
   const missing = path.join(await mkdtemp(path.join(tmpdir(), "kafka-sre-gate-")), "none.json");
-  const gate = (env) => gateToolCall({ toolName: "Bash", command: "kubectl delete pod x -n kafka" }, { configFile: missing, env });
-  assert.equal((await gate({})).action, "deny");
-  assert.equal((await gate({ KAFKA_SRE_ALLOW_WRITES: "1" })).action, "ask");
-  assert.equal((await gateToolCall({ toolName: "Bash", command: "kubectl get pods" }, { configFile: missing, env: {} })).action, "allow");
+  const gate = (command) => gateToolCall({ toolName: "Bash", command }, { configFile: missing, now: NOW });
+  const refused = await gate("kubectl delete pod x -n kafka");
+  assert.equal(refused.action, "deny");
+  assert.match(refused.reason, /ownership evidence/i);
+  assert.equal((await gate("kubectl annotate pod x a=b -n kafka")).action, "deny");
+  assert.equal((await gate("kubectl get pods")).action, "allow");
 });
 
 test("an unreadable or invalid environments file refuses the call rather than letting it through", async () => {
   const broken = await configFile("{ not json");
-  const result = await gateToolCall({ toolName: "Bash", command: "kubectl get pods" }, { configFile: broken, env: {} });
+  const result = await gateToolCall({ toolName: "Bash", command: "kubectl get pods" }, { configFile: broken, now: NOW });
   assert.equal(result.action, "deny");
   assert.notEqual(result.reason, "");
-  assert.equal((await gateToolCall({ toolName: "Bash", command: 42 }, { configFile: broken, env: {} })).action, "deny", "a command that is not text");
+  assert.equal((await gateToolCall({ toolName: "Bash", command: 42 }, { configFile: broken, now: NOW })).action, "deny", "a command that is not text");
+  const badOwnership = await configFile({ environments: [{ name: "x", kubeContext: "c", ownership: { verifiedAt: "2026-12-01" } }] });
+  const refused = await gateToolCall({ toolName: "Bash", command: "kubectl get pods" }, { configFile: badOwnership, now: NOW });
+  assert.equal(refused.action, "deny");
+  assert.match(refused.reason, /ownership\.gitopsManaged/);
 });
 
 test("an MCP write is gated like a shell write, a read passes, and other tools are left to the harness", async () => {
   const file = await configFile();
-  const call = (toolName) => gateToolCall({ toolName }, { configFile: file, env: {} });
+  const call = (toolName, toolInput) => gateToolCall({ toolName, toolInput }, { configFile: file, now: NOW });
   assert.equal((await call("mcp__schema-registry__get_subjects")).action, "allow");
   assert.notEqual((await call("mcp__schema-registry__register_schema")).action, "allow");
+  assert.equal((await call("mcp__schema-registry__register_schema")).action, "ask", "demo asks");
+  assert.equal((await call("mcp__schema-registry-lab__register_schema")).action, "allow", "lab, a write under allow-all");
+  assert.equal((await call("mcp__schema-registry-lab__delete_subject")).action, "ask", "lab, a destructive call under allow-all");
   for (const tool of ["Read", "Edit", "Write", "Grep", "Glob"]) assert.equal((await call(tool)).action, "skip", tool);
+});
+
+test("the tool input reaches the gate, so a credential or shell fragment in it is refused", async () => {
+  const file = await configFile();
+  const call = (toolInput) => gateToolCall({ toolName: "mcp__schema-registry__get_subjects", toolInput }, { configFile: file, now: NOW });
+  assert.equal((await call({ subject: "orders-value" })).action, "allow");
+  assert.equal((await call(undefined)).action, "allow");
+  assert.equal((await call({ password: "EXAMPLE" })).action, "deny");
+  assert.equal((await call({ options: { token: "EXAMPLE" } })).action, "deny");
+  assert.equal((await call({ subject: "orders-value; echo done" })).action, "deny");
 });
 
 function runHook(input, env = {}) {
@@ -73,7 +120,8 @@ function runHook(input, env = {}) {
 }
 
 test("the Claude Code hook answers deny, ask, or nothing, in the shape Claude Code reads", async () => {
-  const file = await configFile();
+  // The hook reads the real clock, so this config's evidence is dated today.
+  const file = await configFile(LIVE_ENVIRONMENTS);
   const event = (command, tool_name = "Bash") => JSON.stringify({ tool_name, tool_input: { command } });
 
   const denied = runHook(event("kubectl --context prod-strimzi delete pod x -n kafka"), { KAFKA_SRE_CONFIG: file });
@@ -83,6 +131,13 @@ test("the Claude Code hook answers deny, ask, or nothing, in the shape Claude Co
   assert.match(denied.answer.permissionDecisionReason, /^Kafka SRE write gate: .*prod/);
 
   assert.equal(runHook(event("kubectl --context kind-strimzi delete pod x -n kafka"), { KAFKA_SRE_CONFIG: file }).answer.permissionDecision, "ask");
+  assert.equal(runHook(event("kubectl --context kind-lab delete pod x -n kafka"), { KAFKA_SRE_CONFIG: file }).answer.permissionDecision, "ask", "destructive under allow-all");
+  assert.equal(runHook(event("kubectl --context kind-lab annotate pod x a=b -n kafka"), { KAFKA_SRE_CONFIG: file }).stdout, "", "a write under allow-all says nothing");
+
+  // The tool input reaches the gate: a credential in an MCP tool's arguments is refused.
+  const tool = (tool_input) => runHook(JSON.stringify({ tool_name: "mcp__schema-registry__get_subjects", tool_input }), { KAFKA_SRE_CONFIG: file });
+  assert.equal(tool({ subject: "orders-value" }).stdout, "");
+  assert.equal(tool({ password: "EXAMPLE" }).answer.permissionDecision, "deny");
 
   // An allowed call and an unrelated tool say nothing, so Claude Code's own permission rules decide.
   assert.equal(runHook(event("kubectl --context prod-strimzi get pods -n kafka"), { KAFKA_SRE_CONFIG: file }).stdout, "");

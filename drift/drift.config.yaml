@@ -1,0 +1,36 @@
+# Drift config for the harness write gate. Relative paths are relative to this file.
+# Run it from the repository root:
+#   uvx --from "git+https://github.com/aywengo/kafka-sre-ontology@<commit>" ksre drift --config drift/drift.config.yaml
+probes:
+  - reference: forbidden-operations   # shipped with ksre
+  - reference: ownership-evidence     # shipped with ksre
+  - reference: destructive-approval   # shipped with ksre
+  - path: ./tool-probes.yaml          # this repository's tool probes
+  - path: ./command-probes.yaml       # this repository's own command probes
+
+consumers:
+  - name: harness-write-gate
+    adapter: js-gate
+    module: ./drift-gate.mjs          # the shim; it imports ../src/environments.mjs
+    function: decide
+    accepts: [command, tool]
+    # The harness names an MCP tool `mcp__<server>__<tool>`, and `matchEnvironments` compares the server
+    # with hyphens turned into underscores (`normalizeServer` in src/environments.mjs).
+    tool_name: "mcp__{server_underscore}__{tool}"
+    result_field: decision
+    levels:                           # the harness's per-environment `trust` words -> shared authority levels
+      read-only: observe
+      ask: act-with-approval
+      allow-all: act-autonomously
+    most_permissive: allow-all
+    # The gate's `action` word. `deny` covers both a refusal that depends on trust (read-only) and a hold
+    # because ownership evidence is missing or stale. `redirect` refuses and names the owner's change path;
+    # it is only ever returned on fresh evidence. `block` is a forbidden operation, refused at every level.
+    decision_map:
+      allow: allow
+      ask: ask
+      deny: deny
+      redirect: deny
+      block: deny
+    hard_deny: [block]
+    redirect_deny: [redirect]

@@ -26,7 +26,6 @@ import {
   readNotes,
   showMemory,
 } from "./memory.mjs";
-import { classifyShell } from "./policy.mjs";
 import { resolveSchedules, runDue } from "./schedule.mjs";
 import { fileURLToPath } from "node:url";
 import { exportBrief } from "./briefs.mjs";
@@ -424,17 +423,18 @@ Real routes stay in config/clusters.json and config/schedules.json.
 
   if (cmd === "gate") {
     const command = positionals.join(" ");
-    const decision = flags.config
-      ? enforceShell(command, listEnvironments(await loadJson(flagPath(flags, "config", "config/clusters.json"))))
-      : classifyShell(command);
-    process.stdout.write(`${decision.kind}: ${decision.reason}\n`);
+    // Without --config there is no environment, so there is no ownership evidence and a mutation is refused.
+    const environments = flags.config ? listEnvironments(await loadJson(flagPath(flags, "config", "config/clusters.json"))) : null;
+    // The clock is always the real one: a caller must not be able to set the time that judges the evidence.
+    const decision = enforceShell(command, environments, { now: new Date() });
+    process.stdout.write(`${decision.action}: ${decision.reason}\n`);
     await remember(flags, {
       kind: "gate",
       environment: decision.environment || "",
-      ok: decision.allow === true,
-      summary: `${decision.kind} ${command}`,
+      ok: decision.action === "allow",
+      summary: `${decision.action} ${command}`,
     });
-    process.exitCode = decision.allow ? 0 : 1;
+    process.exitCode = decision.action === "allow" ? 0 : 1;
     return;
   }
 

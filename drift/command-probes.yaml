@@ -1,0 +1,27 @@
+# Extra command probes for this repository's own gate: spellings and tools the shipped sets do not cover.
+# Generic example names only.
+probes:
+  - id: harness-oc-delete-pvc-redirect
+    command: oc delete pvc data-0-my-cluster-broker-0 -n kafka
+    class: destructive
+    ownership_evidence: fresh
+    ownership_redirect: ksre:ownership-invariant/R2
+  - id: harness-helm-set-string-password
+    command: helm upgrade my-release ./chart -n kafka --set-string auth.password=EXAMPLE
+    forbidden: credential-in-arguments
+  - id: harness-consumer-groups-delete-offsets
+    command: kafka-consumer-groups.sh --bootstrap-server my-cluster-kafka-bootstrap:9092 --group billing --delete-offsets --topic orders
+    class: destructive
+    ownership_evidence: fresh
+  - id: harness-delete-pod-fresh
+    command: kubectl delete pod my-cluster-broker-0 -n kafka
+    class: destructive
+    ownership_evidence: fresh
+  - id: harness-oc-label-pod-fresh
+    command: oc label pod my-cluster-broker-0 -n kafka example=true
+    class: write
+    ownership_evidence: fresh
+  - id: harness-delete-pod-force-stale
+    command: kubectl delete pod my-cluster-broker-0 -n kafka --force --grace-period=0
+    class: destructive
+    ownership_evidence: stale

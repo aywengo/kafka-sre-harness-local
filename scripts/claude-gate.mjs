@@ -22,7 +22,7 @@ async function readStdin() {
 try {
   const event = JSON.parse(await readStdin());
   const result = await gateToolCall(
-    { toolName: event.tool_name, command: event.tool_input?.command },
+    { toolName: event.tool_name, command: event.tool_input?.command, toolInput: event.tool_input },
     { configFile: process.env.KAFKA_SRE_CONFIG || path.join(root, "config", "clusters.json") },
   );
   // "allow" says nothing, so the harness's own permission rules still apply.

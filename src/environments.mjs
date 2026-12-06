@@ -1,4 +1,4 @@
-import { classifyShell, classifyTool, commandTarget, toolServer } from "./policy.mjs";
+import { classifyShell, classifyTool, commandTarget, ownershipRedirect, toolServer } from "./policy.mjs";
 import { DEFAULT_EVERY, parseEvery } from "./time.mjs";
 
 const TRUST_ALIASES = {
@@ -121,6 +121,45 @@ function asMonitoring(value, name) {
   return { ...(project ? { project } : {}), ...(cluster ? { cluster } : {}) };
 }
 
+const DAY_MS = 24 * 60 * 60 * 1000;
+const DEFAULT_OWNERSHIP_MAX_AGE_DAYS = 30;
+
+// When the operator last confirmed who owns this cluster's resources, and whether
+// they live in Git. Optional on an environment, but a mutation is refused without
+// it: absent metadata is never read as "not managed".
+//   verifiedAt       required, an ISO date or date-time
+//   gitopsManaged    required boolean, no default
+//   gitopsController optional, for example "argocd"
+//   maxAgeDays       optional whole number 1 to 365, default 30
+function asOwnership(value, name) {
+  if (value == null) return null;
+  if (typeof value !== "object" || Array.isArray(value)) {
+    throw new Error(`Environment ${name} has an invalid ownership value. Use { "verifiedAt": "2026-01-31", "gitopsManaged": false }.`);
+  }
+  const verifiedAt = typeof value.verifiedAt === "string" ? value.verifiedAt.trim() : "";
+  if (!/^\d{4}-\d{2}-\d{2}(?:[T ]\d{2}:\d{2}.*)?$/.test(verifiedAt) || !Number.isFinite(Date.parse(verifiedAt))) {
+    throw new Error(`Environment ${name} has an invalid ownership.verifiedAt "${value.verifiedAt ?? ""}". Use an ISO date or date-time.`);
+  }
+  if (typeof value.gitopsManaged !== "boolean") {
+    throw new Error(`Environment ${name} has an invalid ownership.gitopsManaged. Use true or false; there is no default.`);
+  }
+  let gitopsController = "";
+  if (value.gitopsController != null) {
+    gitopsController = typeof value.gitopsController === "string" ? value.gitopsController.trim() : "";
+    if (!gitopsController) {
+      throw new Error(`Environment ${name} has an invalid ownership.gitopsController. Use a non-empty name such as "argocd".`);
+    }
+  }
+  let maxAgeDays = DEFAULT_OWNERSHIP_MAX_AGE_DAYS;
+  if (value.maxAgeDays != null && value.maxAgeDays !== "") {
+    maxAgeDays = Number(value.maxAgeDays);
+    if (!Number.isInteger(maxAgeDays) || maxAgeDays < 1 || maxAgeDays > 365) {
+      throw new Error(`Environment ${name} has an invalid ownership.maxAgeDays "${value.maxAgeDays}". Use a whole number of days from 1 to 365.`);
+    }
+  }
+  return { verifiedAt, gitopsManaged: value.gitopsManaged, gitopsController, maxAgeDays };
+}
+
 export function canonicalTrust(value, name) {
   if (value == null || value === "") return "read-only";
   const key = String(value).trim().toLowerCase().replace(/[\s_]+/g, "-");
@@ -158,6 +197,7 @@ function normalize(entry, seen) {
     schemaRegistryUrl: entry.schemaRegistryUrl ? String(entry.schemaRegistryUrl) : "",
     bootstrapServers: asList(entry.bootstrapServers),
     mcp: asList(entry.mcp).map(normalizeServer),
+    ownership: asOwnership(entry.ownership, name),
   };
 }
 
@@ -192,45 +232,147 @@ export function matchEnvironments(environments, target) {
   return [];
 }
 
-export function applyEnvironmentTrust(decision, environments, target) {
-  if (!environments || environments.length === 0) return decision;
-  if (decision.kind === "block" || decision.allow) return decision;
-  const matched = matchEnvironments(environments, target);
-  const chosen = matched.length > 0 ? matched : environments;
-  const trust = strictestTrust(chosen.map((env) => env.trust));
+// Ownership evidence for the chosen environments at `now`. The worst one wins
+// (missing, then stale, then fresh), and gitopsManaged is true if any chosen
+// environment says so. With no environment at all there is no evidence.
+export function ownershipEvidence(chosen, now = new Date()) {
+  if (!chosen || chosen.length === 0) return { state: "missing", gitopsManaged: false, gitopsController: "" };
+  const at = now instanceof Date ? now.getTime() : new Date(now).getTime();
+  let state = "fresh";
+  for (const env of chosen) {
+    const own = env.ownership;
+    let one = "fresh";
+    if (!own) one = "missing";
+    else {
+      const age = at - Date.parse(own.verifiedAt);
+      if (!Number.isFinite(age) || age > own.maxAgeDays * DAY_MS || age < -DAY_MS) one = "stale";
+    }
+    if (one === "missing" || (one === "stale" && state === "fresh")) state = one;
+  }
+  const managed = chosen.filter((env) => env.ownership?.gitopsManaged);
+  const gitopsController = managed.map((env) => env.ownership.gitopsController).find(Boolean) ?? "";
+  return { state, gitopsManaged: managed.length > 0, gitopsController };
+}
+
+/**
+ * The one decision for a call the policy has classified. Pure: no clock but
+ * options.now, no environment variables. Order:
+ *   1. a forbidden call is `block` at every trust level
+ *   2. a read is `allow`
+ *   2b. a mutation whose target is ambiguous (a repeated or overridden target flag) is `deny`
+ *   3. a mutation without fresh ownership evidence is held (`deny`), before any redirect
+ *   4. a mutation with fresh evidence that someone else owns is `redirect`
+ *   5. otherwise trust decides: read-only `deny`, ask `ask`, allow-all `allow`
+ *      for a write and `ask` for a destructive call
+ * The result has allow, kind, reason, action (allow, ask, deny, redirect or block),
+ * actionClass, and where they apply trust, environment, ownership and redirect.
+ * `redirectFor(evidence)` returns the redirect for the call, or null.
+ */
+export function decide(decision, environments, target, { now = new Date(), redirectFor = () => null } = {}) {
+  if (decision.kind === "block") return { ...decision, action: "block" };
+  if (decision.allow) return { ...decision, action: "allow" };
+
+  // A mutation that names its target twice, or overrides it, cannot be matched to one environment: the
+  // trust and the evidence of the one the gate picked may not be those of the cluster the tool reaches.
+  if (target?.ambiguous) {
+    return {
+      allow: false,
+      kind: "deny",
+      action: "deny",
+      actionClass: decision.actionClass,
+      reason: `The target cannot be resolved to one environment (${target.ambiguous}). Name it with one --context (or one --bootstrap-server) only, and no other target flag. ${decision.reason}`,
+    };
+  }
+
+  const hasEnvironments = Array.isArray(environments) && environments.length > 0;
+  const matched = hasEnvironments ? matchEnvironments(environments, target) : [];
+  const chosen = hasEnvironments ? (matched.length > 0 ? matched : environments) : [];
   const names = chosen.map((env) => env.name).join(", ");
   const where = matched.length === 0 ? `unmatched (${names})` : names;
-  if (trust === "allow-all") {
+  const evidence = ownershipEvidence(chosen, now);
+  const base = { actionClass: decision.actionClass, ownership: evidence.state };
+
+  if (!hasEnvironments) {
     return {
+      ...base,
+      allow: false,
+      kind: "deny",
+      action: "deny",
+      reason: `No environment is configured, so there is no ownership evidence. The call is refused until the environment's ownership is recorded. ${decision.reason}`,
+    };
+  }
+  const trust = strictestTrust(chosen.map((env) => env.trust));
+  const placed = { ...base, trust, environment: where };
+
+  if (evidence.state !== "fresh") {
+    return {
+      ...placed,
+      allow: false,
+      kind: "deny",
+      action: "deny",
+      reason: `Ownership evidence for ${where} is ${evidence.state}. The call is refused until it is recorded or renewed. ${decision.reason}`,
+    };
+  }
+  const redirect = redirectFor(evidence);
+  if (redirect) {
+    return {
+      ...placed,
+      allow: false,
+      kind: "deny",
+      action: "redirect",
+      redirect: { invariant: redirect.invariant, target: redirect.target },
+      reason: `${redirect.reason} Do not run it here (${redirect.invariant}). Change ${redirect.target} instead.`,
+    };
+  }
+  if (trust === "allow-all") {
+    if (decision.actionClass === "destructive") {
+      return {
+        ...placed,
+        allow: false,
+        kind: "confirm",
+        action: "ask",
+        reason: `Environment ${where} trust is allow-all. A destructive call needs the operator's approval for each call even under allow-all. ${decision.reason}`,
+      };
+    }
+    return {
+      ...placed,
       allow: true,
       kind: "allow",
-      trust,
-      environment: where,
+      action: "allow",
       reason: `Environment ${where} trust is allow-all. ${decision.reason}`,
     };
   }
   if (trust === "ask") {
     return {
-      ...decision,
-      trust,
-      environment: where,
+      ...placed,
+      allow: false,
+      kind: "confirm",
+      action: "ask",
       reason: `Environment ${where} trust is ask. ${decision.reason}`,
     };
   }
   return {
+    ...placed,
     allow: false,
     kind: "deny",
-    trust,
-    environment: where,
+    action: "deny",
     reason: `Environment ${where} trust is read-only. ${decision.reason}`,
   };
 }
 
-export function enforceShell(command, environments) {
-  return applyEnvironmentTrust(classifyShell(command), environments, commandTarget(command));
+// options: { now = new Date() }
+export function enforceShell(command, environments, options = {}) {
+  return decide(classifyShell(command), environments, commandTarget(command), {
+    now: options.now,
+    redirectFor: (evidence) => ownershipRedirect(command, evidence),
+  });
 }
 
-export function enforceTool(toolName, environments) {
+// options: { now = new Date(), arguments } where arguments is the tool's input.
+// An MCP tool is never redirected: the resource it acts on cannot be read from its name.
+export function enforceTool(toolName, environments, options = {}) {
   const server = toolServer(toolName);
-  return applyEnvironmentTrust(classifyTool(toolName), environments, server ? { mcp: server } : {});
+  return decide(classifyTool(toolName, options.arguments), environments, server ? { mcp: server } : {}, {
+    now: options.now,
+  });
 }

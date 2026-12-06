@@ -90,17 +90,17 @@ The open-Jiras panel needs `JIRA_BASE_URL`, `JIRA_EMAIL`, and `JIRA_API_TOKEN` i
 
 Run `gate` before a `kubectl`, `oc`, `helm`, or `kafka-*` command, with `--config` when the environment file exists.
 
-| Kind | What you do |
+| Action | What you do |
 | --- | --- |
-| `read` | The read may run. |
-| `allow` | Run it only when the operator already asked for that change. The matched environment is `allow-all`. |
-| `confirm` | Show the reason and wait. The matched environment is `ask`, or no environment file is loaded. |
-| `deny` | Stop. The environment is `read-only`, or the command matched nothing and the strictest trust is `read-only`. |
-| `block` | Stop. Secrets, tokens, exec, and shell chaining stay blocked on every trust level. |
+| `allow` | Run it. A read, or a write on an `allow-all` environment. Run a change only when the operator already asked for it. |
+| `ask` | Show the reason and wait. Run it only when the operator approves that exact command. The environment is `ask`, or the call is destructive on an `allow-all` environment. |
+| `deny` | Stop. The environment is `read-only`, or its ownership evidence is missing or stale (or no environment file is loaded). Tell the operator to record or renew the `ownership` block. |
+| `redirect` | Stop. Someone else owns the resource. Say where the change belongs, as the reason names it. |
+| `block` | Stop. Secrets, credentials, exec, and shell chaining stay blocked on every trust level. |
 
 Pi and Claude Code also run every command through this same policy before it executes, and refuse what it refuses. Do not try to get around a refusal. Under any other harness, `gate` first is the only check, so never skip it.
 
-`gate` prints the kind and does not run the command. A command with no `--context` or `--bootstrap-server` uses the strictest trust in the file. Put `--context` and `-n` on kubectl.
+`gate` prints the action and the reason and does not run the command. It exits 0 only for `allow`. A command with no `--context` or `--bootstrap-server` uses the strictest trust and the worst ownership evidence in the file. Put `--context` and `-n` on kubectl.
 
 ## Slack
 
