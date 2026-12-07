@@ -2,9 +2,12 @@ import { AsyncLocalStorage } from "node:async_hooks";
 import { createHash, randomUUID } from "node:crypto";
 import { access, appendFile, mkdir, readdir, readFile, rename, unlink, writeFile } from "node:fs/promises";
 import path from "node:path";
+import { hashRequest, recordAudit } from "./audit.mjs";
 import { summarize } from "./llm.mjs";
 import { acquireLoopLock, LoopBusyError } from "./lock.mjs";
-import { redactSecrets, scrubText } from "./scrub.mjs";
+import { holdsCredentialFlag, redactSecrets, scrubText } from "./scrub.mjs";
+import { credentialEnvelope, failClosed, formatVerifierReason, holdsCredential, resolveVerifierUrl, verdictOf } from "./verifier.mjs";
+import { reviewVisibleText } from "./verifier-proposals.mjs";
 import { tidyBriefText } from "./style.mjs";
 import { dayBounds, formatWarsaw, isDay, warsawDay } from "./time.mjs";
 
@@ -288,6 +291,162 @@ async function proposalBody(flag, actions, options) {
   };
 }
 
+// A check runs only when the caller asked for one. The CLI always asks, and
+// passes the loopback URL from resolveVerifierUrl. A direct call that does not
+// name a verifier, a URL, or verifyProposal leaves the draft alone.
+function verifierAsked(options) {
+  return Boolean(options && (options.verifyProposal || options.verifier || options.verifierUrl));
+}
+
+const VERDICT_RANK = { pass: 0, escalate: 1, repair: 2, block: 3 };
+const TOOL_FOR_KIND = { command: "check_command", manifest: "check_manifest", config: "check_config" };
+
+function verdictRank(verdict) {
+  return Object.prototype.hasOwnProperty.call(VERDICT_RANK, verdict) ? VERDICT_RANK[verdict] : 4;
+}
+
+function failingChecks(checks) {
+  return (Array.isArray(checks) ? checks : []).filter((check) => check?.verdict !== "pass");
+}
+
+// A secret or a credential is never an override. secret-read, a credential
+// flag, and a reason the reviewer withheld all count. An ordinary repair does not.
+function credentialRefusal(check) {
+  const rules = Array.isArray(check?.rules) ? check.rules : [];
+  const codes = Array.isArray(check?.codes) ? check.codes : [];
+  if (check?.reasonWithheld) return true;
+  if (rules.some((rule) => /secret|credential/i.test(String(rule)))) return true;
+  return codes.some((code) => /secret-exposure/i.test(String(code)));
+}
+
+// The verifier did not give a finding we can show the operator. Unreachable,
+// a timeout, and a reply this process refused all look like this. --force
+// does not step over them.
+function closedCheck(check) {
+  if (check?.failureMode) return true;
+  const rules = Array.isArray(check?.rules) ? check.rules : [];
+  return rules.some((rule) => /verifier-unreachable|evaluation-timeout|evaluation-error|ontology-version-mismatch|bundle-digest-mismatch/.test(String(rule)));
+}
+
+function scrubbedReason(check) {
+  const text = scrubText(check?.reason || "").replace(/[\r\n]+/g, " ").trim();
+  if (text) return text;
+  const verdict = Object.prototype.hasOwnProperty.call(VERDICT_RANK, check?.verdict) ? check.verdict : "repair";
+  return `Verifier verdict ${verdict}.`;
+}
+
+function checkFromEnvelope(envelope) {
+  const summary = verdictOf(envelope);
+  return {
+    kind: "command",
+    verdict: summary.verdict,
+    reason: formatVerifierReason(envelope),
+    codes: summary.codes,
+    rules: summary.rules,
+    claimStatus: summary.claimStatus,
+    failureMode: summary.failureMode,
+    findings: [],
+  };
+}
+
+function closedFinding(kind) {
+  return checkFromEnvelope(failClosed("check_command", "proposal", kind));
+}
+
+function verifierClient(options) {
+  const runner = options.verifier && typeof options.verifier === "object" ? options.verifier : {};
+  const raw = options.verifierUrl ?? runner.baseUrl;
+  if (raw && !resolveVerifierUrl({ baseUrl: raw })) return null;
+  const base = resolveVerifierUrl(raw ? { baseUrl: raw } : {});
+  if (!base) return null;
+  const timeoutMs = runner.timeoutMs ?? options.timeoutMs;
+  return {
+    baseUrl: base.href,
+    ...(timeoutMs === undefined ? {} : { timeoutMs }),
+    ...(typeof runner.fetchImpl === "function" ? { fetchImpl: runner.fetchImpl } : {}),
+  };
+}
+
+// The same extractor chat replies use. Nothing here rewrites the markdown:
+// the caller decides what a failing check means. A URL that is not loopback
+// is not called. A thrown check is the same as a verifier that cannot be reached.
+async function reviewChecks(markdown, options) {
+  const client = verifierClient(options);
+  if (!client) return [closedFinding("unreachable")];
+  const source = String(markdown ?? "");
+  // A credential outside a kubectl, oc, helm, kafka, YAML, or properties span
+  // is still a credential. It is refused here and is not sent to the verifier.
+  if (holdsCredential(source) || holdsCredentialFlag(source)) {
+    return [checkFromEnvelope(credentialEnvelope("check_command", "proposal"))];
+  }
+  try {
+    const reviewed = await reviewVisibleText(source, {
+      ...client,
+      gateContext: "proposal",
+      annotatePass: false,
+    });
+    return reviewed.checks;
+  } catch {
+    return [closedFinding("unreachable")];
+  }
+}
+
+function withFindings(markdown, checks) {
+  const bad = failingChecks(checks);
+  if (bad.length === 0) return { markdown, draft: /^Status: DRAFT/m.test(markdown) };
+  const block = ["## Verifier findings", "", ...bad.map((check) => `- ${scrubbedReason(check)}`)].join("\n");
+  let next = markdown;
+  if (!/^Status: DRAFT/m.test(next)) {
+    if (/^## Steps/m.test(next)) next = next.replace(/^## Steps/m, `${DRAFT_LINE}\n\n## Steps`);
+    else next = `${next.trimEnd()}\n\n${DRAFT_LINE}\n`;
+  }
+  next = next.replace(/^(Status: DRAFT.*)$/m, (line) => line + "\n\n" + block);
+  return { markdown: next, draft: true };
+}
+
+function refusalMessage(id, checks) {
+  const bad = failingChecks(checks);
+  const verdict = bad.map((check) => check.verdict).sort((a, b) => verdictRank(b) - verdictRank(a))[0] || "repair";
+  const reasons = bad.map(scrubbedReason).join(" ");
+  if (bad.some(closedCheck)) {
+    return `Refusing proposal ${id}: the verifier is unreachable. Verifier verdict ${verdict}. ${reasons}`;
+  }
+  if (bad.some(credentialRefusal)) {
+    return `Refusing proposal ${id}: verifier verdict ${verdict}. A secret or credential cannot be accepted. ${reasons}`;
+  }
+  return `Refusing proposal ${id}: verifier verdict ${verdict}. ${reasons}`;
+}
+
+function overrideAudit(markdown, checks) {
+  const bad = failingChecks(checks).filter((check) => !credentialRefusal(check) && !closedCheck(check));
+  const worst = bad.slice().sort((a, b) => verdictRank(b.verdict) - verdictRank(a.verdict))[0];
+  const codes = [];
+  const rules = [];
+  for (const check of bad) {
+    for (const code of check.codes ?? []) if (!codes.includes(code)) codes.push(code);
+    for (const rule of check.rules ?? []) if (!rules.includes(rule)) rules.push(rule);
+  }
+  return {
+    event: "proposal",
+    source: "cli",
+    tool: "propose",
+    requestKind: "proposal",
+    requestHash: hashRequest(markdown),
+    gate: { action: "allow" },
+    verifier: {
+      called: true,
+      tool: TOOL_FOR_KIND[worst?.kind] ?? "check_command",
+      verdict: worst?.verdict ?? "repair",
+      claimStatus: worst?.claimStatus ?? null,
+      codes,
+      rules,
+      failureMode: null,
+    },
+    finalVerdict: "allow",
+    operator: "approved",
+  };
+}
+
 export async function curateFlags(dir, options = {}) {
   const files = memoryPaths(dir);
   const now = options.now ?? new Date();
@@ -298,18 +457,26 @@ export async function curateFlags(dir, options = {}) {
   await mkdir(files.proposals, { recursive: true });
   // The model call stays outside the lock. The journal rewrite takes the lock
   // and merges by id, so a flag appended while the model runs is not lost.
+  // The verifier call stays out here too, next to the proposal file write.
   const openFlags = (await readJournal(files.flags)).filter((flag) => flag.status === "open");
   const open = Number.isFinite(limit) ? openFlags.slice(0, Math.max(0, limit)) : openFlags;
   const actions = open.length ? await readRecentActions(dir, 20) : [];
   const updates = new Map();
+  const checkDrafts = verifierAsked(options);
   for (const flag of open) {
     const target = skillTarget(flag.kind, flag.title);
     const { text, draft } = await proposalBody(flag, actions, options);
-    const markdown = proposalMarkdown(flag, text, target, draft);
+    let markdown = proposalMarkdown(flag, text, target, draft);
+    let markedDraft = draft;
+    if (checkDrafts) {
+      const annotated = withFindings(markdown, await reviewChecks(markdown, options));
+      markdown = annotated.markdown;
+      markedDraft = annotated.draft;
+    }
     const proposalFile = path.join(files.proposals, `${flag.id}.md`);
     await writeFile(proposalFile, markdown, "utf8");
     updates.set(flag.id, { ...flag, status: "proposed", proposal: `${flag.id}.md`, curatedAt: now.toISOString() });
-    created.push({ id: flag.id, file: proposalFile, target, draft });
+    created.push({ id: flag.id, file: proposalFile, target, draft: markedDraft });
   }
   await withMemoryLock(dir, "memory:curate", async () => {
     if (updates.size) {
@@ -370,6 +537,21 @@ export async function acceptProposal(dir, id, options = {}) {
     if (error.message?.includes("already exists")) throw error;
     if (error.code !== "ENOENT") throw error;
   }
+  // The check uses the markdown already read, and the lock stays held until
+  // the skill file is written or the accept is refused. Nothing is written
+  // on the way out of a refusal.
+  if (verifierAsked(options)) {
+    const checks = await reviewChecks(markdown, options);
+    const bad = failingChecks(checks);
+    if (bad.length) {
+      const blocked = bad.some((check) => credentialRefusal(check) || closedCheck(check));
+      if (blocked || !options.force) throw new Error(refusalMessage(proposalId, checks));
+      // The real clock, not --now. A failed audit write means the override
+      // was not recorded, so the skill is not created.
+      const recorded = await recordAudit(options.auditDir, overrideAudit(markdown, checks), new Date());
+      if (!recorded.ok) throw new Error(`Refusing proposal ${proposalId}: the override was not recorded.`);
+    }
+  }
   await mkdir(skillDir, { recursive: true });
   await writeFile(path.join(skillDir, "SKILL.md"), markdown, "utf8");
   const flags = await readJournal(files.flags);
@@ -383,6 +565,102 @@ export async function acceptProposal(dir, id, options = {}) {
   await ensureRootIndex(dir);
   return { target, skillDir };
   });
+}
+
+async function markdownUnder(root) {
+  const out = [];
+  let entries;
+  try {
+    entries = await readdir(root, { withFileTypes: true });
+  } catch (error) {
+    if (error.code === "ENOENT") return [];
+    throw error;
+  }
+  for (const entry of entries) {
+    if (entry.name.startsWith(".") || isMemorySidecar(entry.name)) continue;
+    const full = path.join(root, entry.name);
+    if (entry.isDirectory()) out.push(...await markdownUnder(full));
+    else if (entry.isFile() && entry.name.endsWith(".md")) out.push(full);
+  }
+  return out;
+}
+
+async function lintFiles(dir, repoRoot) {
+  const files = [];
+  const skillsRoot = path.join(repoRoot, "skills");
+  let skills = [];
+  try {
+    skills = await readdir(skillsRoot, { withFileTypes: true });
+  } catch (error) {
+    if (error.code !== "ENOENT") throw error;
+  }
+  for (const entry of skills) {
+    if (!entry.isDirectory() || PROTECTED_SKILLS.has(entry.name) || !SKILL_NAME.test(entry.name)) continue;
+    const file = path.join(skillsRoot, entry.name, "SKILL.md");
+    try {
+      await access(file);
+    } catch (error) {
+      if (error.code === "ENOENT") continue;
+      throw error;
+    }
+    files.push({ kind: "skill", name: `skills/${entry.name}`, file });
+  }
+  const runbooksRoot = path.join(repoRoot, "runbooks");
+  for (const file of await markdownUnder(runbooksRoot)) {
+    const relative = path.relative(runbooksRoot, file).split(path.sep).join("/");
+    files.push({ kind: "runbook", name: `runbooks/${relative}`, file });
+  }
+  const proposals = memoryPaths(dir).proposals;
+  let names = [];
+  try {
+    names = await readdir(proposals);
+  } catch (error) {
+    if (error.code !== "ENOENT") throw error;
+  }
+  const flags = await readJournal(memoryPaths(dir).flags);
+  for (const name of names) {
+    if (isMemorySidecar(name) || !name.endsWith(".md")) continue;
+    const flag = flags.find((row) => row.proposal === name || `${row.id}.md` === name);
+    if (flag && flag.status === "accepted") continue;
+    files.push({ kind: "proposal", name: `proposals/${name}`, file: path.join(proposals, name) });
+  }
+  files.sort((a, b) => a.kind.localeCompare(b.kind) || a.name.localeCompare(b.name));
+  return files;
+}
+
+function lintExit(items) {
+  let exitCode = 0;
+  for (const item of items) {
+    const failed = item.verdict !== "pass";
+    if (!failed) continue;
+    if (item.unreachable) return 2;
+    if (!item.informational && exitCode !== 2) exitCode = 1;
+  }
+  return exitCode;
+}
+
+// Custom skills, local runbooks, and pending proposals. A pending proposal is
+// reported and does not by itself fail the run. Exit 2 wins over exit 1: the
+// verifier was not reached, or the check failed closed.
+export async function lintMemory(dir, options = {}) {
+  const repoRoot = options.repoRoot || path.resolve(dir, "..");
+  const asked = verifierAsked(options);
+  const items = [];
+  for (const file of await lintFiles(dir, repoRoot)) {
+    const text = await readFile(file.file, "utf8");
+    const checks = asked ? await reviewChecks(text, options) : [closedFinding("unreachable")];
+    const bad = failingChecks(checks);
+    const verdict = bad.length === 0 ? "pass" : bad.map((check) => check.verdict).sort((a, b) => verdictRank(b) - verdictRank(a))[0];
+    items.push({
+      kind: file.kind,
+      name: file.name,
+      verdict: verdict || "repair",
+      informational: file.kind === "proposal",
+      unreachable: bad.some(closedCheck),
+      reasons: bad.map(scrubbedReason),
+    });
+  }
+  return { exitCode: lintExit(items), items };
 }
 
 // Close a flag without making a skill of it: a proposal nobody wants, or a note

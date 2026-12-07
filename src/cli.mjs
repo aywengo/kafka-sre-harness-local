@@ -18,6 +18,7 @@ import {
   appendDecision,
   appendFlag,
   curateFlags,
+  lintMemory,
   redactSecrets,
   readDigests,
   appendNoteEvent,
@@ -43,6 +44,7 @@ import { pollSlack, tokenSource } from "./slack.mjs";
 import { commandSource, loadSlackConfig } from "./slack-source.mjs";
 import { triage } from "./triage.mjs";
 import { resolveMaxRetries } from "./verifier-repair.mjs";
+import { resolveTimeout, resolveVerifierUrl } from "./verifier.mjs";
 
 function parseArgs(argv) {
   const [cmd, ...rest] = argv;
@@ -81,6 +83,20 @@ function lockFile(flags) {
 
 function memoryDir(flags) {
   return path.resolve(flags.memory || process.env.KAFKA_SRE_MEMORY || "memory");
+}
+
+// The CLI always asks the loopback verifier. A URL that is not loopback is
+// passed through as a non-loopback string so the check fails closed and does
+// not call it. A direct library call that omits these options does not check.
+function memoryVerifierOptions() {
+  const url = resolveVerifierUrl();
+  const timeoutMs = resolveTimeout();
+  const verifier = Number.isInteger(timeoutMs) ? { timeoutMs } : {};
+  return {
+    verifyProposal: true,
+    verifierUrl: url ? url.href : "http://invalid.invalid",
+    verifier,
+  };
 }
 
 async function remember(flags, fields) {
@@ -467,7 +483,8 @@ async function main() {
                       checks a Strimzi or Argo CD manifest with the verifier and prints it with a Git diff; it applies nothing and publishes nothing,
                       and --bundle or --repo/--branch make files or a local branch only when a person answers yes at the terminal;
                       the optional judge is read from config/verifier.json under the harness root, or under --root, as the launcher reads it
-  memory [show|flag|curate|accept|dismiss|decision|agent|notes] [--memory memory]
+  memory [show|flag|curate|accept|dismiss|lint|decision|agent|notes] [--memory memory]
+  memory lint [--json]   check custom skills and local runbooks with the loopback verifier
   memory agent --add "..." [--environment stg] [--until YYYY-MM-DD | --days N]   a note, optionally for a few days only
   memory notes [list [--state open|expired|archived|promoted|all] [--environment e] [--expiring [N]]]
   memory notes archive <id> [--reason "..."] | restore <id> [--until D | --days N] | promote <id> --to decision|skill ...
@@ -611,6 +628,7 @@ Real routes stay in config/clusters.json and config/schedules.json.
         now: when,
         noLlm: Boolean(flags["no-llm"]),
         llm: flags["no-llm"] ? undefined : await llmOptions(flags),
+        ...memoryVerifierOptions(),
       });
       if (created.length === 0) {
         process.stderr.write("memory: no open flags\n");
@@ -626,8 +644,29 @@ Real routes stay in config/clusters.json and config/schedules.json.
         now: when,
         repoRoot: path.resolve("."),
         force: Boolean(flags.force),
+        auditDir: resolveAuditDir({ flag: flags.audit, env: process.env, outbox: flagPath(flags, "outbox", "outbox") }),
+        ...memoryVerifierOptions(),
       });
       process.stdout.write(`accepted ${result.target}\n`);
+      return;
+    }
+    if (sub === "lint") {
+      const result = await lintMemory(dir, {
+        repoRoot: path.resolve("."),
+        ...memoryVerifierOptions(),
+      });
+      if (flags.json) {
+        process.stdout.write(`${JSON.stringify(result)}\n`);
+      } else if (result.items.length === 0) {
+        process.stdout.write("memory lint: nothing to check\n");
+      } else {
+        for (const item of result.items) {
+          const state = item.unreachable ? "unreachable" : item.informational ? "info" : item.verdict === "pass" ? "pass" : "fail";
+          const extra = item.reasons.length ? ` ${item.reasons.join(" ")}` : "";
+          process.stdout.write(`${state} ${item.kind} ${item.name}${extra}\n`);
+        }
+      }
+      if (result.exitCode) process.exitCode = result.exitCode;
       return;
     }
     if (sub === "dismiss") {
@@ -637,7 +676,7 @@ Real routes stay in config/clusters.json and config/schedules.json.
       process.stdout.write(`dismissed ${result.id}\n`);
       return;
     }
-    throw new Error(`Unknown memory command "${sub}". Try memory, memory flag, memory curate, memory accept, or memory dismiss.`);
+    throw new Error(`Unknown memory command "${sub}". Try memory, memory flag, memory curate, memory accept, memory lint, or memory dismiss.`);
   }
 
   if (cmd === "dashboard") {
