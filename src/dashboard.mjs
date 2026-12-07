@@ -34,6 +34,7 @@ import {
   promoteNote,
   readAgent,
   readJournal,
+  frameUntrustedMemory,
   readDigests,
   readRecentActions,
   redactSecrets,
@@ -946,8 +947,10 @@ export function notePacket({ environment, lines, context = {} }) {
     ...(context.decisions ?? []).map((row) => `- Decision (${String(row.at ?? "").slice(0, 10)}): ${oneLineText(`${row.title}: ${row.decision}${row.because ? ` Because ${row.because}` : ""}`, 300)}`),
     ...(context.notes ?? []).map((row) => `- Note (${String(row.at ?? "").slice(0, 10)}): ${oneLineText(row.text, 300)}`),
   ];
-  if (known.length) out.push("What has already been recorded for this environment (it may be out of date):", ...known);
-  else out.push("Nothing has been recorded yet for this environment.");
+  if (known.length) {
+    out.push("What has already been recorded for this environment (it may be out of date):");
+    out.push(frameUntrustedMemory(known.join("\n"), { label: environment }));
+  } else out.push("Nothing has been recorded yet for this environment.");
   out.push("Write the note.");
   return out.join("\n");
 }
@@ -969,14 +972,14 @@ async function recordsFor(memoryPath, scope, now = new Date()) {
 export const DIGEST_SYSTEM_PROMPT = "You condense an operator's recorded decisions and notes about one Kafka environment into a short brief for whoever investigates a problem there next. Use only what the records say. Keep what was decided apart from what was merely noted, and say so when two records disagree. Do not add advice, commands, causes, owners or dates that the records do not give. Write at most six sentences, in short paragraphs with a blank line between them, never one block of text." + " " + FRIENDLY_STYLE;
 
 export function digestPacket({ environment, decisions = [], notes = [] }) {
-  return [
-    `Environment: ${environment}`,
+  const records = [
     "Decisions recorded (oldest first):",
     ...(decisions.length ? decisions.map((row) => `- ${String(row.at ?? "").slice(0, 10)}${row.environment ? ` [${row.environment}]` : " [all environments]"}: ${oneLineText(`${row.title}: ${row.decision}${row.because ? ` Because ${row.because}` : ""}`, 400)}`) : ["- none"]),
     "Notes recorded (oldest first):",
     ...(notes.length ? notes.map((row) => `- ${String(row.at ?? "").slice(0, 10)}${row.environment ? ` [${row.environment}]` : " [all environments]"}: ${oneLineText(row.text, 400)}`) : ["- none"]),
-    "Write the brief.",
   ].join("\n");
+  const body = decisions.length || notes.length ? frameUntrustedMemory(records, { label: environment }) : records;
+  return [`Environment: ${environment}`, body, "Write the brief."].join("\n");
 }
 
 // For the Knowledge pane: each environment's records, and its brief if there is
@@ -1010,9 +1013,10 @@ export function noteIds(notes) {
 }
 
 export function tidyPacket(notes, ids = noteIds(notes)) {
+  const lines = notes.map((note, index) => `[${ids[index]}] ${String(note.at).slice(0, 10)}${note.environment ? ` [${note.environment}]` : " [all environments]"}: ${oneLine(note.text, 600)}`);
   return [
     "Notes (oldest first), each with its id:",
-    ...notes.map((note, index) => `[${ids[index]}] ${String(note.at).slice(0, 10)}${note.environment ? ` [${note.environment}]` : " [all environments]"}: ${oneLine(note.text, 600)}`),
+    frameUntrustedMemory(lines.join("\n"), { label: "notes" }),
     "Answer with the JSON.",
   ].join("\n");
 }
@@ -2732,7 +2736,7 @@ export function createDashboardServer(options) {
       if (stored && stored.fingerprint === fingerprint) return { skipped: "unchanged" };
     }
     const running = status.loopLock ? `${status.loopLock.owner}${status.loopLock.environment ? ` on ${status.loopLock.environment}` : ""}` : "";
-    const answer = await summarize(statePacket(status.loops, { now, running }), taskModelOptions(profile, { systemPrompt: STATE_BRIEF_SYSTEM_PROMPT, maxTokens: 500, fetchImpl: options.fetchImpl }));
+    const answer = await summarize(statePacket(status.loops, { now, running, framed: true }), taskModelOptions(profile, { systemPrompt: STATE_BRIEF_SYSTEM_PROMPT, maxTokens: 500, fetchImpl: options.fetchImpl }));
     if (!answer.used || !answer.text.trim()) throw Object.assign(new Error(answer.reason || "The model did not answer."), { status: 502 });
     const saved = await writeStateBrief(stateBriefPathFor(paths), { text: answer.text, fingerprint, model: answer.model || profile.model, now });
     const file = auto
