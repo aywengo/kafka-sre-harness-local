@@ -28,6 +28,7 @@ import {
   promoteNote,
   readNotes,
   showMemory,
+  buildMemoryBrief,
 } from "./memory.mjs";
 import { resolveSchedules, runDue } from "./schedule.mjs";
 import { fileURLToPath } from "node:url";
@@ -483,7 +484,8 @@ async function main() {
                       checks a Strimzi or Argo CD manifest with the verifier and prints it with a Git diff; it applies nothing and publishes nothing,
                       and --bundle or --repo/--branch make files or a local branch only when a person answers yes at the terminal;
                       the optional judge is read from config/verifier.json under the harness root, or under --root, as the launcher reads it
-  memory [show|flag|curate|accept|dismiss|lint|decision|agent|notes] [--memory memory]
+  memory [show|brief|flag|curate|accept|dismiss|lint|decision|agent|notes] [--memory memory]
+  memory brief --env <env> [--max-tokens 800] [--all-envs] [--unframed] [--json]   reads local memory only; historical context, not a live cluster read
   memory lint [--json]   check custom skills and local runbooks with the loopback verifier
   memory agent --add "..." [--environment stg] [--until YYYY-MM-DD | --days N]   a note, optionally for a few days only
   memory notes [list [--state open|expired|archived|promoted|all] [--environment e] [--expiring [N]]]
@@ -571,6 +573,28 @@ Real routes stay in config/clusters.json and config/schedules.json.
     const when = flags.now ? new Date(flags.now) : new Date();
     const limit = Number(flags.limit || 20);
     if (!Number.isFinite(limit) || limit < 1) throw new Error("memory --limit must be at least 1.");
+    if (sub === "brief") {
+      const allEnvs = Boolean(flags["all-envs"]);
+      const env = flags.env === undefined || flags.env === true ? "" : String(flags.env).trim();
+      if (!allEnvs && !env) throw new Error("memory brief needs --env <env>, or --all-envs.");
+      let maxTokens = 800;
+      if (flags["max-tokens"] !== undefined) {
+        const raw = flags["max-tokens"];
+        if (raw === true || !/^\d+$/.test(String(raw))) throw new Error("--max-tokens is a whole number from 100 to 4000.");
+        maxTokens = Number(raw);
+        if (maxTokens < 100 || maxTokens > 4000) throw new Error("--max-tokens is a whole number from 100 to 4000.");
+      }
+      const text = await buildMemoryBrief(dir, {
+        env,
+        allEnvs,
+        maxTokens,
+        now: when,
+        unframed: Boolean(flags.unframed),
+        json: Boolean(flags.json),
+      });
+      process.stdout.write(`${text}\n`);
+      return;
+    }
     if (sub === "show" || sub === "actions" || sub === "decisions") {
       process.stdout.write(`${await showMemory(dir, limit)}\n`);
       return;
@@ -676,7 +700,7 @@ Real routes stay in config/clusters.json and config/schedules.json.
       process.stdout.write(`dismissed ${result.id}\n`);
       return;
     }
-    throw new Error(`Unknown memory command "${sub}". Try memory, memory flag, memory curate, memory accept, memory lint, or memory dismiss.`);
+    throw new Error(`Unknown memory command "${sub}". Try memory, memory brief, memory flag, memory curate, memory accept, memory lint, or memory dismiss.`);
   }
 
   if (cmd === "dashboard") {

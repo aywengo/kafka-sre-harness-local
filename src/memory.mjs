@@ -1346,3 +1346,248 @@ export async function writeAgentNotes(dir, notes) {
   await withMemoryLock(dir, "memory:notes", () => atomicWrite(file, next));
   return blocks.length;
 }
+
+// The dashboard hashes this many newest decisions and open notes when it writes
+// a digest (DIGEST_RECORDS in dashboard.mjs). A brief trusts a digest only when
+// the same slice still hashes to the stored sourceHash.
+const DIGEST_RECORD_LIMIT = 40;
+const BRIEF_EMPTY = "There is nothing to brief.";
+
+function oneLine(text) {
+  return String(text ?? "").replace(/\s+/g, " ").trim();
+}
+
+function compareText(left, right) {
+  if (left < right) return -1;
+  if (left > right) return 1;
+  return 0;
+}
+
+function compareBriefItems(left, right) {
+  return compareText(left.envTag, right.envTag)
+    || compareText(String(left.at), String(right.at))
+    || compareText(left.sortId, right.sortId);
+}
+
+function briefEnvTag(environment) {
+  const name = String(environment ?? "").trim();
+  return name || "global";
+}
+
+// Empty environment is global for decisions, notes, and flags. An acknowledgement
+// always names an environment, so an empty one is left out.
+function briefIncludes(environment, { env, allEnvs, globalOk }) {
+  const name = String(environment ?? "").trim();
+  if (!name) return globalOk;
+  if (allEnvs) return true;
+  return name === env;
+}
+
+function briefDay(at, now) {
+  const date = new Date(at);
+  return Number.isNaN(date.getTime()) ? warsawDay(now) : warsawDay(date);
+}
+
+function briefItem({ kind, environment, at, sortId, body, now }) {
+  const envTag = briefEnvTag(environment);
+  const tag = `[Memory, ${briefDay(at, now)}, ${envTag}]`;
+  return {
+    kind,
+    envTag,
+    at: String(at ?? ""),
+    sortId: oneLine(sortId) || kind,
+    tag,
+    line: `${tag} ${oneLine(body)}`,
+  };
+}
+
+function appliesToEnvironment(row, environment) {
+  const name = String(row?.environment ?? "").trim();
+  return name === "" || name === environment;
+}
+
+function countPhrase(flags, proposals) {
+  const flagWord = flags === 1 ? "flag" : "flags";
+  const proposalWord = proposals === 1 ? "proposal" : "proposals";
+  return `${flags} open ${flagWord}, ${proposals} pending ${proposalWord}`;
+}
+
+function renderBrief(items, omitted, { json, framed }) {
+  if (json) {
+    const payload = {
+      items: items.map((item) => ({
+        tag: item.tag,
+        kind: item.kind,
+        environment: item.envTag,
+        at: item.at,
+        text: item.line,
+      })),
+      omitted,
+    };
+    if (omitted > 0) payload.footer = `+${omitted} more items omitted by token budget`;
+    return JSON.stringify(payload);
+  }
+  const lines = items.map((item) => item.line);
+  if (omitted > 0) lines.push(`+${omitted} more items omitted by token budget`);
+  const body = lines.join("\n");
+  return framed ? frameUntrustedMemory(body) : body;
+}
+
+// A token is Math.ceil(length / 4). The string the CLI prints, including its
+// trailing newline, the untrusted-memory wrapper, and the footer, stays inside
+// maxTokens * 4 characters. Take the longest prefix that still fits. Do not
+// skip a long record to fit a later short one.
+function fitBrief(items, maxTokens, mode) {
+  const maxChars = maxTokens * 4;
+  const accept = (text) => {
+    const printed = text.endsWith("\n") ? text : `${text}\n`;
+    return printed.length <= maxChars && Math.ceil(printed.length / 4) <= maxTokens;
+  };
+  for (let take = items.length; take >= 0; take -= 1) {
+    const text = renderBrief(items.slice(0, take), items.length - take, mode);
+    if (accept(text)) return text;
+  }
+  return renderBrief([], items.length, mode);
+}
+
+// Local files only. The same directory and the same clock produce the same text.
+// Decisions are the v0.1.0 rows: no status field, and every row counts as active.
+export async function buildMemoryBrief(dir, options = {}) {
+  const maxTokens = options.maxTokens === undefined ? 800 : options.maxTokens;
+  if (typeof maxTokens !== "number" || !Number.isInteger(maxTokens) || maxTokens < 100 || maxTokens > 4000) {
+    throw new Error("maxTokens is a whole number from 100 to 4000.");
+  }
+  const allEnvs = Boolean(options.allEnvs);
+  const env = String(options.env ?? "").trim();
+  if (!allEnvs && !env) throw new Error("memory brief needs --env <env>, or --all-envs.");
+  const now = options.now instanceof Date ? options.now : new Date(options.now ?? Date.now());
+  const scope = { env, allEnvs };
+  const json = Boolean(options.json);
+  const mode = { json, framed: !json && !options.unframed };
+
+  const files = memoryPaths(dir);
+  const [decisions, openNotes, digests, acks, openFlags, pending, flagRows] = await Promise.all([
+    readJournal(files.decisions),
+    listOpenNotes(dir, now),
+    readDigests(dir),
+    listActiveAcks(dir, now),
+    listOpenFlags(dir),
+    listPendingProposals(dir),
+    readJournal(files.flags),
+  ]);
+
+  const ackItems = acks
+    .filter((row) => briefIncludes(row.environment, { ...scope, globalOk: false }))
+    .map((row) => briefItem({
+      kind: "ack",
+      environment: row.environment,
+      at: row.at,
+      sortId: row.key,
+      body: `ack ${row.key}: ${row.reason || ""}`,
+      now,
+    }));
+
+  const decisionItems = decisions
+    .filter((row) => row && row.kind !== "corrupt")
+    .filter((row) => briefIncludes(row.environment, { ...scope, globalOk: true }))
+    .map((row) => briefItem({
+      kind: "decision",
+      environment: row.environment,
+      at: row.at,
+      sortId: row.title || row.decision || "",
+      body: `decision ${row.topic || ""}: ${row.title || ""}. ${row.decision || ""} because ${row.because || ""}`,
+      now,
+    }));
+
+  // A digest stands in for the notes it was written from, and only while its hash
+  // still matches those notes and the decisions beside them. A stale digest is
+  // dropped. The decisions themselves stay in the brief either way.
+  const suppressedNotes = new Set();
+  const digestItems = [];
+  const digestEnvs = allEnvs ? Object.keys(digests) : [env];
+  for (const environment of digestEnvs) {
+    if (!environment || typeof digests[environment] !== "object" || digests[environment] === null) continue;
+    const digest = digests[environment];
+    const text = typeof digest.text === "string" ? digest.text : "";
+    if (!oneLine(text)) continue;
+    const records = {
+      decisions: decisions.filter((row) => appliesToEnvironment(row, environment)).slice(-DIGEST_RECORD_LIMIT),
+      notes: openNotes.filter((row) => appliesToEnvironment(row, environment)).slice(-DIGEST_RECORD_LIMIT),
+    };
+    if (digest.sourceHash !== digestSourceHash(records)) continue;
+    for (const note of records.notes) suppressedNotes.add(note.id);
+    digestItems.push(briefItem({
+      kind: "digest",
+      environment,
+      at: digest.at,
+      sortId: "digest",
+      body: `digest ${text}`,
+      now,
+    }));
+  }
+
+  const noteItems = openNotes
+    .filter((note) => briefIncludes(note.environment, { ...scope, globalOk: true }))
+    .filter((note) => !suppressedNotes.has(note.id))
+    .map((note) => briefItem({
+      kind: "note",
+      environment: note.environment,
+      at: note.at,
+      sortId: note.id,
+      body: `note ${note.text}`,
+      now,
+    }));
+
+  // One count line per environment tag. A proposal is counted with the flag it
+  // came from, so that flag is not also counted as open.
+  const buckets = new Map();
+  const claimed = new Set();
+  const bucketFor = (environment) => {
+    if (!briefIncludes(environment, { ...scope, globalOk: true })) return null;
+    const tag = briefEnvTag(environment);
+    if (!buckets.has(tag)) buckets.set(tag, { environment, flags: 0, proposals: 0, at: "" });
+    return buckets.get(tag);
+  };
+  const later = (bucket, at) => {
+    const stamp = String(at ?? "");
+    if (stamp > bucket.at) bucket.at = stamp;
+  };
+  for (const proposal of pending) {
+    const flag = flagRows.find((row) => row && (row.proposal === proposal.file || `${row.id}.md` === proposal.file));
+    const bucket = bucketFor(flag ? flag.environment : "");
+    if (!bucket) continue;
+    bucket.proposals += 1;
+    if (flag?.id) claimed.add(flag.id);
+    later(bucket, flag?.at);
+  }
+  for (const flag of openFlags) {
+    if (claimed.has(flag.id)) continue;
+    const bucket = bucketFor(flag.environment);
+    if (!bucket) continue;
+    if (flag.status === "proposed") bucket.proposals += 1;
+    else if (flag.status === "open") bucket.flags += 1;
+    else continue;
+    later(bucket, flag.at);
+  }
+  const countItems = [...buckets.values()]
+    .filter((bucket) => bucket.flags > 0 || bucket.proposals > 0)
+    .map((bucket) => briefItem({
+      kind: "flags",
+      environment: bucket.environment,
+      at: bucket.at || now.toISOString(),
+      sortId: "flags",
+      body: countPhrase(bucket.flags, bucket.proposals),
+      now,
+    }));
+
+  const items = [
+    ...ackItems.sort(compareBriefItems),
+    ...decisionItems.sort(compareBriefItems),
+    ...[...digestItems, ...noteItems].sort(compareBriefItems),
+    ...countItems.sort(compareBriefItems),
+  ];
+  if (items.length === 0) {
+    return json ? JSON.stringify({ items: [], omitted: 0, text: BRIEF_EMPTY }) : BRIEF_EMPTY;
+  }
+  return fitBrief(items, maxTokens, mode);
+}
