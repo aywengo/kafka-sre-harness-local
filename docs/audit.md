@@ -78,6 +78,7 @@ Each writes at most one record for one decision.
 | Pi (`.pi/extensions/write-gate.js`) | The same rule, in `tool_call` and `user_bash`. A Pi file tool (`edit`, `write`) or an unknown tool put to the operator is a decision, recorded as `request_kind: file-tool`. An `mcp__` tool stays `mcp-tool`. |
 | OpenCode shim (`gateArgv`) | Every decision, including a refusal because the environments file does not hold. |
 | `propose` | One `proposal` record for each run, before anything is written. See [A proposal record](#a-proposal-record). |
+| `memory accept --force` | One `proposal` record when `--force` is what let a non-credential verifier finding through. `source` is `cli`, `tool` is `propose`, `request_kind` is `proposal`, `operator.decision` is `approved`, and `final_verdict` is `allow`. The request hash is the proposal text. A draft accepted with `--force` and no verifier finding writes nothing new. An unreachable verifier, a secret, or a credential refusal is not overridden, and writes no skill and no record. |
 | `triage`, `health` and `tick` | One `report` record for each run: `request_kind: incident`, the incident hash, the environment, the collectors that ran, and the final verdict of the report's model check when it has one. |
 
 A `collector` is listed when it ran and answered: Kafka, pod, event and Connect reads through kubectl (Connect only where a Connect cluster is configured), the broker disk reading when it returned a value, and the registry probe when the registry answered. A fixture incident is data and runs none.
