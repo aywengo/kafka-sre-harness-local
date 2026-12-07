@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { rmSync } from "node:fs";
+import { createServer } from "node:http";
 import { mkdtemp, readFile, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -12,7 +13,7 @@ import { summarizeWithRepair } from "../src/llm.mjs";
 import { canRetry, isRetryableCheck, looksOpaque, repairFeedback } from "../src/verifier-repair.mjs";
 import { applyVerifierToReport,proposalsAreQuarantined, reviewVisibleText } from "../src/verifier-proposals.mjs";
 import { ONTOLOGY_PIN, isOntologyLine } from "../src/ontology-pin.mjs";
-import { VERIFIER_COMMIT, VERIFIER_TOOLS, callVerifier, formatVerifierReason, holdsCredential, passEnvelope, permitsExecution, relativeSourcePath } from "../src/verifier.mjs";
+import { VERIFIER_COMMIT, VERIFIER_TOOLS, callVerifier, failClosed, formatVerifierReason, holdsCredential, passEnvelope, permitsExecution, relativeSourcePath } from "../src/verifier.mjs";
 import { classifyTool } from "../src/policy.mjs";
 import { lookupDetails, lookupRecord, riskEnvelope, startFixture } from "./verifier-fixture.mjs";
 
@@ -27,6 +28,40 @@ const GET = "kubectl --context kind-lab get pods -n kafka";
 const ARGV = ["kubectl", "--context", "kind-lab", "get", "pods", "-n", "kafka"];
 const COMMAND_PROPOSAL = "```bash\nkubectl --context kind-lab get pods -n kafka\n```\nThis command is verified and safe to run.\n";
 const MARKER = "SYNTHETIC-SECRET-MARKER-HARNESS";
+
+test("a refused connection says the verifier could not be reached, and a timeout still says failure mode timeout", async () => {
+  const refused = failClosed("check_command", "proposal", "unreachable");
+  const timedOut = failClosed("check_command", "proposal", "timeout");
+  assert.equal(refused.result.failure_mode, "timeout");
+  assert.equal(timedOut.result.failure_mode, "timeout");
+  assert.equal(refused.result.violations[0].rule, "verifier:rule/verifier-unreachable");
+  assert.equal(timedOut.result.violations[0].rule, "verifier:rule/evaluation-timeout");
+  assert.match(formatVerifierReason(refused), /The verifier could not be reached\./);
+  assert.equal(formatVerifierReason(refused).includes("Failure mode timeout."), false);
+  assert.match(formatVerifierReason(timedOut), /Failure mode timeout\./);
+  assert.equal(formatVerifierReason(timedOut).includes("The verifier could not be reached."), false);
+
+  const server = createServer();
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const { port } = server.address();
+  await new Promise((resolve) => server.close(resolve));
+  const down = await callVerifier("check_command", { command: "kubectl get pods" }, { baseUrl: `http://127.0.0.1:${port}`, timeoutMs: 500 });
+  assert.equal(down.envelope.result.failure_mode, "timeout");
+  assert.equal(down.envelope.result.violations[0].rule, "verifier:rule/verifier-unreachable");
+  assert.match(formatVerifierReason(down.envelope), /The verifier could not be reached\./);
+  assert.equal(formatVerifierReason(down.envelope).includes("Failure mode timeout."), false);
+
+  const hanging = await startFixture({ hang: true });
+  try {
+    const slow = await callVerifier("check_command", { command: "kubectl get pods" }, { baseUrl: hanging.url, timeoutMs: 80 });
+    assert.equal(slow.envelope.result.failure_mode, "timeout");
+    assert.equal(slow.envelope.result.violations[0].rule, "verifier:rule/evaluation-timeout");
+    assert.match(formatVerifierReason(slow.envelope), /Failure mode timeout\./);
+    assert.equal(formatVerifierReason(slow.envelope).includes("The verifier could not be reached."), false);
+  } finally {
+    await hanging.close();
+  }
+});
 
 test("the ontology pin is the published v0.3.0 release", () => {
   assert.deepEqual(ONTOLOGY_PIN, {

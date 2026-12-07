@@ -390,19 +390,80 @@ test("an unverified patch is block, whatever the verifier or the connection says
     capture(`verifier ${label}`, preview(decision));
   }
   const unreachable = await decide({}, ways.unreachable);
-  assert.match(unreachable.reason, /Failure mode timeout/);
+  assert.equal(unreachable.verification.failureMode, "timeout");
+  assert.ok(unreachable.verification.rules.includes("verifier:rule/verifier-unreachable"));
+  assert.match(unreachable.reason, /The verifier could not be reached\./);
+  assert.equal(/Failure mode timeout/.test(unreachable.reason), false);
   assert.match(unreachable.requiredCheck, /Confirm the verifier answers on loopback/);
   // A verifier that never answers.
   await withFixture({ hang: true }, async (fixture) => {
     const decision = await decide({ proposed: MARKED }, { baseUrl: fixture.url, timeoutMs: 100 });
     assert.equal(decision.word, "block");
+    assert.equal(decision.verification.failureMode, "timeout");
+    assert.ok(decision.verification.rules.includes("verifier:rule/evaluation-timeout"));
     assert.match(decision.reason, /Failure mode timeout/);
+    assert.equal(decision.reason.includes("The verifier could not be reached."), false);
+    assert.equal(decision.requiredCheck, "Confirm the verifier answers on loopback, then check this block again.");
     assertNotShown(decision, ["UNIQUE-MANIFEST-7731"]);
   });
   // A verifier that throws, whatever the reason.
   const thrown = await decide({ proposed: MARKED }, { fetchImpl: async () => { throw new Error("boom"); } });
   assert.equal(thrown.word, "block");
   assertNotShown(thrown, ["UNIQUE-MANIFEST-7731", "boom"]);
+});
+
+function schemaEnvelope(rule) {
+  const envelope = passEnvelope("check_manifest", "proposal");
+  envelope.result.verdict = "repair";
+  envelope.result.deterministic_verdict = "repair";
+  envelope.result.claim_status = "unverified";
+  envelope.result.quarantined = false;
+  envelope.result.failure_mode = "unknown-schema-or-version";
+  envelope.result.violations = [{
+    code: "ksre:violation-category/unknown-schema-or-version",
+    category: "ksre:violation-category/unknown-schema-or-version",
+    rule,
+    message: "The API version is not in the pinned schemas.",
+  }];
+  return envelope;
+}
+
+test("an unsupported api version is a schema check, and a pin mismatch is not a loopback failure", async () => {
+  const loopback = "Confirm the verifier answers on loopback, then check this block again.";
+  const pinned = "Confirm the running verifier matches the pinned ontology version and bundle digest, then check this block again.";
+  const schema = "Compare the API version and schema of this block with the reference pinned in the verifier before this block is used.";
+  const proposed = topic(6).replace("apiVersion: kafka.strimzi.io/v1\n", "apiVersion: kafka.strimzi.io/v1beta2\n");
+  const seen = counting(replying(schemaEnvelope("verifier:rule/unknown-manifest-schema")));
+  const unknown = await decide({ proposed }, { baseUrl: "http://127.0.0.1:9", timeoutMs: 500, fetchImpl: seen.fetchImpl });
+  assert.equal(unknown.word, "block");
+  assert.equal(unknown.verification.failureMode, "unknown-schema-or-version");
+  assert.deepEqual(unknown.verification.rules, ["verifier:rule/unknown-manifest-schema"]);
+  assert.equal(seen.calls[0].body.manifest_yaml.includes("kafka.strimzi.io/v1beta2"), true);
+  assert.equal(unknown.requiredCheck, schema);
+  assert.equal(unknown.requiredCheck.includes("loopback"), false);
+  assert.match(unknown.reason, /Failure mode unknown-schema-or-version/);
+  assert.equal(preview(unknown).includes(loopback), false);
+  assertNotShown(unknown, ["retention.ms"]);
+
+  await withFixture({ kind: "version" }, async (_fixture, verifier) => {
+    const decision = await decide({}, verifier);
+    assert.equal(decision.verification.failureMode, "unknown-schema-or-version");
+    assert.ok(decision.verification.rules.includes("verifier:rule/ontology-version-mismatch"));
+    assert.equal(decision.requiredCheck, pinned);
+    assert.equal(decision.requiredCheck.includes("loopback"), false);
+  });
+  await withFixture({ kind: "digest" }, async (_fixture, verifier) => {
+    const decision = await decide({}, verifier);
+    assert.equal(decision.verification.failureMode, "unknown-schema-or-version");
+    assert.ok(decision.verification.rules.includes("verifier:rule/bundle-digest-mismatch"));
+    assert.equal(decision.requiredCheck, pinned);
+  });
+  await withFixture({ kind: "malformed" }, async (_fixture, verifier) => {
+    const decision = await decide({}, verifier);
+    assert.equal(decision.verification.failureMode, "malformed-reply");
+    assert.equal(decision.requiredCheck, loopback);
+    assert.match(decision.reason, /Failure mode malformed-reply/);
+  });
 });
 
 test("strictProposalPass is true for one shape only", () => {

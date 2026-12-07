@@ -17,6 +17,7 @@ import {
   shimNames,
   writeShims,
 } from "../src/opencode-boundary.mjs";
+import { COMMAND } from "../src/dig.mjs";
 import { startFixture } from "./verifier-fixture.mjs";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
@@ -259,6 +260,34 @@ test("arguments without -- reach OpenCode as they are, and an option after the f
   assert.equal(run.status, 0, run.stderr);
   const started = (await records(w)).filter((item) => !item.probe);
   assert.deepEqual(started.map((item) => item.argv), [["run", "--check", "--model", "x y"]]);
+});
+
+test("--opencode-bin accepts an absolute path and a ./ path, and refuses a slash, .., a leading dash, and shell syntax", async () => {
+  const w = await world({ opencode: false });
+  const absoluteDir = path.join(w.base, "abs");
+  await mkdir(absoluteDir);
+  const absolute = path.join(absoluteDir, "opencode");
+  await writeExec(absolute, fake("opencode"));
+  const absRun = await runLauncher(w, ["--check", "--opencode-bin", absolute]);
+  assert.equal(absRun.status, 0, absRun.stderr);
+  assert.match(absRun.stdout, /OpenCode found at /);
+
+  const relativeDir = path.join(w.base, "rel");
+  await mkdir(path.join(relativeDir, "bin"), { recursive: true });
+  await writeExec(path.join(relativeDir, "bin", "opencode"), fake("opencode"));
+  const relRun = await exec(process.execPath, [launcher, "--check", "--opencode-bin", "./bin/opencode"], { env: launcherEnv(w), cwd: relativeDir });
+  assert.equal(relRun.status, 0, relRun.stderr);
+
+  for (const bin of ["/opt/homebrew/bin/opencode", "/usr/local/bin/my-agent", "./bin/opencode", "my-agent"]) {
+    assert.equal(COMMAND.test(bin), true, bin);
+  }
+  const rejected = ["", "/", "/opt/homebrew/bin/", "./", "..", "../opencode", "foo/../opencode", "-rf", "a b", "a;b", "a|b", "a&b", "a$b", "a`b", "a(b", "a)b", "a<b", "a>b", "a'b", 'a"b', "a\\b", "a*b", "a?b", "a[b", "a]b", "a{b", "a}b", "a!b", "a~b", "a#b"];
+  for (const bin of rejected) {
+    assert.equal(COMMAND.test(bin), false, JSON.stringify(bin));
+    const run = await runLauncher(w, ["--check", "--opencode-bin", bin]);
+    assert.equal(run.status, 1, JSON.stringify(bin));
+    assert.match(run.stderr, /must be a name or path/, JSON.stringify(bin));
+  }
 });
 
 test("--opencode-bin names the binary to start, and it must be a plain name or path", async () => {
