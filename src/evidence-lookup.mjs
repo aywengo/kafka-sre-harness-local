@@ -67,7 +67,7 @@ function lookupResult(tool, reply, gaps) {
     if (records.length === 0) addGap(gaps, "The lookup answered with no record the report can cite.");
     return records;
   }
-  if (kind === "nohit-match") addGap(gaps, "No knowledge-base record matched.");
+  if (kind === "nohit-match") addGap(gaps, tool === "lookup_fact_frames" ? "No fact frames matched in lookup_fact_frames." : "No knowledge-base record matched in lookup_kb.");
   else if (kind === "nohit-not-loaded") addGap(gaps, "No knowledge base is loaded in the verifier.");
   else addGap(gaps, UNANSWERED[tool]);
   return [];

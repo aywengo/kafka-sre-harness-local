@@ -22,8 +22,11 @@ export const DEFAULT_PREFACE = [
 ].join(" ");
 
 const PROMPT_VIA = ["argument", "clipboard"];
-// An executable by name or path. Anything a shell would read as syntax is out.
-export const COMMAND = /^[A-Za-z0-9_][A-Za-z0-9_./-]*$/;
+// An executable by name or path. A leading "/" is an absolute path and "./"
+// is a relative one. A bare slash, a trailing slash, a ".." segment, a leading
+// "-", whitespace, and anything a shell would read as syntax are out.
+const COMMAND_SEGMENT = "[A-Za-z0-9_][A-Za-z0-9_.-]*";
+export const COMMAND = new RegExp(`^(?:\\./(?:${COMMAND_SEGMENT}/)*${COMMAND_SEGMENT}|/(?:${COMMAND_SEGMENT}/)*${COMMAND_SEGMENT}|${COMMAND_SEGMENT}(?:/${COMMAND_SEGMENT})*)$`);
 const HARNESS_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const PROMPT_KEEP_MS = 7 * 24 * 3600 * 1000;
 
