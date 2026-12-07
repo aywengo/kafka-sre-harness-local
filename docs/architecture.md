@@ -85,6 +85,8 @@ Webhook posts set `redirect: "error"`. The model call does too. Webhook URLs are
 
 The collector's argv is fixed. Incident text is interpolated into the markdown and the model packet only.
 
+See [Memory architecture](memory-architecture.md) for how `memory/`, `outbox/journal/`, and `outbox/audit/` separate concerns today (`v0.1.0`) and how operational decision logs, linked action timelines, and local lexical recall are planned for `v0.2.0` (`#20`).
+
 ## Write gate
 
 `src/policy.mjs` classifies a call: kind `read`, `confirm` or `block`, and an `actionClass` of `read`, `write` or `destructive`. Anything not known to be a read or a write is destructive. `src/environments.mjs` (`decide`) turns that into one answer, the `action`, in this order:

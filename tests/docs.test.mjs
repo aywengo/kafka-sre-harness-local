@@ -44,6 +44,13 @@ test("the pages that point at the runbooks and loops sections reach them", async
   }
 });
 
+test("the memory architecture page and architecture page have no broken links, and docs/README.md links to memory-architecture.md", async () => {
+  for (const name of ["docs/memory-architecture.md", "docs/architecture.md"]) {
+    assert.deepEqual(await brokenLinks(path.join(root, name)), [], name);
+  }
+  assert.match(await readFile(path.join(root, "docs", "README.md"), "utf8"), /\(memory-architecture\.md\)/);
+});
+
 test("the incident flow diagram is well formed: every box is declared, every edge ends somewhere, every style is used", async () => {
   const doc = await readFile(path.join(root, "docs", "incidents.md"), "utf8");
   const blocks = [...doc.matchAll(/```mermaid\n([\s\S]*?)```/g)].map((match) => match[1]);

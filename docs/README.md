@@ -12,6 +12,7 @@ Operator notes for the local Strimzi on-call loop. Real cluster names, kube cont
 - [DGX Spark](dgx-spark.md) — run the CLI and dashboard summarizer on a DGX Spark NVFP4 server over an SSH loopback tunnel (summarizer only; Pi tool-calling awaits M10).
 - [FAQ](faq.md) — schedules that stay due, skipped webhooks, playbooks, and the write gate.
 - [Architecture](architecture.md) — the Pi session, the CLI, and where facts are allowed to go.
+- [Memory architecture](memory-architecture.md): local operational memory, decision logs, linked action journals, daily summaries, and the `v0.2.0` design (`#20`).
 - [Drift check](drift.md) — how the write gate is checked against the shared safety ontology, how to run it, and what a green run does not prove.
 - [Verifier](verifier.md) — the loopback check Pi and Claude Code run on commands, manifests, and config before execution and before a reply counts as advice.
 - [OpenCode](opencode.md) — the launcher that starts OpenCode only on read-only environments, the shims in front of kubectl, helm and the Kafka tools, and what stays uncovered.
