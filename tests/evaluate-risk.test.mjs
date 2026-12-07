@@ -205,6 +205,10 @@ test("a reply that is not exactly what the contract allows fails closed", async 
     ["the ontology bundle digest is wrong", repair, (b) => { b.ontology.bundle_digest = `sha256:${"0".repeat(64)}`; }, rules.digest],
     ["the contract version is the old line", repair, (b) => { b.result.contract_version = "0.2.0"; }, rules.version],
     ["the ontology commit is another commit", repair, (b) => { b.ontology.git_commit = "0".repeat(40); }, rules.version],
+    ["a release pin has an empty release tag", repair, (b) => { b.ontology.pin_status = "release"; b.ontology.release_tag = ""; }, rules.version],
+    ["a release pin has no release tag", repair, (b) => { b.ontology.pin_status = "release"; b.ontology.release_tag = null; }, rules.version],
+    ["the pin status is unknown", repair, (b) => { b.ontology.pin_status = "candidate"; }, rules.version],
+    ["an unreleased commit names a release tag", repair, (b) => { b.ontology.pin_status = "unreleased-commit"; b.ontology.release_tag = "v0.3.0"; }, rules.version],
   ];
   };
   for (const gate of GATES) {
@@ -220,6 +224,19 @@ test("a reply that is not exactly what the contract allows fails closed", async 
       assert.deepEqual(reply.envelope.details, {}, `${gate}: ${label}: the client invents no judge block`);
       assert.equal(reply.envelope.grants_write_authority, false);
     }
+  }
+});
+
+test("an unreleased-commit pin with a null release tag and the pinned commit and digest is accepted as it came", async () => {
+  // This documents current behaviour: the client checks the commit and digest, and keeps a null tag with this status.
+  for (const gate of GATES) {
+    const body = copy(riskEnvelope({ gate, verdict: gate === "proposal" ? "repair" : "block" }), (b) => {
+      b.ontology.pin_status = "unreleased-commit";
+      b.ontology.release_tag = null;
+    });
+    const reply = await ask(risk(gate), body);
+    assert.equal(reply.sent, true, gate);
+    assert.deepEqual(reply.envelope, body, gate);
   }
 });
 

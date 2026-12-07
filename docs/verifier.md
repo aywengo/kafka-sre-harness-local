@@ -14,7 +14,7 @@ node scripts/verifier-start.mjs
 uvx --from git+https://github.com/aywengo/kafka-sre-verifier-mcp@c8f9e57a3a5edc5f573dadffda281dddb31cb034 kafka-sre-verifier-mcp --transport http --host 127.0.0.1 --port 8765 --audit-log
 ```
 
-Add `--overlay-dir <folder>` to serve a folder of your own, or `--bundle-dir <folder>` to serve a public knowledge bundle. The launcher passes `--audit-log` and `--overlay-dir`, and the four judge flags only when you switch the judge on (see [Risk judge](#risk-judge)). `--audit-log` makes the verifier process write one structured audit record for each verification call to its own stderr, with hashes and closed words only. The harness's own records still go to `outbox/audit/` (see [Audit log](audit.md)).
+Add `--overlay-dir <folder>` to serve a folder of your own, or `--bundle-dir <folder>` to serve a public knowledge bundle. The launcher passes `--audit-log` and `--overlay-dir`, and the four judge flags only when you switch the judge on (see [Risk judge](#risk-judge)). `--audit-log` makes the verifier process write one structured audit record for each verification call to its own stderr. Those records are the verifier's own, with their own shape, and are not the harness records in `outbox/audit/` (see [The verifier's own records](audit.md#the-verifiers-own-records)).
 
 The default is `http://127.0.0.1:8765`. `KAFKA_SRE_VERIFIER_URL` replaces it and must be `http` on `127.0.0.1`, `localhost`, or `::1`, with no user, password, or path. `KAFKA_SRE_VERIFIER_TIMEOUT_MS` is the wait, from 50 to 30000, default 3000. An empty value leaves the default. A URL that is not loopback is not called.
 

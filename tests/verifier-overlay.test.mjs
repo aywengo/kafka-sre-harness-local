@@ -502,6 +502,24 @@ test("the real service serves the staged runbook, binds loopback, and refuses 0.
     for (const text of strings(replies)) {
       for (const absolute of roots) assert.equal(text.includes(absolute), false, text.slice(0, 80));
     }
+    // --audit-log: the service writes its own record to stderr, after the reply, so poll briefly.
+    const auditRecords = () => service.state.stderr.split("\n").flatMap((line) => {
+      try {
+        const parsed = JSON.parse(line);
+        return parsed && typeof parsed === "object" && !Array.isArray(parsed) && !Object.hasOwn(parsed, "event") ? [parsed] : [];
+      } catch {
+        return [];
+      }
+    }).filter((item) => item.schema_version === 1
+      && typeof item.request_hash === "string" && /^sha256:[0-9a-f]{64}$/.test(item.request_hash)
+      && item.transport === "http");
+    for (let waited = 0; auditRecords().length === 0 && waited < 5000; waited += 100) {
+      await new Promise((resolve) => setTimeout(resolve, 100));
+    }
+    assert.ok(auditRecords().length > 0, `no audit record on stderr\n${service.state.stderr.slice(-2000)}`);
+    for (const line of service.state.stderr.split("\n")) {
+      for (const absolute of roots) assert.equal(line.includes(absolute), false, line.slice(0, 80));
+    }
   } finally {
     service.stop();
   }

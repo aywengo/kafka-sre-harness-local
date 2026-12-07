@@ -2,7 +2,7 @@
 
 The harness keeps a local, append-only record of every gate and verifier decision it makes. It is a JSON Lines file for each month under `outbox/audit/`, which is gitignored with the rest of `outbox/`. It never leaves the machine and nothing in the harness reads it back.
 
-The verifier process keeps a log of its own. The launcher (`node scripts/verifier-start.mjs`) passes `--audit-log`, so the verifier writes one structured audit record for each verification call to its own stderr, with hashes and closed words only. The harness's own records still go to `outbox/audit/`.
+Everything on this page describes the harness's own records under `outbox/audit/`, except the short section [The verifier's own records](#the-verifiers-own-records).
 
 A line says that a decision was made, by which entry point, with which words, and a hash of what was asked. It does not say what was asked.
 
@@ -100,7 +100,7 @@ or with `jq -c . outbox/audit/2026-12.jsonl`.
 
 ## The planned cloud audit schema
 
-A later cloud service is planned to hold an audit event with a timestamp, a request hash, the tool or endpoint, the bundle and ontology versions, the matched rules and the final verdict. The fields above use those names and carry the same facts: `timestamp`, `request_hash`, `tool`, `ontology` with its bundle digest, `verifier.rules` and `final_verdict`. This page describes only the local file. The harness does not call that service, does not send a record to it and does not depend on it. A record is a complete line on its own, so the file can be read or shipped later by something else without changing the harness.
+A later cloud service is planned to hold an audit event with a timestamp, a request hash, the tool or endpoint, the bundle and ontology versions, the matched rules and the final verdict. The fields above use those names and carry the same facts: `timestamp`, `request_hash`, `tool`, `ontology` with its bundle digest, `verifier.rules` and `final_verdict`. Apart from the last section, this page describes only the local file. The harness does not call that service, does not send a record to it and does not depend on it. A record is a complete line on its own, so the file can be read or shipped later by something else without changing the harness.
 
 ## A proposal record
 
@@ -120,3 +120,7 @@ A later cloud service is planned to hold an audit event with a timestamp, a requ
 The line is written before any file or branch is created. If the line cannot be written, the run says `audit: not written` on stderr, and an approval is not acted on: nothing is created. A run that did not ask for a write is unchanged by a failed audit write.
 
 A record holds no manifest, no diff, no path, no summary and no branch name.
+
+## The verifier's own records
+
+The launcher (`node scripts/verifier-start.mjs`) passes `--audit-log`, so the verifier writes one structured record for each verification call to its own stderr. Those records follow the verifier's own audit record v1 ([`docs/audit-v1.md`](https://github.com/aywengo/kafka-sre-verifier-mcp/blob/c8f9e57a3a5edc5f573dadffda281dddb31cb034/docs/audit-v1.md) in kafka-sre-verifier-mcp), have no `event` field, and use the service's tool names and verdicts (`check_manifest`, `pass`, `repair`) rather than gate words. They hold hashes, closed words, rule and code ids, versions and timestamps, and no command, manifest or path. They go to the terminal that ran the launcher and are kept nowhere unless you redirect stderr, and the same stderr also carries the service's ordinary log lines. The field table, "What it never holds", and every other part of this page describe only the harness's records under `outbox/audit/`.

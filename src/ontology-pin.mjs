@@ -1,6 +1,6 @@
 // The ontology the verifier and this harness both refuse to drift from.
-// kafka-sre-ontology 0.3.x, pinned at the published v0.3.0 release: the commit,
-// the tag, and the bundle digest move together. A 0.2.x pin is not accepted.
+// kafka-sre-ontology 0.3.x, pinned at the published v0.3.0 release: the version,
+// the commit, the tag, and the bundle digest move together. A 0.2.x pin is not accepted.
 
 export const ONTOLOGY_PIN = Object.freeze({
   package: "ksre",
