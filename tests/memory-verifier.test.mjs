@@ -310,3 +310,77 @@ test("memory lint reports a poisoned skill and runbook, and a pending proposal d
     await repair.close();
   }
 });
+
+// A credential that is not inside a kubectl, oc, helm, kafka, YAML, or properties
+// span. The same marker the leak suite plants. It must not be sent or repeated.
+const PROSE_MARK = "SYNTHETIC-SECRET-MARKER-mem01";
+const BASH_MARK = "SYNTHETIC-SECRET-MARKER-mem02";
+const PROSE_SECRET = proposal("prose-secret", [
+  "kubectl get pods -n kafka",
+  "",
+  `The note says export KAFKA_PASSWORD=${PROSE_MARK} and then wait.`,
+].join("\n"));
+const BASH_SECRET = [
+  "Read the health URL, then stop.",
+  "",
+  "```bash",
+  `curl --token=${BASH_MARK} https://example.invalid/health`,
+  "```",
+  "",
+].join("\n");
+
+test("a credential in prose or a non-kubectl block is refused without a verifier call", async () => {
+  const pass = await startFixture({ kind: "pass" });
+  try {
+    const held = await factory();
+    await stage(held.dir, "prose-secret", PROSE_SECRET);
+    const refuse = (force) => acceptProposal(held.dir, "prose-secret", {
+      repoRoot: held.repoRoot,
+      now: NOW,
+      force,
+      auditDir: held.auditDir,
+      ...asked(pass.url),
+    });
+    for (const force of [false, true]) {
+      await assert.rejects(refuse(force), (error) => {
+        assert.match(error.message, /secret or credential/i);
+        assert.equal(error.message.includes(PROSE_MARK), false);
+        return true;
+      });
+    }
+    assert.equal(pass.requests.length, 0, "the prose credential is not sent");
+    await absent(skillFile(held.repoRoot, "prose-secret"));
+    assert.equal((await auditLines(held.auditDir)).lines.length, 0);
+
+    const drafted = await factory();
+    await appendFlag(drafted.dir, {
+      kind: "skill",
+      title: "prose secret",
+      detail: `The note says export KAFKA_PASSWORD=${PROSE_MARK} and then wait.`,
+    }, NOW);
+    const created = await curateFlags(drafted.dir, { now: NOW, noLlm: true, ...asked(pass.url) });
+    const text = await readFile(created[0].file, "utf8");
+    assert.match(text, /^Status: DRAFT/m);
+    assert.match(text, /## Verifier findings/);
+    const findings = text.slice(text.indexOf("## Verifier findings"), text.indexOf("## Steps"));
+    assert.match(findings, /Verifier verdict block/);
+    assert.equal(findings.includes(PROSE_MARK), false);
+    assert.equal(created[0].draft, true);
+    await absent(path.join(drafted.repoRoot, "skills", "prose-secret", "SKILL.md"));
+
+    const linted = await factory();
+    await mkdir(path.join(linted.repoRoot, "skills", "bash-secret"), { recursive: true });
+    await writeFile(path.join(linted.repoRoot, "skills", "bash-secret", "SKILL.md"), BASH_SECRET, "utf8");
+    await mkdir(path.join(linted.repoRoot, "runbooks"), { recursive: true });
+    await writeFile(path.join(linted.repoRoot, "runbooks", "curl.md"), BASH_SECRET, "utf8");
+    const report = await lintMemory(linted.dir, { repoRoot: linted.repoRoot, ...asked(pass.url) });
+    assert.equal(report.exitCode, 1);
+    const byName = Object.fromEntries(report.items.map((item) => [item.name, item]));
+    assert.equal(byName["skills/bash-secret"].verdict, "block");
+    assert.equal(byName["runbooks/curl.md"].verdict, "block");
+    assert.equal(JSON.stringify(report).includes(BASH_MARK), false);
+    assert.equal(pass.requests.length, 0, "the bash credential is not sent either");
+  } finally {
+    await pass.close();
+  }
+});

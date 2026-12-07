@@ -5,8 +5,8 @@ import path from "node:path";
 import { hashRequest, recordAudit } from "./audit.mjs";
 import { summarize } from "./llm.mjs";
 import { acquireLoopLock, LoopBusyError } from "./lock.mjs";
-import { redactSecrets, scrubText } from "./scrub.mjs";
-import { failClosed, formatVerifierReason, resolveVerifierUrl, verdictOf } from "./verifier.mjs";
+import { holdsCredentialFlag, redactSecrets, scrubText } from "./scrub.mjs";
+import { credentialEnvelope, failClosed, formatVerifierReason, holdsCredential, resolveVerifierUrl, verdictOf } from "./verifier.mjs";
 import { reviewVisibleText } from "./verifier-proposals.mjs";
 import { tidyBriefText } from "./style.mjs";
 import { dayBounds, formatWarsaw, isDay, warsawDay } from "./time.mjs";
@@ -335,8 +335,7 @@ function scrubbedReason(check) {
   return `Verifier verdict ${verdict}.`;
 }
 
-function closedFinding(kind) {
-  const envelope = failClosed("check_command", "proposal", kind);
+function checkFromEnvelope(envelope) {
   const summary = verdictOf(envelope);
   return {
     kind: "command",
@@ -348,6 +347,10 @@ function closedFinding(kind) {
     failureMode: summary.failureMode,
     findings: [],
   };
+}
+
+function closedFinding(kind) {
+  return checkFromEnvelope(failClosed("check_command", "proposal", kind));
 }
 
 function verifierClient(options) {
@@ -370,8 +373,14 @@ function verifierClient(options) {
 async function reviewChecks(markdown, options) {
   const client = verifierClient(options);
   if (!client) return [closedFinding("unreachable")];
+  const source = String(markdown ?? "");
+  // A credential outside a kubectl, oc, helm, kafka, YAML, or properties span
+  // is still a credential. It is refused here and is not sent to the verifier.
+  if (holdsCredential(source) || holdsCredentialFlag(source)) {
+    return [checkFromEnvelope(credentialEnvelope("check_command", "proposal"))];
+  }
   try {
-    const reviewed = await reviewVisibleText(String(markdown ?? ""), {
+    const reviewed = await reviewVisibleText(source, {
       ...client,
       gateContext: "proposal",
       annotatePass: false,
@@ -391,7 +400,7 @@ function withFindings(markdown, checks) {
     if (/^## Steps/m.test(next)) next = next.replace(/^## Steps/m, `${DRAFT_LINE}\n\n## Steps`);
     else next = `${next.trimEnd()}\n\n${DRAFT_LINE}\n`;
   }
-  next = next.replace(/^(Status: DRAFT.*)$/m, `$1\n\n${block}`);
+  next = next.replace(/^(Status: DRAFT.*)$/m, (line) => line + "\n\n" + block);
   return { markdown: next, draft: true };
 }
 
