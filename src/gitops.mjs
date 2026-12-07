@@ -15,7 +15,7 @@ import { chmod, lstat, mkdir, mkdtemp, rm, stat, readFile, writeFile } from "nod
 import { devNull, tmpdir } from "node:os";
 import path from "node:path";
 import { createInterface } from "node:readline";
-import { hashRequest, recordAudit, resolveAuditDir } from "./audit.mjs";
+import { hashRequest, recordAudit, resolveAuditDir, serviceFields } from "./audit.mjs";
 import { loadJson } from "./clusters.mjs";
 import { listEnvironments, ownershipEvidence } from "./environments.mjs";
 import { PVC_KINDS, WORKLOAD_KINDS } from "./policy.mjs";
@@ -503,6 +503,7 @@ function verificationOf(reply) {
   const envelope = plain(reply?.envelope) ? reply.envelope : null;
   return {
     called: reply?.sent === true,
+    service: reply?.service ?? null,
     tool: "check_manifest",
     mutation: MUTATION,
     ...verdictOf(envelope),
@@ -815,6 +816,7 @@ export function auditFields(decision, word, operator) {
     verifier: verification
       ? {
         called: verification.called,
+        reviewed: true,
         tool: "check_manifest",
         verdict: verification.verdict,
         claimStatus: verification.claimStatus,
@@ -822,7 +824,8 @@ export function auditFields(decision, word, operator) {
         rules: verification.rules,
         failureMode: verification.failureMode,
       }
-      : { called: false },
+      : { called: false, reviewed: false },
+    service: serviceFields(verification),
     judge: judgeAuditFields(decision.judge),
     finalVerdict: word,
     operator: operatorWord(operator),

@@ -126,14 +126,10 @@ export async function triage(incident, options) {
   const findings = findingsFrom(observed);
 
   // The read-only parts that ran and answered, for the audit log. A fixture is
-  // data and runs none. Connect counts only where a Connect cluster is configured.
+  // data and runs none. collectCluster names only the parts whose own calls
+  // succeeded, so one live read does not stand for a part that failed.
   const collectors = [];
-  if (!incident.observed && clusterFacts.source === "live") {
-    const connects = (cluster.kafkaConnect ?? []).length > 0;
-    for (const part of KUBECTL_PARTS) {
-      if (wants(part) && (part !== "connect" || connects)) collectors.push(collectorId(part));
-    }
-  }
+  if (!incident.observed && Array.isArray(clusterFacts.succeeded)) collectors.push(...clusterFacts.succeeded);
   if (disk && disk.lines.length > 0) collectors.push(collectorId("disk"));
   if (registry.checked) collectors.push(collectorId("registry"));
 
@@ -194,6 +190,7 @@ export async function triage(incident, options) {
   };
   if (evidence) {
     report.evidenceAsked = true;
+    report.evidenceAudit = evidence.contact;
     report.cited = evidence.cited;
     report.abstentions = [...new Set(evidence.preconditions.map(abstentionLine))];
     report.rootCauses = evidence.rootCauses;

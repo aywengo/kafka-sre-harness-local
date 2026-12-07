@@ -513,10 +513,20 @@ test("the real service serves the staged runbook, binds loopback, and refuses 0.
     }).filter((item) => item.schema_version === 1
       && typeof item.request_hash === "string" && /^sha256:[0-9a-f]{64}$/.test(item.request_hash)
       && item.transport === "http");
-    for (let waited = 0; auditRecords().length === 0 && waited < 5000; waited += 100) {
+    for (let waited = 0; auditRecords().length < 3 && waited < 5000; waited += 100) {
       await new Promise((resolve) => setTimeout(resolve, 100));
     }
-    assert.ok(auditRecords().length > 0, `no audit record on stderr\n${service.state.stderr.slice(-2000)}`);
+    const found = auditRecords();
+    assert.equal(found.length, 3, `expected three audit records\n${service.state.stderr.slice(-2000)}`);
+    const pair = (item) => [item.tool, item.final_verdict];
+    assert.deepEqual(found.map(pair), [
+      ["lookup_kb", "pass"],
+      ["lookup_fact_frames", "pass"],
+      ["lookup_kb", "pass"],
+    ]);
+    assert.equal(found.filter((item) => item.tool === "lookup_kb" && item.final_verdict === "pass").length, 2);
+    assert.equal(found.filter((item) => item.tool === "lookup_fact_frames" && item.final_verdict === "pass").length, 1);
+    for (const item of found) assert.equal(item.verifier.verdict, item.final_verdict);
     for (const line of service.state.stderr.split("\n")) {
       for (const absolute of roots) assert.equal(line.includes(absolute), false, line.slice(0, 80));
     }

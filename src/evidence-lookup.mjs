@@ -41,6 +41,42 @@ async function ask(tool, args, options) {
   }
 }
 
+// One row per lookup this run attempted. sent is whether that request left the
+// process. The verdict is the envelope's, including a local refusal.
+function contactRow(tool, reply) {
+  const result = reply?.envelope?.result;
+  const violations = Array.isArray(result?.violations) ? result.violations : [];
+  return {
+    tool,
+    sent: reply?.sent === true,
+    verdict: result?.verdict ?? null,
+    claimStatus: result?.claim_status ?? null,
+    codes: violations.map((item) => item.code),
+    rules: violations.map((item) => item.rule),
+    failureMode: result?.failure_mode ?? null,
+    service: reply?.service ?? null,
+  };
+}
+
+// reviewed: this run decided to ask the verifier. called and invocations count
+// only the requests that were sent. tool and verdict are the first of those.
+export function evidenceContact(rows) {
+  const sent = rows.filter((row) => row.sent);
+  const first = sent[0] ?? null;
+  return {
+    reviewed: rows.length > 0,
+    called: sent.length > 0,
+    invocations: sent.length,
+    tool: first?.tool ?? null,
+    verdict: first?.verdict ?? null,
+    claimStatus: first?.claimStatus ?? null,
+    codes: first?.codes ?? [],
+    rules: first?.rules ?? [],
+    failureMode: first?.failureMode ?? null,
+    service: first?.service ?? null,
+  };
+}
+
 // "answered", "nohit-match", "nohit-not-loaded", or "unanswered".
 function classify(reply) {
   const result = reply?.envelope?.result;
@@ -80,6 +116,12 @@ function lookupResult(tool, reply, gaps) {
 export async function collectEvidence({ playbook, findings, symptom } = {}, verifierOptions = {}) {
   const gaps = [];
   const records = [];
+  const contacts = [];
+  const asked = async (tool, args) => {
+    const reply = await ask(tool, args, verifierOptions);
+    contacts.push(contactRow(tool, reply));
+    return reply;
+  };
   const take = (list) => {
     for (const record of list) {
       if (records.length >= MAX_CITED) return;
@@ -87,19 +129,19 @@ export async function collectEvidence({ playbook, findings, symptom } = {}, veri
     }
   };
 
-  take(lookupResult("lookup_kb", await ask("lookup_kb", { query: buildQuery(playbook, findings), limit: 5 }, verifierOptions), gaps));
+  take(lookupResult("lookup_kb", await asked("lookup_kb", { query: buildQuery(playbook, findings), limit: 5 }), gaps));
 
   let plan = { checks: [], rootCauses: [] };
   if (symptom !== undefined && symptom !== null && symptom !== "") {
     if (typeof symptom !== "string" || !SYMPTOM.test(symptom)) {
       gaps.push("The incident symptom was ignored because it is not a ksre:symptom id.");
     } else {
-      const planned = await ask("plan_diagnostics", { symptom }, verifierOptions);
+      const planned = await asked("plan_diagnostics", { symptom });
       if (classify(planned) === "answered") plan = planChecks(planned.envelope);
       else if (planned?.sent === true && planned.envelope?.result?.verdict === "repair" && !planned.envelope.result.failure_mode) {
         addGap(gaps, "The verifier has no diagnostic plan for the incident symptom.");
       } else addGap(gaps, UNANSWERED.plan_diagnostics);
-      take(lookupResult("lookup_fact_frames", await ask("lookup_fact_frames", { symptom, limit: 10 }, verifierOptions), gaps));
+      take(lookupResult("lookup_fact_frames", await asked("lookup_fact_frames", { symptom, limit: 10 }), gaps));
     }
   }
 
@@ -107,6 +149,7 @@ export async function collectEvidence({ playbook, findings, symptom } = {}, veri
 
   return {
     asked: true,
+    contact: evidenceContact(contacts),
     cited: records,
     preconditions: missingPreconditions(preconditions({ plan, cited: records }), OBSERVED_CHECKS),
     rootCauses: plan.rootCauses,

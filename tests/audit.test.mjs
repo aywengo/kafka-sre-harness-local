@@ -21,6 +21,7 @@ import {
   recordAudit,
   resolveAuditDir,
   reviewFields,
+  serviceFields,
 } from "../src/audit.mjs";
 import { enforceShell, listEnvironments } from "../src/environments.mjs";
 import { gateArgv } from "../src/opencode-boundary.mjs";
@@ -28,6 +29,7 @@ import { ownershipRedirect } from "../src/policy.mjs";
 import { ONTOLOGY_PIN } from "../src/ontology-pin.mjs";
 import { triage } from "../src/triage.mjs";
 import { STATIC, VERIFIER_COMMIT, canonicalJson } from "../src/verifier.mjs";
+import { startPinnedVerifier } from "./pinned-verifier.mjs";
 import { startFixture } from "./verifier-fixture.mjs";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
@@ -73,7 +75,7 @@ async function records(dir) {
 
 const FULL_KEYS = [
   "schema_version", "timestamp", "event", "source", "tool", "request_kind", "request_hash", "environment",
-  "environment_matched", "collectors", "gate", "verifier", "judge", "ontology", "verifier_commit",
+  "environment_matched", "collectors", "gate", "verifier", "judge", "ontology", "verifier_commit", "service",
   "final_verdict", "operator", "withheld",
 ];
 
@@ -99,7 +101,8 @@ function assertClosed(record) {
   assert.deepEqual(Object.keys(record.gate), ["action", "action_class", "trust", "ownership", "redirect_invariant"]);
   assert.ok(record.gate.action === null || WORDS.includes(record.gate.action));
   assert.ok(record.final_verdict === null || WORDS.includes(record.final_verdict));
-  assert.deepEqual(Object.keys(record.verifier), ["called", "tool", "verdict", "claim_status", "codes", "rules", "failure_mode"]);
+  assert.deepEqual(Object.keys(record.verifier), ["called", "reviewed", "tool", "verdict", "claim_status", "codes", "rules", "failure_mode"]);
+  assert.deepEqual(Object.keys(record.service), ["pin_status", "release_tag", "stale"]);
   assert.deepEqual(Object.keys(record.judge), ["enabled", "called", "status", "verdict"]);
   assert.deepEqual(record.ontology, { version: ONTOLOGY_PIN.version, bundle_digest: ONTOLOGY_PIN.bundle_digest });
   assert.equal(record.verifier_commit, VERIFIER_COMMIT);
@@ -147,6 +150,7 @@ test("a record has every field, in a fixed order, with the pinned versions", () 
     gate: { action: "deny", action_class: "write", trust: "read-only", ownership: "fresh", redirect_invariant: "ksre:ownership-invariant/R3" },
     verifier: {
       called: true,
+      reviewed: false,
       tool: "check_command",
       verdict: "block",
       claim_status: "unverified",
@@ -157,6 +161,7 @@ test("a record has every field, in a fixed order, with the pinned versions", () 
     judge: { enabled: true, called: true, status: "warn", verdict: "warn" },
     ontology: { version: "0.3.0", bundle_digest: ONTOLOGY_PIN.bundle_digest },
     verifier_commit: "c8f9e57a3a5edc5f573dadffda281dddb31cb034",
+    service: { pin_status: null, release_tag: null, stale: false },
     final_verdict: "block",
     operator: { decision: "rejected" },
     withheld: [],
@@ -350,11 +355,17 @@ test("decisionFields and reviewFields read only the closed parts of what a decis
   assert.deepEqual(decisionFields(undefined).environment, []);
   assert.equal(decisionFields({ action: "allow" }).environmentMatched, null);
 
-  assert.deepEqual(reviewFields(undefined), { called: false });
-  assert.deepEqual(reviewFields({ checked: false, execute: true }), { called: false });
+  assert.deepEqual(reviewFields(undefined), { called: false, reviewed: false });
+  assert.deepEqual(reviewFields({ checked: false, execute: true }), { called: false, reviewed: false });
+  assert.equal(reviewFields({ checked: true, sent: false, verdict: "block", envelope: { tool: "check_command" } }).called, false);
+  assert.equal(reviewFields({ checked: true, sent: false, verdict: "block", envelope: { tool: "check_command" } }).reviewed, true);
+  assert.equal(reviewFields({ checked: true, sent: true, verdict: "pass", envelope: { tool: "check_command" } }).called, true);
+  assert.deepEqual(serviceFields(undefined), { pin_status: null, release_tag: null, stale: false });
+  assert.deepEqual(serviceFields({ service: { pin_status: "unreleased-commit", release_tag: null, stale: true } }), { pin_status: "unreleased-commit", release_tag: null, stale: true });
   const failed = buildAuditRecord({ verifier: failedReviewFields() }, NOW).verifier;
   assert.deepEqual(failed, {
-    called: true,
+    called: false,
+    reviewed: true,
     tool: "check_command",
     verdict: "block",
     claim_status: "unverified",
@@ -553,7 +564,7 @@ test("the module has no way to rewrite, truncate, rename or delete an audit file
   assert.deepEqual(names, [
     "AUDIT_SCHEMA_VERSION", "EVENTS", "GATE_WORDS", "JUDGE_STATUSES", "MAX_LINE_BYTES", "OPERATOR_DECISIONS", "REQUEST_KINDS", "SOURCES", "TOOLS",
     "appendAudit", "auditFile", "buildAuditRecord", "decisionFields", "failedReviewFields", "guardRecord", "hashRequest", "hashToolCall",
-    "recordAudit", "resolveAuditDir", "reviewFields",
+    "recordAudit", "resolveAuditDir", "reviewFields", "serviceFields",
   ]);
   const text = await readFile(path.join(root, "src", "audit.mjs"), "utf8");
   const fsImports = [...text.matchAll(/import \{([^}]*)\} from "node:fs(?:\/promises)?"/g)].flatMap((match) => match[1].split(",").map((name) => name.trim()));
@@ -724,7 +735,10 @@ test("the Claude Code hook records a refusal, an ask, a verifier check and an MC
     const read = await call(bash(READ));
     assert.equal(read.result.stdout, "");
     assert.equal(read.added.length, 1);
-    assert.deepEqual([read.added[0].source, read.added[0].gate.action, read.added[0].final_verdict, read.added[0].verifier.called, read.added[0].verifier.verdict, read.added[0].verifier.tool], ["claude-code", "allow", "allow", true, "pass", "check_command"]);
+    assert.deepEqual([read.added[0].source, read.added[0].gate.action, read.added[0].final_verdict, read.added[0].verifier.called, read.added[0].verifier.reviewed, read.added[0].verifier.verdict, read.added[0].verifier.tool], ["claude-code", "allow", "allow", true, true, "pass", "check_command"]);
+    assert.equal(read.added[0].service.stale, false);
+    assert.equal(read.added[0].service.pin_status, "release");
+    assert.equal(read.added[0].verifier_commit, VERIFIER_COMMIT);
 
     // A refusal.
     const denied = await call(bash(WRITE_DENIED));
@@ -1017,11 +1031,11 @@ test("the OpenCode gate records every decision, keeps its return value, and writ
   const config = await writeConfig([{ name: "ro", trust: "read-only", kubeContext: "ro-ctx", namespace: "kafka", ownership: OWNED() }]);
   const audit = path.join(await temp(), "audit");
   const argvOf = (text) => text.split(" ");
-  const pass = async () => ({ checked: true, execute: true, verdict: "pass", codes: [], rules: [], claimStatus: "observed", failureMode: null, envelope: { tool: "check_command" } });
+  const pass = async () => ({ checked: true, sent: true, execute: true, verdict: "pass", codes: [], rules: [], claimStatus: "observed", failureMode: null, envelope: { tool: "check_command" } });
   const cases = [
     { argv: argvOf(READ), verify: pass, want: { run: true, word: "allow", source: "verifier" }, gate: "allow", final: "allow", called: true },
     { argv: argvOf(WRITE_DENIED), verify: pass, want: { run: false, word: "deny", source: "gate" }, gate: "deny", final: "deny", called: false },
-    { argv: argvOf(READ), verify: async () => { throw new Error("boom"); }, want: { run: false, word: "block", source: "verifier" }, gate: "allow", final: "block", called: true },
+    { argv: argvOf(READ), verify: async () => { throw new Error("boom"); }, want: { run: false, word: "block", source: "verifier" }, gate: "allow", final: "block", called: false },
     { argv: argvOf(READ), verify: async () => ({ checked: false, execute: true }), want: { run: false, word: "block", source: "verifier" }, gate: "allow", final: "block", called: false },
     { argv: [], verify: pass, want: { run: false, word: "block", source: "gate" }, gate: "block", final: "block", called: false },
   ];
@@ -1040,6 +1054,9 @@ test("the OpenCode gate records every decision, keeps its return value, and writ
     assert.deepEqual(record.operator, { decision: "not-asked" });
   });
   assert.equal(all[0].request_hash, hashRequest(READ));
+  assert.equal(all[0].verifier.reviewed, true);
+  assert.equal(all[2].verifier.reviewed, true, "a thrown verifier call is a local decision");
+  assert.equal(all[2].verifier.called, false, "a thrown verifier call did not send a request");
   assert.equal(all[2].verifier.failure_mode, "malformed-reply");
   // A config that does not hold: a block, and no gate word, because the gate did not run.
   const broken = await gateArgv(argvOf(READ), { configFile: path.join(audit, "missing.json"), verify: pass, auditDir: audit });
@@ -1088,6 +1105,8 @@ test("a triage run writes one report record: the incident hash, the environment 
   assert.deepEqual(record.collectors, [], "a fixture is data, so no collector ran");
   assert.deepEqual(record.gate, { action: null, action_class: null, trust: null, ownership: null, redirect_invariant: null });
   assert.equal(record.verifier.called, false);
+  assert.equal(record.verifier.reviewed, false);
+  assert.equal(record.service.stale, false);
   assert.ok((await readdir(outbox)).includes("audit"), "the audit folder is under the outbox");
   assert.equal(run.stdout.includes("harness:collector"), false, "the Markdown report does not mention the audit");
 });
@@ -1109,6 +1128,118 @@ test("a report run says which read-only parts ran, as fixed ids, and the report 
   const fixture = await triage(JSON.parse(await readFile(path.join(root, "incidents", "example-lag.json"), "utf8")), { config, noLlm: true, execImpl: exec, now: NOW });
   assert.deepEqual(fixture.collectors, []);
   for (const report of [pods, withRegistry, fixture]) assert.equal(report.markdown.includes("harness:collector"), false);
+});
+
+test("a failed collector is left out when another one succeeded, and the monthly record lists only the success", async () => {
+  const config = JSON.parse(await readFile(EXAMPLE, "utf8"));
+  const exec = async (_bin, args) => {
+    if (args.includes("events")) throw new Error("events down");
+    return { stdout: "{}" };
+  };
+  const incident = { source: "local", cluster: "demo", text: "Scheduled check.", check: "pods" };
+  const report = await triage(incident, { config, noLlm: true, execImpl: exec, now: NOW });
+  assert.equal(report.clusterRead, "live");
+  assert.ok(report.gaps.some((line) => line.includes("get events")), report.gaps.join("\n"));
+  assert.deepEqual(report.collectors, ["harness:collector/pods"]);
+  const record = buildAuditRecord({ event: "report", source: "cli", tool: "triage", collectors: report.collectors }, NOW);
+  assert.deepEqual(record.collectors, ["harness:collector/pods"]);
+});
+
+test("triage --cite counts the lookup that was sent, and the monthly record says the verifier was called", async () => {
+  const fixture = await startFixture({ kind: "nohit", rule: "verifier:rule/kb-not-loaded" });
+  try {
+    const base = await temp();
+    const outbox = path.join(base, "outbox");
+    const file = path.join(root, "incidents", "example-lag.json");
+    const run = await runNode([
+      "src/cli.mjs", "triage", "--file", file, "--config", EXAMPLE, "--no-llm", "--cite",
+      "--outbox", outbox, "--memory", path.join(base, "memory"), "--lock", path.join(base, "loop.lock"),
+    ], { env: { KAFKA_SRE_VERIFIER_URL: fixture.url, KAFKA_SRE_VERIFIER_TIMEOUT_MS: "5000" } });
+    assert.equal(run.code, 0, run.stderr);
+    const lookups = fixture.requests.filter((item) => item.url === "/v1/lookup-kb");
+    assert.equal(fixture.requests.length, 1, "one evidence lookup, and no model check");
+    assert.equal(lookups.length, 1);
+    const all = await records(path.join(outbox, "audit"));
+    assert.equal(all.length, 1);
+    const [record] = all;
+    assertClosed(record);
+    assert.equal(record.verifier.called, true);
+    assert.equal(record.verifier.reviewed, true);
+    assert.equal(record.verifier.tool, "lookup_kb");
+    assert.equal(record.verifier.verdict, "repair");
+    assert.ok(record.verifier.rules.includes("verifier:rule/kb-not-loaded"));
+    assert.equal(record.verifier_commit, VERIFIER_COMMIT);
+    assert.equal(record.service.pin_status, "release");
+    assert.equal(record.service.stale, false);
+  } finally {
+    await fixture.close();
+  }
+});
+
+test("an invalid verifier URL refuses an ordinary read locally, sends nothing, and records called false", async () => {
+  const config = await writeConfig(standardEnvironments());
+  const fixture = await startFixture({ kind: "pass" });
+  try {
+    const audit = path.join(await temp(), "audit");
+    const result = await hook(config, "http://example.invalid:8765", audit, bash(READ));
+    assert.equal(result.code, 0, result.stderr);
+    assert.equal(fixture.requests.length, 0);
+    const all = await records(audit);
+    assert.equal(all.length, 1);
+    const [record] = all;
+    assertClosed(record);
+    assert.equal(record.final_verdict, "block");
+    assert.equal(record.gate.action, "allow");
+    assert.equal(record.verifier.called, false);
+    assert.equal(record.verifier.reviewed, true);
+    assert.equal(record.verifier.failure_mode, "malformed-reply");
+    assert.equal(record.service.pin_status, null);
+    assert.equal(record.service.stale, false);
+    assert.match(result.stdout, /Kafka SRE verifier: /);
+  } finally {
+    await fixture.close();
+  }
+});
+
+const FORMER_VERIFIER = "8f4e6d3498874d6a8b75b44325dadf53875b435b";
+
+test("a previous verifier on a fresh port is not accepted as the pinned release", { timeout: 400000 }, async () => {
+  const config = await writeConfig(standardEnvironments());
+  const service = await startPinnedVerifier([], { commit: FORMER_VERIFIER });
+  try {
+    const audit = path.join(await temp(), "audit");
+    const result = await hook(config, service.url, audit, bash(READ), { KAFKA_SRE_VERIFIER_TIMEOUT_MS: "15000" });
+    assert.equal(result.code, 0, result.stderr);
+    assert.match(result.stderr, /not the pinned release/);
+    assert.match(result.stdout, /verifier:rule\/stale-service/);
+    assert.match(result.stdout, /"permissionDecision":"deny"/);
+    const all = await records(audit);
+    assert.equal(all.length, 1);
+    const [record] = all;
+    assertClosed(record);
+    assert.equal(record.gate.action, "allow");
+    assert.equal(record.final_verdict, "block");
+    assert.equal(record.verifier.called, true);
+    assert.equal(record.verifier.reviewed, true);
+    assert.equal(record.verifier.verdict, "block");
+    assert.equal(record.verifier.tool, "check_command");
+    assert.ok(record.verifier.rules.includes("verifier:rule/stale-service"));
+    assert.equal(record.verifier_commit, VERIFIER_COMMIT);
+    assert.equal(record.service.pin_status, "unreleased-commit");
+    assert.equal(record.service.release_tag, null);
+    assert.equal(record.service.stale, true);
+    const auditLines = service.stderr().split("\n").filter((line) => {
+      try {
+        const parsed = JSON.parse(line);
+        return parsed && parsed.schema_version === 1 && !Object.hasOwn(parsed, "event");
+      } catch {
+        return false;
+      }
+    });
+    assert.equal(auditLines.length, 0);
+  } finally {
+    service.stop();
+  }
 });
 
 test("health and a scheduled tick write a report record with their own tool name", async () => {

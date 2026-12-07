@@ -175,16 +175,31 @@ function buildGate(input, hold) {
   };
 }
 
+const PIN_STATUSES = ["release", "unreleased-commit"];
+const RELEASE_TAG = /^v0\.3\.\d+$/;
+
 function buildVerifier(input, hold) {
   const verifier = plain(input) ? input : {};
   return {
     called: pickBool(verifier.called, false, "verifier.called", hold),
+    reviewed: pickBool(verifier.reviewed, false, "verifier.reviewed", hold),
     tool: pickEnum(verifier.tool, VERIFIER_TOOLS, "verifier.tool", hold),
     verdict: pickEnum(verifier.verdict, VERDICTS, "verifier.verdict", hold),
     claim_status: pickEnum(verifier.claimStatus, CLAIMS, "verifier.claim_status", hold),
     codes: pickIds(verifier.codes, CATEGORY, MAX_CODES, "verifier.codes", hold),
     rules: pickIds(verifier.rules, RULE, MAX_RULES, "verifier.rules", hold),
     failure_mode: pickEnum(verifier.failureMode, FAILURES, "verifier.failure_mode", hold),
+  };
+}
+
+// The ontology identity the service returned. The configured verifier commit is
+// a different field and is never copied from here. Absent means nothing was observed.
+function buildService(input, hold) {
+  const service = plain(input) ? input : {};
+  return {
+    pin_status: pickEnum(service.pin_status, PIN_STATUSES, "service.pin_status", hold),
+    release_tag: pickId(service.release_tag, RELEASE_TAG, "service.release_tag", hold, 32),
+    stale: pickBool(service.stale, false, "service.stale", hold),
   };
 }
 
@@ -231,6 +246,7 @@ function buildRecord(fields, now) {
     judge: buildJudge(input.judge, hold),
     ontology: { version: ONTOLOGY_PIN.version, bundle_digest: ONTOLOGY_PIN.bundle_digest },
     verifier_commit: VERIFIER_COMMIT,
+    service: buildService(input.service, hold),
     final_verdict: pickEnum(input.finalVerdict, GATE_WORDS, "final_verdict", hold),
     operator: { decision: pickEnum(input.operator, OPERATOR_DECISIONS, "operator.decision", hold) ?? "not-asked" },
     withheld,
@@ -365,11 +381,14 @@ export function decisionFields(decision) {
 }
 
 // A verifier review (what verifyGatedCommand returns). Its reason and its
-// envelope's messages are never read. A review that did not check is not a call.
+// envelope's messages are never read. called is true only when a request was
+// sent. reviewed is true when this process made a verifier decision, including
+// a local refusal that sent nothing. A review that did not check is neither.
 export function reviewFields(review) {
-  if (!plain(review) || review.checked !== true) return { called: false };
+  if (!plain(review) || review.checked !== true) return { called: false, reviewed: false };
   return {
-    called: true,
+    called: review.sent === true,
+    reviewed: true,
     tool: review.envelope?.tool,
     verdict: review.verdict,
     claimStatus: review.claimStatus,
@@ -379,8 +398,16 @@ export function reviewFields(review) {
   };
 }
 
+// The identity the service returned, or the empty one when the review has none.
+// The configured pin is not filled in here.
+export function serviceFields(review) {
+  const service = plain(review) ? review.service : null;
+  if (!plain(service)) return { pin_status: null, release_tag: null, stale: false };
+  return { pin_status: service.pin_status, release_tag: service.release_tag, stale: service.stale === true };
+}
+
 // The review a caller acts on when the verifier call itself threw.
 export function failedReviewFields() {
   const envelope = failClosed("check_command", "tool-execution", "malformed");
-  return reviewFields({ checked: true, ...verdictOf(envelope), envelope });
+  return reviewFields({ checked: true, sent: false, ...verdictOf(envelope), envelope });
 }
