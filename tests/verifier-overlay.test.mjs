@@ -75,8 +75,19 @@ test("the launch plan binds loopback only, over http, at the pinned commit", () 
     "127.0.0.1",
     "--port",
     "8765",
+    "--audit-log",
   ]);
   assert.equal(plan.args.includes("--overlay-dir"), false);
+  const plans = [
+    plan,
+    verifierLaunch({ env: {}, overlayDir: ".state/verifier-overlay", port: 8765 }),
+    verifierLaunch({ env: {}, port: 8765, riskJudge: { enabled: true, url: "http://127.0.0.1:8081/v1", model: "judge-model", timeoutMs: 2000 } }),
+    verifierLaunch({ env: { KAFKA_SRE_VERIFIER_URL: "http://[::1]:9002" } }),
+  ];
+  for (const each of plans) {
+    assert.equal(each.args.filter((arg) => arg === "--audit-log").length, 1);
+    assert.equal(each.args.includes("--bind-non-loopback"), false);
+  }
   const local = verifierLaunch({ env: { KAFKA_SRE_VERIFIER_URL: "http://localhost:9001" } });
   assert.equal(local.args[local.args.indexOf("--host") + 1], "127.0.0.1");
   assert.equal(local.args[local.args.indexOf("--port") + 1], "9001");

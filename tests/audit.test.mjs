@@ -156,7 +156,7 @@ test("a record has every field, in a fixed order, with the pinned versions", () 
     },
     judge: { enabled: true, called: true, status: "warn", verdict: "warn" },
     ontology: { version: "0.3.0", bundle_digest: ONTOLOGY_PIN.bundle_digest },
-    verifier_commit: "8f4e6d3498874d6a8b75b44325dadf53875b435b",
+    verifier_commit: "c8f9e57a3a5edc5f573dadffda281dddb31cb034",
     final_verdict: "block",
     operator: { decision: "rejected" },
     withheld: [],

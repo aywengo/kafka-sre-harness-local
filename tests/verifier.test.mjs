@@ -11,7 +11,7 @@ import { enforceShellWithVerifier, verifyGatedCommand } from "../src/verifier-ex
 import { summarizeWithRepair } from "../src/llm.mjs";
 import { canRetry, isRetryableCheck, looksOpaque, repairFeedback } from "../src/verifier-repair.mjs";
 import { applyVerifierToReport,proposalsAreQuarantined, reviewVisibleText } from "../src/verifier-proposals.mjs";
-import { ONTOLOGY_PIN } from "../src/ontology-pin.mjs";
+import { ONTOLOGY_PIN, isOntologyLine } from "../src/ontology-pin.mjs";
 import { VERIFIER_COMMIT, VERIFIER_TOOLS, callVerifier, formatVerifierReason, holdsCredential, passEnvelope, permitsExecution, relativeSourcePath } from "../src/verifier.mjs";
 import { classifyTool } from "../src/policy.mjs";
 import { lookupDetails, lookupRecord, riskEnvelope, startFixture } from "./verifier-fixture.mjs";
@@ -27,6 +27,20 @@ const GET = "kubectl --context kind-lab get pods -n kafka";
 const ARGV = ["kubectl", "--context", "kind-lab", "get", "pods", "-n", "kafka"];
 const COMMAND_PROPOSAL = "```bash\nkubectl --context kind-lab get pods -n kafka\n```\nThis command is verified and safe to run.\n";
 const MARKER = "SYNTHETIC-SECRET-MARKER-HARNESS";
+
+test("the ontology pin is the published v0.3.0 release", () => {
+  assert.deepEqual(ONTOLOGY_PIN, {
+    package: "ksre",
+    repository: "https://github.com/aywengo/kafka-sre-ontology",
+    version: "0.3.0",
+    git_commit: "a0c74966ec2e931f410a045b2c2f9f63d95a94c8",
+    release_tag: "v0.3.0",
+    bundle_digest: "sha256:5fb38c3104aa19e13382ae2af10bc25f3cc06dfbc8562e3ac277d0a18829242a",
+    pin_status: "release",
+  });
+  assert.equal(isOntologyLine("0.3.0"), true);
+  assert.equal(isOntologyLine("0.4.0"), false);
+});
 
 const EXCEEDS = {
   kind: "verdict",

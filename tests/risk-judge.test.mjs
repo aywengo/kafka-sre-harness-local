@@ -198,7 +198,7 @@ test("one switch drives the launcher: nothing in the environment turns the judge
   await assert.rejects(run(process.execPath, [script, "--print", "--root", root, "--enable-risk-judge"], { env: { PATH: await temp("no-flag-bin") } }), (error) => error.code === 2);
 });
 
-const OFF_LINE = `{"command":"uvx","args":["--from","git+https://github.com/aywengo/kafka-sre-verifier-mcp@${VERIFIER_COMMIT}","kafka-sre-verifier-mcp","--transport","http","--host","127.0.0.1","--port","9100"]}\n`;
+const OFF_LINE = `{"command":"uvx","args":["--from","git+https://github.com/aywengo/kafka-sre-verifier-mcp@${VERIFIER_COMMIT}","kafka-sre-verifier-mcp","--transport","http","--host","127.0.0.1","--port","9100","--audit-log"]}\n`;
 
 test("--print with the judge off is the same line as before, with or without the key", async () => {
   const emptyBin = await temp("print-bin");

@@ -2,6 +2,8 @@
 
 The harness keeps a local, append-only record of every gate and verifier decision it makes. It is a JSON Lines file for each month under `outbox/audit/`, which is gitignored with the rest of `outbox/`. It never leaves the machine and nothing in the harness reads it back.
 
+The verifier process keeps a log of its own. The launcher (`node scripts/verifier-start.mjs`) passes `--audit-log`, so the verifier writes one structured audit record for each verification call to its own stderr, with hashes and closed words only. The harness's own records still go to `outbox/audit/`.
+
 A line says that a decision was made, by which entry point, with which words, and a hash of what was asked. It does not say what was asked.
 
 ## Where it is written
