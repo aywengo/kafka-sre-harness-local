@@ -187,4 +187,7 @@ test("the ontology pin is the same commit and digest in the CI workflow and in s
   assert.equal(/^\s*KSRE_BUNDLE_DIGEST: (\S+)\s*$/m.exec(workflow)?.[1], DIGEST);
   assert.equal(/git_commit: "([0-9a-f]{40})"/.exec(pin)?.[1], COMMIT);
   assert.equal(/bundle_digest: "(sha256:[0-9a-f]{64})"/.exec(pin)?.[1], DIGEST);
+  assert.equal(/release_tag: "([^"]+)"/.exec(pin)?.[1], "v0.3.0");
+  assert.equal(/pin_status: "([^"]+)"/.exec(pin)?.[1], "release");
+  assert.equal(/\bversion: "([^"]+)"/.exec(pin)?.[1], "0.3.0");
 });

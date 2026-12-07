@@ -1,6 +1,6 @@
 # Verifier
 
-Pi and Claude Code ask a loopback verifier before a `kubectl`, `oc`, `helm`, or `kafka-*` command runs, and before a command, manifest, or config in a reply is left as advice. The service is [kafka-sre-verifier-mcp](https://github.com/aywengo/kafka-sre-verifier-mcp) at `8f4e6d3498874d6a8b75b44325dadf53875b435b` (the merge of pull request 9). This repo does not copy that code. It speaks HTTP to `127.0.0.1` only. The OpenCode shims ask it before a command too, but OpenCode's replies are not checked.
+Pi and Claude Code ask a loopback verifier before a `kubectl`, `oc`, `helm`, or `kafka-*` command runs, and before a command, manifest, or config in a reply is left as advice. The service is [kafka-sre-verifier-mcp](https://github.com/aywengo/kafka-sre-verifier-mcp) at `c8f9e57a3a5edc5f573dadffda281dddb31cb034` (the merge of pull request 11). This repo does not copy that code. It speaks HTTP to `127.0.0.1` only. The OpenCode shims ask it before a command too, but OpenCode's replies are not checked.
 
 Start it with the launcher. It serves your own runbooks and memory skills to the lookup tools (see [Overlay](#overlay)):
 
@@ -11,10 +11,10 @@ node scripts/verifier-start.mjs
 `npm run verifier` is the same command. The launcher binds the host and port of `KAFKA_SRE_VERIFIER_URL` (`127.0.0.1`, or `::1` when the URL says so, never another address) and needs `uvx` on the path. To start the service by hand without the overlay, bound to loopback:
 
 ```bash
-uvx --from git+https://github.com/aywengo/kafka-sre-verifier-mcp@8f4e6d3498874d6a8b75b44325dadf53875b435b kafka-sre-verifier-mcp --transport http
+uvx --from git+https://github.com/aywengo/kafka-sre-verifier-mcp@c8f9e57a3a5edc5f573dadffda281dddb31cb034 kafka-sre-verifier-mcp --transport http --host 127.0.0.1 --port 8765 --audit-log
 ```
 
-Add `--overlay-dir <folder>` to serve a folder of your own, or `--bundle-dir <folder>` to serve a public knowledge bundle. The launcher passes `--overlay-dir`, and the four judge flags only when you switch the judge on (see [Risk judge](#risk-judge)).
+Add `--overlay-dir <folder>` to serve a folder of your own, or `--bundle-dir <folder>` to serve a public knowledge bundle. The launcher passes `--audit-log` and `--overlay-dir`, and the four judge flags only when you switch the judge on (see [Risk judge](#risk-judge)). `--audit-log` makes the verifier process write one structured audit record for each verification call to its own stderr. Those records are the verifier's own, with their own shape, and are not the harness records in `outbox/audit/` (see [The verifier's own records](audit.md#the-verifiers-own-records)).
 
 The default is `http://127.0.0.1:8765`. `KAFKA_SRE_VERIFIER_URL` replaces it and must be `http` on `127.0.0.1`, `localhost`, or `::1`, with no user, password, or path. `KAFKA_SRE_VERIFIER_TIMEOUT_MS` is the wait, from 50 to 30000, default 3000. An empty value leaves the default. A URL that is not loopback is not called.
 
@@ -41,7 +41,7 @@ The pinned server implements all eight. This client sends `command`, `manifest_y
 
 ## Ontology pin
 
-kafka-sre-ontology `0.3.0` at `a0c74966ec2e931f410a045b2c2f9f63d95a94c8`, bundle `sha256:5fb38c3104aa19e13382ae2af10bc25f3cc06dfbc8562e3ac277d0a18829242a`. The client sends that version and digest on every call and refuses a reply on any other line. `0.2.0` is refused. A later 0.3.x build with a different commit or digest is refused until this pin moves. `unverified` is only `result.claim_status`. A verdict named `unverified` is a bad reply.
+kafka-sre-ontology `0.3.0`, the published release `v0.3.0`, at `a0c74966ec2e931f410a045b2c2f9f63d95a94c8`, bundle `sha256:5fb38c3104aa19e13382ae2af10bc25f3cc06dfbc8562e3ac277d0a18829242a`. The client sends that version and digest on every call and refuses a reply on any other line. `0.2.0` is refused. A later 0.3.x build with a different commit or digest is refused until this pin moves. `unverified` is only `result.claim_status`. A verdict named `unverified` is a bad reply.
 
 ## Fail closed
 
@@ -191,7 +191,7 @@ node scripts/verifier-start.mjs --print
 It stages the overlay, checks the config and the URL, prints one JSON line, and exits 0. `--root <folder>` points it at another repository root. With one runbook staged, the line is:
 
 ```json
-{"command":"uvx","args":["--from","git+https://github.com/aywengo/kafka-sre-verifier-mcp@8f4e6d3498874d6a8b75b44325dadf53875b435b","kafka-sre-verifier-mcp","--transport","http","--host","127.0.0.1","--port","8765","--overlay-dir",".state/verifier-overlay"]}
+{"command":"uvx","args":["--from","git+https://github.com/aywengo/kafka-sre-verifier-mcp@c8f9e57a3a5edc5f573dadffda281dddb31cb034","kafka-sre-verifier-mcp","--transport","http","--host","127.0.0.1","--port","8765","--audit-log","--overlay-dir",".state/verifier-overlay"]}
 ```
 
 Stderr says how many files were staged and how many were skipped. Without a runbook or skill, the line has no `--overlay-dir`. With the risk judge off, the line is the one above and nothing about the judge is added.
@@ -245,7 +245,7 @@ One switch in `config/verifier.json` turns it on, for both the launcher and the 
 With the judge on, the launcher adds `--enable-risk-judge --judge-url <url> --judge-model <model> --judge-timeout-ms <n>` after the overlay argument. The line from `--print` ends like this:
 
 ```json
-{"command":"uvx","args":["--from","git+https://github.com/aywengo/kafka-sre-verifier-mcp@8f4e6d3498874d6a8b75b44325dadf53875b435b","kafka-sre-verifier-mcp","--transport","http","--host","127.0.0.1","--port","8765","--enable-risk-judge","--judge-url","http://127.0.0.1:8081/v1","--judge-model","judge-model","--judge-timeout-ms","2000"]}
+{"command":"uvx","args":["--from","git+https://github.com/aywengo/kafka-sre-verifier-mcp@c8f9e57a3a5edc5f573dadffda281dddb31cb034","kafka-sre-verifier-mcp","--transport","http","--host","127.0.0.1","--port","8765","--audit-log","--enable-risk-judge","--judge-url","http://127.0.0.1:8081/v1","--judge-model","judge-model","--judge-timeout-ms","2000"]}
 ```
 
 The bridge (`scripts/verifier-mcp.mjs`) gives `evaluate_risk` the same `timeoutMs` as its extra wait when the file is readable and the judge is on, and the default otherwise. It never turns anything on.

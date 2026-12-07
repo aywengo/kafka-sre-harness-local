@@ -10,7 +10,7 @@
 
 // Commit of kafka-sre-verifier-mcp that serves the two lookup tools and
 // evaluate_risk. docs/verifier.md names this same commit.
-export const VERIFIER_COMMIT = "8f4e6d3498874d6a8b75b44325dadf53875b435b";
+export const VERIFIER_COMMIT = "c8f9e57a3a5edc5f573dadffda281dddb31cb034";
 
 import { ONTOLOGY_PIN, isOntologyLine } from "./ontology-pin.mjs";
 

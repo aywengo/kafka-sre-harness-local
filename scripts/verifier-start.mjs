@@ -1,7 +1,8 @@
 #!/usr/bin/env node
 // Starts the pinned kafka-sre-verifier-mcp on loopback with the harness's own
 // private knowledge as its overlay: runbooks/ and the memory skills named in
-// config/verifier.json, staged under .state/verifier-overlay/. When
+// config/verifier.json, staged under .state/verifier-overlay/. The command always
+// carries --audit-log, so the service writes its own audit records to stderr. When
 // config/verifier.json has riskJudge.enabled, the optional judge flags are
 // passed too. With the judge off, the command is the same as without it.
 //

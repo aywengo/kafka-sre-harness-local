@@ -237,6 +237,7 @@ export function verifierLaunch({ env = process.env, overlayDir = null, port, ris
     host,
     "--port",
     chosen,
+    "--audit-log",
   ];
   if (overlayDir !== null) {
     if (typeof overlayDir !== "string" || !relativeSourcePath(overlayDir)) throw new Error("The overlay path must be relative.");
