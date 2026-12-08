@@ -821,6 +821,19 @@ export LOCAL_LLM_SYSTEM_PROMPT="You are a terse Kafka SRE assistant. One sentenc
 
 A replacement is sent verbatim as the system message on a tool-less chat completion; it cannot grant the model kubectl access or a different capability, only a different tone or house style. Leave it unset to keep the harness's own wording.
 
+### The dashboard's prompts: briefs and notes
+
+The prompts behind the dashboard's ✦ buttons live in `config/prompts.json` (gitignored; copy `config/prompts.example.json`, which holds the built-in wording). Every key is optional:
+
+| Key | What it changes |
+| --- | --- |
+| `stateBrief` | What the model is asked for the state briefing |
+| `digest` | What it is asked for one environment's brief |
+| `note` | What it is asked for a suggested note |
+| `briefLayout` | How the two briefs are laid out: `##` headings, `-` bullets, bold. The page shows exactly that Markdown subset |
+
+A key replaces that task's instructions. The plain, friendly style and its banned words are always added after it, so a short prompt still sounds like the others. The file is read on every question, so an edit applies to the next briefing with no restart. A file that is wrong does not break the page: it shows `prompts.json is wrong` with the reason, and the built-in prompts are used until it is fixed. Each prompt is at most 4000 characters. Replacing `stateBrief` or `digest` drops the built-in "do not suggest commands" and "use only these facts" lines, so keep them in your own wording. The model has no tools either way. The journal's summaries have their own prompts and are not set here.
+
 ## Run the tests
 
 ```bash

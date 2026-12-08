@@ -2398,7 +2398,7 @@ test("a brief is written on request, kept, and only handed on with a cause while
     // Now it is kept, shown as up to date, and goes with a cause.
     const fresh = await page();
     assert.match(fresh, /<span class="badge badge-ok"[^>]*>up to date · [^<]+<\/span>/);
-    assert.match(fresh, /<p class="digest-text" data-answer-text>Stg connectors are read-only/);
+    assert.match(fresh, /<div class="digest-text brief-md" data-answer-text data-raw="[^"]*"><p>Stg connectors are read-only/);
     assert.match(fresh, />✦ Refresh<\/button>/);
     assert.match((await bundle()).markdown, /Brief, written by a model from the records and so to be checked against them: Stg connectors are read-only/);
 
@@ -2406,7 +2406,7 @@ test("a brief is written on request, kept, and only handed on with a cause while
     await addAgentNote(paths.memoryPath, "A second note about stg.", new Date(NOW.getTime() + 60_000), { environment: "stg" });
     const stale = await page();
     assert.match(stale, /<span class="badge badge-warn"[^>]*>out of date · [^<]+<\/span>/);
-    assert.match(stale, /<p class="digest-text stale" data-answer-text>/);
+    assert.match(stale, /<div class="digest-text brief-md stale" data-answer-text/);
     const staleBundle = (await bundle()).markdown;
     assert.equal(staleBundle.includes("Brief, written by a model"), false, "an out-of-date brief is not handed on");
     assert.match(staleBundle, /A second note about stg/, "the records themselves still are");
@@ -2783,7 +2783,7 @@ test("a briefing on the state is written from what the checks found, kept, and m
     // It is above the cards, labelled as a model's, and current while the checks are unchanged.
     const fresh = await page();
     assert.match(fresh, /<strong>Briefing<\/strong> <span class="dim">written by a model from the checks below \(stub\); the checks are the facts<\/span> <span class="badge badge-ok"[^>]*>matches the checks · /);
-    assert.match(fresh, /<p class="state-brief-text" data-answer-text>stg needs a look/);
+    assert.match(fresh, /<div class="state-brief-text brief-md" data-answer-text data-raw="[^"]*"><p>stg needs a look/);
     assert.match(fresh, />✦ Brief again<\/button>/);
     assert.ok(fresh.indexOf("state-brief-text") < fresh.indexOf('class="env-grid"'), "above the environments it is about");
 
@@ -2794,7 +2794,7 @@ test("a briefing on the state is written from what the checks found, kept, and m
     await writeFile(log, `${await readFileRaw(log, "utf8")}${JSON.stringify({ at: "2026-11-20T19:00:00.000Z", kind: "tick", source: "cli", environment: "stg", ok: true, summary: "strimzi-health live findings 1", ref: report })}\n`, "utf8");
     const stale = await page();
     assert.match(stale, /<span class="badge badge-warn"[^>]*>state has changed since · /);
-    assert.match(stale, /<p class="state-brief-text stale" data-answer-text>/);
+    assert.match(stale, /<div class="state-brief-text brief-md stale" data-answer-text/);
 
     // Asking again writes one that matches.
     assert.equal((await post("/api/state-brief", {})).status, 200);
@@ -2845,7 +2845,7 @@ test("a kept briefing is still shown with no model, without a button, and the bu
   });
   await withDashboard(paths, { env: {}, fetchImpl: async () => { throw new Error("quiet"); } }, async ({ page }) => {
     const html = await page();
-    assert.match(html, /<p class="state-brief-text[^"]*" data-answer-text>Everything is as the cards say\./);
+    assert.match(html, /<div class="state-brief-text[^"]*" data-answer-text data-raw="[^"]*"><p>Everything is as the cards say\./);
     assert.equal(html.includes('class="ai-btn state-brief-btn"'), false, "a record, not a request");
     const script = [...html.matchAll(/<script>([\s\S]*?)<\/script>/g)].map((m) => m[1]).join("\n");
     new Function(script);
@@ -2921,7 +2921,7 @@ test("what a model wrote has a copy icon beside it, which copies that text and n
   await withDashboard(paths, { env: MODEL_ENV, fetchImpl: model.fetchImpl }, async ({ post, page }) => {
     // Nothing written yet: no briefing, so nothing to copy there.
     const none = await page();
-    assert.equal(none.includes('<p class="state-brief-text'), false);
+    assert.equal(none.includes('<div class="state-brief-text'), false);
     const emptyBlock = none.slice(none.indexOf('<div class="state-brief" data-answer'), none.indexOf('class="env-grid"'));
     assert.match(emptyBlock, /Brief the state/, "the block is there, with its button");
     assert.equal(emptyBlock.includes("copy-answer-btn"), false, "but with no briefing there is nothing to copy");
@@ -2934,13 +2934,13 @@ test("what a model wrote has a copy icon beside it, which copies that text and n
     // The state briefing: icon in its header, text marked, inside one marked block.
     const brief = html.slice(html.indexOf('<div class="state-brief" data-answer'), html.indexOf('class="env-grid"'));
     assert.match(brief, button);
-    assert.match(brief, /<p class="state-brief-text" data-answer-text>stg needs a look\.<\/p>/);
+    assert.match(brief, /<div class="state-brief-text brief-md" data-answer-text data-raw="stg needs a look\."><p>stg needs a look\.<\/p><\/div>/);
     assert.equal((brief.match(/data-answer-text/g) ?? []).length, 1, "one thing to copy per block");
 
     // An environment's brief in the Knowledge pane.
     const digest = html.slice(html.indexOf('<div class="digest" data-answer'));
-    assert.match(digest.slice(0, digest.indexOf('<p class="digest-text"')), button);
-    assert.match(digest, /<p class="digest-text" data-answer-text>Stg connectors are read-only\.|<p class="digest-text" data-answer-text>stg needs a look\./);
+    assert.match(digest.slice(0, digest.indexOf('<div class="digest-text')), button);
+    assert.match(digest, /<div class="digest-text brief-md" data-answer-text data-raw="[^"]*"><p>(Stg connectors are read-only\.|stg needs a look\.)/);
 
     // The result panel: a copy icon that is hidden until there is a result, and a body that is the thing copied.
     assert.match(html, /<div id="action-output" class="action-output" data-answer hidden>[\s\S]*?<button type="button" id="action-copy" class="icon-btn copy-answer-btn"[^>]*hidden>/);
@@ -2984,7 +2984,7 @@ test("each copy icon has a Markdown twin, with a heading and a line saying a mod
 
     const digest = html.slice(html.indexOf('<div class="digest" data-answer'));
     assert.match(digest, /data-answer-title="Brief: stg" data-answer-meta="Written by a model \(stub\) on [^"]* from what is recorded for stg\. Check it against the records\."/);
-    assert.match(digest.slice(0, digest.indexOf('<p class="digest-text"')), md);
+    assert.match(digest.slice(0, digest.indexOf('<div class="digest-text')), md);
 
     assert.match(html, /<button type="button" id="action-copy-md" class="icon-btn copy-md-btn"[^>]*hidden>M↓<\/button>/, "the panel's, hidden until there is a result");
     assert.match(html, /<button type="button" id="note-copy-md" class="icon-btn copy-md-btn"/);
@@ -3044,7 +3044,7 @@ test("a briefing is still written when the file cannot be kept, and the outbox l
     const ok = await post("/api/state-brief", {});
     assert.equal(ok.status, 200);
     assert.equal(ok.body.file, "", "no file, and no failure");
-    assert.match(await page(), /<p class="state-brief-text[^"]*" data-answer-text>All as the cards say\./, "the page has it either way");
+    assert.match(await page(), /<div class="state-brief-text[^"]*" data-answer-text data-raw="[^"]*"><p>All as the cards say\./, "the page has it either way");
   });
   // And with the folder there, the Slack draft list and the page carry on as before.
   const { paths: other } = await bundleFixture();
@@ -3273,10 +3273,11 @@ test("a briefing is shown with its line breaks, in the state briefing, an enviro
     assert.equal((await post("/api/state-brief", {})).status, 200);
     assert.equal((await post("/api/digest", { environment: "stg" })).status, 200);
     const html = await page();
-    assert.match(html, /\.state-brief-text \{[^}]*white-space: pre-line/);
-    assert.match(html, /\.digest-text \{[^}]*white-space: pre-line/);
-    assert.match(html, /<p class="state-brief-text" data-answer-text>Stg needs a look first\.\n\nProd is healthy\.\nDev is quiet\.<\/p>/, "the breaks are in the text, which is shown as it is");
-    assert.match(html, /<p class="digest-text" data-answer-text>Stg needs a look first\.\n\nProd is healthy\.\nDev is quiet\.<\/p>/);
+    assert.match(html, /\.brief-md p \{/);
+    const shown = '<p>Stg needs a look first.<\/p><p>Prod is healthy.<br>Dev is quiet.<\/p><\/div>';
+    const raw = 'data-raw="Stg needs a look first.\n\nProd is healthy.\nDev is quiet.">';
+    assert.equal(html.includes(`class="state-brief-text brief-md" data-answer-text ${raw}${shown}`), true, "the breaks are kept, as paragraphs and line breaks");
+    assert.equal(html.includes(`class="digest-text brief-md" data-answer-text ${raw}${shown}`), true);
     const script = [...html.matchAll(/<script>([\s\S]*?)<\/script>/g)].map((m) => m[1]).join("\n");
     new Function(script);
     assert.equal(script.includes('body = body.replace(/([^\\n])\\n(?!\\n)/g, "$1\\n\\n");'), true, "the Markdown copy turns each line into a paragraph");

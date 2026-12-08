@@ -45,9 +45,10 @@ import { loadFeatures } from "./features.mjs";
 import { exportBrief, exportJournalBrief } from "./briefs.mjs";
 import { AUTO_BRIEF_CHOICES, autoBriefLabel, autoBriefStatus, autoBriefStep, loadAutoBriefDefault, normalizeInterval, startAutoBrief, writeAutoBrief } from "./auto-brief.mjs";
 import { collectKnowledge, readKnowledgeFile, renderKnowledgePage } from "./knowledge-page.mjs";
-import { FRIENDLY_STYLE } from "./style.mjs";
+import { composePrompt, loadPrompts } from "./prompts.mjs";
+import { BRIEF_STYLE, FRIENDLY_STYLE, renderBriefHtml } from "./style.mjs";
 import { loopProblems } from "./loops.mjs";
-import { hasChecks, readStateBrief, STATE_BRIEF_SYSTEM_PROMPT, stateFingerprint, statePacket, writeStateBrief } from "./state-brief.mjs";
+import { hasChecks, readStateBrief, STATE_BRIEF_INSTRUCTIONS, stateFingerprint, statePacket, writeStateBrief } from "./state-brief.mjs";
 import { formatWarsaw, isOverdue, nextDueAt, relativeAge, warsawClock } from "./time.mjs";
 import { triage } from "./triage.mjs";
 
@@ -642,6 +643,7 @@ export async function collectStatus(options = {}) {
     },
     features: featureSettings.features,
     featuresError: featureSettings.error,
+    promptsError: (await loadPrompts(promptsPathFor(options))).error,
     stateBrief: await stateBriefStatus(stateBriefPathFor(options), loops),
     autoBrief: await autoBriefInfo(options, now),
     digests: knowledgeOn ? await digestsStatus(memoryPath, [...new Set(loops.map((loop) => loop.environment))], now) : [],
@@ -919,7 +921,8 @@ export function taskModelOptions(profile, { systemPrompt, maxTokens = 600, fetch
 // The instructions for a suggested note. It is a draft for a person to edit, so
 // it is held to the facts it is given, told to say what it does not know, and
 // kept short; it is never saved by itself.
-export const NOTE_SYSTEM_PROMPT = "You help an on-call engineer write a short note about one Kafka finding, to be kept with the environment's records and handed to whoever investigates it next. Use only the facts you are given. Say what the finding is in plain words and, only if the recorded context says so, who owns it or whether it is expected. If something is not known, say that it is not known. Do not suggest commands, restarts or changes, and do not invent causes, owners, tickets or dates. At most three sentences." + " " + FRIENDLY_STYLE;
+export const NOTE_INSTRUCTIONS = "You help an on-call engineer write a short note about one Kafka finding, to be kept with the environment's records and handed to whoever investigates it next. Use only the facts you are given. Say what the finding is in plain words and, only if the recorded context says so, who owns it or whether it is expected. If something is not known, say that it is not known. Do not suggest commands, restarts or changes, and do not invent causes, owners, tickets or dates. At most three sentences.";
+export const NOTE_SYSTEM_PROMPT = `${NOTE_INSTRUCTIONS} ${FRIENDLY_STYLE}`;
 
 // What the model reads for a note: the finding, the cause as the harness groups
 // it, and what has already been recorded for this environment.
@@ -954,7 +957,15 @@ async function recordsFor(memoryPath, scope, now = new Date()) {
 
 // The instructions for a brief. It condenses; it does not add. A brief is kept
 // and handed on with a cause, so it is held to what the records say.
-export const DIGEST_SYSTEM_PROMPT = "You condense an operator's recorded decisions and notes about one Kafka environment into a short brief for whoever investigates a problem there next. Use only what the records say. Keep what was decided apart from what was merely noted, and say so when two records disagree. Do not add advice, commands, causes, owners or dates that the records do not give. Write at most six sentences, in short paragraphs with a blank line between them, never one block of text." + " " + FRIENDLY_STYLE;
+export const DIGEST_INSTRUCTIONS = "You condense an operator's recorded decisions and notes about one Kafka environment into a short brief for whoever investigates a problem there next. Use only what the records say. Keep what was decided apart from what was merely noted, and say so when two records disagree. Do not add advice, commands, causes, owners or dates that the records do not give. Write at most six sentences, in two sections: what was decided, then what was only noted. Use a ## heading for each.";
+export const DIGEST_SYSTEM_PROMPT = `${DIGEST_INSTRUCTIONS} ${BRIEF_STYLE}`;
+
+// Where the operator's prompts are: beside the environments file, unless told. Read on every question.
+function promptsPathFor(paths) {
+  if (paths.promptsPath) return paths.promptsPath;
+  return paths.configPath ? path.join(path.dirname(paths.configPath), "prompts.json") : "";
+}
+const promptsFor = async (paths) => (await loadPrompts(promptsPathFor(paths))).prompts;
 
 export function digestPacket({ environment, decisions = [], notes = [] }) {
   return [
@@ -1503,7 +1514,13 @@ const DASHBOARD_STYLE = `
     .digest:last-child { border-bottom: none; }
     .digest-head { display: flex; flex-wrap: wrap; align-items: center; gap: .3rem .6rem; }
     .digest-head .ai-btn { margin-left: auto; }
-    .digest-text { margin: .35rem 0 0; font-size: .88rem; white-space: pre-line; }
+    .digest-text { margin: .35rem 0 0; font-size: .88rem; }
+    .brief-md h4 { margin: .8rem 0 .2rem; font-size: 1em; font-weight: 700; }
+    .brief-md > :first-child { margin-top: 0; }
+    .brief-md p { margin: .3rem 0; }
+    .brief-md ul { margin: .3rem 0; padding-left: 1.2rem; }
+    .brief-md li { margin: .15rem 0; }
+    .brief-md code { font-size: .92em; }
     .digest-text.stale { color: var(--muted); }
     .state-brief { margin: .6rem 0 0; padding: .7rem .9rem; border: 1px solid var(--border); border-radius: 12px; background: var(--surface); }
     .state-brief-head { display: flex; flex-wrap: wrap; align-items: center; gap: .3rem .6rem; }
@@ -1512,7 +1529,7 @@ const DASHBOARD_STYLE = `
     .state-brief-head .copy-answer-btn, .digest-head .copy-answer-btn { margin-left: auto; }
     .state-brief-head .copy-md-btn + .ai-btn, .digest-head .copy-md-btn + .ai-btn { margin-left: 0; }
     .copy-md-btn { width: 1.6rem; height: 1.6rem; font-size: .62rem; font-weight: 700; letter-spacing: -.03em; flex: none; }
-    .state-brief-text { margin: .45rem 0 0; font-size: .92rem; white-space: pre-line; }
+    .state-brief-text { margin: .45rem 0 0; font-size: .92rem; }
     .state-brief-text.stale { color: var(--muted); }
     .auto-brief { display: flex; flex-wrap: wrap; align-items: center; gap: .3rem .6rem; margin-top: .55rem; font-size: .85rem; }
     .tidy-dialog { width: min(680px, calc(100vw - 2rem)); max-height: 85vh; overflow: auto; }
@@ -1662,7 +1679,7 @@ export function renderDashboard(status) {
       ? `<span class="badge badge-ok" title="No check has found anything different since this was written.">matches the checks · ${escapeHtml(age)}</span>`
       : `<span class="badge badge-warn" title="A check, an acknowledgement or a loop has changed since this was written. It describes the state at that time.">state has changed since · ${escapeHtml(age)}</span>`;
     const answerMeta = brief ? `Written by a model${brief.model ? ` (${brief.model})` : ""} on ${formatWarsaw(new Date(brief.at))} from the environment checks. The checks are the facts.` : "";
-    return `<div class="state-brief" data-answer data-answer-title="State briefing" data-answer-meta="${escapeHtml(answerMeta)}"><div class="state-brief-head"><strong>Briefing</strong> <span class="dim">written by a model from the checks below${brief?.model ? ` (${escapeHtml(brief.model)})` : ""}; the checks are the facts</span> ${badge}${brief ? COPY_BUTTONS : ""}${button}</div>${brief ? `<p class="state-brief-text${brief.fresh ? "" : " stale"}" data-answer-text>${escapeHtml(brief.text)}</p>` : ""}${autoControl}</div>`;
+    return `<div class="state-brief" data-answer data-answer-title="State briefing" data-answer-meta="${escapeHtml(answerMeta)}"><div class="state-brief-head"><strong>Briefing</strong> <span class="dim">written by a model from the checks below${brief?.model ? ` (${escapeHtml(brief.model)})` : ""}; the checks are the facts</span> ${badge}${brief ? COPY_BUTTONS : ""}${button}</div>${brief ? `<div class="state-brief-text brief-md${brief.fresh ? "" : " stale"}" data-answer-text data-raw="${escapeHtml(brief.text)}">${renderBriefHtml(brief.text)}</div>` : ""}${autoControl}</div>`;
   })();
 
   const FINDINGS_SHOWN = 50;
@@ -1876,7 +1893,7 @@ export function renderDashboard(status) {
         ? ` <button type="button" class="ai-btn digest-btn" data-environment="${escapeHtml(row.environment)}" title="The model condenses ${escapeHtml(row.environment)}'s recorded decisions and notes into a short brief. It is kept, and goes with that environment's causes while it matches the records.">✦ ${row.digest ? "Refresh" : "Write a brief"}</button>`
         : "";
       const answerMeta = row.digest ? `Written by a model${row.digest.model ? ` (${row.digest.model})` : ""} on ${formatWarsaw(new Date(row.digest.at))} from what is recorded for ${row.environment}. Check it against the records.` : "";
-      return `<div class="digest" data-answer data-answer-title="${escapeHtml(`Brief: ${row.environment}`)}" data-answer-meta="${escapeHtml(answerMeta)}"><div class="digest-head"><strong>${escapeHtml(row.environment)}</strong> <span class="dim">${row.decisions} decision${row.decisions === 1 ? "" : "s"} · ${row.notes} note${row.notes === 1 ? "" : "s"}</span> ${badge}${row.digest ? COPY_BUTTONS : ""}${button}</div>${row.digest ? `<p class="digest-text${row.digest.fresh ? "" : " stale"}" data-answer-text>${escapeHtml(row.digest.text)}</p>` : ""}</div>`;
+      return `<div class="digest" data-answer data-answer-title="${escapeHtml(`Brief: ${row.environment}`)}" data-answer-meta="${escapeHtml(answerMeta)}"><div class="digest-head"><strong>${escapeHtml(row.environment)}</strong> <span class="dim">${row.decisions} decision${row.decisions === 1 ? "" : "s"} · ${row.notes} note${row.notes === 1 ? "" : "s"}</span> ${badge}${row.digest ? COPY_BUTTONS : ""}${button}</div>${row.digest ? `<div class="digest-text brief-md${row.digest.fresh ? "" : " stale"}" data-answer-text data-raw="${escapeHtml(row.digest.text)}">${renderBriefHtml(row.digest.text)}</div>` : ""}</div>`;
     }).join("")
     : '<p class="dim">Nothing is recorded yet to brief.</p>';
   const proposalRows = (status.proposals ?? []).length
@@ -1931,7 +1948,8 @@ export function renderDashboard(status) {
       </details>
       <p class="model-state" title="${escapeHtml(modelStatus.detail)}"><span class="dim">Model</span><span class="dot ${modelDot}" role="img" aria-label="${escapeHtml(modelWord)}"></span>${modelLabel}</p>
       ${status.llm?.error ? `<p class="meta"><span class="badge badge-bad">llm.json is wrong</span> ${escapeHtml(status.llm.error)}</p>` : ""}
-      ${status.featuresError ? `<p class="meta"><span class="badge badge-bad">dashboard.json is wrong</span> ${escapeHtml(status.featuresError)} Every beta part stays off until it is fixed.</p>` : ""}
+      ${status.promptsError ? `<p class="meta"><span class="badge badge-bad">prompts.json is wrong</span> ${escapeHtml(status.promptsError)} The built-in prompts are used until it is fixed.</p>` : ""}
+      ${status.featuresError ?`<p class="meta"><span class="badge badge-bad">dashboard.json is wrong</span> ${escapeHtml(status.featuresError)} Every beta part stays off until it is fixed.</p>` : ""}
     </div>
     </div>
     ${stateBriefBlock}
@@ -2408,7 +2426,7 @@ export function renderDashboard(status) {
     function answerOf(button) {
       const root = button.closest("[data-answer]");
       const source = root ? root.querySelector("[data-answer-text]") : null;
-      const text = source ? (source.value !== undefined ? source.value : source.textContent) : "";
+      const text = source ? (source.dataset.raw !== undefined ? source.dataset.raw : source.value !== undefined ? source.value : source.textContent) : "";
       return { root, source, text: text || "" };
     }
     async function copyAndTick(button, text) {
@@ -2708,7 +2726,7 @@ export function createDashboardServer(options) {
       if (stored && stored.fingerprint === fingerprint) return { skipped: "unchanged" };
     }
     const running = status.loopLock ? `${status.loopLock.owner}${status.loopLock.environment ? ` on ${status.loopLock.environment}` : ""}` : "";
-    const answer = await summarize(statePacket(status.loops, { now, running }), taskModelOptions(profile, { systemPrompt: STATE_BRIEF_SYSTEM_PROMPT, maxTokens: 500, fetchImpl: options.fetchImpl }));
+    const answer = await summarize(statePacket(status.loops, { now, running }), taskModelOptions(profile, { systemPrompt: composePrompt("stateBrief", STATE_BRIEF_INSTRUCTIONS, { brief: true }, await promptsFor(paths)), maxTokens: 500, fetchImpl: options.fetchImpl }));
     if (!answer.used || !answer.text.trim()) throw Object.assign(new Error(answer.reason || "The model did not answer."), { status: 502 });
     const saved = await writeStateBrief(stateBriefPathFor(paths), { text: answer.text, fingerprint, model: profile.model, now });
     const file = auto
@@ -3107,7 +3125,7 @@ export function createDashboardServer(options) {
             }
             if (lines.length === 0) throw Object.assign(new Error(`That finding is no longer in the latest check of ${environment}. Reload the page.`), { status: 404 });
             const context = await recentKnowledge(paths.memoryPath, environment, options.now?.() ?? new Date());
-            const answer = await summarize(notePacket({ environment, lines, context }), taskModelOptions(profile, { systemPrompt: NOTE_SYSTEM_PROMPT, maxTokens: 300, fetchImpl: options.fetchImpl }));
+            const answer = await summarize(notePacket({ environment, lines, context }), taskModelOptions(profile, { systemPrompt: composePrompt("note", NOTE_INSTRUCTIONS, {}, await promptsFor(paths)), maxTokens: 300, fetchImpl: options.fetchImpl }));
             if (!answer.used || !answer.text.trim()) throw Object.assign(new Error(answer.reason || "The model did not answer."), { status: 502 });
             // The model's words are untrusted text: scrubbed like any note, and kept short.
             return { text: redactSecrets(answer.text).trim().slice(0, 1000) };
@@ -3203,7 +3221,7 @@ export function createDashboardServer(options) {
             if (!records.decisions.length && !records.notes.length) {
               throw Object.assign(new Error(`Nothing has been recorded for ${environment} yet, so there is nothing to brief.`), { status: 400 });
             }
-            const answer = await summarize(digestPacket({ environment, ...records }), taskModelOptions(profile, { systemPrompt: DIGEST_SYSTEM_PROMPT, maxTokens: 400, fetchImpl: options.fetchImpl }));
+            const answer = await summarize(digestPacket({ environment, ...records }), taskModelOptions(profile, { systemPrompt: composePrompt("digest", DIGEST_INSTRUCTIONS, { brief: true }, await promptsFor(paths)), maxTokens: 400, fetchImpl: options.fetchImpl }));
             if (!answer.used || !answer.text.trim()) throw Object.assign(new Error(answer.reason || "The model did not answer."), { status: 502 });
             const saved = await writeDigest(paths.memoryPath, environment, {
               text: answer.text,

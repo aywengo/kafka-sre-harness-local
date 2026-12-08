@@ -6,7 +6,7 @@ import { fileURLToPath } from "node:url";
 import { DEFAULT_SYSTEM_PROMPT } from "../src/llm.mjs";
 import { NOTE_SYSTEM_PROMPT, DIGEST_SYSTEM_PROMPT, TIDY_SYSTEM_PROMPT } from "../src/dashboard.mjs";
 import { STATE_BRIEF_SYSTEM_PROMPT } from "../src/state-brief.mjs";
-import { BANNED_WORDS, FRIENDLY_STYLE, markdownParagraphs, tidyBriefText } from "../src/style.mjs";
+import { BANNED_WORDS, BRIEF_STYLE, FRIENDLY_STYLE, markdownParagraphs, renderBriefHtml, tidyBriefText } from "../src/style.mjs";
 import { JOURNAL_ALL_PROMPT, JOURNAL_ENVIRONMENT_PROMPT } from "../src/journal.mjs";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
@@ -39,7 +39,8 @@ test("every prompt that makes the model write words for a person carries the sty
     ["suggested note", NOTE_SYSTEM_PROMPT, "Do not suggest commands, restarts or changes"],
     ["report restatement", DEFAULT_SYSTEM_PROMPT, "Do not invent kubectl flags"],
   ]) {
-    assert.equal(prompt.endsWith(FRIENDLY_STYLE), true, `${name} ends with the style`);
+    const style = name.endsWith("brief") || name === "state briefing" ? BRIEF_STYLE : FRIENDLY_STYLE;
+    assert.equal(prompt.endsWith(style), true, `${name} ends with the style`);
     assert.equal(prompt.includes(rule), true, `${name} keeps: ${rule}`);
   }
   // The prompt that must answer in JSON does not, so nothing pulls it towards prose.
@@ -66,6 +67,17 @@ test("a briefing's text is tidied, and a wall of sentences is put one to a line,
   assert.equal(tidyBriefText("Is stg ok? Yes it is! Nothing else to say. Done."), "Is stg ok?\nYes it is!\nNothing else to say.\nDone.");
 });
 
+test("a briefing is shown as headings, bullets, bold and paragraphs, and nothing the model wrote becomes markup", () => {
+  assert.equal(
+    renderBriefHtml("## stg\nTwo **connectors** fail.\nNot read since 09:00.\n\n- `a-1` is down\n- b-2 is down\n\n### prod\nHealthy."),
+    "<h4>stg</h4><p>Two <strong>connectors</strong> fail.<br>Not read since 09:00.</p><ul><li><code>a-1</code> is down</li><li>b-2 is down</li></ul><h4>prod</h4><p>Healthy.</p>",
+  );
+  assert.equal(renderBriefHtml('<script>alert(1)</script> **<img src=x onerror=y>**'), "<p>&lt;script&gt;alert(1)&lt;/script&gt; <strong>&lt;img src=x onerror=y&gt;</strong></p>");
+  assert.equal(renderBriefHtml("a & \"b\""), "<p>a &amp; &quot;b&quot;</p>");
+  assert.equal(renderBriefHtml(""), "");
+  assert.equal(renderBriefHtml(undefined), "");
+});
+
 test("for Markdown, each line becomes a paragraph, so the file reads as the page does", () => {
   assert.equal(markdownParagraphs("one\ntwo\nthree"), "one\n\ntwo\n\nthree");
   assert.equal(markdownParagraphs("one\n\ntwo\nthree"), "one\n\ntwo\n\nthree", "a blank line already there is not doubled");
@@ -74,13 +86,19 @@ test("for Markdown, each line becomes a paragraph, so the file reads as the page
   assert.equal(markdownParagraphs("a\nb\n"), "a\n\nb\n", "a final newline is left");
 });
 
-test("the prompts that make a briefing ask for short paragraphs with blank lines, and the others do not", () => {
-  for (const [name, prompt] of [["state briefing", STATE_BRIEF_SYSTEM_PROMPT], ["environment brief", DIGEST_SYSTEM_PROMPT], ["journal, one environment", JOURNAL_ENVIRONMENT_PROMPT], ["journal, all", JOURNAL_ALL_PROMPT]]) {
-    assert.match(prompt, /blank line between (paragraphs|them)/, name);
+test("the briefings the dashboard shows ask for Markdown, the journal asks for paragraphs, and the others do neither", () => {
+  for (const [name, prompt] of [["state briefing", STATE_BRIEF_SYSTEM_PROMPT], ["environment brief", DIGEST_SYSTEM_PROMPT]]) {
+    assert.match(prompt, /## heading/, name);
+    assert.match(prompt, /never write one block of text/, name);
+    assert.equal(prompt.endsWith(BRIEF_STYLE), true, `${name} ends with the brief style`);
+    assert.equal(/bold text and headings/.test(prompt), false, `${name} is not told to leave out what it is asked to use`);
+  }
+  for (const [name, prompt] of [["journal, one environment", JOURNAL_ENVIRONMENT_PROMPT], ["journal, all", JOURNAL_ALL_PROMPT]]) {
+    assert.match(prompt, /blank line between paragraphs/, name);
     assert.match(prompt, /never one block of text/, name);
     assert.equal(prompt.endsWith(FRIENDLY_STYLE), true, `${name} still ends with the style`);
   }
-  assert.match(STATE_BRIEF_SYSTEM_PROMPT, /the environment that needs attention most in a paragraph of its own, then one short line for each of the others/);
+  assert.match(STATE_BRIEF_SYSTEM_PROMPT, /the environment that needs attention most gets a section of its own headed by its name, then one short line for each of the others/);
   assert.match(STATE_BRIEF_SYSTEM_PROMPT, /at most eight short sentences/, "the limit is still there");
   assert.match(DIGEST_SYSTEM_PROMPT, /at most six sentences/);
   assert.match(JOURNAL_ENVIRONMENT_PROMPT, /At most six sentences, in short paragraphs: one for what came up and what cleared/);

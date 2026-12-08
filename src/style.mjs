@@ -16,16 +16,74 @@ export const BANNED_WORDS = [
   "ever-evolving",
 ];
 
-export const FRIENDLY_STYLE = [
-  "Write like a friendly, steady colleague talking to another engineer who has just sat down on call.",
-  "Use plain words, short sentences and the active voice, and put the point first.",
-  "A little warmth is welcome, such as saying plainly that something looks fine, but no gushing, no hype and no emojis.",
-  "Be concrete: use the names, numbers and times in the facts, and nothing that could be said about any system.",
-  "Do not tell the reader what to think. State the fact and let it carry the weight.",
-  "Keep real uncertainty in, such as \"not checked\" or \"not sure\".",
-  "Leave out throat-clearing openers (\"here's the thing\", \"it's worth noting\"), \"not X, it's Y\" contrasts, closing recaps, a final line that tries to sound deep, em dashes, bold text and headings.",
-  `Never use these words or phrases: ${BANNED_WORDS.join(", ")}.`,
-].join(" ");
+function styleRules({ markdown }) {
+  return [
+    "Write like a friendly, steady colleague talking to another engineer who has just sat down on call.",
+    "Use plain words, short sentences and the active voice, and put the point first.",
+    "A little warmth is welcome, such as saying plainly that something looks fine, but no gushing, no hype and no emojis.",
+    "Be concrete: use the names, numbers and times in the facts, and nothing that could be said about any system.",
+    "Do not tell the reader what to think. State the fact and let it carry the weight.",
+    "Keep real uncertainty in, such as \"not checked\" or \"not sure\".",
+    `Leave out throat-clearing openers ("here's the thing", "it's worth noting"), "not X, it's Y" contrasts, closing recaps, a final line that tries to sound deep, em dashes${markdown ? "" : ", bold text and headings"}.`,
+    `Never use these words or phrases: ${BANNED_WORDS.join(", ")}.`,
+  ].join(" ");
+}
+
+export const FRIENDLY_STYLE = styleRules({ markdown: false });
+
+// A briefing is the one text the dashboard lays out, so it may use a little Markdown: the
+// style above, less its ban on bold text and headings, and how to use them. The dashboard
+// shows exactly this subset (see renderBriefHtml) and nothing else.
+export const BRIEF_LAYOUT = "Lay it out in Markdown: a short ## heading for each section. Under each, put a short line or two, and use - bullets for separate findings. Bold (**like this**) only the status word and the names of what is failing. Put a blank line between sections and never write one block of text.";
+
+export const briefStyle = (layout = BRIEF_LAYOUT) => `${styleRules({ markdown: true })} ${layout}`;
+
+export const BRIEF_STYLE = briefStyle();
+
+const escapeHtml = (text) => String(text).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;").replace(/'/g, "&#39;");
+
+// The text of a briefing as HTML. Everything is escaped first, so nothing the model wrote
+// (or a system it quoted) can become markup; only these are then turned into tags: ##, ###
+// headings, - or * bullets, **bold**, `code`, and paragraphs with their line breaks kept.
+export function renderBriefHtml(text) {
+  const inline = (line) => escapeHtml(line)
+    .replace(/\*\*(.+?)\*\*/g, "<strong>$1</strong>")
+    .replace(/`([^`]+)`/g, "<code>$1</code>");
+  const out = [];
+  let list = false;
+  let paragraph = [];
+  const flush = () => {
+    if (paragraph.length) out.push(`<p>${paragraph.join("<br>")}</p>`);
+    paragraph = [];
+  };
+  const closeList = () => {
+    if (list) out.push("</ul>");
+    list = false;
+  };
+  for (const line of String(text ?? "").replace(/\r\n?/g, "\n").split("\n")) {
+    const heading = /^#{1,4}\s+(.+)$/.exec(line);
+    const bullet = /^\s*[-*]\s+(.+)$/.exec(line);
+    if (heading) {
+      flush();
+      closeList();
+      out.push(`<h4>${inline(heading[1])}</h4>`);
+    } else if (bullet) {
+      flush();
+      if (!list) out.push("<ul>");
+      list = true;
+      out.push(`<li>${inline(bullet[1])}</li>`);
+    } else if (!line.trim()) {
+      flush();
+      closeList();
+    } else {
+      closeList();
+      paragraph.push(inline(line.trim()));
+    }
+  }
+  flush();
+  closeList();
+  return out.join("");
+}
 
 // A briefing is read at a glance, so it is laid out in short paragraphs, not one block. The
 // prompts ask for that. This is for the answer that comes back anyway: the text is tidied (line
