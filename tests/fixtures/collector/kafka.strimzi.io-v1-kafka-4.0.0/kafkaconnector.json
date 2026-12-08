@@ -3,13 +3,23 @@
   "kind": "List",
   "items": [
     {
-      "apiVersion": "kafka.strimzi.io/v1beta2",
+      "apiVersion": "kafka.strimzi.io/v1",
       "kind": "KafkaConnector",
       "metadata": {
         "name": "orders-sink",
         "namespace": "connect-a",
         "labels": {
           "strimzi.io/cluster": "connect-a"
+        },
+        "annotations": {
+          "synthetic.example/project": "synthetic-project-demo",
+          "synthetic.example/hostname": "synthetic-connect-a.example.invalid"
+        }
+      },
+      "spec": {
+        "class": "org.example.SyntheticSink",
+        "config": {
+          "synthetic.example.project": "synthetic-project-demo"
         }
       },
       "status": {
@@ -21,12 +31,14 @@
         ],
         "connectorStatus": {
           "connector": {
-            "state": "RUNNING"
+            "state": "RUNNING",
+            "worker_id": "synthetic-connect-a.example.invalid:8083"
           },
           "tasks": [
             {
               "id": 0,
               "state": "FAILED",
+              "worker_id": "192.0.2.30:8083",
               "trace": "org.apache.kafka.connect.errors.ConnectException: Exiting WorkerSinkTask due to unrecoverable exception.\nCaused by: org.apache.kafka.connect.errors.ConnectException: sink failed for topic orders\n"
             }
           ]
@@ -34,7 +46,7 @@
       }
     },
     {
-      "apiVersion": "kafka.strimzi.io/v1beta2",
+      "apiVersion": "kafka.strimzi.io/v1",
       "kind": "KafkaConnector",
       "metadata": {
         "name": "mirror-source",

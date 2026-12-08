@@ -3,11 +3,15 @@
   "kind": "List",
   "items": [
     {
-      "apiVersion": "kafka.strimzi.io/v1beta2",
+      "apiVersion": "kafka.strimzi.io/v1",
       "kind": "KafkaConnect",
       "metadata": {
         "name": "connect-a",
-        "namespace": "connect-a"
+        "namespace": "connect-a",
+        "annotations": {
+          "synthetic.example/project": "synthetic-project-demo",
+          "synthetic.example/hostname": "synthetic-connect-a.example.invalid"
+        }
       },
       "spec": {
         "replicas": 2
@@ -23,11 +27,15 @@
       }
     },
     {
-      "apiVersion": "kafka.strimzi.io/v1beta2",
+      "apiVersion": "kafka.strimzi.io/v1",
       "kind": "KafkaConnect",
       "metadata": {
         "name": "connect-b",
-        "namespace": "connect-b"
+        "namespace": "connect-b",
+        "annotations": {
+          "synthetic.example/project": "synthetic-project-demo",
+          "synthetic.example/hostname": "synthetic-connect-b.example.invalid"
+        }
       },
       "spec": {
         "replicas": 1

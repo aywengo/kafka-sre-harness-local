@@ -7,10 +7,16 @@
       "kind": "Pod",
       "metadata": {
         "name": "demo-kafka-0",
-        "namespace": "kafka"
+        "namespace": "kafka",
+        "annotations": {
+          "synthetic.example/project": "synthetic-project-demo",
+          "synthetic.example/hostname": "synthetic-node.example.invalid"
+        }
       },
       "status": {
         "phase": "Running",
+        "podIP": "192.0.2.10",
+        "hostIP": "192.0.2.20",
         "containerStatuses": [
           {
             "name": "kafka",

@@ -12,6 +12,9 @@
       "type": "Warning",
       "reason": "BackOff",
       "message": "Back-off restarting failed container",
+      "source": {
+        "host": "synthetic-node.example.invalid"
+      },
       "involvedObject": {
         "kind": "Pod",
         "name": "demo-kafka-0",

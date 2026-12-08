@@ -158,35 +158,6 @@ Brokers stay disabled until their environment is known. `kafka-sre-agents` is no
 | `src/audit.mjs` | The local, append-only audit log: one hash-only line for each gate, verifier and proposal decision |
 | `src/memory.mjs` | Month action logs, decision journal, flags, skill proposals, agent notes |
 | `src/dashboard.mjs` | Loopback status page: harness, models, loops, Jira, Slack drafts |
-| `src/auto-brief.mjs` | Dashboard timer that writes the state briefing when the state has changed |
-| `src/briefs.mjs` | Dated Markdown copies of briefings in `outbox/briefs/` |
-| `src/bundle.mjs` | The Copy text for one cause |
-| `src/checks.mjs` | The fixed read-only checks a loop may name |
-| `src/connect.mjs` | Runs one environment's connect command |
-| `src/debug.mjs` | The Pi button, loopback URL only, from `config/debug.json` |
-| `src/dig.mjs` | The Dig button; the command comes only from `config/dig.json` |
-| `src/disk.mjs` | Broker disk free space from Cloud Monitoring, and the forecast |
-| `src/features.mjs` | Dashboard features that stay off until `config/dashboard.json` enables them |
-| `src/findings.mjs` | What a finding line refers to, and what changed between two checks |
-| `src/incidents-memory.mjs` | Human-confirmed incident episodes under `memory/incidents/`, and the triage match |
-| `src/gate-hook.mjs` | Claude Code's hook into the same write gate |
-| `src/journal.mjs` | The daily journal, one file per environment and one for all |
-| `src/knowledge-page.mjs` | The dashboard Knowledge pane |
-| `src/lock.mjs` | The lock that lets one loop run at a time |
-| `src/loops.mjs` | A check that runs after another loop, and an alert when findings cross a threshold |
-| `src/models.mjs` | Which model answers, from `config/llm.json` or `LOCAL_LLM_*` |
-| `src/ontology-pin.mjs` | The pinned ontology version, commit, tag, and bundle digest |
-| `src/opencode-boundary.mjs` | The OpenCode launcher and the shims for `kubectl`, `oc`, `helm`, and `kafka-*` |
-| `src/risk-judge-config.mjs` | The `riskJudge` switch in `config/verifier.json` |
-| `src/runbooks.mjs` | Finds the runbook for a finding line |
-| `src/scrub.mjs` | Scrubs credential-shaped text before it is stored or shown |
-| `src/slack-source.mjs` | Where `slack` reads messages, from `config/slack.json` |
-| `src/state-brief.mjs` | The state briefing written from the rows the dashboard shows |
-| `src/style.mjs` | Wording rules sent with a local model prompt |
-| `src/timeline.mjs` | Read-only timeline of actions, audit, decisions, acknowledgements, and notes |
-| `src/verifier-execution.mjs` | Asks the loopback verifier before a gated command runs |
-| `src/verifier-proposals.mjs` | Reads commands, manifests, and config out of a reply or a report |
-| `src/verifier-repair.mjs` | The pure parts of the verifier repair loop |
 
 ## Deliberately absent
 
