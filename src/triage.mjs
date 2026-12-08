@@ -6,6 +6,7 @@ import { checkParts, collectorId, KUBECTL_PARTS } from "./checks.mjs";
 import { collectCluster, collectObserved } from "./k8s.mjs";
 import { probeRegistry } from "./registry.mjs";
 import { summarizeWithRepair, TRIAGE_SYSTEM_PROMPT } from "./llm.mjs";
+import { matchActiveDecisions } from "./memory.mjs";
 import { classifyPlaybook, findingsFrom, renderReport } from "./report.mjs";
 import { applyVerifierToReport, reviewVisibleText } from "./verifier-proposals.mjs";
 import { requireMaxRetries } from "./verifier-repair.mjs";
@@ -216,6 +217,18 @@ export async function triage(incident, options) {
   if (evidence && model.used) {
     const omitted = omittedAbstentions(evidence, model.text);
     if (omitted.length) report.modelOmitted = omitted;
+  }
+  // In-force decisions for this environment. No section when the directory is
+  // missing, empty, or nothing matches, so a report with no memory stays as it was.
+  if (options.memoryDir) {
+    const active = await matchActiveDecisions(options.memoryDir, {
+      environment: scoped.name,
+      cluster: cluster.kafka || "",
+      namespace,
+      resource: typeof incident.resource === "string" ? incident.resource.trim() : "",
+      now: options.now ?? new Date(),
+    });
+    if (active.length) report.activeDecisions = active;
   }
   report.markdown = renderReport(report);
   return report;

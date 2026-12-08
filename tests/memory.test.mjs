@@ -94,7 +94,7 @@ test("actions land in a month folder and the indexes point at them", async () =>
   assert.match(agent, /^# Agent memory/);
   await assert.rejects(
     () => appendDecision(dir, { topic: "yolo", title: "a", decision: "b", because: "c" }),
-    /architecture or infra/,
+    /architecture, infra, operations, incident, slo-exception, security/,
   );
 });
 

@@ -152,7 +152,7 @@ memory/proposals/<id>.md
 memory/agent.md
 ```
 
-`memory/index.json` points at the stores. Action logs are one file per UTC month. `memory/actions/index.json` lists those months, the line count, and the newest timestamp. A 15-minute tick stays inside that month file. Decisions are architecture or infra choices. `agent.md` is the agent's own working notes.
+`memory/index.json` points at the stores. Action logs are one file per UTC month. `memory/actions/index.json` lists those months, the line count, and the newest timestamp. A 15-minute tick stays inside that month file. Decisions are operational choices: architecture, infra, operations, incident, slo-exception, or security. `agent.md` is the agent's own working notes.
 
 The knowledge factory loop is flag → curate → accept:
 
@@ -167,7 +167,11 @@ node src/cli.mjs memory flag --kind gap --title "under-replication count" \
 node src/cli.mjs memory curate --no-llm
 node src/cli.mjs memory accept <id>
 node src/cli.mjs memory dismiss <id>
+node src/cli.mjs memory decisions --env prod
+node src/cli.mjs memory supersede DEC-2026-001 --decision "prod stays read-only." --because "The exception ended."
 ```
+
+`memory decisions` lists the in-force rows (`active` and `temporary`) unless `--status overdue` or `--status all` is set. A temporary decision needs `--revisit-by YYYY-MM-DD`. `memory supersede` appends a new row and does not edit the old one. `ops` is accepted as `operations`, and `infrastructure` as `infra`.
 
 `gap` and `wrong` flag missing or incorrect knowledge. `skill` proposes a new procedure. `curate` writes `memory/proposals/<id>.md` and does not edit skill files. `accept` creates a new directory under `skills/` (shared by every harness) only when that name does not exist and is not a protected skill. Improving an existing skill stays a hand edit.
 

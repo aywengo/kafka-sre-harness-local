@@ -26,7 +26,7 @@ node src/cli.mjs memory --limit 10
 | Store | Path | What it holds |
 | --- | --- | --- |
 | Actions | `memory/actions/<YYYY-MM>/log.jsonl`, listed by `memory/actions/index.json` | What the CLI did. A month folder holds that month's log. triage, health, tick, gate, and slack append a line. |
-| Decisions | `memory/decisions.jsonl` | An architecture or infra choice, recorded after the operator confirms it. |
+| Decisions | `memory/decisions.jsonl` | An operational choice (architecture, infra, operations, incident, slo-exception, or security), recorded after the operator confirms it. |
 | Flags | `memory/flags.jsonl` | Missing or wrong knowledge (`gap`, `wrong`) and skill ideas (`skill`). |
 | Proposals | `memory/proposals/<id>.md` | Curated skill drafts. Accept only after the operator names the id. |
 | Agent | `memory/agent.md` | How this agent should work next time. Preferences and lessons. |
@@ -35,6 +35,8 @@ The month id is UTC, the same month as the `at` field. `memory show` reads the n
 
 ```bash
 node src/cli.mjs memory decision --topic infra --title "..." --decision "..." --because "..." --environment prod
+node src/cli.mjs memory decisions --env prod
+node src/cli.mjs memory supersede DEC-2026-001 --decision "..." --because "..."
 node src/cli.mjs memory agent --add "Paste Findings. Leave the Model section in the outbox."
 node src/cli.mjs memory agent --add "vt02-a is owned by team A." --environment stg   # a note for one environment
 node src/cli.mjs memory agent --add "Owned by team A." --environment stg --days 3      # a note that holds for three days
