@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdtemp, readFile, stat } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import test from "node:test";
@@ -215,6 +215,198 @@ test("a six hour window keeps the rows inside it and drops the ones before it", 
   assert.deepEqual(JSON.parse(run.stdout).entries.map((entry) => entry.summary), ["inside window"]);
   assert.equal(run.stdout.includes("outside window"), false);
   await assert.rejects(() => stat(auditDir), { code: "ENOENT" });
+});
+
+test("a shared correlation id attaches only the audit for that action's environment", async () => {
+  const memory = await mkdtemp(path.join(tmpdir(), "kafka-sre-timeline-shared-"));
+  const auditDir = path.join(memory, "audit");
+  const correlation = "cor_dddddddd";
+  const stgReq = reqOf("stg-shared");
+  const prodReq = reqOf("prod-shared");
+  const unscopedReq = reqOf("unscoped-shared");
+  await appendAction(memory, {
+    kind: "health", environment: "stg", summary: "stg check", ok: true, correlation_id: correlation,
+  }, at("2026-12-08T08:00:00.000Z"));
+  await appendAudit(auditDir, {
+    event: "gate", source: "cli", tool: "gate", requestKind: "command",
+    requestHash: hashRequest("stg-shared"), environment: "stg", correlationId: correlation,
+    gate: { action: "allow" }, finalVerdict: "allow", operator: "not-asked",
+  }, at("2026-12-08T08:00:01.000Z"));
+  await appendAction(memory, {
+    kind: "health", environment: "prod", summary: "prod check", ok: true, correlation_id: correlation,
+  }, at("2026-12-08T09:00:00.000Z"));
+  await appendAudit(auditDir, {
+    event: "gate", source: "cli", tool: "gate", requestKind: "command",
+    requestHash: hashRequest("prod-shared"), environment: "prod", correlationId: correlation, incidentId: INCIDENT,
+    gate: { action: "deny" }, finalVerdict: "deny", operator: "not-asked",
+  }, at("2026-12-08T09:00:01.000Z"));
+  await appendAction(memory, {
+    kind: "health", environment: "stg", summary: "unscoped join", ok: true, correlation_id: "cor_eeeeeeee",
+  }, at("2026-12-08T10:00:00.000Z"));
+  await appendAudit(auditDir, {
+    event: "gate", source: "cli", tool: "gate", requestKind: "command",
+    requestHash: hashRequest("unscoped-shared"), correlationId: "cor_eeeeeeee",
+    gate: { action: "ask" }, finalVerdict: "ask", operator: "not-asked",
+  }, at("2026-12-08T10:00:01.000Z"));
+
+  const since = at("2026-12-08T00:00:00.000Z");
+  const until = at("2026-12-08T12:00:00.000Z");
+  const stg = await buildTimeline({ memoryPath: memory, auditDir, env: "stg", since, until });
+  assert.deepEqual(stg.entries.map((entry) => entry.summary), ["stg check", "unscoped join"]);
+  assert.equal(stg.entries[0].join.verdict, "allow");
+  assert.equal(stg.entries[0].join.req, stgReq);
+  assert.equal(stg.entries[1].join.verdict, "ask");
+  assert.equal(stg.entries[1].join.req, unscopedReq);
+  const text = renderTimeline(stg);
+  assert.equal(text.includes(prodReq), false);
+  assert.equal(text.includes("verdict=deny"), false);
+  assert.equal(text.includes("prod check"), false);
+
+  const both = await buildTimeline({ memoryPath: memory, auditDir, since, until });
+  const stgRow = both.entries.find((entry) => entry.summary === "stg check");
+  const prodRow = both.entries.find((entry) => entry.summary === "prod check");
+  assert.equal(stgRow.join.req, stgReq);
+  assert.equal(stgRow.join.verdict, "allow");
+  assert.equal(prodRow.join.req, prodReq);
+  assert.equal(prodRow.join.verdict, "deny");
+
+  const pulled = await buildTimeline({ memoryPath: memory, auditDir, incident: INCIDENT, env: "stg" });
+  assert.deepEqual(pulled.entries, []);
+  const pulledText = renderTimeline(pulled);
+  assert.equal(pulledText.includes(prodReq), false);
+  assert.equal(pulledText.includes("verdict=deny"), false);
+  assert.equal(pulledText.includes("stg check"), false);
+});
+
+test("an incident id and an environment name go through acceptId and are not written", async () => {
+  const memory = await mkdtemp(path.join(tmpdir(), "kafka-sre-timeline-ids-"));
+  const outbox = path.join(memory, "outbox");
+  const auditDir = path.join(memory, "audit-unused");
+  const marker = "inc_SYNTHETIC-SECRET-MARKER";
+  const opaque = "inc_ghp_123456789012345678901234567890123456";
+  const shaped = "inc_aaa1aaa1aaa1aaa1aaa1aaa1aa";
+  const envMarker = "SYNTHETIC-SECRET-MARKER";
+  const run = (args) => spawnSync(process.execPath, ["src/cli.mjs", "journal", "timeline", "--memory", memory, "--outbox", outbox, ...args], {
+    cwd: root,
+    encoding: "utf8",
+    env: { PATH: process.env.PATH, HOME: process.env.HOME, KAFKA_SRE_AUDIT: auditDir },
+  });
+  const rejected = async (value, args) => {
+    const result = run(args);
+    assert.notEqual(result.status, 0);
+    assert.equal(result.stdout, "");
+    assert.equal(result.stdout.includes(value), false);
+    assert.equal(result.stderr.includes(value), false);
+    await assert.rejects(() => stat(path.join(outbox, "timeline")), { code: "ENOENT" });
+    await assert.rejects(() => stat(auditDir), { code: "ENOENT" });
+    return result;
+  };
+
+  const badIncident = await rejected(marker, ["--incident", marker, "--out", "--json"]);
+  assert.match(badIncident.stderr, /--incident is not a valid incident id\./);
+  const badOpaque = await rejected(opaque, ["--incident", opaque, "--out", "--json"]);
+  assert.match(badOpaque.stderr, /--incident is not a valid incident id\./);
+  const badShaped = await rejected(shaped, ["--incident", shaped, "--out", "--json"]);
+  assert.match(badShaped.stderr, /--incident is not a valid incident id\./);
+  const badEnv = await rejected(envMarker, ["--since", "24h", "--env", envMarker, "--out", "--json"]);
+  assert.match(badEnv.stderr, /--env is an environment name\./);
+
+  for (const incident of [marker, opaque, shaped]) {
+    await assert.rejects(() => buildTimeline({ memoryPath: memory, auditDir, incident }), (error) => {
+      assert.match(error.message, /--incident is not a valid incident id\./);
+      assert.equal(error.message.includes(incident), false);
+      return true;
+    });
+  }
+  await assert.rejects(() => buildTimeline({ memoryPath: memory, auditDir, env: envMarker, since: at("2026-12-08T00:00:00.000Z") }), (error) => {
+    assert.match(error.message, /--env is an environment name\./);
+    assert.equal(error.message.includes(envMarker), false);
+    return true;
+  });
+  assert.equal(INCIDENT_ID.test(marker), true);
+  assert.equal(INCIDENT_ID.test(shaped), true);
+});
+
+test("--out and --json take no value and do not write a timeline file", async () => {
+  const memory = await mkdtemp(path.join(tmpdir(), "kafka-sre-timeline-flags-"));
+  const outbox = path.join(memory, "outbox");
+  const custom = path.join(outbox, "custom.md");
+  const jsonFile = path.join(outbox, "custom.json");
+  const run = (args) => spawnSync(process.execPath, ["src/cli.mjs", "journal", "timeline", "--memory", memory, "--outbox", outbox, "--incident", INCIDENT, ...args], {
+    cwd: root,
+    encoding: "utf8",
+    env: { PATH: process.env.PATH, HOME: process.env.HOME },
+  });
+  const refused = async (args, message, leaked) => {
+    const result = run(args);
+    assert.notEqual(result.status, 0);
+    assert.match(result.stderr, message);
+    assert.equal(result.stdout, "");
+    assert.equal(result.stderr.includes(leaked), false);
+    await assert.rejects(() => stat(path.join(outbox, "timeline")), { code: "ENOENT" });
+    await assert.rejects(() => stat(custom), { code: "ENOENT" });
+    await assert.rejects(() => stat(jsonFile), { code: "ENOENT" });
+  };
+  await refused(["--out", "false"], /--out takes no value\./, "false");
+  await refused(["--out", custom], /--out takes no value\./, custom);
+  await refused(["--json", "false"], /--json takes no value\./, "false");
+  await refused(["--json", jsonFile], /--json takes no value\./, jsonFile);
+});
+
+test("mixed offsets sort by instant and equal instants keep a stable order", async () => {
+  const memory = await mkdtemp(path.join(tmpdir(), "kafka-sre-timeline-offsets-"));
+  const auditDir = path.join(memory, "audit");
+  const tie = "2026-12-08T10:00:00.000Z";
+  await mkdir(path.join(memory, "actions", "2026-12"), { recursive: true });
+  await mkdir(auditDir, { recursive: true });
+  const lines = [
+    { at: "2026-12-08T10:00:00.000Z", kind: "triage", source: "cli", environment: "stg", ok: true, summary: "zulu action", correlation_id: "cor_ffffffff" },
+    { at: "2026-12-08T11:00:00+01:00", kind: "health", source: "cli", environment: "stg", ok: true, summary: "offset action" },
+    { at: "2026-12-08T13:00:00+01:00", kind: "tick", source: "cli", environment: "stg", ok: true, summary: "later action" },
+  ];
+  await writeFile(path.join(memory, "actions", "2026-12", "log.jsonl"), `${lines.map((row) => JSON.stringify(row)).join("\n")}\n`);
+  await writeFile(path.join(memory, "decisions.jsonl"), `${JSON.stringify({
+    at: "2026-12-08T12:00:00+02:00", id: "DEC-2026-009", title: "tie decision", decision: "Hold", environment: "stg",
+  })}\n`);
+  await writeFile(path.join(memory, "acks.jsonl"), `${JSON.stringify({
+    at: tie, action: "ack", environment: "stg", key: "cause", label: "tie ack", reason: "known",
+  })}\n`);
+  await writeFile(path.join(memory, "agent.md"), [
+    "# Agent memory",
+    "",
+    "## 2026-12-08T08:00:00+02:00 [stg]",
+    "",
+    "early note",
+    "",
+    "## 2026-12-08T11:00:00+01:00 [stg]",
+    "",
+    "tie note",
+    "",
+  ].join("\n"));
+  await writeFile(path.join(auditDir, "2026-12.jsonl"), `${JSON.stringify({
+    timestamp: "2026-12-08T12:00:00+02:00",
+    correlation_id: "cor_ffffffff",
+    environment: "stg",
+    event: "gate",
+    gate: { action: "allow" },
+    final_verdict: "allow",
+    operator: { decision: "not-asked" },
+    request_hash: hashRequest("offset-audit"),
+  })}\n`);
+
+  const expected = ["early note", "zulu action", "offset action", "DEC-2026-009: tie decision: Hold", "ack tie ack: known", "tie note", "later action"];
+  const first = await buildTimeline({ memoryPath: memory, auditDir, since: at("2026-12-08T00:00:00.000Z") });
+  const second = await buildTimeline({ memoryPath: memory, auditDir, since: at("2026-12-08T00:00:00.000Z") });
+  assert.deepEqual(first, second);
+  assert.deepEqual(first.entries.map((entry) => entry.summary), expected);
+  assert.deepEqual(first.entries.map((entry) => entry.source), ["note", "action", "action", "decision", "ack", "note", "action"]);
+  assert.equal(first.entries[0].utc, "2026-12-08T06:00:00.000Z");
+  for (const entry of first.entries.slice(1, 6)) assert.equal(entry.utc, tie);
+  assert.equal(first.entries[6].utc, "2026-12-08T12:00:00.000Z");
+  assert.equal(first.entries[1].join.req, reqOf("offset-audit"));
+  assert.equal(first.entries[1].join.verdict, "allow");
+  const times = first.entries.map((entry) => Date.parse(entry.at));
+  assert.deepEqual(times, [...times].sort((left, right) => left - right));
 });
 
 test("the timeline reader does not call a model or the network", async () => {

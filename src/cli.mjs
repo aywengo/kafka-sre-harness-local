@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
 import path from "node:path";
-import { decisionFields, hashRequest, INCIDENT_ID, newCorrelationId, recordAudit, resolveAuditDir } from "./audit.mjs";
+import { acceptId, decisionFields, ENV_NAME, hashRequest, INCIDENT_ID, newCorrelationId, recordAudit, resolveAuditDir } from "./audit.mjs";
 import { deliver } from "./channels.mjs";
 import { loadJson, resolveCluster } from "./clusters.mjs";
 import { runConnect } from "./connect.mjs";
@@ -429,18 +429,16 @@ async function writeJournal(flags, day, { useModel, skipIfEmpty }) {
   });
 }
 
-const ENV_NAME = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
-
 // Reads local files only. It does not call a model, the verifier, or a cluster,
 // and it does not write outbox/audit.
 async function runJournalTimeline(flags) {
   if (flags.incident === undefined && flags.since === undefined) throw new Error(TIMELINE_USAGE);
+  if (flags.out !== undefined && flags.out !== true) throw new Error("--out takes no value.");
+  if (flags.json !== undefined && flags.json !== true) throw new Error("--json takes no value.");
   let incident = null;
   if (flags.incident !== undefined) {
-    if (typeof flags.incident !== "string" || !INCIDENT_ID.test(flags.incident)) {
-      throw new Error("--incident is not a valid incident id.");
-    }
-    incident = flags.incident;
+    incident = acceptId(flags.incident, INCIDENT_ID);
+    if (!incident) throw new Error("--incident is not a valid incident id.");
   }
   const now = flags.now ? new Date(flags.now) : new Date();
   if (Number.isNaN(now.getTime())) throw new Error("--now is not a time.");
@@ -449,8 +447,8 @@ async function runJournalTimeline(flags) {
   if (parsed.since && until && until.getTime() < parsed.since.getTime()) throw new Error("--until is before --since.");
   let env = "";
   if (flags.env !== undefined) {
-    if (typeof flags.env !== "string" || !ENV_NAME.test(flags.env)) throw new Error("--env is an environment name.");
-    env = flags.env;
+    env = acceptId(flags.env, ENV_NAME);
+    if (!env) throw new Error("--env is an environment name.");
   }
   const outbox = flagPath(flags, "outbox", "outbox");
   const result = await buildTimeline({
@@ -463,7 +461,7 @@ async function runJournalTimeline(flags) {
   });
   const markdown = renderTimeline(result);
   let written = "";
-  if (flags.out !== undefined) {
+  if (flags.out === true) {
     const name = timelineFileName({
       incident: incident || "",
       env,
@@ -475,7 +473,7 @@ async function runJournalTimeline(flags) {
     await writeFile(file, markdown, "utf8");
     written = path.relative(process.cwd(), file) || file;
   }
-  if (flags.json !== undefined && flags.json !== false) {
+  if (flags.json === true) {
     process.stdout.write(timelineJson(result, written));
     return;
   }

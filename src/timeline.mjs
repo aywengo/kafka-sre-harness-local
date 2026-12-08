@@ -1,6 +1,6 @@
 import { readdir } from "node:fs/promises";
 import path from "node:path";
-import { acceptId, CORRELATION_ID, INCIDENT_ID } from "./audit.mjs";
+import { acceptId, CORRELATION_ID, ENV_NAME, INCIDENT_ID } from "./audit.mjs";
 import { memoryPaths, noteId, parseAgentNotes, readActionsSince, readAgent, readJournal, readNoteEvents } from "./memory.mjs";
 import { formatWarsaw } from "./time.mjs";
 
@@ -123,6 +123,20 @@ function latest(rows) {
   }, null);
 }
 
+function namedEnvironment(value) {
+  return typeof value === "string" && value.trim() !== "";
+}
+
+// One invocation stamps every environment with the same correlation id. An audit
+// row with an environment joins only when that environment matches the filter
+// and the action. An audit row with no environment may still join.
+function auditMatchesAction(audit, action, ctx) {
+  if (!namedEnvironment(audit?.environment)) return true;
+  if (ctx.env && !auditEnvOk(audit, ctx.env)) return false;
+  if (namedEnvironment(action?.environment) && !auditEnvOk(audit, action.environment)) return false;
+  return true;
+}
+
 function actionIncluded(row, ctx, linked) {
   if (!envOk(row.environment, ctx.env)) return false;
   if (!timeOk(row.at, ctx.since, ctx.until)) return false;
@@ -130,6 +144,7 @@ function actionIncluded(row, ctx, linked) {
   const incident = incidentOf(row);
   if (incident === ctx.incident) return true;
   // A different incident id is another incident. A v0.1.0 row has neither id.
+  // Only an audit that matches this action's environment can bring it in.
   if (incident || !correlationOf(row)) return false;
   return linked.some((audit) => incidentOf(audit) === ctx.incident);
 }
@@ -162,11 +177,12 @@ function actionLabel(row) {
  */
 export async function buildTimeline({ memoryPath, auditDir, incident = null, env = "", since = null, until = null } = {}) {
   if (incident !== null && incident !== undefined && incident !== "") {
-    if (typeof incident !== "string" || !INCIDENT_ID.test(incident)) {
-      throw new Error("--incident is not a valid incident id.");
-    }
+    if (acceptId(incident, INCIDENT_ID) !== incident) throw new Error("--incident is not a valid incident id.");
   } else {
     incident = null;
+  }
+  if (env) {
+    if (acceptId(env, ENV_NAME) !== env) throw new Error("--env is an environment name.");
   }
   const ctx = { incident, env: env || "", since, until };
   const paths = memoryPaths(memoryPath);
@@ -198,7 +214,8 @@ export async function buildTimeline({ memoryPath, auditDir, incident = null, env
 
   for (const row of actions.filter(countable)) {
     const correlation = correlationOf(row);
-    const linked = correlation ? (auditsByCorrelation.get(correlation) ?? []) : [];
+    const sameId = correlation ? (auditsByCorrelation.get(correlation) ?? []) : [];
+    const linked = sameId.filter((audit) => auditMatchesAction(audit, row, ctx));
     if (!actionIncluded(row, ctx, linked)) continue;
     for (const audit of linked) consumed.add(audit);
     const picked = latest(linked);

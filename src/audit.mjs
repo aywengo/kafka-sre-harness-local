@@ -41,6 +41,9 @@ const HASH = /^sha256:[0-9a-f]{64}$/;
 // 16 hex characters after cor_ stays under the 24-character opaque-token run.
 export const CORRELATION_ID = /^cor_[a-z0-9]{8,32}$/;
 export const INCIDENT_ID = /^inc_[A-Za-z0-9._-]{2,60}$/;
+// Timeline --env uses the same safeId checks as an incident id. One character
+// longer than an audit environment name, which is capped again at 63.
+export const ENV_NAME = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
 const ENVIRONMENT_NAME = /^[A-Za-z0-9][A-Za-z0-9._-]{0,62}$/;
 const COLLECTOR = /^harness:collector\/[a-z][a-z0-9-]{0,31}$/;
 const REDIRECT = /^[a-z][a-z0-9-]*:[A-Za-z0-9][A-Za-z0-9-]*(?:\/[A-Za-z0-9][A-Za-z0-9-]*)*$/;
