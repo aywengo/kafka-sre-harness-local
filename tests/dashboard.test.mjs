@@ -5,6 +5,10 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import test from "node:test";
 import {
+  BRIEF_MAX_TOKENS,
+  DIGEST_MAX_TOKENS,
+  NOTE_MAX_TOKENS,
+  TIDY_MAX_TOKENS,
   collectStatus,
   createDashboardServer,
   listSlackDrafts,
@@ -2290,7 +2294,7 @@ test("Suggest a note asks the model about one finding and returns a draft, never
     assert.equal(model.calls.length, 1);
     const sent = model.calls[0].body;
     assert.equal(sent.messages[0].content, NOTE_SYSTEM_PROMPT, "the task's own instructions, not the note-taker prompt");
-    assert.equal(sent.max_tokens, 300);
+    assert.equal(sent.max_tokens, NOTE_MAX_TOKENS);
     assert.match(sent.messages[1].content, /Environment: stg/);
     assert.match(sent.messages[1].content, /vt02-b \(east-connect\)/);
     assert.match(sent.messages[1].content, /stg connectors read-only: Do not restart them/);
@@ -2405,7 +2409,7 @@ test("a brief is written on request, kept, and only handed on with a cause while
     assert.equal(ok.body.text.includes("xoxb-"), false, "scrubbed");
     const sent = model.calls[0].body;
     assert.equal(sent.messages[0].content, DIGEST_SYSTEM_PROMPT);
-    assert.equal(sent.max_tokens, 400);
+    assert.equal(sent.max_tokens, DIGEST_MAX_TOKENS);
     assert.match(sent.messages[1].content, /stg connectors read-only/);
     assert.match(sent.messages[1].content, /vt02-a is owned by team A/);
     assert.equal(sent.messages[1].content.includes("prod window"), false, "another environment's record is not shown to the model");
@@ -2561,7 +2565,7 @@ test("notes are tidied from the page: the model proposes, nothing changes until 
     assert.deepEqual(asked.body.proposals[0].ids, [ids[2]]);
     const sent = model.calls[0].body;
     assert.equal(sent.messages[0].content, TIDY_SYSTEM_PROMPT);
-    assert.equal(sent.max_tokens, 900);
+    assert.equal(sent.max_tokens, TIDY_MAX_TOKENS);
     assert.match(sent.messages[1].content, new RegExp(`\\[${ids[0]}\\]`));
     assert.equal(await readFileRaw(file, "utf8"), original, "asking changes nothing");
 
@@ -2797,7 +2801,7 @@ test("a briefing on the state is written from what the checks found, kept, and m
     assert.match(ok.body.text, /^stg needs a look/);
     const sent = model.calls[0].body;
     assert.equal(sent.messages[0].content, STATE_BRIEF_SYSTEM_PROMPT);
-    assert.equal(sent.max_tokens, 500);
+    assert.equal(sent.max_tokens, BRIEF_MAX_TOKENS);
     assert.match(sent.messages[1].content, /Environment: stg \(write-gate trust: ask\)/);
     assert.match(sent.messages[1].content, /4 active findings/);
     assert.match(sent.messages[1].content, /Causes, largest first:/);

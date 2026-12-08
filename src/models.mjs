@@ -62,6 +62,31 @@ export async function loadLlmConfig(file) {
   return normalizeLlmConfig(value);
 }
 
+// Settings for the model's chat template, sent as "chat_template_kwargs" on an
+// OpenAI-style request. The one that matters here is {"enable_thinking": false}:
+// a model that reasons first (a Gemma 4 build under oMLX) otherwise spends its
+// whole token budget on reasoning and returns no answer text. A few plain
+// values only, so the file cannot carry anything but template switches.
+const KWARG_NAME = /^[A-Za-z_][A-Za-z0-9_]{0,39}$/;
+const MAX_KWARGS = 8;
+
+function normalizeChatTemplateKwargs(value, name, api) {
+  if (value === undefined) return undefined;
+  const where = `llm config model "${name}": "chatTemplateKwargs"`;
+  if (api !== "openai") throw new Error(`${where} is only sent on the "openai" API.`);
+  if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error(`${where} must be an object, such as {"enable_thinking": false}.`);
+  const entries = Object.entries(value);
+  if (entries.length > MAX_KWARGS) throw new Error(`${where} has more than ${MAX_KWARGS} settings.`);
+  const kwargs = {};
+  for (const [key, setting] of entries) {
+    if (!KWARG_NAME.test(key)) throw new Error(`${where} has a setting name that is not letters, digits and underscores: "${key.slice(0, 40)}".`);
+    const plain = typeof setting === "boolean" || (typeof setting === "number" && Number.isFinite(setting)) || (typeof setting === "string" && setting.length <= 200);
+    if (!plain) throw new Error(`${where}: "${key}" must be true or false, a number, or short text.`);
+    kwargs[key] = setting;
+  }
+  return entries.length === 0 ? undefined : kwargs;
+}
+
 export function normalizeLlmConfig(value) {
   if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error("llm config must be an object.");
   if (value.enabled === false) return null;
@@ -90,6 +115,7 @@ export function normalizeLlmConfig(value) {
     const seconds = entry.timeoutSeconds ?? undefined;
     if (seconds !== undefined && (!Number.isFinite(seconds) || seconds < 1 || seconds > 3600)) throw new Error(`llm config model "${name}": "timeoutSeconds" must be between 1 and 3600.`);
     if (entry.systemPrompt !== undefined && typeof entry.systemPrompt !== "string") throw new Error(`llm config model "${name}": "systemPrompt" must be text.`);
+    const chatTemplateKwargs = normalizeChatTemplateKwargs(entry.chatTemplateKwargs, name, api);
     return {
       name,
       label: String(entry.label ?? name).slice(0, 80),
@@ -98,6 +124,7 @@ export function normalizeLlmConfig(value) {
       model: String(entry.model ?? "local"),
       apiKeyEnv: entry.apiKeyEnv === undefined ? "" : String(entry.apiKeyEnv),
       systemPrompt: entry.systemPrompt,
+      ...(chatTemplateKwargs ? { chatTemplateKwargs } : {}),
       timeoutMs: seconds === undefined ? undefined : Math.round(seconds * 1000),
       allowRemote: entry.allowRemote === true,
     };
@@ -152,6 +179,7 @@ export function listProfiles(config, env = process.env) {
     apiKey: entry.apiKeyEnv ? String(env[entry.apiKeyEnv] ?? "") : "",
     apiKeyEnv: entry.apiKeyEnv,
     systemPrompt: entry.systemPrompt,
+    chatTemplateKwargs: entry.chatTemplateKwargs,
     timeoutMs: entry.timeoutMs,
     allowRemote: entry.allowRemote,
     source: "config",
@@ -204,6 +232,7 @@ export function summarizeOptions(profile) {
   const options = { baseUrl: profile.baseUrl, api: profile.api ?? "openai", model: profile.model, apiKey: profile.apiKey ?? "", allowRemote: profile.allowRemote };
   if (profile.systemPrompt !== undefined) options.systemPrompt = profile.systemPrompt;
   if (profile.timeoutMs !== undefined) options.timeoutMs = profile.timeoutMs;
+  if (profile.chatTemplateKwargs !== undefined) options.chatTemplateKwargs = profile.chatTemplateKwargs;
   return options;
 }
 

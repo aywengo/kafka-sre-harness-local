@@ -161,7 +161,13 @@ async function completeOne(packet, options) {
   const maxTokens = options.maxTokens ?? 600;
   const payload = api === "anthropic"
     ? { model, temperature: 0, max_tokens: maxTokens, system: systemPrompt, messages: [{ role: "user", content: packet }] }
-    : { model, temperature: 0, max_tokens: maxTokens, messages: [{ role: "system", content: systemPrompt }, { role: "user", content: packet }] };
+    : {
+      model,
+      temperature: 0,
+      max_tokens: maxTokens,
+      ...(options.chatTemplateKwargs ? { chat_template_kwargs: options.chatTemplateKwargs } : {}),
+      messages: [{ role: "system", content: systemPrompt }, { role: "user", content: packet }],
+    };
   // Request setup stays outside the transport catch. An invalid timeout throws
   // here (TypeError or RangeError) and must not be reported as a provider error.
   const signal = AbortSignal.timeout(timeoutMs);

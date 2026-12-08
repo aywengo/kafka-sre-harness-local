@@ -420,3 +420,46 @@ test("the mode examples are valid, carry no key, and name single and hybrid", as
   assert.equal(hybrid.models.find((model) => model.name === "claude").allowRemote, true);
   assert.equal(isLocalModelUrl(hybrid.models.find((model) => model.name === "claude").baseUrl), false);
 });
+
+const THINKING_OFF = { name: "reasoner", baseUrl: "http://127.0.0.1:8000/v1", model: "thinks-first", chatTemplateKwargs: { enable_thinking: false } };
+
+test("a model's chatTemplateKwargs are kept, offered to the request, and absent when not set", () => {
+  const config = normalizeLlmConfig({ models: [THINKING_OFF, { name: "plain", baseUrl: "http://127.0.0.1:8000/v1", model: "x" }] });
+  assert.deepEqual(config.models[0].chatTemplateKwargs, { enable_thinking: false });
+  assert.equal(config.models[1].chatTemplateKwargs, undefined);
+  assert.equal(normalizeLlmConfig({ models: [{ ...THINKING_OFF, chatTemplateKwargs: {} }] }).models[0].chatTemplateKwargs, undefined);
+
+  const [reasoner, plain] = listProfiles(config, {});
+  assert.deepEqual(summarizeOptions(reasoner).chatTemplateKwargs, { enable_thinking: false });
+  assert.equal("chatTemplateKwargs" in summarizeOptions(plain), false);
+});
+
+test("chatTemplateKwargs that are not a few plain values, or not for the openai API, are refused", () => {
+  const bad = (chatTemplateKwargs, api, pattern) => assert.throws(
+    () => normalizeLlmConfig({ models: [{ ...THINKING_OFF, chatTemplateKwargs, ...(api ? { api } : {}) }] }),
+    pattern,
+  );
+  bad([true], undefined, /must be an object/);
+  bad("enable_thinking", undefined, /must be an object/);
+  bad({ "enable thinking": false }, undefined, /setting name/);
+  bad({ enable_thinking: { deep: 1 } }, undefined, /must be true or false/);
+  bad({ enable_thinking: null }, undefined, /must be true or false/);
+  bad({ enable_thinking: "x".repeat(201) }, undefined, /must be true or false/);
+  bad(Object.fromEntries(Array.from({ length: 9 }, (_, i) => [`k${i}`, true])), undefined, /more than 8/);
+  bad({ enable_thinking: false }, "anthropic", /only sent on the "openai" API/);
+});
+
+test("the request carries chat_template_kwargs when the model sets them, and not otherwise", async () => {
+  const bodies = [];
+  const fetchImpl = async (url, init) => {
+    bodies.push(JSON.parse(init.body));
+    return { ok: true, status: 200, async json() { return { choices: [{ message: { content: "ok" } }] }; } };
+  };
+  const config = normalizeLlmConfig({ models: [THINKING_OFF, { name: "plain", baseUrl: "http://127.0.0.1:8000/v1", model: "x" }] });
+  const [reasoner, plain] = listProfiles(config, {});
+  await summarize("facts", { ...summarizeOptions(reasoner), fetchImpl });
+  await summarize("facts", { ...summarizeOptions(plain), fetchImpl });
+  assert.deepEqual(bodies[0].chat_template_kwargs, { enable_thinking: false });
+  assert.equal(bodies[0].model, "thinks-first");
+  assert.equal("chat_template_kwargs" in bodies[1], false);
+});
