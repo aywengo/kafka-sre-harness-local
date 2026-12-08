@@ -31,6 +31,7 @@ import "./gitops.test.mjs";
 import "./gitops-pinned.test.mjs";
 import "./gate-extension.test.mjs";
 import "./journal.test.mjs";
+import "./join.test.mjs";
 import "./k8s.test.mjs";
 import "./knowledge-page.test.mjs";
 import "./llm.test.mjs";

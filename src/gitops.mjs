@@ -109,6 +109,8 @@ export function proposeArgs(flags) {
     root: text("root"),
     json: bare("json"),
     bundle: bare("bundle"),
+    correlationId: text("correlation-id"),
+    incidentId: text("incident-id"),
   };
   if (!args.cluster) throw new Error("propose needs --cluster.");
   if (!args.file) throw new Error("propose needs --file.");
@@ -799,7 +801,7 @@ export function renderJson(view, includePatch = true) {
 
 // ---- the audit record --------------------------------------------------------------------------------------
 
-export function auditFields(decision, word, operator) {
+export function auditFields(decision, word, operator, join = {}) {
   const verification = decision.verification;
   return {
     event: "proposal",
@@ -829,6 +831,8 @@ export function auditFields(decision, word, operator) {
     judge: judgeAuditFields(decision.judge),
     finalVerdict: word,
     operator: operatorWord(operator),
+    correlationId: join.correlationId,
+    incidentId: join.incidentId,
   };
 }
 
@@ -1123,7 +1127,10 @@ export async function runProposal(args, options = {}) {
 
   // The audit line comes before any write: an approval that cannot be recorded is not acted on.
   const auditDir = options.auditDir ?? resolveAuditDir({ flag: args.audit, env: options.env ?? process.env, outbox: path.resolve(args.outbox) });
-  const recorded = await recordAudit(auditDir, auditFields(decision, word, operator), now);
+  const recorded = await recordAudit(auditDir, auditFields(decision, word, operator, {
+    correlationId: args.correlationId,
+    incidentId: args.incidentId,
+  }), now);
   if (!recorded.ok) err("audit: not written\n");
 
   const created = { operator, bundle: null, branch: null, note: null };

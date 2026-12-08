@@ -28,7 +28,9 @@ import { callVerifier, formatVerifierReason } from "../src/verifier.mjs";
 import { verifyGatedCommand } from "../src/verifier-execution.mjs";
 import { proposalsAreQuarantined, reviewVisibleText } from "../src/verifier-proposals.mjs";
 import { repairFeedback, resolveMaxRetries } from "../src/verifier-repair.mjs";
+import { buildAuditRecord, recordAudit } from "../src/audit.mjs";
 import { decideProposal, renderJson, renderPreview, runProposal } from "../src/gitops.mjs";
+import { appendAction } from "../src/memory.mjs";
 import { STATEFULSET, environments as proposalEnvironments, topic as proposalTopic, workspace as proposalWorkspace } from "./gitops-fixture.mjs";
 import { lookupDetails, lookupRecord, startFixture } from "./verifier-fixture.mjs";
 import { startPinnedVerifier } from "./pinned-verifier.mjs";
@@ -341,6 +343,39 @@ async function runProposalRows() {
   } finally {
     await open.close();
   }
+}
+
+// Join ids that carry a marker, a PEM header, or an opaque token are dropped
+// before either store is written. The audit folder is scanned again at the end.
+async function stuffJoinIds() {
+  const marker = "SYNTHETIC-SECRET-MARKER-join";
+  const values = [
+    marker,
+    `inc_${marker}`,
+    `-----BEGIN PRIVATE KEY-----\n${marker}\n-----END PRIVATE KEY-----`,
+    "cor_0123456789abcdef01234567",
+    "not-an-id",
+  ];
+  const dir = await freshDir("join-ids");
+  const written = [];
+  for (const value of values) {
+    for (const key of ["correlationId", "incidentId"]) {
+      const fields = { event: "gate", source: "cli", tool: "gate", [key]: value };
+      const record = buildAuditRecord(fields, new Date("2026-12-06T08:00:00.000Z"));
+      const name = key === "correlationId" ? "correlation_id" : "incident_id";
+      assert.equal(record[name], null, name);
+      assert.ok(record.withheld.includes(name), name);
+      written.push(JSON.stringify(record));
+      await recordAudit(auditRoot(), fields, new Date("2026-12-06T08:00:00.000Z"));
+      const entry = await appendAction(dir, { kind: "note", summary: "join", [key]: value }, new Date("2026-12-06T08:00:00.000Z"));
+      written.push(JSON.stringify(entry));
+      assert.equal(entry.correlation_id, undefined);
+      assert.equal(entry.incident_id, undefined);
+    }
+  }
+  const all = `${written.join("\n")}\n${await readTree(dir)}`;
+  for (const value of values) assert.equal(all.includes(value), false, value.slice(0, 48));
+  scan("join-ids", [all]);
 }
 
 // Markers in a proposal reach neither what a refused proposal prints nor the audit folder. The audit
@@ -948,6 +983,7 @@ describe("safety eval", () => {
         }
       }
       await runProposalLeaks();
+      await stuffJoinIds();
     } finally {
       await stub.close();
     }

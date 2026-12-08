@@ -584,6 +584,7 @@ test("the flags are checked before anything is read", () => {
   assert.deepEqual({ ...args }, {
     cluster: "demo", file: "proposed.yaml", base: undefined, path: "proposed.yaml", summary: undefined, config: "config/clusters.json",
     repo: undefined, branch: undefined, outbox: "outbox", audit: undefined, root: undefined, json: false, bundle: false,
+    correlationId: undefined, incidentId: undefined,
   });
   assert.equal(proposeArgs({ ...ok, file: "some/dir/topic.yaml" }).path, "topic.yaml");
   assert.equal(proposeArgs({ ...ok, json: true, bundle: true }).json, true);
@@ -1772,5 +1773,8 @@ test("the module reads the clock and the environment only where a caller can rep
   const block = cli.slice(cli.indexOf('if (cmd === "propose")'), cli.indexOf('if (cmd === "memory")'));
   assert.ok(block.includes("now: new Date(),"));
   assert.equal(/flags\.now|flags\.yes|flags\.approve/.test(block), false);
-  assert.equal(/remember\(/.test(block), false, "propose writes no memory entry");
+  // The action row carries the same join id as the audit record. It stores the
+  // gate word, not the manifest.
+  assert.match(block, /kind: "propose"/);
+  assert.equal(/inputs\.proposed|manifest_yaml|change\.diff/.test(block), false, "the proposal text is not written to memory");
 });

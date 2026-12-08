@@ -44,6 +44,8 @@ One JSON object per line, in this order. Schema version 1.
 | --- | --- |
 | `schema_version` | `1` |
 | `timestamp` | UTC, ISO 8601 with `Z` |
+| `correlation_id` | `cor_` and 8 to 32 lower-case letters or digits, or `null`. A missing value is `null` and is not named in `withheld`. A value that fails the check is `null`, the name `correlation_id` is added to `withheld`, and the raw value is not written |
+| `incident_id` | `inc_` and 2 to 60 characters from `A-Za-z0-9._-`, or `null`. The same keep and withhold rules as `correlation_id` |
 | `event` | `gate`, `report` or `proposal` |
 | `source` | `cli`, `claude-code`, `pi` or `opencode` |
 | `tool` | `gate`, `triage`, `health`, `tick` or `propose` |

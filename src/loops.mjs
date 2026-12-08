@@ -212,6 +212,15 @@ export function alertMessage({ schedule, report, lines, spec, ref }) {
   ].filter((line, index, all) => !(line === "" && all[index - 1] === "")).join("\n").trimEnd() + "\n";
 }
 
+// --correlation-id and --incident-id for this tick. One id is shared by every
+// loop the invocation runs. This module does not generate either id.
+export function readLoopJoin(flags = {}) {
+  return {
+    correlationId: flags.correlationId ?? flags["correlation-id"],
+    incidentId: flags.incidentId ?? flags["incident-id"],
+  };
+}
+
 // Run what is due, then whatever those runs set off. `run(schedule, { trigger })`
 // reads one environment and returns its report; `alert({ schedule, report, lines,
 // spec })` delivers an alert. Both are given, so this holds no I/O of its own.
@@ -219,7 +228,10 @@ export function alertMessage({ schedule, report, lines, spec, ref }) {
 // A loop that triggers others does so right after it runs, in this tick, under
 // the lock the tick already holds. A triggered loop is not stamped as having run
 // on a clock (it has none); its own cooldown stops it repeating.
-export async function runLoops({ schedules, state, loopState, now, run, alert }) {
+// correlationId and incidentId, or --correlation-id and --incident-id, are
+// forwarded to every run in this tick. They are not generated here.
+export async function runLoops({ schedules, state, loopState, now, run, alert, correlationId, incidentId, "correlation-id": correlationFlag, "incident-id": incidentFlag } = {}) {
+  const join = readLoopJoin({ correlationId: correlationId ?? correlationFlag, incidentId: incidentId ?? incidentFlag });
   const problems = loopProblems(schedules);
   const normalized = new Map(schedules.filter((schedule) => !problems.has(schedule.id)).map((schedule) => [schedule.id, normalizeLoop(schedule, schedules)]));
   const byId = new Map(schedules.map((schedule) => [schedule.id, schedule]));
@@ -228,7 +240,10 @@ export async function runLoops({ schedules, state, loopState, now, run, alert })
 
   async function execute(schedule, trigger) {
     const info = normalized.get(schedule.id);
-    const report = await run({ ...schedule, check: info.check }, { trigger });
+    const context = { trigger };
+    if (join.correlationId !== undefined) context.correlationId = join.correlationId;
+    if (join.incidentId !== undefined) context.incidentId = join.incidentId;
+    const report = await run({ ...schedule, check: info.check }, context);
     const unread = report.clusterRead === "unread";
     const previousKeys = new Set(loop.seen[schedule.id] ?? []);
 
