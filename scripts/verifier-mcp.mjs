@@ -131,7 +131,7 @@ async function handle(message) {
       result: {
         protocolVersion: version,
         capabilities: { tools: {} },
-        serverInfo: { name: "kafka-sre-verifier-mcp", version: "0.1.0" },
+        serverInfo: { name: "kafka-sre-verifier-mcp", version: "0.1.1" },
       },
     });
     return;

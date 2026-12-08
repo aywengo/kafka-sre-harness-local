@@ -19,6 +19,42 @@ import {
 
 const MAX_MANIFEST_BYTES = 262144;
 const MAX_FILES = 16;
+const VERDICT_RANK = { pass: 0, repair: 1, escalate: 2, block: 3 };
+
+function stricterVerdict(left, right) {
+  return (VERDICT_RANK[left] ?? -1) >= (VERDICT_RANK[right] ?? -1) ? left : right;
+}
+
+// check_command may refuse --alter before the inline keys are looked at. The
+// config check still runs, and a config miss is folded into that refusal.
+function mergeConfigOntoCommand(commandEnvelope, configEnvelope) {
+  const cmd = commandEnvelope.result ?? {};
+  const cfg = configEnvelope.result ?? {};
+  const cmdFindings = commandEnvelope.details?.findings;
+  const cfgFindings = configEnvelope.details?.findings;
+  const details = { ...(commandEnvelope.details ?? {}) };
+  if (Array.isArray(cmdFindings) || Array.isArray(cfgFindings)) {
+    details.findings = [
+      ...(Array.isArray(cmdFindings) ? cmdFindings : []),
+      ...(Array.isArray(cfgFindings) ? cfgFindings : []),
+    ];
+  }
+  return {
+    ...commandEnvelope,
+    result: {
+      ...cmd,
+      verdict: stricterVerdict(cmd.verdict, cfg.verdict),
+      deterministic_verdict: stricterVerdict(cmd.deterministic_verdict, cfg.deterministic_verdict),
+      claim_status: cmd.claim_status === "unverified" || cfg.claim_status === "unverified" ? "unverified" : cmd.claim_status,
+      quarantined: Boolean(cmd.quarantined || cfg.quarantined),
+      violations: [
+        ...(Array.isArray(cmd.violations) ? cmd.violations : []),
+        ...(Array.isArray(cfg.violations) ? cfg.violations : []),
+      ],
+    },
+    details,
+  };
+}
 
 function baseName(token) {
   const parts = String(token).split(/[/\\]/);
@@ -470,6 +506,29 @@ export async function verifyGatedCommand(command, options = {}) {
 
     const commandReply = await callVerifier("check_command", { command: argv, gate_context: gateContext }, withGate);
     remember(commandReply);
+    const commandResult = commandReply.envelope?.result;
+    const commandViolations = Array.isArray(commandResult?.violations) ? commandResult.violations : [];
+    if (
+      commandResult
+      && !commandResult.failure_mode
+      && commandViolations.length > 0
+      && commandViolations.every((item) => item?.rule === "verifier:rule/unguarded-destructive")
+      && kafkaInline.checks.length > 0
+    ) {
+      for (const entry of kafkaInline.checks) {
+        const configReply = await callVerifier("check_config", {
+          scope: entry.scope,
+          config: entry.config,
+          gate_context: gateContext,
+        }, withGate);
+        remember(configReply);
+        if (!configReply.envelope || configReply.envelope.result?.failure_mode) return checked(configReply.envelope, meta);
+        if (configReply.envelope.result?.verdict !== "pass") {
+          return checked(mergeConfigOntoCommand(commandReply.envelope, configReply.envelope), meta);
+        }
+      }
+      return checked(commandReply.envelope, meta);
+    }
     if (!commandReply.envelope || commandReply.envelope.result?.verdict !== "pass") return checked(commandReply.envelope, meta);
     for (const file of files.files) {
       const loaded = await readManifest(file, withGate);
