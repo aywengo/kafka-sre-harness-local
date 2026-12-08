@@ -48,7 +48,7 @@ curl -sS http://127.0.0.1:18090/health
 curl -sS http://127.0.0.1:18090/v1/models
 ```
 
-Confirm a short completion returns plain text (no reasoning block):
+Confirm a short completion returns plain text (no reasoning block). The curl below is a check you run yourself. The harness sends `chat_template_kwargs` when that model sets `chatTemplateKwargs` in `config/llm.json`, and leaves the field off the request when it is unset. oMLX honours it. [Issue 48](https://github.com/aywengo/kafka-sre-harness-local/issues/48) records the configurable brief budget, the length-stop error, and this setting.
 
 ```bash
 curl -sS http://127.0.0.1:18090/v1/chat/completions \
@@ -85,7 +85,7 @@ LOCAL_LLM_API=openai \
 node src/cli.mjs triage --file incidents/example-lag.json --config config/clusters.example.json
 ```
 
-Note that the `LOCAL_LLM_*` environment fallback has no timeout setting and uses the client's 30-second default. Prefer `config/llm.json` with `"timeoutSeconds": 120` for routine runs, since this server decodes at about 10 tokens/s and the summarizer allows up to 600 output tokens. Leave `LOCAL_LLM_API_KEY` unset unless you configure `--api-key` on vLLM. A model server that is down or a closed tunnel is never fatal to the harness: reports still render every fact section and state that the model was not reached.
+Note that the `LOCAL_LLM_*` environment fallback has no timeout setting and uses the client's 30-second default. Prefer `config/llm.json` with `"timeoutSeconds": 120` for routine runs, since this server decodes at about 10 tokens/s. Report summaries allow up to 600 output tokens. The dashboard's state brief, digest, note suggestion, and notes tidy allow 1500 unless that model sets `maxTokens` or `taskMaxTokens` (`brief`, `digest`, `note`, `tidy`). [Issue 48](https://github.com/aywengo/kafka-sre-harness-local/issues/48) records that 1500 tokens still returned no answer on a reasoning model, so turning thinking off with `chatTemplateKwargs` is the change that produced an answer. There is no `LOCAL_LLM_MAX_TOKENS`. One environment variable cannot give different models different budgets, and `llm.json` is already where per-model settings live. Leave `LOCAL_LLM_API_KEY` unset unless you configure `--api-key` on vLLM. A model server that is down or a closed tunnel is never fatal to the harness: reports still render every fact section and state that the model was not reached.
 
 ## Why not Pi yet
 

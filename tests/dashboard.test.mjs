@@ -5,10 +5,6 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import test from "node:test";
 import {
-  BRIEF_MAX_TOKENS,
-  DIGEST_MAX_TOKENS,
-  NOTE_MAX_TOKENS,
-  TIDY_MAX_TOKENS,
   collectStatus,
   createDashboardServer,
   listSlackDrafts,
@@ -36,13 +32,15 @@ import {
   digestPacket,
   DIGEST_SYSTEM_PROMPT,
   extractSection,
+  taskModelOptions,
 } from "../src/dashboard.mjs";
 import { applyTidy, noteIds, parseTidy, tidyPacket, TIDY_SYSTEM_PROMPT } from "../src/dashboard.mjs";
 import { STATE_BRIEF_SYSTEM_PROMPT } from "../src/state-brief.mjs";
 import { decodePrefill } from "../src/debug.mjs";
 import { readFile as readFileRaw } from "node:fs/promises";
 import { addAgentNote, appendAck, appendDecision, appendFlag, appendNoteEvent, curateFlags, listActiveAcks, listOpenFlags, promoteNote, readNotes } from "../src/memory.mjs";
-import { readSelection } from "../src/models.mjs";
+import { summarize } from "../src/llm.mjs";
+import { listProfiles, modelRequestOptions, normalizeLlmConfig, readSelection } from "../src/models.mjs";
 import { causeKey, groupFindings } from "../src/findings.mjs";
 import { readdir as readdirFile, unlink as unlinkFile, utimes } from "node:fs/promises";
 
@@ -2053,6 +2051,14 @@ test("the Model chip is a dropdown when several models are configured, and the c
     const refused = await choose({ name: "env" });
     assert.equal(refused.status, 400);
     assert.match(refused.body.reason, /config\/llm\.json is wrong/);
+
+    // A token budget outside the range is the same kind of report: the page stays up.
+    await writeFile(llmFile, JSON.stringify({ models: [{ name: "a", baseUrl: "http://127.0.0.1:1/v1", maxTokens: 10 }] }), "utf8");
+    const badBudget = await page();
+    assert.match(badBudget, /<span class="badge badge-bad">llm\.json is wrong<\/span>/);
+    assert.match(badBudget, /maxTokens/);
+    assert.match(chip(badBudget), /from-env/);
+    assert.equal(chip(badBudget).includes("<select"), false);
   } finally {
     await new Promise((resolve) => server.close(resolve));
   }
@@ -2067,6 +2073,82 @@ test("the page script wires the dropdown: updates wait while it is open, and a c
   for (const needle of ['event.target.id === "model-select"', 'postJson("/api/llm"', '"focusin"', '"focusout"']) {
     assert.equal(script.includes(needle), true, needle);
   }
+});
+
+test("taskModelOptions follows the task budget, then the model budget, then 1500", () => {
+  const bare = { baseUrl: "http://127.0.0.1:1/v1", model: "local", apiKey: "", allowRemote: false };
+  for (const task of ["brief", "digest", "note", "tidy"]) {
+    assert.equal(taskModelOptions(bare, { task }).maxTokens, 1500, task);
+  }
+  assert.equal(taskModelOptions(bare, {}).maxTokens, 600, "a caller that is not a brief-type task keeps the length it passes");
+
+  const config = normalizeLlmConfig({
+    mode: "hybrid",
+    local: "near",
+    remote: "far",
+    models: [
+      { name: "near", baseUrl: "http://127.0.0.1:1/v1", maxTokens: 2000, taskMaxTokens: { tidy: 1800, note: 700 } },
+      { name: "far", baseUrl: "https://llm.example.com/v1", allowRemote: true, taskMaxTokens: { brief: 1600 } },
+    ],
+  });
+  const profiles = listProfiles(config, {});
+  const near = profiles.find((item) => item.name === "near");
+  const selected = { ...near, call: modelRequestOptions({ profile: near, profiles, config }) };
+  const note = taskModelOptions(selected, { task: "note" });
+  assert.equal(note.local.maxTokens, 700, "the task override beats the model's maxTokens");
+  assert.equal(note.remote.maxTokens, 1500, "the other model has neither an override nor a maxTokens");
+  const brief = taskModelOptions(selected, { task: "brief" });
+  assert.equal(brief.local.maxTokens, 2000);
+  assert.equal(brief.remote.maxTokens, 1600);
+  assert.equal(brief.configurableBudget, true);
+  assert.equal(brief.local.configurableBudget, true);
+  assert.equal(brief.remote.configurableBudget, true);
+  const tidy = taskModelOptions(selected, { task: "tidy" });
+  assert.equal(tidy.local.maxTokens, 1800);
+  assert.equal(tidy.remote.maxTokens, 1500);
+  assert.equal(note.maxTokens, undefined, "hybrid does not stamp one budget onto both models");
+
+  const singleConfig = normalizeLlmConfig({ models: [{ name: "near", baseUrl: "http://127.0.0.1:1/v1", maxTokens: 2000, taskMaxTokens: { note: 700 } }] });
+  const singleProfiles = listProfiles(singleConfig, {});
+  const single = { ...singleProfiles[0], call: modelRequestOptions({ profile: singleProfiles[0], profiles: singleProfiles, config: singleConfig }) };
+  assert.equal(taskModelOptions(single, { task: "digest" }).maxTokens, 2000);
+  assert.equal(taskModelOptions(single, { task: "note" }).maxTokens, 700);
+  const fixed = taskModelOptions(single, { maxTokens: 600 });
+  assert.equal(fixed.maxTokens, 600);
+  assert.equal(fixed.configurableBudget, undefined);
+  assert.throws(() => taskModelOptions(single, { task: "curate" }), /brief, digest, note, and tidy/);
+});
+
+test("a hybrid brief falls back from a remote 503 and each request uses that model's brief max_tokens", async () => {
+  const config = normalizeLlmConfig({
+    mode: "hybrid",
+    local: "near",
+    remote: "far",
+    models: [
+      { name: "near", baseUrl: "http://127.0.0.1:1/v1", maxTokens: 1700 },
+      { name: "far", baseUrl: "https://llm.example.com/v1", allowRemote: true, taskMaxTokens: { brief: 1600 } },
+    ],
+  });
+  const profiles = listProfiles(config, {});
+  const near = profiles.find((item) => item.name === "near");
+  const selected = { ...near, call: modelRequestOptions({ profile: near, profiles, config }) };
+  const options = taskModelOptions(selected, { task: "brief", systemPrompt: "Be brief." });
+  const seen = [];
+  const result = await summarize("facts", {
+    ...options,
+    fetchImpl: async (url, init) => {
+      const body = JSON.parse(init.body);
+      seen.push({ url: String(url), max_tokens: body.max_tokens, keys: Object.keys(body) });
+      if (String(url).includes("llm.example.com")) return { ok: false, status: 503 };
+      return { ok: true, status: 200, async json() { return { choices: [{ message: { content: "local answer" }, finish_reason: "stop" }] }; } };
+    },
+  });
+  assert.equal(result.used, true);
+  assert.equal(result.text, "local answer");
+  assert.deepEqual(seen.map((call) => call.max_tokens), [1600, 1700]);
+  assert.equal(seen[0].url.includes("llm.example.com"), true);
+  assert.equal(seen[1].url.includes("127.0.0.1"), true);
+  for (const call of seen) assert.equal(call.keys.includes("chat_template_kwargs"), false);
 });
 
 // One <details> element out of a page, with the ones nested inside it: from where it opens to
@@ -2189,6 +2271,7 @@ test("Curate with the model writes proposals with steps the model wrote, a few a
     assert.equal(first.body.created.every((item) => item.draft === false), true);
     assert.equal(model.calls.length, 3, "one request to the model per flag");
     assert.match(model.calls[0].href, /\/chat\/completions$/);
+    assert.equal(model.calls[0].body.max_tokens, 600, "curate is not a brief-type task and stays at 600");
     const proposal = await readFileRaw(path.join(paths.memoryPath, "proposals", `${first.body.created[0].id}.md`), "utf8");
     assert.match(proposal, /Read the topic sizes/);
     assert.equal(/^Status: DRAFT/m.test(proposal), false, "a model's steps are not a draft");
@@ -2294,7 +2377,7 @@ test("Suggest a note asks the model about one finding and returns a draft, never
     assert.equal(model.calls.length, 1);
     const sent = model.calls[0].body;
     assert.equal(sent.messages[0].content, NOTE_SYSTEM_PROMPT, "the task's own instructions, not the note-taker prompt");
-    assert.equal(sent.max_tokens, NOTE_MAX_TOKENS);
+    assert.equal(sent.max_tokens, 1500);
     assert.match(sent.messages[1].content, /Environment: stg/);
     assert.match(sent.messages[1].content, /vt02-b \(east-connect\)/);
     assert.match(sent.messages[1].content, /stg connectors read-only: Do not restart them/);
@@ -2409,7 +2492,7 @@ test("a brief is written on request, kept, and only handed on with a cause while
     assert.equal(ok.body.text.includes("xoxb-"), false, "scrubbed");
     const sent = model.calls[0].body;
     assert.equal(sent.messages[0].content, DIGEST_SYSTEM_PROMPT);
-    assert.equal(sent.max_tokens, DIGEST_MAX_TOKENS);
+    assert.equal(sent.max_tokens, 1500);
     assert.match(sent.messages[1].content, /stg connectors read-only/);
     assert.match(sent.messages[1].content, /vt02-a is owned by team A/);
     assert.equal(sent.messages[1].content.includes("prod window"), false, "another environment's record is not shown to the model");
@@ -2565,7 +2648,7 @@ test("notes are tidied from the page: the model proposes, nothing changes until 
     assert.deepEqual(asked.body.proposals[0].ids, [ids[2]]);
     const sent = model.calls[0].body;
     assert.equal(sent.messages[0].content, TIDY_SYSTEM_PROMPT);
-    assert.equal(sent.max_tokens, TIDY_MAX_TOKENS);
+    assert.equal(sent.max_tokens, 1500);
     assert.match(sent.messages[1].content, new RegExp(`\\[${ids[0]}\\]`));
     assert.equal(await readFileRaw(file, "utf8"), original, "asking changes nothing");
 
@@ -2801,7 +2884,7 @@ test("a briefing on the state is written from what the checks found, kept, and m
     assert.match(ok.body.text, /^stg needs a look/);
     const sent = model.calls[0].body;
     assert.equal(sent.messages[0].content, STATE_BRIEF_SYSTEM_PROMPT);
-    assert.equal(sent.max_tokens, BRIEF_MAX_TOKENS);
+    assert.equal(sent.max_tokens, 1500);
     assert.match(sent.messages[1].content, /Environment: stg \(write-gate trust: ask\)/);
     assert.match(sent.messages[1].content, /4 active findings/);
     assert.match(sent.messages[1].content, /Causes, largest first:/);

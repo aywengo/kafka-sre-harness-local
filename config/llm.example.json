@@ -7,7 +7,14 @@
       "baseUrl": "http://127.0.0.1:8000/v1",
       "model": "my-model-id",
       "apiKeyEnv": "OMLX_API_KEY",
-      "timeoutSeconds": 600
+      "timeoutSeconds": 600,
+      "maxTokens": 1500,
+      "taskMaxTokens": {
+        "brief": 1500,
+        "digest": 1500,
+        "note": 1500,
+        "tidy": 1500
+      }
     },
     {
       "name": "ollama",

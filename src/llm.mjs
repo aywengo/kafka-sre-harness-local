@@ -130,6 +130,7 @@ function endpointCall(endpoint, shared) {
   if (Object.prototype.hasOwnProperty.call(shared, "systemPrompt")) options.systemPrompt = shared.systemPrompt;
   if (shared.defaultSystemPrompt !== undefined) options.defaultSystemPrompt = shared.defaultSystemPrompt;
   if (shared.maxTokens !== undefined) options.maxTokens = shared.maxTokens;
+  if (shared.configurableBudget === true) options.configurableBudget = true;
   if (options.timeoutMs === undefined && shared.timeoutMs !== undefined) options.timeoutMs = shared.timeoutMs;
   return options;
 }
@@ -205,7 +206,26 @@ async function completeOne(packet, options) {
     ? (Array.isArray(body?.content) ? body.content.filter((block) => block?.type === "text").map((block) => block.text ?? "").join("") : "")
     : body?.choices?.[0]?.message?.content ?? "";
   const text = stripThinking(raw);
-  if (!text) return { used: false, text: "", reason: "Local model returned an empty answer.", providerError: false };
+  if (!text) {
+    // Thinking that fills the budget comes back with nothing left after the
+    // tags are removed. Name the stop the API reported. A brief-type task can
+    // raise its budget in llm.json. A fixed caller, such as a report summary
+    // or Curate, cannot, so it is told to turn thinking off.
+    const stopped = api === "anthropic" ? body?.stop_reason === "max_tokens" : body?.choices?.[0]?.finish_reason === "length";
+    if (stopped) {
+      const stop = api === "anthropic" ? "stop_reason=max_tokens" : "finish_reason=length";
+      const advice = options.configurableBudget === true
+        ? "Raise maxTokens or taskMaxTokens for this model in config/llm.json, or turn thinking off with chatTemplateKwargs or in the model server."
+        : "Turn thinking off for this model, with chatTemplateKwargs in config/llm.json or in the model server.";
+      return {
+        used: false,
+        text: "",
+        reason: `The model used all ${maxTokens} tokens before it answered (${stop}). ${advice}`,
+        providerError: false,
+      };
+    }
+    return { used: false, text: "", reason: "Local model returned an empty answer.", providerError: false };
+  }
   return { used: true, text, reason: `${model} via ${root}`, model, providerError: false };
 }
 

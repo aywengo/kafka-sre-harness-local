@@ -25,7 +25,8 @@ import { APIS, isLocalModelUrl } from "./llm.mjs";
 //   { "default": "omlx",
 //     "models": [
 //       { "name": "omlx", "label": "oMLX (local)", "baseUrl": "http://127.0.0.1:8000/v1",
-//         "model": "my-model", "apiKeyEnv": "OMLX_API_KEY", "timeoutSeconds": 600 },
+//         "model": "my-model", "apiKeyEnv": "OMLX_API_KEY", "timeoutSeconds": 600,
+//         "maxTokens": 1500, "taskMaxTokens": { "tidy": 2000 } },
 //       { "name": "ollama", "baseUrl": "http://127.0.0.1:11434/v1", "model": "qwen" },
 //       { "name": "claude", "api": "anthropic", "baseUrl": "https://api.anthropic.com",
 //         "model": "claude-sonnet-5-5", "apiKeyEnv": "ANTHROPIC_API_KEY", "allowRemote": true }
@@ -42,6 +43,48 @@ import { APIS, isLocalModelUrl } from "./llm.mjs";
 export const ENV_PROFILE = "env";
 const NAME = /^[A-Za-z0-9][A-Za-z0-9._-]{0,40}$/;
 const ENV_NAME = /^[A-Za-z_][A-Za-z0-9_]{0,63}$/;
+
+// One fallback for the dashboard's brief-type tasks (state brief, digest, note, tidy).
+// A model may set maxTokens, and taskMaxTokens may override one of those four.
+// Report summaries do not read either field, and there is no LOCAL_LLM_MAX_TOKENS:
+// one environment variable cannot give different models different budgets.
+export const DEFAULT_BRIEF_MAX_TOKENS = 1500;
+const BRIEF_TASK_NAMES = ["brief", "digest", "note", "tidy"];
+
+export function briefTokenBudget(model, task) {
+  if (!BRIEF_TASK_NAMES.includes(task)) {
+    throw new Error("A brief token budget is only for brief, digest, note, and tidy.");
+  }
+  const tasks = model?.taskMaxTokens;
+  if (tasks && typeof tasks === "object" && Object.hasOwn(tasks, task)) return tasks[task];
+  if (model?.maxTokens !== undefined) return model.maxTokens;
+  return DEFAULT_BRIEF_MAX_TOKENS;
+}
+
+function requireTokenBudget(value, label) {
+  if (!Number.isInteger(value) || value < 100 || value > 8000) {
+    throw new Error(`${label} must be a whole number from 100 to 8000.`);
+  }
+  return value;
+}
+
+// Left out, or null, means no per-task overrides. A present value has to be an
+// object whose keys are only the four brief-type tasks.
+function taskTokenBudgets(value, name) {
+  const raw = value ?? undefined;
+  if (raw === undefined) return undefined;
+  if (typeof raw !== "object" || Array.isArray(raw)) throw new Error(`llm config model "${name}": "taskMaxTokens" must be an object.`);
+  const unknown = Object.keys(raw).filter((key) => !BRIEF_TASK_NAMES.includes(key));
+  if (unknown.length > 0) throw new Error(`llm config model "${name}": "taskMaxTokens" may only have brief, digest, note, and tidy.`);
+  const tasks = {};
+  for (const key of BRIEF_TASK_NAMES) {
+    if (!Object.hasOwn(raw, key)) continue;
+    const taskValue = raw[key] ?? undefined;
+    if (taskValue === undefined) continue;
+    tasks[key] = requireTokenBudget(taskValue, `llm config model "${name}": "taskMaxTokens.${key}"`);
+  }
+  return Object.keys(tasks).length > 0 ? tasks : undefined;
+}
 
 // The config, or null when there is none (the environment is then the only
 // model). A file that exists but is wrong throws, saying what to fix.
@@ -116,6 +159,11 @@ export function normalizeLlmConfig(value) {
     if (seconds !== undefined && (!Number.isFinite(seconds) || seconds < 1 || seconds > 3600)) throw new Error(`llm config model "${name}": "timeoutSeconds" must be between 1 and 3600.`);
     if (entry.systemPrompt !== undefined && typeof entry.systemPrompt !== "string") throw new Error(`llm config model "${name}": "systemPrompt" must be text.`);
     const chatTemplateKwargs = normalizeChatTemplateKwargs(entry.chatTemplateKwargs, name, api);
+    // Same shape of check as timeoutSeconds: left out is fine, a present value
+    // has to be in range, and a bad one throws so the dashboard can report it.
+    const maxTokens = entry.maxTokens ?? undefined;
+    if (maxTokens !== undefined) requireTokenBudget(maxTokens, `llm config model "${name}": "maxTokens"`);
+    const taskMaxTokens = taskTokenBudgets(entry.taskMaxTokens, name);
     return {
       name,
       label: String(entry.label ?? name).slice(0, 80),
@@ -127,6 +175,8 @@ export function normalizeLlmConfig(value) {
       ...(chatTemplateKwargs ? { chatTemplateKwargs } : {}),
       timeoutMs: seconds === undefined ? undefined : Math.round(seconds * 1000),
       allowRemote: entry.allowRemote === true,
+      maxTokens,
+      taskMaxTokens,
     };
   });
   const fallback = value.default === undefined ? "" : String(value.default);
@@ -182,6 +232,8 @@ export function listProfiles(config, env = process.env) {
     chatTemplateKwargs: entry.chatTemplateKwargs,
     timeoutMs: entry.timeoutMs,
     allowRemote: entry.allowRemote,
+    maxTokens: entry.maxTokens,
+    taskMaxTokens: entry.taskMaxTokens,
     source: "config",
   }));
   const fromEnv = environmentProfile(env);
@@ -233,6 +285,13 @@ export function summarizeOptions(profile) {
   if (profile.systemPrompt !== undefined) options.systemPrompt = profile.systemPrompt;
   if (profile.timeoutMs !== undefined) options.timeoutMs = profile.timeoutMs;
   if (profile.chatTemplateKwargs !== undefined) options.chatTemplateKwargs = profile.chatTemplateKwargs;
+  // Kept off maxTokens so a report summary does not pick up a brief-task budget.
+  // taskModelOptions reads briefTokens when a hybrid call has two models.
+  if (profile.maxTokens !== undefined || profile.taskMaxTokens !== undefined) {
+    options.briefTokens = {};
+    if (profile.maxTokens !== undefined) options.briefTokens.maxTokens = profile.maxTokens;
+    if (profile.taskMaxTokens !== undefined) options.briefTokens.taskMaxTokens = profile.taskMaxTokens;
+  }
   return options;
 }
 
