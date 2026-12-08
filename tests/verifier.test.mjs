@@ -1225,9 +1225,13 @@ test("the pinned verifier checks command, manifest_yaml, and scope plus config",
       assert.equal(invented.execute, false, argv.join(" "));
       assert.match(invented.rules.join(" "), /verifier:rule\/invented-config-key/, argv.join(" "));
     }
-    for (const argv of [kafkaConfigs("retention.ms=86400000"), kafkaTopics("retention.ms=86400000"), kafkaConfigs("cleanup.policy=[compact]")]) {
+    const topics = kafkaTopics("retention.ms=86400000");
+    const allowed = await verifyGatedCommand(topics, options);
+    assert.equal(allowed.execute, true, `${topics.join(" ")}: ${allowed.reason}`);
+    for (const argv of [kafkaConfigs("retention.ms=86400000"), kafkaConfigs("cleanup.policy=[compact]")]) {
       const real = await verifyGatedCommand(argv, options);
-      assert.equal(real.execute, true, `${argv.join(" ")}: ${real.reason}`);
+      assert.equal(real.execute, false, argv.join(" "));
+      assert.deepEqual(real.rules, ["verifier:rule/unguarded-destructive"], argv.join(" "));
     }
 
     // No overlay and no bundle: the real answer to a lookup is kb-not-loaded, a repair that is unverified.
