@@ -1,4 +1,4 @@
-import { createHash } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import { constants } from "node:fs";
 import { mkdir, open } from "node:fs/promises";
 import path from "node:path";
@@ -38,6 +38,9 @@ const JUDGE_VERDICTS = ["pass", "warn", "escalate"];
 export const OPERATOR_DECISIONS = Object.freeze(["approved", "rejected", "asked", "not-asked"]);
 
 const HASH = /^sha256:[0-9a-f]{64}$/;
+// 16 hex characters after cor_ stays under the 24-character opaque-token run.
+export const CORRELATION_ID = /^cor_[a-z0-9]{8,32}$/;
+export const INCIDENT_ID = /^inc_[A-Za-z0-9._-]{2,60}$/;
 const ENVIRONMENT_NAME = /^[A-Za-z0-9][A-Za-z0-9._-]{0,62}$/;
 const COLLECTOR = /^harness:collector\/[a-z][a-z0-9-]{0,31}$/;
 const REDIRECT = /^[a-z][a-z0-9-]*:[A-Za-z0-9][A-Za-z0-9-]*(?:\/[A-Za-z0-9][A-Za-z0-9-]*)*$/;
@@ -60,6 +63,15 @@ function sha256(text) {
 
 // SHA-256 of a string's UTF-8 bytes, or of the key-sorted JSON of anything else.
 // This is the only trace of a command or a proposal that is ever stored.
+export function newCorrelationId() {
+  return `cor_${randomBytes(8).toString("hex")}`;
+}
+
+// The value when safeId accepts it for this pattern, otherwise null.
+export function acceptId(value, pattern) {
+  return safeId(value, pattern) ? value : null;
+}
+
 export function hashRequest(value) {
   return sha256(typeof value === "string" ? value : canonicalJson(value ?? null));
 }
@@ -233,6 +245,8 @@ function buildRecord(fields, now) {
   const record = {
     schema_version: AUDIT_SCHEMA_VERSION,
     timestamp,
+    correlation_id: pickId(input.correlationId ?? input.correlation_id, CORRELATION_ID, "correlation_id", hold),
+    incident_id: pickId(input.incidentId ?? input.incident_id, INCIDENT_ID, "incident_id", hold),
     event: pickEnum(input.event, EVENTS, "event", hold),
     source: pickEnum(input.source, SOURCES, "source", hold),
     tool: pickEnum(input.tool, TOOLS, "tool", hold),

@@ -197,7 +197,7 @@ Example `v0.2.0` decision row (synthetic names):
   "rollback_trigger": "Restore 7d retention once all broker volumes exceed 45% free space.",
   "revisit_by": "2026-12-14",
   "expires_at": "2026-12-21",
-  "links": ["INC-2026-042", "gitops-pr#108"]
+  "links": ["inc_demo.042", "gitops-pr#108"]
 }
 ```
 
@@ -209,7 +209,7 @@ In `v0.1.0`, `memory/actions/YYYY-MM/log.jsonl` and `outbox/audit/YYYY-MM.jsonl`
 
 Planned `v0.2.0` linkage (`#20`):
 
-- **Shared correlation IDs without breaking audit hygiene**: stamp related `triage`, `health`, `tick`, `gate`, `verifier`, and `propose` events with a shared `correlation_id` (for example `cor-20261207-091500-a1b2c3`) and an optional `incident_id` (for example `INC-2026-042`) in both `memory/actions/YYYY-MM/log.jsonl` and `outbox/audit/YYYY-MM.jsonl`.
+- **Shared correlation IDs without breaking audit hygiene**: stamp related `triage`, `health`, `tick`, `gate`, `verifier`, and `propose` events with a shared `correlation_id` (for example `cor_0123456789abcdef`) and an optional `incident_id` (for example `inc_demo.042`) in both `memory/actions/YYYY-MM/log.jsonl` and `outbox/audit/YYYY-MM.jsonl`.
 - **Zero-free-text audit guarantee preserved**: in `src/audit.mjs`, both `correlation_id` and `incident_id` are validated by `safeId` against a closed prefix/character regex, bounded length, `looksOpaque` rejection, synthetic-marker and PEM-header checks, and `scrubText(value) === value`. Any invalid value becomes `null` and adds the field name to `withheld`. No command, path, manifest, or operator free text enters `outbox/audit/`.
 - **Structured action fields**: `memory/actions/YYYY-MM/log.jsonl` gains optional `actor` (`agent` | `operator` | `cron`), `target` (`{ cluster, namespace, resource }`), `outcome` (short scrubbed status such as `resolved`, `unchanged`, `blocked`, `proposed`), and `post_check_ref` (relative path to the follow-up read-only report in `outbox/` that verified the state after an action).
 - **Deterministic chronological timelines**: `node src/cli.mjs journal timeline --incident <id>` and `node src/cli.mjs journal timeline --env <env> --since <duration>` merge rows from `memory/actions/`, `memory/decisions.jsonl`, `memory/acks.jsonl`, `memory/agent.md` + `memory/notes.jsonl`, and linked verdict fields from `outbox/audit/` (only the fields already stored there: timestamp, `event`, `tool`, `final_verdict`, `verifier.verdict`, `operator.decision`, `request_hash`, and `correlation_id`). In `v0.1.0`, nothing in the harness reads `outbox/audit/` back; in `v0.2.0`, `journal timeline` is a read-only viewer over those files while the write gate and hooks continue never to read `outbox/audit/`. Output is a deterministic Markdown timeline ready for shift handoffs and blameless postmortems, with no model required.

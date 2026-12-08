@@ -54,7 +54,18 @@ export function evidencePacketLines(evidence) {
   ];
 }
 
+// --correlation-id and --incident-id. The report text does not carry them.
+export function readTriageJoin(options = {}) {
+  return {
+    correlationId: options.correlationId ?? options["correlation-id"],
+    incidentId: options.incidentId ?? options["incident-id"],
+  };
+}
+
 export async function triage(incident, options) {
+  // options.correlationId and options.incidentId (or --correlation-id and
+  // --incident-id) are accepted by readTriageJoin. The report text does not
+  // include them; the CLI writes the same values into the action and audit rows.
   // An out-of-range --max-retries or environment value is refused before the
   // cluster is read and before any model call.
   const maxRetries = options.noLlm ? undefined : requireMaxRetries({ maxRetries: options.maxRetries });

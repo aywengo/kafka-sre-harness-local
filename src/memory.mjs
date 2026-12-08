@@ -2,7 +2,7 @@ import { AsyncLocalStorage } from "node:async_hooks";
 import { createHash, randomUUID } from "node:crypto";
 import { access, appendFile, mkdir, readdir, readFile, rename, unlink, writeFile } from "node:fs/promises";
 import path from "node:path";
-import { hashRequest, recordAudit } from "./audit.mjs";
+import { acceptId, CORRELATION_ID, hashRequest, INCIDENT_ID, recordAudit } from "./audit.mjs";
 import { summarize } from "./llm.mjs";
 import { acquireLoopLock, LoopBusyError } from "./lock.mjs";
 import { holdsCredentialFlag, redactSecrets, scrubText } from "./scrub.mjs";
@@ -426,7 +426,7 @@ function refusalMessage(id, checks) {
   return `Refusing proposal ${id}: verifier verdict ${verdict}. ${reasons}`;
 }
 
-function overrideAudit(markdown, checks) {
+function overrideAudit(markdown, checks, join = {}) {
   const bad = failingChecks(checks).filter((check) => !credentialRefusal(check) && !closedCheck(check));
   const worst = bad.slice().sort((a, b) => verdictRank(b.verdict) - verdictRank(a.verdict))[0];
   const codes = [];
@@ -453,6 +453,8 @@ function overrideAudit(markdown, checks) {
     },
     finalVerdict: "allow",
     operator: "approved",
+    correlationId: join.correlationId,
+    incidentId: join.incidentId,
   };
 }
 
@@ -557,7 +559,10 @@ export async function acceptProposal(dir, id, options = {}) {
       if (blocked || !options.force) throw new Error(refusalMessage(proposalId, checks));
       // The real clock, not --now. A failed audit write means the override
       // was not recorded, so the skill is not created.
-      const recorded = await recordAudit(options.auditDir, overrideAudit(markdown, checks), new Date());
+      const recorded = await recordAudit(options.auditDir, overrideAudit(markdown, checks, {
+        correlationId: options.correlationId,
+        incidentId: options.incidentId,
+      }), new Date());
       if (!recorded.ok) throw new Error(`Refusing proposal ${proposalId}: the override was not recorded.`);
     }
   }
@@ -786,6 +791,33 @@ async function updateActionIndex(dir, month, at) {
 
 const VERIFIER_VERDICTS = new Set(["pass", "repair", "block", "escalate", "none"]);
 const VERIFIER_OUTCOMES = new Set(["verified", "repaired", "withdrawn", "nothing-to-check", "fail-closed"]);
+const ACTORS = new Set(["agent", "operator", "cron"]);
+const OUTCOMES = new Set(["observed", "proposed", "blocked", "approved", "cleared", "unchanged", "regressed"]);
+const PATH_SCHEME = /^[A-Za-z][A-Za-z0-9+.-]*:/;
+
+function actionTarget(value) {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return null;
+  const target = {};
+  for (const key of ["cluster", "namespace", "resource"]) {
+    if (value[key] == null || value[key] === "") continue;
+    const text = scrub(String(value[key]));
+    if (text.trim()) target[key] = text;
+  }
+  return Object.keys(target).length ? target : null;
+}
+
+// A scrubbed relative path: no absolute path, no .., and no scheme.
+function postCheckRef(value) {
+  if (typeof value !== "string" || value === "") return null;
+  const text = scrub(value);
+  if (!text || text.length > 200) return null;
+  if (path.isAbsolute(text) || text.startsWith("~") || text.startsWith("/")) return null;
+  if (PATH_SCHEME.test(text) || text.includes("://")) return null;
+  if (text.includes("\\") || text.includes("\0")) return null;
+  const parts = text.split("/");
+  if (parts.some((part) => part === "" || part === "." || part === "..")) return null;
+  return text;
+}
 
 function verifierRecord(value) {
   if (!value || typeof value !== "object" || Array.isArray(value)) return null;
@@ -820,6 +852,18 @@ export async function appendAction(dir, fields, now = new Date()) {
   // numbers and the fixed words are kept; anything else drops the field.
   const verifier = verifierRecord(fields.verifier);
   if (verifier) entry.verifier = verifier;
+  // Optional join fields. Absent or invalid values are left out, so a v0.1.0
+  // row with none of them still parses and a bad value is not stored.
+  const correlation = acceptId(fields.correlation_id ?? fields.correlationId, CORRELATION_ID);
+  if (correlation) entry.correlation_id = correlation;
+  const incident = acceptId(fields.incident_id ?? fields.incidentId, INCIDENT_ID);
+  if (incident) entry.incident_id = incident;
+  if (ACTORS.has(fields.actor)) entry.actor = fields.actor;
+  const target = actionTarget(fields.target);
+  if (target) entry.target = target;
+  if (OUTCOMES.has(fields.outcome)) entry.outcome = fields.outcome;
+  const postCheck = postCheckRef(fields.post_check_ref ?? fields.postCheckRef);
+  if (postCheck) entry.post_check_ref = postCheck;
   const month = actionMonth(now);
   await withMemoryLock(dir, "memory:action", async () => {
     await appendLine(path.join(dir, "actions", month, "log.jsonl"), entry);

@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
 import path from "node:path";
-import { decisionFields, hashRequest, recordAudit, resolveAuditDir } from "./audit.mjs";
+import { decisionFields, hashRequest, newCorrelationId, recordAudit, resolveAuditDir } from "./audit.mjs";
 import { deliver } from "./channels.mjs";
 import { loadJson, resolveCluster } from "./clusters.mjs";
 import { runConnect } from "./connect.mjs";
@@ -42,11 +42,11 @@ import { tidyBriefText } from "./style.mjs";
 import { isDay, shiftDay, warsawClock, warsawDay } from "./time.mjs";
 import { readStateBrief } from "./state-brief.mjs";
 import { loadRunbooks, matchRunbooks } from "./runbooks.mjs";
-import { alertMessage, describeLoops, readLoopState, runLoops, writeLoopState } from "./loops.mjs";
+import { alertMessage, describeLoops, readLoopJoin, readLoopState, runLoops, writeLoopState } from "./loops.mjs";
 import { loadModelEnv, modelRequestOptions, resolveLlm } from "./models.mjs";
 import { pollSlack, tokenSource } from "./slack.mjs";
 import { commandSource, loadSlackConfig } from "./slack-source.mjs";
-import { triage } from "./triage.mjs";
+import { readTriageJoin, triage } from "./triage.mjs";
 import { resolveMaxRetries } from "./verifier-repair.mjs";
 import { resolveTimeout, resolveVerifierUrl } from "./verifier.mjs";
 
@@ -99,6 +99,28 @@ function memoryDir(flags) {
   return path.resolve(flags.memory || process.env.KAFKA_SRE_MEMORY || "memory");
 }
 
+// One correlation id for this process. An omitted --correlation-id is generated
+// once. An invalid one is left as given, so it is not replaced. An incident id
+// is never generated.
+function stampJoin(flags) {
+  if (flags["correlation-id"] === undefined) flags["correlation-id"] = newCorrelationId();
+}
+
+function joinInput(flags) {
+  const input = {};
+  if (flags["correlation-id"] !== undefined) {
+    const value = flags["correlation-id"] === true ? "" : flags["correlation-id"];
+    input.correlationId = value;
+    input.correlation_id = value;
+  }
+  if (flags["incident-id"] !== undefined) {
+    const value = flags["incident-id"] === true ? "" : flags["incident-id"];
+    input.incidentId = value;
+    input.incident_id = value;
+  }
+  return input;
+}
+
 // The CLI always asks the loopback verifier. A URL that is not loopback is
 // passed through as a non-loopback string so the check fails closed and does
 // not call it. A direct library call that omits these options does not check.
@@ -116,7 +138,7 @@ function memoryVerifierOptions() {
 async function remember(flags, fields) {
   const when = flags.now ? new Date(flags.now) : new Date();
   try {
-    await appendAction(memoryDir(flags), fields, when);
+    await appendAction(memoryDir(flags), { ...fields, ...joinInput(flags) }, when);
   } catch {
     process.stderr.write("memory: not written\n");
   }
@@ -128,7 +150,7 @@ async function audit(flags, fields) {
   let written;
   try {
     const dir = resolveAuditDir({ flag: flags.audit, env: process.env, outbox: flagPath(flags, "outbox", "outbox") });
-    written = await recordAudit(dir, fields, new Date());
+    written = await recordAudit(dir, { ...fields, ...joinInput(flags) }, new Date());
   } catch {
     written = { ok: false };
   }
@@ -346,6 +368,7 @@ async function runIncident(incident, flags, deliverTargets, extra = {}) {
     reachability: extra.reachability,
     diskToken: extra.diskToken,
     memoryDir: memoryDir(flags),
+    ...readTriageJoin(flags),
   });
   const results = await deliver(report, {
     targets: deliverTargets,
@@ -460,6 +483,7 @@ async function runTick(flags) {
   // One access token for the whole run's disk readings, not one per environment.
   const diskToken = tokenProvider();
   const { state: next, loopState: nextLoopState, results } = await runLoops({
+    ...readLoopJoin(flags),
     // A schedule with no every/dailyAt of its own uses its environment's
     // healthEvery, 15m by default.
     schedules: resolveSchedules(schedules.schedules ?? [], listEnvironments(config)),
@@ -528,7 +552,7 @@ async function main() {
   if (!cmd || cmd === "help" || flags.help) {
     process.stdout.write(`kafka-sre — local read-only Strimzi on-call loop
 
-  triage --file incidents/example-lag.json [--config config/clusters.example.json] [--no-llm] [--max-retries 0|1|2] [--cite]
+  triage --file incidents/example-lag.json [--config config/clusters.example.json] [--no-llm] [--max-retries 0|1|2] [--cite] [--correlation-id <id>] [--incident-id <id>]
   health --cluster demo [--config config/clusters.json] [--deliver local] [--max-retries 0|1|2] [--cite]
                       --cite asks the loopback verifier for cited records, local delivery only
   loops [--schedules config/schedules.json] [--config config/clusters.json]   list every loop, and check them, without touching a cluster
@@ -541,7 +565,7 @@ async function main() {
   slack [--config config/clusters.json] [--slack-config config/slack.json] [--state .state/slack.json] [--no-llm] [--watch] [--max-retries 0|1|2]
   gate [--config config/clusters.json] [--audit outbox/audit] -- kubectl get kafka -n kafka
   propose --cluster demo --file proposed.yaml [--base current.yaml] [--path <path in the GitOps repository>] [--summary "<one line>"]
-                      [--config config/clusters.json] [--json] [--bundle] [--repo <local clone> --branch <new branch>] [--outbox outbox] [--audit outbox/audit] [--root <harness root>]
+                      [--config config/clusters.json] [--json] [--bundle] [--repo <local clone> --branch <new branch>] [--outbox outbox] [--audit outbox/audit] [--root <harness root>] [--correlation-id <id>] [--incident-id <id>]
                       checks a Strimzi or Argo CD manifest with the verifier and prints it with a Git diff; it applies nothing and publishes nothing,
                       and --bundle or --repo/--branch make files or a local branch only when a person answers yes at the terminal;
                       the optional judge is read from config/verifier.json under the harness root, or under --root, as the launcher reads it
@@ -581,6 +605,9 @@ Real routes stay in config/clusters.json and config/schedules.json.
 `);
     return;
   }
+
+  // One id for every audit write and every action row in this invocation.
+  stampJoin(flags);
 
   if (cmd === "gate") {
     const command = positionals.join(" ");
@@ -630,6 +657,15 @@ Real routes stay in config/clusters.json and config/schedules.json.
       memoryDir: memoryDir(flags),
       out: (chunk) => process.stdout.write(chunk),
       err: (chunk) => process.stderr.write(chunk),
+    });
+    // The audit line uses the real clock, and so does this row. --now does not move either.
+    const actionFlags = { ...flags };
+    delete actionFlags.now;
+    await remember(actionFlags, {
+      kind: "propose",
+      environment: args.cluster,
+      ok: result.exitCode === 0,
+      summary: `propose ${result.word}`,
     });
     process.exitCode = result.exitCode;
     return;
@@ -688,6 +724,7 @@ Real routes stay in config/clusters.json and config/schedules.json.
         environment: flags.environment || "",
         summary: flags.summary,
         ref: flags.ref || "",
+        ...joinInput(flags),
       }, when);
       process.stdout.write(`${entry.at} ${entry.kind}: ${entry.summary}\n`);
       return;
@@ -780,6 +817,7 @@ Real routes stay in config/clusters.json and config/schedules.json.
         repoRoot: path.resolve("."),
         force: Boolean(flags.force),
         auditDir: resolveAuditDir({ flag: flags.audit, env: process.env, outbox: flagPath(flags, "outbox", "outbox") }),
+        ...joinInput(flags),
         ...memoryVerifierOptions(),
       });
       process.stdout.write(`accepted ${result.target}\n`);

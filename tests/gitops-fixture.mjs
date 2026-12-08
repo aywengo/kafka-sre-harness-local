@@ -2,7 +2,7 @@
 // is made under the system temp folder, and nothing is written in the repository.
 
 import { spawn } from "node:child_process";
-import { rmSync } from "node:fs";
+import { mkdtempSync, rmSync } from "node:fs";
 import { mkdir, mkdtemp, readFile, readdir, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -167,9 +167,19 @@ export async function treeText(dir) {
 
 // The CLI as a subprocess with no terminal: both ends are pipes. The environment is minimal, so nothing of
 // the machine's own verifier, audit or model settings reaches it.
+// A propose run records an action. Keep that row out of the checkout's memory/.
+function withPrivateMemory(args) {
+  if (args.includes("--memory")) return args;
+  const dir = keep(mkdtempSync(path.join(tmpdir(), "kafka-sre-gitops-mem-")));
+  const extra = ["--memory", dir, "--lock", path.join(dir, "loop.lock")];
+  const split = args.indexOf("--");
+  if (split === -1) return [...args, ...extra];
+  return [...args.slice(0, split), ...extra, ...args.slice(split)];
+}
+
 export function runCli(args, { env = {}, input = "", timeoutMs = 60000 } = {}) {
   return new Promise((resolve, reject) => {
-    const child = spawn(process.execPath, ["src/cli.mjs", ...args], {
+    const child = spawn(process.execPath, ["src/cli.mjs", ...withPrivateMemory(args)], {
       cwd: repoRoot,
       env: { PATH: process.env.PATH, ...env },
       stdio: ["pipe", "pipe", "pipe"],

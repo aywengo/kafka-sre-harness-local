@@ -76,7 +76,7 @@ async function records(dir) {
 }
 
 const FULL_KEYS = [
-  "schema_version", "timestamp", "event", "source", "tool", "request_kind", "request_hash", "environment",
+  "schema_version", "timestamp", "correlation_id", "incident_id", "event", "source", "tool", "request_kind", "request_hash", "environment",
   "environment_matched", "collectors", "gate", "verifier", "judge", "ontology", "verifier_commit", "service",
   "final_verdict", "operator", "withheld",
 ];
@@ -141,6 +141,8 @@ test("a record has every field, in a fixed order, with the pinned versions", () 
   assert.deepEqual(record, {
     schema_version: 1,
     timestamp: "2026-12-06T08:00:00.000Z",
+    correlation_id: null,
+    incident_id: null,
     event: "gate",
     source: "cli",
     tool: "gate",
@@ -564,9 +566,9 @@ test("resolveAuditDir: the flag, then KAFKA_SRE_AUDIT, then <outbox>/audit, then
 test("the module has no way to rewrite, truncate, rename or delete an audit file", async () => {
   const names = Object.keys(auditModule).sort();
   assert.deepEqual(names, [
-    "AUDIT_SCHEMA_VERSION", "EVENTS", "GATE_WORDS", "JUDGE_STATUSES", "MAX_LINE_BYTES", "OPERATOR_DECISIONS", "REQUEST_KINDS", "SOURCES", "TOOLS",
-    "appendAudit", "auditFile", "buildAuditRecord", "decisionFields", "failedReviewFields", "guardRecord", "hashRequest", "hashToolCall",
-    "recordAudit", "resolveAuditDir", "reviewFields", "serviceFields",
+    "AUDIT_SCHEMA_VERSION", "CORRELATION_ID", "EVENTS", "GATE_WORDS", "INCIDENT_ID", "JUDGE_STATUSES", "MAX_LINE_BYTES", "OPERATOR_DECISIONS", "REQUEST_KINDS", "SOURCES", "TOOLS",
+    "acceptId", "appendAudit", "auditFile", "buildAuditRecord", "decisionFields", "failedReviewFields", "guardRecord", "hashRequest", "hashToolCall",
+    "newCorrelationId", "recordAudit", "resolveAuditDir", "reviewFields", "serviceFields",
   ]);
   const text = await readFile(path.join(root, "src", "audit.mjs"), "utf8");
   const fsImports = [...text.matchAll(/import \{([^}]*)\} from "node:fs(?:\/promises)?"/g)].flatMap((match) => match[1].split(",").map((name) => name.trim()));
