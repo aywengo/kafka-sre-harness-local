@@ -1,9 +1,10 @@
 import { randomUUID } from "node:crypto";
 import { chmod, lstat, mkdir, readdir, readFile, realpath, rename, unlink } from "node:fs/promises";
 import path from "node:path";
-import { parseAgentNotes } from "./memory.mjs";
-import { redactSecrets } from "./scrub.mjs";
-import { warsawDay } from "./time.mjs";
+import { acquireLoopLock, LoopBusyError } from "./lock.mjs";
+import { noteId, parseAgentNotes } from "./memory.mjs";
+import { scrubText } from "./scrub.mjs";
+import { dayBounds, isDay, warsawDay } from "./time.mjs";
 
 // node:sqlite prints ExperimentalWarning on Node 22. Suppress only that warning,
 // and only when the message mentions SQLite. Every other warning still goes out.
@@ -42,6 +43,12 @@ const DAY = /^\d{4}-\d{2}-\d{2}$/;
 const ISO = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,3})?(?:Z|[+-]\d{2}:\d{2})$/;
 const RECORD_TYPES = new Set(["incident", "decision", "note", "ack", "action", "journal"]);
 const MAX_BODY = 100_000;
+const MAX_LIMIT = 200;
+const ALL_ENVS = "all";
+const INDEX_LOCK = "memory-index.lock";
+const INDEX_LOCK_STALE_MS = 30_000;
+const INDEX_LOCK_RETRY_MS = 2_000;
+const NOTE_ACTIONS = new Set(["archive", "restore", "promote"]);
 
 const SCHEMA_SQL = `
 CREATE TABLE meta (
@@ -187,25 +194,79 @@ function joinText(parts) {
       for (const item of part) visit(item);
       return;
     }
+    if (typeof part === "object") {
+      for (const item of Object.values(part)) visit(item);
+      return;
+    }
     if (typeof part === "string" || typeof part === "number") flat.push(String(part));
   };
   visit(parts);
-  return redactSecrets(softenSentenceDots(flat.join("\n"))).replace(/\s+/g, " ").trim().slice(0, MAX_BODY);
+  return scrubText(softenSentenceDots(flat.join("\n"))).replace(/\s+/g, " ").trim().slice(0, MAX_BODY);
 }
 
 function oneLine(text) {
-  const flat = redactSecrets(String(text ?? "")).replace(/\s+/g, " ").trim();
+  const flat = scrubText(String(text ?? "")).replace(/\s+/g, " ").trim();
   return flat.length > 400 ? `${flat.slice(0, 400)}…` : flat;
 }
 
-function record(file, environment, type, at, body) {
-  if (!body) return null;
-  return { sourcePath: file.relative, environment: cleanEnv(environment), type, at: normalizeAt(at), body };
+function lifePrefix(state, ref) {
+  if (!state) return "";
+  return ref ? `{life:${state}:${ref}} ` : `{life:${state}} `;
 }
 
-function parseJsonl(file, text, type, bodyOf) {
+function parseLife(body) {
+  const match = /^\{life:([a-z]+)(?::([^}]*))?\}/.exec(String(body ?? ""));
+  if (!match) return { state: "", ref: "" };
+  return { state: match[1], ref: match[2] ?? "" };
+}
+
+function stripLife(text) {
+  return String(text ?? "").replace(/\{life:[a-z]+(?::[^}]*)?\}/g, " ");
+}
+
+function expiredDay(value, at) {
+  const parsed = Date.parse(value);
+  if (Number.isFinite(parsed)) return warsawDay(new Date(parsed));
+  if (isDay(value)) return value;
+  const fromAt = Date.parse(at);
+  if (Number.isFinite(fromAt)) return warsawDay(new Date(fromAt));
+  return "1970-01-01";
+}
+
+function lifeMarker(life, at, now) {
+  if (life.state === "superseded") {
+    const id = life.ref.startsWith("by-") ? life.ref.slice(3) : life.ref;
+    return `[superseded by ${id || "unknown"}]`;
+  }
+  if (life.state === "reverted") return "[reverted]";
+  if (life.state === "unack") return "[lifted]";
+  if (life.state === "archived") return "[archived]";
+  if (life.state === "promoted") return "[promoted]";
+  if (life.state === "ack") {
+    const until = Date.parse(life.ref);
+    if (Number.isFinite(until) && until > now.getTime()) return "";
+    return `[expired ${expiredDay(life.ref, at)}]`;
+  }
+  if (life.state === "open" && isDay(life.ref) && now.getTime() >= dayBounds(life.ref).end.getTime()) {
+    return `[expired ${life.ref}]`;
+  }
+  return "";
+}
+
+function record(file, environment, type, at, body, life = {}) {
+  if (!body) return null;
+  return {
+    sourcePath: file.relative,
+    environment: cleanEnv(environment),
+    type,
+    at: normalizeAt(at),
+    body: `${lifePrefix(life.state, life.ref)}${body}`,
+  };
+}
+
+function jsonObjects(text) {
   const rows = [];
-  for (const line of text.split("\n")) {
+  for (const line of String(text ?? "").split("\n")) {
     if (!line.trim()) continue;
     let row;
     try {
@@ -214,51 +275,206 @@ function parseJsonl(file, text, type, bodyOf) {
       continue;
     }
     if (!row || typeof row !== "object" || Array.isArray(row)) continue;
-    const built = record(file, row.environment, type, row.at, bodyOf(row));
+    rows.push(row);
+  }
+  return rows;
+}
+
+function ownDecisionStatus(raw) {
+  if (raw.status == null || raw.status === "") return "active";
+  return String(raw.status).trim();
+}
+
+// Same effective status as materializeDecisions: file order, a later supersedes
+// marks the earlier id, and a row's own status defaults to active.
+function parseDecisions(file, text) {
+  const items = [];
+  let index = 0;
+  for (const raw of jsonObjects(text)) {
+    index += 1;
+    const stored = typeof raw.id === "string" ? raw.id.trim() : "";
+    items.push({ raw, id: stored || `legacy-${index}` });
+  }
+  const earlier = new Map();
+  const supersededBy = new Map();
+  const views = [];
+  for (const item of items) {
+    const supersedes = typeof item.raw.supersedes === "string" ? item.raw.supersedes.trim() : "";
+    const view = {
+      id: item.id,
+      at: item.raw.at ?? "",
+      status: ownDecisionStatus(item.raw),
+      topic: item.raw.topic ?? "",
+      title: item.raw.title ?? "",
+      decision: item.raw.decision ?? "",
+      because: item.raw.because ?? "",
+      environment: item.raw.environment ?? "",
+      supersedes,
+      revisit_by: typeof item.raw.revisit_by === "string" ? item.raw.revisit_by : "",
+      rollback_trigger: item.raw.rollback_trigger,
+      alternatives_rejected: item.raw.alternatives_rejected,
+      links: item.raw.links,
+      scope: item.raw.scope && typeof item.raw.scope === "object" ? Object.values(item.raw.scope) : [],
+    };
+    if (supersedes && earlier.has(supersedes)) {
+      earlier.get(supersedes).status = "superseded";
+      supersededBy.set(supersedes, view.id);
+    }
+    if (!earlier.has(view.id)) earlier.set(view.id, view);
+    views.push(view);
+  }
+  return views.map((view) => {
+    let life = { state: "", ref: "" };
+    if (view.status === "superseded") life = { state: "superseded", ref: `by-${supersededBy.get(view.id) || view.id}` };
+    else if (view.status === "reverted") life = { state: "reverted", ref: "" };
+    else if (view.status === "temporary") life = { state: "temporary", ref: isDay(view.revisit_by) ? view.revisit_by : "" };
+    const body = joinText([
+      view.id, view.topic, view.status, view.title, view.decision, view.because,
+      view.rollback_trigger, view.environment, view.scope, view.alternatives_rejected, view.links, view.revisit_by,
+    ]);
+    return record(file, view.environment, "decision", view.at, body, life);
+  }).filter(Boolean);
+}
+
+function parseAcks(file, text) {
+  const latest = new Map();
+  const loose = [];
+  for (const row of jsonObjects(text)) {
+    if (row.environment && row.key) latest.set(`${row.environment}\0${row.key}`, row);
+    else loose.push(row);
+  }
+  const rows = [];
+  for (const row of latest.values()) {
+    const unack = row.action === "unack";
+    const life = unack
+      ? { state: "unack", ref: "" }
+      : { state: "ack", ref: typeof row.until === "string" ? row.until : "" };
+    const built = record(
+      file,
+      row.environment,
+      "ack",
+      row.at,
+      joinText([row.action, row.key, row.reason, row.label, row.environment, row.until]),
+      life,
+    );
+    if (built) rows.push(built);
+  }
+  for (const row of loose) {
+    const resolved = explicitEnvironment(row);
+    if (!resolved?.environment) continue;
+    const built = record(
+      file,
+      resolved.environment,
+      "ack",
+      row.at,
+      joinText([row.action, row.key, row.reason, row.label, row.environment, row.until]),
+    );
     if (built) rows.push(built);
   }
   return rows;
 }
 
-function decisionBody(row) {
-  const scope = row.scope && typeof row.scope === "object" ? Object.values(row.scope) : [];
-  return joinText([row.id, row.topic, row.status, row.title, row.decision, row.because, row.rollback_trigger, row.environment, scope, row.alternatives_rejected, row.links]);
+function noteLife(note, event) {
+  let until = note.until || "";
+  let state = "open";
+  if (event?.action === "restore") until = typeof event.until === "string" ? event.until : "";
+  if (event?.action === "archive") state = "archived";
+  if (event?.action === "promote") state = "promoted";
+  if (state === "archived") return { state: "archived", ref: "", event };
+  if (state === "promoted") return { state: "promoted", ref: "", event };
+  return { state: "open", ref: isDay(until) ? until : "", event };
+}
+
+function eventLife(row) {
+  if (row.action === "archive") return { state: "archived", ref: "" };
+  if (row.action === "promote") return { state: "promoted", ref: "" };
+  if (row.action === "restore") return { state: "open", ref: typeof row.until === "string" && isDay(row.until) ? row.until : "" };
+  return { state: "", ref: "" };
+}
+
+function explicitEnvironment(row) {
+  if (!Object.hasOwn(row, "environment") || typeof row.environment !== "string") return null;
+  const environment = cleanEnv(row.environment);
+  if (!environment && row.environment.trim()) return null;
+  return { environment };
+}
+
+function buildNoteContext(agentText, eventsText) {
+  const notes = parseAgentNotes(agentText).map((note) => ({ ...note, id: noteId(note) }));
+  const byId = new Map(notes.map((note) => [note.id, note]));
+  const latest = new Map();
+  for (const event of jsonObjects(eventsText)) {
+    if (!event.id || !NOTE_ACTIONS.has(event.action)) continue;
+    latest.set(String(event.id), event);
+  }
+  const life = new Map();
+  for (const note of notes) life.set(note.id, noteLife(note, latest.get(note.id)));
+  return { notes, byId, life };
+}
+
+function agentRows(file, noteContext) {
+  const rows = [];
+  for (const note of noteContext.notes) {
+    const life = noteContext.life.get(note.id);
+    const event = life.event;
+    const body = joinText([
+      note.text,
+      note.environment,
+      life.state === "archived" ? event?.reason : "",
+      life.state === "promoted" ? [event?.to, event?.ref] : "",
+    ]);
+    const built = record(file, note.environment, "note", note.at, body, life);
+    if (built) rows.push(built);
+  }
+  return rows;
+}
+
+function noteEventRows(file, text, noteContext) {
+  const rows = [];
+  for (const row of jsonObjects(text)) {
+    const note = row.id ? noteContext.byId.get(String(row.id)) : undefined;
+    const resolved = note ? { environment: note.environment ?? "" } : explicitEnvironment(row);
+    if (!resolved) continue;
+    const life = note ? noteContext.life.get(note.id) : eventLife(row);
+    const built = record(
+      file,
+      resolved.environment,
+      "note",
+      row.at,
+      joinText([row.action, row.id, row.reason, row.text, row.to, row.ref, resolved.environment]),
+      life,
+    );
+    if (built) rows.push(built);
+  }
+  return rows;
 }
 
 function journalPlacement(relative) {
   const parts = relative.split("/");
   const index = parts.lastIndexOf("journal");
+  if (index < 0) return null;
   const day = parts[index + 1] || "";
-  if (!DAY.test(day)) return { day: "", environment: "" };
-  if (parts.length === index + 3 && parts.at(-1) === "brief.md") return { day, environment: "" };
-  if (parts.length === index + 4 && parts.at(-1) === "brief.md") return { day, environment: cleanEnv(parts[index + 2]) };
-  return { day, environment: "" };
+  if (!DAY.test(day)) return null;
+  if (parts.length === index + 3 && parts.at(-1) === "brief.md") return { day, environment: ALL_ENVS };
+  if (parts.length === index + 4 && parts.at(-1) === "brief.md") {
+    const environment = cleanEnv(parts[index + 2]);
+    if (!environment || environment === ALL_ENVS) return null;
+    return { day, environment };
+  }
+  return null;
 }
 
-async function parseSource(file, onParse) {
-  if (onParse) onParse(file.relative);
-  let text = "";
-  try {
-    text = await readFile(file.absolute, "utf8");
-  } catch (error) {
-    if (error.code === "ENOENT") return [];
-    throw error;
-  }
-  if (file.kind === "decision") return parseJsonl(file, text, "decision", decisionBody);
-  if (file.kind === "note-events") {
-    return parseJsonl(file, text, "note", (row) => joinText([row.action, row.id, row.reason, row.text, row.to, row.ref, row.environment]));
-  }
-  if (file.kind === "ack") {
-    return parseJsonl(file, text, "ack", (row) => joinText([row.action, row.key, row.reason, row.label, row.environment]));
-  }
+function rowsFor(file, text, noteContext) {
+  if (file.kind === "decision") return parseDecisions(file, text);
+  if (file.kind === "note-events") return noteContext ? noteEventRows(file, text, noteContext) : [];
+  if (file.kind === "ack") return parseAcks(file, text);
   if (file.kind === "action") {
-    return parseJsonl(file, text, "action", (row) => joinText([row.kind, row.summary, row.ref, row.outcome, row.check, row.environment]));
+    return jsonObjects(text).map((row) => record(file, row.environment, "action", row.at, joinText([
+      row.kind, row.summary, row.ref, row.outcome, row.check, row.environment,
+      row.correlation_id, row.incident_id, row.actor, row.target, row.post_check_ref,
+    ]))).filter(Boolean);
   }
-  if (file.kind === "agent") {
-    return parseAgentNotes(text)
-      .map((note) => record(file, note.environment, "note", note.at, joinText([note.text, note.environment])))
-      .filter(Boolean);
-  }
+  if (file.kind === "agent") return noteContext ? agentRows(file, noteContext) : [];
   if (file.kind === "incident") {
     let row;
     try {
@@ -268,16 +484,39 @@ async function parseSource(file, onParse) {
     }
     if (!row || typeof row !== "object" || Array.isArray(row)) return [];
     const built = record(file, row.environment, "incident", row.at, joinText([
-      row.id, row.root_cause, row.cluster, row.environment, row.symptoms, row.resources, row.finding_keys, row.ruled_out, row.decision_ids, row.verified_checks,
+      row.id, row.root_cause, row.cluster, row.environment, row.symptoms, row.resources,
+      row.finding_keys, row.ruled_out, row.decision_ids, row.verified_checks, row.gitops_refs, row.correlation_ids,
     ]));
     return built ? [built] : [];
   }
   if (file.kind === "journal") {
     const place = journalPlacement(file.relative);
-    const built = record(file, place.environment, "journal", place.day ? `${place.day}T12:00:00.000Z` : "", joinText([text]));
+    if (!place) return [];
+    const built = record(file, place.environment, "journal", `${place.day}T12:00:00.000Z`, joinText([text]));
     return built ? [built] : [];
   }
   return [];
+}
+
+async function readText(absolute) {
+  try {
+    return await readFile(absolute, "utf8");
+  } catch (error) {
+    if (error.code === "ENOENT") return "";
+    throw error;
+  }
+}
+
+async function parsePrepared(files, options) {
+  const loaded = [];
+  for (const file of files) {
+    if (options.onParse) options.onParse(file.relative);
+    loaded.push({ file, text: await readText(file.absolute) });
+  }
+  const agent = loaded.find((item) => item.file.kind === "agent");
+  const events = loaded.find((item) => item.file.kind === "note-events");
+  const noteContext = agent || events ? buildNoteContext(agent?.text ?? "", events?.text ?? "") : null;
+  return loaded.map((item) => ({ file: item.file, rows: rowsFor(item.file, item.text, noteContext) }));
 }
 
 async function addRegular(files, absolute, repoRoot, kind) {
@@ -354,8 +593,9 @@ async function listSources(repoRoot, memoryDir, outboxDir) {
   }
   await walk(path.join(outboxDir, "journal"), 0);
   for (const absolute of briefs) await addRegular(files, absolute, repoRoot, "journal");
-  files.sort((left, right) => left.relative.localeCompare(right.relative));
-  return files;
+  return files
+    .filter((file) => file.kind !== "journal" || journalPlacement(file.relative))
+    .sort((left, right) => left.relative.localeCompare(right.relative));
 }
 
 function insertRows(db, file, rows) {
@@ -364,10 +604,42 @@ function insertRows(db, file, rows) {
   for (const row of rows) insert.run(row.sourcePath, row.environment, row.type, row.at, row.body);
 }
 
-async function writePopulated(db, files, onParse) {
-  db.exec("BEGIN");
+function isNotePath(relative) {
+  return relative.endsWith("/agent.md") || relative.endsWith("/notes.jsonl");
+}
+
+function notePair(relative) {
+  if (relative.endsWith("/agent.md")) return `${relative.slice(0, -"agent.md".length)}notes.jsonl`;
+  if (relative.endsWith("/notes.jsonl")) return `${relative.slice(0, -"notes.jsonl".length)}agent.md`;
+  return "";
+}
+
+function expandChanged(files, changed, removed) {
+  const current = new Map(files.map((file) => [file.relative, file]));
+  const forced = new Set(changed.map((file) => file.relative));
+  const touched = [...forced, ...removed];
+  if (!touched.some((relative) => isNotePath(relative))) return changed;
+  for (const relative of touched) {
+    const pair = notePair(relative);
+    if (pair && current.has(pair)) forced.add(pair);
+  }
+  return files.filter((file) => forced.has(file.relative));
+}
+
+function applySync(db, removed, prepared) {
+  const removeDocs = db.prepare("DELETE FROM docs WHERE source_path = ?");
+  const removeFile = db.prepare("DELETE FROM indexed_files WHERE path = ?");
+  db.exec("BEGIN IMMEDIATE");
   try {
-    for (const file of files) insertRows(db, file, await parseSource(file, onParse));
+    for (const relative of removed) {
+      removeDocs.run(relative);
+      removeFile.run(relative);
+    }
+    for (const item of prepared) {
+      removeDocs.run(item.file.relative);
+      removeFile.run(item.file.relative);
+      insertRows(db, item.file, item.rows);
+    }
     db.exec("COMMIT");
   } catch (error) {
     try { db.exec("ROLLBACK"); } catch { /* the failed statement already ended the transaction */ }
@@ -375,15 +647,22 @@ async function writePopulated(db, files, onParse) {
   }
 }
 
+function isCorruptDatabase(error) {
+  const message = String(error?.message ?? "").toLowerCase();
+  if (/corrupt|malformed|not a database|disk image/.test(message)) return true;
+  return error?.errcode === 11 || error?.errcode === 26;
+}
+
 async function fullRebuild(location, options) {
   const tmp = path.join(location.stateDir, `.${INDEX_NAME}.${process.pid}.${randomUUID()}.tmp`);
   if (outside(location.stateDir, tmp)) throw new Error("The memory index must stay inside .state.");
   const files = await listSources(location.root, options.memoryDir, options.outboxDir);
+  const prepared = await parsePrepared(files, options);
   let db;
   try {
     db = await openDatabase(tmp);
     db.exec(SCHEMA_SQL);
-    await writePopulated(db, files, options.onParse);
+    applySync(db, [], prepared);
     db.close();
     db = null;
     await chmod(tmp, FILE_MODE);
@@ -410,29 +689,37 @@ async function incrementalUpdate(location, options) {
       const previous = indexed.get(file.relative);
       return !previous || previous.size !== file.size || Number(previous.mtime_ms) !== file.mtimeMs;
     });
-    const removeDocs = db.prepare("DELETE FROM docs WHERE source_path = ?");
-    const removeFile = db.prepare("DELETE FROM indexed_files WHERE path = ?");
-    db.exec("BEGIN");
-    try {
-      for (const relative of removed) {
-        removeDocs.run(relative);
-        removeFile.run(relative);
-      }
-      for (const file of changed) {
-        removeDocs.run(file.relative);
-        removeFile.run(file.relative);
-        insertRows(db, file, await parseSource(file, options.onParse));
-      }
-      db.exec("COMMIT");
-    } catch (error) {
-      try { db.exec("ROLLBACK"); } catch { /* the failed statement already ended the transaction */ }
-      throw error;
-    }
+    const prepared = await parsePrepared(expandChanged(files, changed, removed), options);
+    if (removed.length || prepared.length) applySync(db, removed, prepared);
   } finally {
-    db.close();
+    try { db.close(); } catch { /* a corrupt file may not close cleanly */ }
   }
   await chmod(location.indexPath, FILE_MODE);
   await chmod(location.stateDir, STATE_MODE);
+}
+
+async function withIndexLock(stateDir, fn) {
+  const file = path.join(stateDir, INDEX_LOCK);
+  if (outside(stateDir, file)) throw new Error("The memory index must stay inside .state.");
+  const started = Date.now();
+  let lock;
+  for (;;) {
+    try {
+      lock = await acquireLoopLock(file, { owner: "memory:index", staleMs: INDEX_LOCK_STALE_MS, now: new Date() });
+      break;
+    } catch (error) {
+      if (!(error instanceof LoopBusyError)) throw error;
+      const left = INDEX_LOCK_RETRY_MS - (Date.now() - started);
+      if (left <= 0) throw error;
+      const wait = Math.min(25 + Math.floor(Math.random() * 26), left);
+      await new Promise((resolve) => setTimeout(resolve, wait));
+    }
+  }
+  try {
+    return await fn();
+  } finally {
+    await lock.release();
+  }
 }
 
 function resolvedRoots(options, location) {
@@ -444,9 +731,16 @@ function resolvedRoots(options, location) {
 async function withReadyIndex(options, full, fn) {
   const location = await ensureIndexLocation(options.repoRoot || ".");
   const ready = resolvedRoots(options, location);
-  return exclusive(location.indexPath, async () => {
+  return exclusive(location.indexPath, () => withIndexLock(location.stateDir, async () => {
     if (full || !(await isUsable(location.indexPath))) await fullRebuild(location, ready);
-    else await incrementalUpdate(location, ready);
+    else {
+      try {
+        await incrementalUpdate(location, ready);
+      } catch (error) {
+        if (!isCorruptDatabase(error)) throw error;
+        await fullRebuild(location, ready);
+      }
+    }
     const db = await openDatabase(location.indexPath);
     try {
       return await fn(db);
@@ -455,11 +749,11 @@ async function withReadyIndex(options, full, fn) {
       await chmod(location.indexPath, FILE_MODE);
       await chmod(location.stateDir, STATE_MODE);
     }
-  });
+  }));
 }
 
 export function escapeFtsQuery(query) {
-  const tokens = softenSentenceDots(String(query ?? "")).trim().split(/\s+/).filter(Boolean);
+  const tokens = softenSentenceDots(String(query ?? "").replaceAll("\0", "")).trim().split(/\s+/).filter(Boolean);
   if (!tokens.length) throw new Error("memory recall needs a query.");
   return tokens.map((token) => `"${token.replaceAll('"', '""')}"`).join(" AND ");
 }
@@ -495,7 +789,7 @@ export function parseRecallSince(value, now = new Date()) {
 
 function cleanLimit(value) {
   const limit = value === undefined ? 10 : Number(value);
-  if (!Number.isInteger(limit) || limit < 1) throw new Error("memory --limit must be at least 1.");
+  if (!Number.isSafeInteger(limit) || limit < 1 || limit > MAX_LIMIT) throw new Error("memory --limit is a whole number from 1 to 200.");
   return limit;
 }
 
@@ -505,13 +799,16 @@ function tagDay(at) {
   return warsawDay(new Date(parsed));
 }
 
-function toHit(row) {
+function toHit(row, now) {
   const environment = typeof row.environment === "string" ? row.environment : "";
   const type = row.record_type;
   const source = row.source_path;
   const at = typeof row.at === "string" ? row.at : "";
   const day = tagDay(at);
-  const snippet = oneLine(row.snippet || row.body || "");
+  const life = parseLife(row.body);
+  const marker = lifeMarker(life, at, now);
+  const overdue = life.state === "temporary" && isDay(life.ref) && life.ref < warsawDay(now) ? "overdue" : "";
+  const snippet = [marker, oneLine(stripLife(row.snippet || row.body || "")), overdue].filter(Boolean).join(" ");
   return {
     tag: `[Memory, ${day}, ${environment || "global"}, ${type}, ${source}]`,
     at,
@@ -523,7 +820,7 @@ function toHit(row) {
   };
 }
 
-function queryDocs(db, { match, env, allEnvs, types, since, limit }) {
+function queryDocs(db, { match, env, allEnvs, types, since, limit, now }) {
   const params = [match];
   let sql = `SELECT source_path, environment, record_type, at, body,
     snippet(docs, 4, '', '', '…', 24) AS snippet
@@ -542,12 +839,14 @@ function queryDocs(db, { match, env, allEnvs, types, since, limit }) {
   }
   sql += " ORDER BY bm25(docs), source_path, at LIMIT ?";
   params.push(limit);
-  return db.prepare(sql).all(...params).map(toHit);
+  return db.prepare(sql).all(...params).map((row) => toHit(row, now));
 }
 
 export async function recallMemory(options = {}) {
+  if (options.now === true) throw new Error("--now needs a value.");
   const allEnvs = options.allEnvs === true;
   const env = allEnvs ? "" : String(options.env ?? "");
+  if (allEnvs && String(options.env ?? "") !== "") throw new Error("memory recall takes --env or --all-envs, not both.");
   if (!allEnvs && !env) throw new Error("memory recall needs --env <env>, or --all-envs.");
   const types = Array.isArray(options.types) ? options.types : parseRecallTypes(options.types);
   if (types.some((item) => !RECORD_TYPES.has(item))) {
@@ -558,7 +857,7 @@ export async function recallMemory(options = {}) {
   const since = options.since ? parseRecallSince(options.since instanceof Date ? options.since.toISOString() : String(options.since), now) : "";
   const limit = cleanLimit(options.limit);
   const match = escapeFtsQuery(options.query);
-  return withReadyIndex(options, false, (db) => queryDocs(db, { match, env, allEnvs, types, since, limit }));
+  return withReadyIndex({ ...options, now }, false, (db) => queryDocs(db, { match, env, allEnvs, types, since, limit, now }));
 }
 
 export async function reindexMemory(options = {}) {

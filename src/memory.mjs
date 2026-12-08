@@ -784,8 +784,8 @@ async function actionLogExisted(file) {
 }
 
 // The fast path adds one to the stored count. It does not read the month log.
-// A missing index, a corrupt index, a missing month, or a log that was created
-// by this append falls back to counting lines.
+// A missing index, invalid JSON, a falsy month entry, a non-integer count, a
+// missing month, or a log that was created by this append falls back to counting lines.
 async function writeActionIndex(dir, month, at, logExisted) {
   const files = memoryPaths(dir);
   const relative = `${month}/log.jsonl`;
@@ -796,12 +796,13 @@ async function writeActionIndex(dir, month, at, logExisted) {
   } catch (error) {
     if (error.code !== "ENOENT" && !(error instanceof SyntaxError)) throw error;
   }
-  const existing = actionMonthEntry(months, month);
+  const cleanMonths = Array.isArray(months) && months.every((item) => item && typeof item === "object");
+  const existing = cleanMonths ? actionMonthEntry(months, month) : null;
   const count = existing && logExisted
     ? existing.count + 1
     : (await readJournal(path.join(dir, "actions", relative))).length;
   const entry = { id: month, file: relative, count, latest: at };
-  const nextMonths = (Array.isArray(months) ? months : []).filter((item) => !item || item.id !== month);
+  const nextMonths = (Array.isArray(months) ? months : []).filter((item) => item && typeof item === "object" && item.id !== month);
   nextMonths.push(entry);
   nextMonths.sort((left, right) => String(left?.id ?? "").localeCompare(String(right?.id ?? "")));
   const index = { shard: "month", latest: nextMonths.at(-1)?.id ?? month, months: nextMonths };

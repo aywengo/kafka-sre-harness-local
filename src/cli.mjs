@@ -641,15 +641,17 @@ async function runMemoryRecall(flags, positionals) {
     env = String(flags.env);
     if (acceptId(env, ENV_NAME) !== env) throw new Error("Environment was rejected.");
   }
+  if (allEnvs && flags.env !== undefined) throw new Error("memory recall takes --env or --all-envs, not both.");
   if (!allEnvs && env === "") throw new Error("memory recall needs --env <env>, or --all-envs.");
   const query = positionals.slice(1).join(" ").trim();
   if (!query) throw new Error("memory recall needs a query.");
   let limit = 10;
   if (flags.limit !== undefined) {
-    if (flags.limit === true || !/^\d+$/.test(String(flags.limit))) throw new Error("memory --limit must be at least 1.");
+    if (flags.limit === true || !/^\d+$/.test(String(flags.limit))) throw new Error("memory --limit is a whole number from 1 to 200.");
     limit = Number(flags.limit);
-    if (limit < 1) throw new Error("memory --limit must be at least 1.");
+    if (!Number.isSafeInteger(limit) || limit < 1 || limit > 200) throw new Error("memory --limit is a whole number from 1 to 200.");
   }
+  if (flags.now === true) throw new Error("--now needs a value.");
   const now = flags.now ? new Date(flags.now) : new Date();
   if (Number.isNaN(now.getTime())) throw new Error("--now is not a time.");
   const types = flags.type === undefined ? [] : parseRecallTypes(flags.type === true ? true : String(flags.type));
@@ -712,7 +714,7 @@ async function main() {
                       the optional judge is read from config/verifier.json under the harness root, or under --root, as the launcher reads it
   memory [show|brief|decisions|incidents|incident|flag|curate|accept|dismiss|lint|decision|supersede|agent|notes|recall|reindex] [--memory memory]
   memory brief --env <env> [--max-tokens 800] [--all-envs] [--unframed] [--json]   reads local memory only; historical context, not a live cluster read
-  memory recall --env <env> "<query>" [--type incident,decision,note,ack,action,journal] [--since <90d|24h|ISO>] [--limit 10] [--all-envs] [--unframed] [--json]
+  memory recall --env <env> "<query>" [--type incident,decision,note,ack,action,journal] [--since <90d|24h|ISO>] [--limit 1-200] [--all-envs] [--unframed] [--json] [--now <ISO>]
                       rebuildable local search; historical context, not a live cluster read; --all-envs, --unframed, and --json take no value
   memory reindex [--json]   rebuild .state/memory-index.sqlite from memory/ and outbox/journal/
   memory decisions [--env <env>] [--status active|overdue|all] [--resource <name>] [--json]

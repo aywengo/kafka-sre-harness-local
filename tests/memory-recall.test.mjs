@@ -1,12 +1,12 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { chmod, lstat, mkdir, mkdtemp, rm, stat, symlink, writeFile } from "node:fs/promises";
+import { appendFile, chmod, lstat, mkdir, mkdtemp, rm, stat, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
-import { recallMemory, reindexMemory } from "../src/memory-index.mjs";
-import { UNTRUSTED_MEMORY_BEGIN, UNTRUSTED_MEMORY_END } from "../src/memory.mjs";
+import { escapeFtsQuery, recallMemory, reindexMemory } from "../src/memory-index.mjs";
+import { addAgentNote, appendNoteEvent, noteId, UNTRUSTED_MEMORY_BEGIN, UNTRUSTED_MEMORY_END } from "../src/memory.mjs";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const cli = path.join(root, "src", "cli.mjs");
@@ -38,6 +38,8 @@ async function writeSources(dir) {
   await writeFile(path.join(memory, "incidents", "2026-11", "inc_demo.01.json"), `${JSON.stringify({ id: "inc_demo.01", at: "2026-11-20T10:00:00.000Z", environment: "prod", root_cause: "INCIDENT_TOKEN disk filled on orders-sink marker." })}\n`);
   await writeFile(path.join(dir, "outbox", "journal", "2026-11-20", "prod", "brief.md"), "JOURNAL_TOKEN prod day for orders-sink marker.\n");
   await writeFile(path.join(dir, "outbox", "journal", "2026-11-20", "brief.md"), "JOURNAL_GLOBAL_TOKEN all environments marker.\n");
+  await mkdir(path.join(dir, "outbox", "journal", "2026-11-20", "prod", "extra"), { recursive: true });
+  await writeFile(path.join(dir, "outbox", "journal", "2026-11-20", "prod", "extra", "brief.md"), "NESTED_BRIEF_TOKEN should stay out of the index.\n");
 }
 
 test("a missing or deleted database rebuilds, and a schema bump or corrupt file is replaced", async () => {
@@ -179,8 +181,15 @@ test("type and since filter recall, and json is unframed", async () => {
   assert.match(incident.stdout, /\[Memory, 2026-11-20, prod, incident, memory\/incidents\/2026-11\/inc_demo\.01\.json\]/);
   const journal = run(dir, ["memory", "recall", "--env", "prod", "--type", "journal", "marker", "--unframed", "--now", NOW]);
   assert.match(journal.stdout, /JOURNAL_TOKEN/);
-  assert.match(journal.stdout, /JOURNAL_GLOBAL_TOKEN/);
+  assert.equal(journal.stdout.includes("JOURNAL_GLOBAL_TOKEN"), false);
+  assert.equal(journal.stdout.includes("NESTED_BRIEF_TOKEN"), false);
   assert.match(journal.stdout, /outbox\/journal\/2026-11-20\/prod\/brief\.md/);
+  const allJournal = run(dir, ["memory", "recall", "--all-envs", "--type", "journal", "--unframed", "--now", NOW, "JOURNAL_GLOBAL_TOKEN"]);
+  assert.equal(allJournal.status, 0, allJournal.stderr);
+  assert.match(allJournal.stdout, /\[Memory, 2026-11-20, all, journal, outbox\/journal\/2026-11-20\/brief\.md\]/);
+  assert.match(allJournal.stdout, /JOURNAL_GLOBAL_TOKEN/);
+  const nested = run(dir, ["memory", "recall", "--all-envs", "--unframed", "--now", NOW, "NESTED_BRIEF_TOKEN"]);
+  assert.equal(nested.stdout.includes("NESTED_BRIEF_TOKEN"), false);
 
   const json = run(dir, ["memory", "recall", "--env", "prod", "--type", "ack", "ACK_TOKEN", "--json", "--now", NOW]);
   assert.equal(json.status, 0, json.stderr);
@@ -240,4 +249,158 @@ test("chmod of an existing state directory is reapplied", async () => {
   await chmod(path.join(dir, ".state"), 0o755);
   await recallMemory({ repoRoot: dir, env: "prod", query: "DEC-2026-001", now: NOW });
   assert.equal((await stat(path.join(dir, ".state"))).mode & 0o777, 0o700);
+});
+
+test("recall rejects a bare --now, combined env flags, a limit outside 1 to 200, and a NUL query still runs", async () => {
+  const dir = await repo();
+  await writeSources(dir);
+  const bareNow = run(dir, ["memory", "recall", "--env", "prod", "marker", "--now"]);
+  assert.equal(bareNow.status, 1);
+  assert.match(bareNow.stderr, /--now needs a value/);
+  const both = run(dir, ["memory", "recall", "--env", "prod", "--all-envs", "--now", NOW, "marker"]);
+  assert.equal(both.status, 1);
+  assert.match(both.stderr, /not both/);
+  for (const limit of ["0", "201"]) {
+    const rejected = run(dir, ["memory", "recall", "--env", "prod", "--limit", limit, "marker", "--now", NOW]);
+    assert.equal(rejected.status, 1, limit);
+    assert.match(rejected.stderr, /from 1 to 200/);
+  }
+  const capped = run(dir, ["memory", "recall", "--env", "prod", "--limit", "200", "DEC-2026-001", "--unframed", "--now", NOW]);
+  assert.equal(capped.status, 0, capped.stderr);
+  assert.match(capped.stdout, /DEC-2026-001/);
+  const match = escapeFtsQuery("marker\0 extra");
+  assert.equal(match.includes("\0"), false);
+  assert.match(match, /"marker"/);
+  const nul = await recallMemory({ repoRoot: dir, env: "prod", query: "marker\0", now: NOW });
+  assert.ok(nul.length >= 1);
+  assert.match(nul.map((hit) => hit.snippet).join("\n"), /marker/);
+});
+
+test("an archive reason written on stg does not appear under prod", async () => {
+  const dir = await repo();
+  const memory = path.join(dir, "memory");
+  await mkdir(memory, { recursive: true });
+  const at = new Date("2026-11-20T10:00:00.000Z");
+  const text = "stg note STG_NOTE_BODY";
+  await addAgentNote(memory, text, at, { environment: "stg" });
+  const id = noteId({ at: at.toISOString(), environment: "stg", text });
+  const open = run(dir, ["memory", "recall", "--env", "stg", "STG_NOTE_BODY", "--unframed", "--now", NOW]);
+  assert.equal(open.status, 0, open.stderr);
+  assert.equal(open.stdout.includes("[archived]"), false);
+  await appendNoteEvent(memory, id, { action: "archive", reason: "STG_ARCHIVE_REASON_TOKEN" }, new Date("2026-11-21T10:00:00.000Z"));
+  const leaked = run(dir, ["memory", "recall", "--env", "prod", "STG_ARCHIVE_REASON_TOKEN", "--unframed", "--now", NOW]);
+  assert.equal(leaked.status, 0, leaked.stderr);
+  assert.equal(leaked.stdout.includes("STG_ARCHIVE_REASON_TOKEN"), false);
+  const kept = run(dir, ["memory", "recall", "--env", "stg", "STG_ARCHIVE_REASON_TOKEN", "--unframed", "--now", NOW]);
+  assert.equal(kept.status, 0, kept.stderr);
+  assert.match(kept.stdout, /STG_ARCHIVE_REASON_TOKEN/);
+  assert.match(kept.stdout, /\[archived\]/);
+  const body = run(dir, ["memory", "recall", "--env", "stg", "STG_NOTE_BODY", "--unframed", "--now", NOW]);
+  assert.match(body.stdout, /\[archived\]/);
+  await appendFile(path.join(memory, "notes.jsonl"), `${JSON.stringify({ at: "2026-11-22T10:00:00.000Z", id: "deadbeef00", action: "archive", reason: "UNRESOLVED_NOTE_TOKEN" })}\n`);
+  const unresolved = run(dir, ["memory", "recall", "--all-envs", "--unframed", "--now", NOW, "UNRESOLVED_NOTE_TOKEN"]);
+  assert.equal(unresolved.status, 0, unresolved.stderr);
+  assert.equal(unresolved.stdout.includes("UNRESOLVED_NOTE_TOKEN"), false);
+});
+
+test("inactive decisions, acks, and notes are marked and are not returned as active policy", async () => {
+  const dir = await repo();
+  const memory = path.join(dir, "memory");
+  await mkdir(memory, { recursive: true });
+  await writeFile(path.join(memory, "decisions.jsonl"), [
+    JSON.stringify({ id: "DEC-2026-001", at: "2026-11-01T10:00:00.000Z", environment: "prod", status: "active", title: "OLD_POLICY_TOKEN", decision: "keep the old fence", because: "it was the rule" }),
+    JSON.stringify({ id: "DEC-2026-002", at: "2026-11-20T10:00:00.000Z", environment: "prod", status: "active", title: "NEW_POLICY_TOKEN", decision: "keep the new fence", because: "the old one was replaced", supersedes: "DEC-2026-001" }),
+    JSON.stringify({ id: "DEC-2026-003", at: "2026-11-20T11:00:00.000Z", environment: "prod", status: "reverted", title: "REVERTED_POLICY_TOKEN", decision: "undo the change", because: "it was wrong" }),
+    JSON.stringify({ id: "DEC-2026-004", at: "2026-11-01T12:00:00.000Z", environment: "prod", status: "temporary", title: "TEMP_POLICY_TOKEN", decision: "hold the exception", because: "it expires", revisit_by: "2026-11-02" }),
+  ].join("\n") + "\n");
+  const oldPolicy = await recallMemory({ repoRoot: dir, env: "prod", query: "OLD_POLICY_TOKEN", now: NOW });
+  assert.equal(oldPolicy.length, 1);
+  assert.match(oldPolicy[0].snippet, /\[superseded by DEC-2026-002\]/);
+  assert.equal(oldPolicy[0].snippet.includes("active"), false);
+  const newPolicy = await recallMemory({ repoRoot: dir, env: "prod", query: "NEW_POLICY_TOKEN", now: NOW });
+  assert.equal(newPolicy.length, 1);
+  assert.equal(newPolicy[0].snippet.includes("[superseded"), false);
+  assert.equal(newPolicy[0].snippet.includes("[reverted]"), false);
+  const reverted = await recallMemory({ repoRoot: dir, env: "prod", query: "REVERTED_POLICY_TOKEN", now: NOW });
+  assert.match(reverted[0].snippet, /\[reverted\]/);
+  assert.equal(reverted[0].snippet.includes("active"), false);
+  const temporary = await recallMemory({ repoRoot: dir, env: "prod", query: "TEMP_POLICY_TOKEN", now: NOW });
+  assert.match(temporary[0].snippet, /overdue/);
+  assert.equal(temporary[0].snippet.includes("[expired"), false);
+  assert.equal(temporary[0].snippet.includes("[superseded"), false);
+
+  await writeFile(path.join(memory, "acks.jsonl"), [
+    JSON.stringify({ at: "2026-11-01T00:00:00.000Z", action: "ack", environment: "prod", key: "orders-sink", reason: "OLD_ACK_TOKEN", until: "2026-11-20T00:00:00.000Z" }),
+    JSON.stringify({ at: "2026-11-20T00:00:00.000Z", action: "unack", environment: "prod", key: "orders-sink", reason: "LIFTED_ACK_TOKEN" }),
+    JSON.stringify({ at: "2026-11-01T00:00:00.000Z", action: "ack", environment: "prod", key: "disk", reason: "EXPIRED_ACK_TOKEN", until: "2026-11-02T00:00:00.000Z" }),
+    JSON.stringify({ at: "2026-11-20T00:00:00.000Z", action: "ack", environment: "prod", key: "lag", reason: "LIVE_ACK_TOKEN", until: "2026-12-31T00:00:00.000Z" }),
+    JSON.stringify({ at: "2026-11-20T00:00:00.000Z", action: "ack", environment: "prod", key: "clock", reason: "CLOCK_ACK_TOKEN", until: "2026-12-15T00:00:00.000Z" }),
+  ].join("\n") + "\n");
+  const lifted = await recallMemory({ repoRoot: dir, env: "prod", query: "LIFTED_ACK_TOKEN", now: NOW });
+  assert.match(lifted[0].snippet, /\[lifted\]/);
+  const oldAck = await recallMemory({ repoRoot: dir, env: "prod", query: "OLD_ACK_TOKEN", now: NOW });
+  assert.equal(oldAck.length, 0);
+  const expiredAck = await recallMemory({ repoRoot: dir, env: "prod", query: "EXPIRED_ACK_TOKEN", now: NOW });
+  assert.match(expiredAck[0].snippet, /\[expired 2026-11-02\]/);
+  const liveAck = await recallMemory({ repoRoot: dir, env: "prod", query: "LIVE_ACK_TOKEN", now: NOW });
+  assert.equal(liveAck[0].snippet.includes("[lifted]"), false);
+  assert.equal(liveAck[0].snippet.includes("[expired"), false);
+  const before = await recallMemory({ repoRoot: dir, env: "prod", query: "CLOCK_ACK_TOKEN", now: "2026-12-01T12:00:00.000Z" });
+  assert.equal(before[0].snippet.includes("[expired"), false);
+  const after = await recallMemory({ repoRoot: dir, env: "prod", query: "CLOCK_ACK_TOKEN", now: "2026-12-20T12:00:00.000Z" });
+  assert.match(after[0].snippet, /\[expired 2026-12-15\]/);
+
+  await addAgentNote(memory, "EXPIRE_NOTE_TOKEN", new Date("2026-11-01T10:00:00.000Z"), { environment: "prod", until: "2026-11-02" });
+  await addAgentNote(memory, "PROMOTE_NOTE_TOKEN", new Date("2026-11-20T11:00:00.000Z"), { environment: "prod" });
+  const promoteId = noteId({ at: "2026-11-20T11:00:00.000Z", environment: "prod", text: "PROMOTE_NOTE_TOKEN" });
+  await appendNoteEvent(memory, promoteId, { action: "promote", to: "skill", ref: "skill:demo" }, new Date("2026-11-21T11:00:00.000Z"));
+  const expiredNote = await recallMemory({ repoRoot: dir, env: "prod", query: "EXPIRE_NOTE_TOKEN", now: NOW });
+  assert.match(expiredNote[0].snippet, /\[expired 2026-11-02\]/);
+  const promoted = await recallMemory({ repoRoot: dir, env: "prod", query: "PROMOTE_NOTE_TOKEN", now: NOW });
+  assert.match(promoted[0].snippet, /\[promoted\]/);
+});
+
+test("indexed text scrubs credential shapes and keeps the v0.2.0 correlation fields", async () => {
+  const dir = await repo();
+  const memory = path.join(dir, "memory");
+  await mkdir(path.join(memory, "actions", "2026-11"), { recursive: true });
+  await mkdir(path.join(memory, "incidents", "2026-11"), { recursive: true });
+  await writeFile(path.join(memory, "decisions.jsonl"), `${JSON.stringify({
+    id: "DEC-2026-009",
+    at: "2026-11-20T10:00:00.000Z",
+    environment: "prod",
+    title: "SCRUB_TITLE_TOKEN",
+    decision: "Authorization: Bearer abcdefghijklmnop password=hunter2 api_key=abcdefghi",
+    because: "because",
+  })}\n`);
+  await writeFile(path.join(memory, "actions", "2026-11", "log.jsonl"), `${JSON.stringify({
+    at: "2026-11-20T10:00:00.000Z",
+    environment: "prod",
+    kind: "health",
+    summary: "ACTION_FIELDS_TOKEN",
+    correlation_id: "CORR_ACTION_TOKEN",
+    incident_id: "inc_demo.01",
+    actor: "ACTOR_TOKEN",
+    target: { cluster: "demo", namespace: "kafka", resource: "TARGET_RESOURCE_TOKEN" },
+    post_check_ref: "POST_CHECK_TOKEN",
+  })}\n`);
+  await writeFile(path.join(memory, "incidents", "2026-11", "inc_demo.01.json"), `${JSON.stringify({
+    id: "inc_demo.01",
+    at: "2026-11-20T10:00:00.000Z",
+    environment: "prod",
+    root_cause: "INCIDENT_FIELDS_TOKEN",
+    gitops_refs: ["GITOPS_REF_TOKEN"],
+    correlation_ids: ["CORR_IDS_TOKEN"],
+  })}\n`);
+  const scrubbed = await recallMemory({ repoRoot: dir, env: "prod", query: "SCRUB_TITLE_TOKEN", now: NOW });
+  assert.equal(scrubbed.length, 1);
+  assert.match(scrubbed[0].snippet, /\[redacted\]/);
+  assert.equal(scrubbed[0].snippet.includes("hunter2"), false);
+  assert.equal(scrubbed[0].snippet.includes("abcdefghijklmnop"), false);
+  assert.equal(scrubbed[0].snippet.includes("abcdefghi"), false);
+  for (const token of ["CORR_ACTION_TOKEN", "ACTOR_TOKEN", "TARGET_RESOURCE_TOKEN", "POST_CHECK_TOKEN", "GITOPS_REF_TOKEN", "CORR_IDS_TOKEN"]) {
+    const hit = await recallMemory({ repoRoot: dir, env: "prod", query: token, now: NOW });
+    assert.equal(hit.length, 1, token);
+    assert.match(hit[0].snippet, new RegExp(token));
+  }
 });
