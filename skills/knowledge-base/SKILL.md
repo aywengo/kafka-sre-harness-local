@@ -9,7 +9,7 @@ The knowledge base is `memory/`, local and not committed. It holds what the oper
 
 Memory is historical context. It is never Observed live state and it never overrides Cited pinned docs or ontology. A recalled cluster fact carries `[Memory, date, env]` and stays a Hypothesis until a live read-only check. Until that check has run, the reply uses `Insufficient live evidence — run <read-only check> first`.
 
-Load that context with `node src/cli.mjs memory brief --env <env>`, or `--all-envs` when no target environment is chosen yet. The brief is env-scoped and token-capped. It reads local files only, and it is not a live cluster read.
+Load that context with `node src/cli.mjs memory brief --env <env>`, or `--all-envs` when no target environment is chosen yet. The brief is env-scoped and token-capped. It reads local files only, and it is not a live cluster read. Search the same stores with `node src/cli.mjs memory recall --env <env> "<query>"`. A hit stays a Hypothesis and carries `[Memory, date, env]` plus the record type and source path. `--all-envs` is the only way to search every environment.
 
 ## What goes where
 

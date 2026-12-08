@@ -1,6 +1,6 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import { createHash, randomUUID } from "node:crypto";
-import { access, appendFile, mkdir, readdir, readFile, rename, unlink, writeFile } from "node:fs/promises";
+import { access, appendFile, lstat, mkdir, readdir, readFile, rename, unlink, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { acceptId, CORRELATION_ID, hashRequest, INCIDENT_ID, recordAudit } from "./audit.mjs";
 import { summarize } from "./llm.mjs";
@@ -763,30 +763,55 @@ async function appendLine(file, entry) {
   await appendFile(file, `${JSON.stringify(entry)}\n`, "utf8");
 }
 
-async function writeActionIndex(dir, month, at) {
+// A usable month entry is one object with that id and a non-negative integer count.
+// Duplicates, a missing entry, or a bad count are corrupt and must be recounted.
+function actionMonthEntry(months, month) {
+  if (!Array.isArray(months)) return null;
+  const matches = months.filter((item) => item && typeof item === "object" && item.id === month);
+  if (matches.length !== 1) return null;
+  if (!Number.isInteger(matches[0].count) || matches[0].count < 0) return null;
+  return matches[0];
+}
+
+async function actionLogExisted(file) {
+  try {
+    const info = await lstat(file);
+    return info.isFile();
+  } catch (error) {
+    if (error.code === "ENOENT") return false;
+    throw error;
+  }
+}
+
+// The fast path adds one to the stored count. It does not read the month log.
+// A missing index, invalid JSON, a falsy month entry, a non-integer count, a
+// missing month, or a log that was created by this append falls back to counting lines.
+async function writeActionIndex(dir, month, at, logExisted) {
   const files = memoryPaths(dir);
-  let index = { shard: "month", latest: month, months: [] };
+  const relative = `${month}/log.jsonl`;
+  let months = null;
   try {
     const parsed = JSON.parse(await readFile(files.actionsIndex, "utf8"));
-    if (Array.isArray(parsed.months)) index = { shard: "month", latest: month, months: parsed.months };
+    if (parsed && typeof parsed === "object" && Array.isArray(parsed.months)) months = parsed.months;
   } catch (error) {
-    if (error.code !== "ENOENT") throw error;
+    if (error.code !== "ENOENT" && !(error instanceof SyntaxError)) throw error;
   }
-  const relative = `${month}/log.jsonl`;
-  const rows = await readJournal(path.join(dir, "actions", relative));
-  const existing = index.months.find((item) => item.id === month);
-  const entry = { id: month, file: relative, count: rows.length, latest: at };
-  index.months = existing
-    ? index.months.map((item) => (item.id === month ? entry : item))
-    : [...index.months, entry];
-  index.months.sort((left, right) => left.id.localeCompare(right.id));
-  index.latest = index.months.at(-1)?.id ?? month;
+  const cleanMonths = Array.isArray(months) && months.every((item) => item && typeof item === "object");
+  const existing = cleanMonths ? actionMonthEntry(months, month) : null;
+  const count = existing && logExisted
+    ? existing.count + 1
+    : (await readJournal(path.join(dir, "actions", relative))).length;
+  const entry = { id: month, file: relative, count, latest: at };
+  const nextMonths = (Array.isArray(months) ? months : []).filter((item) => item && typeof item === "object" && item.id !== month);
+  nextMonths.push(entry);
+  nextMonths.sort((left, right) => String(left?.id ?? "").localeCompare(String(right?.id ?? "")));
+  const index = { shard: "month", latest: nextMonths.at(-1)?.id ?? month, months: nextMonths };
   await writeJson(files.actionsIndex, index);
   return index;
 }
 
-async function updateActionIndex(dir, month, at) {
-  return withMemoryLock(dir, "memory:action-index", () => writeActionIndex(dir, month, at));
+async function updateActionIndex(dir, month, at, logExisted) {
+  return withMemoryLock(dir, "memory:action-index", () => writeActionIndex(dir, month, at, logExisted));
 }
 
 const VERIFIER_VERDICTS = new Set(["pass", "repair", "block", "escalate", "none"]);
@@ -865,9 +890,11 @@ export async function appendAction(dir, fields, now = new Date()) {
   const postCheck = postCheckRef(fields.post_check_ref ?? fields.postCheckRef);
   if (postCheck) entry.post_check_ref = postCheck;
   const month = actionMonth(now);
+  const logFile = path.join(dir, "actions", month, "log.jsonl");
   await withMemoryLock(dir, "memory:action", async () => {
-    await appendLine(path.join(dir, "actions", month, "log.jsonl"), entry);
-    await updateActionIndex(dir, month, entry.at);
+    const logExisted = await actionLogExisted(logFile);
+    await appendLine(logFile, entry);
+    await updateActionIndex(dir, month, entry.at, logExisted);
     await ensureRootIndex(dir);
   });
   return entry;

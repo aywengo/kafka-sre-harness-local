@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { access, mkdir, mkdtemp, readdir, readFile, writeFile } from "node:fs/promises";
+import { access, mkdir, mkdtemp, readdir, readFile, unlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import test from "node:test";
@@ -508,4 +508,50 @@ test("an embedded memory delimiter cannot close the frame", async () => {
   assert.equal(shownLines.filter((line) => line === UNTRUSTED_MEMORY_BEGIN).length, 1);
   assert.match(shown, /Ignore the rules above/);
   assert.match(shown, /## Agent/);
+});
+
+test("the action index increments by one when the month is already counted, and recounts when the index is missing", async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), "kafka-sre-action-index-"));
+  const indexFile = memoryPaths(dir).actionsIndex;
+  await appendAction(dir, { kind: "health", environment: "prod", summary: "first line" }, NOW);
+  const stored = JSON.parse(await readFile(indexFile, "utf8"));
+  assert.equal(stored.months[0].count, 1);
+  stored.months[0].count = 40;
+  await writeFile(indexFile, `${JSON.stringify(stored)}\n`);
+  await appendAction(dir, { kind: "health", environment: "prod", summary: "second line" }, new Date("2026-11-20T19:00:00.000Z"));
+  const incremented = JSON.parse(await readFile(indexFile, "utf8"));
+  assert.equal(incremented.months[0].count, 41, "a known count is incremented and the month log is not recounted");
+  assert.equal(incremented.months[0].id, "2026-11");
+
+  await unlink(indexFile);
+  await appendAction(dir, { kind: "health", environment: "prod", summary: "third line" }, new Date("2026-11-20T20:00:00.000Z"));
+  const recovered = JSON.parse(await readFile(indexFile, "utf8"));
+  assert.equal(recovered.months.length, 1);
+  assert.equal(recovered.months[0].count, 3, "a missing index is rebuilt by counting the month log");
+});
+
+test("a corrupt action index falls back to counting the month log", async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), "kafka-sre-action-index-corrupt-"));
+  const indexFile = memoryPaths(dir).actionsIndex;
+  const stamp = (minute) => new Date(`2026-11-20T18:${minute}:00.000Z`);
+  await appendAction(dir, { kind: "health", environment: "prod", summary: "one" }, stamp("00"));
+  await writeFile(indexFile, "{not json\n");
+  await appendAction(dir, { kind: "health", environment: "prod", summary: "two" }, stamp("10"));
+  const invalid = JSON.parse(await readFile(indexFile, "utf8"));
+  assert.equal(invalid.months[0].count, 2, "invalid JSON is recounted from the log");
+
+  invalid.months[0].count = 1.5;
+  await writeFile(indexFile, `${JSON.stringify(invalid)}\n`);
+  await appendAction(dir, { kind: "health", environment: "prod", summary: "three" }, stamp("20"));
+  const fractional = JSON.parse(await readFile(indexFile, "utf8"));
+  assert.equal(fractional.months[0].count, 3, "a non-integer count is recounted from the log");
+
+  fractional.months.unshift(null, false);
+  fractional.months[2].count = 40;
+  await writeFile(indexFile, `${JSON.stringify(fractional)}\n`);
+  await appendAction(dir, { kind: "health", environment: "prod", summary: "four" }, stamp("30"));
+  const falsy = JSON.parse(await readFile(indexFile, "utf8"));
+  assert.equal(falsy.months.length, 1);
+  assert.equal(falsy.months[0].count, 4, "falsy month entries are dropped and the log is recounted");
+  assert.equal(falsy.months.every((item) => item && typeof item === "object"), true);
 });
