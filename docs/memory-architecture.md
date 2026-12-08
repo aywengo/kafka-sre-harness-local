@@ -241,7 +241,7 @@ Fields:
 - `verified_checks[]`: read-only checks that confirmed recovery, at most 16, each at most 200 characters
 - `correlation_ids[]`: each must pass `acceptId` with `CORRELATION_ID`, at most 16
 
-A text value is kept only when `scrubText` leaves it unchanged. If a supplied value would change under that scrub, or it is longer than its bound, the command is rejected and nothing is written. A secret is not stored as a shortened prefix. Repeatable flags append. `--from-timeline` reads `memory/actions` for rows with this incident id and adds their `correlation_id` values and target resource labels. It does not read `outbox/audit`, and it does not copy summaries.
+A text value is kept only when `scrubText` leaves it unchanged. If a supplied value would change under that scrub, holds a credential shape, contains a newline, or is longer than its bound, the command is rejected and nothing is written. A secret is not stored as a shortened prefix. `resolved_at` cannot be earlier than `started_at`. Repeatable flags append. `--from-timeline` reads `memory/actions` for rows with this incident id and the same environment, and adds their `correlation_id` values and target resource labels. It does not read `outbox/audit`, and it does not copy summaries. `memory incidents` frames its text list as untrusted memory. `--json` prints the records alone. `--unframed` prints the same text without the frame. Both flags are bare.
 
 `memory incidents --env prod` lists only `prod`. Another environment is left out.
 

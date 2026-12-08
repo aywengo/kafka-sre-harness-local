@@ -33,6 +33,7 @@ import {
   readNotes,
   showMemory,
   buildMemoryBrief,
+  frameUntrustedMemory,
 } from "./memory.mjs";
 import { resolveSchedules, runDue } from "./schedule.mjs";
 import { fileURLToPath } from "node:url";
@@ -367,6 +368,10 @@ function requireBareCite(flags) {
   if (flags.cite !== undefined && flags.cite !== true) throw new Error("--cite takes no value.");
 }
 
+function requireBare(flags, name) {
+  if (flags[name] !== undefined && flags[name] !== true) throw new Error(`--${name} takes no value.`);
+}
+
 // --cite asks the loopback verifier and puts overlay text (runbooks, memory
 // skills) in the report. That report stays in the local outbox. Refused before
 // anything is read or called.
@@ -655,8 +660,8 @@ async function main() {
                       [--gitops-ref ref] [--verified-check text] [--correlation-id cor_...]
                       [--from-timeline] [--json]
                       records one human-confirmed episode; repeat a list flag to append it
-  memory incidents [--env <env>] [--finding-key k] [--resource name] [--json]
-                      lists episodes; with --env, only that environment
+  memory incidents [--env <env>] [--finding-key k] [--resource name] [--json] [--unframed]
+                      lists episodes; with --env, only that environment; --json and --unframed take no value
   memory decision --topic architecture|infra|operations|incident|slo-exception|security --title "..." --decision "..." --because "..."
                       [--environment e] [--status active|superseded|reverted|temporary] [--supersedes <id>]
                       [--cluster c] [--namespace n] [--resource r] [--revisit-by YYYY-MM-DD]
@@ -802,6 +807,8 @@ Real routes stay in config/clusters.json and config/schedules.json.
       return;
     }
     if (sub === "incidents") {
+      requireBare(flags, "json");
+      requireBare(flags, "unframed");
       let environment;
       if (flags.env !== undefined) {
         environment = flagText(flags, "env");
@@ -813,17 +820,25 @@ Real routes stay in config/clusters.json and config/schedules.json.
         throw new Error("memory incidents needs --env when --finding-key or --resource is set.");
       }
       const listed = await listIncidentQuery(dir, { environment, findingKeys, resources });
-      process.stdout.write(flags.json ? `${JSON.stringify(listed.rows, null, 2)}\n` : formatIncidentList(listed.rows, { scored: listed.scored }));
+      if (flags.json === true) {
+        process.stdout.write(`${JSON.stringify(listed.rows, null, 2)}\n`);
+        return;
+      }
+      const text = formatIncidentList(listed.rows, { scored: listed.scored });
+      const body = flags.unframed === true ? text : frameUntrustedMemory(text, { label: "incident episodes" });
+      process.stdout.write(body.endsWith("\n") ? body : `${body}\n`);
       return;
     }
     if (sub === "incident") {
+      requireBare(flags, "json");
+      requireBare(flags, "from-timeline");
       if (positionals[1] !== "record") throw new Error("memory incident record needs --id, --env, and --root-cause.");
       if (flags.id === undefined || flags.env === undefined || flags["root-cause"] === undefined) {
         throw new Error("memory incident record needs --id, --env, and --root-cause.");
       }
       const episode = await recordIncident(dir, {
         id: flagText(flags, "id"),
-        at: when.toISOString(),
+        at: flags.now === undefined ? undefined : flagText(flags, "now"),
         environment: flagText(flags, "env"),
         cluster: flags.cluster === undefined ? "" : flagText(flags, "cluster"),
         started_at: flags["started-at"] === undefined ? "" : flagText(flags, "started-at"),
@@ -837,8 +852,8 @@ Real routes stay in config/clusters.json and config/schedules.json.
         verified_checks: flagList(flags, "verified-check"),
         correlation_ids: explicitFlagValues("correlation-id"),
         root_cause: flagText(flags, "root-cause"),
-      }, { fromTimeline: Boolean(flags["from-timeline"]) });
-      if (flags.json) process.stdout.write(`${JSON.stringify(episode, null, 2)}\n`);
+      }, { fromTimeline: flags["from-timeline"] === true });
+      if (flags.json === true) process.stdout.write(`${JSON.stringify(episode, null, 2)}\n`);
       else process.stdout.write(`${episode.id} ${episode.at} ${episode.environment}: ${episode.root_cause}\n`);
       return;
     }

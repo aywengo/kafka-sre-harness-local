@@ -3,8 +3,9 @@ import { mkdir, readdir, readFile, rename, unlink, writeFile } from "node:fs/pro
 import path from "node:path";
 import { acceptId, CORRELATION_ID, ENV_NAME, INCIDENT_ID } from "./audit.mjs";
 import { readJournal, withMemoryLock } from "./memory.mjs";
-import { scrubText } from "./scrub.mjs";
+import { holdsCredentialFlag, scrubText } from "./scrub.mjs";
 import { looksOpaque } from "./verifier-repair.mjs";
+import { holdsCredential } from "./verifier.mjs";
 
 // One human-confirmed episode, as JSON and Markdown in the UTC month of `at`.
 // The id is the operator's. This module never invents one. A text value is kept
@@ -33,12 +34,18 @@ function rejected(label) {
 }
 
 // Trimmed text, kept only when it is short and the scrubber would not change it.
+function unsafeText(text) {
+  return scrubText(text) !== text || PEM_HEADER.test(text) || MARKER.test(text) || looksOpaque(text)
+    || holdsCredential(text) || holdsCredentialFlag(text);
+}
+
 function suppliedText(value, label, max) {
   if (typeof value !== "string") rejected(label);
+  if (/[\r\n]/.test(value)) rejected(label);
   const text = value.trim();
   if (!text) throw new Error(`${label} is empty.`);
   if (text.length > max) rejected(label);
-  if (scrubText(text) !== text || PEM_HEADER.test(text) || MARKER.test(text) || looksOpaque(text)) rejected(label);
+  if (unsafeText(text)) rejected(label);
   return text;
 }
 
@@ -102,13 +109,18 @@ function clock(now) {
 
 function buildEpisode(fields, now) {
   const at = fields.at == null || fields.at === "" ? clock(now).toISOString() : requireTime(fields.at, "at");
+  const started_at = optionalTime(fields.started_at, "started_at");
+  const resolved_at = optionalTime(fields.resolved_at, "resolved_at");
+  if (started_at && resolved_at && Date.parse(resolved_at) < Date.parse(started_at)) {
+    throw new Error("resolved_at is before started_at.");
+  }
   return {
     id: requireId(fields.id),
     at,
     environment: requireEnv(fields.environment),
     cluster: optionalText(fields.cluster, "Cluster", 200),
-    started_at: optionalTime(fields.started_at, "started_at"),
-    resolved_at: optionalTime(fields.resolved_at, "resolved_at"),
+    started_at,
+    resolved_at,
     finding_keys: suppliedList(fields.finding_keys, "Finding keys", LIMITS.finding_keys, (entry, max) => suppliedText(entry, "Finding key", max)),
     resources: suppliedList(fields.resources, "Resources", LIMITS.resources, (entry, max) => suppliedText(entry, "Resource", max)),
     symptoms: suppliedList(fields.symptoms, "Symptoms", LIMITS.symptoms, (entry, max) => suppliedText(entry, "Symptom", max)),
@@ -123,10 +135,10 @@ function buildEpisode(fields, now) {
 
 // A value copied from an action row. Invalid text is left out. It is not truncated.
 function timelineText(value, max) {
-  if (typeof value !== "string") return "";
+  if (typeof value !== "string" || /[\r\n]/.test(value)) return "";
   const text = value.trim();
   if (!text || text.length > max) return "";
-  if (scrubText(text) !== text || PEM_HEADER.test(text) || MARKER.test(text) || looksOpaque(text)) return "";
+  if (unsafeText(text)) return "";
   return text;
 }
 
@@ -142,7 +154,7 @@ function appendUnique(list, value, spec, label) {
 }
 
 // Action rows for this incident only. Summaries are not read. Audit files are not read.
-async function timelineFacts(dir, id) {
+async function timelineFacts(dir, id, environment) {
   const root = path.join(dir, "actions");
   let names = [];
   try {
@@ -157,6 +169,7 @@ async function timelineFacts(dir, id) {
     const rows = await readJournal(path.join(root, name, "log.jsonl"));
     for (const row of rows) {
       if (acceptId(row?.incident_id, INCIDENT_ID) !== id) continue;
+      if (String(row?.environment ?? "") !== environment) continue;
       const correlation = acceptId(row?.correlation_id, CORRELATION_ID);
       if (correlation && !correlationIds.includes(correlation)) correlationIds.push(correlation);
       const label = targetLabel(row?.target);
@@ -291,7 +304,7 @@ export async function recordIncident(dir, fields, options = {}) {
   const root = path.resolve(dir);
   const draft = buildEpisode(fields ?? {}, options.now);
   return withMemoryLock(root, "memory:incident", async () => {
-    const episode = options.fromTimeline ? applyFacts(draft, await timelineFacts(root, draft.id)) : draft;
+    const episode = options.fromTimeline ? applyFacts(draft, await timelineFacts(root, draft.id, draft.environment)) : draft;
     const paths = episodePaths(root, episode);
     if (options.afterCheck) await options.afterCheck(episode);
     await publishEpisode(paths, episode, options);
@@ -420,6 +433,10 @@ export async function matchPastIncidents(dir, { environment, findingKeys = [], r
   return ranked.slice(0, cap);
 }
 
+function oneLine(value) {
+  return String(value ?? "").replace(/[\r\n]+/g, " ");
+}
+
 export function pastIncidentSection(rows) {
   if (!rows?.length) return [];
   const lines = [
@@ -429,8 +446,8 @@ export function pastIncidentSection(rows) {
     "",
   ];
   for (const row of rows) {
-    const resolved = row.resolved_at ? ` resolved ${row.resolved_at}` : "";
-    lines.push(`- ${row.id} [${row.environment}]${resolved}: ${row.root_cause}`);
+    const resolved = row.resolved_at ? ` resolved ${oneLine(row.resolved_at)}` : "";
+    lines.push(`- ${oneLine(row.id)} [${oneLine(row.environment)}]${resolved}: ${oneLine(row.root_cause)}`);
   }
   lines.push("");
   return lines;
@@ -441,8 +458,8 @@ export function formatIncidentList(rows, { scored = false } = {}) {
   const lines = ["## Incidents", ""];
   for (const row of rows) {
     const score = scored ? ` score ${row.score}` : "";
-    const resolved = row.resolved_at ? ` resolved ${row.resolved_at}` : "";
-    lines.push(`- ${row.id} ${row.environment}${score}${resolved}: ${row.root_cause}`);
+    const resolved = row.resolved_at ? ` resolved ${oneLine(row.resolved_at)}` : "";
+    lines.push(`- ${oneLine(row.id)} ${oneLine(row.environment)}${score}${resolved}: ${oneLine(row.root_cause)}`);
   }
   lines.push("");
   return lines.join("\n");
