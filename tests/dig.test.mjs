@@ -3,7 +3,7 @@ import { mkdtemp, readFile, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import test from "node:test";
-import { buildPrompt, buildShellLine, launchDig, loadDigConfig, normalizeDigConfig, shellQuote } from "../src/dig.mjs";
+import { COMMAND, buildPrompt, buildShellLine, launchDig, loadDigConfig, normalizeDigConfig, shellQuote } from "../src/dig.mjs";
 
 const HOME = "/Users/someone";
 
@@ -24,6 +24,25 @@ test("a command a shell could read as syntax is refused, so config cannot smuggl
   assert.throws(() => normalizeDigConfig({ command: "x", terminal: "iTerm" }), /terminal/);
   assert.throws(() => normalizeDigConfig({ command: "x", args: [1] }), /args/);
   assert.equal(normalizeDigConfig({ command: "x", enabled: false }), null);
+});
+
+test("a command may be an absolute path, a ./ path, or a bare name, and still not a slash, .., or shell syntax", () => {
+  const accepted = ["/opt/homebrew/bin/opencode", "/usr/local/bin/my-agent", "./bin/opencode", "my-agent", "bin/opencode", "OpenCode.exe"];
+  for (const command of accepted) {
+    assert.equal(COMMAND.test(command), true, command);
+    assert.equal(normalizeDigConfig({ command, directory: "/work" }, HOME).command, command);
+  }
+  const rejected = [
+    "", "/", "/opt/homebrew/bin/", "./", "./bin/", "bin/",
+    "..", "../bin/opencode", "/../bin/opencode", "foo/../opencode", "foo/../../bin/opencode", "foo/..",
+    "-rf", "--flag",
+    "my agent", "my\tagent", "my\nagent",
+    "a;b", "a|b", "a&b", "a$b", "a`b", "a(b", "a)b", "a<b", "a>b", "a'b", 'a"b', "a\\b", "a*b", "a?b", "a[b", "a]b", "a{b", "a}b", "a!b", "a~b", "a#b",
+  ];
+  for (const command of rejected) {
+    assert.equal(COMMAND.test(command), false, JSON.stringify(command));
+    assert.throws(() => normalizeDigConfig({ command }, HOME), /command/, JSON.stringify(command));
+  }
 });
 
 test("no file means no Dig; a broken file says what is wrong", async () => {

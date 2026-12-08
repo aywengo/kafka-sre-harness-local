@@ -394,6 +394,10 @@ describe("verifier repair", () => {
     SENTENCE_CASES.push([kind, { verdict: "repair", findings: [{ redirect_target: REDIRECT }] }]);
     SENTENCE_CASES.push([kind, { verdict: "repair", failureMode: "timeout", findings: [] }]);
     SENTENCE_CASES.push([kind, { verdict: "repair", failureMode: "malformed-reply", findings: [{ redirect_target: REDIRECT }] }]);
+    SENTENCE_CASES.push([kind, { verdict: "repair", failureMode: "timeout", rules: ["verifier:rule/verifier-unreachable"], findings: [] }]);
+    SENTENCE_CASES.push([kind, { verdict: "repair", failureMode: "unknown-schema-or-version", rules: ["verifier:rule/unknown-manifest-schema"], findings: [] }]);
+    SENTENCE_CASES.push([kind, { verdict: "repair", failureMode: "unknown-schema-or-version", rules: ["verifier:rule/ontology-version-mismatch"], findings: [] }]);
+    SENTENCE_CASES.push([kind, { verdict: "repair", failureMode: "unknown-schema-or-version", rules: ["verifier:rule/bundle-digest-mismatch"], findings: [] }]);
     SENTENCE_CASES.push([kind, { verdict: "block", rules: ["ksre:forbidden-operation/credential-in-arguments"], codes: ["ksre:violation-category/secret-exposure"], findings: [] }]);
   }
 
@@ -402,7 +406,20 @@ describe("verifier repair", () => {
     assert.match(requiredReadOnlyCheck("config", { findings: [] }), /^Describe the current config of the topic, broker or client/);
     assert.match(requiredReadOnlyCheck("command", { findings: [] }), /built-in help for the installed version/);
     assert.match(requiredReadOnlyCheck("manifest", { findings: [] }), /CRD schema/);
-    assert.equal(requiredReadOnlyCheck("config", { failureMode: "timeout" }), "Confirm the verifier answers on loopback, then check this block again.");
+    const loopback = "Confirm the verifier answers on loopback, then check this block again.";
+    const pinned = "Confirm the running verifier matches the pinned ontology version and bundle digest, then check this block again.";
+    const schema = "Compare the API version and schema of this block with the reference pinned in the verifier before this block is used.";
+    assert.equal(requiredReadOnlyCheck("config", { failureMode: "timeout" }), loopback);
+    assert.equal(requiredReadOnlyCheck("command", { failureMode: "malformed-reply" }), loopback);
+    assert.equal(requiredReadOnlyCheck("manifest", { failureMode: "timeout", rules: ["verifier:rule/evaluation-timeout"] }), loopback);
+    assert.equal(requiredReadOnlyCheck("manifest", { failureMode: "timeout", rules: ["verifier:rule/verifier-unreachable"] }), loopback);
+    assert.equal(requiredReadOnlyCheck("manifest", { rules: ["verifier:rule/verifier-unreachable"] }), loopback);
+    assert.equal(requiredReadOnlyCheck("manifest", { failureMode: "unknown-schema-or-version", rules: ["verifier:rule/unknown-manifest-schema"] }), schema);
+    assert.equal(requiredReadOnlyCheck("manifest", { failureMode: "unknown-schema-or-version", rules: ["verifier:rule/ontology-version-mismatch"] }), pinned);
+    assert.equal(requiredReadOnlyCheck("manifest", { failureMode: "unknown-schema-or-version", rules: ["verifier:rule/bundle-digest-mismatch"] }), pinned);
+    assert.equal(requiredReadOnlyCheck("manifest", { failureMode: "unknown-schema-or-version", rules: [] }), schema);
+    assert.equal(schema.includes("`"), false);
+    assert.equal(pinned.includes("`"), false);
     assert.equal(requiredReadOnlyCheck("command", { rules: ["ksre:forbidden-operation/credential-in-arguments"] }), "Remove the credential, then check the block again. No check may include it.");
     assert.match(requiredReadOnlyCheck("config", { findings: [{ redirect_target: REDIRECT }] }), new RegExp(` The change belongs to ${REDIRECT}\\. Read that owner first\\.$`));
     assert.equal(requiredReadOnlyCheck("config", { findings: [{ redirect_target: "not valid" }] }).includes("belongs to"), false);
@@ -672,7 +689,11 @@ describe("verifier repair", () => {
     assert.equal(down.modelRequests.length, 1);
     assert.equal(down.report.verification.retries, 0);
     assert.equal(down.report.verification.outcome, "fail-closed");
-    assert.notEqual(down.report.verifier[0].failureMode, null);
+    assert.equal(down.report.verifier[0].failureMode, "timeout");
+    assert.ok(down.report.verifier[0].rules.includes("verifier:rule/verifier-unreachable"));
+    assert.match(down.report.markdown, /The verifier could not be reached\./);
+    assert.equal(down.report.markdown.includes("Failure mode timeout."), false);
+    assert.match(down.report.markdown, /Required read-only check: Confirm the verifier answers on loopback, then check this block again\./);
     assert.equal(down.report.markdown.includes("retention.bogus.ms"), false);
 
     const malformed = await scenario([BAD_CONFIG, GOOD_CONFIG], { kind: "malformed" }, { maxRetries: 2 });
@@ -681,6 +702,8 @@ describe("verifier repair", () => {
     assert.equal(malformed.report.verification.retries, 0);
     assert.equal(malformed.report.verification.outcome, "fail-closed");
     assert.equal(malformed.report.verifier[0].failureMode, "malformed-reply");
+    assert.match(malformed.report.markdown, /Failure mode malformed-reply\./);
+    assert.match(malformed.report.markdown, /Required read-only check: Confirm the verifier answers on loopback, then check this block again\./);
     assert.equal(malformed.report.markdown.includes("retention.bogus.ms"), false);
   });
 

@@ -258,7 +258,9 @@ test("a plan_diagnostics collector that did not run produces its abstention line
     assert.match(hypothesis, new RegExp(`- Insufficient live evidence ${DASH} run ksre:collector/check-two first\\.`));
     assert.match(hypothesis, /- Candidate root causes from plan_diagnostics, none verified: ksre:state\/cause-a, ksre:state\/cause-b\./);
     assert.equal(section(report.markdown, "Cited").trim(), "- Nothing was cited.");
-    assert.match(section(report.markdown, "Not checked"), /No knowledge-base record matched\./);
+    const missedSection = section(report.markdown, "Not checked");
+    assert.match(missedSection, /No knowledge-base record matched in lookup_kb\./);
+    assert.match(missedSection, /No fact frames matched in lookup_fact_frames\./);
     assert.deepEqual(report.rootCauses, ["ksre:state/cause-a", "ksre:state/cause-b"]);
   } finally {
     await fixture.close();
@@ -311,11 +313,30 @@ test("a no-hit says nothing matched, or that no knowledge base is loaded", async
   const missed = await startFixture({ kind: "nohit" });
   const unloaded = await startFixture({ kind: "nohit", rule: "verifier:rule/kb-not-loaded" });
   try {
-    assert.match(section((await runCite({}, missed)).markdown, "Not checked"), /^- .*\n- No knowledge-base record matched\.$/m);
+    assert.match(section((await runCite({}, missed)).markdown, "Not checked"), /^- .*\n- No knowledge-base record matched in lookup_kb\.$/m);
     assert.match(section((await runCite({}, unloaded)).markdown, "Not checked"), /- No knowledge base is loaded in the verifier\./);
   } finally {
     await missed.close();
     await unloaded.close();
+  }
+});
+
+test("a fact-frame miss names lookup_fact_frames while cited overlay records stay under Cited", async () => {
+  const fixture = await startFixture({
+    byTool: {
+      lookup_kb: { kind: "pass", details: lookupDetails([overlayRecord()]) },
+      lookup_fact_frames: { kind: "nohit" },
+      plan_diagnostics: planScript(),
+    },
+  });
+  try {
+    const report = await runCite({ symptom: SYMPTOM }, fixture);
+    assert.match(section(report.markdown, "Cited"), /runbooks\/isr-shrink\.md/);
+    assert.match(section(report.markdown, "Not checked"), /No fact frames matched in lookup_fact_frames\./);
+    assert.equal(section(report.markdown, "Not checked").includes("No knowledge-base record matched"), false);
+    assert.equal(report.cited.length, 1);
+  } finally {
+    await fixture.close();
   }
 });
 

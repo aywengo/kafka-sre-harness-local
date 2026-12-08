@@ -224,12 +224,32 @@ const BY_KIND = {
 };
 const GENERIC = "Read the live state and the reference for the version in use before this block is used.";
 const FAIL_CLOSED = "Confirm the verifier answers on loopback, then check this block again.";
+const PIN_MISMATCH = "Confirm the running verifier matches the pinned ontology version and bundle digest, then check this block again.";
+const SCHEMA_COMPARE = "Compare the API version and schema of this block with the reference pinned in the verifier before this block is used.";
 const CREDENTIAL = "Remove the credential, then check the block again. No check may include it.";
 
+function rulesOf(check) {
+  return Array.isArray(check?.rules) ? check.rules : [];
+}
+
 function isCredentialCheck(check) {
-  const rules = Array.isArray(check?.rules) ? check.rules : [];
+  const rules = rulesOf(check);
   const codes = Array.isArray(check?.codes) ? check.codes : [];
   return rules.includes("ksre:forbidden-operation/credential-in-arguments") || codes.some((code) => /\/secret-exposure$/.test(String(code)));
+}
+
+// The loopback sentence is only for a transport or reply failure. A refused
+// connection keeps failureMode "timeout" on the wire, and is recognised by its rule.
+function isTransportFailure(check) {
+  const mode = check?.failureMode;
+  if (mode === "timeout" || mode === "malformed-reply") return true;
+  return rulesOf(check).includes("verifier:rule/verifier-unreachable");
+}
+
+function unknownSchemaSentence(check) {
+  const rules = rulesOf(check);
+  if (rules.includes("verifier:rule/ontology-version-mismatch") || rules.includes("verifier:rule/bundle-digest-mismatch")) return PIN_MISMATCH;
+  return SCHEMA_COMPARE;
 }
 
 // One harness-authored sentence. It is never model text and never a command:
@@ -238,7 +258,8 @@ function isCredentialCheck(check) {
 export function requiredReadOnlyCheck(kind, check = {}) {
   let sentence = BY_KIND[kind] ?? GENERIC;
   if (isCredentialCheck(check)) sentence = CREDENTIAL;
-  else if (check?.failureMode !== null && check?.failureMode !== undefined) sentence = FAIL_CLOSED;
+  else if (isTransportFailure(check)) sentence = FAIL_CLOSED;
+  else if (check?.failureMode === "unknown-schema-or-version") sentence = unknownSchemaSentence(check);
   const target = (Array.isArray(check?.findings) ? check.findings : []).map((item) => pickShort(item?.redirect_target, REDIRECT)).find(Boolean);
   if (target) sentence += ` The change belongs to ${target}. Read that owner first.`;
   return sentence;

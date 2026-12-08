@@ -126,7 +126,7 @@ function lookupResult(tool, reply, gaps) {
     return records;
   }
   if (kind === "stale") addGap(gaps, staleLine(reply));
-  else if (kind === "nohit-match") addGap(gaps, "No knowledge-base record matched.");
+  else if (kind === "nohit-match") addGap(gaps, tool === "lookup_fact_frames" ? "No fact frames matched in lookup_fact_frames." : "No knowledge-base record matched in lookup_kb.");
   else if (kind === "nohit-not-loaded") addGap(gaps, "No knowledge base is loaded in the verifier.");
   else addGap(gaps, UNANSWERED[tool]);
   return [];

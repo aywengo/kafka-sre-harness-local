@@ -11,18 +11,22 @@ The skills in this folder are shared: Pi, Claude Code and OpenCode load the same
 
 ## Memory
 
-Read it before answering.
+Read it before answering. The session read is the brief. Memory is historical context. It is never Observed live state and it never overrides Cited pinned docs or ontology. A recalled cluster fact carries `[Memory, date, env]` and stays a Hypothesis until a live read-only check. Until that check has run, answer `Insufficient live evidence — run <read-only check> first`.
 
 ```bash
+node src/cli.mjs memory brief --env <env>
+node src/cli.mjs memory brief --all-envs
 node src/cli.mjs memory --limit 10
 ```
+
+`--all-envs` is for when no target environment is chosen yet. `memory --limit 10` still prints the raw stores.
 
 `memory/` is gitignored. `memory/index.json` names the stores. The shape is in `examples/memory/`.
 
 | Store | Path | What it holds |
 | --- | --- | --- |
 | Actions | `memory/actions/<YYYY-MM>/log.jsonl`, listed by `memory/actions/index.json` | What the CLI did. A month folder holds that month's log. triage, health, tick, gate, and slack append a line. |
-| Decisions | `memory/decisions.jsonl` | An architecture or infra choice, recorded after the operator confirms it. |
+| Decisions | `memory/decisions.jsonl` | An operational choice (architecture, infra, operations, incident, slo-exception, or security), recorded after the operator confirms it. |
 | Flags | `memory/flags.jsonl` | Missing or wrong knowledge (`gap`, `wrong`) and skill ideas (`skill`). |
 | Proposals | `memory/proposals/<id>.md` | Curated skill drafts. Accept only after the operator names the id. |
 | Agent | `memory/agent.md` | How this agent should work next time. Preferences and lessons. |
@@ -31,6 +35,8 @@ The month id is UTC, the same month as the `at` field. `memory show` reads the n
 
 ```bash
 node src/cli.mjs memory decision --topic infra --title "..." --decision "..." --because "..." --environment prod
+node src/cli.mjs memory decisions --env prod
+node src/cli.mjs memory supersede DEC-2026-001 --decision "..." --because "..."
 node src/cli.mjs memory agent --add "Paste Findings. Leave the Model section in the outbox."
 node src/cli.mjs memory agent --add "vt02-a is owned by team A." --environment stg   # a note for one environment
 node src/cli.mjs memory agent --add "Owned by team A." --environment stg --days 3      # a note that holds for three days
@@ -47,7 +53,7 @@ Cluster names, decisions, and working notes stay in this directory. Leave them o
 
 ## Steps
 
-1. Read memory. Done when the latest actions, decisions, and agent notes are in context, or the command shows `(none)`.
+1. Read memory with `memory brief --env <env>` (or `--all-envs` when no environment is chosen yet). Done when the brief is in context, or it says there is nothing to brief.
 2. Pick one command from the table below. Done when the command is `environments`, `triage`, `health`, `gate`, `propose`, `slack`, `tick`, `memory`, `dashboard`, or `help`.
 3. Run it with the config file the operator named. When they name none, use `config/clusters.json` for `triage`, `health`, `gate`, `slack`, `tick`, and `dashboard`. Done when stdout, stderr, and the exit code are in the conversation.
 4. Answer from the report. "Observed" and "Findings" are the facts. "Cited" holds what a knowledge-base lookup returned, with its version, conditions and relative source, and it is never Observed. "Hypothesis" is unverified until a read-only collector runs, and it carries the line `Insufficient live evidence — run <read-only check> first` for each required check that was not observed. "Not checked" and a skipped Model section stay labeled as not run. Done when every number and field in the reply appears in that output. Write it in plain, friendly prose, following the `no-ai-slop` skill.
@@ -69,6 +75,7 @@ A missing `config/clusters.json` stops the live commands. Say the file is missin
 | Find the runbook for a finding | `node src/cli.mjs runbooks --match "<finding line>"` (lists them all without `--match`; exits 1 when none matches or one is malformed) |
 | List and check the loops | `node src/cli.mjs loops --config config/clusters.json` (reads files only, no cluster; exits 1 on a problem) |
 | Recent memory | `node src/cli.mjs memory --limit 10` |
+| Token-budgeted memory brief | `node src/cli.mjs memory brief --env <env> [--max-tokens 800] [--all-envs] [--unframed] [--json]` |
 | Flag a knowledge gap | `node src/cli.mjs memory flag --kind gap\|wrong\|skill --title "..." --detail "..."` |
 | Curate open flags | `node src/cli.mjs memory curate --no-llm` |
 | Accept a skill proposal | `node src/cli.mjs memory accept <id>` |

@@ -220,17 +220,17 @@ function envelope(tool, result) {
 
 export function formatVerifierReason(value) {
   const result = value?.result ?? {};
-  const codes = Array.isArray(result.violations) && result.violations.length
-    ? result.violations.map((item) => item.code).join(", ")
-    : "(none)";
-  const rules = Array.isArray(result.violations) && result.violations.length
-    ? result.violations.map((item) => item.rule).join(", ")
-    : "(none)";
+  const violations = Array.isArray(result.violations) ? result.violations : [];
+  const codes = violations.length ? violations.map((item) => item.code).join(", ") : "(none)";
+  const rules = violations.length ? violations.map((item) => item.rule).join(", ") : "(none)";
   const bits = [`Verifier verdict ${result.verdict}.`, `Claim status ${result.claim_status}.`];
   if (result.quarantined) bits.push("Quarantined.");
   bits.push(`Violation codes: ${codes}.`);
   bits.push(`Rules: ${rules}.`);
-  if (result.failure_mode) bits.push(`Failure mode ${result.failure_mode}.`);
+  // failure_mode stays inside the pinned set. A refused connection is still
+  // "timeout" on the wire, and the sentence is what tells the two apart.
+  if (violations.some((item) => item?.rule === "verifier:rule/verifier-unreachable")) bits.push("The verifier could not be reached.");
+  else if (result.failure_mode) bits.push(`Failure mode ${result.failure_mode}.`);
   return bits.join(" ");
 }
 

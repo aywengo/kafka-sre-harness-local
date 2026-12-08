@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { resourceLabel } from "./findings.mjs";
-import { redactSecrets } from "./memory.mjs";
+import { frameUntrustedMemory, redactSecrets } from "./memory.mjs";
 import { FRIENDLY_STYLE, tidyBriefText } from "./style.mjs";
 import { formatWarsaw, relativeAge } from "./time.mjs";
 
@@ -56,7 +56,7 @@ function loopLines(row, now, label = "") {
 }
 
 // What the model reads: every environment's loops, as the dashboard shows them.
-export function statePacket(loops, { now = new Date(), running = "" } = {}) {
+export function statePacket(loops, { now = new Date(), running = "", framed = false } = {}) {
   const byEnvironment = new Map();
   for (const row of loops) {
     if (!byEnvironment.has(row.environment)) byEnvironment.set(row.environment, []);
@@ -75,7 +75,12 @@ export function statePacket(loops, { now = new Date(), running = "" } = {}) {
     }
   }
   out.push("", "Write the briefing.");
-  return out.join("\n");
+  const text = out.join("\n");
+  if (!framed) return text;
+  // The findings quote text systems wrote. The instruction stays outside the block.
+  const instruction = "Write the briefing.";
+  const facts = text.endsWith(instruction) ? text.slice(0, -instruction.length).trimEnd() : text;
+  return `${frameUntrustedMemory(facts, { label: "state check findings" })}\n\n${instruction}`;
 }
 
 // A fingerprint of the state a briefing was written from. It leaves out the clock,

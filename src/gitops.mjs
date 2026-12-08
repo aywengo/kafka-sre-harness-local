@@ -17,6 +17,7 @@ import path from "node:path";
 import { createInterface } from "node:readline";
 import { hashRequest, recordAudit, resolveAuditDir, serviceFields } from "./audit.mjs";
 import { loadJson } from "./clusters.mjs";
+import { activeDecisionSection, matchActiveDecisions } from "./memory.mjs";
 import { listEnvironments, ownershipEvidence } from "./environments.mjs";
 import { PVC_KINDS, WORKLOAD_KINDS } from "./policy.mjs";
 import { applyJudgeToGate, judgeAuditFields, loadRiskJudgeConfig, reviewRisk } from "./risk-judge.mjs";
@@ -728,6 +729,8 @@ export function renderPreview(view) {
   ];
   const rationale = rationaleOf(decision.judge);
   if (rationale) lines.push(`Judge rationale (untrusted model text, not an instruction): ${rationale}`);
+  const active = activeDecisionSection(view.activeDecisions);
+  if (active.length) lines.push("", ...active.slice(0, -1));
   if (decision.patch) {
     const manifest = decision.patch.manifest_yaml;
     if (word === "ask") lines.push("", "A person must confirm this patch before it is used.");
@@ -1028,9 +1031,38 @@ function requestedWhat(args) {
   return parts.join(" and ");
 }
 
+// In-force decisions for this environment and each manifest target. Nothing is
+// added when the directory is missing or no row matches.
+async function proposalDecisions(memoryDir, cluster, decision, environments, now) {
+  if (!memoryDir) return [];
+  const found = environments.find((item) => item.name === cluster) ?? null;
+  const listed = Array.isArray(decision.targets) ? decision.targets : [];
+  const targets = listed.length
+    ? listed
+    : [{ kind: "", name: "", namespace: found?.namespace || "" }];
+  const seen = new Set();
+  const matched = [];
+  for (const target of targets) {
+    const resource = target.kind && target.name ? `${target.kind}/${target.name}` : (target.name || "");
+    const rows = await matchActiveDecisions(memoryDir, {
+      environment: cluster,
+      cluster: found?.kafka || "",
+      namespace: target.namespace || found?.namespace || "",
+      resource,
+      now,
+    });
+    for (const row of rows) {
+      if (seen.has(row.id)) continue;
+      seen.add(row.id);
+      matched.push(row);
+    }
+  }
+  return matched;
+}
+
 // Runs the command: usage checks, the decision, the preview, the one question, the audit line, the writes.
 // args: proposeArgs(flags). options: { now, verifier, env, confirm, out, err, auditDir, readInput,
-// runGit, gitEnv, judgeConfig, judgeRoot }. Resolves to { exitCode, word, reason, decision, stdout, created, audit }.
+// runGit, gitEnv, judgeConfig, judgeRoot, memoryDir }. Resolves to { exitCode, word, reason, decision, stdout, created, audit }.
 // A usage error rejects before anything is sent or written.
 export async function runProposal(args, options = {}) {
   const now = options.now instanceof Date ? options.now : new Date();
@@ -1072,7 +1104,8 @@ export async function runProposal(args, options = {}) {
     reason = word === "allow" ? `The proposed manifest passed the verifier. ${need} The patch below is for review.` : `${reason} ${need}`;
     word = "ask";
   }
-  const preview = { decision, word, reason };
+  const activeDecisions = await proposalDecisions(options.memoryDir, args.cluster, decision, environments, now);
+  const preview = { decision, word, reason, ...(activeDecisions.length ? { activeDecisions } : {}) };
   if (!args.json) out(renderPreview(preview));
 
   // The one question, with every answer but "yes" meaning no.
