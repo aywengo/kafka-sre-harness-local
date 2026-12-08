@@ -4,6 +4,7 @@ import path from "node:path";
 import { acceptId, decisionFields, ENV_NAME, hashRequest, INCIDENT_ID, newCorrelationId, recordAudit, resolveAuditDir } from "./audit.mjs";
 import { deliver } from "./channels.mjs";
 import { loadJson, resolveCluster } from "./clusters.mjs";
+import { formatIncidentList, listIncidentQuery, recordIncident } from "./incidents-memory.mjs";
 import { runConnect } from "./connect.mjs";
 import { tokenProvider } from "./disk.mjs";
 import { listenDashboard } from "./dashboard.mjs";
@@ -32,6 +33,7 @@ import {
   readNotes,
   showMemory,
   buildMemoryBrief,
+  frameUntrustedMemory,
 } from "./memory.mjs";
 import { resolveSchedules, runDue } from "./schedule.mjs";
 import { fileURLToPath } from "node:url";
@@ -65,8 +67,11 @@ function parseArgs(argv) {
       const key = token.slice(2);
       const next = rest[i + 1];
       const hasValue = next !== undefined && !next.startsWith("--");
-      // --alternative and --link may be repeated. Every other flag keeps the last value.
-      if (key === "alternative" || key === "link") {
+      // List flags may be repeated. Every other flag keeps the last value.
+      const repeated = key === "alternative" || key === "link" || key === "finding-key" || key === "resource"
+        || key === "symptom" || key === "ruled-out" || key === "decision-id" || key === "gitops-ref"
+        || key === "verified-check";
+      if (repeated) {
         if (!hasValue) flags[key] = true;
         else {
           const current = flags[key];
@@ -258,7 +263,25 @@ function flagText(flags, name) {
   const value = flags[name];
   if (value === undefined) return undefined;
   if (value === true) throw new Error(`--${name} needs a value.`);
+  if (Array.isArray(value)) return String(value[value.length - 1]);
   return String(value);
+}
+
+// Every --name on the command line, in order. Used where a flag is both a join
+// id (one value, last wins) and a list on incident record.
+function explicitFlagValues(name) {
+  const values = [];
+  const argv = process.argv.slice(2);
+  for (let i = 0; i < argv.length; i += 1) {
+    const token = argv[i];
+    if (token === "--") break;
+    if (token !== `--${name}`) continue;
+    const next = argv[i + 1];
+    if (next === undefined || next.startsWith("--")) throw new Error(`--${name} needs a value.`);
+    values.push(next);
+    i += 1;
+  }
+  return values;
 }
 
 function flagList(flags, name) {
@@ -343,6 +366,10 @@ function maxRetriesFlag(flags) {
 // and health only, first, before anything is read.
 function requireBareCite(flags) {
   if (flags.cite !== undefined && flags.cite !== true) throw new Error("--cite takes no value.");
+}
+
+function requireBare(flags, name) {
+  if (flags[name] !== undefined && flags[name] !== true) throw new Error(`--${name} takes no value.`);
 }
 
 // --cite asks the loopback verifier and puts overlay text (runbooks, memory
@@ -624,9 +651,17 @@ async function main() {
                       checks a Strimzi or Argo CD manifest with the verifier and prints it with a Git diff; it applies nothing and publishes nothing,
                       and --bundle or --repo/--branch make files or a local branch only when a person answers yes at the terminal;
                       the optional judge is read from config/verifier.json under the harness root, or under --root, as the launcher reads it
-  memory [show|brief|decisions|flag|curate|accept|dismiss|lint|decision|supersede|agent|notes] [--memory memory]
+  memory [show|brief|decisions|incidents|incident|flag|curate|accept|dismiss|lint|decision|supersede|agent|notes] [--memory memory]
   memory brief --env <env> [--max-tokens 800] [--all-envs] [--unframed] [--json]   reads local memory only; historical context, not a live cluster read
   memory decisions [--env <env>] [--status active|overdue|all] [--resource <name>] [--json]
+  memory incident record --id <inc_id> --env <env> --root-cause "..." [--cluster name]
+                      [--started-at ISO] [--resolved-at ISO] [--finding-key k] [--resource name]
+                      [--symptom text] [--ruled-out text] [--decision-id DEC-YYYY-NNN]
+                      [--gitops-ref ref] [--verified-check text] [--correlation-id cor_...]
+                      [--from-timeline] [--json]
+                      records one human-confirmed episode; repeat a list flag to append it
+  memory incidents [--env <env>] [--finding-key k] [--resource name] [--json] [--unframed]
+                      lists episodes; with --env, only that environment; --json and --unframed take no value
   memory decision --topic architecture|infra|operations|incident|slo-exception|security --title "..." --decision "..." --because "..."
                       [--environment e] [--status active|superseded|reverted|temporary] [--supersedes <id>]
                       [--cluster c] [--namespace n] [--resource r] [--revisit-by YYYY-MM-DD]
@@ -771,6 +806,57 @@ Real routes stay in config/clusters.json and config/schedules.json.
       process.stdout.write(flags.json ? `${JSON.stringify(rows, null, 2)}\n` : `${formatDecisionList(rows)}\n`);
       return;
     }
+    if (sub === "incidents") {
+      requireBare(flags, "json");
+      requireBare(flags, "unframed");
+      let environment;
+      if (flags.env !== undefined) {
+        environment = flagText(flags, "env");
+        if (acceptId(environment, ENV_NAME) !== environment) throw new Error("Environment was rejected.");
+      }
+      const findingKeys = flagList(flags, "finding-key");
+      const resources = flagList(flags, "resource");
+      if ((findingKeys.length || resources.length) && environment === undefined) {
+        throw new Error("memory incidents needs --env when --finding-key or --resource is set.");
+      }
+      const listed = await listIncidentQuery(dir, { environment, findingKeys, resources });
+      if (flags.json === true) {
+        process.stdout.write(`${JSON.stringify(listed.rows, null, 2)}\n`);
+        return;
+      }
+      const text = formatIncidentList(listed.rows, { scored: listed.scored });
+      const body = flags.unframed === true ? text : frameUntrustedMemory(text, { label: "incident episodes" });
+      process.stdout.write(body.endsWith("\n") ? body : `${body}\n`);
+      return;
+    }
+    if (sub === "incident") {
+      requireBare(flags, "json");
+      requireBare(flags, "from-timeline");
+      if (positionals[1] !== "record") throw new Error("memory incident record needs --id, --env, and --root-cause.");
+      if (flags.id === undefined || flags.env === undefined || flags["root-cause"] === undefined) {
+        throw new Error("memory incident record needs --id, --env, and --root-cause.");
+      }
+      const episode = await recordIncident(dir, {
+        id: flagText(flags, "id"),
+        at: flags.now === undefined ? undefined : flagText(flags, "now"),
+        environment: flagText(flags, "env"),
+        cluster: flags.cluster === undefined ? "" : flagText(flags, "cluster"),
+        started_at: flags["started-at"] === undefined ? "" : flagText(flags, "started-at"),
+        resolved_at: flags["resolved-at"] === undefined ? "" : flagText(flags, "resolved-at"),
+        finding_keys: flagList(flags, "finding-key"),
+        resources: flagList(flags, "resource"),
+        symptoms: flagList(flags, "symptom"),
+        ruled_out: flagList(flags, "ruled-out"),
+        decision_ids: flagList(flags, "decision-id"),
+        gitops_refs: flagList(flags, "gitops-ref"),
+        verified_checks: flagList(flags, "verified-check"),
+        correlation_ids: explicitFlagValues("correlation-id"),
+        root_cause: flagText(flags, "root-cause"),
+      }, { fromTimeline: flags["from-timeline"] === true });
+      if (flags.json === true) process.stdout.write(`${JSON.stringify(episode, null, 2)}\n`);
+      else process.stdout.write(`${episode.id} ${episode.at} ${episode.environment}: ${episode.root_cause}\n`);
+      return;
+    }
     if (sub === "action") {
       if (!flags.summary) throw new Error("memory action needs --summary.");
       const entry = await appendAction(dir, {
@@ -904,7 +990,7 @@ Real routes stay in config/clusters.json and config/schedules.json.
       process.stdout.write(`dismissed ${result.id}\n`);
       return;
     }
-    throw new Error(`Unknown memory command "${sub}". Try memory, memory brief, memory decisions, memory decision, memory supersede, memory flag, memory curate, memory accept, memory lint, or memory dismiss.`);
+    throw new Error(`Unknown memory command "${sub}". Try memory, memory brief, memory decisions, memory decision, memory incident record, memory incidents, memory supersede, memory flag, memory curate, memory accept, memory lint, or memory dismiss.`);
   }
 
   if (cmd === "dashboard") {

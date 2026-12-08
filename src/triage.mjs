@@ -6,6 +6,8 @@ import { checkParts, collectorId, KUBECTL_PARTS } from "./checks.mjs";
 import { collectCluster, collectObserved } from "./k8s.mjs";
 import { probeRegistry } from "./registry.mjs";
 import { summarizeWithRepair, TRIAGE_SYSTEM_PROMPT } from "./llm.mjs";
+import { findingKey, resourceLabel } from "./findings.mjs";
+import { matchPastIncidents } from "./incidents-memory.mjs";
 import { matchActiveDecisions } from "./memory.mjs";
 import { classifyPlaybook, findingsFrom, renderReport } from "./report.mjs";
 import { applyVerifierToReport, reviewVisibleText } from "./verifier-proposals.mjs";
@@ -241,6 +243,14 @@ export async function triage(incident, options) {
       now: options.now ?? new Date(),
     });
     if (active.length) report.activeDecisions = active;
+    // Same environment only. No directory, or no positive score, adds nothing,
+    // so a report with no episode stays byte for byte what it was.
+    const past = await matchPastIncidents(options.memoryDir, {
+      environment: scoped.name,
+      findingKeys: findings.map((line) => findingKey(line)),
+      resources: findings.map((line) => resourceLabel(line)),
+    });
+    if (past.length) report.pastIncidents = past;
   }
   report.markdown = renderReport(report);
   return report;

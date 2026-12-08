@@ -36,6 +36,8 @@ The month id is UTC, the same month as the `at` field. `memory show` reads the n
 ```bash
 node src/cli.mjs memory decision --topic infra --title "..." --decision "..." --because "..." --environment prod
 node src/cli.mjs memory decisions --env prod
+node src/cli.mjs memory incident record --id inc_demo.01 --env prod --root-cause "Broker disk filled."
+node src/cli.mjs memory incidents --env prod
 node src/cli.mjs memory supersede DEC-2026-001 --decision "..." --because "..."
 node src/cli.mjs memory agent --add "Paste Findings. Leave the Model section in the outbox."
 node src/cli.mjs memory agent --add "vt02-a is owned by team A." --environment stg   # a note for one environment
@@ -76,6 +78,8 @@ A missing `config/clusters.json` stops the live commands. Say the file is missin
 | List and check the loops | `node src/cli.mjs loops --config config/clusters.json` (reads files only, no cluster; exits 1 on a problem) |
 | Recent memory | `node src/cli.mjs memory --limit 10` |
 | Token-budgeted memory brief | `node src/cli.mjs memory brief --env <env> [--max-tokens 800] [--all-envs] [--unframed] [--json]` |
+| Record a confirmed incident episode | `node src/cli.mjs memory incident record --id <inc_id> --env <env> --root-cause "..."` (historical context; triage may show matches under Past incidents, which is not Observed) |
+| List incident episodes | `node src/cli.mjs memory incidents [--env <env>]` |
 | Flag a knowledge gap | `node src/cli.mjs memory flag --kind gap\|wrong\|skill --title "..." --detail "..."` |
 | Curate open flags | `node src/cli.mjs memory curate --no-llm` |
 | Accept a skill proposal | `node src/cli.mjs memory accept <id>` |

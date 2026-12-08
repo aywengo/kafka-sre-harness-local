@@ -2,19 +2,19 @@
 
 How the harness stores operational memory, decision records, action journals, daily summaries, and safety audit records on the local machine. Everything here stays under gitignored folders (`memory/`, `outbox/`, `.state/`, `runbooks/`) and runs offline by default.
 
-This document splits what already ships from what is still planned for `v0.2.0` (tracked in [issue #20](https://github.com/aywengo/kafka-sre-harness-local/issues/20)). Operational decision status, active-decision surfacing, the journal timeline, and overdue temporary decisions in the daily journal are in place. Incident episodes and SQLite recall are not built yet.
+This document splits what already ships from what is still planned for `v0.2.0` (tracked in [issue #20](https://github.com/aywengo/kafka-sre-harness-local/issues/20)). Operational decision status, active-decision surfacing, the journal timeline, overdue temporary decisions in the daily journal, and human-confirmed incident episodes are in place. SQLite recall is not built yet.
 
 ## What ships today (`v0.1.0`) vs. planned (`v0.2.0`)
 
 | Area | Ships in `v0.1.0` | Planned for `v0.2.0` (`#20`) |
 | --- | --- | --- |
-| Operational decisions | Append-only `memory/decisions.jsonl` with `id` `DEC-YYYY-NNN`, `status` (`active`, `superseded`, `reverted`, `temporary`), `supersedes`, topics `architecture`, `infra`, `operations`, `incident`, `slo-exception`, and `security`, and optional `scope`, `revisit_by`, `alternatives_rejected`, `rollback_trigger`, and `links`. A v0.1.0 row with no `id` reads as `legacy-<n>` and as active. In-force rows surface in triage and before `propose`. A day's journal lists overdue temporary decisions when `revisit_by` is on or before that Warsaw day. | `expires_at` stays later. Incident episodes and SQLite recall stay later. |
+| Operational decisions | Append-only `memory/decisions.jsonl` with `id` `DEC-YYYY-NNN`, `status` (`active`, `superseded`, `reverted`, `temporary`), `supersedes`, topics `architecture`, `infra`, `operations`, `incident`, `slo-exception`, and `security`, and optional `scope`, `revisit_by`, `alternatives_rejected`, `rollback_trigger`, and `links`. A v0.1.0 row with no `id` reads as `legacy-<n>` and as active. In-force rows surface in triage and before `propose`. A day's journal lists overdue temporary decisions when `revisit_by` is on or before that Warsaw day. | `expires_at` stays later. SQLite recall stays later. |
 | Action log | UTC month shards in `memory/actions/YYYY-MM/log.jsonl` and `memory/actions/index.json` recording `triage`, `health`, `tick`, `gate`, `slack`, `alert`, and `verifier-repair` rows. | Shared `correlation_id` and optional `incident_id` linking `memory/actions/` with `outbox/audit/`, plus optional `actor`, `target`, `outcome`, and `post_check_ref`. |
 | Audit log | Append-only hash-only `outbox/audit/YYYY-MM.jsonl` (enums, `safeId` ids, timestamps, SHA-256 request hashes, zero free text). | Add `safeId`-validated `correlation_id` and optional `incident_id` while keeping the zero-free-text invariant unchanged. |
 | Notes and acknowledgements | `memory/agent.md`, lifecycle events in `memory/notes.jsonl` (`open`, `expired`, `archived`, `promoted`), `memory/acks.jsonl` (1 to 30 days, default 7), and hash-checked `memory/digests.json`. | Deterministic, env-scoped, token-capped `memory brief --env <env>` wrapped in untrusted-data delimiters, replacing raw six-file session bootstrap. |
 | Skill promotion and overlay | `memory flag`, `memory curate`, `memory accept <id>`, `memory dismiss <id>`; `.state/verifier-overlay/` stages `runbooks/` and listed `overlay.skills` (`src/verifier-overlay.mjs`). | Blocking `kafka-sre-verifier-mcp` check in `memory accept`, draft findings in `memory curate`, and `node src/cli.mjs memory lint` over custom `skills/` and `runbooks/`. |
-| Daily journals and timelines | Daily Europe/Warsaw rollups in `outbox/journal/YYYY-MM-DD/` (`src/journal.mjs`), including `## Overdue temporary decisions` when a temporary decision is overdue for that day. `node src/cli.mjs journal timeline` (`src/timeline.mjs`) stitches actions, decisions, acknowledgements, notes, and linked audit verdicts. | Incident episode files are not part of the timeline. |
-| Incident recall | None. | Human-confirmed `memory/incidents/` matched on `findingKey`/`resourceLabel`, plus rebuildable local SQLite FTS5 index `.state/memory-index.sqlite` behind `memory recall`. |
+| Daily journals and timelines | Daily Europe/Warsaw rollups in `outbox/journal/YYYY-MM-DD/` (`src/journal.mjs`), including `## Overdue temporary decisions` when a temporary decision is overdue for that day. `node src/cli.mjs journal timeline` (`src/timeline.mjs`) stitches actions, decisions, acknowledgements, notes, and linked audit verdicts. | Episode files stay a separate store and are not part of the timeline. SQLite recall stays later. |
+| Incident recall | Human-confirmed episodes in `memory/incidents/<YYYY-MM>/<id>.json` and `<id>.md`, written by `memory incident record` and matched in triage on `findingKey` and `resourceLabel` within one environment. | Rebuildable local SQLite FTS5 index `.state/memory-index.sqlite` behind `memory recall`. |
 | Concurrent writes | Fixed `${file}.tmp` rename in `src/memory.mjs` and direct `writeFile` in `addAgentNote`; loop lock in `src/lock.mjs` covers cluster loops only. | Unique temp filenames (`pid` + UUID) and lock coordination via `src/lock.mjs` for concurrent `dashboard`, `tick`, and CLI memory writes. |
 
 ## Why SRE memory needs four layers
@@ -30,7 +30,7 @@ Putting free-text incident notes inside the audit log would leak cluster secrets
 
 ## Architecture and data flow
 
-Green boxes and solid edges exist in `v0.1.0`. Amber dashed boxes and dashed edges are planned for `v0.2.0` (`#20`).
+Green boxes and solid edges are in place. Amber dashed boxes and dashed edges are still planned for `v0.2.0` (`#20`). SQLite recall stays planned. Incident episodes are in place.
 
 ```mermaid
 flowchart TD
@@ -50,7 +50,7 @@ flowchart TD
         acks["memory/acks.jsonl"]
         notes["memory/agent.md and memory/notes.jsonl"]
         flags["memory/flags.jsonl and memory/proposals/"]
-        incidents["memory/incidents/ (v0.2.0)"]
+        incidents["memory/incidents/"]
     end
 
     subgraph DERIVED["Derived local views and indexes"]
@@ -74,7 +74,7 @@ flowchart TD
     cli -->|"ack / unack"| acks
     cli -->|"memory agent / notes"| notes
     cli -->|"memory flag / curate"| flags
-    cli -.->|"memory incident record (v0.2.0)"| incidents
+    cli -->|"memory incident record"| incidents
     actions -.->|"correlation_id and incident_id (v0.2.0)"| auditlog
 
     actions --> journal
@@ -109,8 +109,8 @@ flowchart TD
 
     classDef built fill:#e0f5ec,stroke:#0e9f6e,color:#0b3d2e
     classDef planned fill:#fff4d6,stroke:#d9a400,stroke-dasharray:5 3,color:#4a3800
-    class cli,chat,gate,auditlog,actions,decisions,acks,notes,flags,journal,timeline,overlay,mcp,skills built
-    class incidents,fts,brief planned
+    class cli,chat,gate,auditlog,actions,decisions,acks,notes,flags,incidents,journal,timeline,overlay,mcp,skills built
+    class fts,brief planned
 ```
 
 ## Separation of concerns and hygiene matrix
@@ -126,7 +126,7 @@ Every file under `memory/`, `outbox/`, `.state/`, and `runbooks/` is gitignored 
 | `memory/agent.md` and `memory/notes.jsonl` | `v0.1.0` | Canonical working notes | Notes append to `agent.md` (except explicit dashboard Tidy apply); lifecycle events (`archive`, `restore`, `promote`) append to `notes.jsonl` | `redactSecrets()` capped at `MAX_FREE_TEXT` (2000 chars); environment validated by regex | Holds dated working notes (`open`, `expired`, `archived`, `promoted`), optionally scoped to one environment and an `until=YYYY-MM-DD` Warsaw end day. Never stores secrets or unreviewed shell commands. |
 | `memory/flags.jsonl` and `memory/proposals/` | `v0.1.0` (verifier gate in `v0.2.0`) | Canonical skill intake | Flags rewritten on status transitions (`open`, `proposed`, `accepted`, `dismissed`); dismissed proposals move to `proposals/dismissed/` | `scrub()` on titles, `redactSecrets()` up to 2000 chars on details | Holds `gap`, `wrong`, and `skill` flags and draft skill files until operator-approved promotion to `skills/<name>/SKILL.md`. Cannot overwrite `PROTECTED_SKILLS`. |
 | `memory/digests.json` | `v0.1.0` | Derived model cache | Atomic rewrite per environment | `redactSecrets()` + `tidyBriefText()`, 1500-char cap | Holds per-environment model digests tagged with `digestSourceHash` over decisions and notes; ignored as soon as source records change. |
-| `memory/incidents/` | Planned `v0.2.0` | Canonical episodic log | Append-only or one file per confirmed incident | `scrub()` / `redactSecrets()` on all text fields | Holds human-confirmed incident episodes (`finding_keys`, `resources`, `root_cause`, `ruled_out`, proposal/PR link, verified checks). Never written silently by a model. |
+| `memory/incidents/` | In place | Canonical episodic log | One JSON file and one Markdown file per confirmed incident, replaced together under the memory lock | A text value is stored only when `scrubText` leaves it unchanged. A value that would change, or that is over its length bound, is rejected and is not truncated. | Holds human-confirmed incident episodes (`finding_keys`, `resources`, `root_cause`, `ruled_out`, decision ids, GitOps refs, verified checks, correlation ids). Never written silently by a model. |
 | `.state/memory-index.sqlite` | Planned `v0.2.0` | Derived lexical index | Rebuildable from scratch from `memory/` and `outbox/journal/` | Indexes only already-scrubbed local files; `0700`/`0600` | Holds SQLite FTS5 tables for fast offline lexical search with exact filters. Deleting it loses no source data. |
 | `outbox/journal/YYYY-MM-DD/` | `v0.1.0` (timelines in `v0.2.0`) | Derived daily rollups and timelines | Atomic rewrite when `fingerprint(facts)` changes; frozen after midnight close | Built from scrubbed reports and memory files; never committed | Holds per-environment and all-environment daily Markdown files plus auto-briefs (`briefs/`), and in `v0.2.0` on-demand chronological incident timelines. See [The journal](journal.md). |
 
@@ -141,7 +141,7 @@ The harness sorts every claim in a report or interactive reply under four labels
 
 Memory belongs to none of the first two categories. A note, decision, acknowledgement, or past incident episode is historical context recorded in an earlier session. It is never `Observed` live cluster state, and it never overrides `Cited` pinned docs, ontology rules, or a live read-only tool result. When a historical memory record conflicts with a live check, the live check wins and the discrepancy is stated.
 
-`memory brief` is the session read for these isolation rules (`#20`). Decision status is applied when a brief, triage, or proposal is read: in-force rows are active or temporary, a later row can supersede an earlier id without editing it, and a temporary row past its revisit day is overdue. Incident episodes and SQLite recall stay later. `memory recall` is not this command.
+`memory brief` is the session read for these isolation rules (`#20`). Decision status is applied when a brief, triage, or proposal is read: in-force rows are active or temporary, a later row can supersede an earlier id without editing it, and a temporary row past its revisit day is overdue. Incident episodes are recorded with `memory incident record` and matched during triage as historical context. SQLite recall stays later. `memory recall` is not this command.
 
 - **Explicit memory tagging**: a cluster fact recalled from `memory/` carries `[Memory, YYYY-MM-DD, env]`, or `[Memory, YYYY-MM-DD, global]` when the record names no environment. The date is that record's own timestamp in Europe/Warsaw. It sits under Hypothesis until a live read-only check. Until that check has run, the reply uses `Insufficient live evidence — run <read-only check> first`. Memory is never Observed live state and it never overrides Cited pinned docs or ontology.
 - **Strict per-environment isolation by default**: `memory brief --env prod` includes records for `prod` and records whose environment is empty (tagged global). A record tagged `dev`, `stg`, or any other named environment is absent. `--all-envs` is the only way to include other named environments, and each record keeps its own env tag. Acknowledgements have no global scope. Triage packets are unchanged.
@@ -212,27 +212,42 @@ Planned `v0.2.0` linkage (`#20`):
 - **Shared correlation IDs without breaking audit hygiene**: stamp related `triage`, `health`, `tick`, `gate`, `verifier`, and `propose` events with a shared `correlation_id` (for example `cor_0123456789abcdef`) and an optional `incident_id` (for example `inc_demo.042`) in both `memory/actions/YYYY-MM/log.jsonl` and `outbox/audit/YYYY-MM.jsonl`.
 - **Zero-free-text audit guarantee preserved**: in `src/audit.mjs`, both `correlation_id` and `incident_id` are validated by `safeId` against a closed prefix/character regex, bounded length, `looksOpaque` rejection, synthetic-marker and PEM-header checks, and `scrubText(value) === value`. Any invalid value becomes `null` and adds the field name to `withheld`. No command, path, manifest, or operator free text enters `outbox/audit/`.
 - **Structured action fields**: `memory/actions/YYYY-MM/log.jsonl` gains optional `actor` (`agent` | `operator` | `cron`), `target` (`{ cluster, namespace, resource }`), `outcome` (short scrubbed status such as `resolved`, `unchanged`, `blocked`, `proposed`), and `post_check_ref` (relative path to the follow-up read-only report in `outbox/` that verified the state after an action).
-- **Deterministic chronological timelines**: `node src/cli.mjs journal timeline --incident <id>` and `node src/cli.mjs journal timeline --since <6h|24h|7d|ISO>` merge rows from `memory/actions/`, `memory/decisions.jsonl`, `memory/acks.jsonl`, `memory/agent.md` + `memory/notes.jsonl`, and linked verdict fields from `outbox/audit/` (only the fields already stored there: timestamp, `event`, `tool`, `final_verdict`, `verifier.verdict`, `operator.decision`, `request_hash`, and `correlation_id`). `journal timeline` is a read-only viewer over those files. The write gate and hooks still never read `outbox/audit/`. The output is a deterministic Markdown timeline for shift handoffs and blameless postmortems, with no model required. Incident episode files and SQLite recall are not this command.
+- **Deterministic chronological timelines**: `node src/cli.mjs journal timeline --incident <id>` and `node src/cli.mjs journal timeline --since <6h|24h|7d|ISO>` merge rows from `memory/actions/`, `memory/decisions.jsonl`, `memory/acks.jsonl`, `memory/agent.md` + `memory/notes.jsonl`, and linked verdict fields from `outbox/audit/` (only the fields already stored there: timestamp, `event`, `tool`, `final_verdict`, `verifier.verdict`, `operator.decision`, `request_hash`, and `correlation_id`). `journal timeline` is a read-only viewer over those files. The write gate and hooks still never read `outbox/audit/`. The output is a deterministic Markdown timeline for shift handoffs and blameless postmortems, with no model required. Incident episode files are a separate store (`memory incident record`). SQLite recall is not this command.
 
-## Episodic Incident Memory and Deterministic Local Recall (`v0.2.0`)
+## Episodic incident memory and deterministic local recall
 
 Daily journals capture one calendar day at a time. When the same connector failure, CrashLoopBackOff, or disk pressure returns weeks later, an operator wants to know what caused it last time, what was already ruled out, and which read-only checks confirmed the fix.
 
-### Structured incident episodes (`memory/incidents/`, `v0.2.0`)
+### Structured incident episodes (`memory/incidents/`)
 
-A human-confirmed workflow (`node src/cli.mjs memory incident record`) stores compact, scrubbed incident episodes under `memory/incidents/`:
+A human-confirmed command stores one episode as both `memory/incidents/<YYYY-MM>/<id>.json` and `memory/incidents/<YYYY-MM>/<id>.md`. The month is the UTC month of `at`. The two files are written together under the memory lock. A failed write leaves neither file. The id is the operator's (`inc_...` via `acceptId` and `INCIDENT_ID`). The command does not generate one.
 
-- `id`, `env`, `cluster`, `resolved_at`
-- `finding_keys[]`: normalized keys produced by `findingKey()` in `src/findings.mjs` (resource plus normalized cause, stripping task IDs, UUIDs, and long numbers so recurring failures match stably)
-- `resources[]`: labels produced by `resourceLabel()` in `src/findings.mjs` (for example `orders-sink (west-connect)` or `demo-broker-0`)
-- `root_cause`: concise operator-confirmed cause
-- `ruled_out[]`: hypotheses checked and disproved during triage
-- `gitops_pr_or_proposal`: PR link or proposal hash if a manifest change resolved it
-- `verified_checks[]`: read-only checks that confirmed recovery
+```bash
+node src/cli.mjs memory incident record --id inc_demo.01 --env prod --root-cause "Broker disk filled."
+node src/cli.mjs memory incidents --env prod
+```
 
-During `triage` and interactive sessions, active findings are matched deterministically on `findingKey` first and `resourceLabel` second within the same environment. At most the top 1 to 3 matches are surfaced, always labeled `Past incident (historical)` and never treated as live root cause.
+Fields:
 
-### Rebuildable lexical recall (`memory recall`, `v0.2.0`)
+- `id`, `at` (ISO time, default now), `environment` (required), `cluster`
+- `started_at`, `resolved_at`
+- `finding_keys[]`: keys in the `findingKey()` shape from `src/findings.mjs` (`resource|kind|cause`), at most 16, each at most 200 characters
+- `resources[]`: labels in the `resourceLabel()` shape (for example `orders-sink (west-connect)` or `demo-broker-0`), same bounds
+- `symptoms[]`: at most 8, each at most 200 characters
+- `root_cause`: operator-confirmed cause, at most 400 characters
+- `ruled_out[]`: hypotheses checked and disproved, at most 16, each at most 200 characters
+- `decision_ids[]`: each `DEC-YYYY-NNN`, at most 8
+- `gitops_refs[]`: short strings, at most 8, each at most 200 characters
+- `verified_checks[]`: read-only checks that confirmed recovery, at most 16, each at most 200 characters
+- `correlation_ids[]`: each must pass `acceptId` with `CORRELATION_ID`, at most 16
+
+A text value is kept only when `scrubText` leaves it unchanged. If a supplied value would change under that scrub, holds a credential shape, contains a newline, or is longer than its bound, the command is rejected and nothing is written. A secret is not stored as a shortened prefix. `resolved_at` cannot be earlier than `started_at`. Repeatable flags append. `--from-timeline` reads `memory/actions` for rows with this incident id and the same environment, and adds their `correlation_id` values and target resource labels. It does not read `outbox/audit`, and it does not copy summaries. `memory incidents` frames its text list as untrusted memory. `--json` prints the records alone. `--unframed` prints the same text without the frame. Both flags are bare.
+
+`memory incidents --env prod` lists only `prod`. Another environment is left out.
+
+During `triage`, findings are matched with `matchPastIncidents` inside that environment only. An exact `finding_key` scores +10, an exact resource scores +4, and a shared kind segment on two unequal keys scores +1 once. The kind segment is the middle field of `resource|kind|cause`. Only a score above 0 is kept. Ties break by `resolved_at` descending, then `id` ascending. The default limit is 3. When at least one row matches, triage prints `Past incidents (historical — verify live)`. That section is historical context. It is not labeled Observed and it is not the live root cause. No `memory/incidents/` directory, or no match, leaves the triage report unchanged.
+
+### Rebuildable lexical recall (`memory recall`, still planned)
 
 Plain Markdown and JSONL files under `memory/` stay the sole canonical, human-editable source of truth. For queries across months of decisions, incidents, notes, actions, and daily journals, `v0.2.0` adds a disposable SQLite FTS5 index at `.state/memory-index.sqlite`, queried via:
 
