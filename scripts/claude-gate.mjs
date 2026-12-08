@@ -54,6 +54,7 @@ async function writeAudit(event, audited) {
         ...placed,
         gate: { ...placed.gate, action: gated.decision?.action ?? gated.action },
         verifier: verifierFailed ? audit.failedReviewFields() : audit.reviewFields(review),
+        service: audit.serviceFields(review),
         finalVerdict: verifierBlocked ? "block" : (gated.decision?.action ?? gated.action),
         operator: final.action === "ask" ? "asked" : "not-asked",
       };
@@ -82,6 +83,7 @@ try {
   if ((result.action === "allow" || result.action === "ask") && typeof event.tool_input?.command === "string") {
     try {
       review = await verifyGatedCommand(event.tool_input.command, { gateContext: "tool-execution" });
+      if (review.service?.stale) process.stderr.write("verifier: the service that answered is not the pinned release\n");
       if (review.checked && !review.execute) result = { action: "block", reason: review.reason, verifier: true };
     } catch {
       verifierFailed = true;

@@ -1,7 +1,7 @@
 import { readFile } from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { decisionFields, failedReviewFields, hashRequest, hashToolCall, recordAudit, resolveAuditDir, reviewFields } from "../../src/audit.mjs";
+import { decisionFields, failedReviewFields, hashRequest, hashToolCall, recordAudit, resolveAuditDir, reviewFields, serviceFields } from "../../src/audit.mjs";
 import { enforceShell, enforceTool, listEnvironments } from "../../src/environments.mjs";
 import { verifyGatedCommand } from "../../src/verifier-execution.mjs";
 import { appendAction } from "../../src/memory.mjs";
@@ -196,6 +196,7 @@ export default function writeGate(pi, options = {}) {
         ...placed,
         gate: { ...placed.gate, action: original.action },
         verifier: failed ? failedReviewFields() : reviewFields(review),
+        service: serviceFields(review),
         finalVerdict: final.action,
         operator,
       }, now());

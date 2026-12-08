@@ -2,7 +2,7 @@ import { constants } from "node:fs";
 import { access, chmod, lstat, mkdir, mkdtemp, readFile, readdir, realpath, stat, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { isDeepStrictEqual } from "node:util";
-import { decisionFields, failedReviewFields, hashRequest, recordAudit, reviewFields } from "./audit.mjs";
+import { decisionFields, failedReviewFields, hashRequest, recordAudit, reviewFields, serviceFields } from "./audit.mjs";
 import { shellQuote } from "./dig.mjs";
 import { enforceArgv, listEnvironments } from "./environments.mjs";
 import { verifyGatedCommand } from "./verifier-execution.mjs";
@@ -157,6 +157,7 @@ async function auditArgv(dir, argv, result, { decision, review, failed = false }
       ...placed,
       gate: { ...placed.gate, action: decision?.action ?? (result.source === "gate" ? result.word : null) },
       verifier: failed ? failedReviewFields() : reviewFields(review),
+      service: serviceFields(failed ? null : review),
       finalVerdict: result.word,
       operator: "not-asked",
     }, now);

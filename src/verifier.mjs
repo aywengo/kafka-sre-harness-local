@@ -109,6 +109,7 @@ export const STATIC = {
   "evaluation-timeout": "The verifier did not answer in time.",
   "verifier-unreachable": "The verifier could not be reached.",
   "ontology-version-mismatch": "The verifier ontology is not the pinned 0.3.x commit.",
+  "stale-service": "The verifier that answered is not the pinned release.",
   "bundle-digest-mismatch": "The verifier bundle digest is not the pinned digest.",
   "credential-in-arguments": "Credential-shaped material was not sent to the verifier.",
   "unknown-tool": "The verifier has no such tool.",
@@ -123,6 +124,7 @@ const FAILURE_KIND = {
   timeout: { failureMode: "timeout", rule: "evaluation-timeout", category: "ksre:violation-category/verifier-failure" },
   unreachable: { failureMode: "timeout", rule: "verifier-unreachable", category: "ksre:violation-category/verifier-failure" },
   version: { failureMode: "unknown-schema-or-version", rule: "ontology-version-mismatch", category: "ksre:violation-category/unknown-schema-or-version" },
+  stale: { failureMode: "unknown-schema-or-version", rule: "stale-service", category: "ksre:violation-category/unknown-schema-or-version" },
   digest: { failureMode: "unknown-schema-or-version", rule: "bundle-digest-mismatch", category: "ksre:violation-category/unknown-schema-or-version" },
 };
 
@@ -261,20 +263,39 @@ export function permitsExecution(value) {
     && value.grants_write_authority === false;
 }
 
+const RELEASE_TAG = /^v0\.3\.\d+$/;
+
+// What the process that answered actually said it was. Null when the body had
+// no ontology object. This is not the configured verifier pin: the same ontology
+// commit and digest are published as an unreleased commit and as v0.3.0, so
+// pin_status and release_tag are the identity that distinguishes them. stale is
+// true unless that identity is the configured release.
+export function serviceIdentity(ontology) {
+  if (!ontology || typeof ontology !== "object" || Array.isArray(ontology)) return null;
+  const status = ontology.pin_status === "release" || ontology.pin_status === "unreleased-commit" ? ontology.pin_status : null;
+  const tag = typeof ontology.release_tag === "string" && RELEASE_TAG.test(ontology.release_tag) ? ontology.release_tag : null;
+  return { pin_status: status, release_tag: tag, stale: !(status === "release" && tag === ONTOLOGY_PIN.release_tag) };
+}
+
 function pinProblem(ontology) {
   if (!ontology || typeof ontology !== "object" || Array.isArray(ontology)) return "version";
   if (ontology.package !== "ksre") return "version";
   if (!isOntologyLine(ontology.version)) return "version";
   if (ontology.git_commit !== ONTOLOGY_PIN.git_commit) return "version";
   if (ontology.bundle_digest !== ONTOLOGY_PIN.bundle_digest) return "digest";
+  // The commit and the digest are the same on the unreleased pin and on v0.3.0.
+  // A decision is accepted only from the published release. The older status is
+  // a stale service, not a match.
   if (ontology.pin_status === "unreleased-commit") {
     if (!Object.hasOwn(ontology, "release_tag") || ontology.release_tag !== null) return "version";
-  } else if (ontology.pin_status === "release") {
-    if (typeof ontology.release_tag !== "string" || ontology.release_tag === "") return "version";
-  } else {
-    return "version";
+    return "stale";
   }
-  return null;
+  if (ontology.pin_status === "release") {
+    if (typeof ontology.release_tag !== "string" || ontology.release_tag === "") return "version";
+    if (ontology.release_tag !== ONTOLOGY_PIN.release_tag) return "stale";
+    return null;
+  }
+  return "version";
 }
 
 function violationOk(item) {
@@ -686,6 +707,10 @@ async function callOnce(tool, args, options) {
   if (Buffer.byteLength(payload) > MAX_BODY_BYTES) return { envelope: failClosed(tool, gateContext, "malformed"), sent: false };
   const fetchImpl = options.fetchImpl ?? globalThis.fetch;
   const endpoint = new URL(routeFor(tool), base);
+  // sent is an attempted HTTP call. A fetch exception still counts, including a
+  // timeout and a port where nothing is listening. It does not show that a
+  // service received the request. A refusal earlier in this function leaves
+  // sent false and never reaches here.
   let response;
   try {
     response = await fetchImpl(endpoint, {
@@ -715,10 +740,11 @@ async function callOnce(tool, args, options) {
   }
   // A pass is accepted only on HTTP 200. Any other status fails closed, even
   // when the body parses as a pass envelope.
+  const service = serviceIdentity(parsed?.ontology);
   if (response.status !== 200) {
-    return { envelope: failClosed(tool, gateContext, "malformed"), sent: true, request: body, status: response.status };
+    return { envelope: failClosed(tool, gateContext, "malformed"), sent: true, request: body, status: response.status, service };
   }
-  return { envelope: settleReply(tool, gateContext, parsed, body), sent: true, request: body, status: response.status };
+  return { envelope: settleReply(tool, gateContext, parsed, body), sent: true, request: body, status: response.status, service };
 }
 
 export function canonicalJson(value) {

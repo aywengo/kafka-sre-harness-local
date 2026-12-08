@@ -53,19 +53,22 @@ One JSON object per line, in this order. Schema version 1.
 | `request_hash` | `sha256:` and 64 hex digits |
 | `environment` | the environment names the decision was placed in, joined with `, `, or `null` |
 | `environment_matched` | `true` when an environment matched the target, `false` when none did and every configured one was considered, `null` when there is none |
-| `collectors` | the read-only parts a report run executed, as `harness:collector/<part>`, at most 50, `[]` when none |
+| `collectors` | the read-only parts whose own reads answered, as `harness:collector/<part>`, at most 50, `[]` when none. A part that failed is not listed |
 | `gate` | `action` (`allow`, `ask`, `deny`, `redirect`, `block` or `null`), `action_class` (`read`, `write`, `destructive` or `null`), `trust` (`read-only`, `ask`, `allow-all` or `null`), `ownership` (`fresh`, `stale`, `missing` or `null`), `redirect_invariant` (an id such as `ksre:ownership-invariant/R3`, or `null`) |
-| `verifier` | `called`, `tool`, `verdict` (`pass`, `repair`, `block`, `escalate` or `null`), `claim_status` (`observed`, `cited`, `unverified` or `null`), `codes`, `rules` (ids, at most 12 each), `failure_mode` (`unknown-schema-or-version`, `malformed-reply`, `timeout` or `null`) |
+| `verifier` | `called` (an HTTP call was attempted; a transport error still counts, and it does not show that a service received the request), `reviewed` (a verifier decision was made, including a local refusal that sent nothing), `tool`, `verdict` (`pass`, `repair`, `block`, `escalate` or `null`), `claim_status` (`observed`, `cited`, `unverified` or `null`), `codes`, `rules` (ids, at most 12 each), `failure_mode` (`unknown-schema-or-version`, `malformed-reply`, `timeout` or `null`) |
 | `judge` | `enabled`, `called`, `status` (one of the nine `details.judge.status` words of the verifier contract, or `null`) and `verdict` (`pass`, `warn`, `escalate` or `null`). With no judge, `{ "enabled": false, "called": false, "status": null, "verdict": null }` |
 | `ontology` | `version` and `bundle_digest` of the pinned ontology |
-| `verifier_commit` | the pinned verifier commit |
+| `verifier_commit` | the verifier commit this harness is configured to use. It is not read from the process that answered |
+| `service` | the ontology identity the service returned: `pin_status` (`release`, `unreleased-commit` or `null`), `release_tag` (a `v0.3.x` tag or `null`) and `stale` (`true` when that identity is not the configured release). All three are empty when no reply was parsed. This is not `verifier_commit` |
 | `final_verdict` | the gate word the caller acted on after the verifier, or `null` for a report |
 | `operator` | `decision`: `approved`, `rejected`, `asked` or `not-asked` |
 | `withheld` | the names of the fields whose value failed its check, `[]` normally |
 
 `unverified` is a claim status. It is never a verdict and never a gate word. The gate has five words and the record holds no sixth.
 
-`verifier.called` is true when the verifier step checked the command, including a refusal the harness made locally without sending anything. `final_verdict` is `block` when the verifier refused a command the gate had allowed or asked about. For an `ask`, `final_verdict` stays `ask`, and `operator.decision` says what happened to it.
+`verifier.called` is true when the client attempted an HTTP call. A refusal made before fetch, such as a URL that is not loopback, leaves it false. A fetch that throws leaves it true. That includes a timeout and a loopback port where nothing is listening: the call was attempted, and that is not evidence a service received it. `verifier.reviewed` is true when the harness made a verifier decision, including a refusal it made locally without sending anything, and including an evidence lookup (`triage --cite`, `health --cite`) even when there is no model review. A report with a model check records that check's tool, verdict, rules and failure mode. `called` is true when that check attempted an HTTP call or a cited lookup did. `service` is the identity the check parsed, or the lookup's identity when the check parsed none. A report with no model check records the lookup's tool and verdict when that call was attempted. `final_verdict` is `block` when the verifier refused a command the gate had allowed or asked about. For an `ask`, `final_verdict` stays `ask`, and `operator.decision` says what happened to it.
+
+`verifier_commit` stays the configured pin on every record. `service` is what the process that answered returned. An older process can carry the same ontology commit and digest with `pin_status: unreleased-commit` and no release tag. That reply is not accepted: the decision fails closed, `service.stale` is true, and `verifier_commit` is still the configured pin. A local refusal that never parsed a reply leaves `service` empty and `service.stale` false, unless a cited lookup parsed one.
 
 `operator.decision` is `approved` or `rejected` where the harness saw the operator answer (Pi). It is `asked` where the question went to another program whose answer the harness does not see (Claude Code). It is `not-asked` everywhere else, including an `ask` that was refused because there was nobody to ask.
 
@@ -83,7 +86,7 @@ Each writes at most one record for one decision.
 | `memory accept --force` | One `proposal` record when `--force` is what let a non-credential verifier finding through. `source` is `cli`, `tool` is `propose`, `request_kind` is `proposal`, `operator.decision` is `approved`, and `final_verdict` is `allow`. The request hash is the proposal text. A draft accepted with `--force` and no verifier finding writes nothing new. An unreachable verifier, a secret, or a credential refusal is not overridden, and writes no skill and no record. |
 | `triage`, `health` and `tick` | One `report` record for each run: `request_kind: incident`, the incident hash, the environment, the collectors that ran, and the final verdict of the report's model check when it has one. |
 
-A `collector` is listed when it ran and answered: Kafka, pod, event and Connect reads through kubectl (Connect only where a Connect cluster is configured), the broker disk reading when it returned a value, and the registry probe when the registry answered. A fixture incident is data and runs none.
+A `collector` is listed when that read ran and answered: a Kafka, pod, event or Connect read through kubectl (Connect only where a Connect cluster is configured), the broker disk reading when it returned a value, and the registry probe when the registry answered. One successful call does not list the others. A part whose call failed is named in the report's gaps and left out of `collectors`, even when another part succeeded and the aggregate source is live. A fixture incident is data and runs none.
 
 ## A failed write changes nothing
 
@@ -115,7 +118,7 @@ A later cloud service is planned to hold an audit event with a timestamp, a requ
 | `request_hash` | The proposal id: the hash of the environment, the path, the proposed text and the current text. The text itself is never stored. |
 | `environment`, `environment_matched` | The environment name, only when the config knows it. An unknown name is operator free text, so `environment` is `null`, and so is `environment_matched`. |
 | `gate` | `action` is the word the run ended on (`allow`, `ask`, `deny`, `redirect` or `block`; a run that asked for `--bundle` or `--repo` on a verified proposal is `ask`). `ownership` is `fresh`, `stale` or `missing` when the run got that far, and `redirect_invariant` is set for a kind the operator owns. |
-| `verifier` | The `check_manifest` answer: `called`, `verdict`, `claim_status`, `codes`, `rules` and `failure_mode`. `called` is false when the run stopped before the verifier. |
+| `verifier` | The `check_manifest` answer: `called`, `reviewed`, `verdict`, `claim_status`, `codes`, `rules` and `failure_mode`. `called` is false when no HTTP call was attempted. `reviewed` is false when the run stopped before the verifier. |
 | `judge` | `enabled`, `called`, `status` and `verdict` of the optional [risk judge](verifier.md#risk-judge). With the judge off, or not asked, it is the not-enabled shape. The judge's rationale is never written. |
 | `final_verdict` | The same word as `gate.action`. |
 | `operator` | `decision` is `approved` or `rejected` when a person answered the one question, and `not-asked` otherwise. |
