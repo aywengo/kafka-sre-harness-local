@@ -3,7 +3,7 @@
   "kind": "List",
   "items": [
     {
-      "apiVersion": "kafka.strimzi.io/v1",
+      "apiVersion": "kafka.strimzi.io/v1beta2",
       "kind": "KafkaConnect",
       "metadata": {
         "name": "connect-a",
@@ -27,7 +27,7 @@
       }
     },
     {
-      "apiVersion": "kafka.strimzi.io/v1",
+      "apiVersion": "kafka.strimzi.io/v1beta2",
       "kind": "KafkaConnect",
       "metadata": {
         "name": "connect-b",

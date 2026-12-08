@@ -3,7 +3,7 @@
   "kind": "List",
   "items": [
     {
-      "apiVersion": "kafka.strimzi.io/v1",
+      "apiVersion": "kafka.strimzi.io/v1beta2",
       "kind": "KafkaConnector",
       "metadata": {
         "name": "orders-sink",
@@ -46,7 +46,7 @@
       }
     },
     {
-      "apiVersion": "kafka.strimzi.io/v1",
+      "apiVersion": "kafka.strimzi.io/v1beta2",
       "kind": "KafkaConnector",
       "metadata": {
         "name": "mirror-source",

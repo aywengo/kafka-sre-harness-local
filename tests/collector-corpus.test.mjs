@@ -8,7 +8,7 @@ import { collectCluster } from "../src/k8s.mjs";
 // Assembled from the object shapes collectCluster already summarizes.
 // Not captured from a live apiserver. The folder names the Strimzi apiVersion
 // and the Kafka version those shapes use.
-const corpus = path.join(path.dirname(fileURLToPath(import.meta.url)), "fixtures", "collector", "kafka.strimzi.io-v1-kafka-4.0.0");
+const corpus = path.join(path.dirname(fileURLToPath(import.meta.url)), "fixtures", "collector", "kafka.strimzi.io-v1beta2-kafka-3.9.0");
 const FILES = {
   kafka: "kafka.json",
   pods: "pod.json",
@@ -35,7 +35,7 @@ async function loadList(kind) {
 }
 
 test("collectCluster keeps Ready, a not-ready pod, a Warning, a failed task trace, and a second Connect namespace", async () => {
-  assert.equal(path.basename(corpus), "kafka.strimzi.io-v1-kafka-4.0.0");
+  assert.equal(path.basename(corpus), "kafka.strimzi.io-v1beta2-kafka-3.9.0");
   const names = await readdir(corpus);
   const bundled = (await Promise.all(names.map((name) => readFile(path.join(corpus, name), "utf8")))).join("\n");
   assert.match(bundled, /synthetic-broker\.example\.invalid/);
@@ -46,8 +46,8 @@ test("collectCluster keeps Ready, a not-ready pod, a Warning, a failed task trac
   const kafka = await loadList("kafka");
   const connectors = await loadList("kafkaconnector");
   const connects = await loadList("kafkaconnect");
-  assert.equal(kafka.items[0].apiVersion, "kafka.strimzi.io/v1");
-  assert.equal(kafka.items[0].status.kafkaVersion, "4.0.0");
+  assert.equal(kafka.items[0].apiVersion, "kafka.strimzi.io/v1beta2");
+  assert.equal(kafka.items[0].status.kafkaVersion, "3.9.0");
   assert.equal(kafka.items[0].spec.clusterCa.certificate, CERTIFICATE_MARKER);
   assert.equal(kafka.items[0].status.conditions.find((condition) => condition.type === "Ready").status, "True");
   assert.deepEqual(connects.items.map((item) => item.metadata.namespace).sort(), ["connect-a", "connect-b"]);
@@ -68,7 +68,7 @@ test("collectCluster keeps Ready, a not-ready pod, a Warning, a failed task trac
   assert.deepEqual(facts.errors, []);
   const lines = facts.lines.join("\n");
   assert.equal(lines.includes(CERTIFICATE_MARKER), false);
-  assert.ok(lines.includes("Kafka demo version 4.0.0, Ready=True"), lines);
+  assert.ok(lines.includes("Kafka demo version 3.9.0, Ready=True"), lines);
   assert.ok(lines.includes("Pod demo-kafka-0 phase Running, not ready: kafka CrashLoopBackOff restarts 7"), lines);
   assert.ok(lines.includes("Warning BackOff on demo-kafka-0: Back-off restarting failed container"), lines);
   assert.ok(lines.includes("KafkaConnect connect-a replicas 2/2, Ready=True"), lines);
