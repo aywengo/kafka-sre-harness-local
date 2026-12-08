@@ -707,6 +707,10 @@ async function callOnce(tool, args, options) {
   if (Buffer.byteLength(payload) > MAX_BODY_BYTES) return { envelope: failClosed(tool, gateContext, "malformed"), sent: false };
   const fetchImpl = options.fetchImpl ?? globalThis.fetch;
   const endpoint = new URL(routeFor(tool), base);
+  // sent is an attempted HTTP call. A fetch exception still counts, including a
+  // timeout and a port where nothing is listening. It does not show that a
+  // service received the request. A refusal earlier in this function leaves
+  // sent false and never reaches here.
   let response;
   try {
     response = await fetchImpl(endpoint, {

@@ -142,6 +142,15 @@ function scripted(tool, gate, script) {
     body.result.bundle_digest = digest;
     return body;
   }
+  if (script.kind === "stale") {
+    const status = script.pin_status === "release" ? "release" : "unreleased-commit";
+    body.ontology = {
+      ...body.ontology,
+      pin_status: status,
+      release_tag: status === "release" ? (script.release_tag ?? "v0.3.9") : null,
+    };
+    return body;
+  }
   if (script.kind === "authority") {
     body.grants_write_authority = true;
     return body;

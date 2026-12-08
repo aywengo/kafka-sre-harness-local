@@ -381,9 +381,10 @@ export function decisionFields(decision) {
 }
 
 // A verifier review (what verifyGatedCommand returns). Its reason and its
-// envelope's messages are never read. called is true only when a request was
-// sent. reviewed is true when this process made a verifier decision, including
-// a local refusal that sent nothing. A review that did not check is neither.
+// envelope's messages are never read. called is true when an HTTP call was
+// attempted, including a fetch that threw. reviewed is true when this process
+// made a verifier decision, including a local refusal that sent nothing. A
+// review that did not check is neither.
 export function reviewFields(review) {
   if (!plain(review) || review.checked !== true) return { called: false, reviewed: false };
   return {

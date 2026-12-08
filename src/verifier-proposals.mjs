@@ -153,26 +153,33 @@ function scrubClaims(text) {
     .replace(/safe to run/gi, "not checked");
 }
 
+// sent and service stay on the review. A later repair attempt and the audit
+// record need them: sent is whether this check attempted an HTTP call, and
+// service is the identity parsed from a reply. A local refusal has neither.
+function withContact(review, sent = false, service = null) {
+  return { ...review, sent: sent === true, service: service ?? null };
+}
+
 async function reviewOne(span, options) {
   const gateContext = "proposal";
   if (span.kind === "command") {
-    if (holdsCredential(span.text) || holdsCredentialFlag(span.text)) return summaryOf(credentialEnvelope("check_command", gateContext));
+    if (holdsCredential(span.text) || holdsCredentialFlag(span.text)) return withContact(summaryOf(credentialEnvelope("check_command", gateContext)));
     const review = await verifyGatedCommand(span.text, { ...options, gateContext });
-    if (!review.checked) return summaryOf(localRefusal("check_command", gateContext, "config-unreadable", "ksre:violation-category/missing-precondition"));
-    return review;
+    if (!review.checked) return withContact(summaryOf(localRefusal("check_command", gateContext, "config-unreadable", "ksre:violation-category/missing-precondition")));
+    return withContact(review, review.sent, review.service);
   }
   if (holdsCredential(span.text)) {
     const tool = span.kind === "manifest" ? "check_manifest" : "check_config";
-    return summaryOf(credentialEnvelope(tool, gateContext));
+    return withContact(summaryOf(credentialEnvelope(tool, gateContext)));
   }
   if (span.kind === "manifest") {
     const reply = await callVerifier("check_manifest", { manifest_yaml: span.text, gate_context: "proposal" }, options);
-    return summaryOf(reply.envelope);
+    return withContact(summaryOf(reply.envelope), reply.sent, reply.service);
   }
   const config = parseConfig(span.text);
-  if (!config) return summaryOf(failClosed("check_config", gateContext, "malformed"));
+  if (!config) return withContact(summaryOf(failClosed("check_config", gateContext, "malformed")));
   const reply = await callVerifier("check_config", { scope: scopeFromKeys(config), config, gate_context: "proposal" }, options);
-  return summaryOf(reply.envelope);
+  return withContact(summaryOf(reply.envelope), reply.sent, reply.service);
 }
 
 function renderSpan(span, review, annotatePass, readOnlyCheck, strip, reason) {
@@ -210,6 +217,9 @@ export async function reviewVisibleText(text, options = {}) {
     const { reason, withheld } = reasonOf(review);
     checks.push({
       kind: span.kind,
+      tool: review.envelope?.tool ?? null,
+      sent: review.sent === true,
+      service: review.service ?? null,
       verdict: review.verdict,
       reason,
       ...(withheld ? { reasonWithheld: true } : {}),

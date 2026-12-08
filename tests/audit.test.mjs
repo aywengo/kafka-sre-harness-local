@@ -1,6 +1,8 @@
 import assert from "node:assert/strict";
 import { execFile, spawn, spawnSync } from "node:child_process";
 import { chmod, mkdir, mkdtemp, readFile, readdir, rm, stat, symlink, writeFile } from "node:fs/promises";
+import { createServer as createHttpServer } from "node:http";
+import { createServer as createNetServer } from "node:net";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import test, { after } from "node:test";
@@ -1145,6 +1147,54 @@ test("a failed collector is left out when another one succeeded, and the monthly
   assert.deepEqual(record.collectors, ["harness:collector/pods"]);
 });
 
+const MODEL_REPLY = "```bash\nkubectl get pods -n kafka\n```";
+const STALE_LINE = "The verifier that answered is not the pinned release. Restart with the configured verifier.";
+
+async function startAnswerModel(text) {
+  const requests = [];
+  const server = createHttpServer((req, res) => {
+    req.on("data", () => {});
+    req.on("end", () => {
+      requests.push(req.url);
+      res.setHeader("content-type", "application/json");
+      res.end(JSON.stringify({ choices: [{ message: { content: text } }] }));
+    });
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  return {
+    requests,
+    url: `http://127.0.0.1:${server.address().port}/v1`,
+    close() {
+      server.closeAllConnections();
+      return new Promise((resolve) => server.close(resolve));
+    },
+  };
+}
+
+async function triageCli({ verifierUrl, modelUrl, cite = false, noLlm = false, timeoutMs = "15000" } = {}) {
+  const base = await temp();
+  const args = [
+    "src/cli.mjs", "triage", "--file", path.join(root, "incidents", "example-lag.json"),
+    "--config", EXAMPLE,
+    "--outbox", path.join(base, "outbox"),
+    "--memory", path.join(base, "memory"),
+    "--lock", path.join(base, "loop.lock"),
+    "--llm-config", path.join(base, "no-llm.json"),
+    "--llm-state", path.join(base, "llm-state.json"),
+    "--max-retries", "0",
+  ];
+  if (cite) args.push("--cite");
+  if (noLlm) args.push("--no-llm");
+  const env = { KAFKA_SRE_VERIFIER_URL: verifierUrl, KAFKA_SRE_VERIFIER_TIMEOUT_MS: timeoutMs };
+  if (modelUrl) {
+    env.LOCAL_LLM_BASE_URL = modelUrl;
+    env.LOCAL_LLM_MODEL = "stub";
+    env.LOCAL_LLM_API_KEY = "";
+  }
+  const run = await runNode(args, { env, timeoutMs: 90000 });
+  return { ...run, audit: path.join(base, "outbox", "audit") };
+}
+
 test("triage --cite counts the lookup that was sent, and the monthly record says the verifier was called", async () => {
   const fixture = await startFixture({ kind: "nohit", rule: "verifier:rule/kb-not-loaded" });
   try {
@@ -1174,6 +1224,139 @@ test("triage --cite counts the lookup that was sent, and the monthly record says
   } finally {
     await fixture.close();
   }
+});
+
+test("a model check against an invalid verifier URL records the local refusal and called false", async () => {
+  const model = await startAnswerModel(MODEL_REPLY);
+  const fixture = await startFixture({ kind: "pass" });
+  try {
+    const run = await triageCli({ verifierUrl: "http://example.invalid:8765", modelUrl: model.url });
+    assert.equal(run.code, 0, run.stderr);
+    assert.equal(model.requests.length, 1);
+    assert.equal(fixture.requests.length, 0);
+    const [record] = await records(run.audit);
+    assertClosed(record);
+    assert.equal(record.verifier.reviewed, true);
+    assert.equal(record.verifier.called, false);
+    assert.equal(record.verifier.tool, "check_command");
+    assert.equal(record.verifier.verdict, "repair");
+    assert.equal(record.verifier.failure_mode, "malformed-reply");
+    assert.ok(record.verifier.rules.includes("verifier:rule/evaluation-error"));
+    assert.equal(record.service.pin_status, null);
+    assert.equal(record.service.release_tag, null);
+    assert.equal(record.service.stale, false);
+    assert.match(run.stdout, /not verified advice/);
+  } finally {
+    await model.close();
+    await fixture.close();
+  }
+});
+
+test("a model check against the pinned verifier records the tool and the service identity", { timeout: 400000 }, async () => {
+  const service = await startPinnedVerifier();
+  const model = await startAnswerModel(MODEL_REPLY);
+  try {
+    const run = await triageCli({ verifierUrl: service.url, modelUrl: model.url });
+    assert.equal(run.code, 0, run.stderr);
+    assert.equal(model.requests.length, 1);
+    assert.match(run.stdout, /Checked by the verifier\. Verdict pass\./);
+    const [record] = await records(run.audit);
+    assertClosed(record);
+    assert.equal(record.verifier.called, true);
+    assert.equal(record.verifier.reviewed, true);
+    assert.equal(record.verifier.tool, "check_command");
+    assert.equal(record.verifier.verdict, "pass");
+    assert.equal(record.verifier.failure_mode, null);
+    assert.equal(record.verifier_commit, VERIFIER_COMMIT);
+    assert.equal(record.service.pin_status, "release");
+    assert.equal(record.service.release_tag, "v0.3.0");
+    assert.equal(record.service.stale, false);
+  } finally {
+    await model.close();
+    service.stop();
+  }
+});
+
+test("a model check and a cited lookup keep a previous verifier's identity and say to restart", { timeout: 400000 }, async () => {
+  const service = await startPinnedVerifier([], { commit: FORMER_VERIFIER });
+  const model = await startAnswerModel(MODEL_REPLY);
+  try {
+    const modelRun = await triageCli({ verifierUrl: service.url, modelUrl: model.url });
+    assert.equal(modelRun.code, 0, modelRun.stderr);
+    assert.match(modelRun.stdout, /verifier:rule\/stale-service/);
+    assert.match(modelRun.stdout, /not verified advice/);
+    assert.equal(modelRun.stdout.includes("kubectl get pods"), false);
+    const [modelRecord] = await records(modelRun.audit);
+    assertClosed(modelRecord);
+    assert.equal(modelRecord.verifier.called, true);
+    assert.equal(modelRecord.verifier.reviewed, true);
+    assert.equal(modelRecord.verifier.tool, "check_command");
+    assert.ok(modelRecord.verifier.rules.includes("verifier:rule/stale-service"));
+    assert.equal(modelRecord.verifier.failure_mode, "unknown-schema-or-version");
+    assert.equal(modelRecord.verifier_commit, VERIFIER_COMMIT);
+    assert.equal(modelRecord.service.pin_status, "unreleased-commit");
+    assert.equal(modelRecord.service.release_tag, null);
+    assert.equal(modelRecord.service.stale, true);
+
+    const citeRun = await triageCli({ verifierUrl: service.url, cite: true, noLlm: true });
+    assert.equal(citeRun.code, 0, citeRun.stderr);
+    assert.match(citeRun.stdout, new RegExp(STALE_LINE.replace(/[.]/g, "\\.")));
+    assert.doesNotMatch(citeRun.stdout, /did not answer on loopback/);
+    const [citeRecord] = await records(citeRun.audit);
+    assertClosed(citeRecord);
+    assert.equal(citeRecord.verifier.called, true);
+    assert.equal(citeRecord.verifier.tool, "lookup_kb");
+    assert.ok(citeRecord.verifier.rules.includes("verifier:rule/stale-service"));
+    assert.equal(citeRecord.service.stale, true);
+    assert.equal(citeRecord.service.pin_status, "unreleased-commit");
+  } finally {
+    await model.close();
+    service.stop();
+  }
+});
+
+test("a cited lookup against a release tag other than the configured one says the service is stale", async () => {
+  const fixture = await startFixture({ kind: "stale", pin_status: "release", release_tag: "v0.3.9" });
+  try {
+    const run = await triageCli({ verifierUrl: fixture.url, cite: true, noLlm: true, timeoutMs: "5000" });
+    assert.equal(run.code, 0, run.stderr);
+    assert.match(run.stdout, new RegExp(STALE_LINE.replace(/[.]/g, "\\.")));
+    assert.doesNotMatch(run.stdout, /did not answer on loopback/);
+    const [record] = await records(run.audit);
+    assertClosed(record);
+    assert.equal(record.verifier.called, true);
+    assert.equal(record.verifier.reviewed, true);
+    assert.equal(record.verifier.tool, "lookup_kb");
+    assert.ok(record.verifier.rules.includes("verifier:rule/stale-service"));
+    assert.equal(record.service.pin_status, "release");
+    assert.equal(record.service.release_tag, "v0.3.9");
+    assert.equal(record.service.stale, true);
+  } finally {
+    await fixture.close();
+  }
+});
+
+test("an exclusively bound loopback port with nothing listening records an attempted call and a timeout", async () => {
+  const config = await writeConfig(standardEnvironments());
+  const server = createNetServer();
+  await new Promise((resolve, reject) => {
+    server.once("error", reject);
+    server.listen({ host: "127.0.0.1", port: 0, exclusive: true }, resolve);
+  });
+  const { port } = server.address();
+  await new Promise((resolve) => server.close(resolve));
+  const audit = path.join(await temp(), "audit");
+  const result = await hook(config, `http://127.0.0.1:${port}`, audit, bash(READ), { KAFKA_SRE_VERIFIER_TIMEOUT_MS: "1000" });
+  assert.equal(result.code, 0, result.stderr);
+  const [record] = await records(audit);
+  assertClosed(record);
+  assert.equal(record.verifier.called, true);
+  assert.equal(record.verifier.reviewed, true);
+  assert.equal(record.verifier.failure_mode, "timeout");
+  assert.ok(record.verifier.rules.includes("verifier:rule/verifier-unreachable"));
+  assert.equal(record.service.pin_status, null);
+  assert.equal(record.service.stale, false);
+  assert.match(result.stdout, /"permissionDecision":"deny"/);
 });
 
 test("an invalid verifier URL refuses an ordinary read locally, sends nothing, and records called false", async () => {

@@ -222,10 +222,58 @@ export async function summarize(packet, options = {}) {
   return publicResult(await completeOne(packet, endpointCall(options.local, options)));
 }
 
+// The strictest check in one review. An unknown verdict outranks a block, the
+// same way strictestVerdict does. The first check of that rank is the one kept.
+function decisiveCheck(checks) {
+  const rank = { pass: 0, repair: 1, escalate: 2, block: 3 };
+  let best = null;
+  let bestRank = -1;
+  for (const check of checks) {
+    const verdict = check?.verdict;
+    const next = Object.hasOwn(rank, verdict) ? rank[verdict] : 4;
+    if (!best || next > bestRank) {
+      best = check;
+      bestRank = next;
+    }
+  }
+  return best;
+}
+
+// What the repair loop has to keep for the audit record: whether any attempt
+// made an HTTP call, the service identity parsed from a reply, and the check
+// the final verdict came from. An empty review does not wipe an earlier one.
+function absorbContact(state, checks) {
+  if (!Array.isArray(checks)) return;
+  for (const check of checks) {
+    if (check?.sent === true) state.sent = true;
+    if (check?.service) state.service = check.service;
+  }
+  const found = decisiveCheck(checks);
+  if (!found) return;
+  state.check = found;
+  if (found.service) state.service = found.service;
+}
+
+function packContact(state) {
+  const check = state.check;
+  if (!check && state.sent !== true && !state.service) return null;
+  return {
+    sent: state.sent === true,
+    service: state.service ?? null,
+    tool: check?.tool ?? null,
+    verdict: check?.verdict ?? null,
+    claimStatus: check?.claimStatus ?? null,
+    codes: Array.isArray(check?.codes) ? check.codes : [],
+    rules: Array.isArray(check?.rules) ? check.rules : [],
+    failureMode: check?.failureMode ?? null,
+  };
+}
+
 // summarize() followed by a bounded repair loop. repair.review is the
 // deterministic verifier pass, injected by the caller: (text) => ({ text, checks }),
 // already rendered so a failing block is stripped and a verifier that cannot be
 // trusted is a fail-closed check. This module never talks to the verifier.
+// Each review's sent flag and parsed service are kept across repair attempts.
 //
 // At most maxRetries (0, 1 or 2) more model calls are made, and only when every
 // failing check is a plain repair a model could fix. A hard block, an escalate,
@@ -242,6 +290,8 @@ export async function summarizeWithRepair(packet, options = {}, repair = {}) {
   if (!answer.used) return { ...answer, verification: record(0, "none", "none", "nothing-to-check") };
 
   let current = await review(answer.text);
+  const contact = { sent: false, service: null, check: null };
+  absorbContact(contact, current.checks);
   const initialVerdict = strictestVerdict(current.checks);
   let retries = 0;
   let names = [];
@@ -270,11 +320,13 @@ export async function summarizeWithRepair(packet, options = {}, repair = {}) {
     if (reviewed.checks.length === 0 && namesStill(next.text, names)) break;
     answer = next;
     current = reviewed;
+    absorbContact(contact, current.checks);
   }
   return {
     ...answer,
     text: current.text,
     checks: current.checks,
     verification: record(retries, initialVerdict, strictestVerdict(current.checks), outcome),
+    verifierContact: packContact(contact),
   };
 }

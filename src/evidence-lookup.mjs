@@ -22,6 +22,20 @@ const UNANSWERED = {
   lookup_fact_frames: "The fact frames were not read: the verifier did not answer on loopback.",
 };
 
+const STALE_RULE = "verifier:rule/stale-service";
+
+// The service answered, and it is not the configured release. The reason is the
+// one on the result. Restarting with the configured verifier is the fix.
+function staleLine(reply) {
+  const violations = Array.isArray(reply?.envelope?.result?.violations) ? reply.envelope.result.violations : [];
+  const found = violations.find((item) => item?.rule === STALE_RULE);
+  const reason = typeof found?.message === "string" && found.message.trim()
+    ? found.message.trim()
+    : "The verifier that answered is not the pinned release.";
+  const fix = "Restart with the configured verifier.";
+  return reason.endsWith(".") ? `${reason} ${fix}` : `${reason}. ${fix}`;
+}
+
 export function buildQuery(playbook, findings) {
   const first = Array.isArray(findings) && typeof findings[0] === "string" ? findings[0] : "";
   const text = `${String(playbook ?? "").replaceAll("-", " ")} ${first}`
@@ -41,8 +55,9 @@ async function ask(tool, args, options) {
   }
 }
 
-// One row per lookup this run attempted. sent is whether that request left the
-// process. The verdict is the envelope's, including a local refusal.
+// One row per lookup this run attempted. sent is whether an HTTP call was
+// attempted. A fetch that threw still counts. The verdict is the envelope's,
+// including a local refusal.
 function contactRow(tool, reply) {
   const result = reply?.envelope?.result;
   const violations = Array.isArray(result?.violations) ? result.violations : [];
@@ -59,7 +74,7 @@ function contactRow(tool, reply) {
 }
 
 // reviewed: this run decided to ask the verifier. called and invocations count
-// only the requests that were sent. tool and verdict are the first of those.
+// HTTP calls that were attempted. tool and verdict are the first of those.
 export function evidenceContact(rows) {
   const sent = rows.filter((row) => row.sent);
   const first = sent[0] ?? null;
@@ -77,12 +92,19 @@ export function evidenceContact(rows) {
   };
 }
 
-// "answered", "nohit-match", "nohit-not-loaded", or "unanswered".
+function rulesOf(reply) {
+  const violations = reply?.envelope?.result?.violations;
+  return Array.isArray(violations) ? violations.map((item) => item?.rule) : [];
+}
+
+// "answered", "nohit-match", "nohit-not-loaded", "stale", or "unanswered".
+// A stale service did answer. It is not the same as a call that never connected.
 function classify(reply) {
   const result = reply?.envelope?.result;
+  if (reply?.sent === true && rulesOf(reply).includes(STALE_RULE)) return "stale";
   if (!reply || reply.sent !== true || !result || result.failure_mode || result.quarantined) return "unanswered";
   if (result.verdict === "pass" && result.claim_status === "cited") return "answered";
-  const rules = Array.isArray(result.violations) ? result.violations.map((item) => item.rule) : [];
+  const rules = rulesOf(reply);
   if (result.verdict === "repair" && result.claim_status === "unverified") {
     if (rules.includes("verifier:rule/kb-not-loaded")) return "nohit-not-loaded";
     if (rules.includes("verifier:rule/kb-no-match")) return "nohit-match";
@@ -103,7 +125,8 @@ function lookupResult(tool, reply, gaps) {
     if (records.length === 0) addGap(gaps, "The lookup answered with no record the report can cite.");
     return records;
   }
-  if (kind === "nohit-match") addGap(gaps, "No knowledge-base record matched.");
+  if (kind === "stale") addGap(gaps, staleLine(reply));
+  else if (kind === "nohit-match") addGap(gaps, "No knowledge-base record matched.");
   else if (kind === "nohit-not-loaded") addGap(gaps, "No knowledge base is loaded in the verifier.");
   else addGap(gaps, UNANSWERED[tool]);
   return [];
@@ -138,6 +161,7 @@ export async function collectEvidence({ playbook, findings, symptom } = {}, veri
     } else {
       const planned = await asked("plan_diagnostics", { symptom });
       if (classify(planned) === "answered") plan = planChecks(planned.envelope);
+      else if (classify(planned) === "stale") addGap(gaps, staleLine(planned));
       else if (planned?.sent === true && planned.envelope?.result?.verdict === "repair" && !planned.envelope.result.failure_mode) {
         addGap(gaps, "The verifier has no diagnostic plan for the incident symptom.");
       } else addGap(gaps, UNANSWERED.plan_diagnostics);

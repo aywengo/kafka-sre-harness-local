@@ -111,14 +111,24 @@ function reportAudit(incident, report, flags) {
   const tool = ["health", "tick"].includes(flags.memoryKind) ? flags.memoryKind : "triage";
   const model = report.verification ?? null;
   const evidence = report.evidenceAudit ?? null;
-  // A model review is a decision to check the answer. An evidence lookup is a
-  // decision to ask the verifier, whether or not the request was sent. called
-  // counts only a request that was sent: the model check, or a lookup.
+  const contact = report.verifierContact ?? null;
+  // A model review is a decision to check the answer. called is true only when
+  // that check attempted an HTTP call. The tool, the rules and the service
+  // identity come from the check, including one that returned before fetch.
+  // With no model review, an evidence lookup is recorded the same way.
   const reviewed = Boolean(model) || evidence?.reviewed === true;
-  const called = Boolean(model) || evidence?.called === true;
-  const final = model?.finalVerdict;
+  const verdict = contact?.verdict ?? model?.finalVerdict;
   const verifier = model
-    ? { called, reviewed, verdict: final === "none" ? null : final }
+    ? {
+      called: contact?.sent === true,
+      reviewed: true,
+      tool: contact?.tool ?? null,
+      verdict: verdict === "none" ? null : verdict,
+      claimStatus: contact?.claimStatus ?? null,
+      codes: contact?.codes ?? [],
+      rules: contact?.rules ?? [],
+      failureMode: contact?.failureMode ?? null,
+    }
     : evidence?.called === true
       ? {
         called: true,
@@ -140,7 +150,7 @@ function reportAudit(incident, report, flags) {
     environment: [report.cluster],
     collectors: report.collectors,
     verifier,
-    service: evidence?.service ?? null,
+    service: model ? (contact?.service ?? null) : (evidence?.service ?? null),
     operator: "not-asked",
   };
 }

@@ -160,6 +160,7 @@ export async function triage(incident, options) {
   let model;
   let verification;
   let modelChecks;
+  let verifierContact = null;
   if (options.noLlm) {
     model = { used: false, text: "", reason: "Skipped with --no-llm." };
   } else {
@@ -169,7 +170,7 @@ export async function triage(incident, options) {
       timeoutMs,
       review: (text) => reviewVisibleText(text, { ...verifierOptions, strip: true, gateContext: "proposal" }),
     });
-    ({ verification, checks: modelChecks, ...model } = answered);
+    ({ verification, checks: modelChecks, verifierContact, ...model } = answered);
   }
 
   const report = {
@@ -207,7 +208,10 @@ export async function triage(incident, options) {
   // renders and logs as it did before the verifier record existed.
   if (verification && model.used) {
     report.verifier = modelChecks;
-    if (verification.outcome !== "nothing-to-check") report.verification = verification;
+    if (verification.outcome !== "nothing-to-check") {
+      report.verification = verification;
+      if (verifierContact) report.verifierContact = verifierContact;
+    }
   }
   // The harness writes this itself, after the review, and the verifier never sees it.
   if (evidence && model.used) {
