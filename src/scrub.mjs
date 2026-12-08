@@ -10,10 +10,34 @@ const PEM = /-----BEGIN [A-Z0-9 ]{1,40}-----(?:[^-]|-(?!----))*?-----END [A-Z0-9
 // A BEGIN line with no END line: the marker and the base64 lines after it, nothing else.
 const PEM_OPEN = /-----BEGIN [A-Z0-9 ]{1,40}-----(?:\r?\n[A-Za-z0-9+/=]+[ \t]*(?=\r?\n|$))*/g;
 const CREDENTIAL_WORDS = "token|password|passwd|secret|credential|passphrase|api[_-]?key|apikey|private[_-]?key|bearer|authorization";
+// Flag names only. token and secret must not continue into a lowercase letter,
+// so --max-tokens and --tokens are left alone, while --token, --token-file and
+// --tokenFile still match.
+const FLAG_WORDS = "token(?![a-z])|password|passwd|secret(?![a-z])|credentials?|passphrase|api[_-]?key|apikey|private[_-]?key|bearer|authorization";
+// Node 22 rejects an inline (?-i:) group. Fold each letter by hand and leave
+// the lowercase lookahead as written, so the flag match is case-insensitive
+// without also folding [a-z].
+function foldLetters(source) {
+  let out = "";
+  for (let i = 0; i < source.length; i += 1) {
+    if (source.startsWith("(?![a-z])", i)) {
+      out += "(?![a-z])";
+      i += "(?![a-z])".length - 1;
+      continue;
+    }
+    const ch = source[i];
+    if (ch >= "a" && ch <= "z") out += `[${ch}${ch.toUpperCase()}]`;
+    else if (ch >= "A" && ch <= "Z") out += `[${ch.toLowerCase()}${ch}]`;
+    else out += ch;
+  }
+  return out;
+}
+const flagWords = foldLetters(FLAG_WORDS);
+const fileFlags = foldLetters("kubeconfig|client-key|client-certificate");
 // A flag, with one or two dashes, whose name holds a credential word, plus the
 // three file flags. A value that opens with a quote runs to the matching quote
 // on the same line.
-const SECRET_FLAG = new RegExp(`((?<![\\w-])--?[A-Za-z0-9_.-]{0,64}(?:${CREDENTIAL_WORDS}|kubeconfig|client-key|client-certificate)[A-Za-z0-9_.-]{0,64}(?:\\s*=\\s*|\\s+))(?:"[^"\\n]*"|'[^'\\n]*'|\\S+)`, "gi");
+const SECRET_FLAG = new RegExp(`((?<![\\w-])--?[A-Za-z0-9_.-]{0,64}(?:${flagWords}|${fileFlags})[A-Za-z0-9_.-]{0,64}(?:\\s*=\\s*|\\s+))(?:"[^"\\n]*"|'[^'\\n]*'|\\S+)`, "g");
 // user:password@ in a URL.
 const URL_USERINFO = /(:\/\/)[^\s/@:]{1,64}:[^\s/@]{1,128}@/g;
 const WEBHOOK = /https?:\/\/\S{0,200}?(?:hooks\.slack\.com|webhook\.office\.com|outlook\.office\.com\/webhook)\S*/gi;
@@ -46,7 +70,7 @@ const BEARER = /\b(bearer\s+)[A-Za-z0-9._~+/=-]{8,}/gi;
 // A flag whose name holds a credential word and that is followed by a value,
 // as --token VALUE, --token=VALUE or --password VALUE. The value is not looked
 // at. A flag with no credential word in its name, like --tail 5, is not caught.
-const CREDENTIAL_FLAG = new RegExp(`(?:^|\\s)--?[A-Za-z0-9_.-]{0,64}(?:${CREDENTIAL_WORDS})[A-Za-z0-9_.-]{0,64}(?:=|\\s+)\\S`, "i");
+const CREDENTIAL_FLAG = new RegExp(`(?:^|\\s)--?[A-Za-z0-9_.-]{0,64}(?:${flagWords})[A-Za-z0-9_.-]{0,64}(?:=|\\s+)\\S`);
 
 export function holdsCredentialFlag(text) {
   return CREDENTIAL_FLAG.test(String(text ?? ""));
