@@ -915,6 +915,17 @@ async function modelForTask(paths, env) {
   return { ...llm.profile, call: modelRequestOptions(llm) };
 }
 
+// How many tokens each brief-type task may use. These are well above what the
+// answer needs (a few hundred tokens) because a model that reasons before it
+// answers spends part of the budget thinking: with 500, one such model used all
+// 500 on reasoning, and the brief came back as "empty answer" once the reasoning
+// was stripped. Turning thinking off in oMLX (docs/omlx.md) makes the extra
+// room unused, not harmful.
+export const BRIEF_MAX_TOKENS = 1500;
+export const DIGEST_MAX_TOKENS = 1200;
+export const NOTE_MAX_TOKENS = 900;
+export const TIDY_MAX_TOKENS = 2400;
+
 // What a model task is given: the chosen model's own settings, a longer wait than
 // a report summary gets (a person is waiting on purpose, and a big local model
 // can take a minute), and the task's own instructions in place of the note-taker
@@ -2736,7 +2747,7 @@ export function createDashboardServer(options) {
       if (stored && stored.fingerprint === fingerprint) return { skipped: "unchanged" };
     }
     const running = status.loopLock ? `${status.loopLock.owner}${status.loopLock.environment ? ` on ${status.loopLock.environment}` : ""}` : "";
-    const answer = await summarize(statePacket(status.loops, { now, running, framed: true }), taskModelOptions(profile, { systemPrompt: STATE_BRIEF_SYSTEM_PROMPT, maxTokens: 500, fetchImpl: options.fetchImpl }));
+    const answer = await summarize(statePacket(status.loops, { now, running, framed: true }), taskModelOptions(profile, { systemPrompt: STATE_BRIEF_SYSTEM_PROMPT, maxTokens: BRIEF_MAX_TOKENS, fetchImpl: options.fetchImpl }));
     if (!answer.used || !answer.text.trim()) throw Object.assign(new Error(answer.reason || "The model did not answer."), { status: 502 });
     const saved = await writeStateBrief(stateBriefPathFor(paths), { text: answer.text, fingerprint, model: answer.model || profile.model, now });
     const file = auto
@@ -3135,7 +3146,7 @@ export function createDashboardServer(options) {
             }
             if (lines.length === 0) throw Object.assign(new Error(`That finding is no longer in the latest check of ${environment}. Reload the page.`), { status: 404 });
             const context = await recentKnowledge(paths.memoryPath, environment, options.now?.() ?? new Date());
-            const answer = await summarize(notePacket({ environment, lines, context }), taskModelOptions(profile, { systemPrompt: NOTE_SYSTEM_PROMPT, maxTokens: 300, fetchImpl: options.fetchImpl }));
+            const answer = await summarize(notePacket({ environment, lines, context }), taskModelOptions(profile, { systemPrompt: NOTE_SYSTEM_PROMPT, maxTokens: NOTE_MAX_TOKENS, fetchImpl: options.fetchImpl }));
             if (!answer.used || !answer.text.trim()) throw Object.assign(new Error(answer.reason || "The model did not answer."), { status: 502 });
             // The model's words are untrusted text: scrubbed like any note, and kept short.
             return { text: redactSecrets(answer.text).trim().slice(0, 1000) };
@@ -3158,7 +3169,7 @@ export function createDashboardServer(options) {
             // Only the newest are read. Ids count from the start of the file, so the older ones keep theirs.
             const offset = Math.max(0, notes.length - TIDY_NOTES);
             const ids = noteIds(notes);
-            const answer = await summarize(tidyPacket(notes.slice(offset), ids.slice(offset)), taskModelOptions(profile, { systemPrompt: TIDY_SYSTEM_PROMPT, maxTokens: 900, fetchImpl: options.fetchImpl }));
+            const answer = await summarize(tidyPacket(notes.slice(offset), ids.slice(offset)), taskModelOptions(profile, { systemPrompt: TIDY_SYSTEM_PROMPT, maxTokens: TIDY_MAX_TOKENS, fetchImpl: options.fetchImpl }));
             if (!answer.used || !answer.text.trim()) throw Object.assign(new Error(answer.reason || "The model did not answer."), { status: 502 });
             const parsed = parseTidy(answer.text, notes);
             if (parsed.unreadable) throw Object.assign(new Error("The model's answer could not be read as a list of changes. Try again."), { status: 502 });
@@ -3231,7 +3242,7 @@ export function createDashboardServer(options) {
             if (!records.decisions.length && !records.notes.length) {
               throw Object.assign(new Error(`Nothing has been recorded for ${environment} yet, so there is nothing to brief.`), { status: 400 });
             }
-            const answer = await summarize(digestPacket({ environment, ...records }), taskModelOptions(profile, { systemPrompt: DIGEST_SYSTEM_PROMPT, maxTokens: 400, fetchImpl: options.fetchImpl }));
+            const answer = await summarize(digestPacket({ environment, ...records }), taskModelOptions(profile, { systemPrompt: DIGEST_SYSTEM_PROMPT, maxTokens: DIGEST_MAX_TOKENS, fetchImpl: options.fetchImpl }));
             if (!answer.used || !answer.text.trim()) throw Object.assign(new Error(answer.reason || "The model did not answer."), { status: 502 });
             const saved = await writeDigest(paths.memoryPath, environment, {
               text: answer.text,

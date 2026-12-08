@@ -35,6 +35,8 @@ curl -sS http://127.0.0.1:8000/v1/models
 
 This CLI posts `model`, `temperature`, `max_tokens`, and `messages` only. It does not send `chat_template_kwargs` or `enable_thinking`. Qwen thinking therefore has to be off in oMLX, or the 600-token summarizer budget is spent on reasoning and the Model section comes back empty after `<think>` blocks are stripped.
 
+The dashboard's brief-type tasks (state brief, digest, note suggestion, notes tidy) are given 1,500, 1,200, 900 and 2,400 tokens, so a model that thinks first still has room to answer. A model that reasons at length is slow here, though: at 9 tokens a second 1,500 tokens is almost three minutes. If a brief comes back as "empty answer", the model is spending its budget on reasoning, and turning thinking off for it in oMLX is the fix that makes it fast as well.
+
 In the admin UI, open the model and set:
 
 - max context window to `16384` (`max_context_window`)
