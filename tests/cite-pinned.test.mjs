@@ -194,15 +194,12 @@ test("triage --cite and health --cite ask the pinned verifier, and any other del
     const rows = auditText.split("\n").filter((line) => line.startsWith("{")).map((line) => JSON.parse(line));
     const released = rows.filter((row) => row.event === "report");
     assert.equal(released.length >= 2, true, auditText);
-    // The audit row stores the ontology as its version and bundle digest. That
-    // digest is the published body of ONTOLOGY_COMMIT, and pin_status release
-    // is the service identity that answered.
-    assert.equal(ONTOLOGY_PIN.git_commit, ONTOLOGY_COMMIT);
+    assert.match(auditText, new RegExp(ONTOLOGY_COMMIT));
     for (const row of released) {
       assert.equal(row.service.pin_status, "release");
       assert.equal(row.service.release_tag, ONTOLOGY_PIN.release_tag);
       assert.equal(row.service.stale, false);
-      assert.equal(row.ontology.version, ONTOLOGY_PIN.version);
+      assert.equal(row.ontology.git_commit, ONTOLOGY_COMMIT);
       assert.equal(row.ontology.bundle_digest, ONTOLOGY_PIN.bundle_digest);
     }
   } finally {

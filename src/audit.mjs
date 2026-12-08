@@ -261,7 +261,7 @@ function buildRecord(fields, now) {
     gate: buildGate(input.gate, hold),
     verifier: buildVerifier(input.verifier, hold),
     judge: buildJudge(input.judge, hold),
-    ontology: { version: ONTOLOGY_PIN.version, bundle_digest: ONTOLOGY_PIN.bundle_digest },
+    ontology: { version: ONTOLOGY_PIN.version, git_commit: ONTOLOGY_PIN.git_commit, bundle_digest: ONTOLOGY_PIN.bundle_digest },
     verifier_commit: VERIFIER_COMMIT,
     service: buildService(input.service, hold),
     final_verdict: pickEnum(input.finalVerdict, GATE_WORDS, "final_verdict", hold),
