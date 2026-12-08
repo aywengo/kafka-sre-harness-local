@@ -44,6 +44,8 @@ const LOCKED = [
   "memory",
   "memory brief",
   "memory decisions",
+  "memory incidents",
+  "memory incident",
   "memory flag",
   "memory curate",
   "memory accept",
@@ -396,6 +398,27 @@ const walkers = new Map([
   ["memory decisions", async (ctx) => {
     const result = await invoke(ctx, ["memory", "decisions", "--memory", ctx.memory]);
     assert.equal(result.code, 0, result.stderr);
+  }],
+  ["memory incidents", async (ctx) => {
+    const result = await invoke(ctx, ["memory", "incidents", "--memory", ctx.memory]);
+    assert.equal(result.code, 0, result.stderr);
+    assert.equal(result.calls, "");
+  }],
+  ["memory incident", async (ctx) => {
+    const result = await invoke(ctx, [
+      "memory", "incident", "record",
+      "--id", "inc_sanity.01",
+      "--env", "lab",
+      "--root-cause", "Broker disk filled.",
+      "--memory", ctx.memory,
+    ]);
+    assert.equal(result.code, 0, result.stderr);
+    assert.match(result.stdout, /inc_sanity\.01/);
+    assert.equal(result.calls, "");
+    const listed = await invoke(ctx, ["memory", "incidents", "--env", "lab", "--memory", ctx.memory]);
+    assert.equal(listed.code, 0, listed.stderr);
+    assert.match(listed.stdout, /inc_sanity\.01/);
+    assert.equal(listed.calls, "");
   }],
   ["memory flag", async (ctx) => {
     const result = await invoke(ctx, [
