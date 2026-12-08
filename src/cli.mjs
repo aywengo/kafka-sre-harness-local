@@ -142,15 +142,16 @@ function reportAudit(incident, report, flags) {
   const model = report.verification ?? null;
   const evidence = report.evidenceAudit ?? null;
   const contact = report.verifierContact ?? null;
-  // A model review is a decision to check the answer. called is true only when
-  // that check attempted an HTTP call. The tool, the rules and the service
-  // identity come from the check, including one that returned before fetch.
-  // With no model review, an evidence lookup is recorded the same way.
+  // A model review is a decision to check the answer. Its tool, verdict, rules
+  // and failure mode stay, including a local refusal before fetch. called is
+  // true when that check attempted an HTTP call or a cited lookup did. service
+  // is the identity the check parsed, or the lookup's when the check parsed none.
   const reviewed = Boolean(model) || evidence?.reviewed === true;
   const verdict = contact?.verdict ?? model?.finalVerdict;
+  const called = contact?.sent === true || evidence?.called === true;
   const verifier = model
     ? {
-      called: contact?.sent === true,
+      called,
       reviewed: true,
       tool: contact?.tool ?? null,
       verdict: verdict === "none" ? null : verdict,
@@ -180,7 +181,7 @@ function reportAudit(incident, report, flags) {
     environment: [report.cluster],
     collectors: report.collectors,
     verifier,
-    service: model ? (contact?.service ?? null) : (evidence?.service ?? null),
+    service: contact?.service ?? evidence?.service ?? null,
     operator: "not-asked",
   };
 }

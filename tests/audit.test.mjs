@@ -1315,6 +1315,32 @@ test("a model check and a cited lookup keep a previous verifier's identity and s
   }
 });
 
+test("triage --cite keeps the lookup when the model command is refused before fetch", async () => {
+  const fixture = await startFixture({ kind: "stale", pin_status: "release", release_tag: "v0.3.9" });
+  const model = await startAnswerModel("```bash\nkubectl get pods --token placeholder\n```");
+  try {
+    const run = await triageCli({ verifierUrl: fixture.url, modelUrl: model.url, cite: true, timeoutMs: "5000" });
+    assert.equal(run.code, 0, run.stderr);
+    assert.equal(model.requests.length, 1);
+    assert.deepEqual(fixture.requests.map((item) => item.url), ["/v1/lookup-kb"]);
+    const [record] = await records(run.audit);
+    assertClosed(record);
+    assert.equal(record.verifier.called, true);
+    assert.equal(record.verifier.reviewed, true);
+    assert.equal(record.verifier.tool, "check_command");
+    assert.equal(record.verifier.verdict, "block");
+    assert.deepEqual(record.verifier.codes, ["ksre:violation-category/forbidden-operation", "ksre:violation-category/secret-exposure"]);
+    assert.deepEqual(record.verifier.rules, ["ksre:forbidden-operation/credential-in-arguments", "ksre:forbidden-operation/credential-in-arguments"]);
+    assert.equal(record.service.pin_status, "release");
+    assert.equal(record.service.release_tag, "v0.3.9");
+    assert.equal(record.service.stale, true);
+    assert.equal(JSON.stringify(record).includes("placeholder"), false);
+  } finally {
+    await model.close();
+    await fixture.close();
+  }
+});
+
 test("a cited lookup against a release tag other than the configured one says the service is stale", async () => {
   const fixture = await startFixture({ kind: "stale", pin_status: "release", release_tag: "v0.3.9" });
   try {
