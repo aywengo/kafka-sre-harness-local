@@ -16,6 +16,7 @@ import {
   readSelection,
   resolveLlm,
   summarizeOptions,
+  briefTokenBudget,
   writeSelection,
 } from "../src/models.mjs";
 
@@ -33,7 +34,7 @@ test("a config names its models, fills in what is left out, and keeps no secret"
   const config = normalizeLlmConfig({ default: "omlx", models: MODELS });
   assert.equal(config.default, "omlx");
   assert.deepEqual([config.mode, config.local, config.remote], ["single", "", ""], "a missing mode is single and does not require local or remote");
-  assert.deepEqual(config.models[0], { name: "omlx", label: "oMLX", baseUrl: "http://127.0.0.1:8000/v1", api: "openai", model: "big", apiKeyEnv: "OMLX_API_KEY", systemPrompt: undefined, timeoutMs: 600_000, allowRemote: false });
+  assert.deepEqual(config.models[0], { name: "omlx", label: "oMLX", baseUrl: "http://127.0.0.1:8000/v1", api: "openai", model: "big", apiKeyEnv: "OMLX_API_KEY", systemPrompt: undefined, timeoutMs: 600_000, allowRemote: false, maxTokens: undefined, taskMaxTokens: undefined });
   assert.deepEqual([config.models[1].label, config.models[1].apiKeyEnv, config.models[1].timeoutMs], ["ollama", "", undefined], "the label is the name; no key variable means none");
   assert.equal(normalizeLlmConfig({ models: [{ name: "a", baseUrl: "http://x" }] }).models[0].model, "local");
   assert.equal(normalizeLlmConfig({ enabled: false, models: MODELS }), null);
@@ -58,11 +59,51 @@ test("a config that is wrong says what to fix", () => {
     [{ models: [{ ...good, apiKeyEnv: "not a name" }] }, /apiKeyEnv/],
     [{ models: [{ ...good, timeoutSeconds: 0 }] }, /timeoutSeconds/],
     [{ models: [{ ...good, timeoutSeconds: 4000 }] }, /timeoutSeconds/],
+    [{ models: [{ ...good, maxTokens: 99 }] }, /maxTokens/],
+    [{ models: [{ ...good, maxTokens: 8001 }] }, /maxTokens/],
+    [{ models: [{ ...good, maxTokens: 1500.5 }] }, /maxTokens/],
+    [{ models: [{ ...good, maxTokens: "1500" }] }, /maxTokens/],
+    [{ models: [{ ...good, taskMaxTokens: [] }] }, /taskMaxTokens/],
+    [{ models: [{ ...good, taskMaxTokens: { notes: 1500 } }] }, /taskMaxTokens/],
+    [{ models: [{ ...good, taskMaxTokens: { note: 50 } }] }, /taskMaxTokens\.note/],
     [{ models: [{ ...good, systemPrompt: 5 }] }, /systemPrompt/],
     [{ default: "ghost", models: [good] }, /"default" names "ghost"/],
   ];
   for (const [value, message] of cases) assert.throws(() => normalizeLlmConfig(value), message, JSON.stringify(value).slice(0, 80));
   assert.doesNotThrow(() => normalizeLlmConfig({ default: ENV_PROFILE, models: [good] }), "the default may be the environment's model");
+});
+
+test("maxTokens and taskMaxTokens are optional whole-number budgets", () => {
+  const good = { name: "a", baseUrl: "http://127.0.0.1:1/v1" };
+  const config = normalizeLlmConfig({ models: [{ ...good, maxTokens: 1500, taskMaxTokens: { brief: 1600, digest: 1400, note: 700, tidy: 1800 } }] });
+  assert.equal(config.models[0].maxTokens, 1500);
+  assert.deepEqual(config.models[0].taskMaxTokens, { brief: 1600, digest: 1400, note: 700, tidy: 1800 });
+  assert.equal(normalizeLlmConfig({ models: [{ ...good, maxTokens: 100 }] }).models[0].maxTokens, 100);
+  assert.equal(normalizeLlmConfig({ models: [{ ...good, maxTokens: 8000 }] }).models[0].maxTokens, 8000);
+  assert.equal(normalizeLlmConfig({ models: [{ ...good, taskMaxTokens: { note: 100 } }] }).models[0].taskMaxTokens.note, 100);
+  assert.equal(normalizeLlmConfig({ models: [{ ...good, taskMaxTokens: { tidy: 8000 } }] }).models[0].taskMaxTokens.tidy, 8000);
+  assert.equal(normalizeLlmConfig({ models: [{ ...good, taskMaxTokens: {} }] }).models[0].taskMaxTokens, undefined);
+  assert.equal(normalizeLlmConfig({ models: [{ ...good, maxTokens: null, taskMaxTokens: null }] }).models[0].maxTokens, undefined);
+  const profile = listProfiles(config, {})[0];
+  assert.equal(profile.maxTokens, 1500);
+  assert.deepEqual(profile.taskMaxTokens, config.models[0].taskMaxTokens);
+  const options = summarizeOptions(profile);
+  assert.equal(options.maxTokens, undefined, "a report summary does not inherit the brief budget");
+  assert.deepEqual(options.briefTokens, { maxTokens: 1500, taskMaxTokens: profile.taskMaxTokens });
+});
+
+test("briefTokenBudget accepts only the four brief tasks and ignores a prototype key", () => {
+  assert.throws(() => briefTokenBudget({}, "curate"), /brief, digest, note, and tidy/);
+  assert.throws(() => briefTokenBudget({}, "toString"), /brief, digest, note, and tidy/);
+  const inherited = Object.create({ brief: 4000 });
+  assert.equal(briefTokenBudget({ taskMaxTokens: inherited }, "brief"), 1500);
+  assert.equal(briefTokenBudget({ taskMaxTokens: inherited, maxTokens: 2000 }, "brief"), 2000);
+  const own = Object.create({ brief: 4000 });
+  own.note = 700;
+  assert.equal(briefTokenBudget({ taskMaxTokens: own }, "note"), 700);
+  assert.equal(briefTokenBudget({ taskMaxTokens: own }, "brief"), 1500);
+  const stored = normalizeLlmConfig({ models: [{ name: "a", baseUrl: "http://127.0.0.1:1/v1", taskMaxTokens: inherited }] });
+  assert.equal(stored.models[0].taskMaxTokens, undefined);
 });
 
 test("no file means no config; a broken one says so", async () => {
@@ -288,6 +329,9 @@ test("the shipped config/llm.example.json is valid, carries no key, and shows bo
   const config = normalizeLlmConfig(JSON.parse(await (await import("node:fs/promises")).readFile(file, "utf8")));
   assert.equal(config.default, "omlx");
   assert.equal(config.mode, "single", "the shipped example has no mode, so it stays single");
+  assert.equal(config.models[0].maxTokens, 1500);
+  assert.deepEqual(config.models[0].taskMaxTokens, { brief: 1500, digest: 1500, note: 1500, tidy: 1500 });
+  assert.equal(config.models[1].maxTokens, undefined, "a model may leave the budget unset");
   assert.deepEqual(config.models.map((m) => [m.name, m.api]), [["omlx", "openai"], ["ollama", "openai"], ["claude", "anthropic"], ["gateway", "anthropic"]]);
   for (const hosted of config.models.filter((m) => m.api === "anthropic")) assert.equal(hosted.allowRemote, true, `${hosted.name} says it leaves the machine`);
   assert.equal(config.models.filter((m) => m.allowRemote).length, 2, "only the hosted ones may leave");

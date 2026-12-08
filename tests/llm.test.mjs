@@ -148,6 +148,77 @@ test("the length of the answer is the task's to set, and a report summary keeps 
   await summarize("facts", base);
   await summarize("facts", { ...base, maxTokens: 1200 });
   assert.deepEqual(bodies.map((body) => body.max_tokens), [600, 1200]);
+  assert.deepEqual(Object.keys(bodies[0]).sort(), ["max_tokens", "messages", "model", "temperature"]);
+  await summarize("facts", { ...base, chatTemplateKwargs: { enable_thinking: false } });
+  assert.deepEqual(bodies[2].chat_template_kwargs, { enable_thinking: false });
+  assert.equal(bodies[2].max_tokens, 600);
+  assert.equal(bodies[2].model, "local");
+  assert.equal(bodies[2].temperature, 0);
+  assert.ok(Array.isArray(bodies[2].messages));
+});
+
+test("an empty answer that used the whole budget names that limit, for both API shapes", async () => {
+  const fixedReason = (n, stop) => `The model used all ${n} tokens before it answered (${stop}). Turn thinking off for this model, with chatTemplateKwargs in config/llm.json or in the model server.`;
+  const budgetReason = (n, stop) => `The model used all ${n} tokens before it answered (${stop}). Raise maxTokens or taskMaxTokens for this model in config/llm.json, or turn thinking off with chatTemplateKwargs or in the model server.`;
+  const openai = (body, extra = {}) => summarize("facts", {
+    baseUrl: "http://127.0.0.1:1/v1",
+    ...extra,
+    fetchImpl: async (_url, init) => {
+      const sent = JSON.parse(init.body).max_tokens;
+      return { ok: true, json: async () => (typeof body === "function" ? body(sent) : body) };
+    },
+  });
+
+  const hit = await openai({ choices: [{ message: { content: "<think>only reasoning</think>" }, finish_reason: "length" }] }, { maxTokens: 1500 });
+  assert.equal(hit.used, false);
+  assert.equal(hit.reason, fixedReason(1500, "finish_reason=length"));
+  assert.equal(hit.reason.includes("Raise maxTokens"), false);
+  assert.equal("providerError" in hit, false);
+
+  const budget = await openai({ choices: [{ message: { content: null }, finish_reason: "length" }] }, { maxTokens: 1500, configurableBudget: true });
+  assert.equal(budget.reason, budgetReason(1500, "finish_reason=length"));
+
+  const bare = await openai({ choices: [{ message: { content: null }, finish_reason: "length" }] });
+  assert.equal(bare.reason, fixedReason(600, "finish_reason=length"), "with no maxTokens, N is the 600 sent on a report summary");
+  assert.equal(bare.reason.includes("Raise maxTokens"), false);
+
+  const emptyStop = await openai({ choices: [{ message: { content: "" }, finish_reason: "stop" }] }, { maxTokens: 1500 });
+  assert.equal(emptyStop.reason, "Local model returned an empty answer.");
+  const thinkStop = await openai({ choices: [{ message: { content: "<think>x</think>" }, finish_reason: "stop" }] }, { maxTokens: 1500 });
+  assert.equal(thinkStop.reason, "Local model returned an empty answer.");
+  const missingReason = await openai({ choices: [{ message: { content: "" } }] }, { maxTokens: 1500 });
+  assert.equal(missingReason.reason, "Local model returned an empty answer.");
+
+  const kept = await openai({ choices: [{ message: { content: "<think>x</think>kept" }, finish_reason: "length" }] }, { maxTokens: 1500 });
+  assert.equal(kept.used, true);
+  assert.equal(kept.text, "kept");
+
+  const anthropicHit = await summarize("facts", {
+    api: "anthropic",
+    baseUrl: "http://127.0.0.1:1/v1",
+    maxTokens: 1800,
+    fetchImpl: async () => ({ ok: true, json: async () => ({ stop_reason: "max_tokens", content: [{ type: "thinking", thinking: "plan" }, { type: "text", text: "<think>more</think>" }] }) }),
+  });
+  assert.equal(anthropicHit.used, false);
+  assert.equal(anthropicHit.reason, fixedReason(1800, "stop_reason=max_tokens"));
+  assert.equal(anthropicHit.reason.includes("Raise maxTokens"), false);
+
+  const anthropicBudget = await summarize("facts", {
+    api: "anthropic",
+    baseUrl: "http://127.0.0.1:1/v1",
+    maxTokens: 1800,
+    configurableBudget: true,
+    fetchImpl: async () => ({ ok: true, json: async () => ({ stop_reason: "max_tokens", content: [{ type: "text", text: "" }] }) }),
+  });
+  assert.equal(anthropicBudget.reason, budgetReason(1800, "stop_reason=max_tokens"));
+
+  const anthropicEmpty = await summarize("facts", {
+    api: "anthropic",
+    baseUrl: "http://127.0.0.1:1/v1",
+    maxTokens: 1800,
+    fetchImpl: async () => ({ ok: true, json: async () => ({ stop_reason: "end_turn", content: [] }) }),
+  });
+  assert.equal(anthropicEmpty.reason, "Local model returned an empty answer.");
 });
 
 test("the Messages API is spoken as itself: its path, its key header, its body and its answer", async () => {
