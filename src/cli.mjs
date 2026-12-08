@@ -37,6 +37,7 @@ import {
 } from "./memory.mjs";
 import { resolveSchedules, runDue } from "./schedule.mjs";
 import { fileURLToPath } from "node:url";
+import { formatRecallText, parseRecallSince, parseRecallTypes, recallMemory, reindexMemory } from "./memory-index.mjs";
 import { exportBrief } from "./briefs.mjs";
 import { JOURNAL_ALL_PROMPT, JOURNAL_ENVIRONMENT_PROMPT, loadJournalConfig, writeJournalDay } from "./journal.mjs";
 import { buildTimeline, parseSince, parseUntil, renderTimeline, TIMELINE_USAGE, timelineFileName, timelineJson } from "./timeline.mjs";
@@ -627,6 +628,64 @@ async function runTick(flags) {
   if (failed.length > 0) process.exitCode = 1;
 }
 
+async function runMemoryRecall(flags, positionals) {
+  requireBare(flags, "all-envs");
+  requireBare(flags, "unframed");
+  requireBare(flags, "json");
+  const allEnvs = flags["all-envs"] === true;
+  const unframed = flags.unframed === true;
+  const json = flags.json === true;
+  let env = "";
+  if (flags.env !== undefined) {
+    if (flags.env === true) throw new Error("--env needs a value.");
+    env = String(flags.env);
+    if (acceptId(env, ENV_NAME) !== env) throw new Error("Environment was rejected.");
+  }
+  if (!allEnvs && env === "") throw new Error("memory recall needs --env <env>, or --all-envs.");
+  const query = positionals.slice(1).join(" ").trim();
+  if (!query) throw new Error("memory recall needs a query.");
+  let limit = 10;
+  if (flags.limit !== undefined) {
+    if (flags.limit === true || !/^\d+$/.test(String(flags.limit))) throw new Error("memory --limit must be at least 1.");
+    limit = Number(flags.limit);
+    if (limit < 1) throw new Error("memory --limit must be at least 1.");
+  }
+  const now = flags.now ? new Date(flags.now) : new Date();
+  if (Number.isNaN(now.getTime())) throw new Error("--now is not a time.");
+  const types = flags.type === undefined ? [] : parseRecallTypes(flags.type === true ? true : String(flags.type));
+  const since = flags.since === undefined ? "" : parseRecallSince(flags.since === true ? "" : String(flags.since), now);
+  const hits = await recallMemory({
+    repoRoot: path.resolve("."),
+    memoryDir: memoryDir(flags),
+    outboxDir: flagPath(flags, "outbox", "outbox"),
+    env,
+    allEnvs,
+    query,
+    types,
+    since,
+    limit,
+    now,
+  });
+  if (json) {
+    process.stdout.write(`${JSON.stringify(hits, null, 2)}\n`);
+    return;
+  }
+  const text = formatRecallText(hits);
+  const body = unframed ? text : frameUntrustedMemory(text, { label: allEnvs ? "all environments" : env });
+  process.stdout.write(body.endsWith("\n") ? body : `${body}\n`);
+}
+
+async function runMemoryReindex(flags) {
+  requireBare(flags, "json");
+  const result = await reindexMemory({
+    repoRoot: path.resolve("."),
+    memoryDir: memoryDir(flags),
+    outboxDir: flagPath(flags, "outbox", "outbox"),
+  });
+  if (flags.json === true) process.stdout.write(`${JSON.stringify(result)}\n`);
+  else process.stdout.write(`memory reindex: ${result.files} files, ${result.rows} rows\n`);
+}
+
 async function main() {
   const { cmd, flags, positionals } = parseArgs(process.argv.slice(2));
   if (!cmd || cmd === "help" || flags.help) {
@@ -651,8 +710,11 @@ async function main() {
                       checks a Strimzi or Argo CD manifest with the verifier and prints it with a Git diff; it applies nothing and publishes nothing,
                       and --bundle or --repo/--branch make files or a local branch only when a person answers yes at the terminal;
                       the optional judge is read from config/verifier.json under the harness root, or under --root, as the launcher reads it
-  memory [show|brief|decisions|incidents|incident|flag|curate|accept|dismiss|lint|decision|supersede|agent|notes] [--memory memory]
+  memory [show|brief|decisions|incidents|incident|flag|curate|accept|dismiss|lint|decision|supersede|agent|notes|recall|reindex] [--memory memory]
   memory brief --env <env> [--max-tokens 800] [--all-envs] [--unframed] [--json]   reads local memory only; historical context, not a live cluster read
+  memory recall --env <env> "<query>" [--type incident,decision,note,ack,action,journal] [--since <90d|24h|ISO>] [--limit 10] [--all-envs] [--unframed] [--json]
+                      rebuildable local search; historical context, not a live cluster read; --all-envs, --unframed, and --json take no value
+  memory reindex [--json]   rebuild .state/memory-index.sqlite from memory/ and outbox/journal/
   memory decisions [--env <env>] [--status active|overdue|all] [--resource <name>] [--json]
   memory incident record --id <inc_id> --env <env> --root-cause "..." [--cluster name]
                       [--started-at ISO] [--resolved-at ISO] [--finding-key k] [--resource name]
@@ -763,6 +825,14 @@ Real routes stay in config/clusters.json and config/schedules.json.
 
   if (cmd === "memory") {
     const sub = positionals[0] || "show";
+    if (sub === "recall") {
+      await runMemoryRecall(flags, positionals);
+      return;
+    }
+    if (sub === "reindex") {
+      await runMemoryReindex(flags);
+      return;
+    }
     const dir = memoryDir(flags);
     const when = flags.now ? new Date(flags.now) : new Date();
     const limit = Number(flags.limit || 20);
@@ -990,7 +1060,7 @@ Real routes stay in config/clusters.json and config/schedules.json.
       process.stdout.write(`dismissed ${result.id}\n`);
       return;
     }
-    throw new Error(`Unknown memory command "${sub}". Try memory, memory brief, memory decisions, memory decision, memory incident record, memory incidents, memory supersede, memory flag, memory curate, memory accept, memory lint, or memory dismiss.`);
+    throw new Error(`Unknown memory command "${sub}". Try memory, memory brief, memory decisions, memory decision, memory incident record, memory incidents, memory supersede, memory flag, memory curate, memory accept, memory lint, memory recall, memory reindex, or memory dismiss.`);
   }
 
   if (cmd === "dashboard") {
