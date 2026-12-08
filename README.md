@@ -257,16 +257,32 @@ node --test tests/
 
 ```text
 triage --file incidents/example-lag.json [--config config/clusters.json] [--no-llm] [--max-retries 0|1|2] [--cite] [--deliver local]
-health --cluster demo [--config config/clusters.json] [--no-llm] [--max-retries 0|1|2] [--cite]
+health --cluster demo [--config config/clusters.json] [--deliver local] [--no-llm] [--max-retries 0|1|2] [--cite]
+loops [--schedules config/schedules.json] [--config config/clusters.json]
+briefs export [--outbox outbox]
+journal [--day YYYY-MM-DD] [--no-llm] [--summaries]
+journal timeline --incident <inc_id> | --since <6h|24h|7d|ISO>
+runbooks [--match "<finding line>"]
 tick [--schedules config/schedules.json] [--state .state/schedules.json] [--max-retries 0|1|2]
-clusters [--config config/clusters.json]
-environments [--config config/clusters.json]
+clusters --config config/clusters.example.json
+connect --cluster demo [--config config/clusters.json]
 slack [--config config/clusters.json] [--no-llm] [--max-retries 0|1|2] [--watch]
 gate [--config config/clusters.json] -- kubectl …
 propose --cluster demo --file proposed.yaml [--base current.yaml] [--path <path>] [--summary "<one line>"] [--config config/clusters.json] [--json] [--bundle] [--repo <clone> --branch <new>] [--outbox outbox] [--audit outbox/audit] [--root <harness root>]
-memory [--limit 20]
-memory flag|curate|accept …
+memory [show|brief|decisions|incidents|incident|flag|curate|accept|dismiss|lint|decision|supersede|agent|notes|recall|reindex]
+memory brief --env <env>
+memory recall --env <env> "<query>"
+memory reindex
+memory decisions [--env <env>]
+memory incident record --id <inc_id> --env <env> --root-cause "..."
+memory incidents [--env <env>]
+memory decision --topic ... --title "..." --decision "..." --because "..."
+memory supersede <id> --decision "..." --because "..."
+memory lint
+memory agent --add "..."
+memory notes [list]
+memory notes archive <id> | restore <id> | promote <id>
 dashboard [--port 4173]
 ```
 
-`clusters` and `environments` default to the example file, so a fresh checkout prints `lab`, `demo`, and `prod` with their trust. `triage` and `health` default to `config/clusters.json`. `dashboard` listens on `http://127.0.0.1:4173/`.
+`environments` is an alias of `clusters`. Both default to the example file, so a fresh checkout prints `lab`, `demo`, and `prod` with their trust. `triage` and `health` default to `config/clusters.json`. `dashboard` listens on `http://127.0.0.1:4173/`.

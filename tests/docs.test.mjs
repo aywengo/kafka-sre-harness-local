@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { access, readFile } from "node:fs/promises";
+import { access, readFile, readdir } from "node:fs/promises";
 import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
@@ -115,4 +115,160 @@ test(".env.example lists the variables the harness reads, holds no value, and is
   if (spawnSync("git", ["rev-parse", "--is-inside-work-tree"], { cwd: root }).status !== 0) return;
   assert.equal(ignored(".env.example").status, 1, ".env.example is committed");
   assert.equal(ignored(".env").status, 0, ".env is not");
+});
+
+// docs/*.md, the README, and each skill. A relative link has to reach a file, and a heading when it names one.
+async function linkedMarkdown() {
+  const docs = (await readdir(path.join(root, "docs"))).filter((name) => name.endsWith(".md")).map((name) => path.join("docs", name));
+  const skills = [];
+  for (const name of await readdir(path.join(root, "skills"))) {
+    const relative = path.join("skills", name, "SKILL.md");
+    try {
+      await access(path.join(root, relative));
+      skills.push(relative);
+    } catch {
+      // A directory under skills/ without a SKILL.md is not one of these pages.
+    }
+  }
+  return ["README.md", ...docs, ...skills].sort();
+}
+
+test("every docs page, the README, and each skill has no broken relative link", async () => {
+  const files = await linkedMarkdown();
+  assert.equal(files.includes(path.join("docs", "how-to.md")), true);
+  assert.equal(files.includes("README.md"), true);
+  assert.equal(files.includes(path.join("skills", "kafka-sre", "SKILL.md")), true);
+  for (const name of files) {
+    assert.deepEqual(await brokenLinks(path.join(root, name)), [], name);
+  }
+});
+
+test("docs/architecture.md names every src module, and every module it names is a file", async () => {
+  const doc = await readFile(path.join(root, "docs", "architecture.md"), "utf8");
+  const named = new Set([...doc.matchAll(/src\/([a-z0-9-]+)\.mjs/g)].map((match) => `${match[1]}.mjs`));
+  const files = (await readdir(path.join(root, "src"))).filter((name) => name.endsWith(".mjs")).sort();
+  assert.deepEqual(files.filter((name) => !named.has(name)), []);
+  for (const name of named) await access(path.join(root, "src", name));
+});
+
+// Usage lines in `kafka-sre help` are indented two spaces. A continuation is indented further.
+// A subcommand is a bare word before the flags, a name in a bracket of only names, or the first
+// word of a bracket that then gives flags. `environments` is not printed: it is the clusters alias.
+function splitTopLevel(text, separator) {
+  const parts = [];
+  let depth = 0;
+  let start = 0;
+  for (let i = 0; i < text.length; i += 1) {
+    const ch = text[i];
+    if (ch === "[") depth += 1;
+    else if (ch === "]") depth = Math.max(0, depth - 1);
+    else if (depth === 0 && text.startsWith(separator, i)) {
+      parts.push(text.slice(start, i));
+      i += separator.length - 1;
+      start = i + 1;
+    }
+  }
+  parts.push(text.slice(start));
+  return parts;
+}
+
+function subcommandsOf(rest) {
+  const found = [];
+  for (const segment of splitTopLevel(rest, " | ")) {
+    let text = segment.trim();
+    while (true) {
+      const word = /^([a-z][a-z0-9-]*)\b/.exec(text);
+      if (!word) break;
+      found.push(word[1]);
+      text = text.slice(word[0].length).trimStart();
+    }
+    const bracket = /^\[([^\]]*)\]/.exec(text);
+    if (!bracket) continue;
+    const inside = bracket[1].trim();
+    if (/^[a-z0-9|]+$/.test(inside)) found.push(...inside.split("|").filter(Boolean));
+    else {
+      const first = /^([a-z][a-z0-9-]*)\b/.exec(inside);
+      if (first) found.push(first[1]);
+    }
+  }
+  return found;
+}
+
+function helpCatalog(help) {
+  const commands = new Map();
+  for (const line of help.split("\n")) {
+    const match = /^  ([a-z][a-z0-9-]*)\b(.*)$/.exec(line);
+    if (!match) continue;
+    if (!commands.has(match[1])) commands.set(match[1], new Set());
+    for (const sub of subcommandsOf(match[2])) commands.get(match[1]).add(sub);
+  }
+  return commands;
+}
+
+function sectionUnder(markdown, heading) {
+  const start = markdown.indexOf(`## ${heading}\n`);
+  assert.notEqual(start, -1, `## ${heading}`);
+  const rest = markdown.slice(start + `## ${heading}\n`.length);
+  const next = rest.search(/\n## /);
+  return next < 0 ? rest : rest.slice(0, next);
+}
+
+test("every command and subcommand in the help text appears in the README Commands section", async () => {
+  const help = spawnSync(process.execPath, ["src/cli.mjs", "help"], { cwd: root, encoding: "utf8" });
+  assert.equal(help.status, 0);
+  const commands = helpCatalog(help.stdout);
+  assert.equal(commands.has("clusters"), true);
+  assert.equal(commands.has("environments"), false);
+  const commandsSection = sectionUnder(await readFile(path.join(root, "README.md"), "utf8"), "Commands");
+  const missing = [];
+  for (const [command, subs] of commands) {
+    if (!new RegExp(`\\b${command}\\b`).test(commandsSection)) missing.push(command);
+    for (const sub of subs) {
+      if (!new RegExp(`\\b${sub}\\b`).test(commandsSection)) missing.push(`${command} ${sub}`);
+    }
+  }
+  assert.deepEqual(missing, []);
+  assert.match(commandsSection, /`environments` is an alias of `clusters`/);
+});
+
+// A code span that names a CLI invocation: `memory brief`, `journal timeline`, or the same
+// after `node src/cli.mjs`. A path such as `memory/decisions.jsonl` is not one. The shipped
+// and planned column wording is not checked.
+function invocationOf(span, commands) {
+  let rest = span.trim();
+  if (rest.startsWith("node src/cli.mjs ")) rest = rest.slice("node src/cli.mjs ".length);
+  else if (!/^[a-z][a-z0-9-]*(\s|$)/.test(rest)) return null;
+  const command = /^([a-z][a-z0-9-]*)\b/.exec(rest);
+  if (!command || !commands.has(command[1])) return null;
+  const after = rest.slice(command[0].length);
+  if (after.startsWith("/")) return null;
+  const subs = [];
+  let tail = after.trimStart();
+  let word = /^([a-z][a-z0-9-]*)\b/.exec(tail);
+  while (word) {
+    subs.push(word[1]);
+    tail = tail.slice(word[0].length).trimStart();
+    word = /^([a-z][a-z0-9-]*)\b/.exec(tail);
+  }
+  return { command: command[1], subs };
+}
+
+test("memory architecture links resolve, and a code span that names a module or a CLI subcommand names one that exists", async () => {
+  const file = path.join(root, "docs", "memory-architecture.md");
+  assert.deepEqual(await brokenLinks(file), []);
+  const doc = await readFile(file, "utf8");
+  const help = spawnSync(process.execPath, ["src/cli.mjs", "help"], { cwd: root, encoding: "utf8" });
+  assert.equal(help.status, 0);
+  const commands = helpCatalog(help.stdout);
+  for (const span of doc.matchAll(/`([^`\n]+)`/g)) {
+    const text = span[1];
+    for (const match of text.matchAll(/src\/[a-z0-9-]+\.mjs/g)) {
+      await access(path.join(root, match[0]));
+    }
+    const invocation = invocationOf(text, commands);
+    if (!invocation) continue;
+    for (const sub of invocation.subs) {
+      assert.equal(commands.get(invocation.command).has(sub), true, `${text} names ${invocation.command} ${sub}, which the help text does not print`);
+    }
+  }
 });
