@@ -1,0 +1,67 @@
+{
+  "apiVersion": "v1",
+  "kind": "List",
+  "items": [
+    {
+      "apiVersion": "kafka.strimzi.io/v1beta2",
+      "kind": "KafkaConnector",
+      "metadata": {
+        "name": "orders-sink",
+        "namespace": "connect-a",
+        "labels": {
+          "strimzi.io/cluster": "connect-a"
+        }
+      },
+      "status": {
+        "conditions": [
+          {
+            "type": "Ready",
+            "status": "False"
+          }
+        ],
+        "connectorStatus": {
+          "connector": {
+            "state": "RUNNING"
+          },
+          "tasks": [
+            {
+              "id": 0,
+              "state": "FAILED",
+              "trace": "org.apache.kafka.connect.errors.ConnectException: Exiting WorkerSinkTask due to unrecoverable exception.\nCaused by: org.apache.kafka.connect.errors.ConnectException: sink failed for topic orders\n"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "apiVersion": "kafka.strimzi.io/v1beta2",
+      "kind": "KafkaConnector",
+      "metadata": {
+        "name": "mirror-source",
+        "namespace": "connect-b",
+        "labels": {
+          "strimzi.io/cluster": "connect-b"
+        }
+      },
+      "status": {
+        "conditions": [
+          {
+            "type": "Ready",
+            "status": "True"
+          }
+        ],
+        "connectorStatus": {
+          "connector": {
+            "state": "RUNNING"
+          },
+          "tasks": [
+            {
+              "id": 0,
+              "state": "RUNNING"
+            }
+          ]
+        }
+      }
+    }
+  ]
+}

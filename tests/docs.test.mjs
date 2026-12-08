@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { access, readFile } from "node:fs/promises";
+import { access, readdir, readFile } from "node:fs/promises";
 import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
@@ -115,4 +115,117 @@ test(".env.example lists the variables the harness reads, holds no value, and is
   if (spawnSync("git", ["rev-parse", "--is-inside-work-tree"], { cwd: root }).status !== 0) return;
   assert.equal(ignored(".env.example").status, 1, ".env.example is committed");
   assert.equal(ignored(".env").status, 0, ".env is not");
+});
+
+test("every docs page and every skill has no broken relative link", async () => {
+  const docsDir = path.join(root, "docs");
+  const docs = (await readdir(docsDir)).filter((name) => name.endsWith(".md")).map((name) => path.join(docsDir, name));
+  const skills = [];
+  for (const name of await readdir(path.join(root, "skills"))) {
+    const skill = path.join(root, "skills", name, "SKILL.md");
+    try {
+      await access(skill);
+      skills.push(skill);
+    } catch {
+      // a directory under skills/ that is not a skill
+    }
+  }
+  assert.ok(docs.some((file) => file.endsWith(`${path.sep}how-to.md`)));
+  assert.ok(skills.length >= 8);
+  const broken = [];
+  for (const file of [...docs, ...skills]) broken.push(...await brokenLinks(file));
+  assert.deepEqual(broken, []);
+});
+
+test("architecture.md names every src module", async () => {
+  const page = await readFile(path.join(root, "docs", "architecture.md"), "utf8");
+  const modules = (await readdir(path.join(root, "src"))).filter((name) => name.endsWith(".mjs"));
+  const missing = modules.filter((name) => !page.includes(`src/${name}`)).sort();
+  assert.deepEqual(missing, []);
+});
+
+function commandWords(text) {
+  const words = [];
+  for (const word of text.trim().split(/\s+/)) {
+    if (!word || word.startsWith("-") || word.startsWith("<") || word.startsWith("[") || word.startsWith('"') || word.startsWith("'")) break;
+    const clean = word.replace(/[^a-z-].*$/i, "");
+    if (!/^[a-z][a-z-]*$/.test(clean)) break;
+    words.push(clean);
+  }
+  return words;
+}
+
+function helpCommands(help) {
+  const commands = new Set();
+  for (const raw of help.split("\n")) {
+    if (!/^  [a-z]/.test(raw)) continue;
+    const line = raw.trim();
+    const group = line.match(/\[([a-z][a-z|-]*)\]/);
+    const variants = group ? group[1].split("|").map((alt) => line.replace(group[0], alt)) : [line];
+    for (const variant of variants) {
+      const pieces = variant.split(/\s+\|\s+(?=[a-z])/);
+      let lead = null;
+      for (const piece of pieces) {
+        const words = commandWords(piece);
+        if (words.length === 0) continue;
+        const full = lead && words[0] !== lead[0] ? [...lead.slice(0, -1), ...words] : words;
+        if (lead === null) lead = words;
+        commands.add(full[0]);
+        commands.add(full.join(" "));
+      }
+    }
+    const inline = line.match(/\[([a-z][a-z-]*)\b/);
+    if (inline) {
+      const before = commandWords(line.slice(0, line.indexOf(inline[0])));
+      if (before.length > 0) commands.add([...before, inline[1]].join(" "));
+    }
+  }
+  return [...commands].sort();
+}
+
+function commandsSection(readme) {
+  const start = readme.indexOf("\n## Commands\n");
+  assert.notEqual(start, -1);
+  const rest = readme.slice(start + 1);
+  const next = rest.indexOf("\n## ");
+  return next === -1 ? rest : rest.slice(0, next);
+}
+
+function listsCommand(section, command) {
+  const body = command.replace(/[.*+?^${}()|[\]\\]/g, "\\$&").replace(/ /g, "\\s+");
+  return new RegExp(`(?:^|\\n|\\s)${body}(?![a-z-])`).test(section);
+}
+
+test("README Commands lists every command the CLI help text prints", async () => {
+  const help = spawnSync(process.execPath, ["src/cli.mjs", "help"], { cwd: root, encoding: "utf8" });
+  assert.equal(help.status, 0, help.stderr);
+  const section = commandsSection(await readFile(path.join(root, "README.md"), "utf8"));
+  const missing = helpCommands(help.stdout).filter((command) => !listsCommand(section, command));
+  assert.deepEqual(missing, []);
+});
+
+function columnText(markdown, index) {
+  const start = markdown.indexOf("| Area |");
+  assert.notEqual(start, -1);
+  const rest = markdown.slice(start);
+  const end = rest.indexOf("\n## ");
+  const table = end === -1 ? rest : rest.slice(0, end);
+  const rows = table.split("\n").filter((line) => line.startsWith("|") && !/^\|\s*---/.test(line));
+  return rows.slice(1).map((row) => row.split("|").slice(1, -1).map((cell) => cell.trim())[index]).join("\n");
+}
+
+test("the memory architecture shipped column names what shipped, and the planned column keeps episodes and SQLite recall", async () => {
+  const markdown = await readFile(path.join(root, "docs", "memory-architecture.md"), "utf8");
+  const shipped = columnText(markdown, 1);
+  const planned = columnText(markdown, 2);
+  assert.match(shipped, /correlation ids/i);
+  assert.match(shipped, /memory brief/);
+  assert.match(shipped, /verifier on memory accept/);
+  assert.match(planned, /episode files/i);
+  assert.match(planned, /SQLite recall/);
+  assert.doesNotMatch(shipped, /episode files/i);
+  assert.doesNotMatch(shipped, /SQLite recall/);
+  assert.doesNotMatch(planned, /correlation ids/i);
+  assert.doesNotMatch(planned, /memory brief/);
+  assert.doesNotMatch(planned, /verifier on memory accept/);
 });

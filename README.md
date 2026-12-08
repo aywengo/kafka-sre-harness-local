@@ -258,14 +258,36 @@ node --test tests/
 ```text
 triage --file incidents/example-lag.json [--config config/clusters.json] [--no-llm] [--max-retries 0|1|2] [--cite] [--deliver local]
 health --cluster demo [--config config/clusters.json] [--no-llm] [--max-retries 0|1|2] [--cite]
+loops [--schedules config/schedules.json] [--config config/clusters.json]
+briefs export [--outbox outbox]
+journal [--day YYYY-MM-DD] [--no-llm] [--summaries]
+journal timeline --incident <inc_id> | --since <6h|24h|7d|ISO>
+runbooks [--match "<finding line>"]
 tick [--schedules config/schedules.json] [--state .state/schedules.json] [--max-retries 0|1|2]
 clusters [--config config/clusters.json]
 environments [--config config/clusters.json]
+connect --cluster demo [--config config/clusters.json]
 slack [--config config/clusters.json] [--no-llm] [--max-retries 0|1|2] [--watch]
 gate [--config config/clusters.json] -- kubectl …
 propose --cluster demo --file proposed.yaml [--base current.yaml] [--path <path>] [--summary "<one line>"] [--config config/clusters.json] [--json] [--bundle] [--repo <clone> --branch <new>] [--outbox outbox] [--audit outbox/audit] [--root <harness root>]
-memory [--limit 20]
-memory flag|curate|accept …
+memory show
+memory brief --env <env>
+memory decisions [--env <env>]
+memory incident record --id <inc_id> --env <env> --root-cause "..."
+memory incidents [--env <env>]
+memory decision --topic architecture|infra|operations|incident|slo-exception|security --title "..." --decision "..." --because "..."
+memory flag
+memory curate
+memory accept <id>
+memory dismiss <id>
+memory lint
+memory supersede <id> --decision "..." --because "..."
+memory agent --add "..."
+memory notes
+memory notes list
+memory notes archive <id>
+memory notes restore <id>
+memory notes promote <id>
 dashboard [--port 4173]
 ```
 

@@ -1,0 +1,46 @@
+{
+  "apiVersion": "v1",
+  "kind": "List",
+  "items": [
+    {
+      "apiVersion": "kafka.strimzi.io/v1beta2",
+      "kind": "KafkaConnect",
+      "metadata": {
+        "name": "connect-a",
+        "namespace": "connect-a"
+      },
+      "spec": {
+        "replicas": 2
+      },
+      "status": {
+        "replicas": 2,
+        "conditions": [
+          {
+            "type": "Ready",
+            "status": "True"
+          }
+        ]
+      }
+    },
+    {
+      "apiVersion": "kafka.strimzi.io/v1beta2",
+      "kind": "KafkaConnect",
+      "metadata": {
+        "name": "connect-b",
+        "namespace": "connect-b"
+      },
+      "spec": {
+        "replicas": 1
+      },
+      "status": {
+        "replicas": 1,
+        "conditions": [
+          {
+            "type": "Ready",
+            "status": "True"
+          }
+        ]
+      }
+    }
+  ]
+}
