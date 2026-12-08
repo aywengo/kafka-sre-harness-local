@@ -41,7 +41,7 @@ The pinned server implements all eight. This client sends `command`, `manifest_y
 
 ## Ontology pin
 
-kafka-sre-ontology `0.3.0`, the published release `v0.3.0`, at `a0c74966ec2e931f410a045b2c2f9f63d95a94c8`, bundle `sha256:5fb38c3104aa19e13382ae2af10bc25f3cc06dfbc8562e3ac277d0a18829242a`. The client sends that version and digest on every call and refuses a reply on any other line. `0.2.0` is refused. A later 0.3.x build with a different commit or digest is refused until this pin moves. `unverified` is only `result.claim_status`. A verdict named `unverified` is a bad reply.
+kafka-sre-ontology `0.3.0`, the published release `v0.3.0`, at `a0c74966ec2e931f410a045b2c2f9f63d95a94c8`, bundle `sha256:5fb38c3104aa19e13382ae2af10bc25f3cc06dfbc8562e3ac277d0a18829242a`. The client sends that version and digest on every call and refuses a reply on any other line. `0.2.0` is refused. A later 0.3.x build with a different commit or digest is refused until this pin moves. The same commit and digest were also served with `pin_status: unreleased-commit` and no release tag. A reply is accepted only when `pin_status` is `release` and `release_tag` is `v0.3.0`. Anything else with that commit and digest is a stale service and fails closed. The audit record keeps the configured verifier commit in `verifier_commit` and the identity the service returned in `service`. `unverified` is only `result.claim_status`. A verdict named `unverified` is a bad reply.
 
 ## Fail closed
 

@@ -408,6 +408,7 @@ function startService(args, cwd) {
   child.stderr.setEncoding("utf8");
   child.stderr.on("data", (chunk) => { state.stderr += chunk; });
   const exited = new Promise((resolve) => child.on("exit", (code) => resolve(code)));
+  const closed = new Promise((resolve) => child.on("close", (code) => resolve(code)));
   child.on("error", () => {});
   const stop = () => {
     try { process.kill(-child.pid, "SIGTERM"); } catch { child.kill("SIGTERM"); }
@@ -428,7 +429,7 @@ function startService(args, cwd) {
       if (!lineWith("listening")) reject(new Error(`service exited ${code}\n${state.stderr.slice(-2000)}`));
     });
   });
-  return { child, state, exited, stop, listening, lineWith };
+  return { child, state, exited, closed, stop, listening, lineWith };
 }
 
 function strings(value, out = []) {
@@ -502,7 +503,9 @@ test("the real service serves the staged runbook, binds loopback, and refuses 0.
     for (const text of strings(replies)) {
       for (const absolute of roots) assert.equal(text.includes(absolute), false, text.slice(0, 80));
     }
-    // --audit-log: the service writes its own record to stderr, after the reply, so poll briefly.
+    // --audit-log: the service writes its own record to stderr, after the reply.
+    // Wait until the three lines are there, then stop and read only after the
+    // process closes, so the pipe is complete.
     const auditRecords = () => service.state.stderr.split("\n").flatMap((line) => {
       try {
         const parsed = JSON.parse(line);
@@ -513,10 +516,30 @@ test("the real service serves the staged runbook, binds loopback, and refuses 0.
     }).filter((item) => item.schema_version === 1
       && typeof item.request_hash === "string" && /^sha256:[0-9a-f]{64}$/.test(item.request_hash)
       && item.transport === "http");
-    for (let waited = 0; auditRecords().length === 0 && waited < 5000; waited += 100) {
+    for (let waited = 0; auditRecords().length < 3 && waited < 5000; waited += 100) {
       await new Promise((resolve) => setTimeout(resolve, 100));
     }
-    assert.ok(auditRecords().length > 0, `no audit record on stderr\n${service.state.stderr.slice(-2000)}`);
+    service.stop();
+    const closed = await Promise.race([
+      service.closed,
+      new Promise((resolve) => setTimeout(() => resolve("timeout"), 20000)),
+    ]);
+    assert.notEqual(closed, "timeout", "the service did not close");
+    const found = auditRecords();
+    assert.equal(found.length, 3, `expected three audit records\n${service.state.stderr.slice(-2000)}`);
+    const pair = (item) => [item.tool, item.final_verdict];
+    assert.deepEqual(found.map(pair), [
+      ["lookup_kb", "pass"],
+      ["lookup_fact_frames", "pass"],
+      ["lookup_kb", "pass"],
+    ]);
+    const hashes = found.map((item) => item.request_hash);
+    assert.equal(new Set(hashes).size, 3, hashes.join("\n"));
+    const lookups = found.filter((item) => item.tool === "lookup_kb" && item.final_verdict === "pass");
+    assert.equal(lookups.length, 2);
+    assert.notEqual(lookups[0].request_hash, lookups[1].request_hash);
+    assert.equal(found.filter((item) => item.tool === "lookup_fact_frames" && item.final_verdict === "pass").length, 1);
+    for (const item of found) assert.equal(item.verifier.verdict, item.final_verdict);
     for (const line of service.state.stderr.split("\n")) {
       for (const absolute of roots) assert.equal(line.includes(absolute), false, line.slice(0, 80));
     }

@@ -7,13 +7,15 @@ import { VERIFIER_COMMIT } from "../src/verifier.mjs";
 
 const START_TIMEOUT_MS = 150000;
 
-// Resolves to { url, stop() }. stop() ends the whole process group. extraArgs
-// are more service arguments, for example the risk judge flags. The host and
-// port stay as they are here: loopback, any free port.
-export function startPinnedVerifier(extraArgs = []) {
+// Resolves to { url, stop(), stderr() }. stop() ends the whole process group.
+// extraArgs are more service arguments, for example the risk judge flags.
+// options.commit starts that commit instead of the configured pin. The host
+// and port stay as they are here: loopback, any free port.
+export function startPinnedVerifier(extraArgs = [], options = {}) {
+  const commit = options.commit ?? VERIFIER_COMMIT;
   const child = spawn("uvx", [
     "--from",
-    `git+https://github.com/aywengo/kafka-sre-verifier-mcp@${VERIFIER_COMMIT}`,
+    `git+https://github.com/aywengo/kafka-sre-verifier-mcp@${commit}`,
     "kafka-sre-verifier-mcp",
     "--transport",
     "http",
@@ -39,15 +41,15 @@ export function startPinnedVerifier(extraArgs = []) {
     }, START_TIMEOUT_MS);
     child.stderr.setEncoding("utf8");
     child.stderr.on("data", (chunk) => {
-      // Keep reading after the listen line so the pipe never fills, but keep no more text.
+      // Keep reading after the listen line so the pipe never fills. Keep the tail.
+      stderr = (stderr + chunk).slice(-16000);
       if (settled) return;
-      stderr += chunk;
       const line = stderr.split("\n").find((item) => item.includes('"event":"listening"'));
       const found = line && /"port":(\d+)/.exec(line);
       if (!found) return;
       settled = true;
       clearTimeout(timer);
-      resolve({ url: `http://127.0.0.1:${Number(found[1])}`, stop });
+      resolve({ url: `http://127.0.0.1:${Number(found[1])}`, stop, stderr: () => stderr });
     });
     child.on("error", (error) => {
       clearTimeout(timer);

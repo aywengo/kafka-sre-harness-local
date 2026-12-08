@@ -369,10 +369,15 @@ function parseProperties(text) {
   return Object.keys(config).length ? config : null;
 }
 
-function checked(value) {
+// meta.sent is true when any request in this review was sent. meta.service is
+// the identity the service returned, when one was parsed. A local refusal
+// before fetch leaves both empty.
+function checked(value, meta = {}) {
   const summary = verdictOf(value);
   return {
     checked: true,
+    sent: meta.sent === true,
+    service: meta.service ?? null,
     execute: permitsExecution(value),
     ...summary,
     reason: formatVerifierReason(value),
@@ -442,11 +447,16 @@ export async function verifyGatedCommand(command, options = {}) {
   }
 
   let passed = null;
+  let meta = { sent: false, service: null };
+  const remember = (reply) => {
+    if (reply?.sent === true) meta = { ...meta, sent: true };
+    if (reply?.service) meta = { ...meta, service: reply.service };
+  };
   for (const argv of commands) {
     const files = manifestPaths(argv);
-    if (files.dryRunServer) return checked(localRefusal("check_command", gateContext, "server-dry-run", "ksre:violation-category/unsupported-claim"));
+    if (files.dryRunServer) return checked(localRefusal("check_command", gateContext, "server-dry-run", "ksre:violation-category/unsupported-claim"), meta);
     if (files.kustomize || files.broken || files.files.length > MAX_FILES) {
-      return checked(localRefusal("check_manifest", gateContext, files.kustomize ? "unrendered-manifest" : "manifest-unreadable", "ksre:violation-category/missing-precondition"));
+      return checked(localRefusal("check_manifest", gateContext, files.kustomize ? "unrendered-manifest" : "manifest-unreadable", "ksre:violation-category/missing-precondition"), meta);
     }
     const sets = setValues(argv);
     const literals = literalValues(argv);
@@ -454,17 +464,19 @@ export async function verifyGatedCommand(command, options = {}) {
     const helmFiles = setFiles(argv);
     const kafkaInline = kafkaInlineConfigs(argv);
     if (sets.broken || literals.broken || kafkaFiles.broken || helmFiles.broken || kafkaInline.broken) {
-      return checked(localRefusal("check_config", gateContext, "config-unreadable", "ksre:violation-category/missing-precondition"));
+      return checked(localRefusal("check_config", gateContext, "config-unreadable", "ksre:violation-category/missing-precondition"), meta);
     }
     const inline = { ...(sets.values ?? {}), ...(literals.values ?? {}) };
 
     const commandReply = await callVerifier("check_command", { command: argv, gate_context: gateContext }, withGate);
-    if (!commandReply.envelope || commandReply.envelope.result?.verdict !== "pass") return checked(commandReply.envelope);
+    remember(commandReply);
+    if (!commandReply.envelope || commandReply.envelope.result?.verdict !== "pass") return checked(commandReply.envelope, meta);
     for (const file of files.files) {
       const loaded = await readManifest(file, withGate);
-      if (loaded.envelope) return checked(loaded.envelope);
+      if (loaded.envelope) return checked(loaded.envelope, meta);
       const manifestReply = await callVerifier("check_manifest", { manifest_yaml: loaded.text, gate_context: gateContext }, withGate);
-      if (manifestReply.envelope.result?.verdict !== "pass") return checked(manifestReply.envelope);
+      remember(manifestReply);
+      if (manifestReply.envelope.result?.verdict !== "pass") return checked(manifestReply.envelope, meta);
     }
     if (Object.keys(inline).length) {
       const configReply = await callVerifier("check_config", {
@@ -472,7 +484,8 @@ export async function verifyGatedCommand(command, options = {}) {
         config: inline,
         gate_context: gateContext,
       }, withGate);
-      if (configReply.envelope.result?.verdict !== "pass") return checked(configReply.envelope);
+      remember(configReply);
+      if (configReply.envelope.result?.verdict !== "pass") return checked(configReply.envelope, meta);
     }
     for (const entry of kafkaInline.checks) {
       const configReply = await callVerifier("check_config", {
@@ -480,7 +493,8 @@ export async function verifyGatedCommand(command, options = {}) {
         config: entry.config,
         gate_context: gateContext,
       }, withGate);
-      if (configReply.envelope.result?.verdict !== "pass") return checked(configReply.envelope);
+      remember(configReply);
+      if (configReply.envelope.result?.verdict !== "pass") return checked(configReply.envelope, meta);
     }
     const configFiles = [
       ...kafkaFiles.entries.map((entry) => ({ label: entry.flag, path: entry.path })),
@@ -488,17 +502,18 @@ export async function verifyGatedCommand(command, options = {}) {
     ];
     for (const entry of configFiles) {
       const loaded = await readProperties(entry.path, withGate);
-      if (loaded.envelope) return checked(loaded.envelope);
+      if (loaded.envelope) return checked(loaded.envelope, meta);
       const configReply = await callVerifier("check_config", {
         scope: scopeFor(argv, entry.label),
         config: loaded.config,
         gate_context: gateContext,
       }, withGate);
-      if (configReply.envelope.result?.verdict !== "pass") return checked(configReply.envelope);
+      remember(configReply);
+      if (configReply.envelope.result?.verdict !== "pass") return checked(configReply.envelope, meta);
     }
     passed = commandReply.envelope;
   }
-  return checked(passed);
+  return checked(passed, meta);
 }
 
 // The write gate's word is kept when it already refuses the call. allow and

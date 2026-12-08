@@ -227,17 +227,34 @@ test("a reply that is not exactly what the contract allows fails closed", async 
   }
 });
 
-test("an unreleased-commit pin with a null release tag and the pinned commit and digest is accepted as it came", async () => {
-  // This documents current behaviour: the client checks the commit and digest, and keeps a null tag with this status.
+test("an unreleased-commit pin with the pinned commit and digest is a stale service and is not accepted", async () => {
   for (const gate of GATES) {
     const body = copy(riskEnvelope({ gate, verdict: gate === "proposal" ? "repair" : "block" }), (b) => {
       b.ontology.pin_status = "unreleased-commit";
       b.ontology.release_tag = null;
     });
     const reply = await ask(risk(gate), body);
+    const wanted = gate === "proposal" ? "repair" : "block";
     assert.equal(reply.sent, true, gate);
-    assert.deepEqual(reply.envelope, body, gate);
+    assert.equal(reply.service.pin_status, "unreleased-commit", gate);
+    assert.equal(reply.service.release_tag, null, gate);
+    assert.equal(reply.service.stale, true, gate);
+    assert.equal(reply.envelope.result.verdict, wanted, gate);
+    assert.deepEqual(rulesOf(reply.envelope), ["verifier:rule/stale-service"], gate);
+    assert.equal(reply.envelope.ontology.pin_status, "release", gate);
+    assert.equal(reply.envelope.ontology.release_tag, "v0.3.0", gate);
   }
+});
+
+test("a release tag other than the configured one is a stale service", async () => {
+  const body = copy(riskEnvelope({ gate: "tool-execution", verdict: "pass", claim: "observed", judgeDetails: PASS_DETAILS }), (b) => {
+    b.ontology.release_tag = "v0.3.1";
+  });
+  const reply = await ask(risk("tool-execution"), body);
+  assert.equal(reply.service.release_tag, "v0.3.1");
+  assert.equal(reply.service.stale, true);
+  assert.equal(reply.envelope.result.verdict, "block");
+  assert.deepEqual(rulesOf(reply.envelope), ["verifier:rule/stale-service"]);
 });
 
 test("a reply weaker than the verdict it was given is not trusted, and a stronger one is", async () => {

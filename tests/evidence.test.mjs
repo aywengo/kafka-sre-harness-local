@@ -267,6 +267,25 @@ test("a plan_diagnostics collector that did not run produces its abstention line
   }
 });
 
+test("a stale service is named as stale, and the report does not say the verifier was unreachable", async () => {
+  const release = await startFixture({ kind: "stale", pin_status: "release", release_tag: "v0.3.9" });
+  const unreleased = await startFixture({ kind: "stale" });
+  try {
+    for (const fixture of [release, unreleased]) {
+      const report = await runCite({ symptom: SYMPTOM }, fixture);
+      const notes = section(report.markdown, "Not checked");
+      assert.match(notes, /The verifier that answered is not the pinned release\. Restart with the configured verifier\./);
+      assert.doesNotMatch(notes, /did not answer on loopback/);
+      assert.equal(report.cited.length, 0);
+      assert.equal(report.evidenceAudit.service.stale, true);
+      assert.ok(report.evidenceAudit.rules.includes("verifier:rule/stale-service"));
+    }
+  } finally {
+    await release.close();
+    await unreleased.close();
+  }
+});
+
 test("a verifier that is down cites nothing, abstains from nothing, and does not throw", async () => {
   const fixture = await startFixture();
   const url = fixture.url;

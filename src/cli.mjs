@@ -139,7 +139,39 @@ async function audit(flags, fields) {
 // environment, the read-only parts that answered, and the model check's final word.
 function reportAudit(incident, report, flags) {
   const tool = ["health", "tick"].includes(flags.memoryKind) ? flags.memoryKind : "triage";
-  const final = report.verification?.finalVerdict;
+  const model = report.verification ?? null;
+  const evidence = report.evidenceAudit ?? null;
+  const contact = report.verifierContact ?? null;
+  // A model review is a decision to check the answer. Its tool, verdict, rules
+  // and failure mode stay, including a local refusal before fetch. called is
+  // true when that check attempted an HTTP call or a cited lookup did. service
+  // is the identity the check parsed, or the lookup's when the check parsed none.
+  const reviewed = Boolean(model) || evidence?.reviewed === true;
+  const verdict = contact?.verdict ?? model?.finalVerdict;
+  const called = contact?.sent === true || evidence?.called === true;
+  const verifier = model
+    ? {
+      called,
+      reviewed: true,
+      tool: contact?.tool ?? null,
+      verdict: verdict === "none" ? null : verdict,
+      claimStatus: contact?.claimStatus ?? null,
+      codes: contact?.codes ?? [],
+      rules: contact?.rules ?? [],
+      failureMode: contact?.failureMode ?? null,
+    }
+    : evidence?.called === true
+      ? {
+        called: true,
+        reviewed: true,
+        tool: evidence.tool,
+        verdict: evidence.verdict,
+        claimStatus: evidence.claimStatus,
+        codes: evidence.codes,
+        rules: evidence.rules,
+        failureMode: evidence.failureMode,
+      }
+      : { called: false, reviewed };
   return {
     event: "report",
     source: "cli",
@@ -148,7 +180,8 @@ function reportAudit(incident, report, flags) {
     requestHash: hashRequest(incident),
     environment: [report.cluster],
     collectors: report.collectors,
-    verifier: report.verification ? { called: true, verdict: final === "none" ? null : final } : { called: false },
+    verifier,
+    service: contact?.service ?? evidence?.service ?? null,
     operator: "not-asked",
   };
 }

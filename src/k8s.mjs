@@ -1,6 +1,7 @@
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 
+import { collectorId } from "./checks.mjs";
 import { scrubText } from "./scrub.mjs";
 
 const execFileAsync = promisify(execFile);
@@ -231,14 +232,19 @@ export async function collectCluster(cluster, execImpl = execFileAsync, only = n
 
   const facts = [];
   const errors = [];
+  const succeeded = new Set();
+  const failed = new Set();
   let sawData = false;
 
   for (const i of wanted) {
+    const part = partOf[i];
     try {
       const json = scopeToKafka(redact(await kubectlJson(cluster, calls[i], execImpl, namespaces[i])), scopeNames[i]);
       sawData = true;
+      succeeded.add(part);
       facts.push(...summarizers[i](json));
     } catch (error) {
+      failed.add(part);
       const code = error?.code;
       const missing = code === "ENOENT" || /not found/i.test(error?.message ?? "");
       errors.push(missing && code === "ENOENT"
@@ -248,10 +254,18 @@ export async function collectCluster(cluster, execImpl = execFileAsync, only = n
     }
   }
 
+  // A part is listed only when every call for it answered. One success does not
+  // cover a later failure of the same part, and it does not cover a different part.
+  const ids = [];
+  for (const part of partOf) {
+    if (succeeded.has(part) && !failed.has(part) && !ids.includes(collectorId(part))) ids.push(collectorId(part));
+  }
+
   return {
     source: sawData ? "live" : "unread",
     lines: facts,
     errors,
+    succeeded: ids,
   };
 }
 
