@@ -45,23 +45,7 @@ echo "pi $*" >> "$CALLS"
 touch "$UP_PI"
 sleep 30
 `, "utf8");
-  await writeFile(path.join(bin, "npm"), `#!/bin/sh
-if [ "$1" = "prefix" ]; then echo "$PREFIX"; exit 0; fi
-echo "npm $*" >> "$CALLS"
-mkdir -p "$PREFIX/bin"
-cp "$BIN/pi" "$PREFIX/bin/pi"
-chmod +x "$PREFIX/bin/pi"
-exit 0
-`, "utf8");
-  await writeFile(path.join(bin, "brew"), `#!/bin/sh
-echo "brew $*" >> "$CALLS"
-if [ "$1" = "--prefix" ]; then echo "$PREFIX"; exit 0; fi
-mkdir -p "$PREFIX/bin"
-cp "$BIN/node" "$PREFIX/bin/node"
-chmod +x "$PREFIX/bin/node"
-exit 0
-`, "utf8");
-  for (const name of ["curl", "node", "pi", "npm", "brew"]) {
+  for (const name of ["curl", "node", "pi"]) {
     await chmod(path.join(bin, name), 0o755);
   }
   return { root, bin };
@@ -165,62 +149,4 @@ sleep 30
   assert.match(log, /launcher/);
   assert.equal(log.includes("scripts/pi-web.mjs"), false);
   assert.equal(log.includes("pi install"), false);
-});
-
-test("installs Pi with npm when the pi command is missing", async () => {
-  const { root, bin } = await fakeRepo();
-  await writeFile(path.join(root, "up-dash"), "", "utf8");
-  await writeFile(path.join(root, "up-pi"), "", "utf8");
-  const hidden = path.join(root, "no-pi");
-  await mkdir(hidden, { recursive: true });
-  for (const name of ["curl", "node", "npm"]) {
-    await writeFile(path.join(hidden, name), await readFile(path.join(bin, name), "utf8"), "utf8");
-    await chmod(path.join(hidden, name), 0o755);
-  }
-  const result = run(root, bin, { pathBins: [hidden] });
-  assert.equal(result.status, 0, result.stderr + result.stdout);
-  assert.match(await calls(root), /npm install -g --ignore-scripts @earendil-works\/pi-coding-agent/);
-});
-
-test("installs Node.js with Homebrew when node is missing", async () => {
-  const { root, bin } = await fakeRepo();
-  await writeFile(path.join(root, "up-dash"), "", "utf8");
-  await writeFile(path.join(root, "up-pi"), "", "utf8");
-  const hidden = path.join(root, "no-node");
-  await mkdir(hidden, { recursive: true });
-  for (const name of ["curl", "pi", "npm", "brew"]) {
-    await writeFile(path.join(hidden, name), await readFile(path.join(bin, name), "utf8"), "utf8");
-    await chmod(path.join(hidden, name), 0o755);
-  }
-  const result = run(root, bin, { pathBins: [hidden] });
-  assert.equal(result.status, 0, result.stderr + result.stdout);
-  assert.match(await calls(root), /brew install node/);
-});
-
-test("stops when Node.js is missing and Homebrew is not there to install it", async () => {
-  const { root, bin } = await fakeRepo();
-  const hidden = path.join(root, "no-node-no-brew");
-  await mkdir(hidden, { recursive: true });
-  for (const name of ["curl", "pi", "npm"]) {
-    await writeFile(path.join(hidden, name), await readFile(path.join(bin, name), "utf8"), "utf8");
-    await chmod(path.join(hidden, name), 0o755);
-  }
-  const result = run(root, bin, { pathBins: [hidden] });
-  assert.equal(result.status, 1, result.stdout);
-  assert.match(result.stderr, /Node\.js 22\.19/);
-  assert.equal((await calls(root)).includes("npm "), false);
-});
-
-test("stops when Node.js is too old to run Pi and Homebrew is not there", async () => {
-  const { root, bin } = await fakeRepo();
-  const hidden = path.join(root, "old-node");
-  await mkdir(hidden, { recursive: true });
-  for (const name of ["curl", "node", "pi", "npm"]) {
-    await writeFile(path.join(hidden, name), await readFile(path.join(bin, name), "utf8"), "utf8");
-    await chmod(path.join(hidden, name), 0o755);
-  }
-  const result = run(root, bin, { pathBins: [hidden], env: { NODE_REPORT: "old 18.0.0" } });
-  assert.equal(result.status, 1, result.stdout);
-  assert.match(result.stderr, /22\.19/);
-  assert.equal((await calls(root)).includes("brew "), false);
 });

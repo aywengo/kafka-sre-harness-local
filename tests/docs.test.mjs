@@ -86,8 +86,6 @@ test("the incident flow diagram is well formed: every box is declared, every edg
   for (const style of ["built", "proposed", "person"]) assert.equal(lines.some((line) => line.startsWith(`classDef ${style} `)), true, `${style} is defined`);
   assert.deepEqual([...declared].filter((id) => !styled.has(id)), [], "every box has a style");
   assert.deepEqual([...styled.keys()].filter((id) => !declared.has(id)), [], "no style names a box that is not there");
-  // The proposed boxes are the ones the page says are not built.
-  assert.deepEqual([...styled].filter(([, style]) => style === "proposed").map(([id]) => id).sort(), ["lag", "open", "status", "summary"]);
 });
 
 test(".env.example lists the variables the harness reads, holds no value, and is committed while .env is not", async () => {

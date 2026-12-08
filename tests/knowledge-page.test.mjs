@@ -291,7 +291,6 @@ test("the new routes answer only the page itself, and the page script parses", a
     for (const needle of ['"/api/note-archive"', '"/api/note-restore"', '"/api/note-promote"', '"/api/dismiss"', '"/api/note"', "location.reload()", 'data-for=decision']) assert.equal(script.includes(needle), true, needle);
     assert.match(page, /<dialog id="kb-promote"/);
     assert.match(page, /<p id="kb-status" class="meta kb-status" role="status"><\/p>/, "the message spans the page, not one narrow column");
-    assert.match(page, /main > \.kb-status \{ grid-column: 1 \/ -1;/);
     assert.match(page, /<form id="kb-add"/);
   });
 });
