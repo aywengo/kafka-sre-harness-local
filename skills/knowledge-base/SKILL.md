@@ -15,7 +15,7 @@ Load that context with `node src/cli.mjs memory brief --env <env>`, or `--all-en
 
 | It is | Record it as | How |
 | --- | --- | --- |
-| A choice about architecture or infrastructure the operator confirmed | a decision | `memory decision --topic architecture\|infra --title ... --decision ... --because ... [--environment <name>]` |
+| A choice about architecture, infrastructure, operations, an incident, an SLO exception, or security the operator confirmed | a decision | `memory decision --topic architecture\|infra\|operations\|incident\|slo-exception\|security --title ... --decision ... --because ... [--environment <name>]` |
 | A fact or lesson about one environment or finding ("vt02-a is owned by team A until Friday") | a note for that environment, with an end date if it is only true for a while | `memory agent --add "..." --environment <name> [--until YYYY-MM-DD \| --days N]`, or ✎ on the finding in the dashboard |
 | How the agent should work next time | a note for no environment | `memory agent --add "..."` |
 | The harness lacks a check or field, or reports one wrongly | a flag | `memory flag --kind gap\|wrong --title ... --detail ...` |

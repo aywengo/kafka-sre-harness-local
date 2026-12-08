@@ -32,7 +32,16 @@ const TOPICS = {
   architecture: "architecture",
   infra: "infra",
   infrastructure: "infra",
+  operations: "operations",
+  ops: "operations",
+  incident: "incident",
+  "slo-exception": "slo-exception",
+  security: "security",
 };
+const DECISION_TOPICS = "architecture, infra, operations, incident, slo-exception, security";
+const DECISION_STATUSES = new Set(["active", "superseded", "reverted", "temporary"]);
+const DECISION_ID = /^DEC-(\d{4})-(\d+)$/;
+const MAX_LINKS = 8;
 
 const ROOT_INDEX = {
   actions: "actions/index.json",
@@ -820,28 +829,299 @@ export async function appendAction(dir, fields, now = new Date()) {
   return entry;
 }
 
-export async function appendDecision(dir, fields, now = new Date()) {
-  const topic = TOPICS[String(fields.topic || "").trim().toLowerCase()];
-  if (!topic) throw new Error("A decision topic is architecture or infra.");
-  const title = scrub(fields.title || "").trim();
-  const decision = scrub(fields.decision || "").trim();
-  const because = scrub(fields.because || "").trim();
+// Short decision strings go through the same scrub as title, decision, and because.
+// redactSecrets runs first so a token never lands in the file.
+function decisionString(value) {
+  if (value == null || value === true) return "";
+  return scrub(redactSecrets(value)).trim();
+}
+
+function decisionList(value) {
+  if (value == null || value === "" || value === true) return [];
+  const items = Array.isArray(value) ? value : [value];
+  return items.map((item) => decisionString(item)).filter(Boolean);
+}
+
+function buildDecisionEntry(fields, now) {
+  const topic = TOPICS[String(fields.topic ?? "").trim().toLowerCase()];
+  if (!topic) throw new Error(`A decision topic is one of: ${DECISION_TOPICS}.`);
+  const title = decisionString(fields.title);
+  const decision = decisionString(fields.decision);
+  const because = decisionString(fields.because);
   if (!title || !decision || !because) {
     throw new Error("A decision needs --title, --decision, and --because.");
   }
+  const status = fields.status == null || fields.status === "" ? "active" : String(fields.status).trim();
+  if (!DECISION_STATUSES.has(status)) {
+    throw new Error("A decision status is active, superseded, reverted, or temporary.");
+  }
+  const revisit = fields.revisit_by == null || fields.revisit_by === "" ? "" : String(fields.revisit_by).trim();
+  if (revisit && !isDay(revisit)) throw new Error("revisit_by is a day, YYYY-MM-DD.");
+  if (status === "temporary" && !revisit) throw new Error("A temporary decision needs --revisit-by.");
+  const linkInput = fields.links == null || fields.links === "" || fields.links === true
+    ? []
+    : (Array.isArray(fields.links) ? fields.links : [fields.links]);
+  if (linkInput.length > MAX_LINKS) throw new Error("A decision has at most 8 links.");
+  const scope = {};
+  for (const key of ["cluster", "namespace", "resource"]) {
+    const raw = fields[key] ?? fields.scope?.[key];
+    if (raw == null || raw === "") continue;
+    const value = decisionString(raw);
+    if (value) scope[key] = value;
+  }
+  const supersedes = fields.supersedes == null || fields.supersedes === "" ? "" : String(fields.supersedes).trim();
   const entry = {
     at: now.toISOString(),
+    status,
     topic,
     title,
     decision,
     because,
-    environment: scrub(fields.environment || ""),
+    environment: decisionString(fields.environment),
   };
-  await withMemoryLock(dir, "memory:decision", async () => {
-    await appendLine(memoryPaths(dir).decisions, entry);
-    await ensureRootIndex(dir);
+  if (Object.keys(scope).length) entry.scope = scope;
+  if (revisit) entry.revisit_by = revisit;
+  const alternatives = decisionList(fields.alternatives_rejected ?? fields.alternatives);
+  if (alternatives.length) entry.alternatives_rejected = alternatives;
+  const rollback = fields.rollback_trigger == null || fields.rollback_trigger === "" ? "" : decisionString(fields.rollback_trigger);
+  if (rollback) entry.rollback_trigger = rollback;
+  const links = linkInput.map((item) => decisionString(item)).filter(Boolean);
+  if (links.length) entry.links = links;
+  return { entry, supersedes };
+}
+
+function orderedDecision(entry) {
+  const stored = {
+    id: entry.id,
+    at: entry.at,
+    status: entry.status,
+    topic: entry.topic,
+    title: entry.title,
+    decision: entry.decision,
+    because: entry.because,
+    environment: entry.environment,
+  };
+  if (entry.supersedes) stored.supersedes = entry.supersedes;
+  if (entry.scope) stored.scope = entry.scope;
+  if (entry.revisit_by) stored.revisit_by = entry.revisit_by;
+  if (entry.alternatives_rejected?.length) stored.alternatives_rejected = entry.alternatives_rejected;
+  if (entry.rollback_trigger) stored.rollback_trigger = entry.rollback_trigger;
+  if (entry.links?.length) stored.links = entry.links;
+  return stored;
+}
+
+// One more than the highest DEC-YYYY number already in the file. Legacy ids,
+// including a v0.1.0 row with no id, do not count. The number is at least 3 digits.
+function nextDecisionId(rows, year) {
+  let max = 0;
+  for (const row of rows) {
+    const match = DECISION_ID.exec(row.id);
+    if (!match || match[1] !== year) continue;
+    const value = Number(match[2]);
+    if (Number.isSafeInteger(value) && value > max) max = value;
+  }
+  return `DEC-${year}-${String(max + 1).padStart(3, "0")}`;
+}
+
+// Parsed decision objects in file order. A row with no id is legacy-<n>, where
+// n is the 1-based position of that JSON object. Nothing is written back.
+async function readDecisionObjects(dir) {
+  let text;
+  try {
+    text = await readFile(memoryPaths(dir).decisions, "utf8");
+  } catch (error) {
+    if (error.code === "ENOENT") return [];
+    throw error;
+  }
+  const rows = [];
+  let index = 0;
+  for (const line of text.split("\n")) {
+    if (!line.trim()) continue;
+    let parsed;
+    try {
+      parsed = JSON.parse(line);
+    } catch {
+      continue;
+    }
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) continue;
+    index += 1;
+    const stored = typeof parsed.id === "string" ? parsed.id.trim() : "";
+    rows.push({ raw: parsed, id: stored || `legacy-${index}` });
+  }
+  return rows;
+}
+
+function cleanScope(value) {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return null;
+  const scope = {};
+  for (const key of ["cluster", "namespace", "resource"]) {
+    if (typeof value[key] === "string" && value[key].trim()) scope[key] = value[key];
+  }
+  return Object.keys(scope).length ? scope : null;
+}
+
+function viewOf(raw, id, status) {
+  const view = {
+    id,
+    at: raw.at ?? "",
+    status,
+    topic: raw.topic ?? "",
+    title: raw.title ?? "",
+    decision: raw.decision ?? "",
+    because: raw.because ?? "",
+    environment: raw.environment ?? "",
+  };
+  const supersedes = typeof raw.supersedes === "string" ? raw.supersedes.trim() : "";
+  if (supersedes) view.supersedes = supersedes;
+  const scope = cleanScope(raw.scope);
+  if (scope) view.scope = scope;
+  if (typeof raw.revisit_by === "string" && raw.revisit_by) view.revisit_by = raw.revisit_by;
+  if (Array.isArray(raw.alternatives_rejected) && raw.alternatives_rejected.length) view.alternatives_rejected = raw.alternatives_rejected;
+  if (typeof raw.rollback_trigger === "string" && raw.rollback_trigger) view.rollback_trigger = raw.rollback_trigger;
+  if (Array.isArray(raw.links) && raw.links.length) view.links = raw.links;
+  return view;
+}
+
+function ownDecisionStatus(raw) {
+  if (raw.status == null || raw.status === "") return "active";
+  return String(raw.status).trim();
+}
+
+// Effective status in file order. A row's own status defaults to active. A later
+// row whose supersedes equals an earlier id marks that earlier id superseded.
+function materializeDecisions(rows, now) {
+  const earlier = new Map();
+  const views = [];
+  for (const item of rows) {
+    const view = viewOf(item.raw, item.id, ownDecisionStatus(item.raw));
+    const target = view.supersedes;
+    if (target && earlier.has(target)) earlier.get(target).status = "superseded";
+    if (!earlier.has(view.id)) earlier.set(view.id, view);
+    views.push(view);
+  }
+  const today = warsawDay(now);
+  for (const view of views) {
+    if (view.status === "temporary" && isDay(view.revisit_by) && view.revisit_by < today) view.overdue = true;
+  }
+  return views;
+}
+
+function environmentSelected(row, env) {
+  if (env === undefined) return true;
+  const name = String(row.environment ?? "").trim();
+  return name === "" || name === String(env);
+}
+
+function statusSelected(row, status) {
+  if (status === "all") return true;
+  if (status === "overdue") return row.overdue === true;
+  return row.status === "active" || row.status === "temporary";
+}
+
+function scopeSelected(row, target) {
+  const scope = row.scope ?? {};
+  for (const key of ["cluster", "namespace", "resource"]) {
+    const value = typeof scope[key] === "string" ? scope[key].trim() : "";
+    if (!value) continue;
+    if (value !== String(target[key] ?? "")) return false;
+  }
+  return true;
+}
+
+function decisionClock(now) {
+  const clock = now instanceof Date ? now : new Date(now ?? Date.now());
+  if (Number.isNaN(clock.getTime())) throw new Error("now is not a time.");
+  return clock;
+}
+
+// Assign the id only after the file has been read, inside the memory:decision
+// lock, so two writers cannot take the same number. The file is append-only.
+async function writeDecision(dir, entry, supersedes) {
+  const rows = await readDecisionObjects(dir);
+  if (supersedes) {
+    if (!rows.some((row) => row.id === supersedes)) throw new Error(`No decision has id ${supersedes}.`);
+    entry.supersedes = supersedes;
+  }
+  entry.id = nextDecisionId(rows, entry.at.slice(0, 4));
+  const stored = orderedDecision(entry);
+  await appendLine(memoryPaths(dir).decisions, stored);
+  await ensureRootIndex(dir);
+  return stored;
+}
+
+export async function appendDecision(dir, fields, now = new Date()) {
+  const { entry, supersedes } = buildDecisionEntry(fields, now);
+  return withMemoryLock(dir, "memory:decision", () => writeDecision(dir, entry, supersedes));
+}
+
+// A new in-force row that names the earlier id. The earlier row is not edited.
+export async function supersedeDecision(dir, id, fields, now = new Date()) {
+  const targetId = String(id ?? "").trim();
+  if (!targetId) throw new Error("memory supersede needs the id it replaces.");
+  const status = fields.status == null || fields.status === "" ? "active" : String(fields.status).trim();
+  if (status !== "active" && status !== "temporary") {
+    throw new Error("memory supersede records an in-force decision, active or temporary.");
+  }
+  return withMemoryLock(dir, "memory:decision", async () => {
+    const rows = await readDecisionObjects(dir);
+    const target = rows.find((row) => row.id === targetId);
+    if (!target) throw new Error(`No decision has id ${targetId}.`);
+    const raw = target.raw;
+    const scope = raw.scope && typeof raw.scope === "object" ? raw.scope : {};
+    const { entry, supersedes } = buildDecisionEntry({
+      ...fields,
+      status,
+      topic: fields.topic || raw.topic,
+      title: fields.title || raw.title,
+      environment: fields.environment === undefined ? raw.environment : fields.environment,
+      cluster: fields.cluster === undefined ? scope.cluster : fields.cluster,
+      namespace: fields.namespace === undefined ? scope.namespace : fields.namespace,
+      resource: fields.resource === undefined ? scope.resource : fields.resource,
+      supersedes: targetId,
+    }, now);
+    return writeDecision(dir, entry, supersedes);
   });
-  return entry;
+}
+
+// status "active" is the in-force rows (active or temporary). "overdue" is the
+// temporary rows whose revisit day is already past in Europe/Warsaw. "all" is
+// the whole file. An env keeps that environment and empty-environment globals.
+export async function readDecisions(dir, options = {}) {
+  const status = options.status ?? "active";
+  if (status !== "active" && status !== "overdue" && status !== "all") {
+    throw new Error("status is active, overdue, or all.");
+  }
+  const now = decisionClock(options.now);
+  const env = Object.prototype.hasOwnProperty.call(options, "env") ? options.env : undefined;
+  return materializeDecisions(await readDecisionObjects(dir), now)
+    .filter((row) => environmentSelected(row, env) && statusSelected(row, status));
+}
+
+// In-force rows for one environment, plus globals. A scope field that is present
+// must equal the target. A scope field that is absent does not constrain.
+export async function matchActiveDecisions(dir, { environment, cluster, namespace, resource, now } = {}) {
+  const options = { status: "active", now };
+  if (environment !== undefined && environment !== null) options.env = String(environment);
+  const rows = await readDecisions(dir, options);
+  return rows.filter((row) => scopeSelected(row, { cluster, namespace, resource }));
+}
+
+export function activeDecisionLines(rows) {
+  const lines = [];
+  for (const row of rows) {
+    const state = row.overdue ? `${row.status}, overdue` : row.status;
+    const env = row.environment ? ` [${row.environment}]` : "";
+    lines.push(`- ${row.id} (${state})${env}: ${row.title}`);
+    if (row.decision) lines.push(`  ${row.decision}`);
+    if (row.because) lines.push(`  because ${row.because}`);
+    if (row.revisit_by) lines.push(`  revisit_by ${row.revisit_by}`);
+  }
+  return lines;
+}
+
+export function activeDecisionSection(rows) {
+  if (!rows?.length) return [];
+  return ["## Active operational decisions", "", ...activeDecisionLines(rows), ""];
 }
 
 export async function readJournal(file) {
@@ -1201,6 +1481,29 @@ export function formatDecisions(rows, limit) {
   return lines;
 }
 
+export function formatDecisionList(rows) {
+  if (rows.length === 0) return "## Decisions\n\n(none)\n";
+  const lines = ["## Decisions", ""];
+  for (const row of rows) {
+    const state = row.overdue ? `${row.status}, overdue` : row.status;
+    const env = row.environment ? ` ${row.environment}` : "";
+    lines.push(`- ${row.id} ${state} ${row.topic}${env}: ${row.title}`);
+    if (row.decision) lines.push(`  ${row.decision}`);
+    if (row.because) lines.push(`  because ${row.because}`);
+    if (row.supersedes) lines.push(`  supersedes ${row.supersedes}`);
+    if (row.scope) {
+      const scope = ["cluster", "namespace", "resource"].filter((key) => row.scope[key]).map((key) => `${key} ${row.scope[key]}`);
+      if (scope.length) lines.push(`  scope ${scope.join(", ")}`);
+    }
+    if (row.revisit_by) lines.push(`  revisit_by ${row.revisit_by}`);
+    if (row.rollback_trigger) lines.push(`  rollback ${row.rollback_trigger}`);
+    if (row.alternatives_rejected?.length) lines.push(`  alternatives ${row.alternatives_rejected.join("; ")}`);
+    if (row.links?.length) lines.push(`  links ${row.links.join(", ")}`);
+  }
+  lines.push("");
+  return lines.join("\n");
+}
+
 export function formatFlags(rows, limit) {
   const slice = rows.filter((row) => row.status === "open" || row.status === "proposed").slice(-limit);
   if (slice.length === 0) return ["## Flags", "", "(none)", ""];
@@ -1451,7 +1754,10 @@ function fitBrief(items, maxTokens, mode) {
 }
 
 // Local files only. The same directory and the same clock produce the same text.
-// Decisions are the v0.1.0 rows: no status field, and every row counts as active.
+// The decision slot is the in-force rows: active or temporary. A superseded or
+// reverted id is left out. A temporary row past its revisit day stays, and may
+// say overdue. digestSourceHash still uses at, environment, title, decision,
+// and because, so an optional field on an unchanged row does not stale a digest.
 export async function buildMemoryBrief(dir, options = {}) {
   const maxTokens = options.maxTokens === undefined ? 800 : options.maxTokens;
   if (typeof maxTokens !== "number" || !Number.isInteger(maxTokens) || maxTokens < 100 || maxTokens > 4000) {
@@ -1467,7 +1773,7 @@ export async function buildMemoryBrief(dir, options = {}) {
 
   const files = memoryPaths(dir);
   const [decisions, openNotes, digests, acks, openFlags, pending, flagRows] = await Promise.all([
-    readJournal(files.decisions),
+    readDecisions(dir, { status: "active", now }),
     listOpenNotes(dir, now),
     readDigests(dir),
     listActiveAcks(dir, now),
@@ -1488,14 +1794,13 @@ export async function buildMemoryBrief(dir, options = {}) {
     }));
 
   const decisionItems = decisions
-    .filter((row) => row && row.kind !== "corrupt")
     .filter((row) => briefIncludes(row.environment, { ...scope, globalOk: true }))
     .map((row) => briefItem({
       kind: "decision",
       environment: row.environment,
       at: row.at,
       sortId: row.title || row.decision || "",
-      body: `decision ${row.topic || ""}: ${row.title || ""}. ${row.decision || ""} because ${row.because || ""}`,
+      body: `decision ${row.topic || ""}: ${row.title || ""}. ${row.decision || ""} because ${row.because || ""}${row.overdue ? " (overdue)" : ""}`,
       now,
     }));
 

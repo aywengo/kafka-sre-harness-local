@@ -16,6 +16,9 @@ import {
   addAgentNote,
   appendAction,
   appendDecision,
+  formatDecisionList,
+  readDecisions,
+  supersedeDecision,
   appendFlag,
   curateFlags,
   lintMemory,
@@ -60,7 +63,17 @@ function parseArgs(argv) {
     if (token.startsWith("--")) {
       const key = token.slice(2);
       const next = rest[i + 1];
-      if (next === undefined || next.startsWith("--")) flags[key] = true;
+      const hasValue = next !== undefined && !next.startsWith("--");
+      // --alternative and --link may be repeated. Every other flag keeps the last value.
+      if (key === "alternative" || key === "link") {
+        if (!hasValue) flags[key] = true;
+        else {
+          const current = flags[key];
+          if (Array.isArray(current)) current.push(next);
+          else flags[key] = [next];
+          i += 1;
+        }
+      } else if (!hasValue) flags[key] = true;
       else {
         flags[key] = next;
         i += 1;
@@ -185,6 +198,20 @@ async function llmOptions(flags) {
 }
 
 // How long a note holds, from --until (a day) or --days (that many days from today, Europe/Warsaw).
+function flagText(flags, name) {
+  const value = flags[name];
+  if (value === undefined) return undefined;
+  if (value === true) throw new Error(`--${name} needs a value.`);
+  return String(value);
+}
+
+function flagList(flags, name) {
+  const value = flags[name];
+  if (value === undefined) return [];
+  if (value === true) throw new Error(`--${name} needs a value.`);
+  return (Array.isArray(value) ? value : [value]).map(String);
+}
+
 function noteUntil(flags, now) {
   if (flags.until !== undefined && flags.days !== undefined) throw new Error("Give --until or --days, not both.");
   if (flags.until !== undefined) {
@@ -285,6 +312,7 @@ async function runIncident(incident, flags, deliverTargets, extra = {}) {
     now: flags.now ? new Date(flags.now) : new Date(),
     reachability: extra.reachability,
     diskToken: extra.diskToken,
+    memoryDir: memoryDir(flags),
   });
   const results = await deliver(report, {
     targets: deliverTargets,
@@ -484,8 +512,14 @@ async function main() {
                       checks a Strimzi or Argo CD manifest with the verifier and prints it with a Git diff; it applies nothing and publishes nothing,
                       and --bundle or --repo/--branch make files or a local branch only when a person answers yes at the terminal;
                       the optional judge is read from config/verifier.json under the harness root, or under --root, as the launcher reads it
-  memory [show|brief|flag|curate|accept|dismiss|lint|decision|agent|notes] [--memory memory]
+  memory [show|brief|decisions|flag|curate|accept|dismiss|lint|decision|supersede|agent|notes] [--memory memory]
   memory brief --env <env> [--max-tokens 800] [--all-envs] [--unframed] [--json]   reads local memory only; historical context, not a live cluster read
+  memory decisions [--env <env>] [--status active|overdue|all] [--resource <name>] [--json]
+  memory decision --topic architecture|infra|operations|incident|slo-exception|security --title "..." --decision "..." --because "..."
+                      [--environment e] [--status active|superseded|reverted|temporary] [--supersedes <id>]
+                      [--cluster c] [--namespace n] [--resource r] [--revisit-by YYYY-MM-DD]
+                      [--alternative "..."] [--rollback "..."] [--link "..."]
+  memory supersede <id> --decision "..." --because "..."   appends a new in-force row; the old id stays in the file
   memory lint [--json]   check custom skills and local runbooks with the loopback verifier
   memory agent --add "..." [--environment stg] [--until YYYY-MM-DD | --days N]   a note, optionally for a few days only
   memory notes [list [--state open|expired|archived|promoted|all] [--environment e] [--expiring [N]]]
@@ -560,6 +594,7 @@ Real routes stay in config/clusters.json and config/schedules.json.
       judgeRoot: args.root ? path.resolve(args.root) : harnessRoot,
       env: process.env,
       confirm: confirm ?? undefined,
+      memoryDir: memoryDir(flags),
       out: (chunk) => process.stdout.write(chunk),
       err: (chunk) => process.stderr.write(chunk),
     });
@@ -595,8 +630,21 @@ Real routes stay in config/clusters.json and config/schedules.json.
       process.stdout.write(`${text}\n`);
       return;
     }
-    if (sub === "show" || sub === "actions" || sub === "decisions") {
+    if (sub === "show" || sub === "actions") {
       process.stdout.write(`${await showMemory(dir, limit)}\n`);
+      return;
+    }
+    if (sub === "decisions") {
+      const status = flags.status === undefined ? "active" : flagText(flags, "status");
+      if (status !== "active" && status !== "overdue" && status !== "all") {
+        throw new Error("--status is active, overdue, or all.");
+      }
+      const query = { status, now: when };
+      if (flags.env !== undefined) query.env = flagText(flags, "env");
+      let rows = await readDecisions(dir, query);
+      const resource = flags.resource === undefined ? "" : flagText(flags, "resource");
+      if (resource) rows = rows.filter((row) => !row.scope?.resource || row.scope.resource === resource);
+      process.stdout.write(flags.json ? `${JSON.stringify(rows, null, 2)}\n` : `${formatDecisionList(rows)}\n`);
       return;
     }
     if (sub === "action") {
@@ -618,8 +666,38 @@ Real routes stay in config/clusters.json and config/schedules.json.
         decision: flags.decision,
         because: flags.because,
         environment: flags.environment || "",
+        status: flagText(flags, "status"),
+        supersedes: flagText(flags, "supersedes"),
+        cluster: flagText(flags, "cluster"),
+        namespace: flagText(flags, "namespace"),
+        resource: flagText(flags, "resource"),
+        revisit_by: flagText(flags, "revisit-by"),
+        alternatives_rejected: flagList(flags, "alternative"),
+        rollback_trigger: flagText(flags, "rollback"),
+        links: flagList(flags, "link"),
       }, when);
-      process.stdout.write(`${entry.at} ${entry.topic}: ${entry.title}\n`);
+      process.stdout.write(`${entry.id} ${entry.at} ${entry.topic}: ${entry.title}\n`);
+      return;
+    }
+    if (sub === "supersede") {
+      const id = positionals[1];
+      if (!id) throw new Error("memory supersede needs the id it replaces.");
+      const entry = await supersedeDecision(dir, id, {
+        topic: flagText(flags, "topic"),
+        title: flagText(flags, "title"),
+        decision: flags.decision,
+        because: flags.because,
+        environment: flagText(flags, "environment"),
+        status: flagText(flags, "status"),
+        cluster: flagText(flags, "cluster"),
+        namespace: flagText(flags, "namespace"),
+        resource: flagText(flags, "resource"),
+        revisit_by: flagText(flags, "revisit-by"),
+        alternatives_rejected: flagList(flags, "alternative"),
+        rollback_trigger: flagText(flags, "rollback"),
+        links: flagList(flags, "link"),
+      }, when);
+      process.stdout.write(`${entry.id} supersedes ${id}: ${entry.title}\n`);
       return;
     }
     if (sub === "agent") {
@@ -700,7 +778,7 @@ Real routes stay in config/clusters.json and config/schedules.json.
       process.stdout.write(`dismissed ${result.id}\n`);
       return;
     }
-    throw new Error(`Unknown memory command "${sub}". Try memory, memory brief, memory flag, memory curate, memory accept, memory lint, or memory dismiss.`);
+    throw new Error(`Unknown memory command "${sub}". Try memory, memory brief, memory decisions, memory decision, memory supersede, memory flag, memory curate, memory accept, memory lint, or memory dismiss.`);
   }
 
   if (cmd === "dashboard") {

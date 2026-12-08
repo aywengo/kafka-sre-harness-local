@@ -14,6 +14,7 @@ import "./connect.test.mjs";
 import "./cron-tick.test.mjs";
 import "./dashboard.test.mjs";
 import "./debug.test.mjs";
+import "./decisions.test.mjs";
 import "./dig.test.mjs";
 import "./disk.test.mjs";
 import "./docs.test.mjs";

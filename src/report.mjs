@@ -1,4 +1,5 @@
 import { citedLine } from "./evidence.mjs";
+import { activeDecisionSection } from "./memory.mjs";
 import { formatWarsaw } from "./time.mjs";
 
 export function classifyPlaybook(text) {
@@ -67,6 +68,7 @@ export function renderReport(report) {
     "",
     ...(report.findings.length ? report.findings.map((line) => `- ${line}`) : ["- No failing condition was present in the collected facts."]),
     "",
+    ...activeDecisionSection(report.activeDecisions),
     ...(report.proposals?.length
       ? ["## Proposed actions", "", ...report.proposals.map((line) => `- ${line}`), ""]
       : []),
