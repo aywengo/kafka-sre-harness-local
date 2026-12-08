@@ -34,7 +34,7 @@ async function loadSqlite() {
   return sqliteModule;
 }
 
-export const SCHEMA_VERSION = "1";
+export const SCHEMA_VERSION = "2";
 const INDEX_NAME = "memory-index.sqlite";
 const STATE_MODE = 0o700;
 const FILE_MODE = 0o600;
@@ -44,7 +44,7 @@ const ISO = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,3})?(?:Z|[+-]\d{2}:\d
 const RECORD_TYPES = new Set(["incident", "decision", "note", "ack", "action", "journal"]);
 const MAX_BODY = 100_000;
 const MAX_LIMIT = 200;
-const ALL_ENVS = "all";
+const ALL_ENVS = "*";
 const INDEX_LOCK = "memory-index.lock";
 const INDEX_LOCK_STALE_MS = 30_000;
 const INDEX_LOCK_RETRY_MS = 2_000;
@@ -66,6 +66,8 @@ CREATE VIRTUAL TABLE docs USING fts5(
   record_type UNINDEXED,
   at UNINDEXED,
   body,
+  life_state UNINDEXED,
+  life_ref UNINDEXED,
   tokenize = "unicode61 tokenchars '._-/'"
 );
 INSERT INTO meta(key, value) VALUES ('schema_version', '${SCHEMA_VERSION}');
@@ -209,21 +211,6 @@ function oneLine(text) {
   return flat.length > 400 ? `${flat.slice(0, 400)}…` : flat;
 }
 
-function lifePrefix(state, ref) {
-  if (!state) return "";
-  return ref ? `{life:${state}:${ref}} ` : `{life:${state}} `;
-}
-
-function parseLife(body) {
-  const match = /^\{life:([a-z]+)(?::([^}]*))?\}/.exec(String(body ?? ""));
-  if (!match) return { state: "", ref: "" };
-  return { state: match[1], ref: match[2] ?? "" };
-}
-
-function stripLife(text) {
-  return String(text ?? "").replace(/\{life:[a-z]+(?::[^}]*)?\}/g, " ");
-}
-
 function expiredDay(value, at) {
   const parsed = Date.parse(value);
   if (Number.isFinite(parsed)) return warsawDay(new Date(parsed));
@@ -234,10 +221,7 @@ function expiredDay(value, at) {
 }
 
 function lifeMarker(life, at, now) {
-  if (life.state === "superseded") {
-    const id = life.ref.startsWith("by-") ? life.ref.slice(3) : life.ref;
-    return `[superseded by ${id || "unknown"}]`;
-  }
+  if (life.state === "superseded") return life.ref ? `[superseded by ${life.ref}]` : "[superseded]";
   if (life.state === "reverted") return "[reverted]";
   if (life.state === "unack") return "[lifted]";
   if (life.state === "archived") return "[archived]";
@@ -260,7 +244,9 @@ function record(file, environment, type, at, body, life = {}) {
     environment: cleanEnv(environment),
     type,
     at: normalizeAt(at),
-    body: `${lifePrefix(life.state, life.ref)}${body}`,
+    body,
+    lifeState: life.state || "",
+    lifeRef: life.ref || "",
   };
 }
 
@@ -325,7 +311,7 @@ function parseDecisions(file, text) {
   }
   return views.map((view) => {
     let life = { state: "", ref: "" };
-    if (view.status === "superseded") life = { state: "superseded", ref: `by-${supersededBy.get(view.id) || view.id}` };
+    if (view.status === "superseded") life = { state: "superseded", ref: supersededBy.get(view.id) || "" };
     else if (view.status === "reverted") life = { state: "reverted", ref: "" };
     else if (view.status === "temporary") life = { state: "temporary", ref: isDay(view.revisit_by) ? view.revisit_by : "" };
     const body = joinText([
@@ -334,6 +320,11 @@ function parseDecisions(file, text) {
     ]);
     return record(file, view.environment, "decision", view.at, body, life);
   }).filter(Boolean);
+}
+
+function ackLife(row) {
+  if (row.action === "unack") return { state: "unack", ref: "" };
+  return { state: "ack", ref: typeof row.until === "string" ? row.until : "" };
 }
 
 function parseAcks(file, text) {
@@ -345,17 +336,13 @@ function parseAcks(file, text) {
   }
   const rows = [];
   for (const row of latest.values()) {
-    const unack = row.action === "unack";
-    const life = unack
-      ? { state: "unack", ref: "" }
-      : { state: "ack", ref: typeof row.until === "string" ? row.until : "" };
     const built = record(
       file,
       row.environment,
       "ack",
       row.at,
       joinText([row.action, row.key, row.reason, row.label, row.environment, row.until]),
-      life,
+      ackLife(row),
     );
     if (built) rows.push(built);
   }
@@ -368,6 +355,7 @@ function parseAcks(file, text) {
       "ack",
       row.at,
       joinText([row.action, row.key, row.reason, row.label, row.environment, row.until]),
+      ackLife(row),
     );
     if (built) rows.push(built);
   }
@@ -458,7 +446,7 @@ function journalPlacement(relative) {
   if (parts.length === index + 3 && parts.at(-1) === "brief.md") return { day, environment: ALL_ENVS };
   if (parts.length === index + 4 && parts.at(-1) === "brief.md") {
     const environment = cleanEnv(parts[index + 2]);
-    if (!environment || environment === ALL_ENVS) return null;
+    if (!environment || environment === "all" || environment === ALL_ENVS) return null;
     return { day, environment };
   }
   return null;
@@ -600,15 +588,17 @@ async function listSources(repoRoot, memoryDir, outboxDir) {
 
 function insertRows(db, file, rows) {
   db.prepare("INSERT INTO indexed_files(path, size, mtime_ms) VALUES (?, ?, ?)").run(file.relative, file.size, file.mtimeMs);
-  const insert = db.prepare("INSERT INTO docs(source_path, environment, record_type, at, body) VALUES (?, ?, ?, ?, ?)");
-  for (const row of rows) insert.run(row.sourcePath, row.environment, row.type, row.at, row.body);
+  const insert = db.prepare("INSERT INTO docs(source_path, environment, record_type, at, body, life_state, life_ref) VALUES (?, ?, ?, ?, ?, ?, ?)");
+  for (const row of rows) insert.run(row.sourcePath, row.environment, row.type, row.at, row.body, row.lifeState || "", row.lifeRef || "");
 }
 
 function isNotePath(relative) {
-  return relative.endsWith("/agent.md") || relative.endsWith("/notes.jsonl");
+  return relative === "agent.md" || relative === "notes.jsonl" || relative.endsWith("/agent.md") || relative.endsWith("/notes.jsonl");
 }
 
 function notePair(relative) {
+  if (relative === "agent.md") return "notes.jsonl";
+  if (relative === "notes.jsonl") return "agent.md";
   if (relative.endsWith("/agent.md")) return `${relative.slice(0, -"agent.md".length)}notes.jsonl`;
   if (relative.endsWith("/notes.jsonl")) return `${relative.slice(0, -"notes.jsonl".length)}agent.md`;
   return "";
@@ -800,15 +790,19 @@ function tagDay(at) {
 }
 
 function toHit(row, now) {
-  const environment = typeof row.environment === "string" ? row.environment : "";
+  const stored = typeof row.environment === "string" ? row.environment : "";
+  const environment = stored === ALL_ENVS ? "all" : stored;
   const type = row.record_type;
   const source = row.source_path;
   const at = typeof row.at === "string" ? row.at : "";
   const day = tagDay(at);
-  const life = parseLife(row.body);
+  const life = {
+    state: typeof row.life_state === "string" ? row.life_state : "",
+    ref: typeof row.life_ref === "string" ? row.life_ref : "",
+  };
   const marker = lifeMarker(life, at, now);
   const overdue = life.state === "temporary" && isDay(life.ref) && life.ref < warsawDay(now) ? "overdue" : "";
-  const snippet = [marker, oneLine(stripLife(row.snippet || row.body || "")), overdue].filter(Boolean).join(" ");
+  const snippet = [marker, oneLine(row.snippet || row.body || ""), overdue].filter(Boolean).join(" ");
   return {
     tag: `[Memory, ${day}, ${environment || "global"}, ${type}, ${source}]`,
     at,
@@ -822,12 +816,12 @@ function toHit(row, now) {
 
 function queryDocs(db, { match, env, allEnvs, types, since, limit, now }) {
   const params = [match];
-  let sql = `SELECT source_path, environment, record_type, at, body,
+  let sql = `SELECT source_path, environment, record_type, at, body, life_state, life_ref,
     snippet(docs, 4, '', '', '…', 24) AS snippet
     FROM docs WHERE docs MATCH ?`;
   if (!allEnvs) {
-    sql += " AND (environment = ? OR environment = '')";
-    params.push(env);
+    sql += " AND (environment = ? OR environment = '') AND environment != ?";
+    params.push(env, ALL_ENVS);
   }
   if (types.length) {
     sql += ` AND record_type IN (${types.map(() => "?").join(", ")})`;
