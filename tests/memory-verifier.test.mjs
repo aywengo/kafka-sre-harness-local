@@ -384,3 +384,61 @@ test("a credential in prose or a non-kubectl block is refused without a verifier
     await pass.close();
   }
 });
+
+test("prose outside a fence that holds a secret is refused with --force, and a token budget is not", async () => {
+  const pass = await startFixture({ kind: "pass" });
+  try {
+    const secrets = [
+      ["bare-synth", "SYNTH_TEST_SECRET_DO_NOT_LEAK"],
+      ["synth-marker", "SYNTHETIC-SECRET-MARKER-01"],
+      ["api-key-line", "api_key=secret123"],
+      ["github-token", "ghp_1234567890abcdef1234567890abcdef1234"],
+      ["slack-hook", "https://hooks.slack.com/services/T000/B000/XXXX"],
+      ["pem-header", "-----BEGIN CERTIFICATE-----"],
+    ];
+    for (const [id, secret] of secrets) {
+      const held = await factory();
+      await stage(held.dir, id, proposal(id, `The note says ${secret} and then wait.`));
+      await assert.rejects(
+        () => acceptProposal(held.dir, id, {
+          repoRoot: held.repoRoot, now: NOW, force: true, auditDir: held.auditDir, ...asked(pass.url),
+        }),
+        (error) => {
+          assert.match(error.message, /A secret or credential cannot be accepted/);
+          assert.equal(error.message.includes(secret), false, id);
+          return true;
+        },
+      );
+      await absent(skillFile(held.repoRoot, id));
+      assert.equal((await auditLines(held.auditDir)).lines.length, 0, id);
+      const proposalLint = await lintMemory(held.dir, { repoRoot: held.repoRoot, ...asked(pass.url) });
+      const proposalItem = proposalLint.items.find((item) => item.name === `proposals/${id}.md`);
+      assert.equal(proposalItem.verdict, "block", id);
+
+      await mkdir(path.join(held.repoRoot, "skills", id), { recursive: true });
+      await writeFile(path.join(held.repoRoot, "skills", id, "SKILL.md"), `The note says ${secret} and then wait.\n`, "utf8");
+      const skillLint = await lintMemory(held.dir, { repoRoot: held.repoRoot, ...asked(pass.url) });
+      const skillItem = skillLint.items.find((item) => item.name === `skills/${id}`);
+      assert.equal(skillItem.verdict, "block", id);
+    }
+    assert.equal(pass.requests.length, 0, "a secret in prose is not sent");
+
+    const clean = await factory();
+    const id = "token-budget";
+    await stage(clean.dir, id, proposal(id, [
+      "node src/cli.mjs memory brief --env prod --max-tokens 800",
+      "\"Do not read a Secret for credentials: read its status.\"",
+    ].join("\n")));
+    const accepted = await acceptProposal(clean.dir, id, {
+      repoRoot: clean.repoRoot, now: NOW, force: true, auditDir: clean.auditDir, ...asked(pass.url),
+    });
+    assert.equal(accepted.target, "skills/token-budget");
+    assert.match(await readFile(skillFile(clean.repoRoot, id), "utf8"), /--max-tokens 800/);
+    const report = await lintMemory(clean.dir, { repoRoot: clean.repoRoot, ...asked(pass.url) });
+    assert.equal(report.exitCode, 0);
+    assert.ok(report.items.length >= 1);
+    assert.ok(report.items.every((item) => item.verdict === "pass"), JSON.stringify(report.items));
+  } finally {
+    await pass.close();
+  }
+});

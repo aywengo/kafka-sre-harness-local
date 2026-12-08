@@ -463,6 +463,66 @@ test("notes at the memory root are reindexed together when one file changes", as
   assert.equal(reason.length, 0);
 });
 
+test("a symlinked ancestor resolves like macOS /tmp and a symlinked memory directory does not", async () => {
+  const parent = await repo();
+  const realRoot = path.join(parent, "realRoot");
+  const aliasParent = path.join(parent, "aliasParent");
+  await mkdir(aliasParent, { recursive: true });
+  await mkdir(realRoot, { recursive: true });
+  await writeSources(realRoot);
+  const aliasRoot = path.join(aliasParent, "via-link");
+  await symlink(realRoot, aliasRoot);
+
+  const fromAliasPaths = await reindexMemory({
+    repoRoot: realRoot,
+    memoryDir: path.join(aliasRoot, "memory"),
+    outboxDir: path.join(aliasRoot, "outbox"),
+  });
+  const fromRealPaths = await reindexMemory({
+    repoRoot: aliasRoot,
+    memoryDir: path.join(realRoot, "memory"),
+    outboxDir: path.join(realRoot, "outbox"),
+  });
+  assert.ok(fromAliasPaths.files >= 5);
+  assert.deepEqual(fromRealPaths, fromAliasPaths);
+
+  const query = { env: "prod", query: "marker", limit: 50, now: NOW };
+  const hitsFromReal = await recallMemory({ ...query, repoRoot: realRoot, memoryDir: path.join(aliasRoot, "memory"), outboxDir: path.join(aliasRoot, "outbox") });
+  const hitsFromAlias = await recallMemory({ ...query, repoRoot: aliasRoot, memoryDir: path.join(realRoot, "memory"), outboxDir: path.join(realRoot, "outbox") });
+  assert.ok(hitsFromReal.length >= 1);
+  assert.deepEqual(hitsFromAlias, hitsFromReal);
+
+  const cliFromReal = run(realRoot, [
+    "memory", "recall", "--env", "prod", "--limit", "50", "--json", "--now", NOW,
+    "--memory", path.join(aliasRoot, "memory"),
+    "--outbox", path.join(aliasRoot, "outbox"),
+    "marker",
+  ]);
+  assert.equal(cliFromReal.status, 0, cliFromReal.stderr);
+  assert.equal(cliFromReal.stderr, "");
+  const cliFromAlias = run(aliasRoot, [
+    "memory", "recall", "--env", "prod", "--limit", "50", "--json", "--now", NOW,
+    "--memory", path.join(realRoot, "memory"),
+    "--outbox", path.join(realRoot, "outbox"),
+    "marker",
+  ]);
+  assert.equal(cliFromAlias.status, 0, cliFromAlias.stderr);
+  assert.equal(cliFromAlias.stderr, "");
+  assert.deepEqual(JSON.parse(cliFromReal.stdout), hitsFromReal);
+  assert.deepEqual(JSON.parse(cliFromAlias.stdout), hitsFromReal);
+
+  const outside = await repo();
+  const outsideMemory = path.join(outside, "memory");
+  await mkdir(outsideMemory, { recursive: true });
+  await writeFile(path.join(outsideMemory, "decisions.jsonl"), `${JSON.stringify({ id: "DEC-OUT", at: "2026-11-20T10:00:00.000Z", environment: "prod", title: "Outside", decision: "OUTSIDE_LEAK_TOKEN must stay out.", because: "escape marker" })}\n`);
+  const linkedRepo = await repo();
+  await symlink(outsideMemory, path.join(linkedRepo, "memory"));
+  const indexed = await reindexMemory({ repoRoot: linkedRepo });
+  assert.equal(indexed.rows, 0);
+  const leaked = await recallMemory({ repoRoot: linkedRepo, env: "prod", query: "OUTSIDE_LEAK_TOKEN", now: NOW });
+  assert.equal(leaked.length, 0);
+});
+
 test("an acknowledgement without a key still expires or lifts", async () => {
   const dir = await repo();
   const memory = path.join(dir, "memory");

@@ -376,6 +376,21 @@ function verifierClient(options) {
   };
 }
 
+const PROPOSAL_PEM_HEADER = /-----BEGIN [A-Z0-9 ]{1,40}-----/;
+const PROPOSAL_SECRET_EQUALS = /(?:^|[\s({\[,;])([\w.-]{0,32}(?:password|passwd|passphrase|secret|token|api[_-]?key|private[_-]?key|access[_-]?key|credentials?)(?:[_.-]?(?:key|value))?["']?\s*=\s*)(?!\[redacted\])(?:"[^"\n]*"|'[^'\n]*'|["']?[^\s"',;)}\]]+)/i;
+const PROPOSAL_BARE_TOKEN = /(?:^|[^A-Za-z0-9_.-])(?:gh[pousr]_[A-Za-z0-9]{16,}|github_pat_[A-Za-z0-9_]{20,}|glpat-[A-Za-z0-9_-]{16,}|sk-(?:proj-|ant-[a-z0-9-]+-)?[A-Za-z0-9]{16,}|xox[baprs]-[A-Za-z0-9-]{8,}|(?:AKIA|ASIA)[0-9A-Z]{16}|AIza[0-9A-Za-z_-]{30,}|hf_[A-Za-z0-9]{20,})(?![A-Za-z0-9_.-])/;
+const PROPOSAL_SYNTH_MARKER = /\b(?:KSRE-)?SYNTH(?:ETIC)?[-_](?:TEST[-_])?SECRET[-_][A-Z0-9_-]+\b/i;
+
+function holdsProposalSecret(source) {
+  return holdsCredential(source)
+    || holdsCredentialFlag(source)
+    || redactSecrets(source) !== source
+    || PROPOSAL_PEM_HEADER.test(source)
+    || PROPOSAL_SECRET_EQUALS.test(source)
+    || PROPOSAL_BARE_TOKEN.test(source)
+    || PROPOSAL_SYNTH_MARKER.test(source);
+}
+
 // The same extractor chat replies use. Nothing here rewrites the markdown:
 // the caller decides what a failing check means. A URL that is not loopback
 // is not called. A thrown check is the same as a verifier that cannot be reached.
@@ -385,7 +400,7 @@ async function reviewChecks(markdown, options) {
   const source = String(markdown ?? "");
   // A credential outside a kubectl, oc, helm, kafka, YAML, or properties span
   // is still a credential. It is refused here and is not sent to the verifier.
-  if (holdsCredential(source) || holdsCredentialFlag(source)) {
+  if (holdsProposalSecret(source)) {
     return [checkFromEnvelope(credentialEnvelope("check_command", "proposal"))];
   }
   try {

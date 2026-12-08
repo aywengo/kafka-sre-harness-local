@@ -320,3 +320,14 @@ test("holdsCredentialFlag sees a credential flag with a value and leaves other f
     assert.equal(holdsCredentialFlag(text), false, text);
   }
 });
+
+test("max-tokens and tokens are not credential flags, and camelCase token and secret flags still are", () => {
+  for (const text of ["--max-tokens 800", "node src/cli.mjs memory brief --env prod --max-tokens 800", "--tokens 5"]) {
+    assert.equal(scrubText(text), text, text);
+    assert.equal(holdsCredentialFlag(text), false, text);
+  }
+  for (const text of ["--tokenFile abc", "--secretKey abc"]) {
+    assert.equal(holdsCredentialFlag(text), true, text);
+    assert.equal(scrubText(text), text.replace("abc", "[redacted]"), text);
+  }
+});

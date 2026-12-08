@@ -523,42 +523,44 @@ async function addRegular(files, absolute, repoRoot, kind) {
 
 async function listSources(repoRoot, memoryDir, outboxDir) {
   const files = [];
-  await addRegular(files, path.join(memoryDir, "decisions.jsonl"), repoRoot, "decision");
-  await addRegular(files, path.join(memoryDir, "agent.md"), repoRoot, "agent");
-  await addRegular(files, path.join(memoryDir, "notes.jsonl"), repoRoot, "note-events");
-  await addRegular(files, path.join(memoryDir, "acks.jsonl"), repoRoot, "ack");
+  if (memoryDir) {
+    await addRegular(files, path.join(memoryDir, "decisions.jsonl"), repoRoot, "decision");
+    await addRegular(files, path.join(memoryDir, "agent.md"), repoRoot, "agent");
+    await addRegular(files, path.join(memoryDir, "notes.jsonl"), repoRoot, "note-events");
+    await addRegular(files, path.join(memoryDir, "acks.jsonl"), repoRoot, "ack");
 
-  const actionsDir = path.join(memoryDir, "actions");
-  let months = [];
-  try {
-    months = await readdir(actionsDir, { withFileTypes: true });
-  } catch (error) {
-    if (error.code !== "ENOENT") throw error;
-  }
-  for (const month of months) {
-    if (month.isSymbolicLink() || !month.isDirectory() || !MONTH.test(month.name)) continue;
-    await addRegular(files, path.join(actionsDir, month.name, "log.jsonl"), repoRoot, "action");
-  }
-
-  const incidentsDir = path.join(memoryDir, "incidents");
-  let incidentMonths = [];
-  try {
-    incidentMonths = await readdir(incidentsDir, { withFileTypes: true });
-  } catch (error) {
-    if (error.code !== "ENOENT") throw error;
-  }
-  for (const month of incidentMonths) {
-    if (month.isSymbolicLink() || !month.isDirectory() || !MONTH.test(month.name)) continue;
-    let names = [];
+    const actionsDir = path.join(memoryDir, "actions");
+    let months = [];
     try {
-      names = await readdir(path.join(incidentsDir, month.name), { withFileTypes: true });
+      months = await readdir(actionsDir, { withFileTypes: true });
     } catch (error) {
       if (error.code !== "ENOENT") throw error;
-      continue;
     }
-    for (const entry of names) {
-      if (entry.isSymbolicLink() || !entry.isFile() || !entry.name.endsWith(".json") || entry.name.startsWith(".")) continue;
-      await addRegular(files, path.join(incidentsDir, month.name, entry.name), repoRoot, "incident");
+    for (const month of months) {
+      if (month.isSymbolicLink() || !month.isDirectory() || !MONTH.test(month.name)) continue;
+      await addRegular(files, path.join(actionsDir, month.name, "log.jsonl"), repoRoot, "action");
+    }
+
+    const incidentsDir = path.join(memoryDir, "incidents");
+    let incidentMonths = [];
+    try {
+      incidentMonths = await readdir(incidentsDir, { withFileTypes: true });
+    } catch (error) {
+      if (error.code !== "ENOENT") throw error;
+    }
+    for (const month of incidentMonths) {
+      if (month.isSymbolicLink() || !month.isDirectory() || !MONTH.test(month.name)) continue;
+      let names = [];
+      try {
+        names = await readdir(path.join(incidentsDir, month.name), { withFileTypes: true });
+      } catch (error) {
+        if (error.code !== "ENOENT") throw error;
+        continue;
+      }
+      for (const entry of names) {
+        if (entry.isSymbolicLink() || !entry.isFile() || !entry.name.endsWith(".json") || entry.name.startsWith(".")) continue;
+        await addRegular(files, path.join(incidentsDir, month.name, entry.name), repoRoot, "incident");
+      }
     }
   }
 
@@ -579,8 +581,10 @@ async function listSources(repoRoot, memoryDir, outboxDir) {
       else if (entry.isFile() && entry.name === "brief.md") briefs.push(absolute);
     }
   }
-  await walk(path.join(outboxDir, "journal"), 0);
-  for (const absolute of briefs) await addRegular(files, absolute, repoRoot, "journal");
+  if (outboxDir) {
+    await walk(path.join(outboxDir, "journal"), 0);
+    for (const absolute of briefs) await addRegular(files, absolute, repoRoot, "journal");
+  }
   return files
     .filter((file) => file.kind !== "journal" || journalPlacement(file.relative))
     .sort((left, right) => left.relative.localeCompare(right.relative));
@@ -712,16 +716,44 @@ async function withIndexLock(stateDir, fn) {
   }
 }
 
-function resolvedRoots(options, location) {
-  const memoryDir = path.resolve(options.memoryDir || path.join(location.root, "memory"));
-  const outboxDir = path.resolve(options.outboxDir || path.join(location.root, "outbox"));
+// A memory or outbox path is usable only when it is a real directory inside
+// the repo. realpath folds a symlinked ancestor (/tmp -> /private/tmp on macOS)
+// back under the repo root. A symlinked memory or outbox directory is refused,
+// and so is any symlink on the resolved path from the root down to that directory.
+async function realInsideRoot(rawDir, root) {
+  const candidate = path.resolve(rawDir);
+  let info;
+  try {
+    info = await lstat(candidate);
+  } catch (error) {
+    if (error.code === "ENOENT") return null;
+    throw error;
+  }
+  if (info.isSymbolicLink() || !info.isDirectory()) return null;
+  const realDir = await realpath(candidate);
+  // The memory directory may be the repo root. outside() is true for that
+  // equal path, which is the check that keeps an index file strictly inside .state.
+  if (realDir !== root && outside(root, realDir)) return null;
+  let cursor = root;
+  for (const part of path.relative(root, realDir).split(path.sep)) {
+    if (!part) continue;
+    cursor = path.join(cursor, part);
+    const step = await lstat(cursor);
+    if (step.isSymbolicLink() || !step.isDirectory()) return null;
+  }
+  return realDir;
+}
+
+async function resolvedRoots(options, location) {
+  const memoryDir = await realInsideRoot(options.memoryDir || path.join(location.root, "memory"), location.root);
+  const outboxDir = await realInsideRoot(options.outboxDir || path.join(location.root, "outbox"), location.root);
   return { ...options, repoRoot: location.root, memoryDir, outboxDir };
 }
 
 async function withReadyIndex(options, full, fn) {
   const location = await ensureIndexLocation(options.repoRoot || ".");
-  const ready = resolvedRoots(options, location);
   return exclusive(location.indexPath, () => withIndexLock(location.stateDir, async () => {
+    const ready = await resolvedRoots(options, location);
     if (full || !(await isUsable(location.indexPath))) await fullRebuild(location, ready);
     else {
       try {
