@@ -33,7 +33,13 @@ curl -sS http://127.0.0.1:8000/v1/models
 
 ## Turn thinking off and set the context
 
-This CLI posts `model`, `temperature`, `max_tokens`, and `messages` only. It does not send `chat_template_kwargs` or `enable_thinking`. Qwen thinking therefore has to be off in oMLX, or the 600-token summarizer budget is spent on reasoning and the Model section comes back empty after `<think>` blocks are stripped.
+This CLI posts `model`, `temperature`, `max_tokens`, and `messages`, plus `chat_template_kwargs` when the model in `config/llm.json` sets `chatTemplateKwargs`. For a model that reasons before it answers, set it there:
+
+```json
+{ "name": "reasoner", "baseUrl": "http://127.0.0.1:8000/v1", "model": "MODEL_ID", "chatTemplateKwargs": { "enable_thinking": false } }
+```
+
+oMLX honours it: the same request that returned only `reasoning_content` and no answer (`finish_reason=length`, so the harness saw an empty answer at any token limit) returned a normal answer in about 22 seconds once `enable_thinking` was `false`. It is sent only on the `openai` API, and only a few plain values are accepted (true or false, a number, short text). Without it, thinking has to be off in oMLX, or the summarizer budget is spent on reasoning and the Model section comes back empty after `<think>` blocks are stripped.
 
 The dashboard's brief-type tasks (state brief, digest, note suggestion, notes tidy) are given 1,500, 1,200, 900 and 2,400 tokens, so a model that thinks first still has room to answer. A model that reasons at length is slow here, though: at 9 tokens a second 1,500 tokens is almost three minutes. If a brief comes back as "empty answer", the model is spending its budget on reasoning, and turning thinking off for it in oMLX is the fix that makes it fast as well.
 
