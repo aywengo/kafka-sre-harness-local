@@ -4,7 +4,7 @@
 
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import { access, chmod, mkdir, mkdtemp, readFile, writeFile } from "node:fs/promises";
+import { access, chmod, mkdir, mkdtemp, readFile, readdir, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import test from "node:test";
@@ -107,6 +107,25 @@ function assertReportHeadings(stdout) {
   assert.deepEqual(found, REPORT_HEADINGS);
 }
 
+function withPlaces(ctx, args) {
+  const split = args.indexOf("--");
+  const head = split === -1 ? [...args] : args.slice(0, split);
+  const tail = split === -1 ? [] : args.slice(split);
+  const present = new Set(head.filter((token) => token.startsWith("--")));
+  const notes = head[0] === "memory" && head[1] === "notes";
+  const add = [];
+  for (const [flag, value] of [
+    ["--outbox", ctx.outbox],
+    ["--memory", ctx.memory],
+    ["--audit", ctx.audit],
+    ...(notes ? [] : [["--state", ctx.state], ["--loop-state", ctx.loopState]]),
+    ["--lock", ctx.lock],
+  ]) {
+    if (!present.has(flag)) add.push(flag, value);
+  }
+  return [...head, ...add, ...tail];
+}
+
 function envFor(ctx) {
   const env = { ...process.env };
   delete env.SLACK_TOKEN;
@@ -141,9 +160,9 @@ function spawnCli(args, env, timeoutMs) {
   });
 }
 
-async function invoke(ctx, args, { timeoutMs = 30000 } = {}) {
+async function invoke(ctx, args, { timeoutMs = 30000, places = true } = {}) {
   await writeFile(ctx.calls, "");
-  const result = await spawnCli(args, envFor(ctx), timeoutMs);
+  const result = await spawnCli(places ? withPlaces(ctx, args) : args, envFor(ctx), timeoutMs);
   result.calls = await readFile(ctx.calls, "utf8");
   return result;
 }
@@ -151,12 +170,15 @@ async function invoke(ctx, args, { timeoutMs = 30000 } = {}) {
 async function makeContext() {
   const dir = await mkdtemp(path.join(tmpdir(), "kafka-sre-sanity-"));
   const bin = path.join(dir, "bin");
+  const outbox = await mkdtemp(path.join(tmpdir(), "kafka-sre-outbox-"));
+  const memory = await mkdtemp(path.join(tmpdir(), "kafka-sre-memory-"));
+  const audit = await mkdtemp(path.join(tmpdir(), "kafka-sre-audit-"));
+  const stateDir = await mkdtemp(path.join(tmpdir(), "kafka-sre-state-"));
+  const loopDir = await mkdtemp(path.join(tmpdir(), "kafka-sre-loops-"));
+  const lockDir = await mkdtemp(path.join(tmpdir(), "kafka-sre-lock-"));
   await mkdir(bin);
-  await mkdir(path.join(dir, "outbox"));
-  await mkdir(path.join(dir, "memory"));
-  await mkdir(path.join(dir, "audit"));
   await mkdir(path.join(dir, "empty-runbooks"));
-  await mkdir(path.join(dir, "curate-memory"));
+  const curateMemory = await mkdtemp(path.join(tmpdir(), "kafka-sre-curate-"));
   const script = `#!/bin/sh
 printf '%s\\n' "$(basename "$0") $*" >> "$SANITY_CALLS"
 name=$(basename "$0")
@@ -175,14 +197,14 @@ exit 1
     dir,
     bin,
     calls: path.join(dir, "calls.log"),
-    outbox: path.join(dir, "outbox"),
-    memory: path.join(dir, "memory"),
-    audit: path.join(dir, "audit"),
+    outbox,
+    memory,
+    audit,
     emptyRunbooks: path.join(dir, "empty-runbooks"),
-    curateMemory: path.join(dir, "curate-memory"),
-    state: path.join(dir, "schedules.json"),
-    loopState: path.join(dir, "loops.json"),
-    lock: path.join(dir, "loop.lock"),
+    curateMemory,
+    state: path.join(stateDir, "schedules.json"),
+    loopState: path.join(loopDir, "loops.json"),
+    lock: path.join(lockDir, "loop.lock"),
     decisionId: "",
   };
 }
@@ -325,12 +347,27 @@ const walkers = new Map([
     assert.equal(result.calls, "");
   }],
   ["propose", async (ctx) => {
-    const result = await invoke(ctx, [
-      "propose", "--cluster", "demo", "--file", path.join(ctx.dir, "missing-proposed.yaml"),
-      "--config", EXAMPLE, "--outbox", ctx.outbox, "--memory", ctx.memory,
-    ]);
-    assert.equal(result.code, 1, result.stdout);
-    assert.match(result.stderr, /--file could not be read/);
+    const file = path.join(ctx.dir, "topic.yaml");
+    await writeFile(file, [
+      "apiVersion: kafka.strimzi.io/v1beta2",
+      "kind: KafkaTopic",
+      "metadata:",
+      "  name: orders",
+      "  namespace: kafka",
+      "  labels:",
+      "    strimzi.io/cluster: demo",
+      "spec:",
+      "  partitions: 3",
+      "  replicas: 3",
+      "  config:",
+      '    retention.ms: "86400000"',
+      "",
+    ].join("\n"));
+    const result = await invoke(ctx, ["propose", "--cluster", "demo", "--file", file, "--config", EXAMPLE]);
+    assert.equal(result.code, 1, `${result.stdout}\n${result.stderr}`);
+    assert.match(result.stdout, /^block\b/);
+    assert.match(`${result.stdout}\n${result.stderr}`, /verifier/i);
+    assert.equal(`${result.stdout}\n${result.stderr}`.includes("8765"), false);
   }],
   ["memory", async (ctx) => {
     const result = await invoke(ctx, ["memory", "--memory", ctx.memory]);
@@ -369,14 +406,49 @@ const walkers = new Map([
     assert.match(result.stdout, /gap: sanity gap/);
   }],
   ["memory curate", async (ctx) => {
+    const flagged = await invoke(ctx, [
+      "memory", "flag", "--kind", "gap", "--title", "curate offline",
+      "--detail", "```properties\nretention.ms=86400000\n```",
+      "--memory", ctx.curateMemory,
+    ]);
+    assert.equal(flagged.code, 0, flagged.stderr);
     const result = await invoke(ctx, ["memory", "curate", "--no-llm", "--memory", ctx.curateMemory]);
     assert.equal(result.code, 0, result.stderr);
-    assert.match(result.stderr, /memory: no open flags/);
+    const proposals = path.join(ctx.curateMemory, "proposals");
+    const names = (await readdir(proposals)).filter((name) => name.endsWith(".md"));
+    assert.equal(names.length, 1);
+    const draft = await readFile(path.join(proposals, names[0]), "utf8");
+    assert.match(draft, /^Status: DRAFT/m);
+    assert.match(draft, /## Verifier findings/);
+    assert.match(draft, /unreachable|could not be reached/i);
+    await absent(path.join(root, "skills", "curate-offline", "SKILL.md"));
   }],
   ["memory accept", async (ctx) => {
-    const result = await invoke(ctx, ["memory", "accept", "--memory", ctx.memory]);
-    assert.equal(result.code, 1);
-    assert.match(result.stderr, /memory accept needs a proposal id/);
+    const dir = await mkdtemp(path.join(tmpdir(), "kafka-sre-accept-"));
+    await mkdir(path.join(dir, "proposals"));
+    await writeFile(path.join(dir, "proposals", "walk-offline.md"), [
+      "---",
+      "name: walk-offline",
+      "description: When the sanity walk checks a verifier that is not running.",
+      "---",
+      "",
+      "# walk-offline",
+      "",
+      "Target: skills/walk-offline",
+      "",
+      "## Steps",
+      "",
+      "1. Read the broker list.",
+      "",
+      "```properties",
+      "retention.ms=86400000",
+      "```",
+      "",
+    ].join("\n"));
+    const result = await invoke(ctx, ["memory", "accept", "walk-offline", "--memory", dir]);
+    assert.equal(result.code, 1, result.stderr);
+    assert.match(result.stderr, /verifier is unreachable/i);
+    await absent(path.join(root, "skills", "walk-offline", "SKILL.md"));
   }],
   ["memory dismiss", async (ctx) => {
     const result = await invoke(ctx, ["memory", "dismiss", "--memory", ctx.memory]);
@@ -384,11 +456,13 @@ const walkers = new Map([
     assert.match(result.stderr, /memory dismiss needs a flag or proposal id/);
   }],
   ["memory lint", async (ctx) => {
-    const result = await invoke(ctx, ["memory", "lint", "--memory", ctx.curateMemory], { timeoutMs: 60000 });
-    assert.ok(result.code === 0 || result.code === 2, `${result.code}\n${result.stdout}\n${result.stderr}`);
+    const dir = await mkdtemp(path.join(tmpdir(), "kafka-sre-lint-"));
+    await mkdir(path.join(dir, "proposals"));
+    await writeFile(path.join(dir, "proposals", "pending-lint.md"), "```properties\nretention.ms=86400000\n```\n");
+    const result = await invoke(ctx, ["memory", "lint", "--memory", dir], { timeoutMs: 60000 });
+    assert.equal(result.code, 2, `${result.stdout}\n${result.stderr}`);
+    assert.match(result.stdout, /unreachable/);
     assert.equal(result.calls, "");
-    if (result.code === 0) assert.match(result.stdout, /nothing to check/);
-    if (result.code === 2) assert.match(result.stdout, /unreachable/);
   }],
   ["memory decision", async (ctx) => {
     const result = await invoke(ctx, [
@@ -462,12 +536,9 @@ const walkers = new Map([
   }],
   ["dashboard", async (ctx) => {
     await writeFile(ctx.calls, "");
-    const child = spawn(process.execPath, [
+    const child = spawn(process.execPath, withPlaces(ctx, [
       "src/cli.mjs", "dashboard", "--port", "0", "--config", EXAMPLE,
-      "--memory", ctx.memory, "--outbox", ctx.outbox,
-      "--state", path.join(ctx.dir, "dash-state.json"),
-      "--lock", path.join(ctx.dir, "dash.lock"),
-    ], { cwd: root, env: envFor(ctx), stdio: ["ignore", "pipe", "pipe"] });
+    ]), { cwd: root, env: envFor(ctx), stdio: ["ignore", "pipe", "pipe"] });
     let stderr = "";
     let stdout = "";
     child.stdout.setEncoding("utf8");
@@ -520,8 +591,8 @@ const walkers = new Map([
 test("help walks every command offline", { timeout: 180000 }, async () => {
   assert.deepEqual([...walkers.keys()], LOCKED);
   const ctx = await makeContext();
-  const bare = await invoke(ctx, []);
-  const named = await invoke(ctx, ["help"]);
+  const bare = await invoke(ctx, [], { places: false });
+  const named = await invoke(ctx, ["help"], { places: false });
   assert.equal(bare.code, 0, bare.stderr);
   assert.equal(named.code, 0, named.stderr);
   const parsed = commandsFromHelp(bare.stdout);

@@ -4,16 +4,19 @@
 
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import { chmod, mkdir, mkdtemp, readFile, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, readFile, readdir, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
+import { ONTOLOGY_PIN } from "../src/ontology-pin.mjs";
 import { startPinnedVerifier } from "./pinned-verifier.mjs";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const EXAMPLE = "config/clusters.example.json";
 const INCIDENT = "incidents/example-lag.json";
+const ONTOLOGY_COMMIT = "a0c74966ec2e931f410a045b2c2f9f63d95a94c8";
+const LOOKUPS = ["lookup_kb", "plan_diagnostics", "lookup_fact_frames"];
 
 const REPORT_HEADINGS = [
   "## What was reported",
@@ -57,6 +60,19 @@ function assertLookup(stdout, label) {
   const named = /lookup_kb|lookup_fact_frames|plan_diagnostics/.test(missed)
     || /no record the report can cite|No knowledge base is loaded/.test(missed);
   assert.ok(realCitation || named, `${label}\n--- cited ---\n${cited}\n--- not checked ---\n${missed}`);
+}
+
+async function writtenText(dir) {
+  const names = await readdir(dir);
+  const parts = [];
+  for (const name of names) {
+    try {
+      parts.push(await readFile(path.join(dir, name), "utf8"));
+    } catch {
+      // A subdirectory is not a record.
+    }
+  }
+  return parts.join("\n");
 }
 
 async function layout() {
@@ -133,7 +149,7 @@ test("triage --cite and health --cite ask the pinned verifier, and any other del
   const service = await startPinnedVerifier();
   const ctx = await layout();
   try {
-    const base = ["--config", EXAMPLE, "--no-llm", "--cite", "--max-retries", "0", "--outbox", ctx.outbox, "--memory", ctx.memory, "--lock", ctx.lock];
+    const base = ["--config", EXAMPLE, "--no-llm", "--cite", "--max-retries", "0", "--outbox", ctx.outbox, "--memory", ctx.memory, "--audit", ctx.audit, "--lock", ctx.lock];
     for (const deliver of ["slack", "email", "teams", "local,slack"]) {
       const refused = await run(ctx, service.url, ["triage", "--file", INCIDENT, ...base, "--deliver", deliver]);
       assert.equal(refused.code, 1, refused.stderr);
@@ -154,19 +170,41 @@ test("triage --cite and health --cite ask the pinned verifier, and any other del
     assert.match(fromFile.stderr, REFUSED);
     assert.equal(fromFile.calls, "");
 
-    const triage = await run(ctx, service.url, ["triage", "--file", INCIDENT, ...base, "--deliver", "local"], 90000);
+    const symptom = JSON.parse(await readFile(path.join(root, INCIDENT), "utf8"));
+    symptom.symptom = "ksre:symptom/consumer-lag-spike";
+    const symptomFile = path.join(ctx.dir, "symptom-lag.json");
+    await writeFile(symptomFile, JSON.stringify(symptom));
+    const triage = await run(ctx, service.url, ["triage", "--file", symptomFile, ...base, "--deliver", "local"], 90000);
     assert.equal(triage.code, 0, triage.stderr);
     assert.match(triage.stdout, /Cluster read: fixture/);
     assert.match(triage.stdout, /Consumer lag was not read\. This harness does not run kafka-consumer-groups\./);
     assert.doesNotMatch(triage.stdout, /lag(?:uage)?\s*(?:of|is|=|:)\s*\d+/i);
     assert.equal(triage.calls, "");
     assertLookup(triage.stdout, "triage");
+    const heard = `${triage.stdout}\n${service.stderr()}`;
+    for (const tool of LOOKUPS) assert.match(heard, new RegExp(tool), heard.slice(-3000));
 
     const health = await run(ctx, service.url, ["health", "--cluster", "demo", ...base, "--deliver", "local"], 90000);
     assert.equal(health.code, 0, health.stderr);
     assert.match(health.calls, /^kubectl /m);
     assert.equal(health.calls.includes(new URL(service.url).port), false);
     assertLookup(health.stdout, "health");
+
+    const auditText = await writtenText(ctx.audit);
+    const rows = auditText.split("\n").filter((line) => line.startsWith("{")).map((line) => JSON.parse(line));
+    const released = rows.filter((row) => row.event === "report");
+    assert.equal(released.length >= 2, true, auditText);
+    // The audit row stores the ontology as its version and bundle digest. That
+    // digest is the published body of ONTOLOGY_COMMIT, and pin_status release
+    // is the service identity that answered.
+    assert.equal(ONTOLOGY_PIN.git_commit, ONTOLOGY_COMMIT);
+    for (const row of released) {
+      assert.equal(row.service.pin_status, "release");
+      assert.equal(row.service.release_tag, ONTOLOGY_PIN.release_tag);
+      assert.equal(row.service.stale, false);
+      assert.equal(row.ontology.version, ONTOLOGY_PIN.version);
+      assert.equal(row.ontology.bundle_digest, ONTOLOGY_PIN.bundle_digest);
+    }
   } finally {
     service.stop();
   }
