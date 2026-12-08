@@ -2,7 +2,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { mkdir, readdir, readFile, rename, unlink, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { diffFindings, extractFindings, findingKey, groupFindings, resourceLabel } from "./findings.mjs";
-import { memoryPaths, noteId, noteLifecycle, parseAgentNotes, readActionsSince, readAgent, readJournal, readNoteEvents } from "./memory.mjs";
+import { memoryPaths, noteId, noteLifecycle, parseAgentNotes, readActionsSince, readAgent, readDecisions, readJournal, readNoteEvents } from "./memory.mjs";
 import { FRIENDLY_STYLE, markdownParagraphs } from "./style.mjs";
 import { JOURNAL_BRIEFS_DIR, JOURNAL_BRIEF_NAME } from "./briefs.mjs";
 import { dayBounds, warsawClock } from "./time.mjs";
@@ -78,7 +78,7 @@ const digest = (value) => createHash("sha256").update(JSON.stringify(value)).dig
 // A file is kept while its facts and the way they are written are the same. Change what the
 // files look like (a heading, a line's wording) and raise this, so every file is written again
 // the next time it is looked at, rather than keeping the old wording until its facts change.
-export const JOURNAL_FORMAT = 4;
+export const JOURNAL_FORMAT = 5;
 export const fingerprint = (facts) => digest({ format: JOURNAL_FORMAT, facts });
 
 // What the harness recorded about one environment on one day.
@@ -232,6 +232,20 @@ function decisionLine(row) {
   return `- ${clock(row.at)} ${row.title}: ${row.decision}${row.because ? ` Because ${row.because}` : ""}`;
 }
 
+// A temporary decision whose revisit day is on or before this Warsaw day. The clock is the
+// end of the day, so readDecisions' "revisit_by before today" rule includes the day itself.
+function overdueLine(row) {
+  const env = row.environment ? ` [${row.environment}]` : "";
+  const because = row.because ? ` Because ${row.because}` : "";
+  const revisit = row.revisit_by ? ` revisit_by ${row.revisit_by}` : "";
+  return `- ${row.id}${env}: ${row.title}: ${row.decision}${because}${revisit}`;
+}
+
+function overdueSection(rows) {
+  if (!rows?.length) return [];
+  return ["## Overdue temporary decisions", "", ...rows.map(overdueLine), ""];
+}
+
 function summaryBlock(summary) {
   return summary?.text ? ["## Summary", "", markdownParagraphs(summary.text.trim()), "", `*Written by a model${summary.model ? ` (${summary.model})` : ""} from the record below. The record is the facts.*`, ""] : [];
 }
@@ -266,6 +280,7 @@ export function renderEnvironmentDay(facts, summary = null) {
     "",
   ];
   if (facts.decisions.length) out.push(`## Decisions (${facts.decisions.length})`, "", ...facts.decisions.map(decisionLine), "");
+  out.push(...overdueSection(facts.overdue));
   out.push(
     "## Open at the end of the day",
     "",
@@ -306,6 +321,7 @@ export function renderAllDay({ day, environments, global }, summary = null) {
     "",
   ];
   if (global.decisions.length) out.push("## Decisions for all environments", "", ...global.decisions.map(decisionLine), "");
+  out.push(...overdueSection(global.overdue));
   if (global.briefs?.length) {
     out.push(`## State briefings (${global.briefs.length})`, "", "*Written by a model, automatically, while the dashboard was running; each is a file of its own.*", "",
       ...global.briefs.map((row) => `- ${clock(row.at)} [${row.name}](${JOURNAL_BRIEFS_DIR}/${row.name})`), "");
@@ -331,7 +347,12 @@ export function allPacket({ day, environments, global }) {
     ...facts.open.groups.slice(0, 5).map((group) => `- open: ${group.count} x ${group.kind}: ${group.label}`),
     ...facts.notes.filter((row) => row.kind !== "added").slice(0, 5).map((row) => `- note ${row.kind} at ${clock(row.at)}: ${row.text}`),
   ].join("\n"));
-  return `Day: ${day}\n\n${blocks.join("\n\n") || "(no environments)"}\n\n${global.notes.length || global.decisions.length ? `For all environments: ${plural(global.notes.length, "note event")}, ${plural(global.decisions.length, "decision")}.\n\n` : ""}Write the summary.`;
+  const overdue = global.overdue?.length ?? 0;
+  const shared = [
+    global.notes.length || global.decisions.length ? `For all environments: ${plural(global.notes.length, "note event")}, ${plural(global.decisions.length, "decision")}.` : "",
+    overdue ? `Overdue temporary decisions: ${overdue}.` : "",
+  ].filter(Boolean).join("\n\n");
+  return `Day: ${day}\n\n${blocks.join("\n\n") || "(no environments)"}\n\n${shared ? `${shared}\n\n` : ""}Write the summary.`;
 }
 
 async function readExisting(file) {
@@ -358,8 +379,9 @@ async function writeFileAtomic(file, text) {
 }
 
 export function isEmptyDay({ environments, global }) {
-  return global.notes.length === 0 && global.decisions.length === 0 && (global.briefs?.length ?? 0) === 0 && environments.every((facts) => (
-    facts.checks.total === 0 && facts.newFindings.length === 0 && facts.resolved.length === 0 && facts.acks.length === 0
+  const noneOverdue = (rows) => !rows?.length;
+  return noneOverdue(global.overdue) && global.notes.length === 0 && global.decisions.length === 0 && (global.briefs?.length ?? 0) === 0 && environments.every((facts) => (
+    noneOverdue(facts.overdue) && facts.checks.total === 0 && facts.newFindings.length === 0 && facts.resolved.length === 0 && facts.acks.length === 0
     && facts.notes.length === 0 && facts.decisions.length === 0 && facts.checks.alerts.length === 0
   ));
 }
@@ -406,7 +428,18 @@ export async function writeJournalDay({ outbox, memoryPath, environments, day, r
 
   const collected = [];
   for (const environment of environments) collected.push(await collectEnvironmentDay({ environment, day, actions, acks, notes, noteEvents, decisions, readFindings }));
-  const all = { day, environments: collected, global: collectGlobalDay({ day, notes, noteEvents, decisions, briefNames }) };
+  // Judged at the end of the Warsaw day, so a revisit day equal to this day is overdue.
+  const overdue = (await readDecisions(memoryPath, { status: "overdue", now: dayBounds(day).end })).map((row) => ({
+    id: row.id,
+    at: row.at,
+    environment: row.environment || "",
+    title: oneLine(row.title, 200),
+    decision: oneLine(row.decision, 400),
+    because: oneLine(row.because, 400),
+    revisit_by: row.revisit_by || "",
+  }));
+  for (const facts of collected) facts.overdue = overdue.filter((row) => row.environment === facts.environment);
+  const all = { day, environments: collected, global: { ...collectGlobalDay({ day, notes, noteEvents, decisions, briefNames }), overdue } };
   // A day on which nothing at all was recorded (the harness was not running yet) has no journal.
   if (skipIfEmpty && isEmptyDay(all)) return [];
   for (const facts of collected) {

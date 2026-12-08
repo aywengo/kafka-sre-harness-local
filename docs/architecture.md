@@ -85,7 +85,7 @@ Webhook posts set `redirect: "error"`. The model call does too. Webhook URLs are
 
 The collector's argv is fixed. Incident text is interpolated into the markdown and the model packet only.
 
-See [Memory architecture](memory-architecture.md) for how `memory/`, `outbox/journal/`, and `outbox/audit/` separate concerns today (`v0.1.0`) and how operational decision logs, linked action timelines, and local lexical recall are planned for `v0.2.0` (`#20`).
+See [Memory architecture](memory-architecture.md) for how `memory/`, `outbox/journal/`, and `outbox/audit/` separate concerns, how the journal timeline reads them, and how local lexical recall is still planned for `v0.2.0` (`#20`).
 
 ## Write gate
 
