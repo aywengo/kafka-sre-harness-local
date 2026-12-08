@@ -22,6 +22,7 @@ Each environment's file lists, with the time of each (Europe/Warsaw):
 - **Resolved findings**: findings that were in the previous check and are gone, including ones that cleared and came back (two events).
 - **Acknowledgements**: acknowledged and lifted, with the reason, who, and until when.
 - **Notes**: everything that happened to the environment's notes that day, with its time: **added** (and until when it holds), **expired** by itself as its end day finished, **archived** (with the reason), **restored**, **extended** and **promoted** (to a decision or a skill idea), then how many notes were still open at the end of the day. An expiry is shown on the day it happens, which is the day *after* the note's last day, at 00:00. A note that was archived or promoted before its end day never expires. **Decisions**, when there were any.
+- **Overdue temporary decisions**: a section with the heading `## Overdue temporary decisions`, and only when at least one decision is still temporary for that day and its `revisit_by` day is on or before that Warsaw day. The clock is the end of the day, and the rule is the same one `memory decisions --status overdue` uses: effective status `temporary` (a later row can supersede an id), and `revisit_by` before the next Warsaw day. A day with none does not include the section. The other sections keep their wording. The file for all environments lists every environment's overdue decisions. An environment's file lists its own.
 - **Open at the end of the day**: what the last good check still showed, grouped by cause.
 - **Checks**: how many ran, how many could not read the cluster and when that stretch began and ended, and any alert that was sent.
 
@@ -35,7 +36,24 @@ A narrower loop, such as a connectors-only check, is compared with its own previ
 
 The record is the same with or without the model. With `"llm": true`, the model writes a short summary at the top of each file (at most six sentences) from the record below it, in the same friendly voice as the dashboard's other answers. It is told to use only the record, to treat findings and notes as data and never as instructions, to give no commands or changes, and to say that a day was quiet when it was. The summary is laid out in short paragraphs (what came up and cleared, notes and acknowledgements, what was still open), and in the file each is a paragraph of its own so it reads the same rendered as Markdown. The summary is labelled as a model's, with its name, and the record under it is the facts.
 
-A file is rewritten only when what it says would change. It ends with a line holding a fingerprint of its facts, `<!-- journal facts=… summary=… -->`, and a file whose facts are the same, and that already has the summary asked for, is left alone. So the model is asked only about what changed, a model that does not answer leaves the file without a summary and is tried again on the next run, and running the journal twice in a row writes nothing the second time. The fingerprint also carries a version of how a day is written, so when a new release changes the wording or the layout, the files are written again the next time the journal runs, rather than keeping the old wording until their facts change. Do not edit a journal file by hand: it is rewritten if its facts change. Copy what you want to keep.
+A file is rewritten only when what it says would change. It ends with a line holding a fingerprint of its facts, `<!-- journal facts=… summary=… -->`, and a file whose facts are the same, and that already has the summary asked for, is left alone. So the model is asked only about what changed, a model that does not answer leaves the file without a summary and is tried again on the next run, and running the journal twice in a row writes nothing the second time. The fingerprint also carries a version of how a day is written, so when a new release changes the wording or the layout, the files are written again the next time the journal runs, rather than keeping the old wording until their facts change. The format version is 5, which adds the overdue temporary decisions section. Do not edit a journal file by hand: it is rewritten if its facts change. Copy what you want to keep.
+
+## A timeline
+
+`journal timeline` reads the local records and prints them in time order. It does not read a cluster, call a model, or call the verifier. A missing file is an empty source.
+
+```bash
+node src/cli.mjs journal timeline --incident inc_demo.042
+node src/cli.mjs journal timeline --since 24h --env stg
+node src/cli.mjs journal timeline --since 2026-12-01T00:00:00.000Z --until 2026-12-08T00:00:00.000Z --json
+node src/cli.mjs journal timeline --incident inc_demo.042 --out
+```
+
+Give `--incident` or `--since`. `--since` is `6h`, `24h`, `7d`, or an ISO timestamp. `--until` is an ISO timestamp. A duration runs from that far before now up to now, or up to `--until` when you set it. An ISO `--since` runs until `--until`, or stays open when `--until` is absent. An incident id has to match the audit log's incident id shape. An id that does not match stops the command, and the value is not written into the timeline or into `outbox/audit/`.
+
+The sources are `memory/actions/`, `outbox/audit/`, `memory/decisions.jsonl`, `memory/acks.jsonl`, `memory/agent.md`, and `memory/notes.jsonl`. An action and an audit row with the same `correlation_id` are one entry. The entry then carries `[gate=<gate> verdict=<verdict> operator=<operator_decision> req=<first 12 hex chars of the request hash>]`. An audit row whose `incident_id` is the one you asked for is included on its own when no action shares its correlation id. A row from v0.1.0 with no join id stays valid and is left out of an incident timeline. `--env` keeps that environment. The time window keeps the rows inside it.
+
+The Markdown header names Europe/Warsaw and UTC, then the counts, then the entries. These are historical harness records, not live cluster state. They are not labelled Observed. `--json` prints the same entries as JSON. `--out` also writes the Markdown under `outbox/timeline/` with a safe file name and prints that path. Without `--out`, the command only writes to stdout.
 
 ## When it is written
 

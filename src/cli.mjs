@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
 import path from "node:path";
-import { decisionFields, hashRequest, newCorrelationId, recordAudit, resolveAuditDir } from "./audit.mjs";
+import { acceptId, decisionFields, ENV_NAME, hashRequest, INCIDENT_ID, newCorrelationId, recordAudit, resolveAuditDir } from "./audit.mjs";
 import { deliver } from "./channels.mjs";
 import { loadJson, resolveCluster } from "./clusters.mjs";
 import { runConnect } from "./connect.mjs";
@@ -37,6 +37,7 @@ import { resolveSchedules, runDue } from "./schedule.mjs";
 import { fileURLToPath } from "node:url";
 import { exportBrief } from "./briefs.mjs";
 import { JOURNAL_ALL_PROMPT, JOURNAL_ENVIRONMENT_PROMPT, loadJournalConfig, writeJournalDay } from "./journal.mjs";
+import { buildTimeline, parseSince, parseUntil, renderTimeline, TIMELINE_USAGE, timelineFileName, timelineJson } from "./timeline.mjs";
 import { summarize } from "./llm.mjs";
 import { tidyBriefText } from "./style.mjs";
 import { isDay, shiftDay, warsawClock, warsawDay } from "./time.mjs";
@@ -428,6 +429,58 @@ async function writeJournal(flags, day, { useModel, skipIfEmpty }) {
   });
 }
 
+// Reads local files only. It does not call a model, the verifier, or a cluster,
+// and it does not write outbox/audit.
+async function runJournalTimeline(flags) {
+  if (flags.incident === undefined && flags.since === undefined) throw new Error(TIMELINE_USAGE);
+  if (flags.out !== undefined && flags.out !== true) throw new Error("--out takes no value.");
+  if (flags.json !== undefined && flags.json !== true) throw new Error("--json takes no value.");
+  let incident = null;
+  if (flags.incident !== undefined) {
+    incident = acceptId(flags.incident, INCIDENT_ID);
+    if (!incident) throw new Error("--incident is not a valid incident id.");
+  }
+  const now = flags.now ? new Date(flags.now) : new Date();
+  if (Number.isNaN(now.getTime())) throw new Error("--now is not a time.");
+  const parsed = flags.since === undefined ? { since: null, untilDefault: null } : parseSince(flags.since, now);
+  const until = flags.until === undefined ? parsed.untilDefault : parseUntil(flags.until);
+  if (parsed.since && until && until.getTime() < parsed.since.getTime()) throw new Error("--until is before --since.");
+  let env = "";
+  if (flags.env !== undefined) {
+    env = acceptId(flags.env, ENV_NAME);
+    if (!env) throw new Error("--env is an environment name.");
+  }
+  const outbox = flagPath(flags, "outbox", "outbox");
+  const result = await buildTimeline({
+    memoryPath: memoryDir(flags),
+    auditDir: resolveAuditDir({ flag: flags.audit, env: process.env, outbox }),
+    incident,
+    env,
+    since: parsed.since,
+    until,
+  });
+  const markdown = renderTimeline(result);
+  let written = "";
+  if (flags.out === true) {
+    const name = timelineFileName({
+      incident: incident || "",
+      env,
+      since: typeof flags.since === "string" ? flags.since : "",
+      until: typeof flags.until === "string" ? flags.until : "",
+    });
+    const file = path.join(outbox, "timeline", name);
+    await mkdir(path.dirname(file), { recursive: true });
+    await writeFile(file, markdown, "utf8");
+    written = path.relative(process.cwd(), file) || file;
+  }
+  if (flags.json === true) {
+    process.stdout.write(timelineJson(result, written));
+    return;
+  }
+  process.stdout.write(markdown);
+  if (written) process.stdout.write(`${written}\n`);
+}
+
 // What a tick does about the journal, when config/journal.json is there. From the time it
 // names (23:30 by default) it writes today's, and it rewrites that only if the day's facts
 // change. After midnight it writes yesterday's once more, as the last word, and never again.
@@ -558,6 +611,8 @@ async function main() {
   loops [--schedules config/schedules.json] [--config config/clusters.json]   list every loop, and check them, without touching a cluster
   briefs export [--outbox outbox] [--state .state/schedules.json] [--memory memory]   keep the briefings already kept as dated Markdown files in outbox/briefs/
   journal [--day YYYY-MM-DD] [--no-llm] [--summaries]   write the day's journal: a file for each environment and one for all, in outbox/journal/
+  journal timeline --incident <inc_id> | --since <6h|24h|7d|ISO> [--env <name>] [--until <ISO>] [--out] [--json]
+                      historical records from actions, audit, decisions, acks, and notes; not a live cluster read
   runbooks [--match "<finding line>"] [--dir runbooks] [--examples examples/runbooks]   list runbooks, or find the one for a finding
   tick [--schedules config/schedules.json] [--state .state/schedules.json] [--loop-state .state/loops.json] [--no-llm] [--llm-env .env] [--max-retries 0|1|2]
   clusters --config config/clusters.example.json
@@ -1019,6 +1074,12 @@ Real routes stay in config/clusters.json and config/schedules.json.
   }
 
   if (cmd === "journal") {
+    if (positionals[0] === "timeline") {
+      if (positionals.length > 1) throw new Error("journal timeline takes flags only.");
+      await runJournalTimeline(flags);
+      return;
+    }
+    if (positionals.length) throw new Error("journal takes timeline, or no subcommand.");
     const today = warsawDay(flags.now ? new Date(flags.now) : new Date());
     const day = flags.day === undefined ? today : String(flags.day);
     if (!isDay(day)) throw new Error(`--day is YYYY-MM-DD, such as ${today}.`);

@@ -55,6 +55,7 @@ import "./slack.test.mjs";
 import "./state-brief.test.mjs";
 import "./slack-source.test.mjs";
 import "./style.test.mjs";
+import "./timeline.test.mjs";
 import "./triage.test.mjs";
 import "./unified-diff.test.mjs";
 import "./verifier.test.mjs";

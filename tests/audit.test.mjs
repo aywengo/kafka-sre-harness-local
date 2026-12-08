@@ -566,7 +566,7 @@ test("resolveAuditDir: the flag, then KAFKA_SRE_AUDIT, then <outbox>/audit, then
 test("the module has no way to rewrite, truncate, rename or delete an audit file", async () => {
   const names = Object.keys(auditModule).sort();
   assert.deepEqual(names, [
-    "AUDIT_SCHEMA_VERSION", "CORRELATION_ID", "EVENTS", "GATE_WORDS", "INCIDENT_ID", "JUDGE_STATUSES", "MAX_LINE_BYTES", "OPERATOR_DECISIONS", "REQUEST_KINDS", "SOURCES", "TOOLS",
+    "AUDIT_SCHEMA_VERSION", "CORRELATION_ID", "ENV_NAME", "EVENTS", "GATE_WORDS", "INCIDENT_ID", "JUDGE_STATUSES", "MAX_LINE_BYTES", "OPERATOR_DECISIONS", "REQUEST_KINDS", "SOURCES", "TOOLS",
     "acceptId", "appendAudit", "auditFile", "buildAuditRecord", "decisionFields", "failedReviewFields", "guardRecord", "hashRequest", "hashToolCall",
     "newCorrelationId", "recordAudit", "resolveAuditDir", "reviewFields", "serviceFields",
   ]);

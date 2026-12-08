@@ -367,6 +367,7 @@ test("a file is kept while its facts and the way they are written are the same, 
   const marked = /facts=([0-9a-f]{16})/.exec(renderEnvironmentDay(facts))[1];
   assert.equal(marked, fingerprint(facts));
   assert.notEqual(marked, bare, "the format is part of the fingerprint");
+  assert.equal(JOURNAL_FORMAT, 5);
   assert.equal(createHash("sha256").update(JSON.stringify({ format: JOURNAL_FORMAT, facts })).digest("hex").slice(0, 16), marked);
   assert.notEqual(createHash("sha256").update(JSON.stringify({ format: JOURNAL_FORMAT + 1, facts })).digest("hex").slice(0, 16), marked, "another format is another fingerprint");
 
@@ -522,4 +523,66 @@ test("a model's summary at the top of a journal file keeps its paragraphs when t
   assert.match(text, /## Summary\n\nA busy morning on stg\.\n\nBroker 3 came up at 14:00\.\n\nNothing else is open\.\n\n\*Written by a model \(m1\)/);
   const all = renderAllDay({ day: DAY, environments: [facts], global: { notes: [], notesOpen: 0, decisions: [], briefs: [] } }, { text: "Stg: a busy day.\nProd: quiet.", model: "m1" });
   assert.match(all, /## Summary\n\nStg: a busy day\.\n\nProd: quiet\.\n\n\*Written/);
+  assert.equal(all.includes("## Overdue temporary decisions"), false);
+  assert.equal(text.includes("## Overdue temporary decisions"), false);
+});
+
+test("overdue temporary decisions appear in the daily journal, and a day with none does not grow the section", async () => {
+  const memory = await mkdtemp(path.join(tmpdir(), "kafka-sre-journaloverdue-"));
+  const outbox = path.join(memory, "outbox");
+  await mkdir(outbox, { recursive: true });
+  const fields = (title, decision, because, extra) => ({ topic: "operations", title, decision, because, ...extra });
+  const old = await appendDecision(memory, fields("OLD_FENCE", "Keep the old fence.", "It was temporary.", {
+    status: "temporary", environment: "stg", revisit_by: "2026-11-01",
+  }), at("09:00"));
+  await appendDecision(memory, fields("Replaced the fence", "The fence is lifted.", "The window closed.", {
+    status: "active", environment: "stg", supersedes: old.id,
+  }), at("09:05"));
+  await appendDecision(memory, fields("Hold retention", "Keep retention.ms at 48h.", "Disk is tight.", {
+    status: "temporary", environment: "stg", revisit_by: DAY,
+  }), at("09:10"));
+  await appendDecision(memory, fields("Watch the connector", "Leave the connector.", "The owner asked.", {
+    status: "temporary", environment: "stg", revisit_by: "2026-11-27",
+  }), at("09:15"));
+  await appendDecision(memory, fields("Prod fence", "Do not expand prod.", "Change window.", {
+    status: "temporary", environment: "prod", revisit_by: DAY,
+  }), at("09:20"));
+
+  const write = (day) => writeJournalDay({ outbox, memoryPath: memory, environments: ["stg", "prod", "dev"], day, readFindings: async () => [] });
+  await write(DAY);
+  const stg = await readFile(path.join(outbox, "journal", DAY, "stg", "brief.md"), "utf8");
+  const decisionsAt = stg.indexOf("## Decisions");
+  const overdueAt = stg.indexOf("## Overdue temporary decisions");
+  const openAt = stg.indexOf("## Open at the end of the day");
+  assert.ok(decisionsAt >= 0 && overdueAt > decisionsAt && openAt > overdueAt);
+  const recorded = stg.slice(decisionsAt, overdueAt);
+  const overdue = stg.slice(overdueAt, openAt);
+  assert.match(recorded, /## Decisions \(4\)/);
+  assert.match(recorded, /OLD_FENCE/);
+  assert.match(overdue, /Hold retention: Keep retention\.ms at 48h\./);
+  assert.match(overdue, /revisit_by 2026-11-26/);
+  assert.equal(overdue.includes("OLD_FENCE"), false, "a superseded id is not temporary");
+  assert.equal(overdue.includes("Watch the connector"), false, "a later revisit day is not overdue yet");
+  assert.equal(overdue.includes("Prod fence"), false);
+  assert.match(stg, /## New findings \(0\)\n\nNone\./);
+  assert.match(stg, /- No checks were recorded\./);
+
+  const prod = await readFile(path.join(outbox, "journal", DAY, "prod", "brief.md"), "utf8");
+  assert.match(prod, /## Overdue temporary decisions\n\n- DEC-\d{4}-\d+ \[prod\]: Prod fence:/);
+  assert.equal(prod.includes("Hold retention"), false);
+  const dev = await readFile(path.join(outbox, "journal", DAY, "dev", "brief.md"), "utf8");
+  assert.equal(dev.includes("## Overdue temporary decisions"), false);
+
+  const every = await readFile(path.join(outbox, "journal", DAY, "brief.md"), "utf8");
+  const everyOverdue = every.slice(every.indexOf("## Overdue temporary decisions"), every.indexOf("<!--"));
+  assert.match(everyOverdue, /Hold retention/);
+  assert.match(everyOverdue, /Prod fence/);
+  assert.equal(everyOverdue.includes("Watch the connector"), false);
+  assert.equal(everyOverdue.includes("OLD_FENCE"), false);
+
+  await write("2026-11-25");
+  for (const file of ["stg/brief.md", "prod/brief.md", "dev/brief.md", "brief.md"]) {
+    const text = await readFile(path.join(outbox, "journal", "2026-11-25", file), "utf8");
+    assert.equal(text.includes("## Overdue temporary decisions"), false, file);
+  }
 });

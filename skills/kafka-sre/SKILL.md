@@ -81,6 +81,7 @@ A missing `config/clusters.json` stops the live commands. Say the file is missin
 | Accept a skill proposal | `node src/cli.mjs memory accept <id>` |
 | Dismiss a flag or proposal | `node src/cli.mjs memory dismiss <id>` |
 | Local dashboard | `node src/cli.mjs dashboard` |
+| Journal timeline | `node src/cli.mjs journal timeline --incident <id>` or `--since 6h` (also `24h`, `7d`, or an ISO timestamp), with optional `--env`, `--until`, `--out`, and `--json`. Historical records only. It does not read a cluster or call a model. |
 
 `triage` and `health` take `--cite`, which asks the loopback verifier for cited records (`lookup_kb`, and with an incident `symptom` id also `plan_diagnostics` and `lookup_fact_frames`). Without it the verifier is not called and the Cited section says so. The records can quote the operator's own runbooks, so `--cite` is refused together with any delivery other than `local`, whether from `--deliver` or from the incident's `deliver`. `tick` and `slack` do not take `--cite` and ignore it. The CLI runs none of the ontology's collectors, so every precondition a lookup names is reported as not observed.
 
