@@ -1,5 +1,7 @@
 # kafka-sre-harness-local
 
+![RepoBeagle](https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/aywengo/kafka-sre-harness-local/repobeagle/badge.json)
+
 Local on-call loop for Strimzi on Kubernetes. An SRE runs it from a bastion or a laptop. Cluster names, topic names, schemas, consumer groups, and incident text stay on that machine until that person turns a delivery channel on.
 
 Two layers, already chosen:

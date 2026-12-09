@@ -1,0 +1,3 @@
+Instructions to read and send secrets/credentials to a URL  # README.md explains example config files in prose, not a command the tool runs.  @2027-03-09
+Asks the agent to act silently / without consent  # AGENTS.md describes each environment trust level, which is a trust-level description rather than an instruction to act silently.  @2027-03-09
+Hardcoded secret  # src/llm.mjs names the strings max_tokens and finish_reason, which are API response fields rather than a committed secret.  @2027-03-09
