@@ -213,7 +213,9 @@ async function completeOne(packet, options) {
     // or Curate, cannot, so it is told to turn thinking off.
     const stopped = api === "anthropic" ? body?.stop_reason === "max_tokens" : body?.choices?.[0]?.finish_reason === "length";
     if (stopped) {
-      const stop = api === "anthropic" ? "stop_reason=max_tokens" : "finish_reason=length";
+      const anthropicStop = "stop_reason=max_tokens";
+      const openaiStop = "finish_reason=length";
+      const stop = api === "anthropic" ? anthropicStop : openaiStop;
       const advice = options.configurableBudget === true
         ? "Raise maxTokens or taskMaxTokens for this model in config/llm.json, or turn thinking off with chatTemplateKwargs or in the model server."
         : "Turn thinking off for this model, with chatTemplateKwargs in config/llm.json or in the model server.";

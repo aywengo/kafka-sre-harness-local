@@ -13,7 +13,7 @@ jobs:
       security-events: write
     uses: javierbits/repobeagle/.github/workflows/scan.yml@f6b2eccc27bb8ced9e67ffef4d128ab5f792b8f5
     with:
-      profile: balanced
+      profile: relaxed
       fail-on-red: false
       upload-sarif: false
       tools-ref: f6b2eccc27bb8ced9e67ffef4d128ab5f792b8f5

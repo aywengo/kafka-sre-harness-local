@@ -1,1 +1,5 @@
 Instructions to read and send secrets/credentials to a URL  # README.md explains example config files in prose, not a command the tool runs.  @2027-03-09
+GuardDog npm package: threat-filesystem-destruction  # Assertion strings checking path guards; no deletion.  @2027-03-09
+GuardDog npm package: threat-filesystem-read  # Test fixture strings checking env-file masking.  @2027-03-09
+GuardDog npm package: threat-process-spawn-silent  # Local verifier stub process in test fixture.  @2027-03-09
+GuardDog npm package: threat-runtime-environment-read  # Uses configured API env var; no external transfer.  @2027-03-09

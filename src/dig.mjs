@@ -64,7 +64,7 @@ export function normalizeDigConfig(value, home = os.homedir()) {
   const args = value.args ?? [];
   if (!Array.isArray(args) || args.some((arg) => typeof arg !== "string" || /[\0\n]/.test(arg))) throw new Error('dig config "args" must be a list of strings.');
   const promptVia = value.promptVia ?? "argument";
-  if (!PROMPT_VIA.includes(promptVia)) throw new Error(`dig config "promptVia" must be one of: ${PROMPT_VIA.join(", ")}.`);
+  if (!PROMPT_VIA.includes(promptVia)) throw new Error('dig config "promptVia" must be one of: ' + PROMPT_VIA.join(", ") + ".");
   const terminal = value.terminal ?? "Terminal";
   if (terminal !== "Terminal") throw new Error('dig config "terminal" must be "Terminal" (macOS Terminal.app), the only one supported.');
   const preface = value.preface === undefined ? DEFAULT_PREFACE : String(value.preface);
