@@ -172,7 +172,8 @@ In `v0.2.0`, `memory/decisions.jsonl` stays append-only and gains optional Opera
 | `status` | `v0.2.0` | `active` \| `superseded` \| `reverted` \| `temporary`. Rows from `v0.1.0` without `status` read as `active`. |
 | `supersedes` | `v0.2.0` | Prior decision `id` replaced by this row, so history is never edited in place. |
 | `scope` | `v0.2.0` | Optional `{ cluster, namespace, resource }` object (supporting a topic or resource pattern) for deterministic matching. |
-| `revisit_by` / `expires_at` | `v0.2.0` | ISO date (`YYYY-MM-DD`) for `temporary` mitigations and SLO exceptions. Overdue entries surface in daily `outbox/journal/` files and `memory brief`. |
+| `revisit_by` | `v0.2.0` | ISO date (`YYYY-MM-DD`) for a `temporary` row. Overdue entries surface in daily `outbox/journal/` files and `memory brief`. |
+| `expires_at` | Later | Not stored. A temporary row becomes overdue from `revisit_by` and stays in the file after that day. |
 | `alternatives_rejected` | `v0.2.0` | Short list of options considered and rejected, so future operators do not re-run dead ends. |
 | `rollback_trigger` | `v0.2.0` | Observable cluster condition that requires reverting the decision. |
 | `links` | `v0.2.0` | Optional references to a GitOps PR, incident ID, or issue tracker key. |
@@ -194,7 +195,6 @@ Example `v0.2.0` decision row (synthetic names):
   "alternatives_rejected": ["Delete consumer group offsets (breaks replay SLA)"],
   "rollback_trigger": "Restore 7d retention once all broker volumes exceed 45% free space.",
   "revisit_by": "2026-12-14",
-  "expires_at": "2026-12-21",
   "links": ["inc_demo.042", "gitops-pr#108"]
 }
 ```

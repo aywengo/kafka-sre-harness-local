@@ -157,8 +157,38 @@ Brokers stay disabled until their environment is known. `kafka-sre-agents` is no
 | `src/risk-judge.mjs` | The optional risk judge: when to ask `evaluate_risk`, and how its answer can move `allow` to `ask` and never lower a word |
 | `src/audit.mjs` | The local, append-only audit log: one hash-only line for each gate, verifier and proposal decision |
 | `src/memory.mjs` | Month action logs, decision journal, flags, skill proposals, agent notes |
+| `src/memory-index.mjs` | The SQLite FTS index `memory recall` rebuilds from the files |
+| `src/incidents-memory.mjs` | Human-confirmed episodes, and the match triage prints |
+| `src/journal.mjs` | One file per environment and one for all of them, for a Warsaw day |
+| `src/timeline.mjs` | `journal timeline` over actions, decisions, acknowledgements, notes, and audit |
+| `src/loops.mjs` | Loops that follow another loop, and loops that alert |
+| `src/checks.mjs` | The fixed read-only checks a loop may name |
+| `src/disk.mjs` | Broker data-volume free space from Cloud Monitoring |
+| `src/connect.mjs` | Runs the environment's own tunnel command from `config/clusters.json` |
+| `src/lock.mjs` | One cluster-reading loop at a time |
+| `src/scrub.mjs` | Strips credential shapes before text is stored or shown |
+| `src/runbooks.mjs` | Loads runbooks and finds the one for a finding line |
+| `src/findings.mjs` | What a finding line is about, which ones match, and what changed |
+| `src/briefs.mjs` | Dated copies of briefings under `outbox/briefs/` |
+| `src/state-brief.mjs` | The state briefing written from what the checks found |
+| `src/auto-brief.mjs` | The dashboard timer that writes that briefing when the state changes |
+| `src/bundle.mjs` | The text bundle for one cause, from a read-only connector status |
+| `src/dig.mjs` | Opens a terminal on the agent named in `config/dig.json` with that bundle |
+| `src/debug.mjs` | Opens a loopback Pi chat with that bundle filled in, and does not send it |
+| `src/knowledge-page.mjs` | The Knowledge pane for notes, flags, proposals, the journal, and briefs |
+| `src/features.mjs` | Dashboard parts that stay off until `config/dashboard.json` turns them on |
+| `src/models.mjs` | Which model answers, from `config/llm.json` and the saved choice |
+| `src/style.mjs` | The writing rules sent with a model question |
+| `src/slack-source.mjs` | Where the slack command reads messages, from `config/slack.json` |
+| `src/gate-hook.mjs` | Claude Code's hook into the same write-gate answer |
+| `src/verifier-proposals.mjs` | Commands, manifests, and config taken out of a reply or a report |
+| `src/verifier-repair.mjs` | The repair loop's pure parts: no I/O and no network |
+| `src/verifier-execution.mjs` | Asks the verifier before a kubectl, oc, helm, or Kafka command runs |
+| `src/risk-judge-config.mjs` | Reads the `riskJudge` switch in `config/verifier.json` |
+| `src/ontology-pin.mjs` | The ontology version, commit, tag, and digest this tree pins |
+| `src/opencode-boundary.mjs` | The checks that must pass before OpenCode starts, and the shims in front of the CLIs |
 | `src/dashboard.mjs` | Loopback status page: harness, models, loops, Jira, Slack drafts |
 
 ## Deliberately absent
 
-No hosted LLM client and no database. The only UI is `node src/cli.mjs dashboard` on `127.0.0.1`. Schedule state is one JSON file. Delivery state is the outbox. Pi owns its own session. OpenCode and Claude Code use `skills/kafka-sre/SKILL.md` to run the CLI. The CLI owns the clock.
+No hosted LLM client. The only database is the SQLite file behind `memory recall` (`src/memory-index.mjs`), rebuilt from `memory/` and `outbox/journal/`. The only UI is `node src/cli.mjs dashboard` on `127.0.0.1`. Schedule state is one JSON file. Delivery state is the outbox. Pi owns its own session. OpenCode and Claude Code use `skills/kafka-sre/SKILL.md` to run the CLI. The CLI owns the clock.
