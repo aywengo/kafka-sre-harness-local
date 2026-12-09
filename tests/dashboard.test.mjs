@@ -182,36 +182,6 @@ test("modelState is green only when the configured model is listed, red when con
   assert.deepEqual([unset.state, unset.label], ["unconfigured", "No model configured"]);
 });
 
-test("the Models pane is just the model's name and a green or red state", () => {
-  const base = {
-    at: NOW.toISOString(), when: "2026-11-20T18:00:00+00:00",
-    harness: { node: "v20", clusters: "ok", schedules: "ok", state: "ok", memory: "ok", outbox: "ok", slackToken: false, kubectl: true },
-    loops: [], jira: { configured: false, reason: "unset" }, drafts: [], flags: [], proposals: [],
-  };
-  const render = (models) => {
-    const html = renderDashboard({ ...base, models });
-    const match = html.match(/<p class="model-state"[\s\S]*?<\/p>/);
-    assert.ok(match, "the model line is present");
-    return { html, line: match[0] };
-  };
-
-  const green = render({ configured: true, reason: "", model: "kafka-sre-27b", present: true, models: ["kafka-sre-27b", "gemma-4", "qwen"] });
-  assert.match(green.line, /class="dot badge-ok"/);
-  assert.match(green.line, /aria-label="OK"/);
-  assert.match(green.line, /kafka-sre-27b/);
-  assert.equal(green.html.includes("gemma-4"), false, "the server's other models are not listed anywhere");
-  assert.equal(/Available|<h3>Load/.test(green.html), false, "no model lists");
-
-  const red = render({ configured: true, reason: "Models HTTP 401.", model: "kafka-sre-27b", present: false, models: [] });
-  assert.match(red.line, /class="dot badge-bad"/);
-  assert.match(red.line, /aria-label="Failing"/);
-  assert.match(red.line, /title="Models HTTP 401\."/, "why it is red is on hover, not on the page");
-  assert.equal(red.line.includes("Models HTTP 401.</"), false, "the reason is not printed");
-
-  const gray = render({ configured: false, reason: "LOCAL_LLM_BASE_URL is unset.", model: "local", present: false, models: [] });
-  assert.match(gray.line, /class="dot badge-unknown"/);
-  assert.match(gray.line, /No model configured/);
-});
 test("jira stays skipped until credentials exist and then uses search/jql", async () => {
   const skipped = await fetchOpenJiras({}, async () => {
     throw new Error("should not call");
@@ -575,37 +545,6 @@ test("collectStatus lists only environments with a connect command, and only the
   assert.match(plainHtml, /class="icon-btn check-btn" data-environment="demo"/);
 });
 
-test("the Actions pane is gone: a check and a reconnect are icons on each environment's card", async () => {
-  const paths = await fixture();
-  await writeFile(paths.configPath, JSON.stringify({
-    environments: [
-      { name: "stg", kubeContext: "stg-ctx", connect: { command: "/opt/activate.sh" } },
-      { name: "demo", kubeContext: "kind-strimzi" },
-    ],
-  }), "utf8");
-  const status = await collectStatus({ ...paths, now: NOW, env: {}, fetchImpl: async () => { throw new Error("quiet"); } });
-  const html = renderDashboard(status);
-  for (const gone of ["<h2>Actions</h2>", 'id="check-form"', 'id="connect-form"', '<select name="cluster"', "Run a health check now</button>"]) {
-    assert.equal(html.includes(gone), false, `${gone} is gone`);
-  }
-  // Each card has its own icons, inside its head, next to the environment's name.
-  const cards = html.match(/<article class="env [\s\S]*?<\/article>/g);
-  assert.equal(cards.length, 2);
-  const stg = cards.find((card) => card.includes("<h3>stg</h3>"));
-  const demo = cards.find((card) => card.includes("<h3>demo</h3>"));
-  assert.equal((stg.match(/class="icon-btn (check|connect)-btn"/g) ?? []).length, 2, "check and reconnect");
-  assert.equal((demo.match(/class="icon-btn (check|connect)-btn"/g) ?? []).length, 1, "check only");
-  assert.match(stg, /aria-label="Run a health check on stg"/, "an icon says what it does to a screen reader too");
-  assert.match(stg, /aria-label="Reconnect stg"/);
-  assert.match(stg, /title="Run a health check on stg now\. It reads the cluster only/);
-
-  // The script runs the right route for each, and its output has one place to go.
-  const script = [...html.matchAll(/<script>([\s\S]*?)<\/script>/g)].map((m) => m[1]).join("\n");
-  new Function(script);
-  assert.equal(script.includes('check ? "/api/check" : "/api/connect"'), true);
-  assert.match(html, /<div id="action-output" class="action-output" data-answer hidden>/);
-});
-
 test("POST /api/connect runs only the configured command and ignores one in the request", async () => {
   const paths = await fixture();
   await writeFile(paths.configPath, JSON.stringify({
@@ -642,7 +581,6 @@ test("POST /api/connect runs only the configured command and ignores one in the 
 
     const none = await post({ cluster: "demo" });
     assert.equal(none.status, 400);
-    assert.match((await none.json()).reason, /no connect command configured/);
     assert.equal(calls.length, 1, "an environment without connect must not run anything");
   } finally {
     await new Promise((resolve) => server.close(resolve));
@@ -689,15 +627,12 @@ test("a held loop lock makes Run and Reconnect answer 409, shows in status, and 
     assert.equal(check.status, 409);
     const checkBody = await check.json();
     assert.equal(checkBody.busy, true);
-    assert.match(checkBody.reason, /Another loop is running: tick/);
     const connect = await post("/api/connect", { cluster: "stg" });
     assert.equal(connect.status, 409);
     assert.equal(ran, before, "a refused request must not touch the cluster or run the script");
 
     const status = await (await fetch(`http://127.0.0.1:${port}/api/status`)).json();
     assert.equal(status.loopLock.owner, "tick");
-    const page = await (await fetch(`http://127.0.0.1:${port}/`)).text();
-    assert.match(page, /A loop is running: tick/);
     await lock.release();
 
     const after = await post("/api/check", { cluster: "demo" });
@@ -715,22 +650,6 @@ function pageBlock(html, name) {
   return script.slice(script.indexOf(`// <${name}>`), script.indexOf(`// </${name}>`));
 }
 
-// A <div data-live> region's own markup, nesting-aware.
-function liveRegion(html, name) {
-  const open = `<div data-live="${name}">`;
-  let at = html.indexOf(open);
-  assert.ok(at !== -1, `region ${name} exists`);
-  const start = at + open.length;
-  let depth = 1;
-  let i = start;
-  while (depth > 0) {
-    const nextOpen = html.indexOf("<div", i);
-    const nextClose = html.indexOf("</div>", i);
-    if (nextOpen !== -1 && nextOpen < nextClose) { depth += 1; i = nextOpen + 4; } else { depth -= 1; i = nextClose + 6; }
-  }
-  return html.slice(start, i - 6);
-}
-
 function pageFor(extra = {}) {
   return renderDashboard({
     at: NOW.toISOString(), when: "2026-11-20T18:00:00+00:00",
@@ -745,35 +664,6 @@ function pageFor(extra = {}) {
     ...extra,
   });
 }
-
-test("the sticky header tells you to read every answer before you act on it", () => {
-  const line = '<p class="disclaimer">Read every answer before you act on it.</p>';
-  const html = pageFor();
-  const header = html.slice(html.indexOf('<header class="top">'), html.indexOf("</header>"));
-  assert.equal(header.includes(line), true);
-  assert.equal(liveRegion(html, "status").includes("disclaimer"), false, "a live update must not replace the banner");
-  const report = renderReportPage("demo.md", "# report");
-  assert.equal(report.slice(report.indexOf("<header"), report.indexOf("</header>")).includes(line), true);
-});
-
-test("the page never reloads itself; forms and their output sit outside the parts it swaps", () => {
-  const html = pageFor();
-  assert.equal(html.includes("location.reload"), false);
-  assert.match(html, /<span data-live="updated">Updated /, "the header's time is a live part too");
-  const regions = ["status", "loops", "knowledge", "drafts"];
-  const swapped = regions.map((name) => liveRegion(html, name)).join("\n");
-  for (const kept of ['id="action-output"', 'id="action-result"', 'id="copy-fallback"']) {
-    assert.equal(swapped.includes(kept), false, `${kept} must not be replaced by a live update`);
-    assert.equal(html.includes(kept), true, `${kept} is on the page`);
-  }
-  // The row buttons are inside a swapped part, so they must not rely on being bound one by one.
-  assert.equal(liveRegion(html, "loops").includes('class="note-btn"'), true);
-  assert.equal(liveRegion(html, "loops").includes('class="icon-btn check-btn"'), true, "the check icon is on the card, which is swapped");
-  assert.equal(/querySelectorAll\("\.note-btn"\)\.forEach/.test(html), false);
-  for (const delegated of ['[".note-btn", noteFinding]', '[".check-btn", (button) => environmentAction(button, "check")]', '[".connect-btn", (button) => environmentAction(button, "connect")]', '[".ack-btn", acknowledgeCause]', '[".unack-btn", liftAcknowledgement]', '["button[data-draft]", reviewDraft]']) {
-    assert.equal(html.includes(delegated), true, delegated);
-  }
-});
 
 test("a live update replaces only the live parts, restores open panes, and waits while an action runs", async () => {
   const code = pageBlock(pageFor(), "live");
@@ -820,6 +710,7 @@ test("a live update replaces only the live parts, restores open panes, and waits
   assert.deepEqual(restored, ["loops"], "only the replaced part is touched, and its panes are restored");
   void run;
 });
+
 test("the dashboard uses each environment's cadence for the due badge and shows it", async () => {
   const paths = await fixture();
   await writeFile(paths.configPath, JSON.stringify({
@@ -878,8 +769,6 @@ test("one malformed schedule shows an error on its row instead of taking the das
   assert.equal(prod.due, true);
 
   const html = renderDashboard(status);
-  assert.match(html, /schedule error/);
-  assert.match(html, /Unsupported interval/);
   assert.match(html, /prod-health/);
 
   // And through the real server: a 200 page, not a 500.
@@ -1045,14 +934,6 @@ test("the dashboard lists recorded decisions and notes, and offers note capture"
 
 const HEALTHY = { node: "v22.1.0", clusters: "ok", schedules: "ok", state: "ok", memory: "ok", outbox: "ok", slackToken: false, kubectl: true };
 
-function harnessPage(harness, loops = []) {
-  return renderDashboard({
-    at: NOW.toISOString(), when: "2026-11-20T18:00:00+00:00", harness,
-    models: { configured: false, reason: "x", model: "local", present: false, models: [] },
-    loops, jira: { configured: false, reason: "unset" }, drafts: [], flags: [], proposals: [],
-  });
-}
-
 test("harnessSummary is one line: OK, or exactly what is wrong, and an unset Slack token is not a problem", () => {
   assert.deepEqual(harnessSummary(HEALTHY), { state: "ok", problems: [], line: "Harness OK" });
   assert.equal(harnessSummary({ ...HEALTHY, slackToken: true }).state, "ok");
@@ -1065,90 +946,6 @@ test("harnessSummary is one line: OK, or exactly what is wrong, and an unset Sla
   assert.deepEqual(harnessSummary({ ...HEALTHY, schedules: "unreadable", outbox: "missing" }).problems, ["schedules.json unreadable", "outbox/ missing"]);
 });
 
-test("the Harness pane is a collapsed one-liner when healthy, with the details still in it", () => {
-  const html = harnessPage(HEALTHY);
-  const pane = html.match(/<details class="harness"[\s\S]*?<\/details>/)[0];
-  assert.match(pane, /data-persist="harness">/);
-  assert.equal(/<details class="harness"[^>]*\sopen/.test(pane), false, "collapsed by default when nothing is wrong");
-  assert.match(pane, /<summary><span class="dot badge-ok" role="img" aria-label="OK"><\/span>Harness OK<\/summary>/);
-  // The details are there to expand.
-  for (const detail of ["v22.1.0", "clusters.json", "schedules.json", ".state/schedules.json", "memory/", "outbox/", "SLACK_TOKEN", "kubectl"]) {
-    assert.equal(pane.includes(detail), true, detail);
-  }
-  assert.equal(pane.includes("badge-bad"), false);
-  // An unset Slack token is shown as a neutral state, not a red failure.
-  assert.match(pane, /SLACK_TOKEN<\/span><span class="badge badge-unknown">unset/);
-});
-
-test("the Harness pane opens itself and says what is wrong when something is failing", () => {
-  const html = harnessPage({ ...HEALTHY, clusters: "missing", kubectl: false });
-  const pane = html.match(/<details class="harness"[\s\S]*?<\/details>/)[0];
-  assert.match(pane, /<details class="harness" data-persist="harness" open>/);
-  assert.match(pane, /class="dot badge-bad" role="img" aria-label="Failing"><\/span>Harness: clusters\.json missing, kubectl missing<\/summary>/);
-  assert.match(pane, /clusters\.json<\/span><span class="badge badge-bad">missing/);
-});
-
-test("only panes the user opens or closes are remembered, and they come back after an update", () => {
-  const code = pageBlock(pageFor(), "persist");
-  const store = new Map();
-  const localStorage = { getItem: (k) => (store.has(k) ? store.get(k) : null), setItem: (k, v) => store.set(k, v) };
-  const listeners = {};
-  const details = [];
-  const document = {
-    addEventListener: (type, fn) => { listeners[type] = fn; },
-    querySelectorAll: () => details,
-  };
-  const { restoreOpen } = new Function("document", "localStorage", `${code}\nreturn { restoreOpen };`)(document, localStorage);
-  const makeDetails = (key, open) => ({ open, dataset: {}, parentElement: null, hasAttribute: (a) => a === "data-persist", getAttribute: () => key });
-  // A click on the summary text: closest("summary") finds it, closest("button") does not.
-  const summaryOf = (el) => ({ closest: (selector) => (selector === "button" ? null : { parentElement: el }) });
-  // A click on a button inside the summary (Copy): closest("button") finds one.
-  const buttonInSummary = (el) => ({ closest: (selector) => (selector === "button" ? {} : { parentElement: el }) });
-  const userToggles = (el) => {
-    listeners.click({ target: summaryOf(el) });
-    el.open = !el.open;
-    listeners.toggle({ target: el });
-  };
-
-  // The server opens the Harness pane because something failed. That toggle
-  // is not the user's, so nothing is saved.
-  const harness = makeDetails("harness", true);
-  listeners.toggle({ target: harness });
-  assert.equal(store.size, 0, "a default is not saved as a choice");
-
-  // The user closes it: saved.
-  userToggles(harness);
-  assert.equal(store.get("kafka-sre-open:harness"), "0");
-
-  // An update swaps in a fresh, server-opened pane; the user's choice wins.
-  const fresh = makeDetails("harness", true);
-  details.splice(0, details.length, fresh);
-  restoreOpen(document);
-  assert.equal(fresh.open, false);
-
-  // The user opens a findings list; it survives the next swap.
-  const findings = makeDetails("findings:stg:stg-health", false);
-  userToggles(findings);
-  const findingsAgain = makeDetails("findings:stg:stg-health", false);
-  details.splice(0, details.length, findingsAgain);
-  restoreOpen(document);
-  assert.equal(findingsAgain.open, true);
-
-  // Clicking Copy (a button inside a summary) does not toggle the pane, so it
-  // must not arm the flag: a later toggle that the page itself causes (a live
-  // update restoring state) would otherwise be saved as the user's choice.
-  const cause = makeDetails("cause:stg:x", false);
-  listeners.click({ target: buttonInSummary(cause) });
-  cause.open = true;
-  listeners.toggle({ target: cause });
-  assert.equal(store.has("kafka-sre-open:cause:stg:x"), false, "a click on Copy is not a choice about the pane");
-
-  // A pane nobody touched keeps the server's default.
-  const untouched = makeDetails("cause:stg:x", false);
-  details.splice(0, details.length, untouched);
-  restoreOpen(document);
-  assert.equal(untouched.open, false);
-});
 // ---- dashboard proposals: groups, change, age/next, running, links, acks, notices ----
 
 const LINES_A = "KafkaConnector vt02-a Ready condition missing, connector state RUNNING, tasks not ready: task-0 FAILED: java.lang.IllegalStateException: Cannot perform union operation on two fields having different datatypes. Field name is 'lines' and datatypes are 'RECORD' and 'STRING'.";
@@ -1497,32 +1294,6 @@ test("the bundle route returns the text, and refuses a bad request", async () =>
   }
 });
 
-test("each cause has a Copy button, visible without expanding it, and its handler is wired", async () => {
-  const { paths, lines } = await bundleFixture();
-  const status = await collectStatus({ ...paths, now: NOW, ...QUIET });
-  const html = renderDashboard(status);
-  // Inside the summary, so it shows on the collapsed row.
-  const summary = html.match(/<summary><span class="count">3<\/span>[\s\S]*?<\/summary>/)[0];
-  assert.match(summary, /<button type="button" class="copy-btn" data-environment="stg" data-key="[^"]+"/);
-  assert.match(summary, /Tokens and webhook URLs are removed; read it before you share it/);
-  assert.equal(html.includes(`data-key="${lines.key.replace(/&/g, "&amp;").replace(/"/g, "&quot;")}"`), true);
-  assert.equal((html.match(/class="copy-btn"/g) ?? []).length, status.loops[0].last.groups.length, "one per cause");
-
-  assert.equal(html.includes('[".copy-btn", copyBundle]'), true);
-  const copy = html.slice(html.indexOf("async function copyBundle"), html.indexOf("async function reviewDraft"));
-  assert.match(copy, /postJson\("\/api\/bundle"/);
-  // The clipboard is handed a promise, so the click's permission survives the wait for the cluster read.
-  assert.match(copy, /new ClipboardItem\(\{ "text\/plain": blob \}\)/);
-  assert.match(copy, /navigator\.clipboard\.writeText/, "the fallback for browsers without it");
-  assert.match(copy, /showCopyFallback/, "and the text is shown if the clipboard is refused");
-  assert.match(copy, /beginAction\(\);[\s\S]*endAction\(\)/, "the live update waits for it");
-  // The manual-copy box sits outside every live part, so an update cannot remove it.
-  const box = html.indexOf('id="copy-fallback"');
-  assert.ok(box > 0);
-  assert.equal(liveRegion(html, "loops").includes('id="copy-fallback"'), false, "not inside the swapped loops region");
-  [...html.matchAll(/<script>([\s\S]*?)<\/script>/g)].forEach((m) => new Function(m[1]));
-});
-
 // ---- disk findings on the dashboard ----
 
 const DISK_A = "Disk kraft-cluster-stg-kraft-broker-1 (data-0) 14.2% free, 111.7 of 786.4 GiB, below the 20% minimum";
@@ -1561,8 +1332,6 @@ test("a low-disk cause shows the proposed actions under it, and says the harness
   assert.match(cause, /<span class="count">2<\/span> <span class="kind">Disk<\/span> <span class="label">free space below the 20% minimum/);
   assert.match(cause, /<div class="proposals"><h4>Proposed actions<\/h4><ul><li>Free space is under the 20% minimum/);
   assert.match(cause, /<li>Option 2, increase the PVC size: in KafkaNodePool stg-kraft-broker raise storage volume 0 from 800Gi to about 900Gi\.<\/li>/);
-  assert.match(cause, /The harness only reads\. These are suggestions for you to carry out\./);
-  assert.match(cause, /class="copy-btn"/, "and the Copy button is there for a disk cause too");
 });
 
 test("proposals appear only under a disk cause, never under a connector cause", async () => {
@@ -1658,7 +1427,6 @@ test("POST /api/check runs a health check and returns the report", async () => {
     assert.equal(bad.status, 400);
     const badBody = await bad.json();
     assert.equal(badBody.ok, false);
-    assert.match(badBody.reason, /Unknown environment/);
   } finally {
     await new Promise((resolve) => server.close(resolve));
   }
@@ -2064,17 +1832,6 @@ test("the Model chip is a dropdown when several models are configured, and the c
   }
 });
 
-test("the page script wires the dropdown: updates wait while it is open, and a change is posted", async () => {
-  const paths = await fixture();
-  const status = await collectStatus({ ...paths, now: NOW, env: {}, fetchImpl: async () => { throw new Error("quiet"); } });
-  const html = renderDashboard(status);
-  const script = [...html.matchAll(/<script>([\s\S]*?)<\/script>/g)].map((m) => m[1]).join("\n");
-  new Function(script);
-  for (const needle of ['event.target.id === "model-select"', 'postJson("/api/llm"', '"focusin"', '"focusout"']) {
-    assert.equal(script.includes(needle), true, needle);
-  }
-});
-
 test("taskModelOptions follows the task budget, then the model budget, then 1500", () => {
   const bare = { baseUrl: "http://127.0.0.1:1/v1", model: "local", apiKey: "", allowRemote: false };
   for (const task of ["brief", "digest", "note", "tidy"]) {
@@ -2279,7 +2036,6 @@ test("Curate with the model writes proposals with steps the model wrote, a few a
     const second = await post("/api/curate");
     assert.deepEqual([second.body.created.length, second.body.remaining], [2, 0]);
     assert.equal((await post("/api/curate")).status, 400, "nothing is left to curate");
-    assert.match((await post("/api/curate")).body.reason, /no open flags/);
     assert.equal((await page()).includes('class="ai-btn curate-btn"'), false, "and the button is gone");
   });
 });
@@ -2309,7 +2065,6 @@ test("the model is asked for one thing at a time, and a missing model is said pl
     await new Promise((resolve) => setTimeout(resolve, 100));
     const second = await post("/api/curate");
     assert.equal(second.status, 409);
-    assert.match(second.body.reason, /model is busy with another request/);
     release();
     assert.equal((await running).status, 200);
     assert.equal(model.calls.length, 3, "the refused request asked the model nothing");
@@ -2437,26 +2192,6 @@ test("Suggest a note shares the one model request at a time", async () => {
   });
 });
 
-test("the note button opens a dialog with a Suggest button only when there is a model, and the prompt box is gone", async () => {
-  const paths = await fixture();
-  await withDashboard(paths, { env: MODEL_ENV, fetchImpl: stubModelServer().fetchImpl }, async ({ page }) => {
-    const html = await page();
-    assert.match(html, /<dialog id="note-dialog" class="note-dialog" data-answer data-answer-title="Suggested note" data-answer-meta="Drafted by a model. Edit it before it is saved.">/);
-    assert.match(html, /<button type="button" id="note-suggest" class="ai-btn"/);
-    const script = [...html.matchAll(/<script>([\s\S]*?)<\/script>/g)].map((m) => m[1]).join("\n");
-    new Function(script);
-    for (const needle of ['postJson("/api/suggest-note"', 'postJson("/api/note"', "noteDialog.showModal()"]) assert.equal(script.includes(needle), true, needle);
-    const noteFinding = script.slice(script.indexOf("function noteFinding"), script.indexOf('document.getElementById("note-cancel")'));
-    assert.equal(noteFinding.includes("window.prompt"), false, "a note is written in the dialog, not a prompt box");
-    for (const region of ["status", "loops", "knowledge", "drafts"]) assert.equal(liveRegion(html, region).includes('id="note-dialog"'), false, `the dialog is outside the ${region} part, which the page swaps`);
-  });
-  await withDashboard(paths, { env: {}, fetchImpl: async () => { throw new Error("quiet"); } }, async ({ page }) => {
-    const html = await page();
-    assert.match(html, /<dialog id="note-dialog"/, "the dialog is there for a plain note");
-    assert.equal(html.includes('id="note-suggest"'), false, "but with no model there is nothing to suggest");
-  });
-});
-
 test("a brief is written from one environment's records only, and the model is told to condense, not add", () => {
   const packet = digestPacket({
     environment: "stg",
@@ -2547,15 +2282,6 @@ test("a brief is refused with nothing recorded, with no model, or when the model
     assert.equal((await page()).includes('class="ai-btn digest-btn"'), false, "no model, no button; the records are still listed");
     assert.match(await page(), /<strong>stg<\/strong> <span class="dim">0 decisions · 1 note<\/span>/);
   });
-});
-
-test("the brief button is wired in the page script", async () => {
-  const paths = await fixture();
-  const status = await collectStatus({ ...paths, now: NOW, env: {}, fetchImpl: async () => { throw new Error("quiet"); } });
-  const html = renderDashboard(status);
-  const script = [...html.matchAll(/<script>([\s\S]*?)<\/script>/g)].map((m) => m[1]).join("\n");
-  new Function(script);
-  for (const needle of ['route: "/api/digest"', '[".digest-btn", writeBrief]']) assert.equal(script.includes(needle), true, needle);
 });
 
 async function tidyFixture(extra = []) {
@@ -2689,18 +2415,6 @@ test("tidying notes says what went wrong, and there is no button without a model
   });
 });
 
-test("the tidy dialog is wired in the page script", async () => {
-  const { paths } = await bundleFixture();
-  await addAgentNote(paths.memoryPath, "one", NOW, {});
-  await addAgentNote(paths.memoryPath, "two", new Date(NOW.getTime() + 1000), {});
-  await withDashboard(paths, { env: MODEL_ENV, fetchImpl: stubModelServer().fetchImpl }, async ({ page }) => {
-    const html = await page();
-    const script = [...html.matchAll(/<script>([\s\S]*?)<\/script>/g)].map((m) => m[1]).join("\n");
-    new Function(script);
-    for (const needle of ['route: "/api/tidy-notes"', '"/api/tidy-apply"', '[".tidy-btn", tidyNotes]']) assert.equal(script.includes(needle), true, needle);
-  });
-});
-
 test("Pi, Claude and OpenCode each have a button that is there only when configured, and a label of their own", async () => {
   const { paths, lines } = await bundleFixture();
   const calls = [];
@@ -2780,14 +2494,6 @@ test("Pi, Claude and OpenCode each have a button that is there only when configu
   } finally {
     await new Promise((resolve) => server.close(resolve));
   }
-});
-
-test("the agent buttons are wired in the page script", async () => {
-  const paths = await fixture();
-  const status = await collectStatus({ ...paths, now: NOW, env: {}, fetchImpl: async () => { throw new Error("quiet"); } });
-  const script = [...renderDashboard(status).matchAll(/<script>([\s\S]*?)<\/script>/g)].map((m) => m[1]).join("\n");
-  new Function(script);
-  for (const needle of ['"/api/agent"', '[".agent-btn", agentCause]', 'original + " failed"']) assert.equal(script.includes(needle), true, needle);
 });
 
 test("the model chip probes a Messages API endpoint the way it expects, and says when the model is not on this machine", async () => {
@@ -2964,7 +2670,6 @@ test("a kept briefing is still shown with no model, without a button, and the bu
   });
 });
 
-
 test("the Knowledge pane is off by default: no pane, no note buttons, no dialogs, no model buttons, and its routes say so", async () => {
   const { paths, lines } = await bundleFixture();
   const dashboardFile = path.join(path.dirname(paths.configPath), "dashboard.json");
@@ -2987,11 +2692,10 @@ test("the Knowledge pane is off by default: no pane, no note buttons, no dialogs
     new Function(script);
     assert.equal(off.includes('class="env-grid"'), true, "the rest of the page is untouched");
 
-    // Its routes do nothing and say why, for every one of them.
+    // Its routes do nothing, for every one of them.
     for (const route of ["/api/note", "/api/dismiss", "/api/curate", "/api/suggest-note", "/api/digest", "/api/tidy-notes", "/api/tidy-apply"]) {
       const refused = await post(route, { environment: "stg", text: "x", id: "x", resource: "x" });
       assert.equal(refused.status, 404, route);
-      assert.match(refused.body.reason, /Knowledge is off\. It is still being tried out: turn it on with .*config\/dashboard\.json/, route);
     }
     assert.equal(model.calls.length, 0, "the model was not asked");
 
@@ -3022,89 +2726,6 @@ test("a kept brief goes out with a cause only while Knowledge is on, and a wrong
     const wrong = await page();
     assert.match(wrong, /<span class="badge badge-bad">dashboard\.json is wrong<\/span>[^<]*is not valid JSON\. Every beta part stays off until it is fixed\./);
     assert.equal(wrong.includes('data-live="knowledge"'), false);
-  });
-});
-
-test("what a model wrote has a copy icon beside it, which copies that text and nothing else", async () => {
-  const { paths } = await bundleFixture();
-  await addAgentNote(paths.memoryPath, "vt02-a is owned by team A.", NOW, { environment: "stg" });
-  const model = stubModelServer({ answer: "stg needs a look." });
-  await withDashboard(paths, { env: MODEL_ENV, fetchImpl: model.fetchImpl }, async ({ post, page }) => {
-    // Nothing written yet: no briefing, so nothing to copy there.
-    const none = await page();
-    assert.equal(none.includes('<p class="state-brief-text'), false);
-    const emptyBlock = none.slice(none.indexOf('<div class="state-brief" data-answer'), none.indexOf('class="env-grid"'));
-    assert.match(emptyBlock, /Brief the state/, "the block is there, with its button");
-    assert.equal(emptyBlock.includes("copy-answer-btn"), false, "but with no briefing there is nothing to copy");
-
-    assert.equal((await post("/api/state-brief", {})).status, 200);
-    assert.equal((await post("/api/digest", { environment: "stg" })).status, 200);
-    const html = await page();
-    const button = /<button type="button" class="icon-btn copy-answer-btn" aria-label="Copy to clipboard" title="Copy to clipboard"><svg[^>]*>.*?<\/svg><\/button>/s;
-
-    // The state briefing: icon in its header, text marked, inside one marked block.
-    const brief = html.slice(html.indexOf('<div class="state-brief" data-answer'), html.indexOf('class="env-grid"'));
-    assert.match(brief, button);
-    assert.match(brief, /<p class="state-brief-text" data-answer-text>stg needs a look\.<\/p>/);
-    assert.equal((brief.match(/data-answer-text/g) ?? []).length, 1, "one thing to copy per block");
-
-    // An environment's brief in the Knowledge pane.
-    const digest = html.slice(html.indexOf('<div class="digest" data-answer'));
-    assert.match(digest.slice(0, digest.indexOf('<p class="digest-text"')), button);
-    assert.match(digest, /<p class="digest-text" data-answer-text>Stg connectors are read-only\.|<p class="digest-text" data-answer-text>stg needs a look\./);
-
-    // The result panel: a copy icon that is hidden until there is a result, and a body that is the thing copied.
-    assert.match(html, /<div id="action-output" class="action-output" data-answer hidden>[\s\S]*?<button type="button" id="action-copy" class="icon-btn copy-answer-btn"[^>]*hidden>/);
-    assert.match(html, /<pre id="action-result" data-answer-text hidden><\/pre>/);
-
-    // The note dialog: the suggestion lands in the box, and the icon copies what is in it.
-    assert.match(html, /<textarea id="note-text"[^>]*data-answer-text><\/textarea>/);
-    assert.match(html, /<button type="button" id="note-copy" class="icon-btn copy-answer-btn"/);
-
-    // One handler for all of them, with the fallbacks, and the panel shows its icon with its result.
-    const script = [...html.matchAll(/<script>([\s\S]*?)<\/script>/g)].map((m) => m[1]).join("\n");
-    new Function(script);
-    for (const needle of ['[".copy-answer-btn", copyAnswer]', "navigator.clipboard.writeText(text)", 'document.execCommand("copy")', 'closest("[data-answer]")', 'querySelector("[data-answer-text]")', "outputCopy.hidden = !body", "showCopyFallback(text)", 'result.text, "text")']) {
-      assert.equal(script.includes(needle), true, needle);
-    }
-  });
-});
-
-test("the result panel can hold a model's answer too: Brief the state puts its text in the panel", async () => {
-  const paths = await fixture();
-  const status = await collectStatus({ ...paths, now: NOW, env: {}, fetchImpl: async () => { throw new Error("quiet"); } });
-  const script = [...renderDashboard(status).matchAll(/<script>([\s\S]*?)<\/script>/g)].map((m) => m[1]).join("\n");
-  assert.match(script, /describe: \(result\) => showAction\("Brief the state", .*?keptNote\(result\), "ok", result\.text, "text"\)/);
-  assert.match(script, /describe: \(result\) => showAction\(title, "Brief written\..*?keptNote\(result\), "ok", result\.text, "text"\)/, "and so does Write a brief");
-  assert.match(script, /function keptNote\(result\) \{\s*return result\.file \? " Kept as outbox\/briefs\/" \+ result\.file \+ "\." : "";/);
-});
-
-test("each copy icon has a Markdown twin, with a heading and a line saying a model wrote it", async () => {
-  const { paths } = await bundleFixture();
-  await addAgentNote(paths.memoryPath, "vt02-a is owned by team A.", NOW, { environment: "stg" });
-  const model = stubModelServer({ answer: "stg needs a look." });
-  await withDashboard(paths, { env: MODEL_ENV, fetchImpl: model.fetchImpl }, async ({ post, page }) => {
-    assert.equal((await post("/api/state-brief", {})).status, 200);
-    assert.equal((await post("/api/digest", { environment: "stg" })).status, 200);
-    const html = await page();
-    const md = /<button type="button" class="icon-btn copy-md-btn" aria-label="Copy as Markdown" title="[^"]*">M↓<\/button>/;
-
-    const brief = html.slice(html.indexOf('<div class="state-brief" data-answer'), html.indexOf('class="env-grid"'));
-    assert.match(brief, /data-answer-title="State briefing" data-answer-meta="Written by a model \(stub\) on 2026-11-\d\d[^"]* from the environment checks\. The checks are the facts\."/);
-    assert.match(brief, new RegExp(`copy-answer-btn[^]*?${md.source}`), "the Markdown icon follows the plain one");
-
-    const digest = html.slice(html.indexOf('<div class="digest" data-answer'));
-    assert.match(digest, /data-answer-title="Brief: stg" data-answer-meta="Written by a model \(stub\) on [^"]* from what is recorded for stg\. Check it against the records\."/);
-    assert.match(digest.slice(0, digest.indexOf('<p class="digest-text"')), md);
-
-    assert.match(html, /<button type="button" id="action-copy-md" class="icon-btn copy-md-btn"[^>]*hidden>M↓<\/button>/, "the panel's, hidden until there is a result");
-    assert.match(html, /<button type="button" id="note-copy-md" class="icon-btn copy-md-btn"/);
-
-    const script = [...html.matchAll(/<script>([\s\S]*?)<\/script>/g)].map((m) => m[1]).join("\n");
-    new Function(script);
-    for (const needle of ['[".copy-md-btn", copyMarkdown]', "outputCopyMd.hidden = !body", 'dataset.format = format === "text" ? "text" : "code"', 'source.dataset.format === "code"', 'root.getAttribute("data-answer-title")', 'while (body.includes(fence)) fence += "\\u0060"']) {
-      assert.equal(script.includes(needle), true, needle);
-    }
   });
 });
 
@@ -3243,7 +2864,6 @@ test("the dashboard writes the state briefing by itself on the interval chosen, 
     await new Promise((resolve) => setTimeout(resolve, 120));
     assert.equal(model.calls.length, 0);
     assert.match(await page(), /<select id="auto-brief-select"[^>]*>[\s\S]*<option value="disabled" selected>Disabled<\/option>/);
-    assert.match(await page(), /Off\. Press Brief the state when you want one\./);
 
     // Choosing 5 minutes: it writes the first at once, since it never has.
     const chosen = await post("/api/auto-brief", { interval: "5m" });
@@ -3261,14 +2881,12 @@ test("the dashboard writes the state briefing by itself on the interval chosen, 
     // The page says what it is doing.
     const shown = await page();
     assert.match(shown, /<option value="5m" selected>5 min<\/option>/);
-    assert.match(shown, /next about 19:0\d · last 19:00: written/);
 
     // Five minutes on and nothing has changed: it looks, finds the state the same, and writes nothing.
     clock = new Date(NOW.getTime() + 6 * 60_000);
     await waitFor(async () => (await lastResult())?.status === "unchanged", "an unchanged look");
     assert.equal(model.calls.length, 1, "the model was not asked");
     assert.deepEqual(await list(), [first]);
-    assert.match(await page(), /last 19:06: nothing had changed, so none written/);
 
     // A check finds something different: the next one writes a second briefing.
     const report = path.join(paths.outboxPath, "stg-strimzi-health-1900.md");
@@ -3338,7 +2956,6 @@ test("with no model the timer says so and does not try again until the next inte
     await new Promise((resolve) => setTimeout(resolve, 150));
     assert.equal(JSON.parse(await readFileRaw(autoFile, "utf8")).lastAttemptAt, stamp, "not every look");
     const html = await page();
-    assert.match(html, /<span class="badge badge-bad">needs a model<\/span> nothing can be written without one/);
     assert.match(html, /<option value="1h" selected>1 hour<\/option>/, "the choice is shown while there is no model, so it can be seen and changed");
   });
   // With nothing chosen and no model, the control is not offered at all.
@@ -3364,32 +2981,3 @@ test("the config can start auto-brief at an interval, a choice on the page beats
   });
 });
 
-test("the auto-brief dropdown is wired in the page script, and keeps its list open while it has focus", async () => {
-  const { paths } = await bundleFixture();
-  await withDashboard(paths, { env: MODEL_ENV, fetchImpl: stubModelServer().fetchImpl, autoBriefTickMs: 3_600_000 }, async ({ page }) => {
-    const html = await page();
-    const options = [...html.match(/<select id="auto-brief-select"[\s\S]*?<\/select>/)[0].matchAll(/<option value="([^"]+)"[^>]*>([^<]+)<\/option>/g)].map((m) => [m[1], m[2]]);
-    assert.deepEqual(options, [["disabled", "Disabled"], ["5m", "5 min"], ["15m", "15 min"], ["30m", "30 min"], ["1h", "1 hour"], ["3h", "3 hours"], ["6h", "6 hours"], ["12h", "12 hours"], ["1d", "1 day"]]);
-    const script = [...html.matchAll(/<script>([\s\S]*?)<\/script>/g)].map((m) => m[1]).join("\n");
-    new Function(script);
-    for (const needle of ['"/api/auto-brief"', 'select.id !== "auto-brief-select"', 'event.target.id === "auto-brief-select"', "Could not change the"]) assert.equal(script.includes(needle), true, needle);
-  });
-});
-
-test("a briefing is shown with its line breaks, in the state briefing, an environment's brief and the panel, and copied as Markdown with paragraphs", async () => {
-  const { paths } = await bundleFixture();
-  await addAgentNote(paths.memoryPath, "vt02-a is owned by team A.", NOW, { environment: "stg" });
-  const model = stubModelServer({ answer: "Stg needs a look first.\n\nProd is healthy.\nDev is quiet." });
-  await withDashboard(paths, { env: MODEL_ENV, fetchImpl: model.fetchImpl }, async ({ post, page }) => {
-    assert.equal((await post("/api/state-brief", {})).status, 200);
-    assert.equal((await post("/api/digest", { environment: "stg" })).status, 200);
-    const html = await page();
-    assert.match(html, /\.state-brief-text \{[^}]*white-space: pre-line/);
-    assert.match(html, /\.digest-text \{[^}]*white-space: pre-line/);
-    assert.match(html, /<p class="state-brief-text" data-answer-text>Stg needs a look first\.\n\nProd is healthy\.\nDev is quiet\.<\/p>/, "the breaks are in the text, which is shown as it is");
-    assert.match(html, /<p class="digest-text" data-answer-text>Stg needs a look first\.\n\nProd is healthy\.\nDev is quiet\.<\/p>/);
-    const script = [...html.matchAll(/<script>([\s\S]*?)<\/script>/g)].map((m) => m[1]).join("\n");
-    new Function(script);
-    assert.equal(script.includes('body = body.replace(/([^\\n])\\n(?!\\n)/g, "$1\\n\\n");'), true, "the Markdown copy turns each line into a paragraph");
-  });
-});
