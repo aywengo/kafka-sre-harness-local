@@ -1,0 +1,46 @@
+{
+  "apiVersion": "v1",
+  "kind": "List",
+  "items": [
+    {
+      "apiVersion": "kafka.strimzi.io/v1beta2",
+      "kind": "Kafka",
+      "metadata": {
+        "name": "demo",
+        "namespace": "kafka",
+        "annotations": {
+          "synthetic.example/project": "synthetic-project-demo",
+          "synthetic.example/hostname": "synthetic-broker.example.invalid"
+        }
+      },
+      "spec": {
+        "kafka": {
+          "version": "3.9.0"
+        },
+        "clusterCa": {
+          "certificate": "SHOULD_NOT_APPEAR"
+        }
+      },
+      "status": {
+        "kafkaVersion": "3.9.0",
+        "listeners": [
+          {
+            "type": "plain",
+            "addresses": [
+              {
+                "host": "synthetic-broker.example.invalid",
+                "port": 9092
+              }
+            ]
+          }
+        ],
+        "conditions": [
+          {
+            "type": "Ready",
+            "status": "True"
+          }
+        ]
+      }
+    }
+  ]
+}

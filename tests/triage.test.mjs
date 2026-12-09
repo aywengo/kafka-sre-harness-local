@@ -69,6 +69,68 @@ test("a registry probe does not follow a redirect", async () => {
   assert.match(report.markdown, /Schema compatibility was not decided/);
 });
 
+const HEALTH_OBSERVED = {
+  kafka: { items: [{ metadata: { name: "demo" }, status: { kafkaVersion: "3.9.0", conditions: [{ type: "Ready", status: "True" }] } }] },
+  pods: { items: [] },
+  events: { items: [] },
+};
+
+async function healthWithRegistry(url, fetchImpl) {
+  const config = await loadJson(new URL("../config/clusters.example.json", import.meta.url));
+  const demo = config.environments.find((env) => env.name === "demo");
+  demo.schemaRegistryUrl = url;
+  return triage({
+    cluster: "demo",
+    text: "morning check",
+    playbook: "strimzi-health",
+    observed: HEALTH_OBSERVED,
+  }, { config, noLlm: true, probeRegistry: true, fetchImpl });
+}
+
+function assertRegistryLineKept(report, line) {
+  assert.equal(report.playbook, "strimzi-health");
+  assert.ok(report.markdown.includes("Kafka demo version 3.9.0, Ready=True"), report.markdown);
+  assert.ok(report.markdown.includes("Broker under-replication was not counted from Kafka itself"), report.markdown);
+  assert.ok(report.markdown.includes(line), report.markdown);
+}
+
+test("a registry probe reports a bad URL and the health check still finishes", async () => {
+  const report = await healthWithRegistry("not a url", async () => {
+    throw new Error("fetch should not run");
+  });
+  assertRegistryLineKept(report, "Schema Registry URL is not a URL: not a url");
+});
+
+test("a registry probe reports a non-HTTP scheme and the health check still finishes", async () => {
+  const report = await healthWithRegistry("ftp://registry.example/subjects", async () => {
+    throw new Error("fetch should not run");
+  });
+  assertRegistryLineKept(report, "Schema Registry URL must be http or https.");
+});
+
+test("a registry probe reports a non-200 and the health check still finishes", async () => {
+  const report = await healthWithRegistry("http://127.0.0.1:8081", async () => ({ ok: false, status: 503 }));
+  assertRegistryLineKept(report, "Schema Registry http://127.0.0.1:8081 returned HTTP 503 for /subjects.");
+});
+
+test("a registry probe reports a body that is not a subject list and the health check still finishes", async () => {
+  const report = await healthWithRegistry("http://127.0.0.1:8081", async () => ({
+    ok: true,
+    status: 200,
+    json: async () => ({ subjects: "orders-value" }),
+  }));
+  assertRegistryLineKept(report, "Schema Registry http://127.0.0.1:8081 is reachable, response was not a subject list.");
+});
+
+test("a registry probe reports a timeout and the health check still finishes", async () => {
+  const report = await healthWithRegistry("http://127.0.0.1:8081", async () => {
+    const error = new Error("The operation was aborted");
+    error.name = "AbortError";
+    throw error;
+  });
+  assertRegistryLineKept(report, "Schema Registry http://127.0.0.1:8081 was not reached (timed out).");
+});
+
 const CONNECT_CONFIG = {
   environments: [{
     name: "stg",

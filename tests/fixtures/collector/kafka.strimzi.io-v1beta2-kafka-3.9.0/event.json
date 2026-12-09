@@ -1,0 +1,25 @@
+{
+  "apiVersion": "v1",
+  "kind": "List",
+  "items": [
+    {
+      "apiVersion": "v1",
+      "kind": "Event",
+      "metadata": {
+        "name": "demo-kafka-0.backoff",
+        "namespace": "kafka"
+      },
+      "type": "Warning",
+      "reason": "BackOff",
+      "message": "Back-off restarting failed container",
+      "source": {
+        "host": "synthetic-node.example.invalid"
+      },
+      "involvedObject": {
+        "kind": "Pod",
+        "name": "demo-kafka-0",
+        "namespace": "kafka"
+      }
+    }
+  ]
+}

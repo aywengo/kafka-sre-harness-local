@@ -8,6 +8,7 @@ import "./auto-brief.test.mjs";
 import "./bundle.test.mjs";
 import "./channels.test.mjs";
 import "./checks.test.mjs";
+import "./collector-corpus.test.mjs";
 import "./ci.test.mjs";
 import "./cli.test.mjs";
 import "./connect.test.mjs";
