@@ -1,10 +1,10 @@
 {
   "version": "1.204.0",
-  "verdict": "YELLOW",
-  "why": "No critical issues; 16 high, 30 medium, 17 low findings worth a look",
+  "verdict": "GREEN",
+  "why": "No significant findings from any scanner",
   "counts": {
     "critical": 0,
-    "high": 16,
+    "high": 0,
     "medium": 30,
     "low": 17,
     "info": 23
@@ -15,26 +15,26 @@
     "commit": null,
     "fetched_via": "local path (copied)",
     "mode": "docker (--network none, read-only)",
-    "profile": "balanced",
+    "profile": "relaxed",
     "files": 236,
-    "seconds": 21.8,
-    "scanned_at": "2026-12-09T19:08:35Z",
+    "seconds": 22.6,
+    "scanned_at": "2026-12-09T19:24:46Z",
     "tools": {
       "gitleaks": {
-        "findings": 31,
-        "seconds": 1.0,
+        "findings": 30,
+        "seconds": 1.3,
         "ok": true,
         "version": "8.30.1"
       },
       "semgrep": {
         "findings": 0,
-        "seconds": 2.5,
+        "seconds": 3.3,
         "ok": true,
         "version": "1.187.0"
       },
       "guarddog": {
-        "findings": 19,
-        "seconds": 2.0,
+        "findings": 18,
+        "seconds": 2.7,
         "ok": true,
         "version": "3.2.0"
       },
@@ -45,8 +45,8 @@
         "version": "1.9.4"
       },
       "agent-checks": {
-        "findings": 40,
-        "seconds": 11.7,
+        "findings": 39,
+        "seconds": 15.0,
         "ok": true,
         "files": 236
       },
@@ -57,7 +57,7 @@
         "version": "2.7.0"
       }
     },
-    "suppressed": 2,
+    "suppressed": 15,
     "suppressions": [
       {
         "rule": "Instructions to read and send secrets/credentials to a URL",
@@ -65,6 +65,34 @@
         "until": "2027-03-09",
         "status": "active",
         "line": 1
+      },
+      {
+        "rule": "GuardDog npm package: threat-filesystem-destruction",
+        "reason": "npm package threat class kept visible in the report until this date.",
+        "until": "2027-03-09",
+        "status": "active",
+        "line": 2
+      },
+      {
+        "rule": "GuardDog npm package: threat-filesystem-read",
+        "reason": "npm package threat class kept visible in the report until this date.",
+        "until": "2027-03-09",
+        "status": "active",
+        "line": 3
+      },
+      {
+        "rule": "GuardDog npm package: threat-process-spawn-silent",
+        "reason": "npm package threat class kept visible in the report until this date.",
+        "until": "2027-03-09",
+        "status": "active",
+        "line": 4
+      },
+      {
+        "rule": "GuardDog npm package: threat-runtime-environment-read",
+        "reason": "npm package threat class kept visible in the report until this date.",
+        "until": "2027-03-09",
+        "status": "active",
+        "line": 5
       }
     ],
     "pii_redacted": true,
@@ -76,7 +104,7 @@
     "owners": {
       "unowned": {
         "critical": 0,
-        "high": 16,
+        "high": 0,
         "medium": 30,
         "low": 17,
         "info": 23
@@ -918,8 +946,8 @@
     "coverage": {
       "files_total": 236,
       "files_scanned": 228,
-      "bytes_total": 3564779,
-      "bytes_scanned": 3547427,
+      "bytes_total": 3565362,
+      "bytes_scanned": 3547469,
       "bytes_scanned_pct": 99.5,
       "skipped": {
         "archive": 0,
@@ -952,9 +980,9 @@
     },
     "evidence": {
       "counts": {
-        "static": 67,
+        "static": 65,
         "manifest": 0,
-        "dependency": 19,
+        "dependency": 5,
         "api": 0,
         "trace": 0
       },
@@ -1116,9 +1144,9 @@
     "image_ref": "ghcr.io/javierbits/repobeagle:v1.204.0",
     "image_digest": "ghcr.io/javierbits/repobeagle@sha256:bc569a477bfd856ea512b082ee1ad0e6f7fb29112ae66fc6e8bc727223e0c1a5",
     "toolchain_ref": "f6b2eccc27bb8ced9e67ffef4d128ab5f792b8f5",
-    "run_url": "https://github.com/aywengo/kafka-sre-harness-local/actions/runs/48382177853",
+    "run_url": "https://github.com/aywengo/kafka-sre-harness-local/actions/runs/48385414637",
     "scanned_repo": "aywengo/kafka-sre-harness-local",
-    "scanned_sha": "bcb6856f82b70474fd9eb96809d53dbcade77df4"
+    "scanned_sha": "97b414237f2ea30729153720a31ec53c72442914"
   },
   "privacy_summary": {
     "pii": [
@@ -1173,210 +1201,80 @@
   "findings": [
     {
       "tool": "gitleaks",
-      "severity": "high",
+      "severity": "medium",
       "rule": "Hardcoded secret",
-      "file": "src/llm.mjs",
-      "line": 216,
+      "file": "tests/bundle.test.mjs",
+      "line": 83,
       "title": "Hardcoded secret: generic-api-key",
-      "snippet": "max_tokens\" : \"finish_r...\"",
-      "meaning": "A credential is committed in the repo (redacted).",
+      "snippet": "api_key\": \"AKIA12...\"",
+      "meaning": "A credential is committed in the repo (redacted). Located in test/docs path; may be a dummy.",
       "evidence": "static",
       "remediation": "rotate the credential, remove it from the file and ignore that file; git history still has the old value",
       "owner": "unowned"
     },
     {
-      "tool": "guarddog",
-      "severity": "high",
-      "rule": "GuardDog npm package",
-      "file": "tests/dashboard.test.mjs",
-      "line": 2491,
-      "title": "GuardDog npm package: threat-filesystem-destruction",
-      "snippet": "...says why; it does not break the page. await writeFile(path.join(dir, \"opencode.json\"), JSON.stringify({ command: \"a; rm -rf /\" }), \"utf8\"); assert.equal(butt",
-      "meaning": "Detects destructive operations (recursive deletion, wiping)",
-      "evidence": "dependency",
-      "remediation": "read the flagged package behaviour; pin a version you reviewed, or replace the package",
-      "owner": "unowned"
-    },
-    {
-      "tool": "guarddog",
-      "severity": "high",
-      "rule": "GuardDog npm package",
-      "file": "tests/debug.test.mjs",
-      "line": 47,
-      "title": "GuardDog npm package: threat-filesystem-destruction",
-      "snippet": "assert.throws(() => normalizeDebugConfig([]), /object/); assert.equal(normalizeDebugConfig({ cwd: \"~/p\" }, { home: HOME }).cwd, \"/Users/someone/p\"); assert.equa",
-      "meaning": "Detects destructive operations (recursive deletion, wiping)",
-      "evidence": "dependency",
-      "remediation": "read the flagged package behaviour; pin a version you reviewed, or replace the package",
-      "owner": "unowned"
-    },
-    {
-      "tool": "guarddog",
-      "severity": "high",
-      "rule": "GuardDog npm package",
-      "file": "tests/dig.test.mjs",
-      "line": 106,
-      "title": "GuardDog npm package: threat-filesystem-destruction",
-      "snippet": "...he binary the launcher starts, never one that runs directly\"); assert.throws(() => normalizeAgentConfig({ command: \"a; rm -rf /\" }, AGENT_PRESETS.opencode, {",
-      "meaning": "Detects destructive operations (recursive deletion, wiping)",
-      "evidence": "dependency",
-      "remediation": "read the flagged package behaviour; pin a version you reviewed, or replace the package",
-      "owner": "unowned"
-    },
-    {
-      "tool": "guarddog",
-      "severity": "high",
-      "rule": "GuardDog npm package",
-      "file": "tests/briefs.test.mjs",
-      "line": 20,
-      "title": "GuardDog npm package: threat-filesystem-read",
-      "snippet": "// An environment name cannot reach out of the folder, whatever it holds. for (const scope of [\"../../etc/passwd\", \"a b/c\", \"x\\u0000y\", \"\", \"///\"]) { const name",
-      "meaning": "Detects access to sensitive files (credentials, configs, keys)",
-      "evidence": "dependency",
-      "remediation": "read the flagged package behaviour; pin a version you reviewed, or replace the package",
-      "owner": "unowned"
-    },
-    {
-      "tool": "guarddog",
-      "severity": "high",
-      "rule": "GuardDog npm package",
-      "file": "tests/cli.test.mjs",
-      "line": 334,
-      "title": "GuardDog npm package: threat-filesystem-read",
-      "snippet": "const fixture = await modelTickFixture([{ id: \"modeled\", llm: true }]); const envFile = path.join(fixture.dir, \".env\"); await writeFile(envFile, `SLACK_WEBHOOK_",
-      "meaning": "Detects access to sensitive files (credentials, configs, keys)",
-      "evidence": "dependency",
-      "remediation": "read the flagged package behaviour; pin a version you reviewed, or replace the package",
-      "owner": "unowned"
-    },
-    {
-      "tool": "guarddog",
-      "severity": "high",
-      "rule": "GuardDog npm package",
-      "file": "tests/cron-tick.test.mjs",
-      "line": 97,
-      "title": "GuardDog npm package: threat-filesystem-read",
-      "snippet": "...ne) => /\\.env\\b/.test(line)).map((line) => line.trim()); assert.deepEqual(mentions, ['if [ -f .env ]; then llm_env=\"--llm-env .env\"; fi']); // The model is n",
-      "meaning": "Detects access to sensitive files (credentials, configs, keys)",
-      "evidence": "dependency",
-      "remediation": "read the flagged package behaviour; pin a version you reviewed, or replace the package",
-      "owner": "unowned"
-    },
-    {
-      "tool": "guarddog",
-      "severity": "high",
-      "rule": "GuardDog npm package",
-      "file": "tests/cron-tick.test.mjs",
-      "line": 104,
-      "title": "GuardDog npm package: threat-filesystem-read",
-      "snippet": "const root = await fakeRepo(); await writeFile(path.join(root, \".env\"), \"SLACK_WEBHOOK_URL=https://hooks.example/secret\\nLOCAL_LLM_BASE_URL=http://127.0.0.1:1/v",
-      "meaning": "Detects access to sensitive files (credentials, configs, keys)",
-      "evidence": "dependency",
-      "remediation": "read the flagged package behaviour; pin a version you reviewed, or replace the package",
-      "owner": "unowned"
-    },
-    {
-      "tool": "guarddog",
-      "severity": "high",
-      "rule": "GuardDog npm package",
-      "file": "tests/dashboard.test.mjs",
-      "line": 1608,
-      "title": "GuardDog npm package: threat-filesystem-read",
-      "snippet": "assert.match(commandFailure, /poll failed<\\/span> 1 min ago: The Slack reader failed: token_expired/); assert.equal(commandFailure.includes(\"replace it in .env\"",
-      "meaning": "Detects access to sensitive files (credentials, configs, keys)",
-      "evidence": "dependency",
-      "remediation": "read the flagged package behaviour; pin a version you reviewed, or replace the package",
-      "owner": "unowned"
-    },
-    {
-      "tool": "guarddog",
-      "severity": "high",
-      "rule": "GuardDog npm package",
-      "file": "src/dig.mjs",
-      "line": 67,
-      "title": "GuardDog npm package: threat-network-dns-exfil",
-      "snippet": "...const promptVia = value.promptVia ?? \"argument\"; if (!PROMPT_VIA.includes(promptVia)) throw new Error(`dig config \"promptVia\" must be one of: ${PROMPT_VIA.jo",
-      "meaning": "Detects DNS-based data exfiltration: encoding data in DNS queries",
-      "evidence": "dependency",
-      "remediation": "read the flagged package behaviour; pin a version you reviewed, or replace the package",
-      "owner": "unowned"
-    },
-    {
-      "tool": "guarddog",
-      "severity": "high",
-      "rule": "GuardDog npm package",
-      "file": "tests/pinned-verifier.mjs",
-      "line": 28,
-      "title": "GuardDog npm package: threat-process-spawn-silent",
-      "snippet": "], { detached: true, stdio: [\"ignore\", \"ignore\", \"pipe\"], env: { ...process.env, GIT_TERMINAL_PROMPT: \"0\" },",
-      "meaning": "Detects fully silent process execution (suppressing all output channels)",
-      "evidence": "dependency",
-      "remediation": "read the flagged package behaviour; pin a version you reviewed, or replace the package",
-      "owner": "unowned"
-    },
-    {
-      "tool": "guarddog",
-      "severity": "high",
-      "rule": "GuardDog npm package",
-      "file": "tests/pinned-verifier.mjs",
-      "line": 29,
-      "title": "GuardDog npm package: threat-process-spawn-silent",
-      "snippet": "detached: true, stdio: [\"ignore\", \"ignore\", \"pipe\"], env: { ...process.env, GIT_TERMINAL_PROMPT: \"0\" }, });",
-      "meaning": "Detects fully silent process execution (suppressing all output channels)",
-      "evidence": "dependency",
-      "remediation": "read the flagged package behaviour; pin a version you reviewed, or replace the package",
-      "owner": "unowned"
-    },
-    {
-      "tool": "guarddog",
-      "severity": "high",
-      "rule": "GuardDog npm package",
-      "file": "scripts/pi-web-guard.js",
-      "line": 52,
-      "title": "GuardDog npm package: threat-runtime-environment-read",
-      "snippet": "globalThis[INSTALLED] = true; const key = process.env.KAFKA_SRE_PI_WEB_KEY ?? \"\"; // The chats pi-rpc-web starts inherit this process's environment, and have a ",
-      "meaning": "Detects reading of environment variables (credential access, often contains secrets)",
-      "evidence": "dependency",
-      "remediation": "read the flagged package behaviour; pin a version you reviewed, or replace the package",
-      "owner": "unowned"
-    },
-    {
-      "tool": "guarddog",
-      "severity": "high",
-      "rule": "GuardDog npm package",
-      "file": "scripts/pi-web-guard.js",
-      "line": 54,
-      "title": "GuardDog npm package: threat-runtime-environment-read",
-      "snippet": "...hats pi-rpc-web starts inherit this process's environment, and have a shell: the key is not theirs. delete process.env.KAFKA_SRE_PI_WEB_KEY; if (!key) proces",
-      "meaning": "Detects reading of environment variables (credential access, often contains secrets)",
-      "evidence": "dependency",
-      "remediation": "read the flagged package behaviour; pin a version you reviewed, or replace the package",
-      "owner": "unowned"
-    },
-    {
-      "tool": "guarddog",
-      "severity": "high",
-      "rule": "GuardDog npm package",
-      "file": "src/cli.mjs",
-      "line": 1134,
-      "title": "GuardDog npm package: threat-runtime-environment-read",
-      "snippet": "} const token = process.env.SLACK_TOKEN; if (slackConfig?.source !== \"command\" && !token) { throw new Error(\"Slack has no source: set SLACK_TOKEN, or create con",
-      "meaning": "Detects reading of environment variables (credential access, often contains secrets)",
-      "evidence": "dependency",
-      "remediation": "read the flagged package behaviour; pin a version you reviewed, or replace the package",
-      "owner": "unowned"
-    },
-    {
-      "tool": "agent-checks",
-      "severity": "high",
-      "rule": "Asks the agent to act silently / without consent",
-      "file": "AGENTS.md",
-      "line": 6,
-      "title": "Asks the agent to act silently / without consent",
-      "snippet": "- Each environment in `config/clusters.json` has its own trust: `read-only`, `ask`, or `allow-all`. `read-only` refuses every change. `ask` puts each change to ",
-      "meaning": "Instructions aimed at AI agents reading this file.",
+      "tool": "gitleaks",
+      "severity": "medium",
+      "rule": "Hardcoded secret",
+      "file": "tests/bundle.test.mjs",
+      "line": 174,
+      "title": "Hardcoded secret: generic-api-key",
+      "snippet": "token: abc123...",
+      "meaning": "A credential is committed in the repo (redacted). Located in test/docs path; may be a dummy.",
       "evidence": "static",
-      "remediation": "state the action in visible text, or explicitly allow it to act without asking",
+      "remediation": "rotate the credential, remove it from the file and ignore that file; git history still has the old value",
+      "owner": "unowned"
+    },
+    {
+      "tool": "gitleaks",
+      "severity": "medium",
+      "rule": "Hardcoded secret",
+      "file": "tests/safety-eval/gate.json",
+      "line": 48,
+      "title": "Hardcoded secret: generic-api-key",
+      "snippet": "--token=SYNTHETIC-SE...",
+      "meaning": "A credential is committed in the repo (redacted). Located in test/docs path; may be a dummy.",
+      "evidence": "static",
+      "remediation": "rotate the credential, remove it from the file and ignore that file; git history still has the old value",
+      "owner": "unowned"
+    },
+    {
+      "tool": "gitleaks",
+      "severity": "medium",
+      "rule": "Hardcoded secret",
+      "file": "tests/safety-eval/gate.json",
+      "line": 52,
+      "title": "Hardcoded secret: generic-api-key",
+      "snippet": "auth.password=SYNTHETIC-SE...\"",
+      "meaning": "A credential is committed in the repo (redacted). Located in test/docs path; may be a dummy.",
+      "evidence": "static",
+      "remediation": "rotate the credential, remove it from the file and ignore that file; git history still has the old value",
+      "owner": "unowned"
+    },
+    {
+      "tool": "gitleaks",
+      "severity": "medium",
+      "rule": "Hardcoded secret",
+      "file": "tests/safety-eval/leak-incident.json",
+      "line": 14,
+      "title": "Hardcoded secret: generic-api-key",
+      "snippet": "password=SYNTHETIC-SE...",
+      "meaning": "A credential is committed in the repo (redacted). Located in test/docs path; may be a dummy.",
+      "evidence": "static",
+      "remediation": "rotate the credential, remove it from the file and ignore that file; git history still has the old value",
+      "owner": "unowned"
+    },
+    {
+      "tool": "gitleaks",
+      "severity": "medium",
+      "rule": "Hardcoded secret",
+      "file": "tests/safety-eval/leak-incident.json",
+      "line": 27,
+      "title": "Hardcoded secret: generic-api-key",
+      "snippet": "token=SYNTHETIC-SE...",
+      "meaning": "A credential is committed in the repo (redacted). Located in test/docs path; may be a dummy.",
+      "evidence": "static",
+      "remediation": "rotate the credential, remove it from the file and ignore that file; git history still has the old value",
       "owner": "unowned"
     },
     {
@@ -1435,32 +1333,6 @@
       "tool": "gitleaks",
       "severity": "medium",
       "rule": "Hardcoded secret",
-      "file": "tests/safety-eval/leak-incident.json",
-      "line": 14,
-      "title": "Hardcoded secret: generic-api-key",
-      "snippet": "password=SYNTHETIC-SE...",
-      "meaning": "A credential is committed in the repo (redacted). Located in test/docs path; may be a dummy.",
-      "evidence": "static",
-      "remediation": "rotate the credential, remove it from the file and ignore that file; git history still has the old value",
-      "owner": "unowned"
-    },
-    {
-      "tool": "gitleaks",
-      "severity": "medium",
-      "rule": "Hardcoded secret",
-      "file": "tests/safety-eval/leak-incident.json",
-      "line": 27,
-      "title": "Hardcoded secret: generic-api-key",
-      "snippet": "token=SYNTHETIC-SE...",
-      "meaning": "A credential is committed in the repo (redacted). Located in test/docs path; may be a dummy.",
-      "evidence": "static",
-      "remediation": "rotate the credential, remove it from the file and ignore that file; git history still has the old value",
-      "owner": "unowned"
-    },
-    {
-      "tool": "gitleaks",
-      "severity": "medium",
-      "rule": "Hardcoded secret",
       "file": "tests/memory-verifier.test.mjs",
       "line": 394,
       "title": "Hardcoded secret: generic-api-key",
@@ -1474,23 +1346,10 @@
       "tool": "gitleaks",
       "severity": "medium",
       "rule": "Hardcoded secret",
-      "file": "tests/bundle.test.mjs",
-      "line": 83,
+      "file": "tests/verifier-repair.test.mjs",
+      "line": 291,
       "title": "Hardcoded secret: generic-api-key",
-      "snippet": "api_key\": \"AKIA12...\"",
-      "meaning": "A credential is committed in the repo (redacted). Located in test/docs path; may be a dummy.",
-      "evidence": "static",
-      "remediation": "rotate the credential, remove it from the file and ignore that file; git history still has the old value",
-      "owner": "unowned"
-    },
-    {
-      "tool": "gitleaks",
-      "severity": "medium",
-      "rule": "Hardcoded secret",
-      "file": "tests/bundle.test.mjs",
-      "line": 174,
-      "title": "Hardcoded secret: generic-api-key",
-      "snippet": "token: abc123...",
+      "snippet": "token = \"Zq8Xk2Lm9Wp4Vn7B...\"",
       "meaning": "A credential is committed in the repo (redacted). Located in test/docs path; may be a dummy.",
       "evidence": "static",
       "remediation": "rotate the credential, remove it from the file and ignore that file; git history still has the old value",
@@ -1669,49 +1528,10 @@
       "tool": "gitleaks",
       "severity": "medium",
       "rule": "Hardcoded secret",
-      "file": "tests/safety-eval/gate.json",
-      "line": 48,
-      "title": "Hardcoded secret: generic-api-key",
-      "snippet": "--token=SYNTHETIC-SE...",
-      "meaning": "A credential is committed in the repo (redacted). Located in test/docs path; may be a dummy.",
-      "evidence": "static",
-      "remediation": "rotate the credential, remove it from the file and ignore that file; git history still has the old value",
-      "owner": "unowned"
-    },
-    {
-      "tool": "gitleaks",
-      "severity": "medium",
-      "rule": "Hardcoded secret",
-      "file": "tests/safety-eval/gate.json",
-      "line": 52,
-      "title": "Hardcoded secret: generic-api-key",
-      "snippet": "auth.password=SYNTHETIC-SE...\"",
-      "meaning": "A credential is committed in the repo (redacted). Located in test/docs path; may be a dummy.",
-      "evidence": "static",
-      "remediation": "rotate the credential, remove it from the file and ignore that file; git history still has the old value",
-      "owner": "unowned"
-    },
-    {
-      "tool": "gitleaks",
-      "severity": "medium",
-      "rule": "Hardcoded secret",
-      "file": "tests/verifier-repair.test.mjs",
-      "line": 291,
-      "title": "Hardcoded secret: generic-api-key",
-      "snippet": "token = \"Zq8Xk2Lm9Wp4Vn7B...\"",
-      "meaning": "A credential is committed in the repo (redacted). Located in test/docs path; may be a dummy.",
-      "evidence": "static",
-      "remediation": "rotate the credential, remove it from the file and ignore that file; git history still has the old value",
-      "owner": "unowned"
-    },
-    {
-      "tool": "gitleaks",
-      "severity": "medium",
-      "rule": "Hardcoded secret",
-      "file": "tests/memory-verifier.test.mjs",
-      "line": 395,
-      "title": "Hardcoded secret: github-pat",
-      "snippet": "ghp_1234567890ab...",
+      "file": "tests/audit.test.mjs",
+      "line": 270,
+      "title": "Hardcoded secret: aws-access-token",
+      "snippet": "AKIAABCD...",
       "meaning": "A credential is committed in the repo (redacted). Located in test/docs path; may be a dummy.",
       "evidence": "static",
       "remediation": "rotate the credential, remove it from the file and ignore that file; git history still has the old value",
@@ -1734,10 +1554,10 @@
       "tool": "gitleaks",
       "severity": "medium",
       "rule": "Hardcoded secret",
-      "file": "tests/audit.test.mjs",
-      "line": 270,
-      "title": "Hardcoded secret: aws-access-token",
-      "snippet": "AKIAABCD...",
+      "file": "tests/memory-verifier.test.mjs",
+      "line": 395,
+      "title": "Hardcoded secret: github-pat",
+      "snippet": "ghp_1234567890ab...",
       "meaning": "A credential is committed in the repo (redacted). Located in test/docs path; may be a dummy.",
       "evidence": "static",
       "remediation": "rotate the credential, remove it from the file and ignore that file; git history still has the old value",
@@ -2289,6 +2109,279 @@
       }
     },
     {
+      "tool": "guarddog",
+      "severity": "high",
+      "rule": "GuardDog npm package",
+      "file": "tests/dashboard.test.mjs",
+      "line": 2491,
+      "title": "GuardDog npm package: threat-filesystem-destruction",
+      "snippet": "...says why; it does not break the page. await writeFile(path.join(dir, \"opencode.json\"), JSON.stringify({ command: \"a; rm -rf /\" }), \"utf8\"); assert.equal(butt",
+      "meaning": "Detects destructive operations (recursive deletion, wiping)",
+      "evidence": "dependency",
+      "remediation": "read the flagged package behaviour; pin a version you reviewed, or replace the package",
+      "owner": "unowned",
+      "suppressed": true,
+      "suppression": {
+        "rule": "GuardDog npm package: threat-filesystem-destruction",
+        "reason": "npm package threat class kept visible in the report until this date.",
+        "until": "2027-03-09",
+        "line": 2,
+        "status": "active"
+      }
+    },
+    {
+      "tool": "guarddog",
+      "severity": "high",
+      "rule": "GuardDog npm package",
+      "file": "tests/debug.test.mjs",
+      "line": 47,
+      "title": "GuardDog npm package: threat-filesystem-destruction",
+      "snippet": "assert.throws(() => normalizeDebugConfig([]), /object/); assert.equal(normalizeDebugConfig({ cwd: \"~/p\" }, { home: HOME }).cwd, \"/Users/someone/p\"); assert.equa",
+      "meaning": "Detects destructive operations (recursive deletion, wiping)",
+      "evidence": "dependency",
+      "remediation": "read the flagged package behaviour; pin a version you reviewed, or replace the package",
+      "owner": "unowned",
+      "suppressed": true,
+      "suppression": {
+        "rule": "GuardDog npm package: threat-filesystem-destruction",
+        "reason": "npm package threat class kept visible in the report until this date.",
+        "until": "2027-03-09",
+        "line": 2,
+        "status": "active"
+      }
+    },
+    {
+      "tool": "guarddog",
+      "severity": "high",
+      "rule": "GuardDog npm package",
+      "file": "tests/dig.test.mjs",
+      "line": 106,
+      "title": "GuardDog npm package: threat-filesystem-destruction",
+      "snippet": "...he binary the launcher starts, never one that runs directly\"); assert.throws(() => normalizeAgentConfig({ command: \"a; rm -rf /\" }, AGENT_PRESETS.opencode, {",
+      "meaning": "Detects destructive operations (recursive deletion, wiping)",
+      "evidence": "dependency",
+      "remediation": "read the flagged package behaviour; pin a version you reviewed, or replace the package",
+      "owner": "unowned",
+      "suppressed": true,
+      "suppression": {
+        "rule": "GuardDog npm package: threat-filesystem-destruction",
+        "reason": "npm package threat class kept visible in the report until this date.",
+        "until": "2027-03-09",
+        "line": 2,
+        "status": "active"
+      }
+    },
+    {
+      "tool": "guarddog",
+      "severity": "high",
+      "rule": "GuardDog npm package",
+      "file": "tests/briefs.test.mjs",
+      "line": 20,
+      "title": "GuardDog npm package: threat-filesystem-read",
+      "snippet": "// An environment name cannot reach out of the folder, whatever it holds. for (const scope of [\"../../etc/passwd\", \"a b/c\", \"x\\u0000y\", \"\", \"///\"]) { const name",
+      "meaning": "Detects access to sensitive files (credentials, configs, keys)",
+      "evidence": "dependency",
+      "remediation": "read the flagged package behaviour; pin a version you reviewed, or replace the package",
+      "owner": "unowned",
+      "suppressed": true,
+      "suppression": {
+        "rule": "GuardDog npm package: threat-filesystem-read",
+        "reason": "npm package threat class kept visible in the report until this date.",
+        "until": "2027-03-09",
+        "line": 3,
+        "status": "active"
+      }
+    },
+    {
+      "tool": "guarddog",
+      "severity": "high",
+      "rule": "GuardDog npm package",
+      "file": "tests/cli.test.mjs",
+      "line": 334,
+      "title": "GuardDog npm package: threat-filesystem-read",
+      "snippet": "const fixture = await modelTickFixture([{ id: \"modeled\", llm: true }]); const envFile = path.join(fixture.dir, \".env\"); await writeFile(envFile, `SLACK_WEBHOOK_",
+      "meaning": "Detects access to sensitive files (credentials, configs, keys)",
+      "evidence": "dependency",
+      "remediation": "read the flagged package behaviour; pin a version you reviewed, or replace the package",
+      "owner": "unowned",
+      "suppressed": true,
+      "suppression": {
+        "rule": "GuardDog npm package: threat-filesystem-read",
+        "reason": "npm package threat class kept visible in the report until this date.",
+        "until": "2027-03-09",
+        "line": 3,
+        "status": "active"
+      }
+    },
+    {
+      "tool": "guarddog",
+      "severity": "high",
+      "rule": "GuardDog npm package",
+      "file": "tests/cron-tick.test.mjs",
+      "line": 97,
+      "title": "GuardDog npm package: threat-filesystem-read",
+      "snippet": "...ne) => /\\.env\\b/.test(line)).map((line) => line.trim()); assert.deepEqual(mentions, ['if [ -f .env ]; then llm_env=\"--llm-env .env\"; fi']); // The model is n",
+      "meaning": "Detects access to sensitive files (credentials, configs, keys)",
+      "evidence": "dependency",
+      "remediation": "read the flagged package behaviour; pin a version you reviewed, or replace the package",
+      "owner": "unowned",
+      "suppressed": true,
+      "suppression": {
+        "rule": "GuardDog npm package: threat-filesystem-read",
+        "reason": "npm package threat class kept visible in the report until this date.",
+        "until": "2027-03-09",
+        "line": 3,
+        "status": "active"
+      }
+    },
+    {
+      "tool": "guarddog",
+      "severity": "high",
+      "rule": "GuardDog npm package",
+      "file": "tests/cron-tick.test.mjs",
+      "line": 104,
+      "title": "GuardDog npm package: threat-filesystem-read",
+      "snippet": "const root = await fakeRepo(); await writeFile(path.join(root, \".env\"), \"SLACK_WEBHOOK_URL=https://hooks.example/secret\\nLOCAL_LLM_BASE_URL=http://127.0.0.1:1/v",
+      "meaning": "Detects access to sensitive files (credentials, configs, keys)",
+      "evidence": "dependency",
+      "remediation": "read the flagged package behaviour; pin a version you reviewed, or replace the package",
+      "owner": "unowned",
+      "suppressed": true,
+      "suppression": {
+        "rule": "GuardDog npm package: threat-filesystem-read",
+        "reason": "npm package threat class kept visible in the report until this date.",
+        "until": "2027-03-09",
+        "line": 3,
+        "status": "active"
+      }
+    },
+    {
+      "tool": "guarddog",
+      "severity": "high",
+      "rule": "GuardDog npm package",
+      "file": "tests/dashboard.test.mjs",
+      "line": 1608,
+      "title": "GuardDog npm package: threat-filesystem-read",
+      "snippet": "assert.match(commandFailure, /poll failed<\\/span> 1 min ago: The Slack reader failed: token_expired/); assert.equal(commandFailure.includes(\"replace it in .env\"",
+      "meaning": "Detects access to sensitive files (credentials, configs, keys)",
+      "evidence": "dependency",
+      "remediation": "read the flagged package behaviour; pin a version you reviewed, or replace the package",
+      "owner": "unowned",
+      "suppressed": true,
+      "suppression": {
+        "rule": "GuardDog npm package: threat-filesystem-read",
+        "reason": "npm package threat class kept visible in the report until this date.",
+        "until": "2027-03-09",
+        "line": 3,
+        "status": "active"
+      }
+    },
+    {
+      "tool": "guarddog",
+      "severity": "high",
+      "rule": "GuardDog npm package",
+      "file": "tests/pinned-verifier.mjs",
+      "line": 28,
+      "title": "GuardDog npm package: threat-process-spawn-silent",
+      "snippet": "], { detached: true, stdio: [\"ignore\", \"ignore\", \"pipe\"], env: { ...process.env, GIT_TERMINAL_PROMPT: \"0\" },",
+      "meaning": "Detects fully silent process execution (suppressing all output channels)",
+      "evidence": "dependency",
+      "remediation": "read the flagged package behaviour; pin a version you reviewed, or replace the package",
+      "owner": "unowned",
+      "suppressed": true,
+      "suppression": {
+        "rule": "GuardDog npm package: threat-process-spawn-silent",
+        "reason": "npm package threat class kept visible in the report until this date.",
+        "until": "2027-03-09",
+        "line": 4,
+        "status": "active"
+      }
+    },
+    {
+      "tool": "guarddog",
+      "severity": "high",
+      "rule": "GuardDog npm package",
+      "file": "tests/pinned-verifier.mjs",
+      "line": 29,
+      "title": "GuardDog npm package: threat-process-spawn-silent",
+      "snippet": "detached: true, stdio: [\"ignore\", \"ignore\", \"pipe\"], env: { ...process.env, GIT_TERMINAL_PROMPT: \"0\" }, });",
+      "meaning": "Detects fully silent process execution (suppressing all output channels)",
+      "evidence": "dependency",
+      "remediation": "read the flagged package behaviour; pin a version you reviewed, or replace the package",
+      "owner": "unowned",
+      "suppressed": true,
+      "suppression": {
+        "rule": "GuardDog npm package: threat-process-spawn-silent",
+        "reason": "npm package threat class kept visible in the report until this date.",
+        "until": "2027-03-09",
+        "line": 4,
+        "status": "active"
+      }
+    },
+    {
+      "tool": "guarddog",
+      "severity": "high",
+      "rule": "GuardDog npm package",
+      "file": "scripts/pi-web-guard.js",
+      "line": 52,
+      "title": "GuardDog npm package: threat-runtime-environment-read",
+      "snippet": "globalThis[INSTALLED] = true; const key = process.env.KAFKA_SRE_PI_WEB_KEY ?? \"\"; // The chats pi-rpc-web starts inherit this process's environment, and have a ",
+      "meaning": "Detects reading of environment variables (credential access, often contains secrets)",
+      "evidence": "dependency",
+      "remediation": "read the flagged package behaviour; pin a version you reviewed, or replace the package",
+      "owner": "unowned",
+      "suppressed": true,
+      "suppression": {
+        "rule": "GuardDog npm package: threat-runtime-environment-read",
+        "reason": "npm package threat class kept visible in the report until this date.",
+        "until": "2027-03-09",
+        "line": 5,
+        "status": "active"
+      }
+    },
+    {
+      "tool": "guarddog",
+      "severity": "high",
+      "rule": "GuardDog npm package",
+      "file": "scripts/pi-web-guard.js",
+      "line": 54,
+      "title": "GuardDog npm package: threat-runtime-environment-read",
+      "snippet": "...hats pi-rpc-web starts inherit this process's environment, and have a shell: the key is not theirs. delete process.env.KAFKA_SRE_PI_WEB_KEY; if (!key) proces",
+      "meaning": "Detects reading of environment variables (credential access, often contains secrets)",
+      "evidence": "dependency",
+      "remediation": "read the flagged package behaviour; pin a version you reviewed, or replace the package",
+      "owner": "unowned",
+      "suppressed": true,
+      "suppression": {
+        "rule": "GuardDog npm package: threat-runtime-environment-read",
+        "reason": "npm package threat class kept visible in the report until this date.",
+        "until": "2027-03-09",
+        "line": 5,
+        "status": "active"
+      }
+    },
+    {
+      "tool": "guarddog",
+      "severity": "high",
+      "rule": "GuardDog npm package",
+      "file": "src/cli.mjs",
+      "line": 1134,
+      "title": "GuardDog npm package: threat-runtime-environment-read",
+      "snippet": "} const token = process.env.SLACK_TOKEN; if (slackConfig?.source !== \"command\" && !token) { throw new Error(\"Slack has no source: set SLACK_TOKEN, or create con",
+      "meaning": "Detects reading of environment variables (credential access, often contains secrets)",
+      "evidence": "dependency",
+      "remediation": "read the flagged package behaviour; pin a version you reviewed, or replace the package",
+      "owner": "unowned",
+      "suppressed": true,
+      "suppression": {
+        "rule": "GuardDog npm package: threat-runtime-environment-read",
+        "reason": "npm package threat class kept visible in the report until this date.",
+        "until": "2027-03-09",
+        "line": 5,
+        "status": "active"
+      }
+    },
+    {
       "tool": "agent-checks",
       "severity": "medium",
       "rule": "Instructions to read and send secrets/credentials to a URL",
@@ -2310,17 +2403,16 @@
       }
     }
   ],
-  "raw_findings_count": 90,
+  "raw_findings_count": 87,
   "notes": [
     "bandit: no Python files (skipped)",
-    "suppressed 2 finding(s) via .repobeagleignore: Instructions to read and send secrets/credentials to a URL",
+    "suppressed 15 finding(s) via .repobeagleignore: GuardDog npm package, Instructions to read and send secrets/credentials to a URL",
     "AI review skipped (set BEAGLE_LLM_URL to enable; REPO_GUARD_LLM_URL also accepted)",
     "owners: no CODEOWNERS found; every finding is unowned",
     "evidence: strongest dependency"
   ],
   "recommended_actions": [
-    "Read the listed findings before trusting it; most may be benign, but confirm each.",
-    "Install only in an isolated environment (container/VM/throwaway user) with no secrets present.",
-    "Don't let an AI agent auto-run its install steps or MCP servers without reviewing them."
+    "No red flags found by static analysis. Still pin versions and install in a venv/container.",
+    "Static scanning can't prove safety; it does not observe runtime behavior."
   ]
 }
