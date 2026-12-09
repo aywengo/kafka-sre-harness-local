@@ -55,6 +55,8 @@ const LOCKED = [
   "memory supersede",
   "memory agent",
   "memory notes",
+  "memory recall",
+  "memory reindex",
   "memory notes archive",
   "memory notes restore",
   "memory notes promote",
@@ -518,6 +520,23 @@ const walkers = new Map([
     const result = await invoke(ctx, ["memory", "notes", "--memory", ctx.memory]);
     assert.equal(result.code, 0, result.stderr);
     assert.match(result.stdout, /sanity agent note/);
+  }],
+  ["memory recall", async (ctx) => {
+    // The index only reads memory that stays inside the repo, so this temporary
+    // directory is empty to recall. The walk still runs the command offline.
+    const result = await invoke(ctx, [
+      "memory", "recall", "--env", "demo", "--unframed", "--memory", ctx.memory, "sanity",
+    ]);
+    assert.equal(result.code, 0, result.stderr);
+    assert.equal(result.stdout, "No matching memory.\n");
+    assert.equal(result.calls, "");
+    assert.doesNotMatch(`${result.stdout}\n${result.stderr}`, /Cluster read:/);
+  }],
+  ["memory reindex", async (ctx) => {
+    const result = await invoke(ctx, ["memory", "reindex", "--memory", ctx.memory, "--outbox", ctx.outbox]);
+    assert.equal(result.code, 0, result.stderr);
+    assert.match(result.stdout, /^memory reindex: \d+ files, \d+ rows\n$/);
+    assert.equal(result.calls, "");
   }],
   ["memory notes archive", async (ctx) => {
     const dir = path.join(ctx.dir, "notes-archive");
