@@ -1,1 +1,5 @@
 Instructions to read and send secrets/credentials to a URL  # README.md explains example config files in prose, not a command the tool runs.  @2027-03-09
+GuardDog npm package: threat-filesystem-destruction  # npm package threat class kept visible in the report until this date.  @2027-03-09
+GuardDog npm package: threat-filesystem-read  # npm package threat class kept visible in the report until this date.  @2027-03-09
+GuardDog npm package: threat-process-spawn-silent  # npm package threat class kept visible in the report until this date.  @2027-03-09
+GuardDog npm package: threat-runtime-environment-read  # npm package threat class kept visible in the report until this date.  @2027-03-09
