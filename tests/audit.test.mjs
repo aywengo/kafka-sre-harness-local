@@ -106,7 +106,7 @@ function assertClosed(record) {
   assert.deepEqual(Object.keys(record.verifier), ["called", "reviewed", "tool", "verdict", "claim_status", "codes", "rules", "failure_mode"]);
   assert.deepEqual(Object.keys(record.service), ["pin_status", "release_tag", "stale"]);
   assert.deepEqual(Object.keys(record.judge), ["enabled", "called", "status", "verdict"]);
-  assert.deepEqual(record.ontology, { version: ONTOLOGY_PIN.version, bundle_digest: ONTOLOGY_PIN.bundle_digest });
+  assert.deepEqual(record.ontology, { version: ONTOLOGY_PIN.version, git_commit: ONTOLOGY_PIN.git_commit, bundle_digest: ONTOLOGY_PIN.bundle_digest });
   assert.equal(record.verifier_commit, VERIFIER_COMMIT);
   assert.ok(["approved", "rejected", "asked", "not-asked"].includes(record.operator.decision));
   assert.ok(Array.isArray(record.withheld) && Array.isArray(record.collectors));
@@ -163,7 +163,7 @@ test("a record has every field, in a fixed order, with the pinned versions", () 
       failure_mode: "timeout",
     },
     judge: { enabled: true, called: true, status: "warn", verdict: "warn" },
-    ontology: { version: "0.3.0", bundle_digest: ONTOLOGY_PIN.bundle_digest },
+    ontology: { version: "0.3.0", git_commit: ONTOLOGY_PIN.git_commit, bundle_digest: ONTOLOGY_PIN.bundle_digest },
     verifier_commit: "c24f6f5e7ecdb19789e5997e9824216c3ee01519",
     service: { pin_status: null, release_tag: null, stale: false },
     final_verdict: "block",

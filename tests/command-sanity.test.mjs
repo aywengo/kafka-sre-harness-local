@@ -1,0 +1,644 @@
+// Spawns every command printed by kafka-sre help. The example config, --no-llm,
+// and a temporary outbox and memory keep the walk offline. Deleting a command
+// from the help text fails this test until LOCKED and its walker change together.
+
+import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
+import { access, chmod, mkdir, mkdtemp, readFile, readdir, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import test from "node:test";
+import { fileURLToPath } from "node:url";
+
+const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+const EXAMPLE = "config/clusters.example.json";
+const SCHEDULES = "config/schedules.example.json";
+
+const REPORT_HEADINGS = [
+  "## What was reported",
+  "## Observed",
+  "## Findings",
+  "## Cited",
+  "## Hypothesis",
+  "## Not checked",
+  "## Model",
+];
+
+// The help synopsis, in the order the usage lines introduce each command.
+// `memory show` is the bare `memory` command. A later line that repeats a
+// command does not add a second walk.
+const LOCKED = [
+  "triage",
+  "health",
+  "loops",
+  "briefs export",
+  "journal",
+  "journal timeline",
+  "runbooks",
+  "tick",
+  "clusters",
+  "connect",
+  "slack",
+  "gate",
+  "propose",
+  "memory",
+  "memory brief",
+  "memory decisions",
+  "memory incidents",
+  "memory incident",
+  "memory flag",
+  "memory curate",
+  "memory accept",
+  "memory dismiss",
+  "memory lint",
+  "memory decision",
+  "memory supersede",
+  "memory agent",
+  "memory notes",
+  "memory recall",
+  "memory reindex",
+  "memory notes archive",
+  "memory notes restore",
+  "memory notes promote",
+  "dashboard",
+];
+
+function commandsFromHelp(text) {
+  const commands = [];
+  for (const raw of text.split("\n")) {
+    if (!raw.startsWith("  ") || raw.startsWith("   ")) continue;
+    const line = raw.trim();
+    const words = line.split(/\s+/);
+    if (words[0] === "memory" && words[1]?.startsWith("[")) {
+      const body = line.match(/\[([^\]]+)\]/);
+      assert.ok(body, line);
+      for (const part of body[1].split("|")) {
+        const name = part.trim();
+        commands.push(name === "show" ? "memory" : `memory ${name}`);
+      }
+      continue;
+    }
+    if (words[0] === "journal" && words[1] === "timeline") {
+      commands.push("journal timeline");
+      continue;
+    }
+    if (words[0] === "briefs" && words[1] === "export") {
+      commands.push("briefs export");
+      continue;
+    }
+    if (words[0] === "memory" && words[1] === "notes" && words[2] === "archive") {
+      for (const action of ["archive", "restore", "promote"]) {
+        if (line.includes(action)) commands.push(`memory notes ${action}`);
+      }
+      continue;
+    }
+    if (words[0] === "memory" && words[1] && !words[1].startsWith("-") && !words[1].startsWith("[")) {
+      commands.push(`memory ${words[1]}`);
+      continue;
+    }
+    commands.push(words[0]);
+  }
+  const seen = new Set();
+  return commands.filter((command) => {
+    if (seen.has(command)) return false;
+    seen.add(command);
+    return true;
+  });
+}
+
+function assertReportHeadings(stdout) {
+  const found = stdout.split("\n").filter((line) => REPORT_HEADINGS.includes(line));
+  assert.deepEqual(found, REPORT_HEADINGS);
+}
+
+function withPlaces(ctx, args) {
+  const split = args.indexOf("--");
+  const head = split === -1 ? [...args] : args.slice(0, split);
+  const tail = split === -1 ? [] : args.slice(split);
+  const present = new Set(head.filter((token) => token.startsWith("--")));
+  const notes = head[0] === "memory" && head[1] === "notes";
+  const add = [];
+  for (const [flag, value] of [
+    ["--outbox", ctx.outbox],
+    ["--memory", ctx.memory],
+    ["--audit", ctx.audit],
+    ...(notes ? [] : [["--state", ctx.state], ["--loop-state", ctx.loopState]]),
+    ["--lock", ctx.lock],
+  ]) {
+    if (!present.has(flag)) add.push(flag, value);
+  }
+  return [...head, ...add, ...tail];
+}
+
+function envFor(ctx) {
+  const env = { ...process.env };
+  delete env.SLACK_TOKEN;
+  delete env.SLACK_WEBHOOK_URL;
+  delete env.KAFKA_SRE_MEMORY;
+  env.PATH = `${ctx.bin}${path.delimiter}${env.PATH ?? ""}`;
+  env.SANITY_CALLS = ctx.calls;
+  env.KAFKA_SRE_AUDIT = ctx.audit;
+  env.KAFKA_SRE_VERIFIER_URL = "http://127.0.0.1:1";
+  env.KAFKA_SRE_VERIFIER_TIMEOUT_MS = "200";
+  env.GIT_TERMINAL_PROMPT = "0";
+  return env;
+}
+
+function spawnCli(args, env, timeoutMs) {
+  const child = spawn(process.execPath, ["src/cli.mjs", ...args], { cwd: root, env });
+  let stdout = "";
+  let stderr = "";
+  child.stdout.setEncoding("utf8");
+  child.stderr.setEncoding("utf8");
+  child.stdout.on("data", (chunk) => { stdout += chunk; });
+  child.stderr.on("data", (chunk) => { stderr += chunk; });
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => {
+      child.kill("SIGKILL");
+      reject(new Error(`timeout ${args.join(" ")}\n${stdout}\n${stderr}`));
+    }, timeoutMs);
+    child.on("close", (code) => {
+      clearTimeout(timer);
+      resolve({ code, stdout, stderr });
+    });
+  });
+}
+
+async function invoke(ctx, args, { timeoutMs = 30000, places = true } = {}) {
+  await writeFile(ctx.calls, "");
+  const result = await spawnCli(places ? withPlaces(ctx, args) : args, envFor(ctx), timeoutMs);
+  result.calls = await readFile(ctx.calls, "utf8");
+  return result;
+}
+
+async function makeContext() {
+  const dir = await mkdtemp(path.join(tmpdir(), "kafka-sre-sanity-"));
+  const bin = path.join(dir, "bin");
+  const outbox = await mkdtemp(path.join(tmpdir(), "kafka-sre-outbox-"));
+  const memory = await mkdtemp(path.join(tmpdir(), "kafka-sre-memory-"));
+  const audit = await mkdtemp(path.join(tmpdir(), "kafka-sre-audit-"));
+  const stateDir = await mkdtemp(path.join(tmpdir(), "kafka-sre-state-"));
+  const loopDir = await mkdtemp(path.join(tmpdir(), "kafka-sre-loops-"));
+  const lockDir = await mkdtemp(path.join(tmpdir(), "kafka-sre-lock-"));
+  await mkdir(bin);
+  await mkdir(path.join(dir, "empty-runbooks"));
+  const curateMemory = await mkdtemp(path.join(tmpdir(), "kafka-sre-curate-"));
+  const script = `#!/bin/sh
+printf '%s\\n' "$(basename "$0") $*" >> "$SANITY_CALLS"
+name=$(basename "$0")
+if [ "$name" = "kubectl" ]; then
+  printf '%s\\n' '{"apiVersion":"v1","kind":"List","items":[]}'
+  exit 0
+fi
+exit 1
+`;
+  for (const name of ["kubectl", "gcloud", "oc", "helm"]) {
+    const file = path.join(bin, name);
+    await writeFile(file, script);
+    await chmod(file, 0o755);
+  }
+  return {
+    dir,
+    bin,
+    calls: path.join(dir, "calls.log"),
+    outbox,
+    memory,
+    audit,
+    emptyRunbooks: path.join(dir, "empty-runbooks"),
+    curateMemory,
+    state: path.join(stateDir, "schedules.json"),
+    loopState: path.join(loopDir, "loops.json"),
+    lock: path.join(lockDir, "loop.lock"),
+    decisionId: "",
+  };
+}
+
+function noteId(stdout) {
+  const found = /^([0-9a-f]{10})  /m.exec(stdout);
+  assert.ok(found, stdout);
+  return found[1];
+}
+
+async function absent(file) {
+  await assert.rejects(() => access(file), (error) => error.code === "ENOENT");
+}
+
+const walkers = new Map([
+  ["triage", async (ctx) => {
+    const result = await invoke(ctx, [
+      "triage", "--file", "incidents/example-lag.json", "--config", EXAMPLE,
+      "--no-llm", "--outbox", ctx.outbox, "--memory", ctx.memory, "--lock", ctx.lock,
+    ]);
+    assert.equal(result.code, 0, result.stderr);
+    assertReportHeadings(result.stdout);
+    assert.match(result.stdout, /Cluster read: fixture/);
+    assert.match(result.stdout, /Consumer lag was not read\. This harness does not run kafka-consumer-groups\./);
+    assert.doesNotMatch(result.stdout, /lag(?:uage)?\s*(?:of|is|=|:)\s*\d+/i);
+    assert.equal(result.stdout.includes("SHOULD_NOT_APPEAR"), false);
+    assert.equal(result.calls, "");
+  }],
+  ["health", async (ctx) => {
+    const result = await invoke(ctx, [
+      "health", "--cluster", "demo", "--config", EXAMPLE, "--deliver", "local",
+      "--no-llm", "--max-retries", "0", "--outbox", ctx.outbox, "--memory", ctx.memory, "--lock", ctx.lock,
+    ]);
+    assert.equal(result.code, 0, result.stderr);
+    assertReportHeadings(result.stdout);
+    assert.match(result.calls, /^kubectl /m);
+  }],
+  ["loops", async (ctx) => {
+    const result = await invoke(ctx, [
+      "loops", "--schedules", SCHEDULES, "--config", EXAMPLE,
+      "--state", ctx.state, "--loop-state", ctx.loopState,
+    ]);
+    assert.equal(result.code, 0, result.stderr);
+    assert.match(result.stdout, /demo-health/);
+    assert.equal(result.calls, "");
+  }],
+  ["briefs export", async (ctx) => {
+    const result = await invoke(ctx, [
+      "briefs", "export", "--outbox", ctx.outbox, "--state", ctx.state, "--memory", ctx.memory,
+    ]);
+    assert.equal(result.code, 0, result.stderr);
+    assert.match(result.stdout, /\(no briefings are kept\)/);
+  }],
+  ["journal", async (ctx) => {
+    const result = await invoke(ctx, [
+      "journal", "--day", "2026-12-08", "--no-llm", "--config", EXAMPLE,
+      "--outbox", ctx.outbox, "--memory", ctx.memory,
+    ]);
+    assert.equal(result.code, 0, result.stderr);
+    assert.match(result.stdout, /journal/);
+  }],
+  ["journal timeline", async (ctx) => {
+    const result = await invoke(ctx, [
+      "journal", "timeline", "--since", "6h", "--memory", ctx.memory, "--outbox", ctx.outbox,
+    ]);
+    assert.equal(result.code, 0, result.stderr);
+    assert.equal(result.calls, "");
+    assert.doesNotMatch(`${result.stdout}\n${result.stderr}`, /Cluster read:/);
+  }],
+  ["runbooks", async (ctx) => {
+    const result = await invoke(ctx, [
+      "runbooks", "--dir", ctx.emptyRunbooks, "--examples", "examples/runbooks",
+    ]);
+    assert.equal(result.code, 0, result.stderr);
+    assert.notEqual(result.stdout.trim(), "");
+    assert.doesNotMatch(result.stdout, /\(no runbooks\)/);
+    assert.equal(result.calls, "");
+  }],
+  ["tick", async (ctx) => {
+    const result = await invoke(ctx, [
+      "tick", "--schedules", SCHEDULES, "--config", EXAMPLE, "--state", ctx.state,
+      "--loop-state", ctx.loopState, "--no-llm", "--max-retries", "0",
+      "--outbox", ctx.outbox, "--memory", ctx.memory, "--lock", ctx.lock,
+    ], { timeoutMs: 60000 });
+    assert.ok(result.code === 0 || result.code === 1, result.stderr);
+    assert.match(result.calls, /^kubectl /m);
+  }],
+  ["clusters", async (ctx) => {
+    const result = await invoke(ctx, ["clusters", "--config", EXAMPLE]);
+    assert.equal(result.code, 0, result.stderr);
+    assert.match(result.stdout, /^lab\t/m);
+    assert.match(result.stdout, /^demo\t/m);
+    assert.match(result.stdout, /^prod\t/m);
+  }],
+  ["connect", async (ctx) => {
+    // The example file's prod command is not installed. The walk keeps every
+    // other field and points connect at a process argv, including text a shell
+    // would expand.
+    const example = JSON.parse(await readFile(path.join(root, EXAMPLE), "utf8"));
+    const prod = example.environments.find((item) => item.name === "prod");
+    const probe = path.join(ctx.dir, "argv-probe.mjs");
+    const recorded = path.join(ctx.dir, "connect-argv.json");
+    const sideEffect = path.join(ctx.dir, "shell-touched");
+    const literal = `$(touch ${sideEffect})`;
+    await writeFile(probe, [
+      "import { writeFileSync } from 'node:fs';",
+      "writeFileSync(process.argv[2], JSON.stringify(process.argv.slice(3)));",
+      "",
+    ].join("\n"));
+    prod.connect = {
+      command: process.execPath,
+      args: [probe, recorded, "star-*", "a;b", literal],
+    };
+    const configPath = path.join(ctx.dir, "clusters.json");
+    await writeFile(configPath, JSON.stringify(example));
+    const result = await invoke(ctx, [
+      "connect", "--cluster", "prod", "--config", configPath, "--lock", ctx.lock,
+    ]);
+    assert.equal(result.code, 0, result.stderr);
+    assert.deepEqual(JSON.parse(await readFile(recorded, "utf8")), ["star-*", "a;b", literal]);
+    await absent(sideEffect);
+  }],
+  ["slack", async (ctx) => {
+    const result = await invoke(ctx, [
+      "slack", "--config", EXAMPLE, "--slack-config", path.join(ctx.dir, "no-slack.json"),
+      "--state", path.join(ctx.dir, "slack-state.json"), "--no-llm", "--outbox", ctx.outbox,
+    ]);
+    assert.equal(result.code, 1);
+    assert.match(result.stderr, /Slack has no source: set SLACK_TOKEN, or create config\/slack\.json/);
+    await absent(path.join(ctx.dir, "slack-state.json"));
+  }],
+  ["gate", async (ctx) => {
+    const result = await invoke(ctx, [
+      "gate", "--config", EXAMPLE, "--",
+      "kubectl", "--context", "kind-lab", "-n", "kafka", "delete", "pod", "lab-broker-0",
+    ]);
+    assert.match(result.stdout, /^(allow|ask|deny|redirect|block):/);
+    const word = result.stdout.split(":")[0];
+    assert.equal(result.code, word === "allow" ? 0 : 1);
+    assert.equal(result.calls, "");
+  }],
+  ["propose", async (ctx) => {
+    const file = path.join(ctx.dir, "topic.yaml");
+    await writeFile(file, [
+      "apiVersion: kafka.strimzi.io/v1beta2",
+      "kind: KafkaTopic",
+      "metadata:",
+      "  name: orders",
+      "  namespace: kafka",
+      "  labels:",
+      "    strimzi.io/cluster: demo",
+      "spec:",
+      "  partitions: 3",
+      "  replicas: 3",
+      "  config:",
+      '    retention.ms: "86400000"',
+      "",
+    ].join("\n"));
+    const result = await invoke(ctx, ["propose", "--cluster", "demo", "--file", file, "--config", EXAMPLE]);
+    assert.equal(result.code, 1, `${result.stdout}\n${result.stderr}`);
+    assert.match(result.stdout, /^block\b/);
+    assert.match(`${result.stdout}\n${result.stderr}`, /verifier/i);
+    assert.equal(`${result.stdout}\n${result.stderr}`.includes("8765"), false);
+  }],
+  ["memory", async (ctx) => {
+    const result = await invoke(ctx, ["memory", "--memory", ctx.memory]);
+    assert.equal(result.code, 0, result.stderr);
+  }],
+  ["memory brief", async (ctx) => {
+    const temp = path.join(ctx.dir, "brief-temp");
+    const other = path.join(ctx.dir, "brief-other");
+    await mkdir(temp);
+    await mkdir(other);
+    const marker = "SANITY-TEMP-MARKER-35";
+    const poison = "SANITY-OTHER-MARKER-35";
+    const planted = await invoke(ctx, ["memory", "agent", "--add", marker, "--memory", temp]);
+    assert.equal(planted.code, 0, planted.stderr);
+    const otherNote = await invoke(ctx, ["memory", "agent", "--add", poison, "--memory", other]);
+    assert.equal(otherNote.code, 0, otherNote.stderr);
+    const result = await invoke(ctx, ["memory", "brief", "--all-envs", "--memory", temp]);
+    assert.equal(result.code, 0, result.stderr);
+    assert.match(result.stdout, /SANITY-TEMP-MARKER-35/);
+    assert.equal(result.stdout.includes(poison), false);
+    const swapped = await invoke(ctx, ["memory", "brief", "--all-envs", "--memory", other]);
+    assert.equal(swapped.code, 0, swapped.stderr);
+    assert.match(swapped.stdout, /SANITY-OTHER-MARKER-35/);
+    assert.equal(swapped.stdout.includes(marker), false);
+  }],
+  ["memory decisions", async (ctx) => {
+    const result = await invoke(ctx, ["memory", "decisions", "--memory", ctx.memory]);
+    assert.equal(result.code, 0, result.stderr);
+  }],
+  ["memory incidents", async (ctx) => {
+    const result = await invoke(ctx, ["memory", "incidents", "--memory", ctx.memory]);
+    assert.equal(result.code, 0, result.stderr);
+    assert.equal(result.calls, "");
+  }],
+  ["memory incident", async (ctx) => {
+    const result = await invoke(ctx, [
+      "memory", "incident", "record",
+      "--id", "inc_sanity.01",
+      "--env", "lab",
+      "--root-cause", "Broker disk filled.",
+      "--memory", ctx.memory,
+    ]);
+    assert.equal(result.code, 0, result.stderr);
+    assert.match(result.stdout, /inc_sanity\.01/);
+    assert.equal(result.calls, "");
+    const listed = await invoke(ctx, ["memory", "incidents", "--env", "lab", "--memory", ctx.memory]);
+    assert.equal(listed.code, 0, listed.stderr);
+    assert.match(listed.stdout, /inc_sanity\.01/);
+    assert.equal(listed.calls, "");
+  }],
+  ["memory flag", async (ctx) => {
+    const result = await invoke(ctx, [
+      "memory", "flag", "--kind", "gap", "--title", "sanity gap", "--detail", "offline walk",
+      "--memory", ctx.memory,
+    ]);
+    assert.equal(result.code, 0, result.stderr);
+    assert.match(result.stdout, /gap: sanity gap/);
+  }],
+  ["memory curate", async (ctx) => {
+    const flagged = await invoke(ctx, [
+      "memory", "flag", "--kind", "gap", "--title", "curate offline",
+      "--detail", "```properties\nretention.ms=86400000\n```",
+      "--memory", ctx.curateMemory,
+    ]);
+    assert.equal(flagged.code, 0, flagged.stderr);
+    const result = await invoke(ctx, ["memory", "curate", "--no-llm", "--memory", ctx.curateMemory]);
+    assert.equal(result.code, 0, result.stderr);
+    const proposals = path.join(ctx.curateMemory, "proposals");
+    const names = (await readdir(proposals)).filter((name) => name.endsWith(".md"));
+    assert.equal(names.length, 1);
+    const draft = await readFile(path.join(proposals, names[0]), "utf8");
+    assert.match(draft, /^Status: DRAFT/m);
+    assert.match(draft, /## Verifier findings/);
+    assert.match(draft, /unreachable|could not be reached/i);
+    await absent(path.join(root, "skills", "curate-offline", "SKILL.md"));
+  }],
+  ["memory accept", async (ctx) => {
+    const dir = await mkdtemp(path.join(tmpdir(), "kafka-sre-accept-"));
+    await mkdir(path.join(dir, "proposals"));
+    await writeFile(path.join(dir, "proposals", "walk-offline.md"), [
+      "---",
+      "name: walk-offline",
+      "description: When the sanity walk checks a verifier that is not running.",
+      "---",
+      "",
+      "# walk-offline",
+      "",
+      "Target: skills/walk-offline",
+      "",
+      "## Steps",
+      "",
+      "1. Read the broker list.",
+      "",
+      "```properties",
+      "retention.ms=86400000",
+      "```",
+      "",
+    ].join("\n"));
+    const result = await invoke(ctx, ["memory", "accept", "walk-offline", "--memory", dir]);
+    assert.equal(result.code, 1, result.stderr);
+    assert.match(result.stderr, /verifier is unreachable/i);
+    await absent(path.join(root, "skills", "walk-offline", "SKILL.md"));
+  }],
+  ["memory dismiss", async (ctx) => {
+    const result = await invoke(ctx, ["memory", "dismiss", "--memory", ctx.memory]);
+    assert.equal(result.code, 1);
+    assert.match(result.stderr, /memory dismiss needs a flag or proposal id/);
+  }],
+  ["memory lint", async (ctx) => {
+    const dir = await mkdtemp(path.join(tmpdir(), "kafka-sre-lint-"));
+    await mkdir(path.join(dir, "proposals"));
+    await writeFile(path.join(dir, "proposals", "pending-lint.md"), "```properties\nretention.ms=86400000\n```\n");
+    const result = await invoke(ctx, ["memory", "lint", "--memory", dir], { timeoutMs: 60000 });
+    assert.equal(result.code, 2, `${result.stdout}\n${result.stderr}`);
+    assert.match(result.stdout, /unreachable/);
+    assert.equal(result.calls, "");
+  }],
+  ["memory decision", async (ctx) => {
+    const result = await invoke(ctx, [
+      "memory", "decision", "--topic", "infra", "--title", "sanity decision",
+      "--decision", "Keep the walk offline.", "--because", "The sanity test must not touch a cluster.",
+      "--environment", "demo", "--memory", ctx.memory,
+    ]);
+    assert.equal(result.code, 0, result.stderr);
+    const found = /^(DEC-\d{4}-\d+)\s/.exec(result.stdout);
+    assert.ok(found, result.stdout);
+    ctx.decisionId = found[1];
+  }],
+  ["memory supersede", async (ctx) => {
+    assert.ok(ctx.decisionId, "memory decision did not record an id");
+    const result = await invoke(ctx, [
+      "memory", "supersede", ctx.decisionId, "--decision", "Still offline.",
+      "--because", "The walk stays local.", "--memory", ctx.memory,
+    ]);
+    assert.equal(result.code, 0, result.stderr);
+    assert.match(result.stdout, new RegExp(`supersedes ${ctx.decisionId}`));
+  }],
+  ["memory agent", async (ctx) => {
+    const result = await invoke(ctx, [
+      "memory", "agent", "--add", "sanity agent note", "--days", "2", "--memory", ctx.memory,
+    ]);
+    assert.equal(result.code, 0, result.stderr);
+    assert.match(result.stdout, /agent: written/);
+  }],
+  ["memory notes", async (ctx) => {
+    const result = await invoke(ctx, ["memory", "notes", "--memory", ctx.memory]);
+    assert.equal(result.code, 0, result.stderr);
+    assert.match(result.stdout, /sanity agent note/);
+  }],
+  ["memory recall", async (ctx) => {
+    // The index only reads memory that stays inside the repo, so this temporary
+    // directory is empty to recall. The walk still runs the command offline.
+    const result = await invoke(ctx, [
+      "memory", "recall", "--env", "demo", "--unframed", "--memory", ctx.memory, "sanity",
+    ]);
+    assert.equal(result.code, 0, result.stderr);
+    assert.equal(result.stdout, "No matching memory.\n");
+    assert.equal(result.calls, "");
+    assert.doesNotMatch(`${result.stdout}\n${result.stderr}`, /Cluster read:/);
+  }],
+  ["memory reindex", async (ctx) => {
+    const result = await invoke(ctx, ["memory", "reindex", "--memory", ctx.memory, "--outbox", ctx.outbox]);
+    assert.equal(result.code, 0, result.stderr);
+    assert.match(result.stdout, /^memory reindex: \d+ files, \d+ rows\n$/);
+    assert.equal(result.calls, "");
+  }],
+  ["memory notes archive", async (ctx) => {
+    const dir = path.join(ctx.dir, "notes-archive");
+    await mkdir(dir);
+    const added = await invoke(ctx, ["memory", "agent", "--add", "archive this note", "--memory", dir]);
+    assert.equal(added.code, 0, added.stderr);
+    const listed = await invoke(ctx, ["memory", "notes", "--memory", dir]);
+    const id = noteId(listed.stdout);
+    const result = await invoke(ctx, ["memory", "notes", "archive", id, "--reason", "sanity", "--memory", dir]);
+    assert.equal(result.code, 0, result.stderr);
+    assert.match(result.stdout, new RegExp(`^archived ${id}$`, "m"));
+  }],
+  ["memory notes restore", async (ctx) => {
+    const dir = path.join(ctx.dir, "notes-restore");
+    await mkdir(dir);
+    const added = await invoke(ctx, ["memory", "agent", "--add", "restore this note", "--memory", dir]);
+    assert.equal(added.code, 0, added.stderr);
+    const listed = await invoke(ctx, ["memory", "notes", "--memory", dir]);
+    const id = noteId(listed.stdout);
+    const archived = await invoke(ctx, ["memory", "notes", "archive", id, "--memory", dir]);
+    assert.equal(archived.code, 0, archived.stderr);
+    const result = await invoke(ctx, ["memory", "notes", "restore", id, "--memory", dir]);
+    assert.equal(result.code, 0, result.stderr);
+    assert.match(result.stdout, new RegExp(`^restored ${id}, with no end date$`, "m"));
+  }],
+  ["memory notes promote", async (ctx) => {
+    const dir = path.join(ctx.dir, "notes-promote");
+    await mkdir(dir);
+    const added = await invoke(ctx, ["memory", "agent", "--add", "Promote this note into a decision.", "--memory", dir]);
+    assert.equal(added.code, 0, added.stderr);
+    const listed = await invoke(ctx, ["memory", "notes", "--memory", dir]);
+    const id = noteId(listed.stdout);
+    const result = await invoke(ctx, [
+      "memory", "notes", "promote", id, "--to", "decision", "--topic", "operations",
+      "--because", "The sanity walk recorded it.", "--memory", dir,
+    ]);
+    assert.equal(result.code, 0, result.stderr);
+    assert.match(result.stdout, new RegExp(`^promoted ${id} to decision:`));
+  }],
+  ["dashboard", async (ctx) => {
+    await writeFile(ctx.calls, "");
+    const child = spawn(process.execPath, withPlaces(ctx, [
+      "src/cli.mjs", "dashboard", "--port", "0", "--config", EXAMPLE,
+    ]), { cwd: root, env: envFor(ctx), stdio: ["ignore", "pipe", "pipe"] });
+    let stderr = "";
+    let stdout = "";
+    child.stdout.setEncoding("utf8");
+    child.stderr.setEncoding("utf8");
+    child.stdout.on("data", (chunk) => { stdout += chunk; });
+    let settled = false;
+    try {
+      await new Promise((resolve, reject) => {
+        const timer = setTimeout(() => {
+          if (settled) return;
+          settled = true;
+          reject(new Error(`dashboard did not listen\n${stderr}\n${stdout}`));
+        }, 20000);
+        const finish = (error) => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          if (error) reject(error);
+          else resolve();
+        };
+        child.stderr.on("data", (chunk) => {
+          stderr += chunk;
+          if (stderr.includes("dashboard: http://127.0.0.1:")) finish();
+        });
+        child.once("exit", (code) => {
+          finish(new Error(`dashboard exited ${code} before listening\n${stderr}\n${stdout}`));
+        });
+      });
+    } finally {
+      if (child.exitCode === null && child.signalCode === null) child.kill("SIGTERM");
+      await new Promise((resolve) => {
+        if (child.exitCode !== null || child.signalCode !== null) {
+          resolve();
+          return;
+        }
+        const timer = setTimeout(() => {
+          child.kill("SIGKILL");
+          resolve();
+        }, 4000);
+        child.once("close", () => {
+          clearTimeout(timer);
+          resolve();
+        });
+      });
+    }
+    assert.match(stderr, /dashboard: http:\/\/127\.0\.0\.1:\d+\//);
+  }],
+]);
+
+test("help walks every command offline", { timeout: 180000 }, async () => {
+  assert.deepEqual([...walkers.keys()], LOCKED);
+  const ctx = await makeContext();
+  const bare = await invoke(ctx, [], { places: false });
+  const named = await invoke(ctx, ["help"], { places: false });
+  assert.equal(bare.code, 0, bare.stderr);
+  assert.equal(named.code, 0, named.stderr);
+  const parsed = commandsFromHelp(bare.stdout);
+  assert.deepEqual(commandsFromHelp(named.stdout), parsed);
+  assert.deepEqual(parsed, LOCKED);
+  for (const command of LOCKED) await walkers.get(command)(ctx);
+});
