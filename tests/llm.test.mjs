@@ -235,7 +235,8 @@ test("the Messages API is spoken as itself: its path, its key header, its body a
   assert.equal(call.init.headers["x-api-key"], "sk-ant-x");
   assert.equal(call.init.headers["anthropic-version"], ANTHROPIC_VERSION);
   assert.equal("authorization" in call.init.headers, false, "no bearer header on this API");
-  assert.deepEqual(call.body, { model: "claude-sonnet-5-5", temperature: 0, max_tokens: 300, system: "Be brief.", messages: [{ role: "user", content: "Kafka demo Ready=False" }] });
+  assert.deepEqual(call.body, { model: "claude-sonnet-5-5", max_tokens: 300, system: "Be brief.", messages: [{ role: "user", content: "Kafka demo Ready=False" }] });
+  assert.equal("temperature" in call.body, false);
   assert.equal("tools" in call.body, false, "one question, no tools");
 
   // A base URL that already ends in /v1 gives the same path, and no key sends no key header.
@@ -249,6 +250,34 @@ test("the Messages API is spoken as itself: its path, its key header, its body a
   const unknown = await summarize("x", { ...options, api: "gemini" });
   assert.equal(unknown.used, false);
   assert.match(unknown.reason, /Unknown model API "gemini"/);
+});
+
+test("the Messages API omits temperature unless the caller set it, and an OpenAI call stays at 0", async () => {
+  const sent = [];
+  const anthropicFetch = async (_url, init) => {
+    sent.push(JSON.parse(init.body));
+    return { ok: true, json: async () => ({ content: [{ type: "text", text: "ok" }] }) };
+  };
+  const anthropic = { api: "anthropic", baseUrl: "http://127.0.0.1:1/v1", fetchImpl: anthropicFetch };
+
+  await summarize("facts", anthropic);
+  assert.equal("temperature" in sent[0], false);
+
+  await summarize("facts", { ...anthropic, temperature: 0 });
+  assert.equal("temperature" in sent[1], true);
+  assert.equal(sent[1].temperature, 0);
+
+  await summarize("facts", { ...anthropic, temperature: 0.2 });
+  assert.equal(sent[2].temperature, 0.2);
+
+  await summarize("facts", {
+    baseUrl: "http://127.0.0.1:1/v1",
+    fetchImpl: async (_url, init) => {
+      sent.push(JSON.parse(init.body));
+      return { ok: true, json: async () => ({ choices: [{ message: { content: "ok" } }] }) };
+    },
+  });
+  assert.equal(sent[3].temperature, 0);
 });
 
 test("a hosted Messages API endpoint is still refused unless that model says it may leave this machine", async () => {
