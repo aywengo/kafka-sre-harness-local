@@ -160,11 +160,19 @@ async function completeOne(packet, options) {
   if (!APIS.includes(api)) return { used: false, text: "", reason: `Unknown model API "${api}". Use one of: ${APIS.join(", ")}.`, providerError: false };
   const request = modelRequest(api, root, apiKey, "chat");
   const maxTokens = options.maxTokens ?? 600;
+  // The Messages API gets no temperature unless the caller set one. An explicit
+  // 0 is sent. OpenAI-compatible calls, including local oMLX and vLLM, stay at 0.
   const payload = api === "anthropic"
-    ? { model, temperature: 0, max_tokens: maxTokens, system: systemPrompt, messages: [{ role: "user", content: packet }] }
+    ? {
+      model,
+      ...(options.temperature !== undefined ? { temperature: options.temperature } : {}),
+      max_tokens: maxTokens,
+      system: systemPrompt,
+      messages: [{ role: "user", content: packet }],
+    }
     : {
       model,
-      temperature: 0,
+      temperature: options.temperature ?? 0,
       max_tokens: maxTokens,
       ...(options.chatTemplateKwargs ? { chat_template_kwargs: options.chatTemplateKwargs } : {}),
       messages: [{ role: "system", content: systemPrompt }, { role: "user", content: packet }],
