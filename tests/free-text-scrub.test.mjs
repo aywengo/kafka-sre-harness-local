@@ -6,7 +6,7 @@ import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 import { loadJson } from "../src/clusters.mjs";
-import { appendAction, redactSecrets } from "../src/memory.mjs";
+import { addAgentNote, appendAction, redactSecrets } from "../src/memory.mjs";
 import { collectCluster, rootCauseOf, summarizeEvents, summarizeKafka, summarizeKafkaConnect, summarizeKafkaConnector } from "../src/k8s.mjs";
 import { holdsCredentialFlag, scrubText } from "../src/scrub.mjs";
 import { triage } from "../src/triage.mjs";
@@ -144,6 +144,14 @@ test("the scrub and the flag check stay fast on hostile text of 100,000 characte
     "many userinfo starts": "://a:".repeat(n / 5),
     "a long flag name": "--" + "a-token".repeat(n / 7),
     "many flags": "--token ".repeat(n / 8),
+    "many sk- starts": `${"sk"}-`.repeat(n / 3),
+    "many sk-ant- starts": `${"sk"}-${"ant"}-`.repeat(n / 7),
+    "sk- and a run that ends in _": `${"sk"}-${"a".repeat(n)}_`,
+    "sk-ant- and a run of dashes": `${"sk"}-${"ant"}-${"-".repeat(n)}`,
+    "many AKIA starts": `${"AK"}${"IA"}`.repeat(n / 4),
+    "many gh starts": `${"gh"}${"p"}_`.repeat(n / 4),
+    "gh and a run that ends in _": `${"gh"}${"p"}_${"a".repeat(n)}_`,
+    "github_pat_ and a run of _": `${"github"}${"_pat"}_${"_".repeat(n)}-`,
   };
   for (const [name, text] of Object.entries(inputs)) {
     for (const [fn, run] of [["scrubText", scrubText], ["holdsCredentialFlag", holdsCredentialFlag]]) {
@@ -329,5 +337,110 @@ test("max-tokens and tokens are not credential flags, and camelCase token and se
   for (const text of ["--tokenFile abc", "--secretKey abc"]) {
     assert.equal(holdsCredentialFlag(text), true, text);
     assert.equal(scrubText(text), text.replace("abc", "[redacted]"), text);
+  }
+});
+
+// Synthetic values in the shape of a bare credential. Each is put together at
+// run time, so no file in the repository holds one whole.
+const GH_FORMS = ["p", "o", "u", "s", "r"].map((kind, i) => `${"gh"}${kind}_${"ABCDE"[i].repeat(36)}`);
+const GH_FINE = `${"github"}${"_pat"}_${"F".repeat(22)}_${"g".repeat(40)}`;
+const AWS_LONG = `${"AK"}${"IA"}${"2".repeat(16)}`;
+const AWS_SHORT = `${"AS"}${"IA"}${"7".repeat(16)}`;
+const SK_ANT = `${"sk"}-${"ant"}-api03-${"h".repeat(28)}`;
+const SK_PROJ = `${"sk"}-${"proj"}-${"J".repeat(28)}`;
+const SK_PLAIN = `${"sk"}-${"K".repeat(24)}`;
+const BARE = [...GH_FORMS, GH_FINE, AWS_LONG, AWS_SHORT, SK_ANT, SK_PROJ, SK_PLAIN];
+
+test("a bare GitHub token, AWS access key ID or sk- API key is redacted, and the text around it is kept", () => {
+  assert.equal(BARE.length, 11);
+  for (const value of BARE) {
+    for (const run of [redactSecrets, scrubText]) {
+      assert.equal(run(value), "[redacted]", run.name);
+      assert.equal(run(`pushed with ${value} to origin`), "pushed with [redacted] to origin", run.name);
+      assert.equal(run(`(${value}), then demo-kafka-0.`), "([redacted]), then demo-kafka-0.", run.name);
+      assert.equal(run(`first\n${value}\nlast`), "first\n[redacted]\nlast", run.name);
+    }
+  }
+  const all = `seen: ${BARE.join(" ")} end`;
+  assert.equal(redactSecrets(all), `seen: ${BARE.map(() => "[redacted]").join(" ")} end`);
+  assert.equal(scrubText(all), redactSecrets(all));
+});
+
+test("a bare token in a flag, a URL, a header or a pair keeps the format those had before", () => {
+  for (const value of BARE) {
+    for (const run of [redactSecrets, scrubText]) {
+      assert.equal(run(`kubectl --token ${value} get pods`), "kubectl --token [redacted] get pods", run.name);
+      assert.equal(run(`kubectl --token=${value} get pods`), "kubectl --token=[redacted] get pods", run.name);
+      assert.equal(run(`pull https://user:${value}@registry.example.com/path failed`), "pull https://[redacted]@registry.example.com/path failed", run.name);
+    }
+    assert.equal(scrubText(`Authorization: Bearer ${value}`), "Authorization: [redacted]");
+    assert.equal(scrubText(`curl -H "Bearer ${value}" x`), 'curl -H "Bearer [redacted]" x');
+    assert.equal(scrubText(`password=${value} next`), "password=[redacted] next");
+    assert.equal(scrubText(`api_key=${value} next`), "api_key=[redacted] next");
+    assert.equal(scrubText(`api_key: "${value}" next`), "api_key: [redacted] next");
+    assert.equal(scrubText(`AWS_ACCESS_KEY_ID=${value} next`), "AWS_ACCESS_KEY_ID=[redacted] next");
+  }
+});
+
+test("ordinary names, ids, digests and short strings are not taken for a bare token", () => {
+  const digest = `sha256:${"0ded8a9b".repeat(8)}`;
+  const harmless = [
+    "demo-kafka-0",
+    "strimzi-cluster-operator-v0.45.0",
+    `cor_${"01J9ABCDEF"}${"1234567890"}`,
+    "inc_20261212_001",
+    digest,
+    "task-config-rebalance",
+    "sk-short",
+    "AKIA123",
+    "ghp_short",
+    "my-cluster-kafka-bootstrap.kafka.svc:9092",
+    `${"desk"}-${"b".repeat(24)}`,
+    `${"task"}-${"a".repeat(24)}`,
+    `${"x"}${GH_FORMS[0]}`,
+    `${AWS_LONG}9`,
+    `${"AK"}${"IA"}${"a".repeat(16)}`,
+    `${"gh"}${"x"}_${"A".repeat(36)}`,
+    `${"sk"}-${"K".repeat(19)}`,
+    "Pod demo-kafka-0 in namespace kafka is CrashLoopBackOff, restarts: 12",
+    "KafkaRebalance my-rebalance is ProposalReady",
+  ];
+  assert.equal(digest.length, 71);
+  for (const text of harmless) {
+    assert.equal(redactSecrets(text), text, text);
+    assert.equal(scrubText(text), text, text);
+    assert.equal(scrubText(`see ${text} now`), `see ${text} now`, text);
+  }
+});
+
+test("an agent note keeps no bare token, from addAgentNote or from memory agent --add", async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), "ksre-note-scrub-"));
+  try {
+    const memory = path.join(dir, "memory");
+    await addAgentNote(memory, `Direct note. The runner used ${BARE.join(" and ")} on demo-kafka-0.`, new Date("2026-12-12T08:00:00Z"));
+    const result = await new Promise((resolve) => {
+      const child = spawn(process.execPath, [
+        "src/cli.mjs", "memory", "agent",
+        "--add", `Command line note. The runner used ${BARE.join(", ")} on demo-kafka-1.`,
+        "--memory", memory,
+      ], { cwd: root, env: { ...process.env, KAFKA_SRE_AUDIT: path.join(dir, "audit") } });
+      let stdout = "";
+      let stderr = "";
+      child.stdout.on("data", (chunk) => { stdout += chunk; });
+      child.stderr.on("data", (chunk) => { stderr += chunk; });
+      child.on("close", (code) => resolve({ code, stdout, stderr }));
+    });
+    assert.equal(result.code, 0, result.stderr);
+    assert.match(result.stdout, /agent: written/);
+    const agent = await readFile(path.join(memory, "agent.md"), "utf8");
+    assert.match(agent, /Direct note\. The runner used \[redacted\] and \[redacted\]/);
+    assert.match(agent, /Command line note\. The runner used \[redacted\], \[redacted\]/);
+    assert.match(agent, /on demo-kafka-0\./);
+    assert.match(agent, /on demo-kafka-1\./);
+    assert.equal((agent.match(/\[redacted\]/g) ?? []).length, BARE.length * 2);
+    const everything = `${await readTree(dir)}\n${result.stdout}\n${result.stderr}`;
+    for (const value of BARE) assert.equal(everything.includes(value), false, "a bare token was kept");
+  } finally {
+    await rm(dir, { recursive: true, force: true });
   }
 });
