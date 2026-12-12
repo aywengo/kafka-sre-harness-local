@@ -36,6 +36,14 @@ flowchart TB
 
 When that answer is `allow` or `ask`, Pi and Claude Code make one more check before the command runs. `src/verifier.mjs` posts to the loopback verifier. `scripts/verifier-mcp.mjs` exposes the same client as MCP. A verdict other than `pass`, or no usable reply, blocks the command. The same client reads commands, manifests, and config snippets out of a reply and out of a report (`src/verifier-proposals.mjs`). `deny`, `redirect`, and `block` are not sent. The CLI's own `kubectl get` calls are not sent. In a report, a retryable `repair` on the model's answer goes back to the model with structured findings, at most `maxRetries` times (default 1): `summarizeWithRepair` in `src/llm.mjs` runs the loop, `src/verifier-repair.mjs` holds the pure parts, and `src/triage.mjs` wires them. With `--cite`, `triage` and `health` also ask the verifier for `lookup_kb` and, for an incident with a `symptom` id, `plan_diagnostics` and `lookup_fact_frames` (`src/evidence-lookup.mjs`, `src/evidence.mjs`). The service can serve an overlay of your own runbooks and memory skills, staged by `scripts/verifier-start.mjs` through `src/verifier-overlay.mjs`, on loopback only. See [Verifier](verifier.md).
 
+## Guarded diagnostic chains
+
+Triage often runs the same three to six reads in a row, and Pi pays one model turn for each. `src/diagnostic-plan.mjs` runs such a chain itself. A plan is a small tree of at most 8 nodes. Each node is one literal read command, or one MCP read tool call, and each node after the root names its predecessor and a guard over that predecessor's receipt (`return_code`, `stdout_contains`, `stdout_equals`, `stderr_empty`, `json_equals`). After a step, the harness evaluates the guards of its successors on the scrubbed receipt. When exactly one holds, it runs that node with no model turn in between. When none holds, when more than one holds, at the step or byte bound, or on a failure, it stops and returns the receipts.
+
+Nothing in a plan can change a cluster. Before every node, `enforceShell` or `enforceTool` must answer `read` and `allow`, and for a command the verifier must answer `pass` for that exact argv. Any other answer stops the plan, and that node does not run. A command runs as a list of words with no shell. Arguments are literal: `${...}`, `{{...}}`, `$(`, a backtick, or a line break refuses the whole plan as `CONTRACT_VIOLATION`, so cluster output never becomes part of a later command.
+
+The harness writes a plan from a runbook's Check commands or from the collectors `plan_diagnostics` names. With `KAFKA_SRE_PI_DIAGNOSTIC_PLAN=1`, the Pi extension also accepts one that the model writes. See [Guarded diagnostic chains in Pi](pi.md#guarded-diagnostic-chains). Each step that ran leaves a `certified-native-substitution/v1` line. See [Substitution records](audit.md#substitution-records). The module is not a copy of an upstream package, and it never rewrites a plan, a prompt, or the ontology.
+
 ## What a tick does
 
 1. Load `config/schedules.json` and `.state/schedules.json`.
@@ -134,7 +142,7 @@ MCP reads are tool names, after the `mcp__server__` prefix, that start with `lis
 | `skills/*/SKILL.md` | The one set of skills for every harness: the CLI driver, Strimzi health, consumer lag, schema change, incident triage, loops (defining checks, follow-ups and alerts), the knowledge base (what to record, where, and how), runbooks (finding by finding: read-only checks, what it means, what the operator changes), gitops-remediation (a manifest change as a pull request, through `propose`), and `no-ai-slop` (how to write a reply, from a third party under the MIT license; see its `SOURCE.md`). `.pi/skills` and `.claude/skills` are links to it |
 | `.claude/settings.json`, `scripts/claude-gate.mjs` | Claude Code's `PreToolUse` hook: the same policy as the Pi extension, through `src/gate-hook.mjs`, failing closed |
 | `.pi/mcp.json` | Schema Registry viewer and brokers image, both `enabled: false`, and the bridge to the loopback verifier (`scripts/verifier-mcp.mjs`) |
-| `.pi/extensions/write-gate.js` | `tool_call` and `user_bash` hooks into `policy.mjs`; Pi's own `edit` and `write`, and any tool it does not know, are an `ask` |
+| `.pi/extensions/write-gate.js` | `tool_call` and `user_bash` hooks into `policy.mjs`; Pi's own `edit` and `write`, and any tool it does not know, are an `ask`. With `KAFKA_SRE_PI_DIAGNOSTIC_PLAN=1`, it also runs a guarded diagnostic chain |
 | `examples/models.ollama.json` | Copy or merge into `~/.pi/agent/models.json` |
 | `AGENTS.md` | Short rules loaded with the project |
 
@@ -200,6 +208,7 @@ The second layer is the containment. `auto` tries Seatbelt, then docker, then po
 | `src/verifier-proposals.mjs` | Commands, manifests, and config taken out of a reply or a report |
 | `src/verifier-repair.mjs` | The repair loop's pure parts: no I/O and no network |
 | `src/verifier-execution.mjs` | Asks the verifier before a kubectl, oc, helm, or Kafka command runs |
+| `src/diagnostic-plan.mjs` | Read-only guarded diagnostic chains: the plan checks, the guards, the two locks in front of every step, and the substitution records |
 | `src/risk-judge-config.mjs` | Reads the `riskJudge` switch in `config/verifier.json` |
 | `src/ontology-pin.mjs` | The ontology version, commit, tag, and digest this tree pins |
 | `src/opencode-boundary.mjs` | The checks that must pass before OpenCode starts, and the shims in front of the CLIs |

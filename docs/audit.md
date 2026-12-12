@@ -2,7 +2,7 @@
 
 The harness keeps a local, append-only record of every gate and verifier decision it makes. It is a JSON Lines file for each month under `outbox/audit/`, which is gitignored with the rest of `outbox/`. It never leaves the machine and nothing in the harness reads it back.
 
-Everything on this page describes the harness's own records under `outbox/audit/`, except the short section [The verifier's own records](#the-verifiers-own-records).
+Everything on this page describes the harness's own month files, `outbox/audit/YYYY-MM.jsonl`, except two sections. [Substitution records](#substitution-records) describes a second file in the same folder, `substitutions-YYYY-MM.jsonl`, which has its own schema and does hold a command. [The verifier's own records](#the-verifiers-own-records) describes what the verifier writes itself.
 
 A line says that a decision was made, by which entry point, with which words, and a hash of what was asked. It does not say what was asked.
 
@@ -20,6 +20,8 @@ The folder is chosen in this order:
 4. For the hooks (Claude Code, Pi, OpenCode), `outbox/audit` under the harness folder. The Pi extension also takes an `auditDir` option.
 
 ## What it never holds
+
+This section is about the month file `YYYY-MM.jsonl`. The substitution file is the one exception, and [its own section](#substitution-records) says what it holds.
 
 No command, no argument, no tool input, no incident text, no proposal text, no reason, no message, no summary, no file path and no secret. Every string in a record is one of:
 
@@ -84,6 +86,7 @@ Each writes at most one record for one decision.
 | OpenCode shim (`gateArgv`) | Every decision, including a refusal because the environments file does not hold. |
 | `propose` | One `proposal` record for each run, before anything is written. See [A proposal record](#a-proposal-record). |
 | `memory accept --force` | One `proposal` record when `--force` is what let a non-credential verifier finding through. `source` is `cli`, `tool` is `propose`, `request_kind` is `proposal`, `operator.decision` is `approved`, and `final_verdict` is `allow`. The request hash is the proposal text. A draft accepted with `--force` and no verifier finding writes nothing new. An unreachable verifier, a secret, or a credential refusal is not overridden, and writes no skill and no record. |
+| A guarded diagnostic chain (`src/diagnostic-plan.mjs`) | One `gate` record for each node the plan reached, whether it ran or was refused, with the gate's word and the verifier's verdict. `source` is the caller's (`pi` from the Pi extension). A node that ran also gets a line in the substitution file. See [Substitution records](#substitution-records). |
 | `triage`, `health` and `tick` | One `report` record for each run: `request_kind: incident`, the incident hash, the environment, the collectors that ran, and the final verdict of the report's model check when it has one. |
 
 A `collector` is listed when that read ran and answered: a Kafka, pod, event or Connect read through kubectl (Connect only where a Connect cluster is configured), the broker disk reading when it returned a value, and the registry probe when the registry answered. One successful call does not list the others. A part whose call failed is named in the report's gaps and left out of `collectors`, even when another part succeeded and the aggregate source is live. A fixture incident is data and runs none.
@@ -126,6 +129,47 @@ A later cloud service is planned to hold an audit event with a timestamp, a requ
 The line is written before any file or branch is created. If the line cannot be written, the run says `audit: not written` on stderr, and an approval is not acted on: nothing is created. A run that did not ask for a write is unchanged by a failed audit write.
 
 A record holds no manifest, no diff, no path, no summary and no branch name.
+
+## Substitution records
+
+A guarded diagnostic chain (see [Guarded diagnostic chains](pi.md#guarded-diagnostic-chains)) runs a read without asking the model for it first. Each step that ran leaves one line in `outbox/audit/substitutions-YYYY-MM.jsonl`, next to the month file and never inside it. The month file keeps its 21 fields and its rule of holding no command. The journal timeline reads only the month file, so it does not read this one.
+
+The folder is the audit folder chosen above. With `KAFKA_SRE_SANDBOX_WORKDIR` set, a folder that resolves outside that workdir is replaced by `outbox/audit` inside it, for this file and for the chain's own `gate` records, so a rehearsal writes nothing into the real outbox.
+
+Unlike the month file, a line holds the command that ran, because the record certifies which literal read replaced a model turn. It holds no output: a receipt is present only as its hash. The command is a read the write gate allowed, so it names no Secret and carries no credential flag, and it goes through the secret scrubber before it is written.
+
+One JSON object per line, in this order. Schema `certified-native-substitution/v1`.
+
+| Field | Value |
+| --- | --- |
+| `schema` | `certified-native-substitution/v1` |
+| `timestamp` | UTC, ISO 8601 with `Z`, from the real clock |
+| `correlation_id` | The same `cor_` id as the chain's `gate` records in the month file |
+| `plan_hash` | `sha256:` and 64 hex digits, over the normalized plan |
+| `plan_source` | `runbook`, `ontology`, `model` or `harness`. The caller sets it. A plan cannot name its own source |
+| `node_id` | The node that ran |
+| `step_index` | 0 for the root, then 1, 2 and so on |
+| `predecessor_node_id` | The node before it, or `null` for the root |
+| `predecessor_receipt_hash` | The hash of that node's receipt, which is the receipt the guard was evaluated on, or `null` for the root |
+| `omitted_callback_id` | `cb_` and 16 hex digits: the model turn that was not made before this step. `null` for the root, which replaces no turn |
+| `request_kind` | `command` or `mcp-tool` |
+| `request_hash` | The same hash the month file holds for this call |
+| `literal_arguments` | For a command, `command` (the line) and `argv` (the words that ran). For a tool, `tool` and `arguments`. Scrubbed |
+| `receipt_hash` | `sha256:` over the scrubbed receipt: its `return_code`, `stdout` and `stderr` |
+| `guard` | The node's guard, scrubbed, or `null` for the root |
+| `guard_matched` | `true` for a successor, since it runs only when its guard held. `null` for the root |
+| `gate` | `action`, `action_class`, `trust` and `ownership` of the write gate's answer. For a step that ran, `action` is `allow` and `action_class` is `read` |
+| `verifier` | `called`, `reviewed`, `verdict`, `codes` and `rules`. For a command that ran, `verdict` is `pass`. For an MCP tool the verifier is not asked, and both flags are false |
+| `ontology` | `version`, `git_commit` and `bundle_digest` of the pinned ontology |
+| `verifier_commit` | The verifier commit this harness is configured to use |
+| `service` | `pin_status`, `release_tag` and `stale`, as in the month file |
+| `evidence_label` | `Observed` |
+
+A node the gate or the verifier refused did not run, so it has no line here. Its refusal is a `gate` record in the month file.
+
+Before a line is written it is checked once more. If the secret scrubber would change it, or it is longer than 16384 bytes, a short line is written instead with `schema`, `timestamp`, `correlation_id`, `plan_hash`, `node_id`, `step_index`, `request_hash`, `receipt_hash`, `evidence_label` and `withheld: ["record"]`.
+
+The file is written the way the month file is: the folder is made with mode 0700 and the file with mode 0600, it is opened in append mode without following a symbolic link or waiting on a named pipe, only a regular file is written to, and the write is bounded by 2000 ms. A line that cannot be written changes nothing: the plan runs and stops as it would have, and the result counts the write as failed.
 
 ## The verifier's own records
 

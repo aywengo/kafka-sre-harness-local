@@ -32,6 +32,57 @@ Stock `pi-rpc-web` on its own does none of this, so do not start it with `pi --r
 
 The dashboard has no chat of its own. Pi is the only conversational surface.
 
+## Guarded diagnostic chains
+
+Off by default. Start Pi with `KAFKA_SRE_PI_DIAGNOSTIC_PLAN=1` to turn it on. The variable is read by `.pi/extensions/write-gate.js`, and only the value `1` counts.
+
+A triage usually begins with the same few reads: the Kafka resource, its pods, the events. Without this, Pi asks the model for the next step after every one of them. With it, the harness runs a short chain of reads itself and hands the model all the output in one message. It is built for a local model, where each turn is slow and takes room in a small context window.
+
+**What a plan is.** A plan is JSON with a `nodes` list, at most 8 nodes. Each node has:
+
+- `id`: letters, digits, dots, dashes and underscores, and no id is used twice.
+- `after`: `null` for the one root, or the `id` of the node it follows.
+- `command` or `tool`, never both. `command` is one `kubectl`, `oc`, `helm` or `kafka-*` read, at most 512 characters. `tool` is `{ "name": "mcp__server__tool", "arguments": { } }` for an MCP read tool.
+- `guard`: nothing on the root. On every other node, an object with one or more of `return_code`, `stdout_contains`, `stdout_equals`, `stderr_empty` and `json_equals` (`{ "path": "status.phase", "value": "Running" }`). All of them must hold. A key outside this list refuses the plan.
+
+```json
+{ "nodes": [
+  { "id": "kafka", "after": null, "command": "kubectl --context kind-lab -n kafka get kafka lab" },
+  { "id": "pods", "after": "kafka", "command": "kubectl --context kind-lab -n kafka get pods -l strimzi.io/cluster=lab", "guard": { "return_code": 0 } },
+  { "id": "events", "after": "pods", "command": "kubectl --context kind-lab -n kafka get events", "guard": { "return_code": 0, "stdout_contains": "CrashLoopBackOff" } }
+] }
+```
+
+**Phase 1: plans the harness writes.** `buildRunbookDiagnosticPlan` in `src/diagnostic-plan.mjs` chains the Check commands of a runbook, each one running only when the one before it exited 0. `node src/cli.mjs` lines are left out. `CONTEXT`, `NAMESPACE` and `KAFKA` are filled from the environment in `config/clusters.json`, and from nowhere else. The chain stops before the first command that still holds an UPPERCASE word such as `POD` or `TOPIC`, and the result lists every command it left out and why. `buildOntologyDiagnosticPlan` asks the verifier's `plan_diagnostics` for the read-only collectors of a symptom. It turns the ones it knows into `kubectl get` commands for that environment, and returns the rest as `Insufficient live evidence — run <read-only check> first` lines. Neither builder puts incident text into a command.
+
+**Phase 2: a plan the model writes.** With the variable set, a reply may carry one `<DIAGNOSTIC_PLAN>` block holding that JSON. The extension reads it when the reply is final. A second block, a block with no end, a block over 16384 bytes, text that is not JSON, or a plan that breaks a rule above is refused as `CONTRACT_VIOLATION`. A note under the reply says `Not checked` and why, and no command runs.
+
+**The lock.** Before every node, two checks must both succeed:
+
+1. The write gate answers `read` and `allow` for it. A write, a destructive call, an `ask`, a `deny`, a `redirect` or a `block` stops the plan. An `allow` for a write under `allow-all` trust stops it too. Nobody is asked to approve anything.
+2. For a command, the verifier answers `pass` for it. `repair`, `block`, `escalate`, no answer, or a verifier that cannot be reached stops the plan. The command must be exactly one `kubectl`, `oc`, `helm` or `kafka-*` command with nothing in front of it, so `curl`, `sh`, `sudo kubectl` and a path to a binary do not run.
+
+The node that failed a check does not run, and neither does any node after it. A command runs as a list of words, with no shell.
+
+**Arguments are literal.** `${...}`, `{{...}}`, `$(`, a backtick, a line break or a control character in a command, a tool name or a tool argument refuses the whole plan before its first step. Output from one step is never put into the next command. When the next step needs a pod or topic name from the output, the plan ends there and the model reads the receipts.
+
+**What runs next.** After a step, the harness looks at the nodes that follow it. If exactly one guard holds, that node runs with no model turn. Otherwise the plan stops:
+
+| Stopped as | When |
+| --- | --- |
+| `completed` | The last node on the path ran |
+| `guard-miss` | No successor's guard held |
+| `ambiguous-branch` | More than one guard held. The harness does not choose |
+| `step-cap` | 6 steps ran |
+| `byte-cap` | The output reached 65536 bytes in all, or one step's output was cut at 16384 bytes |
+| `failure` | A step failed as `NEEDS_HUMAN` or `CONTRACT_VIOLATION` (see [When a read fails](how-to.md#when-a-read-fails)) |
+| `safety-abort` | The write gate did not answer `read` and `allow` |
+| `verifier-abort` | The verifier did not answer `pass` |
+
+**What the model gets.** One follow-up message. Every receipt is under `Observed`, with its command, exit code and output. Every node that did not run is under `Not checked`, with the reason. Output goes through `src/scrub.mjs` before it is compared with a guard, shown, hashed or stored. At most 2 plans run for one operator prompt, and the same plan does not run twice, so a model that answers each follow-up with another plan stops there.
+
+In a sandbox rehearsal (see [Sandbox](sandbox.md)) the commands start in the sandbox workdir with the sandbox variables set, and the audit lines stay inside that workdir. Every step is recorded. See [Substitution records](audit.md#substitution-records).
+
 ## Two model lists, on purpose
 
 Pi and the harness each have their own, and they are configured separately. Changing one does not change the other.
