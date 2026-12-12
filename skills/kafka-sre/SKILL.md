@@ -80,6 +80,9 @@ A missing `config/clusters.json` stops the live commands. Say the file is missin
 | Token-budgeted memory brief | `node src/cli.mjs memory brief --env <env> [--max-tokens 800] [--all-envs] [--unframed] [--json]` |
 | Lexical memory recall | `node src/cli.mjs memory recall --env <env> "<query>" [--type incident,decision,note,ack,action,journal] [--since 90d] [--limit 10] [--all-envs] [--unframed] [--json]` (historical; a hit is `[Memory, YYYY-MM-DD, env, type, path]`, not Observed) |
 | Rebuild the recall index | `node src/cli.mjs memory reindex` |
+| Consolidate one environment's memory offline | `node src/cli.mjs memory dream --env <env> --no-llm` (archives cold records, writes a cited digest, stages the rest for review; reads no cluster; the digest is historical context, not Observed) |
+| Review what a dream staged | `node src/cli.mjs memory dream review [--env <env>]`, then `node src/cli.mjs memory dream apply <id>` or `node src/cli.mjs memory dream dismiss <id>` (only a person applies; a quarantined item cannot be applied) |
+| Archive cold memory only | `node src/cli.mjs memory dream archive [--older-than-days 90]` |
 | Record a confirmed incident episode | `node src/cli.mjs memory incident record --id <inc_id> --env <env> --root-cause "..."` (historical context; triage may show matches under Past incidents, which is not Observed) |
 | List incident episodes | `node src/cli.mjs memory incidents [--env <env>]` |
 | Flag a knowledge gap | `node src/cli.mjs memory flag --kind gap\|wrong\|skill --title "..." --detail "..."` |

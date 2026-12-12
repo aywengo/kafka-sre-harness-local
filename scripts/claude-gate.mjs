@@ -67,6 +67,39 @@ async function writeAudit(event, audited) {
   }
 }
 
+// The session trace of this call, in memory/traces. Only a call that was
+// refused, blocked by the verifier, or put to the operator leaves one. It is
+// written after the answer and the audit record, in its own try, and it never
+// writes to stdout or stderr: a failure is silent.
+async function writeTrace(event, audited) {
+  try {
+    if (!audited || audited.failed || !event || typeof event !== "object") return;
+    const { gated, final, review, verifierFailed } = audited;
+    const verifierBlocked = final.verifier === true;
+    const word = gated.decision?.action ?? gated.action;
+    if (!verifierBlocked && final.action !== "deny" && final.action !== "ask") return;
+    const traces = await import("../src/memory-traces.mjs");
+    const dir = traces.resolveTraceDir({ env: process.env, root });
+    if (!dir) return;
+    const what = typeof event.tool_input?.command === "string"
+      ? event.tool_input.command
+      : (typeof event.tool_name === "string" ? event.tool_name : "tool");
+    await traces.appendSessionTrace(dir, {
+      session_id: typeof event.session_id === "string" && event.session_id ? event.session_id : "claude-code",
+      source: "claude-code",
+      kind: verifierBlocked ? "verifier-block" : "tool-call",
+      environment: traces.traceEnvironment(gated.decision?.environment),
+      gate_action: word,
+      verifier_verdict: verifierFailed ? "block" : (review?.checked ? review.verdict : ""),
+      summary: what,
+      ruled_out: verifierBlocked ? [what] : [],
+      outcome: final.action === "ask" && !verifierBlocked ? "asked" : "refused",
+    }, new Date());
+  } catch {
+    // Not written. The answer is already given.
+  }
+}
+
 let event;
 let audited = null;
 try {
@@ -108,4 +141,5 @@ try {
 // write stuck in the system (a hung mount) could still hold the process open, so
 // the process ends once what was written has been flushed.
 await writeAudit(event, audited);
+await writeTrace(event, audited);
 process.stderr.write("", () => process.stdout.write("", () => process.exit(0)));

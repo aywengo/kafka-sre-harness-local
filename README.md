@@ -278,10 +278,12 @@ connect --cluster demo [--config config/clusters.json]
 slack [--config config/clusters.json] [--no-llm] [--max-retries 0|1|2] [--watch]
 gate [--config config/clusters.json] -- kubectl …
 propose --cluster demo --file proposed.yaml [--base current.yaml] [--path <path>] [--summary "<one line>"] [--config config/clusters.json] [--json] [--bundle] [--repo <clone> --branch <new>] [--outbox outbox] [--audit outbox/audit] [--root <harness root>]
-memory [show|brief|decisions|incidents|incident|flag|curate|accept|dismiss|lint|decision|supersede|agent|notes|recall|reindex]
+memory [show|brief|decisions|incidents|incident|flag|curate|accept|dismiss|lint|decision|supersede|agent|notes|recall|reindex|dream]
 memory brief --env <env>
 memory recall --env <env> "<query>"
 memory reindex
+memory dream --env <env> [--since 7d] [--older-than-days 90] [--no-llm] [--json]
+memory dream [archive|review|apply|dismiss] ...
 memory decisions [--env <env>]
 memory incident record --id <inc_id> --env <env> --root-cause "..."
 memory incidents [--env <env>]
@@ -296,5 +298,7 @@ sandbox check [--backend auto|seatbelt|bwrap|docker|podman] [--network none|loop
 sandbox run [--backend auto|seatbelt|bwrap|docker|podman] [--network none|loopback|host] [--offline] [--dry-run] -- <command>
 sandbox build [--backend docker|podman] [--image <name>] [--dry-run]
 ```
+
+`memory dream` consolidates one environment's local memory offline: it archives records that ended more than 90 days ago, rereads that environment's session traces and actions, writes a digest in which every sentence cites a record, and stages anything that would change a decision, a note, an incident or a skill in `memory/dream-inbox.jsonl` for `memory dream review`, `memory dream apply` and `memory dream dismiss`. It reads no cluster and applies nothing by itself. See [Memory architecture](docs/memory-architecture.md#offline-consolidation-verified-sre-dreaming-v030--29).
 
 `environments` is an alias of `clusters`. Both default to the example file, so a fresh checkout prints `lab`, `demo`, and `prod` with their trust. `triage` and `health` default to `config/clusters.json`. `dashboard` listens on `http://127.0.0.1:4173/`.

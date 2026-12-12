@@ -99,9 +99,33 @@ async function dropState(location) {
   }
 }
 
+// The session trace of a settled turn, in memory/traces: the verifier's final
+// word and whether the reply was verified, repaired, withdrawn or quarantined.
+// Nothing of the reply is written. A failure is silent: this hook's stdout is
+// its answer, and nothing here may write to stdout or stderr.
+async function trace(record) {
+  try {
+    const traces = await import("../src/memory-traces.mjs");
+    const dir = traces.resolveTraceDir({ env: process.env, root });
+    if (!dir) return;
+    const id = turn.event?.session_id;
+    await traces.appendSessionTrace(dir, {
+      session_id: typeof id === "string" && id ? id : "claude-code",
+      source: "claude-code",
+      kind: "verifier-repair",
+      verifier_verdict: record.finalVerdict,
+      summary: verificationSummary(record),
+      outcome: record.outcome,
+    }, new Date());
+  } catch {
+    // Not written.
+  }
+}
+
 // A failed write never changes what the hook decides.
 async function log(record) {
   if (!record) return;
+  await trace(record);
   try {
     await appendAction(path.resolve(process.env.KAFKA_SRE_MEMORY || path.join(root, "memory")), {
       kind: "verifier-repair",
@@ -116,7 +140,7 @@ async function log(record) {
 }
 
 // What the hook knows about the turn so far, for the catch-all below.
-const turn = { location: null, state: null };
+const turn = { location: null, state: null, event: null };
 
 // Something threw, so the turn is closed. One fail-closed row is written when
 // the turn's state is known (the event was parsed and the state loaded) and the
@@ -148,6 +172,7 @@ async function decide(event) {
   const state = continuation ? await loadState(location) : freshRepairState();
   turn.location = location;
   turn.state = state;
+  turn.event = event;
   // A repair is pending when the state is open and a first verdict is kept.
   // Its reply is checked again whenever it has something to check, so the
   // outcome is logged. A continuation of a closed or absent state is accepted

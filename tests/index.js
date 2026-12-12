@@ -45,6 +45,7 @@ import "./lock.test.mjs";
 import "./loops.test.mjs";
 import "./memory.test.mjs";
 import "./memory-brief.test.mjs";
+import "./memory-dream.test.mjs";
 import "./memory-recall.test.mjs";
 import "./memory-verifier.test.mjs";
 import "./memory-verifier-pinned.test.mjs";

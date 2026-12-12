@@ -38,6 +38,22 @@ import {
 import { resolveSchedules, runDue } from "./schedule.mjs";
 import { fileURLToPath } from "node:url";
 import { formatRecallText, parseRecallSince, parseRecallTypes, recallMemory, reindexMemory } from "./memory-index.mjs";
+import {
+  applyDreamItem,
+  archiveColdMemory,
+  dismissDreamItem,
+  DREAM_STATUSES,
+  formatDreamInbox,
+  formatDreamResult,
+  frameDreamInbox,
+  loadDreamConfig,
+  parseDreamSince,
+  parseOlderThanDays,
+  readDreamInbox,
+  requireDreamEnv,
+  runDreamConsolidation,
+} from "./memory-dream.mjs";
+import { appendSessionTrace } from "./memory-traces.mjs";
 import { exportBrief } from "./briefs.mjs";
 import { JOURNAL_ALL_PROMPT, JOURNAL_ENVIRONMENT_PROMPT, loadJournalConfig, writeJournalDay } from "./journal.mjs";
 import { buildTimeline, parseSince, parseUntil, renderTimeline, TIMELINE_USAGE, timelineFileName, timelineJson } from "./timeline.mjs";
@@ -163,6 +179,30 @@ function memoryVerifierOptions() {
   };
 }
 
+// One line of the session trace, next to the action row it goes with. It is
+// written where the actions are, never fails the command, and says nothing.
+// KAFKA_SRE_TRACES=0 turns traces off.
+async function traceCli(flags, entry, when = new Date()) {
+  if (process.env.KAFKA_SRE_TRACES === "0") return;
+  try {
+    const now = Number.isNaN(when.getTime()) ? new Date() : when;
+    await appendSessionTrace(memoryDir(flags), {
+      session_id: `cli-${now.toISOString().slice(0, 10)}`,
+      source: "cli",
+      ...joinInput(flags),
+      ...entry,
+    }, now);
+  } catch {
+    // A trace is hindsight material. Losing one changes nothing else.
+  }
+}
+
+function cliTraceKind(fields) {
+  if (fields.kind === "triage" || fields.kind === "health" || fields.kind === "propose") return fields.kind;
+  if (fields.kind === "tick") return String(fields.summary ?? "").startsWith("strimzi-health") ? "health" : "triage";
+  return "";
+}
+
 async function remember(flags, fields) {
   const when = flags.now ? new Date(flags.now) : new Date();
   try {
@@ -170,6 +210,19 @@ async function remember(flags, fields) {
   } catch {
     process.stderr.write("memory: not written\n");
   }
+  const kind = cliTraceKind(fields);
+  if (!kind) return;
+  const verdict = fields.verifier?.finalVerdict;
+  await traceCli(flags, {
+    kind,
+    environment: fields.environment,
+    verifier_verdict: typeof verdict === "string" ? verdict : "",
+    summary: `${fields.kind}: ${fields.summary ?? ""}`,
+    // A read that answered is a check that held. One that did not is a dead end.
+    verified_checks: fields.ok && kind !== "propose" ? [`${fields.kind}: ${fields.summary ?? ""}`] : [],
+    ruled_out: fields.ok ? [] : [`${fields.kind}: ${fields.summary ?? ""}`],
+    outcome: fields.ok ? "ok" : "failed",
+  }, when);
 }
 
 // One audit record. --audit <dir>, else KAFKA_SRE_AUDIT, else <outbox>/audit.
@@ -714,6 +767,151 @@ async function runMemoryReindex(flags) {
   else process.stdout.write(`memory reindex: ${result.files} files, ${result.rows} rows\n`);
 }
 
+// ---- memory dream: offline consolidation. It reads local files, the loopback
+// verifier and, when asked, a model on this machine. It never reads a cluster.
+
+function dreamClock(flags) {
+  if (flags.now === true) throw new Error("--now needs a value.");
+  const now = flags.now ? new Date(flags.now) : new Date();
+  if (Number.isNaN(now.getTime())) throw new Error("--now is not a time.");
+  return now;
+}
+
+function dreamVerifierOptions() {
+  const { verifierUrl, verifier } = memoryVerifierOptions();
+  return { verifierUrl, verifier };
+}
+
+function dreamAuditDir(flags) {
+  return resolveAuditDir({ flag: flags.audit, env: process.env, outbox: flagPath(flags, "outbox", "outbox") });
+}
+
+async function dreamModel(flags) {
+  if (flags["no-llm"]) return undefined;
+  try {
+    return await llmOptions(flags);
+  } catch {
+    // No usable model is not an error for a dream: it runs without one.
+    return undefined;
+  }
+}
+
+function dreamPrint(flags, value, text) {
+  process.stdout.write(flags.json === true ? `${JSON.stringify(value, null, 2)}\n` : `${text}\n`);
+}
+
+async function runMemoryDream(flags, positionals) {
+  requireBare(flags, "json");
+  requireBare(flags, "no-llm");
+  requireBare(flags, "unframed");
+  const dir = memoryDir(flags);
+  const now = dreamClock(flags);
+  const action = positionals[1] ?? "";
+  const olderThanDays = parseOlderThanDays(flags["older-than-days"] === undefined ? undefined : flagText(flags, "older-than-days"));
+
+  if (action === "archive") {
+    const result = await archiveColdMemory(dir, { olderThanDays, now });
+    const moved = result.moved;
+    dreamPrint(flags, result, `memory dream archive: ${moved.acks} acknowledgement lines, ${moved.notes} notes, ${moved.flags} flags moved to memory/archive/ (older than ${result.olderThanDays} days)`);
+    return;
+  }
+  if (action === "review") {
+    const status = flags.status === undefined ? "pending" : flagText(flags, "status");
+    if (status !== "all" && !DREAM_STATUSES.includes(status)) throw new Error(`--status is ${DREAM_STATUSES.join(", ")}, or all.`);
+    const env = flags.env === undefined ? "" : requireDreamEnv(flagText(flags, "env"));
+    const items = await readDreamInbox(dir, { env, status });
+    if (flags.json === true) process.stdout.write(`${JSON.stringify(items, null, 2)}\n`);
+    else process.stdout.write(`${flags.unframed === true ? formatDreamInbox(items) : frameDreamInbox(items, env ? `dream inbox ${env}` : "dream inbox")}\n`);
+    return;
+  }
+  if (action === "apply") {
+    const item = await applyDreamItem(dir, positionals[2], {
+      now,
+      ...dreamVerifierOptions(),
+      rootCause: flags["root-cause"] === undefined ? "" : flagText(flags, "root-cause"),
+      decision: flags.decision === undefined ? "" : flagText(flags, "decision"),
+      because: flags.because === undefined ? "" : flagText(flags, "because"),
+      status: flags.status === undefined ? "" : flagText(flags, "status"),
+      revisitBy: flags["revisit-by"] === undefined ? undefined : flagText(flags, "revisit-by"),
+      by: flags.by === undefined ? "" : flagText(flags, "by"),
+    });
+    dreamPrint(flags, item, `${item.id} applied: ${item.kind} [${item.environment}] ${JSON.stringify(item.result)}`);
+    return;
+  }
+  if (action === "dismiss") {
+    const item = await dismissDreamItem(dir, positionals[2], { now, reason: flags.reason === undefined ? "" : flagText(flags, "reason") });
+    dreamPrint(flags, item, `${item.id} dismissed`);
+    return;
+  }
+  if (action) throw new Error(`Unknown memory dream command "${action}". Try memory dream --env <env>, or memory dream archive, review, apply, or dismiss.`);
+
+  if (flags.env === undefined) throw new Error("memory dream needs --env <env>: one environment name.");
+  const env = requireDreamEnv(flagText(flags, "env"));
+  const result = await runDreamConsolidation(dir, {
+    env,
+    now,
+    since: parseDreamSince(flags.since === undefined ? undefined : flagText(flags, "since"), now),
+    olderThanDays,
+    noLlm: Boolean(flags["no-llm"]),
+    llm: await dreamModel(flags),
+    auditDir: dreamAuditDir(flags),
+    lockFile: lockFile(flags),
+    ...dreamVerifierOptions(),
+  });
+  dreamPrint(flags, result, formatDreamResult(result));
+}
+
+function dreamConfigFile(flags) {
+  return flagPath(flags, "dream-config", path.join(path.dirname(flagPath(flags, "config", "config/clusters.json")), "dream.json"));
+}
+
+// What a tick does about dreaming, when config/dream.json (or "dream" in
+// config/journal.json) is there and enabled. From the time it names (23:45 by
+// default) it consolidates each listed environment once a day. With no such
+// config it does nothing and says nothing. The tick already holds the loop
+// lock, so the run takes only the memory locks, and a busy one is skipped quietly.
+async function runDreamStep(flags) {
+  let config;
+  try {
+    config = await loadDreamConfig(dreamConfigFile(flags), journalConfigFile(flags));
+  } catch (error) {
+    process.stderr.write(`dream: ${error.message}\n`);
+    return;
+  }
+  if (!config) return;
+  const now = flags.now ? new Date(flags.now) : new Date();
+  if (Number.isNaN(now.getTime()) || warsawClock(now) < config.at) return;
+  const stateFile = flagPath(flags, "dream-state", path.join(path.dirname(flagPath(flags, "state", ".state/schedules.json")), "dream-state.json"));
+  const state = await readState(stateFile);
+  const done = state.done && typeof state.done === "object" && !Array.isArray(state.done) ? { ...state.done } : {};
+  const today = warsawDay(now);
+  const useModel = config.llm === true && !flags["no-llm"];
+  let changed = false;
+  for (const env of config.environments) {
+    if (done[env] === today) continue;
+    try {
+      const result = await runDreamConsolidation(memoryDir(flags), {
+        env,
+        now,
+        since: config.since,
+        olderThanDays: config.olderThanDays,
+        noLlm: !useModel,
+        llm: useModel ? await dreamModel(flags) : undefined,
+        auditDir: dreamAuditDir(flags),
+        ...dreamVerifierOptions(),
+      });
+      // A skipped run is tried again on the next tick.
+      if (result.skipped) continue;
+      done[env] = today;
+      changed = true;
+      process.stderr.write(`dream ${env}: ${result.digest.written ? `${result.digest.sentences} cited sentences` : "no digest"}, ${result.inbox.staged} staged, ${result.inbox.quarantined} quarantined\n`);
+    } catch (error) {
+      process.stderr.write(`dream ${env}: ${error.message}\n`);
+    }
+  }
+  if (changed) await writeState(stateFile, { ...state, done });
+}
+
 async function main() {
   const argv = process.argv.slice(2);
   // kafka-sre sandbox and scripts/sandbox-run.mjs share parseSandboxInvocation.
@@ -746,11 +944,17 @@ async function main() {
                       checks a Strimzi or Argo CD manifest with the verifier and prints it with a Git diff; it applies nothing and publishes nothing,
                       and --bundle or --repo/--branch make files or a local branch only when a person answers yes at the terminal;
                       the optional judge is read from config/verifier.json under the harness root, or under --root, as the launcher reads it
-  memory [show|brief|decisions|incidents|incident|flag|curate|accept|dismiss|lint|decision|supersede|agent|notes|recall|reindex] [--memory memory]
+  memory [show|brief|decisions|incidents|incident|flag|curate|accept|dismiss|lint|decision|supersede|agent|notes|recall|reindex|dream] [--memory memory]
   memory brief --env <env> [--max-tokens 800] [--all-envs] [--unframed] [--json]   reads local memory only; historical context, not a live cluster read
   memory recall --env <env> "<query>" [--type incident,decision,note,ack,action,journal] [--since <90d|24h|ISO>] [--limit 1-200] [--all-envs] [--unframed] [--json] [--now <ISO>]
                       rebuildable local search; historical context, not a live cluster read; --all-envs, --unframed, and --json take no value
   memory reindex [--json]   rebuild .state/memory-index.sqlite from memory/ and outbox/journal/
+  memory dream --env <env> [--since 7d] [--older-than-days 90] [--no-llm] [--json]
+                      offline consolidation of one environment: archives cold records, rereads traces and actions, writes a cited digest,
+                      and stages everything else in memory/dream-inbox.jsonl; it reads no cluster and applies nothing
+  memory dream [archive|review|apply|dismiss] ...
+                      archive [--older-than-days 90] [--json]; review [--env <env>] [--status pending|quarantined|applied|dismissed|all] [--unframed] [--json];
+                      apply <id> [--root-cause "..."] [--decision "..."] [--because "..."] [--json]; dismiss <id> [--reason "..."] [--json]
   memory decisions [--env <env>] [--status active|overdue|all] [--resource <name>] [--json]
   memory incident record --id <inc_id> --env <env> --root-cause "..." [--cluster name]
                       [--started-at ISO] [--resolved-at ISO] [--finding-key k] [--resource name]
@@ -875,6 +1079,10 @@ Real routes stay in config/clusters.json and config/schedules.json.
       await runMemoryReindex(flags);
       return;
     }
+    if (sub === "dream") {
+      await runMemoryDream(flags, positionals);
+      return;
+    }
     const dir = memoryDir(flags);
     const when = flags.now ? new Date(flags.now) : new Date();
     const limit = Number(flags.limit || 20);
@@ -965,6 +1173,14 @@ Real routes stay in config/clusters.json and config/schedules.json.
         correlation_ids: explicitFlagValues("correlation-id"),
         root_cause: flagText(flags, "root-cause"),
       }, { fromTimeline: flags["from-timeline"] === true });
+      await traceCli({ ...flags, "incident-id": episode.id }, {
+        kind: "incident-recorded",
+        environment: episode.environment,
+        summary: `incident ${episode.id} recorded`,
+        ruled_out: episode.ruled_out ?? [],
+        verified_checks: episode.verified_checks ?? [],
+        outcome: "recorded",
+      }, when);
       if (flags.json === true) process.stdout.write(`${JSON.stringify(episode, null, 2)}\n`);
       else process.stdout.write(`${episode.id} ${episode.at} ${episode.environment}: ${episode.root_cause}\n`);
       return;
@@ -1102,7 +1318,7 @@ Real routes stay in config/clusters.json and config/schedules.json.
       process.stdout.write(`dismissed ${result.id}\n`);
       return;
     }
-    throw new Error(`Unknown memory command "${sub}". Try memory, memory brief, memory decisions, memory decision, memory incident record, memory incidents, memory supersede, memory flag, memory curate, memory accept, memory lint, memory recall, memory reindex, or memory dismiss.`);
+    throw new Error(`Unknown memory command "${sub}". Try memory, memory brief, memory decisions, memory decision, memory incident record, memory incidents, memory supersede, memory flag, memory curate, memory accept, memory lint, memory recall, memory reindex, memory dream, or memory dismiss.`);
   }
 
   if (cmd === "dashboard") {
@@ -1364,6 +1580,7 @@ Real routes stay in config/clusters.json and config/schedules.json.
       await withLoopLock(lockFile(flags), "tick", async () => {
         await runTick(flags);
         await runJournalStep(flags);
+        await runDreamStep(flags);
       });
     } catch (error) {
       // A tick that finds another loop running has nothing to do. It is not a

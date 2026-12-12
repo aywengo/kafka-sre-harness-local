@@ -381,7 +381,7 @@ const PROPOSAL_SECRET_EQUALS = /(?:^|[\s({\[,;])([\w.-]{0,32}(?:password|passwd|
 const PROPOSAL_BARE_TOKEN = /(?:^|[^A-Za-z0-9_.-])(?:gh[pousr]_[A-Za-z0-9]{16,}|github_pat_[A-Za-z0-9_]{20,}|glpat-[A-Za-z0-9_-]{16,}|sk-(?:proj-|ant-[a-z0-9-]+-)?[A-Za-z0-9]{16,}|xox[baprs]-[A-Za-z0-9-]{8,}|(?:AKIA|ASIA)[0-9A-Z]{16}|AIza[0-9A-Za-z_-]{30,}|hf_[A-Za-z0-9]{20,})(?![A-Za-z0-9_.-])/;
 const PROPOSAL_SYNTH_MARKER = /\b(?:KSRE-)?SYNTH(?:ETIC)?[-_](?:TEST[-_])?SECRET[-_][A-Z0-9_-]+\b/i;
 
-function holdsProposalSecret(source) {
+export function holdsProposalSecret(source) {
   return holdsCredential(source)
     || holdsCredentialFlag(source)
     || redactSecrets(source) !== source
@@ -413,6 +413,12 @@ async function reviewChecks(markdown, options) {
   } catch {
     return [closedFinding("unreachable")];
   }
+}
+
+// The checks `memory accept` acts on, for another caller that has to fail
+// closed the same way (src/memory-dream.mjs). options: { verifierUrl, verifier }.
+export function reviewProposalChecks(markdown, options = {}) {
+  return reviewChecks(markdown, options);
 }
 
 function withFindings(markdown, checks) {

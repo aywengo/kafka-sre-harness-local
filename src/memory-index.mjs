@@ -34,7 +34,9 @@ async function loadSqlite() {
   return sqliteModule;
 }
 
-export const SCHEMA_VERSION = "2";
+// 3: the cold archive (memory/archive/YYYY-QN/) is indexed. A version 2 file is rebuilt.
+export const SCHEMA_VERSION = "3";
+const QUARTER = /^\d{4}-Q[1-4]$/;
 const INDEX_NAME = "memory-index.sqlite";
 const STATE_MODE = 0o700;
 const FILE_MODE = 0o600;
@@ -452,7 +454,28 @@ function journalPlacement(relative) {
   return null;
 }
 
+// A note in the cold archive is one self-contained row: the note's own text,
+// environment and last state. It needs no agent.md beside it. An archived
+// note stays archived, and an expired one keeps its until day, so the marker
+// a hit carries is the one it had in the hot files. Lifecycle event rows are
+// kept in the archive file for a person to read and are not indexed again.
+function archiveNoteRows(file, text) {
+  const rows = [];
+  for (const row of jsonObjects(text)) {
+    if (row.kind !== "note" || typeof row.text !== "string") continue;
+    const environment = typeof row.environment === "string" ? row.environment : "";
+    const life = row.state === "expired"
+      ? { state: "open", ref: isDay(row.until) ? row.until : "" }
+      : { state: "archived", ref: "" };
+    const built = record(file, environment, "note", row.at, joinText([row.text, environment, row.reason, row.to, row.ref]), life);
+    if (built) rows.push(built);
+  }
+  return rows;
+}
+
 function rowsFor(file, text, noteContext) {
+  if (file.kind === "archive-ack") return parseAcks(file, text);
+  if (file.kind === "archive-note") return archiveNoteRows(file, text);
   if (file.kind === "decision") return parseDecisions(file, text);
   if (file.kind === "note-events") return noteContext ? noteEventRows(file, text, noteContext) : [];
   if (file.kind === "ack") return parseAcks(file, text);
@@ -562,6 +585,22 @@ async function listSources(repoRoot, memoryDir, outboxDir) {
         await addRegular(files, path.join(incidentsDir, month.name, entry.name), repoRoot, "incident");
       }
     }
+
+    // The cold archive: acknowledgements and notes moved out of the hot files
+    // stay searchable. Closed flags are archived too, and like open flags they
+    // are not indexed.
+    const archiveDir = path.join(memoryDir, "archive");
+    let quarters = [];
+    try {
+      quarters = await readdir(archiveDir, { withFileTypes: true });
+    } catch (error) {
+      if (error.code !== "ENOENT") throw error;
+    }
+    for (const quarter of quarters) {
+      if (quarter.isSymbolicLink() || !quarter.isDirectory() || !QUARTER.test(quarter.name)) continue;
+      await addRegular(files, path.join(archiveDir, quarter.name, "acks.jsonl"), repoRoot, "archive-ack");
+      await addRegular(files, path.join(archiveDir, quarter.name, "notes.jsonl"), repoRoot, "archive-note");
+    }
   }
 
   const briefs = [];
@@ -597,6 +636,8 @@ function insertRows(db, file, rows) {
 }
 
 function isNotePath(relative) {
+  // An archive file is self-contained and has no agent.md to be reparsed with.
+  if (/(?:^|\/)archive\/\d{4}-Q[1-4]\/notes\.jsonl$/.test(relative)) return false;
   return relative === "agent.md" || relative === "notes.jsonl" || relative.endsWith("/agent.md") || relative.endsWith("/notes.jsonl");
 }
 

@@ -87,6 +87,14 @@ function findProposals(text) {
   return spans;
 }
 
+// The spans reviewVisibleText would check, in order: { start, end, kind, text }.
+// reviewVisibleText returns one check for each, in this order. A caller that
+// has to know what was not extracted (a command in the middle of a sentence)
+// compares its text with these.
+export function extractProposals(text) {
+  return findProposals(typeof text === "string" ? text : "").map((span) => ({ ...span }));
+}
+
 // A command a reply shows indented, quoted, as a list item, or behind a wrapper
 // (sudo, env, VAR=value, a path). LINE_COMMAND only sees a line that starts with
 // the tool, so these were shown unchecked. Only lines no span covers are read.
