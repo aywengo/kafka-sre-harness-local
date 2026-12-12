@@ -697,6 +697,63 @@ test("--dry-run leaves an explicit --workdir untouched", async () => {
   }
 });
 
+test("the sandbox launch record keeps no bare token", async () => {
+  // Synthetic values, put together at run time so no file holds one whole.
+  const bare = [
+    ...["p", "o", "u", "s", "r"].map((kind, i) => `${"gh"}${kind}_${"ABCDE"[i].repeat(36)}`),
+    `${"github"}${"_pat"}_${"F".repeat(22)}_${"g".repeat(40)}`,
+    `${"AK"}${"IA"}${"2".repeat(16)}`,
+    `${"AS"}${"IA"}${"7".repeat(16)}`,
+    `${"sk"}-${"ant"}-api03-${"h".repeat(28)}`,
+    `${"sk"}-${"proj"}-${"J".repeat(28)}`,
+    `${"sk"}-${"K".repeat(24)}`,
+  ];
+  const dir = await mkdtemp(path.join(tmpdir(), "kafka-sre-bare-"));
+  const repoDir = path.join(dir, "repo");
+  const work = path.join(dir, "work");
+  await mkdir(repoDir);
+  await mkdir(work);
+  const config = path.join(dir, "clusters.json");
+  await writeFile(config, JSON.stringify({ environments: [{ name: "lab", trust: "allow-all" }] }));
+  const spawned = [];
+  const hooks = {
+    ...hostBackends,
+    root: repoDir,
+    spawnImpl: (file, args) => {
+      spawned.push([file, ...args]);
+      return { on(event, listener) { if (event === "close") setImmediate(() => listener(0, null)); } };
+    },
+  };
+  try {
+    const result = await captureSandbox({
+      sub: "run",
+      flags: { offline: true, backend: "seatbelt", network: "none", workdir: work, config },
+      command: ["memory", "agent", "--add", `pushed with ${bare.join(" and ")} to origin`, "demo-kafka-0", ...bare],
+    }, hooks);
+    assert.equal(result.code, 0, `${result.stderr}\n${result.stdout}`);
+    assert.equal(spawned.length, 1, "the fake spawn ran once");
+    const text = await readFile(path.join(work, "outbox", "audit", "sandbox.jsonl"), "utf8");
+    const records = text.trim().split("\n").map((line) => JSON.parse(line));
+    assert.equal(records.length, 1);
+    const [record] = records;
+    assert.equal(record.event, "sandbox-launch");
+    assert.equal(record.backend, "seatbelt");
+    const kept = [
+      "memory", "agent", "--add",
+      `pushed with ${bare.map(() => "[redacted]").join(" and ")} to origin`,
+      "demo-kafka-0",
+      ...bare.map(() => "[redacted]"),
+    ];
+    const at = record.command.indexOf("memory");
+    assert.deepEqual(record.command.slice(at, at + kept.length), kept);
+    // The process itself still gets the command as it was typed.
+    for (const value of bare) assert.equal(spawned[0].includes(value), true);
+    for (const value of bare) assert.equal(text.includes(value), false, "a bare token was kept");
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
 test("docker dry-run maps a bare harness command onto /workspace/src/cli.mjs", async () => {
   const dir = await mkdtemp(path.join(tmpdir(), "kafka-sre-map-"));
   const work = path.join(dir, "work");

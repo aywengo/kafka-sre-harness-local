@@ -79,7 +79,7 @@ The argv is `--die-with-parent`, `--new-session`, `--unshare-all`, and `--unshar
 
 The host home directory is not mounted. The docker or podman socket is not mounted. `--privileged` is not used. A `--ro-bind` path that contains `:` or `,` is refused, because that would change the mount syntax. On every backend, `--ro-bind` is also refused for `/`, your home directory, an ancestor of your home, and the sensitive paths above, including those paths under home when home is a symlink. A container refuses a `--ro-bind` that collides with `/`, `/workspace`, `/sandbox`, `/tmp`, `/etc`, `/proc`, `/dev`, `/usr`, `/bin`, `/sbin`, `/lib`, or `/lib64`.
 
-`--network loopback` is refused. A container's loopback is its own, not the host's. Use `--network none`, or `--network host` when you need a service on the host's loopback. `check` reports the image as absent until `sandbox build` has produced it, and `run` refuses to start without that image.
+`--network loopback` is refused. A container's loopback is its own, not the host's. Use `--network none`, or `--network host` when you need a service on the host's loopback. `check` reports the image as absent until `sandbox build` has produced it, and `run` refuses to start without that image. `sandbox run --backend docker --dry-run`, or the same with `podman`, does not need the image. It validates the flags and prints the planned argv before `sandbox build` has run. It starts nothing.
 
 The docker or podman client itself runs on the host so it can talk to the daemon. The command you named runs in the container, with the allowlisted environment, not with the host's.
 
