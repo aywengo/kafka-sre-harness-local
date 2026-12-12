@@ -2,6 +2,7 @@ import { readFile } from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { decisionFields, failedReviewFields, hashRequest, hashToolCall, recordAudit, resolveAuditDir, reviewFields, serviceFields } from "../../src/audit.mjs";
+import { DIAGNOSTIC_PLAN_TAG, executeDiagnosticPlan, extractDiagnosticPlan, formatDiagnosticReceipts } from "../../src/diagnostic-plan.mjs";
 import { enforceShell, enforceTool, listEnvironments } from "../../src/environments.mjs";
 import { verifyGatedCommand } from "../../src/verifier-execution.mjs";
 import { appendAction } from "../../src/memory.mjs";
@@ -267,9 +268,62 @@ export default function writeGate(pi, options = {}) {
     return cancelled(result.reason);
   });
 
+  // Guarded diagnostic chains are off unless the option or the variable turns
+  // them on. A reply may then carry one <DIAGNOSTIC_PLAN> block of literal read
+  // commands. Each node runs only when the write gate says read and allow and
+  // the verifier says pass, and the scrubbed receipts go back as one follow-up.
+  // At most MAX_DIAGNOSTIC_PLANS plans run for one operator prompt, and a plan
+  // runs once, so a model that answers each follow-up with a plan cannot loop.
+  const diagnosticEnabled = () => options.enableDiagnosticPlan === true || process.env.KAFKA_SRE_PI_DIAGNOSTIC_PLAN === "1";
+  const MAX_DIAGNOSTIC_PLANS = 2;
+  let diagnosticRuns = 0;
+  const diagnosticSeen = new Set();
+
+  // The note shown under the reply, or null when the reply holds no plan.
+  async function runDiagnosticPlan(text) {
+    const found = extractDiagnosticPlan(text, options.diagnosticLimits);
+    if (!found.found) return null;
+    const notRun = (why) => `Kafka SRE diagnostic plan: Not checked. ${why} No command was run.`;
+    if (!found.ok) return notRun(`${found.failureClass} (${found.code}): ${found.reason}`);
+    if (diagnosticSeen.has(found.planHash)) return notRun("This plan already ran for this operator prompt.");
+    if (diagnosticRuns >= MAX_DIAGNOSTIC_PLANS) return notRun(`At most ${MAX_DIAGNOSTIC_PLANS} diagnostic plans run for one operator prompt.`);
+    const loaded = await loadEnvironments();
+    if (loaded && !Array.isArray(loaded)) return notRun(loaded.error);
+    diagnosticRuns += 1;
+    diagnosticSeen.add(found.planHash);
+    const result = await executeDiagnosticPlan(found.plan, {
+      environments: Array.isArray(loaded) ? loaded : null,
+      now: now(),
+      verifyExecution: verify,
+      runCommand: options.runDiagnosticCommand,
+      runTool: options.runDiagnosticTool,
+      limits: options.diagnosticLimits,
+      auditDir: options.auditDir,
+      env: process.env,
+      root,
+      source: "pi",
+      planSource: "model",
+    });
+    const summary = formatDiagnosticReceipts(result);
+    if (typeof pi.sendUserMessage !== "function") return summary;
+    // Remembered before the call, so the echo is taken for ours and not for a
+    // new operator prompt.
+    sentFeedback.push(summary);
+    if (sentFeedback.length > MAX_SENT_FEEDBACK) sentFeedback.shift();
+    try {
+      const sent = pi.sendUserMessage(summary, { deliverAs: "followUp" });
+      if (sent && typeof sent.then === "function") await sent;
+    } catch {
+      // The text stays remembered: Pi may have delivered it. The receipts are shown here instead.
+      return summary;
+    }
+    const steps = result.receipts.length;
+    return `Kafka SRE diagnostic plan: ${steps} read-only step${steps === 1 ? "" : "s"} run, stopped: ${result.stopReason}. The receipts were sent to the model as a follow-up.`;
+  }
+
   // After the assistant message is final, a command or config that did not
   // pass the verifier is rewritten so it is not shown as verified advice.
-  pi.on("message_end", async (event) => {
+  const reviewMessage = async (event) => {
     if (event?.message?.role === "user") {
       // Our own follow-up keeps the turn's state. Anything else is a new
       // operator prompt and starts a new budget. The text is read the same way
@@ -365,5 +419,29 @@ export default function writeGate(pi, options = {}) {
     const shown = `${reviewed.text}${refused}`;
     if (shown === text) return undefined;
     return { message: replaceAssistantText(event.message, shown) };
+  };
+
+  pi.on("message_end", async (event) => {
+    const role = event?.message?.role;
+    // A user message that is not one of our follow-ups is a new operator prompt.
+    if (role === "user" && !sentFeedback.includes(assistantText(event.message))) {
+      diagnosticRuns = 0;
+      diagnosticSeen.clear();
+    }
+    // The review starts first and runs as it always did. A plan is looked at
+    // only after it, and only adds a note under what the review shows.
+    const reviewing = reviewMessage(event);
+    if (role !== "assistant" || !diagnosticEnabled()) return reviewing;
+    const text = assistantText(event.message);
+    if (!text.includes(`<${DIAGNOSTIC_PLAN_TAG}>`)) return reviewing;
+    const outcome = await reviewing;
+    // A repair is waiting for the model's answer. That answer is the next
+    // turn, so a plan in this reply does not run and adds no second follow-up.
+    const note = awaitingEcho !== null
+      ? "Kafka SRE diagnostic plan: Not checked. The verifier asked for a repair of this reply first. No command was run."
+      : await runDiagnosticPlan(text);
+    if (!note) return outcome;
+    const shown = outcome?.message ?? event.message;
+    return { message: replaceAssistantText(shown, `${assistantText(shown)}\n\n${note}`) };
   });
 }
