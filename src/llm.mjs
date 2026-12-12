@@ -214,13 +214,14 @@ async function completeOne(packet, options) {
     ? (Array.isArray(body?.content) ? body.content.filter((block) => block?.type === "text").map((block) => block.text ?? "").join("") : "")
     : body?.choices?.[0]?.message?.content ?? "";
   const text = stripThinking(raw);
+  // Anthropic names a token-cap stop max_tokens. OpenAI-compatible APIs name it length.
+  const lengthStop = api === "anthropic" ? body?.stop_reason === "max_tokens" : body?.choices?.[0]?.finish_reason === "length";
   if (!text) {
     // Thinking that fills the budget comes back with nothing left after the
     // tags are removed. Name the stop the API reported. A brief-type task can
     // raise its budget in llm.json. A fixed caller, such as a report summary
     // or Curate, cannot, so it is told to turn thinking off.
-    const stopped = api === "anthropic" ? body?.stop_reason === "max_tokens" : body?.choices?.[0]?.finish_reason === "length";
-    if (stopped) {
+    if (lengthStop) {
       const stop = api === "anthropic" ? "stop_reason" + "=" + "max_tokens" : "finish_reason" + "=" + "length";
       const advice = options.configurableBudget === true
         ? "Raise maxTokens or taskMaxTokens for this model in config/llm.json, or turn thinking off with chatTemplateKwargs or in the model server."
@@ -234,7 +235,18 @@ async function completeOne(packet, options) {
     }
     return { used: false, text: "", reason: "Local model returned an empty answer.", providerError: false };
   }
-  return { used: true, text, reason: `${model} via ${root}`, model, providerError: false };
+  // endpoint is the URL this call used, so a hybrid fallback is labelled from
+  // the model that answered. lengthStop is only set when the provider cut the
+  // reply; the text itself stays intact for every other caller.
+  return {
+    used: true,
+    text,
+    reason: `${model} via ${root}`,
+    model,
+    endpoint: root,
+    ...(lengthStop ? { lengthStop: true } : {}),
+    providerError: false,
+  };
 }
 
 // One question, one answer. mode "single" (and a missing mode) calls the

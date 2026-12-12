@@ -1,5 +1,6 @@
 import { citedLine } from "./evidence.mjs";
 import { pastIncidentSection } from "./incidents-memory.mjs";
+import { isLocalModelUrl } from "./llm.mjs";
 import { activeDecisionSection } from "./memory.mjs";
 import { formatWarsaw } from "./time.mjs";
 
@@ -44,6 +45,37 @@ function hypothesisBullets(report) {
   const bullets = (report.abstentions ?? []).map((line) => `- ${line}`);
   if (report.rootCauses?.length) bullets.push(`- Candidate root causes from plan_diagnostics, none verified: ${report.rootCauses.join(", ")}.`);
   return bullets.length ? bullets : ["- None."];
+}
+
+const LOCAL_LEAD = "A local model restated the facts below. The sections above stay authoritative.";
+const HOSTED_LEAD = "A hosted model restated the facts below. The sections above stay authoritative.";
+const CAP_NOTE = "The reply stopped at the token cap.";
+const CAP_ONLY = "The reply stopped at the token cap. The sections above stay authoritative.";
+
+// The text after the last sentence end is an unfinished fragment. A length
+// stop drops it. Any other stop is left alone, so a short complete answer
+// stays byte for byte.
+function throughLastSentence(text) {
+  if (typeof text !== "string" || text.length === 0) return "";
+  let end = -1;
+  for (let i = 0; i < text.length; i += 1) {
+    const ch = text[i];
+    if (ch === "." || ch === "!" || ch === "?") end = i;
+  }
+  if (end < 0) return "";
+  return text.slice(0, end + 1);
+}
+
+function modelWords(report) {
+  const model = report.model;
+  if (!model.used) return `Not used. ${model.reason}`;
+  const stopped = model.lengthStop === true;
+  const printed = stopped ? throughLastSentence(model.text) : model.text;
+  const tail = `${verifierLine(report.verification)}${omittedParagraph(report)}`;
+  if (stopped && printed === "") return `${CAP_ONLY}${tail}`;
+  const lead = isLocalModelUrl(model.endpoint) ? LOCAL_LEAD : HOSTED_LEAD;
+  const note = stopped ? `\n\n${CAP_NOTE}` : "";
+  return `${lead}\n\n${printed}${note}${tail}`;
 }
 
 export function renderReport(report) {
@@ -91,9 +123,7 @@ export function renderReport(report) {
     "",
     "## Model",
     "",
-    report.model.used
-      ? `A local model restated the facts below. The sections above stay authoritative.\n\n${report.model.text}${verifierLine(report.verification)}${omittedParagraph(report)}`
-      : `Not used. ${report.model.reason}`,
+    modelWords(report),
     "",
   ];
   return lines.join("\n");
