@@ -3,6 +3,7 @@ import { readFile, readdir } from "node:fs/promises";
 import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
+import { inspectCollectorList } from "../src/failure-classifier.mjs";
 import { collectCluster } from "../src/k8s.mjs";
 
 // Assembled from the object shapes collectCluster already summarizes.
@@ -77,4 +78,36 @@ test("collectCluster keeps Ready, a not-ready pod, a Warning, a failed task trac
   assert.ok(lines.includes("KafkaConnector mirror-source (connect-b) Ready=True, connector state RUNNING, tasks 1/1 running"), lines);
   assert.ok(calls.some((args) => args.includes("-n") && args[args.indexOf("-n") + 1] === "connect-b" && args.includes("kafkaconnect")));
   assert.ok(calls.some((args) => args.includes("-n") && args[args.indexOf("-n") + 1] === "connect-a" && args.includes("kafkaconnector")));
+  assert.deepEqual(facts.failures ?? [], []);
+});
+
+test("corpus fixtures satisfy the status contract, and a continue token or a named empty list does not", async () => {
+  const kafka = await loadList("kafka");
+  const connects = await loadList("kafkaconnect");
+  const connectors = await loadList("kafkaconnector");
+  const pods = await loadList("pods");
+  assert.deepEqual(inspectCollectorList(kafka, { kind: "kafka", name: "demo" }), []);
+  assert.deepEqual(inspectCollectorList({ ...connects, items: connects.items.filter((item) => item.metadata.name === "connect-a") }, { kind: "kafkaconnect", name: "connect-a" }), []);
+  assert.deepEqual(inspectCollectorList(connectors, { kind: "kafkaconnector", name: "" }), []);
+  assert.deepEqual(inspectCollectorList(pods, { kind: "pod", name: "demo" }), []);
+
+  const partial = inspectCollectorList({
+    items: kafka.items,
+    metadata: { continue: "more-pages" },
+  }, { kind: "kafka", name: "demo" });
+  assert.equal(partial.length, 1);
+  assert.equal(partial[0].class, "CONTRACT_VIOLATION");
+  assert.equal(partial[0].check, "pagination-continue");
+  assert.equal(partial[0].message.includes("more-pages"), false);
+
+  const missing = inspectCollectorList({ items: [] }, { kind: "kafka", name: "demo" });
+  assert.equal(missing[0].check, "named-resource-empty");
+  assert.equal(missing[0].class, "CONTRACT_VIOLATION");
+  assert.deepEqual(inspectCollectorList({ items: [] }, { kind: "kafka", name: "" }), []);
+  assert.deepEqual(inspectCollectorList({ items: [] }, { kind: "kafkaconnector", name: "connect-a" }), []);
+
+  const drifted = inspectCollectorList({
+    items: [{ metadata: { name: "demo" }, status: { conditions: [{ type: "NotReady", status: "True" }] } }],
+  }, { kind: "kafka", name: "demo" });
+  assert.ok(drifted.some((item) => item.check === "missing-status-field"));
 });

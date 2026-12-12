@@ -1,6 +1,7 @@
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { isK8sName } from "./bundle.mjs";
+import { callWithClassifiedRetry, classifyFailure, classifyThrown, FAILURE_CLASS, inspectCollectorList } from "./failure-classifier.mjs";
 import { redactSecrets } from "./memory.mjs";
 
 const execFileAsync = promisify(execFile);
@@ -108,7 +109,51 @@ function pointValue(point) {
 
 // The latest reading of one kubelet volume metric, per PVC, for one cluster and
 // namespace. Returns Map(pvcName -> { value, at }).
-export async function fetchLatest({ project, cluster, namespace, metric, token, fetchImpl = globalThis.fetch, now = new Date() }) {
+async function monitoringGet(url, token, fetchImpl, timeoutMs, options = {}) {
+  const outcome = await callWithClassifiedRetry(async () => {
+    let response;
+    try {
+      response = await fetchImpl(url, {
+        headers: { authorization: `Bearer ${token}` },
+        redirect: "error",
+        signal: AbortSignal.timeout(timeoutMs),
+      });
+    } catch (error) {
+      const timedOut = error?.name === "TimeoutError" || error?.name === "AbortError";
+      const err = new Error(timedOut ? "Cloud Monitoring timed out." : "Cloud Monitoring was not reached.");
+      err.failure = classifyFailure({
+        name: error?.name,
+        code: error?.code || error?.cause?.code,
+        message: err.message,
+        timedOut,
+        collector: "disk",
+      });
+      throw err;
+    }
+    if (!response.ok) {
+      let detail = "";
+      try { detail = String((await response.json())?.error?.message ?? "").split("\n")[0].slice(0, 160); } catch { /* no body */ }
+      const err = new Error(`Cloud Monitoring returned HTTP ${response.status}${detail ? `: ${detail}` : ""}`);
+      err.status = response.status;
+      err.failure = classifyFailure({ status: response.status, message: err.message, collector: "disk" });
+      throw err;
+    }
+    try {
+      return await response.json();
+    } catch (error) {
+      const err = new Error("Cloud Monitoring returned a body that was not JSON.");
+      err.contract = "unparseable-json";
+      err.collector = "disk";
+      err.failure = classifyThrown(err);
+      err.cause = error;
+      throw err;
+    }
+  }, { retryCap: options.retryCap, delay: options.delay });
+  if (!outcome.ok) throw outcome.error;
+  return outcome.value;
+}
+
+export async function fetchLatest({ project, cluster, namespace, metric, token, fetchImpl = globalThis.fetch, now = new Date(), retryCap, delay }) {
   const filter = `metric.type="prometheus.googleapis.com/${metric}/gauge" AND resource.labels.cluster="${cluster}" AND resource.labels.namespace="${namespace}"`;
   const latest = new Map();
   let pageToken = "";
@@ -120,23 +165,7 @@ export async function fetchLatest({ project, cluster, namespace, metric, token, 
       pageSize: "500",
     });
     if (pageToken) params.set("pageToken", pageToken);
-    let response;
-    try {
-      response = await fetchImpl(`${MONITORING}/${project}/timeSeries?${params}`, {
-        headers: { authorization: `Bearer ${token}` },
-        redirect: "error",
-        signal: AbortSignal.timeout(20_000),
-      });
-    } catch (error) {
-      const timedOut = error?.name === "TimeoutError" || error?.name === "AbortError";
-      throw new Error(timedOut ? "Cloud Monitoring timed out." : "Cloud Monitoring was not reached.");
-    }
-    if (!response.ok) {
-      let detail = "";
-      try { detail = String((await response.json())?.error?.message ?? "").split("\n")[0].slice(0, 160); } catch { /* no body */ }
-      throw new Error(`Cloud Monitoring returned HTTP ${response.status}${detail ? `: ${detail}` : ""}`);
-    }
-    const body = await response.json();
+    const body = await monitoringGet(`${MONITORING}/${project}/timeSeries?${params}`, token, fetchImpl, 20_000, { retryCap, delay });
     for (const series of body?.timeSeries ?? []) {
       const pvc = series?.metric?.labels?.persistentvolumeclaim;
       const value = pointValue(series?.points?.[0]);
@@ -154,7 +183,7 @@ export async function fetchLatest({ project, cluster, namespace, metric, token, 
 // The last few hours of one kubelet volume metric, per PVC, as 10-minute means:
 // Map(pvcName -> [{ t (ms), v }] oldest first). A pod that moved node has one
 // series per node, so they are merged by timestamp.
-export async function fetchHistory({ project, cluster, namespace, metric, token, fetchImpl = globalThis.fetch, now = new Date(), hours = HISTORY_HOURS }) {
+export async function fetchHistory({ project, cluster, namespace, metric, token, fetchImpl = globalThis.fetch, now = new Date(), hours = HISTORY_HOURS, retryCap, delay }) {
   const filter = `metric.type="prometheus.googleapis.com/${metric}/gauge" AND resource.labels.cluster="${cluster}" AND resource.labels.namespace="${namespace}"`;
   const merged = new Map();
   let pageToken = "";
@@ -168,23 +197,7 @@ export async function fetchHistory({ project, cluster, namespace, metric, token,
       pageSize: "500",
     });
     if (pageToken) params.set("pageToken", pageToken);
-    let response;
-    try {
-      response = await fetchImpl(`${MONITORING}/${project}/timeSeries?${params}`, {
-        headers: { authorization: `Bearer ${token}` },
-        redirect: "error",
-        signal: AbortSignal.timeout(30_000),
-      });
-    } catch (error) {
-      const timedOut = error?.name === "TimeoutError" || error?.name === "AbortError";
-      throw new Error(timedOut ? "Cloud Monitoring timed out." : "Cloud Monitoring was not reached.");
-    }
-    if (!response.ok) {
-      let detail = "";
-      try { detail = String((await response.json())?.error?.message ?? "").split("\n")[0].slice(0, 160); } catch { /* no body */ }
-      throw new Error(`Cloud Monitoring returned HTTP ${response.status}${detail ? `: ${detail}` : ""}`);
-    }
-    const body = await response.json();
+    const body = await monitoringGet(`${MONITORING}/${project}/timeSeries?${params}`, token, fetchImpl, 30_000, { retryCap, delay });
     for (const series of body?.timeSeries ?? []) {
       const pvc = series?.metric?.labels?.persistentvolumeclaim;
       if (!pvc) continue;
@@ -419,18 +432,48 @@ export function proposeDisk({ rows, minFreePercent, facts = {} }) {
 // Every read below is a plain `kubectl get`. Names that go on an argv are
 // checked first (see isK8sName); the label selector is built from the
 // environment's own Kafka name.
-async function kubectlJson(environment, args, execImpl) {
-  const { stdout } = await execImpl("kubectl", [
-    "--context", environment.kubeContext, "--request-timeout=25s", "-n", environment.namespace, ...args,
-  ], { timeout: 35_000, maxBuffer: 8 * 1024 * 1024, encoding: "utf8" });
-  return JSON.parse(stdout);
+async function kubectlJson(environment, args, execImpl, options = {}) {
+  const outcome = await callWithClassifiedRetry(async () => {
+    let stdout = "";
+    try {
+      ({ stdout } = await execImpl("kubectl", [
+        "--context", environment.kubeContext, "--request-timeout=25s", "-n", environment.namespace, ...args,
+      ], { timeout: 35_000, maxBuffer: 8 * 1024 * 1024, encoding: "utf8" }));
+    } catch (error) {
+      const err = new Error(String(error?.message ?? error));
+      err.code = error?.code;
+      err.stderr = error?.stderr;
+      err.failure = { ...classifyThrown(error), collector: "disk" };
+      throw err;
+    }
+    try {
+      return JSON.parse(stdout);
+    } catch (error) {
+      const err = new Error("kubectl returned unparseable JSON.");
+      err.contract = "unparseable-json";
+      err.collector = "disk";
+      err.failure = classifyThrown(err);
+      throw err;
+    }
+  }, { retryCap: options.retryCap, delay: options.delay });
+  if (!outcome.ok) throw outcome.error;
+  return outcome.value;
 }
 
-async function brokerPods(environment, execImpl) {
+async function brokerPods(environment, execImpl, options = {}) {
   const selector = environment.kafka && isK8sName(environment.kafka)
     ? `strimzi.io/cluster=${environment.kafka},strimzi.io/broker-role=true`
     : "strimzi.io/broker-role=true";
-  const list = await kubectlJson(environment, ["get", "pods", "-l", selector, "-o", "json"], execImpl);
+  const list = await kubectlJson(environment, ["get", "pods", "-l", selector, "-o", "json"], execImpl, options);
+  // A partial page or a body that is not a list would leave brokers out, and a
+  // broker that is left out has no reading and no finding. Only the list is
+  // checked here: the pod status fields belong to the health check.
+  const [violation] = inspectCollectorList(list, { kind: "pod", collector: "disk", fields: [] });
+  if (violation) {
+    const err = new Error(violation.message);
+    err.failure = violation;
+    throw err;
+  }
   return (list.items ?? []).map((pod) => ({
     pod: pod.metadata?.name,
     pool: pod.metadata?.labels?.["strimzi.io/pool-name"] ?? "",
@@ -486,16 +529,24 @@ async function proposalFacts(environment, rows, brokers, execImpl) {
 export async function collectDisk(environment, options = {}) {
   const { execImpl = execFileAsync, fetchImpl = globalThis.fetch, token = tokenProvider({ exec: execImpl }), now = new Date() } = options;
   const minFreePercent = environment.diskFreeMinPercent ?? DEFAULT_MIN_FREE_PERCENT;
-  const none = (gap) => ({ lines: [], gaps: [gap], proposals: [], rows: [], minFreePercent });
+  const none = (gap, failures = []) => ({ lines: [], gaps: [gap], proposals: [], rows: [], minFreePercent, failures });
+  const contractFailures = (gap, error) => {
+    const failure = error?.failure ?? classifyThrown(error);
+    return failure?.class === FAILURE_CLASS.CONTRACT_VIOLATION
+      ? [{ ...failure, collector: "disk", message: gap, environment: environment.name || "" }]
+      : [];
+  };
+  const noted = (gap, error) => none(gap, contractFailures(gap, error));
+  const failures = [];
 
   const target = monitoringTarget(environment);
   if (!target.ok) return none(`Broker disk space was not checked: ${target.reason}`);
 
   let brokers;
   try {
-    brokers = await brokerPods(environment, execImpl);
+    brokers = await brokerPods(environment, execImpl, options);
   } catch (error) {
-    return none(`Broker disk space was not checked: the broker pods could not be listed (${String(error?.message ?? error).split("\n")[0].slice(0, 120)}).`);
+    return noted(`Broker disk space was not checked: the broker pods could not be listed (${String(error?.message ?? error).split("\n")[0].slice(0, 120)}).`, error);
   }
   if (brokers.length === 0) {
     return none("Broker disk space was not checked: no pods labelled strimzi.io/broker-role=true were found.");
@@ -505,10 +556,10 @@ export async function collectDisk(environment, options = {}) {
   let capacity;
   try {
     const bearer = await token();
-    const query = (metric) => fetchLatest({ ...target, namespace: environment.namespace, metric, token: bearer, fetchImpl, now });
+    const query = (metric) => fetchLatest({ ...target, namespace: environment.namespace, metric, token: bearer, fetchImpl, now, retryCap: options.retryCap, delay: options.delay });
     [available, capacity] = await Promise.all([query("kubelet_volume_stats_available_bytes"), query("kubelet_volume_stats_capacity_bytes")]);
   } catch (error) {
-    return none(`Broker disk space was not checked: ${String(error?.message ?? error).split("\n")[0].slice(0, 200)}`);
+    return noted(`Broker disk space was not checked: ${String(error?.message ?? error).split("\n")[0].slice(0, 200)}`, error);
   }
 
   const { rows, unmeasured } = evaluateDisk({ brokers, available, capacity, minFreePercent });
@@ -524,14 +575,18 @@ export async function collectDisk(environment, options = {}) {
   if (horizonHours > 0 && rows.length > 0) {
     try {
       const bearer = await token();
-      const history = (metric) => fetchHistory({ ...target, namespace: environment.namespace, metric, token: bearer, fetchImpl, now });
+      const history = (metric) => fetchHistory({ ...target, namespace: environment.namespace, metric, token: bearer, fetchImpl, now, retryCap: options.retryCap, delay: options.delay });
       const [availableHistory, capacityHistory] = await Promise.all([history("kubelet_volume_stats_available_bytes"), history("kubelet_volume_stats_capacity_bytes")]);
       const { short } = attachForecasts(rows, availableHistory, capacityHistory, { minFreePercent, horizonHours });
       if (short.length) {
         gaps.push(`No disk growth forecast for ${short.join(", ")}: a forecast needs about ${MIN_SPAN_HOURS} hours of history, and a broker added more recently has less.`);
       }
     } catch (error) {
-      gaps.push(`Disk growth was not forecast: ${String(error?.message ?? error).split("\n")[0].slice(0, 200)}`);
+      const gap = `Disk growth was not forecast: ${String(error?.message ?? error).split("\n")[0].slice(0, 200)}`;
+      gaps.push(gap);
+      // The reading above still stands. A contract break in the history is kept
+      // so it gets a packet, not only a note.
+      failures.push(...contractFailures(gap, error));
     }
   }
 
@@ -543,5 +598,6 @@ export async function collectDisk(environment, options = {}) {
     rows,
     minFreePercent,
     horizonHours,
+    failures,
   };
 }

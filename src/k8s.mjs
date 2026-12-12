@@ -2,6 +2,7 @@ import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 
 import { collectorId } from "./checks.mjs";
+import { callWithClassifiedRetry, classifyThrown, inspectCollectorList } from "./failure-classifier.mjs";
 import { scrubText } from "./scrub.mjs";
 
 const execFileAsync = promisify(execFile);
@@ -183,18 +184,43 @@ function kubeArgs(cluster, rest, namespace) {
   return [...args, ...rest];
 }
 
-async function kubectlJson(cluster, args, execImpl, namespace) {
-  const { stdout } = await execImpl("kubectl", kubeArgs(cluster, args, namespace), {
-    timeout: 20_000,
-    maxBuffer: 16 * 1024 * 1024,
-    encoding: "utf8",
-  });
-  return JSON.parse(stdout);
+async function kubectlJson(cluster, args, execImpl, namespace, options = {}) {
+  // The resource kind, so a failure names the fixture that pins its shape.
+  const collector = options.collector || "k8s";
+  const outcome = await callWithClassifiedRetry(async () => {
+    let stdout = "";
+    try {
+      ({ stdout } = await execImpl("kubectl", kubeArgs(cluster, args, namespace), {
+        timeout: 20_000,
+        maxBuffer: 16 * 1024 * 1024,
+        encoding: "utf8",
+      }));
+    } catch (error) {
+      const failure = classifyThrown(error);
+      const err = new Error(String(error?.message ?? error));
+      err.failure = { ...failure, collector };
+      err.code = error?.code;
+      err.stderr = error?.stderr;
+      err.killed = error?.killed;
+      throw err;
+    }
+    try {
+      return JSON.parse(stdout);
+    } catch (error) {
+      const err = new Error(String(error?.message ?? error));
+      err.contract = "unparseable-json";
+      err.collector = collector;
+      err.failure = classifyThrown(err);
+      throw err;
+    }
+  }, { retryCap: options.retryCap, delay: options.delay });
+  if (!outcome.ok) throw outcome.error;
+  return outcome.value;
 }
 
 // `only` is a set of parts (kafka, pods, events, connect) for a check that reads
 // less than everything; without it every part is read, as before.
-export async function collectCluster(cluster, execImpl = execFileAsync, only = null) {
+export async function collectCluster(cluster, execImpl = execFileAsync, only = null, options = {}) {
   // Fixed kubectl gets. Incident text is never copied onto this argv.
   const podLabel = cluster.kafka ? `strimzi.io/cluster=${cluster.kafka}` : "strimzi.io/kind";
   const calls = [
@@ -206,6 +232,7 @@ export async function collectCluster(cluster, execImpl = execFileAsync, only = n
   const scopeNames = [cluster.kafka, cluster.kafka, cluster.kafka];
   const namespaces = [cluster.namespace, cluster.namespace, cluster.namespace];
   const partOf = ["kafka", "pods", "events"];
+  const resourceKinds = ["kafka", "pod", "event"];
 
   // One KafkaConnect and one KafkaConnector get per configured Connect cluster.
   // Each entry carries its own namespace, which may differ from the Kafka
@@ -217,40 +244,68 @@ export async function collectCluster(cluster, execImpl = execFileAsync, only = n
     scopeNames.push(connect.name);
     namespaces.push(ns);
     partOf.push("connect");
+    resourceKinds.push("kafkaconnect");
     calls.push(["get", "kafkaconnector", "-l", `strimzi.io/cluster=${connect.name}`, "-o", "json"]);
     summarizers.push(summarizeKafkaConnector);
     scopeNames.push("");
     namespaces.push(ns);
     partOf.push("connect");
+    resourceKinds.push("kafkaconnector");
   }
 
   const wanted = calls.map((_, index) => index).filter((index) => !only || only.has(partOf[index]));
   if (wanted.length === 0) {
     // A check that reads only Connect, on an environment that has none configured.
-    return { source: "unread", lines: [], errors: [`${cluster.name} has no Connect cluster configured, so there is nothing for this check to read.`] };
+    return { source: "unread", lines: [], errors: [`${cluster.name} has no Connect cluster configured, so there is nothing for this check to read.`], failures: [] };
   }
 
   const facts = [];
   const errors = [];
+  const failures = [];
   const succeeded = new Set();
   const failed = new Set();
   let sawData = false;
 
   for (const i of wanted) {
     const part = partOf[i];
+    const kind = resourceKinds[i];
+    let json;
     try {
-      const json = scopeToKafka(redact(await kubectlJson(cluster, calls[i], execImpl, namespaces[i])), scopeNames[i]);
-      sawData = true;
-      succeeded.add(part);
-      facts.push(...summarizers[i](json));
+      json = await kubectlJson(cluster, calls[i], execImpl, namespaces[i], { ...options, collector: kind });
     } catch (error) {
       failed.add(part);
+      const failure = error?.failure ?? classifyThrown(error);
+      failures.push({ ...failure, collector: failure.collector || kind, environment: cluster.name || "", inputs: { context: cluster.kubeContext, namespace: namespaces[i], args: calls[i] } });
       const code = error?.code;
-      const missing = code === "ENOENT" || /not found/i.test(error?.message ?? "");
-      errors.push(missing && code === "ENOENT"
+      errors.push(code === "ENOENT"
         ? "kubectl is not on PATH."
-        : `kubectl ${calls[i].join(" ")} failed: ${scrubText(error?.message ?? error)}`);
+        : `kubectl ${calls[i].join(" ")} failed: ${scrubText(error?.message ?? error)} [${failure.class}]`);
       if (code === "ENOENT") break;
+      continue;
+    }
+    const scoped = scopeToKafka(redact(json), scopeNames[i]);
+    // continue is read on the raw list. redact() drops secret-shaped keys, not metadata.continue.
+    if (json?.metadata?.continue && scoped && typeof scoped === "object") {
+      scoped.metadata = { ...(scoped.metadata ?? {}), continue: json.metadata.continue };
+    }
+    const violations = inspectCollectorList(scoped, { kind, name: scopeNames[i] || "", collector: kind });
+    const blocksSummary = violations.some((item) => item.check === "named-resource-empty" || item.check === "list-shape");
+    if (!blocksSummary) {
+      sawData = true;
+      facts.push(...summarizers[i](scoped));
+    }
+    if (violations.length === 0) {
+      succeeded.add(part);
+      continue;
+    }
+    failed.add(part);
+    for (const violation of violations) {
+      errors.push(violation.message);
+      failures.push({
+        ...violation,
+        inputs: { context: cluster.kubeContext, namespace: namespaces[i], name: scopeNames[i] || "", args: calls[i] },
+        environment: cluster.name || "",
+      });
     }
   }
 
@@ -265,6 +320,7 @@ export async function collectCluster(cluster, execImpl = execFileAsync, only = n
     source: sawData ? "live" : "unread",
     lines: facts,
     errors,
+    failures,
     succeeded: ids,
   };
 }

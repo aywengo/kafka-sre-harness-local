@@ -151,8 +151,12 @@ test("a tick runs a loop, sets off the one that follows, alerts once, and record
   assert.match(first.stderr, /stg-connectors: set off by stg-health/);
   assert.match(first.stderr, /Ran 2 of 2 due schedule\(s\)\./);
 
-  const files = (await readdir(path.join(dir, "outbox"))).sort();
-  assert.equal(files.length, 3, "the health report, the alert, and the connectors report");
+  const names = (await readdir(path.join(dir, "outbox"))).sort();
+  const files = names.filter((name) => name !== "failures");
+  assert.equal(files.length, 3, `the health report, the alert, and the connectors report (${names.join(", ")})`);
+  const packetDir = path.join(dir, "outbox", "failures");
+  const packets = names.includes("failures") ? (await readdir(packetDir)).filter((name) => name.endsWith(".md")) : [];
+  assert.ok(packets.length > 0, "a named Kafka with 0 items writes a scrubbed failure packet");
   const texts = await Promise.all(files.map((name) => readFile(path.join(dir, "outbox", name), "utf8")));
   const alert = texts.find((text) => text.startsWith("# ALERT stg: 1 new finding (loop stg-health)"));
   assert.ok(alert, "the alert says what is new and in which loop");
@@ -169,5 +173,6 @@ test("a tick runs a loop, sets off the one that follows, alerts once, and record
   assert.match(second.stderr, /Ran 1 of 1 due schedule\(s\)\./);
   assert.equal(second.stderr.includes("alert stg-health"), false);
   assert.equal(second.stderr.includes("set off by"), false);
-  assert.equal((await readdir(path.join(dir, "outbox"))).length, 4, "only the new health report");
+  const later = (await readdir(path.join(dir, "outbox"))).filter((name) => name !== "failures");
+  assert.equal(later.length, 4, "only the new health report");
 });

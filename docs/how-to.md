@@ -382,6 +382,27 @@ Certificate, token, password, keystore, truststore, and PEM bodies are removed b
 
 `health` turns the registry probe on. When `schemaRegistryUrl` is set it sends `GET /subjects`. An empty URL is recorded as not set.
 
+## When a read fails
+
+A failed read is one of four classes, from `src/failure-classifier.mjs`. The class decides whether that same call is tried again.
+
+| Class | What it covers | What the harness does |
+| --- | --- | --- |
+| `TEMPORARY` | HTTP 429, 502, 503, or 504, a timeout, or throttling | Tries the call again, at most twice more (three attempts), then names it under Not checked |
+| `NEEDS_HUMAN` | HTTP 401 or 403, Kubernetes Forbidden, an expired kubeconfig or OIDC token, or `ECONNREFUSED` to a required local service | Stops. The report says so. The same call is not tried again |
+| `BAD_ARGUMENTS` | HTTP 400, 404, or 422, an unknown resource, CRD, or namespace, or an invalid flag | Stops and keeps the error text, so the argument can be corrected. The same call is not tried again |
+| `CONTRACT_VIOLATION` | Unparseable JSON, a required status field missing, a list whose `metadata.continue` is set, or a named Kafka or KafkaConnect that comes back with 0 items and no API error | Stops. The line is under Not checked. A scrubbed packet is written under `outbox/failures/`, and `memory flag --kind gap` points at that file |
+
+The process does not edit `src/` while it runs. A contract break is a packet and a flag, for a person to fix on a branch and open a pull request.
+
+A non-empty `metadata.continue` on a Kubernetes list means the read was partial. That part is not treated as a complete healthy cluster. A configured Kafka name, or a configured KafkaConnect name, with no matching item and no API error is the same class. Zero connectors on a Connect cluster that did answer is allowed: the check is the named Connect resource, not every connector. The fields the check expects are the ones in `tests/fixtures/collector/kafka.strimzi.io-v1beta2-kafka-3.9.0/`, pinned by `tests/collector-corpus.test.mjs`. Schema Registry `GET /subjects` has to come back as a JSON array of subject name strings.
+
+The packet is markdown and JSON. `src/scrub.mjs` runs on it before the write, so a token, a password, or a PEM block in the error text is not stored. The packet names the collector or tool, the class, the redacted inputs, the HTTP status or exit code, the contract check that failed, and a fixture hint. When `KAFKA_SRE_SANDBOX_WORKDIR` is set, the file is written inside that directory even if the outbox path points somewhere else.
+
+The connect command on an environment is the operator's tunnel. It is a configured step, separate from the classifier's retry. A Forbidden or a refused connection still runs that command once when it is configured, then looks again. If the second look fails, the line stays under Not checked.
+
+Pi's verifier tool uses the same classes. A timeout is `TEMPORARY` and a refused connection is `NEEDS_HUMAN`, which is the distinction between those two sentences. The HTTP call itself fails closed on the first timeout. The proposal repair loop is the counted retry, and it is not also multiplied here. Unparseable verifier JSON is a contract violation and writes a packet. The pinned failure mode on the verifier envelope stays `timeout`, `malformed-reply`, or `unknown-schema-or-version`. The class decides the retry for collectors. It does not add a new word to that envelope.
+
 ## How a playbook is chosen
 
 The incident's `playbook` field wins. Otherwise the text is matched in this order:

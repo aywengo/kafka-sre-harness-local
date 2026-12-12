@@ -11,6 +11,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { createInterface } from "node:readline";
 import { judgeCallOptions } from "../src/risk-judge.mjs";
+import { runPiTool } from "../src/failure-classifier.mjs";
 import {
   VERIFIER_TOOLS,
   callVerifier,
@@ -151,8 +152,18 @@ async function handle(message) {
     if (typeof name !== "string" || !VERIFIER_TOOLS.includes(name) || (args !== undefined && (typeof args !== "object" || Array.isArray(args)))) {
       envelope = unknownToolEnvelope();
     } else {
-      const reply = await callVerifier(name, args ?? {}, name === "evaluate_risk" ? await judgeCallOptions(root) : {});
-      envelope = reply.envelope;
+      const callOptions = name === "evaluate_risk" ? await judgeCallOptions(root) : {};
+      // callVerifier defaults to retryCap 0: it already classified the call and
+      // does not retry it. This wrapper does not try the call again either. A
+      // contract break writes a scrubbed packet.
+      const reply = await runPiTool(name, () => callVerifier(name, args ?? {}, { ...callOptions, emitPacket: false }), {
+        retryCap: 0,
+        delay: async () => {},
+        emitPacket: true,
+        outbox: process.env.KAFKA_SRE_SANDBOX_WORKDIR ? undefined : path.join(root, "outbox"),
+        env: process.env,
+      });
+      envelope = reply.envelope ?? unknownToolEnvelope();
     }
     send({ jsonrpc: "2.0", id, result: toolResult(envelope) });
     return;

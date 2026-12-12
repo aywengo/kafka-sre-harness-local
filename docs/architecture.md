@@ -63,7 +63,7 @@ When that answer is `allow` or `ask`, Pi and Claude Code make one more check bef
 | Proposed actions | Only when there are any, for example a broker disk under its minimum |
 | Cited | What `lookup_kb` or `lookup_fact_frames` returned, with version, conditions, and relative source. Filled only with `--cite`. See [Evidence labels](verifier.md#evidence-labels) |
 | Hypothesis | A line for each required collector or record condition that was not observed, as `Insufficient live evidence — run <read-only check> first`. Unverified |
-| Not checked | A fixed sentence for the playbook, plus kubectl or config errors, and any lookup that was not answered |
+| Not checked | A fixed sentence for the playbook, plus kubectl or config errors, a contract violation, and any lookup that was not answered |
 | Model | Restatement, or the reason it was unused |
 
 `Cluster read` is `fixture`, `live`, or `unread`. Playbooks are `consumer-lag`, `schema-registry`, `pod-not-ready`, and `strimzi-health`. See [How a playbook is chosen](how-to.md#how-a-playbook-is-chosen).
@@ -86,6 +86,14 @@ Webhook posts set `redirect: "error"`. The model call does too. Webhook URLs are
 The collector's argv is fixed. Incident text is interpolated into the markdown and the model packet only.
 
 See [Memory architecture](memory-architecture.md) for how `memory/`, `outbox/journal/`, and `outbox/audit/` separate concerns, how the journal timeline reads them, and how `memory recall` searches the local index (`#20`).
+
+## Failure classes
+
+`src/failure-classifier.mjs` labels a failed read before the report is written. `TEMPORARY` (HTTP 429, 502, 503, 504, a timeout, or throttling) is tried again at most twice more, then named under Not checked. `NEEDS_HUMAN` (HTTP 401 or 403, Kubernetes Forbidden, an expired kubeconfig or OIDC token, or `ECONNREFUSED` on a required local service) stops immediately. `BAD_ARGUMENTS` (HTTP 400, 404, or 422, an unknown resource, CRD, or namespace, or an invalid flag) stops and keeps the error text. `CONTRACT_VIOLATION` (unparseable JSON, a missing status field, a Kubernetes list with `metadata.continue` set, or a configured Kafka or KafkaConnect name that matches 0 items with no API error) stops, shows under Not checked, and writes a scrubbed packet under `outbox/failures/` plus a `memory flag --kind gap` that points at it.
+
+The same module is used by `src/k8s.mjs`, `src/registry.mjs`, `src/connect.mjs`, `src/disk.mjs`, and `src/verifier.mjs`. Triage writes the packet. Pi's verifier tool (`scripts/verifier-mcp.mjs`) does too, through `runPiTool`. The running process does not edit its own source. A contract break is a packet for a person to fix on a branch. See [When a read fails](how-to.md#when-a-read-fails).
+
+A non-empty `metadata.continue` means the list was partial, so that part is not reported as a complete healthy read. The status fields are the ones pinned in `tests/collector-corpus.test.mjs` against `tests/fixtures/collector/kafka.strimzi.io-v1beta2-kafka-3.9.0/`. When `KAFKA_SRE_SANDBOX_WORKDIR` is set, the packet stays inside that directory. The text goes through `src/scrub.mjs` first.
 
 ## Write gate
 
@@ -145,6 +153,7 @@ The second layer is the containment. `auto` tries Seatbelt, then docker, then po
 | `src/cli.mjs` | Argv, commands, state file |
 | `src/triage.mjs` | One incident to a report object |
 | `src/k8s.mjs` | Three kubectl gets, redaction, one-line summaries |
+| `src/failure-classifier.mjs` | TEMPORARY, NEEDS_HUMAN, BAD_ARGUMENTS, and CONTRACT_VIOLATION, plus the scrubbed failure packet |
 | `src/registry.mjs` | `GET /subjects` |
 | `src/llm.mjs` | Loopback check, one completion, think-tag strip |
 | `src/report.mjs` | Playbook, findings, markdown |

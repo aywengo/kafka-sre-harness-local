@@ -25,6 +25,7 @@ import "./drift-gate.test.mjs";
 import "./environments.test.mjs";
 import "./evaluate-risk.test.mjs";
 import "./evidence.test.mjs";
+import "./failure-classifier.test.mjs";
 import "./features.test.mjs";
 import "./findings.test.mjs";
 import "./free-text-scrub.test.mjs";

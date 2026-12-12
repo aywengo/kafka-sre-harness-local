@@ -2,13 +2,14 @@ import { ensureReachable } from "./connect.mjs";
 import { abstentionLine, abstentionSentence, bareAbstentionLine, citedLine } from "./evidence.mjs";
 import { collectEvidence } from "./evidence-lookup.mjs";
 import { collectDisk } from "./disk.mjs";
+import { FAILURE_CLASS, settleFailures } from "./failure-classifier.mjs";
 import { checkParts, collectorId, KUBECTL_PARTS } from "./checks.mjs";
 import { collectCluster, collectObserved } from "./k8s.mjs";
 import { probeRegistry } from "./registry.mjs";
 import { summarizeWithRepair, TRIAGE_SYSTEM_PROMPT } from "./llm.mjs";
 import { findingKey, resourceLabel } from "./findings.mjs";
 import { matchPastIncidents } from "./incidents-memory.mjs";
-import { matchActiveDecisions } from "./memory.mjs";
+import { appendFlag, matchActiveDecisions } from "./memory.mjs";
 import { classifyPlaybook, findingsFrom, renderReport } from "./report.mjs";
 import { applyVerifierToReport, reviewVisibleText } from "./verifier-proposals.mjs";
 import { requireMaxRetries } from "./verifier-repair.mjs";
@@ -104,18 +105,21 @@ export async function triage(incident, options) {
   const clusterFacts = incident.observed
     ? collectObserved(incident.observed)
     : unreachable
-      ? { source: "unread", lines: [], errors: [`${cluster.name} is unreachable: ${reach.reason}`] }
+      ? { source: "unread", lines: [], errors: [`${cluster.name} is unreachable: ${reach.reason}`], failures: reach.failure ? [reach.failure] : [] }
       : needsCluster
-        ? await collectCluster(scoped, options.execImpl, parts)
-        : { source: "skipped", lines: [], errors: [] };
+        ? await collectCluster(scoped, options.execImpl, parts, {
+          retryCap: options.retryCap,
+          delay: options.failureDelay,
+        })
+        : { source: "skipped", lines: [], errors: [], failures: [] };
   if (reach.connected && reach.reachable) {
     clusterFacts.lines.unshift(`${cluster.name} did not answer, so its connect command ran before this read.`);
   }
 
   const probesRegistry = parts ? parts.has("registry") : playbook === "schema-registry" || options.probeRegistry;
   const registry = probesRegistry
-    ? await probeRegistry(scoped.schemaRegistryUrl, options.fetchImpl)
-    : { checked: false, lines: [] };
+    ? await probeRegistry(scoped.schemaRegistryUrl, options.fetchImpl, { retryCap: options.retryCap, delay: options.failureDelay })
+    : { checked: false, lines: [], failures: [] };
 
   // Free space on the brokers' disks. Only for a live read of a reachable
   // cluster: a fixture has no cluster to ask about, and an unreachable one
@@ -123,10 +127,31 @@ export async function triage(incident, options) {
   // under "Not checked".
   const disk = incident.observed || unreachable || !wants("disk")
     ? null
-    : await collectDisk(cluster, { execImpl: options.execImpl, fetchImpl: options.diskFetchImpl, token: options.diskToken, now: options.now });
+    : await collectDisk(cluster, { execImpl: options.execImpl, fetchImpl: options.diskFetchImpl, token: options.diskToken, now: options.now, retryCap: options.retryCap, delay: options.failureDelay });
 
   const observed = [...clusterFacts.lines, ...(disk?.lines ?? []), ...registry.lines];
   const gaps = [...clusterFacts.errors, ...(disk?.gaps ?? [])];
+  const failures = [
+    ...(clusterFacts.failures ?? []),
+    ...(registry.failures ?? []),
+    ...(disk?.failures ?? []),
+  ];
+  for (const failure of failures) {
+    if (failure?.class !== FAILURE_CLASS.CONTRACT_VIOLATION) continue;
+    if (failure.message && !gaps.includes(failure.message) && !observed.includes(failure.message)) gaps.push(failure.message);
+  }
+  if (options.outbox || options.emitPackets) {
+    const now = options.now ?? new Date();
+    await settleFailures(failures.map((failure) => ({ ...failure, environment: failure.environment || scoped.name })), {
+      outbox: options.outbox,
+      emitPacket: Boolean(options.outbox || options.emitPackets),
+      env: options.env,
+      memoryDir: options.memoryDir,
+      recordFlag: options.memoryDir
+        ? (fields) => appendFlag(options.memoryDir, fields, now)
+        : null,
+    });
+  }
   if (check && check !== "health") {
     gaps.push(`This was a ${check} check, so the rest of ${scoped.name} was not read.`);
   }

@@ -129,6 +129,8 @@ function mcpSession(url, timeoutMs) {
       PATH: process.env.PATH,
       KAFKA_SRE_VERIFIER_URL: url,
       KAFKA_SRE_VERIFIER_TIMEOUT_MS: String(timeoutMs),
+      // A malformed reply writes a failure packet. Keep it out of the real outbox.
+      KAFKA_SRE_SANDBOX_WORKDIR: scratch,
     },
     stdio: ["pipe", "pipe", "pipe"],
   });
