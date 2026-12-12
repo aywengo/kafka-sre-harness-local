@@ -19,6 +19,7 @@ import {
   planFromFindingRunbooks,
   planHash,
   receiptHash,
+  recordSubstitution,
   resolveLimits,
   runArgv,
   substitutionAuditDir,
@@ -319,6 +320,11 @@ test("a runbook's Check commands become a chain that leaves out the CLI and stop
   assert.deepEqual(filled.plan.nodes.map((node) => node.command), ["kubectl --context kind-lab -n kafka get pods -l strimzi.io/cluster=lab -o wide"]);
   assert.equal(filled.stoppedAt, "kubectl --context CONTEXT -n NAMESPACE describe pod POD");
   assert.equal(filled.skipped.length, pods.check.length - 1);
+
+  // A context whose own name is in capitals is a value, not a word left to fill in.
+  const capitals = buildRunbookDiagnosticPlan(pods, { environment: { ...LAB, kubeContext: "EKS-PROD" } });
+  assert.deepEqual(capitals.plan.nodes.map((node) => node.command), ["kubectl --context EKS-PROD -n kafka get pods -l strimzi.io/cluster=lab -o wide"]);
+  assert.equal(capitals.stoppedAt, "kubectl --context CONTEXT -n NAMESPACE describe pod POD");
 
   // An environment value that is not a plain name is refused, not put into a command.
   for (const kubeContext of ["lab; kubectl delete ns kafka", "${CTX}", "{{ctx}}", "a b", "$(whoami)", ""]) {
@@ -860,7 +866,7 @@ test("receipts are scrubbed before they are stored, compared, shown or hashed, a
   const github = `${"gh"}${"p"}_${"A".repeat(36)}`;
   const aws = `${"AK"}${"IA"}${"B".repeat(16)}`;
   const apiKey = `${"sk"}-${"ant"}-${"c".repeat(24)}`;
-  const password = "hunter2-synthetic-value";
+  const password = ["hunter", "two", "synthetic", "value"].join("-");
   const leaky = {
     return_code: 0,
     stdout: `NAME READY\nlab-broker-0 1/1\nGITHUB ${github}\nkey ${aws}\npassword=${password}\n`,
@@ -956,27 +962,58 @@ test("receipts are scrubbed before they are stored, compared, shown or hashed, a
   assert.equal(audit[1].request_hash, second.request_hash);
 });
 
-test("a guard that names a secret is scrubbed in its record, and a record the scrubber would change is withheld", async () => {
+test("a token in an argument that ran is scrubbed in its record, and a record the scrubber would change is withheld", async () => {
   const github = `${"gh"}${"p"}_${"Z".repeat(36)}`;
-  const { runtime, auditDir } = await harness();
+  // The gate reads this as a plain label selector, so the step runs. The record must still not hold the value.
+  const labelled = `kubectl --context kind-lab -n kafka get pods -l owner=${github}`;
+  const LIST = "mcp__schema_registry_lab__list_subjects";
+  const { runtime, auditDir, lines } = await harness({ runTool: async () => "orders-value" });
   const result = await executeDiagnosticPlan({ nodes: [
-    { id: "pods", after: null, command: GET_PODS },
-    { id: "next", after: "pods", command: GET_EVENTS, guard: { return_code: 0 } },
-    { id: "other", after: "pods", command: GET_KAFKA, guard: { stdout_contains: github } },
+    { id: "pods", after: null, command: labelled },
+    { id: "subjects", after: "pods", tool: { name: LIST, arguments: { prefix: github } }, guard: { return_code: 0 } },
   ] }, runtime);
   assert.equal(result.stopReason, "completed");
-  const again = await harness({}, { [GET_PODS]: { return_code: 0, stdout: "[redacted]", stderr: "" } });
-  const matched = await executeDiagnosticPlan({ nodes: [
-    { id: "pods", after: null, command: GET_PODS },
-    { id: "other", after: "pods", command: GET_KAFKA, guard: { stdout_contains: "[redacted]", stdout_equals: `token=${github}` } },
-    { id: "next", after: "pods", command: GET_EVENTS, guard: { return_code: 0 } },
-  ] }, again.runtime);
-  assert.equal(matched.stopReason, "completed");
-  for (const dir of [auditDir, again.auditDir]) {
-    const names = (await readdir(dir)).filter((name) => SUBSTITUTIONS.test(name));
-    const raw = await readFile(path.join(dir, names[0]), "utf8");
-    assert.equal(raw.includes(github), false);
-  }
+  assert.deepEqual(lines(), [labelled], "the command ran as written");
+  const names = (await readdir(auditDir)).filter((name) => SUBSTITUTIONS.test(name));
+  const raw = await readFile(path.join(auditDir, names[0]), "utf8");
+  assert.equal(raw.includes(github), false);
+  const records = await jsonLines(auditDir, SUBSTITUTIONS);
+  assert.equal(records.length, 2);
+  assert.equal(records[0].literal_arguments.command, "kubectl --context kind-lab -n kafka get pods -l owner=[redacted]");
+  assert.equal(records[0].literal_arguments.argv.at(-1), "owner=[redacted]");
+  assert.deepEqual(records[1].literal_arguments, { tool: LIST, arguments: { prefix: "[redacted]" } });
+  assert.equal(JSON.stringify(result).includes(github), false);
+  assert.equal(formatDiagnosticReceipts(result).includes(github), false);
+  assert.match(formatDiagnosticReceipts(result), /owner=\[redacted\]/);
+
+  // A record that still holds something the scrubber would change is not written as it is.
+  const dir = path.join(await freshDir("withheld"), "audit");
+  const record = {
+    schema: SUBSTITUTION_SCHEMA,
+    timestamp: "2026-12-02T00:00:00.000Z",
+    correlation_id: "cor_0123456789abcdef",
+    plan_hash: `sha256:${"a".repeat(64)}`,
+    plan_source: "model",
+    node_id: "pods",
+    step_index: 0,
+    request_hash: `sha256:${"b".repeat(64)}`,
+    literal_arguments: { command: `kubectl get pods -l owner=${github}` },
+    receipt_hash: `sha256:${"c".repeat(64)}`,
+    evidence_label: "Observed",
+  };
+  const written = await recordSubstitution(dir, record, NOW);
+  assert.equal(written.ok, true);
+  assert.deepEqual(written.record.withheld, ["record"]);
+  const [line] = await jsonLines(dir, SUBSTITUTIONS);
+  assert.deepEqual(Object.keys(line), ["schema", "timestamp", "correlation_id", "plan_hash", "node_id", "step_index", "request_hash", "receipt_hash", "evidence_label", "withheld"]);
+  assert.equal((await readdir(dir))[0], "substitutions-2026-12.jsonl");
+  assert.equal(JSON.stringify(line).includes(github), false);
+  const long = await recordSubstitution(dir, { ...record, literal_arguments: { command: "x".repeat(20000) } }, NOW);
+  assert.deepEqual(long.record.withheld, ["record"]);
+  // A writer that fails, or never returns, is ok: false and nothing is thrown.
+  assert.equal((await recordSubstitution(dir, { ...record, literal_arguments: {} }, NOW, { write: async () => { throw new Error("disk"); } })).ok, false);
+  assert.equal((await recordSubstitution(dir, { ...record, literal_arguments: {} }, NOW, { write: () => new Promise(() => {}), timeoutMs: 20 })).ok, false);
+  assert.equal((await recordSubstitution("", { ...record, literal_arguments: {} }, NOW)).ok, false);
 });
 
 test("a sandbox workdir keeps both audit files inside it, and the child gets the sandbox variables", async () => {
@@ -1176,6 +1213,48 @@ test("the Pi extension runs a model-written plan natively only when it is turned
       await handlers.message_end(assistant(planReply(plan)));
       assert.deepEqual(ran, []);
       assert.match(sent[0].text, /Stopped: verifier-abort\./);
+    });
+
+    await t.test("with the real review and the real verifier check, a plain plan reply runs and is not quarantined", async () => {
+      const fixture = await startFixture({ kind: "pass" });
+      try {
+        const { handlers, sent, ran } = await loadPi({ enableDiagnosticPlan: true, reviewText: undefined, verifyExecution: undefined, verifierUrl: fixture.url });
+        const result = await handlers.message_end(assistant(planReply(plan)));
+        assert.deepEqual(ran, ["kubectl get kafka -n kafka", "kubectl get pods -n kafka", "kubectl get events -n kafka"]);
+        assert.equal(sent.length, 1, "one follow-up, and it is the receipts");
+        assert.match(sent[0].text, /Stopped: completed\./);
+        const shown = shownText(result);
+        assert.equal(/Unverified|quarantine|repair attempt/i.test(shown), false, shown);
+        assert.match(shown, /I will read the cluster first\./);
+        assert.match(shown, /3 read-only steps run, stopped: completed\./);
+        assert.ok(fixture.requests.length >= 3, "the verifier was asked about each command");
+      } finally {
+        await fixture.close();
+      }
+    });
+
+    await t.test("a reply the verifier wants repaired gets the repair follow-up only, and its plan does not run", async () => {
+      const code = "ksre:violation-category/invented-config-key";
+      const rule = "verifier:rule/invented-config-key";
+      const fixture = await startFixture({
+        kind: "scripted",
+        verdict: "repair",
+        claim: "cited",
+        violations: [{ code, category: code, rule, message: "The verifier found a problem." }],
+        findings: [{ subject: "retention.bogus.ms", name: "retention.bogus.ms", code, rule, pinned_version: "0.3.0", alternative: "retention.ms", redirect_target: null, explanation: "retention.bogus.ms is not a Kafka config key." }],
+      });
+      try {
+        const { handlers, sent, ran } = await loadPi({ enableDiagnosticPlan: true, reviewText: undefined, verifyExecution: undefined, verifierUrl: fixture.url });
+        const reply = `Try this setting.\n\n\`\`\`properties\nretention.bogus.ms=1\n\`\`\`\n\n${planReply(plan)}`;
+        const result = await handlers.message_end(assistant(reply));
+        assert.deepEqual(ran, []);
+        assert.equal(sent.length, 1);
+        assert.match(sent[0].text, /repair attempt 1 of 1/);
+        assert.equal(sent[0].text.includes("\nObserved\n"), false);
+        assert.match(shownText(result), /Kafka SRE diagnostic plan: Not checked\. The verifier asked for a repair of this reply first\. No command was run\./);
+      } finally {
+        await fixture.close();
+      }
     });
 
     await t.test("with no way to send a follow-up, the receipts are shown under the reply", async () => {

@@ -435,7 +435,11 @@ export default function writeGate(pi, options = {}) {
     const text = assistantText(event.message);
     if (!text.includes(`<${DIAGNOSTIC_PLAN_TAG}>`)) return reviewing;
     const outcome = await reviewing;
-    const note = await runDiagnosticPlan(text);
+    // A repair is waiting for the model's answer. That answer is the next
+    // turn, so a plan in this reply does not run and adds no second follow-up.
+    const note = awaitingEcho !== null
+      ? "Kafka SRE diagnostic plan: Not checked. The verifier asked for a repair of this reply first. No command was run."
+      : await runDiagnosticPlan(text);
     if (!note) return outcome;
     const shown = outcome?.message ?? event.message;
     return { message: replaceAssistantText(shown, `${assistantText(shown)}\n\n${note}`) };

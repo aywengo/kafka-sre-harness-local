@@ -14,6 +14,7 @@ import { createHash } from "node:crypto";
 import { constants } from "node:fs";
 import { mkdir, open } from "node:fs/promises";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 import {
   CORRELATION_ID,
   acceptId,
@@ -36,6 +37,8 @@ import { matchRunbooks } from "./runbooks.mjs";
 import { scrubText } from "./scrub.mjs";
 import { VERIFIER_COMMIT, callVerifier, canonicalJson } from "./verifier.mjs";
 import { verifyGatedCommand } from "./verifier-execution.mjs";
+
+const HARNESS_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 
 export const DIAGNOSTIC_PLAN_TAG = "DIAGNOSTIC_PLAN";
 export const SUBSTITUTION_SCHEMA = "certified-native-substitution/v1";
@@ -484,12 +487,26 @@ const PLACEHOLDER = /(?<![A-Za-z0-9_.-])[A-Z][A-Z0-9_]+(?![A-Za-z0-9_])/;
 const ANGLE = /<[^>\n]*>/;
 const CLI_COMMAND = /^node src\/cli\.mjs(?:\s|$)/;
 
-function fillScope(command, scope) {
+// The command with the scope words replaced. `values` gives each word's text:
+// the environment's own value to fill it, or "" to take the word out.
+function replaceScope(command, scope, values) {
   if (!scope) return command;
   const word = (name) => new RegExp(`(?<![A-Za-z0-9_.-])${name}(?![A-Za-z0-9_])`, "g");
-  let text = command.replace(word("CONTEXT"), scope.kubeContext).replace(word("NAMESPACE"), scope.namespace);
-  if (scope.kafka) text = text.replace(word("KAFKA"), scope.kafka);
+  let text = command.replace(word("CONTEXT"), values.kubeContext).replace(word("NAMESPACE"), values.namespace);
+  if (scope.kafka) text = text.replace(word("KAFKA"), values.kafka);
   return text;
+}
+
+function fillScope(command, scope) {
+  return replaceScope(command, scope, scope);
+}
+
+// True when the command, as the runbook wrote it, still holds a word to fill
+// in after the scope words are taken out. The written text is what is tested,
+// so an environment whose own name is in capitals is not taken for a placeholder.
+function holdsPlaceholder(written, scope) {
+  const rest = replaceScope(written, scope, { kubeContext: "", namespace: "", kafka: "" });
+  return PLACEHOLDER.test(rest) || ANGLE.test(rest);
 }
 
 // A chain of a runbook's Check commands, each run only when the one before it
@@ -525,7 +542,7 @@ export function buildRunbookDiagnosticPlan(runbook, options = {}) {
       continue;
     }
     const command = fillScope(written, scope);
-    if (PLACEHOLDER.test(command) || ANGLE.test(command)) {
+    if (holdsPlaceholder(written, scope)) {
       stoppedAt = written;
       skipped.push({ command: written, reason: "placeholder" });
       continue;
@@ -686,7 +703,8 @@ function inside(parent, child) {
 }
 
 // Where both audit files of a plan go: --audit, else KAFKA_SRE_AUDIT, else
-// <outbox>/audit, else <root>/outbox/audit. With a sandbox workdir set, the
+// <outbox>/audit, else <root>/outbox/audit, where root is the harness folder
+// unless the caller names another. With a sandbox workdir set, the
 // outbox defaults to the one inside it, and a folder that resolves outside the
 // workdir is replaced by <workdir>/outbox/audit, so a rehearsal cannot write
 // into the real outbox.
@@ -696,7 +714,8 @@ export function substitutionAuditDir(runtime = {}) {
   const outbox = typeof runtime.outboxDir === "string" && runtime.outboxDir !== ""
     ? runtime.outboxDir
     : (sandbox ? path.join(sandbox, "outbox") : undefined);
-  const dir = resolveAuditDir({ flag: runtime.auditDir, env, outbox, root: runtime.root });
+  const root = typeof runtime.root === "string" && runtime.root !== "" ? runtime.root : HARNESS_ROOT;
+  const dir = resolveAuditDir({ flag: runtime.auditDir, env, outbox, root });
   if (!sandbox) return dir;
   if (dir && inside(sandbox, dir)) return dir;
   return path.join(sandbox, "outbox", "audit");

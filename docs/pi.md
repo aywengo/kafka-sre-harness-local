@@ -64,6 +64,8 @@ A triage usually begins with the same few reads: the Kafka resource, its pods, t
 
 The node that failed a check does not run, and neither does any node after it. A command runs as a list of words, with no shell.
 
+An MCP node also needs a tool runner, which the extension takes as its `runDiagnosticTool` option. A stock Pi session sets none, so there a `tool` node stops the plan as `safety-abort` and the tool is not called. A reply that the verifier wants repaired gets the repair follow-up first, and its plan does not run.
+
 **Arguments are literal.** `${...}`, `{{...}}`, `$(`, a backtick, a line break or a control character in a command, a tool name or a tool argument refuses the whole plan before its first step. Output from one step is never put into the next command. When the next step needs a pod or topic name from the output, the plan ends there and the model reads the receipts.
 
 **What runs next.** After a step, the harness looks at the nodes that follow it. If exactly one guard holds, that node runs with no model turn. Otherwise the plan stops:
