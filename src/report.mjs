@@ -52,15 +52,23 @@ const HOSTED_LEAD = "A hosted model restated the facts below. The sections above
 const CAP_NOTE = "The reply stopped at the token cap.";
 const CAP_ONLY = "The reply stopped at the token cap. The sections above stay authoritative.";
 
+// A closing quote, bracket or backtick may sit right after ".", "!" or "?"
+// and stays with that mark when the sentence end is kept.
+const SENTENCE_CLOSER = new Set(['"', "'", "”", "’", "»", ")", "]", "}", "`", ">"]);
+
 // The text after the last sentence end is an unfinished fragment. A length
 // stop drops it. Any other stop is left alone, so a short complete answer
-// stays byte for byte.
+// stays byte for byte. ".", "!" and "?" count only when whitespace or the
+// end of the text follows, with those closers allowed in between.
 function throughLastSentence(text) {
   if (typeof text !== "string" || text.length === 0) return "";
   let end = -1;
   for (let i = 0; i < text.length; i += 1) {
     const ch = text[i];
-    if (ch === "." || ch === "!" || ch === "?") end = i;
+    if (ch !== "." && ch !== "!" && ch !== "?") continue;
+    let j = i + 1;
+    while (j < text.length && SENTENCE_CLOSER.has(text[j])) j += 1;
+    if (j === text.length || /\s/.test(text[j])) end = j - 1;
   }
   if (end < 0) return "";
   return text.slice(0, end + 1);

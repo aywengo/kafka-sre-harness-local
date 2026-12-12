@@ -137,6 +137,78 @@ test("a length stop ending mid-sentence drops that fragment", async () => {
   }
 });
 
+test("a length stop inside a dotted config key or a version keeps only a finished sentence", async () => {
+  const samples = [
+    ["Alpha is ready. Check min.insync.replicas", "Alpha is ready.", "min.insync"],
+    ["Check min.insync.replicas", "", "min.insync"],
+    ["Alpha is ready. Check Kafka 4.3 before", "Alpha is ready.", "4.3"],
+    ["Check Kafka 4.3 before", "", "4.3"],
+  ];
+  const callers = [
+    {
+      llm: { baseUrl: "https://api.example.com/v1", allowRemote: true },
+      reply: (text) => openaiReply(text, "length"),
+      lead: HOSTED_LEAD,
+      url: "https://api.example.com/v1/chat/completions",
+    },
+    {
+      llm: { api: "anthropic", baseUrl: "https://api.example.com", allowRemote: true },
+      reply: (text) => anthropicReply(text, "max_tokens"),
+      lead: HOSTED_LEAD,
+      url: "https://api.example.com/v1/messages",
+    },
+    {
+      llm: { baseUrl: "http://127.0.0.1:9/v1" },
+      reply: (text) => openaiReply(text, "length"),
+      lead: LOCAL_LEAD,
+      url: "http://127.0.0.1:9/v1/chat/completions",
+    },
+  ];
+  for (const [text, kept, absent] of samples) {
+    for (const caller of callers) {
+      const { report, seen } = await healthReport(caller.llm, caller.reply(text));
+      const section = modelSection(report.markdown);
+      const expected = kept === "" ? CAP_ONLY : `${caller.lead}\n\n${kept}\n\n${CAP_NOTE}`;
+      assert.equal(section, expected);
+      assert.equal(section.includes(absent), false);
+      assert.equal(report.model.text, text);
+      assert.equal(seen.length, 1);
+      assert.equal(seen[0].url, caller.url);
+      assert.equal(seen[0].body.max_tokens, 600);
+      if (caller.llm.api === "anthropic") assert.equal("temperature" in seen[0].body, false);
+      else assert.equal(seen[0].body.temperature, 0);
+      if (kept === "") assert.equal(section.includes("local"), false);
+    }
+  }
+});
+
+test("a length stop ignores a dot in an address or a kubernetes name, and keeps a closing mark", async () => {
+  const samples = [
+    ["min.insync.replicas stays 2. Beta is still", "min.insync.replicas stays 2.", "Beta is still"],
+    ["Kafka 4.3 is current. Beta is still", "Kafka 4.3 is current.", "Beta is still"],
+    ["Alpha is ready. Reach 10.1.2.3 before", "Alpha is ready.", "10.1.2.3"],
+    ["Reach 10.1.2.3 before", "", "10.1.2.3"],
+    ["Alpha is ready. See demo-broker-0.kafka.svc before", "Alpha is ready.", "kafka.svc"],
+    ["See demo-broker-0.kafka.svc before", "", "kafka.svc"],
+    ["Alpha is ready.\nCheck min.insync.replicas", "Alpha is ready.", "min.insync"],
+    ['Alpha is ready." Check min.insync.replicas', 'Alpha is ready."', "min.insync"],
+    ["Ready?) Check Kafka 4.3 before", "Ready?)", "4.3"],
+    ['Go.") Check Kafka 4.3 before', 'Go.")', "4.3"],
+    ["Use `ok.` Check Kafka 4.3 before", "Use `ok.`", "4.3"],
+  ];
+  for (const [text, kept, absent] of samples) {
+    const { report } = await healthReport(
+      { baseUrl: "https://api.example.com/v1", allowRemote: true },
+      openaiReply(text, "length"),
+    );
+    const section = modelSection(report.markdown);
+    const expected = kept === "" ? CAP_ONLY : `${HOSTED_LEAD}\n\n${kept}\n\n${CAP_NOTE}`;
+    assert.equal(section, expected, text);
+    assert.equal(section.includes(absent), false, text);
+    assert.equal(report.model.text, text);
+  }
+});
+
 test("a length stop with nothing complete does not print the fragment", async () => {
   const text = "Beta is still";
   const cases = [
