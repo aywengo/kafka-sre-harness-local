@@ -132,6 +132,12 @@ MCP reads are tool names, after the `mcp__server__` prefix, that start with `lis
 
 Brokers stay disabled until their environment is known. `kafka-sre-agents` is not integrated.
 
+## Sandbox
+
+`sandbox check`, `sandbox run`, and `sandbox build` (`src/sandbox.mjs`, also `scripts/sandbox-run.mjs`) rehearse a command without touching the operator's outbox, memory, or state. The workdir is a fresh directory unless `--workdir` is set. Inside it, `KAFKA_SRE_SANDBOX=1`, `KAFKA_SRE_SANDBOX_WORKDIR` points at that directory, and `KAFKA_SRE_NO_DELIVERY=1`. With the workdir variable set, the CLI's default `--outbox`, `--memory`, and `--state` paths resolve under it. With delivery locked, `src/channels.mjs` and the CLI refuse Slack, Teams, and email. The cluster file copied into the workdir has every environment's `trust` set to `read-only`, and `KAFKA_SRE_CONFIG` points at that copy so Pi, Claude Code, and the OpenCode launcher see the same clamp.
+
+The second layer is the containment. `auto` tries Seatbelt, then docker, then podman on macOS; bwrap, then podman, then docker on Linux; docker, then podman elsewhere. An explicit `--backend` that is missing is a refusal. There is no unsandboxed retry. `--network none` is the default: Seatbelt denies the network, bwrap uses a new network namespace, and a container is started with `--network=none`. `--network loopback` is enforced only by Seatbelt. bwrap and containers refuse it, because they cannot tell the host's loopback from a shared network namespace. `--network host` is an explicit opt-in and is not described as isolated. See [Sandbox](sandbox.md).
+
 ## Module map
 
 | Module | Role |
@@ -143,6 +149,7 @@ Brokers stay disabled until their environment is known. `kafka-sre-agents` is no
 | `src/llm.mjs` | Loopback check, one completion, think-tag strip |
 | `src/report.mjs` | Playbook, findings, markdown |
 | `src/schedule.mjs` | Which ids are due; stamp on success |
+| `src/sandbox.mjs` | Ephemeral workdir, delivery lock, read-only trust, and Seatbelt, bwrap, docker, or podman containment |
 | `src/time.mjs` | `every`, `dailyAt`, Warsaw formatting |
 | `src/channels.mjs` | Outbox, Slack, Teams, `.eml` |
 | `src/slack.mjs` | Poll DMs and @mentions, draft a reply, do not post it |

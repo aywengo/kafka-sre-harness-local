@@ -26,6 +26,7 @@ Node.js 20 or newer. No npm dependencies.
 - [GitOps proposals](docs/gitops.md): `propose` checks a Strimzi or Argo CD manifest and prints it with a diff for a pull request
 - [Audit log](docs/audit.md): the local, append-only record of every gate, verifier and proposal decision
 - [Safety eval](docs/safety-eval.md) — the fixed list of unsafe and invented inputs that CI runs, and what it does not prove
+- [Sandbox](docs/sandbox.md) — ephemeral rehearsal with Seatbelt, bwrap, docker, or podman
 
 ## Supported harnesses
 
@@ -249,6 +250,12 @@ Quote flags and fields that a tool returned, or that are written in the skills a
 
 There is no hosted model and no database in this repo. The optional local UI is `node src/cli.mjs dashboard` on `127.0.0.1`.
 
+## Sandbox
+
+`sandbox run` rehearses a harness command or a Pi, Claude, or OpenCode session inside a fresh workdir. Slack, Teams, and email stay off. Every environment in the copy of the cluster file is `read-only`. The command itself runs under Seatbelt on macOS, bwrap on Linux, or docker or podman. `auto` picks the first of those that exists on this machine and refuses when none does. It does not run the command on the host instead.
+
+`bwrap`, docker, and podman cannot keep traffic to the host's loopback only. `--network loopback` is refused there. Use `--network none` (the default, and air-gapped) or an explicit `--network host`. On macOS, `--network loopback` is a Seatbelt rule for `127.0.0.1`, `::1`, and localhost. Details, the flags, and what is not isolated are in [Sandbox](docs/sandbox.md).
+
 ## Tests
 
 ```bash
@@ -285,6 +292,9 @@ memory agent --add "..."
 memory notes [list]
 memory notes archive <id> | restore <id> | promote <id>
 dashboard [--port 4173]
+sandbox check [--backend auto|seatbelt|bwrap|docker|podman] [--network none|loopback|host]
+sandbox run [--backend auto|seatbelt|bwrap|docker|podman] [--network none|loopback|host] [--offline] [--dry-run] -- <command>
+sandbox build [--backend docker|podman] [--image <name>] [--dry-run]
 ```
 
 `environments` is an alias of `clusters`. Both default to the example file, so a fresh checkout prints `lab`, `demo`, and `prod` with their trust. `triage` and `health` default to `config/clusters.json`. `dashboard` listens on `http://127.0.0.1:4173/`.

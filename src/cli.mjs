@@ -2,7 +2,7 @@
 import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { acceptId, decisionFields, ENV_NAME, hashRequest, INCIDENT_ID, newCorrelationId, recordAudit, resolveAuditDir } from "./audit.mjs";
-import { deliver } from "./channels.mjs";
+import { assertDeliveryAllowed, deliver } from "./channels.mjs";
 import { loadJson, resolveCluster } from "./clusters.mjs";
 import { formatIncidentList, listIncidentQuery, recordIncident } from "./incidents-memory.mjs";
 import { runConnect } from "./connect.mjs";
@@ -53,6 +53,7 @@ import { commandSource, loadSlackConfig } from "./slack-source.mjs";
 import { readTriageJoin, triage } from "./triage.mjs";
 import { resolveMaxRetries } from "./verifier-repair.mjs";
 import { resolveTimeout, resolveVerifierUrl } from "./verifier.mjs";
+import { clampClusterTrust, parseSandboxInvocation, performSandbox, resolveDefaultPath } from "./sandbox.mjs";
 
 function parseArgs(argv) {
   const [cmd, ...rest] = argv;
@@ -71,7 +72,7 @@ function parseArgs(argv) {
       // List flags may be repeated. Every other flag keeps the last value.
       const repeated = key === "alternative" || key === "link" || key === "finding-key" || key === "resource"
         || key === "symptom" || key === "ruled-out" || key === "decision-id" || key === "gitops-ref"
-        || key === "verified-check";
+        || key === "verified-check" || key === "ro-bind";
       if (repeated) {
         if (!hasValue) flags[key] = true;
         else {
@@ -93,17 +94,37 @@ function parseArgs(argv) {
 }
 
 function flagPath(flags, name, fallback) {
-  return path.resolve(flags[name] || fallback);
+  if (flags[name] && flags[name] !== true) return path.resolve(flags[name]);
+  return resolveDefaultPath(name, fallback, process.env);
+}
+
+// A sandbox rehearsal points the default cluster file at the clamped copy.
+// An explicit --config still wins, and loadClusterConfig clamps it again.
+function clusterFile(flags, fallback) {
+  if (flags.config && flags.config !== true) return path.resolve(flags.config);
+  if (process.env.KAFKA_SRE_SANDBOX === "1") {
+    const fromSandbox = process.env.KAFKA_SRE_SANDBOX_CONFIG || process.env.KAFKA_SRE_CONFIG;
+    if (fromSandbox) return path.resolve(fromSandbox);
+  }
+  return path.resolve(fallback);
+}
+
+async function loadClusterConfig(file) {
+  const config = await loadJson(file);
+  if (process.env.KAFKA_SRE_SANDBOX === "1") return clampClusterTrust(config);
+  return config;
 }
 
 // One lock for every command that reads a cluster or changes how it is
 // reached. See src/lock.mjs.
 function lockFile(flags) {
-  return path.resolve(flags.lock || ".state/loop.lock");
+  if (flags.lock && flags.lock !== true) return path.resolve(flags.lock);
+  return resolveDefaultPath("lock", ".state/loop.lock", process.env);
 }
 
 function memoryDir(flags) {
-  return path.resolve(flags.memory || process.env.KAFKA_SRE_MEMORY || "memory");
+  if (flags.memory && flags.memory !== true) return path.resolve(flags.memory);
+  return resolveDefaultPath("memory", process.env.KAFKA_SRE_MEMORY || "memory", process.env);
 }
 
 // One correlation id for this process. An omitted --correlation-id is generated
@@ -383,7 +404,9 @@ function refuseCiteOffMachine(flags, targets) {
 }
 
 async function runIncident(incident, flags, deliverTargets, extra = {}) {
-  const config = await loadJson(flagPath(flags, "config", "config/clusters.json"));
+  // Refuse Slack, Teams, and email before a cluster read or a model call.
+  assertDeliveryAllowed(deliverTargets);
+  const config = await loadClusterConfig(clusterFile(flags, "config/clusters.json"));
   // The flag is checked even with --no-llm, where it has no other effect.
   const maxRetries = maxRetriesFlag(flags);
   const report = await triage(incident, {
@@ -446,7 +469,7 @@ async function journalSummarizer(flags) {
 }
 
 async function writeJournal(flags, day, { useModel, skipIfEmpty }) {
-  const config = await loadJson(flagPath(flags, "config", "config/clusters.json"));
+  const config = await loadClusterConfig(clusterFile(flags, "config/clusters.json"));
   return writeJournalDay({
     outbox: flagPath(flags, "outbox", "outbox"),
     memoryPath: memoryDir(flags),
@@ -551,7 +574,7 @@ async function runJournalStep(flags) {
 
 async function runTick(flags) {
   const schedules = await loadJson(flagPath(flags, "schedules", "config/schedules.json"));
-  const config = await loadJson(flagPath(flags, "config", "config/clusters.json"));
+  const config = await loadClusterConfig(clusterFile(flags, "config/clusters.json"));
   const stateFile = flagPath(flags, "state", ".state/schedules.json");
   const loopFile = flagPath(flags, "loop-state", path.join(path.dirname(stateFile), "loops.json"));
   const outbox = flagPath(flags, "outbox", "outbox");
@@ -593,6 +616,7 @@ async function runTick(flags) {
       }, { ...flags, cite: false, "no-llm": !useModel, "probe-registry": true, now: now.toISOString(), memoryKind: "tick", memorySchedule: schedule.id }, schedule.deliver || ["local"], { reachability, diskToken });
     },
     alert: async ({ schedule, report, lines, spec }) => {
+      assertDeliveryAllowed(spec.deliver);
       const results = await deliver({
         at: now.toISOString(),
         cluster: report.cluster,
@@ -689,7 +713,15 @@ async function runMemoryReindex(flags) {
 }
 
 async function main() {
-  const { cmd, flags, positionals } = parseArgs(process.argv.slice(2));
+  const argv = process.argv.slice(2);
+  // kafka-sre sandbox and scripts/sandbox-run.mjs share parseSandboxInvocation.
+  // Boolean flags are handled there, so --offline and --dry-run do not swallow
+  // the next word the way parseArgs would.
+  if (argv[0] === "sandbox" && !argv.includes("--help")) {
+    process.exitCode = await performSandbox(parseSandboxInvocation(argv.slice(1)));
+    return;
+  }
+  const { cmd, flags, positionals } = parseArgs(argv);
   if (!cmd || cmd === "help" || flags.help) {
     process.stdout.write(`kafka-sre — local read-only Strimzi on-call loop
 
@@ -736,6 +768,9 @@ async function main() {
   memory notes [list [--state open|expired|archived|promoted|all] [--environment e] [--expiring [N]]]
   memory notes archive <id> [--reason "..."] | restore <id> [--until D | --days N] | promote <id> --to decision|skill ...
   dashboard [--port 4173] [--config config/clusters.json]
+  sandbox check [--backend auto|seatbelt|bwrap|docker|podman] [--network none|loopback|host] [--kubeconfig <file>] [--context <name>] [--json]
+  sandbox run [--backend auto|seatbelt|bwrap|docker|podman] [--network none|loopback|host] [--offline] [--kubeconfig <file>] [--context <name>] [--config <file>] [--workdir <dir>] [--keep-workdir] [--image <name>] [--memory-limit <size>] [--pids-limit <n>] [--ro-bind <path>] [--dry-run] -- <command>
+  sandbox build [--backend docker|podman] [--image <name>] [--dry-run]
 
 To choose the model: config/llm.json lists them. single (the default when mode is
 omitted) uses --llm <name> or the dashboard's Model chip and does not fall back.
@@ -766,7 +801,10 @@ Real routes stay in config/clusters.json and config/schedules.json.
   if (cmd === "gate") {
     const command = positionals.join(" ");
     // Without --config there is no environment, so there is no ownership evidence and a mutation is refused.
-    const environments = flags.config ? listEnvironments(await loadJson(flagPath(flags, "config", "config/clusters.json"))) : null;
+    const sandboxConfig = process.env.KAFKA_SRE_SANDBOX === "1" && (process.env.KAFKA_SRE_SANDBOX_CONFIG || process.env.KAFKA_SRE_CONFIG);
+    const environments = flags.config || sandboxConfig
+      ? listEnvironments(await loadClusterConfig(clusterFile(flags, "config/clusters.json")))
+      : null;
     // The clock is always the real one: a caller must not be able to set the time that judges the evidence.
     // Several words arrive with their boundaries (the caller's shell already removed the quotes), so they are
     // judged as words. One word is a whole command line in a string, and is judged as a string.
@@ -1088,7 +1126,7 @@ Real routes stay in config/clusters.json and config/schedules.json.
   }
 
   if (cmd === "clusters" || cmd === "environments") {
-    const config = await loadJson(flagPath(flags, "config", "config/clusters.example.json"));
+    const config = await loadClusterConfig(clusterFile(flags, "config/clusters.example.json"));
     for (const environment of listEnvironments(config)) {
       const kafka = environment.kafka || "-";
       process.stdout.write(`${environment.name}\t${environment.trust}\t${environment.kubeContext}\t${environment.namespace}\t${kafka}\n`);
@@ -1098,7 +1136,7 @@ Real routes stay in config/clusters.json and config/schedules.json.
 
   if (cmd === "connect") {
     if (!flags.cluster) throw new Error("connect needs --cluster.");
-    const config = await loadJson(flagPath(flags, "config", "config/clusters.json"));
+    const config = await loadClusterConfig(clusterFile(flags, "config/clusters.json"));
     const environment = resolveCluster(config, flags.cluster);
     const result = await withLoopLock(lockFile(flags), "connect", () => runConnect(environment), { environment: environment.name });
     process.stdout.write(result.stdout);
@@ -1121,8 +1159,8 @@ Real routes stay in config/clusters.json and config/schedules.json.
     if (!Number.isFinite(interval) || interval < 15) {
       throw new Error("Slack poll interval must be at least 15 seconds.");
     }
-    const configFile = flagPath(flags, "config", "config/clusters.json");
-    const config = await loadJson(configFile);
+    const configFile = clusterFile(flags, "config/clusters.json");
+    const config = await loadClusterConfig(configFile);
     const stateFile = flagPath(flags, "state", ".state/slack.json");
     const outbox = flagPath(flags, "outbox", "outbox");
     // Where messages come from: config/slack.json beside the environments file
@@ -1296,7 +1334,7 @@ Real routes stay in config/clusters.json and config/schedules.json.
   if (cmd === "loops") {
     // Read-only: the files and the stamps, never a cluster. Exits 1 when any loop would not run.
     const schedules = await loadJson(flagPath(flags, "schedules", "config/schedules.json"));
-    const config = await loadJson(flagPath(flags, "config", "config/clusters.json"));
+    const config = await loadClusterConfig(clusterFile(flags, "config/clusters.json"));
     const stateFile = flagPath(flags, "state", ".state/schedules.json");
     const loops = describeLoops({
       schedules: schedules.schedules ?? [],
