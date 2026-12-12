@@ -53,7 +53,7 @@ import { commandSource, loadSlackConfig } from "./slack-source.mjs";
 import { readTriageJoin, triage } from "./triage.mjs";
 import { resolveMaxRetries } from "./verifier-repair.mjs";
 import { resolveTimeout, resolveVerifierUrl } from "./verifier.mjs";
-import { clampClusterTrust, performSandbox, resolveDefaultPath } from "./sandbox.mjs";
+import { clampClusterTrust, parseSandboxInvocation, performSandbox, resolveDefaultPath } from "./sandbox.mjs";
 
 function parseArgs(argv) {
   const [cmd, ...rest] = argv;
@@ -404,6 +404,8 @@ function refuseCiteOffMachine(flags, targets) {
 }
 
 async function runIncident(incident, flags, deliverTargets, extra = {}) {
+  // Refuse Slack, Teams, and email before a cluster read or a model call.
+  assertDeliveryAllowed(deliverTargets);
   const config = await loadClusterConfig(clusterFile(flags, "config/clusters.json"));
   // The flag is checked even with --no-llm, where it has no other effect.
   const maxRetries = maxRetriesFlag(flags);
@@ -420,7 +422,6 @@ async function runIncident(incident, flags, deliverTargets, extra = {}) {
     memoryDir: memoryDir(flags),
     ...readTriageJoin(flags),
   });
-  assertDeliveryAllowed(deliverTargets);
   const results = await deliver(report, {
     targets: deliverTargets,
     outbox: flagPath(flags, "outbox", "outbox"),
@@ -712,7 +713,15 @@ async function runMemoryReindex(flags) {
 }
 
 async function main() {
-  const { cmd, flags, positionals } = parseArgs(process.argv.slice(2));
+  const argv = process.argv.slice(2);
+  // kafka-sre sandbox and scripts/sandbox-run.mjs share parseSandboxInvocation.
+  // Boolean flags are handled there, so --offline and --dry-run do not swallow
+  // the next word the way parseArgs would.
+  if (argv[0] === "sandbox" && !argv.includes("--help")) {
+    process.exitCode = await performSandbox(parseSandboxInvocation(argv.slice(1)));
+    return;
+  }
+  const { cmd, flags, positionals } = parseArgs(argv);
   if (!cmd || cmd === "help" || flags.help) {
     process.stdout.write(`kafka-sre — local read-only Strimzi on-call loop
 
@@ -1360,15 +1369,6 @@ Real routes stay in config/clusters.json and config/schedules.json.
       if (!(error instanceof LoopBusyError)) throw error;
       process.stderr.write(`${error.message} Skipping this tick.\n`);
     }
-    return;
-  }
-
-  if (cmd === "sandbox") {
-    process.exitCode = await performSandbox({
-      sub: positionals[0],
-      flags,
-      command: positionals.slice(1),
-    });
     return;
   }
 

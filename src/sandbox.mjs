@@ -17,6 +17,11 @@ import { scrubText } from "./scrub.mjs";
 
 export const BACKENDS = Object.freeze(["seatbelt", "bwrap", "docker", "podman"]);
 export const NETWORKS = Object.freeze(["none", "loopback", "host"]);
+// A container --ro-bind uses the same path as its mount target. These are
+// the paths the runtime and this launcher already own inside the container.
+export const RESERVED_CONTAINER_PATHS = Object.freeze([
+  "/", "/workspace", "/sandbox", "/tmp", "/etc", "/proc", "/dev", "/usr", "/bin", "/sbin", "/lib", "/lib64",
+]);
 export const HARNESS_COMMANDS = Object.freeze([
   "triage", "health", "dig", "propose", "gate", "memory", "loops", "runbooks", "journal",
 ]);
@@ -311,11 +316,11 @@ function refuseContainerLimits(backend, memory, pids) {
 
 export function buildSeatbeltProfile(spec) {
   assertNetwork("seatbelt", spec.network);
-  const paths = [spec.repo, spec.workdir, spec.home, ...(spec.roBind || [])];
+  const paths = [spec.repo, spec.workdir, spec.home, ...(spec.homeAliases || []), ...(spec.roBind || [])];
   if (spec.nodePrefix) paths.push(spec.nodePrefix);
   if (spec.kubeconfig) paths.push(spec.kubeconfig);
   for (const filePath of paths) assertProfilePath(filePath);
-  for (const filePath of sensitivePaths(spec.home)) assertProfilePath(filePath);
+  for (const filePath of sensitiveDenies(spec.home, spec.homeAliases || [])) assertProfilePath(filePath);
   const lines = [
     "(version 1)",
     "(deny default)",
@@ -346,7 +351,10 @@ export function buildSeatbeltProfile(spec) {
     lines.push(`(allow file-read* (subpath ${sbQuote(dir)}))`);
     lines.push(`(allow file-write* (subpath ${sbQuote(dir)}))`);
   }
-  for (const dir of spec.roBind || []) lines.push(`(allow file-read* (subpath ${sbQuote(dir)}))`);
+  for (const dir of spec.roBind || []) {
+    assertRoBindShape(dir, spec.home, { container: false, homeAliases: spec.homeAliases || [] });
+    lines.push(`(allow file-read* (subpath ${sbQuote(dir)}))`);
+  }
   for (const device of ["/dev/null", "/dev/urandom", "/dev/random", "/dev/zero"]) {
     lines.push(`(allow file-read* (literal ${sbQuote(device)}))`);
   }
@@ -358,7 +366,7 @@ export function buildSeatbeltProfile(spec) {
   }
   // Last matching rule wins, so these denies beat a broader allow, and the
   // single kubeconfig allow beats the deny of ~/.kube.
-  for (const dir of sensitivePaths(spec.home)) lines.push(`(deny file-read* (subpath ${sbQuote(dir)}))`);
+  for (const dir of sensitiveDenies(spec.home, spec.homeAliases || [])) lines.push(`(deny file-read* (subpath ${sbQuote(dir)}))`);
   if (spec.kubeconfig) lines.push(`(allow file-read* (literal ${sbQuote(spec.kubeconfig)}))`);
   if (spec.network === "none") lines.push("(deny network*)");
   if (spec.network === "loopback") {
@@ -379,10 +387,162 @@ export function buildSeatbeltProfile(spec) {
   return `${lines.join("\n")}\n`;
 }
 
+function sensitiveDenies(home, aliases = []) {
+  return uniquePaths([home, ...aliases].filter(Boolean).flatMap((dir) => sensitivePaths(dir)));
+}
+
+// Resolves a symlinked home so the profile denies ~/.ssh (and the rest) on
+// both the path the operator has and the path it points at.
+export async function seatbeltProfileFor(spec) {
+  const homeAliases = uniquePaths([
+    ...(spec.homeAliases || []),
+    ...(spec.home ? await pathAliases(spec.home) : []),
+  ]);
+  return buildSeatbeltProfile({ ...spec, homeAliases });
+}
+
+function isInside(parent, child) {
+  const rel = path.relative(path.resolve(parent), path.resolve(child));
+  return rel !== "" && rel !== ".." && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel);
+}
+
 function assertNotHomeMount(source, home) {
-  if (home && path.resolve(source) === path.resolve(home)) {
-    throw new Error("Refusing to mount the host home directory.");
+  const src = path.resolve(source);
+  if (src === path.parse(src).root) throw new Error("Refusing to mount /.");
+  if (!home) return;
+  const dst = path.resolve(home);
+  if (src === dst) throw new Error("Refusing to mount the host home directory.");
+  if (isInside(src, dst)) throw new Error("Refusing to mount an ancestor of the home directory.");
+}
+
+function assertSensitiveMount(source, home) {
+  if (!home) return;
+  const src = path.resolve(source);
+  for (const dir of sensitivePaths(home)) {
+    const sens = path.resolve(dir);
+    if (src === sens || isInside(sens, src) || isInside(src, sens)) {
+      throw new Error("Refusing to mount a sensitive path.");
+    }
   }
+}
+
+function normalContainerPath(filePath) {
+  const resolved = path.resolve(filePath);
+  if (resolved === path.parse(resolved).root) return "/";
+  return resolved.replace(/\/+$/, "");
+}
+
+function collidesReservedContainerPath(filePath) {
+  const target = normalContainerPath(filePath);
+  for (const reserved of RESERVED_CONTAINER_PATHS) {
+    if (target === reserved) return true;
+    if (reserved === "/") continue;
+    if (target.startsWith(`${reserved}/`) || reserved.startsWith(`${target}/`)) return true;
+  }
+  return false;
+}
+
+function assertReservedContainerMount(source) {
+  if (!collidesReservedContainerPath(source)) return;
+  throw new Error(`Refusing a container --ro-bind that collides with a reserved path (${normalContainerPath(source)}).`);
+}
+
+function assertRoBindShape(source, home, { container, homeAliases = [] } = {}) {
+  assertNotHomeMount(source, home);
+  assertSensitiveMount(source, home);
+  for (const alias of homeAliases) {
+    assertNotHomeMount(source, alias);
+    assertSensitiveMount(source, alias);
+  }
+  if (container) assertReservedContainerMount(source);
+}
+
+// realpath, then the same refusal on both the path the operator named and the
+// path it resolves to. An exact compare with $HOME does not catch /Users, /,
+// ~/.ssh, or a symlink that lands on one of those.
+async function assertRoBind(source, home, { container }) {
+  const resolved = path.resolve(source);
+  assertProfilePath(resolved);
+  assertSocket(resolved);
+  let real;
+  try {
+    real = await realpath(resolved);
+  } catch {
+    throw new Error(`--ro-bind path does not exist: ${resolved}`);
+  }
+  const homes = [];
+  if (home) {
+    homes.push(path.resolve(home));
+    try {
+      const realHome = await realpath(home);
+      if (!homes.includes(realHome)) homes.push(realHome);
+    } catch {
+      // A missing home still has its logical path checked above.
+    }
+  }
+  for (const candidate of uniquePaths([resolved, real])) {
+    assertProfilePath(candidate);
+    assertSocket(candidate);
+    assertRoBindShape(candidate, home, { container, homeAliases: homes.slice(1) });
+  }
+  const info = await stat(real);
+  if (!info.isFile() && !info.isDirectory()) throw new Error(`--ro-bind path does not exist: ${resolved}`);
+  return real;
+}
+
+async function resolveReal(filePath) {
+  const absolute = path.resolve(filePath);
+  const missing = [];
+  let cursor = absolute;
+  for (;;) {
+    try {
+      const real = await realpath(cursor);
+      let combined = real;
+      for (let i = missing.length - 1; i >= 0; i -= 1) combined = path.join(combined, missing[i]);
+      return combined;
+    } catch (error) {
+      if (error.code !== "ENOENT") throw error;
+      const parent = path.dirname(cursor);
+      if (parent === cursor) return absolute;
+      missing.push(path.basename(cursor));
+      cursor = parent;
+    }
+  }
+}
+
+function pathsOverlap(left, right) {
+  if (left === right) return true;
+  return isInside(left, right) || isInside(right, left);
+}
+
+async function assertWorkdirIsolated(workdir, repo) {
+  const realWork = await resolveReal(workdir);
+  const realRepo = await resolveReal(repo);
+  if (pathsOverlap(realWork, realRepo)) {
+    throw new Error("Refusing --workdir that equals the repository, is inside it, or contains it.");
+  }
+}
+
+function containerUser(uid, gid) {
+  // docker and podman would otherwise run the entrypoint as root.
+  if (uid === 0) return "10001:10001";
+  return `${uid}:${gid}`;
+}
+
+function commandForContainer(command, repo, aliases = []) {
+  const roots = uniquePaths([repo, ...aliases].filter(Boolean).map((item) => path.resolve(item)));
+  return command.map((arg) => {
+    if (arg === process.execPath) return "node";
+    if (!path.isAbsolute(arg)) return arg;
+    const resolved = path.resolve(arg);
+    for (const root of roots) {
+      if (resolved === root) return "/workspace";
+      const rel = path.relative(root, resolved);
+      if (rel === ".." || rel.startsWith(`..${path.sep}`) || path.isAbsolute(rel)) continue;
+      return `/workspace/${rel.split(path.sep).join("/")}`;
+    }
+    return arg;
+  });
 }
 
 function assertSocket(source) {
@@ -411,7 +571,7 @@ export function buildBwrapArgv(spec) {
   argv.push("--ro-bind", spec.repo, spec.repo);
   for (const dir of spec.roBind || []) {
     assertSocket(dir);
-    assertNotHomeMount(dir, spec.home);
+    assertRoBindShape(dir, spec.home, { container: false, homeAliases: spec.homeAliases || [] });
     argv.push("--ro-bind", dir, dir);
   }
   if (spec.kubeconfig) argv.push("--ro-bind", spec.kubeconfig, spec.kubeconfig);
@@ -447,7 +607,7 @@ export function buildContainerArgv(spec) {
     "/tmp:rw,noexec,nosuid,size=256m",
     `--network=${spec.network === "host" ? "host" : "none"}`,
     "--user",
-    `${spec.uid}:${spec.gid}`,
+    containerUser(spec.uid, spec.gid),
     "-v",
     `${spec.repo}:/workspace:ro`,
     "-v",
@@ -455,14 +615,20 @@ export function buildContainerArgv(spec) {
     "-w",
     "/workspace",
   );
-  for (const dir of spec.roBind || []) argv.push("-v", `${dir}:${dir}:ro`);
+  for (const dir of spec.roBind || []) {
+    assertRoBindShape(dir, spec.home, { container: true, homeAliases: spec.homeAliases || [] });
+    argv.push("-v", `${dir}:${dir}:ro`);
+  }
   if (spec.kubeconfig) argv.push("-v", `${spec.kubeconfig}:/sandbox/kubeconfig:ro`);
   for (const [key, value] of Object.entries(spec.env || {})) {
     if (key === "PATH") continue;
     if (/[\r\n\0]/.test(String(value))) throw new Error(`Refusing to pass ${key} (it contains a control character).`);
     argv.push("-e", `${key}=${value}`);
   }
-  argv.push(imageName(spec.image), "--", ...spec.command);
+  // The image entrypoint treats the next argv element as the program.
+  // A literal "--" becomes `exec: --: not found` on node:22-bookworm-slim.
+  // Host paths inside the repository are /workspace/... in the container.
+  argv.push(imageName(spec.image), ...commandForContainer(spec.command, spec.repo, spec.repoAliases || []));
   if (argv.includes("--privileged")) throw new Error("Refusing --privileged.");
   return argv;
 }
@@ -472,7 +638,7 @@ export function buildImageArgv({ backend, image, dockerfile, context, runtimePat
 }
 
 export function readCurrentContext(text) {
-  const match = /^current-context:[ \t]*["']?([^"'#\n]+?)["']?[ \t]*$/m.exec(String(text ?? ""));
+  const match = /^current-context:[ \t]*["']?([^"'#\n]+?)["']?[ \t]*(?:#[^\n]*)?$/m.exec(String(text ?? ""));
   return match ? match[1].trim() : "";
 }
 
@@ -542,6 +708,8 @@ export function classifyCommand(argv, repoRoot) {
     return { argv, kind: "harness", name: sub };
   }
   if (HARNESS_COMMANDS.includes(bin) && bin === base) {
+    // Seatbelt and bwrap run this host path. Docker and podman rewrite it
+    // to /workspace/src/cli.mjs before the container is started.
     return {
       argv: [process.execPath, path.join(repoRoot, "src", "cli.mjs"), ...argv],
       kind: "harness",
@@ -770,7 +938,7 @@ export async function containProcess(spec) {
   let args;
   if (spec.backend === "seatbelt") {
     const prefix = nodePrefixOf(command[0]);
-    const profile = buildSeatbeltProfile({
+    const profile = await seatbeltProfileFor({
       ...spec,
       nodePrefix: prefix,
       nodeAliases: await pathAliases(prefix),
@@ -853,13 +1021,13 @@ function waitFor(spawnImpl, file, args, options) {
   });
 }
 
-async function prepareConfig(source, hostWorkdir, required) {
+async function readClampedConfig(source, required) {
   let text;
   try {
     text = await readFile(source, "utf8");
   } catch (error) {
     if (required) throw new Error(`Cannot read --config (${error.code || "error"}).`);
-    return "";
+    return null;
   }
   let parsed;
   try {
@@ -867,7 +1035,10 @@ async function prepareConfig(source, hostWorkdir, required) {
   } catch {
     throw new Error("--config is not JSON.");
   }
-  const clamped = clampClusterTrust(parsed);
+  return clampClusterTrust(parsed);
+}
+
+async function writeClampedConfig(clamped, hostWorkdir) {
   const destination = path.join(hostWorkdir, "config", "clusters.json");
   await mkdir(path.dirname(destination), { recursive: true });
   await writeFile(destination, `${JSON.stringify(clamped, null, 2)}\n`, "utf8");
@@ -932,7 +1103,6 @@ async function runCheck({ flags, network, requested, platform, available, asJson
   }
   try {
     if (kubeconfig) await inspectKubeconfig(kubeconfig, context);
-    for (const extra of listFlag(flags, "ro-bind")) assertProfilePath(path.resolve(extra));
   } catch (error) {
     return formatReport(reportOf({ ready: false, reason: error.message, requested, network, image: "" }), asJson, 1);
   }
@@ -952,6 +1122,19 @@ async function runCheck({ flags, network, requested, platform, available, asJson
       requested,
       network,
       image: decision.backend ? await imageStatus(decision.backend, imageName(valueFlag(flags, "image")), available) : "",
+    }), asJson, 1);
+  }
+  try {
+    const container = decision.backend === "docker" || decision.backend === "podman";
+    for (const extra of listFlag(flags, "ro-bind")) await assertRoBind(extra, homedir(), { container });
+  } catch (error) {
+    return formatReport(reportOf({
+      ready: false,
+      reason: error.message,
+      backend: decision.backend,
+      requested,
+      network,
+      image: "",
     }), asJson, 1);
   }
   const image = await imageStatus(decision.backend, imageName(valueFlag(flags, "image")), available);
@@ -1023,34 +1206,44 @@ async function runCommand({ flags, command, network, requested, platform, availa
   }
   let kube = null;
   if (kubeconfigFlag) kube = await inspectKubeconfig(kubeconfigFlag, context);
+  const home = hooks.home || homedir();
+  const container = decision.backend === "docker" || decision.backend === "podman";
   const roBind = [];
-  for (const extra of listFlag(flags, "ro-bind")) {
-    const resolved = path.resolve(extra);
-    assertProfilePath(resolved);
-    assertSocket(resolved);
-    if (!(await isDir(resolved)) && !(await isFile(resolved))) throw new Error(`--ro-bind path does not exist: ${resolved}`);
-    roBind.push(resolved);
-  }
+  for (const extra of listFlag(flags, "ro-bind")) roBind.push(await assertRoBind(extra, home, { container }));
   const explicitWorkdir = valueFlag(flags, "workdir");
-  const hostWorkdir = explicitWorkdir
-    ? path.resolve(explicitWorkdir)
-    : await mkdtemp(path.join(tmpdir(), "kafka-sre-sandbox-"));
+  let hostWorkdir = "";
+  let removeWorkdir = false;
   let exitCode = 1;
   try {
+    if (explicitWorkdir) hostWorkdir = path.resolve(explicitWorkdir);
+    else if (dryRun) hostWorkdir = path.join(tmpdir(), "kafka-sre-sandbox-dry-run");
+    else {
+      hostWorkdir = await mkdtemp(path.join(tmpdir(), "kafka-sre-sandbox-"));
+      removeWorkdir = true;
+    }
     if (decision.backend === "seatbelt") assertProfilePath(hostWorkdir);
-    await mkdir(path.join(hostWorkdir, "tmp"), { recursive: true });
-    await mkdir(path.join(hostWorkdir, "outbox", "audit"), { recursive: true });
-    await mkdir(path.join(hostWorkdir, "memory"), { recursive: true });
-    await mkdir(path.join(hostWorkdir, ".state"), { recursive: true });
+    await assertWorkdirIsolated(hostWorkdir, root);
     const configSource = valueFlag(flags, "config")
       ? path.resolve(valueFlag(flags, "config"))
       : (process.env.KAFKA_SRE_CONFIG ? path.resolve(process.env.KAFKA_SRE_CONFIG) : path.join(root, "config", "clusters.json"));
-    const clampedHost = await prepareConfig(configSource, hostWorkdir, Boolean(valueFlag(flags, "config") || process.env.KAFKA_SRE_CONFIG));
-    const container = decision.backend === "docker" || decision.backend === "podman";
+    const clamped = await readClampedConfig(configSource, Boolean(valueFlag(flags, "config") || process.env.KAFKA_SRE_CONFIG));
+    // --dry-run validates the clamped config in memory and does not create
+    // or write an explicit --workdir. An ephemeral dry-run creates nothing either.
+    let clampedHost = "";
+    if (!dryRun) {
+      await mkdir(path.join(hostWorkdir, "tmp"), { recursive: true });
+      await mkdir(path.join(hostWorkdir, "outbox", "audit"), { recursive: true });
+      await mkdir(path.join(hostWorkdir, "memory"), { recursive: true });
+      await mkdir(path.join(hostWorkdir, ".state"), { recursive: true });
+      if (clamped) clampedHost = await writeClampedConfig(clamped, hostWorkdir);
+    } else if (clamped) {
+      clampedHost = path.join(hostWorkdir, "config", "clusters.json");
+    }
     const workIn = container ? "/sandbox" : hostWorkdir;
     const configIn = clampedHost ? insidePath(container, hostWorkdir, clampedHost) : "";
     const kubeIn = offline ? "" : (kube ? (container ? "/sandbox/kubeconfig" : kube.path) : "");
-    let argv = classified.argv.map((arg) => (container && arg === process.execPath ? "node" : arg));
+    const repoAliases = container ? await pathAliases(root) : [];
+    let argv = container ? commandForContainer(classified.argv, root, repoAliases) : classified.argv.slice();
     if (classified.kind === "harness" && configIn) argv = rewriteConfig(argv, configIn);
     const built = buildSandboxEnv(process.env, {
       backend: decision.backend,
@@ -1068,8 +1261,9 @@ async function runCommand({ flags, command, network, requested, platform, availa
       command: argv,
       workdir: hostWorkdir,
       repo: root,
+      repoAliases,
       network,
-      home: homedir(),
+      home,
       kubeconfig: kube?.path || "",
       roBind,
       env: built.env,
@@ -1122,7 +1316,8 @@ async function runCommand({ flags, command, network, requested, platform, availa
       workdir: hostWorkdir,
       repo: root,
       network,
-      home: homedir(),
+      home,
+      repoAliases,
       kubeconfig: kube?.path || "",
       roBind,
       image,
@@ -1137,22 +1332,14 @@ async function runCommand({ flags, command, network, requested, platform, availa
     exitCode = finished.code;
     return { exitCode, stdout: "", stderr: "" };
   } finally {
-    if (!explicitWorkdir && !keep) await rm(hostWorkdir, { recursive: true, force: true });
-  }
-}
-
-async function isFile(file) {
-  try {
-    return (await stat(file)).isFile();
-  } catch {
-    return false;
+    if (removeWorkdir && !keep && hostWorkdir) await rm(hostWorkdir, { recursive: true, force: true });
   }
 }
 
 async function plannedArgv(spec) {
   if (spec.backend === "seatbelt") {
     const command = await resolveExecutable(spec.command);
-    buildSeatbeltProfile({ ...spec, nodePrefix: nodePrefixOf(command[0]) });
+    await seatbeltProfileFor({ ...spec, nodePrefix: nodePrefixOf(command[0]) });
     return ["/usr/bin/sandbox-exec", "-f", "<seatbelt-profile>", "--", ...command];
   }
   if (spec.backend === "bwrap") {
@@ -1170,6 +1357,10 @@ async function plannedArgv(spec) {
   });
 }
 
+// These take no value. They must not swallow the next positional
+// (`sandbox --offline run -- memory`, `sandbox run --dry-run memory`).
+export const BOOL_FLAGS = new Set(["offline", "dry-run", "keep-workdir", "json"]);
+
 export function parseSandboxInvocation(argv, { defaultSub } = {}) {
   const flags = {};
   const positionals = [];
@@ -1181,6 +1372,10 @@ export function parseSandboxInvocation(argv, { defaultSub } = {}) {
     }
     if (token.startsWith("--")) {
       const key = token.slice(2);
+      if (BOOL_FLAGS.has(key)) {
+        flags[key] = true;
+        continue;
+      }
       const next = argv[i + 1];
       const hasValue = next !== undefined && !next.startsWith("--");
       if (key === "ro-bind") {

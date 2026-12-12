@@ -1,8 +1,9 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { access, constants } from "node:fs";
-import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, readdir, realpath, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
+import { createServer } from "node:net";
 import path from "node:path";
 import test from "node:test";
 import { promisify } from "node:util";
@@ -18,8 +19,12 @@ import {
   clampClusterTrust,
   classifyCommand,
   autoOrder,
+  BOOL_FLAGS,
   containForTest,
   inspectKubeconfig,
+  parseSandboxInvocation,
+  performSandbox,
+  seatbeltProfileFor,
   isLoopbackUrl,
   loopbackRefusal,
   readCurrentContext,
@@ -145,7 +150,11 @@ test("docker and podman argv drop privileges, and loopback is refused", () => {
   assert.equal(docker.includes("-w"), true);
   assert.equal(docker[docker.indexOf("-w") + 1], "/workspace");
   assert.equal(docker.includes("--user"), true);
+  assert.equal(docker[docker.indexOf("--user") + 1], "1000:1000");
+  assert.equal(docker.includes("--"), false);
   assert.equal(docker.includes("PATH=/secret"), false);
+  const imageAt = docker.indexOf("kafka-sre-sandbox:local");
+  assert.deepEqual(docker.slice(imageAt), ["kafka-sre-sandbox:local", "node", "src/cli.mjs", "gate"]);
   const podman = buildContainerArgv({ ...spec, backend: "podman" });
   assert.equal(podman.includes("--userns=keep-id"), true);
   assert.equal(podman[0], "podman");
@@ -245,6 +254,10 @@ test("kubeconfig context is checked and an escaping symlink is refused", async (
     const file = path.join(dir, "config");
     await writeFile(file, "apiVersion: v1\nkind: Config\ncurrent-context: kind-lab\ncontexts:\n- name: other\n");
     assert.equal(readCurrentContext(await readFile(file, "utf8")), "kind-lab");
+    assert.equal(readCurrentContext("current-context: kind-lab # east\n"), "kind-lab");
+    assert.equal(readCurrentContext("current-context: \"kind-lab\" # east\n"), "kind-lab");
+    await writeFile(file, "apiVersion: v1\ncurrent-context: kind-lab # east\n");
+    assert.equal((await inspectKubeconfig(file, "kind-lab")).currentContext, "kind-lab");
     const inspected = await inspectKubeconfig(file, "kind-lab");
     assert.equal(inspected.currentContext, "kind-lab");
     await assert.rejects(() => inspectKubeconfig(file, "prod-strimzi"), /not "prod-strimzi"/);
@@ -432,6 +445,377 @@ test("a seatbelt loopback profile is accepted by sandbox-exec", async () => {
     });
     assert.equal(result.code, 0, result.stderr);
   } finally {
+    await rm(work, { recursive: true, force: true });
+  }
+});
+
+const hostBackends = {
+  platform: "darwin",
+  available: { seatbelt: true, bwrap: false, docker: false, podman: false },
+};
+
+function containerSpec(extra = {}) {
+  return {
+    backend: "docker",
+    network: "none",
+    repo,
+    workdir,
+    home,
+    command: ["node", "src/cli.mjs", "gate"],
+    env: {},
+    image: "kafka-sre-sandbox:local",
+    uid: 1000,
+    gid: 1000,
+    ...extra,
+  };
+}
+
+async function captureSandbox(invocation, hooks) {
+  let stdout = "";
+  let stderr = "";
+  const out = process.stdout.write.bind(process.stdout);
+  const err = process.stderr.write.bind(process.stderr);
+  process.stdout.write = (chunk) => { stdout += chunk; return true; };
+  process.stderr.write = (chunk) => { stderr += chunk; return true; };
+  try {
+    const code = await performSandbox(invocation, hooks);
+    return { code, stdout, stderr };
+  } finally {
+    process.stdout.write = out;
+    process.stderr.write = err;
+  }
+}
+
+test("container argv drops the post-image --, maps repo paths, and clamps uid 0", () => {
+  const classified = classifyCommand(["memory"], repo);
+  assert.equal(classified.argv[1], path.join(repo, "src", "cli.mjs"));
+  const argv = buildContainerArgv(containerSpec({ command: classified.argv }));
+  const imageAt = argv.indexOf("kafka-sre-sandbox:local");
+  assert.equal(argv.includes("--"), false);
+  assert.deepEqual(argv.slice(imageAt), [
+    "kafka-sre-sandbox:local", "node", "/workspace/src/cli.mjs", "memory",
+  ]);
+  const script = path.join(repo, "src", "cli.mjs");
+  const absolute = classifyCommand(["node", script, "gate"], repo);
+  const mapped = buildContainerArgv(containerSpec({ command: absolute.argv, uid: 0, gid: 0 }));
+  assert.equal(mapped.includes("--"), false);
+  assert.equal(mapped.includes(script), false);
+  assert.equal(mapped.includes("/workspace/src/cli.mjs"), true);
+  assert.equal(mapped[mapped.indexOf("--user") + 1], "10001:10001");
+});
+
+test("container --ro-bind refuses a reserved path", () => {
+  for (const reserved of ["/", "/workspace", "/sandbox", "/tmp", "/etc", "/proc", "/dev", "/usr", "/bin", "/sbin", "/lib", "/lib64", "/tmp/scratch", "/usr/bin"]) {
+    assert.throws(() => buildContainerArgv(containerSpec({ roBind: [reserved] })), /reserved path|Refusing to mount/);
+  }
+  assert.throws(() => buildContainerArgv(containerSpec({ roBind: ["/workspace"] })), /reserved path/);
+  assert.doesNotThrow(() => buildContainerArgv(containerSpec({ roBind: ["/opt/data"] })));
+});
+
+test("ro-bind refuses an ancestor of home and .ssh on every backend", () => {
+  const base = {
+    network: "none",
+    repo,
+    workdir,
+    home,
+    command: ["true"],
+    systemDirs: ["/usr"],
+    nodePrefix: "/usr/local",
+    roBind: [],
+  };
+  for (const extra of ["/home", path.join(home, ".ssh")]) {
+    assert.throws(() => buildContainerArgv(containerSpec({ roBind: [extra] })), /ancestor|sensitive|home directory/);
+    assert.throws(() => buildBwrapArgv({ ...base, roBind: [extra] }), /ancestor|sensitive|home directory/);
+    assert.throws(() => buildSeatbeltProfile({ ...base, roBind: [extra] }), /ancestor|sensitive|home directory/);
+  }
+  assert.throws(() => buildContainerArgv(containerSpec({ roBind: ["/"] })), /Refusing to mount \/|reserved path/);
+  assert.doesNotThrow(() => buildBwrapArgv({ ...base, roBind: ["/usr"] }));
+});
+
+test("boolean sandbox flags do not consume the next token", () => {
+  assert.deepEqual([...BOOL_FLAGS].sort(), ["dry-run", "json", "keep-workdir", "offline"]);
+  const before = parseSandboxInvocation(["--offline", "run", "--", "memory"]);
+  assert.equal(before.sub, "run");
+  assert.equal(before.flags.offline, true);
+  assert.deepEqual(before.command, ["memory"]);
+  const command = parseSandboxInvocation(["run", "--dry-run", "memory"]);
+  assert.equal(command.sub, "run");
+  assert.equal(command.flags["dry-run"], true);
+  assert.deepEqual(command.command, ["memory"]);
+  const kept = parseSandboxInvocation(["run", "--keep-workdir", "--json", "gate"]);
+  assert.equal(kept.flags["keep-workdir"], true);
+  assert.equal(kept.flags.json, true);
+  assert.deepEqual(kept.command, ["gate"]);
+  const valued = parseSandboxInvocation(["--backend", "docker", "--network", "none", "check"]);
+  assert.equal(valued.flags.backend, "docker");
+  assert.equal(valued.flags.network, "none");
+  assert.equal(valued.sub, "check");
+});
+
+test("the sandbox CLI shares that parser", async () => {
+  const before = await runCli([
+    "sandbox", "--offline", "run", "--dry-run", "--config", "config/clusters.example.json", "--", "memory",
+  ]);
+  const text = `${before.stdout}\n${before.stderr}`;
+  assert.doesNotMatch(text, /takes check, run, or build|needs a command|Unknown command/);
+  assert.match(text, /dry-run|not available|Refusing/);
+  const inline = await runCli([
+    "sandbox", "run", "--dry-run", "--offline", "--config", "config/clusters.example.json", "memory",
+  ]);
+  const inlineText = `${inline.stdout}\n${inline.stderr}`;
+  assert.doesNotMatch(inlineText, /needs a command|takes check, run, or build|Unknown command/);
+  assert.match(inlineText, /dry-run|not available|Refusing/);
+  const child = spawn(process.execPath, [
+    "scripts/sandbox-run.mjs", "--dry-run", "--offline", "--config", "config/clusters.example.json", "memory",
+  ], { cwd: root, env: process.env });
+  let stdout = "";
+  let stderr = "";
+  child.stdout.setEncoding("utf8");
+  child.stderr.setEncoding("utf8");
+  child.stdout.on("data", (chunk) => { stdout += chunk; });
+  child.stderr.on("data", (chunk) => { stderr += chunk; });
+  const result = await new Promise((resolve, reject) => {
+    const timer = setTimeout(() => {
+      child.kill("SIGKILL");
+      reject(new Error(`timeout\n${stdout}\n${stderr}`));
+    }, 30000);
+    child.on("close", (code) => {
+      clearTimeout(timer);
+      resolve({ code, stdout, stderr });
+    });
+  });
+  const scriptText = `${result.stdout}\n${result.stderr}`;
+  assert.doesNotMatch(scriptText, /needs a command|takes check, run, or build/);
+  assert.match(scriptText, /dry-run|not available|Refusing/);
+});
+
+test("--workdir that overlaps the repository is refused", async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), "kafka-sre-over-"));
+  const repoDir = path.join(dir, "repo");
+  const inside = path.join(repoDir, "nested");
+  await mkdir(inside, { recursive: true });
+  await writeFile(path.join(inside, "keep.txt"), "keep");
+  const link = path.join(dir, "repo-link");
+  await symlink(repoDir, link);
+  const hooks = { ...hostBackends, root: repoDir };
+  const run = (workdir) => performSandbox({
+    sub: "run",
+    flags: { "dry-run": true, offline: true, backend: "seatbelt", network: "none", workdir },
+    command: ["memory"],
+  }, hooks);
+  try {
+    await assert.rejects(() => run(repoDir), /--workdir/);
+    await assert.rejects(() => run(inside), /--workdir/);
+    await assert.rejects(() => run(dir), /--workdir/);
+    await assert.rejects(() => run(link), /--workdir/);
+    assert.deepEqual(await readdir(inside), ["keep.txt"]);
+    assert.equal((await readdir(repoDir)).includes("tmp"), false);
+    assert.equal((await readdir(repoDir)).includes("config"), false);
+    const parentNames = await readdir(dir);
+    assert.equal(parentNames.includes("tmp"), false);
+    assert.equal(parentNames.includes("outbox"), false);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("a symlinked home denies its real sensitive paths, and a symlinked --ro-bind is refused", async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), "kafka-sre-link-"));
+  const realHome = path.join(dir, "real");
+  const linkHome = path.join(dir, "link");
+  const outside = path.join(dir, "outside");
+  await mkdir(path.join(realHome, ".ssh"), { recursive: true });
+  await mkdir(outside);
+  await symlink(realHome, linkHome);
+  const sshLink = path.join(outside, "keys");
+  const upLink = path.join(outside, "up");
+  await symlink(path.join(realHome, ".ssh"), sshLink);
+  await symlink(dir, upLink);
+  const repoDir = path.join(outside, "repo");
+  const work = path.join(outside, "work");
+  await mkdir(repoDir);
+  await mkdir(work);
+  try {
+    const text = await seatbeltProfileFor({
+      network: "none",
+      repo,
+      workdir,
+      home: linkHome,
+      nodePrefix: "/usr/local",
+      roBind: [],
+    });
+    const real = await realpath(linkHome);
+    assert.notEqual(real, path.resolve(linkHome));
+    for (const dirPath of [...sensitivePaths(linkHome), ...sensitivePaths(real)]) {
+      assert.equal(text.includes(`(deny file-read* (subpath "${dirPath}"))`), true, dirPath);
+    }
+    const hooks = { ...hostBackends, root: repoDir, home: linkHome };
+    const flags = { "dry-run": true, offline: true, backend: "seatbelt", network: "none", workdir: work };
+    await assert.rejects(() => performSandbox({
+      sub: "run",
+      flags: { ...flags, "ro-bind": sshLink },
+      command: ["memory"],
+    }, hooks), /sensitive/);
+    await assert.rejects(() => performSandbox({
+      sub: "run",
+      flags: { ...flags, "ro-bind": upLink },
+      command: ["memory"],
+    }, hooks), /ancestor/);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("--dry-run leaves an explicit --workdir untouched", async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), "kafka-sre-dry-"));
+  const repoDir = path.join(dir, "repo");
+  const work = path.join(dir, "work");
+  await mkdir(repoDir);
+  await mkdir(work);
+  await writeFile(path.join(work, "marker"), "keep");
+  const config = path.join(dir, "clusters.json");
+  const hooks = { ...hostBackends, root: repoDir };
+  const invocation = {
+    sub: "run",
+    flags: { "dry-run": true, offline: true, backend: "seatbelt", network: "none", workdir: work, config },
+    command: ["memory"],
+  };
+  try {
+    await writeFile(config, JSON.stringify({ environments: [{ name: "lab", trust: "allow-all" }] }));
+    const ok = await captureSandbox(invocation, hooks);
+    assert.equal(ok.code, 0, `${ok.stderr}\n${ok.stdout}`);
+    assert.match(ok.stdout, /dry-run/);
+    assert.deepEqual(await readdir(work), ["marker"]);
+    await writeFile(config, "{\"environments\":");
+    await assert.rejects(() => captureSandbox(invocation, hooks), /not JSON/);
+    assert.deepEqual(await readdir(work), ["marker"]);
+    await writeFile(config, JSON.stringify({ environments: "nope" }));
+    await assert.rejects(() => captureSandbox(invocation, hooks), /must be a list/);
+    assert.deepEqual(await readdir(work), ["marker"]);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("docker dry-run maps a bare harness command onto /workspace/src/cli.mjs", async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), "kafka-sre-map-"));
+  const work = path.join(dir, "work");
+  await mkdir(work);
+  await writeFile(path.join(work, "marker"), "keep");
+  try {
+    const result = await captureSandbox({
+      sub: "run",
+      flags: {
+        "dry-run": true,
+        offline: true,
+        backend: "docker",
+        network: "none",
+        workdir: work,
+        config: path.join(root, "config", "clusters.example.json"),
+      },
+      command: ["memory"],
+    }, {
+      platform: "linux",
+      available: { seatbelt: false, bwrap: false, docker: true, podman: false },
+      root,
+    });
+    assert.equal(result.code, 0, `${result.stderr}\n${result.stdout}`);
+    assert.match(result.stdout, /\/workspace\/src\/cli\.mjs/);
+    assert.equal(result.stdout.includes(path.join(root, "src", "cli.mjs")), false);
+    assert.equal(result.stdout.includes(" -- "), false);
+    assert.deepEqual(await readdir(work), ["marker"]);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("delivery is refused before the cluster file is read", async () => {
+  const work = await mkdtemp(path.join(tmpdir(), "kafka-sre-deliver-"));
+  try {
+    const result = await runCli([
+      "triage",
+      "--file", "incidents/example-lag.json",
+      "--config", path.join(work, "missing.json"),
+      "--no-llm",
+      "--deliver", "slack",
+      "--lock", path.join(work, "loop.lock"),
+      "--outbox", path.join(work, "outbox"),
+      "--memory", path.join(work, "memory"),
+      "--state", path.join(work, "state.json"),
+    ], { ...process.env, KAFKA_SRE_NO_DELIVERY: "1" });
+    assert.equal(result.code, 1, result.stderr);
+    assert.match(result.stderr, /KAFKA_SRE_NO_DELIVERY=1 refuses slack/);
+    assert.doesNotMatch(result.stderr, /ENOENT|missing\.json/);
+  } finally {
+    await rm(work, { recursive: true, force: true });
+  }
+});
+
+test("live seatbelt network: none denies 127.0.0.1, loopback allows it and denies other addresses", async () => {
+  if (process.platform !== "darwin") return;
+  try {
+    await accessFile("/usr/bin/sandbox-exec", constants.X_OK);
+  } catch {
+    return;
+  }
+  const server = createServer((socket) => {
+    socket.on("error", () => {});
+    socket.end("ok");
+  });
+  server.on("error", () => {});
+  await new Promise((resolve, reject) => {
+    server.once("error", reject);
+    server.listen(0, "127.0.0.1", resolve);
+  });
+  const { port } = server.address();
+  const work = await mkdtemp(path.join(tmpdir(), "kafka-sre-net-"));
+  const script = path.join(work, "probe.mjs");
+  await writeFile(script, [
+    "import net from 'node:net';",
+    "function probe(host, port) {",
+    "  return new Promise((resolve) => {",
+    "    const socket = net.connect({ host, port, timeout: 1500 });",
+    "    let settled = false;",
+    "    const finish = (value) => { if (settled) return; settled = true; resolve(value); };",
+    "    socket.on('connect', () => { socket.end(); finish('allow'); });",
+    "    socket.on('timeout', () => { socket.destroy(); finish('timeout'); });",
+    "    socket.on('error', (error) => { socket.destroy(); finish('deny:' + (error.code || 'error')); });",
+    "  });",
+    "}",
+    "const port = Number(process.argv[2]);",
+    "const loop = await probe('127.0.0.1', port);",
+    "const remote = await probe('192.0.2.1', 9);",
+    "process.stdout.write(JSON.stringify({ loop, remote }));",
+    "",
+  ].join("\n"));
+  try {
+    const none = await containForTest({
+      backend: "seatbelt",
+      network: "none",
+      command: [process.execPath, script, String(port)],
+      workdir: work,
+      repo: root,
+      roBind: [],
+      cwd: root,
+    });
+    assert.equal(none.code, 0, `${none.stdout}\n${none.stderr}`);
+    const noneBody = JSON.parse(none.stdout);
+    assert.match(noneBody.loop, /^deny:(EPERM|EACCES)$/);
+    const loop = await containForTest({
+      backend: "seatbelt",
+      network: "loopback",
+      command: [process.execPath, script, String(port)],
+      workdir: work,
+      repo: root,
+      roBind: [],
+      cwd: root,
+    });
+    assert.equal(loop.code, 0, `${loop.stdout}\n${loop.stderr}`);
+    const loopBody = JSON.parse(loop.stdout);
+    assert.equal(loopBody.loop, "allow");
+    assert.match(loopBody.remote, /^deny:(EPERM|EACCES)$/);
+  } finally {
+    server.close();
     await rm(work, { recursive: true, force: true });
   }
 });

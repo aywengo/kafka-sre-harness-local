@@ -18,7 +18,7 @@ The command after `--` is one of `triage`, `health`, `dig`, `propose`, `gate`, `
 
 ## What the workdir changes
 
-The directory comes from `os.tmpdir()` and is removed on exit, unless you pass `--keep-workdir` or your own `--workdir`. The process inside gets:
+The directory comes from `os.tmpdir()` and is removed on exit, unless you pass `--keep-workdir` or your own `--workdir`. A `--workdir` that is the repository, sits inside it, or contains it is refused. The check uses `realpath`, so a symlink does not get around it. `--dry-run` validates the launch and clamps cluster trust in memory. It does not create that directory and it does not write `config/clusters.json` into an explicit `--workdir`. The process inside gets:
 
 | Variable | Value |
 | --- | --- |
@@ -35,7 +35,7 @@ If you pass `--config`, or `KAFKA_SRE_CONFIG` is already set, or `config/cluster
 
 The child environment is a short allowlist (`PATH`, locale, `TZ`, `TERM`) plus the variables above. These are omitted: `AWS_*`, `GCP_*`, `GOOGLE_APPLICATION_CREDENTIALS`, `GITHUB_TOKEN`, `GH_TOKEN`, `SLACK_*`, `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `SSH_AUTH_SOCK`, `OPENCODE_CONFIG*`, and `KUBECONFIG`. `OMLX_URL`, `VERIFIER_URL`, and `KAFKA_SRE_VERIFIER_URL` are passed only when the URL is `http` or `https` on `127.0.0.1`, `::1`, or `localhost`, with no user or password. Any other value refuses the launch.
 
-`--offline` sets `KUBECONFIG=/dev/null` and refuses `--kubeconfig`. `--kubeconfig` mounts that one file read-only. A missing file, a broken symlink, or a symlink that resolves outside the directory you named is refused. `--context` reads `current-context` and refuses when it differs. No other kubeconfig is exposed.
+`--offline` sets `KUBECONFIG=/dev/null` and refuses `--kubeconfig`. `--kubeconfig` mounts that one file read-only. A missing file, a broken symlink, or a symlink that resolves outside the directory you named is refused. `--context` reads `current-context`, ignores a trailing `#` comment, and refuses when the value differs. No other kubeconfig is exposed.
 
 ## Backends
 
@@ -51,7 +51,7 @@ The first one that exists is the one that runs. `--backend seatbelt` on a machin
 
 ### Seatbelt
 
-`/usr/bin/sandbox-exec` gets a generated profile: `(version 1)` and `(deny default)`. Read-only rules cover the system runtime, the Node install that will run the command, the harness repository, the optional kubeconfig file, and each `--ro-bind`. Read-write is the workdir, plus `/dev/tty` when the session is a terminal. The profile then denies reads of `~/.ssh`, `~/.aws`, `~/.gnupg`, `~/.config/gh`, `~/.kube`, `~/.netrc`, `~/.npmrc`, `~/.docker`, and `~/Library/Keychains`. The opted-in kubeconfig file is allowed after the `~/.kube` deny, because the last matching rule wins.
+`/usr/bin/sandbox-exec` gets a generated profile: `(version 1)` and `(deny default)`. Read-only rules cover the system runtime, the Node install that will run the command, the harness repository, the optional kubeconfig file, and each `--ro-bind`. Read-write is the workdir, plus `/dev/tty` when the session is a terminal. The profile then denies reads of `~/.ssh`, `~/.aws`, `~/.gnupg`, `~/.config/gh`, `~/.kube`, `~/.netrc`, `~/.npmrc`, `~/.docker`, and `~/Library/Keychains`. When home is a symlink, those paths are denied on the real home as well. The opted-in kubeconfig file is allowed after the `~/.kube` deny, because the last matching rule wins.
 
 A path that contains a quote, a backslash, a parenthesis, or a control character is refused before the profile is written.
 
@@ -75,9 +75,9 @@ The argv is `--die-with-parent`, `--new-session`, `--unshare-all`, and `--unshar
 
 `sandbox/Dockerfile` starts from `node:22-bookworm-slim`, adds a `sandbox` user, and installs nothing. The run is:
 
-`--rm`, `--read-only`, `--cap-drop=ALL`, `--security-opt=no-new-privileges:true`, `--pids-limit=256`, `--memory=2g`, `--tmpfs /tmp:rw,noexec,nosuid,size=256m`, `--user` set to your uid and gid, `--network=none`. Podman also gets `--userns=keep-id`. The repository is `/workspace` read-only. The workdir is `/sandbox` read-write. The working directory is `/workspace`.
+`--rm`, `--read-only`, `--cap-drop=ALL`, `--security-opt=no-new-privileges:true`, `--pids-limit=256`, `--memory=2g`, `--tmpfs /tmp:rw,noexec,nosuid,size=256m`, `--user` set to your uid and gid, `--network=none`. Uid 0 is clamped to `10001:10001`, so the container does not run as root. Podman also gets `--userns=keep-id`. The repository is `/workspace` read-only. The workdir is `/sandbox` read-write. The working directory is `/workspace`. The image command is the program itself, with no extra `--` after the image name. A bare harness command, and any absolute path inside the repository, is rewritten to `/workspace/...` (the harness CLI becomes `/workspace/src/cli.mjs`).
 
-The host home directory is not mounted. The docker or podman socket is not mounted. `--privileged` is not used. A `--ro-bind` path that contains `:` or `,` is refused, because that would change the mount syntax.
+The host home directory is not mounted. The docker or podman socket is not mounted. `--privileged` is not used. A `--ro-bind` path that contains `:` or `,` is refused, because that would change the mount syntax. On every backend, `--ro-bind` is also refused for `/`, your home directory, an ancestor of your home, and the sensitive paths above, including those paths under home when home is a symlink. A container refuses a `--ro-bind` that collides with `/`, `/workspace`, `/sandbox`, `/tmp`, `/etc`, `/proc`, `/dev`, `/usr`, `/bin`, `/sbin`, `/lib`, or `/lib64`.
 
 `--network loopback` is refused. A container's loopback is its own, not the host's. Use `--network none`, or `--network host` when you need a service on the host's loopback. `check` reports the image as absent until `sandbox build` has produced it, and `run` refuses to start without that image.
 
