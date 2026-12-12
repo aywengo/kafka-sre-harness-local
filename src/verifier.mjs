@@ -12,6 +12,7 @@
 // evaluate_risk. docs/verifier.md names this same commit.
 export const VERIFIER_COMMIT = "c24f6f5e7ecdb19789e5997e9824216c3ee01519";
 
+import { callWithClassifiedRetry, classifyFailure, classifyThrown, FAILURE_CLASS } from "./failure-classifier.mjs";
 import { ONTOLOGY_PIN, isOntologyLine } from "./ontology-pin.mjs";
 
 export const DEFAULT_VERIFIER_URL = "http://127.0.0.1:8765";
@@ -711,23 +712,66 @@ async function callOnce(tool, args, options) {
   // timeout and a port where nothing is listening. It does not show that a
   // service received the request. A refusal earlier in this function leaves
   // sent false and never reaches here.
+  // TEMPORARY (timeout, 429, 502, 503, 504) is tried again up to the cap.
+  // ECONNREFUSED is NEEDS_HUMAN and is not tried again. The envelope's
+  // failure_mode stays inside the pinned set either way.
+  const outcome = await callWithClassifiedRetry(async () => {
+    let response;
+    try {
+      response = await fetchImpl(endpoint, {
+        method: "POST",
+        headers: { "content-type": "application/json", accept: "application/json" },
+        body: payload,
+        redirect: "error",
+        signal: AbortSignal.timeout(timeout),
+      });
+    } catch (error) {
+      const timedOut = isTimeout(error);
+      const failure = timedOut
+        ? classifyFailure({ name: error?.name, timedOut: true, code: error?.code || error?.cause?.code, message: String(error?.message ?? error), collector: "verifier" })
+        : classifyThrown(error);
+      const err = new Error(timedOut ? "timeout" : "unreachable");
+      err.failure = { ...failure, collector: "verifier" };
+      err.kind = timedOut ? "timeout" : "unreachable";
+      throw err;
+    }
+    const statusFailure = classifyFailure({ status: response.status, message: `HTTP ${response.status}`, collector: "verifier" });
+    if (!response.ok && statusFailure.class === FAILURE_CLASS.TEMPORARY) {
+      const err = new Error(`HTTP ${response.status}`);
+      err.failure = statusFailure;
+      err.status = response.status;
+      err.response = response;
+      throw err;
+    }
+    return { response, failure: response.ok ? null : statusFailure };
+  // The proposal repair loop is the counted retry. This HTTP call fails closed
+  // on the first timeout unless the caller sets retryCap. The class is still
+  // TEMPORARY, so it is not treated as a refused connection.
+  }, { retryCap: options.retryCap ?? 0, delay: options.delay ?? (async () => {}) });
+
   let response;
-  try {
-    response = await fetchImpl(endpoint, {
-      method: "POST",
-      headers: { "content-type": "application/json", accept: "application/json" },
-      body: payload,
-      redirect: "error",
-      signal: AbortSignal.timeout(timeout),
-    });
-  } catch (error) {
-    return { envelope: failClosed(tool, gateContext, isTimeout(error) ? "timeout" : "unreachable"), sent: true, request: body };
+  let statusFailure = null;
+  if (!outcome.ok) {
+    if (outcome.error?.response) {
+      response = outcome.error.response;
+      statusFailure = outcome.failure;
+    } else {
+      const kind = outcome.error?.kind === "timeout" ? "timeout" : "unreachable";
+      return { envelope: failClosed(tool, gateContext, kind), sent: true, request: body, failure: outcome.failure };
+    }
+  } else {
+    response = outcome.value.response;
+    statusFailure = outcome.value.failure;
   }
   let text = "";
   try {
     text = await response.text();
   } catch (error) {
-    return { envelope: failClosed(tool, gateContext, isTimeout(error) ? "timeout" : "unreachable"), sent: true, request: body };
+    const timedOut = isTimeout(error);
+    const failure = timedOut
+      ? classifyFailure({ name: error?.name, timedOut: true, message: String(error?.message ?? error), collector: "verifier" })
+      : classifyThrown(error);
+    return { envelope: failClosed(tool, gateContext, timedOut ? "timeout" : "unreachable"), sent: true, request: body, failure: { ...failure, collector: "verifier" } };
   }
   if (Buffer.byteLength(text) > bodyLimit(tool) || MARKER.test(text)) {
     return { envelope: failClosed(tool, gateContext, "malformed"), sent: true, request: body };
@@ -735,16 +779,30 @@ async function callOnce(tool, args, options) {
   let parsed;
   try {
     parsed = JSON.parse(text);
-  } catch {
-    return { envelope: failClosed(tool, gateContext, "malformed"), sent: true, request: body, status: response.status };
+  } catch (error) {
+    const failure = classifyFailure({
+      contract: "unparseable-json",
+      message: String(error?.message ?? error),
+      collector: "verifier",
+      status: response.status,
+      hint: "tests/verifier.test.mjs",
+    });
+    return { envelope: failClosed(tool, gateContext, "malformed"), sent: true, request: body, status: response.status, failure };
   }
   // A pass is accepted only on HTTP 200. Any other status fails closed, even
   // when the body parses as a pass envelope.
   const service = serviceIdentity(parsed?.ontology);
   if (response.status !== 200) {
-    return { envelope: failClosed(tool, gateContext, "malformed"), sent: true, request: body, status: response.status, service };
+    return {
+      envelope: failClosed(tool, gateContext, "malformed"),
+      sent: true,
+      request: body,
+      status: response.status,
+      service,
+      failure: statusFailure ?? classifyFailure({ status: response.status, message: `HTTP ${response.status}`, collector: "verifier" }),
+    };
   }
-  return { envelope: settleReply(tool, gateContext, parsed, body), sent: true, request: body, status: response.status, service };
+  return { envelope: settleReply(tool, gateContext, parsed, body), sent: true, request: body, status: response.status, service, failure: null };
 }
 
 export function canonicalJson(value) {

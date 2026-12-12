@@ -420,6 +420,8 @@ async function runIncident(incident, flags, deliverTargets, extra = {}) {
     reachability: extra.reachability,
     diskToken: extra.diskToken,
     memoryDir: memoryDir(flags),
+    outbox: flagPath(flags, "outbox", "outbox"),
+    emitPackets: true,
     ...readTriageJoin(flags),
   });
   const results = await deliver(report, {
