@@ -6,8 +6,18 @@ function slug(report) {
   return `${report.cluster}-${report.playbook}-${stamp}`;
 }
 
+export function assertDeliveryAllowed(targets, env = process.env) {
+  if (env.KAFKA_SRE_NO_DELIVERY !== "1") return;
+  const refused = (targets || []).filter((target) => target === "slack" || target === "teams" || target === "email");
+  if (refused.length > 0) {
+    throw new Error(`KAFKA_SRE_NO_DELIVERY=1 refuses ${refused.join(", ")} delivery. Slack, Teams, and email (SMTP) stay off.`);
+  }
+}
+
 export async function deliver(report, options) {
   const targets = options.targets?.length ? options.targets : ["local"];
+  const env = options.env || process.env;
+  assertDeliveryAllowed(targets, env);
   const dir = options.outbox;
   await mkdir(dir, { recursive: true });
   // A report is named after its cluster, playbook and time. Two schedules for
@@ -33,14 +43,15 @@ export async function deliver(report, options) {
   const fetchImpl = options.fetchImpl ?? globalThis.fetch;
 
   if (targets.includes("slack")) {
-    results.push(await postWebhook("slack", process.env.SLACK_WEBHOOK_URL, { text: report.markdown }, fetchImpl));
+    results.push(await postWebhook("slack", env.SLACK_WEBHOOK_URL, { text: report.markdown }, fetchImpl, env));
   }
   if (targets.includes("teams")) {
-    results.push(await postWebhook("teams", process.env.TEAMS_WEBHOOK_URL, { text: report.markdown }, fetchImpl));
+    results.push(await postWebhook("teams", env.TEAMS_WEBHOOK_URL, { text: report.markdown }, fetchImpl, env));
   }
   if (targets.includes("email")) {
+    assertDeliveryAllowed(["email"], env);
     const eml = path.join(dir, `${id}.eml`);
-    const to = process.env.EMAIL_TO || "undisclosed-recipients:;";
+    const to = env.EMAIL_TO || "undisclosed-recipients:;";
     const body = [
       `To: ${to}`,
       `Subject: [kafka-sre] ${report.cluster} ${report.playbook}`,
@@ -53,7 +64,7 @@ export async function deliver(report, options) {
     await writeFile(eml, body, "utf8");
     results.push({
       target: "email",
-      status: process.env.EMAIL_TO ? "drafted" : "drafted-without-address",
+      status: env.EMAIL_TO ? "drafted" : "drafted-without-address",
       file: eml,
     });
   }
@@ -66,7 +77,8 @@ function loopback(hostname) {
   return host === "127.0.0.1" || host === "localhost" || host === "::1" || host.endsWith(".localhost");
 }
 
-async function postWebhook(target, url, payload, fetchImpl) {
+async function postWebhook(target, url, payload, fetchImpl, env = process.env) {
+  assertDeliveryAllowed([target], env);
   if (!url) return { target, status: "skipped", reason: `${target} webhook URL is unset.` };
   let parsed;
   try {

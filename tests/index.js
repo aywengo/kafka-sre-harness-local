@@ -55,6 +55,7 @@ import "./report-wording.test.mjs";
 import "./risk-judge.test.mjs";
 import "./runbooks.test.mjs";
 import "./safety-eval.test.mjs";
+import "./sandbox.test.mjs";
 import "./schedule.test.mjs";
 import "./skills-layout.test.mjs";
 import "./slack.test.mjs";

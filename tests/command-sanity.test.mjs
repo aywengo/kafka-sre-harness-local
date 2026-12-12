@@ -61,6 +61,9 @@ const LOCKED = [
   "memory notes restore",
   "memory notes promote",
   "dashboard",
+  "sandbox check",
+  "sandbox run",
+  "sandbox build",
 ];
 
 function commandsFromHelp(text) {
@@ -84,6 +87,10 @@ function commandsFromHelp(text) {
     }
     if (words[0] === "briefs" && words[1] === "export") {
       commands.push("briefs export");
+      continue;
+    }
+    if (words[0] === "sandbox" && (words[1] === "check" || words[1] === "run" || words[1] === "build")) {
+      commands.push(`sandbox ${words[1]}`);
       continue;
     }
     if (words[0] === "memory" && words[1] === "notes" && words[2] === "archive") {
@@ -627,6 +634,28 @@ const walkers = new Map([
       });
     }
     assert.match(stderr, /dashboard: http:\/\/127\.0\.0\.1:\d+\//);
+  }],
+  ["sandbox check", async (ctx) => {
+    const result = await invoke(ctx, ["sandbox", "check", "--network", "none", "--json"]);
+    assert.ok(result.code === 0 || result.code === 1, result.stderr);
+    const body = `${result.stdout}\n${result.stderr}`;
+    assert.match(body, /backend|seatbelt|bwrap|docker|podman|refus/i);
+    assert.equal(result.calls, "");
+  }],
+  ["sandbox run", async (ctx) => {
+    const result = await invoke(ctx, [
+      "sandbox", "run", "--dry-run", "--offline", "--network", "none",
+      "--", "node", "src/cli.mjs", "memory", "--limit", "1",
+    ]);
+    assert.ok(result.code === 0 || result.code === 1, `${result.stdout}\n${result.stderr}`);
+    assert.match(`${result.stdout}\n${result.stderr}`, /dry-run|refus/i);
+    assert.equal(result.calls, "");
+  }],
+  ["sandbox build", async (ctx) => {
+    const result = await invoke(ctx, ["sandbox", "build", "--dry-run"]);
+    assert.ok(result.code === 0 || result.code === 1, result.stderr);
+    assert.match(`${result.stdout}\n${result.stderr}`, /docker|podman|refus/i);
+    assert.equal(result.calls, "");
   }],
 ]);
 
