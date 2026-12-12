@@ -51,6 +51,7 @@ import "./notes.test.mjs";
 import "./opencode-boundary.test.mjs";
 import "./pi-web.test.mjs";
 import "./policy.test.mjs";
+import "./report-wording.test.mjs";
 import "./risk-judge.test.mjs";
 import "./runbooks.test.mjs";
 import "./safety-eval.test.mjs";
