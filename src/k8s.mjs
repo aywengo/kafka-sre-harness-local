@@ -185,6 +185,8 @@ function kubeArgs(cluster, rest, namespace) {
 }
 
 async function kubectlJson(cluster, args, execImpl, namespace, options = {}) {
+  // The resource kind, so a failure names the fixture that pins its shape.
+  const collector = options.collector || "k8s";
   const outcome = await callWithClassifiedRetry(async () => {
     let stdout = "";
     try {
@@ -196,7 +198,7 @@ async function kubectlJson(cluster, args, execImpl, namespace, options = {}) {
     } catch (error) {
       const failure = classifyThrown(error);
       const err = new Error(String(error?.message ?? error));
-      err.failure = { ...failure, collector: "k8s" };
+      err.failure = { ...failure, collector };
       err.code = error?.code;
       err.stderr = error?.stderr;
       err.killed = error?.killed;
@@ -207,7 +209,7 @@ async function kubectlJson(cluster, args, execImpl, namespace, options = {}) {
     } catch (error) {
       const err = new Error(String(error?.message ?? error));
       err.contract = "unparseable-json";
-      err.collector = "k8s";
+      err.collector = collector;
       err.failure = classifyThrown(err);
       throw err;
     }
@@ -269,11 +271,11 @@ export async function collectCluster(cluster, execImpl = execFileAsync, only = n
     const kind = resourceKinds[i];
     let json;
     try {
-      json = await kubectlJson(cluster, calls[i], execImpl, namespaces[i], options);
+      json = await kubectlJson(cluster, calls[i], execImpl, namespaces[i], { ...options, collector: kind });
     } catch (error) {
       failed.add(part);
       const failure = error?.failure ?? classifyThrown(error);
-      failures.push({ ...failure, collector: failure.collector || "k8s", inputs: { context: cluster.kubeContext, namespace: namespaces[i], args: calls[i] } });
+      failures.push({ ...failure, collector: failure.collector || kind, environment: cluster.name || "", inputs: { context: cluster.kubeContext, namespace: namespaces[i], args: calls[i] } });
       const code = error?.code;
       errors.push(code === "ENOENT"
         ? "kubectl is not on PATH."

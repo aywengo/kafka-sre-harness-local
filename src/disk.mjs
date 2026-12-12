@@ -1,7 +1,7 @@
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { isK8sName } from "./bundle.mjs";
-import { callWithClassifiedRetry, classifyFailure, classifyThrown, FAILURE_CLASS } from "./failure-classifier.mjs";
+import { callWithClassifiedRetry, classifyFailure, classifyThrown, FAILURE_CLASS, inspectCollectorList } from "./failure-classifier.mjs";
 import { redactSecrets } from "./memory.mjs";
 
 const execFileAsync = promisify(execFile);
@@ -465,6 +465,15 @@ async function brokerPods(environment, execImpl, options = {}) {
     ? `strimzi.io/cluster=${environment.kafka},strimzi.io/broker-role=true`
     : "strimzi.io/broker-role=true";
   const list = await kubectlJson(environment, ["get", "pods", "-l", selector, "-o", "json"], execImpl, options);
+  // A partial page or a body that is not a list would leave brokers out, and a
+  // broker that is left out has no reading and no finding. Only the list is
+  // checked here: the pod status fields belong to the health check.
+  const [violation] = inspectCollectorList(list, { kind: "pod", collector: "disk", fields: [] });
+  if (violation) {
+    const err = new Error(violation.message);
+    err.failure = violation;
+    throw err;
+  }
   return (list.items ?? []).map((pod) => ({
     pod: pod.metadata?.name,
     pool: pod.metadata?.labels?.["strimzi.io/pool-name"] ?? "",
@@ -521,13 +530,14 @@ export async function collectDisk(environment, options = {}) {
   const { execImpl = execFileAsync, fetchImpl = globalThis.fetch, token = tokenProvider({ exec: execImpl }), now = new Date() } = options;
   const minFreePercent = environment.diskFreeMinPercent ?? DEFAULT_MIN_FREE_PERCENT;
   const none = (gap, failures = []) => ({ lines: [], gaps: [gap], proposals: [], rows: [], minFreePercent, failures });
-  const noted = (gap, error) => {
+  const contractFailures = (gap, error) => {
     const failure = error?.failure ?? classifyThrown(error);
-    const failures = failure?.class === FAILURE_CLASS.CONTRACT_VIOLATION
+    return failure?.class === FAILURE_CLASS.CONTRACT_VIOLATION
       ? [{ ...failure, collector: "disk", message: gap, environment: environment.name || "" }]
       : [];
-    return none(gap, failures);
   };
+  const noted = (gap, error) => none(gap, contractFailures(gap, error));
+  const failures = [];
 
   const target = monitoringTarget(environment);
   if (!target.ok) return none(`Broker disk space was not checked: ${target.reason}`);
@@ -572,7 +582,11 @@ export async function collectDisk(environment, options = {}) {
         gaps.push(`No disk growth forecast for ${short.join(", ")}: a forecast needs about ${MIN_SPAN_HOURS} hours of history, and a broker added more recently has less.`);
       }
     } catch (error) {
-      gaps.push(`Disk growth was not forecast: ${String(error?.message ?? error).split("\n")[0].slice(0, 200)}`);
+      const gap = `Disk growth was not forecast: ${String(error?.message ?? error).split("\n")[0].slice(0, 200)}`;
+      gaps.push(gap);
+      // The reading above still stands. A contract break in the history is kept
+      // so it gets a packet, not only a note.
+      failures.push(...contractFailures(gap, error));
     }
   }
 
@@ -584,6 +598,6 @@ export async function collectDisk(environment, options = {}) {
     rows,
     minFreePercent,
     horizonHours,
-    failures: [],
+    failures,
   };
 }

@@ -153,8 +153,9 @@ async function handle(message) {
       envelope = unknownToolEnvelope();
     } else {
       const callOptions = name === "evaluate_risk" ? await judgeCallOptions(root) : {};
-      // The classifier already retried inside callVerifier. This wrapper does
-      // not try the call again. A contract break writes a scrubbed packet.
+      // callVerifier defaults to retryCap 0: it already classified the call and
+      // does not retry it. This wrapper does not try the call again either. A
+      // contract break writes a scrubbed packet.
       const reply = await runPiTool(name, () => callVerifier(name, args ?? {}, { ...callOptions, emitPacket: false }), {
         retryCap: 0,
         delay: async () => {},

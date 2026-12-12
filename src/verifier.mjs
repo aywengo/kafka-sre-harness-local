@@ -774,7 +774,13 @@ async function callOnce(tool, args, options) {
     return { envelope: failClosed(tool, gateContext, timedOut ? "timeout" : "unreachable"), sent: true, request: body, failure: { ...failure, collector: "verifier" } };
   }
   if (Buffer.byteLength(text) > bodyLimit(tool) || MARKER.test(text)) {
-    return { envelope: failClosed(tool, gateContext, "malformed"), sent: true, request: body };
+    // On HTTP 200 this is the service breaking its envelope contract. Any other
+    // status keeps the class of that status. The words are fixed: nothing from
+    // the body is copied into the failure.
+    const failure = response.status === 200
+      ? envelopeFailure(tool, "the body was over the size limit or held a marker", response.status)
+      : (statusFailure ?? classifyFailure({ status: response.status, message: `HTTP ${response.status}`, collector: "verifier" }));
+    return { envelope: failClosed(tool, gateContext, "malformed"), sent: true, request: body, status: response.status, failure };
   }
   let parsed;
   try {
@@ -802,7 +808,24 @@ async function callOnce(tool, args, options) {
       failure: statusFailure ?? classifyFailure({ status: response.status, message: `HTTP ${response.status}`, collector: "verifier" }),
     };
   }
-  return { envelope: settleReply(tool, gateContext, parsed, body), sent: true, request: body, status: response.status, service, failure: null };
+  // An HTTP 200 reply that settles as malformed or as an unknown schema or
+  // version is schema drift, so it carries a contract failure and gets a
+  // packet. The envelope's failure_mode is left as it is.
+  const settled = settleReply(tool, gateContext, parsed, body);
+  const mode = settled?.result?.failure_mode;
+  const failure = ENVELOPE_CONTRACT_MODES.has(mode) ? envelopeFailure(tool, `failure mode ${mode}`, response.status) : null;
+  return { envelope: settled, sent: true, request: body, status: response.status, service, failure };
+}
+
+const ENVELOPE_CONTRACT_MODES = new Set(["malformed-reply", "unknown-schema-or-version"]);
+
+function envelopeFailure(tool, why, status) {
+  return classifyFailure({
+    contract: "verifier-envelope",
+    message: `CONTRACT_VIOLATION verifier-envelope: the HTTP 200 reply for ${tool} failed closed, ${why}.`,
+    collector: "verifier",
+    status,
+  });
 }
 
 export function canonicalJson(value) {

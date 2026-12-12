@@ -5,15 +5,20 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
+import { collectDisk } from "../src/disk.mjs";
 import { collectCluster } from "../src/k8s.mjs";
 import { appendFlag, listOpenFlags } from "../src/memory.mjs";
 import { probeRegistry } from "../src/registry.mjs";
+import { callVerifier, passEnvelope } from "../src/verifier.mjs";
 import {
   callWithClassifiedRetry,
   classifyFailure,
   FAILURE_CLASS,
+  FIXTURE_HINTS,
+  inspectCollectorList,
   packetDirectory,
   runPiTool,
+  settleFailures,
   writeFailurePacket,
 } from "../src/failure-classifier.mjs";
 
@@ -233,4 +238,207 @@ test("registry HTTP 403 is not retried, and a non-list body is a contract violat
   assert.match(odd.lines[0], /response was not a subject list/);
   assert.equal(odd.failures[0].class, FAILURE_CLASS.CONTRACT_VIOLATION);
   assert.equal(odd.failures[0].check, "registry-subject-list");
+});
+
+test("kubectl's 429 and 503 reason words are TEMPORARY and are retried up to the cap", async () => {
+  const messages = [
+    "Error from server (TooManyRequests): the server has received too many requests and has asked us to try again later",
+    "error: too many requests",
+    "Error from server (ServiceUnavailable): the server is currently unable to handle the request",
+    "error: service unavailable",
+  ];
+  for (const message of messages) {
+    const failure = classifyFailure({ message, exitCode: 1 });
+    assert.equal(failure.class, FAILURE_CLASS.TEMPORARY, message);
+    assert.equal(failure.retry, true, message);
+  }
+  // An auth error stays with a human even when the server also says it is busy.
+  assert.equal(classifyFailure({ message: "Error from server (Forbidden): service unavailable" }).class, FAILURE_CLASS.NEEDS_HUMAN);
+
+  let calls = 0;
+  const facts = await collectCluster(
+    { name: "demo", kubeContext: "kind-lab", namespace: "kafka", kafka: "demo" },
+    async () => {
+      calls += 1;
+      const error = new Error("Command failed: kubectl get kafka");
+      error.code = 1;
+      error.stderr = messages[0];
+      throw error;
+    },
+    new Set(["kafka"]),
+    { delay: noWait },
+  );
+  assert.equal(calls, 3);
+  assert.equal(facts.failures[0].class, FAILURE_CLASS.TEMPORARY);
+});
+
+test("null, a scalar and a bare array are list-shape violations, and a plain object with no items is an empty list", () => {
+  for (const body of [null, undefined, "items", 7, [], [{ metadata: { name: "demo-0" } }]]) {
+    const violations = inspectCollectorList(body, { kind: "pod" });
+    assert.equal(violations.length, 1, JSON.stringify(body));
+    assert.equal(violations[0].class, FAILURE_CLASS.CONTRACT_VIOLATION);
+    assert.equal(violations[0].check, "list-shape");
+    assert.equal(violations[0].hint, FIXTURE_HINTS.pod);
+  }
+  assert.deepEqual(inspectCollectorList({}, { kind: "pod" }), []);
+  assert.deepEqual(inspectCollectorList({ items: [] }, { kind: "event" }), []);
+  assert.equal(inspectCollectorList({ items: "x" }, { kind: "pod" })[0].check, "list-shape");
+  // A named Kafka is still not healthy when the object has no items.
+  assert.equal(inspectCollectorList({}, { kind: "kafka", name: "demo" })[0].check, "named-resource-empty");
+});
+
+test("a kubectl body that is null is not summarized as an empty namespace", async () => {
+  const facts = await collectCluster(
+    { name: "demo", kubeContext: "kind-lab", namespace: "kafka" },
+    async () => ({ stdout: "null" }),
+    new Set(["pods"]),
+    { delay: noWait },
+  );
+  assert.equal(facts.source, "unread");
+  assert.deepEqual(facts.lines, []);
+  assert.equal(facts.failures[0].check, "list-shape");
+  assert.deepEqual(facts.succeeded, []);
+});
+
+test("unparseable kubectl JSON names the fixture of the resource kind that was read", async () => {
+  const outbox = await mkdtemp(path.join(tmpdir(), "failure-kind-"));
+  const facts = await collectCluster(
+    { name: "demo", kubeContext: "kind-lab", namespace: "kafka", kafka: "demo", kafkaConnect: [{ name: "connect" }] },
+    async () => ({ stdout: "<html>not json</html>" }),
+    null,
+    { delay: noWait },
+  );
+  assert.deepEqual(facts.failures.map((item) => item.collector), ["kafka", "pod", "event", "kafkaconnect", "kafkaconnector"]);
+  for (const failure of facts.failures) {
+    assert.equal(failure.class, FAILURE_CLASS.CONTRACT_VIOLATION);
+    assert.equal(failure.check, "unparseable-json");
+    assert.equal(failure.hint, FIXTURE_HINTS[failure.collector]);
+  }
+  const packets = await settleFailures(facts.failures, { outbox });
+  assert.equal(packets.length, 5);
+  assert.equal(packets[0].packet.hint, FIXTURE_HINTS.kafka);
+  assert.equal(packets[4].packet.hint, FIXTURE_HINTS.kafkaconnector);
+  assert.match(await readFile(packets[1].mdPath, "utf8"), /fixtures\/collector\/.*\/pod\.json/);
+});
+
+const DISK_ENV = {
+  name: "stg",
+  kubeContext: "gke_stg-example-123456_us-central1_stg-example-cluster-gke",
+  namespace: "strimzi-kafka",
+  kafka: "kraft-cluster",
+  diskForecastHours: 24,
+};
+const DISK_POD = "kraft-cluster-broker-0";
+const GIB = 1024 ** 3;
+
+function diskStubs({ pods, history }) {
+  const latest = (url) => ({ timeSeries: [{
+    metric: { labels: { persistentvolumeclaim: `data-0-${DISK_POD}` } },
+    points: [{ value: { doubleValue: (String(url).includes("available") ? 480 : 800) * GIB }, interval: { endTime: "2026-12-12T12:00:00Z" } }],
+  }] });
+  return {
+    execImpl: async () => ({ stdout: pods }),
+    fetchImpl: async (url) => {
+      if (history && new URL(String(url)).searchParams.has("aggregation.alignmentPeriod")) return history();
+      return { ok: true, status: 200, json: async () => latest(url) };
+    },
+    token: async () => "ya29.synthetic-access-token-value-0123456789",
+    delay: noWait,
+    now: new Date("2026-12-12T12:05:00Z"),
+  };
+}
+
+const DISK_PODS = JSON.stringify({ items: [{ metadata: { name: DISK_POD, labels: { "strimzi.io/pool-name": "broker" } } }] });
+
+test("collectDisk reports a partial or misshapen broker pod list as a contract violation", async () => {
+  const partial = await collectDisk(DISK_ENV, diskStubs({
+    pods: JSON.stringify({ ...JSON.parse(DISK_PODS), metadata: { continue: "page-2-token" } }),
+  }));
+  assert.deepEqual(partial.lines, []);
+  assert.match(partial.gaps[0], /broker pods could not be listed \(CONTRACT_VIOLATION pagination-continue/);
+  assert.equal(partial.failures.length, 1);
+  assert.equal(partial.failures[0].class, FAILURE_CLASS.CONTRACT_VIOLATION);
+  assert.equal(partial.failures[0].check, "pagination-continue");
+  assert.equal(partial.failures[0].collector, "disk");
+  assert.equal(partial.failures[0].environment, "stg");
+  assert.equal(JSON.stringify(partial).includes("page-2-token"), false);
+
+  for (const pods of ["null", "[]"]) {
+    const odd = await collectDisk(DISK_ENV, diskStubs({ pods }));
+    assert.equal(odd.failures[0].check, "list-shape", pods);
+    assert.equal(odd.failures[0].class, FAILURE_CLASS.CONTRACT_VIOLATION);
+  }
+
+  // A pod with no status is fine here: the disk check reads names and labels only.
+  const fine = await collectDisk({ ...DISK_ENV, diskForecastHours: 0 }, diskStubs({ pods: DISK_PODS }));
+  assert.equal(fine.lines.length, 1);
+  assert.deepEqual(fine.failures, []);
+});
+
+test("collectDisk keeps a contract violation from the history read, and still reports the reading", async () => {
+  const broken = await collectDisk(DISK_ENV, diskStubs({
+    pods: DISK_PODS,
+    history: () => ({ ok: true, status: 200, json: async () => { throw new SyntaxError("Unexpected token <"); } }),
+  }));
+  assert.equal(broken.lines.length, 1);
+  assert.match(broken.gaps.at(-1), /Disk growth was not forecast: Cloud Monitoring returned a body that was not JSON/);
+  assert.equal(broken.failures.length, 1);
+  assert.equal(broken.failures[0].class, FAILURE_CLASS.CONTRACT_VIOLATION);
+  assert.equal(broken.failures[0].check, "unparseable-json");
+  assert.equal(broken.failures[0].collector, "disk");
+  assert.equal(broken.failures[0].hint, FIXTURE_HINTS.disk);
+
+  // A history read that fails for another reason is a note, not a packet.
+  const denied = await collectDisk(DISK_ENV, diskStubs({
+    pods: DISK_PODS,
+    history: () => ({ ok: false, status: 403, json: async () => ({ error: { message: "denied" } }) }),
+  }));
+  assert.equal(denied.lines.length, 1);
+  assert.match(denied.gaps.at(-1), /Disk growth was not forecast/);
+  assert.deepEqual(denied.failures, []);
+});
+
+test("an HTTP 200 verifier reply that fails closed carries a verifier-envelope contract failure and gets a packet", async () => {
+  const args = { command: ["kubectl", "--context", "kind-lab", "get", "pods", "-n", "kafka"] };
+  const answer = (text, status = 200) => ({ fetchImpl: async () => ({ ok: status === 200, status, text: async () => text }) });
+  const drifted = { ...passEnvelope("check_command"), ontology: { ...passEnvelope("check_command").ontology, git_commit: "0".repeat(40) } };
+  const cases = [
+    ["malformed-reply", JSON.stringify({ api_version: "2", tool: "check_command" })],
+    ["malformed-reply", JSON.stringify({ ...passEnvelope("check_command"), note: "SYNTHETIC-SECRET-MARKER-CLASSIFIER" })],
+    ["malformed-reply", JSON.stringify({ ...passEnvelope("check_command"), pad: "x".repeat(300000) })],
+    ["unknown-schema-or-version", JSON.stringify(drifted)],
+  ];
+  for (const [mode, text] of cases) {
+    const reply = await callVerifier("check_command", args, answer(text));
+    assert.equal(reply.envelope.result.failure_mode, mode);
+    assert.equal(reply.envelope.result.verdict, "block");
+    assert.equal(reply.failure.class, FAILURE_CLASS.CONTRACT_VIOLATION, mode);
+    assert.equal(reply.failure.check, "verifier-envelope");
+    assert.equal(reply.failure.collector, "verifier");
+    assert.equal(reply.failure.status, 200);
+    assert.equal(reply.failure.message.includes("SYNTHETIC-SECRET-MARKER"), false);
+  }
+
+  const good = await callVerifier("check_command", args, answer(JSON.stringify(passEnvelope("check_command"))));
+  assert.equal(good.envelope.result.verdict, "pass");
+  assert.equal(good.failure, null);
+
+  // A marker on another status keeps the class of that status.
+  const refused = await callVerifier("check_command", args, answer(cases[1][1], 403));
+  assert.equal(refused.failure.class, FAILURE_CLASS.NEEDS_HUMAN);
+
+  const outbox = await mkdtemp(path.join(tmpdir(), "failure-envelope-"));
+  let calls = 0;
+  const wrapped = await runPiTool("check_command", () => {
+    calls += 1;
+    return callVerifier("check_command", args, answer(cases[1][1]));
+  }, { retryCap: 0, delay: noWait, outbox });
+  assert.equal(calls, 1);
+  assert.equal(wrapped.envelope.result.failure_mode, "malformed-reply");
+  assert.equal(wrapped.packets.length, 1);
+  assert.equal(wrapped.packets[0].packet.check, "verifier-envelope");
+  assert.equal(wrapped.packets[0].packet.hint, FIXTURE_HINTS.verifier);
+  const markdown = await readFile(wrapped.packets[0].mdPath, "utf8");
+  assert.match(markdown, /CONTRACT_VIOLATION verifier-envelope/);
+  assert.equal(markdown.includes("SYNTHETIC-SECRET-MARKER"), false);
 });

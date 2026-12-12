@@ -87,7 +87,7 @@ function pack(cls, fields = {}) {
     check: fields.check ?? "",
     collector: fields.collector ?? "",
     message: fields.message ?? "",
-    hint: fields.hint ?? FIXTURE_HINTS[fields.collector] ?? "",
+    hint: fields.hint || FIXTURE_HINTS[fields.collector] || "",
   };
 }
 
@@ -140,7 +140,9 @@ export function classifyFailure(input = {}) {
     || code === "ECONNRESET"
     || code === "EAI_AGAIN"
     || code === "EPIPE"
-    || /timed out|timeout|throttl|context deadline exceeded/i.test(message);
+    || /timed out|timeout|throttl|context deadline exceeded/i.test(message)
+    // kubectl prints a 429 or a 503 as a reason word, with no status number.
+    || /TooManyRequests|too many requests|ServiceUnavailable|service unavailable/i.test(message);
   if (timedOut || (status != null && classForStatus(status) === FAILURE_CLASS.TEMPORARY)) {
     return pack(FAILURE_CLASS.TEMPORARY, base);
   }
@@ -239,7 +241,17 @@ export function inspectCollectorList(list, options = {}) {
   const kind = options.kind || "";
   const name = typeof options.name === "string" ? options.name : "";
   const violations = [];
-  const token = list?.metadata?.continue;
+  // null, a string, a number or a bare array is not a list object. Reading it
+  // as an empty list would report a healthy namespace with nothing in it.
+  if (list == null || typeof list !== "object" || Array.isArray(list)) {
+    return [contract({
+      kind,
+      collector: options.collector || kind,
+      check: "list-shape",
+      message: `CONTRACT_VIOLATION list-shape: ${labelOf(kind)} response is not a list object.`,
+    })];
+  }
+  const token = list.metadata?.continue;
   if (typeof token === "string" && token.trim() !== "") {
     violations.push(contract({
       kind,
@@ -248,10 +260,10 @@ export function inspectCollectorList(list, options = {}) {
       message: `CONTRACT_VIOLATION pagination-continue: ${labelOf(kind)} list has metadata.continue set, so this read is partial and is not a healthy cluster.`,
     }));
   }
-  // A missing items key is the empty list the summarizers already used
-  // (`list?.items ?? []`). items set to something else is not a list.
+  // A missing items key on a plain object is the empty list the summarizers
+  // already used (`list?.items ?? []`). items set to something else is not a list.
   let items;
-  if (list == null || list.items === undefined) items = [];
+  if (list.items === undefined) items = [];
   else if (Array.isArray(list.items)) items = list.items;
   else {
     violations.push(contract({
