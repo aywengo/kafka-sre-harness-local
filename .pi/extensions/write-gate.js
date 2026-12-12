@@ -6,6 +6,7 @@ import { DIAGNOSTIC_PLAN_TAG, executeDiagnosticPlan, extractDiagnosticPlan, form
 import { enforceShell, enforceTool, listEnvironments } from "../../src/environments.mjs";
 import { verifyGatedCommand } from "../../src/verifier-execution.mjs";
 import { appendAction } from "../../src/memory.mjs";
+import { appendSessionTrace, resolveTraceDir, traceEnvironmentFor } from "../../src/memory-traces.mjs";
 import { reviewVisibleText } from "../../src/verifier-proposals.mjs";
 import { freshRepairState, nextRepairStep, pendingRepairBanner, resolveMaxRetries, reviewFailureBanner, verificationRecord, verificationSummary } from "../../src/verifier-repair.mjs";
 
@@ -150,9 +151,49 @@ export default function writeGate(pi, options = {}) {
   // is reviewed and shown, but it never settles the repair.
   let awaitingEcho = null;
 
+  // One session trace line in memory/traces. The folder is resolved for each
+  // line, as the audit folder is. A caller that pointed its audit records
+  // outside the harness and named no memory folder gets no trace. A failed
+  // write never changes what the gate decides.
+  const sessionId = typeof options.sessionId === "string" && options.sessionId
+    ? options.sessionId
+    : `pi-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
+  async function trace(entry) {
+    try {
+      const dir = resolveTraceDir({ memoryDir: options.memoryDir, auditDir: options.auditDir, env: process.env, root });
+      if (!dir) return;
+      await appendSessionTrace(dir, { ...entry, source: "pi", session_id: sessionId }, now());
+    } catch {
+      // Not written.
+    }
+  }
+
+  // The trace of one gated call. The rule is the audit record's: a plain
+  // allowed command the gate has no opinion on leaves nothing.
+  async function traceCall(toolName, command, request, { original, final, proceed, review = null, failed = false, environments = null }) {
+    if (original.action === "allow" && !review?.checked && !failed && !request.mcp) return;
+    const blockedByVerifier = failed || (original.action !== final.action && final.action === "block");
+    const what = typeof command === "string" ? command : (typeof toolName === "string" ? toolName : "tool");
+    await trace({
+      kind: blockedByVerifier ? "verifier-block" : "tool-call",
+      environment: traceEnvironmentFor(original, command, environments),
+      gate_action: original.action,
+      verifier_verdict: failed ? "block" : (review?.checked ? review.verdict : ""),
+      summary: what,
+      ruled_out: blockedByVerifier ? [what] : [],
+      outcome: proceed ? "ran" : "refused",
+    });
+  }
+
   // A failed write never changes what the gate decides.
   async function logRepair(record) {
     if (!record) return;
+    await trace({
+      kind: "verifier-repair",
+      verifier_verdict: record.finalVerdict,
+      summary: verificationSummary(record),
+      outcome: record.outcome,
+    });
     try {
       await appendAction(memoryDir, {
         kind: "verifier-repair",
@@ -237,12 +278,21 @@ export default function writeGate(pi, options = {}) {
       decision = fileChange(event.toolName, event.input);
     }
     const result = await verdict(decision, ctx);
-    await record(auditRequest(event.toolName, event.input, event.input?.command), {
+    const request = auditRequest(event.toolName, event.input, event.input?.command);
+    await record(request, {
       original: checked?.original ?? decision,
       final: decision,
       operator: result.operator,
       review: checked?.review,
       failed: checked?.failed,
+    });
+    await traceCall(event.toolName, event.input?.command, request, {
+      original: checked?.original ?? decision,
+      final: decision,
+      proceed: result.proceed,
+      review: checked?.review,
+      failed: checked?.failed,
+      environments,
     });
     if (result.proceed) return undefined;
     return { block: true, reason: result.reason };
@@ -257,12 +307,21 @@ export default function writeGate(pi, options = {}) {
     const environments = Array.isArray(loaded) ? loaded : null;
     const checked = await withVerifier(enforceShell(event.command, environments, { now: now() }), event.command);
     const result = await verdict(checked.decision, ctx);
-    await record(auditRequest("user_bash", null, event.command), {
+    const request = auditRequest("user_bash", null, event.command);
+    await record(request, {
       original: checked.original,
       final: checked.decision,
       operator: result.operator,
       review: checked.review,
       failed: checked.failed,
+    });
+    await traceCall("user_bash", event.command, request, {
+      original: checked.original,
+      final: checked.decision,
+      proceed: result.proceed,
+      review: checked.review,
+      failed: checked.failed,
+      environments,
     });
     if (result.proceed) return undefined;
     return cancelled(result.reason);
@@ -305,6 +364,12 @@ export default function writeGate(pi, options = {}) {
       planSource: "model",
     });
     const summary = formatDiagnosticReceipts(result);
+    // Counts and the stop reason only. The receipts themselves stay out of the trace.
+    await trace({
+      kind: "diagnostic-plan",
+      summary: `diagnostic plan: ${result.receipts.length} read-only step${result.receipts.length === 1 ? "" : "s"}, stopped: ${result.stopReason}`,
+      outcome: String(result.stopReason ?? ""),
+    });
     if (typeof pi.sendUserMessage !== "function") return summary;
     // Remembered before the call, so the echo is taken for ours and not for a
     // new operator prompt.

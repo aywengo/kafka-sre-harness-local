@@ -181,7 +181,9 @@ The second layer is the containment. `auto` tries Seatbelt, then docker, then po
 | `src/risk-judge.mjs` | The optional risk judge: when to ask `evaluate_risk`, and how its answer can move `allow` to `ask` and never lower a word |
 | `src/audit.mjs` | The local, append-only audit log: one hash-only line for each gate, verifier and proposal decision |
 | `src/memory.mjs` | Month action logs, decision journal, flags, skill proposals, agent notes |
-| `src/memory-index.mjs` | The SQLite FTS index `memory recall` rebuilds from the files |
+| `src/memory-index.mjs` | The SQLite FTS index `memory recall` rebuilds from the files, including `memory/archive/` |
+| `src/memory-traces.mjs` | Append-only, scrubbed session traces under `memory/traces/`, written by the CLI, Pi and the Claude Code hook |
+| `src/memory-dream.mjs` | `memory dream`: the cold archive, one-environment consolidation, the verifier gate, the citation lock, and the review inbox |
 | `src/incidents-memory.mjs` | Human-confirmed episodes, and the match triage prints |
 | `src/journal.mjs` | One file per environment and one for all of them, for a Warsaw day |
 | `src/timeline.mjs` | `journal timeline` over actions, decisions, acknowledgements, notes, and audit |

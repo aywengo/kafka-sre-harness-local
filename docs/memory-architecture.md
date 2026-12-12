@@ -2,9 +2,9 @@
 
 How the harness stores operational memory, decision records, action journals, daily summaries, and safety audit records on the local machine. Everything here stays under gitignored folders (`memory/`, `outbox/`, `.state/`, `runbooks/`) and runs offline by default.
 
-The `v0.2.0` memory work tracked in [issue #20](https://github.com/aywengo/kafka-sre-harness-local/issues/20) is shipped on main: operational decisions, the linked action journal, the journal timeline, incident episodes, the env-scoped memory brief, verifier-gated skill promotion, and rebuildable `memory recall`. `expires_at` is still later. [Offline consolidation](#offline-consolidation-verified-sre-dreaming-planned-v030--29) is planned for `v0.3.0` and is not built.
+The `v0.2.0` memory work tracked in [issue #20](https://github.com/aywengo/kafka-sre-harness-local/issues/20) is shipped on main: operational decisions, the linked action journal, the journal timeline, incident episodes, the env-scoped memory brief, verifier-gated skill promotion, and rebuildable `memory recall`. `expires_at` is still later. [Offline consolidation](#offline-consolidation-verified-sre-dreaming-v030--29) (`memory dream`) ships in `v0.3.0`.
 
-## What ships (`v0.2.0`) and what is later
+## What ships (`v0.2.0` and `v0.3.0`) and what is later
 
 | Area | Shipped on main | Later |
 | --- | --- | --- |
@@ -15,6 +15,9 @@ The `v0.2.0` memory work tracked in [issue #20](https://github.com/aywengo/kafka
 | Skill promotion and overlay | `memory flag`, `memory curate`, `memory accept <id>`, `memory dismiss <id>`, `memory lint`, and `.state/verifier-overlay/`. Accept and curate ask the loopback verifier. | Nothing in this row. |
 | Daily journals and timelines | Daily Europe/Warsaw rollups in `outbox/journal/YYYY-MM-DD/`, including overdue temporary decisions, and `journal timeline` over actions, decisions, acknowledgements, notes, and linked audit verdicts. Episode files stay a separate store. | Nothing in this row. |
 | Incident episodes and lexical recall | Human-confirmed episodes in `memory/incidents/`, matched in triage on `findingKey` and `resourceLabel` within one environment. Rebuildable SQLite FTS5 index `.state/memory-index.sqlite` behind `memory recall`. | Nothing in this row. |
+| Session traces (`v0.3.0`) | Append-only, scrubbed `memory/traces/YYYY-MM/<session>.jsonl`, written by the CLI, Pi and the Claude Code hooks (`src/memory-traces.mjs`). Folders are mode `0700` and files `0600`. | Nothing in this row. |
+| Cold archive (`v0.3.0`) | `memory dream archive` moves acknowledgements, notes and flags that ended more than 90 days ago to `memory/archive/YYYY-QN/`. `memory recall` still searches archived notes and acknowledgements. Decisions and incident episodes are never archived. | Archived flags are not searched by `memory recall`. |
+| Offline consolidation (`v0.3.0`) | `memory dream --env <env>` for one environment: hindsight over traces, actions and linked audit verdicts, a verifier gate on every sentence and candidate, a citation-locked `memory/digests.json` entry, and `memory/dream-inbox.jsonl` for `memory dream review`, `memory dream apply` and `memory dream dismiss` (`src/memory-dream.mjs`). | Nothing in this row. |
 | Concurrent writes | Unique temp filenames (`pid` + UUID) and `withMemoryLock` for dashboard, tick, and CLI memory writes. The audit log stays outside that lock. | Nothing in this row. |
 
 ## Why SRE memory needs four layers
@@ -30,7 +33,7 @@ Putting free-text incident notes inside the audit log would leak cluster secrets
 
 ## Architecture and data flow
 
-Green boxes and solid edges are in place, including `memory recall`. Offline consolidation is planned for `v0.3.0` and is not in this diagram.
+Every box and edge is in place, including `memory recall` and the `v0.3.0` offline consolidation (`memory dream`).
 
 ```mermaid
 flowchart TD
@@ -51,6 +54,10 @@ flowchart TD
         notes["memory/agent.md and memory/notes.jsonl"]
         flags["memory/flags.jsonl and memory/proposals/"]
         incidents["memory/incidents/"]
+        traces["memory/traces/YYYY-MM/"]
+        archive["memory/archive/YYYY-QN/"]
+        inbox["memory/dream-inbox.jsonl"]
+        digests["memory/digests.json"]
     end
 
     subgraph DERIVED["Derived local views and indexes"]
@@ -76,6 +83,28 @@ flowchart TD
     cli -->|"memory flag / curate"| flags
     cli -->|"memory incident record"| incidents
     actions -->|"correlation_id and incident_id"| auditlog
+    cli -->|"triage, health, propose, incident"| traces
+    gate -->|"refused, asked, verifier-blocked"| traces
+
+    acks -->|"memory dream archive"| archive
+    notes -->|"memory dream archive"| archive
+    flags -->|"memory dream archive"| archive
+    archive --> fts
+
+    traces -->|"memory dream, one environment"| dream["memory dream"]
+    actions --> dream
+    auditlog -->|"linked verdict metadata"| dream
+    decisions --> dream
+    notes --> dream
+    incidents --> dream
+    dream -->|"every command, config, manifest"| mcp
+    dream -->|"cited sentences only"| digests
+    dream -->|"candidates, pending or quarantined"| inbox
+    inbox -->|"memory dream apply, by a person"| decisions
+    inbox -->|"memory dream apply, by a person"| notes
+    inbox -->|"memory dream apply, by a person"| incidents
+    inbox -->|"draft only"| flags
+    digests --> brief
 
     actions --> journal
     decisions --> journal
@@ -298,14 +327,73 @@ Every `v0.2.0` schema addition to `memory/decisions.jsonl`, `memory/actions/YYYY
 - Memory storage, `memory brief`, `journal timeline`, and `memory recall` make zero network calls. Verifier checks in `memory curate`, `memory accept`, and `memory lint` talk to loopback (`127.0.0.1` or `::1`) only.
 - Committed documentation, examples, and tests use generic synthetic names only (`demo`, `stg`, `prod`, `demo-broker-0`, `orders-sink`). Real cluster names, kube contexts, private paths, credentials, and internal notes never enter the repository.
 
-## Offline Consolidation ("Verified SRE Dreaming", Planned v0.3.0 — #29)
+## Offline Consolidation ("Verified SRE Dreaming", v0.3.0 — #29)
 
-Planned for `v0.3.0`. Not built. Nothing in this section creates directories or runs a consolidation pass. The design is [issue #29](https://github.com/aywengo/kafka-sre-harness-local/issues/29). It sits on top of the shipped `v0.2.0` stores and `memory recall`, and it stays offline.
+Shipped in `v0.3.0` ([issue #29](https://github.com/aywengo/kafka-sre-harness-local/issues/29)). It sits on top of the `v0.2.0` stores and `memory recall`, and it stays offline: it reads local files, asks the loopback verifier, and may ask a model on this machine. It never reads a cluster.
 
-Verified SRE dreaming is two planes. The cheap plane records and archives without a model. The hindsight plane may draft a summary, and a deterministic verifier gate decides what is allowed to leave that draft. An unattended pass must not edit `skills/`, `runbooks/`, `decisions.jsonl`, or `config/`, and it must not mix one environment into another.
+```bash
+node src/cli.mjs memory dream --env prod --no-llm
+node src/cli.mjs memory dream archive
+node src/cli.mjs memory dream review --env prod
+node src/cli.mjs memory dream apply <id>
+node src/cli.mjs memory dream dismiss <id> --reason "..."
+```
 
-1. **Cheap traces.** Append-only, secret-scrubbed session traces would live in `memory/traces/YYYY-MM/`. They are the raw material for later hindsight, not a second source of truth.
-2. **Deterministic cold archive.** Expired acknowledgements, archived or expired notes, and closed flags older than 90 days would move to `memory/archive/YYYY-QN/`. Hot files stay limited to what is still active. `memory recall` would keep indexing the archive so a later search can still find it. This step does not call a model.
-3. **Per-environment hindsight.** Consolidation would run one environment at a time. It would reread that environment's traces, actions, and linked audit verdicts, and it would not copy a `dev` or `stg` trace into `prod`.
-4. **Verifier gate.** Every command, config, and manifest inside a dreamed summary, candidate incident, note merge, or draft skill would be checked with `kafka-sre-verifier-mcp` before it could reach a morning session. A check that fails is dropped. The gate is deterministic.
-5. **Split commit.** A citation-locked per-environment digest may be written when every sentence cites an existing record (`DEC-...`, a note id, or `inc_...`). Anything that would change canonical memory waits in `memory/dream-inbox.jsonl` until a person approves it. That queue is the human approval path for retiring a note, superseding a decision, accepting an incident episode, or drafting a skill. The digest path and the inbox path are not the same write.
+Verified SRE dreaming is two planes. The cheap plane records and archives without a model. The hindsight plane may draft a summary, and a deterministic verifier gate decides what is allowed to leave that draft. An unattended pass does not edit `skills/`, `runbooks/`, `memory/decisions.jsonl`, `memory/incidents/`, or `config/`, and it does not mix one environment into another. Its only change to `memory/agent.md` is the cold archive.
+
+### Stage 0: traces
+
+`src/memory-traces.mjs` appends one scrubbed line for each step worth rereading to `memory/traces/YYYY-MM/<session>.jsonl`. A line holds `at`, `session_id`, `source` (`cli`, `pi`, `claude-code`, `opencode`), `environment`, `correlation_id`, `incident_id`, `kind`, `gate_action`, `verifier_verdict`, `summary`, `ruled_out`, `verified_checks`, and `outcome`. The CLI writes one for `triage`, `health`, a `tick` run, `propose`, and `memory incident record`. Pi writes one for each gated tool call, each verifier block or repair, and each diagnostic plan. The Claude Code hooks write one for a refusal, an ask, a verifier block, and a proposal repair. Traces are raw material for hindsight, not a second source of truth.
+
+The folders are mode `0700` and each file `0600`. A file is opened append-only and never through a symlink, a session id cannot leave its month folder, and free text goes through the same scrubber as the action log. A trace that cannot be written changes nothing else and is not reported. The folder is the explicit memory folder, else `KAFKA_SRE_MEMORY`, else `memory/` under `KAFKA_SRE_SANDBOX_WORKDIR`, else `memory/` in the harness. A hook whose audit folder was pointed outside the harness with none of those set writes no trace. `KAFKA_SRE_TRACES=0` turns traces off.
+
+### Stage 1: the cold archive
+
+`memory dream archive` (and the first step of every `memory dream`) moves what ended more than `--older-than-days` ago (90 by default) to `memory/archive/YYYY-QN/`, under the memory lock and with no model:
+
+| Hot file | What moves | Archive file |
+| --- | --- | --- |
+| `memory/acks.jsonl` | Every line older than the cutoff of an entry whose latest line is an `unack`, or an `ack` whose `until` passed more than the cutoff ago | `acks.jsonl` |
+| `memory/agent.md` and `memory/notes.jsonl` | A note archived, or expired, more than the cutoff ago, as one self-contained row (`id`, `at`, `environment`, `text`, `until`, `state`, `reason`, `to`, `ref`, `changedAt`), with its lifecycle events | `notes.jsonl` |
+| `memory/flags.jsonl` | A flag accepted, dismissed, closed or resolved more than the cutoff ago. An accepted flag's proposal file moves to `proposals/` in the same quarter. | `flags.jsonl` |
+
+The quarter is the one the record ended in. An open note, an open or proposed flag, an acknowledgement in force, `memory/decisions.jsonl` and `memory/incidents/` are never touched. A note that stays keeps its id. The archive is written before the hot file is rewritten and every archived row has a stable key, so a second run moves nothing and a run that stopped halfway does not duplicate a row. `memory recall` indexes archived notes and acknowledgements with their environment, so `--env`, `--type` and `--since` still apply to them.
+
+### Stage 2: hindsight for one environment
+
+`memory dream --env <env>` needs exactly one environment name. It rereads, for the window `--since` (7 days by default), that environment's traces and actions, the audit verdicts linked to them by `correlation_id`, its in-force decisions and the global ones, all of its notes, its acknowledgements, its flags and its incident episodes. A record of another named environment is never read into the pass, so a `stg` trace cannot reach a `prod` digest.
+
+From those it works out, without a model, what the window ruled out and what held, and these candidates:
+
+| Candidate | When | What apply does |
+| --- | --- | --- |
+| `note-merge` | Two or more open notes of the environment say the same thing | Archives the shorter ones. No text is rewritten. |
+| `note-retire` | A note has expired, or has been open with no end date for longer than the archive cutoff | Archives the note |
+| `decision-supersede` | A temporary decision's `revisit_by` day has come | Appends a superseding row. By default it records that the decision stays in force. |
+| `incident-episode` | An `incident_id` has two or more linked rows, at least one check that held, and no recorded episode | Records the episode. It needs `--root-cause` from a person. |
+| `skill-proposal` | The same step was refused or failed three or more times | Writes a `Status: DRAFT` file to `memory/proposals/` for `memory accept` |
+
+With a model configured and without `--no-llm`, the digest prose is asked from a model on this machine only: `hybrid` mode uses its local model, and a single model that is not on loopback is not called. The packet is framed as untrusted memory. With `--no-llm`, or no local model, the digest is one fixed sentence for each record.
+
+A dream takes the loop lock without waiting, and never waits for the memory lock. When either is held it changes nothing and answers `{ "ok": true, "skipped": true, "reason": "..." }`.
+
+### Stage 3: the verifier gate
+
+Every digest sentence and every candidate text goes through the same gate before it is stored:
+
+1. Text that holds a secret shape is dropped whole. It is not sent to the verifier and it is not stored.
+2. Each command, config block and manifest in it is checked with `kafka-sre-verifier-mcp` on loopback.
+3. Anything short of a pass fails closed: a `repair`, `block` or `escalate` verdict, a verifier that cannot be reached, and a command or `key=value` pair in the middle of a sentence that cannot be extracted and so cannot be checked.
+
+A sentence that fails is left out of the digest. A candidate that fails is stored as `quarantined`, with the failing text replaced by `[withheld: not verified]` and the verifier's verdict, violation codes and rules on it. A quarantined item cannot be applied. A later dream judges it again. Nothing a dream stores is ever executed.
+
+### Stage 4: two separate writes
+
+- **The digest.** `memory/digests.json` gets one entry for the environment. Every sentence must cite at least one record that exists and belongs to that environment: `[DEC-YYYY-NNN]` for a decision in force for it or globally, `[note:<id>]` for one of its notes, `[inc_<id>]` for one of its incident episodes. A sentence with no citation, with a citation that does not exist, or with another environment's citation is dropped. Text that imitates the untrusted-memory markers is neutralized, secrets are redacted, and `memory brief` hands the digest on inside the untrusted block.
+- **The inbox.** Everything that would change canonical memory waits in `memory/dream-inbox.jsonl` as `{ id: "drm_<12 hex>", at, environment, kind, status, summary, citations, verifier, payload }`. A candidate that is already pending is not staged twice, and one a person applied or dismissed is not staged again.
+
+`memory dream review` prints the inbox framed as untrusted memory (`--unframed` and `--json` do not frame it). `memory dream apply <id>` takes a pending item only, runs the gate again on what is stored, and makes the one canonical write under the memory lock. A skill draft goes to `memory/proposals/` only, so `memory accept` and its own verifier check still stand between a dream and `skills/`. `memory dream dismiss <id>` closes an item and writes nothing else.
+
+### The nightly step
+
+`tick` runs the dream after the journal step when `config/dream.json` exists (or the journal config has a `dream` object) and says `{ "enabled": true, "at": "23:45", "environments": ["prod"] }`. From that Europe/Warsaw time it consolidates each listed environment once a day and records the day in `.state/dream-state.json`. It uses a model only with `"llm": true` and never with `--no-llm`. With no config, or `enabled` not `true`, a tick does and prints nothing about dreaming. A pass that finds memory busy is skipped quietly and tried on the next tick.

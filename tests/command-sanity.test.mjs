@@ -9,6 +9,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
+import { readSessionTraces } from "../src/memory-traces.mjs";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const EXAMPLE = "config/clusters.example.json";
@@ -57,6 +58,7 @@ const LOCKED = [
   "memory notes",
   "memory recall",
   "memory reindex",
+  "memory dream",
   "memory notes archive",
   "memory notes restore",
   "memory notes promote",
@@ -544,6 +546,40 @@ const walkers = new Map([
     assert.equal(result.code, 0, result.stderr);
     assert.match(result.stdout, /^memory reindex: \d+ files, \d+ rows\n$/);
     assert.equal(result.calls, "");
+  }],
+  ["memory dream", async (ctx) => {
+    // The triage, health and tick walks above ran against ctx.memory: each left a session trace.
+    const traced = await readSessionTraces(ctx.memory, {});
+    const kinds = new Set(traced.map((row) => row.kind));
+    assert.ok(kinds.has("triage") && kinds.has("health"), [...kinds].join(", "));
+    for (const row of traced) {
+      assert.equal(row.source, "cli");
+      assert.match(row.session_id, /^cli-\d{4}-\d{2}-\d{2}$/);
+    }
+    // Offline: no model, a verifier that is not there, and no cluster tool.
+    const dir = path.join(ctx.dir, "dream-memory");
+    await mkdir(dir);
+    const added = await invoke(ctx, ["memory", "agent", "--add", "sanity dream note", "--environment", "demo", "--memory", dir]);
+    assert.equal(added.code, 0, added.stderr);
+    const dreamed = await invoke(ctx, ["memory", "dream", "--env", "demo", "--no-llm", "--json", "--memory", dir]);
+    assert.equal(dreamed.code, 0, dreamed.stderr);
+    const result = JSON.parse(dreamed.stdout);
+    assert.deepEqual([result.ok, result.skipped, result.environment, result.model.used, result.digest.written], [true, false, "demo", false, true]);
+    assert.equal(dreamed.calls, "");
+    assert.doesNotMatch(`${dreamed.stdout}\n${dreamed.stderr}`, /Cluster read:/);
+    const archived = await invoke(ctx, ["memory", "dream", "archive", "--json", "--memory", dir]);
+    assert.equal(archived.code, 0, archived.stderr);
+    assert.deepEqual(JSON.parse(archived.stdout).moved, { acks: 0, notes: 0, noteEvents: 0, flags: 0, proposals: 0 });
+    const review = await invoke(ctx, ["memory", "dream", "review", "--memory", dir]);
+    assert.equal(review.code, 0, review.stderr);
+    assert.match(review.stdout, /BEGIN UNTRUSTED MEMORY CONTEXT/);
+    assert.match(review.stdout, /The dream inbox has nothing to review\./);
+    for (const action of ["apply", "dismiss"]) {
+      const missing = await invoke(ctx, ["memory", "dream", action, "drm_000000000000", "--memory", dir]);
+      assert.equal(missing.code, 1);
+      assert.match(missing.stderr, /No dream item "drm_000000000000"\./);
+      assert.equal(missing.calls, "");
+    }
   }],
   ["memory notes archive", async (ctx) => {
     const dir = path.join(ctx.dir, "notes-archive");

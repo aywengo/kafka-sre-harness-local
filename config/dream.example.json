@@ -1,0 +1,6 @@
+{
+  "enabled": true,
+  "at": "23:45",
+  "environments": ["demo"],
+  "llm": false
+}
