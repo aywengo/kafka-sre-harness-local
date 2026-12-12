@@ -81,6 +81,15 @@ async function writeTrace(event, audited) {
     const traces = await import("../src/memory-traces.mjs");
     const dir = traces.resolveTraceDir({ env: process.env, root });
     if (!dir) return;
+    // An allowed command names no environment in its decision: its kube context does.
+    let environments = null;
+    try {
+      const { listEnvironments } = await import("../src/environments.mjs");
+      const { readFile } = await import("node:fs/promises");
+      environments = listEnvironments(JSON.parse(await readFile(process.env.KAFKA_SRE_CONFIG || path.join(root, "config", "clusters.json"), "utf8")));
+    } catch {
+      environments = null;
+    }
     const what = typeof event.tool_input?.command === "string"
       ? event.tool_input.command
       : (typeof event.tool_name === "string" ? event.tool_name : "tool");
@@ -88,7 +97,7 @@ async function writeTrace(event, audited) {
       session_id: typeof event.session_id === "string" && event.session_id ? event.session_id : "claude-code",
       source: "claude-code",
       kind: verifierBlocked ? "verifier-block" : "tool-call",
-      environment: traces.traceEnvironment(gated.decision?.environment),
+      environment: traces.traceEnvironmentFor(gated.decision, event.tool_input?.command, environments),
       gate_action: word,
       verifier_verdict: verifierFailed ? "block" : (review?.checked ? review.verdict : ""),
       summary: what,

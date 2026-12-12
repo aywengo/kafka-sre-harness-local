@@ -73,8 +73,26 @@ function lineList(value) {
 // A gate decision names "a, b" or "unmatched (a, b)" when it is about more
 // than one environment. A trace belongs to exactly one, or to none.
 export function traceEnvironment(value) {
-  const text = typeof value === "string" ? value.trim() : "";
+  // A gate decision names its environments as a list. One name is the
+  // environment. None, or more than one, is no single environment.
+  const single = Array.isArray(value) ? (value.length === 1 ? value[0] : "") : value;
+  const text = typeof single === "string" ? single.trim() : "";
   return ENV_NAME.test(text) ? text : "";
+}
+
+// The one environment a gated call is about. A decision that matched one
+// environment names it. A command the gate allowed names none, so its kube
+// context is looked up: exactly one configured environment with that context
+// is the environment. Anything else, and "unmatched (...)", is none.
+export function traceEnvironmentFor(decision, command, environments) {
+  const named = typeof decision?.environment === "string" ? decision.environment : "";
+  if (named.startsWith("unmatched")) return "";
+  if (named) return traceEnvironment(named.split(", ").filter(Boolean));
+  if (typeof command !== "string" || !Array.isArray(environments)) return "";
+  const context = /(?:^|\s)--context(?:=|\s+)([A-Za-z0-9][A-Za-z0-9._:@/-]{0,252})(?=\s|$)/.exec(command)?.[1];
+  if (!context) return "";
+  const matches = environments.filter((item) => item && item.kubeContext === context && typeof item.name === "string");
+  return matches.length === 1 ? traceEnvironment(matches[0].name) : "";
 }
 
 function pick(value, pattern) {

@@ -267,9 +267,24 @@ test("Pi traces a refused call into the memory folder it was given, and into not
   });
   const rows = await readSessionTraces(memory, {});
   assert.equal(rows.length, 1);
+
+  // A call the verifier blocks, and a command the operator types, are traced too.
+  const second = path.join(base, "memory-2");
+  const read = "kubectl --context ro-ctx get pods -n kafka";
+  await withEnv({ KAFKA_SRE_CONFIG: config, KAFKA_SRE_MEMORY: undefined, KAFKA_SRE_SANDBOX_WORKDIR: undefined, KAFKA_SRE_TRACES: undefined, KAFKA_SRE_AUDIT: undefined }, async () => {
+    const block = async () => ({ checked: true, execute: false, verdict: "block", codes: ["ksre:violation-category/unsupported-claim"], rules: ["verifier:rule/unsupported-claim"], claimStatus: "observed", failureMode: null, reason: "Verifier verdict block.", envelope: { tool: "check_command" } });
+    const handlers = piWith({ auditDir: path.join(base, "audit-2"), memoryDir: second, sessionId: "pi-block", verifyExecution: block });
+    assert.deepEqual(await handlers.tool_call({ toolName: "bash", input: { command: read } }, { hasUI: false }), { block: true, reason: "Verifier verdict block." });
+    await handlers.user_bash({ command: refused }, { hasUI: false });
+  });
+  const more = await readSessionTraces(second, {});
+  assert.deepEqual(more.map((row) => [row.kind, row.environment, row.verifier_verdict, row.ruled_out, row.outcome]), [
+    ["verifier-block", "ro", "block", [read], "refused"],
+    ["tool-call", "ro", "", [], "refused"],
+  ]);
   assert.deepEqual([rows[0].source, rows[0].session_id, rows[0].environment, rows[0].kind, rows[0].gate_action, rows[0].outcome], ["pi", "pi-test", "ro", "tool-call", "deny", "refused"]);
   assert.equal(rows[0].summary, refused);
-  assert.deepEqual((await tree(base)).filter((name) => name.includes("traces")), [`memory/traces/${rows[0].at.slice(0, 7)}/pi-test.jsonl`]);
+  assert.deepEqual((await tree(base)).filter((name) => name.includes("traces")), [`memory-2/traces/${more[0].at.slice(0, 7)}/pi-block.jsonl`, `memory/traces/${rows[0].at.slice(0, 7)}/pi-test.jsonl`], "the audit-only gate left no trace");
   assert.deepEqual(await tree(path.join(root, "memory", "traces")), before, "nothing was written under the repository");
 });
 
@@ -576,13 +591,23 @@ test("the gate drops a secret, fails closed on what it cannot check, and passes 
     assert.equal(pass.requests.length, 0, "a secret is never sent to the verifier");
 
     // A command in the middle of a sentence, a bare config pair and a manifest line are not extracted, so they fail.
-    for (const inline of ["Then kubectl delete pod x -n kafka fixes it.", "Set retention.mss=86400000 on the topic.", "Use `min.insync.replicas=9` there.", "apiVersion: kafka.strimzi.io/v1 goes first."]) {
+    for (const inline of [
+      "Then kubectl delete pod x -n kafka fixes it.",
+      "They ran /usr/local/bin/kubectl delete pod x -n kafka there.",
+      "They ran ./bin/kafka-topics.sh --delete --topic orders there.",
+      "They ran `/usr/local/bin/kubectl delete pod x -n kafka` there.",
+      "Set retention.mss=86400000 on the topic.",
+      "Use `min.insync.replicas=9` there.",
+      "apiVersion: kafka.strimzi.io/v1 goes first.",
+    ]) {
       const gated = await gateDreamText(inline, asked(pass.url));
       assert.deepEqual([gated.ok, gated.verifier.verdict, gated.verifier.rules], [false, "block", ["verifier:rule/dream-unverifiable-inline"]], inline);
       assert.equal(gated.text.includes("kubectl"), false);
+      assert.equal(gated.text.includes("kafka-topics"), false);
+      assert.equal((await gateDreamText(inline, DOWN)).ok, false, inline);
     }
 
-    const command = await gateDreamText(`Run \`${GOOD_COMMAND}\` first.`, asked(pass.url));
+    const command =await gateDreamText(`Run \`${GOOD_COMMAND}\` first.`, asked(pass.url));
     assert.deepEqual([command.ok, command.verifier.checked, command.verifier.verdict], [true, true, "pass"]);
     assert.equal(pass.requests.length, 1);
 
@@ -796,7 +821,7 @@ async function reviewable() {
   await addAgentNote(dir, "Staging has its own duplicate remark, twice over, about the disk.", day("2026-12-01T12:00:00Z"), { environment: "stg" });
   await addAgentNote(dir, "staging has its own duplicate remark, twice over, about the disk", day("2026-12-02T12:00:00Z"), { environment: "stg" });
   for (const [kind, extra] of [["tool-call", { ruled_out: ["a network partition between brokers"], gate_action: "deny", outcome: "refused" }], ["health", { verified_checks: ["under-replicated partitions are 0"], outcome: "ok" }]]) {
-    await appendSessionTrace(dir, { session_id: "s-inc", source: "cli", environment: "prod", incident_id: "inc_new.01", correlation_id: CORRELATION, kind, summary: `${kind} during the incident`, ...extra }, day("2026-12-08T10:00:00Z"));
+    await appendSessionTrace(dir, { session_id: "s-inc", source: "pi", environment: "prod", incident_id: "inc_new.01", correlation_id: CORRELATION, kind, summary: `${kind} during the incident`, ...extra }, day("2026-12-08T10:00:00Z"));
   }
   return dir;
 }
@@ -891,14 +916,40 @@ test("a dream stages its candidates and leaves canonical memory alone until a pe
   assert.equal(third.inbox.staged, 0);
 });
 
+test("a CLI run is one event: its trace does not count beside its action row, and recording an episode is not a step", async () => {
+  const dir = path.join(await temp(), "memory");
+  await mkdir(dir, { recursive: true });
+  // What `triage --incident-id` leaves behind: one action row and the trace that mirrors it.
+  const at = day("2026-12-09T10:00:00Z");
+  await appendAction(dir, { kind: "triage", environment: "prod", ok: true, summary: "consumer-lag read findings 1", incidentId: "inc_solo.01" }, at);
+  await appendSessionTrace(dir, { session_id: "cli-2026-12-09", source: "cli", environment: "prod", incident_id: "inc_solo.01", kind: "triage", summary: "triage: consumer-lag read findings 1", verified_checks: ["triage: consumer-lag read findings 1"], outcome: "ok" }, at);
+  // An episode that exists, whose only linked row is the trace of its own recording.
+  await recordIncident(dir, { id: "inc_done.01", at: "2026-12-08T10:00:00.000Z", environment: "prod", root_cause: "A full disk on broker 2." });
+  await appendSessionTrace(dir, { session_id: "cli-2026-12-08", source: "cli", environment: "prod", incident_id: "inc_done.01", kind: "incident-recorded", summary: "incident inc_done.01 recorded", outcome: "recorded" }, day("2026-12-08T10:00:00Z"));
+
+  const result = await runDreamConsolidation(dir, { env: "prod", now: NOW, noLlm: true, ...DOWN });
+  assert.deepEqual(result.inbox, { staged: 0, quarantined: 0, dropped: 0, kept: 0 }, "one run is not a corroborated incident");
+  assert.equal((await readDigests(dir)).prod.text, "[inc_done.01] Past incident, recorded cause: A full disk on broker 2.");
+
+  // A second, separate event makes it a candidate.
+  await appendSessionTrace(dir, { session_id: "s-pi", source: "pi", environment: "prod", incident_id: "inc_solo.01", kind: "tool-call", gate_action: "deny", summary: "a refused step", outcome: "refused" }, day("2026-12-09T10:05:00Z"));
+  const next = await runDreamConsolidation(dir, { env: "prod", now: NOW, noLlm: true, ...DOWN });
+  assert.deepEqual([next.sources.actions, next.sources.traces, next.inbox], [1, 3, { staged: 1, quarantined: 0, dropped: 0, kept: 0 }]);
+  const [item] = await readDreamInbox(dir);
+  assert.deepEqual([item.kind, item.payload.id, item.payload.verified_checks], ["incident-episode", "inc_solo.01", ["triage: consumer-lag read findings 1"]]);
+  assert.match(item.summary, /has 2 linked trace and action rows/);
+});
+
 test("a dream digest stands in for the open notes in the brief only when it holds every one of them whole", async () => {
   const dir = path.join(await temp(), "memory");
   await mkdir(dir, { recursive: true });
+  await appendDecision(dir, { topic: "operations", title: "Keep three brokers", decision: "Prod keeps three brokers.", because: "The quorum needs them.", environment: "prod" }, day("2026-12-01T09:00:00Z"));
   await addAgentNote(dir, "Prod brokers are pinned to zone a.", day("2026-12-01T10:00:00Z"), { environment: "prod" });
   const covered = await runDreamConsolidation(dir, { env: "prod", now: NOW, noLlm: true, ...DOWN });
   assert.deepEqual([covered.digest.written, covered.digest.coversNotes], [true, true]);
   const brief = await buildMemoryBrief(dir, { env: "prod", now: NOW });
   assert.equal(brief.split("Prod brokers are pinned to zone a.").length, 2, "the note is shown once, through the digest");
+  assert.match(brief, /Prod keeps three brokers\. because The quorum needs them\./, "the decision itself stays in the brief");
 
   // A note that names every environment is not this environment's to cite, so the digest does not cover it.
   await addAgentNote(dir, "Every environment rotates certificates in March.", day("2026-12-02T10:00:00Z"));

@@ -9,6 +9,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
+import { readSessionTraces } from "../src/memory-traces.mjs";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const EXAMPLE = "config/clusters.example.json";
@@ -547,6 +548,14 @@ const walkers = new Map([
     assert.equal(result.calls, "");
   }],
   ["memory dream", async (ctx) => {
+    // The triage, health and tick walks above ran against ctx.memory: each left a session trace.
+    const traced = await readSessionTraces(ctx.memory, {});
+    const kinds = new Set(traced.map((row) => row.kind));
+    assert.ok(kinds.has("triage") && kinds.has("health"), [...kinds].join(", "));
+    for (const row of traced) {
+      assert.equal(row.source, "cli");
+      assert.match(row.session_id, /^cli-\d{4}-\d{2}-\d{2}$/);
+    }
     // Offline: no model, a verifier that is not there, and no cluster tool.
     const dir = path.join(ctx.dir, "dream-memory");
     await mkdir(dir);

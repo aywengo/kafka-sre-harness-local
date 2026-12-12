@@ -6,7 +6,7 @@ import { DIAGNOSTIC_PLAN_TAG, executeDiagnosticPlan, extractDiagnosticPlan, form
 import { enforceShell, enforceTool, listEnvironments } from "../../src/environments.mjs";
 import { verifyGatedCommand } from "../../src/verifier-execution.mjs";
 import { appendAction } from "../../src/memory.mjs";
-import { appendSessionTrace, resolveTraceDir, traceEnvironment } from "../../src/memory-traces.mjs";
+import { appendSessionTrace, resolveTraceDir, traceEnvironmentFor } from "../../src/memory-traces.mjs";
 import { reviewVisibleText } from "../../src/verifier-proposals.mjs";
 import { freshRepairState, nextRepairStep, pendingRepairBanner, resolveMaxRetries, reviewFailureBanner, verificationRecord, verificationSummary } from "../../src/verifier-repair.mjs";
 
@@ -170,13 +170,13 @@ export default function writeGate(pi, options = {}) {
 
   // The trace of one gated call. The rule is the audit record's: a plain
   // allowed command the gate has no opinion on leaves nothing.
-  async function traceCall(toolName, command, request, { original, final, proceed, review = null, failed = false }) {
+  async function traceCall(toolName, command, request, { original, final, proceed, review = null, failed = false, environments = null }) {
     if (original.action === "allow" && !review?.checked && !failed && !request.mcp) return;
     const blockedByVerifier = failed || (original.action !== final.action && final.action === "block");
     const what = typeof command === "string" ? command : (typeof toolName === "string" ? toolName : "tool");
     await trace({
       kind: blockedByVerifier ? "verifier-block" : "tool-call",
-      environment: traceEnvironment(original.environment),
+      environment: traceEnvironmentFor(original, command, environments),
       gate_action: original.action,
       verifier_verdict: failed ? "block" : (review?.checked ? review.verdict : ""),
       summary: what,
@@ -292,6 +292,7 @@ export default function writeGate(pi, options = {}) {
       proceed: result.proceed,
       review: checked?.review,
       failed: checked?.failed,
+      environments,
     });
     if (result.proceed) return undefined;
     return { block: true, reason: result.reason };
@@ -320,6 +321,7 @@ export default function writeGate(pi, options = {}) {
       proceed: result.proceed,
       review: checked.review,
       failed: checked.failed,
+      environments,
     });
     if (result.proceed) return undefined;
     return cancelled(result.reason);

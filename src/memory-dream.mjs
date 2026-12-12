@@ -337,11 +337,12 @@ export async function archiveColdMemory(memoryDir, options = {}) {
 // A command, a config pair or a manifest line that the extractor does not
 // pick up because it sits in the middle of a sentence. It cannot be checked,
 // so the text that carries it fails closed.
+// A path in front of the tool (./bin/kafka-topics.sh, /usr/local/bin/kubectl) is still the tool.
 const INLINE_SHAPES = [
-  /(?:^|[^A-Za-z0-9_./-])kubectl\s+\S/,
-  /(?:^|[^A-Za-z0-9_./-])helm\s+(?:-{1,2}[a-z]|install|upgrade|rollback|uninstall|template|repo|status|history|list|get|show)\b/,
-  /(?:^|[^A-Za-z0-9_./-])oc\s+(?:-{1,2}[a-z]|adm|apply|create|delete|describe|edit|exec|get|logs|patch|rollout|scale)\b/,
-  /(?:^|[^A-Za-z0-9_./-])kafka-[a-z0-9-]+(?:\.sh)?\s+--[a-z]/,
+  /(?:^|[^A-Za-z0-9_-])kubectl\s+\S/,
+  /(?:^|[^A-Za-z0-9_-])helm\s+(?:-{1,2}[a-z]|install|upgrade|rollback|uninstall|template|repo|status|history|list|get|show)\b/,
+  /(?:^|[^A-Za-z0-9_-])oc\s+(?:-{1,2}[a-z]|adm|apply|create|delete|describe|edit|exec|get|logs|patch|rollout|scale)\b/,
+  /(?:^|[^A-Za-z0-9_-])kafka-[a-z0-9-]+(?:\.sh)?\s+--[a-z]/,
   /(?:^|\n)\s*(?:apiVersion|kind)\s*:/,
   /(?:^|[\s(`"'])[a-z][a-z0-9]*(?:\.[a-z0-9-]+)+\s*=\s*\S/,
 ];
@@ -683,6 +684,14 @@ function duplicateNotes(open) {
   return [...groups.values()].filter((group) => group.length > 1);
 }
 
+// The CLI writes an action row and a trace for the same run, and a trace when
+// an episode is recorded. Such a trace is not a second event: the action row
+// is the one that is counted, and recording an episode is not a step of it.
+function mirrorsAction(row) {
+  // Only a trace has a session id. An action row has the same source and kind.
+  return Boolean(row.session_id) && row.source === "cli" && ["triage", "health", "propose", "incident-recorded"].includes(row.kind);
+}
+
 function failureOf(row) {
   if (row.kind === "verifier-block") return true;
   if (row.kind === "ruled-out") return true;
@@ -794,7 +803,7 @@ export function dreamCandidates(sources, { olderThanDays = ARCHIVE_DAYS_DEFAULT 
     if (!incident || sources.everyIncident.has(incident)) return;
     if (!linked.has(incident)) linked.set(incident, { rows: 0, first: row.at, last: row.at, ruledOut: [], verified: [], correlationIds: [], resources: [] });
     const entry = linked.get(incident);
-    entry.rows += 1;
+    if (!mirrorsAction(row)) entry.rows += 1;
     if (String(row.at) < String(entry.first)) entry.first = row.at;
     if (String(row.at) > String(entry.last)) entry.last = row.at;
     const push = (list, value) => {
@@ -890,7 +899,7 @@ export function dreamSentences(sources) {
   const byIncident = new Map();
   for (const row of [...sources.traces, ...sources.actions]) {
     const id = acceptId(row.incident_id, INCIDENT_ID);
-    if (!id || !sources.incidents.some((episode) => episode.id === id)) continue;
+    if (!id || mirrorsAction(row) || !sources.incidents.some((episode) => episode.id === id)) continue;
     if (!byIncident.has(id)) byIncident.set(id, { blocked: 0, held: 0 });
     const entry = byIncident.get(id);
     if (row.ok === false || (row.session_id && failureOf(row))) entry.blocked += 1;
