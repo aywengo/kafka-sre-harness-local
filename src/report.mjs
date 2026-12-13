@@ -74,12 +74,25 @@ function throughLastSentence(text) {
   return text.slice(0, end + 1);
 }
 
+// The model text as the report prints it. A length stop drops the unfinished
+// fragment, so nothing that is checked against this text was hidden from the reader.
+export function shownModelText(model) {
+  return model?.lengthStop === true ? throughLastSentence(model.text) : String(model?.text ?? "");
+}
+
+// A harness-written paragraph: what the model's text says that the collected
+// facts do not support (see model-guard.mjs).
+function contradictionsParagraph(report) {
+  if (!report.model?.used || !report.modelContradictions?.length) return "";
+  return `\n\nModel grounding warning: ${report.modelContradictions.join(" ")}`;
+}
+
 function modelWords(report) {
   const model = report.model;
   if (!model.used) return `Not used. ${model.reason}`;
   const stopped = model.lengthStop === true;
   const printed = stopped ? throughLastSentence(model.text) : model.text;
-  const tail = `${verifierLine(report.verification)}${omittedParagraph(report)}`;
+  const tail = `${verifierLine(report.verification)}${omittedParagraph(report)}${contradictionsParagraph(report)}`;
   if (stopped && printed === "") return `${CAP_ONLY}${tail}`;
   const lead = isLocalModelUrl(model.endpoint) ? LOCAL_LEAD : HOSTED_LEAD;
   const note = stopped ? `\n\n${CAP_NOTE}` : "";

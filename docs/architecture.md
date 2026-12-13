@@ -209,6 +209,7 @@ The second layer is the containment. `auto` tries Seatbelt, then docker, then po
 | `src/gate-hook.mjs` | Claude Code's hook into the same write-gate answer |
 | `src/verifier-proposals.mjs` | Commands, manifests, and config taken out of a reply or a report |
 | `src/prose-gate.mjs` | Model prose that is kept without a check (briefings, briefs, notes, journal summaries): commands, manifests, config, and forged verifier claims are removed |
+| `src/model-guard.mjs` | The grounding check of the model's text in a report against the collected facts: a false all-clear, live state from an unread cluster, an identifier the run never held, and an invented lag number. No I/O and no network |
 | `src/verifier-repair.mjs` | The repair loop's pure parts: no I/O and no network |
 | `src/verifier-execution.mjs` | Asks the verifier before a kubectl, oc, helm, or Kafka command runs |
 | `src/diagnostic-plan.mjs` | Read-only guarded diagnostic chains: the plan checks, the guards, the two locks in front of every step, and the substitution records |
