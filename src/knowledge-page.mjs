@@ -1,9 +1,12 @@
-import { readdir, readFile } from "node:fs/promises";
+import { lstat, readdir, readFile } from "node:fs/promises";
 import path from "node:path";
 import { warsawClock } from "./time.mjs";
 import { JOURNAL_BRIEF_NAME } from "./briefs.mjs";
 import { loadRunbooks } from "./runbooks.mjs";
-import { listOpenFlags, listPendingProposals, NOTE_STATES, PROTECTED_SKILLS, readNotes } from "./memory.mjs";
+import { listOpenFlags, listPendingProposals, NOTE_STATES, PROTECTED_SKILLS, readDecisions, readNotes } from "./memory.mjs";
+import { DREAM_STATUSES, readDreamInbox } from "./memory-dream.mjs";
+import { listIncidents } from "./incidents-memory.mjs";
+import { scrubText } from "./scrub.mjs";
 
 // The Knowledge page: where notes, flags, proposals, skills, runbooks, the journal and the
 // briefs are looked after. The main dashboard says what is happening now; this is for reading,
@@ -20,6 +23,31 @@ const NOTES_SHOWN = 200;
 const DAYS_SHOWN = 30;
 const BRIEFS_SHOWN = 30;
 const PROPOSAL_MAX = 20_000;
+const DREAMS_SHOWN = 50;
+const DECISIONS_SHOWN = 50;
+const INCIDENTS_SHOWN = 30;
+const PACKETS_SHOWN = 30;
+const PACKETS_SCANNED = 500;
+const FILE_MAX = 262_144;
+const QUARTER = /^\d{4}-Q[1-4]$/;
+const MONTH = /^\d{4}-\d{2}$/;
+// The Markdown beside a failure packet, and beside an incident episode.
+const FAILURE_FILE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,160}\.md$/;
+const INCIDENT_FILE = /^inc_[A-Za-z0-9._-]{2,80}\.md$/;
+
+// Free text from a store, as the page may show it: a string, scrubbed, of a bounded length.
+const clean = (value, max = 500) => scrubText(typeof value === "string" || typeof value === "number" ? String(value) : "").slice(0, max);
+const cleanList = (value, count = 16, max = 200) => (Array.isArray(value) ? value : []).filter((item) => typeof item === "string").slice(0, count).map((item) => clean(item, max));
+
+// A regular file, not a link, of a size the page will read. Null when it is anything else.
+async function regularFile(file) {
+  try {
+    const info = await lstat(file);
+    return info.isFile() && !info.isSymbolicLink() && info.size <= FILE_MAX ? info : null;
+  } catch {
+    return null;
+  }
+}
 
 async function names(dir) {
   try {
@@ -48,6 +76,118 @@ async function skillsIn(dir) {
     }
   }
   return skills.sort((left, right) => left.name.localeCompare(right.name));
+}
+
+// Why the verifier held a dream candidate back, in one line.
+function quarantineReason(verifier) {
+  if (!verifier || typeof verifier !== "object") return "the verifier did not pass it";
+  const parts = [`verifier: ${clean(verifier.verdict, 40) || "no verdict"}`];
+  const codes = cleanList(verifier.codes, 8, 120);
+  const rules = cleanList(verifier.rules, 8, 120);
+  if (codes.length) parts.push(`codes ${codes.join(", ")}`);
+  if (rules.length) parts.push(`rules ${rules.join(", ")}`);
+  if (clean(verifier.failureMode, 80)) parts.push(`failure mode ${clean(verifier.failureMode, 80)}`);
+  return parts.join("; ");
+}
+
+// The dream inbox: how many items are in each status (all environments, like the note counts),
+// what still waits for a person, and the quarters of the cold archive.
+async function collectDreams(memoryPath, environment) {
+  const all = await readDreamInbox(memoryPath);
+  const dreamCounts = Object.fromEntries(DREAM_STATUSES.map((name) => [name, all.filter((item) => item.status === name).length]));
+  const waiting = all
+    .filter((item) => item.status === "pending" || item.status === "quarantined")
+    .filter((item) => !environment || !item.environment || item.environment === environment)
+    .sort((left, right) => String(right.at).localeCompare(String(left.at)));
+  const dreamInbox = waiting.slice(0, DREAMS_SHOWN).map((item) => ({
+    id: item.id,
+    at: clean(item.at, 40),
+    environment: clean(item.environment, 80),
+    kind: item.kind,
+    status: item.status,
+    summary: clean(item.summary, 600),
+    reason: item.status === "quarantined" ? quarantineReason(item.verifier) : "",
+    // An episode needs a cause a person confirms; a dream never supplies one that counts.
+    needsRootCause: item.kind === "incident-episode" && !(item.payload && typeof item.payload.root_cause === "string" && item.payload.root_cause),
+  }));
+  const coldArchive = [];
+  const root = path.join(memoryPath, "archive");
+  for (const entry of (await names(root)).filter((item) => item.isDirectory() && QUARTER.test(item.name)).sort((left, right) => right.name.localeCompare(left.name))) {
+    coldArchive.push({ quarter: entry.name, files: (await names(path.join(root, entry.name))).filter((file) => file.isFile()).length });
+  }
+  return { dreamCounts, dreamInbox, dreamHidden: Math.max(0, waiting.length - DREAMS_SHOWN), coldArchive };
+}
+
+// Decisions in force: active and temporary ones, with the temporary ones past their day marked.
+// readDecisions keeps the ones naming no environment when `env` is given.
+async function collectDecisions(memoryPath, environment, now) {
+  const rows = await readDecisions(memoryPath, { status: "all", now, ...(environment ? { env: environment } : {}) });
+  const inForce = rows.filter((row) => row.status === "active" || row.status === "temporary").sort((left, right) => String(right.at).localeCompare(String(left.at)));
+  return {
+    decisions: inForce.slice(0, DECISIONS_SHOWN).map((row) => ({
+      id: clean(row.id, 80), at: clean(row.at, 40), topic: clean(row.topic, 80), environment: clean(row.environment, 80),
+      status: row.status, overdue: row.overdue === true, revisitBy: clean(row.revisit_by, 20),
+      title: clean(row.title, 300), decision: clean(row.decision, 2000), because: clean(row.because, 2000),
+    })),
+    decisionsHidden: Math.max(0, inForce.length - DECISIONS_SHOWN),
+    decisionsClosed: rows.length - inForce.length,
+  };
+}
+
+// Confirmed incident episodes. Each has its Markdown beside its JSON, in the folder of its month.
+async function collectIncidents(memoryPath, environment) {
+  const rows = (await listIncidents(memoryPath, { environment: environment || undefined })).sort((left, right) => String(right.at).localeCompare(String(left.at)));
+  const incidents = [];
+  for (const row of rows.slice(0, INCIDENTS_SHOWN)) {
+    const name = `${row.id}.md`;
+    const month = String(row.at).slice(0, 7);
+    const shown = INCIDENT_FILE.test(name) && !name.includes("..") && scrubText(name) === name && MONTH.test(month) && (await regularFile(path.join(memoryPath, "incidents", month, name)));
+    incidents.push({
+      id: clean(row.id, 80), at: clean(row.at, 40), environment: clean(row.environment, 80), cluster: clean(row.cluster, 120),
+      rootCause: clean(row.root_cause, 2000), findingKeys: cleanList(row.finding_keys), resources: cleanList(row.resources),
+      markdownFile: shown ? name : "",
+    });
+  }
+  return { incidents, incidentsHidden: Math.max(0, rows.length - INCIDENTS_SHOWN) };
+}
+
+// Contract-violation packets in outbox/failures/, newest first by when the file was written:
+// a packet carries no time of its own. A link, a big file or one that is not JSON is passed over.
+async function collectFailurePackets(outboxPath, environment) {
+  if (!outboxPath) return { failurePackets: [], failuresHidden: 0 };
+  const dir = path.join(outboxPath, "failures");
+  const files = [];
+  for (const entry of await names(dir)) {
+    if (!entry.isFile() || !entry.name.endsWith(".json") || entry.name.startsWith(".")) continue;
+    const info = await regularFile(path.join(dir, entry.name));
+    if (info) files.push({ name: entry.name, mtime: info.mtimeMs });
+  }
+  files.sort((left, right) => right.mtime - left.mtime || right.name.localeCompare(left.name));
+  const failurePackets = [];
+  let matched = 0;
+  for (const file of files.slice(0, PACKETS_SCANNED)) {
+    let packet;
+    try {
+      packet = JSON.parse(await readFile(path.join(dir, file.name), "utf8"));
+    } catch {
+      continue;
+    }
+    if (!packet || typeof packet !== "object" || Array.isArray(packet)) continue;
+    const packetEnvironment = typeof packet.environment === "string" ? packet.environment : "";
+    if (environment && packetEnvironment && packetEnvironment !== environment) continue;
+    matched += 1;
+    if (failurePackets.length >= PACKETS_SHOWN) continue;
+    const base = file.name.slice(0, -".json".length);
+    const markdown = `${base}.md`;
+    const shown = FAILURE_FILE.test(markdown) && !markdown.includes("..") && scrubText(markdown) === markdown && (await regularFile(path.join(dir, markdown)));
+    failurePackets.push({
+      id: clean(base, 200), at: new Date(file.mtime).toISOString(), class: clean(packet.class, 60), collector: clean(packet.collector, 120),
+      check: clean(packet.check, 80), environment: clean(packetEnvironment, 80), hint: clean(packet.hint, 300), message: clean(packet.message, 500),
+      status: Number.isInteger(packet.status) ? packet.status : null,
+      markdownFile: shown ? markdown : "",
+    });
+  }
+  return { failurePackets, failuresHidden: Math.max(0, matched - failurePackets.length) };
 }
 
 // Everything the page shows. `query` is what the filter form sent: { state, environment }.
@@ -103,7 +243,28 @@ export async function collectKnowledge({ memoryPath, outboxPath, skillsDirs = []
     environments, query: { state, environment }, counts, notes: shown.slice(0, NOTES_SHOWN), notesHidden: Math.max(0, shown.length - NOTES_SHOWN),
     flags: (await listOpenFlags(memoryPath)).sort((left, right) => String(right.at).localeCompare(String(left.at))),
     proposals, skills, runbooks, journal, briefs,
+    ...(await collectDreams(memoryPath, environment)),
+    ...(await collectDecisions(memoryPath, environment, now)),
+    ...(await collectIncidents(memoryPath, environment)),
+    ...(await collectFailurePackets(outboxPath, environment)),
   };
+}
+
+// A file named by one strict shape, read only when it is a regular file of a bounded size that
+// is still inside its folder. What comes back is scrubbed: these files hold text from a cluster.
+async function readPlainFile(root, name, fail) {
+  const file = path.resolve(root, name);
+  if (!file.startsWith(`${path.resolve(root)}${path.sep}`)) throw fail(400, "That is not inside the folder it belongs to.");
+  let info;
+  try {
+    info = await lstat(file);
+  } catch (error) {
+    if (error?.code === "ENOENT" || error?.code === "ENOTDIR") return null;
+    throw error;
+  }
+  if (info.isSymbolicLink() || !info.isFile()) throw fail(400, "That is not a regular file.");
+  if (info.size > FILE_MAX) throw fail(400, "That file is too large to show.");
+  return scrubText(await readFile(file, "utf8"));
 }
 
 // A journal or brief file the page may show: a strict list of shapes, then a check that the
@@ -116,10 +277,30 @@ const clockOfName = (name) => {
 };
 const BRIEF_FILE = /^[A-Za-z0-9][A-Za-z0-9._-]*\.md$/;
 
-export async function readKnowledgeFile({ outboxPath, kind, rel }) {
+export async function readKnowledgeFile({ outboxPath, memoryPath, kind, rel }) {
   const fail = (status, message) => Object.assign(new Error(message), { status });
-  if (!outboxPath) throw fail(404, "There is no outbox.");
   const text = String(rel ?? "");
+  if (kind === "failures") {
+    if (!outboxPath) throw fail(404, "There is no outbox.");
+    if (!FAILURE_FILE.test(text) || text.includes("..")) throw fail(400, "That is not a failure packet file.");
+    const markdown = await readPlainFile(path.join(outboxPath, "failures"), text, fail);
+    if (markdown === null) throw fail(404, "No such file.");
+    return { title: `Failure packet ${text.replace(/\.md$/, "")}`, markdown };
+  }
+  if (kind === "incidents") {
+    if (!memoryPath) throw fail(404, "Memory is not configured.");
+    if (!INCIDENT_FILE.test(text) || text.includes("..")) throw fail(400, "That is not an incident file.");
+    // An episode is kept in the folder of its month, so the name is looked for in each, newest first.
+    const root = path.join(memoryPath, "incidents");
+    const months = (await names(root)).filter((entry) => entry.isDirectory() && MONTH.test(entry.name)).map((entry) => entry.name).sort().reverse();
+    for (const month of months) {
+      const markdown = await readPlainFile(path.join(root, month), text, fail);
+      if (markdown !== null) return { title: `Incident ${text.replace(/\.md$/, "")}`, markdown };
+    }
+    throw fail(404, "No such file.");
+  }
+  if (kind !== "journal" && kind !== "briefs") throw fail(400, "Only journal, briefing, failure packet and incident files can be shown.");
+  if (!outboxPath) throw fail(404, "There is no outbox.");
   let root;
   let title;
   if (kind === "journal") {
@@ -129,12 +310,10 @@ export async function readKnowledgeFile({ outboxPath, kind, rel }) {
     if (!briefing && (!match || match[2] === "..")) throw fail(400, "That is not a journal file.");
     root = path.join(outboxPath, "journal");
     title = briefing ? `Journal ${briefing[1]} · briefing at ${clockOfName(briefing[2])}` : `Journal ${match[1]}${match[2] ? ` · ${match[2]}` : " · all environments"}`;
-  } else if (kind === "briefs") {
+  } else {
     if (!BRIEF_FILE.test(text) || text.includes("..")) throw fail(400, "That is not a briefing file.");
     root = path.join(outboxPath, "briefs");
     title = `Briefing ${text.replace(/\.md$/, "")}`;
-  } else {
-    throw fail(400, "Only journal and briefing files can be shown.");
   }
   const file = path.resolve(root, text);
   if (!file.startsWith(`${path.resolve(root)}${path.sep}`)) throw fail(400, "That is not inside the folder it belongs to.");
@@ -212,6 +391,10 @@ const KNOWLEDGE_SCRIPT = `
       } else if (act === "dismiss") {
         if (!window.confirm("Dismiss this? It is closed without making a skill. A proposal is moved aside, not deleted.")) return;
         await send("/api/dismiss", { id });
+      } else if (act === "dream-dismiss") {
+        const reason = window.prompt("Why is this dream candidate dismissed? You can leave this empty.");
+        if (reason === null) return;
+        await send("/api/dream-dismiss", { id, reason });
       }
     });
     function syncTarget() {
@@ -287,6 +470,75 @@ export function renderKnowledgePage(data, { style, now = new Date() }) {
     ? data.briefs.map((name) => `<li>${link("briefs", name, name.replace(/\.md$/, ""))}</li>`).join("")
     : '<li class="dim">No briefings kept yet.</li>';
 
+  // The stores below hold text that came from a cluster or a model, so each value is scrubbed
+  // again here and then escaped, whatever the collector already did.
+  const safe = (value) => escapeHtml(scrubText(String(value ?? "")));
+  const forEnv = (name) => (name ? `<span class="badge badge-unknown">${safe(name)}</span>` : '<span class="dim">all</span>');
+  const shownFor = data.query.environment ? ` for ${safe(data.query.environment)}` : "";
+  const more = (count, command) => (count ? `<p class="meta">${Number(count)} more not shown. Use <code>node src/cli.mjs ${command}</code>.</p>` : "");
+
+  const dreamCounts = data.dreamCounts ?? {};
+  const dreamInbox = data.dreamInbox ?? [];
+  const coldArchive = data.coldArchive ?? [];
+  const dreamApply = (item) => {
+    const extra = item.kind === "incident-episode" ? ' --root-cause "..."' : "";
+    const hint = item.kind === "incident-episode"
+      ? (item.needsRootCause ? " It needs <code>--root-cause</code>: a dream does not confirm a cause." : " <code>--root-cause</code> replaces the cause it carries.")
+      : item.kind === "decision-supersede"
+        ? ` Add <code>${escapeHtml('--decision "..." --because "..."')}</code> to record a new decision; without them it records that the decision stays in force.`
+        : "";
+    return `<div class="kb-apply">To apply it, once you have read it: <code>node src/cli.mjs memory dream apply ${safe(item.id)}${escapeHtml(extra)}</code>. The page never applies a dream candidate.${hint}</div>`;
+  };
+  const dreamRows = dreamInbox.length
+    ? dreamInbox.map((item) => `<tr class="kb-dream" data-status="${safe(item.status)}">
+        <td><code>${safe(item.id)}</code><div class="dim">${safe(String(item.at).slice(0, 10))}</div></td>
+        <td><span class="badge badge-unknown">${safe(item.kind)}</span></td>
+        <td>${forEnv(item.environment)}</td>
+        <td>${item.status === "quarantined" ? '<span class="badge badge-warn" title="The verifier did not pass it, so it cannot be applied.">quarantined</span>' : '<span class="badge badge-ok">pending</span>'}</td>
+        <td class="kb-text">${safe(item.summary)}${item.status === "quarantined"
+          ? `<div class="kb-bad">${safe(item.reason)}</div><div class="dim">It cannot be applied. Dismiss it, and a later dream stages it again if the verifier passes it.</div>`
+          : dreamApply(item)}</td>
+        <td class="kb-actions"><button type="button" class="kb-btn" data-act="dream-dismiss" data-id="${safe(item.id)}" title="Close it. Nothing else is written.">Dismiss</button></td>
+      </tr>`).join("")
+    : `<tr><td colspan="6" class="dim">Nothing waits for review${shownFor}. <code>memory dream</code> stages candidates here.</td></tr>`;
+  const archiveLine = coldArchive.length
+    ? `Cold archive: ${coldArchive.map((entry) => `${safe(entry.quarter)} (${Number(entry.files)} file${Number(entry.files) === 1 ? "" : "s"})`).join(", ")}.`
+    : "Cold archive: nothing archived yet.";
+
+  const decisions = data.decisions ?? [];
+  const decisionRows = decisions.length
+    ? decisions.map((row) => `<tr class="kb-decision">
+        <td><code>${safe(row.id)}</code><div class="dim">${safe(String(row.at).slice(0, 10))}</div></td>
+        <td>${safe(row.topic)}</td>
+        <td>${forEnv(row.environment)}</td>
+        <td>${row.overdue ? '<span class="badge badge-warn" title="A temporary decision past its revisit day.">overdue</span>' : `<span class="badge badge-ok">${safe(row.status)}</span>`}</td>
+        <td>${row.revisitBy ? safe(row.revisitBy) : '<span class="dim">none</span>'}</td>
+        <td class="kb-text"><strong>${safe(row.title)}</strong><div>${safe(row.decision)}</div>${row.because ? `<div class="dim">because ${safe(row.because)}</div>` : ""}</td>
+      </tr>`).join("")
+    : `<tr><td colspan="6" class="dim">No decisions in force${shownFor}. <code>memory decision</code> records one.</td></tr>`;
+
+  const incidents = data.incidents ?? [];
+  const chips = (label, items) => (items?.length ? `<div><span class="dim">${label}:</span> ${items.map((item) => `<code>${safe(item)}</code>`).join(" ")}</div>` : "");
+  const incidentRows = incidents.length
+    ? incidents.map((row) => `<tr class="kb-incident">
+        <td>${row.markdownFile ? link("incidents", row.markdownFile, scrubText(String(row.id))) : `<code>${safe(row.id)}</code>`}<div class="dim">${safe(String(row.at).slice(0, 10))}</div></td>
+        <td>${forEnv(row.environment)}</td>
+        <td class="kb-text">${safe(row.rootCause)}</td>
+        <td>${chips("finding keys", row.findingKeys)}${chips("resources", row.resources)}${row.findingKeys?.length || row.resources?.length ? "" : '<span class="dim">none recorded</span>'}</td>
+      </tr>`).join("")
+    : `<tr><td colspan="4" class="dim">No confirmed incidents${shownFor}. <code>memory incident record</code> writes one.</td></tr>`;
+
+  const failurePackets = data.failurePackets ?? [];
+  const packetRows = failurePackets.length
+    ? failurePackets.map((row) => `<tr class="kb-packet">
+        <td>${row.markdownFile ? link("failures", row.markdownFile, scrubText(String(row.id))) : `<code>${safe(row.id)}</code>`}<div class="dim">${safe(String(row.at).slice(0, 16).replace("T", " "))}</div></td>
+        <td><span class="badge badge-warn">${safe(row.class || "unknown")}</span></td>
+        <td>${safe(row.check)}<div class="dim">${safe(row.collector)}${row.status == null ? "" : ` · HTTP ${Number(row.status)}`}</div></td>
+        <td>${forEnv(row.environment)}</td>
+        <td class="kb-text">${safe(row.hint)}${row.message ? `<div class="dim">${safe(row.message)}</div>` : ""}</td>
+      </tr>`).join("")
+    : `<tr><td colspan="5" class="dim">No failure packets${shownFor}. One is written when a collector's answer breaks its contract.</td></tr>`;
+
   return `<!doctype html>
 <html lang="en">
 <head>
@@ -302,6 +554,7 @@ export function renderKnowledgePage(data, { style, now = new Date() }) {
     .kb-form { display: flex; flex-wrap: wrap; gap: .5rem; align-items: flex-start; margin: .4rem 0 1rem; }
     .kb-form textarea { flex: 1 1 24rem; min-height: 3.2rem; font: inherit; }
     .kb-filter { display: flex; flex-wrap: wrap; gap: .5rem; align-items: center; margin: .4rem 0; }
+    .kb-apply { margin-top: .35rem; font-size: .85rem; white-space: normal; }
     .kb-proposal { margin: .5rem 0; padding: .5rem .8rem; border: 1px solid var(--border); border-radius: 10px; }
     .kb-dialog { border: 1px solid var(--border); border-radius: 14px; padding: 1.1rem 1.25rem; width: min(520px, calc(100vw - 2rem)); background: var(--surface); color: var(--text); }
     .kb-dialog label { display: block; margin: .5rem 0 .15rem; font-size: .85rem; }
@@ -340,6 +593,46 @@ export function renderKnowledgePage(data, { style, now = new Date() }) {
     <table><thead><tr><th>Kind</th><th>Flag</th><th>Status</th><th></th></tr></thead><tbody>${flagRows}</tbody></table>
     <h3>Proposals</h3>
     ${proposalBlocks}
+  </section>
+
+  <section class="wide">
+    <h2>Dream inbox</h2>
+    <p class="meta">${DREAM_STATUSES.map((name) => `${escapeHtml(name)} ${Number(dreamCounts[name] ?? 0)}`).join(" · ")}. ${archiveLine} <code>node src/cli.mjs memory dream review</code> prints the same queue.</p>
+    <table>
+      <thead><tr><th>Id</th><th>Kind</th><th>For</th><th>Status</th><th>Candidate</th><th></th></tr></thead>
+      <tbody>${dreamRows}</tbody>
+    </table>
+    ${more(data.dreamHidden, "memory dream review")}
+  </section>
+
+  <section class="wide">
+    <h2>Decisions</h2>
+    <p class="meta">Decisions in force${shownFor}, with those naming no environment.${data.decisionsClosed ? ` ${Number(data.decisionsClosed)} superseded or reverted not shown.` : ""}</p>
+    <table>
+      <thead><tr><th>Id</th><th>Topic</th><th>For</th><th>Status</th><th>Revisit by</th><th>Decision</th></tr></thead>
+      <tbody>${decisionRows}</tbody>
+    </table>
+    ${more(data.decisionsHidden, "memory decisions")}
+  </section>
+
+  <section class="wide">
+    <h2>Confirmed incidents</h2>
+    <p class="meta">Episodes a person confirmed. They are history, never live state.</p>
+    <table>
+      <thead><tr><th>Id</th><th>For</th><th>Root cause</th><th>Finding keys and resources</th></tr></thead>
+      <tbody>${incidentRows}</tbody>
+    </table>
+    ${more(data.incidentsHidden, "memory incidents")}
+  </section>
+
+  <section class="wide">
+    <h2>Failure packets</h2>
+    <p class="meta">Contract violations kept in <code>outbox/failures/</code>, newest first. Read-only here.</p>
+    <table>
+      <thead><tr><th>Packet</th><th>Class</th><th>Check</th><th>For</th><th>Hint</th></tr></thead>
+      <tbody>${packetRows}</tbody>
+    </table>
+    ${data.failuresHidden ? `<p class="meta">${Number(data.failuresHidden)} more not shown.</p>` : ""}
   </section>
 
   <section class="wide">
