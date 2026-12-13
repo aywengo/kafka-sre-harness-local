@@ -474,7 +474,10 @@ export default function writeGate(pi, options = {}) {
     if (repairState === before) repairState = step.state;
     if (step.action === "accept") {
       await logRepair(step.record);
-      return undefined;
+      // Nothing failed, so the reply is shown. The review still rewrites a
+      // verifier stamp the model wrote itself, and that text replaces the reply.
+      if (reviewed.text === text) return undefined;
+      return { message: replaceAssistantText(event.message, reviewed.text) };
     }
     await logRepair(step.record);
     // The reply had nothing to check but still names the failing item, so it is

@@ -72,5 +72,6 @@ import "./unified-diff.test.mjs";
 import "./verifier.test.mjs";
 import "./verifier-indented-commands.test.mjs";
 import "./verifier-overlay.test.mjs";
+import "./verifier-proposals.test.mjs";
 import "./verifier-repair.test.mjs";
 import "./verifier-repair-hooks.test.mjs";

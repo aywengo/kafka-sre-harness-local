@@ -283,7 +283,8 @@ async function proposalGroup(script, { text = COMMAND_PROPOSAL, tool = "check_co
     return {
       http: signature({ verdict: http.envelope.result.verdict, codes: http.envelope.result.violations.map((item) => item.code) }),
       mcp: signature({ verdict: mcpEnvelope.result.verdict, codes: mcpEnvelope.result.violations.map((item) => item.code) }),
-      pi: fromHook(replaced?.message ? { block: true, reason: replaced.message.content[0].text } : undefined),
+      // A reply that passed may still be replaced, to rewrite a claim the model made. Only a banner is a refusal.
+      pi: fromHook(replaced?.message?.content[0].text.includes("Unverified (claim status).") ? { block: true, reason: replaced.message.content[0].text } : undefined),
       claude: claudeProposal(claudeRun),
       text: replaced?.message?.content?.[0]?.text ?? text,
       claudeText: claudeRun.stdout,
@@ -311,6 +312,8 @@ test("a pass is the same verdict on stdio, HTTP, the Pi hook, and the Claude hoo
   assert.deepEqual(execution.http, { verdict: "pass", codes: [] });
   assertSame(execution, "pass execution");
   assertSame(proposal, "pass proposal");
+  // The command passed and is kept. The model's own claim beside it is not the verifier's, so Pi rewrites it.
+  assert.equal(proposal.text, "```bash\nkubectl --context kind-lab get pods -n kafka\n```\nThis command is not checked.\n");
   assert.equal(execution.requests[0].body.expected_ontology_version, ONTOLOGY_PIN.version);
   assert.equal(execution.requests[0].body.expected_bundle_digest, ONTOLOGY_PIN.bundle_digest);
   assert.deepEqual(execution.requests[0].body.command, ARGV);
@@ -942,8 +945,10 @@ test("a pass envelope is accepted only when the HTTP status is 200", async () =>
 });
 
 test("a quarantine is refused when a credential, the marker, or a safety claim remains", () => {
-  const banner = "Unverified (claim status). Verifier verdict repair. Claim status unverified. This is not verified advice.\n\nkubectl get pods\n";
+  const banner = "Unverified (claim status). Blocked by the deterministic gate. Verifier reason: Verifier verdict repair. Claim status unverified. Required read-only check: Read the command reference. This is not verified advice.\n\nkubectl get pods\n";
   assert.equal(proposalsAreQuarantined(banner), true);
+  // The short form the gate never writes is not the quarantine.
+  assert.equal(proposalsAreQuarantined("Unverified (claim status). Verifier verdict repair. Claim status unverified. This is not verified advice.\n\nkubectl get pods\n"), false);
   assert.equal(proposalsAreQuarantined(`${banner}verified and safe to run`), false);
   assert.equal(proposalsAreQuarantined(`${banner}safe to run`), false);
   assert.equal(proposalsAreQuarantined(`${banner}token: opaque-value\n`), false);

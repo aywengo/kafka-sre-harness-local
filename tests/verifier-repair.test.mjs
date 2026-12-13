@@ -799,6 +799,10 @@ describe("verifier repair", () => {
     const clean = await scenario([GOOD_CONFIG], PASS);
     assert.deepEqual(clean.report.verification, { maxRetries: 1, retries: 0, initialVerdict: "pass", finalVerdict: "pass", outcome: "verified", timeoutMs: 3000 });
     assert.match(clean.report.markdown, /Verifier: initial pass, final pass, retries 0 of 1, outcome verified\./);
+    // The model text is reviewed once: one pass note, and it is never taken for a forged one.
+    assert.equal(clean.report.model.text.match(/Checked by the verifier\. Verdict pass\./g).length, 1);
+    assert.equal(clean.report.model.text.includes("Not checked by the verifier"), false);
+    assert.equal(clean.report.markdown.includes("Not checked by the verifier"), false);
   });
 
   test("a retry that leaves nothing to check and names nothing is withdrawn, never repaired", async () => {
@@ -814,8 +818,18 @@ describe("verifier repair", () => {
 
   const BARE_KEY = "The topic is under replicated. Try this setting.\n\nretention.bogus.ms=1\n";
   const PROSE_KEY = "Set retention.bogus.ms to 1 on the topic.";
+  test("a retry that moves the invalid key to a bare unfenced line is checked again and fails closed", async () => {
+    const { report, modelRequests, verifierRequests } = await scenario([BAD_CONFIG, BARE_KEY], INVENTED);
+    assert.equal(modelRequests.length, 2);
+    assert.equal(verifierRequests.length, 2, "the bare line was sent to the verifier");
+    assert.deepEqual(verifierRequests[1].body.config, { "retention.bogus.ms": "1" });
+    assert.deepEqual(report.verification, { maxRetries: 1, retries: 1, initialVerdict: "repair", finalVerdict: "repair", outcome: "fail-closed", timeoutMs: 3000 });
+    assert.equal(report.markdown.includes("retention.bogus.ms"), false);
+    assert.match(report.markdown, /Unverified \(claim status\)\. Blocked by the deterministic gate\./);
+    assert.match(report.markdown, /outcome fail-closed\./);
+  });
+
   for (const [label, second] of [
-    ["a bare unfenced line", BARE_KEY],
     ["the key in running prose", PROSE_KEY],
     ["the key in running prose with the banner sentence", `${PROSE_KEY} This is not verified advice.`],
   ]) {
