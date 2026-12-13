@@ -6,6 +6,7 @@ import { assertDeliveryAllowed, deliver } from "./channels.mjs";
 import { loadJson, resolveCluster } from "./clusters.mjs";
 import { formatIncidentList, listIncidentQuery, recordIncident } from "./incidents-memory.mjs";
 import { runConnect } from "./connect.mjs";
+import { diagnoseArgs, runDiagnose } from "./diagnose.mjs";
 import { tokenProvider } from "./disk.mjs";
 import { listenDashboard } from "./dashboard.mjs";
 import { enforceArgv, enforceShell, listEnvironments } from "./environments.mjs";
@@ -200,6 +201,8 @@ async function traceCli(flags, entry, when = new Date()) {
 function cliTraceKind(fields) {
   if (fields.kind === "triage" || fields.kind === "health" || fields.kind === "propose") return fields.kind;
   if (fields.kind === "tick") return String(fields.summary ?? "").startsWith("strimzi-health") ? "health" : "triage";
+  // The trace kinds name the chain, not the command that ran it.
+  if (fields.kind === "diagnose") return "diagnostic-plan";
   return "";
 }
 
@@ -934,6 +937,10 @@ async function main() {
   journal timeline --incident <inc_id> | --since <6h|24h|7d|ISO> [--env <name>] [--until <ISO>] [--out] [--json]
                       historical records from actions, audit, decisions, acks, and notes; not a live cluster read
   runbooks [--match "<finding line>"] [--dir runbooks] [--examples examples/runbooks]   list runbooks, or find the one for a finding
+  diagnose --cluster demo [--symptom <ksre:symptom/...>] [--runbook <name>] [--finding "<line>"] [--plan <file.json>] [--config config/clusters.json] [--dry-run] [--json]
+                      runs one read-only guarded diagnostic chain on one environment, with no model: give exactly one of --symptom, --runbook,
+                      --finding and --plan; every step passes the write gate and the verifier first; --dry-run prints the plan and runs nothing;
+                      runbooks are read from --dir and --examples, as for the runbooks command
   tick [--schedules config/schedules.json] [--state .state/schedules.json] [--loop-state .state/loops.json] [--no-llm] [--llm-env .env] [--max-retries 0|1|2]
   clusters --config config/clusters.example.json
   connect --cluster demo [--config config/clusters.json]
@@ -1547,6 +1554,30 @@ Real routes stay in config/clusters.json and config/schedules.json.
       process.stdout.write(`${runbook.name}  (${runbook.source})  ${runbook.shownAs || "?"}  /${runbook.appliesTo}/\n  ${runbook.title}\n${runbook.problems.map((problem) => `  PROBLEM: ${problem}\n`).join("")}`);
     }
     if (all.some((runbook) => runbook.problems.length > 0)) process.exitCode = 1;
+    return;
+  }
+  if (cmd === "diagnose") {
+    // The flags are checked before a file is read. A sandbox rehearsal clamps the trust in loadClusterConfig.
+    const args = diagnoseArgs(flags, positionals);
+    const config = await loadClusterConfig(clusterFile(flags, "config/clusters.json"));
+    resolveCluster(config, args.cluster);
+    const run = await runDiagnose({
+      args,
+      config,
+      lockFile: lockFile(flags),
+      // The operator's own (runbooks/, not committed) come first and hide an example of the same name.
+      runbookFolders: [
+        { dir: flagPath(flags, "dir", "runbooks"), source: "own" },
+        { dir: flagPath(flags, "examples", path.join(path.dirname(fileURLToPath(import.meta.url)), "..", "examples", "runbooks")), source: "example" },
+      ],
+      // --audit, else KAFKA_SRE_AUDIT, else <outbox>/audit: the plan resolves it, and keeps it in a sandbox workdir.
+      auditDir: typeof flags.audit === "string" ? flags.audit : undefined,
+      outboxDir: flagPath(flags, "outbox", "outbox"),
+      env: process.env,
+      correlationId: flags["correlation-id"],
+      remember: (fields) => remember(flags, fields),
+    });
+    process.exitCode = run.exitCode;
     return;
   }
   if (cmd === "loops") {

@@ -23,7 +23,7 @@ export const RESERVED_CONTAINER_PATHS = Object.freeze([
   "/", "/workspace", "/sandbox", "/tmp", "/etc", "/proc", "/dev", "/usr", "/bin", "/sbin", "/lib", "/lib64",
 ]);
 export const HARNESS_COMMANDS = Object.freeze([
-  "triage", "health", "dig", "propose", "gate", "memory", "loops", "runbooks", "journal",
+  "triage", "health", "dig", "propose", "gate", "memory", "loops", "runbooks", "journal", "diagnose",
 ]);
 export const DEFAULT_IMAGE = "kafka-sre-sandbox:local";
 export const BWRAP_SYSTEM_DIRS = Object.freeze([

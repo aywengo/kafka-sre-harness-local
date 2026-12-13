@@ -272,6 +272,7 @@ briefs export [--outbox outbox]
 journal [--day YYYY-MM-DD] [--no-llm] [--summaries]
 journal timeline --incident <inc_id> | --since <6h|24h|7d|ISO>
 runbooks [--match "<finding line>"]
+diagnose --cluster demo [--symptom <ksre:symptom/...>] [--runbook <name>] [--finding "<line>"] [--plan <file.json>] [--config config/clusters.json] [--dry-run] [--json]
 tick [--schedules config/schedules.json] [--state .state/schedules.json] [--max-retries 0|1|2]
 clusters --config config/clusters.example.json
 connect --cluster demo [--config config/clusters.json]
@@ -300,5 +301,7 @@ sandbox build [--backend docker|podman] [--image <name>] [--dry-run]
 ```
 
 `memory dream` consolidates one environment's local memory offline: it archives records that ended more than 90 days ago, rereads that environment's session traces and actions, writes a digest in which every sentence cites a record, and stages anything that would change a decision, a note, an incident or a skill in `memory/dream-inbox.jsonl` for `memory dream review`, `memory dream apply` and `memory dream dismiss`. It reads no cluster and applies nothing by itself. See [Memory architecture](docs/memory-architecture.md#offline-consolidation-verified-sre-dreaming-v030--29).
+
+`diagnose` runs one read-only guarded diagnostic chain on one environment, with no model. Give exactly one of `--symptom` (the collectors the verifier names for it), `--runbook` (its Check commands), `--finding` (the runbook that matches the line) and `--plan` (a plan file). Every step passes the write gate and the verifier before it runs, and `--dry-run` prints the plan and runs nothing. See [The diagnose command](docs/pi.md#the-diagnose-command).
 
 `environments` is an alias of `clusters`. Both default to the example file, so a fresh checkout prints `lab`, `demo`, and `prod` with their trust. `triage` and `health` default to `config/clusters.json`. `dashboard` listens on `http://127.0.0.1:4173/`.

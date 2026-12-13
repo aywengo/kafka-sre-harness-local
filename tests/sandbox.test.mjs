@@ -786,6 +786,60 @@ test("docker dry-run maps a bare harness command onto /workspace/src/cli.mjs", a
   }
 });
 
+test("sandbox run takes diagnose as a harness command, in each of its three spellings", async () => {
+  const selectors = ["--cluster", "demo", "--runbook", "broker-pod-not-ready", "--dry-run", "--json"];
+  const bare = classifyCommand(["diagnose", ...selectors], root);
+  assert.deepEqual([bare.kind, bare.name], ["harness", "diagnose"]);
+  assert.deepEqual(bare.argv.slice(1), [path.join(root, "src", "cli.mjs"), "diagnose", ...selectors]);
+  assert.equal(classifyCommand(["node", "src/cli.mjs", "diagnose", ...selectors], root).name, "diagnose");
+  assert.equal(classifyCommand(["kafka-sre", "diagnose", ...selectors], root).name, "diagnose");
+  assert.throws(() => classifyCommand(["diagnos", ...selectors], root), /sandbox run refuses "diagnos"\. Allowed commands: .*\bdiagnose\b/);
+
+  // The words after -- stay the command's own: its --dry-run and --json are not the sandbox's.
+  const parsed = parseSandboxInvocation(["run", "--offline", "--", "diagnose", ...selectors]);
+  assert.deepEqual(parsed.command, ["diagnose", ...selectors]);
+  assert.equal(parsed.flags["dry-run"], undefined);
+  assert.equal(parsed.flags.json, undefined);
+
+  const dir = await mkdtemp(path.join(tmpdir(), "kafka-sre-diagnose-box-"));
+  const work = path.join(dir, "work");
+  await mkdir(work);
+  await writeFile(path.join(work, "marker"), "keep");
+  try {
+    const result = await captureSandbox({
+      sub: "run",
+      flags: {
+        "dry-run": true,
+        offline: true,
+        backend: "docker",
+        network: "none",
+        workdir: work,
+        config: path.join(root, "config", "clusters.example.json"),
+      },
+      command: ["diagnose", ...selectors],
+    }, {
+      platform: "linux",
+      available: { seatbelt: false, bwrap: false, docker: true, podman: false },
+      root,
+    });
+    assert.equal(result.code, 0, `${result.stderr}\n${result.stdout}`);
+    assert.match(result.stdout, /dry-run/);
+    assert.match(result.stdout, /\/workspace\/src\/cli\.mjs/);
+    assert.match(result.stdout, /\bdiagnose\b/);
+    assert.match(result.stdout, /broker-pod-not-ready/);
+    assert.deepEqual(await readdir(work), ["marker"]);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+
+  const cli = await runCli([
+    "sandbox", "run", "--dry-run", "--offline", "--config", "config/clusters.example.json", "--", "diagnose", ...selectors,
+  ]);
+  const text = `${cli.stdout}\n${cli.stderr}`;
+  assert.doesNotMatch(text, /sandbox run refuses|needs a command|Unknown command/);
+  assert.match(text, /dry-run|not available|Refusing/);
+});
+
 test("delivery is refused before the cluster file is read", async () => {
   const work = await mkdtemp(path.join(tmpdir(), "kafka-sre-deliver-"));
   try {
