@@ -53,7 +53,7 @@ A triage usually begins with the same few reads: the Kafka resource, its pods, t
 ] }
 ```
 
-**Phase 1: plans the harness writes.** `buildRunbookDiagnosticPlan` in `src/diagnostic-plan.mjs` chains the Check commands of a runbook, each one running only when the one before it exited 0. `node src/cli.mjs` lines are left out. `CONTEXT`, `NAMESPACE` and `KAFKA` are filled from the environment in `config/clusters.json`, and from nowhere else. The chain stops before the first command that still holds an UPPERCASE word such as `POD` or `TOPIC`, and the result lists every command it left out and why. `buildOntologyDiagnosticPlan` asks the verifier's `plan_diagnostics` for the read-only collectors of a symptom. It turns the ones it knows into `kubectl get` commands for that environment, and returns the rest as `Insufficient live evidence — run <read-only check> first` lines. Neither builder puts incident text into a command.
+**Phase 1: plans the harness writes.** `buildRunbookDiagnosticPlan` in `src/diagnostic-plan.mjs` chains the Check commands of a runbook, each one running only when the one before it exited 0. `node src/cli.mjs` lines are left out. `CONTEXT`, `NAMESPACE` and `KAFKA` are filled from the environment in `config/clusters.json`, and from nowhere else. The chain stops before the first command that still holds an UPPERCASE word such as `POD` or `TOPIC`, and the result lists every command it left out and why. `buildOntologyDiagnosticPlan` asks the verifier's `plan_diagnostics` for the read-only collectors of a symptom. It turns the ones it knows into `kubectl get` commands for that environment, and returns the rest as `Insufficient live evidence — run <read-only check> first` lines. Neither builder puts incident text into a command. [The diagnose command](#the-diagnose-command) runs either kind of plan from the command line.
 
 **Phase 2: a plan the model writes.** With the variable set, a reply may carry one `<DIAGNOSTIC_PLAN>` block holding that JSON. The extension reads it when the reply is final. A second block, a block with no end, a block over 16384 bytes, text that is not JSON, or a plan that breaks a rule above is refused as `CONTRACT_VIOLATION`. A note under the reply says `Not checked` and why, and no command runs.
 
@@ -84,6 +84,46 @@ An MCP node also needs a tool runner, which the extension takes as its `runDiagn
 **What the model gets.** One follow-up message. Every receipt is under `Observed`, with its command, exit code and output. Every node that did not run is under `Not checked`, with the reason. Output goes through `src/scrub.mjs` before it is compared with a guard, shown, hashed or stored. At most 2 plans run for one operator prompt, and the same plan does not run twice, so a model that answers each follow-up with another plan stops there.
 
 In a sandbox rehearsal (see [Sandbox](sandbox.md)) the commands start in the sandbox workdir with the sandbox variables set, and the audit lines stay inside that workdir. Every step is recorded. See [Substitution records](audit.md#substitution-records).
+
+## The diagnose command
+
+`kafka-sre diagnose` runs one Phase 1 plan from the command line, with no model and no Pi session. It is for an operator, a skill, or a script that wants the receipts of a short chain of reads in one call. It does not need `KAFKA_SRE_PI_DIAGNOSTIC_PLAN`.
+
+```bash
+node src/cli.mjs diagnose --cluster demo --symptom ksre:symptom/consumer-lag-spike --dry-run
+node src/cli.mjs diagnose --cluster demo --runbook broker-pod-not-ready
+node src/cli.mjs diagnose --cluster demo --finding "Pod demo-broker-0 phase Running, not ready: kafka CrashLoopBackOff restarts 4" --json
+node src/cli.mjs diagnose --cluster demo --plan plan.json --dry-run
+```
+
+Give `--cluster` and exactly one of these. Any other number of them is refused before a file is read.
+
+| Flag | Where the plan comes from |
+| --- | --- |
+| `--symptom <ksre:symptom/...>` | The verifier's `plan_diagnostics` names the read-only collectors. The ones in the table below become a chain of `kubectl get` commands |
+| `--runbook <name>` | The Check commands of that runbook, from `runbooks/` first and then `examples/runbooks/` (`--dir` and `--examples` move them, as for `runbooks`) |
+| `--finding "<line>"` | The first valid runbook whose pattern matches the line |
+| `--plan <file.json>` | A plan file in the format above, at most 16384 bytes |
+
+The environment's `kubeContext`, `namespace` and `kafka` come from the cluster file (`--config`, default `config/clusters.json`). A symptom id, a runbook name and a finding line only choose a plan. None of them is put into a command.
+
+The collectors `--symptom` can read:
+
+| Collector | The read | What it shows |
+| --- | --- | --- |
+| `ksre:collector/inspect-broker-health` | `kubectl get pods -l strimzi.io/cluster=<kafka> -o wide` | Broker pod phase, readiness and restart counts |
+| `ksre:collector/inspect-storage-status` | `kubectl get pvc -l strimzi.io/cluster=<kafka>` | Broker volume claims: status and capacity. Not the StorageClass expansion flag, and not disk use |
+| `ksre:collector/inspect-resource-ownership` | `kubectl get kafka <kafka> -o json` | The Strimzi Kafka resource: metadata, `ownerReferences` and the annotations of the controller that reconciles it. No Secret is read |
+
+Every other collector stays unmapped, because one namespaced `kubectl get` cannot answer it without a Secret, a Kafka client or an HTTP call: `inspect-tls-cert-metadata`, `inspect-argocd-sync-drift`, `inspect-consumer-group-state`, `inspect-isr-status`, `inspect-cfs-cpu-throttling` and `inspect-schema-compatibility`. An unmapped collector is listed with the line `Insufficient live evidence — run <read-only check> first`, and nothing is run in its place.
+
+`--dry-run` prints the cluster, the namespace, the source, the plan hash, each node with its guard, the mapped and unmapped collectors, the abstentions and the runbook commands that were left out. It takes no lock and runs no command. With `--symptom` it still asks the loopback verifier which collectors to read. It exits 0 when there is a plan and 1 when there is none, and then it says why.
+
+Without `--dry-run`, a selector that gives no plan prints the same reason, takes no lock and exits 1. With a plan, the run holds the loop lock (`.state/loop.lock`), so it does not start while a tick, a health check or a connect is running. [The lock](#guarded-diagnostic-chains) in front of every step is the same as in Pi: the write gate must answer `read` and `allow`, and the verifier must answer `pass`. The output is the receipts under `Observed` and the nodes that did not run under `Not checked`, followed by the abstentions. It exits 1 unless the plan stopped as `completed`.
+
+`--json` prints one object in place of the text. After a run it holds `ok`, `stopReason`, `planHash`, `correlationId`, `receipts`, `notChecked`, `substitutions`, `mappedCollectors`, `unmappedCollectors`, `abstentions`, `skipped` and `audit`. It also holds `observedCollectors`: the ids of the mapped collectors whose step ran and exited 0 with no failure class. A plan that did not come from `--symptom` observes no collector. Every string in the object goes through `src/scrub.mjs` first.
+
+A run adds one `diagnose` row to the action log in `memory/` and one `diagnostic-plan` line to the session trace (`KAFKA_SRE_TRACES=0` turns the trace off). If either cannot be written, the run and its output are unchanged. The audit lines are the ones described under [Substitution records](audit.md#substitution-records). In a [sandbox](sandbox.md) rehearsal the environment is `read-only` and every file stays in the workdir.
 
 ## Two model lists, on purpose
 

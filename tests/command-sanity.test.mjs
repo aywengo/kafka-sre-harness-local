@@ -36,6 +36,7 @@ const LOCKED = [
   "journal",
   "journal timeline",
   "runbooks",
+  "diagnose",
   "tick",
   "clusters",
   "connect",
@@ -295,6 +296,20 @@ const walkers = new Map([
     assert.notEqual(result.stdout.trim(), "");
     assert.doesNotMatch(result.stdout, /\(no runbooks\)/);
     assert.equal(result.calls, "");
+  }],
+  ["diagnose", async (ctx) => {
+    // A preview: the plan of the example runbook for demo, with no lock, no verifier call and no kubectl.
+    const result = await invoke(ctx, [
+      "diagnose", "--cluster", "demo", "--config", EXAMPLE, "--runbook", "broker-pod-not-ready", "--dry-run",
+      "--dir", ctx.emptyRunbooks, "--examples", "examples/runbooks",
+    ]);
+    assert.equal(result.code, 0, result.stderr);
+    assert.match(result.stdout, /^Kafka SRE diagnose, dry run: no command was run and no lock was taken\.\ncluster: demo\nnamespace: kafka\nsource: runbook \(runbook broker-pod-not-ready\)\nplanHash: sha256:[0-9a-f]{64}\n/);
+    assert.match(result.stdout, /\n- check-1 \(root\): kubectl --context kind-strimzi -n kafka get pods -l strimzi\.io\/cluster=demo -o wide\n/);
+    assert.match(result.stdout, /\n- placeholder: kubectl --context CONTEXT -n NAMESPACE describe pod POD\n/);
+    assert.equal(result.calls, "");
+    await absent(ctx.lock);
+    await absent(path.join(ctx.audit, `substitutions-${new Date().toISOString().slice(0, 7)}.jsonl`));
   }],
   ["tick", async (ctx) => {
     const result = await invoke(ctx, [

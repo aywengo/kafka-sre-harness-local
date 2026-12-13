@@ -14,7 +14,7 @@ node src/cli.mjs sandbox build [--backend docker|podman] [--image <name>] [--dry
 
 `check` prints the backend it would use and the guarantees that backend actually gives, and exits 1 when it cannot. `run` starts the command. `build` builds `sandbox/Dockerfile` into `kafka-sre-sandbox:local` (or `--image`). The build context is the `sandbox/` directory, which holds the Dockerfile and nothing else.
 
-The command after `--` is one of `triage`, `health`, `dig`, `propose`, `gate`, `memory`, `loops`, `runbooks`, `journal` (as `node src/cli.mjs <command>`, as `kafka-sre <command>`, or as the bare word), or an interactive session: `pi`, `claude`, or `opencode-safe` (`node scripts/opencode-safe.mjs`). Anything else is refused.
+The command after `--` is one of `triage`, `health`, `dig`, `propose`, `gate`, `memory`, `loops`, `runbooks`, `journal`, `diagnose` (as `node src/cli.mjs <command>`, as `kafka-sre <command>`, or as the bare word), or an interactive session: `pi`, `claude`, or `opencode-safe` (`node scripts/opencode-safe.mjs`). Anything else is refused.
 
 ## What the workdir changes
 

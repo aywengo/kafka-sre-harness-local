@@ -42,7 +42,7 @@ Triage often runs the same three to six reads in a row, and Pi pays one model tu
 
 Nothing in a plan can change a cluster. Before every node, `enforceShell` or `enforceTool` must answer `read` and `allow`, and for a command the verifier must answer `pass` for that exact argv. Any other answer stops the plan, and that node does not run. A command runs as a list of words with no shell. Arguments are literal: `${...}`, `{{...}}`, `$(`, a backtick, or a line break refuses the whole plan as `CONTRACT_VIOLATION`, so cluster output never becomes part of a later command.
 
-The harness writes a plan from a runbook's Check commands or from the collectors `plan_diagnostics` names. With `KAFKA_SRE_PI_DIAGNOSTIC_PLAN=1`, the Pi extension also accepts one that the model writes. See [Guarded diagnostic chains in Pi](pi.md#guarded-diagnostic-chains). Each step that ran leaves a `certified-native-substitution/v1` line. See [Substitution records](audit.md#substitution-records). The module is not a copy of an upstream package, and it never rewrites a plan, a prompt, or the ontology.
+The harness writes a plan from a runbook's Check commands or from the collectors `plan_diagnostics` names. `node src/cli.mjs diagnose` (`src/diagnose.mjs`) runs one such plan for one environment with no model in the loop, under the loop lock. See [The diagnose command](pi.md#the-diagnose-command). With `KAFKA_SRE_PI_DIAGNOSTIC_PLAN=1`, the Pi extension also accepts one that the model writes. See [Guarded diagnostic chains in Pi](pi.md#guarded-diagnostic-chains). Each step that ran leaves a `certified-native-substitution/v1` line. See [Substitution records](audit.md#substitution-records). The module is not a copy of an upstream package, and it never rewrites a plan, a prompt, or the ontology.
 
 ## What a tick does
 
@@ -211,6 +211,7 @@ The second layer is the containment. `auto` tries Seatbelt, then docker, then po
 | `src/verifier-repair.mjs` | The repair loop's pure parts: no I/O and no network |
 | `src/verifier-execution.mjs` | Asks the verifier before a kubectl, oc, helm, or Kafka command runs |
 | `src/diagnostic-plan.mjs` | Read-only guarded diagnostic chains: the plan checks, the guards, the two locks in front of every step, and the substitution records |
+| `src/diagnose.mjs` | The `diagnose` command: chooses the plan from a symptom, a runbook, a finding line or a plan file, previews it, and runs it under the loop lock |
 | `src/risk-judge-config.mjs` | Reads the `riskJudge` switch in `config/verifier.json` |
 | `src/ontology-pin.mjs` | The ontology version, commit, tag, and digest this tree pins |
 | `src/opencode-boundary.mjs` | The checks that must pass before OpenCode starts, and the shims in front of the CLIs |

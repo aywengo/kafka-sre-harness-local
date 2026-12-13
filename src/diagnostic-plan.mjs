@@ -481,6 +481,12 @@ export const ONTOLOGY_COLLECTOR_COMMANDS = Object.freeze({
     covers: "Broker volume claims: status and capacity. The StorageClass expansion flag and disk use are not read.",
     command: (scope) => `kubectl --context ${scope.kubeContext} -n ${scope.namespace} get pvc -l ${selector(scope)}`,
   }),
+  "ksre:collector/inspect-resource-ownership": Object.freeze({
+    covers: "Strimzi Kafka resource metadata, ownerReferences and reconciling controller annotations (no Secret payloads).",
+    command: (scope) => scope.kafka
+      ? `kubectl --context ${scope.kubeContext} -n ${scope.namespace} get kafka ${scope.kafka} -o json`
+      : `kubectl --context ${scope.kubeContext} -n ${scope.namespace} get kafka -o json`,
+  }),
 });
 
 const PLACEHOLDER = /(?<![A-Za-z0-9_.-])[A-Z][A-Z0-9_]+(?![A-Za-z0-9_])/;
