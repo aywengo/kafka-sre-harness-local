@@ -394,6 +394,10 @@ A sentence that fails is left out of the digest. A candidate that fails is store
 
 `memory dream review` prints the inbox framed as untrusted memory (`--unframed` and `--json` do not frame it). `memory dream apply <id>` takes a pending item only, runs the gate again on what is stored, and makes the one canonical write under the memory lock. A skill draft goes to `memory/proposals/` only, so `memory accept` and its own verifier check still stand between a dream and `skills/`. `memory dream dismiss <id>` closes an item and writes nothing else.
 
+### On the Knowledge page
+
+With the Knowledge beta on, the dashboard's `/knowledge` page shows these stores beside the notes (see [the Knowledge page](how-to.md#the-knowledge-page)). It lists the pending and quarantined items of the inbox that `memory dream review` prints, with the count in each status and the cold archive quarters. It also lists the decisions in force with the overdue temporary ones marked, the confirmed incident episodes, and the failure packets in `outbox/failures/`. Each list follows the page's environment filter and keeps the records that name no environment. The page is read-only for all of them except one safe action: **Dismiss** on a dream item, which calls the same function as `memory dream dismiss`. A pending item shows its `memory dream apply <id>` command and a quarantined one shows none, because there is no HTTP route that applies a dream item. What the page shows from these stores, and from an incident or failure packet file, is scrubbed with `scrubText` and escaped.
+
 ### The nightly step
 
 `tick` runs the dream after the journal step when `config/dream.json` exists (or the journal config has a `dream` object) and says `{ "enabled": true, "at": "23:45", "environments": ["prod"] }`. From that Europe/Warsaw time it consolidates each listed environment once a day and records the day in `.state/dream-state.json`. It uses a model only with `"llm": true` and never with `--no-llm`. With no config, or `enabled` not `true`, a tick does and prints nothing about dreaming. A pass that finds memory busy is skipped quietly and tried on the next tick.

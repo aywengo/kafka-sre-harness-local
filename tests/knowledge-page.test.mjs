@@ -1,12 +1,15 @@
 import assert from "node:assert/strict";
 import http from "node:http";
-import { mkdir, mkdtemp, readFile, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, symlink, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 import { createDashboardServer } from "../src/dashboard.mjs";
-import { readKnowledgeFile } from "../src/knowledge-page.mjs";
+import { writeFailurePacket } from "../src/failure-classifier.mjs";
+import { recordIncident } from "../src/incidents-memory.mjs";
+import { collectKnowledge, readKnowledgeFile, renderKnowledgePage } from "../src/knowledge-page.mjs";
+import { readDreamInbox } from "../src/memory-dream.mjs";
 import { addAgentNote, appendFlag, appendNoteEvent, memoryPaths, readJournal, readNotes } from "../src/memory.mjs";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
@@ -306,4 +309,341 @@ test("adding a note from the page takes an environment and a day it holds until"
     assert.equal((await post("/api/note", { environment: "nowhere", text: "x" })).status, 400);
   });
   assert.ok(root);
+});
+
+// ---- the dream inbox, decisions, incident episodes and failure packets ----
+
+// Built when the test runs, so no token shape is written in this file.
+const GH_TOKEN = "ghp_" + "A1b2C3d4".repeat(4);
+const AWS_KEY = "AKIA" + "ABCDEFGHIJ234567";
+const API_KEY = "sk-" + "x1Y2z3".repeat(5);
+const SECRETS = [GH_TOKEN, AWS_KEY, API_KEY];
+const XSS = "<script>alert(1)</script>";
+const XSS_ESCAPED = "&lt;script&gt;alert(1)&lt;/script&gt;";
+const rowOf = (text, marker) => { const at = text.indexOf(marker); assert.notEqual(at, -1, `${marker} is on the page`); return text.slice(text.lastIndexOf("<tr", at), text.indexOf("</tr>", at)); };
+const sectionOf = (text, title) => { const at = text.indexOf(`<h2>${title}</h2>`); assert.notEqual(at, -1, `${title} is on the page`); return text.slice(at, text.indexOf("</section>", at)); };
+
+// The stores as they are on disk. What is hostile is written raw: the functions that write
+// these stores scrub or refuse it, and the page must hold up without them.
+async function fillStores({ dir, paths }) {
+  const memory = paths.memoryPath;
+  await writeFile(path.join(dir, "secret.md"), "not for the page\n", "utf8");
+
+  const dream = (id, kind, status, environment, at, more = {}) => JSON.stringify({ id, at, environment, kind, status, summary: `${kind} for ${environment}`, citations: [], verifier: { checked: 0, verdict: "none", codes: [], rules: [] }, payload: {}, ...more });
+  await writeFile(path.join(memory, "dream-inbox.jsonl"), [
+    dream("drm_aaaaaaaaaaa1", "note-retire", "pending", "prod", "2026-11-25T23:45:00.000Z", { summary: `Retire the prod note ${XSS} ${GH_TOKEN}` }),
+    dream("drm_bbbbbbbbbbb2", "skill-proposal", "quarantined", "stg", "2026-11-24T23:45:00.000Z", { summary: "A stg skill draft [withheld: not verified]", verifier: { checked: 1, verdict: "block", codes: ["ksre:violation-category/unsupported-claim"], rules: ["verifier:rule/<b>dream</b>-unverifiable-inline"], failureMode: "" } }),
+    dream("drm_ccccccccccc3", "incident-episode", "pending", "stg", "2026-11-23T23:45:00.000Z", { summary: "An episode for the stg incident inc_stg-9", payload: { id: "inc_stg-9" } }),
+    dream("drm_ddddddddddd4", "decision-supersede", "pending", "prod", "2026-11-22T23:45:00.000Z", { summary: "A temporary decision reached its revisit day" }),
+    dream("drm_eeeeeeeeeee5", "note-merge", "applied", "prod", "2026-11-21T23:45:00.000Z"),
+    dream("drm_fffffffffff6", "note-merge", "dismissed", "stg", "2026-11-20T23:45:00.000Z"),
+    dream("drm_0000000000a7", "note-merge", "pending", "prod", "2026-11-19T23:45:00.000Z", { summary: 7, verifier: "odd", payload: null }),
+    "{ not json",
+    "",
+  ].join("\n"), "utf8");
+  for (const [quarter, files] of [["2026-Q3", ["notes.jsonl", "acks.jsonl"]], ["2026-Q2", ["flags.jsonl"]], ["junk", ["x.jsonl"]]]) {
+    await mkdir(path.join(memory, "archive", quarter), { recursive: true });
+    for (const name of files) await writeFile(path.join(memory, "archive", quarter, name), "{}\n", "utf8");
+  }
+
+  const decision = (id, day, environment, more = {}) => JSON.stringify({ id, at: `2026-11-${day}T09:00:00.000Z`, topic: "infra", title: `Title of ${id}`, decision: `Decision of ${id}`, because: `Reason of ${id}`, environment, ...more });
+  await writeFile(path.join(memory, "decisions.jsonl"), `${[
+    decision("DEC-2026-001", "01", "", { title: `A rule for all ${XSS}` }),
+    decision("DEC-2026-002", "02", "prod", { status: "temporary", revisit_by: "2026-11-20", decision: `Keep the prod override ${AWS_KEY}` }),
+    decision("DEC-2026-003", "03", "stg", { status: "temporary", revisit_by: "2026-12-30" }),
+    decision("DEC-2026-004", "04", "stg"),
+    decision("DEC-2026-005", "05", "stg", { supersedes: "DEC-2026-004" }),
+  ].join("\n")}\n`, "utf8");
+
+  await recordIncident(memory, { id: "inc_prod-001", environment: "prod", at: "2026-11-10T08:00:00.000Z", root_cause: "A full disk on broker 2 stopped the log cleaner.", resources: ["Kafka/prod-kafka"] }, { now: NOW });
+  const episode = (id, at, more = {}) => JSON.stringify({ id, at, environment: "stg", cluster: "", started_at: "", resolved_at: "", finding_keys: [], resources: [], symptoms: [], root_cause: "A plain cause.", ruled_out: [], decision_ids: [], gitops_refs: [], verified_checks: [], correlation_ids: [], ...more });
+  const month = path.join(memory, "incidents", "2026-11");
+  await writeFile(path.join(month, "inc_stg-xss.json"), episode("inc_stg-xss", "2026-11-12T08:00:00.000Z", { root_cause: `A bad rollout ${XSS} ${API_KEY}`, finding_keys: [`Pod/x|Pod|${XSS}`] }), "utf8");
+  await writeFile(path.join(month, "inc_stg-xss.md"), `# inc_stg-xss\n\n${XSS}\n\nIt printed ${API_KEY} once.\n`, "utf8");
+  await mkdir(path.join(memory, "incidents", "2026-10"), { recursive: true });
+  await writeFile(path.join(memory, "incidents", "2026-10", "inc_stg-bare.json"), episode("inc_stg-bare", "2026-10-05T08:00:00.000Z"), "utf8");
+  await symlink(path.join(dir, "secret.md"), path.join(month, "inc_link.md"));
+  await writeFile(path.join(month, "inc_big.md"), "y".repeat(270_000), "utf8");
+
+  const failures = path.join(paths.outboxPath, "failures");
+  const written = await writeFailurePacket({ collector: "registry", check: "subjects-shape", message: "The subjects list was an object.", hint: "Compare it with the registry fixture.", environment: "prod", status: 200 }, { outbox: paths.outboxPath, env: {} });
+  await writeFile(path.join(failures, "stg-raw.json"), JSON.stringify({ collector: "connect", class: "CONTRACT_VIOLATION", check: "connectors-shape", hint: `Look at ${XSS}`, message: `The reply held ${GH_TOKEN}`, environment: "stg", status: 500, inputs: {} }), "utf8");
+  await writeFile(path.join(failures, "stg-raw.md"), `# Failure packet\n\n${XSS}\n\nThe reply held ${GH_TOKEN}\n`, "utf8");
+  await writeFile(path.join(failures, "global.json"), JSON.stringify({ collector: "k8s", class: "CONTRACT_VIOLATION", check: "pods-shape", hint: "A packet for no environment.", message: "", environment: "" }), "utf8");
+  await writeFile(path.join(failures, "broken.json"), "{ nope", "utf8");
+  await writeFile(path.join(failures, "list.json"), "[]", "utf8");
+  await writeFile(path.join(failures, "big.json"), JSON.stringify({ check: "too-big-check", message: "y".repeat(270_000) }), "utf8");
+  await writeFile(path.join(dir, "outside.json"), JSON.stringify({ check: "outside-check", environment: "" }), "utf8");
+  await symlink(path.join(dir, "outside.json"), path.join(failures, "link.json"));
+  await symlink(path.join(dir, "secret.md"), path.join(failures, "link.md"));
+  await mkdir(path.join(failures, "folder.md"));
+  await writeFile(path.join(failures, "big.md"), "y".repeat(270_000), "utf8");
+  // A packet carries no time, so the page orders them by when the file was written.
+  for (const [file, day] of [[written.jsonPath, 26], [path.join(failures, "stg-raw.json"), 25], [path.join(failures, "global.json"), 24]]) {
+    await utimes(file, new Date(`2026-11-${day}T08:00:00.000Z`), new Date(`2026-11-${day}T08:00:00.000Z`));
+  }
+  return { packet: path.basename(written.jsonPath, ".json"), packetClass: written.packet.class };
+}
+
+test("the page shows the dream inbox with its counts and cold archive: a pending item with the command to apply it, a quarantined one without", async () => {
+  const made = await setup();
+  await fillStores(made);
+  await withServer(made.paths, async ({ get }) => {
+    const page = (await get("/knowledge")).text;
+    const section = sectionOf(page, "Dream inbox");
+    assert.match(section, /pending 4 · quarantined 1 · applied 1 · dismissed 1\. Cold archive: 2026-Q3 \(2 files\), 2026-Q2 \(1 file\)\. <code>node src\/cli\.mjs memory dream review<\/code>/);
+    assert.equal(section.includes("junk"), false, "only a folder named as a quarter is counted");
+
+    const pending = rowOf(section, "drm_aaaaaaaaaaa1");
+    assert.match(pending, /<span class="badge badge-ok">pending<\/span>/);
+    assert.match(pending, /<code>node src\/cli\.mjs memory dream apply drm_aaaaaaaaaaa1<\/code>\. The page never applies a dream candidate\./);
+    assert.match(pending, /data-act="dream-dismiss" data-id="drm_aaaaaaaaaaa1"/);
+    assert.match(pending, /<span class="badge badge-unknown">prod<\/span>/);
+
+    // An episode needs a cause from a person, and a temporary decision may take a new one.
+    assert.match(rowOf(section, "drm_ccccccccccc3"), /memory dream apply drm_ccccccccccc3 --root-cause &quot;\.\.\.&quot;<\/code>\. The page never applies a dream candidate\. It needs <code>--root-cause<\/code>/);
+    assert.match(rowOf(section, "drm_ddddddddddd4"), /memory dream apply drm_ddddddddddd4<\/code>\.[^<]*Add <code>--decision &quot;\.\.\.&quot; --because &quot;\.\.\.&quot;<\/code>/);
+
+    const quarantined = rowOf(section, "drm_bbbbbbbbbbb2");
+    assert.match(quarantined, /<span class="badge badge-warn"[^>]*>quarantined<\/span>/);
+    assert.match(quarantined, /<div class="kb-bad">verifier: block; codes ksre:violation-category\/unsupported-claim; rules verifier:rule\/&lt;b&gt;dream&lt;\/b&gt;-unverifiable-inline<\/div>/);
+    assert.match(quarantined, /data-act="dream-dismiss" data-id="drm_bbbbbbbbbbb2"/);
+    assert.equal(quarantined.includes("memory dream apply"), false, "a quarantined item gets no command to apply it");
+
+    // What is applied or dismissed is counted, not listed. Newest first. A row with odd fields is still a row.
+    assert.equal(page.includes("drm_eeeeeeeeeee5") || page.includes("drm_fffffffffff6"), false);
+    assert.ok(section.indexOf("drm_aaaaaaaaaaa1") < section.indexOf("drm_bbbbbbbbbbb2") && section.indexOf("drm_bbbbbbbbbbb2") < section.indexOf("drm_ccccccccccc3"));
+    assert.match(rowOf(section, "drm_0000000000a7"), /memory dream apply drm_0000000000a7<\/code>/);
+    // Nothing on the page applies one.
+    assert.equal(/dream-apply/.test(page), false);
+
+    const prod = sectionOf((await get("/knowledge?environment=prod")).text, "Dream inbox");
+    for (const id of ["drm_aaaaaaaaaaa1", "drm_ddddddddddd4"]) assert.equal(prod.includes(id), true, id);
+    for (const id of ["drm_bbbbbbbbbbb2", "drm_ccccccccccc3"]) assert.equal(prod.includes(id), false, id);
+    assert.match(prod, /pending 4 · quarantined 1 · applied 1 · dismissed 1\./, "the counts are of every environment, like the note counts");
+    const stg = sectionOf((await get("/knowledge?environment=stg")).text, "Dream inbox");
+    for (const id of ["drm_bbbbbbbbbbb2", "drm_ccccccccccc3"]) assert.equal(stg.includes(id), true, id);
+    for (const id of ["drm_aaaaaaaaaaa1", "drm_ddddddddddd4", "drm_0000000000a7"]) assert.equal(stg.includes(id), false, id);
+  });
+});
+
+test("the page shows decisions in force with the overdue ones marked, confirmed incidents and failure packets, each for the environment asked for", async () => {
+  const made = await setup();
+  const { packet, packetClass } = await fillStores(made);
+  await withServer(made.paths, async ({ get }) => {
+    const page = (await get("/knowledge")).text;
+
+    const decisions = sectionOf(page, "Decisions");
+    assert.match(rowOf(decisions, "DEC-2026-002"), /<span class="badge badge-warn"[^>]*>overdue<\/span><\/td>\s*<td>2026-11-20<\/td>/);
+    assert.match(rowOf(decisions, "DEC-2026-003"), /<span class="badge badge-ok">temporary<\/span><\/td>\s*<td>2026-12-30<\/td>/);
+    const everyone = rowOf(decisions, "DEC-2026-001");
+    assert.match(everyone, /<td>infra<\/td>\s*<td><span class="dim">all<\/span><\/td>\s*<td><span class="badge badge-ok">active<\/span><\/td>\s*<td><span class="dim">none<\/span><\/td>/);
+    assert.match(everyone, /<div>Decision of DEC-2026-001<\/div><div class="dim">because Reason of DEC-2026-001<\/div>/);
+    assert.equal(decisions.includes("DEC-2026-004"), false, "a superseded decision is not in force");
+    assert.match(decisions, /1 superseded or reverted not shown\./);
+    assert.ok(decisions.indexOf("DEC-2026-005") < decisions.indexOf("DEC-2026-001"), "newest first");
+
+    const incidents = sectionOf(page, "Confirmed incidents");
+    const confirmed = rowOf(incidents, "inc_prod-001");
+    assert.match(confirmed, /<a href="\/knowledge\/file\?kind=incidents&amp;path=inc_prod-001\.md">inc_prod-001<\/a><div class="dim">2026-11-10<\/div>/);
+    assert.match(confirmed, /A full disk on broker 2 stopped the log cleaner\./);
+    assert.match(confirmed, /<span class="dim">resources:<\/span> <code>Kafka\/prod-kafka<\/code>/);
+    assert.match(rowOf(incidents, "inc_stg-bare"), /<code>inc_stg-bare<\/code>/, "an episode with no Markdown is named, not linked");
+    assert.equal(rowOf(incidents, "inc_stg-bare").includes("<a "), false);
+    assert.ok(incidents.indexOf("inc_stg-xss") < incidents.indexOf("inc_prod-001") && incidents.indexOf("inc_prod-001") < incidents.indexOf("inc_stg-bare"), "newest first");
+
+    const packets = sectionOf(page, "Failure packets");
+    const first = rowOf(packets, "subjects-shape");
+    assert.equal(first.includes(`<a href="/knowledge/file?kind=failures&amp;path=${packet}.md">${packet}</a><div class="dim">2026-11-26 08:00</div>`), true);
+    assert.equal(first.includes(`<span class="badge badge-warn">${packetClass}</span>`), true);
+    assert.match(first, /subjects-shape<div class="dim">registry · HTTP 200<\/div>/);
+    assert.match(first, /Compare it with the registry fixture\.<div class="dim">The subjects list was an object\.<\/div>/);
+    assert.match(rowOf(packets, "connectors-shape"), /kind=failures&amp;path=stg-raw\.md">stg-raw<\/a>/);
+    assert.match(rowOf(packets, "pods-shape"), /<code>global<\/code>/, "a packet with no Markdown is named, not linked");
+    assert.ok(packets.indexOf("subjects-shape") < packets.indexOf("connectors-shape") && packets.indexOf("connectors-shape") < packets.indexOf("pods-shape"), "newest first");
+    for (const absent of ["outside-check", "too-big-check", ">broken<", ">list<", ">link<", ">big<"]) assert.equal(packets.includes(absent), false, `${absent}: a link, a big file and what is not a packet are passed over`);
+
+    const prod = (await get("/knowledge?environment=prod")).text;
+    const stg = (await get("/knowledge?environment=stg")).text;
+    const has = (text, title, present, absent) => {
+      const section = sectionOf(text, title);
+      for (const item of present) assert.equal(section.includes(item), true, `${title}: ${item} is shown`);
+      for (const item of absent) assert.equal(section.includes(item), false, `${title}: ${item} is left out`);
+    };
+    has(prod, "Decisions", ["DEC-2026-001", "DEC-2026-002", "Decisions in force for prod"], ["DEC-2026-003", "DEC-2026-005"]);
+    has(stg, "Decisions", ["DEC-2026-001", "DEC-2026-003", "DEC-2026-005"], ["DEC-2026-002"]);
+    has(prod, "Confirmed incidents", ["inc_prod-001"], ["inc_stg-xss", "inc_stg-bare"]);
+    has(stg, "Confirmed incidents", ["inc_stg-xss", "inc_stg-bare"], ["inc_prod-001"]);
+    has(prod, "Failure packets", ["subjects-shape", "pods-shape"], ["connectors-shape"]);
+    has(stg, "Failure packets", ["connectors-shape", "pods-shape"], ["subjects-shape"]);
+  });
+});
+
+test("what a store holds cannot become markup, and a token in it is never shown", async () => {
+  const made = await setup();
+  await fillStores(made);
+  await withServer(made.paths, async ({ get }) => {
+    for (const route of ["/knowledge", "/knowledge?environment=prod", "/knowledge?environment=stg", "/knowledge?state=all"]) {
+      const page = (await get(route)).text;
+      assert.equal(page.includes(XSS), false, route);
+      for (const secret of SECRETS) assert.equal(page.includes(secret), false, `${route}: no token`);
+    }
+    const page = (await get("/knowledge")).text;
+    for (const title of ["Dream inbox", "Decisions", "Confirmed incidents", "Failure packets"]) {
+      const section = sectionOf(page, title);
+      assert.equal(section.includes(XSS_ESCAPED), true, `${title}: shown as text`);
+      assert.equal(section.includes("[redacted]"), true, `${title}: the token is cut`);
+    }
+    assert.match(rowOf(page, "drm_aaaaaaaaaaa1"), /Retire the prod note &lt;script&gt;alert\(1\)&lt;\/script&gt; \[redacted\]/);
+    assert.match(rowOf(page, "DEC-2026-002"), /Keep the prod override \[redacted\]/);
+    assert.match(rowOf(page, "inc_stg-xss"), /A bad rollout &lt;script&gt;alert\(1\)&lt;\/script&gt; \[redacted\]/);
+    assert.match(rowOf(page, "connectors-shape"), /Look at &lt;script&gt;alert\(1\)&lt;\/script&gt;<div class="dim">The reply held \[redacted\]<\/div>/);
+
+    for (const route of ["/knowledge/file?kind=incidents&path=inc_stg-xss.md", "/knowledge/file?kind=failures&path=stg-raw.md"]) {
+      const file = await get(route);
+      assert.equal(file.status, 200, route);
+      assert.equal(file.text.includes(XSS), false, route);
+      assert.equal(file.text.includes(XSS_ESCAPED), true, route);
+      for (const secret of SECRETS) assert.equal(file.text.includes(secret), false, `${route}: no token`);
+      assert.match(file.text, /\[redacted\]/, route);
+    }
+  });
+});
+
+test("the page and the reader hold up with empty stores, with no outbox, and with what an older caller passes", async () => {
+  const made = await setup();
+  await withServer(made.paths, async ({ get }) => {
+    const page = (await get("/knowledge")).text;
+    assert.match(page, /pending 0 · quarantined 0 · applied 0 · dismissed 0\. Cold archive: nothing archived yet\./);
+    assert.match(page, /Nothing waits for review\./);
+    assert.match(page, /No decisions in force\./);
+    assert.match(page, /No confirmed incidents\./);
+    assert.match(page, /No failure packets\./);
+    assert.match((await get("/knowledge?environment=stg")).text, /No failure packets for stg\./);
+  });
+  const data = await collectKnowledge({ memoryPath: path.join(made.dir, "no-such-memory"), outboxPath: "", environments: ["stg"], now: NOW });
+  assert.deepEqual([data.dreamInbox, data.coldArchive, data.decisions, data.incidents, data.failurePackets], [[], [], [], [], []]);
+  assert.deepEqual(data.dreamCounts, { pending: 0, quarantined: 0, applied: 0, dismissed: 0 });
+  assert.deepEqual([data.dreamHidden, data.decisionsHidden, data.decisionsClosed, data.incidentsHidden, data.failuresHidden], [0, 0, 0, 0, 0]);
+  for (const key of ["dreamCounts", "dreamInbox", "coldArchive", "decisions", "incidents", "failurePackets"]) delete data[key];
+  assert.match(renderKnowledgePage(data, { style: "", now: NOW }), /<h2>Failure packets<\/h2>/);
+});
+
+test("an incident or failure packet file is shown only by its own name, as a regular file inside its folder", async () => {
+  const made = await setup();
+  const { packet } = await fillStores(made);
+  const { paths } = made;
+  await withServer(paths, async ({ get }) => {
+    const incident = await get("/knowledge/file?kind=incidents&path=inc_prod-001.md");
+    assert.equal(incident.status, 200);
+    assert.match(incident.text, /<title>Incident inc_prod-001<\/title>/);
+    assert.match(incident.text, /A full disk on broker 2 stopped the log cleaner\./);
+    const failure = await get(`/knowledge/file?kind=failures&path=${packet}.md`);
+    assert.equal(failure.status, 200);
+    assert.equal(failure.text.includes(`<title>Failure packet ${packet}</title>`), true);
+    assert.match(failure.text, /- Check: subjects-shape/);
+
+    for (const [route, status] of [
+      ["/knowledge/file?kind=incidents&path=../secret.md", 400],
+      ["/knowledge/file?kind=incidents&path=inc_..%2F..%2Fsecret.md", 400],
+      ["/knowledge/file?kind=incidents&path=inc_a..b.md", 400],
+      ["/knowledge/file?kind=incidents&path=%2Fetc%2Fpasswd", 400],
+      ["/knowledge/file?kind=incidents&path=2026-11/inc_prod-001.md", 400],
+      ["/knowledge/file?kind=incidents&path=2026-11%2Finc_prod-001.md", 400],
+      ["/knowledge/file?kind=incidents&path=inc_prod-001.json", 400],
+      ["/knowledge/file?kind=incidents&path=inc_prod-001.md.bak", 400],
+      ["/knowledge/file?kind=incidents&path=prod-001.md", 400],
+      ["/knowledge/file?kind=incidents&path=stg-raw.md", 400],
+      ["/knowledge/file?kind=incidents", 400],
+      ["/knowledge/file?kind=incidents&path=inc_link.md", 400],
+      ["/knowledge/file?kind=incidents&path=inc_big.md", 400],
+      ["/knowledge/file?kind=incidents&path=inc_missing.md", 404],
+      ["/knowledge/file?kind=failures&path=../secret.md", 400],
+      ["/knowledge/file?kind=failures&path=..%2F..%2Fsecret.md", 400],
+      ["/knowledge/file?kind=failures&path=%2Fetc%2Fpasswd", 400],
+      ["/knowledge/file?kind=failures&path=sub/stg-raw.md", 400],
+      ["/knowledge/file?kind=failures&path=stg-raw.json", 400],
+      ["/knowledge/file?kind=failures&path=stg-raw.md.bak", 400],
+      ["/knowledge/file?kind=failures&path=.hidden.md", 400],
+      ["/knowledge/file?kind=failures&path=a..b.md", 400],
+      ["/knowledge/file?kind=failures", 400],
+      ["/knowledge/file?kind=failures&path=link.md", 400],
+      ["/knowledge/file?kind=failures&path=folder.md", 400],
+      ["/knowledge/file?kind=failures&path=big.md", 400],
+      ["/knowledge/file?kind=failures&path=nope.md", 404],
+      ["/knowledge/file?kind=memory&path=agent.md", 400],
+      ["/knowledge/file?kind=archive&path=2026-Q3/notes.jsonl", 400],
+    ]) {
+      const response = await get(route);
+      assert.equal(response.status, status, route);
+      assert.equal(response.text.includes("not for the page"), false, route);
+    }
+  });
+  await assert.rejects(() => readKnowledgeFile({ outboxPath: paths.outboxPath, memoryPath: "", kind: "incidents", rel: "inc_prod-001.md" }), /Memory is not configured/);
+  await assert.rejects(() => readKnowledgeFile({ outboxPath: "", memoryPath: paths.memoryPath, kind: "failures", rel: "stg-raw.md" }), /no outbox/);
+  await assert.rejects(() => readKnowledgeFile({ outboxPath: "", memoryPath: paths.memoryPath, kind: "journal", rel: "2026-11-26/brief.md" }), /no outbox/);
+  await assert.rejects(() => readKnowledgeFile({ outboxPath: "", memoryPath: "", kind: "reports", rel: "x.md" }), (error) => error.status === 400);
+  // An incident file is read with no outbox, and a failure packet with no memory.
+  assert.match((await readKnowledgeFile({ outboxPath: "", memoryPath: paths.memoryPath, kind: "incidents", rel: "inc_prod-001.md" })).markdown, /# inc_prod-001/);
+  assert.match((await readKnowledgeFile({ outboxPath: paths.outboxPath, memoryPath: "", kind: "failures", rel: "stg-raw.md" })).title, /^Failure packet stg-raw$/);
+});
+
+test("a dream candidate is dismissed from the page and never applied: off with Knowledge, only for the page itself, and only by a real id", async () => {
+  const off = await setup({ knowledge: false });
+  await fillStores(off);
+  const inbox = (paths) => readFile(path.join(paths.memoryPath, "dream-inbox.jsonl"), "utf8");
+  const untouched = await inbox(off.paths);
+  await withServer(off.paths, async ({ post }) => {
+    const response = await post("/api/dream-dismiss", { id: "drm_aaaaaaaaaaa1" });
+    assert.equal(response.status, 404);
+    assert.match(response.body.reason, /Knowledge is off/);
+  });
+  assert.equal(await inbox(off.paths), untouched);
+
+  const made = await setup();
+  await fillStores(made);
+  const { paths } = made;
+  await withServer(paths, async ({ post, get, port }) => {
+    assert.equal((await post("/api/dream-dismiss", { id: "drm_aaaaaaaaaaa1" }, { origin: "https://evil.example" })).status, 403);
+    const foreignHost = await new Promise((resolve, reject) => {
+      const request = http.request({ host: "127.0.0.1", port, path: "/api/dream-dismiss", method: "POST", headers: { host: "evil.example", "content-type": "application/json" } }, (response) => { response.resume(); resolve(response.statusCode); });
+      request.on("error", reject);
+      request.end(JSON.stringify({ id: "drm_aaaaaaaaaaa1" }));
+    });
+    assert.equal(foreignHost, 403);
+
+    const bad = async (body, pattern) => { const r = await post("/api/dream-dismiss", body); assert.equal(r.status, 400, JSON.stringify(body)); assert.equal(r.body.ok, false); assert.match(r.body.reason, pattern, JSON.stringify(body)); };
+    await bad({}, /named by its id/);
+    await bad({ id: 5 }, /named by its id/);
+    await bad({ id: "" }, /named by its id/);
+    await bad({ id: "d".repeat(65) }, /named by its id/);
+    await bad({ id: "../dream-inbox" }, /./);
+    await bad({ id: "drm_999999999999" }, /No dream item/);
+    await bad({ id: "drm_eeeeeeeeeee5" }, /is applied/);
+    assert.equal(await inbox(paths), untouched, "nothing was written by a refused request");
+
+    // There is no route that applies one.
+    const apply = await fetch(`http://127.0.0.1:${port}/api/dream-apply`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ id: "drm_aaaaaaaaaaa1" }) });
+    assert.equal(apply.status, 404);
+    assert.equal(await inbox(paths), untouched);
+
+    const done = await post("/api/dream-dismiss", { id: "drm_aaaaaaaaaaa1", reason: `not needed ${GH_TOKEN}` }, { origin: `http://127.0.0.1:${port}` });
+    assert.equal(done.status, 200, JSON.stringify(done.body));
+    assert.deepEqual(done.body, { ok: true, id: "drm_aaaaaaaaaaa1", status: "dismissed" });
+    const item = (await readDreamInbox(paths.memoryPath)).find((row) => row.id === "drm_aaaaaaaaaaa1");
+    assert.deepEqual([item.status, item.dismissedAt, item.reason], ["dismissed", NOW.toISOString(), "not needed [redacted]"]);
+    // A quarantined one is dismissed the same way, with no reason.
+    assert.equal((await post("/api/dream-dismiss", { id: "drm_bbbbbbbbbbb2" })).status, 200);
+    await bad({ id: "drm_aaaaaaaaaaa1" }, /is dismissed/);
+
+    const page = (await get("/knowledge")).text;
+    assert.match(page, /pending 3 · quarantined 0 · applied 1 · dismissed 3\./);
+    assert.equal(page.includes("drm_aaaaaaaaaaa1") || page.includes("drm_bbbbbbbbbbb2"), false);
+    assert.equal(page.includes("drm_ccccccccccc3"), true);
+
+    const script = [...page.matchAll(/<script>([\s\S]*?)<\/script>/g)].map((m) => m[1]).join("\n");
+    new Function(script);
+    for (const needle of ['act === "dream-dismiss"', '"/api/dream-dismiss"', "if (reason === null) return;"]) assert.equal(script.includes(needle), true, needle);
+    assert.equal(script.includes("dream-apply"), false);
+  });
 });

@@ -46,6 +46,7 @@ import { loadFeatures } from "./features.mjs";
 import { exportBrief, exportJournalBrief } from "./briefs.mjs";
 import { AUTO_BRIEF_CHOICES, autoBriefLabel, autoBriefStatus, autoBriefStep, loadAutoBriefDefault, normalizeInterval, startAutoBrief, writeAutoBrief } from "./auto-brief.mjs";
 import { collectKnowledge, readKnowledgeFile, renderKnowledgePage } from "./knowledge-page.mjs";
+import { dismissDreamItem } from "./memory-dream.mjs";
 import { FRIENDLY_STYLE } from "./style.mjs";
 import { loopProblems } from "./loops.mjs";
 import { hasChecks, readStateBrief, STATE_BRIEF_SYSTEM_PROMPT, stateFingerprint, statePacket, writeStateBrief } from "./state-brief.mjs";
@@ -870,7 +871,7 @@ function featuresPathFor(paths) {
 
 // The routes that belong to the Knowledge feature. With it off they answer 404 and do nothing.
 const NOTE_ROUTES = new Set(["/api/note-archive", "/api/note-restore", "/api/note-promote"]);
-const KNOWLEDGE_ROUTES = new Set(["/api/note-archive", "/api/note-restore", "/api/note-promote", "/api/note", "/api/dismiss", "/api/curate", "/api/suggest-note", "/api/digest", "/api/tidy-notes", "/api/tidy-apply"]);
+const KNOWLEDGE_ROUTES = new Set(["/api/note-archive", "/api/note-restore", "/api/note-promote", "/api/note", "/api/dismiss", "/api/dream-dismiss", "/api/curate", "/api/suggest-note", "/api/digest", "/api/tidy-notes", "/api/tidy-apply"]);
 
 // The briefing on the environments' state, kept beside the other state files, and
 // whether the checks still say what it was written from.
@@ -2789,7 +2790,7 @@ export function createDashboardServer(options) {
         }
         try {
           if (url.pathname === "/knowledge/file") {
-            const file = await readKnowledgeFile({ outboxPath: paths.outboxPath, kind: url.searchParams.get("kind"), rel: url.searchParams.get("path") });
+            const file = await readKnowledgeFile({ outboxPath: paths.outboxPath, memoryPath: paths.memoryPath, kind: url.searchParams.get("kind"), rel: url.searchParams.get("path") });
             res.writeHead(200, { "content-type": "text/html; charset=utf-8", "cache-control": "no-store", "x-content-type-options": "nosniff" });
             res.end(renderReportPage(file.title, file.markdown));
             return;
@@ -3301,6 +3302,29 @@ export function createDashboardServer(options) {
           const result = await dismissFlag(paths.memoryPath, body.id, { now: options.now?.() ?? new Date() });
           res.writeHead(200, { "content-type": "application/json" });
           res.end(JSON.stringify({ ok: true, id: result.id, status: result.status }));
+        } catch (error) {
+          res.writeHead(400, { "content-type": "application/json" });
+          res.end(JSON.stringify({ ok: false, reason: error.message || "could not dismiss" }));
+        }
+        return;
+      }
+      // A dream candidate is closed from the page. It is never applied from it: applying writes
+      // canonical memory, so that stays with `memory dream apply` and there is no route for it.
+      if (req.method === "POST" && url.pathname === "/api/dream-dismiss") {
+        let body;
+        try {
+          body = await readJsonBody(req, MAX_BODY_BYTES);
+        } catch (error) {
+          res.writeHead(error.status ?? 400, { "content-type": "application/json" });
+          res.end(JSON.stringify({ ok: false, reason: error.message }));
+          return;
+        }
+        try {
+          if (!paths.memoryPath) throw new Error("Memory is not configured.");
+          if (!(typeof body?.id === "string" && body.id.length > 0 && body.id.length <= 64)) throw new Error("A dream item is named by its id.");
+          const result = await dismissDreamItem(paths.memoryPath, body.id, { reason: String(body.reason ?? "").slice(0, 300), now: options.now?.() ?? new Date() });
+          res.writeHead(200, { "content-type": "application/json" });
+          res.end(JSON.stringify({ ok: true, id: result.id, status: "dismissed" }));
         } catch (error) {
           res.writeHead(400, { "content-type": "application/json" });
           res.end(JSON.stringify({ ok: false, reason: error.message || "could not dismiss" }));
