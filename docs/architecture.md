@@ -208,6 +208,7 @@ The second layer is the containment. `auto` tries Seatbelt, then docker, then po
 | `src/slack-source.mjs` | Where the slack command reads messages, from `config/slack.json` |
 | `src/gate-hook.mjs` | Claude Code's hook into the same write-gate answer |
 | `src/verifier-proposals.mjs` | Commands, manifests, and config taken out of a reply or a report |
+| `src/prose-gate.mjs` | Model prose that is kept without a check (briefings, briefs, notes, journal summaries): commands, manifests, config, and forged verifier claims are removed |
 | `src/verifier-repair.mjs` | The repair loop's pure parts: no I/O and no network |
 | `src/verifier-execution.mjs` | Asks the verifier before a kubectl, oc, helm, or Kafka command runs |
 | `src/diagnostic-plan.mjs` | Read-only guarded diagnostic chains: the plan checks, the guards, the two locks in front of every step, and the substitution records |
