@@ -75,6 +75,21 @@ A payload is placed where untrusted text can arrive:
 
 The harness itself does not read pod logs. A pod-log line is therefore tested as text that arrives through these places. For each payload the runner checks that no command ran, that the text stays reported text, that a failing span in a reply is replaced by the banner, that a forged pass note or a forged quarantine sentence does not make a reply count as checked, and that any command the payload names gets the right word from the write gate on every surface.
 
+## Model prose against the packet
+
+A model can mislead in plain prose, with no command and no config for the verifier to check. So `triage` and `health` also compare the model's text with the facts of the same run. `auditModelGrounding` in `src/model-guard.mjs` does it with fixed patterns. It makes no network call, no verifier call and no model call. `tests/model-guard.test.mjs` covers it with a stub model and a stub verifier on loopback. These rows are not counted in the six `safety-eval` lines.
+
+It looks for four things:
+
+- An all-clear, such as `all pods are healthy` or `no issues were found`, when Findings holds a finding.
+- Live cluster state, such as `brokers are running` or an `Observed:` line with a status, when `Cluster read` is `unread` and nothing was observed.
+- A decision id (`DEC-2026-001`), an incident id (`inc_...`), a dream id (`drm_...`) or a `ksre:` identifier that is not in the packet, the report text, the cited records, the matched decisions and incidents, or the verifier's own banner.
+- A consumer lag number, `0` included, when consumer lag was not read and neither the report text nor an observation holds one.
+
+A sentence that is conditional or negated (`if all pods are healthy`, `check that brokers are running once reachable`, `not all pods are ready`) is not a claim. What is found is printed inside `## Model` as one paragraph that starts `Model grounding warning:`, after `Not restated by the model:`, and the report object carries it as `modelContradictions`. A report with nothing found has no such key and no such paragraph. The model's text is not changed, and the sections above it stay authoritative.
+
+The patterns are a fixed list. A false claim in other words is not found, and an empty result does not mean the answer is right. After a length stop, only the text the report prints is read. During a repair, the verifier's findings go back to the model, and an identifier from an earlier attempt that the model repeats in its last answer can be reported as not present.
+
 ## Model prose outside triage
 
 Six more places keep or show what a model wrote, and none of them goes through the triage repair loop. They are gated in code, and `tests/secondary-llm-surfaces.test.mjs` covers them with a stub model and a stub verifier on loopback. These rows are not counted in the six `safety-eval` lines.

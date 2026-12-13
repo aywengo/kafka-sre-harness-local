@@ -10,7 +10,8 @@ import { summarizeWithRepair, TRIAGE_SYSTEM_PROMPT } from "./llm.mjs";
 import { findingKey, resourceLabel } from "./findings.mjs";
 import { matchPastIncidents } from "./incidents-memory.mjs";
 import { appendFlag, matchActiveDecisions } from "./memory.mjs";
-import { classifyPlaybook, findingsFrom, renderReport } from "./report.mjs";
+import { auditModelGrounding } from "./model-guard.mjs";
+import { classifyPlaybook, findingsFrom, renderReport, shownModelText } from "./report.mjs";
 import { applyVerifierToReport, reviewVisibleText } from "./verifier-proposals.mjs";
 import { requireMaxRetries } from "./verifier-repair.mjs";
 import { resolveTimeout } from "./verifier.mjs";
@@ -281,6 +282,27 @@ export async function triage(incident, options) {
       resources: findings.map((line) => resourceLabel(line)),
     });
     if (past.length) report.pastIncidents = past;
+  }
+  // The model's prose against the facts above: a deterministic read, no call.
+  // The key is only set when something was found, so a clean report is unchanged.
+  if (model.used) {
+    const contradictions = auditModelGrounding({
+      clusterRead,
+      playbook,
+      observed,
+      findings,
+      gaps,
+      text,
+      packet,
+      cited: report.cited,
+      abstentions: report.abstentions,
+      rootCauses: report.rootCauses,
+      observedCollectors: report.observedCollectors,
+      activeDecisions: report.activeDecisions,
+      pastIncidents: report.pastIncidents,
+      verifier: report.verifier,
+    }, shownModelText(model));
+    if (contradictions.length > 0) report.modelContradictions = contradictions;
   }
   report.markdown = renderReport(report);
   return report;

@@ -50,6 +50,7 @@ import "./memory-dream.test.mjs";
 import "./memory-recall.test.mjs";
 import "./memory-verifier.test.mjs";
 import "./memory-verifier-pinned.test.mjs";
+import "./model-guard.test.mjs";
 import "./models.test.mjs";
 import "./notes.test.mjs";
 import "./opencode-boundary.test.mjs";
