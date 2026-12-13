@@ -2,7 +2,7 @@
 
 How the harness stores operational memory, decision records, action journals, daily summaries, and safety audit records on the local machine. Everything here stays under gitignored folders (`memory/`, `outbox/`, `.state/`, `runbooks/`) and runs offline by default.
 
-The `v0.2.0` memory work tracked in [issue #20](https://github.com/aywengo/kafka-sre-harness-local/issues/20) is shipped on main: operational decisions, the linked action journal, the journal timeline, incident episodes, the env-scoped memory brief, verifier-gated skill promotion, and rebuildable `memory recall`. `expires_at` is still later. [Offline consolidation](#offline-consolidation-verified-sre-dreaming-v030--29) (`memory dream`) ships in `v0.3.0`.
+The `v0.2.0` memory work tracked in [issue #20](https://github.com/aywengo/kafka-sre-harness-local/issues/20) is shipped on main: operational decisions, the linked action journal, the journal timeline, incident episodes, the env-scoped memory brief, verifier-gated skill promotion, and rebuildable `memory recall`. `expires_at` is still later. `v0.3.0` adds session traces, the cold archive and [offline consolidation](#offline-consolidation-verified-sre-dreaming-v030--29) (`memory dream`), the `diagnose` command with its [live collector bridge](#live-reads-failure-packets-and-rehearsal-v030), failure packets, sandbox rehearsal, and the Knowledge page's view of these stores.
 
 ## What ships (`v0.2.0` and `v0.3.0`) and what is later
 
@@ -18,6 +18,10 @@ The `v0.2.0` memory work tracked in [issue #20](https://github.com/aywengo/kafka
 | Session traces (`v0.3.0`) | Append-only, scrubbed `memory/traces/YYYY-MM/<session>.jsonl`, written by the CLI, Pi and the Claude Code hooks (`src/memory-traces.mjs`). Folders are mode `0700` and files `0600`. | Nothing in this row. |
 | Cold archive (`v0.3.0`) | `memory dream archive` moves acknowledgements, notes and flags that ended more than 90 days ago to `memory/archive/YYYY-QN/`. `memory recall` still searches archived notes and acknowledgements. Decisions and incident episodes are never archived. | Archived flags are not searched by `memory recall`. |
 | Offline consolidation (`v0.3.0`) | `memory dream --env <env>` for one environment: hindsight over traces, actions and linked audit verdicts, a verifier gate on every sentence and candidate, a citation-locked `memory/digests.json` entry, and `memory/dream-inbox.jsonl` for `memory dream review`, `memory dream apply` and `memory dream dismiss` (`src/memory-dream.mjs`). | Nothing in this row. |
+| Guarded reads and the collector bridge (`v0.3.0`) | `diagnose --cluster <env>` runs one read-only chain with no model and records one `diagnose` action row and one `diagnostic-plan` trace line. `triage --cite` and `health --cite` take `--diagnose-file <file.json>` and count the collectors whose receipt in that file exited 0 as observed. | A collector with no single `kubectl get` read stays unmapped. |
+| Failure packets (`v0.3.0`) | A read that ends as `CONTRACT_VIOLATION` writes a scrubbed JSON and Markdown packet to `outbox/failures/` and one `gap` flag that points at it (`src/failure-classifier.mjs`). | Nothing in this row. |
+| Sandbox rehearsal (`v0.3.0`) | `sandbox run` gives the command its own workdir: `memory/`, `outbox/` and `.state/` are under it, delivery is refused, and every environment is `read-only`. See [Sandbox](sandbox.md). | Nothing in this row. |
+| Knowledge page (`v0.3.0`) | With the Knowledge beta on, `/knowledge` lists the dream inbox, the decisions in force, the confirmed incidents and the failure packets. Its one write to these stores is Dismiss on a dream item. | No route applies a dream item. |
 | Concurrent writes | Unique temp filenames (`pid` + UUID) and `withMemoryLock` for dashboard, tick, and CLI memory writes. The audit log stays outside that lock. | Nothing in this row. |
 
 ## Why SRE memory needs four layers
@@ -76,15 +80,17 @@ flowchart TD
     cli --> gate
     chat --> gate
     gate -->|"enums, safeId, SHA-256"| auditlog
-    cli -->|"triage, health, tick, alert"| actions
+    cli -->|"triage, health, tick, alert, propose, diagnose"| actions
     cli -->|"memory decision"| decisions
     cli -->|"ack / unack"| acks
     cli -->|"memory agent / notes"| notes
     cli -->|"memory flag / curate"| flags
     cli -->|"memory incident record"| incidents
     actions -->|"correlation_id and incident_id"| auditlog
-    cli -->|"triage, health, propose, incident"| traces
-    gate -->|"refused, asked, verifier-blocked"| traces
+    cli -->|"triage, health, propose, diagnose, incident"| traces
+    gate -->|"refused, asked, verifier-blocked, repair, plan"| traces
+    cli -->|"contract violation"| failures["outbox/failures/"]
+    failures -->|"gap flag"| flags
 
     acks -->|"memory dream archive"| archive
     notes -->|"memory dream archive"| archive
@@ -137,7 +143,7 @@ flowchart TD
     chat -->|"check and lookup tools"| mcp
 
     classDef built fill:#e0f5ec,stroke:#0e9f6e,color:#0b3d2e
-    class cli,chat,gate,auditlog,actions,decisions,acks,notes,flags,incidents,journal,timeline,overlay,mcp,skills,fts,brief built
+    class cli,chat,gate,auditlog,actions,decisions,acks,notes,flags,incidents,traces,archive,inbox,digests,dream,failures,journal,timeline,overlay,mcp,skills,fts,brief built
 ```
 
 ## Separation of concerns and hygiene matrix
@@ -147,13 +153,17 @@ Every file under `memory/`, `outbox/`, `.state/`, and `runbooks/` is gitignored 
 | Store | Status | Canonical or derived | Mutability | Secret hygiene | What it holds and never holds |
 | --- | --- | --- | --- | --- | --- |
 | `outbox/audit/YYYY-MM.jsonl` | `v0.1.0` (join IDs in `v0.2.0`) | Canonical compliance log | Append-only (`O_APPEND`, `O_NOFOLLOW`, `O_NONBLOCK`, 2000 ms bound), `0700`/`0600` | Closed enums, `safeId`-checked IDs, UTC timestamps, SHA-256 hashes; `guardRecord` drops unsafe lines to minimal record | Holds gate, verifier, risk judge, and proposal verdicts plus ontology/verifier pins. Never holds commands, arguments, manifests, paths, reasons, or free text. See [What it never holds](audit.md#what-it-never-holds). |
-| `memory/actions/YYYY-MM/log.jsonl` | `v0.1.0` (structured join fields in `v0.2.0`) | Canonical operational log | Append-only per UTC month (`actions/index.json` tracks shard counts) | `scrub()` (`scrubText`, 400-char cap) on every string field; `verifier` sub-object accepts only bounded ints and fixed words | Holds `triage`, `health`, `tick`, `gate`, `slack`, `alert`, and `verifier-repair` rows; joined to `outbox/audit/` via `correlation_id` and `incident_id` in `v0.2.0`. Never stores raw incident text or Secrets. |
+| `memory/actions/YYYY-MM/log.jsonl` | `v0.1.0` (structured join fields in `v0.2.0`) | Canonical operational log | Append-only per UTC month (`actions/index.json` tracks shard counts) | `scrub()` (`scrubText`, 400-char cap) on every string field; `verifier` sub-object accepts only bounded ints and fixed words | Holds `triage`, `health`, `tick`, `gate`, `slack`, `alert`, `connect`, `propose`, `diagnose`, and `verifier-repair` rows; joined to `outbox/audit/` via `correlation_id` and `incident_id` in `v0.2.0`. Never stores raw incident text or Secrets. |
 | `memory/decisions.jsonl` | `v0.1.0` (ADR fields in `v0.2.0`) | Canonical decision log | Append-only JSONL; status updates append a new record that `supersedes` the prior `id` | `scrub()` on short fields; `redactSecrets` on free text | Holds confirmed operational choices, rationale, scope, rollback triggers, and review dates. Never stores unconfirmed model guesses. |
 | `memory/acks.jsonl` | `v0.1.0` | Canonical acknowledgement log | Append-only JSONL (`ack` and `unack` rows); expires after 1 to 30 days (default 7) | `scrub()` on `environment`, `by`, `reason`, `label` | Holds operator-acknowledged causes so known issues stop colouring dashboard cards until expiry. Never created by an agent on its own. |
 | `memory/agent.md` and `memory/notes.jsonl` | `v0.1.0` | Canonical working notes | Notes append to `agent.md` (except explicit dashboard Tidy apply); lifecycle events (`archive`, `restore`, `promote`) append to `notes.jsonl` | `redactSecrets()` capped at `MAX_FREE_TEXT` (2000 chars); environment validated by regex | Holds dated working notes (`open`, `expired`, `archived`, `promoted`), optionally scoped to one environment and an `until=YYYY-MM-DD` Warsaw end day. Never stores secrets or unreviewed shell commands. |
 | `memory/flags.jsonl` and `memory/proposals/` | `v0.1.0` (verifier gate in `v0.2.0`) | Canonical skill intake | Flags rewritten on status transitions (`open`, `proposed`, `accepted`, `dismissed`); dismissed proposals move to `proposals/dismissed/` | `scrub()` on titles, `redactSecrets()` up to 2000 chars on details | Holds `gap`, `wrong`, and `skill` flags and draft skill files until operator-approved promotion to `skills/<name>/SKILL.md`. Cannot overwrite `PROTECTED_SKILLS`. |
 | `memory/digests.json` | `v0.1.0` | Derived model cache | Atomic rewrite per environment | `redactSecrets()` + `tidyBriefText()`, 1500-char cap | Holds per-environment model digests tagged with `digestSourceHash` over decisions and notes; ignored as soon as source records change. |
 | `memory/incidents/` | In place | Canonical episodic log | One JSON file and one Markdown file per confirmed incident, replaced together under the memory lock | A text value is stored only when `scrubText` leaves it unchanged. A value that would change, or that is over its length bound, is rejected and is not truncated. | Holds human-confirmed incident episodes (`finding_keys`, `resources`, `root_cause`, `ruled_out`, decision ids, GitOps refs, verified checks, correlation ids). Never written silently by a model. |
+| `memory/traces/YYYY-MM/<session>.jsonl` | `v0.3.0` | Raw material for `memory dream`, not a source of truth | Append-only (`O_APPEND`, `O_NOFOLLOW`, `O_NONBLOCK`, 1000 ms bound), folders `0700`, files `0600`; a line over 8192 bytes or a file over 4 MiB is not written | `scrubText` on `summary`, `ruled_out`, `verified_checks` and `outcome`; closed enums for `source`, `kind`, `gate_action` and `verifier_verdict`; a session id that is not a plain name becomes a hash | Holds one short line for each gated call, verifier block, settled repair, diagnostic plan and CLI run. Never holds a reply, a manifest or a receipt, and nothing reads it to make a decision. |
+| `memory/archive/YYYY-QN/` | `v0.3.0` | Canonical cold store | Written by `memory dream archive` under the memory lock, before the hot file is rewritten; every row has a stable key, so a second run adds nothing | Built only from records that were scrubbed when they were first written | Holds acknowledgements, notes and flags that ended more than 90 days ago. Never holds a decision or an incident episode. |
+| `memory/dream-inbox.jsonl` | `v0.3.0` | Review queue, not canonical memory | Atomic rewrite under the memory lock when items are staged, applied or dismissed | Text that holds a secret shape is dropped before it is stored; text the verifier did not pass is replaced by `[withheld: not verified]` | Holds the candidates of a dream as `pending`, `quarantined`, `applied` or `dismissed`. Nothing in it is in force until a person runs `memory dream apply <id>`. |
+| `outbox/failures/` | `v0.3.0` | Diagnostic packets | One JSON file and one Markdown file for each `CONTRACT_VIOLATION`, named by a hash of the collector, the check and the message, so the same failure rewrites its own packet | `scrubText` on every text field, with a length bound on each, and again on the whole Markdown | Holds the collector, the check, the environment, the inputs, the HTTP status or exit code, the message and a hint for a fixture. Never holds a value that was not scrubbed first. |
 | `.state/memory-index.sqlite` | Shipped `v0.2.0` | Derived lexical index | Incremental when a source file's size or mtime changes; a missing file, a schema bump, or a corrupt database is an atomic rebuild | Indexes only already-scrubbed local files; directory `0700`, file `0600`; the real path stays inside `.state` | Holds the SQLite FTS5 table for `memory recall`. Deleting it loses no source data. |
 | `outbox/journal/YYYY-MM-DD/` | `v0.1.0` (timelines in `v0.2.0`) | Derived daily rollups and timelines | Atomic rewrite when `fingerprint(facts)` changes; frozen after midnight close | Built from scrubbed reports and memory files; never committed | Holds per-environment and all-environment daily Markdown files plus auto-briefs (`briefs/`), and in `v0.2.0` on-demand chronological incident timelines. See [The journal](journal.md). |
 
@@ -327,6 +337,14 @@ Every `v0.2.0` schema addition to `memory/decisions.jsonl`, `memory/actions/YYYY
 - Memory storage, `memory brief`, `journal timeline`, and `memory recall` make zero network calls. Verifier checks in `memory curate`, `memory accept`, and `memory lint` talk to loopback (`127.0.0.1` or `::1`) only.
 - Committed documentation, examples, and tests use generic synthetic names only (`demo`, `stg`, `prod`, `demo-broker-0`, `orders-sink`). Real cluster names, kube contexts, private paths, credentials, and internal notes never enter the repository.
 
+## Live reads, failure packets, and rehearsal (v0.3.0)
+
+Three `v0.3.0` pieces write to these stores without being memory themselves.
+
+- **The live collector bridge.** `node src/cli.mjs diagnose --cluster <env> --symptom <ksre:symptom/...> --json` runs one guarded chain of reads with no model, and every step passes the write gate and the verifier first (see [The diagnose command](pi.md#the-diagnose-command)). Keep the object it prints in a file, and `triage --cite` or `health --cite` with `--diagnose-file <file.json>` counts the collectors whose receipt exited 0 as observed. The list is worked out again from the receipts, for the same environment and namespace. See [Evidence labels](verifier.md#evidence-labels). A run leaves one `diagnose` action row and one `diagnostic-plan` trace line, so a later `memory dream` can reread what was read.
+- **Failure packets.** A read that ends as `CONTRACT_VIOLATION` (unparseable JSON, a missing status field, a truncated list, a named resource that matches nothing) stops, is named under Not checked, and leaves a scrubbed packet in `outbox/failures/` with a `gap` flag in `memory/flags.jsonl` that points at it. See [When a read fails](how-to.md#when-a-read-fails).
+- **Sandbox rehearsal.** `node src/cli.mjs sandbox run -- <command>` points `memory/`, `outbox/` and `.state/` at an ephemeral workdir, so the traces, action rows, packets and dream writes of a rehearsal never reach the real stores. `--offline` also sets `KUBECONFIG=/dev/null`. See [Sandbox](sandbox.md).
+
 ## Offline Consolidation ("Verified SRE Dreaming", v0.3.0 — #29)
 
 Shipped in `v0.3.0` ([issue #29](https://github.com/aywengo/kafka-sre-harness-local/issues/29)). It sits on top of the `v0.2.0` stores and `memory recall`, and it stays offline: it reads local files, asks the loopback verifier, and may ask a model on this machine. It never reads a cluster.
@@ -343,7 +361,14 @@ Verified SRE dreaming is two planes. The cheap plane records and archives withou
 
 ### Stage 0: traces
 
-`src/memory-traces.mjs` appends one scrubbed line for each step worth rereading to `memory/traces/YYYY-MM/<session>.jsonl`. A line holds `at`, `session_id`, `source` (`cli`, `pi`, `claude-code`, `opencode`), `environment`, `correlation_id`, `incident_id`, `kind`, `gate_action`, `verifier_verdict`, `summary`, `ruled_out`, `verified_checks`, and `outcome`. The CLI writes one for `triage`, `health`, a `tick` run, `propose`, and `memory incident record`. Pi writes one for each gated tool call, each verifier block or repair, and each diagnostic plan. The Claude Code hooks write one for a refusal, an ask, a verifier block, and a proposal repair. Traces are raw material for hindsight, not a second source of truth.
+`src/memory-traces.mjs` appends one scrubbed line for each step worth rereading to `memory/traces/YYYY-MM/<session>.jsonl`. A line holds `at`, `session_id`, `source` (`cli`, `pi`, `claude-code`, `opencode`), `environment`, `correlation_id`, `incident_id`, `kind`, `gate_action`, `verifier_verdict`, `summary`, `ruled_out`, `verified_checks`, and `outcome`. The CLI writes one for `triage`, `health`, a `tick` run, `propose`, a `diagnose` run (as kind `diagnostic-plan`), and `memory incident record`. Its session is `cli-YYYY-MM-DD`, the UTC day of the row. Pi writes one for each gated tool call, each verifier block, each settled repair, and each diagnostic plan that started. The Claude Code hooks write one for a refusal, an ask, a verifier block, and a settled proposal repair. Traces are raw material for hindsight, not a second source of truth.
+
+Some rows are short on purpose:
+
+- A plain allowed command that neither the gate nor the verifier had anything to say about leaves no row.
+- A `verifier-repair` row is written when the turn is settled: verified, repaired, withdrawn or failed closed. Its summary is the verdict words and the retry count. Nothing of the reply is in it, and a repair that is still waiting for the model's answer has no row yet.
+- A Pi `diagnostic-plan` row holds the number of steps and the stop reason. It names no environment and lists no check, because the receipts go to the model and the audit records. A plan that was refused before any step (a contract violation, a plan that already ran, more than two plans for one prompt) leaves no row.
+- A `propose` row names the environment and the gate word of the answer, and shares its `correlation_id` with the action row. It carries no `verifier_verdict`, and a proposal is never listed under `verified_checks`.
 
 The folders are mode `0700` and each file `0600`. A file is opened append-only and never through a symlink, a session id cannot leave its month folder, and free text goes through the same scrubber as the action log. A trace that cannot be written changes nothing else and is not reported. The folder is the explicit memory folder, else `KAFKA_SRE_MEMORY`, else `memory/` under `KAFKA_SRE_SANDBOX_WORKDIR`, else `memory/` in the harness. A hook whose audit folder was pointed outside the harness with none of those set writes no trace. `KAFKA_SRE_TRACES=0` turns traces off.
 

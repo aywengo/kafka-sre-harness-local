@@ -22,6 +22,7 @@ Node.js 20 or newer. No npm dependencies.
 - [DGX Spark](docs/dgx-spark.md) — DGX Spark NVFP4 server over SSH loopback for the CLI and dashboard summarizer
 - [FAQ](docs/faq.md)
 - [Architecture](docs/architecture.md)
+- [Memory architecture](docs/memory-architecture.md) — decisions, the action log, session traces, the cold archive, and offline consolidation (`memory dream`)
 - [OpenCode](docs/opencode.md) — the launcher boundary: what it enforces, what it ships untested, what it leaves open
 - [GitOps proposals](docs/gitops.md): `propose` checks a Strimzi or Argo CD manifest and prints it with a diff for a pull request
 - [Audit log](docs/audit.md): the local, append-only record of every gate, verifier and proposal decision
@@ -53,6 +54,8 @@ Pi does not own an inbox. pi-routines only fire inside a live session. pi-tag is
 | `config/clusters.json` | One entry per environment: kube context, Strimzi Kafka, registry, bootstrap, MCP server, and trust (`read-only`, `ask`, or `allow-all`). Gitignored. |
 | `config/schedules.json` | When to check, and which channels may receive the report. Gitignored. |
 | `outbox/` | Markdown reports, and `.eml` drafts when email is listed. Gitignored. |
+| `outbox/failures/` | One scrubbed packet for each read that broke its contract (unparseable JSON, a missing status field, a truncated list). Gitignored. |
+| `memory/` | Decisions, notes, acknowledgements, the action log, incident episodes, session traces (`memory/traces/`), the dream inbox and the cold archive. Gitignored. See [Memory architecture](docs/memory-architecture.md). |
 | `.state/schedules.json` | Last successful run of each schedule. Gitignored. |
 | `.state/verifier-overlay/` | Your `runbooks/` and chosen memory skills, copied for the loopback verifier by `node scripts/verifier-start.mjs`. Gitignored. |
 | `config/verifier.json` | Which memory skills the overlay adds, whether `runbooks/` is in it, and the one switch for the optional risk judge (`riskJudge`, off by default). Optional. Gitignored. |
@@ -140,7 +143,7 @@ Prefer `list_`, `get_`, `describe_`, `export_`, `compare_`, and `check_` tools. 
 
 ## Ollama
 
-The measured local model is `qwen3.8:27b`, thinking off, context 16384. A fine-tune without retrieval did not beat that base model. On a Mac, [oMLX](docs/omlx.md) can serve that same loopback API at `http://127.0.0.1:8000/v1`. The CLI sends no API key, so leave oMLX on loopback with no key.
+The measured local model is `qwen3.8:27b`, thinking off, context 16384. A fine-tune without retrieval did not beat that base model. On a Mac, [oMLX](docs/omlx.md) can serve that same loopback API at `http://127.0.0.1:8000/v1`. The CLI sends an API key only when `LOCAL_LLM_API_KEY` is set, so leave oMLX on loopback with no key.
 
 Start the server with the context the model was measured at, then pull the model:
 
@@ -302,6 +305,10 @@ sandbox build [--backend docker|podman] [--image <name>] [--dry-run]
 
 `memory dream` consolidates one environment's local memory offline: it archives records that ended more than 90 days ago, rereads that environment's session traces and actions, writes a digest in which every sentence cites a record, and stages anything that would change a decision, a note, an incident or a skill in `memory/dream-inbox.jsonl` for `memory dream review`, `memory dream apply` and `memory dream dismiss`. It reads no cluster and applies nothing by itself. See [Memory architecture](docs/memory-architecture.md#offline-consolidation-verified-sre-dreaming-v030--29).
 
-`diagnose` runs one read-only guarded diagnostic chain on one environment, with no model. Give exactly one of `--symptom` (the collectors the verifier names for it), `--runbook` (its Check commands), `--finding` (the runbook that matches the line) and `--plan` (a plan file). Every step passes the write gate and the verifier before it runs, and `--dry-run` prints the plan and runs nothing. See [The diagnose command](docs/pi.md#the-diagnose-command).
+`diagnose` runs one read-only guarded diagnostic chain on one environment, with no model. Give exactly one of `--symptom` (the collectors the verifier names for it), `--runbook` (its Check commands), `--finding` (the runbook that matches the line) and `--plan` (a plan file). Every step passes the write gate and the verifier before it runs, and `--dry-run` prints the plan and runs nothing. Keep the `--json` output of a `--symptom` run in a file, and `triage --cite` or `health --cite` counts its reads as observed with `--diagnose-file <file.json>`. See [The diagnose command](docs/pi.md#the-diagnose-command).
+
+With the Knowledge beta on (`config/dashboard.json`), the dashboard's `/knowledge` page lists the dream inbox, the decisions in force, the confirmed incidents and the failure packets in `outbox/failures/`. It applies nothing: `memory dream apply <id>` stays on the CLI. See [the Knowledge page](docs/how-to.md#the-knowledge-page).
+
+A local summarizer on loopback (oMLX, or a DGX Spark vLLM server behind an SSH tunnel) only restates what these commands wrote. How the two fit together is in [oMLX](docs/omlx.md#use-it-with-the-deterministic-pipeline) and [DGX Spark](docs/dgx-spark.md#use-it-with-the-deterministic-pipeline).
 
 `environments` is an alias of `clusters`. Both default to the example file, so a fresh checkout prints `lab`, `demo`, and `prod` with their trust. `triage` and `health` default to `config/clusters.json`. `dashboard` listens on `http://127.0.0.1:4173/`.
