@@ -173,10 +173,12 @@ export async function triage(incident, options) {
   if (registry.checked) collectors.push(collectorId("registry"));
 
   // Only with --cite: ask the loopback verifier what it can cite. It works with
-  // --no-llm too. Whatever it could not read goes under Not checked.
+  // --no-llm too. Whatever it could not read goes under Not checked. The reads
+  // that succeeded above, and options.observedChecks (collector ids from a
+  // verified diagnose file), say which preconditions were observed.
   const verifierOptions = { baseUrl: options.verifierUrl, timeoutMs: options.verifierTimeoutMs, fetchImpl: options.verifierFetch };
   const evidence = options.cite
-    ? await collectEvidence({ playbook, findings, symptom: incident.symptom }, verifierOptions)
+    ? await collectEvidence({ playbook, findings, symptom: incident.symptom, harnessCollectors: collectors, observedChecks: options.observedChecks }, verifierOptions)
     : null;
   if (evidence) gaps.push(...evidence.gaps);
 
@@ -234,6 +236,9 @@ export async function triage(incident, options) {
     report.cited = evidence.cited;
     report.abstentions = [...new Set(evidence.preconditions.map(abstentionLine))];
     report.rootCauses = evidence.rootCauses;
+    // The ontology collectors that count as observed in this run: a live read
+    // that maps to one, or a verified diagnose receipt. No section is added.
+    if (evidence.observedCollectors.length > 0) report.observedCollectors = evidence.observedCollectors;
   }
   // The model text is already reviewed. Only the proposals are left, so a
   // report with no model text goes through the same call as before.

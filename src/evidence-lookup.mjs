@@ -11,10 +11,59 @@ export const MAX_QUERY = 200;
 export const MAX_CITED = 10;
 const SYMPTOM = /^ksre:symptom\/[a-z0-9][a-z0-9-]{0,100}$/;
 
-// The CLI runs none of the ontology's collectors, so the set of checks observed
-// in this session is empty and every precondition is reported as missing. The
-// harness's own reads (kubectl, disk, registry) are not mapped to collector ids.
-const OBSERVED_CHECKS = Object.freeze([]);
+const COLLECTOR = /^ksre:collector\/[a-z0-9][a-z0-9-]{0,100}$/;
+
+// Which ontology collector a harness read satisfies when that read succeeded.
+// A harness read is listed only when it returns everything the ontology
+// collector's contract names. One read is:
+//
+//   harness:collector/pods      the Strimzi pods of the environment: phase,
+//                               readiness and restart counts. That is what
+//                               ksre:collector/inspect-broker-health reads.
+//
+// The others are left out on purpose. Each one reads less than the nearest
+// ontology collector, so mapping it would hide an abstention that is still true:
+//
+//   harness:collector/disk      the used percentage of each broker filesystem.
+//                               inspect-storage-status is about the volume
+//                               claims and StorageClass.allowVolumeExpansion,
+//                               and a used percentage shows neither.
+//   harness:collector/kafka     the Ready condition of the Kafka resource.
+//                               inspect-resource-ownership needs ownerReferences
+//                               and the reconciling controller's metadata.
+//   harness:collector/events    Warning events of the namespace. No collector
+//                               contract is known here that an event list
+//                               alone answers.
+//   harness:collector/connect   KafkaConnect and KafkaConnector status. No
+//                               collector contract is known here that this
+//                               read alone answers.
+//   harness:collector/registry  the /subjects list. inspect-schema-compatibility
+//                               needs the compatibility level of each subject.
+//
+// `diagnose --symptom` has its own kubectl get for inspect-storage-status (the
+// volume claims) and for inspect-resource-ownership. What such a run observed
+// comes in through observedChecks (see readDiagnoseEvidence in diagnose.mjs).
+export const HARNESS_TO_ONTOLOGY_COLLECTORS = Object.freeze({
+  "harness:collector/pods": Object.freeze(["ksre:collector/inspect-broker-health"]),
+});
+
+// The ontology collectors observed in this run, in a stable order with no
+// repeats: first the ones the succeeded harness reads map to, then the
+// ksre:collector ids in observedChecks. Anything else (an unmapped harness read,
+// a string that is not a collector id, a value that is not a string) is dropped
+// without a word, so a caller cannot mark a check observed by naming it loosely.
+export function resolveObservedCollectors({ harnessCollectors = [], observedChecks = [] } = {}) {
+  const out = [];
+  const add = (id) => {
+    if (typeof id === "string" && COLLECTOR.test(id) && !out.includes(id)) out.push(id);
+  };
+  for (const name of Array.isArray(harnessCollectors) ? harnessCollectors : []) {
+    if (typeof name !== "string" || !Object.hasOwn(HARNESS_TO_ONTOLOGY_COLLECTORS, name)) continue;
+    for (const id of HARNESS_TO_ONTOLOGY_COLLECTORS[name]) add(id);
+  }
+  for (const id of Array.isArray(observedChecks) ? observedChecks : []) add(id);
+  return out;
+}
 
 const UNANSWERED = {
   lookup_kb: "The knowledge base was not asked: the verifier did not answer on loopback.",
@@ -134,9 +183,12 @@ function lookupResult(tool, reply, gaps) {
 
 // Always one lookup_kb call. With a symptom id on the incident, also one
 // plan_diagnostics and one lookup_fact_frames call. Returns
-// { asked, cited, preconditions, rootCauses, gaps }, where preconditions are
-// the ones not observed.
-export async function collectEvidence({ playbook, findings, symptom } = {}, verifierOptions = {}) {
+// { asked, contact, cited, observedCollectors, preconditions, rootCauses, gaps },
+// where preconditions are the ones not observed. harnessCollectors are the
+// harness reads that succeeded in this run and observedChecks are collector ids
+// a verified diagnose run observed. With neither, nothing counts as observed.
+export async function collectEvidence({ playbook, findings, symptom, harnessCollectors, observedChecks } = {}, verifierOptions = {}) {
+  const observed = resolveObservedCollectors({ harnessCollectors, observedChecks });
   const gaps = [];
   const records = [];
   const contacts = [];
@@ -175,7 +227,8 @@ export async function collectEvidence({ playbook, findings, symptom } = {}, veri
     asked: true,
     contact: evidenceContact(contacts),
     cited: records,
-    preconditions: missingPreconditions(preconditions({ plan, cited: records }), OBSERVED_CHECKS),
+    observedCollectors: observed,
+    preconditions: missingPreconditions(preconditions({ plan, cited: records }), observed),
     rootCauses: plan.rootCauses,
     gaps,
   };

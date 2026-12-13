@@ -13,8 +13,10 @@ import path from "node:path";
 import { listEnvironments } from "./environments.mjs";
 import {
   DEFAULT_DIAGNOSTIC_LIMITS,
+  ONTOLOGY_COLLECTOR_COMMANDS,
   buildOntologyDiagnosticPlan,
   buildRunbookDiagnosticPlan,
+  environmentScope,
   executeDiagnosticPlan,
   formatDiagnosticReceipts,
   planFromFindingRunbooks,
@@ -178,6 +180,103 @@ export function observedCollectors(built, result) {
     if (ran.has(mapped?.nodeId) && typeof mapped.collector === "string" && !out.includes(mapped.collector)) out.push(mapped.collector);
   }
   return out;
+}
+
+export const MAX_DIAGNOSE_FILE_BYTES = 262144;
+
+const COLLECTOR = /^ksre:collector\/[a-z0-9][a-z0-9-]{0,100}$/;
+
+// A value from the file, for an error message: scrubbed, short, on one line.
+function shown(value) {
+  if (typeof value !== "string" || value === "") return "(none)";
+  return `"${scrubText(value).replace(/[\u0000-\u001f\u007f]/g, " ").slice(0, 80)}"`;
+}
+
+// Reads the object `diagnose --json` printed, for `triage --cite` and
+// `health --cite`, and returns { cluster, namespace, source, planHash,
+// observedCollectors }. The file is data from disk, so nothing in it is taken
+// on its word. Its own observedCollectors list is never read: the list is
+// worked out again here, and a collector counts only when all of this holds.
+//   - the run was live (a --dry-run preview ran nothing) and has receipts
+//   - the file is for this environment and this namespace
+//   - the plan came from the ontology (the nodes of a runbook or a plan file
+//     are not collectors, whatever they are called)
+//   - the collector is one the harness has a read for, under its own node id
+//   - a receipt of that node exited 0 with no failure class
+//   - with options.environment: the receipt's command is the one this
+//     environment's kube context, namespace and Kafka name give
+// A run that observed nothing is a valid file with an empty list. A file that
+// is missing, not a regular file, too long, not a JSON object, a preview, from
+// another environment or without receipts throws, and the message says why.
+export async function readDiagnoseEvidence(file, { cluster, namespace, environment } = {}) {
+  if (typeof file !== "string" || file === "") throw new Error("--diagnose-file needs a diagnose --json file.");
+  if (typeof cluster !== "string" || cluster === "" || typeof namespace !== "string" || namespace === "") {
+    throw new Error("The diagnose file cannot be checked without the environment and the namespace of this run.");
+  }
+  let info;
+  try {
+    info = await stat(file);
+  } catch {
+    throw new Error(`The diagnose file could not be read: ${file}`);
+  }
+  if (!info.isFile()) throw new Error(`The diagnose file is not a regular file: ${file}`);
+  if (info.size > MAX_DIAGNOSE_FILE_BYTES) throw new Error(`The diagnose file is longer than ${MAX_DIAGNOSE_FILE_BYTES} bytes: ${file}`);
+  let text;
+  try {
+    text = await readFile(file, "utf8");
+  } catch {
+    throw new Error(`The diagnose file could not be read: ${file}`);
+  }
+  // The size is checked again on what was read: the file may have grown since the stat.
+  if (Buffer.byteLength(text, "utf8") > MAX_DIAGNOSE_FILE_BYTES) throw new Error(`The diagnose file is longer than ${MAX_DIAGNOSE_FILE_BYTES} bytes: ${file}`);
+  let parsed;
+  try {
+    parsed = JSON.parse(text);
+  } catch {
+    throw new Error(`The diagnose file is not JSON: ${file}`);
+  }
+  if (!plain(parsed)) throw new Error(`The diagnose file is not a JSON object: ${file}`);
+  if (parsed.dryRun === true) throw new Error("A dry-run diagnose preview ran no commands and observes no collectors.");
+  if (parsed.cluster !== cluster || parsed.namespace !== namespace) {
+    throw new Error(`The diagnose file is for cluster ${shown(parsed.cluster)}, namespace ${shown(parsed.namespace)}. This run reads cluster "${cluster}", namespace "${namespace}", so the file observes nothing for it.`);
+  }
+  if (!Array.isArray(parsed.receipts)) throw new Error("Diagnose file has no receipts.");
+  if (parsed.mappedCollectors !== undefined && parsed.mappedCollectors !== null && !Array.isArray(parsed.mappedCollectors)) {
+    throw new Error("Diagnose file has a mappedCollectors value that is not a list.");
+  }
+  const source = typeof parsed.source === "string" ? scrubText(parsed.source).slice(0, 40) : null;
+  const planHash = typeof parsed.planHash === "string" && /^sha256:[0-9a-f]{64}$/.test(parsed.planHash) ? parsed.planHash : null;
+
+  const observed = [];
+  if (parsed.source === "ontology") {
+    const scope = environment === undefined ? null : environmentScope({ ...(plain(environment) ? environment : {}), namespace });
+    if (scope && !scope.ok) throw new Error(`The diagnose file cannot be checked against this environment: ${scope.reason}`);
+    // Node id -> the commands of its receipts that exited 0 with no failure class.
+    const ran = new Map();
+    for (const item of parsed.receipts) {
+      if (!plain(item) || typeof item.nodeId !== "string" || !plain(item.receipt)) continue;
+      if (item.receipt.return_code !== 0 || item.failureClass) continue;
+      if (!ran.has(item.nodeId)) ran.set(item.nodeId, []);
+      ran.get(item.nodeId).push(typeof item.literal === "string" ? item.literal : "");
+    }
+    for (const mapped of list(parsed.mappedCollectors)) {
+      if (!plain(mapped) || typeof mapped.collector !== "string" || !COLLECTOR.test(mapped.collector)) continue;
+      const collector = mapped.collector;
+      // Only the collectors the harness has a read for, and only under the
+      // node id the plan builder gives them. A file cannot pair another
+      // collector with a node that succeeded.
+      if (!Object.hasOwn(ONTOLOGY_COLLECTOR_COMMANDS, collector)) continue;
+      if (mapped.nodeId !== collector.slice(collector.lastIndexOf("/") + 1)) continue;
+      const commands = ran.get(mapped.nodeId);
+      if (!commands) continue;
+      if (scope) {
+        const expected = ONTOLOGY_COLLECTOR_COMMANDS[collector].command(scope);
+        if (!commands.some((command) => command === expected || command === scrubText(expected))) continue;
+      }
+      if (!observed.includes(collector)) observed.push(collector);
+    }
+  }
+  return { cluster, namespace, source, planHash, observedCollectors: observed };
 }
 
 function previewOf(scoped, built, dryRun) {

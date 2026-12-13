@@ -4,13 +4,15 @@
 
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import { access, chmod, mkdir, mkdtemp, readFile, readdir, realpath, writeFile } from "node:fs/promises";
+import { access, chmod, mkdir, mkdtemp, readFile, readdir, realpath, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 import {
   DIAGNOSE_SELECTORS,
+  MAX_DIAGNOSE_FILE_BYTES,
+  readDiagnoseEvidence,
   diagnoseArgs,
   formatDiagnoseDryRun,
   observedCollectors,
@@ -24,7 +26,7 @@ import { LoopBusyError } from "../src/lock.mjs";
 import { readSessionTraces } from "../src/memory-traces.mjs";
 import { verifyGatedCommand } from "../src/verifier-execution.mjs";
 import { startPinnedVerifier } from "./pinned-verifier.mjs";
-import { planScript, startFixture } from "./verifier-fixture.mjs";
+import { lookupDetails, lookupRecord, planScript, startFixture } from "./verifier-fixture.mjs";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const EXAMPLES = path.join(root, "examples", "runbooks");
@@ -114,9 +116,14 @@ function places(ctx) {
   return ["--config", ctx.config, "--memory", ctx.memory, "--outbox", ctx.outbox, "--audit", ctx.audit, "--lock", ctx.lock, "--dir", ctx.runbooks];
 }
 
-async function cli(ctx, verifierUrl, args, { env = {}, withPlaces = true, timeoutMs = 60000 } = {}) {
+function cli(ctx, verifierUrl, args, { env = {}, withPlaces = true, timeoutMs = 60000 } = {}) {
+  return harness(ctx, verifierUrl, ["diagnose", ...args, ...(withPlaces ? places(ctx) : [])], { env, timeoutMs });
+}
+
+// Any command of the CLI, with the fake kubectl first on PATH.
+async function harness(ctx, verifierUrl, args, { env = {}, timeoutMs = 60000 } = {}) {
   await writeFile(ctx.calls, "");
-  const argv = ["src/cli.mjs", "diagnose", ...args, ...(withPlaces ? places(ctx) : [])];
+  const argv = ["src/cli.mjs", ...args];
   const child = spawn(process.execPath, argv, { cwd: root, env: envFor(ctx, verifierUrl, env) });
   let stdout = "";
   let stderr = "";
@@ -764,6 +771,269 @@ test("the pieces of diagnose: the plan choice, the observed collectors and the s
   const preview = await inProcess({ runbook: "broker-pod-not-ready", "dry-run": true });
   assert.deepEqual([preview.run.exitCode, preview.run.dryRun, preview.calls.length, preview.remembered.length], [0, true, 0, 0]);
   await assert.rejects(() => runDiagnose({ args: diagnoseArgs({ cluster: "nowhere", runbook: "x" }), config: CONFIG, out: () => {} }), /Unknown environment "nowhere"/);
+});
+
+// ---- a diagnose --json file as evidence for triage --cite and health --cite
+
+const SCOPE = { cluster: "lab", namespace: "kafka" };
+
+function receiptOf(nodeId, literal, code = 0, failureClass = null) {
+  return { stepIndex: 0, nodeId, literal, substituted: false, truncated: false, failureClass, receipt: { return_code: code, stdout: "", stderr: "" } };
+}
+
+// The object a live `diagnose --symptom --json` run prints, with all three reads answered.
+function diagnoseBody(overrides = {}) {
+  return {
+    ok: true,
+    dryRun: false,
+    cluster: "lab",
+    namespace: "kafka",
+    source: "ontology",
+    runbook: null,
+    planSource: "ontology",
+    stopReason: "completed",
+    planHash: `sha256:${"a".repeat(64)}`,
+    receipts: [
+      receiptOf("inspect-broker-health", GET_PODS),
+      receiptOf("inspect-storage-status", GET_PVC),
+      receiptOf("inspect-resource-ownership", GET_KAFKA),
+    ],
+    notChecked: [],
+    mappedCollectors: [
+      { collector: BROKER, nodeId: "inspect-broker-health", covers: "x" },
+      { collector: STORAGE, nodeId: "inspect-storage-status", covers: "x" },
+      { collector: OWNERSHIP, nodeId: "inspect-resource-ownership", covers: "x" },
+    ],
+    unmappedCollectors: [ISR],
+    observedCollectors: [BROKER, STORAGE, OWNERSHIP],
+    ...overrides,
+  };
+}
+
+test("a diagnose file is read only when it is a live run for this environment, and its own list is never trusted", async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), "kafka-sre-diagnose-file-"));
+  let count = 0;
+  const put = async (value) => {
+    count += 1;
+    const file = path.join(dir, `diagnose-${count}.json`);
+    await writeFile(file, typeof value === "string" ? value : JSON.stringify(value));
+    return file;
+  };
+  const read = async (value, scope = SCOPE) => readDiagnoseEvidence(await put(value), scope);
+  const observed = async (value, scope) => (await read(value, scope)).observedCollectors;
+
+  // Three reads that exited 0 are three collectors, in the order the plan mapped them.
+  assert.deepEqual(await read(diagnoseBody()), { cluster: "lab", namespace: "kafka", source: "ontology", planHash: `sha256:${"a".repeat(64)}`, observedCollectors: [BROKER, STORAGE, OWNERSHIP] });
+  assert.deepEqual(await observed(diagnoseBody(), { ...SCOPE, environment: LAB }), [BROKER, STORAGE, OWNERSHIP]);
+
+  // What cannot be read at all.
+  await assert.rejects(() => readDiagnoseEvidence(path.join(dir, "absent.json"), SCOPE), /The diagnose file could not be read/);
+  await assert.rejects(() => readDiagnoseEvidence(dir, SCOPE), /The diagnose file is not a regular file/);
+  await assert.rejects(() => readDiagnoseEvidence("/dev/null", SCOPE), /The diagnose file is not a regular file/);
+  await symlink(dir, path.join(dir, "link-to-folder.json"));
+  await assert.rejects(() => readDiagnoseEvidence(path.join(dir, "link-to-folder.json"), SCOPE), /not a regular file/);
+  await assert.rejects(() => readDiagnoseEvidence("", SCOPE), /--diagnose-file needs a diagnose --json file\./);
+  await assert.rejects(() => readDiagnoseEvidence(true, SCOPE), /--diagnose-file needs a diagnose --json file\./);
+  assert.equal(MAX_DIAGNOSE_FILE_BYTES, 262144);
+  const padded = (bytes) => {
+    const body = JSON.stringify(diagnoseBody({ pad: "" }));
+    return body.replace('"pad":""', `"pad":"${"x".repeat(bytes - Buffer.byteLength(body))}"`);
+  };
+  assert.equal(Buffer.byteLength(padded(MAX_DIAGNOSE_FILE_BYTES)), MAX_DIAGNOSE_FILE_BYTES);
+  assert.deepEqual(await observed(padded(MAX_DIAGNOSE_FILE_BYTES)), [BROKER, STORAGE, OWNERSHIP], "256 KiB exactly is read");
+  await assert.rejects(() => read(padded(MAX_DIAGNOSE_FILE_BYTES + 1)), /The diagnose file is longer than 262144 bytes/);
+  for (const text of ["", "{", "not json", `${JSON.stringify(diagnoseBody())},`]) await assert.rejects(() => read(text), /The diagnose file is not JSON/, text);
+  for (const value of [[diagnoseBody()], "a string", 7, null, true]) await assert.rejects(() => read(JSON.stringify(value)), /The diagnose file is not a JSON object/, JSON.stringify(value));
+
+  // A preview ran nothing, whatever else the file says.
+  await assert.rejects(() => read(diagnoseBody({ dryRun: true })), /A dry-run diagnose preview ran no commands and observes no collectors\./);
+  const { receipts: _left, ...preview } = diagnoseBody({ dryRun: true });
+  await assert.rejects(() => read(preview), /A dry-run diagnose preview ran no commands/);
+
+  // Another environment or another namespace observes nothing here.
+  await assert.rejects(() => read(diagnoseBody({ cluster: "prod" })), /The diagnose file is for cluster "prod", namespace "kafka"\. This run reads cluster "lab", namespace "kafka"/);
+  await assert.rejects(() => read(diagnoseBody({ namespace: "kafka-2" })), /The diagnose file is for cluster "lab", namespace "kafka-2"\./);
+  await assert.rejects(() => read(diagnoseBody(), { cluster: "prod", namespace: "kafka" }), /This run reads cluster "prod", namespace "kafka"/);
+  await assert.rejects(() => read(diagnoseBody(), { cluster: "lab", namespace: "other" }), /This run reads cluster "lab", namespace "other"/);
+  for (const cluster of [undefined, null, 7, ["lab"], { name: "lab" }]) await assert.rejects(() => read(diagnoseBody({ cluster })), /The diagnose file is for cluster \(none\)/);
+  await assert.rejects(() => read(diagnoseBody({ namespace: undefined })), /namespace \(none\)/);
+  // The run has to say what it reads: no scope matches no file.
+  for (const scope of [{}, { cluster: "lab" }, { namespace: "kafka" }, { cluster: "", namespace: "" }]) {
+    await assert.rejects(() => read(diagnoseBody(), scope), /cannot be checked without the environment and the namespace/);
+    await assert.rejects(() => read(diagnoseBody({ cluster: undefined, namespace: undefined }), scope), /cannot be checked without/);
+  }
+  // A name from the file is shown short, on one line.
+  await assert.rejects(() => read(diagnoseBody({ cluster: `x\n${"y".repeat(400)}` })), (error) => !error.message.includes("\n") && error.message.length < 400);
+
+  // No receipts is no run: the output of a run that built no plan is refused too.
+  const { receipts: _none, ...noPlan } = diagnoseBody({ ok: false, plan: null });
+  await assert.rejects(() => read(noPlan), /^Error: Diagnose file has no receipts\.$/);
+  for (const receipts of [null, {}, "none", 3]) await assert.rejects(() => read(diagnoseBody({ receipts })), /Diagnose file has no receipts\./);
+  for (const mappedCollectors of [{}, "x", 3]) await assert.rejects(() => read(diagnoseBody({ mappedCollectors })), /mappedCollectors value that is not a list/);
+
+  // A run whose steps all failed, or that read nothing, is a valid file that observed nothing.
+  assert.deepEqual(await observed(diagnoseBody({ receipts: [] })), []);
+  assert.deepEqual(await observed(diagnoseBody({ mappedCollectors: undefined })), []);
+  assert.deepEqual(await observed(diagnoseBody({ mappedCollectors: null })), []);
+  assert.deepEqual(await observed(diagnoseBody({ mappedCollectors: [] })), []);
+  assert.deepEqual(await observed(diagnoseBody({ ok: false, stopReason: "failure", receipts: [receiptOf("inspect-broker-health", GET_PODS, 1, "TEMPORARY")] })), []);
+
+  // The file's own observedCollectors is never read. Each collector needs its own receipt.
+  assert.deepEqual(await observed(diagnoseBody({ receipts: [receiptOf("inspect-broker-health", GET_PODS)] })), [BROKER], "no receipt for the other two");
+  assert.deepEqual(await observed(diagnoseBody({ receipts: [receiptOf("inspect-broker-health", GET_PODS), receiptOf("inspect-storage-status", GET_PVC, 1), receiptOf("inspect-resource-ownership", GET_KAFKA, 0, "TEMPORARY")] })), [BROKER]);
+  for (const code of [1, "0", null, true, -0.5]) {
+    assert.deepEqual(await observed(diagnoseBody({ receipts: [receiptOf("inspect-broker-health", GET_PODS, code)] })), [], `return_code ${String(code)}`);
+  }
+  assert.deepEqual(await observed(diagnoseBody({ receipts: [{ nodeId: "inspect-broker-health", literal: GET_PODS, failureClass: null, receipt: { stdout: "" } }] })), [], "no return_code");
+  assert.deepEqual(await observed(diagnoseBody({ receipts: [{ nodeId: "inspect-broker-health", failureClass: null }, { nodeId: "inspect-storage-status", receipt: [] }, null, "x", [receiptOf("inspect-broker-health", GET_PODS)]] })), []);
+  assert.deepEqual(await observed(diagnoseBody({ observedCollectors: [BROKER, STORAGE, OWNERSHIP, ISR], receipts: [] })), []);
+  // A collector the harness has no read for cannot ride on a step that succeeded.
+  assert.deepEqual(await observed(diagnoseBody({
+    observedCollectors: [ISR],
+    mappedCollectors: [{ collector: ISR, nodeId: "inspect-broker-health" }, { collector: ISR, nodeId: "inspect-isr-status" }, { collector: STORAGE, nodeId: "inspect-broker-health" }],
+    receipts: [receiptOf("inspect-broker-health", GET_PODS), receiptOf("inspect-isr-status", GET_PODS)],
+  })), []);
+  assert.deepEqual(await observed(diagnoseBody({ mappedCollectors: [null, "x", { collector: 7, nodeId: "inspect-broker-health" }, { collector: "kubectl delete pod x", nodeId: "inspect-broker-health" }, { collector: BROKER }, { collector: BROKER, nodeId: "inspect-broker-health" }, { collector: BROKER, nodeId: "inspect-broker-health" }] })), [BROKER]);
+  // The nodes of a runbook or a plan file are not collectors, whatever they are called.
+  for (const source of ["runbook", "harness", "model", undefined, null, 7]) {
+    assert.deepEqual(await observed(diagnoseBody({ source })), [], `source ${String(source)}`);
+  }
+  assert.equal((await read(diagnoseBody({ source: "runbook", planHash: "not a hash" }))).planHash, null);
+
+  // With the environment, the receipt has to be the read of this kube context, namespace and Kafka name.
+  const elsewhere = diagnoseBody({ receipts: [
+    receiptOf("inspect-broker-health", GET_PODS.replace("ctx-diagnose-lab", "ctx-diagnose-prod")),
+    receiptOf("inspect-storage-status", GET_PVC.replace("cluster=lab", "cluster=payments")),
+    receiptOf("inspect-resource-ownership", GET_KAFKA),
+  ] });
+  assert.deepEqual(await observed(elsewhere, { ...SCOPE, environment: LAB }), [OWNERSHIP]);
+  assert.deepEqual(await observed(diagnoseBody({ receipts: [{ ...receiptOf("inspect-broker-health", GET_PODS), literal: undefined }] }), { ...SCOPE, environment: LAB }), []);
+  await assert.rejects(() => read(diagnoseBody(), { ...SCOPE, environment: { ...LAB, kubeContext: "not a context" } }), /cannot be checked against this environment/);
+});
+
+function hypothesisOf(markdown) {
+  const lines = markdown.split("\n");
+  const start = lines.indexOf("## Hypothesis");
+  const body = [];
+  for (let index = start + 1; start !== -1 && index < lines.length && !lines[index].startsWith("## "); index += 1) body.push(lines[index]);
+  return body.join("\n");
+}
+
+function abstained(markdown) {
+  const text = hypothesisOf(markdown);
+  return [BROKER, STORAGE, OWNERSHIP, ISR].filter((check) => text.includes(`Insufficient live evidence ${DASH} run ${check} first`));
+}
+
+test("diagnose --json, kept in a file, tells triage --cite and health --cite which collectors were observed", async () => {
+  const ctx = await layout();
+  const none = { kind: "nohit" };
+  // health has no symptom, so its preconditions come from the record lookup_kb cites.
+  const record = lookupRecord({ id: "overlay:runbooks/urp.md#1", kind: "runbook", title: "Under-replicated partitions", required_collectors: [BROKER, STORAGE, OWNERSHIP, ISR], source: { lines: [1, 9], path: "runbooks/urp.md", upstream: [] } });
+  const fixture = await startFixture({ byTool: {
+    plan_diagnostics: planScript([BROKER, ISR, STORAGE, OWNERSHIP]),
+    lookup_kb: { kind: "pass", details: lookupDetails([record]) },
+    lookup_fact_frames: none,
+  } });
+  const report = ["--config", ctx.config, "--no-llm", "--cite", "--max-retries", "0", "--outbox", ctx.outbox, "--memory", ctx.memory, "--audit", ctx.audit, "--lock", ctx.lock];
+  try {
+    const live = await cli(ctx, fixture.url, ["--cluster", "lab", "--symptom", SYMPTOM, "--json"]);
+    assert.equal(live.code, 0, `${live.stdout}\n${live.stderr}`);
+    assert.deepEqual(JSON.parse(live.stdout).observedCollectors, [BROKER, STORAGE, OWNERSHIP]);
+    const file = path.join(ctx.dir, "diagnose.json");
+    await writeFile(file, live.stdout);
+
+    // A fixture incident reads no cluster, so every collector it counts comes from the file.
+    const incidentFile = path.join(ctx.dir, "urp.json");
+    await writeFile(incidentFile, JSON.stringify({ source: "local", cluster: "lab", text: "Under-replicated partitions on lab.", symptom: SYMPTOM, observed: { pods: { items: [] } } }));
+    const plain = await harness(ctx, fixture.url, ["triage", "--file", incidentFile, ...report]);
+    assert.equal(plain.code, 0, plain.stderr);
+    assert.deepEqual(plain.calls, []);
+    assert.deepEqual(abstained(plain.stdout), [BROKER, STORAGE, OWNERSHIP, ISR]);
+    const triaged = await harness(ctx, fixture.url, ["triage", "--file", incidentFile, ...report, "--diagnose-file", file]);
+    assert.equal(triaged.code, 0, triaged.stderr);
+    assert.deepEqual(triaged.calls, [], "the file is read, and no cluster is");
+    assert.deepEqual(abstained(triaged.stdout), [ISR]);
+    assert.match(triaged.stdout, /^## Cited\n\n- runbooks\/urp\.md lines 1-9 /m);
+    assert.deepEqual(triaged.stdout.split("\n").filter((line) => line.startsWith("## ")), ["## What was reported", "## Observed", "## Findings", "## Cited", "## Hypothesis", "## Not checked", "## Model"]);
+
+    // health reads the pods itself: that is broker health. The file adds the two reads health does not make.
+    const alone = await harness(ctx, fixture.url, ["health", "--cluster", "lab", ...report]);
+    assert.equal(alone.code, 0, alone.stderr);
+    assert.equal(alone.calls.some((line) => line.includes(" get pods ")), true, alone.calls.join("\n"));
+    assert.deepEqual(abstained(alone.stdout), [STORAGE, OWNERSHIP, ISR]);
+    const withFile = await harness(ctx, fixture.url, ["health", "--cluster", "lab", ...report, "--diagnose-file", file]);
+    assert.equal(withFile.code, 0, withFile.stderr);
+    assert.deepEqual(abstained(withFile.stdout), [ISR]);
+
+    // An edited file: the list it claims and the mapping it claims count for nothing.
+    const edited = JSON.parse(live.stdout);
+    edited.observedCollectors = [BROKER, STORAGE, OWNERSHIP, ISR];
+    edited.mappedCollectors.push({ collector: ISR, nodeId: "inspect-broker-health", covers: "x" });
+    edited.receipts = edited.receipts.filter((item) => item.nodeId !== "inspect-storage-status");
+    edited.receipts.find((item) => item.nodeId === "inspect-resource-ownership").receipt.return_code = 1;
+    const editedFile = path.join(ctx.dir, "edited.json");
+    await writeFile(editedFile, JSON.stringify(edited));
+    const tampered = await harness(ctx, fixture.url, ["triage", "--file", incidentFile, ...report, "--diagnose-file", editedFile]);
+    assert.equal(tampered.code, 0, tampered.stderr);
+    assert.deepEqual(abstained(tampered.stdout), [STORAGE, OWNERSHIP, ISR]);
+
+    // A run whose second read failed observed the first one only.
+    const half = await cli(ctx, fixture.url, ["--cluster", "lab", "--symptom", SYMPTOM, "--json"], { env: { DIAGNOSE_FAIL_PVC: "1" } });
+    assert.equal(half.code, 1);
+    const halfFile = path.join(ctx.dir, "half.json");
+    await writeFile(halfFile, half.stdout);
+    const partial = await harness(ctx, fixture.url, ["triage", "--file", incidentFile, ...report, "--diagnose-file", halfFile]);
+    assert.equal(partial.code, 0, partial.stderr);
+    assert.deepEqual(abstained(partial.stdout), [STORAGE, OWNERSHIP, ISR]);
+
+    // A runbook run has receipts and no collectors.
+    const runbook = await cli(ctx, fixture.url, ["--cluster", "lab", "--runbook", "broker-pod-not-ready", "--json"]);
+    assert.equal(runbook.code, 0, runbook.stderr);
+    const runbookFile = path.join(ctx.dir, "runbook.json");
+    await writeFile(runbookFile, runbook.stdout);
+    const fromRunbook = await harness(ctx, fixture.url, ["triage", "--file", incidentFile, ...report, "--diagnose-file", runbookFile]);
+    assert.equal(fromRunbook.code, 0, fromRunbook.stderr);
+    assert.deepEqual(abstained(fromRunbook.stdout), [BROKER, STORAGE, OWNERSHIP, ISR]);
+
+    // What stops the run does so before a cluster is read and before the verifier is asked.
+    const asked = fixture.requests.length;
+    const refuse = async (args, pattern, label) => {
+      const run = await harness(ctx, fixture.url, args);
+      assert.equal(run.code, 1, `${label}\n${run.stdout}`);
+      assert.match(run.stderr, pattern, label);
+      assert.deepEqual(run.calls, [], label);
+      assert.equal(run.stdout, "", label);
+    };
+    const preview = await cli(ctx, fixture.url, ["--cluster", "lab", "--symptom", SYMPTOM, "--dry-run", "--json"]);
+    const previewFile = path.join(ctx.dir, "preview.json");
+    await writeFile(previewFile, preview.stdout);
+    const afterPreview = fixture.requests.length;
+    assert.equal(afterPreview, asked + 1, "the preview asked for its plan");
+    const other = await cli(ctx, fixture.url, ["--cluster", "bare", "--symptom", SYMPTOM, "--json"]);
+    assert.equal(other.code, 0, other.stderr);
+    const otherFile = path.join(ctx.dir, "bare.json");
+    await writeFile(otherFile, other.stdout);
+    const before = fixture.requests.length;
+    const elsewhere = path.join(ctx.dir, "urp-elsewhere.json");
+    await writeFile(elsewhere, JSON.stringify({ source: "local", cluster: "lab", namespace: "kafka-2", text: "x", symptom: SYMPTOM, observed: {} }));
+    const notJson = path.join(ctx.dir, "not.json");
+    await writeFile(notJson, "Kafka SRE diagnose: cluster lab\n");
+    for (const command of [["triage", "--file", incidentFile], ["health", "--cluster", "lab"]]) {
+      const name = command[0];
+      await refuse([...command, ...report, "--diagnose-file", previewFile], /A dry-run diagnose preview ran no commands and observes no collectors\./, `${name} preview`);
+      await refuse([...command, ...report, "--diagnose-file", otherFile], /The diagnose file is for cluster "bare", namespace "kafka"\. This run reads cluster "lab", namespace "kafka"/, `${name} other environment`);
+      await refuse([...command, ...report, "--diagnose-file", path.join(ctx.dir, "absent.json")], /The diagnose file could not be read/, `${name} absent`);
+      await refuse([...command, ...report, "--diagnose-file", ctx.dir], /The diagnose file is not a regular file/, `${name} folder`);
+      await refuse([...command, ...report, "--diagnose-file", notJson], /The diagnose file is not JSON/, `${name} text output`);
+      await refuse([...command, ...report, "--diagnose-file"], /--diagnose-file needs a diagnose --json file\./, `${name} bare flag`);
+      await refuse([...command, ...report, "--diagnose-file", "--deliver", "local"], /--diagnose-file needs a diagnose --json file\./, `${name} flag then flag`);
+      await refuse([...command, ...report.filter((word) => word !== "--cite"), "--diagnose-file", file], /--diagnose-file needs --cite/, `${name} without --cite`);
+    }
+    await refuse(["triage", "--file", elsewhere, ...report, "--diagnose-file", file], /The diagnose file is for cluster "lab", namespace "kafka"\. This run reads cluster "lab", namespace "kafka-2"/, "another namespace");
+    assert.equal(fixture.requests.length, before, "a refused run asks the verifier nothing");
+  } finally {
+    await fixture.close();
+  }
 });
 
 test("the pinned verifier passes every mapped collector command, and a live run through it completes", { timeout: 600000 }, async () => {

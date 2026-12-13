@@ -123,6 +123,8 @@ Without `--dry-run`, a selector that gives no plan prints the same reason, takes
 
 `--json` prints one object in place of the text. After a run it holds `ok`, `stopReason`, `planHash`, `correlationId`, `receipts`, `notChecked`, `substitutions`, `mappedCollectors`, `unmappedCollectors`, `abstentions`, `skipped` and `audit`. It also holds `observedCollectors`: the ids of the mapped collectors whose step ran and exited 0 with no failure class. A plan that did not come from `--symptom` observes no collector. Every string in the object goes through `src/scrub.mjs` first.
 
+Keep that object in a file and `triage --cite` or `health --cite` can count its collectors as observed: `--diagnose-file <file.json>`. The file has to be a live run for the same environment and namespace, and the list is worked out again from `mappedCollectors` and `receipts`, never taken from `observedCollectors`. See [Evidence labels](verifier.md#evidence-labels).
+
 A run adds one `diagnose` row to the action log in `memory/` and one `diagnostic-plan` line to the session trace (`KAFKA_SRE_TRACES=0` turns the trace off). If either cannot be written, the run and its output are unchanged. The audit lines are the ones described under [Substitution records](audit.md#substitution-records). In a [sandbox](sandbox.md) rehearsal the environment is `read-only` and every file stays in the workdir.
 
 ## Two model lists, on purpose
