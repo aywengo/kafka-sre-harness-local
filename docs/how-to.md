@@ -742,7 +742,7 @@ node src/cli.mjs triage --file incidents/example-lag.json --config config/cluste
 node src/cli.mjs health --cluster demo --no-llm --cite
 ```
 
-With no verifier running, or an empty overlay, the report says so under Not checked and cites nothing. Add `"symptom": "ksre:symptom/<name>"` to the incident file to also get the read-only collectors that confirm it. Each one the CLI did not observe is a line `Insufficient live evidence — run <read-only check> first`. The flag is refused with any `--deliver` other than `local`, because the report can quote your private runbooks. `tick` and `slack` ignore it. See [Evidence labels](verifier.md#evidence-labels).
+With no verifier running, or an empty overlay, the report says so under Not checked and cites nothing. Add `"symptom": "ksre:symptom/<name>"` to the incident file to also get the read-only collectors that confirm it. Each one the CLI did not observe is a line `Insufficient live evidence — run <read-only check> first`. A live pod read counts as `inspect-broker-health`, and `--diagnose-file <file.json>` adds the collectors a `diagnose --symptom --json` run read for the same environment. The flag is refused with any `--deliver` other than `local`, because the report can quote your private runbooks. `tick` and `slack` ignore it. See [Evidence labels](verifier.md#evidence-labels).
 
 ## Start Pi on Ollama
 

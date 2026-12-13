@@ -225,7 +225,7 @@ The process is not in this repo. Start it with `node scripts/verifier-start.mjs`
 
 The launcher copies your gitignored `runbooks/` and the memory skills named in `config/verifier.json` into `.state/verifier-overlay/` and passes that folder to the service as its overlay. The service binds `127.0.0.1` or `::1`, taken from `KAFKA_SRE_VERIFIER_URL`, and nothing else. A lookup makes no network call, the client calls only loopback, and the overlay text stays out of the model packet. Any local process that can reach that port can read the overlay, so keep credentials out of runbooks. A lookup result is a tool result, so it goes to whatever model drives the session: Pi with a local model keeps it on this machine, while Claude Code runs a hosted model and Pi or OpenCode may be pointed at one, so a returned overlay record and a `--cite` report the agent reads leave with the conversation. See [Overlay](docs/verifier.md#overlay).
 
-A report sorts what it says under four labels. Observed is what a read-only collector or tool returned in this session. Cited is what `lookup_fact_frames` or `lookup_kb` returned, with the record's version, conditions, and relative source. Hypothesis is anything else, unverified until a read-only collector runs. Not checked is what was not run. `triage --cite` and `health --cite` ask the verifier for the Cited section, and are refused with any delivery other than `local`. `--cite` takes no value, and `--cite false` is an error. Without `--cite` nothing is asked. When a collector that a diagnostic plan requires, or a condition of a cited record, has not been observed, the report says `Insufficient live evidence — run <read-only check> first`, with the check named. The CLI runs none of those collectors, so each one is reported as not observed. See [Evidence labels](docs/verifier.md#evidence-labels).
+A report sorts what it says under four labels. Observed is what a read-only collector or tool returned in this session. Cited is what `lookup_fact_frames` or `lookup_kb` returned, with the record's version, conditions, and relative source. Hypothesis is anything else, unverified until a read-only collector runs. Not checked is what was not run. `triage --cite` and `health --cite` ask the verifier for the Cited section, and are refused with any delivery other than `local`. `--cite` takes no value, and `--cite false` is an error. Without `--cite` nothing is asked. When a collector that a diagnostic plan requires, or a condition of a cited record, has not been observed, the report says `Insufficient live evidence — run <read-only check> first`, with the check named. One read of the report counts as a collector: a live pod read that answered is `ksre:collector/inspect-broker-health`. `--diagnose-file <file.json>` adds the collectors that a `diagnose --symptom --json` run read for the same environment and namespace, and it is checked against the receipts in the file. Every other collector is reported as not observed. See [Evidence labels](docs/verifier.md#evidence-labels).
 
 ## GitOps proposals
 
@@ -265,8 +265,8 @@ node --test tests/
 ## Commands
 
 ```text
-triage --file incidents/example-lag.json [--config config/clusters.json] [--no-llm] [--max-retries 0|1|2] [--cite] [--deliver local]
-health --cluster demo [--config config/clusters.json] [--deliver local] [--no-llm] [--max-retries 0|1|2] [--cite]
+triage --file incidents/example-lag.json [--config config/clusters.json] [--no-llm] [--max-retries 0|1|2] [--cite] [--diagnose-file <file.json>] [--deliver local]
+health --cluster demo [--config config/clusters.json] [--deliver local] [--no-llm] [--max-retries 0|1|2] [--cite] [--diagnose-file <file.json>]
 loops [--schedules config/schedules.json] [--config config/clusters.json]
 briefs export [--outbox outbox]
 journal [--day YYYY-MM-DD] [--no-llm] [--summaries]

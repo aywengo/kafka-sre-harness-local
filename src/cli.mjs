@@ -6,7 +6,7 @@ import { assertDeliveryAllowed, deliver } from "./channels.mjs";
 import { loadJson, resolveCluster } from "./clusters.mjs";
 import { formatIncidentList, listIncidentQuery, recordIncident } from "./incidents-memory.mjs";
 import { runConnect } from "./connect.mjs";
-import { diagnoseArgs, runDiagnose } from "./diagnose.mjs";
+import { diagnoseArgs, readDiagnoseEvidence, runDiagnose } from "./diagnose.mjs";
 import { tokenProvider } from "./disk.mjs";
 import { listenDashboard } from "./dashboard.mjs";
 import { enforceArgv, enforceShell, listEnvironments } from "./environments.mjs";
@@ -459,17 +459,39 @@ function refuseCiteOffMachine(flags, targets) {
   }
 }
 
+// --diagnose-file <file.json> on triage and health: the object `diagnose --json`
+// printed. It only says which collectors --cite may count as observed, so it is
+// refused without --cite. Checked first, before anything is read.
+function requireDiagnoseFile(flags) {
+  const value = flags["diagnose-file"];
+  if (value === undefined) return;
+  if (typeof value !== "string" || value.trim() === "") throw new Error("--diagnose-file needs a diagnose --json file.");
+  if (flags.cite !== true) throw new Error("--diagnose-file needs --cite: it only says which collectors the cited preconditions may count as observed.");
+}
+
 async function runIncident(incident, flags, deliverTargets, extra = {}) {
   // Refuse Slack, Teams, and email before a cluster read or a model call.
   assertDeliveryAllowed(deliverTargets);
   const config = await loadClusterConfig(clusterFile(flags, "config/clusters.json"));
   // The flag is checked even with --no-llm, where it has no other effect.
   const maxRetries = maxRetriesFlag(flags);
+  // A diagnose file is read and checked against this environment before the
+  // cluster is read, so a file that is wrong, or from another environment or
+  // namespace, stops the run and never hides an abstention.
+  const observedChecks = [...(Array.isArray(extra.observedChecks) ? extra.observedChecks : [])];
+  if (flags["diagnose-file"] !== undefined) {
+    requireDiagnoseFile(flags);
+    const scoped = resolveCluster(config, incident.cluster);
+    const namespace = incident.namespace || scoped.namespace;
+    const diagnosed = await readDiagnoseEvidence(path.resolve(String(flags["diagnose-file"])), { cluster: scoped.name, namespace, environment: scoped });
+    observedChecks.push(...diagnosed.observedCollectors);
+  }
   const report = await triage(incident, {
     config,
     maxRetries,
     noLlm: Boolean(flags["no-llm"]),
     cite: Boolean(flags.cite),
+    observedChecks,
     llm: flags["no-llm"] ? undefined : await llmOptions(flags),
     probeRegistry: Boolean(flags["probe-registry"]) || incident.playbook === "strimzi-health",
     now: flags.now ? new Date(flags.now) : new Date(),
@@ -671,7 +693,7 @@ async function runTick(flags) {
         text,
         playbook: schedule.playbook || "strimzi-health",
         check: schedule.check,
-      }, { ...flags, cite: false, "no-llm": !useModel, "probe-registry": true, now: now.toISOString(), memoryKind: "tick", memorySchedule: schedule.id }, schedule.deliver || ["local"], { reachability, diskToken });
+      }, { ...flags, cite: false, "diagnose-file": undefined, "no-llm": !useModel, "probe-registry": true, now: now.toISOString(), memoryKind: "tick", memorySchedule: schedule.id }, schedule.deliver || ["local"], { reachability, diskToken });
     },
     alert: async ({ schedule, report, lines, spec }) => {
       assertDeliveryAllowed(spec.deliver);
@@ -928,9 +950,10 @@ async function main() {
   if (!cmd || cmd === "help" || flags.help) {
     process.stdout.write(`kafka-sre — local read-only Strimzi on-call loop
 
-  triage --file incidents/example-lag.json [--config config/clusters.example.json] [--no-llm] [--max-retries 0|1|2] [--cite] [--correlation-id <id>] [--incident-id <id>]
-  health --cluster demo [--config config/clusters.json] [--deliver local] [--max-retries 0|1|2] [--cite]
+  triage --file incidents/example-lag.json [--config config/clusters.example.json] [--no-llm] [--max-retries 0|1|2] [--cite] [--diagnose-file <file.json>] [--correlation-id <id>] [--incident-id <id>]
+  health --cluster demo [--config config/clusters.json] [--deliver local] [--max-retries 0|1|2] [--cite] [--diagnose-file <file.json>]
                       --cite asks the loopback verifier for cited records, local delivery only
+                      --diagnose-file takes the output of diagnose --json for the same environment, with --cite: the collectors it read count as observed
   loops [--schedules config/schedules.json] [--config config/clusters.json]   list every loop, and check them, without touching a cluster
   briefs export [--outbox outbox] [--state .state/schedules.json] [--memory memory]   keep the briefings already kept as dated Markdown files in outbox/briefs/
   journal [--day YYYY-MM-DD] [--no-llm] [--summaries]   write the day's journal: a file for each environment and one for all, in outbox/journal/
@@ -1469,6 +1492,7 @@ Real routes stay in config/clusters.json and config/schedules.json.
 
   if (cmd === "triage") {
     requireBareCite(flags);
+    requireDiagnoseFile(flags);
     maxRetriesFlag(flags);
     const file = flags.file;
     if (!file) throw new Error("triage needs --file.");
@@ -1481,6 +1505,7 @@ Real routes stay in config/clusters.json and config/schedules.json.
 
   if (cmd === "health") {
     requireBareCite(flags);
+    requireDiagnoseFile(flags);
     maxRetriesFlag(flags);
     if (!flags.cluster) throw new Error("health needs --cluster.");
     const targets = String(flags.deliver || "local").split(",").filter(Boolean);

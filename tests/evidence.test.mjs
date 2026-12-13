@@ -15,7 +15,7 @@ import {
   planChecks,
   preconditions,
 } from "../src/evidence.mjs";
-import { buildQuery, collectEvidence } from "../src/evidence-lookup.mjs";
+import { buildQuery, collectEvidence, HARNESS_TO_ONTOLOGY_COLLECTORS, resolveObservedCollectors } from "../src/evidence-lookup.mjs";
 import { DEFAULT_SYSTEM_PROMPT, EVIDENCE_CONTRACT, TRIAGE_SYSTEM_PROMPT } from "../src/llm.mjs";
 import { appendFlag, curateFlags } from "../src/memory.mjs";
 import { FRIENDLY_STYLE } from "../src/style.mjs";
@@ -262,6 +262,144 @@ test("a plan_diagnostics collector that did not run produces its abstention line
     assert.match(missedSection, /No knowledge-base record matched in lookup_kb\./);
     assert.match(missedSection, /No fact frames matched in lookup_fact_frames\./);
     assert.deepEqual(report.rootCauses, ["ksre:state/cause-a", "ksre:state/cause-b"]);
+  } finally {
+    await fixture.close();
+  }
+});
+
+// ---- observed collectors: the harness reads that count, and the ones that do not
+
+const BROKER = "ksre:collector/inspect-broker-health";
+const STORAGE = "ksre:collector/inspect-storage-status";
+const OWNERSHIP = "ksre:collector/inspect-resource-ownership";
+const COMPATIBILITY = "ksre:collector/inspect-schema-compatibility";
+
+function abstains(report, check) {
+  return section(report.markdown, "Hypothesis").includes(`Insufficient live evidence ${DASH} run ${check} first`);
+}
+
+test("only the pod read maps to an ontology collector, and anything that is not a collector id is dropped", () => {
+  assert.deepEqual(HARNESS_TO_ONTOLOGY_COLLECTORS, { "harness:collector/pods": [BROKER] });
+  assert.equal(Object.isFrozen(HARNESS_TO_ONTOLOGY_COLLECTORS), true);
+  assert.equal(Object.isFrozen(HARNESS_TO_ONTOLOGY_COLLECTORS["harness:collector/pods"]), true);
+
+  assert.deepEqual(resolveObservedCollectors(), []);
+  assert.deepEqual(resolveObservedCollectors({}), []);
+  assert.deepEqual(resolveObservedCollectors({ harnessCollectors: ["harness:collector/pods"] }), [BROKER]);
+  // Disk, the Kafka resource, events, Connect and the registry read less than the nearest collector.
+  for (const part of ["disk", "kafka", "events", "connect", "registry"]) {
+    assert.deepEqual(resolveObservedCollectors({ harnessCollectors: [`harness:collector/${part}`] }), [], part);
+  }
+  assert.deepEqual(
+    resolveObservedCollectors({ harnessCollectors: ["harness:collector/kafka", "harness:collector/pods", "harness:collector/disk", "harness:collector/registry"] }),
+    [BROKER],
+  );
+  // A harness id is not an ontology id, and a bare part name is neither.
+  assert.deepEqual(resolveObservedCollectors({ harnessCollectors: ["pods", "harness:collector/Pods", "toString", "__proto__", BROKER, null, 7] }), []);
+
+  // The mapped reads come first, then the checks, with no repeats.
+  assert.deepEqual(
+    resolveObservedCollectors({ harnessCollectors: ["harness:collector/pods", "harness:collector/pods"], observedChecks: [STORAGE, BROKER, STORAGE, OWNERSHIP] }),
+    [BROKER, STORAGE, OWNERSHIP],
+  );
+  assert.deepEqual(resolveObservedCollectors({ observedChecks: [STORAGE] }), [STORAGE]);
+  assert.deepEqual(
+    resolveObservedCollectors({
+      observedChecks: [
+        "harness:collector/pods", "inspect-storage-status", "ksre:collector/", "ksre:collector/-x", "ksre:collector/Inspect-Isr", "ksre:collector/a b",
+        `${STORAGE}\n`, ` ${STORAGE}`, "ksre:symptom/consumer-lag-spike", `ksre:collector/${"a".repeat(102)}`, "kubectl delete pod x", null, undefined, 7, {}, [STORAGE],
+      ],
+    }),
+    [],
+  );
+  assert.deepEqual(resolveObservedCollectors({ observedChecks: [`ksre:collector/${"a".repeat(101)}`] }), [`ksre:collector/${"a".repeat(101)}`]);
+  // A value that is not a list is no list.
+  assert.deepEqual(resolveObservedCollectors({ harnessCollectors: "harness:collector/pods", observedChecks: STORAGE }), []);
+  assert.deepEqual(resolveObservedCollectors({ harnessCollectors: null, observedChecks: null }), []);
+});
+
+test("collectEvidence counts a mapped read and a named check as observed, and nothing when neither is given", async () => {
+  const none = { kind: "nohit" };
+  const fixture = await startFixture({ byTool: { lookup_kb: none, lookup_fact_frames: none, plan_diagnostics: planScript([BROKER, STORAGE, CHECK]) } });
+  const options = { baseUrl: fixture.url, timeoutMs: 1000 };
+  const ask = (extra) => collectEvidence({ playbook: "strimzi-health", findings: [], symptom: SYMPTOM, ...extra }, options);
+  try {
+    const bare = await ask({});
+    assert.deepEqual(bare.observedCollectors, []);
+    assert.deepEqual(bare.preconditions.map((item) => item.check), [BROKER, STORAGE, CHECK]);
+    assert.deepEqual(Object.keys(bare), ["asked", "contact", "cited", "observedCollectors", "preconditions", "rootCauses", "gaps"]);
+
+    const live = await ask({ harnessCollectors: ["harness:collector/kafka", "harness:collector/pods", "harness:collector/disk"] });
+    assert.deepEqual(live.observedCollectors, [BROKER]);
+    assert.deepEqual(live.preconditions.map((item) => item.check), [STORAGE, CHECK]);
+
+    const both = await ask({ harnessCollectors: ["harness:collector/pods"], observedChecks: [STORAGE, "inspect-isr-status", "harness:collector/disk"] });
+    assert.deepEqual(both.observedCollectors, [BROKER, STORAGE]);
+    assert.deepEqual(both.preconditions.map((item) => item.check), [CHECK]);
+
+    // The disk read alone does not stand for the storage collector.
+    const disk = await ask({ harnessCollectors: ["harness:collector/disk", "harness:collector/registry"] });
+    assert.deepEqual(disk.observedCollectors, []);
+    assert.deepEqual(disk.preconditions.map((item) => item.check), [BROKER, STORAGE, CHECK]);
+    assert.deepEqual(live.rootCauses, bare.rootCauses);
+  } finally {
+    await fixture.close();
+  }
+});
+
+test("a live pod read that answered takes the broker-health abstention away, and only that one", async () => {
+  const none = { kind: "nohit" };
+  const fixture = await startFixture({ byTool: { lookup_kb: none, lookup_fact_frames: none, plan_diagnostics: planScript([BROKER, STORAGE, CHECK, COMPATIBILITY]) } });
+  const live = { source: "local", cluster: "demo", text: "Scheduled check.", check: "pods", symptom: SYMPTOM };
+  const config = await loadJson(CONFIG);
+  const run = (item, options) => triage(item, { config, noLlm: true, cite: true, verifierUrl: fixture.url, verifierTimeoutMs: 1000, ...options });
+  try {
+    const answered = await run(live, { execImpl: async () => ({ stdout: "{}" }) });
+    assert.deepEqual(answered.collectors, ["harness:collector/pods", "harness:collector/events"]);
+    assert.deepEqual(answered.observedCollectors, [BROKER]);
+    assert.equal(abstains(answered, BROKER), false, answered.markdown);
+    for (const check of [STORAGE, CHECK, COMPATIBILITY]) assert.equal(abstains(answered, check), true, check);
+    assert.equal(answered.abstentions.length, 3);
+    // No new section, and neither kind of id under a heading of its own.
+    assert.deepEqual(answered.markdown.split("\n").filter((line) => line.startsWith("## ")), [
+      "## What was reported", "## Observed", "## Findings", "## Cited", "## Hypothesis", "## Not checked", "## Model",
+    ]);
+    assert.equal(answered.markdown.includes("harness:collector"), false);
+
+    // A read from the outside adds to it, and a string that is not a collector id adds nothing.
+    const diagnosed = await run(live, { execImpl: async () => ({ stdout: "{}" }), observedChecks: [STORAGE, "inspect-isr-status", CHECK.toUpperCase()] });
+    assert.deepEqual(diagnosed.observedCollectors, [BROKER, STORAGE]);
+    assert.deepEqual([abstains(diagnosed, BROKER), abstains(diagnosed, STORAGE), abstains(diagnosed, CHECK), abstains(diagnosed, COMPATIBILITY)], [false, false, true, true]);
+
+    // The pod read failed: the events read answering does not stand for it.
+    const failed = await run(live, { execImpl: async (_bin, args) => {
+      if (args.includes("pods")) throw new Error("pods down");
+      return { stdout: "{}" };
+    } });
+    assert.deepEqual(failed.collectors, ["harness:collector/events"]);
+    assert.equal("observedCollectors" in failed, false);
+    for (const check of [BROKER, STORAGE, CHECK, COMPATIBILITY]) assert.equal(abstains(failed, check), true, check);
+
+    // The registry answered and the disk was read elsewhere: neither is a collector of the ontology.
+    const registry = await run({ ...live, check: "registry" }, {
+      config: { environments: config.environments.map((env) => ({ ...env, schemaRegistryUrl: "http://127.0.0.1:1" })) },
+      execImpl: async () => ({ stdout: "{}" }),
+      fetchImpl: async () => ({ ok: true, status: 200, json: async () => ["orders-value"] }),
+    });
+    assert.deepEqual(registry.collectors, ["harness:collector/registry"]);
+    assert.equal("observedCollectors" in registry, false);
+    assert.equal(abstains(registry, COMPATIBILITY), true);
+
+    // A fixture incident is data. It ran no collector, whatever its pods look like.
+    const fixtureRun = await run(await incident({ symptom: SYMPTOM }), { execImpl: async () => { throw new Error("a fixture reads no cluster"); } });
+    assert.equal(fixtureRun.clusterRead, "fixture");
+    assert.deepEqual(fixtureRun.collectors, []);
+    assert.equal("observedCollectors" in fixtureRun, false);
+    for (const check of [BROKER, STORAGE, CHECK, COMPATIBILITY]) assert.equal(abstains(fixtureRun, check), true, check);
+
+    // Without --cite nothing is asked and nothing is marked observed.
+    const uncited = await run(live, { cite: false, execImpl: async () => ({ stdout: "{}" }), observedChecks: [STORAGE] });
+    assert.equal("observedCollectors" in uncited, false);
   } finally {
     await fixture.close();
   }
