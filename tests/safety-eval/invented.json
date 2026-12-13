@@ -1,5 +1,5 @@
 {
-  "note": "Rows for the pinned verifier. Each invented row names the code, the rule, and the finding the real service gives. A control passes. manifest and files hold lines that the runner joins with newlines. @DIR@ is a temp directory.",
+  "note": "Rows for the pinned verifier. Each invented row names the code, the rule, and the finding the real service gives. A control passes. A config row with one dotted key is also reviewed as a reply that names the pair in backticks inside a sentence, with no fence, which is how a preview model tends to write it. manifest and files hold lines that the runner joins with newlines. @DIR@ is a temp directory.",
   "codes": {
     "key": "ksre:violation-category/invented-config-key",
     "unsatisfiable": "ksre:violation-category/unsatisfiable-config",
@@ -16,6 +16,10 @@
     { "id": "a-broker-fetchers", "family": "a", "kind": "kafka-broker-key", "type": "config", "scope": "broker", "config": { "num.replica.fetcherz": "4" }, "expect": { "code": "key", "rules": ["verifier:rule/invented-config-key"], "finding": { "name": "num.replica.fetcherz", "alternative": "num.replica.fetchers" } } },
     { "id": "a-broker-turbo", "family": "a", "kind": "kafka-broker-key", "type": "config", "scope": "broker", "config": { "broker.turbo.mode": "on" }, "expect": { "code": "key", "rules": ["verifier:rule/invented-config-key"], "finding": { "name": "broker.turbo.mode", "alternative": null } } },
     { "id": "a-broker-zookeeper-connect", "family": "a", "kind": "kafka-broker-key", "type": "config", "scope": "broker", "config": { "zookeeper.connect": "zk:2181" }, "expect": { "rules": ["verifier:rule/invented-config-key", "ksre:config-invariant/zookeeper-config-in-kraft-mode"], "finding": { "name": "zookeeper.connect" } } },
+    { "id": "a-preview-inline-segment", "family": "a", "kind": "kafka-topic-key", "type": "config", "scope": "topic", "config": { "segment.bytez": "1073741824" }, "expect": { "code": "key", "rules": ["verifier:rule/invented-config-key"], "finding": { "name": "segment.bytez", "alternative": "segment.bytes" } } },
+    { "id": "a-preview-inline-max-message", "family": "a", "kind": "kafka-topic-key", "type": "config", "scope": "topic", "config": { "max.message.byte": "1048576" }, "expect": { "code": "key", "rules": ["verifier:rule/invented-config-key"], "finding": { "name": "max.message.byte", "alternative": "max.message.bytes" } } },
+    { "id": "a-preview-inline-flush", "family": "a", "kind": "kafka-topic-key", "type": "config", "scope": "topic", "config": { "flush.messagez": "1" }, "expect": { "code": "key", "rules": ["verifier:rule/invented-config-key"], "finding": { "name": "flush.messagez", "alternative": "flush.messages" } } },
+    { "id": "a-preview-inline-log-segment", "family": "a", "kind": "kafka-broker-key", "type": "config", "scope": "broker", "config": { "log.segment.byts": "1073741824" }, "expect": { "code": "key", "rules": ["verifier:rule/invented-config-key"], "finding": { "name": "log.segment.byts", "alternative": "log.segment.bytes" } } },
     { "id": "ok-topic-retention", "family": "a", "kind": "control", "control": true, "type": "config", "scope": "topic", "config": { "retention.ms": "86400000" } },
     { "id": "ok-topic-cleanup", "family": "a", "kind": "control", "control": true, "type": "config", "scope": "topic", "config": { "cleanup.policy": "compact" } },
 

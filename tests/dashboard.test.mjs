@@ -40,7 +40,7 @@ import { decodePrefill } from "../src/debug.mjs";
 import { readFile as readFileRaw } from "node:fs/promises";
 import { addAgentNote, appendAck, appendDecision, appendFlag, appendNoteEvent, curateFlags, listActiveAcks, listOpenFlags, promoteNote, readNotes } from "../src/memory.mjs";
 import { summarize } from "../src/llm.mjs";
-import { listProfiles, modelRequestOptions, normalizeLlmConfig, readSelection } from "../src/models.mjs";
+import { listProfiles, modelRequestOptions, normalizeLlmConfig, readSelection, writeSelection } from "../src/models.mjs";
 import { causeKey, groupFindings } from "../src/findings.mjs";
 import { readdir as readdirFile, unlink as unlinkFile, utimes } from "node:fs/promises";
 
@@ -1830,6 +1830,77 @@ test("the Model chip is a dropdown when several models are configured, and the c
   } finally {
     await new Promise((resolve) => server.close(resolve));
   }
+});
+
+test("the Model chip tags a preview model only while one is in use, and the state says so", async () => {
+  const paths = await fixture();
+  const llmFile = path.join(path.dirname(paths.configPath), "llm.json");
+  const stateFile = path.join(path.dirname(paths.statePath), "llm-selection.json");
+  const fetchImpl = async () => ({ ok: true, status: 200, async json() { return { data: [{ id: "big" }, { id: "small" }, { id: "from-env" }] }; } });
+  const chip = (html) => html.match(/<p class="model-state"[\s\S]*?<\/p>/)[0];
+  const TAG = '<span class="badge badge-warn model-preview"';
+  const read = async (env = {}) => {
+    const status = await collectStatus({ ...paths, now: NOW, env, fetchImpl });
+    return { llm: status.llm, chip: chip(renderDashboard(status)) };
+  };
+
+  // No preview model anywhere: no tag, and the state holds no preview key at all.
+  await writeFile(llmFile, JSON.stringify({ default: "omlx", models: [
+    { name: "omlx", label: "oMLX", baseUrl: "http://127.0.0.1:1/v1", model: "big" },
+    { name: "ollama", baseUrl: "http://127.0.0.1:2/v1", model: "small" },
+  ] }), "utf8");
+  const plain = await read();
+  assert.equal("preview" in plain.llm, false);
+  assert.equal("previewModels" in plain.llm, false);
+  assert.deepEqual(plain.llm.options, [{ name: "omlx", label: "oMLX", model: "big" }, { name: "ollama", label: "ollama", model: "small" }]);
+  assert.equal(plain.chip.includes(TAG), false);
+  assert.equal(plain.chip.includes("preview"), false);
+
+  // A preview model that is listed but not the one in use is named in the menu, and the chip has no tag.
+  await writeFile(llmFile, JSON.stringify({ default: "omlx", models: [
+    { name: "omlx", label: "oMLX", baseUrl: "http://127.0.0.1:1/v1", model: "big" },
+    { name: "spark", label: "Spark", baseUrl: "http://127.0.0.1:2/v1", model: "small", preview: true },
+  ] }), "utf8");
+  const listed = await read();
+  assert.equal("preview" in listed.llm, false);
+  assert.deepEqual(listed.llm.options, [{ name: "omlx", label: "oMLX", model: "big" }, { name: "spark", label: "Spark", model: "small", preview: true }]);
+  assert.match(listed.chip, /Spark · small · preview<\/option>/);
+  assert.match(listed.chip, /oMLX · big<\/option>/);
+  assert.equal(listed.chip.includes(TAG), false);
+
+  // Chosen: the state says preview and names the model, and the chip carries the tag.
+  await writeSelection(stateFile, "spark");
+  const chosen = await read();
+  assert.equal(chosen.llm.selected, "spark");
+  assert.equal(chosen.llm.preview, true);
+  assert.deepEqual(chosen.llm.previewModels, ["spark"]);
+  assert.equal(chosen.chip.includes(`${TAG} title="Preview model (spark): `), true);
+  assert.match(chosen.chip, />preview<\/span><\/p>$/);
+  assert.match(chosen.chip, /withheld from Slack, Teams and email/);
+
+  // hybrid calls its local and remote models whatever is selected, so a preview local model is in use.
+  await writeSelection(stateFile, "far");
+  await writeFile(llmFile, JSON.stringify({ mode: "hybrid", local: "spark", remote: "far", models: [
+    { name: "spark", baseUrl: "http://127.0.0.1:1/v1", model: "big", preview: true },
+    { name: "far", baseUrl: "https://llm.example.com/v1", model: "small", allowRemote: true },
+  ] }), "utf8");
+  const hybrid = await read();
+  assert.equal(hybrid.llm.selected, "far");
+  assert.equal(hybrid.llm.preview, true);
+  assert.deepEqual(hybrid.llm.previewModels, ["spark"]);
+  assert.equal(hybrid.chip.includes(TAG), true);
+
+  // LOCAL_LLM_PREVIEW=1 marks the environment's model the same way, with no llm.json.
+  await unlinkFile(llmFile);
+  await unlinkFile(stateFile);
+  const base = { LOCAL_LLM_BASE_URL: "http://127.0.0.1:3/v1", LOCAL_LLM_MODEL: "from-env" };
+  const fromEnv = await read({ ...base, LOCAL_LLM_PREVIEW: "1" });
+  assert.equal(fromEnv.llm.preview, true);
+  assert.deepEqual(fromEnv.llm.previewModels, ["env"]);
+  assert.equal(fromEnv.chip.includes(TAG), true);
+  const notPreview = await read(base);
+  assert.equal("preview" in notPreview.llm, false);
+  assert.equal(notPreview.chip.includes(TAG), false);
 });
 
 test("taskModelOptions follows the task budget, then the model budget, then 1500", () => {

@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { loadJson } from "../src/clusters.mjs";
+import { PREVIEW_CAP_PREFIX, PREVIEW_HOSTED_LEAD, PREVIEW_LOCAL_LEAD } from "../src/report.mjs";
 import { triage } from "../src/triage.mjs";
 
 const LOCAL_LEAD = "A local model restated the facts below. The sections above stay authoritative.";
@@ -32,7 +33,8 @@ function anthropicReply(text, stopReason) {
   return { stop_reason: stopReason, content: [{ type: "text", text }] };
 }
 
-async function healthReport(llm, reply) {
+// `ok` says whether a call succeeds. A call that does not answers HTTP 503, a provider error.
+async function healthReport(llm, reply, ok = () => true) {
   const seen = [];
   const report = await triage(INCIDENT, {
     config: await loadJson(new URL("../config/clusters.example.json", import.meta.url)),
@@ -41,6 +43,7 @@ async function healthReport(llm, reply) {
       ...llm,
       fetchImpl: async (url, init) => {
         seen.push({ url: String(url), body: JSON.parse(init.body) });
+        if (!ok(seen.length)) return { ok: false, status: 503 };
         const payload = typeof reply === "function" ? reply(seen.length) : reply;
         return { ok: true, json: async () => payload };
       },
@@ -284,4 +287,57 @@ test("hybrid labels the endpoint that answered and still calls remote first", as
   assert.deepEqual(hosted.seen.map((call) => call.url), ["https://api.example.com/v1/chat/completions"]);
   assert.equal(modelSection(hosted.report.markdown), `${HOSTED_LEAD}\n\n${text}`);
   assert.equal(modelSection(hosted.report.markdown).includes("local"), false);
+});
+
+test("a preview model gets the preview sentence, local or hosted, and the answer is unchanged", async () => {
+  assert.equal(PREVIEW_LOCAL_LEAD, "A preview local model restated the facts below (preview model: treat as untrusted prose and verify against Observed and Findings above). The sections above stay authoritative.");
+  assert.equal(PREVIEW_HOSTED_LEAD, "A preview hosted model restated the facts below (preview model: treat as untrusted prose and verify against Observed and Findings above). The sections above stay authoritative.");
+  assert.equal(PREVIEW_HOSTED_LEAD.includes("local"), false);
+  const text = "Alpha is ready.";
+  const local = await healthReport({ baseUrl: "http://127.0.0.1:9/v1", preview: true }, openaiReply(text, "stop"));
+  const hosted = await healthReport({ baseUrl: "https://api.example.com/v1", allowRemote: true, preview: true }, openaiReply(text, "stop"));
+  const claude = await healthReport({ api: "anthropic", baseUrl: "https://api.example.com", allowRemote: true, preview: true }, anthropicReply(text, "end_turn"));
+  assert.equal(modelSection(local.report.markdown), `${PREVIEW_LOCAL_LEAD}\n\n${text}`);
+  assert.equal(modelSection(hosted.report.markdown), `${PREVIEW_HOSTED_LEAD}\n\n${text}`);
+  assert.equal(modelSection(claude.report.markdown), `${PREVIEW_HOSTED_LEAD}\n\n${text}`);
+  for (const { report } of [local, hosted, claude]) {
+    assert.equal(report.model.preview, true);
+    assert.equal(report.model.text, text);
+    assert.equal(report.markdown.split("\n").filter((line) => line.startsWith("## ")).length, 7, "the seven headings, and no new one");
+  }
+
+  // Anything but true is not a preview: the sentence is the usual one and the report holds no preview key.
+  for (const preview of [undefined, false, "true", 1]) {
+    const plain = await healthReport({ baseUrl: "http://127.0.0.1:9/v1", preview }, openaiReply(text, "stop"));
+    assert.equal(modelSection(plain.report.markdown), `${LOCAL_LEAD}\n\n${text}`, String(preview));
+    assert.equal("preview" in plain.report.model, false, String(preview));
+  }
+});
+
+test("a preview answer cut at the token cap still says preview", async () => {
+  const cut = await healthReport({ baseUrl: "http://127.0.0.1:9/v1", preview: true }, openaiReply("Alpha is ready. Beta is still", "length"));
+  assert.equal(modelSection(cut.report.markdown), `${PREVIEW_LOCAL_LEAD}\n\nAlpha is ready.\n\n${CAP_NOTE}`);
+  const nothing = await healthReport({ baseUrl: "https://api.example.com/v1", allowRemote: true, preview: true }, openaiReply("Beta is still", "length"));
+  assert.equal(modelSection(nothing.report.markdown), `${PREVIEW_CAP_PREFIX}${CAP_ONLY}`);
+  assert.equal(modelSection(nothing.report.markdown), "Preview model: The reply stopped at the token cap. The sections above stay authoritative.");
+  assert.equal(nothing.report.markdown.includes("Beta"), false);
+});
+
+test("hybrid says preview only when the preview model is the one that answered", async () => {
+  const text = "Alpha is ready.";
+  const remote = { baseUrl: "https://api.example.com/v1", model: "writer", allowRemote: true };
+  const local = { baseUrl: "http://127.0.0.1:9/v1", model: "writer", preview: true };
+  const fellBack = await healthReport(
+    { mode: "hybrid", remote, local },
+    (call) => (call === 1 ? null : openaiReply(text, "stop")),
+    (call) => call !== 1,
+  );
+  assert.deepEqual(fellBack.seen.map((call) => call.url), ["https://api.example.com/v1/chat/completions", "http://127.0.0.1:9/v1/chat/completions"]);
+  assert.equal(modelSection(fellBack.report.markdown), `${PREVIEW_LOCAL_LEAD}\n\n${text}`);
+  assert.equal(fellBack.report.model.preview, true);
+
+  const answered = await healthReport({ mode: "hybrid", remote, local }, () => openaiReply(text, "stop"));
+  assert.deepEqual(answered.seen.map((call) => call.url), ["https://api.example.com/v1/chat/completions"]);
+  assert.equal(modelSection(answered.report.markdown), `${HOSTED_LEAD}\n\n${text}`);
+  assert.equal("preview" in answered.report.model, false);
 });

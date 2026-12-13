@@ -70,11 +70,14 @@ Add a `spark-nvfp4` entry to your gitignored `config/llm.json` (copied from `con
       "baseUrl": "http://127.0.0.1:18090/v1",
       "model": "kafka-sre-gemma4-31b-nvfp4",
       "api": "openai",
-      "timeoutSeconds": 120
+      "timeoutSeconds": 120,
+      "preview": true
     }
   ]
 }
 ```
+
+`"preview": true` marks this checkpoint as the preview it is (`v5.0.0-preview.2`). The report's *Model* section then starts with `A preview local model restated the facts below (preview model: treat as untrusted prose and verify against Observed and Findings above). The sections above stay authoritative.`, the dashboard's Model chip shows a `preview` tag, and the model's text is withheld from Slack, Teams and email: those get one line in the *Model* section that says why, and the local `outbox/` report keeps the whole text. Keep the flag on until the checkpoint is no longer a preview. See [A preview model](how-to.md#several-models-and-choosing-one) for the rules and for `KAFKA_SRE_EXTERNAL_WITHHOLD_MODEL=1`, which withholds every model's text from those channels.
 
 Or use the environment-variable fallback against the example incident (no `config/llm.json` or live cluster needed):
 
@@ -82,8 +85,11 @@ Or use the environment-variable fallback against the example incident (no `confi
 LOCAL_LLM_BASE_URL=http://127.0.0.1:18090/v1 \
 LOCAL_LLM_MODEL=kafka-sre-gemma4-31b-nvfp4 \
 LOCAL_LLM_API=openai \
+LOCAL_LLM_PREVIEW=1 \
 node src/cli.mjs triage --file incidents/example-lag.json --config config/clusters.example.json
 ```
+
+`LOCAL_LLM_PREVIEW=1` is the environment's form of `"preview": true`. Only the value `1` turns it on.
 
 Note that the `LOCAL_LLM_*` environment fallback has no timeout setting and uses the client's 30-second default. Prefer `config/llm.json` with `"timeoutSeconds": 120` for routine runs, since this server decodes at about 10 tokens/s. Report summaries allow up to 600 output tokens. The dashboard's state brief, digest, note suggestion, and notes tidy allow 1500 unless that model sets `maxTokens` or `taskMaxTokens` (`brief`, `digest`, `note`, `tidy`). [Issue 48](https://github.com/aywengo/kafka-sre-harness-local/issues/48) records that 1500 tokens still returned no answer on a reasoning model, so turning thinking off with `chatTemplateKwargs` is the change that produced an answer. There is no `LOCAL_LLM_MAX_TOKENS`. One environment variable cannot give different models different budgets, and `llm.json` is already where per-model settings live. Leave `LOCAL_LLM_API_KEY` unset unless you configure `--api-key` on vLLM. A model server that is down or a closed tunnel is never fatal to the harness: reports still render every fact section and state that the model was not reached.
 

@@ -158,6 +158,9 @@ export function normalizeLlmConfig(value) {
     const seconds = entry.timeoutSeconds ?? undefined;
     if (seconds !== undefined && (!Number.isFinite(seconds) || seconds < 1 || seconds > 3600)) throw new Error(`llm config model "${name}": "timeoutSeconds" must be between 1 and 3600.`);
     if (entry.systemPrompt !== undefined && typeof entry.systemPrompt !== "string") throw new Error(`llm config model "${name}": "systemPrompt" must be text.`);
+    // A preview model is labelled in the report, and its text stays off Slack,
+    // Teams and email (see externalReportMarkdown in channels.mjs).
+    if (entry.preview !== undefined && typeof entry.preview !== "boolean") throw new Error(`llm config model "${name}": "preview" must be true or false.`);
     const chatTemplateKwargs = normalizeChatTemplateKwargs(entry.chatTemplateKwargs, name, api);
     // Same shape of check as timeoutSeconds: left out is fine, a present value
     // has to be in range, and a bad one throws so the dashboard can report it.
@@ -177,6 +180,8 @@ export function normalizeLlmConfig(value) {
       allowRemote: entry.allowRemote === true,
       maxTokens,
       taskMaxTokens,
+      // Only present when true, so a model that is not a preview keeps its keys.
+      ...(entry.preview === true ? { preview: true } : {}),
     };
   });
   const fallback = value.default === undefined ? "" : String(value.default);
@@ -213,6 +218,7 @@ export function environmentProfile(env = process.env) {
     timeoutMs: undefined,
     allowRemote: env.LOCAL_LLM_ALLOW_REMOTE === "1",
     source: "environment",
+    ...(env.LOCAL_LLM_PREVIEW === "1" ? { preview: true } : {}),
   };
 }
 
@@ -235,6 +241,7 @@ export function listProfiles(config, env = process.env) {
     maxTokens: entry.maxTokens,
     taskMaxTokens: entry.taskMaxTokens,
     source: "config",
+    ...(entry.preview === true ? { preview: true } : {}),
   }));
   const fromEnv = environmentProfile(env);
   if (fromEnv) profiles.push(fromEnv);
@@ -281,7 +288,7 @@ export async function resolveLlm({ configFile, stateFile, env = process.env, nam
 // model that has no key sends none instead of reading LOCAL_LLM_API_KEY.
 export function summarizeOptions(profile) {
   if (!profile) return {};
-  const options = { baseUrl: profile.baseUrl, api: profile.api ?? "openai", model: profile.model, apiKey: profile.apiKey ?? "", allowRemote: profile.allowRemote };
+  const options = { baseUrl: profile.baseUrl, api: profile.api ?? "openai", model: profile.model, apiKey: profile.apiKey ?? "", allowRemote: profile.allowRemote, ...(profile.preview === true ? { preview: true } : {}) };
   if (profile.systemPrompt !== undefined) options.systemPrompt = profile.systemPrompt;
   if (profile.timeoutMs !== undefined) options.timeoutMs = profile.timeoutMs;
   if (profile.chatTemplateKwargs !== undefined) options.chatTemplateKwargs = profile.chatTemplateKwargs;
