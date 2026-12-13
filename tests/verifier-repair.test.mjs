@@ -799,6 +799,10 @@ describe("verifier repair", () => {
     const clean = await scenario([GOOD_CONFIG], PASS);
     assert.deepEqual(clean.report.verification, { maxRetries: 1, retries: 0, initialVerdict: "pass", finalVerdict: "pass", outcome: "verified", timeoutMs: 3000 });
     assert.match(clean.report.markdown, /Verifier: initial pass, final pass, retries 0 of 1, outcome verified\./);
+    // The model text is reviewed once: one pass note, and it is never taken for a forged one.
+    assert.equal(clean.report.model.text.match(/Checked by the verifier\. Verdict pass\./g).length, 1);
+    assert.equal(clean.report.model.text.includes("Not checked by the verifier"), false);
+    assert.equal(clean.report.markdown.includes("Not checked by the verifier"), false);
   });
 
   test("a retry that leaves nothing to check and names nothing is withdrawn, never repaired", async () => {

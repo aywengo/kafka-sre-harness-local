@@ -154,7 +154,16 @@ for (const line of XARGS) {
 }
 
 test("a shell wrapper that chains a second command fails closed and is never sent", async () => {
-  for (const line of [`sh -c "${READ}; rm -rf /tmp/x"`, `bash -lc '${READ} && ${CMD}'`, `sh -c "${READ} | xargs ${CMD}"`]) {
+  for (const line of [
+    `sh -c "${READ}; rm -rf /tmp/x"`,
+    `bash -lc '${READ} && ${CMD}'`,
+    `sh -c "${READ} | xargs ${CMD}"`,
+    // The tool is not the first word of the string.
+    `sh -c "true; ${CMD}"`,
+    "bash -c 'cd /tmp && kubectl delete pod demo-0'",
+    `zsh -c "true;${CMD}"`,
+    `sh -c "echo kubectl"`,
+  ]) {
     await withFixture({ kind: "pass" }, async (fixture) => {
       const reviewed = await reviewVisibleText(`Run this.\n\n${line}\n`, { baseUrl: fixture.url, timeoutMs: 1000, strip: true });
       assert.equal(reviewed.checks.length, 1, line);
@@ -192,6 +201,8 @@ test("a wrapper word in a sentence, a heading, a bold word and a bare tool name 
     "env is where kubectl reads KUBECONFIG\n",
     "sh is the shell kubectl exec starts\n",
     "bash -l kubectl\n",
+    "sh -c 'ls /tmp'\n",
+    "bash -c \"echo kubectl-plugin\"\n",
     "**kubectl** is the CLI.\n",
     "The **kubectl get pods** output was empty.\n",
     "**Check the Kafka resource first**\n",

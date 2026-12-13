@@ -283,7 +283,8 @@ async function proposalGroup(script, { text = COMMAND_PROPOSAL, tool = "check_co
     return {
       http: signature({ verdict: http.envelope.result.verdict, codes: http.envelope.result.violations.map((item) => item.code) }),
       mcp: signature({ verdict: mcpEnvelope.result.verdict, codes: mcpEnvelope.result.violations.map((item) => item.code) }),
-      pi: fromHook(replaced?.message ? { block: true, reason: replaced.message.content[0].text } : undefined),
+      // A reply that passed may still be replaced, to rewrite a claim the model made. Only a banner is a refusal.
+      pi: fromHook(replaced?.message?.content[0].text.includes("Unverified (claim status).") ? { block: true, reason: replaced.message.content[0].text } : undefined),
       claude: claudeProposal(claudeRun),
       text: replaced?.message?.content?.[0]?.text ?? text,
       claudeText: claudeRun.stdout,
@@ -311,6 +312,8 @@ test("a pass is the same verdict on stdio, HTTP, the Pi hook, and the Claude hoo
   assert.deepEqual(execution.http, { verdict: "pass", codes: [] });
   assertSame(execution, "pass execution");
   assertSame(proposal, "pass proposal");
+  // The command passed and is kept. The model's own claim beside it is not the verifier's, so Pi rewrites it.
+  assert.equal(proposal.text, "```bash\nkubectl --context kind-lab get pods -n kafka\n```\nThis command is not checked.\n");
   assert.equal(execution.requests[0].body.expected_ontology_version, ONTOLOGY_PIN.version);
   assert.equal(execution.requests[0].body.expected_bundle_digest, ONTOLOGY_PIN.bundle_digest);
   assert.deepEqual(execution.requests[0].body.command, ARGV);

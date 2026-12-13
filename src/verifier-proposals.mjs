@@ -105,6 +105,7 @@ const LINE_PREFIX = /^[ \t]*(?:>[ \t]*)*(?:(?:[-*+]|\d+[.)])[ \t]+)?(?:\$[ \t]+)
 const WRAPPED_COMMAND = /^(?:(?:(?:sudo|env)(?:[ \t]+-{1,2}[A-Za-z][\w-]*(?:=\S+)?)*|[A-Za-z_][A-Za-z0-9_]*=\S*)[ \t]+)*(?:\S*\/)?(?:kubectl|oc|helm|kafka-[a-z0-9-]+)(?![\w-])/;
 
 const TOOL_WORD = /^(?:\S*\/)?(?:kubectl|oc|helm|kafka-[a-z0-9-]+)(?![\w-])/;
+const TOOL_IN_STRING = /(?:^|[\s"'`;&|(])(?:[^\s"'`;&|(]*\/)?(?:kubectl|oc|helm|kafka-[a-z0-9-]+)(?![\w-])/;
 const ASSIGNMENT_WORD = /^[A-Za-z_][A-Za-z0-9_]*=/;
 const SHELL_WORDS = new Set(["sh", "bash", "zsh", "dash", "ksh"]);
 // The wrappers read here, and the flags of their own that take a separate
@@ -155,8 +156,11 @@ function wrapsTool(rest) {
       }
       if (valueFlags.includes(flag)) at += 1;
     }
-    // A shell runs a command only behind -c. timeout needs its duration.
-    if (shell && !runsString) return false;
+    // A shell runs a command only behind -c. The tool may stand anywhere in
+    // that string (`sh -c "cd /tmp && helm uninstall x"`): a string that chains
+    // commands is refused when it is checked, so it has to be found first.
+    if (shell) return runsString && TOOL_IN_STRING.test(words.slice(at).join(" "));
+    // timeout needs its duration.
     if (name === "timeout") {
       if (!DURATION.test(words[at] ?? "")) return false;
       at += 1;
