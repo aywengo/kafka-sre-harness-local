@@ -385,14 +385,15 @@ test("triage: a grounded answer leaves the report without the key and without th
     "Hypothesis: the broker is the cause. This is unverified until a read-only collector runs.",
     "Not checked: Consumer lag was not read, so no lag number is given.",
   ].join("\n");
-  const { report } = await triageWith(lagIncident, answer);
+  const now = new Date("2026-11-20T16:40:00.000Z");
+  const { report } = await triageWith(lagIncident, answer, { now });
   assert.equal(Object.hasOwn(report, "modelContradictions"), false);
   assert.equal(report.markdown.includes(WARNING_LEAD), false);
   assert.deepEqual(headingsOf(report.markdown), REPORT_HEADINGS);
   // The same report with --no-llm has the same keys apart from what a model adds.
-  const quiet = await triage(lagIncident, { config, noLlm: true, execImpl: async () => { throw new Error("kubectl should not run"); } });
+  const quiet = await triage(lagIncident, { config, noLlm: true, now, execImpl: async () => { throw new Error("kubectl should not run"); } });
   assert.equal(Object.hasOwn(quiet, "modelContradictions"), false);
-  assert.equal(report.markdown.slice(0, report.markdown.indexOf("## Model")), quiet.markdown.slice(0, quiet.markdown.indexOf("## Model")).replace(quiet.at, report.at));
+  assert.equal(report.markdown.slice(0, report.markdown.indexOf("## Model")), quiet.markdown.slice(0, quiet.markdown.indexOf("## Model")));
 });
 
 test("triage: an unreachable cluster described as running is warned about, a faithful answer is not", async () => {
