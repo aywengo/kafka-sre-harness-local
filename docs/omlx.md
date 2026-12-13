@@ -119,3 +119,23 @@ The example incident includes observed facts, so this command does not need a cl
 For cron, export the same two variables in the crontab environment and keep `omlx start` running before `tick`. A down server still writes the fact sections. Model then says it was not reached, and a successful cluster read is still stamped.
 
 `node src/cli.mjs triage ... --no-llm` skips oMLX even when the variables are set. `npm run triage:example` passes `--no-llm`.
+
+### Use it with the deterministic pipeline
+
+The reads, the write gate, the verifier and the memory stores work with no model. oMLX restates what they wrote. The same holds for a DGX Spark vLLM server behind an SSH loopback tunnel (see [DGX Spark](dgx-spark.md#use-it-with-the-deterministic-pipeline)): only the base URL differs.
+
+```bash
+node src/cli.mjs diagnose --cluster demo --symptom ksre:symptom/under-replicated-partitions --json > diagnose.json
+node src/cli.mjs health --cluster demo --cite --diagnose-file diagnose.json
+node src/cli.mjs sandbox run --offline -- triage --file incidents/example-lag.json --config config/clusters.example.json --no-llm
+node src/cli.mjs memory dream --env demo
+node src/cli.mjs memory dream review --env demo
+```
+
+- `diagnose` runs one guarded chain of reads and never calls a model. The loopback verifier has to be running: it names the collectors for the symptom, and the write gate and the verifier pass each read. See [The diagnose command](pi.md#the-diagnose-command).
+- `health --cite --diagnose-file` (or `triage`) writes the fact sections from the reads, the verifier's lookups and the receipts in the diagnose file. oMLX writes the Model section under them. `--cite` asks the loopback verifier, says so under Not checked when it is not running, and is refused with any delivery other than `local`.
+- `sandbox run --offline` rehearses a command with `KUBECONFIG=/dev/null`. Its default `--network none` reaches no model, and no `LOCAL_LLM_*` variable is passed to the command, so give the rehearsed command `--no-llm`. On macOS, `--network loopback` is the mode that can reach `127.0.0.1`. See [Sandbox](sandbox.md).
+- `memory dream --env <env>` asks oMLX for the digest prose, because it is on loopback. The verifier gate and the citation lock then decide which sentences are kept. `--no-llm` writes one fixed sentence for each record. See [Offline consolidation](memory-architecture.md#offline-consolidation-verified-sre-dreaming-v030--29).
+- The dashboard's [`/knowledge` page](how-to.md#the-knowledge-page) shows the dream inbox, the decisions in force, the confirmed incidents and the failure packets. It reads local files and asks no model for those lists.
+
+In Pi, with `KAFKA_SRE_PI_DIAGNOSTIC_PLAN=1`, the harness runs a `<DIAGNOSTIC_PLAN>` when the model writes one (see [Guarded diagnostic chains](pi.md#guarded-diagnostic-chains)). The fine-tuned `kafka-sre-gemma4-31b-nvfp4` checkpoint was not trained to call tools or to write that block, so with it interactive Pi tool calling and a model-written plan wait for tool-call fine-tuning (M10). See [Why not Pi yet](dgx-spark.md#why-not-pi-yet).

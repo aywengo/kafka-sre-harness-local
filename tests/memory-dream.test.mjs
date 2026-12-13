@@ -337,6 +337,459 @@ test("the CLI traces a recorded incident next to its memory, and a sandbox workd
   assert.deepEqual(await tree(path.join(root, ".state")), stateBefore);
 });
 
+// ---- 1b. the rows of the four writers that had no row test (#67) -------------------------------
+//
+// Pi's repair and diagnostic-plan rows, the Claude Code Stop hook's repair row, and the CLI's
+// propose row. Each is read back from memory/traces/YYYY-MM/<session>.jsonl, and each is run
+// again with traces off and with a memory folder that cannot be written: the answer is the same.
+
+const TRACE_KEYS = ["at", "session_id", "source", "environment", "correlation_id", "incident_id", "kind", "gate_action", "verifier_verdict", "summary", "ruled_out", "verified_checks", "outcome"];
+const KEY_CODE = "ksre:violation-category/invented-config-key";
+const KEY_RULE = "verifier:rule/invented-config-key";
+const INVENTED_KEY = {
+  kind: "scripted",
+  verdict: "repair",
+  claim: "cited",
+  violations: [{ code: KEY_CODE, category: KEY_CODE, rule: KEY_RULE, message: "The verifier found a problem." }],
+  findings: [{ subject: "retention.bogus.ms", name: "retention.bogus.ms", code: KEY_CODE, rule: KEY_RULE, pinned_version: "0.3.0", alternative: "retention.ms", redirect_target: null, explanation: "retention.bogus.ms is not a Kafka config key." }],
+};
+// The reply names a token in its prose. Nothing of a reply may reach a trace.
+const BAD_REPLY = `The topic is under replicated. The ticket quotes ${GH_TOKEN} and ${AWS_KEY}. Try this setting.\n\n\`\`\`properties\nretention.bogus.ms=1\n\`\`\`\n`;
+const GOOD_REPLY = "The topic is under replicated. Try this setting.\n\n```properties\nretention.ms=86400000\n```\n";
+const PI_ENV = {
+  KAFKA_SRE_MEMORY: undefined,
+  KAFKA_SRE_SANDBOX_WORKDIR: undefined,
+  KAFKA_SRE_TRACES: undefined,
+  KAFKA_SRE_AUDIT: undefined,
+  KAFKA_SRE_PI_DIAGNOSTIC_PLAN: undefined,
+  KAFKA_SRE_VERIFIER_MAX_RETRIES: undefined,
+};
+
+const piAssistant = (reply) => ({ message: { role: "assistant", content: [{ type: "text", text: reply }] } });
+const piUser = (prompt) => ({ message: { role: "user", content: [{ type: "text", text: prompt }] } });
+const piShown = (result) => (result?.message ? result.message.content.map((part) => part.text).join("\n") : null);
+const repairSummary = (initial, final, retries, max, outcome) => `verifier initial ${initial} final ${final} retries ${retries} of ${max} outcome ${outcome}`;
+
+function traceRow(fields) {
+  return { environment: "", correlation_id: "", incident_id: "", gate_action: "", verifier_verdict: "", ruled_out: [], verified_checks: [], ...fields };
+}
+
+async function actionRows(memory) {
+  const rows = [];
+  for (const name of (await tree(path.join(memory, "actions"))).filter((item) => item.endsWith("log.jsonl"))) rows.push(...await jsonl(path.join(memory, "actions", name)));
+  return rows;
+}
+
+// Three memory folders beside the traced one: one for a run with traces off, one whose traces
+// entry is a file, and one that sits under a file, so nothing at all can be written there.
+async function otherMemories(base) {
+  const half = path.join(base, "memory-half");
+  await mkdir(half, { recursive: true });
+  await writeFile(path.join(half, "traces"), "not a folder\n");
+  await writeFile(path.join(base, "blocked"), "not a folder\n");
+  return { off: path.join(base, "memory-off"), half, blocked: path.join(base, "blocked", "memory") };
+}
+
+// What the three left behind: the action row is still written where it can be, and no trace is.
+async function assertNoTraces(base, others, actionCount, label) {
+  assert.equal((await actionRows(others.off)).length, actionCount, `${label}: traces off keeps the action row`);
+  assert.equal((await actionRows(others.half)).length, actionCount, `${label}: a blocked traces folder keeps the action row`);
+  const made = await tree(base);
+  assert.deepEqual(made.filter((name) => name.startsWith("memory-off/traces") || name.startsWith("memory-half/traces/") || name.startsWith("blocked/")), [], label);
+  assert.equal(await text(path.join(others.half, "traces")), "not a folder\n", label);
+  assert.equal(await text(path.join(base, "blocked")), "not a folder\n", label);
+}
+
+// One Pi session against a scripted loopback verifier. sent is every follow-up the gate asked
+// Pi to deliver, and ran is every command line the fake kubectl was started with.
+async function piSession(script, options, env, body) {
+  const fixture = await startFixture(script);
+  const handlers = {};
+  const sent = [];
+  const ran = [];
+  const pi = {
+    on(name, fn) { handlers[name] = fn; },
+    sendUserMessage(message, how) { sent.push([message, how]); },
+  };
+  try {
+    return await withEnv({ ...PI_ENV, ...env }, async () => {
+      writeGate(pi, {
+        now: NOW,
+        verifierUrl: fixture.url,
+        verifierTimeoutMs: 5000,
+        runDiagnosticCommand: async (argv) => {
+          ran.push(argv.join(" "));
+          return { return_code: 0, stdout: `demo-broker-0 Running --token=${GH_TOKEN}\n`, stderr: "" };
+        },
+        ...options,
+      });
+      const shown = await body(handlers, sent);
+      return { shown, sent: [...sent], ran: [...ran], requests: fixture.requests.length };
+    });
+  } finally {
+    await fixture.close();
+  }
+}
+
+// A reply the verifier asks to have repaired, the echo of the follow-up, and the corrected reply.
+async function piRepairedTurn(options, env = {}) {
+  return piSession({ sequence: [INVENTED_KEY, { kind: "pass" }] }, { maxRetries: 1, ...options }, env, async (handlers, sent) => {
+    const shown = [piShown(await handlers.message_end(piUser("why is the topic under replicated")))];
+    shown.push(piShown(await handlers.message_end(piAssistant(BAD_REPLY))));
+    shown.push(piShown(await handlers.message_end(piUser(sent[0][0]))));
+    shown.push(piShown(await handlers.message_end(piAssistant(GOOD_REPLY))));
+    return shown;
+  });
+}
+
+// With no retry left, the first failing reply settles the turn.
+async function piFailClosedTurn(options, env = {}) {
+  return piSession(INVENTED_KEY, { maxRetries: 0, ...options }, env, async (handlers) => [piShown(await handlers.message_end(piAssistant(BAD_REPLY)))]);
+}
+
+test("Pi writes one verifier-repair trace row for each settled turn, and the turn is the same with no trace", { timeout: 60000 }, async () => {
+  const config = await writeConfig();
+  const base = await temp("trace-pi-repair");
+  const memory = path.join(base, "memory");
+  const others = await otherMemories(base);
+  const repoBefore = await tree(path.join(root, "memory"));
+  const common = { KAFKA_SRE_CONFIG: config };
+
+  const repaired = await piRepairedTurn({ memoryDir: memory, auditDir: path.join(base, "audit"), sessionId: "pi-repair" }, common);
+  assert.equal(repaired.sent.length, 1, "one repair was asked of the model");
+  assert.deepEqual(repaired.sent[0][1], { deliverAs: "followUp" });
+  assert.equal(repaired.requests, 2, "the loopback verifier judged both replies");
+  assert.match(repaired.shown[1], /Kafka SRE verifier: repair attempt 1 of 1 was requested from the model\.$/);
+  assert.equal(repaired.shown[3], null, "the corrected reply is shown as it is");
+  const failed = await piFailClosedTurn({ memoryDir: memory, auditDir: path.join(base, "audit"), sessionId: "pi-fail-closed" }, common);
+  assert.deepEqual(failed.sent, []);
+  assert.match(failed.shown[0], /Unverified \(claim status\)/);
+
+  const month = NOW.toISOString().slice(0, 7);
+  assert.deepEqual(await tree(path.join(memory, "traces")), [`${month}/pi-fail-closed.jsonl`, `${month}/pi-repair.jsonl`]);
+  const file = path.join(memory, "traces", month, "pi-repair.jsonl");
+  assert.equal((await stat(file)).mode & 0o777, 0o600);
+  const rows = await jsonl(file);
+  assert.deepEqual(rows.map((row) => Object.keys(row)), [TRACE_KEYS]);
+  assert.deepEqual(rows, [traceRow({
+    at: NOW.toISOString(),
+    session_id: "pi-repair",
+    source: "pi",
+    kind: "verifier-repair",
+    verifier_verdict: "pass",
+    summary: repairSummary("repair", "pass", 1, 1, "repaired"),
+    outcome: "repaired",
+  })]);
+  assert.deepEqual(await jsonl(path.join(memory, "traces", month, "pi-fail-closed.jsonl")), [traceRow({
+    at: NOW.toISOString(),
+    session_id: "pi-fail-closed",
+    source: "pi",
+    kind: "verifier-repair",
+    verifier_verdict: "repair",
+    summary: repairSummary("repair", "repair", 0, 0, "fail-closed"),
+    outcome: "fail-closed",
+  })]);
+  // The trace sits beside the action row of the same turn, and says the same thing.
+  const actions = await actionRows(memory);
+  assert.deepEqual(actions.map((row) => [row.kind, row.source, row.summary]), [
+    ["verifier-repair", "pi", rows[0].summary],
+    ["verifier-repair", "pi", repairSummary("repair", "repair", 0, 0, "fail-closed")],
+  ]);
+  // Nothing of either reply is in a trace: not the token, not the key, not the block.
+  for (const name of await tree(path.join(memory, "traces"))) {
+    const raw = await readFile(path.join(memory, "traces", name), "utf8");
+    for (const leaked of [GH_TOKEN, AWS_KEY, "retention", "ticket"]) assert.equal(raw.includes(leaked), false, `${name}: ${leaked.slice(0, 4)}`);
+  }
+
+  // Traces off, a traces entry that is a file, and a memory folder that cannot exist: the
+  // model is asked the same repair and shown the same text, and no trace is written.
+  for (const [label, memoryDir, env] of [["off", others.off, { KAFKA_SRE_TRACES: "0" }], ["half", others.half, {}], ["blocked", others.blocked, {}]]) {
+    const options = { memoryDir, auditDir: path.join(base, `audit-${label}`), sessionId: "pi-repair" };
+    const again = await piRepairedTurn(options, { ...common, ...env });
+    assert.deepEqual([again.shown, again.sent, again.requests], [repaired.shown, repaired.sent, repaired.requests], label);
+    const closed = await piFailClosedTurn({ ...options, sessionId: "pi-fail-closed" }, { ...common, ...env });
+    assert.deepEqual([closed.shown, closed.sent, closed.requests], [failed.shown, failed.sent, failed.requests], label);
+  }
+  await assertNoTraces(base, others, 2, "pi repair");
+  assert.deepEqual(await tree(path.join(root, "memory")), repoBefore, "nothing was written under the repository");
+});
+
+test("Pi writes one diagnostic-plan trace row for a plan that ran or was stopped, and none for a plan it refused to start", { timeout: 60000 }, async () => {
+  const config = await writeConfig();
+  const base = await temp("trace-pi-plan");
+  const memory = path.join(base, "memory");
+  const others = await otherMemories(base);
+  const repoBefore = await tree(path.join(root, "memory"));
+  const common = { KAFKA_SRE_CONFIG: config };
+  const GET_PODS = "kubectl --context ro-ctx -n kafka get pods";
+  const GET_EVENTS = "kubectl --context ro-ctx -n kafka get events";
+  const plan = { nodes: [
+    { id: "pods", after: null, command: GET_PODS },
+    { id: "events", after: "pods", command: GET_EVENTS, guard: { return_code: 0 } },
+  ] };
+  const planReply = (value) => `The ticket quotes ${AWS_KEY}. I will read the cluster first.\n<DIAGNOSTIC_PLAN>\n${typeof value === "string" ? value : JSON.stringify(value)}\n</DIAGNOSTIC_PLAN>`;
+  // The review of the reply is not what this test is about. The plan's own steps still go to
+  // the loopback verifier, one check_command each.
+  const planOptions = (extra) => ({ enableDiagnosticPlan: true, reviewText: async () => null, ...extra });
+  const body = async (handlers) => {
+    await handlers.message_end(piUser("why is ro not ready"));
+    return [
+      piShown(await handlers.message_end(piAssistant(planReply(plan)))),
+      // The same plan again, and a block that is not a plan, are refused before anything runs.
+      piShown(await handlers.message_end(piAssistant(planReply(plan)))),
+      piShown(await handlers.message_end(piAssistant(planReply("{ not json")))),
+    ];
+  };
+
+  const ran = await piSession({ kind: "pass" }, planOptions({ memoryDir: memory, auditDir: path.join(base, "audit"), sessionId: "pi-plan" }), common, body);
+  assert.deepEqual(ran.ran, [GET_PODS, GET_EVENTS], "the fake kubectl ran each read once");
+  assert.equal(ran.requests, 2, "the loopback verifier passed each step");
+  assert.equal(ran.sent.length, 1, "the receipts went back as one follow-up");
+  assert.equal(ran.sent[0][0].includes(GH_TOKEN), false, "the receipts are scrubbed");
+  assert.match(ran.shown[0], /Kafka SRE diagnostic plan: 2 read-only steps run, stopped: completed\. The receipts were sent to the model as a follow-up\.$/);
+  assert.match(ran.shown[1], /Not checked\. This plan already ran for this operator prompt\. No command was run\.$/);
+  assert.match(ran.shown[2], /Not checked\. CONTRACT_VIOLATION \(malformed-json\): .* No command was run\.$/);
+
+  // A verifier that does not pass the first step stops the plan before the fake kubectl starts.
+  const stopped = await piSession(refusing(), planOptions({ memoryDir: memory, auditDir: path.join(base, "audit"), sessionId: "pi-plan-stopped" }), common, async (handlers) => [
+    piShown(await handlers.message_end(piAssistant(planReply(plan)))),
+  ]);
+  assert.deepEqual(stopped.ran, []);
+  assert.equal(stopped.requests, 1);
+  assert.match(stopped.shown[0], /Kafka SRE diagnostic plan: 0 read-only steps run, stopped: verifier-abort\./);
+
+  const month = NOW.toISOString().slice(0, 7);
+  assert.deepEqual(await tree(path.join(memory, "traces")), [`${month}/pi-plan-stopped.jsonl`, `${month}/pi-plan.jsonl`]);
+  const file = path.join(memory, "traces", month, "pi-plan.jsonl");
+  assert.equal((await stat(file)).mode & 0o777, 0o600);
+  const rows = await jsonl(file);
+  assert.deepEqual(rows.map((row) => Object.keys(row)), [TRACE_KEYS], "the two refused replies left no row");
+  // Counts and the stop reason only. The row names no environment and lists no check: the
+  // receipts stay in the follow-up and the audit records.
+  assert.deepEqual(rows, [traceRow({
+    at: NOW.toISOString(),
+    session_id: "pi-plan",
+    source: "pi",
+    kind: "diagnostic-plan",
+    summary: "diagnostic plan: 2 read-only steps, stopped: completed",
+    outcome: "completed",
+  })]);
+  assert.deepEqual(await jsonl(path.join(memory, "traces", month, "pi-plan-stopped.jsonl")), [traceRow({
+    at: NOW.toISOString(),
+    session_id: "pi-plan-stopped",
+    source: "pi",
+    kind: "diagnostic-plan",
+    summary: "diagnostic plan: 0 read-only steps, stopped: verifier-abort",
+    outcome: "verifier-abort",
+  })]);
+  for (const name of await tree(path.join(memory, "traces"))) {
+    const raw = await readFile(path.join(memory, "traces", name), "utf8");
+    for (const leaked of [GH_TOKEN, AWS_KEY, "kubectl", "demo-broker-0", "ro-ctx"]) assert.equal(raw.includes(leaked), false, `${name}: ${leaked.slice(0, 4)}`);
+  }
+
+  for (const [label, memoryDir, env] of [["off", others.off, { KAFKA_SRE_TRACES: "0" }], ["half", others.half, {}], ["blocked", others.blocked, {}]]) {
+    const again = await piSession({ kind: "pass" }, planOptions({ memoryDir, auditDir: path.join(base, `audit-${label}`), sessionId: "pi-plan" }), { ...common, ...env }, body);
+    assert.deepEqual([again.shown, again.sent, again.ran, again.requests], [ran.shown, ran.sent, ran.ran, ran.requests], label);
+  }
+  // A plan writes no action row, so the three other folders hold no memory record at all.
+  await assertNoTraces(base, others, 0, "pi plan");
+  assert.deepEqual(await tree(path.join(root, "memory")), repoBefore, "nothing was written under the repository");
+});
+
+test("the Claude Code Stop hook writes one verifier-repair trace row for a settled turn, and its answer is byte for byte the same with no trace", { timeout: 120000 }, async () => {
+  const config = await writeConfig();
+  const base = await temp("trace-stop-hook");
+  const memory = path.join(base, "memory");
+  const others = await otherMemories(base);
+  const repoBefore = await tree(path.join(root, "memory"));
+  const stateBefore = await tree(path.join(root, ".state"));
+  const fixture = await startFixture(INVENTED_KEY);
+  const stop = (event, memoryDir, state, env = {}) => runNode(["scripts/claude-proposal.mjs"], {
+    input: JSON.stringify(event),
+    env: {
+      KAFKA_SRE_CONFIG: config,
+      KAFKA_SRE_VERIFIER_URL: fixture.url,
+      KAFKA_SRE_VERIFIER_TIMEOUT_MS: "5000",
+      KAFKA_SRE_MEMORY: memoryDir,
+      KAFKA_SRE_REPAIR_STATE: path.join(base, state),
+      ...env,
+    },
+  });
+  try {
+    // No retry is allowed, so the first failing reply is blocked and the turn is settled.
+    const event = { session_id: "claude-stop", last_assistant_message: BAD_REPLY };
+    const none = { KAFKA_SRE_VERIFIER_MAX_RETRIES: "0" };
+    const traced = await stop(event, memory, "state", none);
+    assert.deepEqual([traced.code, traced.stderr], [0, ""]);
+    assert.equal(JSON.parse(traced.stdout).decision, "block");
+    assert.match(JSON.parse(traced.stdout).reason, /is not verified advice\. Restate it with this quarantine/);
+    assert.equal(fixture.requests.length, 1, "the loopback verifier judged the reply");
+
+    const [name] = await tree(path.join(memory, "traces"));
+    assert.match(name, /^\d{4}-\d{2}\/claude-stop\.jsonl$/);
+    const file = path.join(memory, "traces", name);
+    assert.equal((await stat(file)).mode & 0o777, 0o600);
+    const rows = await jsonl(file);
+    assert.deepEqual(rows.map((row) => Object.keys(row)), [TRACE_KEYS]);
+    assert.equal(name.slice(0, 7), rows[0].at.slice(0, 7), "the month folder is the row's own month");
+    assert.deepEqual(rows, [traceRow({
+      at: rows[0].at,
+      session_id: "claude-stop",
+      source: "claude-code",
+      kind: "verifier-repair",
+      verifier_verdict: "repair",
+      summary: repairSummary("repair", "repair", 0, 0, "fail-closed"),
+      outcome: "fail-closed",
+    })]);
+    assert.deepEqual((await actionRows(memory)).map((row) => [row.kind, row.source, row.summary]), [["verifier-repair", "claude-code", rows[0].summary]]);
+
+    // Traces off, a traces entry that is a file, and a memory folder that cannot exist.
+    for (const [label, memoryDir, env] of [["off", others.off, { KAFKA_SRE_TRACES: "0" }], ["half", others.half, {}], ["blocked", others.blocked, {}]]) {
+      const again = await stop(event, memoryDir, `state-${label}`, { ...none, ...env });
+      assert.deepEqual([again.code, again.stdout, again.stderr], [0, traced.stdout, ""], label);
+    }
+    await assertNoTraces(base, others, 1, "stop hook");
+
+    // A session id that is itself a token never names a file or a row: it becomes a hash.
+    const tokenSession = await stop({ session_id: GH_TOKEN, last_assistant_message: BAD_REPLY }, memory, "state", none);
+    assert.deepEqual([tokenSession.code, tokenSession.stderr], [0, ""]);
+    const hashedName = (await tree(path.join(memory, "traces"))).find((item) => !item.endsWith("/claude-stop.jsonl"));
+    assert.match(hashedName, /^\d{4}-\d{2}\/s-[0-9a-f]{24}\.jsonl$/);
+    const [hashedRow] = await jsonl(path.join(memory, "traces", hashedName));
+    assert.equal(`${hashedRow.session_id}.jsonl`, path.basename(hashedName));
+    assert.deepEqual([hashedRow.source, hashedRow.kind, hashedRow.outcome], ["claude-code", "verifier-repair", "fail-closed"]);
+  } finally {
+    await fixture.close();
+  }
+
+  // With one retry: the first stop asks for a repair and settles nothing, so it leaves no row.
+  // The corrected reply settles the turn as repaired, and the hook prints nothing.
+  const repairing = await startFixture({ sequence: [INVENTED_KEY, { kind: "pass" }] });
+  try {
+    const env = { KAFKA_SRE_VERIFIER_URL: repairing.url, KAFKA_SRE_VERIFIER_MAX_RETRIES: "1" };
+    const first = await stop({ session_id: "claude-repair", last_assistant_message: BAD_REPLY }, memory, "state", env);
+    assert.deepEqual([first.code, first.stderr], [0, ""]);
+    assert.match(JSON.parse(first.stdout).reason, /^Kafka SRE verifier: repair attempt 1 of 1\./);
+    assert.equal((await tree(path.join(memory, "traces"))).length, 2, "a repair that is still pending is not traced");
+    const second = await stop({ session_id: "claude-repair", stop_hook_active: true, last_assistant_message: GOOD_REPLY }, memory, "state", env);
+    assert.deepEqual([second.code, second.stdout, second.stderr], [0, "", ""]);
+  } finally {
+    await repairing.close();
+  }
+  const files = await tree(path.join(memory, "traces"));
+  assert.equal(files.length, 3);
+  for (const name of files) assert.equal(name.includes(GH_TOKEN), false, "no file is named by a token");
+  const repairedFile = files.find((name) => name.endsWith("/claude-repair.jsonl"));
+  const repaired = await jsonl(path.join(memory, "traces", repairedFile));
+  assert.deepEqual(repaired, [traceRow({
+    at: repaired[0].at,
+    session_id: "claude-repair",
+    source: "claude-code",
+    kind: "verifier-repair",
+    verifier_verdict: "pass",
+    summary: repairSummary("repair", "pass", 1, 1, "repaired"),
+    outcome: "repaired",
+  })]);
+  for (const name of files) {
+    const raw = await readFile(path.join(memory, "traces", name), "utf8");
+    for (const leaked of [GH_TOKEN, AWS_KEY, "retention", "ticket"]) assert.equal(raw.includes(leaked), false, `${name}: ${leaked.slice(0, 4)}`);
+  }
+  assert.deepEqual(await tree(path.join(root, "memory")), repoBefore, "nothing was written under the repository");
+  assert.deepEqual(await tree(path.join(root, ".state")), stateBefore);
+});
+
+test("the CLI writes one propose trace row beside its action row, and KAFKA_SRE_TRACES=0 changes nothing else", { timeout: 120000 }, async () => {
+  const base = await temp("trace-cli-propose");
+  const memory = path.join(base, "memory");
+  const repoBefore = await tree(path.join(root, "memory"));
+  await writeFile(path.join(base, "proposed.yaml"), topic(6));
+  await writeFile(path.join(base, "base.yaml"), topic(3));
+  // The CLI reads the real clock, and the example file's ownership date is fixed. A second
+  // config holds the same demo environment with evidence dated today, so one run is always
+  // judged by the verifier, however old the example has become.
+  const fresh = path.join(base, "clusters.json");
+  await writeFile(fresh, JSON.stringify({ environments: [{ name: "demo", trust: "ask", kubeContext: "kind-strimzi", namespace: "kafka", kafka: "demo", ownership: { verifiedAt: new Date().toISOString().slice(0, 10), gitopsManaged: true, gitopsController: "argocd" } }] }));
+  const fixture = await startFixture({ kind: "pass" });
+  // --root is the temp folder, so the run reads no judge file of this checkout.
+  const propose = (label, { config, file = "proposed.yaml", memoryDir = memory, env = {} }) => runNode([
+    "src/cli.mjs", "propose", "--cluster", "demo", "--file", path.join(base, file), "--base", path.join(base, "base.yaml"),
+    "--path", "clusters/demo/events.yaml", "--config", config, "--root", base,
+    "--memory", memoryDir, "--outbox", path.join(base, "outbox"), "--audit", path.join(base, `audit-${label}`), "--lock", path.join(base, `${label}.lock`),
+  ], { env: { KAFKA_SRE_VERIFIER_URL: fixture.url, KAFKA_SRE_VERIFIER_TIMEOUT_MS: "5000", ...env } });
+  // The session file of a CLI row is the UTC day of that row.
+  const traceRows = async (dir) => {
+    const rows = [];
+    for (const name of await tree(path.join(dir, "traces"))) {
+      for (const row of await jsonl(path.join(dir, "traces", name))) {
+        assert.equal(name, `${row.at.slice(0, 7)}/cli-${row.at.slice(0, 10)}.jsonl`);
+        assert.equal(row.session_id, `cli-${row.at.slice(0, 10)}`);
+        rows.push(row);
+      }
+    }
+    return rows;
+  };
+  try {
+    const checked = await propose("fresh", { config: fresh });
+    assert.equal(checked.code, 0, checked.stderr);
+    assert.match(checked.stdout, /^allow: /);
+    assert.ok(fixture.requests.some((request) => request.url.includes("check-manifest") || request.url.includes("check_manifest")), "the loopback verifier reviewed the manifest");
+    const example = await propose("example", { config: "config/clusters.example.json" });
+    const word = /^([a-z]+): /.exec(example.stdout)?.[1];
+    assert.ok(["allow", "deny"].includes(word), example.stdout.slice(0, 200));
+    assert.equal(example.code === 0, word === "allow");
+
+    const rows = await traceRows(memory);
+    const actions = await actionRows(memory);
+    assert.deepEqual(rows.map((row) => Object.keys(row)), [TRACE_KEYS, TRACE_KEYS]);
+    assert.deepEqual(actions.map((row) => [row.kind, row.source, row.environment, row.ok, row.summary]), [
+      ["propose", "cli", "demo", true, "propose allow"],
+      ["propose", "cli", "demo", word === "allow", `propose ${word}`],
+    ]);
+    // The action row carries no verifier field, so the trace names no verdict, and a proposal
+    // is not a check that held. What did not go through is a dead end.
+    assert.deepEqual(rows, [
+      traceRow({ at: rows[0].at, session_id: rows[0].session_id, correlation_id: rows[0].correlation_id, source: "cli", environment: "demo", kind: "propose", summary: "propose: propose allow", outcome: "ok" }),
+      traceRow({
+        at: rows[1].at,
+        session_id: rows[1].session_id,
+        correlation_id: rows[1].correlation_id,
+        source: "cli",
+        environment: "demo",
+        kind: "propose",
+        summary: `propose: propose ${word}`,
+        ruled_out: word === "allow" ? [] : [`propose: propose ${word}`],
+        outcome: word === "allow" ? "ok" : "failed",
+      }),
+    ]);
+    // The run's own correlation id joins the trace to the action row it was written beside.
+    for (const [index, row] of rows.entries()) {
+      assert.match(row.correlation_id, /^cor_[a-z0-9]{8,32}$/);
+      assert.equal(row.correlation_id, actions[index].correlation_id, "the trace and the action row share the join id");
+    }
+    assert.notEqual(rows[0].correlation_id, rows[1].correlation_id);
+    assert.equal((await stat(path.join(memory, "traces", `${rows[0].at.slice(0, 7)}`, `${rows[0].session_id}.jsonl`))).mode & 0o777, 0o600);
+
+    // A manifest that holds a credential is refused, and the row of that run holds none of it.
+    await writeFile(path.join(base, "secret.yaml"), `${topic(6)}# password: ${GH_TOKEN}\n`);
+    const refused = await propose("secret", { config: fresh, file: "secret.yaml" });
+    assert.equal(refused.code, 1, refused.stderr);
+    assert.match(refused.stdout, /^block: /);
+    const after = await traceRows(memory);
+    assert.deepEqual(after[2], traceRow({ at: after[2].at, session_id: after[2].session_id, correlation_id: after[2].correlation_id, source: "cli", environment: "demo", kind: "propose", summary: "propose: propose block", ruled_out: ["propose: propose block"], outcome: "failed" }));
+    for (const name of await tree(memory)) assert.equal((await readFile(path.join(memory, name), "utf8")).includes(GH_TOKEN), false, name);
+
+    // Traces off: the same exit code and the same output, the action row, and no trace.
+    const off = path.join(base, "memory-off");
+    const quiet = await propose("off", { config: fresh, memoryDir: off, env: { KAFKA_SRE_TRACES: "0" } });
+    assert.deepEqual([quiet.code, quiet.stdout, quiet.stderr], [checked.code, checked.stdout, checked.stderr]);
+    assert.deepEqual((await actionRows(off)).map((row) => [row.kind, row.environment, row.ok, row.summary]), [["propose", "demo", true, "propose allow"]]);
+    assert.deepEqual((await tree(off)).filter((name) => name.startsWith("traces")), []);
+  } finally {
+    await fixture.close();
+  }
+  assert.deepEqual(await tree(path.join(root, "memory")), repoBefore, "nothing was written under the repository");
+});
+
 // ---- 2. the cold archive ----------------------------------------------------------------------
 
 async function coldMemory() {
