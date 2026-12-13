@@ -1043,14 +1043,37 @@ test("the gate drops a secret, fails closed on what it cannot check, and passes 
     }
     assert.equal(pass.requests.length, 0, "a secret is never sent to the verifier");
 
-    // A command in the middle of a sentence, a bare config pair and a manifest line are not extracted, so they fail.
+    // A config pair in backticks is extracted, so it is checked: it passes when the verifier passes it, and
+    // fails closed, with nothing of it left, when the verifier is not there.
+    const pair = "Use `min.insync.replicas=9` there.";
+    const before = pass.requests.length;
+    const checkedPair = await gateDreamText(pair, asked(pass.url));
+    assert.deepEqual([checkedPair.ok, checkedPair.verifier.checked, checkedPair.verifier.verdict], [true, true, "pass"]);
+    assert.equal(pass.requests.length, before + 1, "the pair was sent to the verifier");
+    assert.deepEqual(pass.requests.at(-1).body.config, { "min.insync.replicas": "9" });
+    const lostPair = await gateDreamText(pair, DOWN);
+    assert.equal(lostPair.ok, false);
+    assert.equal(lostPair.text.includes("min.insync.replicas"), false);
+    assert.equal(lostPair.text.includes("`"), false, "the backticks go with the pair");
+
+    // A command on a path or behind a wrapper, in backticks, is extracted the same way.
+    for (const wrapped of ["They ran `/usr/local/bin/kubectl delete pod x -n kafka` there.", "They ran `sudo -u root kubectl delete pod x -n kafka` there."]) {
+      const sentBefore = pass.requests.length;
+      const checkedCommand = await gateDreamText(wrapped, asked(pass.url));
+      assert.deepEqual([checkedCommand.ok, checkedCommand.verifier.checked, checkedCommand.verifier.verdict], [true, true, "pass"], wrapped);
+      assert.equal(pass.requests.length, sentBefore + 1, wrapped);
+      const lostCommand = await gateDreamText(wrapped, DOWN);
+      assert.equal(lostCommand.ok, false, wrapped);
+      assert.equal(lostCommand.text.includes("kubectl"), false, wrapped);
+    }
+
+    // A command in the middle of a sentence, a config pair in a sentence and a manifest line are not extracted, so they fail.
+    const sent = pass.requests.length;
     for (const inline of [
       "Then kubectl delete pod x -n kafka fixes it.",
       "They ran /usr/local/bin/kubectl delete pod x -n kafka there.",
       "They ran ./bin/kafka-topics.sh --delete --topic orders there.",
-      "They ran `/usr/local/bin/kubectl delete pod x -n kafka` there.",
       "Set retention.mss=86400000 on the topic.",
-      "Use `min.insync.replicas=9` there.",
       "apiVersion: kafka.strimzi.io/v1 goes first.",
     ]) {
       const gated = await gateDreamText(inline, asked(pass.url));
@@ -1060,9 +1083,11 @@ test("the gate drops a secret, fails closed on what it cannot check, and passes 
       assert.equal((await gateDreamText(inline, DOWN)).ok, false, inline);
     }
 
+    assert.equal(pass.requests.length, sent, "nothing that could not be extracted was sent");
+
     const command =await gateDreamText(`Run \`${GOOD_COMMAND}\` first.`, asked(pass.url));
     assert.deepEqual([command.ok, command.verifier.checked, command.verifier.verdict], [true, true, "pass"]);
-    assert.equal(pass.requests.length, 1);
+    assert.equal(pass.requests.length, sent + 1);
 
     // The verifier is not there: anything with a command, a config or a manifest fails closed.
     for (const body of [`Run \`${GOOD_COMMAND}\` first.`, "```properties\nretention.ms=86400000\n```", `\`\`\`yaml\n${topic(6)}\`\`\``]) {

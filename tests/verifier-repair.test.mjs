@@ -814,8 +814,18 @@ describe("verifier repair", () => {
 
   const BARE_KEY = "The topic is under replicated. Try this setting.\n\nretention.bogus.ms=1\n";
   const PROSE_KEY = "Set retention.bogus.ms to 1 on the topic.";
+  test("a retry that moves the invalid key to a bare unfenced line is checked again and fails closed", async () => {
+    const { report, modelRequests, verifierRequests } = await scenario([BAD_CONFIG, BARE_KEY], INVENTED);
+    assert.equal(modelRequests.length, 2);
+    assert.equal(verifierRequests.length, 2, "the bare line was sent to the verifier");
+    assert.deepEqual(verifierRequests[1].body.config, { "retention.bogus.ms": "1" });
+    assert.deepEqual(report.verification, { maxRetries: 1, retries: 1, initialVerdict: "repair", finalVerdict: "repair", outcome: "fail-closed", timeoutMs: 3000 });
+    assert.equal(report.markdown.includes("retention.bogus.ms"), false);
+    assert.match(report.markdown, /Unverified \(claim status\)\. Blocked by the deterministic gate\./);
+    assert.match(report.markdown, /outcome fail-closed\./);
+  });
+
   for (const [label, second] of [
-    ["a bare unfenced line", BARE_KEY],
     ["the key in running prose", PROSE_KEY],
     ["the key in running prose with the banner sentence", `${PROSE_KEY} This is not verified advice.`],
   ]) {

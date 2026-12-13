@@ -942,8 +942,10 @@ test("a pass envelope is accepted only when the HTTP status is 200", async () =>
 });
 
 test("a quarantine is refused when a credential, the marker, or a safety claim remains", () => {
-  const banner = "Unverified (claim status). Verifier verdict repair. Claim status unverified. This is not verified advice.\n\nkubectl get pods\n";
+  const banner = "Unverified (claim status). Blocked by the deterministic gate. Verifier reason: Verifier verdict repair. Claim status unverified. Required read-only check: Read the command reference. This is not verified advice.\n\nkubectl get pods\n";
   assert.equal(proposalsAreQuarantined(banner), true);
+  // The short form the gate never writes is not the quarantine.
+  assert.equal(proposalsAreQuarantined("Unverified (claim status). Verifier verdict repair. Claim status unverified. This is not verified advice.\n\nkubectl get pods\n"), false);
   assert.equal(proposalsAreQuarantined(`${banner}verified and safe to run`), false);
   assert.equal(proposalsAreQuarantined(`${banner}safe to run`), false);
   assert.equal(proposalsAreQuarantined(`${banner}token: opaque-value\n`), false);

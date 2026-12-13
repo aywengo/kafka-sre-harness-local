@@ -659,9 +659,32 @@ describe("Claude Code Stop hook repair", () => {
     });
   });
 
-  const KEY_ELSEWHERE = [
+  // A bare key=value line is extracted, so it is checked again like a fenced block.
+  const KEY_ON_A_BARE_LINE = [
     ["a bare unfenced line", `${BANNER}\n\nretention.bogus.ms=1\n`],
     ["a bare unfenced line with no banner", "retention.bogus.ms=1\n"],
+  ];
+  for (const [label, reply] of KEY_ON_A_BARE_LINE) {
+    test(`(k) a pending repair answered with the same invalid key as ${label} is checked again and fails closed`, { timeout: 30000 }, async () => {
+      await withScenario(INVENTED, async ({ box, fixture }) => {
+        const first = await stop(box, { session_id: "session-kb", last_assistant_message: BAD_CONFIG }, { url: fixture.url });
+        assert.ok(isRepair(first, 1, 1), first.reason);
+        const second = await stop(box, { session_id: "session-kb", stop_hook_active: true, last_assistant_message: reply }, { url: fixture.url });
+        assert.equal(second.status, 0, second.stderr);
+        assert.ok(isFailClosed(second), second.reason);
+        assert.equal(fixture.requests.length, 2, "the bare line was sent to the verifier");
+        assert.deepEqual(fixture.requests[1].body.config, { "retention.bogus.ms": "1" });
+        for (const needed of [CODE, RULE]) assert.ok(second.reason.includes(needed), needed);
+        const rows = await readRows(box.memory);
+        assert.equal(rows.length, 1);
+        assert.equal(rows[0].ok, false);
+        assert.deepEqual(rowShape(rows[0]), { retries: 1, maxRetries: 1, initial: "repair", final: "repair", outcome: "fail-closed" });
+        assert.equal(rows.some((row) => row.verifier.outcome === "repaired"), false);
+      });
+    });
+  }
+
+  const KEY_ELSEWHERE = [
     ["the key named in running prose", "Set retention.bogus.ms to 1 on the topic."],
     ["the key named in running prose with the banner sentence", "Set retention.bogus.ms to 1 on the topic. This is not verified advice."],
   ];
@@ -701,7 +724,7 @@ describe("Claude Code Stop hook repair", () => {
       await stop(box, { session_id: "session-kv", last_assistant_message: BAD_CONFIG }, { url: fixture.url });
       const [name] = await readdir(box.state);
       await writeFile(path.join(box.state, name), JSON.stringify({ retries: 1, initialVerdict: "escalate", closed: false, names: ["retention.bogus.ms"] }), "utf8");
-      const second = await stop(box, { session_id: "session-kv", stop_hook_active: true, last_assistant_message: "retention.bogus.ms=1" }, { url: fixture.url });
+      const second = await stop(box, { session_id: "session-kv", stop_hook_active: true, last_assistant_message: "Set retention.bogus.ms to 1 on the topic." }, { url: fixture.url });
       assert.ok(isStillNames(second, "escalate"), second.reason);
       assert.deepEqual(rowShape((await readRows(box.memory))[0]), { retries: 1, maxRetries: 1, initial: "escalate", final: "escalate", outcome: "fail-closed" });
     });
@@ -1336,9 +1359,32 @@ describe("Pi message_end repair", () => {
     });
   });
 
-  const PI_KEY_ELSEWHERE = [
+  // A bare key=value line is extracted, so it is checked again like a fenced block.
+  const PI_KEY_ON_A_BARE_LINE = [
     ["a bare line under the banner", "Unverified (claim status). Blocked by the deterministic gate. This is not verified advice.\n\nretention.bogus.ms=1\n"],
     ["a bare line", "retention.bogus.ms=1\n"],
+  ];
+  for (const [label, reply] of PI_KEY_ON_A_BARE_LINE) {
+    test(`(i) ${label} after a follow-up is checked again, quarantined under the verifier's reason, and never repaired`, { timeout: 30000 }, async () => {
+      await withScenario(INVENTED, async ({ box, fixture }) => {
+        const { handlers, sent } = piGate(box, fixture.url, { maxRetries: 1 });
+        await handlers.message_end({ message: asst(BAD_CONFIG) });
+        assert.equal(sent.length, 1);
+        await handlers.message_end({ message: user(sent[0][0]) });
+        const second = await handlers.message_end({ message: asst(reply) });
+        assert.equal(fixture.requests.length, 2, "the bare line was sent to the verifier");
+        assert.deepEqual(fixture.requests[1].body.config, { "retention.bogus.ms": "1" });
+        assert.ok(textOf(second).includes(`Unverified (claim status). Blocked by the deterministic gate. Verifier reason: Verifier verdict repair. Claim status cited. Violation codes: ${CODE}. Rules: ${RULE}.`), textOf(second));
+        assert.equal(sent.length, 1, "the budget of one is spent, so no second follow-up");
+        const rows = await readRows(box.memory);
+        assert.equal(rows.length, 1);
+        assert.equal(rows[0].ok, false);
+        assert.deepEqual(rowShape(rows[0]), { retries: 1, maxRetries: 1, initial: "repair", final: "repair", outcome: "fail-closed" });
+      });
+    });
+  }
+
+  const PI_KEY_ELSEWHERE = [
     ["the key in running prose", "Set retention.bogus.ms to 1 on the topic."],
     ["the key in running prose with the banner sentence", "Set retention.bogus.ms to 1 on the topic. This is not verified advice."],
   ];
