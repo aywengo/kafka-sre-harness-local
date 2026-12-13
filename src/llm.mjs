@@ -145,6 +145,9 @@ function publicResult(result) {
 async function completeOne(packet, options) {
   const baseUrl = options.baseUrl ?? process.env.LOCAL_LLM_BASE_URL ?? "";
   const model = options.model ?? process.env.LOCAL_LLM_MODEL ?? "local";
+  // A caller that names no endpoint gets the environment's model, and with it
+  // the environment's LOCAL_LLM_PREVIEW, the same as environmentProfile().
+  const preview = options.preview === true || (options.baseUrl === undefined && process.env.LOCAL_LLM_PREVIEW === "1");
   if (!baseUrl) return { used: false, text: "", reason: "LOCAL_LLM_BASE_URL is unset.", providerError: false };
   const allowRemote = options.allowRemote ?? process.env.LOCAL_LLM_ALLOW_REMOTE === "1";
   if (!isLocalModelUrl(baseUrl) && !allowRemote) {
@@ -245,6 +248,9 @@ async function completeOne(packet, options) {
     model,
     endpoint: root,
     ...(lengthStop ? { lengthStop: true } : {}),
+    // Set by the model that answered, so a hybrid fallback to a preview local
+    // model is a preview answer and an answer from the other model is not.
+    ...(preview ? { preview: true } : {}),
     providerError: false,
   };
 }

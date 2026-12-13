@@ -639,7 +639,9 @@ export async function collectStatus(options = {}) {
     debug,
     agents,
     llm: {
-      options: llm.profiles.map((profile) => ({ name: profile.name, label: profile.label, model: profile.model })),
+      options: llm.profiles.map((profile) => ({ name: profile.name, label: profile.label, model: profile.model, ...(profile.preview === true ? { preview: true } : {}) })),
+      // Only present when a preview model is one the harness would call.
+      ...(previewModelsInUse(llm).length > 0 ? { preview: true, previewModels: previewModelsInUse(llm) } : {}),
       selected: llm.profile?.name ?? "",
       available: Boolean(llm.profile) && !llm.error,
       how: llm.config?.mode === "hybrid"
@@ -906,6 +908,17 @@ async function llmStatus(paths, env) {
     const fallback = environmentProfile(env);
     return { profiles: fallback ? [fallback] : [], profile: fallback, how: "the LOCAL_LLM_* variables", error: error.message || "llm.json is wrong" };
   }
+}
+
+// The names of the preview models the harness would call. In single mode that
+// is the selected model. Hybrid calls its local and its remote model, whatever
+// is selected, so either one being a preview counts.
+function previewModelsInUse(llm) {
+  if (llm.error) return llm.profile?.preview === true ? [llm.profile.name] : [];
+  const called = llm.config?.mode === "hybrid"
+    ? [llm.config.local, llm.config.remote].map((name) => llm.profiles.find((profile) => profile.name === name))
+    : [llm.profile];
+  return called.filter((profile) => profile?.preview === true).map((profile) => profile.name);
 }
 
 // The model for a task that the person asked for, or an error that says what is
@@ -1855,8 +1868,12 @@ export function renderDashboard(status) {
     ? `Hybrid uses both. An ordinary summary tries ${status.llm.remote} first. After a provider error it calls ${status.llm.local}. A private call goes only to ${status.llm.local}. This menu does not change that.`
     : `Which model the harness uses for report summaries and skill proposals, here and on the command line. ${status.llm?.how ?? ""}.`;
   const modelLabel = modelChoices.length > 1
-    ? `<select id="model-select" aria-label="Model to use" title="${escapeHtml(modelTitle)}">${modelChoices.map((choice) => `<option value="${escapeHtml(choice.name)}"${choice.name === status.llm.selected ? " selected" : ""}>${escapeHtml(choice.label)}${choice.model ? ` · ${escapeHtml(choice.model)}` : ""}</option>`).join("")}</select>`
+    ? `<select id="model-select" aria-label="Model to use" title="${escapeHtml(modelTitle)}">${modelChoices.map((choice) => `<option value="${escapeHtml(choice.name)}"${choice.name === status.llm.selected ? " selected" : ""}>${escapeHtml(choice.label)}${choice.model ? ` · ${escapeHtml(choice.model)}` : ""}${choice.preview === true ? " · preview" : ""}</option>`).join("")}</select>`
     : escapeHtml(modelStatus.label);
+  // Shown only while a preview model is one the harness would call.
+  const previewTag = status.llm?.preview === true
+    ? ` <span class="badge badge-warn model-preview" title="${escapeHtml(`Preview model (${(status.llm.previewModels ?? []).join(", ")}): its text is untrusted prose. A report says so in its Model section, and that text is withheld from Slack, Teams and email. The local outbox report keeps it.`)}">preview</span>`
+    : "";
   const modelDot = { ok: "badge-ok", bad: "badge-bad", unconfigured: "badge-unknown" }[modelStatus.state];
   const modelWord = { ok: "OK", bad: "Failing", unconfigured: "Not configured" }[modelStatus.state];
   const jiraRows = !jira.configured
@@ -1974,7 +1991,7 @@ export function renderDashboard(status) {
         ${harnessOk("kubectl", harness.kubectl ? "on PATH" : "missing", "on PATH")}
       </ul>
       </details>
-      <p class="model-state" title="${escapeHtml(modelStatus.detail)}"><span class="dim">Model</span><span class="dot ${modelDot}" role="img" aria-label="${escapeHtml(modelWord)}"></span>${modelLabel}</p>
+      <p class="model-state" title="${escapeHtml(modelStatus.detail)}"><span class="dim">Model</span><span class="dot ${modelDot}" role="img" aria-label="${escapeHtml(modelWord)}"></span>${modelLabel}${previewTag}</p>
       ${status.llm?.error ? `<p class="meta"><span class="badge badge-bad">llm.json is wrong</span> ${escapeHtml(status.llm.error)}</p>` : ""}
       ${status.featuresError ? `<p class="meta"><span class="badge badge-bad">dashboard.json is wrong</span> ${escapeHtml(status.featuresError)} Every beta part stays off until it is fixed.</p>` : ""}
     </div>

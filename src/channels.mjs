@@ -14,6 +14,49 @@ export function assertDeliveryAllowed(targets, env = process.env) {
   }
 }
 
+const MODEL_HEADING = "## Model\n\n";
+
+// Why the model's text stays on this machine, in a fixed order. Empty for a
+// report with no model text, and for a clean answer from a model that is not a
+// preview.
+function withholdReasons(report, env) {
+  const reasons = [];
+  if (env?.KAFKA_SRE_EXTERNAL_WITHHOLD_MODEL === "1") reasons.push("KAFKA_SRE_EXTERNAL_WITHHOLD_MODEL=1");
+  const used = Boolean(report?.model?.used);
+  if (used && report.model.preview === true) reasons.push("preview model");
+  const outcome = report?.verification?.outcome;
+  if (used && (outcome === "fail-closed" || outcome === "withdrawn")) reasons.push(`verifier outcome ${outcome}`);
+  if (used && Array.isArray(report.modelContradictions) && report.modelContradictions.length > 0) reasons.push("model grounding warning");
+  if (used && Array.isArray(report.modelOmitted) && report.modelOmitted.length > 0) reasons.push("omitted required abstention");
+  return reasons;
+}
+
+// The report as Slack, Teams and email get it. The local outbox file is always
+// the whole report. Off this machine, the body of the Model section is replaced
+// by one line that says why, when the operator asked for that, or when the
+// text came from a preview model, failed the verifier, contradicts the facts,
+// or left out a required abstention. Any other report is returned unchanged,
+// byte for byte.
+//
+// The cut is at the first "## Model" heading. The model's text is printed as
+// it was written, so it can hold that heading itself, and a later match would
+// leave the text before it in place. A heading planted in the reported text
+// cuts earlier, which withholds more and never less.
+export function externalReportMarkdown(report, env = process.env) {
+  const markdown = report?.markdown;
+  if (typeof markdown !== "string") return markdown;
+  const reasons = withholdReasons(report, env);
+  if (reasons.length === 0) return markdown;
+  let cut;
+  if (markdown.startsWith(MODEL_HEADING)) cut = MODEL_HEADING.length;
+  else {
+    const at = markdown.indexOf(`\n${MODEL_HEADING}`);
+    if (at === -1) return markdown;
+    cut = at + 1 + MODEL_HEADING.length;
+  }
+  return `${markdown.slice(0, cut)}Withheld from external delivery (${reasons.join(", ")}). The deterministic sections above are authoritative; see the local outbox report for full review details.\n`;
+}
+
 export async function deliver(report, options) {
   const targets = options.targets?.length ? options.targets : ["local"];
   const env = options.env || process.env;
@@ -41,12 +84,14 @@ export async function deliver(report, options) {
 
   const results = [{ target: "local", status: "written", file }];
   const fetchImpl = options.fetchImpl ?? globalThis.fetch;
+  // What leaves this machine. The file above is the whole report.
+  const external = externalReportMarkdown(report, env);
 
   if (targets.includes("slack")) {
-    results.push(await postWebhook("slack", env.SLACK_WEBHOOK_URL, { text: report.markdown }, fetchImpl, env));
+    results.push(await postWebhook("slack", env.SLACK_WEBHOOK_URL, { text: external }, fetchImpl, env));
   }
   if (targets.includes("teams")) {
-    results.push(await postWebhook("teams", env.TEAMS_WEBHOOK_URL, { text: report.markdown }, fetchImpl, env));
+    results.push(await postWebhook("teams", env.TEAMS_WEBHOOK_URL, { text: external }, fetchImpl, env));
   }
   if (targets.includes("email")) {
     assertDeliveryAllowed(["email"], env);
@@ -59,7 +104,7 @@ export async function deliver(report, options) {
       "MIME-Version: 1.0",
       "Content-Type: text/plain; charset=utf-8",
       "",
-      report.markdown,
+      external,
     ].join("\n");
     await writeFile(eml, body, "utf8");
     results.push({

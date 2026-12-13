@@ -43,6 +43,14 @@ oMLX honours `chat_template_kwargs`. [Issue 48](https://github.com/aywengo/kafka
 
 `maxTokens` is a whole number from 100 to 8000. `taskMaxTokens` is an object whose only keys are `brief`, `digest`, `note`, and `tidy`, each the same kind of number. For one of those tasks the budget is `taskMaxTokens` for that task, then the model's `maxTokens`, then 1500. Report summaries and Curate still send 600 and do not read those fields. There is no `LOCAL_LLM_MAX_TOKENS`. One environment variable cannot give different models different budgets, and `llm.json` is already where per-model settings live. See [Several models](how-to.md#several-models-and-choosing-one).
 
+A fine-tune or any other model you are still evaluating can be marked as a preview, in `config/llm.json` or with `LOCAL_LLM_PREVIEW=1` beside the other `LOCAL_LLM_*` variables:
+
+```json
+{ "name": "candidate", "baseUrl": "http://127.0.0.1:8000/v1", "model": "MODEL_ID", "preview": true }
+```
+
+The report's *Model* section then starts with `A preview local model restated the facts below (preview model: treat as untrusted prose and verify against Observed and Findings above). The sections above stay authoritative.`, the dashboard's Model chip shows a `preview` tag, and the model's text is withheld from Slack, Teams and email, which get one line that says why. The local `outbox/` report keeps the whole text. `KAFKA_SRE_EXTERNAL_WITHHOLD_MODEL=1` withholds every model's text from those channels, preview or not. See [Several models](how-to.md#several-models-and-choosing-one).
+
 When a brief-type task uses that budget and nothing remains after thinking blocks are stripped, the error names the stop (`finish_reason=length` on the OpenAI shape, `stop_reason=max_tokens` on the Anthropic shape) and says to raise `maxTokens` or `taskMaxTokens` for that model, or to turn thinking off. A report summary or Curate, which stay at 600, says to turn thinking off with `chatTemplateKwargs` in `config/llm.json` or in the model server. An empty answer that did not hit the limit still says the model returned an empty answer.
 
 In the admin UI, open the model and set:

@@ -49,6 +49,10 @@ function hypothesisBullets(report) {
 
 const LOCAL_LEAD = "A local model restated the facts below. The sections above stay authoritative.";
 const HOSTED_LEAD = "A hosted model restated the facts below. The sections above stay authoritative.";
+// A model marked "preview": true in config/llm.json, or LOCAL_LLM_PREVIEW=1.
+export const PREVIEW_LOCAL_LEAD = "A preview local model restated the facts below (preview model: treat as untrusted prose and verify against Observed and Findings above). The sections above stay authoritative.";
+export const PREVIEW_HOSTED_LEAD = "A preview hosted model restated the facts below (preview model: treat as untrusted prose and verify against Observed and Findings above). The sections above stay authoritative.";
+export const PREVIEW_CAP_PREFIX = "Preview model: ";
 const CAP_NOTE = "The reply stopped at the token cap.";
 const CAP_ONLY = "The reply stopped at the token cap. The sections above stay authoritative.";
 
@@ -93,8 +97,10 @@ function modelWords(report) {
   const stopped = model.lengthStop === true;
   const printed = stopped ? throughLastSentence(model.text) : model.text;
   const tail = `${verifierLine(report.verification)}${omittedParagraph(report)}${contradictionsParagraph(report)}`;
-  if (stopped && printed === "") return `${CAP_ONLY}${tail}`;
-  const lead = isLocalModelUrl(model.endpoint) ? LOCAL_LEAD : HOSTED_LEAD;
+  const preview = model.preview === true;
+  if (stopped && printed === "") return `${preview ? PREVIEW_CAP_PREFIX : ""}${CAP_ONLY}${tail}`;
+  const local = isLocalModelUrl(model.endpoint);
+  const lead = preview ? (local ? PREVIEW_LOCAL_LEAD : PREVIEW_HOSTED_LEAD) : (local ? LOCAL_LEAD : HOSTED_LEAD);
   const note = stopped ? `\n\n${CAP_NOTE}` : "";
   return `${lead}\n\n${printed}${note}${tail}`;
 }

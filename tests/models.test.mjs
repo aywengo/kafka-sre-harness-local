@@ -507,3 +507,109 @@ test("the request carries chat_template_kwargs when the model sets them, and not
   assert.equal(bodies[0].model, "thinks-first");
   assert.equal("chat_template_kwargs" in bodies[1], false);
 });
+
+const PREVIEW_LOCAL = { name: "near", baseUrl: "http://127.0.0.1:1/v1", model: "local-id", preview: true };
+const PLAIN_REMOTE = { name: "far", baseUrl: "https://llm.example.com/v1", model: "hosted-id", allowRemote: true };
+
+test("a model's preview flag is kept only when it is true, and anything but true or false is refused", () => {
+  const config = normalizeLlmConfig({ models: [PREVIEW_LOCAL, { ...PLAIN_REMOTE, preview: false }, { name: "plain", baseUrl: "http://127.0.0.1:2/v1" }] });
+  assert.equal(config.models[0].preview, true);
+  assert.equal("preview" in config.models[1], false, "false leaves no key");
+  assert.equal("preview" in config.models[2], false, "left out leaves no key");
+  for (const value of ["true", 1, 0, null, "yes", {}, []]) {
+    assert.throws(
+      () => normalizeLlmConfig({ models: [{ ...PREVIEW_LOCAL, preview: value }] }),
+      /llm config model "near": "preview" must be true or false\./,
+      JSON.stringify(value),
+    );
+  }
+
+  const [near, far, plain] = listProfiles(config, {});
+  assert.equal(near.preview, true);
+  assert.equal("preview" in far, false);
+  assert.equal("preview" in plain, false);
+  assert.equal(summarizeOptions(near).preview, true);
+  assert.equal("preview" in summarizeOptions(far), false);
+  assert.equal("preview" in summarizeOptions(plain), false);
+  // The status probe reads the same five variables for a preview model as for any other.
+  assert.deepEqual(Object.keys(probeEnv(near)), ["LOCAL_LLM_BASE_URL", "LOCAL_LLM_API", "LOCAL_LLM_MODEL", "LOCAL_LLM_API_KEY", "LOCAL_LLM_ALLOW_REMOTE"]);
+});
+
+test("LOCAL_LLM_PREVIEW=1 marks the environment's model, and no other value does", async () => {
+  const base = { LOCAL_LLM_BASE_URL: "http://127.0.0.1:9000/v1", LOCAL_LLM_MODEL: "from-env" };
+  assert.equal(environmentProfile({ ...base, LOCAL_LLM_PREVIEW: "1" }).preview, true);
+  for (const value of [undefined, "", "0", "true", "yes"]) {
+    assert.equal("preview" in environmentProfile({ ...base, LOCAL_LLM_PREVIEW: value }), false, String(value));
+  }
+  const resolved = await resolveLlm({ env: { ...base, LOCAL_LLM_PREVIEW: "1" } });
+  assert.equal(resolved.profile.name, ENV_PROFILE);
+  assert.equal(modelRequestOptions(resolved).preview, true);
+  assert.equal("preview" in modelRequestOptions(await resolveLlm({ env: base })), false);
+});
+
+test("an answer says preview only when the model that answered is one", async () => {
+  const ok = (text) => ({ ok: true, status: 200, async json() { return { choices: [{ message: { content: text } }] }; } });
+  const single = normalizeLlmConfig({ models: [PREVIEW_LOCAL, { name: "plain", baseUrl: "http://127.0.0.1:2/v1" }] });
+  const [near, plain] = listProfiles(single, {});
+  const fromPreview = await summarize("facts", { ...summarizeOptions(near), fetchImpl: async () => ok("restated") });
+  assert.deepEqual([fromPreview.used, fromPreview.preview], [true, true]);
+  const fromPlain = await summarize("facts", { ...summarizeOptions(plain), fetchImpl: async () => ok("restated") });
+  assert.equal(fromPlain.used, true);
+  assert.equal("preview" in fromPlain, false);
+  const failed = await summarize("facts", { ...summarizeOptions(near), fetchImpl: async () => ({ ok: false, status: 503 }) });
+  assert.equal(failed.used, false);
+  assert.equal("preview" in failed, false, "an answer that did not come is not a preview answer");
+
+  // hybrid: the remote model is not a preview and the local model is.
+  const config = normalizeLlmConfig({ mode: "hybrid", local: "near", remote: "far", models: [PREVIEW_LOCAL, PLAIN_REMOTE] });
+  const profiles = listProfiles(config, {});
+  const hybrid = modelRequestOptions({ profile: profiles[0], profiles, config });
+  assert.equal(hybrid.local.preview, true);
+  assert.equal("preview" in hybrid.remote, false);
+  const seen = [];
+  const fellBack = await summarize("facts", {
+    ...hybrid,
+    fetchImpl: async (url) => {
+      seen.push(String(url));
+      return seen.length === 1 ? { ok: false, status: 503 } : ok("from local");
+    },
+  });
+  assert.deepEqual(seen, ["https://llm.example.com/v1/chat/completions", "http://127.0.0.1:1/v1/chat/completions"]);
+  assert.deepEqual([fellBack.text, fellBack.model, fellBack.preview], ["from local", "local-id", true], "the fallback answer is the preview model's");
+  const remoteAnswer = await summarize("facts", { ...hybrid, fetchImpl: async () => ok("from remote") });
+  assert.deepEqual([remoteAnswer.text, remoteAnswer.model], ["from remote", "hosted-id"]);
+  assert.equal("preview" in remoteAnswer, false, "the remote model is not a preview");
+  const privateAnswer = await summarize("facts", { ...hybrid, private: true, fetchImpl: async () => ok("kept local") });
+  assert.equal(privateAnswer.preview, true, "a private call is answered by the preview local model");
+
+  // The other way round: a preview remote model, and a local model that is not one.
+  const flipped = normalizeLlmConfig({ mode: "hybrid", local: "near", remote: "far", models: [{ ...PREVIEW_LOCAL, preview: false }, { ...PLAIN_REMOTE, preview: true }] });
+  const flippedProfiles = listProfiles(flipped, {});
+  const other = modelRequestOptions({ profile: flippedProfiles[0], profiles: flippedProfiles, config: flipped });
+  assert.equal((await summarize("facts", { ...other, fetchImpl: async () => ok("from remote") })).preview, true);
+  let calls = 0;
+  const localAnswer = await summarize("facts", { ...other, fetchImpl: async () => { calls += 1; return calls === 1 ? { ok: false, status: 503 } : ok("from local"); } });
+  assert.equal(localAnswer.text, "from local");
+  assert.equal("preview" in localAnswer, false);
+});
+
+test("a call that names no endpoint takes LOCAL_LLM_PREVIEW with the environment's model", async () => {
+  const names = ["LOCAL_LLM_BASE_URL", "LOCAL_LLM_MODEL", "LOCAL_LLM_API", "LOCAL_LLM_API_KEY", "LOCAL_LLM_PREVIEW"];
+  const saved = Object.fromEntries(names.map((name) => [name, process.env[name]]));
+  const fetchImpl = async () => ({ ok: true, status: 200, async json() { return { choices: [{ message: { content: "restated" } }] }; } });
+  try {
+    for (const name of names) delete process.env[name];
+    process.env.LOCAL_LLM_BASE_URL = "http://127.0.0.1:1/v1";
+    process.env.LOCAL_LLM_PREVIEW = "1";
+    assert.equal((await summarize("facts", { fetchImpl })).preview, true);
+    // A model that names its own endpoint is not the environment's, so the variable does not mark it.
+    assert.equal("preview" in (await summarize("facts", { baseUrl: "http://127.0.0.1:2/v1", fetchImpl })), false);
+    delete process.env.LOCAL_LLM_PREVIEW;
+    assert.equal("preview" in (await summarize("facts", { fetchImpl })), false);
+  } finally {
+    for (const [name, value] of Object.entries(saved)) {
+      if (value === undefined) delete process.env[name];
+      else process.env[name] = value;
+    }
+  }
+});
