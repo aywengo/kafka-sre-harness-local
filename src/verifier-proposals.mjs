@@ -333,10 +333,18 @@ function scrubSafeClaims(text) {
 // model wrote to look like the pass note is not one, so it is rewritten whether
 // or not anything in the reply was checked. The result is left alone when it is
 // scrubbed a second time.
-function scrubClaims(text) {
-  return scrubSafeClaims(text
+export function scrubClaims(text) {
+  return scrubSafeClaims(String(text ?? "")
     .replace(/(?<!\bnot\s)Checked by the verifier\.?(?:\s*Verdict\s+pass\.?)?(?:\s*Claim status\s+[A-Za-z_-]+\.?)?/gi, "Not checked by the verifier.")
     .replace(/\bVerdict\s+pass\b/gi, "Verdict not checked"));
+}
+
+// True when the text holds a claim scrubClaims would rewrite: a forged verifier
+// stamp, "Verdict pass", or a "safe to run" claim. Text that was already
+// scrubbed ("Not checked by the verifier.", "Verdict not checked") holds none.
+export function hasForgedClaim(text) {
+  const source = String(text ?? "");
+  return scrubClaims(source) !== source;
 }
 
 // sent and service stay on the review. A later repair attempt and the audit

@@ -369,10 +369,12 @@ function verifierClient(options) {
   const base = resolveVerifierUrl(raw ? { baseUrl: raw } : {});
   if (!base) return null;
   const timeoutMs = runner.timeoutMs ?? options.timeoutMs;
+  // verifierFetch is the verifier's own fetch. A caller's model fetch is never used here.
+  const fetchImpl = typeof runner.fetchImpl === "function" ? runner.fetchImpl : options.verifierFetch;
   return {
     baseUrl: base.href,
     ...(timeoutMs === undefined ? {} : { timeoutMs }),
-    ...(typeof runner.fetchImpl === "function" ? { fetchImpl: runner.fetchImpl } : {}),
+    ...(typeof fetchImpl === "function" ? { fetchImpl } : {}),
   };
 }
 

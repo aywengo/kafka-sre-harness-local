@@ -52,6 +52,8 @@ import { loopProblems } from "./loops.mjs";
 import { hasChecks, readStateBrief, STATE_BRIEF_SYSTEM_PROMPT, stateFingerprint, statePacket, writeStateBrief } from "./state-brief.mjs";
 import { formatWarsaw, isOverdue, nextDueAt, relativeAge, warsawClock } from "./time.mjs";
 import { triage } from "./triage.mjs";
+import { hasUnsafeProposalsOrClaims, sanitizeNoteTakerProse } from "./prose-gate.mjs";
+import { resolveVerifierUrl } from "./verifier.mjs";
 
 const DEFAULT_JQL = "assignee = currentUser() AND resolution = Unresolved ORDER BY updated DESC";
 const DRAFT_NAME = /^slack-[A-Za-z0-9]+-[0-9.]+\.md$/;
@@ -1055,7 +1057,10 @@ export function parseTidy(answer, notes) {
     const valid = wanted && wanted.every((id) => known.has(id)) && new Set(wanted).size === wanted.length && !wanted.some((id) => used.has(id));
     const rows = valid ? wanted.map((id) => notes[known.get(id)]) : [];
     const mergeText = typeof item?.text === "string" ? redactSecrets(item.text).trim().slice(0, MAX_NOTE) : "";
-    const sound = valid && (item.action === "remove" ? wanted.length === 1 : wanted.length >= 2 && mergeText && new Set(rows.map((row) => row.environment)).size === 1);
+    // A merged note is prose. One that holds a command, a manifest, a config,
+    // or a verifier claim the model wrote is dropped, never offered to apply.
+    const unsafe = item?.action === "merge" && (hasUnsafeProposalsOrClaims(item.text) || hasUnsafeProposalsOrClaims(mergeText));
+    const sound = valid && !unsafe && (item.action === "remove" ? wanted.length === 1 : wanted.length >= 2 && mergeText && new Set(rows.map((row) => row.environment)).size === 1);
     if (!sound) { dropped += 1; continue; }
     wanted.forEach((id) => used.add(id));
     proposals.push({
@@ -2712,6 +2717,14 @@ async function readJsonBody(req, limit) {
   }
 }
 
+// The loopback verifier a curated proposal is checked against, from
+// KAFKA_SRE_VERIFIER_URL or the default. A value that is not loopback is never
+// called: the check then fails closed and the proposal is a draft.
+function curateVerifierUrl() {
+  const url = resolveVerifierUrl();
+  return url ? url.href : "http://invalid.invalid";
+}
+
 export function createDashboardServer(options) {
   const host = options.host || "127.0.0.1";
   if (host !== "127.0.0.1" && host !== "localhost" && host !== "::1") {
@@ -2750,7 +2763,10 @@ export function createDashboardServer(options) {
     const running = status.loopLock ? `${status.loopLock.owner}${status.loopLock.environment ? ` on ${status.loopLock.environment}` : ""}` : "";
     const answer = await summarize(statePacket(status.loops, { now, running, framed: true }), taskModelOptions(profile, { systemPrompt: STATE_BRIEF_SYSTEM_PROMPT, task: "brief", fetchImpl: options.fetchImpl }));
     if (!answer.used || !answer.text.trim()) throw Object.assign(new Error(answer.reason || "The model did not answer."), { status: 502 });
-    const saved = await writeStateBrief(stateBriefPathFor(paths), { text: answer.text, fingerprint, model: answer.model || profile.model, now });
+    // A briefing is prose: commands, manifests, configs, and verifier claims the model wrote are removed.
+    const sanitized = sanitizeNoteTakerProse(answer.text);
+    if (!sanitized.cleanText) throw Object.assign(new Error("The model returned commands or config changes instead of a state briefing."), { status: 502 });
+    const saved = await writeStateBrief(stateBriefPathFor(paths), { text: sanitized.cleanText, fingerprint, model: answer.model || profile.model, now });
     const file = auto
       ? await keepJournalBrief(paths.outboxPath, { at: saved.at, text: saved.text, model: saved.model, every: (await autoBriefInfo(paths, now)).interval })
       : await keepBrief(paths.outboxPath, { kind: "state", at: saved.at, text: saved.text, model: saved.model });
@@ -3112,6 +3128,12 @@ export function createDashboardServer(options) {
               now: options.now?.() ?? new Date(),
               limit: 3,
               llm: taskModelOptions(profile, { systemPrompt: undefined, maxTokens: 600, fetchImpl: options.fetchImpl }),
+              // Steps that hold a command, a manifest, or a config are checked on
+              // loopback, and a check that fails or cannot run makes the proposal
+              // a draft. The model's fetch (options.fetchImpl) is never the verifier's.
+              verifyProposal: true,
+              verifierUrl: options.verifierUrl ?? curateVerifierUrl(),
+              ...(options.verifierFetch ? { verifierFetch: options.verifierFetch } : {}),
             });
             const after = (await listOpenFlags(paths.memoryPath)).filter((flag) => flag.status === "open");
             return { created: created.map((item) => ({ id: item.id, target: item.target, draft: item.draft })), drafts: created.filter((item) => item.draft).length, remaining: after.length };
@@ -3149,8 +3171,11 @@ export function createDashboardServer(options) {
             const context = await recentKnowledge(paths.memoryPath, environment, options.now?.() ?? new Date());
             const answer = await summarize(notePacket({ environment, lines, context }), taskModelOptions(profile, { systemPrompt: NOTE_SYSTEM_PROMPT, task: "note", fetchImpl: options.fetchImpl }));
             if (!answer.used || !answer.text.trim()) throw Object.assign(new Error(answer.reason || "The model did not answer."), { status: 502 });
-            // The model's words are untrusted text: scrubbed like any note, and kept short.
-            return { text: redactSecrets(answer.text).trim().slice(0, 1000) };
+            // The model's words are untrusted text: scrubbed like any note, with
+            // commands, configs, and verifier claims removed, and kept short.
+            const sanitized = sanitizeNoteTakerProse(answer.text);
+            if (!sanitized.cleanText) throw Object.assign(new Error("The model returned commands or config changes instead of a note."), { status: 502 });
+            return { text: sanitized.cleanText.slice(0, 1000) };
           });
           res.writeHead(200, { "content-type": "application/json" });
           res.end(JSON.stringify({ ok: true, ...result }));
@@ -3245,8 +3270,10 @@ export function createDashboardServer(options) {
             }
             const answer = await summarize(digestPacket({ environment, ...records }), taskModelOptions(profile, { systemPrompt: DIGEST_SYSTEM_PROMPT, task: "digest", fetchImpl: options.fetchImpl }));
             if (!answer.used || !answer.text.trim()) throw Object.assign(new Error(answer.reason || "The model did not answer."), { status: 502 });
+            const sanitized = sanitizeNoteTakerProse(answer.text);
+            if (!sanitized.cleanText) throw Object.assign(new Error("The model returned commands or config changes instead of an environment brief."), { status: 502 });
             const saved = await writeDigest(paths.memoryPath, environment, {
-              text: answer.text,
+              text: sanitized.cleanText,
               sourceHash: digestSourceHash(records),
               model: answer.model || profile.model,
               now: options.now?.() ?? new Date(),

@@ -24,7 +24,6 @@ import {
   appendFlag,
   curateFlags,
   lintMemory,
-  redactSecrets,
   readDigests,
   appendNoteEvent,
   formatNotes,
@@ -59,6 +58,7 @@ import { exportBrief } from "./briefs.mjs";
 import { JOURNAL_ALL_PROMPT, JOURNAL_ENVIRONMENT_PROMPT, loadJournalConfig, writeJournalDay } from "./journal.mjs";
 import { buildTimeline, parseSince, parseUntil, renderTimeline, TIMELINE_USAGE, timelineFileName, timelineJson } from "./timeline.mjs";
 import { summarize } from "./llm.mjs";
+import { sanitizeNoteTakerProse } from "./prose-gate.mjs";
 import { tidyBriefText } from "./style.mjs";
 import { isDay, shiftDay, warsawClock, warsawDay } from "./time.mjs";
 import { readStateBrief } from "./state-brief.mjs";
@@ -544,7 +544,12 @@ async function journalSummarizer(flags) {
       maxTokens: 400,
       timeoutMs: options.timeoutMs ?? 120_000,
     });
-    return answer.used && answer.text.trim() ? { text: tidyBriefText(redactSecrets(answer.text)).slice(0, 1500), model: answer.model || options.model || "" } : null;
+    if (!answer.used || !answer.text.trim()) return null;
+    // A summary is prose. Commands, manifests, configs, and verifier claims the
+    // model wrote are removed, and an answer with nothing else is no summary.
+    const sanitized = sanitizeNoteTakerProse(answer.text);
+    if (!sanitized.cleanText) return null;
+    return { text: tidyBriefText(sanitized.cleanText).slice(0, 1500), model: answer.model || options.model || "" };
   };
 }
 
