@@ -54,6 +54,7 @@ import "./model-guard.test.mjs";
 import "./models.test.mjs";
 import "./notes.test.mjs";
 import "./opencode-boundary.test.mjs";
+import "./option-scorer.test.mjs";
 import "./pi-web.test.mjs";
 import "./policy.test.mjs";
 import "./report-wording.test.mjs";
