@@ -51,6 +51,11 @@ const PI_READ_TOOLS = new Set(["read", "grep", "find", "ls"]);
 // Words that make a find act: it deletes, writes a file, or runs a program.
 const FIND_ACTION = /^-(?:exec|execdir|ok|okdir|delete|fls|fprint|fprint0|fprintf)$/;
 
+// True for the id of a symptom, as a block's "symptom" and --symptom take it.
+export function isSymptomId(value) {
+  return typeof value === "string" && SYMPTOM.test(value);
+}
+
 function isObject(value) {
   return value !== null && typeof value === "object" && !Array.isArray(value);
 }
@@ -269,12 +274,16 @@ export function stripAskOptions(text) {
 
 // ---- checking one option ----------------------------------------------------------------------------------
 
-function refusedCheck(kind, label, word, reason) {
+// viaVerifier says whether the verifier itself answered for this option. It is
+// false for an option the write gate refused, and for one the verifier never
+// gave a checked answer on.
+function refusedCheck(kind, label, word, reason, viaVerifier = false) {
   return {
     kind,
     word: REFUSALS.has(word) ? word : "block",
     refused: true,
     verified: false,
+    viaVerifier,
     reason: typeof reason === "string" && reason !== "" ? reason : "The option was refused.",
     shows: "",
     // A refused option is scored from its word alone: none of its text is read, and no backend is asked.
@@ -301,15 +310,23 @@ async function checkCommand(option, label, runtime) {
     return refusedCheck("command", label, "block", "The verifier's answer could not be read, so the command is refused.");
   }
   if (review.checked && review.execute !== true) {
-    return refusedCheck("command", label, "block", typeof review.reason === "string" && review.reason !== "" ? review.reason : "The verifier did not pass the command.");
+    return refusedCheck("command", label, "block", typeof review.reason === "string" && review.reason !== "" ? review.reason : "The verifier did not pass the command.", true);
+  }
+  // A checked command is verified by a pass verdict and by nothing else. A
+  // warn, a repair, an escalate, or no verdict at all is a refusal here, even
+  // when the answer says the command may run.
+  if (review.checked && review.verdict !== "pass") {
+    const said = typeof review.verdict === "string" && /^[a-z-]{1,20}$/.test(review.verdict) ? `verdict ${review.verdict}` : "no verdict";
+    return refusedCheck("command", label, "block", `The verifier checked the command and answered ${said}, not pass, so it is refused.`, true);
   }
   const read = word === "allow" && decision.kind === "read";
   if (!review.checked && !read) return refusedCheck("command", label, "block", "The verifier did not check this change, so it is refused.");
-  // Only a read the gate allows and the verifier passes may say which collectors it observes.
-  const verifiedRead = read && review.checked === true && review.execute === true && review.verdict === "pass";
+  // Here review.checked means a pass verdict. Only a read the gate allows and
+  // the verifier passes may say which collectors it observes.
+  const verified = review.checked === true;
   const scored = { kind: "command", label, command: option.command, decisionAction: word };
-  if (verifiedRead && option.observes) scored.observes = option.observes;
-  return { kind: "command", word, refused: false, verified: review.checked === true, reason: decision.reason ?? "", shows: `Command: ${option.command}`, scored };
+  if (read && verified && option.observes) scored.observes = option.observes;
+  return { kind: "command", word, refused: false, verified, viaVerifier: verified, reason: decision.reason ?? "", shows: `Command: ${option.command}`, scored };
 }
 
 async function checkManifest(option, label, runtime) {
@@ -331,7 +348,10 @@ async function checkManifest(option, label, runtime) {
   } catch {
     return refusedCheck("manifest", label, "block", "The proposal could not be checked, so it is refused.");
   }
-  if (decision?.word !== "allow" || decision.verified !== true) return refusedCheck("manifest", label, decision?.word, decision?.reason);
+  if (decision?.word !== "allow" || decision.verified !== true) {
+    // A decision that carries a verification got as far as the verifier.
+    return refusedCheck("manifest", label, decision?.word, decision?.reason, isObject(decision?.verification));
+  }
   const targets = (Array.isArray(decision.targets) ? decision.targets : []).map((item) => `${item.kind} ${item.name}`).join("; ");
   const scored = { kind: "gitops-proposal", proposed: option.manifest_yaml, label };
   if (option.summary !== undefined) scored.summary = option.summary;
@@ -340,6 +360,7 @@ async function checkManifest(option, label, runtime) {
     word: "allow",
     refused: false,
     verified: true,
+    viaVerifier: true,
     reason: "The manifest passed the verifier as a proposal for the GitOps repository. Nothing is applied.",
     shows: `Manifest: ${targets || "one proposal"} on ${target}, through a pull request only`,
     scored,
@@ -406,11 +427,11 @@ export async function plannedCollectors(symptom, verifierOptions = {}) {
   if (verdict !== "pass") {
     // A reply with no HTTP status was written by the client itself: nothing answered.
     const why = typeof reply?.status === "number" ? `it answered ${typeof verdict === "string" ? oneLine(verdict, 20) : "nothing usable"}` : "the verifier was not reached";
-    return refuse("plan-unavailable", `plan_diagnostics did not pass for the symptom (${why}), so the required read-only checks are not known. Start the verifier and ask again, or name the checks in requiredCollectors.`);
+    return refuse("plan-unavailable", `plan_diagnostics did not pass for the symptom (${why}), so the required read-only checks are not known. Start the verifier and ask again.`);
   }
   const { checks } = planChecks(reply.envelope);
   if (checks.length === 0) {
-    return refuse("plan-unavailable", "plan_diagnostics named no read-only collector for the symptom, so the required read-only checks are not known. Name them in requiredCollectors.");
+    return refuse("plan-unavailable", "plan_diagnostics named no read-only collector for the symptom, so the required read-only checks are not known.");
   }
   return { ok: true, checks };
 }
@@ -429,8 +450,9 @@ export async function plannedCollectors(symptom, verifierOptions = {}) {
 //   requiredCollectors  what the session already requires. The block can add to it, never take away
 //   findings, private   passed to the scorer as they are
 //   scorerOptions       what resolveOptionScorerOptions returned; { enabled: false } scores nothing
-//   planSymptom         "omitted" (default): a symptom with no requiredCollectors asks plan_diagnostics.
-//                       "always": every symptom does, whatever list the block gives
+// A request with a symptom always asks plan_diagnostics for its read-only
+// checks, whatever requiredCollectors it also gives, and is not scored when
+// the plan does not pass.
 // Returns { ok: true, question, symptom, backend, backendUsed, requiredCollectors,
 // observedCollectors, options } with the options best first, or { ok: false, code, reason }.
 // Never throws, and runs nothing.
@@ -457,7 +479,9 @@ export async function evaluateAskOptions(request, runtime = {}) {
 
   try {
     let required = unique([...unique(settings.requiredCollectors), ...(asked.requiredCollectors ?? [])]);
-    if (asked.symptom && (settings.planSymptom === "always" || asked.requiredCollectors === undefined)) {
+    // A symptom always asks plan_diagnostics. A list the caller gives is added
+    // to the plan's checks and never stands in for them, an empty list included.
+    if (asked.symptom) {
       const planned = await plannedCollectors(asked.symptom, verifierOptions);
       if (!planned.ok) return planned;
       required = unique([...required, ...planned.checks]);
@@ -496,6 +520,7 @@ export async function evaluateAskOptions(request, runtime = {}) {
         word: check.word,
         reason: oneLine(check.reason, 300),
         verified: check.verified,
+        viaVerifier: check.viaVerifier === true,
         blocked,
         selectable: !blocked,
         shows: blocked ? "" : oneLine(check.shows, 300),
@@ -520,10 +545,21 @@ export async function evaluateAskOptions(request, runtime = {}) {
 // ---- output -----------------------------------------------------------------------------------------------
 
 function gateLine(entry) {
-  if (entry.blocked) return `Gate:   ${entry.word}, refused. ${entry.reason}`;
-  if (entry.kind === "manifest") return "Gate:   allow as a proposal, with a verifier pass. Nothing is applied.";
-  if (entry.word === "ask") return `Gate:   ask${entry.verified ? ", with a verifier pass" : ""}. It runs only when the operator approves that call.`;
-  return `Gate:   allow${entry.verified ? ", with a verifier pass" : ""}.`;
+  if (entry.blocked) return `Gate: ${entry.word}, refused. ${entry.reason}`;
+  if (entry.kind === "manifest") return "Gate: allow as a proposal, with a verifier pass. Nothing is applied.";
+  // Only a verifier pass is called one. Anything else names the write gate alone.
+  const how = entry.verified === true ? ", with a verifier pass" : ", by the write gate's rules alone: the verifier did not check it";
+  if (entry.word === "ask") return `Gate: ask${how}. It runs only when the operator approves that call.`;
+  return `Gate: allow${how}.`;
+}
+
+// What checked the options, said truthfully: the verifier is named only for
+// the options it answered for.
+function checkedBy(options) {
+  const viaVerifier = options.filter((entry) => entry?.viaVerifier === true).length;
+  if (options.length > 0 && viaVerifier === options.length) return "checked by the write gate and the verifier";
+  if (viaVerifier === 0) return "checked by the write gate only, none by the verifier";
+  return `checked by the write gate, ${viaVerifier} of them by the verifier too`;
 }
 
 // The ranked menu: one numbered label for each option, marked on that line
@@ -548,7 +584,7 @@ export function formatVerifiedAskChoices(scoredOptions) {
 export function formatAskOptionsCard(result) {
   const options = Array.isArray(result?.options) ? result.options : [];
   const blocked = options.filter((entry) => entry.blocked).length;
-  const head = `${NOTE_PREFIX} ${options.length} option${options.length === 1 ? "" : "s"} checked by the write gate and the verifier, and scored by the harness. Nothing was run.`
+  const head = `${NOTE_PREFIX} ${options.length} option${options.length === 1 ? "" : "s"} ${checkedBy(options)}, and scored by the harness. Nothing was run.`
     + (blocked > 0 ? ` ${blocked} ${blocked === 1 ? "is" : "are"} refused and cannot be chosen.` : "");
   const lines = [head];
   if (result?.question) lines.push(`Question: ${oneLine(result.question, 240)}`);
@@ -582,6 +618,7 @@ export function askOptionsJson(result, { cluster = "" } = {}) {
       gate: text(entry.word),
       gate_reason: text(entry.reason),
       verified: entry.verified === true,
+      verifier_checked: entry.viaVerifier === true,
       blocked: entry.blocked === true,
       selectable: entry.selectable === true,
       risk_percent: entry.score.riskPercent,

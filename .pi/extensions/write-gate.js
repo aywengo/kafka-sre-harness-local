@@ -601,8 +601,6 @@ export default function writeGate(pi, options = {}) {
       findings: options.findings,
       private: Boolean(options.private),
       scorerOptions: await scorerSettings(options),
-      // The model wrote the block, so the list it gives never stands in for the plan of its symptom.
-      planSymptom: "always",
     });
     if (!result.ok) return askOptionsNotScored(result.reason);
     const card = formatAskOptionsCard(result);

@@ -422,6 +422,15 @@ const walkers = new Map([
     assert.equal(result.stdout.includes("get pods"), false);
     // Nothing is run: neither option reached kubectl.
     assert.equal(result.calls, "");
+    // A symptom needs the verifier's plan. It is down here, so nothing is scored, whatever list the file gives.
+    const closed = await invoke(ctx, [...args, "--symptom", "ksre:symptom/under-replicated-partitions"], { places: false });
+    assert.equal(closed.code, 1, closed.stdout);
+    assert.equal(closed.stdout, "");
+    assert.match(closed.stderr, /^The options were not scored\. plan_diagnostics did not pass for the symptom \(the verifier was not reached\)/);
+    assert.equal(closed.calls, "");
+    const invalid = await invoke(ctx, [...args, "--symptom", "lag"], { places: false });
+    assert.equal(invalid.code, 1);
+    assert.match(invalid.stderr, /--symptom needs a ksre:symptom id/);
     const refused = await invoke(ctx, [...args, "--outbox", ctx.outbox], { places: false });
     assert.equal(refused.code, 1);
     assert.match(refused.stderr, /options does not take --outbox/);

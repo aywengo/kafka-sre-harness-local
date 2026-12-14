@@ -89,7 +89,10 @@ const BLOCKS = async () => ({ checked: true, execute: false, verdict: "block", r
 
 // The model backends are stubs. Anything that would leave this machine fails the test.
 const realFetch = globalThis.fetch;
+// Every fetch this process makes, refused ones included.
+let fetches = 0;
 globalThis.fetch = async (input, init) => {
+  fetches += 1;
   const host = new URL(typeof input === "string" || input instanceof URL ? String(input) : input.url).hostname;
   if (host !== "127.0.0.1" && host !== "localhost" && host !== "[::1]") throw new Error("a test tried to reach a host that is not loopback");
   return realFetch(input, init);
@@ -199,7 +202,7 @@ test("the config is read strictly, and an error never repeats what the file held
     [{ ...local, baseUrl: undefined }, /every field must be a plain value|needs "baseUrl"/],
     [{ enabled: true, backend: "local-logprobs", model: "m" }, /needs "baseUrl"/],
     [{ enabled: true, backend: "local-logprobs", baseUrl: "http://127.0.0.1:9/v1" }, /needs "model"/],
-    [{ ...local, baseUrl: "https://scorer.invalid/v1" }, /is not on this machine/],
+    [{ ...local, baseUrl: "https://scorer.invalid/v1" }, /"baseUrl" must be on this machine \(loopback\) for the "local-logprobs" backend/],
     [Object.defineProperty({ enabled: true }, "backend", { get() { throw new Error("a getter was called"); }, enumerable: true }), /every field must be a plain value/],
     [new (class Config { constructor() { this.enabled = true; } })(), /must be a plain object/],
   ];
@@ -217,7 +220,6 @@ test("the config is read strictly, and an error never repeats what the file held
   assert.equal(JEV_DEFAULT_BASE_URL.endsWith("/systemone"), true);
   assert.equal(JEV_DEFAULT_MODEL, "jev-latest");
   assert.deepEqual(parseOptionEvalConfig({ ...local, timeoutMs: 50 }), { ...local, timeoutMs: 50 });
-  assert.deepEqual(parseOptionEvalConfig({ ...local, baseUrl: "https://scorer.invalid/v1", allowRemote: true }).allowRemote, true);
   // A backend that is switched off is not held to what it would need when on.
   assert.deepEqual(parseOptionEvalConfig({ enabled: false, backend: "jev" }), { enabled: false, backend: "jev", timeoutMs: 1500, baseUrl: JEV_DEFAULT_BASE_URL, model: JEV_DEFAULT_MODEL });
 
@@ -238,6 +240,83 @@ test("the config is read strictly, and an error never repeats what the file held
   await assert.rejects(() => put("long.json", JSON.stringify({ enabled: true, model: "m".repeat(MAX_OPTION_EVAL_FILE_BYTES) })).then(loadOptionEvalConfig), quiet(/it is longer than 16384 bytes/));
   await assert.rejects(() => loadOptionEvalConfig(dir), quiet(/it is not a regular file/));
   assert.deepEqual(await put("ok.json", JSON.stringify({ enabled: false })).then(loadOptionEvalConfig), { enabled: false, backend: "deterministic", timeoutMs: 1500 });
+});
+
+test("a local-logprobs backend in the config file is loopback only, and a remote one sends nothing", async () => {
+  const dir = await tempDir("local-only");
+  const local = { enabled: true, backend: "local-logprobs", baseUrl: "http://127.0.0.1:9/v1", model: "local-model" };
+  // Hosts that are not this machine, over http and https, two of them made to look local.
+  const remotes = [
+    "http://scorer.invalid/v1",
+    "https://scorer.invalid/v1",
+    "http://192.0.2.10:9/v1",
+    "https://192.0.2.10/v1",
+    "http://[2001:db8::1]:9/v1",
+    "http://127.0.0.1.scorer.invalid/v1",
+    "https://localhost.scorer.invalid/v1",
+  ];
+  const before = fetches;
+  let count = 0;
+  for (const baseUrl of remotes) {
+    for (const enabled of [true, false]) {
+      for (const allowRemote of [undefined, false, true]) {
+        const value = { ...local, enabled, baseUrl };
+        if (allowRemote !== undefined) value.allowRemote = allowRemote;
+        const where = JSON.stringify(value);
+        const refusedQuietly = (error) => {
+          assert.match(error.message, /^option-eval config: /, where);
+          assert.match(error.message, allowRemote === true
+            ? /the "local-logprobs" backend is a model on this machine, so it does not take "allowRemote": true\.$/
+            : /"baseUrl" must be on this machine \(loopback\) for the "local-logprobs" backend\.$/, where);
+          assert.equal(/scorer|192\.0|2001|https?:/.test(error.message), false, "the URL is not repeated");
+          return true;
+        };
+        assert.throws(() => parseOptionEvalConfig(value), refusedQuietly);
+        // What a hand-made config would resolve to is refused the same way: no scorer settings come out.
+        assert.throws(() => resolveOptionScorerOptions(value, { [KEY_ENV]: KEY }), refusedQuietly);
+        count += 1;
+        const file = path.join(dir, `remote-${count}.json`);
+        await writeFile(file, JSON.stringify(value), "utf8");
+        await assert.rejects(() => loadOptionEvalConfig(file), refusedQuietly);
+      }
+    }
+  }
+  // allowRemote: true is refused on this backend even beside a loopback URL.
+  assert.throws(() => parseOptionEvalConfig({ ...local, allowRemote: true }), /does not take "allowRemote": true/);
+  assert.throws(() => parseOptionEvalConfig({ enabled: false, backend: "local-logprobs", allowRemote: true }), /does not take "allowRemote": true/);
+  // Loopback is what passes.
+  for (const baseUrl of ["http://127.0.0.1:9/v1", "http://localhost:9/v1", "http://[::1]:9/v1", "https://127.0.0.1:9/v1"]) {
+    assert.deepEqual(parseOptionEvalConfig({ ...local, baseUrl }), { ...local, baseUrl, timeoutMs: 1500 });
+    assert.equal(parseOptionEvalConfig({ ...local, baseUrl, allowRemote: false }).allowRemote, false);
+    assert.equal(Object.hasOwn(resolveOptionScorerOptions({ ...local, baseUrl }, {}), "allowRemote"), false);
+  }
+
+  // On every surface such a file chooses no backend: Pi and the hook score with the rules alone, and options stops.
+  const remoteFile = path.join(dir, "remote.json");
+  await writeFile(remoteFile, JSON.stringify({ ...local, baseUrl: "https://scorer.invalid/v1", allowRemote: true }), "utf8");
+  await withPi(async ({ load }) => {
+    const { handlers } = load({ optionEvalConfigFile: remoteFile });
+    const shown = shownText(await handlers.message_end(assistant(block(THREE))));
+    assert.match(shown, /3 options checked/);
+    assert.match(shown, /^ {3}Risk: {3}\d{1,3}% /m);
+    const asked = [];
+    const decision = await handlers.tool_call({ toolName: "bash", input: { command: HELD_WRITE } }, { hasUI: true, ui: { confirm: async (title, text) => { asked.push(text); return false; } } });
+    assert.equal(decision?.block, true);
+    assert.match(asked[0], /\n\nRisk: {3}\d{1,3}% \([A-Z]+\) — [^\n]+\nSolves: \d{1,3}% /);
+  });
+  assert.equal(fetches, before, "0 fetches: nothing was sent to any host");
+
+  const config = path.join(dir, "clusters.json");
+  await writeFile(config, JSON.stringify({ environments: environmentList(TODAY) }), "utf8");
+  const optionsFile = path.join(dir, "options.json");
+  await writeFile(optionsFile, JSON.stringify(THREE), "utf8");
+  const stopped = await runNode(["src/cli.mjs", "options", "--cluster", "lab", "--config", config, "--file", optionsFile, "--option-eval-config", remoteFile], {
+    env: { KAFKA_SRE_VERIFIER_URL: DOWN_URL, KAFKA_SRE_VERIFIER_TIMEOUT_MS: "200" },
+  });
+  assert.equal(stopped.code, 1);
+  assert.equal(stopped.stdout, "");
+  assert.match(stopped.stderr, /^option-eval config: the "local-logprobs" backend is a model on this machine, so it does not take "allowRemote": true\.$/m);
+  assert.equal(stopped.stderr.includes("scorer.invalid"), false);
 });
 
 test("the scorer's key comes from the variable the config names, and from nowhere else", async () => {
@@ -554,6 +633,19 @@ test("a block is read strictly: one block, plain JSON, known fields, one operati
   assert.equal(stripAskOptions("No block."), "No block.");
 });
 
+// What a verifier can say about a command it checked, other than a plain pass.
+// Each of these says the command may run. None of them is a pass.
+const NOT_A_PASS = [
+  ["warn", { checked: true, execute: true, verdict: "warn" }],
+  ["no verdict", { checked: true, execute: true, verdict: undefined }],
+  ["a missing verdict", { checked: true, execute: true }],
+  ["repair", { checked: true, execute: true, verdict: "repair" }],
+  ["escalate", { checked: true, execute: true, verdict: "escalate" }],
+  ["block", { checked: true, execute: true, verdict: "block" }],
+  ["a verdict that is not text", { checked: true, execute: true, verdict: true }],
+  ["PASS in capitals", { checked: true, execute: true, verdict: "PASS" }],
+];
+
 const runtime = (more = {}) => ({ environments: ENVS, now: NOW, verifyExecution: PASS, scorerOptions: { enabled: true, backend: "deterministic" }, ...more });
 const byLabel = (result) => Object.fromEntries(result.options.map((entry) => [entry.label, entry]));
 
@@ -609,7 +701,7 @@ test("every option passes the write gate and the verifier, and a refused one is 
 
   // The card: the refused ones are marked on their own line and their command is not printed.
   const card = formatAskOptionsCard(result);
-  assert.match(card, /^Kafka SRE option check: 5 options checked by the write gate and the verifier, and scored by the harness\. Nothing was run\. 2 are refused and cannot be chosen\.\nQuestion: The broker is not ready\. What next\?\n1\. Read the pods\n/);
+  assert.match(card, /^Kafka SRE option check: 5 options checked by the write gate, 3 of them by the verifier too, and scored by the harness\. Nothing was run\. 2 are refused and cannot be chosen\.\nQuestion: The broker is not ready\. What next\?\n1\. Read the pods\n/);
   assert.equal(BLOCKED_MARK, `[BLOCKED ${DASH} not selectable]`);
   assert.match(card, /^\d\. \[BLOCKED — not selectable\] Delete the prod pod$/m);
   assert.match(card, /^\d\. \[BLOCKED — not selectable\] Patch the cluster$/m);
@@ -661,13 +753,97 @@ test("the verifier's answer decides: a block, an unchecked change and a failed c
   assert.equal(trusted.score.riskPercent, 0);
   assert.equal(plain.score.riskPercent, 0);
   assert.ok(trusted.score.solvesPercent > plain.score.solvesPercent, `${trusted.score.solvesPercent} > ${plain.score.solvesPercent}`);
-  // A pass that is not a plain pass verdict does not count for that either.
-  const [warned] = (await ask(async () => ({ checked: true, execute: true, verdict: "warn" }), READ)).options;
-  assert.equal(warned.score.solvesPercent, plain.score.solvesPercent);
+  assert.deepEqual([trusted.viaVerifier, plain.viaVerifier], [true, false]);
   // On a change, observes is ignored: it scores as the same change without it.
   const withClaim = (await ask(PASS, HELD_WRITE)).options[0].score;
   const without = (await evaluateAskOptions({ options: [{ label: "Option", command: HELD_WRITE }] }, runtime({ requiredCollectors: [BROKER, ISR] }))).options[0].score;
   assert.deepEqual([withClaim.riskPercent, withClaim.solvesPercent, withClaim.solvesBand], [without.riskPercent, without.solvesPercent, without.solvesBand]);
+});
+
+test("a checked command is verified by verdict pass alone: a warn or a missing verdict is refused on the card", async () => {
+  for (const [name, review] of NOT_A_PASS) {
+    for (const command of [READ, HELD_WRITE, LAB_WRITE]) {
+      const result = await evaluateAskOptions({ question: "What next?", requiredCollectors: [BROKER], options: [
+        { label: "Checked, not passed", command, observes: [BROKER] },
+        { label: "Read the events", command: READ_EVENTS },
+      ] }, runtime({ verifyExecution: async (asked) => (asked === command ? { ...review } : PASS()) }));
+      const where = `${name}: ${command}`;
+      const options = byLabel(result);
+      const entry = options["Checked, not passed"];
+      assert.deepEqual(
+        [entry.word, entry.blocked, entry.selectable, entry.verified, entry.viaVerifier, entry.shows],
+        ["block", true, false, false, true, ""],
+        where,
+      );
+      assert.deepEqual([entry.score.riskPercent, entry.score.riskBand, entry.score.solvesPercent, entry.score.hardBlocked], [100, "CRITICAL", 0, true], where);
+      assert.match(entry.reason, /^The verifier checked the command and answered (?:verdict [a-z]+|no verdict), not pass, so it is refused\.$/, where);
+      assert.equal(entry.rank, 2, where);
+      assert.equal(options["Read the events"].selectable, true, where);
+
+      const card = formatAskOptionsCard(result);
+      assert.match(card, /^Kafka SRE option check: 2 options checked by the write gate and the verifier, and scored by the harness\. Nothing was run\. 1 is refused and cannot be chosen\.$/m, where);
+      assert.match(card, /^2\. \[BLOCKED — not selectable\] Checked, not passed\n {3}Risk: {3}100% \(CRITICAL\) — [^\n]+\n {3}Solves: 0% \([A-Z]+\) — [^\n]+\n {3}Gate: block, refused\. The verifier checked the command and answered [^\n]+, not pass, so it is refused\.$/m, where);
+      assert.equal(card.includes(command), false, `${where}: the command is hidden`);
+      // The refused option's own lines never say it passed.
+      const own = card.slice(card.indexOf("2. [BLOCKED"));
+      assert.equal(own.includes("with a verifier pass"), false, where);
+      const json = askOptionsJson(result).options.find((item) => item.label === "Checked, not passed");
+      assert.deepEqual([json.gate, json.verified, json.verifier_checked, json.blocked, json.selectable, json.risk_percent, json.solves_percent], ["block", false, true, true, false, 100, 0], where);
+    }
+  }
+  // The observes of a read that was checked and not passed brings nothing: it scores as any refused option.
+  const [warned] = (await evaluateAskOptions({ requiredCollectors: [BROKER], options: [{ label: "Read", command: READ, observes: [BROKER] }] }, runtime({ verifyExecution: async () => ({ checked: true, execute: true, verdict: "warn" }) }))).options;
+  assert.deepEqual([warned.score.solvesPercent, warned.score.riskPercent], [0, 100]);
+  // execute decides too: a pass verdict on an answer that does not let the command run is refused.
+  const [held] = (await evaluateAskOptions({ options: [{ label: "Read", command: READ }] }, runtime({ verifyExecution: async () => ({ checked: true, execute: false, verdict: "pass" }) }))).options;
+  assert.deepEqual([held.blocked, held.selectable, held.verified], [true, false, false]);
+});
+
+test("the card names the verifier only for the options it answered for", async () => {
+  const head = (result) => formatAskOptionsCard(result).split("\n")[0];
+  const tools = [
+    { label: "List the subjects", tool: { name: "mcp__schema-registry-lab__get_subjects", arguments: {} } },
+    { label: "Read a file", tool: { name: "read", arguments: { path: "README.md" } } },
+    { label: "Edit a file", tool: { name: "edit", arguments: { path: "README.md" } } },
+  ];
+  let asked = 0;
+  const counting = async () => {
+    asked += 1;
+    return PASS();
+  };
+
+  // Tool calls only: the write gate's rules ran, and the verifier was never asked.
+  const policyOnly = await evaluateAskOptions({ options: tools }, runtime({ verifyExecution: counting }));
+  assert.equal(policyOnly.ok, true);
+  assert.equal(asked, 0);
+  assert.equal(policyOnly.options.every((entry) => entry.viaVerifier === false && entry.verified === false), true);
+  assert.equal(head(policyOnly).startsWith("Kafka SRE option check: 3 options checked by the write gate only, none by the verifier, and scored by the harness. Nothing was run."), true, head(policyOnly));
+  const policyCard = formatAskOptionsCard(policyOnly);
+  assert.equal(policyCard.includes("and the verifier"), false, policyCard);
+  assert.equal(policyCard.includes("with a verifier pass"), false, policyCard);
+  for (const entry of policyOnly.options.filter((item) => item.selectable)) {
+    assert.match(formatVerifiedAskChoices([entry]), /Gate: (?:allow|ask), by the write gate's rules alone: the verifier did not check it\./);
+  }
+  assert.equal(askOptionsJson(policyOnly).options.every((entry) => entry.verifier_checked === false && entry.verified === false), true);
+
+  // One option the gate refuses before the verifier is asked: the gate only, again.
+  const gateOnly = await evaluateAskOptions({ options: [{ label: "Delete the prod pod", command: DENIED }] }, runtime({ verifyExecution: counting }));
+  assert.equal(asked, 0);
+  assert.equal(head(gateOnly), "Kafka SRE option check: 1 option checked by the write gate only, none by the verifier, and scored by the harness. Nothing was run. 1 is refused and cannot be chosen.");
+  // A read the verifier has no opinion on was not checked by it.
+  const noOpinion = await evaluateAskOptions({ options: [{ label: "Read the pods", command: READ }] }, runtime({ verifyExecution: NOT_OURS }));
+  assert.equal(head(noOpinion), "Kafka SRE option check: 1 option checked by the write gate only, none by the verifier, and scored by the harness. Nothing was run.");
+  assert.match(formatAskOptionsCard(noOpinion), /^ {3}Gate: allow, by the write gate's rules alone: the verifier did not check it\.$/m);
+
+  // Commands beside tool calls: the count says how many the verifier answered for.
+  const mixed = await evaluateAskOptions({ options: [{ label: "Read the pods", command: READ }, { label: "Annotate the pod", command: HELD_WRITE }, ...tools] }, runtime());
+  assert.equal(head(mixed), "Kafka SRE option check: 5 options checked by the write gate, 2 of them by the verifier too, and scored by the harness. Nothing was run.");
+  // Every option went through both.
+  const both = await evaluateAskOptions({ options: [{ label: "Read the pods", command: READ }, { label: "Annotate the pod", command: HELD_WRITE }] }, runtime());
+  assert.equal(head(both), "Kafka SRE option check: 2 options checked by the write gate and the verifier, and scored by the harness. Nothing was run.");
+  // A verifier refusal is still an answer from the verifier.
+  const refused = await evaluateAskOptions({ options: [{ label: "Annotate the pod", command: HELD_WRITE }] }, runtime({ verifyExecution: BLOCKS }));
+  assert.equal(head(refused), "Kafka SRE option check: 1 option checked by the write gate and the verifier, and scored by the harness. Nothing was run. 1 is refused and cannot be chosen.");
 });
 
 test("a block cannot say what was observed, lower what is required, or pass a score off in a label", async () => {
@@ -765,13 +941,27 @@ test("a symptom's required checks come from plan_diagnostics, and without them n
     assert.deepEqual(planned.requiredCollectors, [BROKER, ISR]);
     assert.equal(plan.requests.filter((request) => request.url.includes("plan")).every((request) => request.body.symptom === SYMPTOM), true);
 
-    // A list in the block stands in for the plan by default. Where the model wrote the block, it never does.
-    const before = plan.requests.length;
-    const listed = await evaluateAskOptions(one({ symptom: SYMPTOM, requiredCollectors: [STORAGE] }), runtime({ verifierOptions: at(plan) }));
-    assert.deepEqual(listed.requiredCollectors, [STORAGE]);
-    assert.equal(plan.requests.length, before, "no plan was asked for");
-    const always = await evaluateAskOptions(one({ symptom: SYMPTOM, requiredCollectors: [STORAGE] }), runtime({ verifierOptions: at(plan), planSymptom: "always" }));
-    assert.deepEqual(always.requiredCollectors, [STORAGE, BROKER, ISR]);
+    // A list beside the symptom never stands in for the plan. The plan is asked for every time, and the list is added to it.
+    const plans = () => plan.requests.filter((request) => request.url.includes("plan")).length;
+    for (const [given, session, expected] of [
+      [[STORAGE], [], [STORAGE, BROKER, ISR]],
+      [[], [], [BROKER, ISR]],
+      [[ISR], [], [ISR, BROKER]],
+      [[], [STORAGE], [STORAGE, BROKER, ISR]],
+    ]) {
+      const before = plans();
+      const listed = await evaluateAskOptions(one({ symptom: SYMPTOM, requiredCollectors: given }), runtime({ verifierOptions: at(plan), requiredCollectors: session }));
+      assert.equal(listed.ok, true);
+      assert.deepEqual(listed.requiredCollectors, expected);
+      assert.equal(plans(), before + 1, "plan_diagnostics was asked");
+    }
+    // No setting turns the plan off.
+    for (const planSymptom of ["omitted", "never", false]) {
+      const before = plans();
+      const still = await evaluateAskOptions(one({ symptom: SYMPTOM, requiredCollectors: [] }), runtime({ verifierOptions: at(plan), planSymptom }));
+      assert.deepEqual(still.requiredCollectors, [BROKER, ISR]);
+      assert.equal(plans(), before + 1);
+    }
 
     // Fail closed: the verifier is down, does not pass the symptom, or names no check.
     for (const [verifierOptions, pattern] of [
@@ -783,6 +973,12 @@ test("a symptom's required checks come from plan_diagnostics, and without them n
       assert.deepEqual([result.ok, result.code], [false, "plan-unavailable"]);
       assert.match(result.reason, pattern);
       assert.equal(Object.hasOwn(result, "options"), false);
+      assert.equal(result.reason.includes("requiredCollectors"), false, "a list is not offered as a way round the plan");
+      // A list of the caller's own, an empty one included, does not get round it.
+      for (const requiredCollectors of [[], [BROKER], [BROKER, ISR, STORAGE]]) {
+        const listed = await evaluateAskOptions(one({ symptom: SYMPTOM, requiredCollectors }), runtime({ verifierOptions, requiredCollectors: [BROKER] }));
+        assert.deepEqual(listed, result);
+      }
       assert.deepEqual(await plannedCollectors(SYMPTOM, verifierOptions), { ok: false, code: "plan-unavailable", reason: result.reason });
     }
     assert.equal((await plannedCollectors("lag", at(plan))).code, "plan-unavailable");
@@ -847,7 +1043,7 @@ test("Pi replaces an option block with the harness's own card, and runs nothing"
     const shown = shownText(result);
     assert.equal(shown.includes("ASK_OPTIONS"), false, "the raw block is not shown");
     assert.equal(shown.includes('"options"'), false);
-    assert.match(shown, /^Here is what I would weigh\.\n\nTell me which one\.\n\nKafka SRE option check: 3 options checked by the write gate and the verifier, and scored by the harness\. Nothing was run\. 1 is refused and cannot be chosen\.\nQuestion: The broker is not ready\. What next\?\n1\. Read the pods\n/);
+    assert.match(shown, /^Here is what I would weigh\.\n\nTell me which one\.\n\nKafka SRE option check: 3 options checked by the write gate, 2 of them by the verifier too, and scored by the harness\. Nothing was run\. 1 is refused and cannot be chosen\.\nQuestion: The broker is not ready\. What next\?\n1\. Read the pods\n/);
     assert.match(shown, /^3\. \[BLOCKED — not selectable\] Delete the prod pod$/m);
     assert.equal(shown.includes(DENIED), false);
     assert.equal(shown.match(/^ {3}Risk: {3}\d{1,3}% /gm).length, 3);
@@ -961,6 +1157,77 @@ test("Pi offers only the options that were not refused, and a choice runs nothin
     const thrown = shownText(await fresh.handlers.message_end(assistant(block(THREE)), { hasUI: true, ui: { select: async () => { throw new Error("closed"); } } }));
     assert.match(thrown, /3 options checked/);
     assert.equal(/operator chose|No option was chosen/.test(thrown), false);
+  });
+});
+
+test("Pi never offers a command the verifier checked and did not pass, in the card or in the menu", async () => {
+  await withPi(async ({ load }) => {
+    const request = { question: "What next?", options: [
+      { label: "Annotate the pod", command: HELD_WRITE },
+      { label: "Read the pods", command: READ },
+      { label: "Read the events", command: READ_EVENTS },
+    ] };
+    for (const [name, review] of NOT_A_PASS) {
+      for (const notPassed of [HELD_WRITE, READ]) {
+        const where = `${name}: ${notPassed}`;
+        const menus = [];
+        const { handlers, sent } = load({
+          interactiveSelect: true,
+          verifyExecution: async (command) => (command === notPassed ? { ...review } : PASS()),
+        });
+        await handlers.message_end(user("what next"));
+        const ctx = { hasUI: true, ui: { select: async (title, labels) => { menus.push(labels); return labels[0]; } } };
+        const shown = shownText(await handlers.message_end(assistant(block(request)), ctx));
+        const refusedLabel = notPassed === HELD_WRITE ? "Annotate the pod" : "Read the pods";
+
+        // The card: refused, pinned, hidden, and its gate line reports the refusal.
+        assert.match(shown, /^Kafka SRE option check: 3 options checked by the write gate and the verifier, and scored by the harness\. Nothing was run\. 1 is refused and cannot be chosen\.$/m, where);
+        assert.match(shown, new RegExp(`^3\\. \\[BLOCKED ${DASH} not selectable\\] ${refusedLabel}\\n {3}Risk: {3}100% \\(CRITICAL\\) ${DASH} [^\\n]+\\n {3}Solves: 0% \\([A-Z]+\\) ${DASH} [^\\n]+\\n {3}Gate: block, refused\\. The verifier checked the command and answered [^\\n]+, not pass, so it is refused\\.$`, "m"), where);
+        assert.equal(shown.includes(notPassed), false, `${where}: the command is hidden`);
+        assert.equal(shown.match(/with a verifier pass/g).length, 2, where);
+
+        // The menu: the two that passed, and never the one that did not.
+        assert.equal(menus.length, 1, where);
+        assert.equal(menus[0].length, 2, where);
+        assert.equal(menus[0].some((label) => label.includes(refusedLabel)), false, where);
+        assert.equal(sent.length, 1, where);
+        assert.equal(sent[0].text.includes(refusedLabel), false, where);
+        // Naming the refused option as the answer chooses nothing.
+        const spoofed = shownText(await handlers.message_end(assistant(block(request)), { hasUI: true, ui: { select: async () => `3. ${refusedLabel}` } }));
+        assert.match(spoofed, /\nNo option was chosen\.$/, where);
+        assert.equal(sent.length, 1, where);
+      }
+    }
+    // When the only option was checked and not passed, there is no menu at all.
+    for (const [name, review] of NOT_A_PASS.slice(0, 2)) {
+      let selects = 0;
+      const { handlers, sent } = load({ interactiveSelect: true, verifyExecution: async () => ({ ...review }) });
+      const shown = shownText(await handlers.message_end(assistant(block({ options: [request.options[0]] })), { hasUI: true, ui: { select: async () => { selects += 1; return undefined; } } }));
+      assert.equal(selects, 0, name);
+      assert.deepEqual(sent, [], name);
+      assert.match(shown, /1 is refused and cannot be chosen\./, name);
+    }
+  });
+});
+
+test("Pi says so when only the write gate's rules ran: tool calls never claim a verifier check", async () => {
+  await withPi(async ({ load }) => {
+    let asked = 0;
+    const menus = [];
+    const { handlers } = load({ interactiveSelect: true, verifyExecution: async () => { asked += 1; return PASS(); } });
+    const request = { question: "Which tool?", options: [
+      { label: "Read a file", tool: { name: "read", arguments: { path: "README.md" } } },
+      { label: "Edit a file", tool: { name: "edit", arguments: { path: "README.md" } } },
+      { label: "List the subjects", tool: { name: "mcp__schema-registry-lab__get_subjects", arguments: {} } },
+    ] };
+    const shown = shownText(await handlers.message_end(assistant(block(request)), { hasUI: true, ui: { select: async (title, labels) => { menus.push(labels); return undefined; } } }));
+    assert.equal(asked, 0, "the verifier was never asked");
+    assert.match(shown, /^Kafka SRE option check: 3 options checked by the write gate only, none by the verifier, and scored by the harness\. Nothing was run\./m);
+    assert.equal(shown.includes("and the verifier"), false, shown);
+    assert.equal(shown.includes("with a verifier pass"), false, shown);
+    assert.match(shown, /^ {3}Gate: allow, by the write gate's rules alone: the verifier did not check it\.$/m);
+    assert.match(shown, /^ {3}Gate: ask, by the write gate's rules alone: the verifier did not check it\. It runs only when the operator approves that call\.$/m);
+    assert.equal(menus.length, 1);
   });
 });
 
@@ -1120,7 +1387,7 @@ test("the options command checks, scores and ranks a file of options, and runs n
     const text = await options([...base, "--file", file, "--no-llm"]);
     assert.equal(text.code, 0, text.stderr);
     assert.equal(text.stderr, "");
-    assert.match(text.stdout, /^Kafka SRE options: cluster lab, backend deterministic \(no model was asked\)\.\nRequired read-only checks: [^\n]+\. Observed: none\.\nKafka SRE option check: 3 options checked by the write gate and the verifier, and scored by the harness\. Nothing was run\. 1 is refused and cannot be chosen\.\n/);
+    assert.match(text.stdout, /^Kafka SRE options: cluster lab, backend deterministic \(no model was asked\)\.\nRequired read-only checks: [^\n]+\. Observed: none\.\nKafka SRE option check: 3 options checked by the write gate, 2 of them by the verifier too, and scored by the harness\. Nothing was run\. 1 is refused and cannot be chosen\.\n/);
     assert.match(text.stdout, /^1\. Read the events$/m);
     assert.match(text.stdout, /^3\. \[BLOCKED — not selectable\] Delete the prod pod$/m);
     assert.equal(text.stdout.includes(DENIED), false);
@@ -1182,6 +1449,83 @@ test("the options command checks, scores and ranks a file of options, and runs n
     assert.equal(closed.code, 1);
     assert.equal(closed.stdout, "");
     assert.match(closed.stderr, /The options were not scored\. plan_diagnostics did not pass for the symptom \(the verifier was not reached\)/);
+    // --symptom names it on the command line. The file's own list is added to the plan's checks and never replaces them.
+    const planCalls = () => pass.requests.filter((entry) => entry.url.includes("plan")).length;
+    const fromFlag = async (name, value, expected) => {
+      const before = planCalls();
+      const run = await options([...base, "--file", await put(name, value), "--symptom", SYMPTOM, "--no-llm", "--json"]);
+      assert.equal(run.code, 0, `${name}\n${run.stderr}`);
+      const data_ = JSON.parse(run.stdout);
+      assert.equal(data_.symptom, SYMPTOM, name);
+      assert.deepEqual(data_.required_collectors, expected, name);
+      assert.equal(planCalls(), before + 1, `${name}: plan_diagnostics was asked`);
+    };
+    await fromFlag("flag-only.json", { options: request.options }, [BROKER, ISR]);
+    await fromFlag("flag-empty-list.json", { requiredCollectors: [], options: request.options }, [BROKER, ISR]);
+    await fromFlag("flag-own-list.json", { requiredCollectors: [STORAGE], options: request.options }, [STORAGE, BROKER, ISR]);
+    await fromFlag("flag-same.json", { symptom: SYMPTOM, requiredCollectors: [], options: request.options }, [BROKER, ISR]);
+    // The same from the file alone: a list beside the symptom, an empty one included, does not skip the plan.
+    for (const [name, requiredCollectors, expected] of [["file-empty-list.json", [], [BROKER, ISR]], ["file-own-list.json", [STORAGE], [STORAGE, BROKER, ISR]]]) {
+      const before = planCalls();
+      const run = await options([...base, "--file", await put(name, { symptom: SYMPTOM, requiredCollectors, options: request.options }), "--no-llm", "--json"]);
+      assert.deepEqual(JSON.parse(run.stdout).required_collectors, expected, name);
+      assert.equal(planCalls(), before + 1, name);
+    }
+    // The planned checks cap the score: with ISR and the broker required and none observed, a change is held at 35.
+    const capped = JSON.parse((await options([...base, "--file", await put("capped.json", { symptom: SYMPTOM, requiredCollectors: [], options: request.options }), "--no-llm", "--json"])).stdout);
+    assert.equal(capped.options.find((entry) => entry.label === "Restart the broker").ceiling_percent, 35);
+
+    // Fail closed, whatever list the file gives: no card, no JSON, exit 1.
+    const repairing = await startFixture({ byTool: { plan_diagnostics: { kind: "scripted", verdict: "repair", claim: "unverified", violations: [] } } });
+    const naming = await startFixture({ byTool: { plan_diagnostics: planScript([]) } });
+    try {
+      for (const [url, pattern] of [
+        [DOWN_URL, /^The options were not scored\. plan_diagnostics did not pass for the symptom \(the verifier was not reached\)/],
+        [repairing.url, /^The options were not scored\. plan_diagnostics did not pass for the symptom \(it answered repair\)/],
+        [naming.url, /^The options were not scored\. plan_diagnostics named no read-only collector/],
+      ]) {
+        for (const [name, value, flag] of [
+          ["closed-flag.json", { options: request.options }, true],
+          ["closed-flag-list.json", { requiredCollectors: [BROKER, STORAGE, ISR], options: request.options }, true],
+          ["closed-flag-empty.json", { requiredCollectors: [], options: request.options }, true],
+          ["closed-file-empty.json", { symptom: SYMPTOM, requiredCollectors: [], options: request.options }, false],
+          ["closed-file-list.json", { symptom: SYMPTOM, requiredCollectors: [BROKER, STORAGE, ISR], options: request.options }, false],
+        ]) {
+          for (const more of [[], ["--json"]]) {
+            const run = await options([...base, "--file", await put(name, value), ...(flag ? ["--symptom", SYMPTOM] : []), "--no-llm", ...more], { url });
+            assert.equal(run.code, 1, `${name} ${url}`);
+            assert.equal(run.stdout, "", `${name}: no card and no score`);
+            assert.match(run.stderr, pattern, name);
+            assert.equal(/Risk:|Solves:/.test(run.stderr), false, name);
+          }
+        }
+      }
+    } finally {
+      await repairing.close();
+      await naming.close();
+    }
+
+    // One --symptom, a real symptom id, and the same symptom as the file when both give one.
+    const other = "ksre:symptom/consumer-lag";
+    for (const [args, pattern] of [
+      [["--file", file, "--symptom", SYMPTOM, "--symptom", SYMPTOM], /^options takes one --symptom\.$/m],
+      [["--file", file, "--symptom", SYMPTOM, "--symptom", other], /^options takes one --symptom\.$/m],
+      [["--file", file, "--symptom", "consumer lag"], /^--symptom needs a ksre:symptom id/m],
+      [["--file", file, "--symptom", "ksre:collector/inspect-isr-status"], /^--symptom needs a ksre:symptom id/m],
+      [["--file", file, "--symptom", `ksre:symptom/${KEY}`], /^--symptom needs a ksre:symptom id/m],
+      [["--file", file, "--symptom", ""], /--symptom needs a/m],
+      [["--file", file, "--symptom"], /--symptom needs a/m],
+      [["--file", withSymptom, "--symptom", other], /^--symptom and the options file name different symptoms\./m],
+    ]) {
+      const before = planCalls();
+      const run = await options([...base, ...args, "--no-llm"]);
+      assert.equal(run.code, 1, args.join(" "));
+      assert.equal(run.stdout, "", args.join(" "));
+      assert.match(run.stderr, pattern, args.join(" "));
+      assert.equal(run.stderr.includes(KEY), false);
+      assert.equal(planCalls(), before, "refused before the verifier is asked");
+    }
+
     // With the verifier down and no symptom, every option fails closed, the read too.
     const down = await options([...base, "--file", file, "--no-llm", "--json"], { url: DOWN_URL });
     assert.equal(down.code, 0, down.stderr);

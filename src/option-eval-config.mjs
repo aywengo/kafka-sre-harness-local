@@ -99,12 +99,13 @@ export function parseOptionEvalConfig(value) {
     if (enabled && fields.allowRemote !== true) throw refuse('the "jev" backend is a remote service, so it needs "allowRemote": true.');
     if (enabled && fields.apiKeyEnv === undefined) throw refuse('the "jev" backend needs "apiKeyEnv": the name of the variable that holds its key.');
   }
-  if (backend === "local-logprobs" && enabled) {
-    if (baseUrl === undefined) throw refuse('the "local-logprobs" backend needs "baseUrl".');
-    if (model === undefined) throw refuse('the "local-logprobs" backend needs "model".');
-    if (!isLocalModelUrl(baseUrl) && fields.allowRemote !== true) {
-      throw refuse('"baseUrl" is not on this machine, so the "local-logprobs" backend needs "allowRemote": true.');
-    }
+  if (backend === "local-logprobs") {
+    // A local model is on this machine. In this file nothing makes it remote:
+    // not "allowRemote", not https, and not a backend that is switched off.
+    if (fields.allowRemote === true) throw refuse('the "local-logprobs" backend is a model on this machine, so it does not take "allowRemote": true.');
+    if (baseUrl !== undefined && !isLocalModelUrl(baseUrl)) throw refuse('"baseUrl" must be on this machine (loopback) for the "local-logprobs" backend.');
+    if (enabled && baseUrl === undefined) throw refuse('the "local-logprobs" backend needs "baseUrl".');
+    if (enabled && model === undefined) throw refuse('the "local-logprobs" backend needs "model".');
   }
 
   const config = { enabled, backend, timeoutMs };

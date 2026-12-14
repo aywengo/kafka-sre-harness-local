@@ -287,7 +287,7 @@ Three backends, chosen by `backend`:
 | `local-logprobs` | Asks an OpenAI-compatible `/chat/completions` endpoint seven Yes or No questions, one call each, with `max_tokens: 1`, `temperature: 0`, `logprobs: true` and `top_logprobs: 5`. The probability of Yes is read from the first token's top logprobs. No prose is generated or read |
 | `jev` | Posts the same seven questions to a remote System-1 adapter and reads a probability for each. A `baseUrl` that ends in `/systemone` is posted to as it is. Any other `baseUrl` gets `/noul/probes` added |
 
-Pi, the Claude Code hook and the `options` command take the backend from `config/option-eval.json`, read by `src/option-eval-config.mjs`. The file names the environment variable that holds the key and never holds the key. Its keys are listed under [`config/option-eval.json`](pi.md#configoption-evaljson). With no file, the backend is `deterministic`.
+Pi, the Claude Code hook and the `options` command take the backend from `config/option-eval.json`, read by `src/option-eval-config.mjs`. The file names the environment variable that holds the key and never holds the key. Its keys are listed under [`config/option-eval.json`](pi.md#configoption-evaljson). With no file, the backend is `deterministic`. In that file a `local-logprobs` backend is loopback only: a `baseUrl` on another host is refused, over http or https, and so is `allowRemote: true`.
 
 A backend's answer is folded in one way only: Risk becomes the higher of the floor and the model's number, and Solves the lower of the ceiling and the model's number. A model that says a topic delete is harmless still gets 85%, and one that is sure of a fix with no check observed still gets 35%.
 

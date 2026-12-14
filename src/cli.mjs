@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 import { mkdir, readFile, rename, stat, writeFile } from "node:fs/promises";
 import path from "node:path";
-import { askOptionsJson, evaluateAskOptions, formatAskOptionsCard, validateAskOptions } from "./ask-options.mjs";
+import { askOptionsJson, evaluateAskOptions, formatAskOptionsCard, isSymptomId, validateAskOptions } from "./ask-options.mjs";
 import { acceptId, decisionFields, ENV_NAME, hashRequest, INCIDENT_ID, newCorrelationId, recordAudit, resolveAuditDir } from "./audit.mjs";
 import { assertDeliveryAllowed, deliver } from "./channels.mjs";
 import { loadJson, resolveCluster } from "./clusters.mjs";
@@ -947,9 +947,9 @@ async function runDreamStep(flags) {
 
 // ---- options: several candidate options checked, scored and ranked. It runs none of them.
 
-const OPTIONS_USAGE = "options --cluster <env> --file <options.json> [--diagnose-file <receipts.json>] [--option-eval-config <file>] [--llm-env <file>] [--config <clusters.json>] [--no-llm] [--json]";
+const OPTIONS_USAGE = "options --cluster <env> --file <options.json> [--symptom <ksre:symptom/...>] [--diagnose-file <receipts.json>] [--option-eval-config <file>] [--llm-env <file>] [--config <clusters.json>] [--no-llm] [--json]";
 // correlation-id is stamped on every invocation before the command is chosen.
-const OPTIONS_FLAGS = ["cluster", "file", "diagnose-file", "option-eval-config", "llm-env", "config", "no-llm", "json", "correlation-id"];
+const OPTIONS_FLAGS = ["cluster", "file", "symptom", "diagnose-file", "option-eval-config", "llm-env", "config", "no-llm", "json", "correlation-id"];
 const MAX_OPTIONS_FILE_BYTES = 65536;
 
 // The flags of options, checked before any file is read.
@@ -974,6 +974,14 @@ function optionsArgs(flags, positionals) {
     json: flags.json === true,
   };
   text("config", "a config file");
+  // One symptom for one question. parseArgs keeps --symptom as a list, or as true when it has no value.
+  args.symptom = "";
+  if (flags.symptom !== undefined) {
+    const given = Array.isArray(flags.symptom) ? flags.symptom : [flags.symptom];
+    if (given.length !== 1) throw new Error("options takes one --symptom.");
+    if (!isSymptomId(given[0])) throw new Error("--symptom needs a ksre:symptom id, for example ksre:symptom/under-replicated-partitions.");
+    args.symptom = given[0];
+  }
   if (!args.cluster) throw new Error(`options needs --cluster <env>.\n  ${OPTIONS_USAGE}`);
   if (!args.file) throw new Error(`options needs --file <options.json>.\n  ${OPTIONS_USAGE}`);
   return args;
@@ -1015,6 +1023,13 @@ async function runOptions(flags, positionals) {
   const config = await loadClusterConfig(configFile);
   const scoped = resolveCluster(config, args.cluster);
   const request = await readOptionsFile(path.resolve(args.file));
+  // The symptom comes from --symptom or from the file. Both may name it, when they name the same one.
+  if (args.symptom) {
+    if (request.symptom !== undefined && request.symptom !== args.symptom) {
+      throw new Error("--symptom and the options file name different symptoms. Give one, or the same one in both.");
+    }
+    request.symptom = args.symptom;
+  }
   // What was observed comes only from the receipts of a diagnose run for this
   // environment and namespace, worked out again here as triage --cite does.
   let observedCollectors = [];
@@ -1088,9 +1103,11 @@ async function main() {
                       checks a Strimzi or Argo CD manifest with the verifier and prints it with a Git diff; it applies nothing and publishes nothing,
                       and --bundle or --repo/--branch make files or a local branch only when a person answers yes at the terminal;
                       the optional judge is read from config/verifier.json under the harness root, or under --root, as the launcher reads it
-  options --cluster demo --file options.json [--diagnose-file <file.json>] [--option-eval-config config/option-eval.json] [--llm-env .env] [--config config/clusters.json] [--no-llm] [--json]
+  options --cluster demo --file options.json [--symptom <ksre:symptom/...>] [--diagnose-file <file.json>] [--option-eval-config config/option-eval.json] [--llm-env .env] [--config config/clusters.json] [--no-llm] [--json]
                       checks one to five candidate options (a command, a manifest or a tool call each) with the write gate and the verifier, then
                       prints them ranked with Risk and Solves; a refused option is marked BLOCKED and scored 100 and 0; it runs none of them;
+                      a symptom, from --symptom or from the file, always asks the verifier's plan_diagnostics for the required read-only checks:
+                      the file's requiredCollectors can add to them and never replace them, and nothing is scored when the plan does not pass;
                       --diagnose-file takes the output of diagnose --json for the same environment: only its receipts say what was observed;
                       --no-llm scores with the rules alone, whatever backend config/option-eval.json names
   memory [show|brief|decisions|incidents|incident|flag|curate|accept|dismiss|lint|decision|supersede|agent|notes|recall|reindex|dream] [--memory memory]
