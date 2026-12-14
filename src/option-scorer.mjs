@@ -11,7 +11,7 @@
 // was already going to be asked.
 
 import { isLocalModelUrl } from "./llm.mjs";
-import { classifyArgv, classifyShell, classifyTool, gatedCommands, locatedVerb } from "./policy.mjs";
+import { classifyArgv, classifyShell, classifyTool, gatedCommands, locatedVerb, tokenize } from "./policy.mjs";
 import { holdsCredentialFlag, scrubText } from "./scrub.mjs";
 import { holdsCredential } from "./verifier.mjs";
 
@@ -210,21 +210,39 @@ function programOf(tokens) {
   return "kafka";
 }
 
-function commandFloor(option, assertedRead) {
+const FIND_WRITES = new Set(["-delete", "-fls", "-fprint", "-fprint0", "-fprintf"]);
+const FIND_RUNS = new Set(["-exec", "-execdir", "-ok", "-okdir"]);
+
+// A find that deletes, writes a file, or runs more programs than the gate saw is not a read,
+// even when one of its actions is a read the gate covers.
+function findActsUngated(words, gatedCount) {
+  if (!words.some((word) => String(word).split(/[\\/]/).pop().toLowerCase() === "find")) return false;
+  if (words.some((word) => FIND_WRITES.has(word))) return true;
+  return words.filter((word) => FIND_RUNS.has(word)).length > gatedCount;
+}
+
+// A concrete command is 0% only on positive evidence from the policy: the gate covers it and
+// calls it a read. What a caller says about it does not count.
+function commandFloor(option) {
   const command = option.command;
   const isArgv = Array.isArray(command) && command.every((word) => typeof word === "string");
+  if (typeof command !== "string" && !isArgv) {
+    return floor(65, "The command could not be classified, so it is treated as destructive.");
+  }
   let verdict;
   let gated;
+  let words;
   try {
     verdict = isArgv ? classifyArgv(command, false) : classifyShell(command);
     gated = gatedCommands(command);
+    words = isArgv ? command : tokenize(command);
   } catch {
     return floor(65, "The command could not be classified, so it is treated as destructive.");
   }
   if (verdict.kind === "block") return BLOCKED();
   if (verdict.kind === "read") {
     // A program the gate does not cover is "not this gate's business", which is not the same as read-only.
-    if (gated.length > 0 || assertedRead) return READ_ONLY();
+    if (gated.length > 0 && !findActsUngated(Array.isArray(words) ? words : [], gated.length)) return READ_ONLY();
     return floor(35, "Not a cluster or Kafka command the gate can classify.");
   }
   if (gated.length === 0) return byClass(verdict.actionClass);
@@ -239,7 +257,7 @@ function commandFloor(option, assertedRead) {
   return worst;
 }
 
-function toolFloor(option, assertedRead) {
+function toolFloor(option) {
   const toolName = option.toolName;
   if (typeof toolName === "string" && toolName.startsWith("mcp__")) {
     let verdict;
@@ -256,7 +274,6 @@ function toolFloor(option, assertedRead) {
   if (PI_READ_TOOLS.has(toolName)) return READ_ONLY();
   if (PI_FILE_TOOLS.has(toolName)) return floor(35, "Changes a file in the working tree, not the cluster.");
   if (typeof toolName === "string" && toolName !== "") return floor(35, "A tool the write gate does not know, held like a file change.");
-  if (assertedRead) return READ_ONLY();
   return floor(35, "No command, tool or manifest the gate could classify.");
 }
 
@@ -368,23 +385,37 @@ function linesWith(text, pattern) {
   return text.split("\n").filter((line) => pattern.test(line)).map((line) => line.trim()).join("\n");
 }
 
-function actionWord(option, context) {
-  for (const value of [option?.decisionAction, option?.action, context?.decisionAction]) {
-    if (typeof value === "string" && value !== "") return value;
-  }
-  return "";
+// Every action word given with the option or the context. None of them hides another.
+function actionWords(option, context) {
+  return [option?.decisionAction, option?.action, context?.decisionAction].filter((value) => typeof value === "string" && value !== "");
 }
 
 // The lowest risk the option can have, from rules only. A model may raise it and never lower it.
+// A refusal in any action field wins. Every operation the option carries (a GitOps change, a
+// command, a tool) is classified, the highest floor counts, and an option that carries more than
+// one is ambiguous and scored at 65% or more. A caller's word that the option is a read counts
+// only when the option carries no operation at all.
 export function deterministicRiskFloor(option, context = {}) {
   const item = plain(option) ? option : {};
-  const word = actionWord(item, context);
-  if (BLOCKED_WORDS.has(word)) return BLOCKED();
-  if (item.kind === "gitops-proposal") return gitopsFloor(item);
-  const assertedRead = READ_KINDS.has(item.kind) || item.readOnly === true || word === "diagnose" || word === "read";
-  const hasCommand = (typeof item.command === "string" && item.command.trim() !== "") || (Array.isArray(item.command) && item.command.length > 0);
-  if (hasCommand) return commandFloor(item, assertedRead);
-  return toolFloor(item, assertedRead);
+  const words = actionWords(item, context);
+  if (words.some((word) => BLOCKED_WORDS.has(word))) return BLOCKED();
+  const hasGitops = item.kind === "gitops-proposal" || item.manifest !== undefined || item.proposed !== undefined || item.diff !== undefined || item.operation !== undefined;
+  const hasCommand = item.command !== undefined && item.command !== null;
+  const hasTool = item.toolName !== undefined && item.toolName !== null && item.toolName !== "";
+  const found = [];
+  if (hasGitops) found.push(gitopsFloor(item));
+  if (hasCommand) found.push(commandFloor(item));
+  if (hasTool) found.push(toolFloor(item));
+  if (found.some((entry) => entry.hardBlocked)) return BLOCKED();
+  if (found.length === 1) return found[0];
+  if (found.length > 1) {
+    const worst = found.reduce((a, b) => higher(a, b));
+    return higher(worst, floor(65, "Conflicting operation shapes on one option; scored conservatively."));
+  }
+  const saysRead = READ_KINDS.has(item.kind) || item.readOnly === true || words.some((word) => word === "diagnose" || word === "read");
+  const contradicted = item.readOnly === false || words.some((word) => !READ_KINDS.has(word) && word !== "allow");
+  if (saysRead && !contradicted) return READ_ONLY();
+  return floor(35, "No command, tool or manifest the gate could classify.");
 }
 
 // ---- the evidence ceiling ---------------------------------------------------------------------------------
@@ -575,6 +606,8 @@ function refusal(reason) {
 function failure(error) {
   if (error?.scorerReason) return error.scorerReason;
   if (error?.name === "TimeoutError" || error?.name === "AbortError") return "timeout";
+  // fetch with redirect: "error" rejects when the endpoint answers with a redirect.
+  if (error?.cause?.code === "UND_ERR_REDIRECT" || /redirect/i.test(String(error?.message ?? "")) || /redirect/i.test(String(error?.cause?.message ?? ""))) return "backend-redirect";
   return "backend-error";
 }
 
@@ -586,6 +619,8 @@ function fail(reason) {
 
 async function bodyOf(response) {
   const status = Number(response?.status ?? (response?.ok ? 200 : 0));
+  // A redirect could carry the probe text past the endpoint that was approved, so it is never followed.
+  if (response?.redirected === true || (status >= 300 && status < 400)) throw fail("backend-redirect");
   if (!(status >= 200 && status < 300)) throw fail("backend-http-error");
   if (typeof response.json === "function") return response.json();
   return JSON.parse(await response.text());
@@ -622,6 +657,7 @@ async function logprobProbes(probes, subject, scorerOptions) {
   for (const probe of probes) {
     const response = await fetchImpl(url, {
       method: "POST",
+      redirect: "error",
       headers: headers(scorerOptions),
       signal: AbortSignal.timeout(timeoutMs),
       body: JSON.stringify({
@@ -650,6 +686,7 @@ async function jevProbes(probes, subject, scorerOptions) {
   const timeoutMs = Number.isFinite(scorerOptions.timeoutMs) && scorerOptions.timeoutMs > 0 ? scorerOptions.timeoutMs : DEFAULT_SCORER_TIMEOUT_MS;
   const response = await fetchImpl(`${scorerOptions.baseUrl.replace(/\/$/, "")}/noul/probes`, {
     method: "POST",
+    redirect: "error",
     headers: headers(scorerOptions),
     signal: AbortSignal.timeout(timeoutMs),
     body: JSON.stringify({
@@ -687,10 +724,9 @@ function credentialIn(option, context) {
     else if (Array.isArray(value) && depth < 6) for (const item of value) walk(item, depth + 1);
     else if (plain(value) && depth < 6) for (const item of Object.values(value)) walk(item, depth + 1);
   };
-  const raw = [
-    option.command, option.toolName, option.input, option.summary, option.target, option.targets, option.manifest, option.proposed,
-    option.base, option.diff, option.reason, option.label, context?.findings, context?.playbook, context?.rootCauses, context?.symptom,
-  ];
+  // Every field of the option and of the context, the kind and the label included: whatever
+  // could reach the text a backend is sent is looked at, and so is everything beside it.
+  const raw = [...Object.values(option), ...Object.values(plain(context) ? context : {})];
   try {
     if (raw.some((value) => holdsCredential(value))) return true;
   } catch {

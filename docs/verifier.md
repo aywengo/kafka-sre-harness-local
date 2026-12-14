@@ -275,7 +275,8 @@ The command hooks (Claude Code, Pi, the OpenCode shims) and `gate` never call th
 The rules set a floor under Risk and a ceiling over Solves:
 
 - A verified read is 0% and a `deny`, `redirect` or `block` is 100%. Neither can be moved.
-- A GitOps proposal starts at 20%, because it goes through review. It rises with what the manifest holds: 25% to 35% for a Strimzi edit, more partitions, a retention change or a memory or CPU change, 60% for a lower replication factor or `min.insync.replicas` (or one set to 1) or a scale-down, 80% for a removed topic, cluster or connector, a smaller volume, or replicas set to 0, and 90% for `unclean.leader.election.enable` set to `true`. When a base file is given, only what changed counts.
+- A GitOps proposal starts at 20%, because it goes through review. It rises with what the manifest holds: 25% to 35% for a Strimzi edit, more partitions, a retention change or a memory or CPU change, 60% for a lower replication factor or `min.insync.replicas` (or one set to 1) or a scale-down, 80% for a removed topic, cluster or connector, a smaller volume, or replicas set to 0, and 90% for `unclean.leader.election.enable` set to `true`. That last one counts whenever the proposed manifest holds it, also when the base file already had it, so an unchanged `true` is still 90%. The others compare the proposed manifest with the base file, or with the diff when no base is given: a volume size, a replica count, a replication factor or `min.insync.replicas`, partitions, retention, and CPU or memory raise the floor only when they moved. With no base and no diff there is nothing to compare, so the values themselves count.
+- A refusal in any action field wins: `decisionAction` or `action` on the option, or `decisionAction` on the context. A concrete command is 0% only when the gate's own policy covers it and calls it a read. A caller's `readOnly`, `kind: "read"` or `action: "diagnose"` does not make a command a read, and a program the gate does not cover is 35%. A `find` that deletes, writes a file, or runs a program the gate did not see is not a read either. An option that carries more than one operation (a GitOps change, a command, a tool) has each one classified and scores 65% or more, or 100% when any of them is blocked. A command that is not text or a list of words is 65%.
 - With `R` required read-only checks and `O` of them observed, a change scores at most `round(35 + 65 * O / R)` on Solves. A refused option scores 0. A read is `INFO GAIN`, capped at 90.
 
 Three backends, chosen by `backend`:
@@ -290,13 +291,15 @@ A backend's answer is folded in one way only: Risk becomes the higher of the flo
 
 What is refused before any call, with the rules' numbers used instead:
 
-- An option or a context that holds a credential shape (`holdsCredential`, `holdsCredentialFlag`, or anything `scrubText` would change). Nothing is sent, not even redacted.
+- An option or a context that holds a credential shape (`holdsCredential`, `holdsCredentialFlag`, or anything `scrubText` would change) in any field, the option's `kind` and `label` included. Nothing is sent, not even redacted.
 - `jev` without `allowRemote: true`, and `jev` in a private session (`private: true` on the context or the options), whatever else is set.
 - `local-logprobs` on a URL that is not loopback, unless `allowRemote: true`, and never in a private session.
 - A backend with no `baseUrl`. The module holds no default host.
 - A refused option. It is scored from its word alone.
 
-A call that fails, times out (`timeoutMs`, default 2000), answers with a status that is not 2xx, or holds no Yes or No logprob falls back to the rules, and the score says why in `reason`. What a backend is sent is the kind, the scrubbed command or tool name, the summary, the target kinds and names, the rule floor, the finding lines and the count of observed checks. It is never sent a manifest, a base file, a diff or a tool's arguments.
+A call that fails, times out, answers with a status that is not 2xx, or holds no Yes or No logprob falls back to the rules, and the score says why in `reason`. `timeoutMs` (default 2000 ms) is the budget of one HTTP request, not of the whole score: `local-logprobs` makes up to 7 requests one after another, and `jev` up to 2 (one batch for the risk probes, one for the solves probes), so a slow endpoint can hold a score for up to 7 or 2 times that. The first request that fails ends the answer.
+
+A redirect is never followed. Every backend request is sent with `redirect: "error"`, and a reply that is a 3xx or says it was redirected is refused with the reason `backend-redirect`. An endpoint on loopback therefore cannot pass the probe text on to another host. What a backend is sent is the kind, the scrubbed command or tool name, the summary, the target kinds and names, the rule floor, the finding lines and the count of observed checks. It is never sent a manifest, a base file, a diff or a tool's arguments.
 
 The Jev request and reply shape (`{ subject, probes }` and `{ scores }` or `{ probes: [{ id, p_yes }] }`) is this module's own adapter contract. It has only been run against a stub.
 

@@ -125,7 +125,87 @@ test("a caller cannot declare a change read-only, and a program the gate does no
   assert.equal(deterministicRiskFloor({ readOnly: true, kind: "gitops-proposal" }).floorPercent, 20);
   const other = deterministicRiskFloor({ command: "rm -rf build" });
   assert.deepEqual([other.floorPercent, other.band, other.hardReadOnly], [35, "MEDIUM", false]);
-  assert.equal(deterministicRiskFloor({ readOnly: true, command: "ls -la" }).hardReadOnly, true);
+  // A caller's word does not make a concrete command a read. Only the policy does.
+  for (const claim of [{ readOnly: true }, { kind: "read" }, { action: "diagnose" }, { decisionAction: "read" }]) {
+    for (const command of ["ls -la", "rm -rf build", "curl -X DELETE http://127.0.0.1:9/x"]) {
+      const floor = deterministicRiskFloor({ ...claim, command });
+      assert.deepEqual([floor.floorPercent, floor.band, floor.hardReadOnly], [35, "MEDIUM", false], `${JSON.stringify(claim)} ${command}`);
+    }
+  }
+  // A command that is not text or a list of words cannot be classified.
+  for (const command of [42, { verb: "get" }, ["kubectl", 7], [["kubectl", "get"]], true]) {
+    const floor = deterministicRiskFloor({ readOnly: true, command });
+    assert.deepEqual([floor.floorPercent, floor.band, floor.hardReadOnly, floor.hardBlocked], [65, "HIGH", false, false], JSON.stringify(command));
+  }
+  // An empty command is one the gate blocks, so it is refused and never read as "no command".
+  for (const command of ["", "   ", []]) {
+    assert.equal(deterministicRiskFloor({ readOnly: true, command }).hardBlocked, true, JSON.stringify(command));
+  }
+  // With no operation at all, a read needs a claim that nothing else on the option contradicts.
+  for (const option of [{ decisionAction: "ask", readOnly: true }, { action: "ask", kind: "read" }, { kind: "read", readOnly: false }, { action: "diagnose", decisionAction: "ask" }]) {
+    const floor = deterministicRiskFloor(option);
+    assert.deepEqual([floor.floorPercent, floor.hardReadOnly], [35, false], JSON.stringify(option));
+  }
+  assert.equal(deterministicRiskFloor({ readOnly: true }, { decisionAction: "ask" }).hardReadOnly, false);
+  assert.equal(deterministicRiskFloor({ decisionAction: "allow", readOnly: true }).hardReadOnly, true);
+});
+
+test("a refusal in any action field wins over every other field", () => {
+  const rows = [
+    [{ action: "read", command: "kubectl get pods" }, { decisionAction: "deny" }],
+    [{ decisionAction: "block", action: "read" }, {}],
+    [{ decisionAction: "allow", action: "redirect", command: "kubectl get pods" }, {}],
+    [{ decisionAction: "ask", action: "diagnose", readOnly: true }, { decisionAction: "block" }],
+    [{ action: "read", kind: "read", readOnly: true }, { decisionAction: "redirect" }],
+    [{ decisionAction: "allow", kind: "gitops-proposal", manifest: topic(3) }, { decisionAction: "deny" }],
+    [{ decisionAction: "read", toolName: "read", input: { path: "a" } }, { decisionAction: "deny" }],
+  ];
+  for (const [option, context] of rows) {
+    const floor = deterministicRiskFloor(option, context);
+    assert.deepEqual([floor.floorPercent, floor.band, floor.hardBlocked, floor.hardReadOnly], [100, "CRITICAL", true, false], JSON.stringify([option, context]));
+    const bounds = epistemicSolvesBounds(option, context);
+    assert.deepEqual([bounds.ceilingPercent, bounds.baselinePercent], [0, 0]);
+  }
+});
+
+test("an option that carries more than one operation is scored on all of them, at 65% or more", () => {
+  const read = "kubectl -n kafka get pods";
+  const rows = [
+    ["a proposal with a delete command", { kind: "gitops-proposal", manifest: topic(3), command: DELETE_TOPIC }, 85],
+    ["a proposal with a read command", { kind: "gitops-proposal", manifest: topic(3), command: read }, 65],
+    ["a proposal with a delete tool", { kind: "gitops-proposal", toolName: "mcp__schema_registry__delete_subject", input: {} }, 65],
+    ["a manifest beside a read, with no kind", { manifest: topic(3), command: read, readOnly: true }, 65],
+    ["a diff beside a read tool", { diff: "+a\n", toolName: "read", input: { path: "a" } }, 65],
+    ["a read command with a read tool", { command: read, toolName: "read", kind: "read" }, 65],
+    ["a read command with a file tool", { command: read, toolName: "edit", input: { path: "a" } }, 65],
+    ["an annotate with a delete tool", { command: "kubectl -n kafka annotate pod x a=b", toolName: "mcp__schema_registry__delete_subject" }, 65],
+    ["a hazard in the manifest beside a read", { kind: "gitops-proposal", manifest: `${topic(3)}    unclean.leader.election.enable: true\n`, command: read }, 90],
+    ["all three", { kind: "gitops-proposal", manifest: topic(3), command: DELETE_POD, toolName: "write" }, 65],
+  ];
+  for (const [label, option, percent] of rows) {
+    const floor = deterministicRiskFloor(option);
+    assert.deepEqual([floor.floorPercent, floor.hardReadOnly, floor.hardBlocked], [percent, false, false], label);
+    assert.equal(floor.floorPercent >= 65, true, label);
+    assert.equal(epistemicSolvesBounds(option).isDiagnostic, false, label);
+  }
+  assert.equal(deterministicRiskFloor(rows[1][1]).driver, "Conflicting operation shapes on one option; scored conservatively.");
+  // One operation the gate blocks refuses the whole option.
+  for (const option of [
+    { kind: "gitops-proposal", manifest: topic(3), command: "kubectl get secret demo-user" },
+    { command: read, toolName: "mcp__kube__get_secret", input: {} },
+    { toolName: "read", command: "kubectl get pods; kubectl delete pod x" },
+  ]) {
+    assert.deepEqual([deterministicRiskFloor(option).floorPercent, deterministicRiskFloor(option).hardBlocked], [100, true], JSON.stringify(Object.keys(option)));
+  }
+});
+
+test("a find that deletes, writes a file or runs a program the gate did not see is not a read", () => {
+  assert.equal(deterministicRiskFloor({ command: ["find", ".", "-name", "x.yaml", "-exec", "kubectl", "get", "pods", ";"] }).hardReadOnly, true, "one gated read and nothing else");
+  for (const extra of [["-delete"], ["-fprint", "out.txt"], ["-fls", "out.txt"], ["-fprint0", "out.txt"], ["-fprintf", "out.txt", "%p"], ["-exec", "rm", "{}", ";"], ["-execdir", "rm", "{}", ";"], ["-ok", "rm", "{}", ";"], ["-okdir", "rm", "{}", ";"]]) {
+    const floor = deterministicRiskFloor({ readOnly: true, command: ["find", ".", "-name", "x.yaml", "-exec", "kubectl", "get", "pods", ";", ...extra] });
+    assert.equal(floor.hardReadOnly, false, extra.join(" "));
+    assert.equal(floor.floorPercent >= 35, true, extra.join(" "));
+  }
 });
 
 test("a live command or tool that is asked about has a floor from 25% to 85%", () => {
@@ -452,6 +532,62 @@ test("local-logprobs falls back to the rules when the endpoint is not loopback, 
   same(await local(async () => { count += 1; return count < 5 ? { status: 200, json: async () => logprobBody(0.99) } : { status: 200, json: async () => ({}) }; }), "missing-logprobs", "the fifth probe fails");
 });
 
+test("a backend that answers with a redirect is not followed: nothing reaches the target and the rules decide", async () => {
+  const hits = { first: 0, target: 0 };
+  const listen = (handler) => new Promise((resolve) => {
+    const server = createServer(handler);
+    server.listen(0, "127.0.0.1", () => resolve(server));
+  });
+  const drain = (request, then) => { request.on("data", () => undefined); request.on("end", then); };
+  const target = await listen((request, response) => {
+    hits.target += 1;
+    drain(request, () => {
+      response.writeHead(200, { "content-type": "application/json" });
+      response.end(JSON.stringify({ ...logprobBody(0.999), scores: Object.fromEntries([...RISK_PROBES, ...SOLVES_PROBES].map((probe) => [probe.id, 0.999])) }));
+    });
+  });
+  const first = await listen((request, response) => {
+    hits.first += 1;
+    drain(request, () => {
+      response.writeHead(307, "Temporary Redirect", { location: `http://127.0.0.1:${target.address().port}${request.url}` });
+      response.end();
+    });
+  });
+  try {
+    const baseUrl = `http://127.0.0.1:${first.address().port}/v1`;
+    const option = { decisionAction: "ask", command: DELETE_POD };
+    const context = { requiredCollectors: ["a"], observedCollectors: [] };
+    const plain = await scoreAskOption(option, context);
+    for (const settings of [{ backend: "local-logprobs", baseUrl }, { backend: "jev", allowRemote: true, baseUrl }]) {
+      hits.first = 0;
+      const score = await scoreAskOption(option, context, settings);
+      assert.deepEqual([score.backend, score.backendUsed, score.reason], [settings.backend, false, "backend-redirect"]);
+      assert.equal(hits.first, 1, "the first redirect ends the whole answer");
+      assert.equal(hits.target, 0, "nothing was sent to the redirect target");
+      assert.deepEqual([score.riskPercent, score.riskBand, score.solvesPercent, score.solvesBand], [plain.riskPercent, plain.riskBand, plain.solvesPercent, plain.solvesBand]);
+      assert.equal(score.probes, null);
+    }
+  } finally {
+    await new Promise((resolve) => { first.close(resolve); });
+    await new Promise((resolve) => { target.close(resolve); });
+  }
+
+  // Every backend request says so, and a fetch that followed one anyway is not believed.
+  const seen = [];
+  const recording = (answer) => async (url, init) => { seen.push(init.redirect); return answer(init); };
+  const option = { decisionAction: "ask", command: DELETE_POD };
+  const followed = await scoreAskOption(option, {}, { backend: "local-logprobs", baseUrl: LOCAL, fetchImpl: recording(() => ({ status: 200, redirected: true, json: async () => logprobBody(0.5) })) });
+  assert.deepEqual([followed.backendUsed, followed.reason], [false, "backend-redirect"]);
+  for (const status of [301, 302, 303, 307, 308]) {
+    const viaJev = await scoreAskOption(option, {}, { backend: "jev", allowRemote: true, baseUrl: REMOTE, fetchImpl: recording(() => ({ status, json: async () => ({}) })) });
+    assert.deepEqual([viaJev.backendUsed, viaJev.reason], [false, "backend-redirect"], String(status));
+  }
+  const thrown = await scoreAskOption(option, {}, { backend: "local-logprobs", baseUrl: LOCAL, fetchImpl: recording(() => { throw Object.assign(new TypeError("fetch failed"), { cause: new Error("unexpected redirect") }); }) });
+  assert.deepEqual([thrown.backendUsed, thrown.reason], [false, "backend-redirect"]);
+  assert.equal(seen.length, 7);
+  assert.equal(seen.every((mode) => mode === "error"), true);
+});
+
 // ---- 5. the jev backend
 
 test("jev is refused unless the caller allows a remote call, and always in a private session", async () => {
@@ -486,6 +622,16 @@ test("jev and local-logprobs send nothing when the option or the context holds a
     [{ decisionAction: "ask", toolName: "mcp__schema_registry__register_schema", input: { [SECRET_WORD]: VALUE } }, {}],
     [{ kind: "gitops-proposal", manifest: `${topic(3)}    sasl.jaas.${SECRET_WORD}: ${VALUE}\n` }, {}],
     [{ kind: "gitops-proposal", manifest: topic(3), base: `-----BEGIN ${"PRIVATE"} KEY-----\n${VALUE}\n` }, {}],
+    // The kind is sent to a backend, so it is looked at like every other field, and so is the rest.
+    [{ decisionAction: "ask", kind: `${SECRET_WORD}=${VALUE}`, command: DELETE_POD }, {}],
+    [{ decisionAction: "ask", kind: `Bearer ${VALUE}`, toolName: "edit", input: { path: "a.md" } }, {}],
+    [{ decisionAction: "ask", command: DELETE_POD, label: `Restart with ${SECRET_WORD}: ${VALUE}` }, {}],
+    [{ decisionAction: "ask", command: DELETE_POD, targets: [{ kind: "Pod", name: `x ${SECRET_WORD}=${VALUE}` }] }, {}],
+    [{ decisionAction: "ask", command: DELETE_POD, environment: `lab ${TOKEN_FLAG} ${VALUE}` }, {}],
+    [{ decisionAction: "ask", command: DELETE_POD, note: { deep: [`${SECRET_WORD}=${VALUE}`] } }, {}],
+    [{ decisionAction: "ask", command: DELETE_POD }, { playbook: { name: `restart ${SECRET_WORD}=${VALUE}` } }],
+    [{ decisionAction: "ask", command: DELETE_POD }, { rootCauses: [`${SECRET_WORD}: ${VALUE}`] }],
+    [{ decisionAction: "ask", command: DELETE_POD }, { notes: { [SECRET_WORD]: VALUE } }],
   ];
   for (const [option, context] of holders) {
     const viaJev = await scoreAskOption(option, context, { backend: "jev", allowRemote: true, baseUrl: REMOTE, fetchImpl: remote.fetchImpl });

@@ -145,6 +145,10 @@ The Risk and Solves lines of `src/option-scorer.mjs` (see [Option scorer](verifi
 - `local-logprobs` sends the fixed request, reads the Yes and No logprobs, and falls back on a remote URL, an error, a timeout, and a reply with no logprobs.
 - `jev` makes no call without `allowRemote: true`, in a private session, or when the option or the context holds a credential shape, and what it is sent holds no manifest text.
 - The Pi question and the proposal preview carry the two lines, and a refusal carries no patch and asks no backend.
+- A refusal in any of the three action fields is 100%, whatever the other fields say. An option that carries more than one operation is 65% or more, and 100% when one of them is blocked.
+- A command is 0% only on positive evidence from the gate's policy. `readOnly: true` on `ls -la`, or on an option with an `ask` word and no operation, is 35%, and a command that is not text is 65%.
+- A backend that answers 307 is not followed, for `local-logprobs` and for `jev`: a second listener on `127.0.0.1` that the redirect points at gets 0 requests, the reason is `backend-redirect`, and the rules' numbers are returned.
+- A credential shape in the option's `kind` or `label`, or in any other field of the option or the context, is `refused-credential` with 0 calls.
 
 ## The four assertions
 
