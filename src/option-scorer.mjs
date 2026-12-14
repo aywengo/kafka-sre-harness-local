@@ -572,6 +572,7 @@ function oneLine(value, max = 240) {
 }
 
 // What a backend is told. Scrubbed, and never the manifest, the base, the diff or a tool's arguments.
+// option and context are the checked copies of plainSnapshot, never what the caller passed.
 function describe(option, context, risk, solves) {
   const lines = [];
   const kind = typeof option.kind === "string" ? option.kind : "action";
@@ -715,19 +716,28 @@ function validUrl(raw) {
   }
 }
 
-// Whether the raw option or context holds anything shaped like a credential. Looked at before
-// scrubbing, so a secret is a reason to send nothing, not something to send redacted.
+// A copy of the option and the context that holds plain data only and nothing shaped like a
+// credential, or null. Made before scrubbing, so a secret is a reason to send nothing, not
+// something to send redacted. A model backend is asked about the copy and never about the
+// original, so what was checked is what is described.
 //
-// The option and the context are looked at whole, so a sensitive property name at the top level
-// counts, and so does one at any depth. What cannot be looked at in full is treated as holding a
-// credential: a structure deeper than MAX_CREDENTIAL_DEPTH or larger than MAX_CREDENTIAL_NODES,
-// a structure that holds itself, a value that is not plain data (a function, a Date, a Map, a
-// class instance), a symbol key, or a getter that throws.
+// Every own property is read once, from its descriptor, and no getter is called. The option and
+// the context are looked at whole: a sensitive property name counts at the top level and at any
+// depth. What cannot be looked at in full gives null: a structure deeper than
+// MAX_CREDENTIAL_DEPTH, with more than MAX_CREDENTIAL_NODES objects and lists or more than
+// MAX_CREDENTIAL_STEPS properties and elements, a structure that holds itself, a value that is
+// not plain data (a function, a Date, a Map, a class instance), a symbol key, a property that
+// is not enumerable, a getter or a setter, and a list with a gap or a property of its own.
+//
+// An object or a list met twice is read once, so the cost is the number of distinct values and
+// properties, not the number of paths to them. holdsCredential of src/verifier.mjs walks without
+// a bound, so it is given one string, or one object whose values are flat, and never a subtree.
 const MAX_CREDENTIAL_DEPTH = 16;
 const MAX_CREDENTIAL_NODES = 2000;
+const MAX_CREDENTIAL_STEPS = 4000;
 
 function credentialText(text) {
-  return holdsCredentialFlag(text) || scrubText(text) !== text;
+  return holdsCredential(text) || holdsCredentialFlag(text) || scrubText(text) !== text;
 }
 
 function plainData(value) {
@@ -735,50 +745,102 @@ function plainData(value) {
   return proto === Object.prototype || proto === null;
 }
 
-function credentialIn(option, context) {
-  const seen = new WeakSet();
+const LEAF_HEIGHT = 0;
+
+function put(target, name, value) {
+  // Not an assignment: a property called __proto__ stays a property.
+  Object.defineProperty(target, name, { value, enumerable: true, writable: true, configurable: true });
+}
+
+function plainSnapshot(option, context) {
   const above = new WeakSet();
+  const memo = new WeakMap();
   let nodes = 0;
-  // True when the value holds a credential shape or could not be inspected in full.
-  const unsafe = (value, depth) => {
-    if (value === null || value === undefined) return false;
+  let steps = 0;
+  // { snap, height } for a value that was read in full and is clean, null otherwise. The height
+  // is 0 for a scalar and for an empty object or list, and one more than its tallest member's
+  // for the rest, so a value read once is known to fit, or not, wherever it is met again.
+  const walk = (value, depth) => {
+    if (depth > MAX_CREDENTIAL_DEPTH) return null;
+    if (value === null || value === undefined) return { snap: value, height: LEAF_HEIGHT };
     const type = typeof value;
-    if (type === "string") return credentialText(value);
-    if (type === "number" || type === "boolean" || type === "bigint") return false;
-    if (type === "symbol") return credentialText(value.description ?? "");
-    if (type !== "object") return true;
-    // A value inside itself cannot be read to its end. One met twice side by side was read once.
-    if (above.has(value)) return true;
-    if (seen.has(value)) return false;
-    seen.add(value);
+    if (type === "string") return credentialText(value) ? null : { snap: value, height: LEAF_HEIGHT };
+    if (type === "number" || type === "boolean" || type === "bigint") return { snap: value, height: LEAF_HEIGHT };
+    if (type === "symbol") return credentialText(value.description ?? "") ? null : { snap: value, height: LEAF_HEIGHT };
+    if (type !== "object") return null;
+    // A value inside itself cannot be read to its end.
+    if (above.has(value)) return null;
+    const cached = memo.get(value);
+    if (cached) return depth + cached.height > MAX_CREDENTIAL_DEPTH ? null : cached;
     nodes += 1;
-    if (nodes > MAX_CREDENTIAL_NODES || depth > MAX_CREDENTIAL_DEPTH) return true;
+    if (nodes > MAX_CREDENTIAL_NODES) return null;
     const list = Array.isArray(value);
-    if (!list && !plainData(value)) return true;
-    if (Object.getOwnPropertySymbols(value).length > 0) return true;
-    if (!list && holdsCredential(value)) return true;
-    const keys = Object.keys(value);
-    if (keys.length > 0 && depth >= MAX_CREDENTIAL_DEPTH) return true;
-    above.add(value);
-    for (const key of keys) {
-      if (!list && credentialText(key)) return true;
-      if (unsafe(value[key], depth + 1)) return true;
+    if (!list && !plainData(value)) return null;
+
+    // Every own key, then every descriptor, before any value is used.
+    const keys = Reflect.ownKeys(value);
+    steps += keys.length;
+    if (steps > MAX_CREDENTIAL_STEPS) return null;
+    const members = [];
+    let length = null;
+    for (const name of keys) {
+      if (typeof name !== "string") return null;
+      const d = Object.getOwnPropertyDescriptor(value, name);
+      if (!d || d.get !== undefined || d.set !== undefined || !Object.hasOwn(d, "value")) return null;
+      if (list && name === "length") {
+        length = d.value;
+        continue;
+      }
+      if (!d.enumerable) return null;
+      members.push([name, d.value]);
     }
+    if (list) {
+      // Exactly the elements 0 to length - 1, in order, and nothing else.
+      if (!Number.isInteger(length) || length !== members.length || keys.length !== length + 1) return null;
+      for (let index = 0; index < length; index += 1) if (members[index][0] !== String(index)) return null;
+    }
+    if (members.length > 0 && depth >= MAX_CREDENTIAL_DEPTH) return null;
+
+    above.add(value);
+    const snap = list ? [] : {};
+    const flat = {};
+    let height = LEAF_HEIGHT;
+    for (const [name, raw] of members) {
+      if (!list && credentialText(name)) return null;
+      const child = walk(raw, depth + 1);
+      if (!child) return null;
+      height = Math.max(height, child.height + 1);
+      put(snap, name, child.snap);
+      if (list) continue;
+      // What the key and Secret rules of holdsCredential need of this value, and no more: the
+      // kind, an empty value as it is, and 1 for anything else. Its strings were checked above.
+      const item = child.snap;
+      if (name === "kind" && typeof item === "string") put(flat, name, item.length <= 128 ? item : item.slice(-128));
+      else if (item === null || item === false || item === true || item === "") put(flat, name, item);
+      else if (item && typeof item === "object") put(flat, name, child.height === LEAF_HEIGHT ? {} : 1);
+      else put(flat, name, 1);
+    }
+    if (!list && holdsCredential(flat)) return null;
     above.delete(value);
-    return false;
+    const done = { snap, height };
+    memo.set(value, done);
+    return done;
   };
   try {
-    if (holdsCredential(option) || holdsCredential(context)) return true;
-    return unsafe(option, 0) || unsafe(context, 0);
+    const first = walk(option, 0);
+    const second = first ? walk(context, 0) : null;
+    return first && second ? { option: first.snap, context: second.snap } : null;
   } catch {
-    return true;
+    return null;
   }
 }
 
-async function askBackend(backend, option, context, scorerOptions, risk, solves) {
+// snapshot is what plainSnapshot gave for the option and the context, or null.
+async function askBackend(backend, snapshot, scorerOptions, risk, solves) {
   if (backend === "deterministic") return refusal(null);
   if (!BACKENDS.includes(backend)) return refusal("unknown-backend");
-  if (credentialIn(option, context)) return refusal("refused-credential");
+  if (!snapshot) return refusal("refused-credential");
+  const { option, context } = snapshot;
   // A refusal is final, so a refused option asks nothing.
   if (risk.hardBlocked) return refusal("not-asked-blocked");
   const isPrivate = context?.private === true || scorerOptions.private === true;
@@ -835,11 +897,14 @@ export async function scoreAskOption(option, context = {}, scorerOptions = {}) {
   const ctx = plain(context) ? context : {};
   const settings = plain(scorerOptions) ? scorerOptions : {};
   const backend = typeof settings.backend === "string" && settings.backend !== "" ? settings.backend : "deterministic";
-  const risk = deterministicRiskFloor(item, ctx);
-  const solves = epistemicSolvesBounds(item, ctx);
+  // For a model backend the rules, like the backend, read the checked copy when there is one.
+  // Without one nothing is sent, and the rules read the option as the deterministic backend does.
+  const snapshot = backend !== "deterministic" && BACKENDS.includes(backend) ? plainSnapshot(item, ctx) : null;
+  const risk = deterministicRiskFloor(snapshot ? snapshot.option : item, snapshot ? snapshot.context : ctx);
+  const solves = epistemicSolvesBounds(snapshot ? snapshot.option : item, snapshot ? snapshot.context : ctx);
   let answer;
   try {
-    answer = await askBackend(backend, item, ctx, settings, risk, solves);
+    answer = await askBackend(backend, snapshot, settings, risk, solves);
   } catch (error) {
     answer = refusal(failure(error));
   }

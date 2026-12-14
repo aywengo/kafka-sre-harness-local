@@ -692,6 +692,153 @@ test("a top-level sensitive name, a deep flag and a structure too deep to inspec
   assert.equal(remote.calls.length, 2, "a clean option still reaches the backend");
 });
 
+// Both model backends on one option. Gives the two scores and counts every call either made.
+function bothBackends() {
+  const remote = jevStub(() => 0.5);
+  const local = logprobStub(() => 0.5);
+  return {
+    calls: () => remote.calls.length + local.calls.length,
+    remote,
+    async score(option, context = {}) {
+      return [
+        await scoreAskOption(option, context, { backend: "jev", allowRemote: true, baseUrl: REMOTE, fetchImpl: remote.fetchImpl }),
+        await scoreAskOption(option, context, { backend: "local-logprobs", baseUrl: LOCAL, fetchImpl: local.fetchImpl }),
+      ];
+    },
+  };
+}
+
+test("a property that is not enumerable, a getter or a setter is refused, and no getter is called", async () => {
+  let gets = 0;
+  const hidden = (target, name, value) => Object.defineProperty(target, name, { value, enumerable: false });
+  const list = ["a", "b"];
+  hidden(list, "extra", "ok");
+  const sparse = ["a"];
+  sparse[3] = "b";
+  const getter = { get value() { gets += 1; return "ok"; } };
+  const cases = {
+    "a hidden summary that holds a credential": [hidden({ decisionAction: "ask", command: DELETE_POD }, "summary", `${SECRET_WORD}=${VALUE}`), {}],
+    "a hidden benign property on the option": [hidden({ decisionAction: "ask", command: DELETE_POD }, "summary", "ok"), {}],
+    "a hidden benign property on the context": [{ decisionAction: "ask", command: DELETE_POD }, hidden({ findings: [] }, "symptom", "ok")],
+    "a hidden benign property in depth": [{ decisionAction: "ask", command: DELETE_POD, note: [{ a: hidden({}, "b", 1) }] }, {}],
+    "a hidden property on a list": [{ decisionAction: "ask", command: DELETE_POD, note: list }, {}],
+    "a list with a gap": [{ decisionAction: "ask", command: DELETE_POD, note: sparse }, {}],
+    "a getter on the option": [Object.defineProperty({ decisionAction: "ask", command: DELETE_POD }, "note", { enumerable: true, get() { gets += 1; return "ok"; } }), {}],
+    "a getter in depth": [{ decisionAction: "ask", command: DELETE_POD, note: { deep: [getter] } }, {}],
+    "a getter on the context": [{ decisionAction: "ask", command: DELETE_POD }, { notes: getter }],
+    "a setter alone": [{ decisionAction: "ask", command: DELETE_POD, note: Object.defineProperty({}, "x", { enumerable: true, set() { gets += 1; } }) }, {}],
+  };
+  const both = bothBackends();
+  for (const [name, [option, context]] of Object.entries(cases)) {
+    for (const score of await both.score(option, context)) {
+      assert.deepEqual([score.backendUsed, score.reason], [false, "refused-credential"], name);
+      assert.equal(JSON.stringify(score).includes(VALUE), false);
+    }
+  }
+  assert.equal(both.calls(), 0, "nothing is sent");
+  assert.equal(gets, 0, "no getter and no setter was called");
+});
+
+test("what a backend is told comes from the checked copy, so a value that changes on a second read is not sent", async () => {
+  // A Proxy answers the check with a clean summary once and with a credential ever after.
+  let reads = 0;
+  const shifty = new Proxy({ decisionAction: "ask", command: DELETE_POD, summary: "Restart one pod." }, {
+    getOwnPropertyDescriptor(target, name) {
+      const d = Reflect.getOwnPropertyDescriptor(target, name);
+      if (name !== "summary") return d;
+      reads += 1;
+      return reads === 1 ? d : { ...d, value: `${SECRET_WORD}=${VALUE}` };
+    },
+    get(target, name) {
+      return name === "summary" ? `${SECRET_WORD}=${VALUE}` : target[name];
+    },
+  });
+  const remote = jevStub(() => 0.5);
+  const score = await scoreAskOption(shifty, {}, { backend: "jev", allowRemote: true, baseUrl: REMOTE, fetchImpl: remote.fetchImpl });
+  assert.equal(score.backendUsed, true);
+  assert.equal(remote.calls.length, 2);
+  for (const call of remote.calls) {
+    assert.match(call.body.subject, /Summary: Restart one pod\./);
+    assert.equal(JSON.stringify(call.body).includes(VALUE), false);
+  }
+  assert.equal(reads, 1, "the summary was read once, by the check");
+});
+
+test("a shared structure is read once per object, and the limits stop a large one early", async () => {
+  let traps = 0;
+  const counted = (target) => new Proxy(target, { ownKeys(inner) { traps += 1; return Reflect.ownKeys(inner); } });
+
+  // 15 objects, 4 ways from each to the next: 4 ** 14 paths, 15 things to read.
+  let diamond = counted({ leaf: "ok" });
+  for (let level = 0; level < 14; level += 1) diamond = counted({ a: diamond, b: diamond, c: diamond, d: diamond });
+  const remote = jevStub(() => 0.5);
+  const started = Date.now();
+  const wide = await scoreAskOption({ decisionAction: "ask", command: DELETE_POD, note: diamond }, {}, { backend: "jev", allowRemote: true, baseUrl: REMOTE, fetchImpl: remote.fetchImpl });
+  assert.deepEqual([wide.backendUsed, wide.reason], [true, null]);
+  assert.equal(remote.calls.length, 2);
+  assert.equal(traps <= 80, true, `${traps} ownKeys calls for 15 objects`);
+  assert.equal(Date.now() - started < 2000, true);
+
+  const both = bothBackends();
+  const refused = async (name, option, context = {}) => {
+    for (const score of await both.score(option, context)) assert.deepEqual([score.backendUsed, score.reason], [false, "refused-credential"], name);
+  };
+
+  // A subtree 5 deep fits where it is first met, at depth 2, and not where it is met again, at depth 13.
+  const chain = (depth, leaf) => {
+    let value = leaf;
+    for (let level = 0; level < depth; level += 1) value = { next: value };
+    return value;
+  };
+  const subtree = chain(5, "ok");
+  await refused("a shared subtree that is too deep on its second path", { decisionAction: "ask", command: DELETE_POD, near: subtree, far: chain(11, subtree) });
+  await refused("the same with the deep path first", { decisionAction: "ask", command: DELETE_POD, far: chain(11, subtree), near: subtree });
+  const fits = await scoreAskOption({ decisionAction: "ask", command: DELETE_POD, near: subtree, far: chain(9, subtree) }, {}, { backend: "jev", allowRemote: true, baseUrl: REMOTE, fetchImpl: remote.fetchImpl });
+  assert.equal(fits.backendUsed, true, "the same subtree twice, inside the limit both times");
+
+  // 5000 objects in a fan of 70 lists: the node limit stops the walk long before the last one.
+  traps = 0;
+  const fan = Array.from({ length: 70 }, () => Array.from({ length: 71 }, (_, index) => counted({ index })));
+  assert.equal(fan.flat().length >= 4970, true);
+  const before = Date.now();
+  await refused("more objects than the node limit", { decisionAction: "ask", command: DELETE_POD, note: fan });
+  assert.equal(traps <= 2010 * 2, true, `${traps} ownKeys calls over two backends`);
+  assert.equal(traps > 0, true);
+  // One list of 5000: the step limit stops it before a single member is read.
+  traps = 0;
+  await refused("more members than the step limit", { decisionAction: "ask", command: DELETE_POD }, { notes: Array.from({ length: 5000 }, (_, index) => counted({ index })) });
+  assert.equal(traps, 0);
+  assert.equal(Date.now() - before < 2000, true);
+  assert.equal(both.calls(), 0, "nothing is sent");
+});
+
+test("a Kubernetes Secret with data is refused at any depth, and one with none is not", async () => {
+  const both = bothBackends();
+  const holders = [
+    { kind: "Secret", data: { k: "v" } },
+    { kind: "v1/Secret", stringData: { k: "v" } },
+    { kind: "secrets", data: ["v"] },
+    { kind: "Secret", data: 1 },
+    // As in src/verifier.mjs: a Secret that names no data at all is not known to be empty.
+    { kind: "Secret" },
+  ];
+  for (const holder of holders) {
+    for (const [option, context] of [
+      [{ decisionAction: "ask", command: DELETE_POD, note: holder }, {}],
+      [{ decisionAction: "ask", command: DELETE_POD, note: [[{ deep: holder }]] }, {}],
+      [{ decisionAction: "ask", command: DELETE_POD }, { notes: [holder] }],
+    ]) {
+      for (const score of await both.score(option, context)) assert.deepEqual([score.backendUsed, score.reason], [false, "refused-credential"], JSON.stringify(holder));
+    }
+  }
+  assert.equal(both.calls(), 0);
+
+  for (const empty of [{ kind: "Secret", data: {} }, { kind: "Secret", data: [] }, { kind: "Secret", data: null, stringData: "" }, { kind: "ConfigMap", data: { k: "v" } }]) {
+    const [viaJev] = await both.score({ decisionAction: "ask", command: DELETE_POD, note: empty });
+    assert.deepEqual([viaJev.backendUsed, viaJev.reason], [true, null], JSON.stringify(empty));
+  }
+});
+
 test("jev scores a clean option that is not private, and what it is sent is scrubbed and holds no manifest text", async () => {
   const stub = jevStub((id) => ({ data_loss: 0.2, irreversible: 0.3, availability: 0.9, roll: 1, targets_cause: 0.9, evidence_supports: 0.6, sufficient: 0.3 })[id]);
   const manifest = topic(6, { note: "UNIQUE-MANIFEST-7731" });
