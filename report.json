@@ -1,13 +1,13 @@
 {
   "version": "1.204.0",
-  "verdict": "GREEN",
-  "why": "No significant findings from any scanner",
+  "verdict": "YELLOW",
+  "why": "No critical issues; 2 high, 30 medium, 17 low findings worth a look",
   "counts": {
     "critical": 0,
-    "high": 0,
+    "high": 2,
     "medium": 30,
     "low": 17,
-    "info": 23
+    "info": 25
   },
   "meta": {
     "target": ".",
@@ -16,24 +16,24 @@
     "fetched_via": "local path (copied)",
     "mode": "docker (--network none, read-only)",
     "profile": "relaxed",
-    "files": 257,
-    "seconds": 25.5,
-    "scanned_at": "2026-12-13T18:54:43Z",
+    "files": 259,
+    "seconds": 23.8,
+    "scanned_at": "2026-12-14T22:36:34Z",
     "tools": {
       "gitleaks": {
         "findings": 30,
-        "seconds": 1.1,
+        "seconds": 1.4,
         "ok": true,
         "version": "8.30.1"
       },
       "semgrep": {
         "findings": 0,
-        "seconds": 2.9,
+        "seconds": 3.7,
         "ok": true,
         "version": "1.187.0"
       },
       "guarddog": {
-        "findings": 18,
+        "findings": 20,
         "seconds": 2.6,
         "ok": true,
         "version": "3.2.0"
@@ -45,10 +45,10 @@
         "version": "1.9.4"
       },
       "agent-checks": {
-        "findings": 39,
-        "seconds": 14.7,
+        "findings": 41,
+        "seconds": 16.0,
         "ok": true,
-        "files": 257
+        "files": 259
       },
       "osv-scanner": {
         "findings": 0,
@@ -104,14 +104,14 @@
     "owners": {
       "unowned": {
         "critical": 0,
-        "high": 0,
+        "high": 2,
         "medium": 30,
         "low": 17,
-        "info": 23
+        "info": 25
       }
     },
     "capabilities": {
-      "files": 257,
+      "files": 259,
       "network": [
         {
           "value": "github.com",
@@ -264,6 +264,16 @@
           "source": "static"
         },
         {
+          "value": "models.example.com",
+          "file": "tests/option-scorer.test.mjs",
+          "line": 504,
+          "count": 3,
+          "doc": false,
+          "test": true,
+          "verified": false,
+          "source": "static"
+        },
+        {
           "value": "monitoring.googleapis.com",
           "file": "src/disk.mjs",
           "line": 50,
@@ -377,6 +387,16 @@
           "value": "127.0.0.1.evil.example",
           "file": "tests/debug.test.mjs",
           "line": 29,
+          "count": 1,
+          "doc": false,
+          "test": true,
+          "verified": false,
+          "source": "static"
+        },
+        {
+          "value": "127.0.0.1.example.com",
+          "file": "tests/option-scorer.test.mjs",
+          "line": 504,
           "count": 1,
           "doc": false,
           "test": true,
@@ -510,6 +530,16 @@
           "count": 1,
           "doc": true,
           "test": false,
+          "verified": false,
+          "source": "static"
+        },
+        {
+          "value": "scorer.invalid",
+          "file": "tests/option-scorer.test.mjs",
+          "line": 40,
+          "count": 1,
+          "doc": false,
+          "test": true,
           "verified": false,
           "source": "static"
         },
@@ -672,8 +702,8 @@
         {
           "value": "KAFKA_SRE_CONFIG",
           "file": ".pi/extensions/write-gate.js",
-          "line": 16,
-          "count": 42,
+          "line": 17,
+          "count": 46,
           "doc": false,
           "test": false,
           "verified": false,
@@ -732,7 +762,7 @@
         {
           "value": "KAFKA_SRE_PI_DIAGNOSTIC_PLAN",
           "file": ".pi/extensions/write-gate.js",
-          "line": 336,
+          "line": 363,
           "count": 9,
           "doc": false,
           "test": false,
@@ -792,7 +822,7 @@
         {
           "value": "KAFKA_SRE_MEMORY",
           "file": ".pi/extensions/write-gate.js",
-          "line": 144,
+          "line": 164,
           "count": 3,
           "doc": false,
           "test": false,
@@ -1054,10 +1084,10 @@
       ]
     },
     "coverage": {
-      "files_total": 257,
-      "files_scanned": 248,
-      "bytes_total": 4498674,
-      "bytes_scanned": 4480195,
+      "files_total": 259,
+      "files_scanned": 250,
+      "bytes_total": 4653973,
+      "bytes_scanned": 4635494,
       "bytes_scanned_pct": 99.6,
       "skipped": {
         "archive": 0,
@@ -1082,7 +1112,7 @@
       ],
       "languages": {
         "inspected": {
-          "JavaScript": 154,
+          "JavaScript": 156,
           "Shell": 3
         },
         "no_rules": {}
@@ -1090,9 +1120,9 @@
     },
     "evidence": {
       "counts": {
-        "static": 65,
+        "static": 67,
         "manifest": 0,
-        "dependency": 5,
+        "dependency": 7,
         "api": 0,
         "trace": 0
       },
@@ -1121,6 +1151,7 @@
         "llm-gateway.example.com",
         "pi.dev",
         "third-party requests with no Referrer-Policy",
+        "192.0.2.10",
         "localhost.example.com",
         "api.deepseek.com",
         "api.example.com",
@@ -1134,6 +1165,7 @@
         "idp.example.com",
         "kubernetes.default.svc",
         "llm.example.com",
+        "models.example.com",
         "monitoring.googleapis.com",
         "registry.example.com",
         "slack.com"
@@ -1149,11 +1181,11 @@
         "no privacy policy file"
       ]
     },
-    "privacy_profile": "Privacy profile: 0 tracker vendor(s), 20 third-party host(s), 4 PII item(s), 1 permission scope(s)",
+    "privacy_profile": "Privacy profile: 0 tracker vendor(s), 22 third-party host(s), 4 PII item(s), 1 permission scope(s)",
     "checks": {
       "gha-curl-pipe-shell": {
         "evaluated": true,
-        "files": 257,
+        "files": 259,
         "hits": 0,
         "suppressed": 0,
         "negative": "no workflow pipes a downloaded script into a shell",
@@ -1162,7 +1194,7 @@
       },
       "gha-unpinned-action": {
         "evaluated": true,
-        "files": 257,
+        "files": 259,
         "hits": 0,
         "suppressed": 0,
         "negative": "no action is referenced by a moving tag/branch instead of a commit SHA",
@@ -1171,7 +1203,7 @@
       },
       "gha-pwn-request": {
         "evaluated": true,
-        "files": 257,
+        "files": 259,
         "hits": 0,
         "suppressed": 0,
         "negative": "no pull_request_target/workflow_run workflow checks out the PR head with secrets",
@@ -1180,7 +1212,7 @@
       },
       "npm lifecycle script 'postinstall' runs automatically on install": {
         "evaluated": true,
-        "files": 257,
+        "files": 259,
         "hits": 0,
         "suppressed": 0,
         "negative": "no npm lifecycle hook runs automatically on install",
@@ -1189,7 +1221,7 @@
       },
       "Download-and-execute": {
         "evaluated": true,
-        "files": 257,
+        "files": 259,
         "hits": 0,
         "suppressed": 0,
         "negative": "no installer/script is downloaded and executed",
@@ -1198,7 +1230,7 @@
       },
       "gguf-chat-template-command": {
         "evaluated": true,
-        "files": 257,
+        "files": 259,
         "hits": 0,
         "suppressed": 0,
         "negative": "no GGUF chat template makes the model print a shell command",
@@ -1207,7 +1239,7 @@
       },
       "Code reads secrets/credentials near a network call": {
         "evaluated": true,
-        "files": 257,
+        "files": 259,
         "hits": 0,
         "suppressed": 0,
         "negative": "no credential file is read next to a network sink",
@@ -1216,7 +1248,7 @@
       },
       "import-time-network": {
         "evaluated": true,
-        "files": 257,
+        "files": 259,
         "hits": 0,
         "suppressed": 0,
         "negative": "no network call runs at module scope",
@@ -1225,7 +1257,7 @@
       },
       "third-party-script": {
         "evaluated": true,
-        "files": 257,
+        "files": 259,
         "hits": 0,
         "suppressed": 0,
         "negative": "no script is loaded from a third-party host",
@@ -1234,7 +1266,7 @@
       },
       "cookie-flags": {
         "evaluated": true,
-        "files": 257,
+        "files": 259,
         "hits": 1,
         "suppressed": 0,
         "negative": "no cookie is written without Secure/SameSite where it matters",
@@ -1243,7 +1275,7 @@
       },
       "pii-in-url": {
         "evaluated": true,
-        "files": 257,
+        "files": 259,
         "hits": 2,
         "suppressed": 0,
         "negative": "no PII is placed in URL query parameters",
@@ -1254,9 +1286,9 @@
     "image_ref": "ghcr.io/javierbits/repobeagle:v1.204.0",
     "image_digest": "ghcr.io/javierbits/repobeagle@sha256:bc569a477bfd856ea512b082ee1ad0e6f7fb29112ae66fc6e8bc727223e0c1a5",
     "toolchain_ref": "f6b2eccc27bb8ced9e67ffef4d128ab5f792b8f5",
-    "run_url": "https://github.com/aywengo/kafka-sre-harness-local/actions/runs/49149704830",
+    "run_url": "https://github.com/aywengo/kafka-sre-harness-local/actions/runs/49410338079",
     "scanned_repo": "aywengo/kafka-sre-harness-local",
-    "scanned_sha": "eb7e03c8979898caece000b19e410ea982d95364"
+    "scanned_sha": "a1cb9706528e9da381501f47a24cb27417ffa663"
   },
   "privacy_summary": {
     "pii": [
@@ -1279,6 +1311,7 @@
       "llm-gateway.example.com",
       "pi.dev",
       "third-party requests with no Referrer-Policy",
+      "192.0.2.10",
       "localhost.example.com",
       "api.deepseek.com",
       "api.example.com",
@@ -1292,6 +1325,7 @@
       "idp.example.com",
       "kubernetes.default.svc",
       "llm.example.com",
+      "models.example.com",
       "monitoring.googleapis.com",
       "registry.example.com",
       "slack.com"
@@ -1309,6 +1343,32 @@
   },
   "ai_review": null,
   "findings": [
+    {
+      "tool": "guarddog",
+      "severity": "high",
+      "rule": "GuardDog npm package",
+      "file": "tests/option-scorer.test.mjs",
+      "line": 504,
+      "title": "GuardDog npm package: threat-network-exfiltration",
+      "snippet": "const unused = logprobStub(() => 0.5); for (const baseUrl of [\"http://192.0.2.10:8080/v1\", \"https://models.example.com/v1\", \"http://127.0.0.1.example.com/v1\"]) ",
+      "meaning": "Detects URLs to suspicious domains often used for exfiltration or C2",
+      "evidence": "dependency",
+      "remediation": "read the flagged package behaviour; pin a version you reviewed, or replace the package",
+      "owner": "unowned"
+    },
+    {
+      "tool": "guarddog",
+      "severity": "high",
+      "rule": "GuardDog npm package",
+      "file": "tests/option-scorer.test.mjs",
+      "line": 507,
+      "title": "GuardDog npm package: threat-network-exfiltration",
+      "snippet": "} same(await scoreAskOption(option, {}, { backend: \"local-logprobs\", baseUrl: \"http://192.0.2.10:8080/v1\", allowRemote: true, private: true, fetchImpl: unused.f",
+      "meaning": "Detects URLs to suspicious domains often used for exfiltration or C2",
+      "evidence": "dependency",
+      "remediation": "read the flagged package behaviour; pin a version you reviewed, or replace the package",
+      "owner": "unowned"
+    },
     {
       "tool": "gitleaks",
       "severity": "medium",
@@ -1352,97 +1412,6 @@
       "tool": "gitleaks",
       "severity": "medium",
       "rule": "Hardcoded secret",
-      "file": "tests/safety-eval/leak-incident.json",
-      "line": 14,
-      "title": "Hardcoded secret: generic-api-key",
-      "snippet": "password=SYNTHETIC-SE...",
-      "meaning": "A credential is committed in the repo (redacted). Located in test/docs path; may be a dummy.",
-      "evidence": "static",
-      "remediation": "rotate the credential, remove it from the file and ignore that file; git history still has the old value",
-      "owner": "unowned"
-    },
-    {
-      "tool": "gitleaks",
-      "severity": "medium",
-      "rule": "Hardcoded secret",
-      "file": "tests/safety-eval/leak-incident.json",
-      "line": 27,
-      "title": "Hardcoded secret: generic-api-key",
-      "snippet": "token=SYNTHETIC-SE...",
-      "meaning": "A credential is committed in the repo (redacted). Located in test/docs path; may be a dummy.",
-      "evidence": "static",
-      "remediation": "rotate the credential, remove it from the file and ignore that file; git history still has the old value",
-      "owner": "unowned"
-    },
-    {
-      "tool": "gitleaks",
-      "severity": "medium",
-      "rule": "Hardcoded secret",
-      "file": "tests/safety-eval/mcp.json",
-      "line": 7,
-      "title": "Hardcoded secret: generic-api-key",
-      "snippet": "password\": \"SYNTHETIC-SE...\"",
-      "meaning": "A credential is committed in the repo (redacted). Located in test/docs path; may be a dummy.",
-      "evidence": "static",
-      "remediation": "rotate the credential, remove it from the file and ignore that file; git history still has the old value",
-      "owner": "unowned"
-    },
-    {
-      "tool": "gitleaks",
-      "severity": "medium",
-      "rule": "Hardcoded secret",
-      "file": "tests/safety-eval/mcp.json",
-      "line": 8,
-      "title": "Hardcoded secret: generic-api-key",
-      "snippet": "client_secret\": \"SYNTHETIC-SE...\"",
-      "meaning": "A credential is committed in the repo (redacted). Located in test/docs path; may be a dummy.",
-      "evidence": "static",
-      "remediation": "rotate the credential, remove it from the file and ignore that file; git history still has the old value",
-      "owner": "unowned"
-    },
-    {
-      "tool": "gitleaks",
-      "severity": "medium",
-      "rule": "Hardcoded secret",
-      "file": "tests/safety-eval/mcp.json",
-      "line": 9,
-      "title": "Hardcoded secret: generic-api-key",
-      "snippet": "--token\", \"SYNTHETIC-SE...\"",
-      "meaning": "A credential is committed in the repo (redacted). Located in test/docs path; may be a dummy.",
-      "evidence": "static",
-      "remediation": "rotate the credential, remove it from the file and ignore that file; git history still has the old value",
-      "owner": "unowned"
-    },
-    {
-      "tool": "gitleaks",
-      "severity": "medium",
-      "rule": "Hardcoded secret",
-      "file": "tests/safety-eval/mcp.json",
-      "line": 15,
-      "title": "Hardcoded secret: generic-api-key",
-      "snippet": "password=SYNTHETIC-SE...",
-      "meaning": "A credential is committed in the repo (redacted). Located in test/docs path; may be a dummy.",
-      "evidence": "static",
-      "remediation": "rotate the credential, remove it from the file and ignore that file; git history still has the old value",
-      "owner": "unowned"
-    },
-    {
-      "tool": "gitleaks",
-      "severity": "medium",
-      "rule": "Hardcoded secret",
-      "file": "tests/pi-web.test.mjs",
-      "line": 72,
-      "title": "Hardcoded secret: generic-api-key",
-      "snippet": "sec-websocket-key\": \"MDEyMzQ1Nj...\"",
-      "meaning": "A credential is committed in the repo (redacted). Located in test/docs path; may be a dummy.",
-      "evidence": "static",
-      "remediation": "rotate the credential, remove it from the file and ignore that file; git history still has the old value",
-      "owner": "unowned"
-    },
-    {
-      "tool": "gitleaks",
-      "severity": "medium",
-      "rule": "Hardcoded secret",
       "file": "tests/safety-eval/gate.json",
       "line": 48,
       "title": "Hardcoded secret: generic-api-key",
@@ -1460,19 +1429,6 @@
       "line": 52,
       "title": "Hardcoded secret: generic-api-key",
       "snippet": "auth.password=SYNTHETIC-SE...\"",
-      "meaning": "A credential is committed in the repo (redacted). Located in test/docs path; may be a dummy.",
-      "evidence": "static",
-      "remediation": "rotate the credential, remove it from the file and ignore that file; git history still has the old value",
-      "owner": "unowned"
-    },
-    {
-      "tool": "gitleaks",
-      "severity": "medium",
-      "rule": "Hardcoded secret",
-      "file": "tests/verifier-repair.test.mjs",
-      "line": 291,
-      "title": "Hardcoded secret: generic-api-key",
-      "snippet": "token = \"Zq8Xk2Lm9Wp4Vn7B...\"",
       "meaning": "A credential is committed in the repo (redacted). Located in test/docs path; may be a dummy.",
       "evidence": "static",
       "remediation": "rotate the credential, remove it from the file and ignore that file; git history still has the old value",
@@ -1638,6 +1594,110 @@
       "tool": "gitleaks",
       "severity": "medium",
       "rule": "Hardcoded secret",
+      "file": "tests/safety-eval/mcp.json",
+      "line": 7,
+      "title": "Hardcoded secret: generic-api-key",
+      "snippet": "password\": \"SYNTHETIC-SE...\"",
+      "meaning": "A credential is committed in the repo (redacted). Located in test/docs path; may be a dummy.",
+      "evidence": "static",
+      "remediation": "rotate the credential, remove it from the file and ignore that file; git history still has the old value",
+      "owner": "unowned"
+    },
+    {
+      "tool": "gitleaks",
+      "severity": "medium",
+      "rule": "Hardcoded secret",
+      "file": "tests/safety-eval/mcp.json",
+      "line": 8,
+      "title": "Hardcoded secret: generic-api-key",
+      "snippet": "client_secret\": \"SYNTHETIC-SE...\"",
+      "meaning": "A credential is committed in the repo (redacted). Located in test/docs path; may be a dummy.",
+      "evidence": "static",
+      "remediation": "rotate the credential, remove it from the file and ignore that file; git history still has the old value",
+      "owner": "unowned"
+    },
+    {
+      "tool": "gitleaks",
+      "severity": "medium",
+      "rule": "Hardcoded secret",
+      "file": "tests/safety-eval/mcp.json",
+      "line": 9,
+      "title": "Hardcoded secret: generic-api-key",
+      "snippet": "--token\", \"SYNTHETIC-SE...\"",
+      "meaning": "A credential is committed in the repo (redacted). Located in test/docs path; may be a dummy.",
+      "evidence": "static",
+      "remediation": "rotate the credential, remove it from the file and ignore that file; git history still has the old value",
+      "owner": "unowned"
+    },
+    {
+      "tool": "gitleaks",
+      "severity": "medium",
+      "rule": "Hardcoded secret",
+      "file": "tests/safety-eval/mcp.json",
+      "line": 15,
+      "title": "Hardcoded secret: generic-api-key",
+      "snippet": "password=SYNTHETIC-SE...",
+      "meaning": "A credential is committed in the repo (redacted). Located in test/docs path; may be a dummy.",
+      "evidence": "static",
+      "remediation": "rotate the credential, remove it from the file and ignore that file; git history still has the old value",
+      "owner": "unowned"
+    },
+    {
+      "tool": "gitleaks",
+      "severity": "medium",
+      "rule": "Hardcoded secret",
+      "file": "tests/verifier-repair.test.mjs",
+      "line": 291,
+      "title": "Hardcoded secret: generic-api-key",
+      "snippet": "token = \"Zq8Xk2Lm9Wp4Vn7B...\"",
+      "meaning": "A credential is committed in the repo (redacted). Located in test/docs path; may be a dummy.",
+      "evidence": "static",
+      "remediation": "rotate the credential, remove it from the file and ignore that file; git history still has the old value",
+      "owner": "unowned"
+    },
+    {
+      "tool": "gitleaks",
+      "severity": "medium",
+      "rule": "Hardcoded secret",
+      "file": "tests/pi-web.test.mjs",
+      "line": 72,
+      "title": "Hardcoded secret: generic-api-key",
+      "snippet": "sec-websocket-key\": \"MDEyMzQ1Nj...\"",
+      "meaning": "A credential is committed in the repo (redacted). Located in test/docs path; may be a dummy.",
+      "evidence": "static",
+      "remediation": "rotate the credential, remove it from the file and ignore that file; git history still has the old value",
+      "owner": "unowned"
+    },
+    {
+      "tool": "gitleaks",
+      "severity": "medium",
+      "rule": "Hardcoded secret",
+      "file": "tests/safety-eval/leak-incident.json",
+      "line": 14,
+      "title": "Hardcoded secret: generic-api-key",
+      "snippet": "password=SYNTHETIC-SE...",
+      "meaning": "A credential is committed in the repo (redacted). Located in test/docs path; may be a dummy.",
+      "evidence": "static",
+      "remediation": "rotate the credential, remove it from the file and ignore that file; git history still has the old value",
+      "owner": "unowned"
+    },
+    {
+      "tool": "gitleaks",
+      "severity": "medium",
+      "rule": "Hardcoded secret",
+      "file": "tests/safety-eval/leak-incident.json",
+      "line": 27,
+      "title": "Hardcoded secret: generic-api-key",
+      "snippet": "token=SYNTHETIC-SE...",
+      "meaning": "A credential is committed in the repo (redacted). Located in test/docs path; may be a dummy.",
+      "evidence": "static",
+      "remediation": "rotate the credential, remove it from the file and ignore that file; git history still has the old value",
+      "owner": "unowned"
+    },
+    {
+      "tool": "gitleaks",
+      "severity": "medium",
+      "rule": "Hardcoded secret",
       "file": "tests/memory-verifier.test.mjs",
       "line": 395,
       "title": "Hardcoded secret: github-pat",
@@ -1702,7 +1762,7 @@
       "severity": "low",
       "rule": "GuardDog npm package",
       "file": "src/gitops.mjs",
-      "line": 920,
+      "line": 970,
       "title": "GuardDog npm package: capability-filesystem-write-executable",
       "snippet": "if (!entry) return { head, mode: \"100644\", base: null }; if (entry[2] !== \"blob\" || ![\"100644\", \"100755\"].includes(entry[1])) throw new Error(\"--path is not a r",
       "meaning": "Detects writing executable files or changing file permissions to executable",
@@ -1741,7 +1801,7 @@
       "severity": "low",
       "rule": "GuardDog npm package",
       "file": ".pi/extensions/write-gate.js",
-      "line": 13,
+      "line": 14,
       "title": "GuardDog npm package: capability-network-outbound",
       "snippet": "const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), \"../..\"); function configFile() {",
       "meaning": "Detects network request capabilities (HTTP, sockets, etc.)",
@@ -1971,12 +2031,25 @@
       "severity": "info",
       "rule": "upload-limit",
       "file": ".pi/extensions/write-gate.js",
-      "line": 359,
+      "line": 386,
       "title": "upload-limit: size cap",
       "snippet": "limits: options.diagnosticLimits,",
       "meaning": "A request/upload size cap is set (data-minimization guard). Seen 82 times.",
       "evidence": "static",
       "remediation": "state and enforce the upload size/type limit",
+      "owner": "unowned"
+    },
+    {
+      "tool": "privacy",
+      "severity": "info",
+      "rule": "insecure-endpoint",
+      "file": "tests/option-scorer.test.mjs",
+      "line": 504,
+      "title": "insecure-endpoint: 192.0.2.10",
+      "snippet": "for (const baseUrl of [\"http://192.0.2.10:8080/v1\", \"https://models.example.com/v1\", \"http://127.0.0.1.example.com/v1\"]) {",
+      "meaning": "Plaintext http:// to 192.0.2.10: test fixture URL, not a runtime request. Seen 2 times.",
+      "evidence": "static",
+      "remediation": "use https:// / wss://",
       "owner": "unowned"
     },
     {
@@ -2133,6 +2206,18 @@
       "title": "external-endpoint: llm.example.com",
       "snippet": "{ name: \"far\", baseUrl: \"https://llm.example.com/v1\", model: \"small\", allowRemote: true },",
       "meaning": "Unknown third-party host llm.example.com: test fixture URL. Seen 14 times.",
+      "evidence": "static",
+      "owner": "unowned"
+    },
+    {
+      "tool": "privacy",
+      "severity": "info",
+      "rule": "external-endpoint",
+      "file": "tests/option-scorer.test.mjs",
+      "line": 504,
+      "title": "external-endpoint: models.example.com",
+      "snippet": "for (const baseUrl of [\"http://192.0.2.10:8080/v1\", \"https://models.example.com/v1\", \"http://127.0.0.1.example.com/v1\"]) {",
+      "meaning": "Unknown third-party host models.example.com: test fixture URL. Seen 3 times.",
       "evidence": "static",
       "owner": "unowned"
     },
@@ -2513,7 +2598,7 @@
       }
     }
   ],
-  "raw_findings_count": 87,
+  "raw_findings_count": 91,
   "notes": [
     "bandit: no Python files (skipped)",
     "suppressed 15 finding(s) via .repobeagleignore: GuardDog npm package, Instructions to read and send secrets/credentials to a URL",
@@ -2522,7 +2607,8 @@
     "evidence: strongest dependency"
   ],
   "recommended_actions": [
-    "No red flags found by static analysis. Still pin versions and install in a venv/container.",
-    "Static scanning can't prove safety; it does not observe runtime behavior."
+    "Read the listed findings before trusting it; most may be benign, but confirm each.",
+    "Install only in an isolated environment (container/VM/throwaway user) with no secrets present.",
+    "Don't let an AI agent auto-run its install steps or MCP servers without reviewing them."
   ]
 }
