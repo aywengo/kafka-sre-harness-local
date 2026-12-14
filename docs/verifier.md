@@ -270,7 +270,7 @@ The command hooks (Claude Code, Pi, the OpenCode shims) and `gate` never call th
 
 ## Option scorer
 
-`src/option-scorer.mjs` gives an option an operator is asked about two numbers: Risk, how much damage it can do if it is wrong, and Solves, how likely it is to resolve the active finding given the evidence. It is not the verifier and not the risk judge. It never calls the verifier, it never changes a gate word, and it writes nothing to the audit log. Pi adds its two lines to a confirmation (see [Risk and Solves on a question](pi.md#risk-and-solves-on-a-question)). `decideProposal` in `src/gitops.mjs` adds them to a proposal only when its caller passes `optionScorer`; the `propose` command has no flag for it yet, so its output is unchanged.
+`src/option-scorer.mjs` gives an option an operator is asked about two numbers: Risk, how much damage it can do if it is wrong, and Solves, how likely it is to resolve the active finding given the evidence. It is not the verifier and not the risk judge. It never calls the verifier, it never changes a gate word, and it writes nothing to the audit log. Pi adds its two lines to a confirmation (see [Risk and Solves on a question](pi.md#risk-and-solves-on-a-question)), and the Claude Code hook adds them to an `ask`. The `options` command and an `<ASK_OPTIONS>` block in a Pi reply score several options at once, after the gate and the verifier have checked each one (see [Several options in one question](pi.md#several-options-in-one-question)). `decideProposal` in `src/gitops.mjs` adds them to a proposal only when its caller passes `optionScorer`; the `propose` command has no flag for it yet, so its output is unchanged.
 
 The rules set a floor under Risk and a ceiling over Solves:
 
@@ -285,7 +285,9 @@ Three backends, chosen by `backend`:
 | --- | --- |
 | `deterministic` (the default) | The rules only. No network call |
 | `local-logprobs` | Asks an OpenAI-compatible `/chat/completions` endpoint seven Yes or No questions, one call each, with `max_tokens: 1`, `temperature: 0`, `logprobs: true` and `top_logprobs: 5`. The probability of Yes is read from the first token's top logprobs. No prose is generated or read |
-| `jev` | Posts the same seven questions to a remote System-1 adapter at `<baseUrl>/noul/probes` and reads a probability for each |
+| `jev` | Posts the same seven questions to a remote System-1 adapter and reads a probability for each. A `baseUrl` that ends in `/systemone` is posted to as it is. Any other `baseUrl` gets `/noul/probes` added |
+
+Pi, the Claude Code hook and the `options` command take the backend from `config/option-eval.json`, read by `src/option-eval-config.mjs`. The file names the environment variable that holds the key and never holds the key. Its keys are listed under [`config/option-eval.json`](pi.md#configoption-evaljson). With no file, the backend is `deterministic`.
 
 A backend's answer is folded in one way only: Risk becomes the higher of the floor and the model's number, and Solves the lower of the ceiling and the model's number. A model that says a topic delete is harmless still gets 85%, and one that is sure of a fix with no check observed still gets 35%.
 
@@ -301,7 +303,9 @@ A call that fails, times out, answers with a status that is not 2xx, or holds no
 
 A redirect is never followed. Every backend request is sent with `redirect: "error"`, and a reply that is a 3xx or says it was redirected is refused with the reason `backend-redirect`. An endpoint on loopback therefore cannot pass the probe text on to another host. What a backend is sent is the kind, the scrubbed command or tool name, the summary, the target kinds and names, the rule floor, the finding lines and the count of observed checks. It is never sent a manifest, a base file, a diff or a tool's arguments.
 
-The Jev request and reply shape (`{ subject, probes }` and `{ scores }` or `{ probes: [{ id, p_yes }] }`) is this module's own adapter contract. It has only been run against a stub.
+The Jev request and reply shape on `/noul/probes` (`{ subject, probes }` and `{ scores }` or `{ probes: [{ id, p_yes }] }`) is this module's own adapter contract. On a `/systemone` URL the request is `{ model, state, questions }`, where each question is `{ type: "noul", instructions }`, and the reply is `{ answers }` with a `noul` number from 0 to 1 for each question. A `/systemone` URL that is not loopback needs a key: without one no request is sent, and the reason is `missing-api-key`. Both shapes have only been run against a stub.
+
+A score the model writes itself is not a score. Model text that holds a `Risk: NN%` or a `Solves: NN%` stamp, alone or as a pair, with or without Markdown marks around the word, has the stamp and the rest of that line replaced by `Option score not computed by the harness.` The same pass that rewrites a forged verifier stamp does this (`scrubClaims` in `src/verifier-proposals.mjs`), so it covers the reply review, the note-taker's prose and every surface that uses them, and text with such a stamp does not count as quarantined. A percentage that is not on a `Risk` or `Solves` stamp, such as a disk at 85% or a lag that fell by 40%, is left as it is.
 
 ## Evidence labels
 

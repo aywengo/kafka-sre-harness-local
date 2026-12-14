@@ -43,6 +43,7 @@ const LOCKED = [
   "slack",
   "gate",
   "propose",
+  "options",
   "memory",
   "memory brief",
   "memory decisions",
@@ -396,6 +397,34 @@ const walkers = new Map([
     assert.match(result.stdout, /^block\b/);
     assert.match(`${result.stdout}\n${result.stderr}`, /verifier/i);
     assert.equal(`${result.stdout}\n${result.stderr}`.includes("8765"), false);
+  }],
+  ["options", async (ctx) => {
+    const file = path.join(ctx.dir, "options.json");
+    await writeFile(file, JSON.stringify({
+      question: "What next?",
+      requiredCollectors: ["pods"],
+      options: [
+        { label: "Read the pods", command: "kubectl --context demo -n kafka get pods" },
+        { label: "Delete the cluster", command: "kubectl --context demo -n kafka delete kafka demo" },
+      ],
+    }));
+    // options takes its own flags only, so the shared --outbox and --memory are left off.
+    const args = ["options", "--cluster", "demo", "--file", file, "--config", EXAMPLE, "--option-eval-config", "config/option-eval.example.json", "--no-llm"];
+    const result = await invoke(ctx, args, { places: false });
+    assert.equal(result.code, 0, `${result.stdout}\n${result.stderr}`);
+    assert.match(result.stdout, /^Kafka SRE options: cluster demo, backend deterministic \(no model was asked\)\.$/m);
+    // The verifier is down here, so the read fails closed too: both options are refused.
+    assert.match(result.stdout, /^1\. \[BLOCKED — not selectable\] Read the pods$/m);
+    assert.match(result.stdout, /^2\. \[BLOCKED — not selectable\] Delete the cluster$/m);
+    assert.equal(result.stdout.match(/Risk: {3}100% \(CRITICAL\)/g).length, 2);
+    assert.equal(result.stdout.match(/Solves: 0% \(NONE\)/g).length, 2);
+    assert.equal(result.stdout.includes("delete kafka demo"), false);
+    assert.equal(result.stdout.includes("get pods"), false);
+    // Nothing is run: neither option reached kubectl.
+    assert.equal(result.calls, "");
+    const refused = await invoke(ctx, [...args, "--outbox", ctx.outbox], { places: false });
+    assert.equal(refused.code, 1);
+    assert.match(refused.stderr, /options does not take --outbox/);
   }],
   ["memory", async (ctx) => {
     const result = await invoke(ctx, ["memory", "--memory", ctx.memory]);

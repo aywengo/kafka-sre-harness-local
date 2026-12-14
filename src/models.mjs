@@ -1,6 +1,7 @@
 import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { APIS, isLocalModelUrl } from "./llm.mjs";
+import { loadOptionEvalConfig } from "./option-eval-config.mjs";
 
 // Which model the harness talks to. Several can be set in config/llm.json and
 // one chosen (from the dashboard's Model chip, or `--llm <name>` on a command);
@@ -336,7 +337,11 @@ export function probeEnv(profile) {
 // (apiKeyEnv). Everything else in the file is left unread, a variable already in
 // the environment wins over the file, and no file is no error. It returns the
 // names it set, never the values.
-export async function loadModelEnv(file, { env = process.env, configFile = "" } = {}) {
+//
+// The option scorer's key is read the same way: the variable that
+// config/option-eval.json names as "apiKeyEnv". That file is optionEvalConfigFile
+// when one is given, else option-eval.json beside configFile.
+export async function loadModelEnv(file, { env = process.env, configFile = "", optionEvalConfigFile = "" } = {}) {
   let text;
   try {
     text = await readFile(file, "utf8");
@@ -350,6 +355,15 @@ export async function loadModelEnv(file, { env = process.env, configFile = "" } 
       for (const model of (await loadLlmConfig(configFile))?.models ?? []) if (model.apiKeyEnv) keyNames.add(model.apiKeyEnv);
     } catch {
       // A config that is wrong is reported when the model is resolved; here it only means no extra names.
+    }
+  }
+  const scorerFile = optionEvalConfigFile || (configFile ? path.join(path.dirname(configFile), "option-eval.json") : "");
+  if (scorerFile) {
+    try {
+      const scorer = await loadOptionEvalConfig(scorerFile);
+      if (scorer.apiKeyEnv) keyNames.add(scorer.apiKeyEnv);
+    } catch {
+      // A wrong file is reported where the scorer is set up; here it only means no extra name.
     }
   }
   const loaded = [];

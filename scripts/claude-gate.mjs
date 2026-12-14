@@ -109,6 +109,52 @@ async function writeTrace(event, audited) {
   }
 }
 
+// The Risk and Solves lines for a call the gate puts to the operator, as the Pi
+// extension adds them to its question, or "" when they cannot be worked out.
+// The settings come from config/option-eval.json (KAFKA_SRE_OPTION_EVAL_CONFIG
+// names another file). No file, or a file that is wrong, is the deterministic
+// rules; a file that switches scoring off adds nothing. Everything is loaded on
+// demand inside the try and bounded by a timer, so nothing here can change the
+// answer or hold it back for long.
+const SCORE_BUDGET_MS = 12000;
+
+async function scoreLines(event, decision) {
+  let timer;
+  try {
+    const work = (async () => {
+      const [{ loadOptionEvalConfig, resolveOptionScorerOptions }, { formatAskOptionScore, scoreAskOption }] = await Promise.all([
+        import("../src/option-eval-config.mjs"),
+        import("../src/option-scorer.mjs"),
+      ]);
+      let scorer = { enabled: true, backend: "deterministic" };
+      try {
+        const file = process.env.KAFKA_SRE_OPTION_EVAL_CONFIG || path.join(root, "config", "option-eval.json");
+        scorer = resolveOptionScorerOptions(await loadOptionEvalConfig(file), process.env);
+      } catch {
+        scorer = { enabled: true, backend: "deterministic" };
+      }
+      if (scorer.enabled === false) return "";
+      const toolName = event.tool_name;
+      const isMcp = typeof toolName === "string" && toolName.startsWith("mcp__");
+      const option = isMcp
+        ? { kind: "mcp-tool", toolName, input: event.tool_input, reason: decision?.reason, environment: decision?.environment }
+        : { kind: "command", command: event.tool_input?.command, reason: decision?.reason, environment: decision?.environment };
+      return `\n\n${formatAskOptionScore(await scoreAskOption(option, {}, scorer))}`;
+    })();
+    // A late answer is dropped, and its failure with it.
+    work.catch(() => undefined);
+    const late = new Promise((resolve) => {
+      timer = setTimeout(() => resolve(""), SCORE_BUDGET_MS);
+    });
+    const lines = await Promise.race([work, late]);
+    return typeof lines === "string" ? lines : "";
+  } catch {
+    return "";
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 let event;
 let audited = null;
 try {
@@ -141,7 +187,9 @@ try {
   // Claude Code's decision is allow, ask, or deny. block and redirect stay
   // refusals; the reason keeps the verifier verdict when that was the cause.
   if (result.verifier) answer("deny", `Kafka SRE verifier: ${result.reason}`);
-  else if (result.action === "deny" || result.action === "ask") answer(result.action, `Kafka SRE write gate: ${result.reason}`);
+  else if (result.action === "deny") answer("deny", `Kafka SRE write gate: ${result.reason}`);
+  // The two lines are added to the question only. They never change the word.
+  else if (result.action === "ask") answer("ask", `Kafka SRE write gate: ${result.reason}${await scoreLines(event, result.decision)}`);
 } catch (error) {
   audited = { failed: true };
   answer("deny", `Kafka SRE write gate could not decide, so the call was refused: ${error.message}`);

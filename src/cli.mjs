@@ -1,6 +1,7 @@
 #!/usr/bin/env node
-import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
+import { mkdir, readFile, rename, stat, writeFile } from "node:fs/promises";
 import path from "node:path";
+import { askOptionsJson, evaluateAskOptions, formatAskOptionsCard, validateAskOptions } from "./ask-options.mjs";
 import { acceptId, decisionFields, ENV_NAME, hashRequest, INCIDENT_ID, newCorrelationId, recordAudit, resolveAuditDir } from "./audit.mjs";
 import { assertDeliveryAllowed, deliver } from "./channels.mjs";
 import { loadJson, resolveCluster } from "./clusters.mjs";
@@ -65,6 +66,8 @@ import { readStateBrief } from "./state-brief.mjs";
 import { loadRunbooks, matchRunbooks } from "./runbooks.mjs";
 import { alertMessage, describeLoops, readLoopJoin, readLoopState, runLoops, writeLoopState } from "./loops.mjs";
 import { loadModelEnv, modelRequestOptions, resolveLlm } from "./models.mjs";
+import { loadOptionEvalConfig, resolveOptionScorerOptions } from "./option-eval-config.mjs";
+import { scrubText } from "./scrub.mjs";
 import { pollSlack, tokenSource } from "./slack.mjs";
 import { commandSource, loadSlackConfig } from "./slack-source.mjs";
 import { readTriageJoin, triage } from "./triage.mjs";
@@ -942,6 +945,112 @@ async function runDreamStep(flags) {
   if (changed) await writeState(stateFile, { ...state, done });
 }
 
+// ---- options: several candidate options checked, scored and ranked. It runs none of them.
+
+const OPTIONS_USAGE = "options --cluster <env> --file <options.json> [--diagnose-file <receipts.json>] [--option-eval-config <file>] [--llm-env <file>] [--config <clusters.json>] [--no-llm] [--json]";
+// correlation-id is stamped on every invocation before the command is chosen.
+const OPTIONS_FLAGS = ["cluster", "file", "diagnose-file", "option-eval-config", "llm-env", "config", "no-llm", "json", "correlation-id"];
+const MAX_OPTIONS_FILE_BYTES = 65536;
+
+// The flags of options, checked before any file is read.
+function optionsArgs(flags, positionals) {
+  if (positionals.length > 0) throw new Error(`options takes flags only.\n  ${OPTIONS_USAGE}`);
+  const unknown = Object.keys(flags).find((name) => !OPTIONS_FLAGS.includes(name));
+  if (unknown !== undefined) throw new Error(`options does not take --${scrubText(unknown).slice(0, 40)}.\n  ${OPTIONS_USAGE}`);
+  requireBare(flags, "no-llm");
+  requireBare(flags, "json");
+  const text = (name, what) => {
+    if (flags[name] === undefined) return "";
+    if (typeof flags[name] !== "string" || flags[name].trim() === "") throw new Error(`--${name} needs ${what}.`);
+    return flags[name];
+  };
+  const args = {
+    cluster: text("cluster", "an environment name"),
+    file: text("file", "an options file"),
+    diagnoseFile: text("diagnose-file", "a diagnose --json file"),
+    optionEvalConfig: text("option-eval-config", "a config file"),
+    llmEnv: text("llm-env", "a file"),
+    noLlm: flags["no-llm"] === true,
+    json: flags.json === true,
+  };
+  text("config", "a config file");
+  if (!args.cluster) throw new Error(`options needs --cluster <env>.\n  ${OPTIONS_USAGE}`);
+  if (!args.file) throw new Error(`options needs --file <options.json>.\n  ${OPTIONS_USAGE}`);
+  return args;
+}
+
+// The options file: the JSON an <ASK_OPTIONS> block holds. It is data from
+// disk, so it is checked as a block is: it cannot say what was observed, which
+// gate word an option has, or that an option is read-only.
+async function readOptionsFile(file) {
+  let text;
+  try {
+    const info = await stat(file);
+    if (!info.isFile()) throw new Error("The options file is not a regular file.");
+    if (info.size > MAX_OPTIONS_FILE_BYTES) throw new Error(`The options file is longer than ${MAX_OPTIONS_FILE_BYTES} bytes.`);
+    text = await readFile(file, "utf8");
+  } catch (error) {
+    if (String(error?.message ?? "").startsWith("The options file is ")) throw error;
+    throw new Error("The options file could not be read.");
+  }
+  // The size is checked again on what was read: the file may have grown since the stat.
+  if (Buffer.byteLength(text, "utf8") > MAX_OPTIONS_FILE_BYTES) throw new Error(`The options file is longer than ${MAX_OPTIONS_FILE_BYTES} bytes.`);
+  let parsed;
+  try {
+    parsed = JSON.parse(text);
+  } catch {
+    throw new Error("The options file is not JSON.");
+  }
+  const checked = validateAskOptions(parsed);
+  if (!checked.ok) throw new Error(`The options file was refused. ${checked.reason}`);
+  return checked.request;
+}
+
+// Reads local files and asks the loopback verifier. It reads no cluster, runs
+// no option, and writes nothing: no action row, no audit record, no lock.
+async function runOptions(flags, positionals) {
+  const args = optionsArgs(flags, positionals);
+  // A sandbox rehearsal clamps the trust in loadClusterConfig, as for every other command.
+  const configFile = clusterFile(flags, "config/clusters.json");
+  const config = await loadClusterConfig(configFile);
+  const scoped = resolveCluster(config, args.cluster);
+  const request = await readOptionsFile(path.resolve(args.file));
+  // What was observed comes only from the receipts of a diagnose run for this
+  // environment and namespace, worked out again here as triage --cite does.
+  let observedCollectors = [];
+  if (args.diagnoseFile) {
+    const diagnosed = await readDiagnoseEvidence(path.resolve(args.diagnoseFile), { cluster: scoped.name, namespace: scoped.namespace, environment: scoped });
+    observedCollectors = diagnosed.observedCollectors;
+  }
+  const evalFile = args.optionEvalConfig ? path.resolve(args.optionEvalConfig) : path.join(path.dirname(configFile), "option-eval.json");
+  const evalConfig = await loadOptionEvalConfig(evalFile);
+  if (evalConfig.enabled === false) throw new Error('Option scoring is turned off: the option-eval config has "enabled": false.');
+  let scorerOptions = { enabled: true, backend: "deterministic", timeoutMs: evalConfig.timeoutMs };
+  if (!args.noLlm && evalConfig.backend !== "deterministic") {
+    // For a run with no .env of its own: read the scorer's key variable, and only the model variables, from the file named.
+    if (args.llmEnv) await loadModelEnv(path.resolve(args.llmEnv), { optionEvalConfigFile: evalFile });
+    scorerOptions = resolveOptionScorerOptions(evalConfig, process.env);
+  }
+  const result = await evaluateAskOptions(request, {
+    environments: listEnvironments(config),
+    environmentName: scoped.name,
+    now: new Date(),
+    observedCollectors,
+    scorerOptions,
+  });
+  if (!result.ok) throw new Error(`The options were not scored. ${result.reason}`);
+  if (args.json) {
+    process.stdout.write(`${JSON.stringify(askOptionsJson(result, { cluster: scoped.name }), null, 2)}\n`);
+    return;
+  }
+  const named = (list) => (list.length > 0 ? list.join(", ") : "none");
+  process.stdout.write(`${scrubText([
+    `Kafka SRE options: cluster ${scoped.name}, backend ${result.backend}${result.backendUsed ? "" : " (no model was asked)"}.`,
+    `Required read-only checks: ${named(result.requiredCollectors)}. Observed: ${named(result.observedCollectors)}.`,
+    formatAskOptionsCard(result),
+  ].join("\n"))}\n`);
+}
+
 async function main() {
   const argv = process.argv.slice(2);
   // kafka-sre sandbox and scripts/sandbox-run.mjs share parseSandboxInvocation.
@@ -979,6 +1088,11 @@ async function main() {
                       checks a Strimzi or Argo CD manifest with the verifier and prints it with a Git diff; it applies nothing and publishes nothing,
                       and --bundle or --repo/--branch make files or a local branch only when a person answers yes at the terminal;
                       the optional judge is read from config/verifier.json under the harness root, or under --root, as the launcher reads it
+  options --cluster demo --file options.json [--diagnose-file <file.json>] [--option-eval-config config/option-eval.json] [--llm-env .env] [--config config/clusters.json] [--no-llm] [--json]
+                      checks one to five candidate options (a command, a manifest or a tool call each) with the write gate and the verifier, then
+                      prints them ranked with Risk and Solves; a refused option is marked BLOCKED and scored 100 and 0; it runs none of them;
+                      --diagnose-file takes the output of diagnose --json for the same environment: only its receipts say what was observed;
+                      --no-llm scores with the rules alone, whatever backend config/option-eval.json names
   memory [show|brief|decisions|incidents|incident|flag|curate|accept|dismiss|lint|decision|supersede|agent|notes|recall|reindex|dream] [--memory memory]
   memory brief --env <env> [--max-tokens 800] [--all-envs] [--unframed] [--json]   reads local memory only; historical context, not a live cluster read
   memory recall --env <env> "<query>" [--type incident,decision,note,ack,action,journal] [--since <90d|24h|ISO>] [--limit 1-200] [--all-envs] [--unframed] [--json] [--now <ISO>]
@@ -1101,6 +1215,11 @@ Real routes stay in config/clusters.json and config/schedules.json.
       summary: `propose ${result.word}`,
     });
     process.exitCode = result.exitCode;
+    return;
+  }
+
+  if (cmd === "options") {
+    await runOptions(flags, positionals);
     return;
   }
 

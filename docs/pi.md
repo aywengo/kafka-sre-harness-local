@@ -57,6 +57,81 @@ A read is 0% NONE and a refused call is 100% CRITICAL. Solves is capped by the r
 
 The scorer makes no network call by default. A caller that loads the extension can pass `optionScorer` to use a model as well, and `requiredCollectors`, `observedCollectors` and `findings` to say what the session knows. A model can raise Risk above the floor and lower Solves below the cap, and nothing else. See [Option scorer](verifier.md#option-scorer) for the two backends and what they refuse. For a question with several options, the extension also exports `scoreAskOptions` and `formatAskChoiceList`, which rank the options and print each with its two lines.
 
+Claude Code shows the same two lines. When its `PreToolUse` hook (`scripts/claude-gate.mjs`) answers `ask`, the reason ends with `Risk:` and `Solves:`. A `deny` is unchanged, and a score that cannot be worked out is left off without changing the answer.
+
+## Several options in one question
+
+The model can put more than one way forward in front of you. It writes one block in its reply:
+
+```
+<ASK_OPTIONS>
+{
+  "question": "Lag is rising on the orders group. What next?",
+  "symptom": "ksre:symptom/consumer-lag",
+  "options": [
+    { "label": "Read the topic", "command": "kubectl --context demo -n kafka get kafkatopic orders -o yaml", "observes": ["topics"] },
+    { "label": "Restart the consumers", "command": "kubectl --context demo -n apps rollout restart deployment/orders" },
+    { "label": "Raise partitions through GitOps", "summary": "Twelve partitions on orders", "manifest_yaml": "apiVersion: kafka.strimzi.io/v1beta2\nkind: KafkaTopic\n..." }
+  ]
+}
+</ASK_OPTIONS>
+```
+
+A block holds one to five options and at most 16384 bytes. Each option has a `label` and exactly one of `command`, `manifest_yaml` and `tool` (`{ "name", "arguments" }`). `summary` and `observes` are optional, and so are `question`, `symptom` and `requiredCollectors` on the block.
+
+The extension takes the block out of the reply and puts its own card there. Nothing in the block is run, and nothing in it is taken on its word:
+
+- A command goes through the write gate and then the verifier. A manifest goes through the same decision as the `propose` command, with no file written. A tool call goes through the gate's tool rules.
+- An option that the gate answers `deny`, `redirect` or `block`, that the verifier does not pass, or that the verifier could not check when it is a change, is marked `[BLOCKED — not selectable]`. It scores Risk 100% and Solves 0%, it is ranked last, and its command is not printed.
+- The block cannot say what was observed, which gate word an option has, or that an option is read-only. A block that carries `observedCollectors`, `decisionAction`, `action`, `readOnly` or `allowRemote`, or any field that is not listed above, is refused whole and nothing is scored.
+- `observes` counts only on a read command that the gate allows and the verifier passes. On a change or a tool call it is ignored.
+- `requiredCollectors` can add to the checks the session already requires. It cannot remove one. When the block names a `symptom`, the extension asks `plan_diagnostics` for its checks. If the verifier is down or names none, the card says `Kafka SRE option check: Not scored.` with the reason, because a score with no required check would read as if every check had been made.
+- A `Risk:` or `Solves:` percentage that the model writes itself, in a label or anywhere in the reply, is replaced by `Option score not computed by the harness.`
+
+The card looks like this:
+
+```
+Kafka SRE option check: 2 options checked by the write gate and the verifier, and scored by the harness. Nothing was run. 1 is refused and cannot be chosen.
+Question: Lag is rising on the orders group. What next?
+1. Read the topic
+   Risk:   0% (NONE) — Read-only inspection; no cluster or config mutation.
+   Solves: 60% (INFO GAIN) — Observes 1 of 1 missing required read-only check(s): topics. It fixes nothing itself.
+   Gate: allow, with a verifier pass.
+   Command: kubectl --context demo -n kafka get kafkatopic orders -o yaml
+2. [BLOCKED — not selectable] Delete the topic
+   Risk:   100% (CRITICAL) — The gate refuses this option. It is not offered to run.
+   Solves: 0% (NONE) — A refused option does not run, so it resolves nothing.
+   Gate: redirect, refused. This environment's Strimzi resources are managed in Git, and the controller would revert a direct change. Do not run it here (ksre:ownership-invariant/R3). Change a pull request in the GitOps repository reconciled by argocd instead.
+```
+
+Choosing an option does not run it. A caller that loads the extension with `interactiveSelect: true` gets a menu (`ctx.ui.select`) of the options that can be chosen, and the choice is sent to the model as one follow-up message. The command or tool call the model then makes goes through the gate and the verifier again, with its own confirmation. A blocked option is never in the menu.
+
+### `config/option-eval.json`
+
+Scoring uses the rules alone until you say otherwise. To choose a backend, copy `config/option-eval.example.json` to `config/option-eval.json`, which git ignores:
+
+| Key | Meaning |
+| --- | --- |
+| `enabled` | Required. `false` turns the `Risk:` and `Solves:` lines and the option card off. The gate and the verifier are unaffected |
+| `backend` | `deterministic` (the default), `local-logprobs` or `jev` |
+| `timeoutMs` | The budget of one backend request, 50 to 15000 ms. The default is 1500 |
+| `baseUrl`, `model` | The backend's endpoint and model. `local-logprobs` needs both. `jev` defaults to `https://api.typesafe.ai/v1/systemone` and `jev-latest` |
+| `allowRemote` | Must be `true` for `jev`, and for `local-logprobs` on a host that is not loopback |
+| `apiKeyEnv` | The name of the environment variable that holds the backend's key. `jev` needs it |
+
+The file holds the name of a variable and never a key: an `apiKey` field, or any key not in the table, is refused, and the error does not quote the file. The CLI reads the named variable from `.env` as well as from the process environment. Pi and the Claude Code hook read it from the process environment only. A file that cannot be read falls back to the rules alone in Pi and in the hook, and stops the `options` command with an error.
+
+### The options command
+
+```bash
+node src/cli.mjs options --cluster demo --file options.json --no-llm
+node src/cli.mjs options --cluster demo --file options.json --diagnose-file diagnose.json --json
+```
+
+`options` gives the same check without Pi. The file holds the JSON object of a block, without the tags, and at most 65536 bytes. `--cluster` is required, and a manifest option is checked as a proposal for that environment. The command prints the card, or the same data with `--json`, and runs nothing. It writes no memory, no audit line and no file.
+
+What was observed comes from one place only: `--diagnose-file`, the saved output of `diagnose --json` for the same environment. Each receipt in it is recomputed, and a file for another environment, or one with a receipt that does not hold, is refused. Without the flag nothing counts as observed. `--no-llm` scores with the rules alone, whatever backend the config names. When the file names a `symptom` and no `requiredCollectors`, the command asks `plan_diagnostics`, and exits 1 with `The options were not scored.` and the reason when the verifier does not answer. It also exits 1 when the config says `"enabled": false`.
+
 ## Guarded diagnostic chains
 
 Off by default. Start Pi with `KAFKA_SRE_PI_DIAGNOSTIC_PLAN=1` to turn it on. The variable is read by `.pi/extensions/write-gate.js`, and only the value `1` counts.
