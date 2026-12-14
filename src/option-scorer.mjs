@@ -717,23 +717,57 @@ function validUrl(raw) {
 
 // Whether the raw option or context holds anything shaped like a credential. Looked at before
 // scrubbing, so a secret is a reason to send nothing, not something to send redacted.
+//
+// The option and the context are looked at whole, so a sensitive property name at the top level
+// counts, and so does one at any depth. What cannot be looked at in full is treated as holding a
+// credential: a structure deeper than MAX_CREDENTIAL_DEPTH or larger than MAX_CREDENTIAL_NODES,
+// a structure that holds itself, a value that is not plain data (a function, a Date, a Map, a
+// class instance), a symbol key, or a getter that throws.
+const MAX_CREDENTIAL_DEPTH = 16;
+const MAX_CREDENTIAL_NODES = 2000;
+
+function credentialText(text) {
+  return holdsCredentialFlag(text) || scrubText(text) !== text;
+}
+
+function plainData(value) {
+  const proto = Object.getPrototypeOf(value);
+  return proto === Object.prototype || proto === null;
+}
+
 function credentialIn(option, context) {
-  const strings = [];
-  const walk = (value, depth = 0) => {
-    if (typeof value === "string") strings.push(value);
-    else if (Array.isArray(value) && depth < 6) for (const item of value) walk(item, depth + 1);
-    else if (plain(value) && depth < 6) for (const item of Object.values(value)) walk(item, depth + 1);
+  const seen = new WeakSet();
+  let nodes = 0;
+  // True when the value holds a credential shape or could not be inspected in full.
+  const unsafe = (value, depth) => {
+    if (value === null || value === undefined) return false;
+    const type = typeof value;
+    if (type === "string") return credentialText(value);
+    if (type === "number" || type === "boolean" || type === "bigint") return false;
+    if (type === "symbol") return credentialText(value.description ?? "");
+    if (type !== "object") return true;
+    if (seen.has(value)) return false;
+    seen.add(value);
+    nodes += 1;
+    if (nodes > MAX_CREDENTIAL_NODES || depth > MAX_CREDENTIAL_DEPTH) return true;
+    const list = Array.isArray(value);
+    if (!list && !plainData(value)) return true;
+    if (Object.getOwnPropertySymbols(value).length > 0) return true;
+    if (!list && holdsCredential(value)) return true;
+    const keys = Object.keys(value);
+    if (keys.length > 0 && depth >= MAX_CREDENTIAL_DEPTH) return true;
+    for (const key of keys) {
+      if (!list && credentialText(key)) return true;
+      if (unsafe(value[key], depth + 1)) return true;
+    }
+    return false;
   };
-  // Every field of the option and of the context, the kind and the label included: whatever
-  // could reach the text a backend is sent is looked at, and so is everything beside it.
-  const raw = [...Object.values(option), ...Object.values(plain(context) ? context : {})];
   try {
-    if (raw.some((value) => holdsCredential(value))) return true;
+    if (holdsCredential(option) || holdsCredential(context)) return true;
+    return unsafe(option, 0) || unsafe(context, 0);
   } catch {
     return true;
   }
-  walk(raw);
-  return strings.some((text) => holdsCredentialFlag(text) || scrubText(text) !== text);
 }
 
 async function askBackend(backend, option, context, scorerOptions, risk, solves) {

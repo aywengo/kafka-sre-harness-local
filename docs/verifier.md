@@ -291,7 +291,7 @@ A backend's answer is folded in one way only: Risk becomes the higher of the flo
 
 What is refused before any call, with the rules' numbers used instead:
 
-- An option or a context that holds a credential shape (`holdsCredential`, `holdsCredentialFlag`, or anything `scrubText` would change) in any field, the option's `kind` and `label` included. Nothing is sent, not even redacted.
+- An option or a context that holds a credential shape (`holdsCredential`, `holdsCredentialFlag`, or anything `scrubText` would change) in any field, the option's `kind` and `label` included. Property names are checked like values, at the top level and at any depth. An option or a context that cannot be read in full (deeper than 16 levels, more than 2000 objects and lists, a structure that holds itself, a value that is not plain data, a getter that throws) counts as holding one. Nothing is sent, not even redacted.
 - `jev` without `allowRemote: true`, and `jev` in a private session (`private: true` on the context or the options), whatever else is set.
 - `local-logprobs` on a URL that is not loopback, unless `allowRemote: true`, and never in a private session.
 - A backend with no `baseUrl`. The module holds no default host.

@@ -644,6 +644,54 @@ test("jev and local-logprobs send nothing when the option or the context holds a
   assert.equal(remote.calls.length + local.calls.length, 0, "a credential is never sent, not even redacted");
 });
 
+test("a top-level sensitive name, a deep flag and a structure too deep to inspect are all refused before a call", async () => {
+  const nest = (depth, leaf) => {
+    let value = leaf;
+    for (let level = 0; level < depth; level += 1) value = level % 2 === 0 ? { next: value } : [value];
+    return value;
+  };
+  const chain = (depth, leaf) => {
+    let value = leaf;
+    for (let level = 0; level < depth; level += 1) value = { next: value };
+    return value;
+  };
+  const loop = { name: "x" };
+  loop.self = loop;
+  const wide = Array.from({ length: 2100 }, (_, index) => ({ index }));
+  const cases = {
+    "short value under a sensitive name on the option": [{ decisionAction: "ask", command: DELETE_POD, [SECRET_WORD]: "short" }, {}],
+    "short value under a sensitive name on the context": [{ decisionAction: "ask", command: DELETE_POD }, { [SECRET_WORD]: "short" }],
+    "sensitive name nested in the option": [{ decisionAction: "ask", command: DELETE_POD, note: nest(8, { [SECRET_WORD]: "short" }) }, {}],
+    "flag-only string at depth 8 of the option": [{ decisionAction: "ask", command: DELETE_POD, note: nest(8, `cmd ${TOKEN_FLAG} short`) }, {}],
+    "flag-only string at depth 8 of the context": [{ decisionAction: "ask", command: DELETE_POD }, { notes: nest(8, `cmd ${TOKEN_FLAG} short`) }],
+    "flag-only property name": [{ decisionAction: "ask", command: DELETE_POD, note: { [`cmd ${TOKEN_FLAG} short`]: 1 } }, {}],
+    "depth 20 with a benign leaf on the option": [{ decisionAction: "ask", command: DELETE_POD, note: chain(20, "ok") }, {}],
+    "depth 20 with a benign leaf on the context": [{ decisionAction: "ask", command: DELETE_POD }, { notes: chain(20, "ok") }],
+    "more nodes than can be inspected": [{ decisionAction: "ask", command: DELETE_POD, note: wide }, {}],
+    "a value that is not plain data": [{ decisionAction: "ask", command: DELETE_POD, note: new Map([["a", "b"]]) }, {}],
+    "a structure that holds itself": [{ decisionAction: "ask", command: DELETE_POD, note: loop }, {}],
+    "a function":[{ decisionAction: "ask", command: DELETE_POD }, { notes: () => "ok" }],
+    "a getter that throws": [{ decisionAction: "ask", command: DELETE_POD, note: { get boom() { throw new Error("no"); } } }, {}],
+  };
+  const remote = jevStub(() => 0.5);
+  const local = logprobStub(() => 0.5);
+  for (const [name, [option, context]] of Object.entries(cases)) {
+    const viaJev = await scoreAskOption(option, context, { backend: "jev", allowRemote: true, baseUrl: REMOTE, fetchImpl: remote.fetchImpl });
+    assert.deepEqual([viaJev.backendUsed, viaJev.reason], [false, "refused-credential"], `jev: ${name}`);
+    const viaLocal = await scoreAskOption(option, context, { backend: "local-logprobs", baseUrl: LOCAL, fetchImpl: local.fetchImpl });
+    assert.deepEqual([viaLocal.backendUsed, viaLocal.reason], [false, "refused-credential"], `local-logprobs: ${name}`);
+  }
+  assert.equal(remote.calls.length + local.calls.length, 0, "nothing uninspected is ever sent");
+
+  // Plain data inside the limits is still asked about: a depth of 12, a wide list, a shared node.
+  const shared = { name: "x" };
+  const fine = { decisionAction: "ask", command: DELETE_POD, note: chain(12, "ok"), first: shared, second: shared, list:Array.from({ length: 300 }, (_, index) => index) };
+  const asked = await scoreAskOption(fine, { notes: [null, 1, true, 2n] }, { backend: "jev", allowRemote: true, baseUrl: REMOTE, fetchImpl: remote.fetchImpl });
+  assert.notEqual(asked.reason, "refused-credential");
+  assert.equal(asked.backendUsed, true);
+  assert.equal(remote.calls.length, 2, "a clean option still reaches the backend");
+});
+
 test("jev scores a clean option that is not private, and what it is sent is scrubbed and holds no manifest text", async () => {
   const stub = jevStub((id) => ({ data_loss: 0.2, irreversible: 0.3, availability: 0.9, roll: 1, targets_cause: 0.9, evidence_supports: 0.6, sufficient: 0.3 })[id]);
   const manifest = topic(6, { note: "UNIQUE-MANIFEST-7731" });

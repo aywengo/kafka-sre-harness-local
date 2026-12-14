@@ -148,7 +148,8 @@ The Risk and Solves lines of `src/option-scorer.mjs` (see [Option scorer](verifi
 - A refusal in any of the three action fields is 100%, whatever the other fields say. An option that carries more than one operation is 65% or more, and 100% when one of them is blocked.
 - A command is 0% only on positive evidence from the gate's policy. `readOnly: true` on `ls -la`, or on an option with an `ask` word and no operation, is 35%, and a command that is not text is 65%.
 - A backend that answers 307 is not followed, for `local-logprobs` and for `jev`: a second listener on `127.0.0.1` that the redirect points at gets 0 requests, the reason is `backend-redirect`, and the rules' numbers are returned.
-- A credential shape in the option's `kind` or `label`, or in any other field of the option or the context, is `refused-credential` with 0 calls.
+- A credential shape in the option's `kind` or `label`, or in any other field of the option or the context, is `refused-credential` with 0 calls. The option and the context are read whole, so a sensitive property name at the top level counts even with a short value, and so does a flag or a name at any depth.
+- An option or a context that cannot be read in full is `refused-credential` with 0 calls too: one nested deeper than 16 levels, one with more than 2000 objects and lists, one that holds itself, one with a value that is not plain data (a function, a Date, a Map, a class instance), or one with a getter that throws.
 
 ## The four assertions
 
