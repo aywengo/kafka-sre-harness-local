@@ -259,6 +259,11 @@ function commandFloor(option) {
 
 // Whether a value, read as a tree, has more members than the limit. classifyTool walks a tool's
 // arguments path by path, so arguments that share one object many times are not given to it.
+//
+// True also for arguments that are not plain data read in full: a function, a value that is not
+// a plain object or a list, a symbol key, a getter, a setter, or a property that is not
+// enumerable. Every member is read from its descriptor, so no getter is called and nothing the
+// classifier would not see is passed by. The count is checked before the members are queued.
 const MAX_TOOL_INPUT_MEMBERS = 20000;
 
 function tooLargeAsTree(value) {
@@ -268,20 +273,37 @@ function tooLargeAsTree(value) {
     const next = pending.pop();
     visited += 1;
     if (visited > MAX_TOOL_INPUT_MEMBERS) return true;
-    if (next && typeof next === "object") for (const member of Object.values(next)) pending.push(member);
+    if (typeof next === "function") return true;
+    if (next === null || typeof next !== "object") continue;
+    const list = Array.isArray(next);
+    if (!list && !plainData(next)) return true;
+    const keys = Reflect.ownKeys(next);
+    if (visited + pending.length + keys.length > MAX_TOOL_INPUT_MEMBERS) return true;
+    for (const key of keys) {
+      if (typeof key !== "string") return true;
+      const d = Object.getOwnPropertyDescriptor(next, key);
+      if (!d || d.get !== undefined || d.set !== undefined || !Object.hasOwn(d, "value")) return true;
+      if (list && key === "length") continue;
+      if (!d.enumerable || (list && !/^(?:0|[1-9]\d*)$/.test(key))) return true;
+      pending.push(d.value);
+    }
   }
   return false;
 }
+
+// A tool call the gate's policy cannot classify is refused, not guessed at: its arguments may be
+// the ones the policy blocks.
+const UNCLASSIFIED = () => floor(100, "The tool call could not be classified in full, so it is refused.", { hardBlocked: true });
 
 function toolFloor(option) {
   const toolName = option.toolName;
   if (typeof toolName === "string" && toolName.startsWith("mcp__")) {
     let verdict;
     try {
-      if (tooLargeAsTree(option.input)) return floor(65, "The tool call could not be classified, so it is treated as destructive.");
+      if (tooLargeAsTree(option.input)) return UNCLASSIFIED();
       verdict = classifyTool(toolName, option.input);
     } catch {
-      return floor(65, "The tool call could not be classified, so it is treated as destructive.");
+      return UNCLASSIFIED();
     }
     if (verdict.kind === "block") return BLOCKED();
     if (verdict.kind === "read") return READ_ONLY();
@@ -412,11 +434,12 @@ function actionWords(option, context) {
 // command, a tool) is classified, the highest floor counts, and an option that carries more than
 // one is ambiguous and scored at 65% or more. A caller's word that the option is a read counts
 // only when the option carries no operation at all. unread says that part of the option could
-// not be read: then it is not a read and not under 65%, whatever the part that was read says.
+// not be read: then it is refused, whatever the part that was read says, because the missing
+// part may be the one the gate blocks.
 export function deterministicRiskFloor(option, context = {}, unread = false) {
   const found = ruleFloor(option, context);
   if (unread !== true || found.hardBlocked) return found;
-  return found.hardReadOnly || found.floorPercent < 65 ? floor(65, "The option could not be read in full, so it is scored conservatively.") : found;
+  return floor(100, "The option could not be read in full, so it is refused.", { hardBlocked: true });
 }
 
 function ruleFloor(option, context) {
@@ -779,8 +802,8 @@ function put(target, name, value) {
 // One walk gives { option, context, clean, lossy }. option and context are the copies. clean says
 // that all of it was read and none of it is shaped like a credential: only then is a backend
 // asked. lossy says that a part could not be read and was left out of the copy. The rules then
-// read what is left, and the risk is not allowed to be low, because the missing part may be the
-// part that matters.
+// read what is left and refuse the option, because the missing part may be the part that
+// matters.
 function plainSnapshot(option, context) {
   const above = new WeakSet();
   const memo = new WeakMap();

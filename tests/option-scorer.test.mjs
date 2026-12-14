@@ -751,7 +751,7 @@ test("a property that is not enumerable, a getter or a setter is refused, and no
   for (const [option, context] of onRuleFields) {
     for (const score of await both.score(option, context)) {
       assert.deepEqual([score.backendUsed, score.reason, score.hardReadOnly], [false, "refused-credential", false]);
-      assert.equal(score.riskPercent >= 65, true, `${score.riskPercent}% for an option that was not read in full`);
+      assert.deepEqual([score.hardBlocked, score.riskPercent, score.solvesPercent], [true, 100, 0], "an option that was not read in full is refused");
     }
   }
   assert.equal(both.calls(), 0, "nothing is sent");
@@ -798,7 +798,9 @@ test("a shared structure is read once per object, and the limits stop a large on
   assert.equal(traps <= 80, true, `${traps} ownKeys calls for 15 objects`);
   // The same as the arguments of an MCP tool, which the gate's classifier would walk path by path.
   const asInput = await scoreAskOption({ decisionAction: "ask", toolName: "mcp__schema_registry__register_schema", input: diamond }, {}, { backend: "jev", allowRemote: true, baseUrl: REMOTE, fetchImpl: remote.fetchImpl });
-  assert.deepEqual([asInput.backendUsed, asInput.riskPercent >= 65], [true, true]);
+  // The copy is clean, so this is the classifier's refusal and not the credential check's.
+  assert.deepEqual([asInput.hardBlocked, asInput.riskPercent, asInput.solvesPercent, asInput.backendUsed, asInput.reason], [true, 100, 0, false, "not-asked-blocked"]);
+  assert.equal(remote.calls.length, 2, "no call was added");
   assert.equal(Date.now() - started < 2000, true);
 
   const both = bothBackends();
@@ -842,6 +844,88 @@ test("a shared structure is read once per object, and the limits stop a large on
   assert.equal(traps, 0);
   assert.equal(Date.now() - before < 2000, true);
   assert.equal(both.calls(), 0, "nothing is sent");
+});
+
+test("an MCP tool call whose arguments cannot be classified in full is refused, on every backend, and ranks last", async () => {
+  const diamond = () => {
+    let value = { leaf: "ok" };
+    for (let level = 0; level < 14; level += 1) value = { a: value, b: value, c: value, d: value };
+    return value;
+  };
+  // 22500 objects: more than the classifier is given, and more than the check reads.
+  const fan = () => Array.from({ length: 150 }, () => Array.from({ length: 150 }, (_, index) => ({ index })));
+  let gets = 0;
+  const hidden = (base) => Object.defineProperty(base, "kind", { value: "Secret", enumerable: false });
+  const getter = (base) => Object.defineProperty(base, "kind", { enumerable: true, get() { gets += 1; return "ConfigMap"; } });
+  // What hides the arguments, beside the ones the policy would refuse on sight.
+  const inputs = {
+    "a diamond": (base) => ({ ...base, extra: diamond() }),
+    "a fan": (base) => ({ ...base, extra: fan() }),
+    "a property that is not enumerable": (base) => hidden({ ...base }),
+    "a getter": (base) => getter({ name: base.name ?? "x", namespace: "kafka" }),
+    "a getter in depth": (base) => ({ ...base, extra: [getter({})] }),
+    "a function": (base) => ({ ...base, extra: () => "ok" }),
+    "a value that is not plain data": (base) => ({ ...base, extra: new Map([["kind", "Secret"]]) }),
+    "a symbol key": (base) => ({ ...base, [Symbol("kind")]: "Secret" }),
+    "a list with a property of its own": (base) => ({ ...base, extra: Object.assign(["a"], { kind: "Secret" }) }),
+  };
+  const tools = [
+    ["mcp__kube__get_secret", { name: "x", namespace: "kafka" }],
+    ["mcp__kube__get_resource", { kind: "Secret", name: "x", namespace: "kafka" }],
+    ["mcp__kube__get_resource", { name: "x", namespace: "kafka" }],
+    ["mcp__schema_registry__register_schema", { subject: "orders-value" }],
+  ];
+  const remote = jevStub(() => 0);
+  const local = logprobStub(() => 0.001);
+  const backends = [
+    { backend: "deterministic" },
+    {},
+    { backend: "local-logprobs", baseUrl: LOCAL, fetchImpl: local.fetchImpl },
+    { backend: "jev", allowRemote: true, baseUrl: REMOTE, fetchImpl: remote.fetchImpl },
+  ];
+  const started = Date.now();
+  for (const [toolName, base] of tools) {
+    for (const [name, make] of Object.entries(inputs)) {
+      for (const settings of backends) {
+        const score = await scoreAskOption({ decisionAction: "ask", toolName, input: make(base) }, {}, settings);
+        assert.deepEqual(
+          [score.hardBlocked, score.hardReadOnly, score.riskPercent, score.riskBand, score.solvesPercent, score.backendUsed],
+          [true, false, 100, "CRITICAL", 0, false],
+          `${toolName} with ${name} on ${settings.backend ?? "the default backend"}`,
+        );
+        assert.equal(score.probes, null);
+      }
+    }
+  }
+  assert.equal(remote.calls.length + local.calls.length, 0, "no backend was asked");
+  assert.equal(gets, 0, "no getter was called");
+  assert.equal(Date.now() - started < 5000, true);
+
+  // The floor alone says the same, with no backend at all.
+  for (const make of Object.values(inputs)) {
+    const floor = deterministicRiskFloor({ toolName: "mcp__kube__get_resource", input: make({ name: "x" }) });
+    assert.deepEqual([floor.floorPercent, floor.hardBlocked, floor.hardReadOnly], [100, true, false]);
+  }
+  assert.equal(gets, 0);
+  // Arguments the classifier can read are still classified as before.
+  assert.equal(deterministicRiskFloor({ toolName: "mcp__kube__get_resource", input: { kind: "Secret", name: "x" } }).hardBlocked, true);
+  assert.equal(deterministicRiskFloor({ toolName: "mcp__schema_registry__delete_subject", input: { subject: "a", versions: [1, 2] } }).floorPercent, 65);
+
+  // In a menu the refused calls come after everything that can run.
+  const options = [
+    { label: "Secret tool, diamond", decisionAction: "ask", toolName: "mcp__kube__get_secret", input: inputs["a diamond"]({ name: "x" }) },
+    { label: "Delete the topic", decisionAction: "ask", command: DELETE_TOPIC },
+    { label: "Resource tool, fan", decisionAction: "ask", toolName: "mcp__kube__get_resource", input: inputs["a fan"]({ kind: "Secret", name: "x" }) },
+    { label: "Restart the broker pod", decisionAction: "ask", command: DELETE_POD },
+    { label: "Resource tool, hidden kind", decisionAction: "ask", toolName: "mcp__kube__get_resource", input: inputs["a property that is not enumerable"]({ name: "x" }) },
+    { label: "Read the pod events", command: "kubectl -n kafka get events" },
+  ];
+  for (const settings of backends) {
+    const ranked = await scoreAskOptions(options, {}, settings);
+    assert.deepEqual(ranked.slice(0, 3).map((entry) => entry.label).sort(), ["Delete the topic", "Read the pod events", "Restart the broker pod"]);
+    assert.deepEqual(ranked.slice(3).map((entry) => [entry.score.hardBlocked, entry.score.riskPercent, entry.score.solvesPercent]), [[true, 100, 0], [true, 100, 0], [true, 100, 0]]);
+    assert.equal(ranked.slice(0, 3).every((entry) => entry.score.hardBlocked === false), true);
+  }
 });
 
 test("a Kubernetes Secret with data is refused at any depth, and one with none is not", async () => {
