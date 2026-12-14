@@ -268,6 +268,38 @@ A warning stays a warning. A judge that cannot answer (unreachable, too slow, an
 
 The command hooks (Claude Code, Pi, the OpenCode shims) and `gate` never call the judge, and no existing flow does. The one caller is the GitOps proposal mode (`node src/cli.mjs propose`, see [GitOps proposals](gitops.md)), which uses `applyJudgeToGate` and `judgeAuditFields` and sends the judge validated fields only.
 
+## Option scorer
+
+`src/option-scorer.mjs` gives an option an operator is asked about two numbers: Risk, how much damage it can do if it is wrong, and Solves, how likely it is to resolve the active finding given the evidence. It is not the verifier and not the risk judge. It never calls the verifier, it never changes a gate word, and it writes nothing to the audit log. Pi adds its two lines to a confirmation (see [Risk and Solves on a question](pi.md#risk-and-solves-on-a-question)). `decideProposal` in `src/gitops.mjs` adds them to a proposal only when its caller passes `optionScorer`; the `propose` command has no flag for it yet, so its output is unchanged.
+
+The rules set a floor under Risk and a ceiling over Solves:
+
+- A verified read is 0% and a `deny`, `redirect` or `block` is 100%. Neither can be moved.
+- A GitOps proposal starts at 20%, because it goes through review. It rises with what the manifest holds: 25% to 35% for a Strimzi edit, more partitions, a retention change or a memory or CPU change, 60% for a lower replication factor or `min.insync.replicas` (or one set to 1) or a scale-down, 80% for a removed topic, cluster or connector, a smaller volume, or replicas set to 0, and 90% for `unclean.leader.election.enable` set to `true`. When a base file is given, only what changed counts.
+- With `R` required read-only checks and `O` of them observed, a change scores at most `round(35 + 65 * O / R)` on Solves. A refused option scores 0. A read is `INFO GAIN`, capped at 90.
+
+Three backends, chosen by `backend`:
+
+| Backend | What it does |
+| --- | --- |
+| `deterministic` (the default) | The rules only. No network call |
+| `local-logprobs` | Asks an OpenAI-compatible `/chat/completions` endpoint seven Yes or No questions, one call each, with `max_tokens: 1`, `temperature: 0`, `logprobs: true` and `top_logprobs: 5`. The probability of Yes is read from the first token's top logprobs. No prose is generated or read |
+| `jev` | Posts the same seven questions to a remote System-1 adapter at `<baseUrl>/noul/probes` and reads a probability for each |
+
+A backend's answer is folded in one way only: Risk becomes the higher of the floor and the model's number, and Solves the lower of the ceiling and the model's number. A model that says a topic delete is harmless still gets 85%, and one that is sure of a fix with no check observed still gets 35%.
+
+What is refused before any call, with the rules' numbers used instead:
+
+- An option or a context that holds a credential shape (`holdsCredential`, `holdsCredentialFlag`, or anything `scrubText` would change). Nothing is sent, not even redacted.
+- `jev` without `allowRemote: true`, and `jev` in a private session (`private: true` on the context or the options), whatever else is set.
+- `local-logprobs` on a URL that is not loopback, unless `allowRemote: true`, and never in a private session.
+- A backend with no `baseUrl`. The module holds no default host.
+- A refused option. It is scored from its word alone.
+
+A call that fails, times out (`timeoutMs`, default 2000), answers with a status that is not 2xx, or holds no Yes or No logprob falls back to the rules, and the score says why in `reason`. What a backend is sent is the kind, the scrubbed command or tool name, the summary, the target kinds and names, the rule floor, the finding lines and the count of observed checks. It is never sent a manifest, a base file, a diff or a tool's arguments.
+
+The Jev request and reply shape (`{ subject, probes }` and `{ scores }` or `{ probes: [{ id, p_yes }] }`) is this module's own adapter contract. It has only been run against a stub.
+
 ## Evidence labels
 
 A report sorts what it says under four labels:

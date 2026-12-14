@@ -32,6 +32,31 @@ Stock `pi-rpc-web` on its own does none of this, so do not start it with `pi --r
 
 The dashboard has no chat of its own. Pi is the only conversational surface.
 
+## Risk and Solves on a question
+
+When the gate asks you to confirm a call, the question ends with two lines from `src/option-scorer.mjs`:
+
+```
+Risk:   45% (MEDIUM) — Deletes one pod; its controller starts a new one.
+Solves: 35% (UNCERTAIN) — Missing required read-only check(s): pods. No active finding was given, so the fit is unknown.
+```
+
+Risk is how much damage the call can do if it is the wrong one. Solves is how likely it is to resolve the active finding, given what was observed. Each number comes with a band and one sentence that says where it came from. The lines are added to the question only. They never change the gate's answer, and a call that is refused, or that has no UI to ask, shows its reason as before.
+
+Both numbers are bounded by rules, with no model involved:
+
+| Call | Risk floor |
+| --- | --- |
+| `annotate`, `label`, or a scale-up when the caller gives the current count | 25% LOW |
+| `edit`, `write`, or a tool the gate does not know | 35% MEDIUM |
+| `rollout restart`, deleting one pod, an MCP write tool, a scale to a non-zero count whose direction is not known | 45% MEDIUM |
+| A scale to zero, `apply`, `patch`, `helm upgrade` or `rollback`, `kafka-configs --alter`, an MCP tool that deletes or resets | 65% HIGH |
+| Deleting a Kafka, Strimzi or stateful resource, `kafka-topics --delete`, `helm uninstall` | 85% CRITICAL |
+
+A read is 0% NONE and a refused call is 100% CRITICAL. Solves is capped by the read-only checks a diagnostic plan asked for: with `R` required and `O` observed, a change can score at most `round(35 + 65 * O / R)`, so none observed is 35% at most. A change aimed at another subsystem than the active finding scores 15% or less. A read scores `INFO GAIN`: it fixes nothing, and its number says how many of the missing checks it would bring.
+
+The scorer makes no network call by default. A caller that loads the extension can pass `optionScorer` to use a model as well, and `requiredCollectors`, `observedCollectors` and `findings` to say what the session knows. A model can raise Risk above the floor and lower Solves below the cap, and nothing else. See [Option scorer](verifier.md#option-scorer) for the two backends and what they refuse. For a question with several options, the extension also exports `scoreAskOptions` and `formatAskChoiceList`, which rank the options and print each with its two lines.
+
 ## Guarded diagnostic chains
 
 Off by default. Start Pi with `KAFKA_SRE_PI_DIAGNOSTIC_PLAN=1` to turn it on. The variable is read by `.pi/extensions/write-gate.js`, and only the value `1` counts.

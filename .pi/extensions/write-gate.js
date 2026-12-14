@@ -7,6 +7,7 @@ import { enforceShell, enforceTool, listEnvironments } from "../../src/environme
 import { verifyGatedCommand } from "../../src/verifier-execution.mjs";
 import { appendAction } from "../../src/memory.mjs";
 import { appendSessionTrace, resolveTraceDir, traceEnvironmentFor } from "../../src/memory-traces.mjs";
+import { formatAskChoiceList, formatAskOptionScore, scoreAskOption, scoreAskOptions } from "../../src/option-scorer.mjs";
 import { reviewVisibleText } from "../../src/verifier-proposals.mjs";
 import { freshRepairState, nextRepairStep, pendingRepairBanner, resolveMaxRetries, reviewFailureBanner, verificationRecord, verificationSummary } from "../../src/verifier-repair.mjs";
 
@@ -56,11 +57,26 @@ function fileChange(toolName, input) {
 // (and is refused when there is no UI), anything else is refused with the reason.
 // operator is what the audit record says about the question: approved or rejected
 // when the operator answered it, not-asked otherwise.
-async function verdict(decision, ctx) {
+// asked is what the question is about: { kind, command, toolName, input }, with
+// the session's options. The Risk and Solves lines are added to the question
+// only. They never change the decision, and a scorer that fails adds nothing.
+async function verdict(decision, ctx, asked = {}) {
   if (decision.action === "allow") return { proceed: true, operator: "not-asked" };
   if (decision.action === "ask" && ctx?.hasUI && ctx.ui?.confirm) {
     const title = decision.title ?? (decision.environment ? `Write on ${decision.environment}` : "Kafka write");
-    const ok = await ctx.ui.confirm(title, decision.reason);
+    let question = decision.reason;
+    try {
+      const options = asked.options ?? {};
+      const score = await scoreAskOption(
+        { kind: asked.kind, command: asked.command, toolName: asked.toolName, input: asked.input, reason: decision.reason, environment: decision.environment },
+        { private: Boolean(options.private), requiredCollectors: options.requiredCollectors, observedCollectors: options.observedCollectors, findings: options.findings },
+        options.optionScorer,
+      );
+      question = `${decision.reason}\n\n${formatAskOptionScore(score)}`;
+    } catch {
+      // Not scored. The question is asked as it always was.
+    }
+    const ok = await ctx.ui.confirm(title, question);
     if (ok) return { proceed: true, operator: "approved" };
     return { proceed: false, reason: "Blocked by the operator.", operator: "rejected" };
   }
@@ -81,6 +97,10 @@ function auditRequest(toolName, input, command) {
     return { kind, hash: null, mcp };
   }
 }
+
+// For a caller that offers several options in one question: each option scored
+// and ranked, and the menu text with Risk and Solves under each label.
+export { formatAskChoiceList, scoreAskOptions, scoreAskOptions as scoreAskChoices };
 
 function cancelled(reason) {
   return {
@@ -277,8 +297,15 @@ export default function writeGate(pi, options = {}) {
     } else {
       decision = fileChange(event.toolName, event.input);
     }
-    const result = await verdict(decision, ctx);
     const request = auditRequest(event.toolName, event.input, event.input?.command);
+    const shell = request.kind === "command";
+    const result = await verdict(decision, ctx, {
+      kind: request.kind,
+      command: shell ? event.input.command : undefined,
+      toolName: shell ? undefined : event.toolName,
+      input: shell ? undefined : event.input,
+      options,
+    });
     await record(request, {
       original: checked?.original ?? decision,
       final: decision,
@@ -306,7 +333,7 @@ export default function writeGate(pi, options = {}) {
     }
     const environments = Array.isArray(loaded) ? loaded : null;
     const checked = await withVerifier(enforceShell(event.command, environments, { now: now() }), event.command);
-    const result = await verdict(checked.decision, ctx);
+    const result = await verdict(checked.decision, ctx, { kind: "command", command: event.command, options });
     const request = auditRequest("user_bash", null, event.command);
     await record(request, {
       original: checked.original,

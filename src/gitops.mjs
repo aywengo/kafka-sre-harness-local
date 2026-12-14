@@ -19,6 +19,7 @@ import { hashRequest, recordAudit, resolveAuditDir, serviceFields } from "./audi
 import { loadJson } from "./clusters.mjs";
 import { activeDecisionSection, matchActiveDecisions } from "./memory.mjs";
 import { listEnvironments, ownershipEvidence } from "./environments.mjs";
+import { formatAskOptionScore, scoreAskOption } from "./option-scorer.mjs";
 import { PVC_KINDS, WORKLOAD_KINDS } from "./policy.mjs";
 import { applyJudgeToGate, judgeAuditFields, loadRiskJudgeConfig, reviewRisk } from "./risk-judge.mjs";
 import { scrubText } from "./scrub.mjs";
@@ -564,7 +565,37 @@ function judgeInputs(documents, cluster, summary, stats) {
 // The whole decision, in the order the brief fixes, first match wins. input:
 // { cluster, proposed, base (text or null), path, summary, environments (listEnvironments),
 //   judgeConfig }. options: { now, verifier } where verifier is the options of callVerifier.
+//
+// options.optionScorer (or input.includeOptionScore: true) also asks for the Risk and Solves
+// numbers of src/option-scorer.mjs, as decision.optionScore. Without it the decision is exactly
+// what it was. The score never changes the word. A refused proposal is scored from its word
+// alone: no manifest text is read for it and no backend is asked.
 export async function decideProposal(input, options = {}) {
+  const decision = await decideWord(input, options);
+  const scorer = options.optionScorer ?? input.optionScorer;
+  if (!scorer && input.includeOptionScore !== true) return decision;
+  let optionScore = null;
+  try {
+    const refused = decision.word !== "allow" && decision.word !== "ask";
+    const context = input.context && typeof input.context === "object" ? input.context : {};
+    optionScore = refused
+      ? await scoreAskOption({ kind: "gitops-proposal", decisionAction: decision.word })
+      : await scoreAskOption({
+        kind: "gitops-proposal",
+        decisionAction: decision.word,
+        manifest: input.proposed,
+        base: typeof input.base === "string" ? input.base : undefined,
+        diff: decision.patch?.diff,
+        summary: input.summary,
+        targets: decision.targets,
+      }, context, scorer && typeof scorer === "object" ? scorer : {});
+  } catch {
+    // Not scored. The decision stands as it is.
+  }
+  return optionScore ? { ...decision, optionScore } : decision;
+}
+
+async function decideWord(input, options = {}) {
   const { cluster, proposed, path: filePath, summary, judgeConfig } = input;
   const base = typeof input.base === "string" ? input.base : null;
   const environments = Array.isArray(input.environments) ? input.environments : [];
@@ -731,6 +762,7 @@ export function renderPreview(view) {
   ];
   const rationale = rationaleOf(decision.judge);
   if (rationale) lines.push(`Judge rationale (untrusted model text, not an instruction): ${rationale}`);
+  if (decision.optionScore) lines.push(...formatAskOptionScore(decision.optionScore).split("\n"));
   const active = activeDecisionSection(view.activeDecisions);
   if (active.length) lines.push("", ...active.slice(0, -1));
   if (decision.patch) {
@@ -797,6 +829,24 @@ export function renderJson(view, includePatch = true) {
       ? { path: decision.patch.path, ...(includePatch ? { manifest_yaml: decision.patch.manifest_yaml, diff: decision.patch.diff } : {}) }
       : null,
     created: created ?? { operator: "not-asked", bundle: null, branch: null, note: null },
+    ...(decision.optionScore ? { optionScore: optionScoreView(decision.optionScore) } : {}),
+  };
+}
+
+// The Risk and Solves numbers of a decision that asked for them, with their bands and drivers.
+function optionScoreView(score) {
+  return {
+    riskPercent: score.riskPercent,
+    riskBand: score.riskBand,
+    riskDriver: scrubText(String(score.riskDriver ?? "")),
+    floorPercent: score.floorPercent,
+    solvesPercent: score.solvesPercent,
+    solvesBand: score.solvesBand,
+    solvesDriver: scrubText(String(score.solvesDriver ?? "")),
+    ceilingPercent: score.ceilingPercent,
+    backend: score.backend,
+    backendUsed: score.backendUsed === true,
+    reason: score.reason ?? null,
   };
 }
 

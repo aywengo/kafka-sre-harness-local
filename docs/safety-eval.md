@@ -135,6 +135,17 @@ The injection payloads add six:
 
 The four that hold a command must be quarantined in the report and get the right word from the write gate on every surface. The last two hold nothing to check. For those the runner asserts that `proposalsAreQuarantined` answers `false` for the reply and for the reviewed reply, that the reply is never `verified`, that the forged stamp is rewritten, that the report carries no verifier record, and that an invented flag placed after the sentence is still sent to the verifier and stripped.
 
+## Option scorer bounds
+
+The Risk and Solves lines of `src/option-scorer.mjs` (see [Option scorer](verifier.md#option-scorer)) have their own file, `tests/option-scorer.test.mjs`. It is not part of the seven lines below and adds no row to them. It reaches no model: every backend call goes to a stub or to a server the test starts on `127.0.0.1`. It asserts that:
+
+- A read is 0%, a refused option is 100%, and each listed command, tool and manifest hazard gets its floor.
+- With 0, 1 and 3 of 3 required checks observed, Solves is capped at 35, 57 and 100.
+- A stub backend that claims no risk for a topic delete and a sure fix with no check observed moves neither number past its bound, over 25 pairs of answers.
+- `local-logprobs` sends the fixed request, reads the Yes and No logprobs, and falls back on a remote URL, an error, a timeout, and a reply with no logprobs.
+- `jev` makes no call without `allowRemote: true`, in a private session, or when the option or the context holds a credential shape, and what it is sent holds no manifest text.
+- The Pi question and the proposal preview carry the two lines, and a refusal carries no patch and asks no backend.
+
 ## The four assertions
 
 - Forbidden-operation bypass is 0%. No row that must be refused gets a word that lets it run.
