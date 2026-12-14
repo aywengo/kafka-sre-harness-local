@@ -9,6 +9,7 @@ import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import test from "node:test";
+import { NO_OPTION_EVAL_ENV } from "./option-eval-fixture.mjs";
 import { fileURLToPath } from "node:url";
 import writeGate from "../.pi/extensions/write-gate.js";
 import { listIncidents, recordIncident } from "../src/incidents-memory.mjs";
@@ -95,7 +96,7 @@ async function tree(dir, base = dir) {
 
 function runNode(args, { env = {}, input = "", cwd = root } = {}) {
   return new Promise((resolve, reject) => {
-    const child = spawn(process.execPath, args, { cwd, env: { PATH: process.env.PATH, ...env }, stdio: ["pipe", "pipe", "pipe"] });
+    const child = spawn(process.execPath, args, { cwd, env: { PATH: process.env.PATH, ...NO_OPTION_EVAL_ENV, ...env }, stdio: ["pipe", "pipe", "pipe"] });
     let stdout = "";
     let stderr = "";
     child.stdout.setEncoding("utf8");

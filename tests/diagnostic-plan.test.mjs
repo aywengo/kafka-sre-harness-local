@@ -3,6 +3,7 @@ import { mkdtemp, readFile, readdir, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import test from "node:test";
+import "./option-eval-fixture.mjs";
 import { fileURLToPath } from "node:url";
 import writeGate from "../.pi/extensions/write-gate.js";
 import {

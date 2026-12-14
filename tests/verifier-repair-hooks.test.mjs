@@ -5,6 +5,7 @@ import { mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { describe, test } from "node:test";
+import { NO_OPTION_EVAL_ENV } from "./option-eval-fixture.mjs";
 import { fileURLToPath } from "node:url";
 import writeGate from "../.pi/extensions/write-gate.js";
 import {
@@ -109,6 +110,7 @@ function stop(box, event, { url, timeoutMs = 3000, env = {}, state = box.state, 
     const child = spawn(process.execPath, [...execArgv, HOOK], {
       env: {
         PATH: process.env.PATH,
+        ...NO_OPTION_EVAL_ENV,
         KAFKA_SRE_VERIFIER_URL: url,
         KAFKA_SRE_VERIFIER_TIMEOUT_MS: String(timeoutMs),
         KAFKA_SRE_MEMORY: box.memory,
@@ -612,7 +614,7 @@ describe("Claude Code Stop hook repair", () => {
       // Stdin that cannot be parsed has no turn: the same banner, and no row.
       const broken = await new Promise((resolve) => {
         const child = spawn(process.execPath, [HOOK], {
-          env: { PATH: process.env.PATH, KAFKA_SRE_VERIFIER_URL: fixture.url, KAFKA_SRE_MEMORY: box.memory, KAFKA_SRE_REPAIR_STATE: box.state },
+          env: { PATH: process.env.PATH, ...NO_OPTION_EVAL_ENV, KAFKA_SRE_VERIFIER_URL: fixture.url, KAFKA_SRE_MEMORY: box.memory, KAFKA_SRE_REPAIR_STATE: box.state },
           stdio: ["pipe", "pipe", "pipe"],
         });
         let stdout = "";

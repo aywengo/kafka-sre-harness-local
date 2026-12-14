@@ -67,11 +67,10 @@ The model can put more than one way forward in front of you. It writes one block
 <ASK_OPTIONS>
 {
   "question": "Lag is rising on the orders group. What next?",
-  "symptom": "ksre:symptom/consumer-lag",
+  "requiredCollectors": ["topics"],
   "options": [
-    { "label": "Read the topic", "command": "kubectl --context demo -n kafka get kafkatopic orders -o yaml", "observes": ["topics"] },
-    { "label": "Restart the consumers", "command": "kubectl --context demo -n apps rollout restart deployment/orders" },
-    { "label": "Raise partitions through GitOps", "summary": "Twelve partitions on orders", "manifest_yaml": "apiVersion: kafka.strimzi.io/v1beta2\nkind: KafkaTopic\n..." }
+    { "label": "Delete the topic", "command": "kubectl --context demo -n kafka delete kafkatopic orders" },
+    { "label": "Read the topic", "command": "kubectl --context demo -n kafka get kafkatopic orders -o yaml", "observes": ["topics"] }
   ]
 }
 </ASK_OPTIONS>
@@ -88,7 +87,7 @@ The extension takes the block out of the reply and puts its own card there. Noth
 - `requiredCollectors` can add to the checks the session already requires. It cannot remove one. When the block names a `symptom`, the extension asks `plan_diagnostics` for its checks. If the verifier is down or names none, the card says `Kafka SRE option check: Not scored.` with the reason, because a score with no required check would read as if every check had been made.
 - A `Risk:` or `Solves:` percentage that the model writes itself, in a label or anywhere in the reply, is replaced by `Option score not computed by the harness.`
 
-The card looks like this:
+On an environment that is managed in Git, the card for the block above looks like this:
 
 ```
 Kafka SRE option check: 2 options checked by the write gate and the verifier, and scored by the harness. Nothing was run. 1 is refused and cannot be chosen.
@@ -119,7 +118,7 @@ Scoring uses the rules alone until you say otherwise. To choose a backend, copy 
 | `allowRemote` | Must be `true` for `jev`, and for `local-logprobs` on a host that is not loopback |
 | `apiKeyEnv` | The name of the environment variable that holds the backend's key. `jev` needs it |
 
-The file holds the name of a variable and never a key: an `apiKey` field, or any key not in the table, is refused, and the error does not quote the file. The CLI reads the named variable from `.env` as well as from the process environment. Pi and the Claude Code hook read it from the process environment only. A file that cannot be read falls back to the rules alone in Pi and in the hook, and stops the `options` command with an error.
+The file holds the name of a variable and never a key: an `apiKey` field, or any key not in the table, is refused, and the error does not quote the file. The CLI reads the named variable from `.env` as well as from the process environment. Pi and the Claude Code hook read it from the process environment only, and both read another file when `KAFKA_SRE_OPTION_EVAL_CONFIG` names one. A file that cannot be read falls back to the rules alone in Pi and in the hook, and stops the `options` command with an error.
 
 ### The options command
 

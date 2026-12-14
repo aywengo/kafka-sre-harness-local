@@ -56,15 +56,16 @@ function fileChange(toolName, input) {
 }
 
 // The scorer's settings for this session. A caller that passes optionScorer has
-// chosen them. Otherwise they come from config/option-eval.json (or
-// options.optionEvalConfigFile), and the key from the variable that file names
+// chosen them. Otherwise they come from options.optionEvalConfigFile, else the
+// file KAFKA_SRE_OPTION_EVAL_CONFIG names, else config/option-eval.json, and the key from the variable that file names
 // in this process's environment. No file is the deterministic rules. A file
 // that cannot be read or is wrong is the deterministic rules too: a hook does
 // not stop on it. { enabled: false } means the file switched scoring off.
 async function scorerSettings(options) {
   if (options.optionScorer !== undefined) return options.optionScorer;
   try {
-    const config = await loadOptionEvalConfig(options.optionEvalConfigFile ?? path.join(root, "config", "option-eval.json"));
+    const file = options.optionEvalConfigFile ?? (process.env.KAFKA_SRE_OPTION_EVAL_CONFIG || path.join(root, "config", "option-eval.json"));
+    const config = await loadOptionEvalConfig(file);
     return resolveOptionScorerOptions(config, process.env);
   } catch {
     return { enabled: true, backend: "deterministic" };

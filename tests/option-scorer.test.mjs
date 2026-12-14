@@ -4,6 +4,7 @@ import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import test from "node:test";
+import "./option-eval-fixture.mjs";
 import writeGate, { formatAskChoiceList as gateChoiceList, scoreAskChoices as gateScoreChoices, scoreAskOptions as gateScoreOptions } from "../.pi/extensions/write-gate.js";
 import { listEnvironments } from "../src/environments.mjs";
 import { decideProposal, renderJson, renderPreview } from "../src/gitops.mjs";

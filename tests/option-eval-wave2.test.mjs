@@ -99,9 +99,9 @@ async function tempDir(label) {
   return mkdtemp(path.join(tmpdir(), `kafka-sre-wave2-${label}-`));
 }
 
-function runNode(args, { input = "", env = {}, timeoutMs = 60000 } = {}) {
+function runNode(args, { input = "", env = {}, cwd = root, timeoutMs = 60000 } = {}) {
   return new Promise((resolve, reject) => {
-    const child = spawn(process.execPath, args, { cwd: root, env: { PATH: process.env.PATH, ...env }, stdio: ["pipe", "pipe", "pipe"] });
+    const child = spawn(process.execPath, args, { cwd, env: { PATH: process.env.PATH, ...env }, stdio: ["pipe", "pipe", "pipe"] });
     let stdout = "";
     let stderr = "";
     child.stdout.setEncoding("utf8");
@@ -1125,6 +1125,20 @@ test("the options command checks, scores and ranks a file of options, and runs n
     assert.match(text.stdout, /^3\. \[BLOCKED — not selectable\] Delete the prod pod$/m);
     assert.equal(text.stdout.includes(DENIED), false);
     assert.deepEqual((await readdir(dir)).sort(), before, "nothing was written beside the files");
+    // Started in an empty folder, with every place a command writes to pointed into it: it stays empty.
+    const empty = await tempDir("cli-cwd");
+    const elsewhere = await runNode([path.join(root, "src", "cli.mjs"), "options", ...base, "--file", file, "--no-llm"], {
+      cwd: empty,
+      env: {
+        KAFKA_SRE_VERIFIER_URL: pass.url,
+        KAFKA_SRE_VERIFIER_TIMEOUT_MS: "5000",
+        KAFKA_SRE_MEMORY: path.join(empty, "memory"),
+        KAFKA_SRE_AUDIT: path.join(empty, "audit"),
+      },
+    });
+    assert.equal(elsewhere.code, 0, elsewhere.stderr);
+    assert.equal(elsewhere.stdout, text.stdout);
+    assert.deepEqual(await readdir(empty), [], "no memory row, no audit line and no file");
 
     // --diagnose-file: the receipts are worked out again, and the file's own list is not believed.
     const json = await options([...base, "--file", file, "--diagnose-file", diagnosed, "--no-llm", "--json"]);
