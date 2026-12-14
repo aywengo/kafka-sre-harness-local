@@ -279,16 +279,33 @@ function tooLargeAsTree(value) {
     if (!list && !plainData(next)) return true;
     const keys = Reflect.ownKeys(next);
     if (visited + pending.length + keys.length > MAX_TOOL_INPUT_MEMBERS) return true;
+    let length = null;
+    let elements = 0;
     for (const key of keys) {
       if (typeof key !== "string") return true;
       const d = Object.getOwnPropertyDescriptor(next, key);
       if (!d || d.get !== undefined || d.set !== undefined || !Object.hasOwn(d, "value")) return true;
-      if (list && key === "length") continue;
-      if (!d.enumerable || (list && !/^(?:0|[1-9]\d*)$/.test(key))) return true;
+      if (list && key === "length") {
+        length = d.value;
+        continue;
+      }
+      // A list is exactly the elements 0 to length - 1, in order, so one with a gap is refused.
+      if (!d.enumerable || (list && key !== String(elements))) return true;
+      elements += 1;
       pending.push(d.value);
     }
+    if (list && length !== elements) return true;
   }
   return false;
+}
+
+// The arguments of a tool call, read once from the option's own descriptor. unread when they sit
+// behind a getter or a setter, or in a property that is not enumerable.
+function toolInput(option) {
+  const d = Object.getOwnPropertyDescriptor(option, "input");
+  if (!d) return { unread: false, value: undefined };
+  if (d.get !== undefined || d.set !== undefined || !Object.hasOwn(d, "value") || !d.enumerable) return { unread: true, value: undefined };
+  return { unread: false, value: d.value };
 }
 
 // A tool call the gate's policy cannot classify is refused, not guessed at: its arguments may be
@@ -300,8 +317,9 @@ function toolFloor(option) {
   if (typeof toolName === "string" && toolName.startsWith("mcp__")) {
     let verdict;
     try {
-      if (tooLargeAsTree(option.input)) return UNCLASSIFIED();
-      verdict = classifyTool(toolName, option.input);
+      const input = toolInput(option);
+      if (input.unread || tooLargeAsTree(input.value)) return UNCLASSIFIED();
+      verdict = classifyTool(toolName, input.value);
     } catch {
       return UNCLASSIFIED();
     }

@@ -897,6 +897,26 @@ test("an MCP tool call whose arguments cannot be classified in full is refused, 
       }
     }
   }
+  // The arguments themselves behind a getter or in a property that is not enumerable, a list
+  // that is nearly all gap, and, for the two calls the policy refuses, a fan it can still read.
+  const smallFan = () => Array.from({ length: 70 }, () => Array.from({ length: 71 }, (_, index) => ({ index })));
+  const more = [];
+  for (const [toolName, base] of tools) {
+    more.push(["arguments behind a getter", Object.defineProperty({ decisionAction: "ask", toolName }, "input", { enumerable: true, get() { gets += 1; return base; } })]);
+    more.push(["arguments in a hidden property", Object.defineProperty({ decisionAction: "ask", toolName }, "input", { enumerable: false, value: base })]);
+    more.push(["a list that is nearly all gap", { decisionAction: "ask", toolName, input: { ...base, extra: new Array(50_000_000) } }]);
+  }
+  for (const [toolName, base] of tools.slice(0, 2)) more.push(["a fan of 5000", { decisionAction: "ask", toolName, input: { ...base, extra: smallFan() } }]);
+  for (const [name, option] of more) {
+    for (const settings of backends) {
+      const score = await scoreAskOption(option, {}, settings);
+      assert.deepEqual(
+        [score.hardBlocked, score.riskPercent, score.solvesPercent, score.backendUsed],
+        [true, 100, 0, false],
+        `${option.toolName} with ${name} on ${settings.backend ?? "the default backend"}`,
+      );
+    }
+  }
   assert.equal(remote.calls.length + local.calls.length, 0, "no backend was asked");
   assert.equal(gets, 0, "no getter was called");
   assert.equal(Date.now() - started < 5000, true);
