@@ -737,6 +737,7 @@ function plainData(value) {
 
 function credentialIn(option, context) {
   const seen = new WeakSet();
+  const above = new WeakSet();
   let nodes = 0;
   // True when the value holds a credential shape or could not be inspected in full.
   const unsafe = (value, depth) => {
@@ -746,6 +747,8 @@ function credentialIn(option, context) {
     if (type === "number" || type === "boolean" || type === "bigint") return false;
     if (type === "symbol") return credentialText(value.description ?? "");
     if (type !== "object") return true;
+    // A value inside itself cannot be read to its end. One met twice side by side was read once.
+    if (above.has(value)) return true;
     if (seen.has(value)) return false;
     seen.add(value);
     nodes += 1;
@@ -756,10 +759,12 @@ function credentialIn(option, context) {
     if (!list && holdsCredential(value)) return true;
     const keys = Object.keys(value);
     if (keys.length > 0 && depth >= MAX_CREDENTIAL_DEPTH) return true;
+    above.add(value);
     for (const key of keys) {
       if (!list && credentialText(key)) return true;
       if (unsafe(value[key], depth + 1)) return true;
     }
+    above.delete(value);
     return false;
   };
   try {
