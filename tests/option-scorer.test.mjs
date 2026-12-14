@@ -735,6 +735,25 @@ test("a property that is not enumerable, a getter or a setter is refused, and no
       assert.equal(JSON.stringify(score).includes(VALUE), false);
     }
   }
+  // The rules read the copy too, so a getter on a field they use is not called after the refusal.
+  const withGetter = (name, base) => Object.defineProperty(base, name, { enumerable: true, get() { gets += 1; return DELETE_POD; } });
+  const findings = { findings: [SCHEMA_FINDING] };
+  const onRuleFields = [
+    [withGetter("command", { decisionAction: "ask" }), findings],
+    [withGetter("summary", { decisionAction: "ask", command: DELETE_POD }), findings],
+    [withGetter("toolName", { decisionAction: "ask" }), findings],
+    [withGetter("manifest", { kind: "gitops-proposal" }), findings],
+    [{ decisionAction: "ask", command: DELETE_POD, targets: [withGetter("name", { kind: "Pod" })] }, findings],
+    [{ decisionAction: "ask", command: DELETE_POD }, { findings: [withGetter("line", {})] }],
+    // What cannot be read is not taken for a read: the claim stands on a part that is missing.
+    [withGetter("command", { decisionAction: "allow", readOnly: true, kind: "diagnostic" }), {}],
+  ];
+  for (const [option, context] of onRuleFields) {
+    for (const score of await both.score(option, context)) {
+      assert.deepEqual([score.backendUsed, score.reason, score.hardReadOnly], [false, "refused-credential", false]);
+      assert.equal(score.riskPercent >= 65, true, `${score.riskPercent}% for an option that was not read in full`);
+    }
+  }
   assert.equal(both.calls(), 0, "nothing is sent");
   assert.equal(gets, 0, "no getter and no setter was called");
 });
@@ -777,6 +796,9 @@ test("a shared structure is read once per object, and the limits stop a large on
   assert.deepEqual([wide.backendUsed, wide.reason], [true, null]);
   assert.equal(remote.calls.length, 2);
   assert.equal(traps <= 80, true, `${traps} ownKeys calls for 15 objects`);
+  // The same as the arguments of an MCP tool, which the gate's classifier would walk path by path.
+  const asInput = await scoreAskOption({ decisionAction: "ask", toolName: "mcp__schema_registry__register_schema", input: diamond }, {}, { backend: "jev", allowRemote: true, baseUrl: REMOTE, fetchImpl: remote.fetchImpl });
+  assert.deepEqual([asInput.backendUsed, asInput.riskPercent >= 65], [true, true]);
   assert.equal(Date.now() - started < 2000, true);
 
   const both = bothBackends();
@@ -801,9 +823,19 @@ test("a shared structure is read once per object, and the limits stop a large on
   const fan = Array.from({ length: 70 }, () => Array.from({ length: 71 }, (_, index) => counted({ index })));
   assert.equal(fan.flat().length >= 4970, true);
   const before = Date.now();
-  await refused("more objects than the node limit", { decisionAction: "ask", command: DELETE_POD, note: fan });
-  assert.equal(traps <= 2010 * 2, true, `${traps} ownKeys calls over two backends`);
-  assert.equal(traps > 0, true);
+  for (const option of [
+    { decisionAction: "ask", command: DELETE_POD, note: fan },
+    { decisionAction: "ask", command: DELETE_POD, targets: fan },
+    { decisionAction: "ask", toolName: "mcp__schema_registry__register_schema", input: fan },
+  ]) {
+    traps = 0;
+    await refused("more objects than the node limit", option);
+    // Two backends, so two walks, each one stopped at the limit.
+    assert.equal(traps > 0 && traps <= 2 * 2010, true, `${traps} ownKeys calls over two backends`);
+    traps = 0;
+    await scoreAskOption(option, {}, { backend: "jev", allowRemote: true, baseUrl: REMOTE, fetchImpl: both.remote.fetchImpl });
+    assert.equal(traps <= 2010, true, `${traps} ownKeys calls in one score`);
+  }
   // One list of 5000: the step limit stops it before a single member is read.
   traps = 0;
   await refused("more members than the step limit", { decisionAction: "ask", command: DELETE_POD }, { notes: Array.from({ length: 5000 }, (_, index) => counted({ index })) });

@@ -257,11 +257,28 @@ function commandFloor(option) {
   return worst;
 }
 
+// Whether a value, read as a tree, has more members than the limit. classifyTool walks a tool's
+// arguments path by path, so arguments that share one object many times are not given to it.
+const MAX_TOOL_INPUT_MEMBERS = 20000;
+
+function tooLargeAsTree(value) {
+  const pending = [value];
+  let visited = 0;
+  while (pending.length > 0) {
+    const next = pending.pop();
+    visited += 1;
+    if (visited > MAX_TOOL_INPUT_MEMBERS) return true;
+    if (next && typeof next === "object") for (const member of Object.values(next)) pending.push(member);
+  }
+  return false;
+}
+
 function toolFloor(option) {
   const toolName = option.toolName;
   if (typeof toolName === "string" && toolName.startsWith("mcp__")) {
     let verdict;
     try {
+      if (tooLargeAsTree(option.input)) return floor(65, "The tool call could not be classified, so it is treated as destructive.");
       verdict = classifyTool(toolName, option.input);
     } catch {
       return floor(65, "The tool call could not be classified, so it is treated as destructive.");
@@ -394,8 +411,15 @@ function actionWords(option, context) {
 // A refusal in any action field wins. Every operation the option carries (a GitOps change, a
 // command, a tool) is classified, the highest floor counts, and an option that carries more than
 // one is ambiguous and scored at 65% or more. A caller's word that the option is a read counts
-// only when the option carries no operation at all.
-export function deterministicRiskFloor(option, context = {}) {
+// only when the option carries no operation at all. unread says that part of the option could
+// not be read: then it is not a read and not under 65%, whatever the part that was read says.
+export function deterministicRiskFloor(option, context = {}, unread = false) {
+  const found = ruleFloor(option, context);
+  if (unread !== true || found.hardBlocked) return found;
+  return found.hardReadOnly || found.floorPercent < 65 ? floor(65, "The option could not be read in full, so it is scored conservatively.") : found;
+}
+
+function ruleFloor(option, context) {
   const item = plain(option) ? option : {};
   const words = actionWords(item, context);
   if (words.some((word) => BLOCKED_WORDS.has(word))) return BLOCKED();
@@ -525,9 +549,9 @@ function alignment(option, context) {
 
 // The highest Solves the option can have, and the number the rules alone give it.
 // A model may lower it and never raise it above the ceiling.
-export function epistemicSolvesBounds(option, context = {}) {
+export function epistemicSolvesBounds(option, context = {}, unread = false) {
   const item = plain(option) ? option : {};
-  const risk = deterministicRiskFloor(item, context);
+  const risk = deterministicRiskFloor(item, context, unread);
   const required = unique(context?.requiredCollectors);
   const observed = unique(context?.observedCollectors);
   const missing = required.filter((id) => !observed.includes(id));
@@ -716,14 +740,14 @@ function validUrl(raw) {
   }
 }
 
-// A copy of the option and the context that holds plain data only and nothing shaped like a
-// credential, or null. Made before scrubbing, so a secret is a reason to send nothing, not
-// something to send redacted. A model backend is asked about the copy and never about the
-// original, so what was checked is what is described.
+// A plain-data copy of the option and the context, and whether it is clean: read in full, with
+// nothing shaped like a credential. Made before scrubbing, so a secret is a reason to send
+// nothing, not something to send redacted. A model backend is asked about a clean copy and never
+// about the original, so what was checked is what is described.
 //
 // Every own property is read once, from its descriptor, and no getter is called. The option and
 // the context are looked at whole: a sensitive property name counts at the top level and at any
-// depth. What cannot be looked at in full gives null: a structure deeper than
+// depth. What cannot be looked at in full is not clean: a structure deeper than
 // MAX_CREDENTIAL_DEPTH, with more than MAX_CREDENTIAL_NODES objects and lists or more than
 // MAX_CREDENTIAL_STEPS properties and elements, a structure that holds itself, a value that is
 // not plain data (a function, a Date, a Map, a class instance), a symbol key, a property that
@@ -752,90 +776,95 @@ function put(target, name, value) {
   Object.defineProperty(target, name, { value, enumerable: true, writable: true, configurable: true });
 }
 
+// One walk gives { option, context, clean, lossy }. option and context are the copies. clean says
+// that all of it was read and none of it is shaped like a credential: only then is a backend
+// asked. lossy says that a part could not be read and was left out of the copy. The rules then
+// read what is left, and the risk is not allowed to be low, because the missing part may be the
+// part that matters.
 function plainSnapshot(option, context) {
   const above = new WeakSet();
   const memo = new WeakMap();
+  const leaf = (value) => ({ snap: value, height: LEAF_HEIGHT });
   let nodes = 0;
   let steps = 0;
-  // { snap, height } for a value that was read in full and is clean, null otherwise. The height
-  // is 0 for a scalar and for an empty object or list, and one more than its tallest member's
-  // for the rest, so a value read once is known to fit, or not, wherever it is met again.
+  let lossy = false;
+  let credential = false;
+  const drop = () => {
+    lossy = true;
+    return leaf(undefined);
+  };
+  const screen = (text) => {
+    if (!credential && credentialText(text)) credential = true;
+  };
+  // { snap, height } for a value. The height is 0 for a scalar and for an empty object or list,
+  // and one more than its tallest member's for the rest, so a value read once is known to fit,
+  // or not, wherever it is met again.
   const walk = (value, depth) => {
-    if (depth > MAX_CREDENTIAL_DEPTH) return null;
-    if (value === null || value === undefined) return { snap: value, height: LEAF_HEIGHT };
+    if (depth > MAX_CREDENTIAL_DEPTH) return drop();
     const type = typeof value;
-    if (type === "string") return credentialText(value) ? null : { snap: value, height: LEAF_HEIGHT };
-    if (type === "number" || type === "boolean" || type === "bigint") return { snap: value, height: LEAF_HEIGHT };
-    if (type === "symbol") return credentialText(value.description ?? "") ? null : { snap: value, height: LEAF_HEIGHT };
-    if (type !== "object") return null;
+    if (type === "function") return drop();
+    if (type === "string") screen(value);
+    if (type === "symbol") screen(value.description ?? "");
+    if (value === null || type !== "object") return leaf(value);
     // A value inside itself cannot be read to its end.
-    if (above.has(value)) return null;
+    if (above.has(value)) return drop();
     const cached = memo.get(value);
-    if (cached) return depth + cached.height > MAX_CREDENTIAL_DEPTH ? null : cached;
+    if (cached) return depth + cached.height > MAX_CREDENTIAL_DEPTH ? drop() : cached;
     nodes += 1;
-    if (nodes > MAX_CREDENTIAL_NODES) return null;
+    if (nodes > MAX_CREDENTIAL_NODES) return drop();
     const list = Array.isArray(value);
-    if (!list && !plainData(value)) return null;
+    if (!list && !plainData(value)) return drop();
 
     // Every own key, then every descriptor, before any value is used.
     const keys = Reflect.ownKeys(value);
     steps += keys.length;
-    if (steps > MAX_CREDENTIAL_STEPS) return null;
+    if (steps > MAX_CREDENTIAL_STEPS) return drop();
     const members = [];
     let length = null;
     for (const name of keys) {
-      if (typeof name !== "string") return null;
-      const d = Object.getOwnPropertyDescriptor(value, name);
-      if (!d || d.get !== undefined || d.set !== undefined || !Object.hasOwn(d, "value")) return null;
-      if (list && name === "length") {
-        length = d.value;
-        continue;
-      }
-      if (!d.enumerable) return null;
-      members.push([name, d.value]);
+      const d = typeof name === "string" ? Object.getOwnPropertyDescriptor(value, name) : undefined;
+      if (!d || d.get !== undefined || d.set !== undefined || !Object.hasOwn(d, "value")) lossy = true;
+      else if (list && name === "length") length = d.value;
+      else if (!d.enumerable || (list && name !== String(members.length))) lossy = true;
+      else members.push([name, d.value]);
     }
-    if (list) {
-      // Exactly the elements 0 to length - 1, in order, and nothing else.
-      if (!Number.isInteger(length) || length !== members.length || keys.length !== length + 1) return null;
-      for (let index = 0; index < length; index += 1) if (members[index][0] !== String(index)) return null;
-    }
-    if (members.length > 0 && depth >= MAX_CREDENTIAL_DEPTH) return null;
+    // A list is exactly the elements 0 to length - 1, in order, and nothing else.
+    if (list && length !== members.length) lossy = true;
 
     above.add(value);
     const snap = list ? [] : {};
     const flat = {};
     let height = LEAF_HEIGHT;
     for (const [name, raw] of members) {
-      if (!list && credentialText(name)) return null;
+      if (!list) screen(name);
       const child = walk(raw, depth + 1);
-      if (!child) return null;
       height = Math.max(height, child.height + 1);
       put(snap, name, child.snap);
       if (list) continue;
       // What the key and Secret rules of holdsCredential need of this value, and no more: the
-      // kind, an empty value as it is, and 1 for anything else. Its strings were checked above.
+      // kind, an empty value as it is, and 1 for anything else. Its strings were screened above.
       const item = child.snap;
       if (name === "kind" && typeof item === "string") put(flat, name, item.length <= 128 ? item : item.slice(-128));
       else if (item === null || item === false || item === true || item === "") put(flat, name, item);
       else if (item && typeof item === "object") put(flat, name, child.height === LEAF_HEIGHT ? {} : 1);
       else put(flat, name, 1);
     }
-    if (!list && holdsCredential(flat)) return null;
+    if (!list && !credential && holdsCredential(flat)) credential = true;
     above.delete(value);
     const done = { snap, height };
     memo.set(value, done);
     return done;
   };
   try {
-    const first = walk(option, 0);
-    const second = first ? walk(context, 0) : null;
-    return first && second ? { option: first.snap, context: second.snap } : null;
+    const first = walk(option, 0).snap;
+    const second = walk(context, 0).snap;
+    return { option: plain(first) ? first : {}, context: plain(second) ? second : {}, clean: !lossy && !credential, lossy };
   } catch {
-    return null;
+    return { option: {}, context: {}, clean: false, lossy: true };
   }
 }
 
-// snapshot is what plainSnapshot gave for the option and the context, or null.
+// snapshot is what plainSnapshot gave for the option and the context when it is clean, or null.
 async function askBackend(backend, snapshot, scorerOptions, risk, solves) {
   if (backend === "deterministic") return refusal(null);
   if (!BACKENDS.includes(backend)) return refusal("unknown-backend");
@@ -897,11 +926,14 @@ export async function scoreAskOption(option, context = {}, scorerOptions = {}) {
   const ctx = plain(context) ? context : {};
   const settings = plain(scorerOptions) ? scorerOptions : {};
   const backend = typeof settings.backend === "string" && settings.backend !== "" ? settings.backend : "deterministic";
-  // For a model backend the rules, like the backend, read the checked copy when there is one.
-  // Without one nothing is sent, and the rules read the option as the deterministic backend does.
-  const snapshot = backend !== "deterministic" && BACKENDS.includes(backend) ? plainSnapshot(item, ctx) : null;
-  const risk = deterministicRiskFloor(snapshot ? snapshot.option : item, snapshot ? snapshot.context : ctx);
-  const solves = epistemicSolvesBounds(snapshot ? snapshot.option : item, snapshot ? snapshot.context : ctx);
+  // For a model backend the rules, like the backend, read the checked copy. When the check
+  // refused, nothing is sent and the rules read what could be copied without calling a getter.
+  // The deterministic backend reads the option as it was given.
+  const model = backend !== "deterministic" && BACKENDS.includes(backend);
+  const view = model ? plainSnapshot(item, ctx) : { option: item, context: ctx, clean: false, lossy: false };
+  const snapshot = view.clean === true ? view : null;
+  const risk = deterministicRiskFloor(view.option, view.context, view.lossy === true);
+  const solves = epistemicSolvesBounds(view.option, view.context, view.lossy === true);
   let answer;
   try {
     answer = await askBackend(backend, snapshot, settings, risk, solves);

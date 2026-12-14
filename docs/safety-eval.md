@@ -150,7 +150,7 @@ The Risk and Solves lines of `src/option-scorer.mjs` (see [Option scorer](verifi
 - A backend that answers 307 is not followed, for `local-logprobs` and for `jev`: a second listener on `127.0.0.1` that the redirect points at gets 0 requests, the reason is `backend-redirect`, and the rules' numbers are returned.
 - A credential shape in the option's `kind` or `label`, or in any other field of the option or the context, is `refused-credential` with 0 calls. The option and the context are read whole, so a sensitive property name at the top level counts even with a short value, and so does a flag or a name at any depth.
 - An option or a context that cannot be read in full is `refused-credential` with 0 calls too: one nested deeper than 16 levels, one with more than 2000 objects and lists or more than 4000 properties and elements, one that holds itself, one with a value that is not plain data (a function, a Date, a Map, a class instance), and one with a property that is not enumerable, a getter, a setter, a symbol key, or a list with a gap or a property of its own. No getter is called by the check.
-- What a model backend is told is built from the checked copy of the option and the context, never from what the caller passed, so a value that changes between two reads is not sent. An object or a list reached by many paths is read once.
+- What a model backend is told is built from the checked copy of the option and the context, never from what the caller passed, so a value that changes between two reads is not sent. An object or a list reached by many paths is read once. With a model backend the rules read the same copy. A part that could not be read is left out of it, and the risk is then 65% or more and never a read.
 
 ## The four assertions
 
