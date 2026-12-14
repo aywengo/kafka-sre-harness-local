@@ -275,8 +275,9 @@ export function stripAskOptions(text) {
 // ---- checking one option ----------------------------------------------------------------------------------
 
 // viaVerifier says whether the verifier itself answered for this option. It is
-// false for an option the write gate refused, and for one the verifier never
-// gave a checked answer on.
+// false for an option the write gate refused, for one the harness refused
+// before the verifier was asked, and for one whose request to the verifier
+// failed.
 function refusedCheck(kind, label, word, reason, viaVerifier = false) {
   return {
     kind,
@@ -289,6 +290,37 @@ function refusedCheck(kind, label, word, reason, viaVerifier = false) {
     // A refused option is scored from its word alone: none of its text is read, and no backend is asked.
     scored: { kind, label, decisionAction: REFUSALS.has(word) ? word : "block" },
   };
+}
+
+// Whether the verifier itself answered for a checked command. A review can be
+// checked without that. The harness refuses some commands before it sends
+// anything (a server dry run, a kustomize directory, a credential in the
+// arguments). It refuses others itself after the verifier passed the command
+// line (a manifest or config file it cannot read). And a request that was sent
+// can fail (no connection, a timeout, a status that is not 200, a body that is
+// not the envelope). None of these is the verifier's answer on the option. A review that reports
+// neither sent nor service is a caller's own short answer, and it counts when
+// it is checked and names no failure.
+function answeredByVerifier(review) {
+  if (!isObject(review) || review.checked !== true) return false;
+  if (review.failureMode) return false;
+  if (!("sent" in review) && !("service" in review)) return true;
+  return review.sent === true && review.local !== true && review.envelope?.result?.failure_mode === undefined;
+}
+
+const RULE_NAME = /^[a-z][a-z0-9:/-]{0,79}$/;
+
+// The refusal words for a checked command the verifier did not answer for.
+// They never say the verifier checked it.
+function notAnswered(review) {
+  const rules = (Array.isArray(review.rules) ? review.rules : []).filter((rule) => typeof rule === "string" && RULE_NAME.test(rule));
+  const named = rules.length > 0 ? ` Rules: ${rules.join(", ")}.` : "";
+  if (rules.includes("verifier:rule/verifier-unreachable")) return "The verifier could not be reached, so the command is refused without a verifier answer.";
+  if (review.failureMode || review.envelope?.result?.failure_mode !== undefined) {
+    return `The verifier gave no usable answer on the command, so it is refused without a verifier answer.${named}`;
+  }
+  if (review.sent === true) return `The harness refused the command on this machine after the verifier's reply, so the refusal is the harness's own and not the verifier's.${named}`;
+  return `The harness refused the command on this machine before the verifier was asked.${named}`;
 }
 
 async function checkCommand(option, label, runtime) {
@@ -309,15 +341,17 @@ async function checkCommand(option, label, runtime) {
   if (!isObject(review) || typeof review.checked !== "boolean") {
     return refusedCheck("command", label, "block", "The verifier's answer could not be read, so the command is refused.");
   }
+  const answered = answeredByVerifier(review);
+  if (review.checked && !answered) return refusedCheck("command", label, "block", notAnswered(review), false);
   if (review.checked && review.execute !== true) {
-    return refusedCheck("command", label, "block", typeof review.reason === "string" && review.reason !== "" ? review.reason : "The verifier did not pass the command.", true);
+    return refusedCheck("command", label, "block", typeof review.reason === "string" && review.reason !== "" ? review.reason : "The verifier did not pass the command.", answered);
   }
   // A checked command is verified by a pass verdict and by nothing else. A
   // warn, a repair, an escalate, or no verdict at all is a refusal here, even
   // when the answer says the command may run.
   if (review.checked && review.verdict !== "pass") {
     const said = typeof review.verdict === "string" && /^[a-z-]{1,20}$/.test(review.verdict) ? `verdict ${review.verdict}` : "no verdict";
-    return refusedCheck("command", label, "block", `The verifier checked the command and answered ${said}, not pass, so it is refused.`, true);
+    return refusedCheck("command", label, "block", `The verifier checked the command and answered ${said}, not pass, so it is refused.`, answered);
   }
   const read = word === "allow" && decision.kind === "read";
   if (!review.checked && !read) return refusedCheck("command", label, "block", "The verifier did not check this change, so it is refused.");
@@ -326,7 +360,7 @@ async function checkCommand(option, label, runtime) {
   const verified = review.checked === true;
   const scored = { kind: "command", label, command: option.command, decisionAction: word };
   if (read && verified && option.observes) scored.observes = option.observes;
-  return { kind: "command", word, refused: false, verified, viaVerifier: verified, reason: decision.reason ?? "", shows: `Command: ${option.command}`, scored };
+  return { kind: "command", word, refused: false, verified, viaVerifier: verified && answered, reason: decision.reason ?? "", shows: `Command: ${option.command}`, scored };
 }
 
 async function checkManifest(option, label, runtime) {
@@ -349,8 +383,12 @@ async function checkManifest(option, label, runtime) {
     return refusedCheck("manifest", label, "block", "The proposal could not be checked, so it is refused.");
   }
   if (decision?.word !== "allow" || decision.verified !== true) {
-    // A decision that carries a verification got as far as the verifier.
-    return refusedCheck("manifest", label, decision?.word, decision?.reason, isObject(decision?.verification));
+    // A decision carries a verification from the stage that asks the verifier,
+    // whether or not an answer came back. Only a request that was sent and
+    // that failed in no way is an answer from the verifier.
+    const verification = decision?.verification;
+    const answered = Boolean(isObject(verification) && verification.called === true && !verification.failureMode);
+    return refusedCheck("manifest", label, decision?.word, decision?.reason, answered);
   }
   const targets = (Array.isArray(decision.targets) ? decision.targets : []).map((item) => `${item.kind} ${item.name}`).join("; ");
   const scored = { kind: "gitops-proposal", proposed: option.manifest_yaml, label };

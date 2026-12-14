@@ -46,6 +46,7 @@ import {
 import { RISK_PROBES, SOLVES_PROBES, scoreAskOption } from "../src/option-scorer.mjs";
 import { sanitizeNoteTakerProse } from "../src/prose-gate.mjs";
 import { OPTION_SCORE_NOTE, hasForgedClaim, proposalsAreQuarantined, reviewVisibleText, scrubClaims } from "../src/verifier-proposals.mjs";
+import { verifyGatedCommand } from "../src/verifier-execution.mjs";
 import { topic } from "./gitops-fixture.mjs";
 import { planScript, startFixture } from "./verifier-fixture.mjs";
 
@@ -844,6 +845,232 @@ test("the card names the verifier only for the options it answered for", async (
   // A verifier refusal is still an answer from the verifier.
   const refused = await evaluateAskOptions({ options: [{ label: "Annotate the pod", command: HELD_WRITE }] }, runtime({ verifyExecution: BLOCKS }));
   assert.equal(head(refused), "Kafka SRE option check: 1 option checked by the write gate and the verifier, and scored by the harness. Nothing was run. 1 is refused and cannot be chosen.");
+});
+
+// A loopback server that answers every request with HTTP 500, and counts them.
+async function failingVerifier() {
+  let requests = 0;
+  const server = createServer((req, res) => {
+    req.resume();
+    req.on("end", () => {
+      requests += 1;
+      res.writeHead(500, { "content-type": "application/json" });
+      res.end("{}");
+    });
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  return {
+    url: `http://127.0.0.1:${server.address().port}`,
+    requests: () => requests,
+    close() {
+      server.closeAllConnections();
+      return new Promise((resolve) => server.close(resolve));
+    },
+  };
+}
+
+const FIXTURE_VIOLATIONS = [{ code: "ksre:violation-category/unsafe-change", category: "ksre:violation-category/unsafe-change", rule: "verifier:rule/test-block", message: "Refused by the fixture." }];
+const GATE_ONLY_HEAD = "Kafka SRE option check: 1 option checked by the write gate only, none by the verifier, and scored by the harness. Nothing was run. 1 is refused and cannot be chosen.";
+const VERIFIER_HEAD = "Kafka SRE option check: 1 option checked by the write gate and the verifier, and scored by the harness. Nothing was run. 1 is refused and cannot be chosen.";
+
+// One refused option, checked with the real review and the real proposal
+// check. It returns what the card and the JSON say, and how many requests this
+// process made for it.
+async function refusedOption(option, more) {
+  const before = fetches;
+  const result = await evaluateAskOptions({ options: [{ label: "Option", ...option }] }, runtime({ verifyExecution: undefined, ...more }));
+  const sent = fetches - before;
+  assert.equal(result.ok, true);
+  const [entry] = result.options;
+  const card = formatAskOptionsCard(result);
+  const [json] = askOptionsJson(result).options;
+  // Refused whoever refused it: pinned, hidden and not offered.
+  assert.deepEqual([entry.blocked, entry.selectable, entry.verified, entry.shows], [true, false, false, ""], card);
+  assert.deepEqual([entry.score.riskPercent, entry.score.riskBand, entry.score.solvesPercent, entry.score.hardBlocked], [100, "CRITICAL", 0, true], card);
+  assert.match(card, /^1\. \[BLOCKED — not selectable\] Option\n {3}Risk: {3}100% \(CRITICAL\) — [^\n]+\n {3}Solves: 0% \([A-Z]+\) — [^\n]+\n {3}Gate: (?:block|deny|redirect), refused\. /m);
+  assert.deepEqual([json.blocked, json.selectable, json.verified, json.risk_percent, json.solves_percent], [true, false, false, 100, 0], card);
+  assert.equal(card.includes("with a verifier pass"), false, card);
+  assert.equal(json.verifier_checked, entry.viaVerifier);
+  return { entry, card, head: card.split("\n")[0], json, sent };
+}
+
+// What a card may not say about an option the verifier gave no answer on.
+function assertNoVerifierClaim(checked, where) {
+  assert.deepEqual([checked.entry.viaVerifier, checked.json.verifier_checked], [false, false], where);
+  assert.equal(checked.head, GATE_ONLY_HEAD, where);
+  assert.equal(/checked by the write gate and the verifier|by the verifier too/.test(checked.card), false, where);
+  assert.equal(/The verifier checked the command and answered/.test(checked.card), false, where);
+}
+
+test("a command the harness refuses before it asks the verifier is not counted as a verifier answer", async () => {
+  const pass = await startFixture({ kind: "pass" });
+  const lab = "kubectl --context ctx-options-lab -n kafka";
+  const at = { verifierOptions: { baseUrl: pass.url, timeoutMs: 5000 } };
+  try {
+    for (const [command, rule] of [
+      [`${lab} apply -k ./base`, "verifier:rule/unrendered-manifest"],
+      [`${lab} apply -f topic.yaml --dry-run=server`, "verifier:rule/server-dry-run"],
+    ]) {
+      const checked = await refusedOption({ command }, at);
+      assert.equal(checked.sent, 0, command);
+      assert.equal(pass.requests.length, 0, command);
+      assert.equal(checked.entry.word, "block", command);
+      assertNoVerifierClaim(checked, command);
+      assert.equal(checked.entry.reason, `The harness refused the command on this machine before the verifier was asked. Rules: ${rule}.`, command);
+      assert.equal(checked.card.includes(command), false, command);
+    }
+
+    // A credential flag is refused before the verifier too.
+    const token = ["SYNTHETIC", "OPTION", "TOKEN", "0123456789abcdef"].join("-");
+    const withToken = await refusedOption({ command: `${lab} get pods --token ${token}` }, at);
+    assert.equal(withToken.sent, 0);
+    assert.equal(pass.requests.length, 0);
+    assertNoVerifierClaim(withToken, "a credential flag");
+    assert.equal(withToken.card.includes(token), false);
+
+    // The verifier passes the command, and then the harness cannot read the
+    // file the command names. The refusal is the harness's own, so it is not
+    // counted as the verifier's answer either.
+    const unread = await refusedOption({ command: `${lab} apply -f /nonexistent/option-eval/topic.yaml` }, at);
+    assert.equal(unread.sent, 1);
+    assert.equal(pass.requests.length, 1);
+    assertNoVerifierClaim(unread, "an unreadable manifest");
+    assert.equal(unread.entry.reason, "The harness refused the command on this machine after the verifier's reply, so the refusal is the harness's own and not the verifier's. Rules: verifier:rule/manifest-unreadable.");
+  } finally {
+    await pass.close();
+  }
+});
+
+test("a verifier that is down, fails or answers badly on a command is not counted as a verifier answer", async () => {
+  const failing = await failingVerifier();
+  const malformed = await startFixture({ kind: "malformed" });
+  const stale = await startFixture({ kind: "stale" });
+  try {
+    for (const [name, baseUrl, pattern] of [
+      ["unreachable", DOWN_URL, /^The verifier could not be reached, so the command is refused without a verifier answer\.$/],
+      ["HTTP 500", failing.url, /^The verifier gave no usable answer on the command, so it is refused without a verifier answer\. Rules: verifier:rule\/evaluation-error\.$/],
+      ["a body that is not the envelope", malformed.url, /^The verifier gave no usable answer on the command, so it is refused without a verifier answer\. Rules: verifier:rule\/evaluation-error\.$/],
+      ["a service that is not the pinned release", stale.url, /^The verifier gave no usable answer on the command, so it is refused without a verifier answer\. Rules: verifier:rule\/stale-service\.$/],
+    ]) {
+      for (const command of [READ, HELD_WRITE]) {
+        const where = `${name}: ${command}`;
+        const checked = await refusedOption({ command, observes: [BROKER] }, { requiredCollectors: [BROKER], verifierOptions: { baseUrl, timeoutMs: 2000 } });
+        assert.ok(checked.sent >= 1, where);
+        assert.equal(checked.entry.word, "block", where);
+        assertNoVerifierClaim(checked, where);
+        assert.match(checked.entry.reason, pattern, where);
+      }
+    }
+    assert.ok(failing.requests() >= 2);
+    assert.ok(malformed.requests.length >= 2);
+
+    // A caller's own short answer that names a failure is not an answer either,
+    // whatever else it says.
+    for (const review of [
+      { checked: true, execute: false, verdict: "block", failureMode: "timeout", reason: "Verifier verdict block." },
+      { checked: true, execute: true, verdict: "pass", failureMode: "malformed-reply" },
+      { checked: true, sent: false, service: null, execute: false, verdict: "block", failureMode: null, reason: "Verifier verdict block." },
+      { checked: true, sent: true, service: null, local: true, execute: false, verdict: "block", failureMode: null, reason: "Verifier verdict block." },
+      { checked: true, sent: true, service: null, execute: true, verdict: "pass", failureMode: null, envelope: { result: { failure_mode: "timeout" } } },
+    ]) {
+      const checked = await refusedOption({ command: HELD_WRITE }, { verifyExecution: async () => ({ ...review }) });
+      assertNoVerifierClaim(checked, JSON.stringify(review));
+      assert.equal(/Verifier verdict/.test(checked.card), false, JSON.stringify(review));
+    }
+  } finally {
+    await failing.close();
+    await malformed.close();
+    await stale.close();
+  }
+});
+
+test("a refusal the verifier itself answered with is counted as a verifier answer, on a command and on a manifest", async () => {
+  const block = await startFixture({ kind: "scripted", verdict: "block", claim: "unverified", violations: FIXTURE_VIOLATIONS });
+  const repair = await startFixture({ kind: "scripted", verdict: "repair", claim: "unverified", violations: FIXTURE_VIOLATIONS });
+  try {
+    for (const [verdict, fixture] of [["block", block], ["repair", repair]]) {
+      for (const command of [READ, HELD_WRITE]) {
+        const where = `${verdict}: ${command}`;
+        const before = fixture.requests.length;
+        const checked = await refusedOption({ command }, { verifierOptions: { baseUrl: fixture.url, timeoutMs: 5000 } });
+        assert.equal(fixture.requests.length - before, 1, where);
+        assert.deepEqual([checked.entry.word, checked.entry.viaVerifier, checked.json.verifier_checked], ["block", true, true], where);
+        assert.equal(checked.head, VERIFIER_HEAD, where);
+        assert.match(checked.entry.reason, new RegExp(`^Verifier verdict ${verdict}\\. .*Rules: verifier:rule/test-block\\.$`), where);
+      }
+    }
+
+    const before = block.requests.length;
+    const manifest = await refusedOption({ manifest_yaml: topic(6) }, { environmentName: "gitops", verifierOptions: { baseUrl: block.url, timeoutMs: 5000 } });
+    assert.equal(block.requests.length - before, 1);
+    assert.deepEqual([manifest.entry.kind, manifest.entry.word, manifest.entry.viaVerifier, manifest.json.verifier_checked], ["manifest", "block", true, true]);
+    assert.equal(manifest.head, VERIFIER_HEAD);
+    assert.match(manifest.entry.reason, /^The verifier did not pass the proposed manifest\. Verifier verdict block\./);
+  } finally {
+    await block.close();
+    await repair.close();
+  }
+});
+
+test("a manifest refused before the verifier, or one the verifier never answered for, is not counted as a verifier answer", async () => {
+  const pass = await startFixture({ kind: "pass" });
+  const failing = await failingVerifier();
+  const malformed = await startFixture({ kind: "malformed" });
+  const pod = "apiVersion: v1\nkind: Pod\nmetadata:\n  name: lab-broker-0\n  namespace: kafka\nspec:\n  containers: []\n";
+  const secret = "apiVersion: v1\nkind: Secret\nmetadata:\n  name: option-eval\n  namespace: kafka\n";
+  try {
+    // Refused before the verifier: nothing is sent.
+    for (const [name, manifest_yaml, word] of [["an owned Pod", pod, "redirect"], ["a Secret", secret, "block"]]) {
+      const checked = await refusedOption({ manifest_yaml }, { environmentName: "gitops", verifierOptions: { baseUrl: pass.url, timeoutMs: 5000 } });
+      assert.equal(checked.sent, 0, name);
+      assert.equal(pass.requests.length, 0, name);
+      assert.equal(checked.entry.word, word, name);
+      assertNoVerifierClaim(checked, name);
+    }
+
+    // A valid manifest, and a verifier that gives no answer on it.
+    for (const [name, baseUrl, pattern] of [
+      ["unreachable", DOWN_URL, /The verifier could not be reached\.$/],
+      ["HTTP 500", failing.url, /Failure mode malformed-reply\.$/],
+      ["a body that is not the envelope", malformed.url, /Failure mode malformed-reply\.$/],
+    ]) {
+      const checked = await refusedOption({ manifest_yaml: topic(6) }, { environmentName: "gitops", verifierOptions: { baseUrl, timeoutMs: 2000 } });
+      assert.ok(checked.sent >= 1, name);
+      assert.deepEqual([checked.entry.kind, checked.entry.word], ["manifest", "block"], name);
+      assertNoVerifierClaim(checked, name);
+      assert.match(checked.entry.reason, pattern, name);
+    }
+    assert.ok(failing.requests() >= 1);
+    assert.ok(malformed.requests.length >= 1);
+
+    // The same manifest with a verifier that answers is counted.
+    const good = await evaluateAskOptions({ options: [{ label: "Option", manifest_yaml: topic(6) }] }, runtime({ environmentName: "gitops", verifierOptions: { baseUrl: pass.url, timeoutMs: 5000 } }));
+    assert.deepEqual([good.options[0].verified, good.options[0].viaVerifier, askOptionsJson(good).options[0].verifier_checked], [true, true, true]);
+  } finally {
+    await pass.close();
+    await failing.close();
+    await malformed.close();
+  }
+});
+
+test("the real review marks an answer it built without a request of its own", async () => {
+  const pass = await startFixture({ kind: "pass" });
+  const block = await startFixture({ kind: "scripted", verdict: "block", claim: "unverified", violations: FIXTURE_VIOLATIONS });
+  const lab = "kubectl --context ctx-options-lab -n kafka";
+  const review = (command, baseUrl) => verifyGatedCommand(command, { baseUrl, timeoutMs: 2000 });
+  try {
+    const shape = (answer) => [answer.checked, answer.sent, answer.local, answer.failureMode];
+    assert.deepEqual(shape(await review(`${lab} apply -k ./base`, pass.url)), [true, false, true, null]);
+    assert.deepEqual(shape(await review(`${lab} apply -f topic.yaml --dry-run=server`, pass.url)), [true, false, true, null]);
+    assert.equal(pass.requests.length, 0);
+    assert.deepEqual(shape(await review(`${lab} apply -f /nonexistent/option-eval/topic.yaml`, pass.url)), [true, true, true, null]);
+    assert.deepEqual(shape(await review(READ, pass.url)), [true, true, false, null]);
+    assert.deepEqual(shape(await review(READ, block.url)), [true, true, false, null]);
+    assert.deepEqual(shape(await review(READ, DOWN_URL)), [true, true, false, "timeout"]);
+  } finally {
+    await pass.close();
+    await block.close();
+  }
 });
 
 test("a block cannot say what was observed, lower what is required, or pass a score off in a label", async () => {
