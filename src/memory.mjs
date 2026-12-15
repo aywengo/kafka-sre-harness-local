@@ -1027,14 +1027,22 @@ function nextDecisionId(rows, year) {
 // Parsed decision objects in file order. A row with no id is legacy-<n>, where
 // n is the 1-based position of that JSON object. Nothing is written back.
 async function readDecisionObjects(dir) {
+  return (await scanDecisionObjects(dir)).rows;
+}
+
+// The same rows, and whether a line was passed over: incomplete is true when a line that is
+// not blank is not JSON (a cut line, say) or is JSON that is not an object. A file that is
+// not there has no rows and is not incomplete.
+async function scanDecisionObjects(dir) {
   let text;
   try {
     text = await readFile(memoryPaths(dir).decisions, "utf8");
   } catch (error) {
-    if (error.code === "ENOENT") return [];
+    if (error.code === "ENOENT") return { rows: [], incomplete: false };
     throw error;
   }
   const rows = [];
+  let incomplete = false;
   let index = 0;
   for (const line of text.split("\n")) {
     if (!line.trim()) continue;
@@ -1042,14 +1050,18 @@ async function readDecisionObjects(dir) {
     try {
       parsed = JSON.parse(line);
     } catch {
+      incomplete = true;
       continue;
     }
-    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) continue;
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      incomplete = true;
+      continue;
+    }
     index += 1;
     const stored = typeof parsed.id === "string" ? parsed.id.trim() : "";
     rows.push({ raw: parsed, id: stored || `legacy-${index}` });
   }
-  return rows;
+  return { rows, incomplete };
 }
 
 function cleanScope(value) {
@@ -1188,14 +1200,24 @@ export async function supersedeDecision(dir, id, fields, now = new Date()) {
 // temporary rows whose revisit day is already past in Europe/Warsaw. "all" is
 // the whole file. An env keeps that environment and empty-environment globals.
 export async function readDecisions(dir, options = {}) {
+  return (await readDecisionsChecked(dir, options)).rows;
+}
+
+// readDecisions, and whether the file was read in full: { rows, incomplete }. rows are what
+// readDecisions returns. incomplete is true when at least one line of decisions.jsonl that is
+// not blank could not be parsed, or parsed to something that is not an object. Such a line may
+// have been a decision in force, so a reader that must not miss one asks here.
+export async function readDecisionsChecked(dir, options = {}) {
   const status = options.status ?? "active";
   if (status !== "active" && status !== "overdue" && status !== "all") {
     throw new Error("status is active, overdue, or all.");
   }
   const now = decisionClock(options.now);
   const env = Object.prototype.hasOwnProperty.call(options, "env") ? options.env : undefined;
-  return materializeDecisions(await readDecisionObjects(dir), now)
+  const read = await scanDecisionObjects(dir);
+  const rows = materializeDecisions(read.rows, now)
     .filter((row) => environmentSelected(row, env) && statusSelected(row, status));
+  return { rows, incomplete: read.incomplete };
 }
 
 // In-force rows for one environment, plus globals. A scope field that is present

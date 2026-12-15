@@ -16,7 +16,7 @@ import { evaluateAskOptions } from "../src/ask-options.mjs";
 import { listEnvironments } from "../src/environments.mjs";
 import { decideProposal, runProposal } from "../src/gitops.mjs";
 import { recordIncident } from "../src/incidents-memory.mjs";
-import { appendAction, appendDecision, readDecisions, supersedeDecision } from "../src/memory.mjs";
+import { appendAction, appendDecision, readDecisions, readDecisionsChecked, supersedeDecision } from "../src/memory.mjs";
 import { collectDreamSources, dreamCandidates, dreamSentences, hindsightOf, readDreamInbox, runDreamConsolidation } from "../src/memory-dream.mjs";
 import {
   OPTION_EVAL_BACKENDS,
@@ -1330,4 +1330,109 @@ test("decisions that could not all be read hold a change at the fence's bound", 
   const atCap = [{ id: "DEC-2026-001", environment: "lab", alternatives_rejected: ["delete pod"] }, ...tooMany.slice(0, 9999)];
   const full = await scoreAskOption(ask(DELETE_POD), { ...context, activeDecisions: atCap }, { env: {} });
   assert.deepEqual([full.decisionIds, full.memoryIncomplete], [["DEC-2026-001"], false]);
+});
+
+// ---- 7. review round 3 --------------------------------------------------------------------------------------
+
+// A memory folder whose decisions.jsonl holds these lines as they are given.
+async function decisionsFile(lines) {
+  const dir = path.join(await tempDir("decision-lines"), "memory");
+  await mkdir(dir, { recursive: true });
+  await writeFile(path.join(dir, "decisions.jsonl"), `${lines.join("\n")}\n`, "utf8");
+  return dir;
+}
+
+const storedDecision = (id, more = {}) => JSON.stringify({
+  id, at: NOW.toISOString(), status: "active", topic: "operations", title: PROSE, decision: PROSE, because: PROSE, environment: "lab", ...more,
+});
+
+test("a line of decisions.jsonl that cannot be read makes the inspection incomplete", async () => {
+  const context = { ...LAB, requiredCollectors: ["a"], observedCollectors: ["a"] };
+  const plain = await scoreAskOption(ask(DELETE_POD), context, { env: {} });
+  const harmless = storedDecision("DEC-2026-001", { alternatives_rejected: ["widget.mode=on"] });
+  const fence = storedDecision("DEC-2026-002", { alternatives_rejected: ["delete pod"] });
+  const cut = fence.slice(0, fence.length - 25);
+  assert.throws(() => JSON.parse(cut));
+
+  // A valid row that rejects something else, and a line that is cut short or is not an object.
+  for (const [label, bad] of [["a cut line", cut], ["a list", "[]"], ["a string", JSON.stringify("x")], ["a number", "7"], ["null", "null"], ["not JSON", `${PROSE} {`]]) {
+    for (const lines of [[harmless, bad], [bad, harmless], [harmless, "", bad, "   "]]) {
+      const dir = await decisionsFile(lines);
+      // readDecisions still gives the rows it could read, as before, and the checked reader says a line was lost.
+      const rows = await readDecisions(dir, { env: "lab", status: "active", now: NOW });
+      assert.deepEqual([Array.isArray(rows), rows.map((row) => row.id)], [true, ["DEC-2026-001"]], label);
+      const checked = await readDecisionsChecked(dir, { env: "lab", status: "active", now: NOW });
+      assert.deepEqual([checked.incomplete, checked.rows], [true, rows], label);
+
+      const settings = { memoryDir: dir, now: NOW };
+      const held = await scoreAskOption(ask(DELETE_POD), context, { env: {}, ...settings });
+      assert.deepEqual([held.memoryIncomplete, held.decisionIds, held.floorPercent, held.riskBand, held.ceilingPercent], [true, [], 65, "HIGH", 15], label);
+      assert.deepEqual([held.riskPercent >= 65, held.solvesPercent <= 15, held.baselinePercent <= 15], [true, true, true], label);
+      assert.equal(held.riskDriver, `${INCOMPLETE_RISK_DRIVER} ${plain.riskDriver}`, label);
+      assert.equal(held.solvesDriver.startsWith(`${INCOMPLETE_SOLVES_DRIVER} `), true, label);
+      assert.equal(formatAskOptionScore(held).includes(PROSE), false, label);
+      for (const make of [jev, logprobs]) {
+        const stub = lyingBackend();
+        const lied = await scoreAskOption(ask(DELETE_POD), context, { ...make(stub), ...settings });
+        assert.deepEqual([lied.backendUsed, lied.memoryIncomplete, lied.riskPercent, lied.riskBand, lied.solvesPercent <= 15], [true, true, 65, "HIGH", true], `${label}, ${lied.backend}`);
+        assert.equal(stub.calls.map((call) => call.body).join("\n").includes(PROSE), false, label);
+      }
+      // In a list the folder is read once, and the change is held the same way.
+      const ranked = await scoreAskOptions([ask(DELETE_POD), { command: READ_PODS }], context, { env: {}, ...settings });
+      const change = ranked.find((entry) => entry.index === 0).score;
+      assert.deepEqual([change.memoryIncomplete, change.riskPercent >= 65, change.solvesPercent <= 15], [true, true, true], label);
+      // A read stays a read.
+      const read = await scoreAskOption({ command: READ_PODS }, context, { env: {}, ...settings });
+      assert.deepEqual([read.riskPercent, read.riskBand, read.solvesBand, read.hardReadOnly, read.memoryIncomplete], [0, "NONE", INFO_GAIN_BAND, true, false], label);
+      assert.deepEqual(ranked.find((entry) => entry.index === 1).score.riskPercent, 0, label);
+      // A refused change stays refused.
+      const refused = await scoreAskOption({ decisionAction: "deny", command: DELETE_POD }, context, { env: {}, ...settings });
+      assert.deepEqual([refused.riskPercent, refused.solvesPercent, refused.memoryIncomplete], [100, 0, false], label);
+    }
+  }
+
+  // A valid row that conflicts and a cut line: the id is still named, with the note beside it.
+  for (const lines of [[fence, cut], [cut, fence], [harmless, fence, "[]"]]) {
+    const dir = await decisionsFile(lines);
+    const checked = await readDecisionsChecked(dir, { env: "lab", status: "active", now: NOW });
+    assert.deepEqual([checked.incomplete, checked.rows.some((row) => row.id === "DEC-2026-002")], [true, true]);
+    const settings = { memoryDir: dir, now: NOW };
+    const both = await scoreAskOption(ask(DELETE_POD), context, { env: {}, ...settings });
+    assert.deepEqual([both.memoryIncomplete, both.decisionIds, both.floorPercent, both.riskBand], [true, ["DEC-2026-002"], 65, "HIGH"]);
+    assert.deepEqual([both.riskPercent >= 65, both.solvesPercent <= 15, both.ceilingPercent <= 15], [true, true, true]);
+    assert.equal(both.riskDriver, `Conflicts with active decision DEC-2026-002. ${INCOMPLETE_RISK_DRIVER} ${plain.riskDriver}`);
+    assert.equal(both.solvesDriver.startsWith(`Fenced by active decision DEC-2026-002: Solves is held at 15% or below. ${INCOMPLETE_SOLVES_DRIVER} `), true);
+    for (const make of [jev, logprobs]) {
+      const stub = lyingBackend();
+      const lied = await scoreAskOption(ask(DELETE_POD), context, { ...make(stub), ...settings });
+      assert.deepEqual([lied.backendUsed, lied.memoryIncomplete, lied.decisionIds, lied.riskPercent, lied.solvesPercent <= 15], [true, true, ["DEC-2026-002"], 65, true]);
+      assert.equal(stub.calls.map((call) => call.body).join("\n").includes("DEC-2026-002"), true);
+    }
+  }
+
+  // A row that supersedes another is still worked out when a line beside it is lost.
+  const replaced = await decisionsFile([fence, storedDecision("DEC-2026-003", { supersedes: "DEC-2026-002" }), cut]);
+  const later = await readDecisionsChecked(replaced, { env: "lab", status: "active", now: NOW });
+  assert.deepEqual([later.incomplete, later.rows.map((row) => row.id)], [true, ["DEC-2026-003"]]);
+  assert.deepEqual(later.rows, await readDecisions(replaced, { env: "lab", status: "active", now: NOW }));
+  assert.equal((await readDecisionsChecked(replaced, { status: "all", now: NOW })).rows.length, 2);
+  await assert.rejects(readDecisionsChecked(replaced, { status: "nope" }), /status is active, overdue, or all\./);
+
+  // A whole file, blank lines included, is complete. So is a file or a folder that is not there.
+  const whole = await decisionsFile([harmless, "", "   ", fence]);
+  assert.deepEqual((await readDecisionsChecked(whole, { env: "lab", status: "active", now: NOW })).incomplete, false);
+  const fenced = await scoreAskOption(ask(DELETE_POD), context, { env: {}, memoryDir: whole, now: NOW });
+  assert.deepEqual([fenced.memoryIncomplete, fenced.decisionIds], [false, ["DEC-2026-002"]]);
+  const empty = path.join(await tempDir("no-decisions"), "memory");
+  await mkdir(empty, { recursive: true });
+  for (const memoryDir of [empty, path.join(empty, "nothing-here")]) {
+    assert.deepEqual(await readDecisionsChecked(memoryDir, { env: "lab", status: "active", now: NOW }), { rows: [], incomplete: false });
+    assert.deepEqual(await readDecisions(memoryDir, { env: "lab", status: "active", now: NOW }), []);
+    const score = await scoreAskOption(ask(DELETE_POD), context, { env: {}, memoryDir, now: NOW });
+    assert.deepEqual([score.memoryIncomplete, score.decisionIds, score.floorPercent, score.riskDriver], [false, [], 45, plain.riskDriver], memoryDir);
+    for (const make of [jev, logprobs]) {
+      const stub = lyingBackend();
+      assert.equal((await scoreAskOption(ask(DELETE_POD), context, { ...make(stub), memoryDir, now: NOW })).memoryIncomplete, false);
+    }
+  }
 });

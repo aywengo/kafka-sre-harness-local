@@ -1443,12 +1443,14 @@ async function loadMemory(memoryDir, environment, hints, now) {
   const found = { decisions: [], incidents: [], incomplete: false };
   if (memoryDir === "" || environment === "") return found;
   try {
-    const { readDecisions } = await import("./memory.mjs");
-    const read = fencesOf(await readDecisions(memoryDir, { env: environment, status: "active", now }), environment);
-    found.decisions = read.fences;
-    found.incomplete = read.incomplete;
+    const { readDecisionsChecked } = await import("./memory.mjs");
+    // A line of the file that could not be parsed may have been a fence, so it counts as unread.
+    const read = await readDecisionsChecked(memoryDir, { env: environment, status: "active", now });
+    const fences = fencesOf(read.rows, environment);
+    found.decisions = fences.fences;
+    found.incomplete = read.incomplete === true || fences.incomplete;
   } catch {
-    // readDecisions gives no rows for a file that is not there (ENOENT) and throws for the rest:
+    // The reader gives no rows for a file that is not there (ENOENT) and throws for the rest:
     // a file that is there and cannot be read may hold a fence, so the read is incomplete.
     found.decisions = [];
     found.incomplete = true;
