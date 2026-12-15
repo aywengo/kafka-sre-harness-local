@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { createServer } from "node:http";
 import test from "node:test";
+import { NO_OPTION_EVAL_ENV } from "./option-eval-fixture.mjs";
 import { fileURLToPath } from "node:url";
 import { gateToolCall } from "../src/gate-hook.mjs";
 import { passEnvelope } from "../src/verifier.mjs";
@@ -155,7 +156,7 @@ test.after(async () => {
 function runHook(input, env = {}) {
   return new Promise((resolve) => {
     const child = spawn(process.execPath, [hook], {
-      env: { PATH: process.env.PATH, KAFKA_SRE_VERIFIER_URL: verifierUrl, KAFKA_SRE_AUDIT: auditDir, ...env },
+      env: { PATH: process.env.PATH, ...NO_OPTION_EVAL_ENV, KAFKA_SRE_VERIFIER_URL: verifierUrl, KAFKA_SRE_AUDIT: auditDir, ...env },
       stdio: ["pipe", "pipe", "pipe"],
     });
     let stdout = "";

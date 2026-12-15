@@ -6,6 +6,7 @@ import { mkdtemp, readFile, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import test from "node:test";
+import { NO_OPTION_EVAL_ENV } from "./option-eval-fixture.mjs";
 import { fileURLToPath } from "node:url";
 import writeGate from "../.pi/extensions/write-gate.js";
 import { enforceShellWithVerifier, verifyGatedCommand } from "../src/verifier-execution.mjs";
@@ -191,6 +192,7 @@ function claude(script, input, url, timeoutMs) {
     const child = spawn(process.execPath, [path.join(root, "scripts", script)], {
       env: {
         PATH: process.env.PATH,
+        ...NO_OPTION_EVAL_ENV,
         KAFKA_SRE_CONFIG: configPath,
         KAFKA_SRE_VERIFIER_URL: url,
         KAFKA_SRE_VERIFIER_TIMEOUT_MS: String(timeoutMs),

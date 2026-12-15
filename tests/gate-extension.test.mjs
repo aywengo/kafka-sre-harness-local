@@ -3,6 +3,7 @@ import { mkdtemp, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import test from "node:test";
+import "./option-eval-fixture.mjs";
 import writeGate from "../.pi/extensions/write-gate.js";
 
 // The clock is injected, so the evidence below (dated the day before) never goes stale.

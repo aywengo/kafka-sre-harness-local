@@ -7,6 +7,8 @@ import { enforceShell, enforceTool, listEnvironments } from "../../src/environme
 import { verifyGatedCommand } from "../../src/verifier-execution.mjs";
 import { appendAction } from "../../src/memory.mjs";
 import { appendSessionTrace, resolveTraceDir, traceEnvironmentFor } from "../../src/memory-traces.mjs";
+import { ASK_OPTIONS_TAG, askOptionsNotScored, evaluateAskOptions, extractAskOptions, formatAskOptionsCard, formatVerifiedAskChoices, stripAskOptions } from "../../src/ask-options.mjs";
+import { loadOptionEvalConfig, resolveOptionScorerOptions } from "../../src/option-eval-config.mjs";
 import { formatAskChoiceList, formatAskOptionScore, scoreAskOption, scoreAskOptions } from "../../src/option-scorer.mjs";
 import { reviewVisibleText } from "../../src/verifier-proposals.mjs";
 import { freshRepairState, nextRepairStep, pendingRepairBanner, resolveMaxRetries, reviewFailureBanner, verificationRecord, verificationSummary } from "../../src/verifier-repair.mjs";
@@ -53,6 +55,23 @@ function fileChange(toolName, input) {
   };
 }
 
+// The scorer's settings for this session. A caller that passes optionScorer has
+// chosen them. Otherwise they come from options.optionEvalConfigFile, else the
+// file KAFKA_SRE_OPTION_EVAL_CONFIG names, else config/option-eval.json, and the key from the variable that file names
+// in this process's environment. No file is the deterministic rules. A file
+// that cannot be read or is wrong is the deterministic rules too: a hook does
+// not stop on it. { enabled: false } means the file switched scoring off.
+async function scorerSettings(options) {
+  if (options.optionScorer !== undefined) return options.optionScorer;
+  try {
+    const file = options.optionEvalConfigFile ?? (process.env.KAFKA_SRE_OPTION_EVAL_CONFIG || path.join(root, "config", "option-eval.json"));
+    const config = await loadOptionEvalConfig(file);
+    return resolveOptionScorerOptions(config, process.env);
+  } catch {
+    return { enabled: true, backend: "deterministic" };
+  }
+}
+
 // The decision's action is the whole answer: allow runs, ask goes to the operator
 // (and is refused when there is no UI), anything else is refused with the reason.
 // operator is what the audit record says about the question: approved or rejected
@@ -67,12 +86,16 @@ async function verdict(decision, ctx, asked = {}) {
     let question = decision.reason;
     try {
       const options = asked.options ?? {};
-      const score = await scoreAskOption(
-        { kind: asked.kind, command: asked.command, toolName: asked.toolName, input: asked.input, reason: decision.reason, environment: decision.environment },
-        { private: Boolean(options.private), requiredCollectors: options.requiredCollectors, observedCollectors: options.observedCollectors, findings: options.findings },
-        options.optionScorer,
-      );
-      question = `${decision.reason}\n\n${formatAskOptionScore(score)}`;
+      const scorer = await scorerSettings(options);
+      // Scoring that the config switched off leaves the question as the gate wrote it.
+      if (scorer?.enabled !== false) {
+        const score = await scoreAskOption(
+          { kind: asked.kind, command: asked.command, toolName: asked.toolName, input: asked.input, reason: decision.reason, environment: decision.environment },
+          { private: Boolean(options.private), requiredCollectors: options.requiredCollectors, observedCollectors: options.observedCollectors, findings: options.findings },
+          scorer,
+        );
+        question = `${decision.reason}\n\n${formatAskOptionScore(score)}`;
+      }
     } catch {
       // Not scored. The question is asked as it always was.
     }
@@ -100,7 +123,7 @@ function auditRequest(toolName, input, command) {
 
 // For a caller that offers several options in one question: each option scored
 // and ranked, and the menu text with Risk and Solves under each label.
-export { formatAskChoiceList, scoreAskOptions, scoreAskOptions as scoreAskChoices };
+export { formatAskChoiceList, formatVerifiedAskChoices, scoreAskOptions, scoreAskOptions as scoreAskChoices };
 
 function cancelled(reason) {
   return {
@@ -516,27 +539,117 @@ export default function writeGate(pi, options = {}) {
     return { message: replaceAssistantText(event.message, shown) };
   };
 
-  pi.on("message_end", async (event) => {
+  // A reply may carry one <ASK_OPTIONS> block: a question and up to five
+  // options. Each option is checked by the write gate and the verifier and
+  // scored, and nothing is run. The card is written by the harness after the
+  // review, so it is never read as the model's prose. With interactiveSelect
+  // and a UI, the options that were not refused are offered in a menu. A
+  // choice only tells the model which option the operator picked: the call it
+  // then makes goes through tool_call like any other.
+  const MAX_OPTION_MENUS = 3;
+  let optionMenus = 0;
+
+  async function offerChoice(result, ctx) {
+    if (options.interactiveSelect !== true || !ctx?.hasUI || typeof ctx.ui?.select !== "function") return null;
+    const open = result.options.filter((entry) => entry.selectable && !entry.score.hardBlocked);
+    if (open.length === 0 || optionMenus >= MAX_OPTION_MENUS) return null;
+    optionMenus += 1;
+    const labels = open.map((entry) => `${entry.rank}. ${entry.label}`);
+    let picked;
+    try {
+      picked = await ctx.ui.select(result.question || "Kafka SRE options", labels);
+    } catch {
+      return null;
+    }
+    const at = labels.indexOf(picked);
+    if (at === -1) return "No option was chosen.";
+    const followUp = `Kafka SRE option check: the operator chose option ${labels[at]}. Nothing was run. A command or a tool call for it still goes through the write gate and the verifier.`;
+    if (typeof pi.sendUserMessage === "function") {
+      // Remembered before the call, so the echo is taken for ours and not for a new operator prompt.
+      sentFeedback.push(followUp);
+      if (sentFeedback.length > MAX_SENT_FEEDBACK) sentFeedback.shift();
+      try {
+        const sent = pi.sendUserMessage(followUp, { deliverAs: "followUp" });
+        if (sent && typeof sent.then === "function") await sent;
+      } catch {
+        // The text stays remembered: Pi may have delivered it.
+      }
+    }
+    return `The operator chose option ${labels[at]}. Nothing was run.`;
+  }
+
+  // The note shown under the reply for its option block.
+  async function checkAskOptions(text, ctx) {
+    const found = extractAskOptions(text);
+    if (!found.found) return null;
+    if (!found.ok) return askOptionsNotScored(found.reason);
+    const loaded = await loadEnvironments();
+    if (loaded && !Array.isArray(loaded)) return askOptionsNotScored(loaded.error);
+    const result = await evaluateAskOptions(found.request, {
+      environments: Array.isArray(loaded) ? loaded : null,
+      environmentName: options.environmentName,
+      now: now(),
+      verifierOptions: {
+        baseUrl: options.verifierUrl,
+        timeoutMs: options.verifierTimeoutMs,
+        fetchImpl: options.verifierFetch,
+        readFileImpl: options.readFileImpl,
+      },
+      verifyExecution: verify,
+      observedCollectors: options.observedCollectors,
+      requiredCollectors: options.requiredCollectors,
+      findings: options.findings,
+      private: Boolean(options.private),
+      scorerOptions: await scorerSettings(options),
+    });
+    if (!result.ok) return askOptionsNotScored(result.reason);
+    const card = formatAskOptionsCard(result);
+    const chosen = await offerChoice(result, ctx);
+    return chosen ? `${card}\n${chosen}` : card;
+  }
+
+  pi.on("message_end", async (event, ctx) => {
     const role = event?.message?.role;
     // A user message that is not one of our follow-ups is a new operator prompt.
     if (role === "user" && !sentFeedback.includes(assistantText(event.message))) {
       diagnosticRuns = 0;
       diagnosticSeen.clear();
+      optionMenus = 0;
     }
-    // The review starts first and runs as it always did. A plan is looked at
-    // only after it, and only adds a note under what the review shows.
+    // The review starts first and runs as it always did. A plan or an option
+    // block is looked at only after it, and only adds a note under what the
+    // review shows.
     const reviewing = reviewMessage(event);
-    if (role !== "assistant" || !diagnosticEnabled()) return reviewing;
+    if (role !== "assistant") return reviewing;
     const text = assistantText(event.message);
-    if (!text.includes(`<${DIAGNOSTIC_PLAN_TAG}>`)) return reviewing;
+    const hasPlan = diagnosticEnabled() && text.includes(`<${DIAGNOSTIC_PLAN_TAG}>`);
+    const hasOptions = text.includes(`<${ASK_OPTIONS_TAG}>`);
+    if (!hasPlan && !hasOptions) return reviewing;
     const outcome = await reviewing;
-    // A repair is waiting for the model's answer. That answer is the next
-    // turn, so a plan in this reply does not run and adds no second follow-up.
-    const note = awaitingEcho !== null
-      ? "Kafka SRE diagnostic plan: Not checked. The verifier asked for a repair of this reply first. No command was run."
-      : await runDiagnosticPlan(text);
-    if (!note) return outcome;
     const shown = outcome?.message ?? event.message;
-    return { message: replaceAssistantText(shown, `${assistantText(shown)}\n\n${note}`) };
+    const notes = [];
+    if (hasPlan) {
+      // A repair is waiting for the model's answer. That answer is the next
+      // turn, so a plan in this reply does not run and adds no second follow-up.
+      const note = awaitingEcho !== null
+        ? "Kafka SRE diagnostic plan: Not checked. The verifier asked for a repair of this reply first. No command was run."
+        : await runDiagnosticPlan(text);
+      if (note) notes.push(note);
+    }
+    // The raw block is taken out of what is shown, whatever became of it.
+    const body = hasOptions ? stripAskOptions(assistantText(shown)) : assistantText(shown);
+    if (hasOptions) {
+      let note;
+      try {
+        note = awaitingEcho !== null
+          ? askOptionsNotScored("The verifier asked for a repair of this reply first.")
+          : await checkAskOptions(text, ctx);
+      } catch {
+        note = askOptionsNotScored("The options could not be checked.");
+      }
+      if (note) notes.push(note);
+    }
+    if (notes.length === 0 && body === assistantText(shown)) return outcome;
+    return { message: replaceAssistantText(shown, [body, ...notes].filter((part) => part !== "").join("\n\n")) };
   });
 }

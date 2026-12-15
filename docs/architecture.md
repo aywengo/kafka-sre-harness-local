@@ -140,9 +140,9 @@ MCP reads are tool names, after the `mcp__server__` prefix, that start with `lis
 | `.pi/settings.json` | `defaultThinkingLevel` `off` |
 | `.pi/APPEND_SYSTEM.md` | Extra system prompt: quote tool output, sort statements under Observed, Cited, Hypothesis, and Not checked, keep Secrets out of replies, throttle 0 is tight |
 | `skills/*/SKILL.md` | The one set of skills for every harness: the CLI driver, Strimzi health, consumer lag, schema change, incident triage, loops (defining checks, follow-ups and alerts), the knowledge base (what to record, where, and how), runbooks (finding by finding: read-only checks, what it means, what the operator changes), gitops-remediation (a manifest change as a pull request, through `propose`), and `no-ai-slop` (how to write a reply, from a third party under the MIT license; see its `SOURCE.md`). `.pi/skills` and `.claude/skills` are links to it |
-| `.claude/settings.json`, `scripts/claude-gate.mjs` | Claude Code's `PreToolUse` hook: the same policy as the Pi extension, through `src/gate-hook.mjs`, failing closed |
+| `.claude/settings.json`, `scripts/claude-gate.mjs` | Claude Code's `PreToolUse` hook: the same policy as the Pi extension, through `src/gate-hook.mjs`, failing closed. An `ask` answer ends with a `Risk:` and a `Solves:` line |
 | `.pi/mcp.json` | Schema Registry viewer and brokers image, both `enabled: false`, and the bridge to the loopback verifier (`scripts/verifier-mcp.mjs`) |
-| `.pi/extensions/write-gate.js` | `tool_call` and `user_bash` hooks into `policy.mjs`; Pi's own `edit` and `write`, and any tool it does not know, are an `ask`. Each question it asks ends with a `Risk:` and a `Solves:` line. With `KAFKA_SRE_PI_DIAGNOSTIC_PLAN=1`, it also runs a guarded diagnostic chain |
+| `.pi/extensions/write-gate.js` | `tool_call` and `user_bash` hooks into `policy.mjs`; Pi's own `edit` and `write`, and any tool it does not know, are an `ask`. Each question it asks ends with a `Risk:` and a `Solves:` line. A reply that holds one `<ASK_OPTIONS>` block has every option checked, scored and ranked before it is shown. With `KAFKA_SRE_PI_DIAGNOSTIC_PLAN=1`, it also runs a guarded diagnostic chain |
 | `examples/models.ollama.json` | Copy or merge into `~/.pi/agent/models.json` |
 | `AGENTS.md` | Short rules loaded with the project |
 
@@ -180,6 +180,8 @@ The second layer is the containment. `auto` tries Seatbelt, then docker, then po
 | `src/unified-diff.mjs` | A unified diff of two texts, and its line counts, for a proposal |
 | `src/risk-judge.mjs` | The optional risk judge: when to ask `evaluate_risk`, and how its answer can move `allow` to `ask` and never lower a word |
 | `src/option-scorer.mjs` | Risk % and Solves % for an option an operator is asked about: a rule floor under Risk, an evidence ceiling over Solves, and two optional model backends that can only raise the first and lower the second. No network call by default |
+| `src/option-eval-config.mjs` | Reads `config/option-eval.json`: whether options are scored, which backend scores them, and the name of the environment variable that holds the backend's key. The file never holds the key itself |
+| `src/ask-options.mjs` | One `<ASK_OPTIONS>` block of one to five options: reads it, sends every option through the write gate and the verifier, pins a refused one at Risk 100% and Solves 0%, and ranks the rest. It runs none of them |
 | `src/audit.mjs` | The local, append-only audit log: one hash-only line for each gate, verifier and proposal decision |
 | `src/memory.mjs` | Month action logs, decision journal, flags, skill proposals, agent notes |
 | `src/memory-index.mjs` | The SQLite FTS index `memory recall` rebuilds from the files, including `memory/archive/` |

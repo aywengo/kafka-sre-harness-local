@@ -6,6 +6,7 @@ import { createServer as createNetServer } from "node:net";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import test, { after } from "node:test";
+import { NO_OPTION_EVAL_ENV } from "./option-eval-fixture.mjs";
 import { fileURLToPath } from "node:url";
 import writeGate from "../.pi/extensions/write-gate.js";
 import * as auditModule from "../src/audit.mjs";
@@ -581,7 +582,7 @@ test("the module has no way to rewrite, truncate, rename or delete an audit file
 
 function runNode(args, { input = "", env = {}, cwd = root, timeoutMs = 60000 } = {}) {
   return new Promise((resolve, reject) => {
-    const child = spawn(process.execPath, args, { cwd, env: { PATH: process.env.PATH, ...env }, stdio: ["pipe", "pipe", "pipe"] });
+    const child = spawn(process.execPath, args, { cwd, env: { PATH: process.env.PATH, ...NO_OPTION_EVAL_ENV, ...env }, stdio: ["pipe", "pipe", "pipe"] });
     let stdout = "";
     let stderr = "";
     child.stdout.setEncoding("utf8");
@@ -818,18 +819,30 @@ test("a failed audit write changes neither the answer nor the exit code of the h
   }
 });
 
-test("the Claude Code hook's answer is exactly the line it always was", async () => {
+test("the Claude Code hook's answer is the line it always was, and an ask adds only its Risk and Solves lines", async () => {
   const environments = standardEnvironments();
   const config = await writeConfig(environments);
   const pass = await startFixture({ kind: "pass" });
   try {
-    const audit = path.join(await temp(), "audit");
+    const base = await temp();
+    const audit = path.join(base, "audit");
+    // A file that is not there: the scorer uses its rules, with no backend.
+    const scoring = { KAFKA_SRE_OPTION_EVAL_CONFIG: path.join(base, "option-eval.json") };
     for (const [command, word] of [[WRITE_DENIED, "deny"], [WRITE_ASK, "ask"]]) {
       const reason = enforceShell(command, listEnvironments({ environments }), { now: new Date() }).reason;
-      const expected = `${JSON.stringify({ hookSpecificOutput: { hookEventName: "PreToolUse", permissionDecision: word, permissionDecisionReason: `Kafka SRE write gate: ${reason}` } })}\n`;
-      const run = await hook(config, pass.url, audit, bash(command));
-      assert.equal(run.stdout, expected);
+      const line = `Kafka SRE write gate: ${reason}`;
+      const run = await hook(config, pass.url, audit, bash(command), scoring);
       assert.equal(run.stderr, "");
+      const output = JSON.parse(run.stdout).hookSpecificOutput;
+      assert.equal(output.permissionDecision, word);
+      if (word === "deny") {
+        assert.equal(run.stdout, `${JSON.stringify({ hookSpecificOutput: { hookEventName: "PreToolUse", permissionDecision: word, permissionDecisionReason: line } })}\n`);
+        continue;
+      }
+      const [first, score, ...rest] = output.permissionDecisionReason.split("\n\n");
+      assert.equal(first, line);
+      assert.deepEqual(rest, []);
+      assert.match(score, /^Risk: {3}\d{1,3}% \([A-Z ]+\) — .+\nSolves: \d{1,3}% \([A-Z ]+\) — .+$/);
     }
   } finally {
     await pass.close();

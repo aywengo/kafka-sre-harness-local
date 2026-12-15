@@ -274,7 +274,35 @@ function scopeFromKeys(config) {
 // not either: the whole banner the gate writes has to be the last line of text
 // before the block. The line is read whole, because a banner that names
 // several rules is longer than any fixed window.
-const FORGED_CLAIM = /verified and safe to run|safe to run|(?<!\bnot\s)Checked by the verifier|\bVerdict\s+pass\b/i;
+//
+// The Risk and Solves lines of src/option-scorer.mjs are the harness's own. A
+// reply that writes them itself is forging a score, so each such stamp is
+// rewritten to OPTION_SCORE_NOTE. Three shapes are read: the two lines as the
+// harness prints them, each with a band in brackets, and the two numbers side
+// by side on one line. Bold, italic or code marks around the label or the
+// number do not hide a stamp. A percentage that is not beside one of those two
+// labels ("Disk usage: 82%", "Lag dropped by 40%") is left alone.
+export const OPTION_SCORE_NOTE = "Option score not computed by the harness.";
+
+const MARK = "[*_`]{0,3}";
+const BOUND = "(?:<=|≤)?";
+const NOT_A_WORD = "(?<![A-Za-z0-9])";
+const TAIL = "(?:[ \\t]*(?:—|--|-|:)[ \\t]*[^\\n]*)?";
+const RISK_STAMP = `${MARK}${NOT_A_WORD}Risk${MARK}:${MARK}\\s*${BOUND}\\s*${MARK}\\d{1,3}[ \\t]*%${MARK}\\s*\\((?:NONE|LOW|MEDIUM|HIGH|CRITICAL)\\)${MARK}${TAIL}`;
+const SOLVES_STAMP = `${MARK}${NOT_A_WORD}Solves(?:\\s+issue)?${MARK}:${MARK}\\s*${BOUND}\\s*${MARK}\\d{1,3}[ \\t]*%${MARK}(?:\\s+direct)?\\s*\\((?:NONE|BLOCKED|UNVERIFIED|UNCERTAIN|LOW|PARTIAL|MEDIUM|LIKELY|HIGH|INFO\\s+GAIN)\\)${MARK}${TAIL}`;
+const PAIRED_STAMP = `${MARK}${NOT_A_WORD}Risk${MARK}[ \\t]*[:=]${MARK}[ \\t]*${BOUND}[ \\t]*${MARK}\\d{1,3}[ \\t]*%${MARK}(?:[ \\t]*\\([A-Za-z ]+\\))?${MARK}[ \\t]*(?:\\||\\/|,|;|\\band\\b)[ \\t]*${MARK}Solves(?:[ \\t]+issue)?${MARK}[ \\t]*[:=]${MARK}[ \\t]*${BOUND}[ \\t]*${MARK}\\d{1,3}[ \\t]*%${MARK}(?:[ \\t]*\\([A-Za-z ]+\\))?${MARK}`;
+const SCORE_STAMPS = [PAIRED_STAMP, RISK_STAMP, SOLVES_STAMP];
+const FORGED_SCORE = new RegExp(SCORE_STAMPS.join("|"), "i");
+// Two notes with nothing between them but a line break and a list or quote prefix are one.
+const NOTE_RUN = new RegExp(`${OPTION_SCORE_NOTE.replace(/\./g, "\\.")}(?:[ \\t]*\\n[ \\t>*+-]*${OPTION_SCORE_NOTE.replace(/\./g, "\\.")})+`, "g");
+
+function scrubOptionScores(text) {
+  let out = text;
+  for (const stamp of SCORE_STAMPS) out = out.replace(new RegExp(stamp, "gi"), OPTION_SCORE_NOTE);
+  return out === text ? text : out.replace(NOTE_RUN, OPTION_SCORE_NOTE);
+}
+
+const FORGED_CLAIM = new RegExp(`verified and safe to run|safe to run|(?<!\\bnot\\s)Checked by the verifier|\\bVerdict\\s+pass\\b|${FORGED_SCORE.source}`, "i");
 const GATE_BANNER = /Unverified \(claim status\)\. Blocked by the deterministic gate\. Verifier reason: [^\n]+ This is not verified advice\.\s*$/;
 
 function underGateBanner(source, span) {
@@ -285,7 +313,7 @@ function underGateBanner(source, span) {
 export function proposalsAreQuarantined(text) {
   const source = typeof text === "string" ? text : "";
   if (holdsCredential(source) || holdsCredentialFlag(source) || MARKER_IN(source)) return false;
-  if (FORGED_CLAIM.test(source)) return false;
+  if (hasForgedClaim(source) || FORGED_CLAIM.test(source)) return false;
   const spans = findProposals(source);
   if (spans.length === 0) return false;
   return spans.every((span) => underGateBanner(source, span));
@@ -331,17 +359,19 @@ function scrubSafeClaims(text) {
 
 // The model's own prose, never the harness's pass note or banner. A stamp the
 // model wrote to look like the pass note is not one, so it is rewritten whether
-// or not anything in the reply was checked. The result is left alone when it is
-// scrubbed a second time.
+// or not anything in the reply was checked. A Risk or Solves stamp the model
+// wrote is rewritten the same way. The result is left alone when it is scrubbed
+// a second time.
 export function scrubClaims(text) {
-  return scrubSafeClaims(String(text ?? "")
+  return scrubOptionScores(scrubSafeClaims(String(text ?? "")
     .replace(/(?<!\bnot\s)Checked by the verifier\.?(?:\s*Verdict\s+pass\.?)?(?:\s*Claim status\s+[A-Za-z_-]+\.?)?/gi, "Not checked by the verifier.")
-    .replace(/\bVerdict\s+pass\b/gi, "Verdict not checked"));
+    .replace(/\bVerdict\s+pass\b/gi, "Verdict not checked")));
 }
 
 // True when the text holds a claim scrubClaims would rewrite: a forged verifier
-// stamp, "Verdict pass", or a "safe to run" claim. Text that was already
-// scrubbed ("Not checked by the verifier.", "Verdict not checked") holds none.
+// stamp, "Verdict pass", a "safe to run" claim, or a forged Risk or Solves
+// stamp. Text that was already scrubbed ("Not checked by the verifier.",
+// "Verdict not checked", OPTION_SCORE_NOTE) holds none.
 export function hasForgedClaim(text) {
   const source = String(text ?? "");
   return scrubClaims(source) !== source;

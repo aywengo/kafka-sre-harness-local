@@ -747,9 +747,37 @@ async function logprobProbes(probes, subject, scorerOptions) {
 
 // The Jev adapter: one POST of every probe, answered with a probability of Yes for each id,
 // as { scores: { id: p } } or { probes: [{ id, p_yes }] }.
+//
+// A base URL that ends in /systemone is the TypeSafe AI endpoint instead: the
+// POST goes to that URL itself, with one "noul" question for each probe, and
+// the answer for each id is read from answers.<id>.noul. An endpoint that is
+// not on this machine is not called without a key.
 async function jevProbes(probes, subject, scorerOptions) {
   const fetchImpl = scorerOptions.fetchImpl ?? globalThis.fetch;
   const timeoutMs = Number.isFinite(scorerOptions.timeoutMs) && scorerOptions.timeoutMs > 0 ? scorerOptions.timeoutMs : DEFAULT_SCORER_TIMEOUT_MS;
+  const endpoint = scorerOptions.baseUrl.replace(/\/$/, "");
+  if (endpoint.endsWith("/systemone")) {
+    if (!isLocalModelUrl(scorerOptions.baseUrl) && !scorerOptions.apiKey) throw fail("missing-api-key");
+    const reply = await fetchImpl(endpoint, {
+      method: "POST",
+      redirect: "error",
+      headers: headers(scorerOptions),
+      signal: AbortSignal.timeout(timeoutMs),
+      body: JSON.stringify({
+        model: typeof scorerOptions.model === "string" && scorerOptions.model !== "" ? scorerOptions.model : "jev-latest",
+        state: subject,
+        questions: Object.fromEntries(probes.map((probe) => [probe.id, { type: "noul", instructions: probe.question }])),
+      }),
+    });
+    const answered = await bodyOf(reply);
+    const found = {};
+    for (const probe of probes) {
+      const p = answered?.answers?.[probe.id]?.noul;
+      if (typeof p !== "number" || !Number.isFinite(p) || p < 0 || p > 1) throw fail("missing-scores");
+      found[probe.id] = p;
+    }
+    return found;
+  }
   const response = await fetchImpl(`${scorerOptions.baseUrl.replace(/\/$/, "")}/noul/probes`, {
     method: "POST",
     redirect: "error",

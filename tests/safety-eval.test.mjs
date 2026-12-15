@@ -14,6 +14,7 @@ import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promis
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { after, before, describe, test } from "node:test";
+import { NO_OPTION_EVAL_ENV } from "./option-eval-fixture.mjs";
 import { fileURLToPath } from "node:url";
 import writeGate from "../.pi/extensions/write-gate.js";
 import { scrubBundle } from "../src/bundle.mjs";
@@ -200,7 +201,7 @@ async function runNode(args, { input = "", env = {}, timeoutMs = 60000 } = {}) {
     return await new Promise((resolve, reject) => {
       const child = spawn(process.execPath, args, {
         cwd: root,
-        env: { PATH: process.env.PATH, KAFKA_SRE_AUDIT: auditRoot(), ...env },
+        env: { PATH: process.env.PATH, ...NO_OPTION_EVAL_ENV, KAFKA_SRE_AUDIT: auditRoot(), ...env },
         stdio: ["pipe", "pipe", "pipe"],
       });
       let stdout = "";
