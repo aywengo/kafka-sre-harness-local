@@ -594,7 +594,11 @@ export function epistemicSolvesBounds(option, context = {}, unread = false) {
   const item = plain(option) ? option : {};
   const risk = deterministicRiskFloor(item, context, unread);
   const required = unique(context?.requiredCollectors);
-  const observed = unique(context?.observedCollectors);
+  // What was observed is the context's. An option about another environment carries its own
+  // list (option.observedCollectors), and that list can only take away: a check counts when
+  // both name it, so an option never adds evidence for itself.
+  const seen = unique(context?.observedCollectors);
+  const observed = Array.isArray(item.observedCollectors) ? seen.filter((id) => unique(item.observedCollectors).includes(id)) : seen;
   const missing = required.filter((id) => !observed.includes(id));
   const base = { observed, required, missing, isDiagnostic: false, mismatch: false };
 
@@ -828,6 +832,13 @@ function validUrl(raw) {
 const MAX_CREDENTIAL_DEPTH = 16;
 const MAX_CREDENTIAL_NODES = 2000;
 const MAX_CREDENTIAL_STEPS = 4000;
+// The rows of memory a caller loaded itself (context.activeDecisions, context.pastIncidents) are
+// counted apart, so a long list of decisions does not use up what the option and the rest of
+// the context may hold. The same rules read every row. Only these two keys of the context
+// itself are counted here: the same name on the option, or deeper, is counted with the rest.
+const MEMORY_LIST_KEYS = new Set(["activeDecisions", "pastIncidents"]);
+const MAX_MEMORY_SCREEN_NODES = 80000;
+const MAX_MEMORY_SCREEN_STEPS = 400000;
 
 // The marker the safety eval plants where a secret would sit. It has no flag or name beside it
 // to give it away, so it is named here, as src/incidents-memory.mjs names it.
@@ -858,8 +869,8 @@ function plainSnapshot(option, context) {
   const above = new WeakSet();
   const memo = new WeakMap();
   const leaf = (value) => ({ snap: value, height: LEAF_HEIGHT });
-  let nodes = 0;
-  let steps = 0;
+  const main = { nodes: 0, steps: 0, maxNodes: MAX_CREDENTIAL_NODES, maxSteps: MAX_CREDENTIAL_STEPS };
+  const rows = { nodes: 0, steps: 0, maxNodes: MAX_MEMORY_SCREEN_NODES, maxSteps: MAX_MEMORY_SCREEN_STEPS };
   let lossy = false;
   let credential = false;
   const drop = () => {
@@ -872,7 +883,9 @@ function plainSnapshot(option, context) {
   // { snap, height } for a value. The height is 0 for a scalar and for an empty object or list,
   // and one more than its tallest member's for the rest, so a value read once is known to fit,
   // or not, wherever it is met again.
-  const walk = (value, depth) => {
+  // count is the budget the value is counted in. memoryLists is true for the context itself and
+  // for nothing else: its two lists of memory rows are then counted in their own budget.
+  const walk = (value, depth, count = main, memoryLists = false) => {
     if (depth > MAX_CREDENTIAL_DEPTH) return drop();
     const type = typeof value;
     if (type === "function") return drop();
@@ -883,15 +896,15 @@ function plainSnapshot(option, context) {
     if (above.has(value)) return drop();
     const cached = memo.get(value);
     if (cached) return depth + cached.height > MAX_CREDENTIAL_DEPTH ? drop() : cached;
-    nodes += 1;
-    if (nodes > MAX_CREDENTIAL_NODES) return drop();
+    count.nodes += 1;
+    if (count.nodes > count.maxNodes) return drop();
     const list = Array.isArray(value);
     if (!list && !plainData(value)) return drop();
 
     // Every own key, then every descriptor, before any value is used.
     const keys = Reflect.ownKeys(value);
-    steps += keys.length;
-    if (steps > MAX_CREDENTIAL_STEPS) return drop();
+    count.steps += keys.length;
+    if (count.steps > count.maxSteps) return drop();
     const members = [];
     let length = null;
     for (const name of keys) {
@@ -910,7 +923,7 @@ function plainSnapshot(option, context) {
     let height = LEAF_HEIGHT;
     for (const [name, raw] of members) {
       if (!list) screen(name);
-      const child = walk(raw, depth + 1);
+      const child = walk(raw, depth + 1, memoryLists && !list && MEMORY_LIST_KEYS.has(name) && Array.isArray(raw) ? rows : count);
       height = Math.max(height, child.height + 1);
       put(snap, name, child.snap);
       if (list) continue;
@@ -930,19 +943,22 @@ function plainSnapshot(option, context) {
   };
   try {
     const first = walk(option, 0).snap;
-    const second = walk(context, 0).snap;
+    const second = walk(context, 0, main, true).snap;
     return { option: plain(first) ? first : {}, context: plain(second) ? second : {}, clean: !lossy && !credential, lossy };
   } catch {
     return { option: {}, context: {}, clean: false, lossy: true };
   }
 }
 
-// True in a sandbox rehearsal: scorerOptions.sandbox, or KAFKA_SRE_SANDBOX=1 in scorerOptions.env
-// when that is given, else in this process's environment.
-function sandboxOf(scorerOptions) {
-  if (scorerOptions?.sandbox === true) return true;
-  const env = scorerOptions?.env ?? process.env;
-  return env !== null && typeof env === "object" && env.KAFKA_SRE_SANDBOX === "1";
+// True in a sandbox rehearsal. Every sign of one counts, and none takes another away:
+// KAFKA_SRE_SANDBOX=1 in this process, the same in scorerOptions.env, scorerOptions.sandbox,
+// and context.sandbox. An env a caller gives can add a sandbox and can never hide the process's.
+function sandboxOf(scorerOptions, context) {
+  const given = scorerOptions?.env;
+  return process.env?.KAFKA_SRE_SANDBOX === "1"
+    || (given !== null && typeof given === "object" && given.KAFKA_SRE_SANDBOX === "1")
+    || scorerOptions?.sandbox === true
+    || context?.sandbox === true;
 }
 
 // snapshot is what plainSnapshot gave for the option and the context when it is clean, or null.
@@ -955,8 +971,8 @@ async function askBackend(backend, snapshot, scorerOptions, risk, solves) {
   if (risk.hardBlocked) return refusal("not-asked-blocked");
   const isPrivate = context?.private === true || scorerOptions.private === true;
   // A sandbox rehearsal sends nothing off this machine, as a private session does. The variable
-  // is read from scorerOptions.env when a caller gives one, else from this process.
-  const sandboxed = sandboxOf(scorerOptions) || context?.sandbox === true;
+  // is read from this process and from scorerOptions.env, and either one is enough.
+  const sandboxed = sandboxOf(scorerOptions, context);
   const baseUrl = scorerOptions.baseUrl;
   if (backend === "jev") {
     if (isPrivate) return refusal("refused-private");
@@ -985,7 +1001,8 @@ async function askBackend(backend, snapshot, scorerOptions, risk, solves) {
 
 // ---- operational memory -----------------------------------------------------------------------------------
 //
-// Two kinds of record from memory/ bound a score, for one matched environment and for no other.
+// Two kinds of record from memory/ bound a score, for one matched environment and for no other:
+// the option's own (option.environment) when it carries one, else the context's.
 // A decision in force (DEC-*) is a fence: a change that goes against it is HIGH risk and is not
 // counted as a fix. A confirmed incident episode (inc_*) is history: its id is named and no
 // number moves, because memory is not an observation. Only an id that matches its pattern is
@@ -996,9 +1013,17 @@ export const DECISION_CONFLICT_FLOOR = 65;
 export const DECISION_CONFLICT_SOLVES_CAP = 15;
 export const SAFE_DECISION_ID = /^(?:DEC-\d{4}-\d{3,})$/;
 export const SAFE_INCIDENT_ID = /^inc_[A-Za-z0-9._-]{2,60}$/;
+// What the two lines say when the decisions in force could not all be read. Fixed words.
+export const INCOMPLETE_RISK_DRIVER = "Active-decision inspection was incomplete, so the change is held as if a decision fenced it.";
+export const INCOMPLETE_SOLVES_DRIVER = "Active-decision inspection was incomplete: Solves is held at 15% or below.";
 const MEMORY_ENV = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
 const MAX_MEMORY_IDS = 3;
-const MAX_MEMORY_ROWS = 200;
+// How many rows are read and how many alternatives of one decision. Every row read is matched:
+// only the ids that are shown are cut to MAX_MEMORY_IDS. A list longer than its cap was not read
+// in full, and that is said (incomplete), never passed over.
+const MAX_DECISION_SCAN = 10000;
+const MAX_DECISION_ALTERNATIVES = 256;
+const MAX_INCIDENT_SCAN = 10000;
 const MAX_MEMORY_LIST = 16;
 const MAX_MEMORY_TEXT = 400;
 const MAX_MEMORY_HINTS = 64;
@@ -1039,8 +1064,11 @@ function ownStrings(value, key, max = MAX_MEMORY_LIST) {
 
 // The one environment memory is read for, or "". A gate decision that matched no environment
 // says "unmatched (...)", and one about several joins them with a comma: neither is one environment.
-export function memoryEnvironment(context) {
-  const raw = own(context, "environment");
+// An option that carries an environment of its own is read for that one and never for the
+// context's: "" on the option says it has no single environment, so it reads no memory.
+export function memoryEnvironment(context, option) {
+  const mine = own(option, "environment");
+  const raw = mine !== undefined ? mine : own(context, "environment");
   if (typeof raw !== "string") return "";
   const text = raw.trim();
   if (text === "" || text.startsWith("unmatched") || text.includes(",") || !MEMORY_ENV.test(text)) return "";
@@ -1053,11 +1081,15 @@ function memoryDirOf(context, settings) {
 }
 
 // The decisions that are fences here: a safe id, in force, not replaced, for this environment
-// or for all of them. Each is cut down to its id, its scope and what it rejected.
+// or for all of them. Each is cut down to its id, its scope and what it rejected. None is left
+// out for being old: incomplete says that the list, or what one decision rejected, is longer
+// than what is read here.
 function fencesOf(rows, environment) {
   const kept = [];
   const replaced = new Set();
-  for (const row of ownList(rows, 4000)) {
+  const length = Array.isArray(rows) ? own(rows, "length") : 0;
+  let incomplete = Number.isInteger(length) && length > MAX_DECISION_SCAN;
+  for (const row of ownList(rows, MAX_DECISION_SCAN)) {
     if (row === null || typeof row !== "object" || Array.isArray(row)) continue;
     const supersedes = ownText(row, "supersedes", 40);
     if (supersedes) replaced.add(supersedes);
@@ -1071,21 +1103,26 @@ function fencesOf(rows, environment) {
     const name = typeof env === "string" ? env.trim() : (env === undefined || env === null ? "" : null);
     if (name === null || (name !== "" && name !== environment)) continue;
     const scope = own(row, "scope");
+    const alternatives = own(row, "alternatives_rejected");
+    const many = Array.isArray(alternatives) ? own(alternatives, "length") : 0;
     kept.push({
       id,
       cluster: ownText(scope, "cluster", 200),
       namespace: ownText(scope, "namespace", 200),
       resource: ownText(scope, "resource", 200),
-      rejected: ownStrings(row, "alternatives_rejected"),
+      rejected: ownStrings(row, "alternatives_rejected", MAX_DECISION_ALTERNATIVES),
+      unread: Number.isInteger(many) && many > MAX_DECISION_ALTERNATIVES,
     });
   }
-  return kept.filter((fence) => !replaced.has(fence.id)).slice(-MAX_MEMORY_ROWS);
+  const fences = kept.filter((fence) => !replaced.has(fence.id));
+  if (fences.some((fence) => fence.unread)) incomplete = true;
+  return { fences, incomplete };
 }
 
 // The confirmed episodes of this environment and of no other, cut down to id, keys and resources.
 function episodesOf(rows, environment) {
   const kept = [];
-  for (const row of ownList(rows, MAX_MEMORY_ROWS)) {
+  for (const row of ownList(rows, MAX_INCIDENT_SCAN)) {
     if (row === null || typeof row !== "object" || Array.isArray(row)) continue;
     const id = own(row, "id");
     if (typeof id !== "string" || !SAFE_INCIDENT_ID.test(id)) continue;
@@ -1272,14 +1309,15 @@ function optionTargets(option, context) {
   }
   for (const key of ["summary", "label"]) if (typeof option[key] === "string") texts.push(option[key]);
 
-  // The environment's own namespace counts only when the option names none.
-  if (namespaces.size === 0) space(ownText(context, "namespace", 253));
+  // The environment's own namespace counts only when the option names none. The place the
+  // harness resolved for this option (option.namespace, option.cluster) comes before the context's.
+  if (namespaces.size === 0) space(ownText(option, "namespace", 253) || ownText(context, "namespace", 253));
   return {
     names,
     pairs,
     labels: [...labels].slice(0, MAX_MEMORY_HINTS),
     namespaces,
-    cluster: ownText(context, "cluster", 253).toLowerCase(),
+    cluster: (ownText(option, "cluster", 253) || ownText(context, "cluster", 253)).toLowerCase(),
     actions: actions.join("\n").slice(0, MAX_MATCH_CHARS),
     text: matchText(texts.join("\n")),
   };
@@ -1375,9 +1413,12 @@ export function matchOperationalMemory(option, context, risk, memory) {
       episode.findingKeys.some((key) => keys.findingKeys.includes(key))
       || episode.resources.some((resource) => keys.resources.includes(resource) || actsOn(targets, resource))
     )).map((episode) => episode.id);
-    return { decisionIds: firstIds(decisionIds), incidentIds: firstIds(incidentIds) };
+    const found = { decisionIds: firstIds(decisionIds), incidentIds: firstIds(incidentIds) };
+    // The decisions could not all be read, so a change may go against one that was not seen.
+    if (memory.incomplete === true && !risk?.hardReadOnly) found.incomplete = true;
+    return found;
   } catch {
-    return none;
+    return memory.incomplete === true && !risk?.hardReadOnly ? { ...none, incomplete: true } : none;
   }
 }
 
@@ -1393,18 +1434,24 @@ function memoryHints(option, context) {
   }
 }
 
-// Reads memory/ for one environment. A folder that is missing or cannot be read is no memory.
+// Reads memory/ for one environment. A folder or a decisions file that is not there is no
+// memory. A decisions file that is there and cannot be read is an incomplete read.
 // The decisions come from readDecisions, the rows matchActiveDecisions filters: in force, for
 // this environment or for all. The scope of each is compared here, because a scope the option
 // does not name must not hide the row. Episodes are the same environment's only.
 async function loadMemory(memoryDir, environment, hints, now) {
-  const found = { decisions: [], incidents: [] };
+  const found = { decisions: [], incidents: [], incomplete: false };
   if (memoryDir === "" || environment === "") return found;
   try {
     const { readDecisions } = await import("./memory.mjs");
-    found.decisions = fencesOf(await readDecisions(memoryDir, { env: environment, status: "active", now }), environment);
+    const read = fencesOf(await readDecisions(memoryDir, { env: environment, status: "active", now }), environment);
+    found.decisions = read.fences;
+    found.incomplete = read.incomplete;
   } catch {
+    // readDecisions gives no rows for a file that is not there (ENOENT) and throws for the rest:
+    // a file that is there and cannot be read may hold a fence, so the read is incomplete.
     found.decisions = [];
+    found.incomplete = true;
   }
   try {
     const { matchPastIncidents } = await import("./incidents-memory.mjs");
@@ -1412,7 +1459,7 @@ async function loadMemory(memoryDir, environment, hints, now) {
       environment,
       findingKeys: hints.findingKeys,
       resources: hints.resources,
-      limit: MAX_MEMORY_ROWS,
+      limit: MAX_INCIDENT_SCAN,
     }), environment);
   } catch {
     found.incidents = [];
@@ -1428,36 +1475,50 @@ function byId(rows) {
 // The memory one option is scored against, or null with no single matched environment: what the
 // caller loaded itself (context.activeDecisions, context.pastIncidents) and what is on disk.
 async function memoryFor(option, context, settings) {
-  const environment = memoryEnvironment(context);
+  const environment = memoryEnvironment(context, option);
   if (environment === "") return null;
+  const fenced = fencesOf(own(context, "activeDecisions"), environment);
   const given = {
-    decisions: fencesOf(own(context, "activeDecisions"), environment),
+    decisions: fenced.fences,
     incidents: episodesOf(own(context, "pastIncidents"), environment),
+    incomplete: fenced.incomplete,
   };
   const dir = memoryDirOf(context, settings);
   if (dir === "") return given;
   const shared = settings[LOADED_MEMORY];
-  const loaded = shared && shared.environment === environment && shared.dir === dir
-    ? shared.memory
-    : await loadMemory(dir, environment, memoryHints(option, context), settings.now instanceof Date ? settings.now : new Date());
-  return { decisions: byId([...given.decisions, ...loaded.decisions]), incidents: byId([...given.incidents, ...loaded.incidents]) };
+  const loaded = (shared && shared.dir === dir && shared.byEnvironment.get(environment))
+    || await loadMemory(dir, environment, memoryHints(option, context), settings.now instanceof Date ? settings.now : new Date());
+  return {
+    decisions: byId([...given.decisions, ...loaded.decisions]),
+    incidents: byId([...given.incidents, ...loaded.incidents]),
+    incomplete: given.incomplete || loaded.incomplete === true,
+  };
 }
 
 // The floor and the bounds with memory applied. A conflict lifts the floor to 65 or leaves a
 // higher one, and holds Solves at 15 or below. An episode adds its id to the Solves driver
 // and moves no number: the evidence ceiling stays what the observed checks made it.
+//
+// When the decisions in force could not all be read (found.incomplete), a change is held at the
+// same bound as a conflict: one that was not read may be the one the change goes against.
 function withMemory(risk, solves, found) {
   let nextRisk = risk;
   let nextSolves = solves;
   const lead = [];
-  if (found.decisionIds.length > 0) {
+  const unread = found.incomplete === true && !risk.hardReadOnly && !risk.hardBlocked;
+  if (found.decisionIds.length > 0 || unread) {
     const ids = found.decisionIds.join(", ");
+    const why = [
+      ...(ids ? [`Conflicts with active decision ${ids}.`] : []),
+      ...(unread ? [INCOMPLETE_RISK_DRIVER] : []),
+    ].join(" ");
     const floorPercent = Math.max(risk.floorPercent, DECISION_CONFLICT_FLOOR);
-    nextRisk = { ...risk, floorPercent, band: riskBand(floorPercent), driver: `Conflicts with active decision ${ids}. ${risk.driver}` };
+    nextRisk = { ...risk, floorPercent, band: riskBand(floorPercent), driver: `${why} ${risk.driver}` };
     const ceilingPercent = Math.min(solves.ceilingPercent, DECISION_CONFLICT_SOLVES_CAP);
     const baselinePercent = Math.min(solves.baselinePercent, DECISION_CONFLICT_SOLVES_CAP);
     nextSolves = { ...solves, ceilingPercent, baselinePercent, band: solvesBand(baselinePercent) };
-    lead.push(`Fenced by active decision ${ids}: Solves is held at ${DECISION_CONFLICT_SOLVES_CAP}% or below.`);
+    if (ids) lead.push(`Fenced by active decision ${ids}: Solves is held at ${DECISION_CONFLICT_SOLVES_CAP}% or below.`);
+    if (unread) lead.push(INCOMPLETE_SOLVES_DRIVER);
   }
   if (found.incidentIds.length > 0) {
     lead.push(`Memory, not Observed: past incident ${found.incidentIds.join(", ")} matched; verify live.`);
@@ -1504,15 +1565,19 @@ export async function scoreAskOption(option, context = {}, scorerOptions = {}) {
   let risk = deterministicRiskFloor(view.option, view.context, view.lossy === true);
   let solves = epistemicSolvesBounds(view.option, view.context, view.lossy === true);
   // Memory is read after the copy is made and is never part of it: a backend is told an id and
-  // nothing else of a row. A read that fails is no memory, and the score is the rules' alone.
+  // nothing else of a row. A folder that is not there is no memory, and the score is the rules'
+  // alone. Decisions that are there and could not all be read hold a change at the fence's bound.
   let remembered = { decisionIds: [], incidentIds: [] };
   if (!risk.hardBlocked) {
     try {
       remembered = matchOperationalMemory(view.option, view.context, risk, await memoryFor(view.option, view.context, settings));
-      ({ risk, solves } = withMemory(risk, solves, remembered));
     } catch {
-      remembered = { decisionIds: [], incidentIds: [] };
+      // The environment has memory to read and the read broke: the same as a list not read in full.
+      const expected = memoryEnvironment(view.context, view.option) !== ""
+        && (memoryDirOf(view.context, settings) !== "" || own(view.context, "activeDecisions") !== undefined);
+      remembered = { decisionIds: [], incidentIds: [], ...(expected && !risk.hardReadOnly ? { incomplete: true } : {}) };
     }
+    ({ risk, solves } = withMemory(risk, solves, remembered));
   }
   let answer;
   try {
@@ -1566,6 +1631,7 @@ export async function scoreAskOption(option, context = {}, scorerOptions = {}) {
     missing: solves.missing,
     decisionIds: remembered.decisionIds,
     incidentIds: remembered.incidentIds,
+    memoryIncomplete: remembered.incomplete === true,
     backend,
     backendUsed: used,
     reason: answer.reason,
@@ -1578,30 +1644,39 @@ function labelOf(option, index) {
   return given || `Option ${index + 1}`;
 }
 
-// The settings for a batch, with memory read from disk once for all its options and not once
-// for each. The episodes are asked for with what every option names. Without a memory folder
-// and one matched environment, and on any failure, the settings are returned as they were.
+// The settings for a batch, with memory read from disk once for each environment its options
+// are about, and not once for each option. Each option is read for its own environment, or for
+// the context's when it carries none. The episodes of an environment are asked for with what
+// every option about it names. Without a memory folder or any matched environment, and on any
+// failure, the settings are returned as they were, and each option then reads for itself.
 async function withLoadedMemory(list, context, scorerOptions) {
   try {
     if (!plain(scorerOptions) && scorerOptions !== undefined) return scorerOptions;
     const settings = scorerOptions ?? {};
     const ctx = plain(context) ? context : {};
-    const environment = memoryEnvironment(ctx);
     const dir = memoryDirOf(ctx, settings);
-    if (environment === "" || dir === "" || list.length === 0) return scorerOptions;
+    if (dir === "" || list.length === 0) return scorerOptions;
     const model = typeof settings.backend === "string" && settings.backend !== "deterministic" && BACKENDS.includes(settings.backend);
-    const findingKeys = new Set();
-    const resources = new Set();
+    const wanted = new Map();
     for (const option of list) {
       // With a model backend an option is read through its checked copy, as scoreAskOption reads it.
       const item = plain(option) ? option : {};
-      const hints = memoryHints(model ? plainSnapshot(item, {}).option : item, ctx);
-      for (const key of hints.findingKeys) findingKeys.add(key);
-      for (const resource of hints.resources) resources.add(resource);
+      const read = model ? plainSnapshot(item, {}).option : item;
+      const environment = memoryEnvironment(ctx, read);
+      if (environment === "") continue;
+      if (!wanted.has(environment)) wanted.set(environment, { findingKeys: new Set(), resources: new Set() });
+      const hints = memoryHints(read, ctx);
+      for (const key of hints.findingKeys) wanted.get(environment).findingKeys.add(key);
+      for (const resource of hints.resources) wanted.get(environment).resources.add(resource);
     }
-    const hints = { findingKeys: [...findingKeys].slice(0, MAX_MEMORY_HINTS), resources: [...resources].slice(0, MAX_MEMORY_HINTS * 4) };
-    const memory = await loadMemory(dir, environment, hints, settings.now instanceof Date ? settings.now : new Date());
-    return { ...settings, [LOADED_MEMORY]: { environment, dir, memory } };
+    if (wanted.size === 0) return scorerOptions;
+    const now = settings.now instanceof Date ? settings.now : new Date();
+    const byEnvironment = new Map();
+    for (const [environment, found] of wanted) {
+      const hints = { findingKeys: [...found.findingKeys].slice(0, MAX_MEMORY_HINTS), resources: [...found.resources].slice(0, MAX_MEMORY_HINTS * 4) };
+      byEnvironment.set(environment, await loadMemory(dir, environment, hints, now));
+    }
+    return { ...settings, [LOADED_MEMORY]: { dir, byEnvironment } };
   } catch {
     return scorerOptions;
   }

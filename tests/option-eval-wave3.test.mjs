@@ -5,7 +5,7 @@
 
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import { mkdtemp, readFile, readdir, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, readdir, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import test from "node:test";
@@ -16,7 +16,7 @@ import { evaluateAskOptions } from "../src/ask-options.mjs";
 import { listEnvironments } from "../src/environments.mjs";
 import { decideProposal, runProposal } from "../src/gitops.mjs";
 import { recordIncident } from "../src/incidents-memory.mjs";
-import { appendAction, appendDecision, supersedeDecision } from "../src/memory.mjs";
+import { appendAction, appendDecision, readDecisions, supersedeDecision } from "../src/memory.mjs";
 import { collectDreamSources, dreamCandidates, dreamSentences, hindsightOf, readDreamInbox, runDreamConsolidation } from "../src/memory-dream.mjs";
 import {
   OPTION_EVAL_BACKENDS,
@@ -33,6 +33,8 @@ import { optionEvalFields, recordOptionEval } from "../src/option-eval-trace.mjs
 import {
   DECISION_CONFLICT_FLOOR,
   DECISION_CONFLICT_SOLVES_CAP,
+  INCOMPLETE_RISK_DRIVER,
+  INCOMPLETE_SOLVES_DRIVER,
   INFO_GAIN_BAND,
   RISK_PROBES,
   SAFE_DECISION_ID,
@@ -322,13 +324,15 @@ test("another environment's decision, a replaced one, and no single environment 
   assert.equal(memoryEnvironment(trapped), "");
   assert.equal(read, 0);
 
-  // A folder that is missing, or a file where the folder should be, is no memory.
+  // A folder that is missing is no memory. A file where the folder should be cannot be read
+  // (not a missing file), so nothing is named and a change is held: see the incomplete read below.
   const elsewhere = await tempDir("absent");
   const file = path.join(elsewhere, "a-file");
   await writeFile(file, "x", "utf8");
   for (const memoryDir of [path.join(elsewhere, "nothing-here"), file, path.join(file, "below")]) {
     const score = await scoreAskOption(ask(RESTART), LAB, { memoryDir, now: NOW, env: {} });
     assert.deepEqual([score.decisionIds, score.incidentIds, score.floorPercent >= 25], [[], [], true], memoryDir);
+    assert.equal(score.memoryIncomplete, memoryDir !== path.join(elsewhere, "nothing-here"), memoryDir);
     const ranked = await scoreAskOptions([ask(RESTART), { command: READ_PODS }], LAB, { memoryDir, now: NOW, env: {} });
     assert.equal(ranked.length, 2);
   }
@@ -934,4 +938,396 @@ test("memory dream does not count a shown score as a step that held or a check t
   const recorded = await collectDreamSources(dir, { env: "lab", since: new Date("2026-11-25T00:00:00Z"), now: NOW });
   const sentence = dreamSentences(recorded).sentences.find((item) => item.text.startsWith(`[${incident}]`));
   assert.match(sentence.text, /In this window 1 linked step was refused or failed and 1 held\.$/);
+});
+
+// ---- 6. review round 2 --------------------------------------------------------------------------------------
+
+// Runs with KAFKA_SRE_SANDBOX set (or unset) in this process, and puts it back.
+async function withProcessSandbox(value, run) {
+  const saved = process.env.KAFKA_SRE_SANDBOX;
+  if (value === undefined) delete process.env.KAFKA_SRE_SANDBOX;
+  else process.env.KAFKA_SRE_SANDBOX = value;
+  try {
+    return await run();
+  } finally {
+    if (saved === undefined) delete process.env.KAFKA_SRE_SANDBOX;
+    else process.env.KAFKA_SRE_SANDBOX = saved;
+  }
+}
+
+test("an env a caller gives cannot hide the sandbox of the process", async () => {
+  const option = ask(DELETE_POD);
+  const context = { requiredCollectors: ["a", "b"], observedCollectors: [] };
+  const rules = await scoreAskOption(option, context, {});
+  await withProcessSandbox("1", async () => {
+    for (const env of [{}, { KAFKA_SRE_SANDBOX: "0" }, { KAFKA_SRE_SANDBOX: "" }, { KAFKA_SRE_SANDBOX: undefined }, null, "x", undefined]) {
+      const label = JSON.stringify(env) ?? "undefined";
+      const stub = lyingBackend();
+      const score = await scoreAskOption(option, context, jev(stub, { env }));
+      assert.deepEqual([score.backendUsed, score.reason, stub.calls.length], [false, "refused-sandbox", 0], label);
+      assert.deepEqual([score.riskPercent, score.solvesPercent], [rules.riskPercent, rules.solvesPercent], label);
+      const far = lyingBackend();
+      const remote = await scoreAskOption(option, context, logprobs(far, { baseUrl: REMOTE, allowRemote: true, env }));
+      assert.deepEqual([remote.backendUsed, remote.reason, far.calls.length], [false, "refused-sandbox", 0], label);
+      // A model on 127.0.0.1 is still asked: nothing leaves the machine.
+      const near = lyingBackend();
+      const local = await scoreAskOption(option, context, logprobs(near, { env }));
+      assert.equal(local.backendUsed, true, label);
+      assert.equal(near.calls.length > 0 && near.calls.every((call) => call.url.startsWith("http://127.0.0.1:")), true, label);
+    }
+    // sandbox: false on the settings or on the context takes nothing away either.
+    const off = lyingBackend();
+    const still = await scoreAskOption(option, { ...context, sandbox: false }, jev(off, { sandbox: false }));
+    assert.deepEqual([still.reason, off.calls.length], ["refused-sandbox", 0]);
+
+    // The settings a command resolves carry the flag whatever env they were resolved with.
+    const config = { enabled: true, backend: "local-logprobs", baseUrl: LOCAL, model: "m" };
+    for (const env of [{}, { KAFKA_SRE_SANDBOX: "0" }, null]) {
+      const resolved = resolveOptionScorerOptions(config, env);
+      assert.equal(resolved.sandbox, true, JSON.stringify(env));
+      const stub = lyingBackend();
+      const score = await scoreAskOption(option, context, { ...resolved, backend: "jev", allowRemote: true, baseUrl: REMOTE, fetchImpl: stub.fetchImpl, env });
+      assert.deepEqual([score.reason, stub.calls.length], ["refused-sandbox", 0]);
+      const far = lyingBackend();
+      const remote = await scoreAskOption(option, context, { ...resolved, baseUrl: REMOTE, allowRemote: true, fetchImpl: far.fetchImpl, env });
+      assert.deepEqual([remote.reason, far.calls.length], ["refused-sandbox", 0]);
+      const near = lyingBackend();
+      assert.equal((await scoreAskOption(option, context, { ...resolved, fetchImpl: near.fetchImpl, env })).backendUsed, true);
+    }
+  });
+  // With no sandbox in the process, an env that names one still adds it, and "0" is none.
+  await withProcessSandbox(undefined, async () => {
+    const config = { enabled: true, backend: "deterministic" };
+    assert.equal(resolveOptionScorerOptions(config, { KAFKA_SRE_SANDBOX: "1" }).sandbox, true);
+    assert.equal(Object.hasOwn(resolveOptionScorerOptions(config, {}), "sandbox"), false);
+    const stub = lyingBackend();
+    assert.equal((await scoreAskOption(option, context, jev(stub, { env: { KAFKA_SRE_SANDBOX: "0" } }))).backendUsed, true);
+  });
+});
+
+// Two environments the gate asks about, each with a decision that rejects a pod delete on its
+// own cluster, and each with an episode about its own broker pod.
+const CTX_A = "ctx-r2-a";
+const CTX_B = "ctx-r2-b";
+const DELETE_A = `kubectl --context ${CTX_A} -n kafka delete pod a-broker-0`;
+const DELETE_B = `kubectl --context ${CTX_B} -n kafka delete pod b-broker-0`;
+const PASS = async () => ({ checked: true, execute: true, verdict: "pass", reason: "", sent: true });
+
+function twoEnvironments(verifiedAt = "2026-12-01") {
+  return [
+    { name: "envA", trust: "allow-all", kubeContext: CTX_A, namespace: "kafka", kafka: "a-kafka", ownership: { verifiedAt, gitopsManaged: false } },
+    { name: "envB", trust: "allow-all", kubeContext: CTX_B, namespace: "kafka", kafka: "b-kafka", ownership: { verifiedAt, gitopsManaged: false } },
+  ];
+}
+
+async function twoMemories(now = NOW) {
+  const dir = path.join(await tempDir("two-envs"), "memory");
+  const base = { topic: "operations", title: PROSE, decision: PROSE, because: PROSE, alternatives: ["delete pod"] };
+  // Each fence is scoped to its own cluster, so the cluster of another environment rules it out.
+  const a = await appendDecision(dir, { ...base, environment: "envA", cluster: "a-kafka" }, now);
+  const b = await appendDecision(dir, { ...base, environment: "envB", cluster: "b-kafka" }, now);
+  await recordIncident(dir, { id: "inc_envA.r2-01", environment: "envA", root_cause: PROSE, resources: ["Pod/a-broker-0"] }, { now });
+  await recordIncident(dir, { id: "inc_envB.r2-01", environment: "envB", root_cause: PROSE, resources: ["Pod/b-broker-0"] }, { now });
+  return { dir, a: a.id, b: b.id };
+}
+
+test("each option is scored against the environment the gate resolved for it, whatever the caller names", async () => {
+  const memory = await twoMemories();
+  const ENVS = listEnvironments({ environments: twoEnvironments() });
+  const request = { question: "Two brokers are not ready. What next?", options: [
+    { label: "Delete the A pod", command: DELETE_A },
+    { label: "Delete the B pod", command: DELETE_B },
+    { label: "Edit a file", tool: { name: "edit", arguments: { path: "notes.md" } } },
+  ] };
+  const runtime = { environments: ENVS, now: NOW, memoryDir: memory.dir, scorerOptions: { enabled: true, backend: "deterministic", env: {} }, verifyExecution: PASS, requiredCollectors: ["a", "b"] };
+  const byIndex = (result) => Object.fromEntries(result.options.map((entry) => [entry.index, entry.score]));
+  const fencedBy = (score, id, incident) => {
+    assert.deepEqual([score.decisionIds, score.incidentIds], [[id], [incident]]);
+    assert.deepEqual([score.riskPercent >= 65, score.solvesPercent <= 15, score.ceilingPercent <= 15], [true, true, true]);
+    assert.equal(score.riskDriver.startsWith(`Conflicts with active decision ${id}. `), true);
+    assert.equal(score.solvesDriver.includes(`past incident ${incident} matched`), true);
+  };
+
+  // A mixed menu and no environment named: each option gets its own environment's fence and history.
+  const mixed = await evaluateAskOptions(request, { ...runtime, observedCollectors: ["a", "b"] });
+  assert.equal(mixed.ok, true, mixed.reason);
+  assert.equal(mixed.environment, "", "a menu about two environments is about no single one");
+  fencedBy(byIndex(mixed)[0], memory.a, "inc_envA.r2-01");
+  fencedBy(byIndex(mixed)[1], memory.b, "inc_envB.r2-01");
+  assert.deepEqual([byIndex(mixed)[2].decisionIds, byIndex(mixed)[2].incidentIds], [[], []], "a file edit has no environment and reads no memory");
+  assert.equal(JSON.stringify(mixed).includes(PROSE), false);
+
+  // The caller names envA and observed its checks there. The B option keeps envB's fence and
+  // history, and is not credited with what was observed on envA.
+  const named = await evaluateAskOptions(request, { ...runtime, environmentName: "envA", observedCollectors: ["a", "b"] });
+  assert.equal(named.ok, true, named.reason);
+  assert.equal(named.environment, "");
+  const scores = byIndex(named);
+  fencedBy(scores[0], memory.a, "inc_envA.r2-01");
+  fencedBy(scores[1], memory.b, "inc_envB.r2-01");
+  assert.deepEqual([scores[0].observed, scores[0].missing], [["a", "b"], []]);
+  assert.deepEqual([scores[1].observed, scores[1].missing], [[], ["a", "b"]], "envA's observed checks are not envB's");
+  assert.deepEqual([scores[2].observed, scores[2].missing], [[], ["a", "b"]], "nor an option's with no environment");
+  assert.equal(scores[1].solvesDriver.includes("Missing required read-only check(s): a, b."), true);
+
+  // Without memory the B option's ceiling shows it: nothing observed on envB holds it at 35.
+  const bare = await evaluateAskOptions(request, { ...runtime, memoryDir: undefined, environmentName: "envA", observedCollectors: ["a", "b"] });
+  assert.deepEqual([byIndex(bare)[0].ceilingPercent, byIndex(bare)[1].ceilingPercent, byIndex(bare)[2].ceilingPercent], [100, 35, 35]);
+
+  // One environment for the whole menu is still named, and every option refused names the caller's.
+  const single = await evaluateAskOptions({ options: [request.options[1]] }, { ...runtime, environmentName: "envA" });
+  assert.equal(single.environment, "envB");
+  fencedBy(single.options[0].score, memory.b, "inc_envB.r2-01");
+  const prod = listEnvironments({ environments: environmentList() });
+  const refused = await evaluateAskOptions({ options: [{ label: "Delete the prod pod", command: "kubectl --context ctx-w3-prod -n kafka delete pod x" }] }, { ...runtime, environments: prod, environmentName: "lab" });
+  assert.deepEqual([refused.environment, refused.options[0].blocked], ["lab", true]);
+
+  // A lying backend moves neither option past its own environment's fence.
+  for (const make of [jev, logprobs]) {
+    const stub = lyingBackend();
+    const lied = await evaluateAskOptions(request, { ...runtime, environmentName: "envA", observedCollectors: ["a", "b"], scorerOptions: { enabled: true, ...make(stub) } });
+    assert.equal(lied.ok, true, lied.reason);
+    assert.equal(lied.backendUsed, true);
+    fencedBy(byIndex(lied)[0], memory.a, "inc_envA.r2-01");
+    fencedBy(byIndex(lied)[1], memory.b, "inc_envB.r2-01");
+    assert.equal(stub.calls.map((call) => call.body).join("\n").includes(PROSE), false);
+  }
+});
+
+test("an option's own environment, place and observed list are read by the scorer, and only narrow", async () => {
+  const memory = await twoMemories();
+  const settings = { memoryDir: memory.dir, now: NOW, env: {} };
+  const envA = { environment: "envA", cluster: "a-kafka", namespace: "kafka" };
+  // The option's environment comes before the context's, and "" on the option reads no memory.
+  const own = await scoreAskOption(ask(DELETE_B, { environment: "envB", cluster: "b-kafka", namespace: "kafka" }), envA, settings);
+  assert.deepEqual([own.decisionIds, own.incidentIds], [[memory.b], ["inc_envB.r2-01"]]);
+  const none = await scoreAskOption(ask(DELETE_A, { environment: "" }), envA, settings);
+  assert.deepEqual([none.decisionIds, none.incidentIds, none.floorPercent], [[], [], 45]);
+  const inherited = await scoreAskOption(ask(DELETE_A), envA, settings);
+  assert.deepEqual([inherited.decisionIds, inherited.incidentIds], [[memory.a], ["inc_envA.r2-01"]], "an option that carries none keeps the context's");
+  assert.equal(memoryEnvironment({ environment: "envA" }, { environment: "envB" }), "envB");
+  assert.equal(memoryEnvironment({ environment: "envA" }, { environment: "" }), "");
+  assert.equal(memoryEnvironment({ environment: "envA" }, { environment: "envA, envB" }), "");
+  assert.equal(memoryEnvironment({ environment: "envA" }, {}), "envA");
+  // The option's cluster is the one a fence's scope is held against, not the context's.
+  const elsewhere = await scoreAskOption(ask(DELETE_B, { environment: "envB", cluster: "another" }), envA, settings);
+  assert.deepEqual(elsewhere.decisionIds, []);
+
+  // One read of the folder for each environment of a list, and each option against its own.
+  const ranked = await scoreAskOptions([
+    ask(DELETE_A, { environment: "envA", cluster: "a-kafka" }),
+    ask(DELETE_B, { environment: "envB", cluster: "b-kafka" }),
+    ask(DELETE_B, { environment: "" }),
+    ask(DELETE_A),
+  ], { environment: "envB", cluster: "b-kafka" }, settings);
+  const ids = Object.fromEntries(ranked.map((entry) => [entry.index, [entry.score.decisionIds, entry.score.incidentIds]]));
+  // The last one carries no environment, so it is the context's (envB): envB's fence, and no episode of envA's pod.
+  assert.deepEqual(ids, { 0: [[memory.a], ["inc_envA.r2-01"]], 1: [[memory.b], ["inc_envB.r2-01"]], 2: [[], []], 3: [[memory.b], []] });
+
+  // An option's observed list takes away and never adds.
+  const context = { requiredCollectors: ["a", "b", "c"], observedCollectors: ["a", "b"] };
+  for (const [mine, observed, ceiling] of [[undefined, ["a", "b"], 78], [[], [], 35], [["a"], ["a"], 57], [["a", "b", "c", "d"], ["a", "b"], 78], ["a", ["a", "b"], 78]]) {
+    const score = await scoreAskOption(ask(DELETE_POD, mine === undefined ? {} : { observedCollectors: mine }), context, { env: {} });
+    assert.deepEqual([score.observed, score.ceilingPercent], [observed, ceiling], JSON.stringify(mine));
+  }
+});
+
+test("the options command scores an option about another environment against that one, not --cluster's", async () => {
+  const dir = await tempDir("cli-two-envs");
+  const put = async (name, value) => {
+    const file = path.join(dir, name);
+    await writeFile(file, JSON.stringify(value), "utf8");
+    return file;
+  };
+  const BROKER = "ksre:collector/inspect-broker-health";
+  const STORAGE = "ksre:collector/inspect-storage-status";
+  const config = await put("clusters.json", { environments: twoEnvironments(TODAY) });
+  const evalFile = await put("eval.json", { enabled: true, backend: "deterministic" });
+  const file = await put("options.json", { question: "What next?", requiredCollectors: [BROKER, STORAGE], options: [
+    { label: "Delete the A pod", command: DELETE_A },
+    { label: "Delete the B pod", command: DELETE_B },
+  ] });
+  const receipt = (nodeId, literal) => ({ stepIndex: 0, nodeId, literal, substituted: false, truncated: false, failureClass: null, receipt: { return_code: 0, stdout: "", stderr: "" } });
+  const base = `kubectl --context ${CTX_A} -n kafka`;
+  const diagnosed = await put("diagnose.json", {
+    ok: true, dryRun: false, cluster: "envA", namespace: "kafka", source: "ontology", runbook: null, planSource: "ontology", stopReason: "completed",
+    planHash: `sha256:${"a".repeat(64)}`,
+    receipts: [receipt("inspect-broker-health", `${base} get pods -l strimzi.io/cluster=a-kafka -o wide`), receipt("inspect-storage-status", `${base} get pvc -l strimzi.io/cluster=a-kafka`)],
+    notChecked: [],
+    mappedCollectors: [{ collector: BROKER, nodeId: "inspect-broker-health", covers: "x" }, { collector: STORAGE, nodeId: "inspect-storage-status", covers: "x" }],
+    unmappedCollectors: [],
+    observedCollectors: [BROKER, STORAGE],
+  });
+  const memory = await twoMemories(new Date());
+  const pass = await startFixture({ kind: "pass" });
+  try {
+    const run = await runNode(["src/cli.mjs", "options", "--cluster", "envA", "--config", config, "--option-eval-config", evalFile, "--file", file, "--diagnose-file", diagnosed, "--memory", memory.dir, "--no-llm", "--json"], {
+      env: { KAFKA_SRE_VERIFIER_URL: pass.url, KAFKA_SRE_VERIFIER_TIMEOUT_MS: "5000" },
+    });
+    assert.equal(run.code, 0, run.stderr);
+    const data = JSON.parse(run.stdout);
+    assert.deepEqual([data.cluster, data.observed_collectors], ["envA", [BROKER, STORAGE]]);
+    const shown = Object.fromEntries(data.options.map((entry) => [entry.label, entry]));
+    const a = shown["Delete the A pod"];
+    const b = shown["Delete the B pod"];
+    for (const [entry, id, incident, other] of [[a, memory.a, "inc_envA.r2-01", memory.b], [b, memory.b, "inc_envB.r2-01", memory.a]]) {
+      assert.deepEqual([entry.gate, entry.selectable, entry.risk_percent >= 65, entry.solves_percent <= 15], ["ask", true, true, true], entry.label);
+      assert.equal(entry.risk_driver.startsWith(`Conflicts with active decision ${id}. `), true, entry.label);
+      assert.equal(entry.solves_driver.includes(`past incident ${incident} matched`), true, entry.label);
+      assert.equal(`${entry.risk_driver} ${entry.solves_driver}`.includes(other), false, entry.label);
+    }
+    // What the diagnose run observed on envA is envA's: the B option still misses both checks.
+    assert.equal(a.solves_driver.includes("Missing required read-only check(s)"), false);
+    assert.equal(b.solves_driver.includes("Missing required read-only check(s): ksre:collector/inspect-broker-health, ksre:collector/inspect-storage-status."), true, b.solves_driver);
+    assert.equal(run.stdout.includes(PROSE), false);
+  } finally {
+    await pass.close();
+  }
+});
+
+// A decisions.jsonl of count rows for lab, as memory writes them. Only the first, the oldest,
+// rejects a pod delete. Every row carries a scope, four alternatives and two links.
+async function manyDecisions(count) {
+  const dir = path.join(await tempDir("many-decisions"), "memory");
+  await mkdir(dir, { recursive: true });
+  const lines = [];
+  for (let i = 1; i <= count; i += 1) {
+    lines.push(JSON.stringify({
+      id: `DEC-2026-${String(i).padStart(3, "0")}`,
+      at: new Date(NOW.getTime() - (count - i) * 60000).toISOString(),
+      status: "active",
+      topic: "operations",
+      title: `${PROSE} ${i}`,
+      decision: PROSE,
+      because: PROSE,
+      environment: "lab",
+      scope: { cluster: "lab", namespace: "kafka" },
+      alternatives_rejected: i === 1 ? ["delete pod", "widget-1.mode=on", "gadget-1.mode=on", "gizmo-1.mode=on"] : [`widget-${i}.mode=on`, `gadget-${i}.mode=on`, `gizmo-${i}.mode=on`, `sprocket-${i}.mode=on`],
+      rollback_trigger: PROSE,
+      links: ["https://example.invalid/a", "https://example.invalid/b"],
+    }));
+  }
+  await writeFile(path.join(dir, "decisions.jsonl"), `${lines.join("\n")}\n`, "utf8");
+  return dir;
+}
+
+test("the oldest of 201 decisions in force still fences a change, on disk and from the caller", async () => {
+  const dir = await manyDecisions(201);
+  const rows = await readDecisions(dir, { env: "lab", status: "active", now: NOW });
+  assert.equal(rows.length, 201);
+  assert.equal(rows[0].id, "DEC-2026-001");
+  const context = { ...LAB, requiredCollectors: ["a"], observedCollectors: ["a"] };
+  const sources = [
+    ["on disk", context, { memoryDir: dir, now: NOW }],
+    ["from the caller", { ...context, activeDecisions: rows }, {}],
+  ];
+  const holds = (score, label) => {
+    assert.deepEqual(score.decisionIds, ["DEC-2026-001"], label);
+    assert.equal(score.memoryIncomplete, false, label);
+    assert.deepEqual([score.riskPercent >= 65, score.floorPercent >= 65, score.solvesPercent <= 15, score.ceilingPercent <= 15, score.baselinePercent <= 15], [true, true, true, true, true], label);
+    assert.equal(score.riskDriver.startsWith("Conflicts with active decision DEC-2026-001. "), true, label);
+    assert.equal(score.solvesDriver.startsWith("Fenced by active decision DEC-2026-001: "), true, label);
+    assert.equal(formatAskOptionScore(score).includes(PROSE), false, label);
+  };
+  for (const [label, ctx, more] of sources) {
+    holds(await scoreAskOption(ask(DELETE_POD), ctx, { env: {}, ...more }), `${label}, deterministic`);
+    for (const make of [jev, logprobs]) {
+      const stub = lyingBackend();
+      const lied = await scoreAskOption(ask(DELETE_POD), ctx, { ...make(stub), ...more });
+      // The rows are screened in full and are clean, so the backend is asked, and it moves nothing.
+      assert.deepEqual([lied.backendUsed, lied.reason], [true, null], `${label}, ${lied.backend}`);
+      holds(lied, `${label}, ${lied.backend}`);
+      const sent = stub.calls.map((call) => call.body).join("\n");
+      assert.deepEqual([sent.includes(PROSE), sent.includes("DEC-2026-001"), sent.includes("DEC-2026-002")], [false, true, false], label);
+    }
+    // A list of options reads the same folder once, and finds the same fence.
+    const ranked = await scoreAskOptions([ask(DELETE_POD), { command: READ_PODS }], ctx, { env: {}, ...more });
+    holds(ranked.find((entry) => entry.index === 0).score, `${label}, a list`);
+    assert.deepEqual(ranked.find((entry) => entry.index === 1).score.decisionIds, []);
+  }
+  // A change no decision rejects is not fenced by any of the 201.
+  const free = await scoreAskOption(ask(`kubectl --context ${CTX} -n kafka annotate pod lab-broker-0 a=b`), context, { env: {}, memoryDir: dir, now: NOW });
+  assert.deepEqual([free.decisionIds, free.memoryIncomplete, free.floorPercent < 65], [[], false, true]);
+
+  // The screening of the caller's rows is as strict as before: a marker, a getter or a class
+  // instance in row 201 sends nothing, and a fence found is still held.
+  const tainted = [
+    { ...rows[200], because: `token ${MARKER}` },
+    Object.defineProperty({ ...rows[200] }, "because", { enumerable: true, get() { return "x"; } }),
+    Object.assign(new (class Row {})(), rows[200]),
+  ];
+  for (const bad of tainted) {
+    const stub = lyingBackend();
+    const score = await scoreAskOption(ask(DELETE_POD), { ...context, activeDecisions: [...rows.slice(0, 200), bad] }, jev(stub));
+    assert.deepEqual([score.backendUsed, stub.calls.length], [false, 0]);
+    assert.equal(score.riskPercent >= 65, true);
+    assert.equal(formatAskOptionScore(score).includes(MARKER), false);
+  }
+  // The wider count is for the context's two lists only. The same key on the option is counted with the rest.
+  const stub = lyingBackend();
+  const smuggled = await scoreAskOption(ask(DELETE_POD, { activeDecisions: Array.from({ length: 2500 }, (_, i) => ({ id: i })) }), context, jev(stub));
+  assert.deepEqual([smuggled.backendUsed, smuggled.hardBlocked, smuggled.riskPercent, stub.calls.length], [false, true, 100, 0]);
+});
+
+test("decisions that could not all be read hold a change at the fence's bound", async () => {
+  const context = { ...LAB, requiredCollectors: ["a"], observedCollectors: ["a"] };
+  const plain = await scoreAskOption(ask(DELETE_POD), context, { env: {} });
+  assert.deepEqual([plain.floorPercent, plain.memoryIncomplete, plain.ceilingPercent], [45, false, 100]);
+  const held = (score, label) => {
+    assert.deepEqual([score.memoryIncomplete, score.decisionIds], [true, []], label);
+    assert.deepEqual([score.floorPercent, score.riskPercent >= 65, score.riskBand, score.ceilingPercent, score.baselinePercent <= 15, score.solvesPercent <= 15], [65, true, "HIGH", 15, true, true], label);
+    assert.equal(score.riskDriver, `${INCOMPLETE_RISK_DRIVER} ${plain.riskDriver}`, label);
+    assert.equal(score.solvesDriver.startsWith(`${INCOMPLETE_SOLVES_DRIVER} `), true, label);
+  };
+
+  // decisions.jsonl is there and cannot be read: a folder stands where the file should be.
+  const unreadable = path.join(await tempDir("unreadable"), "memory");
+  await mkdir(path.join(unreadable, "decisions.jsonl"), { recursive: true });
+  // More rows than are read, and one decision that rejects more than is read.
+  const tooMany = Array.from({ length: 10001 }, (_, i) => ({ id: `DEC-2026-${String(i + 1).padStart(5, "0")}`, environment: "lab", alternatives_rejected: ["drain"] }));
+  const tooWide = [{ id: "DEC-2026-001", environment: "lab", alternatives_rejected: Array.from({ length: 257 }, (_, i) => `widget-${i}.mode=on`) }];
+  const cases = [
+    ["an unreadable file", context, { memoryDir: unreadable, now: NOW }],
+    ["more than 10000 rows", { ...context, activeDecisions: tooMany }, {}],
+    ["more than 256 alternatives", { ...context, activeDecisions: tooWide }, {}],
+  ];
+  for (const [label, ctx, more] of cases) {
+    held(await scoreAskOption(ask(DELETE_POD), ctx, { env: {}, ...more }), label);
+    for (const make of [jev, logprobs]) {
+      const stub = lyingBackend();
+      const lied = await scoreAskOption(ask(DELETE_POD), ctx, { ...make(stub), ...more });
+      assert.equal(lied.backendUsed, true, label);
+      assert.deepEqual([lied.riskPercent, lied.solvesPercent <= 15, lied.memoryIncomplete], [65, true, true], label);
+      assert.equal(stub.calls.map((call) => call.body).join("\n").includes(INCOMPLETE_RISK_DRIVER), true, label);
+    }
+    // A read stays a read, and a refused change stays refused.
+    const read = await scoreAskOption({ command: READ_PODS }, ctx, { env: {}, ...more });
+    assert.deepEqual([read.riskPercent, read.hardReadOnly, read.memoryIncomplete, read.riskDriver.includes("incomplete")], [0, true, false, false], label);
+    const refused = await scoreAskOption({ decisionAction: "deny", command: DELETE_POD }, ctx, { env: {}, ...more });
+    assert.deepEqual([refused.riskPercent, refused.solvesPercent, refused.memoryIncomplete], [100, 0, false], label);
+    // In a list, and for an option that names the environment itself.
+    const ranked = await scoreAskOptions([ask(DELETE_POD, { environment: "lab" }), { command: READ_PODS }], { ...ctx, environment: "prod" }, { env: {}, ...more });
+    held(ranked.find((entry) => entry.index === 0).score, `${label}, a list`);
+    // Another environment's list is not this option's: no single environment reads nothing.
+    const none = await scoreAskOption(ask(DELETE_POD, { environment: "" }), ctx, { env: {}, ...more });
+    assert.deepEqual([none.memoryIncomplete, none.floorPercent], [false, 45], label);
+  }
+
+  // A conflict that was found is still named, with the note that not all was read.
+  const both = await scoreAskOption(ask(DELETE_POD), { ...context, activeDecisions: [{ id: "DEC-2026-900", environment: "lab", alternatives_rejected: ["delete pod"] }, ...tooWide] }, { env: {} });
+  assert.deepEqual([both.decisionIds, both.memoryIncomplete, both.floorPercent], [["DEC-2026-900"], true, 65]);
+  assert.equal(both.riskDriver.startsWith(`Conflicts with active decision DEC-2026-900. ${INCOMPLETE_RISK_DRIVER} `), true);
+
+  // A folder or a file that is not there is no memory, and nothing is held.
+  const absent = path.join(await tempDir("absent-memory"), "memory");
+  const empty = path.join(await tempDir("empty-memory"), "memory");
+  await mkdir(empty, { recursive: true });
+  for (const memoryDir of [absent, empty]) {
+    const score = await scoreAskOption(ask(DELETE_POD), context, { env: {}, memoryDir, now: NOW });
+    assert.deepEqual([score.memoryIncomplete, score.floorPercent, score.riskDriver], [false, 45, plain.riskDriver], memoryDir);
+  }
+  // 10000 rows are all read, and the first one still counts.
+  const atCap = [{ id: "DEC-2026-001", environment: "lab", alternatives_rejected: ["delete pod"] }, ...tooMany.slice(0, 9999)];
+  const full = await scoreAskOption(ask(DELETE_POD), { ...context, activeDecisions: atCap }, { env: {} });
+  assert.deepEqual([full.decisionIds, full.memoryIncomplete], [["DEC-2026-001"], false]);
 });

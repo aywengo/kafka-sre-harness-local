@@ -12,8 +12,8 @@
 //
 // This module runs no command. The network calls it makes are the loopback
 // verifier's, and the scorer's own when a model backend is set. The only files
-// read are the scorer's: the decisions and episodes of one environment, when a
-// caller names a memory folder.
+// read are the scorer's: the decisions and episodes of the environment each
+// option is about, when a caller names a memory folder.
 
 import { enforceShell, enforceTool } from "./environments.mjs";
 import { planChecks } from "./evidence.mjs";
@@ -504,18 +504,22 @@ export async function plannedCollectors(symptom, verifierOptions = {}) {
 // returns (it is checked again here, so a raw object is refused the same way).
 // runtime:
 //   environments        listEnvironments(config), or null when no file is configured
-//   environmentName     the environment a manifest is proposed for; without it, the only configured one
+//   environmentName     the environment a manifest is proposed for; without it, the only configured one.
+//                       It is also where observedCollectors were observed. It never stands in for the
+//                       environment the write gate resolved for a command or a tool call
 //   now                 the clock (a Date)
 //   verifierOptions     the options of callVerifier: { baseUrl, timeoutMs, fetchImpl, readFileImpl }
 //   verifyExecution     (command) => review: a test seam for verifyGatedCommand
-//   observedCollectors  what the harness observed. The block cannot add to it
+//   observedCollectors  what the harness observed. The block cannot add to it. With an
+//                       environmentName, only the options about that environment are credited with it
 //   requiredCollectors  what the session already requires. The block can add to it, never take away
 //   findings, private   passed to the scorer as they are
 //   scorerOptions       what resolveOptionScorerOptions returned; { enabled: false } scores nothing
-//   memoryDir           the memory folder. With it and one matched environment, the scorer reads
-//                       the decisions in force and the confirmed episodes of that environment
+//   memoryDir           the memory folder. With it, the scorer reads for each option the decisions
+//                       in force and the confirmed episodes of the one environment that option is about
 //   findingKeys, resources         what the episodes are matched on, besides what the options name
-//   activeDecisions, pastIncidents rows the caller already loaded, for the same environment
+//   activeDecisions, pastIncidents rows the caller already loaded. Each option is held against the
+//                                  rows of its own environment
 // A request with a symptom always asks plan_diagnostics for its read-only
 // checks, whatever requiredCollectors it also gives, and is not scored when
 // the plan does not pass.
@@ -565,22 +569,38 @@ export async function evaluateAskOptions(request, runtime = {}) {
       checks.push({ ...found, label, summary: option.summary === undefined ? "" : shownText(option.summary, 240) });
     }
 
-    // The memory of one environment bounds the scores: the one the caller names, else the one
-    // every option that was not refused is about. Options about two environments read none.
-    const about = unique(checks.filter((check) => !check.refused).map((check) => check.environment));
-    const environment = traceEnvironment(context.environmentName) || (about.length === 1 ? about[0] : "");
-    const placed = environment && context.environments ? context.environments.find((item) => item?.name === environment) : null;
+    // Each option is scored against the memory of the environment the write gate resolved for
+    // it, and of no other: the environment the caller names (environmentName, --cluster) does
+    // not stand in for it. "" says the option has no single environment, so it reads no memory.
+    // What was observed was observed on the environment the caller names, so an option about
+    // another one, or about none, is not credited with it.
+    const selected = traceEnvironment(context.environmentName);
+    const scoredOptions = checks.map((check) => {
+      if (check.refused) return check.scored;
+      const own = typeof check.environment === "string" ? check.environment : "";
+      const placed = own && context.environments ? context.environments.find((item) => item?.name === own) : null;
+      return {
+        ...check.scored,
+        environment: own,
+        ...(typeof placed?.kafka === "string" && placed.kafka !== "" ? { cluster: placed.kafka } : {}),
+        ...(typeof placed?.namespace === "string" && placed.namespace !== "" ? { namespace: placed.namespace } : {}),
+        ...(selected && own !== selected ? { observedCollectors: [] } : {}),
+      };
+    });
+    // The environment of the whole question: the one every option that was not refused is
+    // about, "" when they are about more than one or one of them is about none, and the one
+    // the caller named when every option was refused.
+    const open = checks.filter((check) => !check.refused);
+    const about = [...new Set(open.map((check) => (typeof check.environment === "string" ? check.environment : "")))];
+    const environment = open.length === 0 ? selected : (about.length === 1 ? about[0] : "");
     const memoryDir = typeof settings.memoryDir === "string" && settings.memoryDir !== "" ? settings.memoryDir : "";
     const strings = (value) => (Array.isArray(value) ? unique(value) : []);
-    const ranked = await scoreAskOptions(checks.map((check) => check.scored), {
+    const ranked = await scoreAskOptions(scoredOptions, {
       private: settings.private === true,
       requiredCollectors: required,
       observedCollectors: observed,
       findings: settings.findings,
       ...(asked.symptom ? { symptom: asked.symptom } : {}),
-      ...(environment ? { environment } : {}),
-      ...(typeof placed?.kafka === "string" && placed.kafka !== "" ? { cluster: placed.kafka } : {}),
-      ...(typeof placed?.namespace === "string" && placed.namespace !== "" ? { namespace: placed.namespace } : {}),
       ...(strings(settings.findingKeys).length > 0 ? { findingKeys: strings(settings.findingKeys) } : {}),
       ...(strings(settings.resources).length > 0 ? { resources: strings(settings.resources) } : {}),
       ...(Array.isArray(settings.activeDecisions) ? { activeDecisions: settings.activeDecisions } : {}),

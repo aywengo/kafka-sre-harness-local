@@ -723,12 +723,14 @@ test("the report sections come in the contract order, and Findings and Not check
 // ---- the CLI
 
 // The child gets a PATH that is a fresh empty folder, so no kubectl on this
-// machine can run. node itself is started by its full path.
+// machine can run. node itself is started by its full path. KAFKA_SRE_MEMORY names the
+// same folder as --memory: gate reads every word after it as the command, the flag
+// included, so without the variable its action row would land in the harness's memory/.
 async function cli(args, env = {}) {
   const memory = await mkdtemp(path.join(tmpdir(), "kafka-sre-ev-"));
   const emptyBin = await mkdtemp(path.join(tmpdir(), "kafka-sre-ev-bin-"));
   return new Promise((resolve) => {
-    const child = spawn(process.execPath, ["src/cli.mjs", ...args, "--memory", memory, "--lock", path.join(memory, "loop.lock")], { cwd: root, env: { ...process.env, ...env, PATH: emptyBin, KAFKA_SRE_AUDIT: path.join(emptyBin, "audit") } });
+    const child = spawn(process.execPath, ["src/cli.mjs", ...args, "--memory", memory, "--lock", path.join(memory, "loop.lock")], { cwd: root, env: { ...process.env, KAFKA_SRE_MEMORY: memory, ...env, PATH: emptyBin, KAFKA_SRE_AUDIT: path.join(emptyBin, "audit") } });
     let stdout = "";
     let stderr = "";
     child.stdout.on("data", (chunk) => { stdout += chunk; });
