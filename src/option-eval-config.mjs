@@ -144,7 +144,9 @@ export async function loadOptionEvalConfig(file) {
 // What scoreAskOption takes as its settings. The key comes from the variable
 // the config names and from nowhere else: with no "apiKeyEnv" it is "", so no
 // other model's key is ever sent. A config that is switched off gives
-// { enabled: false, backend: "deterministic" }.
+// { enabled: false, backend: "deterministic" }. With KAFKA_SRE_SANDBOX=1 in env
+// the settings carry sandbox: true, and the scorer refuses "jev" and any
+// "local-logprobs" URL that is not loopback before it sends anything.
 export function resolveOptionScorerOptions(config, env = process.env) {
   const checked = parseOptionEvalConfig(config);
   if (checked.enabled === false) return { enabled: false, backend: "deterministic" };
@@ -154,5 +156,8 @@ export function resolveOptionScorerOptions(config, env = process.env) {
   if (checked.model !== undefined) options.model = checked.model;
   if (checked.allowRemote !== undefined) options.allowRemote = checked.allowRemote;
   options.apiKey = checked.apiKeyEnv ? String(source[checked.apiKeyEnv] ?? "") : "";
+  // A sandbox rehearsal: the scorer then sends nothing off this machine. The key is left out
+  // when the variable is not set, so the settings of every other run are what they were.
+  if (source.KAFKA_SRE_SANDBOX === "1") options.sandbox = true;
   return options;
 }

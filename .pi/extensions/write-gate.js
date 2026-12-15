@@ -6,7 +6,8 @@ import { DIAGNOSTIC_PLAN_TAG, executeDiagnosticPlan, extractDiagnosticPlan, form
 import { enforceShell, enforceTool, listEnvironments } from "../../src/environments.mjs";
 import { verifyGatedCommand } from "../../src/verifier-execution.mjs";
 import { appendAction } from "../../src/memory.mjs";
-import { appendSessionTrace, resolveTraceDir, traceEnvironmentFor } from "../../src/memory-traces.mjs";
+import { appendSessionTrace, resolveMemoryDir, resolveTraceDir, traceEnvironmentFor } from "../../src/memory-traces.mjs";
+import { optionEvalFields, recordOptionEval } from "../../src/option-eval-trace.mjs";
 import { ASK_OPTIONS_TAG, askOptionsNotScored, evaluateAskOptions, extractAskOptions, formatAskOptionsCard, formatVerifiedAskChoices, stripAskOptions } from "../../src/ask-options.mjs";
 import { loadOptionEvalConfig, resolveOptionScorerOptions } from "../../src/option-eval-config.mjs";
 import { formatAskChoiceList, formatAskOptionScore, scoreAskOption, scoreAskOptions } from "../../src/option-scorer.mjs";
@@ -79,29 +80,50 @@ async function scorerSettings(options) {
 // asked is what the question is about: { kind, command, toolName, input }, with
 // the session's options. The Risk and Solves lines are added to the question
 // only. They never change the decision, and a scorer that fails adds nothing.
+// asked.memoryDir is the memory folder, or null, and asked.environments the
+// configured environments: a question about one environment is scored against
+// the decisions in force and the confirmed episodes of that environment. The
+// score that was shown comes back as score, for the session trace.
 async function verdict(decision, ctx, asked = {}) {
   if (decision.action === "allow") return { proceed: true, operator: "not-asked" };
   if (decision.action === "ask" && ctx?.hasUI && ctx.ui?.confirm) {
     const title = decision.title ?? (decision.environment ? `Write on ${decision.environment}` : "Kafka write");
     let question = decision.reason;
+    let score = null;
     try {
       const options = asked.options ?? {};
       const scorer = await scorerSettings(options);
       // Scoring that the config switched off leaves the question as the gate wrote it.
       if (scorer?.enabled !== false) {
-        const score = await scoreAskOption(
+        const placed = Array.isArray(asked.environments) ? asked.environments.find((item) => item?.name === decision.environment) : null;
+        const context = {
+          private: Boolean(options.private),
+          requiredCollectors: options.requiredCollectors,
+          observedCollectors: options.observedCollectors,
+          findings: options.findings,
+          // The scorer reads memory for one matched environment only. "a, b" and "unmatched (...)" are none.
+          ...(typeof decision.environment === "string" && decision.environment !== "" ? { environment: decision.environment } : {}),
+          ...(typeof placed?.kafka === "string" && placed.kafka !== "" ? { cluster: placed.kafka } : {}),
+          ...(typeof placed?.namespace === "string" && placed.namespace !== "" ? { namespace: placed.namespace } : {}),
+          ...(Array.isArray(options.findingKeys) ? { findingKeys: options.findingKeys } : {}),
+          ...(Array.isArray(options.resources) ? { resources: options.resources } : {}),
+        };
+        score = await scoreAskOption(
           { kind: asked.kind, command: asked.command, toolName: asked.toolName, input: asked.input, reason: decision.reason, environment: decision.environment },
-          { private: Boolean(options.private), requiredCollectors: options.requiredCollectors, observedCollectors: options.observedCollectors, findings: options.findings },
-          scorer,
+          context,
+          typeof asked.memoryDir === "string" && asked.memoryDir !== "" && scorer && typeof scorer === "object"
+            ? { ...scorer, memoryDir: asked.memoryDir, now: asked.now instanceof Date ? asked.now : new Date() }
+            : scorer,
         );
         question = `${decision.reason}\n\n${formatAskOptionScore(score)}`;
       }
     } catch {
       // Not scored. The question is asked as it always was.
+      score = null;
     }
     const ok = await ctx.ui.confirm(title, question);
-    if (ok) return { proceed: true, operator: "approved" };
-    return { proceed: false, reason: "Blocked by the operator.", operator: "rejected" };
+    if (ok) return { proceed: true, operator: "approved", score };
+    return { proceed: false, reason: "Blocked by the operator.", operator: "rejected", score };
   }
   return { proceed: false, reason: decision.reason, operator: "not-asked" };
 }
@@ -209,6 +231,57 @@ export default function writeGate(pi, options = {}) {
     } catch {
       // Not written.
     }
+  }
+
+  // The memory folder the scorer reads decisions and episodes from, and where an
+  // option-eval action row goes: options.memoryDir, else KAFKA_SRE_MEMORY, else
+  // the sandbox workdir's, else memory/ under the harness. null when the audit
+  // records were pointed outside the harness and no memory folder was named:
+  // then nothing is read from or written to the harness's own memory.
+  function scoreMemoryDir() {
+    try {
+      return resolveMemoryDir({ memoryDir: options.memoryDir, auditDir: options.auditDir, env: process.env, root });
+    } catch {
+      return null;
+    }
+  }
+
+  // One option-eval trace line and one action row for a score that was shown:
+  // counts, percentages and fixed words, never a label or a command. The trace
+  // obeys KAFKA_SRE_TRACES=0. Both obey the rule above. A failed write never
+  // changes what the gate decides.
+  async function recordScore({ environment, gateAction, backend, entries, chosen, operator }) {
+    try {
+      const places = { memoryDir: options.memoryDir, auditDir: options.auditDir, env: process.env, root };
+      const actionDir = resolveMemoryDir(places);
+      const traceDir = resolveTraceDir(places);
+      if (!actionDir && !traceDir) return;
+      await recordOptionEval({
+        actionDir,
+        traceDir,
+        source: "pi",
+        sessionId,
+        environment,
+        correlationId: options.correlationId,
+        incidentId: options.incidentId,
+        gateAction,
+        optionEval: optionEvalFields({ backend, entries, chosen, operator }),
+        now: now(),
+      });
+    } catch {
+      // Not written.
+    }
+  }
+
+  // The option-eval record of one confirmation, when it was scored.
+  async function recordAsk(result, original, command, environments) {
+    if (!result?.score) return;
+    await recordScore({
+      environment: traceEnvironmentFor(original, command, environments),
+      gateAction: "ask",
+      entries: [{ score: result.score, selectable: result.score.hardBlocked !== true }],
+      operator: result.operator,
+    });
   }
 
   // The trace of one gated call. The rule is the audit record's: a plain
@@ -328,6 +401,9 @@ export default function writeGate(pi, options = {}) {
       toolName: shell ? undefined : event.toolName,
       input: shell ? undefined : event.input,
       options,
+      memoryDir: scoreMemoryDir(),
+      environments,
+      now: now(),
     });
     await record(request, {
       original: checked?.original ?? decision,
@@ -336,6 +412,7 @@ export default function writeGate(pi, options = {}) {
       review: checked?.review,
       failed: checked?.failed,
     });
+    await recordAsk(result, checked?.original ?? decision, event.input?.command, environments);
     await traceCall(event.toolName, event.input?.command, request, {
       original: checked?.original ?? decision,
       final: decision,
@@ -356,7 +433,7 @@ export default function writeGate(pi, options = {}) {
     }
     const environments = Array.isArray(loaded) ? loaded : null;
     const checked = await withVerifier(enforceShell(event.command, environments, { now: now() }), event.command);
-    const result = await verdict(checked.decision, ctx, { kind: "command", command: event.command, options });
+    const result = await verdict(checked.decision, ctx, { kind: "command", command: event.command, options, memoryDir: scoreMemoryDir(), environments, now: now() });
     const request = auditRequest("user_bash", null, event.command);
     await record(request, {
       original: checked.original,
@@ -365,6 +442,7 @@ export default function writeGate(pi, options = {}) {
       review: checked.review,
       failed: checked.failed,
     });
+    await recordAsk(result, checked.original, event.command, environments);
     await traceCall("user_bash", event.command, request, {
       original: checked.original,
       final: checked.decision,
@@ -562,7 +640,7 @@ export default function writeGate(pi, options = {}) {
       return null;
     }
     const at = labels.indexOf(picked);
-    if (at === -1) return "No option was chosen.";
+    if (at === -1) return { note: "No option was chosen.", chosen: null };
     const followUp = `Kafka SRE option check: the operator chose option ${labels[at]}. Nothing was run. A command or a tool call for it still goes through the write gate and the verifier.`;
     if (typeof pi.sendUserMessage === "function") {
       // Remembered before the call, so the echo is taken for ours and not for a new operator prompt.
@@ -575,7 +653,7 @@ export default function writeGate(pi, options = {}) {
         // The text stays remembered: Pi may have delivered it.
       }
     }
-    return `The operator chose option ${labels[at]}. Nothing was run.`;
+    return { note: `The operator chose option ${labels[at]}. Nothing was run.`, chosen: open[at] };
   }
 
   // The note shown under the reply for its option block.
@@ -601,11 +679,23 @@ export default function writeGate(pi, options = {}) {
       findings: options.findings,
       private: Boolean(options.private),
       scorerOptions: await scorerSettings(options),
+      memoryDir: scoreMemoryDir() ?? undefined,
+      findingKeys: options.findingKeys,
+      resources: options.resources,
     });
     if (!result.ok) return askOptionsNotScored(result.reason);
     const card = formatAskOptionsCard(result);
-    const chosen = await offerChoice(result, ctx);
-    return chosen ? `${card}\n${chosen}` : card;
+    const offered = await offerChoice(result, ctx);
+    // "selected" when the operator picked an option in the menu, with that option's
+    // numbers. Otherwise "shown", with the numbers of the first option that can be chosen.
+    await recordScore({
+      environment: result.environment,
+      backend: result.backend,
+      entries: result.options,
+      chosen: offered?.chosen ?? undefined,
+      operator: offered?.chosen ? "selected" : "shown",
+    });
+    return offered ? `${card}\n${offered.note}` : card;
   }
 
   pi.on("message_end", async (event, ctx) => {

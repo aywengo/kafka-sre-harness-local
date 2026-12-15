@@ -54,7 +54,8 @@ import {
   requireDreamEnv,
   runDreamConsolidation,
 } from "./memory-dream.mjs";
-import { appendSessionTrace } from "./memory-traces.mjs";
+import { appendSessionTrace, resolveMemoryDir } from "./memory-traces.mjs";
+import { optionEvalFields, recordOptionEval } from "./option-eval-trace.mjs";
 import { exportBrief } from "./briefs.mjs";
 import { JOURNAL_ALL_PROMPT, JOURNAL_ENVIRONMENT_PROMPT, loadJournalConfig, writeJournalDay } from "./journal.mjs";
 import { buildTimeline, parseSince, parseUntil, renderTimeline, TIMELINE_USAGE, timelineFileName, timelineJson } from "./timeline.mjs";
@@ -947,9 +948,9 @@ async function runDreamStep(flags) {
 
 // ---- options: several candidate options checked, scored and ranked. It runs none of them.
 
-const OPTIONS_USAGE = "options --cluster <env> --file <options.json> [--symptom <ksre:symptom/...>] [--diagnose-file <receipts.json>] [--option-eval-config <file>] [--llm-env <file>] [--config <clusters.json>] [--no-llm] [--json]";
+const OPTIONS_USAGE = "options --cluster <env> --file <options.json> [--symptom <ksre:symptom/...>] [--diagnose-file <receipts.json>] [--option-eval-config <file>] [--llm-env <file>] [--config <clusters.json>] [--memory <dir>] [--correlation-id <id>] [--incident-id <id>] [--no-llm] [--json]";
 // correlation-id is stamped on every invocation before the command is chosen.
-const OPTIONS_FLAGS = ["cluster", "file", "symptom", "diagnose-file", "option-eval-config", "llm-env", "config", "no-llm", "json", "correlation-id"];
+const OPTIONS_FLAGS = ["cluster", "file", "symptom", "diagnose-file", "option-eval-config", "llm-env", "config", "no-llm", "json", "correlation-id", "incident-id", "memory"];
 const MAX_OPTIONS_FILE_BYTES = 65536;
 
 // The flags of options, checked before any file is read.
@@ -970,10 +971,12 @@ function optionsArgs(flags, positionals) {
     diagnoseFile: text("diagnose-file", "a diagnose --json file"),
     optionEvalConfig: text("option-eval-config", "a config file"),
     llmEnv: text("llm-env", "a file"),
+    memory: text("memory", "a folder"),
     noLlm: flags["no-llm"] === true,
     json: flags.json === true,
   };
   text("config", "a config file");
+  text("incident-id", "an incident id");
   // One symptom for one question. parseArgs keeps --symptom as a list, or as true when it has no value.
   args.symptom = "";
   if (flags.symptom !== undefined) {
@@ -1014,10 +1017,24 @@ async function readOptionsFile(file) {
   return checked.request;
 }
 
+// Where options reads decisions and episodes from and writes its option-eval
+// rows to, or null for nowhere: --memory, else KAFKA_SRE_MEMORY, else the
+// sandbox workdir's memory, else memory/ under the folder the command runs in.
+// That last default is not used when KAFKA_SRE_AUDIT points outside that
+// folder: a caller that sent its records elsewhere and named no memory folder
+// gets nothing written beside it. The rule is resolveTraceDir's.
+function optionsMemoryDir(args) {
+  return resolveMemoryDir({ memoryDir: args.memory ? path.resolve(args.memory) : "", env: process.env, root: process.cwd() });
+}
+
 // Reads local files and asks the loopback verifier. It reads no cluster, runs
-// no option, and writes nothing: no action row, no audit record, no lock.
+// no option, takes no lock and writes no audit record. It reads the memory of
+// the one environment it scores for, and leaves one option-eval action row and
+// one trace line there (the trace not with KAFKA_SRE_TRACES=0). A row that
+// cannot be written changes nothing.
 async function runOptions(flags, positionals) {
   const args = optionsArgs(flags, positionals);
+  const memory = optionsMemoryDir(args);
   // A sandbox rehearsal clamps the trust in loadClusterConfig, as for every other command.
   const configFile = clusterFile(flags, "config/clusters.json");
   const config = await loadClusterConfig(configFile);
@@ -1046,24 +1063,41 @@ async function runOptions(flags, positionals) {
     if (args.llmEnv) await loadModelEnv(path.resolve(args.llmEnv), { optionEvalConfigFile: evalFile });
     scorerOptions = resolveOptionScorerOptions(evalConfig, process.env);
   }
+  const now = new Date();
   const result = await evaluateAskOptions(request, {
     environments: listEnvironments(config),
     environmentName: scoped.name,
-    now: new Date(),
+    now,
     observedCollectors,
     scorerOptions,
+    ...(memory ? { memoryDir: memory } : {}),
   });
   if (!result.ok) throw new Error(`The options were not scored. ${result.reason}`);
   if (args.json) {
     process.stdout.write(`${JSON.stringify(askOptionsJson(result, { cluster: scoped.name }), null, 2)}\n`);
-    return;
+  } else {
+    const named = (list) => (list.length > 0 ? list.join(", ") : "none");
+    process.stdout.write(`${scrubText([
+      `Kafka SRE options: cluster ${scoped.name}, backend ${result.backend}${result.backendUsed ? "" : " (no model was asked)"}.`,
+      `Required read-only checks: ${named(result.requiredCollectors)}. Observed: ${named(result.observedCollectors)}.`,
+      formatAskOptionsCard(result),
+    ].join("\n"))}\n`);
   }
-  const named = (list) => (list.length > 0 ? list.join(", ") : "none");
-  process.stdout.write(`${scrubText([
-    `Kafka SRE options: cluster ${scoped.name}, backend ${result.backend}${result.backendUsed ? "" : " (no model was asked)"}.`,
-    `Required read-only checks: ${named(result.requiredCollectors)}. Observed: ${named(result.observedCollectors)}.`,
-    formatAskOptionsCard(result),
-  ].join("\n"))}\n`);
+  // The card is out. What was shown is recorded for hindsight, and nobody chose anything here.
+  if (memory) {
+    const join = joinInput(flags);
+    await recordOptionEval({
+      actionDir: memory,
+      traceDir: process.env.KAFKA_SRE_TRACES === "0" ? null : memory,
+      source: "cli",
+      sessionId: `cli-${now.toISOString().slice(0, 10)}`,
+      environment: scoped.name,
+      correlationId: join.correlationId,
+      incidentId: join.incidentId,
+      optionEval: optionEvalFields({ backend: result.backend, entries: result.options, operator: "shown" }),
+      now,
+    });
+  }
 }
 
 async function main() {
@@ -1100,16 +1134,22 @@ async function main() {
   gate [--config config/clusters.json] [--audit outbox/audit] -- kubectl get kafka -n kafka
   propose --cluster demo --file proposed.yaml [--base current.yaml] [--path <path in the GitOps repository>] [--summary "<one line>"]
                       [--config config/clusters.json] [--json] [--bundle] [--repo <local clone> --branch <new branch>] [--outbox outbox] [--audit outbox/audit] [--root <harness root>] [--correlation-id <id>] [--incident-id <id>]
+                      [--score] [--option-eval-config config/option-eval.json]
                       checks a Strimzi or Argo CD manifest with the verifier and prints it with a Git diff; it applies nothing and publishes nothing,
                       and --bundle or --repo/--branch make files or a local branch only when a person answers yes at the terminal;
-                      the optional judge is read from config/verifier.json under the harness root, or under --root, as the launcher reads it
-  options --cluster demo --file options.json [--symptom <ksre:symptom/...>] [--diagnose-file <file.json>] [--option-eval-config config/option-eval.json] [--llm-env .env] [--config config/clusters.json] [--no-llm] [--json]
+                      the optional judge is read from config/verifier.json under the harness root, or under --root, as the launcher reads it;
+                      --score adds a Risk and a Solves line, held against the decisions in force and the past incidents in --memory,
+                      and leaves one option-eval row in memory/actions and one line in memory/traces
+  options --cluster demo --file options.json [--symptom <ksre:symptom/...>] [--diagnose-file <file.json>] [--option-eval-config config/option-eval.json] [--llm-env .env] [--config config/clusters.json]
+                      [--memory memory] [--correlation-id <id>] [--incident-id <id>] [--no-llm] [--json]
                       checks one to five candidate options (a command, a manifest or a tool call each) with the write gate and the verifier, then
                       prints them ranked with Risk and Solves; a refused option is marked BLOCKED and scored 100 and 0; it runs none of them;
                       a symptom, from --symptom or from the file, always asks the verifier's plan_diagnostics for the required read-only checks:
                       the file's requiredCollectors can add to them and never replace them, and nothing is scored when the plan does not pass;
                       --diagnose-file takes the output of diagnose --json for the same environment: only its receipts say what was observed;
-                      --no-llm scores with the rules alone, whatever backend config/option-eval.json names
+                      --no-llm scores with the rules alone, whatever backend config/option-eval.json names;
+                      a change that goes against a decision in force for the environment is held at Risk 65% or more and Solves 15% or less,
+                      and one option-eval row in memory/actions and one line in memory/traces record what was shown
   memory [show|brief|decisions|incidents|incident|flag|curate|accept|dismiss|lint|decision|supersede|agent|notes|recall|reindex|dream] [--memory memory]
   memory brief --env <env> [--max-tokens 800] [--all-envs] [--unframed] [--json]   reads local memory only; historical context, not a live cluster read
   memory recall --env <env> "<query>" [--type incident,decision,note,ack,action,journal] [--since <90d|24h|ISO>] [--limit 1-200] [--all-envs] [--unframed] [--json] [--now <ISO>]

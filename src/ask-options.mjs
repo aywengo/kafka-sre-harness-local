@@ -10,12 +10,15 @@
 // gate word an option has, or that an option is read-only: those fields are
 // refused, and the harness works each of them out itself.
 //
-// This module reads no file and runs no command. The network calls it makes are
-// the loopback verifier's, and the scorer's own when a model backend is set.
+// This module runs no command. The network calls it makes are the loopback
+// verifier's, and the scorer's own when a model backend is set. The only files
+// read are the scorer's: the decisions and episodes of one environment, when a
+// caller names a memory folder.
 
 import { enforceShell, enforceTool } from "./environments.mjs";
 import { planChecks } from "./evidence.mjs";
 import { decideProposal } from "./gitops.mjs";
+import { traceEnvironment, traceEnvironmentFor } from "./memory-traces.mjs";
 import { formatAskOptionScore, scoreAskOptions } from "./option-scorer.mjs";
 import { scrubText } from "./scrub.mjs";
 import { verifyGatedCommand } from "./verifier-execution.mjs";
@@ -360,7 +363,18 @@ async function checkCommand(option, label, runtime) {
   const verified = review.checked === true;
   const scored = { kind: "command", label, command: option.command, decisionAction: word };
   if (read && verified && option.observes) scored.observes = option.observes;
-  return { kind: "command", word, refused: false, verified, viaVerifier: verified && answered, reason: decision.reason ?? "", shows: `Command: ${option.command}`, scored };
+  return {
+    kind: "command",
+    word,
+    refused: false,
+    verified,
+    viaVerifier: verified && answered,
+    reason: decision.reason ?? "",
+    shows: `Command: ${option.command}`,
+    scored,
+    // The one environment the command is about, for the memory of that environment.
+    environment: traceEnvironmentFor(decision, option.command, runtime.environments),
+  };
 }
 
 async function checkManifest(option, label, runtime) {
@@ -402,6 +416,7 @@ async function checkManifest(option, label, runtime) {
     reason: "The manifest passed the verifier as a proposal for the GitOps repository. Nothing is applied.",
     shows: `Manifest: ${targets || "one proposal"} on ${target}, through a pull request only`,
     scored,
+    environment: traceEnvironment(target),
   };
 }
 
@@ -431,7 +446,16 @@ function checkTool(option, label, runtime) {
     }
     const word = decision?.action;
     if (word !== "allow" && word !== "ask") return refusedCheck("tool", label, word, decision?.reason);
-    return { kind: "tool", word, refused: false, verified: false, reason: decision.reason ?? "", shows, scored: scoredWith("mcp-tool", word) };
+    return {
+      kind: "tool",
+      word,
+      refused: false,
+      verified: false,
+      reason: decision.reason ?? "",
+      shows,
+      scored: scoredWith("mcp-tool", word),
+      environment: traceEnvironmentFor(decision, undefined, runtime.environments),
+    };
   }
   if (PI_READ_TOOLS.has(name)) {
     if (name === "find" && findActs(input)) return refusedCheck("tool", label, "block", "A find that deletes, writes a file or runs a program is not a read, so it is refused.");
@@ -488,6 +512,10 @@ export async function plannedCollectors(symptom, verifierOptions = {}) {
 //   requiredCollectors  what the session already requires. The block can add to it, never take away
 //   findings, private   passed to the scorer as they are
 //   scorerOptions       what resolveOptionScorerOptions returned; { enabled: false } scores nothing
+//   memoryDir           the memory folder. With it and one matched environment, the scorer reads
+//                       the decisions in force and the confirmed episodes of that environment
+//   findingKeys, resources         what the episodes are matched on, besides what the options name
+//   activeDecisions, pastIncidents rows the caller already loaded, for the same environment
 // A request with a symptom always asks plan_diagnostics for its read-only
 // checks, whatever requiredCollectors it also gives, and is not scored when
 // the plan does not pass.
@@ -537,13 +565,27 @@ export async function evaluateAskOptions(request, runtime = {}) {
       checks.push({ ...found, label, summary: option.summary === undefined ? "" : shownText(option.summary, 240) });
     }
 
+    // The memory of one environment bounds the scores: the one the caller names, else the one
+    // every option that was not refused is about. Options about two environments read none.
+    const about = unique(checks.filter((check) => !check.refused).map((check) => check.environment));
+    const environment = traceEnvironment(context.environmentName) || (about.length === 1 ? about[0] : "");
+    const placed = environment && context.environments ? context.environments.find((item) => item?.name === environment) : null;
+    const memoryDir = typeof settings.memoryDir === "string" && settings.memoryDir !== "" ? settings.memoryDir : "";
+    const strings = (value) => (Array.isArray(value) ? unique(value) : []);
     const ranked = await scoreAskOptions(checks.map((check) => check.scored), {
       private: settings.private === true,
       requiredCollectors: required,
       observedCollectors: observed,
       findings: settings.findings,
       ...(asked.symptom ? { symptom: asked.symptom } : {}),
-    }, scorerOptions);
+      ...(environment ? { environment } : {}),
+      ...(typeof placed?.kafka === "string" && placed.kafka !== "" ? { cluster: placed.kafka } : {}),
+      ...(typeof placed?.namespace === "string" && placed.namespace !== "" ? { namespace: placed.namespace } : {}),
+      ...(strings(settings.findingKeys).length > 0 ? { findingKeys: strings(settings.findingKeys) } : {}),
+      ...(strings(settings.resources).length > 0 ? { resources: strings(settings.resources) } : {}),
+      ...(Array.isArray(settings.activeDecisions) ? { activeDecisions: settings.activeDecisions } : {}),
+      ...(Array.isArray(settings.pastIncidents) ? { pastIncidents: settings.pastIncidents } : {}),
+    }, memoryDir ? { ...scorerOptions, memoryDir, now: context.now } : scorerOptions);
 
     // An option is offered only when the gate, the verifier and the scorer all let it on.
     const options = ranked.map((entry) => {
@@ -571,6 +613,7 @@ export async function evaluateAskOptions(request, runtime = {}) {
       symptom: asked.symptom ?? "",
       backend: typeof scorerOptions.backend === "string" && scorerOptions.backend !== "" ? scorerOptions.backend : "deterministic",
       backendUsed: options.some((entry) => entry.score.backendUsed === true),
+      environment,
       requiredCollectors: required,
       observedCollectors: observed,
       options,

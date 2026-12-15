@@ -5,6 +5,7 @@ import path from "node:path";
 import { acceptId, CORRELATION_ID, hashRequest, INCIDENT_ID, recordAudit } from "./audit.mjs";
 import { summarize } from "./llm.mjs";
 import { acquireLoopLock, LoopBusyError } from "./lock.mjs";
+import { optionEvalSummary } from "./memory-traces.mjs";
 import { holdsCredentialFlag, redactSecrets, scrubText } from "./scrub.mjs";
 import { credentialEnvelope, failClosed, formatVerifierReason, holdsCredential, resolveVerifierUrl, verdictOf } from "./verifier.mjs";
 import { reviewVisibleText } from "./verifier-proposals.mjs";
@@ -900,6 +901,12 @@ export async function appendAction(dir, fields, now = new Date()) {
   // numbers and the fixed words are kept; anything else drops the field.
   const verifier = verifierRecord(fields.verifier);
   if (verifier) entry.verifier = verifier;
+  // The score an operator was shown, on an option-eval row and on no other kind: whole
+  // numbers and fixed words, checked as the trace row checks them. Anything else drops it.
+  if (entry.kind === "option-eval") {
+    const optionEval = optionEvalSummary(fields.option_eval ?? fields.optionEval);
+    if (optionEval) entry.option_eval = optionEval;
+  }
   // Optional join fields. Absent or invalid values are left out, so a v0.1.0
   // row with none of them still parses and a bad value is not stored.
   const correlation = acceptId(fields.correlation_id ?? fields.correlationId, CORRELATION_ID);

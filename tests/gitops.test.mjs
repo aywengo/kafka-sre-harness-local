@@ -584,8 +584,10 @@ test("the flags are checked before anything is read", () => {
   assert.deepEqual({ ...args }, {
     cluster: "demo", file: "proposed.yaml", base: undefined, path: "proposed.yaml", summary: undefined, config: "config/clusters.json",
     repo: undefined, branch: undefined, outbox: "outbox", audit: undefined, root: undefined, json: false, bundle: false,
-    correlationId: undefined, incidentId: undefined,
+    correlationId: undefined, incidentId: undefined, score: false, optionEvalConfig: undefined,
   });
+  assert.equal(proposeArgs({ ...ok, score: true }).score, true);
+  assert.equal(proposeArgs({ ...ok, score: true, "option-eval-config": "eval.json" }).optionEvalConfig, "eval.json");
   assert.equal(proposeArgs({ ...ok, file: "some/dir/topic.yaml" }).path, "topic.yaml");
   assert.equal(proposeArgs({ ...ok, json: true, bundle: true }).json, true);
   const bad = {
@@ -602,6 +604,8 @@ test("the flags are checked before anything is read", () => {
     "a path with a space": [{ ...ok, path: "my topic.yaml" }, /--path must be a relative path/],
     "a default path that does not fit": [{ ...ok, file: "my topic.yaml" }, /--path must be a relative path/],
     "a summary with a credential": [{ ...ok, summary: "password=hunter2" }, /--summary must be one plain line/],
+    "a score value": [{ ...ok, score: "x" }, /--score takes no value/],
+    "a scorer config without --score": [{ ...ok, "option-eval-config": "eval.json" }, /--option-eval-config goes with --score/],
   };
   for (const [label, [flags, pattern]] of Object.entries(bad)) assert.throws(() => proposeArgs(flags), pattern, label);
   for (const flag of ["yes", "y", "approve", "approved", "auto-approve", "force", "confirm", "assume-yes"]) {
@@ -1765,7 +1769,9 @@ test("the module reads the clock and the environment only where a caller can rep
   const envUses = source.split("\n").filter((line) => /process\.env/.test(line));
   assert.deepEqual(envUses.map((line) => line.trim()), [
     "const copy = { ...(env ?? process.env) };",
+    "return resolveOptionScorerOptions(config, options.env ?? process.env);",
     "const auditDir = options.auditDir ?? resolveAuditDir({ flag: args.audit, env: options.env ?? process.env, outbox: path.resolve(args.outbox) });",
+    "const env = options.env ?? process.env;",
   ]);
   assert.equal(/\bDate\.now\(|new Date\(\)/.test(source.replace(/options\.now instanceof Date \? options\.now : new Date\(\)/g, "")), false);
   assert.equal(/\bnow\b[^\n]*process\.argv|flags\.now/.test(source), false);
