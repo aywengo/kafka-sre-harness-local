@@ -16,7 +16,16 @@ import { scrubText } from "./scrub.mjs";
 export const TRACE_SOURCES = Object.freeze(["cli", "pi", "claude-code", "opencode"]);
 export const TRACE_KINDS = Object.freeze([
   "tool-call", "verifier-block", "verifier-repair", "diagnostic-plan", "triage", "health", "propose", "incident-recorded", "ruled-out",
+  "option-eval",
 ]);
+// What an option-eval row may say about the score an operator was shown: which backend, how
+// many options, and the numbers of the one that was chosen or ranked first. Numbers and fixed
+// words only, so a row holds no text an option or a model wrote.
+export const OPTION_EVAL_BACKENDS = Object.freeze(["deterministic", "local-logprobs", "jev"]);
+export const OPTION_EVAL_OPERATORS = Object.freeze(["approved", "rejected", "selected", "not-asked", "shown"]);
+const OPTION_EVAL_COUNTS = Object.freeze(["option_count", "selectable_count"]);
+const OPTION_EVAL_PERCENTS = Object.freeze(["risk_pct", "solves_pct", "epistemic_cap_pct"]);
+const MAX_OPTION_EVAL_COUNT = 32;
 const GATE_ACTIONS = new Set(["allow", "ask", "deny", "redirect", "block"]);
 const VERDICTS = new Set(["pass", "repair", "block", "escalate", "none"]);
 
@@ -99,13 +108,51 @@ function pick(value, pattern) {
   return typeof value === "string" && pattern.test(value) ? value : "";
 }
 
+// The option_eval summary of an option-eval row, checked, or null. Each field is optional. A
+// field that is given and is not a whole number in its range, or one of the fixed words,
+// drops the whole summary: half a score is not kept. A field that is not listed is ignored.
+// Every field is read once, from its descriptor, so no getter is called.
+export function optionEvalSummary(value) {
+  if (value === null || typeof value !== "object" || Array.isArray(value)) return null;
+  const read = (name) => {
+    const d = Object.getOwnPropertyDescriptor(value, name);
+    if (!d) return { given: false };
+    if (d.get !== undefined || d.set !== undefined || !Object.hasOwn(d, "value")) return { given: true, bad: true };
+    return d.value === undefined ? { given: false } : { given: true, value: d.value };
+  };
+  const whole = (found, max) => Number.isInteger(found.value) && found.value >= 0 && found.value <= max;
+  const out = {};
+  const backend = read("backend");
+  if (backend.given) {
+    if (backend.bad || !OPTION_EVAL_BACKENDS.includes(backend.value)) return null;
+    out.backend = backend.value;
+  }
+  for (const [names, max] of [[OPTION_EVAL_COUNTS, MAX_OPTION_EVAL_COUNT], [OPTION_EVAL_PERCENTS, 100]]) {
+    for (const name of names) {
+      const found = read(name);
+      if (!found.given) continue;
+      if (found.bad || !whole(found, max)) return null;
+      out[name] = found.value;
+    }
+  }
+  const operator = read("operator");
+  if (operator.given) {
+    if (operator.bad || !OPTION_EVAL_OPERATORS.includes(operator.value)) return null;
+    out.operator = operator.value;
+  }
+  return Object.keys(out).length > 0 ? out : null;
+}
+
 // The closed row. Unknown input fields are ignored, an enum that does not
-// match is left empty, and a kind or source that is not known is no row.
+// match is left empty, and a kind or source that is not known is no row. Only
+// an option-eval row may carry option_eval, and only when it is valid: every
+// other kind has exactly the keys it always had.
 export function buildTraceEntry(entry, now = new Date()) {
   const input = entry && typeof entry === "object" && !Array.isArray(entry) ? entry : {};
   const session = safeSessionId(input.session_id ?? input.sessionId);
   if (!session) return null;
   if (!TRACE_SOURCES.includes(input.source) || !TRACE_KINDS.includes(input.kind)) return null;
+  const optionEval = input.kind === "option-eval" ? optionEvalSummary(input.option_eval ?? input.optionEval) : null;
   return {
     at: clock(now).toISOString(),
     session_id: session,
@@ -120,6 +167,7 @@ export function buildTraceEntry(entry, now = new Date()) {
     ruled_out: lineList(input.ruled_out ?? input.ruledOut),
     verified_checks: lineList(input.verified_checks ?? input.verifiedChecks),
     outcome: line(input.outcome, MAX_OUTCOME),
+    ...(optionEval ? { option_eval: optionEval } : {}),
   };
 }
 
@@ -254,6 +302,13 @@ function outsideRoot(root, target) {
 // KAFKA_SRE_TRACES=0 turns traces off everywhere.
 export function resolveTraceDir({ memoryDir, auditDir, env = process.env, root } = {}) {
   if (env?.KAFKA_SRE_TRACES === "0") return null;
+  return resolveMemoryDir({ memoryDir, auditDir, env, root });
+}
+
+// The memory folder by the same four rules, whatever KAFKA_SRE_TRACES says: where an
+// option-eval action row is written, and where the scorer reads decisions and episodes from.
+// null when the caller named another place for its records and no memory folder.
+export function resolveMemoryDir({ memoryDir, auditDir, env = process.env, root } = {}) {
   const explicit = given(memoryDir);
   if (explicit) return path.resolve(explicit);
   const fromEnv = given(env?.KAFKA_SRE_MEMORY);

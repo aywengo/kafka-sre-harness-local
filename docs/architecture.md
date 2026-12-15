@@ -179,8 +179,9 @@ The second layer is the containment. `auto` tries Seatbelt, then docker, then po
 | `src/gitops.mjs` | The `propose` command: the decision order, the preview, the one question for a person, and the bundle and local branch it may create |
 | `src/unified-diff.mjs` | A unified diff of two texts, and its line counts, for a proposal |
 | `src/risk-judge.mjs` | The optional risk judge: when to ask `evaluate_risk`, and how its answer can move `allow` to `ask` and never lower a word |
-| `src/option-scorer.mjs` | Risk % and Solves % for an option an operator is asked about: a rule floor under Risk, an evidence ceiling over Solves, and two optional model backends that can only raise the first and lower the second. No network call by default |
+| `src/option-scorer.mjs` | Risk % and Solves % for an option an operator is asked about: a rule floor under Risk, an evidence ceiling over Solves, and two optional model backends that can only raise the first and lower the second. A decision in force that the option goes against lifts the floor to 65% and holds Solves at 15%, and a past incident is named by its id. No network call by default, and none off the machine in a sandbox rehearsal |
 | `src/option-eval-config.mjs` | Reads `config/option-eval.json`: whether options are scored, which backend scores them, and the name of the environment variable that holds the backend's key. The file never holds the key itself |
+| `src/option-eval-trace.mjs` | The hindsight record of a score that was shown: one `option-eval` line in `memory/traces/` and one row in `memory/actions/`, joined by `correlation_id` and `incident_id`. It holds counts, percentages and fixed words, never a label, a command or a driver |
 | `src/ask-options.mjs` | One `<ASK_OPTIONS>` block of one to five options: reads it, sends every option through the write gate and the verifier, pins a refused one at Risk 100% and Solves 0%, and ranks the rest. It runs none of them |
 | `src/audit.mjs` | The local, append-only audit log: one hash-only line for each gate, verifier and proposal decision |
 | `src/memory.mjs` | Month action logs, decision journal, flags, skill proposals, agent notes |

@@ -59,6 +59,10 @@ The scorer makes no network call by default. A caller that loads the extension c
 
 Claude Code shows the same two lines. When its `PreToolUse` hook (`scripts/claude-gate.mjs`) answers `ask`, the reason ends with `Risk:` and `Solves:`. A `deny` is unchanged, and a score that cannot be worked out is left off without changing the answer.
 
+When the question is about one environment, the score is held against what memory records for it. A change that goes against a decision in force (`memory/decisions.jsonl`) reads `Risk: 65% (HIGH) — Conflicts with active decision DEC-2026-004. ...` and `Solves:` 15% or less, and a past incident of that environment that matches is named by its id as `Memory, not Observed`. Only the id is shown, never the text of the decision or the incident. A read is never fenced. See [Option scorer](verifier.md#option-scorer).
+
+Each question that carried a score leaves one `option-eval` line in `memory/traces/` and one row in `memory/actions/`, with what you answered (`approved` or `rejected`) in Pi and `shown` from the Claude Code hook, which does not learn the answer. The rows hold counts, percentages and fixed words, and no command. They carry the session's `correlationId` and `incidentId` when the extension was loaded with them. `KAFKA_SRE_TRACES=0` keeps the trace line back. When the audit folder was pointed outside the harness and no memory folder was named (`memoryDir`, `KAFKA_SRE_MEMORY`), nothing is read from or written to the harness's own `memory/`.
+
 ## Several options in one question
 
 The model can put more than one way forward in front of you. It writes one block in its reply:
@@ -107,6 +111,8 @@ The first line names the verifier only for the options it answered for. The writ
 
 Choosing an option does not run it. A caller that loads the extension with `interactiveSelect: true` gets a menu (`ctx.ui.select`) of the options that can be chosen, and the choice is sent to the model as one follow-up message. The command or tool call the model then makes goes through the gate and the verifier again, with its own confirmation. A blocked option is never in the menu.
 
+A card leaves the same `option-eval` record as a question: `selected` with the chosen option's numbers when you picked one in the menu, otherwise `shown` with the numbers of the first option that can be chosen. Each option is scored against the decisions and past incidents of the environment the write gate resolved for it, as a single question is. In a menu about two environments each option is held against its own, and an option with no single environment reads no memory.
+
 ### `config/option-eval.json`
 
 Scoring uses the rules alone until you say otherwise. To choose a backend, copy `config/option-eval.example.json` to `config/option-eval.json`, which git ignores:
@@ -130,7 +136,7 @@ node src/cli.mjs options --cluster demo --file options.json --diagnose-file diag
 node src/cli.mjs options --cluster demo --file options.json --symptom ksre:symptom/under-replicated-partitions
 ```
 
-`options` gives the same check without Pi. The file holds the JSON object of a block, without the tags, and at most 65536 bytes. `--cluster` is required, and a manifest option is checked as a proposal for that environment. The command prints the card, or the same data with `--json`, and runs nothing. It writes no memory, no audit line and no file.
+`options` gives the same check without Pi. The file holds the JSON object of a block, without the tags, and at most 65536 bytes. `--cluster` is required, and a manifest option is checked as a proposal for that environment. The command prints the card, or the same data with `--json`, and runs nothing. It writes no audit line and no file of its own. It reads the decisions and past incidents from the memory folder for the environment each option is about: a command with `--context` of another environment is scored against that environment and not against `--cluster`, and the checks of `--diagnose-file` count only for the options about `--cluster`. It leaves one `option-eval` row in `memory/actions/` and one line in `memory/traces/` (operator `shown`), joined by `--correlation-id` and `--incident-id`. The memory folder is `--memory`, else `KAFKA_SRE_MEMORY`, else `memory/` under `KAFKA_SRE_SANDBOX_WORKDIR`, else `memory/` in the folder the command runs in, and `KAFKA_SRE_TRACES=0` keeps the trace line back. `--outbox` is not a flag of this command.
 
 What was observed comes from one place only: `--diagnose-file`, the saved output of `diagnose --json` for the same environment. Each receipt in it is recomputed, and a file for another environment, or one with a receipt that does not hold, is refused. Without the flag nothing counts as observed. `--no-llm` scores with the rules alone, whatever backend the config names. A symptom comes from `--symptom <ksre:symptom/...>` or from `symptom` in the file. One `--symptom` is allowed, it must be a symptom id, and when both name a symptom they must name the same one. With a symptom the command always asks `plan_diagnostics`, also when the file gives `requiredCollectors`, an empty list included. The file's list is added to the plan's checks and never replaces them. When the verifier is not reached, does not pass the symptom, or names no check, the command exits 1 with `The options were not scored.` and the reason, and prints no card. It also exits 1 when the config says `"enabled": false`.
 

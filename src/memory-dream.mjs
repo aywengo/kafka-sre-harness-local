@@ -689,7 +689,17 @@ function duplicateNotes(open) {
 // is the one that is counted, and recording an episode is not a step of it.
 function mirrorsAction(row) {
   // Only a trace has a session id. An action row has the same source and kind.
-  return Boolean(row.session_id) && row.source === "cli" && ["triage", "health", "propose", "incident-recorded"].includes(row.kind);
+  if (!row.session_id) return false;
+  // An option-eval trace is written beside its action row by every surface, not the CLI alone.
+  if (row.kind === "option-eval") return true;
+  return row.source === "cli" && ["triage", "health", "propose", "incident-recorded"].includes(row.kind);
+}
+
+// An option-eval row, trace or action, says a score was shown for options nobody
+// ran. It is not a step that held and not a check that was verified, so it never
+// corroborates an incident and is never counted as a step of one.
+function scoreOnly(row) {
+  return row.kind === "option-eval";
 }
 
 function failureOf(row) {
@@ -801,6 +811,8 @@ export function dreamCandidates(sources, { olderThanDays = ARCHIVE_DAYS_DEFAULT 
   const note = (id, row, fields) => {
     const incident = acceptId(id, INCIDENT_ID);
     if (!incident || sources.everyIncident.has(incident)) return;
+    // A score that was shown is no part of an incident's timeline: it adds no row, no time and no join id.
+    if (scoreOnly(row)) return;
     if (!linked.has(incident)) linked.set(incident, { rows: 0, first: row.at, last: row.at, ruledOut: [], verified: [], correlationIds: [], resources: [] });
     const entry = linked.get(incident);
     if (!mirrorsAction(row)) entry.rows += 1;
@@ -899,7 +911,7 @@ export function dreamSentences(sources) {
   const byIncident = new Map();
   for (const row of [...sources.traces, ...sources.actions]) {
     const id = acceptId(row.incident_id, INCIDENT_ID);
-    if (!id || mirrorsAction(row) || !sources.incidents.some((episode) => episode.id === id)) continue;
+    if (!id || mirrorsAction(row) || scoreOnly(row) || !sources.incidents.some((episode) => episode.id === id)) continue;
     if (!byIncident.has(id)) byIncident.set(id, { blocked: 0, held: 0 });
     const entry = byIncident.get(id);
     if (row.ok === false || (row.session_id && failureOf(row))) entry.blocked += 1;

@@ -118,6 +118,41 @@ async function writeTrace(event, audited) {
 // answer or hold it back for long.
 const SCORE_BUDGET_MS = 12000;
 
+// The score that was shown with the question, for the option-eval record that
+// is written after the answer. null when nothing was scored in time.
+let shownScore = null;
+
+// The memory folder the scorer reads decisions and episodes from, and where the
+// option-eval action row goes. null when the audit records were pointed outside
+// the harness and no memory folder was named.
+async function scoreMemoryDir() {
+  try {
+    const traces = await import("../src/memory-traces.mjs");
+    return traces.resolveMemoryDir({ env: process.env, root });
+  } catch {
+    return null;
+  }
+}
+
+// The scorer's context for one question: the one environment the gate matched,
+// with its Kafka cluster and namespace when the config can be read.
+async function scoreContext(decision) {
+  const name = typeof decision?.environment === "string" ? decision.environment : "";
+  if (name === "") return {};
+  const context = { environment: name };
+  try {
+    const { listEnvironments } = await import("../src/environments.mjs");
+    const { readFile } = await import("node:fs/promises");
+    const all = listEnvironments(JSON.parse(await readFile(process.env.KAFKA_SRE_CONFIG || path.join(root, "config", "clusters.json"), "utf8")));
+    const placed = all.find((item) => item?.name === name);
+    if (typeof placed?.kafka === "string" && placed.kafka !== "") context.cluster = placed.kafka;
+    if (typeof placed?.namespace === "string" && placed.namespace !== "") context.namespace = placed.namespace;
+  } catch {
+    // The environment name alone.
+  }
+  return context;
+}
+
 async function scoreLines(event, decision) {
   let timer;
   try {
@@ -139,19 +174,60 @@ async function scoreLines(event, decision) {
       const option = isMcp
         ? { kind: "mcp-tool", toolName, input: event.tool_input, reason: decision?.reason, environment: decision?.environment }
         : { kind: "command", command: event.tool_input?.command, reason: decision?.reason, environment: decision?.environment };
-      return `\n\n${formatAskOptionScore(await scoreAskOption(option, {}, scorer))}`;
+      const memoryDir = await scoreMemoryDir();
+      const score = await scoreAskOption(
+        option,
+        await scoreContext(decision),
+        memoryDir ? { ...scorer, memoryDir, now: new Date() } : scorer,
+      );
+      return { lines: `\n\n${formatAskOptionScore(score)}`, score };
     })();
     // A late answer is dropped, and its failure with it.
     work.catch(() => undefined);
     const late = new Promise((resolve) => {
-      timer = setTimeout(() => resolve(""), SCORE_BUDGET_MS);
+      timer = setTimeout(() => resolve(null), SCORE_BUDGET_MS);
     });
-    const lines = await Promise.race([work, late]);
-    return typeof lines === "string" ? lines : "";
+    const done = await Promise.race([work, late]);
+    if (!done || typeof done.lines !== "string") return "";
+    shownScore = done.score;
+    return done.lines;
   } catch {
     return "";
   } finally {
     clearTimeout(timer);
+  }
+}
+
+// The option-eval record of a question that went out with its two lines: one
+// trace line (not with KAFKA_SRE_TRACES=0) and one action row, both counts,
+// percentages and fixed words. Claude Code asks the operator itself and does
+// not say what they answered, so the operator word is "shown". Written after
+// the answer, in its own try, and silent.
+async function writeOptionEval(event, audited) {
+  try {
+    if (!shownScore || !audited || audited.failed || audited.final?.action !== "ask" || audited.final?.verifier) return;
+    const [traces, { optionEvalFields, recordOptionEval }] = await Promise.all([
+      import("../src/memory-traces.mjs"),
+      import("../src/option-eval-trace.mjs"),
+    ]);
+    const actionDir = traces.resolveMemoryDir({ env: process.env, root });
+    const traceDir = traces.resolveTraceDir({ env: process.env, root });
+    if (!actionDir && !traceDir) return;
+    await recordOptionEval({
+      actionDir,
+      traceDir,
+      source: "claude-code",
+      sessionId: typeof event?.session_id === "string" && event.session_id ? event.session_id : "claude-code",
+      environment: traces.traceEnvironment(audited.gated?.decision?.environment),
+      gateAction: "ask",
+      optionEval: optionEvalFields({
+        entries: [{ score: shownScore, selectable: shownScore.hardBlocked !== true }],
+        operator: "shown",
+      }),
+      now: new Date(),
+    });
+  } catch {
+    // Not written. The answer is already given.
   }
 }
 
@@ -199,4 +275,5 @@ try {
 // the process ends once what was written has been flushed.
 await writeAudit(event, audited);
 await writeTrace(event, audited);
+await writeOptionEval(event, audited);
 process.stderr.write("", () => process.stdout.write("", () => process.exit(0)));

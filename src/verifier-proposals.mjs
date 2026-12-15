@@ -277,9 +277,10 @@ function scopeFromKeys(config) {
 //
 // The Risk and Solves lines of src/option-scorer.mjs are the harness's own. A
 // reply that writes them itself is forging a score, so each such stamp is
-// rewritten to OPTION_SCORE_NOTE. Three shapes are read: the two lines as the
-// harness prints them, each with a band in brackets, and the two numbers side
-// by side on one line. Bold, italic or code marks around the label or the
+// rewritten to OPTION_SCORE_NOTE. Four shapes are read: the two lines as the
+// harness prints them, each with a band in brackets, the two numbers side
+// by side on one line, and a line that is one label and one percentage and
+// nothing else. Bold, italic or code marks around the label or the
 // number do not hide a stamp. A percentage that is not beside one of those two
 // labels ("Disk usage: 82%", "Lag dropped by 40%") is left alone.
 export const OPTION_SCORE_NOTE = "Option score not computed by the harness.";
@@ -291,7 +292,12 @@ const TAIL = "(?:[ \\t]*(?:—|--|-|:)[ \\t]*[^\\n]*)?";
 const RISK_STAMP = `${MARK}${NOT_A_WORD}Risk${MARK}:${MARK}\\s*${BOUND}\\s*${MARK}\\d{1,3}[ \\t]*%${MARK}\\s*\\((?:NONE|LOW|MEDIUM|HIGH|CRITICAL)\\)${MARK}${TAIL}`;
 const SOLVES_STAMP = `${MARK}${NOT_A_WORD}Solves(?:\\s+issue)?${MARK}:${MARK}\\s*${BOUND}\\s*${MARK}\\d{1,3}[ \\t]*%${MARK}(?:\\s+direct)?\\s*\\((?:NONE|BLOCKED|UNVERIFIED|UNCERTAIN|LOW|PARTIAL|MEDIUM|LIKELY|HIGH|INFO\\s+GAIN)\\)${MARK}${TAIL}`;
 const PAIRED_STAMP = `${MARK}${NOT_A_WORD}Risk${MARK}[ \\t]*[:=]${MARK}[ \\t]*${BOUND}[ \\t]*${MARK}\\d{1,3}[ \\t]*%${MARK}(?:[ \\t]*\\([A-Za-z ]+\\))?${MARK}[ \\t]*(?:\\||\\/|,|;|\\band\\b)[ \\t]*${MARK}Solves(?:[ \\t]+issue)?${MARK}[ \\t]*[:=]${MARK}[ \\t]*${BOUND}[ \\t]*${MARK}\\d{1,3}[ \\t]*%${MARK}(?:[ \\t]*\\([A-Za-z ]+\\))?${MARK}`;
-const SCORE_STAMPS = [PAIRED_STAMP, RISK_STAMP, SOLVES_STAMP];
+// The fourth shape: a line that is nothing but one label and one percentage ("Risk: 2%",
+// "- **Solves issue:** 98%"), with no band. The label must open the line and the percentage
+// must close it, so "Risk: 12% of the partitions are affected." is left alone.
+const LINE_START = "(?<=(?:^|\\n)[ \\t>]*(?:(?:[-*+]|\\d+[.)])[ \\t]+)?)";
+const BARE_STAMP = `${LINE_START}${MARK}(?:Risk|Solves(?:[ \\t]+issue)?)${MARK}[ \\t]*[:=]${MARK}[ \\t]*${BOUND}[ \\t]*${MARK}\\d{1,3}[ \\t]*%${MARK}(?:[ \\t]+direct)?${MARK}[ \\t]*[.!]?[ \\t]*(?=\\r?\\n|$)`;
+const SCORE_STAMPS = [PAIRED_STAMP, RISK_STAMP, SOLVES_STAMP, BARE_STAMP];
 const FORGED_SCORE = new RegExp(SCORE_STAMPS.join("|"), "i");
 // Two notes with nothing between them but a line break and a list or quote prefix are one.
 const NOTE_RUN = new RegExp(`${OPTION_SCORE_NOTE.replace(/\./g, "\\.")}(?:[ \\t]*\\n[ \\t>*+-]*${OPTION_SCORE_NOTE.replace(/\./g, "\\.")})+`, "g");

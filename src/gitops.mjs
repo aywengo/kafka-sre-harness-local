@@ -19,6 +19,8 @@ import { hashRequest, recordAudit, resolveAuditDir, serviceFields } from "./audi
 import { loadJson } from "./clusters.mjs";
 import { activeDecisionSection, matchActiveDecisions } from "./memory.mjs";
 import { listEnvironments, ownershipEvidence } from "./environments.mjs";
+import { loadOptionEvalConfig, resolveOptionScorerOptions } from "./option-eval-config.mjs";
+import { optionEvalFields, recordOptionEval } from "./option-eval-trace.mjs";
 import { formatAskOptionScore, scoreAskOption } from "./option-scorer.mjs";
 import { PVC_KINDS, WORKLOAD_KINDS } from "./policy.mjs";
 import { applyJudgeToGate, judgeAuditFields, loadRiskJudgeConfig, reviewRisk } from "./risk-judge.mjs";
@@ -112,7 +114,10 @@ export function proposeArgs(flags) {
     bundle: bare("bundle"),
     correlationId: text("correlation-id"),
     incidentId: text("incident-id"),
+    score: bare("score"),
+    optionEvalConfig: text("option-eval-config"),
   };
+  if (args.optionEvalConfig !== undefined && !args.score) throw new Error("--option-eval-config goes with --score.");
   if (!args.cluster) throw new Error("propose needs --cluster.");
   if (!args.file) throw new Error("propose needs --file.");
   if (!CLUSTER.test(args.cluster)) throw new Error("--cluster is not a valid environment name.");
@@ -562,6 +567,31 @@ function judgeInputs(documents, cluster, summary, stats) {
   return { proposal, context };
 }
 
+// What the scorer is told about a proposal besides the caller's own context: the environment
+// when the config holds it, its Kafka cluster and namespace, and the decisions and episodes a
+// caller already loaded. With options.memoryDir the scorer reads the rest from disk itself.
+// The caller's context is copied property by property, so a getter in it stays a getter for
+// the scorer to refuse. A field the caller set is never replaced.
+function scoringContext(input, options, decision) {
+  const base = input.context && typeof input.context === "object" && !Array.isArray(input.context) ? input.context : {};
+  const context = Object.create(Object.getPrototypeOf(base), Object.getOwnPropertyDescriptors(base));
+  const add = (name, value) => {
+    if (value === undefined || value === null || value === "" || Object.hasOwn(context, name)) return;
+    Object.defineProperty(context, name, { value, enumerable: true, writable: true, configurable: true });
+  };
+  if (decision.environment?.matched === true) {
+    const found = (Array.isArray(input.environments) ? input.environments : []).find((item) => item?.name === input.cluster) ?? null;
+    add("environment", input.cluster);
+    add("cluster", typeof found?.kafka === "string" ? found.kafka : "");
+    add("namespace", typeof found?.namespace === "string" ? found.namespace : "");
+  }
+  for (const name of ["activeDecisions", "pastIncidents", "findingKeys", "resources"]) {
+    const given = options[name] ?? input[name];
+    if (Array.isArray(given)) add(name, given);
+  }
+  return context;
+}
+
 // The whole decision, in the order the brief fixes, first match wins. input:
 // { cluster, proposed, base (text or null), path, summary, environments (listEnvironments),
 //   judgeConfig }. options: { now, verifier } where verifier is the options of callVerifier.
@@ -569,7 +599,10 @@ function judgeInputs(documents, cluster, summary, stats) {
 // options.optionScorer (or input.includeOptionScore: true) also asks for the Risk and Solves
 // numbers of src/option-scorer.mjs, as decision.optionScore. Without it the decision is exactly
 // what it was. The score never changes the word. A refused proposal is scored from its word
-// alone: no manifest text is read for it and no backend is asked.
+// alone: no manifest text is read for it and no backend is asked. A scored proposal on an
+// environment the config holds is also held against that environment's memory: the decisions
+// in force and the confirmed episodes in options.memoryDir (or input.memoryDir), and any rows
+// given as activeDecisions and pastIncidents.
 export async function decideProposal(input, options = {}) {
   const decision = await decideWord(input, options);
   const scorer = options.optionScorer ?? input.optionScorer;
@@ -577,7 +610,8 @@ export async function decideProposal(input, options = {}) {
   let optionScore = null;
   try {
     const refused = decision.word !== "allow" && decision.word !== "ask";
-    const context = input.context && typeof input.context === "object" ? input.context : {};
+    const settings = scorer && typeof scorer === "object" ? scorer : {};
+    const memoryDir = options.memoryDir ?? input.memoryDir;
     optionScore = refused
       ? await scoreAskOption({ kind: "gitops-proposal", decisionAction: decision.word })
       : await scoreAskOption({
@@ -588,7 +622,9 @@ export async function decideProposal(input, options = {}) {
         diff: decision.patch?.diff,
         summary: input.summary,
         targets: decision.targets,
-      }, context, scorer && typeof scorer === "object" ? scorer : {});
+      }, scoringContext(input, options, decision), typeof memoryDir === "string" && memoryDir !== ""
+        ? { ...settings, memoryDir, now: options.now instanceof Date ? options.now : new Date() }
+        : settings);
   } catch {
     // Not scored. The decision stands as it is.
   }
@@ -1085,6 +1121,16 @@ function requestedWhat(args) {
   return parts.join(" and ");
 }
 
+// The scorer's settings for propose --score: --option-eval-config, else option-eval.json beside
+// --config, as the options command reads it. No file is the rules alone. A file that switches
+// scoring off, or that is wrong, is a usage error: the flag asked for a score.
+async function proposalScorer(args, options) {
+  const file = args.optionEvalConfig ? path.resolve(args.optionEvalConfig) : path.join(path.dirname(path.resolve(args.config)), "option-eval.json");
+  const config = await loadOptionEvalConfig(file);
+  if (config.enabled === false) throw new Error('Option scoring is turned off: the option-eval config has "enabled": false.');
+  return resolveOptionScorerOptions(config, options.env ?? process.env);
+}
+
 // In-force decisions for this environment and each manifest target. Nothing is
 // added when the directory is missing or no row matches.
 async function proposalDecisions(memoryDir, cluster, decision, environments, now) {
@@ -1138,6 +1184,9 @@ export async function runProposal(args, options = {}) {
     throw new Error("The proposal folder already exists. Nothing was written.");
   }
 
+  // --score adds the Risk and Solves lines. Without it the decision is asked for exactly as before.
+  const optionScorer = args.score === true ? (options.optionScorer ?? await proposalScorer(args, options)) : null;
+
   const decision = await decideProposal({
     cluster: args.cluster,
     proposed: inputs.proposed,
@@ -1146,7 +1195,7 @@ export async function runProposal(args, options = {}) {
     summary: args.summary,
     environments,
     judgeConfig,
-  }, { now, verifier: options.verifier });
+  }, optionScorer ? { now, verifier: options.verifier, optionScorer, memoryDir: options.memoryDir } : { now, verifier: options.verifier });
 
   // 10. A write asked for on a verified proposal is a question for a person.
   const wantsBundle = args.bundle === true;
@@ -1185,6 +1234,27 @@ export async function runProposal(args, options = {}) {
     incidentId: args.incidentId,
   }), now);
   if (!recorded.ok) err("audit: not written\n");
+
+  // A scored proposal leaves one option-eval trace line and one action row, joined by the same
+  // ids as the audit line, with what the person answered. A failed write changes nothing.
+  if (decision.optionScore && options.memoryDir) {
+    const env = options.env ?? process.env;
+    await recordOptionEval({
+      actionDir: options.memoryDir,
+      traceDir: env?.KAFKA_SRE_TRACES === "0" ? null : options.memoryDir,
+      source: "cli",
+      sessionId: `cli-${now.toISOString().slice(0, 10)}`,
+      environment: decision.environment.matched ? args.cluster : "",
+      correlationId: args.correlationId,
+      incidentId: args.incidentId,
+      gateAction: word,
+      optionEval: optionEvalFields({
+        entries: [{ score: decision.optionScore, selectable: decision.optionScore.hardBlocked !== true }],
+        operator: operatorWord(operator),
+      }),
+      now,
+    });
+  }
 
   const created = { operator, bundle: null, branch: null, note: null };
   let allCreated = false;

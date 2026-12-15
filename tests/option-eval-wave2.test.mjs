@@ -1605,8 +1605,10 @@ test("the options command checks, scores and ranks a file of options, and runs n
   const diagnosed = await put("diagnose.json", diagnoseBody());
   const pass = await startFixture({ byTool: { plan_diagnostics: planScript([BROKER, ISR]) } });
   const scorer = await systemOneServer();
+  // The option-eval rows of every run go to a folder of their own, never to the harness's memory.
+  const memory = path.join(await tempDir("cli-memory"), "memory");
   const options = (args, { url = pass.url, env = {} } = {}) => runNode(["src/cli.mjs", "options", ...args], {
-    env: { KAFKA_SRE_VERIFIER_URL: url, KAFKA_SRE_VERIFIER_TIMEOUT_MS: url === DOWN_URL ? "200" : "5000", ...env },
+    env: { KAFKA_SRE_VERIFIER_URL: url, KAFKA_SRE_VERIFIER_TIMEOUT_MS: url === DOWN_URL ? "200" : "5000", KAFKA_SRE_MEMORY: memory, ...env },
   });
   const base = ["--cluster", "lab", "--config", config, "--option-eval-config", evalFile];
   try {
@@ -1619,7 +1621,8 @@ test("the options command checks, scores and ranks a file of options, and runs n
     assert.match(text.stdout, /^3\. \[BLOCKED — not selectable\] Delete the prod pod$/m);
     assert.equal(text.stdout.includes(DENIED), false);
     assert.deepEqual((await readdir(dir)).sort(), before, "nothing was written beside the files");
-    // Started in an empty folder, with every place a command writes to pointed into it: it stays empty.
+    // Started in an empty folder, with every place a command writes to pointed into it: the
+    // only thing written is the option-eval record, one trace line and one action row.
     const empty = await tempDir("cli-cwd");
     const elsewhere = await runNode([path.join(root, "src", "cli.mjs"), "options", ...base, "--file", file, "--no-llm"], {
       cwd: empty,
@@ -1632,7 +1635,31 @@ test("the options command checks, scores and ranks a file of options, and runs n
     });
     assert.equal(elsewhere.code, 0, elsewhere.stderr);
     assert.equal(elsewhere.stdout, text.stdout);
-    assert.deepEqual(await readdir(empty), [], "no memory row, no audit line and no file");
+    assert.deepEqual(await readdir(empty), ["memory"], "no audit line and no file: only the option-eval record");
+    // index.json is the memory index every action row refreshes.
+    assert.deepEqual((await readdir(path.join(empty, "memory"))).sort(), ["actions", "index.json", "traces"]);
+    const month = (await readdir(path.join(empty, "memory", "actions")))[0];
+    const rows = (await readFile(path.join(empty, "memory", "actions", month, "log.jsonl"), "utf8")).trim().split("\n").map((line) => JSON.parse(line));
+    assert.equal(rows.length, 1);
+    assert.equal(rows[0].kind, "option-eval");
+    assert.deepEqual(rows[0].option_eval, { backend: "deterministic", option_count: 3, selectable_count: 2, risk_pct: 0, solves_pct: rows[0].option_eval.solves_pct, epistemic_cap_pct: rows[0].option_eval.epistemic_cap_pct, operator: "shown" });
+    // The row is numbers and fixed words: no label and no command of an option.
+    for (const text of [DENIED, LAB_WRITE, READ_EVENTS, "Restart the broker", "Read the events"]) assert.equal(JSON.stringify(rows).includes(text), false, text);
+    // KAFKA_SRE_TRACES=0 keeps the trace line back. The action row is still written.
+    const traceless = await tempDir("cli-traceless");
+    const untraced = await runNode([path.join(root, "src", "cli.mjs"), "options", ...base, "--file", file, "--no-llm"], {
+      cwd: traceless,
+      env: {
+        KAFKA_SRE_VERIFIER_URL: pass.url,
+        KAFKA_SRE_VERIFIER_TIMEOUT_MS: "5000",
+        KAFKA_SRE_MEMORY: path.join(traceless, "memory"),
+        KAFKA_SRE_AUDIT: path.join(traceless, "audit"),
+        KAFKA_SRE_TRACES: "0",
+      },
+    });
+    assert.equal(untraced.code, 0, untraced.stderr);
+    assert.equal(untraced.stdout, text.stdout);
+    assert.deepEqual((await readdir(path.join(traceless, "memory"))).sort(), ["actions", "index.json"], "no memory/traces with KAFKA_SRE_TRACES=0");
 
     // --diagnose-file: the receipts are worked out again, and the file's own list is not believed.
     const json = await options([...base, "--file", file, "--diagnose-file", diagnosed, "--no-llm", "--json"]);
