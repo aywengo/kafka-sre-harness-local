@@ -270,12 +270,15 @@ function proposalMarkdown(flag, body, target, draft, notices = []) {
   ].join("\n");
 }
 
-// A proposal is a file a person reads and may accept as a skill, so a command
-// that changes a cluster is not kept in it, whoever wrote it: the model, or the
+// A proposal is a file a person reads and may accept as a skill, so nothing
+// that changes a cluster is kept in it, whoever wrote it: the model, or the
 // flag's own detail. What the write gate classes as a read stays. Everything
-// else that starts at kubectl, oc, helm or a Kafka tool is replaced by
-// WITHHELD_COMMAND, and the proposal becomes a draft that says so.
-export const WITHHELD_COMMAND = "[withheld: not a read-only command]";
+// else that starts at kubectl, oc, helm or a Kafka tool, and every manifest
+// and configuration the extractor finds, is replaced by WITHHELD_MARKER, and
+// the proposal becomes a draft that says so. The marker is public text: the
+// model or a flag can write it too, so it never vouches for what stands next
+// to it.
+export const WITHHELD_MARKER = "[withheld: not read-only]";
 
 // The tool as a word of its own with an argument after it. "kubectl." at the
 // end of a sentence, a slug such as kubectl-delete-pod, and an annotation key
@@ -340,7 +343,7 @@ function withholdLine(line, withheld) {
     const command = line.slice(start, end);
     if (namesToolInProse(command) || isReadOnlyCommand(command)) continue;
     withheld.push(asCommand(command));
-    out += `${line.slice(cursor, start)}${WITHHELD_COMMAND}`;
+    out += `${line.slice(cursor, start)}${WITHHELD_MARKER}`;
     cursor = end;
   }
   return `${out}${line.slice(cursor)}`;
@@ -366,47 +369,65 @@ function withholdCommands(source) {
 }
 
 // A command span the extractor found is a read when each of its lines is one.
-// A line that already holds the marker is not a command any more.
+// The marker's text is taken out of a line and what is left is judged by
+// itself: a line that was only the marker has nothing left to run, and a line
+// with the marker beside a command is that command. The marker never makes a
+// line a read.
 function spanIsReadOnly(span) {
-  const lines = span.text.split("\n").map((line) => line.replace(/^[ \t]*(?:\$[ \t]+)?/, "").trim()).filter((line) => line && !line.includes(WITHHELD_COMMAND));
+  const lines = span.text.split("\n")
+    .map((line) => line.split(WITHHELD_MARKER).join(" ").replace(/^[ \t]*(?:\$[ \t]+)?/, "").trim())
+    .filter(Boolean);
   return lines.every((line) => isReadOnlyCommand(line));
+}
+
+// A manifest is something to apply and a configuration is something to set, so
+// neither is ever a read. A command is one only when the write gate says so. A
+// tool's name with nothing after it ("kafka-sre" as a title, "helm") runs nothing.
+function spanIsUnsafe(span) {
+  if (span.kind === "manifest" || span.kind === "config") return true;
+  return span.kind === "command" && /\s/.test(span.text.trim()) && !spanIsReadOnly(span);
 }
 
 const QUARANTINE_PASSES = 4;
 
 // The line pass above, and then the extractor the verifier review and the
-// note-taker gate use, so a shape only the extractor reads (a quoted tool word,
-// a wrapper) is withheld too. If the extractor still finds a command that is
-// not a read after the passes, nothing of the text is kept.
+// note-taker gate use, so a manifest, a configuration, and a command shape only
+// the extractor reads (a quoted tool word, a wrapper) are withheld too. If the
+// extractor still finds one after the passes, nothing of the text is kept.
+// Returns { text, withheld, count }: the strings that were taken out, and how
+// many places they were taken from.
 function quarantineText(source) {
   const first = withholdCommands(source);
   const withheld = first.withheld;
+  let count = withheld.length;
   let text = first.text;
   for (let pass = 0; pass <= QUARANTINE_PASSES; pass += 1) {
-    // A tool's name with nothing after it ("kafka-sre" as a title, "helm") runs nothing.
-    const unsafe = extractProposals(text).filter((span) => span.kind === "command" && /\s/.test(span.text.trim()) && !spanIsReadOnly(span));
-    if (unsafe.length === 0) return { text, withheld };
+    const unsafe = extractProposals(text).filter(spanIsUnsafe);
+    if (unsafe.length === 0) return { text, withheld, count };
     if (pass === QUARANTINE_PASSES) break;
     for (const span of unsafe.reverse()) {
-      withheld.push(span.text.trim());
-      text = `${text.slice(0, span.start)}${WITHHELD_COMMAND}${text.slice(span.end)}`;
+      // As it stood in the text, and as the extractor normalized it.
+      withheld.push(text.slice(span.start, span.end).trim(), span.text.trim());
+      count += 1;
+      text = `${text.slice(0, span.start)}${WITHHELD_MARKER}${text.slice(span.end)}`;
     }
   }
   withheld.push(text);
-  return { text: WITHHELD_COMMAND, withheld };
+  return { text: WITHHELD_MARKER, withheld, count: count + 1 };
 }
 
 // What curate writes: the title and the steps with credentials scrubbed and
-// commands that are not reads withheld, and one notice for each of the two.
+// everything that is not a read withheld, and one notice for each of the two.
 function quarantineProposal(flag, body) {
   const rawSteps = String(body ?? "").trim() || String(flag.detail ?? "");
   const scrubbedSteps = scrubText(rawSteps);
   const steps = quarantineText(scrubbedSteps);
   const title = quarantineText(String(flag.title ?? ""));
   const withheld = [...title.withheld, ...steps.withheld];
+  const count = title.count + steps.count;
   const notices = [];
-  if (withheld.length) {
-    notices.push(`${withheld.length} ${withheld.length === 1 ? "command that is not read-only was" : "commands that are not read-only were"} withheld from this draft. The read-only steps are kept. Write a change as a step in words: a command that changes a cluster goes through the write gate, and is never kept in a proposal.`);
+  if (count) {
+    notices.push(`${count} ${count === 1 ? "item that is not read-only was" : "items that are not read-only were"} withheld from this draft: a command, a manifest or a configuration that would change a cluster. The read-only steps are kept. Write a change as a step in words: a change goes through the write gate, and is never kept in a proposal.`);
   }
   if (scrubbedSteps !== rawSteps) notices.push("A credential was redacted from the steps.");
   return {
@@ -417,12 +438,13 @@ function quarantineProposal(flag, body) {
   };
 }
 
-// Fail closed on the finished file: a withheld command that came back anywhere
-// (a verifier reason that quotes it) is taken out again.
+// Fail closed on the finished file: something withheld that came back anywhere
+// (a verifier reason that quotes it) is taken out again. The marker itself is
+// never a thing to take out.
 function withoutWithheld(markdown, withheld) {
   let next = markdown;
-  for (const command of withheld) {
-    if (command) next = next.split(command).join(WITHHELD_COMMAND);
+  for (const item of withheld) {
+    if (item && !WITHHELD_MARKER.includes(item)) next = next.split(item).join(WITHHELD_MARKER);
   }
   return next;
 }
@@ -543,20 +565,15 @@ const PROPOSAL_SECRET_EQUALS = /(?:^|[\s({\[,;])([\w.-]{0,32}(?:password|passwd|
 const PROPOSAL_BARE_TOKEN = /(?:^|[^A-Za-z0-9_.-])(?:gh[pousr]_[A-Za-z0-9]{16,}|github_pat_[A-Za-z0-9_]{20,}|glpat-[A-Za-z0-9_-]{16,}|sk-(?:proj-|ant-[a-z0-9-]+-)?[A-Za-z0-9]{16,}|xox[baprs]-[A-Za-z0-9-]{8,}|(?:AKIA|ASIA)[0-9A-Z]{16}|AIza[0-9A-Za-z_-]{30,}|hf_[A-Za-z0-9]{20,})(?![A-Za-z0-9_.-])/;
 const PROPOSAL_SYNTH_MARKER = /\b(?:KSRE-)?SYNTH(?:ETIC)?[-_](?:TEST[-_])?SECRET[-_][A-Z0-9_-]+\b/i;
 
-// A sentence such as "Do not read a Secret for credentials: read its status."
-// has a credential word, a colon, and then plain lowercase words. scrubText
-// errs toward redacting it, which is right for a note. Here a match refuses a
-// whole skill, so a bare lowercase name whose value is a lowercase word that
-// another lowercase word follows is read as a sentence. `token: Zx9...`,
-// `token: word` at the end of a line, any name=value and any dotted or
-// uppercase name are still a credential.
-const PROSE_PAIR = /(^|[\s"'(])(password|passwd|passphrase|secret|token|credentials?):(?=[ \t]+[a-z]+[ \t]+[a-z]+(?![A-Za-z0-9_=:/+-]))/g;
-
+// scrubText reads the text as it is. Nothing is taken out or rewritten first:
+// a sentence that only looks like `name: value` ("credentials: read its
+// status") is refused with the rest, because `token: value and then prose` in
+// lowercase reads the same way and is a credential. Fail closed.
 export function holdsProposalSecret(source) {
-  const sentences = String(source ?? "").replace(PROSE_PAIR, "$1$2");
+  const text = String(source ?? "");
   return holdsCredential(source)
     || holdsCredentialFlag(source)
-    || scrubText(sentences) !== sentences
+    || scrubText(text) !== text
     || PROPOSAL_PEM_HEADER.test(source)
     || PROPOSAL_SECRET_EQUALS.test(source)
     || PROPOSAL_BARE_TOKEN.test(source)

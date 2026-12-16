@@ -427,7 +427,7 @@ test("prose outside a fence that holds a secret is refused with --force, and a t
     const id = "token-budget";
     await stage(clean.dir, id, proposal(id, [
       "node src/cli.mjs memory brief --env prod --max-tokens 800",
-      "\"Do not read a Secret for credentials: read its status.\"",
+      "\"Do not read a Secret to get credentials. Read its status.\"",
     ].join("\n")));
     const accepted = await acceptProposal(clean.dir, id, {
       repoRoot: clean.repoRoot, now: NOW, force: true, auditDir: clean.auditDir, ...asked(pass.url),

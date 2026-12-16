@@ -329,10 +329,14 @@ test("curate: a verifier that cannot be reached makes a proposal with a command 
   try {
     await withDashboard(passing.paths, { fetchImpl: model.fetchImpl, verifierUrl: CLOSED_PORT, verifierFetch }, async ({ post }) => {
       const result = await post("/api/curate");
-      assert.deepEqual([result.status, result.body.drafts, result.body.created[0].draft], [200, 0, false], JSON.stringify(result.body));
+      // A pass says the manifest is well formed. It is still something to apply, so it is
+      // withheld from the file and the proposal is a draft, with no verifier finding to show.
+      assert.deepEqual([result.status, result.body.drafts, result.body.created[0].draft], [200, 1, true], JSON.stringify(result.body));
       const proposal = await proposalOf(passing.paths, result.body.created[0].id);
-      assert.equal(/^Status: DRAFT/m.test(proposal), false, "a manifest the verifier passed is not a draft");
-      assert.match(proposal, /kind: KafkaTopic/);
+      assert.match(proposal, /^Status: DRAFT/m);
+      assert.equal(proposal.includes("## Verifier findings"), false, "the verifier passed it");
+      assert.match(proposal, /^## Withheld$/m);
+      assert.equal(/kind: KafkaTopic|apiVersion/.test(proposal), false, "a manifest the verifier passed is still not kept");
     });
   } finally {
     await verifier.close();

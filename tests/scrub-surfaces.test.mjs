@@ -4,11 +4,12 @@
 // for the usual secret names. redactSecrets alone left all of these in place.
 
 import assert from "node:assert/strict";
-import { mkdtemp, readFile } from "node:fs/promises";
+import { access, mkdir, mkdtemp, readdir, readFile, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import test from "node:test";
 import {
+  acceptProposal,
   addAgentNote,
   appendDecision,
   appendFlag,
@@ -19,6 +20,7 @@ import {
   writeDigest,
 } from "../src/memory.mjs";
 import { sanitizeNoteTakerProse } from "../src/prose-gate.mjs";
+import { startFixture } from "./verifier-fixture.mjs";
 
 const NOW = new Date("2026-11-20T18:00:00.000Z");
 // Built when the test runs, so no secret-shaped literal is in the file.
@@ -30,6 +32,10 @@ const SHAPES = [
   ["token:", `token: ${VALUE}`],
   ["ssl.keystore.password:", `ssl.keystore.password: ${VALUE}`],
 ];
+// A token in lowercase letters only, with ordinary lowercase prose after it. Built when the
+// test runs, like VALUE.
+const LOWER_VALUE = ["qzx", "vbn", "mkp", "wrt"].join("");
+const LOWER_PAIR = ["token", LOWER_VALUE].join(": ");
 // Words that hold a credential word and are not a credential.
 const EXEMPT = "The token-expiry is 30 days, the tokens were rotated, and secretName: demo-user is unchanged.";
 
@@ -90,14 +96,54 @@ test("the proposal secret check sees each credential shape, and not the exempt w
     assert.equal(holdsProposalSecret(`1. Read the pods.\n2. The note says ${shape} and then wait.`), true, name);
   }
   assert.equal(holdsProposalSecret(EXEMPT), false);
-  // A sentence with a credential word and a colon is not a credential, and a value at the
-  // end of a line, a dotted name and name=value still are.
-  assert.equal(holdsProposalSecret('"Do not read a Secret for credentials: read its status."'), false);
-  assert.equal(holdsProposalSecret("The token: read it from the vault, never from a file."), false);
-  for (const held of ["token: changeme", "The note says token=read and then wait.", "sasl.jaas.secret: read and wait", `credentials: ${VALUE} and then wait`]) {
+  // The text is read as it is: a lowercase value with lowercase prose after it is still a
+  // credential, and so is a sentence that only looks like one. Nothing is exempt by its shape.
+  for (const held of [
+    `The broker reads ${LOWER_PAIR} and then it starts as usual.`,
+    "token: changeme",
+    "The note says token=read and then wait.",
+    "sasl.jaas.secret: read and wait",
+    `credentials: ${VALUE} and then wait`,
+    "Do not read a Secret for credentials: read its status.",
+  ]) {
     assert.equal(holdsProposalSecret(held), true, held);
   }
+  assert.equal(holdsProposalSecret("Do not read a Secret to get credentials. Read its status."), false);
   assert.equal(holdsProposalSecret("1. Read the topic sizes.\n2. Name the largest."), false);
+});
+
+test("memory accept refuses a lowercase inline token with lowercase prose after it, before anything is installed", async () => {
+  const pass = await startFixture({ kind: "pass" });
+  try {
+    for (const steps of [
+      `1. Read the pods.\n2. The broker reads ${LOWER_PAIR} and then it starts as usual.`,
+      `The broker reads ${LOWER_PAIR} and then it starts as usual.`,
+      `"The ${LOWER_PAIR} is what the client sends first."`,
+    ]) {
+      const dir = await tempDir();
+      const repoRoot = await tempDir();
+      const auditDir = await tempDir();
+      await mkdir(path.join(repoRoot, "skills"), { recursive: true });
+      await mkdir(path.join(dir, "proposals"), { recursive: true });
+      const markdown = ["---", "name: inline-token", 'description: "When to use this skill"', "---", "", "# inline-token", "", "Target: skills/inline-token", "", "## Steps", "", steps, ""].join("\n");
+      await writeFile(path.join(dir, "proposals", "inline-token.md"), markdown, "utf8");
+      for (const force of [false, true]) {
+        await assert.rejects(
+          () => acceptProposal(dir, "inline-token", { repoRoot, now: NOW, force, auditDir, verifyProposal: true, verifierUrl: pass.url, verifier: { timeoutMs: 2000 } }),
+          (error) => {
+            assert.match(error.message, /A secret or credential cannot be accepted/, steps);
+            assert.equal(error.message.includes(LOWER_VALUE), false, steps);
+            return true;
+          },
+        );
+        await assert.rejects(() => access(path.join(repoRoot, "skills", "inline-token")), /ENOENT/, `${steps}: no skill was written`);
+      }
+      assert.deepEqual((await readdir(auditDir)).filter((name) => name.endsWith(".jsonl")), [], "no override was recorded");
+    }
+    assert.equal(pass.requests.length, 0, "the text was refused before the verifier was asked");
+  } finally {
+    await pass.close();
+  }
 });
 
 test("the note-taker gate drops each credential shape from prose and keeps the words that are not one", () => {
