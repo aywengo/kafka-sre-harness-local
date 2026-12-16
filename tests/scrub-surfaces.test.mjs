@@ -146,6 +146,43 @@ test("memory accept refuses a lowercase inline token with lowercase prose after 
   }
 });
 
+test("memory accept called with no verifier settings refuses an inline credential, with and without force, and writes no skill", async () => {
+  const rows = [
+    ["a lowercase token with prose after it", `The broker reads ${LOWER_PAIR} and then it starts as usual.`, LOWER_VALUE],
+    ...SHAPES.map(([name, shape]) => [name, `1. Read the pods.\n2. The note says ${shape} and then wait.`, VALUE]),
+  ];
+  for (const [name, steps, value] of rows) {
+    const dir = await tempDir();
+    await mkdir(path.join(dir, "proposals"), { recursive: true });
+    // The repository root is the default one, the folder above the memory folder.
+    const repoRoot = path.resolve(dir, "..");
+    const id = `direct-${path.basename(dir).toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "")}`;
+    const markdown = ["---", `name: ${id}`, 'description: "When to use this skill"', "---", "", `# ${id}`, "", `Target: skills/${id}`, "", "## Steps", "", steps, ""].join("\n");
+    await writeFile(path.join(dir, "proposals", `${id}.md`), markdown, "utf8");
+    const refused = (error) => {
+      assert.match(error.message, /A secret or credential cannot be accepted/, name);
+      assert.equal(error.message.includes(value), false, name);
+      return true;
+    };
+    // The call as it is exported: a folder and an id, and nothing else.
+    await assert.rejects(() => acceptProposal(dir, id), refused);
+    await assert.rejects(() => acceptProposal(dir, id, { force: false }), refused);
+    await assert.rejects(() => acceptProposal(dir, id, { force: true }), refused);
+    await assert.rejects(() => access(path.join(repoRoot, "skills", id, "SKILL.md")), /ENOENT/, `${name}: no SKILL.md was written`);
+    await assert.rejects(() => access(path.join(repoRoot, "skills", id)), /ENOENT/, `${name}: no skill folder was made`);
+    // The proposal is still there to be edited.
+    assert.equal(await readFile(path.join(dir, "proposals", `${id}.md`), "utf8"), markdown, name);
+  }
+  // The same call with nothing to refuse still installs the skill, and asks no verifier.
+  const dir = await tempDir();
+  const repoRoot = await tempDir();
+  await mkdir(path.join(dir, "proposals"), { recursive: true });
+  const clean = ["---", "name: direct-clean", 'description: "When to use this skill"', "---", "", "# direct-clean", "", "Target: skills/direct-clean", "", "## Steps", "", `1. Read the pods.\n2. ${EXEMPT}`, ""].join("\n");
+  await writeFile(path.join(dir, "proposals", "direct-clean.md"), clean, "utf8");
+  assert.equal((await acceptProposal(dir, "direct-clean", { repoRoot })).target, "skills/direct-clean");
+  assert.equal(await readFile(path.join(repoRoot, "skills", "direct-clean", "SKILL.md"), "utf8"), clean);
+});
+
 test("the note-taker gate drops each credential shape from prose and keeps the words that are not one", () => {
   for (const [name, shape] of SHAPES) {
     const result = sanitizeNoteTakerProse(`stg is quiet. A log line held ${shape} and nothing else changed.`);

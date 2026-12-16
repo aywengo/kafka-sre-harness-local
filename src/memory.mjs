@@ -767,6 +767,12 @@ export async function acceptProposal(dir, id, options = {}) {
   // The check uses the markdown already read, and the lock stays held until
   // the skill file is written or the accept is refused. Nothing is written
   // on the way out of a refusal.
+  // The credential check is local and is never optional: it runs whether or
+  // not a verifier was asked for, and --force does not step over it. Only the
+  // call to the verifier below depends on the caller's options.
+  if (holdsProposalSecret(markdown)) {
+    throw new Error(refusalMessage(proposalId, [checkFromEnvelope(credentialEnvelope("check_command", "proposal"))]));
+  }
   if (verifierAsked(options)) {
     const checks = await reviewChecks(markdown, options);
     const bad = failingChecks(checks);
