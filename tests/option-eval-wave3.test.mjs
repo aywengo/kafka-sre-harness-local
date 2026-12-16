@@ -13,6 +13,7 @@ import { fileURLToPath } from "node:url";
 import "./option-eval-fixture.mjs";
 import writeGate from "../.pi/extensions/write-gate.js";
 import { evaluateAskOptions } from "../src/ask-options.mjs";
+import { receiptHash } from "../src/diagnostic-plan.mjs";
 import { listEnvironments } from "../src/environments.mjs";
 import { decideProposal, runProposal } from "../src/gitops.mjs";
 import { recordIncident } from "../src/incidents-memory.mjs";
@@ -1147,12 +1148,14 @@ test("the options command scores an option about another environment against tha
     { label: "Delete the A pod", command: DELETE_A },
     { label: "Delete the B pod", command: DELETE_B },
   ] });
-  const receipt = (nodeId, literal) => ({ stepIndex: 0, nodeId, literal, substituted: false, truncated: false, failureClass: null, receipt: { return_code: 0, stdout: "", stderr: "" } });
+  // Each receipt carries its hash and the hash of the receipt before it, as a run writes them.
+  const answered = { return_code: 0, stdout: "", stderr: "" };
+  const receipt = (nodeId, literal, before = null) => ({ stepIndex: 0, nodeId, literal, substituted: false, truncated: false, failureClass: null, receipt: answered, receiptHash: receiptHash(answered), predecessor_receipt_hash: before });
   const base = `kubectl --context ${CTX_A} -n kafka`;
   const diagnosed = await put("diagnose.json", {
     ok: true, dryRun: false, cluster: "envA", namespace: "kafka", source: "ontology", runbook: null, planSource: "ontology", stopReason: "completed",
     planHash: `sha256:${"a".repeat(64)}`,
-    receipts: [receipt("inspect-broker-health", `${base} get pods -l strimzi.io/cluster=a-kafka -o wide`), receipt("inspect-storage-status", `${base} get pvc -l strimzi.io/cluster=a-kafka`)],
+    receipts: [receipt("inspect-broker-health", `${base} get pods -l strimzi.io/cluster=a-kafka -o wide`), receipt("inspect-storage-status", `${base} get pvc -l strimzi.io/cluster=a-kafka`, receiptHash(answered))],
     notChecked: [],
     mappedCollectors: [{ collector: BROKER, nodeId: "inspect-broker-health", covers: "x" }, { collector: STORAGE, nodeId: "inspect-storage-status", covers: "x" }],
     unmappedCollectors: [],

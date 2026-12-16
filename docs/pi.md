@@ -133,7 +133,7 @@ The file holds the name of a variable and never a key: an `apiKey` field, or any
 ```bash
 node src/cli.mjs options --cluster demo --file options.json --no-llm
 node src/cli.mjs options --cluster demo --file options.json --diagnose-file diagnose.json --json
-node src/cli.mjs options --cluster demo --file options.json --symptom ksre:symptom/under-replicated-partitions
+node src/cli.mjs options --cluster demo --file options.json --symptom ksre:symptom/broker-crashloop
 ```
 
 `options` gives the same check without Pi. The file holds the JSON object of a block, without the tags, and at most 65536 bytes. `--cluster` is required, and a manifest option is checked as a proposal for that environment. The command prints the card, or the same data with `--json`, and runs nothing. It writes no audit line and no file of its own. It reads the decisions and past incidents from the memory folder for the environment each option is about: a command with `--context` of another environment is scored against that environment and not against `--cluster`, and the checks of `--diagnose-file` count only for the options about `--cluster`. It leaves one `option-eval` row in `memory/actions/` and one line in `memory/traces/` (operator `shown`), joined by `--correlation-id` and `--incident-id`. The memory folder is `--memory`, else `KAFKA_SRE_MEMORY`, else `memory/` under `KAFKA_SRE_SANDBOX_WORKDIR`, else `memory/` in the folder the command runs in, and `KAFKA_SRE_TRACES=0` keeps the trace line back. `--outbox` is not a flag of this command.
@@ -231,7 +231,7 @@ Without `--dry-run`, a selector that gives no plan prints the same reason, takes
 
 `--json` prints one object in place of the text. After a run it holds `ok`, `stopReason`, `planHash`, `correlationId`, `receipts`, `notChecked`, `substitutions`, `mappedCollectors`, `unmappedCollectors`, `abstentions`, `skipped` and `audit`. It also holds `observedCollectors`: the ids of the mapped collectors whose step ran and exited 0 with no failure class. A plan that did not come from `--symptom` observes no collector. Every string in the object goes through `src/scrub.mjs` first.
 
-Keep that object in a file and `triage --cite` or `health --cite` can count its collectors as observed: `--diagnose-file <file.json>`. The file has to be a live run for the same environment and namespace, and the list is worked out again from `mappedCollectors` and `receipts`, never taken from `observedCollectors`. See [Evidence labels](verifier.md#evidence-labels).
+Keep that object in a file and `triage --cite` or `health --cite` can count its collectors as observed: `--diagnose-file <file.json>`. The file has to be a live run for the same environment and namespace, and the list is worked out again from `mappedCollectors` and `receipts`, never taken from `observedCollectors`. Each receipt carries `receiptHash` and `predecessor_receipt_hash`, and a file with a receipt whose hash or predecessor does not hold is refused. See [Evidence labels](verifier.md#evidence-labels).
 
 A run adds one `diagnose` row to the action log in `memory/` and one `diagnostic-plan` line to the session trace (`KAFKA_SRE_TRACES=0` turns the trace off). If either cannot be written, the run and its output are unchanged. The audit lines are the ones described under [Substitution records](audit.md#substitution-records). In a [sandbox](sandbox.md) rehearsal the environment is `read-only` and every file stays in the workdir.
 
