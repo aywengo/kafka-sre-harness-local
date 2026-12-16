@@ -6,9 +6,10 @@ import { acceptId, CORRELATION_ID, hashRequest, INCIDENT_ID, recordAudit } from 
 import { summarize } from "./llm.mjs";
 import { acquireLoopLock, LoopBusyError } from "./lock.mjs";
 import { optionEvalSummary } from "./memory-traces.mjs";
+import { classifyShell, gatedCommands } from "./policy.mjs";
 import { holdsCredentialFlag, redactSecrets, scrubText } from "./scrub.mjs";
 import { credentialEnvelope, failClosed, formatVerifierReason, holdsCredential, resolveVerifierUrl, verdictOf } from "./verifier.mjs";
-import { reviewVisibleText } from "./verifier-proposals.mjs";
+import { extractProposals, reviewVisibleText } from "./verifier-proposals.mjs";
 import { tidyBriefText } from "./style.mjs";
 import { dayBounds, formatWarsaw, isDay, warsawDay } from "./time.mjs";
 
@@ -212,7 +213,7 @@ export async function appendFlag(dir, fields, now = new Date()) {
   const kind = String(fields.kind || "").trim().toLowerCase();
   if (!FLAG_KINDS.has(kind)) throw new Error("A flag kind is gap, wrong, or skill.");
   const title = scrub(fields.title || "").trim();
-  const detail = redactSecrets(fields.detail || "").trim().slice(0, MAX_FREE_TEXT);
+  const detail = scrubText(fields.detail || "").trim().slice(0, MAX_FREE_TEXT);
   if (!title || !detail) throw new Error("A flag needs --title and --detail.");
   const entry = {
     id: flagId(kind, title, now),
@@ -244,7 +245,7 @@ function skillTarget(kind, title) {
 // is written as a quoted string, which is valid for any title.
 export const DRAFT_LINE = "Status: DRAFT. Replace the steps with a real procedure and the description with when to use this skill, then delete this line. `memory accept` refuses a draft.";
 
-function proposalMarkdown(flag, body, target, draft) {
+function proposalMarkdown(flag, body, target, draft, notices = []) {
   const name = path.basename(target);
   const description = scrub(flag.title).slice(0, 200);
   const steps = body.trim() || flag.detail;
@@ -260,12 +261,192 @@ function proposalMarkdown(flag, body, target, draft) {
     `Flag: ${flag.id}`,
     `Kind: ${flag.kind}`,
     ...(draft ? [DRAFT_LINE] : []),
+    ...(notices.length ? ["", "## Withheld", "", ...notices.map((notice) => `- ${notice}`)] : []),
     "",
     "## Steps",
     "",
     steps,
     "",
   ].join("\n");
+}
+
+// A proposal is a file a person reads and may accept as a skill, so nothing
+// that changes a cluster is kept in it, whoever wrote it: the model, or the
+// flag's own detail. What the write gate classes as a read stays. Everything
+// else that starts at kubectl, oc, helm or a Kafka tool, and every manifest
+// and configuration the extractor finds, is replaced by WITHHELD_MARKER, and
+// the proposal becomes a draft that says so. The marker is public text: the
+// model or a flag can write it too, so it never vouches for what stands next
+// to it.
+export const WITHHELD_MARKER = "[withheld: not read-only]";
+
+// The tool as a word of its own with an argument after it. "kubectl." at the
+// end of a sentence, a slug such as kubectl-delete-pod, and an annotation key
+// such as kubectl.kubernetes.io/... are not commands.
+const TOOL_WORD_AT = /(?<![\w.-])(?:kubectl|oc|helm|kafka-[a-z0-9-]+(?:\.sh)?)(?=[ \t]+\S)/g;
+const CODE_SPAN = /`[^`\n]+`/g;
+const STEP_PREFIX = /^[ \t]*(?:>[ \t]*)*(?:(?:[-*+]|\d+[.)])[ \t]+)?(?:\$[ \t]+)?/;
+
+// The words as the gate would get them: no emphasis marks or backticks around
+// them, and no full stop after them.
+function asCommand(text) {
+  return text.trim().replace(/^[*_`]+/, "").replace(/[*_`]+$/, "").replace(/[.,;:!?]+$/, "").trim();
+}
+
+// A command the gate cannot classify, one that throws, and one that continues
+// on the next line are all not a read. Words the gate does not cover at all
+// ("Drop the topic with kafka-topics.sh --delete ...", where the program word
+// is "Drop") are a read to the gate, so the gate has to find the tool in them.
+function isReadOnlyCommand(text) {
+  const command = asCommand(text);
+  if (!command || command.endsWith("\\")) return false;
+  try {
+    return gatedCommands(command).length > 0 && classifyShell(command).kind === "read";
+  } catch {
+    return false;
+  }
+}
+
+// "Use kubectl to read the pods." and "the helm release" name a tool in a
+// sentence. None of these words is a subcommand or a flag of kubectl, oc, helm
+// or a Kafka tool, so the tool followed by one of them is not a command that
+// could be run as it stands. Anything else after the tool is read as a command.
+const PROSE_WORDS = new Set([
+  "a", "an", "and", "are", "as", "can", "cannot", "chart", "charts", "command", "commands", "did", "does", "flag", "flags", "for",
+  "from", "had", "has", "have", "in", "is", "may", "must", "not", "of", "on", "or", "release", "releases", "should", "that",
+  "the", "to", "tool", "tools", "was", "were", "will", "with", "would",
+]);
+
+function namesToolInProse(command) {
+  const next = asCommand(command).split(/[ \t]+/)[1] ?? "";
+  return PROSE_WORDS.has(next.replace(/[.,;:!?)]+$/, "").toLowerCase());
+}
+
+// One line. Each tool word opens a command that runs to the end of its code
+// span, to the next tool word, or to the end of the line. `withheld` gets the
+// text that was taken out.
+function withholdLine(line, withheld) {
+  const starts = [...line.matchAll(TOOL_WORD_AT)].map((match) => match.index);
+  if (starts.length === 0) return line;
+  // A line with one tool that is a read as a whole (`sudo -u root kubectl get pods`,
+  // `sh -c "kubectl get pods"`) is kept as it is.
+  if (starts.length === 1 && isReadOnlyCommand(line.slice(STEP_PREFIX.exec(line)[0].length))) return line;
+  const code = [...line.matchAll(CODE_SPAN)].map((match) => [match.index, match.index + match[0].length]);
+  let out = "";
+  let cursor = 0;
+  for (let i = 0; i < starts.length; i += 1) {
+    const start = starts[i];
+    const span = code.find(([from, to]) => start > from && start < to);
+    const limit = Math.min(span ? span[1] - 1 : line.length, starts[i + 1] ?? line.length);
+    // Bold or italic marks that close the line stay where they are.
+    const end = start + line.slice(start, limit).replace(/[ \t*_]+$/, "").length;
+    const command = line.slice(start, end);
+    if (namesToolInProse(command) || isReadOnlyCommand(command)) continue;
+    withheld.push(asCommand(command));
+    out += `${line.slice(cursor, start)}${WITHHELD_MARKER}`;
+    cursor = end;
+  }
+  return `${out}${line.slice(cursor)}`;
+}
+
+// Returns { text, withheld }. A line that only continues a withheld command
+// (the line before it ended in a backslash) goes with it.
+function withholdCommands(source) {
+  const withheld = [];
+  const lines = [];
+  let continues = false;
+  for (const line of String(source ?? "").split("\n")) {
+    const continued = /\\[ \t]*$/.test(line);
+    if (continues) {
+      continues = continued;
+      continue;
+    }
+    const next = withholdLine(line, withheld);
+    lines.push(next);
+    continues = next !== line && continued;
+  }
+  return { text: lines.join("\n"), withheld };
+}
+
+// A command span the extractor found is a read when each of its lines is one.
+// The marker's text is taken out of a line and what is left is judged by
+// itself: a line that was only the marker has nothing left to run, and a line
+// with the marker beside a command is that command. The marker never makes a
+// line a read.
+function spanIsReadOnly(span) {
+  const lines = span.text.split("\n")
+    .map((line) => line.split(WITHHELD_MARKER).join(" ").replace(/^[ \t]*(?:\$[ \t]+)?/, "").trim())
+    .filter(Boolean);
+  return lines.every((line) => isReadOnlyCommand(line));
+}
+
+// A manifest is something to apply and a configuration is something to set, so
+// neither is ever a read. A command is one only when the write gate says so. A
+// tool's name with nothing after it ("kafka-sre" as a title, "helm") runs nothing.
+function spanIsUnsafe(span) {
+  if (span.kind === "manifest" || span.kind === "config") return true;
+  return span.kind === "command" && /\s/.test(span.text.trim()) && !spanIsReadOnly(span);
+}
+
+const QUARANTINE_PASSES = 4;
+
+// The line pass above, and then the extractor the verifier review and the
+// note-taker gate use, so a manifest, a configuration, and a command shape only
+// the extractor reads (a quoted tool word, a wrapper) are withheld too. If the
+// extractor still finds one after the passes, nothing of the text is kept.
+// Returns { text, withheld, count }: the strings that were taken out, and how
+// many places they were taken from.
+function quarantineText(source) {
+  const first = withholdCommands(source);
+  const withheld = first.withheld;
+  let count = withheld.length;
+  let text = first.text;
+  for (let pass = 0; pass <= QUARANTINE_PASSES; pass += 1) {
+    const unsafe = extractProposals(text).filter(spanIsUnsafe);
+    if (unsafe.length === 0) return { text, withheld, count };
+    if (pass === QUARANTINE_PASSES) break;
+    for (const span of unsafe.reverse()) {
+      // As it stood in the text, and as the extractor normalized it.
+      withheld.push(text.slice(span.start, span.end).trim(), span.text.trim());
+      count += 1;
+      text = `${text.slice(0, span.start)}${WITHHELD_MARKER}${text.slice(span.end)}`;
+    }
+  }
+  withheld.push(text);
+  return { text: WITHHELD_MARKER, withheld, count: count + 1 };
+}
+
+// What curate writes: the title and the steps with credentials scrubbed and
+// everything that is not a read withheld, and one notice for each of the two.
+function quarantineProposal(flag, body) {
+  const rawSteps = String(body ?? "").trim() || String(flag.detail ?? "");
+  const scrubbedSteps = scrubText(rawSteps);
+  const steps = quarantineText(scrubbedSteps);
+  const title = quarantineText(String(flag.title ?? ""));
+  const withheld = [...title.withheld, ...steps.withheld];
+  const count = title.count + steps.count;
+  const notices = [];
+  if (count) {
+    notices.push(`${count} ${count === 1 ? "item that is not read-only was" : "items that are not read-only were"} withheld from this draft: a command, a manifest or a configuration that would change a cluster. The read-only steps are kept. Write a change as a step in words: a change goes through the write gate, and is never kept in a proposal.`);
+  }
+  if (scrubbedSteps !== rawSteps) notices.push("A credential was redacted from the steps.");
+  return {
+    flag: { ...flag, title: title.text, detail: steps.text },
+    steps: steps.text,
+    withheld,
+    notices,
+  };
+}
+
+// Fail closed on the finished file: something withheld that came back anywhere
+// (a verifier reason that quotes it) is taken out again. The marker itself is
+// never a thing to take out.
+function withoutWithheld(markdown, withheld) {
+  let next = markdown;
+  for (const item of withheld) {
+    if (item && !WITHHELD_MARKER.includes(item)) next = next.split(item).join(WITHHELD_MARKER);
+  }
+  return next;
 }
 
 async function proposalBody(flag, actions, options) {
@@ -384,10 +565,15 @@ const PROPOSAL_SECRET_EQUALS = /(?:^|[\s({\[,;])([\w.-]{0,32}(?:password|passwd|
 const PROPOSAL_BARE_TOKEN = /(?:^|[^A-Za-z0-9_.-])(?:gh[pousr]_[A-Za-z0-9]{16,}|github_pat_[A-Za-z0-9_]{20,}|glpat-[A-Za-z0-9_-]{16,}|sk-(?:proj-|ant-[a-z0-9-]+-)?[A-Za-z0-9]{16,}|xox[baprs]-[A-Za-z0-9-]{8,}|(?:AKIA|ASIA)[0-9A-Z]{16}|AIza[0-9A-Za-z_-]{30,}|hf_[A-Za-z0-9]{20,})(?![A-Za-z0-9_.-])/;
 const PROPOSAL_SYNTH_MARKER = /\b(?:KSRE-)?SYNTH(?:ETIC)?[-_](?:TEST[-_])?SECRET[-_][A-Z0-9_-]+\b/i;
 
+// scrubText reads the text as it is. Nothing is taken out or rewritten first:
+// a sentence that only looks like `name: value` ("credentials: read its
+// status") is refused with the rest, because `token: value and then prose` in
+// lowercase reads the same way and is a credential. Fail closed.
 export function holdsProposalSecret(source) {
+  const text = String(source ?? "");
   return holdsCredential(source)
     || holdsCredentialFlag(source)
-    || redactSecrets(source) !== source
+    || scrubText(text) !== text
     || PROPOSAL_PEM_HEADER.test(source)
     || PROPOSAL_SECRET_EQUALS.test(source)
     || PROPOSAL_BARE_TOKEN.test(source)
@@ -501,13 +687,19 @@ export async function curateFlags(dir, options = {}) {
   for (const flag of open) {
     const target = skillTarget(flag.kind, flag.title);
     const { text, draft } = await proposalBody(flag, actions, options);
-    let markdown = proposalMarkdown(flag, text, target, draft);
-    let markedDraft = draft;
+    // The verifier reads the steps as they were written, so its findings are
+    // about what the model or the flag said. The file gets the quarantined
+    // steps: this runs with or without a verifier.
+    const checks = checkDrafts ? await reviewChecks(proposalMarkdown(flag, text, target, draft), options) : [];
+    const safe = quarantineProposal(flag, text);
+    let markedDraft = draft || safe.notices.length > 0;
+    let markdown = proposalMarkdown(safe.flag, safe.steps, target, markedDraft, safe.notices);
     if (checkDrafts) {
-      const annotated = withFindings(markdown, await reviewChecks(markdown, options));
+      const annotated = withFindings(markdown, checks);
       markdown = annotated.markdown;
       markedDraft = annotated.draft;
     }
+    markdown = withoutWithheld(markdown, safe.withheld);
     const proposalFile = path.join(files.proposals, `${flag.id}.md`);
     await writeFile(proposalFile, markdown, "utf8");
     updates.set(flag.id, { ...flag, status: "proposed", proposal: `${flag.id}.md`, curatedAt: now.toISOString() });
@@ -575,6 +767,12 @@ export async function acceptProposal(dir, id, options = {}) {
   // The check uses the markdown already read, and the lock stays held until
   // the skill file is written or the accept is refused. Nothing is written
   // on the way out of a refusal.
+  // The credential check is local and is never optional: it runs whether or
+  // not a verifier was asked for, and --force does not step over it. Only the
+  // call to the verifier below depends on the caller's options.
+  if (holdsProposalSecret(markdown)) {
+    throw new Error(refusalMessage(proposalId, [checkFromEnvelope(credentialEnvelope("check_command", "proposal"))]));
+  }
   if (verifierAsked(options)) {
     const checks = await reviewChecks(markdown, options);
     const bad = failingChecks(checks);
@@ -931,10 +1129,10 @@ export async function appendAction(dir, fields, now = new Date()) {
 }
 
 // Short decision strings go through the same scrub as title, decision, and because.
-// redactSecrets runs first so a token never lands in the file.
+// scrubText runs before the cut at 400 so a token never lands in the file.
 function decisionString(value) {
   if (value == null || value === true) return "";
-  return scrub(redactSecrets(value)).trim();
+  return scrub(value).trim();
 }
 
 function decisionList(value) {
@@ -1343,7 +1541,7 @@ export async function readAgent(file) {
 const NOTE_ENVIRONMENT = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
 
 export async function addAgentNote(dir, text, now = new Date(), options = {}) {
-  const note = redactSecrets(text).trim().slice(0, MAX_FREE_TEXT);
+  const note = scrubText(text).trim().slice(0, MAX_FREE_TEXT);
   if (!note) throw new Error("An agent note needs text.");
   const environment = String(options.environment ?? "").trim();
   if (environment && !NOTE_ENVIRONMENT.test(environment)) throw new Error("A note's environment is a name of letters, digits, dots, dashes or underscores.");
@@ -1742,7 +1940,7 @@ export async function readDigests(dir) {
 }
 
 export async function writeDigest(dir, environment, { text, sourceHash, model = "", now = new Date() }) {
-  const clean = tidyBriefText(redactSecrets(text)).slice(0, 1500);
+  const clean = tidyBriefText(scrubText(text)).slice(0, 1500);
   if (!clean) throw new Error("A digest needs text.");
   if (!environment || typeof environment !== "string") throw new Error("A digest is for one environment.");
   return withMemoryLock(dir, "memory:digest", async () => {
@@ -1760,7 +1958,7 @@ export async function writeDigest(dir, environment, { text, sourceHash, model = 
 export async function writeAgentNotes(dir, notes) {
   const blocks = [];
   for (const note of notes) {
-    const text = redactSecrets(note.text).trim().slice(0, MAX_FREE_TEXT);
+    const text = scrubText(note.text).trim().slice(0, MAX_FREE_TEXT);
     if (!text) throw new Error("A note needs text.");
     const environment = String(note.environment ?? "").trim();
     if (environment && !NOTE_ENVIRONMENT.test(environment)) throw new Error("A note's environment is a name of letters, digits, dots, dashes or underscores.");
