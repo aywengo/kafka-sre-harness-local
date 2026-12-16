@@ -5,7 +5,7 @@
 // the model wrote itself is rewritten. Nothing here calls the verifier, a
 // model, or the network.
 
-import { redactSecrets } from "./memory.mjs";
+import { scrubText } from "./scrub.mjs";
 import { tidyBriefText } from "./style.mjs";
 import { extractProposals, hasForgedClaim, scrubClaims } from "./verifier-proposals.mjs";
 
@@ -66,7 +66,9 @@ function stripOnce(text, spans) {
 // or when the spans could not all be removed. Prose with nothing to strip is
 // only redacted, scrubbed, and trimmed.
 export function sanitizeNoteTakerProse(rawText) {
-  const first = strip(redactSecrets(String(rawText ?? "")).replaceAll(GAP, ""));
+  // scrubText, not redactSecrets alone: prose can carry an Authorization or
+  // Bearer value, or a name=value / name: value pair, with no flag in front.
+  const first = strip(scrubText(String(rawText ?? "")).replaceAll(GAP, ""));
   let cleanText = scrubClaims(first.text).trim();
   let strippedCount = first.count;
   // A brief is laid out by tidyBriefText when it is kept, which puts each
