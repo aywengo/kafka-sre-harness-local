@@ -270,3 +270,41 @@ test("memory architecture links resolve, and a code span that names a module or 
     }
   }
 });
+
+// The symptom ids of the pinned kafka-sre-ontology v0.3.0, from operational/causal.yaml at
+// a0c74966ec2e931f410a045b2c2f9f63d95a94c8. The pinned verifier passes no other id, so a
+// command copied from a page has to name one of these. Move the list when the pin moves.
+const PINNED_SYMPTOMS = Object.freeze([
+  "ksre:symptom/broker-crashloop",
+  "ksre:symptom/consumer-lag-spike",
+  "ksre:symptom/producer-serialization-error",
+  "ksre:symptom/tls-handshake-failure",
+  "ksre:symptom/urp-spike",
+]);
+const UNPINNED_SYMPTOM = "ksre:symptom/under-replicated-partitions";
+
+// Every `--symptom ksre:symptom/<name>` in the text. A placeholder (`<ksre:symptom/...>`) is not one.
+const symptomFlags = (markdown) => [...markdown.matchAll(/--symptom[ =](ksre:symptom\/[A-Za-z0-9_-]+)/g)].map((match) => match[1]);
+
+test("every --symptom id in docs/ and the README is a symptom of the pinned ontology", async () => {
+  // The check itself: it finds the id on a command line, and the old example does not pass it.
+  assert.deepEqual(symptomFlags(`diagnose --symptom ${UNPINNED_SYMPTOM} --json\n--symptom <ksre:symptom/...>\n--symptom=ksre:symptom/urp-spike`), [UNPINNED_SYMPTOM, "ksre:symptom/urp-spike"]);
+  assert.equal(PINNED_SYMPTOMS.includes(UNPINNED_SYMPTOM), false);
+  assert.equal(PINNED_SYMPTOMS.includes("ksre:symptom/broker-crashloop"), true);
+
+  const docs = (await readdir(path.join(root, "docs"))).filter((name) => name.endsWith(".md")).map((name) => path.join("docs", name));
+  const found = [];
+  for (const name of ["README.md", ...docs].sort()) {
+    const text = await readFile(path.join(root, name), "utf8");
+    assert.equal(text.includes(UNPINNED_SYMPTOM), false, `${name} names ${UNPINNED_SYMPTOM}, which the pinned ontology does not have`);
+    for (const id of symptomFlags(text)) {
+      assert.equal(PINNED_SYMPTOMS.includes(id), true, `${name} has --symptom ${id}, which is not a symptom of the pinned ontology`);
+      found.push(`${name} ${id}`);
+    }
+  }
+  // The four examples that named the old id, and the dry run in docs/pi.md.
+  for (const name of ["dgx-spark.md", "omlx.md", "pi.md", "verifier.md"]) {
+    assert.equal(found.includes(`${path.join("docs", name)} ksre:symptom/broker-crashloop`), true, name);
+  }
+  assert.equal(found.length >= 5, true, `${found.length} --symptom examples were found`);
+});

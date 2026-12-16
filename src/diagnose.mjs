@@ -20,6 +20,7 @@ import {
   executeDiagnosticPlan,
   formatDiagnosticReceipts,
   planFromFindingRunbooks,
+  receiptHash,
   validateDiagnosticPlan,
 } from "./diagnostic-plan.mjs";
 import { withLoopLock } from "./lock.mjs";
@@ -192,12 +193,59 @@ function shown(value) {
   return `"${scrubText(value).replace(/[\u0000-\u001f\u007f]/g, " ").slice(0, 80)}"`;
 }
 
+const RECEIPT_HASH = /^sha256:[0-9a-f]{64}$/;
+
+// The receipts of a run, each with the hash of the receipt before it. A plan
+// runs as one chain, so the first has null and every other one names its
+// predecessor, the same value the substitution audit keeps for that step.
+function chainedReceipts(receipts) {
+  let before = null;
+  return list(receipts).map((item) => {
+    if (!plain(item)) return item;
+    const linked = { ...item, predecessor_receipt_hash: before };
+    before = typeof item.receiptHash === "string" ? item.receiptHash : null;
+    return linked;
+  });
+}
+
+// Checks every receipt of a diagnose file, in order, and throws on the first
+// one that does not hold. A receipt holds when it has the shape a run writes,
+// its receiptHash is the hash of its return code, stdout and stderr worked out
+// again here, and its predecessor_receipt_hash is the hash of the receipt
+// before it (null for the first). The hashes carry no key and cover the return
+// code and the output only, not the node id or the command. They catch a
+// receipt that was edited and a chain that no longer links. They do not catch
+// a file whose hashes were worked out again by whoever changed it, or a
+// receipt cut out from between two receipts with the same output.
+function verifyReceiptChain(receipts) {
+  let before = null;
+  receipts.forEach((item, index) => {
+    const at = `Diagnose file receipt ${index + 1}`;
+    const receipt = plain(item) ? item.receipt : null;
+    if (!plain(receipt) || !Number.isInteger(receipt.return_code) || typeof receipt.stdout !== "string" || typeof receipt.stderr !== "string") {
+      throw new Error(`${at} is not a receipt of a diagnose run, so the file observes nothing.`);
+    }
+    if (typeof item.receiptHash !== "string" || !RECEIPT_HASH.test(item.receiptHash)) {
+      throw new Error(`${at} has no receiptHash, so the file observes nothing. Run diagnose again and keep its --json output.`);
+    }
+    if (item.receiptHash !== receiptHash(receipt)) {
+      throw new Error(`${at} does not match its receiptHash: its return code or output is not what the run printed. The file observes nothing.`);
+    }
+    if (!Object.hasOwn(item, "predecessor_receipt_hash") || item.predecessor_receipt_hash !== before) {
+      throw new Error(`${at} does not follow the receipt before it (predecessor_receipt_hash), so the file observes nothing. Run diagnose again and keep its --json output.`);
+    }
+    before = item.receiptHash;
+  });
+}
+
 // Reads the object `diagnose --json` printed, for `triage --cite` and
 // `health --cite`, and returns { cluster, namespace, source, planHash,
 // observedCollectors }. The file is data from disk, so nothing in it is taken
 // on its word. Its own observedCollectors list is never read: the list is
 // worked out again here, and a collector counts only when all of this holds.
 //   - the run was live (a --dry-run preview ran nothing) and has receipts
+//   - every receipt holds: its hash is worked out again, and the chain of
+//     predecessor hashes is unbroken (see verifyReceiptChain)
 //   - the file is for this environment and this namespace
 //   - the plan came from the ontology (the nodes of a runbook or a plan file
 //     are not collectors, whatever they are called)
@@ -207,7 +255,8 @@ function shown(value) {
 //     environment's kube context, namespace and Kafka name give
 // A run that observed nothing is a valid file with an empty list. A file that
 // is missing, not a regular file, too long, not a JSON object, a preview, from
-// another environment or without receipts throws, and the message says why.
+// another environment, without receipts or with a receipt that does not hold
+// throws, and the message says why.
 export async function readDiagnoseEvidence(file, { cluster, namespace, environment } = {}) {
   if (typeof file !== "string" || file === "") throw new Error("--diagnose-file needs a diagnose --json file.");
   if (typeof cluster !== "string" || cluster === "" || typeof namespace !== "string" || namespace === "") {
@@ -244,6 +293,7 @@ export async function readDiagnoseEvidence(file, { cluster, namespace, environme
   if (parsed.mappedCollectors !== undefined && parsed.mappedCollectors !== null && !Array.isArray(parsed.mappedCollectors)) {
     throw new Error("Diagnose file has a mappedCollectors value that is not a list.");
   }
+  verifyReceiptChain(parsed.receipts);
   const source = typeof parsed.source === "string" ? scrubText(parsed.source).slice(0, 40) : null;
   const planHash = typeof parsed.planHash === "string" && /^sha256:[0-9a-f]{64}$/.test(parsed.planHash) ? parsed.planHash : null;
 
@@ -254,7 +304,7 @@ export async function readDiagnoseEvidence(file, { cluster, namespace, environme
     // Node id -> the commands of its receipts that exited 0 with no failure class.
     const ran = new Map();
     for (const item of parsed.receipts) {
-      if (!plain(item) || typeof item.nodeId !== "string" || !plain(item.receipt)) continue;
+      if (typeof item.nodeId !== "string") continue;
       if (item.receipt.return_code !== 0 || item.failureClass) continue;
       if (!ran.has(item.nodeId)) ran.set(item.nodeId, []);
       ran.get(item.nodeId).push(typeof item.literal === "string" ? item.literal : "");
@@ -371,7 +421,7 @@ export function summarizeDiagnoseResult(scoped, built, result) {
     code: result.code ?? null,
     reason: result.reason ?? "",
     substitutions: result.substitutions ?? 0,
-    receipts: list(result.receipts),
+    receipts: chainedReceipts(result.receipts),
     notChecked: list(result.notChecked),
     mappedCollectors: built.mappedCollectors,
     unmappedCollectors: built.unmappedCollectors,

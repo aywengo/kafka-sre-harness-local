@@ -30,6 +30,7 @@ import {
   stripAskOptions,
   validateAskOptions,
 } from "../src/ask-options.mjs";
+import { receiptHash } from "../src/diagnostic-plan.mjs";
 import { listEnvironments } from "../src/environments.mjs";
 import { loadModelEnv } from "../src/models.mjs";
 import {
@@ -1554,8 +1555,10 @@ test("the Claude Code hook adds Risk and Solves to an ask, and to nothing else",
 
 // ---- 7. the options command -------------------------------------------------------------------------------
 
-function receiptOf(nodeId, literal, code = 0) {
-  return { stepIndex: 0, nodeId, literal, substituted: false, truncated: false, failureClass: null, receipt: { return_code: code, stdout: "", stderr: "" } };
+// One receipt as a run writes it: the hash of its return code and output, and the hash of the receipt before it.
+function receiptOf(nodeId, literal, code = 0, before = null) {
+  const receipt = { return_code: code, stdout: "", stderr: "" };
+  return { stepIndex: 0, nodeId, literal, substituted: false, truncated: false, failureClass: null, receipt, receiptHash: receiptHash(receipt), predecessor_receipt_hash: before };
 }
 
 // What `diagnose --symptom --json` prints for lab: the broker read answered, the storage read failed.
@@ -1573,7 +1576,7 @@ function diagnoseBody(overrides = {}) {
     planHash: `sha256:${"a".repeat(64)}`,
     receipts: [
       receiptOf("inspect-broker-health", `${base} get pods -l strimzi.io/cluster=lab -o wide`),
-      receiptOf("inspect-storage-status", `${base} get pvc -l strimzi.io/cluster=lab`, 1),
+      receiptOf("inspect-storage-status", `${base} get pvc -l strimzi.io/cluster=lab`, 1, receiptHash({ return_code: 0, stdout: "", stderr: "" })),
     ],
     notChecked: [],
     mappedCollectors: [

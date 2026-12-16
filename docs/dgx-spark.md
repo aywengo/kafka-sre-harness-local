@@ -99,7 +99,7 @@ The harness does the reading, the gating and the checking with no model. The Spa
 
 ```bash
 # 1. Read the cluster with a guarded chain. No model is called.
-node src/cli.mjs diagnose --cluster demo --symptom ksre:symptom/under-replicated-partitions --json > diagnose.json
+node src/cli.mjs diagnose --cluster demo --symptom ksre:symptom/broker-crashloop --json > diagnose.json
 
 # 2. Write the report. The Model section is the Spark summary of the sections above it.
 node src/cli.mjs health --cluster demo --cite --diagnose-file diagnose.json

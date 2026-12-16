@@ -20,7 +20,7 @@ import {
   selectDiagnosePlan,
   summarizeDiagnoseResult,
 } from "../src/diagnose.mjs";
-import { ONTOLOGY_COLLECTOR_COMMANDS, SUBSTITUTION_SCHEMA, validateDiagnosticPlan } from "../src/diagnostic-plan.mjs";
+import { ONTOLOGY_COLLECTOR_COMMANDS, SUBSTITUTION_SCHEMA, receiptHash, validateDiagnosticPlan } from "../src/diagnostic-plan.mjs";
 import { listEnvironments } from "../src/environments.mjs";
 import { LoopBusyError } from "../src/lock.mjs";
 import { readSessionTraces } from "../src/memory-traces.mjs";
@@ -741,6 +741,24 @@ test("the pieces of diagnose: the plan choice, the observed collectors and the s
     assert.deepEqual(summary.observedCollectors, [BROKER]);
     assert.deepEqual(summary.unmappedCollectors, [ISR]);
 
+    // The summary chains the receipts on new objects: null first, then the hash of the one before.
+    // The result of the run is not changed, neither its list nor any item in it.
+    const ranReceipts = [
+      { ...receipt("inspect-broker-health", 0), receiptHash: `sha256:${"1".repeat(64)}` },
+      { ...receipt("inspect-resource-ownership", 1, "TEMPORARY"), receiptHash: `sha256:${"2".repeat(64)}` },
+      { ...receipt("inspect-broker-health", 0), receiptHash: `sha256:${"3".repeat(64)}` },
+    ];
+    const ranBefore = JSON.stringify(ranReceipts);
+    const ranResult = Object.freeze({ ok: false, stopReason: "failure", receipts: Object.freeze(ranReceipts.map((item) => Object.freeze(item))), notChecked: [] });
+    const chainedSummary = summarizeDiagnoseResult(LAB, built, ranResult);
+    assert.deepEqual(chainedSummary.receipts.map((item) => item.predecessor_receipt_hash), [null, `sha256:${"1".repeat(64)}`, `sha256:${"2".repeat(64)}`]);
+    assert.deepEqual(chainedSummary.receipts.map(({ predecessor_receipt_hash: _link, ...rest }) => rest), ranReceipts);
+    assert.notEqual(chainedSummary.receipts, ranResult.receipts);
+    chainedSummary.receipts.forEach((item, index) => assert.notEqual(item, ranResult.receipts[index]));
+    assert.equal(JSON.stringify(ranResult.receipts), ranBefore);
+    assert.equal(ranResult.receipts.some((item) => Object.hasOwn(item, "predecessor_receipt_hash")), false);
+    assert.deepEqual(summarizeDiagnoseResult(LAB, built, { receipts: [] }).receipts, []);
+
     // An environment with no Kafka name reads every Kafka resource of the namespace.
     const bare = await selectDiagnosePlan(diagnoseArgs({ cluster: "bare", symptom: [SYMPTOM] }), { environment: listEnvironments(CONFIG)[1], verifierOptions: { baseUrl: fixture.url } });
     assert.deepEqual(bare.plan.nodes.map((node) => node.command), [
@@ -777,12 +795,32 @@ test("the pieces of diagnose: the plan choice, the observed collectors and the s
 
 const SCOPE = { cluster: "lab", namespace: "kafka" };
 
-function receiptOf(nodeId, literal, code = 0, failureClass = null) {
-  return { stepIndex: 0, nodeId, literal, substituted: false, truncated: false, failureClass, receipt: { return_code: code, stdout: "", stderr: "" } };
+// One receipt as a run writes it, with the hash of its return code and output.
+function receiptOf(nodeId, literal, code = 0, failureClass = null, output = {}) {
+  const receipt = { return_code: code, stdout: "", stderr: "", ...output };
+  return { stepIndex: 0, nodeId, literal, substituted: false, truncated: false, failureClass, receipt, receiptHash: receiptHash(receipt) };
+}
+
+// Links the receipts as a run does: null for the first, then the hash of the one
+// before. An item that already says what it follows, or is not an object, is left as it is.
+function chained(receipts) {
+  if (!Array.isArray(receipts)) return receipts;
+  let before = null;
+  return receipts.map((item) => {
+    if (item === null || typeof item !== "object" || Array.isArray(item)) return item;
+    const linked = Object.hasOwn(item, "predecessor_receipt_hash") ? item : { ...item, predecessor_receipt_hash: before };
+    before = typeof item.receiptHash === "string" ? item.receiptHash : null;
+    return linked;
+  });
 }
 
 // The object a live `diagnose --symptom --json` run prints, with all three reads answered.
 function diagnoseBody(overrides = {}) {
+  const body = diagnoseFields(overrides);
+  return { ...body, receipts: chained(body.receipts) };
+}
+
+function diagnoseFields(overrides) {
   return {
     ok: true,
     dryRun: false,
@@ -881,11 +919,19 @@ test("a diagnose file is read only when it is a live run for this environment, a
   // The file's own observedCollectors is never read. Each collector needs its own receipt.
   assert.deepEqual(await observed(diagnoseBody({ receipts: [receiptOf("inspect-broker-health", GET_PODS)] })), [BROKER], "no receipt for the other two");
   assert.deepEqual(await observed(diagnoseBody({ receipts: [receiptOf("inspect-broker-health", GET_PODS), receiptOf("inspect-storage-status", GET_PVC, 1), receiptOf("inspect-resource-ownership", GET_KAFKA, 0, "TEMPORARY")] })), [BROKER]);
-  for (const code of [1, "0", null, true, -0.5]) {
+  for (const code of [1, 2, -1]) {
     assert.deepEqual(await observed(diagnoseBody({ receipts: [receiptOf("inspect-broker-health", GET_PODS, code)] })), [], `return_code ${String(code)}`);
   }
-  assert.deepEqual(await observed(diagnoseBody({ receipts: [{ nodeId: "inspect-broker-health", literal: GET_PODS, failureClass: null, receipt: { stdout: "" } }] })), [], "no return_code");
-  assert.deepEqual(await observed(diagnoseBody({ receipts: [{ nodeId: "inspect-broker-health", failureClass: null }, { nodeId: "inspect-storage-status", receipt: [] }, null, "x", [receiptOf("inspect-broker-health", GET_PODS)]] })), []);
+  // A receipt that is not the shape a run writes cannot be checked, so the file is refused.
+  const notAReceipt = /^Error: Diagnose file receipt 1 is not a receipt of a diagnose run, so the file observes nothing\.$/;
+  for (const code of ["0", null, true, -0.5]) {
+    await assert.rejects(() => read(diagnoseBody({ receipts: [receiptOf("inspect-broker-health", GET_PODS, code)] })), notAReceipt, `return_code ${String(code)}`);
+  }
+  await assert.rejects(() => read(diagnoseBody({ receipts: [{ nodeId: "inspect-broker-health", literal: GET_PODS, failureClass: null, receipt: { stdout: "" } }] })), notAReceipt, "no return_code");
+  for (const item of [{ nodeId: "inspect-broker-health", failureClass: null }, { nodeId: "inspect-storage-status", receipt: [] }, null, "x", [receiptOf("inspect-broker-health", GET_PODS)]]) {
+    await assert.rejects(() => read(diagnoseBody({ receipts: [item] })), notAReceipt, JSON.stringify(item));
+  }
+  await assert.rejects(() => read(diagnoseBody({ receipts: [receiptOf("inspect-broker-health", GET_PODS), null] })), /Diagnose file receipt 2 is not a receipt of a diagnose run/);
   assert.deepEqual(await observed(diagnoseBody({ observedCollectors: [BROKER, STORAGE, OWNERSHIP, ISR], receipts: [] })), []);
   // A collector the harness has no read for cannot ride on a step that succeeded.
   assert.deepEqual(await observed(diagnoseBody({
@@ -909,6 +955,120 @@ test("a diagnose file is read only when it is a live run for this environment, a
   assert.deepEqual(await observed(elsewhere, { ...SCOPE, environment: LAB }), [OWNERSHIP]);
   assert.deepEqual(await observed(diagnoseBody({ receipts: [{ ...receiptOf("inspect-broker-health", GET_PODS), literal: undefined }] }), { ...SCOPE, environment: LAB }), []);
   await assert.rejects(() => read(diagnoseBody(), { ...SCOPE, environment: { ...LAB, kubeContext: "not a context" } }), /cannot be checked against this environment/);
+});
+
+test("a diagnose file whose receipts do not hold is refused: a changed receipt, a missing hash, a broken chain", async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), "kafka-sre-diagnose-chain-"));
+  let count = 0;
+  const read = async (value, scope = { ...SCOPE, environment: LAB }) => {
+    count += 1;
+    const file = path.join(dir, `chain-${count}.json`);
+    await writeFile(file, JSON.stringify(value));
+    return readDiagnoseEvidence(file, scope);
+  };
+  // A fresh body for each case, changed after its hashes and its chain were written.
+  const edited = (edit, overrides) => {
+    const body = diagnoseBody(overrides);
+    edit(body);
+    return body;
+  };
+  const three = () => [
+    receiptOf("inspect-broker-health", GET_PODS, 0, null, { stdout: "lab-broker-0 1/1 Running\n" }),
+    receiptOf("inspect-storage-status", GET_PVC, 1, "TEMPORARY", { stderr: "the server is busy\n" }),
+    receiptOf("inspect-resource-ownership", GET_KAFKA, 0, null, { stdout: "{\"kind\":\"Kafka\"}\n" }),
+  ];
+  const mismatch = (index) => new RegExp(`^Error: Diagnose file receipt ${index} does not match its receiptHash: its return code or output is not what the run printed\\. The file observes nothing\\.$`);
+  const unlinked = (index) => new RegExp(`^Error: Diagnose file receipt ${index} does not follow the receipt before it \\(predecessor_receipt_hash\\), so the file observes nothing\\.`);
+  const unhashed = (index) => new RegExp(`^Error: Diagnose file receipt ${index} has no receiptHash, so the file observes nothing\\.`);
+
+  // The chain as a run writes it: null, then the hash of the receipt before.
+  const valid = diagnoseBody({ receipts: three() });
+  assert.deepEqual(valid.receipts.map((item) => item.predecessor_receipt_hash), [null, valid.receipts[0].receiptHash, valid.receipts[1].receiptHash]);
+  assert.equal(new Set(valid.receipts.map((item) => item.receiptHash)).size, 3);
+  assert.deepEqual((await read(valid)).observedCollectors, [BROKER, OWNERSHIP]);
+  assert.deepEqual((await read(valid, SCOPE)).observedCollectors, [BROKER, OWNERSHIP]);
+
+  // A forged exit code: the failed read is made to look as if it had answered.
+  await assert.rejects(() => read(edited((body) => {
+    body.receipts[1].receipt.return_code = 0;
+    body.receipts[1].failureClass = null;
+  }, { receipts: three() })), mismatch(2));
+  // Changed output, on a read that passed and on one that failed.
+  await assert.rejects(() => read(edited((body) => { body.receipts[0].receipt.stdout = "lab-broker-0 1/1 Running\nlab-broker-1 1/1 Running\n"; }, { receipts: three() })), mismatch(1));
+  await assert.rejects(() => read(edited((body) => { body.receipts[2].receipt.stdout = ""; }, { receipts: three() })), mismatch(3));
+  await assert.rejects(() => read(edited((body) => { body.receipts[1].receipt.stderr = ""; }, { receipts: three() })), mismatch(2));
+  await assert.rejects(() => read(edited((body) => { body.receipts[0].receipt.stderr = "warning\n"; }, { receipts: three() })), mismatch(1));
+  await assert.rejects(() => read(edited((body) => { body.receipts[0].receipt.return_code = 1; }, { receipts: three() })), mismatch(1));
+
+  // No hash, or something that is not one.
+  await assert.rejects(() => read(edited((body) => { delete body.receipts[0].receiptHash; }, { receipts: three() })), unhashed(1));
+  for (const value of [null, "", 7, "sha256:abc", `sha256:${"A".repeat(64)}`, `md5:${"a".repeat(64)}`]) {
+    await assert.rejects(() => read(edited((body) => { body.receipts[2].receiptHash = value; }, { receipts: three() })), unhashed(3), String(value));
+  }
+  // The hash of another receipt is a hash, and not of this one.
+  await assert.rejects(() => read(edited((body) => { body.receipts[1].receiptHash = body.receipts[0].receiptHash; }, { receipts: three() })), mismatch(2));
+
+  // A broken chain: a wrong predecessor, none, one on the first receipt, a read cut out, the order changed.
+  await assert.rejects(() => read(edited((body) => { body.receipts[2].predecessor_receipt_hash = body.receipts[0].receiptHash; }, { receipts: three() })), unlinked(3));
+  await assert.rejects(() => read(edited((body) => { body.receipts[1].predecessor_receipt_hash = `sha256:${"0".repeat(64)}`; }, { receipts: three() })), unlinked(2));
+  await assert.rejects(() => read(edited((body) => { body.receipts[1].predecessor_receipt_hash = null; }, { receipts: three() })), unlinked(2));
+  await assert.rejects(() => read(edited((body) => { delete body.receipts[1].predecessor_receipt_hash; }, { receipts: three() })), unlinked(2));
+  await assert.rejects(() => read(edited((body) => { delete body.receipts[0].predecessor_receipt_hash; }, { receipts: three() })), unlinked(1));
+  await assert.rejects(() => read(edited((body) => { body.receipts[0].predecessor_receipt_hash = body.receipts[0].receiptHash; }, { receipts: three() })), unlinked(1));
+  await assert.rejects(() => read(edited((body) => { body.receipts.splice(1, 1); }, { receipts: three() })), unlinked(2));
+  await assert.rejects(() => read(edited((body) => { body.receipts.shift(); }, { receipts: three() })), unlinked(1));
+  await assert.rejects(() => read(edited((body) => { body.receipts.reverse(); }, { receipts: three() })), unlinked(1));
+  // A receipt changed and hashed again still breaks the chain behind it.
+  await assert.rejects(() => read(edited((body) => {
+    body.receipts[1].receipt.return_code = 0;
+    body.receipts[1].failureClass = null;
+    body.receipts[1].receiptHash = receiptHash(body.receipts[1].receipt);
+  }, { receipts: three() })), unlinked(3));
+
+  // The receipts are checked whatever the plan came from, though only an ontology run observes.
+  assert.deepEqual((await read(diagnoseBody({ source: "runbook", receipts: three() }))).observedCollectors, []);
+  await assert.rejects(() => read(edited((body) => { body.receipts[0].receipt.stdout = "x"; }, { source: "runbook", receipts: three() })), mismatch(1));
+  // A file from before the chain was written has hashes and no predecessor, and is refused.
+  await assert.rejects(() => read(edited((body) => { for (const item of body.receipts) delete item.predecessor_receipt_hash; })), unlinked(1));
+  // The message holds no output of the file.
+  await assert.rejects(() => read(edited((body) => { body.receipts[0].receipt.stdout = "a line only the edited file holds"; }, { receipts: three() })), (error) => !error.message.includes("only the edited file"));
+});
+
+test("what diagnose --json prints is a file its own reader accepts, also with a credential scrubbed and output cut", async () => {
+  const fixture = await ontologyFixture([BROKER, STORAGE, OWNERSHIP]);
+  const dir = await mkdtemp(path.join(tmpdir(), "kafka-sre-diagnose-roundtrip-"));
+  try {
+    // Synthetic values, put together at run time so no file holds one whole.
+    const password = ["hunter", "-roundtrip-", "x9", "Qq"].join("");
+    const token = `${"gh"}${"p"}_${"B".repeat(36)}`;
+    const leaky = `lab-broker-0 1/1 Running\nsecretKey: ${password}\n${token}\n`;
+    const { run, printed } = await inProcess({ symptom: [SYMPTOM], json: true }, {
+      verifierOptions: { baseUrl: fixture.url },
+      runCommand: async (argv) => {
+        const line = argv.join(" ");
+        if (line.includes(" get pods ")) return { return_code: 0, stdout: leaky, stderr: `Authorization: Bearer ${token}\n` };
+        if (line.includes(" get pvc ")) return { return_code: 0, stdout: "x".repeat(40000), stderr: "" };
+        return { return_code: 0, stdout: "{}\n", stderr: "" };
+      },
+    });
+    const body = JSON.parse(printed);
+    assert.equal(printed.includes(token), false);
+    assert.equal(printed.includes(password), false);
+    assert.deepEqual(body.receipts.map((item) => item.truncated), [false, true], "the plan stops at the read that was cut");
+    assert.equal(run.result.receipts.every((item) => !Object.hasOwn(item, "predecessor_receipt_hash")), true, "the chain is written on the summary only");
+    assert.deepEqual(run.summary.receipts.map((item) => item.predecessor_receipt_hash), [null, run.result.receipts[0].receiptHash]);
+    assert.deepEqual(body.receipts, run.summary.receipts, "printing scrubs the receipts again and changes nothing in them");
+
+    const file = path.join(dir, "diagnose.json");
+    await writeFile(file, printed);
+    assert.deepEqual((await readDiagnoseEvidence(file, { ...SCOPE, environment: LAB })).observedCollectors, [BROKER, STORAGE]);
+    // The same file with the scrubbed output put back is not what the run printed.
+    body.receipts[0].receipt.stdout = leaky;
+    await writeFile(file, JSON.stringify(body));
+    await assert.rejects(() => readDiagnoseEvidence(file, { ...SCOPE, environment: LAB }), /Diagnose file receipt 1 does not match its receiptHash/);
+  } finally {
+    await fixture.close();
+  }
 });
 
 function hypothesisOf(markdown) {
@@ -965,23 +1125,31 @@ test("diagnose --json, kept in a file, tells triage --cite and health --cite whi
     assert.equal(withFile.code, 0, withFile.stderr);
     assert.deepEqual(abstained(withFile.stdout), [ISR]);
 
+    // The file a run prints carries the hash of every receipt and the hash of the one before it.
+    const printedReceipts = JSON.parse(live.stdout).receipts;
+    assert.equal(printedReceipts.length, 3);
+    assert.deepEqual(printedReceipts.map((item) => item.receiptHash), printedReceipts.map((item) => receiptHash(item.receipt)));
+    assert.deepEqual(printedReceipts.map((item) => item.predecessor_receipt_hash), [null, printedReceipts[0].receiptHash, printedReceipts[1].receiptHash]);
+
     // An edited file: the list it claims and the mapping it claims count for nothing.
     const edited = JSON.parse(live.stdout);
     edited.observedCollectors = [BROKER, STORAGE, OWNERSHIP, ISR];
     edited.mappedCollectors.push({ collector: ISR, nodeId: "inspect-broker-health", covers: "x" });
-    edited.receipts = edited.receipts.filter((item) => item.nodeId !== "inspect-storage-status");
-    edited.receipts.find((item) => item.nodeId === "inspect-resource-ownership").receipt.return_code = 1;
     const editedFile = path.join(ctx.dir, "edited.json");
     await writeFile(editedFile, JSON.stringify(edited));
     const tampered = await harness(ctx, fixture.url, ["triage", "--file", incidentFile, ...report, "--diagnose-file", editedFile]);
     assert.equal(tampered.code, 0, tampered.stderr);
-    assert.deepEqual(abstained(tampered.stdout), [STORAGE, OWNERSHIP, ISR]);
+    assert.deepEqual(abstained(tampered.stdout), [ISR]);
 
     // A run whose second read failed observed the first one only.
     const half = await cli(ctx, fixture.url, ["--cluster", "lab", "--symptom", SYMPTOM, "--json"], { env: { DIAGNOSE_FAIL_PVC: "1" } });
     assert.equal(half.code, 1);
     const halfFile = path.join(ctx.dir, "half.json");
     await writeFile(halfFile, half.stdout);
+    // The failed read is the second receipt, and it is chained to the first like any other.
+    const halfReceipts = JSON.parse(half.stdout).receipts;
+    assert.deepEqual(halfReceipts.map((item) => item.receipt.return_code === 0), [true, false]);
+    assert.equal(halfReceipts[1].predecessor_receipt_hash, halfReceipts[0].receiptHash);
     const partial = await harness(ctx, fixture.url, ["triage", "--file", incidentFile, ...report, "--diagnose-file", halfFile]);
     assert.equal(partial.code, 0, partial.stderr);
     assert.deepEqual(abstained(partial.stdout), [STORAGE, OWNERSHIP, ISR]);
@@ -1013,6 +1181,26 @@ test("diagnose --json, kept in a file, tells triage --cite and health --cite whi
     assert.equal(other.code, 0, other.stderr);
     const otherFile = path.join(ctx.dir, "bare.json");
     await writeFile(otherFile, other.stdout);
+    // Three edits of a real file. Each one would move a collector to observed, or hide a read that was cut out.
+    const changed = async (name, source, edit) => {
+      const body = JSON.parse(source);
+      edit(body);
+      const target = path.join(ctx.dir, name);
+      await writeFile(target, JSON.stringify(body));
+      return target;
+    };
+    // The read that failed is given exit code 0, and its hash is left as the run wrote it.
+    const forgedFile = await changed("forged.json", half.stdout, (body) => {
+      body.receipts[1].receipt.return_code = 0;
+      body.receipts[1].failureClass = null;
+    });
+    // The first read is cut out, so the file starts in the middle of a chain.
+    const cutFile = await changed("cut.json", live.stdout, (body) => {
+      body.receipts = body.receipts.filter((item) => item.nodeId !== "inspect-broker-health");
+    });
+    const unhashedFile = await changed("unhashed.json", live.stdout, (body) => {
+      for (const item of body.receipts) delete item.receiptHash;
+    });
     const before = fixture.requests.length;
     const elsewhere = path.join(ctx.dir, "urp-elsewhere.json");
     await writeFile(elsewhere, JSON.stringify({ source: "local", cluster: "lab", namespace: "kafka-2", text: "x", symptom: SYMPTOM, observed: {} }));
@@ -1025,6 +1213,9 @@ test("diagnose --json, kept in a file, tells triage --cite and health --cite whi
       await refuse([...command, ...report, "--diagnose-file", path.join(ctx.dir, "absent.json")], /The diagnose file could not be read/, `${name} absent`);
       await refuse([...command, ...report, "--diagnose-file", ctx.dir], /The diagnose file is not a regular file/, `${name} folder`);
       await refuse([...command, ...report, "--diagnose-file", notJson], /The diagnose file is not JSON/, `${name} text output`);
+      await refuse([...command, ...report, "--diagnose-file", forgedFile], /Diagnose file receipt 2 does not match its receiptHash/, `${name} forged return code`);
+      await refuse([...command, ...report, "--diagnose-file", cutFile], /Diagnose file receipt 1 does not follow the receipt before it \(predecessor_receipt_hash\)/, `${name} cut chain`);
+      await refuse([...command, ...report, "--diagnose-file", unhashedFile], /Diagnose file receipt 1 has no receiptHash/, `${name} no hash`);
       await refuse([...command, ...report, "--diagnose-file"], /--diagnose-file needs a diagnose --json file\./, `${name} bare flag`);
       await refuse([...command, ...report, "--diagnose-file", "--deliver", "local"], /--diagnose-file needs a diagnose --json file\./, `${name} flag then flag`);
       await refuse([...command, ...report.filter((word) => word !== "--cite"), "--diagnose-file", file], /--diagnose-file needs --cite/, `${name} without --cite`);

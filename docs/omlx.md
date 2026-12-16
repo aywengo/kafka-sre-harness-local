@@ -133,7 +133,7 @@ For cron, export the same two variables in the crontab environment and keep `oml
 The reads, the write gate, the verifier and the memory stores work with no model. oMLX restates what they wrote. The same holds for a DGX Spark vLLM server behind an SSH loopback tunnel (see [DGX Spark](dgx-spark.md#use-it-with-the-deterministic-pipeline)): only the base URL differs.
 
 ```bash
-node src/cli.mjs diagnose --cluster demo --symptom ksre:symptom/under-replicated-partitions --json > diagnose.json
+node src/cli.mjs diagnose --cluster demo --symptom ksre:symptom/broker-crashloop --json > diagnose.json
 node src/cli.mjs health --cluster demo --cite --diagnose-file diagnose.json
 node src/cli.mjs sandbox run --offline -- triage --file incidents/example-lag.json --config config/clusters.example.json --no-llm
 node src/cli.mjs memory dream --env demo

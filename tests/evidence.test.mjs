@@ -6,6 +6,9 @@ import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 import { loadJson } from "../src/clusters.mjs";
+import { readDiagnoseEvidence } from "../src/diagnose.mjs";
+import { ONTOLOGY_COLLECTOR_COMMANDS, receiptHash } from "../src/diagnostic-plan.mjs";
+import { listEnvironments } from "../src/environments.mjs";
 import {
   abstention,
   abstentionLine,
@@ -400,6 +403,99 @@ test("a live pod read that answered takes the broker-health abstention away, and
     // Without --cite nothing is asked and nothing is marked observed.
     const uncited = await run(live, { cite: false, execImpl: async () => ({ stdout: "{}" }), observedChecks: [STORAGE] });
     assert.equal("observedCollectors" in uncited, false);
+  } finally {
+    await fixture.close();
+  }
+});
+
+test("a diagnose file takes an abstention away only while its receipt hashes and their chain hold", async () => {
+  const none = { kind: "nohit" };
+  const fixture = await startFixture({ byTool: { lookup_kb: none, lookup_fact_frames: none, plan_diagnostics: planScript([BROKER, STORAGE, OWNERSHIP, CHECK]) } });
+  const config = await loadJson(CONFIG);
+  const demo = listEnvironments(config).find((environment) => environment.name === "demo");
+  const scope = { kubeContext: "kind-strimzi", namespace: "kafka", kafka: "demo" };
+  const dir = await mkdtemp(path.join(tmpdir(), "kafka-sre-evidence-diagnose-"));
+  const all = [BROKER, STORAGE, OWNERSHIP, CHECK];
+
+  // The receipts of a `diagnose --symptom --json` run on demo: the storage read failed, the other two answered.
+  const step = (collector, code, output) => {
+    const receipt = { return_code: code, stdout: "", stderr: "", ...output };
+    return {
+      nodeId: collector.slice(collector.lastIndexOf("/") + 1),
+      literal: ONTOLOGY_COLLECTOR_COMMANDS[collector].command(scope),
+      failureClass: code === 0 ? null : "TEMPORARY",
+      truncated: false,
+      receipt,
+      receiptHash: receiptHash(receipt),
+    };
+  };
+  const body = () => {
+    const receipts = [
+      step(BROKER, 0, { stdout: "demo-broker-0 1/1 Running\n" }),
+      step(STORAGE, 1, { stderr: "the server is busy\n" }),
+      step(OWNERSHIP, 0, { stdout: "{\"kind\":\"Kafka\"}\n" }),
+    ];
+    receipts.forEach((item, index) => { item.predecessor_receipt_hash = index === 0 ? null : receipts[index - 1].receiptHash; });
+    return {
+      ok: false, dryRun: false, cluster: "demo", namespace: "kafka", source: "ontology", receipts,
+      mappedCollectors: [BROKER, STORAGE, OWNERSHIP].map((collector) => ({ collector, nodeId: collector.slice(collector.lastIndexOf("/") + 1) })),
+      observedCollectors: all,
+    };
+  };
+
+  // What the report says with the file: the collectors it grants, or why it was refused. A
+  // fixture incident reads no cluster, so every collector it counts comes from the file.
+  let count = 0;
+  const reportWith = async (edit = () => {}) => {
+    const value = body();
+    edit(value);
+    count += 1;
+    const file = path.join(dir, `diagnose-${count}.json`);
+    await writeFile(file, JSON.stringify(value));
+    let observedChecks = [];
+    let refused = "";
+    try {
+      observedChecks = (await readDiagnoseEvidence(file, { cluster: "demo", namespace: "kafka", environment: demo })).observedCollectors;
+    } catch (error) {
+      refused = error.message;
+    }
+    const report = await triage(await incident({ symptom: SYMPTOM }), {
+      config, noLlm: true, cite: true, verifierUrl: fixture.url, verifierTimeoutMs: 1000, observedChecks,
+      execImpl: async () => { throw new Error("a fixture reads no cluster"); },
+    });
+    return { refused, observedChecks, abstained: all.filter((check) => abstains(report, check)) };
+  };
+
+  try {
+    // Valid chained receipts: the two reads that answered are observed, and the one that failed is not.
+    assert.deepEqual(await reportWith(), { refused: "", observedChecks: [BROKER, OWNERSHIP], abstained: [STORAGE, CHECK] });
+
+    // Each edit below would move the storage collector to observed, or change what a read returned.
+    // The file is refused, so the report keeps every abstention line.
+    const cases = [
+      ["a forged return_code", /receipt 2 does not match its receiptHash/, (value) => {
+        value.receipts[1].receipt.return_code = 0;
+        value.receipts[1].failureClass = null;
+      }],
+      ["changed stdout", /receipt 1 does not match its receiptHash/, (value) => { value.receipts[0].receipt.stdout = "demo-broker-0 0/1 CrashLoopBackOff\n"; }],
+      ["changed stderr", /receipt 2 does not match its receiptHash/, (value) => { value.receipts[1].receipt.stderr = ""; }],
+      ["a missing receiptHash", /receipt 2 has no receiptHash/, (value) => { delete value.receipts[1].receiptHash; }],
+      ["a broken predecessor_receipt_hash", /receipt 3 does not follow the receipt before it \(predecessor_receipt_hash\)/, (value) => {
+        value.receipts[2].predecessor_receipt_hash = value.receipts[0].receiptHash;
+      }],
+      ["a receipt forged and hashed again", /receipt 3 does not follow the receipt before it/, (value) => {
+        value.receipts[1].receipt = { return_code: 0, stdout: "", stderr: "" };
+        value.receipts[1].failureClass = null;
+        value.receipts[1].receiptHash = receiptHash(value.receipts[1].receipt);
+      }],
+      ["the failed read cut out", /receipt 2 does not follow the receipt before it/, (value) => { value.receipts.splice(1, 1); }],
+    ];
+    for (const [label, pattern, edit] of cases) {
+      const result = await reportWith(edit);
+      assert.match(result.refused, pattern, label);
+      assert.match(result.refused, /^Diagnose file receipt \d /, label);
+      assert.deepEqual([result.observedChecks, result.abstained], [[], all], label);
+    }
   } finally {
     await fixture.close();
   }
