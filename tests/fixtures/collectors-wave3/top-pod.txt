@@ -1,0 +1,3 @@
+NAME           CPU(cores)   MEMORY(bytes)
+lab-broker-0   1920m        6144Mi
+lab-broker-1   310m         5120Mi

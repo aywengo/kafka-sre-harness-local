@@ -1,0 +1,61 @@
+{
+  "apiVersion": "v1",
+  "kind": "List",
+  "metadata": { "resourceVersion": "" },
+  "items": [
+    {
+      "apiVersion": "v1",
+      "kind": "Pod",
+      "metadata": {
+        "name": "lab-broker-0",
+        "namespace": "kafka",
+        "labels": {
+          "strimzi.io/cluster": "lab",
+          "strimzi.io/broker-role": "true",
+          "apps.kubernetes.io/pod-index": "0"
+        },
+        "annotations": {
+          "ksre.io/cfs-periods": "6000",
+          "ksre.io/cfs-throttled-periods": "1840"
+        }
+      },
+      "spec": {
+        "containers": [
+          { "name": "kafka", "resources": { "requests": { "cpu": "1" }, "limits": { "cpu": "2", "memory": "8Gi" } } }
+        ]
+      },
+      "status": {
+        "phase": "Running",
+        "qosClass": "Burstable",
+        "containerStatuses": [{ "name": "kafka", "ready": true, "restartCount": 0 }]
+      }
+    },
+    {
+      "apiVersion": "v1",
+      "kind": "Pod",
+      "metadata": {
+        "name": "lab-broker-1",
+        "namespace": "kafka",
+        "labels": {
+          "strimzi.io/cluster": "lab",
+          "strimzi.io/broker-role": "true",
+          "apps.kubernetes.io/pod-index": "1"
+        },
+        "annotations": {
+          "ksre.io/cfs-periods": "6000",
+          "ksre.io/cfs-throttled-periods": "12"
+        }
+      },
+      "spec": {
+        "containers": [
+          { "name": "kafka", "resources": { "requests": { "cpu": "1" }, "limits": { "cpu": "2", "memory": "8Gi" } } }
+        ]
+      },
+      "status": {
+        "phase": "Running",
+        "qosClass": "Burstable",
+        "containerStatuses": [{ "name": "kafka", "ready": true, "restartCount": 0 }]
+      }
+    }
+  ]
+}

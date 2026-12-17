@@ -1,0 +1,33 @@
+{
+  "apiVersion": "v1",
+  "kind": "List",
+  "metadata": { "resourceVersion": "" },
+  "items": [
+    {
+      "apiVersion": "cert-manager.io/v1",
+      "kind": "Certificate",
+      "metadata": {
+        "name": "lab-kafka-listener",
+        "namespace": "kafka",
+        "generation": 4,
+        "labels": { "strimzi.io/cluster": "lab" }
+      },
+      "spec": {
+        "secretName": "lab-kafka-listener-tls",
+        "duration": "2160h",
+        "renewBefore": "360h",
+        "dnsNames": ["lab-kafka-bootstrap.kafka.svc", "lab-kafka-bootstrap.kafka.svc.cluster.local"],
+        "issuerRef": { "group": "cert-manager.io", "kind": "ClusterIssuer", "name": "internal-ca" }
+      },
+      "status": {
+        "conditions": [
+          { "type": "Ready", "status": "False", "reason": "Expired", "lastTransitionTime": "2026-12-01T00:00:05Z" }
+        ],
+        "notBefore": "2026-09-02T00:00:00Z",
+        "notAfter": "2026-12-01T00:00:00Z",
+        "renewalTime": "2026-11-16T00:00:00Z",
+        "revision": 4
+      }
+    }
+  ]
+}

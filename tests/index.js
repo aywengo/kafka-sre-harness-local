@@ -12,6 +12,7 @@ import "./ci.test.mjs";
 import "./cite-pinned.test.mjs";
 import "./cli.test.mjs";
 import "./collector-corpus.test.mjs";
+import "./collectors-wave3.test.mjs";
 import "./command-sanity.test.mjs";
 import "./connect.test.mjs";
 import "./cron-tick.test.mjs";

@@ -1,0 +1,4 @@
+NAME                STATUS   VOLUME     CAPACITY   ACCESS MODES   STORAGECLASS   AGE
+data-lab-broker-0   Bound    pv-lab-0   100Gi      RWO            standard       40d
+data-lab-broker-1   Bound    pv-lab-1   100Gi      RWO            standard       40d
+data-lab-broker-2   Bound    pv-lab-2   100Gi      RWO            standard       40d

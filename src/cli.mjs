@@ -1143,8 +1143,11 @@ async function main() {
                       historical records from actions, audit, decisions, acks, and notes; not a live cluster read
   runbooks [--match "<finding line>"] [--dir runbooks] [--examples examples/runbooks]   list runbooks, or find the one for a finding
   diagnose --cluster demo [--symptom <ksre:symptom/...>] [--runbook <name>] [--finding "<line>"] [--plan <file.json>] [--config config/clusters.json] [--dry-run] [--json]
+                      [--group <id>] [--topic <name>] [--broker-id <n>] [--subject <subject>]
                       runs one read-only guarded diagnostic chain on one environment, with no model: give exactly one of --symptom, --runbook,
                       --finding and --plan; every step passes the write gate and the verifier first; --dry-run prints the plan and runs nothing;
+                      --group, --topic, --broker-id and --subject go with --symptom and name what a collector reads: a collector that needs one
+                      that was not given is skipped (missing-parameter), and a value is never made up;
                       runbooks are read from --dir and --examples, as for the runbooks command
   tick [--schedules config/schedules.json] [--state .state/schedules.json] [--loop-state .state/loops.json] [--no-llm] [--llm-env .env] [--max-retries 0|1|2]
   clusters --config config/clusters.example.json

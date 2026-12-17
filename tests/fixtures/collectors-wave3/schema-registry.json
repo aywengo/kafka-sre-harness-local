@@ -1,0 +1,10 @@
+{
+  "globalConfig": { "compatibilityLevel": "FULL" },
+  "subjectConfig": {
+    "orders-value": { "compatibilityLevel": "BACKWARD" }
+  },
+  "versions": {
+    "orders-value": [1, 2, 3],
+    "payments-value": [1]
+  }
+}

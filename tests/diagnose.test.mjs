@@ -36,6 +36,14 @@ const BROKER = "ksre:collector/inspect-broker-health";
 const STORAGE = "ksre:collector/inspect-storage-status";
 const OWNERSHIP = "ksre:collector/inspect-resource-ownership";
 const ISR = "ksre:collector/inspect-isr-status";
+const CFS = "ksre:collector/inspect-cfs-cpu-throttling";
+const TLS = "ksre:collector/inspect-tls-cert-metadata";
+const ARGOCD = "ksre:collector/inspect-argocd-sync-drift";
+const GROUP = "ksre:collector/inspect-consumer-group-state";
+const SCHEMA = "ksre:collector/inspect-schema-compatibility";
+// A collector id the harness has no read for. The pinned ontology names none
+// such any more, so the tests of the unmapped path use this one.
+const UNMAPPED = "ksre:collector/inspect-unmapped-probe";
 const SYMPTOM = "ksre:symptom/under-replicated-partitions";
 const FINDING = "Pod lab-broker-0 phase Running, not ready: kafka CrashLoopBackOff restarts 4";
 
@@ -177,7 +185,7 @@ async function jsonl(dir) {
   return { rows, text };
 }
 
-function ontologyFixture(collectors = [BROKER, ISR, STORAGE, OWNERSHIP], extra = {}) {
+function ontologyFixture(collectors = [BROKER, UNMAPPED, STORAGE, OWNERSHIP], extra = {}) {
   return startFixture({ byTool: { plan_diagnostics: planScript(collectors), ...extra } });
 }
 
@@ -209,8 +217,27 @@ async function inProcess(flags, options = {}) {
 test("the flags of diagnose are checked before anything is read", () => {
   assert.deepEqual(DIAGNOSE_SELECTORS, ["symptom", "runbook", "finding", "plan"]);
   // parseArgs gives --symptom as a list, because another command repeats it.
-  assert.deepEqual(diagnoseArgs({ cluster: "lab", symptom: [SYMPTOM] }), { cluster: "lab", selector: "symptom", value: SYMPTOM, dryRun: false, json: false });
-  assert.deepEqual(diagnoseArgs({ cluster: "lab", runbook: "broker-pod-not-ready", "dry-run": true, json: true }), { cluster: "lab", selector: "runbook", value: "broker-pod-not-ready", dryRun: true, json: true });
+  assert.deepEqual(diagnoseArgs({ cluster: "lab", symptom: [SYMPTOM] }), { cluster: "lab", selector: "symptom", value: SYMPTOM, dryRun: false, json: false, parameters: {} });
+  assert.deepEqual(diagnoseArgs({ cluster: "lab", runbook: "broker-pod-not-ready", "dry-run": true, json: true }), { cluster: "lab", selector: "runbook", value: "broker-pod-not-ready", dryRun: true, json: true, parameters: {} });
+  // The collector parameters: only the ones given, each a literal of its own shape, and only with --symptom.
+  assert.deepEqual(diagnoseArgs({ cluster: "lab", symptom: [SYMPTOM], group: "orders-consumer", topic: "orders.v1", "broker-id": "2", subject: "orders-value" }).parameters, { group_id: "orders-consumer", topic: "orders.v1", broker_id: 2, subject: "orders-value" });
+  assert.deepEqual(diagnoseArgs({ cluster: "lab", symptom: [SYMPTOM], "broker-id": "0" }).parameters, { broker_id: 0 });
+  const refusedParameter = (flags, pattern) => assert.throws(() => diagnoseArgs({ cluster: "lab", symptom: [SYMPTOM], ...flags }), pattern, JSON.stringify(flags));
+  refusedParameter({ group: true }, /--group needs a consumer group id\./);
+  refusedParameter({ group: "orders consumer" }, /--group needs a consumer group id\./);
+  refusedParameter({ group: "${GROUP}" }, /--group needs a consumer group id\./);
+  refusedParameter({ group: "-leading" }, /--group needs a consumer group id\./);
+  refusedParameter({ topic: true }, /--topic needs a topic name\./);
+  refusedParameter({ topic: ".." }, /--topic needs a topic name\./);
+  refusedParameter({ topic: "orders,strimzi.io/cluster=prod" }, /--topic needs a topic name\./);
+  refusedParameter({ subject: true }, /--subject needs a Schema Registry subject\./);
+  refusedParameter({ subject: "orders/value" }, /--subject needs a Schema Registry subject\./);
+  for (const value of [true, "", "-1", "1.5", "01", "two", "10000", "1e2"]) refusedParameter({ "broker-id": value }, /--broker-id needs a broker number from 0 to 9999\./);
+  for (const [flag, value] of [["group", "g"], ["topic", "t"], ["broker-id", "1"], ["subject", "s"]]) {
+    for (const selector of [{ runbook: "x" }, { finding: "y" }, { plan: "z.json" }]) {
+      assert.throws(() => diagnoseArgs({ cluster: "lab", ...selector, [flag]: value }), new RegExp(`--${flag} goes with --symptom`), `${flag} ${JSON.stringify(selector)}`);
+    }
+  }
   assert.equal(diagnoseArgs({ cluster: "lab", finding: FINDING }).selector, "finding");
   assert.equal(diagnoseArgs({ cluster: "lab", plan: "plan.json" }).selector, "plan");
 
@@ -230,8 +257,12 @@ test("the flags of diagnose are checked before anything is read", () => {
   refused({ cluster: "lab", runbook: "x" }, /diagnose takes flags only\./, ["extra"]);
 });
 
-test("the ontology map holds three truthful kubectl reads, in a fixed order, and leaves the rest unmapped", () => {
-  assert.deepEqual(Object.keys(ONTOLOGY_COLLECTOR_COMMANDS), [BROKER, STORAGE, OWNERSHIP]);
+// A parameter value for every collector that takes one.
+const ALL_PARAMS = { group_id: "orders-consumer", topic: "orders", broker_id: 1, subject: "orders-value" };
+
+test("the ontology map holds all nine collectors in a fixed order: eight kubectl gets and one registry read", () => {
+  assert.deepEqual(Object.keys(ONTOLOGY_COLLECTOR_COMMANDS), [BROKER, STORAGE, OWNERSHIP, ISR, TLS, ARGOCD, CFS, GROUP, SCHEMA]);
+  assert.equal(Object.isFrozen(ONTOLOGY_COLLECTOR_COMMANDS), true);
   const named = { kubeContext: "ctx-diagnose-lab", namespace: "kafka", kafka: "lab" };
   const unnamed = { kubeContext: "ctx-diagnose-lab", namespace: "kafka", kafka: "" };
   assert.equal(ONTOLOGY_COLLECTOR_COMMANDS[BROKER].command(named), GET_PODS);
@@ -239,16 +270,39 @@ test("the ontology map holds three truthful kubectl reads, in a fixed order, and
   assert.equal(ONTOLOGY_COLLECTOR_COMMANDS[OWNERSHIP].command(named), GET_KAFKA);
   assert.equal(ONTOLOGY_COLLECTOR_COMMANDS[OWNERSHIP].command(unnamed), `${BASE} get kafka -o json`);
   assert.match(ONTOLOGY_COLLECTOR_COMMANDS[OWNERSHIP].covers, /ownerReferences/);
+  assert.equal(ONTOLOGY_COLLECTOR_COMMANDS[BROKER].command(named, { broker_id: 0 }), `${BASE} get pods -l strimzi.io/cluster=lab,apps.kubernetes.io/pod-index=0 -o wide`);
+  assert.equal(ONTOLOGY_COLLECTOR_COMMANDS[ISR].command(named), `${BASE} get kafkatopics -l strimzi.io/cluster=lab -o json`);
+  assert.equal(ONTOLOGY_COLLECTOR_COMMANDS[ISR].command(unnamed, { topic: "orders" }), `${BASE} get kafkatopics -l strimzi.io/kind=Kafka --field-selector metadata.name=orders -o json`);
+  assert.equal(ONTOLOGY_COLLECTOR_COMMANDS[TLS].command(named), `${BASE} get certificates -l strimzi.io/cluster=lab -o json`);
+  assert.equal(ONTOLOGY_COLLECTOR_COMMANDS[TLS].allows_secrets, false);
+  assert.equal(ONTOLOGY_COLLECTOR_COMMANDS[ARGOCD].command(named), `${BASE} get applications.argoproj.io -l strimzi.io/cluster=lab -o json`);
+  assert.equal(ONTOLOGY_COLLECTOR_COMMANDS[CFS].command(named), `${BASE} get pods -l strimzi.io/cluster=lab,strimzi.io/broker-role=true -o json`);
+  assert.equal(ONTOLOGY_COLLECTOR_COMMANDS[CFS].command(named, { broker_id: 2 }), `${BASE} get pods -l strimzi.io/cluster=lab,strimzi.io/broker-role=true,apps.kubernetes.io/pod-index=2 -o json`);
+  assert.equal(ONTOLOGY_COLLECTOR_COMMANDS[GROUP].command(named, { group_id: "orders-consumer" }), `${BASE} get kafkaconsumergroups -l strimzi.io/cluster=lab --field-selector metadata.name=orders-consumer -o json`);
+  // A collector that cannot run without a parameter gives nothing when it is missing: no value is made up.
+  assert.equal(ONTOLOGY_COLLECTOR_COMMANDS[GROUP].command(named), null);
+  assert.deepEqual(ONTOLOGY_COLLECTOR_COMMANDS[GROUP].requiredParams, ["group_id"]);
+  assert.equal(ONTOLOGY_COLLECTOR_COMMANDS[SCHEMA].tool(named), null);
+  assert.deepEqual(ONTOLOGY_COLLECTOR_COMMANDS[SCHEMA].requiredParams, ["subject"]);
+  assert.deepEqual([ONTOLOGY_COLLECTOR_COMMANDS[SCHEMA].kind, ONTOLOGY_COLLECTOR_COMMANDS[SCHEMA].command], ["tool", undefined]);
+  assert.deepEqual(ONTOLOGY_COLLECTOR_COMMANDS[SCHEMA].tool({ ...named, clusterName: "lab" }, { subject: "orders-value" }), {
+    name: "mcp__schema-registry__get_subject_compatibility",
+    arguments: { cluster: "lab", namespace: "kafka", kafka: "lab", subject: "orders-value" },
+  });
+  assert.deepEqual(ONTOLOGY_COLLECTOR_COMMANDS[SCHEMA].tool(unnamed, { subject: "orders-value" }).arguments, { namespace: "kafka", subject: "orders-value" });
   for (const id of Object.keys(ONTOLOGY_COLLECTOR_COMMANDS)) {
     for (const scope of [named, unnamed]) {
-      const command = ONTOLOGY_COLLECTOR_COMMANDS[id].command(scope);
-      assert.equal(validateDiagnosticPlan({ nodes: [{ id: "x", after: null, command }] }).ok, true, command);
-      assert.doesNotMatch(command, /secret/i, command);
+      for (const params of [ALL_PARAMS, { group_id: "g", subject: "s" }]) {
+        const entry = ONTOLOGY_COLLECTOR_COMMANDS[id];
+        const node = entry.kind === "tool" ? { tool: entry.tool(scope, params) } : { command: entry.command(scope, params) };
+        const label = JSON.stringify(node);
+        assert.equal(validateDiagnosticPlan({ nodes: [{ id: "x", after: null, ...node }] }).ok, true, label);
+        // No collector reads a Secret, and none runs a command in a container.
+        assert.doesNotMatch(label, /secret/i, label);
+        assert.doesNotMatch(label, /\bexec\b|\bcp\b|\battach\b|port-forward/, label);
+        if (node.command) assert.match(node.command, /^kubectl --context ctx-diagnose-lab -n kafka get /, label);
+      }
     }
-  }
-  // One namespaced kubectl get cannot answer these, so no command stands in for them.
-  for (const name of ["inspect-tls-cert-metadata", "inspect-argocd-sync-drift", "inspect-consumer-group-state", "inspect-isr-status", "inspect-cfs-cpu-throttling", "inspect-schema-compatibility"]) {
-    assert.equal(Object.hasOwn(ONTOLOGY_COLLECTOR_COMMANDS, `ksre:collector/${name}`), false, name);
   }
 });
 
@@ -269,8 +323,8 @@ test("--dry-run previews the plan of each selector, takes no lock and runs nothi
     assert.deepEqual(preview.plan.nodes.map((node) => node.guard), [null, { return_code: 0 }, { return_code: 0 }]);
     assert.equal(preview.planHash, validateDiagnosticPlan(preview.plan).planHash);
     assert.deepEqual(preview.mappedCollectors.map((item) => [item.collector, item.nodeId]), [[BROKER, "inspect-broker-health"], [STORAGE, "inspect-storage-status"], [OWNERSHIP, "inspect-resource-ownership"]]);
-    assert.deepEqual(preview.unmappedCollectors, [ISR]);
-    assert.deepEqual(preview.abstentions, [`Insufficient live evidence ${DASH} run ${ISR} first. Named by plan_diagnostics.`]);
+    assert.deepEqual(preview.unmappedCollectors, [UNMAPPED]);
+    assert.deepEqual(preview.abstentions, [`Insufficient live evidence ${DASH} run ${UNMAPPED} first. Named by plan_diagnostics.`]);
     assert.deepEqual(symptom.calls, []);
     // Only plan_diagnostics was asked. No command was sent for a check.
     assert.deepEqual(fixture.requests.map((request) => request.body.symptom), [SYMPTOM]);
@@ -280,7 +334,7 @@ test("--dry-run previews the plan of each selector, takes no lock and runs nothi
     assert.match(text.stdout, /^Kafka SRE diagnose, dry run: no command was run and no lock was taken\.\ncluster: lab\nnamespace: kafka\nsource: ontology\nplanHash: sha256:[0-9a-f]{64}\n/);
     assert.ok(text.stdout.includes(`- inspect-storage-status (after inspect-broker-health when {"return_code":0}): ${GET_PVC}`), text.stdout);
     assert.ok(text.stdout.includes(`- ${OWNERSHIP} -> node inspect-resource-ownership: `), text.stdout);
-    assert.ok(text.stdout.includes(`- Insufficient live evidence ${DASH} run ${ISR} first.`), text.stdout);
+    assert.ok(text.stdout.includes(`- Insufficient live evidence ${DASH} run ${UNMAPPED} first.`), text.stdout);
     assert.equal(text.stdout, `${formatDiagnoseDryRun(preview)}\n`);
 
     const runbook = await cli(ctx, fixture.url, ["--cluster", "lab", "--runbook", "broker-pod-not-ready", "--dry-run", "--json"]);
@@ -322,7 +376,7 @@ test("--dry-run previews the plan of each selector, takes no lock and runs nothi
 
 test("a selector that gives no plan says why, exits 1 and runs nothing, with and without --dry-run", async () => {
   const ctx = await layout();
-  const fixture = await ontologyFixture([ISR, "ksre:collector/inspect-consumer-group-state"]);
+  const fixture = await ontologyFixture([UNMAPPED, "ksre:collector/inspect-unmapped-other"]);
   try {
     await writeFile(path.join(ctx.runbooks, "broken.md"), "# A page that is not a runbook\n\nNo sections here.\n");
     const templated = path.join(ctx.dir, "templated.json");
@@ -355,14 +409,15 @@ test("a selector that gives no plan says why, exits 1 and runs nothing, with and
       }
     }
     const unmapped = JSON.parse((await cli(ctx, fixture.url, ["--cluster", "lab", "--symptom", SYMPTOM, "--json"])).stdout);
-    assert.deepEqual(unmapped.unmappedCollectors, [ISR, "ksre:collector/inspect-consumer-group-state"]);
+    assert.deepEqual(unmapped.unmappedCollectors, [UNMAPPED, "ksre:collector/inspect-unmapped-other"]);
     assert.equal(unmapped.abstentions.length, 2);
     assert.deepEqual(unmapped.mappedCollectors, []);
+    assert.deepEqual(unmapped.skipped, []);
 
     const human = await cli(ctx, fixture.url, ["--cluster", "lab", "--symptom", SYMPTOM]);
     assert.equal(human.code, 1);
     assert.match(human.stdout, /^Kafka SRE diagnose: cluster lab, namespace kafka, source ontology\.\nNo plan was built, so no command was run: /);
-    assert.ok(human.stdout.includes(`- Insufficient live evidence ${DASH} run ${ISR} first.`), human.stdout);
+    assert.ok(human.stdout.includes(`- Insufficient live evidence ${DASH} run ${UNMAPPED} first.`), human.stdout);
     const preview = await cli(ctx, fixture.url, ["--cluster", "lab", "--finding", "nothing like a finding", "--dry-run"]);
     assert.equal(preview.code, 1);
     assert.match(preview.stdout, /planHash: none\n\nNo plan was built: No runbook matches the finding\./);
@@ -439,7 +494,7 @@ test("a live run reads through the fake kubectl and leaves receipts, substitutio
     assert.match(body.receipts[0].receipt.stdout, /"kind":"List"/);
     assert.deepEqual(body.notChecked, []);
     assert.deepEqual(body.observedCollectors, [BROKER, STORAGE, OWNERSHIP]);
-    assert.deepEqual(body.unmappedCollectors, [ISR]);
+    assert.deepEqual(body.unmappedCollectors, [UNMAPPED]);
     assert.equal(body.abstentions.length, 1);
     assert.deepEqual(body.audit, { dir: ctx.audit, written: 6, failed: 0 });
 
@@ -719,7 +774,7 @@ test("a credential in what a read returns, or in a plan, is scrubbed from every 
 });
 
 test("the pieces of diagnose: the plan choice, the observed collectors and the summary", async () => {
-  const fixture = await ontologyFixture([BROKER, ISR, OWNERSHIP]);
+  const fixture = await ontologyFixture([BROKER, UNMAPPED, OWNERSHIP]);
   try {
     const built = await selectDiagnosePlan(diagnoseArgs({ cluster: "lab", symptom: [SYMPTOM] }), { environment: LAB, verifierOptions: { baseUrl: fixture.url } });
     assert.deepEqual([built.source, built.plan.nodes.length, built.reason, built.runbook], ["ontology", 2, "", null]);
@@ -739,7 +794,7 @@ test("the pieces of diagnose: the plan choice, the observed collectors and the s
     const summary = summarizeDiagnoseResult(LAB, built, { ok: true, stopReason: "completed", planHash: built.planHash, planSource: "ontology", correlationId: "cor_diagnose0002", receipts: [receipt("inspect-broker-health", 0)], notChecked: [], substitutions: 0, audit: { dir: "x", written: 2, failed: 0 } });
     assert.deepEqual([summary.ok, summary.dryRun, summary.cluster, summary.namespace, summary.stopReason, summary.failureClass, summary.code, summary.reason], [true, false, "lab", "kafka", "completed", null, null, ""]);
     assert.deepEqual(summary.observedCollectors, [BROKER]);
-    assert.deepEqual(summary.unmappedCollectors, [ISR]);
+    assert.deepEqual(summary.unmappedCollectors, [UNMAPPED]);
 
     // The summary chains the receipts on new objects: null first, then the hash of the one before.
     // The result of the run is not changed, neither its list nor any item in it.
@@ -842,7 +897,7 @@ function diagnoseFields(overrides) {
       { collector: STORAGE, nodeId: "inspect-storage-status", covers: "x" },
       { collector: OWNERSHIP, nodeId: "inspect-resource-ownership", covers: "x" },
     ],
-    unmappedCollectors: [ISR],
+    unmappedCollectors: [UNMAPPED],
     observedCollectors: [BROKER, STORAGE, OWNERSHIP],
     ...overrides,
   };
@@ -932,12 +987,12 @@ test("a diagnose file is read only when it is a live run for this environment, a
     await assert.rejects(() => read(diagnoseBody({ receipts: [item] })), notAReceipt, JSON.stringify(item));
   }
   await assert.rejects(() => read(diagnoseBody({ receipts: [receiptOf("inspect-broker-health", GET_PODS), null] })), /Diagnose file receipt 2 is not a receipt of a diagnose run/);
-  assert.deepEqual(await observed(diagnoseBody({ observedCollectors: [BROKER, STORAGE, OWNERSHIP, ISR], receipts: [] })), []);
+  assert.deepEqual(await observed(diagnoseBody({ observedCollectors: [BROKER, STORAGE, OWNERSHIP, UNMAPPED], receipts: [] })), []);
   // A collector the harness has no read for cannot ride on a step that succeeded.
   assert.deepEqual(await observed(diagnoseBody({
-    observedCollectors: [ISR],
-    mappedCollectors: [{ collector: ISR, nodeId: "inspect-broker-health" }, { collector: ISR, nodeId: "inspect-isr-status" }, { collector: STORAGE, nodeId: "inspect-broker-health" }],
-    receipts: [receiptOf("inspect-broker-health", GET_PODS), receiptOf("inspect-isr-status", GET_PODS)],
+    observedCollectors: [UNMAPPED],
+    mappedCollectors: [{ collector: UNMAPPED, nodeId: "inspect-broker-health" }, { collector: UNMAPPED, nodeId: "inspect-unmapped-probe" }, { collector: STORAGE, nodeId: "inspect-broker-health" }],
+    receipts: [receiptOf("inspect-broker-health", GET_PODS), receiptOf("inspect-unmapped-probe", GET_PODS)],
   })), []);
   assert.deepEqual(await observed(diagnoseBody({ mappedCollectors: [null, "x", { collector: 7, nodeId: "inspect-broker-health" }, { collector: "kubectl delete pod x", nodeId: "inspect-broker-health" }, { collector: BROKER }, { collector: BROKER, nodeId: "inspect-broker-health" }, { collector: BROKER, nodeId: "inspect-broker-health" }] })), [BROKER]);
   // The nodes of a runbook or a plan file are not collectors, whatever they are called.
@@ -1081,16 +1136,16 @@ function hypothesisOf(markdown) {
 
 function abstained(markdown) {
   const text = hypothesisOf(markdown);
-  return [BROKER, STORAGE, OWNERSHIP, ISR].filter((check) => text.includes(`Insufficient live evidence ${DASH} run ${check} first`));
+  return [BROKER, STORAGE, OWNERSHIP, UNMAPPED].filter((check) => text.includes(`Insufficient live evidence ${DASH} run ${check} first`));
 }
 
 test("diagnose --json, kept in a file, tells triage --cite and health --cite which collectors were observed", async () => {
   const ctx = await layout();
   const none = { kind: "nohit" };
   // health has no symptom, so its preconditions come from the record lookup_kb cites.
-  const record = lookupRecord({ id: "overlay:runbooks/urp.md#1", kind: "runbook", title: "Under-replicated partitions", required_collectors: [BROKER, STORAGE, OWNERSHIP, ISR], source: { lines: [1, 9], path: "runbooks/urp.md", upstream: [] } });
+  const record = lookupRecord({ id: "overlay:runbooks/urp.md#1", kind: "runbook", title: "Under-replicated partitions", required_collectors: [BROKER, STORAGE, OWNERSHIP, UNMAPPED], source: { lines: [1, 9], path: "runbooks/urp.md", upstream: [] } });
   const fixture = await startFixture({ byTool: {
-    plan_diagnostics: planScript([BROKER, ISR, STORAGE, OWNERSHIP]),
+    plan_diagnostics: planScript([BROKER, UNMAPPED, STORAGE, OWNERSHIP]),
     lookup_kb: { kind: "pass", details: lookupDetails([record]) },
     lookup_fact_frames: none,
   } });
@@ -1108,11 +1163,11 @@ test("diagnose --json, kept in a file, tells triage --cite and health --cite whi
     const plain = await harness(ctx, fixture.url, ["triage", "--file", incidentFile, ...report]);
     assert.equal(plain.code, 0, plain.stderr);
     assert.deepEqual(plain.calls, []);
-    assert.deepEqual(abstained(plain.stdout), [BROKER, STORAGE, OWNERSHIP, ISR]);
+    assert.deepEqual(abstained(plain.stdout), [BROKER, STORAGE, OWNERSHIP, UNMAPPED]);
     const triaged = await harness(ctx, fixture.url, ["triage", "--file", incidentFile, ...report, "--diagnose-file", file]);
     assert.equal(triaged.code, 0, triaged.stderr);
     assert.deepEqual(triaged.calls, [], "the file is read, and no cluster is");
-    assert.deepEqual(abstained(triaged.stdout), [ISR]);
+    assert.deepEqual(abstained(triaged.stdout), [UNMAPPED]);
     assert.match(triaged.stdout, /^## Cited\n\n- runbooks\/urp\.md lines 1-9 /m);
     assert.deepEqual(triaged.stdout.split("\n").filter((line) => line.startsWith("## ")), ["## What was reported", "## Observed", "## Findings", "## Cited", "## Hypothesis", "## Not checked", "## Model"]);
 
@@ -1120,10 +1175,10 @@ test("diagnose --json, kept in a file, tells triage --cite and health --cite whi
     const alone = await harness(ctx, fixture.url, ["health", "--cluster", "lab", ...report]);
     assert.equal(alone.code, 0, alone.stderr);
     assert.equal(alone.calls.some((line) => line.includes(" get pods ")), true, alone.calls.join("\n"));
-    assert.deepEqual(abstained(alone.stdout), [STORAGE, OWNERSHIP, ISR]);
+    assert.deepEqual(abstained(alone.stdout), [STORAGE, OWNERSHIP, UNMAPPED]);
     const withFile = await harness(ctx, fixture.url, ["health", "--cluster", "lab", ...report, "--diagnose-file", file]);
     assert.equal(withFile.code, 0, withFile.stderr);
-    assert.deepEqual(abstained(withFile.stdout), [ISR]);
+    assert.deepEqual(abstained(withFile.stdout), [UNMAPPED]);
 
     // The file a run prints carries the hash of every receipt and the hash of the one before it.
     const printedReceipts = JSON.parse(live.stdout).receipts;
@@ -1133,13 +1188,13 @@ test("diagnose --json, kept in a file, tells triage --cite and health --cite whi
 
     // An edited file: the list it claims and the mapping it claims count for nothing.
     const edited = JSON.parse(live.stdout);
-    edited.observedCollectors = [BROKER, STORAGE, OWNERSHIP, ISR];
-    edited.mappedCollectors.push({ collector: ISR, nodeId: "inspect-broker-health", covers: "x" });
+    edited.observedCollectors = [BROKER, STORAGE, OWNERSHIP, UNMAPPED];
+    edited.mappedCollectors.push({ collector: UNMAPPED, nodeId: "inspect-broker-health", covers: "x" });
     const editedFile = path.join(ctx.dir, "edited.json");
     await writeFile(editedFile, JSON.stringify(edited));
     const tampered = await harness(ctx, fixture.url, ["triage", "--file", incidentFile, ...report, "--diagnose-file", editedFile]);
     assert.equal(tampered.code, 0, tampered.stderr);
-    assert.deepEqual(abstained(tampered.stdout), [ISR]);
+    assert.deepEqual(abstained(tampered.stdout), [UNMAPPED]);
 
     // A run whose second read failed observed the first one only.
     const half = await cli(ctx, fixture.url, ["--cluster", "lab", "--symptom", SYMPTOM, "--json"], { env: { DIAGNOSE_FAIL_PVC: "1" } });
@@ -1152,7 +1207,7 @@ test("diagnose --json, kept in a file, tells triage --cite and health --cite whi
     assert.equal(halfReceipts[1].predecessor_receipt_hash, halfReceipts[0].receiptHash);
     const partial = await harness(ctx, fixture.url, ["triage", "--file", incidentFile, ...report, "--diagnose-file", halfFile]);
     assert.equal(partial.code, 0, partial.stderr);
-    assert.deepEqual(abstained(partial.stdout), [STORAGE, OWNERSHIP, ISR]);
+    assert.deepEqual(abstained(partial.stdout), [STORAGE, OWNERSHIP, UNMAPPED]);
 
     // A runbook run has receipts and no collectors.
     const runbook = await cli(ctx, fixture.url, ["--cluster", "lab", "--runbook", "broker-pod-not-ready", "--json"]);
@@ -1161,7 +1216,7 @@ test("diagnose --json, kept in a file, tells triage --cite and health --cite whi
     await writeFile(runbookFile, runbook.stdout);
     const fromRunbook = await harness(ctx, fixture.url, ["triage", "--file", incidentFile, ...report, "--diagnose-file", runbookFile]);
     assert.equal(fromRunbook.code, 0, fromRunbook.stderr);
-    assert.deepEqual(abstained(fromRunbook.stdout), [BROKER, STORAGE, OWNERSHIP, ISR]);
+    assert.deepEqual(abstained(fromRunbook.stdout), [BROKER, STORAGE, OWNERSHIP, UNMAPPED]);
 
     // What stops the run does so before a cluster is read and before the verifier is asked.
     const asked = fixture.requests.length;
@@ -1231,10 +1286,12 @@ test("the pinned verifier passes every mapped collector command, and a live run 
   const service = await startPinnedVerifier();
   const ctx = await layout();
   try {
-    assert.deepEqual(Object.keys(ONTOLOGY_COLLECTOR_COMMANDS), [BROKER, STORAGE, OWNERSHIP]);
+    assert.deepEqual(Object.keys(ONTOLOGY_COLLECTOR_COMMANDS), [BROKER, STORAGE, OWNERSHIP, ISR, TLS, ARGOCD, CFS, GROUP, SCHEMA]);
     for (const id of Object.keys(ONTOLOGY_COLLECTOR_COMMANDS)) {
+      // The registry read is a tool call, which the write gate answers for and the verifier is not asked about.
+      if (ONTOLOGY_COLLECTOR_COMMANDS[id].kind === "tool") continue;
       for (const kafka of ["lab", ""]) {
-        const command = ONTOLOGY_COLLECTOR_COMMANDS[id].command({ kubeContext: "ctx-diagnose-lab", namespace: "kafka", kafka });
+        const command = ONTOLOGY_COLLECTOR_COMMANDS[id].command({ kubeContext: "ctx-diagnose-lab", namespace: "kafka", kafka }, ALL_PARAMS);
         const review = await verifyGatedCommand(command, { gateContext: "tool-execution", baseUrl: service.url, timeoutMs: 20000 });
         assert.deepEqual([review.checked, review.sent, review.execute, review.verdict], [true, true, true, "pass"], `${command}\n${service.stderr().slice(-2000)}`);
       }
@@ -1254,14 +1311,44 @@ test("the pinned verifier passes every mapped collector command, and a live run 
     assert.deepEqual(live.calls, [GET_PODS, GET_PVC, GET_KAFKA]);
     assert.equal(live.calls.join("\n").includes(new URL(service.url).port), false);
 
-    // The real plan_diagnostics names a collector the harness cannot read: an abstention, and no run.
+    // The real plan_diagnostics names the consumer group collector. With no --group it is
+    // skipped and says so: an abstention, no made-up group, and no run.
     const lag = await cli(ctx, service.url, ["--cluster", "lab", "--symptom", "ksre:symptom/consumer-lag-spike", "--json"], { timeoutMs: 120000 });
     assert.equal(lag.code, 1, lag.stderr);
     const abstained = JSON.parse(lag.stdout);
     assert.deepEqual([abstained.ok, abstained.plan, abstained.source], [false, null, "ontology"]);
-    assert.deepEqual(abstained.unmappedCollectors, ["ksre:collector/inspect-consumer-group-state"]);
-    assert.deepEqual(abstained.abstentions, [`Insufficient live evidence ${DASH} run ksre:collector/inspect-consumer-group-state first. Named by plan_diagnostics.`]);
+    assert.deepEqual(abstained.skipped, [{ collector: GROUP, reason: "missing-parameter", parameter: "group_id" }]);
+    assert.deepEqual([abstained.mappedCollectors, abstained.unmappedCollectors], [[], []]);
+    assert.deepEqual(abstained.abstentions, [`Insufficient live evidence ${DASH} run ${GROUP} first. Named by plan_diagnostics.`]);
+    assert.match(abstained.reason, /inspect-consumer-group-state needs --group, which was not given/);
     assert.deepEqual(lag.calls, []);
+    const human = await cli(ctx, service.url, ["--cluster", "lab", "--symptom", "ksre:symptom/consumer-lag-spike"], { timeoutMs: 120000 });
+    assert.equal(human.code, 1);
+    assert.ok(human.stdout.includes(`\nSkipped collectors (not run)\n- missing-parameter (group_id): ${GROUP}`), human.stdout);
+    assert.deepEqual(human.calls, []);
+
+    // With --group and a recorded group resource, the read runs and the collector is observed.
+    const recorded = path.join(ctx.dir, "group.json");
+    await writeFile(recorded, JSON.stringify({ apiVersion: "v1", kind: "List", items: [{
+      apiVersion: "kafka.example.io/v1alpha1",
+      kind: "KafkaConsumerGroup",
+      metadata: { name: "orders-consumer", namespace: "kafka", labels: { "strimzi.io/cluster": "lab" } },
+      status: { state: "Stable", totalLag: 42, partitions: [{ topic: "orders", partition: 0, lag: 42 }] },
+    }] }));
+    const GET_GROUP = `${BASE} get kafkaconsumergroups -l strimzi.io/cluster=lab --field-selector metadata.name=orders-consumer -o json`;
+    const withGroup = await cli(ctx, service.url, ["--cluster", "lab", "--symptom", "ksre:symptom/consumer-lag-spike", "--group", "orders-consumer", "--json"], { timeoutMs: 120000, env: { DIAGNOSE_STDOUT: recorded } });
+    assert.equal(withGroup.code, 0, `${withGroup.stdout}\n${withGroup.stderr}`);
+    const read = JSON.parse(withGroup.stdout);
+    assert.deepEqual(withGroup.calls, [GET_GROUP]);
+    assert.deepEqual([read.ok, read.stopReason, read.observedCollectors, read.abstentions, read.skipped], [true, "completed", [GROUP], [], []]);
+    assert.deepEqual(read.mappedCollectors.map((item) => [item.collector, item.nodeId, item.params]), [[GROUP, "inspect-consumer-group-state", { group_id: "orders-consumer" }]]);
+    const groupFile = path.join(ctx.dir, "group-diagnose.json");
+    await writeFile(groupFile, withGroup.stdout);
+    assert.deepEqual((await readDiagnoseEvidence(groupFile, { ...SCOPE, environment: LAB })).observedCollectors, [GROUP]);
+    // The same read answered with an empty list observed no group: the run completes and credits nothing.
+    const empty = await cli(ctx, service.url, ["--cluster", "lab", "--symptom", "ksre:symptom/consumer-lag-spike", "--group", "orders-consumer", "--json"], { timeoutMs: 120000 });
+    assert.equal(empty.code, 0, empty.stderr);
+    assert.deepEqual([JSON.parse(empty.stdout).receipts.length, JSON.parse(empty.stdout).observedCollectors], [1, []]);
   } finally {
     service.stop();
   }

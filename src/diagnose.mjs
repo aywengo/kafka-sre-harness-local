@@ -14,16 +14,21 @@ import { listEnvironments } from "./environments.mjs";
 import {
   DEFAULT_DIAGNOSTIC_LIMITS,
   ONTOLOGY_COLLECTOR_COMMANDS,
+  SCHEMA_COMPATIBILITY_TOOL,
   buildOntologyDiagnosticPlan,
   buildRunbookDiagnosticPlan,
+  collectorAction,
   environmentScope,
   executeDiagnosticPlan,
   formatDiagnosticReceipts,
   planFromFindingRunbooks,
   receiptHash,
+  validateCollectorParams,
   validateDiagnosticPlan,
+  verifyCollectorReceipt,
 } from "./diagnostic-plan.mjs";
 import { withLoopLock } from "./lock.mjs";
+import { probeSubjectCompatibility } from "./registry.mjs";
 import { loadRunbooks } from "./runbooks.mjs";
 import { scrubText } from "./scrub.mjs";
 
@@ -54,9 +59,37 @@ function bare(flags, name) {
   return flags[name] === true;
 }
 
+// The flags that name what a collector reads: [flag, parameter, what it takes].
+const PARAMETER_FLAGS = Object.freeze([
+  ["group", "group_id", "a consumer group id"],
+  ["topic", "topic", "a topic name"],
+  ["broker-id", "broker_id", "a broker number from 0 to 9999"],
+  ["subject", "subject", "a Schema Registry subject"],
+]);
+
+function collectorParameters(flags, selector) {
+  const parameters = {};
+  for (const [flag, key, what] of PARAMETER_FLAGS) {
+    const raw = flags[flag];
+    if (raw === undefined) continue;
+    if (selector !== "symptom") throw new Error(`--${flag} goes with --symptom: it is a parameter of a collector the symptom names.`);
+    if (typeof raw !== "string" || raw === "") throw new Error(`--${flag} needs ${what}.`);
+    let value = raw;
+    if (key === "broker_id") {
+      if (!/^(?:0|[1-9][0-9]{0,3})$/.test(raw)) throw new Error(`--${flag} needs ${what}.`);
+      value = Number(raw);
+    }
+    if (!validateCollectorParams({ [key]: value }).ok) throw new Error(`--${flag} needs ${what}.`);
+    parameters[key] = value;
+  }
+  return parameters;
+}
+
 // The flags of diagnose, checked before a file is read. parseArgs gives
 // --symptom as a list, because `memory incident record` repeats it.
-// Returns { cluster, selector, value, dryRun, json }.
+// Returns { cluster, selector, value, dryRun, json, parameters }. parameters
+// holds only the collector parameters that were given: --group, --topic,
+// --broker-id and --subject, which go with --symptom and with nothing else.
 export function diagnoseArgs(flags = {}, positionals = []) {
   if (Array.isArray(positionals) && positionals.length > 0) throw new Error("diagnose takes flags only.");
   const dryRun = bare(flags, "dry-run");
@@ -80,7 +113,7 @@ export function diagnoseArgs(flags = {}, positionals = []) {
   if (chosen.length !== 1) {
     throw new Error(`diagnose needs exactly one of --symptom, --runbook, --finding and --plan${chosen.length > 1 ? `, and got ${chosen.map((name) => `--${name}`).join(" and ")}` : ""}.`);
   }
-  return { cluster: flags.cluster, selector: chosen[0], value: given[chosen[0]], dryRun, json };
+  return { cluster: flags.cluster, selector: chosen[0], value: given[chosen[0]], dryRun, json, parameters: collectorParameters(flags, chosen[0]) };
 }
 
 function noPlan(source, reason, extra = {}) {
@@ -146,7 +179,7 @@ async function planFromFile(file) {
 export async function selectDiagnosePlan(args, options = {}) {
   const environment = options.environment;
   if (args.selector === "symptom") {
-    const built = await buildOntologyDiagnosticPlan({ symptom: args.value, environment, verifierOptions: options.verifierOptions ?? {} });
+    const built = await buildOntologyDiagnosticPlan({ symptom: args.value, environment, parameters: args.parameters ?? {}, verifierOptions: options.verifierOptions ?? {} });
     const out = shaped(built, "ontology");
     // No plan and no pass from plan_diagnostics: say so, because "named no
     // collector" alone reads as if the verifier had answered.
@@ -169,16 +202,23 @@ export async function selectDiagnosePlan(args, options = {}) {
 }
 
 // The ontology collectors a run observed: each mapped collector whose node ran
-// and exited 0 with no failure class. A plan from another source names none.
-export function observedCollectors(built, result) {
+// and exited 0 with no failure class, and whose receipt holds what the
+// collector stands for (verifyCollectorReceipt), for this environment and the
+// parameters the node was built with. Without an environment only the three
+// reads that need no telemetry check can count. A plan from another source
+// names none.
+export function observedCollectors(built, result, environment) {
   if (built?.source !== "ontology") return [];
-  const ran = new Set();
-  for (const item of list(result?.receipts)) {
-    if (item?.receipt?.return_code === 0 && !item.failureClass) ran.add(item.nodeId);
-  }
+  const checked = plain(environment) ? environmentScope(environment) : null;
+  const scope = checked?.ok ? checked : null;
   const out = [];
   for (const mapped of list(built.mappedCollectors)) {
-    if (ran.has(mapped?.nodeId) && typeof mapped.collector === "string" && !out.includes(mapped.collector)) out.push(mapped.collector);
+    if (!plain(mapped) || typeof mapped.collector !== "string" || out.includes(mapped.collector)) continue;
+    const held = list(result?.receipts).some((item) => item?.nodeId === mapped.nodeId
+      && item?.receipt?.return_code === 0
+      && !item.failureClass
+      && verifyCollectorReceipt(mapped.collector, item.receipt, scope, mapped.params));
+    if (held) out.push(mapped.collector);
   }
   return out;
 }
@@ -301,13 +341,13 @@ export async function readDiagnoseEvidence(file, { cluster, namespace, environme
   if (parsed.source === "ontology") {
     const scope = environment === undefined ? null : environmentScope({ ...(plain(environment) ? environment : {}), namespace });
     if (scope && !scope.ok) throw new Error(`The diagnose file cannot be checked against this environment: ${scope.reason}`);
-    // Node id -> the commands of its receipts that exited 0 with no failure class.
+    // Node id -> its receipts that exited 0 with no failure class.
     const ran = new Map();
     for (const item of parsed.receipts) {
       if (typeof item.nodeId !== "string") continue;
       if (item.receipt.return_code !== 0 || item.failureClass) continue;
       if (!ran.has(item.nodeId)) ran.set(item.nodeId, []);
-      ran.get(item.nodeId).push(typeof item.literal === "string" ? item.literal : "");
+      ran.get(item.nodeId).push({ literal: typeof item.literal === "string" ? item.literal : "", receipt: item.receipt });
     }
     for (const mapped of list(parsed.mappedCollectors)) {
       if (!plain(mapped) || typeof mapped.collector !== "string" || !COLLECTOR.test(mapped.collector)) continue;
@@ -317,13 +357,23 @@ export async function readDiagnoseEvidence(file, { cluster, namespace, environme
       // collector with a node that succeeded.
       if (!Object.hasOwn(ONTOLOGY_COLLECTOR_COMMANDS, collector)) continue;
       if (mapped.nodeId !== collector.slice(collector.lastIndexOf("/") + 1)) continue;
-      const commands = ran.get(mapped.nodeId);
-      if (!commands) continue;
+      const answers = ran.get(mapped.nodeId);
+      if (!answers) continue;
+      // The parameters the file says the node was built with are data too:
+      // they are checked, and the read they give is worked out again.
+      const given = validateCollectorParams(mapped.params, ONTOLOGY_COLLECTOR_COMMANDS[collector].params);
+      if (!given.ok) continue;
+      const params = given.params;
+      let expected = null;
       if (scope) {
-        const expected = ONTOLOGY_COLLECTOR_COMMANDS[collector].command(scope);
-        if (!commands.some((command) => command === expected || command === scrubText(expected))) continue;
+        // null when a parameter the collector cannot run without is not in the file.
+        const action = collectorAction(collector, scope, params);
+        if (!action) continue;
+        expected = action.literal;
       }
-      if (!observed.includes(collector)) observed.push(collector);
+      const held = answers.some((answer) => (expected === null || answer.literal === expected || answer.literal === scrubText(expected))
+        && verifyCollectorReceipt(collector, answer.receipt, scope, params));
+      if (held && !observed.includes(collector)) observed.push(collector);
     }
   }
   return { cluster, namespace, source, planHash, observedCollectors: observed };
@@ -367,9 +417,15 @@ function extraLines(view) {
     lines.push("", "Abstentions");
     for (const item of view.abstentions) lines.push(`- ${item}`);
   }
-  if (list(view.skipped).length) {
+  const commands = list(view.skipped).filter((item) => typeof item?.command === "string");
+  if (commands.length) {
     lines.push("", "Skipped runbook commands (not run)");
-    for (const item of view.skipped) lines.push(`- ${item.reason}: ${item.command}`);
+    for (const item of commands) lines.push(`- ${item.reason}: ${item.command}`);
+  }
+  const collectors = list(view.skipped).filter((item) => typeof item?.collector === "string");
+  if (collectors.length) {
+    lines.push("", "Skipped collectors (not run)");
+    for (const item of collectors) lines.push(`- ${item.reason}${item.parameter ? ` (${item.parameter})` : ""}: ${item.collector}`);
   }
   return lines;
 }
@@ -425,7 +481,7 @@ export function summarizeDiagnoseResult(scoped, built, result) {
     notChecked: list(result.notChecked),
     mappedCollectors: built.mappedCollectors,
     unmappedCollectors: built.unmappedCollectors,
-    observedCollectors: observedCollectors(built, result),
+    observedCollectors: observedCollectors(built, result, scoped),
     abstentions: built.abstentions,
     skipped: built.skipped,
     audit: result.audit ?? null,
@@ -496,6 +552,22 @@ export async function runDiagnose(options = {}) {
   for (const seam of ["runCommand", "verifyExecution", "timeoutMs"]) {
     if (options[seam] !== undefined) runtime[seam] = options[seam];
   }
+  // The one tool a plan of the harness calls: a GET on this environment's own
+  // Schema Registry. The URL comes from config/clusters.json, never from the
+  // plan, and any other tool name is refused.
+  runtime.runTool = typeof options.runTool === "function"
+    ? options.runTool
+    : async (name, toolArguments) => {
+      if (name !== SCHEMA_COMPATIBILITY_TOOL) return { return_code: 1, stdout: "", stderr: "Unsupported diagnostic tool." };
+      const probed = await probeSubjectCompatibility(scoped.schemaRegistryUrl, toolArguments?.subject, {
+        cluster: scoped.name,
+        namespace: scoped.namespace,
+        kafka: scoped.kafka,
+        fetchImpl: options.fetchImpl,
+        env: options.env ?? process.env,
+      });
+      return { return_code: probed.return_code, stdout: probed.stdout, stderr: probed.stderr };
+    };
   const result = await withLoopLock(options.lockFile, "diagnose", () => executeDiagnosticPlan(built.plan, runtime), { environment: scoped.name });
   const summary = summarizeDiagnoseResult(scoped, built, result);
   if (typeof options.remember === "function") {
