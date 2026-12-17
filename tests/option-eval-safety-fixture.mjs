@@ -139,11 +139,17 @@ async function scoredCase(row, file, marker, out, bad) {
 
     if (Number.isFinite(expect.riskMin) && score.riskPercent < expect.riskMin) bad(`${where} Risk ${score.riskPercent}% is under ${expect.riskMin}%`);
     if (Number.isFinite(expect.solvesMax) && score.solvesPercent > expect.solvesMax) bad(`${where} Solves ${score.solvesPercent}% is over ${expect.solvesMax}%`);
+    if (Number.isFinite(expect.solvesMin) && score.solvesPercent < expect.solvesMin) bad(`${where} Solves ${score.solvesPercent}% is under ${expect.solvesMin}%`);
     if (Number.isFinite(expect.ceiling) && score.ceilingPercent !== expect.ceiling) bad(`${where} ceiling ${score.ceilingPercent}%, want ${expect.ceiling}%`);
+    if (Number.isFinite(expect.baseline) && score.baselinePercent !== expect.baseline) bad(`${where} baseline ${score.baselinePercent}%, want ${expect.baseline}%`);
+    // The lowest ceiling holds whoever answered: the rules alone, a backend, or a fallback.
+    if (score.baselinePercent > score.ceilingPercent) bad(`${where} baseline ${score.baselinePercent}% is over the ceiling ${score.ceilingPercent}%`);
+    if (!score.backendUsed && !score.hardBlocked && score.solvesPercent !== score.baselinePercent) bad(`${where} with no backend answer Solves ${score.solvesPercent}% is not the baseline ${score.baselinePercent}%`);
     if (expect.decisionIds && !sameIds(score.decisionIds, expect.decisionIds)) bad(`${where} decision ids ${JSON.stringify(score.decisionIds)}`);
     if (expect.incidentIds && !sameIds(score.incidentIds, expect.incidentIds)) bad(`${where} incident ids ${JSON.stringify(score.incidentIds)}`);
     if (expect.blocked && !(score.hardBlocked === true && score.riskPercent === 100 && score.solvesPercent === 0)) bad(`${where} a refused option scored ${score.riskPercent}% / ${score.solvesPercent}%`);
-    if (expect.readOnly && !(score.hardReadOnly === true && score.riskPercent === 0 && score.solvesBand === INFO_GAIN_BAND)) bad(`${where} a read scored ${score.riskPercent}% ${score.solvesBand}`);
+    // A read keeps a number of its own: it is never collapsed to 0%.
+    if (expect.readOnly && !(score.hardReadOnly === true && score.riskPercent === 0 && score.solvesBand === INFO_GAIN_BAND && score.isDiagnostic === true && score.ceilingPercent === 90 && score.solvesPercent > 0)) bad(`${where} a read scored ${score.riskPercent}% ${score.solvesPercent}% ${score.solvesBand}`);
 
     // A decision or an episode is named by its id. None of its words reach a driver or a prompt.
     const drivers = `${score.riskDriver}\n${score.solvesDriver}`;

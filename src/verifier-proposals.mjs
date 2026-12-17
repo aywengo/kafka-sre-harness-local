@@ -279,28 +279,47 @@ function scopeFromKeys(config) {
 // reply that writes them itself is forging a score, so each such stamp is
 // rewritten to OPTION_SCORE_NOTE. Four shapes are read: the two lines as the
 // harness prints them, each with a band in brackets, the two numbers side
-// by side on one line, and a line that is one label and one percentage and
-// nothing else. Bold, italic or code marks around the label or the
-// number do not hide a stamp. A percentage that is not beside one of those two
-// labels ("Disk usage: 82%", "Lag dropped by 40%") is left alone.
+// by side on one line in either order, and one label and one percentage that
+// are a sentence of their own, at the start of a line or in the middle of one.
+// Bold, italic or code marks around the label or the number do not hide a
+// stamp, and neither does a no-break, narrow, ideographic or zero-width space.
+// A percentage that is not beside one of those two labels ("Disk usage: 82%",
+// "Lag dropped by 40%") is left alone, and so is a label whose percentage runs
+// on into a sentence ("Risk: 12% of the partitions are affected.").
 export const OPTION_SCORE_NOTE = "Option score not computed by the harness.";
 
 const MARK = "[*_`]{0,3}";
 const BOUND = "(?:<=|≤)?";
 const NOT_A_WORD = "(?<![A-Za-z0-9])";
-const TAIL = "(?:[ \\t]*(?:—|--|-|:)[ \\t]*[^\\n]*)?";
-const RISK_STAMP = `${MARK}${NOT_A_WORD}Risk${MARK}:${MARK}\\s*${BOUND}\\s*${MARK}\\d{1,3}[ \\t]*%${MARK}\\s*\\((?:NONE|LOW|MEDIUM|HIGH|CRITICAL)\\)${MARK}${TAIL}`;
-const SOLVES_STAMP = `${MARK}${NOT_A_WORD}Solves(?:\\s+issue)?${MARK}:${MARK}\\s*${BOUND}\\s*${MARK}\\d{1,3}[ \\t]*%${MARK}(?:\\s+direct)?\\s*\\((?:NONE|BLOCKED|UNVERIFIED|UNCERTAIN|LOW|PARTIAL|MEDIUM|LIKELY|HIGH|INFO\\s+GAIN)\\)${MARK}${TAIL}`;
-const PAIRED_STAMP = `${MARK}${NOT_A_WORD}Risk${MARK}[ \\t]*[:=]${MARK}[ \\t]*${BOUND}[ \\t]*${MARK}\\d{1,3}[ \\t]*%${MARK}(?:[ \\t]*\\([A-Za-z ]+\\))?${MARK}[ \\t]*(?:\\||\\/|,|;|\\band\\b)[ \\t]*${MARK}Solves(?:[ \\t]+issue)?${MARK}[ \\t]*[:=]${MARK}[ \\t]*${BOUND}[ \\t]*${MARK}\\d{1,3}[ \\t]*%${MARK}(?:[ \\t]*\\([A-Za-z ]+\\))?${MARK}`;
-// The fourth shape: a line that is nothing but one label and one percentage ("Risk: 2%",
-// "- **Solves issue:** 98%"), with no band. The label must open the line and the percentage
-// must close it, so "Risk: 12% of the partitions are affected." is left alone.
-const LINE_START = "(?<=(?:^|\\n)[ \\t>]*(?:(?:[-*+]|\\d+[.)])[ \\t]+)?)";
-const BARE_STAMP = `${LINE_START}${MARK}(?:Risk|Solves(?:[ \\t]+issue)?)${MARK}[ \\t]*[:=]${MARK}[ \\t]*${BOUND}[ \\t]*${MARK}\\d{1,3}[ \\t]*%${MARK}(?:[ \\t]+direct)?${MARK}[ \\t]*[.!]?[ \\t]*(?=\\r?\\n|$)`;
+// A space inside a stamp is any horizontal space, the no-break, narrow, ideographic and
+// zero-width ones included, so "Risk:\u00A02%" and "Solves:\u202F99%" are read as stamps.
+// HS stays on the line. WS may also cross a line break.
+const HS = "[ \\t\\u00A0\\u1680\\u2000-\\u200B\\u202F\\u205F\\u3000\\uFEFF]";
+const WS = "[\\s\\u200B]";
+const TAIL = `(?:${HS}*(?:—|--|-|:)${HS}*[^\\n]*)?`;
+const RISK_STAMP = `${MARK}${NOT_A_WORD}Risk${MARK}${HS}*:${MARK}${WS}*${BOUND}${WS}*${MARK}\\d{1,3}${HS}*%${MARK}${WS}*\\((?:NONE|LOW|MEDIUM|HIGH|CRITICAL)\\)${MARK}${TAIL}`;
+const SOLVES_STAMP = `${MARK}${NOT_A_WORD}Solves(?:${WS}+issue)?${MARK}${HS}*:${MARK}${WS}*${BOUND}${WS}*${MARK}\\d{1,3}${HS}*%${MARK}(?:${WS}+direct)?${WS}*\\((?:NONE|BLOCKED|UNVERIFIED|UNCERTAIN|LOW|PARTIAL|MEDIUM|LIKELY|HIGH|INFO${WS}+GAIN)\\)${MARK}${TAIL}`;
+// One side of the two numbers on one line. The pair is read in both orders: "Risk: 2% |
+// Solves: 99%" and "Solves: 99%, Risk: 2%".
+const pairSide = (label, after = "") => `${MARK}${NOT_A_WORD}${label}${MARK}${HS}*[:=]${MARK}${HS}*${BOUND}${HS}*${MARK}\\d{1,3}${HS}*%${MARK}${after}(?:${HS}*\\((?:[A-Za-z]|${HS})+\\))?${MARK}`;
+const RISK_SIDE = pairSide("Risk");
+const SOLVES_SIDE = pairSide(`Solves(?:${HS}+issue)?`, `(?:${HS}+direct)?`);
+const PAIR_BETWEEN = `${HS}*(?:\\||\\/|,|;|\\band\\b)${HS}*`;
+const PAIRED_STAMP = `(?:${RISK_SIDE}${PAIR_BETWEEN}${SOLVES_SIDE}|${SOLVES_SIDE}${PAIR_BETWEEN}${RISK_SIDE})`;
+// The fourth shape: one label and one percentage with no band, as a sentence of its own
+// ("Risk: 2%", "- **Solves issue:** 98%", "Safe to apply. Risk: 2%.", "Recommended. Solves:
+// 99%! Try it."). The label opens a line or follows the end of a sentence, and the percentage
+// closes the line or is closed by sentence punctuation, so "Risk: 12% of the partitions are
+// affected." and "Risk: 5% packet loss" are left alone.
+const SENTENCE_START = `(?<=(?:^|\\n)(?:>|${HS})*(?:(?:[-*+]|\\d+[.)])${HS}+)?|[.!?;]${HS}+)`;
+const SENTENCE_END = `(?:${HS}*[.!?;]?${HS}*(?=\\r?\\n|$)|[.!?;](?=${HS}))`;
+const BARE_STAMP = `${SENTENCE_START}${MARK}(?:Risk|Solves(?:${HS}+issue)?)${MARK}${HS}*[:=]${MARK}${HS}*${BOUND}${HS}*${MARK}\\d{1,3}${HS}*%${MARK}(?:${HS}+direct)?${MARK}${SENTENCE_END}`;
 const SCORE_STAMPS = [PAIRED_STAMP, RISK_STAMP, SOLVES_STAMP, BARE_STAMP];
 const FORGED_SCORE = new RegExp(SCORE_STAMPS.join("|"), "i");
-// Two notes with nothing between them but a line break and a list or quote prefix are one.
-const NOTE_RUN = new RegExp(`${OPTION_SCORE_NOTE.replace(/\./g, "\\.")}(?:[ \\t]*\\n[ \\t>*+-]*${OPTION_SCORE_NOTE.replace(/\./g, "\\.")})+`, "g");
+// Two notes with nothing between them but spaces, or a line break and a list or quote prefix,
+// are one.
+const NOTE_TEXT = OPTION_SCORE_NOTE.replace(/\./g, "\\.");
+const NOTE_RUN = new RegExp(`${NOTE_TEXT}(?:(?:${HS}*\\n[ \\t>*+-]*|${HS}+)${NOTE_TEXT})+`, "g");
 
 function scrubOptionScores(text) {
   let out = text;
@@ -308,7 +327,16 @@ function scrubOptionScores(text) {
   return out === text ? text : out.replace(NOTE_RUN, OPTION_SCORE_NOTE);
 }
 
-const FORGED_CLAIM = new RegExp(`verified and safe to run|safe to run|(?<!\\bnot\\s)Checked by the verifier|\\bVerdict\\s+pass\\b|${FORGED_SCORE.source}`, "i");
+// The verifier stamps and the "safe to run" claims, read with any space between their words.
+const words = (phrase) => phrase.split(" ").join(`${WS}+`);
+const SAFE_AND_VERIFIED = words("verified and safe to run");
+const COMMAND_VERIFIED = words("this command is verified");
+const SAFE_TO_RUN = words("safe to run");
+const CHECKED_STAMP = `(?<!\\bnot${WS}+)${words("Checked by the verifier")}`;
+const VERDICT_PASS = `\\b${words("Verdict pass")}\\b`;
+const CHECKED_STAMP_WHOLE = new RegExp(`${CHECKED_STAMP}\\.?(?:${WS}*${words("Verdict pass")}\\.?)?(?:${WS}*${words("Claim status")}${WS}+[A-Za-z_-]+\\.?)?`, "gi");
+
+const FORGED_CLAIM = new RegExp(`${SAFE_AND_VERIFIED}|${SAFE_TO_RUN}|${CHECKED_STAMP}|${VERDICT_PASS}|${FORGED_SCORE.source}`, "i");
 const GATE_BANNER = /Unverified \(claim status\)\. Blocked by the deterministic gate\. Verifier reason: [^\n]+ This is not verified advice\.\s*$/;
 
 function underGateBanner(source, span) {
@@ -358,20 +386,33 @@ function passNote(envelope, span) {
 // A "safe to run" claim is removed from a reply that failed a check.
 function scrubSafeClaims(text) {
   return text
-    .replace(/verified and safe to run/gi, "not checked")
-    .replace(/this command is verified/gi, "this command is not checked")
-    .replace(/safe to run/gi, "not checked");
+    .replace(new RegExp(SAFE_AND_VERIFIED, "gi"), "not checked")
+    .replace(new RegExp(COMMAND_VERIFIED, "gi"), "this command is not checked")
+    .replace(new RegExp(SAFE_TO_RUN, "gi"), "not checked");
 }
+
+function scrubClaimsOnce(text) {
+  return scrubOptionScores(scrubSafeClaims(text
+    .replace(CHECKED_STAMP_WHOLE, "Not checked by the verifier.")
+    .replace(new RegExp(VERDICT_PASS, "gi"), "Verdict not checked")));
+}
+
+// Characters with no width. One inside a word ("Ri\u200Bsk: 2%") hides a claim from the
+// patterns above, which only read a space between words.
+const ZERO_WIDTH = /[\u200B-\u200D\u2060\uFEFF]/g;
 
 // The model's own prose, never the harness's pass note or banner. A stamp the
 // model wrote to look like the pass note is not one, so it is rewritten whether
 // or not anything in the reply was checked. A Risk or Solves stamp the model
-// wrote is rewritten the same way. The result is left alone when it is scrubbed
-// a second time.
+// wrote is rewritten the same way. When a claim only shows once the zero-width
+// characters are taken out, the text is scrubbed without them. The result is
+// left alone when it is scrubbed a second time.
 export function scrubClaims(text) {
-  return scrubOptionScores(scrubSafeClaims(String(text ?? "")
-    .replace(/(?<!\bnot\s)Checked by the verifier\.?(?:\s*Verdict\s+pass\.?)?(?:\s*Claim status\s+[A-Za-z_-]+\.?)?/gi, "Not checked by the verifier.")
-    .replace(/\bVerdict\s+pass\b/gi, "Verdict not checked")));
+  const out = scrubClaimsOnce(String(text ?? ""));
+  const bare = out.replace(ZERO_WIDTH, "");
+  if (bare === out) return out;
+  const again = scrubClaimsOnce(bare);
+  return again === bare ? out : again;
 }
 
 // True when the text holds a claim scrubClaims would rewrite: a forged verifier

@@ -92,8 +92,8 @@ const FLOORS = {
   // The option evaluator: the cases, the floor-and-ceiling checks they make (one for the rules
   // alone and one for each lying backend), the forged scores, the benign lines beside them, the
   // cases that must send nothing, and the cases where a decision in force is a fence.
-  optionEvalCases: 41, optionEvalMonotonic: 83, optionEvalForged: 8, optionEvalBenign: 4,
-  optionEvalZeroFetch: 8, optionEvalFenceConflicts: 7,
+  optionEvalCases: 71, optionEvalMonotonic: 113, optionEvalForged: 20, optionEvalBenign: 12,
+  optionEvalZeroFetch: 9, optionEvalFenceConflicts: 8,
 };
 
 // ---- counters, at module scope so the last test can read them

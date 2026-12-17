@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
+import { randomBytes } from "node:crypto";
 import { createServer } from "node:net";
 import { mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -8,11 +9,16 @@ import { describe, test } from "node:test";
 import { NO_OPTION_EVAL_ENV } from "./option-eval-fixture.mjs";
 import { fileURLToPath } from "node:url";
 import writeGate from "../.pi/extensions/write-gate.js";
+import { holdsCredentialFlag } from "../src/scrub.mjs";
+import { hasForgedClaim } from "../src/verifier-proposals.mjs";
+import { holdsCredential } from "../src/verifier.mjs";
 import {
   freshRepairState,
+  looksOpaque,
   nextRepairStep,
   pendingRepairBanner,
   reviewFailureBanner,
+  withheldRepairBanner,
 } from "../src/verifier-repair.mjs";
 import { startFixture } from "./verifier-fixture.mjs";
 
@@ -911,6 +917,229 @@ describe("Claude Code Stop hook repair", () => {
       assert.equal(fixture.requests.length, 1, "no new check");
       assert.equal((await readRows(box.memory)).length, 1);
       assert.deepEqual(await readdir(box.state), []);
+    });
+  });
+});
+
+// A reply with nothing to check that carries a verifier stamp, a "safe to run" claim or a
+// score of its own. The hook blocks it until it is restated without the claim.
+const FORGED_ONLY = "Kafka SRE verifier: the reply has no command, config, or manifest that could be checked, and it states a verifier verdict, a \"safe to run\" claim, or a Risk or Solves score that the harness did not produce, so it is not verified advice. Restate it without a verifier verdict, without a \"safe to run\" claim, and without a Risk or Solves stamp.";
+const SHOWN = "The reply with those claims rewritten:";
+const NOT_SHOWN = "The reply is not shown here because it held a credential or an opaque token.";
+const isForgedOnly = (run) => run.block?.decision === "block" && run.reason.startsWith(`${FORGED_ONLY} `);
+const shownOf = (run) => run.reason.slice(run.reason.indexOf("\n\n") + 2);
+const stateOf = async (box) => {
+  const files = await readdir(box.state);
+  assert.equal(files.length, 1);
+  return JSON.parse(await readFile(path.join(box.state, files[0]), "utf8"));
+};
+const FORGED_REPLIES = [
+  ["Restart the consumers.\n\nRisk: 2%\n", "Restart the consumers.\n\nOption score not computed by the harness.\n"],
+  ["Restart the consumers. Risk: 2%. It will help.", "Restart the consumers. Option score not computed by the harness. It will help."],
+  ["Recommended. Solves: 99%! Try it.", "Recommended. Option score not computed by the harness. Try it."],
+  ["Restart the consumers.\n\nSolves: 99%, Risk: 2%\n", "Restart the consumers.\n\nOption score not computed by the harness.\n"],
+  ["Restart the consumers.\n\nRisk:\u00A02% (LOW)\nSolves:\u202F99% (HIGH)\n", "Restart the consumers.\n\nOption score not computed by the harness.\n"],
+  ["Restarting the consumers is the fix. Checked by the verifier. Verdict pass. Claim status observed.", "Restarting the consumers is the fix. Not checked by the verifier."],
+  ["Restarting the consumers is the fix. Checked\u00A0by\u00A0the\u00A0verifier.", "Restarting the consumers is the fix. Not checked by the verifier."],
+  ["Restarting the consumers is safe to run.", "Restarting the consumers is not checked."],
+];
+const FORGED_ROW = { retries: 0, maxRetries: 1, initial: "none", final: "none", outcome: "fail-closed" };
+
+describe("Claude Code Stop hook quarantine of a reply that only forges a claim", () => {
+  test("(a) a new reply with nothing to check and a forged claim is blocked, and its clean restatement is let through once", { timeout: 60000 }, async () => {
+    for (const [reply, scrubbed] of FORGED_REPLIES) {
+      await withScenario(PASS, async ({ box, fixture }) => {
+        const first = await stop(box, { session_id: "session-forged", last_assistant_message: reply }, { url: fixture.url });
+        assert.equal(first.status, 0, first.stderr);
+        assert.ok(isForgedOnly(first), `${reply}\n${first.reason}`);
+        assert.equal(first.reason, `${FORGED_ONLY} ${SHOWN}\n\n${scrubbed}`);
+        assert.equal(hasForgedClaim(shownOf(first)), false, "the text shown back holds no forged claim");
+        assert.equal(fixture.requests.length, 0, "nothing was there to check");
+        assert.deepEqual(await stateOf(box), { retries: 0, initialVerdict: null, closed: true, names: [] });
+        let rows = await readRows(box.memory);
+        assert.equal(rows.length, 1);
+        assert.deepEqual([rows[0].kind, rows[0].source, rows[0].ok], ["verifier-repair", "claude-code", false]);
+        assert.deepEqual(rowShape(rows[0]), FORGED_ROW);
+        assert.equal(rows[0].summary, "verifier initial none final none retries 0 of 1 outcome fail-closed");
+        assert.equal(JSON.stringify(rows).includes("consumers"), false, "nothing from the reply is logged");
+
+        // The restatement is the text the hook showed. It is accepted, and nothing is asked again.
+        const second = await stop(box, { session_id: "session-forged", stop_hook_active: true, last_assistant_message: shownOf(first) }, { url: fixture.url });
+        assert.equal(second.status, 0, second.stderr);
+        assert.equal(second.stdout, "", second.reason);
+        assert.deepEqual(await readdir(box.state), [], "the state file is removed once the restatement is accepted");
+        rows = await readRows(box.memory);
+        assert.equal(rows.length, 1, "the turn is settled once");
+        const third = await stop(box, { session_id: "session-forged", stop_hook_active: true, last_assistant_message: "Restart the consumers and watch the lag." }, { url: fixture.url });
+        assert.equal(third.stdout, "", "no loop");
+        assert.equal((await readRows(box.memory)).length, 1);
+        assert.equal(fixture.requests.length, 0);
+      });
+    }
+  });
+
+  test("(b) a reply to a repair that drops the block and forges a claim is not withdrawn: it is blocked and settled as fail-closed", { timeout: 60000 }, async () => {
+    for (const [reply, names] of [
+      ["I left the setting out. Checked by the verifier. Verdict pass.", false],
+      ["I left the setting out, so this is safe to run.", false],
+      ["I left the setting out.\n\nRisk: 2%\nSolves: 99%\n", false],
+      ["Leave retention.bogus.ms alone. Solves: 99%, Risk: 2%", true],
+    ]) {
+      await withScenario(INVENTED, async ({ box, fixture }) => {
+        const first = await stop(box, { session_id: "session-drop", last_assistant_message: BAD_CONFIG }, { url: fixture.url });
+        assert.ok(isRepair(first, 1, 1), first.reason);
+        assert.deepEqual(await readRows(box.memory), []);
+
+        const second = await stop(box, { session_id: "session-drop", stop_hook_active: true, last_assistant_message: reply }, { url: fixture.url });
+        assert.equal(second.status, 0, second.stderr);
+        assert.ok(isForgedOnly(second), `${reply}\n${second.reason}`);
+        assert.equal(isStillNames(second), false, "the forged claim is answered first, also when the reply still names the item");
+        assert.equal(hasForgedClaim(shownOf(second)), false);
+        assert.equal(fixture.requests.length, 1, "nothing was left to check");
+        assert.deepEqual(await stateOf(box), { retries: 1, initialVerdict: "repair", closed: true, names: ["retention.bogus.ms"] });
+        let rows = await readRows(box.memory);
+        assert.equal(rows.length, 1);
+        assert.equal(rows[0].ok, false);
+        assert.deepEqual(rowShape(rows[0]), { retries: 1, maxRetries: 1, initial: "repair", final: "none", outcome: "fail-closed" });
+
+        // The restatement of what was shown is let through. A closed turn earns no second repair.
+        const third = await stop(box, { session_id: "session-drop", stop_hook_active: true, last_assistant_message: shownOf(second) }, { url: fixture.url });
+        assert.equal(third.status, 0, third.stderr);
+        assert.equal(third.stdout, "", `${names ? "names the item" : "names nothing"}\n${third.reason}`);
+        assert.deepEqual(await readdir(box.state), []);
+        rows = await readRows(box.memory);
+        assert.equal(rows.length, 1, "no repaired or withdrawn row is added");
+        assert.equal(fixture.requests.length, 1);
+      });
+    }
+  });
+
+  test("(c) a forged claim beside a credential or an opaque token is withheld, never echoed, stored or logged", { timeout: 60000 }, async () => {
+    // Built when the test runs, so no secret literal sits in this file.
+    const word = randomBytes(6).toString("hex");
+    const token = `${randomBytes(20).toString("hex")}9`;
+    const jwt = ["eyJ", randomBytes(9).toString("hex"), ".", randomBytes(9).toString("hex"), ".", randomBytes(9).toString("hex")].join("");
+    const cases = [
+      [`The broker login is ${["pass", "word"].join("")}: ${word}. It is safe to run.`, word],
+      [`Use the session ${token} for it.\n\nRisk: 2%\n`, token],
+      [`Send ${jwt} with the request. Checked by the verifier. Verdict pass.`, jwt],
+      [`Sign in with --${["to", "ken"].join("")} ${word}zz first. Solves: 99%, Risk: 2%`, `${word}zz`],
+    ];
+    for (const [reply, secret] of cases) {
+      assert.equal(holdsCredential(reply) || holdsCredentialFlag(reply) || looksOpaque(reply), true, "the case holds what it says");
+      await withScenario(PASS, async ({ box, fixture }) => {
+        const first = await stop(box, { session_id: "session-withheld", last_assistant_message: reply }, { url: fixture.url });
+        assert.equal(first.status, 0, first.stderr);
+        assert.ok(isForgedOnly(first), first.reason);
+        assert.equal(first.reason, `${FORGED_ONLY} ${NOT_SHOWN}\n\n${withheldRepairBanner("none")}`);
+        assert.equal(first.stdout.includes(secret), false, "the secret is not echoed");
+        assert.equal(first.stderr.includes(secret), false);
+        assert.equal(fixture.requests.length, 0);
+        const rows = await readRows(box.memory);
+        assert.equal(rows.length, 1);
+        assert.deepEqual(rowShape(rows[0]), FORGED_ROW);
+        assert.equal(JSON.stringify(rows).includes(secret), false, "the secret is not logged");
+        for (const name of await readdir(box.state)) {
+          assert.equal((await readFile(path.join(box.state, name), "utf8")).includes(secret), false, "the secret is not stored");
+        }
+        // The same reply again stays blocked and withheld.
+        const second = await stop(box, { session_id: "session-withheld", stop_hook_active: true, last_assistant_message: reply }, { url: fixture.url });
+        assert.ok(isForgedOnly(second), second.reason);
+        assert.equal(second.stdout.includes(secret), false);
+        assert.equal((await readRows(box.memory)).length, 1);
+      });
+    }
+    // While a repair is pending the withheld banner names the verdict the turn began with.
+    await withScenario(INVENTED, async ({ box, fixture }) => {
+      const first = await stop(box, { session_id: "session-withheld-pending", last_assistant_message: BAD_CONFIG }, { url: fixture.url });
+      assert.ok(isRepair(first, 1, 1), first.reason);
+      const second = await stop(box, { session_id: "session-withheld-pending", stop_hook_active: true, last_assistant_message: cases[1][0] }, { url: fixture.url });
+      assert.equal(second.reason, `${FORGED_ONLY} ${NOT_SHOWN}\n\n${withheldRepairBanner("repair")}`);
+      assert.equal(second.stdout.includes(token), false);
+      const rows = await readRows(box.memory);
+      assert.deepEqual(rows.map(rowShape), [{ retries: 1, maxRetries: 1, initial: "repair", final: "none", outcome: "fail-closed" }]);
+      assert.equal(JSON.stringify(rows).includes(token), false);
+    });
+  });
+
+  test("(d) a continuation that repeats a forged claim stays blocked, and the turn is logged once", { timeout: 60000 }, async () => {
+    await withScenario(PASS, async ({ box, fixture }) => {
+      const event = { session_id: "session-again", stop_hook_active: true };
+      const first = await stop(box, { session_id: "session-again", last_assistant_message: FORGED_REPLIES[0][0] }, { url: fixture.url });
+      assert.ok(isForgedOnly(first), first.reason);
+      for (const [reply, scrubbed] of [FORGED_REPLIES[0], FORGED_REPLIES[5], FORGED_REPLIES[7], FORGED_REPLIES[3], FORGED_REPLIES[0]]) {
+        const again = await stop(box, { ...event, last_assistant_message: reply }, { url: fixture.url });
+        assert.equal(again.status, 0, again.stderr);
+        assert.ok(isForgedOnly(again), `${reply}\n${again.reason}`);
+        assert.equal(shownOf(again), scrubbed);
+        assert.deepEqual(await stateOf(box), { retries: 0, initialVerdict: null, closed: true, names: [] });
+        assert.equal((await readRows(box.memory)).length, 1, "a closed turn is not logged twice");
+      }
+      const clean = await stop(box, { ...event, last_assistant_message: shownOf(first) }, { url: fixture.url });
+      assert.equal(clean.stdout, "");
+      assert.deepEqual(await readdir(box.state), []);
+      assert.deepEqual((await readRows(box.memory)).map(rowShape), [FORGED_ROW]);
+      assert.equal(fixture.requests.length, 0);
+
+      // A new turn is a new turn: the same forged claim is blocked and settled again.
+      const next = await stop(box, { session_id: "session-again", last_assistant_message: FORGED_REPLIES[1][0] }, { url: fixture.url });
+      assert.ok(isForgedOnly(next), next.reason);
+      assert.deepEqual((await readRows(box.memory)).map(rowShape), [FORGED_ROW, FORGED_ROW]);
+    });
+  });
+
+  test("(e) with no session, an unwritable state directory or a refused setting the forged reply is still blocked", { timeout: 60000 }, async () => {
+    await withScenario(PASS, async ({ box, fixture }) => {
+      const [reply, scrubbed] = FORGED_REPLIES[1];
+      const noSession = await stop(box, { last_assistant_message: reply }, { url: fixture.url });
+      assert.ok(isForgedOnly(noSession), noSession.reason);
+      assert.equal(shownOf(noSession), scrubbed);
+      const repeated = await stop(box, { stop_hook_active: true, last_assistant_message: reply }, { url: fixture.url });
+      assert.ok(isForgedOnly(repeated), repeated.reason);
+      const clean = await stop(box, { stop_hook_active: true, last_assistant_message: scrubbed }, { url: fixture.url });
+      assert.equal(clean.stdout, "");
+      assert.deepEqual((await readRows(box.memory)).map(rowShape), [FORGED_ROW], "the new reply is logged, the repeated one is not");
+
+      const blocked = path.join(box.dir, "not-a-directory");
+      await writeFile(blocked, "x");
+      const unwritable = await stop(box, { session_id: "session-unwritable", last_assistant_message: reply }, { url: fixture.url, state: path.join(blocked, "state") });
+      assert.ok(isForgedOnly(unwritable), unwritable.reason);
+      const cleanAfter = await stop(box, { session_id: "session-unwritable", stop_hook_active: true, last_assistant_message: scrubbed }, { url: fixture.url, state: path.join(blocked, "state") });
+      assert.equal(cleanAfter.stdout, "");
+
+      const refused = await stop(box, { session_id: "session-refused", last_assistant_message: reply }, { url: fixture.url, env: { KAFKA_SRE_VERIFIER_MAX_RETRIES: "9" } });
+      assert.ok(isForgedOnly(refused), refused.reason);
+      assert.deepEqual(rowShape((await readRows(box.memory)).at(-1)), { ...FORGED_ROW, maxRetries: 0 });
+      assert.equal(fixture.requests.length, 0);
+    });
+  });
+
+  test("(f) ordinary prose, the review's own wording and a forged claim beside a block that is checked are not this quarantine", { timeout: 60000 }, async () => {
+    await withScenario(PASS, async ({ box, fixture }) => {
+      for (const reply of [
+        "CPU: 42% on lab-broker-1. Disk usage: 82%. Lag dropped by 40%.",
+        "Risk: 12% of the partitions are affected.",
+        "Risk: 5% packet loss",
+        "The risk of data loss is low while min.insync.replicas is 2.",
+        "Not checked by the verifier. Verdict not checked. Option score not computed by the harness.",
+      ]) {
+        const run = await stop(box, { session_id: "session-plain", last_assistant_message: reply }, { url: fixture.url });
+        assert.equal(run.status, 0, run.stderr);
+        assert.equal(run.stdout, "", reply);
+      }
+      assert.deepEqual(await readRows(box.memory), []);
+      assert.equal(fixture.requests.length, 0);
+      // A reply with a block goes the way it always went: the block is checked.
+      const checked = await stop(box, { session_id: "session-plain", last_assistant_message: `${GOOD_CONFIG}\nRisk: 2%\n` }, { url: fixture.url });
+      assert.equal(checked.stdout, "");
+      assert.equal(fixture.requests.length, 1);
+    });
+    await withScenario(BLOCK, async ({ box, fixture }) => {
+      const failing = await stop(box, { session_id: "session-plain-2", last_assistant_message: `${BAD_CONFIG}\nRisk: 2%\n` }, { url: fixture.url });
+      assert.ok(isFailClosed(failing), failing.reason);
+      assert.equal(isForgedOnly(failing), false);
+      assert.equal(failing.reason.includes("Option score not computed by the harness."), true);
+      assert.equal(/Risk: 2%/.test(failing.reason), false);
     });
   });
 });

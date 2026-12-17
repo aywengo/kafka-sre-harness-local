@@ -14,7 +14,9 @@
 // is already in the reply and no repair is pending. A pending repair is checked
 // again whenever the reply has something to check. A reply with nothing to
 // check is never logged as repaired, and one that still names the failing item
-// is blocked once more with a fixed quarantine.
+// is blocked once more with a fixed quarantine. A reply with nothing to check
+// that states a verifier verdict, a "safe to run" claim, or a Risk or Solves
+// score of its own is blocked until it is restated without it.
 
 import { createHash } from "node:crypto";
 import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
@@ -22,7 +24,8 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { appendAction } from "../src/memory.mjs";
 import { holdsCredential } from "../src/verifier.mjs";
-import { proposalsAreQuarantined, reviewVisibleText } from "../src/verifier-proposals.mjs";
+import { holdsCredentialFlag } from "../src/scrub.mjs";
+import { hasForgedClaim, proposalsAreQuarantined, reviewVisibleText } from "../src/verifier-proposals.mjs";
 import {
   freshRepairState,
   looksOpaque,
@@ -60,6 +63,8 @@ function stateFileFor(event) {
 }
 
 const closedState = () => ({ retries: 0, initialVerdict: null, closed: true, names: [] });
+
+const FORGED_ONLY = "Kafka SRE verifier: the reply has no command, config, or manifest that could be checked, and it states a verifier verdict, a \"safe to run\" claim, or a Risk or Solves score that the harness did not produce, so it is not verified advice. Restate it without a verifier verdict, without a \"safe to run\" claim, and without a Risk or Solves stamp.";
 
 // A missing, unreadable or malformed file is a closed turn with no retries.
 async function loadState(location) {
@@ -201,6 +206,34 @@ async function decide(event) {
   }
   const maxRetries = resolveMaxRetries();
   const reviewed = await reviewVisibleText(text, { annotatePass: false });
+
+  // Nothing to check, and the reply still carries a verifier stamp, a "safe to
+  // run" claim, or a Risk or Solves score of its own. That is not advice the
+  // harness checked, on a new turn and on a reply to a repair that left the
+  // block out. The turn is closed and settled once as fail-closed, and the stop
+  // is blocked until the reply is restated without the claim. A restated reply
+  // with no such claim is a continuation of a closed turn with nothing to
+  // check, which is let through below.
+  if (reviewed.checks.length === 0 && hasForgedClaim(text)) {
+    const settled = state.closed === true;
+    turn.state = { ...state, closed: true };
+    await saveState(location, turn.state);
+    if (!settled) {
+      await log(verificationRecord({
+        maxRetries: maxRetries ?? 0,
+        retries: state.retries,
+        initialVerdict: state.initialVerdict ?? "none",
+        finalVerdict: "none",
+        outcome: "fail-closed",
+      }));
+    }
+    // The scrubbed reply is shown back unless it holds a credential or an
+    // opaque token. Then only a fixed banner is.
+    const secret = holdsCredential(reviewed.text) || holdsCredentialFlag(reviewed.text) || looksOpaque(reviewed.text);
+    const shown = secret ? withheldRepairBanner(state.initialVerdict ?? "none") : reviewed.text;
+    return `${FORGED_ONLY} ${secret ? "The reply is not shown here because it held a credential or an opaque token." : "The reply with those claims rewritten:"}\n\n${shown}`;
+  }
+
   let step = nextRepairStep(reviewed.checks, state, maxRetries, { canSend: location !== null, text });
 
   if (step.action === "accept") {
