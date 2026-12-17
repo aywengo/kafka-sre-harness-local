@@ -275,8 +275,44 @@ test("the fallback reasons are a closed list, and every precise reason maps into
   // Every closed word is the word of at least one precise reason, or is raised where it happens.
   const reached = new Set(Object.values(FALLBACK_REASON_OF));
   assert.deepEqual(CLOSED.filter((word) => !reached.has(word)), ["probe-incomplete-batch"]);
-  assert.equal(Object.hasOwn(FALLBACK_REASON_OF, "not-asked-blocked"), false);
-  assert.equal(Object.hasOwn(FALLBACK_REASON_OF, "unknown-backend"), false);
+  // A refused option and a backend name that is not known sent nothing.
+  assert.equal(FALLBACK_REASON_OF["not-asked-blocked"], "probe-egress-refused");
+  assert.equal(FALLBACK_REASON_OF["unknown-backend"], "probe-egress-refused");
+});
+
+test("every reason word the scorer can give is in the frozen table, and the table holds no other", async () => {
+  // The words are read out of the two modules: each refusal("..."), fail("...") and reason: "...".
+  const raised = new Set();
+  const overrides = new Set();
+  for (const file of ["option-scorer.mjs", "option-calibration.mjs"]) {
+    const source = await readFile(path.join(root, "src", file), "utf8");
+    for (const match of source.matchAll(/\b(?:refusal|fail|failed)\(\s*"([a-z-]+)"(?:\s*,\s*"([a-z-]+)")?\s*\)/g)) {
+      raised.add(match[1]);
+      if (match[2]) overrides.add(match[2]);
+    }
+    for (const match of source.matchAll(/\breason:\s*"([a-z-]+)"/g)) raised.add(match[1]);
+    // The loader picks between two words in one call: failed(test ? "..." : "...").
+    for (const call of source.matchAll(/\bfailed\(([^;]*)\);/g)) {
+      for (const word of call[1].matchAll(/"([a-z]+(?:-[a-z]+)+)"/g)) raised.add(word[1]);
+    }
+  }
+  assert.ok(raised.size >= 20, `${raised.size} reason words were found`);
+  assert.deepEqual([...raised].sort(), Object.keys(FALLBACK_REASON_OF).sort());
+  // A closed word that is named where a failure is raised is one of the ten too.
+  assert.deepEqual([...overrides].sort(), ["probe-incomplete-batch", "probe-invalid-response"]);
+  for (const word of [...Object.values(FALLBACK_REASON_OF), ...overrides]) assert.ok(CLOSED.includes(word), word);
+  // No reason is passed in from a variable, which this reading of the source would miss.
+  for (const file of ["option-scorer.mjs"]) {
+    const source = await readFile(path.join(root, "src", file), "utf8");
+    const calls = [...source.matchAll(/\b(?:refusal|fail)\(([^)]*)\)/g)].map((match) => match[1].trim()).filter((args) => !args.startsWith('"'));
+    // The definitions, refusal(null) for no fallback, the calibration loader's reason, and
+    // refusal(failure(error), ...), which hands on a word that was raised or one of the three below.
+    assert.deepEqual([...new Set(calls)].sort(), ["failure(error", "loaded.reason", "null", "reason, fallback"]);
+    const failure = /function failure\(error\) \{([\s\S]*?)\n\}/.exec(source)[1];
+    const returned = [...failure.matchAll(/return "([a-z-]+)";/g)].map((match) => match[1]);
+    assert.deepEqual(returned, ["timeout", "backend-redirect", "backend-error"]);
+    for (const word of returned) assert.ok(Object.hasOwn(FALLBACK_REASON_OF, word), word);
+  }
 });
 
 // ---- 2. the calibration schema and the transform
@@ -1054,13 +1090,17 @@ test("an endpoint that is not this machine is refused before any request, as pro
     assert.deepEqual([score.backendUsed, score.reason, score.fallbackReason, asked.calls.length], [true, null, null, 7], baseUrl);
     assert.equal(asked.calls.every((call) => call.url === `${baseUrl}/chat/completions`), true);
   }
-  // Two reasons are not a fallback, and have no closed word.
+  // A refused option and a backend name that is not known send nothing either.
   const blocked = await scoreAskOption({ decisionAction: "deny", command: DELETE_POD }, {}, { backend: "local-logprobs", baseUrl: LOCAL, fetchImpl: stub.fetchImpl });
-  assert.deepEqual([blocked.reason, blocked.fallbackReason, blocked.riskPercent, blocked.solvesPercent], ["not-asked-blocked", null, 100, 0]);
+  assert.deepEqual([blocked.reason, blocked.fallbackReason, blocked.riskPercent, blocked.solvesPercent], ["not-asked-blocked", "probe-egress-refused", 100, 0]);
   const unknown = await scoreAskOption(option, {}, { backend: "something-else", baseUrl: LOCAL, fetchImpl: stub.fetchImpl });
-  assert.deepEqual([unknown.reason, unknown.fallbackReason], ["unknown-backend", null]);
+  assert.deepEqual([unknown.reason, unknown.fallbackReason], ["unknown-backend", "probe-egress-refused"]);
+  assert.equal(stub.calls.length, 0);
+  // With no fallback there is no reason of either kind: the rules alone, also for a refused option.
   const rules = await scoreAskOption(option);
   assert.deepEqual([rules.reason, rules.fallbackReason], [null, null]);
+  const refusedByRules = await scoreAskOption({ decisionAction: "deny", command: DELETE_POD });
+  assert.deepEqual([refusedByRules.reason, refusedByRules.fallbackReason], [null, null]);
 });
 
 // ---- 8. diagnostics: the server's own cache count, and latency from a clock
@@ -1341,8 +1381,13 @@ test("the floors and ceilings hold after the probes are put together, on every b
       assert.ok(score.riskPercent >= rules.floorPercent && score.floorPercent === rules.floorPercent, label);
       assert.ok(score.solvesPercent <= rules.ceilingPercent && score.ceilingPercent === rules.ceilingPercent, label);
       // The path is the one it says it is: a model really answered, or the named fallback happened.
+      // The two reasons go together: null with no fallback, one of the ten words with one.
+      assert.equal(score.reason === null, score.fallbackReason === null, label);
+      if (score.fallbackReason !== null) assert.ok(CLOSED.includes(score.fallbackReason), label);
+      assert.equal(typeof score.reason === "string" ? Object.hasOwn(FALLBACK_REASON_OF, score.reason) : score.reason === null, true, label);
       if (rules.hardBlocked) {
-        assert.deepEqual([score.backendUsed, score.fallbackReason], [false, null], label);
+        // A refused option asks no model: with a model backend named, nothing was sent.
+        assert.deepEqual([score.backendUsed, score.fallbackReason], [false, settings.backend === "deterministic" ? null : "probe-egress-refused"], label);
       } else {
         assert.equal(score.backendUsed, answers, label);
         assert.equal(score.fallbackReason, fallback, label);

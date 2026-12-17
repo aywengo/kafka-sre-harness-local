@@ -82,11 +82,13 @@ export { FALLBACK_REASONS };
 // failure that has no precise word of its own (a body that is not JSON, an answer with some of
 // the ids missing) names its closed word where it is raised.
 //
-// Two reasons have no closed word, because they are not a fallback of a model backend:
-// `not-asked-blocked` (a refused option is scored from its word alone) and `unknown-backend`
-// (no model backend was named). `fallbackReason` is null for them, as it is when a backend
-// answered and when the backend is "deterministic".
+// `fallbackReason` is null exactly when `reason` is: a backend answered, or the backend is
+// "deterministic". Every other score has one of the ten words. A refused option that a model
+// backend was not asked about (`not-asked-blocked`) and a backend name that is not known
+// (`unknown-backend`) sent nothing, so both are `probe-egress-refused`.
 export const FALLBACK_REASON_OF = Object.freeze({
+  "not-asked-blocked": "probe-egress-refused",
+  "unknown-backend": "probe-egress-refused",
   "calibration-file-missing": "calibration-file-missing",
   "calibration-file-unreadable": "calibration-file-unreadable",
   "calibration-file-too-large": "calibration-file-too-large",
@@ -107,6 +109,9 @@ export const FALLBACK_REASON_OF = Object.freeze({
   "missing-scores": "probe-invalid-response",
   "invalid-backend-score": "probe-invalid-response",
 });
+// What a reason that is not in the table would get. No reason of this module is: a test reads
+// every reason word out of this file and looks it up.
+const UNMAPPED_FALLBACK = "probe-network-error";
 
 const BLOCKED_WORDS = new Set(["deny", "block", "redirect"]);
 const READ_KINDS = new Set(["read", "diagnose", "diagnostic"]);
@@ -778,10 +783,13 @@ export function sharedProbePrefix(subject, model = "local") {
   return body.slice(0, body.lastIndexOf(lead) + lead.length);
 }
 
-// A backend that was not used: the precise reason, and its closed word (null when it has none).
+// A backend that was not used: the precise reason and its closed word. The closed word is null
+// only when the reason is: with no reason there was no fallback. A reason always has one, from
+// where it was raised or from the table, and a word that is in neither is a network error.
 function refusal(reason, fallback) {
-  const closed = fallback ?? (reason === null ? null : FALLBACK_REASON_OF[reason] ?? null);
-  return { used: false, reason, fallbackReason: FALLBACK_REASONS.includes(closed) ? closed : null, risk: null, solves: null };
+  if (reason === null) return { used: false, reason: null, fallbackReason: null, risk: null, solves: null };
+  const closed = FALLBACK_REASONS.includes(fallback) ? fallback : Object.hasOwn(FALLBACK_REASON_OF, reason) ? FALLBACK_REASON_OF[reason] : UNMAPPED_FALLBACK;
+  return { used: false, reason, fallbackReason: closed, risk: null, solves: null };
 }
 
 function failure(error) {

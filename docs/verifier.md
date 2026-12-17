@@ -359,7 +359,7 @@ Two kinds of failure are told apart:
 
 A score says why a model backend was not used in two fields. `reason` is the precise word it always was (`timeout`, `backend-redirect`, `refused-private`, and so on). `fallbackReason` is one word from a closed list of ten:
 
-| `fallbackReason` | When | `reason` |
+| `fallbackReason` | When | `reason` (unchanged words) |
 | --- | --- | --- |
 | `calibration-file-missing` | The calibration file is not there | the same word |
 | `calibration-file-unreadable` | It is a symlink, a directory, a FIFO, or cannot be opened or read | the same word |
@@ -368,11 +368,11 @@ A score says why a model backend was not used in two fields. `reason` is the pre
 | `probe-timeout` | A request outlived `timeoutMs` | `timeout` |
 | `probe-network-error` | A request failed, or there is no `fetch` | `backend-error`, `no-fetch` |
 | `probe-redirect-refused` | A reply was a 3xx or said it was redirected | `backend-redirect` |
-| `probe-egress-refused` | The request was refused before it was sent | `non-loopback-refused`, `remote-not-allowed`, `refused-private`, `refused-sandbox`, `refused-credential`, `missing-api-key`, `no-base-url` |
+| `probe-egress-refused` | The request was refused before it was sent | `non-loopback-refused`, `remote-not-allowed`, `refused-private`, `refused-sandbox`, `refused-credential`, `missing-api-key`, `no-base-url`, `not-asked-blocked`, `unknown-backend` |
 | `probe-invalid-response` | A status that is not 2xx, a body that is not JSON, no Yes or No logprob, or a probability that is not a finite number from 0 to 1 | `backend-http-error`, `backend-error`, `missing-logprobs`, `missing-scores`, `invalid-backend-score` |
 | `probe-incomplete-batch` | A reply held some of the probe ids and not all of them | `missing-logprobs`, `missing-scores` |
 
-`fallbackReason` is `null` when a backend answered, when the backend is `deterministic`, for a refused option (`reason` is `not-asked-blocked`: it is scored from its word alone) and for a backend name that is not known (`unknown-backend`). On every one of these paths, and when a backend answered with or without a calibration, the same bounds are applied last: a change with no required check is at most 50% on Solves, a change aimed at another subsystem at most 15% with a model and 10% by the rules, a change a decision fences or whose decisions could not all be read at least 65% on Risk and at most 15% on Solves, a refused option 100% and 0%, and a read 0% on Risk with its `INFO GAIN` number kept apart (`infoGainPercent`, with `literalSolvesPercent` 0, because a read resolves nothing by itself). One table in `tests/option-calibration.test.mjs` runs nine such cases over eighteen paths: 162 checks.
+The two fields go together. `fallbackReason` is `null` exactly when `reason` is `null`: a backend answered, or the backend is `deterministic`. Every other score carries one of the ten words. The table that ties them is `FALLBACK_REASON_OF` in `src/option-scorer.mjs`. It is frozen, and a test reads every reason word out of the source and looks it up, so a new reason cannot be added without its closed word. A refused option that a model backend was not asked about (`not-asked-blocked`) and a backend name that is not known (`unknown-backend`) sent nothing, so both are `probe-egress-refused`. On every one of these paths, and when a backend answered with or without a calibration, the same bounds are applied last: a change with no required check is at most 50% on Solves, a change aimed at another subsystem at most 15% with a model and 10% by the rules, a change a decision fences or whose decisions could not all be read at least 65% on Risk and at most 15% on Solves, a refused option 100% and 0%, and a read 0% on Risk with its `INFO GAIN` number kept apart (`infoGainPercent`, with `literalSolvesPercent` 0, because a read resolves nothing by itself). One table in `tests/option-calibration.test.mjs` runs nine such cases over eighteen paths: 162 checks.
 
 ### The calibration script
 
