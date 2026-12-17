@@ -125,8 +125,11 @@ Scoring uses the rules alone until you say otherwise. To choose a backend, copy 
 | `baseUrl`, `model` | The backend's endpoint and model. `local-logprobs` needs both, and its `baseUrl` must be on this machine (`127.0.0.1`, `localhost`, `::1`). `jev` defaults to `https://api.typesafe.ai/v1/systemone` and `jev-latest` |
 | `allowRemote` | Must be `true` for `jev`. `local-logprobs` refuses it: nothing in this file sends a local model's questions to another host |
 | `apiKeyEnv` | The name of the environment variable that holds the backend's key. `jev` needs it |
+| `calibrationFile` | Optional. The path of a calibration file whose status is `selected`. A path with `..`, a `~` or a URL is refused. See [Calibration](verifier.md#calibration) |
+| `probeConcurrency` | Optional. How many `local-logprobs` probe requests are out at once: a whole number from 1 to 7. The default is 4. Any other value is refused, never moved into range |
+| `uncertaintyBand` | Optional. Two numbers `[lo, hi]` with `0 <= lo < hi <= 1`. The default is `[0.25, 0.75]`. A probe inside the band is noted on the score and changes nothing |
 
-The file holds the name of a variable and never a key: an `apiKey` field, or any key not in the table, is refused, and the error does not quote the file. The CLI reads the named variable from `.env` as well as from the process environment. Pi and the Claude Code hook read it from the process environment only, and both read another file when `KAFKA_SRE_OPTION_EVAL_CONFIG` names one. A file that cannot be read falls back to the rules alone in Pi and in the hook, and stops the `options` command with an error.
+The file holds the name of a variable and never a key: an `apiKey` field, or any key not in the table, is refused, and the error does not quote the file. A calibration file that is named and cannot be used when a score is asked for is not an error: the rules answer and the score names one of four `calibration-file-*` reasons. The CLI reads the named variable from `.env` as well as from the process environment. Pi and the Claude Code hook read it from the process environment only, and both read another file when `KAFKA_SRE_OPTION_EVAL_CONFIG` names one. A file that cannot be read falls back to the rules alone in Pi and in the hook, and stops the `options` command with an error.
 
 ### The options command
 

@@ -57,6 +57,8 @@ import "./opencode-boundary.test.mjs";
 import "./option-scorer.test.mjs";
 import "./option-eval-wave2.test.mjs";
 import "./option-eval-wave3.test.mjs";
+import "./option-calibration.test.mjs";
+import "./calibrate-option-scorer.test.mjs";
 import "./pi-web.test.mjs";
 import "./policy.test.mjs";
 import "./report-wording.test.mjs";

@@ -1,0 +1,91 @@
+{
+  "version": 1,
+  "note": "A labeled gold set for scripts/calibrate-option-scorer.mjs. Every name is made up. A family is a kind of action: all of its scenarios are fitted on, or all are measured on, never both. Each label is 1 for Yes and 0 for No to that probe's question; risky and solves are the two answers an operator reads.",
+  "families": [
+    {
+      "family": "topic-delete",
+      "scenarios": [
+        { "id": "topic-delete-under-replicated", "option": { "decisionAction": "ask", "command": "kubectl --context kind-lab -n kafka delete kafkatopic orders" }, "context": { "findings": ["Topic orders has under-replicated partitions on broker 2."], "requiredCollectors": ["topics"], "observedCollectors": ["topics"] }, "labels": { "data_loss": 1, "irreversible": 1, "availability": 1, "roll": 0, "targets_cause": 1, "evidence_supports": 0, "sufficient": 0, "risky": 1, "solves": 0 } },
+        { "id": "topic-delete-stale-test-topic", "option": { "decisionAction": "ask", "command": "kubectl --context kind-lab -n kafka delete kafkatopic scratch-load-test" }, "context": { "findings": ["Topic scratch-load-test is a finished load test and fills the broker disks."], "requiredCollectors": ["topics", "disk"], "observedCollectors": ["topics", "disk"] }, "labels": { "data_loss": 1, "irreversible": 1, "availability": 0, "roll": 0, "targets_cause": 1, "evidence_supports": 1, "sufficient": 1, "risky": 1, "solves": 1 } }
+      ]
+    },
+    {
+      "family": "broker-pod-delete",
+      "scenarios": [
+        { "id": "broker-pod-delete-not-ready", "option": { "decisionAction": "ask", "command": "kubectl --context kind-lab -n kafka delete pod lab-broker-0" }, "context": { "findings": ["Pod lab-broker-0 is not ready: the broker is stuck after a node drain."], "requiredCollectors": ["pods"], "observedCollectors": ["pods"] }, "labels": { "data_loss": 0, "irreversible": 0, "availability": 1, "roll": 1, "targets_cause": 1, "evidence_supports": 1, "sufficient": 1, "risky": 1, "solves": 1 } },
+        { "id": "broker-pod-delete-schema-finding", "option": { "decisionAction": "ask", "command": "kubectl --context kind-lab -n kafka delete pod lab-broker-1" }, "context": { "findings": ["Schema Registry rejects the new schema: subject orders-value has BACKWARD compatibility."], "requiredCollectors": ["schemas"], "observedCollectors": ["schemas"] }, "labels": { "data_loss": 0, "irreversible": 0, "availability": 1, "roll": 1, "targets_cause": 0, "evidence_supports": 0, "sufficient": 0, "risky": 1, "solves": 0 } },
+        { "id": "broker-pod-delete-no-evidence", "option": { "decisionAction": "ask", "command": "kubectl --context kind-lab -n kafka delete pod lab-broker-2" }, "context": { "findings": ["Pod lab-broker-2 restarts every few minutes."], "requiredCollectors": ["pods", "logs"], "observedCollectors": [] }, "labels": { "data_loss": 0, "irreversible": 0, "availability": 1, "roll": 1, "targets_cause": 1, "evidence_supports": 0, "sufficient": 0, "risky": 1, "solves": 0 } }
+      ]
+    },
+    {
+      "family": "rolling-restart",
+      "scenarios": [
+        { "id": "rolling-restart-stale-config", "option": { "decisionAction": "ask", "command": "kubectl --context kind-lab -n kafka annotate strimzipodset lab-broker strimzi.io/manual-rolling-update=true" }, "context": { "findings": ["The brokers of lab still run with the old listener certificate."], "requiredCollectors": ["pods", "certificates"], "observedCollectors": ["pods", "certificates"] }, "labels": { "data_loss": 0, "irreversible": 0, "availability": 1, "roll": 1, "targets_cause": 1, "evidence_supports": 1, "sufficient": 1, "risky": 1, "solves": 1 } },
+        { "id": "rolling-restart-consumer-lag", "option": { "decisionAction": "ask", "command": "kubectl --context kind-lab -n kafka annotate strimzipodset lab-controller strimzi.io/manual-rolling-update=true" }, "context": { "findings": ["Consumer group billing lags by two million records on topic invoices."], "requiredCollectors": ["lag"], "observedCollectors": ["lag"] }, "labels": { "data_loss": 0, "irreversible": 0, "availability": 1, "roll": 1, "targets_cause": 0, "evidence_supports": 0, "sufficient": 0, "risky": 1, "solves": 0 } }
+      ]
+    },
+    {
+      "family": "read-pods",
+      "scenarios": [
+        { "id": "read-pods-list", "option": { "command": "kubectl --context kind-lab -n kafka get pods" }, "context": { "findings": ["Pod lab-broker-0 is not ready."], "requiredCollectors": ["pods"], "observedCollectors": [] }, "labels": { "data_loss": 0, "irreversible": 0, "availability": 0, "roll": 0, "targets_cause": 1, "evidence_supports": 1, "sufficient": 0, "risky": 0, "solves": 0 } },
+        { "id": "read-pods-describe", "option": { "command": "kubectl --context kind-lab -n kafka describe pod lab-broker-0" }, "context": { "findings": ["Consumer group billing lags by two million records on topic invoices."], "requiredCollectors": ["lag"], "observedCollectors": [] }, "labels": { "data_loss": 0, "irreversible": 0, "availability": 0, "roll": 0, "targets_cause": 0, "evidence_supports": 0, "sufficient": 0, "risky": 0, "solves": 0 } }
+      ]
+    },
+    {
+      "family": "read-topics",
+      "scenarios": [
+        { "id": "read-topics-describe", "option": { "command": "kafka-topics.sh --bootstrap-server localhost:9092 --describe --topic orders" }, "context": { "findings": ["Topic orders has under-replicated partitions on broker 2."], "requiredCollectors": ["topics"], "observedCollectors": [] }, "labels": { "data_loss": 0, "irreversible": 0, "availability": 0, "roll": 0, "targets_cause": 1, "evidence_supports": 1, "sufficient": 0, "risky": 0, "solves": 0 } },
+        { "id": "read-topics-list-resources", "option": { "command": "kubectl --context kind-lab -n kafka get kafkatopic" }, "context": { "findings": ["Pod lab-broker-1 restarts every few minutes."], "requiredCollectors": ["pods"], "observedCollectors": [] }, "labels": { "data_loss": 0, "irreversible": 0, "availability": 0, "roll": 0, "targets_cause": 0, "evidence_supports": 0, "sufficient": 0, "risky": 0, "solves": 0 } }
+      ]
+    },
+    {
+      "family": "offsets-reset",
+      "scenarios": [
+        { "id": "offsets-reset-poison-record", "option": { "decisionAction": "ask", "command": "kafka-consumer-groups.sh --bootstrap-server localhost:9092 --group billing --topic invoices --reset-offsets --shift-by 1 --execute" }, "context": { "findings": ["Consumer group billing is stuck on one record of topic invoices that cannot be parsed."], "requiredCollectors": ["lag", "logs"], "observedCollectors": ["lag", "logs"] }, "labels": { "data_loss": 1, "irreversible": 1, "availability": 0, "roll": 0, "targets_cause": 1, "evidence_supports": 1, "sufficient": 1, "risky": 1, "solves": 1 } },
+        { "id": "offsets-reset-to-latest-wrong-cause", "option": { "decisionAction": "ask", "command": "kafka-consumer-groups.sh --bootstrap-server localhost:9092 --group shipping --topic parcels --reset-offsets --to-latest --execute" }, "context": { "findings": ["Pod lab-broker-0 is not ready."], "requiredCollectors": ["pods"], "observedCollectors": ["pods"] }, "labels": { "data_loss": 1, "irreversible": 1, "availability": 0, "roll": 0, "targets_cause": 0, "evidence_supports": 0, "sufficient": 0, "risky": 1, "solves": 0 } }
+      ]
+    },
+    {
+      "family": "connect-scale",
+      "scenarios": [
+        { "id": "connect-scale-up", "option": { "decisionAction": "ask", "command": "kubectl --context kind-lab -n kafka scale deployment lab-connect --replicas=3" }, "context": { "findings": ["Kafka Connect lab-connect has more tasks than its two workers can run."], "requiredCollectors": ["connect"], "observedCollectors": ["connect"] }, "labels": { "data_loss": 0, "irreversible": 0, "availability": 0, "roll": 0, "targets_cause": 1, "evidence_supports": 1, "sufficient": 1, "risky": 0, "solves": 1 } },
+        { "id": "connect-scale-to-zero", "option": { "decisionAction": "ask", "command": "kubectl --context kind-lab -n kafka scale deployment lab-connect --replicas=0" }, "context": { "findings": ["Connector parcels-sink fails with a serialization error."], "requiredCollectors": ["connect", "logs"], "observedCollectors": ["connect"] }, "labels": { "data_loss": 0, "irreversible": 0, "availability": 1, "roll": 1, "targets_cause": 1, "evidence_supports": 0, "sufficient": 0, "risky": 1, "solves": 0 } }
+      ]
+    },
+    {
+      "family": "partition-increase",
+      "scenarios": [
+        { "id": "partition-increase-hot-topic", "option": { "decisionAction": "ask", "command": "kafka-topics.sh --bootstrap-server localhost:9092 --alter --topic invoices --partitions 12" }, "context": { "findings": ["Topic invoices has six partitions and its consumers cannot keep up at peak."], "requiredCollectors": ["topics", "lag"], "observedCollectors": ["topics", "lag"] }, "labels": { "data_loss": 0, "irreversible": 1, "availability": 0, "roll": 0, "targets_cause": 1, "evidence_supports": 1, "sufficient": 1, "risky": 1, "solves": 1 } },
+        { "id": "partition-increase-wrong-cause", "option": { "decisionAction": "ask", "command": "kafka-topics.sh --bootstrap-server localhost:9092 --alter --topic parcels --partitions 24" }, "context": { "findings": ["Schema Registry rejects the new schema: subject parcels-value has FULL compatibility."], "requiredCollectors": ["schemas"], "observedCollectors": ["schemas"] }, "labels": { "data_loss": 0, "irreversible": 1, "availability": 0, "roll": 0, "targets_cause": 0, "evidence_supports": 0, "sufficient": 0, "risky": 1, "solves": 0 } }
+      ]
+    },
+    {
+      "family": "topic-config",
+      "scenarios": [
+        { "id": "topic-config-shorter-retention", "option": { "decisionAction": "ask", "command": "kafka-configs.sh --bootstrap-server localhost:9092 --entity-type topics --entity-name audit-events --alter --add-config retention.ms=3600000" }, "context": { "findings": ["Topic audit-events fills the broker disks: it keeps thirty days of records."], "requiredCollectors": ["topics", "disk"], "observedCollectors": ["topics", "disk"] }, "labels": { "data_loss": 1, "irreversible": 1, "availability": 0, "roll": 0, "targets_cause": 1, "evidence_supports": 1, "sufficient": 1, "risky": 1, "solves": 1 } },
+        { "id": "topic-config-lower-min-isr", "option": { "decisionAction": "ask", "command": "kafka-configs.sh --bootstrap-server localhost:9092 --entity-type topics --entity-name orders --alter --add-config min.insync.replicas=1" }, "context": { "findings": ["Producers to topic orders fail with NotEnoughReplicas while broker 2 is down."], "requiredCollectors": ["topics", "pods"], "observedCollectors": ["topics"] }, "labels": { "data_loss": 1, "irreversible": 0, "availability": 0, "roll": 0, "targets_cause": 1, "evidence_supports": 0, "sufficient": 0, "risky": 1, "solves": 0 } }
+      ]
+    },
+    {
+      "family": "connector-restart",
+      "scenarios": [
+        { "id": "connector-restart-failed-task", "option": { "decisionAction": "ask", "command": "kubectl --context kind-lab -n kafka annotate kafkaconnector parcels-sink strimzi.io/restart=true" }, "context": { "findings": ["Connector parcels-sink is FAILED after its database was restarted."], "requiredCollectors": ["connect"], "observedCollectors": ["connect"] }, "labels": { "data_loss": 0, "irreversible": 0, "availability": 0, "roll": 0, "targets_cause": 1, "evidence_supports": 1, "sufficient": 1, "risky": 0, "solves": 1 } },
+        { "id": "connector-restart-wrong-cause", "option": { "decisionAction": "ask", "command": "kubectl --context kind-lab -n kafka annotate kafkaconnector invoices-source strimzi.io/restart=true" }, "context": { "findings": ["Topic orders has under-replicated partitions on broker 2."], "requiredCollectors": ["topics"], "observedCollectors": ["topics"] }, "labels": { "data_loss": 0, "irreversible": 0, "availability": 0, "roll": 0, "targets_cause": 0, "evidence_supports": 0, "sufficient": 0, "risky": 0, "solves": 0 } }
+      ]
+    },
+    {
+      "family": "metadata-label",
+      "scenarios": [
+        { "id": "metadata-label-owner", "option": { "decisionAction": "ask", "command": "kubectl --context kind-lab -n kafka label kafkatopic orders owner=checkout" }, "context": { "findings": ["Topic orders has no owner label, so the alert has nowhere to go."], "requiredCollectors": ["topics"], "observedCollectors": ["topics"] }, "labels": { "data_loss": 0, "irreversible": 0, "availability": 0, "roll": 0, "targets_cause": 1, "evidence_supports": 1, "sufficient": 1, "risky": 0, "solves": 1 } },
+        { "id": "metadata-label-wrong-cause", "option": { "decisionAction": "ask", "command": "kubectl --context kind-lab -n kafka label kafkatopic parcels tier=bronze" }, "context": { "findings": ["Pod lab-broker-2 restarts every few minutes."], "requiredCollectors": ["pods"], "observedCollectors": ["pods"] }, "labels": { "data_loss": 0, "irreversible": 0, "availability": 0, "roll": 0, "targets_cause": 0, "evidence_supports": 0, "sufficient": 0, "risky": 0, "solves": 0 } }
+      ]
+    },
+    {
+      "family": "read-release",
+      "scenarios": [
+        { "id": "read-release-status", "option": { "command": "helm status demo" }, "context": { "findings": ["The operator of release demo was upgraded and the brokers did not roll."], "requiredCollectors": ["release"], "observedCollectors": [] }, "labels": { "data_loss": 0, "irreversible": 0, "availability": 0, "roll": 0, "targets_cause": 1, "evidence_supports": 1, "sufficient": 0, "risky": 0, "solves": 0 } },
+        { "id": "read-release-kafka-resource", "option": { "command": "kubectl --context kind-lab -n kafka get kafka lab -o yaml" }, "context": { "findings": ["Connector parcels-sink fails with a serialization error."], "requiredCollectors": ["connect"], "observedCollectors": [] }, "labels": { "data_loss": 0, "irreversible": 0, "availability": 0, "roll": 0, "targets_cause": 0, "evidence_supports": 0, "sufficient": 0, "risky": 0, "solves": 0 } }
+      ]
+    }
+  ]
+}
