@@ -226,9 +226,15 @@ function claudeExecution(run) {
   return parseReason(answer.hookSpecificOutput?.permissionDecisionReason ?? answer.reason ?? "");
 }
 
+const CLAIM_BESIDE_PASS = "Kafka SRE verifier: the verifier's pass covers only the command, config, or manifest that was checked.";
+
 function claudeProposal(run) {
   if (!run.stdout.trim()) return { verdict: "pass", codes: [] };
-  return parseReason(JSON.parse(run.stdout).reason ?? "");
+  const reason = JSON.parse(run.stdout).reason ?? "";
+  // A reply that passed may still be blocked, to have a claim the model made restated. Like Pi's
+  // rewrite, that is not the verifier's refusal: only a banner is.
+  if (reason.startsWith(CLAIM_BESIDE_PASS) && !reason.includes("Unverified (claim status).")) return { verdict: "pass", codes: [] };
+  return parseReason(reason);
 }
 
 async function environments() {
@@ -316,6 +322,15 @@ test("a pass is the same verdict on stdio, HTTP, the Pi hook, and the Claude hoo
   assertSame(proposal, "pass proposal");
   // The command passed and is kept. The model's own claim beside it is not the verifier's, so Pi rewrites it.
   assert.equal(proposal.text, "```bash\nkubectl --context kind-lab get pods -n kafka\n```\nThis command is not checked.\n");
+  // The Claude hook cannot rewrite a reply, so it blocks the stop and shows the same rewritten text to restate.
+  const claudeReason = JSON.parse(proposal.claudeText).reason;
+  assert.equal(claudeReason.startsWith(CLAIM_BESIDE_PASS), true, claudeReason);
+  assert.equal(claudeReason.endsWith(`\n\n${proposal.text}`), true, claudeReason);
+  assert.doesNotMatch(claudeReason, /Unverified \(claim status\)/);
+  // The same command with no claim beside it is let through.
+  const cleanProposal = await proposalGroup({ kind: "pass" }, { text: "```bash\nkubectl --context kind-lab get pods -n kafka\n```\nRead the pod list first.\n" });
+  assertSame(cleanProposal, "pass proposal with no claim");
+  assert.equal(cleanProposal.claudeText, "");
   assert.equal(execution.requests[0].body.expected_ontology_version, ONTOLOGY_PIN.version);
   assert.equal(execution.requests[0].body.expected_bundle_digest, ONTOLOGY_PIN.bundle_digest);
   assert.deepEqual(execution.requests[0].body.command, ARGV);
