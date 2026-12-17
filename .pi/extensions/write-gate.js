@@ -4,7 +4,7 @@ import { fileURLToPath } from "node:url";
 import { decisionFields, failedReviewFields, hashRequest, hashToolCall, recordAudit, resolveAuditDir, reviewFields, serviceFields } from "../../src/audit.mjs";
 import { DIAGNOSTIC_PLAN_TAG, executeDiagnosticPlan, extractDiagnosticPlan, formatDiagnosticReceipts } from "../../src/diagnostic-plan.mjs";
 import { enforceShell, enforceTool, listEnvironments } from "../../src/environments.mjs";
-import { verifyGatedCommand } from "../../src/verifier-execution.mjs";
+import { reviewRefuses, verifyGatedCommand } from "../../src/verifier-execution.mjs";
 import { appendAction } from "../../src/memory.mjs";
 import { appendSessionTrace, resolveMemoryDir, resolveTraceDir, traceEnvironmentFor } from "../../src/memory-traces.mjs";
 import { optionEvalFields, recordOptionEval } from "../../src/option-eval-trace.mjs";
@@ -334,7 +334,9 @@ export default function writeGate(pi, options = {}) {
     } catch {
       return { ...gated, failed: true, decision: { ...decision, action: "block", reason: "Verifier verdict block. Claim status unverified. Violation codes: ksre:violation-category/verifier-failure. Rules: verifier:rule/evaluation-error. Failure mode malformed-reply." } };
     }
-    if (!result?.checked || result.execute) return { ...gated, review: result ?? null };
+    // repair, block and escalate all stop the call. escalate (every deterministic
+    // precondition passed, a person must approve) is never run from here.
+    if (!reviewRefuses(result)) return { ...gated, review: result ?? null };
     return { ...gated, review: result, decision: { ...decision, action: "block", reason: result.reason } };
   }
 

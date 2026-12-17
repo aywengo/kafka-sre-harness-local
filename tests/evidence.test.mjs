@@ -502,13 +502,15 @@ test("a diagnose file takes an abstention away only while its receipt hashes and
 });
 
 test("a stale service is named as stale, and the report does not say the verifier was unreachable", async () => {
-  const release = await startFixture({ kind: "stale", pin_status: "release", release_tag: "v0.3.9" });
+  // The pin is an unreleased commit, so a service that says it is a release of the same commit
+  // and digest is the stale one, whichever 0.4.x tag it names.
+  const release = await startFixture({ kind: "stale", release_tag: "v0.4.9" });
   const unreleased = await startFixture({ kind: "stale" });
   try {
     for (const fixture of [release, unreleased]) {
       const report = await runCite({ symptom: SYMPTOM }, fixture);
       const notes = section(report.markdown, "Not checked");
-      assert.match(notes, /The verifier that answered is not the pinned release\. Restart with the configured verifier\./);
+      assert.match(notes, /The verifier that answered is not the configured pin\. Restart with the configured verifier\./);
       assert.doesNotMatch(notes, /did not answer on loopback/);
       assert.equal(report.cited.length, 0);
       assert.equal(report.evidenceAudit.service.stale, true);

@@ -6,7 +6,7 @@
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { gateToolCall } from "../src/gate-hook.mjs";
-import { verifyGatedCommand } from "../src/verifier-execution.mjs";
+import { reviewRefuses, verifyGatedCommand } from "../src/verifier-execution.mjs";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 
@@ -247,8 +247,10 @@ try {
   if ((result.action === "allow" || result.action === "ask") && typeof event.tool_input?.command === "string") {
     try {
       review = await verifyGatedCommand(event.tool_input.command, { gateContext: "tool-execution" });
-      if (review.service?.stale) process.stderr.write("verifier: the service that answered is not the pinned release\n");
-      if (review.checked && !review.execute) result = { action: "block", reason: review.reason, verifier: true };
+      if (review.service?.stale) process.stderr.write("verifier: the service that answered is not the configured pin\n");
+      // repair, block and escalate all stop the call. escalate (every deterministic
+      // precondition passed, a person must approve) is never run from here.
+      if (reviewRefuses(review)) result = { action: "block", reason: review.reason, verifier: true };
     } catch {
       verifierFailed = true;
       result = {

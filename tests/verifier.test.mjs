@@ -14,7 +14,7 @@ import { summarizeWithRepair } from "../src/llm.mjs";
 import { canRetry, isRetryableCheck, looksOpaque, repairFeedback } from "../src/verifier-repair.mjs";
 import { applyVerifierToReport,proposalsAreQuarantined, reviewVisibleText } from "../src/verifier-proposals.mjs";
 import { ONTOLOGY_PIN, isOntologyLine } from "../src/ontology-pin.mjs";
-import { VERIFIER_COMMIT, VERIFIER_TOOLS, callVerifier, failClosed, formatVerifierReason, holdsCredential, passEnvelope, permitsExecution, relativeSourcePath } from "../src/verifier.mjs";
+import { VERIFIER_COMMIT, VERIFIER_TOOLS, callVerifier, failClosed, formatVerifierReason, holdsCredential, passEnvelope, permitsExecution, pinProblem, relativeSourcePath, serviceIdentity, settleReply } from "../src/verifier.mjs";
 import { classifyTool } from "../src/policy.mjs";
 import { lookupDetails, lookupRecord, riskEnvelope, startFixture } from "./verifier-fixture.mjs";
 
@@ -64,18 +64,119 @@ test("a refused connection says the verifier could not be reached, and a timeout
   }
 });
 
-test("the ontology pin is the published v0.3.0 release", () => {
+test("the ontology pin is the unreleased 0.4.0 commit", () => {
   assert.deepEqual(ONTOLOGY_PIN, {
     package: "ksre",
     repository: "https://github.com/aywengo/kafka-sre-ontology",
-    version: "0.3.0",
-    git_commit: "a0c74966ec2e931f410a045b2c2f9f63d95a94c8",
-    release_tag: "v0.3.0",
-    bundle_digest: "sha256:5fb38c3104aa19e13382ae2af10bc25f3cc06dfbc8562e3ac277d0a18829242a",
-    pin_status: "release",
+    version: "0.4.0",
+    git_commit: "97b7c5fec8ea7598efd30608c633089a6e914057",
+    release_tag: null,
+    bundle_digest: "sha256:df2764d9596b00a80bcd1347d3dcd929ff0ae953e5c356889e0a408fcee91232",
+    pin_status: "unreleased-commit",
   });
-  assert.equal(isOntologyLine("0.3.0"), true);
-  assert.equal(isOntologyLine("0.4.0"), false);
+  assert.equal(VERIFIER_COMMIT, "9e03b0069d5fb3f791147c8a3d3d2d2713949e93");
+  for (const line of ["0.4.0", "0.4.1", "0.4.27"]) assert.equal(isOntologyLine(line), true, line);
+  for (const line of ["0.3.0", "0.3.9", "0.2.0", "0.5.0", "0.40.0", "0.4", "0.4.x", "v0.4.0", "0.4.0 ", "10.4.0", "", null, undefined, 0.4]) {
+    assert.equal(isOntologyLine(line), false, String(line));
+  }
+});
+
+test("the identity handshake reads an unreleased pin and a release pin the same way", () => {
+  const unreleased = { ...ONTOLOGY_PIN };
+  const released = { ...ONTOLOGY_PIN, pin_status: "release", release_tag: "v0.4.0" };
+  // The configured pin: an unreleased commit, with release_tag present and null.
+  assert.equal(pinProblem(unreleased), null);
+  assert.deepEqual(serviceIdentity(unreleased), { pin_status: "unreleased-commit", release_tag: null, stale: false });
+  // The same commit and digest answered as a release: well formed, and not the configured one.
+  assert.equal(pinProblem(released), "stale");
+  assert.deepEqual(serviceIdentity(released), { pin_status: "release", release_tag: "v0.4.0", stale: true });
+  // When the pin is the release, the two swap.
+  assert.equal(pinProblem(released, released), null);
+  assert.deepEqual(serviceIdentity(released, released), { pin_status: "release", release_tag: "v0.4.0", stale: false });
+  assert.equal(pinProblem(unreleased, released), "stale");
+  assert.equal(serviceIdentity(unreleased, released).stale, true);
+  assert.equal(pinProblem({ ...released, release_tag: "v0.4.1" }, released), "stale");
+
+  // An identity that is not well formed is never accepted under either pin.
+  const { release_tag: _dropped, ...noTag } = unreleased;
+  const bad = [
+    noTag,
+    { ...unreleased, release_tag: "v0.4.0" },
+    { ...unreleased, release_tag: "" },
+    { ...released, release_tag: null },
+    { ...released, release_tag: "v0.3.0" },
+    { ...released, release_tag: "0.4.0" },
+    { ...unreleased, pin_status: "dev" },
+    { ...unreleased, pin_status: undefined },
+  ];
+  for (const ontology of bad) {
+    for (const pin of [unreleased, released]) {
+      assert.equal(pinProblem(ontology, pin), "version", JSON.stringify(ontology));
+      assert.equal(serviceIdentity(ontology, pin).stale, true, JSON.stringify(ontology));
+    }
+  }
+
+  // The version line, the commit and the digest are exact under both pins.
+  for (const pin of [unreleased, released]) {
+    assert.equal(pinProblem({ ...pin, version: "0.3.0" }, pin), "version");
+    assert.equal(pinProblem({ ...pin, version: "0.5.0" }, pin), "version");
+    assert.equal(pinProblem({ ...pin, package: "other" }, pin), "version");
+    assert.equal(pinProblem({ ...pin, git_commit: "a0c74966ec2e931f410a045b2c2f9f63d95a94c8" }, pin), "version");
+    assert.equal(pinProblem({ ...pin, bundle_digest: "sha256:5fb38c3104aa19e13382ae2af10bc25f3cc06dfbc8562e3ac277d0a18829242a" }, pin), "digest");
+  }
+  assert.equal(pinProblem(null), "version");
+  assert.equal(serviceIdentity(null), null);
+});
+
+test("the ontology version of a reply is the pinned one exactly: another patch of the line is refused", async () => {
+  // Only ontology.version differs. The commit, the digest, the pin status and the tag are the pin's.
+  for (const version of ["0.4.1", "0.4.27", "0.4.00", "0.4.0 ", "0.4"]) {
+    const ontology = { ...ONTOLOGY_PIN, version };
+    assert.equal(ontology.git_commit, ONTOLOGY_PIN.git_commit);
+    assert.equal(ontology.bundle_digest, ONTOLOGY_PIN.bundle_digest);
+    assert.equal(ontology.pin_status, ONTOLOGY_PIN.pin_status);
+    assert.equal(ontology.release_tag, ONTOLOGY_PIN.release_tag);
+    assert.equal(pinProblem(ontology), "version", version);
+    const released = { ...ONTOLOGY_PIN, pin_status: "release", release_tag: "v0.4.0" };
+    assert.equal(pinProblem({ ...released, version }, released), "version", version);
+
+    for (const gate of ["tool-execution", "proposal"]) {
+      const body = passEnvelope("check_command", gate);
+      body.ontology = { ...ontology };
+      const settled = settleReply("check_command", gate, structuredClone(body));
+      assert.equal(settled.result.failure_mode, "unknown-schema-or-version", `${version} ${gate}`);
+      assert.deepEqual(settled.result.violations.map((item) => item.rule), ["verifier:rule/ontology-version-mismatch"], `${version} ${gate}`);
+      assert.equal(settled.result.claim_status, "unverified", `${version} ${gate}`);
+      assert.equal(settled.result.verdict, gate === "proposal" ? "repair" : "block", `${version} ${gate}`);
+      assert.equal(permitsExecution(settled), false, `${version} ${gate}`);
+
+      const fetchImpl = async () => new Response(JSON.stringify(body), { status: 200, headers: { "content-type": "application/json" } });
+      const reply = await callVerifier("check_command", { command: ARGV, gate_context: gate }, { baseUrl: "http://127.0.0.1:8765", timeoutMs: 1000, fetchImpl });
+      assert.equal(reply.sent, true);
+      assert.equal(reply.envelope.result.failure_mode, "unknown-schema-or-version", `${version} ${gate}`);
+      assert.deepEqual(reply.envelope.result.violations.map((item) => item.rule), ["verifier:rule/ontology-version-mismatch"], `${version} ${gate}`);
+      assert.notEqual(reply.envelope.result.verdict, "pass", `${version} ${gate}`);
+      assert.equal(permitsExecution(reply.envelope), false, `${version} ${gate}`);
+    }
+  }
+
+  // The contract version of a result is held to the line, not to the patch: 0.4.1 there,
+  // beside the exact pinned ontology identity, is still accepted.
+  const body = passEnvelope("check_command", "tool-execution");
+  body.result.contract_version = "0.4.1";
+  assert.equal(body.ontology.version, "0.4.0");
+  assert.equal(pinProblem(body.ontology), null);
+  const settled = settleReply("check_command", "tool-execution", structuredClone(body));
+  assert.equal(settled.result.verdict, "pass");
+  assert.equal(settled.result.failure_mode, undefined);
+  assert.equal(permitsExecution(settled), true);
+  const fetchImpl = async () => new Response(JSON.stringify(body), { status: 200, headers: { "content-type": "application/json" } });
+  const reply = await callVerifier("check_command", { command: ARGV, gate_context: "tool-execution" }, { baseUrl: "http://127.0.0.1:8765", timeoutMs: 1000, fetchImpl });
+  assert.equal(reply.envelope.result.verdict, "pass");
+  assert.equal(permitsExecution(reply.envelope), true);
+  // A contract version off the line is still refused.
+  body.result.contract_version = "0.3.0";
+  assert.equal(settleReply("check_command", "tool-execution", structuredClone(body)).result.failure_mode, "unknown-schema-or-version");
 });
 
 const EXCEEDS = {
@@ -504,7 +605,7 @@ test("server dry-run, kustomize, a non-loopback URL, and a write grant are refus
   }
 });
 
-test("the client pins 0.3.x and drops a caller-supplied 0.2.0", async () => {
+test("the client pins 0.4.x and drops a caller-supplied 0.2.0", async () => {
   const fixture = await startFixture({ kind: "pass" });
   try {
     await callVerifier("check_command", {
@@ -513,7 +614,7 @@ test("the client pins 0.3.x and drops a caller-supplied 0.2.0", async () => {
       expected_ontology_version: "0.2.0",
       expected_bundle_digest: "sha256:bbbb",
     }, { baseUrl: fixture.url, timeoutMs: 1000 });
-    assert.equal(fixture.requests[0].body.expected_ontology_version, "0.3.0");
+    assert.equal(fixture.requests[0].body.expected_ontology_version, "0.4.0");
     assert.equal(fixture.requests[0].body.expected_bundle_digest, ONTOLOGY_PIN.bundle_digest);
     assert.equal(fixture.requests[0].body.api_version, "1");
   } finally {

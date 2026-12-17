@@ -10,6 +10,7 @@ import { readFileSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { createInterface } from "node:readline";
+import { preconditionLines } from "../src/evidence.mjs";
 import { judgeCallOptions } from "../src/risk-judge.mjs";
 import { runPiTool } from "../src/failure-classifier.mjs";
 import {
@@ -109,9 +110,17 @@ function send(message) {
   process.stdout.write(`${JSON.stringify(message)}\n`);
 }
 
+// The envelope is the first content item, unchanged. A check_action answer
+// about preconditions gets a second one: the harness's own lines that say what
+// was observed to fail, what evidence is missing, and when only a person's
+// approval is outstanding, so an observed failure is never read as a missing check.
 function toolResult(envelope) {
+  const lines = preconditionLines(envelope);
   return {
-    content: [{ type: "text", text: canonicalJson(envelope) }],
+    content: [
+      { type: "text", text: canonicalJson(envelope) },
+      ...(lines.length > 0 ? [{ type: "text", text: lines.join("\n") }] : []),
+    ],
     structuredContent: envelope,
     isError: false,
   };

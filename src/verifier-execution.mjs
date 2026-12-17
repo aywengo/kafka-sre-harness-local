@@ -580,13 +580,26 @@ export async function verifyGatedCommand(command, options = {}) {
   return checked(passed, meta);
 }
 
+const REFUSING_VERDICTS = new Set(["repair", "block", "escalate"]);
+
+// True when a review the verifier path produced stops the call. A checked
+// review runs only with execute true, which permitsExecution gives to a
+// tool-execution pass and to nothing else. A verdict of repair, block or
+// escalate refuses even in a review that says execute: escalate means every
+// deterministic precondition passed and a person must still approve, and that
+// approval is never given by running the call.
+export function reviewRefuses(review) {
+  if (!review || review.checked !== true) return false;
+  return review.execute !== true || REFUSING_VERDICTS.has(review.verdict);
+}
+
 // The write gate's word is kept when it already refuses the call. allow and
 // ask still have to pass the verifier, and a miss there is block.
 export async function enforceShellWithVerifier(command, environments, options = {}) {
   const decision = enforceShell(command, environments, options);
   if (decision.action !== "allow" && decision.action !== "ask") return decision;
   const review = await verifyGatedCommand(command, { ...options, gateContext: "tool-execution" });
-  if (!review.checked || review.execute) return decision;
+  if (!reviewRefuses(review)) return decision;
   return {
     ...decision,
     allow: false,

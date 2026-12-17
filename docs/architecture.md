@@ -118,7 +118,7 @@ A non-empty `metadata.continue` means the list was partial, so that part is not 
 | `allow` | Run it. | 0 |
 | `ask` | The operator approves that call first. Pi uses its confirm dialog and refuses without a UI. Claude Code raises its own prompt. | 1 |
 | `deny` | Refused: `read-only` trust, or ownership evidence that is missing or stale. | 1 |
-| `redirect` | Refused: the reason names the owner's change path (the owning custom resource, or a pull request in the GitOps repository). | 1 |
+| `redirect` | Refused: the reason names the owner's change path (the owning custom resource, or a pull request in the GitOps repository). The invariant is `ksre:ownership-invariant/R2` for a PersistentVolumeClaim, `R3` for a Strimzi custom resource or a file on a GitOps-managed environment, `R4` for a StatefulSet and `R5` for a StrimziPodSet. | 1 |
 | `block` | Secrets, credentials, exec, or shell chaining. Nothing unlocks it. | 1 |
 
 The result also carries `kind` (`read`, `allow`, `confirm`, `deny` or `block`), `actionClass`, `trust`, `environment`, `ownership` (`missing`, `stale` or `fresh`) and, for a redirect, `redirect: { invariant, target }`. The hook and the Pi extension map `allow` to run, `ask` to a prompt, and everything else to a refusal with the reason. None of them holds a second copy of the trust logic.
@@ -220,7 +220,7 @@ The second layer is the containment. `auto` tries Seatbelt, then docker, then po
 | `src/diagnostic-plan.mjs` | Read-only guarded diagnostic chains: the plan checks, the guards, the two locks in front of every step, and the substitution records |
 | `src/diagnose.mjs` | The `diagnose` command: chooses the plan from a symptom, a runbook, a finding line or a plan file, previews it, and runs it under the loop lock |
 | `src/risk-judge-config.mjs` | Reads the `riskJudge` switch in `config/verifier.json` |
-| `src/ontology-pin.mjs` | The ontology version, commit, tag, and digest this tree pins |
+| `src/ontology-pin.mjs` | The ontology version, commit, tag, digest and pin status this tree pins. Today that is 0.4.0 as an unreleased commit, with no tag |
 | `src/opencode-boundary.mjs` | The checks that must pass before OpenCode starts, and the shims in front of the CLIs |
 | `src/dashboard.mjs` | Loopback status page: harness, models, loops, Jira, Slack drafts |
 

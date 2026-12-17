@@ -951,7 +951,7 @@ test("a verifier that is down, fails or answers badly on a command is not counte
       ["unreachable", DOWN_URL, /^The verifier could not be reached, so the command is refused without a verifier answer\.$/],
       ["HTTP 500", failing.url, /^The verifier gave no usable answer on the command, so it is refused without a verifier answer\. Rules: verifier:rule\/evaluation-error\.$/],
       ["a body that is not the envelope", malformed.url, /^The verifier gave no usable answer on the command, so it is refused without a verifier answer\. Rules: verifier:rule\/evaluation-error\.$/],
-      ["a service that is not the pinned release", stale.url, /^The verifier gave no usable answer on the command, so it is refused without a verifier answer\. Rules: verifier:rule\/stale-service\.$/],
+      ["a service that is not the configured pin",stale.url, /^The verifier gave no usable answer on the command, so it is refused without a verifier answer\. Rules: verifier:rule\/stale-service\.$/],
     ]) {
       for (const command of [READ, HELD_WRITE]) {
         const where = `${name}: ${command}`;

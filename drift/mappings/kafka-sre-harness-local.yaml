@@ -389,16 +389,23 @@ rows:
       GitOps-managed. R3: only when the environment's `ownership.gitopsManaged` is true, an edit, patch,
       apply, replace, delete, scale or set of a Strimzi custom resource that normally lives in Git, or an
       change of any non-read verb that takes a file (-f, --filename, -k, --kustomize, also bundled with other short flags), redirected to a pull request in the
-      GitOps repository. The harness-local rule `harness:operator-managed-workload` (no ontology id): a
-      delete, patch, edit, scale, apply, replace, set or rollout of a StatefulSet or StrimziPodSet,
-      redirected to the owning Strimzi custom resource. A kubectl or oc mutation with `--raw PATH` (or
+      GitOps repository. R4 (`ksre:ownership-invariant/R4`): a delete, deletecollection, patch, update,
+      edit, scale, apply, replace, set or rollout of a StatefulSet, redirected to the owning Kafka custom
+      resource or its KafkaNodePool. R5 (`ksre:ownership-invariant/R5`): the same verbs on a
+      StrimziPodSet, redirected to the owning KafkaNodePool or its Kafka custom resource. With both kinds
+      in one command the first one named decides. The harness reads no reconciler evidence for a
+      StatefulSet, so it applies R4 to every StatefulSet: stricter than the ontology, which redirects only
+      one that the Strimzi Cluster Operator reconciles. An annotate or a label of either kind is not
+      redirected (the manual rolling update annotation is the way to ask for a restart). The harness-local
+      rule `harness:operator-managed-workload` (no ontology id) is kept only for a Pod in a manifest of
+      the GitOps workspace. A kubectl or oc mutation with `--raw PATH` (or
       `--raw=PATH`) follows the same rules by the resource its API path names (`/api/v1/namespaces/NS/RESOURCE/...`,
       `/apis/GROUP/VERSION/namespaces/NS/RESOURCE/...` and the cluster-scoped forms; a query string is
       ignored). A raw path is a determined owner only for `.../RESOURCE`, `.../RESOURCE/NAME` and
       `.../RESOURCE/NAME/status|scale`; any other subresource, the watch forms and the old proxy form are
       undetermined: a raw delete of a PersistentVolumeClaim is R2, any raw mutation of a Strimzi custom resource
-      on a GitOps-managed environment is R3, and any raw mutation of a StatefulSet or StrimziPodSet is the
-      workload rule. With two --raw flags the redirect is given when either path matches a rule, otherwise
+      on a GitOps-managed environment is R3, and any raw mutation of a StatefulSet is R4 and of a
+      StrimziPodSet is R5. With two --raw flags the redirect is given when either path matches a rule, otherwise
       the undetermined deny applies. A raw mutation whose path does not name one resource (a full URL, `/healthz`,
       a subresource) is `deny` with a reason that its ownership cannot be determined, given after the evidence check,
       so missing or stale evidence still gives the plain hold. A raw read is a read. R1 (the CA Secret) needs no redirect, because every

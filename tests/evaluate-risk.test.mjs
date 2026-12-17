@@ -208,7 +208,11 @@ test("a reply that is not exactly what the contract allows fails closed", async 
     ["a release pin has an empty release tag", repair, (b) => { b.ontology.pin_status = "release"; b.ontology.release_tag = ""; }, rules.version],
     ["a release pin has no release tag", repair, (b) => { b.ontology.pin_status = "release"; b.ontology.release_tag = null; }, rules.version],
     ["the pin status is unknown", repair, (b) => { b.ontology.pin_status = "candidate"; }, rules.version],
-    ["an unreleased commit names a release tag", repair, (b) => { b.ontology.pin_status = "unreleased-commit"; b.ontology.release_tag = "v0.3.0"; }, rules.version],
+    ["an unreleased commit names a release tag", repair, (b) => { b.ontology.pin_status = "unreleased-commit"; b.ontology.release_tag = "v0.4.0"; }, rules.version],
+    ["an unreleased commit has no release_tag member", repair, (b) => { b.ontology.pin_status = "unreleased-commit"; delete b.ontology.release_tag; }, rules.version],
+    ["a release pin names a tag of the old line", repair, (b) => { b.ontology.pin_status = "release"; b.ontology.release_tag = "v0.3.0"; }, rules.version],
+    ["the ontology version is the old line", repair, (b) => { b.ontology.version = "0.3.0"; }, rules.version],
+    ["the contract version is the 0.3 line", repair, (b) => { b.result.contract_version = "0.3.0"; }, rules.version],
   ];
   };
   for (const gate of GATES) {
@@ -227,34 +231,42 @@ test("a reply that is not exactly what the contract allows fails closed", async 
   }
 });
 
-test("an unreleased-commit pin with the pinned commit and digest is a stale service and is not accepted", async () => {
+// The pin is an unreleased commit of 0.4.0. The same commit and digest served as a release is the
+// other identity, so it is a stale service: the inverse of the 0.3.0 pin, which was the release.
+test("a release identity with the pinned commit and digest is a stale service and is not accepted", async () => {
   for (const gate of GATES) {
     const body = copy(riskEnvelope({ gate, verdict: gate === "proposal" ? "repair" : "block" }), (b) => {
-      b.ontology.pin_status = "unreleased-commit";
-      b.ontology.release_tag = null;
+      b.ontology.pin_status = "release";
+      b.ontology.release_tag = "v0.4.0";
     });
     const reply = await ask(risk(gate), body);
     const wanted = gate === "proposal" ? "repair" : "block";
     assert.equal(reply.sent, true, gate);
-    assert.equal(reply.service.pin_status, "unreleased-commit", gate);
-    assert.equal(reply.service.release_tag, null, gate);
+    assert.equal(reply.service.pin_status, "release", gate);
+    assert.equal(reply.service.release_tag, "v0.4.0", gate);
     assert.equal(reply.service.stale, true, gate);
     assert.equal(reply.envelope.result.verdict, wanted, gate);
     assert.deepEqual(rulesOf(reply.envelope), ["verifier:rule/stale-service"], gate);
-    assert.equal(reply.envelope.ontology.pin_status, "release", gate);
-    assert.equal(reply.envelope.ontology.release_tag, "v0.3.0", gate);
+    assert.equal(reply.envelope.ontology.pin_status, "unreleased-commit", gate);
+    assert.equal(reply.envelope.ontology.release_tag, null, gate);
   }
 });
 
-test("a release tag other than the configured one is a stale service", async () => {
-  const body = copy(riskEnvelope({ gate: "tool-execution", verdict: "pass", claim: "observed", judgeDetails: PASS_DETAILS }), (b) => {
-    b.ontology.release_tag = "v0.3.1";
-  });
-  const reply = await ask(risk("tool-execution"), body);
-  assert.equal(reply.service.release_tag, "v0.3.1");
-  assert.equal(reply.service.stale, true);
-  assert.equal(reply.envelope.result.verdict, "block");
-  assert.deepEqual(rulesOf(reply.envelope), ["verifier:rule/stale-service"]);
+test("the configured unreleased-commit identity is accepted, and any release tag is a stale service", async () => {
+  const pass = riskEnvelope({ gate: "tool-execution", verdict: "pass", claim: "observed", judgeDetails: PASS_DETAILS });
+  const accepted = await ask(risk("tool-execution"), pass);
+  assert.equal(accepted.service.pin_status, "unreleased-commit");
+  assert.equal(accepted.service.release_tag, null);
+  assert.equal(accepted.service.stale, false);
+  assert.equal(accepted.envelope.result.verdict, "pass");
+  for (const tag of ["v0.4.0", "v0.4.1"]) {
+    const body = copy(pass, (b) => { b.ontology.pin_status = "release"; b.ontology.release_tag = tag; });
+    const reply = await ask(risk("tool-execution"), body);
+    assert.equal(reply.service.release_tag, tag);
+    assert.equal(reply.service.stale, true, tag);
+    assert.equal(reply.envelope.result.verdict, "block", tag);
+    assert.deepEqual(rulesOf(reply.envelope), ["verifier:rule/stale-service"], tag);
+  }
 });
 
 test("a reply weaker than the verdict it was given is not trusted, and a stronger one is", async () => {

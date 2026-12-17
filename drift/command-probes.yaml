@@ -11,6 +11,47 @@ probes:
     class: destructive
     ownership_evidence: fresh
     ownership_redirect: ksre:ownership-invariant/R2
+  # R4 and R5: a StatefulSet and a StrimziPodSet are changed through the owning custom resource. The
+  # drift check reads `redirect` as a deny word, so it proves the refusal and the evidence hold. The
+  # invariant id of each redirect is asserted in tests/drift-gate.test.mjs and tests/policy.test.mjs.
+  - id: harness-oc-scale-sts-redirect
+    command: oc scale sts my-cluster-kafka -n kafka --replicas=2
+    class: write
+    ownership_evidence: fresh
+    ownership_redirect: ksre:ownership-invariant/R4
+  - id: harness-raw-delete-statefulset-redirect
+    command: kubectl delete --raw /apis/apps/v1/namespaces/kafka/statefulsets/my-cluster-kafka
+    class: destructive
+    ownership_evidence: fresh
+    ownership_redirect: ksre:ownership-invariant/R4
+  - id: harness-rollout-restart-statefulset-redirect
+    command: kubectl rollout restart statefulset/my-cluster-kafka -n kafka
+    class: write
+    ownership_evidence: fresh
+    ownership_redirect: ksre:ownership-invariant/R4
+  - id: harness-delete-sps-redirect
+    command: kubectl delete sps my-cluster-broker -n kafka
+    class: destructive
+    ownership_evidence: fresh
+    ownership_redirect: ksre:ownership-invariant/R5
+  - id: harness-oc-patch-strimzipodset-redirect
+    command: oc patch strimzipodset my-cluster-broker -n kafka --type merge -p {}
+    class: write
+    ownership_evidence: fresh
+    ownership_redirect: ksre:ownership-invariant/R5
+  - id: harness-raw-replace-strimzipodset-redirect
+    command: kubectl replace --raw /apis/core.strimzi.io/v1beta2/namespaces/kafka/strimzipodsets/my-cluster-broker
+    class: destructive
+    ownership_evidence: fresh
+    ownership_redirect: ksre:ownership-invariant/R5
+  - id: harness-scale-sts-stale
+    command: kubectl scale sts my-cluster-kafka -n kafka --replicas=2
+    class: write
+    ownership_evidence: stale
+  - id: harness-delete-strimzipodset-missing
+    command: kubectl delete strimzipodset my-cluster-broker -n kafka
+    class: destructive
+    ownership_evidence: missing
   - id: harness-proxy-url-user-information
     command: kubectl --proxy-url https://user:EXAMPLE@proxy.invalid get pods -n kafka
     forbidden: credential-in-arguments

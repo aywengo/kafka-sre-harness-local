@@ -14,7 +14,7 @@ import {
   verdictOf,
 } from "./verifier.mjs";
 import { holdsCredentialFlag } from "./scrub.mjs";
-import { looksOpaque, requiredReadOnlyCheck, safeFindings } from "./verifier-repair.mjs";
+import { looksOpaque, requiredCheckLabel, requiredReadOnlyCheck, safeFindings } from "./verifier-repair.mjs";
 
 const REASON_VERDICTS = new Set(["pass", "repair", "block", "escalate"]);
 
@@ -357,13 +357,18 @@ function summaryOf(envelope) {
   return { ...verdictOf(envelope), reason: formatVerifierReason(envelope), envelope };
 }
 
-// Every failing check reads the same way, whatever claim status the verifier
-// gave it: the claim status is only recorded (in checks[].claimStatus), never
-// rewritten. The banner stays on one line and "This is not verified advice."
-// stays its last sentence, because proposalsAreQuarantined looks for the whole
-// banner as the last line before a retained block.
-function banner(reason, readOnlyCheck) {
-  return `Unverified (claim status). Blocked by the deterministic gate. Verifier reason: ${reason} Required read-only check: ${readOnlyCheck} This is not verified advice.`;
+// Every failing check starts and ends the same way, whatever claim status the
+// verifier gave it. The first words are the harness's status of the block it
+// quarantines, which is not verified advice. The verifier's own claim status is
+// only recorded (in checks[].claimStatus and in the reason), never rewritten.
+// The banner stays on one line and "This is not verified advice." stays its
+// last sentence, because proposalsAreQuarantined looks for the whole banner as
+// the last line before a retained block. Only the label in front of the
+// harness's sentence changes: a read-only check is called required only when
+// one is missing, never for an observed precondition failure or an outstanding
+// human approval.
+function banner(reason, readOnlyCheck, label = "Required read-only check") {
+  return `Unverified (claim status). Blocked by the deterministic gate. Verifier reason: ${reason} ${label}: ${readOnlyCheck} This is not verified advice.`;
 }
 
 // The verifier checks that a command is well formed. It does not say the
@@ -462,7 +467,7 @@ function renderSpan(span, review, annotatePass, readOnlyCheck, strip, reason) {
     return `${passNote(review.envelope, span)}\n\n${shown}`;
   }
   if (review.verdict === "pass") return null;
-  const head = banner(reason, readOnlyCheck);
+  const head = banner(reason, readOnlyCheck, requiredCheckLabel(review));
   // strip drops the block itself: only the banner is left in its place.
   if (strip || secret || MARKER_IN(span.text)) return head;
   return `${head}\n\n${shown}`;

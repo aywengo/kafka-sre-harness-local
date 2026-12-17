@@ -22,12 +22,21 @@ import { listEnvironments, ownershipEvidence } from "./environments.mjs";
 import { loadOptionEvalConfig, resolveOptionScorerOptions } from "./option-eval-config.mjs";
 import { optionEvalFields, recordOptionEval } from "./option-eval-trace.mjs";
 import { formatAskOptionScore, scoreAskOption } from "./option-scorer.mjs";
-import { PVC_KINDS, WORKLOAD_KINDS } from "./policy.mjs";
+import { PVC_KINDS, WORKLOAD_KINDS, workloadRedirect } from "./policy.mjs";
 import { applyJudgeToGate, judgeAuditFields, loadRiskJudgeConfig, reviewRisk } from "./risk-judge.mjs";
 import { scrubText } from "./scrub.mjs";
 import { diffStats, unifiedDiff } from "./unified-diff.mjs";
 import { callVerifier, failClosed, formatVerifierReason, holdsCredential, relativeSourcePath, verdictOf } from "./verifier.mjs";
-import { looksOpaque, requiredReadOnlyCheck, safeFindings } from "./verifier-repair.mjs";
+import { looksOpaque, requiredCheckLabel, requiredReadOnlyCheck, safeFindings } from "./verifier-repair.mjs";
+
+const DEFAULT_CHECK_LABEL = "Required read-only check";
+
+// The harness's sentence of a refused decision behind its label, or "".
+function requiredCheckText(decision) {
+  if (!decision.requiredCheck) return "";
+  const label = typeof decision.requiredCheckLabel === "string" ? decision.requiredCheckLabel : DEFAULT_CHECK_LABEL;
+  return ` ${label}: ${decision.requiredCheck}`;
+}
 
 export const SCHEMA_VERSION = 1;
 export const MAX_CHARS = 200000;
@@ -450,11 +459,7 @@ const OWNED = Object.freeze({
     target: "the owning KafkaNodePool or Kafka custom resource (a storage change goes through it)",
     reason: "A PersistentVolumeClaim is owned by the Strimzi operator.",
   }),
-  workload: Object.freeze({
-    invariant: "harness:operator-managed-workload",
-    target: "the owning Strimzi custom resource (ask for a rolling restart with the strimzi.io/manual-rolling-update annotation)",
-    reason: "A StatefulSet or StrimziPodSet is owned by the Strimzi operator.",
-  }),
+  // A Pod has no ownership invariant in the pinned ontology, so its rule stays harness-local.
   pod: Object.freeze({
     invariant: "harness:operator-managed-workload",
     target: "the owning Strimzi custom resource (ask for a rolling restart with the strimzi.io/manual-rolling-update annotation)",
@@ -465,7 +470,8 @@ const OWNED = Object.freeze({
 export function ownedKind(kind) {
   const word = String(kind).toLowerCase();
   if (PVC_KINDS.has(word)) return OWNED.pvc;
-  if (WORKLOAD_KINDS.has(word)) return OWNED.workload;
+  // A StatefulSet is R4 and a StrimziPodSet is R5, with the write gate's own wording.
+  if (WORKLOAD_KINDS.has(word)) return workloadRedirect([word]);
   if (word === "pod" || word === "pods") return OWNED.pod;
   return null;
 }
@@ -712,8 +718,14 @@ async function decideWord(input, options = {}) {
     const envelope = plain(reply?.envelope) ? reply.envelope : failClosed("check_manifest", "proposal", "malformed");
     const detail = reply?.sent === true ? "" : " The verifier was not reached.";
     const strict = verification.verdict === "pass" ? " That is not a strict pass for a proposal." : "";
+    // An observed precondition failure or an outstanding human approval names
+    // no missing read-only check, so the sentence is not called one. The label
+    // is kept only when it is not the usual one. escalate, like repair and
+    // block, is a block here: nothing but a strict pass is proposed.
+    const label = requiredCheckLabel(verification, envelope);
     return refusal({ ...known, verification }, "block", "verifier", `The verifier did not pass the proposed manifest. ${verifierReason(envelope)}${strict}${detail}`, {
-      requiredCheck: requiredReadOnlyCheck("manifest", { ...verification, findings: safeFindings(envelope) }),
+      requiredCheck: requiredReadOnlyCheck("manifest", { ...verification, findings: safeFindings(envelope) }, envelope),
+      ...(label === DEFAULT_CHECK_LABEL ? {} : { requiredCheckLabel: label }),
     });
   }
 
@@ -789,7 +801,7 @@ export function renderPreview(view) {
   const { decision, word, reason } = view;
   const judge = judgeView(decision.judge);
   const lines = [
-    `${word}: ${reason}${decision.requiredCheck ? ` Required read-only check: ${decision.requiredCheck}` : ""}`,
+    `${word}: ${reason}${requiredCheckText(decision)}`,
     `Proposal: ${decision.id}`,
     environmentLine(decision.environment),
     targetsLine(decision.targets),
@@ -840,7 +852,7 @@ export function renderJson(view, includePatch = true) {
     schema_version: SCHEMA_VERSION,
     proposal: decision.id,
     action: word,
-    reason: `${reason}${decision.requiredCheck ? ` Required read-only check: ${decision.requiredCheck}` : ""}`,
+    reason: `${reason}${requiredCheckText(decision)}`,
     environment: {
       name: decision.environment.name,
       matched: decision.environment.matched,

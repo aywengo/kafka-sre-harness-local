@@ -23,7 +23,7 @@ import { formatAskOptionScore, scoreAskOptions } from "./option-scorer.mjs";
 import { scrubText } from "./scrub.mjs";
 import { verifyGatedCommand } from "./verifier-execution.mjs";
 import { scrubClaims } from "./verifier-proposals.mjs";
-import { callVerifier } from "./verifier.mjs";
+import { callVerifier, outcomeSentence } from "./verifier.mjs";
 
 export const ASK_OPTIONS_TAG = "ASK_OPTIONS";
 export const MAX_ASK_OPTIONS_BYTES = 16384;
@@ -326,6 +326,18 @@ function notAnswered(review) {
   return `The harness refused the command on this machine before the verifier was asked.${named}`;
 }
 
+// The words for a command the verifier answered for and did not pass. An
+// observed precondition failure, mixed evidence and an outstanding human
+// approval each say what they are, so the Gate line never reads as a missing
+// read-only check when none is missing. escalate is refused like repair and
+// block: an approval the verifier asks for is a person's to give outside this
+// menu, and the option stays out of it.
+function verifierRefusal(review) {
+  const reason = typeof review.reason === "string" && review.reason !== "" ? review.reason : "The verifier did not pass the command.";
+  const said = outcomeSentence(review);
+  return said !== "" && !reason.includes(said) ? `${reason} ${said}` : reason;
+}
+
 async function checkCommand(option, label, runtime) {
   let decision;
   try {
@@ -347,7 +359,7 @@ async function checkCommand(option, label, runtime) {
   const answered = answeredByVerifier(review);
   if (review.checked && !answered) return refusedCheck("command", label, "block", notAnswered(review), false);
   if (review.checked && review.execute !== true) {
-    return refusedCheck("command", label, "block", typeof review.reason === "string" && review.reason !== "" ? review.reason : "The verifier did not pass the command.", answered);
+    return refusedCheck("command", label, "block", verifierRefusal(review), answered);
   }
   // A checked command is verified by a pass verdict and by nothing else. A
   // warn, a repair, an escalate, or no verdict at all is a refusal here, even
@@ -618,7 +630,8 @@ export async function evaluateAskOptions(request, runtime = {}) {
         summary: check.summary,
         kind: check.kind,
         word: check.word,
-        reason: oneLine(check.reason, 300),
+        // Room for a mixed result: two codes, two rules and the sentence that says which is which.
+        reason: oneLine(check.reason, 520),
         verified: check.verified,
         viaVerifier: check.viaVerifier === true,
         blocked,
@@ -674,7 +687,7 @@ export function formatVerifiedAskChoices(scoredOptions) {
     const label = oneLine(entry?.label ?? `Option ${position + 1}`, 80);
     const lines = [`${rank}. ${blocked ? `${BLOCKED_MARK} ` : ""}${label}`];
     for (const line of formatAskOptionScore(entry?.score).split("\n")) lines.push(`   ${line}`);
-    lines.push(`   ${oneLine(gateLine({ ...entry, blocked }), 400)}`);
+    lines.push(`   ${oneLine(gateLine({ ...entry, blocked }), 640)}`);
     if (!blocked && entry?.shows) lines.push(`   ${oneLine(entry.shows, 300)}`);
     return lines.join("\n");
   }).join("\n");

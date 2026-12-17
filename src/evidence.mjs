@@ -10,7 +10,13 @@
 // here. The record text never does: a runbook body carries commands and a
 // Change section. No I/O in this file.
 
-import { relativeSourcePath } from "./verifier.mjs";
+import {
+  APPROVAL_REQUIRED_CODE,
+  MISSING_PRECONDITION_CODE,
+  PRECONDITION_FAILED_CODE,
+  evidenceOutcome,
+  relativeSourcePath,
+} from "./verifier.mjs";
 
 const EM_DASH = "—";
 
@@ -228,6 +234,107 @@ export function abstentionLine(item) {
     ? `The condition is "${item.condition}", from ${item.from}.`
     : `Named by ${item.from}.`;
   return `${abstentionSentence(item)}. ${detail}`;
+}
+
+// ---- what a check_action answer says about preconditions ------------------------------------------------
+// Ontology 0.4.0 tells apart a precondition that was evaluated and failed
+// (precondition-failed, claim observed), a check that could not be made
+// (missing-precondition, claim unverified), both at once (the aggregate claim
+// is unverified), and an outstanding human approval after every deterministic
+// precondition passed (approval-required, verdict escalate, claim observed).
+// The abstention sentence is written only for evidence that is missing. An
+// observed failure is an Observed statement, and nobody is told to run a check
+// that already ran.
+
+const SHOWN_ID = /^(?:ksre:[A-Za-z0-9][A-Za-z0-9_./:-]{0,120}|verifier:rule\/[a-z0-9][a-z0-9-]{0,80})$/;
+
+const EVIDENCE_RULES = new Set(["verifier:rule/missing-evidence", "verifier:rule/stale-evidence", "verifier:rule/missing-precondition"]);
+
+function shownId(value) {
+  return typeof value === "string" && SHOWN_ID.test(value) ? value : null;
+}
+
+// Each violation as { code, rule }, in the verifier's order, so a mixed result
+// keeps which rule belongs to which code. An id that is not one is null.
+function violationPairs(envelope) {
+  const violations = Array.isArray(envelope?.result?.violations) ? envelope.result.violations : [];
+  return violations
+    .filter((item) => item && typeof item === "object" && !Array.isArray(item))
+    .map((item) => ({ code: shownId(item.code), rule: shownId(item.rule) }));
+}
+
+function pairText(pair) {
+  return [pair.code, pair.rule].filter(Boolean).join(", ") || "no id given";
+}
+
+// The precondition outcome of one check_action envelope, or null when the
+// envelope is not such an outcome (a pass, a fail-closed reply, another
+// violation). Returns { outcome, claimStatus, verdict, violations, observed,
+// missing, missingCollectors, staleCollectors }: observed and missing are the
+// violations of each kind, and the collectors are the read-only checks the
+// service named as not supplied or stale.
+export function preconditionOutcome(envelope) {
+  const result = envelope?.result;
+  if (!result || typeof result !== "object" || envelope.tool !== "check_action") return null;
+  const summary = {
+    verdict: result.verdict ?? null,
+    claimStatus: result.claim_status ?? null,
+    codes: Array.isArray(result.violations) ? result.violations.map((item) => item?.code) : [],
+    failureMode: result.failure_mode ?? null,
+  };
+  let outcome = evidenceOutcome(summary, envelope);
+  const pairs = violationPairs(envelope);
+  if (outcome === "other") {
+    // Only the rules that say evidence was not supplied, is stale or could not
+    // be evaluated. A malformed request or an unregistered resource carries the
+    // same code, and no read-only check would settle either.
+    const onlyMissing = pairs.length > 0 && pairs.every((pair) => pair.code === MISSING_PRECONDITION_CODE && EVIDENCE_RULES.has(pair.rule));
+    if (!onlyMissing || summary.failureMode || summary.claimStatus !== "unverified" || summary.verdict === "pass") return null;
+    outcome = "missing";
+  }
+  const details = envelope.details && typeof envelope.details === "object" && !Array.isArray(envelope.details) ? envelope.details : {};
+  return {
+    outcome,
+    verdict: summary.verdict,
+    claimStatus: summary.claimStatus,
+    violations: pairs,
+    observed: pairs.filter((pair) => pair.code === PRECONDITION_FAILED_CODE || pair.code === APPROVAL_REQUIRED_CODE),
+    missing: pairs.filter((pair) => pair.code === MISSING_PRECONDITION_CODE),
+    missingCollectors: collectorIds(details.missing_collectors).ids,
+    staleCollectors: collectorIds(details.stale_collectors).ids,
+  };
+}
+
+// The lines a reply writes for that outcome, each under its label. An observed
+// failure and an outstanding approval are Observed. Missing evidence gets the
+// abstention sentence, once for each collector the service named, or once for
+// the rule when it named none. A mixed result writes both and says the
+// aggregate claim status, which stays unverified. [] when there is no outcome.
+export function preconditionLines(envelope) {
+  const found = preconditionOutcome(envelope);
+  if (!found) return [];
+  const lines = [];
+  if (found.outcome === "approval-required") {
+    lines.push(`Observed: every deterministic precondition passed, and the action requires explicit human approval (${found.observed.map(pairText).join("; ")}). A person must approve it. Nothing is run automatically.`);
+    return lines;
+  }
+  for (const pair of found.observed) {
+    lines.push(`Observed: a precondition was evaluated from the supplied evidence and does not hold (${pairText(pair)}). No read-only check is missing for it.`);
+  }
+  const checks = [...found.missingCollectors, ...found.staleCollectors.filter((id) => !found.missingCollectors.includes(id))];
+  for (const check of checks) {
+    const why = found.staleCollectors.includes(check) && !found.missingCollectors.includes(check) ? "Its evidence is stale." : "Its evidence was not supplied.";
+    lines.push(`Not checked: ${abstention(check)}. ${why}`);
+  }
+  if (checks.length === 0) {
+    for (const pair of found.missing) {
+      lines.push(`Not checked: ${abstention("the read-only check for the precondition the verifier could not evaluate")}. The verifier named no collector (${pairText(pair)}).`);
+    }
+  }
+  if (found.outcome === "mixed") {
+    lines.push("Claim status unverified: the result holds an observed precondition failure and missing evidence, so as a whole it is not verified.");
+  }
+  return lines;
 }
 
 // The same sentence with nothing but the collector id, for text that must not

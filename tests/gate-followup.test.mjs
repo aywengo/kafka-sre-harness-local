@@ -460,7 +460,9 @@ test("remark 6: a raw change of a Strimzi custom resource is R3 on a GitOps-mana
     for (const [verb, apiPath] of [["delete", STS_PATH], ["replace", STS_PATH], ["create", STS_PATH], ["delete", PODSET_PATH], ["replace", PODSET_PATH]]) {
       const decision = gate(`kubectl --context ctx-e ${verb} --raw ${apiPath}`, environments);
       assert.equal(decision.action, "redirect", `${verb} ${apiPath}`);
-      assert.equal(decision.redirect.invariant, "harness:operator-managed-workload", `${verb} ${apiPath}`);
+      // A StatefulSet is R4 and a StrimziPodSet is R5 in the pinned ontology.
+      const invariant = apiPath === STS_PATH ? "ksre:ownership-invariant/R4" : "ksre:ownership-invariant/R5";
+      assert.equal(decision.redirect.invariant, invariant, `${verb} ${apiPath}`);
     }
   }
 });
@@ -760,8 +762,9 @@ test("remark 6: a raw path is a determined owner only for a resource, a name, an
       if (trust !== "read-only") assert.match(decision.reason, /cannot be determined/, command);
     }
   }
-  assert.equal(gate("kubectl --context ctx-e replace --raw /apis/apps/v1/namespaces/kafka/statefulsets/b/scale").redirect?.invariant, "harness:operator-managed-workload");
-  assert.equal(gate("kubectl --context ctx-e replace --raw /apis/apps/v1/namespaces/kafka/statefulsets/b/status").redirect?.invariant, "harness:operator-managed-workload");
+  assert.equal(gate("kubectl --context ctx-e replace --raw /apis/apps/v1/namespaces/kafka/statefulsets/b/scale").redirect?.invariant, "ksre:ownership-invariant/R4");
+  assert.equal(gate("kubectl --context ctx-e replace --raw /apis/apps/v1/namespaces/kafka/statefulsets/b/status").redirect?.invariant, "ksre:ownership-invariant/R4");
+  assert.equal(gate("kubectl --context ctx-e replace --raw /apis/core.strimzi.io/v1beta2/namespaces/kafka/strimzipodsets/b/status").redirect?.invariant, "ksre:ownership-invariant/R5");
   assert.equal(gate("kubectl --context ctx-e delete --raw /api/v1/namespaces/kafka/pods/x").action, "ask");
   assert.equal(gate("kubectl --context ctx-e get --raw /api/v1/namespaces/kafka/pods/x/log").action, "allow");
 });
