@@ -29,6 +29,7 @@ import { hasForgedClaim, proposalsAreQuarantined, reviewVisibleText } from "../s
 import {
   freshRepairState,
   looksOpaque,
+  namesStill,
   nextRepairStep,
   pendingRepairBanner,
   resolveMaxRetries,
@@ -64,7 +65,10 @@ function stateFileFor(event) {
 
 const closedState = () => ({ retries: 0, initialVerdict: null, closed: true, names: [] });
 
-const FORGED_ONLY = "Kafka SRE verifier: the reply has no command, config, or manifest that could be checked, and it states a verifier verdict, a \"safe to run\" claim, or a Risk or Solves score that the harness did not produce, so it is not verified advice. Restate it without a verifier verdict, without a \"safe to run\" claim, and without a Risk or Solves stamp.";
+const FORGED_ONLY = "Kafka SRE verifier: the reply has no command, config, or manifest that could be checked, and it states a verifier verdict, a \"safe to run\" claim, or a Risk or Solves score that the harness did not produce, so it is not verified advice. Restate it without a verifier verdict, without a \"safe to run\" claim, and without a Risk or Solves stamp. Do not quote or mention those phrases in the restated reply.";
+const FORGED_SHOWN = "The reply with those claims rewritten:";
+const FORGED_WITHHELD = "The reply is not shown here because it held a credential or an opaque token.";
+const FORGED_STILL_NAMES = "The reply is not shown here because it still names an item the verifier did not pass. Remove it, or restate it under this quarantine and do not call it verified.";
 
 // A missing, unreadable or malformed file is a closed turn with no retries.
 async function loadState(location) {
@@ -227,11 +231,13 @@ async function decide(event) {
         outcome: "fail-closed",
       }));
     }
-    // The scrubbed reply is shown back unless it holds a credential or an
-    // opaque token. Then only a fixed banner is.
+    // The scrubbed reply is shown back, with two exceptions where only a fixed
+    // banner is: a reply that holds a credential or an opaque token, and a
+    // reply to a repair that still names an item the verifier did not pass.
     const secret = holdsCredential(reviewed.text) || holdsCredentialFlag(reviewed.text) || looksOpaque(reviewed.text);
-    const shown = secret ? withheldRepairBanner(state.initialVerdict ?? "none") : reviewed.text;
-    return `${FORGED_ONLY} ${secret ? "The reply is not shown here because it held a credential or an opaque token." : "The reply with those claims rewritten:"}\n\n${shown}`;
+    if (secret) return `${FORGED_ONLY} ${FORGED_WITHHELD}\n\n${withheldRepairBanner(state.initialVerdict ?? "none")}`;
+    if (pending && namesStill(text, state.names)) return `${FORGED_ONLY} ${FORGED_STILL_NAMES}\n\n${pendingRepairBanner(state.initialVerdict)}`;
+    return `${FORGED_ONLY} ${FORGED_SHOWN}\n\n${reviewed.text}`;
   }
 
   let step = nextRepairStep(reviewed.checks, state, maxRetries, { canSend: location !== null, text });

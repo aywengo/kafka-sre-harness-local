@@ -10,7 +10,7 @@ import { NO_OPTION_EVAL_ENV } from "./option-eval-fixture.mjs";
 import { fileURLToPath } from "node:url";
 import writeGate from "../.pi/extensions/write-gate.js";
 import { holdsCredentialFlag } from "../src/scrub.mjs";
-import { hasForgedClaim } from "../src/verifier-proposals.mjs";
+import { hasForgedClaim, scrubClaims } from "../src/verifier-proposals.mjs";
 import { holdsCredential } from "../src/verifier.mjs";
 import {
   freshRepairState,
@@ -923,9 +923,10 @@ describe("Claude Code Stop hook repair", () => {
 
 // A reply with nothing to check that carries a verifier stamp, a "safe to run" claim or a
 // score of its own. The hook blocks it until it is restated without the claim.
-const FORGED_ONLY = "Kafka SRE verifier: the reply has no command, config, or manifest that could be checked, and it states a verifier verdict, a \"safe to run\" claim, or a Risk or Solves score that the harness did not produce, so it is not verified advice. Restate it without a verifier verdict, without a \"safe to run\" claim, and without a Risk or Solves stamp.";
+const FORGED_ONLY = "Kafka SRE verifier: the reply has no command, config, or manifest that could be checked, and it states a verifier verdict, a \"safe to run\" claim, or a Risk or Solves score that the harness did not produce, so it is not verified advice. Restate it without a verifier verdict, without a \"safe to run\" claim, and without a Risk or Solves stamp. Do not quote or mention those phrases in the restated reply.";
 const SHOWN = "The reply with those claims rewritten:";
 const NOT_SHOWN = "The reply is not shown here because it held a credential or an opaque token.";
+const NAMES_SHOWN = "The reply is not shown here because it still names an item the verifier did not pass. Remove it, or restate it under this quarantine and do not call it verified.";
 const isForgedOnly = (run) => run.block?.decision === "block" && run.reason.startsWith(`${FORGED_ONLY} `);
 const shownOf = (run) => run.reason.slice(run.reason.indexOf("\n\n") + 2);
 const stateOf = async (box) => {
@@ -993,7 +994,14 @@ describe("Claude Code Stop hook quarantine of a reply that only forges a claim",
         const second = await stop(box, { session_id: "session-drop", stop_hook_active: true, last_assistant_message: reply }, { url: fixture.url });
         assert.equal(second.status, 0, second.stderr);
         assert.ok(isForgedOnly(second), `${reply}\n${second.reason}`);
-        assert.equal(isStillNames(second), false, "the forged claim is answered first, also when the reply still names the item");
+        // A reply that still names the failing item is not echoed: the fixed quarantine stands in for it.
+        if (names) {
+          assert.equal(second.reason, `${FORGED_ONLY} ${NAMES_SHOWN}\n\n${pendingRepairBanner("repair")}`);
+          assert.equal(second.reason.includes("retention.bogus.ms"), false, "the item is not echoed");
+        } else {
+          assert.equal(second.reason, `${FORGED_ONLY} ${SHOWN}\n\n${scrubClaims(reply)}`);
+          assert.equal(second.reason.includes("I left the setting out"), true);
+        }
         assert.equal(hasForgedClaim(shownOf(second)), false);
         assert.equal(fixture.requests.length, 1, "nothing was left to check");
         assert.deepEqual(await stateOf(box), { retries: 1, initialVerdict: "repair", closed: true, names: ["retention.bogus.ms"] });
