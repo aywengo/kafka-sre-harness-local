@@ -207,6 +207,29 @@ test("nothing a file or a query holds is rendered as markup", async () => {
   }
 });
 
+test("the renderer escapes every value it prints, even ones the readers would never pass", async () => {
+  const hostile = "<img src=x onerror=alert('1')>&\"";
+  const data = await collectEvals({ query: query(), now: NOW });
+  const agg = data.aggregate;
+  const forged = {
+    ...data,
+    since: hostile,
+    now: hostile,
+    truncated: [hostile],
+    skipped: { ...data.skipped, malformed: 1 },
+    safety: [{ name: hostile, rows: 1 }],
+    query: { window: "7d", surface: "", model: hostile },
+    aggregate: { ...agg, runs: 1, answersChecked: 1, models: [hostile], slices: [{ surface: hostile, model: hostile, runs: 1, answers: 1, warned: 0 }] },
+    audit: { present: true, records: 1, gate: {}, final: {}, verdict: {}, violations: { [hostile]: 1 } },
+  };
+  for (const html of [renderEvalsPage({ ...forged, query: { ...forged.query, model: "" } }), renderEvalsPage(forged), renderEvalChip(forged)]) {
+    assert.equal(html.includes("<img"), false);
+    assert.equal(html.includes("onerror=alert('1')"), false);
+  }
+  const page = renderEvalsPage({ ...forged, query: { ...forged.query, model: "" } });
+  assert.ok(page.includes("&lt;img src=x onerror=alert(&#39;1&#39;)&gt;&amp;&quot;"));
+});
+
 test("GET /evals writes nothing, spawns nothing, fetches nothing and opens no socket", async () => {
   const { paths } = await fixture();
   await writeRows(paths.memoryPath, [row({ counts: { repaired: 1 } })]);
