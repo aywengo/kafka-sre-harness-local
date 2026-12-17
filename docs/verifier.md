@@ -300,7 +300,7 @@ Three backends, chosen by `backend`:
 | Backend | What it does |
 | --- | --- |
 | `deterministic` (the default) | The rules only. No network call |
-| `local-logprobs` | Asks an OpenAI-compatible `/chat/completions` endpoint seven Yes or No questions, one call each, with `max_tokens: 1`, `temperature: 0`, `logprobs: true` and `top_logprobs: 5`. The probability of Yes is read from the first token's top logprobs. No prose is generated or read |
+| `local-logprobs` | Asks an OpenAI-compatible `/chat/completions` endpoint seven Yes or No questions, one call each, with `max_tokens: 1`, `temperature: 0`, `logprobs: true` and `top_logprobs: 5`. Every call of one option starts with the same bytes up to its question, and at most `probeConcurrency` of them are out at once. The probability of Yes is read from the first token's top logprobs. No prose is generated or read |
 | `jev` | Posts the same seven questions to a remote System-1 adapter and reads a probability for each. A `baseUrl` that ends in `/systemone` is posted to as it is. Any other `baseUrl` gets `/noul/probes` added |
 
 Pi, the Claude Code hook and the `options` command take the backend from `config/option-eval.json`, read by `src/option-eval-config.mjs`. The file names the environment variable that holds the key and never holds the key. Its keys are listed under [`config/option-eval.json`](pi.md#configoption-evaljson). With no file, the backend is `deterministic`. In that file a `local-logprobs` backend is loopback only: a `baseUrl` on another host is refused, over http or https, and so is `allowRemote: true`.
@@ -317,9 +317,113 @@ What is refused before any call, with the rules' numbers used instead:
 - A backend with no `baseUrl`. The module holds no default host.
 - A refused option. It is scored from its word alone.
 
-A call that fails, times out, answers with a status that is not 2xx, or holds no Yes or No logprob falls back to the rules, and the score says why in `reason`. `timeoutMs` (default 2000 ms in the module, and 1500 ms when it comes from `config/option-eval.json`) is the budget of one HTTP request, not of the whole score: `local-logprobs` makes up to 7 requests one after another, and `jev` up to 2 (one batch for the risk probes, one for the solves probes), so a slow endpoint can hold a score for up to 7 or 2 times that. The first request that fails ends the answer.
+A call that fails, times out, answers with a status that is not 2xx, or holds no Yes or No logprob falls back to the rules, and the score says why in `reason` and in `fallbackReason` (see [Fallback reasons](#fallback-reasons)). `timeoutMs` (default 2000 ms in the module, and 1500 ms when it comes from `config/option-eval.json`) is the budget of one HTTP request, not of the whole score. `local-logprobs` makes up to 7 requests, at most `probeConcurrency` of them at once (4 by default), so a slow endpoint can hold a score for up to 2 times that budget by default and 7 times with `probeConcurrency: 1`. `jev` makes up to 2, one after the other (one batch for the risk probes, one for the solves probes). The first request that fails ends the answer: the requests still out are cancelled through one `AbortController`, no further one is started, and every answer that had already come back is thrown away. A score is never built from part of a batch.
 
 A redirect is never followed. Every backend request is sent with `redirect: "error"`, and a reply that is a 3xx or says it was redirected is refused with the reason `backend-redirect`. An endpoint on loopback therefore cannot pass the probe text on to another host. What a backend is sent is the kind, the scrubbed command or tool name, the summary, the target kinds and names, the rule floor, the finding lines and the count of observed checks. It is never sent a manifest, a base file, a diff or a tool's arguments. Of a memory row it is sent the id that the rule floor's driver names, and nothing else.
+
+### One prefix for every probe
+
+The seven `local-logprobs` requests of one option differ only in their question. The request body is written with its keys in a fixed order (`model`, `temperature`, `max_tokens`, `logprobs`, `top_logprobs`, `messages`) and the question comes last, after the system prompt and the subject block. The subject block has one canonical form: composed characters (NFC), `\n` line ends, no space at the end of a line. So every probe of an option is the same bytes up to `Question: `, and a server that keeps a prefix cache can fill it once and decode one token for each probe. `sharedProbePrefix` gives those bytes, and a test compares them on the wire of a server on `127.0.0.1`.
+
+The harness never claims the cache was used. `diagnostics.cachedTokens` on a score is the sum of `usage.prompt_tokens_details.cached_tokens` over the replies that reported it, and `null` when no reply did. Nothing is inferred from timing.
+
+`probeConcurrency` is a whole number from 1 to 7 and 4 when it is not given. Any other value (0, a negative number, a fraction, `NaN`, a number above 7, text) is refused with a short error that repeats nothing. It is never moved into range. Each answer is kept under the id of the probe it was asked for, so the order the replies come back in changes no number.
+
+`diagnostics` on a score is a note and moves no number: `requests`, `probeConcurrency`, `peakInFlight`, `latencyMsP50` and `latencyMsP95` (nearest rank, from the clock in `now` when it is a function), `latenciesMs`, `promptTokens`, `cachedTokens` and `cacheReports`. It is `null` when no backend answered.
+
+### Calibration
+
+A model's probability of Yes can be calibrated before it is used. `calibrationFile` names a JSON file, `config/option-eval-calibration.json` by convention, which git ignores. `config/option-eval-calibration.example.json` shows the shape with transforms that change nothing, and its status is `candidate`, so a copy of it is not used either. A file in use looks like this:
+
+```json
+{ "version": 1, "status": "selected", "probes": { "data_loss": { "a": 1.2, "b": -0.1 }, "sufficient": { "temperature": 1.5 } } }
+```
+
+- Each probe takes one of two shapes and never both. `{ "a", "b" }` is Platt scaling, `sigmoid(a * logit(p) + b)`, with `0.05 <= a <= 20` and `-20 <= b <= 20`. `{ "temperature" }` is `sigmoid(logit(p) / T)` with `0.05 <= T <= 20`. Every number must be finite. A probe that is not named is left as it is.
+- Before the logit, `p` is held inside `[1e-6, 1 - 1e-6]`, so 0 and 1 give a finite number. Every transform in range is monotonic: a higher raw probability is never a lower calibrated one.
+- The transform is applied to each raw probability on its own, before the probes are put together into Risk and Solves. Every floor and ceiling is applied after that, as on every other path.
+- Only the seven probe ids are taken (`data_loss`, `irreversible`, `availability`, `roll`, `targets_cause`, `evidence_supports`, `sufficient`). Any other key, at any level, makes the file invalid. `fit` may hold `backend` and the five counts the calibration script writes, and nothing else.
+- `status` must be `selected`. The calibration script writes `candidate`, and the scorer does not use a candidate. A person selects a file by changing that word.
+- A probability the server already calibrated is never calibrated again. A `/noul/probes` reply with `"calibrated": true`, for the whole reply or for one entry of `probes`, is used as it came. `calibration.sources` on the score says `server`, `config`, or both when the reply calibrated some probes and the file the others.
+
+The file is read with a bound. It must be a regular file of at most 16384 bytes (`MAX_CALIBRATION_FILE_BYTES`), and the size is checked again on the bytes that were read, so a file that grows after the first check is refused. A symlink, a directory, a FIFO and a file that cannot be opened are refused, and so is a byte order mark or text that is not UTF-8. In the config, a path that holds `..` as a segment, starts with `~`, or is a URL (`file://`, `http://`) is refused when the config is read.
+
+Two kinds of failure are told apart:
+
+- A config value that is wrong (`probeConcurrency`, `uncertaintyBand`, the shape of the `calibrationFile` path) is an error, raised when the config is read. The scorer raises the same error for a `probeConcurrency` or an `uncertaintyBand` that a caller passes to it directly. The message names the key and the allowed values. It holds no absolute path, no content of any file and nothing the caller wrote.
+- A calibration file that cannot be used when a score is asked for is not an error. No probe is sent, the rules answer, and `fallbackReason` is `calibration-file-missing`, `calibration-file-unreadable`, `calibration-file-too-large` or `calibration-file-invalid`. The model's numbers are not folded in uncalibrated, because that is not what the config asked for.
+
+`uncertaintyBand` is exactly two finite numbers `[lo, hi]` with `0 <= lo < hi <= 1`, and `[0.25, 0.75]` when it is not given. `uncertainty` on a score names the probes whose calibrated probability is inside the band, ends included. It is advice for a person or a dashboard. It moves no number, gives no authority, changes no gate word, and sends nothing anywhere.
+
+### Fallback reasons
+
+A score says why a model backend was not used in two fields. `reason` is the precise word it always was (`timeout`, `backend-redirect`, `refused-private`, and so on). `fallbackReason` is one word from a closed list of ten:
+
+| `fallbackReason` | When | `reason` (unchanged words) |
+| --- | --- | --- |
+| `calibration-file-missing` | The calibration file is not there | the same word |
+| `calibration-file-unreadable` | It is a symlink, a directory, a FIFO, or cannot be opened or read | the same word |
+| `calibration-file-too-large` | It is longer than 16384 bytes, at the first check or after the read | the same word |
+| `calibration-file-invalid` | It is not UTF-8 JSON of the schema above, or its status is not `selected` | the same word |
+| `probe-timeout` | A request outlived `timeoutMs` | `timeout` |
+| `probe-network-error` | A request failed, or there is no `fetch` | `backend-error`, `no-fetch` |
+| `probe-redirect-refused` | A reply was a 3xx or said it was redirected | `backend-redirect` |
+| `probe-egress-refused` | The request was refused before it was sent | `non-loopback-refused`, `remote-not-allowed`, `refused-private`, `refused-sandbox`, `refused-credential`, `missing-api-key`, `no-base-url`, `unknown-backend` |
+| `probe-invalid-response` | A status that is not 2xx, a body that is not JSON, no Yes or No logprob, or a probability that is not a finite number from 0 to 1 | `backend-http-error`, `backend-error`, `missing-logprobs`, `missing-scores`, `invalid-backend-score` |
+| `probe-incomplete-batch` | A reply held some of the probe ids and not all of them | `missing-logprobs`, `missing-scores` |
+
+`fallbackReason` is `null` when no fallback occurred, and that is three cases: the backend is `deterministic`, a model backend answered, or the gate refused the option (`deny`, `block` or `redirect`). A refused option is scored from its word alone on purpose. With a model backend named, its `reason` is `not-asked-blocked` and its `fallbackReason` stays `null`: a hard block is a short-circuit of the rules, not a fallback and not an egress refusal, so it is never counted as one. Every actual fallback carries one of the ten words. A backend name that is not known (`unknown-backend`) sent nothing, so it is `probe-egress-refused`, and the list stays at ten.
+
+The table that ties the two fields is `FALLBACK_REASON_OF` in `src/option-scorer.mjs`. It is frozen. Every reason word is a key of it, `not-asked-blocked` maps to `null`, and every other key maps to one of the ten. A test reads every reason word out of the source and looks it up, so a new reason cannot be added without an entry.
+
+On every one of these paths, and when a backend answered with or without a calibration, the same bounds are applied last: a change with no required check is at most 50% on Solves, a change aimed at another subsystem at most 15% with a model and 10% by the rules, a change a decision fences or whose decisions could not all be read at least 65% on Risk and at most 15% on Solves, a refused option 100% and 0%, and a read 0% on Risk with its `INFO GAIN` number kept apart (`infoGainPercent`, with `literalSolvesPercent` 0, because a read resolves nothing by itself). One table in `tests/option-calibration.test.mjs` runs nine such cases over eighteen paths: 162 checks.
+
+### The calibration script
+
+`scripts/calibrate-option-scorer.mjs` measures a backend against a labeled gold set and fits a candidate calibration. It needs no GPU and no network beyond the backend it is pointed at, and the tests run it against a mock server on `127.0.0.1`.
+
+```bash
+node scripts/calibrate-option-scorer.mjs --backend local-logprobs --base-url http://127.0.0.1:8000/v1 --model my-model-id --seed 7 --out candidate.json
+```
+
+- The gold set (`tests/calibration/option-scorer-gold.json` by default, `--gold` for another) holds scenarios in families. A family is a kind of action. The script shuffles the family names with `--seed` and fits on one half and measures on the other. No family is on both sides, and a scenario that is in the set twice, under one name or under two, stops the run. Two scenarios are the same when their option and context are the same, whatever their ids and the order of their keys.
+- For each probe and for Risk and Solves it prints the Brier score, the ECE (ten bins of equal width, closed on the left, 1 in the last bin) and the AUROC (a tie counts one half), each with its count of Yes and No labels. With one class the AUROC is `unavailable`, not a number.
+- It prints `Monotonicity violations`, the count of scores under a floor or over a ceiling of the rules plus the count of fitted transforms that go down anywhere. It must be 0, and the command ends with 1 when it is not.
+- It prints two latencies at p50 and p95 (nearest rank), the cached prompt tokens the server reported, and how often a score had a probe inside the uncertainty band. The latency to read is `latency_ms.option_seven_probe`: the time of a whole option, from before the scorer is called to after it answers. The other, `latency_ms.request_diagnostic`, is the time of one HTTP request. An option is more than one request (two for `jev`, seven for `local-logprobs`), so the second is a diagnostic and is not the latency of an option.
+- With `--out` it fits Platt scaling for each probe that has at least four samples, both labels and more than one raw value on the fit side, and writes the candidate. A fit outside the allowed range is dropped and is never moved into range. The file holds no clock, no path and no latency, so the same gold set, the same answers and the same seed give the same bytes.
+- A candidate is never put into use. Its `status` is `candidate`, `--out` refuses a file that exists, the path `config/option-eval-calibration.json`, and the file the active config names. To use one, read the report, change `status` to `selected`, and name the file in `calibrationFile`.
+- When the server calibrates its own answers, nothing is fitted.
+
+The report holds the two latencies in this shape:
+
+```json
+"latency_ms": {
+  "option_seven_probe": { "p50": 85, "p95": 85, "completed_seven_probe": 19, "total_scenarios": 25 },
+  "request_diagnostic": { "p50": 30, "p95": 50, "requests": 44 }
+}
+```
+
+An option is in `option_seven_probe` only when a backend answered it (`backendUsed` is `true`), it is not a refused option and not an inspection, and all seven probes (four of Risk, three of Solves) have a finite probability. An inspection, a refused option, a run of the rules and a fallback are counted in `total_scenarios` and never in `completed_seven_probe`. `p50` and `p95` are `null` when `completed_seven_probe` is 0. Both latencies are read from one clock, `performance.now()` unless a test gives another. Neither is in the candidate file.
+
+`--hindsight-memory <dir>` also counts the `option-eval` records of a memory folder for each backend. This is the exchange shape for the hindsight work of issue 97, which owns telling which score led to which outcome. A record takes its label from `hindsight_outcome` (`resolved`, `ruled_out` or `unknown`). The `outcome` a trace line already has is the operator's word and is never a label.
+
+`--hindsight-outcomes <file>` is a JSON list of `{ environment, incident_id, option, target, hindsight_outcome }`, each with an optional `correlation_id`. An outcome is joined to a record only when all four of `environment`, `incident_id`, `option` and `target` are the same on both. A `correlation_id` by itself joins nothing, and the join writes `hindsight_outcome` and no other field, so what a record says it scored is never changed. The four fields are compared whole and exactly: no field is cut short, and a key is the fields as a JSON list (`JSON.stringify`), so two long ids that start the same, or ids with a separator, a comma or a quote in them, are never taken for one another. An outcome that lacks one of the four is not used. A record is marked `ambiguous` and is not labeled when an outcome for it has another `correlation_id` than its own, or when two outcome words are found for it. Neither word wins.
+
+A record that `src/option-eval-trace.mjs` writes today has no `option` and no `target`. Such a record is counted and is never labeled, so a memory folder of today gives `matched: 0`. Issue 97 adds the two fields.
+
+The records are put into groups before anything is counted: one group for each backend and each set of `environment`, `incident_id`, `option` and `target`. A group is one evaluation, every record after its first is counted in `duplicates_dropped`, and a group is judged as a whole, so the order of the records changes no count. Records that lack one of the four are one evaluation when they share a backend, a `correlation_id` and the fields they do have, as the trace line and the action row of one score do. A group is judged in this order:
+
+The gate words in `gate_action` are a closed list. `deny`, `redirect` and `block` say the gate refused. `allow` and `ask` say it did not. Any other word, and no word, says nothing about the gate: it is not a refusal and it is no sign that the gate did not refuse.
+
+1. A refused gate word (`deny`, `redirect`, `block`) beside `allow` or `ask`: ambiguous.
+2. A refused gate word (`deny`, `redirect` or `block` in `gate_action`, and nothing else): counted under `gate_refusals`, and no label.
+3. One of the four fields missing: unknown, or ambiguous when a record carries an outcome.
+4. Two outcomes (`resolved` beside `ruled_out`), or an outcome the join marked: ambiguous.
+5. Two values of `solves_pct`: ambiguous.
+6. No outcome, no `solves_pct`, or the operator word `not-asked` with neither `allow` nor `ask` in the group: unknown. A gate word outside the list, such as `custom`, does not make a `not-asked` record a label.
+7. Otherwise the group is labeled under its one outcome and is in `matched`.
+
+The operator word `not-asked` is not a gate refusal. An ambiguous group is never labeled: it is counted under `unknown` of its backend, outside `matched`, `resolved`, `ruled_out`, `overconfident` and `solves_brier`, and once more in `ambiguous` beside `duplicates_dropped`. For each backend, `matched + unknown + gate_refusals` is `total`.
 
 A score that was shown leaves a record for `memory dream`: one `option-eval` line in `memory/traces/` and one row in `memory/actions/`, written by `src/option-eval-trace.mjs` and joined by `correlation_id` and `incident_id`. See [Stage 0: traces](memory-architecture.md#stage-0-traces). The record never changes a score, a gate word or an answer, and a row that cannot be written changes nothing.
 

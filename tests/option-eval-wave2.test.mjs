@@ -173,7 +173,7 @@ test("the example config is the default: the rules alone, on for every surface",
   first.backend = "jev";
   assert.deepEqual(await loadOptionEvalConfig(path.join(dir, "absent.json")), expected);
   assert.deepEqual(resolveOptionScorerOptions(expected, {}), { enabled: true, backend: "deterministic", timeoutMs: 1500, apiKey: "" });
-  assert.deepEqual(OPTION_EVAL_KEYS, ["enabled", "backend", "timeoutMs", "baseUrl", "model", "allowRemote", "apiKeyEnv"]);
+  assert.deepEqual(OPTION_EVAL_KEYS, ["enabled", "backend", "timeoutMs", "baseUrl", "model", "allowRemote", "apiKeyEnv", "calibrationFile", "probeConcurrency", "uncertaintyBand"]);
   // The real file is the operator's own and is never in the checkout.
   assert.match(await readFile(path.join(root, ".gitignore"), "utf8"), /^config\/\*\.json$|^config\/option-eval\.json$/m);
 });

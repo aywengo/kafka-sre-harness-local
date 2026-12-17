@@ -1,0 +1,13 @@
+{
+  "version": 1,
+  "status": "candidate",
+  "probes": {
+    "data_loss": { "a": 1, "b": 0 },
+    "irreversible": { "a": 1, "b": 0 },
+    "availability": { "a": 1, "b": 0 },
+    "roll": { "a": 1, "b": 0 },
+    "targets_cause": { "temperature": 1 },
+    "evidence_supports": { "temperature": 1 },
+    "sufficient": { "temperature": 1 }
+  }
+}

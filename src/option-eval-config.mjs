@@ -11,9 +11,30 @@
 
 import { readFile, stat } from "node:fs/promises";
 import { isLocalModelUrl } from "./llm.mjs";
+import {
+  DEFAULT_PROBE_CONCURRENCY,
+  DEFAULT_UNCERTAINTY_BAND,
+  MAX_CALIBRATION_FILE_BYTES,
+  MAX_PROBE_CONCURRENCY,
+  MIN_PROBE_CONCURRENCY,
+  checkedCalibrationPath,
+  checkedProbeConcurrency,
+  checkedUncertaintyBand,
+} from "./option-calibration.mjs";
 import { BACKENDS } from "./option-scorer.mjs";
 
-export const OPTION_EVAL_KEYS = Object.freeze(["enabled", "backend", "timeoutMs", "baseUrl", "model", "allowRemote", "apiKeyEnv"]);
+export { DEFAULT_PROBE_CONCURRENCY, DEFAULT_UNCERTAINTY_BAND, MAX_CALIBRATION_FILE_BYTES, MAX_PROBE_CONCURRENCY, MIN_PROBE_CONCURRENCY };
+
+// "calibrationFile" names a calibration file (src/option-calibration.mjs), "probeConcurrency"
+// is how many probe requests of one option may be out at once (1 to 7, 4 when it is not given),
+// and "uncertaintyBand" is the [lo, hi] a calibrated probability is flagged inside
+// ([0.25, 0.75] when it is not given). A value that is given and wrong is refused here: it is
+// never moved into range. A calibration file that is named and cannot be used is not an error
+// of this file: the scorer then answers from the rules alone and says why.
+export const OPTION_EVAL_KEYS = Object.freeze([
+  "enabled", "backend", "timeoutMs", "baseUrl", "model", "allowRemote", "apiKeyEnv",
+  "calibrationFile", "probeConcurrency", "uncertaintyBand",
+]);
 export const DEFAULT_OPTION_EVAL_TIMEOUT_MS = 1500;
 export const MIN_OPTION_EVAL_TIMEOUT_MS = 50;
 export const MAX_OPTION_EVAL_TIMEOUT_MS = 15000;
@@ -89,6 +110,9 @@ export function parseOptionEvalConfig(value) {
     throw refuse('"model" must be a model name of letters, digits and . _ : / @ + -.');
   }
   const given = fields.baseUrl === undefined ? null : checkedUrl(fields.baseUrl);
+  const calibrationFile = fields.calibrationFile === undefined ? undefined : checkedCalibrationPath(fields.calibrationFile);
+  const probeConcurrency = fields.probeConcurrency === undefined ? undefined : checkedProbeConcurrency(fields.probeConcurrency);
+  const uncertaintyBand = fields.uncertaintyBand === undefined ? undefined : checkedUncertaintyBand(fields.uncertaintyBand);
 
   let baseUrl = given?.text;
   let model = fields.model;
@@ -113,6 +137,9 @@ export function parseOptionEvalConfig(value) {
   if (model !== undefined) config.model = model;
   if (fields.allowRemote !== undefined) config.allowRemote = fields.allowRemote;
   if (fields.apiKeyEnv !== undefined) config.apiKeyEnv = fields.apiKeyEnv;
+  if (calibrationFile !== undefined) config.calibrationFile = calibrationFile;
+  if (probeConcurrency !== undefined) config.probeConcurrency = probeConcurrency;
+  if (uncertaintyBand !== undefined) config.uncertaintyBand = uncertaintyBand;
   return config;
 }
 
@@ -156,6 +183,10 @@ export function resolveOptionScorerOptions(config, env = process.env) {
   if (checked.model !== undefined) options.model = checked.model;
   if (checked.allowRemote !== undefined) options.allowRemote = checked.allowRemote;
   options.apiKey = checked.apiKeyEnv ? String(source[checked.apiKeyEnv] ?? "") : "";
+  // Passed on only when the file gave them, so the settings of every other config are what they were.
+  if (checked.calibrationFile !== undefined) options.calibrationFile = checked.calibrationFile;
+  if (checked.probeConcurrency !== undefined) options.probeConcurrency = checked.probeConcurrency;
+  if (checked.uncertaintyBand !== undefined) options.uncertaintyBand = checked.uncertaintyBand;
   // A sandbox rehearsal: the scorer then sends nothing off this machine. The key is left out
   // when the variable is not set, so the settings of every other run are what they were.
   // The process's own variable counts whatever env was given, so an env cannot hide a sandbox.

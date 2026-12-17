@@ -637,11 +637,15 @@ test("a backend that answers with a redirect is not followed: nothing reaches th
     const option = { decisionAction: "ask", command: DELETE_POD };
     const context = { requiredCollectors: ["a"], observedCollectors: [] };
     const plain = await scoreAskOption(option, context);
-    for (const settings of [{ backend: "local-logprobs", baseUrl }, { backend: "jev", allowRemote: true, baseUrl }]) {
+    // With one probe at a time the count of requests is exact. By default up to four probes are
+    // out at once, so up to four reach the first listener before the first redirect ends them all.
+    // That run is the last one: a request it cancelled may still arrive after the answer.
+    for (const [settings, most] of [[{ backend: "local-logprobs", baseUrl, probeConcurrency: 1 }, 1], [{ backend: "jev", allowRemote: true, baseUrl }, 1], [{ backend: "local-logprobs", baseUrl }, 4]]) {
       hits.first = 0;
       const score = await scoreAskOption(option, context, settings);
       assert.deepEqual([score.backend, score.backendUsed, score.reason], [settings.backend, false, "backend-redirect"]);
-      assert.equal(hits.first, 1, "the first redirect ends the whole answer");
+      assert.equal(score.fallbackReason, "probe-redirect-refused");
+      assert.ok(hits.first >= 1 && hits.first <= most, `the first redirect ends the whole answer: ${hits.first} of at most ${most}`);
       assert.equal(hits.target, 0, "nothing was sent to the redirect target");
       assert.deepEqual([score.riskPercent, score.riskBand, score.solvesPercent, score.solvesBand], [plain.riskPercent, plain.riskBand, plain.solvesPercent, plain.solvesBand]);
       assert.equal(score.probes, null);
@@ -655,13 +659,13 @@ test("a backend that answers with a redirect is not followed: nothing reaches th
   const seen = [];
   const recording = (answer) => async (url, init) => { seen.push(init.redirect); return answer(init); };
   const option = { decisionAction: "ask", command: DELETE_POD };
-  const followed = await scoreAskOption(option, {}, { backend: "local-logprobs", baseUrl: LOCAL, fetchImpl: recording(() => ({ status: 200, redirected: true, json: async () => logprobBody(0.5) })) });
+  const followed = await scoreAskOption(option, {}, { backend: "local-logprobs", baseUrl: LOCAL, probeConcurrency: 1, fetchImpl: recording(() => ({ status: 200, redirected: true, json: async () => logprobBody(0.5) })) });
   assert.deepEqual([followed.backendUsed, followed.reason], [false, "backend-redirect"]);
   for (const status of [301, 302, 303, 307, 308]) {
     const viaJev = await scoreAskOption(option, {}, { backend: "jev", allowRemote: true, baseUrl: REMOTE, fetchImpl: recording(() => ({ status, json: async () => ({}) })) });
     assert.deepEqual([viaJev.backendUsed, viaJev.reason], [false, "backend-redirect"], String(status));
   }
-  const thrown = await scoreAskOption(option, {}, { backend: "local-logprobs", baseUrl: LOCAL, fetchImpl: recording(() => { throw Object.assign(new TypeError("fetch failed"), { cause: new Error("unexpected redirect") }); }) });
+  const thrown = await scoreAskOption(option, {}, { backend: "local-logprobs", baseUrl: LOCAL, probeConcurrency: 1, fetchImpl: recording(() => { throw Object.assign(new TypeError("fetch failed"), { cause: new Error("unexpected redirect") }); }) });
   assert.deepEqual([thrown.backendUsed, thrown.reason], [false, "backend-redirect"]);
   assert.equal(seen.length, 7);
   assert.equal(seen.every((mode) => mode === "error"), true);
