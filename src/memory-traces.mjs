@@ -8,9 +8,9 @@
 // takes a short lockfile beside its daily file (see takeLock). A failed write
 // is { ok: false } and changes nothing else.
 
-import { createHash, randomBytes } from "node:crypto";
+import { createHash } from "node:crypto";
 import { constants } from "node:fs";
-import { link, lstat, mkdir, open, readdir, readFile, rename, unlink } from "node:fs/promises";
+import { lstat, mkdir, open, readdir, readFile, unlink } from "node:fs/promises";
 import path from "node:path";
 import { scrubText } from "./scrub.mjs";
 
@@ -187,7 +187,7 @@ async function plainDir(dir) {
   if (info.isSymbolicLink() || !info.isDirectory()) throw new Error("The trace folder is not a plain directory.");
 }
 
-async function writeTrace(memoryDir, row, fileName = `${row.session_id}.jsonl`, strictCap = false) {
+async function writeTrace(memoryDir, row, fileName = `${row.session_id}.jsonl`, strictCap = false, beforeWrite = null) {
   if (typeof memoryDir !== "string" || memoryDir === "") throw new Error("The memory directory is not set.");
   const root = path.resolve(memoryDir);
   const traces = path.join(root, "traces");
@@ -211,7 +211,7 @@ async function writeTrace(memoryDir, row, fileName = `${row.session_id}.jsonl`, 
       queue = { lines: [], draining: false };
       evalQueues.set(file, queue);
     }
-    queue.lines.push({ text, resolve, reject });
+    queue.lines.push({ text, beforeWrite, resolve, reject });
     if (!queue.draining) drainEvalQueue(file, queue);
   });
 }
@@ -226,109 +226,94 @@ async function drainEvalQueue(file, queue) {
     const turn = queue.lines.splice(0, MAX_LINES_PER_LOCK);
     let release = null;
     let handle = null;
+    let failure = null;
+    const errors = new Map();
     try {
       release = await takeLock(`${file}.lock`);
       handle = await open(file, OPEN_FLAGS, 0o600);
       for (const item of turn) {
         try {
-          await appendTo(handle, item.text, true);
-          item.resolve();
+          await appendTo(handle, item.text, true, item.beforeWrite);
         } catch (error) {
-          item.reject(error);
+          errors.set(item, error);
         }
       }
     } catch (error) {
-      for (const item of turn) item.reject(error);
+      failure = error;
     } finally {
       await handle?.close().catch(() => undefined);
       await release?.();
+    }
+    // Each writer hears back only once the lock is released.
+    for (const item of turn) {
+      const error = failure ?? errors.get(item);
+      if (error) item.reject(error);
+      else item.resolve();
     }
   }
   queue.draining = false;
   evalQueues.delete(file);
 }
 
-// The lock beside an eval file: one file made with O_CREAT|O_EXCL, so only one
-// writer holds it. A writer that cannot take it in LOCK_ATTEMPTS tries gives
-// up, and nothing is written. A lock older than LOCK_STALE_MS was left by a
-// writer that died between the two steps, and is removed. A lock that is a
-// link or not a regular file is never touched, and nothing is written.
-export const LOCK_STALE_MS = 2000;
-// At most about 800 ms of waiting, inside the eval write's 1000 ms timer.
-const LOCK_ATTEMPTS = 40;
+// The lock beside an eval file: one file made with O_CREAT|O_EXCL|O_NOFOLLOW,
+// so only one writer holds it. A lock that is there is never removed or moved
+// by anyone but its holder, however old it is: its age says nothing about
+// whether the holder is alive, and a paused holder that has already checked the
+// size will still append. A writer that cannot take the lock within
+// LOCK_WAIT_MS gives up and writes nothing ({ ok: false }). A lock that is a
+// link or not a regular file is never touched, and nothing is written. A lock
+// left by a writer that was killed stops eval rows for that UTC day only: the
+// next day has its own file and its own lock, and the old lock can be deleted
+// by hand once no harness process is running.
+// At most LOCK_WAIT_MS of waiting, inside the eval write's 1000 ms timer.
+const LOCK_WAIT_MS = 600;
 const LOCK_RETRY_MS = 10;
 const LOCK_FLAGS = (constants.O_WRONLY ?? 0) | (constants.O_CREAT ?? 0) | (constants.O_EXCL ?? 0) | (constants.O_NOFOLLOW ?? 0);
 
 async function takeLock(lockPath) {
-  for (let attempt = 0; attempt < LOCK_ATTEMPTS; attempt += 1) {
+  const deadline = Date.now() + LOCK_WAIT_MS;
+  for (;;) {
+    let handle = null;
     try {
-      const handle = await open(lockPath, LOCK_FLAGS, 0o600);
+      handle = await open(lockPath, LOCK_FLAGS, 0o600);
+    } catch (error) {
+      if (error?.code !== "EEXIST") throw error;
+    }
+    if (handle) {
       let ino;
       try {
         ino = (await handle.stat()).ino;
-      } finally {
-        await handle.close();
+      } catch (error) {
+        // Without its inode the lock cannot be told apart from another's, so
+        // it is left in place rather than removed by name.
+        await handle.close().catch(() => undefined);
+        throw error;
       }
       return async () => {
-        // Only this writer's own lock is removed.
+        // The holder closes its handle, then removes the lock only while the
+        // name still points at the file it made.
+        await handle.close().catch(() => undefined);
         try {
-          const now = await lstat(lockPath);
-          if (now.ino === ino) await unlink(lockPath);
+          if ((await lstat(lockPath)).ino === ino) await unlink(lockPath);
         } catch {
           // Already gone.
         }
       };
-    } catch (error) {
-      if (error?.code !== "EEXIST") throw error;
     }
-    let held;
+    let held = null;
     try {
       held = await lstat(lockPath);
-    } catch {
-      continue;
+    } catch (error) {
+      // Released between the two calls: try again at once. Anything else fails.
+      if (error?.code !== "ENOENT") throw error;
     }
-    if (held.isSymbolicLink() || !held.isFile()) throw new Error("The eval lock is not a regular file.");
-    if (Date.now() - held.mtimeMs > LOCK_STALE_MS) {
-      await clearStaleLock(lockPath);
-      continue;
+    if (held && (held.isSymbolicLink() || !held.isFile())) throw new Error("The eval lock is not a regular file.");
+    if (Date.now() >= deadline) throw new Error("The eval file is busy.");
+    if (held) {
+      await new Promise((resolve) => {
+        setTimeout(resolve, LOCK_RETRY_MS + Math.floor(Math.random() * LOCK_RETRY_MS));
+      });
     }
-    await new Promise((resolve) => {
-      setTimeout(resolve, LOCK_RETRY_MS + Math.floor(Math.random() * LOCK_RETRY_MS));
-    });
-  }
-  throw new Error("The eval file is busy.");
-}
-
-// Removes the lock at lockPath only when the file it removes is stale. Judging
-// the path and then unlinking it would be two steps: another waiter could clear
-// the same stale lock and take a fresh one in between, and the unlink would then
-// delete that live lock (on Linux the fresh lock can even reuse the old inode
-// number). So the lock is first moved aside in one rename, and only the file
-// that was moved is judged. A live lock moved by mistake is linked back to its
-// name, with its inode, so its writer still releases it, unless a newer writer
-// already holds the name. Never throws. True when a stale lock was removed.
-export async function clearStaleLock(lockPath, now = Date.now()) {
-  const aside = `${lockPath}.${process.pid}.${randomBytes(6).toString("hex")}.stale`;
-  try {
-    await rename(lockPath, aside);
-  } catch {
-    // Gone already: released, or cleared by another waiter.
-    return false;
-  }
-  try {
-    const moved = await lstat(aside);
-    if (!moved.isFile()) {
-      // Not a lock this module makes: put it back as it was.
-      await rename(aside, lockPath).catch(() => undefined);
-      return false;
-    }
-    if (now - moved.mtimeMs > LOCK_STALE_MS) return true;
-    await link(aside, lockPath).catch(() => undefined);
-    return false;
-  } catch {
-    return false;
-  } finally {
-    await unlink(aside).catch(() => undefined);
   }
 }
 
@@ -341,12 +326,14 @@ async function appendLine(file, text, strictCap) {
   }
 }
 
-async function appendTo(handle, text, strictCap) {
+async function appendTo(handle, text, strictCap, beforeWrite = null) {
   const info = await handle.stat();
   if (!info.isFile()) throw new Error("The trace file is not a regular file.");
   if (info.size > MAX_FILE_BYTES) throw new Error("The trace file is full.");
   // An eval file never grows past the cap, even by one line.
   if (strictCap && info.size + Buffer.byteLength(text) > MAX_FILE_BYTES) throw new Error("The eval file is full.");
+  // A test's barrier only; null in production.
+  if (beforeWrite) await beforeWrite();
   // One write of the whole line through an O_APPEND handle, so two writers
   // never interleave inside a line.
   const bytes = Buffer.from(text, "utf8");
@@ -545,7 +532,10 @@ export function parseEvalRow(value) {
 // Never throws. { ok: true, entry } when the line was written, { ok: false }
 // otherwise: a bad row, a line over MAX_LINE_BYTES, a full file, a folder that
 // is a link, a write that fails or that outlasts its timer.
-export async function appendEvalTrace(memoryDir, entry, now = new Date()) {
+// testing.beforeWrite is a barrier for tests only: a function awaited under the
+// lock, after the size check and before the write. Nothing in src passes it,
+// and anything that is not a function is ignored.
+export async function appendEvalTrace(memoryDir, entry, now = new Date(), testing = {}) {
   let timer = null;
   try {
     const row = buildEvalEntry(entry, now);
@@ -556,7 +546,8 @@ export async function appendEvalTrace(memoryDir, entry, now = new Date()) {
     const bound = new Promise((_, reject) => {
       timer = setTimeout(() => reject(new Error("The eval write timed out.")), WRITE_TIMEOUT_MS);
     });
-    const work = writeTrace(memoryDir, row, evalFileName(new Date(row.at)), true);
+    const beforeWrite = typeof testing?.beforeWrite === "function" ? testing.beforeWrite : null;
+    const work = writeTrace(memoryDir, row, evalFileName(new Date(row.at)), true, beforeWrite);
     work.catch(() => undefined);
     await Promise.race([work, bound]);
     return { ok: true, entry: row };

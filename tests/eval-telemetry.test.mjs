@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import { lstat, mkdir, mkdtemp, readdir, readFile, rm, symlink, utimes, writeFile } from "node:fs/promises";
+import { constants } from "node:fs";
+import { lstat, mkdir, mkdtemp, open, readdir, readFile, rm, symlink, unlink, utimes, writeFile } from "node:fs/promises";
 import http from "node:http";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -11,7 +12,6 @@ import {
   appendEvalTrace, buildEvalEntry, EVAL_COUNTS, EVAL_GUARD_CODES, EVAL_KINDS, EVAL_SURFACES, evalFileName, MAX_EVAL_COUNT, MAX_FILE_BYTES,
   MAX_LINE_BYTES, normalizeEvalModel, parseEvalRow, readSessionTraces,
 } from "../src/memory-traces.mjs";
-import * as traces from "../src/memory-traces.mjs";
 import { diagnoseEvalEntry, optionsEvalEntry, reportEvalEntries, reportSurface } from "../src/eval-telemetry.mjs";
 import { proseGateCounts } from "../src/prose-gate.mjs";
 import { collectEvals, parseEvalQuery, renderEvalsPage } from "../src/evals-page.mjs";
@@ -167,7 +167,7 @@ test("many writers at once leave one whole line each, never interleaved", async 
   assert.deepEqual(lines.map((line) => JSON.parse(line).counts.not_checked_count).sort((a, b) => a - b), Array.from({ length: 200 }, (_, i) => i));
 });
 
-test("an eval write waits for the lockfile: a held lock writes nothing, a stale one is removed, a lock that is a link or a folder is never touched", async () => {
+test("an eval write waits for the lockfile: a held lock writes nothing however old it is, a lock that is a link or a folder is never touched", async () => {
   const entry = { kind: "eval", surface: "triage", model: "stub", counts: { repaired: 1 } };
   const memory = await temp();
   const file = evalFile(memory);
@@ -176,17 +176,24 @@ test("an eval write waits for the lockfile: a held lock writes nothing, a stale 
 
   // Another writer holds the lock: nothing is written, and its lock is left alone.
   await writeFile(`${file}.lock`, "");
+  const held = await lstat(`${file}.lock`);
   assert.deepEqual(await appendEvalTrace(memory, entry, NOW), { ok: false, entry: null });
   assert.equal(await readFile(file, "utf8"), "");
-  assert.equal((await lstat(`${file}.lock`)).isFile(), true);
+  assert.equal((await lstat(`${file}.lock`)).ino, held.ino);
 
-  // A lock older than LOCK_STALE_MS (2 s) was left by a writer that died: it is removed and the line is written.
+  // A lock a minute old is still a lock: its age does not prove its writer died.
   const old = new Date(Date.now() - 60_000);
   await utimes(`${file}.lock`, old, old);
+  assert.deepEqual(await appendEvalTrace(memory, entry, NOW), { ok: false, entry: null });
+  assert.equal(await readFile(file, "utf8"), "");
+  assert.equal((await lstat(`${file}.lock`)).ino, held.ino, "the old lock is left in place, the same file");
+  assert.deepEqual((await readdir(path.dirname(file))).filter((name) => name !== path.basename(file) && name !== `${path.basename(file)}.lock`), [], "nothing is moved aside");
+
+  // Once the lock is deleted by hand, the next write takes it, appends and removes its own lock.
+  await rm(`${file}.lock`);
   assert.equal((await appendEvalTrace(memory, entry, NOW)).ok, true);
   assert.equal((await readFile(file, "utf8")).split("\n").filter(Boolean).length, 1);
   await assert.rejects(lstat(`${file}.lock`), { code: "ENOENT" }, "the writer removes its own lock");
-  assert.deepEqual((await readdir(path.dirname(file))).filter((name) => name.endsWith(".stale")), [], "nothing moved aside is left");
 
   // A lock that is a link or a folder is not a lock this module made.
   const target = path.join(memory, "elsewhere.txt");
@@ -200,37 +207,125 @@ test("an eval write waits for the lockfile: a held lock writes nothing, a stale 
   assert.equal((await readFile(file, "utf8")).split("\n").filter(Boolean).length, 1);
 });
 
-test("a stale-lock takeover removes only the stale file it moved: a live lock found in its place keeps its name and inode", async () => {
-  const { clearStaleLock } = traces;
-  assert.equal(typeof clearStaleLock, "function");
+test("a live writer, emulated call by call and paused after its 4 MiB size check past the old 2 s threshold, keeps its lock: a contending writer leaves it and writes nothing, and the file stays at or under 4 MiB", async () => {
   const memory = await temp();
-  const lockPath = `${evalFile(memory)}.lock`;
-  await mkdir(path.dirname(lockPath), { recursive: true });
-  const asides = async () => (await readdir(path.dirname(lockPath))).filter((name) => name.endsWith(".stale"));
+  const file = evalFile(memory);
+  const lockPath = `${file}.lock`;
+  await mkdir(path.dirname(file), { recursive: true });
+  const lineA = `${JSON.stringify(buildEvalEntry({ kind: "eval", surface: "triage", model: "writer-a", counts: { repaired: 1 } }, NOW))}\n`;
+  const entryB = { kind: "eval", surface: "triage", model: "writer-b", counts: { repaired: 1 } };
+  assert.equal(Buffer.byteLength(lineA), Buffer.byteLength(`${JSON.stringify(buildEvalEntry(entryB, NOW))}\n`));
+  // Room for one more line of this size, and not for two.
+  await writeFile(file, lineA.repeat(Math.floor(MAX_FILE_BYTES / Buffer.byteLength(lineA)) - 1));
 
-  // The race this closes: waiter C judged the lock stale, but waiter B cleared it
-  // and took a fresh one first. C's takeover now finds B's live lock and must
-  // leave it, with the inode B's release checks.
-  await writeFile(lockPath, "");
-  const live = await lstat(lockPath);
-  assert.equal(await clearStaleLock(lockPath), false);
-  assert.equal((await lstat(lockPath)).ino, live.ino);
-  assert.deepEqual(await asides(), []);
+  // Writer A is live. It takes the lock and checks the size the way
+  // appendEvalTrace does: O_CREAT|O_EXCL|O_NOFOLLOW lock, then the size of an
+  // O_APPEND handle. Its line fits.
+  const lockA = await open(lockPath, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW, 0o600);
+  const lockIno = (await lockA.stat()).ino;
+  const outA = await open(file, constants.O_WRONLY | constants.O_APPEND | constants.O_NOFOLLOW);
+  assert.ok((await outA.stat()).size + Buffer.byteLength(lineA) <= MAX_FILE_BYTES, "A's line fits when A checks");
 
-  // A stale lock is removed.
+  // Barrier: A pauses here, between its size check and its write, for longer
+  // than the old 2 s stale threshold. Its lock is now a minute old.
   const old = new Date(Date.now() - 60_000);
   await utimes(lockPath, old, old);
-  assert.equal(await clearStaleLock(lockPath), true);
-  await assert.rejects(lstat(lockPath), { code: "ENOENT" });
-  assert.deepEqual(await asides(), []);
 
-  // Nothing to take over, or a folder in the lock's place: nothing is removed.
-  assert.equal(await clearStaleLock(lockPath), false);
-  await mkdir(lockPath);
+  // Writer B contends near the cap through the real writer, while A is paused.
+  const resultB = await appendEvalTrace(memory, entryB, NOW);
+  const lockDuringPause = await lstat(lockPath).catch(() => null);
+
+  // A resumes: it passed its size check, so it appends its line, closes its
+  // handles and removes its own lock, checked by inode.
+  await outA.write(lineA);
+  await outA.close();
+  await lockA.close();
+  if ((await lstat(lockPath).catch(() => null))?.ino === lockIno) await unlink(lockPath);
+
+  const after = await readFile(file);
+  assert.ok(after.length <= MAX_FILE_BYTES, `${after.length} bytes is over the ${MAX_FILE_BYTES} cap`);
+  const lines = after.toString("utf8").split("\n");
+  assert.equal(lines.pop(), "", "the file ends with a whole line");
+  for (const each of lines) assert.ok(parseEvalRow(JSON.parse(each)), each);
+  assert.deepEqual(resultB, { ok: false, entry: null }, "the contending writer drops its row");
+  assert.equal(lockDuringPause?.ino, lockIno, "the paused writer's lock was left in place, the same file");
+  assert.equal(JSON.parse(lines.at(-1)).model, "writer-a", "the paused writer finished");
+  assert.equal(lines.filter((each) => JSON.parse(each).model === "writer-b").length, 0);
+  await assert.rejects(lstat(lockPath), { code: "ENOENT" }, "no lock is left behind");
+});
+
+test("the real writer, paused at its barrier after the 4 MiB size check in another process, keeps its lock while a contending writer drops its row, then finishes under the cap", async () => {
+  const memory = await temp();
+  const file = evalFile(memory);
+  const lockPath = `${file}.lock`;
+  await mkdir(path.dirname(file), { recursive: true });
+  const entryA = { kind: "eval", surface: "triage", model: "writer-a", counts: { repaired: 1 } };
+  const entryB = { kind: "eval", surface: "triage", model: "writer-b", counts: { repaired: 1 } };
+  const lineA = `${JSON.stringify(buildEvalEntry(entryA, NOW))}\n`;
+  // Room for one more line of this size, and not for two.
+  await writeFile(file, lineA.repeat(Math.floor(MAX_FILE_BYTES / Buffer.byteLength(lineA)) - 1));
+
+  // Writer A: appendEvalTrace in a child process. Its barrier runs under the
+  // lock, after the size check and before the write: it says "paused" and waits
+  // for a line on stdin.
+  const script = [
+    "const { appendEvalTrace } = await import(process.env.EVAL_MODULE);",
+    "const go = new Promise((resolve) => { process.stdin.once('data', () => { process.stdin.pause(); resolve(); }); });",
+    "const entry = { kind: 'eval', surface: 'triage', model: 'writer-a', counts: { repaired: 1 } };",
+    "let paused = false;",
+    "await appendEvalTrace(process.env.EVAL_MEMORY, entry, new Date(process.env.EVAL_NOW), { beforeWrite: async () => { paused = true; process.stdout.write('paused\\n'); await go; } });",
+    // A writer that never reached the barrier stops listening, so it exits.
+    "if (!paused) process.stdin.destroy();",
+  ].join("\n");
+  const child = spawn(process.execPath, ["--input-type=module", "-e", script], {
+    env: { ...process.env, EVAL_MODULE: new URL("../src/memory-traces.mjs", import.meta.url).href, EVAL_MEMORY: memory, EVAL_NOW: NOW.toISOString() },
+    stdio: ["pipe", "pipe", "pipe"],
+  });
+  let out = "";
+  let err = "";
+  child.stderr.on("data", (chunk) => { err += chunk; });
+  const exited = new Promise((resolve) => { child.on("exit", resolve); });
+  const paused = await new Promise((resolve) => {
+    child.stdout.on("data", (chunk) => {
+      out += chunk;
+      if (out.includes("paused")) resolve(true);
+    });
+    exited.then(() => resolve(false));
+  });
+  assert.ok(paused, `writer A stopped at its barrier: ${err}`);
+
+  // A is paused past the old 2 s stale threshold: its lock is now a minute old.
+  const held = await lstat(lockPath);
+  const old = new Date(Date.now() - 60_000);
   await utimes(lockPath, old, old);
-  assert.equal(await clearStaleLock(lockPath), false);
-  assert.equal((await lstat(lockPath)).isDirectory(), true);
-  assert.deepEqual(await asides(), []);
+
+  // Writer B contends near the cap from this process, with its own queue.
+  const resultB = await appendEvalTrace(memory, entryB, NOW);
+  const lockDuringPause = await lstat(lockPath).catch(() => null);
+
+  // A resumes, writes and releases its own lock.
+  child.stdin.end("go\n");
+  assert.equal(await exited, 0, err);
+
+  const after = await readFile(file);
+  assert.ok(after.length <= MAX_FILE_BYTES, `${after.length} bytes is over the ${MAX_FILE_BYTES} cap`);
+  const lines = after.toString("utf8").split("\n");
+  assert.equal(lines.pop(), "", "the file ends with a whole line");
+  for (const each of lines) assert.ok(parseEvalRow(JSON.parse(each)), each);
+  assert.deepEqual(resultB, { ok: false, entry: null }, "the contending writer drops its row");
+  assert.equal(lockDuringPause?.ino, held.ino, "the paused writer's lock was left in place, the same file");
+  // A's own result can outlast its 1000 ms timer while it is held at the
+  // barrier, so that it finished is read from the file and its lock.
+  assert.equal(JSON.parse(lines.at(-1)).model, "writer-a", "the paused writer finished");
+  assert.equal(lines.filter((each) => JSON.parse(each).model === "writer-b").length, 0);
+  await assert.rejects(lstat(lockPath), { code: "ENOENT" }, "the writer removed its own lock");
+});
+
+test("no module passes the eval write's test barrier", async () => {
+  for (const name of await readdir(path.join(root, "src"))) {
+    if (!name.endsWith(".mjs") || name === "memory-traces.mjs") continue;
+    assert.doesNotMatch(await readFile(path.join(root, "src", name), "utf8"), /beforeWrite/, name);
+  }
 });
 
 test("eight processes appending two lines under the 4 MiB cap never pass it, and every line stays whole JSONL", async () => {
