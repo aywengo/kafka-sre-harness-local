@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
-import { access, mkdtemp, readFile, writeFile } from "node:fs/promises";
+import { access, mkdir, mkdtemp, readFile, writeFile } from "node:fs/promises";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -39,6 +39,7 @@ import {
   transformViolations,
   validateGold,
 } from "../scripts/calibrate-option-scorer.mjs";
+import * as calibrate from "../scripts/calibrate-option-scorer.mjs";
 import { calibrateProbability, loadCalibrationFile, parseCalibration } from "../src/option-calibration.mjs";
 import { recordOptionEval } from "../src/option-eval-trace.mjs";
 import { BACKENDS, PROBE_IDS, RISK_PROBES, SOLVES_PROBES, scoreAskOption } from "../src/option-scorer.mjs";
@@ -53,6 +54,9 @@ const REMOTE = `https://scorer.${"invalid"}/v1`;
 const ALL_PROBES = [...RISK_PROBES, ...SOLVES_PROBES];
 const READS = ["read-pods-describe", "read-pods-list", "read-release-kafka-resource", "read-release-status", "read-topics-describe", "read-topics-list-resources"];
 const run = promisify(execFile);
+// Read from the whole module, so a test that needs one of them fails by itself where the
+// script does not have it yet.
+const { HINDSIGHT_AMBIGUOUS, HINDSIGHT_IDENTITY_FIELDS, answeredSevenProbes, joinHindsightOutcomes } = calibrate;
 
 const sha256 = (data) => createHash("sha256").update(data).digest("hex");
 const tempDir = () => mkdtemp(path.join(tmpdir(), "kafka-sre-calibrate-"));
@@ -353,7 +357,8 @@ test("a run fits on one side, measures on the other, and publishes the label cou
   assert.deepEqual([report.backend, report.seed, report.gold.families, report.gold.scenarios], ["local-logprobs", 7, 12, 25]);
   assert.deepEqual(report.scored, { total: 25, answered: 25, fallbacks: {} });
   assert.equal(report.monotonicity_violations, 0);
-  assert.equal(report.latency_ms.requests, 151);
+  assert.equal(report.latency_ms.request_diagnostic.requests, 151);
+  assert.deepEqual([report.latency_ms.option_seven_probe.completed_seven_probe, report.latency_ms.option_seven_probe.total_scenarios], [19, 25]);
 
   // The two sides share nothing, and every row is on the side of its family.
   const { fit_families: fitNames, eval_families: evalNames } = report.split;
@@ -444,7 +449,7 @@ test("the candidate is a calibration the scorer's own check takes, and the score
   assert.ok(applied.riskPercent >= applied.floorPercent && applied.solvesPercent <= applied.ceilingPercent);
 });
 
-test("the latency of a run is read from the clock that was given: p50 35 ms and p95 50 ms", async () => {
+test("the latency of one request is read from the clock that was given: p50 35 ms and p95 50 ms", async () => {
   const gold = await loadGold();
   // Each request takes the next of five durations. Of 151 requests, 31 take 15 ms and 30 take
   // each of 20, 35, 40 and 50. p50 is the 76th of the sorted list: 35. p95 is the 144th: 50.
@@ -452,7 +457,127 @@ test("the latency of a run is read from the clock that was given: p50 35 ms and 
   let clock = 1000;
   const stub = oracleFetch(gold, (count) => { clock += durations[(count - 1) % durations.length]; });
   const { report } = await runCalibration({ gold, seed: 3, now: () => clock, scorerOptions: { backend: "local-logprobs", baseUrl: LOCAL, model: "mock", probeConcurrency: 1, fetchImpl: stub.fetchImpl } });
-  assert.deepEqual(report.latency_ms, { p50: 35, p95: 50, requests: 151 });
+  assert.deepEqual(Object.keys(report.latency_ms), ["option_seven_probe", "request_diagnostic"]);
+  assert.deepEqual(report.latency_ms.request_diagnostic, { p50: 35, p95: 50, requests: 151 });
+  assert.deepEqual(Object.keys(report.latency_ms.option_seven_probe), ["p50", "p95", "completed_seven_probe", "total_scenarios"]);
+});
+
+// A scorer for a test. It is the real one, and the clock also moves outside the requests: 2 ms
+// before the scorer is called and 3 ms after it answers. A latency that is added up from the
+// requests alone misses those 5 ms, and a latency taken around the whole option has them.
+function slowScorer(tick, change = (score) => score) {
+  return async (option, context, settings) => {
+    tick(2);
+    const score = await scoreAskOption(option, context, settings);
+    tick(3);
+    return change(score, option);
+  };
+}
+
+test("two jev requests one after the other are one option latency: 85 ms end to end, with 30 ms and 50 ms as request diagnostics", async () => {
+  const gold = await loadGold();
+  let clock = 500;
+  const tick = (ms) => { clock += ms; };
+  const sent = [];
+  // The four questions of Risk take 50 ms, the three of Solves 30 ms.
+  const fetchImpl = async (url, init) => {
+    const ids = JSON.parse(init.body).probes.map((probe) => probe.id);
+    sent.push(ids.length);
+    tick(ids.length === 4 ? 50 : 30);
+    return { status: 200, text: async () => JSON.stringify({ scores: Object.fromEntries(ids.map((id, i) => [id, 0.2 + 0.1 * i])) }) };
+  };
+  const { report, rows } = await runCalibration({ gold, now: () => clock, scoreImpl: slowScorer(tick), scorerOptions: { backend: "jev", allowRemote: true, baseUrl: REMOTE, fetchImpl } });
+  // A change is two requests, four questions and then three. An inspection is one request.
+  assert.deepEqual([sent.filter((count) => count === 4).length, sent.filter((count) => count === 3).length], [19, 25]);
+  // Each of the 19 changes took 2 + 50 + 30 + 3 = 85 ms as a whole: one duration for each
+  // option, not two. The 6 inspections took 35 ms and are not in it.
+  assert.deepEqual(report.latency_ms.option_seven_probe, { p50: 85, p95: 85, completed_seven_probe: 19, total_scenarios: 25 });
+  // The requests by themselves: 25 of 30 ms and 19 of 50 ms. p50 is the 22nd of 44: 30. p95 is the 42nd: 50.
+  assert.deepEqual(report.latency_ms.request_diagnostic, { p50: 30, p95: 50, requests: 44 });
+  assert.equal(rows.filter((row) => answeredSevenProbes(row.score)).length, 19);
+});
+
+test("the rounds of local-logprobs requests of one option are one option latency", async () => {
+  const gold = await loadGold();
+  for (const probeConcurrency of [1, 4]) {
+    let clock = 0;
+    const tick = (ms) => { clock += ms; };
+    let first = true;
+    // Every request takes 10 ms. The first change that is scored is held 20 ms more after its answer.
+    const scoreImpl = slowScorer(tick, (score) => {
+      if (first && !score.hardReadOnly) {
+        first = false;
+        tick(20);
+      }
+      return score;
+    });
+    const stub = oracleFetch(gold, () => tick(10));
+    const { report } = await runCalibration({ gold, now: () => clock, scoreImpl, scorerOptions: { backend: "local-logprobs", baseUrl: LOCAL, model: "mock", probeConcurrency, fetchImpl: stub.fetchImpl } });
+    // Seven requests of 10 ms and the 5 ms around them: 75 ms for 18 changes and 95 ms for one.
+    // p50 is the 10th of 19: 75. p95 is the 19th: 95.
+    assert.deepEqual(report.latency_ms.option_seven_probe, { p50: 75, p95: 95, completed_seven_probe: 19, total_scenarios: 25 }, `concurrency ${probeConcurrency}`);
+    assert.equal(report.latency_ms.request_diagnostic.requests, 151);
+    // One at a time, each request is its own 10 ms.
+    if (probeConcurrency === 1) assert.deepEqual(report.latency_ms.request_diagnostic, { p50: 10, p95: 10, requests: 151 });
+  }
+});
+
+test("an inspection, a refused option, a run of the rules and a fallback are not a seven-probe option", async () => {
+  const gold = await loadGold();
+  const local = (fetchImpl) => ({ backend: "local-logprobs", baseUrl: LOCAL, model: "mock", fetchImpl });
+  const none = { p50: null, p95: null, completed_seven_probe: 0, total_scenarios: 25 };
+
+  // One real score of each kind.
+  const change = { decisionAction: "ask", command: "kubectl --context kind-lab -n kafka delete pod lab-broker-0" };
+  const yes = async () => ({ status: 200, json: async () => logprobBody(0.6) });
+  const full = await scoreAskOption(change, {}, local(yes));
+  assert.equal(answeredSevenProbes(full), true);
+  assert.equal(answeredSevenProbes(await scoreAskOption({ command: "kubectl --context kind-lab -n kafka get pods" }, {}, local(yes))), false, "an inspection is asked three questions");
+  assert.equal(answeredSevenProbes(await scoreAskOption({ ...change, decisionAction: "deny" }, {}, local(yes))), false, "a refused option is asked nothing");
+  assert.equal(answeredSevenProbes(await scoreAskOption(change, {})), false, "the rules ask nothing");
+  assert.equal(answeredSevenProbes(await scoreAskOption(change, {}, local(async () => ({ status: 500, json: async () => ({}) })))), false, "a fallback has no answer");
+  // Each condition by itself, on a score that has all seven answers.
+  assert.equal(answeredSevenProbes({ ...full, hardBlocked: true }), false);
+  assert.equal(answeredSevenProbes({ ...full, hardReadOnly: true }), false);
+  assert.equal(answeredSevenProbes({ ...full, backendUsed: false }), false);
+  assert.equal(answeredSevenProbes({ ...full, probes: { ...full.probes, solves: { ...full.probes.solves, sufficient: Number.NaN } } }), false);
+  const { roll: _roll, ...threeOfRisk } = full.probes.risk;
+  assert.equal(answeredSevenProbes({ ...full, probes: { ...full.probes, risk: threeOfRisk } }), false);
+  assert.equal(answeredSevenProbes({ ...full, probes: null }), false);
+  assert.equal(answeredSevenProbes(null), false);
+
+  // A run of the rules: no request, no option latency.
+  const rules = await runCalibration({ gold });
+  assert.deepEqual(rules.report.latency_ms, { option_seven_probe: none, request_diagnostic: { p50: null, p95: null, requests: 0 } });
+
+  // Every option falls back. Time passes in each request, and none of it is an option latency.
+  let clock = 0;
+  const tick = (ms) => { clock += ms; };
+  const broken = async () => {
+    tick(40);
+    return { status: 200, json: async () => ({ choices: [] }) };
+  };
+  const failed = await runCalibration({ gold, now: () => clock, scoreImpl: slowScorer(tick), scorerOptions: local(broken) });
+  assert.equal(failed.report.scored.answered, 0);
+  assert.ok(clock > 0);
+  assert.deepEqual(failed.report.latency_ms.option_seven_probe, none);
+
+  // Four of the 19 changes are made not to count, one for each condition. 15 are left, at
+  // seven requests of 10 ms and the 5 ms around them.
+  clock = 0;
+  let changes = 0;
+  const flip = (score) => {
+    if (score.hardReadOnly) return score;
+    changes += 1;
+    if (changes === 1) return { ...score, hardBlocked: true };
+    if (changes === 2) return { ...score, hardReadOnly: true };
+    if (changes === 3) return { ...score, backendUsed: false };
+    if (changes === 4) return { ...score, probes: { ...score.probes, risk: { ...score.probes.risk, roll: null } } };
+    return score;
+  };
+  const mixed = await runCalibration({ gold, now: () => clock, scoreImpl: slowScorer(tick, flip), scorerOptions: local(oracleFetch(gold, () => tick(10)).fetchImpl) });
+  assert.deepEqual(mixed.report.latency_ms.option_seven_probe, { p50: 75, p95: 75, completed_seven_probe: 15, total_scenarios: 25 });
+  assert.equal(mixed.report.latency_ms.request_diagnostic.requests, 151);
 });
 
 test("how often a score is flagged as uncertain is counted over the scores the backend answered", async () => {
@@ -469,7 +594,7 @@ test("how often a score is flagged as uncertain is counted over the scores the b
   const rules = await runCalibration({ gold });
   assert.equal(rules.report.uncertainty_escalation_rate, UNAVAILABLE);
   assert.equal(rules.candidate, null);
-  assert.deepEqual(rules.report.latency_ms, { p50: null, p95: null, requests: 0 });
+  assert.equal(rules.report.latency_ms.request_diagnostic.requests, 0);
   for (const id of PROBE_IDS) assert.equal(rules.report.probes[id].skipped, "no-probe-probabilities", id);
 });
 
@@ -690,8 +815,14 @@ test("the script runs against a mock server on 127.0.0.1, in this process and as
     assert.equal(server.seen.length, 151);
     // The cache count is the server's own: 100 tokens on each of 151 answers.
     assert.deepEqual(report.cache, { cached_tokens: 15100, reports: 151 });
-    assert.equal(typeof report.latency_ms.p50, "number");
-    assert.ok(report.latency_ms.p95 >= report.latency_ms.p50);
+    const { option_seven_probe: whole, request_diagnostic: each } = report.latency_ms;
+    assert.deepEqual([whole.completed_seven_probe, whole.total_scenarios, each.requests], [19, 25, 151]);
+    for (const found of [whole, each]) {
+      assert.equal(typeof found.p50, "number");
+      assert.ok(found.p95 >= found.p50);
+    }
+    // The candidate that was written holds no clock and no latency.
+    assert.equal(/latency|p50|p95|_ms|clock/.test(await readFile(inProcess, "utf8")), false);
 
     // As a command, twice with one seed.
     const files = [path.join(dir, "run-1.json"), path.join(dir, "run-2.json")];
@@ -699,7 +830,8 @@ test("the script runs against a mock server on 127.0.0.1, in this process and as
       const { stdout, stderr } = await run(process.execPath, [SCRIPT, "--backend", "local-logprobs", "--base-url", server.baseUrl, "--model", "mock", "--seed", "7", "--out", file], { cwd: root });
       assert.equal(stderr, "");
       assert.match(stdout, /Monotonicity violations: 0\./);
-      assert.match(stdout, /Latency of a probe request: p50 [\d.]+ ms, p95 [\d.]+ ms over 151 requests\./);
+      assert.match(stdout, /Latency of a seven-probe option, end to end: p50 [\d.]+ ms, p95 [\d.]+ ms over 19 of 25 scenarios\./);
+      assert.match(stdout, /Latency of one request \(a diagnostic\): p50 [\d.]+ ms, p95 [\d.]+ ms over 151 requests\./);
       assert.match(stdout, /Prompt tokens the server says it took from its cache: 15100\./);
       assert.match(stdout, /Candidate written\. It is not in use/);
     }
@@ -741,89 +873,286 @@ test("the hindsight shapes are fixed", () => {
   assert.equal(hindsightRecord({ option_eval: { backend: "other" } }), null);
   assert.equal(hindsightRecord(null), null);
   assert.equal(hindsightRecord({ option_eval: { backend: "jev", solves_pct: 170 } }).solves_pct, null);
+  // An evaluation is told by four fields, and the word the join writes is not one of the outcomes.
+  assert.deepEqual(HINDSIGHT_IDENTITY_FIELDS, ["environment", "incident_id", "option", "target"]);
+  assert.equal(HINDSIGHT_AMBIGUOUS, "ambiguous");
+  assert.equal(HINDSIGHT_OUTCOMES.includes(HINDSIGHT_AMBIGUOUS), false);
+  assert.equal(hindsightRecord({ hindsight_outcome: "ambiguous", option_eval: { backend: "jev" } }).hindsight_outcome, "ambiguous");
+  assert.deepEqual(Object.keys(hindsightAggregate([])), ["version", "duplicates_dropped", "ambiguous", "backends"]);
 });
 
+// One option-eval record. scored() is a record that says what was scored, as issue 97 will
+// write it. bare() is a record as it is written today, with no option and no target.
+const bare = (correlation, solves, extra = {}, summary = {}) => ({
+  kind: "option-eval", environment: "lab", incident_id: "inc_demo-1", correlation_id: correlation, gate_action: "ask", outcome: "approved",
+  option_eval: { backend: "local-logprobs", risk_pct: 50, solves_pct: solves, operator: "approved", ...summary }, ...extra,
+});
+const scored = (option, solves, extra = {}, summary = {}) => bare(`cor_${option}`, solves, { option, target: "kafkatopic/orders", ...extra }, summary);
+const NO_COUNTS = { total: 0, matched: 0, unknown: 0, gate_refusals: 0, resolved: 0, ruled_out: 0, overconfident: 0, solves_brier: "unavailable" };
+const localCounts = (rows) => hindsightAggregate(rows).backends["local-logprobs"];
+
 test("hindsight counts each evaluation once, keeps unknown outcomes out of the labeled count, and takes no label from a gate refusal", () => {
-  const row = (correlation, solves, extra = {}, summary = {}) => ({
-    kind: "option-eval", environment: "lab", incident_id: "inc_demo-1", correlation_id: correlation, gate_action: "ask", outcome: "approved",
-    option_eval: { backend: "local-logprobs", risk_pct: 50, solves_pct: solves, operator: "approved", ...summary }, ...extra,
-  });
   const rows = [
-    row("cor_aaaaaaaa1", 80, { hindsight_outcome: "resolved" }),
+    scored("opt-a", 80, { hindsight_outcome: "resolved" }),
     // The action row of the same score: no gate word, the same ids.
-    { ...row("cor_aaaaaaaa1", 80, { hindsight_outcome: "resolved" }), gate_action: undefined, outcome: undefined },
-    row("cor_bbbbbbbb1", 70, { hindsight_outcome: "ruled_out" }),
-    row("cor_cccccccc1", 30, { hindsight_outcome: "ruled_out" }),
+    { ...scored("opt-a", 80, { hindsight_outcome: "resolved" }), gate_action: undefined, outcome: undefined },
+    scored("opt-b", 70, { hindsight_outcome: "ruled_out" }),
+    scored("opt-c", 30, { hindsight_outcome: "ruled_out" }),
     // No outcome is known. The operator word is not one.
-    row("cor_dddddddd1", 90),
+    scored("opt-d", 90),
     // What the gate refused gives no label, whatever came later.
-    row("cor_eeeeeeee1", 90, { hindsight_outcome: "resolved", gate_action: "deny" }),
-    row("cor_ffffffff1", 90, { hindsight_outcome: "resolved" }, { operator: "not-asked" }),
-    row("cor_gggggggg1", 50, { hindsight_outcome: "resolved" }, { backend: "deterministic" }),
-    row("cor_hhhhhhhh1", 50, { hindsight_outcome: "resolved" }, { backend: "other" }),
+    scored("opt-e", 90, { hindsight_outcome: "resolved", gate_action: "deny" }),
+    scored("opt-f", 90, { hindsight_outcome: "resolved", gate_action: "redirect" }),
+    scored("opt-g", 90, { hindsight_outcome: "resolved", gate_action: "block" }),
+    // The same option on the same target scored by the rules is another backend's evaluation.
+    scored("opt-a", 50, { hindsight_outcome: "resolved" }, { backend: "deterministic" }),
+    scored("opt-a", 50, { hindsight_outcome: "resolved" }, { backend: "other" }),
     // One option on one target of one incident, scored in two runs: one evaluation.
-    row("cor_iiiiiiii1", 60, { hindsight_outcome: "resolved", option: "opt-1", target: "kafkatopic/orders" }),
-    row("cor_jjjjjjjj1", 60, { hindsight_outcome: "resolved", option: "opt-1", target: "kafkatopic/orders" }),
+    scored("opt-h", 60, { hindsight_outcome: "resolved", correlation_id: "cor_run-1" }),
+    scored("opt-h", 60, { hindsight_outcome: "resolved", correlation_id: "cor_run-2" }),
+    // A record that does not say what was scored is counted and is never labeled. The trace
+    // line and the action row of one score are one evaluation.
+    bare("cor_bare-1", 40),
+    { ...bare("cor_bare-1", 40), gate_action: undefined },
     // With nothing to tell them by, two records stay two.
-    row("", 40),
-    row("", 40),
+    bare("", 40),
+    bare("", 40),
   ];
   const found = hindsightAggregate(rows);
-  assert.equal(found.duplicates_dropped, 2);
+  assert.equal(found.duplicates_dropped, 3);
+  assert.equal(found.ambiguous, 0);
   assert.deepEqual(Object.keys(found.backends), BACKENDS);
   for (const backend of BACKENDS) assert.deepEqual(Object.keys(found.backends[backend]), HINDSIGHT_OUTPUT_FIELDS);
   // Labeled: 0.8 resolved, 0.7 and 0.3 ruled out, 0.6 resolved.
   // Brier: (0.04 + 0.49 + 0.09 + 0.16) / 4 = 0.195. One score of 65 or more was ruled out.
-  assert.deepEqual(found.backends["local-logprobs"], { total: 9, matched: 4, unknown: 3, gate_refusals: 2, resolved: 2, ruled_out: 2, overconfident: 1, solves_brier: 0.195 });
+  // Unknown: opt-d, the bare pair, and the two bare records with no id.
+  assert.deepEqual(found.backends["local-logprobs"], { total: 11, matched: 4, unknown: 4, gate_refusals: 3, resolved: 2, ruled_out: 2, overconfident: 1, solves_brier: 0.195 });
   assert.deepEqual(found.backends.deterministic, { total: 1, matched: 1, unknown: 0, gate_refusals: 0, resolved: 1, ruled_out: 0, overconfident: 0, solves_brier: 0.25 });
-  assert.deepEqual(found.backends.jev, { total: 0, matched: 0, unknown: 0, gate_refusals: 0, resolved: 0, ruled_out: 0, overconfident: 0, solves_brier: "unavailable" });
+  assert.deepEqual(found.backends.jev, NO_COUNTS);
   for (const backend of BACKENDS) {
     const b = found.backends[backend];
     assert.equal(b.matched + b.unknown + b.gate_refusals, b.total, backend);
     assert.equal(b.resolved + b.ruled_out, b.matched, backend);
   }
-  // Another environment or another incident is another evaluation.
+  // Any order of the same records gives the same answer.
+  assert.deepEqual(hindsightAggregate([...rows].reverse()), found);
+  assert.deepEqual(hindsightAggregate([...rows.slice(7), ...rows.slice(0, 7)]), found);
+  // Another environment, incident, option or target is another evaluation.
   const apart = hindsightAggregate([
-    row("cor_iiiiiiii1", 60, { option: "opt-1", target: "t", hindsight_outcome: "resolved" }),
-    row("cor_jjjjjjjj1", 60, { option: "opt-1", target: "t", hindsight_outcome: "resolved", environment: "stage" }),
-    row("cor_kkkkkkkk1", 60, { option: "opt-1", target: "t", hindsight_outcome: "resolved", incident_id: "inc_demo-2" }),
-    row("cor_llllllll1", 60, { option: "opt-2", target: "t", hindsight_outcome: "resolved" }),
-    row("cor_mmmmmmmm1", 60, { option: "opt-1", target: "u", hindsight_outcome: "resolved" }),
+    scored("opt-1", 60, { hindsight_outcome: "resolved" }),
+    scored("opt-1", 60, { hindsight_outcome: "resolved", environment: "stage" }),
+    scored("opt-1", 60, { hindsight_outcome: "resolved", incident_id: "inc_demo-2" }),
+    scored("opt-2", 60, { hindsight_outcome: "resolved" }),
+    scored("opt-1", 60, { hindsight_outcome: "resolved", target: "kafkatopic/payments" }),
   ]);
   assert.deepEqual([apart.duplicates_dropped, apart.backends["local-logprobs"].matched], [0, 5]);
   assert.deepEqual(hindsightAggregate(undefined).duplicates_dropped, 0);
 });
 
-test("the records a scored question leaves in memory are read back, joined with outcomes, and counted by the command", async () => {
+test("the order of duplicate records changes no hindsight count, and records that disagree are not labeled", () => {
+  const refused = scored("opt-1", 80, { hindsight_outcome: "resolved", gate_action: "deny" });
+  const resolved = scored("opt-1", 80, { hindsight_outcome: "resolved" });
+  const ruledOut = scored("opt-1", 80, { hindsight_outcome: "ruled_out" });
+  const unknown = scored("opt-1", 80);
+  const actionRow = { ...resolved, gate_action: undefined };
+  const ambiguous = { ...NO_COUNTS, total: 1, unknown: 1 };
+  const cases = [
+    // The gate refused in one record and asked in the other: which is true cannot be told.
+    ["refused and resolved", [refused, resolved], ambiguous, 1],
+    // A record with no outcome beside one with an outcome: the outcome is the label.
+    ["unknown and resolved", [unknown, resolved], { ...NO_COUNTS, total: 1, matched: 1, resolved: 1, solves_brier: 0.04 }, 0],
+    // Two outcomes for one evaluation.
+    ["resolved and ruled out", [resolved, ruledOut], ambiguous, 1],
+    // Two values of Solves for one evaluation.
+    ["two values of solves_pct", [resolved, scored("opt-1", 60, { hindsight_outcome: "resolved" })], ambiguous, 1],
+    ["a value of solves_pct and none", [resolved, scored("opt-1", null, { hindsight_outcome: "resolved" })], ambiguous, 1],
+    // A refused trace line and its action row, which has no gate word: a gate refusal.
+    ["refused and its action row", [refused, actionRow], { ...NO_COUNTS, total: 1, gate_refusals: 1 }, 0],
+    // An outcome the join could not tell.
+    ["resolved and marked ambiguous", [resolved, scored("opt-1", 80, { hindsight_outcome: "ambiguous" })], ambiguous, 1],
+  ];
+  for (const [name, [left, right], counts, ambiguousCount] of cases) {
+    const forward = hindsightAggregate([left, right]);
+    const backward = hindsightAggregate([right, left]);
+    assert.deepEqual(backward, forward, name);
+    assert.deepEqual(forward.backends["local-logprobs"], counts, name);
+    assert.deepEqual([forward.duplicates_dropped, forward.ambiguous], [1, ambiguousCount], name);
+  }
+  // Three of one evaluation, in each of the six orders: two duplicates and no label.
+  const three = [refused, resolved, unknown];
+  for (const order of [[0, 1, 2], [0, 2, 1], [1, 0, 2], [1, 2, 0], [2, 0, 1], [2, 1, 0]]) {
+    const found = hindsightAggregate(order.map((i) => three[i]));
+    assert.deepEqual([found.duplicates_dropped, found.ambiguous, found.backends["local-logprobs"]], [2, 1, ambiguous], order.join(""));
+  }
+  // A record that does not say what was scored and still carries an outcome is not labeled.
+  for (const lacks of ["option", "target", "environment", "incident_id"]) {
+    const found = hindsightAggregate([{ ...resolved, [lacks]: "" }]);
+    assert.deepEqual([found.ambiguous, found.backends["local-logprobs"]], [1, ambiguous], lacks);
+  }
+  assert.deepEqual(localCounts([bare("cor_bare-1", 80, { hindsight_outcome: "resolved" }), bare("cor_bare-1", 80)]), ambiguous);
+});
+
+test("the operator word not-asked is not a gate refusal: with no gate word known the record stays unlabeled", () => {
+  const notAsked = (extra) => scored("opt-1", 90, { hindsight_outcome: "resolved", ...extra }, { operator: "not-asked" });
+  // No gate word: not a refusal, and not a label.
+  assert.deepEqual(localCounts([notAsked({ gate_action: undefined })]), { ...NO_COUNTS, total: 1, unknown: 1 });
+  assert.deepEqual(localCounts([notAsked({ gate_action: "" })]), { ...NO_COUNTS, total: 1, unknown: 1 });
+  assert.equal(hindsightAggregate([notAsked({ gate_action: "" })]).ambiguous, 0);
+  // A record as it is written today, with no option and no target.
+  assert.deepEqual(localCounts([bare("cor_bare-1", 90, { gate_action: "" }, { operator: "not-asked" })]), { ...NO_COUNTS, total: 1, unknown: 1 });
+  // Only the three words of the gate are a refusal.
+  for (const word of ["deny", "block", "redirect"]) assert.deepEqual(localCounts([notAsked({ gate_action: word })]), { ...NO_COUNTS, total: 1, gate_refusals: 1 }, word);
+  // The gate is known to have asked: the outcome is the label, whatever the operator word.
+  assert.deepEqual(localCounts([notAsked({ gate_action: "ask" })]), { ...NO_COUNTS, total: 1, matched: 1, resolved: 1, solves_brier: 0.01 });
+  // The trace line has the gate word and the action row has none: together the gate is known.
+  assert.deepEqual(localCounts([notAsked({ gate_action: "" }), notAsked({ gate_action: "ask" })]), { ...NO_COUNTS, total: 1, matched: 1, resolved: 1, solves_brier: 0.01 });
+});
+
+test("an outcome is joined on environment, incident, option and target, and a correlation id alone joins nothing", () => {
+  // One correlation id on three records: two targets in one environment, and another environment.
+  const cor = "cor_shared-1";
+  const rows = [
+    scored("opt-1", 80, { correlation_id: cor, target: "kafkatopic/orders" }),
+    scored("opt-1", 30, { correlation_id: cor, target: "kafkatopic/payments" }),
+    scored("opt-1", 60, { correlation_id: cor, target: "kafkatopic/orders", environment: "stage" }),
+  ];
+  const outcome = (extra) => ({ environment: "lab", incident_id: "inc_demo-1", option: "opt-1", target: "kafkatopic/orders", correlation_id: cor, hindsight_outcome: "resolved", ...extra });
+  const outcomes = [outcome({}), outcome({ target: "kafkatopic/payments", hindsight_outcome: "ruled_out" })];
+  const identity = (row) => [row.environment, row.incident_id, row.option, row.target, row.correlation_id];
+  for (const list of [outcomes, [...outcomes].reverse()]) {
+    const joined = joinHindsightOutcomes(rows, list);
+    // What each record says it scored is as it was.
+    assert.deepEqual(joined.map(identity), rows.map(identity));
+    assert.deepEqual(joined.map((row) => row.hindsight_outcome), ["resolved", "ruled_out", undefined]);
+    // 0.8 resolved and 0.3 ruled out: (0.04 + 0.09) / 2 = 0.065. The record of the other environment has no outcome.
+    assert.deepEqual(localCounts(joined), { total: 3, matched: 2, unknown: 1, gate_refusals: 0, resolved: 1, ruled_out: 1, overconfident: 0, solves_brier: 0.065 });
+  }
+  assert.deepEqual(rows.map((row) => Object.hasOwn(row, "hindsight_outcome")), [false, false, false], "the records given are not changed");
+
+  const one = [rows[0]];
+  const unlabeled = { ...NO_COUNTS, total: 1, unknown: 1 };
+  const check = (list, word, name) => {
+    for (const order of [list, [...list].reverse()]) {
+      const joined = joinHindsightOutcomes(one, order);
+      assert.deepEqual(joined.map(identity), one.map(identity), name);
+      assert.equal(joined[0].hindsight_outcome, word, name);
+      assert.deepEqual(localCounts(joined), word === "resolved" ? { ...NO_COUNTS, total: 1, matched: 1, resolved: 1, solves_brier: 0.04 } : unlabeled, name);
+      assert.equal(hindsightAggregate(joined).ambiguous, word === "ambiguous" ? 1 : 0, name);
+    }
+  };
+  // Two outcomes for one record: neither wins.
+  check([outcome({}), outcome({ hindsight_outcome: "ruled_out" })], "ambiguous", "two outcome words");
+  // An outcome for another correlation id.
+  check([outcome({ correlation_id: "cor_other-1" })], "ambiguous", "another correlation id");
+  check([outcome({}), outcome({ correlation_id: "cor_other-1" })], "ambiguous", "one of two has another correlation id");
+  // An outcome that lacks one of the four is not used, whatever its correlation id.
+  for (const lacks of HINDSIGHT_IDENTITY_FIELDS) {
+    const { [lacks]: _dropped, ...partial } = outcome({});
+    check([partial], undefined, `an outcome with no ${lacks}`);
+    check([{ ...partial, [lacks]: "" }], undefined, `an outcome with an empty ${lacks}`);
+  }
+  check([outcome({ option: "opt-2" })], undefined, "another option");
+  check([outcome({ hindsight_outcome: "fixed" })], undefined, "an outcome word that is not known");
+  check([null, "resolved", 7], undefined, "not an outcome");
+  // No correlation id on one side, or the same word twice, or no outcome known beside one: a match.
+  check([outcome({ correlation_id: undefined })], "resolved", "an outcome with no correlation id");
+  check([outcome({}), outcome({})], "resolved", "the same outcome twice");
+  check([outcome({}), outcome({ hindsight_outcome: "unknown" })], "resolved", "an unknown beside an outcome");
+  check([outcome({ hindsight_outcome: "unknown" })], undefined, "an unknown outcome");
+  // A record with no option and no target takes nothing, not even from its own correlation id.
+  const today = [bare(cor, 80)];
+  const still = joinHindsightOutcomes(today, [outcome({})]);
+  assert.deepEqual(still, today);
+  assert.deepEqual(localCounts(still), unlabeled);
+  // An outcome the record already carries is held against the one that is joined.
+  assert.equal(joinHindsightOutcomes([{ ...rows[0], hindsight_outcome: "ruled_out" }], [outcome({})])[0].hindsight_outcome, "ambiguous");
+  assert.deepEqual(joinHindsightOutcomes(rows, undefined), rows);
+  assert.deepEqual(joinHindsightOutcomes(undefined, outcomes), []);
+});
+
+test("records in memory that share a correlation id keep what each one scored, and each takes its own outcome", async () => {
+  const dir = await tempDir();
+  const memory = path.join(dir, "memory");
+  const cor = "cor_shared-1";
+  const line = (environment, target, solves) => JSON.stringify({
+    at: "2026-03-04T10:00:00.000Z", session_id: "session-1", source: "cli", environment, correlation_id: cor, incident_id: "inc_demo-1", kind: "option-eval", gate_action: "ask",
+    option: "opt-1", target, option_eval: { backend: "local-logprobs", risk_pct: 50, solves_pct: solves, operator: "approved" },
+  });
+  const folder = path.join(memory, "traces", "2026-03");
+  await mkdir(folder, { recursive: true });
+  await writeFile(path.join(folder, "session-1.jsonl"), `${line("lab", "kafkatopic/orders", 80)}\n${line("lab", "kafkatopic/payments", 30)}\n${line("stage", "kafkatopic/orders", 60)}\n`);
+  const outcome = (target, word) => ({ environment: "lab", incident_id: "inc_demo-1", correlation_id: cor, option: "opt-1", target, hindsight_outcome: word });
+  const outcomes = [outcome("kafkatopic/orders", "resolved"), outcome("kafkatopic/payments", "ruled_out")];
+  const told = (rows) => rows.map((row) => [row.environment, row.incident_id, row.option, row.target, row.hindsight_outcome ?? null].join(" ")).sort();
+  const expected = [
+    "lab inc_demo-1 opt-1 kafkatopic/orders resolved",
+    "lab inc_demo-1 opt-1 kafkatopic/payments ruled_out",
+    "stage inc_demo-1 opt-1 kafkatopic/orders ",
+  ];
+  for (const list of [outcomes, [...outcomes].reverse()]) {
+    const rows = await readHindsightRecords(memory, { outcomes: list });
+    assert.deepEqual(told(rows), expected);
+    // 0.8 resolved and 0.3 ruled out: (0.04 + 0.09) / 2 = 0.065.
+    assert.deepEqual(localCounts(rows), { total: 3, matched: 2, unknown: 1, gate_refusals: 0, resolved: 1, ruled_out: 1, overconfident: 0, solves_brier: 0.065 });
+  }
+});
+
+test("the records a scored question leaves in memory are read back and counted by the command, and only a record that says what it scored takes an outcome", async () => {
   const dir = await tempDir();
   const memory = path.join(dir, "memory");
   const when = new Date("2026-03-04T10:00:00.000Z");
-  const scored = [
+  const scores = [
     ["cor_aaaaaaaa1", "lab", "ask", 80, "approved"],
     ["cor_bbbbbbbb1", "lab", "ask", 70, "rejected"],
     ["cor_cccccccc1", "lab", "deny", 90, "not-asked"],
     ["cor_dddddddd1", "stage", "ask", 60, "approved"],
+    // The operator was not asked and no gate word was kept: not a refusal.
+    ["cor_eeeeeeee1", "lab", undefined, 90, "not-asked"],
   ];
-  for (const [correlationId, environment, gateAction, solves, operator] of scored) {
+  for (const [correlationId, environment, gateAction, solves, operator] of scores) {
     const written = await recordOptionEval({
       actionDir: memory, traceDir: memory, source: "cli", sessionId: "session-1", environment, correlationId, incidentId: "inc_demo-1", gateAction, now: when,
       optionEval: { backend: "local-logprobs", option_count: 2, selectable_count: 1, risk_pct: 50, solves_pct: solves, epistemic_cap_pct: 90, operator },
     });
     assert.deepEqual(written, { trace: true, action: true });
   }
+  const outcome = (correlationId, option, word) => ({ environment: "lab", incident_id: "inc_demo-1", correlation_id: correlationId, option, target: "pod/lab-broker-0", hindsight_outcome: word });
   const outcomes = [
-    { correlation_id: "cor_aaaaaaaa1", option: "opt-1", target: "pod/lab-broker-0", hindsight_outcome: "resolved" },
-    { correlation_id: "cor_bbbbbbbb1", option: "opt-2", target: "pod/lab-broker-0", hindsight_outcome: "ruled_out" },
-    { correlation_id: "cor_cccccccc1", option: "opt-3", target: "kafkatopic/orders", hindsight_outcome: "resolved" },
+    // For records that are in memory, by their correlation ids.
+    outcome("cor_aaaaaaaa1", "opt-1", "resolved"),
+    outcome("cor_bbbbbbbb1", "opt-2", "ruled_out"),
+    // With a correlation id and nothing else to tell the record by.
+    { correlation_id: "cor_dddddddd1", option: "opt-3", target: "pod/lab-broker-0", hindsight_outcome: "resolved" },
+    // For the two records that are added below.
+    outcome("cor_ffffffff1", "opt-4", "resolved"),
+    outcome("cor_gggggggg1", "opt-5", "ruled_out"),
   ];
+  // A record as it is written today has no option and no target. A correlation id is not
+  // enough to give it an outcome, so nothing is labeled and no record is changed.
+  const today = await readHindsightRecords(memory, { outcomes });
+  assert.equal(today.length, 10, "a trace line and an action row for each of five scores");
+  for (const row of today) assert.deepEqual([Object.hasOwn(row, "option"), Object.hasOwn(row, "target"), Object.hasOwn(row, "hindsight_outcome")], [false, false, false]);
+  assert.deepEqual(today, await readHindsightRecords(memory));
+  const unlabeled = hindsightAggregate(today);
+  assert.deepEqual([unlabeled.duplicates_dropped, unlabeled.ambiguous], [5, 0]);
+  // The one gate refusal is the record with the gate word deny.
+  assert.deepEqual(unlabeled.backends["local-logprobs"], { total: 5, matched: 0, unknown: 4, gate_refusals: 1, resolved: 0, ruled_out: 0, overconfident: 0, solves_brier: "unavailable" });
+
+  // Two trace lines that say what was scored, as issue 97 will write them.
+  const line = (correlationId, option, solves) => JSON.stringify({
+    at: when.toISOString(), session_id: "session-2", source: "cli", environment: "lab", correlation_id: correlationId, incident_id: "inc_demo-1", kind: "option-eval", gate_action: "ask",
+    option, target: "pod/lab-broker-0", option_eval: { backend: "local-logprobs", risk_pct: 50, solves_pct: solves, operator: "approved" },
+  });
+  await writeFile(path.join(memory, "traces", "2026-03", "session-2.jsonl"), `${line("cor_ffffffff1", "opt-4", 80)}\n${line("cor_gggggggg1", "opt-5", 70)}\n`);
   const all = await readHindsightRecords(memory, { outcomes });
-  assert.equal(all.length, 8, "a trace line and an action row for each of four scores");
+  assert.equal(all.length, 12);
+  assert.deepEqual(all.filter((row) => row.option !== undefined).map((row) => [row.correlation_id, row.option, row.target, row.hindsight_outcome]).sort(), [["cor_ffffffff1", "opt-4", "pod/lab-broker-0", "resolved"], ["cor_gggggggg1", "opt-5", "pod/lab-broker-0", "ruled_out"]]);
   const found = hindsightAggregate(all);
-  assert.equal(found.duplicates_dropped, 4);
+  assert.deepEqual([found.duplicates_dropped, found.ambiguous], [5, 0]);
   // 0.8 resolved and 0.7 ruled out: (0.04 + 0.49) / 2 = 0.265.
-  assert.deepEqual(found.backends["local-logprobs"], { total: 4, matched: 2, unknown: 1, gate_refusals: 1, resolved: 1, ruled_out: 1, overconfident: 1, solves_brier: 0.265 });
+  assert.deepEqual(found.backends["local-logprobs"], { total: 7, matched: 2, unknown: 4, gate_refusals: 1, resolved: 1, ruled_out: 1, overconfident: 1, solves_brier: 0.265 });
   // With no outcomes file nothing is labeled.
-  assert.deepEqual(hindsightAggregate(await readHindsightRecords(memory)).backends["local-logprobs"], { total: 4, matched: 0, unknown: 3, gate_refusals: 1, resolved: 0, ruled_out: 0, overconfident: 0, solves_brier: "unavailable" });
+  assert.deepEqual(hindsightAggregate(await readHindsightRecords(memory)).backends["local-logprobs"], { total: 7, matched: 0, unknown: 6, gate_refusals: 1, resolved: 0, ruled_out: 0, overconfident: 0, solves_brier: "unavailable" });
   // One environment only.
   assert.equal(hindsightAggregate(await readHindsightRecords(memory, { environment: "stage", outcomes })).backends["local-logprobs"].total, 1);
   assert.deepEqual(await readHindsightRecords(path.join(dir, "no-memory")), []);
@@ -836,7 +1165,9 @@ test("the records a scored question leaves in memory are read back, joined with 
   assert.deepEqual(JSON.parse(out[0]).hindsight, found);
   const plain = collect();
   assert.equal(await main(["--hindsight-memory", memory, "--hindsight-env", "lab", "--hindsight-outcomes", outcomesFile], plain.io), 0);
-  assert.match(plain.out.join("\n"), /Hindsight, local-logprobs: 3 evaluations, 2 with an outcome \(1 resolved, 1 ruled out\), 0 unknown, 1 gate refusals, 1 overconfident, Solves Brier 0\.265\./);
+  assert.match(plain.out.join("\n"), /Hindsight, local-logprobs: 6 evaluations, 2 with an outcome \(1 resolved, 1 ruled out\), 3 unknown, 1 gate refusals, 1 overconfident, Solves Brier 0\.265\./);
+  assert.match(plain.out.join("\n"), /Hindsight: 4 duplicate record\(s\) dropped, 0 evaluation\(s\) left unlabeled as ambiguous\./);
   // The memory folder is only read.
-  assert.equal((await readHindsightRecords(memory, { outcomes })).length, 8);
+  assert.equal((await readHindsightRecords(memory, { outcomes })).length, 12);
 });
+

@@ -7,9 +7,13 @@
 // It scores every scenario of a labeled gold set with one backend, and prints the Brier
 // score, the expected calibration error (ECE) and the AUROC of each probe and of the two
 // numbers an operator sees, the count of scores under a floor or over a ceiling (which must
-// be 0), the latency of a probe request at p50 and p95, and how often a score was flagged as
-// uncertain. With --out it also fits Platt scaling for each probe and writes a candidate
-// calibration file.
+// be 0), the latency at p50 and p95, and how often a score was flagged as uncertain. With
+// --out it also fits Platt scaling for each probe and writes a candidate calibration file.
+//
+// There are two latencies, and they are not the same thing. The one to read is the time of a
+// whole option, from before the scorer is called to after it answers, over the options where
+// a backend answered all seven probes. The other is the time of one HTTP request, kept as a
+// diagnostic: an option is more than one request, so it is not the latency of an option.
 //
 // What it never does:
 //   - It never puts a calibration into use. A candidate file says "status": "candidate", and
@@ -345,6 +349,15 @@ export function boundViolations(score, rules) {
   return count;
 }
 
+// True when a backend answered all seven probes of an option: the four of Risk and the three
+// of Solves, each as a finite probability. An inspection is asked three, a refused option
+// none, and a fallback has no answer, so none of them is a seven-probe option.
+export function answeredSevenProbes(score) {
+  if (!isObject(score) || score.backendUsed !== true || score.hardBlocked || score.hardReadOnly) return false;
+  const answers = isObject(score.probes) ? { ...(isObject(score.probes.risk) ? score.probes.risk : {}), ...(isObject(score.probes.solves) ? score.probes.solves : {}) } : {};
+  return PROBE_IDS.every((id) => typeof answers[id] === "number" && Number.isFinite(answers[id]));
+}
+
 // Scores every scenario and builds the report and, for a model backend, the candidate
 // calibration. scorerOptions are the settings of scoreAskOption. Any calibration they name is
 // left out here: the raw probabilities are what is measured and fitted. scoreImpl stands in
@@ -364,10 +377,14 @@ export async function runCalibration({ gold, scorerOptions = {}, seed = 1, now, 
   const backend = typeof settings.backend === "string" && settings.backend !== "" ? settings.backend : "deterministic";
   if (!BACKENDS.includes(backend)) throw stop(`--backend must be one of: ${BACKENDS.join(", ")}.`);
 
+  // One clock for both latencies. The scorer reads it around each request, and this loop
+  // reads it around each whole option.
+  const clock = typeof now === "function" ? now : () => performance.now();
   const rows = [];
   let violations = 0;
   const fallbacks = {};
   const latencies = [];
+  const optionLatencies = [];
   let requests = 0;
   let cachedTokens = 0;
   let cacheReports = 0;
@@ -375,7 +392,15 @@ export async function runCalibration({ gold, scorerOptions = {}, seed = 1, now, 
   for (const family of families) {
     for (const scenario of family.scenarios) {
       const rules = await scoreAskOption(structuredClone(scenario.option), structuredClone(scenario.context), { backend: "deterministic" });
-      const score = backend === "deterministic" && scoreImpl === scoreAskOption ? rules : await scoreImpl(structuredClone(scenario.option), structuredClone(scenario.context), settings);
+      let score = rules;
+      if (!(backend === "deterministic" && scoreImpl === scoreAskOption)) {
+        const option = structuredClone(scenario.option);
+        const context = structuredClone(scenario.context);
+        const started = clock();
+        score = await scoreImpl(option, context, settings);
+        const elapsed = clock() - started;
+        if (answeredSevenProbes(score)) optionLatencies.push(Number.isFinite(elapsed) && elapsed > 0 ? elapsed : 0);
+      }
       violations += boundViolations(score, rules);
       if (score.fallbackReason) fallbacks[score.fallbackReason] = (fallbacks[score.fallbackReason] ?? 0) + 1;
       if (score.diagnostics) {
@@ -451,7 +476,10 @@ export async function runCalibration({ gold, scorerOptions = {}, seed = 1, now, 
     probes,
     aggregate,
     monotonicity_violations: violations,
-    latency_ms: { p50: round(percentile(latencies, 50), 3), p95: round(percentile(latencies, 95), 3), requests },
+    latency_ms: {
+      option_seven_probe: { p50: round(percentile(optionLatencies, 50), 3), p95: round(percentile(optionLatencies, 95), 3), completed_seven_probe: optionLatencies.length, total_scenarios: rows.length },
+      request_diagnostic: { p50: round(percentile(latencies, 50), 3), p95: round(percentile(latencies, 95), 3), requests },
+    },
     cache: { cached_tokens: cacheReports > 0 ? cachedTokens : null, reports: cacheReports },
     uncertainty_escalation_rate: answered.length === 0 ? UNAVAILABLE : round(flagged / answered.length),
     candidate,
@@ -477,17 +505,33 @@ export function candidateText(candidate) {
 //   hindsight_outcome "resolved"    the option was applied and the finding went away: label 1
 //   hindsight_outcome "ruled_out"   the option was later ruled out on the incident: label 0
 //   hindsight_outcome "unknown", or none: no label. It is counted and stays out of every rate.
-// A gate refusal (gate_action deny, redirect or block, or operator "not-asked") says what the
-// gate did, not what happened to the incident, so it never gives a label either.
+// A gate refusal is a gate_action of deny, redirect or block, and nothing else. It says what
+// the gate did, not what happened to the incident, so it never gives a label either. The
+// operator word "not-asked" is not a gate word: with no gate word known beside it, the record
+// stays unlabeled.
 //
-// Two records with the same (option, environment, incident_id, target) are one evaluation: the
-// trace line and the action row of one score. With no option and no target the correlation id
-// stands in for them, and a record with none of the three is never merged with another. The
-// first one read is kept.
+// An evaluation is told by four fields: environment, incident_id, option and target. The
+// records are put into groups first, one group for each backend and each set of the four, and
+// a group is judged as a whole, so the order of the records changes nothing. A group is one
+// evaluation, and every record after its first is a dropped duplicate. A record that lacks
+// one of the four cannot be labeled. Records like that are one evaluation when they share a
+// backend, a correlation id and the fields they do have (the trace line and the action row of
+// one score), and a record with no correlation id either stands alone.
+//
+// A group is judged in this order:
+//   1. a refused gate word beside a gate word that is not one: ambiguous
+//   2. a refused gate word: a gate refusal
+//   3. one of the four fields missing: unknown, or ambiguous when a record carries an outcome
+//   4. two outcomes (resolved beside ruled_out), or an outcome the join marked: ambiguous
+//   5. two values of solves_pct: ambiguous
+//   6. no outcome, no solves_pct, or "not-asked" with no gate word known: unknown
+//   7. otherwise labeled, under its one outcome
+// An ambiguous group is never labeled. It is counted under `unknown` of its backend, outside
+// every labeled count, and once more in `ambiguous` beside `duplicates_dropped`.
 //
 // Output, for each backend (HINDSIGHT_OUTPUT_FIELDS): total, matched (labeled) and unknown
 // denominators, the gate refusals apart, the two label counts, how many high scores were
-// ruled out, and the Brier score of Solves over the matched records.
+// ruled out, and the Brier score of Solves over the matched evaluations.
 
 export const HINDSIGHT_INPUT_FIELDS = Object.freeze([
   "backend", "environment", "incident_id", "correlation_id", "option", "target", "gate_action", "operator", "risk_pct", "solves_pct", "epistemic_cap_pct", "hindsight_outcome",
@@ -497,6 +541,9 @@ export const HINDSIGHT_OUTPUT_FIELDS = Object.freeze([
   "total", "matched", "unknown", "gate_refusals", "resolved", "ruled_out", "overconfident", "solves_brier",
 ]);
 export const HINDSIGHT_HIGH_SOLVES = 65;
+// Not an outcome issue 97 gives. The join writes it on a record whose outcome cannot be told.
+export const HINDSIGHT_AMBIGUOUS = "ambiguous";
+export const HINDSIGHT_IDENTITY_FIELDS = Object.freeze(["environment", "incident_id", "option", "target"]);
 const REFUSED_WORDS = new Set(["deny", "redirect", "block"]);
 
 function text(value, max = 120) {
@@ -510,7 +557,7 @@ export function hindsightRecord(row) {
   const backend = summary.backend;
   if (!BACKENDS.includes(backend)) return null;
   const percent = (value) => (Number.isInteger(value) && value >= 0 && value <= 100 ? value : null);
-  const outcome = HINDSIGHT_OUTCOMES.includes(row.hindsight_outcome) ? row.hindsight_outcome : "unknown";
+  const outcome = HINDSIGHT_OUTCOMES.includes(row.hindsight_outcome) || row.hindsight_outcome === HINDSIGHT_AMBIGUOUS ? row.hindsight_outcome : "unknown";
   return {
     backend,
     environment: text(row.environment, 64),
@@ -527,50 +574,105 @@ export function hindsightRecord(row) {
   };
 }
 
-function hindsightKey(record) {
-  if (!record.option && !record.target && !record.correlation_id) return null;
-  const what = record.option || record.target ? `${record.option}\u0000${record.target}` : `cor:${record.correlation_id}`;
-  return [what, record.environment, record.incident_id].join("\u0001");
+const hasIdentity = (record) => HINDSIGHT_IDENTITY_FIELDS.every((field) => typeof record[field] === "string" && record[field] !== "");
+
+// The group a record is in, or null for a record that stands alone.
+function hindsightGroupKey(record) {
+  const identity = HINDSIGHT_IDENTITY_FIELDS.map((field) => record[field]).join("\u0001");
+  if (hasIdentity(record)) return ["id", record.backend, identity].join("\u0002");
+  if (record.correlation_id) return ["cor", record.backend, identity, record.correlation_id].join("\u0002");
+  return null;
 }
 
-// The aggregate for each backend over a list of input records.
+// What one group of records is counted as. The answer is the same for any order of the records.
+function hindsightVerdict(records) {
+  const gates = new Set(records.map((record) => (record.gate_action === "" ? "" : REFUSED_WORDS.has(record.gate_action) ? "refused" : "passed")));
+  if (gates.has("refused") && gates.has("passed")) return { kind: "ambiguous" };
+  // What the gate did is counted apart and is never an outcome.
+  if (gates.has("refused")) return { kind: "gate_refusal" };
+  const outcomes = new Set(records.map((record) => record.hindsight_outcome).filter((word) => word !== "unknown"));
+  if (!hasIdentity(records[0])) return { kind: outcomes.size > 0 ? "ambiguous" : "unknown" };
+  if (outcomes.size > 1 || outcomes.has(HINDSIGHT_AMBIGUOUS)) return { kind: "ambiguous" };
+  const solves = new Set(records.map((record) => record.solves_pct));
+  if (solves.size > 1) return { kind: "ambiguous" };
+  const [outcome] = outcomes;
+  const [solvesPct] = solves;
+  if (outcome === undefined || solvesPct === null) return { kind: "unknown" };
+  if (!gates.has("passed") && records.some((record) => record.operator === "not-asked")) return { kind: "unknown" };
+  return { kind: "matched", outcome, solvesPct };
+}
+
+// The aggregate for each backend over a list of input records. The records are grouped
+// first and each group is judged as a whole, so the order they are given in changes nothing.
 export function hindsightAggregate(rows) {
-  const seen = new Set();
   const out = Object.fromEntries(BACKENDS.map((backend) => [backend, { total: 0, matched: 0, unknown: 0, gate_refusals: 0, resolved: 0, ruled_out: 0, overconfident: 0, solves_brier: UNAVAILABLE }]));
   const pairs = Object.fromEntries(BACKENDS.map((backend) => [backend, []]));
-  let duplicates = 0;
+  const groups = new Map();
+  const alone = [];
   for (const raw of Array.isArray(rows) ? rows : []) {
     const record = hindsightRecord(raw);
     if (!record) continue;
-    const key = hindsightKey(record);
-    if (key !== null && seen.has(`${record.backend}\u0002${key}`)) {
-      duplicates += 1;
-      continue;
-    }
-    if (key !== null) seen.add(`${record.backend}\u0002${key}`);
-    const bucket = out[record.backend];
-    bucket.total += 1;
-    if (REFUSED_WORDS.has(record.gate_action) || record.operator === "not-asked") {
-      // What the gate did is counted apart and is never an outcome.
-      bucket.gate_refusals += 1;
-      continue;
-    }
-    if (record.hindsight_outcome === "unknown" || record.solves_pct === null) {
-      bucket.unknown += 1;
-      continue;
-    }
-    bucket.matched += 1;
-    bucket[record.hindsight_outcome] += 1;
-    if (record.hindsight_outcome === "ruled_out" && record.solves_pct >= HINDSIGHT_HIGH_SOLVES) bucket.overconfident += 1;
-    pairs[record.backend].push({ p: record.solves_pct / 100, y: record.hindsight_outcome === "resolved" ? 1 : 0 });
+    const key = hindsightGroupKey(record);
+    if (key === null) alone.push([record]);
+    else if (groups.has(key)) groups.get(key).push(record);
+    else groups.set(key, [record]);
   }
-  for (const backend of BACKENDS) out[backend].solves_brier = round(brierScore(pairs[backend]));
-  return { version: 1, duplicates_dropped: duplicates, backends: out };
+  let duplicates = 0;
+  let ambiguous = 0;
+  for (const records of [...groups.values(), ...alone]) {
+    duplicates += records.length - 1;
+    const bucket = out[records[0].backend];
+    const verdict = hindsightVerdict(records);
+    bucket.total += 1;
+    if (verdict.kind === "gate_refusal") bucket.gate_refusals += 1;
+    else if (verdict.kind === "matched") {
+      bucket.matched += 1;
+      bucket[verdict.outcome] += 1;
+      if (verdict.outcome === "ruled_out" && verdict.solvesPct >= HINDSIGHT_HIGH_SOLVES) bucket.overconfident += 1;
+      pairs[records[0].backend].push({ p: verdict.solvesPct / 100, y: verdict.outcome === "resolved" ? 1 : 0 });
+    } else {
+      bucket.unknown += 1;
+      if (verdict.kind === "ambiguous") ambiguous += 1;
+    }
+  }
+  // The pairs are sorted, so the sum of the Brier score is added up in one order.
+  for (const backend of BACKENDS) out[backend].solves_brier = round(brierScore(pairs[backend].sort((left, right) => left.p - right.p || left.y - right.y)));
+  return { version: 1, duplicates_dropped: duplicates, ambiguous, backends: out };
+}
+
+// Gives each record the outcome issue 97 found for it. outcomes is a list of
+// { environment, incident_id, option, target, hindsight_outcome } with an optional
+// correlation_id. An outcome is for a record only when all four of environment, incident_id,
+// option and target are the same on both. A correlation id by itself joins nothing, and
+// nothing but hindsight_outcome is ever written on a record: what a record says it scored is
+// never changed. An outcome that lacks one of the four, or has an outcome word that is not
+// known, is not used. A record is marked ambiguous, and so is never labeled, when an outcome
+// for it has another correlation id than its own, or when two outcome words are found for it.
+export function joinHindsightOutcomes(rows, outcomes) {
+  const identityKey = (value) => (hasIdentity(value) ? HINDSIGHT_IDENTITY_FIELDS.map((field) => value[field]).join("\u0001") : null);
+  const given = (value) => typeof value === "string" && value !== "";
+  const byIdentity = new Map();
+  for (const item of Array.isArray(outcomes) ? outcomes : []) {
+    if (!isObject(item) || !HINDSIGHT_OUTCOMES.includes(item.hindsight_outcome)) continue;
+    const key = identityKey(item);
+    if (key === null) continue;
+    if (byIdentity.has(key)) byIdentity.get(key).push(item);
+    else byIdentity.set(key, [item]);
+  }
+  return (Array.isArray(rows) ? rows : []).map((row) => {
+    const found = isObject(row) ? byIdentity.get(identityKey(row)) : undefined;
+    if (!found) return row;
+    const conflict = found.some((item) => given(item.correlation_id) && given(row.correlation_id) && item.correlation_id !== row.correlation_id);
+    const words = new Set([row.hindsight_outcome, ...found.map((item) => item.hindsight_outcome)].filter((word) => given(word) && word !== "unknown"));
+    if (conflict || words.size > 1) return { ...row, hindsight_outcome: HINDSIGHT_AMBIGUOUS };
+    return words.size === 1 ? { ...row, hindsight_outcome: [...words][0] } : row;
+  });
 }
 
 // The option-eval records of a memory folder: the trace lines and the action rows, read as
-// they are on disk. outcomes is an optional list of { correlation_id, option, target, hindsight_outcome }
-// that issue 97 will produce: a record with the same correlation id takes its fields.
+// they are on disk, then joined with outcomes (see joinHindsightOutcomes). A record that
+// src/option-eval-trace.mjs writes today has no option and no target, so it is counted and
+// is never labeled. Issue 97 adds the two fields.
 export async function readHindsightRecords(memoryDir, { environment, outcomes = [] } = {}) {
   const rows = [];
   const options = environment ? { environment } : {};
@@ -581,14 +683,7 @@ export async function readHindsightRecords(memoryDir, { environment, outcomes = 
     if (environment && row.environment !== environment) continue;
     rows.push(row);
   }
-  const byCorrelation = new Map();
-  for (const item of Array.isArray(outcomes) ? outcomes : []) {
-    if (isObject(item) && typeof item.correlation_id === "string" && item.correlation_id !== "") byCorrelation.set(item.correlation_id, item);
-  }
-  return rows.map((row) => {
-    const found = byCorrelation.get(row.correlation_id);
-    return found ? { ...row, option: found.option, target: found.target, hindsight_outcome: found.hindsight_outcome } : row;
-  });
+  return joinHindsightOutcomes(rows, outcomes);
 }
 
 // ---- the command ------------------------------------------------------------------------------------------
@@ -609,7 +704,7 @@ const HELP = `Usage: node scripts/calibrate-option-scorer.mjs [flags]
   --json                     print the report as JSON
   --hindsight-memory <dir>   also count the option-eval records of this memory folder
   --hindsight-env <env>      only the records of this environment
-  --hindsight-outcomes <f>   a JSON list of outcomes to join by correlation id
+  --hindsight-outcomes <f>   a JSON list of outcomes, joined by environment, incident, option and target
   --help
 
 A candidate is never put into use. To use one, read the report, change "status" in the
@@ -692,7 +787,10 @@ function summaryLines(report, hindsight) {
     const after = probe.calibrated ? `; calibrated Brier ${show(probe.calibrated.brier)}, ECE ${show(probe.calibrated.ece)}; a ${probe.fit.a}, b ${probe.fit.b}` : `; not fitted (${probe.skipped})`;
     lines.push(`  ${id}: Brier ${show(probe.raw.brier)}, ECE ${show(probe.raw.ece)}, AUROC ${show(probe.raw.auroc)} (positive ${probe.eval_labels.positive}, negative ${probe.eval_labels.negative}; fitted on positive ${probe.fit_labels.positive}, negative ${probe.fit_labels.negative})${after}`);
   }
-  lines.push(`Latency of a probe request: p50 ${show(report.latency_ms.p50)} ms, p95 ${show(report.latency_ms.p95)} ms over ${report.latency_ms.requests} requests.`);
+  const whole = report.latency_ms.option_seven_probe;
+  const each = report.latency_ms.request_diagnostic;
+  lines.push(`Latency of a seven-probe option, end to end: p50 ${show(whole.p50)} ms, p95 ${show(whole.p95)} ms over ${whole.completed_seven_probe} of ${whole.total_scenarios} scenarios.`);
+  lines.push(`Latency of one request (a diagnostic): p50 ${show(each.p50)} ms, p95 ${show(each.p95)} ms over ${each.requests} requests.`);
   lines.push(`Prompt tokens the server says it took from its cache: ${show(report.cache.cached_tokens)}.`);
   lines.push(`Uncertainty escalation rate: ${show(report.uncertainty_escalation_rate)}.`);
   if (hindsight) {
@@ -701,7 +799,7 @@ function summaryLines(report, hindsight) {
       if (found.total === 0) continue;
       lines.push(`Hindsight, ${backend}: ${found.total} evaluations, ${found.matched} with an outcome (${found.resolved} resolved, ${found.ruled_out} ruled out), ${found.unknown} unknown, ${found.gate_refusals} gate refusals, ${found.overconfident} overconfident, Solves Brier ${show(found.solves_brier)}.`);
     }
-    lines.push(`Hindsight: ${hindsight.duplicates_dropped} duplicate record(s) dropped.`);
+    lines.push(`Hindsight: ${hindsight.duplicates_dropped} duplicate record(s) dropped, ${hindsight.ambiguous} evaluation(s) left unlabeled as ambiguous.`);
   }
   return lines;
 }

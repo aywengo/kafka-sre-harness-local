@@ -389,12 +389,39 @@ node scripts/calibrate-option-scorer.mjs --backend local-logprobs --base-url htt
 - The gold set (`tests/calibration/option-scorer-gold.json` by default, `--gold` for another) holds scenarios in families. A family is a kind of action. The script shuffles the family names with `--seed` and fits on one half and measures on the other. No family is on both sides, and a scenario that is in the set twice, under one name or under two, stops the run. Two scenarios are the same when their option and context are the same, whatever their ids and the order of their keys.
 - For each probe and for Risk and Solves it prints the Brier score, the ECE (ten bins of equal width, closed on the left, 1 in the last bin) and the AUROC (a tie counts one half), each with its count of Yes and No labels. With one class the AUROC is `unavailable`, not a number.
 - It prints `Monotonicity violations`, the count of scores under a floor or over a ceiling of the rules plus the count of fitted transforms that go down anywhere. It must be 0, and the command ends with 1 when it is not.
-- It prints the latency of a probe request at p50 and p95 (nearest rank), the cached prompt tokens the server reported, and how often a score had a probe inside the uncertainty band.
+- It prints two latencies at p50 and p95 (nearest rank), the cached prompt tokens the server reported, and how often a score had a probe inside the uncertainty band. The latency to read is `latency_ms.option_seven_probe`: the time of a whole option, from before the scorer is called to after it answers. The other, `latency_ms.request_diagnostic`, is the time of one HTTP request. An option is more than one request (two for `jev`, seven for `local-logprobs`), so the second is a diagnostic and is not the latency of an option.
 - With `--out` it fits Platt scaling for each probe that has at least four samples, both labels and more than one raw value on the fit side, and writes the candidate. A fit outside the allowed range is dropped and is never moved into range. The file holds no clock, no path and no latency, so the same gold set, the same answers and the same seed give the same bytes.
 - A candidate is never put into use. Its `status` is `candidate`, `--out` refuses a file that exists, the path `config/option-eval-calibration.json`, and the file the active config names. To use one, read the report, change `status` to `selected`, and name the file in `calibrationFile`.
 - When the server calibrates its own answers, nothing is fitted.
 
-`--hindsight-memory <dir>` also counts the `option-eval` records of a memory folder for each backend. This is the exchange shape for the hindsight work of issue 97, which owns telling which score led to which outcome. A record takes its label from `hindsight_outcome` (`resolved`, `ruled_out` or `unknown`), which `--hindsight-outcomes <file>` joins in by `correlation_id` with `option` and `target`. The `outcome` a trace line already has is the operator's word and is never a label. Two records with the same option, target, environment and incident are one evaluation, as are the trace line and the action row of one score. A record with an unknown outcome is counted under `unknown` and stays out of `matched` and of every rate. A gate refusal (`deny`, `redirect`, `block`, or the operator word `not-asked`) is counted under `gate_refusals` and gives no label.
+The report holds the two latencies in this shape:
+
+```json
+"latency_ms": {
+  "option_seven_probe": { "p50": 85, "p95": 85, "completed_seven_probe": 19, "total_scenarios": 25 },
+  "request_diagnostic": { "p50": 30, "p95": 50, "requests": 44 }
+}
+```
+
+An option is in `option_seven_probe` only when a backend answered it (`backendUsed` is `true`), it is not a refused option and not an inspection, and all seven probes (four of Risk, three of Solves) have a finite probability. An inspection, a refused option, a run of the rules and a fallback are counted in `total_scenarios` and never in `completed_seven_probe`. `p50` and `p95` are `null` when `completed_seven_probe` is 0. Both latencies are read from one clock, `performance.now()` unless a test gives another. Neither is in the candidate file.
+
+`--hindsight-memory <dir>` also counts the `option-eval` records of a memory folder for each backend. This is the exchange shape for the hindsight work of issue 97, which owns telling which score led to which outcome. A record takes its label from `hindsight_outcome` (`resolved`, `ruled_out` or `unknown`). The `outcome` a trace line already has is the operator's word and is never a label.
+
+`--hindsight-outcomes <file>` is a JSON list of `{ environment, incident_id, option, target, hindsight_outcome }`, each with an optional `correlation_id`. An outcome is joined to a record only when all four of `environment`, `incident_id`, `option` and `target` are the same on both. A `correlation_id` by itself joins nothing, and the join writes `hindsight_outcome` and no other field, so what a record says it scored is never changed. An outcome that lacks one of the four is not used. A record is marked `ambiguous` and is not labeled when an outcome for it has another `correlation_id` than its own, or when two outcome words are found for it. Neither word wins.
+
+A record that `src/option-eval-trace.mjs` writes today has no `option` and no `target`. Such a record is counted and is never labeled, so a memory folder of today gives `matched: 0`. Issue 97 adds the two fields.
+
+The records are put into groups before anything is counted: one group for each backend and each set of `environment`, `incident_id`, `option` and `target`. A group is one evaluation, every record after its first is counted in `duplicates_dropped`, and a group is judged as a whole, so the order of the records changes no count. Records that lack one of the four are one evaluation when they share a backend, a `correlation_id` and the fields they do have, as the trace line and the action row of one score do. A group is judged in this order:
+
+1. A refused gate word beside a gate word that is not one: ambiguous.
+2. A refused gate word (`deny`, `redirect` or `block` in `gate_action`, and nothing else): counted under `gate_refusals`, and no label.
+3. One of the four fields missing: unknown, or ambiguous when a record carries an outcome.
+4. Two outcomes (`resolved` beside `ruled_out`), or an outcome the join marked: ambiguous.
+5. Two values of `solves_pct`: ambiguous.
+6. No outcome, no `solves_pct`, or the operator word `not-asked` with no gate word known: unknown.
+7. Otherwise the group is labeled under its one outcome and is in `matched`.
+
+The operator word `not-asked` is not a gate refusal. An ambiguous group is never labeled: it is counted under `unknown` of its backend, outside `matched`, `resolved`, `ruled_out`, `overconfident` and `solves_brier`, and once more in `ambiguous` beside `duplicates_dropped`. For each backend, `matched + unknown + gate_refusals` is `total`.
 
 A score that was shown leaves a record for `memory dream`: one `option-eval` line in `memory/traces/` and one row in `memory/actions/`, written by `src/option-eval-trace.mjs` and joined by `correlation_id` and `incident_id`. See [Stage 0: traces](memory-architecture.md#stage-0-traces). The record never changes a score, a gate word or an answer, and a row that cannot be written changes nothing.
 
