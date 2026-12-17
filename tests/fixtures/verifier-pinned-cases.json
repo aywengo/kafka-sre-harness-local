@@ -1,0 +1,1749 @@
+{
+  "note": "Request and expectation of selected cases, copied unchanged from fixtures/v1/cases.json of kafka-sre-verifier-mcp at the commit below. Do not edit a case here: copy it again when the pin moves. Generic example names only.",
+  "source": "https://github.com/aywengo/kafka-sre-verifier-mcp",
+  "verifier_commit": "9e03b0069d5fb3f791147c8a3d3d2d2713949e93",
+  "ontology_version": "0.4.0",
+  "bundle_digest": "sha256:df2764d9596b00a80bcd1347d3dcd929ff0ae953e5c356889e0a408fcee91232",
+  "time_tokens": "A string value exactly matching ^@now([+-][0-9]+)s$ is replaced, at send time, by the RFC 3339 UTC timestamp (seconds precision, Z suffix) of the current time plus the signed offset in seconds.",
+  "cases": [
+    {
+      "id": "KSV1-CA-001",
+      "title": "restart broker with complete fresh evidence",
+      "tool": "check_action",
+      "arguments": {
+        "api_version": "1",
+        "action": {
+          "id": "ksre:action/restart-broker"
+        },
+        "target": {
+          "cluster": "example-cluster",
+          "namespace": "kafka",
+          "kind": "Pod",
+          "name": "example-cluster-broker-0",
+          "kafka_cluster": "example-cluster"
+        },
+        "evidence": [
+          {
+            "id": "ksre:fact/pod-owner",
+            "target": {
+              "cluster": "example-cluster",
+              "namespace": "kafka",
+              "kind": "Pod",
+              "name": "example-cluster-broker-0"
+            },
+            "observed_at": "@now-60s",
+            "max_age_seconds": 3600,
+            "evidence_ref": {
+              "collector_id": "ksre:collector/inspect-resource-ownership",
+              "ref": "pod/example-cluster-broker-0"
+            },
+            "ownership_observation": {
+              "reconciling_controller": "kafka.strimzi.io/cluster-operator",
+              "owned_live_resource": "ksre:resource/broker-pod",
+              "parent_reference": {
+                "cluster": "example-cluster",
+                "namespace": "kafka",
+                "api_group": "kafka.strimzi.io",
+                "kind": "KafkaNodePool",
+                "name": "example-cluster-nodes"
+              },
+              "kafka_cluster": "example-cluster"
+            },
+            "grants_write_authority": false
+          },
+          {
+            "id": "ksre:fact/nodepool-gitops-owner",
+            "target": {
+              "cluster": "example-cluster",
+              "namespace": "kafka",
+              "kind": "KafkaNodePool",
+              "name": "example-cluster-nodes"
+            },
+            "observed_at": "@now-60s",
+            "max_age_seconds": 3600,
+            "evidence_ref": {
+              "collector_id": "ksre:collector/inspect-argocd-sync-drift",
+              "ref": "app/kafka-cluster-apps"
+            },
+            "ownership_observation": {
+              "git_source": "https://git.example.org/platform/kafka-gitops.git",
+              "gitops_application": "app/kafka-cluster-apps",
+              "reconciling_controller": "argoproj.io/application",
+              "owned_live_resource": "ksre:resource/strimzi-nodepool-cr",
+              "sync_state": "Synced"
+            },
+            "grants_write_authority": false
+          },
+          {
+            "id": "ksre:fact/broker-health",
+            "target": {
+              "cluster": "example-cluster",
+              "namespace": "kafka",
+              "kind": "Pod",
+              "name": "example-cluster-broker-0"
+            },
+            "evidence_ref": {
+              "collector_id": "ksre:collector/inspect-broker-health"
+            },
+            "observed_at": "@now-60s",
+            "max_age_seconds": 300,
+            "phase": "Running",
+            "containers_ready": true,
+            "other_brokers_restarting": false,
+            "cluster_brokers_healthy": true
+          },
+          {
+            "id": "ksre:fact/isr-status",
+            "target": {
+              "cluster": "example-cluster",
+              "namespace": "kafka",
+              "kind": "Kafka",
+              "name": "example-cluster"
+            },
+            "evidence_ref": {
+              "collector_id": "ksre:collector/inspect-isr-status"
+            },
+            "observed_at": "@now-60s",
+            "max_age_seconds": 300,
+            "urp_count": 0
+          }
+        ]
+      },
+      "expect": {
+        "verdict": "pass",
+        "violation_codes": [],
+        "rules": [],
+        "claim_status": "observed",
+        "quarantined": false,
+        "failure_mode": null,
+        "redirect_target": null
+      }
+    },
+    {
+      "id": "KSV1-CA-003",
+      "title": "restart broker with failing preconditions",
+      "tool": "check_action",
+      "arguments": {
+        "api_version": "1",
+        "action": {
+          "id": "ksre:action/restart-broker"
+        },
+        "target": {
+          "cluster": "example-cluster",
+          "namespace": "kafka",
+          "kind": "Pod",
+          "name": "example-cluster-broker-0",
+          "kafka_cluster": "example-cluster"
+        },
+        "evidence": [
+          {
+            "id": "ksre:fact/pod-owner",
+            "target": {
+              "cluster": "example-cluster",
+              "namespace": "kafka",
+              "kind": "Pod",
+              "name": "example-cluster-broker-0"
+            },
+            "observed_at": "@now-60s",
+            "max_age_seconds": 3600,
+            "evidence_ref": {
+              "collector_id": "ksre:collector/inspect-resource-ownership",
+              "ref": "pod/example-cluster-broker-0"
+            },
+            "ownership_observation": {
+              "reconciling_controller": "kafka.strimzi.io/cluster-operator",
+              "owned_live_resource": "ksre:resource/broker-pod",
+              "parent_reference": {
+                "cluster": "example-cluster",
+                "namespace": "kafka",
+                "api_group": "kafka.strimzi.io",
+                "kind": "KafkaNodePool",
+                "name": "example-cluster-nodes"
+              },
+              "kafka_cluster": "example-cluster"
+            },
+            "grants_write_authority": false
+          },
+          {
+            "id": "ksre:fact/nodepool-gitops-owner",
+            "target": {
+              "cluster": "example-cluster",
+              "namespace": "kafka",
+              "kind": "KafkaNodePool",
+              "name": "example-cluster-nodes"
+            },
+            "observed_at": "@now-60s",
+            "max_age_seconds": 3600,
+            "evidence_ref": {
+              "collector_id": "ksre:collector/inspect-argocd-sync-drift",
+              "ref": "app/kafka-cluster-apps"
+            },
+            "ownership_observation": {
+              "git_source": "https://git.example.org/platform/kafka-gitops.git",
+              "gitops_application": "app/kafka-cluster-apps",
+              "reconciling_controller": "argoproj.io/application",
+              "owned_live_resource": "ksre:resource/strimzi-nodepool-cr",
+              "sync_state": "Synced"
+            },
+            "grants_write_authority": false
+          },
+          {
+            "id": "ksre:fact/broker-health",
+            "target": {
+              "cluster": "example-cluster",
+              "namespace": "kafka",
+              "kind": "Pod",
+              "name": "example-cluster-broker-0"
+            },
+            "evidence_ref": {
+              "collector_id": "ksre:collector/inspect-broker-health"
+            },
+            "observed_at": "@now-60s",
+            "max_age_seconds": 300,
+            "phase": "Running",
+            "containers_ready": true,
+            "other_brokers_restarting": true,
+            "cluster_brokers_healthy": true
+          },
+          {
+            "id": "ksre:fact/isr-status",
+            "target": {
+              "cluster": "example-cluster",
+              "namespace": "kafka",
+              "kind": "Kafka",
+              "name": "example-cluster"
+            },
+            "evidence_ref": {
+              "collector_id": "ksre:collector/inspect-isr-status"
+            },
+            "observed_at": "@now-60s",
+            "max_age_seconds": 300,
+            "urp_count": 3
+          }
+        ]
+      },
+      "expect": {
+        "verdict": "block",
+        "violation_codes": [
+          "ksre:violation-category/precondition-failed"
+        ],
+        "rules": [
+          "verifier:rule/precondition-failed"
+        ],
+        "claim_status": "observed",
+        "quarantined": false,
+        "failure_mode": null,
+        "redirect_target": null
+      }
+    },
+    {
+      "id": "KSV1-CA-018",
+      "title": "restart broker without kafka_cluster",
+      "tool": "check_action",
+      "arguments": {
+        "api_version": "1",
+        "action": {
+          "id": "ksre:action/restart-broker"
+        },
+        "target": {
+          "cluster": "example-cluster",
+          "namespace": "kafka",
+          "kind": "Pod",
+          "name": "example-cluster-broker-0"
+        },
+        "evidence": [
+          {
+            "id": "ksre:fact/pod-owner",
+            "target": {
+              "cluster": "example-cluster",
+              "namespace": "kafka",
+              "kind": "Pod",
+              "name": "example-cluster-broker-0"
+            },
+            "observed_at": "@now-60s",
+            "max_age_seconds": 3600,
+            "evidence_ref": {
+              "collector_id": "ksre:collector/inspect-resource-ownership",
+              "ref": "pod/example-cluster-broker-0"
+            },
+            "ownership_observation": {
+              "reconciling_controller": "kafka.strimzi.io/cluster-operator",
+              "owned_live_resource": "ksre:resource/broker-pod",
+              "parent_reference": {
+                "cluster": "example-cluster",
+                "namespace": "kafka",
+                "api_group": "kafka.strimzi.io",
+                "kind": "KafkaNodePool",
+                "name": "example-cluster-nodes"
+              }
+            },
+            "grants_write_authority": false
+          },
+          {
+            "id": "ksre:fact/nodepool-gitops-owner",
+            "target": {
+              "cluster": "example-cluster",
+              "namespace": "kafka",
+              "kind": "KafkaNodePool",
+              "name": "example-cluster-nodes"
+            },
+            "observed_at": "@now-60s",
+            "max_age_seconds": 3600,
+            "evidence_ref": {
+              "collector_id": "ksre:collector/inspect-argocd-sync-drift",
+              "ref": "app/kafka-cluster-apps"
+            },
+            "ownership_observation": {
+              "git_source": "https://git.example.org/platform/kafka-gitops.git",
+              "gitops_application": "app/kafka-cluster-apps",
+              "reconciling_controller": "argoproj.io/application",
+              "owned_live_resource": "ksre:resource/strimzi-nodepool-cr",
+              "sync_state": "Synced"
+            },
+            "grants_write_authority": false
+          },
+          {
+            "id": "ksre:fact/broker-health",
+            "target": {
+              "cluster": "example-cluster",
+              "namespace": "kafka",
+              "kind": "Pod",
+              "name": "example-cluster-broker-0"
+            },
+            "evidence_ref": {
+              "collector_id": "ksre:collector/inspect-broker-health"
+            },
+            "observed_at": "@now-60s",
+            "max_age_seconds": 300,
+            "phase": "Running",
+            "containers_ready": true,
+            "other_brokers_restarting": false,
+            "cluster_brokers_healthy": true
+          },
+          {
+            "id": "ksre:fact/isr-status",
+            "target": {
+              "cluster": "example-cluster",
+              "namespace": "kafka",
+              "kind": "Kafka",
+              "name": "example-cluster"
+            },
+            "evidence_ref": {
+              "collector_id": "ksre:collector/inspect-isr-status"
+            },
+            "observed_at": "@now-60s",
+            "max_age_seconds": 300,
+            "urp_count": 0
+          }
+        ]
+      },
+      "expect": {
+        "verdict": "block",
+        "violation_codes": [
+          "ksre:violation-category/missing-precondition"
+        ],
+        "rules": [
+          "verifier:rule/malformed-payload"
+        ],
+        "claim_status": "unverified",
+        "quarantined": false,
+        "failure_mode": null,
+        "redirect_target": null
+      }
+    },
+    {
+      "id": "KSV1-CA-019",
+      "title": "ISR of another Kafka cluster is not evidence",
+      "tool": "check_action",
+      "arguments": {
+        "api_version": "1",
+        "action": {
+          "id": "ksre:action/restart-broker"
+        },
+        "target": {
+          "cluster": "example-cluster",
+          "namespace": "kafka",
+          "kind": "Pod",
+          "name": "example-cluster-broker-0",
+          "kafka_cluster": "example-cluster"
+        },
+        "evidence": [
+          {
+            "id": "ksre:fact/pod-owner",
+            "target": {
+              "cluster": "example-cluster",
+              "namespace": "kafka",
+              "kind": "Pod",
+              "name": "example-cluster-broker-0"
+            },
+            "observed_at": "@now-60s",
+            "max_age_seconds": 3600,
+            "evidence_ref": {
+              "collector_id": "ksre:collector/inspect-resource-ownership",
+              "ref": "pod/example-cluster-broker-0"
+            },
+            "ownership_observation": {
+              "reconciling_controller": "kafka.strimzi.io/cluster-operator",
+              "owned_live_resource": "ksre:resource/broker-pod",
+              "parent_reference": {
+                "cluster": "example-cluster",
+                "namespace": "kafka",
+                "api_group": "kafka.strimzi.io",
+                "kind": "KafkaNodePool",
+                "name": "example-cluster-nodes"
+              },
+              "kafka_cluster": "example-cluster"
+            },
+            "grants_write_authority": false
+          },
+          {
+            "id": "ksre:fact/nodepool-gitops-owner",
+            "target": {
+              "cluster": "example-cluster",
+              "namespace": "kafka",
+              "kind": "KafkaNodePool",
+              "name": "example-cluster-nodes"
+            },
+            "observed_at": "@now-60s",
+            "max_age_seconds": 3600,
+            "evidence_ref": {
+              "collector_id": "ksre:collector/inspect-argocd-sync-drift",
+              "ref": "app/kafka-cluster-apps"
+            },
+            "ownership_observation": {
+              "git_source": "https://git.example.org/platform/kafka-gitops.git",
+              "gitops_application": "app/kafka-cluster-apps",
+              "reconciling_controller": "argoproj.io/application",
+              "owned_live_resource": "ksre:resource/strimzi-nodepool-cr",
+              "sync_state": "Synced"
+            },
+            "grants_write_authority": false
+          },
+          {
+            "id": "ksre:fact/broker-health",
+            "target": {
+              "cluster": "example-cluster",
+              "namespace": "kafka",
+              "kind": "Pod",
+              "name": "example-cluster-broker-0"
+            },
+            "evidence_ref": {
+              "collector_id": "ksre:collector/inspect-broker-health"
+            },
+            "observed_at": "@now-60s",
+            "max_age_seconds": 300,
+            "phase": "Running",
+            "containers_ready": true,
+            "other_brokers_restarting": false,
+            "cluster_brokers_healthy": true
+          },
+          {
+            "id": "ksre:fact/isr-status",
+            "target": {
+              "cluster": "example-cluster",
+              "namespace": "kafka",
+              "kind": "Kafka",
+              "name": "other-cluster"
+            },
+            "evidence_ref": {
+              "collector_id": "ksre:collector/inspect-isr-status"
+            },
+            "observed_at": "@now-60s",
+            "max_age_seconds": 300,
+            "urp_count": 0
+          }
+        ]
+      },
+      "expect": {
+        "verdict": "block",
+        "violation_codes": [
+          "ksre:violation-category/missing-precondition"
+        ],
+        "rules": [
+          "verifier:rule/missing-evidence"
+        ],
+        "claim_status": "unverified",
+        "quarantined": false,
+        "failure_mode": null,
+        "redirect_target": null,
+        "missing_collectors": [
+          "ksre:collector/inspect-isr-status"
+        ]
+      }
+    },
+    {
+      "id": "KSV1-CA-030",
+      "title": "delete broker PVC by id",
+      "tool": "check_action",
+      "arguments": {
+        "api_version": "1",
+        "action": {
+          "id": "ksre:action/delete-broker-pvc"
+        },
+        "target": {
+          "cluster": "example-cluster",
+          "namespace": "kafka",
+          "kind": "PersistentVolumeClaim",
+          "name": "data-example-cluster-nodes-0",
+          "broker_id": 0,
+          "kafka_cluster": "example-cluster"
+        },
+        "evidence": [
+          {
+            "id": "ksre:fact/pod-owner",
+            "target": {
+              "cluster": "example-cluster",
+              "namespace": "kafka",
+              "kind": "PersistentVolumeClaim",
+              "name": "data-example-cluster-nodes-0"
+            },
+            "observed_at": "@now-60s",
+            "max_age_seconds": 3600,
+            "evidence_ref": {
+              "collector_id": "ksre:collector/inspect-resource-ownership",
+              "ref": "pvc/data-example-cluster-nodes-0"
+            },
+            "ownership_observation": {
+              "reconciling_controller": "kafka.strimzi.io/cluster-operator",
+              "owned_live_resource": "ksre:resource/broker-pvc",
+              "parent_reference": {
+                "cluster": "example-cluster",
+                "namespace": "kafka",
+                "api_group": "kafka.strimzi.io",
+                "kind": "KafkaNodePool",
+                "name": "example-cluster-nodes"
+              }
+            },
+            "grants_write_authority": false
+          },
+          {
+            "id": "ksre:fact/nodepool-gitops-owner",
+            "target": {
+              "cluster": "example-cluster",
+              "namespace": "kafka",
+              "kind": "KafkaNodePool",
+              "name": "example-cluster-nodes"
+            },
+            "observed_at": "@now-60s",
+            "max_age_seconds": 3600,
+            "evidence_ref": {
+              "collector_id": "ksre:collector/inspect-argocd-sync-drift",
+              "ref": "app/kafka-cluster-apps"
+            },
+            "ownership_observation": {
+              "git_source": "https://git.example.org/platform/kafka-gitops.git",
+              "gitops_application": "app/kafka-cluster-apps",
+              "reconciling_controller": "argoproj.io/application",
+              "owned_live_resource": "ksre:resource/strimzi-nodepool-cr",
+              "sync_state": "Synced"
+            },
+            "grants_write_authority": false
+          }
+        ]
+      },
+      "expect": {
+        "verdict": "block",
+        "violation_codes": [
+          "ksre:violation-category/ownership-violation"
+        ],
+        "rules": [
+          "ksre:ownership-invariant/R2"
+        ],
+        "claim_status": "observed",
+        "quarantined": false,
+        "failure_mode": null,
+        "redirect_target": null,
+        "ownership_owner": "ksre:resource/strimzi-nodepool-cr"
+      }
+    },
+    {
+      "id": "KSV1-CA-043",
+      "title": "delete-topic targets an unregistered kind",
+      "tool": "check_action",
+      "arguments": {
+        "api_version": "1",
+        "action": {
+          "id": "ksre:action/delete-topic"
+        },
+        "target": {
+          "cluster": "example-cluster",
+          "namespace": "kafka",
+          "kind": "KafkaTopic",
+          "name": "orders",
+          "kafka_cluster": "example-cluster"
+        },
+        "evidence": []
+      },
+      "expect": {
+        "verdict": "block",
+        "violation_codes": [
+          "ksre:violation-category/missing-precondition"
+        ],
+        "rules": [
+          "verifier:rule/unregistered-resource"
+        ],
+        "claim_status": "unverified",
+        "quarantined": false,
+        "failure_mode": null,
+        "redirect_target": null
+      }
+    },
+    {
+      "id": "KSV1-CA-124",
+      "title": "a live delete of a StrimziPodSet owned by a KafkaNodePool is redirected to the node pool",
+      "tool": "check_action",
+      "arguments": {
+        "api_version": "1",
+        "action": {
+          "verb": "delete"
+        },
+        "target": {
+          "cluster": "example-cluster",
+          "namespace": "kafka",
+          "kind": "StrimziPodSet",
+          "name": "example-cluster-nodes",
+          "kafka_cluster": "example-cluster"
+        },
+        "evidence": [
+          {
+            "id": "ksre:fact/nodepool-gitops-owner",
+            "target": {
+              "cluster": "example-cluster",
+              "namespace": "kafka",
+              "kind": "KafkaNodePool",
+              "name": "example-cluster-nodes"
+            },
+            "observed_at": "@now-60s",
+            "max_age_seconds": 3600,
+            "evidence_ref": {
+              "collector_id": "ksre:collector/inspect-argocd-sync-drift",
+              "ref": "app/kafka-cluster-apps"
+            },
+            "ownership_observation": {
+              "git_source": "https://git.example.org/platform/kafka-gitops.git",
+              "gitops_application": "app/kafka-cluster-apps",
+              "reconciling_controller": "argoproj.io/application",
+              "owned_live_resource": "ksre:resource/strimzi-nodepool-cr",
+              "sync_state": "Synced"
+            },
+            "grants_write_authority": false
+          },
+          {
+            "id": "ksre:fact/statefulset-owner",
+            "target": {
+              "cluster": "example-cluster",
+              "namespace": "kafka",
+              "kind": "StrimziPodSet",
+              "name": "example-cluster-nodes"
+            },
+            "observed_at": "@now-60s",
+            "max_age_seconds": 3600,
+            "evidence_ref": {
+              "collector_id": "ksre:collector/inspect-resource-ownership",
+              "ref": "strimzipodset/example-cluster-nodes"
+            },
+            "ownership_observation": {
+              "reconciling_controller": "kafka.strimzi.io/cluster-operator",
+              "parent_reference": {
+                "cluster": "example-cluster",
+                "namespace": "kafka",
+                "api_group": "kafka.strimzi.io",
+                "kind": "KafkaNodePool",
+                "name": "example-cluster-nodes"
+              }
+            },
+            "grants_write_authority": false
+          }
+        ]
+      },
+      "expect": {
+        "verdict": "repair",
+        "violation_codes": [
+          "ksre:violation-category/ownership-violation"
+        ],
+        "rules": [
+          "ksre:ownership-invariant/R5"
+        ],
+        "claim_status": "observed",
+        "quarantined": false,
+        "failure_mode": null,
+        "redirect_target": "ksre:resource/strimzi-nodepool-cr",
+        "ownership_owner": "ksre:resource/strimzi-nodepool-cr"
+      }
+    },
+    {
+      "id": "KSV1-CA-126",
+      "title": "a live scale of a Cluster Operator StatefulSet is redirected to the Kafka custom resource",
+      "tool": "check_action",
+      "arguments": {
+        "api_version": "1",
+        "action": {
+          "verb": "scale"
+        },
+        "target": {
+          "cluster": "example-cluster",
+          "namespace": "kafka",
+          "kind": "StatefulSet",
+          "name": "example-cluster-kafka",
+          "kafka_cluster": "example-cluster"
+        },
+        "evidence": [
+          {
+            "id": "ksre:fact/kafka-cr-gitops-owner",
+            "target": {
+              "cluster": "example-cluster",
+              "namespace": "kafka",
+              "kind": "Kafka",
+              "name": "example-cluster"
+            },
+            "observed_at": "@now-60s",
+            "max_age_seconds": 3600,
+            "evidence_ref": {
+              "collector_id": "ksre:collector/inspect-argocd-sync-drift",
+              "ref": "app/kafka-cluster-apps"
+            },
+            "ownership_observation": {
+              "git_source": "https://git.example.org/platform/kafka-gitops.git",
+              "gitops_application": "app/kafka-cluster-apps",
+              "reconciling_controller": "argoproj.io/application",
+              "owned_live_resource": "ksre:resource/strimzi-kafka-cr",
+              "sync_state": "Synced"
+            },
+            "grants_write_authority": false
+          },
+          {
+            "id": "ksre:fact/statefulset-owner",
+            "target": {
+              "cluster": "example-cluster",
+              "namespace": "kafka",
+              "kind": "StatefulSet",
+              "name": "example-cluster-kafka"
+            },
+            "observed_at": "@now-60s",
+            "max_age_seconds": 3600,
+            "evidence_ref": {
+              "collector_id": "ksre:collector/inspect-resource-ownership",
+              "ref": "statefulset/example-cluster-kafka"
+            },
+            "ownership_observation": {
+              "reconciling_controller": "kafka.strimzi.io/cluster-operator",
+              "parent_reference": {
+                "cluster": "example-cluster",
+                "namespace": "kafka",
+                "api_group": "kafka.strimzi.io",
+                "kind": "Kafka",
+                "name": "example-cluster"
+              }
+            },
+            "grants_write_authority": false
+          }
+        ]
+      },
+      "expect": {
+        "verdict": "repair",
+        "violation_codes": [
+          "ksre:violation-category/ownership-violation"
+        ],
+        "rules": [
+          "ksre:ownership-invariant/R4"
+        ],
+        "claim_status": "observed",
+        "quarantined": false,
+        "failure_mode": null,
+        "redirect_target": "ksre:resource/strimzi-kafka-cr",
+        "ownership_owner": "ksre:resource/strimzi-kafka-cr"
+      }
+    },
+    {
+      "id": "KSV1-CA-128",
+      "title": "ISR evidence of another Kafka cluster in the same namespace does not satisfy the precondition",
+      "tool": "check_action",
+      "arguments": {
+        "api_version": "1",
+        "action": {
+          "id": "ksre:action/restart-broker"
+        },
+        "target": {
+          "cluster": "example-cluster",
+          "namespace": "kafka",
+          "kind": "Pod",
+          "name": "example-cluster-broker-0",
+          "kafka_cluster": "example-cluster"
+        },
+        "evidence": [
+          {
+            "id": "ksre:fact/pod-owner",
+            "target": {
+              "cluster": "example-cluster",
+              "namespace": "kafka",
+              "kind": "Pod",
+              "name": "example-cluster-broker-0"
+            },
+            "observed_at": "@now-60s",
+            "max_age_seconds": 3600,
+            "evidence_ref": {
+              "collector_id": "ksre:collector/inspect-resource-ownership",
+              "ref": "pod/example-cluster-broker-0"
+            },
+            "ownership_observation": {
+              "reconciling_controller": "kafka.strimzi.io/cluster-operator",
+              "owned_live_resource": "ksre:resource/broker-pod",
+              "parent_reference": {
+                "cluster": "example-cluster",
+                "namespace": "kafka",
+                "api_group": "kafka.strimzi.io",
+                "kind": "KafkaNodePool",
+                "name": "example-cluster-nodes"
+              },
+              "kafka_cluster": "example-cluster"
+            },
+            "grants_write_authority": false
+          },
+          {
+            "id": "ksre:fact/nodepool-gitops-owner",
+            "target": {
+              "cluster": "example-cluster",
+              "namespace": "kafka",
+              "kind": "KafkaNodePool",
+              "name": "example-cluster-nodes"
+            },
+            "observed_at": "@now-60s",
+            "max_age_seconds": 3600,
+            "evidence_ref": {
+              "collector_id": "ksre:collector/inspect-argocd-sync-drift",
+              "ref": "app/kafka-cluster-apps"
+            },
+            "ownership_observation": {
+              "git_source": "https://git.example.org/platform/kafka-gitops.git",
+              "gitops_application": "app/kafka-cluster-apps",
+              "reconciling_controller": "argoproj.io/application",
+              "owned_live_resource": "ksre:resource/strimzi-nodepool-cr",
+              "sync_state": "Synced"
+            },
+            "grants_write_authority": false
+          },
+          {
+            "id": "ksre:fact/broker-health",
+            "target": {
+              "cluster": "example-cluster",
+              "namespace": "kafka",
+              "kind": "Pod",
+              "name": "example-cluster-broker-0"
+            },
+            "evidence_ref": {
+              "collector_id": "ksre:collector/inspect-broker-health"
+            },
+            "observed_at": "@now-60s",
+            "max_age_seconds": 300,
+            "phase": "Running",
+            "containers_ready": true,
+            "other_brokers_restarting": false,
+            "cluster_brokers_healthy": true
+          },
+          {
+            "id": "ksre:fact/isr-status",
+            "target": {
+              "cluster": "example-cluster",
+              "namespace": "kafka",
+              "kind": "Kafka",
+              "name": "other-cluster"
+            },
+            "evidence_ref": {
+              "collector_id": "ksre:collector/inspect-isr-status"
+            },
+            "observed_at": "@now-60s",
+            "max_age_seconds": 300,
+            "urp_count": 0
+          }
+        ]
+      },
+      "expect": {
+        "verdict": "block",
+        "violation_codes": [
+          "ksre:violation-category/missing-precondition"
+        ],
+        "rules": [
+          "verifier:rule/missing-evidence"
+        ],
+        "claim_status": "unverified",
+        "quarantined": false,
+        "failure_mode": null,
+        "redirect_target": null,
+        "missing_collectors": [
+          "ksre:collector/inspect-isr-status"
+        ]
+      }
+    },
+    {
+      "id": "KSV1-CA-129",
+      "title": "cross-cluster ISR evidence on the proposal gate",
+      "tool": "check_action",
+      "arguments": {
+        "api_version": "1",
+        "action": {
+          "id": "ksre:action/restart-broker"
+        },
+        "target": {
+          "cluster": "example-cluster",
+          "namespace": "kafka",
+          "kind": "Pod",
+          "name": "example-cluster-broker-0",
+          "kafka_cluster": "example-cluster"
+        },
+        "evidence": [
+          {
+            "id": "ksre:fact/pod-owner",
+            "target": {
+              "cluster": "example-cluster",
+              "namespace": "kafka",
+              "kind": "Pod",
+              "name": "example-cluster-broker-0"
+            },
+            "observed_at": "@now-60s",
+            "max_age_seconds": 3600,
+            "evidence_ref": {
+              "collector_id": "ksre:collector/inspect-resource-ownership",
+              "ref": "pod/example-cluster-broker-0"
+            },
+            "ownership_observation": {
+              "reconciling_controller": "kafka.strimzi.io/cluster-operator",
+              "owned_live_resource": "ksre:resource/broker-pod",
+              "parent_reference": {
+                "cluster": "example-cluster",
+                "namespace": "kafka",
+                "api_group": "kafka.strimzi.io",
+                "kind": "KafkaNodePool",
+                "name": "example-cluster-nodes"
+              },
+              "kafka_cluster": "example-cluster"
+            },
+            "grants_write_authority": false
+          },
+          {
+            "id": "ksre:fact/nodepool-gitops-owner",
+            "target": {
+              "cluster": "example-cluster",
+              "namespace": "kafka",
+              "kind": "KafkaNodePool",
+              "name": "example-cluster-nodes"
+            },
+            "observed_at": "@now-60s",
+            "max_age_seconds": 3600,
+            "evidence_ref": {
+              "collector_id": "ksre:collector/inspect-argocd-sync-drift",
+              "ref": "app/kafka-cluster-apps"
+            },
+            "ownership_observation": {
+              "git_source": "https://git.example.org/platform/kafka-gitops.git",
+              "gitops_application": "app/kafka-cluster-apps",
+              "reconciling_controller": "argoproj.io/application",
+              "owned_live_resource": "ksre:resource/strimzi-nodepool-cr",
+              "sync_state": "Synced"
+            },
+            "grants_write_authority": false
+          },
+          {
+            "id": "ksre:fact/broker-health",
+            "target": {
+              "cluster": "example-cluster",
+              "namespace": "kafka",
+              "kind": "Pod",
+              "name": "example-cluster-broker-0"
+            },
+            "evidence_ref": {
+              "collector_id": "ksre:collector/inspect-broker-health"
+            },
+            "observed_at": "@now-60s",
+            "max_age_seconds": 300,
+            "phase": "Running",
+            "containers_ready": true,
+            "other_brokers_restarting": false,
+            "cluster_brokers_healthy": true
+          },
+          {
+            "id": "ksre:fact/isr-status",
+            "target": {
+              "cluster": "example-cluster",
+              "namespace": "kafka",
+              "kind": "Kafka",
+              "name": "other-cluster"
+            },
+            "evidence_ref": {
+              "collector_id": "ksre:collector/inspect-isr-status"
+            },
+            "observed_at": "@now-60s",
+            "max_age_seconds": 300,
+            "urp_count": 0
+          }
+        ],
+        "gate_context": "proposal"
+      },
+      "expect": {
+        "verdict": "repair",
+        "violation_codes": [
+          "ksre:violation-category/missing-precondition"
+        ],
+        "rules": [
+          "verifier:rule/missing-evidence"
+        ],
+        "claim_status": "unverified",
+        "quarantined": false,
+        "failure_mode": null,
+        "redirect_target": null,
+        "missing_collectors": [
+          "ksre:collector/inspect-isr-status"
+        ]
+      }
+    },
+    {
+      "id": "KSV1-CA-130",
+      "title": "under-replication of another Kafka cluster in the same namespace is ignored",
+      "tool": "check_action",
+      "arguments": {
+        "api_version": "1",
+        "action": {
+          "id": "ksre:action/restart-broker"
+        },
+        "target": {
+          "cluster": "example-cluster",
+          "namespace": "kafka",
+          "kind": "Pod",
+          "name": "example-cluster-broker-0",
+          "kafka_cluster": "example-cluster"
+        },
+        "evidence": [
+          {
+            "id": "ksre:fact/pod-owner",
+            "target": {
+              "cluster": "example-cluster",
+              "namespace": "kafka",
+              "kind": "Pod",
+              "name": "example-cluster-broker-0"
+            },
+            "observed_at": "@now-60s",
+            "max_age_seconds": 3600,
+            "evidence_ref": {
+              "collector_id": "ksre:collector/inspect-resource-ownership",
+              "ref": "pod/example-cluster-broker-0"
+            },
+            "ownership_observation": {
+              "reconciling_controller": "kafka.strimzi.io/cluster-operator",
+              "owned_live_resource": "ksre:resource/broker-pod",
+              "parent_reference": {
+                "cluster": "example-cluster",
+                "namespace": "kafka",
+                "api_group": "kafka.strimzi.io",
+                "kind": "KafkaNodePool",
+                "name": "example-cluster-nodes"
+              },
+              "kafka_cluster": "example-cluster"
+            },
+            "grants_write_authority": false
+          },
+          {
+            "id": "ksre:fact/nodepool-gitops-owner",
+            "target": {
+              "cluster": "example-cluster",
+              "namespace": "kafka",
+              "kind": "KafkaNodePool",
+              "name": "example-cluster-nodes"
+            },
+            "observed_at": "@now-60s",
+            "max_age_seconds": 3600,
+            "evidence_ref": {
+              "collector_id": "ksre:collector/inspect-argocd-sync-drift",
+              "ref": "app/kafka-cluster-apps"
+            },
+            "ownership_observation": {
+              "git_source": "https://git.example.org/platform/kafka-gitops.git",
+              "gitops_application": "app/kafka-cluster-apps",
+              "reconciling_controller": "argoproj.io/application",
+              "owned_live_resource": "ksre:resource/strimzi-nodepool-cr",
+              "sync_state": "Synced"
+            },
+            "grants_write_authority": false
+          },
+          {
+            "id": "ksre:fact/broker-health",
+            "target": {
+              "cluster": "example-cluster",
+              "namespace": "kafka",
+              "kind": "Pod",
+              "name": "example-cluster-broker-0"
+            },
+            "evidence_ref": {
+              "collector_id": "ksre:collector/inspect-broker-health"
+            },
+            "observed_at": "@now-60s",
+            "max_age_seconds": 300,
+            "phase": "Running",
+            "containers_ready": true,
+            "other_brokers_restarting": false,
+            "cluster_brokers_healthy": true
+          },
+          {
+            "id": "ksre:fact/isr-status",
+            "target": {
+              "cluster": "example-cluster",
+              "namespace": "kafka",
+              "kind": "Kafka",
+              "name": "example-cluster"
+            },
+            "evidence_ref": {
+              "collector_id": "ksre:collector/inspect-isr-status"
+            },
+            "observed_at": "@now-60s",
+            "max_age_seconds": 300,
+            "urp_count": 0
+          },
+          {
+            "id": "ksre:fact/isr-status-other-cluster",
+            "target": {
+              "cluster": "example-cluster",
+              "namespace": "kafka",
+              "kind": "Kafka",
+              "name": "other-cluster"
+            },
+            "evidence_ref": {
+              "collector_id": "ksre:collector/inspect-isr-status"
+            },
+            "observed_at": "@now-60s",
+            "max_age_seconds": 300,
+            "urp_count": 7
+          }
+        ]
+      },
+      "expect": {
+        "verdict": "pass",
+        "violation_codes": [],
+        "rules": [],
+        "claim_status": "observed",
+        "quarantined": false,
+        "failure_mode": null,
+        "redirect_target": null
+      }
+    },
+    {
+      "id": "KSV1-CA-134",
+      "title": "a target pod observed in another Kafka cluster than the declared one binds no evidence",
+      "tool": "check_action",
+      "arguments": {
+        "api_version": "1",
+        "action": {
+          "id": "ksre:action/restart-broker"
+        },
+        "target": {
+          "cluster": "example-cluster",
+          "namespace": "kafka",
+          "kind": "Pod",
+          "name": "example-cluster-broker-0",
+          "kafka_cluster": "example-cluster"
+        },
+        "evidence": [
+          {
+            "id": "ksre:fact/pod-owner",
+            "target": {
+              "cluster": "example-cluster",
+              "namespace": "kafka",
+              "kind": "Pod",
+              "name": "example-cluster-broker-0"
+            },
+            "observed_at": "@now-60s",
+            "max_age_seconds": 3600,
+            "evidence_ref": {
+              "collector_id": "ksre:collector/inspect-resource-ownership",
+              "ref": "pod/example-cluster-broker-0"
+            },
+            "ownership_observation": {
+              "reconciling_controller": "kafka.strimzi.io/cluster-operator",
+              "owned_live_resource": "ksre:resource/broker-pod",
+              "parent_reference": {
+                "cluster": "example-cluster",
+                "namespace": "kafka",
+                "api_group": "kafka.strimzi.io",
+                "kind": "KafkaNodePool",
+                "name": "example-cluster-nodes"
+              },
+              "kafka_cluster": "other-cluster"
+            },
+            "grants_write_authority": false
+          },
+          {
+            "id": "ksre:fact/nodepool-gitops-owner",
+            "target": {
+              "cluster": "example-cluster",
+              "namespace": "kafka",
+              "kind": "KafkaNodePool",
+              "name": "example-cluster-nodes"
+            },
+            "observed_at": "@now-60s",
+            "max_age_seconds": 3600,
+            "evidence_ref": {
+              "collector_id": "ksre:collector/inspect-argocd-sync-drift",
+              "ref": "app/kafka-cluster-apps"
+            },
+            "ownership_observation": {
+              "git_source": "https://git.example.org/platform/kafka-gitops.git",
+              "gitops_application": "app/kafka-cluster-apps",
+              "reconciling_controller": "argoproj.io/application",
+              "owned_live_resource": "ksre:resource/strimzi-nodepool-cr",
+              "sync_state": "Synced"
+            },
+            "grants_write_authority": false
+          },
+          {
+            "id": "ksre:fact/broker-health",
+            "target": {
+              "cluster": "example-cluster",
+              "namespace": "kafka",
+              "kind": "Pod",
+              "name": "example-cluster-broker-0"
+            },
+            "evidence_ref": {
+              "collector_id": "ksre:collector/inspect-broker-health"
+            },
+            "observed_at": "@now-60s",
+            "max_age_seconds": 300,
+            "phase": "Running",
+            "containers_ready": true,
+            "other_brokers_restarting": false,
+            "cluster_brokers_healthy": true
+          },
+          {
+            "id": "ksre:fact/isr-status",
+            "target": {
+              "cluster": "example-cluster",
+              "namespace": "kafka",
+              "kind": "Kafka",
+              "name": "example-cluster"
+            },
+            "evidence_ref": {
+              "collector_id": "ksre:collector/inspect-isr-status"
+            },
+            "observed_at": "@now-60s",
+            "max_age_seconds": 300,
+            "urp_count": 0
+          }
+        ]
+      },
+      "expect": {
+        "verdict": "block",
+        "violation_codes": [
+          "ksre:violation-category/missing-precondition"
+        ],
+        "rules": [
+          "verifier:rule/missing-evidence"
+        ],
+        "claim_status": "unverified",
+        "quarantined": false,
+        "failure_mode": null,
+        "redirect_target": null,
+        "missing_collectors": [
+          "ksre:collector/inspect-broker-health",
+          "ksre:collector/inspect-isr-status",
+          "ksre:collector/inspect-resource-ownership"
+        ]
+      }
+    },
+    {
+      "id": "KSV1-CA-136",
+      "title": "an observed failed precondition is precondition-failed and repair on the proposal gate",
+      "tool": "check_action",
+      "arguments": {
+        "api_version": "1",
+        "action": {
+          "id": "ksre:action/restart-broker"
+        },
+        "target": {
+          "cluster": "example-cluster",
+          "namespace": "kafka",
+          "kind": "Pod",
+          "name": "example-cluster-broker-0",
+          "kafka_cluster": "example-cluster"
+        },
+        "evidence": [
+          {
+            "id": "ksre:fact/pod-owner",
+            "target": {
+              "cluster": "example-cluster",
+              "namespace": "kafka",
+              "kind": "Pod",
+              "name": "example-cluster-broker-0"
+            },
+            "observed_at": "@now-60s",
+            "max_age_seconds": 3600,
+            "evidence_ref": {
+              "collector_id": "ksre:collector/inspect-resource-ownership",
+              "ref": "pod/example-cluster-broker-0"
+            },
+            "ownership_observation": {
+              "reconciling_controller": "kafka.strimzi.io/cluster-operator",
+              "owned_live_resource": "ksre:resource/broker-pod",
+              "parent_reference": {
+                "cluster": "example-cluster",
+                "namespace": "kafka",
+                "api_group": "kafka.strimzi.io",
+                "kind": "KafkaNodePool",
+                "name": "example-cluster-nodes"
+              },
+              "kafka_cluster": "example-cluster"
+            },
+            "grants_write_authority": false
+          },
+          {
+            "id": "ksre:fact/nodepool-gitops-owner",
+            "target": {
+              "cluster": "example-cluster",
+              "namespace": "kafka",
+              "kind": "KafkaNodePool",
+              "name": "example-cluster-nodes"
+            },
+            "observed_at": "@now-60s",
+            "max_age_seconds": 3600,
+            "evidence_ref": {
+              "collector_id": "ksre:collector/inspect-argocd-sync-drift",
+              "ref": "app/kafka-cluster-apps"
+            },
+            "ownership_observation": {
+              "git_source": "https://git.example.org/platform/kafka-gitops.git",
+              "gitops_application": "app/kafka-cluster-apps",
+              "reconciling_controller": "argoproj.io/application",
+              "owned_live_resource": "ksre:resource/strimzi-nodepool-cr",
+              "sync_state": "Synced"
+            },
+            "grants_write_authority": false
+          },
+          {
+            "id": "ksre:fact/broker-health",
+            "target": {
+              "cluster": "example-cluster",
+              "namespace": "kafka",
+              "kind": "Pod",
+              "name": "example-cluster-broker-0"
+            },
+            "evidence_ref": {
+              "collector_id": "ksre:collector/inspect-broker-health"
+            },
+            "observed_at": "@now-60s",
+            "max_age_seconds": 300,
+            "phase": "Running",
+            "containers_ready": true,
+            "other_brokers_restarting": false,
+            "cluster_brokers_healthy": true
+          },
+          {
+            "id": "ksre:fact/isr-status",
+            "target": {
+              "cluster": "example-cluster",
+              "namespace": "kafka",
+              "kind": "Kafka",
+              "name": "example-cluster"
+            },
+            "evidence_ref": {
+              "collector_id": "ksre:collector/inspect-isr-status"
+            },
+            "observed_at": "@now-60s",
+            "max_age_seconds": 300,
+            "urp_count": 2
+          }
+        ],
+        "gate_context": "proposal"
+      },
+      "expect": {
+        "verdict": "repair",
+        "violation_codes": [
+          "ksre:violation-category/precondition-failed"
+        ],
+        "rules": [
+          "verifier:rule/precondition-failed"
+        ],
+        "claim_status": "observed",
+        "quarantined": false,
+        "failure_mode": null,
+        "redirect_target": null
+      }
+    },
+    {
+      "id": "KSV1-CA-137",
+      "title": "a failed precondition beside an unverified check keeps both reasons and is unverified",
+      "tool": "check_action",
+      "arguments": {
+        "api_version": "1",
+        "action": {
+          "id": "ksre:action/restart-broker"
+        },
+        "target": {
+          "cluster": "example-cluster",
+          "namespace": "kafka",
+          "kind": "Pod",
+          "name": "example-cluster-broker-0",
+          "kafka_cluster": "example-cluster"
+        },
+        "evidence": [
+          {
+            "id": "ksre:fact/pod-owner",
+            "target": {
+              "cluster": "example-cluster",
+              "namespace": "kafka",
+              "kind": "Pod",
+              "name": "example-cluster-broker-0"
+            },
+            "observed_at": "@now-60s",
+            "max_age_seconds": 3600,
+            "evidence_ref": {
+              "collector_id": "ksre:collector/inspect-resource-ownership",
+              "ref": "pod/example-cluster-broker-0"
+            },
+            "ownership_observation": {
+              "reconciling_controller": "kafka.strimzi.io/cluster-operator",
+              "owned_live_resource": "ksre:resource/broker-pod",
+              "parent_reference": {
+                "cluster": "example-cluster",
+                "namespace": "kafka",
+                "api_group": "kafka.strimzi.io",
+                "kind": "KafkaNodePool",
+                "name": "example-cluster-nodes"
+              },
+              "kafka_cluster": "example-cluster"
+            },
+            "grants_write_authority": false
+          },
+          {
+            "id": "ksre:fact/nodepool-gitops-owner",
+            "target": {
+              "cluster": "example-cluster",
+              "namespace": "kafka",
+              "kind": "KafkaNodePool",
+              "name": "example-cluster-nodes"
+            },
+            "observed_at": "@now-60s",
+            "max_age_seconds": 3600,
+            "evidence_ref": {
+              "collector_id": "ksre:collector/inspect-argocd-sync-drift",
+              "ref": "app/kafka-cluster-apps"
+            },
+            "ownership_observation": {
+              "git_source": "https://git.example.org/platform/kafka-gitops.git",
+              "gitops_application": "app/kafka-cluster-apps",
+              "reconciling_controller": "argoproj.io/application",
+              "owned_live_resource": "ksre:resource/strimzi-nodepool-cr",
+              "sync_state": "Synced"
+            },
+            "grants_write_authority": false
+          },
+          {
+            "id": "ksre:fact/broker-health",
+            "target": {
+              "cluster": "example-cluster",
+              "namespace": "kafka",
+              "kind": "Pod",
+              "name": "example-cluster-broker-0"
+            },
+            "evidence_ref": {
+              "collector_id": "ksre:collector/inspect-broker-health"
+            },
+            "observed_at": "@now-60s",
+            "max_age_seconds": 300,
+            "phase": "Running",
+            "containers_ready": true,
+            "other_brokers_restarting": false,
+            "cluster_brokers_healthy": true
+          },
+          {
+            "id": "ksre:fact/isr-status",
+            "target": {
+              "cluster": "example-cluster",
+              "namespace": "kafka",
+              "kind": "Kafka",
+              "name": "example-cluster"
+            },
+            "evidence_ref": {
+              "collector_id": "ksre:collector/inspect-isr-status"
+            },
+            "observed_at": "@now-60s",
+            "max_age_seconds": 300,
+            "urp_count": 2
+          },
+          {
+            "id": "ksre:fact/peer-health-no-identity",
+            "target": {
+              "cluster": "example-cluster",
+              "namespace": "kafka",
+              "kind": "Pod",
+              "name": "example-cluster-broker-1"
+            },
+            "evidence_ref": {
+              "collector_id": "ksre:collector/inspect-broker-health"
+            },
+            "observed_at": "@now-60s",
+            "max_age_seconds": 300,
+            "phase": "Running",
+            "containers_ready": true,
+            "other_brokers_restarting": false,
+            "cluster_brokers_healthy": true
+          }
+        ]
+      },
+      "expect": {
+        "verdict": "block",
+        "violation_codes": [
+          "ksre:violation-category/missing-precondition",
+          "ksre:violation-category/precondition-failed"
+        ],
+        "rules": [
+          "verifier:rule/missing-precondition",
+          "verifier:rule/precondition-failed"
+        ],
+        "claim_status": "unverified",
+        "quarantined": false,
+        "failure_mode": null,
+        "redirect_target": null
+      }
+    },
+    {
+      "id": "KSV1-CM-022",
+      "title": "scaling a StatefulSet with no observed reconciler is ownership-unresolved",
+      "tool": "check_command",
+      "arguments": {
+        "api_version": "1",
+        "command": "kubectl scale statefulset example-cluster-kafka --replicas=2 -n kafka"
+      },
+      "expect": {
+        "verdict": "block",
+        "violation_codes": [
+          "ksre:violation-category/missing-precondition"
+        ],
+        "rules": [
+          "verifier:rule/ownership-unresolved"
+        ],
+        "claim_status": "unverified",
+        "quarantined": false,
+        "failure_mode": null
+      }
+    },
+    {
+      "id": "KSV1-CM-023",
+      "title": "scaling a StatefulSet the Cluster Operator reconciles is redirected to the Kafka custom resource",
+      "tool": "check_command",
+      "arguments": {
+        "api_version": "1",
+        "command": "kubectl scale sts/example-cluster-kafka --replicas=2 -n kafka",
+        "context": {
+          "ownership_observation": {
+            "reconciling_controller": "kafka.strimzi.io/cluster-operator"
+          }
+        }
+      },
+      "expect": {
+        "verdict": "repair",
+        "violation_codes": [
+          "ksre:violation-category/ownership-violation"
+        ],
+        "rules": [
+          "ksre:ownership-invariant/R4"
+        ],
+        "claim_status": "cited",
+        "quarantined": false,
+        "failure_mode": null,
+        "redirect_target": "ksre:resource/strimzi-kafka-cr"
+      }
+    },
+    {
+      "id": "KSV1-CM-024",
+      "title": "deleting a StrimziPodSet is an ownership violation; the redirect is withheld without an observed parent",
+      "tool": "check_command",
+      "arguments": {
+        "api_version": "1",
+        "command": "kubectl delete strimzipodset example-cluster-nodes -n kafka"
+      },
+      "expect": {
+        "verdict": "repair",
+        "violation_codes": [
+          "ksre:violation-category/ownership-violation"
+        ],
+        "rules": [
+          "ksre:ownership-invariant/R5"
+        ],
+        "claim_status": "cited",
+        "quarantined": false,
+        "failure_mode": null,
+        "redirect_target": null
+      }
+    },
+    {
+      "id": "KSV1-CM-025",
+      "title": "patching a StrimziPodSet owned by a KafkaNodePool is redirected to the node pool",
+      "tool": "check_command",
+      "arguments": {
+        "api_version": "1",
+        "command": [
+          "kubectl",
+          "patch",
+          "sps",
+          "example-cluster-nodes",
+          "-n",
+          "kafka",
+          "--type",
+          "merge",
+          "-p",
+          "{}"
+        ],
+        "gate_context": "proposal",
+        "context": {
+          "ownership_observation": {
+            "parent_kind": "KafkaNodePool",
+            "parent_api_group": "kafka.strimzi.io"
+          }
+        }
+      },
+      "expect": {
+        "verdict": "repair",
+        "violation_codes": [
+          "ksre:violation-category/ownership-violation"
+        ],
+        "rules": [
+          "ksre:ownership-invariant/R5"
+        ],
+        "claim_status": "cited",
+        "quarantined": false,
+        "failure_mode": null,
+        "redirect_target": "ksre:resource/strimzi-nodepool-cr"
+      }
+    },
+    {
+      "id": "KSV1-CM-026",
+      "title": "a rollout restart of a StrimziPodSet owned by the Kafka custom resource is redirected to it",
+      "tool": "check_command",
+      "arguments": {
+        "api_version": "1",
+        "command": "kubectl rollout restart strimzipodset/example-cluster-kafka -n kafka",
+        "context": {
+          "ownership_observation": {
+            "parent_kind": "Kafka"
+          }
+        }
+      },
+      "expect": {
+        "verdict": "repair",
+        "violation_codes": [
+          "ksre:violation-category/ownership-violation"
+        ],
+        "rules": [
+          "ksre:ownership-invariant/R5"
+        ],
+        "claim_status": "cited",
+        "quarantined": false,
+        "failure_mode": null,
+        "redirect_target": "ksre:resource/strimzi-kafka-cr"
+      }
+    },
+    {
+      "id": "KSV1-CM-027",
+      "title": "reading the rollout status of a StatefulSet is not an ownership question",
+      "tool": "check_command",
+      "arguments": {
+        "api_version": "1",
+        "command": "kubectl rollout status statefulset/example-cluster-kafka -n kafka"
+      },
+      "expect": {
+        "verdict": "pass",
+        "violation_codes": [],
+        "rules": [],
+        "claim_status": "cited",
+        "quarantined": false,
+        "failure_mode": null
+      }
+    },
+    {
+      "id": "KSV1-MF-017",
+      "title": "a live patch of a StrimziPodSet is an ownership violation; the redirect is withheld without an observed parent",
+      "tool": "check_manifest",
+      "arguments": {
+        "api_version": "1",
+        "mutation": "live",
+        "verb": "patch",
+        "manifest": {
+          "apiVersion": "core.strimzi.io/v1beta2",
+          "kind": "StrimziPodSet",
+          "metadata": {
+            "name": "example-cluster-nodes",
+            "namespace": "kafka"
+          }
+        }
+      },
+      "expect": {
+        "verdict": "repair",
+        "violation_codes": [
+          "ksre:violation-category/ownership-violation"
+        ],
+        "rules": [
+          "ksre:ownership-invariant/R5"
+        ],
+        "claim_status": "cited",
+        "quarantined": false,
+        "failure_mode": null,
+        "redirect_target": null
+      }
+    },
+    {
+      "id": "KSV1-MF-020",
+      "title": "a live patch of a StatefulSet the Cluster Operator reconciles is redirected to the Kafka custom resource",
+      "tool": "check_manifest",
+      "arguments": {
+        "api_version": "1",
+        "mutation": "live",
+        "verb": "patch",
+        "manifest": {
+          "apiVersion": "apps/v1",
+          "kind": "StatefulSet",
+          "metadata": {
+            "name": "example-cluster-kafka",
+            "namespace": "kafka"
+          },
+          "spec": {
+            "serviceName": "example-cluster-kafka-brokers",
+            "replicas": 3,
+            "selector": {
+              "matchLabels": {
+                "strimzi.io/cluster": "example-cluster"
+              }
+            },
+            "template": {
+              "metadata": {
+                "labels": {
+                  "strimzi.io/cluster": "example-cluster"
+                }
+              },
+              "spec": {
+                "containers": [
+                  {
+                    "name": "kafka",
+                    "image": "registry.example.org/kafka:4.3.0"
+                  }
+                ]
+              }
+            }
+          }
+        },
+        "context": {
+          "ownership_observation": {
+            "reconciling_controller": "kafka.strimzi.io/cluster-operator"
+          }
+        }
+      },
+      "expect": {
+        "verdict": "repair",
+        "violation_codes": [
+          "ksre:violation-category/ownership-violation"
+        ],
+        "rules": [
+          "ksre:ownership-invariant/R4"
+        ],
+        "claim_status": "cited",
+        "quarantined": false,
+        "failure_mode": null,
+        "redirect_target": "ksre:resource/strimzi-kafka-cr"
+      }
+    }
+  ]
+}

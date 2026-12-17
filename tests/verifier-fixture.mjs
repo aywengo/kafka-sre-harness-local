@@ -143,11 +143,12 @@ function scripted(tool, gate, script) {
     return body;
   }
   if (script.kind === "stale") {
-    const status = script.pin_status === "release" ? "release" : "unreleased-commit";
+    // The pin is an unreleased commit of 0.4.0, so the stale identity is the same commit and
+    // digest served as a release, with the tag the script names or v0.4.0.
     body.ontology = {
       ...body.ontology,
-      pin_status: status,
-      release_tag: status === "release" ? (script.release_tag ?? "v0.3.9") : null,
+      pin_status: "release",
+      release_tag: script.release_tag ?? "v0.4.0",
     };
     return body;
   }

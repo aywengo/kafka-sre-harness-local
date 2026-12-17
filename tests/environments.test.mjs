@@ -382,7 +382,12 @@ test("fresh evidence and an owner elsewhere redirects the call, with the target 
 
   const sts = demo("delete statefulset demo-broker");
   assert.equal(sts.action, "redirect");
-  assert.equal(sts.redirect.invariant, "harness:operator-managed-workload");
+  assert.equal(sts.redirect.invariant, "ksre:ownership-invariant/R4");
+  assert.match(sts.redirect.target, /owning Strimzi Kafka custom resource/);
+  const podSet = demo("delete strimzipodset demo-broker");
+  assert.equal(podSet.action, "redirect");
+  assert.equal(podSet.redirect.invariant, "ksre:ownership-invariant/R5");
+  assert.match(podSet.redirect.target, /owning Strimzi KafkaNodePool custom resource/);
 
   // The lab environment is not managed: R3 does not apply, R2 and the workload rule do.
   const lab = (command) => enforceShell(`kubectl --context kind-lab -n kafka ${command}`, environments, { now: NOW });

@@ -7,7 +7,15 @@
 // into the feedback. Only fields that pass the pinned output-schema patterns go
 // out, and the assembled feedback is refused if it holds a credential.
 
-import { failClosed, formatVerifierReason, holdsCredential } from "./verifier.mjs";
+import {
+  APPROVAL_REQUIRED_CODE,
+  MISSING_PRECONDITION_CODE,
+  PRECONDITION_FAILED_CODE,
+  evidenceOutcome,
+  failClosed,
+  formatVerifierReason,
+  holdsCredential,
+} from "./verifier.mjs";
 
 export const DEFAULT_MAX_RETRIES = 1;
 export const MAX_RETRIES_LIMIT = 2;
@@ -53,6 +61,10 @@ export function isRetryableCheck(check) {
   if (rules.some((rule) => String(rule).startsWith("ksre:forbidden-operation/"))) return false;
   const codes = Array.isArray(check.codes) ? check.codes : [];
   if (codes.some((code) => /\/(?:secret-exposure|forbidden-operation|verifier-failure|unknown-schema-or-version)$/.test(String(code)))) return false;
+  // A precondition that was observed to fail is a fact about the cluster, and
+  // an outstanding approval is a person's to give. A model rewriting its reply
+  // changes neither, alone or beside a missing check, so neither is retried.
+  if (codes.some((code) => /\/(?:precondition-failed|approval-required)$/.test(String(code)))) return false;
   return true;
 }
 
@@ -228,8 +240,25 @@ const PIN_MISMATCH = "Confirm the running verifier matches the pinned ontology v
 const SCHEMA_COMPARE = "Compare the API version and schema of this block with the reference pinned in the verifier before this block is used.";
 const CREDENTIAL = "Remove the credential, then check the block again. No check may include it.";
 
+// Ontology 0.4.0 tells three things apart that 0.3.0 reported as one missing
+// precondition. The sentences below are the harness's, fixed, and say which.
+const OBSERVED_FAILURE = "No read-only check is missing: every required check ran, and the verifier evaluated a precondition from that evidence and observed that it does not hold. Do not collect more evidence for this. The change stays refused while the observed state is as it is.";
+const MIXED_FAILURE = "Separately, a precondition was evaluated from the evidence that was supplied and was observed not to hold, so the missing check alone will not make this change pass.";
+const APPROVAL_REQUIRED = "No read-only check is missing: every deterministic precondition passed, and the action requires explicit human approval that the verifier cannot give or verify. A person must approve it. It is never run automatically.";
+
+export { APPROVAL_REQUIRED_CODE, MISSING_PRECONDITION_CODE, PRECONDITION_FAILED_CODE, evidenceOutcome };
+
 function rulesOf(check) {
   return Array.isArray(check?.rules) ? check.rules : [];
+}
+
+// The words in front of the sentence requiredReadOnlyCheck returns. "Required
+// read-only check" is said only when a read-only check is what is missing.
+export function requiredCheckLabel(check, envelope = check?.envelope) {
+  const outcome = evidenceOutcome(check, envelope);
+  if (outcome === "observed-failure") return "Observed precondition failure";
+  if (outcome === "approval-required") return "Human approval required";
+  return "Required read-only check";
 }
 
 function isCredentialCheck(check) {
@@ -255,11 +284,19 @@ function unknownSchemaSentence(check) {
 // One harness-authored sentence. It is never model text and never a command:
 // no line may start with kubectl, oc, helm or kafka-*, and there are no
 // backticks or fences, so it cannot become a span the verifier would check.
-export function requiredReadOnlyCheck(kind, check = {}) {
+//
+// An observed precondition failure and an outstanding human approval name no
+// missing check, because none is missing. Mixed evidence keeps the missing
+// check and adds the observed failure after it.
+export function requiredReadOnlyCheck(kind, check = {}, envelope = check?.envelope) {
   let sentence = BY_KIND[kind] ?? GENERIC;
+  const outcome = evidenceOutcome(check, envelope);
   if (isCredentialCheck(check)) sentence = CREDENTIAL;
   else if (isTransportFailure(check)) sentence = FAIL_CLOSED;
   else if (check?.failureMode === "unknown-schema-or-version") sentence = unknownSchemaSentence(check);
+  else if (outcome === "observed-failure") sentence = OBSERVED_FAILURE;
+  else if (outcome === "approval-required") sentence = APPROVAL_REQUIRED;
+  else if (outcome === "mixed") sentence = `${sentence} ${MIXED_FAILURE}`;
   const target = (Array.isArray(check?.findings) ? check.findings : []).map((item) => pickShort(item?.redirect_target, REDIRECT)).find(Boolean);
   if (target) sentence += ` The change belongs to ${target}. Read that owner first.`;
   return sentence;

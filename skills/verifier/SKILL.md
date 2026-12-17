@@ -30,12 +30,27 @@ A lookup result goes to whatever model drives the session. Pi with a local model
 These become `block` before a command runs, and `repair` with the claim status `unverified` in a reply:
 
 - The verifier is down, slow, or returns something that is not the shared envelope.
-- The ontology is not 0.3.x at the pinned commit and bundle digest. 0.2.0 is refused.
+- The ontology is not 0.4.x at the pinned commit and bundle digest, or it answers under another identity than the pinned one (today an unreleased commit with no release tag). 0.3.0 and 0.2.0 are refused.
 - The reply sets `grants_write_authority` to true.
 
 `kubectl --dry-run=server` and `kubectl apply -k` are refused here. The check stays offline. A Secret, a password, or a token is not sent.
 
+`escalate` means every deterministic precondition passed and a person must approve. It fails closed like `repair` and `block`: nothing runs, and you never take the approval from the conversation.
+
 `check_command` sends `command`, `check_manifest` sends `manifest_yaml`, and `check_config` sends `scope` plus `config`. A pass is accepted only when the HTTP status is 200 and the body is the shared envelope. Anything else is a failure.
+
+## What a refused action means
+
+`check_action` tells three things apart. Say which one it is, and do not turn one into another.
+
+- `precondition-failed` with claim status `observed`: the precondition was evaluated from the evidence and does not hold. Report it as Observed. Do not answer `Insufficient live evidence`, and do not tell the operator to run a read-only check, because none is missing.
+- `missing-precondition` with claim status `unverified`: a check was not made. Answer `Insufficient live evidence — run <read-only check> first`, with the collector the reply names in `missing_collectors` or `stale_collectors`.
+- Both in one reply: keep each violation's code and rule, report the observed failure as Observed and the missing check as Not checked, and say the result as a whole is `unverified`.
+- `approval-required` with verdict `escalate`, claim status `observed`, and `details.requires_human_approval: true`: tell the operator that a person must approve. Do not run it, and do not offer it as a choice.
+
+A broker restart names its Kafka cluster in `target.kafka_cluster`. Evidence read from another Kafka cluster does not count, so the reply is a missing precondition. Do not reuse evidence across clusters.
+
+A StatefulSet is changed through its Kafka custom resource (`ksre:ownership-invariant/R4`) and a StrimziPodSet through its KafkaNodePool (`ksre:ownership-invariant/R5`). The write gate answers `redirect` for both. Name the owner from the reason, and use the `strimzi.io/manual-rolling-update` annotation to ask for a rolling restart.
 
 ## What you do
 

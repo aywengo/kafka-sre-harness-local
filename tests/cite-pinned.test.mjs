@@ -15,7 +15,7 @@ import { startPinnedVerifier } from "./pinned-verifier.mjs";
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const EXAMPLE = "config/clusters.example.json";
 const INCIDENT = "incidents/example-lag.json";
-const ONTOLOGY_COMMIT = "a0c74966ec2e931f410a045b2c2f9f63d95a94c8";
+const ONTOLOGY_COMMIT = "97b7c5fec8ea7598efd30608c633089a6e914057";
 const LOOKUPS = ["lookup_kb", "plan_diagnostics", "lookup_fact_frames"];
 
 const REPORT_HEADINGS = [
@@ -196,7 +196,10 @@ test("triage --cite and health --cite ask the pinned verifier, and any other del
     assert.equal(released.length >= 2, true, auditText);
     assert.match(auditText, new RegExp(ONTOLOGY_COMMIT));
     for (const row of released) {
-      assert.equal(row.service.pin_status, "release");
+      // The configured identity: an unreleased commit of 0.4.0, which names no release tag.
+      assert.equal(row.service.pin_status, "unreleased-commit");
+      assert.equal(row.service.pin_status, ONTOLOGY_PIN.pin_status);
+      assert.equal(row.service.release_tag, null);
       assert.equal(row.service.release_tag, ONTOLOGY_PIN.release_tag);
       assert.equal(row.service.stale, false);
       assert.equal(row.ontology.git_commit, ONTOLOGY_COMMIT);

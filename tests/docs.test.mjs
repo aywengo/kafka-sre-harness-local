@@ -271,8 +271,8 @@ test("memory architecture links resolve, and a code span that names a module or 
   }
 });
 
-// The symptom ids of the pinned kafka-sre-ontology v0.3.0, from operational/causal.yaml at
-// a0c74966ec2e931f410a045b2c2f9f63d95a94c8. The pinned verifier passes no other id, so a
+// The symptom ids of the pinned kafka-sre-ontology 0.4.0, from operational/causal.yaml at
+// 97b7c5fec8ea7598efd30608c633089a6e914057. The pinned verifier passes no other id, so a
 // command copied from a page has to name one of these. Move the list when the pin moves.
 const PINNED_SYMPTOMS = Object.freeze([
   "ksre:symptom/broker-crashloop",

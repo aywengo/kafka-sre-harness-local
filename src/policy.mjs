@@ -1396,10 +1396,41 @@ const STRIMZI_CR_KINDS = new Set([
   "kb",
 ]);
 
-export const WORKLOAD_KINDS = new Set(["statefulset", "statefulsets", "sts", "strimzipodset", "strimzipodsets", "sps"]);
+// The two operator-managed workloads of the pinned ownership model, with the kubectl spellings of each.
+const STATEFULSET_KINDS = new Set(["statefulset", "statefulsets", "sts"]);
+const STRIMZIPODSET_KINDS = new Set(["strimzipodset", "strimzipodsets", "sps"]);
+export const WORKLOAD_KINDS = new Set([...STATEFULSET_KINDS, ...STRIMZIPODSET_KINDS]);
+
+// The redirect of each workload, by ontology invariant (operational/ownership.yaml at the pin). Frozen, and
+// shared with the proposal mode in src/gitops.mjs.
+export const WORKLOAD_REDIRECTS = Object.freeze({
+  statefulset: Object.freeze({
+    invariant: "ksre:ownership-invariant/R4",
+    target: "the owning Strimzi Kafka custom resource, or its KafkaNodePool (ask for a rolling restart with the strimzi.io/manual-rolling-update annotation)",
+    reason: "A StatefulSet that the Strimzi Cluster Operator manages is reconciled from the Kafka custom resource.",
+  }),
+  strimzipodset: Object.freeze({
+    invariant: "ksre:ownership-invariant/R5",
+    target: "the owning Strimzi KafkaNodePool custom resource, or its Kafka custom resource (ask for a rolling restart with the strimzi.io/manual-rolling-update annotation)",
+    reason: "A StrimziPodSet is created and reconciled by the Strimzi Cluster Operator from its KafkaNodePool and Kafka custom resources.",
+  }),
+});
+
+// The redirect for the first workload kind among the given kinds, in the order given, or null.
+export function workloadRedirect(kinds) {
+  for (const kind of kinds) {
+    const word = String(kind).toLowerCase();
+    if (STATEFULSET_KINDS.has(word)) return WORKLOAD_REDIRECTS.statefulset;
+    if (STRIMZIPODSET_KINDS.has(word)) return WORKLOAD_REDIRECTS.strimzipodset;
+  }
+  return null;
+}
 
 const GITOPS_VERBS = new Set(["edit", "patch", "apply", "replace", "delete", "scale", "set"]);
-const WORKLOAD_VERBS = new Set(["delete", "patch", "edit", "scale", "apply", "replace", "set", "rollout"]);
+// The prohibited verbs of invariants R4 and R5. kubectl has no update or deletecollection subcommand (a
+// collection delete is `delete --all`, which is the verb delete), so those two only ever match when the verb
+// cannot be located, where every rule applies anyway. They are listed so the set is the ontology's.
+const WORKLOAD_VERBS = new Set(["delete", "deletecollection", "patch", "edit", "scale", "apply", "replace", "set", "rollout", "update"]);
 
 // The words after a verb that name a resource, not a flag or a flag's value. Everything after `--`
 // is a word: it is read, so `-- secret x` and `-- sts/x` hide nothing.
@@ -1439,9 +1470,13 @@ function namedKinds(positionals) {
  *   ksre:ownership-invariant/R2  delete of a PersistentVolumeClaim (always)
  *   ksre:ownership-invariant/R3  a change to a Strimzi custom resource, or any change from a
  *                                file, when gitopsManaged is true
- *   harness:operator-managed-workload (harness-local, no ontology id)
- *                                a change to a StatefulSet or StrimziPodSet (always)
+ *   ksre:ownership-invariant/R4  a change to a StatefulSet (always): to the owning Kafka custom resource
+ *   ksre:ownership-invariant/R5  a change to a StrimziPodSet (always): to the owning KafkaNodePool or
+ *                                Kafka custom resource
  *
+ * R4 here is stricter than the ontology on purpose. The ontology redirects a StatefulSet only when the
+ * Cluster Operator was observed as its reconciler; this gate reads no cluster, so every StatefulSet in
+ * a Strimzi environment is treated as the operator's.
  * When the verb cannot be located (an unknown flag in front of it) every rule applies to any verb.
  * R1 (the CA Secret) needs nothing here: every Secret operation is already a block.
  * MCP tools get no redirect: the resource a tool acts on cannot be read from its name.
@@ -1518,14 +1553,9 @@ function kubeRedirect(resolved, { gitopsManaged = false, gitopsController = "" }
       };
     }
   }
-  const workload = (anyVerb || WORKLOAD_VERBS.has(verb)) && kinds.some((kind) => WORKLOAD_KINDS.has(kind));
-  if (workload || rawKinds.some((kind) => WORKLOAD_KINDS.has(kind))) {
-    return {
-      invariant: "harness:operator-managed-workload",
-      target: "the owning Strimzi custom resource (ask for a rolling restart with the strimzi.io/manual-rolling-update annotation)",
-      reason: "A StatefulSet or StrimziPodSet is owned by the Strimzi operator.",
-    };
-  }
+  // The first workload the command names decides between R4 and R5: a named kind first, then a raw path.
+  const workload = workloadRedirect([...(anyVerb || WORKLOAD_VERBS.has(verb) ? kinds : []), ...rawKinds]);
+  if (workload) return { ...workload };
   // A raw change whose path names no resource, or that names two requests: who owns it cannot be read.
   if (rawValues.length > 0 && (rawValues.length > 1 || rawPaths.some((path) => !path))) {
     return {

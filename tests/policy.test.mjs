@@ -1,7 +1,11 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { enforceTool, listEnvironments } from "../src/environments.mjs";
-import { classifyShell, classifyTool, commandTarget, ownershipRedirect } from "../src/policy.mjs";
+import { WORKLOAD_KINDS, WORKLOAD_REDIRECTS, classifyShell, classifyTool, commandTarget, ownershipRedirect, workloadRedirect } from "../src/policy.mjs";
+
+// The two workload invariants of the pinned ontology (operational/ownership.yaml, 0.4.0).
+const R4 = "ksre:ownership-invariant/R4";
+const R5 = "ksre:ownership-invariant/R5";
 
 test("read-only kubectl is allowed", () => {
   assert.equal(classifyShell("kubectl --context kind-strimzi -n kafka get kafka").allow, true);
@@ -288,30 +292,104 @@ test("ownership redirect: R3 applies to Strimzi resources and files only when th
 test("ownership redirect: an unknown flag with a separate value cannot hide the resource", () => {
   const managed = { gitopsManaged: true };
   assert.equal(ownershipRedirect("kubectl patch --some-flag value kafka my-cluster --type merge -p {}", managed)?.invariant, "ksre:ownership-invariant/R3");
-  assert.equal(ownershipRedirect("kubectl delete --some-flag value statefulset my-cluster-broker")?.invariant, "harness:operator-managed-workload");
-  assert.equal(ownershipRedirect("kubectl rollout restart --some-flag value sts/my-cluster-broker")?.invariant, "harness:operator-managed-workload");
+  assert.equal(ownershipRedirect("kubectl delete --some-flag value statefulset my-cluster-broker")?.invariant, R4);
+  assert.equal(ownershipRedirect("kubectl rollout restart --some-flag value sts/my-cluster-broker")?.invariant, R4);
+  assert.equal(ownershipRedirect("kubectl delete --some-flag value strimzipodset my-cluster-broker")?.invariant, R5);
   assert.equal(ownershipRedirect("kubectl set --some-flag value env kafka/my-cluster A=b", managed)?.invariant, "ksre:ownership-invariant/R3");
   // The accepted over-refusal: a pod named like a kind is redirected too.
   assert.equal(ownershipRedirect("kubectl delete pod pvc")?.invariant, "ksre:ownership-invariant/R2");
 });
 
-test("ownership redirect: a StatefulSet or StrimziPodSet belongs to the operator, managed or not", () => {
-  for (const command of [
-    "kubectl delete statefulset my-cluster-broker",
-    "kubectl delete sts my-cluster-broker",
-    "kubectl patch sts/my-cluster-broker --type merge -p {}",
-    "kubectl scale --replicas=0 statefulsets my-cluster-broker",
-    "kubectl edit strimzipodset my-cluster-broker",
-    "kubectl delete strimzipodsets.core.strimzi.io my-cluster-broker",
-    "kubectl delete sps my-cluster-broker",
-    "kubectl rollout restart statefulset my-cluster-broker",
-    "kubectl rollout restart sts/my-cluster-broker -n kafka",
-    "oc delete sts my-cluster-broker",
+test("ownership redirect: a StatefulSet is R4 and a StrimziPodSet is R5, managed or not", () => {
+  for (const [command, invariant] of [
+    ["kubectl delete statefulset my-cluster-broker", R4],
+    ["kubectl delete sts my-cluster-broker", R4],
+    ["kubectl patch sts/my-cluster-broker --type merge -p {}", R4],
+    ["kubectl scale --replicas=0 statefulsets my-cluster-broker", R4],
+    ["kubectl edit strimzipodset my-cluster-broker", R5],
+    ["kubectl delete strimzipodsets.core.strimzi.io my-cluster-broker", R5],
+    ["kubectl delete sps my-cluster-broker", R5],
+    ["kubectl rollout restart statefulset my-cluster-broker", R4],
+    ["kubectl rollout restart sts/my-cluster-broker -n kafka", R4],
+    ["oc delete sts my-cluster-broker", R4],
   ]) {
     for (const gitopsManaged of [false, true]) {
       const redirect = ownershipRedirect(command, { gitopsManaged });
-      assert.equal(redirect?.invariant, "harness:operator-managed-workload", command);
+      assert.equal(redirect?.invariant, invariant, command);
       assert.match(redirect.target, /manual-rolling-update/);
+    }
+  }
+  assert.equal(R4, "ksre:ownership-invariant/R4");
+  assert.equal(R5, "ksre:ownership-invariant/R5");
+});
+
+test("ownership redirect: every prohibited verb of R4 and R5, in every spelling of the kind, with the owner each names", () => {
+  // The prohibited verbs of both invariants in operational/ownership.yaml at the pinned ontology commit.
+  const verbs = {
+    delete: (kind) => `kubectl delete ${kind} my-cluster-broker -n kafka`,
+    deletecollection: (kind) => `kubectl deletecollection ${kind} -n kafka`,
+    patch: (kind) => `kubectl patch ${kind} my-cluster-broker -n kafka --type merge -p {}`,
+    edit: (kind) => `kubectl edit ${kind} my-cluster-broker -n kafka`,
+    scale: (kind) => `kubectl scale ${kind} my-cluster-broker -n kafka --replicas=2`,
+    apply: (kind) => `kubectl apply ${kind} my-cluster-broker -n kafka`,
+    replace: (kind) => `kubectl replace ${kind} my-cluster-broker -n kafka`,
+    set: (kind) => `kubectl set env ${kind}/my-cluster-broker -n kafka A=b`,
+    rollout: (kind) => `kubectl rollout restart ${kind} my-cluster-broker -n kafka`,
+    update: (kind) => `kubectl update ${kind} my-cluster-broker -n kafka`,
+  };
+  const kinds = {
+    [R4]: ["statefulset", "statefulsets", "sts", "StatefulSet", "statefulsets.apps", "sts/my-cluster-broker"],
+    [R5]: ["strimzipodset", "strimzipodsets", "sps", "StrimziPodSet", "strimzipodsets.core.strimzi.io", "sps/my-cluster-broker"],
+  };
+  for (const [invariant, spellings] of Object.entries(kinds)) {
+    for (const spelling of spellings) {
+      for (const [verb, build] of Object.entries(verbs)) {
+        const command = build(spelling.split("/")[0]);
+        for (const gitopsManaged of [false, true]) {
+          const redirect = ownershipRedirect(command, { gitopsManaged });
+          assert.equal(redirect?.invariant, invariant, `${verb}: ${command}`);
+          assert.deepEqual(Object.keys(redirect).sort(), ["invariant", "reason", "target"], command);
+        }
+      }
+      // The kind/name form of the same kind.
+      if (spelling.includes("/")) assert.equal(ownershipRedirect(`kubectl delete ${spelling}`)?.invariant, invariant, spelling);
+    }
+  }
+  const r4 = ownershipRedirect("kubectl scale statefulset my-cluster-kafka -n kafka --replicas=2");
+  assert.match(r4.target, /^the owning Strimzi Kafka custom resource, or its KafkaNodePool/);
+  assert.match(r4.reason, /StatefulSet/);
+  assert.doesNotMatch(r4.reason, /StrimziPodSet/);
+  const r5 = ownershipRedirect("kubectl delete strimzipodset my-cluster-broker -n kafka");
+  assert.match(r5.target, /^the owning Strimzi KafkaNodePool custom resource, or its Kafka custom resource/);
+  assert.match(r5.reason, /StrimziPodSet/);
+  // The first workload a command names decides, and a raw path counts as one.
+  assert.equal(ownershipRedirect("kubectl delete sts,sps -n kafka --all")?.invariant, R4);
+  assert.equal(ownershipRedirect("kubectl delete sps,sts -n kafka --all")?.invariant, R5);
+  assert.equal(ownershipRedirect("kubectl replace --raw /apis/apps/v1/namespaces/kafka/statefulsets/b")?.invariant, R4);
+  assert.equal(ownershipRedirect("kubectl replace --raw /apis/core.strimzi.io/v1beta2/namespaces/kafka/strimzipodsets/b")?.invariant, R5);
+  // The harness-local id is gone: both workloads name an ontology invariant.
+  for (const command of ["kubectl delete sts x", "kubectl delete sps x"]) {
+    assert.match(ownershipRedirect(command).invariant, /^ksre:ownership-invariant\/R[45]$/);
+  }
+  // A returned redirect is the caller's own copy: changing it does not change the next answer.
+  r4.invariant = "changed";
+  assert.equal(ownershipRedirect("kubectl delete sts x").invariant, R4);
+  assert.equal(Object.isFrozen(WORKLOAD_REDIRECTS), true);
+  assert.equal(workloadRedirect(["pod", "configmap"]), null);
+  assert.deepEqual([...WORKLOAD_KINDS].sort(), ["sps", "statefulset", "statefulsets", "strimzipodset", "strimzipodsets", "sts"]);
+});
+
+test("ownership redirect: a read, an annotate and a label of a workload are not redirected", () => {
+  for (const kind of ["sts", "statefulset", "sps", "strimzipodset"]) {
+    for (const command of [
+      `kubectl get ${kind} -n kafka`,
+      `kubectl describe ${kind} my-cluster-broker -n kafka`,
+      `kubectl rollout status ${kind}/my-cluster-broker -n kafka`,
+      `kubectl rollout history ${kind}/my-cluster-broker -n kafka`,
+      `kubectl annotate ${kind} my-cluster-broker -n kafka a=b`,
+      `kubectl label ${kind} my-cluster-broker -n kafka a=b`,
+    ]) {
+      for (const gitopsManaged of [false, true]) assert.equal(ownershipRedirect(command, { gitopsManaged }), null, command);
     }
   }
   assert.equal(ownershipRedirect("kubectl annotate sts my-cluster-broker a=b", { gitopsManaged: true }), null);
@@ -329,9 +407,10 @@ const klass = (command) => classifyShell(command).actionClass;
 test("words after -- are still read for a Secret and for the kind checks", () => {
   assert.equal(kind("kubectl --context prod-strimzi -n kafka get -o yaml -- secret my-cluster-cluster-ca-cert"), "block");
   assert.equal(kind("kubectl describe -- secrets"), "block");
-  assert.equal(ownershipRedirect("kubectl --context kind-lab -n kafka scale --replicas=0 -- sts/my-cluster-broker")?.invariant, "harness:operator-managed-workload");
-  assert.equal(ownershipRedirect("kubectl rollout restart -- sts/x")?.invariant, "harness:operator-managed-workload");
-  assert.equal(ownershipRedirect("kubectl patch --type merge -p {} -- sts my-cluster-broker")?.invariant, "harness:operator-managed-workload");
+  assert.equal(ownershipRedirect("kubectl --context kind-lab -n kafka scale --replicas=0 -- sts/my-cluster-broker")?.invariant, R4);
+  assert.equal(ownershipRedirect("kubectl rollout restart -- sts/x")?.invariant, R4);
+  assert.equal(ownershipRedirect("kubectl patch --type merge -p {} -- sts my-cluster-broker")?.invariant, R4);
+  assert.equal(ownershipRedirect("kubectl patch --type merge -p {} -- sps my-cluster-broker")?.invariant, R5);
   assert.equal(ownershipRedirect("kubectl -n kafka patch --type merge -p {} -- kafka my-cluster", { gitopsManaged: true })?.invariant, "ksre:ownership-invariant/R3");
   assert.equal(ownershipRedirect("kubectl -n kafka patch --type merge -p {} -- kafka my-cluster", { gitopsManaged: false }), null);
   assert.equal(ownershipRedirect("kubectl delete -- pvc data-0")?.invariant, "ksre:ownership-invariant/R2");

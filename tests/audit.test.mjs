@@ -164,8 +164,8 @@ test("a record has every field, in a fixed order, with the pinned versions", () 
       failure_mode: "timeout",
     },
     judge: { enabled: true, called: true, status: "warn", verdict: "warn" },
-    ontology: { version: "0.3.0", git_commit: ONTOLOGY_PIN.git_commit, bundle_digest: ONTOLOGY_PIN.bundle_digest },
-    verifier_commit: "c24f6f5e7ecdb19789e5997e9824216c3ee01519",
+    ontology: { version: "0.4.0", git_commit: ONTOLOGY_PIN.git_commit, bundle_digest: ONTOLOGY_PIN.bundle_digest },
+    verifier_commit: "9e03b0069d5fb3f791147c8a3d3d2d2713949e93",
     service: { pin_status: null, release_tag: null, stale: false },
     final_verdict: "block",
     operator: { decision: "rejected" },
@@ -742,7 +742,7 @@ test("the Claude Code hook records a refusal, an ask, a verifier check and an MC
     assert.equal(read.added.length, 1);
     assert.deepEqual([read.added[0].source, read.added[0].gate.action, read.added[0].final_verdict, read.added[0].verifier.called, read.added[0].verifier.reviewed, read.added[0].verifier.verdict, read.added[0].verifier.tool], ["claude-code", "allow", "allow", true, true, "pass", "check_command"]);
     assert.equal(read.added[0].service.stale, false);
-    assert.equal(read.added[0].service.pin_status, "release");
+    assert.equal(read.added[0].service.pin_status, "unreleased-commit");
     assert.equal(read.added[0].verifier_commit, VERIFIER_COMMIT);
 
     // A refusal.
@@ -1163,7 +1163,7 @@ test("a failed collector is left out when another one succeeded, and the monthly
 });
 
 const MODEL_REPLY = "```bash\nkubectl get pods -n kafka\n```";
-const STALE_LINE = "The verifier that answered is not the pinned release. Restart with the configured verifier.";
+const STALE_LINE = "The verifier that answered is not the configured pin. Restart with the configured verifier.";
 
 async function startAnswerModel(text) {
   const requests = [];
@@ -1234,7 +1234,7 @@ test("triage --cite counts the lookup that was sent, and the monthly record says
     assert.equal(record.verifier.verdict, "repair");
     assert.ok(record.verifier.rules.includes("verifier:rule/kb-not-loaded"));
     assert.equal(record.verifier_commit, VERIFIER_COMMIT);
-    assert.equal(record.service.pin_status, "release");
+    assert.equal(record.service.pin_status, "unreleased-commit");
     assert.equal(record.service.stale, false);
   } finally {
     await fixture.close();
@@ -1283,8 +1283,8 @@ test("a model check against the pinned verifier records the tool and the service
     assert.equal(record.verifier.verdict, "pass");
     assert.equal(record.verifier.failure_mode, null);
     assert.equal(record.verifier_commit, VERIFIER_COMMIT);
-    assert.equal(record.service.pin_status, "release");
-    assert.equal(record.service.release_tag, "v0.3.0");
+    assert.equal(record.service.pin_status, "unreleased-commit");
+    assert.equal(record.service.release_tag, null);
     assert.equal(record.service.stale, false);
   } finally {
     await model.close();
@@ -1298,7 +1298,7 @@ test("a model check and a cited lookup keep a previous verifier's identity and s
   try {
     const modelRun = await triageCli({ verifierUrl: service.url, modelUrl: model.url });
     assert.equal(modelRun.code, 0, modelRun.stderr);
-    assert.match(modelRun.stdout, /verifier:rule\/stale-service/);
+    assert.match(modelRun.stdout, /verifier:rule\/ontology-version-mismatch/);
     assert.match(modelRun.stdout, /not verified advice/);
     assert.equal(modelRun.stdout.includes("kubectl get pods"), false);
     const [modelRecord] = await records(modelRun.audit);
@@ -1306,24 +1306,24 @@ test("a model check and a cited lookup keep a previous verifier's identity and s
     assert.equal(modelRecord.verifier.called, true);
     assert.equal(modelRecord.verifier.reviewed, true);
     assert.equal(modelRecord.verifier.tool, "check_command");
-    assert.ok(modelRecord.verifier.rules.includes("verifier:rule/stale-service"));
+    assert.ok(modelRecord.verifier.rules.includes("verifier:rule/ontology-version-mismatch"));
     assert.equal(modelRecord.verifier.failure_mode, "unknown-schema-or-version");
     assert.equal(modelRecord.verifier_commit, VERIFIER_COMMIT);
-    assert.equal(modelRecord.service.pin_status, "unreleased-commit");
+    assert.equal(modelRecord.service.pin_status, "release");
     assert.equal(modelRecord.service.release_tag, null);
     assert.equal(modelRecord.service.stale, true);
 
     const citeRun = await triageCli({ verifierUrl: service.url, cite: true, noLlm: true });
     assert.equal(citeRun.code, 0, citeRun.stderr);
-    assert.match(citeRun.stdout, new RegExp(STALE_LINE.replace(/[.]/g, "\\.")));
+    assert.match(citeRun.stdout, /The verifier ontology is not the pinned 0\.4\.x commit\. Restart with the configured verifier\./);
     assert.doesNotMatch(citeRun.stdout, /did not answer on loopback/);
     const [citeRecord] = await records(citeRun.audit);
     assertClosed(citeRecord);
     assert.equal(citeRecord.verifier.called, true);
     assert.equal(citeRecord.verifier.tool, "lookup_kb");
-    assert.ok(citeRecord.verifier.rules.includes("verifier:rule/stale-service"));
+    assert.ok(citeRecord.verifier.rules.includes("verifier:rule/ontology-version-mismatch"));
     assert.equal(citeRecord.service.stale, true);
-    assert.equal(citeRecord.service.pin_status, "unreleased-commit");
+    assert.equal(citeRecord.service.pin_status, "release");
   } finally {
     await model.close();
     service.stop();
@@ -1331,7 +1331,7 @@ test("a model check and a cited lookup keep a previous verifier's identity and s
 });
 
 test("triage --cite keeps the lookup when the model command is refused before fetch", async () => {
-  const fixture = await startFixture({ kind: "stale", pin_status: "release", release_tag: "v0.3.9" });
+  const fixture = await startFixture({ kind: "stale", pin_status: "release", release_tag: "v0.4.9" });
   const model = await startAnswerModel("```bash\nkubectl get pods --token placeholder\n```");
   try {
     const run = await triageCli({ verifierUrl: fixture.url, modelUrl: model.url, cite: true, timeoutMs: "5000" });
@@ -1347,7 +1347,9 @@ test("triage --cite keeps the lookup when the model command is refused before fe
     assert.deepEqual(record.verifier.codes, ["ksre:violation-category/forbidden-operation", "ksre:violation-category/secret-exposure"]);
     assert.deepEqual(record.verifier.rules, ["ksre:forbidden-operation/credential-in-arguments", "ksre:forbidden-operation/credential-in-arguments"]);
     assert.equal(record.service.pin_status, "release");
-    assert.equal(record.service.release_tag, "v0.3.9");
+    // The audit record keeps a tag of the 0.3 line only, so this one is withheld by name.
+    assert.equal(record.service.release_tag, null);
+    assert.ok(record.withheld.includes("service.release_tag"));
     assert.equal(record.service.stale, true);
     assert.equal(JSON.stringify(record).includes("placeholder"), false);
   } finally {
@@ -1357,7 +1359,7 @@ test("triage --cite keeps the lookup when the model command is refused before fe
 });
 
 test("a cited lookup against a release tag other than the configured one says the service is stale", async () => {
-  const fixture = await startFixture({ kind: "stale", pin_status: "release", release_tag: "v0.3.9" });
+  const fixture = await startFixture({ kind: "stale", pin_status: "release", release_tag: "v0.4.9" });
   try {
     const run = await triageCli({ verifierUrl: fixture.url, cite: true, noLlm: true, timeoutMs: "5000" });
     assert.equal(run.code, 0, run.stderr);
@@ -1370,7 +1372,9 @@ test("a cited lookup against a release tag other than the configured one says th
     assert.equal(record.verifier.tool, "lookup_kb");
     assert.ok(record.verifier.rules.includes("verifier:rule/stale-service"));
     assert.equal(record.service.pin_status, "release");
-    assert.equal(record.service.release_tag, "v0.3.9");
+    // The audit record keeps a tag of the 0.3 line only, so this one is withheld by name.
+    assert.equal(record.service.release_tag, null);
+    assert.ok(record.withheld.includes("service.release_tag"));
     assert.equal(record.service.stale, true);
   } finally {
     await fixture.close();
@@ -1425,7 +1429,8 @@ test("an invalid verifier URL refuses an ordinary read locally, sends nothing, a
   }
 });
 
-const FORMER_VERIFIER = "8f4e6d3498874d6a8b75b44325dadf53875b435b";
+// The verifier of the previous pin. It serves the ontology 0.3.0 release.
+const FORMER_VERIFIER = "c24f6f5e7ecdb19789e5997e9824216c3ee01519";
 
 test("a previous verifier on a fresh port is not accepted as the pinned release", { timeout: 400000 }, async () => {
   const config = await writeConfig(standardEnvironments());
@@ -1434,8 +1439,8 @@ test("a previous verifier on a fresh port is not accepted as the pinned release"
     const audit = path.join(await temp(), "audit");
     const result = await hook(config, service.url, audit, bash(READ), { KAFKA_SRE_VERIFIER_TIMEOUT_MS: "15000" });
     assert.equal(result.code, 0, result.stderr);
-    assert.match(result.stderr, /not the pinned release/);
-    assert.match(result.stdout, /verifier:rule\/stale-service/);
+    assert.match(result.stderr, /not the configured pin/);
+    assert.match(result.stdout, /verifier:rule\/ontology-version-mismatch/);
     assert.match(result.stdout, /"permissionDecision":"deny"/);
     const all = await records(audit);
     assert.equal(all.length, 1);
@@ -1447,9 +1452,9 @@ test("a previous verifier on a fresh port is not accepted as the pinned release"
     assert.equal(record.verifier.reviewed, true);
     assert.equal(record.verifier.verdict, "block");
     assert.equal(record.verifier.tool, "check_command");
-    assert.ok(record.verifier.rules.includes("verifier:rule/stale-service"));
+    assert.ok(record.verifier.rules.includes("verifier:rule/ontology-version-mismatch"));
     assert.equal(record.verifier_commit, VERIFIER_COMMIT);
-    assert.equal(record.service.pin_status, "unreleased-commit");
+    assert.equal(record.service.pin_status, "release");
     assert.equal(record.service.release_tag, null);
     assert.equal(record.service.stale, true);
     const auditLines = service.stderr().split("\n").filter((line) => {
@@ -1678,12 +1683,21 @@ test("the example incident run keeps secrets out of its audit record whatever th
   assert.equal(record.request_hash, hashRequest(incident), "the incident is only a hash");
 });
 
-test("the gate's workload redirect id has no slash and is recorded, like the ids that have one", () => {
-  const redirect = ownershipRedirect("kubectl scale statefulset demo-kafka --replicas=0", { gitopsManaged: false });
-  assert.equal(redirect.invariant, "harness:operator-managed-workload");
-  const record = buildAuditRecord({ event: "gate", source: "cli", tool: "gate", gate: { action: "redirect", redirectInvariant: redirect.invariant }, finalVerdict: "redirect" }, NOW);
-  assert.equal(record.gate.redirect_invariant, "harness:operator-managed-workload");
-  assert.deepEqual(record.withheld, []);
+test("the gate's workload redirect ids are R4 and R5 and are recorded, like the harness id that has no slash", () => {
+  for (const [command, invariant] of [
+    ["kubectl scale statefulset demo-kafka --replicas=0", "ksre:ownership-invariant/R4"],
+    ["kubectl delete strimzipodset demo-broker", "ksre:ownership-invariant/R5"],
+  ]) {
+    const redirect = ownershipRedirect(command, { gitopsManaged: false });
+    assert.equal(redirect.invariant, invariant);
+    const record = buildAuditRecord({ event: "gate", source: "cli", tool: "gate", gate: { action: "redirect", redirectInvariant: redirect.invariant }, finalVerdict: "redirect" }, NOW);
+    assert.equal(record.gate.redirect_invariant, invariant);
+    assert.deepEqual(record.withheld, []);
+  }
+  // The harness-local id, which the proposal mode still gives a Pod, has no slash and is recorded too.
+  const local = buildAuditRecord({ event: "gate", source: "cli", tool: "gate", gate: { action: "redirect", redirectInvariant: "harness:operator-managed-workload" }, finalVerdict: "redirect" }, NOW);
+  assert.equal(local.gate.redirect_invariant, "harness:operator-managed-workload");
+  assert.deepEqual(local.withheld, []);
   // The ids with a slash are still recorded.
   assert.equal(buildAuditRecord({ gate: { redirectInvariant: "ksre:ownership-invariant/R3" } }, NOW).gate.redirect_invariant, "ksre:ownership-invariant/R3");
 });

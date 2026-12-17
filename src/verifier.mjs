@@ -8,9 +8,11 @@
 // pass on tool-execution may run. A lookup never runs anything: it answers
 // with records that are untrusted data.
 
-// Commit of kafka-sre-verifier-mcp that serves the two lookup tools and
-// evaluate_risk. docs/verifier.md names this same commit.
-export const VERIFIER_COMMIT = "c24f6f5e7ecdb19789e5997e9824216c3ee01519";
+// Commit of kafka-sre-verifier-mcp that serves the two lookup tools,
+// evaluate_risk, and the ontology 0.4.0 outcomes: precondition-failed,
+// approval-required, the R4 and R5 workload redirects and the Kafka cluster
+// binding. docs/verifier.md names this same commit.
+export const VERIFIER_COMMIT = "9e03b0069d5fb3f791147c8a3d3d2d2713949e93";
 
 import { callWithClassifiedRetry, classifyFailure, classifyThrown, FAILURE_CLASS } from "./failure-classifier.mjs";
 import { ONTOLOGY_PIN, isOntologyLine } from "./ontology-pin.mjs";
@@ -109,8 +111,8 @@ export const STATIC = {
   "evaluation-error": "The verifier reply could not be read.",
   "evaluation-timeout": "The verifier did not answer in time.",
   "verifier-unreachable": "The verifier could not be reached.",
-  "ontology-version-mismatch": "The verifier ontology is not the pinned 0.3.x commit.",
-  "stale-service": "The verifier that answered is not the pinned release.",
+  "ontology-version-mismatch": "The verifier ontology is not the pinned 0.4.x commit.",
+  "stale-service": "The verifier that answered is not the configured pin.",
   "bundle-digest-mismatch": "The verifier bundle digest is not the pinned digest.",
   "credential-in-arguments": "Credential-shaped material was not sent to the verifier.",
   "unknown-tool": "The verifier has no such tool.",
@@ -219,15 +221,70 @@ function envelope(tool, result) {
   };
 }
 
+export const MISSING_PRECONDITION_CODE = "ksre:violation-category/missing-precondition";
+export const PRECONDITION_FAILED_CODE = "ksre:violation-category/precondition-failed";
+export const APPROVAL_REQUIRED_CODE = "ksre:violation-category/approval-required";
+
+// What kind of refusal a failing check is, read from the shape of the
+// verifier's own answer and from nothing else. check is a review summary
+// ({ verdict, codes, claimStatus, failureMode, envelope }); envelope is given
+// apart when the summary does not carry one.
+//   observed-failure   a precondition was evaluated and failed; nothing is missing
+//   mixed              an observed failure beside missing or unverified evidence;
+//                      the ontology aggregate claim is unverified
+//   approval-required  every deterministic precondition passed and only a
+//                      person's approval is outstanding (verdict escalate)
+//   other              anything else, a plain missing precondition included
+// It is wording only. It never makes a check pass, retryable, selectable or
+// runnable: those read the verdict. details is not checked by the envelope
+// rules for every tool, so approval-required is said only when the verdict, the
+// one code, the claim and details.requires_human_approval all agree.
+export function evidenceOutcome(check, envelope = check?.envelope) {
+  if (!check || typeof check !== "object" || check.failureMode) return "other";
+  const failureMode = envelope?.result?.failure_mode;
+  if (failureMode !== undefined && failureMode !== null) return "other";
+  const codes = Array.isArray(check.codes) ? check.codes : [];
+  const claim = check.claimStatus;
+  const failed = codes.includes(PRECONDITION_FAILED_CODE);
+  const missing = codes.includes(MISSING_PRECONDITION_CODE);
+  if (
+    check.verdict === "escalate"
+    && claim === "observed"
+    && codes.length === 1
+    && codes[0] === APPROVAL_REQUIRED_CODE
+    && envelope?.details?.requires_human_approval === true
+  ) return "approval-required";
+  if (check.verdict !== "repair" && check.verdict !== "block") return "other";
+  if (failed && missing && claim === "unverified") return "mixed";
+  if (failed && !missing && claim === "observed" && codes.every((code) => code === PRECONDITION_FAILED_CODE)) return "observed-failure";
+  return "other";
+}
+
+const OUTCOME_SENTENCE = {
+  "observed-failure": "A precondition was evaluated from observed evidence and does not hold. No read-only check is missing.",
+  mixed: "A precondition was evaluated from observed evidence and does not hold, and other evidence is missing, so the result as a whole is unverified.",
+  "approval-required": "Every deterministic precondition passed. Explicit human approval is required, and nothing runs automatically.",
+};
+
+// The fixed sentence for an observed precondition failure, mixed evidence or
+// an outstanding human approval, or "" for anything else.
+export function outcomeSentence(check, envelope = check?.envelope) {
+  return OUTCOME_SENTENCE[evidenceOutcome(check, envelope)] ?? "";
+}
+
 export function formatVerifierReason(value) {
   const result = value?.result ?? {};
   const violations = Array.isArray(result.violations) ? result.violations : [];
+  // One code and one rule for each violation, in the verifier's order, so a
+  // mixed result keeps which rule belongs to which code.
   const codes = violations.length ? violations.map((item) => item.code).join(", ") : "(none)";
   const rules = violations.length ? violations.map((item) => item.rule).join(", ") : "(none)";
   const bits = [`Verifier verdict ${result.verdict}.`, `Claim status ${result.claim_status}.`];
   if (result.quarantined) bits.push("Quarantined.");
   bits.push(`Violation codes: ${codes}.`);
   bits.push(`Rules: ${rules}.`);
+  const outcome = outcomeSentence(verdictOf(value), value);
+  if (outcome) bits.push(outcome);
   // failure_mode stays inside the pinned set. A refused connection is still
   // "timeout" on the wire, and the sentence is what tells the two apart.
   if (violations.some((item) => item?.rule === "verifier:rule/verifier-unreachable")) bits.push("The verifier could not be reached.");
@@ -264,39 +321,55 @@ export function permitsExecution(value) {
     && value.grants_write_authority === false;
 }
 
-const RELEASE_TAG = /^v0\.3\.\d+$/;
+const RELEASE_TAG = /^v0\.4\.\d+$/;
+
+// The two shapes a pin identity may take: an unreleased commit states a null
+// release tag, and a release names a v0.4.x tag. Anything else is not an
+// identity at all.
+function identityShape(ontology) {
+  if (ontology.pin_status === "unreleased-commit") {
+    return Object.hasOwn(ontology, "release_tag") && ontology.release_tag === null;
+  }
+  if (ontology.pin_status === "release") {
+    return typeof ontology.release_tag === "string" && RELEASE_TAG.test(ontology.release_tag);
+  }
+  return false;
+}
+
+// True when a well-formed identity is not the configured one.
+function identityStale(ontology, pin) {
+  return ontology.pin_status !== pin.pin_status || ontology.release_tag !== pin.release_tag;
+}
 
 // What the process that answered actually said it was. Null when the body had
-// no ontology object. This is not the configured verifier pin: the same ontology
-// commit and digest are published as an unreleased commit and as v0.3.0, so
-// pin_status and release_tag are the identity that distinguishes them. stale is
-// true unless that identity is the configured release.
-export function serviceIdentity(ontology) {
+// no ontology object. This is not the configured verifier pin: one ontology
+// commit and digest can be published as an unreleased commit and later as a
+// release, so pin_status and release_tag are the identity that distinguishes
+// them. stale is true unless that identity is the configured one, whichever of
+// the two the pin holds. pin is the configured pin; a test gives another one
+// to show both kinds of pin are read the same way.
+export function serviceIdentity(ontology, pin = ONTOLOGY_PIN) {
   if (!ontology || typeof ontology !== "object" || Array.isArray(ontology)) return null;
   const status = ontology.pin_status === "release" || ontology.pin_status === "unreleased-commit" ? ontology.pin_status : null;
   const tag = typeof ontology.release_tag === "string" && RELEASE_TAG.test(ontology.release_tag) ? ontology.release_tag : null;
-  return { pin_status: status, release_tag: tag, stale: !(status === "release" && tag === ONTOLOGY_PIN.release_tag) };
+  return { pin_status: status, release_tag: tag, stale: !identityShape(ontology) || identityStale(ontology, pin) };
 }
 
-function pinProblem(ontology) {
+// null when the ontology object of a reply is the configured pin. Otherwise
+// "version", "digest" or "stale". The version line, the commit and the bundle
+// digest are compared exactly, whichever kind of pin is configured.
+export function pinProblem(ontology, pin = ONTOLOGY_PIN) {
   if (!ontology || typeof ontology !== "object" || Array.isArray(ontology)) return "version";
   if (ontology.package !== "ksre") return "version";
   if (!isOntologyLine(ontology.version)) return "version";
-  if (ontology.git_commit !== ONTOLOGY_PIN.git_commit) return "version";
-  if (ontology.bundle_digest !== ONTOLOGY_PIN.bundle_digest) return "digest";
-  // The commit and the digest are the same on the unreleased pin and on v0.3.0.
-  // A decision is accepted only from the published release. The older status is
-  // a stale service, not a match.
-  if (ontology.pin_status === "unreleased-commit") {
-    if (!Object.hasOwn(ontology, "release_tag") || ontology.release_tag !== null) return "version";
-    return "stale";
-  }
-  if (ontology.pin_status === "release") {
-    if (typeof ontology.release_tag !== "string" || ontology.release_tag === "") return "version";
-    if (ontology.release_tag !== ONTOLOGY_PIN.release_tag) return "stale";
-    return null;
-  }
-  return "version";
+  if (ontology.git_commit !== pin.git_commit) return "version";
+  if (ontology.bundle_digest !== pin.bundle_digest) return "digest";
+  // The commit and the digest can be the same on an unreleased pin and on the
+  // release cut from it. A decision is accepted only from the configured
+  // identity. A well-formed identity that is the other one is a stale service,
+  // not a match, and a malformed one is not this ontology line at all.
+  if (!identityShape(ontology)) return "version";
+  return identityStale(ontology, pin) ? "stale" : null;
 }
 
 function violationOk(item) {
@@ -456,6 +529,21 @@ export function envelopeProblem(tool, gateContext, body, request) {
   }
   if (result.failure_mode && (result.verdict === "pass" || result.claim_status !== "unverified")) return "malformed";
   if (unknown && result.verdict !== "block") return "malformed";
+  // escalate says the deterministic checks hold, so it never rests on
+  // unverified evidence. The service rejects that pair and so does this client.
+  if (result.verdict === "escalate" && result.claim_status === "unverified") return "malformed";
+  // approval-required is one exact outcome of check_action: the only
+  // violation, verdict escalate, claim observed, and
+  // details.requires_human_approval true. The flag is true for that outcome
+  // and for no other. Any other mix is not a reply of the pinned service.
+  const approval = result.violations.some((item) => item.code === APPROVAL_REQUIRED_CODE);
+  const flagged = body.details?.requires_human_approval === true;
+  if (approval) {
+    if (tool !== "check_action" || unknown) return "malformed";
+    if (result.verdict !== "escalate" || result.claim_status !== "observed" || result.violations.length !== 1 || !flagged) return "malformed";
+  } else if (tool === "check_action" && flagged) {
+    return "malformed";
+  }
   // A lookup no-hit (repair, unverified, kb-no-match or kb-not-loaded) is a
   // valid envelope. Only the records are checked here.
   // A lookup that passes has found a record, so its claim is cited.

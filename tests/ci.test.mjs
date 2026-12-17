@@ -179,15 +179,17 @@ test("the CI test step is exactly node --test tests/, with nothing that filters,
 });
 
 test("the ontology pin is the same commit and digest in the CI workflow and in src/ontology-pin.mjs", async () => {
-  const COMMIT = "a0c74966ec2e931f410a045b2c2f9f63d95a94c8";
-  const DIGEST = "sha256:5fb38c3104aa19e13382ae2af10bc25f3cc06dfbc8562e3ac277d0a18829242a";
+  const COMMIT = "97b7c5fec8ea7598efd30608c633089a6e914057";
+  const DIGEST = "sha256:df2764d9596b00a80bcd1347d3dcd929ff0ae953e5c356889e0a408fcee91232";
   const workflow = await read(".github/workflows/ci.yml");
   const pin = await read("src/ontology-pin.mjs");
   assert.equal(/^\s*KSRE_ONTOLOGY_REF: (\S+)\s*$/m.exec(workflow)?.[1], COMMIT);
   assert.equal(/^\s*KSRE_BUNDLE_DIGEST: (\S+)\s*$/m.exec(workflow)?.[1], DIGEST);
   assert.equal(/git_commit: "([0-9a-f]{40})"/.exec(pin)?.[1], COMMIT);
   assert.equal(/bundle_digest: "(sha256:[0-9a-f]{64})"/.exec(pin)?.[1], DIGEST);
-  assert.equal(/release_tag: "([^"]+)"/.exec(pin)?.[1], "v0.3.0");
-  assert.equal(/pin_status: "([^"]+)"/.exec(pin)?.[1], "release");
-  assert.equal(/\bversion: "([^"]+)"/.exec(pin)?.[1], "0.3.0");
+  // 0.4.0 is pinned at an unreleased commit: the tag is null, and no quoted tag is written.
+  assert.match(pin, /^\s*release_tag: null,$/m);
+  assert.doesNotMatch(pin, /release_tag: "/);
+  assert.equal(/pin_status: "([^"]+)"/.exec(pin)?.[1], "unreleased-commit");
+  assert.equal(/\bversion: "([^"]+)"/.exec(pin)?.[1], "0.4.0");
 });

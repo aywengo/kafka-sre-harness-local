@@ -234,9 +234,10 @@ test("a document that cannot be identified is block, and so is an empty file or 
 test("what the Strimzi operator owns is redirect with the write gate's invariants, and nothing is sent", async () => {
   const doc = (apiVersion, kind) => `apiVersion: ${apiVersion}\nkind: ${kind}\nmetadata:\n  name: demo-owned\n  namespace: kafka\n`;
   const cases = {
-    statefulset: [STATEFULSET, "harness:operator-managed-workload"],
-    "a StatefulSet in short form": [doc("apps/v1", "statefulset"), "harness:operator-managed-workload"],
-    "a StrimziPodSet": [doc("core.strimzi.io/v1beta2", "StrimziPodSet"), "harness:operator-managed-workload"],
+    statefulset: [STATEFULSET, "ksre:ownership-invariant/R4"],
+    "a StatefulSet in short form": [doc("apps/v1", "statefulset"), "ksre:ownership-invariant/R4"],
+    "a StrimziPodSet": [doc("core.strimzi.io/v1beta2", "StrimziPodSet"), "ksre:ownership-invariant/R5"],
+    "a StrimziPodSet before a StatefulSet": [`${doc("core.strimzi.io/v1beta2", "StrimziPodSet")}---\n${doc("apps/v1", "StatefulSet")}`, "ksre:ownership-invariant/R5"],
     "a Pod": [doc("v1", "Pod"), "harness:operator-managed-workload"],
     "a PersistentVolumeClaim": [doc("v1", "PersistentVolumeClaim"), "ksre:ownership-invariant/R2"],
     "an owned kind after a good one": [`${topic(6)}---\n${doc("v1", "PersistentVolumeClaim")}`, "ksre:ownership-invariant/R2"],
@@ -261,9 +262,19 @@ test("the owner wording is the one the write gate uses for the same kinds", () =
   const workload = ownershipRedirect("kubectl scale statefulset demo-kafka --replicas=0", { gitopsManaged: false });
   assert.equal(ownedKind("PersistentVolumeClaim").invariant, pvc.invariant);
   assert.equal(ownedKind("PersistentVolumeClaim").target, pvc.target);
+  assert.equal(workload.invariant, "ksre:ownership-invariant/R4");
   assert.equal(ownedKind("StatefulSet").invariant, workload.invariant);
   assert.equal(ownedKind("StatefulSet").target, workload.target);
-  assert.equal(ownedKind("StrimziPodSet").invariant, workload.invariant);
+  assert.equal(ownedKind("StatefulSet").reason, workload.reason);
+  // A StrimziPodSet is its own invariant, R5, with the wording the write gate uses for it.
+  const podSet = ownershipRedirect("kubectl delete strimzipodset demo-broker", { gitopsManaged: false });
+  assert.equal(podSet.invariant, "ksre:ownership-invariant/R5");
+  for (const kind of ["StrimziPodSet", "strimzipodsets", "sps"]) {
+    assert.equal(ownedKind(kind).invariant, podSet.invariant, kind);
+    assert.equal(ownedKind(kind).target, podSet.target, kind);
+  }
+  for (const kind of ["statefulset", "statefulsets", "sts"]) assert.equal(ownedKind(kind).invariant, workload.invariant, kind);
+  // A Pod has no ownership invariant in the pinned ontology, so its rule stays the harness's own.
   assert.equal(ownedKind("Pod").invariant, "harness:operator-managed-workload");
   for (const kind of ["KafkaTopic", "Kafka", "KafkaNodePool", "Application", "ConfigMap", "Deployment"]) assert.equal(ownedKind(kind), null, kind);
 });
@@ -1676,13 +1687,19 @@ test("one proposal record is written for each outcome, and it holds enums and a 
   }
 });
 
-test("both owner redirect ids are recorded, the workload one that has no slash and the claim one that has", async () => {
+test("the owner redirect ids are recorded: R4 for a StatefulSet, the Pod one that has no slash, and the claim one", async () => {
   const w = await workspace("audit-redirect-ids", { proposed: STATEFULSET, base: null });
   const result = await runProposal(w.args({ base: null }), { now: NOW, env: {} });
   assert.equal(result.word, "redirect");
   const [workload] = await auditRecords(w.audit);
-  assert.equal(workload.gate.redirect_invariant, "harness:operator-managed-workload");
+  assert.equal(workload.gate.redirect_invariant, "ksre:ownership-invariant/R4");
   assert.deepEqual(workload.withheld, []);
+  // The harness-local id, which has no slash, is still the one for a Pod, and is still recorded.
+  const pod = await workspace("audit-redirect-pod", { proposed: "apiVersion: v1\nkind: Pod\nmetadata:\n  name: demo-broker-0\n", base: null });
+  await runProposal(pod.args({ base: null }), { now: NOW, env: {} });
+  const [owned] = await auditRecords(pod.audit);
+  assert.equal(owned.gate.redirect_invariant, "harness:operator-managed-workload");
+  assert.deepEqual(owned.withheld, []);
   const pvc = await workspace("audit-redirect-pvc", { proposed: "apiVersion: v1\nkind: PersistentVolumeClaim\nmetadata:\n  name: data-0\n", base: null });
   await runProposal(pvc.args({ base: null }), { now: NOW, env: {} });
   const [claim] = await auditRecords(pvc.audit);

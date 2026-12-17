@@ -1,6 +1,6 @@
 # Verifier
 
-Pi and Claude Code ask a loopback verifier before a `kubectl`, `oc`, `helm`, or `kafka-*` command runs, and before a command, manifest, or config in a reply is left as advice. The service is [kafka-sre-verifier-mcp](https://github.com/aywengo/kafka-sre-verifier-mcp) at `c24f6f5e7ecdb19789e5997e9824216c3ee01519` (release `v0.1.1`, the merge of pull request 18). This repo does not copy that code. It speaks HTTP to `127.0.0.1` only. The OpenCode shims ask it before a command too, but OpenCode's replies are not checked.
+Pi and Claude Code ask a loopback verifier before a `kubectl`, `oc`, `helm`, or `kafka-*` command runs, and before a command, manifest, or config in a reply is left as advice. The service is [kafka-sre-verifier-mcp](https://github.com/aywengo/kafka-sre-verifier-mcp) at `9e03b0069d5fb3f791147c8a3d3d2d2713949e93` (the merge of pull request 22, which moves the service to ontology 0.4.0; it is a commit, not a tagged release). This repo does not copy that code. It speaks HTTP to `127.0.0.1` only. The OpenCode shims ask it before a command too, but OpenCode's replies are not checked.
 
 Start it with the launcher. It serves your own runbooks and memory skills to the lookup tools (see [Overlay](#overlay)):
 
@@ -11,7 +11,7 @@ node scripts/verifier-start.mjs
 `npm run verifier` is the same command. The launcher binds the host and port of `KAFKA_SRE_VERIFIER_URL` (`127.0.0.1`, or `::1` when the URL says so, never another address) and needs `uvx` on the path. To start the service by hand without the overlay, bound to loopback:
 
 ```bash
-uvx --from git+https://github.com/aywengo/kafka-sre-verifier-mcp@c24f6f5e7ecdb19789e5997e9824216c3ee01519 kafka-sre-verifier-mcp --transport http --host 127.0.0.1 --port 8765 --audit-log
+uvx --from git+https://github.com/aywengo/kafka-sre-verifier-mcp@9e03b0069d5fb3f791147c8a3d3d2d2713949e93 kafka-sre-verifier-mcp --transport http --host 127.0.0.1 --port 8765 --audit-log
 ```
 
 Add `--overlay-dir <folder>` to serve a folder of your own, or `--bundle-dir <folder>` to serve a public knowledge bundle. The launcher passes `--audit-log` and `--overlay-dir`, and the four judge flags only when you switch the judge on (see [Risk judge](#risk-judge)). `--audit-log` makes the verifier process write one structured audit record for each verification call to its own stderr. Those records are the verifier's own, with their own shape, and are not the harness records in `outbox/audit/` (see [The verifier's own records](audit.md#the-verifiers-own-records)).
@@ -26,7 +26,7 @@ If that process is down, Pi and Claude Code refuse the command, and so does ever
 
 | Tool | Route | What it checks |
 | --- | --- | --- |
-| `check_action` | `POST /v1/check-action` | A proposed mutation. Published in the pinned contract. |
+| `check_action` | `POST /v1/check-action` | A proposed mutation, with the evidence for its preconditions. Published in the pinned contract. A broker restart must name `target.kafka_cluster` (see [Action preconditions](#action-preconditions)). |
 | `plan_diagnostics` | `POST /v1/plan-diagnostics` | Read-only collectors for one symptom. Published. No `gate_context`. |
 | `check_command` | `POST /v1/check-command` | A kubectl, helm, or Kafka command. The body field is `command` (a string or an array of strings). |
 | `check_manifest` | `POST /v1/check-manifest` | A manifest file or a YAML block. The body field is `manifest_yaml`. |
@@ -41,24 +41,62 @@ The pinned server implements all eight. This client sends `command`, `manifest_y
 
 ## Ontology pin
 
-kafka-sre-ontology `0.3.0`, the published release `v0.3.0`, at `a0c74966ec2e931f410a045b2c2f9f63d95a94c8`, bundle `sha256:5fb38c3104aa19e13382ae2af10bc25f3cc06dfbc8562e3ac277d0a18829242a`. The client sends that version and digest on every call and refuses a reply on any other line. `0.2.0` is refused. A later 0.3.x build with a different commit or digest is refused until this pin moves. The same commit and digest were also served with `pin_status: unreleased-commit` and no release tag. A reply is accepted only when `pin_status` is `release` and `release_tag` is `v0.3.0`. Anything else with that commit and digest is a stale service and fails closed. The audit record keeps the configured verifier commit in `verifier_commit` and the identity the service returned in `service`. `unverified` is only `result.claim_status`. A verdict named `unverified` is a bad reply.
+kafka-sre-ontology `0.4.0` at the commit `97b7c5fec8ea7598efd30608c633089a6e914057`, bundle `sha256:df2764d9596b00a80bcd1347d3dcd929ff0ae953e5c356889e0a408fcee91232`. 0.4.0 is not a published release yet, so the pin is an unreleased commit: `pin_status` is `unreleased-commit` and `release_tag` is `null`. The client sends that version and digest on every call and refuses a reply on any other line. `0.3.0` and `0.2.0` are refused. A later 0.4.x build with a different commit or digest is refused until this pin moves. The version line, the commit and the digest are compared exactly.
+
+The same commit and digest can be served under two identities: as the unreleased commit, and later as the release cut from it. The handshake reads both forms. An unreleased identity must carry `release_tag` and it must be `null`. A release identity must carry a `v0.4.x` tag. A reply is accepted only from the configured identity, which today is `unreleased-commit` with `release_tag: null`. A well-formed identity that is the other one (for example `release` with `v0.4.0`) is a stale service and fails closed with `verifier:rule/stale-service`. An identity that is not well formed (an unreleased commit with a tag, a release with no tag or a tag of another line) fails closed with `verifier:rule/ontology-version-mismatch`. When 0.4.0 is released, the pin in `src/ontology-pin.mjs` moves to `release` with its tag, and nothing else in the handshake changes. A verifier of the previous pin answers with ontology 0.3.0 and is refused the same way: `triage --cite` and `health --cite` then say `The verifier ontology is not the pinned 0.4.x commit. Restart with the configured verifier.` The audit record keeps the configured verifier commit in `verifier_commit` and the identity the service returned in `service`. `unverified` is only `result.claim_status`. A verdict named `unverified` is a bad reply.
 
 ## Fail closed
 
 | What happened | Before a command runs | In a reply or a report |
 | --- | --- | --- |
 | Verdict `pass`, claim not `unverified`, no violations | The write gate's `allow` or `ask` stands | The text is left as it is |
-| `repair`, `block`, or `escalate` | `block`. The command does not run | A report may retry a `repair` first (see [Repair loop](#repair-loop)). What still fails gets the quarantine banner, with the required read-only check. Not verified advice |
-| Unknown ontology, bad digest, `0.2.0` | `block` | `repair`, claim `unverified` |
+| `repair`, `block`, or `escalate` | `block`. The command does not run | A report may retry a `repair` first (see [Repair loop](#repair-loop)). What still fails gets the quarantine banner, with the required read-only check, or with what was observed when no check is missing (see [Action preconditions](#action-preconditions)). Not verified advice |
+| Unknown ontology, bad digest, `0.3.0`, `0.2.0`, or the pinned commit under another identity | `block` | `repair`, claim `unverified` |
 | Timeout, unreachable, a status other than 200, or a reply that is not the envelope | `block` | `repair`, claim `unverified`, quarantined |
 | Secret, password, token, or a Secret manifest | `block`. The body is not sent | The body is omitted from the banner |
 | `--dry-run=server`, `--dry-run server` (any case), `-k` or an attached `-k` directory, a missing manifest, helm `--set-json` or `--set-literal` that cannot be checked | `block` | `block` |
 
-The write gate still runs first. `deny`, `redirect`, and `block` are unchanged and are not sent to the verifier. A read through `sudo` or `ssh` stays `allow` when it is a read. A mutation through those wrappers stays `deny`. A Secret stays `block`. Exit 0 is still only `allow`, and only from `gate`. The verifier does not add a sixth word.
+The write gate still runs first. `deny`, `redirect`, and `block` are unchanged and are not sent to the verifier. That includes the two workload redirects, `ksre:ownership-invariant/R4` for a StatefulSet and `ksre:ownership-invariant/R5` for a StrimziPodSet (see [Workload ownership](#workload-ownership)). A read through `sudo` or `ssh` stays `allow` when it is a read. A mutation through those wrappers stays `deny`. A Secret stays `block`. Exit 0 is still only `allow`, and only from `gate`. The verifier does not add a sixth word.
 
 A command that is about to run is never retried. Anything short of a pass is still `block` there, in Pi (`tool_call`, `user_bash`) and in the Claude Code `PreToolUse` hook.
 
 A command that was not checked cannot be shown as verified. The chat hook rewrites it (Pi) or stops the turn (Claude Code) with the verdict, the claim status, and the violation codes. "Verified and safe to run" does not survive a failed check.
+
+## Action preconditions
+
+`check_action` judges an action against the evidence the caller supplies. Ontology 0.4.0 tells three results apart that 0.3.0 reported as one missing precondition. The harness reads each from the shape of the verifier's own answer and words it differently. The wording never changes the outcome: nothing but a `pass` on tool execution runs.
+
+| What the verifier says | Verdict | Claim status | What the harness says |
+| --- | --- | --- | --- |
+| `ksre:violation-category/precondition-failed`, rule `verifier:rule/precondition-failed` | `block` before a command runs, `repair` on a proposal | `observed` | The precondition was evaluated from the supplied evidence and does not hold. This is an `Observed:` statement. No read-only check is missing, so the abstention sentence is not written and nobody is told to run a check that already ran. |
+| `ksre:violation-category/missing-precondition` (rules `missing-evidence`, `stale-evidence`, `missing-precondition`) | `block` or `repair` | `unverified` | A check could not be made. Each collector in `details.missing_collectors` or `details.stale_collectors` gets `Not checked: Insufficient live evidence — run <collector> first`. |
+| Both of the above in one answer | `block` or `repair` | `unverified` | Mixed evidence. Each violation keeps its own code and rule, in the verifier's order. The observed failure is `Observed:`, the missing check is `Not checked:`, and a third line says the claim status of the whole result is `unverified`. |
+| `ksre:violation-category/approval-required`, rule `verifier:rule/human-approval-required`, with `details.requires_human_approval: true` | `escalate` on both gates | `observed` | Every deterministic precondition passed and a person must approve. The harness fails closed: nothing runs, the option is not selectable, and no approval is taken from a model, a file or a flag. |
+
+Where each one shows:
+
+- The MCP bridge returns the envelope unchanged and adds a second text item with the `Observed:`, `Not checked:` and `Claim status unverified:` lines when the answer is one of these outcomes.
+- The quarantine banner, the Pi and Claude Code refusals and `propose` add one fixed sentence to the verifier reason and use the label that fits (see [Repair loop](#repair-loop)).
+- On the option card, an option the verifier answered with anything but `pass` is `[BLOCKED — not selectable]` at `Risk: 100%` and `Solves: 0%`, and its `Gate:` line carries the verdict, the claim status, the codes and rules, and the same sentence. `verifier_checked` in `options --json` is `true` only when the verifier itself gave that answer. It is `false` for a refusal the harness made on this machine and for a reply that failed closed.
+
+`escalate` is accepted only as that one exact outcome: tool `check_action`, the one violation, claim `observed`, and the flag `true`. An `escalate` with claim `unverified`, an approval violation beside another one, an approval on another tool, or the flag on any other answer is not a reply of the pinned service and fails closed as `malformed-reply`. The pinned ontology data gives the service no action whose deterministic preconditions can all pass while an approval is outstanding, so the pinned service does not answer `approval-required` today. The tests cover the path with a written envelope and say so (`tests/verifier-outcomes.test.mjs`). `tests/ontology-pinned.test.mjs` asks the real service and shows that an action that needs an approval is blocked earlier, never escalated.
+
+### Kafka cluster binding
+
+A broker restart names the Kafka cluster it is about in `target.kafka_cluster`, a DNS-1123 label. A request without it is refused as `verifier:rule/malformed-payload`. The ISR and broker-health evidence counts only when it is for that Kafka cluster. Evidence read from another Kafka cluster is ignored, so the action fails closed with `verifier:rule/missing-evidence` and the collector in `details.missing_collectors`, on both gates. A bad state of another Kafka cluster does not fail this one either. The harness has no caller of `check_action` of its own: the MCP bridge passes the request to the service as it is, validated against the vendored input schema in `src/verifier-schemas/`.
+
+## Workload ownership
+
+A StatefulSet and a StrimziPodSet that the Strimzi Cluster Operator manages are changed through the custom resource that owns them. Ontology 0.4.0 names both invariants, and the harness uses the same ids.
+
+| Kind | Invariant | Change it through |
+| --- | --- | --- |
+| StatefulSet | `ksre:ownership-invariant/R4` | The owning Kafka custom resource, or its KafkaNodePool |
+| StrimziPodSet | `ksre:ownership-invariant/R5` | The owning KafkaNodePool custom resource, or its Kafka custom resource |
+
+The write gate answers `redirect` for `delete`, `deletecollection`, `patch`, `update`, `edit`, `scale`, `apply`, `replace`, `set` and `rollout` of either kind, in every spelling (`sts`, `statefulset/name`, `sps`, a `--raw` API path), once the ownership evidence is fresh. It does so before the verifier is asked. `annotate` and `label` are not redirected: the `strimzi.io/manual-rolling-update` annotation is the supported way to ask for a rolling restart. A read is a read. The gate reads no reconciler evidence, so it applies R4 to every StatefulSet, which is stricter than the ontology.
+
+The verifier checks the same in `check_command`, `check_manifest` and `check_action`. With `context.ownership_observation` naming the Cluster Operator as the reconciler, a StatefulSet change is `repair` with R4 and `redirect_target` `ksre:resource/strimzi-kafka-cr`. With no reconciler observed it is `verifier:rule/ownership-unresolved`, a `block` before a command runs. A StrimziPodSet change is R5, with `ksre:resource/strimzi-nodepool-cr` or `ksre:resource/strimzi-kafka-cr` as the target when the parent is named. The harness sends no ownership observation with a command, so a StatefulSet command that reaches the verifier is refused as unresolved.
 
 ## Repair loop
 
@@ -70,6 +108,7 @@ A model answer in a report (triage, health, tick, slack, when a model is used) i
 | --- | --- | --- |
 | `repair` the verifier itself gave, with no failure mode, not quarantined, no forbidden-operation or secret-exposure violation | Yes, up to `maxRetries` | The new answer is checked again |
 | `block` or `escalate` | No | Fail closed |
+| A `repair` that carries `precondition-failed` or `approval-required`, alone or beside a missing check | No. A rewrite of the reply changes neither the cluster nor a person's approval | Fail closed |
 | A credential or secret hit | No. Nothing is sent anywhere | Fail closed |
 | A verifier reason (a violation code or rule) that looks like a credential or an opaque token | No | Fail closed. The reason is withheld (see below) |
 | Timeout, unreachable, a status other than 200, or a reply that is not the envelope | No, even with retries left | Fail closed at once |
@@ -82,12 +121,12 @@ When a block still fails after the last retry, or was never eligible, the report
 1. `Unverified (claim status).`
 2. `Blocked by the deterministic gate.`
 3. `Verifier reason:` the verdict, claim status, violation codes, and rules, exactly as before. A rule may carry up to 200 free characters, so if the reason holds a credential or looks like an opaque token, it is replaced by `Verifier verdict <verdict>. The verifier's codes and rules were withheld because they held a credential or an opaque token.` That check is never retried, in a report, in the Stop hook, and in Pi. A finding's code is held to the same opaque-token test as its rule and name.
-4. `Required read-only check:` one fixed sentence.
+4. `Required read-only check:` one fixed sentence. The label is `Observed precondition failure:` when a precondition was evaluated and failed and no check is missing, and `Human approval required:` when only a person's approval is outstanding.
 5. `This is not verified advice.`
 
 `Unverified (claim status)` describes the block as advice. The verifier's own claim status for its finding, for example `cited`, is still printed unchanged inside the verifier reason. `unverified` is still never a verdict.
 
-The read-only check sentence is written by the harness, not by the model and not by the verifier. For a config, it says to describe the current config and compare each key with the Kafka reference for the version in use. For a command, read the tool's built-in help and confirm each flag exists. For a manifest, read the live resource and its CRD schema. For a verifier failure, confirm the verifier answers on loopback and check again. For a credential, remove it and check again. When the verifier gave a redirect target, the sentence also names the owner the change belongs to.
+The read-only check sentence is written by the harness, not by the model and not by the verifier. For a config, it says to describe the current config and compare each key with the Kafka reference for the version in use. For a command, read the tool's built-in help and confirm each flag exists. For a manifest, read the live resource and its CRD schema. For a verifier failure, confirm the verifier answers on loopback and check again. For a credential, remove it and check again. For an observed precondition failure, it says that no read-only check is missing and that the change stays refused while the observed state is as it is. For mixed evidence, it keeps the missing check and adds that a precondition was also observed not to hold. For an outstanding approval, it says a person must approve and that nothing is run automatically. When the verifier gave a redirect target, the sentence also names the owner the change belongs to.
 
 If the model does not answer the retry (down, timeout, empty), the first answer stays, with its block already replaced by the paragraph above.
 
@@ -194,7 +233,7 @@ node scripts/verifier-start.mjs --print
 It stages the overlay, checks the config and the URL, prints one JSON line, and exits 0. `--root <folder>` points it at another repository root. With one runbook staged, the line is:
 
 ```json
-{"command":"uvx","args":["--from","git+https://github.com/aywengo/kafka-sre-verifier-mcp@c24f6f5e7ecdb19789e5997e9824216c3ee01519","kafka-sre-verifier-mcp","--transport","http","--host","127.0.0.1","--port","8765","--audit-log","--overlay-dir",".state/verifier-overlay"]}
+{"command":"uvx","args":["--from","git+https://github.com/aywengo/kafka-sre-verifier-mcp@9e03b0069d5fb3f791147c8a3d3d2d2713949e93","kafka-sre-verifier-mcp","--transport","http","--host","127.0.0.1","--port","8765","--audit-log","--overlay-dir",".state/verifier-overlay"]}
 ```
 
 Stderr says how many files were staged and how many were skipped. Without a runbook or skill, the line has no `--overlay-dir`. With the risk judge off, the line is the one above and nothing about the judge is added.
@@ -248,7 +287,7 @@ One switch in `config/verifier.json` turns it on, for both the launcher and the 
 With the judge on, the launcher adds `--enable-risk-judge --judge-url <url> --judge-model <model> --judge-timeout-ms <n>` after the overlay argument. The line from `--print` ends like this:
 
 ```json
-{"command":"uvx","args":["--from","git+https://github.com/aywengo/kafka-sre-verifier-mcp@c24f6f5e7ecdb19789e5997e9824216c3ee01519","kafka-sre-verifier-mcp","--transport","http","--host","127.0.0.1","--port","8765","--audit-log","--enable-risk-judge","--judge-url","http://127.0.0.1:8081/v1","--judge-model","judge-model","--judge-timeout-ms","2000"]}
+{"command":"uvx","args":["--from","git+https://github.com/aywengo/kafka-sre-verifier-mcp@9e03b0069d5fb3f791147c8a3d3d2d2713949e93","kafka-sre-verifier-mcp","--transport","http","--host","127.0.0.1","--port","8765","--audit-log","--enable-risk-judge","--judge-url","http://127.0.0.1:8081/v1","--judge-model","judge-model","--judge-timeout-ms","2000"]}
 ```
 
 The bridge (`scripts/verifier-mcp.mjs`) gives `evaluate_risk` the same `timeoutMs` as its extra wait when the file is readable and the judge is on, and the default otherwise. It never turns anything on.

@@ -72,15 +72,20 @@ const UNANSWERED = {
 };
 
 const STALE_RULE = "verifier:rule/stale-service";
+// A service that answered and is not the configured one: the same ontology
+// commit under another pin identity (stale-service), or another ontology line,
+// commit or bundle digest, which is what a verifier of an earlier pin answers
+// with. Each of them did answer, and the fix is the same.
+const OTHER_SERVICE_RULES = [STALE_RULE, "verifier:rule/ontology-version-mismatch", "verifier:rule/bundle-digest-mismatch"];
 
 // The service answered, and it is not the configured release. The reason is the
 // one on the result. Restarting with the configured verifier is the fix.
 function staleLine(reply) {
   const violations = Array.isArray(reply?.envelope?.result?.violations) ? reply.envelope.result.violations : [];
-  const found = violations.find((item) => item?.rule === STALE_RULE);
+  const found = violations.find((item) => OTHER_SERVICE_RULES.includes(item?.rule));
   const reason = typeof found?.message === "string" && found.message.trim()
     ? found.message.trim()
-    : "The verifier that answered is not the pinned release.";
+    : "The verifier that answered is not the configured pin.";
   const fix = "Restart with the configured verifier.";
   return reason.endsWith(".") ? `${reason} ${fix}` : `${reason}. ${fix}`;
 }
@@ -151,6 +156,9 @@ function rulesOf(reply) {
 function classify(reply) {
   const result = reply?.envelope?.result;
   if (reply?.sent === true && rulesOf(reply).includes(STALE_RULE)) return "stale";
+  // Another ontology line, commit or digest counts only when the reply named an ontology at
+  // all: a body with no ontology object is a bad reply, not another service.
+  if (reply?.sent === true && reply.service && rulesOf(reply).some((rule) => OTHER_SERVICE_RULES.includes(rule))) return "stale";
   if (!reply || reply.sent !== true || !result || result.failure_mode || result.quarantined) return "unanswered";
   if (result.verdict === "pass" && result.claim_status === "cited") return "answered";
   const rules = rulesOf(reply);

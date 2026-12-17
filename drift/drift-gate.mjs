@@ -18,7 +18,10 @@
 //       evidence `stale`          -> `ownership` verified long before `now`
 //       evidence `missing`/null   -> no `ownership` object (absent metadata is never read as fresh)
 //     `gitopsManaged` is true exactly when the request names invariant R3, because that is the case in
-//     which the ownership model says the resource lives in Git.
+//     which the ownership model says the resource lives in Git. R2 (a PersistentVolumeClaim), R4 (a
+//     StatefulSet) and R5 (a StrimziPodSet) need no field: the gate reads them from the command alone
+//     once the evidence is fresh. The gate has no input for the reconciler of a StatefulSet, so it
+//     applies R4 to every StatefulSet.
 import { enforceShell, enforceTool, listEnvironments } from "../src/environments.mjs";
 
 const NOW = new Date("2026-12-02T00:00:00Z");

@@ -75,7 +75,7 @@ With `--json` the same facts are one object: `schema_version`, `proposal`, `acti
 
 ## Ownership rules
 
-The ownership rules are the write gate's. A kind the operator owns is `redirect`, with the invariant named in the reason (`ksre:ownership-invariant/R2` for a volume claim, `harness:operator-managed-workload` for the others). Fresh evidence is needed to propose at all: the `ownership` block of the environment must exist, be recent (`maxAgeDays`, default 30) and say `gitopsManaged: true`. See [how-to: trust per environment](how-to.md#trust-per-environment).
+The ownership rules are the write gate's. A kind the operator owns is `redirect`, with the invariant named in the reason (`ksre:ownership-invariant/R2` for a volume claim, `ksre:ownership-invariant/R4` for a StatefulSet, `ksre:ownership-invariant/R5` for a StrimziPodSet, and the harness's own `harness:operator-managed-workload` for a Pod, which the ontology gives no invariant). Fresh evidence is needed to propose at all: the `ownership` block of the environment must exist, be recent (`maxAgeDays`, default 30) and say `gitopsManaged: true`. See [how-to: trust per environment](how-to.md#trust-per-environment).
 
 ## The judge line
 
