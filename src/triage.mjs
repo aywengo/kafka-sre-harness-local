@@ -10,7 +10,8 @@ import { summarizeWithRepair, TRIAGE_SYSTEM_PROMPT } from "./llm.mjs";
 import { findingKey, resourceLabel } from "./findings.mjs";
 import { matchPastIncidents } from "./incidents-memory.mjs";
 import { appendFlag, matchActiveDecisions } from "./memory.mjs";
-import { auditModelGrounding } from "./model-guard.mjs";
+import { loadKafkaCatalogue } from "./kafka-catalogue.mjs";
+import { auditModelGroundingFindings } from "./model-guard.mjs";
 import { classifyPlaybook, findingsFrom, renderReport, shownModelText } from "./report.mjs";
 import { applyVerifierToReport, reviewVisibleText } from "./verifier-proposals.mjs";
 import { requireMaxRetries } from "./verifier-repair.mjs";
@@ -286,7 +287,7 @@ export async function triage(incident, options) {
   // The model's prose against the facts above: a deterministic read, no call.
   // The key is only set when something was found, so a clean report is unchanged.
   if (model.used) {
-    const contradictions = auditModelGrounding({
+    const contradictions = auditModelGroundingFindings({
       clusterRead,
       playbook,
       observed,
@@ -301,8 +302,14 @@ export async function triage(incident, options) {
       activeDecisions: report.activeDecisions,
       pastIncidents: report.pastIncidents,
       verifier: report.verifier,
-    }, shownModelText(model));
-    if (contradictions.length > 0) report.modelContradictions = contradictions;
+      // Check E: the Kafka line comes from an explicit version on the incident,
+      // or from one distinct version in the observed Kafka lines.
+      ...(typeof incident.kafkaVersion === "string" ? { kafkaVersion: incident.kafkaVersion } : {}),
+    }, shownModelText(model), { catalogue: options.kafkaCatalogue === undefined ? loadKafkaCatalogue() : options.kafkaCatalogue });
+    if (contradictions.length > 0) {
+      report.modelContradictions = contradictions.map((item) => item.sentence);
+      report.modelContradictionCodes = contradictions.map((item) => item.code);
+    }
   }
   report.markdown = renderReport(report);
   return report;

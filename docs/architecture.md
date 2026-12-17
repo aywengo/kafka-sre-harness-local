@@ -187,7 +187,7 @@ The second layer is the containment. `auto` tries Seatbelt, then docker, then po
 | `src/audit.mjs` | The local, append-only audit log: one hash-only line for each gate, verifier and proposal decision |
 | `src/memory.mjs` | Month action logs, decision journal, flags, skill proposals, agent notes |
 | `src/memory-index.mjs` | The SQLite FTS index `memory recall` rebuilds from the files, including `memory/archive/` |
-| `src/memory-traces.mjs` | Append-only, scrubbed session traces under `memory/traces/`, written by the CLI, Pi and the Claude Code hook |
+| `src/memory-traces.mjs` | Append-only, scrubbed session traces under `memory/traces/`, written by the CLI, Pi and the Claude Code hook, and the count-only eval rows beside them |
 | `src/memory-dream.mjs` | `memory dream`: the cold archive, one-environment consolidation, the verifier gate, the citation lock, and the review inbox |
 | `src/incidents-memory.mjs` | Human-confirmed episodes, and the match triage prints |
 | `src/journal.mjs` | One file per environment and one for all of them, for a Warsaw day |
@@ -214,7 +214,10 @@ The second layer is the containment. `auto` tries Seatbelt, then docker, then po
 | `src/gate-hook.mjs` | Claude Code's hook into the same write-gate answer |
 | `src/verifier-proposals.mjs` | Commands, manifests, and config taken out of a reply or a report |
 | `src/prose-gate.mjs` | Model prose that is kept without a check (briefings, briefs, notes, journal summaries): commands, manifests, config, and forged verifier claims are removed |
-| `src/model-guard.mjs` | The grounding check of the model's text in a report against the collected facts: a false all-clear, live state from an unread cluster, an identifier the run never held, and an invented lag number. No I/O and no network |
+| `src/model-guard.mjs` | The grounding check of the model's text in a report against the collected facts: a false all-clear, live state from an unread cluster, an identifier the run never held, an invented lag number, and (Check E) a Kafka property key the pinned catalogue does not hold or holds only for another Kafka version. Each finding has a closed code. No I/O and no network |
+| `src/kafka-catalogue.mjs` | The pinned offline Kafka property snapshot (`src/kafka-catalogue.json`) that Check E reads, checked against its SHA-256 before use |
+| `src/eval-telemetry.mjs` | The counts one triage, health, diagnose or options run adds to the eval telemetry |
+| `src/evals-page.mjs` | The dashboard's read-only Evals page (`GET /evals`) and its overview chip, from bounded reads of recorded local files |
 | `src/verifier-repair.mjs` | The repair loop's pure parts: no I/O and no network |
 | `src/verifier-execution.mjs` | Asks the verifier before a kubectl, oc, helm, or Kafka command runs |
 | `src/diagnostic-plan.mjs` | Read-only guarded diagnostic chains: the plan checks, the guards, the two locks in front of every step, and the substitution records |

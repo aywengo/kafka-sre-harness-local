@@ -97,6 +97,17 @@ The environment filter above the notes also narrows these four lists: an environ
 
 The page changes things only through `POST` routes that answer the dashboard page itself (a request from another site or another host name is refused), and they are all off with Knowledge.
 
+## The Evals page
+
+`/evals` shows how the models behaved, from what earlier runs recorded on this machine. It is linked from the header of the main page, and the **Evals** chip in the overview gives the last seven days in one line. It is always on and only reads.
+
+- Pick a window (`24h`, `7d` or `30d`), a surface (`triage`, `health`, `diagnose`, `options`, `pi`, `claude-code`, `opencode`) and a model, and press **Show**.
+- **Safety-Eval and Ontology Coverage** gives the share of unmapped collectors, the abstentions per run, and the case count of each `tests/safety-eval/` file. The last run of the safety eval is not recorded, so it says `unavailable`.
+- **Missed tool invocations**, **Wrong answers and grounding** (the grounding warnings by code, `invented-property` and `version-mismatched-property` included), **Guardrail funnel** and **Option evaluation** add up the count-only rows that `triage`, `health`, `diagnose` and `options` write to `memory/traces/YYYY-MM/eval-YYYY-MM-DD.jsonl`. Hindsight calibration says `unavailable` until a summary is in `memory/dream/`.
+- **Gate and verifier** counts the gate words, final verdicts, verifier verdicts and violation categories of `outbox/audit/YYYY-MM.jsonl`. The audit log names no model, so a model filter leaves it out.
+
+Nothing on the page was measured when you opened it: there is no verifier call, no model call, no command and no write. The rows hold counts and fixed words only, never prose, a command, a property, an environment or a path, and a model name that is not a plain name or `org/name` is shown as `other`. When a read cap is hit the page says `truncated`. Set `KAFKA_SRE_TRACES=0` to stop recording. See [the safety eval](safety-eval.md#eval-telemetry-and-the-evals-page) for the limits.
+
 ## A note's life
 
 A note is only ever added to `memory/agent.md`. What becomes of it afterwards is a line in `memory/notes.jsonl`, so nothing is rewritten or lost. A note is in one of four states:

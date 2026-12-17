@@ -38,10 +38,10 @@ const MAX_SUMMARY = 300;
 const MAX_ITEM = 200;
 const MAX_ITEMS = 16;
 const MAX_OUTCOME = 80;
-const MAX_LINE_BYTES = 8192;
+export const MAX_LINE_BYTES = 8192;
 // A session file that has grown past this is left alone, so one runaway
 // session cannot fill the disk.
-const MAX_FILE_BYTES = 4 * 1024 * 1024;
+export const MAX_FILE_BYTES = 4 * 1024 * 1024;
 const WRITE_TIMEOUT_MS = 1000;
 
 const OPEN_FLAGS = (constants.O_WRONLY ?? 0) | (constants.O_APPEND ?? 0) | (constants.O_CREAT ?? 0)
@@ -186,12 +186,12 @@ async function plainDir(dir) {
   if (info.isSymbolicLink() || !info.isDirectory()) throw new Error("The trace folder is not a plain directory.");
 }
 
-async function writeTrace(memoryDir, row) {
+async function writeTrace(memoryDir, row, fileName = `${row.session_id}.jsonl`, strictCap = false) {
   if (typeof memoryDir !== "string" || memoryDir === "") throw new Error("The memory directory is not set.");
   const root = path.resolve(memoryDir);
   const traces = path.join(root, "traces");
   const month = path.join(traces, row.at.slice(0, 7));
-  const file = path.join(month, `${row.session_id}.jsonl`);
+  const file = path.join(month, fileName);
   if (!contained(root, traces) || !contained(traces, month) || !contained(month, file)) throw new Error("The trace path is not inside memory.");
   // The memory folder keeps its default mode. Only traces/ and the month are 0700.
   await mkdir(root, { recursive: true });
@@ -204,7 +204,13 @@ async function writeTrace(memoryDir, row) {
     const info = await handle.stat();
     if (!info.isFile()) throw new Error("The trace file is not a regular file.");
     if (info.size > MAX_FILE_BYTES) throw new Error("The trace file is full.");
-    await handle.appendFile(text, "utf8");
+    // An eval file never grows past the cap, even by one line.
+    if (strictCap && info.size + Buffer.byteLength(text) > MAX_FILE_BYTES) throw new Error("The eval file is full.");
+    // One write of the whole line through an O_APPEND handle, so two writers
+    // never interleave inside a line.
+    const bytes = Buffer.from(text, "utf8");
+    const { bytesWritten } = await handle.write(bytes, 0, bytes.length, null);
+    if (bytesWritten !== bytes.length) throw new Error("The trace line was cut short.");
   } finally {
     await handle.close();
   }
@@ -281,6 +287,146 @@ export async function readSessionTraces(memoryDir, options = {}) {
   }
   rows.sort((left, right) => Date.parse(left.at) - Date.parse(right.at));
   return rows;
+}
+
+// ---- eval telemetry: counts and closed words only ----
+//
+// One eval row per run of triage, health, diagnose or options, and one
+// grounding row per model answer, in memory/traces/YYYY-MM/eval-YYYY-MM-DD.jsonl.
+// A row holds a timestamp, a kind, a surface, a normalized model label, whole
+// numbers under closed names, and closed words. Never a warning sentence, a
+// property, a value, prose, a command, a path, an environment or any other
+// identifier. readSessionTraces skips these rows: their kinds are not trace kinds.
+
+export const EVAL_SURFACES = Object.freeze(["triage", "health", "diagnose", "options", "pi", "claude-code", "opencode"]);
+export const EVAL_KINDS = Object.freeze(["eval", "grounding"]);
+// The six codes of MODEL_GUARD_CODES in src/model-guard.mjs, repeated here
+// because this module imports nothing of the harness but scrub.mjs. A test
+// keeps the two lists equal.
+export const EVAL_GUARD_CODES = Object.freeze([
+  "all-clear-with-findings", "live-state-unread", "unknown-identifier", "unobserved-lag", "invented-property", "version-mismatched-property",
+]);
+export const EVAL_COUNTS = Object.freeze([
+  // missed tool invocations
+  "mapped_collectors", "unmapped_collectors", "observed_collectors", "not_checked_count", "abstention_count",
+  "answered_unread", "prose_commands_stripped", "refused_or_malformed_calls",
+  // guardrail and option-scorer funnel
+  "model_answers", "pass1_clean", "repaired", "quarantined", "forged_claims", "refused_model_scores",
+  "scrub_hits", "egress_withheld", "truncated", "option_count",
+]);
+export const MAX_EVAL_COUNT = 1_000_000;
+export const MAX_EVAL_MODELS = 32;
+export const EVAL_MODEL_NONE = "none";
+export const EVAL_MODEL_OTHER = "other";
+const EVAL_SCHEMA = 1;
+const EVAL_MODEL = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,31}(?:\/[A-Za-z0-9][A-Za-z0-9._:-]{0,63})?$/;
+const RESERVED_MODEL = new Set(["__proto__", "constructor", "prototype"]);
+
+// Architect ruling Q3: a model label is kept when it is one name, or one
+// org/name pair, of 1 to 64 safe characters that the scrubber leaves alone.
+// Everything else is "other".
+export function normalizeEvalModel(value) {
+  if (typeof value !== "string") return EVAL_MODEL_OTHER;
+  if (value.length < 1 || value.length > 64 || !EVAL_MODEL.test(value)) return EVAL_MODEL_OTHER;
+  if (value.includes("..") || value.includes("://") || RESERVED_MODEL.has(value)) return EVAL_MODEL_OTHER;
+  if (value.split("/").some((part) => RESERVED_MODEL.has(part))) return EVAL_MODEL_OTHER;
+  return scrubText(value) === value ? value : EVAL_MODEL_OTHER;
+}
+
+// The file a day's eval rows go to.
+export function evalFileName(now) {
+  return `eval-${clock(now).toISOString().slice(0, 10)}.jsonl`;
+}
+
+function evalCount(value) {
+  return Number.isInteger(value) && value >= 0 ? Math.min(value, MAX_EVAL_COUNT) : null;
+}
+
+// Reads a plain object's own data fields only: no getter runs.
+function ownData(value) {
+  if (value === null || typeof value !== "object" || Array.isArray(value)) return {};
+  const out = {};
+  for (const name of Object.keys(value)) {
+    const d = Object.getOwnPropertyDescriptor(value, name);
+    if (d && Object.hasOwn(d, "value")) out[name] = d.value;
+  }
+  return out;
+}
+
+// The closed row, or null. Unknown names are dropped, a count that is not a
+// whole number is dropped, and an unknown kind or surface is no row.
+export function buildEvalEntry(entry, now = new Date()) {
+  const input = ownData(entry);
+  if (!EVAL_KINDS.includes(input.kind) || !EVAL_SURFACES.includes(input.surface)) return null;
+  const row = {
+    at: clock(now).toISOString(),
+    eval_schema: EVAL_SCHEMA,
+    kind: input.kind,
+    surface: input.surface,
+    model: input.model === EVAL_MODEL_NONE ? EVAL_MODEL_NONE : normalizeEvalModel(input.model),
+  };
+  if (input.kind === "eval") {
+    const given = ownData(input.counts);
+    const counts = {};
+    for (const name of EVAL_COUNTS) {
+      const count = evalCount(given[name]);
+      if (count !== null) counts[name] = count;
+    }
+    row.counts = counts;
+    const option = ownData(input.option_eval);
+    const backend = OPTION_EVAL_BACKENDS.includes(option.backend) ? option.backend : "";
+    const operator = OPTION_EVAL_OPERATORS.includes(option.operator) ? option.operator : "";
+    if (backend || operator) row.option_eval = { backend, operator };
+  } else {
+    const given = ownData(input.warnings);
+    const warnings = {};
+    for (const code of EVAL_GUARD_CODES) {
+      const count = evalCount(given[code]);
+      if (count !== null && count > 0) warnings[code] = count;
+    }
+    row.warnings = warnings;
+  }
+  return row;
+}
+
+// A row read back from a file, checked again as if it were being written:
+// what does not hold is null, so a hand-edited line cannot carry text through.
+export function parseEvalRow(value) {
+  const input = ownData(value);
+  if (input.eval_schema !== EVAL_SCHEMA || typeof input.at !== "string") return null;
+  const at = Date.parse(input.at);
+  if (!Number.isFinite(at) || new Date(at).toISOString() !== input.at) return null;
+  if (typeof input.model !== "string" || (input.model !== EVAL_MODEL_NONE && normalizeEvalModel(input.model) !== input.model)) return null;
+  const row = buildEvalEntry({ ...input }, new Date(at));
+  if (!row) return null;
+  const known = new Set(["at", "eval_schema", "kind", "surface", "model", "counts", "warnings", "option_eval"]);
+  if (Object.keys(input).some((name) => !known.has(name))) return null;
+  return row;
+}
+
+// Never throws. { ok: true, entry } when the line was written, { ok: false }
+// otherwise: a bad row, a line over MAX_LINE_BYTES, a full file, a folder that
+// is a link, a write that fails or that outlasts its timer.
+export async function appendEvalTrace(memoryDir, entry, now = new Date()) {
+  let timer = null;
+  try {
+    const row = buildEvalEntry(entry, now);
+    if (!row) return { ok: false, entry: null };
+    const text = JSON.stringify(row);
+    // The last word on leaks: a row the scrubber would change is not written.
+    if (scrubText(text) !== text) return { ok: false, entry: null };
+    const bound = new Promise((_, reject) => {
+      timer = setTimeout(() => reject(new Error("The eval write timed out.")), WRITE_TIMEOUT_MS);
+    });
+    const work = writeTrace(memoryDir, row, evalFileName(new Date(row.at)), true);
+    work.catch(() => undefined);
+    await Promise.race([work, bound]);
+    return { ok: true, entry: row };
+  } catch {
+    return { ok: false, entry: null };
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 function given(value) {

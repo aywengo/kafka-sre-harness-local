@@ -101,6 +101,22 @@ function strip(source) {
   return { text, count };
 }
 
+// What the gate did to one answer, as counts only, for eval telemetry. It runs
+// the same gate as sanitizeNoteTakerProse and returns no text. A caller with
+// one of the closed eval surfaces records it; the dashboard and the journal
+// have none, so they record nothing.
+export function proseGateCounts(rawText) {
+  const raw = String(rawText ?? "");
+  const scrubbed = scrubText(raw);
+  const { cleanText, strippedCount } = sanitizeNoteTakerProse(raw);
+  return {
+    prose_commands_stripped: strippedCount,
+    forged_claims: hasForgedClaim(scrubbed.replaceAll(GAP, "")) ? 1 : 0,
+    scrub_hits: scrubbed === raw ? 0 : 1,
+    quarantined: raw.trim() !== "" && cleanText === "" ? 1 : 0,
+  };
+}
+
 // True when the text holds a command, a manifest, or a config, or a forged
 // verifier or safety claim. "Not checked by the verifier." and "Verdict not
 // checked", which the scrub writes, are not claims.
