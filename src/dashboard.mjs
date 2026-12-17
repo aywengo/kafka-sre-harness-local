@@ -46,6 +46,7 @@ import { loadFeatures } from "./features.mjs";
 import { exportBrief, exportJournalBrief } from "./briefs.mjs";
 import { AUTO_BRIEF_CHOICES, autoBriefLabel, autoBriefStatus, autoBriefStep, loadAutoBriefDefault, normalizeInterval, startAutoBrief, writeAutoBrief } from "./auto-brief.mjs";
 import { collectKnowledge, readKnowledgeFile, renderKnowledgePage } from "./knowledge-page.mjs";
+import { collectEvals, parseEvalQuery, renderEvalChip, renderEvalsPage } from "./evals-page.mjs";
 import { dismissDreamItem } from "./memory-dream.mjs";
 import { FRIENDLY_STYLE } from "./style.mjs";
 import { loopProblems } from "./loops.mjs";
@@ -1964,6 +1965,7 @@ export function renderDashboard(status) {
   <header class="top">
     <h1>kafka-sre dashboard</h1>
     ${status.features?.knowledge ? '<a class="meta" href="/knowledge">Knowledge</a>' : ""}
+    <a class="meta" href="/evals">Evals</a>
     <span class="meta"><span data-live="updated">Updated ${escapeHtml(status.when)}</span> · loopback only · updates every 15s</span>
     ${ANSWER_DISCLAIMER}
   </header>
@@ -1992,6 +1994,7 @@ export function renderDashboard(status) {
       </ul>
       </details>
       <p class="model-state" title="${escapeHtml(modelStatus.detail)}"><span class="dim">Model</span><span class="dot ${modelDot}" role="img" aria-label="${escapeHtml(modelWord)}"></span>${modelLabel}${previewTag}</p>
+      ${status.evals ? renderEvalChip(status.evals) : ""}
       ${status.llm?.error ? `<p class="meta"><span class="badge badge-bad">llm.json is wrong</span> ${escapeHtml(status.llm.error)}</p>` : ""}
       ${status.featuresError ? `<p class="meta"><span class="badge badge-bad">dashboard.json is wrong</span> ${escapeHtml(status.featuresError)} Every beta part stays off until it is fixed.</p>` : ""}
     </div>
@@ -2742,6 +2745,16 @@ function curateVerifierUrl() {
   return url ? url.href : "http://invalid.invalid";
 }
 
+// Where GET /evals reads: memory, the outbox, and the safety-eval case files
+// that ship with the harness.
+function evalsPaths(paths) {
+  return {
+    memoryPath: paths.memoryPath,
+    outboxPath: paths.outboxPath,
+    safetyEvalDir: paths.safetyEvalDir ?? path.join(SRC_DIR, "..", "tests", "safety-eval"),
+  };
+}
+
 export function createDashboardServer(options) {
   const host = options.host || "127.0.0.1";
   if (host !== "127.0.0.1" && host !== "localhost" && host !== "::1") {
@@ -2804,7 +2817,10 @@ export function createDashboardServer(options) {
         return;
       }
       if (req.method === "GET" && (url.pathname === "/" || url.pathname === "/index.html")) {
-        const status = await collectStatus({ ...paths, now: options.now?.() ?? new Date(), env: options.env, fetchImpl: options.fetchImpl, startedAt });
+        const now = options.now?.() ?? new Date();
+        const status = await collectStatus({ ...paths, now, env: options.env, fetchImpl: options.fetchImpl, startedAt });
+        // The Evals chip: the same bounded, read-only reader as GET /evals, over its default window.
+        status.evals = await collectEvals({ ...evalsPaths(paths), query: parseEvalQuery(new URLSearchParams()), now }).catch(() => null);
         const body = renderDashboard(status);
         res.writeHead(200, { "content-type": "text/html; charset=utf-8", "cache-control": "no-store" });
         res.end(body);
@@ -2844,6 +2860,24 @@ export function createDashboardServer(options) {
         } catch (error) {
           res.writeHead(error.status ?? 500, { "content-type": "text/plain; charset=utf-8" });
           res.end(error.message || "error");
+        }
+        return;
+      }
+      if (url.pathname === "/evals") {
+        // Read-only: recorded local metrics only. No verifier, no model, no
+        // subprocess, no network and no write. Any other method is refused.
+        if (req.method !== "GET") {
+          res.writeHead(405, { "content-type": "text/plain; charset=utf-8", allow: "GET" });
+          res.end("The Evals page is read-only.");
+          return;
+        }
+        try {
+          const data = await collectEvals({ ...evalsPaths(paths), query: parseEvalQuery(url.searchParams), now: options.now?.() ?? new Date() });
+          res.writeHead(200, { "content-type": "text/html; charset=utf-8", "cache-control": "no-store", "x-content-type-options": "nosniff" });
+          res.end(renderEvalsPage(data, { style: DASHBOARD_STYLE }));
+        } catch (error) {
+          res.writeHead(500, { "content-type": "text/plain; charset=utf-8" });
+          res.end("The Evals page could not be read.");
         }
         return;
       }

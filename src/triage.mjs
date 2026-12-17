@@ -10,7 +10,9 @@ import { summarizeWithRepair, TRIAGE_SYSTEM_PROMPT } from "./llm.mjs";
 import { findingKey, resourceLabel } from "./findings.mjs";
 import { matchPastIncidents } from "./incidents-memory.mjs";
 import { appendFlag, matchActiveDecisions } from "./memory.mjs";
-import { auditModelGrounding } from "./model-guard.mjs";
+import { loadKafkaCatalogue } from "./kafka-catalogue.mjs";
+import { auditModelGroundingFindings } from "./model-guard.mjs";
+import { proseGateCounts } from "./prose-gate.mjs";
 import { classifyPlaybook, findingsFrom, renderReport, shownModelText } from "./report.mjs";
 import { applyVerifierToReport, reviewVisibleText } from "./verifier-proposals.mjs";
 import { requireMaxRetries } from "./verifier-repair.mjs";
@@ -203,6 +205,9 @@ export async function triage(incident, options) {
   let verification;
   let modelChecks;
   let verifierContact = null;
+  // The model's own answer behind each review, so the counts below come from
+  // the answer whose review is the one shown.
+  const answerOf = new WeakMap();
   if (options.noLlm) {
     model = { used: false, text: "", reason: "Skipped with --no-llm." };
   } else {
@@ -210,7 +215,11 @@ export async function triage(incident, options) {
     const answered = await summarizeWithRepair(packet, { ...(options.llm ?? {}), defaultSystemPrompt: TRIAGE_SYSTEM_PROMPT }, {
       maxRetries,
       timeoutMs,
-      review: (text) => reviewVisibleText(text, { ...verifierOptions, strip: true, gateContext: "proposal" }),
+      review: async (text) => {
+        const reviewed = await reviewVisibleText(text, { ...verifierOptions, strip: true, gateContext: "proposal" });
+        answerOf.set(reviewed.checks, text);
+        return reviewed;
+      },
     });
     ({ verification, checks: modelChecks, verifierContact, ...model } = answered);
   }
@@ -251,6 +260,22 @@ export async function triage(incident, options) {
   report.proposals = reviewed.proposals;
   // A report whose model did not answer, or whose answer had nothing to check,
   // renders and logs as it did before the verifier record existed.
+  // What the review took out of the model's prose, as counts for eval
+  // telemetry. With strip, a command that did not pass is removed from the
+  // shown text; a manifest or a config that did not pass is not a command.
+  // Forged stamps and model-written scores come from the pure prose gate
+  // counts of the same answer. No text is kept.
+  if (model.used && Array.isArray(modelChecks)) {
+    const gateCounts = proseGateCounts(answerOf.get(modelChecks) ?? "");
+    report.modelProseGate = {
+      // The review runs with strip: true, where renderSpan drops every block
+      // that did not pass and keeps only its banner. So these are exactly the
+      // command blocks removed from the prose shown, whatever the verdict.
+      prose_commands_stripped: modelChecks.filter((check) => check?.kind === "command" && check?.verdict !== "pass").length,
+      forged_claims: gateCounts.forged_claims,
+      refused_model_scores: gateCounts.refused_model_scores,
+    };
+  }
   if (verification && model.used) {
     report.verifier = modelChecks;
     if (verification.outcome !== "nothing-to-check") {
@@ -286,7 +311,7 @@ export async function triage(incident, options) {
   // The model's prose against the facts above: a deterministic read, no call.
   // The key is only set when something was found, so a clean report is unchanged.
   if (model.used) {
-    const contradictions = auditModelGrounding({
+    const contradictions = auditModelGroundingFindings({
       clusterRead,
       playbook,
       observed,
@@ -301,8 +326,14 @@ export async function triage(incident, options) {
       activeDecisions: report.activeDecisions,
       pastIncidents: report.pastIncidents,
       verifier: report.verifier,
-    }, shownModelText(model));
-    if (contradictions.length > 0) report.modelContradictions = contradictions;
+      // Check E: the Kafka line comes from an explicit version on the incident,
+      // or from one distinct version in the observed Kafka lines.
+      ...(typeof incident.kafkaVersion === "string" ? { kafkaVersion: incident.kafkaVersion } : {}),
+    }, shownModelText(model), { catalogue: options.kafkaCatalogue === undefined ? loadKafkaCatalogue() : options.kafkaCatalogue });
+    if (contradictions.length > 0) {
+      report.modelContradictions = contradictions.map((item) => item.sentence);
+      report.modelContradictionCodes = contradictions.map((item) => item.code);
+    }
   }
   report.markdown = renderReport(report);
   return report;

@@ -54,7 +54,8 @@ import {
   requireDreamEnv,
   runDreamConsolidation,
 } from "./memory-dream.mjs";
-import { appendSessionTrace, resolveMemoryDir } from "./memory-traces.mjs";
+import { appendEvalTrace, appendSessionTrace, resolveMemoryDir } from "./memory-traces.mjs";
+import { diagnoseEvalEntry, optionsEvalEntry, reportEvalEntries, reportSurface } from "./eval-telemetry.mjs";
 import { optionEvalFields, recordOptionEval } from "./option-eval-trace.mjs";
 import { exportBrief } from "./briefs.mjs";
 import { JOURNAL_ALL_PROMPT, JOURNAL_ENVIRONMENT_PROMPT, loadJournalConfig, writeJournalDay } from "./journal.mjs";
@@ -199,6 +200,19 @@ async function traceCli(flags, entry, when = new Date()) {
     }, now);
   } catch {
     // A trace is hindsight material. Losing one changes nothing else.
+  }
+}
+
+// One eval row (counts and closed words only, see memory-traces.mjs) next to
+// the traces. Never fails the command and says nothing. KAFKA_SRE_TRACES=0
+// turns it off with the traces.
+async function recordEval(flags, entry, when = new Date()) {
+  if (process.env.KAFKA_SRE_TRACES === "0") return;
+  try {
+    const now = Number.isNaN(when.getTime()) ? new Date() : when;
+    await appendEvalTrace(memoryDir(flags), entry, now);
+  } catch {
+    // Telemetry. Losing a row changes nothing else.
   }
 }
 
@@ -528,6 +542,10 @@ async function runIncident(incident, flags, deliverTargets, extra = {}) {
     verifier: report.verification,
   });
   await audit(flags, reportAudit(incident, report, flags));
+  const evalWhen = flags.now ? new Date(flags.now) : new Date();
+  for (const entry of reportEvalEntries(report, { surface: reportSurface(flags.memoryKind, report), incidentText: incident.text })) {
+    await recordEval(flags, entry, evalWhen);
+  }
   return report;
 }
 
@@ -1085,6 +1103,7 @@ async function runOptions(flags, positionals) {
   }
   // The card is out. What was shown is recorded for hindsight, and nobody chose anything here.
   if (memory) {
+    await recordEval({ ...flags, memory }, optionsEvalEntry(result, { model: scorerOptions.model }), now);
     const join = joinInput(flags);
     await recordOptionEval({
       actionDir: memory,
@@ -1783,6 +1802,9 @@ Real routes stay in config/clusters.json and config/schedules.json.
       correlationId: flags["correlation-id"],
       remember: (fields) => remember(flags, fields),
     });
+    // Only a run that executed a plan adds an eval row. A dry run, or a run
+    // with no plan, ran nothing and writes nothing.
+    if (run.result) await recordEval(flags, diagnoseEvalEntry(run.summary));
     process.exitCode = run.exitCode;
     return;
   }

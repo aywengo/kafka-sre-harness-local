@@ -420,6 +420,25 @@ export function scrubClaims(text) {
   return again === bare ? out : again;
 }
 
+// The stamps and "safe to run" claims only, without the Risk and Solves scores.
+function scrubStampsOnce(text) {
+  return scrubSafeClaims(text
+    .replace(CHECKED_STAMP_WHOLE, "Not checked by the verifier.")
+    .replace(new RegExp(VERDICT_PASS, "gi"), "Verdict not checked"));
+}
+
+// Which kinds of claim scrubClaims would rewrite in the text, apart: a forged
+// verifier stamp or "safe to run" claim (stamps), and a Risk or Solves score
+// the model wrote itself (scores). Counts for eval telemetry; no text.
+export function forgedClaimKinds(text) {
+  const source = String(text ?? "");
+  const bare = source.replace(ZERO_WIDTH, "");
+  return {
+    stamps: scrubStampsOnce(source) !== source || scrubStampsOnce(bare) !== bare,
+    scores: scrubOptionScores(source) !== source || scrubOptionScores(bare) !== bare,
+  };
+}
+
 // True when the text holds a claim scrubClaims would rewrite: a forged verifier
 // stamp, "Verdict pass", a "safe to run" claim, or a forged Risk or Solves
 // stamp. Text that was already scrubbed ("Not checked by the verifier.",
