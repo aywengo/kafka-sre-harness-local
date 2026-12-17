@@ -529,7 +529,10 @@ function podIndex(params) {
 // read is of cert-manager Certificate resources, never of the Secret that holds
 // the key. covers says what the read shows. params are the parameters a
 // collector takes and requiredParams the ones it cannot run without: a missing
-// one is never made up, and the collector is skipped. A read that answers is
+// one is never made up, and the collector is skipped. The six collectors added
+// after broker health, storage and ownership also need the environment's Kafka
+// name: without it their read would take in every Kafka of the namespace, so
+// they build nothing. A read that answers is
 // not yet an observation: verifyCollectorReceipt says whether what came back
 // holds the telemetry the collector stands for. A collector that is not here
 // is returned as unmapped, with its abstention line.
@@ -558,32 +561,40 @@ export const ONTOLOGY_COLLECTOR_COMMANDS = Object.freeze({
     covers: "KafkaTopic resources of the cluster: replication, in-sync replica and under-replicated partition status, when the resource carries it.",
     params: Object.freeze(["topic"]),
     requiredParams: Object.freeze([]),
-    command: (scope, params = {}) => `kubectl --context ${scope.kubeContext} -n ${scope.namespace} get kafkatopics -l ${selector(scope)}${params?.topic ? ` --field-selector metadata.name=${params.topic}` : ""} -o json`,
+    command: (scope, params = {}) => (scope?.kafka
+      ? `kubectl --context ${scope.kubeContext} -n ${scope.namespace} get kafkatopics -l ${selector(scope)}${params?.topic ? ` --field-selector metadata.name=${params.topic}` : ""} -o json`
+      : null),
   }),
   "ksre:collector/inspect-tls-cert-metadata": Object.freeze({
     covers: "cert-manager Certificate metadata: expiry, issuer, names and renewal. No Secret and no key material is read.",
     params: Object.freeze([]),
     requiredParams: Object.freeze([]),
     allows_secrets: false,
-    command: (scope) => `kubectl --context ${scope.kubeContext} -n ${scope.namespace} get certificates -l ${selector(scope)} -o json`,
+    command: (scope) => (scope?.kafka
+      ? `kubectl --context ${scope.kubeContext} -n ${scope.namespace} get certificates -l ${selector(scope)} -o json`
+      : null),
   }),
   "ksre:collector/inspect-argocd-sync-drift": Object.freeze({
     covers: "Argo CD Application sync status, synced revision and source binding. No repository credential is read.",
     params: Object.freeze([]),
     requiredParams: Object.freeze([]),
-    command: (scope) => `kubectl --context ${scope.kubeContext} -n ${scope.namespace} get applications.argoproj.io -l ${selector(scope)} -o json`,
+    command: (scope) => (scope?.kafka
+      ? `kubectl --context ${scope.kubeContext} -n ${scope.namespace} get applications.argoproj.io -l ${selector(scope)} -o json`
+      : null),
   }),
   "ksre:collector/inspect-cfs-cpu-throttling": Object.freeze({
     covers: "Broker pods with their CFS throttled-period counters, when the pod carries them. CPU use alone is not throttling.",
     params: Object.freeze(["broker_id"]),
     requiredParams: Object.freeze([]),
-    command: (scope, params = {}) => `kubectl --context ${scope.kubeContext} -n ${scope.namespace} get pods -l ${selector(scope)},strimzi.io/broker-role=true${podIndex(params)} -o json`,
+    command: (scope, params = {}) => (scope?.kafka
+      ? `kubectl --context ${scope.kubeContext} -n ${scope.namespace} get pods -l ${selector(scope)},strimzi.io/broker-role=true${podIndex(params)} -o json`
+      : null),
   }),
   "ksre:collector/inspect-consumer-group-state": Object.freeze({
     covers: "One consumer group's state and lag, from the cluster's KafkaConsumerGroup resource. No offset is reset and no Kafka client is run.",
     params: Object.freeze(["group_id"]),
     requiredParams: Object.freeze(["group_id"]),
-    command: (scope, params = {}) => (params?.group_id
+    command: (scope, params = {}) => (scope?.kafka && params?.group_id
       ? `kubectl --context ${scope.kubeContext} -n ${scope.namespace} get kafkaconsumergroups -l ${selector(scope)} --field-selector metadata.name=${params.group_id} -o json`
       : null),
   }),
@@ -592,13 +603,13 @@ export const ONTOLOGY_COLLECTOR_COMMANDS = Object.freeze({
     covers: "One subject's compatibility level and registered version numbers, from the environment's Schema Registry. No schema body and no message is read.",
     params: Object.freeze(["subject"]),
     requiredParams: Object.freeze(["subject"]),
-    tool: (scope, params = {}) => (params?.subject
+    tool: (scope, params = {}) => (scope?.kafka && params?.subject
       ? {
         name: SCHEMA_COMPATIBILITY_TOOL,
         arguments: {
           ...(scope.clusterName ? { cluster: scope.clusterName } : {}),
           namespace: scope.namespace,
-          ...(scope.kafka ? { kafka: scope.kafka } : {}),
+          kafka: scope.kafka,
           subject: params.subject,
         },
       }
@@ -745,9 +756,11 @@ function contactOf(reply) {
 const PARAMETER_FLAGS = Object.freeze({ group_id: "--group", topic: "--topic", broker_id: "--broker-id", subject: "--subject" });
 
 function skippedReason(skipped) {
-  const parts = skipped.map((item) => (item.reason === "unconfigured-registry"
-    ? `${item.collector} needs the environment's schemaRegistryUrl, which is not set`
-    : `${item.collector} needs ${PARAMETER_FLAGS[item.parameter] ?? item.parameter}, which was not given`));
+  const parts = skipped.map((item) => {
+    if (item.reason === "unconfigured-registry") return `${item.collector} needs the environment's schemaRegistryUrl, which is not set`;
+    if (item.reason === "unconfigured-kafka") return `${item.collector} needs the environment's kafka name, which is not set, so its read cannot be told apart from another Kafka in the namespace`;
+    return `${item.collector} needs ${PARAMETER_FLAGS[item.parameter] ?? item.parameter}, which was not given`;
+  });
   return `No collector of the plan could run: ${parts.join("; ")}. Nothing was made up in its place.`;
 }
 
@@ -800,6 +813,13 @@ export async function buildOntologyDiagnosticPlan({ symptom, environment, parame
     }
     if (collector === SCHEMA_COLLECTOR && !scope.schemaRegistryUrl) {
       skipped.push({ collector, reason: "unconfigured-registry", parameter: "schemaRegistryUrl" });
+      abstain(collector);
+      continue;
+    }
+    // Without the Kafka name, a read of one of the six newer collectors would
+    // cover every Kafka in the namespace, and nothing in it could be bound to one.
+    if (!LEGACY_COLLECTORS.has(collector) && !scope.kafka) {
+      skipped.push({ collector, reason: "unconfigured-kafka", parameter: "kafka" });
       abstain(collector);
       continue;
     }
@@ -891,7 +911,7 @@ function sameTarget(record, scope) {
     if (namespace !== undefined && namespace !== scope.namespace) return false;
   }
   if (scope.kafka) {
-    for (const kafka of [text(record.metadata?.labels?.[CLUSTER_LABEL]), text(record.kafka), record.kind === "Kafka" ? recordName(record) : undefined]) {
+    for (const kafka of [text(record.metadata?.labels?.[CLUSTER_LABEL]), text(record.metadata?.annotations?.[CLUSTER_LABEL]), text(record.kafka), record.kind === "Kafka" ? recordName(record) : undefined]) {
       if (kafka !== undefined && kafka !== scope.kafka) return false;
     }
   }
@@ -900,13 +920,19 @@ function sameTarget(record, scope) {
   return true;
 }
 
-// True when the record says it is in the scope's namespace and, when the
-// scope names a Kafka cluster, says it belongs to that one.
+// True when the record says it is in the scope's namespace and says, in a
+// cluster label, a kafka field or a cluster annotation, that it belongs to the
+// scope's Kafka. A scope with no Kafka name binds nothing. The record's own
+// name counts only for a Kafka resource: a Certificate or an Application that
+// happens to be called what the Kafka is called says nothing about whose it is.
 function boundTo(record, scope) {
+  if (typeof scope.kafka !== "string" || scope.kafka === "") return false;
   if (recordNamespace(record) !== scope.namespace) return false;
-  if (!scope.kafka) return true;
+  const destination = text(record.spec?.destination?.namespace);
+  if (record.kind === "Application" && destination !== undefined && destination !== scope.namespace) return false;
+  if (recordKafka(record) === scope.kafka) return true;
   const annotations = plain(record.metadata?.annotations) ? record.metadata.annotations : {};
-  return recordKafka(record) === scope.kafka || recordName(record) === scope.kafka || annotations[CLUSTER_LABEL] === scope.kafka;
+  return record.metadata?.labels?.[CLUSTER_LABEL] === undefined && annotations[CLUSTER_LABEL] === scope.kafka;
 }
 
 function count(value) {
@@ -942,9 +968,9 @@ function hasIsrStatus(record, topic) {
     const partitions = holder.partitions;
     if (Array.isArray(partitions) && partitions.length > 0 && partitions.every((item) => plain(item) && wholeList(item.isr) && wholeList(item.replicas) && item.replicas.length > 0)) return true;
   }
-  if (record.kind !== "KafkaTopic" || !plain(record.status)) return false;
-  if (Number.isInteger(status.replicas) && status.replicas >= 1 && Number.isInteger(status.partitions) && status.partitions >= 1) return true;
-  return Array.isArray(status.conditions) && status.conditions.some((item) => plain(item) && item.type === "Ready" && (item.status === "True" || item.status === "False"));
+  // A Ready condition, a replica count and a partition count say the topic
+  // exists and how it was asked for. None of them is in-sync replica telemetry.
+  return false;
 }
 
 function hasGroupState(record, groupId) {
@@ -1012,7 +1038,7 @@ function hasCfsThrottling(record, brokerId) {
 function hasSubjectCompatibility(payload, scope, subject) {
   if (subject === undefined || payload.kind !== "SchemaSubjectCompatibility" || payload.subject !== subject) return false;
   if (payload.namespace !== scope.namespace) return false;
-  if (scope.kafka && payload.kafka !== scope.kafka) return false;
+  if (!scope.kafka || payload.kafka !== scope.kafka) return false;
   if (scope.clusterName && payload.cluster !== scope.clusterName) return false;
   if (typeof payload.compatibilityLevel !== "string" || !COMPATIBILITY_LEVELS.has(payload.compatibilityLevel)) return false;
   const versions = payload.versions;
@@ -1036,22 +1062,26 @@ function podNames(stdout) {
 // The three collectors the harness has always read (broker health, storage,
 // ownership) stay as they were: their text or JSON counts unless one of those
 // refusals holds. Each of the other six has to hold, in JSON, at least one
-// record bound to the scope with that collector's own telemetry: a replication
-// status, a group state with its lag, a sync status with its revision and
+// record bound to the scope's namespace and Kafka name with that collector's
+// own telemetry: an in-sync replica, under-replication or ISR-change value
+// (a Ready condition or a replica count is not one), a group state with its lag, a sync status with its revision and
 // source, a certificate expiry with its issuer, a CFS throttled-period
 // counter, or a compatibility level with at least one registered version. So
 // CPU use alone is not CFS throttling, and a compatibility mode with no
 // registered schema is not schema evidence. scope is what environmentScope
 // returns; with none, only the three older collectors can count. The receipt
-// is the scrubbed one, so for these six a redaction mark in it also means no
-// credit: a Certificate whose spec sets privateKey options is one such read.
+// is the scrubbed one, so for these six a redaction mark in it, on stdout or
+// on stderr, also means no credit: a Certificate whose spec sets privateKey
+// options is one such read. A private key marker on either stream means no
+// credit for any collector.
 // Never throws.
 export function verifyCollectorReceipt(collector, receipt, scope, params = {}) {
   try {
     if (typeof collector !== "string" || !Object.hasOwn(ONTOLOGY_COLLECTOR_COMMANDS, collector)) return false;
     if (!plain(receipt) || receipt.return_code !== 0 || receipt.failureClass) return false;
     const stdout = typeof receipt.stdout === "string" ? receipt.stdout : "";
-    if (PRIVATE_KEY.test(stdout)) return false;
+    const stderr = typeof receipt.stderr === "string" ? receipt.stderr : "";
+    if (PRIVATE_KEY.test(stdout) || PRIVATE_KEY.test(stderr)) return false;
     const checked = validateCollectorParams(params, ONTOLOGY_COLLECTOR_COMMANDS[collector].params);
     if (!checked.ok) return false;
     const given = checked.params;
@@ -1072,8 +1102,11 @@ export function verifyCollectorReceipt(collector, receipt, scope, params = {}) {
     }
 
     // A receipt is scrubbed before it is kept, so key material a read returned
-    // is a redaction mark by now. A read with one is not counted as telemetry.
-    if (!payload || !bound || stdout.includes(REDACTED)) return false;
+    // is a redaction mark by now, on stdout or on stderr. A read with one is
+    // not counted as telemetry. Neither is a read for a scope with no Kafka
+    // name: nothing in it can be bound to one Kafka of the namespace.
+    if (!payload || !bound || typeof bound.kafka !== "string" || bound.kafka === "") return false;
+    if (stdout.includes(REDACTED) || stderr.includes(REDACTED)) return false;
     if (collector === SCHEMA_COLLECTOR) return hasSubjectCompatibility(payload, bound, given.subject);
     const mine = records.filter((record) => boundTo(record, bound));
     switch (collector) {

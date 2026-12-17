@@ -20,7 +20,7 @@ import {
   selectDiagnosePlan,
   summarizeDiagnoseResult,
 } from "../src/diagnose.mjs";
-import { ONTOLOGY_COLLECTOR_COMMANDS, SUBSTITUTION_SCHEMA, receiptHash, validateDiagnosticPlan } from "../src/diagnostic-plan.mjs";
+import { ONTOLOGY_COLLECTOR_COMMANDS, SUBSTITUTION_SCHEMA, collectorAction, collectorParams, receiptHash, validateDiagnosticPlan } from "../src/diagnostic-plan.mjs";
 import { listEnvironments } from "../src/environments.mjs";
 import { LoopBusyError } from "../src/lock.mjs";
 import { readSessionTraces } from "../src/memory-traces.mjs";
@@ -272,7 +272,17 @@ test("the ontology map holds all nine collectors in a fixed order: eight kubectl
   assert.match(ONTOLOGY_COLLECTOR_COMMANDS[OWNERSHIP].covers, /ownerReferences/);
   assert.equal(ONTOLOGY_COLLECTOR_COMMANDS[BROKER].command(named, { broker_id: 0 }), `${BASE} get pods -l strimzi.io/cluster=lab,apps.kubernetes.io/pod-index=0 -o wide`);
   assert.equal(ONTOLOGY_COLLECTOR_COMMANDS[ISR].command(named), `${BASE} get kafkatopics -l strimzi.io/cluster=lab -o json`);
-  assert.equal(ONTOLOGY_COLLECTOR_COMMANDS[ISR].command(unnamed, { topic: "orders" }), `${BASE} get kafkatopics -l strimzi.io/kind=Kafka --field-selector metadata.name=orders -o json`);
+  assert.equal(ONTOLOGY_COLLECTOR_COMMANDS[ISR].command(named, { topic: "orders" }), `${BASE} get kafkatopics -l strimzi.io/cluster=lab --field-selector metadata.name=orders -o json`);
+  // The six newer collectors build nothing for an environment with no Kafka name: a read of
+  // every Kafka in the namespace could not be bound to one. The three older ones stay as they were.
+  for (const id of [ISR, TLS, ARGOCD, CFS, GROUP]) {
+    assert.equal(ONTOLOGY_COLLECTOR_COMMANDS[id].command(unnamed, ALL_PARAMS), null, id);
+    assert.equal(collectorAction(id, unnamed, collectorParams(id, ALL_PARAMS)), null, id);
+  }
+  assert.equal(ONTOLOGY_COLLECTOR_COMMANDS[SCHEMA].tool(unnamed, { subject: "orders-value" }), null);
+  assert.equal(collectorAction(SCHEMA, unnamed, { subject: "orders-value" }), null);
+  assert.equal(ONTOLOGY_COLLECTOR_COMMANDS[BROKER].command(unnamed), `${BASE} get pods -l strimzi.io/kind=Kafka -o wide`);
+  assert.equal(ONTOLOGY_COLLECTOR_COMMANDS[STORAGE].command(unnamed), `${BASE} get pvc -l strimzi.io/kind=Kafka`);
   assert.equal(ONTOLOGY_COLLECTOR_COMMANDS[TLS].command(named), `${BASE} get certificates -l strimzi.io/cluster=lab -o json`);
   assert.equal(ONTOLOGY_COLLECTOR_COMMANDS[TLS].allows_secrets, false);
   assert.equal(ONTOLOGY_COLLECTOR_COMMANDS[ARGOCD].command(named), `${BASE} get applications.argoproj.io -l strimzi.io/cluster=lab -o json`);
@@ -289,9 +299,9 @@ test("the ontology map holds all nine collectors in a fixed order: eight kubectl
     name: "mcp__schema-registry__get_subject_compatibility",
     arguments: { cluster: "lab", namespace: "kafka", kafka: "lab", subject: "orders-value" },
   });
-  assert.deepEqual(ONTOLOGY_COLLECTOR_COMMANDS[SCHEMA].tool(unnamed, { subject: "orders-value" }).arguments, { namespace: "kafka", subject: "orders-value" });
+  const older = new Set([BROKER, STORAGE, OWNERSHIP]);
   for (const id of Object.keys(ONTOLOGY_COLLECTOR_COMMANDS)) {
-    for (const scope of [named, unnamed]) {
+    for (const scope of older.has(id) ? [named, unnamed] : [named]) {
       for (const params of [ALL_PARAMS, { group_id: "g", subject: "s" }]) {
         const entry = ONTOLOGY_COLLECTOR_COMMANDS[id];
         const node = entry.kind === "tool" ? { tool: entry.tool(scope, params) } : { command: entry.command(scope, params) };
@@ -1292,6 +1302,11 @@ test("the pinned verifier passes every mapped collector command, and a live run 
       if (ONTOLOGY_COLLECTOR_COMMANDS[id].kind === "tool") continue;
       for (const kafka of ["lab", ""]) {
         const command = ONTOLOGY_COLLECTOR_COMMANDS[id].command({ kubeContext: "ctx-diagnose-lab", namespace: "kafka", kafka }, ALL_PARAMS);
+        // Only the three older collectors have a read for an environment with no Kafka name.
+        if (kafka === "" && ![BROKER, STORAGE, OWNERSHIP].includes(id)) {
+          assert.equal(command, null, id);
+          continue;
+        }
         const review = await verifyGatedCommand(command, { gateContext: "tool-execution", baseUrl: service.url, timeoutMs: 20000 });
         assert.deepEqual([review.checked, review.sent, review.execute, review.verdict], [true, true, true, "pass"], `${command}\n${service.stderr().slice(-2000)}`);
       }

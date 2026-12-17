@@ -48,6 +48,9 @@ const CFS = "ksre:collector/inspect-cfs-cpu-throttling";
 const GROUP = "ksre:collector/inspect-consumer-group-state";
 const SCHEMA = "ksre:collector/inspect-schema-compatibility";
 const ALL = [BROKER, STORAGE, OWNERSHIP, ISR, TLS, ARGOCD, CFS, GROUP, SCHEMA];
+// The three the harness read before, and the six it reads now.
+const OLDER = [BROKER, STORAGE, OWNERSHIP];
+const NEWER = [ISR, TLS, ARGOCD, CFS, GROUP, SCHEMA];
 
 const URP = "ksre:symptom/urp-spike";
 const LAG = "ksre:symptom/consumer-lag-spike";
@@ -309,13 +312,14 @@ async function options(symptom, extra = []) {
 
 // runDiagnose in this process. The commands are checked by the real pinned
 // verifier and answered from `reads`, by the kubectl resource they name.
-async function inProcess({ cluster = "lab", symptom, flags = {}, reads = GOOD_READS, verifierUrl, fetchImpl, runTool, env = {} }) {
+// stderrs says what a read wrote to stderr beside its answer, by the same name.
+async function inProcess({ cluster = "lab", symptom, flags = {}, reads = GOOD_READS, stderrs = {}, config = CONFIG, verifierUrl, fetchImpl, runTool, env = {} }) {
   let printed = "";
   const calls = [];
   const auditDir = path.join(await mkdtemp(path.join(tmpdir(), "kafka-sre-wave3-audit-")), "audit");
   const run = await runDiagnose({
     args: diagnoseArgs({ cluster, symptom: [symptom], json: true, ...flags }),
-    config: CONFIG,
+    config,
     runbookFolders: [],
     env,
     auditDir,
@@ -326,7 +330,7 @@ async function inProcess({ cluster = "lab", symptom, flags = {}, reads = GOOD_RE
       calls.push(line);
       ALL_KUBECTL.push(line);
       const name = resourceOf(line);
-      return { return_code: 0, stdout: Object.hasOwn(reads, name) ? reads[name] : '{"apiVersion":"v1","kind":"List","items":[]}', stderr: "" };
+      return { return_code: 0, stdout: Object.hasOwn(reads, name) ? reads[name] : '{"apiVersion":"v1","kind":"List","items":[]}', stderr: Object.hasOwn(stderrs, name) ? stderrs[name] : "" };
     },
     ...(fetchImpl ? { fetchImpl } : {}),
     ...(runTool ? { runTool } : {}),
@@ -334,18 +338,23 @@ async function inProcess({ cluster = "lab", symptom, flags = {}, reads = GOOD_RE
   return { run, body: JSON.parse(printed), printed, calls };
 }
 
-async function evidence(value, cluster = "lab") {
-  const environment = listEnvironments(CONFIG).find((item) => item.name === cluster);
+async function evidence(value, cluster = "lab", config = CONFIG) {
+  const environment = listEnvironments(config).find((item) => item.name === cluster);
   return (await readDiagnoseEvidence(await put(value, "diagnose"), { cluster, namespace: "kafka", environment })).observedCollectors;
 }
 
 // A diagnose file with the output of some receipts replaced, and every hash
 // and every link of the chain worked out again, as whoever changed it would.
+// An edit is the new stdout, or { stdout, stderr } with either one.
 function forged(body, edits) {
   const out = structuredClone(body);
   let previous = null;
   for (const item of out.receipts) {
-    if (Object.hasOwn(edits, item.nodeId)) item.receipt.stdout = edits[item.nodeId];
+    if (Object.hasOwn(edits, item.nodeId)) {
+      const edit = edits[item.nodeId];
+      if (typeof edit === "string") item.receipt.stdout = edit;
+      else Object.assign(item.receipt, edit);
+    }
     item.receiptHash = receiptHash(item.receipt);
     item.predecessor_receipt_hash = previous;
     previous = item.receiptHash;
@@ -406,6 +415,13 @@ test("all nine collectors are mapped: eight kubectl gets the gate and the pinned
     for (const params of paramSets) {
       for (const id of ALL.filter((item) => item !== SCHEMA)) {
         const command = ONTOLOGY_COLLECTOR_COMMANDS[id].command(scope, params);
+        // With no Kafka name only the three older collectors have a read. The newer
+        // ones would read every Kafka of the namespace, so they build nothing.
+        if (kafka === "" && !OLDER.includes(id)) {
+          assert.equal(command, null, id);
+          assert.equal(collectorAction(id, scope, params), null, id);
+          continue;
+        }
         assert.match(command, /^kubectl --context ctx-wave3-lab -n kafka get /, command);
         assert.doesNotMatch(command, /secret/i, command);
         assert.doesNotMatch(command, /\b(?:exec|cp|attach|port-forward|debug|run|apply|delete|patch)\b/, command);
@@ -420,7 +436,7 @@ test("all nine collectors are mapped: eight kubectl gets the gate and the pinned
       }
     }
   }
-  // 8 collectors, with and without a Kafka name, and the three that take an optional parameter in three forms.
+  // 8 collectors with a Kafka name and 3 without one, and the three that take an optional parameter in three forms.
   assert.equal(seen.size >= 20, true, String(seen.size));
 
   // The registry read is a tool call: the write gate answers read and allow for every environment, and a plan holds it.
@@ -428,8 +444,13 @@ test("all nine collectors are mapped: eight kubectl gets the gate and the pinned
   for (const environment of environments) {
     const scope = environmentScope(environment);
     const tool = ONTOLOGY_COLLECTOR_COMMANDS[SCHEMA].tool(scope, { subject: "orders-value" });
+    if (!environment.kafka) {
+      assert.equal(tool, null, `${environment.name} names no Kafka, so there is no registry read to bind to one`);
+      assert.equal(collectorAction(SCHEMA, scope, { subject: "orders-value" }), null);
+      continue;
+    }
     assert.equal(tool.name, SCHEMA_COMPATIBILITY_TOOL);
-    assert.deepEqual(tool.arguments, { cluster: environment.name, namespace: "kafka", ...(environment.kafka ? { kafka: environment.kafka } : {}), subject: "orders-value" });
+    assert.deepEqual(tool.arguments, { cluster: environment.name, namespace: "kafka", kafka: environment.kafka, subject: "orders-value" });
     const gate = enforceTool(tool.name, environments, { now: new Date(), arguments: tool.arguments });
     assert.deepEqual([gate.actionClass, gate.action], ["read", "allow"], environment.name);
     assert.equal(validateDiagnosticPlan({ nodes: [{ id: "inspect-schema-compatibility", after: null, tool }] }).ok, true);
@@ -449,7 +470,7 @@ test("every recorded fixture comes through the scrubber unchanged and counts for
   const scope = LAB_SCOPE();
   assert.equal(verifyCollectorReceipt(ISR, ok(recorded["kafkatopics.json"]), scope, {}), true);
   assert.equal(verifyCollectorReceipt(ISR, ok(recorded["kafkatopics.json"]), scope, { topic: "orders" }), true);
-  assert.equal(verifyCollectorReceipt(ISR, ok(recorded["kafkatopics.json"]), scope, { topic: "payments" }), true, "a Strimzi KafkaTopic with a Ready condition");
+  assert.equal(verifyCollectorReceipt(ISR, ok(recorded["kafkatopics.json"]), scope, { topic: "payments" }), false, "a Strimzi KafkaTopic with a Ready condition and no in-sync replica telemetry");
   assert.equal(verifyCollectorReceipt(GROUP, ok(recorded["kafkaconsumergroups.json"]), scope, { group_id: "orders-consumer" }), true);
   assert.equal(verifyCollectorReceipt(TLS, ok(recorded["certificates.json"]), scope, {}), true);
   assert.equal(verifyCollectorReceipt(ARGOCD, ok(recorded["applications.json"]), scope, {}), true);
@@ -460,8 +481,15 @@ test("every recorded fixture comes through the scrubber unchanged and counts for
   assert.equal(verifyCollectorReceipt(BROKER, ok(recorded["pods-wide.txt"]), scope, { broker_id: 2 }), true);
   assert.equal(verifyCollectorReceipt(STORAGE, ok(recorded["pvc.txt"]), scope, {}), true);
   assert.equal(verifyCollectorReceipt(OWNERSHIP, ok(KAFKA_CR), scope, {}), true);
-  // The same reads count for an environment that names no Kafka cluster.
-  assert.equal(verifyCollectorReceipt(ISR, ok(recorded["kafkatopics.json"]), environmentScope(BARE), {}), true);
+  // An environment that names no Kafka cluster binds none of the six newer reads.
+  const own = { [ISR]: [recorded["kafkatopics.json"], {}], [TLS]: [recorded["certificates.json"], {}], [ARGOCD]: [recorded["applications.json"], {}], [CFS]: [recorded["pods-cfs.json"], {}], [GROUP]: [recorded["kafkaconsumergroups.json"], { group_id: "orders-consumer" }], [SCHEMA]: [SCHEMA_PAYLOAD(), { subject: "orders-value" }] };
+  for (const [id, [stdout, params]] of Object.entries(own)) {
+    assert.equal(verifyCollectorReceipt(id, ok(stdout), scope, params), true, id);
+    assert.equal(verifyCollectorReceipt(id, ok(stdout), environmentScope(BARE), params), false, `${id} for an environment with no Kafka name`);
+    assert.equal(verifyCollectorReceipt(id, ok(stdout), { ...scope, kafka: "" }, params), false, `${id} for a scope with an empty Kafka name`);
+    assert.equal(verifyCollectorReceipt(id, ok(stdout), { ...scope, kafka: undefined }, params), false, `${id} for a scope with no Kafka name`);
+  }
+  assert.equal(verifyCollectorReceipt(SCHEMA, ok(SCHEMA_PAYLOAD({ kafka: undefined, cluster: "bare" })), environmentScope(BARE), { subject: "orders-value" }), false);
 
   // The three older collectors keep what they always took: text, an empty list, an empty object, no scope at all.
   for (const stdout of ["", "ok\n", "{}\n", '{"apiVersion":"v1","kind":"List","items":[]}', "x".repeat(4000)]) {
@@ -1152,6 +1180,308 @@ test("a read about another namespace, another cluster or another group, topic or
   assert.equal(leaked.printed.includes("PRIVATE KEY"), false);
   assert.match(leaked.body.receipts[0].receipt.stdout, /\[redacted\]/);
   assert.equal(verifyCollectorReceipt(BROKER, ok(podList((value) => { value.items[0].metadata.labels["apps.kubernetes.io/pod-index"] = "2"; })), scope, { broker_id: 2 }), true, "a pod list with broker 2");
+});
+
+// ---- 3b. telemetry, binding and stderr --------------------------------------------------------------
+
+// The six newer collectors in one plan, each with the read that answers it.
+const NEWER_READS = [
+  { collector: ISR, nodeId: "inspect-isr-status", read: "kafkatopics", good: () => recorded["kafkatopics.json"] },
+  { collector: GROUP, nodeId: "inspect-consumer-group-state", read: "kafkaconsumergroups", good: () => recorded["kafkaconsumergroups.json"] },
+  { collector: TLS, nodeId: "inspect-tls-cert-metadata", read: "certificates", good: () => recorded["certificates.json"] },
+  { collector: ARGOCD, nodeId: "inspect-argocd-sync-drift", read: "applications", good: () => recorded["applications.json"] },
+  { collector: CFS, nodeId: "inspect-cfs-cpu-throttling", read: "pods-cfs", good: () => recorded["pods-cfs.json"] },
+];
+const NEWER_PARAMS = { [GROUP]: { group_id: "orders-consumer" }, [SCHEMA]: { subject: "orders-value" } };
+
+test("a Ready KafkaTopic with replica and partition counts and no in-sync replica telemetry credits nothing", { timeout: 600000 }, async () => {
+  const scope = LAB_SCOPE();
+  const topics = recorded["kafkatopics.json"];
+  // The payments topic of the fixture: bound to the namespace and the cluster, Ready, and nothing about its ISR.
+  const readyOnly = (edit = () => {}) => edited(topics, (value) => {
+    value.items = value.items.filter((item) => item.metadata.name === "payments");
+    edit(value.items[0]);
+  });
+  const noTelemetry = {
+    "Ready=True alone": readyOnly(),
+    "Ready=True with replica and partition counts": readyOnly((item) => { item.status.replicas = 3; item.status.partitions = 1; }),
+    "Ready=False with replica and partition counts": readyOnly((item) => { item.status.conditions[0].status = "False"; item.status.replicas = 3; item.status.partitions = 1; }),
+    "counts on the record itself": readyOnly((item) => { item.replicas = 3; item.partitions = 1; }),
+    "a replication factor and a minimum ISR setting": readyOnly((item) => { item.status.replicationFactor = 3; item.spec.config = { "min.insync.replicas": "2" }; }),
+    "an empty in-sync replica list": readyOnly((item) => { item.status.inSyncReplicas = []; }),
+    "an under-replicated count as text": readyOnly((item) => { item.status.underReplicatedPartitions = "2"; }),
+    "a negative under-replicated count": readyOnly((item) => { item.status.underReplicatedPartitions = -1; }),
+    "partitions with replicas and no ISR": readyOnly((item) => { item.status.partitions = [{ partition: 0, leader: 0, replicas: [0, 1, 2] }]; }),
+    "partitions with an ISR and no replicas": readyOnly((item) => { item.status.partitions = [{ partition: 0, isr: [0], replicas: [] }]; }),
+    "one partition with its ISR and one without": readyOnly((item) => { item.status.partitions = [{ partition: 0, replicas: [0, 1], isr: [0, 1] }, { partition: 1, replicas: [1, 0] }]; }),
+    "both topics, Ready and nothing more": edited(topics, (value) => { for (const item of value.items) item.status = { conditions: [{ type: "Ready", status: "True" }], replicas: 3, partitions: 3 }; }),
+  };
+  const good = await inProcess({ symptom: URP });
+  assert.deepEqual(good.body.observedCollectors, [CFS, ISR]);
+  for (const [label, stdout] of Object.entries(noTelemetry)) {
+    assert.equal(verifyCollectorReceipt(ISR, ok(stdout), scope, {}), false, label);
+    assert.equal(verifyCollectorReceipt(ISR, ok(stdout), scope, { topic: "payments" }), false, label);
+    // Through diagnose: the read answers and exits 0, and the collector is not credited.
+    const { body } = await inProcess({ symptom: URP, reads: { ...GOOD_READS, kafkatopics: stdout } });
+    assert.deepEqual(body.receipts.map((item) => [item.nodeId, item.receipt.return_code]), [["inspect-cfs-cpu-throttling", 0], ["inspect-isr-status", 0]], label);
+    assert.deepEqual(body.observedCollectors, [CFS], label);
+    assert.equal(body.abstentions.length, 0, "the plan mapped it, so the abstention is the reader's to make from observedCollectors");
+    // Through the file: the run's own output, the same with the claim added, and a good file with the read swapped.
+    assert.deepEqual(await evidence(body), [CFS], label);
+    assert.deepEqual(await evidence({ ...body, observedCollectors: [CFS, ISR] }), [CFS], label);
+    assert.deepEqual(await evidence(forged(good.body, { "inspect-isr-status": stdout })), [CFS], label);
+  }
+  // The recorded read, asked for the topic that is Ready and nothing more.
+  const asked = await inProcess({ symptom: URP, flags: { topic: "payments" } });
+  assert.deepEqual(asked.body.observedCollectors, [CFS]);
+  assert.deepEqual(await evidence({ ...asked.body, observedCollectors: [CFS, ISR] }), [CFS]);
+
+  // Through the CLI and the real verifier, and on into triage and options: the abstention stays.
+  await stage({ ...GOOD_READS, kafkatopics: noTelemetry["Ready=True with replica and partition counts"] });
+  try {
+    const live = await diagnoseCli(["--cluster", "lab", "--symptom", URP]);
+    assert.equal(live.code, 0, live.stderr);
+    assert.deepEqual(JSON.parse(live.stdout).observedCollectors, [CFS]);
+    const file = await put(live.stdout, "ready-only");
+    assert.deepEqual(await evidence(live.stdout), [CFS]);
+    assert.deepEqual(abstained((await triage(URP, ["--diagnose-file", file])).stdout), [ISR]);
+    const scored = await options(URP, ["--diagnose-file", file]);
+    assert.deepEqual(scored.data.observed_collectors, [CFS]);
+    assert.equal(scored.data.options.find((entry) => entry.gate === "ask").solves_driver.startsWith(`Missing required read-only check(s): ${ISR}.`), true);
+  } finally {
+    await stage();
+  }
+
+  // Each explicit form of the telemetry counts, on the status or on the record.
+  const explicit = {
+    "an under-replicated count of zero": (item) => { item.status.underReplicatedPartitions = 0; },
+    "an ISR shrink rate": (item) => { item.status.isrShrinkRate = 0.5; },
+    "an in-sync replica count": (item) => { item.status.inSyncReplicas = 3; },
+    "an in-sync replica list": (item) => { item.status.inSyncReplicas = [0, 1, 2]; },
+    "partitions with replicas and an ISR": (item) => { item.status.partitions = [{ partition: 0, replicas: [0, 1, 2], isr: [0] }]; },
+    "partitions with an empty ISR": (item) => { item.status.partitions = [{ partition: 0, replicas: [0, 1, 2], isr: [] }]; },
+    "a count on the record": (item) => { item.underReplicatedPartitions = 1; },
+  };
+  for (const [label, edit] of Object.entries(explicit)) {
+    const stdout = readyOnly(edit);
+    assert.equal(verifyCollectorReceipt(ISR, ok(stdout), scope, { topic: "payments" }), true, label);
+    assert.deepEqual(await evidence(forged(good.body, { "inspect-isr-status": stdout })), [CFS, ISR], label);
+  }
+});
+
+test("a newer collector is bound to the environment's Kafka by name: no Kafka name, two Kafkas in one read, or a record that is only called the same, credit nothing", { timeout: 600000 }, async () => {
+  const scope = LAB_SCOPE();
+  // Two Kafka deployments, lab and payments, share the namespace kafka. This environment reads
+  // that namespace and names neither of them. It has a registry, so only the Kafka name is missing.
+  const SHARED = { environments: [{ name: "shared", trust: "read-only", kubeContext: "ctx-wave3-bare", namespace: "kafka", schemaRegistryUrl: registryUrl }] };
+  const WIDE = "kubectl --context ctx-wave3-bare -n kafka";
+  const unconfigured = (collector) => ({ collector, reason: "unconfigured-kafka", parameter: "kafka" });
+  const abstention = (collector) => `Insufficient live evidence ${DASH} run ${collector} first. Named by plan_diagnostics.`;
+  const every = (text, edit) => edited(text, (value) => { for (const item of value.items) edit(item); });
+
+  const all = await startFixture({ byTool: { plan_diagnostics: planScript(ALL) } });
+  const five = await startFixture({ byTool: { plan_diagnostics: planScript(NEWER_READS.map((item) => item.collector)) } });
+  try {
+    // (a) No Kafka name: the six newer collectors are skipped and keep their line. The three older ones read as before.
+    const asked = REGISTRY_REQUESTS.length;
+    const flags = { group: "orders-consumer", subject: "orders-value", topic: "orders" };
+    const counted = registryFetch();
+    const shared = await inProcess({ cluster: "shared", config: SHARED, symptom: URP, flags, verifierUrl: all.url, fetchImpl: counted.fetchImpl });
+    assert.deepEqual(shared.calls, [`${WIDE} get pods -l strimzi.io/kind=Kafka -o wide`, `${WIDE} get pvc -l strimzi.io/kind=Kafka`, `${WIDE} get kafka -o json`]);
+    assert.deepEqual(shared.body.mappedCollectors.map((item) => item.collector), OLDER);
+    assert.deepEqual(shared.body.skipped, [ISR, TLS, ARGOCD, CFS, GROUP, SCHEMA].map(unconfigured));
+    assert.deepEqual(shared.body.abstentions, [ISR, TLS, ARGOCD, CFS, GROUP, SCHEMA].map(abstention));
+    assert.deepEqual([shared.body.observedCollectors, shared.body.unmappedCollectors], [OLDER, []]);
+    assert.deepEqual([counted.log.length, REGISTRY_REQUESTS.length], [0, asked], "the registry was not asked");
+    assert.deepEqual(await evidence(shared.body, "shared", SHARED), OLDER);
+    assert.deepEqual(await evidence({ ...shared.body, observedCollectors: ALL }, "shared", SHARED), OLDER);
+    // A missing parameter and a missing registry are said first, as before.
+    const bare = await inProcess({ cluster: "bare", symptom: URP, flags: { subject: "orders-value" }, verifierUrl: all.url });
+    assert.deepEqual(bare.body.skipped, [unconfigured(ISR), unconfigured(TLS), unconfigured(ARGOCD), unconfigured(CFS), { collector: GROUP, reason: "missing-parameter", parameter: "group_id" }, { collector: SCHEMA, reason: "unconfigured-registry", parameter: "schemaRegistryUrl" }]);
+    assert.deepEqual(bare.body.observedCollectors, OLDER);
+
+    // With the real verifier, through the CLI: nothing of the plan can run, so there is no plan, no read and no file to hand on.
+    for (const [symptom, extra, collectors] of [[URP, [], [CFS, ISR]], [HANDSHAKE, [], [TLS]], [LAG, ["--group", "orders-consumer"], [GROUP]]]) {
+      for (const dryRun of [[], ["--dry-run"]]) {
+        const run = await diagnoseCli(["--cluster", "bare", "--symptom", symptom, ...extra, ...dryRun]);
+        assert.equal(run.code, 1, `${symptom}\n${run.stderr}`);
+        const body = JSON.parse(run.stdout);
+        assert.deepEqual([body.ok, body.plan, body.mappedCollectors, body.unmappedCollectors], [false, null, [], []], symptom);
+        assert.deepEqual(body.skipped, collectors.map(unconfigured), symptom);
+        assert.deepEqual(body.abstentions, collectors.map(abstention), symptom);
+        assert.match(body.reason, /needs the environment's kafka name, which is not set/, symptom);
+        assert.equal(Object.hasOwn(body, "receipts"), false, symptom);
+        assert.deepEqual(run.calls, [], symptom);
+        const file = await put(run.stdout, "no-kafka");
+        await assert.rejects(() => readDiagnoseEvidence(file, { cluster: "bare", namespace: "kafka", environment: BARE }), /Diagnose file has no receipts\.|A dry-run diagnose preview ran no commands/, symptom);
+      }
+    }
+    const text = await harness(["diagnose", "--cluster", "bare", "--symptom", HANDSHAKE, ...places(), "--dir", ctx.runbooks]);
+    assert.equal(text.code, 1);
+    assert.ok(text.stdout.includes(`\nSkipped collectors (not run)\n- unconfigured-kafka (kafka): ${TLS}`), text.stdout);
+    assert.ok(text.stdout.includes(`- Insufficient live evidence ${DASH} run ${TLS} first.`), text.stdout);
+
+    // Replay: a good run of the named environment, handed to the one with no Kafka name, credits no newer collector.
+    const good = await inProcess({ symptom: URP, flags: { group: "orders-consumer" }, verifierUrl: five.url });
+    const newer = NEWER_READS.map((item) => item.collector);
+    assert.deepEqual(good.body.observedCollectors, newer);
+    assert.deepEqual(await evidence(good.body), newer);
+    const relabelled = { ...structuredClone(good.body), cluster: "bare" };
+    assert.deepEqual(await evidence(relabelled, "bare"), []);
+    assert.deepEqual(await evidence({ ...structuredClone(good.body), cluster: "shared" }, "shared", SHARED), []);
+    // The same file, written as if the read of the whole namespace had been run for it, with every hash worked out again.
+    const widened = structuredClone(relabelled);
+    for (const item of widened.receipts) item.literal = item.literal.replace("ctx-wave3-lab", "ctx-wave3-bare").replace("strimzi.io/cluster=lab", "strimzi.io/kind=Kafka");
+    assert.deepEqual(await evidence(forged(widened, {}), "bare"), []);
+    const schemaRun = await inProcess({ symptom: SERIALIZATION, flags: { subject: "orders-value" }, fetchImpl: registryFetch().fetchImpl });
+    assert.deepEqual(schemaRun.body.observedCollectors, [SCHEMA]);
+    assert.deepEqual(await evidence({ ...structuredClone(schemaRun.body), cluster: "shared" }, "shared", SHARED), []);
+    const unnamedSchema = forged({ ...structuredClone(schemaRun.body), cluster: "shared" }, { "inspect-schema-compatibility": SCHEMA_PAYLOAD({ cluster: "shared", kafka: undefined }) });
+    unnamedSchema.receipts[0].literal = `${SCHEMA_COMPATIBILITY_TOOL} {"cluster":"shared","namespace":"kafka","subject":"orders-value"}`;
+    assert.deepEqual(await evidence(forged(unnamedSchema, {}), "shared", SHARED), []);
+
+    // (b) One read that returns records of both Kafkas of the namespace credits nothing, however the other one is named.
+    // 2. A record with no cluster label, annotation or kafka field that is only called what the Kafka is called credits nothing.
+    const second = (item, how) => {
+      const other = structuredClone(item);
+      other.metadata.name = `payments-${item.metadata.name}`;
+      if (how === "label") other.metadata.labels = { ...other.metadata.labels, "strimzi.io/cluster": "payments" };
+      if (how === "annotation") {
+        delete other.metadata.labels["strimzi.io/cluster"];
+        other.metadata.annotations = { ...(other.metadata.annotations ?? {}), "strimzi.io/cluster": "payments" };
+      }
+      if (how === "field") {
+        delete other.metadata.labels["strimzi.io/cluster"];
+        other.kafka = "payments";
+      }
+      return other;
+    };
+    const unlabelled = (item) => { delete item.metadata.labels["strimzi.io/cluster"]; };
+    for (const item of NEWER_READS) {
+      const text = item.good();
+      const params = NEWER_PARAMS[item.collector] ?? {};
+      const others = newer.filter((id) => id !== item.collector);
+      const bad = {
+        "lab and payments, by label": edited(text, (value) => { value.items.push(second(value.items[0], "label")); }),
+        "lab and payments, by annotation": edited(text, (value) => { value.items.push(second(value.items[0], "annotation")); }),
+        "lab and payments, by kafka field": edited(text, (value) => { value.items.push(second(value.items[0], "field")); }),
+        "payments first, then lab": edited(text, (value) => { value.items.unshift(second(value.items[0], "label")); }),
+        "a label for lab and an annotation for payments": every(text, (record) => { record.metadata.annotations = { ...(record.metadata.annotations ?? {}), "strimzi.io/cluster": "payments" }; }),
+        "no label, annotation or kafka field": every(text, unlabelled),
+      };
+      // The group read is of one group by name, so a record called lab is another group. For the rest, the name alone must not bind.
+      if (item.collector !== GROUP) {
+        bad["no label, and a name that is the Kafka's name"] = every(text, (record) => { unlabelled(record); record.metadata.name = "lab"; });
+        bad["no labels at all, and a name that is the Kafka's name"] = every(text, (record) => { delete record.metadata.labels; record.metadata.name = "lab"; });
+      }
+      for (const [label, stdout] of Object.entries(bad)) {
+        const at = `${item.collector}: ${label}`;
+        assert.equal(verifyCollectorReceipt(item.collector, ok(stdout), scope, params), false, at);
+        const { body } = await inProcess({ symptom: URP, flags: { group: "orders-consumer" }, verifierUrl: five.url, reads: { ...GOOD_READS, [item.read]: stdout } });
+        assert.equal(body.receipts.some((receipt) => receipt.nodeId === item.nodeId && receipt.receipt.return_code === 0), true, at);
+        assert.deepEqual(body.observedCollectors, others, at);
+        assert.deepEqual(await evidence(body), others, at);
+        assert.deepEqual(await evidence({ ...body, observedCollectors: newer }), others, at);
+        assert.deepEqual(await evidence(forged(good.body, { [item.nodeId]: stdout })), others, at);
+      }
+      // What does bind: the cluster label, the kafka field, or the cluster annotation on a record with no cluster label.
+      const bound = {
+        "the kafka field": every(text, (record) => { unlabelled(record); record.kafka = "lab"; }),
+        "the cluster annotation": every(text, (record) => { unlabelled(record); record.metadata.annotations = { ...(record.metadata.annotations ?? {}), "strimzi.io/cluster": "lab" }; }),
+        "the label and the annotation, both lab": every(text, (record) => { record.metadata.annotations = { ...(record.metadata.annotations ?? {}), "strimzi.io/cluster": "lab" }; }),
+      };
+      for (const [label, stdout] of Object.entries(bound)) {
+        assert.equal(verifyCollectorReceipt(item.collector, ok(stdout), scope, params), true, `${item.collector}: ${label}`);
+        assert.deepEqual(await evidence(forged(good.body, { [item.nodeId]: stdout })), newer, `${item.collector}: ${label}`);
+      }
+    }
+    // The fixed cases of the review: an unlabelled Certificate and an unlabelled Application, each called lab.
+    const certificate = JSON.stringify({ apiVersion: "cert-manager.io/v1", kind: "Certificate", metadata: { name: "lab", namespace: "kafka" }, spec: { dnsNames: ["lab-kafka-bootstrap.kafka.svc"], issuerRef: { kind: "ClusterIssuer", name: "internal-ca" } }, status: { notAfter: "2027-03-01T10:00:00Z", renewalTime: "2027-02-01T10:00:00Z" } });
+    const application = JSON.stringify({ apiVersion: "argoproj.io/v1alpha1", kind: "Application", metadata: { name: "lab", namespace: "kafka" }, spec: { source: { repoURL: "https://git.example.com/platform/kafka-gitops.git", path: "lab" }, destination: { namespace: "kafka" } }, status: { sync: { status: "Synced", revision: "0123456789abcdef0123456789abcdef01234567" } } });
+    for (const [collector, nodeId, read, stdout] of [[TLS, "inspect-tls-cert-metadata", "certificates", certificate], [ARGOCD, "inspect-argocd-sync-drift", "applications", application]]) {
+      const others = newer.filter((id) => id !== collector);
+      const labelled = edited(stdout, (value) => { value.metadata.labels = { "strimzi.io/cluster": "lab" }; });
+      assert.equal(verifyCollectorReceipt(collector, ok(labelled), scope, {}), true, `${collector}: the same record with its cluster label`);
+      for (const text of [stdout, JSON.stringify({ apiVersion: "v1", kind: "List", items: [JSON.parse(stdout)] })]) {
+        assert.equal(verifyCollectorReceipt(collector, ok(text), scope, {}), false, collector);
+        const { body } = await inProcess({ symptom: URP, flags: { group: "orders-consumer" }, verifierUrl: five.url, reads: { ...GOOD_READS, [read]: text } });
+        assert.deepEqual(body.observedCollectors, others, collector);
+        assert.deepEqual(await evidence({ ...body, observedCollectors: newer }), others, collector);
+        assert.deepEqual(await evidence(forged(good.body, { [nodeId]: text })), others, collector);
+      }
+    }
+    // A Kafka resource is the one kind whose own name says which Kafka it is.
+    const kafkaCerts = (name) => JSON.stringify({ apiVersion: "kafka.strimzi.io/v1beta2", kind: "Kafka", metadata: { name, namespace: "kafka" }, status: { notAfter: "2027-03-01T10:00:00Z", issuer: "CN=cluster-ca" } });
+    assert.equal(verifyCollectorReceipt(TLS, ok(kafkaCerts("lab")), scope, {}), true);
+    assert.equal(verifyCollectorReceipt(TLS, ok(kafkaCerts("payments")), scope, {}), false);
+    // An Application bound by its label still has to deploy into the environment's namespace.
+    assert.equal(verifyCollectorReceipt(ARGOCD, ok(edited(recorded["applications.json"], (value) => { value.items[0].spec.destination.namespace = "payments"; })), scope, {}), false);
+  } finally {
+    await all.close();
+    await five.close();
+  }
+});
+
+test("a redaction mark or a private key marker on stderr credits nothing, whatever stdout holds", { timeout: 600000 }, async () => {
+  const scope = LAB_SCOPE();
+  const newer = [...NEWER_READS.map((item) => item.collector), SCHEMA];
+  const fixture = await startFixture({ byTool: { plan_diagnostics: planScript(newer) } });
+  try {
+    const flags = { group: "orders-consumer", subject: "orders-value" };
+    const good = await inProcess({ symptom: URP, flags, verifierUrl: fixture.url, fetchImpl: registryFetch().fetchImpl });
+    assert.deepEqual(good.body.observedCollectors, newer);
+    assert.deepEqual(good.body.receipts.map((item) => [item.receipt.return_code, item.receipt.stderr]), newer.map(() => [0, ""]));
+    const marks = {
+      "a redaction mark": "Warning: the value of spec.privateKey was [redacted]\n",
+      "a redaction mark alone": "[redacted]",
+      "a private key marker": `warning: skipped\n${SECRET_KEY}\nc3ludGhldGlj\n`,
+    };
+    const cases = [...NEWER_READS.map((item) => ({ ...item, stdout: item.good() })), { collector: SCHEMA, nodeId: "inspect-schema-compatibility", read: null, stdout: SCHEMA_PAYLOAD() }];
+    for (const item of cases) {
+      const params = NEWER_PARAMS[item.collector] ?? {};
+      const others = newer.filter((id) => id !== item.collector);
+      // The read itself is whole and bound: with a clean stderr, or a plain warning on it, it counts.
+      assert.equal(verifyCollectorReceipt(item.collector, { return_code: 0, stdout: item.stdout, stderr: "" }, scope, params), true, item.collector);
+      assert.equal(verifyCollectorReceipt(item.collector, { return_code: 0, stdout: item.stdout, stderr: "Warning: v1beta1 is deprecated\n" }, scope, params), true, item.collector);
+      assert.equal(verifyCollectorReceipt(item.collector, { return_code: 0, stdout: item.stdout }, scope, params), true, `${item.collector} with no stderr`);
+      assert.equal(verifyCollectorReceipt(item.collector, { return_code: 0, stdout: item.stdout, stderr: 7 }, scope, params), true, `${item.collector} with a stderr that is not text`);
+      for (const [label, stderr] of Object.entries(marks)) {
+        const at = `${item.collector}: ${label} on stderr`;
+        assert.equal(verifyCollectorReceipt(item.collector, { return_code: 0, stdout: item.stdout, stderr }, scope, params), false, at);
+        // Through diagnose: the read exits 0 with its whole answer on stdout and the mark on stderr.
+        const run = await inProcess({
+          symptom: URP,
+          flags,
+          verifierUrl: fixture.url,
+          fetchImpl: registryFetch().fetchImpl,
+          ...(item.read ? { stderrs: { [item.read]: stderr } } : { runTool: async () => ({ return_code: 0, stdout: item.stdout, stderr }) }),
+        });
+        const receipt = run.body.receipts.find((entry) => entry.nodeId === item.nodeId).receipt;
+        assert.deepEqual([receipt.return_code, receipt.stdout], [0, item.stdout], at);
+        assert.match(receipt.stderr, /\[redacted\]/, at);
+        assert.equal(run.printed.includes("PRIVATE KEY"), false, at);
+        assert.deepEqual(run.body.observedCollectors, others, at);
+        // Through the file: the run's own output, the same with the claim added, and a good file with the stderr swapped.
+        assert.deepEqual(await evidence(run.body), others, at);
+        assert.deepEqual(await evidence({ ...run.body, observedCollectors: newer }), others, at);
+        assert.deepEqual(await evidence(forged(good.body, { [item.nodeId]: { stderr } })), others, at);
+      }
+      assert.deepEqual(await evidence(forged(good.body, { [item.nodeId]: { stderr: "Warning: v1beta1 is deprecated\n" } })), newer, `${item.collector}: a plain warning in the file`);
+    }
+  } finally {
+    await fixture.close();
+  }
+
+  // The three older collectors: a private key marker on stderr is refused for them too. A redaction mark there is not, as before.
+  const crash = await inProcess({ symptom: CRASHLOOP });
+  assert.deepEqual(crash.body.observedCollectors, [STORAGE, BROKER]);
+  for (const [collector, stdout] of [[BROKER, recorded["pods-wide.txt"]], [STORAGE, recorded["pvc.txt"]], [OWNERSHIP, KAFKA_CR]]) {
+    assert.equal(verifyCollectorReceipt(collector, { return_code: 0, stdout, stderr: `${SECRET_KEY}\n` }, scope, {}), false, collector);
+    assert.equal(verifyCollectorReceipt(collector, { return_code: 0, stdout, stderr: `${SECRET_KEY}\n` }, null, {}), false, `${collector} with no scope`);
+    assert.equal(verifyCollectorReceipt(collector, { return_code: 0, stdout, stderr: "Warning: [redacted]\n" }, scope, {}), true, collector);
+  }
+  assert.deepEqual(await evidence(forged(crash.body, { "inspect-storage-status": { stderr: `${SECRET_KEY}\n` } })), [BROKER]);
+  assert.deepEqual(await evidence(forged(crash.body, { "inspect-broker-health": { stderr: `${SECRET_KEY}\n` } })), [STORAGE]);
 });
 
 // ---- 4. what was run, over the whole file -----------------------------------------------------------
