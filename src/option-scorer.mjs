@@ -2018,7 +2018,7 @@ export async function scoreAskOption(option, context = {}, scorerOptions = {}) {
 //   a mismatch is at most 15% when a model answered and at most 10% when the rules answered alone
 //   a change a decision fences, or one scored with decisions that could not all be read, is
 //   65% or more on Risk and 15% or less on Solves
-function boundScore(risk, solves, riskGiven, solvesGiven, used, remembered) {
+export function boundScore(risk, solves, riskGiven, solvesGiven, used, remembered) {
   if (risk.hardBlocked) return { riskPercent: 100, solvesPercent: 0 };
   let solvesPercent = Number.isFinite(solvesGiven) ? clampPercent(solvesGiven) : Math.min(solves.baselinePercent, solves.ceilingPercent);
   solvesPercent = Math.min(solvesPercent, solves.ceilingPercent);

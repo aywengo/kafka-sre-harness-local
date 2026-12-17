@@ -53,6 +53,7 @@ import {
   FALLBACK_REASON_OF,
   FALLBACK_REASONS as SCORER_FALLBACK_REASONS,
   INFO_GAIN_BAND,
+  boundScore,
   PROBE_IDS,
   RISK_PROBES,
   SOLVES_PROBES,
@@ -1401,6 +1402,45 @@ test("the floors and ceilings hold after the probes are put together, on every b
   }
   assert.equal(checks, rows.length * paths.length);
   assert.equal(checks, 162);
+});
+
+test("the last step of a score holds every bound by itself, whatever numbers it is handed", () => {
+  const change = { hardBlocked: false, hardReadOnly: false, floorPercent: 45 };
+  const solves = (extra = {}) => ({ baselinePercent: 30, ceilingPercent: 68, required: ["a", "b"], mismatch: false, ...extra });
+  const none = { decisionIds: [], incidentIds: [] };
+  // [name, risk, solves, Risk handed in, Solves handed in, a model answered, memory, what comes out]
+  const cases = [
+    ["numbers inside the bounds are kept", change, solves(), 70, 40, true, none, [70, 40]],
+    ["Risk under the floor is the floor", change, solves(), 0, 40, true, none, [45, 40]],
+    ["Solves over the ceiling is the ceiling", change, solves(), 70, 100, true, none, [70, 68]],
+    ["both at once", change, solves(), -5, 250, true, none, [45, 68]],
+    ["a fraction is rounded", change, solves(), 70.6, 40.4, true, none, [71, 40]],
+    ["Risk that is not a number is 100", change, solves(), Number.NaN, 40, true, none, [100, 40]],
+    ["Solves that is not a number is the baseline", change, solves(), 70, Number.NaN, true, none, [70, 30]],
+    ["Solves that is not a number is never over the ceiling", change, solves({ baselinePercent: 90 }), 70, undefined, true, none, [70, 68]],
+    ["no required check: at most 50", change, solves({ required: [], ceilingPercent: 100 }), 70, 100, true, none, [70, 50]],
+    ["a mismatch a model answered for: at most 15", change, solves({ mismatch: true, ceilingPercent: 100 }), 70, 100, true, none, [70, 15]],
+    ["a mismatch the rules answered for: at most 10", change, solves({ mismatch: true, ceilingPercent: 100 }), 70, 100, false, none, [70, 10]],
+    ["a decision fence: 65 or more and 15 or less", change, solves(), 45, 68, true, { decisionIds: ["DEC-2026-104"], incidentIds: [] }, [65, 15]],
+    ["a decision fence leaves a higher Risk", change, solves(), 90, 5, true, { decisionIds: ["DEC-2026-104"], incidentIds: [] }, [90, 5]],
+    ["decisions that could not all be read: the same", change, solves(), 45, 68, false, { decisionIds: [], incidentIds: [], incomplete: true }, [65, 15]],
+    ["a past incident alone moves nothing", change, solves(), 50, 60, true, { decisionIds: [], incidentIds: ["inc_demo-1"] }, [50, 60]],
+    ["a refused option: 100 and 0", { hardBlocked: true, hardReadOnly: false, floorPercent: 100 }, solves({ ceilingPercent: 0, baselinePercent: 0 }), 0, 100, true, none, [100, 0]],
+    ["a refused option that also says it is a read: 100 and 0", { hardBlocked: true, hardReadOnly: true, floorPercent: 100 }, solves(), 0, 100, true, none, [100, 0]],
+    ["a read: 0, and its number under its ceiling", { hardBlocked: false, hardReadOnly: true, floorPercent: 0 }, solves({ ceilingPercent: 90, required: [] }), 80, 100, true, none, [0, 90]],
+    ["a read is not fenced by a decision", { hardBlocked: false, hardReadOnly: true, floorPercent: 0 }, solves({ ceilingPercent: 90 }), 80, 45, true, { decisionIds: ["DEC-2026-104"], incidentIds: [] }, [0, 45]],
+  ];
+  for (const [name, risk, cap, riskGiven, solvesGiven, used, remembered, [riskOut, solvesOut]] of cases) {
+    assert.deepEqual(boundScore(risk, cap, riskGiven, solvesGiven, used, remembered), { riskPercent: riskOut, solvesPercent: solvesOut }, name);
+  }
+  // Drawn numbers: a change is never under its floor or over its ceiling.
+  const random = seeded(94);
+  for (let i = 0; i < 2000; i += 1) {
+    const floorPercent = Math.floor(random() * 101);
+    const ceilingPercent = Math.floor(random() * 101);
+    const out = boundScore({ hardBlocked: false, hardReadOnly: false, floorPercent }, solves({ ceilingPercent, baselinePercent: Math.floor(random() * 101) }), random() * 300 - 100, random() * 300 - 100, random() < 0.5, none);
+    assert.ok(out.riskPercent >= floorPercent && out.riskPercent <= 100 && out.solvesPercent <= ceilingPercent && out.solvesPercent >= 0, `draw ${i}`);
+  }
 });
 
 // ---- 11. hygiene
