@@ -3,12 +3,12 @@
   "label": "repobeagle",
   "message": "YELLOW",
   "color": "yellow",
-  "link": "https://github.com/aywengo/kafka-sre-harness-local/actions/runs/50150626384",
+  "link": "https://github.com/aywengo/kafka-sre-harness-local/actions/runs/50173535722",
   "privacy": {
     "pii": 4,
     "permissions": 1,
     "storage": 3,
-    "network": 26,
+    "network": 28,
     "retention": 1,
     "uploads": 2,
     "transparency": 1
