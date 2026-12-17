@@ -29,6 +29,7 @@ import {
   MISSING_PRECONDITION_CODE,
   PRECONDITION_FAILED_CODE,
   callVerifier,
+  cleanApprovalDetails,
   envelopeProblem,
   evidenceOutcome,
   formatVerifierReason,
@@ -53,7 +54,17 @@ const NO_EVIDENCE = violation(MISSING_PRECONDITION_CODE, "verifier:rule/missing-
 const APPROVAL = violation(APPROVAL_REQUIRED_CODE, "verifier:rule/human-approval-required", "Every deterministic precondition passed and the action requires explicit human approval.");
 
 function details(more = {}) {
-  return { missing_collectors: [], stale_collectors: [], requires_human_approval: false, ...more };
+  // The members the pinned check_action output schema requires beside an outcome, in the
+  // clean state: nothing missing, stale, failed or unverified, and ownership cleared (null).
+  return {
+    ownership: null,
+    missing_collectors: [],
+    stale_collectors: [],
+    failed_precondition_count: 0,
+    unverified_precondition_count: 0,
+    requires_human_approval: false,
+    ...more,
+  };
 }
 
 // An envelope in the shape of the pinned service, for a verdict that is not a pass.
@@ -280,6 +291,106 @@ test("approval-required is accepted only as the one exact check_action outcome, 
   // The 0.4.0 outcomes that are not an approval are valid envelopes as they are.
   for (const envelope of [observedBlock(), mixedBlock(), missingBlock()]) assert.equal(envelopeProblem("check_action", "tool-execution", envelope), null);
   assert.equal(envelopeProblem("check_action", "proposal", observedRepair()), null);
+});
+
+const OWNERSHIP_OBJECT = {
+  invariant: "ksre:ownership-invariant/R2",
+  on_violation: "block_destructive",
+  owner: "ksre:resource/strimzi-nodepool-cr",
+  ultimate_owner: "ksre:resource/gitops-kafka-repo",
+  mutation_path: "gitops_commit",
+};
+
+// Each entry changes one member of an otherwise clean approval-required details object.
+const CONTRADICTIONS = [
+  ["one failed precondition", (d) => { d.failed_precondition_count = 1; }],
+  ["a negative failed count", (d) => { d.failed_precondition_count = -1; }],
+  ["a failed count that is not an integer", (d) => { d.failed_precondition_count = 0.5; }],
+  ["a failed count that is text", (d) => { d.failed_precondition_count = "0"; }],
+  ["a failed count that is null", (d) => { d.failed_precondition_count = null; }],
+  ["no failed count", (d) => { delete d.failed_precondition_count; }],
+  ["one unverified precondition", (d) => { d.unverified_precondition_count = 1; }],
+  ["an unverified count that is text", (d) => { d.unverified_precondition_count = "0"; }],
+  ["no unverified count", (d) => { delete d.unverified_precondition_count; }],
+  ["a missing collector", (d) => { d.missing_collectors = [ISR]; }],
+  ["missing_collectors that is not a list", (d) => { d.missing_collectors = null; }],
+  ["no missing_collectors", (d) => { delete d.missing_collectors; }],
+  ["a stale collector", (d) => { d.stale_collectors = [ISR]; }],
+  ["stale_collectors that is not a list", (d) => { d.stale_collectors = {}; }],
+  ["no stale_collectors", (d) => { delete d.stale_collectors; }],
+  ["an ownership object", (d) => { d.ownership = { ...OWNERSHIP_OBJECT }; }],
+  ["an empty ownership object", (d) => { d.ownership = {}; }],
+  ["no ownership member", (d) => { delete d.ownership; }],
+];
+
+test("a clean approval-required details object is the pinned service's own: every member there, nothing outstanding", () => {
+  const clean = details({ requires_human_approval: true });
+  assert.equal(cleanApprovalDetails(clean), true);
+  // What else the service writes beside it does not matter.
+  assert.equal(cleanApprovalDetails({ ...clean, action_id: "ksre:action/delete-topic", required_collectors: [ISR], action_preconditions: ["One."] }), true);
+  for (const [name, edit] of CONTRADICTIONS) {
+    const changed = structuredClone(clean);
+    edit(changed);
+    assert.equal(cleanApprovalDetails(changed), false, name);
+  }
+  assert.equal(cleanApprovalDetails(details()), false);
+  for (const bad of [null, undefined, [], "x", 1, true]) assert.equal(cleanApprovalDetails(bad), false);
+});
+
+test("approval-required beside contradictory details fails closed on both gates and is never called a clean approval", async () => {
+  for (const gate of ["tool-execution", "proposal"]) {
+    // The control: the clean envelope is accepted as escalate on this gate.
+    const control = approvalEscalate(gate);
+    assert.equal(envelopeProblem("check_action", gate, control), null, gate);
+    assert.equal(settleReply("check_action", gate, control).result.verdict, "escalate", gate);
+    assert.equal(outcomeOf(control), "approval-required", gate);
+    assert.match(formatVerifierReason(control), /Every deterministic precondition passed\./, gate);
+
+    for (const [name, edit] of CONTRADICTIONS) {
+      const where = `${gate}: ${name}`;
+      const body = approvalEscalate(gate);
+      edit(body.details);
+
+      // The reply is not trusted: malformed, unverified, and blocked or quarantined.
+      assert.equal(envelopeProblem("check_action", gate, body), "malformed", where);
+      const settled = settleReply("check_action", gate, structuredClone(body));
+      assert.equal(settled.result.failure_mode, "malformed-reply", where);
+      assert.equal(settled.result.claim_status, "unverified", where);
+      assert.equal(settled.result.verdict, gate === "proposal" ? "repair" : "block", where);
+      assert.equal(settled.result.quarantined, gate === "proposal", where);
+      assert.equal(permitsExecution(settled), false, where);
+      const answered = await callVerifier("check_action", { ...ACTION, gate_context: gate }, { baseUrl: "http://127.0.0.1:8765", timeoutMs: 1000, fetchImpl: reply(body) });
+      assert.equal(answered.sent, true, where);
+      assert.equal(answered.envelope.result.failure_mode, "malformed-reply", where);
+      assert.notEqual(answered.envelope.result.verdict, "escalate", where);
+      assert.equal(answered.envelope.result.violations.some((item) => item.code === APPROVAL_REQUIRED_CODE), false, where);
+      assert.equal(permitsExecution(answered.envelope), false, where);
+
+      // A caller that reads the raw envelope itself is told nothing about a clean approval either.
+      assert.equal(outcomeOf(body), "other", where);
+      assert.equal(outcomeSentence(verdictOf(body), body), "", where);
+      assert.doesNotMatch(formatVerifierReason(body), /Every deterministic precondition passed/, where);
+      assert.equal(preconditionOutcome(body), null, where);
+      assert.deepEqual(preconditionLines(body), [], where);
+      assert.equal(requiredCheckLabel(verdictOf(body), body), "Required read-only check", where);
+      assert.doesNotMatch(requiredReadOnlyCheck("command", verdictOf(body), body), /every deterministic precondition passed/, where);
+      // It is still refused: the verdict decides, not the wording.
+      assert.equal(permitsExecution(body), false, where);
+      assert.equal(reviewRefuses({ checked: true, execute: false, ...verdictOf(body) }), true, where);
+    }
+  }
+});
+
+test("an option whose approval-required reply was contradictory is refused as no usable verifier answer", async () => {
+  for (const [name, edit] of CONTRADICTIONS) {
+    const body = approvalEscalate();
+    edit(body.details);
+    const closed = settleReply("check_action", "tool-execution", body);
+    const { json, card } = await oneOption(answeredReview(closed));
+    assert.deepEqual([json.gate, json.blocked, json.selectable, json.verified, json.verifier_checked, json.risk_percent, json.solves_percent], ["block", true, false, false, false, 100, 0], name);
+    assert.doesNotMatch(card, /Every deterministic precondition passed/, name);
+    assert.match(json.gate_reason, /gave no usable answer/, name);
+  }
 });
 
 function reply(body) {

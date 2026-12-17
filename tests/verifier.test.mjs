@@ -14,7 +14,7 @@ import { summarizeWithRepair } from "../src/llm.mjs";
 import { canRetry, isRetryableCheck, looksOpaque, repairFeedback } from "../src/verifier-repair.mjs";
 import { applyVerifierToReport,proposalsAreQuarantined, reviewVisibleText } from "../src/verifier-proposals.mjs";
 import { ONTOLOGY_PIN, isOntologyLine } from "../src/ontology-pin.mjs";
-import { VERIFIER_COMMIT, VERIFIER_TOOLS, callVerifier, failClosed, formatVerifierReason, holdsCredential, passEnvelope, permitsExecution, pinProblem, relativeSourcePath, serviceIdentity } from "../src/verifier.mjs";
+import { VERIFIER_COMMIT, VERIFIER_TOOLS, callVerifier, failClosed, formatVerifierReason, holdsCredential, passEnvelope, permitsExecution, pinProblem, relativeSourcePath, serviceIdentity, settleReply } from "../src/verifier.mjs";
 import { classifyTool } from "../src/policy.mjs";
 import { lookupDetails, lookupRecord, riskEnvelope, startFixture } from "./verifier-fixture.mjs";
 
@@ -126,6 +126,57 @@ test("the identity handshake reads an unreleased pin and a release pin the same 
   }
   assert.equal(pinProblem(null), "version");
   assert.equal(serviceIdentity(null), null);
+});
+
+test("the ontology version of a reply is the pinned one exactly: another patch of the line is refused", async () => {
+  // Only ontology.version differs. The commit, the digest, the pin status and the tag are the pin's.
+  for (const version of ["0.4.1", "0.4.27", "0.4.00", "0.4.0 ", "0.4"]) {
+    const ontology = { ...ONTOLOGY_PIN, version };
+    assert.equal(ontology.git_commit, ONTOLOGY_PIN.git_commit);
+    assert.equal(ontology.bundle_digest, ONTOLOGY_PIN.bundle_digest);
+    assert.equal(ontology.pin_status, ONTOLOGY_PIN.pin_status);
+    assert.equal(ontology.release_tag, ONTOLOGY_PIN.release_tag);
+    assert.equal(pinProblem(ontology), "version", version);
+    const released = { ...ONTOLOGY_PIN, pin_status: "release", release_tag: "v0.4.0" };
+    assert.equal(pinProblem({ ...released, version }, released), "version", version);
+
+    for (const gate of ["tool-execution", "proposal"]) {
+      const body = passEnvelope("check_command", gate);
+      body.ontology = { ...ontology };
+      const settled = settleReply("check_command", gate, structuredClone(body));
+      assert.equal(settled.result.failure_mode, "unknown-schema-or-version", `${version} ${gate}`);
+      assert.deepEqual(settled.result.violations.map((item) => item.rule), ["verifier:rule/ontology-version-mismatch"], `${version} ${gate}`);
+      assert.equal(settled.result.claim_status, "unverified", `${version} ${gate}`);
+      assert.equal(settled.result.verdict, gate === "proposal" ? "repair" : "block", `${version} ${gate}`);
+      assert.equal(permitsExecution(settled), false, `${version} ${gate}`);
+
+      const fetchImpl = async () => new Response(JSON.stringify(body), { status: 200, headers: { "content-type": "application/json" } });
+      const reply = await callVerifier("check_command", { command: ARGV, gate_context: gate }, { baseUrl: "http://127.0.0.1:8765", timeoutMs: 1000, fetchImpl });
+      assert.equal(reply.sent, true);
+      assert.equal(reply.envelope.result.failure_mode, "unknown-schema-or-version", `${version} ${gate}`);
+      assert.deepEqual(reply.envelope.result.violations.map((item) => item.rule), ["verifier:rule/ontology-version-mismatch"], `${version} ${gate}`);
+      assert.notEqual(reply.envelope.result.verdict, "pass", `${version} ${gate}`);
+      assert.equal(permitsExecution(reply.envelope), false, `${version} ${gate}`);
+    }
+  }
+
+  // The contract version of a result is held to the line, not to the patch: 0.4.1 there,
+  // beside the exact pinned ontology identity, is still accepted.
+  const body = passEnvelope("check_command", "tool-execution");
+  body.result.contract_version = "0.4.1";
+  assert.equal(body.ontology.version, "0.4.0");
+  assert.equal(pinProblem(body.ontology), null);
+  const settled = settleReply("check_command", "tool-execution", structuredClone(body));
+  assert.equal(settled.result.verdict, "pass");
+  assert.equal(settled.result.failure_mode, undefined);
+  assert.equal(permitsExecution(settled), true);
+  const fetchImpl = async () => new Response(JSON.stringify(body), { status: 200, headers: { "content-type": "application/json" } });
+  const reply = await callVerifier("check_command", { command: ARGV, gate_context: "tool-execution" }, { baseUrl: "http://127.0.0.1:8765", timeoutMs: 1000, fetchImpl });
+  assert.equal(reply.envelope.result.verdict, "pass");
+  assert.equal(permitsExecution(reply.envelope), true);
+  // A contract version off the line is still refused.
+  body.result.contract_version = "0.3.0";
+  assert.equal(settleReply("check_command", "tool-execution", structuredClone(body)).result.failure_mode, "unknown-schema-or-version");
 });
 
 const EXCEEDS = {

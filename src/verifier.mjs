@@ -225,6 +225,24 @@ export const MISSING_PRECONDITION_CODE = "ksre:violation-category/missing-precon
 export const PRECONDITION_FAILED_CODE = "ksre:violation-category/precondition-failed";
 export const APPROVAL_REQUIRED_CODE = "ksre:violation-category/approval-required";
 
+// True when details is what the pinned service writes beside approval-required
+// and nothing else (preconditions_stage.py and check_action.output.json at the
+// pinned commit). The service reports an approval only when its own reading of
+// the evidence is clean: no collector missing or stale, no precondition failed
+// or unverified. Ownership was cleared one stage earlier, so its member is
+// there and null: an ownership object belongs to an ownership violation. Each
+// member is required by the published schema, so a missing one is not clean
+// either. "Every deterministic precondition passed" is said only for this shape.
+export function cleanApprovalDetails(details) {
+  if (!details || typeof details !== "object" || Array.isArray(details)) return false;
+  return details.requires_human_approval === true
+    && Array.isArray(details.missing_collectors) && details.missing_collectors.length === 0
+    && Array.isArray(details.stale_collectors) && details.stale_collectors.length === 0
+    && details.failed_precondition_count === 0
+    && details.unverified_precondition_count === 0
+    && Object.hasOwn(details, "ownership") && details.ownership === null;
+}
+
 // What kind of refusal a failing check is, read from the shape of the
 // verifier's own answer and from nothing else. check is a review summary
 // ({ verdict, codes, claimStatus, failureMode, envelope }); envelope is given
@@ -238,7 +256,7 @@ export const APPROVAL_REQUIRED_CODE = "ksre:violation-category/approval-required
 // It is wording only. It never makes a check pass, retryable, selectable or
 // runnable: those read the verdict. details is not checked by the envelope
 // rules for every tool, so approval-required is said only when the verdict, the
-// one code, the claim and details.requires_human_approval all agree.
+// one code, the claim and a clean details object (cleanApprovalDetails) all agree.
 export function evidenceOutcome(check, envelope = check?.envelope) {
   if (!check || typeof check !== "object" || check.failureMode) return "other";
   const failureMode = envelope?.result?.failure_mode;
@@ -252,7 +270,7 @@ export function evidenceOutcome(check, envelope = check?.envelope) {
     && claim === "observed"
     && codes.length === 1
     && codes[0] === APPROVAL_REQUIRED_CODE
-    && envelope?.details?.requires_human_approval === true
+    && cleanApprovalDetails(envelope?.details)
   ) return "approval-required";
   if (check.verdict !== "repair" && check.verdict !== "block") return "other";
   if (failed && missing && claim === "unverified") return "mixed";
@@ -361,7 +379,10 @@ export function serviceIdentity(ontology, pin = ONTOLOGY_PIN) {
 export function pinProblem(ontology, pin = ONTOLOGY_PIN) {
   if (!ontology || typeof ontology !== "object" || Array.isArray(ontology)) return "version";
   if (ontology.package !== "ksre") return "version";
-  if (!isOntologyLine(ontology.version)) return "version";
+  // The identity names one version, the pinned one. The 0.4.x line is what a
+  // result's contract_version may be on, and is not enough here: 0.4.1 beside
+  // the 0.4.0 commit and digest is not the pin.
+  if (!isOntologyLine(ontology.version) || ontology.version !== pin.version) return "version";
   if (ontology.git_commit !== pin.git_commit) return "version";
   if (ontology.bundle_digest !== pin.bundle_digest) return "digest";
   // The commit and the digest can be the same on an unreleased pin and on the
@@ -541,6 +562,10 @@ export function envelopeProblem(tool, gateContext, body, request) {
   if (approval) {
     if (tool !== "check_action" || unknown) return "malformed";
     if (result.verdict !== "escalate" || result.claim_status !== "observed" || result.violations.length !== 1 || !flagged) return "malformed";
+    // The rest of details must not contradict it: a failed or unverified
+    // precondition, a missing or stale collector, a missing count or list, or
+    // an ownership object beside an approval is not a reply of the pinned service.
+    if (!cleanApprovalDetails(body.details)) return "malformed";
   } else if (tool === "check_action" && flagged) {
     return "malformed";
   }
