@@ -421,6 +421,14 @@ test("the candidate is a calibration the scorer's own check takes, and the score
   const file = path.join(dir, "candidate.json");
   await writeFile(file, text);
   assert.deepEqual(await loadCalibrationFile(file, { knownProbeIds: PROBE_IDS }), { ok: false, reason: "calibration-file-invalid", calibration: null });
+  // The example file in config/ is a candidate too: it has the schema, names every probe,
+  // changes no probability, and is not loaded as it is.
+  const exampleFile = path.join(root, "config", "option-eval-calibration.example.json");
+  const example = parseCalibration(JSON.parse(await readFile(exampleFile, "utf8")), PROBE_IDS);
+  assert.equal(example.status, "candidate");
+  assert.deepEqual(Object.keys(example.probes), [...PROBE_IDS]);
+  for (const id of PROBE_IDS) for (const p of [0.1, 0.5, 0.9]) assert.ok(Math.abs(calibrateProbability(p, example.probes[id]) - p) < 1e-12, id);
+  assert.deepEqual(await loadCalibrationFile(exampleFile, { knownProbeIds: PROBE_IDS }), { ok: false, reason: "calibration-file-invalid", calibration: null });
   // As a candidate it changes nothing: no probe is sent and the rules answer.
   const stub = oracleFetch(gold);
   const scenario = gold.families[0].scenarios[0];
@@ -562,12 +570,15 @@ test("a candidate is never written over a file, and never where a calibration in
   assert.match(first.err.join("\n"), /already exists\. Nothing was written/);
   assert.equal(await readFile(taken, "utf8"), "kept\n");
 
+  // The default path of a calibration in use. On a machine that has one, it is left as it was.
+  const bytesOf = (file) => readFile(file).then((data) => sha256(data), () => null);
+  const before = await bytesOf(ACTIVE_CALIBRATION);
   const active = collect();
   const sent = oracleFetch(gold);
   assert.equal(await main(localArgs(["--out", ACTIVE_CALIBRATION]), { ...active.io, fetchImpl: sent.fetchImpl }), 2);
   assert.match(active.err.join("\n"), /calibration file that is in use/);
   assert.equal(sent.calls.length, 0, "nothing was scored");
-  assert.equal(await exists(ACTIVE_CALIBRATION), false);
+  assert.equal(await bytesOf(ACTIVE_CALIBRATION), before);
 
   // The file the active config names, wherever it is.
   const named = path.join(dir, "in-use.json");

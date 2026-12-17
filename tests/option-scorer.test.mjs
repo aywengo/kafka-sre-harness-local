@@ -637,14 +637,15 @@ test("a backend that answers with a redirect is not followed: nothing reaches th
     const option = { decisionAction: "ask", command: DELETE_POD };
     const context = { requiredCollectors: ["a"], observedCollectors: [] };
     const plain = await scoreAskOption(option, context);
-    // One probe at a time here, so the count of requests is exact. tests/option-calibration.test.mjs
-    // holds the same redirect against several probes at once.
-    for (const settings of [{ backend: "local-logprobs", baseUrl, probeConcurrency: 1 }, { backend: "jev", allowRemote: true, baseUrl }]) {
+    // With one probe at a time the count of requests is exact. By default up to four probes are
+    // out at once, so up to four reach the first listener before the first redirect ends them all.
+    // That run is the last one: a request it cancelled may still arrive after the answer.
+    for (const [settings, most] of [[{ backend: "local-logprobs", baseUrl, probeConcurrency: 1 }, 1], [{ backend: "jev", allowRemote: true, baseUrl }, 1], [{ backend: "local-logprobs", baseUrl }, 4]]) {
       hits.first = 0;
       const score = await scoreAskOption(option, context, settings);
       assert.deepEqual([score.backend, score.backendUsed, score.reason], [settings.backend, false, "backend-redirect"]);
       assert.equal(score.fallbackReason, "probe-redirect-refused");
-      assert.equal(hits.first, 1, "the first redirect ends the whole answer");
+      assert.ok(hits.first >= 1 && hits.first <= most, `the first redirect ends the whole answer: ${hits.first} of at most ${most}`);
       assert.equal(hits.target, 0, "nothing was sent to the redirect target");
       assert.deepEqual([score.riskPercent, score.riskBand, score.solvesPercent, score.solvesBand], [plain.riskPercent, plain.riskBand, plain.solvesPercent, plain.solvesBand]);
       assert.equal(score.probes, null);
