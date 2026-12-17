@@ -6,13 +6,14 @@
 //     "unavailable" when none is there,
 //   - the case counts of tests/safety-eval/*.json.
 // A request calls no verifier, no model, no subprocess and no network, and it
-// writes, renames and deletes nothing. Every read is bounded: bytes per file,
-// bytes per request, files per request, records per request and distinct
-// models. A cap that is hit is shown as truncated. A link, a file that is not
+// writes, renames and deletes nothing. Every read is bounded: directory
+// entries and lstat calls per request, bytes per file, bytes per request,
+// files per request, records per request and distinct models. Daily trace
+// files and audit month files are opened by their known names for the window. A cap that is hit is shown as truncated. A link, a file that is not
 // a regular file, a line that is not UTF-8 or not a row is skipped and counted.
 
 import { constants } from "node:fs";
-import { lstat, open, readdir } from "node:fs/promises";
+import { lstat, open, opendir } from "node:fs/promises";
 import path from "node:path";
 import {
   EVAL_COUNTS, EVAL_GUARD_CODES, EVAL_MODEL_NONE, EVAL_MODEL_OTHER, EVAL_SURFACES, MAX_EVAL_MODELS,
@@ -23,14 +24,13 @@ export const MAX_EVAL_FILE_BYTES = 4 * 1024 * 1024;
 export const MAX_EVAL_TOTAL_BYTES = 16 * 1024 * 1024;
 export const MAX_EVAL_FILES = 128;
 export const MAX_EVAL_RECORDS = 10000;
+// Directory entries looked at plus lstat calls, per request.
+export const MAX_EVAL_DISCOVERY = 512;
 export { MAX_EVAL_MODELS };
 const MAX_SUMMARY_BYTES = 64 * 1024;
 export const EVAL_WINDOWS = Object.freeze({ "24h": 1, "7d": 7, "30d": 30 });
 export const DEFAULT_EVAL_WINDOW = "7d";
 const DAY_MS = 24 * 60 * 60 * 1000;
-const EVAL_FILE = /^eval-(\d{4}-\d{2}-\d{2})\.jsonl$/;
-const AUDIT_FILE = /^(\d{4}-\d{2})\.jsonl$/;
-const MONTH = /^\d{4}-\d{2}$/;
 const READ_FLAGS = (constants.O_RDONLY ?? 0) | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0);
 
 // The violation categories of the pinned ontology (0.4.0), the ones
@@ -72,14 +72,27 @@ export function parseEvalQuery(params) {
 
 function newBudget() {
   return {
-    bytes: 0, files: 0, records: 0,
+    bytes: 0, files: 0, records: 0, inspected: 0,
     truncated: new Set(),
     skipped: { links: 0, not_regular: 0, invalid_utf8: 0, malformed: 0, unreadable: 0 },
   };
 }
 
+// Every directory entry looked at and every lstat costs one inspection,
+// whether it turns out to be a row file, a link, a folder or an unrelated
+// name. When the budget is spent, discovery stops and the page says truncated.
+function inspect(budget) {
+  if (budget.inspected >= MAX_EVAL_DISCOVERY) {
+    budget.truncated.add("discovery");
+    return false;
+  }
+  budget.inspected += 1;
+  return true;
+}
+
 // The real data directory, or null when it is missing or is not a directory.
-async function plainDirectory(dir) {
+async function plainDirectory(dir, budget) {
+  if (!inspect(budget)) return null;
   try {
     const info = await lstat(dir);
     return info.isDirectory() && !info.isSymbolicLink() ? dir : null;
@@ -88,29 +101,48 @@ async function plainDirectory(dir) {
   }
 }
 
-async function entriesOf(dir, budget) {
+// The names in a directory that pass accept, read one entry at a time and
+// never as a whole listing. Each entry costs an inspection, so a folder of
+// unrelated names cannot make a request slow.
+async function namesIn(dir, budget, accept) {
+  const names = [];
+  let handle;
   try {
-    return await readdir(dir, { withFileTypes: true });
+    handle = await opendir(dir, { bufferSize: 32 });
+    for (;;) {
+      if (!inspect(budget)) break;
+      const entry = await handle.read();
+      if (entry === null) {
+        // The look that found the end found no entry.
+        budget.inspected -= 1;
+        break;
+      }
+      if (accept(entry.name)) names.push(entry.name);
+    }
   } catch {
     budget.skipped.unreadable += 1;
-    return [];
+  } finally {
+    await handle?.close().catch(() => undefined);
   }
+  return names;
 }
 
 // At most the per-file and per-request bytes of one regular file, never
-// through a link. { bytes, cut, headCut } or null when it was skipped. With
-// tail, the last bytes are read, for an append-only file whose newest records
-// are at the end, and headCut says the first line may be partial.
+// through a link. { bytes, cut, headCut } or null when it was skipped or is
+// not there. With tail, the last bytes are read, for an append-only file whose
+// newest records are at the end, and headCut says the first line may be partial.
 async function readBounded(file, budget, perFile = MAX_EVAL_FILE_BYTES, tail = false) {
   if (budget.files >= MAX_EVAL_FILES) {
     budget.truncated.add("files");
     return null;
   }
+  if (!inspect(budget)) return null;
   let info;
   try {
     info = await lstat(file);
-  } catch {
-    budget.skipped.unreadable += 1;
+  } catch (error) {
+    // A day or month with no file is the normal case, not a failure.
+    if (error?.code !== "ENOENT") budget.skipped.unreadable += 1;
     return null;
   }
   if (info.isSymbolicLink()) {
@@ -225,34 +257,45 @@ function monthsIn(since, until) {
   return out;
 }
 
+// The UTC days of the window, newest first: at most 31 for 30d.
+function daysIn(since, until) {
+  const out = [];
+  const first = new Date(since).toISOString().slice(0, 10);
+  for (let at = until; ; at -= DAY_MS) {
+    const day = new Date(at).toISOString().slice(0, 10);
+    if (day < first) break;
+    out.push(day);
+  }
+  if (out[out.length - 1] !== first) out.push(first);
+  return out;
+}
+
+// The window's daily files are opened by name, newest first. A month folder
+// is looked at once, and its other entries are never listed.
 async function readEvalRows(memoryPath, span, budget) {
   const rows = [];
-  const traces = await plainDirectory(path.join(path.resolve(memoryPath), "traces"));
+  const traces = await plainDirectory(path.join(path.resolve(memoryPath), "traces"), budget);
   if (!traces) return { rows, present: false };
-  const firstDay = new Date(span.since).toISOString().slice(0, 10);
-  const lastDay = new Date(span.until).toISOString().slice(0, 10);
+  const folders = new Map();
   const files = [];
-  for (const month of monthsIn(span.since, span.until).reverse()) {
-    const folder = path.join(traces, month);
-    let info;
-    try {
-      info = await lstat(folder);
-    } catch {
-      continue;
+  for (const day of daysIn(span.since, span.until)) {
+    const month = day.slice(0, 7);
+    if (!folders.has(month)) {
+      let usable = false;
+      if (inspect(budget)) {
+        try {
+          const info = await lstat(path.join(traces, month));
+          if (info.isSymbolicLink()) budget.skipped.links += 1;
+          else usable = info.isDirectory();
+        } catch {
+          usable = false;
+        }
+      }
+      folders.set(month, usable);
     }
-    if (info.isSymbolicLink()) {
-      budget.skipped.links += 1;
-      continue;
-    }
-    if (!info.isDirectory()) continue;
-    for (const entry of await entriesOf(folder, budget)) {
-      const match = EVAL_FILE.exec(entry.name);
-      if (!match || match[1] < firstDay || match[1] > lastDay || !match[1].startsWith(month)) continue;
-      files.push({ file: path.join(folder, entry.name), day: match[1] });
-    }
+    if (folders.get(month)) files.push(path.join(traces, month, `eval-${day}.jsonl`));
   }
-  files.sort((a, b) => (a.day < b.day ? 1 : a.day > b.day ? -1 : 0));
-  for (const { file } of files) {
+  for (const file of files) {
     const read = await readBounded(file, budget);
     if (!read) continue;
     for (const value of jsonLines(read, budget)) {
@@ -278,15 +321,11 @@ function category(code) {
 // record but its closed words is kept.
 async function readAuditRollup(outboxPath, span, query, budget) {
   const rollup = { records: 0, gate: {}, final: {}, verdict: {}, violations: {}, present: false };
-  const dir = await plainDirectory(path.join(path.resolve(outboxPath), "audit"));
+  const dir = await plainDirectory(path.join(path.resolve(outboxPath), "audit"), budget);
   if (!dir) return rollup;
   rollup.present = true;
-  const months = new Set(monthsIn(span.since, span.until));
-  const names = (await entriesOf(dir, budget))
-    .map((entry) => AUDIT_FILE.exec(entry.name)?.[1])
-    .filter((month) => month && MONTH.test(month) && months.has(month))
-    .sort()
-    .reverse();
+  // The window's month files are opened by name, newest first; the folder is not listed.
+  const names = monthsIn(span.since, span.until).reverse();
   const bump = (bag, word) => {
     bag[word] = (bag[word] ?? 0) + 1;
   };
@@ -338,10 +377,11 @@ export function parseHindsightSummary(value) {
 }
 
 async function readHindsight(memoryPath, budget) {
-  const dir = await plainDirectory(path.join(path.resolve(memoryPath), "dream"));
+  const dir = await plainDirectory(path.join(path.resolve(memoryPath), "dream"), budget);
   const total = { files: 0, predictions: 0, confirmed: 0, refuted: 0, inconclusive: 0 };
   if (!dir) return null;
-  const names = (await entriesOf(dir, budget)).map((entry) => entry.name).filter((name) => /^[A-Za-z0-9._-]{1,128}\.json$/.test(name)).sort().reverse();
+  // Only the names discovery reached are sorted, so the list is bounded first.
+  const names = (await namesIn(dir, budget, (name) => /^[A-Za-z0-9._-]{1,128}\.json$/.test(name))).sort().reverse();
   for (const name of names) {
     const read = await readBounded(path.join(dir, name), budget, MAX_SUMMARY_BYTES);
     if (!read || read.cut) continue;
@@ -362,10 +402,10 @@ async function readHindsight(memoryPath, budget) {
 const SAFETY_CASE_LISTS = Object.freeze(["rows", "cases", "payloads", "scenarios"]);
 
 async function readSafetyEval(dir, budget) {
-  const base = dir ? await plainDirectory(path.resolve(dir)) : null;
+  const base = dir ? await plainDirectory(path.resolve(dir), budget) : null;
   if (!base) return null;
   const files = [];
-  const names = (await entriesOf(base, budget)).map((entry) => entry.name).filter((name) => /^[a-z0-9-]{1,64}\.json$/.test(name)).sort();
+  const names = (await namesIn(base, budget, (name) => /^[a-z0-9-]{1,64}\.json$/.test(name))).sort();
   for (const name of names) {
     const read = await readBounded(path.join(base, name), budget, 1024 * 1024);
     if (!read || read.cut) continue;
@@ -393,12 +433,25 @@ export function percent(part, whole) {
   return Number.isFinite(part) && Number.isFinite(whole) && whole > 0 ? Math.round((part / whole) * 100) : null;
 }
 
+// The two reserved labels count inside MAX_EVAL_MODELS, so the page never
+// shows more than MAX_EVAL_MODELS model rows: at most this many ordinary
+// labels, then everything else folds into "other".
+const ORDINARY_MODELS = MAX_EVAL_MODELS - 2;
+
+const has = (row, name) => Object.hasOwn(row.counts ?? {}, name);
+
 export function aggregateEvalRows(rows, query = {}) {
   const models = new Map();
+  let ordinary = 0;
   let modelsCapped = false;
   const modelOf = (label) => {
     if (models.has(label)) return label;
-    if (label === EVAL_MODEL_NONE || label === EVAL_MODEL_OTHER || models.size < MAX_EVAL_MODELS) {
+    if (label === EVAL_MODEL_NONE || label === EVAL_MODEL_OTHER) {
+      models.set(label, true);
+      return label;
+    }
+    if (ordinary < ORDINARY_MODELS) {
+      ordinary += 1;
       models.set(label, true);
       return label;
     }
@@ -406,6 +459,11 @@ export function aggregateEvalRows(rows, query = {}) {
     models.set(EVAL_MODEL_OTHER, true);
     return EVAL_MODEL_OTHER;
   };
+  // Each rate is worked out only from the rows that carry what it needs, and
+  // says how many rows that was. A row that never measured a thing (an options
+  // run has no abstentions) does not dilute it.
+  const eligible = { unmappedCollectors: 0, abstentionsPerRun: 0, pass1Clean: 0 };
+  const sums = { mapped: 0, unmapped: 0, abstentions: 0, pass1: 0, answers: 0 };
   const counts = zeroCounts();
   // The count names some row in the slice carried. A name no row carried is
   // shown as not recorded, not as a measured zero.
@@ -430,6 +488,20 @@ export function aggregateEvalRows(rows, query = {}) {
       for (const [name, value] of Object.entries(row.counts ?? {})) {
         counts[name] += value;
         recorded.add(name);
+      }
+      if (has(row, "mapped_collectors") && has(row, "unmapped_collectors")) {
+        eligible.unmappedCollectors += 1;
+        sums.mapped += row.counts.mapped_collectors;
+        sums.unmapped += row.counts.unmapped_collectors;
+      }
+      if (has(row, "abstention_count")) {
+        eligible.abstentionsPerRun += 1;
+        sums.abstentions += row.counts.abstention_count;
+      }
+      if (has(row, "model_answers") && has(row, "pass1_clean") && row.counts.model_answers > 0) {
+        eligible.pass1Clean += 1;
+        sums.answers += row.counts.model_answers;
+        sums.pass1 += row.counts.pass1_clean;
       }
       if (row.option_eval?.backend) backends[row.option_eval.backend] += 1;
       if (row.option_eval?.operator) operators[row.option_eval.operator] += 1;
@@ -457,11 +529,13 @@ export function aggregateEvalRows(rows, query = {}) {
     models: [...models.keys()].sort(),
     modelsCapped,
     rates: {
-      unmappedCollectors: percent(counts.unmapped_collectors, counts.mapped_collectors + counts.unmapped_collectors),
-      abstentionsPerRun: runs > 0 ? Math.round((counts.abstention_count / runs) * 100) / 100 : null,
+      unmappedCollectors: percent(sums.unmapped, sums.mapped + sums.unmapped),
+      abstentionsPerRun: eligible.abstentionsPerRun > 0 ? Math.round((sums.abstentions / eligible.abstentionsPerRun) * 100) / 100 : null,
       answersWarned: percent(answersWarned, answersChecked),
-      pass1Clean: percent(counts.pass1_clean, counts.model_answers),
+      pass1Clean: percent(sums.pass1, sums.answers),
     },
+    // The rows each rate was worked out from. 0 means the rate is not recorded.
+    eligible: { ...eligible, answersWarned: answersChecked },
   };
 }
 
@@ -489,7 +563,7 @@ export async function collectEvals(options = {}) {
     safety,
     truncated: [...budget.truncated].sort(),
     skipped: budget.skipped,
-    read: { bytes: budget.bytes, files: budget.files, records: budget.records },
+    read: { bytes: budget.bytes, files: budget.files, records: budget.records, inspected: budget.inspected },
   };
 }
 
@@ -513,6 +587,14 @@ const shown = (value, unit = "") => (value === null || value === undefined ? "n/
 const NOT_RECORDED = "not recorded";
 function countOf(agg, name) {
   return agg.recorded.includes(name) ? String(agg.counts[name]) : NOT_RECORDED;
+}
+
+// A rate with the number of rows it was worked out from, or "not recorded"
+// when no row in the window measured it.
+function rateOf(agg, name, unit, noun) {
+  const rows = agg.eligible?.[name] ?? 0;
+  if (rows === 0) return NOT_RECORDED;
+  return `${shown(agg.rates[name], unit)} (${rows} ${noun}${rows === 1 ? "" : "s"})`;
 }
 
 function table(rows, empty) {
@@ -599,8 +681,8 @@ export function renderEvalsPage(data, { style = "" } = {}) {
   <section class="wide" data-evals="strip">
     <h2>Safety-Eval and Ontology Coverage</h2>
     ${table([
-      ["Unmapped collectors", shown(agg.rates.unmappedCollectors, "%")],
-      ["Abstentions per run", shown(agg.rates.abstentionsPerRun)],
+      ["Unmapped collectors", rateOf(agg, "unmappedCollectors", "%", "run")],
+      ["Abstentions per run", rateOf(agg, "abstentionsPerRun", "", "run")],
     ], "")}
     ${safety}
   </section>
@@ -612,17 +694,17 @@ export function renderEvalsPage(data, { style = "" } = {}) {
     <h2>Wrong answers and grounding</h2>
     ${agg.answersChecked === 0 ? `<p class="dim">${escapeHtml(noRows ? empty : "No model answer was checked in this window.")}</p>` : table([
       ["Answers checked", String(agg.answersChecked)],
-      ["Answers with a warning", shown(agg.rates.answersWarned, "%")],
+      ["Answers with a warning", rateOf(agg, "answersWarned", "%", "answer")],
       ...EVAL_GUARD_CODES.map((code) => [code, String(agg.warnings[code])]),
     ], "")}
   </section>
   <section class="wide" data-evals="funnel">
     <h2>Guardrail funnel</h2>
-    ${noRows ? `<p class="dim">${escapeHtml(empty)}</p>` : table([...FUNNEL.map((name) => [LABELS[name], countOf(agg, name)]), ["Clean on the first pass (share)", shown(agg.rates.pass1Clean, "%")]], "")}
+    ${noRows ? `<p class="dim">${escapeHtml(empty)}</p>` : table([...FUNNEL.map((name) => [LABELS[name], countOf(agg, name)]), ["Clean on the first pass (share)", rateOf(agg, "pass1Clean", "%", "run")]], "")}
   </section>
   <section class="wide" data-evals="options">
     <h2>Option evaluation</h2>
-    ${agg.counts.option_count === 0 ? `<p class="dim">No option was scored in this window.</p>` : table([
+    ${!agg.recorded.includes("option_count") ? `<p class="dim" data-evals="options-not-recorded">Not recorded: no options run in this window.</p>` : table([
       ["Options scored", String(agg.counts.option_count)],
       ...OPTION_EVAL_BACKENDS.map((name) => [`backend ${name}`, String(agg.backends[name])]),
       ...OPTION_EVAL_OPERATORS.map((name) => [`operator ${name}`, String(agg.operators[name])]),

@@ -17,6 +17,7 @@ import {
   aggregateEvalRows, collectEvals, DEFAULT_EVAL_WINDOW, HINDSIGHT_KIND, MAX_EVAL_FILE_BYTES, MAX_EVAL_FILES, MAX_EVAL_MODELS, MAX_EVAL_RECORDS,
   MAX_EVAL_TOTAL_BYTES, parseEvalQuery, parseHindsightSummary, percent, renderEvalChip, renderEvalsPage, VIOLATION_CATEGORIES,
 } from "../src/evals-page.mjs";
+import * as evalsPage from "../src/evals-page.mjs";
 import { appendEvalTrace, buildEvalEntry, evalFileName } from "../src/memory-traces.mjs";
 import { proseGateCounts } from "../src/prose-gate.mjs";
 
@@ -356,13 +357,111 @@ test("caps: records, bytes per file, bytes per request, files and models each sh
   assert.deepEqual(data.truncated, ["files"]);
   await rm(dream, { recursive: true });
 
-  // Models: more distinct labels than the cap fold into other.
-  await writeRows(memory, Array.from({ length: MAX_EVAL_MODELS + 4 }, (_, i) => row({ model: `model-${String(i).padStart(2, "0")}` })));
+  // Models: none and other count inside the cap. 32 ordinary labels and both
+  // reserved ones give 32 model rows: 30 ordinary, none and other.
+  await writeRows(memory, [
+    ...Array.from({ length: MAX_EVAL_MODELS }, (_, i) => row({ model: `model-${String(i).padStart(2, "0")}` })),
+    row({ model: "none" }),
+    row({ model: "other" }),
+  ]);
   data = await collectEvals({ memoryPath: memory, query: query(), now: NOW });
   assert.deepEqual(data.truncated, ["models"]);
-  assert.equal(data.aggregate.models.length, MAX_EVAL_MODELS + 1);
+  assert.equal(data.aggregate.models.length, MAX_EVAL_MODELS);
+  assert.ok(data.aggregate.models.includes("none"));
   assert.ok(data.aggregate.models.includes("other"));
-  assert.equal(data.aggregate.slices.find((slice) => slice.model === "other").runs, 4);
+  assert.equal(data.aggregate.slices.length, MAX_EVAL_MODELS);
+  assert.equal(data.aggregate.slices.find((slice) => slice.model === "other").runs, 3, "two folded labels and the other row");
+  const choices = [...renderEvalsPage(data).matchAll(/<option value="([^"]+)"/g)].map((match) => match[1]).filter((value) => !["24h", "7d", "30d"].includes(value) && !EVAL_SURFACES_ON_PAGE.includes(value));
+  assert.equal(choices.length, MAX_EVAL_MODELS, "the model filter offers at most 32 labels");
+});
+
+test("discovery is bounded: unrelated, linked and folder entries are charged, daily files are opened by date, and an exhausted budget shows truncated", async () => {
+  const { base, paths } = await fixture();
+  const memory = paths.memoryPath;
+  // The month folder holds the day's file among 1500 unrelated names. It is never listed.
+  const month = path.join(memory, "traces", "2026-12");
+  await mkdir(month, { recursive: true });
+  await writeFile(path.join(month, evalFileName(NOW)), lineOf(row({ counts: { repaired: 1 } })));
+  for (let i = 0; i < 1500; i += 1) await writeFile(path.join(month, `unrelated-${i}.txt`), "");
+  // memory/dream holds 1500 unrelated names, 300 links named like summaries and 300 folders named like them.
+  const dream = path.join(memory, "dream");
+  await mkdir(dream, { recursive: true });
+  const target = path.join(base, "target.json");
+  await writeFile(target, "{}");
+  for (let i = 0; i < 1500; i += 1) await writeFile(path.join(dream, `note-${i}.txt`), "");
+  for (let i = 0; i < 300; i += 1) await symlink(target, path.join(dream, `link-${i}.json`));
+  for (let i = 0; i < 300; i += 1) await mkdir(path.join(dream, `folder-${i}.json`));
+
+  const data = await collectEvals({ memoryPath: memory, outboxPath: paths.outboxPath, safetyEvalDir: paths.safetyEvalDir, query: query("window=30d"), now: NOW });
+  assert.equal(data.aggregate.runs, 1, "the day's file is found by its date, whatever else the folder holds");
+  // Behaviour first: the scan stopped, said so, and did not walk every link and folder.
+  assert.ok(data.truncated.includes("discovery"), `truncated: ${data.truncated.join(",")}`);
+  assert.match(renderEvalsPage(data), /A read cap was hit \([^)]*discovery/);
+  const MAX_EVAL_DISCOVERY = 512;
+  assert.ok(data.skipped.links + data.skipped.not_regular < 600, `skipped ${data.skipped.links} links and ${data.skipped.not_regular} folders`);
+  assert.equal(data.read.inspected, MAX_EVAL_DISCOVERY);
+  assert.equal(evalsPage.MAX_EVAL_DISCOVERY, MAX_EVAL_DISCOVERY);
+
+  // With only the month folder's noise, nothing is listed and nothing is cut.
+  await rm(dream, { recursive: true });
+  const quiet = await collectEvals({ memoryPath: memory, query: query("window=30d"), now: NOW });
+  assert.equal(quiet.aggregate.runs, 1);
+  assert.deepEqual(quiet.truncated, []);
+  assert.ok(quiet.read.inspected < 64, `inspected ${quiet.read.inspected}`);
+});
+
+const EVAL_SURFACES_ON_PAGE = ["triage", "health", "diagnose", "options", "pi", "claude-code", "opencode"];
+
+test("rates use only the rows that measured them: an options-only window and a mixed window", async () => {
+  // Options rows carry option_count and mapped_collectors, never abstentions or unmapped collectors.
+  const optionsOnly = [
+    row({ surface: "options", model: "none", counts: { option_count: 3, mapped_collectors: 2, refused_or_malformed_calls: 0 } }),
+    row({ surface: "options", model: "none", counts: { option_count: 0, mapped_collectors: 1 } }),
+  ];
+  let agg = aggregateEvalRows(optionsOnly);
+  assert.equal(agg.rates.abstentionsPerRun, null);
+  assert.equal(agg.rates.unmappedCollectors, null);
+  assert.deepEqual(agg.eligible, { unmappedCollectors: 0, abstentionsPerRun: 0, pass1Clean: 0, answersWarned: 0 });
+  let html = renderEvalsPage({ ...(await collectEvals({ query: query(), now: NOW })), aggregate: agg });
+  assert.match(html, /Abstentions per run<\/th><td>not recorded</);
+  assert.match(html, /Unmapped collectors<\/th><td>not recorded</);
+  assert.match(html, /Clean on the first pass \(share\)<\/th><td>not recorded</);
+  // An options run that scored nothing recorded 0, which is shown as 0.
+  assert.match(html, /Options scored<\/th><td>3</);
+
+  // Mixed: one diagnose run that measured both, one triage run with abstentions only, and options rows.
+  const mixed = [
+    ...optionsOnly,
+    row({ surface: "diagnose", model: "none", counts: { mapped_collectors: 3, unmapped_collectors: 1, abstention_count: 2 } }),
+    row({ surface: "triage", counts: { abstention_count: 4, observed_collectors: 1, model_answers: 1, pass1_clean: 1 } }),
+    row({ surface: "triage", model: "none", counts: { abstention_count: 0, model_answers: 0, pass1_clean: 0 } }),
+  ];
+  agg = aggregateEvalRows(mixed);
+  assert.equal(agg.runs, 5);
+  assert.equal(agg.rates.unmappedCollectors, 25, "1 of 4 from the diagnose row only, not diluted by the options rows' mapped collectors");
+  assert.equal(agg.rates.abstentionsPerRun, 2, "6 abstentions over the 3 rows that counted them, not over 5 runs");
+  assert.equal(agg.rates.pass1Clean, 100, "a run with no model answer is not in the share");
+  assert.deepEqual(agg.eligible, { unmappedCollectors: 1, abstentionsPerRun: 3, pass1Clean: 1, answersWarned: 0 });
+  html = renderEvalsPage({ ...(await collectEvals({ query: query(), now: NOW })), aggregate: agg });
+  assert.match(html, /Unmapped collectors<\/th><td>25% \(1 run\)</);
+  assert.match(html, /Abstentions per run<\/th><td>2 \(3 runs\)</);
+
+  // A run that measured zero is eligible: a true 0% is shown, not "not recorded".
+  agg = aggregateEvalRows([row({ surface: "diagnose", model: "none", counts: { mapped_collectors: 2, unmapped_collectors: 0, abstention_count: 0 } })]);
+  assert.deepEqual(agg.eligible, { unmappedCollectors: 1, abstentionsPerRun: 1, pass1Clean: 0, answersWarned: 0 });
+  html = renderEvalsPage({ ...(await collectEvals({ query: query(), now: NOW })), aggregate: agg });
+  assert.match(html, /Unmapped collectors<\/th><td>0% \(1 run\)</);
+  assert.match(html, /Abstentions per run<\/th><td>0 \(1 run\)</);
+});
+
+test("option evaluation: an absent option_count is not recorded, an explicit 0 is shown as 0", async () => {
+  const base = await collectEvals({ query: query(), now: NOW });
+  const absent = renderEvalsPage({ ...base, aggregate: aggregateEvalRows([row({ counts: { abstention_count: 1 } })]) });
+  assert.match(absent, /data-evals="options-not-recorded">Not recorded/);
+  assert.doesNotMatch(absent, /Options scored<\/th>/);
+  const zero = renderEvalsPage({ ...base, aggregate: aggregateEvalRows([row({ surface: "options", model: "none", counts: { option_count: 0 } })]) });
+  assert.match(zero, /Options scored<\/th><td>0</);
+  assert.doesNotMatch(zero, /options-not-recorded/);
 });
 
 test("VIOLATION_CATEGORIES is the pinned ontology's fifteen, and holds every category the harness and its pinned fixtures use", async () => {
@@ -454,8 +553,8 @@ test("empty and unavailable states, and no division by zero", async () => {
   assert.match(html, /No eval telemetry has been recorded on this machine yet\./);
   assert.match(html, /unavailable: no audit log under outbox\/audit\//);
   assert.match(html, /unavailable: no hindsight calibration summary/);
-  assert.match(html, /Unmapped collectors<\/th><td>n\/a/);
-  assert.match(html, /Abstentions per run<\/th><td>n\/a/);
+  assert.match(html, /Unmapped collectors<\/th><td>not recorded/);
+  assert.match(html, /Abstentions per run<\/th><td>not recorded/);
   assert.equal(html.includes("NaN"), false);
   assert.equal(html.includes("Infinity"), false);
   assert.match(renderEvalChip(empty), /none recorded/);

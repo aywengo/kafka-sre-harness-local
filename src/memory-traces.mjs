@@ -4,12 +4,13 @@
 // are not a second source of truth, and nothing reads them to make a decision.
 //
 // This is a leaf module: scrub.mjs and Node only, so a hook can load it after
-// its answer is written. A write takes no lock, and a failed write is
-// { ok: false } and changes nothing else.
+// its answer is written. A session trace write takes no lock. An eval write
+// takes a short lockfile beside its daily file (see takeLock). A failed write
+// is { ok: false } and changes nothing else.
 
-import { createHash } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import { constants } from "node:fs";
-import { lstat, mkdir, open, readdir, readFile } from "node:fs/promises";
+import { link, lstat, mkdir, open, readdir, readFile, rename, unlink } from "node:fs/promises";
 import path from "node:path";
 import { scrubText } from "./scrub.mjs";
 
@@ -199,21 +200,158 @@ async function writeTrace(memoryDir, row, fileName = `${row.session_id}.jsonl`, 
   await plainDir(month);
   const text = `${JSON.stringify(row)}\n`;
   if (Buffer.byteLength(text) > MAX_LINE_BYTES) throw new Error("The trace line is too long.");
+  if (!strictCap) return appendLine(file, text, false);
+  // An eval file's size check and its append are one step across processes:
+  // two writers near the cap could otherwise both pass the check. Lines from
+  // this process join one queue for the file, and one drainer appends them
+  // under the lockfile, so only other processes contend for it.
+  return new Promise((resolve, reject) => {
+    let queue = evalQueues.get(file);
+    if (!queue) {
+      queue = { lines: [], draining: false };
+      evalQueues.set(file, queue);
+    }
+    queue.lines.push({ text, resolve, reject });
+    if (!queue.draining) drainEvalQueue(file, queue);
+  });
+}
+
+// At most this many queued lines are appended under one hold of the lock.
+const MAX_LINES_PER_LOCK = 64;
+const evalQueues = new Map();
+
+async function drainEvalQueue(file, queue) {
+  queue.draining = true;
+  while (queue.lines.length > 0) {
+    const turn = queue.lines.splice(0, MAX_LINES_PER_LOCK);
+    let release = null;
+    let handle = null;
+    try {
+      release = await takeLock(`${file}.lock`);
+      handle = await open(file, OPEN_FLAGS, 0o600);
+      for (const item of turn) {
+        try {
+          await appendTo(handle, item.text, true);
+          item.resolve();
+        } catch (error) {
+          item.reject(error);
+        }
+      }
+    } catch (error) {
+      for (const item of turn) item.reject(error);
+    } finally {
+      await handle?.close().catch(() => undefined);
+      await release?.();
+    }
+  }
+  queue.draining = false;
+  evalQueues.delete(file);
+}
+
+// The lock beside an eval file: one file made with O_CREAT|O_EXCL, so only one
+// writer holds it. A writer that cannot take it in LOCK_ATTEMPTS tries gives
+// up, and nothing is written. A lock older than LOCK_STALE_MS was left by a
+// writer that died between the two steps, and is removed. A lock that is a
+// link or not a regular file is never touched, and nothing is written.
+export const LOCK_STALE_MS = 2000;
+// At most about 800 ms of waiting, inside the eval write's 1000 ms timer.
+const LOCK_ATTEMPTS = 40;
+const LOCK_RETRY_MS = 10;
+const LOCK_FLAGS = (constants.O_WRONLY ?? 0) | (constants.O_CREAT ?? 0) | (constants.O_EXCL ?? 0) | (constants.O_NOFOLLOW ?? 0);
+
+async function takeLock(lockPath) {
+  for (let attempt = 0; attempt < LOCK_ATTEMPTS; attempt += 1) {
+    try {
+      const handle = await open(lockPath, LOCK_FLAGS, 0o600);
+      let ino;
+      try {
+        ino = (await handle.stat()).ino;
+      } finally {
+        await handle.close();
+      }
+      return async () => {
+        // Only this writer's own lock is removed.
+        try {
+          const now = await lstat(lockPath);
+          if (now.ino === ino) await unlink(lockPath);
+        } catch {
+          // Already gone.
+        }
+      };
+    } catch (error) {
+      if (error?.code !== "EEXIST") throw error;
+    }
+    let held;
+    try {
+      held = await lstat(lockPath);
+    } catch {
+      continue;
+    }
+    if (held.isSymbolicLink() || !held.isFile()) throw new Error("The eval lock is not a regular file.");
+    if (Date.now() - held.mtimeMs > LOCK_STALE_MS) {
+      await clearStaleLock(lockPath);
+      continue;
+    }
+    await new Promise((resolve) => {
+      setTimeout(resolve, LOCK_RETRY_MS + Math.floor(Math.random() * LOCK_RETRY_MS));
+    });
+  }
+  throw new Error("The eval file is busy.");
+}
+
+// Removes the lock at lockPath only when the file it removes is stale. Judging
+// the path and then unlinking it would be two steps: another waiter could clear
+// the same stale lock and take a fresh one in between, and the unlink would then
+// delete that live lock (on Linux the fresh lock can even reuse the old inode
+// number). So the lock is first moved aside in one rename, and only the file
+// that was moved is judged. A live lock moved by mistake is linked back to its
+// name, with its inode, so its writer still releases it, unless a newer writer
+// already holds the name. Never throws. True when a stale lock was removed.
+export async function clearStaleLock(lockPath, now = Date.now()) {
+  const aside = `${lockPath}.${process.pid}.${randomBytes(6).toString("hex")}.stale`;
+  try {
+    await rename(lockPath, aside);
+  } catch {
+    // Gone already: released, or cleared by another waiter.
+    return false;
+  }
+  try {
+    const moved = await lstat(aside);
+    if (!moved.isFile()) {
+      // Not a lock this module makes: put it back as it was.
+      await rename(aside, lockPath).catch(() => undefined);
+      return false;
+    }
+    if (now - moved.mtimeMs > LOCK_STALE_MS) return true;
+    await link(aside, lockPath).catch(() => undefined);
+    return false;
+  } catch {
+    return false;
+  } finally {
+    await unlink(aside).catch(() => undefined);
+  }
+}
+
+async function appendLine(file, text, strictCap) {
   const handle = await open(file, OPEN_FLAGS, 0o600);
   try {
-    const info = await handle.stat();
-    if (!info.isFile()) throw new Error("The trace file is not a regular file.");
-    if (info.size > MAX_FILE_BYTES) throw new Error("The trace file is full.");
-    // An eval file never grows past the cap, even by one line.
-    if (strictCap && info.size + Buffer.byteLength(text) > MAX_FILE_BYTES) throw new Error("The eval file is full.");
-    // One write of the whole line through an O_APPEND handle, so two writers
-    // never interleave inside a line.
-    const bytes = Buffer.from(text, "utf8");
-    const { bytesWritten } = await handle.write(bytes, 0, bytes.length, null);
-    if (bytesWritten !== bytes.length) throw new Error("The trace line was cut short.");
+    await appendTo(handle, text, strictCap);
   } finally {
     await handle.close();
   }
+}
+
+async function appendTo(handle, text, strictCap) {
+  const info = await handle.stat();
+  if (!info.isFile()) throw new Error("The trace file is not a regular file.");
+  if (info.size > MAX_FILE_BYTES) throw new Error("The trace file is full.");
+  // An eval file never grows past the cap, even by one line.
+  if (strictCap && info.size + Buffer.byteLength(text) > MAX_FILE_BYTES) throw new Error("The eval file is full.");
+  // One write of the whole line through an O_APPEND handle, so two writers
+  // never interleave inside a line.
+  const bytes = Buffer.from(text, "utf8");
+  const { bytesWritten } = await handle.write(bytes, 0, bytes.length, null);
+  if (bytesWritten !== bytes.length) throw new Error("The trace line was cut short.");
 }
 
 // Never throws. { ok: true, entry } when the line was written, { ok: false }

@@ -7,7 +7,7 @@
 
 import { scrubText } from "./scrub.mjs";
 import { tidyBriefText } from "./style.mjs";
-import { extractProposals, hasForgedClaim, scrubClaims } from "./verifier-proposals.mjs";
+import { extractProposals, forgedClaimKinds, hasForgedClaim, scrubClaims } from "./verifier-proposals.mjs";
 
 // Stands where a span was until the lines around it are tidied. A private-use
 // character, removed from the input first, so the model cannot write one.
@@ -66,11 +66,19 @@ function stripOnce(text, spans) {
 // or when the spans could not all be removed. Prose with nothing to strip is
 // only redacted, scrubbed, and trimmed.
 export function sanitizeNoteTakerProse(rawText) {
+  const { cleanText, strippedCount } = gate(rawText);
+  return { cleanText, strippedCount, hadProposals: strippedCount > 0 };
+}
+
+// The gate itself. commandCount is the part of strippedCount that was a
+// command; manifests and configs are the rest.
+function gate(rawText) {
   // scrubText, not redactSecrets alone: prose can carry an Authorization or
   // Bearer value, or a name=value / name: value pair, with no flag in front.
   const first = strip(scrubText(String(rawText ?? "")).replaceAll(GAP, ""));
   let cleanText = scrubClaims(first.text).trim();
   let strippedCount = first.count;
+  let commandCount = first.commands;
   // A brief is laid out by tidyBriefText when it is kept, which puts each
   // sentence of a one-line answer on a line of its own. A command that closed
   // the paragraph then starts a line, so the laid-out text is read too.
@@ -79,10 +87,11 @@ export function sanitizeNoteTakerProse(rawText) {
     const second = strip(laidOut);
     cleanText = scrubClaims(second.text).trim();
     strippedCount += second.count;
+    commandCount += second.commands;
   }
   // Fail closed: what cannot be cleaned is not kept.
   if (holdsProposal(cleanText) || holdsProposal(tidyBriefText(cleanText)) || hasForgedClaim(cleanText)) cleanText = "";
-  return { cleanText, strippedCount, hadProposals: strippedCount > 0 };
+  return { cleanText, strippedCount, commandCount };
 }
 
 function holdsProposal(text) {
@@ -92,26 +101,35 @@ function holdsProposal(text) {
 function strip(source) {
   let text = source;
   let count = 0;
+  let commands = 0;
   for (let pass = 0; pass < MAX_PASSES; pass += 1) {
     const spans = extractProposals(text);
     if (spans.length === 0) break;
     count += spans.length;
+    commands += spans.filter((span) => span.kind === "command").length;
     text = stripOnce(text, spans);
   }
-  return { text, count };
+  return { text, count, commands };
 }
 
 // What the gate did to one answer, as counts only, for eval telemetry. It runs
 // the same gate as sanitizeNoteTakerProse and returns no text. A caller with
 // one of the closed eval surfaces records it; the dashboard and the journal
 // have none, so they record nothing.
+//   prose_commands_stripped  commands removed from the prose (a manifest or a
+//                            config removed is not a command)
+//   forged_claims            1 when the model wrote a verifier stamp or a
+//                            "safe to run" claim itself
+//   refused_model_scores     1 when the model wrote a Risk or Solves score itself
 export function proseGateCounts(rawText) {
   const raw = String(rawText ?? "");
   const scrubbed = scrubText(raw);
-  const { cleanText, strippedCount } = sanitizeNoteTakerProse(raw);
+  const { cleanText, commandCount } = gate(raw);
+  const forged = forgedClaimKinds(scrubbed.replaceAll(GAP, ""));
   return {
-    prose_commands_stripped: strippedCount,
-    forged_claims: hasForgedClaim(scrubbed.replaceAll(GAP, "")) ? 1 : 0,
+    prose_commands_stripped: commandCount,
+    forged_claims: forged.stamps ? 1 : 0,
+    refused_model_scores: forged.scores ? 1 : 0,
     scrub_hits: scrubbed === raw ? 0 : 1,
     quarantined: raw.trim() !== "" && cleanText === "" ? 1 : 0,
   };

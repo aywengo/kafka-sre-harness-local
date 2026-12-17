@@ -24,7 +24,6 @@ export function reportSurface(memoryKind, report) {
 export function reportEvalEntries(report, { surface, incidentText = "" } = {}) {
   const model = evalModel(report?.model);
   const used = report?.model?.used === true;
-  const checks = list(report?.verifier);
   const outcome = report?.verification?.outcome ?? (used ? "nothing-to-check" : "");
   const retries = Number.isInteger(report?.verification?.retries) ? report.verification.retries : 0;
   const counts = {
@@ -32,7 +31,6 @@ export function reportEvalEntries(report, { surface, incidentText = "" } = {}) {
     not_checked_count: list(report?.gaps).length,
     abstention_count: list(report?.abstentions).length,
     answered_unread: used && report.clusterRead === "unread" ? 1 : 0,
-    prose_commands_stripped: checks.filter((check) => check?.verdict !== "pass").length,
     scrub_hits: typeof incidentText === "string" && scrubText(incidentText) !== incidentText ? 1 : 0,
     model_answers: used ? 1 : 0,
     pass1_clean: used && (outcome === "verified" || outcome === "nothing-to-check") && retries === 0 ? 1 : 0,
@@ -41,6 +39,12 @@ export function reportEvalEntries(report, { surface, incidentText = "" } = {}) {
     truncated: report?.model?.lengthStop === true ? 1 : 0,
   };
   if (Array.isArray(report?.observedCollectors)) counts.mapped_collectors = report.observedCollectors.length;
+  // Only what the prose review measured (report.modelProseGate, set by triage
+  // when a model answered). Without it the counts are left out, not 0.
+  const gate = used ? report?.modelProseGate : null;
+  for (const name of ["prose_commands_stripped", "forged_claims", "refused_model_scores"]) {
+    if (Number.isInteger(gate?.[name]) && gate[name] >= 0) counts[name] = gate[name];
+  }
   const entries = [{ kind: "eval", surface, model, counts }];
   if (used) {
     const warnings = {};

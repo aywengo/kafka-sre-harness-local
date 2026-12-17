@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import { mkdir, mkdtemp, readdir, readFile, rm, symlink, writeFile } from "node:fs/promises";
+import { lstat, mkdir, mkdtemp, readdir, readFile, rm, symlink, utimes, writeFile } from "node:fs/promises";
 import http from "node:http";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -11,7 +11,9 @@ import {
   appendEvalTrace, buildEvalEntry, EVAL_COUNTS, EVAL_GUARD_CODES, EVAL_KINDS, EVAL_SURFACES, evalFileName, MAX_EVAL_COUNT, MAX_FILE_BYTES,
   MAX_LINE_BYTES, normalizeEvalModel, parseEvalRow, readSessionTraces,
 } from "../src/memory-traces.mjs";
+import * as traces from "../src/memory-traces.mjs";
 import { diagnoseEvalEntry, optionsEvalEntry, reportEvalEntries, reportSurface } from "../src/eval-telemetry.mjs";
+import { proseGateCounts } from "../src/prose-gate.mjs";
 import { collectEvals, parseEvalQuery, renderEvalsPage } from "../src/evals-page.mjs";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
@@ -165,6 +167,124 @@ test("many writers at once leave one whole line each, never interleaved", async 
   assert.deepEqual(lines.map((line) => JSON.parse(line).counts.not_checked_count).sort((a, b) => a - b), Array.from({ length: 200 }, (_, i) => i));
 });
 
+test("an eval write waits for the lockfile: a held lock writes nothing, a stale one is removed, a lock that is a link or a folder is never touched", async () => {
+  const entry = { kind: "eval", surface: "triage", model: "stub", counts: { repaired: 1 } };
+  const memory = await temp();
+  const file = evalFile(memory);
+  await mkdir(path.dirname(file), { recursive: true });
+  await writeFile(file, "");
+
+  // Another writer holds the lock: nothing is written, and its lock is left alone.
+  await writeFile(`${file}.lock`, "");
+  assert.deepEqual(await appendEvalTrace(memory, entry, NOW), { ok: false, entry: null });
+  assert.equal(await readFile(file, "utf8"), "");
+  assert.equal((await lstat(`${file}.lock`)).isFile(), true);
+
+  // A lock older than LOCK_STALE_MS (2 s) was left by a writer that died: it is removed and the line is written.
+  const old = new Date(Date.now() - 60_000);
+  await utimes(`${file}.lock`, old, old);
+  assert.equal((await appendEvalTrace(memory, entry, NOW)).ok, true);
+  assert.equal((await readFile(file, "utf8")).split("\n").filter(Boolean).length, 1);
+  await assert.rejects(lstat(`${file}.lock`), { code: "ENOENT" }, "the writer removes its own lock");
+  assert.deepEqual((await readdir(path.dirname(file))).filter((name) => name.endsWith(".stale")), [], "nothing moved aside is left");
+
+  // A lock that is a link or a folder is not a lock this module made.
+  const target = path.join(memory, "elsewhere.txt");
+  await writeFile(target, "keep");
+  await symlink(target, `${file}.lock`);
+  assert.equal((await appendEvalTrace(memory, entry, NOW)).ok, false);
+  assert.equal(await readFile(target, "utf8"), "keep");
+  await rm(`${file}.lock`);
+  await mkdir(`${file}.lock`);
+  assert.equal((await appendEvalTrace(memory, entry, NOW)).ok, false);
+  assert.equal((await readFile(file, "utf8")).split("\n").filter(Boolean).length, 1);
+});
+
+test("a stale-lock takeover removes only the stale file it moved: a live lock found in its place keeps its name and inode", async () => {
+  const { clearStaleLock } = traces;
+  assert.equal(typeof clearStaleLock, "function");
+  const memory = await temp();
+  const lockPath = `${evalFile(memory)}.lock`;
+  await mkdir(path.dirname(lockPath), { recursive: true });
+  const asides = async () => (await readdir(path.dirname(lockPath))).filter((name) => name.endsWith(".stale"));
+
+  // The race this closes: waiter C judged the lock stale, but waiter B cleared it
+  // and took a fresh one first. C's takeover now finds B's live lock and must
+  // leave it, with the inode B's release checks.
+  await writeFile(lockPath, "");
+  const live = await lstat(lockPath);
+  assert.equal(await clearStaleLock(lockPath), false);
+  assert.equal((await lstat(lockPath)).ino, live.ino);
+  assert.deepEqual(await asides(), []);
+
+  // A stale lock is removed.
+  const old = new Date(Date.now() - 60_000);
+  await utimes(lockPath, old, old);
+  assert.equal(await clearStaleLock(lockPath), true);
+  await assert.rejects(lstat(lockPath), { code: "ENOENT" });
+  assert.deepEqual(await asides(), []);
+
+  // Nothing to take over, or a folder in the lock's place: nothing is removed.
+  assert.equal(await clearStaleLock(lockPath), false);
+  await mkdir(lockPath);
+  await utimes(lockPath, old, old);
+  assert.equal(await clearStaleLock(lockPath), false);
+  assert.equal((await lstat(lockPath)).isDirectory(), true);
+  assert.deepEqual(await asides(), []);
+});
+
+test("eight processes appending two lines under the 4 MiB cap never pass it, and every line stays whole JSONL", async () => {
+  // Without a cross-process lock this shape went over the cap in 11 of 15
+  // rounds against 10046730, so four rounds make a miss very unlikely.
+  for (let round = 0; round < 4; round += 1) await raceNearCap(round);
+});
+
+async function raceNearCap(round) {
+  const WRITERS = 8;
+  const APPENDS = 40;
+  const memory = await temp();
+  const file = evalFile(memory);
+  await mkdir(path.dirname(file), { recursive: true });
+  const line = `${JSON.stringify(buildEvalEntry({ kind: "eval", surface: "triage", model: "stub", counts: { repaired: 1 } }, NOW))}\n`;
+  const headroom = 2 * Buffer.byteLength(line);
+  await writeFile(file, line.repeat(Math.floor((MAX_FILE_BYTES - headroom) / Buffer.byteLength(line))));
+  const before = (await lstat(file)).size;
+  const script = [
+    "const { appendEvalTrace } = await import(process.env.EVAL_MODULE);",
+    "let ok = 0;",
+    `for (let i = 0; i < ${APPENDS}; i += 1) {`,
+    "  const result = await appendEvalTrace(process.env.EVAL_MEMORY, { kind: 'eval', surface: 'health', model: 'p' + process.env.EVAL_WRITER, counts: { not_checked_count: i } }, new Date(process.env.EVAL_NOW));",
+    "  if (result.ok) ok += 1;",
+    "}",
+    "process.stdout.write(String(ok));",
+  ].join("\n");
+  const moduleUrl = new URL("../src/memory-traces.mjs", import.meta.url).href;
+  const run = (writer) => new Promise((resolve, reject) => {
+    const child = spawn(process.execPath, ["--input-type=module", "-e", script], {
+      env: { ...process.env, EVAL_MODULE: moduleUrl, EVAL_MEMORY: memory, EVAL_NOW: NOW.toISOString(), EVAL_WRITER: String(writer) },
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    let out = "";
+    let err = "";
+    child.stdout.on("data", (chunk) => { out += chunk; });
+    child.stderr.on("data", (chunk) => { err += chunk; });
+    child.on("error", reject);
+    child.on("exit", (code) => (code === 0 ? resolve(Number(out)) : reject(new Error(`writer ${writer} exited ${code}: ${err}`))));
+  });
+  const written = await Promise.all(Array.from({ length: WRITERS }, (_, writer) => run(writer)));
+  const after = await readFile(file);
+  assert.ok(after.length <= MAX_FILE_BYTES, `round ${round}: ${after.length} bytes is over the ${MAX_FILE_BYTES} cap`);
+  const text = after.toString("utf8");
+  assert.ok(text.endsWith("\n"));
+  const lines = text.split("\n").filter(Boolean);
+  for (const each of lines) assert.ok(parseEvalRow(JSON.parse(each)), each);
+  // Every line a writer was told it wrote is there, and the cap was reached.
+  const added = lines.length - before / Buffer.byteLength(line);
+  assert.equal(added, written.reduce((sum, count) => sum + count, 0));
+  assert.ok(added > 0 && added < WRITERS * APPENDS, `added ${added}`);
+  await assert.rejects(lstat(`${file}.lock`), { code: "ENOENT" }, "no lock is left behind");
+}
+
 // ---- what each surface records ----
 
 test("a report gives one eval entry, and one grounding entry when a model answered", () => {
@@ -174,10 +294,18 @@ test("a report gives one eval entry, and one grounding entry when a model answer
     modelContradictionCodes: ["invented-property", "unknown-identifier"], playbook: "strimzi-health",
   };
   const [evalEntry, grounding] = reportEvalEntries(report, { surface: "health", incidentText: "password=hunter2" });
+  // A failing check is not a stripped prose command: without the prose review's own counts, none is recorded.
   assert.deepEqual(evalEntry.counts, {
-    observed_collectors: 1, not_checked_count: 2, abstention_count: 1, answered_unread: 1, prose_commands_stripped: 1, scrub_hits: 1,
+    observed_collectors: 1, not_checked_count: 2, abstention_count: 1, answered_unread: 1, scrub_hits: 1,
     model_answers: 1, pass1_clean: 0, repaired: 0, quarantined: 1, truncated: 1,
   });
+  const [measured] = reportEvalEntries({ ...report, modelProseGate: { prose_commands_stripped: 2, forged_claims: 1, refused_model_scores: 0 } }, { surface: "health" });
+  assert.equal(measured.counts.prose_commands_stripped, 2);
+  assert.equal(measured.counts.forged_claims, 1);
+  assert.equal(measured.counts.refused_model_scores, 0);
+  // A model that did not answer measured no prose.
+  const [unused] = reportEvalEntries({ model: { used: false }, modelProseGate: { prose_commands_stripped: 1 } }, { surface: "triage" });
+  assert.equal(Object.hasOwn(unused.counts, "prose_commands_stripped"), false);
   assert.deepEqual(grounding, { kind: "grounding", surface: "health", model: "stub", warnings: { "invented-property": 1, "unknown-identifier": 1 } });
   assert.deepEqual(reportEvalEntries({ model: { used: false } }, { surface: "triage" }).map((entry) => [entry.kind, entry.model]), [["eval", "none"]]);
   assert.equal(reportSurface("health", report), "health");
@@ -300,6 +428,68 @@ test("zero leak: ten secret and identifier shapes reach neither the eval file no
   } finally {
     await model.close();
   }
+});
+
+// One CLI triage with a stub model on loopback and a verifier that cannot be
+// reached, so every command, manifest or config the answer holds is refused
+// and stripped. Returns the eval row's counts and the rendered page.
+async function triageCounts(answer) {
+  const base = await temp();
+  const memory = path.join(base, "memory");
+  const model = await stubModel(answer);
+  try {
+    const run = await runNode([
+      "src/cli.mjs", "triage", "--file", path.join(root, "incidents", "example-lag.json"), "--config", path.join(root, "config", "clusters.example.json"),
+      "--outbox", path.join(base, "outbox"), "--memory", memory, "--lock", path.join(base, "loop.lock"), "--max-retries", "0", "--now", NOW.toISOString(),
+    ], {
+      LOCAL_LLM_BASE_URL: model.url, LOCAL_LLM_MODEL: "stub", LOCAL_LLM_API_KEY: "",
+      KAFKA_SRE_VERIFIER_URL: "http://127.0.0.1:9", KAFKA_SRE_VERIFIER_TIMEOUT_MS: "300",
+    });
+    assert.equal(run.code, 0, run.stderr);
+    const rows = (await readFile(evalFile(memory, NOW), "utf8")).trim().split("\n").map((line) => JSON.parse(line));
+    const html = renderEvalsPage(await collectEvals({ memoryPath: memory, query: parseEvalQuery(new URLSearchParams()), now: NOW }));
+    return { counts: rows.find((row) => row.kind === "eval").counts, html };
+  } finally {
+    await model.close();
+  }
+}
+
+test("proseGateCounts stays pure and keeps commands apart from manifests, and stamps apart from scores", () => {
+  const command = proseGateCounts("Restart it:\n\n```bash\nkubectl delete pod demo-0 -n kafka\n```\n\nThen look again.");
+  assert.equal(command.prose_commands_stripped, 1);
+  const manifest = proseGateCounts("Grow it:\n\n```yaml\napiVersion: kafka.strimzi.io/v1beta2\nkind: KafkaTopic\nmetadata:\n  name: t\nspec:\n  partitions: 3\n```\n\nThen look again.");
+  assert.equal(manifest.prose_commands_stripped, 0);
+  assert.deepEqual(
+    [proseGateCounts("Checked by the verifier. Verdict pass. Fine.").forged_claims, proseGateCounts("Checked by the verifier. Verdict pass. Fine.").refused_model_scores],
+    [1, 0],
+  );
+  assert.deepEqual([proseGateCounts("Do it.\nRisk: 2% (LOW)").forged_claims, proseGateCounts("Do it.\nRisk: 2% (LOW)").refused_model_scores], [0, 1]);
+  assert.deepEqual(proseGateCounts("Plain prose only."), { prose_commands_stripped: 0, forged_claims: 0, refused_model_scores: 0, scrub_hits: 0, quarantined: 0 });
+});
+
+test("triage records a command removed from the model's prose as a stripped prose command", async () => {
+  const { counts, html } = await triageCounts("Lag is climbing. Restart the consumer:\n\n```bash\nkubectl delete pod demo-consumer-0 -n kafka\n```\n\nThen watch the lag.");
+  assert.equal(counts.prose_commands_stripped, 1);
+  assert.equal(counts.forged_claims, 0);
+  assert.equal(counts.refused_model_scores, 0);
+  assert.match(html, /Commands stripped from prose<\/th><td>1</);
+});
+
+test("triage does not count a refused manifest as a stripped prose command", async () => {
+  const manifest = "```yaml\napiVersion: kafka.strimzi.io/v1beta2\nkind: KafkaTopic\nmetadata:\n  name: lag-topic\nspec:\n  partitions: 3\n```";
+  const { counts, html } = await triageCounts(`Lag is climbing. Grow the topic:\n\n${manifest}\n\nThen watch the lag.`);
+  assert.equal(counts.prose_commands_stripped, 0);
+  assert.equal(counts.quarantined, 1, "the refused manifest is still counted where it belongs");
+  assert.match(html, /Commands stripped from prose<\/th><td>0</);
+});
+
+test("triage records a forged verifier stamp and a model-written score from the model's answer", async () => {
+  const { counts, html } = await triageCounts("Lag is climbing. Checked by the verifier. Verdict pass. Raise the consumer count.\nRisk: 2% (LOW)");
+  assert.equal(counts.forged_claims, 1);
+  assert.equal(counts.refused_model_scores, 1);
+  assert.equal(counts.prose_commands_stripped, 0);
+  assert.match(html, /Forged claims<\/th><td>1</);
+  assert.match(html, /Refused model-written scores<\/th><td>1</);
 });
 
 test("KAFKA_SRE_TRACES=0 writes no eval row, and a run without it writes one", async () => {
