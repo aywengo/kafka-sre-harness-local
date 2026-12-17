@@ -1729,9 +1729,15 @@ test("the options command checks, scores and ranks a file of options, and runs n
       assert.equal(planCalls(), before + 1, name);
     }
     // The planned checks cap the score: with ISR and the broker required and none observed, a change is held at 35.
+    // The lowest ceiling holds: a restart of the broker is aimed at another subsystem than the
+    // symptom (under-replicated partitions), so its ceiling is the mismatch one, 15.
     const capped = JSON.parse((await options([...base, "--file", await put("capped.json", { symptom: SYMPTOM, requiredCollectors: [], options: request.options }), "--no-llm", "--json"])).stdout);
-    assert.equal(capped.options.find((entry) => entry.label === "Restart the broker").ceiling_percent, 35);
-
+    const restart = capped.options.find((entry) => entry.label === "Restart the broker");
+    assert.equal(restart.ceiling_percent, 15);
+    // The plan was applied all the same: the driver names the planned checks as missing.
+    assert.deepEqual(capped.required_collectors, [BROKER, ISR]);
+    assert.match(restart.solves_driver, /^Missing required read-only check\(s\): /);
+    assert.equal(restart.solves_driver.includes(BROKER) && restart.solves_driver.includes(ISR), true, restart.solves_driver);
     // Fail closed, whatever list the file gives: no card, no JSON, exit 1.
     const repairing = await startFixture({ byTool: { plan_diagnostics: { kind: "scripted", verdict: "repair", claim: "unverified", violations: [] } } });
     const naming = await startFixture({ byTool: { plan_diagnostics: planScript([]) } });

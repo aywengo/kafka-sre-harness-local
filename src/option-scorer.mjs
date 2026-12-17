@@ -588,6 +588,12 @@ function alignment(option, context) {
   return { state: "unknown", percent: 25, sentence: "The option could not be tied to what the active finding is about." };
 }
 
+// A change with no required read-only check named has no evidence behind it.
+export const NO_EVIDENCE_SOLVES_CAP = 50;
+// A change the rules found aimed at another subsystem than the active finding.
+export const MISMATCH_SOLVES_CAP = 15;
+const NO_EVIDENCE_SOLVES_LEAD = `No required read-only check was given; Solves is capped at ${NO_EVIDENCE_SOLVES_CAP}%. `;
+
 // The highest Solves the option can have, and the number the rules alone give it.
 // A model may lower it and never raise it above the ceiling.
 export function epistemicSolvesBounds(option, context = {}, unread = false) {
@@ -617,12 +623,19 @@ export function epistemicSolvesBounds(option, context = {}, unread = false) {
   }
 
   const covered = required.filter((id) => observed.includes(id)).length;
-  const ceilingPercent = required.length > 0 ? Math.round(35 + 65 * (covered / required.length)) : 100;
+  // With no required check named, nothing was observed for the change, so it is held at
+  // NO_EVIDENCE_SOLVES_CAP. Every ceiling that applies is taken together and the lowest holds:
+  // an option aimed at another subsystem than the finding stays at MISMATCH_SOLVES_CAP.
+  const evidenceCeiling = required.length > 0 ? Math.round(35 + 65 * (covered / required.length)) : NO_EVIDENCE_SOLVES_CAP;
   const fit = alignment(item, context);
+  const ceilingPercent = fit.state === "mismatch" ? Math.min(evidenceCeiling, MISMATCH_SOLVES_CAP) : evidenceCeiling;
   const complete = required.length > 0 && covered === required.length;
   const raw = fit.state === "aligned" ? fit.percent + (complete ? 15 : 0) : fit.percent;
   const baselinePercent = Math.min(ceilingPercent, raw);
-  const lead = covered < required.length ? `Missing required read-only check(s): ${named(missing)}. ` : (complete ? "Every required read-only check was observed. " : "");
+  let lead = "";
+  if (covered < required.length) lead = `Missing required read-only check(s): ${named(missing)}. `;
+  else if (complete) lead = "Every required read-only check was observed. ";
+  else if (fit.state !== "mismatch") lead = NO_EVIDENCE_SOLVES_LEAD;
   return {
     ...base,
     ceilingPercent,
@@ -1607,13 +1620,15 @@ export async function scoreAskOption(option, context = {}, scorerOptions = {}) {
   if (risk.hardBlocked) solvesPercent = 0;
   else if (used) {
     // A mismatch the rules found stays a cap, so a model cannot argue an unrelated action up.
-    const cap = solves.mismatch ? Math.min(solves.ceilingPercent, 15) : solves.ceilingPercent;
+    const cap = solves.mismatch ? Math.min(solves.ceilingPercent, MISMATCH_SOLVES_CAP) : solves.ceilingPercent;
     solvesPercent = Math.min(cap, Math.max(0, Math.round(solvesModel)));
     if (solvesModel > cap) solvesDriver = `${solves.driver} The model probes said ${Math.min(100, solvesModel)}%; the evidence cap holds it at ${cap}%.`;
     else if (solvesPercent !== solves.baselinePercent) solvesDriver = `${solves.driver} The model probes set it within the evidence cap of ${cap}%.`;
   }
   riskPercent = clampPercent(riskPercent);
-  solvesPercent = clampPercent(solvesPercent);
+  // The lowest ceiling holds on every path: the rules alone, a backend that answered, and one
+  // that was refused or failed.
+  solvesPercent = Math.min(clampPercent(solvesPercent), solves.ceilingPercent);
 
   return {
     riskPercent,

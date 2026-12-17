@@ -668,7 +668,7 @@ test("propose records a score only with --score, with what the person answered",
     assert.equal(scored.stdout.replace(/\nRisk: [^\n]*\nSolves: [^\n]*/, ""), plain.stdout.replaceAll(plainSpace.dir, space.dir).replace(plain.decision.id, scored.decision.id), "the two lines are all that --score adds");
     let rows = await optionEvalRows(memory);
     assert.deepEqual([rows.traces.length, rows.actions.length], [1, 1]);
-    assert.deepEqual(rows.actions[0].option_eval, { backend: "deterministic", option_count: 1, selectable_count: 1, risk_pct: 25, solves_pct: 35, epistemic_cap_pct: 100, operator: "not-asked" });
+    assert.deepEqual(rows.actions[0].option_eval, { backend: "deterministic", option_count: 1, selectable_count: 1, risk_pct: 25, solves_pct: 35, epistemic_cap_pct: 50, operator: "not-asked" });
     assert.deepEqual([rows.traces[0].source, rows.traces[0].environment, rows.traces[0].gate_action, rows.traces[0].outcome, rows.traces[0].correlation_id, rows.traces[0].incident_id], ["cli", "demo", "allow", "not-asked", "cor_wave3test01", "inc_demo.w3-01"]);
     assert.equal(JSON.stringify(rows).includes("partitions"), false, "no manifest text and no driver is in a row");
 

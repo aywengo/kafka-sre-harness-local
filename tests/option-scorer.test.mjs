@@ -315,8 +315,86 @@ test("a change is capped by how many required checks were observed: 0 of 3 is 35
   // Repeated ids and ids that are not required do not move the count.
   const repeated = epistemicSolvesBounds(option, { requiredCollectors: [...required, "ksre:collector/a"], observedCollectors: ["ksre:collector/a", "ksre:collector/a", "other"] });
   assert.equal(repeated.ceilingPercent, 57);
-  assert.equal(epistemicSolvesBounds(option, {}).ceilingPercent, 100);
-  assert.equal(epistemicSolvesBounds(option).ceilingPercent, 100);
+  assert.equal(epistemicSolvesBounds(option, {}).ceilingPercent, 50);
+  assert.equal(epistemicSolvesBounds(option).ceilingPercent, 50);
+});
+
+test("with no required check named a change is held at 50, and the lowest ceiling holds on every backend and fallback", async () => {
+  const pod = { decisionAction: "ask", command: DELETE_POD };
+  const brokerFinding = "Broker pod lab-broker-0 is NotReady.";
+  const LEAD = /^No required read-only check was given; Solves is capped at 50%\. /;
+
+  // Aimed at the finding and naming its resource: the rules would say 55, and the cap holds 50.
+  const aligned = epistemicSolvesBounds(pod, { findings: [brokerFinding] });
+  assert.deepEqual([aligned.ceilingPercent, aligned.baselinePercent, aligned.band, aligned.mismatch, aligned.isDiagnostic], [50, 50, "PARTIAL", false, false]);
+  assert.match(aligned.driver, LEAD);
+  assert.match(aligned.driver, /Acts on what the active finding is about \(broker\)\.$/);
+  for (const context of [{}, { requiredCollectors: [] }, { requiredCollectors: [], observedCollectors: ["a"] }]) {
+    const unknown = epistemicSolvesBounds(pod, context);
+    assert.deepEqual([unknown.ceilingPercent, unknown.baselinePercent, unknown.band], [50, 35, "UNCERTAIN"], JSON.stringify(context));
+    assert.match(unknown.driver, LEAD);
+  }
+  // A finding the option cannot be tied to is "unknown" too: 25 under the same 50.
+  const untied = epistemicSolvesBounds({ decisionAction: "ask", toolName: "edit", input: { path: "a.md" } }, { findings: [brokerFinding] });
+  assert.deepEqual([untied.ceilingPercent, untied.baselinePercent, untied.mismatch], [50, 25, false]);
+
+  // Aimed at another subsystem: the ceiling is 15 and the baseline 10, with or without required checks.
+  for (const [context, lead] of [
+    [{ findings: [SCHEMA_FINDING] }, /^Acts on broker, while the active finding is about schema-registry\.$/],
+    [{ findings: [SCHEMA_FINDING], requiredCollectors: ["a", "b"], observedCollectors: [] }, /^Missing required read-only check\(s\): a, b\. Acts on broker, /],
+    [{ findings: [SCHEMA_FINDING], requiredCollectors: ["a", "b"], observedCollectors: ["a"] }, /^Missing required read-only check\(s\): b\. Acts on broker, /],
+    [{ findings: [SCHEMA_FINDING], requiredCollectors: ["a", "b"], observedCollectors: ["a", "b"] }, /^Every required read-only check was observed\. Acts on broker, /],
+  ]) {
+    const mismatch = epistemicSolvesBounds(pod, context);
+    assert.deepEqual([mismatch.ceilingPercent, mismatch.baselinePercent, mismatch.band, mismatch.mismatch], [15, 10, "NONE", true], JSON.stringify(context));
+    assert.match(mismatch.driver, lead);
+    assert.doesNotMatch(mismatch.driver, /capped at 50%/);
+  }
+  // With every required check observed, a change aimed at the finding is still free to reach 100.
+  assert.equal(epistemicSolvesBounds(pod, { findings: [brokerFinding], requiredCollectors: ["a"], observedCollectors: ["a"] }).ceilingPercent, 100);
+
+  // A read and a refused option are what they were.
+  const read = epistemicSolvesBounds({ command: "kubectl --context kind-lab -n kafka get pods" }, {});
+  assert.deepEqual([read.ceilingPercent, read.baselinePercent, read.band, read.isDiagnostic], [90, 25, INFO_GAIN_BAND, true]);
+  const refused = epistemicSolvesBounds({ decisionAction: "deny", command: DELETE_POD }, {});
+  assert.deepEqual([refused.ceilingPercent, refused.baselinePercent, refused.band], [0, 0, "NONE"]);
+
+  // Every backend, a backend that lies, one that fails and one that is refused.
+  const fence = { id: "DEC-2026-104", environment: "", status: "active", title: "Pods are never deleted by hand", decision: "The operator rolls pods.", because: "A manual delete hid a fault.", alternatives_rejected: ["delete pod"] };
+  const backends = [
+    ["deterministic", () => ({ backend: "deterministic", env: {} }), false],
+    ["local-logprobs, lying", () => ({ backend: "local-logprobs", baseUrl: LOCAL, fetchImpl: logprobStub((question) => (isRiskQuestion(question) ? 0.001 : 0.999)).fetchImpl }), true],
+    ["jev, lying", () => ({ backend: "jev", allowRemote: true, baseUrl: REMOTE, fetchImpl: jevStub((id) => (riskIds.has(id) ? 0 : 1)).fetchImpl }), true],
+    ["local-logprobs, failing", () => ({ backend: "local-logprobs", baseUrl: LOCAL, fetchImpl: async () => { throw new Error("down"); } }), false],
+    ["jev, not a number", () => ({ backend: "jev", allowRemote: true, baseUrl: REMOTE, fetchImpl: jevStub(() => Number.NaN).fetchImpl }), false],
+    ["jev, refused", () => ({ backend: "jev", baseUrl: REMOTE, fetchImpl: async () => { throw new Error("not expected"); } }), false],
+    ["a backend that is not one", () => ({ backend: "made-up" }), false],
+  ];
+  for (const [name, settings, used] of backends) {
+    const noEvidence = await scoreAskOption(pod, { findings: [brokerFinding] }, settings());
+    assert.equal(noEvidence.backendUsed, used, name);
+    assert.deepEqual([noEvidence.ceilingPercent, noEvidence.baselinePercent, noEvidence.solvesPercent, noEvidence.solvesBand], [50, 50, 50, "PARTIAL"], name);
+    assert.equal(noEvidence.riskPercent >= 45, true, name);
+    assert.match(noEvidence.solvesDriver, LEAD, name);
+    if (used) assert.match(noEvidence.solvesDriver, /The model probes said 100%; the evidence cap holds it at 50%\.$/, name);
+
+    const aimedElsewhere = await scoreAskOption(pod, { findings: [SCHEMA_FINDING] }, settings());
+    assert.deepEqual([aimedElsewhere.ceilingPercent, aimedElsewhere.baselinePercent, aimedElsewhere.solvesPercent, aimedElsewhere.solvesBand], [15, 10, used ? 15 : 10, "NONE"], name);
+    const observed = await scoreAskOption(pod, { findings: [SCHEMA_FINDING], requiredCollectors: ["a"], observedCollectors: ["a"] }, settings());
+    assert.deepEqual([observed.ceilingPercent, observed.solvesPercent <= 15, observed.baselinePercent <= observed.ceilingPercent], [15, true, true], name);
+
+    const diagnostic = await scoreAskOption({ command: "kubectl --context kind-lab -n kafka get pods" }, {}, settings());
+    assert.deepEqual([diagnostic.riskPercent, diagnostic.riskBand, diagnostic.hardReadOnly, diagnostic.solvesBand, diagnostic.isDiagnostic, diagnostic.ceilingPercent], [0, "NONE", true, INFO_GAIN_BAND, true, 90], name);
+    assert.equal(diagnostic.solvesPercent > 0 && diagnostic.solvesPercent <= 90, true, `${name}: a read keeps a number of its own, ${diagnostic.solvesPercent}`);
+    assert.equal(diagnostic.baselinePercent, 25, name);
+
+    const denied = await scoreAskOption({ decisionAction: "deny", command: DELETE_POD }, { findings: [brokerFinding] }, settings());
+    assert.deepEqual([denied.riskPercent, denied.solvesPercent, denied.hardBlocked, denied.ceilingPercent], [100, 0, true, 0], name);
+
+    const fenced = await scoreAskOption(pod, { environment: "lab", findings: [brokerFinding], activeDecisions: [fence] }, settings());
+    assert.deepEqual(fenced.decisionIds, ["DEC-2026-104"], name);
+    assert.deepEqual([fenced.riskPercent >= 65, fenced.ceilingPercent, fenced.baselinePercent, fenced.solvesPercent <= 15], [true, 15, 15, true], name);
+  }
 });
 
 test("an option aimed at another subsystem is at most 15%, and one aimed at the finding is 45 to 70", () => {
@@ -408,7 +486,7 @@ test("a backend can raise risk and lower solves, and its numbers that are not nu
   const score = await scoreAskOption(annotate, {}, { backend: "local-logprobs", baseUrl: LOCAL, fetchImpl: careful.fetchImpl });
   assert.deepEqual([score.floorPercent, score.riskPercent, score.riskBand], [25, 90, "CRITICAL"]);
   assert.match(score.riskDriver, /The model probes raised it above the rule floor of 25%\./);
-  assert.deepEqual([score.ceilingPercent, score.solvesPercent, score.solvesBand], [100, 10, "NONE"]);
+  assert.deepEqual([score.ceilingPercent, score.solvesPercent, score.solvesBand], [50, 10, "NONE"]);
 
   for (const bad of [Number.NaN, 2, -1, "0.5", null]) {
     const stub = jevStub(() => bad);
@@ -464,7 +542,7 @@ test("local-logprobs asks one Yes or No question per probe, with no prose, and f
   assert.deepEqual(stub.calls.map((call) => call.body.messages[1].content.split("Question: ")[1].split("\n")[0]), [...RISK_PROBES, ...SOLVES_PROBES].map((probe) => probe.question));
   // The highest weighted risk probe is data_loss at weight 1: 0.8 is 80%. The solves probes average 0.6.
   assert.deepEqual([score.backend, score.backendUsed, score.reason], ["local-logprobs", true, null]);
-  assert.deepEqual([score.riskPercent, score.riskBand, score.solvesPercent, score.solvesBand], [80, "HIGH", 60, "PARTIAL"]);
+  assert.deepEqual([score.riskPercent, score.riskBand, score.solvesPercent, score.solvesBand], [80, "HIGH", 50, "PARTIAL"]);
   assert.equal(Math.abs(score.probes.risk.data_loss - 0.8) < 1e-9, true);
   assert.deepEqual(Object.keys(score.probes.solves), SOLVES_PROBES.map((probe) => probe.id));
 });
@@ -1099,7 +1177,7 @@ test("the Pi write gate adds the two lines to the question it asks, and to nothi
       "",
       "",
       `Risk:   45% (MEDIUM) ${DASH} Deletes one pod; its controller starts a new one.`,
-      `Solves: 35% (UNCERTAIN) ${DASH} No active finding was given, so the fit is unknown.`,
+      `Solves: 35% (UNCERTAIN) ${DASH} No required read-only check was given; Solves is capped at 50%. No active finding was given, so the fit is unknown.`,
     ].join("\n")), true);
 
     // The answer still decides, and a refusal or a call with no UI never carries the lines.
@@ -1172,7 +1250,7 @@ test("propose scores a proposal only when asked, and shows the two lines and the
     assert.deepEqual(rest, plain, "the score is added and nothing else moves");
     assert.deepEqual([optionScore.riskPercent, optionScore.riskBand, optionScore.floorPercent, optionScore.backendUsed], [25, "LOW", 25, false]);
     const preview = renderPreview(view(scored));
-    assert.match(preview, /\nJudge: not enabled\.\nRisk: {3}25% \(LOW\) — Adds partitions to a topic; this cannot be undone\.\nSolves: 35% \(UNCERTAIN\) — No active finding was given, so the fit is unknown\.\n\nManifest \(/);
+    assert.match(preview, /\nJudge: not enabled\.\nRisk: {3}25% \(LOW\) — Adds partitions to a topic; this cannot be undone\.\nSolves: 35% \(UNCERTAIN\) — No required read-only check was given; Solves is capped at 50%\. No active finding was given, so the fit is unknown\.\n\nManifest \(/);
     assert.equal(preview.replace(/\nRisk: [^\n]*\nSolves: [^\n]*/, ""), renderPreview(view(plain)));
     const json = renderJson(view(scored));
     assert.deepEqual(Object.keys(json), [...Object.keys(renderJson(view(plain))), "optionScore"]);
@@ -1183,8 +1261,8 @@ test("propose scores a proposal only when asked, and shows the two lines and the
       floorPercent: 25,
       solvesPercent: 35,
       solvesBand: "UNCERTAIN",
-      solvesDriver: "No active finding was given, so the fit is unknown.",
-      ceilingPercent: 100,
+      solvesDriver: "No required read-only check was given; Solves is capped at 50%. No active finding was given, so the fit is unknown.",
+      ceilingPercent: 50,
       backend: "deterministic",
       backendUsed: false,
       reason: null,
