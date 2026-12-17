@@ -190,18 +190,50 @@ const MAX_TOKEN = 256;
 const MAX_KEYS = 512;
 
 // Prose lines with every fenced block removed. A fence is three or more
-// backticks or tildes after up to three spaces, inside any number of quote
-// marks; it closes on a line of the same mark at least as long, and an
+// backticks or tildes after any indent (a fence under a list item is indented
+// four or more), inside any number of quote marks; it closes on a line of the same mark at least as long, and an
 // unclosed fence runs to the end. CR and CRLF are line breaks.
+//
+// What the harness wrote into the text is not the model's prose either. The
+// verifier review (src/verifier-proposals.mjs) puts its pass note before a
+// checked block and prints the block again without its fence, and writes its
+// gate banner, which quotes the verifier's reason, on one line. The pass note's
+// line from the note on, and the paragraph after it, are dropped. The banner's
+// line from the banner on is dropped. A note the model forged is rewritten by
+// scrubClaims before this runs, so only the harness's own note is found here.
+const HARNESS_PASS_NOTE = "Checked by the verifier. Verdict pass.";
+const HARNESS_GATE_BANNER = "Unverified (claim status). Blocked by the deterministic gate.";
+
 function proseLines(text) {
   const lines = String(text).replace(/\r\n?/g, "\n").split("\n");
   const out = [];
   let open = null;
+  // 1: after a pass note, before its block. 2: inside the reprinted block.
+  let checked = 0;
   for (const line of lines) {
-    const body = line.replace(/^(?:[ \t]{0,3}>)*[ \t]{0,3}/, "");
+    const body = line.replace(/^(?:[ \t]*>)*[ \t]*/, "");
     const mark = /^(`{3,}|~{3,})/.exec(body)?.[1] ?? "";
     if (open) {
       if (mark && mark[0] === open[0] && mark.length >= open.length && body.slice(mark.length).trim() === "") open = null;
+      continue;
+    }
+    if (checked === 1) {
+      if (line.trim()) checked = 2;
+      continue;
+    }
+    if (checked === 2) {
+      if (!line.trim()) checked = 0;
+      continue;
+    }
+    const passAt = line.indexOf(HARNESS_PASS_NOTE);
+    if (passAt !== -1) {
+      out.push(line.slice(0, passAt));
+      checked = 1;
+      continue;
+    }
+    const bannerAt = line.indexOf(HARNESS_GATE_BANNER);
+    if (bannerAt !== -1) {
+      out.push(line.slice(0, bannerAt));
       continue;
     }
     if (mark && !(mark[0] === "`" && body.slice(mark.length).includes("`"))) {
@@ -323,6 +355,17 @@ export function targetKafkaLine(context, catalogue) {
   return line && Array.isArray(catalogue.lines) && catalogue.lines.includes(line) ? line : null;
 }
 
+// A key is only called invented when its family has at least this many
+// segments. One-segment families (topic., flush., max., key., schema.) are
+// shared with connector and client keys the catalogue does not list, so
+// "topic.prefix" or "flush.size" is never called invented. A catalogued key on
+// another line is still version-mismatched at any length.
+export const MIN_INVENTED_FAMILY_SEGMENTS = 2;
+
+function familySegments(key) {
+  return key.split(".").length - 1;
+}
+
 function propertyFindings(context, grounding, text) {
   const catalogue = grounding?.catalogue;
   const line = targetKafkaLine(context, catalogue);
@@ -332,7 +375,9 @@ function propertyFindings(context, grounding, text) {
   for (const key of propertyKeysIn(text)) {
     if (!inCoveredDomain(key, catalogue)) continue;
     const held = catalogue.keys.get(key);
-    if (!held || held.length === 0) invented.push(key);
+    if (!held || held.length === 0) {
+      if (familySegments(key) >= MIN_INVENTED_FAMILY_SEGMENTS) invented.push(key);
+    }
     else if (!held.includes(line)) mismatched.push(key);
   }
   return { invented, mismatched, line };

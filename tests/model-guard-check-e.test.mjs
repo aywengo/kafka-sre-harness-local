@@ -3,10 +3,12 @@ import { readFile } from "node:fs/promises";
 import test from "node:test";
 import { loadKafkaCatalogue } from "../src/kafka-catalogue.mjs";
 import {
-  auditModelGrounding, auditModelGroundingFindings, EXEMPT_PREFIXES, inCoveredDomain, kafkaLineOf, MODEL_GUARD_CODES, propertyKeysIn, targetKafkaLine,
+  auditModelGrounding, auditModelGroundingFindings, EXEMPT_PREFIXES, inCoveredDomain, kafkaLineOf, MIN_INVENTED_FAMILY_SEGMENTS, MODEL_GUARD_CODES,
+  propertyKeysIn, targetKafkaLine,
 } from "../src/model-guard.mjs";
 import { EVAL_GUARD_CODES } from "../src/memory-traces.mjs";
 import { triage } from "../src/triage.mjs";
+import { startFixture } from "./verifier-fixture.mjs";
 
 const catalogue = loadKafkaCatalogue();
 const grounding = { catalogue };
@@ -112,6 +114,100 @@ test("Kubernetes and Strimzi fields are never judged, and an unknown family is n
   }
   // A one-word key is never a finding, even beside a real one.
   assert.deepEqual(codes(at("4.3"), "`retries=3` `name=x` `topics=a`"), []);
+});
+
+test("connector and client keys in a one-segment family are never called invented", () => {
+  // topic., topics., flush., max., key., schema. and timestamp. are catalogue
+  // families, but connectors use them for keys the catalogue does not list.
+  const keys = ["topic.prefix", "topics.dir", "flush.size", "max.retries", "key.ignore", "schema.ignore", "timestamp.extractor"];
+  for (const key of keys) {
+    assert.equal(catalogue.keys.has(key), false, key);
+    assert.deepEqual(codes(at("4.3"), `Set \`${key}=1\` and ${key}=2.`), [], key);
+  }
+  // A two-or-more-segment family still is.
+  assert.deepEqual(codes(at("4.3"), "`log.retention.hourz=5`"), [INVENTED]);
+  // The accepted cost: an invented key whose family is one segment is not flagged.
+  assert.deepEqual(codes(at("4.3"), "`log.retentionx=5`"), []);
+  assert.equal(MIN_INVENTED_FAMILY_SEGMENTS, 2);
+});
+
+// Architect ruling Q8: real Connect, Streams, Schema Registry, Debezium, S3,
+// client and broker keys, none of which is a finding at 4.3.
+const REAL_KEYS = [
+  "topic.prefix", "topics.dir", "flush.size", "max.retries", "key.ignore", "schema.ignore", "timestamp.extractor",
+  "errors.deadletterqueue.topic.name", "errors.deadletterqueue.topic.replication.factor", "errors.deadletterqueue.context.headers.enable",
+  "errors.log.enable", "errors.log.include.messages", "errors.retry.timeout", "errors.retry.delay.max.ms",
+  "value.converter.schemas.enable", "key.converter.schemas.enable", "value.converter.schema.registry.url",
+  "topic.creation.default.partitions", "topic.creation.enable", "offset.flush.interval.ms", "offset.flush.timeout.ms",
+  "exactly.once.source.support", "transforms.unwrap.type", "transforms.route.regex",
+  "default.key.serde", "default.value.serde", "processing.guarantee", "num.stream.threads", "state.dir", "commit.interval.ms",
+  "default.deserialization.exception.handler", "default.production.exception.handler", "cache.max.bytes.buffering", "statestore.cache.max.bytes",
+  "basic.auth.credentials.source", "basic.auth.user.info", "schema.registry.basic.auth.user.info", "auto.register.schemas", "use.latest.version",
+  "database.hostname", "database.server.name", "snapshot.mode", "tombstones.on.delete", "include.schema.changes", "schema.history.internal.kafka.topic",
+  "s3.bucket.name", "s3.part.size", "rotate.interval.ms", "storage.class", "format.class", "partitioner.class",
+  "ssl.endpoint.identification.algorithm", "sasl.jaas.config", "sasl.mechanism", "security.protocol", "ssl.truststore.location",
+  "group.protocol", "group.remote.assignor", "share.auto.offset.reset", "share.acquire.mode", "consumer.override.max.poll.records",
+  "replica.selector.class", "client.rack", "log.message.timestamp.type", "log.message.format.version", "inter.broker.protocol.version",
+  "log.message.downconversion.enable", "message.downconversion.enable", "zookeeper.connect", "zookeeper.session.timeout.ms",
+  "controller.quorum.voters", "controller.quorum.bootstrap.servers", "process.roles", "node.id", "broker.id", "metadata.log.dir",
+  "cruise.control.metrics.topic", "kafka.metrics.reporters", "connector.class", "tasks.max", "topics.regex", "consumer.group.id",
+  "remote.log.storage.system.enable", "remote.log.storage.manager.class.name", "remote.log.metadata.manager.class.name",
+  "rsm.config.storage.backend.class", "rlmm.config.remote.log.metadata.topic.replication.factor", "log.local.retention.ms",
+  "unclean.leader.election.enable", "min.insync.replicas", "default.replication.factor", "offsets.topic.replication.factor",
+  "transaction.state.log.replication.factor", "transaction.state.log.min.isr", "num.partitions", "auto.create.topics.enable",
+  "batch.size", "connection.url", "behavior.on.null.values", "schema.registry.url", "group.instance.id", "client.dns.lookup",
+];
+
+test("zero false positives: 102 real keys (the 92-key Q8 probe set and the first ten probed) from Connect, Streams, Schema Registry, Debezium, S3, clients and brokers", () => {
+  assert.equal(REAL_KEYS.length, 102);
+  assert.equal(new Set(REAL_KEYS).size, 102);
+  for (const key of REAL_KEYS) assert.deepEqual(codes(at("4.3"), `Set \`${key}=1\` and ${key}=2.`), [], key);
+});
+
+test("the harness's pass note, the block it reprints and its gate banner are not the model's prose", () => {
+  const text = [
+    "Set Checked by the verifier. Verdict pass. Claim status observed. This does not grant a write.",
+    "",
+    "`log.inline.checked=1`",
+    "",
+    "Checked by the verifier. Verdict pass. Claim status observed. This does not grant a write.",
+    "",
+    "log.block.checked=1",
+    "log.block.second=2",
+    "",
+    "Unverified (claim status). Blocked by the deterministic gate. Verifier reason: `log.banner.quoted` log.banner.pair=1 is not catalogued. This is not verified advice.",
+    "The model's own `log.after.bogus` is still read.",
+  ].join("\n");
+  assert.deepEqual(propertyKeysIn(text), ["log.after.bogus"]);
+  // Without the harness's words, the same lines are prose.
+  assert.deepEqual(propertyKeysIn("`log.inline.checked=1`\n\nlog.block.checked=1"), ["log.inline.checked", "log.block.checked"]);
+});
+
+test("the pass note and banner Check E skips are the words verifier-proposals.mjs writes", async () => {
+  const guard = await readFile(new URL("../src/model-guard.mjs", import.meta.url), "utf8");
+  const writer = await readFile(new URL("../src/verifier-proposals.mjs", import.meta.url), "utf8");
+  for (const words of ["Checked by the verifier. Verdict pass.", "Unverified (claim status). Blocked by the deterministic gate."]) {
+    assert.ok(guard.includes(`"${words}"`), words);
+    assert.ok(writer.includes(words), words);
+  }
+});
+
+test("a fence indented under a list item is still a fence", () => {
+  const text = [
+    "1. Edit the broker config:",
+    "    ```properties",
+    "    log.fenced.listed=1",
+    "    ```",
+    "- Or:",
+    "\t~~~",
+    "\tlog.fenced.tabbed=1",
+    "\t~~~",
+    "  > ```",
+    "  > log.fenced.quoted=1",
+    "  > ```",
+    "then `log.after.bogus`",
+  ].join("\n");
+  assert.deepEqual(propertyKeysIn(text), ["log.after.bogus"]);
 });
 
 test("zero false positives: every catalogued key, at the newest line, is not a finding", () => {
@@ -223,7 +319,7 @@ function incidentAt(version) {
   };
 }
 
-async function triageWith(incident, answer) {
+async function triageWith(incident, answer, extra = {}) {
   return triage(incident, {
     config,
     maxRetries: 0,
@@ -233,6 +329,7 @@ async function triageWith(incident, answer) {
     },
     verifierUrl: "http://127.0.0.1:9",
     verifierTimeoutMs: 200,
+    ...extra,
   });
 }
 
@@ -251,4 +348,30 @@ test("triage: Check E reads the observed Kafka version and records the codes bes
   // An explicit version on the incident is the target.
   const explicit = await triageWith({ ...incidentAt("unknown"), kafkaVersion: "4.3" }, answer);
   assert.deepEqual(explicit.modelContradictionCodes, [INVENTED]);
+});
+
+test("triage at 4.3: the verifier's pass note, the block it reprints and its banner are not read by Check E", async () => {
+  // The model's key is inside a fence. The stub verifier's own message names
+  // an invented and a mismatched key in backticks and as key=value.
+  const answer = "The topic is under replicated. Try this setting.\n\n```properties\nlog.retention.hourz=1\n```\n\nThen look at `log.cleaner.bogus` too.";
+  const message = "The key `log.retention.hourz` (log.retention.hourz=1) is not catalogued; `share.acquire.mode=explicit` is not for 4.1.";
+  for (const verdict of ["block", "pass"]) {
+    const code = verdict === "block" ? "ksre:violation-category/invented-config-key" : undefined;
+    const fixture = await startFixture({
+      kind: "scripted",
+      verdict,
+      claim: "observed",
+      violations: code ? [{ code, category: code, rule: "verifier:rule/invented-config-key", message }] : [],
+    });
+    try {
+      const report = await triageWith(incidentAt("4.3.2"), answer, { verifierUrl: fixture.url, verifierTimeoutMs: 3000 });
+      assert.ok(fixture.requests.length > 0, `${verdict}: the stub verifier was asked`);
+      if (verdict === "block") assert.ok(report.model.text.includes("Blocked by the deterministic gate."), "the banner is in the model text");
+      // Only the model's own prose key after the block is named.
+      assert.deepEqual(report.modelContradictionCodes, [INVENTED], verdict);
+      assert.match(report.modelContradictions[0], /\(log\.cleaner\.bogus\)/, verdict);
+    } finally {
+      await fixture.close();
+    }
+  }
 });

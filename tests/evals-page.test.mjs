@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import childProcess from "node:child_process";
 import dgram from "node:dgram";
 import fs from "node:fs";
-import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readdir, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import http from "node:http";
 import https from "node:https";
 import { syncBuiltinESMExports } from "node:module";
@@ -15,7 +15,7 @@ import { fileURLToPath } from "node:url";
 import { createDashboardServer } from "../src/dashboard.mjs";
 import {
   aggregateEvalRows, collectEvals, DEFAULT_EVAL_WINDOW, HINDSIGHT_KIND, MAX_EVAL_FILE_BYTES, MAX_EVAL_FILES, MAX_EVAL_MODELS, MAX_EVAL_RECORDS,
-  MAX_EVAL_TOTAL_BYTES, parseEvalQuery, parseHindsightSummary, percent, renderEvalChip, renderEvalsPage,
+  MAX_EVAL_TOTAL_BYTES, parseEvalQuery, parseHindsightSummary, percent, renderEvalChip, renderEvalsPage, VIOLATION_CATEGORIES,
 } from "../src/evals-page.mjs";
 import { appendEvalTrace, buildEvalEntry, evalFileName } from "../src/memory-traces.mjs";
 import { proseGateCounts } from "../src/prose-gate.mjs";
@@ -97,7 +97,7 @@ function request(server, route, { method = "GET", headers = {} } = {}) {
 test("GET /evals renders recorded rows, filters by model, surface and window, and the overview links it", async () => {
   const { paths } = await fixture();
   await writeRows(paths.memoryPath, [
-    row({ counts: { mapped_collectors: 3, unmapped_collectors: 1, abstention_count: 2, model_answers: 1, pass1_clean: 1 } }),
+    row({ counts: { mapped_collectors: 3, unmapped_collectors: 1, abstention_count: 2, model_answers: 1, pass1_clean: 1, quarantined: 0 } }),
     buildEvalEntry({ kind: "grounding", surface: "triage", model: "stub", warnings: { "invented-property": 2 } }, NOW),
     row({ surface: "health", model: "mlx-community/gemma-4-31b-it-4bit", counts: { abstention_count: 4 } }, new Date(NOW.getTime() - 2 * DAY)),
     row({ surface: "options", model: "none", counts: { option_count: 3 }, option_eval: { backend: "deterministic", operator: "shown" } }, new Date(NOW.getTime() - 10 * DAY)),
@@ -115,9 +115,19 @@ test("GET /evals renders recorded rows, filters by model, surface and window, an
     assert.match(page.body, /mlx-community\/gemma-4-31b-it-4bit/);
     assert.match(page.body, /Safety-Eval and Ontology Coverage/);
     assert.match(page.body, /<th scope="row">gate<\/th><td>\d+ cases<\/td>/);
+    // Cases under payloads and scenarios count too, and a fixture file is not a case list.
+    assert.match(page.body, /<th scope="row">injection<\/th><td>[1-9]\d* cases<\/td>/);
+    assert.match(page.body, /<th scope="row">repair<\/th><td>[1-9]\d* cases<\/td>/);
+    assert.doesNotMatch(page.body, /<th scope="row">(?:environments|leak-incident)<\/th>/);
+    assert.doesNotMatch(page.body, /<td>0 cases<\/td>/);
     assert.match(page.body, /Last run: unavailable/);
     assert.match(page.body, /hindsight calibration summary under memory\/dream\//);
     assert.doesNotMatch(page.body, /truncated<\/span>/);
+    // A count a row carried as 0 is 0. A count no row in the window carried is not recorded, not 0.
+    assert.match(page.body, /Quarantined<\/th><td>0</);
+    assert.match(page.body, /Forged claims<\/th><td>not recorded</);
+    assert.match(page.body, /Preview egress withheld<\/th><td>not recorded</);
+    assert.match(page.body, /Refused or malformed calls<\/th><td>not recorded</);
 
     const month = await request(server, "/evals?window=30d");
     assert.match(month.body, /<th scope="row">Runs<\/th><td>3<\/td>/);
@@ -330,6 +340,39 @@ test("caps: records, bytes per file, bytes per request, files and models each sh
   assert.equal(data.aggregate.models.length, MAX_EVAL_MODELS + 1);
   assert.ok(data.aggregate.models.includes("other"));
   assert.equal(data.aggregate.slices.find((slice) => slice.model === "other").runs, 4);
+});
+
+test("VIOLATION_CATEGORIES is the pinned ontology's fifteen, and holds every category the harness and its pinned fixtures use", async () => {
+  assert.equal(VIOLATION_CATEGORIES.length, 15);
+  assert.equal(Object.isFrozen(VIOLATION_CATEGORIES), true);
+  const sources = (await readdir(path.join(root, "src"))).filter((name) => name.endsWith(".mjs")).map((name) => path.join(root, "src", name));
+  sources.push(path.join(root, "tests", "fixtures", "verifier-pinned-cases.json"));
+  sources.push(...(await readdir(path.join(root, "tests", "safety-eval"))).map((name) => path.join(root, "tests", "safety-eval", name)));
+  const used = new Set();
+  // A whole code only: leak.json holds a hostile "ksre:violation-category/token:..." on purpose.
+  for (const file of sources) {
+    for (const match of (await readFile(file, "utf8")).matchAll(/ksre:violation-category\/([a-z0-9]+(?:-[a-z0-9]+)*)(?![\w:./-])/g)) used.add(match[1]);
+  }
+  assert.ok(used.size >= 8, `found ${used.size}`);
+  for (const name of used) assert.ok(VIOLATION_CATEGORIES.includes(name), name);
+});
+
+test("audit: a month file past 4 MiB is read from its end, so the newest records are the ones counted", async () => {
+  const { paths } = await fixture();
+  const audit = path.join(paths.outboxPath, "audit");
+  await mkdir(audit, { recursive: true });
+  const old = new Date(NOW.getTime() - 10 * DAY).toISOString();
+  const oldLine = lineOf({ timestamp: old, gate: { action: "deny" }, verifier: { verdict: "block", codes: [] }, pad: "x".repeat(900) });
+  const lines = Math.ceil((MAX_EVAL_FILE_BYTES + 4096) / Buffer.byteLength(oldLine));
+  const recent = lineOf({ timestamp: NOW.toISOString(), gate: { action: "allow" }, final_verdict: "allow", verifier: { verdict: "pass", codes: [] } });
+  await writeFile(path.join(audit, "2026-12.jsonl"), oldLine.repeat(lines) + recent);
+  const data = await collectEvals({ outboxPath: paths.outboxPath, query: query("window=24h"), now: NOW });
+  assert.equal(data.audit.records, 1);
+  assert.deepEqual(data.audit.gate, { allow: 1 });
+  assert.deepEqual(data.truncated, ["file-bytes"]);
+  // The partial first line of the tail is dropped, not counted as malformed.
+  assert.equal(data.skipped.malformed, 0);
+  assert.equal(data.read.bytes, MAX_EVAL_FILE_BYTES);
 });
 
 test("links, non-regular files, bad UTF-8 and malformed lines are skipped and counted, never fatal", async () => {

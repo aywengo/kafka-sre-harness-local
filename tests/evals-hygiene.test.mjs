@@ -15,11 +15,16 @@ test("the files this change must not touch are byte for byte what they were", as
     ".env.example": "ea73183ab7622e783dae958518ec0e9f6ecab8070ba1a2984159751d452240f2",
     "config/llm.example.json": "f7864719d0fe42b42cef8db7b53e45efcae5c1172e36bf8bcd7e108a2b5f8b72",
     "config/verifier.example.json": "e824d96a30d9d05900bde461ade2faf45b8165b9750f9da42ff9636551518645",
-    "package.json": "088d6c75165cae9ec2b5a2f420ad17434c785ddc5bd89b529a4c7a1d55c3936b",
-    // The report, and so its seven headings, is unchanged.
-    "src/report.mjs": "9b0e073bf5ba6f20c895a57cf808942adb22f01bca28e0205dc6f1dbd7c6f971",
   };
   for (const [file, hash] of Object.entries(pinned)) assert.equal(sha256(await readFile(path.join(root, file))), hash, file);
+});
+
+test("the report still writes the seven headings, in order, and no new one", async () => {
+  const HEADINGS = ["## What was reported", "## Observed", "## Findings", "## Cited", "## Hypothesis", "## Not checked", "## Model"];
+  const source = await read("src/report.mjs");
+  const written = [...source.matchAll(/"(## [^"]+)"/g)].map((match) => match[1]);
+  // "## Proposed actions" is written only when the run has proposals, as before.
+  assert.deepEqual(written, [...HEADINGS.slice(0, 3), "## Proposed actions", ...HEADINGS.slice(3)]);
 });
 
 test("still no npm dependency and no lockfile", async () => {

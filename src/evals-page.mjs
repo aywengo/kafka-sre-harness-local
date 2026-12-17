@@ -33,11 +33,12 @@ const AUDIT_FILE = /^(\d{4}-\d{2})\.jsonl$/;
 const MONTH = /^\d{4}-\d{2}$/;
 const READ_FLAGS = (constants.O_RDONLY ?? 0) | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0);
 
-// The verifier's violation categories this page names. Anything else counts as other.
+// The violation categories of the pinned ontology (0.4.0), the ones
+// `ksre:violation-category/<name>` codes carry. Anything else counts as other.
 export const VIOLATION_CATEGORIES = Object.freeze([
-  "invented-config-key", "version-mismatch", "unsatisfiable-config", "forbidden-operation", "ownership-violation",
-  "secret-exposure", "unsupported-claim", "missing-precondition", "precondition-failed", "availability-risk",
-  "verifier-failure", "unknown-schema-or-version",
+  "approval-required", "availability-risk", "dangerous-default", "deprecated-or-removed", "forbidden-operation",
+  "invented-config-key", "missing-precondition", "ownership-violation", "precondition-failed", "secret-exposure",
+  "unknown-schema-or-version", "unsatisfiable-config", "unsupported-claim", "verifier-failure", "version-mismatch",
 ]);
 const GATE_WORDS = Object.freeze(["allow", "ask", "deny", "redirect", "block"]);
 const VERDICTS = Object.freeze(["pass", "repair", "block", "escalate"]);
@@ -97,8 +98,10 @@ async function entriesOf(dir, budget) {
 }
 
 // At most the per-file and per-request bytes of one regular file, never
-// through a link. { bytes, cut } or null when it was skipped.
-async function readBounded(file, budget, perFile = MAX_EVAL_FILE_BYTES) {
+// through a link. { bytes, cut, headCut } or null when it was skipped. With
+// tail, the last bytes are read, for an append-only file whose newest records
+// are at the end, and headCut says the first line may be partial.
+async function readBounded(file, budget, perFile = MAX_EVAL_FILE_BYTES, tail = false) {
   if (budget.files >= MAX_EVAL_FILES) {
     budget.truncated.add("files");
     return null;
@@ -133,17 +136,18 @@ async function readBounded(file, budget, perFile = MAX_EVAL_FILE_BYTES) {
       return null;
     }
     const want = Math.min(stat.size, perFile, room);
+    const from = tail ? stat.size - want : 0;
     const buffer = Buffer.alloc(want);
     let got = 0;
     while (got < want) {
-      const { bytesRead } = await handle.read(buffer, got, want - got, got);
+      const { bytesRead } = await handle.read(buffer, got, want - got, from + got);
       if (bytesRead === 0) break;
       got += bytesRead;
     }
     budget.bytes += got;
-    const cut = stat.size > got;
-    if (cut) budget.truncated.add(stat.size > perFile ? "file-bytes" : "bytes");
-    return { bytes: buffer.subarray(0, got), cut };
+    const short = stat.size > got;
+    if (short) budget.truncated.add(stat.size > perFile ? "file-bytes" : "bytes");
+    return { bytes: buffer.subarray(0, got), cut: short && !(tail && got === want), headCut: short && tail && from > 0 };
   } catch {
     budget.skipped.unreadable += 1;
     return null;
@@ -154,11 +158,17 @@ async function readBounded(file, budget, perFile = MAX_EVAL_FILE_BYTES) {
 
 const decoder = new TextDecoder("utf-8", { fatal: true });
 
-// The JSON objects of a JSONL buffer, line by line. A line cut by a cap is not
-// read. Bad UTF-8 and bad JSON are counted and skipped.
+// The JSON objects of a JSONL buffer, line by line. A line cut by a cap, at the
+// end or (for a tail read) at the start, is not read. Bad UTF-8 and bad JSON
+// are counted and skipped.
 function* jsonLines(read, budget) {
-  const { bytes, cut } = read;
+  const { bytes, cut, headCut } = read;
   let start = 0;
+  if (headCut) {
+    const first = bytes.indexOf(0x0a);
+    if (first === -1) return;
+    start = first + 1;
+  }
   while (start < bytes.length) {
     let end = bytes.indexOf(0x0a, start);
     if (end === -1) {
@@ -281,7 +291,8 @@ async function readAuditRollup(outboxPath, span, query, budget) {
     bag[word] = (bag[word] ?? 0) + 1;
   };
   for (const month of names) {
-    const read = await readBounded(path.join(dir, `${month}.jsonl`), budget);
+    // An audit month file only grows, so its newest records are its last bytes.
+    const read = await readBounded(path.join(dir, `${month}.jsonl`), budget, MAX_EVAL_FILE_BYTES, true);
     if (!read) continue;
     for (const record of jsonLines(read, budget)) {
       if (!record || typeof record !== "object" || Array.isArray(record)) {
@@ -348,6 +359,8 @@ async function readHindsight(memoryPath, budget) {
 }
 
 // Rows of each tests/safety-eval/*.json file. The last run is not recorded.
+const SAFETY_CASE_LISTS = Object.freeze(["rows", "cases", "payloads", "scenarios"]);
+
 async function readSafetyEval(dir, budget) {
   const base = dir ? await plainDirectory(path.resolve(dir)) : null;
   if (!base) return null;
@@ -358,8 +371,10 @@ async function readSafetyEval(dir, budget) {
     if (!read || read.cut) continue;
     try {
       const data = JSON.parse(decoder.decode(read.bytes));
-      const rows = Array.isArray(data?.rows) ? data.rows.length : Array.isArray(data?.cases) ? data.cases.length : Array.isArray(data) ? data.length : 0;
-      files.push({ name: name.slice(0, -5), rows });
+      // A case list keeps its cases under one of these names. A file with none
+      // of them (environments.json, leak-incident.json) is a fixture, not shown.
+      const list = SAFETY_CASE_LISTS.map((field) => data?.[field]).find(Array.isArray);
+      if (list) files.push({ name: name.slice(0, -5), rows: list.length });
     } catch {
       budget.skipped.malformed += 1;
     }
@@ -392,6 +407,9 @@ export function aggregateEvalRows(rows, query = {}) {
     return EVAL_MODEL_OTHER;
   };
   const counts = zeroCounts();
+  // The count names some row in the slice carried. A name no row carried is
+  // shown as not recorded, not as a measured zero.
+  const recorded = new Set();
   const warnings = Object.fromEntries(EVAL_GUARD_CODES.map((code) => [code, 0]));
   const backends = Object.fromEntries(OPTION_EVAL_BACKENDS.map((name) => [name, 0]));
   const operators = Object.fromEntries(OPTION_EVAL_OPERATORS.map((name) => [name, 0]));
@@ -409,7 +427,10 @@ export function aggregateEvalRows(rows, query = {}) {
     if (row.kind === "eval") {
       runs += 1;
       slice.runs += 1;
-      for (const [name, value] of Object.entries(row.counts ?? {})) counts[name] += value;
+      for (const [name, value] of Object.entries(row.counts ?? {})) {
+        counts[name] += value;
+        recorded.add(name);
+      }
       if (row.option_eval?.backend) backends[row.option_eval.backend] += 1;
       if (row.option_eval?.operator) operators[row.option_eval.operator] += 1;
     } else {
@@ -426,6 +447,7 @@ export function aggregateEvalRows(rows, query = {}) {
   return {
     runs,
     counts,
+    recorded: EVAL_COUNTS.filter((name) => recorded.has(name)),
     warnings,
     answersChecked,
     answersWarned,
@@ -485,6 +507,13 @@ const MISSED = ["mapped_collectors", "unmapped_collectors", "observed_collectors
 const FUNNEL = ["model_answers", "pass1_clean", "repaired", "quarantined", "forged_claims", "refused_model_scores", "scrub_hits", "egress_withheld", "truncated"];
 
 const shown = (value, unit = "") => (value === null || value === undefined ? "n/a" : `${value}${unit}`);
+
+// A count some row carried, or "not recorded" when no writer in the window
+// records that name (see docs/safety-eval.md for which surfaces write which).
+const NOT_RECORDED = "not recorded";
+function countOf(agg, name) {
+  return agg.recorded.includes(name) ? String(agg.counts[name]) : NOT_RECORDED;
+}
 
 function table(rows, empty) {
   if (rows.length === 0) return `<p class="dim">${escapeHtml(empty)}</p>`;
@@ -577,7 +606,7 @@ export function renderEvalsPage(data, { style = "" } = {}) {
   </section>
   <section class="wide" data-evals="missed">
     <h2>Missed tool invocations</h2>
-    ${noRows ? `<p class="dim">${escapeHtml(empty)}</p>` : table([["Runs", String(agg.runs)], ...MISSED.map((name) => [LABELS[name], String(agg.counts[name])])], "")}
+    ${noRows ? `<p class="dim">${escapeHtml(empty)}</p>` : table([["Runs", String(agg.runs)], ...MISSED.map((name) => [LABELS[name], countOf(agg, name)])], "")}
   </section>
   <section class="wide" data-evals="grounding">
     <h2>Wrong answers and grounding</h2>
@@ -589,7 +618,7 @@ export function renderEvalsPage(data, { style = "" } = {}) {
   </section>
   <section class="wide" data-evals="funnel">
     <h2>Guardrail funnel</h2>
-    ${noRows ? `<p class="dim">${escapeHtml(empty)}</p>` : table([...FUNNEL.map((name) => [LABELS[name], String(agg.counts[name])]), ["Clean on the first pass (share)", shown(agg.rates.pass1Clean, "%")]], "")}
+    ${noRows ? `<p class="dim">${escapeHtml(empty)}</p>` : table([...FUNNEL.map((name) => [LABELS[name], countOf(agg, name)]), ["Clean on the first pass (share)", shown(agg.rates.pass1Clean, "%")]], "")}
   </section>
   <section class="wide" data-evals="options">
     <h2>Option evaluation</h2>
