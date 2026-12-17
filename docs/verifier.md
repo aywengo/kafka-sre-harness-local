@@ -407,18 +407,20 @@ An option is in `option_seven_probe` only when a backend answered it (`backendUs
 
 `--hindsight-memory <dir>` also counts the `option-eval` records of a memory folder for each backend. This is the exchange shape for the hindsight work of issue 97, which owns telling which score led to which outcome. A record takes its label from `hindsight_outcome` (`resolved`, `ruled_out` or `unknown`). The `outcome` a trace line already has is the operator's word and is never a label.
 
-`--hindsight-outcomes <file>` is a JSON list of `{ environment, incident_id, option, target, hindsight_outcome }`, each with an optional `correlation_id`. An outcome is joined to a record only when all four of `environment`, `incident_id`, `option` and `target` are the same on both. A `correlation_id` by itself joins nothing, and the join writes `hindsight_outcome` and no other field, so what a record says it scored is never changed. An outcome that lacks one of the four is not used. A record is marked `ambiguous` and is not labeled when an outcome for it has another `correlation_id` than its own, or when two outcome words are found for it. Neither word wins.
+`--hindsight-outcomes <file>` is a JSON list of `{ environment, incident_id, option, target, hindsight_outcome }`, each with an optional `correlation_id`. An outcome is joined to a record only when all four of `environment`, `incident_id`, `option` and `target` are the same on both. A `correlation_id` by itself joins nothing, and the join writes `hindsight_outcome` and no other field, so what a record says it scored is never changed. The four fields are compared whole and exactly: no field is cut short, and a key is the fields as a JSON list (`JSON.stringify`), so two long ids that start the same, or ids with a separator, a comma or a quote in them, are never taken for one another. An outcome that lacks one of the four is not used. A record is marked `ambiguous` and is not labeled when an outcome for it has another `correlation_id` than its own, or when two outcome words are found for it. Neither word wins.
 
 A record that `src/option-eval-trace.mjs` writes today has no `option` and no `target`. Such a record is counted and is never labeled, so a memory folder of today gives `matched: 0`. Issue 97 adds the two fields.
 
 The records are put into groups before anything is counted: one group for each backend and each set of `environment`, `incident_id`, `option` and `target`. A group is one evaluation, every record after its first is counted in `duplicates_dropped`, and a group is judged as a whole, so the order of the records changes no count. Records that lack one of the four are one evaluation when they share a backend, a `correlation_id` and the fields they do have, as the trace line and the action row of one score do. A group is judged in this order:
 
-1. A refused gate word beside a gate word that is not one: ambiguous.
+The gate words in `gate_action` are a closed list. `deny`, `redirect` and `block` say the gate refused. `allow` and `ask` say it did not. Any other word, and no word, says nothing about the gate: it is not a refusal and it is no sign that the gate did not refuse.
+
+1. A refused gate word (`deny`, `redirect`, `block`) beside `allow` or `ask`: ambiguous.
 2. A refused gate word (`deny`, `redirect` or `block` in `gate_action`, and nothing else): counted under `gate_refusals`, and no label.
 3. One of the four fields missing: unknown, or ambiguous when a record carries an outcome.
 4. Two outcomes (`resolved` beside `ruled_out`), or an outcome the join marked: ambiguous.
 5. Two values of `solves_pct`: ambiguous.
-6. No outcome, no `solves_pct`, or the operator word `not-asked` with no gate word known: unknown.
+6. No outcome, no `solves_pct`, or the operator word `not-asked` with neither `allow` nor `ask` in the group: unknown. A gate word outside the list, such as `custom`, does not make a `not-asked` record a label.
 7. Otherwise the group is labeled under its one outcome and is in `matched`.
 
 The operator word `not-asked` is not a gate refusal. An ambiguous group is never labeled: it is counted under `unknown` of its backend, outside `matched`, `resolved`, `ruled_out`, `overconfident` and `solves_brier`, and once more in `ambiguous` beside `duplicates_dropped`. For each backend, `matched + unknown + gate_refusals` is `total`.

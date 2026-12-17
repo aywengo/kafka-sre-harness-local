@@ -507,10 +507,13 @@ export function candidateText(candidate) {
 //   hindsight_outcome "unknown", or none: no label. It is counted and stays out of every rate.
 // A gate refusal is a gate_action of deny, redirect or block, and nothing else. It says what
 // the gate did, not what happened to the incident, so it never gives a label either. The
-// operator word "not-asked" is not a gate word: with no gate word known beside it, the record
-// stays unlabeled.
+// gate words are a closed list: allow and ask say the gate did not refuse, and any other word,
+// or none, says nothing about the gate. The operator word "not-asked" is not a gate word:
+// without allow or ask beside it, the record stays unlabeled.
 //
-// An evaluation is told by four fields: environment, incident_id, option and target. The
+// An evaluation is told by four fields: environment, incident_id, option and target. They
+// are compared whole and exactly: no field is cut short, and a key is the fields as a JSON
+// list, so two sets of fields are one evaluation only when every field is the same. The
 // records are put into groups first, one group for each backend and each set of the four, and
 // a group is judged as a whole, so the order of the records changes nothing. A group is one
 // evaluation, and every record after its first is a dropped duplicate. A record that lacks
@@ -519,12 +522,12 @@ export function candidateText(candidate) {
 // one score), and a record with no correlation id either stands alone.
 //
 // A group is judged in this order:
-//   1. a refused gate word beside a gate word that is not one: ambiguous
+//   1. a refused gate word (deny, redirect, block) beside allow or ask: ambiguous
 //   2. a refused gate word: a gate refusal
 //   3. one of the four fields missing: unknown, or ambiguous when a record carries an outcome
 //   4. two outcomes (resolved beside ruled_out), or an outcome the join marked: ambiguous
 //   5. two values of solves_pct: ambiguous
-//   6. no outcome, no solves_pct, or "not-asked" with no gate word known: unknown
+//   6. no outcome, no solves_pct, or "not-asked" with neither allow nor ask: unknown
 //   7. otherwise labeled, under its one outcome
 // An ambiguous group is never labeled. It is counted under `unknown` of its backend, outside
 // every labeled count, and once more in `ambiguous` beside `duplicates_dropped`.
@@ -544,10 +547,20 @@ export const HINDSIGHT_HIGH_SOLVES = 65;
 // Not an outcome issue 97 gives. The join writes it on a record whose outcome cannot be told.
 export const HINDSIGHT_AMBIGUOUS = "ambiguous";
 export const HINDSIGHT_IDENTITY_FIELDS = Object.freeze(["environment", "incident_id", "option", "target"]);
+// The gate words are a closed list. A word that is in neither set, and no word at all, says
+// nothing about what the gate did.
 const REFUSED_WORDS = new Set(["deny", "redirect", "block"]);
+const NON_REFUSED_WORDS = new Set(["allow", "ask"]);
 
-function text(value, max = 120) {
-  return typeof value === "string" ? value.slice(0, max) : "";
+// What the gate is known to have done: "refused", "passed", or "" when it is not known.
+function gateDecision(word) {
+  if (REFUSED_WORDS.has(word)) return "refused";
+  return NON_REFUSED_WORDS.has(word) ? "passed" : "";
+}
+
+// The whole string as it is, never cut: two long ids that start the same stay two ids.
+function text(value) {
+  return typeof value === "string" ? value : "";
 }
 
 // One checked input record, or null when it is not an option-eval record with a known backend.
@@ -560,13 +573,13 @@ export function hindsightRecord(row) {
   const outcome = HINDSIGHT_OUTCOMES.includes(row.hindsight_outcome) || row.hindsight_outcome === HINDSIGHT_AMBIGUOUS ? row.hindsight_outcome : "unknown";
   return {
     backend,
-    environment: text(row.environment, 64),
-    incident_id: text(row.incident_id, 64),
-    correlation_id: text(row.correlation_id, 64),
+    environment: text(row.environment),
+    incident_id: text(row.incident_id),
+    correlation_id: text(row.correlation_id),
     option: text(row.option),
     target: text(row.target),
-    gate_action: text(row.gate_action, 16),
-    operator: text(summary.operator ?? row.operator, 16),
+    gate_action: text(row.gate_action),
+    operator: text(summary.operator ?? row.operator),
     risk_pct: percent(summary.risk_pct),
     solves_pct: percent(summary.solves_pct),
     epistemic_cap_pct: percent(summary.epistemic_cap_pct),
@@ -576,17 +589,17 @@ export function hindsightRecord(row) {
 
 const hasIdentity = (record) => HINDSIGHT_IDENTITY_FIELDS.every((field) => typeof record[field] === "string" && record[field] !== "");
 
-// The group a record is in, or null for a record that stands alone.
+// The group a record is in, or null for a record that stands alone. The key is the fields
+// as a JSON list, so no character in a field can make two sets of fields look like one.
 function hindsightGroupKey(record) {
-  const identity = HINDSIGHT_IDENTITY_FIELDS.map((field) => record[field]).join("\u0001");
-  if (hasIdentity(record)) return ["id", record.backend, identity].join("\u0002");
-  if (record.correlation_id) return ["cor", record.backend, identity, record.correlation_id].join("\u0002");
+  if (hasIdentity(record)) return JSON.stringify(["id", record.backend, record.environment, record.incident_id, record.option, record.target]);
+  if (record.correlation_id) return JSON.stringify(["cor", record.backend, record.environment, record.incident_id, record.option, record.target, record.correlation_id]);
   return null;
 }
 
 // What one group of records is counted as. The answer is the same for any order of the records.
 function hindsightVerdict(records) {
-  const gates = new Set(records.map((record) => (record.gate_action === "" ? "" : REFUSED_WORDS.has(record.gate_action) ? "refused" : "passed")));
+  const gates = new Set(records.map((record) => gateDecision(record.gate_action)));
   if (gates.has("refused") && gates.has("passed")) return { kind: "ambiguous" };
   // What the gate did is counted apart and is never an outcome.
   if (gates.has("refused")) return { kind: "gate_refusal" };
@@ -649,7 +662,7 @@ export function hindsightAggregate(rows) {
 // known, is not used. A record is marked ambiguous, and so is never labeled, when an outcome
 // for it has another correlation id than its own, or when two outcome words are found for it.
 export function joinHindsightOutcomes(rows, outcomes) {
-  const identityKey = (value) => (hasIdentity(value) ? HINDSIGHT_IDENTITY_FIELDS.map((field) => value[field]).join("\u0001") : null);
+  const identityKey = (value) => (hasIdentity(value) ? JSON.stringify([value.environment, value.incident_id, value.option, value.target]) : null);
   const given = (value) => typeof value === "string" && value !== "";
   const byIdentity = new Map();
   for (const item of Array.isArray(outcomes) ? outcomes : []) {

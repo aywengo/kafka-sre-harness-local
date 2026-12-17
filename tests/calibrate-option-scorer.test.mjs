@@ -1008,6 +1008,112 @@ test("the operator word not-asked is not a gate refusal: with no gate word known
   assert.deepEqual(localCounts([notAsked({ gate_action: "" }), notAsked({ gate_action: "ask" })]), { ...NO_COUNTS, total: 1, matched: 1, resolved: 1, solves_brier: 0.01 });
 });
 
+test("the gate words are a closed list: a word that is not known is no sign that the gate did not refuse", () => {
+  const notAsked = (word) => scored("opt-1", 90, { hindsight_outcome: "resolved", gate_action: word }, { operator: "not-asked" });
+  const unlabeled = { ...NO_COUNTS, total: 1, unknown: 1 };
+  const labeled = { ...NO_COUNTS, total: 1, matched: 1, resolved: 1, solves_brier: 0.01 };
+  // A word outside the list beside not-asked and an outcome: not a label, and not a refusal.
+  for (const word of ["custom", "unknown", "ASK", "allowed", "ask ", "denied"]) {
+    const found = hindsightAggregate([notAsked(word)]);
+    assert.deepEqual(found.backends["local-logprobs"], unlabeled, word);
+    assert.deepEqual([found.backends["local-logprobs"].matched, found.backends["local-logprobs"].gate_refusals, found.ambiguous], [0, 0, 0], word);
+    // The word is kept as it was read.
+    assert.equal(hindsightRecord(notAsked(word)).gate_action, word);
+  }
+  // allow and ask are the two words that say the gate did not refuse.
+  for (const word of ["allow", "ask"]) assert.deepEqual(localCounts([notAsked(word)]), labeled, word);
+  // deny, redirect and block are the three refusals.
+  for (const word of ["deny", "redirect", "block"]) assert.deepEqual(localCounts([notAsked(word)]), { ...NO_COUNTS, total: 1, gate_refusals: 1 }, word);
+  // A word that is not known beside a refusal is no conflict: the refusal stands.
+  for (const order of [[notAsked("deny"), notAsked("custom")], [notAsked("custom"), notAsked("deny")]]) {
+    const found = hindsightAggregate(order);
+    assert.deepEqual([found.ambiguous, found.backends["local-logprobs"]], [0, { ...NO_COUNTS, total: 1, gate_refusals: 1 }]);
+  }
+  // A word that is not known beside ask: the gate is known from ask.
+  assert.deepEqual(localCounts([notAsked("custom"), notAsked("ask")]), labeled);
+  // And a refusal beside allow is still a conflict.
+  assert.deepEqual(localCounts([notAsked("block"), notAsked("allow")]), unlabeled);
+  assert.equal(hindsightAggregate([notAsked("block"), notAsked("allow")]).ambiguous, 1);
+});
+
+test("an id is compared whole: two long ids that start the same are two evaluations, and each takes its own outcome", () => {
+  const long = (end) => `${"x".repeat(150)}-${end}`;
+  // In turn, one field differs only after its first 150 characters.
+  const fields = { environment: "lab", incident_id: "inc_demo-1", option: "opt-1", target: "kafkatopic/orders" };
+  for (const field of ["option", "target", "environment", "incident_id"]) {
+    const rows = [
+      scored("opt-1", 80, { ...fields, [field]: long("a"), correlation_id: "cor_one-1" }),
+      scored("opt-1", 30, { ...fields, [field]: long("b"), correlation_id: "cor_two-1" }),
+    ];
+    // No field is cut.
+    assert.deepEqual(rows.map((row) => hindsightRecord(row)[field]), [long("a"), long("b")], field);
+    const outcomes = [
+      { ...fields, [field]: long("a"), hindsight_outcome: "resolved" },
+      { ...fields, [field]: long("b"), hindsight_outcome: "ruled_out" },
+    ];
+    for (const list of [outcomes, [...outcomes].reverse()]) {
+      const joined = joinHindsightOutcomes(rows, list);
+      assert.deepEqual(joined.map((row) => [row[field], row.hindsight_outcome]), [[long("a"), "resolved"], [long("b"), "ruled_out"]], field);
+      const found = hindsightAggregate(joined);
+      // 0.8 resolved and 0.3 ruled out: (0.04 + 0.09) / 2 = 0.065.
+      assert.deepEqual([found.duplicates_dropped, found.ambiguous], [0, 0], field);
+      assert.deepEqual(found.backends["local-logprobs"], { total: 2, matched: 2, unknown: 0, gate_refusals: 0, resolved: 1, ruled_out: 1, overconfident: 0, solves_brier: 0.065 }, field);
+    }
+  }
+  // Both the option and the target are long and start the same.
+  const both = [
+    scored(long("a"), 80, { target: long("a"), hindsight_outcome: "resolved" }),
+    scored(long("b"), 30, { target: long("b"), hindsight_outcome: "ruled_out" }),
+  ];
+  assert.deepEqual(localCounts(both), { total: 2, matched: 2, unknown: 0, gate_refusals: 0, resolved: 1, ruled_out: 1, overconfident: 0, solves_brier: 0.065 });
+  // Two records with no option, told only by correlation ids that start the same: two evaluations.
+  const cut = hindsightAggregate([bare(long("a"), 40), bare(long("b"), 40)]);
+  assert.deepEqual([cut.duplicates_dropped, cut.backends["local-logprobs"].total], [0, 2]);
+  assert.equal(hindsightRecord(bare(long("a"), 40)).correlation_id, long("a"));
+  // The operator word is kept whole too, so a longer word is not read as not-asked.
+  assert.equal(hindsightRecord(scored("opt-1", 80, {}, { operator: `${"not-asked"}-and-more-than-sixteen` })).operator, "not-asked-and-more-than-sixteen");
+});
+
+test("a character inside an id never makes two evaluations one, and never hands an outcome to another record", () => {
+  // Each pair is two sets of fields that give the same text when they are put end to end with a separator.
+  const pairs = [
+    [{ option: "a\u0001b", target: "c" }, { option: "a", target: "b\u0001c" }],
+    [{ option: "a\u0002b", target: "c" }, { option: "a", target: "b\u0002c" }],
+    [{ option: "a,b", target: "c" }, { option: "a", target: "b,c" }],
+    [{ option: 'a","b', target: "c" }, { option: "a", target: 'b","c' }],
+    [{ option: 'a"', target: ',"c' }, { option: 'a",', target: '"c' }],
+    [{ environment: "lab\u0001inc_demo-1", incident_id: "x" }, { environment: "lab", incident_id: "inc_demo-1\u0001x" }],
+    [{ incident_id: "inc\u0001opt", option: "t" }, { incident_id: "inc", option: "opt\u0001t" }],
+  ];
+  for (const [left, right] of pairs) {
+    const name = JSON.stringify([left, right]);
+    const rows = [scored("opt-1", 80, { correlation_id: "cor_one-1", ...left }), scored("opt-1", 30, { correlation_id: "cor_two-1", ...right })];
+    const plain = hindsightAggregate(rows.map((row, i) => ({ ...row, hindsight_outcome: i === 0 ? "resolved" : "ruled_out" })));
+    assert.deepEqual([plain.duplicates_dropped, plain.ambiguous, plain.backends["local-logprobs"].total, plain.backends["local-logprobs"].matched], [0, 0, 2, 2], name);
+    const identity = (row) => ({ environment: row.environment, incident_id: row.incident_id, option: row.option, target: row.target });
+    const outcomes = [{ ...identity(rows[0]), hindsight_outcome: "resolved" }, { ...identity(rows[1]), hindsight_outcome: "ruled_out" }];
+    for (const list of [outcomes, [...outcomes].reverse()]) {
+      const joined = joinHindsightOutcomes(rows, list);
+      assert.deepEqual(joined.map((row) => row.hindsight_outcome), ["resolved", "ruled_out"], name);
+      assert.deepEqual(joined.map(identity), rows.map(identity), name);
+      assert.deepEqual(localCounts(joined), { total: 2, matched: 2, unknown: 0, gate_refusals: 0, resolved: 1, ruled_out: 1, overconfident: 0, solves_brier: 0.065 }, name);
+    }
+    // An outcome for one of the two is not an outcome for the other.
+    assert.deepEqual(joinHindsightOutcomes(rows, [outcomes[0]]).map((row) => row.hindsight_outcome), ["resolved", undefined], name);
+  }
+  // Records that lack a field and share a correlation id: the fields they have still tell them apart.
+  const lacking = hindsightAggregate([
+    bare("cor_same-1", 40, { option: "\u0001", target: "" }),
+    bare("cor_same-1", 40, { option: "", target: "\u0001" }),
+    bare("cor\u0002x", 40, { target: "t" }),
+    bare("x", 40, { target: "t\u0002cor" }),
+  ]);
+  assert.deepEqual([lacking.duplicates_dropped, lacking.backends["local-logprobs"].total], [0, 4]);
+  // The same fields are still one evaluation.
+  const same = hindsightAggregate([scored("a\u0001b", 80, { target: 'c","d' }), scored("a\u0001b", 80, { target: 'c","d', correlation_id: "cor_two-1" })]);
+  assert.deepEqual([same.duplicates_dropped, same.backends["local-logprobs"].total], [1, 1]);
+});
+
 test("an outcome is joined on environment, incident, option and target, and a correlation id alone joins nothing", () => {
   // One correlation id on three records: two targets in one environment, and another environment.
   const cor = "cor_shared-1";
