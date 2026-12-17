@@ -82,12 +82,14 @@ export { FALLBACK_REASONS };
 // failure that has no precise word of its own (a body that is not JSON, an answer with some of
 // the ids missing) names its closed word where it is raised.
 //
-// `fallbackReason` is null exactly when `reason` is: a backend answered, or the backend is
-// "deterministic". Every other score has one of the ten words. A refused option that a model
-// backend was not asked about (`not-asked-blocked`) and a backend name that is not known
-// (`unknown-backend`) sent nothing, so both are `probe-egress-refused`.
+// `fallbackReason` is null when no fallback occurred: the backend is "deterministic", a model
+// backend answered, or the option was refused by the gate (`not-asked-blocked`). A hard block
+// (deny, block, redirect) is scored from its word alone on purpose. It is a short-circuit of the
+// rules, not a fallback and not an egress refusal, so it has an entry here that is null and it
+// is never counted as a fallback. Every actual fallback has one of the ten words. A backend name
+// that is not known (`unknown-backend`) sent nothing, so it is `probe-egress-refused`.
 export const FALLBACK_REASON_OF = Object.freeze({
-  "not-asked-blocked": "probe-egress-refused",
+  "not-asked-blocked": null,
   "unknown-backend": "probe-egress-refused",
   "calibration-file-missing": "calibration-file-missing",
   "calibration-file-unreadable": "calibration-file-unreadable",
@@ -783,12 +785,16 @@ export function sharedProbePrefix(subject, model = "local") {
   return body.slice(0, body.lastIndexOf(lead) + lead.length);
 }
 
-// A backend that was not used: the precise reason and its closed word. The closed word is null
-// only when the reason is: with no reason there was no fallback. A reason always has one, from
-// where it was raised or from the table, and a word that is in neither is a network error.
+// A backend that was not used: the precise reason and its closed word. With no reason there was
+// no fallback, and the closed word is null. A reason that is a key of the table takes what the
+// table says, also when that is null (`not-asked-blocked`: a hard block is no fallback). A closed
+// word named where a failure was raised comes first for a reason that is a fallback. A word that
+// is in neither place is a network error.
 function refusal(reason, fallback) {
   if (reason === null) return { used: false, reason: null, fallbackReason: null, risk: null, solves: null };
-  const closed = FALLBACK_REASONS.includes(fallback) ? fallback : Object.hasOwn(FALLBACK_REASON_OF, reason) ? FALLBACK_REASON_OF[reason] : UNMAPPED_FALLBACK;
+  const known = Object.hasOwn(FALLBACK_REASON_OF, reason);
+  const mapped = known ? FALLBACK_REASON_OF[reason] : UNMAPPED_FALLBACK;
+  const closed = mapped === null ? null : FALLBACK_REASONS.includes(fallback) ? fallback : mapped;
   return { used: false, reason, fallbackReason: closed, risk: null, solves: null };
 }
 
