@@ -529,6 +529,9 @@ test("the pages describe the option comparison route and the offline replay as t
     "a `spec.config` that is there and is not a mapping",
     "so a `KafkaTopic` with no `spec` is still the topic of its `metadata.name`",
     "`env -u KUBECONFIG`, `env --unset=KUBECONFIG`, `env -i`",
+    "and `sudo`, `run0` or another change of user, group or root folder",
+    "So is a command that `ssh`, `autossh` or `mosh` runs on another host",
+    "one that `xargs`, `parallel`, `sem` or `find` runs with words that are not on the line",
     "When no Kafka cluster is configured for the environment, an option that names a `strimzi.io/cluster`, as a label, an annotation or a selector, is credited with nothing",
     "Nothing on it carries an option out.",
   ]) {

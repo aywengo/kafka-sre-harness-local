@@ -4303,6 +4303,43 @@ test("a command behind a wrapper that may move it to another kubeconfig is credi
     "env A=/usr/bin/oc -u KUBECONFIG",
     "env A=/opt/kafka-x -i",
     "env A=/usr/local/bin/helm sudo",
+    // Another host.
+    "ssh bastion",
+    "ssh -t bastion",
+    "ssh -J jump ops@bastion",
+    "/usr/bin/ssh bastion",
+    "autossh -M 0 bastion",
+    "mosh bastion",
+    "mosh bastion --",
+    // Another user, root, group or root folder.
+    "run0",
+    "run0 --user=other",
+    "/usr/bin/run0",
+    "su other -c",
+    "runuser -u other --",
+    "pkexec",
+    "setpriv --reuid=1000",
+    "sg ops",
+    "chroot /mnt/other",
+    // An emptied environment.
+    "exec -c",
+    "exec --clear",
+    "exec -cl",
+    "exec -lc",
+    "exec -a name -c",
+    // The command is run with words that are not on the line.
+    "xargs",
+    "xargs -n 1",
+    "gxargs",
+    "parallel",
+    "parallel -j 1",
+    "sem",
+    "find . -name x -exec",
+    "gfind . -exec",
+    // Behind a wrapper that is harmless by itself.
+    "env FOO=1 ssh bastion",
+    "nice -n 10 run0",
+    "timeout 30 ssh bastion",
   ]) {
     assert.deepEqual(credit(asCommand(`${wrapper} ${read}`), scopes), [], wrapper);
     assert.deepEqual(credit(asCommand(`${wrapper} ${read}`), [ENV_WIDE]), [], `${wrapper}: not even the read of the whole environment`);
@@ -4314,11 +4351,51 @@ test("a command behind a wrapper that may move it to another kubeconfig is credi
   assert.deepEqual(credit(asCommand(`${read} --kubeconfig /tmp/other.yaml`), scopes), []);
   assert.deepEqual(credit(asCommand(`${read} --kubeconfig=/tmp/other.yaml`), scopes), []);
   // A wrapper that touches none of that leaves the command what it is.
-  for (const wrapper of ["env FOO=1", "FOO=1", "env LANG=C", "nice -n 10", "timeout 30"]) {
+  for (const wrapper of ["env FOO=1", "FOO=1", "env LANG=C", "nice -n 10", "timeout 30", "exec", "exec -a name", "exec -l", "ionice -c 3", "taskset -c 0", "env SSH=1", "env FOO=ssh", "RUN0=1"]) {
     assert.deepEqual(credit(asCommand(`${wrapper} ${read}`), scopes), [CFS_COLLECTOR, ISR_COLLECTOR], wrapper);
   }
+  // The four reads a reviewer ran, each against a read of the whole environment, of one topic and of one broker.
+  for (const command of SSH_AND_RUN0_READS) {
+    for (const scope of [ENV_WIDE, OF_TOPIC, OF_BROKER]) assert.deepEqual(credit(asCommand(command), [scope]), [], `${command} / ${scope.collector}`);
+    assert.deepEqual(credit(asCommand(command), [ENV_WIDE, OF_TOPIC, OF_BROKER]), [], command);
+    assert.equal(optionEvidenceUnits(asCommand(command), DEMO), null, command);
+  }
+  assert.deepEqual(credit(asCommand(`${KUBE} logs demo-broker-1`), [ENV_WIDE, OF_TOPIC, OF_BROKER]), [CFS_COLLECTOR, BROKER_COLLECTOR], "the same logs read with nothing in front");
+  assert.deepEqual(credit(asCommand("ssh bastion kafka-topics.sh --bootstrap-server demo:9092 --describe --topic orders"), scopes), [], "a Kafka tool over ssh");
   // A name that only holds the word is another variable.
   assert.deepEqual(credit(asCommand(`MY_KUBECONFIG_BACKUP=/x ${read}`), scopes), [CFS_COLLECTOR, ISR_COLLECTOR]);
+});
+
+const SSH_AND_RUN0_READS = Object.freeze([
+  "ssh bastion kubectl --context replay-demo -n kafka get kafkatopic orders",
+  "ssh -t bastion kubectl --context replay-demo -n kafka get kafkatopic orders",
+  "ssh -J jump ops@bastion kubectl --context replay-demo -n kafka logs demo-broker-1",
+  "run0 kubectl --context replay-demo -n kafka get kafkatopic orders",
+]);
+
+test("POST /api/options credits a read over ssh or behind run0 with nothing, and still offers it", async () => {
+  const { paths, receipt, server } = await optionsFixture({ alone: true });
+  const sorted = (ids) => ids.slice().sort();
+  await withDashboard(paths, server, async ({ post }) => {
+    const answer = await post("/api/options", { cluster: "demo", question: "Which read?", symptom: URP_SYMPTOM, diagnose: receipt, options: [
+      ...SSH_AND_RUN0_READS.map((command, at) => ({ label: `wrapped ${at}`, command })),
+      { label: "bare", command: "kubectl --context replay-demo -n kafka get kafkatopic orders" },
+    ] });
+    assert.equal(answer.status, 200, JSON.stringify(answer.body));
+    assert.deepEqual(sorted(answer.body.observed_collectors), [CFS_COLLECTOR, ISR_COLLECTOR], "the run read the environment and topic orders");
+    // The same read with nothing in front of it is credited with both.
+    const bare = byLabel(answer.body, "bare");
+    assert.deepEqual([bare.gate, bare.blocked], ["allow", false]);
+    assert.deepEqual(sorted(bare.observed_collectors), [CFS_COLLECTOR, ISR_COLLECTOR]);
+    assert.equal(bare.info_gain_percent, 25);
+    for (const [at, command] of SSH_AND_RUN0_READS.entries()) {
+      const option = byLabel(answer.body, `wrapped ${at}`);
+      assert.deepEqual([option.gate, option.blocked, option.selectable], ["allow", false, true], command);
+      assert.deepEqual(option.observed_collectors, [], `${command}: neither the read of the environment nor the read of the topic`);
+      assert.deepEqual(sorted(option.missing_collectors), [CFS_COLLECTOR, ISR_COLLECTOR], command);
+      assert.equal(option.info_gain_percent, 45, command);
+    }
+  });
 });
 
 test("with no Kafka cluster configured, an option that names a strimzi.io/cluster is credited with nothing", () => {

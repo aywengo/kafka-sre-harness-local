@@ -926,15 +926,24 @@ function kafkaUnit(tokens) {
 }
 
 const programOf = (word) => String(word).split(/[/\\]/).pop().toLowerCase().replace(/\.(?:sh|bat|exe)$/, "");
-const OTHER_USER = new Set(["sudo", "doas", "su", "runuser", "pkexec"]);
+// The wrappers the write gate (src/policy.mjs) reads as running the command
+// somewhere else or with words of their own: as another user or root, on
+// another host, in another root folder, or once for each line of some input.
+const ELSEWHERE = new Set([
+  "sudo", "doas", "su", "runuser", "pkexec", "run0", "setpriv", "sg", "chroot",
+  "ssh", "autossh", "mosh",
+  "xargs", "gxargs", "parallel", "sem", "find", "gfind",
+]);
 const ENV_CLEARS = new Set(["-i", "-", "--ignore-environment", "-u", "--unset"]);
 
 // True when what stands in front of the command may point it at another
 // cluster: a word that sets or unsets KUBECONFIG or HOME (KUBECONFIG=...,
 // env -u KUBECONFIG, env --unset=KUBECONFIG), env -i, which empties the
-// environment, and sudo or another change of user, which changes the home
-// folder and with it the default kubeconfig. The context such a command names
-// is then not known to be the one of this environment.
+// environment, as exec -c does, sudo, run0 or another change of user, which
+// changes the home folder and with it the default kubeconfig, ssh, which runs
+// it on another host, and xargs, parallel or find, which run it with words of
+// their own. The context such a command names is then not known to be the one
+// of this environment.
 function wrapperMovesKubeconfig(command) {
   let words = [];
   try {
@@ -950,8 +959,12 @@ function wrapperMovesKubeconfig(command) {
     return program === "kubectl" || program === "oc" || program === "helm" || program.startsWith("kafka-");
   });
   if (at === -1) return true;
+  let afterExec = false;
   for (const word of words.slice(0, at)) {
-    if (OTHER_USER.has(programOf(word))) return true;
+    if (ELSEWHERE.has(programOf(word))) return true;
+    // exec -c and exec --clear start the command with an empty environment.
+    if (afterExec && (word === "--clear" || /^-[A-Za-z]*c/.test(word))) return true;
+    if (programOf(word) === "exec") afterExec = true;
     if (ENV_CLEARS.has(word) || word.startsWith("--unset=") || /^-[A-Za-z]*[iu]/.test(word)) return true;
     if (/(?:^|[^A-Za-z0-9_])(?:KUBECONFIG|HOME)(?:$|[^A-Za-z0-9_])/.test(word)) return true;
   }
