@@ -319,12 +319,19 @@ const MAX_OPTION_NODES = 20000;
 // array in it is a value, never a getter or a setter, no key is a symbol, and every object
 // is a plain one. It is read from descriptors, so nothing of the caller's runs. `strings`
 // collects every key and every string in it, for the scrubber.
+// Every object, array, key, string, number, boolean and null in it is one node of `budget`:
+// more than MAX_OPTION_NODES of them is refused, so a long flat list is bounded as a deep
+// one is. A value that is not there (undefined, at the top) is no node.
 function dataOnly(value, strings, budget, depth = 0) {
-  if (typeof value === "string") {
-    strings.push(value);
+  if (typeof value === "function" || typeof value === "symbol") return false;
+  if (value === null || typeof value !== "object") {
+    if (value !== undefined || depth > 0) {
+      budget.left -= 1;
+      if (budget.left < 0) return false;
+    }
+    if (typeof value === "string") strings.push(value);
     return true;
   }
-  if (value === null || typeof value !== "object") return typeof value !== "function" && typeof value !== "symbol";
   budget.left -= 1;
   if (depth > MAX_OPTION_DEPTH || budget.left < 0) return false;
   if (!Array.isArray(value)) {
@@ -332,11 +339,22 @@ function dataOnly(value, strings, budget, depth = 0) {
     if (proto !== Object.prototype && proto !== null) return false;
   }
   if (Object.getOwnPropertySymbols(value).length > 0) return false;
-  for (const name of Object.getOwnPropertyNames(value)) {
+  const names = Object.getOwnPropertyNames(value);
+  if (Array.isArray(value)) {
+    // An item that is not there is sent as null, so it is a node too.
+    const holes = value.length - (names.length - 1);
+    if (holes > 0) budget.left -= holes;
+    if (budget.left < 0) return false;
+  }
+  for (const name of names) {
     const found = Object.getOwnPropertyDescriptor(value, name);
     if (!found || !Object.hasOwn(found, "value") || found.get !== undefined || found.set !== undefined) return false;
     if (Array.isArray(value) && name === "length") continue;
-    if (!Array.isArray(value)) strings.push(name);
+    if (!Array.isArray(value)) {
+      strings.push(name);
+      budget.left -= 1;
+      if (budget.left < 0) return false;
+    }
     if (!dataOnly(found.value, strings, budget, depth + 1)) return false;
   }
   return true;
@@ -613,7 +631,11 @@ function toolStringIsClean(text, parseDepth = 0) {
   // {"manifest":"kind: P\u006fd"}, is then left to that reading. YAML does not undo an
   // escape outside double quotes, so in any other text such a word is refused here.
   if (textHoldsForbiddenKind(text, json)) return false;
-  if (docs && !docs.every((doc) => parsedNodeIsClean(doc, text, parseDepth))) return false;
+  if (docs) {
+    const budget = { left: MAX_OPTION_NODES };
+    const seen = new Set();
+    if (!docs.every((doc) => parsedNodeIsClean(doc, text, parseDepth, budget, seen))) return false;
+  }
   if (json && !(jsonTextIsClean(text, parseDepth) && dataOnly(parsed, [], { left: MAX_OPTION_NODES }) && toolTextIsClean(parsed, parseDepth + 1))) return false;
   // A text that nothing reads may still hold a text with a kind in it, behind a quote. It is
   // searched again with its escaped quotes taken for quotes, one backslash deep and any
@@ -652,6 +674,7 @@ function afterJsonSpace(text, at) {
 // string followed by a colon is a key and every other string is a value.
 function jsonTextIsClean(text, parseDepth) {
   const strings = [];
+  const seenStrings = new Set();
   let depth = 0;
   let left = MAX_OPTION_NODES;
   for (let at = 0; at < text.length;) {
@@ -662,6 +685,13 @@ function jsonTextIsClean(text, parseDepth) {
       // The outermost object or array is at depth 0 for dataOnly, and 1 here.
       if (depth > MAX_OPTION_DEPTH + 1 || left < 0) return false;
     } else if (c === "}" || c === "]") depth -= 1;
+    else if (c !== "\"" && !JSON_BETWEEN.test(c)) {
+      // A number, true, false or null: one node, as a string is.
+      left -= 1;
+      if (left < 0) return false;
+      while (at < text.length && !JSON_BETWEEN.test(text[at]) && text[at] !== "\"") at += 1;
+      continue;
+    }
     if (c !== "\"") {
       at += 1;
       continue;
@@ -694,24 +724,45 @@ function jsonTextIsClean(text, parseDepth) {
         if (isForbiddenKind(word)) return false;
       }
     }
-    if (decoded !== text && !toolStringIsClean(decoded, parseDepth + 1)) return false;
+    // A string that was found clean is not judged again: it still counts as a node.
+    if (decoded !== text && !seenStrings.has(decoded)) {
+      if (!toolStringIsClean(decoded, parseDepth + 1)) return false;
+      seenStrings.add(decoded);
+    }
     at = end;
   }
   return scrubberLeaves(strings);
 }
 
+// What stands between the values of a JSON text: brackets, a colon, a comma and JSON space.
+const JSON_BETWEEN = /[{}[\]:, \t\r\n]/;
+
 // Whether what the parser made of a text is clean: no key of it names a credential, and
 // every key and scalar is a clean text of its own. A scalar that is the whole text it was
 // read from has been judged already.
-function parsedNodeIsClean(node, sourceText, parseDepth) {
-  if (typeof node === "string") return node === sourceText || toolStringIsClean(node, parseDepth + 1);
-  if (Array.isArray(node)) return node.every((item) => parsedNodeIsClean(item, sourceText, parseDepth));
+//
+// Every list, mapping, key and scalar is one node of `budget`, which all the documents of a
+// text share: more than MAX_OPTION_NODES of them is refused. `seen` holds the texts found
+// clean so far, so the same key or scalar many times over is judged once.
+function parsedNodeIsClean(node, sourceText, parseDepth, budget, seen) {
+  budget.left -= 1;
+  if (budget.left < 0) return false;
+  const cleanText = (text) => {
+    if (text === sourceText || seen.has(text)) return true;
+    if (!toolStringIsClean(text, parseDepth + 1)) return false;
+    seen.add(text);
+    return true;
+  };
+  if (typeof node === "string") return cleanText(node);
+  if (Array.isArray(node)) return node.every((item) => parsedNodeIsClean(item, sourceText, parseDepth, budget, seen));
   if (node instanceof Map) {
     for (const [key, value] of node) {
+      budget.left -= 1;
+      if (budget.left < 0) return false;
       const keyText = typeof key === "string" ? key : String(key);
       if (credentialKey(keyText)) return false;
-      if (keyText !== sourceText && !toolStringIsClean(keyText, parseDepth + 1)) return false;
-      if (!parsedNodeIsClean(value, sourceText, parseDepth)) return false;
+      if (!cleanText(keyText)) return false;
+      if (!parsedNodeIsClean(value, sourceText, parseDepth, budget, seen)) return false;
     }
   }
   return true;

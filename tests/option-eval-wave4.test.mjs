@@ -3960,3 +3960,94 @@ test("a key given twice in JSON hides nothing: every key and string of the text 
     for (const leak of ["u0065", "cret", "token", "\"db\"", "get pods", "Bearer", "abcdefghijklmnop"]) assert.equal(besideLines.text.includes(leak), false, `${leak} (${mode})`);
   }
 });
+
+test("an option holds 20,000 nodes at most, and a number, a boolean, a null and a key are each one: a long flat list is refused as an object, as JSON, as YAML and in the first value of a key given twice", async () => {
+  const APPLY = "mcp__kubernetes__resources_apply";
+  const asText = (manifest) => ({ toolName: APPLY, input: { manifest } });
+  const list = (count, value) => JSON.stringify(new Array(count).fill(value));
+  const native = { toolName: APPLY, input: { manifest: { apiVersion: "v1", kind: "Pod", metadata: { name: "orders" } } } };
+  const keys = (count) => Object.fromEntries(Array.from({ length: count }, (_, index) => [`k${index}`, 0]));
+  // Each of these is 20,000 nodes exactly, but for the short one that shows how a number may be written.
+  const kept = {
+    "JSON: a list and 19,999 numbers": asText(list(19999, 0)),
+    "JSON: a list and 19,999 booleans": asText(list(19999, true)),
+    "JSON: a list and 19,999 nulls": asText(list(19999, null)),
+    "JSON: a list and 19,999 strings": asText(list(19999, "x")),
+    "JSON: numbers written every way": asText("[-1.5e+3,0,1E2 , true,\tfalse,\nnull]"),
+    "JSON: an object, a key twice, a list, 19,995 numbers and one more": asText(`{"a":${list(19995, 0)},"a":1}`),
+    "JSON: an object, 9,998 keys and their numbers, and a key with a list of one": asText(JSON.stringify({ ...keys(9998), last: [0] })),
+    "YAML: a list and 19,999 numbers": asText("- 0\n".repeat(19999)),
+    "an object: the option, two keys, the tool, a list and 19,995 numbers": { toolName: APPLY, input: new Array(19995).fill(0) },
+    "an object: the option, two keys, the tool, a list and 19,995 strings": { toolName: APPLY, input: new Array(19995).fill("x") },
+  };
+  // And each of these is one more, or many more.
+  const refused = {
+    "JSON: 20,000 numbers": asText(list(20000, 0)),
+    "JSON: 20,000 booleans": asText(list(20000, true)),
+    "JSON: 20,000 nulls": asText(list(20000, null)),
+    "JSON: 20,000 strings": asText(list(20000, "x")),
+    "JSON: 19,996 numbers in the first value of a key given twice": asText(`{"a":${list(19996, 0)},"a":1}`),
+    "JSON: 20,000 numbers in the first value of a key given twice": asText(`{"a":${list(20000, 0)},"a":1}`),
+    "JSON: 60,000 numbers in the first value of a key given twice": asText(`{"a":${list(60000, 0)},"a":1}`),
+    "JSON: 10,000 keys and their numbers": asText(JSON.stringify(keys(10000))),
+    "YAML: 20,000 numbers": asText("- 0\n".repeat(20000)),
+    "YAML: 10,000 keys and their numbers": asText(Array.from({ length: 10000 }, (_, index) => `k${index}: 0\n`).join("")),
+    "an object: 19,996 numbers": { toolName: APPLY, input: new Array(19996).fill(0) },
+    "an object: 20,000 numbers": { toolName: APPLY, input: new Array(20000).fill(0) },
+    "an object: 19,996 booleans": { toolName: APPLY, input: new Array(19996).fill(false) },
+    "an object: 19,996 nulls": { toolName: APPLY, input: new Array(19996).fill(null) },
+    "an object: 19,996 values that are not there": { toolName: APPLY, input: new Array(19996).fill(undefined) },
+    "an object: 10,000 keys and their numbers": { toolName: APPLY, input: keys(10000) },
+    // An item that was never set is sent as null, and is counted as one.
+    "an object: a list of 19,996 items that were never set": { toolName: APPLY, input: new Array(19996) },
+    "an object: a list of four thousand million items that were never set": { toolName: APPLY, input: new Array(4000000000) },
+  };
+  kept["an object: a list of 19,995 items that were never set"] = { toolName: APPLY, input: new Array(19995) };
+  for (const [name, option] of Object.entries(kept)) assert.equal(describeOption(option)?.hypothesis, `tool ${APPLY}`, name);
+  for (const [name, option] of Object.entries(refused)) assert.equal(describeOption(option), null, name);
+  // Depth is counted as before: 17 arrays deep is read, 18 is not.
+  const nested = (deep) => `${"[".repeat(deep)}"x"${"]".repeat(deep)}`;
+  assert.notEqual(describeOption(asText(nested(17))), null);
+  assert.equal(describeOption(asText(nested(18))), null);
+
+  for (const hashed of [false, true]) {
+    const mode = hashed ? "hashed" : "plain text";
+    const fieldsOf = (options) => optionEvalFields({ entries: options.map((option) => ({ label: PROSE, selectable: true, option, score: liveScore(80) })), operator: "shown", hashCandidates: hashed });
+    const [want] = fieldsOf([native]).candidates;
+    const sameAs = (item) => (hashed ? item.hypothesis_sha256 === want.hypothesis_sha256 && item.verb === want.verb : item.hypothesis === want.hypothesis && item.verb === want.verb);
+    const keptDir = path.join(await tempDir(`nodes-kept-${hashed ? "hashed" : "plain"}`), "memory");
+    for (const [index, option] of Object.values(kept).entries()) {
+      const fields = fieldsOf([option]);
+      assert.deepEqual([fields.option_count, fields.candidates.length, sameAs(fields.candidates[0])], [1, 1, true], `${Object.keys(kept)[index]} (${mode})`);
+      assert.deepEqual(await evaluation(keptDir, fields, { when: `2026-12-10T10:${String(index).padStart(2, "0")}:00Z`, incidentId: INCIDENT }), { trace: true, action: true });
+    }
+    const keptLines = await optionEvalLines(keptDir);
+    assert.deepEqual([keptLines.traces.length, keptLines.actions.length], [Object.keys(kept).length, Object.keys(kept).length], mode);
+    for (const row of [...keptLines.traces, ...keptLines.actions]) assert.deepEqual([row.option_eval.candidates.length, sameAs(row.option_eval.candidates[0])], [1, true], mode);
+    assert.equal(keptLines.text.includes("hypothesis_sha256"), hashed, mode);
+    for (const leak of ["0,0,0", "manifest", "k9997"]) assert.equal(keptLines.text.includes(leak), false, `${leak} (${mode})`);
+
+    const refusedDir = path.join(await tempDir(`nodes-refused-${hashed ? "hashed" : "plain"}`), "memory");
+    const besideDir = path.join(await tempDir(`nodes-beside-${hashed ? "hashed" : "plain"}`), "memory");
+    const dirty = Object.values(refused);
+    let rows = 0;
+    for (let from = 0; from < dirty.length; from += MAX_ASK_OPTIONS - 1, rows += 1) {
+      const some = dirty.slice(from, from + MAX_ASK_OPTIONS - 1);
+      const when = `2026-12-10T11:${String(rows).padStart(2, "0")}:00Z`;
+      const alone = fieldsOf(some);
+      assert.deepEqual([alone.option_count, Object.hasOwn(alone, "candidates")], [some.length, false], mode);
+      assert.deepEqual(await evaluation(refusedDir, alone, { when, incidentId: INCIDENT }), { trace: true, action: true });
+      const beside = fieldsOf([some[0], native, ...some.slice(1)]);
+      assert.deepEqual([beside.option_count, beside.candidates], [some.length + 1, [want]], mode);
+      assert.deepEqual(await evaluation(besideDir, beside, { when, incidentId: INCIDENT }), { trace: true, action: true });
+    }
+    const refusedLines = await optionEvalLines(refusedDir);
+    assert.deepEqual([refusedLines.traces.length, refusedLines.actions.length], [rows, rows], mode);
+    for (const row of [...refusedLines.traces, ...refusedLines.actions]) assert.equal(Object.hasOwn(row.option_eval, "candidates"), false, mode);
+    for (const leak of ["candidates", "hypothesis", "0,0,0", "k9999", APPLY]) assert.equal(refusedLines.text.includes(leak), false, `${leak} (${mode})`);
+    const besideLines = await optionEvalLines(besideDir);
+    assert.deepEqual([besideLines.traces.length, besideLines.actions.length], [rows, rows], mode);
+    for (const row of [...besideLines.traces, ...besideLines.actions]) assert.deepEqual(row.option_eval.candidates, [want], mode);
+    for (const leak of ["0,0,0", "k9999"]) assert.equal(besideLines.text.includes(leak), false, `${leak} (${mode})`);
+  }
+});

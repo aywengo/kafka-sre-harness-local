@@ -365,6 +365,11 @@ test("the pages say what a dream does with option scores, and the help says a dr
     "A command that is a list is read word by word and as one line, and a list with a word that is not text is refused.",
     "a key that names a credential as the write gate reads a key",
     "A tool call nested deeper than 16 levels is not read and gets no candidate.",
+    "An option, the arguments of its tool call, and each tool text read as YAML or JSON may hold 20,000 nodes at most (`MAX_OPTION_NODES` in `src/option-eval-trace.mjs`)",
+    "every object, array, key, string, number, boolean and `null` is one node, so a long flat list is bounded as a deep one is.",
+    "An item of a list that was never set is sent as `null` and is one node too.",
+    "A JSON text is counted from its own letters, so the first value of a key given twice counts too",
+    "with 19,995 numbers in the list is 20,000 nodes and is kept, and with 19,996 it gets no candidate.",
   ]) {
     assert.equal(memory.includes(word), true, `memory-architecture.md names ${word}`);
   }
