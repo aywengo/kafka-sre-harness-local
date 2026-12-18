@@ -2,23 +2,31 @@
 // CD manifest as it should be after a change, this mode checks it with the
 // verifier's check_manifest on the proposal gate and, only when the answer is a
 // strict pass, shows the checked text and a unified diff against the current
-// file. It never builds a live change: its output has no command line, it never
-// publishes anything, and a local branch or a folder of files is made only when
-// a person at a terminal says yes. What it could not verify is never shown.
+// file. It never builds a live change: its output has no cluster command line,
+// it never publishes anything, and a local branch or a folder of files is made
+// only when a person at a terminal says yes. What it could not verify is never
+// shown. A verified proposal also carries a companion rollback (the current
+// file, checked again by the verifier, or a warning that a revert would not
+// restore the earlier state) and the harness's own read-only diagnose command
+// to run after the GitOps controller syncs, which is a plan and not evidence.
 //
 // decideProposal is the decision, with an injectable clock and verifier
 // options. runProposal is the command around it: it reads the inputs, prints,
 // asks, records the audit line and only then writes.
 
 import { execFile } from "node:child_process";
+import { createHash } from "node:crypto";
 import { chmod, lstat, mkdir, mkdtemp, rm, stat, readFile, writeFile } from "node:fs/promises";
 import { devNull, tmpdir } from "node:os";
 import path from "node:path";
 import { createInterface } from "node:readline";
 import { hashRequest, recordAudit, resolveAuditDir, serviceFields } from "./audit.mjs";
 import { loadJson } from "./clusters.mjs";
+import { diagnoseArgs } from "./diagnose.mjs";
+import { validateCollectorParams } from "./diagnostic-plan.mjs";
 import { activeDecisionSection, matchActiveDecisions } from "./memory.mjs";
 import { listEnvironments, ownershipEvidence } from "./environments.mjs";
+import { astHasSecret, parseStrictYamlDocs } from "./option-change.mjs";
 import { loadOptionEvalConfig, resolveOptionScorerOptions } from "./option-eval-config.mjs";
 import { optionEvalFields, recordOptionEval } from "./option-eval-trace.mjs";
 import { formatAskOptionScore, scoreAskOption } from "./option-scorer.mjs";
@@ -533,8 +541,9 @@ function idleJudge(enabled) {
   return { enabled, called: false, status: null, verdict: null, effect: "none", concerns: [], rationale: null };
 }
 
+// A refused proposal has no rollback and no post-check: nothing was verified, so nothing follows from it.
 function refusal(base, word, stage, reason, extra = {}) {
-  return { ...base, word, stage, reason, verified: false, patch: null, ...extra };
+  return { ...base, word, stage, reason, verified: false, patch: null, rollback: null, postCheck: null, ...extra };
 }
 
 function reasonClassOf(outcome) {
@@ -600,7 +609,8 @@ function scoringContext(input, options, decision) {
 
 // The whole decision, in the order the brief fixes, first match wins. input:
 // { cluster, proposed, base (text or null), path, summary, environments (listEnvironments),
-//   judgeConfig }. options: { now, verifier } where verifier is the options of callVerifier.
+//   judgeConfig, repoHead (the HEAD commit of --repo, or null) }. options: { now, verifier } where
+//   verifier is the options of callVerifier. A verified decision also has rollback and postCheck.
 //
 // options.optionScorer (or input.includeOptionScore: true) also asks for the Risk and Solves
 // numbers of src/option-scorer.mjs, as decision.optionScore. Without it the decision is exactly
@@ -743,7 +753,12 @@ async function decideWord(input, options = {}) {
     context,
   }, verifierOptions);
   const applied = applyJudgeToGate("allow", outcome);
-  const base9 = { ...known, verification, judge: outcome, verified: true, patch, stage: "verified" };
+  // 10. The companion rollback and the post-sync check. Neither changes the word: a rollback
+  // that cannot be offered is withheld or quarantined, never shown as ready.
+  const trees = changeTrees(base, proposed, documents);
+  const rollback = await rollbackOf({ base, proposed, filePath, cluster, documents, found, trees, repoHead: input.repoHead, verifierOptions });
+  const postCheck = postCheckOf({ cluster, documents, found, trees, diff, targets: rollback.targets, isNew: base === null });
+  const base9 = { ...known, verification, judge: outcome, verified: true, patch, rollback, postCheck, stage: "verified" };
   if (applied.action === "allow") {
     return { ...base9, word: "allow", reason: "The proposed manifest passed the verifier. The patch below is for review. Nothing was applied and nothing was written." };
   }
@@ -752,6 +767,541 @@ async function decideWord(input, options = {}) {
     word: "ask",
     stage: "judge",
     reason: `The proposed manifest passed the verifier, and the risk judge asks for a person to confirm it (${reasonClassOf(outcome)}). A person must confirm the patch before it is used.`,
+  };
+}
+
+// ---- the companion rollback ------------------------------------------------------------------------------
+// A verified proposal comes with the inverse change: the current file, offered back as a rollback, but only
+// when putting it back would restore the earlier state in both directions. A change that Kafka or Kubernetes
+// cannot undo (a partition count, a volume size, a deleted resource, a removed broker), or one that cannot be
+// read with certainty, has its rollback withheld with the reasons. A reversible one has the exact inverse
+// manifest checked by check_manifest on the proposal gate, and only a strict pass makes it ready. Anything
+// else quarantines it. What was not verified is never shown.
+
+// The fixed reason words. Each contract default the Architect set is its own constant.
+export const ROLLBACK_REASON = Object.freeze({
+  newResource: "new-resource-creation",
+  unparseable: "unparseable-or-ambiguous-base",
+  deletion: "resource-deletion",
+  inverseDeletion: "inverse-resource-deletion",
+  topicName: "topic-name-change",
+  uncertainPartitions: "uncertain-partitions",
+  partitionIncrease: "partition-increase",
+  partitionDecrease: "partition-decrease",
+  uncertainStorage: "uncertain-storage",
+  storageShrink: "storage-shrink",
+  storageExpansion: "storage-expansion-inverse-shrink",
+  storageTopology: "storage-topology-change",
+  replicaShrink: "broker-replica-shrink",
+  replicaExpansion: "broker-replica-expansion-inverse-shrink",
+  roleRemoval: "broker-role-removal",
+  verifierRejected: "verifier-rejected",
+  verifierUnreachable: "verifier-unreachable",
+});
+// Contract default 1: a change of the strimzi.io/remove-node-ids annotation of a KafkaNodePool.
+export const REMOVE_NODE_IDS_REASON = "remove-node-ids-change";
+// Contract default 2: a replica count present on one side and missing or not a whole number on the other.
+export const UNCERTAIN_REPLICAS_REASON = "uncertain-replicas";
+// Contract default 3: a storage block present on one side and absent on the other.
+export const STORAGE_PRESENCE_REASON = ROLLBACK_REASON.storageTopology;
+// Contract ruling 4: spec.roles that is not a list of role words on either side is uncertain. broker-role-removal
+// is kept for parsed roles where "broker" is on one side only.
+export const UNREADABLE_ROLES_REASON = "uncertain-roles";
+// Ruling 4, second part: adding or removing the "controller" role changes the KRaft metadata quorum, which a
+// revert of the file cannot put back. Raised beside broker-role-removal when both roles change.
+export const CONTROLLER_ROLE_CHANGE_REASON = "controller-role-change";
+// The reasons that also mark a rollback uncertain.
+const UNCERTAIN_REASONS = new Set([
+  ROLLBACK_REASON.unparseable, ROLLBACK_REASON.uncertainPartitions, ROLLBACK_REASON.uncertainStorage, UNCERTAIN_REPLICAS_REASON, UNREADABLE_ROLES_REASON,
+]);
+
+const REASON_SENTENCES = Object.freeze({
+  [ROLLBACK_REASON.newResource]: "The file is new, so reverting it would delete the resource it creates.",
+  [ROLLBACK_REASON.unparseable]: "The current or the proposed file could not be read with certainty, or it names one resource twice.",
+  [ROLLBACK_REASON.deletion]: "The change deletes a resource, and a revert cannot bring back what was deleted with it.",
+  [ROLLBACK_REASON.inverseDeletion]: "The change adds a resource, so reverting it would delete that resource.",
+  [ROLLBACK_REASON.topicName]: "The change renames a Kafka topic, so reverting it would make another, empty topic.",
+  [ROLLBACK_REASON.uncertainPartitions]: "A partition count could not be read as a positive whole number on both sides.",
+  [ROLLBACK_REASON.partitionIncrease]: "The change raises a partition count, and Kafka cannot lower it again.",
+  [ROLLBACK_REASON.partitionDecrease]: "The change lowers a partition count, which Kafka cannot do.",
+  [ROLLBACK_REASON.uncertainStorage]: "A storage size or layout could not be read with certainty.",
+  [ROLLBACK_REASON.storageShrink]: "The change shrinks a persistent volume, which Kubernetes does not do.",
+  [ROLLBACK_REASON.storageExpansion]: "The change grows a persistent volume, so reverting it would ask Kubernetes for a volume shrink, which it does not do.",
+  [ROLLBACK_REASON.storageTopology]: "The change adds, removes or retypes a volume, or changes its storage class.",
+  [ROLLBACK_REASON.replicaShrink]: "The change removes brokers or controllers, and a revert does not move their partitions back.",
+  [ROLLBACK_REASON.replicaExpansion]: "The change adds brokers or controllers, so reverting it would remove nodes without moving partitions off them.",
+  [ROLLBACK_REASON.roleRemoval]: "The change adds or removes the broker role of a node pool, and a revert does not move partitions back.",
+  [UNREADABLE_ROLES_REASON]: "The roles of a node pool could not be read as a list of role words on both sides.",
+  [CONTROLLER_ROLE_CHANGE_REASON]: "The change adds or removes the controller role of a node pool, which changes the KRaft metadata quorum.",
+  [REMOVE_NODE_IDS_REASON]: "The change edits the strimzi.io/remove-node-ids annotation, which picks the nodes to take away.",
+  [UNCERTAIN_REPLICAS_REASON]: "A replica count could not be read as a whole number on both sides.",
+});
+
+const UNANSWERED = new Set(["timeout", "unreachable"]);
+
+// Contract ruling (verifier-unreachable): the client marks a request it tried as sent even when nothing
+// answered, so a request never sent, a timeout or unreachable failure mode, or the verifier-unreachable rule
+// counts as not answered. Every other outcome that is not a strict pass is a rejection.
+function verifierAnswered(reply, envelope) {
+  if (reply?.sent !== true || UNANSWERED.has(envelope?.result?.failure_mode)) return false;
+  const violations = Array.isArray(envelope?.result?.violations) ? envelope.result.violations : [];
+  return !violations.some((item) => item?.rule === "verifier:rule/verifier-unreachable");
+}
+
+export const DRIFT_RECHECK ="Recheck GitOps HEAD and live cluster state against proposed_sha256 before applying rollback; do not apply if the file or live resource drifted after sync.";
+
+// Contract ruling 5: the HEAD commit of --repo, a SHA-1 or SHA-256 object name, else null.
+export function repoHeadOf(value) {
+  return typeof value === "string" && /^[0-9a-f]{40}(?:[0-9a-f]{24})?$/.test(value) ? value : null;
+}
+
+function sha256Of(text) {
+  return `sha256:${createHash("sha256").update(text, "utf8").digest("hex")}`;
+}
+
+// The identity of a resource for matching across the two files.
+function resourceKey(item) {
+  return JSON.stringify([apiGroup(item.apiVersion), item.kind, item.namespace ?? "", item.name]);
+}
+
+const INVALID = Symbol("invalid");
+
+// The value under a path of keys, undefined when a key is missing, INVALID when a step is not a mapping.
+function field(node, ...keys) {
+  let at = node;
+  for (const key of keys) {
+    if (at === undefined) return undefined;
+    if (!(at instanceof Map)) return INVALID;
+    at = at.get(key);
+  }
+  return at;
+}
+
+// A mapping line "authorization:" with no value on it. The scrubber reads the next line as the value of an
+// Authorization header, so a KafkaUser's spec.authorization would make every such file unreadable here.
+const BARE_AUTHORIZATION = /^([ \t]*)authorization([ \t]*:[ \t]*(?:#[^\n]*)?)$/gim;
+
+function authorizationIsMapping(node) {
+  if (Array.isArray(node)) return node.every(authorizationIsMapping);
+  if (!(node instanceof Map)) return true;
+  for (const [key, value] of node) {
+    if (String(key).trim().toLowerCase() === "authorization" && !(value instanceof Map)) return false;
+    if (!authorizationIsMapping(value)) return false;
+  }
+  return true;
+}
+
+// The strict parser's documents of a text the scrubber would leave alone once only its bare
+// "authorization:" mapping lines are set aside, or null. Three guards, each on its own: no credential or
+// Secret by the proposal's own screen; nothing else the scrubber catches (a value on an authorization
+// line, a comment, a token, a key pair over two lines); and no Secret kind and no authorization key that
+// is not a mapping in what was parsed. Only then is the scrubber's own check of the parser skipped.
+export function screenedYamlDocs(text) {
+  if (typeof text !== "string" || holdsSecretOrCredential(text)) return null;
+  const checked = text.replace(BARE_AUTHORIZATION, "$1strimzi_authz$2");
+  if (scrubText(checked) !== checked) return null;
+  const docs = parseStrictYamlDocs(text, { requireScrubbed: false });
+  if (!Array.isArray(docs) || astHasSecret(docs) || !authorizationIsMapping(docs)) return null;
+  return docs;
+}
+
+// The parsed documents of a text, each beside its scanned identity, or null when the strict parser does
+// not read the text, a document is not a mapping, its identity is not the scanner's, or one resource is
+// named twice.
+function readTree(text, scanned) {
+  const nodes = screenedYamlDocs(text);
+  if (!Array.isArray(nodes) || nodes.length !== scanned.length) return null;
+  const seen = new Set();
+  const out = [];
+  for (let index = 0; index < nodes.length; index += 1) {
+    const node = nodes[index];
+    const item = scanned[index];
+    if (!(node instanceof Map)) return null;
+    const namespace = field(node, "metadata", "namespace");
+    if (node.get("apiVersion") !== item.apiVersion || node.get("kind") !== item.kind || field(node, "metadata", "name") !== item.name) return null;
+    if ((namespace === undefined ? null : namespace) !== item.namespace) return null;
+    const key = resourceKey(item);
+    if (seen.has(key)) return null;
+    seen.add(key);
+    out.push({ item, node, key });
+  }
+  return out;
+}
+
+// Both files read once: { after, before, baseReadable }. before is null for a new file.
+function changeTrees(base, proposed, documents) {
+  const after = readTree(proposed, documents);
+  if (base === null) return { after, before: null, baseReadable: false };
+  const scanned = scanDocuments(base);
+  if (scanned.problem) return { after, before: null, baseReadable: false };
+  const fits = scanned.documents.every((item) => !ownedKind(item.kind) && SUPPORTED_GROUPS.includes(apiGroup(item.apiVersion)));
+  const before = fits ? readTree(base, scanned.documents) : null;
+  return { after, before, baseReadable: before !== null };
+}
+
+// A whole number of at least min, from the text YAML gives it, or null.
+function wholeNumber(value, min) {
+  if (typeof value !== "string" || !/^(?:0|[1-9][0-9]{0,8})$/.test(value)) return null;
+  const number = Number(value);
+  return number >= min ? number : null;
+}
+
+function compareCount(before, after, min, words, reasons) {
+  if (before === undefined && after === undefined) return;
+  const was = wholeNumber(before, min);
+  const now = wholeNumber(after, min);
+  if (was === null || now === null) reasons.add(words.uncertain);
+  else if (now > was) reasons.add(words.increase);
+  else if (now < was) reasons.add(words.decrease);
+}
+
+// A Kubernetes quantity as an exact fraction of millibytes, { num, den }, or null when it is not one this
+// reads with certainty. No exponent form and no sign.
+const QUANTITY = /^([0-9]{1,30})(?:\.([0-9]{1,30}))?(Ki|Mi|Gi|Ti|Pi|Ei|m|k|M|G|T|P|E)?$/;
+const MILLIBYTES = Object.freeze({
+  "": 1000n, m: 1n, k: 10n ** 6n, M: 10n ** 9n, G: 10n ** 12n, T: 10n ** 15n, P: 10n ** 18n, E: 10n ** 21n,
+  Ki: 1000n * 1024n, Mi: 1000n * 1024n ** 2n, Gi: 1000n * 1024n ** 3n, Ti: 1000n * 1024n ** 4n, Pi: 1000n * 1024n ** 5n, Ei: 1000n * 1024n ** 6n,
+});
+
+export function quantityMillibytes(value) {
+  if (typeof value !== "string") return null;
+  const found = QUANTITY.exec(value);
+  if (!found) return null;
+  const fraction = found[2] ?? "";
+  return { num: BigInt(`${found[1]}${fraction}`) * MILLIBYTES[found[3] ?? ""], den: 10n ** BigInt(fraction.length) };
+}
+
+function quantityOrder(left, right) {
+  const a = left.num * right.den;
+  const b = right.num * left.den;
+  return a === b ? 0 : (a < b ? -1 : 1);
+}
+
+const VOLUME_TYPES = new Set(["ephemeral", "persistent-claim", "jbod"]);
+
+// The type of a storage mapping: a type that is not given is a persistent claim. null when it cannot be read.
+function volumeType(node) {
+  if (!(node instanceof Map)) return null;
+  const type = node.get("type");
+  if (type === undefined) return "persistent-claim";
+  return typeof type === "string" && VOLUME_TYPES.has(type) ? type : null;
+}
+
+// The volumes of a jbod storage by id, or null when they cannot be read with certainty.
+function jbodVolumes(node) {
+  const list = node.get("volumes");
+  if (!Array.isArray(list)) return null;
+  const volumes = new Map();
+  for (const item of list) {
+    if (!(item instanceof Map)) return null;
+    const id = wholeNumber(item.get("id"), 0);
+    if (id === null || volumes.has(id)) return null;
+    volumes.set(id, item);
+  }
+  return volumes;
+}
+
+function compareVolume(before, after, reasons, nested) {
+  const was = volumeType(before);
+  const now = volumeType(after);
+  if (was === null || now === null || (nested && (was === "jbod" || now === "jbod"))) {
+    reasons.add(ROLLBACK_REASON.uncertainStorage);
+    return;
+  }
+  if (was !== now) {
+    reasons.add(ROLLBACK_REASON.storageTopology);
+    return;
+  }
+  if (was === "ephemeral") return;
+  if (was === "jbod") {
+    const left = jbodVolumes(before);
+    const right = jbodVolumes(after);
+    if (!left || !right) {
+      reasons.add(ROLLBACK_REASON.uncertainStorage);
+      return;
+    }
+    for (const id of new Set([...left.keys(), ...right.keys()])) {
+      if (!left.has(id) || !right.has(id)) reasons.add(ROLLBACK_REASON.storageTopology);
+      else compareVolume(left.get(id), right.get(id), reasons, true);
+    }
+    return;
+  }
+  const classWas = before.get("class");
+  const classNow = after.get("class");
+  if ((classWas !== undefined && typeof classWas !== "string") || (classNow !== undefined && typeof classNow !== "string")) reasons.add(ROLLBACK_REASON.uncertainStorage);
+  else if (classWas !== classNow) reasons.add(ROLLBACK_REASON.storageTopology);
+  const sizeWas = before.get("size");
+  const sizeNow = after.get("size");
+  if (sizeWas === undefined && sizeNow === undefined) return;
+  const left = quantityMillibytes(sizeWas);
+  const right = quantityMillibytes(sizeNow);
+  if (!left || !right) {
+    reasons.add(ROLLBACK_REASON.uncertainStorage);
+    return;
+  }
+  const order = quantityOrder(right, left);
+  if (order < 0) reasons.add(ROLLBACK_REASON.storageShrink);
+  else if (order > 0) reasons.add(ROLLBACK_REASON.storageExpansion);
+}
+
+function compareStorage(before, after, reasons) {
+  if (before === undefined && after === undefined) return;
+  if (before === undefined || after === undefined) {
+    reasons.add(STORAGE_PRESENCE_REASON);
+    return;
+  }
+  compareVolume(before, after, reasons, false);
+}
+
+const REPLICA_WORDS = Object.freeze({
+  uncertain: UNCERTAIN_REPLICAS_REASON, increase: ROLLBACK_REASON.replicaExpansion, decrease: ROLLBACK_REASON.replicaShrink,
+});
+const PARTITION_WORDS = Object.freeze({
+  uncertain: ROLLBACK_REASON.uncertainPartitions, increase: ROLLBACK_REASON.partitionIncrease, decrease: ROLLBACK_REASON.partitionDecrease,
+});
+
+// The broker and controller roles of a node pool, or null when they cannot be read: no list, an empty list,
+// or an entry that is not one of the two role words.
+function roleSet(value) {
+  if (!Array.isArray(value) || value.length === 0) return null;
+  const roles = new Set();
+  for (const role of value) {
+    if (role !== "broker" && role !== "controller") return null;
+    roles.add(role);
+  }
+  return roles;
+}
+
+function topicNameOf(entry) {
+  const given = field(entry.node, "spec", "topicName");
+  if (given === undefined) return entry.item.name;
+  return typeof given === "string" && given !== "" ? given : INVALID;
+}
+
+// The reasons one resource, present in both files, cannot be put back by a revert.
+function compareResource(before, after, reasons) {
+  const kind = after.item.kind;
+  if (kind === "KafkaTopic") {
+    const was = topicNameOf(before);
+    const now = topicNameOf(after);
+    if (was === INVALID || now === INVALID || was !== now) reasons.add(ROLLBACK_REASON.topicName);
+    compareCount(field(before.node, "spec", "partitions"), field(after.node, "spec", "partitions"), 1, PARTITION_WORDS, reasons);
+  } else if (kind === "Kafka") {
+    compareStorage(field(before.node, "spec", "kafka", "storage"), field(after.node, "spec", "kafka", "storage"), reasons);
+    compareStorage(field(before.node, "spec", "zookeeper", "storage"), field(after.node, "spec", "zookeeper", "storage"), reasons);
+    compareCount(field(before.node, "spec", "kafka", "replicas"), field(after.node, "spec", "kafka", "replicas"), 0, REPLICA_WORDS, reasons);
+    compareCount(field(before.node, "spec", "zookeeper", "replicas"), field(after.node, "spec", "zookeeper", "replicas"), 0, REPLICA_WORDS, reasons);
+  } else if (kind === "KafkaNodePool") {
+    compareStorage(field(before.node, "spec", "storage"), field(after.node, "spec", "storage"), reasons);
+    compareCount(field(before.node, "spec", "replicas"), field(after.node, "spec", "replicas"), 0, REPLICA_WORDS, reasons);
+    const rolesWas = roleSet(field(before.node, "spec", "roles"));
+    const rolesNow = roleSet(field(after.node, "spec", "roles"));
+    if (!rolesWas || !rolesNow) reasons.add(UNREADABLE_ROLES_REASON);
+    else {
+      if (rolesWas.has("broker") !== rolesNow.has("broker")) reasons.add(ROLLBACK_REASON.roleRemoval);
+      if (rolesWas.has("controller") !== rolesNow.has("controller")) reasons.add(CONTROLLER_ROLE_CHANGE_REASON);
+    }
+    const idsWas = field(before.node, "metadata", "annotations", "strimzi.io/remove-node-ids");
+    const idsNow = field(after.node, "metadata", "annotations", "strimzi.io/remove-node-ids");
+    if (idsWas === INVALID || idsNow === INVALID || idsWas !== idsNow) reasons.add(REMOVE_NODE_IDS_REASON);
+  }
+}
+
+function deleting(entry) {
+  return field(entry.node, "metadata", "deletionTimestamp") !== undefined;
+}
+
+// The reasons the inverse of a change would not restore the earlier state, in both directions. An empty
+// list means a revert of the file is a revert of the change.
+export function inverseReasons(base, trees) {
+  if (base === null) return [ROLLBACK_REASON.newResource];
+  if (!trees.baseReadable || !trees.before || !trees.after) return [ROLLBACK_REASON.unparseable];
+  const reasons = new Set();
+  const proposedByKey = new Map(trees.after.map((entry) => [entry.key, entry]));
+  const baseByKey = new Map(trees.before.map((entry) => [entry.key, entry]));
+  for (const before of trees.before) {
+    const after = proposedByKey.get(before.key);
+    if (!after || deleting(after) || deleting(before)) reasons.add(ROLLBACK_REASON.deletion);
+    else compareResource(before, after, reasons);
+  }
+  for (const after of trees.after) {
+    if (!baseByKey.has(after.key)) reasons.add(ROLLBACK_REASON.inverseDeletion);
+  }
+  return [...reasons];
+}
+
+function withheldReason(reasons, uncertain) {
+  const sentences = reasons.map((word) => REASON_SENTENCES[word]).filter(Boolean).join(" ");
+  const end = uncertain
+    ? "Whether reverting the file restores the earlier state is uncertain, so no rollback manifest is offered."
+    : "Reverting the file alone would not restore the earlier state, so no rollback manifest is offered.";
+  return `${sentences} ${end} Reasons: ${reasons.join(", ")}.`;
+}
+
+// The rollback of a verified proposal: ready, withheld or quarantined, bound to its targets and both texts.
+async function rollbackOf({ base, proposed, filePath, cluster, documents, found, trees, repoHead, verifierOptions }) {
+  const bound = {
+    path: filePath,
+    targets: documents.map((item) => ({ cluster, namespace: item.namespace || found?.namespace || null, api_version: item.apiVersion, kind: item.kind, name: item.name })),
+    base_sha256: base !== null ? sha256Of(base) : null,
+    proposed_sha256: sha256Of(proposed),
+    repo_head: repoHeadOf(repoHead),
+    drift_recheck_required: true,
+    drift_recheck: DRIFT_RECHECK,
+  };
+  const blank = { manifest_yaml: null, diff: null, lines_added: null, lines_removed: null, verification: null };
+  const reasons = inverseReasons(base, trees);
+  if (reasons.length) {
+    const uncertain = reasons.some((word) => UNCERTAIN_REASONS.has(word));
+    return {
+      status: "withheld", ready: false, irreversible: true, uncertain, quarantined: false, reasons,
+      reason: withheldReason(reasons, uncertain), ...bound, ...blank,
+    };
+  }
+  // The exact inverse manifest, on the proposal gate, before anyone is shown it.
+  let reply;
+  try {
+    reply = await callVerifier("check_manifest", { manifest_yaml: base, mutation: MUTATION, gate_context: "proposal" }, verifierOptions);
+  } catch {
+    reply = { envelope: failClosed("check_manifest", "proposal", "malformed"), sent: false };
+  }
+  if (strictProposalPass(reply)) {
+    const diff = unifiedDiff(proposed, base, { path: filePath });
+    const stats = diffStats(diff);
+    return {
+      status: "ready", ready: true, irreversible: false, uncertain: false, quarantined: false, reasons: [],
+      reason: "The rollback manifest, the current file, passed the verifier on the proposal gate.",
+      ...bound, manifest_yaml: base, diff, lines_added: stats.added, lines_removed: stats.removed, verification: verificationOf(reply),
+    };
+  }
+  const envelope = plain(reply?.envelope) ? reply.envelope : failClosed("check_manifest", "proposal", "malformed");
+  const answered = verifierAnswered(reply, envelope);
+  const strict = envelope?.result?.verdict === "pass" ? " That is not a strict pass for a proposal." : "";
+  return {
+    status: "quarantined", ready: false, irreversible: false, uncertain: false, quarantined: true,
+    reasons: [answered ? ROLLBACK_REASON.verifierRejected : ROLLBACK_REASON.verifierUnreachable],
+    reason: `The verifier did not pass the rollback manifest. ${verifierReason(envelope)}${strict}${answered ? "" : " The verifier was not reached."}`,
+    ...bound, ...blank, verification: withheldVerification(verificationOf(reply)),
+  };
+}
+
+// A verification whose codes and rules hold no credential and no opaque token: such a code or rule is left out,
+// as verifierReason withholds it from the reason.
+function withheldVerification(verification) {
+  const keep = (list) => (Array.isArray(list) ? list.filter((item) => typeof item === "string" && !holdsCredential(item) && !looksOpaque(item)) : list);
+  return { ...verification, codes: keep(verification.codes), rules: keep(verification.rules) };
+}
+
+// ---- the post-sync check ---------------------------------------------------------------------------------
+// One read-only diagnose run of the harness, for after the GitOps controller syncs. It is a plan: it is
+// not run here, and until it runs it is not observed evidence. The symptom and its collectors are the
+// pinned ontology's (0.4.0) for the kind of the first target.
+
+export const POST_CHECK_SYMPTOMS = Object.freeze({
+  topic: Object.freeze({ symptom: "ksre:symptom/urp-spike", collectors: Object.freeze(["ksre:collector/inspect-cfs-cpu-throttling", "ksre:collector/inspect-isr-status"]) }),
+  tls: Object.freeze({ symptom: "ksre:symptom/tls-handshake-failure", collectors: Object.freeze(["ksre:collector/inspect-tls-cert-metadata"]) }),
+  broker: Object.freeze({ symptom: "ksre:symptom/broker-crashloop", collectors: Object.freeze(["ksre:collector/inspect-storage-status", "ksre:collector/inspect-broker-health"]) }),
+});
+const TLS_KINDS = new Set(["KafkaUser", "KafkaAccess"]);
+// A changed diff line that sets one of the TLS keys, as a key, outside a comment.
+const TLS_KEY_LINE = /^[ \t-]*["']?(?:tls|authentication|brokerCertChainAndKey|clusterCa|clientsCa)["']?[ \t]*:/;
+const MAX_POST_CHECK_CHARS = 200;
+
+// A value as plain JSON with sorted keys, so two readings of the same YAML compare equal.
+function canonical(value) {
+  if (value === INVALID) return "<unreadable>";
+  if (value instanceof Map) return [...value.keys()].sort().map((key) => [key, canonical(value.get(key))]);
+  if (Array.isArray(value)) return value.map(canonical);
+  return value ?? null;
+}
+
+// The TLS parts of one listener: tls, authentication, and the broker certificate at either place.
+function listenerTls(item) {
+  return [field(item, "tls"), field(item, "authentication"), field(item, "brokerCertChainAndKey"), field(item, "configuration", "brokerCertChainAndKey")];
+}
+
+// The parts of a Kafka resource that carry TLS: each listener's TLS parts, by name, and the two certificate authorities.
+function tlsView(node) {
+  const listeners = field(node, "spec", "kafka", "listeners");
+  const items = Array.isArray(listeners) ? listeners.map((item) => [field(item, "name"), ...listenerTls(item)]) : listeners;
+  return JSON.stringify(canonical([items, field(node, "spec", "clusterCa"), field(node, "spec", "clientsCa")]));
+}
+
+// A Kafka resource that is new in this change touches TLS when it sets any TLS part.
+function holdsTls(node) {
+  const listeners = field(node, "spec", "kafka", "listeners");
+  const set = (value) => value !== undefined && value !== "false";
+  const listed = Array.isArray(listeners) && listeners.some((item) => listenerTls(item).some(set));
+  return listed || field(node, "spec", "clusterCa") !== undefined || field(node, "spec", "clientsCa") !== undefined;
+}
+
+// Contract ruling 6: a Kafka first target maps to the TLS symptom only when its own TLS parts differ in the
+// parsed trees. Only when there is no tree to compare does a changed, non-comment diff line that sets a
+// TLS key decide.
+function kafkaTlsTouched(first, trees, diff, isNew) {
+  const after = trees.after?.find((entry) => entry.key === resourceKey(first));
+  const before = trees.before?.find((entry) => entry.key === resourceKey(first));
+  if (after && before) return tlsView(before.node) !== tlsView(after.node);
+  if (after && (isNew || trees.baseReadable)) return holdsTls(after.node);
+  return diff.split("\n").some((line) => {
+    if (!/^[-+]/.test(line) || /^(?:---|\+\+\+) /.test(line)) return false;
+    const body = line.slice(1);
+    return !/^[ \t]*#/.test(body) && TLS_KEY_LINE.test(body);
+  });
+}
+
+function topicParameter(documents) {
+  const topics = documents.filter((item) => item.kind === "KafkaTopic");
+  if (topics.length !== 1 || documents[0].kind !== "KafkaTopic") return null;
+  const name = topics[0].name;
+  if (!validateCollectorParams({ topic: name }).ok || holdsCredential(name) || scrubText(name) !== name || looksOpaque(name)) return null;
+  return name;
+}
+
+// The words of a post-check command, read back through diagnose's own flag check, or null when it would not run.
+function diagnoseCommand(cluster, symptom, topic) {
+  const command = scrubText(`kafka-sre diagnose --cluster ${cluster} --symptom ${symptom}${topic ? ` --topic ${topic}` : ""}`);
+  if (command.length > MAX_POST_CHECK_CHARS) return null;
+  const words = command.split(" ");
+  if (words[0] !== "kafka-sre" || words[1] !== "diagnose" || words.length % 2 !== 0) return null;
+  const flags = {};
+  for (let index = 2; index < words.length; index += 2) {
+    if (!words[index].startsWith("--")) return null;
+    flags[words[index].slice(2)] = words[index + 1];
+  }
+  try {
+    const parsed = diagnoseArgs(flags, []);
+    if (parsed.cluster !== cluster || parsed.selector !== "symptom" || parsed.value !== symptom || parsed.dryRun || parsed.json) return null;
+    if ((parsed.parameters.topic ?? null) !== (topic ?? null)) return null;
+  } catch {
+    return null;
+  }
+  return command;
+}
+
+function postCheckOf({ cluster, documents, found, trees, diff, targets, isNew }) {
+  const first = documents[0];
+  let chosen = POST_CHECK_SYMPTOMS.broker;
+  if (first.kind === "KafkaTopic") chosen = POST_CHECK_SYMPTOMS.topic;
+  else if (TLS_KINDS.has(first.kind) || (first.kind === "Kafka" && kafkaTlsTouched(first, trees, diff, isNew))) chosen = POST_CHECK_SYMPTOMS.tls;
+  const topic = chosen === POST_CHECK_SYMPTOMS.topic ? topicParameter(documents) : null;
+  let command = diagnoseCommand(cluster, chosen.symptom, topic);
+  let parameters = topic && command ? { topic } : {};
+  if (!command && topic) {
+    command = diagnoseCommand(cluster, chosen.symptom, null);
+    parameters = {};
+  }
+  if (!command) return null;
+  return {
+    command,
+    cluster,
+    namespace: first.namespace || found?.namespace || null,
+    targets,
+    symptom: chosen.symptom,
+    collectors: [...chosen.collectors],
+    parameters,
+    observed: false,
+    observed_collectors: [],
   };
 }
 
@@ -821,8 +1371,37 @@ export function renderPreview(view) {
   } else {
     lines.push("", "Patch: none. What was not verified is not shown.");
   }
+  if (decision.verified === true) {
+    const rollback = rollbackLines(decision.rollback);
+    if (rollback.length) lines.push("", ...rollback);
+    if (decision.postCheck) lines.push("", `Post-check (not yet observed): ${decision.postCheck.command}`, POST_CHECK_NOTE);
+  }
   lines.push("", ...CLOSING);
   return `${lines.join("\n")}\n`;
+}
+
+const POST_CHECK_NOTE = "Run it after the GitOps controller syncs. It is read-only, and until it runs it is not observed evidence.";
+
+function withoutFinalNewline(text) {
+  return text.endsWith("\n") ? text.slice(0, -1) : text;
+}
+
+// The rollback section: a ready rollback with its verified manifest and diff, or a warning with none.
+function rollbackLines(rollback) {
+  if (!rollback) return [];
+  if (rollback.status === "ready" && rollback.ready === true && typeof rollback.manifest_yaml === "string" && typeof rollback.diff === "string") {
+    return [
+      `Rollback: ready (verified via check_manifest; base ${rollback.base_sha256} -> proposed ${rollback.proposed_sha256}). ${rollback.drift_recheck}`,
+      "",
+      `Rollback manifest (${rollback.path}):`,
+      withoutFinalNewline(rollback.manifest_yaml),
+      "",
+      "Rollback diff:",
+      withoutFinalNewline(rollback.diff),
+    ];
+  }
+  if (rollback.status === "quarantined") return [`Rollback quarantined: ${rollback.reason} No rollback manifest is shown.`];
+  return [`Rollback warning (irreversible): ${rollback.reason}`];
 }
 
 function operatorWord(operator) {
@@ -831,23 +1410,52 @@ function operatorWord(operator) {
 
 // The one JSON object of --json. When includePatch is false the manifest and
 // the diff are left out, as in the bundle's proposal.json, which has them as files.
-export function renderJson(view, includePatch = true) {
-  const { decision, word, reason, created } = view;
-  const judge = judgeView(decision.judge);
-  const verification = decision.verification
+function verificationJson(verification) {
+  return verification
     ? {
-      called: decision.verification.called,
-      tool: decision.verification.tool,
-      mutation: decision.verification.mutation,
-      verdict: decision.verification.verdict,
-      claim_status: decision.verification.claimStatus,
-      codes: decision.verification.codes,
-      rules: decision.verification.rules,
-      failure_mode: decision.verification.failureMode,
-      quarantined: decision.verification.quarantined,
+      called: verification.called,
+      tool: verification.tool,
+      mutation: verification.mutation,
+      verdict: verification.verdict,
+      claim_status: verification.claimStatus,
+      codes: verification.codes,
+      rules: verification.rules,
+      failure_mode: verification.failureMode,
+      quarantined: verification.quarantined,
       grants_write: false,
     }
     : null;
+}
+
+// The rollback of a verified proposal. Without the patch (the bundle's proposal.json) it holds no
+// manifest text and no diff, as the patch does not: those are files of their own.
+function rollbackJson(rollback, includePatch) {
+  if (!rollback) return null;
+  const { manifest_yaml: manifest, diff, verification, ...rest } = rollback;
+  return {
+    ...rest,
+    ...(includePatch ? { manifest_yaml: manifest, diff } : {}),
+    verification: verificationJson(verification),
+  };
+}
+
+function postCheckJson(postCheck) {
+  if (!postCheck) return null;
+  return {
+    ...postCheck,
+    targets: postCheck.targets.map((item) => ({ ...item })),
+    collectors: [...postCheck.collectors],
+    parameters: { ...postCheck.parameters },
+    observed: false,
+    observed_collectors: [],
+  };
+}
+
+export function renderJson(view, includePatch = true) {
+  const { decision, word, reason, created } = view;
+  const judge = judgeView(decision.judge);
+  const verification = verificationJson(decision.verification);
+  const verified = decision.verified === true;
   return {
     schema_version: SCHEMA_VERSION,
     proposal: decision.id,
@@ -876,6 +1484,8 @@ export function renderJson(view, includePatch = true) {
     patch: decision.patch
       ? { path: decision.patch.path, ...(includePatch ? { manifest_yaml: decision.patch.manifest_yaml, diff: decision.patch.diff } : {}) }
       : null,
+    rollback: verified ? rollbackJson(decision.rollback, includePatch) : null,
+    post_check: verified ? postCheckJson(decision.postCheck) : null,
     created: created ?? { operator: "not-asked", bundle: null, branch: null, note: null },
     ...(decision.optionScore ? { optionScore: optionScoreView(decision.optionScore) } : {}),
   };
@@ -1069,7 +1679,8 @@ async function realDirectory(dir) {
   if (info.isSymbolicLink() || !info.isDirectory()) throw new Error("Not a real directory.");
 }
 
-// proposal.json, manifest.yaml and change.diff in <outbox>/proposals/<12 hex>/, the folder 0700 and the files 0600.
+// proposal.json, manifest.yaml and change.diff (and rollback.yaml and rollback.diff for a ready rollback) in
+// <outbox>/proposals/<12 hex>/, the folder 0700 and the files 0600.
 // Neither the proposals folder nor the new folder may be a symlink, so nothing is written through a link.
 export async function createBundle({ outbox, id, files }) {
   const dir = bundleDirectory(outbox, id);
@@ -1207,6 +1818,7 @@ export async function runProposal(args, options = {}) {
     summary: args.summary,
     environments,
     judgeConfig,
+    repoHead: inputs.repo?.head ?? null,
   }, optionScorer ? { now, verifier: options.verifier, optionScorer, memoryDir: options.memoryDir } : { now, verifier: options.verifier });
 
   // 10. A write asked for on a verified proposal is a question for a person.
@@ -1289,11 +1901,13 @@ export async function runProposal(args, options = {}) {
     if (wantsBundle) {
       try {
         const json = JSON.stringify(renderJson(final, false), null, 2);
-        created.bundle = await createBundle({
-          outbox: args.outbox,
-          id: decision.id,
-          files: { "proposal.json": `${json}\n`, "manifest.yaml": decision.patch.manifest_yaml, "change.diff": decision.patch.diff },
-        });
+        const files = { "proposal.json": `${json}\n`, "manifest.yaml": decision.patch.manifest_yaml, "change.diff": decision.patch.diff };
+        // Only a rollback the verifier passed is written. A withheld or quarantined one has no file.
+        if (decision.rollback?.ready === true) {
+          files["rollback.yaml"] = decision.rollback.manifest_yaml;
+          files["rollback.diff"] = decision.rollback.diff;
+        }
+        created.bundle = await createBundle({ outbox: args.outbox, id: decision.id, files });
         notes.push(`Created: the proposal files are in ${created.bundle.directory}.`);
       } catch {
         failed = true;

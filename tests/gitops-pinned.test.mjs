@@ -16,7 +16,7 @@ import { startFakeJudge, verdictContent } from "./fake-judge.mjs";
 import { git, gitEnv, makeGitHome, makeRepo } from "./git-fixture.mjs";
 import {
   COMMAND_LINE, FRESH, NOW, PATH_IN_REPO, STATEFULSET, application, argvOf, auditRecords, counting, environments, keep,
-  runCli, topic, withoutPatch, workspace,
+  runCli, topic, withoutPatch, withoutPostCheck, workspace,
 } from "./gitops-fixture.mjs";
 import { startPinnedVerifier } from "./pinned-verifier.mjs";
 
@@ -97,6 +97,55 @@ test("the pinned service: what it answers to a Strimzi manifest, an invented fie
     assert.equal(live.envelope.result.verdict, "repair");
     assert.equal(live.envelope.result.claim_status, "unverified");
     assert.deepEqual(live.envelope.result.violations.map((item) => item.rule), ["verifier:rule/unregistered-resource"]);
+  } finally {
+    service.stop();
+  }
+});
+
+test("the pinned service: a reversible change gets its inverse checked and a ready rollback that git applies, and an irreversible one is asked once", { timeout: 600000 }, async () => {
+  const service = await startPinnedVerifier();
+  const gitSettings = gitEnv(keep(await makeGitHome("pinned-rollback")));
+  try {
+    const proposed = topic(3, { retention: "172800000" });
+    const reversible = await decide(service, { base: topic(3), proposed });
+    assert.equal(reversible.decision.word, "allow", reversible.decision.reason);
+    assert.deepEqual(reversible.calls.map((call) => call.url.split("/").pop()), ["check-manifest", "check-manifest"]);
+    assert.equal(reversible.calls[1].body.manifest_yaml, topic(3));
+    assert.equal(reversible.calls[1].body.mutation, "gitops-commit");
+    assert.equal(reversible.calls[1].body.gate_context, "proposal");
+    const { rollback, postCheck } = reversible.decision;
+    assert.equal(rollback.status, "ready", rollback.reason);
+    assert.equal(rollback.verification.verdict, "pass");
+    assert.equal(rollback.manifest_yaml, topic(3));
+    assert.equal(rollback.diff, unifiedDiff(proposed, topic(3), { path: PATH_IN_REPO }));
+    // The rollback diff applies to the proposed file and gives back the current one.
+    const clone = await makeRepo(gitSettings, { [PATH_IN_REPO]: proposed });
+    await git(clone, ["apply", "--check"], { env: gitSettings, input: rollback.diff });
+    await git(clone, ["apply"], { env: gitSettings, input: rollback.diff });
+    assert.equal(await readFile(path.join(clone, PATH_IN_REPO), "utf8"), topic(3));
+    assert.equal(postCheck.command, "kafka-sre diagnose --cluster demo --symptom ksre:symptom/urp-spike --topic events");
+    assert.equal(postCheck.observed, false);
+    const text = renderPreview({ decision: reversible.decision, word: "allow", reason: reversible.decision.reason });
+    assert.match(text, /\nRollback: ready \(verified via check_manifest; base sha256:[0-9a-f]{64} -> proposed sha256:[0-9a-f]{64}\)\. /);
+    assert.equal(COMMAND_LINE.test(withoutPostCheck(withoutPatch(text))), false);
+
+    // A partition increase: the rollback is withheld and the service is asked once.
+    const irreversible = await decide(service);
+    assert.equal(irreversible.decision.word, "allow", irreversible.decision.reason);
+    assert.equal(irreversible.calls.length, 1);
+    assert.equal(irreversible.decision.rollback.status, "withheld");
+    assert.deepEqual(irreversible.decision.rollback.reasons, ["partition-increase"]);
+    assert.equal(irreversible.decision.rollback.manifest_yaml, null);
+
+    // An inverse manifest the service refuses: the base holds an invented field, the proposal removes it.
+    const invented = topic(3).replace("replicas: 3", "replicas: 3\n  bogusField: 1");
+    const refusedInverse = await decide(service, { base: invented, proposed: topic(3) });
+    assert.equal(refusedInverse.decision.word, "allow", refusedInverse.decision.reason);
+    assert.equal(refusedInverse.calls.length, 2);
+    assert.equal(refusedInverse.decision.rollback.status, "quarantined");
+    assert.deepEqual(refusedInverse.decision.rollback.reasons, ["verifier-rejected"]);
+    assert.match(refusedInverse.decision.rollback.reason, /verifier:rule\/invalid-manifest-field/);
+    assert.equal(refusedInverse.decision.rollback.manifest_yaml, null);
   } finally {
     service.stop();
   }
@@ -244,7 +293,7 @@ test("the CLI reads the judge from config/verifier.json and an unreachable judge
     assert.equal(result.code, 1, result.stderr);
     assert.match(result.stdout, /^ask: /);
     assert.match(result.stdout, /Judge: escalate \(concerns: missing-caveats\)/);
-    assert.equal(COMMAND_LINE.test(withoutPatch(result.stdout)), false);
+    assert.equal(COMMAND_LINE.test(withoutPostCheck(withoutPatch(result.stdout))), false);
     assert.equal(judge.requests.length, 1);
     const [record] = await auditRecords(w.audit);
     assert.equal(record.final_verdict, "ask");

@@ -397,6 +397,14 @@ const walkers = new Map([
     assert.match(result.stdout, /^block\b/);
     assert.match(`${result.stdout}\n${result.stderr}`, /verifier/i);
     assert.equal(`${result.stdout}\n${result.stderr}`.includes("8765"), false);
+    // A proposal that was not verified gets no rollback and no post-check (#98).
+    assert.equal(/^Rollback|^Post-check/m.test(result.stdout), false, result.stdout);
+    assert.equal(result.stdout.includes("kafka-sre diagnose"), false, result.stdout);
+    const json = await invoke(ctx, ["propose", "--cluster", "demo", "--file", file, "--config", EXAMPLE, "--json"]);
+    assert.equal(json.code, 1, `${json.stdout}\n${json.stderr}`);
+    const body = JSON.parse(json.stdout);
+    assert.equal(body.action, "block");
+    assert.deepEqual([body.rollback, body.post_check], [null, null]);
   }],
   ["options", async (ctx) => {
     const file = path.join(ctx.dir, "options.json");

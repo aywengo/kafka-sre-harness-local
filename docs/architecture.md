@@ -176,7 +176,7 @@ The second layer is the containment. `auto` tries Seatbelt, then docker, then po
 | `src/verifier.mjs` | Loopback client for the eight verifier tools |
 | `src/verifier-overlay.mjs` | Stages `runbooks/` and memory skills as the overlay, and builds the launch command |
 | `src/evidence.mjs`, `src/evidence-lookup.mjs` | The Observed, Cited, Hypothesis, and Not checked rules, and the `--cite` lookups |
-| `src/gitops.mjs` | The `propose` command: the decision order, the preview, the one question for a person, and the bundle and local branch it may create |
+| `src/gitops.mjs` | The `propose` command: the decision order, the preview, the one question for a person, and the bundle and local branch it may create. A verified proposal also gets a companion rollback (reversibility judged both ways on the strict YAML trees of both files, the inverse checked with a second `check_manifest`, bound to targets, both hashes and the `--repo` HEAD) and one read-only `kafka-sre diagnose` post-check from the pinned ontology's symptoms, which is never run here and earns no observed credit |
 | `src/unified-diff.mjs` | A unified diff of two texts, and its line counts, for a proposal |
 | `src/risk-judge.mjs` | The optional risk judge: when to ask `evaluate_risk`, and how its answer can move `allow` to `ask` and never lower a word |
 | `src/option-scorer.mjs` | Risk % and Solves % for an option an operator is asked about: a rule floor under Risk, an evidence ceiling over Solves, and two optional model backends that can only raise the first and lower the second. A decision in force that the option goes against lifts the floor to 65% and holds Solves at 15%, and a past incident is named by its id. No network call by default, and none off the machine in a sandbox rehearsal |

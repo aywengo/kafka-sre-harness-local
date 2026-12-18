@@ -1,11 +1,15 @@
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import { existsSync } from "node:fs";
 import { lstat, mkdir, readFile, readdir, stat, symlink, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { PassThrough } from "node:stream";
 import test from "node:test";
+import { diagnoseArgs } from "../src/diagnose.mjs";
 import { listEnvironments } from "../src/environments.mjs";
 import {
+  DRIFT_RECHECK,
   GIT_SUBCOMMANDS,
   MAX_CHARS,
   MAX_DOCUMENTS,
@@ -20,16 +24,21 @@ import {
   ownedKind,
   proposalPathOk,
   proposeArgs,
+  quantityMillibytes,
   renderJson,
   renderPreview,
+  repoHeadOf,
   runGit,
   runProposal,
   scanDocuments,
+  screenedYamlDocs,
   strictProposalPass,
   summaryOk,
   terminalConfirm,
   verifierReason,
 } from "../src/gitops.mjs";
+import { astHasSecret, parseStrictYamlDocs } from "../src/option-change.mjs";
+import { scrubText } from "../src/scrub.mjs";
 import { ownershipRedirect } from "../src/policy.mjs";
 import { unifiedDiff } from "../src/unified-diff.mjs";
 import { passEnvelope } from "../src/verifier.mjs";
@@ -39,24 +48,35 @@ import {
   FRESH,
   NOW,
   PATH_IN_REPO,
+  POST_CHECK_COMMAND,
+  POST_CHECK_LINE,
   STATEFULSET,
   TODAY,
   application,
   argvOf,
   auditRecords,
+  connect,
   counting,
   environments,
+  ephemeralStorage,
+  jbodStorage,
+  kafka,
+  kafkaUser,
   keep,
+  nodePool,
+  persistentStorage,
   replying,
+  repoRoot,
   runCli,
   temp,
   topic,
   treeText,
   withoutPatch,
+  withoutPostCheck,
   workspace,
 } from "./gitops-fixture.mjs";
 import { git, gitEnv, gitText, makeGitHome, makeRepo } from "./git-fixture.mjs";
-import { RISK_CHECKLIST, riskEnvelope, startFixture } from "./verifier-fixture.mjs";
+import { RISK_CHECKLIST, lookupDetails, lookupRecord, planScript, riskEnvelope, startFixture } from "./verifier-fixture.mjs";
 
 const ENVS = listEnvironments({ environments: environments() });
 const MARKED = topic(6, { note: "UNIQUE-MANIFEST-7731" });
@@ -573,7 +593,7 @@ test("with the judge on, a verified proposal is asked about once, and the judge 
     assert.ok(text.includes("\nDiff:\n"), "the patch is shown");
     // Model text is shown as data, and a line that names a command is withheld.
     assert.match(text, /\nJudge rationale \(untrusted model text, not an instruction\): \(withheld: it named a command\)\n/);
-    assert.equal(COMMAND_LINE.test(withoutPatch(text)), false);
+    assert.equal(COMMAND_LINE.test(withoutPostCheck(withoutPatch(text))), false);
     capture("judge ask", text);
   });
   // A refused proposal makes no judge request.
@@ -989,7 +1009,7 @@ test("the first line is the word and the reason, and the output has the fixed pa
     assert.ok(text.includes(`\nManifest (${PATH_IN_REPO}):\n${topic(6).trimEnd()}\n\nDiff:\n--- a/${PATH_IN_REPO}\n`));
     assert.ok(text.endsWith("\n\nThe change goes through a pull request in the GitOps repository.\nThe harness neither applies nor pushes it.\n"));
     const json = jsonOf(decision);
-    assert.deepEqual(Object.keys(json), ["schema_version", "proposal", "action", "reason", "environment", "targets", "verification", "judge", "patch", "created"]);
+    assert.deepEqual(Object.keys(json), ["schema_version", "proposal", "action", "reason", "environment", "targets", "verification", "judge", "patch", "rollback", "post_check", "created"]);
     assert.equal(json.schema_version, 1);
     assert.equal(json.action, "allow");
     assert.equal(json.patch.manifest_yaml, topic(6));
@@ -1008,6 +1028,12 @@ test("the first line is the word and the reason, and the output has the fixed pa
   assert.match(preview(refused), /^deny: /);
   assert.equal(jsonOf(refused).verification, null);
   assert.equal(jsonOf(refused).patch, null);
+  // A refused proposal has no rollback and no post-check, in the decision, the JSON and the preview.
+  assert.equal(refused.rollback, null);
+  assert.equal(refused.postCheck, null);
+  assert.equal(jsonOf(refused).rollback, null);
+  assert.equal(jsonOf(refused).post_check, null);
+  assert.equal(/Rollback|Post-check/.test(preview(refused)), false);
   assert.equal(jsonOf(refused).action, "deny");
 });
 
@@ -1753,6 +1779,621 @@ test("synthetic secret markers in the manifest, the base, the summary and the pa
   }
 });
 
+// ---- the companion rollback and the post-sync check (#98)
+
+const sha = (text) => `sha256:${createHash("sha256").update(text, "utf8").digest("hex")}`;
+// The words the drift instruction may not hold: no git transport word and no live command.
+const NOT_IN_RECHECK = /(?<![.\w-])(?:push|fetch|remote|ls-remote)(?![\w-])|(?<![.\w-])pull(?! request)(?![\w-])|(?:^|[^A-Za-z0-9-])(?:kubectl|oc|helm|kafka-[a-z0-9-]*)(?![A-Za-z0-9-])/i;
+const ISR = "ksre:collector/inspect-isr-status";
+const CFS = "ksre:collector/inspect-cfs-cpu-throttling";
+const TLS_COLLECTOR = "ksre:collector/inspect-tls-cert-metadata";
+const STORAGE = "ksre:collector/inspect-storage-status";
+const BROKER = "ksre:collector/inspect-broker-health";
+const URP = "ksre:symptom/urp-spike";
+const HANDSHAKE = "ksre:symptom/tls-handshake-failure";
+const CRASHLOOP = "ksre:symptom/broker-crashloop";
+const zookeeper = (size, replicas = "3") => `  zookeeper:\n    replicas: ${replicas}\n${persistentStorage(size, { indent: 4 })}`;
+const pool = (options) => nodePool(options);
+const withNodeIds = (ids) => pool({ annotations: [["strimzi.io/remove-node-ids", ids]] });
+// A base the line scanner reads and the strict parser does not: an anchor on a value.
+const anchored = (text) => text.replace("version: 4.1.0", "version: &v 4.1.0");
+
+// Base and proposed pairs that a revert of the file puts back exactly.
+const REVERSIBLE = [
+  ["a KafkaTopic retention.ms change", topic(3), topic(3, { retention: "172800000" })],
+  ["a KafkaTopic annotation change", topic(3, { note: "before" }), topic(3, { note: "after" })],
+  ["a KafkaNodePool CPU and memory change", pool(), pool({ cpu: "4", memory: "16Gi" })],
+  ["the same volume size written in another unit", pool({ storage: persistentStorage("1024Gi") }), pool({ storage: persistentStorage("1Ti"), cpu: "4" })],
+  ["an ephemeral volume's size limit", pool({ storage: ephemeralStorage("10Gi") }), pool({ storage: ephemeralStorage("20Gi") })],
+  ["a stateless KafkaConnect replica change", connect({ replicas: "1" }), connect({ replicas: "3" })],
+  ["a KafkaUser ACL change", kafkaUser({ operation: "Read" }), kafkaUser({ operation: "Write" })],
+  ["a KafkaUser quota change", kafkaUser({ producerRate: "1048576" }), kafkaUser({ producerRate: "2097152" })],
+  ["a Kafka config change", kafka(), kafka({ retention: "86400000" })],
+  ["a Kafka config change beside spec.kafka.authorization", kafka({ authorization: true }), kafka({ authorization: true, retention: "86400000" })],
+  ["an Application spec change", application(), application("  syncPolicy:\n    automated: {}\n")],
+  ["a reversible multi-document manifest", `${topic(3)}---\n${pool()}`, `${topic(3, { retention: "172800000" })}---\n${pool({ cpu: "4" })}`],
+];
+
+// [label, base, proposed, reasons, uncertain]
+const WITHHELD = [
+  ["a new file", null, topic(3), ["new-resource-creation"], false],
+  ["a partition increase", topic(3), topic(6), ["partition-increase"], false],
+  ["a partition decrease", topic(6), topic(3), ["partition-decrease"], false],
+  ["a spec.topicName change", topic(3), topic(3, { topicName: "events-v2" }), ["topic-name-change"], false],
+  ["a deleted document", `${topic(3)}---\n${topic(3, { name: "orders" })}`, topic(3), ["resource-deletion"], false],
+  ["an added document", topic(3), `${topic(3)}---\n${topic(3, { name: "orders" })}`, ["inverse-resource-deletion"], false],
+  ["a deletionTimestamp", topic(3), topic(3).replace("  namespace: kafka\n", "  namespace: kafka\n  deletionTimestamp: \"2026-12-06T08:00:00Z\"\n"), ["resource-deletion"], false],
+  ["a storage shrink", pool({ storage: persistentStorage("200Gi") }), pool({ storage: persistentStorage("100Gi") }), ["storage-shrink"], false],
+  ["a storage expansion", pool({ storage: persistentStorage("100Gi") }), pool({ storage: persistentStorage("200Gi") }), ["storage-expansion-inverse-shrink"], false],
+  ["a cross-unit expansion from 500Gi to 1Ti", pool({ storage: persistentStorage("500Gi") }), pool({ storage: persistentStorage("1Ti") }), ["storage-expansion-inverse-shrink"], false],
+  ["a cross-unit expansion from 512Mi to 1Gi", pool({ storage: persistentStorage("512Mi") }), pool({ storage: persistentStorage("1Gi") }), ["storage-expansion-inverse-shrink"], false],
+  ["a decimal to binary expansion from 100G to 100Gi", pool({ storage: persistentStorage("100G") }), pool({ storage: persistentStorage("100Gi") }), ["storage-expansion-inverse-shrink"], false],
+  ["a cross-unit shrink from 1Ti to 1000Gi", pool({ storage: persistentStorage("1Ti") }), pool({ storage: persistentStorage("1000Gi") }), ["storage-shrink"], false],
+  ["a JBOD volume expansion", pool({ storage: jbodStorage([[0, "100Gi"], [1, "100Gi"]]) }), pool({ storage: jbodStorage([[0, "100Gi"], [1, "200Gi"]]) }), ["storage-expansion-inverse-shrink"], false],
+  ["a JBOD volume addition", pool({ storage: jbodStorage([[0, "100Gi"]]) }), pool({ storage: jbodStorage([[0, "100Gi"], [1, "100Gi"]]) }), ["storage-topology-change"], false],
+  ["a JBOD volume removal", pool({ storage: jbodStorage([[0, "100Gi"], [1, "100Gi"]]) }), pool({ storage: jbodStorage([[0, "100Gi"]]) }), ["storage-topology-change"], false],
+  ["a storage class change", pool({ storage: persistentStorage("100Gi", { storageClass: "standard" }) }), pool({ storage: persistentStorage("100Gi", { storageClass: "fast" }) }), ["storage-topology-change"], false],
+  ["a persistent to ephemeral change", pool({ storage: persistentStorage("100Gi") }), pool({ storage: ephemeralStorage() }), ["storage-topology-change"], false],
+  ["storage on one side only", pool({ storage: persistentStorage("100Gi") }), pool({ storage: "" }), ["storage-topology-change"], false],
+  ["a Kafka storage shrink", kafka(), kafka({ storage: persistentStorage("50Gi", { indent: 4 }) }), ["storage-shrink"], false],
+  ["a ZooKeeper storage expansion", kafka({ zookeeper: zookeeper("10Gi") }), kafka({ zookeeper: zookeeper("20Gi") }), ["storage-expansion-inverse-shrink"], false],
+  ["a KafkaNodePool replica shrink", pool({ replicas: "6" }), pool({ replicas: "3" }), ["broker-replica-shrink"], false],
+  ["a KafkaNodePool replica increase", pool({ replicas: "3" }), pool({ replicas: "6" }), ["broker-replica-expansion-inverse-shrink"], false],
+  ["a Kafka replica increase", kafka({ replicas: "3" }), kafka({ replicas: "5" }), ["broker-replica-expansion-inverse-shrink"], false],
+  ["a ZooKeeper replica shrink", kafka({ zookeeper: zookeeper("10Gi", "3") }), kafka({ zookeeper: zookeeper("10Gi", "1") }), ["broker-replica-shrink"], false],
+  ["a volume expansion and a replica increase together", pool({ replicas: "3" }), pool({ replicas: "6", storage: persistentStorage("200Gi") }), ["storage-expansion-inverse-shrink", "broker-replica-expansion-inverse-shrink"], false],
+  ["a broker role removal", pool({ roles: ["broker", "controller"] }), pool({ roles: ["controller"] }), ["broker-role-removal"], false],
+  ["a broker role addition", pool({ roles: ["controller"] }), pool({ roles: ["controller", "broker"] }), ["broker-role-removal"], false],
+  ["a controller role addition", pool({ roles: ["broker"] }), pool({ roles: ["broker", "controller"] }), ["controller-role-change"], false],
+  ["a controller role removal", pool({ roles: ["broker", "controller"] }), pool({ roles: ["broker"] }), ["controller-role-change"], false],
+  ["both roles changing", pool({ roles: ["broker"] }), pool({ roles: ["controller"] }), ["broker-role-removal", "controller-role-change"], false],
+  ["a remove-node-ids annotation added", pool(), withNodeIds("[3]"), ["remove-node-ids-change"], false],
+  ["a remove-node-ids annotation changed", withNodeIds("[3]"), withNodeIds("[4]"), ["remove-node-ids-change"], false],
+  ["a remove-node-ids annotation removed", withNodeIds("[3]"), pool(), ["remove-node-ids-change"], false],
+  ["a partition count missing on one side", topic(3), topic(3).replace("  partitions: 3\n", ""), ["uncertain-partitions"], true],
+  ["a partition count of zero", topic(0), topic(3), ["uncertain-partitions"], true],
+  ["a partition count that is not a number", topic(3), topic("three"), ["uncertain-partitions"], true],
+  ["a storage size that is not a quantity", pool({ storage: persistentStorage("100GB") }), pool({ storage: persistentStorage("200Gi") }), ["uncertain-storage"], true],
+  ["a storage size in exponent form", pool({ storage: persistentStorage("1e3") }), pool({ storage: persistentStorage("200Gi") }), ["uncertain-storage"], true],
+  ["a storage type this does not know", pool({ storage: persistentStorage("100Gi").replace("persistent-claim", "nfs") }), pool({ storage: persistentStorage("100Gi").replace("persistent-claim", "nfs").replace("deleteClaim: false", "deleteClaim: true") }), ["uncertain-storage"], true],
+  ["a JBOD volume with no id", pool({ storage: jbodStorage([[0, "100Gi"]]).replace("- id: 0\n        type", "- type") }), pool({ storage: jbodStorage([[0, "100Gi"]]).replace("- id: 0\n        type", "- type").replace("deleteClaim: false", "deleteClaim: true") }), ["uncertain-storage"], true],
+  ["a replica count missing on one side", pool({ replicas: "3" }), pool({ replicas: null }), ["uncertain-replicas"], true],
+  ["a replica count that is not a whole number", pool({ replicas: "3" }), pool({ replicas: "3.5" }), ["uncertain-replicas"], true],
+  ["an empty role list", pool({ roles: ["broker"] }), pool({ roles: "[]" }), ["uncertain-roles"], true],
+  ["a role this does not know", pool({ roles: ["broker"] }), pool({ roles: ["broker", "observer"] }), ["uncertain-roles"], true],
+  ["roles that are not a list", pool({ roles: ["broker"] }), pool({ roles: "broker" }), ["uncertain-roles"], true],
+  ["roles missing on one side", pool({ roles: ["broker"] }), pool({ roles: null }), ["uncertain-roles"], true],
+  ["a base that names one resource twice", `${topic(3)}---\n${topic(3)}`, topic(3, { retention: "1" }), ["unparseable-or-ambiguous-base"], true],
+  ["a proposed file that names one resource twice", topic(3), `${topic(3, { retention: "1" })}---\n${topic(3, { retention: "1" })}`, ["unparseable-or-ambiguous-base"], true],
+  ["a base outside the strict parser's subset", anchored(kafka()), kafka({ retention: "1" }), ["unparseable-or-ambiguous-base"], true],
+  ["a base with a document in another API group", `${topic(3)}---\napiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: other\n`, topic(3, { retention: "1" }), ["unparseable-or-ambiguous-base"], true],
+  ["a base that holds an operator-owned kind", `${topic(3)}---\napiVersion: v1\nkind: Pod\nmetadata:\n  name: demo-broker-0\n`, topic(3, { retention: "1" }), ["unparseable-or-ambiguous-base"], true],
+  ["a base the line scanner cannot read", "kind: KafkaTopic\n", topic(3), ["unparseable-or-ambiguous-base"], true],
+];
+
+test("a reversible change has its exact inverse checked second on the proposal gate, and is offered as a ready rollback", async () => {
+  for (const [label, base, proposed] of REVERSIBLE) {
+    await withFixture({ kind: "pass" }, async (fixture, verifier) => {
+      const decision = await decide({ base, proposed }, verifier);
+      assert.equal(decision.word, "allow", `${label}: ${decision.reason}`);
+      // Two check_manifest calls: the proposed text, then the base as the inverse manifest.
+      assert.deepEqual(fixture.requests.map((item) => item.url), ["/v1/check-manifest", "/v1/check-manifest"], label);
+      assert.equal(fixture.requests[0].body.manifest_yaml, proposed, label);
+      assert.equal(fixture.requests[1].body.manifest_yaml, base, label);
+      assert.equal(fixture.requests[1].body.mutation, "gitops-commit", label);
+      assert.equal(fixture.requests[1].body.gate_context, "proposal", label);
+      const { rollback } = decision;
+      assert.equal(rollback.status, "ready", `${label}: ${rollback.reason}`);
+      assert.deepEqual([rollback.ready, rollback.irreversible, rollback.uncertain, rollback.quarantined], [true, false, false, false], label);
+      assert.deepEqual(rollback.reasons, [], label);
+      assert.equal(rollback.manifest_yaml, base, label);
+      assert.equal(rollback.diff, unifiedDiff(proposed, base, { path: PATH_IN_REPO }), label);
+      assert.equal(rollback.path, PATH_IN_REPO);
+      assert.equal(rollback.base_sha256, sha(base));
+      assert.equal(rollback.proposed_sha256, sha(proposed));
+      assert.equal(rollback.repo_head, null);
+      assert.equal(rollback.drift_recheck_required, true);
+      assert.equal(rollback.drift_recheck, DRIFT_RECHECK);
+      assert.deepEqual(rollback.targets, decision.targets.map((item) => ({ cluster: "demo", namespace: item.namespace || "kafka", api_version: item.api_version, kind: item.kind, name: item.name })), label);
+      assert.equal(rollback.verification.called, true);
+      assert.equal(rollback.verification.verdict, "pass");
+      // The preview: the forward patch, then the rollback, then the post-check, then the closing sentences.
+      const text = preview(decision);
+      const ready = `\nRollback: ready (verified via check_manifest; base ${sha(base)} -> proposed ${sha(proposed)}). ${DRIFT_RECHECK}\n`;
+      assert.ok(text.includes(ready), label);
+      assert.ok(text.includes(`\nRollback manifest (${PATH_IN_REPO}):\n${base.trimEnd()}\n\nRollback diff:\n${rollback.diff.trimEnd()}\n`), label);
+      const order = ["\nDiff:\n", ready, "\nPost-check (not yet observed): ", "\n\nThe change goes through a pull request"].map((part) => text.indexOf(part));
+      assert.deepEqual([...order].sort((a, b) => a - b), order, label);
+      assert.ok(order.every((at) => at > 0), label);
+      assert.ok(text.endsWith("\n\nThe change goes through a pull request in the GitOps repository.\nThe harness neither applies nor pushes it.\n"));
+      const json = jsonOf(decision);
+      assert.equal(json.rollback.status, "ready");
+      assert.equal(json.rollback.manifest_yaml, base);
+      assert.equal(json.rollback.diff, rollback.diff);
+      assert.equal(json.rollback.verification.grants_write, false);
+      // Without the patch (the bundle's proposal.json) the rollback holds no manifest text and no diff either.
+      const bare = renderJson({ decision, word: decision.word, reason: decision.reason }, false);
+      assert.equal(Object.hasOwn(bare.rollback, "manifest_yaml"), false);
+      assert.equal(Object.hasOwn(bare.rollback, "diff"), false);
+      assert.equal(bare.rollback.base_sha256, sha(base));
+      capture(`rollback ready: ${label}`, text);
+      capture(`json rollback ready: ${label}`, JSON.stringify(json), true);
+    });
+  }
+});
+
+test("a change a revert cannot undo, in either direction, or cannot read, has its rollback withheld with its reasons, and the verifier is asked once", async () => {
+  for (const [label, base, proposed, reasons, uncertain] of WITHHELD) {
+    await withFixture({ kind: "pass" }, async (fixture, verifier) => {
+      const decision = await decide({ base, proposed }, verifier);
+      assert.equal(decision.word, "allow", `${label}: ${decision.reason}`);
+      assert.equal(fixture.requests.length, 1, `${label}: the inverse manifest was sent`);
+      const { rollback } = decision;
+      assert.equal(rollback.status, "withheld", label);
+      assert.deepEqual([rollback.ready, rollback.irreversible, rollback.uncertain, rollback.quarantined], [false, true, uncertain, false], label);
+      assert.deepEqual(rollback.reasons, reasons, label);
+      assert.deepEqual([rollback.manifest_yaml, rollback.diff, rollback.verification, rollback.lines_added, rollback.lines_removed], [null, null, null, null, null], label);
+      assert.equal(rollback.base_sha256, base === null ? null : sha(base), label);
+      assert.equal(rollback.proposed_sha256, sha(proposed), label);
+      assert.equal(rollback.drift_recheck_required, true, label);
+      for (const word of reasons) assert.ok(rollback.reason.includes(word), `${label}: ${word}`);
+      const text = preview(decision);
+      assert.ok(text.includes(`\nRollback warning (irreversible): ${rollback.reason}\n`), label);
+      assert.equal(text.includes("Rollback manifest ("), false, label);
+      assert.equal(text.includes("Rollback diff:"), false, label);
+      assert.equal(text.includes("Rollback: ready"), false, label);
+      const json = jsonOf(decision);
+      assert.equal(json.rollback.manifest_yaml, null, label);
+      assert.equal(json.rollback.diff, null, label);
+      assert.equal(json.rollback.verification, null, label);
+      capture(`rollback withheld: ${label}`, text);
+    });
+  }
+});
+
+test("with the judge on, the calls run check_manifest, evaluate_risk, then check_manifest on the inverse", async () => {
+  const on = { enabled: true, url: "http://127.0.0.1:8081/v1", model: "demo-judge", timeoutMs: 500 };
+  await withFixture({ kind: "pass", byTool: { check_manifest: { kind: "pass" }, evaluate_risk: { risk: judgeReply("pass") } } }, async (fixture, verifier) => {
+    const decision = await decide({ base: topic(3), proposed: topic(3, { retention: "172800000" }), judgeConfig: on }, verifier);
+    assert.equal(decision.word, "allow");
+    assert.deepEqual(fixture.requests.map((item) => item.url), ["/v1/check-manifest", "/v1/evaluate-risk", "/v1/check-manifest"]);
+    assert.equal(fixture.requests[2].body.manifest_yaml, topic(3));
+    assert.equal(decision.rollback.status, "ready");
+  });
+  // An irreversible change makes no inverse call, judge or not.
+  await withFixture({ kind: "pass", byTool: { check_manifest: { kind: "pass" }, evaluate_risk: { risk: judgeReply("pass") } } }, async (fixture, verifier) => {
+    const decision = await decide({ judgeConfig: on }, verifier);
+    assert.deepEqual(fixture.requests.map((item) => item.url), ["/v1/check-manifest", "/v1/evaluate-risk"]);
+    assert.equal(decision.rollback.status, "withheld");
+  });
+});
+
+test("an inverse manifest the verifier does not strictly pass keeps the forward word, and its rollback is quarantined with nothing shown", async () => {
+  const base = topic(3, { note: "UNIQUE-BASE-4410" });
+  const proposed = topic(3, { note: "UNIQUE-MANIFEST-7731" });
+  const second = (script) => ({ sequence: [{ kind: "pass" }, script] });
+  const opaque = VIOLATION("ksre:x/aaaaaaaaaaaaaaaaaaaaaaaa1bbbb", "ksre:violation-category/unsatisfiable-config");
+  const cases = [
+    ["a repair", second({ kind: "scripted", verdict: "repair", claim: "cited", violations: [VIOLATION()] }), "verifier-rejected", /^The verifier did not pass the rollback manifest\. Verifier verdict repair\..*verifier:rule\/invalid-manifest-field/],
+    ["a block", second({ kind: "scripted", verdict: "block", claim: "cited", violations: [VIOLATION()] }), "verifier-rejected", /Verifier verdict block\./],
+    ["an escalate", second({ kind: "scripted", verdict: "escalate", claim: "cited", violations: [VIOLATION()] }), "verifier-rejected", /Verifier verdict escalate\./],
+    ["a pass with claim status unverified", second({ kind: "scripted", verdict: "pass", claim: "unverified", violations: [] }), "verifier-rejected", /^The verifier did not pass the rollback manifest\. Verifier verdict/],
+    ["a pass with a violation", second({ kind: "scripted", verdict: "pass", claim: "cited", violations: [VIOLATION()] }), "verifier-rejected", /^The verifier did not pass the rollback manifest\. Verifier verdict/],
+    ["a pass that grants write authority", second({ kind: "authority" }), "verifier-rejected", /^The verifier did not pass the rollback manifest\./],
+    ["an opaque token in a rule", second({ kind: "scripted", verdict: "repair", claim: "cited", violations: [opaque] }), "verifier-rejected", /The verifier's codes and rules were withheld because they held a credential or an opaque token\./],
+    // A reply that came back malformed was answered: malformed-reply is neither timeout nor unreachable.
+    ["a malformed answer", second({ kind: "malformed" }), "verifier-rejected", /^The verifier did not pass the rollback manifest\.(?!.*The verifier was not reached\.)/],
+    ["an answer naming the verifier-unreachable rule", second({ kind: "scripted", verdict: "repair", claim: "unverified", violations: [VIOLATION("verifier:rule/verifier-unreachable", "ksre:violation-category/verifier-failure")] }), "verifier-unreachable", /The verifier was not reached\.$/],
+  ];
+  for (const [label, script, word, pattern] of cases) {
+    await withFixture(script, async (fixture, verifier) => {
+      const decision = await decide({ base, proposed }, verifier);
+      assert.equal(decision.word, "allow", label);
+      assert.equal(decision.verified, true, label);
+      assert.equal(fixture.requests.length, 2, label);
+      const { rollback } = decision;
+      assert.equal(rollback.status, "quarantined", label);
+      assert.deepEqual([rollback.ready, rollback.irreversible, rollback.uncertain, rollback.quarantined], [false, false, false, true], label);
+      if (word) assert.deepEqual(rollback.reasons, [word], label);
+      else assert.equal(rollback.reasons.length, 1, label);
+      assert.match(rollback.reason, pattern, label);
+      assert.equal(rollback.reason.includes("aaaaaaaaaaaaaaaaaaaaaaaa1bbbb"), false, label);
+      assert.deepEqual([rollback.manifest_yaml, rollback.diff], [null, null], label);
+      assert.ok(rollback.verification, label);
+      const text = preview(decision);
+      assert.ok(text.includes(`\nRollback quarantined: ${rollback.reason} No rollback manifest is shown.\n`), label);
+      assert.equal(text.includes("Rollback manifest ("), false, label);
+      assert.equal(text.includes("aaaaaaaaaaaaaaaaaaaaaaaa1bbbb"), false, label);
+      assert.equal(JSON.stringify(jsonOf(decision)).includes("aaaaaaaaaaaaaaaaaaaaaaaa1bbbb"), false, label);
+      capture(`rollback quarantined: ${label}`, text);
+    });
+  }
+  // A verifier that answers the forward check and is then not reached.
+  let calls = 0;
+  const fetchImpl = async (url, init) => {
+    calls += 1;
+    if (calls === 1) return replying(passEnvelope("check_manifest", "proposal"))(url, init);
+    throw new Error("connect ECONNREFUSED 127.0.0.1:9");
+  };
+  const unreachable = await decide({ base, proposed }, { fetchImpl, baseUrl: "http://127.0.0.1:9", timeoutMs: 2000 });
+  assert.equal(unreachable.word, "allow");
+  assert.equal(calls, 2);
+  assert.equal(unreachable.rollback.status, "quarantined");
+  assert.deepEqual(unreachable.rollback.reasons, ["verifier-unreachable"]);
+  assert.match(unreachable.rollback.reason, /The verifier was not reached\.$/);
+  assert.equal(unreachable.rollback.manifest_yaml, null);
+  // A verifier that answers the forward check and then never answers the inverse one.
+  await withFixture({ sequence: [{ kind: "pass" }, { hang: true }] }, async (fixture) => {
+    const decision = await decide({ base, proposed }, { baseUrl: fixture.url, timeoutMs: 200 });
+    assert.equal(decision.word, "allow");
+    assert.equal(fixture.requests.length, 2);
+    assert.equal(decision.rollback.status, "quarantined");
+    assert.deepEqual(decision.rollback.reasons, ["verifier-unreachable"]);
+    assert.equal(decision.rollback.verification.failureMode, "timeout");
+    assert.equal(decision.rollback.manifest_yaml, null);
+  });
+  // An ask from the judge stays ask when the inverse fails.
+  const on = { enabled: true, url: "http://127.0.0.1:8081/v1", model: "demo-judge", timeoutMs: 500 };
+  await withFixture({ sequence: [{ kind: "pass" }, { kind: "pass", risk: judgeReply("escalate") }, { kind: "scripted", verdict: "repair", claim: "cited", violations: [VIOLATION()] }] }, async (fixture, verifier) => {
+    const decision = await decide({ base, proposed, judgeConfig: on }, verifier);
+    assert.equal(decision.word, "ask");
+    assert.deepEqual(fixture.requests.map((item) => item.url), ["/v1/check-manifest", "/v1/evaluate-risk", "/v1/check-manifest"]);
+    assert.equal(decision.rollback.status, "quarantined");
+    assert.deepEqual(decision.rollback.reasons, ["verifier-rejected"]);
+  });
+});
+
+test("with a yes, --bundle writes rollback.yaml and rollback.diff only beside a ready rollback, all 0600, and proposal.json holds no manifest text", async () => {
+  const base = topic(3, { note: "UNIQUE-BASE-4410" });
+  const proposed = topic(3, { note: "UNIQUE-MANIFEST-7731" });
+  await withFixture({ kind: "pass" }, async (fixture, verifier) => {
+    const w = await workspace("bundle-rollback", { proposed, base });
+    const result = await runProposal(w.args({ bundle: true }), { now: NOW, env: {}, verifier, confirm: async () => true });
+    assert.equal(result.exitCode, 0, result.stdout);
+    assert.equal(result.decision.rollback.status, "ready");
+    const folder = result.created.bundle.directory;
+    assert.equal((await stat(folder)).mode & 0o777, 0o700);
+    assert.deepEqual((await readdir(folder)).sort(), ["change.diff", "manifest.yaml", "proposal.json", "rollback.diff", "rollback.yaml"]);
+    for (const name of await readdir(folder)) assert.equal((await stat(path.join(folder, name))).mode & 0o777, 0o600, name);
+    assert.equal(await readFile(path.join(folder, "rollback.yaml"), "utf8"), base);
+    assert.equal(await readFile(path.join(folder, "rollback.diff"), "utf8"), result.decision.rollback.diff);
+    assert.equal(await readFile(path.join(folder, "manifest.yaml"), "utf8"), proposed);
+    const raw = await readFile(path.join(folder, "proposal.json"), "utf8");
+    const record = JSON.parse(raw);
+    assert.equal(record.rollback.status, "ready");
+    assert.equal(Object.hasOwn(record.rollback, "manifest_yaml"), false);
+    assert.equal(Object.hasOwn(record.rollback, "diff"), false);
+    for (const text of ["UNIQUE-MANIFEST-7731", "UNIQUE-BASE-4410", "retention.ms", "@@ ", "--- a/"]) assert.equal(raw.includes(text), false, `proposal.json holds ${text}`);
+    assert.match(record.post_check.command, POST_CHECK_COMMAND);
+    assert.equal(record.post_check.observed, false);
+    capture("bundle rollback ready", result.stdout);
+  });
+  // A withheld and a quarantined rollback: the three forward files and nothing else.
+  const cases = [
+    ["withheld", { kind: "pass" }, topic(3, { note: "UNIQUE-BASE-4410" }), topic(6, { note: "UNIQUE-MANIFEST-7731" })],
+    ["quarantined", { sequence: [{ kind: "pass" }, { kind: "scripted", verdict: "repair", claim: "cited", violations: [VIOLATION()] }] }, base, proposed],
+  ];
+  for (const [status, script, caseBase, caseProposed] of cases) {
+    await withFixture(script, async (fixture, verifier) => {
+      const w = await workspace(`bundle-rollback-${status}`, { proposed: caseProposed, base: caseBase });
+      const result = await runProposal(w.args({ bundle: true }), { now: NOW, env: {}, verifier, confirm: async () => true });
+      assert.equal(result.exitCode, 0, result.stdout);
+      assert.equal(result.decision.rollback.status, status);
+      assert.deepEqual((await readdir(result.created.bundle.directory)).sort(), ["change.diff", "manifest.yaml", "proposal.json"], status);
+      const record = JSON.parse(await readFile(path.join(result.created.bundle.directory, "proposal.json"), "utf8"));
+      assert.equal(record.rollback.status, status);
+      assert.equal(JSON.stringify(record).includes("UNIQUE-BASE-4410"), false);
+    });
+  }
+});
+
+test("a --repo run binds the rollback to HEAD, offers it ready for a reversible change, and still commits only the forward change", async () => {
+  const proposed = topic(3, { retention: "172800000" });
+  const run = await repoRun("repo-rollback", { workspaceOptions: { proposed } });
+  assert.equal(run.result.exitCode, 0, run.result.stdout);
+  assert.deepEqual(run.fixture.requests.map((item) => item.body.manifest_yaml), [proposed, topic(3)]);
+  const head = (await gitText(run.clone, ["rev-parse", "HEAD"], { env: run.gitSettings })).trim();
+  const { rollback } = run.result.decision;
+  assert.equal(rollback.status, "ready", rollback.reason);
+  assert.equal(rollback.repo_head, head);
+  assert.equal(rollback.base_sha256, sha(topic(3)));
+  assert.equal(rollback.manifest_yaml, topic(3));
+  const commit = run.result.created.branch.commit;
+  assert.equal(await gitText(run.clone, ["show", `${commit}:${PATH_IN_REPO}`], { env: run.gitSettings }), proposed);
+  assert.equal((await gitText(run.clone, ["diff-tree", "--no-commit-id", "--name-only", "-r", commit], { env: run.gitSettings })).trim(), PATH_IN_REPO);
+  // The rollback diff applies to the committed file and gives back the file at HEAD.
+  const forward = await makeRepo(run.gitSettings, { [PATH_IN_REPO]: proposed });
+  await git(forward, ["apply", "--check"], { env: run.gitSettings, input: rollback.diff });
+  await git(forward, ["apply"], { env: run.gitSettings, input: rollback.diff });
+  assert.equal(await readFile(path.join(forward, PATH_IN_REPO), "utf8"), topic(3));
+  capture("branch rollback ready", run.result.stdout);
+});
+
+test("repo_head is a SHA-1 or SHA-256 commit name, and anything else is null", async () => {
+  assert.equal(repoHeadOf("a".repeat(40)), "a".repeat(40));
+  assert.equal(repoHeadOf("0".repeat(64)), "0".repeat(64));
+  for (const bad of ["A".repeat(40), "a".repeat(41), "a".repeat(63), "a".repeat(39), "g".repeat(40), `${"a".repeat(40)}\n`, "", null, undefined, 40, ["a".repeat(40)]]) {
+    assert.equal(repoHeadOf(bad), null, String(bad));
+  }
+  await withFixture({ kind: "pass" }, async (fixture, verifier) => {
+    const given = await decide({ base: topic(3), proposed: topic(3, { retention: "1" }), repoHead: "b".repeat(40) }, verifier);
+    assert.equal(given.rollback.repo_head, "b".repeat(40));
+    const wrong = await decide({ base: topic(3), proposed: topic(3, { retention: "1" }), repoHead: "not-a-commit" }, verifier);
+    assert.equal(wrong.rollback.repo_head, null);
+  });
+});
+
+test("the drift instruction names no transport word and no live command", () => {
+  assert.equal(NOT_IN_RECHECK.test(DRIFT_RECHECK), false);
+  assert.match(DRIFT_RECHECK, /proposed_sha256/);
+  // The contract wording of issue #98, word for word.
+  assert.equal(DRIFT_RECHECK, "Recheck GitOps HEAD and live cluster state against proposed_sha256 before applying rollback; do not apply if the file or live resource drifted after sync.");
+  // The check itself finds each word it is for.
+  for (const word of ["push", "fetch", "pull", "remote", "ls-remote", "kubectl get", "oc get", "helm upgrade", "kafka-topics"]) assert.equal(NOT_IN_RECHECK.test(`Then ${word} it.`), true, word);
+  assert.equal(NOT_IN_RECHECK.test("Open a pull request."), false);
+});
+
+test("the strict parser keeps its scrubber check by default, and the proposal skips it only behind three guards of its own", async () => {
+  // (iii) With no options the parser refuses any text the scrubber changes, as before.
+  // The scrubber reads the line after a KafkaUser's authorization key as a header value.
+  assert.equal(parseStrictYamlDocs(kafkaUser()), null);
+  assert.equal(parseStrictYamlDocs(kafka({ authorization: true })), null);
+  assert.equal(parseStrictYamlDocs("note: Bearer abcdefghijklmnopqrstuvwxyz0123456789\n"), null);
+  assert.equal(parseStrictYamlDocs(kafkaUser(), { requireScrubbed: true }), null);
+  // (i) A KafkaUser with ACLs and quotas, and a Kafka with spec.kafka.authorization, pass all three guards.
+  for (const text of [kafkaUser(), kafkaUser({ producerRate: "1048576" }), kafka({ authorization: true })]) {
+    const docs = screenedYamlDocs(text);
+    assert.ok(Array.isArray(docs), text);
+    assert.equal(docs.length, 1);
+  }
+  assert.equal(screenedYamlDocs(kafkaUser())[0].get("spec").get("authorization").get("type"), "simple");
+  // (ii) Each of these is refused by one guard or another.
+  const user = kafkaUser();
+  const refused = {
+    "a value on the authorization line": user.replace("  authorization:\n    type: simple\n", "  authorization: Bearer abcdefghijklmnopqrstuvwxyz0123456789\n"),
+    "a plain value on the authorization line": user.replace("  authorization:\n    type: simple\n", "  authorization: abcdefghijklmnopqrstuvwxyz0123456789\n"),
+    "a comment secret on the authorization line": user.replace("  authorization:\n", "  authorization: # Bearer abcdefghijklmnopqrstuvwxyz0123456789\n"),
+    "a standalone AKIA key": user.replace("  labels:\n", "  annotations:\n    demo.example/key: AKIAIOSFODNN7EXAMPLE\n  labels:\n"),
+    "a standalone ghp_ token": user.replace("  labels:\n", `  annotations:\n    demo.example/key: ghp_${"a1B2".repeat(9)}\n  labels:\n`),
+    "a standalone sk- token": user.replace("  labels:\n", `  annotations:\n    demo.example/key: sk-${"a1B2c3D4".repeat(5)}\n  labels:\n`),
+    "a password pair over two lines": user.replace("  authorization:\n", "  password:\n    hunter2hunter2hunter2\n  authorization:\n"),
+    "an authorization that is a list": user.replace("  authorization:\n    type: simple\n    acls:\n", "  authorization:\n    - type: simple\n  acls:\n"),
+    "an authorization with no value": user.replace("  authorization:\n    type: simple\n    acls:\n", "  authorization:\n  acls:\n"),
+    "a nested Secret kind": user.replace("  authorization:\n", "  template:\n    kind: Secret\n  authorization:\n"),
+    "a quoted nested Secret kind": user.replace("  authorization:\n", "  template:\n    \"kind\": \"Secret\"\n  authorization:\n"),
+  };
+  for (const [label, text] of Object.entries(refused)) {
+    assert.notEqual(text, user, `${label}: the case did not change the text`);
+    assert.equal(screenedYamlDocs(text), null, label);
+    // Through the decision: refused before anything is sent, or the rollback is withheld as unreadable. Never ready.
+    await withFixture({ kind: "pass" }, async (fixture, verifier) => {
+      const decision = await decide({ base: text, proposed: kafkaUser({ operation: "Write" }) }, verifier);
+      if (decision.verified) {
+        assert.equal(decision.rollback.status, "withheld", label);
+        assert.deepEqual(decision.rollback.reasons, ["unparseable-or-ambiguous-base"], label);
+        assert.equal(decision.rollback.uncertain, true, label);
+        assert.equal(fixture.requests.length, 1, label);
+      } else {
+        assert.equal(decision.rollback, null, label);
+        assert.equal(fixture.requests.length, 0, label);
+      }
+    });
+  }
+  // Guard (a) on its own: a Secret kind in a comment or in a string value is no Secret to the tree, and the
+  // neutralized text is scrubber-clean, yet the screen refuses it.
+  const aloneByGuardA = {
+    "a Secret kind in a comment": user.replace("  authorization:\n", "  # kind: Secret\n  authorization:\n"),
+    "a Secret kind in a string value": user.replace("  labels:\n", "  annotations:\n    demo.example/note: \"kind: Secret\"\n  labels:\n"),
+  };
+  for (const [label, text] of Object.entries(aloneByGuardA)) {
+    assert.notEqual(text, user, `${label}: the case did not change the text`);
+    const neutral = text.replace(/^([ \t]*)authorization([ \t]*:[ \t]*(?:#[^\n]*)?)$/gim, "$1strimzi_authz$2");
+    assert.equal(scrubText(neutral), neutral, `${label}: guard (b) alone would pass it`);
+    const docs = parseStrictYamlDocs(text, { requireScrubbed: false });
+    assert.ok(Array.isArray(docs), `${label}: the strict parser reads it`);
+    assert.equal(astHasSecret(docs), false, `${label}: guard (c) alone would pass it`);
+    assert.equal(screenedYamlDocs(text), null, label);
+  }
+  // A credential in a KafkaUser is still refused at the proposal's own screen, before any parse or request.
+  await withFixture({ kind: "pass" }, async (fixture, verifier) => {
+    const decision = await decide({ base: kafkaUser(), proposed: `${kafkaUser({ operation: "Write" })}# password: hunter2\n` }, verifier);
+    assert.equal(decision.word, "block");
+    assert.equal(decision.stage, "credential");
+    assert.equal(fixture.requests.length, 0);
+    assert.equal(decision.rollback, null);
+  });
+});
+
+test("Kubernetes quantities are read exactly in millibytes, and anything uncertain is null", () => {
+  const order = (left, right) => {
+    const a = quantityMillibytes(left);
+    const b = quantityMillibytes(right);
+    const x = a.num * b.den;
+    const y = b.num * a.den;
+    return x === y ? 0 : (x < y ? -1 : 1);
+  };
+  assert.equal(order("1024Gi", "1Ti"), 0);
+  assert.equal(order("1000M", "1G"), 0);
+  assert.equal(order("1.5Gi", "1536Mi"), 0);
+  assert.equal(order("500Gi", "1Ti"), -1);
+  assert.equal(order("512Mi", "1Gi"), -1);
+  assert.equal(order("100G", "100Gi"), -1);
+  assert.equal(order("1Ti", "1000Gi"), 1);
+  assert.equal(order("1", "1000m"), 0);
+  assert.equal(order("1k", "1Ki"), -1);
+  assert.deepEqual(quantityMillibytes("1Gi"), { num: 1000n * 1024n ** 3n, den: 1n });
+  for (const bad of ["", "100GB", "1e3", "-1Gi", "+1Gi", "1.Gi", ".5Gi", "1 Gi", "0x10", "Gi", "1Ki ", 100, null, undefined]) {
+    assert.equal(quantityMillibytes(bad), null, String(bad));
+  }
+  // "E" alone is the exa suffix, not an exponent.
+  assert.deepEqual(quantityMillibytes("1E"), { num: 10n ** 21n, den: 1n });
+});
+
+test("a verified proposal names one read-only diagnose post-check for its first target, which diagnose itself accepts", async () => {
+  const longName = "t".repeat(190);
+  const cases = [
+    ["a KafkaTopic", topic(3), topic(3, { retention: "1" }), URP, [CFS, ISR], { topic: "events" }],
+    ["a KafkaTopic with an irreversible change", topic(3), topic(6), URP, [CFS, ISR], { topic: "events" }],
+    ["two KafkaTopics", `${topic(3)}---\n${topic(3, { name: "orders" })}`, `${topic(3, { retention: "1" })}---\n${topic(3, { name: "orders", retention: "1" })}`, URP, [CFS, ISR], {}],
+    ["a topic name too long for the command", topic(3, { name: longName }), topic(3, { name: longName, retention: "1" }), URP, [CFS, ISR], {}],
+    ["a KafkaUser", kafkaUser(), kafkaUser({ operation: "Write" }), HANDSHAKE, [TLS_COLLECTOR], {}],
+    ["a Kafka TLS listener change", kafka({ tls: "false" }), kafka({ tls: "true" }), HANDSHAKE, [TLS_COLLECTOR], {}],
+    ["a Kafka clientsCa change", kafka(), kafka({ clusterCa: "  clientsCa:\n    validityDays: 365\n" }), HANDSHAKE, [TLS_COLLECTOR], {}],
+    ["a new Kafka with a TLS listener", null, kafka(), HANDSHAKE, [TLS_COLLECTOR], {}],
+    ["a new Kafka with no TLS part", null, kafka({ tls: "false" }), CRASHLOOP, [STORAGE, BROKER], {}],
+    ["a Kafka TLS change read from the diff when the base cannot be parsed", anchored(kafka({ tls: "true" })), anchored(kafka({ tls: "false" })), HANDSHAKE, [TLS_COLLECTOR], {}],
+    ["a Kafka comment that names tls, read from the diff", anchored(kafka()), `${anchored(kafka())}# tls: rotate later\n`, CRASHLOOP, [STORAGE, BROKER], {}],
+    ["a Kafka replica change", kafka(), kafka({ replicas: "5" }), CRASHLOOP, [STORAGE, BROKER], {}],
+    ["a Kafka config change", kafka(), kafka({ retention: "1" }), CRASHLOOP, [STORAGE, BROKER], {}],
+    ["a KafkaNodePool", pool(), pool({ cpu: "4" }), CRASHLOOP, [STORAGE, BROKER], {}],
+    ["a KafkaConnect", connect(), connect({ replicas: "2" }), CRASHLOOP, [STORAGE, BROKER], {}],
+    ["an Application", application(), application("  syncPolicy:\n    automated: {}\n"), CRASHLOOP, [STORAGE, BROKER], {}],
+  ];
+  for (const [label, base, proposed, symptom, collectors, parameters] of cases) {
+    await withFixture({ kind: "pass" }, async (fixture, verifier) => {
+      const decision = await decide({ base, proposed }, verifier);
+      assert.equal(decision.verified, true, `${label}: ${decision.reason}`);
+      const check = decision.postCheck;
+      const command = `kafka-sre diagnose --cluster demo --symptom ${symptom}${parameters.topic ? ` --topic ${parameters.topic}` : ""}`;
+      assert.equal(check.command, command, label);
+      assert.match(check.command, POST_CHECK_COMMAND, label);
+      assert.ok(check.command.length <= 200, label);
+      assert.deepEqual({ ...check, targets: undefined }, {
+        command, cluster: "demo", namespace: decision.targets[0].namespace || "kafka", targets: undefined, symptom, collectors, parameters, observed: false, observed_collectors: [],
+      }, label);
+      assert.deepEqual(check.targets, decision.rollback.targets, label);
+      // diagnose's own flag check reads the command back, as the CLI would.
+      const words = check.command.split(" ");
+      assert.deepEqual(words.slice(0, 2), ["kafka-sre", "diagnose"]);
+      const flags = {};
+      for (let index = 2; index < words.length; index += 2) flags[words[index].slice(2)] = words[index + 1];
+      const parsed = diagnoseArgs(flags, []);
+      assert.deepEqual([parsed.cluster, parsed.selector, parsed.value, parsed.dryRun, parsed.json], ["demo", "symptom", symptom, false, false], label);
+      assert.deepEqual(parsed.parameters, parameters, label);
+      assert.ok(preview(decision).includes(`\nPost-check (not yet observed): ${command}\n`), label);
+      assert.deepEqual(jsonOf(decision).post_check, { ...check, targets: check.targets.map((item) => ({ ...item })) }, label);
+      capture(`post-check: ${label}`, preview(decision));
+    });
+  }
+});
+
+// Every JSON line under a folder, parsed, with the file it came from.
+async function jsonLines(dir) {
+  const rows = [];
+  let entries;
+  try {
+    entries = await readdir(dir, { withFileTypes: true });
+  } catch {
+    return rows;
+  }
+  for (const entry of entries) {
+    const full = path.join(dir, entry.name);
+    if (entry.isDirectory()) rows.push(...await jsonLines(full));
+    else if (entry.name.endsWith(".jsonl")) {
+      for (const line of (await readFile(full, "utf8")).split("\n").filter(Boolean)) rows.push({ file: full, row: JSON.parse(line) });
+    }
+  }
+  return rows;
+}
+
+async function fileNames(dir) {
+  let entries;
+  try {
+    entries = await readdir(dir, { withFileTypes: true });
+  } catch {
+    return [];
+  }
+  const names = [];
+  for (const entry of entries) {
+    names.push(entry.name);
+    if (entry.isDirectory()) names.push(...await fileNames(path.join(dir, entry.name)));
+  }
+  return names;
+}
+
+test("propose records post_check_ref in memory/actions, recall finds it, and it earns no observed evidence until diagnose runs", async () => {
+  // A cited runbook whose precondition is the ISR read the post-check would make.
+  const cited = lookupRecord({
+    id: "overlay:runbooks/isr-shrink.md#1", provenance: "org-overlay", kind: "runbook", component: "kafka", version: "4.3.2",
+    conditions: ["ISR shrinks on one broker only"], required_collectors: [ISR], title: "ISR shrink", text: "Check the in-sync replicas.",
+    source: { path: "runbooks/isr-shrink.md", lines: [36, 43], upstream: [] },
+  });
+  const fixture = await startFixture({ byTool: { plan_diagnostics: planScript([CFS, ISR]), lookup_kb: { kind: "pass", details: lookupDetails([cited]) } } });
+  try {
+    const emptyBin = keep(await temp("postcheck-bin"));
+    const env = { KAFKA_SRE_VERIFIER_URL: fixture.url, KAFKA_SRE_VERIFIER_TIMEOUT_MS: "5000", PATH: emptyBin };
+    const w = await cliWorkspace("postcheck", { base: topic(3), proposed: topic(3, { retention: "172800000" }) });
+    // recall indexes only memory under the folder it runs in, so the memory is the workspace's own.
+    const memory = path.join(w.dir, "memory");
+    const own = ["--memory", memory, "--lock", path.join(w.dir, "loop.lock")];
+    const result = await runCli(["propose", ...argvOf(w.flags({ json: true })), ...own], { env });
+    assert.equal(result.code, 0, result.stderr);
+    const parsed = JSON.parse(result.stdout);
+    assert.equal(parsed.rollback.status, "ready");
+    const command = parsed.post_check.command;
+    assert.equal(command, `kafka-sre diagnose --cluster demo --symptom ${URP} --topic events`);
+    // A refused proposal leaves a row with no post-check.
+    const refused = await runCli(["propose", ...argvOf(w.flags({ cluster: "plain" })), ...own], { env });
+    assert.equal(refused.code, 1);
+    const rows = (await jsonLines(path.join(memory, "actions"))).map((item) => item.row);
+    const proposals = rows.filter((row) => row.kind === "propose");
+    assert.equal(proposals.length, 2);
+    assert.match(path.relative(memory, (await jsonLines(path.join(memory, "actions")))[0].file), /^actions\/\d{4}-\d{2}\/log\.jsonl$/);
+    assert.equal(proposals[0].post_check_ref, command);
+    assert.equal(proposals[0].outcome, "proposed");
+    assert.equal(proposals[0].ref, parsed.proposal);
+    assert.equal(proposals[0].environment, "demo");
+    assert.equal(Object.hasOwn(proposals[1], "post_check_ref"), false);
+    assert.equal(proposals[1].outcome, "blocked");
+    // Zero observed credit: no row says observed, no trace counts the plan as a check, and no diagnose receipt was written.
+    const everything = await jsonLines(memory);
+    for (const { row } of everything) {
+      assert.notEqual(row.outcome, "observed");
+      if (Array.isArray(row.verified_checks)) assert.deepEqual(row.verified_checks, [], JSON.stringify(row));
+      assert.equal(JSON.stringify(row.observed_collectors ?? []), "[]");
+    }
+    assert.equal((await fileNames(memory)).some((name) => /diagnose|receipt/i.test(name)), false);
+    assert.equal((await fileNames(w.outbox)).some((name) => /diagnose|receipt/i.test(name)), false);
+    assert.equal(fixture.requests.some((item) => item.url === "/v1/plan-diagnostics"), false, "nothing planned a diagnose run");
+    // memory recall finds the reference, as a hypothesis from memory.
+    const recall = spawnSync(process.execPath, [path.join(repoRoot, "src", "cli.mjs"), "memory", "recall", "--env", "demo", "--json", ...own, "diagnose"], {
+      cwd: w.dir, encoding: "utf8", env,
+    });
+    assert.equal(recall.status, 0, recall.stderr);
+    const hits = JSON.parse(recall.stdout);
+    const hit = hits.find((item) => String(item.snippet).includes(command));
+    assert.ok(hit, recall.stdout);
+    assert.equal(hit.type, "action");
+    assert.equal(hit.environment, "demo");
+    assert.match(hit.source, /^memory\/actions\/\d{4}-\d{2}\/log\.jsonl$/);
+    // The hit is tagged as memory, which stays a hypothesis until a live read.
+    assert.match(hit.tag, /^\[Memory, \d{4}-\d{2}-\d{2}, demo, action, memory\/actions\/\d{4}-\d{2}\/log\.jsonl\]$/);
+
+    // options reads the same memory and still counts nothing as observed.
+    const optionsFile = path.join(w.dir, "options.json");
+    await writeFile(optionsFile, JSON.stringify({
+      question: "Is the topic healthy after the sync?",
+      requiredCollectors: [CFS, ISR],
+      options: [{ label: "Read the topic", command: "kubectl --context demo-ctx -n kafka get kafkatopics -o json", observes: [ISR] }],
+    }));
+    const evalFile = path.join(w.dir, "eval.json");
+    await writeFile(evalFile, JSON.stringify({ enabled: true, backend: "deterministic", timeoutMs: 1500 }));
+    const options = await runCli(["options", "--cluster", "demo", "--config", w.config, "--file", optionsFile, "--option-eval-config", evalFile, "--no-llm", "--json", "--memory", memory], { env });
+    assert.equal(options.code, 0, options.stderr);
+    const scored = JSON.parse(options.stdout);
+    assert.deepEqual(scored.observed_collectors, []);
+
+    // triage --cite with the same memory: the cited answer still abstains for want of a live read.
+    const outbox = keep(await temp("postcheck-outbox"));
+    const triage = await runCli(["triage", "--file", "incidents/example-lag.json", "--config", "config/clusters.example.json", "--no-llm", "--cite", "--max-retries", "0", "--outbox", outbox, "--audit", path.join(outbox, "audit"), ...own], { env });
+    assert.equal(triage.code, 0, triage.stderr);
+    assert.match(triage.stdout, new RegExp(`Insufficient live evidence — run ${ISR} first`));
+    assert.equal(triage.stdout.includes(command), false, "the planned post-check is not cited as evidence");
+  } finally {
+    await fixture.close();
+  }
+});
+
 // ---- the whole output of the run, across every outcome
 
 test("no output of any outcome holds a command line or the word sequence git push", () => {
@@ -1765,14 +2406,38 @@ test("no output of any outcome holds a command line or the word sequence git pus
       const parsed = JSON.parse(item.stdout);
       words.add(parsed.action);
       delete parsed.patch;
+      // The harness's own read-only post-check is allowed in post_check.command of a verified proposal, and nowhere else.
+      if (parsed.post_check !== null) {
+        assert.ok(parsed.action === "allow" || parsed.action === "ask", `${item.label}: a post-check on a refusal`);
+        assert.match(parsed.post_check.command, POST_CHECK_COMMAND, item.label);
+        delete parsed.post_check.command;
+      }
+      if (parsed.rollback !== null) {
+        delete parsed.rollback.manifest_yaml;
+        delete parsed.rollback.diff;
+      }
       text = JSON.stringify(parsed);
     } else {
-      words.add(/^(allow|ask|deny|redirect|block): /.exec(item.stdout)?.[1]);
+      const word = /^(allow|ask|deny|redirect|block): /.exec(item.stdout)?.[1];
+      words.add(word);
       text = withoutPatch(item.stdout);
+      // The Post-check line is there only on a verified proposal, once, and it is exactly the harness's diagnose command.
+      const postChecks = text.split("\n").filter((line) => line.startsWith("Post-check"));
+      if (word === "allow" || word === "ask") {
+        assert.equal(postChecks.length, 1, `${item.label}: one Post-check line`);
+        assert.match(postChecks[0], POST_CHECK_LINE, item.label);
+      } else {
+        assert.deepEqual(postChecks, [], `${item.label}: a post-check on a refusal`);
+      }
+      text = withoutPostCheck(text);
     }
     // The temp folders of these tests are named kafka-sre-..., which is a path and not a command.
     const bare = text.replace(/\S*kafka-sre-\S*/g, "<path>");
     assert.equal(COMMAND_LINE.test(bare), false, `${item.label}: a command line in ${bare.slice(0, 200)}`);
+    // A live cluster, broker or git command is never allowed, wherever it stands, the post-check line included.
+    const strict = /(?:^|[^A-Za-z0-9-])(?:kubectl|oc|helm|kafka-(?!sre\b)[a-z0-9-]*)(?![A-Za-z0-9-])|git push/i;
+    const whole = (item.json ? item.stdout : withoutPatch(item.stdout)).replace(/\S*kafka-sre-\S*/g, "<path>");
+    assert.equal(strict.test(whole), false, `${item.label}: a live command`);
   }
   assert.deepEqual([...words].sort(), ["allow", "ask", "block", "deny", "redirect"]);
   // The harness's closing sentences are the same on every outcome.

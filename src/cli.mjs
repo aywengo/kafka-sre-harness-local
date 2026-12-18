@@ -1302,11 +1302,16 @@ Real routes stay in config/clusters.json and config/schedules.json.
     // The audit line uses the real clock, and so does this row. --now does not move either.
     const actionFlags = { ...flags };
     delete actionFlags.now;
+    // A verified proposal names its read-only post-sync check. The row keeps the command as a
+    // reference only: nothing runs it here, so it is no observed evidence until diagnose does.
     await remember(actionFlags, {
       kind: "propose",
       environment: args.cluster,
       ok: result.exitCode === 0,
       summary: `propose ${result.word}`,
+      ref: result.decision?.id,
+      outcome: result.created?.operator === "approved" ? "approved" : (result.decision?.verified ? "proposed" : "blocked"),
+      post_check_ref: result.decision?.verified ? result.decision?.postCheck?.command : undefined,
     });
     process.exitCode = result.exitCode;
     return;
