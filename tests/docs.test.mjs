@@ -298,6 +298,27 @@ test("the pages say what a dream does with option scores, and the help says a dr
     assert.equal(memory.includes(word), true, `memory-architecture.md names ${word}`);
   }
   assert.match(await read("architecture.md"), /`change_sha256`/);
+  // A diff alone is not the file it leads to, and a manifest is screened as YAML, on every field of the option.
+  for (const word of [
+    "`hashOptionPatch`", "`ksre:option-patch:v1`", "`applyUnifiedDiff`", "`parseStrictYamlDocs`", "`astHasSecret`", "`src/option-change.mjs`",
+    "That fingerprint is made only when the whole resulting file is known.",
+    "a base with its diff and the manifest they lead to have one fingerprint",
+    "A base the diff does not apply to gives no candidate. The diff alone is never taken in its place.",
+    "With its other prefix it is never the fingerprint of a manifest.",
+    "A manifest is screened as YAML and not by the look of its lines",
+    "`Secret`, `Secrets` or `SecretList` in any case is a Secret",
+    "A change whose `target` says it is of a Secret",
+    "YAML the parser does not read is refused and not guessed at",
+    "Every field of an option is screened before any of them is used",
+    "when it holds a manifest or a diff beside a command or a tool call",
+    "no getter is called",
+  ]) {
+    assert.equal(memory.includes(word), true, `memory-architecture.md names ${word}`);
+  }
+  assert.equal(memory.includes("For a diff it is the fingerprint of the new file"), false, "the page no longer says a diff alone has the fingerprint of its new file");
+  for (const word of ["`src/option-change.mjs`", "`hashOptionPatch`", "`ksre:option-patch:v1`", "`applyUnifiedDiff`", "`parseStrictYamlDocs`", "`astHasSecret`", "`manifestIsClean`", "`diffIsClean`"]) {
+    assert.equal((await read("architecture.md")).includes(word), true, `architecture.md names ${word}`);
+  }
   assert.match(memory, /A candidate, hashed or plain, may hold `environment`: the one environment the write gate resolved for that option/);
   assert.match(await read("architecture.md"), /`dreamItemRevision`/);
   for (const name of ["architecture.md", "verifier.md"]) assert.match(await read(name), /`hypothesis_sha256` and `target_sha256`/, name);

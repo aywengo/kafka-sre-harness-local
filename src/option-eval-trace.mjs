@@ -16,7 +16,10 @@
 import { createHash } from "node:crypto";
 import { appendAction } from "./memory.mjs";
 import { appendSessionTrace, MAX_OPTION_EVAL_COUNT, OPTION_EVAL_TARGET_KINDS, OPTION_EVAL_VERBS, optionEvalSummary, traceEnvironment } from "./memory-traces.mjs";
+import { applyUnifiedDiff, changeBody, diffAfter, diffBefore, diffIsClean, hashOptionChange, hashOptionPatch, manifestIsClean, patchBody, readFragment, readManifest } from "./option-change.mjs";
 import { scrubText } from "./scrub.mjs";
+
+export { applyUnifiedDiff, astHasSecret, diffIsClean, hashOptionChange, hashOptionPatch, manifestIsClean, parseFlowNode, parseStrictYamlDocs, parseUnifiedDiff } from "./option-change.mjs";
 
 const ACTION_TIMEOUT_MS = 2000;
 // A trace line is at most 8192 bytes. A summary whose candidates would not fit is kept without them.
@@ -280,57 +283,7 @@ export function hashOptionKind(kind) {
   return createHash("sha256").update(`ksre:option-kind:v1\0${canonicalKind(kind)}`).digest("hex");
 }
 
-// kind, metadata.name and metadata.namespace of the first document of a manifest, read
-// with line patterns: nothing is parsed as YAML and nothing else is taken.
-function readManifest(text) {
-  if (typeof text !== "string" || text === "") return null;
-  const first = text.split(/^---\s*$/m).find((doc) => /^kind\s*:/m.test(doc)) ?? "";
-  const kind = /^kind\s*:\s*["']?([A-Za-z][A-Za-z0-9]{0,62})["']?\s*$/m.exec(first)?.[1] ?? "";
-  const metadata = /^metadata\s*:\s*\n((?:[ \t]+[^\n]*\n?|\s*\n)+)/m.exec(first)?.[1] ?? "";
-  const indent = /^([ \t]+)\S/m.exec(metadata)?.[1] ?? "  ";
-  const field = (name) => new RegExp(`^${indent}${name}\\s*:\\s*["']?([^"'\\s#]+)["']?\\s*(?:#.*)?$`, "m").exec(metadata)?.[1] ?? "";
-  if (!kind) return null;
-  return { kind, name: field("name"), namespace: field("namespace") };
-}
-
-// The same three fields from a unified diff: its added and unchanged lines are the new file.
-function readDiff(text) {
-  if (typeof text !== "string" || text === "") return null;
-  return readManifest(diffAfter(text));
-}
-
-// The new file of a unified diff: its added and unchanged lines, without their markers.
-function diffAfter(text) {
-  return text.replace(/\r\n/g, "\n").split("\n").filter((line) => /^[ +]/.test(line) && !line.startsWith("+++")).map((line) => line.slice(1)).join("\n");
-}
-
 const SHA256_HEX = /^[0-9a-f]{64}$/;
-// A document or a list item that says it is a Secret: "kind: Secret", indented or not, quoted
-// or not, and "- kind: Secret".
-const SECRET_KIND = /^\s*(?:-\s+)?kind\s*:\s*["']?Secret["']?\s*(?:#.*)?$/mi;
-
-// Whether a manifest or a diff may be fingerprinted: the scrubber leaves it as it is, and no
-// document in it is a Secret, at any depth. A diff is read whole, with the lines it removes.
-function changeIsClean(text, isDiff = false) {
-  if (typeof text !== "string" || scrubText(text) !== text) return false;
-  return !SECRET_KIND.test(text) && !(isDiff && SECRET_KIND.test(text.replace(/^[ +-]/gm, "")));
-}
-
-// A manifest as the text that is hashed: \n line ends, no spaces or tabs at the end of a
-// line, no blank lines before or after.
-function changeBody(text) {
-  return text.replace(/\r\n?/g, "\n").split("\n").map((line) => line.replace(/[ \t]+$/, "")).join("\n").replace(/^\n+|\n+$/g, "");
-}
-
-// The fingerprint of a GitOps change: a SHA-256 of the manifest, with a prefix of its own.
-// "" for no text, and for text that holds a credential or a Secret: nothing of those is
-// kept, in any form. Two manifests that differ in one value have two fingerprints, and the
-// same manifest written with other line ends has one.
-export function hashOptionChange(text) {
-  if (typeof text !== "string" || !changeIsClean(text)) return "";
-  const body = changeBody(text);
-  return body === "" ? "" : createHash("sha256").update(`ksre:option-change:v1\0${body}`).digest("hex");
-}
 
 // The short name of a fingerprint that a person writes in an episode to say which change it
 // was: "rev_" and its first 12 characters. "" for anything that is not a fingerprint.
@@ -350,21 +303,174 @@ function hypothesisText(value) {
   return text;
 }
 
+// The fields of an option that hold a whole file, and the fields that hold a diff.
+const FULL_KEYS = ["manifest", "proposed", "manifest_yaml"];
+const BASE_KEYS = ["base", "base_yaml"];
+const MANIFEST_KEYS = [...FULL_KEYS, ...BASE_KEYS];
+const DIFF_KEYS = ["diff", "patch"];
+// The kind of a target that says Secret: Secret, Secrets and SecretList in any case, with
+// or without a version before a slash.
+const SECRET_TARGET = /(?:^|\/)\s*secret(?:list|s)?$/i;
+const MAX_OPTION_DEPTH = 16;
+const MAX_OPTION_NODES = 20000;
+
+// Whether a value is plain data all the way down: every own property of every object and
+// array in it is a value, never a getter or a setter, no key is a symbol, and every object
+// is a plain one. It is read from descriptors, so nothing of the caller's runs. `strings`
+// collects every key and every string in it, for the scrubber.
+function dataOnly(value, strings, budget, depth = 0) {
+  if (typeof value === "string") {
+    strings.push(value);
+    return true;
+  }
+  if (value === null || typeof value !== "object") return typeof value !== "function" && typeof value !== "symbol";
+  budget.left -= 1;
+  if (depth > MAX_OPTION_DEPTH || budget.left < 0) return false;
+  if (!Array.isArray(value)) {
+    const proto = Object.getPrototypeOf(value);
+    if (proto !== Object.prototype && proto !== null) return false;
+  }
+  if (Object.getOwnPropertySymbols(value).length > 0) return false;
+  for (const name of Object.getOwnPropertyNames(value)) {
+    const found = Object.getOwnPropertyDescriptor(value, name);
+    if (!found || !Object.hasOwn(found, "value") || found.get !== undefined || found.set !== undefined) return false;
+    if (Array.isArray(value) && name === "length") continue;
+    if (!Array.isArray(value)) strings.push(name);
+    if (!dataOnly(found.value, strings, budget, depth + 1)) return false;
+  }
+  return true;
+}
+
+// Whether the scrubber leaves every one of these texts, and all of them as one text, alone.
+function scrubberLeaves(strings) {
+  if (strings.some((text) => scrubText(text) !== text)) return false;
+  const whole = strings.join(" ");
+  return scrubText(whole) === whole;
+}
+
+// The fingerprint of what a GitOps option would change, and what it is about, or null.
+//   a whole manifest          its fingerprint. Two fields that hold a whole manifest must
+//                             hold the same one.
+//   a base and a diff         the fingerprint of the file the diff leads to, when the diff
+//                             applies to the base exactly. A whole manifest given beside
+//                             them must be that file. A base that the diff does not apply
+//                             to is never set aside for the diff alone.
+//   a diff alone              the fingerprint of the diff, which is another kind of
+//                             fingerprint: nothing here says what the whole file is.
+// A base with no diff, and a whole manifest beside a diff with no base, say two things that
+// cannot be checked against each other: null.
+// `named` says the caller names the option itself, so a diff need not show what it is about.
+function changeOf(option, explicitTarget, named = false) {
+  const given = (keys) => keys.map((key) => option[key]).filter((text) => text !== undefined);
+  const fulls = given(FULL_KEYS);
+  const bases = given(BASE_KEYS);
+  const diffs = given(DIFF_KEYS);
+  const agree = (texts, body) => texts.every((text) => body(text) === body(texts[0]));
+  if (!agree(fulls, changeBody) || !agree(bases, changeBody) || !agree(diffs, patchBody)) return null;
+  if (bases.length > 0) {
+    if (diffs.length === 0) return null;
+    const applied = applyUnifiedDiff(bases[0], diffs[0]);
+    if (applied === "") return null;
+    if (fulls.length > 0 && changeBody(applied) !== changeBody(fulls[0])) return null;
+    const manifest = readManifest(applied);
+    const changeSha256 = hashOptionChange(applied);
+    return manifest && changeSha256 ? { changeSha256, manifest, operation: "apply" } : null;
+  }
+  if (fulls.length > 0) {
+    if (diffs.length > 0) return null;
+    const manifest = readManifest(fulls[0]);
+    const changeSha256 = hashOptionChange(fulls[0]);
+    return manifest && changeSha256 ? { changeSha256, manifest, operation: "apply" } : null;
+  }
+  if (diffs.length === 0) return null;
+  const changeSha256 = hashOptionPatch(diffs[0]);
+  if (!changeSha256) return null;
+  // What the diff is about: the kind and the name its new file shows, or else its old file,
+  // or else the target the caller named.
+  const after = diffAfter(diffs[0]);
+  const manifest = readFragment(after) ?? readFragment(diffBefore(diffs[0]))
+    ?? (explicitTarget?.kind ? { kind: explicitTarget.kind, name: explicitTarget.resource ?? "", namespace: explicitTarget.namespace ?? "" } : null);
+  if (!manifest && !named) return null;
+  // A diff that leaves nothing of the file removes it.
+  return { changeSha256, manifest, operation: after.trim() === "" ? "delete" : "apply" };
+}
+
 // What an option proposes, as { hypothesis, target }, or null when no clean key can be
 // made. It reads the option's own structured fields: an explicit hypothesis, a command, a
 // GitOps manifest or diff, or a tool name with its arguments. Never its label.
 // It also gives `verb`, what the option does in one or two words, and `key`, the canonical
 // key of the whole option for hashing. hypothesis is "" when no text short and clean enough
 // to store can be made; the key of a command is made from the whole command either way.
-// `bare` says the option is a bare command (see bareCommand).
+// `bare` says the option is a bare command (see bareCommand). `changeSha256` is the
+// fingerprint of the change of a GitOps option.
+//
+// Every field is screened before any of them is used, whichever of them the answer is built
+// from. An option is refused whole, with no candidate and no fingerprint, when:
+//   - it is not plain data: an own property anywhere in it is a getter or a setter, a key is
+//     a symbol, or an object in it is not a plain one. Nothing of the caller's is called
+//   - a manifest or a base it holds is not a clean manifest, or a diff is not a clean diff
+//     (src/option-change.mjs): a credential, a Secret, or YAML that is not read
+//   - the scrubber would change its command, its hypothesis, its tool name or its arguments
+//   - it holds a manifest or a diff beside a command or a tool call: it cannot be both
 export function describeOption(option) {
   if (!plain(option)) return null;
+  if (!dataOnly(option, [], { left: MAX_OPTION_NODES })) return null;
+  for (const key of MANIFEST_KEYS) {
+    // An empty base is the base of a diff that makes a new file.
+    if (option[key] === "" && BASE_KEYS.includes(key)) continue;
+    if (option[key] !== undefined && (typeof option[key] !== "string" || !manifestIsClean(option[key]))) return null;
+  }
+  for (const key of DIFF_KEYS) {
+    if (option[key] !== undefined && (typeof option[key] !== "string" || !diffIsClean(option[key]))) return null;
+  }
+  const hasCommand = option.command !== undefined;
+  if (hasCommand) {
+    if (typeof option.command !== "string" && !Array.isArray(option.command)) return null;
+    const words = Array.isArray(option.command) ? option.command.filter((word) => typeof word === "string") : [option.command];
+    if (!scrubberLeaves(words) || !readCommand(option.command)) return null;
+  }
+  if (option.hypothesis !== undefined && (typeof option.hypothesis !== "string" || scrubText(option.hypothesis) !== option.hypothesis)) return null;
+  const hasTool = option.toolName !== undefined || option.tool !== undefined;
+  if (hasTool || option.arguments !== undefined || option.input !== undefined) {
+    const strings = [];
+    const budget = { left: MAX_OPTION_NODES };
+    for (const value of [option.toolName, option.tool, option.arguments, option.input]) if (!dataOnly(value, strings, budget)) return null;
+    if (!scrubberLeaves(strings)) return null;
+    // And as the JSON they are sent as, where a key stands beside its value. Every value was
+    // read from its descriptor above, so writing it out calls nothing of the caller's.
+    for (const value of [option.tool, option.arguments, option.input]) {
+      if (value === undefined) continue;
+      let json;
+      try {
+        json = JSON.stringify(value);
+      } catch {
+        return null;
+      }
+      if (typeof json !== "string" || scrubText(json) !== json) return null;
+    }
+  }
+  const hasChange = [...MANIFEST_KEYS, ...DIFF_KEYS].some((key) => option[key] !== undefined);
+  if (hasChange && (hasCommand || hasTool)) return null;
+
   const explicitTarget = plain(option.target) ? targetOf(option.target) : null;
   const explicit = hypothesisText(option.hypothesis);
-  const hasCommand = typeof option.command === "string" || Array.isArray(option.command);
-  // A fingerprint the caller worked out itself, for an option it names by its hypothesis.
-  const givenChange = typeof option.change_sha256 === "string" && SHA256_HEX.test(option.change_sha256) ? option.change_sha256 : "";
+  if (hasChange) {
+    // A change that is said to be of a Secret is not kept, whatever its text shows.
+    if (SECRET_TARGET.test(String(option.target?.kind ?? "").trim())) return null;
+    const change = changeOf(option, explicitTarget, explicit !== "");
+    if (!change) return null;
+    // A fingerprint the caller gives beside the text must be the one the text has.
+    if (option.change_sha256 !== undefined && option.change_sha256 !== change.changeSha256) return null;
+    const { manifest, changeSha256 } = change;
+    const target = explicitTarget ?? (manifest ? targetOf({ kind: manifest.kind, namespace: manifest.namespace, resource: manifest.name }) : null);
+    if (explicit) return { hypothesis: explicit, key: canonicalHypothesisKey(explicit), verb: "", target, bare: false, changeSha256 };
+    const operation = typeof option.operation === "string" && /^[a-z][a-z-]{0,31}$/.test(option.operation) ? option.operation : change.operation;
+    const hypothesis = hypothesisText(`gitops ${operation} ${manifest.kind}${part(manifest.name) ? `/${manifest.name}` : ""}`);
+    return hypothesis ? { hypothesis, key: canonicalHypothesisKey(hypothesis), verb: operation, target, changeSha256 } : null;
+  }
   if (explicit) {
+    // A fingerprint the caller worked out itself, for an option it names by its hypothesis.
+    const givenChange = typeof option.change_sha256 === "string" && SHA256_HEX.test(option.change_sha256) ? option.change_sha256 : "";
     const read = hasCommand ? readCommand(option.command) : null;
     return { hypothesis: explicit, key: canonicalHypothesisKey(explicit), verb: read?.verb ?? "", target: explicitTarget ?? read?.target ?? null, bare: isBareCommand(explicit), ...(givenChange ? { changeSha256: givenChange } : {}) };
   }
@@ -380,21 +486,6 @@ export function describeOption(option) {
     // A command too long to keep is named by its tool, its verb and what it is about.
     const short = hypothesisText([read.tool, read.verb, target?.kind && target?.resource ? `${target.kind}/${target.resource}` : (target?.resource ?? "")].filter(Boolean).join(" "));
     return { hypothesis: short && read.tool && read.verb && target?.resource ? short : "", key, verb: read.verb, target, bare };
-  }
-  // The manifest that is read, and the text its fingerprint is made from: the manifest itself,
-  // or the new file of a diff, so a diff and the manifest it leads to have one fingerprint.
-  const whole = [option.manifest, option.proposed, option.manifest_yaml].find((text) => readManifest(text));
-  const manifest = whole !== undefined ? readManifest(whole) : readDiff(option.diff);
-  if (manifest) {
-    // A manifest or a diff that holds a credential or a Secret gets no candidate at all, as a
-    // command with a credential gets none: nothing of it is kept, not even a hash.
-    if (!(whole !== undefined ? changeIsClean(whole) : changeIsClean(option.diff, true))) return null;
-    const changeSha256 = hashOptionChange(whole !== undefined ? whole : diffAfter(option.diff));
-    if (!changeSha256) return null;
-    const operation = typeof option.operation === "string" && /^[a-z][a-z-]{0,31}$/.test(option.operation) ? option.operation : "apply";
-    const target = explicitTarget ?? targetOf({ kind: manifest.kind, namespace: manifest.namespace, resource: manifest.name });
-    const hypothesis = hypothesisText(`gitops ${operation} ${manifest.kind}${part(manifest.name) ? `/${manifest.name}` : ""}`);
-    return hypothesis ? { hypothesis, key: canonicalHypothesisKey(hypothesis), verb: operation, target, changeSha256 } : null;
   }
   const toolName = typeof option.toolName === "string" ? option.toolName : (typeof option.tool?.name === "string" ? option.tool.name : "");
   if (toolName && /^[A-Za-z][A-Za-z0-9_.:-]{0,119}$/.test(toolName)) {

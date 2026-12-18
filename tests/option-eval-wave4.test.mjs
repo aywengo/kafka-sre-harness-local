@@ -33,7 +33,7 @@ import {
 } from "../src/memory-dream.mjs";
 import { appendSessionTrace, buildTraceEntry, MAX_LINE_BYTES, OPTION_EVAL_TARGET_KINDS, OPTION_EVAL_VERBS, optionEvalSummary } from "../src/memory-traces.mjs";
 import { appendAction, appendDecision, digestOptionCalibration, readDecisions, readDigests, UNTRUSTED_MEMORY_BEGIN, UNTRUSTED_MEMORY_END, writeDigest } from "../src/memory.mjs";
-import { canonicalHypothesisKey, canonicalOption, describeOption, hashOptionChange, hashOptionHypothesis, hashOptionKind, hashOptionNamespace, hashOptionTarget, isBareCommand, optionChangeRevision, optionEvalFields, recordOptionEval } from "../src/option-eval-trace.mjs";
+import { applyUnifiedDiff, astHasSecret, canonicalHypothesisKey, canonicalOption, describeOption, diffIsClean, hashOptionChange, hashOptionPatch, manifestIsClean, parseStrictYamlDocs, hashOptionHypothesis, hashOptionKind, hashOptionNamespace, hashOptionTarget, isBareCommand, optionChangeRevision, optionEvalFields, recordOptionEval } from "../src/option-eval-trace.mjs";
 import { scrubText } from "../src/scrub.mjs";
 import { createHash } from "node:crypto";
 import { createServer } from "node:http";
@@ -279,6 +279,7 @@ test("optionEvalFields adds provenance only when there is some, and never a labe
   // A structured option gives a candidate: the command as one line, without the path of its tool
   // and without the flags that only say where it runs, and what it points at.
   const manifest = "apiVersion: kafka.strimzi.io/v1beta2\nkind: KafkaTopic\nmetadata:\n  name: orders\n  namespace: kafka\n  labels:\n    name: not-this\nspec:\n  partitions: 6\n";
+  const paymentsDiff = "--- a/topic.yaml\n+++ b/topic.yaml\n@@ -1,6 +1,6 @@\n kind: KafkaTopic\n metadata:\n   name: payments\n spec:\n-  partitions: 3\n+  partitions: 6\n";
   const entries = [
     { label: `Delete ${PROSE}`, selectable: true, option: { kind: "command", label: PROSE, command: "  /usr/local/bin/kubectl --context ctx-lab   delete pod lab-broker-0 -n kafka " }, score: score({ solvesPercent: 80, decisionIds: ["DEC-2026-001"], incidentIds: ["inc_lab.w4-01"] }) },
     { label: PROSE, selectable: true, option: { command: ["kubectl", "-n", "kafka", "rollout", "restart", "statefulset/lab-kafka"] }, score: score({ isDiagnostic: false }) },
@@ -287,7 +288,7 @@ test("optionEvalFields adds provenance only when there is some, and never a labe
     { label: PROSE, selectable: true, option: { command: "helm rollback lab-kafka 3 --namespace kafka" }, score: score() },
     { label: PROSE, selectable: true, option: { kind: "gitops-proposal", proposed: manifest, label: PROSE }, score: score() },
     { label: PROSE, selectable: true, option: { manifest, operation: "delete" }, score: score() },
-    { label: PROSE, selectable: true, option: { diff: "--- a/topic.yaml\n+++ b/topic.yaml\n@@ -1,6 +1,6 @@\n kind: KafkaTopic\n metadata:\n   name: payments\n spec:\n-  partitions: 3\n+  partitions: 6\n" }, score: score() },
+    { label: PROSE, selectable: true, option: { diff: paymentsDiff }, score: score() },
     { label: PROSE, selectable: false, option: { kind: "mcp-tool", toolName: "mcp__kafka__delete_topic", input: { topic: "orders", namespace: "kafka", note: PROSE } }, score: score({ hardBlocked: true, riskPercent: 100, solvesPercent: 0 }) },
     { label: PROSE, selectable: true, option: { hypothesis: "  restart-broker  ", target: { kind: "Pod", resource: "lab-broker-0", note: PROSE }, command: "kubectl get pods" }, score: score() },
     // No clean key: a label alone, a command the scrubber changes, a thing that is not an option.
@@ -304,10 +305,10 @@ test("optionEvalFields adds provenance only when there is some, and never a labe
     { hypothesis: "kubectl logs lab-broker-1 -n kafka --tail 50", target: { kind: "pod", namespace: "kafka", resource: "lab-broker-1" }, risk_pct: 0, solves_pct: 35, blocked: false, is_diagnostic: true },
     { hypothesis: "kafka-topics.sh --bootstrap-server lab:9092 --delete --topic orders", target: { kind: "topic", resource: "orders" }, risk_pct: 45, solves_pct: 35, blocked: false },
     { hypothesis: "helm rollback lab-kafka 3 --namespace kafka", target: { kind: "release", namespace: "kafka", resource: "lab-kafka" }, risk_pct: 45, solves_pct: 35, blocked: false },
-    // A GitOps option also holds the fingerprint of its manifest, or of the new file of its diff, and no word of either.
+    // A GitOps option also holds the fingerprint of its manifest, or of its diff when a diff is all there is, and no word of either.
     { hypothesis: "gitops apply KafkaTopic/orders", change_sha256: hashOptionChange(manifest), target: { kind: "KafkaTopic", namespace: "kafka", resource: "orders" }, risk_pct: 45, solves_pct: 35, blocked: false },
     { hypothesis: "gitops delete KafkaTopic/orders", change_sha256: hashOptionChange(manifest), target: { kind: "KafkaTopic", namespace: "kafka", resource: "orders" }, risk_pct: 45, solves_pct: 35, blocked: false },
-    { hypothesis: "gitops apply KafkaTopic/payments", change_sha256: hashOptionChange("kind: KafkaTopic\nmetadata:\n  name: payments\nspec:\n  partitions: 6\n"), target: { kind: "KafkaTopic", resource: "payments" }, risk_pct: 45, solves_pct: 35, blocked: false },
+    { hypothesis: "gitops apply KafkaTopic/payments", change_sha256: hashOptionPatch(paymentsDiff), target: { kind: "KafkaTopic", resource: "payments" }, risk_pct: 45, solves_pct: 35, blocked: false },
     { hypothesis: "tool mcp__kafka__delete_topic", target: { kind: "topic", namespace: "kafka", resource: "orders" }, risk_pct: 100, solves_pct: 0, blocked: true },
     { hypothesis: "restart-broker", target: { kind: "Pod", resource: "lab-broker-0" }, risk_pct: 45, solves_pct: 35, blocked: false },
   ]);
@@ -1651,6 +1652,9 @@ const TOPIC_B = topicManifest("  partitions: 12\n");
 const TOPIC_C = topicManifest("  partitions: 24\n");
 // The diff that leads to B, with the whole file as its context.
 const TOPIC_B_DIFF = "--- a/topics/orders.yaml\n+++ b/topics/orders.yaml\n@@ -1,7 +1,7 @@\n apiVersion: kafka.strimzi.io/v1beta2\n kind: KafkaTopic\n metadata:\n   name: orders\n   namespace: kafka\n spec:\n-  partitions: 6\n+  partitions: 12\n";
+// The file that diff starts from, and the diff that leads from A to B.
+const TOPIC_B_BASE = topicManifest("  partitions: 6\n");
+const TOPIC_A_TO_B_DIFF = "--- a/topics/orders.yaml\n+++ b/topics/orders.yaml\n@@ -1,9 +1,7 @@\n apiVersion: kafka.strimzi.io/v1beta2\n kind: KafkaTopic\n metadata:\n   name: orders\n   namespace: kafka\n spec:\n-  partitions: 6\n-  config:\n-    retention.ms: 86400000\n+  partitions: 12\n";
 const MANIFEST_WORDS = ["partitions", "retention.ms", "86400000", "apiVersion", "spec", "strimzi"];
 const scoredChange = (option, hashed, solves = 90) => optionEvalFields({ entries: [{ selectable: true, option, score: liveScore(solves) }], operator: "shown", hashCandidates: hashed }).candidates?.[0] ?? null;
 
@@ -1710,11 +1714,62 @@ test("the fingerprint of a change is of the manifest alone, the same for a diff 
   assert.match(optionChangeRevision(changeB), /^rev_[0-9a-f]{12}$/);
   for (const none of ["", changeB.toUpperCase(), changeB.slice(1), `${changeB}0`, optionChangeRevision(changeB), null, 7]) assert.equal(optionChangeRevision(none), "");
 
-  // Each way a manifest is handed over gives the same fingerprint, and a diff gives that of its new file.
-  for (const option of [{ proposed: TOPIC_B }, { manifest: TOPIC_B }, { manifest_yaml: TOPIC_B }, { diff: TOPIC_B_DIFF }, { diff: TOPIC_B_DIFF.replaceAll("\n", "\r\n") }, { manifest: TOPIC_B, operation: "delete" }]) {
+  // Each way a whole manifest is handed over gives the same fingerprint. So does a base with the diff that applies to
+  // it exactly: the file the diff leads to is known, and it is that file that is fingerprinted.
+  const patchB = hashOptionPatch(TOPIC_B_DIFF);
+  for (const option of [
+    { proposed: TOPIC_B }, { manifest: TOPIC_B }, { manifest_yaml: TOPIC_B }, { manifest: TOPIC_B, operation: "delete" },
+    { manifest: TOPIC_B, proposed: TOPIC_B.replaceAll("\n", "\r\n"), manifest_yaml: `\n${TOPIC_B}` },
+    { base: TOPIC_A, diff: TOPIC_A_TO_B_DIFF }, { base_yaml: TOPIC_A, patch: TOPIC_A_TO_B_DIFF }, { base: TOPIC_B_BASE, diff: TOPIC_B_DIFF },
+    { base: TOPIC_A.replaceAll("\n", "\r\n"), diff: TOPIC_A_TO_B_DIFF.replaceAll("\n", "\r\n") },
+    { base: TOPIC_A, base_yaml: TOPIC_A, diff: TOPIC_A_TO_B_DIFF, patch: TOPIC_A_TO_B_DIFF, proposed: TOPIC_B },
+  ]) {
     assert.equal(describeOption(option).changeSha256, changeB, Object.keys(option).join(","));
   }
   assert.equal(describeOption({ proposed: TOPIC_A }).changeSha256, changeA);
+  assert.equal(applyUnifiedDiff(TOPIC_A, TOPIC_A_TO_B_DIFF), TOPIC_B);
+  assert.equal(applyUnifiedDiff(TOPIC_B_BASE, TOPIC_B_DIFF), TOPIC_B);
+  assert.equal(applyUnifiedDiff("", `--- /dev/null\n+++ b/topics/orders.yaml\n@@ -0,0 +1,7 @@\n${TOPIC_B.replace(/^/gm, "+").replace(/\+$/, "")}`), TOPIC_B, "a new file");
+  // A diff with no base says nothing of the lines it does not show. It has a fingerprint of another kind, made from the
+  // whole diff, and it is never the fingerprint of a manifest.
+  assert.match(patchB, /^[0-9a-f]{64}$/);
+  assert.equal(patchB, createHash("sha256").update(`ksre:option-patch:v1\0${TOPIC_B_DIFF.trimEnd()}`).digest("hex"), "a prefix of its own, over the whole diff");
+  assert.notEqual(patchB, changeB);
+  assert.notEqual(patchB, hashOptionChange(TOPIC_B_DIFF));
+  for (const option of [{ diff: TOPIC_B_DIFF }, { patch: TOPIC_B_DIFF }, { diff: TOPIC_B_DIFF.replaceAll("\n", "\r\n") }, { diff: `\n${TOPIC_B_DIFF}\n\n` }, { diff: TOPIC_B_DIFF, patch: TOPIC_B_DIFF }]) {
+    assert.equal(describeOption(option).changeSha256, patchB, Object.keys(option).join(","));
+    assert.equal(describeOption(option).hypothesis, "gitops apply KafkaTopic/orders");
+  }
+  for (const other of [TOPIC_B_DIFF.replace("orders.yaml\n+++", "orders-b.yaml\n+++"), TOPIC_B_DIFF.replace("@@ -1,7 +1,7 @@", "@@ -1,7 +1,7 @@ spec"), TOPIC_B_DIFF.replace("-  partitions: 6", "-  partitions: 3"), TOPIC_A_TO_B_DIFF]) {
+    assert.match(hashOptionPatch(other), /^[0-9a-f]{64}$/);
+    assert.notEqual(hashOptionPatch(other), patchB);
+  }
+  for (const none of ["", TOPIC_B, "--- a/x.yaml\n+++ b/x.yaml\n", "--- a/x.yaml\n+++ b/x.yaml\n@@ -1,2 +1,2 @@\n kind: KafkaTopic\n spec: none\n", "@@ -1 +1 @@\n-a: 1\n+a: 2\n", `${TOPIC_B_DIFF}${TOPIC_B_DIFF}`, TOPIC_B_DIFF.replace("+  partitions", "?  partitions"), null, 7, [TOPIC_B_DIFF]]) assert.equal(hashOptionPatch(none), "", String(none).slice(0, 40));
+  // A base the diff does not apply to gives nothing, and the diff alone is not taken in its place. Nor is half a statement.
+  const failClosed = {
+    "another base": { base: TOPIC_C, diff: TOPIC_A_TO_B_DIFF },
+    "a base that differs in a line the diff removes": { base: TOPIC_A.replace("86400000", "3600000"), diff: TOPIC_A_TO_B_DIFF },
+    "a base that differs in a context line": { base: TOPIC_A.replace("namespace: kafka", "namespace: other"), diff: TOPIC_A_TO_B_DIFF },
+    "a base with a line more": { base: `${TOPIC_A}    cleanup.policy: delete\n`, diff: TOPIC_A_TO_B_DIFF },
+    "a base with no diff": { base: TOPIC_A },
+    "a base and a whole manifest, no diff": { base: TOPIC_A, proposed: TOPIC_B },
+    "a whole manifest and a diff, no base": { manifest: TOPIC_B, diff: TOPIC_B_DIFF },
+    "a base and a diff that lead elsewhere than the whole manifest": { base: TOPIC_A, diff: TOPIC_A_TO_B_DIFF, proposed: TOPIC_C },
+    "two whole manifests": { manifest: TOPIC_B, proposed: TOPIC_A },
+    "two bases": { base: TOPIC_A, base_yaml: TOPIC_B_BASE, diff: TOPIC_A_TO_B_DIFF },
+    "two diffs": { diff: TOPIC_B_DIFF, patch: TOPIC_A_TO_B_DIFF },
+    "a hunk that says the wrong count": { base: TOPIC_A, diff: TOPIC_A_TO_B_DIFF.replace("@@ -1,9 +1,7 @@", "@@ -1,8 +1,7 @@") },
+    "a hunk that starts on the wrong line": { base: TOPIC_A, diff: TOPIC_A_TO_B_DIFF.replace("@@ -1,9 +1,7 @@", "@@ -2,9 +2,7 @@") },
+    "a manifest that is not text": { manifest: { kind: "KafkaTopic" } },
+    "a diff that is not text": { diff: [TOPIC_B_DIFF] },
+    "a base that is not text": { base: 7, diff: TOPIC_A_TO_B_DIFF },
+  };
+  for (const [name, option] of Object.entries(failClosed)) {
+    assert.equal(describeOption(option), null, name);
+    assert.equal(canonicalOption(option), null, name);
+    for (const hashed of [false, true]) assert.equal(scoredChange(option, hashed), null, `${name} (${hashed ? "hashed" : "plain text"})`);
+  }
+  for (const [base, diff] of [[TOPIC_C, TOPIC_A_TO_B_DIFF], [TOPIC_A, TOPIC_B_DIFF.replace("@@ -1,7 +1,7 @@", "@@ -1,6 +1,6 @@")], [TOPIC_A, TOPIC_B], [TOPIC_A, ""], [null, TOPIC_A_TO_B_DIFF]]) assert.equal(applyUnifiedDiff(base, diff), "");
   // A caller that names the option itself may hand over a fingerprint it worked out. One that is not a fingerprint is left out.
   assert.equal(describeOption({ hypothesis: "gitops apply KafkaTopic/orders", target: { resource: "orders" }, change_sha256: changeB }).changeSha256, changeB);
   for (const bad of [changeB.toUpperCase(), changeB.slice(1), TOPIC_B, 7]) assert.equal(Object.hasOwn(describeOption({ hypothesis: "gitops apply KafkaTopic/orders", change_sha256: bad }), "changeSha256"), false);
@@ -1722,7 +1777,8 @@ test("the fingerprint of a change is of the manifest alone, the same for a diff 
   for (const option of [{ command: DELETE_0 }, { command: DELETE_0, change_sha256: changeB }, { toolName: "mcp__kafka__delete_pod", input: { pod: "lab-broker-0" } }]) assert.equal(Object.hasOwn(describeOption(option), "changeSha256"), false);
   for (const hashed of [false, true]) {
     assert.equal(scoredChange({ proposed: TOPIC_B }, hashed).change_sha256, changeB);
-    assert.equal(scoredChange({ diff: TOPIC_B_DIFF }, hashed).change_sha256, changeB);
+    assert.equal(scoredChange({ diff: TOPIC_B_DIFF }, hashed).change_sha256, patchB);
+    assert.equal(scoredChange({ base: TOPIC_A, diff: TOPIC_A_TO_B_DIFF }, hashed).change_sha256, changeB);
     assert.equal(Object.hasOwn(scoredChange({ command: DELETE_0 }, hashed), "change_sha256"), false);
   }
 
@@ -1766,12 +1822,12 @@ test("the fingerprint of a change is of the manifest alone, the same for a diff 
     assert.deepEqual([afterDirty.traces.length, afterDirty.actions.length], [1, 1]);
     for (const leak of [...MANIFEST_WORDS, "change_sha256", "candidates", GH_TOKEN, "Secret", "twelve", "stringData"]) assert.equal(afterDirty.text.includes(leak), false, `${leak} (${hashed ? "hashed" : "plain text"})`);
 
-    const clean = fieldsOf([{ proposed: TOPIC_A }, { proposed: TOPIC_B }, { diff: TOPIC_B_DIFF }, ...Object.values(unsafe)]);
-    assert.deepEqual(clean.candidates.map((item) => item.change_sha256), [changeA, changeB, changeB]);
+    const clean = fieldsOf([{ proposed: TOPIC_A }, { proposed: TOPIC_B }, { diff: TOPIC_B_DIFF }, { base: TOPIC_A, diff: TOPIC_A_TO_B_DIFF }, ...Object.values(unsafe), ...Object.values(failClosed)]);
+    assert.deepEqual(clean.candidates.map((item) => item.change_sha256), [changeA, changeB, patchB, changeB]);
     assert.deepEqual(await evaluation(dir, clean, { when: "2026-12-08T10:05:00Z", incidentId: INCIDENT }), { trace: true, action: true });
     const lines = await optionEvalLines(dir);
     assert.deepEqual([lines.traces.length, lines.actions.length], [2, 2]);
-    for (const row of [lines.traces[1], lines.actions[1]]) assert.deepEqual(row.option_eval.candidates.map((item) => item.change_sha256), [changeA, changeB, changeB]);
+    for (const row of [lines.traces[1], lines.actions[1]]) assert.deepEqual(row.option_eval.candidates.map((item) => item.change_sha256), [changeA, changeB, patchB, changeB]);
     for (const leak of [...MANIFEST_WORDS, GH_TOKEN, "Secret", "twelve", "stringData", PROSE]) assert.equal(lines.text.includes(leak), false, `${leak} (${hashed ? "hashed" : "plain text"})`);
     if (hashed) for (const leak of ["orders", "KafkaTopic", "\"kafka\"", "gitops"]) assert.equal(lines.text.includes(leak), false, leak);
   }
@@ -1803,10 +1859,13 @@ test("two manifests for one resource are two changes: a ref that names no revisi
     const two = [[a, b]];
     const is = (fields, want, label, evaluations = two) => assert.deepEqual(judged(evaluations, fields), want, `${label} (${mode})`);
 
-    // 1. One action on one target, and two changes. The diff that leads to B is B.
+    // 1. One action on one target, and two changes. A base and the diff that leads from it to B is B. The diff alone is not.
     const without = ({ change_sha256: _change, ...rest }) => rest;
     assert.deepEqual(without(a), without(b), mode);
-    assert.deepEqual([a.change_sha256, b.change_sha256, scoredChange({ diff: TOPIC_B_DIFF }, hashed).change_sha256], [changeA, changeB, changeB], mode);
+    const applied = scoredChange({ base: TOPIC_A, diff: TOPIC_A_TO_B_DIFF }, hashed);
+    const alone = scoredChange({ diff: TOPIC_B_DIFF }, hashed);
+    assert.deepEqual([a.change_sha256, b.change_sha256, applied.change_sha256, alone.change_sha256], [changeA, changeB, changeB, hashOptionPatch(TOPIC_B_DIFF)], mode);
+    assert.deepEqual([without(applied), without(alone)], [without(b), without(b)], mode);
     if (hashed) assert.deepEqual([a.hypothesis_sha256, a.target_sha256, a.target_namespace_sha256, a.target_kind], [hashOptionHypothesis(GENERIC), hashOptionTarget("orders"), hashOptionNamespace("kafka"), "kafkatopic"]);
     else assert.deepEqual([a.hypothesis, a.target], [GENERIC, { kind: "KafkaTopic", namespace: "kafka", resource: "orders" }]);
 
@@ -1874,7 +1933,12 @@ test("two manifests for one resource are two changes: a ref that names no revisi
 
     // 7. The same manifest scored twice is one change: a generic ref is about it.
     is({ gitops_refs: [GENERIC] }, [["resolved"], ["resolved"]], "B twice, in two evaluations", [[b], [scoredChange({ proposed: TOPIC_B }, hashed)]]);
-    is({ gitops_refs: [GENERIC] }, [["resolved", "resolved"]], "B and the diff that leads to B", [[b, scoredChange({ diff: TOPIC_B_DIFF }, hashed)]]);
+    is({ gitops_refs: [GENERIC] }, [["resolved", "resolved"]], "B, and a base with the diff that leads to B", [[b, applied]]);
+    // A diff alone is another change than the manifest it may lead to: nothing says what the rest of its file is.
+    is({ gitops_refs: [GENERIC] }, [["unknown", "unknown"]], "B and a diff alone", [[b, alone]]);
+    is({ gitops_refs: [`${GENERIC} ${revB}`] }, [["resolved", "unknown"]], "B and a diff alone, B's revision", [[b, alone]]);
+    is({ gitops_refs: [`${GENERIC} ${optionChangeRevision(alone.change_sha256)}`] }, [["unknown", "resolved"]], "B and a diff alone, the diff's revision", [[b, alone]]);
+    is({ gitops_refs: [GENERIC] }, [["resolved"]], "a diff alone", [[alone]]);
     is({ gitops_refs: [GENERIC] }, [["resolved"]], "B alone", [[b]]);
     is({ gitops_refs: [`${GENERIC} ${revB}`] }, [["resolved"]], "B alone, by its revision", [[b]]);
     is({ ruled_out: [`${GENERIC} did not clear lag`] }, [["ruled_out"], ["ruled_out"]], "B twice, ruled out", [[b], [scoredChange({ proposed: TOPIC_B }, hashed)]]);
@@ -1961,6 +2025,588 @@ test("two manifests for one resource are two changes: a ref that names no revisi
     }
   } finally {
     await pass.close();
+  }
+});
+
+test("two diffs with no base are two changes when they differ in a removed line, in where a hunk is, or in the file they name, whatever the lines that stay", async () => {
+  const GENERIC = "gitops apply KafkaTopic/orders";
+  const target = { kind: "KafkaTopic", namespace: "kafka", resource: "orders" };
+  const header = (file = "orders") => `--- a/topics/${file}.yaml\n+++ b/topics/${file}.yaml\n`;
+  const pairs = {
+    // The lines that stay are the same two, and nothing is added: only the removed line tells them apart.
+    "another removed line": [
+      `${header()}@@ -8,3 +8,2 @@\n   config:\n-    retention.ms: 86400000\n     cleanup.policy: delete\n`,
+      `${header()}@@ -8,3 +8,2 @@\n   config:\n-    max.message.bytes: 1048576\n     cleanup.policy: delete\n`,
+    ],
+    // The same line removed between the same lines, at two places of the file.
+    "another place": [
+      `${header()}@@ -10,4 +10,3 @@\n   config:\n-    retention.ms: 86400000\n     cleanup.policy: delete\n     segment.bytes: 1073741824\n`,
+      `${header()}@@ -24,4 +24,3 @@\n   config:\n-    retention.ms: 86400000\n     cleanup.policy: delete\n     segment.bytes: 1073741824\n`,
+    ],
+    // The same hunk, of two files.
+    "another file": [
+      `${header("orders-a")}@@ -10,4 +10,3 @@\n   config:\n-    retention.ms: 86400000\n     cleanup.policy: delete\n     segment.bytes: 1073741824\n`,
+      `${header("orders-b")}@@ -10,4 +10,3 @@\n   config:\n-    retention.ms: 86400000\n     cleanup.policy: delete\n     segment.bytes: 1073741824\n`,
+    ],
+  };
+  const words = [...MANIFEST_WORDS, "cleanup.policy", "max.message.bytes", "1048576", "segment.bytes", "orders-a", "topics/", "@@"];
+  for (const [name, [first, second]] of Object.entries(pairs)) {
+    const [changeFirst, changeSecond] = [first, second].map((diff) => hashOptionPatch(diff));
+    for (const change of [changeFirst, changeSecond]) assert.match(change, /^[0-9a-f]{64}$/, name);
+    assert.notEqual(changeFirst, changeSecond, name);
+    // Nothing is added and the lines that stay are the same: a fingerprint of the new lines alone would be one.
+    const stays = (diff) => diff.split("\n").filter((line) => line.startsWith(" ")).join("\n");
+    assert.equal(stays(first), stays(second), name);
+    assert.equal([first, second].some((diff) => /^\+(?!\+\+ )/m.test(diff)), false, name);
+    const [revFirst, revSecond] = [changeFirst, changeSecond].map((change) => optionChangeRevision(change));
+    for (const hashed of [false, true]) {
+      const mode = `${name}, ${hashed ? "hashed" : "plain text"}`;
+      const fields = optionEvalFields({ entries: [first, second].map((diff) => ({ label: PROSE, selectable: true, option: { diff, target }, score: liveScore(90) })), operator: "shown", hashCandidates: hashed });
+      assert.deepEqual(fields.candidates.map((item) => item.change_sha256), [changeFirst, changeSecond], mode);
+      const { change_sha256: _one, ...one } = fields.candidates[0];
+      const { change_sha256: _two, ...two } = fields.candidates[1];
+      assert.deepEqual(one, two, `one action on one target (${mode})`);
+      if (!hashed) assert.deepEqual([one.hypothesis, one.target], [GENERIC, target], mode);
+      const onDisk = async (label, episodeFields) => {
+        const dir = path.join(await tempDir(`patch-${name.replaceAll(" ", "-")}-${label}-${hashed ? "hashed" : "plain"}`), "memory");
+        await episode(dir, { root_cause: "The topic kept more than its disk could hold.", resources: ["kafka/KafkaTopic/orders"], finding_keys: [], ruled_out: [], verified_checks: [], ...episodeFields });
+        assert.deepEqual(await evaluation(dir, fields, { incidentId: INCIDENT }), { trace: true, action: true });
+        const lines = await optionEvalLines(dir);
+        for (const row of [lines.traces[0], lines.actions[0]]) assert.deepEqual(row.option_eval.candidates.map((item) => item.change_sha256), [changeFirst, changeSecond], mode);
+        for (const leak of words) assert.equal(lines.text.includes(leak), false, `${leak} (${label}, ${mode})`);
+        const sources = await sourcesOf(dir);
+        return { outcomes: optionEvalOutcomes(sources).map((item) => item.outcomes), found: calibrateOptionEvals(sources).totals.outcomes, staged: dreamCandidates(sources).filter((item) => item.kind === "decision-alternatives") };
+      };
+      // A line that names no revision is about neither.
+      const generic = await onDisk("generic", { gitops_refs: [GENERIC], ruled_out: [`${GENERIC} did not clear the disk`] });
+      assert.deepEqual([generic.outcomes, generic.found.matched, generic.found.resolved, generic.found.ruledOut, generic.staged.length], [[["unknown", "unknown"]], 0, 0, 0, 0], mode);
+      // A line that names one is about that one alone.
+      const named = await onDisk("named", { ruled_out: [`${GENERIC} ${revFirst} did not clear the disk`], gitops_refs: [`${GENERIC} ${revSecond}`] });
+      assert.deepEqual([named.outcomes, named.found.matched, named.found.resolved, named.found.ruledOut, named.staged.length], [[["ruled_out", "resolved"]], 2, 1, 1, 1], mode);
+      assert.equal(named.staged[0].payload.alternative.startsWith(`${GENERIC} ${revFirst} [${INCIDENT}]`), true, mode);
+      assert.equal(JSON.stringify(named.staged).includes(revSecond), false, mode);
+      const other = await onDisk("named-other", { ruled_out: [`${GENERIC} ${revSecond} did not clear the disk`], gitops_refs: [`${GENERIC} ${revFirst}`] });
+      assert.deepEqual([other.outcomes, other.staged.length], [[["resolved", "ruled_out"]], 1], mode);
+    }
+  }
+});
+
+test("a manifest is read as YAML before it is fingerprinted: a Secret written any way YAML allows, and YAML that is not read, leave no candidate and no fingerprint, on every field and beside any other", async () => {
+  const [changeA, changeB] = [TOPIC_A, TOPIC_B].map((text) => hashOptionChange(text));
+  const list = (items) => `apiVersion: v1\nkind: List\nmetadata:\n  name: orders\n${items}`;
+  // A Secret inside a List, each written another way. All of it is YAML, and all of it parses.
+  const hidden = {
+    "a quoted key and a quoted value": list("items:\n  - apiVersion: v1\n    \"kind\": \"Secret\"\n    metadata:\n      name: inner\n"),
+    "single quotes": list("items:\n  - apiVersion: v1\n    'kind': 'Secret'\n    metadata:\n      name: inner\n"),
+    "a quoted key that starts the item": list("items:\n  - \"kind\": \"Secret\"\n    apiVersion: v1\n"),
+    "escapes in the key and the value": list("items:\n  - \"k\\u0069nd\": \"S\\x65cret\"\n    apiVersion: v1\n"),
+    "a flow mapping as the item": list("items:\n  - { kind: Secret, apiVersion: v1, metadata: { name: s } }\n"),
+    "a flow mapping over two lines": list("items:\n  - { \"kind\":\n      \"Secret\" }\n"),
+    "a flow sequence of a flow mapping": list("items: [{\"kind\":\"Secret\"}]\n"),
+    "JSON": JSON.stringify({ apiVersion: "v1", kind: "List", metadata: { name: "orders" }, items: [{ apiVersion: "v1", kind: "Secret", metadata: { name: "inner" }, stringData: { partitions: "twelve" } }] }),
+    "JSON over several lines": JSON.stringify({ apiVersion: "v1", kind: "List", items: [{ kind: "Secret", metadata: { name: "inner" } }] }, null, 2),
+    "an item that is not indented": list("items:\n- \"kind\": \"Secret\"\n  apiVersion: v1\n"),
+    "an item inside an item": list("items:\n  - apiVersion: v1\n    kind: List\n    items:\n      - - 'kind': \"Secret\"\n"),
+    "a SecretList": "apiVersion: v1\nkind: SecretList\nmetadata:\n  name: orders\nitems: []\n",
+    "a secretlist in other letters": list("items:\n  - \"Kind\": 'SECRETLIST'\n"),
+    "a Secret with a line break after it": list("items:\n  - kind: \"Secret\\n\"\n"),
+    "a Secret as the second document, quoted":`${TOPIC_B}---\n"kind": 'Secret'\nmetadata: { name: inner }\n`,
+  };
+  // YAML this module does not read. What it cannot read it does not fingerprint.
+  const unread = {
+    "an anchor and an alias": `${TOPIC_B}first: &a\n  kind: KafkaTopic\nsecond: *a\n`,
+    "a merge key": `${TOPIC_B}extra:\n  <<: { kind: KafkaTopic }\n`,
+    "a tag on the kind": TOPIC_B.replace("kind: KafkaTopic", "kind: !!str Secret"),
+    "a tag of its own": TOPIC_B.replace("spec:\n", "spec: !tag\n"),
+    "a directive": `%YAML 1.2\n---\n${TOPIC_B}`,
+    "a complex key": `${TOPIC_B}? kind\n: Secret\n`,
+    "a block scalar as the kind": TOPIC_B.replace("kind: KafkaTopic", "kind: |-\n  Secret"),
+    "a folded scalar as the kind": list("items:\n  - kind: >\n      Secret\n"),
+    "a kind with no value": list("items:\n  - kind:\n    apiVersion: v1\n"),
+    "a kind that is a list": list("items:\n  - kind: [Secret]\n"),
+    "a kind that is a mapping": list("items:\n  - kind: { name: Secret }\n"),
+    "a kind that is two words": list("items:\n  - kind: \"not a kind\"\n"),    "a tab in the indentation": TOPIC_B.replace("  name: orders", "\tname: orders"),
+    "a brace that is not closed": `${TOPIC_B}extra: { kind: KafkaTopic\n`,
+    "a quote that is not closed": `${TOPIC_B}extra: "kind\n`,
+    "an escape that is not one": `${TOPIC_B}extra: "\\q"\n`,
+    "a flow sequence that holds a key": list("items: [ kind: Secret ]\n"),
+    "a key given twice": TOPIC_B.replace("kind: KafkaTopic\n", "kind: KafkaTopic\nkind: Secret\n"),
+  };
+  for (const [name, text] of Object.entries(hidden)) {
+    const docs = parseStrictYamlDocs(text);
+    assert.notEqual(docs, null, `${name} is read`);
+    assert.equal(astHasSecret(docs), true, name);
+  }
+  for (const [name, text] of Object.entries(unread)) assert.equal(parseStrictYamlDocs(text), null, name);
+  const dirty = { ...hidden, ...unread };
+  const diffOf = (lines, mark = "+") => `--- a/topics/orders.yaml\n+++ b/topics/orders.yaml\n@@ -1,1 +1,${mark === "+" ? lines.length + 1 : 1} @@\n apiVersion: v1\n${lines.map((line) => `${mark}${line}`).join("\n")}\n`;
+  // A diff shows pieces of a file. Each piece is read line by line, on the side that is removed too.
+  const dirtyDiffs = {
+    "a diff that adds a quoted Secret": diffOf(["\"kind\": \"Secret\""]),
+    "a diff that removes a quoted Secret": diffOf(["'kind': 'Secret'"], "-"),
+    "a diff that adds a flow Secret": diffOf(["items:", "  - { kind: Secret, apiVersion: v1 }"]),
+    "a diff that adds a flow Secret over two lines": diffOf(["items: [{ \"kind\":", "  \"Secret\" }]"]),
+    "a diff that adds an escaped Secret": diffOf(["  - \"k\\u0069nd\": \"S\\x65cret\""]),
+    "a diff that adds a SecretList": diffOf(["kind: SecretList"]),
+    "a diff that adds a kind with no value": diffOf(["kind:", "  Secret"]),
+    "a diff that adds a block scalar kind": diffOf(["kind: |-", "  Secret"]),
+    "a diff that adds a tag": diffOf(["kind: !!str Secret"]),
+    "a diff that adds an alias": diffOf(["spec: *a"]),
+    "a diff that adds a merge key": diffOf(["<<: { a: b }"]),
+    "a diff that adds a tab": diffOf(["\tkind: KafkaTopic"]),
+    "a diff with a token": diffOf([`token: ${GH_TOKEN}`]),
+    "a diff of two files": `${TOPIC_B_DIFF}${TOPIC_B_DIFF}`,
+  };
+  for (const [name, text] of Object.entries(dirty)) {
+    assert.equal(manifestIsClean(text), false, name);
+    assert.equal(hashOptionChange(text), "", name);
+  }
+  for (const [name, text] of Object.entries(dirtyDiffs)) {
+    assert.equal(diffIsClean(text), false, name);
+    assert.equal(hashOptionPatch(text), "", name);
+    assert.equal(applyUnifiedDiff("apiVersion: v1\n", text), "", name);
+  }
+  // What is clean stays clean: other kinds, the same YAML with no Secret in it, and the diffs above.
+  // A cluster as Strimzi writes one: comments, quoted values, lists of mappings, a list that is not indented, dotted
+  // keys, numbers, a flow list, a block scalar, a secretName, and a second document.
+  const cluster = [
+    "# The lab cluster.",
+    "---",
+    "apiVersion: kafka.strimzi.io/v1beta2",
+    "kind: Kafka",
+    "metadata:",
+    "  name: lab-kafka",
+    "  namespace: kafka",
+    "  labels: {app.kubernetes.io/part-of: lab, tier: \"data\"}",
+    "  annotations:",
+    "    strimzi.io/node-pools: enabled   # with pools",
+    "    strimzi.io/kraft: 'enabled'",
+    "spec:",
+    "  kafka:",
+    "    version: 3.9.0",
+    "    metadataVersion: \"3.9-IV0\"",
+    "    listeners:",
+    "    - name: plain",
+    "      port: 9092",
+    "      type: internal",
+    "      tls: false",
+    "    - name: tls",
+    "      port: 9093",
+    "      type: internal",
+    "      tls: true",
+    "      authentication:",
+    "        type: tls",
+    "      configuration:",
+    "        brokerCertChainAndKey:",
+    "          secretName: lab-kafka-tls",
+    "          certificate: tls.crt",
+    "    config:",
+    "      offsets.topic.replication.factor: 3",
+    "      min.insync.replicas: 2",
+    "      log.retention.hours: 168",
+    "      auto.create.topics.enable: \"false\"",
+    "    resources:",
+    "      requests: { cpu: 500m, memory: 2Gi }",
+    "      limits:",
+    "        memory: 2Gi",
+    "    jvmOptions:",
+    "      -Xms: 1024m",
+    "      -Xmx: 1024m",
+    "    template:",
+    "      pod:",
+    "        tolerations: []",
+    "        affinity: {}",
+    "    logging:",
+    "      type: inline",
+    "      loggers:",
+    "        kafka.root.logger.level: INFO",
+    "    metricsConfig:",
+    "      type: jmxPrometheusExporter",
+    "      valueFrom:",
+    "        configMapKeyRef:",
+    "          name: kafka-metrics",
+    "          key: kafka-metrics-config.yml",
+    "  entityOperator:",
+    "    topicOperator: {}",
+    "    userOperator: {}",
+    "---",
+    "apiVersion: v1",
+    "kind: ConfigMap",
+    "metadata:",
+    "  name: kafka-metrics",
+    "  namespace: kafka",
+    "data:",
+    "  kafka-metrics-config.yml: |",
+    "    lowercaseOutputName: true",
+    "    rules:",
+    "    - pattern: kafka.server<type=(.+), name=(.+)><>Value",
+    "      name: kafka_server_$1_$2",
+    "",
+    "  note: >-",
+    "    Two lines",
+    "    folded into one.",
+    "",
+  ].join("\n");
+  assert.deepEqual(describeOption({ proposed: cluster })?.target, { kind: "Kafka", namespace: "kafka", resource: "lab-kafka" });
+  assert.equal(parseStrictYamlDocs(cluster).length, 2);
+  const cleanTexts = {
+    "a cluster": cluster,
+    "a topic": TOPIC_B,
+    "a flow mapping": list("items:\n  - { kind: KafkaTopic, apiVersion: v1, metadata: { name: s } }\n"),
+    "quoted keys": list("items:\n  - \"kind\": \"KafkaUser\"\n    'apiVersion': 'v1'\n"),
+    "JSON": JSON.stringify({ apiVersion: "v1", kind: "List", items: [{ kind: "ConfigMap", data: { note: "kind: Secret is only a word here" } }] }),
+    "a block scalar that only says Secret": `${TOPIC_B}notes: |\n  kind: Secret\n  this is text\n`,
+    "a value that only says Secret": `${TOPIC_B}about: Secret\nsecretName: orders-tls\n`,
+    "a comment that says Secret": `${TOPIC_B}# kind: Secret\n`,
+    "a SecretStore": TOPIC_B.replace("KafkaTopic", "SecretStore"),
+    "a SealedSecret in a list": list("items:\n  - kind: SealedSecret\n  - 'kind': \"ExternalSecret\"\n"),
+  };
+  for (const [name, text] of Object.entries(cleanTexts)) {
+    assert.equal(manifestIsClean(text), true, name);
+    assert.match(hashOptionChange(text), /^[0-9a-f]{64}$/, name);
+  }
+  for (const diff of [TOPIC_B_DIFF, TOPIC_A_TO_B_DIFF, diffOf(["kind: SealedSecret"]), diffOf(["notes: Secret"]), diffOf(["items: [{ \"kind\": \"KafkaTopic\" }]"])]) assert.equal(diffIsClean(diff), true, diff);
+
+  // Every field is screened, whichever one the answer would be built from, and no getter is called.
+  const flowSecret = hidden["a flow mapping as the item"];
+  const quotedSecret = hidden["a quoted key and a quoted value"];
+  const secretDiff = dirtyDiffs["a diff that adds a quoted Secret"];
+  const kindless = "--- a/topics/orders.yaml\n+++ b/topics/orders.yaml\n@@ -8,3 +8,2 @@\n   config:\n-    retention.ms: 86400000\n     cleanup.policy: delete\n";
+  const newFile = `--- /dev/null\n+++ b/topics/orders.yaml\n@@ -0,0 +1,7 @@\n${TOPIC_B.replace(/^/gm, "+").replace(/\+$/, "")}`;
+  let called = 0;
+  const getter = (key, value, extra = {}) => Object.defineProperty({ ...extra }, key, { enumerable: true, get() { called += 1; return value; } });
+  const refused = {
+    ...Object.fromEntries(Object.entries(dirty).flatMap(([name, text]) => [
+      [`${name}, as proposed`, { proposed: text }],
+      [`${name}, as manifest`, { manifest: text }],
+      [`${name}, as manifest_yaml`, { manifest_yaml: text }],
+      [`${name}, as the base of a clean diff`, { base: text, diff: TOPIC_B_DIFF }],
+      [`${name}, beside a clean manifest`, { manifest: TOPIC_B, proposed: text }],
+      [`${name}, beside a command`, { command: DELETE_0, manifest: text }],
+      [`${name}, beside a hypothesis`, { hypothesis: "gitops apply KafkaTopic/orders", target: { resource: "orders" }, proposed: text }],
+    ])),
+    ...Object.fromEntries(Object.entries(dirtyDiffs).flatMap(([name, text]) => [
+      [name, { diff: text }],
+      [`${name}, as patch`, { patch: text }],
+      [`${name}, on a clean base`, { base: TOPIC_B_BASE, diff: text }],
+      [`${name}, beside a command`, { command: DELETE_0, diff: text }],
+      [`${name}, beside a clean manifest`, { manifest: TOPIC_B, diff: text }],
+    ])),
+    "a command beside a List with a flow Secret": { command: DELETE_0, manifest: flowSecret },
+    "a command beside a quoted Secret": { command: DELETE_0, proposed: quotedSecret },
+    "a command beside a diff of a Secret": { command: DELETE_0, diff: secretDiff },
+    "a hypothesis and a fingerprint beside a Secret": { hypothesis: "gitops apply KafkaTopic/orders", target: { kind: "KafkaTopic", namespace: "kafka", resource: "orders" }, proposed: flowSecret, change_sha256: changeB },
+    "a tool call beside a Secret": { toolName: "mcp__kafka__describe_topic", input: { topic: "orders" }, manifest_yaml: quotedSecret },
+    "a clean manifest beside a Secret": { manifest: TOPIC_B, proposed: quotedSecret },
+    "a clean manifest beside a diff of a Secret": { manifest: TOPIC_B, diff: secretDiff },
+    "two clean manifests that differ": { manifest: TOPIC_B, proposed: TOPIC_A },
+    // It cannot be a command and a change at once, and it is not for this module to pick.
+    "a command beside a clean manifest": { command: DELETE_0, manifest: TOPIC_B },
+    "a command beside a clean diff": { command: DELETE_0, diff: TOPIC_B_DIFF },
+    "a command beside a clean base": { command: DELETE_0, base: TOPIC_A },
+    "a tool call beside a clean manifest": { toolName: "mcp__kafka__describe_topic", input: { topic: "orders" }, manifest: TOPIC_B },
+    "a tool beside a clean diff": { tool: { name: "mcp__kafka__describe_topic", arguments: { topic: "orders" } }, diff: TOPIC_B_DIFF },
+    // A hypothesis beside a change keeps the fingerprint of that change, and no other.
+    "a hypothesis, a clean manifest, and the fingerprint of another": { hypothesis: "gitops apply KafkaTopic/orders", proposed: TOPIC_B, change_sha256: changeA },
+    "a hypothesis, a clean manifest, and a fingerprint that is not one": { hypothesis: "gitops apply KafkaTopic/orders", proposed: TOPIC_B, change_sha256: "abc" },
+    "a hypothesis and two manifests that differ": { hypothesis: "gitops apply KafkaTopic/orders", manifest: TOPIC_B, proposed: TOPIC_A },
+    // Text the scrubber would change, in any field, beside any other.
+    "a command with a token beside a hypothesis": { hypothesis: "restart-broker", command: `kubectl get pods --token=${GH_TOKEN}` },
+    "a command that is not one beside a hypothesis": { hypothesis: "restart-broker", command: 7 },
+    "a hypothesis with a token beside a command": { hypothesis: `use ${GH_TOKEN}`, command: DELETE_0 },
+    "a hypothesis that is not text": { hypothesis: ["gitops apply KafkaTopic/orders"], command: DELETE_0 },
+    "a tool argument with a token": { toolName: "mcp__kafka__describe_topic", input: { topic: "orders", auth: GH_TOKEN } },
+    "a tool argument with a token, nested": { tool: { name: "mcp__kafka__describe_topic", arguments: { topic: "orders", headers: [{ authorization: `Bearer ${GH_TOKEN}` }] } } },
+    "a tool argument with a token beside a hypothesis": { hypothesis: "describe orders", arguments: { key: GH_TOKEN } },
+    // A key beside its value, as the arguments are sent: neither word alone is a credential.
+    "a tool argument that is a password": { toolName: "mcp__kafka__describe_topic", input: { topic: "orders", password: "hunter2hunter2" } },
+    "a tool argument that is a password, nested": { tool: { name: "mcp__kafka__describe_topic", arguments: { topic: "orders", auth: { password: "hunter2hunter2" } } } },
+    "a tool argument that cannot be written out": { toolName: "mcp__kafka__describe_topic", input: { topic: "orders", partitions: 12n } },
+    // A diff that shows no kind, said to be of a Secret, or said to be of nothing.
+    "a diff said to be of a Secret": { diff: kindless, target: { kind: "Secret", namespace: "kafka", resource: "orders" } },
+    "a diff said to be of a SecretList": { diff: kindless, target: { kind: "secretlist", resource: "orders" } },
+    "a manifest said to be of a Secret": { proposed: TOPIC_B, target: { kind: " Secret ", resource: "orders" } },
+    "a diff that shows no kind, of no named kind": { diff: kindless, target: { resource: "orders" } },
+    "a diff that shows no kind": { diff: kindless },
+    "an empty base and a diff of a file that is there": { base: "", diff: TOPIC_B_DIFF },
+    "an empty manifest": { proposed: "" },
+    "an empty manifest beside a clean one": { manifest: TOPIC_B, proposed: "" },
+    // Getters: refused from the descriptor, and never called.
+    "a getter for manifest": getter("manifest", flowSecret),
+    "a getter for manifest that would be clean": getter("manifest", TOPIC_B),
+    "a getter for diff": getter("diff", secretDiff, { command: DELETE_0 }),
+    "a getter for proposed beside a command": getter("proposed", quotedSecret, { command: DELETE_0 }),
+    "a getter for command": getter("command", DELETE_0),
+    "a getter in a target": { proposed: TOPIC_B, target: getter("resource", "orders", { kind: "KafkaTopic" }) },
+    "a getter in tool arguments": { toolName: "mcp__kafka__describe_topic", input: getter("topic", "orders") },
+    "a symbol key": { proposed: TOPIC_B, [Symbol("manifest")]: flowSecret },
+    "an option of another class": Object.assign(Object.create({ proposed: TOPIC_B }), { command: DELETE_0, manifest: flowSecret }),
+  };
+  for (const [name, option] of Object.entries(refused)) {
+    assert.equal(describeOption(option), null, name);
+    assert.equal(canonicalOption(option), null, name);
+    for (const hashed of [false, true]) assert.equal(scoredChange(option, hashed), null, `${name} (${hashed ? "hashed" : "plain text"})`);
+  }
+  assert.equal(called, 0, "no getter is called");
+  // A hypothesis beside a clean change keeps the fingerprint that was worked out here, given or not.
+  for (const option of [
+    { hypothesis: "grow the orders topic", proposed: TOPIC_B },
+    { hypothesis: "grow the orders topic", proposed: TOPIC_B, change_sha256: changeB },
+    { hypothesis: "grow the orders topic", base: TOPIC_A, diff: TOPIC_A_TO_B_DIFF, change_sha256: changeB },
+  ]) {
+    const found = describeOption(option);
+    assert.deepEqual([found.hypothesis, found.changeSha256, found.target], ["grow the orders topic", changeB, { kind: "KafkaTopic", namespace: "kafka", resource: "orders" }]);
+  }
+  assert.equal(describeOption({ hypothesis: "grow the orders topic", diff: TOPIC_B_DIFF }).changeSha256, hashOptionPatch(TOPIC_B_DIFF));
+  // A caller that names the option itself may hand over a diff that shows no kind: the name is the caller's.
+  assert.deepEqual([describeOption({ hypothesis: "drop the retention of orders", diff: kindless }).changeSha256, describeOption({ hypothesis: "drop the retention of orders", diff: kindless }).target], [hashOptionPatch(kindless), null]);
+  assert.deepEqual(describeOption({ hypothesis: "drop the retention of orders", diff: kindless, target: { resource: "orders" } }).target, { resource: "orders" });
+  assert.equal(describeOption({ hypothesis: "drop the retention of orders", diff: kindless, target: { kind: "Secret", resource: "orders" } }), null);
+  // A diff that makes a new file applies to an empty base, and to no other.
+  assert.equal(describeOption({ base: "", diff: newFile }).changeSha256, changeB);
+  assert.equal(describeOption({ base_yaml: "", patch: newFile, proposed: TOPIC_B }).changeSha256, changeB);
+  assert.equal(describeOption({ diff: newFile }).changeSha256, hashOptionPatch(newFile));
+  assert.equal(describeOption({ base: TOPIC_A, diff: newFile }), null);
+  // Arguments with no credential in them are what they were.
+  assert.equal(describeOption({ toolName: "mcp__kafka__describe_topic", input: { topic: "orders", namespace: "kafka", partitions: 12, dryRun: true, tags: ["a", "b"], note: null } }).hypothesis, "tool mcp__kafka__describe_topic");
+
+  // On disk, through the writer of a surface: nothing of a refused option is in a trace line or an action row.
+  const secretWords = [...MANIFEST_WORDS, GH_TOKEN, "Secret", "secret", "SECRET", "twelve", "stringData", "inner", "S\\x65cret", "k\\u0069nd", "items", "List", PROSE];
+  for (const hashed of [false, true]) {
+    const mode = hashed ? "hashed" : "plain text";
+    const dir = path.join(await tempDir(`screen-disk-${hashed ? "hashed" : "plain"}`), "memory");
+    const fieldsOf = (options) => optionEvalFields({ entries: options.map((option) => ({ label: PROSE, selectable: true, option, score: liveScore(80) })), operator: "shown", hashCandidates: hashed });
+    const options = Object.values(refused);
+    // A row holds at most so many options: the refused ones are written in rows of that many.
+    for (let from = 0, row = 0; from < options.length; from += MAX_ASK_OPTIONS, row += 1) {
+      const fields = fieldsOf(options.slice(from, from + MAX_ASK_OPTIONS));
+      assert.deepEqual([fields.option_count, Object.hasOwn(fields, "candidates")], [options.slice(from, from + MAX_ASK_OPTIONS).length, false], mode);
+      assert.deepEqual(await evaluation(dir, fields, { when: `2026-12-08T10:${String(row).padStart(2, "0")}:00Z`, incidentId: INCIDENT }), { trace: true, action: true });
+    }
+    const afterRefused = await optionEvalLines(dir);
+    assert.equal(afterRefused.traces.length, Math.ceil(options.length / MAX_ASK_OPTIONS), mode);
+    assert.equal(afterRefused.actions.length, afterRefused.traces.length, mode);
+    for (const row of [...afterRefused.traces, ...afterRefused.actions]) assert.equal(Object.hasOwn(row.option_eval, "candidates"), false, mode);
+    for (const leak of [...secretWords, "change_sha256", "candidates", "hypothesis", changeA, changeB, "orders"]) assert.equal(afterRefused.text.includes(leak), false, `${leak} (${mode})`);
+
+    // Beside clean options, only the clean ones are kept.
+    const mixed = fieldsOf([{ proposed: TOPIC_A }, refused["a command beside a List with a flow Secret"], refused["a clean manifest beside a Secret"], { base: TOPIC_A, diff: TOPIC_A_TO_B_DIFF }, refused["a hypothesis and a fingerprint beside a Secret"], refused["a getter for manifest"], refused["a tool call beside a Secret"]]);
+    assert.deepEqual([mixed.option_count, mixed.candidates.map((item) => item.change_sha256)], [7, [changeA, changeB]], mode);
+    const dirTwo = path.join(await tempDir(`screen-disk-mixed-${hashed ? "hashed" : "plain"}`), "memory");
+    assert.deepEqual(await evaluation(dirTwo, mixed, { incidentId: INCIDENT }), { trace: true, action: true });
+    const lines = await optionEvalLines(dirTwo);
+    for (const row of [lines.traces[0], lines.actions[0]]) assert.deepEqual(row.option_eval.candidates.map((item) => item.change_sha256), [changeA, changeB], mode);
+    for (const leak of secretWords) assert.equal(lines.text.includes(leak), false, `${leak} (${mode})`);
+  }
+  assert.equal(called, 0, "no getter is called");
+
+  // Through an <ASK_OPTIONS> request: the option the gate checked is what is described, and a manifest that hides a
+  // Secret leaves no candidate, whatever the gate said of it.
+  const pass = await startFixture({ kind: "pass" });
+  try {
+    const today = new Date().toISOString().slice(0, 10);
+    const environments = [{ name: "lab", trust: "allow-all", kubeContext: "ctx-w4-lab", namespace: "kafka", kafka: "lab", ownership: { verifiedAt: today, gitopsManaged: true } }];
+    // Every Secret and every piece of YAML that is not read, four to a question, each question beside one clean topic.
+    const names = Object.keys(dirty);
+    const questions = Array.from({ length: Math.ceil(names.length / (MAX_ASK_OPTIONS - 1)) }, (_, index) => names.slice(index * (MAX_ASK_OPTIONS - 1), (index + 1) * (MAX_ASK_OPTIONS - 1)));
+    assert.equal(questions.flat().length, Object.keys(hidden).length + Object.keys(unread).length);
+    for (const [part, hiding] of questions.entries()) {
+      const request = { question: "Which manifest is proposed?", options: [{ label: "The orders topic", manifest_yaml: TOPIC_B }, ...hiding.map((name, index) => ({ label: `Hidden ${index + 1}`, manifest_yaml: dirty[name] }))] };
+      const result = await evaluateAskOptions(request, { environments: listEnvironments({ environments }), environmentName: "lab", now: new Date(), verifierOptions: { baseUrl: pass.url, timeoutMs: 20000 }, scorerOptions: { enabled: true, backend: "deterministic" } });
+      assert.equal(result.ok, true, result.reason);
+      assert.equal(result.options.length, hiding.length + 1);
+      for (const entry of result.options) assert.equal(typeof entry.option.manifest_yaml, "string");
+      for (const hashed of [false, true]) {
+        const mode = hashed ? "hashed" : "plain text";
+        const fields = optionEvalFields({ entries: result.options, operator: "shown", hashCandidates: hashed });
+        assert.deepEqual([fields.option_count, fields.candidates.map((item) => item.change_sha256)], [hiding.length + 1, [changeB]], mode);
+        const dir = path.join(await tempDir(`screen-ask-${part}-${hashed ? "hashed" : "plain"}`), "memory");
+        assert.deepEqual(await evaluation(dir, fields, { incidentId: INCIDENT }), { trace: true, action: true });
+        const lines = await optionEvalLines(dir);
+        for (const row of [lines.traces[0], lines.actions[0]]) assert.deepEqual(row.option_eval.candidates.map((item) => item.change_sha256), [changeB], mode);
+        for (const leak of [...secretWords, "Hidden", "The orders topic"]) assert.equal(lines.text.includes(leak), false, `${leak} (${mode})`);
+      }
+    }
+  } finally {
+    await pass.close();
+  }
+});
+
+test("Secrets is a Secret too, a proposal with a Secret as its second document leaves no candidate, and a revision is 12 characters that hold a digit and name one change", async () => {
+  const [changeA, changeB] = [TOPIC_A, TOPIC_B].map((text) => hashOptionChange(text));
+  const list = (items) => `apiVersion: v1\nkind: List\nmetadata:\n  name: orders\n${items}`;
+  const kindless = "--- a/topics/orders.yaml\n+++ b/topics/orders.yaml\n@@ -8,3 +8,2 @@\n   config:\n-    retention.ms: 86400000\n     cleanup.policy: delete\n";
+
+  // 1. The plural, as kubectl names the resource, in any case and however it is written.
+  for (const text of [
+    TOPIC_B.replace("KafkaTopic", "Secrets"), TOPIC_B.replace("KafkaTopic", "secrets"), TOPIC_B.replace("kind: KafkaTopic", "\"kind\": 'SECRETS'"),
+    list("items:\n  - kind: Secrets\n"), list("items:\n  - { kind: secrets }\n"), list("items: [{\"kind\":\"Secrets\"}]\n"), `${TOPIC_B}---\n{"kind":"secrets"}\n`,
+  ]) {
+    assert.equal(astHasSecret(parseStrictYamlDocs(text)), true, text);
+    assert.equal(manifestIsClean(text), false, text);
+    assert.equal(hashOptionChange(text), "", text);
+    for (const option of [{ proposed: text }, { manifest_yaml: text }, { base: text, diff: TOPIC_B_DIFF }, { command: DELETE_0, manifest: text }]) assert.equal(describeOption(option), null, text);
+  }
+  // A kind with a slash in it is not one word, and is not read.
+  for (const text of [TOPIC_B.replace("KafkaTopic", "v1/Secret"), list("items:\n  - kind: v1/Secret\n"), list("items:\n  - { \"kind\": \"v1/Secrets\" }\n")]) {
+    assert.equal(parseStrictYamlDocs(text), null, text);
+    assert.equal(describeOption({ proposed: text }), null, text);
+  }
+  const diffOf = (lines, mark = "+") => `--- a/topics/orders.yaml\n+++ b/topics/orders.yaml\n@@ -1,${mark === "-" ? lines.length + 1 : 1} +1,${mark === "+" ? lines.length + 1 : 1} @@\n apiVersion: v1\n${lines.map((line) => `${mark}${line}`).join("\n")}\n`;
+  // A diff that adds or removes a Secret document, as a flow mapping and as JSON, in one line and over several.
+  const FLOW = "{apiVersion: v1, kind: Secret, metadata: {name: inner}, data: {pw: cWE=}}";
+  const JSON_DOC = "{\"apiVersion\":\"v1\",\"kind\":\"Secret\",\"data\":{\"pw\":\"cWE=\"}}";
+  const secretDiffs = {};
+  for (const [mark, word] of [["+", "adds"], ["-", "removes"]]) {
+    Object.assign(secretDiffs, {
+      [`a diff that ${word} a flow Secret document`]: diffOf(["---", FLOW], mark),
+      [`a diff that ${word} a flow Secret document after ---`]: diffOf([`--- ${FLOW}`], mark),
+      [`a diff that ${word} a JSON Secret document`]: diffOf(["---", JSON_DOC], mark),
+      [`a diff that ${word} a JSON Secret document over several lines`]: diffOf(["---", "{", "  \"apiVersion\": \"v1\",", "  \"kind\":", "    \"Secret\",", "  \"data\": {\"pw\": \"cWE=\"}", "}"], mark),
+      [`a diff that ${word} a flow Secret in a list`]: diffOf(["items:", "  - {kind: Secret, apiVersion: v1}"], mark),
+      [`a diff that ${word} a JSON Secret in a list`]: diffOf(["items: [{\"kind\":\"Secret\"}]"], mark),
+      [`a diff that ${word} Secrets`]: diffOf(["kind: Secrets"], mark),
+      [`a diff that ${word} quoted secrets`]: diffOf(["  - \"kind\": 'secrets'"], mark),
+      [`a diff that ${word} a kind with a slash`]: diffOf(["kind: v1/Secret"], mark),
+    });
+  }
+  for (const [name, diff] of Object.entries(secretDiffs)) {
+    assert.equal(diffIsClean(diff), false, name);
+    assert.equal(hashOptionPatch(diff), "", name);
+    assert.equal(applyUnifiedDiff("apiVersion: v1\n", diff), "", name);
+  }
+  // The same diffs with another kind are clean: it is the Secret that is refused, not the way it is written.
+  for (const [name, diff] of Object.entries(secretDiffs)) {
+    if (name.includes("slash")) continue;
+    const other = diff.replace(/secrets?/i, "ConfigMap");
+    assert.equal(diffIsClean(other), true, `${name}, as a ConfigMap`);
+    assert.match(hashOptionPatch(other), /^[0-9a-f]{64}$/, `${name}, as a ConfigMap`);
+  }
+  const refused = {
+    ...Object.fromEntries(Object.entries(secretDiffs).flatMap(([name, diff]) => [[name, { diff }], [`${name}, with a target`, { diff, target: { kind: "KafkaTopic", namespace: "kafka", resource: "orders" } }], [`${name}, beside a hypothesis`, { hypothesis: "gitops apply KafkaTopic/orders", patch: diff }]])),
+    "a flow Secret as the second document": { proposed: `${TOPIC_B}---\n${FLOW}\n` },
+    "a JSON Secret as the second document": { proposed: `${TOPIC_B}---\n${JSON_DOC}\n` },
+    "a flow Secret on the line of ---": { proposed: `${TOPIC_B}--- ${FLOW}\n` },
+    // What the target says it is.
+    "a target that is Secrets": { diff: kindless, target: { kind: "Secrets", resource: "orders" } },
+    "a target that is secrets": { diff: kindless, target: { kind: "secrets", namespace: "kafka", resource: "orders" } },
+    "a target that is SECRETLIST": { diff: kindless, target: { kind: "SECRETLIST", resource: "orders" } },
+    "a target that is v1/Secret": { diff: kindless, target: { kind: "v1/Secret", resource: "orders" } },
+    "a target that is v1/secrets, of a clean manifest": { proposed: TOPIC_B, target: { kind: "v1/secrets", resource: "orders" } },
+    "a target that is Secret, beside a hypothesis": { hypothesis: "gitops apply KafkaTopic/orders", proposed: TOPIC_B, target: { kind: "Secret", resource: "orders" } },
+  };
+  for (const [name, option] of Object.entries(refused)) {
+    assert.equal(describeOption(option), null, name);
+    assert.equal(canonicalOption(option), null, name);
+  }
+  // Kinds that only hold the word are other kinds, in a manifest, in a diff and in a target.
+  for (const kind of ["SecretStore", "SealedSecret", "ExternalSecret", "ClusterSecretStore", "SecretsStore"]) {
+    assert.match(describeOption({ proposed: TOPIC_B.replace("KafkaTopic", kind) }).changeSha256, /^[0-9a-f]{64}$/, kind);
+    assert.equal(diffIsClean(diffOf([`kind: ${kind}`])), true, kind);
+    assert.deepEqual(describeOption({ diff: kindless, target: { kind, resource: "orders" } }).target, { kind, resource: "orders" }, kind);
+  }
+  for (const hashed of [false, true]) {
+    const mode = hashed ? "hashed" : "plain text";
+    const dir = path.join(await tempDir(`plural-disk-${hashed ? "hashed" : "plain"}`), "memory");
+    const options = Object.values(refused);
+    for (let from = 0, row = 0; from < options.length; from += MAX_ASK_OPTIONS, row += 1) {
+      const fields = optionEvalFields({ entries: options.slice(from, from + MAX_ASK_OPTIONS).map((option) => ({ label: PROSE, selectable: true, option, score: liveScore(80) })), operator: "shown", hashCandidates: hashed });
+      assert.equal(Object.hasOwn(fields, "candidates"), false, mode);
+      assert.deepEqual(await evaluation(dir, fields, { when: `2026-12-08T10:${String(row).padStart(2, "0")}:00Z`, incidentId: INCIDENT }), { trace: true, action: true });
+    }
+    const lines = await optionEvalLines(dir);
+    assert.equal(lines.traces.length, Math.ceil(options.length / MAX_ASK_OPTIONS), mode);
+    for (const leak of [...MANIFEST_WORDS, "change_sha256", "candidates", "hypothesis", "Secret", "secret", "SECRET", "cWE", "inner", "orders", "cleanup", changeA, changeB]) assert.equal(lines.text.includes(leak), false, `${leak} (${mode})`);
+  }
+
+  // 2. propose --score: a clean topic, then a Secret as the second document. The gate refuses it, and the row the
+  // score leaves holds no candidate and no fingerprint.
+  const pass = await startFixture({ kind: "pass" });
+  try {
+    for (const [label, second] of [["flow", "{apiVersion: v1, kind: Secret, metadata: {name: inner}, data: {pw: cWE=}}"], ["json", JSON_DOC], ["flow-plural", "{apiVersion: v1, kind: Secrets, metadata: {name: inner}}"]]) {
+      const text = `${proposalTopic(6)}---\n${second}\n`;
+      assert.match(hashOptionChange(proposalTopic(6)), /^[0-9a-f]{64}$/);
+      assert.equal(hashOptionChange(text), "", label);
+      const space = await workspace(`w4-second-${label}`, { proposed: text });
+      const memory = path.join(space.dir, "memory");
+      const result = await runProposal(space.args({ score: true, "correlation-id": "cor_w4second01", "incident-id": "inc_demo.w4-second" }), { now: PROPOSAL_NOW, env: {}, verifier: { baseUrl: pass.url, timeoutMs: 20000 }, auditDir: space.audit, memoryDir: memory });
+      assert.equal(result.word, "block", label);
+      const rows = await optionEvalLines(memory);
+      for (const row of [...rows.traces, ...rows.actions]) assert.equal(Object.hasOwn(row.option_eval, "candidates"), false, label);
+      for (const leak of ["change_sha256", "candidates", "hypothesis", "Secret", "cWE", "inner", "partitions", "KafkaTopic", "events", "apiVersion"]) assert.equal(rows.text.includes(leak), false, `${leak} (${label})`);
+      for (const kind of ["traces", "actions"]) {
+        const folder = path.join(memory, kind);
+        const found = await readdir(folder, { recursive: true, withFileTypes: true }).catch(() => []);
+        for (const entry of found.filter((item) => item.isFile())) {
+          const body = await readFile(path.join(entry.parentPath, entry.name), "utf8");
+          for (const leak of ["change_sha256", "\"candidates\"", "cWE", "kind: Secret"]) assert.equal(body.includes(leak), false, `${leak} in ${kind}/${entry.name} (${label})`);
+        }
+      }
+    }
+  } finally {
+    await pass.close();
+  }
+
+  // 3. A revision names a change only when one change of that resource starts with it.
+  const GENERIC = "gitops apply KafkaTopic/orders";
+  const sourcesFor = (evaluations, fields) => ({
+    env: "lab",
+    now: NOW,
+    traces: [],
+    audit: [],
+    decisions: [],
+    notes: [],
+    everyIncident: new Set([INCIDENT]),
+    incidents: [{ id: INCIDENT, environment: "lab", resolved_at: "2026-12-08T15:00:00.000Z", root_cause: "", resources: [], finding_keys: [], ruled_out: [], verified_checks: [], gitops_refs: [], ...fields }],
+    actions: evaluations.map((candidates, index) => ({ kind: "option-eval", at: `2026-12-08T10:0${index}:00.000Z`, source: "pi", environment: "lab", incident_id: INCIDENT, option_eval: summaryOf("jev", candidates) })),
+  });
+  const judged = (evaluations, fields) => optionEvalOutcomes(sourcesFor(evaluations, fields)).map((item) => item.outcomes);
+  const stagedFor = (evaluations, fields) => dreamCandidates(sourcesFor(evaluations, fields)).filter((item) => item.kind === "decision-alternatives");
+  // Two fingerprints, made by hand, with the same first 12 characters.
+  const SHARED = "4a8b9c0d1e2f";
+  const [twinOne, twinTwo] = [`${SHARED}${"0".repeat(52)}`, `${SHARED}${"1".repeat(52)}`];
+  assert.equal(optionChangeRevision(twinOne), optionChangeRevision(twinTwo));
+  const rev = optionChangeRevision(twinOne);
+  for (const hashed of [false, true]) {
+    const mode = hashed ? "hashed" : "plain text";
+    const base = scoredChange({ proposed: TOPIC_A }, hashed);
+    const [one, two] = [twinOne, twinTwo].map((change_sha256) => ({ ...base, change_sha256 }));
+    assert.notEqual(optionEvalSummary(summaryOf("jev", [one, two])), null, mode);
+    for (const evaluations of [[[one, two]], [[one], [two]]]) {
+      const none = evaluations.map((row) => row.map(() => "unknown"));
+      assert.deepEqual(judged(evaluations, { gitops_refs: [`${GENERIC} ${rev}`] }), none, `gitops_refs (${mode})`);
+      assert.deepEqual(judged(evaluations, { verified_checks: [`${GENERIC} ${rev} cleared the lag`] }), none, `verified_checks (${mode})`);
+      assert.deepEqual(judged(evaluations, { gitops_refs: [`${GENERIC} sha256:${SHARED}`] }), none, `a digest of 12 (${mode})`);
+      const ruledOut = { ruled_out: [`${GENERIC} ${rev} did not help`] };
+      assert.deepEqual(judged(evaluations, ruledOut), none, `ruled_out (${mode})`);
+      assert.equal(stagedFor(evaluations, ruledOut).length, 0, mode);
+      assert.deepEqual([calibrateOptionEvals(sourcesFor(evaluations, ruledOut)).totals.outcomes.matched, calibrateOptionEvals(sourcesFor(evaluations, { gitops_refs: [`${GENERIC} ${rev}`] })).totals.outcomes.matched], [0, 0], mode);
+    }
+    // One character more tells them apart, and a change that shares the 12 with no other is named by them.
+    assert.deepEqual(judged([[one, two]], { gitops_refs: [`${GENERIC} sha256:${SHARED}0`] }), [["resolved", "unknown"]], mode);
+    assert.deepEqual(judged([[one, two]], { ruled_out: [`${GENERIC} rev_${SHARED}1 did not help`] }), [["unknown", "ruled_out"]], mode);
+    assert.deepEqual(judged([[one, { ...base, change_sha256: changeB }]], { gitops_refs: [`${GENERIC} ${rev}`] }), [["resolved", "unknown"]], mode);
+    assert.deepEqual(judged([[one]], { gitops_refs: [`${GENERIC} ${rev}`] }), [["resolved"]], mode);
+  }
+  // A word of 12 letters a to f with no digit in it is a word, not a revision: a command has no change, and a line
+  // about it that holds such a word is still about it. The same word with a digit in it is a revision no command has.
+  const POD = "kubectl delete pod orders -n kafka";
+  for (const hashed of [false, true]) {
+    const mode = hashed ? "hashed" : "plain text";
+    const command = [[scoredAs(POD, hashed)]];
+    assert.deepEqual(judged(command, { ruled_out: [`${POD} did not help`] }), [["ruled_out"]], mode);
+    for (const word of ["deadbeefcafe", "DEADBEEFCAFE", "facefeedbeef", "abcdefabcdefabcdef"]) {
+      assert.deepEqual(judged(command, { ruled_out: [`${POD} did not help, see the note ${word}`] }), [["ruled_out"]], `${word} (${mode})`);
+      assert.deepEqual(judged(command, { verified_checks: [`\`${POD}\` held, see the note ${word}`] }), [["resolved"]], `${word}, a check (${mode})`);
+    }
+    for (const word of ["deadbeefcaf3", "rev_deadbeefcafe", "sha256:deadbeefcafe"]) {
+      assert.deepEqual(judged(command, { ruled_out: [`${POD} did not help, see the note ${word}`] }), [["unknown"]], `${word} (${mode})`);
+    }
+    // And a change is not named by such a word either.
+    const [a, b] = [TOPIC_A, TOPIC_B].map((proposed) => scoredChange({ proposed }, hashed));
+    const lettered = { ...a, change_sha256: `deadbeefcafe${"0".repeat(52)}` };
+    assert.deepEqual(judged([[lettered, b]], { gitops_refs: [`${GENERIC} deadbeefcafe`] }), [["unknown", "unknown"]], mode);
+    assert.deepEqual(judged([[lettered, b]], { gitops_refs: [`${GENERIC} rev_deadbeefcafe`] }), [["resolved", "unknown"]], mode);
   }
 });
 
