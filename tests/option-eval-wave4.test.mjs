@@ -3141,3 +3141,266 @@ test("an inbox entry that changes while the verifier is asked is not applied: wh
     await pass.close();
   }
 });
+
+// ---- a credential flag behind a quote or a backslash (QA section E), a list command and a deep tool call (t23, t26) ----
+
+const QUOTED_VALUE = "madeup-secret-val";
+const QUOTED_READ = `kubectl --context ${LIVE_CTX} -n kafka get pods`;
+// Each of these reaches kubectl as a credential flag, or cannot be read with certainty. The scrubber, which reads
+// a flag as it is written, changes none of the first ten.
+const QUOTED_CREDENTIALS = {
+  "a single-quoted --token": `${QUOTED_READ} '--token' '${QUOTED_VALUE}'`,
+  "a double-quoted --token": `${QUOTED_READ} "--token" "${QUOTED_VALUE}"`,
+  "a single-quoted --password": `${QUOTED_READ} '--password' '${QUOTED_VALUE}'`,
+  "a double-quoted --client-key-data": `${QUOTED_READ} "--client-key-data" "${QUOTED_VALUE}"`,
+  "a double-quoted --client-certificate": `${QUOTED_READ} "--client-certificate" "/tmp/cert.pem"`,
+  "a single-quoted --kubeconfig": `${QUOTED_READ} '--kubeconfig' '/tmp/kc'`,
+  "a quote inside the flag": `${QUOTED_READ} --'token' '${QUOTED_VALUE}'`,
+  "a space inside single quotes": `${QUOTED_READ} '-- token' '${QUOTED_VALUE}'`,
+  "a space inside double quotes": `${QUOTED_READ} "-- token" "${QUOTED_VALUE}"`,
+  "a backslash inside the flag": `${QUOTED_READ} --\\token ${QUOTED_VALUE}`,
+  "a quoted flag with an empty value": `${QUOTED_READ} '--token' ''`,
+  "a quoted flag with no value": "kubectl get pods '--token'",
+  "a quoted flag with = and no value": "kubectl get pods '--token='",
+  "ANSI-C quoting": `kubectl get pods $'--token' '${QUOTED_VALUE}'`,
+  "a quote that is never closed": "kubectl get pods '--token madeup",
+  "a backslash at the very end": "kubectl get pods --token\\",
+  "a wrapper script": `sh -c "kubectl -n kafka get pods '--token' '${QUOTED_VALUE}'"`,
+  "a wrapper inside a wrapper": `sh -c "sh -c 'kubectl -n kafka get pods \\"--token\\" ${QUOTED_VALUE}'"`,
+  "a quoted variable": `'KAFKA_PASSWORD'=${QUOTED_VALUE} kubectl get pods -n kafka`,
+  "user information in a URL": "kubectl get pods -s https://token@cluster.local",
+  "tokens beside a gated tool": `${QUOTED_READ} '--tokens' '${QUOTED_VALUE}'`,
+};
+const QUOTED_LEAKS = [QUOTED_VALUE, "madeup", "token", "password", "PASSWORD", "client-key", "client-certificate", "kubeconfig", "/tmp/", "cluster.local", "sh -c"];
+
+// Every hash a row could hold for a refused text: of the text as given, and of its canonical key.
+function hashesOfRefused(texts) {
+  const out = new Set();
+  for (const text of texts) {
+    out.add(hashOptionHypothesis(text));
+    try {
+      out.add(hashOptionHypothesis(canonicalHypothesisKey(text)));
+    } catch {
+      // A text with no canonical key has no second hash.
+    }
+  }
+  out.delete("");
+  return [...out].filter((hash) => typeof hash === "string" && hash.length > 0);
+}
+
+test("a credential flag behind a shell quote or a backslash is still one: the command, the hypothesis or the tool call that holds it leaves no candidate and no hash, in a row or through the options command", async () => {
+  const dirty = Object.values(QUOTED_CREDENTIALS);
+  const TOOL = "mcp__kafka__describe_topic";
+  // The option as each surface may give it: a command, a hypothesis alone, a hypothesis beside a clean command, an
+  // argument of a tool call, and a key of one.
+  const shapesOf = (text) => [
+    { command: text },
+    { hypothesis: text },
+    { command: QUOTED_READ, hypothesis: text },
+    { toolName: TOOL, input: { topic: "orders", note: text } },
+    { toolName: TOOL, arguments: { topic: "orders", filters: [{ expr: text }] } },
+    { tool: { name: TOOL, arguments: { topic: "orders", note: text } } },
+    { toolName: TOOL, input: { topic: "orders", [text]: true } },
+  ];
+  for (const [name, text] of Object.entries(QUOTED_CREDENTIALS)) {
+    for (const [index, option] of shapesOf(text).entries()) assert.equal(describeOption(option), null, `${name} (shape ${index})`);
+  }
+  // The scrubber alone would have let these through: the screening is what refuses them.
+  for (const name of ["a single-quoted --token", "a double-quoted --token", "a single-quoted --password", "a double-quoted --client-key-data", "a single-quoted --kubeconfig", "a quote inside the flag", "a space inside single quotes", "a backslash inside the flag"]) {
+    assert.equal(scrubText(QUOTED_CREDENTIALS[name]), QUOTED_CREDENTIALS[name], name);
+  }
+  // A key of a tool call that names a credential, as the write gate reads a key.
+  for (const key of ["token", "apiKey", "client_key", "clientKey", "password", "x-auth", "set_cookie", "creds", "Authorization", "private-key", "bearer"]) {
+    assert.equal(describeOption({ toolName: TOOL, input: { topic: "orders", [key]: "orders" } }), null, key);
+    assert.equal(describeOption({ toolName: TOOL, input: { topic: "orders", nested: [{ [key]: 1 }] } }), null, `${key}, nested`);
+  }
+  // What holds no credential is what it was: quotes and backslashes alone refuse nothing.
+  const clean = {
+    "a plain read": QUOTED_READ,
+    "a quoted selector": "kubectl -n kafka get pods '-l' 'app=kafka'",
+    "a quoted resource": "kubectl -n kafka get pod \"lab-broker-0\"",
+    "an escaped space": "kubectl -n kafka get pod lab\\ broker",
+    "a wrapper script": "sh -c \"kubectl -n kafka get pods\"",
+    "a wrapper inside a wrapper": "sh -c \"sh -c 'kubectl -n kafka get pods'\"",
+    "a Kafka tool": "kafka-topics.sh --bootstrap-server lab:9092 --describe --topic orders",
+    "a restart": RESTART,
+  };
+  for (const [name, command] of Object.entries(clean)) assert.notEqual(describeOption({ command }), null, name);
+  assert.notEqual(describeOption({ command: ["kubectl", "-n", "kafka", "get", "pods"] }), null);
+  assert.equal(describeOption({ hypothesis: "restart the broker pod and watch the consumer lag" }).hypothesis, "restart the broker pod and watch the consumer lag");
+  assert.equal(describeOption({ toolName: TOOL, input: { topic: "orders", namespace: "kafka", note: "the tokenizer of the search index" } }).hypothesis, `tool ${TOOL}`);
+  // What cannot be read with certainty is refused though it holds no credential: a wrapper whose inner quotes are
+  // escaped, which the write gate does not split as a shell does, one four deep, and a backslash the gate's split
+  // leaves at the end of a word with a dash in it.
+  const unsure = {
+    "a wrapper with escaped quotes": "sh -c \"sh -c 'sh -c \\\"kubectl -n kafka get pods\\\"'\"",
+    "a wrapper four deep": "sh -c \"sh -c 'sh -c \\\"sh -c \\\\\\\"kubectl get pods\\\\\\\"\\\"'\"",
+    "an escaped space after a dashed word": "kubectl -n kafka get pod lab-broker\\ x",
+  };
+  for (const [name, command] of Object.entries(unsure)) assert.equal(describeOption({ command }), null, name);
+  // So is ordinary text with a quote that is never closed, a line break or a tab, in a hypothesis and in a tool call.
+  for (const [name, option] of Object.entries({
+    "an apostrophe in a hypothesis": { hypothesis: "the broker's disk filled up" },
+    "an apostrophe in a tool text": { toolName: TOOL, input: { topic: "orders", note: "the operator's note" } },
+    "a line break in a hypothesis": { hypothesis: "restart the broker\nthen watch the lag" },
+    "a line break in a tool text": { tool: { name: "write", arguments: { path: "notes.md", content: "line one\nline two" } } },
+    "a tab in a tool text": { toolName: TOOL, input: { topic: "orders", note: "one\ttwo" } },
+  })) assert.equal(describeOption(option), null, name);
+  assert.notEqual(describeOption({ hypothesis: "the disk of the broker filled up" }), null);
+  // The canonical key itself is as before. Only describing an option refuses.
+  assert.equal(typeof canonicalHypothesisKey(`${QUOTED_READ} --kubeconfig /tmp/config`), "string");
+
+  const cleanCandidate = (hashed) => optionEvalFields({ entries: [{ selectable: true, option: { command: QUOTED_READ }, score: liveScore(80) }], operator: "shown", hashCandidates: hashed }).candidates[0];
+  const refusedHashes = hashesOfRefused(dirty);
+  assert.equal(refusedHashes.includes(cleanCandidate(true).hypothesis_sha256), false);
+  const optionsOf = dirty.flatMap((text) => shapesOf(text));
+
+  // In a row, through the writer of a surface, in plain text and as hashes.
+  for (const hashed of [false, true]) {
+    const mode = hashed ? "hashed" : "plain text";
+    const fieldsOf = (options) => optionEvalFields({ entries: options.map((option) => ({ label: PROSE, selectable: true, option, score: liveScore(80) })), operator: "shown", hashCandidates: hashed });
+    // Alone: a row with a count and no candidates.
+    const alone = path.join(await tempDir(`quoted-alone-${hashed ? "hashed" : "plain"}`), "memory");
+    let rows = 0;
+    for (let from = 0; from < optionsOf.length; from += MAX_ASK_OPTIONS, rows += 1) {
+      const some = optionsOf.slice(from, from + MAX_ASK_OPTIONS);
+      const fields = fieldsOf(some);
+      assert.deepEqual([fields.option_count, Object.hasOwn(fields, "candidates")], [some.length, false], mode);
+      assert.deepEqual(await evaluation(alone, fields, { when: `2026-12-08T10:${String(Math.floor(rows / 60)).padStart(2, "0")}:${String(rows % 60).padStart(2, "0")}Z`, incidentId: INCIDENT }), { trace: true, action: true });
+    }
+    const afterAlone = await optionEvalLines(alone);
+    assert.deepEqual([afterAlone.traces.length, afterAlone.actions.length], [rows, rows], mode);
+    for (const row of [...afterAlone.traces, ...afterAlone.actions]) assert.equal(Object.hasOwn(row.option_eval, "candidates"), false, mode);
+    for (const leak of [...QUOTED_LEAKS, ...refusedHashes, "candidates", "hypothesis", "hypothesis_sha256", "kubectl", "orders", TOOL]) assert.equal(afterAlone.text.includes(leak), false, `${leak} (${mode})`);
+
+    // Beside a clean option: the clean one is the only candidate.
+    const beside = path.join(await tempDir(`quoted-beside-${hashed ? "hashed" : "plain"}`), "memory");
+    const want = cleanCandidate(hashed);
+    rows = 0;
+    for (let from = 0; from < dirty.length; from += MAX_ASK_OPTIONS - 1, rows += 1) {
+      const some = dirty.slice(from, from + MAX_ASK_OPTIONS - 1);
+      const fields = fieldsOf([...some.slice(0, 2).map((command) => ({ command })), { command: QUOTED_READ }, ...some.slice(2).map((command) => ({ command }))]);
+      assert.deepEqual([fields.option_count, fields.candidates], [some.length + 1, [want]], mode);
+      assert.deepEqual(await evaluation(beside, fields, { when: `2026-12-08T11:${String(rows).padStart(2, "0")}:00Z`, incidentId: INCIDENT }), { trace: true, action: true });
+    }
+    const afterBeside = await optionEvalLines(beside);
+    assert.deepEqual([afterBeside.traces.length, afterBeside.actions.length], [rows, rows], mode);
+    for (const row of [...afterBeside.traces, ...afterBeside.actions]) assert.deepEqual(row.option_eval.candidates, [want], mode);
+    for (const leak of [...QUOTED_LEAKS, ...refusedHashes]) assert.equal(afterBeside.text.includes(leak), false, `${leak} (${mode})`);
+    assert.equal(afterBeside.text.split("hypothesis_sha256").length - 1, hashed ? rows * 2 : 0, mode);
+  }
+
+  // Through an <ASK_OPTIONS> request and through the options command, which writes hashes: the gate refuses these
+  // commands, a refused option is still an option of the row, and none of them is a candidate of it.
+  const started = new Date();
+  const today = started.toISOString().slice(0, 10);
+  const dir = await tempDir("quoted-cli");
+  const environments = [{ name: "lab", trust: "allow-all", kubeContext: LIVE_CTX, namespace: "kafka", kafka: "lab", ownership: { verifiedAt: today, gitopsManaged: false } }];
+  const config = path.join(dir, "clusters.json");
+  await writeFile(config, JSON.stringify({ environments }), "utf8");
+  const evalFile = path.join(dir, "eval.json");
+  await writeFile(evalFile, JSON.stringify({ enabled: true, backend: "deterministic" }), "utf8");
+  const pass = await startFixture({ kind: "pass" });
+  try {
+    const env = { KAFKA_SRE_CONFIG: config, KAFKA_SRE_VERIFIER_URL: pass.url, KAFKA_SRE_VERIFIER_TIMEOUT_MS: "20000", KAFKA_SRE_AUDIT: path.join(dir, "audit") };
+    const want = cleanCandidate(true).hypothesis_sha256;
+    const toolOption = (text, index) => ({ label: `Tool ${index + 1}`, tool: { name: TOOL, arguments: { topic: "orders", note: text } } });
+    const cards = [];
+    for (let from = 0; from < dirty.length; from += MAX_ASK_OPTIONS - 1) {
+      const some = dirty.slice(from, from + MAX_ASK_OPTIONS - 1);
+      cards.push({ question: "Which read is run?", options: [{ label: "The plain read", command: QUOTED_READ }, ...some.map((command, index) => ({ label: `Quoted ${index + 1}`, command }))] });
+      cards.push({ question: "Which read is run?", options: [...some.map(toolOption), { label: "The plain read", command: QUOTED_READ }] });
+    }
+    let written = 0;
+    for (const [index, request] of cards.entries()) {
+      // In the process, as the Pi surface does, in plain text and as hashes.
+      const result = await evaluateAskOptions(request, { environments: listEnvironments({ environments }), environmentName: "lab", now: started, verifierOptions: { baseUrl: pass.url, timeoutMs: 20000 }, scorerOptions: { enabled: true, backend: "deterministic" } });
+      assert.equal(result.ok, true, result.reason);
+      assert.equal(result.options.length, request.options.length);
+      for (const hashed of [false, true]) {
+        const fields = optionEvalFields({ entries: result.options, operator: "shown", hashCandidates: hashed });
+        assert.equal(fields.option_count, request.options.length);
+        assert.equal(fields.candidates.length, 1, `card ${index}`);
+        assert.equal(hashed ? fields.candidates[0].hypothesis_sha256 : hashOptionHypothesis(fields.candidates[0].hypothesis), want, `card ${index}`);
+        const memory = path.join(await tempDir(`quoted-ask-${index}-${hashed ? "hashed" : "plain"}`), "memory");
+        assert.deepEqual(await evaluation(memory, fields, { incidentId: INCIDENT }), { trace: true, action: true });
+        const lines = await optionEvalLines(memory);
+        for (const row of [lines.traces[0], lines.actions[0]]) assert.equal(row.option_eval.candidates.length, 1);
+        for (const leak of [...QUOTED_LEAKS, ...refusedHashes, "Quoted", "Tool 1", "The plain read"]) assert.equal(lines.text.includes(leak), false, `${leak} (card ${index})`);
+      }
+      // The options command itself.
+      const file = path.join(dir, `options-${index}.json`);
+      await writeFile(file, JSON.stringify(request), "utf8");
+      const cli = await runNode(["src/cli.mjs", "options", "--cluster", "lab", "--config", config, "--option-eval-config", evalFile, "--file", file, "--no-llm", "--memory", path.join(dir, "memory"), "--incident-id", "inc_lab.w4-quoted"], { env });
+      assert.equal(cli.code, 0, cli.stderr);
+      written += 1;
+    }
+    const lines = await optionEvalLines(path.join(dir, "memory"));
+    assert.deepEqual([lines.traces.length, lines.actions.length], [written, written]);
+    for (const [index, row] of [...lines.traces, ...lines.actions].entries()) {
+      assert.equal(row.option_eval.option_count, cards[index % written].options.length);
+      assert.deepEqual(row.option_eval.candidates.map((item) => item.hypothesis_sha256), [want], "only the plain read is a candidate");
+    }
+    assert.equal(lines.text.split("hypothesis_sha256").length - 1, written * 2);
+    for (const leak of [...QUOTED_LEAKS, ...refusedHashes, "kubectl", "Quoted", "The plain read", TOOL]) assert.equal(lines.text.includes(leak), false, leak);
+  } finally {
+    await pass.close();
+  }
+});
+
+test("a command that is a list is read word by word and as one line, and a tool call nested deeper than is read leaves no candidate", async () => {
+  const TOOL = "mcp__kafka__describe_topic";
+  // t23: a list command with a credential flag, bare or quoted, and a list with a word that is not a text.
+  const lists = [
+    ["kubectl", "-n", "kafka", "get", "pods", "--token", "madeup-val"],
+    ["kubectl", "-n", "kafka", "get", "pods", "'--token'", "madeup-val"],
+    ["kubectl", "-n", "kafka", "get", "pods", "\"--token\"", "madeup-val"],
+    ["kubectl", "-n", "kafka", "get", "pods", "--\\token", "madeup-val"],
+    ["kubectl", "-n", "kafka", "get", "pods", "--token"],
+    ["sh", "-c", "kubectl -n kafka get pods '--token' madeup-val"],
+    ["kubectl", "-n", "kafka", "get", "pods", 7],
+    ["kubectl", "-n", "kafka", "get", "pods", null],
+    ["kubectl", "-n", "kafka", "get", "pods", ["--token", "madeup-val"]],
+    ["kubectl", "-n", "kafka", "get", "pods", { flag: "--token" }],
+  ];
+  for (const command of lists) assert.equal(describeOption({ command }), null, JSON.stringify(command));
+  const cleanList = ["kubectl", "-n", "kafka", "get", "pods"];
+  assert.notEqual(describeOption({ command: cleanList }), null);
+
+  // t26: a tool call 17 levels deep is not read, so it is not kept. One 3 levels deep is.
+  const nested = (levels) => {
+    let value = { topic: "orders" };
+    for (let level = 0; level < levels; level += 1) value = { inner: value };
+    return value;
+  };
+  const deep = { toolName: TOOL, input: nested(17) };
+  const shallow = { toolName: TOOL, input: nested(3) };
+  assert.equal(describeOption(deep), null);
+  assert.equal(describeOption(shallow).hypothesis, `tool ${TOOL}`);
+
+  const refused = [...lists.map((command) => ({ command })), deep];
+  for (const hashed of [false, true]) {
+    const mode = hashed ? "hashed" : "plain text";
+    const fieldsOf = (options) => optionEvalFields({ entries: options.map((option) => ({ label: PROSE, selectable: true, option, score: liveScore(80) })), operator: "shown", hashCandidates: hashed });
+    const dir = path.join(await tempDir(`list-deep-${hashed ? "hashed" : "plain"}`), "memory");
+    let rows = 0;
+    for (let from = 0; from < refused.length; from += MAX_ASK_OPTIONS, rows += 1) {
+      const some = refused.slice(from, from + MAX_ASK_OPTIONS);
+      const fields = fieldsOf(some);
+      assert.deepEqual([fields.option_count, Object.hasOwn(fields, "candidates")], [some.length, false], mode);
+      assert.deepEqual(await evaluation(dir, fields, { when: `2026-12-08T10:${String(rows).padStart(2, "0")}:00Z`, incidentId: INCIDENT }), { trace: true, action: true });
+    }
+    const lines = await optionEvalLines(dir);
+    assert.deepEqual([lines.traces.length, lines.actions.length], [rows, rows], mode);
+    for (const leak of ["candidates", "hypothesis", "madeup", "token", "kubectl", "orders", "inner", TOOL]) assert.equal(lines.text.includes(leak), false, `${leak} (${mode})`);
+
+    // Beside them, the clean list and the shallow tool call are kept.
+    const mixed = fieldsOf([refused[0], { command: cleanList }, deep, shallow, refused[1]]);
+    assert.deepEqual([mixed.option_count, mixed.candidates.length], [5, 2], mode);
+    const dirTwo = path.join(await tempDir(`list-deep-mixed-${hashed ? "hashed" : "plain"}`), "memory");
+    assert.deepEqual(await evaluation(dirTwo, mixed, { incidentId: INCIDENT }), { trace: true, action: true });
+    const kept = await optionEvalLines(dirTwo);
+    for (const row of [kept.traces[0], kept.actions[0]]) assert.equal(row.option_eval.candidates.length, 2, mode);
+    for (const leak of ["madeup", "token", "inner"]) assert.equal(kept.text.includes(leak), false, `${leak} (${mode})`);
+  }
+});

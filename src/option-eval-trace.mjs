@@ -17,7 +17,8 @@ import { createHash } from "node:crypto";
 import { appendAction } from "./memory.mjs";
 import { appendSessionTrace, MAX_OPTION_EVAL_COUNT, OPTION_EVAL_TARGET_KINDS, OPTION_EVAL_VERBS, optionEvalSummary, traceEnvironment } from "./memory-traces.mjs";
 import { applyUnifiedDiff, changeBody, diffAfter, diffBefore, diffIsClean, hashOptionChange, hashOptionPatch, manifestIsClean, parseUnifiedDiff, patchBody, readFragment, readManifest } from "./option-change.mjs";
-import { scrubText } from "./scrub.mjs";
+import { tokenize } from "./policy.mjs";
+import { holdsCredentialFlag, scrubText } from "./scrub.mjs";
 
 export { applyUnifiedDiff, astHasSecret, diffIsClean, hashOptionChange, hashOptionPatch, manifestIsClean, parseFlowNode, parseStrictYamlDocs, parseUnifiedDiff } from "./option-change.mjs";
 
@@ -348,6 +349,140 @@ function scrubberLeaves(strings) {
   return scrubText(whole) === whole;
 }
 
+// ---- a credential behind a quote or a backslash ----------------------------------------------
+//
+// The scrubber reads a flag as it is written. A shell does not: '--token', "--token",
+// --'token', '-- token' and --\token all reach the tool as a credential flag, and the
+// scrubber sees none of them. So a command, a hypothesis and every text of a tool call is
+// read again as the words a shell would make of it, and each word is judged by its name
+// alone, with or without a value after it.
+
+const CREDENTIAL_FLAG_WORDS =
+  "password|passwd|credentials?|passphrase|api[-_ ]?key|apikey|private[-_ ]?key|access[-_ ]?key|client[-_ ]?key|client[-_ ]?cert(?:ificate)?|kubeconfig|bearer|authorization";
+const CREDENTIAL_FLAG_NAME = new RegExp(`token(?![a-z])|secret(?![a-z])|${CREDENTIAL_FLAG_WORDS}`, "i");
+// Beside a gated tool the write gate reads tokens and secrets as credential words too.
+const CREDENTIAL_FLAG_NAME_GATED = new RegExp(`token|secret|${CREDENTIAL_FLAG_WORDS}`, "i");
+const GATED_TOOL = /(?:^|[\s/'"\\])(?:kubectl|oc|helm|kafka-[a-z0-9-]+)(?![a-z0-9])/i;
+const CREDENTIAL_ASSIGNMENT =
+  /(?:token|password|passwd|secret|credential|authorization|api[-_ ]?key|apikey|bearer|passphrase|private[-_ ]?key|access[-_ ]?key|client[-_ ]?key)[-_a-z0-9.]*\s*[:=]/i;
+const USER_INFO = /:\/\/[^/\s?#]*@|\/\/[^/\s?#]*@/;
+// The name of a tool argument that carries a credential, as the write gate reads it.
+const CREDENTIAL_KEY = /token|password|passwd|secret|credential|authorization|api[-_ ]?key|bearer|passphrase|private[-_ ]?key|client[-_]?key/i;
+const CREDENTIAL_KEY_PARTS = new Set(["cookie", "cookies", "auth", "cred", "creds"]);
+const MAX_WRAPPER_DEPTH = 3;
+
+function leavesAlone(text) {
+  return scrubText(text) === text && !holdsCredentialFlag(text);
+}
+
+// The words a POSIX shell makes of a text, or null when it cannot be read with certainty:
+// a quote that is never closed, a backslash at the very end, or ANSI-C quoting ($' or $").
+function shellWords(text) {
+  const out = [];
+  let cur = "";
+  let open = false;
+  let quote = "";
+  for (let i = 0; i < text.length; i += 1) {
+    const c = text[i];
+    if (quote === "'") {
+      if (c === "'") quote = "";
+      else cur += c;
+      continue;
+    }
+    if (quote === '"') {
+      if (c === '"') quote = "";
+      else if (c === "\\" && (text[i + 1] === '"' || text[i + 1] === "\\")) {
+        cur += text[i + 1];
+        i += 1;
+      } else cur += c;
+      continue;
+    }
+    if (c === "\\") {
+      if (i + 1 >= text.length) return null;
+      cur += text[i + 1];
+      open = true;
+      i += 1;
+      continue;
+    }
+    if (c === "$" && (text[i + 1] === "'" || text[i + 1] === '"')) return null;
+    if (c === "'" || c === '"') {
+      quote = c;
+      open = true;
+      continue;
+    }
+    if (/\s/.test(c)) {
+      if (open || cur) out.push(cur);
+      cur = "";
+      open = false;
+      continue;
+    }
+    cur += c;
+  }
+  if (quote) return null;
+  if (open || cur) out.push(cur);
+  return out;
+}
+
+function credentialWord(word, flagName) {
+  if (word.startsWith("-") && word !== "-" && word !== "--") {
+    const name = word.split("=")[0];
+    if (flagName.test(name) || flagName.test(name.replace(/\s+/g, "-"))) return true;
+  }
+  return CREDENTIAL_ASSIGNMENT.test(word) || USER_INFO.test(word);
+}
+
+// Whether a text holds no credential flag, no credential assignment and no URL with user
+// information, read both as the write gate splits it and as a shell would, with every
+// backslash taken away as well. A word that is itself a command (sh -c "...") is read the
+// same way, three deep; deeper than that it is refused.
+function commandTextIsClean(text, depth = 0, gated = false) {
+  if (typeof text !== "string" || CONTROL.test(text) || !leavesAlone(text)) return false;
+  const words = shellWords(text);
+  if (!words) return false;
+  const beside = gated || GATED_TOOL.test(text);
+  const flagName = beside ? CREDENTIAL_FLAG_NAME_GATED : CREDENTIAL_FLAG_NAME;
+  for (const tokens of [tokenize(text), words]) {
+    const bare = tokens.map((token) => token.replace(/\\/g, ""));
+    if (!leavesAlone(tokens.join(" ")) || !leavesAlone(bare.join(" "))) return false;
+    for (const word of [...tokens, ...bare]) {
+      if (credentialWord(word, flagName)) return false;
+      if (word === text || !/[\s'"-]/.test(word)) continue;
+      if (depth >= MAX_WRAPPER_DEPTH) {
+        if (/[\s'"]/.test(word)) return false;
+        continue;
+      }
+      if (!commandTextIsClean(word, depth + 1, beside)) return false;
+    }
+  }
+  return true;
+}
+
+// A command is one text, or a list of words that are all texts. Each word of a list is read
+// on its own, as given, and so is the list as one line.
+function commandIsClean(command) {
+  if (typeof command === "string") return commandTextIsClean(command);
+  if (!Array.isArray(command) || command.some((word) => typeof word !== "string")) return false;
+  const gated = GATED_TOOL.test(command.join(" "));
+  return command.every((word) => commandTextIsClean(word, 0, gated)) && commandTextIsClean(command.join(" "));
+}
+
+function credentialKey(name) {
+  return CREDENTIAL_KEY.test(name) || name.toLowerCase().split(/[^a-z0-9]+/).some((piece) => CREDENTIAL_KEY_PARTS.has(piece));
+}
+
+// Whether no key of a tool call names a credential and every key and text in it is clean.
+// The value was found to be plain data first (dataOnly), so reading it calls nothing.
+function toolTextIsClean(value) {
+  if (typeof value === "string") return commandTextIsClean(value);
+  if (value === null || typeof value !== "object") return true;
+  if (Array.isArray(value)) return value.every((item) => toolTextIsClean(item));
+  for (const name of Object.getOwnPropertyNames(value)) {
+    if (credentialKey(name) || !commandTextIsClean(name)) return false;
+    if (!toolTextIsClean(value[name])) return false;
+  }
+  return true;
+}
+
 // The fingerprint of what a GitOps option would change, and what it is about, or null.
 //   a whole manifest          its fingerprint. Two fields that hold a whole manifest must
 //                             hold the same one.
@@ -454,6 +589,11 @@ function diffOperation(diffText, given, named) {
 //   - a manifest or a base it holds is not a clean manifest, or a diff is not a clean diff
 //     (src/option-change.mjs): a credential, a Secret, or YAML that is not read
 //   - the scrubber would change its command, its hypothesis, its tool name or its arguments
+//   - its command, its hypothesis or a text of its tool call holds a credential flag, a
+//     credential assignment or a URL with user information once the quotes and backslashes
+//     of a shell are taken away, or cannot be read as a shell would (commandTextIsClean)
+//   - its command is a list with a word that is not a text, or a key of its tool call names
+//     a credential
 //   - it holds a manifest or a diff beside a command or a tool call: it cannot be both
 export function describeOption(option) {
   if (!plain(option)) return null;
@@ -469,16 +609,17 @@ export function describeOption(option) {
   const hasCommand = option.command !== undefined;
   if (hasCommand) {
     if (typeof option.command !== "string" && !Array.isArray(option.command)) return null;
-    const words = Array.isArray(option.command) ? option.command.filter((word) => typeof word === "string") : [option.command];
-    if (!scrubberLeaves(words) || !readCommand(option.command)) return null;
+    const words = Array.isArray(option.command) ? option.command : [option.command];
+    if (!commandIsClean(option.command) || !scrubberLeaves(words) || !readCommand(option.command)) return null;
   }
-  if (option.hypothesis !== undefined && (typeof option.hypothesis !== "string" || scrubText(option.hypothesis) !== option.hypothesis)) return null;
+  if (option.hypothesis !== undefined && (typeof option.hypothesis !== "string" || !commandTextIsClean(option.hypothesis))) return null;
   const hasTool = option.toolName !== undefined || option.tool !== undefined;
   if (hasTool || option.arguments !== undefined || option.input !== undefined) {
     const strings = [];
     const budget = { left: MAX_OPTION_NODES };
     for (const value of [option.toolName, option.tool, option.arguments, option.input]) if (!dataOnly(value, strings, budget)) return null;
     if (!scrubberLeaves(strings)) return null;
+    for (const value of [option.toolName, option.tool, option.arguments, option.input]) if (!toolTextIsClean(value)) return null;
     // And as the JSON they are sent as, where a key stands beside its value. Every value was
     // read from its descriptor above, so writing it out calls nothing of the caller's.
     for (const value of [option.tool, option.arguments, option.input]) {

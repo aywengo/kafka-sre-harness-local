@@ -315,6 +315,22 @@ test("the pages say what a dream does with option scores, and the help says a dr
   ]) {
     assert.equal(memory.includes(word), true, `memory-architecture.md names ${word}`);
   }
+  // A credential flag behind a shell quote or a backslash is still one, in a command, a hypothesis and a tool call.
+  for (const word of [
+    "nothing of a credential is kept, in any form",
+    "A command and a hypothesis are screened again after shell quote and backslash stripping",
+    "A quoted or escaped credential flag (`'--token'`, `\"--client-key-data\"`, `--'token'`, `'-- token'`, `--\\token`) gets no candidate and no hash, with or without a value after it.",
+    "`tokenize` in `src/policy.mjs`",
+    "A word that is itself a command (`sh -c \"...\"`) is read the same way, three deep. Deeper than that it is refused, and so is a wrapper whose inner quotes are escaped.",
+    "An unbalanced quote (the apostrophe in `the broker's disk`), a line break or a tab in a hypothesis or in a text of a tool call refuses the option",
+    "Such an option is still counted in `option_count`.",
+    "A quote that is never closed, a backslash at the very end and ANSI-C quoting (`$'...'`) cannot be read with certainty, so they are refused.",
+    "A command that is a list is read word by word and as one line, and a list with a word that is not text is refused.",
+    "a key that names a credential as the write gate reads a key",
+    "A tool call nested deeper than 16 levels is not read and gets no candidate.",
+  ]) {
+    assert.equal(memory.includes(word), true, `memory-architecture.md names ${word}`);
+  }
   // Only the way a line ends is normalized, and a diff says its file is removed only with /dev/null.
   for (const word of [
     "`changeBody`", "`patchBody`",
