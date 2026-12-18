@@ -277,10 +277,12 @@ export default function writeGate(pi, options = {}) {
   // option is what was asked about, a command or a tool call: the row keeps hashes of it.
   async function recordAsk(result, original, command, environments, option) {
     if (!result?.score) return;
+    const environment = traceEnvironmentFor(original, command, environments);
     await recordScore({
-      environment: traceEnvironmentFor(original, command, environments),
+      environment,
       gateAction: "ask",
-      entries: [{ ...(option ? { option } : {}), score: result.score, selectable: result.score.hardBlocked !== true }],
+      // The candidate names the environment the gate resolved for it, as the row does.
+      entries: [{ ...(option ? { option: { ...option, environment } } : {}), score: result.score, selectable: result.score.hardBlocked !== true }],
       operator: result.operator,
     });
   }

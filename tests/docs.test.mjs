@@ -284,6 +284,12 @@ test("the pages say what a dream does with option scores, and the help says a dr
     assert.equal(memory.includes(word), true, `memory-architecture.md names ${word}`);
   }
   assert.equal(/do not (?:hand|pass)[^.|]*(?:structured option|one yet)/.test(memory), false, "the page no longer says the live surfaces send no candidates");
+  // One episode, one environment, one target and one command, and an apply that writes what the gate saw.
+  for (const word of ["`target_namespace_sha256`", "`target_kind_sha256`", "`bare_action: true`", "`isBareCommand`", "`hashOptionNamespace`", "`hashOptionKind`", "`dreamItemRevision`", "the inbox entry changed while it was being verified", "an abstention is never a wrong label", "Two episodes that list one id link nothing.", "`Service/orders` is never `Pod/orders` or `KafkaTopic/orders`", "never stand in for each other", "A word that holds the sentence together is never the resource name in it", "`-n a --namespace b` is `-n b`"]) {
+    assert.equal(memory.includes(word), true, `memory-architecture.md names ${word}`);
+  }
+  assert.match(memory, /A candidate, hashed or plain, may hold `environment`: the one environment the write gate resolved for that option/);
+  assert.match(await read("architecture.md"), /`dreamItemRevision`/);
   for (const name of ["architecture.md", "verifier.md"]) assert.match(await read(name), /`hypothesis_sha256` and `target_sha256`/, name);
   assert.match(await read("architecture.md"), /`calibrateOptionEvals`/);
   const verifier = await read("verifier.md");

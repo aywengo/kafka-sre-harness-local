@@ -91,6 +91,7 @@ function readCommand(command) {
   // Every flag that is kept, as [name, value or null], and the words from "--" on.
   const ordered = [];
   let tail = [];
+  let namespace = "";
   for (let index = 1; index < words.length; index += 1) {
     const word = words[index];
     if (word === "--") {
@@ -112,12 +113,15 @@ function readCommand(command) {
       index += 1;
     }
     flags.set(name, value ?? "");
+    // -n and --namespace are one flag. Given twice, the last one in the order of the words
+    // is the namespace, as kubectl reads it.
+    if (NAMESPACE_FLAGS.has(name)) namespace = value ?? "";
     if (DROPPED_FLAGS.has(name)) continue;
     ordered.push([name, value]);
     kept.push(word);
     if (takesNext && value !== null) kept.push(value);
   }
-  const found = { namespace: flags.get("-n") ?? flags.get("--namespace") ?? "" };
+  const found = { namespace };
   let verb = "";
   if (KUBE_TOOLS.has(tool)) {
     const rest = [...positionals];
@@ -154,7 +158,28 @@ function readCommand(command) {
       found.resource = flags.get("--entity-name");
     }
   }
-  return { text: kept.join(" "), tool, verb, target: targetOf(found), key: commandKey(tool, verb, found, positionals, ordered, tail) };
+  return { text: kept.join(" "), tool, verb, target: targetOf(found), key: commandKey(tool, verb, found, positionals, ordered, tail), bare: bareCommand(tool, verb, found, positionals, ordered, tail) };
+}
+
+// Whether a kubectl, oc or helm command is its verb, its target and a namespace, and nothing
+// else: no other flag, no other word and nothing after "--". "delete pod a -n kafka" is bare.
+// The same with --force, a patch, a count of replicas or a label is not. A Kafka tool's
+// command is all flags, so it is never bare.
+function bareCommand(tool, verb, found, positionals, ordered, tail) {
+  if (!verb || !found.resource || tail.length > 0) return false;
+  if (ordered.some(([name]) => !NAMESPACE_FLAGS.has(name))) return false;
+  if (tool === "helm") return positionals.length === 2;
+  if (!KUBE_TOOLS.has(tool)) return false;
+  const rest = positionals.slice(verb.split(" ").length);
+  const oneWord = KUBE_POD_VERBS.has(verb) || KUBE_NODE_VERBS.has(verb) || String(rest[0] ?? "").includes("/");
+  return rest.length === (oneWord ? 1 : 2);
+}
+
+// Whether a line is a bare command (see bareCommand). Text that is no command is not.
+export function isBareCommand(text) {
+  const joined = Array.isArray(text) ? text.filter((word) => typeof word === "string").join(" ") : text;
+  if (typeof joined !== "string") return false;
+  return readCommand(joined.replaceAll("`", ""))?.bare === true;
 }
 
 // Short and plural names of a kind, as one word: "pods" and "po" are "pod".
@@ -245,6 +270,16 @@ export function hashOptionTarget(resource) {
   return createHash("sha256").update(`ksre:option-target:v1\0${String(resource).trim().toLowerCase()}`).digest("hex");
 }
 
+// The namespace and the kind of a target, each with a prefix of its own. A kind is hashed in
+// its canonical form, so "pods", "po" and "Pod" are one hash.
+export function hashOptionNamespace(namespace) {
+  return createHash("sha256").update(`ksre:option-namespace:v1\0${String(namespace).trim().toLowerCase()}`).digest("hex");
+}
+
+export function hashOptionKind(kind) {
+  return createHash("sha256").update(`ksre:option-kind:v1\0${canonicalKind(kind)}`).digest("hex");
+}
+
 // kind, metadata.name and metadata.namespace of the first document of a manifest, read
 // with line patterns: nothing is parsed as YAML and nothing else is taken.
 function readManifest(text) {
@@ -283,26 +318,28 @@ function hypothesisText(value) {
 // It also gives `verb`, what the option does in one or two words, and `key`, the canonical
 // key of the whole option for hashing. hypothesis is "" when no text short and clean enough
 // to store can be made; the key of a command is made from the whole command either way.
-function describeOption(option) {
+// `bare` says the option is a bare command (see bareCommand).
+export function describeOption(option) {
   if (!plain(option)) return null;
   const explicitTarget = plain(option.target) ? targetOf(option.target) : null;
   const explicit = hypothesisText(option.hypothesis);
   const hasCommand = typeof option.command === "string" || Array.isArray(option.command);
   if (explicit) {
     const read = hasCommand ? readCommand(option.command) : null;
-    return { hypothesis: explicit, key: canonicalHypothesisKey(explicit), verb: read?.verb ?? "", target: explicitTarget ?? read?.target ?? null };
+    return { hypothesis: explicit, key: canonicalHypothesisKey(explicit), verb: read?.verb ?? "", target: explicitTarget ?? read?.target ?? null, bare: isBareCommand(explicit) };
   }
   if (hasCommand) {
     const read = readCommand(option.command);
     if (!read) return null;
     const target = explicitTarget ?? read.target;
+    const bare = read.bare === true;
     // A command the scrubber would change is not hashed either: nothing of a credential is kept, in any form.
     const key = scrubText(read.text) === read.text ? (read.key ?? canonicalHypothesisKey(read.text)) : "";
     const whole = hypothesisText(read.text);
-    if (whole) return { hypothesis: whole, key, verb: read.verb, target };
+    if (whole) return { hypothesis: whole, key, verb: read.verb, target, bare };
     // A command too long to keep is named by its tool, its verb and what it is about.
     const short = hypothesisText([read.tool, read.verb, target?.kind && target?.resource ? `${target.kind}/${target.resource}` : (target?.resource ?? "")].filter(Boolean).join(" "));
-    return { hypothesis: short && read.tool && read.verb && target?.resource ? short : "", key, verb: read.verb, target };
+    return { hypothesis: short && read.tool && read.verb && target?.resource ? short : "", key, verb: read.verb, target, bare };
   }
   const manifest = readManifest(option.manifest) ?? readManifest(option.proposed) ?? readManifest(option.manifest_yaml) ?? readDiff(option.diff);
   if (manifest) {
@@ -358,12 +395,17 @@ function candidateOf(entry, { hashCandidates = false } = {}) {
     ? {
       hypothesis_sha256: hashOptionHypothesis(found.key),
       ...(closedVerb ? { verb: closedVerb } : {}),
+      ...(found.bare === true ? { bare_action: true } : {}),
       ...(found.target?.resource ? { target_sha256: hashOptionTarget(found.target.resource) } : {}),
-      ...(closedKind ? { target_kind: closedKind } : {}),
+      ...(found.target?.namespace ? { target_namespace_sha256: hashOptionNamespace(found.target.namespace) } : {}),
+      // A kind on the list is kept as its word. Any other kind is kept as a hash, never as text.
+      ...(closedKind ? { target_kind: closedKind } : (kind ? { target_kind_sha256: hashOptionKind(kind) } : {})),
     }
     : { hypothesis: found.hypothesis, ...(found.target ? { target: found.target } : {}) };
   const candidate = {
     ...named,
+    // The environment the write gate resolved for this one option, when the caller says it.
+    ...(Object.hasOwn(entry.option, "environment") ? { environment: traceEnvironment(entry.option.environment) } : {}),
     risk_pct: risk,
     solves_pct: solves,
     blocked: entry.selectable === false || entry.score.hardBlocked === true,

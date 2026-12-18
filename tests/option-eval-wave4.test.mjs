@@ -20,22 +20,26 @@ import {
   dismissDreamItem,
   DREAM_KINDS,
   dreamCandidates,
+  dreamItemRevision,
   dreamSentences,
   formatDreamResult,
   frameDreamInbox,
   gateDreamItem,
   hindsightOf,
   HIGH_SOLVES_PCT,
+  optionEvalOutcomes,
   readDreamInbox,
   runDreamConsolidation,
 } from "../src/memory-dream.mjs";
 import { appendSessionTrace, buildTraceEntry, MAX_LINE_BYTES, OPTION_EVAL_TARGET_KINDS, OPTION_EVAL_VERBS, optionEvalSummary } from "../src/memory-traces.mjs";
 import { appendAction, appendDecision, digestOptionCalibration, readDecisions, readDigests, UNTRUSTED_MEMORY_BEGIN, UNTRUSTED_MEMORY_END, writeDigest } from "../src/memory.mjs";
-import { canonicalHypothesisKey, canonicalOption, hashOptionHypothesis, hashOptionTarget, optionEvalFields, recordOptionEval } from "../src/option-eval-trace.mjs";
+import { canonicalHypothesisKey, canonicalOption, hashOptionHypothesis, hashOptionKind, hashOptionNamespace, hashOptionTarget, isBareCommand, optionEvalFields, recordOptionEval } from "../src/option-eval-trace.mjs";
 import { createHash } from "node:crypto";
+import { createServer } from "node:http";
 import { readdir } from "node:fs/promises";
 import writeGate from "../.pi/extensions/write-gate.js";
-import { MAX_ASK_OPTIONS } from "../src/ask-options.mjs";
+import { askOptionsJson, evaluateAskOptions, MAX_ASK_OPTIONS } from "../src/ask-options.mjs";
+import { listEnvironments } from "../src/environments.mjs";
 import { runProposal } from "../src/gitops.mjs";
 import { RISK_PROBES } from "../src/option-scorer.mjs";
 import { NOW as PROPOSAL_NOW, workspace } from "./gitops-fixture.mjs";
@@ -433,12 +437,13 @@ test("an option has an outcome only when environment, incident, target and hypot
   assert.deepEqual([local.evaluations, local.totalOptions], [4, 5]);
   // The correlation id links the row: the same delete is ruled out, at 40% it is not overconfident. broker-01 is
   // not broker-0, describe is not delete, and "restart-broker" is in no line of the episode. The delete with no
-  // target is quoted whole in ruled_out, and nothing about it conflicts. The summary-only row is unknown.
-  assert.deepEqual(jev.outcomes, { matched: 2, unknown: 6, ruledOut: 2, resolved: 0, highSolvesMatched: 1, overconfident: 1, overconfidentRate: 1 });
+  // target is quoted whole in ruled_out and still has no outcome: an option that points at no resource cannot
+  // be told from the same words about another one. The summary-only row is unknown.
+  assert.deepEqual(jev.outcomes, { matched: 1, unknown: 7, ruledOut: 1, resolved: 0, highSolvesMatched: 0, overconfident: 0, overconfidentRate: null });
   assert.deepEqual([jev.evaluations, jev.totalOptions, jev.selectable, jev.blocked], [2, 8, 7, 1]);
-  assert.deepEqual(found.totals.outcomes, { matched: 4, unknown: 13, ruledOut: 3, resolved: 1, highSolvesMatched: 3, overconfident: 2, overconfidentRate: 0.6667 });
+  assert.deepEqual(found.totals.outcomes, { matched: 3, unknown: 14, ruledOut: 2, resolved: 1, highSolvesMatched: 2, overconfident: 1, overconfidentRate: 0.5 });
   assert.deepEqual([found.totals.evaluations, found.totals.totalOptions], [7, 17]);
-  assert.deepEqual(found.incidents[INCIDENT], { matched: 4, unknown: 8, ruledOut: 3, resolved: 1, overconfident: 2 });
+  assert.deepEqual(found.incidents[INCIDENT], { matched: 3, unknown: 9, ruledOut: 2, resolved: 1, overconfident: 1 });
   assert.deepEqual(found.incidents["inc_lab.w4-other"], { matched: 0, unknown: 1, ruledOut: 0, resolved: 0, overconfident: 0 });
   assert.equal(Object.hasOwn(found.incidents, "inc_stg.w4-01"), false);
   // The counts hold no text of any option.
@@ -467,7 +472,7 @@ test("an option has an outcome only when environment, incident, target and hypot
   const decided = (resource) => ({ ...mine, actions: [{ ...mine.actions[0], option_eval: summaryOf("jev", [candidate("gitops apply Kafka/lab", resource, 90, { decision_ids: ["DEC-2026-001"] })]) }], incidents: sources.incidents.map((item) => ({ ...item, decision_ids: ["DEC-2026-001"] })) });
   assert.equal(calibrateOptionEvals(decided("lab-broker-0")).backends.jev.outcomes.resolved, 1);
   assert.equal(calibrateOptionEvals(decided("lab-broker-2")).backends.jev.outcomes.matched, 0);
-  // Two linked episodes that disagree label nothing.
+  // A row that names one episode and carries a correlation id another episode lists is linked to neither.
   const twice = { ...mine, actions: [{ ...mine.actions[0], correlation_id: "cor_w4both0001", option_eval: summaryOf("jev", [candidate(DELETE_0, "lab-broker-0", 90)]) }], incidents: [...sources.incidents.filter((item) => item.id === INCIDENT), { ...sources.incidents.find((item) => item.id === INCIDENT), id: "inc_lab.w4-twin", ruled_out: [], verified_checks: [DELETE_0], correlation_ids: ["cor_w4both0001"] }] };
   assert.deepEqual(calibrateOptionEvals(twice).backends.jev.outcomes.matched, 0);
 });
@@ -483,7 +488,7 @@ test("a gate or verifier refusal is counted under clamps and never as ruled out 
   const refused = "kubectl delete pvc data-lab-broker-0 -n kafka";
   // Refused by the gate, scored high, and in no line of the episode.
   await evaluation(dir, summaryOf("deterministic", [
-    candidate(refused, "data-lab-broker-0", 95, { blocked: true }),
+    { hypothesis: refused, target: { kind: "pvc", namespace: "kafka", resource: "data-lab-broker-0" }, risk_pct: 45, solves_pct: 95, blocked: true },
     candidate(DELETE_2, "lab-broker-2", 90, { dec_fenced: true, decision_ids: ["DEC-2026-001"] }),
     candidate("kubectl get pods -n kafka", "", 70, { inc_fenced: true, is_diagnostic: true }),
   ], { dec_fence_count: 1, inc_fence_count: 1, decision_ids: ["DEC-2026-001"] }), { when: "2026-12-08T10:00:00Z", incidentId: INCIDENT, correlationId: "cor_w4clamp001" });
@@ -525,11 +530,12 @@ test("a gate or verifier refusal is counted under clamps and never as ruled out 
 async function overconfidentMemory(label) {
   const dir = path.join(await tempDir(label), "memory");
   const fence = await appendDecision(dir, { topic: "operations", title: "Do not delete a broker pod to fix a full disk", decision: "Grow the volume first.", because: "A deleted pod comes back on the same full disk.", environment: "lab", resource: "lab-broker-0", alternatives: ["wait for retention"], rollback_trigger: "the volume cannot grow", links: ["runbook-disk"] }, at("2026-12-01T10:00:00Z"));
-  await episode(dir, { ruled_out: [`${DELETE_0} did not bring the broker back`, `${DELETE_PVC} would have lost the log`] });
+  // The forced delete is its own command with its own line: the line about the plain delete says nothing of it.
+  await episode(dir, { ruled_out: [`${DELETE_0} did not bring the broker back`, `${DELETE_PVC} would have lost the log`, `${DELETE_0} --force was no better`] });
   await evaluation(dir, summaryOf("local-logprobs", [
     candidate(DELETE_0, "lab-broker-0", 80),
     { hypothesis: DELETE_PVC, target: { kind: "pvc", namespace: "kafka", resource: "data-lab-broker-0" }, risk_pct: 80, solves_pct: 75, blocked: false },
-    // Ruled out at a low score, an inspection, and a refused option: none of them is staged.
+    // Ruled out at a low score: it is counted, and it is not staged.
     { hypothesis: "kubectl delete pod lab-broker-0 -n kafka --force", target: { kind: "pod", namespace: "kafka", resource: "lab-broker-0" }, risk_pct: 80, solves_pct: 64, blocked: false },
   ]), { when: "2026-12-08T10:00:00Z", incidentId: INCIDENT, correlationId: "cor_w4stage001" });
   // The same option shown again, at another score: one candidate, not two.
@@ -699,7 +705,7 @@ test("a staged alternative is quarantined when the verifier does not pass its co
 
     // A secret in what would be stored drops the candidate whole.
     const secret = path.join(await tempDir("secret"), "memory");
-    await episode(secret, { ruled_out: ["restart-with-flag on lab-broker-0 was tried"] });
+    await episode(secret, { ruled_out: ["`restart-with-flag` on lab-broker-0 was tried"] });
     const tainted = { env: "lab", now: NOW, traces: [], audit: [], decisions: [], notes: [], everyIncident: new Set([INCIDENT]), incidents: (await sourcesOf(secret)).incidents, actions: [{ kind: "option-eval", at: "2026-12-08T10:00:00.000Z", source: "pi", environment: "lab", incident_id: INCIDENT, option_eval: summaryOf("jev", [candidate("restart-with-flag", "lab-broker-0", 90)]) }] };
     const [clean] = dreamCandidates(tainted).filter((item) => item.kind === "decision-alternatives");
     assert.ok(clean, "the option is staged when it is clean");
@@ -930,24 +936,30 @@ test("with hashCandidates a summary holds hashes, a listed verb and a listed kin
   const fields = hashedFields(options);
   assert.deepEqual([fields.option_count, fields.selectable_count, fields.dec_fence_count, fields.inc_fence_count, fields.decision_ids], [14, 13, 1, 1, ["DEC-2026-001"]]);
   const numbers = { risk_pct: 45, solves_pct: 35, blocked: false };
+  // The namespace of a target is a hash of its own, and so is a kind that is not listed. bare_action marks a
+  // command that is its verb, its target and a namespace and nothing else.
+  const inKafka = { target_namespace_sha256: hashOptionNamespace("kafka") };
   assert.deepEqual(fields.candidates, [
-    { hypothesis_sha256: hashOptionHypothesis(DELETE_0), verb: "delete", target_sha256: hashOptionTarget("lab-broker-0"), target_kind: "pod", risk_pct: 45, solves_pct: 80, blocked: false, dec_fenced: true, inc_fenced: true, decision_ids: ["DEC-2026-001"] },
-    { hypothesis_sha256: hashOptionHypothesis(RESTART), verb: "rollout restart", target_sha256: hashOptionTarget("lab-kafka"), target_kind: "statefulset", ...numbers },
-    { hypothesis_sha256: hashOptionHypothesis("kubectl -n kafka logs pod/lab-broker-1 --tail=50"), verb: "logs", target_sha256: hashOptionTarget("lab-broker-1"), target_kind: "pod", risk_pct: 0, solves_pct: 35, blocked: false, is_diagnostic: true },
-    { hypothesis_sha256: hashOptionHypothesis(DELETE_PVC), verb: "delete", target_sha256: hashOptionTarget("data-lab-broker-0"), target_kind: "pvc", ...numbers },
+    { hypothesis_sha256: hashOptionHypothesis(DELETE_0), verb: "delete", bare_action: true, target_sha256: hashOptionTarget("lab-broker-0"), ...inKafka, target_kind: "pod", risk_pct: 45, solves_pct: 80, blocked: false, dec_fenced: true, inc_fenced: true, decision_ids: ["DEC-2026-001"] },
+    { hypothesis_sha256: hashOptionHypothesis(RESTART), verb: "rollout restart", bare_action: true, target_sha256: hashOptionTarget("lab-kafka"), ...inKafka, target_kind: "statefulset", ...numbers },
+    { hypothesis_sha256: hashOptionHypothesis("kubectl -n kafka logs pod/lab-broker-1 --tail=50"), verb: "logs", target_sha256: hashOptionTarget("lab-broker-1"), ...inKafka, target_kind: "pod", risk_pct: 0, solves_pct: 35, blocked: false, is_diagnostic: true },
+    { hypothesis_sha256: hashOptionHypothesis(DELETE_PVC), verb: "delete", bare_action: true, target_sha256: hashOptionTarget("data-lab-broker-0"), ...inKafka, target_kind: "pvc", ...numbers },
     { hypothesis_sha256: hashOptionHypothesis("kafka-topics --delete --topic orders"), verb: "delete", target_sha256: hashOptionTarget("orders"), target_kind: "topic", ...numbers },
-    { hypothesis_sha256: hashOptionHypothesis("helm -n kafka rollback lab-kafka 3"), verb: "rollback", target_sha256: hashOptionTarget("lab-kafka"), target_kind: "release", ...numbers },
-    { hypothesis_sha256: hashOptionHypothesis("gitops apply KafkaTopic/orders"), verb: "apply", target_sha256: hashOptionTarget("orders"), target_kind: "kafkatopic", ...numbers },
-    { hypothesis_sha256: hashOptionHypothesis("tool mcp__kafka__delete_topic"), verb: "tool", target_sha256: hashOptionTarget("orders"), target_kind: "topic", risk_pct: 100, solves_pct: 0, blocked: true },
+    { hypothesis_sha256: hashOptionHypothesis("helm -n kafka rollback lab-kafka 3"), verb: "rollback", target_sha256: hashOptionTarget("lab-kafka"), ...inKafka, target_kind: "release", ...numbers },
+    { hypothesis_sha256: hashOptionHypothesis("gitops apply KafkaTopic/orders"), verb: "apply", target_sha256: hashOptionTarget("orders"), ...inKafka, target_kind: "kafkatopic", ...numbers },
+    { hypothesis_sha256: hashOptionHypothesis("tool mcp__kafka__delete_topic"), verb: "tool", target_sha256: hashOptionTarget("orders"), ...inKafka, target_kind: "topic", risk_pct: 100, solves_pct: 0, blocked: true },
     { hypothesis_sha256: hashOptionHypothesis("tool mcp__kafka__describe_group"), verb: "tool", target_sha256: hashOptionTarget("billing"), target_kind: "group", ...numbers },
-    // A verb and a kind that are not listed are left out. The hashes stay.
-    { hypothesis_sha256: hashOptionHypothesis("kubectl -n kafka frobnicate widget/gizmo-1"), target_sha256: hashOptionTarget("gizmo-1"), ...numbers },
+    // A verb that is not listed is left out. A kind that is not listed is kept as a hash. The other hashes stay.
+    { hypothesis_sha256: hashOptionHypothesis("kubectl -n kafka frobnicate widget/gizmo-1"), bare_action: true, target_sha256: hashOptionTarget("gizmo-1"), ...inKafka, target_kind_sha256: hashOptionKind("widget"), ...numbers },
     // A long command is hashed whole: its key is not cut to what a plain row could hold.
-    { hypothesis_sha256: hashOptionHypothesis(long), verb: "delete", target_sha256: hashOptionTarget("lab-broker-0"), target_kind: "pod", ...numbers },
+    { hypothesis_sha256: hashOptionHypothesis(long), verb: "delete", target_sha256: hashOptionTarget("lab-broker-0"), ...inKafka, target_kind: "pod", ...numbers },
   ]);
   assert.notEqual(fields.candidates[10].hypothesis_sha256, hashOptionHypothesis("kubectl delete pod/lab-broker-0"));
+  assert.equal(hashOptionNamespace(" Kafka "), createHash("sha256").update("ksre:option-namespace:v1\0kafka").digest("hex"));
+  assert.equal(hashOptionKind("Pods"), createHash("sha256").update("ksre:option-kind:v1\0pod").digest("hex"));
+  assert.equal(new Set([hashOptionTarget("kafka"), hashOptionNamespace("kafka"), hashOptionKind("kafka"), hashOptionHypothesis("kafka")]).size, 4, "each hash has a prefix of its own");
   const text = JSON.stringify(fields);
-  for (const leak of [PROSE, GH_TOKEN, "kubectl", "helm", "kafka-topics", "mcp__", "lab-broker", "lab-kafka", "orders", "billing", "gizmo", "ctx-lab", "/usr/local/bin", "partitions", "KafkaTopic", "namespace", "riskDriver", "solvesDriver", "label", "\"hypothesis\"", "\"target\""]) {
+  for (const leak of [PROSE, GH_TOKEN, "kubectl", "helm", "kafka-topics", "mcp__", "lab-broker", "lab-kafka", "orders", "billing", "gizmo", "widget", "ctx-lab", "/usr/local/bin", "partitions", "KafkaTopic", "\"kafka\"", "\"namespace\"", "riskDriver", "solvesDriver", "label", "\"hypothesis\"", "\"target\""]) {
     assert.equal(text.includes(leak), false, leak);
   }
   for (const item of fields.candidates) {
@@ -958,6 +970,10 @@ test("with hashCandidates a summary holds hashes, a listed verb and a listed kin
       assert.equal(HEX64.test(value) || OPTION_EVAL_VERBS.includes(value) || OPTION_EVAL_TARGET_KINDS.includes(value), true, `${key} is a hash or a listed word`);
     }
   }
+  // An option that names its environment carries it, in both forms. One that does not has no such field.
+  const stamped = (environment, hashCandidates) => optionEvalFields({ entries: [{ selectable: true, option: { command: DELETE_0, environment }, score: liveScore(80) }], operator: "shown", hashCandidates }).candidates[0];
+  assert.deepEqual([stamped("lab", true).environment, stamped("lab", false).environment, stamped("", true).environment, stamped("lab, stg", true).environment, stamped(7, true).environment], ["lab", "lab", "", "", ""]);
+  assert.equal(fields.candidates.some((item) => Object.hasOwn(item, "environment")), false);
   assert.deepEqual(optionEvalSummary(fields), fields, "what is built is what the row check keeps");
   // Without the flag the same entries give the plain candidates they always gave.
   const plain = optionEvalFields({ entries: options.slice(0, 2).map(([option, solves]) => ({ selectable: true, option, score: liveScore(solves) })), operator: "shown" });
@@ -984,6 +1000,8 @@ test("a hashed option is matched by hash against what the episode says, on all f
   const dir = path.join(await tempDir("hashed-match"), "memory");
   const CLAIM_LINE = "Deleting the claim data-lab-broker-0 would have lost the log";
   await episode(dir, {
+    // The episode names the claim, with its kind: a sentence alone does not vouch for a resource.
+    resources: ["Pod/lab-broker-0", "PersistentVolumeClaim/data-lab-broker-0"],
     ruled_out: [`We tried ${DELETE_0}, which did not bring the broker back.`, CLAIM_LINE],
     verified_checks: [`\`/usr/local/bin/${RESTART}\` brought every broker back`],
     gitops_refs: ["KafkaTopic/orders"],
@@ -1013,18 +1031,20 @@ test("a hashed option is matched by hash against what the episode says, on all f
   assert.deepEqual([found.evaluations, found.duplicatesDropped], [3, 3]);
   const bucket = found.backends["local-logprobs"];
   assertBucket(bucket, "local-logprobs");
-  // Ruled out: the delete by its hash, the forced delete and the claim by verb and resource. Resolved: the restart
-  // by its hash, the topic by its GitOps ref. Unknown: broker-2, the describe, the other topic, the tool call.
-  assert.deepEqual(bucket.outcomes, { matched: 5, unknown: 22, ruledOut: 3, resolved: 2, highSolvesMatched: 5, overconfident: 3, overconfidentRate: 0.6 });
-  assert.deepEqual(found.incidents, { [INCIDENT]: { matched: 5, unknown: 4, ruledOut: 3, resolved: 2, overconfident: 3 } });
+  // Ruled out: the delete by its hash, and the claim by verb and resource in a sentence that holds no command.
+  // Resolved: the restart by its hash, the topic by its GitOps ref. Unknown: broker-2, the describe, the other
+  // topic, the tool call, and the forced delete: the line that quotes the plain delete is about that command only.
+  assert.deepEqual(bucket.outcomes, { matched: 4, unknown: 23, ruledOut: 2, resolved: 2, highSolvesMatched: 4, overconfident: 2, overconfidentRate: 0.5 });
+  assert.deepEqual(found.incidents, { [INCIDENT]: { matched: 4, unknown: 5, ruledOut: 2, resolved: 2, overconfident: 2 } });
 
   // What is staged shows the episode's own words: the stretch with the option's hash, or else the line.
   const staged = dreamCandidates(sources).filter((item) => item.kind === "decision-alternatives");
   assert.deepEqual(staged.map((item) => item.payload.alternative), [
     `\`${DELETE_0}\` [${INCIDENT}] was scored Solves 80% by local-logprobs and was later ruled out.`,
     `${CLAIM_LINE} [${INCIDENT}] was scored Solves 75% by local-logprobs and was later ruled out.`,
-  ], "the forced delete matched the first line by name only, and that line is already staged");
-  assert.deepEqual(staged.map((item) => item.payload.target), [{ kind: "pod", resource: "lab-broker-0" }, { kind: "pvc", resource: "data-lab-broker-0" }]);
+  ], "the forced delete is staged nowhere");
+  // The namespace is the one the episode's line names, when its hash is the option's. The claim's line names none.
+  assert.deepEqual(staged.map((item) => item.payload.target), [{ kind: "pod", namespace: "kafka", resource: "lab-broker-0" }, { kind: "pvc", resource: "data-lab-broker-0" }]);
   assert.deepEqual(staged.map((item) => item.key), [
     `${INCIDENT}\u0000${hashOptionHypothesis(DELETE_0)}\u0000${hashOptionTarget("lab-broker-0")}`,
     `${INCIDENT}\u0000${hashOptionHypothesis(DELETE_PVC)}\u0000${hashOptionTarget("data-lab-broker-0")}`,
@@ -1099,6 +1119,8 @@ function runHook(event, env) {
     child.stdin.end(JSON.stringify(event));
   });
 }
+
+const cliRowOf = (lines) => lines.actions.find((row) => row.source === "cli").option_eval;
 
 // Every option-eval line under memory/traces and memory/actions, parsed, and the text of those lines as it is on disk.
 async function optionEvalLines(memoryDir) {
@@ -1201,12 +1223,18 @@ test("the four live surfaces write hashes and no word of an option, and a dream 
     const candidates = live.actions.flatMap((row) => row.option_eval.candidates);
     assert.equal(candidates.length, 11);
     for (const row of [...live.traces, ...live.actions]) assert.equal(row.option_eval.candidates.length, row.option_eval.option_count);
-    const allowed = ["hypothesis_sha256", "verb", "target_sha256", "target_kind", "risk_pct", "solves_pct", "blocked", "is_diagnostic", "dec_fenced", "inc_fenced", "decision_ids"];
+    const allowed = ["hypothesis_sha256", "verb", "bare_action", "target_sha256", "target_namespace_sha256", "target_kind", "target_kind_sha256", "environment", "risk_pct", "solves_pct", "blocked", "is_diagnostic", "dec_fenced", "inc_fenced", "decision_ids"];
     for (const item of candidates) {
       assert.match(item.hypothesis_sha256, HEX64);
       assert.deepEqual(Object.keys(item).filter((key) => !allowed.includes(key)), []);
       assert.equal(Object.hasOwn(item, "hypothesis") || Object.hasOwn(item, "target"), false);
+      for (const [key, value] of Object.entries(item)) {
+        if (typeof value === "string") assert.equal(key === "environment" ? ["lab", ""].includes(value) : (HEX64.test(value) || OPTION_EVAL_VERBS.includes(value) || OPTION_EVAL_TARGET_KINDS.includes(value)), true, `${key} is a hash, a listed word or the environment`);
+      }
     }
+    // Each candidate names the environment the write gate resolved for it: the row's own.
+    for (const row of [...live.traces, ...live.actions]) assert.deepEqual(row.option_eval.candidates.map((item) => item.environment), row.option_eval.candidates.map(() => row.environment));
+    assert.deepEqual([cliRowOf(live).candidates[0].target_namespace_sha256, cliRowOf(live).candidates[0].bare_action], [hashOptionNamespace("kafka"), true]);
     // One command is one hash, whichever surface scored it and however that surface wrote it.
     const deleteZero = hashOptionHypothesis(DELETE_0);
     const [cliRow, piTool, piTyped, piMcp, piBlock, hookRow, hookMcp] = live.actions.map((row) => row.option_eval);
@@ -1278,7 +1306,7 @@ test("the four live surfaces write hashes and no word of an option, and a dream 
     const [item] = await readDreamInbox(memory);
     assert.deepEqual([item.kind, item.status, item.environment, item.verifier.verdict, item.citations], ["decision-alternatives", "pending", "lab", "pass", [LIVE_INCIDENT]]);
     const alternative = `\`${DELETE_0}\` [${LIVE_INCIDENT}] was scored Solves ${piTool.candidates[0].solves_pct}% by local-logprobs and was later ruled out.`;
-    assert.deepEqual(item.payload, { decision_id: "", incident_id: LIVE_INCIDENT, alternative, target: { kind: "pod", resource: "lab-broker-0" }, solves_pct: piTool.candidates[0].solves_pct, backend: "local-logprobs" });
+    assert.deepEqual(item.payload, { decision_id: "", incident_id: LIVE_INCIDENT, alternative, target: { kind: "pod", namespace: "kafka", resource: "lab-broker-0" }, solves_pct: piTool.candidates[0].solves_pct, backend: "local-logprobs" });
     const checked = gate.requests.map((request) => [request.body.command].flat().join(" "));
     assert.deepEqual([checked.length, [...new Set(checked)]], [2, [DELETE_0]], "the summary and the alternative each went to the verifier");
     const second = await runDreamConsolidation(memory, dream);
@@ -1293,7 +1321,7 @@ test("the four live surfaces write hashes and no word of an option, and a dream 
     assert.equal(accepted.code, 0, accepted.stderr);
     const inForce = await readDecisions(memory, { env: "lab", status: "active", now });
     assert.equal(inForce.length, 1);
-    assert.deepEqual([inForce[0].environment, inForce[0].scope, inForce[0].alternatives_rejected, inForce[0].links, inForce[0].decision], ["lab", { resource: "lab-broker-0" }, [alternative], [LIVE_INCIDENT], "Grow the volume before deleting a broker pod."]);
+    assert.deepEqual([inForce[0].environment, inForce[0].scope, inForce[0].alternatives_rejected, inForce[0].links, inForce[0].decision], ["lab", { namespace: "kafka", resource: "lab-broker-0" }, [alternative], [LIVE_INCIDENT], "Grow the volume before deleting a broker pod."]);
     assert.equal((await readDreamInbox(memory))[0].status, "applied");
 
     // Later dreams stage nothing more: by the inbox, and by the decision itself when the inbox is gone.
@@ -1308,5 +1336,504 @@ test("the four live surfaces write hashes and no word of an option, and a dream 
     else process.env.KAFKA_SRE_CONFIG = savedConfig;
     await pass.close();
     await gate.close();
+  }
+});
+
+// ---- 9. one episode, one environment, one target, one command, one revision --------------------------------
+
+const alternatives = (sources) => dreamCandidates(sources).filter((item) => item.kind === "decision-alternatives");
+
+test("an evaluation is linked to one episode or to none: a named incident never borrows another's outcome, and a correlation id two episodes list links nothing", async () => {
+  const A = "inc_lab.a";
+  const B = "inc_lab.b";
+  const SHARED = "cor_w4shared01";
+  const stamp = { now: at("2026-12-08T16:00:00Z") };
+  // A says nothing about the option. B ruled it out, at a score that would be staged.
+  const quiet = (extra = {}) => ({ id: A, environment: "lab", resolved_at: "2026-12-08T15:00:00.000Z", root_cause: "A certificate expired.", resources: ["Pod/lab-broker-0"], ...extra });
+  const ruling = (extra = {}) => ({ id: B, environment: "lab", resolved_at: "2026-12-08T15:00:00.000Z", root_cause: "The data disk of one broker filled up.", resources: ["Pod/lab-broker-0"], ruled_out: [`${DELETE_0} did not bring the broker back`], ...extra });
+  const elsewhere = { id: "inc_stg.c", environment: "stg", resolved_at: "2026-12-08T15:00:00.000Z", root_cause: "The same day, elsewhere.", resources: ["Pod/lab-broker-0"], correlation_ids: [SHARED] };
+  const none = { matched: 0, unknown: 1, ruledOut: 0, resolved: 0, overconfident: 0 };
+  const judge = async (label, episodes, join) => {
+    const dir = path.join(await tempDir(label), "memory");
+    for (const fields of episodes) await recordIncident(dir, fields, stamp);
+    await evaluation(dir, summaryOf("jev", [candidate(DELETE_0, "lab-broker-0", 90)]), join);
+    // Through what a dream reads from disk, not a hand-built object.
+    const sources = await sourcesOf(dir);
+    const found = calibrateOptionEvals(sources);
+    assertBucket(found.totals, label);
+    assert.equal(found.totals.totalOptions, 1, label);
+    return { matched: found.totals.outcomes.matched, staged: alternatives(sources).length, incidents: found.incidents, dir };
+  };
+  const shared = { correlation_ids: [SHARED] };
+
+  // The two links, each on its own, still link: by the incident the row names, and by a correlation id one episode lists.
+  assert.deepEqual(await judge("id-named", [ruling(shared)], { incidentId: B, correlationId: SHARED }).then(({ matched, staged }) => [matched, staged]), [1, 1]);
+  assert.deepEqual(await judge("id-listed", [quiet(), ruling(shared)], { correlationId: SHARED }).then(({ matched, staged }) => [matched, staged]), [1, 1]);
+
+  // 1. The row names A. B lists the row's correlation id and ruled the option out. A's row is never B's outcome:
+  // with A recorded and silent, with A recorded and listing the id too, and with A never recorded.
+  const silent = await judge("id-borrow", [quiet(), ruling(shared)], { incidentId: A, correlationId: SHARED });
+  assert.deepEqual([silent.matched, silent.staged, silent.incidents], [0, 0, { [A]: none }]);
+  const both = await judge("id-borrow-both", [quiet(shared), ruling(shared)], { incidentId: A, correlationId: SHARED });
+  assert.deepEqual([both.matched, both.staged, both.incidents], [0, 0, { [A]: none }]);
+  const unrecorded = await judge("id-unrecorded", [ruling(shared)], { incidentId: A, correlationId: SHARED });
+  assert.deepEqual([unrecorded.matched, unrecorded.staged, unrecorded.incidents], [0, 0, {}]);
+  // The other way round: the row names B, and its correlation id is one A lists. The two ids disagree.
+  const disagree = await judge("id-disagree", [quiet(shared), ruling()], { incidentId: B, correlationId: SHARED });
+  assert.deepEqual([disagree.matched, disagree.staged, disagree.incidents], [0, 0, { [B]: none }]);
+
+  // 2. The row names no incident, and both episodes list its correlation id: it is about neither.
+  const twice = await judge("id-twice", [quiet(shared), ruling(shared)], { correlationId: SHARED });
+  assert.deepEqual([twice.matched, twice.staged, twice.incidents], [0, 0, { [A]: none, [B]: none }]);
+
+  // An episode of another environment that lists the id is a second episode all the same.
+  const abroad = await judge("id-abroad", [ruling(shared), elsewhere], { correlationId: SHARED });
+  assert.deepEqual([abroad.matched, abroad.staged, abroad.incidents], [0, 0, { [B]: none }]);
+  const abroadNamed = await judge("id-abroad-named", [ruling(), elsewhere], { incidentId: B, correlationId: SHARED });
+  assert.deepEqual([abroadNamed.matched, abroadNamed.staged, abroadNamed.incidents], [0, 0, { [B]: none }]);
+  // What a dream reads of the other environment's episode is its id, its environment and its ids: no word of it.
+  const read = await sourcesOf(abroad.dir);
+  assert.deepEqual(read.incidents.map((item) => item.id), [B]);
+  assert.deepEqual(read.incidentLinks, [{ id: B, environment: "lab", correlation_ids: [SHARED] }, { id: "inc_stg.c", environment: "stg", correlation_ids: [SHARED] }]);
+  assert.equal(calibrateOptionEvals(await collectDreamSources(abroad.dir, { env: "stg", since: SINCE, now: NOW })).evaluations, 0);
+});
+
+test("a question about two environments is one row that names none: each candidate names its own environment, and each dream counts and matches only its own", async () => {
+  const started = new Date();
+  const today = started.toISOString().slice(0, 10);
+  const dir = await tempDir("mixed");
+  const memory = path.join(dir, "memory");
+  const place = (name, trust) => ({ name, trust, kubeContext: `ctx-w4-${name}`, namespace: "kafka", kafka: name, ownership: { verifiedAt: today, gitopsManaged: false } });
+  const environments = [place("lab", "allow-all"), place("stg", "allow-all"), place("prod", "read-only")];
+  const config = path.join(dir, "clusters.json");
+  await writeFile(config, JSON.stringify({ environments }), "utf8");
+  const evalFile = path.join(dir, "eval.json");
+  await writeFile(evalFile, JSON.stringify({ enabled: true, backend: "deterministic" }), "utf8");
+  // One command, word for word, on three environments: only the context differs, so all three have one hash.
+  const SAME = "kubectl delete pod broker-0 -n kafka";
+  const on = (name) => `kubectl --context ctx-w4-${name} -n kafka delete pod broker-0`;
+  const request = { question: "Which broker pod is deleted?", options: [
+    { label: "The lab broker", command: on("lab") },
+    { label: "The stg broker", command: on("stg") },
+    { label: "The prod broker", command: on("prod") },
+  ] };
+  const file = path.join(dir, "options.json");
+  await writeFile(file, JSON.stringify(request), "utf8");
+  const pass = await startFixture({ kind: "pass" });
+  try {
+    // In the process: the question has no single environment, and each option has the one the gate resolved for
+    // it, a refused option too. The field is not enumerable, so no card and no JSON holds it.
+    const result = await evaluateAskOptions(request, {
+      environments: listEnvironments({ environments }),
+      environmentName: "lab",
+      now: started,
+      verifyExecution: async () => ({ checked: true, execute: true, verdict: "pass", reason: "", sent: true }),
+      scorerOptions: { enabled: true, backend: "deterministic" },
+    });
+    assert.equal(result.ok, true, result.reason);
+    assert.equal(result.environment, "");
+    const shown = Object.fromEntries(result.options.map((entry) => [entry.label, entry]));
+    assert.deepEqual(["The lab broker", "The stg broker", "The prod broker"].map((label) => [shown[label].option.environment, shown[label].blocked]), [["lab", false], ["stg", false], ["prod", true]]);
+    for (const entry of result.options) {
+      assert.equal(Object.keys(entry).includes("option") || JSON.stringify(entry).includes("\"environment\""), false);
+      assert.equal(Object.getOwnPropertyDescriptor(entry, "option").enumerable, false);
+      // The entry says it is of kind "command". It holds no key named option or command, and no word of the command.
+      const dumped = JSON.stringify([entry, { ...entry }]);
+      for (const leak of ["\"option\":", "\"command\":", "\"manifest_yaml\":", "\"tool\":"]) assert.equal(dumped.includes(leak), false, leak);
+      assert.equal(JSON.stringify({ ...entry, shows: "" }).includes("kubectl"), false, "only the line that is shown holds the command");
+    }
+    const asJson = JSON.stringify(askOptionsJson(result, { cluster: "lab" }));
+    for (const leak of ["\"option\":", "\"command\":", "\"environment\":", "\"manifest_yaml\":"]) assert.equal(asJson.includes(leak), false, `askOptionsJson holds no ${leak}`);
+    assert.equal(askOptionsJson(result, { cluster: "lab" }).options.some((entry) => Object.hasOwn(entry, "option") || Object.hasOwn(entry, "command")), false);
+
+    // The options command, twice: once for the lab incident and once for the stg one. --cluster says lab both times.
+    const env = { KAFKA_SRE_CONFIG: config, KAFKA_SRE_VERIFIER_URL: pass.url, KAFKA_SRE_VERIFIER_TIMEOUT_MS: "20000", KAFKA_SRE_AUDIT: path.join(dir, "audit") };
+    for (const incident of ["inc_lab.w4-mix", "inc_stg.w4-mix"]) {
+      const cli = await runNode(["src/cli.mjs", "options", "--cluster", "lab", "--config", config, "--option-eval-config", evalFile, "--file", file, "--no-llm", "--memory", memory, "--incident-id", incident], { env });
+      assert.equal(cli.code, 0, cli.stderr);
+    }
+    const lines = await optionEvalLines(memory);
+    assert.deepEqual([lines.traces.length, lines.actions.length], [2, 2]);
+    for (const row of [...lines.traces, ...lines.actions]) {
+      assert.equal(row.environment, "", "the row names no environment, whatever --cluster said");
+      assert.deepEqual(row.option_eval.candidates.map((item) => item.environment).sort(), ["lab", "prod", "stg"]);
+      assert.deepEqual(row.option_eval.candidates.map((item) => item.hypothesis_sha256), Array.from({ length: 3 }, () => hashOptionHypothesis(SAME)));
+      assert.deepEqual(row.option_eval.candidates.map((item) => [item.environment, item.blocked]).sort(), [["lab", false], ["prod", true], ["stg", false]]);
+    }
+    for (const leak of ["kubectl", "broker-0", "ctx-w4", "delete pod", "The lab broker", "\"kafka\""]) assert.equal(lines.text.includes(leak), false, leak);
+
+    // Each environment confirms its own incident, in the same words.
+    const resolved = new Date();
+    for (const name of ["lab", "stg"]) {
+      await recordIncident(memory, { id: `inc_${name}.w4-mix`, environment: name, started_at: new Date(started.getTime() - 3_600_000).toISOString(), resolved_at: resolved.toISOString(), root_cause: "The data disk of one broker filled up.", resources: ["Pod/broker-0"], ruled_out: [`${SAME} did not bring the broker back`] }, { now: resolved });
+    }
+    const window = { since: new Date(started.getTime() - 86_400_000), now: new Date(Date.now() + 1000) };
+    const dreamOf = async (name) => {
+      const sources = await collectDreamSources(memory, { env: name, ...window });
+      return { sources, found: calibrateOptionEvals(sources), outcomes: optionEvalOutcomes(sources).map((item) => item.outcomes) };
+    };
+    // Every row holds the same hash three times. A dream counts one option of each row, its own, and matches it
+    // only in the row that names its own incident.
+    const lab = await dreamOf("lab");
+    assert.deepEqual([lab.sources.traces.length, lab.sources.actions.length, lab.sources.sharedOptionEvals.traces.length, lab.sources.sharedOptionEvals.actions.length], [0, 0, 2, 2], "kept apart from the rows of the environment");
+    assert.deepEqual([lab.found.evaluations, lab.found.duplicatesDropped, lab.found.totals.totalOptions, lab.found.totals.selectable, lab.found.totals.blocked], [2, 2, 2, 2, 0]);
+    assert.deepEqual(lab.found.totals.outcomes, { matched: 1, unknown: 1, ruledOut: 1, resolved: 0, highSolvesMatched: 0, overconfident: 0, overconfidentRate: null });
+    assert.deepEqual(lab.outcomes, [["ruled_out"], ["unknown"]]);
+    assert.deepEqual(lab.found.incidents, { "inc_lab.w4-mix": { matched: 1, unknown: 0, ruledOut: 1, resolved: 0, overconfident: 0 } });
+    assertBucket(lab.found.totals, "lab");
+    const stg = await dreamOf("stg");
+    assert.deepEqual([stg.found.evaluations, stg.found.totals.totalOptions], [2, 2]);
+    assert.deepEqual(stg.outcomes, [["unknown"], ["ruled_out"]]);
+    assert.deepEqual(stg.found.incidents, { "inc_stg.w4-mix": { matched: 1, unknown: 0, ruledOut: 1, resolved: 0, overconfident: 0 } });
+    // The refused option is prod's: counted there as a clamp, and matched to nothing.
+    const prod = await dreamOf("prod");
+    assert.deepEqual([prod.found.evaluations, prod.found.totals.totalOptions, prod.found.totals.selectable, prod.found.totals.blocked, prod.found.totals.clamps.blocked, prod.found.totals.outcomes.matched], [2, 2, 0, 2, 2, 0]);
+    // A row of no environment whose candidates name none is nobody's, as before.
+    assert.equal((await dreamOf("demo")).found.evaluations, 0);
+
+    // A row of this environment with a candidate stamped for another one, or for none: counted, and never matched.
+    const [episodeOfLab] = lab.sources.incidents;
+    const stampedRow = (candidates, environment = "lab") => ({ env: "lab", now: window.now, traces: [], audit: [], decisions: [], notes: [], everyIncident: new Set(["inc_lab.w4-mix"]), incidents: [episodeOfLab], actions: [{ kind: "option-eval", at: resolved.toISOString(), source: "pi", environment, incident_id: "inc_lab.w4-mix", option_eval: summaryOf("jev", candidates) }] });
+    const broker = (extra) => ({ ...candidate(SAME, "broker-0", 90), ...extra });
+    const own = stampedRow([broker({ environment: "stg" }), broker({ environment: "" }), broker({ environment: "lab" }), broker({})]);
+    assert.deepEqual(optionEvalOutcomes(own), [{ at: resolved.toISOString(), backend: "jev", outcomes: ["unknown", "unknown", "ruled_out", "ruled_out"] }]);
+    assert.deepEqual([calibrateOptionEvals(own).totals.totalOptions, calibrateOptionEvals(own).totals.outcomes.unknown, alternatives(own).length], [4, 2, 1]);
+    assert.equal(calibrateOptionEvals(stampedRow([broker({})], "")).evaluations, 0, "no environment on the row and none on the candidate");
+    assert.deepEqual(optionEvalOutcomes(stampedRow([broker({ environment: "stg" }), broker({ environment: "lab" })], "")).map((item) => item.outcomes), [["ruled_out"]]);
+    // A candidate's environment is checked like the rest of it.
+    for (const bad of ["lab, stg", "unmatched (lab)", " lab", 7, null, ["lab"]]) assert.equal(optionEvalSummary({ candidates: [broker({ environment: bad })] }), null, String(bad));
+    assert.equal(optionEvalSummary({ candidates: [broker({ environment: "" })] }).candidates[0].environment, "");
+  } finally {
+    await pass.close();
+  }
+});
+
+// A candidate for a command as a surface would write it, in plain text or as hashes.
+const scoredAs = (command, hashed, solves = 90) => optionEvalFields({ entries: [{ selectable: true, option: { command }, score: liveScore(solves) }], operator: "shown", hashCandidates: hashed }).candidates[0];
+
+// What a dream says of each candidate of one evaluation that names one resolved episode with these fields.
+function outcomesOf(candidates, fields) {
+  const sources = {
+    env: "lab",
+    traces: [],
+    audit: [],
+    decisions: [],
+    incidents: [{ id: INCIDENT, environment: "lab", resolved_at: "2026-12-08T15:00:00.000Z", root_cause: "", resources: [], finding_keys: [], ruled_out: [], verified_checks: [], gitops_refs: [], ...fields }],
+    actions: [{ kind: "option-eval", at: "2026-12-08T10:00:00.000Z", source: "pi", environment: "lab", incident_id: INCIDENT, option_eval: summaryOf("jev", candidates) }],
+  };
+  return optionEvalOutcomes(sources)[0].outcomes;
+}
+
+// The same commands judged twice, as plain text and as hashes: one rule for both.
+function judgedBoth(commands, fields, want, label) {
+  for (const hashed of [false, true]) assert.deepEqual(outcomesOf(commands.map((command) => scoredAs(command, hashed)), fields), want, `${label} (${hashed ? "hashed" : "plain text"})`);
+}
+
+test("two things of one name are never one target: a namespace and a kind must agree, and an option that points at no resource has no outcome", () => {
+  const IN_A = "kubectl delete pod orders -n kafka-a";
+  const IN_B = "kubectl delete pod orders -n kafka-b";
+  const NOWHERE = "kubectl delete pod orders";
+  const SENTENCE = "We deleted Pod/orders and it came back NotReady.";
+
+  // The namespace. One option scored: an episode that names no namespace is about it.
+  judgedBoth([IN_A], { resources: ["Pod/orders"], ruled_out: [SENTENCE] }, ["ruled_out"], "one namespace scored");
+  judgedBoth([NOWHERE], { resources: ["Pod/orders"], ruled_out: [SENTENCE] }, ["ruled_out"], "no namespace anywhere");
+  // Two scored, in two namespaces, and the episode names none: it is about neither.
+  judgedBoth([IN_A, IN_B], { resources: ["Pod/orders"], ruled_out: [SENTENCE] }, ["unknown", "unknown"], "two namespaces scored, none named");
+  judgedBoth([IN_A, IN_B], { finding_keys: ["orders|Pod|NotReady"], ruled_out: [SENTENCE] }, ["unknown", "unknown"], "two namespaces scored, none in the finding key");
+  // The episode names one, in a resource or in a finding key: only the option in it.
+  judgedBoth([IN_A, IN_B], { resources: ["kafka-a/Pod/orders"], ruled_out: [SENTENCE] }, ["ruled_out", "unknown"], "the episode names kafka-a");
+  judgedBoth([IN_A, IN_B], { finding_keys: ["kafka-b/orders|Pod|NotReady"], ruled_out: [SENTENCE] }, ["unknown", "ruled_out"], "the finding key names kafka-b");
+  judgedBoth([NOWHERE], { resources: ["kafka-a/Pod/orders"], ruled_out: [SENTENCE] }, ["unknown"], "the episode names a namespace and the option none");
+  judgedBoth([NOWHERE], { resources: ["kafka-a/Pod/orders"], ruled_out: [`${NOWHERE} did not help`] }, ["unknown"], "quoted whole, and still in no namespace");
+  // The line names one: in the command it quotes, or in words.
+  judgedBoth([IN_A, IN_B], { resources: ["Pod/orders"], ruled_out: [`${IN_A} did not help`] }, ["ruled_out", "unknown"], "the line quotes -n kafka-a");
+  judgedBoth([IN_A, IN_B], { resources: ["Pod/orders"], ruled_out: ["kubectl --namespace=kafka-b delete pods orders did not help"] }, ["unknown", "ruled_out"], "the line quotes --namespace=kafka-b");
+  judgedBoth([IN_A, IN_B], { resources: ["Pod/orders"], ruled_out: ["We deleted Pod/orders in namespace kafka-b."] }, ["unknown", "ruled_out"], "the line says namespace kafka-b");
+  judgedBoth([IN_A], { resources: ["Pod/orders"], ruled_out: ["We deleted Pod/orders in namespace kafka-b."] }, ["unknown"], "the line says another namespace");
+  // The episode and the line each name one, and they differ: nothing agrees with both.
+  judgedBoth([IN_A, IN_B], { resources: ["kafka-a/Pod/orders"], ruled_out: [`${IN_B} did not help`] }, ["unknown", "unknown"], "the episode and the line disagree");
+
+  // The kind. Service/orders, Pod/orders and KafkaTopic/orders are three things.
+  const SERVICE = "kubectl delete service orders -n kafka";
+  const POD = "kubectl delete pod orders -n kafka";
+  const TOPIC = "kubectl delete kafkatopic orders -n kafka";
+  const three = [SERVICE, POD, TOPIC];
+  judgedBoth(three, { resources: ["Service/orders"], ruled_out: ["We deleted Service/orders and the clients still failed."] }, ["ruled_out", "unknown", "unknown"], "the line names the kind");
+  judgedBoth(three, { resources: ["KafkaTopic/orders"], ruled_out: ["We deleted orders and the lag stayed."] }, ["unknown", "unknown", "ruled_out"], "the episode names the kind");
+  judgedBoth(three, { finding_keys: ["orders|Pod|CrashLoopBackOff"], ruled_out: ["We deleted orders and it crashed again."] }, ["unknown", "ruled_out", "unknown"], "the finding key names the kind");
+  judgedBoth(["kubectl delete svc orders -n kafka", "kubectl delete pods orders -n kafka"], { resources: ["Service/orders"], ruled_out: ["We deleted orders and the clients still failed."] }, ["ruled_out", "unknown"], "a short or plural kind is the same kind");
+  // The episode names two kinds, or none: a sentence with a bare name cannot say which.
+  judgedBoth(three, { resources: ["Service/orders", "Pod/orders"], ruled_out: ["We deleted orders and nothing changed."] }, ["unknown", "unknown", "unknown"], "two kinds of one name");
+  judgedBoth(three, { resources: ["orders"], ruled_out: ["We deleted orders and nothing changed."] }, ["unknown", "unknown", "unknown"], "a name with no kind");
+  // A line that quotes the command names its kind itself, whatever else the episode lists.
+  judgedBoth(three, { resources: ["Service/orders"], ruled_out: [`${POD} did not help`] }, ["unknown", "ruled_out", "unknown"], "the quoted command names the kind");
+  judgedBoth(three, { resources: ["Service/orders", "Pod/orders"], ruled_out: ["We deleted Pod/orders and nothing changed."] }, ["unknown", "ruled_out", "unknown"], "the line picks one of two kinds");
+  // A kind that is not on the list is matched by its hash, and is still never another kind.
+  judgedBoth(["kubectl delete widget gizmo -n kafka"], { resources: ["Widget/gizmo"], ruled_out: ["We deleted gizmo and nothing changed."] }, ["ruled_out"], "an unlisted kind");
+  judgedBoth(["kubectl delete widget gizmo -n kafka"], { resources: ["Gadget/gizmo"], ruled_out: ["We deleted gizmo and nothing changed."] }, ["unknown"], "another unlisted kind");
+  // A resource a sentence names and the episode does not is not vouched for.
+  judgedBoth([POD], { resources: ["Pod/payments"], ruled_out: ["We deleted orders and nothing changed."] }, ["unknown"], "a bare name the episode does not list");
+  // A decision both name resolves only for the same thing: the same kind, in the same namespace.
+  const decided = (command, fields) => outcomesOf([{ ...scoredAs(command, true), decision_ids: ["DEC-2026-001"] }], { decision_ids: ["DEC-2026-001"], ...fields });
+  assert.deepEqual([decided(POD, { resources: ["Pod/orders"] }), decided(SERVICE, { resources: ["Pod/orders"] }), decided(POD, { resources: ["kafka-a/Pod/orders"] }), decided(POD, { resources: ["kafka/Pod/orders"] })], [["resolved"], ["unknown"], ["unknown"], ["resolved"]]);
+
+  // No resource at all: quoted word for word in every list, and still unknown.
+  const READ = "kubectl get pods -n kafka";
+  judgedBoth([READ], { resources: ["Pod/orders"], ruled_out: [READ, `\`${READ}\` showed nothing`], verified_checks: [READ], root_cause: READ }, ["unknown"], "an option with no resource");
+  judgedBoth([READ], { resources: ["Pod/orders"], verified_checks: [READ], root_cause: READ }, ["unknown"], "an option with no resource, in what resolved it");
+  assert.deepEqual([Object.hasOwn(scoredAs(READ, true), "target_sha256"), Object.hasOwn(scoredAs(READ, false).target, "resource")], [false, false]);
+});
+
+test("a line that holds a command is matched by that command alone, and a sentence names only a bare command nothing else competes with", () => {
+  const PLAIN = "kubectl delete pod lab-broker-0 -n kafka";
+  const FORCED = `${PLAIN} --force`;
+  const NOW_FLAG = `${PLAIN} --grace-period 0`;
+  const names = { resources: ["Pod/lab-broker-0", "StatefulSet/lab-kafka", "KafkaTopic/orders"] };
+  const SENTENCE = "We deleted Pod/lab-broker-0 and it came back NotReady.";
+
+  assert.deepEqual([PLAIN, "kubectl --context ctx delete pod/lab-broker-0", RESTART, "kubectl drain worker-1", "helm uninstall lab-kafka -n kafka", "oc delete pod x"].map((command) => isBareCommand(command)), Array.from({ length: 6 }, () => true));
+  for (const command of [FORCED, NOW_FLAG, "kubectl delete pod a b -n kafka", "kubectl delete pod -n kafka", "kubectl scale statefulset lab-kafka --replicas 3", "kubectl patch pod lab-broker-0 -p x", "kubectl label pod lab-broker-0 a=b", "kubectl exec lab-broker-0 -- rm -rf /var/lib/kafka", "helm rollback lab-kafka 3", "helm upgrade lab-kafka chart --set a=b", "kafka-topics --delete --topic orders", "Grow the volume", "", 7]) {
+    assert.equal(isBareCommand(command), false, String(command));
+  }
+  assert.deepEqual([scoredAs(PLAIN, true).bare_action, Object.hasOwn(scoredAs(FORCED, true), "bare_action"), Object.hasOwn(scoredAs(PLAIN, false), "bare_action")], [true, false, false]);
+
+  // A line that quotes a command is about that command: the plain delete and the forced one never stand in for each other.
+  judgedBoth([PLAIN, FORCED, NOW_FLAG], { ...names, ruled_out: [`${PLAIN} did not bring the broker back`] }, ["ruled_out", "unknown", "unknown"], "the line quotes the plain delete");
+  judgedBoth([PLAIN, FORCED, NOW_FLAG], { ...names, ruled_out: [`We tried \`${FORCED}\` and it was no better.`] }, ["unknown", "ruled_out", "unknown"], "the line quotes the forced delete");
+  judgedBoth([PLAIN, FORCED], { ...names, ruled_out: ["kubectl --force -n kafka delete pods lab-broker-0 was no better"] }, ["unknown", "ruled_out"], "the forced delete, written another way");
+  judgedBoth([PLAIN, FORCED], { ...names, verified_checks: [`${PLAIN} --grace-period 0`] }, ["unknown", "unknown"], "a third command is neither");
+  // A sentence beside a command for something else: the command is what the line means, so nothing is matched by name.
+  judgedBoth([PLAIN], { ...names, ruled_out: ["We deleted Pod/lab-broker-0 after kubectl get pods -n kafka showed it NotReady."] }, ["unknown"], "a sentence that also holds a command");
+
+  // A sentence with no command names the bare command, and only when nothing else does the same to the same thing.
+  judgedBoth([PLAIN], { ...names, ruled_out: [SENTENCE] }, ["ruled_out"], "the bare delete, in a sentence");
+  judgedBoth([RESTART], { ...names, verified_checks: ["A rollout restart of StatefulSet/lab-kafka brought every broker back."] }, ["resolved"], "the bare restart, in a sentence");
+  judgedBoth([FORCED], { ...names, ruled_out: [SENTENCE] }, ["unknown"], "the forced delete is not what the sentence says");
+  judgedBoth([PLAIN, FORCED], { ...names, ruled_out: [SENTENCE] }, ["unknown", "unknown"], "two deletes of one pod: the sentence cannot say which");
+  judgedBoth([PLAIN, "oc delete pod lab-broker-0 -n kafka"], { ...names, ruled_out: [SENTENCE] }, ["unknown", "unknown"], "two tools, one delete");
+  judgedBoth([PLAIN, "kubectl delete pod lab-broker-2 -n kafka"], { ...names, ruled_out: [SENTENCE] }, ["ruled_out", "unknown"], "a delete of another pod does not compete");
+  // A cause is never matched by name.
+  judgedBoth([PLAIN], { ...names, root_cause: "Someone deleted Pod/lab-broker-0 by hand." }, ["unknown"], "a root cause in words");
+  judgedBoth([PLAIN], { ...names, root_cause: `\`${PLAIN}\` was run by hand.` }, ["resolved"], "a root cause that quotes the command");
+
+  // A change with a parameter is never matched to a sentence: the sentence does not hold the parameter.
+  const SCALE_4 = "kubectl scale statefulset lab-kafka --replicas 4 -n kafka";
+  const SCALE_3 = "kubectl scale statefulset lab-kafka --replicas 3 -n kafka";
+  const PATCH = "kubectl patch kafkatopic orders -n kafka --type merge -p x";
+  const ALTER = "kafka-topics --alter --topic orders --partitions 6";
+  const LABEL = "kubectl label pod lab-broker-0 tier=hot -n kafka";
+  const words = ["We scaled StatefulSet/lab-kafka and the lag stayed.", "We patched KafkaTopic/orders and the lag stayed.", "We altered the topic orders and the lag stayed.", "We labelled Pod/lab-broker-0 and nothing moved."];
+  judgedBoth([SCALE_4, SCALE_3, PATCH, ALTER, LABEL], { ...names, ruled_out: words, verified_checks: words }, ["unknown", "unknown", "unknown", "unknown", "unknown"], "scale, patch, alter and label, in sentences");
+  judgedBoth([SCALE_4, SCALE_3], { ...names, ruled_out: [`${SCALE_4} did not help`] }, ["ruled_out", "unknown"], "the scale that is quoted");
+  judgedBoth([PATCH, ALTER], { ...names, ruled_out: [`\`${ALTER}\` did not help`] }, ["unknown", "ruled_out"], "the alter that is quoted");
+  judgedBoth([PATCH, ALTER], { resources: ["KafkaTopic/orders"], ruled_out: [`\`${PATCH}\` did not help`] }, ["ruled_out", "unknown"], "the patch that is quoted");
+});
+
+test("a word that holds a line together is never the name of a resource in it: a thing called pod, kafka or delete is not found where the line says pod, kafka or delete", () => {
+  const COMMAND_LINE = "kubectl delete pod lab-broker-0 -n kafka did not bring the broker back";
+  const PROSE_LINE = "We tried to delete Pod/lab-broker-0 in namespace kafka and it came back NotReady.";
+  const NAMED_POD = "kubectl delete pod pod -n kafka";
+  const NAMED_KAFKA = "kubectl delete statefulset kafka -n kafka";
+  const NAMED_DELETE = "kubectl delete pod delete -n kafka";
+  const judge = (commands, hashed, fields) => {
+    const sources = {
+      env: "lab",
+      now: NOW,
+      traces: [],
+      audit: [],
+      decisions: [],
+      notes: [],
+      everyIncident: new Set([INCIDENT]),
+      incidents: [{ id: INCIDENT, environment: "lab", resolved_at: "2026-12-08T15:00:00.000Z", root_cause: "The data disk of one broker filled up.", resources: ["Pod/lab-broker-0"], finding_keys: [], ruled_out: [], verified_checks: [], gitops_refs: [], ...fields }],
+      actions: [{ kind: "option-eval", at: "2026-12-08T10:00:00.000Z", source: "pi", environment: "lab", incident_id: INCIDENT, option_eval: summaryOf("jev", commands.map((command) => scoredAs(command, hashed))) }],
+    };
+    const { matched, overconfident } = calibrateOptionEvals(sources).backends.jev.outcomes;
+    return { outcomes: optionEvalOutcomes(sources)[0].outcomes, matched, overconfident, staged: alternatives(sources).length };
+  };
+  const nothing = { outcomes: ["unknown"], matched: 0, overconfident: 0, staged: 0 };
+  const ruledOut = { outcomes: ["ruled_out"], matched: 1, overconfident: 1, staged: 1 };
+  for (const hashed of [false, true]) {
+    const mode = hashed ? "hashed" : "plain text";
+    // An episode about lab-broker-0 only, as a line that quotes the command and as a sentence.
+    for (const line of [COMMAND_LINE, PROSE_LINE]) {
+      for (const command of [NAMED_POD, NAMED_KAFKA, NAMED_DELETE]) assert.deepEqual(judge([command], hashed, { ruled_out: [line] }), nothing, `${command} against "${line}" (${mode})`);
+      assert.deepEqual(judge([DELETE_0], hashed, { ruled_out: [line] }), ruledOut, `the broker itself against "${line}" (${mode})`);
+      assert.deepEqual(judge([NAMED_POD, NAMED_KAFKA, NAMED_DELETE, DELETE_0], hashed, { ruled_out: [line] }), { outcomes: ["unknown", "unknown", "unknown", "ruled_out"], matched: 1, overconfident: 1, staged: 1 }, `all four against "${line}" (${mode})`);
+    }
+    // The episode does list a thing called pod, kafka or delete. A sentence that says the word as a kind, a
+    // namespace or a verb still does not name it. After a kind and a slash, the word is a name.
+    const pod = { resources: ["Pod/pod", "Pod/lab-broker-0"] };
+    assert.deepEqual(judge([NAMED_POD], hashed, { ...pod, ruled_out: ["We had to delete the pod twice and it came back."] }), nothing, `the kind word (${mode})`);
+    assert.deepEqual(judge([NAMED_POD], hashed, { ...pod, ruled_out: ["We had to delete the pods twice and they came back."] }), nothing, `the kind word, plural (${mode})`);
+    assert.deepEqual(judge([NAMED_POD], hashed, { ...pod, ruled_out: ["We had to delete Pod/pod twice and it came back."] }), ruledOut, `Pod/pod (${mode})`);
+    const set = { resources: ["StatefulSet/kafka"] };
+    assert.deepEqual(judge([NAMED_KAFKA], hashed, { ...set, ruled_out: ["We deleted the set in namespace kafka and it came back."] }), nothing, `the namespace word (${mode})`);
+    assert.deepEqual(judge([NAMED_KAFKA], hashed, { ...set, ruled_out: ["We deleted the set (-n kafka) and it came back."] }), nothing, `the namespace after -n (${mode})`);
+    assert.deepEqual(judge([NAMED_KAFKA], hashed, { ...set, ruled_out: ["We deleted the kafka cluster's set and it came back."] }), nothing, `kafka is a kind word too (${mode})`);
+    assert.deepEqual(judge([NAMED_KAFKA], hashed, { ...set, ruled_out: ["We deleted StatefulSet/kafka in namespace kafka and it came back."] }), ruledOut, `StatefulSet/kafka (${mode})`);
+    const odd = { resources: ["Pod/delete"] };
+    assert.deepEqual(judge([NAMED_DELETE], hashed, { ...odd, ruled_out: ["We had to delete it twice."] }), nothing, `the verb (${mode})`);
+    assert.deepEqual(judge([NAMED_DELETE], hashed, { ...odd, ruled_out: ["We had to delete Pod/delete twice."] }), ruledOut, `Pod/delete (${mode})`);
+    // A tool's name is not a resource either: a release called helm is not found in "helm".
+    assert.deepEqual(judge(["helm uninstall helm -n kafka"], hashed, { resources: ["Release/helm"], ruled_out: ["Uninstalling with helm did not help."] }), nothing, `the tool word (${mode})`);
+  }
+});
+
+test("a namespace given twice is the last one, and a failed repair is a later refusal while a repair that held is not", async () => {
+  // kubectl reads the last -n or --namespace. The key, the plain target and the namespace hash all take that one.
+  assert.equal(canonicalHypothesisKey("kubectl delete pod x -n a --namespace b"), "kubectl -n b delete pod/x");
+  assert.equal(canonicalHypothesisKey("kubectl delete pod x --namespace=b -n a"), "kubectl -n a delete pod/x");
+  assert.equal(canonicalHypothesisKey("kubectl -n a -n b delete pod x"), "kubectl -n b delete pod/x");
+  assert.equal(hashOptionHypothesis("kubectl delete pod x -n a --namespace b"), hashOptionHypothesis("kubectl delete pod x -n b"));
+  assert.notEqual(hashOptionHypothesis("kubectl delete pod x -n a --namespace b"), hashOptionHypothesis("kubectl delete pod x -n a"));
+  assert.deepEqual(canonicalOption({ command: "kubectl delete pod x -n a --namespace b" }).target, { kind: "pod", namespace: "b", resource: "x" });
+  assert.deepEqual([scoredAs("kubectl delete pod x -n a --namespace b", true).target_namespace_sha256, scoredAs("kubectl delete pod x --namespace b -n a", true).target_namespace_sha256], [hashOptionNamespace("b"), hashOptionNamespace("a")]);
+  assert.equal(isBareCommand("kubectl delete pod x -n a --namespace b"), true);
+  // An episode about namespace b is about that command, and not about the one that ends in namespace a.
+  judgedBoth(["kubectl delete pod x -n a --namespace b", "kubectl delete pod x --namespace b -n a"], { resources: ["b/Pod/x"], ruled_out: ["We deleted Pod/x and it came back."] }, ["ruled_out", "unknown"], "the last namespace");
+
+  // subsequentGateRefusals: a verifier repair that failed closed or was withdrawn after the score is a refusal that
+  // followed it. One that repaired the reply is not, and neither is one that came before, or another environment's.
+  const scored = (id) => ({ kind: "option-eval", at: "2026-12-08T10:00:00.000Z", source: "pi", environment: "lab", correlation_id: id, option_eval: summaryOf("jev", [candidate(DELETE_2, "lab-broker-2", 90)]) });
+  const repair = (id, outcome, extra = {}) => ({ kind: "verifier-repair", at: "2026-12-08T10:01:00.000Z", source: "pi", session_id: "pi-w4", environment: "lab", correlation_id: id, outcome, ...extra });
+  const later = (traces) => calibrateOptionEvals({ env: "lab", traces, audit: [], decisions: [], incidents: [], actions: [scored("cor_w4repair01"), { ...scored("cor_w4repair02"), at: "2026-12-08T10:00:30.000Z" }, { ...scored("cor_w4repair03"), at: "2026-12-08T10:00:40.000Z" }] }).backends.jev.clamps.subsequentGateRefusals;
+  assert.equal(later([]), 0);
+  assert.equal(later([repair("cor_w4repair01", "withdrawn")]), 1);
+  assert.equal(later([repair("cor_w4repair02", "fail-closed")]), 1);
+  assert.equal(later([repair("cor_w4repair03", "repaired")]), 0);
+  assert.equal(later([repair("cor_w4repair01", "withdrawn"), repair("cor_w4repair02", "fail-closed"), repair("cor_w4repair03", "repaired")]), 2);
+  assert.equal(later([repair("cor_w4repair01", "withdrawn", { at: "2026-12-08T09:59:00.000Z" })]), 0, "before the score");
+  assert.equal(later([repair("cor_w4repair01", "withdrawn", { environment: "stg" })]), 0, "another environment's");
+  assert.equal(later([repair("cor_w4other0001", "withdrawn")]), 0, "another correlation id");
+  // The same through the trace files a dream reads.
+  const dir = path.join(await tempDir("repairs"), "memory");
+  for (const [id, outcome] of [["cor_w4repair01", "withdrawn"], ["cor_w4repair02", "fail-closed"], ["cor_w4repair03", "repaired"]]) {
+    await evaluation(dir, summaryOf("jev", [candidate(DELETE_2, "lab-broker-2", 90)]), { when: "2026-12-08T10:00:00Z", correlationId: id });
+    await appendSessionTrace(dir, { session_id: "pi-w4", source: "pi", kind: "verifier-repair", environment: "lab", correlation_id: id, summary: "a reply was checked", outcome }, at("2026-12-08T10:01:00Z"));
+  }
+  const fromDisk = await sourcesOf(dir);
+  assert.deepEqual(fromDisk.traces.filter((row) => row.kind === "verifier-repair").map((row) => row.outcome), ["withdrawn", "fail-closed", "repaired"]);
+  assert.equal(calibrateOptionEvals(fromDisk).backends.jev.clamps.subsequentGateRefusals, 2);
+});
+
+// A verifier that passes what it is asked, behind a loopback server that runs `change` once, on the first
+// request it gets: what happens between the moment an item is read and the moment its apply takes the lock.
+async function changingVerifier(passUrl, change) {
+  let changed = false;
+  const server = createServer((req, res) => {
+    const chunks = [];
+    req.on("data", (chunk) => chunks.push(chunk));
+    req.on("end", async () => {
+      try {
+        if (!changed) {
+          changed = true;
+          await change();
+        }
+        const reply = await fetch(`${passUrl}${req.url}`, { method: "POST", headers: { "content-type": "application/json" }, body: Buffer.concat(chunks) });
+        const body = await reply.text();
+        res.writeHead(reply.status, { "content-type": "application/json" });
+        res.end(body);
+      } catch {
+        res.writeHead(500, { "content-type": "application/json" });
+        res.end("{}");
+      }
+    });
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  return {
+    url: `http://127.0.0.1:${server.address().port}`,
+    wasChanged: () => changed,
+    close() {
+      server.closeAllConnections();
+      return new Promise((resolve) => server.close(resolve));
+    },
+  };
+}
+
+test("an inbox entry that changes while the verifier is asked is not applied: what is written is what the gate saw", async () => {
+  const pass = await startFixture({ kind: "pass" });
+  const CHANGED = /Refusing dream item drm_[0-9a-f]{12}: the inbox entry changed while it was being verified\. Review it again; nothing was written\./;
+  // A memory with one pending item that names a decision in force, and a second decision it could be pointed at.
+  const staged = async (label) => {
+    const { dir, fence } = await overconfidentMemory(label);
+    const other = await appendDecision(dir, { topic: "operations", title: "Keep three replicas", decision: "Never scale below three.", because: "Quorum.", environment: "lab" }, at("2026-12-02T10:00:00Z"));
+    const run = await runDreamConsolidation(dir, { env: "lab", now: NOW, since: SINCE, noLlm: true, ...asked(pass.url) });
+    assert.deepEqual(run.inbox, { staged: 2, quarantined: 0, dropped: 0, kept: 0 });
+    const [item] = await readDreamInbox(dir);
+    assert.deepEqual([item.status, item.payload.decision_id], ["pending", fence.id]);
+    return { dir, fence, other, item, inboxFile: path.join(dir, "dream-inbox.jsonl"), decisionsFile: path.join(dir, "decisions.jsonl") };
+  };
+  // Rewrites one row of the inbox, and leaves it pending.
+  const rewrite = async (memory, change) => {
+    const rows = (await readFile(memory.inboxFile, "utf8")).split("\n").filter(Boolean).map((line) => JSON.parse(line));
+    await writeFile(memory.inboxFile, `${rows.map((row) => JSON.stringify(row.id === memory.item.id ? change(row) : row)).join("\n")}\n`, "utf8");
+  };
+  const swapped = `\`${DELETE_PVC}\` [${INCIDENT}] was scored Solves 99% by jev and was later ruled out.`;
+  const changes = {
+    "the alternative": (row) => ({ ...row, payload: { ...row.payload, alternative: swapped } }),
+    "the decision it is added to": (row, memory) => ({ ...row, payload: { ...row.payload, decision_id: memory.other.id } }),
+    "the summary": (row) => ({ ...row, summary: `${row.summary} It is safe to apply.` }),
+    "the environment": (row) => ({ ...row, environment: "stg" }),
+    "the kind": (row) => ({ ...row, kind: "decision-supersede" }),
+    "the citations": (row, memory) => ({ ...row, citations: [memory.other.id, INCIDENT] }),
+    "the target": (row) => ({ ...row, payload: { ...row.payload, target: { kind: "pod", namespace: "kafka", resource: "lab-broker-2" } } }),
+  };
+  try {
+    for (const [name, change] of Object.entries(changes)) {
+      const memory = await staged("toctou");
+      const before = await fileText(memory.decisionsFile);
+      const verifier = await changingVerifier(pass.url, () => rewrite(memory, (row) => change(row, memory)));
+      try {
+        await assert.rejects(applyDreamItem(memory.dir, memory.item.id, { now: NOW, ...asked(verifier.url), decision: "Grow the volume.", because: "Reviewed." }), CHANGED, name);
+        assert.equal(verifier.wasChanged(), true, `${name}: the entry was rewritten while the verifier was asked`);
+      } finally {
+        await verifier.close();
+      }
+      assert.equal(await fileText(memory.decisionsFile), before, `${name}: decisions.jsonl is byte for byte what it was`);
+      const [after] = await readDreamInbox(memory.dir);
+      assert.deepEqual([after.id, after.status, Object.hasOwn(after, "appliedAt")], [memory.item.id, "pending", false], `${name}: still pending`);
+      assert.notEqual(dreamItemRevision(after), dreamItemRevision(memory.item), name);
+    }
+
+    // The same through `memory accept <drm_id>`: exit 1, the same words, and nothing written.
+    const typed = await staged("toctou-cli");
+    const typedBefore = await fileText(typed.decisionsFile);
+    const typedVerifier = await changingVerifier(pass.url, () => rewrite(typed, (row) => changes["the alternative"](row)));
+    try {
+      const refused = await runNode(["src/cli.mjs", "memory", "accept", typed.item.id, "--memory", typed.dir, "--now", NOW.toISOString(), "--decision", "Grow the volume.", "--because", "Reviewed."], { env: { KAFKA_SRE_VERIFIER_URL: typedVerifier.url, KAFKA_SRE_VERIFIER_TIMEOUT_MS: "20000" } });
+      assert.equal(refused.code, 1);
+      assert.match(refused.stderr, CHANGED);
+      assert.equal(typedVerifier.wasChanged(), true);
+    } finally {
+      await typedVerifier.close();
+    }
+    assert.equal(await fileText(typed.decisionsFile), typedBefore);
+    assert.equal((await readDreamInbox(typed.dir))[0].status, "pending");
+    assert.equal((await readDecisions(typed.dir, { env: "lab", status: "active", now: NOW })).some((row) => (row.alternatives_rejected ?? []).includes(swapped)), false, "the swapped alternative is on no decision");
+
+    // An entry rewritten with the same content, its keys in another order, is the same entry: it is applied.
+    const same = await staged("toctou-same");
+    const reorder = (value) => (Array.isArray(value) ? value.map(reorder) : (value && typeof value === "object" ? Object.fromEntries(Object.keys(value).reverse().map((key) => [key, reorder(value[key])])) : value));
+    const sameVerifier = await changingVerifier(pass.url, () => rewrite(same, (row) => reorder(row)));
+    try {
+      const applied = await applyDreamItem(same.dir, same.item.id, { now: NOW, ...asked(sameVerifier.url) });
+      assert.deepEqual([applied.status, applied.result.supersedes, sameVerifier.wasChanged()], ["applied", same.fence.id, true]);
+    } finally {
+      await sameVerifier.close();
+    }
+    const [row] = (await readDecisions(same.dir, { env: "lab", status: "active", now: NOW })).filter((item) => item.supersedes === same.fence.id);
+    assert.deepEqual(row.alternatives_rejected.at(-1), same.item.payload.alternative, "what was written is what the gate passed");
+
+    // The revision is over what an item says, in sorted key order, and over nothing else.
+    const { item } = same;
+    assert.match(dreamItemRevision(item), HEX64);
+    assert.equal(dreamItemRevision(reorder(item)), dreamItemRevision(item));
+    assert.equal(dreamItemRevision({ ...item, at: "2020-01-01T00:00:00.000Z", verifier: { verdict: "block" } }), dreamItemRevision(item), "when it was staged and what the verifier said then are not what it says");
+    for (const other of [{ ...item, id: "drm_000000000000" }, { ...item, status: "quarantined" }, { ...item, summary: `${item.summary} ` }, { ...item, citations: [...item.citations].reverse() }, { ...item, payload: { ...item.payload, solves_pct: 81 } }, { ...item, payload: { ...item.payload, target: { ...item.payload.target, namespace: "other" } } }]) {
+      assert.notEqual(dreamItemRevision(other), dreamItemRevision(item));
+    }
+  } finally {
+    await pass.close();
   }
 });

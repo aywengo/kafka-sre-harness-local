@@ -219,15 +219,17 @@ async function writeOptionEval(event, audited) {
     const actionDir = traces.resolveMemoryDir({ env: process.env, root });
     const traceDir = traces.resolveTraceDir({ env: process.env, root });
     if (!actionDir && !traceDir) return;
+    const environment = traces.traceEnvironment(audited.gated?.decision?.environment);
     await recordOptionEval({
       actionDir,
       traceDir,
       source: "claude-code",
       sessionId: typeof event?.session_id === "string" && event.session_id ? event.session_id : "claude-code",
-      environment: traces.traceEnvironment(audited.gated?.decision?.environment),
+      environment,
       gateAction: "ask",
       optionEval: optionEvalFields({
-        entries: [{ ...(shownOption ? { option: shownOption } : {}), score: shownScore, selectable: shownScore.hardBlocked !== true }],
+        // The candidate names the environment the gate resolved for it, as the row does.
+        entries: [{ ...(shownOption ? { option: { ...shownOption, environment } } : {}), score: shownScore, selectable: shownScore.hardBlocked !== true }],
         operator: "shown",
         hashCandidates: true,
       }),

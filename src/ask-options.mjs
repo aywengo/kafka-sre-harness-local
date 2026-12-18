@@ -281,9 +281,12 @@ export function stripAskOptions(text) {
 // false for an option the write gate refused, for one the harness refused
 // before the verifier was asked, and for one whose request to the verifier
 // failed.
-function refusedCheck(kind, label, word, reason, viaVerifier = false) {
+function refusedCheck(kind, label, word, reason, viaVerifier = false, environment = "") {
   return {
     kind,
+    // The one environment the write gate resolved for the option, or "". It is for the
+    // option-eval record alone: a refused option is still scored from its word and reads no memory.
+    environment: typeof environment === "string" ? environment : "",
     word: REFUSALS.has(word) ? word : "block",
     refused: true,
     verified: false,
@@ -346,30 +349,33 @@ async function checkCommand(option, label, runtime) {
     return refusedCheck("command", label, "block", "The write gate could not classify the command, so it is refused.");
   }
   const word = decision?.action;
-  if (word !== "allow" && word !== "ask") return refusedCheck("command", label, word, decision?.reason);
+  // The one environment the command is about, for the memory of that environment and for the
+  // record of this option. A refused command has one too, when the gate resolved it.
+  const environment = traceEnvironmentFor(decision, option.command, runtime.environments);
+  if (word !== "allow" && word !== "ask") return refusedCheck("command", label, word, decision?.reason, false, environment);
   let review;
   try {
     review = await runtime.verify(option.command);
   } catch {
-    return refusedCheck("command", label, "block", "The verifier check failed, so the command is refused.");
+    return refusedCheck("command", label, "block", "The verifier check failed, so the command is refused.", false, environment);
   }
   if (!isObject(review) || typeof review.checked !== "boolean") {
-    return refusedCheck("command", label, "block", "The verifier's answer could not be read, so the command is refused.");
+    return refusedCheck("command", label, "block", "The verifier's answer could not be read, so the command is refused.", false, environment);
   }
   const answered = answeredByVerifier(review);
-  if (review.checked && !answered) return refusedCheck("command", label, "block", notAnswered(review), false);
+  if (review.checked && !answered) return refusedCheck("command", label, "block", notAnswered(review), false, environment);
   if (review.checked && review.execute !== true) {
-    return refusedCheck("command", label, "block", verifierRefusal(review), answered);
+    return refusedCheck("command", label, "block", verifierRefusal(review), answered, environment);
   }
   // A checked command is verified by a pass verdict and by nothing else. A
   // warn, a repair, an escalate, or no verdict at all is a refusal here, even
   // when the answer says the command may run.
   if (review.checked && review.verdict !== "pass") {
     const said = typeof review.verdict === "string" && /^[a-z-]{1,20}$/.test(review.verdict) ? `verdict ${review.verdict}` : "no verdict";
-    return refusedCheck("command", label, "block", `The verifier checked the command and answered ${said}, not pass, so it is refused.`, answered);
+    return refusedCheck("command", label, "block", `The verifier checked the command and answered ${said}, not pass, so it is refused.`, answered, environment);
   }
   const read = word === "allow" && decision.kind === "read";
-  if (!review.checked && !read) return refusedCheck("command", label, "block", "The verifier did not check this change, so it is refused.");
+  if (!review.checked && !read) return refusedCheck("command", label, "block", "The verifier did not check this change, so it is refused.", false, environment);
   // Here review.checked means a pass verdict. Only a read the gate allows and
   // the verifier passes may say which collectors it observes.
   const verified = review.checked === true;
@@ -384,8 +390,7 @@ async function checkCommand(option, label, runtime) {
     reason: decision.reason ?? "",
     shows: `Command: ${option.command}`,
     scored,
-    // The one environment the command is about, for the memory of that environment.
-    environment: traceEnvironmentFor(decision, option.command, runtime.environments),
+    environment,
   };
 }
 
@@ -414,7 +419,8 @@ async function checkManifest(option, label, runtime) {
     // that failed in no way is an answer from the verifier.
     const verification = decision?.verification;
     const answered = Boolean(isObject(verification) && verification.called === true && !verification.failureMode);
-    return refusedCheck("manifest", label, decision?.word, decision?.reason, answered);
+    // A proposal for an environment the config does not hold is about no environment.
+    return refusedCheck("manifest", label, decision?.word, decision?.reason, answered, decision?.environment?.matched === true ? traceEnvironment(target) : "");
   }
   const targets = (Array.isArray(decision.targets) ? decision.targets : []).map((item) => `${item.kind} ${item.name}`).join("; ");
   const scored = { kind: "gitops-proposal", proposed: option.manifest_yaml, label };
@@ -457,7 +463,8 @@ function checkTool(option, label, runtime) {
       return refusedCheck("tool", label, "block", "The write gate could not classify the tool call, so it is refused.");
     }
     const word = decision?.action;
-    if (word !== "allow" && word !== "ask") return refusedCheck("tool", label, word, decision?.reason);
+    const environment = traceEnvironmentFor(decision, undefined, runtime.environments);
+    if (word !== "allow" && word !== "ask") return refusedCheck("tool", label, word, decision?.reason, false, environment);
     return {
       kind: "tool",
       word,
@@ -466,7 +473,7 @@ function checkTool(option, label, runtime) {
       reason: decision.reason ?? "",
       shows,
       scored: scoredWith("mcp-tool", word),
-      environment: traceEnvironmentFor(decision, undefined, runtime.environments),
+      environment,
     };
   }
   if (PI_READ_TOOLS.has(name)) {
@@ -627,10 +634,13 @@ export async function evaluateAskOptions(request, runtime = {}) {
       // What was checked, for the option-eval record alone, which keeps only hashes of it
       // (src/option-eval-trace.mjs). It is not enumerable: the card, the JSON and any copy
       // or dump of an entry are what they were, and none of them holds it.
+      // It also names the one environment the write gate resolved for this option, "" for none:
+      // a question may hold options about two environments, and each is recorded as its own.
       const option = {
         ...(raw.command !== undefined ? { command: raw.command } : {}),
         ...(raw.manifest_yaml !== undefined ? { manifest_yaml: raw.manifest_yaml } : {}),
         ...(raw.tool !== undefined ? { tool: raw.tool } : {}),
+        environment: typeof check.environment === "string" ? check.environment : "",
       };
       return Object.defineProperty({
         rank: entry.rank,

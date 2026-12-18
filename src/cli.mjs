@@ -1120,7 +1120,9 @@ async function runOptions(flags, positionals) {
       traceDir: process.env.KAFKA_SRE_TRACES === "0" ? null : memory,
       source: "cli",
       sessionId: `cli-${now.toISOString().slice(0, 10)}`,
-      environment: scoped.name,
+      // The environment the write gate resolved for the options, not the one --cluster names:
+      // "" when they are about two environments or about none. Each candidate carries its own.
+      environment: result.environment,
       correlationId: join.correlationId,
       incidentId: join.incidentId,
       optionEval: optionEvalFields({ backend: result.backend, entries: result.options, operator: "shown", hashCandidates: true }),

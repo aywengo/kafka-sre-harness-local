@@ -180,7 +180,8 @@ function decisionIdList(value, min) {
 }
 
 // One scored option of an option-eval row, checked, or null: the canonical key of what was
-// proposed (never a label or a driver), where it pointed, its two numbers and whether it was refused.
+// proposed (never a label or a driver), where it pointed, the environment it was about, its
+// two numbers and whether it was refused.
 function optionEvalCandidate(value) {
   if (!plainObject(value)) return null;
   const read = (name) => ownField(value, name, true);
@@ -203,6 +204,13 @@ function optionEvalCandidate(value) {
     if (verb.bad || typeof verb.value !== "string" || !OPTION_EVAL_VERBS.includes(verb.value)) return null;
     out.verb = verb.value;
   }
+  // true says the command was its tool, its verb, its target and a namespace, and nothing else:
+  // no other flag and no other word. Only such an option may be matched to prose that names it.
+  const bare = read("bare_action");
+  if (bare.given) {
+    if (bare.bad || typeof bare.value !== "boolean") return null;
+    if (bare.value) out.bare_action = true;
+  }
   const target = read("target");
   const targetHash = read("target_sha256");
   // A target is named in plain text or by its hash, never both.
@@ -211,10 +219,29 @@ function optionEvalCandidate(value) {
     if (targetHash.bad || typeof targetHash.value !== "string" || !SHA256_HEX.test(targetHash.value)) return null;
     out.target_sha256 = targetHash.value;
   }
+  // The namespace of a hashed target, as a hash of its own. Never beside a plain target.
+  const namespaceHash = read("target_namespace_sha256");
+  if (namespaceHash.given) {
+    if (target.given || namespaceHash.bad || typeof namespaceHash.value !== "string" || !SHA256_HEX.test(namespaceHash.value)) return null;
+    out.target_namespace_sha256 = namespaceHash.value;
+  }
   const targetKind = read("target_kind");
   if (targetKind.given) {
     if (targetKind.bad || typeof targetKind.value !== "string" || !OPTION_EVAL_TARGET_KINDS.includes(targetKind.value)) return null;
     out.target_kind = targetKind.value;
+  }
+  // A kind that is not on the list, as a hash. Never beside a listed kind or a plain target.
+  const kindHash = read("target_kind_sha256");
+  if (kindHash.given) {
+    if (target.given || targetKind.given || kindHash.bad || typeof kindHash.value !== "string" || !SHA256_HEX.test(kindHash.value)) return null;
+    out.target_kind_sha256 = kindHash.value;
+  }
+  // The one environment the write gate resolved for this option, or "" when it resolved none.
+  // Without the field, the option is about the environment of its row.
+  const environment = read("environment");
+  if (environment.given) {
+    if (environment.bad || typeof environment.value !== "string" || (environment.value !== "" && !ENV_NAME.test(environment.value))) return null;
+    out.environment = environment.value;
   }
   if (target.given) {
     if (target.bad || !plainObject(target.value)) return null;
