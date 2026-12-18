@@ -348,13 +348,25 @@ test("a runbook's Check commands become a chain that leaves out the CLI and stop
 
 test("the ontology builder maps known read collectors to kubectl gets scoped by the environment, and abstains on the rest", async () => {
   const known = Object.keys(ONTOLOGY_COLLECTOR_COMMANDS);
-  assert.ok(known.length >= 2);
+  assert.deepEqual(known.map((id) => id.replace("ksre:collector/inspect-", "")), [
+    "broker-health", "storage-status", "resource-ownership", "isr-status", "tls-cert-metadata",
+    "argocd-sync-drift", "cfs-cpu-throttling", "consumer-group-state", "schema-compatibility",
+  ]);
+  const labScope = { kubeContext: "kind-lab", namespace: "kafka", kafka: "lab", clusterName: "lab" };
   for (const id of known) {
-    const command = ONTOLOGY_COLLECTOR_COMMANDS[id].command({ kubeContext: "kind-lab", namespace: "kafka", kafka: "lab" });
+    const entry = ONTOLOGY_COLLECTOR_COMMANDS[id];
+    if (entry.kind === "tool") {
+      const tool = entry.tool(labScope, { subject: "orders-value" });
+      assert.equal(tool.name, "mcp__schema-registry__get_subject_compatibility", id);
+      assert.equal(validateDiagnosticPlan({ nodes: [{ id: "x", after: null, tool }] }).ok, true, id);
+      continue;
+    }
+    const command = entry.command(labScope, { group_id: "orders-consumer", topic: "orders", broker_id: 1 });
     assert.match(command, /^kubectl --context kind-lab -n kafka get /, id);
     assert.equal(validateDiagnosticPlan({ nodes: [{ id: "x", after: null, command }] }).ok, true, id);
   }
-  const unknown = "ksre:collector/inspect-isr-status";
+  // No collector of the pinned ontology is unmapped any more, so the abstention path is shown with an id nobody maps.
+  const unknown = "ksre:collector/inspect-unmapped-probe";
   assert.equal(known.includes(unknown), false);
   const symptom = "ksre:symptom/under-replicated-partitions";
   const fixture = await startFixture({ byTool: { plan_diagnostics: planScript([known[0], unknown, known[1]]) } });

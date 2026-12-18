@@ -1,0 +1,36 @@
+{
+  "apiVersion": "v1",
+  "kind": "List",
+  "metadata": { "resourceVersion": "" },
+  "items": [
+    {
+      "apiVersion": "argoproj.io/v1alpha1",
+      "kind": "Application",
+      "metadata": {
+        "name": "lab-kafka",
+        "namespace": "kafka",
+        "labels": { "strimzi.io/cluster": "lab" }
+      },
+      "spec": {
+        "project": "platform",
+        "source": {
+          "repoURL": "https://git.example.com/platform/kafka-gitops.git",
+          "path": "clusters/lab/kafka",
+          "targetRevision": "main"
+        },
+        "destination": { "server": "https://kubernetes.default.svc", "namespace": "kafka" }
+      },
+      "status": {
+        "sync": {
+          "status": "OutOfSync",
+          "revision": "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
+        },
+        "health": { "status": "Healthy" },
+        "resources": [
+          { "group": "kafka.strimzi.io", "kind": "Kafka", "name": "lab", "namespace": "kafka", "status": "OutOfSync" },
+          { "group": "kafka.strimzi.io", "kind": "KafkaTopic", "name": "orders", "namespace": "kafka", "status": "Synced" }
+        ]
+      }
+    }
+  ]
+}

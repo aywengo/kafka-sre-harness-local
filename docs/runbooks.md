@@ -77,7 +77,7 @@ Applies to: `in-sync replicas`
 Shown as: finding
 ```
 
-When a lookup returns this runbook, the report cites `runbooks/isr-shrink.md` with its version and condition, and says `Insufficient live evidence — run ksre:collector/inspect-isr-status first` until that check has run. The CLI runs no collectors, so it always says that. What the runbook says is Cited, never Observed, and the Check steps still run under the write gate. Credentials do not belong in a runbook.
+When a lookup returns this runbook, the report cites `runbooks/isr-shrink.md` with its version and condition, and says `Insufficient live evidence — run ksre:collector/inspect-isr-status first` until that check has run. `triage` and `health` do not run that collector themselves, so they say that until `--diagnose-file` hands them a `diagnose --symptom` run that read it. What the runbook says is Cited, never Observed, and the Check steps still run under the write gate. Credentials do not belong in a runbook.
 
 ## The examples
 

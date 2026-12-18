@@ -1,0 +1,26 @@
+{
+  "apiVersion": "v1",
+  "kind": "List",
+  "metadata": { "resourceVersion": "" },
+  "items": [
+    {
+      "apiVersion": "kafka.example.io/v1alpha1",
+      "kind": "KafkaConsumerGroup",
+      "metadata": {
+        "name": "orders-consumer",
+        "namespace": "kafka",
+        "labels": { "strimzi.io/cluster": "lab" }
+      },
+      "status": {
+        "state": "Stable",
+        "members": 3,
+        "totalLag": 18250,
+        "partitions": [
+          { "topic": "orders", "partition": 0, "currentOffset": 91200, "logEndOffset": 97400, "lag": 6200 },
+          { "topic": "orders", "partition": 1, "currentOffset": 88010, "logEndOffset": 94060, "lag": 6050 },
+          { "topic": "orders", "partition": 2, "currentOffset": 90500, "logEndOffset": 96500, "lag": 6000 }
+        ]
+      }
+    }
+  ]
+}

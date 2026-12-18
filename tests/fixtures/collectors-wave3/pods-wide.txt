@@ -1,0 +1,4 @@
+NAME           READY   STATUS             RESTARTS      AGE   IP           NODE     NOMINATED NODE   READINESS GATES
+lab-broker-0   0/1     CrashLoopBackOff   7 (40s ago)   12m   10.0.1.14    node-a   <none>           <none>
+lab-broker-1   1/1     Running            0             3d    10.0.2.21    node-b   <none>           <none>
+lab-broker-2   1/1     Running            0             3d    10.0.3.9     node-c   <none>           <none>
