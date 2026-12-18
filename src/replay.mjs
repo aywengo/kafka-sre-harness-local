@@ -17,9 +17,10 @@
 // Every file a replay writes (memory, receipts, audit lines, the loop lock)
 // is in one temporary folder outside the working tree, removed when it ends.
 
-import { mkdir, mkdtemp, readdir, readFile, rm, stat, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readdir, readFile, realpath, rm, stat, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 import { askOptionsJson, evaluateAskOptions } from "./ask-options.mjs";
 import { resolveCluster } from "./clusters.mjs";
 import { readDiagnoseEvidence, runDiagnose } from "./diagnose.mjs";
@@ -495,6 +496,39 @@ export async function loadScenarios(target) {
 function inside(parent, child) {
   const rel = path.relative(parent, child);
   return rel === "" || (!rel.startsWith("..") && !path.isAbsolute(rel));
+}
+
+// The working trees a replay must leave alone, as they are on disk. For each
+// folder given: the folder itself with every link followed, and every folder
+// above it that holds a .git, which is a directory in a clone and a file in a
+// linked worktree. A replay started in a folder below the root of a worktree is
+// still inside that worktree.
+// Where a path is on disk, with every link followed. The part of it that is
+// not there yet is kept as written, below the nearest folder that is.
+async function physicalPath(target) {
+  const missing = [];
+  for (let at = path.resolve(target); ; at = path.dirname(at)) {
+    try {
+      return path.join(await realpath(at), ...missing);
+    } catch (error) {
+      if (error?.code !== "ENOENT" || path.dirname(at) === at) throw error;
+      missing.unshift(path.basename(at));
+    }
+  }
+}
+
+async function workingTreeRoots(folders) {
+  const roots = new Set();
+  for (const folder of folders) {
+    const start = await physicalPath(folder);
+    roots.add(start);
+    for (let at = start; ; at = path.dirname(at)) {
+      const found = await stat(path.join(at, ".git")).then(() => true, () => false);
+      if (found) roots.add(at);
+      if (path.dirname(at) === at) break;
+    }
+  }
+  return [...roots];
 }
 
 // Every destination a replay could be pointed at, checked before a scenario is
@@ -1120,10 +1154,17 @@ export async function runReplay(args, options = {}) {
   const endpoints = await resolveReplayEndpoints(args, { env, root });
   const scenarios = await loadScenarios(args.scenario);
   const tmpRoot = path.resolve(typeof options.tmpRoot === "string" && options.tmpRoot !== "" ? options.tmpRoot : os.tmpdir());
-  if (inside(path.resolve(root), tmpRoot)) throw new Error("replay keeps its files outside the working tree, and the temporary folder of this machine is inside it. Set TMPDIR to a folder elsewhere.");
-  const work = await mkdtemp(path.join(tmpRoot, "kafka-sre-replay-"));
+  // Where the folders are on disk, with every link followed, and before any folder is made.
+  const realTmpRoot = await physicalPath(tmpRoot);
+  const kept = await workingTreeRoots([root, path.dirname(fileURLToPath(import.meta.url))]);
+  const refusal = "replay keeps its files outside the working tree, and the temporary folder of this machine is inside it. Set TMPDIR to a folder elsewhere.";
+  if (kept.some((tree) => inside(tree, realTmpRoot))) throw new Error(refusal);
+  const work = await mkdtemp(path.join(realTmpRoot, "kafka-sre-replay-"));
   const results = [];
   try {
+    // The folder just made is checked again where it is on disk.
+    const realWork = await realpath(work);
+    if (kept.some((tree) => inside(tree, realWork))) throw new Error(refusal);
     for (let position = 0; position < scenarios.length; position += 1) {
       const scenario = scenarios[position];
       if (scenario.turns.length > args.maxTurns) {

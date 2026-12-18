@@ -19,8 +19,9 @@ import { enforceShell, enforceTool } from "./environments.mjs";
 import { planChecks } from "./evidence.mjs";
 import { decideProposal } from "./gitops.mjs";
 import { traceEnvironment, traceEnvironmentFor } from "./memory-traces.mjs";
-import { formatAskOptionScore, optionTargets, scoreAskOptions } from "./option-scorer.mjs";
-import { gatedCommands, tokenize } from "./policy.mjs";
+import { astHasSecret, parseStrictYamlDocs } from "./option-change.mjs";
+import { formatAskOptionScore, scoreAskOptions } from "./option-scorer.mjs";
+import { gatedCommands } from "./policy.mjs";
 import { scrubText } from "./scrub.mjs";
 import { verifyGatedCommand } from "./verifier-execution.mjs";
 import { scrubClaims } from "./verifier-proposals.mjs";
@@ -522,162 +523,518 @@ export async function plannedCollectors(symptom, verifierOptions = {}) {
 
 // A diagnose receipt says what was read: one environment, one namespace, and
 // for a collector that takes a parameter, one topic, broker, consumer group or
-// subject. An option about something else was not observed by that read, so it
-// is not credited with it. Everything below reads what the option itself names
-// and nothing a caller says about it.
+// subject. An option is credited with a read only when the option itself names
+// exactly that: the same namespace, and for each parameter of the read the same
+// one target and no other. An option that names no topic is not credited with a
+// read of one topic. Names are compared as they are written, with no change of
+// case. Everything below reads the option and nothing a caller says about it,
+// and when what an option names cannot be read with certainty it is credited
+// with nothing.
 
-const BROKER_POD = /-(?:broker|kafka)-(\d{1,4})$/;
-const POD_ORDINAL = /-(\d{1,4})$/;
-const TOPIC_KINDS = new Set(["kafkatopic"]);
-const GROUP_KINDS = new Set(["kafkaconsumergroup", "kafkaconsumergroups"]);
+const PLAIN_KIND = /^[A-Za-z][A-Za-z0-9]{0,62}$/;
+const BROKER_ID = /^(?:0|[1-9][0-9]{0,3})$/;
+const CLUSTER_KEY = "strimzi.io/cluster";
+const BROKER_ROLE_KEY = "strimzi.io/broker-role";
+const POD_INDEX_KEY = "apps.kubernetes.io/pod-index";
 const TOOL_SCOPE_KEYS = Object.freeze({
-  topic: "topics", topicName: "topics", topic_name: "topics",
-  group: "groups", groupId: "groups", group_id: "groups",
-  subject: "subjects",
-  broker: "brokers", brokerId: "brokers", broker_id: "brokers",
+  topics: ["topic", "topicName", "topic_name"],
+  groups: ["group", "groupId", "group_id"],
+  subjects: ["subject"],
+  brokers: ["broker", "brokerId", "broker_id"],
 });
 
-// Every value of a flag in a word list: `--flag value` and `--flag=value`.
-function flagValues(tokens, names) {
-  const out = [];
-  for (let i = 0; i < tokens.length; i += 1) {
+// What one part of an option names. namespace is null when it names none.
+function newUnit(namespace = null) {
+  return { namespace, topics: new Set(), groups: new Set(), subjects: new Set(), brokers: new Set() };
+}
+
+function nonEmpty(value) {
+  return typeof value === "string" && value !== "";
+}
+
+// The broker id a Pod name stands for, or null. Only a Pod of this Kafka
+// cluster counts: <cluster>-broker-<n> or <cluster>-kafka-<n>, the whole name.
+// A number at the end of any other name (redis-0, other-broker-0) says nothing.
+function brokerOfPodName(name, kafka) {
+  if (!nonEmpty(name) || !nonEmpty(kafka)) return null;
+  for (const role of ["broker", "kafka"]) {
+    const prefix = `${kafka}-${role}-`;
+    if (name.startsWith(prefix) && BROKER_ID.test(name.slice(prefix.length))) return Number(name.slice(prefix.length));
+  }
+  return null;
+}
+
+// One unit for each document of a manifest, or null. The whole text is parsed
+// (src/option-change.mjs), every document of it, and nothing is read with a
+// pattern. null when the text is not YAML the parser reads, holds a Secret, has
+// a document without a plain kind and a metadata.name, or carries a
+// strimzi.io/cluster that is not this environment's Kafka cluster.
+function manifestUnits(text, placed) {
+  const docs = parseStrictYamlDocs(text, { requireScrubbed: false });
+  if (docs === null || docs.length === 0 || astHasSecret(docs)) return null;
+  const kafka = nonEmpty(placed?.kafka) ? placed.kafka : "";
+  const units = [];
+  for (const doc of docs) {
+    if (!(doc instanceof Map)) return null;
+    const kind = doc.get("kind");
+    const metadata = doc.get("metadata");
+    if (typeof kind !== "string" || !PLAIN_KIND.test(kind) || !(metadata instanceof Map)) return null;
+    const name = metadata.get("name");
+    if (!nonEmpty(name)) return null;
+    let namespace = null;
+    if (metadata.has("namespace")) {
+      namespace = metadata.get("namespace");
+      if (!nonEmpty(namespace)) return null;
+    }
+    const labels = metadata.get("labels") instanceof Map ? metadata.get("labels") : new Map();
+    for (const holder of [labels, metadata.get("annotations")]) {
+      if (!(holder instanceof Map) || !holder.has(CLUSTER_KEY)) continue;
+      const cluster = holder.get(CLUSTER_KEY);
+      if (!nonEmpty(cluster) || (kafka !== "" && cluster !== kafka)) return null;
+    }
+    const unit = newUnit(namespace);
+    const spec = doc.get("spec") instanceof Map ? doc.get("spec") : new Map();
+    // The field that names the thing wins over the name of the resource, and is never mixed with it.
+    const named = (holder, key) => {
+      if (!holder.has(key)) return name;
+      return nonEmpty(holder.get(key)) ? holder.get(key) : null;
+    };
+    if (kind === "KafkaTopic") {
+      const topic = named(spec, "topicName");
+      if (topic === null) return null;
+      unit.topics.add(topic);
+    } else if (kind === "KafkaConsumerGroup") {
+      const group = named(spec, "groupId");
+      if (group === null) return null;
+      unit.groups.add(group);
+    } else if (kind === "KafkaConnect") {
+      const config = spec.get("config");
+      if (config instanceof Map && config.has("group.id")) {
+        if (!nonEmpty(config.get("group.id"))) return null;
+        unit.groups.add(config.get("group.id"));
+      }
+    } else if (kind === "Pod") {
+      const byName = brokerOfPodName(name, kafka);
+      let byLabel = null;
+      if (kafka !== "" && labels.get(CLUSTER_KEY) === kafka && labels.get(BROKER_ROLE_KEY) === "true") {
+        if (labels.has(POD_INDEX_KEY)) {
+          const index = labels.get(POD_INDEX_KEY);
+          if (typeof index !== "string" || !BROKER_ID.test(index)) return null;
+          byLabel = Number(index);
+        } else {
+          const at = name.lastIndexOf("-");
+          const suffix = at === -1 ? "" : name.slice(at + 1);
+          if (BROKER_ID.test(suffix)) byLabel = Number(suffix);
+        }
+      }
+      if (byName !== null && byLabel !== null && byName !== byLabel) return null;
+      const id = byName ?? byLabel;
+      if (id !== null) unit.brokers.add(id);
+    }
+    units.push(unit);
+  }
+  return units;
+}
+
+// True when a command line is plain words: every quote is closed and nothing in
+// it is left for a shell to expand, chain or redirect.
+function plainCommandLine(command) {
+  let quote = null;
+  for (const c of command) {
+    if (quote) {
+      if (c === quote) quote = null;
+      else if (quote === '"' && (c === "$" || c === "`" || c === "\\")) return false;
+      continue;
+    }
+    if (c === '"' || c === "'") quote = c;
+    else if ("$`*?[]{}~<>|&;()!\\#\n\r".includes(c)) return false;
+  }
+  return quote === null;
+}
+
+// The flags of kubectl and oc this reader knows the shape of. A flag that is in
+// neither list may or may not take the next word, so the command is not read.
+const KUBE_VALUE_FLAGS = new Set([
+  "-n", "--namespace", "--context", "--user", "-o", "--output", "--replicas", "--timeout",
+  "--grace-period", "-c", "--container", "--request-timeout", "--tail", "--since", "--since-time", "--type", "--patch", "--sort-by",
+  "--chunk-size", "--current-replicas", "--resource-version", "--to-revision", "--revision", "--pod-running-timeout", "--field-manager",
+  "--subresource", "--template", "--limit-bytes", "--max-log-requests", "--for",
+]);
+const KUBE_BARE_FLAGS = new Set([
+  "--force", "--all", "-w", "--watch", "--watch-only", "--wait", "--now", "--overwrite", "--ignore-not-found", "--show-labels",
+  "--no-headers", "-i", "-t", "-it", "-ti", "--stdin", "--tty", "--previous", "--show-kind", "--show-managed-fields", "--all-containers",
+  "--timestamps", "--follow", "--prefix", "--local", "--list", "--quiet", "-q", "--containers", "--dry-run", "--cascade",
+  "--ignore-errors", "--insecure-skip-tls-verify-backend",
+  "--ignore-daemonsets", "--delete-emptydir-data", "--disable-eviction",
+]);
+// These read targets from somewhere else, reach every namespace, or point the command at another cluster.
+const KUBE_REFUSED_FLAGS = new Set([
+  "-A", "--all-namespaces", "--filename", "-k", "--kustomize", "--raw", "-R", "--recursive", "--all",
+  "--cluster", "--server", "-s", "--kubeconfig", "--as", "--as-group", "--token",
+]);
+const KUBE_SELECTOR_FLAGS = new Set(["-l", "--selector", "--field-selector"]);
+const KUBE_SHORT_VALUE = new Set(["-n", "-o", "-c"]);
+const KUBE_SHORT_REFUSED = new Set(["-f", "-k", "-s"]);
+const KUBE_ONCE = new Set(["-n", "--namespace", "--context"]);
+const KUBE_GENERIC_VERBS = new Set(["get", "describe", "delete", "patch", "edit", "scale", "wait"]);
+// The verbs whose first word after the verb is a Pod, with or without `pod/` in front.
+const KUBE_POD_VERBS = new Set(["logs", "exec", "attach", "port-forward"]);
+const KUBE_ROLLOUT = new Set(["restart", "status", "undo", "pause", "resume", "history"]);
+const TOPIC_TYPES = new Set(["kafkatopic", "kafkatopics", "kt"]);
+const GROUP_TYPES = new Set(["kafkaconsumergroup", "kafkaconsumergroups"]);
+const POD_TYPES = new Set(["pod", "pods", "po"]);
+const RESOURCE_NAME = /^[A-Za-z0-9][A-Za-z0-9._-]{0,252}$/;
+
+// What a selector says about where a command reads, and nothing else. A selector
+// picks resources by a label or a field and never names one, so no topic,
+// broker, group or subject is read out of it. It can still contradict the
+// environment: a strimzi.io/cluster that is not this Kafka cluster, or a
+// metadata.namespace. Returns null for a selector that cannot be read or that
+// asks for another cluster, and otherwise { namespace }, the namespace a field
+// selector holds the command to ("" for none).
+function readSelector(field, value, kafka) {
+  if (!nonEmpty(value)) return null;
+  const terms = [];
+  let depth = 0;
+  let term = "";
+  for (const c of value) {
+    if (c === "(") depth += 1;
+    else if (c === ")") depth -= 1;
+    if (depth < 0) return null;
+    if (c === "," && depth === 0) {
+      terms.push(term);
+      term = "";
+    } else {
+      term += c;
+    }
+  }
+  terms.push(term);
+  if (depth !== 0) return null;
+  const watched = field ? "metadata.namespace" : CLUSTER_KEY;
+  let namespace = "";
+  for (const raw of terms) {
+    const parts = /^!?([A-Za-z0-9._/-]+)(.*)$/s.exec(raw.trim());
+    if (parts === null) return null;
+    if (parts[1] !== watched) continue;
+    // Only `key=value` and `key==value` say which one. Any other test on this key is not read.
+    const equal = /^\s*==?\s*([A-Za-z0-9._-]+)\s*$/.exec(raw.trim().startsWith("!") ? "" : parts[2]);
+    if (equal === null) return null;
+    if (field) {
+      if (namespace !== "" && namespace !== equal[1]) return null;
+      namespace = equal[1];
+    } else if (kafka !== "" && equal[1] !== kafka) {
+      return null;
+    }
+  }
+  return { namespace };
+}
+
+// What one kubectl or oc command names, or null when it cannot be read with certainty.
+function kubeUnit(tokens, placed) {
+  const kafka = nonEmpty(placed?.kafka) ? placed.kafka : "";
+  const positionals = [];
+  const seen = new Map();
+  let selected = false;
+  let pinned = "";
+  for (let i = 1; i < tokens.length; i += 1) {
     const token = String(tokens[i]);
-    if (token === "--") break;
-    for (const name of names) {
-      if (token === name) out.push(tokens[i + 1] === undefined ? "" : String(tokens[i + 1]));
-      else if (token.startsWith(`${name}=`)) out.push(token.slice(name.length + 1));
+    if (token === "--") {
+      // After `--` comes the command of exec, which names nothing here. For any other verb the
+      // words after it are more names, and a reader may not see them as such.
+      if (positionals[0] !== "exec") return null;
+      break;
+    }
+    if (!token.startsWith("-") || token === "-") {
+      positionals.push(token);
+      continue;
+    }
+    const eq = token.indexOf("=");
+    let name = eq === -1 ? token : token.slice(0, eq);
+    let value = eq === -1 ? null : token.slice(eq + 1);
+    // -nkafka and -ojson: a short flag with its value attached.
+    if (!token.startsWith("--") && token.length > 2 && !KUBE_BARE_FLAGS.has(token)) {
+      if (KUBE_SHORT_REFUSED.has(token.slice(0, 2))) return null;
+      if (token.startsWith("-l")) {
+        name = "-l";
+        value = token.slice(token[2] === "=" ? 3 : 2);
+      } else if (eq === -1 && KUBE_SHORT_VALUE.has(token.slice(0, 2))) {
+        name = token.slice(0, 2);
+        value = token.slice(2);
+      }
+    }
+    if (KUBE_REFUSED_FLAGS.has(name)) return null;
+    if (KUBE_SELECTOR_FLAGS.has(name)) {
+      if (value === null) {
+        i += 1;
+        if (i >= tokens.length) return null;
+        value = String(tokens[i]);
+      }
+      const read = readSelector(name === "--field-selector", value, kafka);
+      if (read === null) return null;
+      if (read.namespace !== "") {
+        if (pinned !== "" && pinned !== read.namespace) return null;
+        pinned = read.namespace;
+      }
+      selected = true;
+      continue;
+    }
+    // -f and -p mean follow and previous for logs. Elsewhere -f is a file, which is not read, and
+    // -p is the patch of `patch`, which takes the next word.
+    if ((name === "-f" || name === "-p") && value === null) {
+      if (positionals[0] === "logs") continue;
+      if (name !== "-p" || positionals[0] !== "patch") return null;
+      i += 1;
+      if (i >= tokens.length) return null;
+      continue;
+    }
+    if (KUBE_VALUE_FLAGS.has(name)) {
+      if (value === null) {
+        i += 1;
+        if (i >= tokens.length) return null;
+        value = String(tokens[i]);
+      }
+      if (KUBE_ONCE.has(name)) {
+        const key = name === "-n" ? "--namespace" : name;
+        // Named twice, the last one wins on the cluster and the first one is what a reader sees.
+        if (seen.has(key)) return null;
+        seen.set(key, value);
+      }
+    } else if (!KUBE_BARE_FLAGS.has(name)) {
+      return null;
     }
   }
-  return out;
-}
-
-// The namespaces a command names: -n ns, -n=ns, -nns, --namespace ns, --namespace=ns.
-function commandNamespaces(tokens) {
-  const out = flagValues(tokens, ["-n", "--namespace"]);
-  for (const raw of tokens) {
-    const token = String(raw);
-    if (token === "--") break;
-    if (/^-n[^=-]/.test(token)) out.push(token.slice(2));
+  let namespace = null;
+  if (seen.has("--namespace")) {
+    namespace = seen.get("--namespace");
+    if (!nonEmpty(namespace)) return null;
   }
-  return out;
-}
-
-function commandWords(command) {
-  let gated = [];
-  try {
-    gated = gatedCommands(command);
-  } catch {
-    gated = [];
+  // A field selector on metadata.namespace holds the command to that namespace as -n does.
+  if (pinned !== "") {
+    if (namespace !== null && namespace !== pinned) return null;
+    namespace = pinned;
   }
-  if (gated.length > 0) return gated;
-  try {
-    return [tokenize(command)];
-  } catch {
-    return [String(command).split(/\s+/).filter(Boolean)];
-  }
-}
-
-function brokerOf(value) {
-  const text = String(value ?? "");
-  return /^(?:0|[1-9][0-9]{0,3})$/.test(text) ? Number(text) : null;
-}
-
-// What one option names, each as it was written: the namespaces, and the
-// topics, brokers, consumer groups and subjects. An empty set says the option
-// names none of that kind, which is not the same as naming another one.
-export function optionEvidenceTargets(option) {
-  const found = { namespaces: new Set(), topics: new Set(), brokers: new Set(), groups: new Set(), subjects: new Set() };
-  const raw = isObject(option) ? option : {};
-  const addBroker = (value) => {
-    const id = brokerOf(value);
-    if (id !== null) found.brokers.add(id);
+  const unit = newUnit(namespace);
+  const verb = positionals[0];
+  const rest = positionals.slice(1);
+  const pairs = [];
+  const typed = (words) => {
+    // Either `kind/name` words, or one kind and then names. A mix, or a list of kinds, is not read.
+    if (words.length === 0) return true;
+    if (words.every((word) => word.includes("/"))) {
+      for (const word of words) {
+        const at = word.indexOf("/");
+        pairs.push([word.slice(0, at), word.slice(at + 1)]);
+      }
+      return true;
+    }
+    if (words.some((word) => word.includes("/")) || words[0].includes(",")) return false;
+    for (const name of words.slice(1)) pairs.push([words[0], name]);
+    return true;
   };
-  const put = (kind, value) => {
-    if (kind === "brokers") addBroker(value);
-    else if (typeof value === "string" && value !== "") found[kind].add(value);
-  };
-  let shape = {};
-  if (typeof raw.command === "string") {
-    shape = { command: raw.command };
-    for (const tokens of commandWords(raw.command)) {
-      for (const value of commandNamespaces(tokens)) found.namespaces.add(value);
-      for (const value of flagValues(tokens, ["--topic"])) put("topics", value);
-      for (const value of flagValues(tokens, ["--group"])) put("groups", value);
-      for (const value of flagValues(tokens, ["--subject"])) put("subjects", value);
-      for (const value of flagValues(tokens, ["--broker-id", "--broker"])) addBroker(value);
+  if (KUBE_GENERIC_VERBS.has(verb)) {
+    if (!typed(rest)) return null;
+  } else if (verb === "rollout") {
+    if (!KUBE_ROLLOUT.has(rest[0]) || !typed(rest.slice(1))) return null;
+  } else if (verb === "annotate" || verb === "label") {
+    // After the resource come key=value and key- words. A key may hold a slash, and is not a resource.
+    const end = rest.findIndex((word) => word.includes("=") || word.endsWith("-"));
+    if (!typed(end === -1 ? rest : rest.slice(0, end))) return null;
+  } else if (KUBE_POD_VERBS.has(verb)) {
+    // The Pod is the first word after the verb. What follows it is a container or a port.
+    // With a selector and no Pod, the command names none.
+    if (rest.length === 0 && !selected) return null;
+    if (rest.length > 0 && !typed(rest[0].includes("/") ? [rest[0]] : ["pod", rest[0]])) return null;
+  } else if (verb === "top") {
+    if (rest[0] !== "pod" && rest[0] !== "pods" && rest[0] !== "node" && rest[0] !== "nodes") return null;
+    if (!typed(rest)) return null;
+  } else if (verb === "cordon" || verb === "uncordon" || verb === "drain") {
+    if (!typed(["node", ...rest])) return null;
+  } else {
+    return null;
+  }
+  for (const [rawType, name] of pairs) {
+    if (!RESOURCE_NAME.test(name)) return null;
+    // A kind is written in any case, and may carry its API group: kafkatopics.kafka.strimzi.io.
+    const type = rawType.toLowerCase().split(".")[0];
+    if (TOPIC_TYPES.has(type)) unit.topics.add(name);
+    else if (GROUP_TYPES.has(type)) unit.groups.add(name);
+    else if (POD_TYPES.has(type)) {
+      const id = brokerOfPodName(name, kafka);
+      if (id !== null) unit.brokers.add(id);
     }
-  } else if (typeof raw.manifest_yaml === "string") {
-    shape = { proposed: raw.manifest_yaml };
-    for (const doc of raw.manifest_yaml.split(/^---[ \t]*$/m).slice(0, 40)) {
-      if (!/^kind[ \t]*:[ \t]*["']?KafkaTopic\b/m.test(doc)) continue;
-      const named = /^[ \t]+topicName[ \t]*:[ \t]*["']?([^"'\s#]+)/m.exec(doc)?.[1];
-      if (named) put("topics", named);
+  }
+  return unit;
+}
+
+const KAFKA_TARGET_FLAGS = Object.freeze({ "--topic": "topics", "--group": "groups", "--subject": "subjects", "--broker": "brokers", "--broker-id": "brokers" });
+// These name several targets, or keep them in a file.
+const KAFKA_REFUSED_FLAGS = new Set([
+  "--broker-list", "--whitelist", "--include", "--exclude", "--all-topics", "--all-groups", "--topics-to-move-json-file",
+  "--reassignment-json-file", "--offset-json-file", "--path-to-json-file", "--from-file", "--entity-default", "--exclude-internal",
+]);
+const KAFKA_ENTITY_KINDS = Object.freeze({ topics: "topics", brokers: "brokers", groups: "groups" });
+
+// What one Kafka tool command names, or null. A target named twice is not read.
+function kafkaUnit(tokens) {
+  const unit = newUnit();
+  const once = new Map();
+  for (let i = 1; i < tokens.length; i += 1) {
+    const token = String(tokens[i]);
+    const eq = token.indexOf("=");
+    const name = eq === -1 || !token.startsWith("--") ? token : token.slice(0, eq);
+    if (KAFKA_REFUSED_FLAGS.has(name)) return null;
+    if (!Object.hasOwn(KAFKA_TARGET_FLAGS, name) && name !== "--entity-type" && name !== "--entity-name") continue;
+    let value = eq === -1 || !token.startsWith("--") ? null : token.slice(eq + 1);
+    if (value === null) {
+      i += 1;
+      if (i >= tokens.length || String(tokens[i]).startsWith("--")) return null;
+      value = String(tokens[i]);
     }
-  } else if (isObject(raw.tool)) {
-    shape = { toolName: raw.tool.name, ...(isObject(raw.tool.arguments) ? { input: raw.tool.arguments } : {}) };
-    const input = isObject(raw.tool.arguments) ? raw.tool.arguments : {};
-    for (const [key, kind] of Object.entries(TOOL_SCOPE_KEYS)) {
+    const key = Object.hasOwn(KAFKA_TARGET_FLAGS, name) ? KAFKA_TARGET_FLAGS[name] : name;
+    if (value === "" || once.has(key)) return null;
+    once.set(key, value);
+  }
+  const entityType = once.get("--entity-type");
+  const entityName = once.get("--entity-name");
+  if (entityName !== undefined) {
+    if (entityType === undefined) return null;
+    const kind = Object.hasOwn(KAFKA_ENTITY_KINDS, entityType) ? KAFKA_ENTITY_KINDS[entityType] : "";
+    if (kind !== "") {
+      if (once.has(kind)) return null;
+      once.set(kind, entityName);
+    }
+  }
+  for (const kind of ["topics", "groups", "subjects"]) if (once.has(kind)) unit[kind].add(once.get(kind));
+  if (once.has("brokers")) {
+    if (!BROKER_ID.test(once.get("brokers"))) return null;
+    unit.brokers.add(Number(once.get("brokers")));
+  }
+  return unit;
+}
+
+// One unit for each kubectl, oc or Kafka tool command a command line runs, or
+// null: a line a shell would expand or chain, one the write gate does not
+// cover, a helm command, or a command whose flags cannot be read with certainty.
+function commandUnits(command, placed) {
+  if (!plainCommandLine(command)) return null;
+  let commands = [];
+  try {
+    commands = gatedCommands(command);
+  } catch {
+    return null;
+  }
+  if (!Array.isArray(commands) || commands.length === 0) return null;
+  const units = [];
+  for (const tokens of commands) {
+    if (!Array.isArray(tokens) || tokens.length === 0) return null;
+    const program = String(tokens[0]).split(/[/\\]/).pop().toLowerCase().replace(/\.(?:sh|bat|exe)$/, "");
+    let unit = null;
+    if (program === "kubectl" || program === "oc") unit = kubeUnit(tokens, placed);
+    else if (program.startsWith("kafka-")) unit = kafkaUnit(tokens);
+    if (unit === null) return null;
+    units.push(unit);
+  }
+  return units;
+}
+
+// The unit of a tool call, or null. Two keys that name the same kind of target
+// (topic and topicName) with different values are not read.
+function toolUnits(tool) {
+  if (!isObject(tool)) return null;
+  const input = tool.arguments === undefined ? {} : tool.arguments;
+  if (!isObject(input)) return null;
+  const unit = newUnit();
+  if (Object.hasOwn(input, "namespace")) {
+    if (!nonEmpty(input.namespace)) return null;
+    unit.namespace = input.namespace;
+  }
+  for (const [kind, keys] of Object.entries(TOOL_SCOPE_KEYS)) {
+    const values = new Set();
+    for (const key of keys) {
       if (!Object.hasOwn(input, key)) continue;
       const value = input[key];
-      put(kind, typeof value === "number" ? String(value) : value);
+      if (kind === "brokers") {
+        const text = Number.isInteger(value) ? String(value) : value;
+        if (typeof text !== "string" || !BROKER_ID.test(text)) return null;
+        values.add(Number(text));
+      } else {
+        if (!nonEmpty(value)) return null;
+        values.add(value);
+      }
     }
-    if (typeof input.namespace === "string" && input.namespace !== "") found.namespaces.add(input.namespace);
+    if (values.size > 1) return null;
+    for (const value of values) unit[kind].add(value);
   }
-  let targets = null;
+  return [unit];
+}
+
+// What one option names: a unit for each document of its manifest, for each
+// command its command line runs, or for its tool call. Each unit is
+// { namespace, topics, groups, subjects, brokers }, with namespace null when
+// that part names none and each set holding the names as they were written.
+// null says the option could not be read with certainty, which is not the same
+// as naming nothing. placed is the environment the write gate resolved for the
+// option ({ kafka, namespace }): only a Pod of its Kafka cluster is a broker.
+export function optionEvidenceUnits(option, placed = null) {
+  const raw = isObject(option) ? option : {};
   try {
-    // No context and no place of the harness: only what the option names itself.
-    targets = optionTargets(shape, {});
+    if (typeof raw.command === "string") return commandUnits(raw.command, placed);
+    if (typeof raw.manifest_yaml === "string") return manifestUnits(raw.manifest_yaml, placed);
+    if (raw.tool !== undefined) return toolUnits(raw.tool);
   } catch {
-    targets = null;
+    return null;
   }
-  if (targets) {
-    for (const namespace of targets.namespaces) found.namespaces.add(namespace);
-    for (const pair of targets.pairs) {
-      const at = pair.indexOf("/");
-      const kind = pair.slice(0, at);
-      const name = pair.slice(at + 1);
-      if (TOPIC_KINDS.has(kind)) found.topics.add(name);
-      else if (GROUP_KINDS.has(kind)) found.groups.add(name);
-      else if (kind === "pod" && POD_ORDINAL.test(name)) addBroker(POD_ORDINAL.exec(name)[1]);
-    }
-    for (const name of targets.names) {
-      const broker = BROKER_POD.exec(name);
-      if (broker) addBroker(broker[1]);
-    }
-  }
-  return found;
+  return null;
 }
 
-function sameName(a, b) {
-  return String(a).toLowerCase() === String(b).toLowerCase();
+function exactly(set, value) {
+  return set.size === 1 && set.has(value);
 }
 
-// True when a read with these parameters is evidence for what the option names.
-// A parameter the read did not carry limits nothing. One it carried admits an
-// option that names nothing of that kind, or that same one, and no other.
-function scopeAdmits(params, targets) {
-  const given = isObject(params) ? params : {};
-  if (given.topic !== undefined && [...targets.topics].some((name) => !sameName(name, given.topic))) return false;
-  if (given.group_id !== undefined && [...targets.groups].some((name) => name !== given.group_id)) return false;
-  if (given.subject !== undefined && [...targets.subjects].some((name) => name !== given.subject)) return false;
-  if (given.broker_id !== undefined && [...targets.brokers].some((id) => id !== given.broker_id)) return false;
+// True when a read with these parameters is evidence for what the unit names:
+// for every parameter the read carried, the unit names that one target and no
+// other. A unit that names no topic is not evidence-bound to a read of a topic.
+function scopeAdmits(params, unit) {
+  if (params === undefined || params === null) return true;
+  if (!isObject(params)) return false;
+  for (const [key, value] of Object.entries(params)) {
+    if (key === "topic") {
+      if (!nonEmpty(value) || !exactly(unit.topics, value)) return false;
+    } else if (key === "group_id") {
+      if (!nonEmpty(value) || !exactly(unit.groups, value)) return false;
+    } else if (key === "subject") {
+      if (!nonEmpty(value) || !exactly(unit.subjects, value)) return false;
+    } else if (key === "broker_id") {
+      const text = Number.isInteger(value) ? String(value) : value;
+      if (typeof text !== "string" || !BROKER_ID.test(text) || !exactly(unit.brokers, Number(text))) return false;
+    } else {
+      return false;
+    }
+  }
   return true;
 }
 
-// The collectors of a verified diagnose run that one option may be credited
-// with. scopes is the collectorScopes of verifyDiagnoseEvidence, and namespace
-// the one the run read. An option that names another namespace gets none. A
-// collector read for one topic, broker, group or subject is left out for an
-// option that names another. A read of the whole environment ({}) counts for
-// every resource in it.
-export function boundObservedCollectors(option, scopes, namespace) {
-  const targets = optionEvidenceTargets(option);
-  if (typeof namespace !== "string" || namespace === "") return [];
-  if ([...targets.namespaces].some((name) => !sameName(name, namespace))) return [];
+// The collectors of a verified diagnose run that one option is credited with.
+// scopes is the collectorScopes of verifyDiagnoseEvidence, which has already
+// held each collector to the pinned mapping and worked its read out again, and
+// namespace is the one the run read. placed is the environment the write gate
+// resolved for the option. Every part of the option has to be in that
+// namespace (a part that names none is in the environment's own), and has to
+// match every parameter of a read exactly. A read with no parameters is of the
+// whole environment and counts for every option in its namespace. An option
+// that cannot be read with certainty is credited with nothing.
+export function boundObservedCollectors(option, scopes, namespace, placed = null) {
+  if (!nonEmpty(namespace)) return [];
+  const units = optionEvidenceUnits(option, placed);
+  if (!Array.isArray(units) || units.length === 0) return [];
+  const own = nonEmpty(placed?.namespace) ? placed.namespace : null;
+  for (const unit of units) {
+    if ((unit.namespace ?? own) !== namespace) return [];
+  }
   const out = [];
   for (const scope of Array.isArray(scopes) ? scopes : []) {
-    if (!isObject(scope) || typeof scope.collector !== "string" || !COLLECTOR.test(scope.collector)) continue;
-    if (scopeAdmits(scope.params, targets) && !out.includes(scope.collector)) out.push(scope.collector);
+    if (!isObject(scope) || !nonEmpty(scope.collector) || out.includes(scope.collector)) continue;
+    if (units.every((unit) => scopeAdmits(scope.params, unit))) out.push(scope.collector);
   }
   return out;
 }
@@ -698,7 +1055,8 @@ export function boundObservedCollectors(option, scopes, namespace) {
 //                       environmentName, only the options about that environment are credited with it
 //   observedScopes      the collectorScopes of verifyDiagnoseEvidence, with observedNamespace, the
 //                       namespace that run read. With them an option is credited only with the reads
-//                       that are evidence for the namespace, topic, broker, group or subject it names
+//                       of that namespace, and with a read of one topic, broker, group or subject
+//                       only when it names exactly that one (boundObservedCollectors)
 //   requiredCollectors  what the session already requires. The block can add to it, never take away
 //   findings, private   passed to the scorer as they are
 //   scorerOptions       what resolveOptionScorerOptions returned; { enabled: false } scores nothing
@@ -764,17 +1122,18 @@ export async function evaluateAskOptions(request, runtime = {}) {
     const selected = traceEnvironment(context.environmentName);
     // With the scopes of a verified diagnose run (observedScopes, and the namespace it read),
     // an option is credited only with the reads that are evidence for what it names: none when
-    // it names another namespace, and not a read of one topic, broker, group or subject when it
-    // names another. Without them the credit is what it was.
+    // it is in another namespace or cannot be read with certainty, and a read of one topic,
+    // broker, group or subject only when it names exactly that one. Without them nothing is bound.
     const scopes = Array.isArray(settings.observedScopes) ? settings.observedScopes : null;
     const scopeNamespace = typeof settings.observedNamespace === "string" ? settings.observedNamespace : "";
     const scoredOptions = checks.map((check, position) => {
-      if (check.refused) return check.scored;
+      // A refused option is evidence-bound to nothing: no read of the run counts for it.
+      if (check.refused) return { ...check.scored, observedCollectors: [] };
       const own = typeof check.environment === "string" ? check.environment : "";
       const placed = own && context.environments ? context.environments.find((item) => item?.name === own) : null;
       let credited = null;
       if (selected && own !== selected) credited = [];
-      else if (scopes) credited = selected ? boundObservedCollectors(asked.options[position], scopes, scopeNamespace) : [];
+      else if (scopes) credited = selected ? boundObservedCollectors(asked.options[position], scopes, scopeNamespace, placed) : [];
       return {
         ...check.scored,
         environment: own,

@@ -515,11 +515,17 @@ test("the pages describe the option comparison route and the offline replay as t
     "`cache-control: no-store`",
     "The receipt hashes carry no key",
     "`observedScopes`",
-    "The `options` command with `--diagnose-file` does not",
+    "All three surfaces bind a verified read to its target this way: the dashboard's `POST /api/options`, the `replay` command, and the `options` command with `--diagnose-file`.",
+    "counts for an option only when the option names exactly that target and no other of its kind",
+    "An option that names no topic is not credited with a read of one topic.",
+    "is never read as a name",
+    "`optionEvidenceUnits`",
     "Nothing on it carries an option out.",
   ]) {
     assert.ok(verifier.includes(phrase), `docs/verifier.md: ${phrase}`);
   }
+  assert.equal(verifier.includes("The `options` command with `--diagnose-file` does not"), false, "the options command binds too");
+  assert.equal(typeof (await import("../src/ask-options.mjs")).optionEvidenceUnits, "function");
   assert.ok(readme.includes("**Compare options**"));
   assert.ok(readme.includes("The drawer has no button that carries an option out."));
 
@@ -539,6 +545,12 @@ test("the pages describe the option comparison route and the offline replay as t
     "`https://127.0.0.1` is refused too.",
     '`redirect: "error"`',
     'whatever `"allowRemote": true` a config carries',
+    "`--model-url`, `--verifier-url`, `KAFKA_SRE_VERIFIER_URL` and the scorer backend of the option-eval config are checked every time, before a scenario is read, with `--no-llm` too.",
+    "The configured model (`config/llm.json` and `LOCAL_LLM_BASE_URL`) is checked whenever a model is used, which is when `--no-llm` is left out and no `--model-url` is given.",
+    "With `--no-llm` that config is not read at all.",
+    "refuses before it makes anything when the temporary folder is in one of those trees on disk",
+    "writes `offline replay: unrecorded read` on the stderr of that read, and the replay report prints `a read that was not recorded was asked for` beside the turn",
+    "such a line is counted only when a `neverShown` text of the scenario matches it",
     "The `jev` backend is therefore never asked in a replay.",
     "`kafka-sre-replay-…`",
     "It is not the pinned service",

@@ -304,8 +304,9 @@ const OPTIONS = { question: "What next?", options: [
   { label: "Mark the broker as looked at", command: `${BASE} annotate pod lab-broker-0 example.io/checked=true` },
 ] };
 
-async function options(symptom, extra = []) {
-  const file = await put(OPTIONS, "options");
+// asked: other options to score in place of the two of OPTIONS. A request takes five at most.
+async function options(symptom, extra = [], asked = null) {
+  const file = await put(asked ? { ...OPTIONS, options: asked } : OPTIONS, "options");
   const run = await harness(["options", "--cluster", "lab", "--config", ctx.config, "--option-eval-config", ctx.evalConfig, "--file", file, "--symptom", symptom, "--memory", ctx.memory, "--no-llm", "--json", ...extra]);
   return { run, data: run.code === 0 ? JSON.parse(run.stdout) : null };
 }
@@ -584,17 +585,35 @@ const SYMPTOMS = [
   { symptom: URP, flags: ["--topic", "orders", "--broker-id", "0"], collectors: [CFS, ISR], calls: [
     `${BASE} get pods -l strimzi.io/cluster=lab,strimzi.io/broker-role=true,apps.kubernetes.io/pod-index=0 -o json`,
     `${BASE} get kafkatopics -l strimzi.io/cluster=lab --field-selector metadata.name=orders -o json`,
-  ], lifts: true },
+  ],
+    // The read of broker 0 counts for the annotation on broker 0, and the read of topic orders for neither option.
+    credit: { read: [], change: [CFS] }, ceiling: 68,
+    exact: `${BASE} get kafkatopic/orders pod/lab-broker-0`, others: [
+      // Each keeps the read of the one it names exactly, and loses the other.
+      [`${BASE} get kafkatopic/payments pod/lab-broker-0`, [CFS]], [`${BASE} get kafkatopic/orders pod/lab-broker-1`, [ISR]],
+      [`${BASE} get kafkatopic/Orders pod/lab-broker-0`, [CFS]], [`${BASE} get kafkatopic/orders pod/redis-0`, [ISR]],
+    ] },
   { symptom: LAG, flags: ["--group", "orders-consumer"], collectors: [GROUP], calls: [
     `${BASE} get kafkaconsumergroups -l strimzi.io/cluster=lab --field-selector metadata.name=orders-consumer -o json`,
-  ], lifts: false },
-  { symptom: HANDSHAKE, flags: [], collectors: [TLS], calls: [`${BASE} get certificates -l strimzi.io/cluster=lab -o json`], lifts: true },
+  ],
+    credit: { read: [], change: [] }, ceiling: null,
+    exact: `${BASE} get kafkaconsumergroup orders-consumer`, others: [
+      [`${BASE} get kafkaconsumergroup billing-consumer`, []], [`${BASE} get kafkaconsumergroup Orders-Consumer`, []],
+      // A selector names no group, even the one the run itself read with.
+      [`${BASE} get kafkaconsumergroups -l strimzi.io/cluster=lab --field-selector metadata.name=orders-consumer`, []],
+      [`${BASE} get kafkaconsumergroups`, []],
+    ] },
+  // A read with no parameter is of the whole environment, and counts for every option in its namespace.
+  { symptom: HANDSHAKE, flags: [], collectors: [TLS], calls: [`${BASE} get certificates -l strimzi.io/cluster=lab -o json`], credit: { read: [TLS], change: [TLS] }, ceiling: 100, exact: null, others: [] },
   { symptom: CRASHLOOP, flags: [], collectors: [STORAGE, BROKER], calls: [
     `${BASE} get pvc -l strimzi.io/cluster=lab`,
     `${BASE} get pods -l strimzi.io/cluster=lab -o wide`,
-  ], lifts: true },
-  { symptom: SERIALIZATION, flags: ["--subject", "orders-value"], collectors: [SCHEMA], calls: [], lifts: true },
+  ], credit: { read: [STORAGE, BROKER], change: [STORAGE, BROKER] }, ceiling: 100, exact: null, others: [] },
+  // Neither option names a subject, so neither is credited with the read of one.
+  { symptom: SERIALIZATION, flags: ["--subject", "orders-value"], collectors: [SCHEMA], calls: [], credit: { read: [], change: [] }, ceiling: 35, exact: null, others: [] },
 ];
+// What the options of a symptom whose read is of the whole environment are not credited with: another cluster, another namespace.
+const ELSEWHERE = [`${BASE} get pods -l strimzi.io/cluster=other`, "kubectl --context ctx-wave3-lab -n kafka-two get pods", `${BASE} get pods --field-selector metadata.namespace=kafka-two`, `${BASE} get pods -A`];
 
 test("all five causal symptoms run end to end: diagnose, then triage --cite and options with its file", { timeout: 600000 }, async () => {
   await stage();
@@ -634,28 +653,129 @@ test("all five causal symptoms run end to end: diagnose, then triage --cite and 
     assert.match(hypothesisOf(cited.stdout), /Candidate root causes from plan_diagnostics, none verified: ksre:root-cause\//, label);
     assert.deepEqual([plain.calls, cited.calls], [[], []], `${label}: triage reads the file, and no cluster`);
 
-    // options: the missing checks hold the change option down, and the file lifts that.
+    // options: the missing checks hold the change option down, and the file lifts that for an
+    // option that names what the run read: the same namespace, and the same topic, broker, group or subject.
+    const probes = [...(item.exact ? [item.exact] : []), ...item.others.map(([command]) => command), ...(item.exact ? [] : ELSEWHERE)].map((command, at) => ({ label: `probe ${at}`, command }));
     const without = await options(item.symptom);
     assert.equal(without.run.code, 0, `${label}\n${without.run.stderr}`);
     assert.deepEqual([without.data.required_collectors, without.data.observed_collectors], [item.collectors, []], label);
     const withFile = await options(item.symptom, ["--diagnose-file", file]);
     assert.equal(withFile.run.code, 0, `${label}\n${withFile.run.stderr}`);
     assert.deepEqual([withFile.data.required_collectors, withFile.data.observed_collectors], [item.collectors, item.collectors], label);
+    const missingOf = (credited) => item.collectors.filter((id) => !credited.includes(id));
+    // What one option was credited with, as its Solves driver says it: all, or all but the ones it lists as missing.
+    const creditedOf = (entry) => {
+      if (/^Every required read-only check (?:was|is already) observed/.test(entry.solves_driver)) return item.collectors;
+      const listed = /[Mm]issing required read-only check\(s\)(?: stay open)?: ([^.]+)\./.exec(entry.solves_driver);
+      assert.ok(listed, entry.solves_driver);
+      return missingOf(listed[1].split(", "));
+    };
     const change = (data) => data.options.find((entry) => entry.label === "Mark the broker as looked at");
     const read = (data) => data.options.find((entry) => entry.label === "Read the brokers again");
     assert.deepEqual([change(without.data).gate, change(without.data).selectable], ["ask", true], label);
     assert.equal(change(without.data).solves_driver.startsWith(`Missing required read-only check(s): ${item.collectors.join(", ")}.`), true, change(without.data).solves_driver);
-    assert.equal(change(withFile.data).solves_driver.startsWith("Every required read-only check was observed."), true, change(withFile.data).solves_driver);
+    assert.deepEqual([creditedOf(read(without.data)), creditedOf(change(without.data))], [[], []], label);
+    assert.deepEqual([creditedOf(read(withFile.data)), creditedOf(change(withFile.data))], [item.credit.read, item.credit.change], label);
+    const changeDriver = missingOf(item.credit.change).length === 0 ? "Every required read-only check was observed." : `Missing required read-only check(s): ${missingOf(item.credit.change).join(", ")}.`;
+    assert.equal(change(withFile.data).solves_driver.startsWith(changeDriver), true, change(withFile.data).solves_driver);
     assert.equal(read(without.data).solves_driver.includes(`missing required read-only check(s) stay open: ${item.collectors.join(", ")}.`), true, read(without.data).solves_driver);
-    assert.equal(read(withFile.data).solves_driver, "Every required read-only check is already observed, so it adds little.", label);
+    if (missingOf(item.credit.read).length === 0) assert.equal(read(withFile.data).solves_driver, "Every required read-only check is already observed, so it adds little.", label);
+    else assert.equal(read(withFile.data).solves_driver.includes(`missing required read-only check(s) stay open: ${missingOf(item.credit.read).join(", ")}.`), true, read(withFile.data).solves_driver);
     assert.equal(change(withFile.data).ceiling_percent >= change(without.data).ceiling_percent, true, label);
     // An annotation on a broker pod is not about a consumer group, so that ceiling is held
-    // by the mismatch and not by a missing check. For the other four it is the checks.
-    if (item.lifts) {
-      assert.deepEqual([change(without.data).ceiling_percent, change(withFile.data).ceiling_percent], [35, 100], label);
+    // by the mismatch and not by a missing check. For the other four it is the checks: 35 with
+    // none of them, 68 with one of two, 100 with all.
+    if (item.ceiling !== null) {
+      assert.deepEqual([change(without.data).ceiling_percent, change(withFile.data).ceiling_percent], [35, item.ceiling], label);
     }
-    assert.deepEqual([without.run.calls, withFile.run.calls], [[], []], `${label}: options runs nothing`);
+    // The same file, with options that name exactly what it read, and options that name something else.
+    const bound = await options(item.symptom, ["--diagnose-file", file], probes);
+    assert.equal(bound.run.code, 0, `${label}\n${bound.run.stderr}`);
+    const probe = (command) => {
+      const found = bound.data.options.find((entry) => entry.label === probes.find((asked) => asked.command === command).label);
+      assert.ok(found, `${label}: ${command} was scored: ${JSON.stringify(bound.data.options.map((entry) => entry.label))}`);
+      return found;
+    };
+    if (item.exact) {
+      assert.deepEqual(creditedOf(probe(item.exact)), item.collectors, `${label}: ${item.exact}`);
+      assert.equal(probe(item.exact).solves_driver, "Every required read-only check is already observed, so it adds little.", item.exact);
+    }
+    for (const [command, credited] of item.others) assert.deepEqual(creditedOf(probe(command)), credited, `${label}: ${command}`);
+    if (!item.exact) {
+      for (const command of ELSEWHERE) assert.deepEqual(creditedOf(probe(command)), [], `${label}: ${command}`);
+    }
+    assert.deepEqual([without.run.calls, withFile.run.calls, bound.run.calls], [[], [], []], `${label}: options runs nothing`);
   }
+});
+
+test("the options command credits a read of --diagnose-file only to an option that names what it read", { timeout: 300000 }, async () => {
+  await stage();
+  // What one option was credited with, as its Solves driver says it.
+  const creditedOf = (entry) => {
+    if (/^Every required read-only check (?:was|is already) observed/.test(entry.solves_driver)) return [CFS, ISR];
+    const listed = /[Mm]issing required read-only check\(s\)(?: stay open)?: ([^.]+)\./.exec(entry.solves_driver);
+    assert.ok(listed, entry.solves_driver);
+    return [CFS, ISR].filter((id) => !listed[1].split(", ").includes(id));
+  };
+  const scoredWith = async (file, table) => {
+    const asked = table.map(([command], at) => ({ label: `option ${at}`, command }));
+    const scored = await options(URP, file ? ["--diagnose-file", file] : [], asked);
+    assert.equal(scored.run.code, 0, scored.run.stderr);
+    assert.deepEqual(scored.run.calls, [], "options runs nothing");
+    return table.map(([command], at) => [command, creditedOf(scored.data.options.find((entry) => entry.label === `option ${at}`))]);
+  };
+  const expected = (table) => table.map(([command, credited]) => [command, credited]);
+
+  // The in-sync replicas were read for topic orders, and the throttling for every broker.
+  const scopedRun = await diagnoseCli(["--cluster", "lab", "--symptom", URP, "--topic", "orders"]);
+  assert.equal(scopedRun.code, 0, scopedRun.stderr);
+  assert.deepEqual(JSON.parse(scopedRun.stdout).mappedCollectors.map((mapped) => [mapped.collector, mapped.params ?? {}]), [[CFS, {}], [ISR, { topic: "orders" }]]);
+  const scoped = await put(scopedRun.stdout, "diagnose");
+  const topicTable = [
+    [`${BASE} get kafkatopic orders -o yaml`, [CFS, ISR]],
+    [`${BASE} get kafkatopic payments -o yaml`, [CFS]],
+    [`${BASE} get kafkatopic Orders -o yaml`, [CFS]],
+    // An option that names no topic is not credited with the read of one.
+    [`${BASE} get pods`, [CFS]],
+    [`${BASE} annotate pod lab-broker-0 example.io/checked=true`, [CFS]],
+  ];
+  assert.deepEqual(await scoredWith(scoped, topicTable), expected(topicTable));
+  const elsewhere = [
+    [`${BASE} get kafkatopic -l strimzi.io/topic-name=orders`, [CFS]],
+    [`${BASE} get kafkatopic orders -l strimzi.io/cluster=other`, []],
+    ["kubectl --context ctx-wave3-lab -n kafka-two get kafkatopic orders", []],
+    ["kubectl --context ctx-wave3-lab -n Kafka get kafkatopic orders", []],
+    [`${BASE} get kafkatopic orders -A`, []],
+  ];
+  assert.deepEqual(await scoredWith(scoped, elsewhere), expected(elsewhere));
+  // With no file nothing was observed, whatever an option names.
+  assert.deepEqual(await scoredWith(null, topicTable), topicTable.map(([command]) => [command, []]));
+
+  // The same symptom read for one broker as well: each read counts for the one it names.
+  const brokerRun = await diagnoseCli(["--cluster", "lab", "--symptom", URP, "--topic", "orders", "--broker-id", "0"]);
+  assert.equal(brokerRun.code, 0, brokerRun.stderr);
+  const broker = await put(brokerRun.stdout, "diagnose");
+  const brokerTable = [
+    [`${BASE} logs lab-broker-0 -c kafka --previous --tail=10`, [CFS]],
+    [`${BASE} logs lab-broker-1 -c kafka --previous --tail=10`, []],
+    [`${BASE} logs redis-0`, []],
+    [`${BASE} get pods -l apps.kubernetes.io/pod-index=0`, []],
+    [`${BASE} get kafkatopic/orders pod/lab-broker-0`, [CFS, ISR]],
+  ];
+  assert.deepEqual(await scoredWith(broker, brokerTable), expected(brokerTable));
+
+  // Read with no parameter, both checks are of the whole environment and count for every option in its namespace.
+  const wholeRun = await diagnoseCli(["--cluster", "lab", "--symptom", URP]);
+  assert.equal(wholeRun.code, 0, wholeRun.stderr);
+  const whole = await put(wholeRun.stdout, "diagnose");
+  const wholeTable = [
+    [`${BASE} get kafkatopic payments -o yaml`, [CFS, ISR]],
+    [`${BASE} get pods -l strimzi.io/cluster=lab`, [CFS, ISR]],
+    [`${BASE} annotate pod lab-broker-0 example.io/checked=true`, [CFS, ISR]],
+    [`${BASE} get pods -l strimzi.io/cluster=other`, []],
+    ["kubectl --context ctx-wave3-lab -n kafka-two get pods", []],
+  ];
+  assert.deepEqual(await scoredWith(whole, wholeTable), expected(wholeTable));
 });
 
 test("the collectors no symptom names are read through a plan too: Argo CD sync drift and resource ownership", { timeout: 120000 }, async () => {

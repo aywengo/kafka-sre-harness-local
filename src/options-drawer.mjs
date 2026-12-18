@@ -109,8 +109,9 @@ function drawerOption(base, entry) {
     decision_ids: strings(score.decisionIds).filter((id) => SAFE_DECISION_ID.test(id)),
     incident_ids: strings(score.incidentIds).filter((id) => SAFE_INCIDENT_ID.test(id)),
     info_gain_percent: score.solvesBand === "INFO GAIN" ? score.solvesPercent : null,
-    // What this one option was credited with, which can be less than the run observed.
-    observed_collectors: strings(score.observed).map((id) => scrubText(id)),
+    // What this one option was credited with, which can be less than the run observed. A
+    // refused option was credited with nothing.
+    observed_collectors: entry.blocked === true ? [] : strings(score.observed).map((id) => scrubText(id)),
     missing_collectors: strings(score.missing).map((id) => scrubText(id)),
   };
 }

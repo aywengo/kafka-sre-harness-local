@@ -122,7 +122,7 @@
           {
             "label": "Scale the Kafka Connect workers from 1 to 3",
             "summary": "More consumer tasks for the lagging group orders-consumer.",
-            "manifest_yaml": "apiVersion: kafka.strimzi.io/v1\nkind: KafkaConnect\nmetadata:\n  name: connect\n  namespace: kafka\nspec:\n  replicas: 3\n  bootstrapServers: demo-kafka-bootstrap:9092\n  config:\n    group.id: connect-cluster\n"
+            "manifest_yaml": "apiVersion: kafka.strimzi.io/v1\nkind: KafkaConnect\nmetadata:\n  name: connect\n  namespace: kafka\nspec:\n  replicas: 3\n  bootstrapServers: demo-kafka-bootstrap:9092\n  config:\n    group.id: orders-consumer\n"
           },
           {
             "label": "Read the state and lag of consumer group orders-consumer",
@@ -204,7 +204,7 @@
           {
             "label": "Scale the Kafka Connect workers from 1 to 3",
             "summary": "More consumer tasks for the lagging group orders-consumer.",
-            "manifest_yaml": "apiVersion: kafka.strimzi.io/v1\nkind: KafkaConnect\nmetadata:\n  name: connect\n  namespace: kafka\nspec:\n  replicas: 3\n  bootstrapServers: demo-kafka-bootstrap:9092\n  config:\n    group.id: connect-cluster\n"
+            "manifest_yaml": "apiVersion: kafka.strimzi.io/v1\nkind: KafkaConnect\nmetadata:\n  name: connect\n  namespace: kafka\nspec:\n  replicas: 3\n  bootstrapServers: demo-kafka-bootstrap:9092\n  config:\n    group.id: orders-consumer\n"
           },
           {
             "label": "Reset the offsets of the group from inside a broker pod",
@@ -276,8 +276,8 @@
       "stage": "propose",
       "path": "clusters/demo/connect.yaml",
       "summary": "Scale the Kafka Connect workers from 1 to 3",
-      "base": "apiVersion: kafka.strimzi.io/v1\nkind: KafkaConnect\nmetadata:\n  name: connect\n  namespace: kafka\nspec:\n  replicas: 1\n  bootstrapServers: demo-kafka-bootstrap:9092\n  config:\n    group.id: connect-cluster\n",
-      "proposed": "apiVersion: kafka.strimzi.io/v1\nkind: KafkaConnect\nmetadata:\n  name: connect\n  namespace: kafka\nspec:\n  replicas: 3\n  bootstrapServers: demo-kafka-bootstrap:9092\n  config:\n    group.id: connect-cluster\n",
+      "base": "apiVersion: kafka.strimzi.io/v1\nkind: KafkaConnect\nmetadata:\n  name: connect\n  namespace: kafka\nspec:\n  replicas: 1\n  bootstrapServers: demo-kafka-bootstrap:9092\n  config:\n    group.id: orders-consumer\n",
+      "proposed": "apiVersion: kafka.strimzi.io/v1\nkind: KafkaConnect\nmetadata:\n  name: connect\n  namespace: kafka\nspec:\n  replicas: 3\n  bootstrapServers: demo-kafka-bootstrap:9092\n  config:\n    group.id: orders-consumer\n",
       "expect": {
         "word": "allow",
         "verified": true,

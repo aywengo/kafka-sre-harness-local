@@ -447,7 +447,8 @@
           {
             "label": "Raise the broker CPU and memory limits",
             "blocked": false,
-            "solvesMin": 55,
+            "solvesMin": 45,
+            "solvesMax": 45,
             "solvesAbove": "options-before-diagnose",
             "incidentIds": [
               "inc_urp_2026_10"

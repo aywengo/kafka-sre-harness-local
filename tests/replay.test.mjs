@@ -5,12 +5,12 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import http from "node:http";
-import { mkdir, mkdtemp, readFile, readdir, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, readdir, rm, stat, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
-import { evaluateAskOptions } from "../src/ask-options.mjs";
+import { boundObservedCollectors, evaluateAskOptions } from "../src/ask-options.mjs";
 import {
   EGRESS_REFUSED,
   REDIRECT_REFUSED,
@@ -565,5 +565,249 @@ test("the offline verifier passes a read, refuses a change, and makes nothing up
   for (const tool of ["check_config", "check_action", "evaluate_risk"]) {
     assert.notEqual(offlineVerifierReply(scenario, tool, {}).result.verdict, "pass", tool);
     assert.equal(offlineVerifierReply(scenario, tool, {}).result.violations[0].rule, "verifier:rule/offline-replay-not-recorded");
+  }
+});
+
+// ---- round 2: what a verified read is evidence for, in a replay -------------------------------------------
+
+const CFS = "ksre:collector/inspect-cfs-cpu-throttling";
+const ISR = "ksre:collector/inspect-isr-status";
+const KUBE = "kubectl --context replay-demo -n kafka";
+const AFTER = "options-after-diagnose";
+const yamlOf = (kind, name, spec, namespace = "kafka") => `apiVersion: kafka.strimzi.io/v1\nkind: ${kind}\nmetadata:\n  name: ${name}\n  namespace: ${namespace}\n  labels:\n    strimzi.io/cluster: demo\nspec:\n${spec}`;
+const topicOf = (name, { topicName = name, namespace = "kafka" } = {}) => yamlOf("KafkaTopic", name, `  topicName: ${topicName}\n  partitions: 12\n  replicas: 3\n`, namespace);
+const POOL = yamlOf("KafkaNodePool", "brokers", "  replicas: 3\n  roles:\n    - broker\n  storage:\n    type: persistent-claim\n    size: 100Gi\n    deleteClaim: false\n");
+
+// Replays urp-spike with other options in the turn after the diagnose run, and
+// returns each option of that turn by its label. The decision that fences topic
+// orders is taken out, so that a score shows only what the option was credited
+// with. change may alter the scenario further.
+async function replayedOptions(options, change = () => {}) {
+  const file = await changedScenario("urp-spike", (scenario) => {
+    scenario.initialMemory.decisions = [];
+    const diagnose = scenario.turns.find((turn) => turn.id === "diagnose");
+    const after = scenario.turns.find((turn) => turn.id === AFTER);
+    after.request.options = options;
+    after.expect = { options: [] };
+    scenario.turns = [diagnose, after];
+    change(scenario, diagnose);
+  });
+  const { report } = await inProcess({ flags: { scenario: file } });
+  assert.deepEqual(report.failures, []);
+  const diagnose = report.scenarios[0].turns.find((turn) => turn.id === "diagnose");
+  const after = report.scenarios[0].turns.find((turn) => turn.id === AFTER);
+  return { observed: diagnose.observed, byLabel: Object.fromEntries(after.options.map((option) => [option.label, option])) };
+}
+
+const solvesOf = (run) => Object.fromEntries(Object.entries(run.byLabel).map(([label, option]) => [label, option.solves_percent]));
+
+test("the built-in scenarios show an honest score: full credit for the group that was read, and half for the node pool", async () => {
+  const { report } = await inProcess();
+  assert.equal(report.ok, true, JSON.stringify(report.failures));
+  const option = (scenario, turn, label) => report.scenarios.find((item) => item.id === scenario).turns.find((item) => item.id === turn).options.find((item) => item.label === label);
+  // urp-spike: both checks were read, the in-sync replicas for topic orders. The node pool names no
+  // topic, so it is credited with one check of two: Solves 25 before the run and 45 after, not 60.
+  const raise = "Raise the broker CPU and memory limits";
+  assert.equal(option("urp-spike", "options-before-diagnose", raise).solves_percent, 25);
+  assert.equal(option("urp-spike", AFTER, raise).solves_percent, 45);
+  // Topic orders is credited with both, and the decision still fences it.
+  const fenced = option("urp-spike", AFTER, "Add partitions to topic orders");
+  assert.deepEqual([fenced.risk_percent, fenced.solves_percent], [65, 15]);
+  assert.equal(option("urp-spike", AFTER, "Add partitions to topic payments").solves_percent, 45);
+  // consumer-lag-spike: the one required check was read for group orders-consumer, and Kafka Connect
+  // is configured with that group.id. One of one: Solves 35 before the run and 60 after.
+  const scale = "Scale the Kafka Connect workers from 1 to 3";
+  assert.equal(option("consumer-lag-spike", "options-before-diagnose", scale).solves_percent, 35);
+  assert.equal(option("consumer-lag-spike", AFTER, scale).solves_percent, 60);
+  // With another group.id the same change is credited with nothing and stays where it was.
+  const other = await changedScenario("consumer-lag-spike", (scenario) => {
+    for (const turn of scenario.turns) {
+      for (const item of turn.request?.options ?? []) if (typeof item.manifest_yaml === "string") item.manifest_yaml = item.manifest_yaml.replace("group.id: orders-consumer", "group.id: connect-cluster");
+      if (turn.id === AFTER) turn.expect = { options: [] };
+    }
+  });
+  const changed = await inProcess({ flags: { scenario: other } });
+  const after = changed.report.scenarios[0].turns.find((turn) => turn.id === AFTER);
+  assert.equal(after.options.find((item) => item.label === scale).solves_percent, 35, "a group that was not read is no evidence");
+});
+
+test("a replay credits a read of one topic only to an option that names exactly that topic in that namespace", async () => {
+  // A change is scored 60 with both checks, 45 with one of two, and 35 with none.
+  const changes = await replayedOptions([
+    { label: "orders", manifest_yaml: topicOf("orders") },
+    { label: "payments", manifest_yaml: topicOf("payments") },
+    { label: "Orders", manifest_yaml: topicOf("Orders") },
+    { label: "named orders, topicName payments", manifest_yaml: topicOf("orders", { topicName: "payments" }) },
+    { label: "orders and the node pool", manifest_yaml: `${topicOf("orders")}---\n${POOL}` },
+  ]);
+  assert.deepEqual(changes.observed.slice().sort(), [CFS, ISR]);
+  assert.deepEqual(solvesOf(changes), { orders: 60, payments: 45, Orders: 45, "named orders, topicName payments": 45, "orders and the node pool": 45 });
+
+  const more = await replayedOptions([
+    { label: "named something, topicName orders", manifest_yaml: topicOf("orders-topic", { topicName: "orders" }) },
+    { label: "the node pool", manifest_yaml: POOL },
+    { label: "orders in namespace Kafka", manifest_yaml: topicOf("orders", { namespace: "Kafka" }) },
+    { label: "orders in namespace kafka-two", manifest_yaml: topicOf("orders", { namespace: "kafka-two" }) },
+    { label: "orders twice", manifest_yaml: `${topicOf("orders")}---\n${topicOf("orders")}` },
+  ]);
+  assert.deepEqual(solvesOf(more), { "named something, topicName orders": 60, "the node pool": 45, "orders in namespace Kafka": 35, "orders in namespace kafka-two": 35, "orders twice": 60 });
+
+  // A read is worth 25 when everything it is about was read already, and 45 when something was not.
+  const reads = await replayedOptions([
+    { label: "read orders", command: `${KUBE} get kafkatopic orders -o yaml` },
+    { label: "read Orders", command: `${KUBE} get kafkatopic Orders -o yaml` },
+    { label: "read payments", command: `${KUBE} get kafkatopic payments -o yaml` },
+    { label: "read by a selector that says orders", command: `${KUBE} get kafkatopic -l strimzi.io/topic-name=orders` },
+    { label: "read no topic", command: `${KUBE} get pods` },
+  ]);
+  assert.deepEqual(solvesOf(reads), { "read orders": 25, "read Orders": 45, "read payments": 45, "read by a selector that says orders": 45, "read no topic": 45 });
+  const tools = await replayedOptions([
+    { label: "kafkatopic/orders", command: `${KUBE} get kafkatopic/orders` },
+    // A Kafka tool command names no environment, so the write gate places it in none and it is credited with nothing.
+    { label: "--topic orders, in no environment", command: "kafka-topics.sh --bootstrap-server localhost:9092 --describe --topic orders" },
+    { label: "two topics", command: `${KUBE} get kafkatopic orders payments` },
+    { label: "orders in another namespace", command: "kubectl --context replay-demo -n kafka-two get kafkatopic orders" },
+    { label: "orders, -n twice", command: "kubectl --context replay-demo -n kafka -n kafka-two get kafkatopic orders" },
+  ]);
+  const scored = Object.fromEntries(Object.entries(tools.byLabel).filter(([, option]) => !option.blocked).map(([label, option]) => [label, option.solves_percent]));
+  assert.equal(scored["kafkatopic/orders"], 25, JSON.stringify(tools.byLabel));
+  assert.ok(Object.keys(scored).length >= 3, JSON.stringify(tools.byLabel));
+  for (const [label, solves] of Object.entries(scored)) if (label !== "kafkatopic/orders") assert.equal(solves, 45, `${label} is not credited with the read of orders`);
+
+  // More than 40 documents. Every one is read: the last one decides as the first does.
+  const many = (last) => ({ manifest_yaml: [...Array.from({ length: 44 }, () => topicOf("orders")), last].join("---\n") });
+  const scopes = [{ collector: CFS, params: {} }, { collector: ISR, params: { topic: "orders" } }];
+  const placed = { name: "demo", kafka: "demo", namespace: "kafka" };
+  assert.deepEqual(boundObservedCollectors(many(topicOf("orders")), scopes, "kafka", placed), [CFS, ISR]);
+  assert.deepEqual(boundObservedCollectors(many(topicOf("payments")), scopes, "kafka", placed), [CFS]);
+  assert.deepEqual(boundObservedCollectors(many(POOL), scopes, "kafka", placed), [CFS]);
+  assert.deepEqual(boundObservedCollectors(many(topicOf("orders", { namespace: "kafka-two" })), scopes, "kafka", placed), []);
+  assert.deepEqual(boundObservedCollectors({ manifest_yaml: `${topicOf("orders")}---\n${POOL}` }, scopes, "kafka", placed), [CFS]);
+  // A flag given twice and two keys of a tool call that disagree name nothing, and a selector is no name.
+  const call = (args) => ({ tool: { name: "kafka_describe", arguments: args } });
+  assert.deepEqual(boundObservedCollectors(call({ topic: "orders" }), scopes, "kafka", placed), [CFS, ISR]);
+  assert.deepEqual(boundObservedCollectors(call({ topic: "orders", topicName: "orders" }), scopes, "kafka", placed), [CFS, ISR]);
+  assert.deepEqual(boundObservedCollectors(call({ topic: "orders", topicName: "payments" }), scopes, "kafka", placed), []);
+  assert.deepEqual(boundObservedCollectors(call({ topic: "Orders" }), scopes, "kafka", placed), [CFS]);
+  assert.deepEqual(boundObservedCollectors(call({}), scopes, "kafka", placed), [CFS]);
+  assert.deepEqual(boundObservedCollectors({ command: "kafka-topics.sh --bootstrap-server localhost:9092 --describe --topic orders" }, scopes, "kafka", placed), [CFS, ISR]);
+  assert.deepEqual(boundObservedCollectors({ command: "kafka-topics.sh --bootstrap-server localhost:9092 --describe --topic orders --topic payments" }, scopes, "kafka", placed), []);
+  assert.deepEqual(boundObservedCollectors({ command: `${KUBE} get kafkatopic orders -- payments` }, scopes, "kafka", placed), []);
+  assert.deepEqual(boundObservedCollectors({ command: `${KUBE} get kafkatopic -l strimzi.io/cluster=other` }, scopes, "kafka", placed), []);
+  // In a replay a manifest that long is never offered as a change with a score of its own.
+  const long = await replayedOptions([{ label: "45 documents", ...many(topicOf("payments")) }, { label: "orders", manifest_yaml: topicOf("orders") }]);
+  assert.notEqual(long.byLabel["45 documents"].solves_percent, 60, "the 45th document is not left unread");
+  assert.equal(long.byLabel.orders.solves_percent, 60);
+});
+
+test("a replay credits a read of one broker only to an option that names a broker Pod of this Kafka cluster with that id", async () => {
+  // The plan asks for one check, and the run reads it for broker 1.
+  const perBroker = (scenario, diagnose) => {
+    scenario.plans[scenario.symptom].collectors = [CFS];
+    diagnose.parameters = { broker_id: 1 };
+    diagnose.expect = { exitCode: 0, observed: [CFS] };
+    const all = scenario.recordedReads[0];
+    scenario.recordedReads.push({
+      command: all.command.replace("strimzi.io/broker-role=true", "strimzi.io/broker-role=true,apps.kubernetes.io/pod-index=1"),
+      return_code: 0,
+      stdout: { ...all.stdout, items: [all.stdout.items[1]] },
+    });
+  };
+  const run = async (tails) => solvesOf(await replayedOptions(tails.map((tail) => ({ label: tail, command: `${KUBE} ${tail}` })), perBroker));
+  // 25: what the option is about was read. 45: it was not.
+  assert.deepEqual(await run(["logs demo-broker-1", "logs --tail=10 demo-broker-1", "logs demo-broker-1 -c kafka --previous", "logs demo-broker-1 -c kafka --previous --tail=10", "get pod demo-kafka-1"]), {
+    "logs demo-broker-1": 25, "logs --tail=10 demo-broker-1": 25, "logs demo-broker-1 -c kafka --previous": 25, "logs demo-broker-1 -c kafka --previous --tail=10": 25, "get pod demo-kafka-1": 25,
+  });
+  assert.deepEqual(await run(["logs demo-broker-2", "logs demo-brokers-2", "logs demo-kafka-2", "logs --tail=10 demo-broker-2", "logs demo-broker-2 -c kafka --previous"]), {
+    "logs demo-broker-2": 45, "logs demo-brokers-2": 45, "logs demo-kafka-2": 45, "logs --tail=10 demo-broker-2": 45, "logs demo-broker-2 -c kafka --previous": 45,
+  });
+  // The same number at the end of a Pod that is not a broker of cluster demo.
+  assert.deepEqual(await run(["logs redis-1", "logs postgres-1", "logs demo-zookeeper-1", "logs other-broker-1", "get pvc data-demo-broker-1"]), {
+    "logs redis-1": 45, "logs postgres-1": 45, "logs demo-zookeeper-1": 45, "logs other-broker-1": 45, "get pvc data-demo-broker-1": 45,
+  });
+  // A selector, and no Pod at all.
+  assert.deepEqual(await run(["get pods -l apps.kubernetes.io/pod-index=1", "get pods -l apps.kubernetes.io/pod-index=2", "get events --field-selector involvedObject.name=demo-broker-1", "logs -l strimzi.io/pod-name=demo-broker-1", "get pods"]), {
+    "get pods -l apps.kubernetes.io/pod-index=1": 45, "get pods -l apps.kubernetes.io/pod-index=2": 45, "get events --field-selector involvedObject.name=demo-broker-1": 45, "logs -l strimzi.io/pod-name=demo-broker-1": 45, "get pods": 45,
+  });
+  // A change that names no broker is credited with nothing of a read of one broker: 35, as with no run at all.
+  const changes = await replayedOptions([{ label: "the node pool", manifest_yaml: POOL }, { label: "orders", manifest_yaml: topicOf("orders") }], perBroker);
+  assert.deepEqual(solvesOf(changes), { "the node pool": 35, orders: 35 });
+});
+
+// ---- round 2: the temporary folder is outside the working tree as it is on disk --------------------------
+
+test("replay refuses a temporary folder that is inside a working tree on disk, before it makes anything", async () => {
+  const refusal = /replay keeps its files outside the working tree/;
+  const args = replayArgs({ scenario: FIXTURES, "no-llm": true, json: true });
+  const quiet = { env: {}, out: () => {} };
+  const listing = async (dir) => (await readdir(dir, { recursive: true })).sort();
+
+  // (a) A link that sits outside the working tree and leads into it.
+  const a = await scratch("link");
+  const tree = path.join(a, "worktree");
+  const inner = path.join(tree, "scratch");
+  await mkdir(inner, { recursive: true });
+  const link = path.join(a, "tmp-link");
+  await symlink(inner, link, "dir");
+  assert.equal(path.relative(tree, link).startsWith(".."), true, "as written, the link is outside the working tree");
+  await assert.rejects(runReplay(args, { ...quiet, root: tree, tmpRoot: link }), refusal);
+  assert.deepEqual(await listing(tree), ["scratch"], "nothing was made in the working tree");
+  // The same when the working folder is given through a link and the temporary folder by its real path.
+  const treeLink = path.join(a, "tree-link");
+  await symlink(tree, treeLink, "dir");
+  await assert.rejects(runReplay(args, { ...quiet, root: treeLink, tmpRoot: inner }), refusal);
+  assert.deepEqual(await listing(tree), ["scratch"]);
+
+  // (b) Started two folders below the root of a working tree, with the temporary folder beside them.
+  for (const gitFile of [false, true]) {
+    const b = await scratch("nested");
+    const worktree = path.join(b, "worktree");
+    const nested = path.join(worktree, "sub", "nested");
+    const sibling = path.join(worktree, "tmp-sibling");
+    await mkdir(nested, { recursive: true });
+    await mkdir(sibling);
+    // A clone has a .git folder, and a linked worktree a .git file.
+    if (gitFile) await writeFile(path.join(worktree, ".git"), "gitdir: /nowhere/.git/worktrees/demo\n", "utf8");
+    else await mkdir(path.join(worktree, ".git"));
+    const before = await listing(worktree);
+    assert.equal(path.relative(nested, sibling).startsWith(".."), true, "as written, the temporary folder is outside the folder the command ran in");
+    await assert.rejects(runReplay(args, { ...quiet, root: nested, tmpRoot: sibling }), refusal, gitFile ? "a .git file" : "a .git folder");
+    assert.deepEqual(await listing(worktree), before, "nothing was made in the working tree");
+    assert.deepEqual(await readdir(sibling), []);
+    // The same from the command line, where the folder is the one the command runs in.
+    const run = await cli(["--scenario", FIXTURES, "--no-llm", "--json"], { cwd: nested, tmp: sibling });
+    assert.notEqual(run.code, 0);
+    assert.match(run.stderr, refusal);
+    assert.deepEqual(await readdir(sibling), []);
+    // With no .git above it, a folder beside the working folder is outside it, and the replay runs and cleans up.
+    const c = await scratch("plain");
+    const cwd = path.join(c, "sub", "nested");
+    const tmp = path.join(c, "tmp-sibling");
+    await mkdir(cwd, { recursive: true });
+    await mkdir(tmp);
+    if (!gitFile) {
+      const { report } = await runReplay(args, { ...quiet, root: cwd, tmpRoot: tmp });
+      assert.equal(report.ok, true);
+      assert.deepEqual(await readdir(tmp), []);
+    }
+  }
+  const elsewhere = await scratch("elsewhere");
+  // A temporary folder that is not there yet is placed by the folders above it, and is not made.
+  await assert.rejects(runReplay(args, { ...quiet, root: elsewhere, tmpRoot: path.join(elsewhere, "missing", "deeper") }), refusal);
+  assert.deepEqual(await readdir(elsewhere), []);
+  await mkdir(path.join(a, "outside"));
+  await symlink(tree, path.join(a, "outside", "into"), "dir");
+  await assert.rejects(runReplay(args, { ...quiet, root: tree, tmpRoot: path.join(a, "outside", "into", "missing") }), refusal);
+  assert.deepEqual(await listing(tree), ["scratch"]);
+  // The checkout this code runs from is a working tree too, whatever folder the command was started in.
+  // The folders named here are not there and are not made: a refusal writes nothing.
+  const inSrc = path.join(root, "src", "replay-refused-not-made");
+  await assert.rejects(runReplay(args, { ...quiet, root: elsewhere, tmpRoot: inSrc }), refusal);
+  await assert.rejects(stat(inSrc), /ENOENT/);
+  // In a checkout the whole tree is kept, found by the .git above the code. An unpacked archive has none.
+  if (await stat(path.join(root, ".git")).then(() => true, () => false)) {
+    const inTests = path.join(root, "tests", "replay-refused-not-made");
+    await assert.rejects(runReplay(args, { ...quiet, root: elsewhere, tmpRoot: inTests }), refusal);
+    await assert.rejects(stat(inTests), /ENOENT/);
   }
 });

@@ -1078,10 +1078,14 @@ async function runOptions(flags, positionals) {
   }
   // What was observed comes only from the receipts of a diagnose run for this
   // environment and namespace, worked out again here as triage --cite does.
+  // Each read counts only for an option that names what it read: the same namespace, and the
+  // same topic, broker, group or subject, as on the dashboard and in a replay.
   let observedCollectors = [];
+  let observed = {};
   if (args.diagnoseFile) {
     const diagnosed = await readDiagnoseEvidence(path.resolve(args.diagnoseFile), { cluster: scoped.name, namespace: scoped.namespace, environment: scoped });
     observedCollectors = diagnosed.observedCollectors;
+    observed = { observedScopes: diagnosed.collectorScopes, observedNamespace: diagnosed.namespace };
   }
   const evalFile = args.optionEvalConfig ? path.resolve(args.optionEvalConfig) : path.join(path.dirname(configFile), "option-eval.json");
   const evalConfig = await loadOptionEvalConfig(evalFile);
@@ -1098,6 +1102,7 @@ async function runOptions(flags, positionals) {
     environmentName: scoped.name,
     now,
     observedCollectors,
+    ...observed,
     scorerOptions,
     ...(memory ? { memoryDir: memory } : {}),
   });
