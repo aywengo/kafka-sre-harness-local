@@ -470,7 +470,7 @@ function shellWords(text) {
 // away, so c'u'rl, my\sql and ku'b'ectl are the tools they run. `given` is what the text
 // around it names already: a word of a command is judged beside the tool of the command.
 function toolsNamed(texts, given = NO_TOOLS) {
-  const seen = texts.flatMap((text) => [text, text.replace(/['"\\]/g, "")]);
+  const seen = texts.flatMap((text) => [text, text.replace(/['"\\]/g, ""), text.replace(/['"\\]|\p{Cf}/gu, "")]);
   return {
     gated: given.gated || seen.some((text) => GATED_TOOL.test(text)),
     curl: given.curl || seen.some((text) => CURL_TOOL.test(text)),
@@ -492,6 +492,8 @@ function credentialWord(word, tools = NO_TOOLS, expanded = false) {
     const pieces = word.split(EXPANSION_IN_WORD);
     if (pieces.length > 1 && [pieces.join(""), ...pieces].some((piece) => credentialWord(piece, tools, true))) return true;
   }
+  // A character that is not seen inside a word hides nothing: --tok<zero-width space>en is --token.
+  if (/\p{Cf}/u.test(word) && credentialWord(word.replace(/\p{Cf}/gu, ""), tools, expanded)) return true;
   const flagName = tools.gated ? CREDENTIAL_FLAG_NAME_GATED : CREDENTIAL_FLAG_NAME;
   if (word.startsWith("-") && word !== "-" && word !== "--") {
     const name = word.split("=")[0];
@@ -506,38 +508,70 @@ function credentialWord(word, tools = NO_TOOLS, expanded = false) {
 
 // ---- a command of kubectl or oc that is about a Secret ----------------------------------------
 
-// Whether the kind of a target, or the kind a command names, says Secret: Secret, Secrets and
+const NOT_A_TARGET_KIND = new Set(["secret", "secrets", "secretlist", "null", "true", "false"]);
+const TARGET_KIND_SEGMENT = /^[A-Za-z][A-Za-z0-9_-]{0,127}$/;
+
+// Whether the kind of the `target` of an option refuses the option. No kind (undefined, null
+// or only spaces) says nothing and is kept. A kind that is not text, or that holds a
+// character that is not seen or a control character (a zero-width space, a soft hyphen, a
+// byte order mark, a line break), is refused. Every other kind is cut at each dot and each
+// slash, and each part must be a plain name that is not Secret, Secrets, SecretList, null,
+// true or false: `v1/Secret`, `secrets.v1.core`, `secret/` and `Secret.v1.` are refused, and
+// KafkaTopic, SecretStore and secretstores.external-secrets.io are kept.
+export function isForbiddenTargetKind(kind) {
+  if (kind === undefined || kind === null) return false;
+  if (typeof kind !== "string") return true;
+  if (/[\p{Cf}\p{Cc}]/u.test(kind)) return true;
+  const trimmed = kind.trim();
+  if (trimmed === "") return false;
+  return trimmed.split(/[./]/).some((segment) => !TARGET_KIND_SEGMENT.test(segment) || NOT_A_TARGET_KIND.has(segment.toLowerCase()));
+}
+
+// Whether the kind a kubectl or oc command names says Secret: Secret, Secrets and
 // SecretList in any case, alone or as one part of a name with dots or slashes (v1/Secret,
 // core.Secret, secrets.v1.core). A kind that is only dots and slashes names nothing and is
 // refused with them. SecretStore, SealedSecret and ExternalSecret are other kinds, and so is
 // secretstores.external-secrets.io. An empty kind says nothing.
 export function isSecretTargetKind(kind) {
-  const trimmed = String(kind ?? "").trim();
+  // A character that is not seen (a zero-width space, a soft hyphen) is taken out first.
+  const trimmed = String(kind ?? "").replace(/\p{Cf}/gu, "").trim();
   if (trimmed === "") return false;
   const segments = trimmed.split(/[./]+/);
   if (segments.some((segment) => /^(?:secret|secrets|secretlist)$/i.test(segment.trim()))) return true;
   return segments.every((segment) => segment.trim() === "");
 }
 
-// The words of a kubectl or oc command that are not flags and not the values of flags, read
-// as readCommand reads them, and the words after "--". A flag readCommand does not know
-// (-v, -L) may take the next word or not: `unknownTakesNext` says which way to read it.
-function kubeCommandPositionals(words, unknownTakesNext) {
-  const positionals = [];
-  let tail = [];
-  for (let index = 1; index < words.length; index += 1) {
-    const word = words[index];
-    if (word === "--") {
-      tail = words.slice(index + 1);
-      break;
-    }
-    if (!word.startsWith("-") || word === "-") {
-      positionals.push(word);
-      continue;
-    }
-    if (!word.includes("=") && (VALUE_FLAGS.has(word) || unknownTakesNext)) index += 1;
+// The flags of kubectl and oc that take the next word as their value, and those that take none.
+const KUBE_VALUE_FLAGS = new Set([
+  ...VALUE_FLAGS,
+  "-n", "--namespace", "--context", "--cluster", "--user", "--kubeconfig", "--token", "--as", "--as-group", "--as-uid", "--cache-dir",
+  "--certificate-authority", "--client-certificate", "--client-key", "-s", "--server", "--tls-server-name", "--request-timeout", "-v", "--v",
+  "--vmodule", "-l", "--selector", "--field-selector", "-o", "--output", "--template", "--template-file", "--sort-by", "-L", "--label-columns",
+  "-f", "--filename", "-k", "--kustomize", "-c", "--container", "-p", "--patch", "--patch-file", "--type", "--replicas", "--timeout",
+  "--grace-period", "--chunk-size", "--subresource", "--for", "--raw", "--from-literal", "--from-file", "--from-env-file",
+]);
+const KUBE_BOOL_FLAGS = new Set([
+  "-A", "--all-namespaces", "-w", "--watch", "--watch-only", "-R", "--recursive", "--ignore-not-found", "--no-headers", "--show-labels",
+  "--show-kind", "--show-managed-fields", "--output-watch-events", "--all", "--force", "--now", "--wait", "--dry-run", "-i", "--stdin", "-t",
+  "--tty", "-q", "--quiet", "--record", "--save-config", "--overwrite", "--local", "--allow-missing-template-keys",
+]);
+const KUBE_SHORT_BOOL = "AwRiqtx";
+const KUBE_SHORT_VALUE = "nolfkcsvpL";
+
+// How many words after it a flag of kubectl or oc may take: [0], [1], or [0, 1] for a flag
+// that is not known, which is then read both ways, each such flag on its own.
+function kubeFlagArities(word) {
+  if (word.includes("=")) return [0];
+  if (KUBE_VALUE_FLAGS.has(word)) return [1];
+  if (KUBE_BOOL_FLAGS.has(word)) return [0];
+  if (!word.startsWith("--") && word.length > 2) {
+    const letters = [...word.slice(1)];
+    if (letters.every((letter) => KUBE_SHORT_BOOL.includes(letter))) return [0];
+    // A letter that takes a value, before the last one, has the rest of the group as its value.
+    if (letters.slice(0, -1).some((letter) => KUBE_SHORT_VALUE.includes(letter))) return [0];
+    if (letters.slice(0, -1).every((letter) => KUBE_SHORT_BOOL.includes(letter)) && KUBE_SHORT_VALUE.includes(letters.at(-1))) return [1];
   }
-  return { positionals, tail };
+  return [0, 1];
 }
 
 // Whether a word that holds a slash names a Secret before it: secret/db, pod/a,secret/db.
@@ -548,21 +582,36 @@ function namesSecretWithSlash(word) {
   return word.split(",").some((item) => item.includes("/") && isSecretTargetKind(item.split("/")[0]));
 }
 
-function secretInPositionals({ positionals, tail }) {
-  const rest = [...positionals];
-  let verb = rest.shift() ?? "";
-  if (KUBE_TWO_WORD_VERBS.has(verb) && rest.length > 0) verb = `${verb} ${rest.shift()}`;
-  const namesItself = KUBE_POD_VERBS.has(verb) || KUBE_NODE_VERBS.has(verb);
-  // What stands after "--" is a command to run in a pod for exec and its like, and more
-  // words of the same command for every other verb.
-  if (!namesItself) rest.push(...tail);
-  const first = rest[0] ?? "";
-  if (first.includes("/")) {
-    if (namesSecretWithSlash(first)) return true;
-  } else if (first && !namesItself) {
-    if (first.split(/[{},]+/).some((item) => isSecretTargetKind(item))) return true;
+// One word that is not a flag, read in one state of the command. The states are few:
+//   V0            the verb is next
+//   V1:<word>     the second word of a verb of two words is next (rollout, auth, set, adm)
+//   F0, F1        the first word after the verb is next
+//   R0, R1        every word after that
+// 1 says the verb takes the name of a pod or a node (logs, exec, drain), so its first word
+// names no kind. The states the word leads to are added to `next`. True when the word says
+// the command is about a Secret.
+function advancePositional(state, word, next) {
+  if (state === "V0") {
+    if (KUBE_TWO_WORD_VERBS.has(word)) next.add(`V1:${word}`);
+    else next.add(KUBE_POD_VERBS.has(word) || KUBE_NODE_VERBS.has(word) ? "F1" : "F0");
+    return false;
   }
-  return rest.slice(1).some((word) => namesSecretWithSlash(word));
+  if (state.startsWith("V1:")) {
+    const verb = `${state.slice("V1:".length)} ${word}`;
+    next.add(KUBE_POD_VERBS.has(verb) || KUBE_NODE_VERBS.has(verb) ? "F1" : "F0");
+    return false;
+  }
+  if (state === "F0" || state === "F1") {
+    const namesItself = state === "F1";
+    if (word.includes("/")) {
+      if (namesSecretWithSlash(word)) return true;
+    } else if (!namesItself && word.split(/[{},]+/).some((item) => isSecretTargetKind(item))) return true;
+    next.add(namesItself ? "R1" : "R0");
+    return false;
+  }
+  if (namesSecretWithSlash(word)) return true;
+  next.add(state);
+  return false;
 }
 
 // Whether a kubectl or oc command, given as its words, is about a Secret: `get secret db`,
@@ -570,9 +619,13 @@ function secretInPositionals({ positionals, tail }) {
 // `get pod/a secret/db`. A verb that takes the name of a pod or a node (logs, exec, drain)
 // names no kind with its first word, so `logs secret` is a pod called secret, and in
 // `get pod secret` the kind is pod.
-// The command is read both ways a flag that is not known may be read, and is about a Secret
-// when either reading is: `get -v 6 secret db` is. So is a --raw path with secrets in it,
-// and a command with something a shell would expand in it, which could be anything.
+// A flag takes the next word or not as kubeFlagArities says. A flag that is not known is
+// read both ways, each one on its own, and the command is about a Secret when any reading
+// is: `--u1 6 --u2 get secret db` is. The readings are followed together as a set of states
+// at each word, so many unknown flags cost no more than one. So is a --raw path with
+// secrets in it, and a command with something a shell would expand in it, which could be
+// anything. What stands after "--" is a command to run in a pod for exec and its like, and
+// more words of the same command for every other verb.
 function kubeWordsTargetSecret(words) {
   if (!KUBE_TOOLS.has(toolOf(words[0]))) return false;
   if (words.some((word) => KUBE_EXPANSION.test(word))) return true;
@@ -580,7 +633,33 @@ function kubeWordsTargetSecret(words) {
     const raw = word === "--raw" ? words[index + 1] ?? "" : (word.startsWith("--raw=") ? word.slice("--raw=".length) : "");
     if (raw.split(/[/?]+/).some((piece) => /^secrets?$/i.test(piece))) return true;
   }
-  return [false, true].some((unknownTakesNext) => secretInPositionals(kubeCommandPositionals(words, unknownTakesNext)));
+  // The states before each word: those still reading flags, and those past a "--", where
+  // every word is a plain word. A "--" that a flag takes as its value is jumped over like
+  // any other value, so it ends nothing in that reading.
+  const rest = words.slice(1);
+  const flagsAt = Array.from({ length: rest.length + 1 }, () => new Set());
+  const plainAt = Array.from({ length: rest.length + 1 }, () => new Set());
+  flagsAt[0].add("V0");
+  for (let index = 0; index < rest.length; index += 1) {
+    const word = rest[index];
+    for (const state of plainAt[index]) if (advancePositional(state, word, plainAt[index + 1])) return true;
+    const states = flagsAt[index];
+    if (states.size === 0) continue;
+    if (word === "--") {
+      for (const state of states) if (state !== "F1" && state !== "R1") plainAt[index + 1].add(state);
+      continue;
+    }
+    if (!word.startsWith("-") || word === "-") {
+      for (const state of states) if (advancePositional(state, word, flagsAt[index + 1])) return true;
+      continue;
+    }
+    for (const arity of kubeFlagArities(word)) {
+      // A flag that takes a value and is the last word takes none.
+      const to = flagsAt[Math.min(index + 1 + arity, rest.length)];
+      for (const state of states) to.add(state);
+    }
+  }
+  return false;
 }
 
 const KUBE_EXPANSION = /\$(?:\(|\{|[A-Za-z_])|`/;
@@ -589,7 +668,12 @@ const KUBE_EXPANSION = /\$(?:\(|\{|[A-Za-z_])|`/;
 // (sudo, env, a variable, a pipe): every place where kubectl or oc stands is read as the start
 // of a command, up to the next ; | or &. A backtick or a bracket around the command, as a
 // sentence may have, is taken away first.
-function kubeCommandTargetsSecret(words) {
+function kubeCommandTargetsSecret(words, unseenTaken = false) {
+  // A character that is not seen may stand anywhere in a word: the words are read with it and without it.
+  if (!unseenTaken && words.some((word) => /\p{Cf}/u.test(word))) {
+    const taken = words.map((word) => word.replace(/\p{Cf}/gu, "")).filter(Boolean);
+    if (kubeCommandTargetsSecret(taken, true)) return true;
+  }
   const split = words
     .flatMap((word) => word.split(/([;|&]+)/))
     .map((piece) => (/^[;|&]+$/.test(piece) ? ";" : piece.replace(/^[`(]+|[`),.:]+$/g, "")))
@@ -1130,7 +1214,7 @@ export function describeOption(option) {
       if (name.trim().toLowerCase() !== "kind") continue;
       const kind = option.target[name];
       // No kind (undefined or null) says nothing. A kind that is not text could say anything.
-      if (kind !== undefined && kind !== null && (typeof kind !== "string" || isSecretTargetKind(kind))) return null;
+      if (isForbiddenTargetKind(kind)) return null;
     }
   }
   const explicitTarget = plain(option.target) ? targetOf(option.target) : null;
