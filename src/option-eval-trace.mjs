@@ -322,6 +322,7 @@ const MAX_OPTION_NODES = 20000;
 // Every object, array, key, string, number, boolean and null in it is one node of `budget`:
 // more than MAX_OPTION_NODES of them is refused, so a long flat list is bounded as a deep
 // one is. A value that is not there (undefined, at the top) is no node.
+// A list is items only: a property of it that is not the index of an item refuses it.
 function dataOnly(value, strings, budget, depth = 0) {
   if (typeof value === "function" || typeof value === "symbol") return false;
   if (value === null || typeof value !== "object") {
@@ -341,6 +342,9 @@ function dataOnly(value, strings, budget, depth = 0) {
   if (Object.getOwnPropertySymbols(value).length > 0) return false;
   const names = Object.getOwnPropertyNames(value);
   if (Array.isArray(value)) {
+    // A list has items and nothing else. A property of it that is not the index of an item
+    // (extra, -1, 01) is not sent with it and would be counted as an item here: refused.
+    if (names.some((name) => name !== "length" && !isArrayIndex(name, value.length))) return false;
     // An item that is not there is sent as null, so it is a node too.
     const holes = value.length - (names.length - 1);
     if (holes > 0) budget.left -= holes;
@@ -358,6 +362,12 @@ function dataOnly(value, strings, budget, depth = 0) {
     if (!dataOnly(found.value, strings, budget, depth + 1)) return false;
   }
   return true;
+}
+
+// Whether a property name of a list is the index of one of its items, written as an index is.
+function isArrayIndex(name, length) {
+  const index = Number(name);
+  return Number.isInteger(index) && index >= 0 && index < length && String(index) === name;
 }
 
 // Whether the scrubber leaves every one of these texts, and all of them as one text, alone.

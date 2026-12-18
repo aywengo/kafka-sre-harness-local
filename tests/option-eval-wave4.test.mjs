@@ -4003,6 +4003,14 @@ test("an option holds 20,000 nodes at most, and a number, a boolean, a null and 
     "an object: a list of four thousand million items that were never set": { toolName: APPLY, input: new Array(4000000000) },
   };
   kept["an object: a list of 19,995 items that were never set"] = { toolName: APPLY, input: new Array(19995) };
+  // A list has items and nothing else: a property of it that is not the index of an item is not sent, and is refused.
+  refused["an object: a list at the 19,995 limit with an own named property"] = { toolName: APPLY, input: Object.assign(new Array(19995), { extra: 1 }) };
+  refused["an object: a sparse list with an own named property"] = { toolName: APPLY, input: Object.assign(new Array(19994), { extra: 1 }) };
+  refused["an object: a short list with an own named property"] = { toolName: APPLY, input: Object.assign(["orders"], { extra: "ok" }) };
+  refused["an object: a short list with a negative index name"] = { toolName: APPLY, input: Object.assign(["orders"], { "-1": "x" }) };
+  refused["an object: a short list with a zero-padded index name"] = { toolName: APPLY, input: Object.assign(["orders"], { "01": "x" }) };
+  refused["an object: a short list with a named property, deeper in"] = { toolName: APPLY, input: { resources: [Object.assign(["orders"], { extra: "ok" })] } };
+  kept["an object: a short list of plain items"] = { toolName: APPLY, input: ["orders", 1, null, ["x"]] };
   for (const [name, option] of Object.entries(kept)) assert.equal(describeOption(option)?.hypothesis, `tool ${APPLY}`, name);
   for (const [name, option] of Object.entries(refused)) assert.equal(describeOption(option), null, name);
   // Depth is counted as before: 17 arrays deep is read, 18 is not.
