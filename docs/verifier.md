@@ -310,7 +310,7 @@ How the answer changes the gate word:
 
 A warning stays a warning. A judge that cannot answer (unreachable, too slow, an answer the service refuses, or a service started without a judge) is a concern, because you asked for a review, so `allow` becomes `ask`. The review can raise `allow` to `ask` and nothing else. It cannot lower any word, and an unknown word comes back as `block`. No reply of `evaluate_risk` permits execution.
 
-The command hooks (Claude Code, Pi, the OpenCode shims) and `gate` never call the judge, and no existing flow does. The one caller is the GitOps proposal mode (`node src/cli.mjs propose`, see [GitOps proposals](gitops.md)), which uses `applyJudgeToGate` and `judgeAuditFields` and sends the judge validated fields only.
+The command hooks (Claude Code, Pi, the OpenCode shims) and `gate` never call the judge, and no existing flow does. The one caller is the GitOps proposal mode (`node src/cli.mjs propose`, see [GitOps proposals](gitops.md)), which uses `applyJudgeToGate` and `judgeAuditFields` and sends the judge validated fields only. For a verified, reversible proposal, `propose` then makes a second `check_manifest` call on the proposal gate with the current file, the rollback manifest. The order is `check_manifest`, `evaluate_risk`, `check_manifest`. The judge sees neither manifest, and a rollback that is not a strict pass is quarantined without changing the word (see [The companion rollback](gitops.md#the-companion-rollback)).
 
 ## Option scorer
 

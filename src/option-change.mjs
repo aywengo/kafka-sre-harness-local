@@ -479,8 +479,13 @@ function parseDocument(rawLines) {
 // complex key, a block scalar or an empty or structured value on a `kind` key, a quote
 // that is not closed, an escape that is not listed, braces that do not balance, a key
 // given twice, and a plain scalar that runs over several lines.
-export function parseStrictYamlDocs(text) {
-  if (typeof text !== "string" || text.length > MAX_TEXT_CHARS || text.trim() === "" || NOT_TEXT.test(text) || scrubText(text) !== text) return null;
+//
+// options.requireScrubbed (default true) also refuses a text the scrubber would change. A caller
+// that has already screened the text for credentials itself may pass false, so that a key the
+// scrubber reads as a header (a KafkaUser's spec.authorization) does not refuse the whole text.
+export function parseStrictYamlDocs(text, { requireScrubbed = true } = {}) {
+  if (typeof text !== "string" || text.length > MAX_TEXT_CHARS || text.trim() === "" || NOT_TEXT.test(text)) return null;
+  if (requireScrubbed !== false && scrubText(text) !== text) return null;
   const normal = text.replace(/\r\n?/g, "\n");
   if (/^ *\t/m.test(normal)) return null;
   try {
