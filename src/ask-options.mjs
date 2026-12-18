@@ -21,7 +21,7 @@ import { decideProposal } from "./gitops.mjs";
 import { traceEnvironment, traceEnvironmentFor } from "./memory-traces.mjs";
 import { astHasSecret, parseStrictYamlDocs } from "./option-change.mjs";
 import { formatAskOptionScore, scoreAskOptions } from "./option-scorer.mjs";
-import { gatedCommands } from "./policy.mjs";
+import { gatedCommands, tokenize } from "./policy.mjs";
 import { scrubText } from "./scrub.mjs";
 import { verifyGatedCommand } from "./verifier-execution.mjs";
 import { scrubClaims } from "./verifier-proposals.mjs";
@@ -590,7 +590,7 @@ function manifestUnits(text, placed) {
     for (const holder of [labels, metadata.get("annotations")]) {
       if (!(holder instanceof Map) || !holder.has(CLUSTER_KEY)) continue;
       const cluster = holder.get(CLUSTER_KEY);
-      if (!nonEmpty(cluster) || (kafka !== "" && cluster !== kafka)) return null;
+      if (!nonEmpty(cluster) || cluster !== kafka) return null;
     }
     const unit = newUnit(namespace);
     const spec = doc.get("spec") instanceof Map ? doc.get("spec") : new Map();
@@ -722,7 +722,7 @@ function readSelector(field, value, kafka) {
     if (field) {
       if (namespace !== "" && namespace !== equal[1]) return null;
       namespace = equal[1];
-    } else if (kafka !== "" && equal[1] !== kafka) {
+    } else if (equal[1] !== kafka) {
       return null;
     }
   }
@@ -912,11 +912,45 @@ function kafkaUnit(tokens) {
   return unit;
 }
 
+const programOf = (word) => String(word).split(/[/\\]/).pop().toLowerCase().replace(/\.(?:sh|bat|exe)$/, "");
+const OTHER_USER = new Set(["sudo", "doas", "su", "runuser", "pkexec"]);
+const ENV_CLEARS = new Set(["-i", "-", "--ignore-environment", "-u", "--unset"]);
+
+// True when what stands in front of the command may point it at another
+// cluster: a word that sets or unsets KUBECONFIG or HOME (KUBECONFIG=...,
+// env -u KUBECONFIG, env --unset=KUBECONFIG), env -i, which empties the
+// environment, and sudo or another change of user, which changes the home
+// folder and with it the default kubeconfig. The context such a command names
+// is then not known to be the one of this environment.
+function wrapperMovesKubeconfig(command) {
+  let words = [];
+  try {
+    words = tokenize(command).map(String);
+  } catch {
+    return true;
+  }
+  // A word with `=` in it is an assignment or a flag with its value, never the program,
+  // whatever its value ends in (X=/usr/bin/kubectl).
+  const at = words.findIndex((word) => {
+    if (word.includes("=")) return false;
+    const program = programOf(word);
+    return program === "kubectl" || program === "oc" || program === "helm" || program.startsWith("kafka-");
+  });
+  if (at === -1) return true;
+  for (const word of words.slice(0, at)) {
+    if (OTHER_USER.has(programOf(word))) return true;
+    if (ENV_CLEARS.has(word) || word.startsWith("--unset=") || /^-[A-Za-z]*[iu]/.test(word)) return true;
+    if (/(?:^|[^A-Za-z0-9_])(?:KUBECONFIG|HOME)(?:$|[^A-Za-z0-9_])/.test(word)) return true;
+  }
+  return false;
+}
+
 // One unit for each kubectl, oc or Kafka tool command a command line runs, or
 // null: a line a shell would expand or chain, one the write gate does not
-// cover, a helm command, or a command whose flags cannot be read with certainty.
+// cover, a helm command, a command behind a wrapper that may move it to another
+// kubeconfig, or a command whose flags cannot be read with certainty.
 function commandUnits(command, placed) {
-  if (!plainCommandLine(command)) return null;
+  if (!plainCommandLine(command) || wrapperMovesKubeconfig(command)) return null;
   let commands = [];
   try {
     commands = gatedCommands(command);
@@ -927,7 +961,7 @@ function commandUnits(command, placed) {
   const units = [];
   for (const tokens of commands) {
     if (!Array.isArray(tokens) || tokens.length === 0) return null;
-    const program = String(tokens[0]).split(/[/\\]/).pop().toLowerCase().replace(/\.(?:sh|bat|exe)$/, "");
+    const program = programOf(tokens[0]);
     let unit = null;
     if (program === "kubectl" || program === "oc") unit = kubeUnit(tokens, placed);
     else if (program.startsWith("kafka-")) unit = kafkaUnit(tokens);
@@ -966,6 +1000,23 @@ function toolUnits(tool) {
     for (const value of values) unit[kind].add(value);
   }
   return [unit];
+}
+
+// The environment a tool call is in, or null. Only the call's own arguments
+// say it, each compared as written: cluster is the name of the selected
+// environment, namespace is that environment's namespace, and kafka, when the
+// call gives one, is the Kafka cluster configured for it. A call that leaves
+// cluster or namespace out, or gives another value for any of the three, is in
+// no environment, and so is a call with a kafka where none is configured.
+function toolEnvironment(option, selected, environments) {
+  const input = isObject(option) && isObject(option.tool) ? option.tool.arguments : null;
+  if (!isObject(input) || !nonEmpty(selected) || !Array.isArray(environments)) return null;
+  const found = environments.filter((item) => item?.name === selected);
+  if (found.length !== 1 || !nonEmpty(found[0].namespace)) return null;
+  if (!Object.hasOwn(input, "cluster") || input.cluster !== selected) return null;
+  if (!Object.hasOwn(input, "namespace") || input.namespace !== found[0].namespace) return null;
+  if (Object.hasOwn(input, "kafka") && (!nonEmpty(found[0].kafka) || input.kafka !== found[0].kafka)) return null;
+  return found[0];
 }
 
 // What one option names: a unit for each document of its manifest, for each
@@ -1132,13 +1183,19 @@ export async function evaluateAskOptions(request, runtime = {}) {
       const own = typeof check.environment === "string" ? check.environment : "";
       const placed = own && context.environments ? context.environments.find((item) => item?.name === own) : null;
       let credited = null;
-      if (selected && own !== selected) credited = [];
+      // The write gate places a tool call in no environment. For the reads of a verified run it
+      // is in the selected one when its own arguments name that environment and its namespace.
+      const called = scopes && selected && own === "" ? toolEnvironment(asked.options[position], selected, context.environments) : null;
+      if (called) credited = boundObservedCollectors(asked.options[position], scopes, scopeNamespace, called);
+      else if (selected && own !== selected) credited = [];
       else if (scopes) credited = selected ? boundObservedCollectors(asked.options[position], scopes, scopeNamespace, placed) : [];
+      // A call that is in the selected environment is also held against its decisions and incidents.
+      const where = called ?? placed;
       return {
         ...check.scored,
-        environment: own,
-        ...(typeof placed?.kafka === "string" && placed.kafka !== "" ? { cluster: placed.kafka } : {}),
-        ...(typeof placed?.namespace === "string" && placed.namespace !== "" ? { namespace: placed.namespace } : {}),
+        environment: called ? selected : own,
+        ...(typeof where?.kafka === "string" && where.kafka !== "" ? { cluster: where.kafka } : {}),
+        ...(typeof where?.namespace === "string" && where.namespace !== "" ? { namespace: where.namespace } : {}),
         ...(credited ? { observedCollectors: credited } : {}),
       };
     });

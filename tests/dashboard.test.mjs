@@ -4039,6 +4039,141 @@ test("a command that cannot be read with certainty is credited with nothing, and
   }
 });
 
+test("a command behind a wrapper that may move it to another kubeconfig is credited with nothing", () => {
+  const scopes = [ENV_WIDE, OF_TOPIC];
+  const read = `${KUBE} get kafkatopic orders`;
+  assert.deepEqual(credit(asCommand(read), scopes), [CFS_COLLECTOR, ISR_COLLECTOR], "the bare command");
+  // Each of these sets, unsets or changes where kubectl finds its kubeconfig.
+  for (const wrapper of [
+    "KUBECONFIG=/tmp/other.yaml",
+    "KUBECONFIG=",
+    "env KUBECONFIG=/tmp/other.yaml",
+    "env FOO=1 KUBECONFIG=/tmp/other.yaml",
+    "env -u KUBECONFIG",
+    "env -uKUBECONFIG",
+    "env --unset=KUBECONFIG",
+    "env --unset KUBECONFIG",
+    "env -i",
+    "env -",
+    "env --ignore-environment",
+    "env -i PATH=/usr/bin",
+    "sudo",
+    "sudo -u other",
+    "sudo -E",
+    "sudo env KUBECONFIG=/tmp/other.yaml",
+    "/usr/bin/sudo",
+    "doas",
+    "HOME=/tmp/elsewhere",
+    "env HOME=/tmp/elsewhere",
+    "FOO=1 KUBECONFIG=/tmp/other.yaml",
+    // An assignment whose value ends in the name of the program does not hide what follows it.
+    "X=/kubectl KUBECONFIG=/tmp/other.yaml",
+    "X=/usr/bin/kubectl KUBECONFIG=/tmp/other.yaml",
+    "env A=/usr/bin/oc -u KUBECONFIG",
+    "env A=/opt/kafka-x -i",
+    "env A=/usr/local/bin/helm sudo",
+  ]) {
+    assert.deepEqual(credit(asCommand(`${wrapper} ${read}`), scopes), [], wrapper);
+    assert.deepEqual(credit(asCommand(`${wrapper} ${read}`), [ENV_WIDE]), [], `${wrapper}: not even the read of the whole environment`);
+    assert.equal(optionEvidenceUnits(asCommand(`${wrapper} ${read}`), DEMO), null, wrapper);
+  }
+  assert.deepEqual(credit(asCommand(`sudo kafka-topics.sh --bootstrap-server demo:9092 --describe --topic orders`), scopes), [], "a Kafka tool behind sudo");
+  assert.deepEqual(credit(asCommand(`KUBECONFIG=/tmp/other.yaml kafka-topics.sh --bootstrap-server demo:9092 --describe --topic orders`), scopes), []);
+  // The flag that does the same is still not read.
+  assert.deepEqual(credit(asCommand(`${read} --kubeconfig /tmp/other.yaml`), scopes), []);
+  assert.deepEqual(credit(asCommand(`${read} --kubeconfig=/tmp/other.yaml`), scopes), []);
+  // A wrapper that touches none of that leaves the command what it is.
+  for (const wrapper of ["env FOO=1", "FOO=1", "env LANG=C", "nice -n 10", "timeout 30"]) {
+    assert.deepEqual(credit(asCommand(`${wrapper} ${read}`), scopes), [CFS_COLLECTOR, ISR_COLLECTOR], wrapper);
+  }
+  // A name that only holds the word is another variable.
+  assert.deepEqual(credit(asCommand(`MY_KUBECONFIG_BACKUP=/x ${read}`), scopes), [CFS_COLLECTOR, ISR_COLLECTOR]);
+});
+
+test("with no Kafka cluster configured, an option that names a strimzi.io/cluster is credited with nothing", () => {
+  const scopes = [ENV_WIDE, OF_TOPIC];
+  const bare = { name: "demo", namespace: "kafka" };
+  for (const placed of [bare, { ...bare, kafka: "" }, { ...bare, kafka: null }]) {
+    const within = (option) => credit(option, scopes, { placed });
+    // The cluster the option names cannot be held against anything, so it is not taken as this one.
+    assert.deepEqual(within(asManifest(topicManifest("orders"))), [], "a strimzi.io/cluster label");
+    assert.deepEqual(within(asManifest("kind: KafkaTopic\nmetadata:\n  name: orders\n  namespace: kafka\n  annotations:\n    strimzi.io/cluster: demo\n")), [], "a strimzi.io/cluster annotation");
+    for (const tail of [
+      "get pods -l strimzi.io/cluster=demo",
+      "get pods -l strimzi.io/cluster==demo",
+      "get pods -lstrimzi.io/cluster=demo",
+      "get pods --selector=strimzi.io/cluster=demo,strimzi.io/broker-role=true",
+      "get kafkatopic orders -l strimzi.io/cluster=demo",
+      "logs -l strimzi.io/cluster=demo",
+    ]) {
+      assert.deepEqual(within(asCommand(`${KUBE} ${tail}`)), [], tail);
+      // With the cluster configured the same command keeps the read of the whole environment.
+      assert.ok(credit(asCommand(`${KUBE} ${tail}`), scopes).includes(CFS_COLLECTOR), `${tail}, with kafka configured`);
+    }
+    // An option that names no cluster is read as before.
+    assert.deepEqual(within(asManifest("kind: KafkaTopic\nmetadata:\n  name: orders\n  namespace: kafka\n")), [CFS_COLLECTOR, ISR_COLLECTOR], "no cluster named");
+    assert.deepEqual(within(asCommand(`${KUBE} get kafkatopic orders`)), [CFS_COLLECTOR, ISR_COLLECTOR]);
+    assert.deepEqual(within(asCommand(`${KUBE} get pods -l app=web`)), [CFS_COLLECTOR], "a selector on another label");
+  }
+});
+
+test("a tool call is in the selected environment only when its own arguments name it exactly", async () => {
+  const { scenario } = await optionsFixture();
+  const lab = { ...scenario.environment, name: "lab", kubeContext: "replay-lab" };
+  const bare = { name: "bare", trust: "ask", kubeContext: "replay-bare", namespace: "kafka" };
+  const TOOL = "mcp__schema-registry__get_subject_compatibility";
+  const call = (label, args) => ({ label, tool: { name: TOOL, arguments: args } });
+  const scored = async (environmentName, options, extra = {}) => {
+    const result = await evaluateAskOptions({ question: "Which read?", options }, {
+      environments: listEnvironmentsOf({ environments: [scenario.environment, lab, bare] }),
+      environmentName,
+      now: new Date(scenario.now),
+      verifierOptions: { baseUrl: OFFLINE_VERIFIER, fetchImpl: offlineVerifierFetch(scenario), timeoutMs: 3000 },
+      scorerOptions: { enabled: true, backend: "deterministic", timeoutMs: 1000 },
+      requiredCollectors: [SCHEMA_COLLECTOR, ISR_COLLECTOR],
+      observedCollectors: [SCHEMA_COLLECTOR, ISR_COLLECTOR],
+      observedScopes: [OF_SUBJECT, OF_TOPIC],
+      observedNamespace: "kafka",
+      ...extra,
+    });
+    assert.equal(result.ok, true, JSON.stringify(result));
+    return Object.fromEntries(result.options.map((entry) => [entry.label, entry.score.observed]));
+  };
+  assert.deepEqual(await scored("demo", [
+    call("the same", { cluster: "demo", namespace: "kafka", kafka: "demo", subject: "orders-value" }),
+    call("the same, no kafka", { cluster: "demo", namespace: "kafka", subject: "orders-value" }),
+    call("another subject", { cluster: "demo", namespace: "kafka", kafka: "demo", subject: "payments-value" }),
+    call("a subject in another case", { cluster: "demo", namespace: "kafka", kafka: "demo", subject: "Orders-Value" }),
+    call("no subject", { cluster: "demo", namespace: "kafka", kafka: "demo" }),
+  ]), { "the same": [SCHEMA_COLLECTOR], "the same, no kafka": [SCHEMA_COLLECTOR], "another subject": [], "a subject in another case": [], "no subject": [] });
+  assert.deepEqual(await scored("demo", [
+    call("another cluster", { cluster: "lab", namespace: "kafka", kafka: "demo", subject: "orders-value" }),
+    call("a cluster in another case", { cluster: "Demo", namespace: "kafka", kafka: "demo", subject: "orders-value" }),
+    call("another namespace", { cluster: "demo", namespace: "kafka-two", kafka: "demo", subject: "orders-value" }),
+    call("a namespace in another case", { cluster: "demo", namespace: "Kafka", kafka: "demo", subject: "orders-value" }),
+    call("another kafka", { cluster: "demo", namespace: "kafka", kafka: "other", subject: "orders-value" }),
+  ]), { "another cluster": [], "a cluster in another case": [], "another namespace": [], "a namespace in another case": [], "another kafka": [] });
+  assert.deepEqual(await scored("demo", [
+    call("no cluster", { namespace: "kafka", kafka: "demo", subject: "orders-value" }),
+    call("no namespace", { cluster: "demo", kafka: "demo", subject: "orders-value" }),
+    call("only a subject", { subject: "orders-value" }),
+    call("a cluster that is not a text", { cluster: ["demo"], namespace: "kafka", subject: "orders-value" }),
+    { label: "a Kafka command", command: "kafka-avro-console-consumer --bootstrap-server localhost:9092 --subject orders-value" },
+  ]), { "no cluster": [], "no namespace": [], "only a subject": [], "a cluster that is not a text": [], "a Kafka command": [] });
+  // A bare Kafka command names no environment, and stays in none.
+  assert.deepEqual(await scored("demo", [{ label: "kafka-topics", command: "kafka-topics.sh --bootstrap-server localhost:9092 --describe --topic orders" }]), { "kafka-topics": [] });
+  // The arguments have to name the environment that was selected, and not just one that exists.
+  assert.deepEqual(await scored("lab", [call("demo, while lab is selected", { cluster: "demo", namespace: "kafka", kafka: "demo", subject: "orders-value" })]), { "demo, while lab is selected": [] });
+  // An environment with no Kafka cluster configured: a call that names one is in no environment.
+  assert.deepEqual(await scored("bare", [
+    call("names a kafka", { cluster: "bare", namespace: "kafka", kafka: "demo", subject: "orders-value" }),
+    call("names none", { cluster: "bare", namespace: "kafka", subject: "orders-value" }),
+  ]), { "names a kafka": [], "names none": [SCHEMA_COLLECTOR] });
+  // A run of another namespace is no evidence, and with no scopes handed over nothing is bound for a call either.
+  assert.deepEqual(await scored("demo", [call("the same", { cluster: "demo", namespace: "kafka", kafka: "demo", subject: "orders-value" })], { observedNamespace: "kafka-two" }), { "the same": [] });
+  assert.deepEqual(await scored("demo", [call("the same", { cluster: "demo", namespace: "kafka", kafka: "demo", subject: "orders-value" })], { observedScopes: undefined }), { "the same": [] });
+});
+
 test("POST /api/options says when the plan of the symptom is not known, reads no file an option names, and asks no model with noLlm", async () => {
   const { scenario, paths, receipt, server } = await optionsFixture();
   const ask = { cluster: "demo", symptom: URP_SYMPTOM, options: [{ label: "Add partitions to topic orders", manifest_yaml: topicManifest("orders") }] };

@@ -520,6 +520,10 @@ test("the pages describe the option comparison route and the offline replay as t
     "An option that names no topic is not credited with a read of one topic.",
     "is never read as a name",
     "`optionEvidenceUnits`",
+    "For these reads it is in the selected environment only when its own arguments say so, each compared as written",
+    "A bare `kafka-*` command names no environment and is credited with nothing.",
+    "`env -u KUBECONFIG`, `env --unset=KUBECONFIG`, `env -i`",
+    "When no Kafka cluster is configured for the environment, an option that names a `strimzi.io/cluster`, as a label, an annotation or a selector, is credited with nothing",
     "Nothing on it carries an option out.",
   ]) {
     assert.ok(verifier.includes(phrase), `docs/verifier.md: ${phrase}`);

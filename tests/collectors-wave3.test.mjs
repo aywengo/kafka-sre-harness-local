@@ -778,6 +778,60 @@ test("the options command credits a read of --diagnose-file only to an option th
   assert.deepEqual(await scoredWith(whole, wholeTable), expected(wholeTable));
 });
 
+test("the options command credits a read of one subject to a tool call that names the selected environment and that subject", { timeout: 300000 }, async () => {
+  await stage();
+  versionsMode = "list";
+  const live = await diagnoseCli(["--cluster", "lab", "--symptom", SERIALIZATION, "--subject", "orders-value"]);
+  assert.equal(live.code, 0, live.stderr);
+  assert.deepEqual(JSON.parse(live.stdout).observedCollectors, [SCHEMA]);
+  const file = await put(live.stdout, "diagnose");
+  const ALREADY = "Every required read-only check is already observed, so it adds little.";
+  const OPEN = `missing required read-only check(s) stay open: ${SCHEMA}.`;
+  const call = (args) => ({ tool: { name: SCHEMA_COMPATIBILITY_TOOL, arguments: args } });
+  const same = { cluster: "lab", namespace: "kafka", kafka: "lab", subject: "orders-value" };
+  // true: the read of subject orders-value counts for the option. false: it does not.
+  const scoredWith = async (extra, table) => {
+    const asked = table.map(([, option], at) => ({ label: `option ${at}`, ...option }));
+    const scored = await options(SERIALIZATION, extra, asked);
+    assert.equal(scored.run.code, 0, scored.run.stderr);
+    assert.deepEqual(scored.run.calls, [], "options runs nothing");
+    assert.deepEqual(scored.data.required_collectors, [SCHEMA]);
+    return table.map(([what], at) => {
+      const entry = scored.data.options.find((item) => item.label === `option ${at}`);
+      assert.ok(entry.solves_driver === ALREADY || entry.solves_driver.includes(OPEN), `${what}: ${entry.solves_driver}`);
+      return [what, entry.solves_driver === ALREADY];
+    });
+  };
+  const expected = (table) => table.map(([what, , credited]) => [what, credited]);
+  const first = [
+    ["the same environment, namespace, Kafka cluster and subject", call(same), true],
+    ["the same, with no kafka given", call({ cluster: "lab", namespace: "kafka", subject: "orders-value" }), true],
+    ["another subject", call({ ...same, subject: "payments-value" }), false],
+    ["another cluster", call({ ...same, cluster: "remote" }), false],
+    ["another namespace", call({ ...same, namespace: "kafka-two" }), false],
+  ];
+  assert.deepEqual(await scoredWith(["--diagnose-file", file], first), expected(first));
+  const second = [
+    ["a subject in another case", call({ ...same, subject: "Orders-Value" }), false],
+    ["a cluster in another case", call({ ...same, cluster: "Lab" }), false],
+    ["another Kafka cluster", call({ ...same, kafka: "payments" }), false],
+    ["no cluster given", call({ namespace: "kafka", kafka: "lab", subject: "orders-value" }), false],
+    ["no namespace given", call({ cluster: "lab", kafka: "lab", subject: "orders-value" }), false],
+  ];
+  assert.deepEqual(await scoredWith(["--diagnose-file", file], second), expected(second));
+  const third = [
+    // A Kafka tool command names no environment, so none is proven for it.
+    ["a Kafka command with the same subject", { command: "kafka-avro-console-consumer --bootstrap-server localhost:9092 --subject orders-value" }, false],
+    ["a kubectl read that names no subject", { command: `${BASE} get pods` }, false],
+    ["a wrapper that sets another kubeconfig", { command: `KUBECONFIG=/tmp/other.yaml ${BASE} get pods` }, false],
+  ];
+  const scoredThird = await options(SERIALIZATION, ["--diagnose-file", file], third.map(([, option], at) => ({ label: `option ${at}`, ...option })));
+  assert.equal(scoredThird.run.code, 0, scoredThird.run.stderr);
+  for (const entry of scoredThird.data.options) assert.notEqual(entry.solves_driver, ALREADY, entry.label);
+  // With no file nothing was observed, also for the call that names everything.
+  assert.deepEqual(await scoredWith([], first), first.map(([what]) => [what, false]));
+});
+
 test("the collectors no symptom names are read through a plan too: Argo CD sync drift and resource ownership", { timeout: 120000 }, async () => {
   const fixture = await startFixture({ byTool: { plan_diagnostics: planScript([ARGOCD, OWNERSHIP]) } });
   try {
