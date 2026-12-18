@@ -757,7 +757,7 @@ async function decideWord(input, options = {}) {
   // that cannot be offered is withheld or quarantined, never shown as ready.
   const trees = changeTrees(base, proposed, documents);
   const rollback = await rollbackOf({ base, proposed, filePath, cluster, documents, found, trees, repoHead: input.repoHead, verifierOptions });
-  const postCheck = postCheckOf({ cluster, documents, found, trees, diff, targets: rollback.targets, isNew: base === null });
+  const postCheck = postCheckOf({ cluster, base, proposed, documents, found, trees, diff, targets: rollback.targets });
   const base9 = { ...known, verification, judge: outcome, verified: true, patch, rollback, postCheck, stage: "verified" };
   if (applied.action === "allow") {
     return { ...base9, word: "allow", reason: "The proposed manifest passed the verifier. The patch below is for review. Nothing was applied and nothing was written." };
@@ -810,9 +810,16 @@ export const UNREADABLE_ROLES_REASON = "uncertain-roles";
 // Ruling 4, second part: adding or removing the "controller" role changes the KRaft metadata quorum, which a
 // revert of the file cannot put back. Raised beside broker-role-removal when both roles change.
 export const CONTROLLER_ROLE_CHANGE_REASON = "controller-role-change";
+// Round 2, finding 1: retention. Shortening it lets Kafka delete records after the sync, which reapplying
+// the earlier file cannot bring back; lengthening it makes the inverse the shortening. A setting on one
+// side only falls back to an inherited default nobody here can read, so it is uncertain.
+export const RETENTION_SHRINK_REASON = "retention-shrink";
+export const RETENTION_EXPANSION_REASON = "retention-expansion-inverse-shrink";
+export const UNCERTAIN_RETENTION_REASON = "uncertain-retention";
 // The reasons that also mark a rollback uncertain.
 const UNCERTAIN_REASONS = new Set([
   ROLLBACK_REASON.unparseable, ROLLBACK_REASON.uncertainPartitions, ROLLBACK_REASON.uncertainStorage, UNCERTAIN_REPLICAS_REASON, UNREADABLE_ROLES_REASON,
+  UNCERTAIN_RETENTION_REASON,
 ]);
 
 const REASON_SENTENCES = Object.freeze({
@@ -835,6 +842,9 @@ const REASON_SENTENCES = Object.freeze({
   [CONTROLLER_ROLE_CHANGE_REASON]: "The change adds or removes the controller role of a node pool, which changes the KRaft metadata quorum.",
   [REMOVE_NODE_IDS_REASON]: "The change edits the strimzi.io/remove-node-ids annotation, which picks the nodes to take away.",
   [UNCERTAIN_REPLICAS_REASON]: "A replica count could not be read as a whole number on both sides.",
+  [RETENTION_SHRINK_REASON]: "The change shortens retention, which can delete existing records after the sync, so reapplying the earlier file cannot recover them.",
+  [RETENTION_EXPANSION_REASON]: "The change lengthens retention, so the inverse rollback would shorten it and delete records kept under the longer window.",
+  [UNCERTAIN_RETENTION_REASON]: "A retention setting is on one side only, so it falls back to an inherited default that is not known here, or a retention value or config mapping could not be read as a Kafka retention integer.",
 });
 
 const UNANSWERED = new Set(["timeout", "unreachable"]);
@@ -1078,6 +1088,73 @@ function topicNameOf(entry) {
   return typeof given === "string" && given !== "" ? given : INVALID;
 }
 
+// The retention keys of a topic, and the broker-wide defaults a topic without its own setting inherits.
+const RETENTION_KEYS = Object.freeze({
+  KafkaTopic: Object.freeze({ path: Object.freeze(["spec", "config"]), keys: Object.freeze(["retention.ms", "retention.bytes"]) }),
+  Kafka: Object.freeze({
+    path: Object.freeze(["spec", "kafka", "config"]),
+    keys: Object.freeze(["log.retention.ms", "log.retention.minutes", "log.retention.hours", "log.retention.bytes"]),
+  }),
+});
+const RETENTION_INTEGER = /^(?:-1|0|[1-9][0-9]{0,29})$/;
+// Kafka's -1: no limit, longer than any finite retention.
+export const UNLIMITED_RETENTION = Symbol("unlimited-retention");
+
+// A Kafka retention value as a BigInt, UNLIMITED_RETENTION for -1, or null when it is not one.
+export function retentionValue(value) {
+  if (typeof value !== "string" || !RETENTION_INTEGER.test(value)) return null;
+  return value === "-1" ? UNLIMITED_RETENTION : BigInt(value);
+}
+
+// -1 when left is the shorter retention, 0 when they are equal, 1 when left is the longer.
+function retentionOrder(left, right) {
+  if (left === right) return 0;
+  if (left === UNLIMITED_RETENTION) return 1;
+  if (right === UNLIMITED_RETENTION) return -1;
+  return left < right ? -1 : 1;
+}
+
+// Contract ruling (Q6): a config block that is there and is not a mapping, an empty `config:` included
+// (the strict reader gives ""), cannot be read. `config: {}` is an empty mapping and can.
+function retentionConfigUnreadable(config) {
+  return config !== undefined && !(config instanceof Map);
+}
+
+// Contract ruling (Q5): each retention key is compared on its own, as [before, after] raw values, with no
+// model of Kafka's ms > minutes > hours precedence. A key on neither side is left out.
+function retentionComparisons(spec, was, now) {
+  const pairs = [];
+  for (const key of spec.keys) {
+    const left = was === undefined ? undefined : was.get(key);
+    const right = now === undefined ? undefined : now.get(key);
+    if (left !== undefined || right !== undefined) pairs.push([left, right]);
+  }
+  return pairs;
+}
+
+// Round 2, finding 1: retention moved in either direction, or could not be compared, withholds the rollback.
+function compareRetention(kind, before, after, reasons) {
+  const spec = RETENTION_KEYS[kind];
+  if (!spec) return;
+  const was = field(before.node, ...spec.path);
+  const now = field(after.node, ...spec.path);
+  if (retentionConfigUnreadable(was) || retentionConfigUnreadable(now)) {
+    reasons.add(UNCERTAIN_RETENTION_REASON);
+    return;
+  }
+  for (const [left, right] of retentionComparisons(spec, was, now)) {
+    const from = left === undefined ? null : retentionValue(left);
+    const to = right === undefined ? null : retentionValue(right);
+    if (from === null || to === null) {
+      reasons.add(UNCERTAIN_RETENTION_REASON);
+      continue;
+    }
+    const order = retentionOrder(to, from);
+    if (order < 0) reasons.add(RETENTION_SHRINK_REASON);
+    else if (order > 0) reasons.add(RETENTION_EXPANSION_REASON);
+  }
+}
+
 // The reasons one resource, present in both files, cannot be put back by a revert.
 function compareResource(before, after, reasons) {
   const kind = after.item.kind;
@@ -1105,6 +1182,7 @@ function compareResource(before, after, reasons) {
     const idsNow = field(after.node, "metadata", "annotations", "strimzi.io/remove-node-ids");
     if (idsWas === INVALID || idsNow === INVALID || idsWas !== idsNow) reasons.add(REMOVE_NODE_IDS_REASON);
   }
+  compareRetention(kind, before, after, reasons);
 }
 
 function deleting(entry) {
@@ -1193,9 +1271,9 @@ function withheldVerification(verification) {
 }
 
 // ---- the post-sync check ---------------------------------------------------------------------------------
-// One read-only diagnose run of the harness, for after the GitOps controller syncs. It is a plan: it is
-// not run here, and until it runs it is not observed evidence. The symptom and its collectors are the
-// pinned ontology's (0.4.0) for the kind of the first target.
+// Read-only diagnose runs of the harness, for after the GitOps controller syncs. They are a plan: they are
+// not run here, and until they run they are not observed evidence. The symptoms and their collectors are
+// the pinned ontology's (0.4.0), for the resources and fields the change touches, in any document order.
 
 export const POST_CHECK_SYMPTOMS = Object.freeze({
   topic: Object.freeze({ symptom: "ksre:symptom/urp-spike", collectors: Object.freeze(["ksre:collector/inspect-cfs-cpu-throttling", "ksre:collector/inspect-isr-status"]) }),
@@ -1235,14 +1313,8 @@ function holdsTls(node) {
   return listed || field(node, "spec", "clusterCa") !== undefined || field(node, "spec", "clientsCa") !== undefined;
 }
 
-// Contract ruling 6: a Kafka first target maps to the TLS symptom only when its own TLS parts differ in the
-// parsed trees. Only when there is no tree to compare does a changed, non-comment diff line that sets a
-// TLS key decide.
-function kafkaTlsTouched(first, trees, diff, isNew) {
-  const after = trees.after?.find((entry) => entry.key === resourceKey(first));
-  const before = trees.before?.find((entry) => entry.key === resourceKey(first));
-  if (after && before) return tlsView(before.node) !== tlsView(after.node);
-  if (after && (isNew || trees.baseReadable)) return holdsTls(after.node);
+// A changed, non-comment diff line that sets a TLS key.
+function setsTlsKey(diff) {
   return diff.split("\n").some((line) => {
     if (!/^[-+]/.test(line) || /^(?:---|\+\+\+) /.test(line)) return false;
     const body = line.slice(1);
@@ -1250,13 +1322,191 @@ function kafkaTlsTouched(first, trees, diff, isNew) {
   });
 }
 
-function topicParameter(documents) {
-  const topics = documents.filter((item) => item.kind === "KafkaTopic");
-  if (topics.length !== 1 || documents[0].kind !== "KafkaTopic") return null;
-  const name = topics[0].name;
-  if (!validateCollectorParams({ topic: name }).ok || holdsCredential(name) || scrubText(name) !== name || looksOpaque(name)) return null;
-  return name;
+// The documents of a text as raw blocks, as the scanner splits them (a group of only blank and comment
+// lines is no document): no byte order mark, no separator lines, no carriage returns and no white-space
+// lines at the end of a block. A comment stays in, so a comment-only edit is seen.
+function rawBlocks(text) {
+  const lines = String(text).replace(BOM_AT_START, "").split("\n").map((line) => (line.endsWith("\r") ? line.slice(0, -1) : line));
+  const groups = [[]];
+  for (const line of lines) {
+    if (line.startsWith("---")) groups.push([]);
+    else groups.at(-1).push(line);
+  }
+  return groups.filter((group) => group.some((line) => !blank(line))).map((group) => {
+    const kept = [...group];
+    while (kept.length && /^[ \t]*$/.test(kept.at(-1))) kept.pop();
+    return kept.join("\n");
+  });
 }
+
+// The raw block of each resource of a text, by resource key, or null when that one text cannot be keyed:
+// the scanner does not read it, its own raw blocks and scanned documents differ in number, or it names one
+// resource twice. Only a text is judged here, never base against proposed: a base with more documents than
+// the proposal keys fine, and the extra ones come back as deleted resources (contract ruling Q3).
+function keyedBlocks(text) {
+  const scanned = scanDocuments(text);
+  if (scanned.problem) return null;
+  const blocks = rawBlocks(text);
+  if (blocks.length !== scanned.documents.length) return null;
+  const out = new Map();
+  for (let index = 0; index < blocks.length; index += 1) {
+    const item = scanned.documents[index];
+    const key = resourceKey(item);
+    if (out.has(key)) return null;
+    out.set(key, { item, raw: blocks[index] });
+  }
+  return out;
+}
+
+function canonicalText(node) {
+  return JSON.stringify(canonical(node));
+}
+
+// One sort key per resource identity, so the order of the documents in the file never changes a result.
+function identityOrder(left, right) {
+  const a = JSON.stringify([apiGroup(left.item.apiVersion), left.item.kind, left.item.namespace ?? "", left.item.name]);
+  const b = JSON.stringify([apiGroup(right.item.apiVersion), right.item.kind, right.item.namespace ?? "", right.item.name]);
+  return a < b ? -1 : (a > b ? 1 : 0);
+}
+
+// Round 2, finding 2: the resources the change touches, whatever order the documents are in.
+// Each entry: { item, beforeNode, afterNode, deleted, compared, known, rawBefore, rawAfter }. compared means
+// both trees were read and both hold the resource; known means the trees say whether it was added or
+// removed. A resource whose parsed tree is the same on both sides is not changed.
+function changedEntries({ base, proposed, documents, trees }) {
+  const make = (item, fields) => ({
+    item, beforeNode: null, afterNode: null, deleted: false, compared: false, known: false, rawBefore: null, rawAfter: null, ...fields,
+  });
+  let entries = [];
+  let unparsedBase = false;
+  if (base === null) {
+    entries = trees.after
+      ? trees.after.map((entry) => make(entry.item, { afterNode: entry.node, known: true }))
+      : documents.map((item) => make(item, {}));
+  } else if (trees.before && trees.after) {
+    const beforeByKey = new Map(trees.before.map((entry) => [entry.key, entry]));
+    const afterByKey = new Map(trees.after.map((entry) => [entry.key, entry]));
+    const both = [];
+    for (const after of trees.after) {
+      const before = beforeByKey.get(after.key);
+      if (!before) entries.push(make(after.item, { afterNode: after.node, known: true }));
+      else {
+        const entry = make(after.item, { beforeNode: before.node, afterNode: after.node, compared: true, known: true });
+        both.push(entry);
+        if (canonicalText(before.node) !== canonicalText(after.node)) entries.push(entry);
+      }
+    }
+    for (const before of trees.before) {
+      if (!afterByKey.has(before.key)) entries.push(make(before.item, { beforeNode: before.node, deleted: true, known: true }));
+    }
+    // The texts differ and no tree does: a comment or a layout edit. The raw blocks say which document.
+    if (entries.length === 0) {
+      const rawBefore = keyedBlocks(base);
+      const rawAfter = keyedBlocks(proposed);
+      if (rawBefore && rawAfter) {
+        entries = both.filter((entry) => rawBefore.get(resourceKey(entry.item))?.raw !== rawAfter.get(resourceKey(entry.item))?.raw);
+      }
+      if (entries.length === 0) entries = noDifferenceFallback(both);
+    }
+  } else {
+    // The base is not read as a tree: no field is compared, and a document whose raw text is the same on
+    // both sides is the only one left out.
+    unparsedBase = true;
+    const afterNodes = new Map((trees.after ?? []).map((entry) => [entry.key, entry.node]));
+    const rawBefore = keyedBlocks(base);
+    const rawAfter = keyedBlocks(proposed);
+    if (rawBefore && rawAfter) {
+      for (const [key, { item, raw }] of rawAfter) {
+        const was = rawBefore.get(key);
+        if (!was || was.raw !== raw) entries.push(make(item, { afterNode: afterNodes.get(key) ?? null, rawBefore: was ? was.raw : null, rawAfter: raw }));
+      }
+      if (UNPARSED_BASE_ONLY_IS_DELETED) {
+        for (const [key, { item, raw }] of rawBefore) {
+          if (!rawAfter.has(key)) entries.push(make(item, { deleted: true, rawBefore: raw }));
+        }
+      }
+    }
+    if (entries.length === 0) entries = documents.map((item) => make(item, { afterNode: afterNodes.get(resourceKey(item)) ?? null }));
+  }
+  return { entries: [...entries].sort(identityOrder), unparsedBase };
+}
+
+// Contract ruling (Q3): with a base that is not read as a tree, a resource only in the base's raw blocks is
+// a changed resource, marked deleted. Only a file that cannot be keyed on its own (see keyedBlocks) makes
+// every proposed document changed.
+const UNPARSED_BASE_ONLY_IS_DELETED = true;
+
+// Contract ruling (Q4): both files read as trees, and neither a tree nor a raw block differs (a line-ending
+// change, say): every resource in both files counts as changed.
+function noDifferenceFallback(both) {
+  return both;
+}
+
+// Contract ruling (Q1): with no tree to compare, a Kafka maps to the TLS symptom when a changed, non-comment
+// line of its own document sets a TLS key (ruling 6's text fallback), not when its proposed tree holds one.
+function unparsedKafkaTouchesTls(entry) {
+  return setsTlsKey(unifiedDiff(entry.rawBefore ?? "", entry.rawAfter ?? "", { path: "document" }));
+}
+
+// Contract ruling 6, per changed resource: a Kafka maps to the TLS symptom when its own TLS parts differ in
+// the parsed trees; a Kafka the trees show added or removed when it holds a TLS part; and only when there
+// is no tree to compare, when a changed, non-comment line of its own document (or of the whole diff, when
+// the documents cannot be split) sets a TLS key.
+function symptomOf(entry, diff) {
+  const kind = entry.item.kind;
+  if (kind === "KafkaTopic") return POST_CHECK_SYMPTOMS.topic;
+  if (TLS_KINDS.has(kind)) return POST_CHECK_SYMPTOMS.tls;
+  if (kind !== "Kafka") return POST_CHECK_SYMPTOMS.broker;
+  let touched;
+  if (entry.compared) touched = tlsView(entry.beforeNode) !== tlsView(entry.afterNode);
+  else if (entry.known && entry.afterNode) touched = holdsTls(entry.afterNode);
+  else if (entry.known && entry.beforeNode) touched = holdsTls(entry.beforeNode);
+  else if (entry.rawBefore !== null || entry.rawAfter !== null) touched = unparsedKafkaTouchesTls(entry);
+  else touched = setsTlsKey(diff);
+  return touched ? POST_CHECK_SYMPTOMS.tls : POST_CHECK_SYMPTOMS.broker;
+}
+
+// Contract ruling (Q9): the namespace a change's workload lives in: an Argo CD Application's destination
+// (else its own namespace, else the environment's), an AppProject's environment first, and any other
+// resource's own namespace.
+function workloadNamespace(entry, found) {
+  const node = entry.afterNode ?? entry.beforeNode;
+  if (entry.item.kind === "Application") {
+    const destination = field(node, "spec", "destination", "namespace");
+    if (typeof destination === "string" && destination !== "") return destination;
+    return entry.item.namespace || found?.namespace || null;
+  }
+  if (entry.item.kind === "AppProject") return found?.namespace || entry.item.namespace || null;
+  return entry.item.namespace || found?.namespace || null;
+}
+
+// Contract ruling (Q10, option B): the inspect-isr-status read selects KafkaTopic resources by
+// metadata.name, so --topic is given only when that name is also the Kafka topic: spec.topicName absent,
+// or equal to metadata.name. A spec.topicName that differs, or is not a safe topic name, omits --topic
+// (null), and the collector reads every topic of the cluster, the changed one included. So does a topic
+// with no proposed tree. The caller still runs the name through safeTopicName.
+function postCheckTopicName(entry) {
+  if (!entry.afterNode) return null;
+  const given = field(entry.afterNode, "spec", "topicName");
+  if (given === undefined) return entry.item.name;
+  return given === entry.item.name && safeTopicName(given) ? given : null;
+}
+
+// A Kubernetes namespace name (an RFC 1123 label) that the scrubber leaves as it is and that looks like
+// no credential or opaque token: the only kind post_check.uncovered_namespaces lists.
+const NAMESPACE_NAME = /^[a-z0-9](?:[-a-z0-9]{0,61}[a-z0-9])?$/;
+function safeNamespace(value) {
+  return typeof value === "string" && NAMESPACE_NAME.test(value) && scrubText(value) === value && !holdsCredential(value) && !looksOpaque(value);
+}
+
+function safeTopicName(name) {
+  return typeof name === "string" && name.length <= MAX_POST_CHECK_CHARS && validateCollectorParams({ topic: name }).ok
+    && !holdsCredential(name) && scrubText(name) === name && !looksOpaque(name);
+}
+
+// The symptoms in a fixed order, so the document order never changes which check comes first.
+const SYMPTOM_ORDER = Object.freeze([POST_CHECK_SYMPTOMS.tls, POST_CHECK_SYMPTOMS.broker, POST_CHECK_SYMPTOMS.topic]);
+export const POST_CHECK_COVERAGE_REASONS = Object.freeze(["multi-symptom", "multi-namespace", "namespace-mismatch", "unparsed-base"]);
 
 // The words of a post-check command, read back through diagnose's own flag check, or null when it would not run.
 function diagnoseCommand(cluster, symptom, topic) {
@@ -1279,27 +1529,93 @@ function diagnoseCommand(cluster, symptom, topic) {
   return command;
 }
 
-function postCheckOf({ cluster, documents, found, trees, diff, targets, isNew }) {
-  const first = documents[0];
-  let chosen = POST_CHECK_SYMPTOMS.broker;
-  if (first.kind === "KafkaTopic") chosen = POST_CHECK_SYMPTOMS.topic;
-  else if (TLS_KINDS.has(first.kind) || (first.kind === "Kafka" && kafkaTlsTouched(first, trees, diff, isNew))) chosen = POST_CHECK_SYMPTOMS.tls;
-  const topic = chosen === POST_CHECK_SYMPTOMS.topic ? topicParameter(documents) : null;
+// One check for one symptom: its command, read back through diagnose, with a topic only when every changed
+// topic behind it is one topic that is still there.
+function checkFor(cluster, chosen, group) {
+  let topic = null;
+  if (chosen === POST_CHECK_SYMPTOMS.topic) {
+    const names = new Set(group.map((entry) => (entry.deleted ? null : postCheckTopicName(entry))));
+    const [only] = names;
+    if (names.size === 1 && only !== null && safeTopicName(only)) topic = only;
+  }
   let command = diagnoseCommand(cluster, chosen.symptom, topic);
   let parameters = topic && command ? { topic } : {};
   if (!command && topic) {
     command = diagnoseCommand(cluster, chosen.symptom, null);
     parameters = {};
   }
-  if (!command) return null;
+  return command ? { command, symptom: chosen.symptom, collectors: [...chosen.collectors], parameters } : null;
+}
+
+// Contract ruling (Q2): post_check.namespace is the own namespace of the first changed resource behind the
+// primary check (argocd for an Application), else the environment's.
+function postCheckNamespace(primaryEntry, envNamespace) {
+  return primaryEntry.item.namespace || envNamespace;
+}
+
+// Contract ruling (Q2): post_check.targets is every target of the file, sorted by identity, so the document
+// order changes nothing in the post-check. The rollback keeps its own targets in document order.
+function postCheckTargets(targets) {
+  return targets
+    .map((target) => ({ item: { apiVersion: target.api_version, kind: target.kind, namespace: target.namespace, name: target.name }, target }))
+    .sort(identityOrder)
+    .map(({ target }) => target);
+}
+
+// The read-only post-sync checks of the change: one per symptom the changed resources call for, the first
+// of them as the primary check, and whether together they cover the whole change.
+function postCheckOf({ cluster, base, proposed, documents, found, trees, diff, targets }) {
+  const { entries, unparsedBase } = changedEntries({ base, proposed, documents, trees });
+  if (entries.length === 0) return null;
+  const symptoms = new Map(entries.map((entry) => [entry, symptomOf(entry, diff)]));
+  const checks = [];
+  for (const chosen of SYMPTOM_ORDER) {
+    const group = entries.filter((entry) => symptoms.get(entry) === chosen);
+    if (group.length === 0) continue;
+    const check = checkFor(cluster, chosen, group);
+    if (!check) return null;
+    checks.push(check);
+  }
+  const primary = checks[0];
+  const primaryEntry = entries.find((entry) => symptoms.get(entry).symptom === primary.symptom);
+  const envNamespace = found?.namespace || null;
+  // Every workload namespace counts for coverage. Only one that is a valid namespace name, unchanged by the
+  // scrubber, is ever listed: an unsafe one (an Application's destination is free text) is not shown and
+  // still makes the coverage partial.
+  const allNamespaces = new Set(entries.map((entry) => workloadNamespace(entry, found)).filter((value) => value !== null));
+  const workloadNamespaces = [...allNamespaces].filter(safeNamespace).sort();
+  const unsafeNamespace = workloadNamespaces.length !== allNamespaces.size;
+  let uncoveredNamespaces = [];
+  if (envNamespace) uncoveredNamespaces = workloadNamespaces.filter((value) => value !== envNamespace);
+  else if (workloadNamespaces.length > 1) uncoveredNamespaces = workloadNamespaces.slice(1);
+  const coverageReasons = [];
+  if (checks.length > 1) coverageReasons.push("multi-symptom");
+  if (allNamespaces.size > 1) coverageReasons.push("multi-namespace");
+  if (uncoveredNamespaces.length > 0 || unsafeNamespace) coverageReasons.push("namespace-mismatch");
+  if (unparsedBase && documents.length > 1) coverageReasons.push("unparsed-base");
+  const complete = coverageReasons.length === 0;
   return {
-    command,
+    command: primary.command,
     cluster,
-    namespace: first.namespace || found?.namespace || null,
-    targets,
-    symptom: chosen.symptom,
-    collectors: [...chosen.collectors],
-    parameters,
+    namespace: postCheckNamespace(primaryEntry, envNamespace),
+    targets: postCheckTargets(targets),
+    symptom: primary.symptom,
+    collectors: [...primary.collectors],
+    parameters: { ...primary.parameters },
+    checks,
+    commands: checks.map((check) => check.command),
+    changed_targets: entries.map((entry) => ({
+      cluster,
+      namespace: entry.item.namespace || envNamespace,
+      api_version: entry.item.apiVersion,
+      kind: entry.item.kind,
+      name: entry.item.name,
+      deleted: entry.deleted,
+    })),
+    coverage: complete ? "complete" : "partial",
+    complete,
+    coverage_reasons: coverageReasons,
+    uncovered_namespaces: uncoveredNamespaces,
     observed: false,
     observed_collectors: [],
   };
@@ -1374,13 +1690,29 @@ export function renderPreview(view) {
   if (decision.verified === true) {
     const rollback = rollbackLines(decision.rollback);
     if (rollback.length) lines.push("", ...rollback);
-    if (decision.postCheck) lines.push("", `Post-check (not yet observed): ${decision.postCheck.command}`, POST_CHECK_NOTE);
+    if (decision.postCheck) lines.push("", ...postCheckLines(decision.postCheck));
   }
   lines.push("", ...CLOSING);
   return `${lines.join("\n")}\n`;
 }
 
 const POST_CHECK_NOTE = "Run it after the GitOps controller syncs. It is read-only, and until it runs it is not observed evidence.";
+
+// One line per required check, the primary first, then the coverage line when they do not cover the change.
+function postCheckLines(postCheck) {
+  const checks = Array.isArray(postCheck.checks) && postCheck.checks.length ? postCheck.checks : [postCheck];
+  const lines = checks.map((check) => `Post-check (not yet observed): ${check.command}`);
+  if (postCheck.complete === false) lines.push(postCheckCoverageLine(postCheck));
+  lines.push(POST_CHECK_NOTE);
+  return lines;
+}
+
+// Contract ruling (Q7): the coverage line names the fixed reason words only. The namespaces it leaves out
+// are in post_check.uncovered_namespaces of the JSON, not in the text.
+function postCheckCoverageLine(postCheck) {
+  const reasons = postCheck.coverage_reasons.filter((word) => POST_CHECK_COVERAGE_REASONS.includes(word));
+  return `Post-check coverage: partial (${reasons.join(", ")}). The checks above do not cover the whole change.`;
+}
 
 function withoutFinalNewline(text) {
   return text.endsWith("\n") ? text.slice(0, -1) : text;
@@ -1446,6 +1778,11 @@ function postCheckJson(postCheck) {
     targets: postCheck.targets.map((item) => ({ ...item })),
     collectors: [...postCheck.collectors],
     parameters: { ...postCheck.parameters },
+    checks: postCheck.checks.map((check) => ({ ...check, collectors: [...check.collectors], parameters: { ...check.parameters } })),
+    commands: [...postCheck.commands],
+    changed_targets: postCheck.changed_targets.map((item) => ({ ...item })),
+    coverage_reasons: [...postCheck.coverage_reasons],
+    uncovered_namespaces: [...postCheck.uncovered_namespaces],
     observed: false,
     observed_collectors: [],
   };

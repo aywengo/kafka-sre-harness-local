@@ -22,7 +22,7 @@ node src/cli.mjs propose --cluster <env> --file <proposed.yaml> --base <current.
 
 | Word | What you do |
 | --- | --- |
-| `allow` | The proposed file passed the verifier. Tell the operator the proposal id and that the checked manifest and diff are in the command's output. Say that nothing was applied, and that the pull request is theirs to open. Give the rollback state from the output (`ready`, a `Rollback warning (irreversible)` with its reason words, or `quarantined`) and the drift-recheck instruction. Point the operator at the `Post-check (not yet observed)` line in the output as the read-only check to run after the GitOps controller syncs. Do not copy that command into your reply: the reply review reads a `kafka-*` command line as a command to verify and quarantines it. |
+| `allow` | The proposed file passed the verifier. Tell the operator the proposal id and that the checked manifest and diff are in the command's output. Say that nothing was applied, and that the pull request is theirs to open. Give the rollback state from the output (`ready`, a `Rollback warning (irreversible)` with its reason words, or `quarantined`) and the drift-recheck instruction. Point the operator at the `Post-check (not yet observed)` lines in the output (one for each symptom the change calls for) as the read-only checks to run after the GitOps controller syncs. When the output has a `Post-check coverage: partial` line, say that those checks do not read every part of the change, and give its reason words. Do not copy that command into your reply: the reply review reads a `kafka-*` command line as a command to verify and quarantines it. |
 | `ask` | Stop. The operator decides at a terminal, and only they can approve a file or a local branch. Say which reason the line gave (a judge concern, or a write that needs a person). |
 | `deny` | Stop. The environment is unknown, its ownership evidence is missing or stale, or it is not GitOps managed. Tell the operator to record or renew the `ownership` block. |
 | `redirect` | Stop. The operator owns that kind (a volume claim, a StatefulSet, a StrimziPodSet or a Pod). Name the owning Strimzi resource from the reason as the place to change. |
@@ -32,7 +32,7 @@ A refusal is final. Do not look for another way to make the change.
 
 ## What you never do
 
-- Never run or suggest a kubectl apply, patch, replace or edit for a resource a Git repository owns, and never push to a Git remote. The only command line the output holds is the read-only `kafka-sre diagnose` post-check, for a reason.
+- Never run or suggest a kubectl apply, patch, replace or edit for a resource a Git repository owns, and never push to a Git remote. The only command lines the output holds are the read-only `kafka-sre diagnose` post-checks, for a reason.
 - Never paste the rollback manifest or the rollback diff into your reply either, and never apply a rollback. A rollback is a proposal of its own, and it is used only after the drift recheck.
 - Never paste the manifest or the diff into your reply. A manifest in a reply is reviewed as a live manifest and is quarantined. Give the operator the command you ran and the proposal id, and let them read the output.
 - Never run `propose` with `--bundle`, or with `--repo` and `--branch`, on the operator's behalf. Those ask a person at a terminal one question, and no flag answers it. If the operator wants a bundle or a local branch, give them the command and let them run it.

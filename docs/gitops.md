@@ -1,6 +1,6 @@
 # GitOps proposals
 
-`node src/cli.mjs propose` turns the full text of a Strimzi or Argo CD manifest into a reviewed proposal for a pull request. It checks the text with the verifier, and only when the check is a strict pass does it print the text and a unified diff against the current file. A verified proposal also gets a [companion rollback](#the-companion-rollback) and one read-only [post-sync check](#the-post-sync-check). It applies nothing and publishes nothing. The only command line it prints is that read-only `kafka-sre diagnose` post-check.
+`node src/cli.mjs propose` turns the full text of a Strimzi or Argo CD manifest into a reviewed proposal for a pull request. It checks the text with the verifier, and only when the check is a strict pass does it print the text and a unified diff against the current file. A verified proposal also gets a [companion rollback](#the-companion-rollback) and one to three read-only [post-sync checks](#the-post-sync-check), one for each symptom the changed resources call for. It applies nothing and publishes nothing. The only command lines it prints are those read-only `kafka-sre diagnose` post-checks.
 
 ## What it is for
 
@@ -64,7 +64,7 @@ The pinned verifier answers `malformed-payload` to a file with more than one doc
 
 ## What is printed
 
-The first line is the word, a colon and the reason. Then come the proposal id (the hash of the proposal), the environment, the targets (kind, name and namespace of each document), the verifier line, and the judge line. For `allow` and `ask` the manifest and the diff follow, then the rollback block and the post-check line. For every other word the text says no patch was made, and there is no rollback and no post-check. Two closing lines end it:
+The first line is the word, a colon and the reason. Then come the proposal id (the hash of the proposal), the environment, the targets (kind, name and namespace of each document), the verifier line, and the judge line. For `allow` and `ask` the manifest and the diff follow, then the rollback block and the post-check lines (with a coverage line when the checks cover only part of the change). For every other word the text says no patch was made, and there is no rollback and no post-check. Two closing lines end it:
 
 ```text
 The change goes through a pull request in the GitOps repository.
@@ -105,8 +105,15 @@ A verified proposal gets a rollback: the current file (`--base`, or the file at 
 | `controller-role-change` | The `controller` role of a `KafkaNodePool` is added or removed, which changes the KRaft metadata quorum. Both this and `broker-role-removal` are given when both roles change. |
 | `uncertain-roles` (uncertain) | `spec.roles` is not a non-empty list of known role words on both sides. |
 | `remove-node-ids-change` | The `strimzi.io/remove-node-ids` annotation of a `KafkaNodePool` changes. |
+| `retention-shrink` | A retention gets shorter: `retention.ms` or `retention.bytes` in `spec.config` of a `KafkaTopic`, or `log.retention.ms`, `log.retention.minutes`, `log.retention.hours` or `log.retention.bytes` in `spec.kafka.config` of a `Kafka`. Kafka deletes the older data, and a revert does not bring it back. |
+| `retention-expansion-inverse-shrink` | One of those retentions gets longer, so a revert would shorten it and delete data. |
+| `uncertain-retention` (uncertain) | One of those keys is on one side only (the default it falls back to is not in the file), a value is not a whole number written as a string (`-1`, `0`, or a number with no leading zero), or the config block is there and is not a mapping. |
 
-Any other change (a topic config, a retention, a `KafkaUser` ACL or quota, a `KafkaConnect` replica count, an Argo CD `Application`) is treated as reversible and its rollback goes to the inverse check.
+Retention values are compared as exact integers, so a value above 2^53 is compared correctly, and `-1` (unlimited) is longer than any finite value. Each key is compared on its own. The same value on both sides gives no reason.
+
+Kafka's precedence among the broker keys (`log.retention.ms` over `log.retention.minutes` over `log.retention.hours`) is not modelled. A change that moves the effective retention from one key to another adds or removes a key, so it fails closed as `uncertain-retention`. A change to a key that another key overrides is still reported as a shrink or a lengthening, so the rollback is withheld either way.
+
+Any other change (a topic config such as `compression.type` or `cleanup.policy`, a CPU or memory request, a `KafkaUser` ACL or quota, a `KafkaConnect` replica count, an Argo CD `Application`) is treated as reversible and its rollback goes to the inverse check.
 
 **What binds a rollback.** Every rollback, in any state, carries `path`, `targets` (cluster, namespace, API version, kind and name of each document), `base_sha256` and `proposed_sha256` (the SHA-256 of each text), `repo_head` (the `HEAD` commit of `--repo`, a 40 or 64 hex digit object name, or `null`), `drift_recheck_required: true` and this instruction:
 
@@ -120,22 +127,52 @@ In `--json`, `rollback` holds `status`, `ready`, `irreversible`, `uncertain`, `q
 
 ## The post-sync check
 
-A verified proposal also names one read-only check to run after the GitOps controller syncs:
+A verified proposal also names the read-only checks to run after the GitOps controller syncs, one line for each symptom the change calls for:
 
 ```text
 Post-check (not yet observed): kafka-sre diagnose --cluster demo --symptom ksre:symptom/urp-spike --topic events
 Run it after the GitOps controller syncs. It is read-only, and until it runs it is not observed evidence.
 ```
 
-The symptom comes from the kind of the first document, using the pinned ontology's symptoms and their collectors:
+**What changed.** The checks follow the resources the change touches, not the order of the documents. Resources are matched across the two files by API group, kind, namespace and name. A resource that is added, removed, or whose parsed tree differs counts as changed. An unchanged resource beside it does not. When no parsed tree differs (a comment or a layout edit), the raw text of each document says which one changed. When the current file cannot be read as a tree, only a document whose raw text is the same on both sides is left out. The changed resources are sorted by API group, kind, namespace and name, so reordering the documents changes nothing in the result.
 
-| First document | Symptom | Collectors |
+Each changed resource maps to a symptom, using the pinned ontology's symptoms and their collectors:
+
+| Changed resource | Symptom | Collectors |
 | --- | --- | --- |
-| `KafkaTopic` | `ksre:symptom/urp-spike` (with `--topic` for a single topic whose name is safe to print) | `inspect-cfs-cpu-throttling`, `inspect-isr-status` |
 | `KafkaUser`, `KafkaAccess`, or a `Kafka` whose listener TLS, authentication or certificate authorities change | `ksre:symptom/tls-handshake-failure` | `inspect-tls-cert-metadata` |
-| Anything else | `ksre:symptom/broker-crashloop` | `inspect-storage-status`, `inspect-broker-health` |
+| Any other kind (a `Kafka` with no TLS change, a `KafkaNodePool`, an Argo CD resource) | `ksre:symptom/broker-crashloop` | `inspect-storage-status`, `inspect-broker-health` |
+| `KafkaTopic` | `ksre:symptom/urp-spike` (with `--topic` only when every changed topic is one topic, still there, whose name is safe to print; see below) | `inspect-cfs-cpu-throttling`, `inspect-isr-status` |
 
-The command is built deterministically and is parsed again with `diagnose`'s own flag rules before it is shown. It is a plan and it is not run: `post_check.observed` is `false` and `post_check.observed_collectors` is `[]`. In `--json`, `post_check` holds `command`, `cluster`, `namespace`, `targets`, `symptom`, `collectors`, `parameters`, `observed` and `observed_collectors`.
+A `Kafka` added or removed whole counts as a TLS change when it holds a TLS part. There is one check per symptom, at most three, always in the order of the table. The first is the primary check.
+
+`--topic` carries the topic's `metadata.name`, because `inspect-isr-status` selects `KafkaTopic` resources by that name. It is given only when the proposed file is read as a tree and `spec.topicName` is absent or the same as `metadata.name`. When `spec.topicName` differs, or is not a safe topic name, `--topic` is left out, and the check reads every topic of the cluster, the changed one included.
+
+**Coverage.** The checks cover the whole change only when there is one symptom and the change stays in the environment's namespace. Otherwise the preview adds a line after the checks:
+
+```text
+Post-check coverage: partial (multi-symptom). The checks above do not cover the whole change.
+```
+
+The reasons, in this order:
+
+| Reason | When |
+| --- | --- |
+| `multi-symptom` | The change calls for more than one check. |
+| `multi-namespace` | The changed resources run their workloads in more than one namespace. |
+| `namespace-mismatch` | A changed resource runs its workload outside the environment's namespace. Those namespaces are listed in `post_check.uncovered_namespaces`, but only names that are valid Kubernetes namespace names and that the scrubber leaves as they are. A namespace that is not listed still gives this reason. |
+| `unparsed-base` | The current file could not be read as a tree and holds more than one document. |
+
+The workload namespace of an Argo CD `Application` is its `spec.destination.namespace`, of an `AppProject` the environment's namespace, and of anything else its own namespace.
+
+The commands are built deterministically and each is parsed again with `diagnose`'s own flag rules before it is shown. They are a plan and are not run: `post_check.observed` is `false` and `post_check.observed_collectors` is `[]`. In `--json`, `post_check` holds:
+
+- the primary check: `command`, `cluster`, `namespace`, `symptom`, `collectors` and `parameters`;
+- `targets`, every document of the file, sorted by identity;
+- `checks` (each with `command`, `symptom`, `collectors` and `parameters`) and `commands`;
+- `changed_targets` (cluster, namespace, API version, kind, name and `deleted` of each changed resource);
+- `coverage` (`complete` or `partial`), `complete`, `coverage_reasons` and `uncovered_namespaces`;
+- `observed` and `observed_collectors`.
 
 When harness memory is on, the `propose` action row in `memory/actions/` records the proposal id as `ref`, an outcome (`proposed`, `approved` or `blocked`), and, for a verified proposal, the command as `post_check_ref`. That row is a reference only. It earns no observed credit: a check counts as observed evidence only after `diagnose` has actually run it, and until then a recalled post-check is a Hypothesis like any other memory.
 
@@ -221,7 +258,7 @@ The change goes through a pull request in the GitOps repository.
 The harness neither applies nor pushes it.
 ```
 
-The exit code is 0. A change the file can undo, such as `retention.ms`, instead shows `Rollback: ready (verified via check_manifest; base sha256:... -> proposed sha256:...)` with the drift instruction, then the rollback manifest (the current file) and the rollback diff. To get a local branch for the pull request, add `--repo ../gitops-clone --branch topic-events-6` in place of `--base`. A person at a terminal then sees the one question above, and answers `y`.
+The exit code is 0. A change the file can undo, such as `compression.type` or a CPU or memory request, instead shows `Rollback: ready (verified via check_manifest; base sha256:... -> proposed sha256:...)` with the drift instruction, then the rollback manifest (the current file) and the rollback diff. To get a local branch for the pull request, add `--repo ../gitops-clone --branch topic-events-6` in place of `--base`. A person at a terminal then sees the one question above, and answers `y`.
 
 With the verifier stopped, the same command prints `block: The verifier did not pass the proposed manifest. ... The verifier was not reached`, the line `Patch: none. What was not verified is not shown.`, and exits 1.
 
@@ -229,7 +266,7 @@ With the verifier stopped, the same command prints `block: The verifier did not 
 
 - It checks one thing: the verifier's `check_manifest` on the proposal gate, for the proposal and for a reversible change's rollback. It does not render Argo CD or Helm output, does not diff against the cluster, and does not know whether the pull request will merge or sync.
 - Reversibility is judged from the two files alone. It does not see what the cluster did after a sync (a reassignment, data written to a new topic), so a `ready` rollback still needs the drift recheck before it is used.
-- The post-check is named, not run. It counts as observed evidence only once `diagnose` runs it.
+- The post-checks are named, not run. Each counts as observed evidence only once `diagnose` runs it. A coverage line that says `partial` means even the named checks do not read every part of the change.
 - It proposes whole files. A multi-document file is `block`, and so is a file with a credential or a `Secret`.
 - A document is identified by a strict reader of its top level, not a YAML parser, and a file it cannot read with certainty is `block`. The rules:
   - The first line of a document that is not blank or a comment starts at the first column.

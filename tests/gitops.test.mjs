@@ -11,6 +11,7 @@ import { listEnvironments } from "../src/environments.mjs";
 import {
   DRIFT_RECHECK,
   GIT_SUBCOMMANDS,
+  UNLIMITED_RETENTION,
   MAX_CHARS,
   MAX_DOCUMENTS,
   apiGroup,
@@ -28,6 +29,7 @@ import {
   renderJson,
   renderPreview,
   repoHeadOf,
+  retentionValue,
   runGit,
   runProposal,
   scanDocuments,
@@ -45,6 +47,7 @@ import { passEnvelope } from "../src/verifier.mjs";
 import { reviewVisibleText } from "../src/verifier-proposals.mjs";
 import {
   COMMAND_LINE,
+  COVERAGE_LINE,
   FRESH,
   NOW,
   PATH_IN_REPO,
@@ -65,6 +68,7 @@ import {
   keep,
   nodePool,
   persistentStorage,
+  postCheckLinesOf,
   replying,
   repoRoot,
   runCli,
@@ -1798,9 +1802,53 @@ const withNodeIds = (ids) => pool({ annotations: [["strimzi.io/remove-node-ids",
 // A base the line scanner reads and the strict parser does not: an anchor on a value.
 const anchored = (text) => text.replace("version: 4.1.0", "version: &v 4.1.0");
 
+// Round 2, finding 1: valid retention-only changes. [label, base, proposed, reasons, uncertain]
+const kafkaConfig = (lines) => kafka({ extraConfig: lines });
+const RETENTION_WITHHELD = [
+  ["a retention.ms shrink", topic(3), topic(3, { retention: "3600000" }), ["retention-shrink"], false],
+  ["a retention.ms lengthening", topic(3), topic(3, { retention: "172800000" }), ["retention-expansion-inverse-shrink"], false],
+  ["a retention.ms of zero, from a day", topic(3), topic(3, { retention: "0" }), ["retention-shrink"], false],
+  ["a retention.bytes shrink above 2^32", topic(3, { retentionBytes: "10737418240" }), topic(3, { retentionBytes: "5368709120" }), ["retention-shrink"], false],
+  ["a retention.bytes lengthening above 2^32", topic(3, { retentionBytes: "5368709120" }), topic(3, { retentionBytes: "10737418240" }), ["retention-expansion-inverse-shrink"], false],
+  // 2^53 + 1 and 2^53 are one Number; as BigInt they are not.
+  ["a retention.bytes lengthening past what a Number holds exactly", topic(3, { retentionBytes: "9007199254740992" }), topic(3, { retentionBytes: "9007199254740993" }), ["retention-expansion-inverse-shrink"], false],
+  ["a retention.bytes shrink of thirty digits", topic(3, { retentionBytes: "999999999999999999999999999999" }), topic(3, { retentionBytes: "999999999999999999999999999998" }), ["retention-shrink"], false],
+  ["an unlimited retention.ms made finite", topic(3, { retention: "-1" }), topic(3), ["retention-shrink"], false],
+  ["a finite retention.ms made unlimited", topic(3), topic(3, { retention: "-1" }), ["retention-expansion-inverse-shrink"], false],
+  ["an unlimited retention.bytes made finite", topic(3, { retentionBytes: "-1" }), topic(3, { retentionBytes: "1073741824" }), ["retention-shrink"], false],
+  ["a finite retention.bytes made unlimited", topic(3, { retentionBytes: "1073741824" }), topic(3, { retentionBytes: "-1" }), ["retention-expansion-inverse-shrink"], false],
+  ["retention.ms and retention.bytes moving apart", topic(3, { retentionBytes: "1073741824" }), topic(3, { retention: "172800000", retentionBytes: "536870912" }), ["retention-expansion-inverse-shrink", "retention-shrink"], false],
+  ["a partition increase and a retention shrink together", topic(3), topic(6, { retention: "3600000" }), ["partition-increase", "retention-shrink"], false],
+  ["a Kafka log.retention.ms shrink", kafka(), kafka({ retention: "86400000" }), ["retention-shrink"], false],
+  ["a Kafka log.retention.ms made unlimited", kafka(), kafka({ retention: "-1" }), ["retention-expansion-inverse-shrink"], false],
+  ["a Kafka log.retention.minutes lengthening", kafkaConfig("      log.retention.minutes: 60\n"), kafkaConfig("      log.retention.minutes: 120\n"), ["retention-expansion-inverse-shrink"], false],
+  ["a Kafka log.retention.hours shrink", kafkaConfig("      log.retention.hours: 168\n"), kafkaConfig("      log.retention.hours: 24\n"), ["retention-shrink"], false],
+  ["a Kafka log.retention.bytes shrink above 2^32", kafkaConfig("      log.retention.bytes: 10737418240\n"), kafkaConfig("      log.retention.bytes: 1073741824\n"), ["retention-shrink"], false],
+  // An inherited default nobody here can read, and values that are not a Kafka retention integer.
+  ["a retention.ms added where the broker default applied", topic(3, { retention: null, compression: "lz4" }), topic(3, { compression: "lz4" }), ["uncertain-retention"], true],
+  ["a retention.ms removed, falling back to the broker default", topic(3, { compression: "lz4" }), topic(3, { retention: null, compression: "lz4" }), ["uncertain-retention"], true],
+  ["a retention.bytes added", topic(3), topic(3, { retentionBytes: "1073741824" }), ["uncertain-retention"], true],
+  ["a retention.ms removed with the whole config", topic(3), topic(3, { retention: null }), ["uncertain-retention"], true],
+  ["a retention.ms of 7d", topic(3), topic(3, { retention: "7d" }), ["uncertain-retention"], true],
+  ["a retention.ms of -2", topic(3), topic(3, { retention: "-2" }), ["uncertain-retention"], true],
+  ["a retention.ms of 1.5", topic(3), topic(3, { retention: "1.5" }), ["uncertain-retention"], true],
+  ["a retention.ms with a leading zero", topic(3), topic(3, { retention: "086400000" }), ["uncertain-retention"], true],
+  ["an empty retention.ms", topic(3), topic(3, { retention: "" }), ["uncertain-retention"], true],
+  ["a retention.ms of thirty-one digits", topic(3), topic(3, { retention: "1".repeat(31) }), ["uncertain-retention"], true],
+  ["a retention.ms that is not a string", topic(3), topic(3).replace('retention.ms: "86400000"', "retention.ms:\n      - 86400000"), ["uncertain-retention"], true],
+  ["a topic config that is not a mapping", topic(3), `${topic(3, { retention: null })}  config: oops\n`, ["uncertain-retention"], true],
+  ["a malformed retention on both sides, unchanged", topic(3, { retention: "7d" }), topic(3, { retention: "7d", compression: "lz4" }), ["uncertain-retention"], true],
+  ["a Kafka log.retention.hours added where the default applied", kafka(), kafkaConfig("      log.retention.hours: 168\n"), ["uncertain-retention"], true],
+  ["a Kafka log.retention.ms removed", kafka(), kafka({ retention: null, ioThreads: "8" }), ["uncertain-retention"], true],
+  ["a Kafka log.retention.bytes that is not a number", kafkaConfig("      log.retention.bytes: 1073741824\n"), kafkaConfig("      log.retention.bytes: 1GB\n"), ["uncertain-retention"], true],
+  ["a Kafka config that is not a mapping", kafka({ ioThreads: "8" }), kafka({ retention: null }).replace("    version: 4.1.0\n", "    version: 4.1.0\n    config: oops\n"), ["uncertain-retention"], true],
+];
+
 // Base and proposed pairs that a revert of the file puts back exactly.
 const REVERSIBLE = [
-  ["a KafkaTopic retention.ms change", topic(3), topic(3, { retention: "172800000" })],
+  ["a KafkaTopic compression.type change beside an unchanged retention.ms", topic(3, { compression: "producer" }), topic(3, { compression: "lz4" })],
+  ["a KafkaTopic compression.type change beside an unlimited retention on both sides", topic(3, { retention: "-1", compression: "producer" }), topic(3, { retention: "-1", compression: "lz4" })],
+  ["a KafkaTopic compression.type change beside an unchanged retention.bytes", topic(3, { retentionBytes: "10737418240" }), topic(3, { retentionBytes: "10737418240", compression: "lz4" })],
   ["a KafkaTopic annotation change", topic(3, { note: "before" }), topic(3, { note: "after" })],
   ["a KafkaNodePool CPU and memory change", pool(), pool({ cpu: "4", memory: "16Gi" })],
   ["the same volume size written in another unit", pool({ storage: persistentStorage("1024Gi") }), pool({ storage: persistentStorage("1Ti"), cpu: "4" })],
@@ -1808,10 +1856,11 @@ const REVERSIBLE = [
   ["a stateless KafkaConnect replica change", connect({ replicas: "1" }), connect({ replicas: "3" })],
   ["a KafkaUser ACL change", kafkaUser({ operation: "Read" }), kafkaUser({ operation: "Write" })],
   ["a KafkaUser quota change", kafkaUser({ producerRate: "1048576" }), kafkaUser({ producerRate: "2097152" })],
-  ["a Kafka config change", kafka(), kafka({ retention: "86400000" })],
-  ["a Kafka config change beside spec.kafka.authorization", kafka({ authorization: true }), kafka({ authorization: true, retention: "86400000" })],
+  ["a Kafka num.io.threads change beside an unchanged log.retention.ms", kafka(), kafka({ ioThreads: "8" })],
+  ["a Kafka num.io.threads change beside spec.kafka.authorization", kafka({ authorization: true }), kafka({ authorization: true, ioThreads: "8" })],
+  ["a Kafka config change with log.retention.hours the same on both sides", kafka({ extraConfig: "      log.retention.hours: 168\n" }), kafka({ ioThreads: "8", extraConfig: "      log.retention.hours: 168\n" })],
   ["an Application spec change", application(), application("  syncPolicy:\n    automated: {}\n")],
-  ["a reversible multi-document manifest", `${topic(3)}---\n${pool()}`, `${topic(3, { retention: "172800000" })}---\n${pool({ cpu: "4" })}`],
+  ["a reversible multi-document manifest", `${topic(3)}---\n${pool()}`, `${topic(3, { compression: "lz4" })}---\n${pool({ cpu: "4" })}`],
 ];
 
 // [label, base, proposed, reasons, uncertain]
@@ -1850,6 +1899,8 @@ const WITHHELD = [
   ["a remove-node-ids annotation added", pool(), withNodeIds("[3]"), ["remove-node-ids-change"], false],
   ["a remove-node-ids annotation changed", withNodeIds("[3]"), withNodeIds("[4]"), ["remove-node-ids-change"], false],
   ["a remove-node-ids annotation removed", withNodeIds("[3]"), pool(), ["remove-node-ids-change"], false],
+  // Round 2, finding 1: retention, in either direction, with every other field the same.
+  ...RETENTION_WITHHELD,
   ["a partition count missing on one side", topic(3), topic(3).replace("  partitions: 3\n", ""), ["uncertain-partitions"], true],
   ["a partition count of zero", topic(0), topic(3), ["uncertain-partitions"], true],
   ["a partition count that is not a number", topic(3), topic("three"), ["uncertain-partitions"], true],
@@ -1954,7 +2005,7 @@ test("a change a revert cannot undo, in either direction, or cannot read, has it
 test("with the judge on, the calls run check_manifest, evaluate_risk, then check_manifest on the inverse", async () => {
   const on = { enabled: true, url: "http://127.0.0.1:8081/v1", model: "demo-judge", timeoutMs: 500 };
   await withFixture({ kind: "pass", byTool: { check_manifest: { kind: "pass" }, evaluate_risk: { risk: judgeReply("pass") } } }, async (fixture, verifier) => {
-    const decision = await decide({ base: topic(3), proposed: topic(3, { retention: "172800000" }), judgeConfig: on }, verifier);
+    const decision = await decide({ base: topic(3), proposed: topic(3, { compression: "lz4" }), judgeConfig: on }, verifier);
     assert.equal(decision.word, "allow");
     assert.deepEqual(fixture.requests.map((item) => item.url), ["/v1/check-manifest", "/v1/evaluate-risk", "/v1/check-manifest"]);
     assert.equal(fixture.requests[2].body.manifest_yaml, topic(3));
@@ -2088,7 +2139,7 @@ test("with a yes, --bundle writes rollback.yaml and rollback.diff only beside a 
 });
 
 test("a --repo run binds the rollback to HEAD, offers it ready for a reversible change, and still commits only the forward change", async () => {
-  const proposed = topic(3, { retention: "172800000" });
+  const proposed = topic(3, { compression: "lz4" });
   const run = await repoRun("repo-rollback", { workspaceOptions: { proposed } });
   assert.equal(run.result.exitCode, 0, run.result.stdout);
   assert.deepEqual(run.fixture.requests.map((item) => item.body.manifest_yaml), [proposed, topic(3)]);
@@ -2229,13 +2280,13 @@ test("Kubernetes quantities are read exactly in millibytes, and anything uncerta
   assert.deepEqual(quantityMillibytes("1E"), { num: 10n ** 21n, den: 1n });
 });
 
-test("a verified proposal names one read-only diagnose post-check for its first target, which diagnose itself accepts", async () => {
+test("a verified proposal names one read-only diagnose post-check for the resource the change touches, which diagnose itself accepts", async () => {
   const longName = "t".repeat(190);
   const cases = [
-    ["a KafkaTopic", topic(3), topic(3, { retention: "1" }), URP, [CFS, ISR], { topic: "events" }],
+    ["a KafkaTopic", topic(3), topic(3, { compression: "lz4" }), URP, [CFS, ISR], { topic: "events" }],
     ["a KafkaTopic with an irreversible change", topic(3), topic(6), URP, [CFS, ISR], { topic: "events" }],
-    ["two KafkaTopics", `${topic(3)}---\n${topic(3, { name: "orders" })}`, `${topic(3, { retention: "1" })}---\n${topic(3, { name: "orders", retention: "1" })}`, URP, [CFS, ISR], {}],
-    ["a topic name too long for the command", topic(3, { name: longName }), topic(3, { name: longName, retention: "1" }), URP, [CFS, ISR], {}],
+    ["two KafkaTopics", `${topic(3)}---\n${topic(3, { name: "orders" })}`, `${topic(3, { compression: "lz4" })}---\n${topic(3, { name: "orders", compression: "lz4" })}`, URP, [CFS, ISR], {}],
+    ["a topic name too long for the command", topic(3, { name: longName }), topic(3, { name: longName, compression: "lz4" }), URP, [CFS, ISR], {}],
     ["a KafkaUser", kafkaUser(), kafkaUser({ operation: "Write" }), HANDSHAKE, [TLS_COLLECTOR], {}],
     ["a Kafka TLS listener change", kafka({ tls: "false" }), kafka({ tls: "true" }), HANDSHAKE, [TLS_COLLECTOR], {}],
     ["a Kafka clientsCa change", kafka(), kafka({ clusterCa: "  clientsCa:\n    validityDays: 365\n" }), HANDSHAKE, [TLS_COLLECTOR], {}],
@@ -2244,7 +2295,10 @@ test("a verified proposal names one read-only diagnose post-check for its first 
     ["a Kafka TLS change read from the diff when the base cannot be parsed", anchored(kafka({ tls: "true" })), anchored(kafka({ tls: "false" })), HANDSHAKE, [TLS_COLLECTOR], {}],
     ["a Kafka comment that names tls, read from the diff", anchored(kafka()), `${anchored(kafka())}# tls: rotate later\n`, CRASHLOOP, [STORAGE, BROKER], {}],
     ["a Kafka replica change", kafka(), kafka({ replicas: "5" }), CRASHLOOP, [STORAGE, BROKER], {}],
-    ["a Kafka config change", kafka(), kafka({ retention: "1" }), CRASHLOOP, [STORAGE, BROKER], {}],
+    ["a Kafka config change", kafka(), kafka({ ioThreads: "8" }), CRASHLOOP, [STORAGE, BROKER], {}],
+    ["a deleted KafkaTopic: no --topic for a topic that is gone", `${topic(3)}---\n${topic(3, { name: "orders" })}`, topic(3), URP, [CFS, ISR], {}],
+    ["a new KafkaTopic beside an unchanged one", topic(3), `${topic(3)}---\n${topic(3, { name: "orders" })}`, URP, [CFS, ISR], { topic: "orders" }],
+    ["a comment-only edit, read from the raw text of its document", `${topic(3)}---\n${pool()}`, `${topic(3)}---\n${pool()}# resize later\n`, CRASHLOOP, [STORAGE, BROKER], {}],
     ["a KafkaNodePool", pool(), pool({ cpu: "4" }), CRASHLOOP, [STORAGE, BROKER], {}],
     ["a KafkaConnect", connect(), connect({ replicas: "2" }), CRASHLOOP, [STORAGE, BROKER], {}],
     ["an Application", application(), application("  syncPolicy:\n    automated: {}\n"), CRASHLOOP, [STORAGE, BROKER], {}],
@@ -2258,10 +2312,20 @@ test("a verified proposal names one read-only diagnose post-check for its first 
       assert.equal(check.command, command, label);
       assert.match(check.command, POST_CHECK_COMMAND, label);
       assert.ok(check.command.length <= 200, label);
-      assert.deepEqual({ ...check, targets: undefined }, {
-        command, cluster: "demo", namespace: decision.targets[0].namespace || "kafka", targets: undefined, symptom, collectors, parameters, observed: false, observed_collectors: [],
+      assert.deepEqual({ ...check, targets: undefined, changed_targets: undefined }, {
+        command, cluster: "demo", namespace: label === "an Application" ? "argocd" : "kafka", targets: undefined, symptom, collectors, parameters,
+        checks: [{ command, symptom, collectors, parameters }], commands: [command], changed_targets: undefined,
+        coverage: "complete", complete: true, coverage_reasons: [], uncovered_namespaces: [], observed: false, observed_collectors: [],
       }, label);
-      assert.deepEqual(check.targets, decision.rollback.targets, label);
+      // The same targets as the rollback, in identity order rather than document order.
+      const asSet = (list) => list.map((item) => JSON.stringify(item)).sort();
+      assert.deepEqual(asSet(check.targets), asSet(decision.rollback.targets), label);
+      // Only what changed: the unchanged topic beside a new one, or the topic a comment did not touch, is not named.
+      const changedNames = check.changed_targets.map((item) => item.name);
+      if (label.startsWith("a new KafkaTopic")) assert.deepEqual(changedNames, ["orders"], label);
+      else if (label.startsWith("a deleted KafkaTopic")) assert.deepEqual(check.changed_targets.map((item) => [item.name, item.deleted]), [["orders", true]], label);
+      else if (label.startsWith("a comment-only edit")) assert.deepEqual(changedNames, ["brokers"], label);
+      else assert.deepEqual(check.changed_targets, decision.rollback.targets.map((item) => ({ ...item, deleted: false })), label);
       // diagnose's own flag check reads the command back, as the CLI would.
       const words = check.command.split(" ");
       assert.deepEqual(words.slice(0, 2), ["kafka-sre", "diagnose"]);
@@ -2271,7 +2335,7 @@ test("a verified proposal names one read-only diagnose post-check for its first 
       assert.deepEqual([parsed.cluster, parsed.selector, parsed.value, parsed.dryRun, parsed.json], ["demo", "symptom", symptom, false, false], label);
       assert.deepEqual(parsed.parameters, parameters, label);
       assert.ok(preview(decision).includes(`\nPost-check (not yet observed): ${command}\n`), label);
-      assert.deepEqual(jsonOf(decision).post_check, { ...check, targets: check.targets.map((item) => ({ ...item })) }, label);
+      assert.deepEqual(jsonOf(decision).post_check, JSON.parse(JSON.stringify(check)), label);
       capture(`post-check: ${label}`, preview(decision));
     });
   }
@@ -2322,7 +2386,7 @@ test("propose records post_check_ref in memory/actions, recall finds it, and it 
   try {
     const emptyBin = keep(await temp("postcheck-bin"));
     const env = { KAFKA_SRE_VERIFIER_URL: fixture.url, KAFKA_SRE_VERIFIER_TIMEOUT_MS: "5000", PATH: emptyBin };
-    const w = await cliWorkspace("postcheck", { base: topic(3), proposed: topic(3, { retention: "172800000" }) });
+    const w = await cliWorkspace("postcheck", { base: topic(3), proposed: topic(3, { compression: "lz4" }) });
     // recall indexes only memory under the folder it runs in, so the memory is the workspace's own.
     const memory = path.join(w.dir, "memory");
     const own = ["--memory", memory, "--lock", path.join(w.dir, "loop.lock")];
@@ -2394,6 +2458,275 @@ test("propose records post_check_ref in memory/actions, recall finds it, and it 
   }
 });
 
+// ---- round 2: retention withholds the rollback, through the bundle too
+
+test("a valid retention-only change, in either direction or to an unknown default, is withheld: one verifier call, no rollback files", async () => {
+  const cases = [
+    ["a retention.ms shrink", topic(3), topic(3, { retention: "3600000" }), ["retention-shrink"], false],
+    ["a retention.ms lengthening", topic(3), topic(3, { retention: "172800000" }), ["retention-expansion-inverse-shrink"], false],
+    ["a retention.bytes shrink above 2^32", topic(3, { retentionBytes: "10737418240" }), topic(3, { retentionBytes: "5368709120" }), ["retention-shrink"], false],
+    ["a retention.bytes lengthening above 2^32", topic(3, { retentionBytes: "5368709120" }), topic(3, { retentionBytes: "10737418240" }), ["retention-expansion-inverse-shrink"], false],
+    ["an unlimited retention.ms made finite", topic(3, { retention: "-1" }), topic(3), ["retention-shrink"], false],
+    ["a finite retention.ms made unlimited", topic(3), topic(3, { retention: "-1" }), ["retention-expansion-inverse-shrink"], false],
+    ["a retention.ms added where the broker default applied", topic(3, { retention: null, compression: "lz4" }), topic(3, { compression: "lz4" }), ["uncertain-retention"], true],
+    ["a retention.ms removed", topic(3, { compression: "lz4" }), topic(3, { retention: null, compression: "lz4" }), ["uncertain-retention"], true],
+    ["a malformed retention.ms", topic(3), topic(3, { retention: "7d" }), ["uncertain-retention"], true],
+    ["a Kafka log.retention.ms shrink", kafka(), kafka({ retention: "86400000" }), ["retention-shrink"], false],
+    ["a Kafka log.retention.hours added", kafka(), kafka({ extraConfig: "      log.retention.hours: 168\n" }), ["uncertain-retention"], true],
+  ];
+  for (const [label, base, proposed, reasons, uncertain] of cases) {
+    await withFixture({ kind: "pass" }, async (fixture, verifier) => {
+      const w = await workspace(`bundle-retention-${reasons[0]}`, { proposed, base });
+      const result = await runProposal(w.args({ bundle: true }), { now: NOW, env: {}, verifier, confirm: async () => true });
+      assert.equal(result.exitCode, 0, `${label}: ${result.stdout}`);
+      assert.match(result.stdout, /^ask: /, label);
+      assert.equal(result.decision.word, "allow", label);
+      // The forward manifest only: no inverse check_manifest.
+      assert.deepEqual(fixture.requests.map((item) => item.url), ["/v1/check-manifest"], label);
+      assert.equal(fixture.requests[0].body.manifest_yaml, proposed, label);
+      const { rollback } = result.decision;
+      assert.equal(rollback.status, "withheld", label);
+      assert.equal(rollback.irreversible, true, label);
+      assert.equal(rollback.uncertain, uncertain, label);
+      assert.deepEqual(rollback.reasons, reasons, label);
+      assert.deepEqual([rollback.manifest_yaml, rollback.diff, rollback.verification], [null, null, null], label);
+      assert.ok(result.stdout.includes(`\nRollback warning (irreversible): ${rollback.reason}\n`), label);
+      assert.deepEqual((await readdir(result.created.bundle.directory)).sort(), ["change.diff", "manifest.yaml", "proposal.json"], label);
+      const record = JSON.parse(await readFile(path.join(result.created.bundle.directory, "proposal.json"), "utf8"));
+      assert.equal(record.rollback.status, "withheld", label);
+      assert.deepEqual(record.rollback.reasons, reasons, label);
+      capture(`bundle retention withheld: ${label}`, result.stdout);
+    });
+  }
+});
+
+test("retention values are read as Kafka retention integers with BigInt, and -1 is longer than any finite value", () => {
+  assert.equal(retentionValue("-1"), UNLIMITED_RETENTION);
+  assert.equal(retentionValue("0"), 0n);
+  assert.equal(retentionValue("9007199254740993"), 9007199254740993n);
+  assert.equal(retentionValue("9".repeat(30)), BigInt("9".repeat(30)));
+  for (const bad of ["-2", "-0", "", "7d", "1.5", "1e3", "086400000", " 1", "1 ", "+1", "9".repeat(31), 86400000, null, undefined, ["1"]]) {
+    assert.equal(retentionValue(bad), null, String(bad));
+  }
+});
+
+// ---- round 2: the post-check follows what changed, in any document order
+
+const TLS_OFF = kafka({ tls: "false" });
+const TLS_ON = kafka();
+// The same documents in both orders: [label, base, proposed].
+const bothOrders = (label, [baseA, baseB], [proposedA, proposedB]) => [
+  [`${label}, in file order`, `${baseA}---\n${baseB}`, `${proposedA}---\n${proposedB}`],
+  [`${label}, in reverse order`, `${baseB}---\n${baseA}`, `${proposedB}---\n${proposedA}`],
+];
+
+async function postCheckOfBoth(label, pairs) {
+  const out = [];
+  for (const [name, base, proposed] of pairs) {
+    await withFixture({ kind: "pass" }, async (fixture, verifier) => {
+      const decision = await decide({ base, proposed }, verifier);
+      assert.equal(decision.verified, true, `${name}: ${decision.reason}`);
+      out.push({ name, decision, json: jsonOf(decision), text: preview(decision) });
+      capture(`post-check order: ${name}`, preview(decision));
+      capture(`json post-check order: ${name}`, JSON.stringify(jsonOf(decision)), true);
+    });
+  }
+  // The document order changes nothing in the post-check, the JSON included.
+  assert.deepEqual(out[0].json.post_check, out[1].json.post_check, `${label}: the two orders differ`);
+  return out;
+}
+
+test("an unchanged KafkaTopic beside a Kafka whose TLS listener changed gives the TLS check, in either document order", async () => {
+  const runs = await postCheckOfBoth("TLS", bothOrders("an unchanged topic and a TLS listener change", [topic(3), TLS_OFF], [topic(3), TLS_ON]));
+  for (const { name, decision, text } of runs) {
+    const check = decision.postCheck;
+    assert.equal(check.symptom, HANDSHAKE, name);
+    assert.equal(check.command, `kafka-sre diagnose --cluster demo --symptom ${HANDSHAKE}`, name);
+    assert.deepEqual(check.commands, [check.command], name);
+    assert.deepEqual(check.collectors, [TLS_COLLECTOR], name);
+    assert.deepEqual([check.complete, check.coverage, check.coverage_reasons, check.uncovered_namespaces], [true, "complete", [], []], name);
+    assert.deepEqual(check.changed_targets, [{ cluster: "demo", namespace: "kafka", api_version: "kafka.strimzi.io/v1", kind: "Kafka", name: "demo", deleted: false }], name);
+    assert.deepEqual([check.observed, check.observed_collectors], [false, []], name);
+    assert.deepEqual(postCheckLinesOf(text), [`Post-check (not yet observed): ${check.command}`], name);
+    assert.equal(text.includes("Post-check coverage"), false, name);
+  }
+});
+
+test("two KafkaTopics where only orders changed name --topic orders, in either document order", async () => {
+  const runs = await postCheckOfBoth("orders", bothOrders("an unchanged events and a changed orders", [topic(3), topic(3, { name: "orders" })], [topic(3), topic(3, { name: "orders", compression: "lz4" })]));
+  for (const { name, decision } of runs) {
+    const check = decision.postCheck;
+    assert.equal(check.command, `kafka-sre diagnose --cluster demo --symptom ${URP} --topic orders`, name);
+    assert.deepEqual(check.parameters, { topic: "orders" }, name);
+    assert.equal(check.complete, true, name);
+    assert.deepEqual(check.changed_targets.map((item) => item.name), ["orders"], name);
+  }
+});
+
+test("a change that spans a topic and a TLS listener lists both checks in a fixed order and says the coverage is partial, in either document order", async () => {
+  const runs = await postCheckOfBoth("multi-symptom", bothOrders("a topic and a TLS listener change", [topic(3), TLS_OFF], [topic(3, { compression: "lz4" }), TLS_ON]));
+  const tlsCommand = `kafka-sre diagnose --cluster demo --symptom ${HANDSHAKE}`;
+  const topicCommand = `kafka-sre diagnose --cluster demo --symptom ${URP} --topic events`;
+  for (const { name, decision, text, json } of runs) {
+    const check = decision.postCheck;
+    assert.deepEqual(check.commands, [tlsCommand, topicCommand], name);
+    assert.deepEqual(check.checks.map((item) => [item.symptom, item.parameters]), [[HANDSHAKE, {}], [URP, { topic: "events" }]], name);
+    assert.equal(check.command, tlsCommand, name);
+    assert.deepEqual([check.complete, check.coverage, check.coverage_reasons], [false, "partial", ["multi-symptom"]], name);
+    assert.deepEqual(check.changed_targets.map((item) => item.kind), ["Kafka", "KafkaTopic"], name);
+    assert.deepEqual(postCheckLinesOf(text), [`Post-check (not yet observed): ${tlsCommand}`, `Post-check (not yet observed): ${topicCommand}`], name);
+    assert.ok(text.includes(`\nPost-check (not yet observed): ${tlsCommand}\nPost-check (not yet observed): ${topicCommand}\nPost-check coverage: partial (multi-symptom). The checks above do not cover the whole change.\nRun it after the GitOps controller syncs.`), name);
+    assert.deepEqual(json.post_check.commands, [tlsCommand, topicCommand], name);
+  }
+});
+
+test("a change outside the environment's namespace, or across two namespaces, says which namespace the checks do not cover, in either document order", async () => {
+  const other = (options = {}) => topic(3, { name: "orders", namespace: "other-ns", ...options });
+  const mismatch = await postCheckOfBoth("namespace-mismatch", bothOrders("an unchanged topic in kafka and a changed one in other-ns", [topic(3), other()], [topic(3), other({ compression: "lz4" })]));
+  for (const { name, decision, text } of mismatch) {
+    const check = decision.postCheck;
+    assert.deepEqual([check.complete, check.coverage, check.coverage_reasons, check.uncovered_namespaces], [false, "partial", ["namespace-mismatch"], ["other-ns"]], name);
+    assert.deepEqual(check.parameters, { topic: "orders" }, name);
+    assert.deepEqual(check.changed_targets.map((item) => [item.namespace, item.name]), [["other-ns", "orders"]], name);
+    assert.ok(text.includes("\nPost-check coverage: partial (namespace-mismatch). The checks above do not cover the whole change.\n"), name);
+  }
+  const across = await postCheckOfBoth("multi-namespace", bothOrders("changed topics in kafka and in other-ns", [topic(3), other()], [topic(3, { compression: "lz4" }), other({ compression: "lz4" })]));
+  for (const { name, decision, text } of across) {
+    const check = decision.postCheck;
+    assert.deepEqual([check.complete, check.coverage, check.coverage_reasons, check.uncovered_namespaces], [false, "partial", ["multi-namespace", "namespace-mismatch"], ["other-ns"]], name);
+    // Two topics changed, so no --topic: inspect-isr-status reads every topic.
+    assert.equal(check.command, `kafka-sre diagnose --cluster demo --symptom ${URP}`, name);
+    assert.deepEqual(check.parameters, {}, name);
+    assert.ok(text.includes("\nPost-check coverage: partial (multi-namespace, namespace-mismatch). The checks above do not cover the whole change.\n"), name);
+  }
+  // An Application lives in argocd and deploys into kafka: its workload namespace is the environment's.
+  await withFixture({ kind: "pass" }, async (fixture, verifier) => {
+    const decision = await decide({ base: application(), proposed: application("  syncPolicy:\n    automated: {}\n") }, verifier);
+    assert.deepEqual([decision.postCheck.complete, decision.postCheck.uncovered_namespaces], [true, []]);
+  });
+  // A base that is not read as a tree, in a file of more than one document: only raw text says what changed.
+  await withFixture({ kind: "pass" }, async (fixture, verifier) => {
+    const decision = await decide({ base: `${topic(3)}---\n${anchored(kafka())}`, proposed: `${topic(3, { compression: "lz4" })}---\n${anchored(kafka())}` }, verifier);
+    const check = decision.postCheck;
+    assert.equal(decision.rollback.status, "withheld");
+    assert.deepEqual(check.changed_targets.map((item) => item.kind), ["KafkaTopic"]);
+    assert.deepEqual([check.complete, check.coverage_reasons], [false, ["unparsed-base"]]);
+    capture("post-check unparsed base", preview(decision));
+  });
+});
+
+test("--topic carries metadata.name only when spec.topicName is absent or the same, because inspect-isr-status selects by metadata.name", async () => {
+  const cases = [
+    // [label, topic options, the --topic value or null]
+    ["spec.topicName the same as metadata.name", {}, "events"],
+    ["spec.topicName absent", { topicName: null }, "events"],
+    ["spec.topicName that differs from metadata.name", { topicName: "events-v2" }, null],
+    ["spec.topicName that is not a safe topic name", { topicName: "events/v2" }, null],
+  ];
+  for (const [label, options, expected] of cases) {
+    await withFixture({ kind: "pass" }, async (fixture, verifier) => {
+      const base = topic(3, options);
+      const proposed = topic(3, { ...options, compression: "lz4" });
+      if (options.topicName === null) assert.equal(proposed.includes("topicName"), false, label);
+      const decision = await decide({ base, proposed }, verifier);
+      assert.equal(decision.verified, true, `${label}: ${decision.reason}`);
+      const check = decision.postCheck;
+      const command = `kafka-sre diagnose --cluster demo --symptom ${URP}${expected ? ` --topic ${expected}` : ""}`;
+      assert.equal(check.command, command, label);
+      assert.deepEqual(check.parameters, expected ? { topic: expected } : {}, label);
+      assert.deepEqual(check.changed_targets.map((item) => item.name), ["events"], label);
+      // Never the other name: a renamed topic is read with every other topic, not looked up by a name it does not have.
+      if (options.topicName) assert.equal(check.command.includes(options.topicName), false, label);
+      capture(`post-check topic name: ${label}`, preview(decision));
+    });
+  }
+});
+
+test("a workload namespace that is not a safe namespace name is never listed, and the coverage is partial", async () => {
+  await withFixture({ kind: "pass" }, async (fixture, verifier) => {
+    const unsafe = application().replace("    namespace: kafka\n", "    namespace: Kafka_NS\n");
+    assert.notEqual(unsafe, application());
+    const decision = await decide({ base: unsafe, proposed: `${unsafe}  syncPolicy:\n    automated: {}\n` }, verifier);
+    assert.equal(decision.verified, true, decision.reason);
+    const check = decision.postCheck;
+    assert.deepEqual([check.complete, check.coverage, check.coverage_reasons, check.uncovered_namespaces], [false, "partial", ["namespace-mismatch"], []]);
+    const json = jsonOf(decision);
+    assert.equal(JSON.stringify(json.post_check).includes("Kafka_NS"), false);
+    assert.ok(preview(decision).includes("\nPost-check coverage: partial (namespace-mismatch). The checks above do not cover the whole change.\n"));
+  });
+});
+
+test("with a base that is not read as a tree, a document only in the base is a deleted changed resource, whatever the counts", async () => {
+  await withFixture({ kind: "pass" }, async (fixture, verifier) => {
+    const base = `${topic(3)}---\n${topic(3, { name: "orders" })}---\n${anchored(kafka())}`;
+    const proposed = `${topic(3)}---\n${anchored(kafka())}`;
+    const decision = await decide({ base, proposed }, verifier);
+    assert.equal(decision.verified, true, decision.reason);
+    const check = decision.postCheck;
+    assert.deepEqual(check.changed_targets.map((item) => [item.kind, item.name, item.deleted]), [["KafkaTopic", "orders", true]]);
+    // The topic is gone, so no --topic; the base is unparsed and holds more than one document.
+    assert.equal(check.command, `kafka-sre diagnose --cluster demo --symptom ${URP}`);
+    assert.deepEqual(check.coverage_reasons, ["unparsed-base"]);
+  });
+});
+
+test("through the CLI, both document orders persist the same TLS post_check_ref, and it earns no observed credit", async () => {
+  const cited = lookupRecord({
+    id: "overlay:runbooks/isr-shrink.md#1", provenance: "org-overlay", kind: "runbook", component: "kafka", version: "4.3.2",
+    conditions: ["ISR shrinks on one broker only"], required_collectors: [ISR], title: "ISR shrink", text: "Check the in-sync replicas.",
+    source: { path: "runbooks/isr-shrink.md", lines: [36, 43], upstream: [] },
+  });
+  const fixture = await startFixture({ byTool: { plan_diagnostics: planScript([CFS, ISR]), lookup_kb: { kind: "pass", details: lookupDetails([cited]) } } });
+  const command = `kafka-sre diagnose --cluster demo --symptom ${HANDSHAKE}`;
+  try {
+    const emptyBin = keep(await temp("postcheck-order-bin"));
+    const env = { KAFKA_SRE_VERIFIER_URL: fixture.url, KAFKA_SRE_VERIFIER_TIMEOUT_MS: "5000", PATH: emptyBin };
+    for (const [name, base, proposed] of bothOrders("an unchanged topic and a TLS listener change", [topic(3), TLS_OFF], [topic(3), TLS_ON])) {
+      const w = await cliWorkspace(`postcheck-order-${name.endsWith("reverse order") ? "reverse" : "file"}`, { base, proposed });
+      const memory = path.join(w.dir, "memory");
+      const own = ["--memory", memory, "--lock", path.join(w.dir, "loop.lock")];
+      const result = await runCli(["propose", ...argvOf(w.flags({ json: true })), ...own], { env });
+      assert.equal(result.code, 0, `${name}: ${result.stderr}`);
+      const parsed = JSON.parse(result.stdout);
+      assert.equal(parsed.post_check.command, command, name);
+      assert.deepEqual([parsed.post_check.observed, parsed.post_check.observed_collectors, parsed.post_check.complete], [false, [], true], name);
+      const rows = await jsonLines(path.join(memory, "actions"));
+      const proposals = rows.filter((item) => item.row.kind === "propose");
+      assert.equal(proposals.length, 1, name);
+      assert.match(path.relative(memory, proposals[0].file), /^actions\/\d{4}-\d{2}\/log\.jsonl$/, name);
+      assert.equal(proposals[0].row.post_check_ref, command, name);
+      assert.equal(proposals[0].row.outcome, "proposed", name);
+      assert.equal(proposals[0].row.ref, parsed.proposal, name);
+      // Zero observed credit, in this order too.
+      for (const { row } of await jsonLines(memory)) {
+        assert.notEqual(row.outcome, "observed", name);
+        if (Array.isArray(row.verified_checks)) assert.deepEqual(row.verified_checks, [], name);
+        assert.equal(JSON.stringify(row.observed_collectors ?? []), "[]", name);
+      }
+      assert.equal((await fileNames(memory)).some((file) => /diagnose|receipt/i.test(file)), false, name);
+      const optionsFile = path.join(w.dir, "options.json");
+      await writeFile(optionsFile, JSON.stringify({
+        question: "Are the TLS listeners healthy after the sync?",
+        requiredCollectors: [TLS_COLLECTOR],
+        options: [{ label: "Read the Kafka resource", command: "kubectl --context demo-ctx -n kafka get kafkas -o json", observes: [TLS_COLLECTOR] }],
+      }));
+      const evalFile = path.join(w.dir, "eval.json");
+      await writeFile(evalFile, JSON.stringify({ enabled: true, backend: "deterministic", timeoutMs: 1500 }));
+      const options = await runCli(["options", "--cluster", "demo", "--config", w.config, "--file", optionsFile, "--option-eval-config", evalFile, "--no-llm", "--json", "--memory", memory], { env });
+      assert.equal(options.code, 0, `${name}: ${options.stderr}`);
+      assert.deepEqual(JSON.parse(options.stdout).observed_collectors, [], name);
+      const outbox = keep(await temp("postcheck-order-outbox"));
+      const triage = await runCli(["triage", "--file", "incidents/example-lag.json", "--config", "config/clusters.example.json", "--no-llm", "--cite", "--max-retries", "0", "--outbox", outbox, "--audit", path.join(outbox, "audit"), ...own], { env });
+      assert.equal(triage.code, 0, `${name}: ${triage.stderr}`);
+      assert.match(triage.stdout, /Insufficient live evidence — run \S+ first/, name);
+      assert.equal(triage.stdout.includes(command), false, `${name}: the planned post-check is not cited as evidence`);
+    }
+    assert.equal(fixture.requests.some((item) => item.url === "/v1/plan-diagnostics"), false, "nothing planned a diagnose run");
+  } finally {
+    await fixture.close();
+  }
+});
+
 // ---- the whole output of the run, across every outcome
 
 test("no output of any outcome holds a command line or the word sequence git push", () => {
@@ -2409,8 +2742,14 @@ test("no output of any outcome holds a command line or the word sequence git pus
       // The harness's own read-only post-check is allowed in post_check.command of a verified proposal, and nowhere else.
       if (parsed.post_check !== null) {
         assert.ok(parsed.action === "allow" || parsed.action === "ask", `${item.label}: a post-check on a refusal`);
-        assert.match(parsed.post_check.command, POST_CHECK_COMMAND, item.label);
+        const { commands, checks } = parsed.post_check;
+        assert.ok(commands.length >= 1 && commands.length <= 3, `${item.label}: ${commands.length} post-check commands`);
+        assert.deepEqual(commands, checks.map((check) => check.command), item.label);
+        assert.equal(parsed.post_check.command, commands[0], item.label);
+        for (const command of commands) assert.match(command, POST_CHECK_COMMAND, item.label);
         delete parsed.post_check.command;
+        delete parsed.post_check.commands;
+        for (const check of checks) delete check.command;
       }
       if (parsed.rollback !== null) {
         delete parsed.rollback.manifest_yaml;
@@ -2421,15 +2760,24 @@ test("no output of any outcome holds a command line or the word sequence git pus
       const word = /^(allow|ask|deny|redirect|block): /.exec(item.stdout)?.[1];
       words.add(word);
       text = withoutPatch(item.stdout);
-      // The Post-check line is there only on a verified proposal, once, and it is exactly the harness's diagnose command.
-      const postChecks = text.split("\n").filter((line) => line.startsWith("Post-check"));
+      // The Post-check lines are there only on a verified proposal: one block of one to three adjacent lines,
+      // one per symptom, each exactly the harness's diagnose command, and a coverage line only when partial.
+      const lines = text.split("\n");
+      const postChecks = postCheckLinesOf(text);
+      const coverage = lines.filter((line) => line.startsWith("Post-check coverage"));
       if (word === "allow" || word === "ask") {
-        assert.equal(postChecks.length, 1, `${item.label}: one Post-check line`);
-        assert.match(postChecks[0], POST_CHECK_LINE, item.label);
+        assert.ok(postChecks.length >= 1 && postChecks.length <= 3, `${item.label}: ${postChecks.length} Post-check lines`);
+        for (const line of postChecks) assert.match(line, POST_CHECK_LINE, item.label);
+        const first = lines.indexOf(postChecks[0]);
+        assert.deepEqual(lines.slice(first, first + postChecks.length), postChecks, `${item.label}: the Post-check lines are one block`);
+        assert.ok(coverage.length <= 1, item.label);
+        for (const line of coverage) assert.match(line, COVERAGE_LINE, item.label);
       } else {
         assert.deepEqual(postChecks, [], `${item.label}: a post-check on a refusal`);
+        assert.deepEqual(coverage, [], `${item.label}: a coverage line on a refusal`);
       }
       text = withoutPostCheck(text);
+      assert.deepEqual(postCheckLinesOf(text), [], `${item.label}: every Post-check line was the harness's own`);
     }
     // The temp folders of these tests are named kafka-sre-..., which is a path and not a command.
     const bare = text.replace(/\S*kafka-sre-\S*/g, "<path>");

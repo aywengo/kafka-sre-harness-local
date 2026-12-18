@@ -43,23 +43,30 @@ export function environments(verifiedAt = FRESH) {
 }
 
 // A KafkaTopic that the pinned service passes on the gitops-commit gate. topicName and retention change
-// only what they name: with neither given the text is the same as before them.
-export function topic(partitions = 3, { name = "events", note = "", topicName = name, retention = "86400000" } = {}) {
+// only what they name: with neither given the text is the same as before them. topicName null leaves
+// spec.topicName out, and retention null leaves retention.ms out; retentionBytes and compression add retention.bytes and compression.type; extraConfig is
+// config text written as is. With no config entry at all there is no config key.
+export function topic(partitions = 3, {
+  name = "events", note = "", topicName = name, retention = "86400000", namespace = "kafka", retentionBytes = "", compression = "", extraConfig = "",
+} = {}) {
   const annotation = note ? `  annotations:\n    demo.example/note: ${note}\n` : "";
+  const entries = [
+    retention === null ? "" : `    retention.ms: "${retention}"\n`,
+    retentionBytes ? `    retention.bytes: "${retentionBytes}"\n` : "",
+    compression ? `    compression.type: ${compression}\n` : "",
+    extraConfig,
+  ].join("");
   return `apiVersion: kafka.strimzi.io/v1
 kind: KafkaTopic
 metadata:
   name: ${name}
-  namespace: kafka
+  namespace: ${namespace}
 ${annotation}  labels:
     strimzi.io/cluster: demo
 spec:
-  topicName: ${topicName}
-  partitions: ${partitions}
+${topicName === null ? "" : `  topicName: ${topicName}\n`}  partitions: ${partitions}
   replicas: 3
-  config:
-    retention.ms: "${retention}"
-`;
+${entries ? `  config:\n${entries}` : ""}`;
 }
 
 // Storage blocks at the indent of a KafkaNodePool spec (2) or a Kafka spec.kafka (4).
@@ -107,9 +114,19 @@ ${replicaLine}${roleLines}${storage}  resources:
 }
 
 // A Kafka cluster. tls is the tls value of its second listener. storage and zookeeper are text blocks.
-export function kafka({ replicas = "3", tls = "true", storage = persistentStorage("100Gi", { indent: 4 }), zookeeper = "", clusterCa = "", retention = "604800000", authorization = false } = {}) {
+// retention null leaves log.retention.ms out; ioThreads adds num.io.threads; extraConfig is config text
+// written as is. With no config entry at all there is no config key.
+export function kafka({
+  replicas = "3", tls = "true", storage = persistentStorage("100Gi", { indent: 4 }), zookeeper = "", clusterCa = "", retention = "604800000", authorization = false,
+  ioThreads = "", extraConfig = "",
+} = {}) {
   const replicaLine = replicas === null ? "" : `    replicas: ${replicas}\n`;
   const authorizationLines = authorization ? "    authorization:\n      type: simple\n      superUsers:\n        - CN=admin\n" : "";
+  const entries = [
+    retention === null ? "" : `      log.retention.ms: ${retention}\n`,
+    ioThreads ? `      num.io.threads: ${ioThreads}\n` : "",
+    extraConfig,
+  ].join("");
   return `apiVersion: kafka.strimzi.io/v1
 kind: Kafka
 metadata:
@@ -127,9 +144,7 @@ ${replicaLine}    listeners:
         port: 9093
         type: internal
         tls: ${tls}
-${authorizationLines}${storage}    config:
-      log.retention.ms: ${retention}
-${zookeeper}${clusterCa}  entityOperator:
+${authorizationLines}${storage}${entries ? `    config:\n${entries}` : ""}${zookeeper}${clusterCa}  entityOperator:
     topicOperator: {}
 `;
 }
@@ -350,13 +365,26 @@ export function withoutPatch(stdout) {
 export const POST_CHECK_LINE = /^Post-check \(not yet observed\): kafka-sre diagnose --cluster [A-Za-z0-9._-]+ --symptom ksre:symptom\/[a-z0-9-]+(?: --topic [A-Za-z0-9._-]+)?$/;
 export const POST_CHECK_COMMAND = /^kafka-sre diagnose --cluster [A-Za-z0-9._-]+ --symptom ksre:symptom\/[a-z0-9-]+(?: --topic [A-Za-z0-9._-]+)?$/;
 
-// The text with the Post-check line taken out, and nothing else. A second Post-check line, or one that
-// is not exactly the harness's own diagnose command, stays in and fails the command scan.
+// The text with the Post-check lines taken out, and nothing else: one block of one to three adjacent lines,
+// one per symptom, each exactly the harness's own diagnose command. A line that is not, a fourth line, or a
+// second block stays in and fails the command scan.
 export function withoutPostCheck(stdout) {
   const lines = stdout.split("\n");
   const at = lines.findIndex((line) => line.startsWith("Post-check (not yet observed): "));
-  if (at === -1 || !POST_CHECK_LINE.test(lines[at])) return stdout;
-  return [...lines.slice(0, at), ...lines.slice(at + 1)].join("\n");
+  if (at === -1) return stdout;
+  let end = at;
+  while (end < lines.length && end - at < 3 && lines[end].startsWith("Post-check (not yet observed): ") && POST_CHECK_LINE.test(lines[end])) end += 1;
+  if (end === at) return stdout;
+  return [...lines.slice(0, at), ...lines.slice(end)].join("\n");
+}
+
+// The line that says the checks do not cover the whole change: fixed words and reason words only.
+const COVERAGE_WORD = "(?:multi-symptom|multi-namespace|namespace-mismatch|unparsed-base)";
+export const COVERAGE_LINE = new RegExp(`^Post-check coverage: partial \\(${COVERAGE_WORD}(?:, ${COVERAGE_WORD})*\\)\\. The checks above do not cover the whole change\\.$`);
+
+// The Post-check lines of a preview, in order.
+export function postCheckLinesOf(stdout) {
+  return stdout.split("\n").filter((line) => line.startsWith("Post-check (not yet observed): "));
 }
 
 export const COMMAND_LINE = /(?:^|[^A-Za-z0-9-])(?:kubectl|oc|helm|kafka-[a-z0-9-]*)(?![A-Za-z0-9-])/i;

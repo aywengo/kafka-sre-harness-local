@@ -16,7 +16,7 @@ import { startFakeJudge, verdictContent } from "./fake-judge.mjs";
 import { git, gitEnv, makeGitHome, makeRepo } from "./git-fixture.mjs";
 import {
   COMMAND_LINE, FRESH, NOW, PATH_IN_REPO, STATEFULSET, application, argvOf, auditRecords, counting, environments, keep,
-  runCli, topic, withoutPatch, withoutPostCheck, workspace,
+  kafka, runCli, topic, withoutPatch, withoutPostCheck, workspace,
 } from "./gitops-fixture.mjs";
 import { startPinnedVerifier } from "./pinned-verifier.mjs";
 
@@ -106,7 +106,8 @@ test("the pinned service: a reversible change gets its inverse checked and a rea
   const service = await startPinnedVerifier();
   const gitSettings = gitEnv(keep(await makeGitHome("pinned-rollback")));
   try {
-    const proposed = topic(3, { retention: "172800000" });
+    // A compression change: the file can undo it. A retention change could not undo the deletion it causes.
+    const proposed = topic(3, { compression: "lz4" });
     const reversible = await decide(service, { base: topic(3), proposed });
     assert.equal(reversible.decision.word, "allow", reversible.decision.reason);
     assert.deepEqual(reversible.calls.map((call) => call.url.split("/").pop()), ["check-manifest", "check-manifest"]);
@@ -146,6 +147,45 @@ test("the pinned service: a reversible change gets its inverse checked and a rea
     assert.deepEqual(refusedInverse.decision.rollback.reasons, ["verifier-rejected"]);
     assert.match(refusedInverse.decision.rollback.reason, /verifier:rule\/invalid-manifest-field/);
     assert.equal(refusedInverse.decision.rollback.manifest_yaml, null);
+  } finally {
+    service.stop();
+  }
+});
+
+const KRAFT = Object.freeze({ replicas: null, storage: "" });
+
+test("the pinned service: a retention change it passes, in either direction or to an unknown default, is withheld after one check", { timeout: 600000 }, async () => {
+  const service = await startPinnedVerifier();
+  try {
+    // The KRaft-shaped Kafka is a strict pass on its own, so the Kafka case below is judged by the harness, not refused.
+    const standalone = await callVerifier("check_manifest", { manifest_yaml: kafka(KRAFT), mutation: "gitops-commit", gate_context: "proposal" }, { baseUrl: service.url, timeoutMs: 20000 });
+    assert.equal(standalone.envelope.result.verdict, "pass");
+    assert.deepEqual(standalone.envelope.result.violations, []);
+    const cases = [
+      ["a retention.ms shrink", topic(3), topic(3, { retention: "3600000" }), ["retention-shrink"], false],
+      ["a retention.ms lengthening", topic(3), topic(3, { retention: "172800000" }), ["retention-expansion-inverse-shrink"], false],
+      ["a retention.bytes shrink above 2^32", topic(3, { retentionBytes: "10737418240" }), topic(3, { retentionBytes: "5368709120" }), ["retention-shrink"], false],
+      ["a retention.bytes lengthening above 2^32", topic(3, { retentionBytes: "5368709120" }), topic(3, { retentionBytes: "10737418240" }), ["retention-expansion-inverse-shrink"], false],
+      ["an unlimited retention.ms made finite", topic(3, { retention: "-1" }), topic(3), ["retention-shrink"], false],
+      ["a finite retention.ms made unlimited", topic(3), topic(3, { retention: "-1" }), ["retention-expansion-inverse-shrink"], false],
+      ["a retention.ms added where the broker default applied", topic(3, { retention: null, compression: "lz4" }), topic(3, { compression: "lz4" }), ["uncertain-retention"], true],
+      ["a retention.ms removed", topic(3, { compression: "lz4" }), topic(3, { retention: null, compression: "lz4" }), ["uncertain-retention"], true],
+      // A KRaft-shaped v1 Kafka (no spec.kafka.replicas, no spec.kafka.storage), which the service passes on its own.
+      ["a Kafka log.retention.ms shrink", kafka(KRAFT), kafka({ ...KRAFT, retention: "86400000" }), ["retention-shrink"], false],
+    ];
+    for (const [label, base, proposed, reasons, uncertain] of cases) {
+      const result = await decide(service, { base, proposed });
+      assert.equal(result.decision.word, "allow", `${label}: ${result.decision.reason}`);
+      // The forward manifest only: the inverse is never sent.
+      assert.equal(result.calls.length, 1, label);
+      assert.equal(result.calls[0].body.manifest_yaml, proposed, label);
+      const { rollback } = result.decision;
+      assert.equal(rollback.status, "withheld", label);
+      assert.equal(rollback.irreversible, true, label);
+      assert.equal(rollback.uncertain, uncertain, label);
+      assert.deepEqual(rollback.reasons, reasons, label);
+      assert.deepEqual([rollback.manifest_yaml, rollback.diff, rollback.verification], [null, null, null], label);
+    }
   } finally {
     service.stop();
   }
