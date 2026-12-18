@@ -279,6 +279,12 @@ test("the pages say what a dream does with option scores, and the help says a dr
   }
   assert.match(memory, /`broker-2` never matches an episode about `broker-0`/);
   assert.match(memory, /A refusal is a clamp and not an outcome\./);
+  // The live surfaces write hashed candidates, and the pages say what is hashed and how it is matched.
+  for (const word of ["`hypothesis_sha256`", "`target_sha256`", "`target_kind`", "`OPTION_EVAL_VERBS`", "`OPTION_EVAL_TARGET_KINDS`", "`canonicalHypothesisKey`", "`hashCandidates: true`", "`kubectl -n kafka delete pod/lab-broker-0`", "A dream never turns a hash back into words."]) {
+    assert.equal(memory.includes(word), true, `memory-architecture.md names ${word}`);
+  }
+  assert.equal(/do not (?:hand|pass)[^.|]*(?:structured option|one yet)/.test(memory), false, "the page no longer says the live surfaces send no candidates");
+  for (const name of ["architecture.md", "verifier.md"]) assert.match(await read(name), /`hypothesis_sha256` and `target_sha256`/, name);
   assert.match(await read("architecture.md"), /`calibrateOptionEvals`/);
   const verifier = await read("verifier.md");
   assert.match(verifier, /\(memory-architecture\.md#option-scores-in-hindsight\)/);

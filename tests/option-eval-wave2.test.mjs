@@ -1645,8 +1645,15 @@ test("the options command checks, scores and ranks a file of options, and runs n
     const rows = (await readFile(path.join(empty, "memory", "actions", month, "log.jsonl"), "utf8")).trim().split("\n").map((line) => JSON.parse(line));
     assert.equal(rows.length, 1);
     assert.equal(rows[0].kind, "option-eval");
-    assert.deepEqual(rows[0].option_eval, { backend: "deterministic", option_count: 3, selectable_count: 2, risk_pct: 0, solves_pct: rows[0].option_eval.solves_pct, epistemic_cap_pct: rows[0].option_eval.epistemic_cap_pct, operator: "shown" });
-    // The row is numbers and fixed words: no label and no command of an option.
+    // Since #97 the row also lists one candidate for each option, as hashes and never as words.
+    const { candidates, ...summary } = rows[0].option_eval;
+    assert.deepEqual(summary, { backend: "deterministic", option_count: 3, selectable_count: 2, risk_pct: 0, solves_pct: rows[0].option_eval.solves_pct, epistemic_cap_pct: rows[0].option_eval.epistemic_cap_pct, operator: "shown" });
+    assert.equal(candidates.length, 3);
+    for (const candidate of candidates) {
+      assert.match(candidate.hypothesis_sha256, /^[0-9a-f]{64}$/);
+      assert.equal(Object.hasOwn(candidate, "hypothesis") || Object.hasOwn(candidate, "target"), false);
+    }
+    // The row is numbers, fixed words and hashes: no label and no command of an option.
     for (const text of [DENIED, LAB_WRITE, READ_EVENTS, "Restart the broker", "Read the events"]) assert.equal(JSON.stringify(rows).includes(text), false, text);
     // KAFKA_SRE_TRACES=0 keeps the trace line back. The action row is still written.
     const traceless = await tempDir("cli-traceless");

@@ -150,6 +150,26 @@ const OPTION_EVAL_TARGET_KEYS = Object.freeze(["kind", "namespace", "resource"])
 const OPTION_EVAL_FLAGS = Object.freeze(["is_diagnostic", "dec_fenced", "inc_fenced"]);
 const MAX_OPTION_EVAL_DECISIONS = 8;
 const MAX_OPTION_EVAL_HYPOTHESIS = 160;
+const SHA256_HEX = /^[0-9a-f]{64}$/;
+// What a hashed candidate may still say in plain words: what was done, from this list, and
+// to what kind of thing, from the next. Nothing else of the option is kept beside its hashes.
+export const OPTION_EVAL_VERBS = Object.freeze([
+  "get", "describe", "logs", "top", "diff", "explain", "api-resources", "version", "auth can-i",
+  "list", "verify", "generate", "delete", "apply", "patch", "replace", "create", "edit",
+  "scale", "autoscale", "cordon", "uncordon", "drain", "taint", "label", "annotate",
+  "exec", "attach", "cp", "port-forward",
+  "rollout restart", "rollout undo", "rollout pause", "rollout resume", "rollout status", "rollout history",
+  "set image", "set env", "set resources",
+  "install", "upgrade", "uninstall", "rollback",
+  "alter", "reset-offsets", "delete-offsets", "execute", "add", "remove", "reconcile", "tool",
+]);
+export const OPTION_EVAL_TARGET_KINDS = Object.freeze([
+  "pod", "statefulset", "deployment", "replicaset", "daemonset", "job", "cronjob", "service",
+  "configmap", "secret", "persistentvolumeclaim", "pvc", "node", "namespace",
+  "kafka", "kafkatopic", "kafkauser", "kafkaconnect", "kafkaconnector", "kafkamirrormaker2",
+  "kafkabridge", "kafkarebalance", "kafkanodepool", "strimzipodset",
+  "application", "certificate", "release", "topic", "group", "broker", "connector", "entity",
+]);
 // Control characters and the line and paragraph separators: a hypothesis is one line.
 const NOT_ONE_LINE = /[\u0000-\u001f\u007f-\u009f\u2028\u2029]/;
 
@@ -165,12 +185,37 @@ function optionEvalCandidate(value) {
   if (!plainObject(value)) return null;
   const read = (name) => ownField(value, name, true);
   const out = {};
+  // Exactly one of the two: the key in plain text, or its SHA-256 from a live surface.
   const hypothesis = read("hypothesis");
-  if (!hypothesis.given || hypothesis.bad || typeof hypothesis.value !== "string") return null;
-  const text = hypothesis.value;
-  if (text.length < 1 || text.length > MAX_OPTION_EVAL_HYPOTHESIS || text !== text.trim() || NOT_ONE_LINE.test(text) || scrubText(text) !== text) return null;
-  out.hypothesis = text;
+  const hashed = read("hypothesis_sha256");
+  if (hypothesis.given === hashed.given) return null;
+  if (hypothesis.given) {
+    if (hypothesis.bad || typeof hypothesis.value !== "string") return null;
+    const text = hypothesis.value;
+    if (text.length < 1 || text.length > MAX_OPTION_EVAL_HYPOTHESIS || text !== text.trim() || NOT_ONE_LINE.test(text) || scrubText(text) !== text) return null;
+    out.hypothesis = text;
+  } else {
+    if (hashed.bad || typeof hashed.value !== "string" || !SHA256_HEX.test(hashed.value)) return null;
+    out.hypothesis_sha256 = hashed.value;
+  }
+  const verb = read("verb");
+  if (verb.given) {
+    if (verb.bad || typeof verb.value !== "string" || !OPTION_EVAL_VERBS.includes(verb.value)) return null;
+    out.verb = verb.value;
+  }
   const target = read("target");
+  const targetHash = read("target_sha256");
+  // A target is named in plain text or by its hash, never both.
+  if (target.given && targetHash.given) return null;
+  if (targetHash.given) {
+    if (targetHash.bad || typeof targetHash.value !== "string" || !SHA256_HEX.test(targetHash.value)) return null;
+    out.target_sha256 = targetHash.value;
+  }
+  const targetKind = read("target_kind");
+  if (targetKind.given) {
+    if (targetKind.bad || typeof targetKind.value !== "string" || !OPTION_EVAL_TARGET_KINDS.includes(targetKind.value)) return null;
+    out.target_kind = targetKind.value;
+  }
   if (target.given) {
     if (target.bad || !plainObject(target.value)) return null;
     const kept = {};

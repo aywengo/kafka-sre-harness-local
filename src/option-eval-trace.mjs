@@ -8,11 +8,14 @@
 // wrote. When a caller hands over the structured option beside its score
 // (entry.option), the row also holds one candidate for each option: a short
 // canonical key of what was proposed and where it pointed, taken from the
-// option's own fields and never from its label. Every write is fail-soft and
-// bounded by a timer: a row that cannot be written changes nothing else.
+// option's own fields and never from its label. The live surfaces ask for that
+// key and that target as SHA-256 hashes (hashCandidates), so their rows hold no
+// command and no resource name. Every write is fail-soft and bounded by a
+// timer: a row that cannot be written changes nothing else.
 
+import { createHash } from "node:crypto";
 import { appendAction } from "./memory.mjs";
-import { appendSessionTrace, MAX_OPTION_EVAL_COUNT, optionEvalSummary, traceEnvironment } from "./memory-traces.mjs";
+import { appendSessionTrace, MAX_OPTION_EVAL_COUNT, OPTION_EVAL_TARGET_KINDS, OPTION_EVAL_VERBS, optionEvalSummary, traceEnvironment } from "./memory-traces.mjs";
 import { scrubText } from "./scrub.mjs";
 
 const ACTION_TIMEOUT_MS = 2000;
@@ -61,9 +64,11 @@ const VALUE_FLAGS = new Set([
 ]);
 // Where a command runs is the row's environment, not part of what was proposed.
 const DROPPED_FLAGS = new Set(["--context", "--kubeconfig", "--kube-context"]);
+const NAMESPACE_FLAGS = new Set(["-n", "--namespace"]);
 const KUBE_TOOLS = new Set(["kubectl", "oc"]);
 const KUBE_TWO_WORD_VERBS = new Set(["rollout", "auth", "set", "adm"]);
 const KUBE_POD_VERBS = new Set(["exec", "logs", "attach", "cp", "port-forward"]);
+const KUBE_NODE_VERBS = new Set(["drain", "cordon", "uncordon"]);
 const KAFKA_VERBS = ["delete", "alter", "create", "describe", "list", "reset-offsets", "execute", "add", "remove", "delete-offsets", "verify", "generate"];
 
 function toolOf(word) {
@@ -83,10 +88,14 @@ function readCommand(command) {
   const kept = [tool];
   const positionals = [];
   const flags = new Map();
+  // Every flag that is kept, as [name, value or null], and the words from "--" on.
+  const ordered = [];
+  let tail = [];
   for (let index = 1; index < words.length; index += 1) {
     const word = words[index];
     if (word === "--") {
       kept.push(...words.slice(index));
+      tail = words.slice(index);
       break;
     }
     if (!word.startsWith("-") || word === "-") {
@@ -104,6 +113,7 @@ function readCommand(command) {
     }
     flags.set(name, value ?? "");
     if (DROPPED_FLAGS.has(name)) continue;
+    ordered.push([name, value]);
     kept.push(word);
     if (takesNext && value !== null) kept.push(value);
   }
@@ -114,8 +124,9 @@ function readCommand(command) {
     verb = rest.shift() ?? "";
     if (KUBE_TWO_WORD_VERBS.has(verb) && rest.length > 0) verb = `${verb} ${rest.shift()}`;
     const first = rest.shift() ?? "";
-    if (KUBE_POD_VERBS.has(verb)) {
-      found.kind = first.includes("/") ? first.split("/")[0] : "pod";
+    if (KUBE_POD_VERBS.has(verb) || KUBE_NODE_VERBS.has(verb)) {
+      // These verbs take a name with no kind in front: a pod's, or a node's.
+      found.kind = first.includes("/") ? first.split("/")[0] : (KUBE_POD_VERBS.has(verb) ? "pod" : "node");
       found.resource = first.includes("/") ? first.split("/").slice(1).join("/") : first;
     } else if (first.includes("/")) {
       found.kind = first.split("/")[0];
@@ -143,7 +154,95 @@ function readCommand(command) {
       found.resource = flags.get("--entity-name");
     }
   }
-  return { text: kept.join(" "), tool, verb, target: targetOf(found) };
+  return { text: kept.join(" "), tool, verb, target: targetOf(found), key: commandKey(tool, verb, found, positionals, ordered, tail) };
+}
+
+// Short and plural names of a kind, as one word: "pods" and "po" are "pod".
+const KIND_ALIASES = new Map([
+  ["po", "pod"], ["sts", "statefulset"], ["deploy", "deployment"], ["rs", "replicaset"], ["ds", "daemonset"], ["cj", "cronjob"],
+  ["svc", "service"], ["cm", "configmap"], ["persistentvolumeclaim", "pvc"], ["persistentvolumeclaims", "pvc"], ["no", "node"],
+  ["ns", "namespace"], ["kt", "kafkatopic"], ["ku", "kafkauser"], ["kc", "kafkaconnect"], ["kctr", "kafkaconnector"],
+  ["kmm2", "kafkamirrormaker2"], ["kb", "kafkabridge"], ["kr", "kafkarebalance"], ["knp", "kafkanodepool"], ["sps", "strimzipodset"],
+]);
+
+// A kind in lower case, without its API group, in the singular: PersistentVolumeClaim is "pvc".
+// A word that is not a known kind is kept whole, dots and all: it may be a name, and two
+// names that differ after a dot must not get one key.
+export function canonicalKind(kind) {
+  const name = String(kind ?? "").trim().toLowerCase();
+  const base = name.split(".")[0];
+  if (KIND_ALIASES.has(base)) return KIND_ALIASES.get(base);
+  const single = base.endsWith("s") ? base.slice(0, -1) : base;
+  if (OPTION_EVAL_TARGET_KINDS.includes(single)) return single;
+  return OPTION_EVAL_TARGET_KINDS.includes(base) ? base : name;
+}
+
+// Flags of the Kafka tools that say where a command runs, not what it does.
+const KAFKA_DROPPED_FLAGS = new Set(["--bootstrap-server", "--bootstrap-servers", "--command-config", "--zookeeper"]);
+
+// The key of a command, built from its parts so that word order and the way a flag or a
+// resource is written do not matter: the tool, -n and the namespace, the verb, kind/resource,
+// the other words in the order they came, every other flag as name=value in sorted order,
+// and whatever follows "--" as it was. A flag such as --force stays, so it makes another key.
+function commandKey(tool, verb, found, positionals, ordered, tail) {
+  const flagWords = (skip) => ordered.filter(([name]) => !skip.has(name)).map(([name, value]) => (value === null ? name : `${name}=${value}`)).sort();
+  const namespace = found.namespace ? ["-n", found.namespace] : [];
+  const words = [];
+  if (KUBE_TOOLS.has(tool)) {
+    const verbCount = verb === "" ? 0 : verb.split(" ").length;
+    const rest = positionals.slice(verbCount);
+    let about = "";
+    const named = KUBE_POD_VERBS.has(verb) ? "pod" : (KUBE_NODE_VERBS.has(verb) ? "node" : "");
+    if (named && rest.length > 0) {
+      const first = rest.shift();
+      about = first.includes("/") ? `${canonicalKind(first.split("/")[0])}/${first.split("/").slice(1).join("/")}` : `${named}/${first}`;
+    } else if (rest.length > 0 && rest[0].includes("/")) {
+      const first = rest.shift();
+      about = `${canonicalKind(first.split("/")[0])}/${first.split("/").slice(1).join("/")}`;
+    } else if (rest.length > 0) {
+      const kind = canonicalKind(rest.shift());
+      about = rest.length > 0 ? `${kind}/${rest.shift()}` : kind;
+    }
+    words.push(tool, ...namespace, ...(verb ? [verb] : []), ...(about ? [about] : []), ...rest, ...flagWords(NAMESPACE_FLAGS));
+  } else if (tool === "helm") {
+    words.push(tool, ...namespace, ...positionals, ...flagWords(NAMESPACE_FLAGS));
+  } else {
+    words.push(tool.replace(/\.sh$/, ""), ...flagWords(KAFKA_DROPPED_FLAGS), ...positionals);
+  }
+  return [...words, ...tail].join(" ").toLowerCase();
+}
+
+// The canonical key of a hypothesis, text to text: a command is rebuilt from its parts, and
+// anything else ("gitops apply KafkaTopic/orders", "tool mcp__kafka__alter") is one lower-case
+// line. Running it on its own answer changes nothing. The write side and `memory dream` both
+// hash through this one function, so the two cannot drift.
+export function canonicalHypothesisKey(text) {
+  const joined = Array.isArray(text) ? text.filter((word) => typeof word === "string").join(" ") : text;
+  if (typeof joined !== "string") return "";
+  const line = oneLine(joined.replaceAll("`", ""));
+  if (line === "") return "";
+  return readCommand(line)?.key ?? line.toLowerCase();
+}
+
+// Whether a run of words stops on a flag that still needs its value, such as "-n": that is
+// half a command, and its key would be the key of a command that names no namespace.
+export function endsOnOpenFlag(words) {
+  const list = Array.isArray(words) ? words : [];
+  const last = String(list.at(-1) ?? "");
+  if (!last.startsWith("-") || last.includes("=")) return false;
+  if (toolOf(list[0]).startsWith("kafka-")) return last.startsWith("--") && !KAFKA_VERBS.includes(last.slice(2));
+  return VALUE_FLAGS.has(last);
+}
+
+// The two hashes of a hashed candidate. Each has its own prefix, so a hypothesis hash is
+// never a target hash. A hash keeps the words out of the row; it does not make a short,
+// guessable name a secret.
+export function hashOptionHypothesis(key) {
+  return createHash("sha256").update(`ksre:option-hypothesis:v1\0${canonicalHypothesisKey(key)}`).digest("hex");
+}
+
+export function hashOptionTarget(resource) {
+  return createHash("sha256").update(`ksre:option-target:v1\0${String(resource).trim().toLowerCase()}`).digest("hex");
 }
 
 // kind, metadata.name and metadata.namespace of the first document of a manifest, read
@@ -181,28 +280,36 @@ function hypothesisText(value) {
 // What an option proposes, as { hypothesis, target }, or null when no clean key can be
 // made. It reads the option's own structured fields: an explicit hypothesis, a command, a
 // GitOps manifest or diff, or a tool name with its arguments. Never its label.
-function canonicalOption(option) {
+// It also gives `verb`, what the option does in one or two words, and `key`, the canonical
+// key of the whole option for hashing. hypothesis is "" when no text short and clean enough
+// to store can be made; the key of a command is made from the whole command either way.
+function describeOption(option) {
   if (!plain(option)) return null;
   const explicitTarget = plain(option.target) ? targetOf(option.target) : null;
   const explicit = hypothesisText(option.hypothesis);
   const hasCommand = typeof option.command === "string" || Array.isArray(option.command);
-  if (explicit) return { hypothesis: explicit, target: explicitTarget ?? (hasCommand ? readCommand(option.command)?.target ?? null : null) };
+  if (explicit) {
+    const read = hasCommand ? readCommand(option.command) : null;
+    return { hypothesis: explicit, key: canonicalHypothesisKey(explicit), verb: read?.verb ?? "", target: explicitTarget ?? read?.target ?? null };
+  }
   if (hasCommand) {
     const read = readCommand(option.command);
     if (!read) return null;
     const target = explicitTarget ?? read.target;
+    // A command the scrubber would change is not hashed either: nothing of a credential is kept, in any form.
+    const key = scrubText(read.text) === read.text ? (read.key ?? canonicalHypothesisKey(read.text)) : "";
     const whole = hypothesisText(read.text);
-    if (whole) return { hypothesis: whole, target };
+    if (whole) return { hypothesis: whole, key, verb: read.verb, target };
     // A command too long to keep is named by its tool, its verb and what it is about.
     const short = hypothesisText([read.tool, read.verb, target?.kind && target?.resource ? `${target.kind}/${target.resource}` : (target?.resource ?? "")].filter(Boolean).join(" "));
-    return short && read.tool && read.verb && target?.resource ? { hypothesis: short, target } : null;
+    return { hypothesis: short && read.tool && read.verb && target?.resource ? short : "", key, verb: read.verb, target };
   }
   const manifest = readManifest(option.manifest) ?? readManifest(option.proposed) ?? readManifest(option.manifest_yaml) ?? readDiff(option.diff);
   if (manifest) {
     const operation = typeof option.operation === "string" && /^[a-z][a-z-]{0,31}$/.test(option.operation) ? option.operation : "apply";
     const target = explicitTarget ?? targetOf({ kind: manifest.kind, namespace: manifest.namespace, resource: manifest.name });
     const hypothesis = hypothesisText(`gitops ${operation} ${manifest.kind}${part(manifest.name) ? `/${manifest.name}` : ""}`);
-    return hypothesis ? { hypothesis, target } : null;
+    return hypothesis ? { hypothesis, key: canonicalHypothesisKey(hypothesis), verb: operation, target } : null;
   }
   const toolName = typeof option.toolName === "string" ? option.toolName : (typeof option.tool?.name === "string" ? option.tool.name : "");
   if (toolName && /^[A-Za-z][A-Za-z0-9_.:-]{0,119}$/.test(toolName)) {
@@ -210,9 +317,14 @@ function canonicalOption(option) {
     const resource = [given.resource, given.name, given.topic, given.pod, given.group, given.connector].find((value) => part(value));
     const target = explicitTarget ?? targetOf({ kind: given.kind ?? (part(given.topic) ? "topic" : part(given.pod) ? "pod" : part(given.group) ? "group" : part(given.connector) ? "connector" : ""), namespace: given.namespace, resource });
     const hypothesis = hypothesisText(`tool ${toolName}`);
-    return hypothesis ? { hypothesis, target } : null;
+    return hypothesis ? { hypothesis, key: canonicalHypothesisKey(hypothesis), verb: "tool", target } : null;
   }
   return null;
+}
+
+export function canonicalOption(option) {
+  const found = describeOption(option);
+  return found && found.hypothesis ? { hypothesis: found.hypothesis, target: found.target } : null;
 }
 
 function decisionIdsOf(score) {
@@ -229,16 +341,29 @@ function incFenced(score) {
 }
 
 // One candidate of the summary for a scored option, or null when the option has no clean key.
-function candidateOf(entry) {
-  const found = canonicalOption(entry.option);
-  if (!found) return null;
+// With hashCandidates, what was proposed and where it pointed are kept as two SHA-256
+// hashes, beside a verb and a kind from the closed lists of src/memory-traces.mjs: no
+// command, resource name, namespace, manifest, label or driver is in the candidate.
+function candidateOf(entry, { hashCandidates = false } = {}) {
+  const found = describeOption(entry.option);
+  if (!found || (hashCandidates ? !found.key : !found.hypothesis)) return null;
   const risk = percent(entry.score.riskPercent);
   const solves = percent(entry.score.solvesPercent);
   if (risk === undefined || solves === undefined) return null;
   const ids = decisionIdsOf(entry.score);
+  const closedVerb = OPTION_EVAL_VERBS.includes(found.verb) ? found.verb : "";
+  const kind = found.target?.kind ? canonicalKind(found.target.kind) : "";
+  const closedKind = OPTION_EVAL_TARGET_KINDS.includes(kind) ? kind : "";
+  const named = hashCandidates
+    ? {
+      hypothesis_sha256: hashOptionHypothesis(found.key),
+      ...(closedVerb ? { verb: closedVerb } : {}),
+      ...(found.target?.resource ? { target_sha256: hashOptionTarget(found.target.resource) } : {}),
+      ...(closedKind ? { target_kind: closedKind } : {}),
+    }
+    : { hypothesis: found.hypothesis, ...(found.target ? { target: found.target } : {}) };
   const candidate = {
-    hypothesis: found.hypothesis,
-    ...(found.target ? { target: found.target } : {}),
+    ...named,
     risk_pct: risk,
     solves_pct: solves,
     blocked: entry.selectable === false || entry.score.hardBlocked === true,
@@ -258,7 +383,8 @@ function candidateOf(entry) {
 // of the first option that can be chosen, or of the first option when none can.
 // The fence counts, the decision ids and the candidates are added only when
 // there is something to say, so a summary with none of them is what it always was.
-export function optionEvalFields({ backend, entries, chosen, operator } = {}) {
+// hashCandidates: true is what the live surfaces pass: their candidates are hashes.
+export function optionEvalFields({ backend, entries, chosen, operator, hashCandidates = false } = {}) {
   const list = (Array.isArray(entries) ? entries : []).filter((entry) => entry && typeof entry === "object" && entry.score && typeof entry.score === "object");
   if (list.length === 0) return null;
   const open = list.filter((entry) => entry.selectable !== false && entry.score.hardBlocked !== true);
@@ -282,7 +408,7 @@ export function optionEvalFields({ backend, entries, chosen, operator } = {}) {
       ...(incFence > 0 ? { inc_fence_count: incFence } : {}),
       ...(decisionIds.length > 0 ? { decision_ids: decisionIds } : {}),
     };
-    const candidates = list.slice(0, MAX_OPTION_EVAL_COUNT).map((entry) => candidateOf(entry)).filter(Boolean);
+    const candidates = list.slice(0, MAX_OPTION_EVAL_COUNT).map((entry) => candidateOf(entry, { hashCandidates: hashCandidates === true })).filter(Boolean);
     const withClamps = Object.keys(clamps).length > 0 ? optionEvalSummary({ ...base, ...clamps }) : base;
     if (!withClamps) return base;
     if (candidates.length === 0) return withClamps;

@@ -1123,7 +1123,7 @@ async function runOptions(flags, positionals) {
       environment: scoped.name,
       correlationId: join.correlationId,
       incidentId: join.incidentId,
-      optionEval: optionEvalFields({ backend: result.backend, entries: result.options, operator: "shown" }),
+      optionEval: optionEvalFields({ backend: result.backend, entries: result.options, operator: "shown", hashCandidates: true }),
       now,
     });
   }

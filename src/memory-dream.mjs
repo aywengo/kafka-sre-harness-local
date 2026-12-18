@@ -47,6 +47,7 @@ import {
   writeDigest,
 } from "./memory.mjs";
 import { OPTION_EVAL_BACKENDS, optionEvalSummary, readSessionTraces } from "./memory-traces.mjs";
+import { endsOnOpenFlag, hashOptionHypothesis, hashOptionTarget } from "./option-eval-trace.mjs";
 import { holdsCredentialFlag, redactSecrets, scrubText } from "./scrub.mjs";
 import { dayBounds, isDay, warsawDay } from "./time.mjs";
 import { extractProposals } from "./verifier-proposals.mjs";
@@ -838,9 +839,109 @@ function verbWords(hypothesis) {
   return ["rollout", "adm", "auth", "set"].includes(rest[0]) && rest[1] ? [rest[0], rest[1]] : [rest[0]];
 }
 
+// ---- hashed candidates ----
+// A live surface keeps the SHA-256 of an option's canonical key and of its resource name,
+// not the words. A dream hashes what the confirmed episode says, with the same two functions
+// the row was written with, and compares hashes. It never turns a hash back into text: the
+// only words it can show are the episode's own.
+
+const SPAN_TOOL = /^(?:kubectl|oc|helm|kafka-[a-z0-9-]+(?:\.sh)?|gitops|tool)$/;
+const MAX_SPAN_WORDS = 16;
+const MAX_CACHED_LINES = 4000;
+const LINE_HYPOTHESES = new Map();
+const LINE_TOKEN_HASHES = new Map();
+const EPISODE_TARGET_HASHES = new WeakMap();
+
+function remember(cache, key, make) {
+  if (cache.has(key)) return cache.get(key);
+  if (cache.size >= MAX_CACHED_LINES) cache.clear();
+  const value = make();
+  cache.set(key, value);
+  return value;
+}
+
+// Every stretch of a line that may be a command or an action, by the hash of its canonical
+// key: the line whole, each `quoted` stretch, and each run of 1 to 16 words that starts at
+// kubectl, oc, helm, a kafka-* tool, "gitops" or "tool". A run that stops just before a flag
+// is half a command and is not taken, so `... --force` is never read as the command without it.
+function lineHypotheses(text) {
+  const line = String(text ?? "");
+  return remember(LINE_HYPOTHESES, line, () => {
+    const found = new Map();
+    const tidy = (span) => oneLine(String(span).replaceAll("`", " ")).replace(/[)"'\],;:.!?]+$/, "").replace(/^[("'[]+/, "");
+    const add = (span) => {
+      const clean = tidy(span);
+      if (clean === "") return;
+      const hash = hashOptionHypothesis(clean);
+      if (!found.has(hash)) found.set(hash, clean);
+    };
+    for (const quoted of line.matchAll(/`([^`]+)`/g)) add(quoted[1]);
+    const words = line.replaceAll("`", " ").split(/\s+/).filter(Boolean);
+    add(words.join(" "));
+    for (let start = 0; start < words.length; start += 1) {
+      const tool = words[start].replace(/^[("'[]+/, "").split("/").at(-1);
+      if (!SPAN_TOOL.test(tool)) continue;
+      for (let length = 1; length <= MAX_SPAN_WORDS && start + length <= words.length; length += 1) {
+        const next = words[start + length];
+        if (next !== undefined && next.startsWith("-") && next !== "-") continue;
+        const run = [tool, ...words.slice(start + 1, start + length)];
+        if (next !== undefined && endsOnOpenFlag(run)) continue;
+        add(run.join(" "));
+      }
+    }
+    return found;
+  });
+}
+
+function lineTokenHashes(text) {
+  const line = String(text ?? "");
+  return remember(LINE_TOKEN_HASHES, line, () => new Set([...nameTokens(line)].map((name) => hashOptionTarget(name))));
+}
+
+function episodeTargetHashes(episode) {
+  if (!EPISODE_TARGET_HASHES.has(episode)) EPISODE_TARGET_HASHES.set(episode, new Set([...episodeNames(episode)].map((name) => hashOptionTarget(name))));
+  return EPISODE_TARGET_HASHES.get(episode);
+}
+
+// The forms of a verb a person writes: delete, deletes, deleted, deleting. Each is a whole
+// word, so "top" is never "topic" and "describe" is never "delete".
+function verbForms(word) {
+  const forms = new Set([word, `${word}s`, `${word}d`, `${word}ed`, `${word}ing`]);
+  if (word.endsWith("e")) forms.add(`${word.slice(0, -1)}ing`);
+  if (word.endsWith("y")) {
+    forms.add(`${word.slice(0, -1)}ied`);
+    forms.add(`${word.slice(0, -1)}ies`);
+  }
+  if (/(?:ch|sh|s|x)$/.test(word)) forms.add(`${word}es`);
+  if (/[^aeiou][aeiou][^aeiouwxy]$/.test(word)) {
+    forms.add(`${word}${word.at(-1)}ed`);
+    forms.add(`${word}${word.at(-1)}ing`);
+  }
+  return forms;
+}
+
+function namesVerb(verb, names) {
+  return verb.split(" ").every((word) => {
+    if (word === "rollback" && names.has("rolled") && names.has("back")) return true;
+    for (const form of verbForms(word)) if (names.has(form)) return true;
+    return false;
+  });
+}
+
 // Whether a line of an episode is about this option: it quotes the option whole, or it
-// names both what the option does and the resource it pointed at.
-function aboutOption(candidate, text, { byName = true } = {}) {
+// names both what the option does and the resource it pointed at. For a hashed candidate
+// the answer may carry `span`, the stretch of the line whose hash is the option's.
+function aboutOption(candidate, text, { byName = true, ref = false } = {}) {
+  if (typeof candidate.hypothesis_sha256 === "string") {
+    const span = lineHypotheses(text).get(candidate.hypothesis_sha256);
+    if (span !== undefined) return { matched: true, span };
+    const verb = typeof candidate.verb === "string" ? candidate.verb : "";
+    // A GitOps ref is "Kind/name" alone: it is the option when the option's action on it has the same hash.
+    const bare = String(text ?? "").trim();
+    if (ref && verb && /^[A-Za-z][A-Za-z0-9]*\/[A-Za-z0-9][A-Za-z0-9._-]*$/.test(bare) && hashOptionHypothesis(`gitops ${verb} ${bare}`) === candidate.hypothesis_sha256) return { matched: true };
+    if (!byName || !candidate.target_sha256 || !verb || verb === "tool") return false;
+    return lineTokenHashes(text).has(candidate.target_sha256) && namesVerb(verb, nameTokens(text)) ? { matched: true } : false;
+  }
   const run = matchWords(candidate.hypothesis);
   const words = matchWords(text);
   if (run.length > 0 && (run.length >= 2 ? holdsRun(words, run) : words.length === 1 && words[0] === run[0])) return true;
@@ -852,14 +953,17 @@ function aboutOption(candidate, text, { byName = true } = {}) {
 }
 
 // The resources an episode names: each of its resources and the resource of each finding
-// key ("resource|kind|cause"), whole and by segment, so "Pod/lab-broker-0" names lab-broker-0.
+// key ("resource|kind|cause"), whole and without the kind in front, so "Pod/lab-broker-0"
+// names lab-broker-0. It does not name "pod": a kind is not a resource.
 function episodeNames(episode) {
   const names = new Set();
   const add = (value) => {
     const text = String(value ?? "").toLowerCase().trim();
     if (!text) return;
     names.add(text);
-    for (const segment of text.split("/")) if (segment) names.add(segment);
+    if (!text.includes("/")) return;
+    const parts = text.split("/");
+    for (const name of [parts.slice(1).join("/"), parts.at(-1)]) if (name) names.add(name);
   };
   for (const resource of episode.resources ?? []) add(resource);
   for (const key of episode.finding_keys ?? []) add(String(key).split("|")[0]);
@@ -869,26 +973,38 @@ function episodeNames(episode) {
 // The target key. An option that pointed at a resource agrees only when the episode names
 // that resource, or the line that matched does. broker-2 never agrees with a broker-0 episode.
 function targetAgrees(candidate, episode, text) {
+  if (typeof candidate.target_sha256 === "string") {
+    return episodeTargetHashes(episode).has(candidate.target_sha256) || lineTokenHashes(text).has(candidate.target_sha256);
+  }
   const resource = candidate.target?.resource?.toLowerCase() ?? "";
   if (!resource) return true;
   return episodeNames(episode).has(resource) || nameTokens(text).has(resource);
 }
 
-// "ruled_out", "resolved" or "" for one option against one episode it is linked to.
+// One option against one episode it is linked to: { outcome: "ruled_out" | "resolved" }, or
+// null. A ruled-out answer also carries the line that said so and, for a hashed candidate
+// whose hash a stretch of that line has, that stretch as `command`.
 function episodeOutcome(candidate, episode) {
   for (const line of episode.ruled_out ?? []) {
-    if (aboutOption(candidate, line) && targetAgrees(candidate, episode, line)) return "ruled_out";
+    const about = aboutOption(candidate, line);
+    if (about && targetAgrees(candidate, episode, line)) return { outcome: "ruled_out", line, command: typeof about.span === "string" ? about.span : "" };
   }
-  if (!episode.resolved_at) return "";
-  for (const line of [...(episode.gitops_refs ?? []), ...(episode.verified_checks ?? [])]) {
-    if (aboutOption(candidate, line) && targetAgrees(candidate, episode, line)) return "resolved";
+  if (!episode.resolved_at) return null;
+  for (const line of episode.gitops_refs ?? []) {
+    if (aboutOption(candidate, line, { ref: true }) && targetAgrees(candidate, episode, line)) return { outcome: "resolved" };
+  }
+  for (const line of episode.verified_checks ?? []) {
+    if (aboutOption(candidate, line) && targetAgrees(candidate, episode, line)) return { outcome: "resolved" };
   }
   // A cause is prose about what went wrong. Only the option quoted whole counts there.
-  if (aboutOption(candidate, episode.root_cause, { byName: false }) && targetAgrees(candidate, episode, episode.root_cause)) return "resolved";
+  if (aboutOption(candidate, episode.root_cause, { byName: false }) && targetAgrees(candidate, episode, episode.root_cause)) return { outcome: "resolved" };
   // A decision both name, when the option pointed at a resource the episode names.
   const shared = (candidate.decision_ids ?? []).some((id) => (episode.decision_ids ?? []).includes(id));
-  if (shared && candidate.target?.resource && episodeNames(episode).has(candidate.target.resource.toLowerCase())) return "resolved";
-  return "";
+  const named = typeof candidate.target_sha256 === "string"
+    ? episodeTargetHashes(episode).has(candidate.target_sha256)
+    : Boolean(candidate.target?.resource) && episodeNames(episode).has(candidate.target.resource.toLowerCase());
+  if (shared && named) return { outcome: "resolved" };
+  return null;
 }
 
 const CORRELATED = new WeakMap();
@@ -901,7 +1017,7 @@ function correlateOptionEvals(sources) {
   const episodes = (sources.incidents ?? []).filter((episode) => episode && episode.environment === sources.env);
   const refusals = [];
   for (const row of sources.audit ?? []) {
-    if (REFUSED_WORDS.includes(row.final_verdict) && row.correlation_id) refusals.push({ id: row.correlation_id, at: Date.parse(row.at) });
+    if (REFUSED_WORDS.includes(row.final_verdict) && row.correlation_id) refusals.push({ id: row.correlation_id, at: Date.parse(row.at ?? row.timestamp) });
   }
   for (const row of sources.traces ?? []) {
     const refused = row.kind === "verifier-block" || (row.kind === "verifier-repair" && (row.outcome === "fail-closed" || row.outcome === "withdrawn"));
@@ -942,7 +1058,7 @@ function correlateOptionEvals(sources) {
     const perEpisode = new Map(linked.map((episode) => [episode.id, 0]));
     let matched = 0;
     for (const candidate of scored) {
-      const found = linked.map((episode) => ({ episode, outcome: episodeOutcome(candidate, episode) })).filter((item) => item.outcome);
+      const found = linked.map((episode) => ({ episode, ...(episodeOutcome(candidate, episode) ?? {}) })).filter((item) => item.outcome);
       const words = new Set(found.map((item) => item.outcome));
       // Two episodes that disagree label nothing: neither word wins.
       if (words.size !== 1) continue;
@@ -959,7 +1075,7 @@ function correlateOptionEvals(sources) {
         if (high && outcome === "ruled_out") counts.overconfident += 1;
         perEpisode.set(item.episode.id, perEpisode.get(item.episode.id) + 1);
       }
-      if (high && outcome === "ruled_out") overconfident.push({ episode: found[0].episode, candidate, backend: summary.backend });
+      if (high && outcome === "ruled_out") overconfident.push({ episode: found[0].episode, candidate, backend: summary.backend, matchedLine: found[0].line ?? "", matchedCommand: found[0].command ?? "" });
     }
     bucket.outcomes.matched += matched;
     bucket.outcomes.unknown += total - matched;
@@ -1020,6 +1136,27 @@ function checkedTarget(value) {
   return target;
 }
 
+// The target of a hashed candidate, in words: the kind it carries, and the resource name of
+// the episode (its resources, its finding keys, the line that matched) whose hash is the
+// candidate's. With no such name, no resource is given.
+function recoveredTarget(candidate, episode, line) {
+  let resource = "";
+  if (typeof candidate.target_sha256 === "string") {
+    const names = [];
+    const add = (value) => {
+      const text = String(value ?? "").trim();
+      if (!text) return;
+      names.push(text);
+      if (text.includes("/")) names.push(text.split("/").slice(1).join("/"), text.split("/").at(-1));
+    };
+    for (const name of episode.resources ?? []) add(name);
+    for (const key of episode.finding_keys ?? []) add(String(key).split("|")[0]);
+    names.push(...nameTokens(line));
+    resource = names.find((name) => name && hashOptionTarget(name) === candidate.target_sha256) ?? "";
+  }
+  return checkedTarget({ ...(candidate.target_kind ? { kind: candidate.target_kind } : {}), ...(resource ? { resource } : {}) });
+}
+
 // A high Solves % that an episode later ruled out, as a candidate to add to a decision's
 // alternatives_rejected. It names a decision only when one in force is linked to the episode
 // or the option, or is scoped to the same resource of this environment. No id is made up.
@@ -1027,23 +1164,48 @@ function alternativeCandidates(sources) {
   const out = [];
   const seen = new Set();
   const decisions = (sources.decisions ?? []).filter((row) => DECISION_REF.test(String(row.id)));
-  for (const { episode, candidate, backend } of correlateOptionEvals(sources).overconfident) {
-    const target = checkedTarget(candidate.target);
-    const key = `${episode.id}\u0000${alternativeKey(candidate.hypothesis)}\u0000${JSON.stringify(target)}`;
-    if (seen.has(key)) continue;
+  // An option whose own words are known comes first: its plain hypothesis, or the stretch of
+  // the episode's line with its hash. A hashed option matched by verb and resource alone has
+  // only the line to show, and is staged only when nothing else was staged for that line.
+  const found = correlateOptionEvals(sources).overconfident;
+  const worded = (item) => typeof item.candidate.hypothesis_sha256 !== "string" || item.matchedCommand !== "";
+  const lines = new Set();
+  for (const { episode, candidate, backend, matchedLine, matchedCommand } of [...found.filter(worded), ...found.filter((item) => !worded(item))]) {
+    const hashed = typeof candidate.hypothesis_sha256 === "string";
+    // A hashed candidate has no words of its own. What is shown is the episode's: the stretch
+    // of its ruled-out line whose hash is the option's, or else that line.
+    const words = hashed ? (matchedCommand || oneLine(matchedLine, 160)) : candidate.hypothesis;
+    if (!words) continue;
+    const lineKey = `${episode.id}\u0000${alternativeKey(matchedLine)}`;
+    if (hashed && !matchedCommand && lines.has(lineKey)) continue;
+    lines.add(lineKey);
+    const quoted = shown(words);
+    const target = hashed ? recoveredTarget(candidate, episode, matchedLine) : checkedTarget(candidate.target);
+    const key = hashed
+      ? `${episode.id}\u0000${candidate.hypothesis_sha256}\u0000${candidate.target_sha256 ?? ""}`
+      : `${episode.id}\u0000${alternativeKey(candidate.hypothesis)}\u0000${JSON.stringify(target)}`;
+    // The same option of the same incident is one item, whether its row was hashed or not.
+    const optionHash = hashed ? candidate.hypothesis_sha256 : hashOptionHypothesis(candidate.hypothesis);
+    const targetHash = hashed ? (candidate.target_sha256 ?? "") : (target.resource ? hashOptionTarget(target.resource) : "");
+    const once = `${episode.id}\u0000${optionHash}\u0000${targetHash}`;
+    if (seen.has(key) || seen.has(once)) continue;
     seen.add(key);
+    seen.add(once);
     // Already written down: a decision in force lists this option for this incident, whatever
-    // score and backend the line it was written with names.
-    const written = alternativeKey(`${shown(candidate.hypothesis)} [${episode.id}]`);
+    // score and backend the line it was written with names, in these words or in words with
+    // the same hash.
+    const written = alternativeKey(`${quoted} [${episode.id}]`);
+    const marker = ` [${episode.id.toLowerCase()}]`;
     const recorded = decisions.some((row) => (row.alternatives_rejected ?? []).some((item) => {
       const text = alternativeKey(item);
-      return text === written || text.startsWith(`${written} `);
+      if (text === written || text.startsWith(`${written} `)) return true;
+      const cut = text.indexOf(marker);
+      return cut > 0 && hashOptionHypothesis(text.slice(0, cut)) === optionHash;
     }));
     if (recorded) continue;
     const linkedIds = [...(episode.decision_ids ?? []), ...(candidate.decision_ids ?? [])];
     const decision = decisions.find((row) => linkedIds.includes(row.id))
       ?? (target.resource ? decisions.find((row) => row.environment === sources.env && row.scope?.resource === target.resource) : undefined);
-    const quoted = shown(candidate.hypothesis);
     const alternative = `${quoted} [${episode.id}] was scored Solves ${candidate.solves_pct}% by ${backend} and was later ruled out.`;
     const summary = decision
       ? `Option ${quoted} was scored Solves ${candidate.solves_pct}% by ${backend} on ${sources.env} and was later ruled out in [${episode.id}]. Applying this adds it to the rejected alternatives of [${decision.id}], as a row that supersedes it.`

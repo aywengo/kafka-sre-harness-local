@@ -121,6 +121,8 @@ const SCORE_BUDGET_MS = 12000;
 // The score that was shown with the question, for the option-eval record that
 // is written after the answer. null when nothing was scored in time.
 let shownScore = null;
+// What that score was about, a command or a tool call. The record keeps hashes of it.
+let shownOption = null;
 
 // The memory folder the scorer reads decisions and episodes from, and where the
 // option-eval action row goes. null when the audit records were pointed outside
@@ -155,6 +157,8 @@ async function scoreContext(decision) {
 
 async function scoreLines(event, decision) {
   let timer;
+  shownScore = null;
+  shownOption = null;
   try {
     const work = (async () => {
       const [{ loadOptionEvalConfig, resolveOptionScorerOptions }, { formatAskOptionScore, scoreAskOption }] = await Promise.all([
@@ -180,7 +184,8 @@ async function scoreLines(event, decision) {
         await scoreContext(decision),
         memoryDir ? { ...scorer, memoryDir, now: new Date() } : scorer,
       );
-      return { lines: `\n\n${formatAskOptionScore(score)}`, score };
+      const shown = isMcp ? { kind: "mcp-tool", toolName, input: event.tool_input } : { kind: "command", command: event.tool_input?.command };
+      return { lines: `\n\n${formatAskOptionScore(score)}`, score, shown };
     })();
     // A late answer is dropped, and its failure with it.
     work.catch(() => undefined);
@@ -190,6 +195,7 @@ async function scoreLines(event, decision) {
     const done = await Promise.race([work, late]);
     if (!done || typeof done.lines !== "string") return "";
     shownScore = done.score;
+    shownOption = done.shown ?? null;
     return done.lines;
   } catch {
     return "";
@@ -221,8 +227,9 @@ async function writeOptionEval(event, audited) {
       environment: traces.traceEnvironment(audited.gated?.decision?.environment),
       gateAction: "ask",
       optionEval: optionEvalFields({
-        entries: [{ score: shownScore, selectable: shownScore.hardBlocked !== true }],
+        entries: [{ ...(shownOption ? { option: shownOption } : {}), score: shownScore, selectable: shownScore.hardBlocked !== true }],
         operator: "shown",
+        hashCandidates: true,
       }),
       now: new Date(),
     });

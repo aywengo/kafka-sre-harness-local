@@ -623,7 +623,16 @@ export async function evaluateAskOptions(request, runtime = {}) {
     const options = ranked.map((entry) => {
       const check = checks[entry.index];
       const blocked = check.refused || entry.score.hardBlocked === true;
-      return {
+      const raw = asked.options[entry.index];
+      // What was checked, for the option-eval record alone, which keeps only hashes of it
+      // (src/option-eval-trace.mjs). It is not enumerable: the card, the JSON and any copy
+      // or dump of an entry are what they were, and none of them holds it.
+      const option = {
+        ...(raw.command !== undefined ? { command: raw.command } : {}),
+        ...(raw.manifest_yaml !== undefined ? { manifest_yaml: raw.manifest_yaml } : {}),
+        ...(raw.tool !== undefined ? { tool: raw.tool } : {}),
+      };
+      return Object.defineProperty({
         rank: entry.rank,
         index: entry.index,
         label: check.label,
@@ -638,7 +647,7 @@ export async function evaluateAskOptions(request, runtime = {}) {
         selectable: !blocked,
         shows: blocked ? "" : oneLine(check.shows, 300),
         score: entry.score,
-      };
+      }, "option", { value: option, enumerable: false });
     });
     return {
       ok: true,
