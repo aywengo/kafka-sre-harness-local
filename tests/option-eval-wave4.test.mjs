@@ -3869,3 +3869,94 @@ test("a quoted kind is decoded before it is judged: a Pod written with escapes k
     for (const leak of ["u0065", "x65", "cret", "\"db\""]) assert.equal(besideLines.text.includes(leak), false, `${leak} (${mode})`);
   }
 });
+
+test("a key given twice in JSON hides nothing: every key and string of the text is judged before the last value replaces the first, and two clean values keep the candidate", async () => {
+  const APPLY = "mcp__kubernetes__resources_apply";
+  const asText = (manifest) => ({ toolName: APPLY, input: { manifest } });
+  const native = { toolName: APPLY, input: { manifest: { apiVersion: "v1", kind: "Pod", metadata: { name: "orders" } } } };
+  // JSON.parse keeps the last value of a key given twice, and YAML does not read such a text at all.
+  const kept = {
+    "an escaped Pod after a key given twice": "{\"a\":1,\"a\":2,\"kind\":\"P\\u006fd\"}",
+    "two manifests under one key, both allowed": "{\"manifest\":\"kind: P\\u006fd\",\"manifest\":\"kind: KafkaTopic\"}",
+    "two objects under one key, both allowed": "{\"a\":{\"kind\":\"Pod\"},\"a\":{\"kind\":\"KafkaTopic\"}}",
+    "two commands under one key, both clean": "{\"cmd\":\"kubectl get pods -n kafka\",\"cmd\":\"kubectl get pods\"}",
+  };
+  const refused = {
+    "an escaped Secret in the first of two values": "{\"manifest\":\"kind: S\\u0065cret\",\"manifest\":\"kind: Pod\"}",
+    "an escaped Secret manifest in the first of two values":
+      "{\"manifest\":\"apiVersion: v1\\nkind: S\\u0065cret\\nmetadata:\\n  name: db\\n\",\"manifest\":\"apiVersion: v1\\nkind: Pod\\nmetadata:\\n  name: orders\\n\"}",
+    "a Secret object in the first of two values": "{\"a\":{\"kind\":\"Secret\"},\"a\":{\"kind\":\"Pod\"}}",
+    "a list for a kind in the first of two values": "{\"a\":{\"kind\":[\"Secret\"]},\"a\":{\"kind\":\"Pod\"}}",
+    "a quoted credential flag in the first of two values": "{\"cmd\":\"kubectl get pods \\\"--token\\\" x\",\"cmd\":\"kubectl get pods\"}",
+    // The same, with the escape where the search of the text cannot follow it.
+    "an escaped credential flag in the first of two values": "{\"cmd\":\"kubectl get pods --t\\u006fken x\",\"cmd\":\"kubectl get pods\"}",
+    "an escaped Secret in the first of three values": "{\"m\":\"kind: S\\u0065cret\",\"m\":\"kind: Pod\",\"m\":\"kind: Pod\"}",
+    "an escaped Secret in the second of three values": "{\"m\":\"kind: Pod\",\"m\":\"kind: S\\u0065cret\",\"m\":\"kind: Pod\"}",
+    "an escaped Secret in a value given twice, in a list": "[{\"m\":\"kind: S\\u0065cret\",\"m\":\"kind: Pod\"}]",
+    "an escaped Secret in JSON in the first of two values": `{"m":${JSON.stringify("{\"kind\":\"S\\u0065cret\"}")},"m":"kind: Pod"}`,
+    "a kind that is no word, replaced by a Pod": "{\"k\\u0069nd\":null,\"kind\":\"Pod\"}",
+    "an escaped credential key, replaced by a plain one": "{\"a\":{\"p\\u0061ssword\":\"x\"},\"a\":{\"name\":\"orders\"}}",
+    // A kind on another line than its key, where the search of the text line by line does not join them.
+    "a Secret on the line after its key, replaced by a Pod": "{\"kind\"\n:\n\"Secret\",\"kind\":\"Pod\"}",
+    "an escaped Secret on the line after its key, replaced by a Pod": "{\"kind\"\n:\n\"S\\u0065cret\",\"kind\":\"Pod\"}",
+    "a list on the line after a kind key, replaced by a Pod": "{\"kind\"\n:\n[\"Secret\"],\"kind\":\"Pod\"}",
+    "null on the line after a kind key, replaced by a Pod": "{\"kind\"\n:\nnull,\"kind\":\"Pod\"}",
+    // A credential in two strings: the scrubber is given all the strings together, as it is for a list that is an object.
+    "a bearer credential in two strings of a value given twice": "{\"a\":[\"Bearer\",\"abcdefghijklmnopqrstuvwxyz012345\"],\"a\":1}",
+    "a bearer credential in two strings of a list": "[\"Bearer\",\"abcdefghijklmnopqrstuvwxyz012345\"]",
+  };
+  kept["a Pod on the line after its key, given twice"] = "{\"kind\"\n:\n\"Pod\",\"kind\":\"Pod\"}";
+  kept["a list of plain words"] = "[\"the bearer\",\"of this note is here\"]";
+  // Arrays inside arrays are read as deep as an argument object is: 17 deep is kept and 18 is not.
+  const nested = (deep) => `${"[".repeat(deep)}"x"${"]".repeat(deep)}`;
+  kept["arrays 17 deep"] = nested(17);
+  refused["arrays 18 deep"] = nested(18);
+  assert.equal(describeOption({ toolName: APPLY, input: { manifest: ["Bearer", "abcdefghijklmnopqrstuvwxyz012345"] } }), null);
+  for (const [name, manifest] of Object.entries(kept)) assert.equal(describeOption(asText(manifest))?.hypothesis, `tool ${APPLY}`, name);
+  for (const [name, manifest] of Object.entries(refused)) assert.equal(describeOption(asText(manifest)), null, name);
+  assert.equal(describeOption(native).hypothesis, `tool ${APPLY}`);
+  for (const [name, manifest] of Object.entries(kept)) assert.notEqual(describeOption({ tool: { name: APPLY, arguments: { resources: [manifest] } } }), null, name);
+  for (const [name, manifest] of Object.entries(refused)) assert.equal(describeOption({ tool: { name: APPLY, arguments: { resources: [manifest] } } }), null, name);
+
+  for (const hashed of [false, true]) {
+    const mode = hashed ? "hashed" : "plain text";
+    const fieldsOf = (options) => optionEvalFields({ entries: options.map((option) => ({ label: PROSE, selectable: true, option, score: liveScore(80) })), operator: "shown", hashCandidates: hashed });
+    const [want] = fieldsOf([native]).candidates;
+    assert.equal(typeof (hashed ? want.hypothesis_sha256 : want.hypothesis), "string", mode);
+    const sameAs = (item) => (hashed ? item.hypothesis_sha256 === want.hypothesis_sha256 && item.verb === want.verb : item.hypothesis === want.hypothesis && item.verb === want.verb);
+    const keptDir = path.join(await tempDir(`twice-kept-${hashed ? "hashed" : "plain"}`), "memory");
+    for (const [index, manifest] of Object.values(kept).entries()) {
+      const fields = fieldsOf([asText(manifest)]);
+      assert.deepEqual([fields.option_count, fields.candidates.length, sameAs(fields.candidates[0])], [1, 1, true], `${Object.keys(kept)[index]} (${mode})`);
+      assert.deepEqual(await evaluation(keptDir, fields, { when: `2026-12-09T10:${String(index).padStart(2, "0")}:00Z`, incidentId: INCIDENT }), { trace: true, action: true });
+    }
+    const keptLines = await optionEvalLines(keptDir);
+    assert.deepEqual([keptLines.traces.length, keptLines.actions.length], [Object.keys(kept).length, Object.keys(kept).length], mode);
+    for (const row of [...keptLines.traces, ...keptLines.actions]) assert.deepEqual([row.option_eval.candidates.length, sameAs(row.option_eval.candidates[0])], [1, true], mode);
+    assert.equal(keptLines.text.includes("hypothesis_sha256"), hashed, mode);
+    for (const leak of ["u006f", "KafkaTopic", "manifest", "get pods"]) assert.equal(keptLines.text.includes(leak), false, `${leak} (${mode})`);
+
+    const refusedDir = path.join(await tempDir(`twice-refused-${hashed ? "hashed" : "plain"}`), "memory");
+    const besideDir = path.join(await tempDir(`twice-beside-${hashed ? "hashed" : "plain"}`), "memory");
+    const dirty = Object.values(refused).map(asText);
+    let rows = 0;
+    for (let from = 0; from < dirty.length; from += MAX_ASK_OPTIONS - 1, rows += 1) {
+      const some = dirty.slice(from, from + MAX_ASK_OPTIONS - 1);
+      const when = `2026-12-09T11:${String(rows).padStart(2, "0")}:00Z`;
+      const alone = fieldsOf(some);
+      assert.deepEqual([alone.option_count, Object.hasOwn(alone, "candidates")], [some.length, false], mode);
+      assert.deepEqual(await evaluation(refusedDir, alone, { when, incidentId: INCIDENT }), { trace: true, action: true });
+      const beside = fieldsOf([some[0], native, ...some.slice(1)]);
+      assert.deepEqual([beside.option_count, beside.candidates], [some.length + 1, [want]], mode);
+      assert.deepEqual(await evaluation(besideDir, beside, { when, incidentId: INCIDENT }), { trace: true, action: true });
+    }
+    const refusedLines = await optionEvalLines(refusedDir);
+    assert.deepEqual([refusedLines.traces.length, refusedLines.actions.length], [rows, rows], mode);
+    for (const row of [...refusedLines.traces, ...refusedLines.actions]) assert.equal(Object.hasOwn(row.option_eval, "candidates"), false, mode);
+    for (const leak of ["candidates", "hypothesis", "u0065", "u006f", "cret", "token", "\"db\"", "get pods", "Bearer", "abcdefghijklmnop", APPLY]) assert.equal(refusedLines.text.includes(leak), false, `${leak} (${mode})`);
+    const besideLines = await optionEvalLines(besideDir);
+    assert.deepEqual([besideLines.traces.length, besideLines.actions.length], [rows, rows], mode);
+    for (const row of [...besideLines.traces, ...besideLines.actions]) assert.deepEqual(row.option_eval.candidates, [want], mode);
+    for (const leak of ["u0065", "cret", "token", "\"db\"", "get pods", "Bearer", "abcdefghijklmnop"]) assert.equal(besideLines.text.includes(leak), false, `${leak} (${mode})`);
+  }
+});

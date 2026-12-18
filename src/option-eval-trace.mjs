@@ -588,7 +588,8 @@ function hypothesisIsClean(text) {
 //
 // What the text holds once it is read is screened again, so a text inside a text is judged as
 // it would be on its own: every key and every scalar of the YAML that was read, and, for
-// JSON that YAML does not read (a key given twice), what JSON.parse makes of it. A manifest
+// JSON, every key and string of the text itself (jsonTextIsClean), before a key given twice
+// loses its first value, and then what JSON.parse makes of it. A manifest
 // written as a string inside JSON inside a string is found that way. `parseDepth` counts the
 // texts inside texts: more than MAX_PARSE_DEPTH of them is refused.
 function toolStringIsClean(text, parseDepth = 0) {
@@ -613,7 +614,7 @@ function toolStringIsClean(text, parseDepth = 0) {
   // escape outside double quotes, so in any other text such a word is refused here.
   if (textHoldsForbiddenKind(text, json)) return false;
   if (docs && !docs.every((doc) => parsedNodeIsClean(doc, text, parseDepth))) return false;
-  if (json && !(dataOnly(parsed, [], { left: MAX_OPTION_NODES }) && toolTextIsClean(parsed, parseDepth + 1))) return false;
+  if (json && !(jsonTextIsClean(text, parseDepth) && dataOnly(parsed, [], { left: MAX_OPTION_NODES }) && toolTextIsClean(parsed, parseDepth + 1))) return false;
   // A text that nothing reads may still hold a text with a kind in it, behind a quote. It is
   // searched again with its escaped quotes taken for quotes, one backslash deep and any
   // number deep. Every other escape stays as it is, for the search to decode.
@@ -623,6 +624,81 @@ function toolStringIsClean(text, parseDepth = 0) {
 }
 
 const MAX_PARSE_DEPTH = 4;
+
+// Where the JSON string that opens at `start` ends, one past its closing quote.
+function jsonStringEnd(text, start) {
+  let at = start + 1;
+  while (at < text.length) {
+    if (text[at] === "\\") at += 2;
+    else if (text[at] === "\"") return at + 1;
+    else at += 1;
+  }
+  return -1;
+}
+
+function afterJsonSpace(text, at) {
+  let next = at;
+  while (next < text.length && (text[next] === " " || text[next] === "\t" || text[next] === "\r" || text[next] === "\n")) next += 1;
+  return next;
+}
+
+// Whether every key and every string of a JSON text is clean, read from the text itself and
+// not from what JSON.parse makes of it. A key given twice keeps only its last value there:
+// in {"manifest":"kind: S\u0065cret","manifest":"kind: Pod"} the Secret is gone before
+// anything is judged. So each string of the text is decoded where it stands and judged as a
+// key or a text of a tool call is, and a `kind` key must be followed by one string that
+// isForbiddenKind lets through, whether a later key replaces it or not. All the strings are
+// given to the scrubber together as well. The text is JSON that JSON.parse has read, so a
+// string followed by a colon is a key and every other string is a value.
+function jsonTextIsClean(text, parseDepth) {
+  const strings = [];
+  let depth = 0;
+  let left = MAX_OPTION_NODES;
+  for (let at = 0; at < text.length;) {
+    const c = text[at];
+    if (c === "{" || c === "[") {
+      depth += 1;
+      left -= 1;
+      // The outermost object or array is at depth 0 for dataOnly, and 1 here.
+      if (depth > MAX_OPTION_DEPTH + 1 || left < 0) return false;
+    } else if (c === "}" || c === "]") depth -= 1;
+    if (c !== "\"") {
+      at += 1;
+      continue;
+    }
+    const end = jsonStringEnd(text, at);
+    left -= 1;
+    if (end < 0 || left < 0) return false;
+    let decoded;
+    try {
+      decoded = JSON.parse(text.slice(at, end));
+    } catch {
+      return false;
+    }
+    if (typeof decoded !== "string") return false;
+    strings.push(decoded);
+    const colon = afterJsonSpace(text, end);
+    if (text[colon] === ":") {
+      if (credentialKey(decoded)) return false;
+      if (decoded.trim().toLowerCase() === "kind") {
+        const valueStart = afterJsonSpace(text, colon + 1);
+        if (text[valueStart] !== "\"") return false;
+        const valueEnd = jsonStringEnd(text, valueStart);
+        if (valueEnd < 0) return false;
+        let word;
+        try {
+          word = JSON.parse(text.slice(valueStart, valueEnd));
+        } catch {
+          return false;
+        }
+        if (isForbiddenKind(word)) return false;
+      }
+    }
+    if (decoded !== text && !toolStringIsClean(decoded, parseDepth + 1)) return false;
+    at = end;
+  }
+  return scrubberLeaves(strings);
+}
 
 // Whether what the parser made of a text is clean: no key of it names a credential, and
 // every key and scalar is a clean text of its own. A scalar that is the whole text it was
