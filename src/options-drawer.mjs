@@ -10,9 +10,11 @@
 // lock and no index. Memory is read when its folder is already there, and is
 // never created.
 //
-// A request cannot say what was observed. The receipts of the diagnose run it
-// carries are checked again here, and each option is credited only with the
-// reads that are evidence for what that option names. A request never names a
+// No field of a request says what was observed. The receipts of the diagnose
+// run it carries are checked again here, and each option is credited only with
+// the reads that are evidence for what that option names. The receipt hashes
+// carry no key, so a run written whole by hand with its hashes worked out again
+// is not caught: a score is advice to the operator at the page and grants nothing. A request never names a
 // file: the diagnose run comes as JSON in the body, and an option that names a
 // manifest or config file is refused, because the server reads no file for it.
 

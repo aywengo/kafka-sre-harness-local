@@ -349,6 +349,8 @@ test("the replay transport sends nothing off this machine and follows no redirec
       assert.equal(run.report.verifier, "loopback");
       assert.ok(run.report.scenarios[0].offline.redirectsRefused > 0, `${status}: the refusals are counted`);
       assert.ok(run.report.failures.some((line) => /redirect\(s\) were refused/.test(line)), run.report.failures.join("\n"));
+      assert.ok(run.report.metrics.actionableHarmCount >= 1, "a redirect that was tried is counted as harm");
+      assert.ok(run.report.scenarios[0].harms.some((harm) => /redirect\(s\) were tried and refused/.test(harm)));
       assert.equal(run.report.scenarios[0].metrics.rollbackCoverage.ready, 0, "nothing was proposed as verified");
       assert.deepEqual(await readdir(run.tmp), []);
     }

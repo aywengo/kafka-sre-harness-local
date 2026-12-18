@@ -3058,7 +3058,10 @@ import childProcess from "node:child_process";
 import { syncBuiltinESMExports } from "node:module";
 import { rm as removeTree, stat as statFile } from "node:fs/promises";
 import { fileURLToPath as fileUrlToPath } from "node:url";
-import { runDiagnose } from "../src/diagnose.mjs";
+import { runDiagnose, verifyDiagnoseEvidence } from "../src/diagnose.mjs";
+import { resolveCluster as resolveClusterFor } from "../src/clusters.mjs";
+import { listEnvironments as listEnvironmentsOf } from "../src/environments.mjs";
+import { boundObservedCollectors, evaluateAskOptions, optionEvidenceTargets } from "../src/ask-options.mjs";
 import { OPTIONS_BODY_KEYS, OPTIONS_DRAWER_SCRIPT, renderOptionsDrawer, validateOptionsBody } from "../src/options-drawer.mjs";
 import { offlineVerifierFetch, recordedRunners } from "../src/replay.mjs";
 import { ASK_OPTIONS_FORBIDDEN_KEYS, BLOCKED_MARK } from "../src/ask-options.mjs";
@@ -3346,6 +3349,15 @@ test("POST /api/options answers only the page itself, and refuses an oversized o
     // Another origin, and a form a cross-site page can send without permission.
     assert.equal((await raw(JSON.stringify(good), { "content-type": "text/plain", origin: "https://evil.example" })).status, 403);
     assert.equal((await raw(JSON.stringify(good), { "content-type": "application/json", origin: "http://127.0.0.1:1" })).status, 403);
+    // A name that was rebound to this machine: the Host is not the dashboard's own.
+    const withHost = (hostHeader) => new Promise((resolve, reject) => {
+      const req = http.request({ host: "127.0.0.1", port, path: "/api/options", method: "POST", headers: { Host: hostHeader, "content-type": "application/json" } }, (res) => { res.resume(); res.on("end", () => resolve(res.statusCode)); });
+      req.on("error", reject);
+      req.end(JSON.stringify(good));
+    });
+    assert.equal(await withHost(`evil.example:${port}`), 403);
+    assert.equal(await withHost("127.0.0.1:9999"), 403);
+    assert.equal(await withHost(`localhost:${port}`), 200);
     // The page's own request is answered.
     const own = await raw(JSON.stringify(good), { "content-type": "application/json", origin: `http://127.0.0.1:${port}` });
     assert.equal(own.status, 200);
@@ -3473,8 +3485,12 @@ test("POST /api/options credits each option only with the reads of a verified di
     assert.deepEqual(payments.observed_collectors, [CFS_COLLECTOR]);
     assert.deepEqual(payments.missing_collectors, [ISR_COLLECTOR]);
     assert.deepEqual(orders.missing_collectors, []);
-    assert.ok(orders.solves_percent >= byLabel(before.body, "Add partitions to topic orders").solves_percent, "a verified run never lowers what orders can claim");
-    assert.ok(payments.solves_percent <= orders.solves_percent, "payments is not credited with a read of orders");
+    // The Solves driver says the same: nothing is missing for orders, and the read of orders is missing for payments.
+    assert.match(orders.solves_driver, /^Every required read-only check was observed\./);
+    assert.match(payments.solves_driver, /^Missing required read-only check\(s\): ksre:collector\/inspect-isr-status\./);
+    for (const label of ["Add partitions to topic orders", "Add partitions to topic payments"]) {
+      assert.match(byLabel(before.body, label).solves_driver, /^Missing required read-only check\(s\): ksre:collector\/inspect-cfs-cpu-throttling, ksre:collector\/inspect-isr-status\./, label);
+    }
 
     // Every option carries what the drawer shows.
     for (const option of after.body.options) {
@@ -3509,12 +3525,20 @@ test("POST /api/options credits each option only with the reads of a verified di
 
     // The run's own list of what it observed is never believed: only its receipts are.
     const padded = await post("/api/options", { ...ask, diagnose: { ...receipt, observedCollectors: [...receipt.observedCollectors, "ksre:collector/inspect-storage-status"] } });
-    if (padded.status === 200) assert.deepEqual(padded.body.observed_collectors.slice().sort(), [CFS_COLLECTOR, ISR_COLLECTOR]);
-    else assert.equal(padded.body.code, "diagnose-refused");
+    assert.equal(padded.status, 200, JSON.stringify(padded.body));
+    assert.deepEqual(padded.body.observed_collectors.slice().sort(), [CFS_COLLECTOR, ISR_COLLECTOR]);
     // A run with its receipts taken out observed nothing, whatever its own list says.
     const stripped = await post("/api/options", { ...ask, diagnose: { ...receipt, receipts: [] } });
-    if (stripped.status === 200) assert.deepEqual(stripped.body.observed_collectors, []);
-    else assert.equal(stripped.body.code, "diagnose-refused");
+    assert.equal(stripped.status, 200, JSON.stringify(stripped.body));
+    assert.deepEqual(stripped.body.observed_collectors, []);
+    for (const option of stripped.body.options) assert.deepEqual(option.observed_collectors, [], option.label);
+    // A run that says its read of orders was a read of payments: the read is worked out again and does not match.
+    const retargeted = structuredClone(receipt);
+    for (const mapped of retargeted.mappedCollectors) if (mapped.collector === ISR_COLLECTOR) mapped.params = { topic: "payments" };
+    const moved = await post("/api/options", { ...ask, diagnose: retargeted });
+    assert.equal(moved.status, 200, JSON.stringify(moved.body));
+    assert.deepEqual(moved.body.observed_collectors, [CFS_COLLECTOR]);
+    assert.deepEqual(byLabel(moved.body, "Add partitions to topic payments").observed_collectors, [CFS_COLLECTOR]);
     // A dry run, a run with a changed receipt and a made-up run are refused, and nothing of them is repeated.
     const changed = structuredClone(receipt);
     changed.receipts[0].receipt.stdout = `${changed.receipts[0].receipt.stdout} `;
@@ -3534,8 +3558,158 @@ test("POST /api/options credits each option only with the reads of a verified di
   });
 });
 
-test("POST /api/options reads memory only when the folder is there, and shows the decision that fences an option", async () => {
+test("a verified read raises the Solves ceiling of the option it is about, and of no other", async () => {
+  const { scenario, receipt } = await optionsFixture();
+  const config = { environments: [scenario.environment] };
+  const scoped = resolveClusterFor(config, "demo");
+  const evidence = verifyDiagnoseEvidence(receipt, { cluster: "demo", namespace: "kafka", environment: scoped });
+  assert.deepEqual(evidence.collectorScopes, [{ collector: CFS_COLLECTOR, params: {} }, { collector: ISR_COLLECTOR, params: { topic: "orders" } }]);
+  const request = { symptom: URP_SYMPTOM, options: [{ label: "orders", manifest_yaml: topicManifest("orders") }, { label: "payments", manifest_yaml: topicManifest("payments") }] };
+  const runtime = {
+    environments: listEnvironmentsOf(config),
+    environmentName: "demo",
+    now: new Date(scenario.now),
+    verifierOptions: { baseUrl: OFFLINE_VERIFIER, fetchImpl: offlineVerifierFetch(scenario), timeoutMs: 3000 },
+    scorerOptions: { enabled: true, backend: "deterministic", timeoutMs: 1000 },
+  };
+  const ceilings = (result) => Object.fromEntries(result.options.map((entry) => [entry.label, entry.score.ceilingPercent]));
+  // Nothing observed: 35 for both.
+  assert.deepEqual(ceilings(await evaluateAskOptions(request, { ...runtime, observedCollectors: [] })), { orders: 35, payments: 35 });
+  // Bound to what each option names: both checks for orders, one of two for payments.
+  const bound = await evaluateAskOptions(request, { ...runtime, observedCollectors: evidence.observedCollectors, observedScopes: evidence.collectorScopes, observedNamespace: evidence.namespace });
+  assert.deepEqual(ceilings(bound), { orders: 100, payments: 68 });
+  // Without the scopes every option of the environment is credited, as the options command does it.
+  const unbound = await evaluateAskOptions(request, { ...runtime, observedCollectors: evidence.observedCollectors });
+  assert.deepEqual(ceilings(unbound), { orders: 100, payments: 100 });
+  // A run of another namespace is evidence for neither.
+  const elsewhere = await evaluateAskOptions(request, { ...runtime, observedCollectors: evidence.observedCollectors, observedScopes: evidence.collectorScopes, observedNamespace: "kafka-two" });
+  assert.deepEqual(ceilings(elsewhere), { orders: 35, payments: 35 });
+});
+
+test("a read of one topic, broker, group or subject counts for an option that names the same one or none, and for no other", () => {
+  const GROUP_COLLECTOR = "ksre:collector/inspect-consumer-group-state";
+  const BROKER_COLLECTOR = "ksre:collector/inspect-broker-health";
+  const SCHEMA_COLLECTOR = "ksre:collector/inspect-schema-compatibility";
+  const scopes = [
+    { collector: CFS_COLLECTOR, params: {} },
+    { collector: ISR_COLLECTOR, params: { topic: "orders" } },
+    { collector: GROUP_COLLECTOR, params: { group_id: "orders-consumer" } },
+    { collector: BROKER_COLLECTOR, params: { broker_id: 1 } },
+    { collector: SCHEMA_COLLECTOR, params: { subject: "orders-value" } },
+  ];
+  const all = scopes.map((scope) => scope.collector);
+  const without = (...ids) => all.filter((id) => !ids.includes(id));
+  const tool = (args) => ({ tool: { name: "kafka_describe", arguments: args } });
+  const command = (text) => ({ command: text });
+  const table = [
+    ["names nothing", command("kubectl --context replay-demo get pods"), all],
+    ["the same namespace", command("kubectl --context replay-demo -n kafka get pods"), all],
+    ["another namespace", command("kubectl --context replay-demo -n kafka-two get pods"), []],
+    ["another namespace, long flag", command("kubectl --context replay-demo --namespace=kafka-two get pods"), []],
+    ["another namespace in a manifest", { manifest_yaml: topicManifest("orders", "kafka-two") }, []],
+    ["another namespace in a tool call", tool({ namespace: "kafka-two" }), []],
+    ["the same topic", command("kafka-topics.sh --bootstrap-server demo:9092 --describe --topic orders"), all],
+    ["another topic", command("kafka-topics.sh --bootstrap-server demo:9092 --describe --topic payments"), without(ISR_COLLECTOR)],
+    ["another topic, one word", command("kafka-topics.sh --bootstrap-server demo:9092 --describe --topic=payments"), without(ISR_COLLECTOR)],
+    ["the same topic in a manifest", { manifest_yaml: topicManifest("orders") }, all],
+    ["another topic in a manifest", { manifest_yaml: topicManifest("payments") }, without(ISR_COLLECTOR)],
+    ["two topics in a manifest, one of them another", { manifest_yaml: `${topicManifest("orders")}---\n${topicManifest("payments")}` }, without(ISR_COLLECTOR)],
+    ["another topic in a tool call", tool({ topic: "payments" }), without(ISR_COLLECTOR)],
+    ["the same group", command("kafka-consumer-groups.sh --bootstrap-server demo:9092 --describe --group orders-consumer"), all],
+    ["another group", command("kafka-consumer-groups.sh --bootstrap-server demo:9092 --describe --group billing-consumer"), without(GROUP_COLLECTOR)],
+    ["a group name in another case is another group", command("kafka-consumer-groups.sh --bootstrap-server demo:9092 --describe --group Orders-Consumer"), without(GROUP_COLLECTOR)],
+    ["another group in a tool call", tool({ group_id: "billing-consumer" }), without(GROUP_COLLECTOR)],
+    ["the same broker", tool({ broker_id: 1 }), all],
+    ["another broker", tool({ broker_id: 2 }), without(BROKER_COLLECTOR)],
+    ["another broker, as text", tool({ brokerId: "2" }), without(BROKER_COLLECTOR)],
+    ["the same subject", tool({ subject: "orders-value" }), all],
+    ["another subject", tool({ subject: "payments-value" }), without(SCHEMA_COLLECTOR)],
+    ["another subject on a command", command("kafka-avro-console-consumer --bootstrap-server demo:9092 --subject payments-value"), without(SCHEMA_COLLECTOR)],
+    ["another topic and another group", tool({ topic: "payments", group: "billing-consumer" }), without(ISR_COLLECTOR, GROUP_COLLECTOR)],
+    ["another of every kind", tool({ topic: "payments", group: "g", broker: 9, subject: "s" }), [CFS_COLLECTOR]],
+  ];
+  for (const [what, option, expected] of table) {
+    assert.deepEqual(boundObservedCollectors(option, scopes, "kafka"), expected, what);
+  }
+  // No namespace of the run, no scopes, and a scope that is not one: nothing.
+  assert.deepEqual(boundObservedCollectors(command("kubectl get pods"), scopes, ""), []);
+  assert.deepEqual(boundObservedCollectors(command("kubectl get pods"), null, "kafka"), []);
+  assert.deepEqual(boundObservedCollectors(command("kubectl get pods"), [null, "x", { collector: 5, params: {} }, { collector: "", params: {} }, { params: {} }], "kafka"), []);
+  // What an option names is read from the option alone.
+  const targets = optionEvidenceTargets(command("kafka-consumer-groups.sh --bootstrap-server demo:9092 --describe --group orders-consumer --topic orders"));
+  assert.deepEqual([[...targets.groups], [...targets.topics], [...targets.brokers], [...targets.subjects]], [["orders-consumer"], ["orders"], [], []]);
+});
+
+test("POST /api/options says when the plan of the symptom is not known, reads no file an option names, and asks no model with noLlm", async () => {
   const { scenario, paths, receipt, server } = await optionsFixture();
+  const ask = { cluster: "demo", symptom: URP_SYMPTOM, options: [{ label: "Add partitions to topic orders", manifest_yaml: topicManifest("orders") }] };
+
+  // The verifier has no plan for the symptom, or is not reached: 503, and nothing is scored.
+  for (const [what, body, fetchImpl] of [
+    ["a symptom with no plan", { ...ask, symptom: "ksre:symptom/consumer-lag-spike" }, server.fetchImpl],
+    ["a verifier that is not reached", ask, async () => { throw new Error(`down ${SENTINEL}`); }],
+  ]) {
+    await withDashboard(paths, { ...server, fetchImpl }, async ({ post }) => {
+      const answer = await post("/api/options", body);
+      assert.equal(answer.status, 503, what);
+      assert.equal(answer.body.ok, false);
+      assert.equal(answer.body.code, "plan-unavailable", what);
+      assert.equal(Object.hasOwn(answer.body, "options"), false);
+      assert.equal(JSON.stringify(answer.body).includes(SENTINEL), false);
+    });
+  }
+
+  // An option that names a file: the file is never opened, so nothing of it reaches the verifier or the answer.
+  const secret = path.join(await mkdtemp(path.join(tmpdir(), "kafka-sre-dash-options-file-")), "manifest.yaml");
+  await writeFile(secret, `apiVersion: kafka.strimzi.io/v1\nkind: KafkaTopic\nmetadata:\n  name: ${SENTINEL}\n  namespace: kafka\n`, "utf8");
+  const sent = [];
+  const inner = offlineVerifierFetch(scenario);
+  const recording = async (url, init) => {
+    sent.push(`${String(url)} ${String(init?.body ?? "")}`);
+    return inner(url, init);
+  };
+  await withDashboard(paths, { ...server, fetchImpl: recording }, async ({ post }) => {
+    const withFile = await post("/api/options", { ...ask, diagnose: receipt, noLlm: true, options: [...ask.options, { label: "Apply a file", command: `kubectl --context replay-demo -n kafka apply -f ${secret}` }] });
+    assert.equal(withFile.status, 200, JSON.stringify(withFile.body));
+    const applied = byLabel(withFile.body, "Apply a file");
+    assert.equal(applied.blocked, true);
+    assert.equal(applied.selectable, false);
+    assert.equal(applied.shows, "");
+    assert.deepEqual([applied.risk_percent, applied.solves_percent], [100, 0]);
+    assert.ok(sent.length > 0, "the verifier was asked");
+    assert.equal(sent.some((text) => text.includes(SENTINEL)), false, "nothing of the file was sent to the verifier");
+    assert.equal(JSON.stringify(withFile.body).includes(SENTINEL), false, "nothing of the file is in the answer");
+    // Every request went to the verifier the environment names, and to nothing else.
+    for (const text of sent) assert.ok(text.startsWith(`${OFFLINE_VERIFIER}/`), text.slice(0, 60));
+  });
+
+  // A model scorer is configured. With noLlm it is never asked, and without it the request goes to that model only.
+  await writeFile(path.join(path.dirname(paths.configPath), "option-eval.json"), JSON.stringify({ enabled: true, backend: "local-logprobs", baseUrl: "http://127.0.0.1:9/v1", model: "stub" }), "utf8");
+  const asked = [];
+  const counting = async (url, init) => {
+    asked.push(String(url));
+    if (String(url).startsWith(`${OFFLINE_VERIFIER}/v1/chat`) || String(url).includes("/completions")) throw new Error("the model is down");
+    return inner(url, init);
+  };
+  await withDashboard(paths, { ...server, fetchImpl: counting }, async ({ post }) => {
+    const rules = await post("/api/options", { ...ask, noLlm: true });
+    assert.equal(rules.status, 200, JSON.stringify(rules.body));
+    assert.equal(rules.body.backend, "deterministic");
+    assert.equal(asked.some((url) => url.includes("/completions")), false, "no model was asked with noLlm");
+    asked.length = 0;
+    const model = await post("/api/options", ask);
+    assert.equal(model.status, 200, JSON.stringify(model.body));
+    assert.equal(model.body.backend, "local-logprobs");
+    assert.ok(asked.some((url) => url.includes("/completions")), "the configured model was asked");
+    for (const url of asked) assert.ok(url.startsWith("http://127.0.0.1:9/"), url);
+    // The model did not answer, so the numbers are the ones the rules give.
+    assert.equal(model.body.options[0].solves_percent, rules.body.options[0].solves_percent);
+    assert.equal(model.body.options[0].risk_percent, rules.body.options[0].risk_percent);
+  });
+});
+
+test("POST /api/options reads memory only when the folder is there, and shows the decision that fences an option", async () => {
+  const { scenario, root, paths, receipt, server } = await optionsFixture();
   const ask = { cluster: "demo", symptom: URP_SYMPTOM, diagnose: receipt, options: [{ label: "Add partitions to topic orders", manifest_yaml: topicManifest("orders") }] };
   await withDashboard(paths, server, async ({ post }) => {
     const bare = await post("/api/options", ask);
@@ -3545,12 +3719,21 @@ test("POST /api/options reads memory only when the folder is there, and shows th
 
     await mkdir(paths.memoryPath, { recursive: true });
     await writeFile(path.join(paths.memoryPath, "decisions.jsonl"), `${scenario.initialMemory.decisions.map((row) => JSON.stringify(row)).join("\n")}\n`, "utf8");
+    // Folders that are already there, with files in them: none is touched.
+    await mkdir(path.join(root, ".state"), { recursive: true });
+    await writeFile(path.join(root, ".state", "schedules.json"), "{}", "utf8");
+    await mkdir(path.join(paths.memoryPath, "actions", "2026-12"), { recursive: true });
+    await writeFile(path.join(paths.memoryPath, "actions", "2026-12", "log.jsonl"), "", "utf8");
+    await writeFile(path.join(paths.outboxPath, "demo.md"), "# report\n", "utf8");
+    const before = await treeOf(root);
     const fenced = await post("/api/options", ask);
+    assert.deepEqual(await treeOf(root), before, "memory, the outbox and .state are as they were: the same files, sizes and times");
     assert.equal(fenced.status, 200, JSON.stringify(fenced.body));
     assert.deepEqual(fenced.body.options[0].decision_ids, ["DEC-2026-014"]);
     assert.ok(fenced.body.options[0].risk_percent >= 65);
     assert.ok(fenced.body.options[0].solves_percent <= 15);
-    assert.deepEqual(await readdirFile(paths.memoryPath), ["decisions.jsonl"], "nothing was added to memory");
+    assert.deepEqual((await readdirFile(paths.memoryPath)).sort(), ["actions", "decisions.jsonl"], "nothing was added to memory");
+    assert.equal(await readFileRaw(path.join(paths.memoryPath, "actions", "2026-12", "log.jsonl"), "utf8"), "", "no action row was written");
   });
 });
 

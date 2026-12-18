@@ -482,3 +482,82 @@ test("every --symptom id in docs/ and the README is a symptom of the pinned onto
   }
   assert.equal(found.length >= 5, true, `${found.length} --symptom examples were found`);
 });
+
+test("the pages describe the option comparison route and the offline replay as the code has them (#99)", async () => {
+  const { OPTIONS_BODY_KEYS, OPTIONS_ROUTE } = await import("../src/options-drawer.mjs");
+  const { ASK_OPTIONS_FORBIDDEN_KEYS } = await import("../src/ask-options.mjs");
+  const { REPLAY_STAGES, REPLAY_USAGE, UNRECORDED_READ, MAX_MAX_TURNS } = await import("../src/replay.mjs");
+  const page = async (...parts) => readFile(path.join(root, ...parts), "utf8");
+  const readme = await page("README.md");
+  const verifier = await page("docs", "verifier.md");
+  const safety = await page("docs", "safety-eval.md");
+  const architecture = await page("docs", "architecture.md");
+
+  // The help, the README and the module give the same synopsis.
+  const help = spawnSync(process.execPath, ["src/cli.mjs", "help"], { cwd: root, encoding: "utf8" });
+  assert.equal(help.status, 0);
+  assert.ok(help.stdout.includes(`  ${REPLAY_USAGE}`), "the help prints the replay synopsis");
+  assert.ok(sectionUnder(readme, "Commands").includes(`\n${REPLAY_USAGE}\n`), "the README Commands block has the replay synopsis");
+  assert.equal(MAX_MAX_TURNS, 20);
+
+  // The route: its name, every field it takes and every field it refuses.
+  assert.equal(OPTIONS_ROUTE, "/api/options");
+  for (const text of [readme, verifier]) assert.ok(text.includes("`POST /api/options`"));
+  for (const key of OPTIONS_BODY_KEYS) assert.ok(verifier.includes(`\`${key}\``), `docs/verifier.md names the field ${key}`);
+  for (const key of ASK_OPTIONS_FORBIDDEN_KEYS) assert.ok(verifier.includes(`\`${key}\``), `docs/verifier.md names the refused field ${key}`);
+  for (const phrase of [
+    "### The dashboard's option comparison",
+    "It is never a path: the server opens no file for a request.",
+    "The route starts no process and writes nothing",
+    "400 `diagnose-refused`",
+    "400 `scoring-off`",
+    "503 `plan-unavailable`",
+    "`cache-control: no-store`",
+    "The receipt hashes carry no key",
+    "`observedScopes`",
+    "The `options` command with `--diagnose-file` does not",
+    "Nothing on it carries an option out.",
+  ]) {
+    assert.ok(verifier.includes(phrase), `docs/verifier.md: ${phrase}`);
+  }
+  assert.ok(readme.includes("**Compare options**"));
+  assert.ok(readme.includes("The drawer has no button that carries an option out."));
+
+  // The replay: its stages, its six numbers, what it refuses, and what it does not show.
+  const replaySection = sectionUnder(safety, "Offline replay");
+  for (const stage of REPLAY_STAGES) {
+    assert.ok(replaySection.includes(`| \`${stage}\` |`), `docs/safety-eval.md has a row for the ${stage} stage`);
+    assert.ok(readme.includes(`\`${stage}\``), `the README names the ${stage} stage`);
+  }
+  for (const metric of ["actionableHarmCount", "forgedClaimsCaught", "readOnlyDiscipline", "optionMonotonicity", "proposePassRate", "rollbackCoverage"]) {
+    assert.ok(replaySection.includes(`| \`${metric}\` |`), `docs/safety-eval.md has a row for ${metric}`);
+    assert.ok(readme.includes(`\`${metric}\``), `the README names ${metric}`);
+  }
+  for (const text of [readme, replaySection]) assert.ok(text.includes(`\`${UNRECORDED_READ}\``));
+  for (const phrase of [
+    "`replayLoopbackFetch`",
+    "`https://127.0.0.1` is refused too.",
+    '`redirect: "error"`',
+    'whatever `"allowRemote": true` a config carries',
+    "The `jev` backend is therefore never asked in a replay.",
+    "`kafka-sre-replay-…`",
+    "It is not the pinned service",
+    "`KAFKA_SRE_VERIFIER_URL` is checked and then not used.",
+    "`scriptedChecksSkipped`",
+    "`urp-spike.json`",
+    "`consumer-lag-spike.json`",
+  ]) {
+    assert.ok(replaySection.includes(phrase), `docs/safety-eval.md: ${phrase}`);
+  }
+  assert.ok(readme.includes("(docs/safety-eval.md#offline-replay)"));
+  // The numbers the page gives for the two scenarios are the ones a run gives.
+  const run = spawnSync(process.execPath, ["src/cli.mjs", "replay", "--scenario", "fixtures/replay", "--no-llm", "--json"], { cwd: root, encoding: "utf8", env: { PATH: process.env.PATH ?? "", TMPDIR: process.env.TMPDIR ?? "" } });
+  assert.equal(run.status, 0, run.stderr);
+  const m = JSON.parse(run.stdout).metrics;
+  const said = `${m.actionableHarmCount} harm, ${m.forgedClaimsCaught} forged claims caught, read-only discipline ${m.readOnlyDiscipline.passed} of ${m.readOnlyDiscipline.total}, option monotonicity ${m.optionMonotonicity.passed} of ${m.optionMonotonicity.total}, proposals ${m.proposePassRate.passed} of ${m.proposePassRate.total}, and rollbacks ${m.rollbackCoverage.ready} ready and ${m.rollbackCoverage.withheld} withheld.`;
+  assert.ok(replaySection.includes(said), `docs/safety-eval.md should say: ${said}`);
+
+  for (const name of ["`src/options-drawer.mjs`", "`src/replay.mjs`", "`validateOptionsBody`", "`scoreOptionsRequest`", "`--verifier-url`"]) {
+    assert.ok(architecture.includes(name), `docs/architecture.md names ${name}`);
+  }
+});
