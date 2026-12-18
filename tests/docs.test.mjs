@@ -288,6 +288,11 @@ test("the pages say what a dream does with option scores, and the help says a dr
   for (const word of ["`target_namespace_sha256`", "`target_kind_sha256`", "`bare_action: true`", "`isBareCommand`", "`hashOptionNamespace`", "`hashOptionKind`", "`dreamItemRevision`", "the inbox entry changed while it was being verified", "an abstention is never a wrong label", "Two episodes that list one id link nothing.", "`Service/orders` is never `Pod/orders` or `KafkaTopic/orders`", "never stand in for each other", "A word that holds the sentence together is never the resource name in it", "`-n a --namespace b` is `-n b`"]) {
     assert.equal(memory.includes(word), true, `memory-architecture.md names ${word}`);
   }
+  // Resolved needs the action named: a decision id both carry, or a GitOps ref that is a resource alone, resolves nothing.
+  for (const word of ["Nothing else resolves an option.", "A decision id that the option and the episode both carry does not", "`gitops apply KafkaTopic/orders` resolves the apply of that topic and not the delete of it", "names a resource and no action, and resolves nothing"]) {
+    assert.equal(memory.includes(word), true, `memory-architecture.md names ${word}`);
+  }
+  assert.equal(/name the same decision and the target key holds|`gitops <verb> Kind\/name` has its key/.test(memory), false, "the page no longer gives the two shortcuts");
   assert.match(memory, /A candidate, hashed or plain, may hold `environment`: the one environment the write gate resolved for that option/);
   assert.match(await read("architecture.md"), /`dreamItemRevision`/);
   for (const name of ["architecture.md", "verifier.md"]) assert.match(await read(name), /`hypothesis_sha256` and `target_sha256`/, name);

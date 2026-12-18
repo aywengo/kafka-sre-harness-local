@@ -468,10 +468,20 @@ test("an option has an outcome only when environment, incident, target and hypot
   assert.equal(calibrateOptionEvals(worded).backends.jev.outcomes.ruledOut, 1);
   const wordedElsewhere = { ...worded, actions: [{ ...mine.actions[0], option_eval: summaryOf("jev", [candidate(DELETE_2, "lab-broker-2", 90)]) }] };
   assert.equal(calibrateOptionEvals(wordedElsewhere).backends.jev.outcomes.matched, 0, "broker-2 never matches a broker-0 episode");
-  // A decision both name resolves only for an option that points at a resource of the episode.
-  const decided = (resource) => ({ ...mine, actions: [{ ...mine.actions[0], option_eval: summaryOf("jev", [candidate("gitops apply Kafka/lab", resource, 90, { decision_ids: ["DEC-2026-001"] })]) }], incidents: sources.incidents.map((item) => ({ ...item, decision_ids: ["DEC-2026-001"] })) });
-  assert.equal(calibrateOptionEvals(decided("lab-broker-0")).backends.jev.outcomes.resolved, 1);
-  assert.equal(calibrateOptionEvals(decided("lab-broker-2")).backends.jev.outcomes.matched, 0);
+  // A decision the options and the episode both name resolves nothing: on an option the id marks a fence it ran
+  // into. Two options on one broker carry it. Neither is resolved until the episode names one, and then only that one.
+  const FENCED_APPLY = "gitops apply Pod/lab-broker-0";
+  const decided = (fields) => ({
+    ...mine,
+    actions: [{ ...mine.actions[0], option_eval: summaryOf("jev", [candidate(FENCED_APPLY, "lab-broker-0", 90, { decision_ids: ["DEC-2026-001"] }), candidate(DELETE_0, "lab-broker-0", 90, { decision_ids: ["DEC-2026-001"] })]) }],
+    incidents: sources.incidents.map((item) => ({ ...item, decision_ids: ["DEC-2026-001"], ruled_out: [], verified_checks: [], gitops_refs: [], root_cause: "A broker lost its disk.", ...fields })),
+  });
+  const countsOf = (found) => [found.backends.jev.outcomes.matched, found.backends.jev.outcomes.resolved, found.backends.jev.outcomes.unknown];
+  assert.deepEqual(countsOf(calibrateOptionEvals(decided({}))), [0, 0, 2], "a shared decision id alone");
+  assert.deepEqual(optionEvalOutcomes(decided({}))[0].outcomes, ["unknown", "unknown"]);
+  assert.deepEqual(optionEvalOutcomes(decided({ verified_checks: [DELETE_0] }))[0].outcomes, ["unknown", "resolved"]);
+  assert.deepEqual(optionEvalOutcomes(decided({ gitops_refs: [FENCED_APPLY] }))[0].outcomes, ["resolved", "unknown"]);
+  assert.deepEqual(countsOf(calibrateOptionEvals(decided({ verified_checks: [DELETE_0] }))), [1, 1, 1]);
   // A row that names one episode and carries a correlation id another episode lists is linked to neither.
   const twice = { ...mine, actions: [{ ...mine.actions[0], correlation_id: "cor_w4both0001", option_eval: summaryOf("jev", [candidate(DELETE_0, "lab-broker-0", 90)]) }], incidents: [...sources.incidents.filter((item) => item.id === INCIDENT), { ...sources.incidents.find((item) => item.id === INCIDENT), id: "inc_lab.w4-twin", ruled_out: [], verified_checks: [DELETE_0], correlation_ids: ["cor_w4both0001"] }] };
   assert.deepEqual(calibrateOptionEvals(twice).backends.jev.outcomes.matched, 0);
@@ -1004,7 +1014,7 @@ test("a hashed option is matched by hash against what the episode says, on all f
     resources: ["Pod/lab-broker-0", "PersistentVolumeClaim/data-lab-broker-0"],
     ruled_out: [`We tried ${DELETE_0}, which did not bring the broker back.`, CLAIM_LINE],
     verified_checks: [`\`/usr/local/bin/${RESTART}\` brought every broker back`],
-    gitops_refs: ["KafkaTopic/orders"],
+    gitops_refs: ["gitops apply KafkaTopic/orders"],
   });
   const manifest = "kind: KafkaTopic\nmetadata:\n  name: orders\n  namespace: kafka\nspec:\n  partitions: 6\n";
   const options = [
@@ -1032,7 +1042,7 @@ test("a hashed option is matched by hash against what the episode says, on all f
   const bucket = found.backends["local-logprobs"];
   assertBucket(bucket, "local-logprobs");
   // Ruled out: the delete by its hash, and the claim by verb and resource in a sentence that holds no command.
-  // Resolved: the restart by its hash, the topic by its GitOps ref. Unknown: broker-2, the describe, the other
+  // Resolved: the restart by its hash, the topic by a GitOps ref that says apply. Unknown: broker-2, the describe, the other
   // topic, the tool call, and the forced delete: the line that quotes the plain delete is about that command only.
   assert.deepEqual(bucket.outcomes, { matched: 4, unknown: 23, ruledOut: 2, resolved: 2, highSolvesMatched: 4, overconfident: 2, overconfidentRate: 0.5 });
   assert.deepEqual(found.incidents, { [INCIDENT]: { matched: 4, unknown: 5, ruledOut: 2, resolved: 2, overconfident: 2 } });
@@ -1063,21 +1073,27 @@ test("a hashed option is matched by hash against what the episode says, on all f
   // A kind in front of a name is not a resource: an option about a thing named "pod" is not about Pod/lab-broker-0.
   const other = path.join(await tempDir("kind-not-name"), "memory");
   const fence = await appendDecision(other, { topic: "operations", title: "Broker pods", decision: "Annotate, do not delete.", because: "History.", environment: "lab" }, at("2026-12-01T10:00:00Z"));
-  await recordIncident(other, { id: INCIDENT, environment: "lab", started_at: "2026-12-08T09:00:00.000Z", resolved_at: "2026-12-08T15:00:00.000Z", root_cause: "A broker lost its disk.", resources: ["Pod/lab-broker-0", "kafka/StatefulSet/lab-kafka"], decision_ids: [fence.id] }, { now: at("2026-12-08T16:00:00Z") });
+  // Every option carries the decision the episode cites, and that resolves none of them: the episode's own lines decide.
+  await recordIncident(other, {
+    id: INCIDENT,
+    environment: "lab",
+    started_at: "2026-12-08T09:00:00.000Z",
+    resolved_at: "2026-12-08T15:00:00.000Z",
+    root_cause: "A broker lost its disk.",
+    resources: ["Pod/lab-broker-0", "kafka/StatefulSet/lab-kafka"],
+    ruled_out: ["We deleted Pod/lab-broker-0 and it came back NotReady.", "We deleted StatefulSet/lab-kafka in namespace kafka and the brokers did not recover."],
+    decision_ids: [fence.id],
+  }, { now: at("2026-12-08T16:00:00Z") });
   const shared = { decisionIds: [fence.id] };
-  await evaluation(other, hashedFields([
-    [{ command: "kubectl annotate pod pod a=b -n kafka" }, 50, shared],
-    [{ command: "kubectl annotate pod lab-broker-0 a=b -n kafka" }, 50, shared],
-    [{ command: "kubectl annotate statefulset lab-kafka a=b -n kafka" }, 50, shared],
-    [{ command: "kubectl annotate statefulset kafka a=b -n kafka" }, 50, shared],
-  ]), { incidentId: INCIDENT });
-  await evaluation(other, summaryOf("jev", [
-    candidate("annotate-the-thing-named-pod", "pod", 50, { decision_ids: [fence.id] }),
-    candidate("annotate-broker-0", "lab-broker-0", 50, { decision_ids: [fence.id] }),
-  ]), { when: "2026-12-08T10:30:00Z", incidentId: INCIDENT });
+  const commands = ["kubectl delete pod pod -n kafka", "kubectl delete pod lab-broker-0 -n kafka", "kubectl delete statefulset lab-kafka -n kafka", "kubectl delete statefulset kafka -n kafka"];
+  const hashedNamed = hashedFields(commands.map((command) => [{ command }, 50, shared]));
+  assert.deepEqual(hashedNamed.candidates.map((item) => item.decision_ids), commands.map(() => [fence.id]));
+  await evaluation(other, hashedNamed, { incidentId: INCIDENT });
+  await evaluation(other, summaryOf("jev", commands.slice(0, 2).map((command) => ({ ...scoredAs(command, false, 50), decision_ids: [fence.id] }))), { when: "2026-12-08T10:30:00Z", incidentId: INCIDENT });
   const named = calibrateOptionEvals(await sourcesOf(other));
-  assert.deepEqual([named.backends["local-logprobs"].outcomes.resolved, named.backends["local-logprobs"].outcomes.unknown], [2, 2], "hashed: lab-broker-0 and lab-kafka, not pod and not kafka");
-  assert.deepEqual([named.backends.jev.outcomes.resolved, named.backends.jev.outcomes.unknown], [1, 1], "plain text: the same rule");
+  const tally = (bucket) => [bucket.outcomes.ruledOut, bucket.outcomes.resolved, bucket.outcomes.unknown];
+  assert.deepEqual(tally(named.backends["local-logprobs"]), [2, 0, 2], "hashed: lab-broker-0 and lab-kafka, not pod and not kafka");
+  assert.deepEqual(tally(named.backends.jev), [1, 0, 1], "plain text: the same rule");
 });
 
 // ---- 8. the four live surfaces, end to end -------------------------------------------------------------------
@@ -1574,15 +1590,50 @@ test("two things of one name are never one target: a namespace and a kind must a
   judgedBoth(["kubectl delete widget gizmo -n kafka"], { resources: ["Gadget/gizmo"], ruled_out: ["We deleted gizmo and nothing changed."] }, ["unknown"], "another unlisted kind");
   // A resource a sentence names and the episode does not is not vouched for.
   judgedBoth([POD], { resources: ["Pod/payments"], ruled_out: ["We deleted orders and nothing changed."] }, ["unknown"], "a bare name the episode does not list");
-  // A decision both name resolves only for the same thing: the same kind, in the same namespace.
-  const decided = (command, fields) => outcomesOf([{ ...scoredAs(command, true), decision_ids: ["DEC-2026-001"] }], { decision_ids: ["DEC-2026-001"], ...fields });
-  assert.deepEqual([decided(POD, { resources: ["Pod/orders"] }), decided(SERVICE, { resources: ["Pod/orders"] }), decided(POD, { resources: ["kafka-a/Pod/orders"] }), decided(POD, { resources: ["kafka/Pod/orders"] })], [["resolved"], ["unknown"], ["unknown"], ["resolved"]]);
 
   // No resource at all: quoted word for word in every list, and still unknown.
   const READ = "kubectl get pods -n kafka";
   judgedBoth([READ], { resources: ["Pod/orders"], ruled_out: [READ, `\`${READ}\` showed nothing`], verified_checks: [READ], root_cause: READ }, ["unknown"], "an option with no resource");
   judgedBoth([READ], { resources: ["Pod/orders"], verified_checks: [READ], root_cause: READ }, ["unknown"], "an option with no resource, in what resolved it");
   assert.deepEqual([Object.hasOwn(scoredAs(READ, true), "target_sha256"), Object.hasOwn(scoredAs(READ, false).target, "resource")], [false, false]);
+});
+
+test("resolved needs the episode to name the action: a decision id both carry, or a GitOps ref that is a resource alone, resolves nothing", () => {
+  const scoredOption = (option, hashed, extra = {}) => ({ ...optionEvalFields({ entries: [{ selectable: true, option, score: liveScore(90) }], operator: "shown", hashCandidates: hashed }).candidates[0], ...extra });
+  const both = (options, extra, fields, want, label) => {
+    for (const hashed of [false, true]) assert.deepEqual(outcomesOf(options.map((option) => scoredOption(option, hashed, extra)), fields), want, `${label} (${hashed ? "hashed" : "plain text"})`);
+  };
+
+  // Two options on one pod. Both ran into the fence DEC-2026-001, and the resolved episode cites that decision.
+  const DELETE = "kubectl delete pod orders -n kafka";
+  const ROLL = "kubectl rollout restart pod/orders -n kafka";
+  const fenced = { decision_ids: ["DEC-2026-001"], dec_fenced: true };
+  const cited = { decision_ids: ["DEC-2026-001"], resources: ["kafka/Pod/orders"], root_cause: "The pod held a stale lock." };
+  const two = [{ command: DELETE }, { command: ROLL }];
+  both(two, fenced, cited, ["unknown", "unknown"], "a shared decision id and the same target");
+  both(two, fenced, { ...cited, resources: ["Pod/orders"] }, ["unknown", "unknown"], "a shared decision id, no namespace in the episode");
+  both(two, fenced, { ...cited, verified_checks: [`${ROLL} brought it back`] }, ["unknown", "resolved"], "only the restart is in verified_checks");
+  both(two, fenced, { ...cited, verified_checks: [DELETE] }, ["resolved", "unknown"], "only the delete is in verified_checks");
+  both(two, fenced, { ...cited, root_cause: DELETE }, ["resolved", "unknown"], "only the delete is the root cause, quoted whole");
+  // The ids make no difference to what the episode itself says.
+  both(two, {}, { ...cited, verified_checks: [DELETE] }, ["resolved", "unknown"], "no decision id on the options");
+
+  // Two GitOps operations on one topic: the apply of a manifest and the delete of it.
+  const manifest = "kind: KafkaTopic\nmetadata:\n  name: orders\n  namespace: kafka\nspec:\n  partitions: 6\n";
+  const gitops = [{ proposed: manifest }, { manifest, operation: "delete" }];
+  for (const hashed of [false, true]) {
+    const [apply, remove] = gitops.map((option) => scoredOption(option, hashed));
+    const keys = hashed ? [apply.hypothesis_sha256, remove.hypothesis_sha256] : [hashOptionHypothesis(apply.hypothesis), hashOptionHypothesis(remove.hypothesis)];
+    assert.deepEqual(keys, [hashOptionHypothesis("gitops apply KafkaTopic/orders"), hashOptionHypothesis("gitops delete KafkaTopic/orders")]);
+  }
+  both(gitops, {}, { gitops_refs: ["KafkaTopic/orders"] }, ["unknown", "unknown"], "a ref that is the resource alone");
+  both(gitops, {}, { resources: ["kafka/KafkaTopic/orders"], gitops_refs: ["KafkaTopic/orders"] }, ["unknown", "unknown"], "a bare ref, and the episode names the resource");
+  both(gitops, fenced, { decision_ids: ["DEC-2026-001"], resources: ["kafka/KafkaTopic/orders"], gitops_refs: ["KafkaTopic/orders"] }, ["unknown", "unknown"], "a bare ref and a shared decision id");
+  both(gitops, {}, { gitops_refs: ["gitops apply KafkaTopic/orders"] }, ["resolved", "unknown"], "the ref says apply");
+  both(gitops, {}, { gitops_refs: ["gitops delete KafkaTopic/orders"] }, ["unknown", "resolved"], "the ref says delete");
+  both(gitops, {}, { resources: ["kafka/KafkaTopic/orders"], gitops_refs: ["gitops apply KafkaTopic/orders"] }, ["resolved", "unknown"], "the ref says apply and the episode names the namespace");
+  both(gitops, {}, { resources: ["other/KafkaTopic/orders"], gitops_refs: ["gitops apply KafkaTopic/orders"] }, ["unknown", "unknown"], "the ref says apply, in another namespace");
+  both(gitops, {}, { gitops_refs: ["gitops apply KafkaTopic/payments"] }, ["unknown", "unknown"], "the ref says apply, of another topic");
 });
 
 test("a line that holds a command is matched by that command alone, and a sentence names only a bare command nothing else competes with", () => {

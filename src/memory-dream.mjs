@@ -1099,19 +1099,18 @@ function namesVerb(verb, names) {
 //             it is written. `... --force` is another key, so it is another option. This is
 //             the only way a line that holds a command, a GitOps action or a tool call is
 //             matched: such a line says which command it means.
-//   by ref    the line is a GitOps ref, "Kind/name" alone, and the option's action on it has
-//             the option's key
-//   by name   the line is a sentence with no command in it, it names the option's verb and
+//             A GitOps ref is read the same way, so it must say the operation: "gitops apply
+//             KafkaTopic/orders" is the apply and not the delete, and "KafkaTopic/orders"
+//             alone is neither.
+//   by name  the line is a sentence with no command in it, it names the option's verb and
 //             its resource, the verb is one a sentence says plainly (BARE_PROSE_VERBS), the
 //             option is a bare command, and no other option scored for the same episode does
 //             the same to the same thing (context.competing). Never in a root cause.
 // The answer may carry `span`, the stretch of the line whose hash is a hashed option's.
-function aboutOption(candidate, text, { byName = true, ref = false, context = null } = {}) {
+function aboutOption(candidate, text, { byName = true, context = null } = {}) {
   const facts = candidateFacts(candidate);
   const span = lineHypotheses(text).get(facts.hash);
   if (span !== undefined) return { matched: true, span: facts.hashed ? span : "" };
-  const alone = String(text ?? "").trim();
-  if (ref && facts.verb && KIND_NAME.test(alone) && hashOptionHypothesis(`gitops ${facts.verb} ${alone}`) === facts.hash) return { matched: true, span: "" };
   if (!byName || !facts.bare || !facts.target || !BARE_PROSE_VERBS.has(facts.verb)) return false;
   if (lineFacts(text).explicit) return false;
   if (context?.competing?.(facts) === true) return false;
@@ -1173,17 +1172,16 @@ function episodeOutcome(candidate, episode, context = null) {
   }
   if (!episode.resolved_at) return null;
   for (const line of episode.gitops_refs ?? []) {
-    if (aboutOption(candidate, line, { ref: true, context }) && targetAgrees(candidate, episode, line, context)) return { outcome: "resolved" };
+    if (aboutOption(candidate, line, { context }) && targetAgrees(candidate, episode, line, context)) return { outcome: "resolved" };
   }
   for (const line of episode.verified_checks ?? []) {
     if (aboutOption(candidate, line, { context }) && targetAgrees(candidate, episode, line, context)) return { outcome: "resolved" };
   }
   // A cause is prose about what went wrong. Only the option quoted whole counts there.
   if (aboutOption(candidate, episode.root_cause, { byName: false, context }) && targetAgrees(candidate, episode, episode.root_cause, context)) return { outcome: "resolved" };
-  // A decision both name, when the option pointed at a thing the episode names: the same
-  // resource, of the same kind, in the same namespace.
-  const shared = (candidate.decision_ids ?? []).some((id) => (episode.decision_ids ?? []).includes(id));
-  if (shared && targetAgrees(candidate, episode, "", context)) return { outcome: "resolved" };
+  // A decision id the option and the episode both carry says nothing here: on the option it
+  // marks a fence the option ran into, and the episode may have been resolved by another
+  // action on the same resource.
   return null;
 }
 
