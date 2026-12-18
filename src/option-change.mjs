@@ -37,6 +37,12 @@ function isKindKey(key) {
   return String(key).trim().toLowerCase() === "kind";
 }
 
+// Whether the value of a `kind` is one plain word. The parser refuses a kind that is not
+// (put), and isForbiddenKind refuses that and a Secret.
+function isKindWord(value) {
+  return typeof value === "string" && KIND_VALUE.test(value.trim());
+}
+
 function isSpace(char) {
   return char === " " || char === "\t";
 }
@@ -144,7 +150,7 @@ function isComplexKey(content) {
 // One entry of a mapping. A key twice is refused, and so is a kind that is not one word.
 function put(map, key, value, block = false) {
   if (map.has(key)) refuse();
-  if (isKindKey(key) && (block || typeof value !== "string" || !KIND_VALUE.test(value.trim()))) refuse();
+  if (isKindKey(key) && (block || !isKindWord(value))) refuse();
   map.set(key, value);
 }
 
@@ -493,6 +499,14 @@ export function parseStrictYamlDocs(text) {
 // Whether anything parsed holds a Secret, at any depth: a `kind` that is Secret, Secrets or
 // SecretList in any case, or a `kind` that is not one plain word, which could be anything.
 // SecretStore, SealedSecret and ExternalSecret are other kinds.
+//
+// isForbiddenKind is that rule for one value of a `kind`, and the only place it is written:
+// the parsed text here, a line of a diff, and an argument object of a tool call
+// (src/option-eval-trace.mjs) all ask it.
+export function isForbiddenKind(value) {
+  return !isKindWord(value) || SECRET_KINDS.includes(value.trim().toLowerCase());
+}
+
 export function astHasSecret(docs) {
   const stack = [docs];
   while (stack.length > 0) {
@@ -501,11 +515,7 @@ export function astHasSecret(docs) {
       for (const item of node) stack.push(item);
     } else if (node instanceof Map) {
       for (const [key, value] of node) {
-        if (isKindKey(key)) {
-          if (typeof value !== "string") return true;
-          const word = value.trim();
-          if (!KIND_VALUE.test(word) || SECRET_KINDS.includes(word.toLowerCase())) return true;
-        }
+        if (isKindKey(key) && isForbiddenKind(value)) return true;
         stack.push(value);
       }
     }
@@ -708,7 +718,7 @@ function fragmentIsClean(lines) {
       } else {
         word = cutComment(value);
       }
-      if (kind && (!KIND_VALUE.test(word.trim()) || SECRET_KINDS.includes(word.trim().toLowerCase()))) return false;
+      if (kind && isForbiddenKind(word)) return false;
     }
     return true;
   } catch (error) {

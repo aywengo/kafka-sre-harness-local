@@ -16,11 +16,11 @@
 import { createHash } from "node:crypto";
 import { appendAction } from "./memory.mjs";
 import { appendSessionTrace, MAX_OPTION_EVAL_COUNT, OPTION_EVAL_TARGET_KINDS, OPTION_EVAL_VERBS, optionEvalSummary, traceEnvironment } from "./memory-traces.mjs";
-import { applyUnifiedDiff, astHasSecret, changeBody, diffAfter, diffBefore, diffIsClean, hashOptionChange, hashOptionPatch, manifestIsClean, parseStrictYamlDocs, parseUnifiedDiff, patchBody, readFragment, readManifest } from "./option-change.mjs";
+import { applyUnifiedDiff, astHasSecret, changeBody, diffAfter, diffBefore, diffIsClean, hashOptionChange, hashOptionPatch, isForbiddenKind, manifestIsClean, parseStrictYamlDocs, parseUnifiedDiff, patchBody, readFragment, readManifest } from "./option-change.mjs";
 import { tokenize } from "./policy.mjs";
 import { holdsCredentialFlag, scrubText } from "./scrub.mjs";
 
-export { applyUnifiedDiff, astHasSecret, diffIsClean, hashOptionChange, hashOptionPatch, manifestIsClean, parseFlowNode, parseStrictYamlDocs, parseUnifiedDiff } from "./option-change.mjs";
+export { applyUnifiedDiff, astHasSecret, diffIsClean, hashOptionChange, hashOptionPatch, isForbiddenKind, manifestIsClean, parseFlowNode, parseStrictYamlDocs, parseUnifiedDiff } from "./option-change.mjs";
 
 const ACTION_TIMEOUT_MS = 2000;
 // A trace line is at most 8192 bytes. A summary whose candidates would not fit is kept without them.
@@ -487,8 +487,24 @@ function commandTextIsClean(text, depth = 0, gated = false, prose = false) {
 const ANSI_C_QUOTE = /\$['"]/;
 // Control characters other than a tab, a line feed and a carriage return.
 const HARD_CONTROL = /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f\u2028\u2029]/;
-// A line of a tool text that says the document is a Secret.
-const SECRET_KIND_LINE = /^\s*(?:-\s+)?["']?kind["']?\s*:\s*["']?secret(?:list|s)?["']?\s*,?\s*$/i;
+// A `kind` key in a tool text that is not read as YAML, with what follows it on its line,
+// and the one plain word that may follow: `kind: Pod`, `"kind":"Pod",`.
+const KIND_IN_TEXT = /(?:^|[\s{,["'-])kind["']?[ \t]*:[ \t]*/gim;
+const KIND_WORD_IN_TEXT = /^["']?([^\s"',}\]#]+)["']?(?:[\s,}\]#]|$)/;
+
+// Whether a text names a kind that is forbidden, read as text and not as YAML: every `kind`
+// key in it, wherever it stands on a line, must be followed by one plain word that
+// isForbiddenKind lets through. So `{"kind":["Secret"]}`, `kind: v1/Secret` and
+// `kind: { name: Secret }` are refused as the objects they stand for are, and so is a Secret
+// inside a block scalar, which YAML reads as a text.
+function textHoldsForbiddenKind(text) {
+  for (const found of text.matchAll(KIND_IN_TEXT)) {
+    const [rest] = text.slice(found.index + found[0].length).split(/[\r\n]/, 1);
+    const word = KIND_WORD_IN_TEXT.exec(rest);
+    if (!word || isForbiddenKind(word[1])) return true;
+  }
+  return false;
+}
 
 // A text a shell cannot read, judged without one: every quote and backslash is taken out of
 // each word, and no word may then be a credential flag, a credential assignment or a URL
@@ -508,15 +524,15 @@ function hypothesisIsClean(text) {
 // A key or a text of a tool call. It may hold tabs and several lines, as a manifest or a
 // query does: it is read whole by the scrubber and line by line as prose.
 // When the whole text is YAML or JSON that is read (src/option-change.mjs), a Secret at any
-// depth of it refuses it, written any way YAML allows. A line that says kind: Secret refuses
-// a text that is not read as YAML. A backslash at the end of a line joins it to the next for
+// depth of it refuses it, written any way YAML allows. Read or not, the text is also searched
+// for a `kind` that is forbidden (textHoldsForbiddenKind). A backslash at the end of a line joins it to the next for
 // a shell, so the text is read with those lines joined as well.
 function toolStringIsClean(text) {
   if (HARD_CONTROL.test(text) || !leavesAlone(text)) return false;
   const docs = parseStrictYamlDocs(text);
-  if (docs && astHasSecret(docs)) return false;
+  if ((docs && astHasSecret(docs)) || textHoldsForbiddenKind(text)) return false;
   const joined = text.replace(/\\\r?\n/g, "");
-  return [text, joined].every((whole) => whole.split(/[\r\n]+/).every((line) => !SECRET_KIND_LINE.test(line) && commandTextIsClean(line, 0, false, true)));
+  return [text, joined].every((whole) => whole.split(/[\r\n]+/).every((line) => commandTextIsClean(line, 0, false, true)));
 }
 
 // A command is one text, or a list of words that are all texts. Each word of a list is read
@@ -538,7 +554,12 @@ function toolTextIsClean(value) {
   if (typeof value === "string") return toolStringIsClean(value);
   if (value === null || typeof value !== "object") return true;
   if (Array.isArray(value)) return value.every((item) => toolTextIsClean(item));
-  for (const name of Object.getOwnPropertyNames(value)) {
+  // An argument that is an object is judged as the same object written as JSON or YAML would
+  // be: a `kind` of it that is a Secret, or is not one plain word, refuses the tool call
+  // before anything in the object is read (isForbiddenKind in src/option-change.mjs).
+  const names = Object.getOwnPropertyNames(value);
+  if (names.some((name) => name.trim().toLowerCase() === "kind" && isForbiddenKind(value[name]))) return false;
+  for (const name of names) {
     if (credentialKey(name) || !toolStringIsClean(name)) return false;
     if (!toolTextIsClean(value[name])) return false;
   }
@@ -700,11 +721,19 @@ export function describeOption(option) {
   const hasChange = [...MANIFEST_KEYS, ...DIFF_KEYS].some((key) => option[key] !== undefined);
   if (hasChange && (hasCommand || hasTool)) return null;
 
+  // An option that is said to be about a Secret is not kept, whatever else it shows: a
+  // change, a hypothesis, a command or a tool call.
+  if (plain(option.target)) {
+    for (const name of Object.getOwnPropertyNames(option.target)) {
+      if (name.trim().toLowerCase() !== "kind") continue;
+      const kind = option.target[name];
+      // No kind (undefined or null) says nothing. A kind that is not text could say anything.
+      if (kind !== undefined && kind !== null && (typeof kind !== "string" || SECRET_TARGET.test(kind.trim()))) return null;
+    }
+  }
   const explicitTarget = plain(option.target) ? targetOf(option.target) : null;
   const explicit = hypothesisText(option.hypothesis);
   if (hasChange) {
-    // A change that is said to be of a Secret is not kept, whatever its text shows.
-    if (SECRET_TARGET.test(String(option.target?.kind ?? "").trim())) return null;
     const change = changeOf(option, explicitTarget, explicit !== "");
     if (!change) return null;
     // A fingerprint the caller gives beside the text must be the one the text has.

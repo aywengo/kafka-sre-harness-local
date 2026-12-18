@@ -33,7 +33,7 @@ import {
 } from "../src/memory-dream.mjs";
 import { appendSessionTrace, buildTraceEntry, MAX_LINE_BYTES, OPTION_EVAL_TARGET_KINDS, OPTION_EVAL_VERBS, optionEvalSummary } from "../src/memory-traces.mjs";
 import { appendAction, appendDecision, digestOptionCalibration, readDecisions, readDigests, UNTRUSTED_MEMORY_BEGIN, UNTRUSTED_MEMORY_END, writeDigest } from "../src/memory.mjs";
-import { applyUnifiedDiff, astHasSecret, canonicalHypothesisKey, canonicalOption, describeOption, diffIsClean, hashOptionChange, hashOptionPatch, manifestIsClean, parseStrictYamlDocs, hashOptionHypothesis, hashOptionKind, hashOptionNamespace, hashOptionTarget, isBareCommand, optionChangeRevision, optionEvalFields, recordOptionEval } from "../src/option-eval-trace.mjs";
+import { applyUnifiedDiff, astHasSecret, canonicalHypothesisKey, canonicalOption, describeOption, diffIsClean, isForbiddenKind, hashOptionChange, hashOptionPatch, manifestIsClean, parseStrictYamlDocs, hashOptionHypothesis, hashOptionKind, hashOptionNamespace, hashOptionTarget, isBareCommand, optionChangeRevision, optionEvalFields, recordOptionEval } from "../src/option-eval-trace.mjs";
 import { scrubText } from "../src/scrub.mjs";
 import { createHash } from "node:crypto";
 import { createServer } from "node:http";
@@ -3491,5 +3491,175 @@ test("a command is read strictly and a sentence or a tool text is not: an apostr
     const besideLines = await rowsOf("strict-beside", names.flatMap((name, index) => (index % (MAX_ASK_OPTIONS - 1) === 0 ? [kept["a wrapper with an escaped quote"], refused[name]] : [refused[name]])), (fields) => assert.equal(fields.candidates.length, 1, mode));
     for (const row of [...besideLines.traces, ...besideLines.actions]) assert.equal(row.option_eval.candidates.length, 1, mode);
     for (const leak of ["token", "TOKEN", "secret", "Secret", "password", "cluster.local", "mytool", QUERY]) assert.equal(besideLines.text.includes(leak), false, `${leak} (${mode})`);
+  }
+});
+
+test("an argument of a tool call that is a Secret as an object is refused as the same Secret written as JSON or YAML is, and so is any option whose target says Secret", async () => {
+  const APPLY = "mcp__kubernetes__resources_apply";
+  const DESCRIBE = "mcp__kafka__describe_topic";
+  const db = (kind) => ({ apiVersion: "v1", kind, metadata: { name: "db" }, data: { pw: "cWE=" } });
+  // The same thing three ways: as the object a tool call carries, as JSON, and as YAML.
+  const secrets = {
+    "a Secret": { native: db("Secret"), yaml: "apiVersion: v1\nkind: Secret\nmetadata:\n  name: db\ndata:\n  pw: cWE=\n" },
+    "Secrets": { native: db("Secrets"), yaml: "apiVersion: v1\nkind: Secrets\nmetadata:\n  name: db\n" },
+    "a SecretList": { native: db("SecretList"), yaml: "apiVersion: v1\nkind: SecretList\nitems: []\n" },
+    "a kind with a version": { native: db("v1/Secret"), yaml: "apiVersion: v1\nkind: v1/Secret\nmetadata:\n  name: db\n" },
+    "a Kind in capitals": { native: { apiVersion: "v1", Kind: "SECRET", metadata: { name: "db" } }, yaml: "apiVersion: v1\nKind: SECRET\nmetadata:\n  name: db\n" },
+    "a kind with spaces around it": { native: { apiVersion: "v1", " kind ": " secret ", metadata: { name: "db" } }, yaml: "apiVersion: v1\n\" kind \": \" secret \"\n" },
+    "a kind that is a list": { native: db(["Secret"]), yaml: "apiVersion: v1\nkind: [Secret]\nmetadata:\n  name: db\n" },
+    "a kind that is an object": { native: db({ name: "Secret" }), yaml: "apiVersion: v1\nkind: { name: Secret }\n" },
+    "a Secret nested in an object": { native: { payload: { manifest: { apiVersion: "v1", kind: "Secret", metadata: { name: "db" } } } }, yaml: "payload:\n  manifest:\n    apiVersion: v1\n    kind: Secret\n    metadata:\n      name: db\n" },
+    "a Secret as an item of a List": { native: { apiVersion: "v1", kind: "List", items: [{ kind: "KafkaTopic", metadata: { name: "orders" } }, { kind: "Secret", metadata: { name: "db" } }] }, yaml: "apiVersion: v1\nkind: List\nitems:\n  - kind: KafkaTopic\n    metadata:\n      name: orders\n  - kind: Secret\n    metadata:\n      name: db\n" },
+    "a Secret in a list of lists": { native: { docs: [[{ kind: "Secret" }]] }, yaml: "docs:\n  - - kind: Secret\n" },
+  };
+  // Every place an argument object may stand, and the same thing as a text.
+  const shapesOf = ({ native, yaml }) => [
+    { toolName: APPLY, input: native },
+    { toolName: APPLY, arguments: native },
+    { tool: { name: APPLY, arguments: native } },
+    { toolName: APPLY, input: { namespace: "kafka", resource: native } },
+    { toolName: APPLY, input: { resources: [native] } },
+    { toolName: APPLY, input: { manifest: JSON.stringify(native) } },
+    { toolName: APPLY, input: { manifest: JSON.stringify(native, null, 2) } },
+    { toolName: APPLY, input: { manifest: yaml } },
+    { tool: { name: APPLY, arguments: { manifest: yaml } } },
+  ];
+  for (const [name, forms] of Object.entries(secrets)) {
+    for (const [index, option] of shapesOf(forms).entries()) assert.equal(describeOption(option), null, `${name} (shape ${index})`);
+  }
+  // The rule itself, which the manifest parser, the diff screen and the tool call screen all ask.
+  for (const kind of ["Secret", "secret", "SECRETS", "SecretList", " Secret ", "v1/Secret", "deployments.apps", "two words", "", "9lives", ["Secret"], { name: "Secret" }, null, undefined, 7, true]) assert.equal(isForbiddenKind(kind), true, JSON.stringify(kind));
+  for (const kind of ["KafkaTopic", "SecretStore", "SealedSecret", "ExternalSecret", "pod", "topic", " Pod ", "kafka-topic", "a_b"]) assert.equal(isForbiddenKind(kind), false, kind);
+  // A Secret in a text is found whether the text is read as YAML or not: inside a block scalar, which YAML reads
+  // as a text, and after another kind on one line of JSON that is not read (a key given twice).
+  const inText = {
+    "a Secret in a block scalar": "manifest: |\n  apiVersion: v1\n  kind: Secret\n  metadata:\n    name: db\n",
+    "a second kind on one line": "{\"kind\":\"List\",\"kind\":\"List\",\"items\":[{\"kind\":\"Secret\"}]}",
+    "a second kind on one line, in a list": "{\"kind\":\"List\",\"kind\":\"List\",\"items\":[{\"kind\":[\"Secret\"]}]}",
+  };
+  // Refused though harmless: a kind of an argument object that is not one plain word, and a target kind that is not text.
+  const notAWord = {
+    "an empty kind": { toolName: APPLY, input: { kind: "", name: "orders" } },
+    "a kind that is null": { toolName: APPLY, input: { kind: null, name: "orders" } },
+    "a kind with a group": { toolName: APPLY, input: { kind: "deployments.apps", name: "orders" } },
+    "a target kind that is a number": { toolName: DESCRIBE, input: { topic: "orders" }, target: { kind: 7, resource: "orders" } },
+  };
+  for (const [name, manifest] of Object.entries(inText)) assert.equal(describeOption({ toolName: APPLY, input: { manifest } }), null, name);
+  for (const [name, option] of Object.entries(notAWord)) assert.equal(describeOption(option), null, name);
+  // A target with no kind says nothing about a Secret.
+  for (const kind of [undefined, null]) assert.notEqual(describeOption({ toolName: DESCRIBE, input: { topic: "orders" }, target: { kind, resource: "orders" } }), null, String(kind));
+  // A target that says Secret, on every kind of option.
+  const TOPIC_ARGS = { kind: "KafkaTopic", topic: "orders" };
+  const targeted = {};
+  for (const kind of ["Secret", "secrets", "SecretList", "v1/Secret", " SECRET "]) {
+    targeted[`a tool call about ${kind}`] = { toolName: DESCRIBE, input: TOPIC_ARGS, target: { kind, resource: "db" } };
+    targeted[`a hypothesis about ${kind}`] = { hypothesis: "rotate what the broker reads at start", target: { kind, resource: "db" } };
+    targeted[`a command about ${kind}`] = { command: RESTART, target: { kind, resource: "db" } };
+    targeted[`a change about ${kind}`] = { manifest: TOPIC_B, target: { kind, resource: "db" } };
+  }
+  targeted["a Kind in capitals"] = { toolName: DESCRIBE, input: TOPIC_ARGS, target: { Kind: "Secret", resource: "db" } };
+  targeted["a kind that is a list"] = { hypothesis: "rotate what the broker reads at start", target: { kind: ["Secret"], resource: "db" } };
+  for (const [name, option] of Object.entries(targeted)) assert.equal(describeOption(option), null, name);
+
+  // Other kinds are other kinds, as an object and as text, in an argument and in a target.
+  const sibling = { toolName: DESCRIBE, input: TOPIC_ARGS };
+  const kept = { "a KafkaTopic": sibling };
+  for (const kind of ["SecretStore", "SealedSecret", "ExternalSecret", "Pod", "topic"]) {
+    kept[`${kind} as an object`] = { toolName: APPLY, input: { apiVersion: "v1", kind, metadata: { name: "orders" } } };
+    kept[`${kind} in a list`] = { tool: { name: APPLY, arguments: { items: [[{ kind }]] } } };
+    kept[`${kind} as JSON`] = { toolName: APPLY, input: { manifest: JSON.stringify({ apiVersion: "v1", kind, metadata: { name: "orders" } }) } };
+    kept[`${kind} as YAML`] = { toolName: APPLY, input: { manifest: `apiVersion: v1\nkind: ${kind}\nmetadata:\n  name: orders\n` } };
+    kept[`a target of ${kind}`] = { toolName: DESCRIBE, input: TOPIC_ARGS, target: { kind, resource: "orders" } };
+  }
+  kept["a kind that is not a key of an object"] = { toolName: DESCRIBE, input: { topic: "orders", kinds: ["Secret"], note: "kindness" } };
+  for (const [name, option] of Object.entries(kept)) assert.equal(describeOption(option)?.hypothesis, `tool ${option.toolName ?? option.tool.name}`, name);
+  assert.notEqual(describeOption({ hypothesis: "restart the broker pod", target: { kind: "Pod", resource: "lab-broker-0" } }), null);
+
+  const refused = [...Object.values(secrets).flatMap(shapesOf), ...Object.values(targeted), ...Object.values(inText).map((manifest) => ({ toolName: APPLY, input: { manifest } })), ...Object.values(notAWord)];
+  // The clean tool call beside them is about the orders topic, and in plain text its row says so.
+  const LEAKS = ["cWE=", "\"db\"", "Secret", "SECRET", "secret", "rotate", APPLY];
+  for (const hashed of [false, true]) {
+    const mode = hashed ? "hashed" : "plain text";
+    const fieldsOf = (options) => optionEvalFields({ entries: options.map((option) => ({ label: PROSE, selectable: true, option, score: liveScore(80) })), operator: "shown", hashCandidates: hashed });
+    const want = fieldsOf([sibling]).candidates[0];
+    const rowsOf = async (label, options, check) => {
+      const dir = path.join(await tempDir(`${label}-${hashed ? "hashed" : "plain"}`), "memory");
+      let rows = 0;
+      for (let from = 0; from < options.length; from += MAX_ASK_OPTIONS, rows += 1) {
+        const some = options.slice(from, from + MAX_ASK_OPTIONS);
+        const fields = fieldsOf(some);
+        assert.equal(fields.option_count, some.length, mode);
+        check(fields);
+        assert.deepEqual(await evaluation(dir, fields, { when: `2026-12-08T${String(10 + Math.floor(rows / 60)).padStart(2, "0")}:${String(rows % 60).padStart(2, "0")}:00Z`, incidentId: INCIDENT }), { trace: true, action: true });
+      }
+      const lines = await optionEvalLines(dir);
+      assert.deepEqual([lines.traces.length, lines.actions.length], [rows, rows], mode);
+      return lines;
+    };
+    // Alone: no row holds a candidate.
+    const alone = await rowsOf("native-secret-alone", refused, (fields) => assert.equal(Object.hasOwn(fields, "candidates"), false, mode));
+    for (const row of [...alone.traces, ...alone.actions]) assert.equal(Object.hasOwn(row.option_eval, "candidates"), false, mode);
+    for (const leak of [...LEAKS, "candidates", "hypothesis", "orders", DESCRIBE]) assert.equal(alone.text.includes(leak), false, `${leak} (${mode})`);
+    // Beside the clean tool call: it is the only candidate of every row.
+    const beside = await rowsOf("native-secret-beside", refused.flatMap((option, index) => (index % (MAX_ASK_OPTIONS - 1) === 0 ? [sibling, option] : [option])), (fields) => assert.deepEqual(fields.candidates, [want], mode));
+    for (const row of [...beside.traces, ...beside.actions]) assert.deepEqual(row.option_eval.candidates, [want], mode);
+    for (const leak of LEAKS) assert.equal(beside.text.includes(leak), false, `${leak} (${mode})`);
+    // Every other kind is a candidate of its row.
+    const others = Object.values(kept);
+    const keptLines = await rowsOf("native-secret-kept", others, (fields) => assert.equal(fields.candidates.length, fields.option_count, mode));
+    assert.equal([...keptLines.traces, ...keptLines.actions].reduce((sum, row) => sum + row.option_eval.candidates.length, 0), others.length * 2, mode);
+  }
+
+  // Through an <ASK_OPTIONS> request and the options command: the argument object of each tool call is what the
+  // gate was given, and a Secret in it leaves no candidate whatever the gate said.
+  const started = new Date();
+  const today = started.toISOString().slice(0, 10);
+  const dir = await tempDir("native-secret-cli");
+  const environments = [{ name: "lab", trust: "allow-all", kubeContext: LIVE_CTX, namespace: "kafka", kafka: "lab", ownership: { verifiedAt: today, gitopsManaged: false } }];
+  const config = path.join(dir, "clusters.json");
+  await writeFile(config, JSON.stringify({ environments }), "utf8");
+  const evalFile = path.join(dir, "eval.json");
+  await writeFile(evalFile, JSON.stringify({ enabled: true, backend: "deterministic" }), "utf8");
+  const pass = await startFixture({ kind: "pass" });
+  try {
+    const env = { KAFKA_SRE_CONFIG: config, KAFKA_SRE_VERIFIER_URL: pass.url, KAFKA_SRE_VERIFIER_TIMEOUT_MS: "20000", KAFKA_SRE_AUDIT: path.join(dir, "audit") };
+    const wantHash = optionEvalFields({ entries: [{ selectable: true, option: { tool: { name: DESCRIBE, arguments: TOPIC_ARGS } }, score: liveScore(80) }], operator: "shown", hashCandidates: true }).candidates[0].hypothesis_sha256;
+    // Each Secret as an object, as an object inside an argument, as JSON and as YAML.
+    const asked = Object.values(secrets).flatMap(({ native, yaml }) => [native, { namespace: "kafka", resource: native }, { manifest: JSON.stringify(native) }, { manifest: yaml }]);
+    const cards = [];
+    for (let from = 0; from < asked.length; from += MAX_ASK_OPTIONS - 1) {
+      const some = asked.slice(from, from + MAX_ASK_OPTIONS - 1);
+      cards.push({ question: "Which tool call is made?", options: [...some.slice(0, 2).map((args, index) => ({ label: `Apply ${index + 1}`, tool: { name: APPLY, arguments: args } })), { label: "Describe the topic", tool: { name: DESCRIBE, arguments: TOPIC_ARGS } }, ...some.slice(2).map((args, index) => ({ label: `Apply ${index + 3}`, tool: { name: APPLY, arguments: args } }))] });
+    }
+    for (const [index, request] of cards.entries()) {
+      const result = await evaluateAskOptions(request, { environments: listEnvironments({ environments }), environmentName: "lab", now: started, verifierOptions: { baseUrl: pass.url, timeoutMs: 20000 }, scorerOptions: { enabled: true, backend: "deterministic" } });
+      assert.equal(result.ok, true, result.reason);
+      assert.equal(result.options.length, request.options.length);
+      for (const hashed of [false, true]) {
+        const fields = optionEvalFields({ entries: result.options, operator: "shown", hashCandidates: hashed });
+        assert.equal(fields.option_count, request.options.length);
+        assert.equal(fields.candidates.length, 1, `card ${index}`);
+        assert.equal(hashed ? fields.candidates[0].hypothesis_sha256 : hashOptionHypothesis(fields.candidates[0].hypothesis), wantHash, `card ${index}`);
+        const memory = path.join(await tempDir(`native-secret-ask-${index}-${hashed ? "hashed" : "plain"}`), "memory");
+        assert.deepEqual(await evaluation(memory, fields, { incidentId: INCIDENT }), { trace: true, action: true });
+        const lines = await optionEvalLines(memory);
+        for (const row of [lines.traces[0], lines.actions[0]]) assert.equal(row.option_eval.candidates.length, 1);
+        for (const leak of [...LEAKS, "Apply", "Describe the topic"]) assert.equal(lines.text.includes(leak), false, `${leak} (card ${index})`);
+      }
+      const file = path.join(dir, `options-${index}.json`);
+      await writeFile(file, JSON.stringify(request), "utf8");
+      const cli = await runNode(["src/cli.mjs", "options", "--cluster", "lab", "--config", config, "--option-eval-config", evalFile, "--file", file, "--no-llm", "--memory", path.join(dir, "memory"), "--incident-id", "inc_lab.w4-native"], { env });
+      assert.equal(cli.code, 0, cli.stderr);
+    }
+    const lines = await optionEvalLines(path.join(dir, "memory"));
+    assert.deepEqual([lines.traces.length, lines.actions.length], [cards.length, cards.length]);
+    for (const [index, row] of [...lines.traces, ...lines.actions].entries()) {
+      assert.equal(row.option_eval.option_count, cards[index % cards.length].options.length);
+      assert.deepEqual(row.option_eval.candidates.map((item) => item.hypothesis_sha256), [wantHash], "only the topic is a candidate");
+    }
+    assert.equal(lines.text.split("hypothesis_sha256").length - 1, cards.length * 2);
+    for (const leak of [...LEAKS, "Apply", "Describe the topic", DESCRIBE]) assert.equal(lines.text.includes(leak), false, leak);
+  } finally {
+    await pass.close();
   }
 });
