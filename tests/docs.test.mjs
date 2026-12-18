@@ -537,6 +537,8 @@ test("the pages describe the option comparison route and the offline replay as t
     "in `flock /tmp/kubectl sudo kubectl ...` the file is `/tmp/kubectl` and the command is behind `sudo`, so it is credited with nothing",
     "Its `-c` and `--command` take the command as one text and are not read.",
     "Its `-h`, `-V`, `--help` and `--version` run no command and are credited with nothing.",
+    "A word that is nothing but empty quotes (`\"\"` or `''`) anywhere on a command line is credited with nothing, because the tokenizer drops empty words and the flags and operands after it would be read one place to the left: in `exec -a \"\" -c kubectl ...` the `-c` would be read as the label, and in `kubectl ... --user \"\" --kubeconfig=...` the kubeconfig as the user.",
+    "Empty quotes inside a quoted word (`'foo \"\" bar'`) are that word's own text.",
     "A program or wrapper word that holds whitespace is never read: `'ssh bastion /usr/bin/kubectl'` is one quoted word that ends in `kubectl`, and it is not `kubectl`.",
     "`watch` gives the words after its flags, joined with spaces, to `sh -c`, so `watch` is read only when none of those words is empty or holds whitespace or a character a shell would split or interpret",
     "`flock` (`-s`, `-x`, `-u`, `-n`, `-o`, `-F`, `-e`, `--shared`, `--exclusive`, `--unlock`, `--nb`, `--nonblock`, `--close`, `--no-fork`, `-w`, `--wait`, `--timeout`, `-E`, `--conflict-exit-code`)",

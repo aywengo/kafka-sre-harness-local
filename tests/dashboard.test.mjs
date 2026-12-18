@@ -4782,6 +4782,97 @@ test("POST /api/options credits nothing to flock -h, a program word with whitesp
   ]);
 });
 
+// A word that is nothing but empty quotes. The tokenizer of the write gate
+// drops it, and the word after it would be read in its place: -c as the label
+// of exec -a, -i as the folder of env -C, sudo's place taken by the lock file,
+// and another kubeconfig as the value of --user.
+const EMPTY_QUOTED_WORD = Object.freeze([
+  `exec -a "" -c ${TOPIC_READ}`,
+  `exec -a '' -c ${TOPIC_READ}`,
+  `env -C "" -i ${TOPIC_READ}`,
+  `flock -w "" /tmp/l sudo ${TOPIC_READ}`,
+  `${TOPIC_READ} --user "" --kubeconfig=/tmp/other.yaml`,
+  `${TOPIC_READ} --user '' --kubeconfig /tmp/other.yaml`,
+  `${TOPIC_READ} ""''`,
+]);
+// Empty quotes inside a quoted word are that word's own text.
+const QUOTES_INSIDE_A_WORD = Object.freeze([
+  `exec -a 'foo "" bar' ${TOPIC_READ}`,
+  `exec -a 'foo "" bar' watch ${TOPIC_READ}`,
+  `exec -a "foo '' bar" watch -n 5 ${TOPIC_READ}`,
+]);
+
+test("a word of empty quotes anywhere on a line is credited with nothing, and empty quotes inside a quoted word are not one", () => {
+  for (const command of QUOTES_INSIDE_A_WORD) {
+    assert.equal(wrapperMovesKubeconfig(command), false, command);
+    assert.notEqual(optionEvidenceUnits(asCommand(command), DEMO), null, command);
+    assert.deepEqual(credit(asCommand(command), [ENV_WIDE]), [CFS_COLLECTOR], command);
+    assert.deepEqual(credit(asCommand(command), [OF_TOPIC]), [ISR_COLLECTOR], command);
+    assert.deepEqual(credit(asCommand(command), [ENV_WIDE, OF_TOPIC]), [CFS_COLLECTOR, ISR_COLLECTOR], command);
+  }
+  for (const command of [
+    ...EMPTY_QUOTED_WORD,
+    // In front, at the end, between tabs, twice over, and in each kind of quote.
+    `"" ${TOPIC_READ}`,
+    `'' ${TOPIC_READ}`,
+    `${TOPIC_READ} ''`,
+    `${TOPIC_READ} ""`,
+    `${TOPIC_READ} """"`,
+    `${TOPIC_READ} ''""''`,
+    `kubectl --context replay-demo -n kafka get\t""\tkafkatopic orders`,
+    `kubectl --context replay-demo -n "" kafka get kafkatopic orders`,
+    `kubectl --context "" replay-demo -n kafka get kafkatopic orders`,
+    `nohup "" ${TOPIC_READ}`,
+    `nice -n "" 5 ${TOPIC_READ}`,
+    `timeout '' 5 ${TOPIC_READ}`,
+    `exec -a 'foo "" bar' "" ${TOPIC_READ}`,
+    // The round 7 lines, which a rule for watch alone used to hold.
+    'watch kubectl get pods ""',
+    `watch ${TOPIC_READ} ""`,
+    `watch ${TOPIC_READ} ''`,
+    // A quote that is left open.
+    `${TOPIC_READ} "`,
+    `kubectl --context replay-demo -n kafka get kafkatopic 'orders`,
+  ]) {
+    assert.equal(wrapperMovesKubeconfig(command), true, command);
+    assert.equal(optionEvidenceUnits(asCommand(command), DEMO), null, command);
+    assert.deepEqual(credit(asCommand(command), [ENV_WIDE]), [], `${command}: not the read of the whole environment`);
+    assert.deepEqual(credit(asCommand(command), [OF_TOPIC]), [], `${command}: not the read of the topic`);
+    assert.deepEqual(credit(asCommand(command), [ENV_WIDE, OF_TOPIC]), [], command);
+  }
+  // A word with anything beside its empty quotes is kept by the tokenizer, and nothing shifts.
+  for (const command of [
+    `kubectl --context="replay-demo" -n 'kafka' get kafkatopic "orders"`,
+    `kubectl --context replay-demo -n kafka get kafkatopic ""orders`,
+    `kubectl --context replay-demo -n kafka get kafkatopic orders''`,
+    `kubectl --context replay-demo -n kafka get kafkatopic or""ders`,
+    `exec -a ""'x' ${TOPIC_READ}`,
+    // Two spaces after a quoted word, and a space at the end of the line, are no words at all.
+    `kubectl --context "replay-demo"  -n kafka get kafkatopic orders`,
+    `exec -a 'x' ${TOPIC_READ} `,
+    `exec -a 'x'\t\t${TOPIC_READ}`,
+  ]) {
+    assert.equal(wrapperMovesKubeconfig(command), false, command);
+    assert.deepEqual(credit(asCommand(command), [ENV_WIDE, OF_TOPIC]), [CFS_COLLECTOR, ISR_COLLECTOR], command);
+  }
+  // --foo="" is a word of its own with an empty value. The walker reads on, and the flag is judged as any other.
+  assert.equal(wrapperMovesKubeconfig(`${TOPIC_READ} --field-selector=""`), false);
+  assert.equal(wrapperMovesKubeconfig(`env FOO="" ${TOPIC_READ}`), false);
+  assert.deepEqual(credit(asCommand(`env FOO="" ${TOPIC_READ}`), [ENV_WIDE, OF_TOPIC]), [CFS_COLLECTOR, ISR_COLLECTOR]);
+  // What is not text is not read.
+  for (const command of [undefined, null, 5, ["kubectl"], { command: TOPIC_READ }]) assert.equal(wrapperMovesKubeconfig(command), true, String(command));
+});
+
+test("POST /api/options credits nothing to a line with a word of empty quotes, and keeps the credit when the quotes are inside a word", async () => {
+  await routeCredits([
+    ...QUOTES_INSIDE_A_WORD.map((command) => [command, BOTH]),
+    ...EMPTY_QUOTED_WORD.map((command) => [command, []]),
+    [`"" ${TOPIC_READ}`, []],
+    [`watch ${TOPIC_READ} ''`, []],
+    [`env FOO="" ${TOPIC_READ}`, BOTH],
+  ]);
+});
+
 test("POST /api/options keeps the credit of a read behind exec -a whatever the label, and takes it away with exec -c", async () => {
   const { paths, receipt, server } = await optionsFixture({ alone: true });
   const sorted = (ids) => ids.slice().sort();

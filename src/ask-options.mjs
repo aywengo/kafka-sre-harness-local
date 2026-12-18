@@ -649,9 +649,44 @@ function manifestUnits(text, placed) {
   return units;
 }
 
-// True when a command line is plain words: every quote is closed and nothing in
-// it is left for a shell to expand, chain or redirect.
+// True when a word of the line is nothing but quotes with nothing in them
+// ("", '', ""''), or a quote is left open. The tokenizer of the write gate
+// drops such a word, and every word after it then stands one place to the left:
+// in exec -a "" -c the -c would be read as the label, and in
+// --user "" --kubeconfig=/tmp/other.yaml the kubeconfig as the user. Quotes
+// inside a quoted word ('foo "" bar') are that word's own text, and a word with
+// anything beside its empty quotes (--foo="") is kept by the tokenizer.
+function hasEmptyQuotedWord(command) {
+  let quote = null;
+  let hasChars = false;
+  let sawQuote = false;
+  for (const c of String(command)) {
+    if (quote) {
+      if (c === quote) quote = null;
+      else hasChars = true;
+      continue;
+    }
+    if (c === '"' || c === "'") {
+      quote = c;
+      sawQuote = true;
+      continue;
+    }
+    if (c === " " || c === "\t") {
+      if (sawQuote && !hasChars) return true;
+      hasChars = false;
+      sawQuote = false;
+      continue;
+    }
+    hasChars = true;
+  }
+  return quote !== null || (sawQuote && !hasChars);
+}
+
+// True when a command line is plain words: every quote is closed, no word is
+// an empty pair of quotes, and nothing in it is left for a shell to expand,
+// chain or redirect.
 function plainCommandLine(command) {
+  if (typeof command !== "string" || hasEmptyQuotedWord(command)) return false;
   let quote = null;
   for (const c of command) {
     if (quote) {
@@ -1019,9 +1054,6 @@ const WATCH_FLAGS = Object.freeze({
 // A word a shell would split or read as more than the word itself: an empty
 // word, or one with whitespace, a quote, or a character the shell acts on.
 const SHELL_READS = /[\s"'$`*?[\]{}~<>|&;()!\\#]/;
-// An empty word written as "" or '' on the line. The tokenizer of the write
-// gate drops it, so it is looked for in the text itself.
-const EMPTY_WORD = /(?:^|[ \t])(?:""|'')+(?=[ \t]|$)/;
 
 // The words of a wrapper that only takes "--" before its command.
 function bareWrapper(words, from) {
@@ -1029,8 +1061,8 @@ function bareWrapper(words, from) {
   return from < words.length && words[from].startsWith("-") ? STOP : from;
 }
 
-// The local wrappers this reader knows. Each takes the words, the index after
-// the wrapper's own name and the line as it was written, reads the wrapper's flags and their operands,
+// The local wrappers this reader knows. Each takes the words and the index
+// after the wrapper's own name, reads the wrapper's flags and their operands,
 // and returns the index of the word it runs, or STOP when it clears or changes
 // what KUBECONFIG and HOME say, or has a flag this reader does not know.
 const LOCAL_WRAPPERS = {
@@ -1136,10 +1168,11 @@ const LOCAL_WRAPPERS = {
   // watch joins the words after its flags with spaces and gives the text to
   // sh -c. A word that holds a space is then more than one word, and
   // 'ssh bastion /usr/bin/kubectl' runs ssh. So every word after the flags, to
-  // the end of the line, has to be one the shell leaves as it is.
-  watch(words, from, line) {
+  // the end of the line, has to be one the shell leaves as it is. An empty
+  // word ("") never comes this far: the walker stops at it on any line.
+  watch(words, from) {
     const at = ownFlags(words, from, WATCH_FLAGS);
-    if (at === STOP || at >= words.length || EMPTY_WORD.test(line)) return STOP;
+    if (at === STOP || at >= words.length) return STOP;
     return words.slice(at).some((word) => word === "" || SHELL_READS.test(word)) ? STOP : at;
   },
   stdbuf: flagsOnly({ value: ["-i", "--input", "-o", "--output", "-e", "--error"] }),
@@ -1174,6 +1207,8 @@ Object.freeze(LOCAL_WRAPPERS);
 // not know, a flag of a wrapper it does not know, and a line with no kubectl,
 // oc, helm or Kafka tool at the end of its wrappers are not read either.
 export function wrapperMovesKubeconfig(command) {
+  // An empty quoted word would be dropped below, and the words after it read one place to the left.
+  if (typeof command !== "string" || hasEmptyQuotedWord(command)) return true;
   let words = [];
   try {
     words = tokenize(command).map(String);
@@ -1194,7 +1229,7 @@ export function wrapperMovesKubeconfig(command) {
     // A local wrapper is known by its own name alone, in any folder: nice.sh and env.exe are other programs.
     const local = words[i].split(/[/\\]/).pop();
     if (ELSEWHERE.has(program) || !Object.hasOwn(LOCAL_WRAPPERS, local)) return true;
-    i = LOCAL_WRAPPERS[local](words, i + 1, String(command));
+    i = LOCAL_WRAPPERS[local](words, i + 1);
     if (i === STOP) return true;
   }
   return true;
