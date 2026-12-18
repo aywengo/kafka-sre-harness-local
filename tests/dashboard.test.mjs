@@ -3082,13 +3082,17 @@ const DELETE_PVC = "kubectl --context replay-demo -n kafka delete pvc data-demo-
 // diagnose run of that scenario prints. The diagnose run reads only what the
 // scenario recorded, and the verifier is the scenario's offline one. The
 // dashboard's own folder has no memory/ unless the test makes one.
-async function optionsFixture() {
+// With { edit, symptom, parameters } the scenario is changed in memory first, and
+// the diagnose run is of that symptom with those parameters. With alone, the
+// dashboard holds that one environment and no other.
+async function optionsFixture({ edit = null, symptom = null, parameters = { topic: "orders" }, alone = false } = {}) {
   const scenario = JSON.parse(await readFileRaw(path.join(REPLAY_FIXTURES, "urp-spike.json"), "utf8"));
+  if (edit) edit(scenario);
   const root = await mkdtemp(path.join(tmpdir(), "kafka-sre-dash-options-"));
   const configDir = path.join(root, "config");
   await mkdir(configDir, { recursive: true });
   await mkdir(path.join(root, "outbox"), { recursive: true });
-  const environments = [
+  const environments = alone ? [scenario.environment] : [
     scenario.environment,
     { ...scenario.environment, name: "lab", kubeContext: "replay-lab" },
     { ...scenario.environment, name: "demo-other-ns", namespace: "kafka-two" },
@@ -3107,7 +3111,7 @@ async function optionsFixture() {
   const scratch = await mkdtemp(path.join(tmpdir(), "kafka-sre-dash-options-diagnose-"));
   const printed = [];
   const run = await runDiagnose({
-    args: { cluster: "demo", selector: "symptom", value: scenario.symptom, dryRun: false, json: true, parameters: { topic: "orders" } },
+    args: { cluster: "demo", selector: "symptom", value: symptom ?? scenario.symptom, dryRun: false, json: true, parameters },
     config: { environments: [scenario.environment] },
     lockFile: path.join(scratch, "loop.lock"),
     auditDir: path.join(scratch, "audit"),
@@ -3831,13 +3835,240 @@ test("a Pod stands for a broker only when it is a broker Pod of this environment
   const strimzi = (cluster, index) => `    strimzi.io/cluster: ${cluster}\n    strimzi.io/broker-role: "true"\n${index === null ? "" : `    apps.kubernetes.io/pod-index: "${index}"\n`}`;
   assert.deepEqual(credit(pod("demo-broker-1"), scopes), [BROKER_COLLECTOR], "by name");
   assert.deepEqual(credit(pod("demo-brokers-1", strimzi("demo", 1)), scopes), [BROKER_COLLECTOR], "a node pool Pod, by its labels");
-  assert.deepEqual(credit(pod("demo-brokers-1", strimzi("demo", null)), scopes), [BROKER_COLLECTOR], "a node pool Pod, by its labels and the number its name ends in");
+  assert.deepEqual(credit(pod("demo-brokers-1", strimzi("demo", null)), scopes), [], "a node pool Pod with no pod-index: the number its name ends in is not its index");
+  assert.deepEqual(credit(pod("demo-brokers-1", strimzi("demo", null)), both), [CFS_COLLECTOR], "and it is still a Pod of the namespace");
   assert.deepEqual(credit(pod("demo-brokers-2", strimzi("demo", 2)), scopes), [], "another broker");
   assert.deepEqual(credit(pod("redis-1"), scopes), [], "not a broker");
   assert.deepEqual(credit(pod("postgres-1", `    app: postgres\n    apps.kubernetes.io/pod-index: "1"\n`), scopes), [], "a pod-index on a Pod that is not a broker");
   assert.deepEqual(credit(pod("demo-controllers-1", `    strimzi.io/cluster: demo\n    strimzi.io/broker-role: "false"\n    apps.kubernetes.io/pod-index: "1"\n`), scopes), [], "a controller of the cluster");
+  assert.deepEqual(credit(pod("demo-controllers-1", `    strimzi.io/cluster: demo\n    strimzi.io/broker-role: "false"\n    apps.kubernetes.io/pod-index: "1"\n`), both), [], "a controller of the cluster is not read at all");
   assert.deepEqual(credit(pod("other-broker-1", strimzi("other", 1)), both), [], "a broker of another cluster: nothing at all");
   assert.deepEqual(credit(pod("demo-broker-1", strimzi("demo", 2)), scopes), [], "a name and a label that disagree");
+});
+
+// ---- round 4: a Pod's index is never guessed, and a field that is not a mapping is not read as missing ----
+
+const BROKER_SYMPTOM = "ksre:symptom/broker-crashloop";
+const PODS_OF_BROKER_1 = "kubectl --context replay-demo -n kafka get pods -l strimzi.io/cluster=demo,apps.kubernetes.io/pod-index=1 -o wide";
+const PVCS = "kubectl --context replay-demo -n kafka get pvc -l strimzi.io/cluster=demo";
+const STORAGE_COLLECTOR = "ksre:collector/inspect-storage-status";
+// A read of the whole environment that stays one when a broker is asked for.
+const STORAGE_WIDE = Object.freeze({ collector: STORAGE_COLLECTOR, params: {} });
+const podManifest = (name, labels = "") => `apiVersion: v1\nkind: Pod\nmetadata:\n  name: ${name}\n  namespace: kafka\n${labels === "" ? "" : `  labels:\n${labels}`}spec:\n  containers:\n    - name: main\n      image: example.invalid/image:1\n`;
+const brokerLabels = ({ cluster = "demo", role = '"true"', index = null } = {}) => `    strimzi.io/cluster: ${cluster}\n${role === null ? "" : `    strimzi.io/broker-role: ${role}\n`}${index === null ? "" : `    apps.kubernetes.io/pod-index: ${index}\n`}`;
+// Each Pod manifest, and what a run that read the whole environment and broker 1 is evidence for.
+const POD_CASES = Object.freeze([
+  // A node pool Pod: its name is not one of the two canonical forms, so the labels have to say all of it.
+  ["node pool Pod, index 1", podManifest("demo-brokers-1", brokerLabels({ index: '"1"' })), [STORAGE_COLLECTOR, BROKER_COLLECTOR]],
+  ["node pool Pod, no index", podManifest("demo-brokers-1", brokerLabels()), [STORAGE_COLLECTOR]],
+  ["node pool Pod, index 2", podManifest("demo-brokers-1", brokerLabels({ index: '"2"' })), [STORAGE_COLLECTOR]],
+  ["node pool Pod, index 1, no broker-role", podManifest("demo-brokers-1", brokerLabels({ role: null, index: '"1"' })), [STORAGE_COLLECTOR]],
+  ["node pool Pod, broker-role false", podManifest("demo-brokers-1", brokerLabels({ role: '"false"', index: '"1"' })), []],
+  ["node pool Pod, broker-role True",podManifest("demo-brokers-1", brokerLabels({ role: '"True"', index: '"1"' })), []],
+  ["node pool Pod, broker-role empty", podManifest("demo-brokers-1", brokerLabels({ role: '""', index: '"1"' })), []],
+  ["node pool Pod, index one", podManifest("demo-brokers-1", brokerLabels({ index: "one" })), []],
+  ["node pool Pod, index 01", podManifest("demo-brokers-1", brokerLabels({ index: '"01"' })), []],
+  ["node pool Pod, index -1", podManifest("demo-brokers-1", brokerLabels({ index: '"-1"' })), []],
+  ["node pool Pod, index empty", podManifest("demo-brokers-1", brokerLabels({ index: '""' })), []],
+  ["node pool Pod, index a list", podManifest("demo-brokers-1", brokerLabels({ index: "[]" })), []],
+  // The two canonical names say which broker by themselves.
+  ["canonical name, no labels", podManifest("demo-kafka-1"), [STORAGE_COLLECTOR, BROKER_COLLECTOR]],
+  ["canonical name, broker labels, no index", podManifest("demo-broker-1", brokerLabels()), [STORAGE_COLLECTOR, BROKER_COLLECTOR]],
+  // A controller-only Pod carries the same name as a broker would.
+  ["canonical name, broker-role false", podManifest("demo-kafka-1", brokerLabels({ role: '"false"' })), []],
+  ["canonical name, broker-role false, no cluster label", podManifest("demo-kafka-1", `    strimzi.io/broker-role: "false"\n`), []],
+  ["canonical name, malformed index", podManifest("demo-kafka-1", brokerLabels({ index: "one" })), []],
+  ["canonical name, index of another broker", podManifest("demo-kafka-1", brokerLabels({ role: null, index: '"2"' })), []],
+]);
+
+test("a Pod whose name is not canonical is a broker only with an explicit pod-index, and a controller or a malformed index is not read", () => {
+  const scopes = [STORAGE_WIDE, OF_BROKER];
+  for (const [what, manifest, expected] of POD_CASES) assert.deepEqual(credit(asManifest(manifest), scopes), expected, what);
+  // Taking the label out takes the credit away, and putting it back gives it back.
+  const withIndex = podManifest("demo-brokers-1", brokerLabels({ index: '"1"' }));
+  const without = withIndex.replace('    apps.kubernetes.io/pod-index: "1"\n', "");
+  assert.notEqual(without, withIndex);
+  assert.deepEqual(credit(asManifest(without), [OF_BROKER]), []);
+  assert.deepEqual(credit(asManifest(withIndex), [OF_BROKER]), [BROKER_COLLECTOR]);
+  // A read of broker 0, and a name that ends in 0: the same.
+  const zero = [{ collector: BROKER_COLLECTOR, params: { broker_id: 0 } }];
+  assert.deepEqual(credit(asManifest(podManifest("demo-brokers-0", brokerLabels())), zero), []);
+  assert.deepEqual(credit(asManifest(podManifest("demo-brokers-0", brokerLabels({ index: '"0"' }))), zero), [BROKER_COLLECTOR]);
+  // A Pod that is not of this cluster: with a plain index it is no broker and is still read, and with a malformed
+  // index or a broker-role that is not "true" it is not read, whatever cluster it is of.
+  assert.deepEqual(credit(asManifest(podManifest("postgres-1", `    app: postgres\n    apps.kubernetes.io/pod-index: "1"\n`)), scopes), [STORAGE_COLLECTOR]);
+  assert.deepEqual(credit(asManifest(podManifest("postgres-1", `    app: postgres\n    apps.kubernetes.io/pod-index: "00001"\n`)), scopes), []);
+  assert.deepEqual(credit(asManifest(podManifest("postgres-1", `    app: postgres\n    strimzi.io/broker-role: "false"\n`)), scopes), []);
+  assert.deepEqual(credit(asManifest(podManifest("postgres-1", `    app: postgres\n    strimzi.io/broker-role: "true"\n    apps.kubernetes.io/pod-index: "1"\n`)), scopes), [STORAGE_COLLECTOR], "broker-role true without the cluster label names no broker");
+});
+
+// A verifier that passes any manifest, so that on the two scoring paths the
+// reading of the manifest is the only thing left that can withhold a read.
+function lenientManifestFetch(inner) {
+  return async (url, init) => {
+    if (!String(url).endsWith("/v1/check-manifest")) return inner(url, init);
+    // The stand-in verifier is asked about a manifest it passes, whatever the option holds.
+    return inner(url, { ...init, body: JSON.stringify({ ...JSON.parse(String(init?.body ?? "{}")), manifest_yaml: topicManifest("orders") }) });
+  };
+}
+
+// A Pod manifest never gets as far as being credited on the two scoring paths:
+// the write gate redirects it to the resource that owns the Pod, and a refused
+// option is credited with nothing. So there the label makes no difference, and
+// the difference it makes is in the test above, on the function both paths use.
+test("evaluateAskOptions and POST /api/options refuse every Pod manifest and credit it with no read, with or without a pod-index", async () => {
+  const { scenario, paths, receipt, server } = await optionsFixture({
+    symptom: BROKER_SYMPTOM,
+    parameters: { broker_id: 1 },
+    alone: true,
+    edit: (value) => {
+      value.plans[BROKER_SYMPTOM] = { collectors: [STORAGE_COLLECTOR, BROKER_COLLECTOR], rootCauses: [] };
+      value.recordedReads.push({ command: PVCS, return_code: 0, stdout: "NAME STATUS VOLUME CAPACITY ACCESS MODES STORAGECLASS AGE\ndata-demo-broker-0 Bound pv-0 100Gi RWO standard 1d\ndata-demo-broker-1 Bound pv-1 100Gi RWO standard 1d\n" });
+      value.recordedReads.push({ command: PODS_OF_BROKER_1, return_code: 0, stdout: "NAME READY STATUS RESTARTS AGE IP NODE\ndemo-broker-1 1/1 Running 0 1d 10.0.0.1 node-1\n" });
+    },
+  });
+  const sorted = (ids) => ids.slice().sort();
+  const read = sorted([STORAGE_COLLECTOR, BROKER_COLLECTOR]);
+  assert.deepEqual(sorted(receipt.observedCollectors), read, "the run read the environment and broker 1");
+  assert.deepEqual(receipt.mappedCollectors.find((mapped) => mapped.collector === BROKER_COLLECTOR).params, { broker_id: 1 });
+  const groups = [];
+  for (let at = 0; at < POD_CASES.length; at += 5) groups.push(POD_CASES.slice(at, at + 5));
+  // With the stand-in verifier as it is, and with one that passes any manifest: the gate refuses a Pod before either.
+  for (const fetchImpl of [server.fetchImpl, lenientManifestFetch(server.fetchImpl)]) {
+    for (const group of groups) {
+      const options = group.map(([label, manifest]) => ({ label, manifest_yaml: manifest }));
+      const result = await evaluateAskOptions({ question: "Which Pod?", options }, {
+        environments: listEnvironmentsOf({ environments: [scenario.environment] }),
+        environmentName: "demo",
+        now: new Date(scenario.now),
+        verifierOptions: { baseUrl: OFFLINE_VERIFIER, fetchImpl, timeoutMs: 3000 },
+        scorerOptions: { enabled: true, backend: "deterministic", timeoutMs: 1000 },
+        requiredCollectors: [STORAGE_COLLECTOR, BROKER_COLLECTOR],
+        observedCollectors: [STORAGE_COLLECTOR, BROKER_COLLECTOR],
+        observedScopes: [STORAGE_WIDE, OF_BROKER],
+        observedNamespace: "kafka",
+      });
+      assert.equal(result.ok, true, JSON.stringify(result));
+      for (const [label] of group) {
+        const option = result.options.find((entry) => entry.label === label);
+        assert.equal(option.blocked, true, label);
+        assert.deepEqual(option.score.observed, [], label);
+      }
+    }
+    await withDashboard(paths, { ...server, fetchImpl }, async ({ post }) => {
+      for (const group of groups) {
+        const options = group.map(([label, manifest]) => ({ label, manifest_yaml: manifest }));
+        const answer = await post("/api/options", { cluster: "demo", question: "Which Pod?", symptom: BROKER_SYMPTOM, diagnose: receipt, options });
+        assert.equal(answer.status, 200, JSON.stringify(answer.body));
+        assert.deepEqual(sorted(answer.body.observed_collectors), read, "the run observed both");
+        for (const [label] of group) {
+          const option = byLabel(answer.body, label);
+          assert.deepEqual([option.blocked, option.selectable, option.shows, option.solves_percent], [true, false, "", 0], label);
+          assert.deepEqual(option.observed_collectors, [], label);
+        }
+      }
+      // The same receipts do count on this path for an option that is not refused and names broker 1, and not for broker 2.
+      const reads = await post("/api/options", { cluster: "demo", question: "Which read?", symptom: BROKER_SYMPTOM, diagnose: receipt, options: [
+        { label: "Get broker 1", command: "kubectl --context replay-demo -n kafka get pod demo-broker-1" },
+        { label: "Get broker 2", command: "kubectl --context replay-demo -n kafka get pod demo-broker-2" },
+        { label: "Get a node pool Pod", command: "kubectl --context replay-demo -n kafka get pod demo-brokers-1" },
+      ] });
+      assert.equal(reads.status, 200, JSON.stringify(reads.body));
+      for (const option of reads.body.options) assert.equal(option.blocked, false, `${option.label}: ${option.gate_reason}`);
+      assert.deepEqual(sorted(byLabel(reads.body, "Get broker 1").observed_collectors), read);
+      assert.deepEqual(byLabel(reads.body, "Get broker 2").observed_collectors, [STORAGE_COLLECTOR]);
+      assert.deepEqual(byLabel(reads.body, "Get a node pool Pod").observed_collectors, [STORAGE_COLLECTOR]);
+    });
+  }
+});
+
+// A KafkaTopic and friends with a field that is there and is not a mapping.
+const topicWith = ({ labels = "  labels:\n    strimzi.io/cluster: demo\n", annotations = "", spec = "spec:\n  partitions: 12\n" } = {}) =>
+  `apiVersion: kafka.strimzi.io/v1\nkind: KafkaTopic\nmetadata:\n  name: orders\n  namespace: kafka\n${labels}${annotations}${spec}`;
+const connectWith = (spec) => `apiVersion: kafka.strimzi.io/v1\nkind: KafkaConnect\nmetadata:\n  name: connect\n  namespace: kafka\n  labels:\n    strimzi.io/cluster: demo\n${spec}`;
+const BOTH_READS = Object.freeze([CFS_COLLECTOR, ISR_COLLECTOR]);
+const MAPPING_CASES = Object.freeze([
+  // A field that is not there, or is a mapping without the key: metadata.name is the topic.
+  ["topic, spec with partitions only", topicWith(), BOTH_READS],
+  ["topic, no spec", topicWith({ spec: "" }), BOTH_READS],
+  ["topic, an empty spec mapping", topicWith({ spec: "spec: {}\n" }), BOTH_READS],
+  ["topic, no labels", topicWith({ labels: "" }), BOTH_READS],
+  ["topic, annotations that are a mapping", topicWith({ annotations: "  annotations:\n    example.io/owner: team\n" }), BOTH_READS],
+  // A field that is there and is not a mapping: the manifest is not read.
+  ["topic, spec a text", topicWith({ spec: "spec: broken\n" }), []],
+  ["topic, spec a list", topicWith({ spec: "spec: []\n" }), []],
+  ["topic, spec null", topicWith({ spec: "spec: null\n" }), []],
+  ["topic, spec with nothing after it", topicWith({ spec: "spec:\n" }), []],
+  ["topic, spec a list of mappings", topicWith({ spec: "spec:\n  - topicName: orders\n" }), []],
+  ["topic, labels a text", topicWith({ labels: "  labels: broken\n" }), []],
+  ["topic, labels a list", topicWith({ labels: "  labels: []\n" }), []],
+  ["topic, annotations a list", topicWith({ annotations: "  annotations: []\n" }), []],
+  ["topic, annotations a text", topicWith({ annotations: "  annotations: broken\n" }), []],
+  ["topic, annotations null", topicWith({ annotations: "  annotations: null\n" }), []],
+  // Kafka Connect: the group is in spec.config.
+  ["connect, config a mapping with no group.id", connectWith("spec:\n  replicas: 3\n  config:\n    offset.storage.topic: connect-offsets\n"), [CFS_COLLECTOR]],
+  ["connect, no config", connectWith("spec:\n  replicas: 3\n"), [CFS_COLLECTOR]],
+  ["connect, config a text", connectWith("spec:\n  replicas: 3\n  config: broken\n"), []],
+  ["connect, config a list", connectWith("spec:\n  replicas: 3\n  config: []\n"), []],
+  ["connect, spec a text", connectWith("spec: broken\n"), []],
+]);
+
+test("a spec, labels, annotations or config that is there and is not a mapping is not read as if it were missing", async () => {
+  const scopes = [ENV_WIDE, OF_TOPIC];
+  for (const [what, manifest, expected] of MAPPING_CASES) assert.deepEqual(credit(asManifest(manifest), scopes), expected, what);
+  // Each kind of read alone: a manifest that is not read gets neither.
+  for (const [what, manifest, expected] of MAPPING_CASES) {
+    if (expected.length > 0) continue;
+    assert.deepEqual(credit(asManifest(manifest), [ENV_WIDE]), [], `${what}: the read of the whole environment`);
+    assert.deepEqual(credit(asManifest(manifest), [OF_TOPIC]), [], `${what}: the read of the topic`);
+    assert.equal(optionEvidenceUnits(asManifest(manifest), DEMO), null, what);
+  }
+  // One such document among good ones takes the whole manifest out.
+  assert.deepEqual(credit(asManifest(`${topicWith()}---\n${topicWith({ spec: "spec: broken\n" })}`), scopes), []);
+  // A consumer group with a spec that is not a mapping is not named by its metadata.name either.
+  assert.deepEqual(credit(asManifest(yamlDoc("KafkaConsumerGroup", "orders-consumer")), [OF_GROUP]), [GROUP_COLLECTOR]);
+  assert.deepEqual(credit(asManifest(`${yamlDoc("KafkaConsumerGroup", "orders-consumer")}spec: broken\n`), [OF_GROUP]), []);
+  // Kafka Connect: a group.id in a config that is a mapping still names the group.
+  assert.deepEqual(credit(asManifest(connectWith("spec:\n  config:\n    group.id: orders-consumer\n")), [OF_GROUP]), [GROUP_COLLECTOR]);
+
+  const { scenario, paths, receipt, server } = await optionsFixture();
+  const groups = [];
+  for (let at = 0; at < MAPPING_CASES.length; at += 5) groups.push(MAPPING_CASES.slice(at, at + 5));
+  const sorted = (ids) => ids.slice().sort();
+  // With the stand-in verifier as it is, and with one that passes any manifest.
+  for (const fetchImpl of [server.fetchImpl, lenientManifestFetch(server.fetchImpl)]) {
+    for (const group of groups) {
+      const result = await evaluateAskOptions({ question: "Which manifest?", options: group.map(([label, manifest]) => ({ label, manifest_yaml: manifest })) }, {
+        environments: listEnvironmentsOf({ environments: [scenario.environment] }),
+        environmentName: "demo",
+        now: new Date(scenario.now),
+        verifierOptions: { baseUrl: OFFLINE_VERIFIER, fetchImpl, timeoutMs: 3000 },
+        scorerOptions: { enabled: true, backend: "deterministic", timeoutMs: 1000 },
+        requiredCollectors: [CFS_COLLECTOR, ISR_COLLECTOR],
+        observedCollectors: [CFS_COLLECTOR, ISR_COLLECTOR],
+        observedScopes: scopes,
+        observedNamespace: "kafka",
+      });
+      assert.equal(result.ok, true, JSON.stringify(result));
+      for (const [label, , expected] of group) {
+        const option = result.options.find((entry) => entry.label === label);
+        assert.equal(option.blocked, false, `${label}: the option was scored, not refused`);
+        assert.deepEqual(sorted(option.score.observed), sorted(expected), label);
+      }
+    }
+    await withDashboard(paths, { ...server, fetchImpl }, async ({ post }) => {
+      for (const group of groups) {
+        const answer = await post("/api/options", { cluster: "demo", question: "Which manifest?", symptom: URP_SYMPTOM, diagnose: receipt, options: group.map(([label, manifest]) => ({ label, manifest_yaml: manifest })) });
+        assert.equal(answer.status, 200, JSON.stringify(answer.body));
+        for (const [label, , expected] of group) {
+          const option = byLabel(answer.body, label);
+          assert.equal(option.blocked, false, `${label}: the option was scored, not refused`);
+          assert.deepEqual(sorted(option.observed_collectors), sorted(expected), label);
+          assert.deepEqual(sorted(option.missing_collectors), sorted(BOTH_READS.filter((id) => !expected.includes(id))), label);
+        }
+      }
+    });
+  }
 });
 
 test("a KafkaTopic is the topic its spec.topicName says, and a flag or key given twice names nothing", () => {
@@ -4285,6 +4516,26 @@ test("POST /api/options reads memory only when the folder is there, and shows th
     assert.deepEqual(fenced.body.options[0].decision_ids, ["DEC-2026-014"]);
     assert.ok(fenced.body.options[0].risk_percent >= 65);
     assert.ok(fenced.body.options[0].solves_percent <= 15);
+    // A tool call that its own arguments place in this environment is held to the same decision.
+    const toolCall = (label, args) => ({ label, tool: { name: "mcp__kafka__alter_topic_partitions", arguments: args } });
+    const called = await post("/api/options", { ...ask, options: [
+      toolCall("Placed here", { cluster: "demo", namespace: "kafka", topic: "orders" }),
+      toolCall("Placed nowhere", { topic: "orders" }),
+      toolCall("Placed in lab", { cluster: "lab", namespace: "kafka", topic: "orders" }),
+    ] });
+    assert.equal(called.status, 200, JSON.stringify(called.body));
+    const here = byLabel(called.body, "Placed here");
+    assert.deepEqual(here.decision_ids, ["DEC-2026-014"]);
+    assert.equal(here.blocked, false, "the call was scored, not refused");
+    assert.ok(here.risk_percent >= 65 && here.risk_percent < 100, `risk ${here.risk_percent}`);
+    assert.ok(here.solves_percent <= 15, `solves ${here.solves_percent}`);
+    // A call that names no environment, or another, is in none: no read is credited and no decision of this one is found for it.
+    for (const label of ["Placed nowhere", "Placed in lab"]) {
+      assert.deepEqual(byLabel(called.body, label).decision_ids, [], label);
+      assert.deepEqual(byLabel(called.body, label).observed_collectors, [], label);
+      assert.equal(byLabel(called.body, label).blocked, false, label);
+      assert.ok(byLabel(called.body, label).risk_percent < here.risk_percent, `${label}: risk ${byLabel(called.body, label).risk_percent}`);
+    }
     assert.deepEqual((await readdirFile(paths.memoryPath)).sort(), ["actions", "decisions.jsonl"], "nothing was added to memory");
     assert.equal(await readFileRaw(path.join(paths.memoryPath, "actions", "2026-12", "log.jsonl"), "utf8"), "", "no action row was written");
   });

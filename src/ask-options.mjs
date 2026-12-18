@@ -567,8 +567,9 @@ function brokerOfPodName(name, kafka) {
 // One unit for each document of a manifest, or null. The whole text is parsed
 // (src/option-change.mjs), every document of it, and nothing is read with a
 // pattern. null when the text is not YAML the parser reads, holds a Secret, has
-// a document without a plain kind and a metadata.name, or carries a
-// strimzi.io/cluster that is not this environment's Kafka cluster.
+// a document without a plain kind and a metadata.name, carries a
+// strimzi.io/cluster that is not this environment's Kafka cluster, or has a
+// spec, labels, annotations or Kafka Connect config that is not a mapping.
 function manifestUnits(text, placed) {
   const docs = parseStrictYamlDocs(text, { requireScrubbed: false });
   if (docs === null || docs.length === 0 || astHasSecret(docs)) return null;
@@ -586,14 +587,23 @@ function manifestUnits(text, placed) {
       namespace = metadata.get("namespace");
       if (!nonEmpty(namespace)) return null;
     }
-    const labels = metadata.get("labels") instanceof Map ? metadata.get("labels") : new Map();
-    for (const holder of [labels, metadata.get("annotations")]) {
-      if (!(holder instanceof Map) || !holder.has(CLUSTER_KEY)) continue;
+    // A field that is not there is read as empty. One that is there and is not a
+    // mapping (a text, a list, nothing after the colon) is a manifest this reader
+    // does not understand, and it is not read as if the field were missing.
+    const mapping = (holder, key) => {
+      if (!holder.has(key)) return new Map();
+      return holder.get(key) instanceof Map ? holder.get(key) : null;
+    };
+    const labels = mapping(metadata, "labels");
+    const annotations = mapping(metadata, "annotations");
+    const spec = mapping(doc, "spec");
+    if (labels === null || annotations === null || spec === null) return null;
+    for (const holder of [labels, annotations]) {
+      if (!holder.has(CLUSTER_KEY)) continue;
       const cluster = holder.get(CLUSTER_KEY);
       if (!nonEmpty(cluster) || cluster !== kafka) return null;
     }
     const unit = newUnit(namespace);
-    const spec = doc.get("spec") instanceof Map ? doc.get("spec") : new Map();
     // The field that names the thing wins over the name of the resource, and is never mixed with it.
     const named = (holder, key) => {
       if (!holder.has(key)) return name;
@@ -608,26 +618,29 @@ function manifestUnits(text, placed) {
       if (group === null) return null;
       unit.groups.add(group);
     } else if (kind === "KafkaConnect") {
-      const config = spec.get("config");
-      if (config instanceof Map && config.has("group.id")) {
+      const config = mapping(spec, "config");
+      if (config === null) return null;
+      if (config.has("group.id")) {
         if (!nonEmpty(config.get("group.id"))) return null;
         unit.groups.add(config.get("group.id"));
       }
     } else if (kind === "Pod") {
+      // The name says which broker only in the two canonical forms. For any other
+      // name the labels have to say it in full: this cluster, a broker, and its
+      // index. The number a name ends in is never taken for the index.
       const byName = brokerOfPodName(name, kafka);
+      const ofCluster = kafka !== "" && labels.get(CLUSTER_KEY) === kafka;
+      // A Pod that says it is not a broker (a controller named <kafka>-kafka-0),
+      // or says so in a way this reader does not know: not read.
+      if (labels.has(BROKER_ROLE_KEY) && labels.get(BROKER_ROLE_KEY) !== "true") return null;
       let byLabel = null;
-      if (kafka !== "" && labels.get(CLUSTER_KEY) === kafka && labels.get(BROKER_ROLE_KEY) === "true") {
-        if (labels.has(POD_INDEX_KEY)) {
-          const index = labels.get(POD_INDEX_KEY);
-          if (typeof index !== "string" || !BROKER_ID.test(index)) return null;
-          byLabel = Number(index);
-        } else {
-          const at = name.lastIndexOf("-");
-          const suffix = at === -1 ? "" : name.slice(at + 1);
-          if (BROKER_ID.test(suffix)) byLabel = Number(suffix);
-        }
+      if (labels.has(POD_INDEX_KEY)) {
+        const index = labels.get(POD_INDEX_KEY);
+        if (typeof index !== "string" || !BROKER_ID.test(index)) return null;
+        // A canonical name and an index that disagree name no one broker.
+        if (byName !== null && byName !== Number(index)) return null;
+        if (ofCluster && labels.get(BROKER_ROLE_KEY) === "true") byLabel = Number(index);
       }
-      if (byName !== null && byLabel !== null && byName !== byLabel) return null;
       const id = byName ?? byLabel;
       if (id !== null) unit.brokers.add(id);
     }
