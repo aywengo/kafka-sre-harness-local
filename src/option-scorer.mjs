@@ -1564,7 +1564,7 @@ function manifestTargets(text) {
 // What the option acts on, and the text an alternative a decision rejected is looked for in.
 // names and pairs are lower case. labels are the same resources as memory writes them
 // (name, and Kind/name), for the lookup of past incidents.
-function optionTargets(option, context) {
+export function optionTargets(option, context) {
   const names = new Set();
   const pairs = new Set();
   const labels = new Set();

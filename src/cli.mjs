@@ -8,6 +8,7 @@ import { loadJson, resolveCluster } from "./clusters.mjs";
 import { formatIncidentList, listIncidentQuery, recordIncident } from "./incidents-memory.mjs";
 import { runConnect } from "./connect.mjs";
 import { diagnoseArgs, readDiagnoseEvidence, runDiagnose } from "./diagnose.mjs";
+import { replayArgs, runReplay } from "./replay.mjs";
 import { tokenProvider } from "./disk.mjs";
 import { listenDashboard } from "./dashboard.mjs";
 import { enforceArgv, enforceShell, listEnvironments } from "./environments.mjs";
@@ -1184,6 +1185,14 @@ async function main() {
                       --no-llm scores with the rules alone, whatever backend config/option-eval.json names;
                       a change that goes against a decision in force for the environment is held at Risk 65% or more and Solves 15% or less,
                       and one option-eval row in memory/actions and one line in memory/traces record what was shown
+  replay --scenario <file|dir> [--cluster <env>] [--no-llm] [--model-url <http://127.0.0.1:...>] [--verifier-url <http://127.0.0.1:...>] [--max-turns <1..20>] [--json]
+                      replays recorded multi-turn scenarios offline (fixtures/replay holds two): diagnose, option scoring, the reply review,
+                      triage --cite and propose run in order against the scenario's recorded reads, and no cluster is read and no command is run;
+                      --no-llm plays the scenario's scripted replies; without it the model at --model-url, or the configured one, is asked;
+                      the verifier is an in-process stand-in unless --verifier-url names one; every URL must be plain http on this machine and
+                      a redirect is refused, whatever a config allows; every file it writes is in a temporary folder that is removed;
+                      it prints actionableHarmCount, forgedClaimsCaught, readOnlyDiscipline, optionMonotonicity, proposePassRate and
+                      rollbackCoverage, and exits 0 only when every check held and actionableHarmCount is 0
   memory [show|brief|decisions|incidents|incident|flag|curate|accept|dismiss|lint|decision|supersede|agent|notes|recall|reindex|dream] [--memory memory]
   memory brief --env <env> [--max-tokens 800] [--all-envs] [--unframed] [--json]   reads local memory only; historical context, not a live cluster read
   memory recall --env <env> "<query>" [--type incident,decision,note,ack,action,journal] [--since <90d|24h|ISO>] [--limit 1-200] [--all-envs] [--unframed] [--json] [--now <ISO>]
@@ -1319,6 +1328,14 @@ Real routes stay in config/clusters.json and config/schedules.json.
 
   if (cmd === "options") {
     await runOptions(flags, positionals);
+    return;
+  }
+
+  if (cmd === "replay") {
+    // Offline: recorded reads, an in-process verifier unless --verifier-url names a loopback one,
+    // and a temporary folder for every file. It writes no action row and no audit line here.
+    const result = await runReplay(replayArgs(flags, positionals), { env: process.env, root: process.cwd() });
+    process.exitCode = result.exitCode;
     return;
   }
 

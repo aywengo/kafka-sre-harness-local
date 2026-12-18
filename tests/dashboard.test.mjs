@@ -1665,7 +1665,7 @@ test("no route answers a page on another origin or a rebinding host", async () =
   });
   try {
     const body = { environment: "stg", key: lines.key, cluster: "stg", kind: "gap", title: "t", detail: "d", reason: "r", file: "slack-A1-1.md" };
-    for (const route of ["/api/ack", "/api/unack", "/api/note", "/api/dismiss", "/api/llm", "/api/curate", "/api/suggest-note", "/api/agent", "/api/auto-brief", "/api/state-brief", "/api/digest", "/api/tidy-notes", "/api/tidy-apply", "/api/review", "/api/check", "/api/connect", "/api/bundle", "/api/dig", "/api/debug"]) {
+    for (const route of ["/api/ack", "/api/unack", "/api/note", "/api/dismiss", "/api/llm", "/api/curate", "/api/suggest-note", "/api/agent", "/api/auto-brief", "/api/state-brief", "/api/digest", "/api/tidy-notes", "/api/tidy-apply", "/api/review", "/api/check", "/api/connect", "/api/bundle", "/api/dig", "/api/debug", "/api/options"]) {
       assert.equal(await post(route, body), 403, `${route} refuses a page on another origin`);
     }
     // Nothing happened: no acknowledgement, no note.
@@ -3050,5 +3050,587 @@ test("the config can start auto-brief at an interval, a choice on the page beats
     await writeFile(dashboardFile, JSON.stringify({ autoBrief: "2h" }), "utf8");
     assert.match(await page(), /<span class="badge badge-bad">dashboard\.json is wrong<\/span> dashboard config &quot;autoBrief&quot; is wrong\. Auto-brief is one of/);
   });
+});
+
+// ---- POST /api/options and the option comparison drawer (#99) ---------------------------------------------
+
+import childProcess from "node:child_process";
+import { syncBuiltinESMExports } from "node:module";
+import { rm as removeTree, stat as statFile } from "node:fs/promises";
+import { fileURLToPath as fileUrlToPath } from "node:url";
+import { runDiagnose } from "../src/diagnose.mjs";
+import { OPTIONS_BODY_KEYS, OPTIONS_DRAWER_SCRIPT, renderOptionsDrawer, validateOptionsBody } from "../src/options-drawer.mjs";
+import { offlineVerifierFetch, recordedRunners } from "../src/replay.mjs";
+import { ASK_OPTIONS_FORBIDDEN_KEYS, BLOCKED_MARK } from "../src/ask-options.mjs";
+
+const REPLAY_FIXTURES = path.join(path.dirname(fileUrlToPath(import.meta.url)), "..", "fixtures", "replay");
+const ISR_COLLECTOR = "ksre:collector/inspect-isr-status";
+const CFS_COLLECTOR = "ksre:collector/inspect-cfs-cpu-throttling";
+const URP_SYMPTOM = "ksre:symptom/urp-spike";
+const OFFLINE_VERIFIER = "http://127.0.0.1:9";
+// A value no answer may repeat: it stands for whatever a caller put in a request that was refused.
+const SENTINEL = "zz-sentinel-9c41";
+
+const topicManifest = (topic, namespace = "kafka") => `apiVersion: kafka.strimzi.io/v1\nkind: KafkaTopic\nmetadata:\n  name: ${topic}\n  namespace: ${namespace}\n  labels:\n    strimzi.io/cluster: demo\nspec:\n  topicName: ${topic}\n  partitions: 12\n  replicas: 3\n  config:\n    retention.ms: "86400000"\n`;
+const DELETE_PVC = "kubectl --context replay-demo -n kafka delete pvc data-demo-broker-0";
+
+// A dashboard over the environment of the urp-spike replay scenario, with a
+// second environment and a second namespace beside it, and the JSON a real
+// diagnose run of that scenario prints. The diagnose run reads only what the
+// scenario recorded, and the verifier is the scenario's offline one. The
+// dashboard's own folder has no memory/ unless the test makes one.
+async function optionsFixture() {
+  const scenario = JSON.parse(await readFileRaw(path.join(REPLAY_FIXTURES, "urp-spike.json"), "utf8"));
+  const root = await mkdtemp(path.join(tmpdir(), "kafka-sre-dash-options-"));
+  const configDir = path.join(root, "config");
+  await mkdir(configDir, { recursive: true });
+  await mkdir(path.join(root, "outbox"), { recursive: true });
+  const environments = [
+    scenario.environment,
+    { ...scenario.environment, name: "lab", kubeContext: "replay-lab" },
+    { ...scenario.environment, name: "demo-other-ns", namespace: "kafka-two" },
+  ];
+  await writeFile(path.join(configDir, "clusters.json"), JSON.stringify({ environments }), "utf8");
+  await writeFile(path.join(configDir, "schedules.json"), JSON.stringify({ schedules: [] }), "utf8");
+  const paths = {
+    configPath: path.join(configDir, "clusters.json"),
+    schedulesPath: path.join(configDir, "schedules.json"),
+    statePath: path.join(root, "state.json"),
+    memoryPath: path.join(root, "memory"),
+    outboxPath: path.join(root, "outbox"),
+  };
+  const now = new Date(scenario.now);
+  const verifierFetch = offlineVerifierFetch(scenario);
+  const scratch = await mkdtemp(path.join(tmpdir(), "kafka-sre-dash-options-diagnose-"));
+  const printed = [];
+  const run = await runDiagnose({
+    args: { cluster: "demo", selector: "symptom", value: scenario.symptom, dryRun: false, json: true, parameters: { topic: "orders" } },
+    config: { environments: [scenario.environment] },
+    lockFile: path.join(scratch, "loop.lock"),
+    auditDir: path.join(scratch, "audit"),
+    outboxDir: path.join(scratch, "outbox"),
+    env: {},
+    now,
+    verifierOptions: { baseUrl: OFFLINE_VERIFIER, fetchImpl: verifierFetch, timeoutMs: 3000 },
+    runbookFolders: [],
+    ...recordedRunners(scenario),
+    out: (text) => printed.push(text),
+  });
+  assert.equal(run.exitCode, 0, "the diagnose run of the fixture completed");
+  const receipt = JSON.parse(printed.join(""));
+  await removeTree(scratch, { recursive: true, force: true });
+  const server = { env: { KAFKA_SRE_VERIFIER_URL: OFFLINE_VERIFIER }, fetchImpl: verifierFetch, now: () => now, autoBriefTickMs: 3_600_000 };
+  return { scenario, root, paths, receipt, server };
+}
+
+const byLabel = (body, label) => body.options.find((option) => option.label === label);
+
+// Every file and folder under dir with its size and the time it last changed.
+async function treeOf(dir, base = dir) {
+  const rows = [];
+  for (const entry of (await readdirFile(dir, { withFileTypes: true })).sort((a, b) => a.name.localeCompare(b.name))) {
+    const full = path.join(dir, entry.name);
+    const info = await statFile(full);
+    rows.push(`${path.relative(base, full)} ${entry.isDirectory() ? "dir" : info.size} ${info.mtimeMs}`);
+    if (entry.isDirectory()) rows.push(...await treeOf(full, base));
+  }
+  return rows;
+}
+
+// A stand-in for the few parts of a page the drawer's script uses. It is not a
+// browser: it has no layout, no dialog behaviour and no HTML parser, and setting
+// innerHTML on it throws, so a script that tried to write markup would fail here.
+class FakeElement {
+  constructor(tag) {
+    this.tagName = String(tag).toUpperCase();
+    this.children = [];
+    this.parent = null;
+    this.dataset = {};
+    this.style = {};
+    this.attributes = {};
+    this.listeners = {};
+    this.className = "";
+    this.textContent = "";
+    this.value = "";
+    this.checked = false;
+  }
+  set innerHTML(value) { throw new Error("the drawer wrote markup"); }
+  appendChild(child) { child.parent = this; this.children.push(child); return child; }
+  remove() { if (this.parent) this.parent.children = this.parent.children.filter((item) => item !== this); }
+  replaceChildren(...next) { this.children = []; for (const child of next) this.appendChild(child); }
+  setAttribute(name, value) { this.attributes[name] = String(value); }
+  addEventListener(type, handler) { (this.listeners[type] ??= []).push(handler); }
+  querySelector(selector) {
+    const part = /^\[data-part="([a-z]+)"\]$/.exec(selector)?.[1];
+    return this.all().find((node) => node.dataset.part === part) ?? null;
+  }
+  all() { return this.children.flatMap((child) => [child, ...child.all()]); }
+  text() { return [this.textContent, ...this.children.map((child) => child.text())].join("\n"); }
+  async fire(type, event = {}) {
+    for (const handler of this.listeners[type] ?? []) await handler({ preventDefault() {}, target: this, ...event });
+  }
+}
+
+// Runs the drawer's script against the stand-in. Returns the elements by id and what was posted.
+function drawerOnFakePage(answer) {
+  const byId = new Map();
+  const document = {
+    getElementById(id) {
+      if (!byId.has(id)) byId.set(id, new FakeElement(id === "options-dialog" ? "dialog" : "div"));
+      return byId.get(id);
+    },
+    createElement: (tag) => new FakeElement(tag),
+  };
+  const posted = [];
+  const actions = { begun: 0, ended: 0 };
+  const postJson = async (url, body) => {
+    posted.push({ url, body });
+    return answer(body);
+  };
+  const dialog = document.getElementById("options-dialog");
+  dialog.showModal = () => { dialog.open = true; };
+  dialog.close = () => { dialog.open = false; };
+  new Function("document", "postJson", "beginAction", "endAction", OPTIONS_DRAWER_SCRIPT)(document, postJson, () => { actions.begun += 1; }, () => { actions.ended += 1; });
+  return { el: (id) => document.getElementById(id), posted, actions, dialog };
+}
+
+test("the drawer's script builds the request from the form and draws the scored options as text", async () => {
+  const hostile = '<img src=x onerror="alert(1)">';
+  const scored = {
+    ok: true, cluster: "demo", backend: "deterministic", backend_used: false, required_collectors: [ISR_COLLECTOR], observed_collectors: [],
+    options: [
+      { rank: 1, label: `Read the replicas ${hostile}`, summary: "", blocked: false, selectable: true, gate: "allow", gate_reason: "a read", verifier_checked: true, risk_percent: 0, risk_band: "LOW", risk_driver: "A read.", solves_percent: 60, solves_band: "INFO GAIN", solves_driver: "Would observe a missing check.", info_gain_percent: 60, decision_ids: [], incident_ids: ["inc_urp_2026_10"], observed_collectors: [], missing_collectors: [ISR_COLLECTOR], shows: "kubectl get kafkatopics" },
+      { rank: 2, label: "Delete the volume claim", summary: "", blocked: true, selectable: false, gate: "block", gate_reason: "refused", verifier_checked: true, risk_percent: 100, risk_band: "CRITICAL", risk_driver: "Refused.", solves_percent: 0, solves_band: "NONE", solves_driver: "Refused.", info_gain_percent: null, decision_ids: ["DEC-2026-014"], incident_ids: [], observed_collectors: [], missing_collectors: [], shows: "" },
+    ],
+  };
+  const page = drawerOnFakePage(async () => ({ response: { ok: true }, result: scored }));
+  const { el } = page;
+
+  // Opening the drawer gives one empty option row. Adding stops at five.
+  await el("options-open").fire("click");
+  assert.equal(page.dialog.open, true);
+  assert.equal(el("options-list").children.length, 1);
+  for (let i = 0; i < 6; i += 1) await el("options-add").fire("click");
+  assert.equal(el("options-list").children.length, 5);
+  assert.match(el("options-status").textContent, /At most 5 options/);
+  const rows = el("options-list").children;
+  for (const row of rows.slice(3)) await row.children.at(-1).fire("click");
+  assert.equal(el("options-list").children.length, 3, "Remove takes a row out");
+
+  const fill = (row, values) => { for (const [part, value] of Object.entries(values)) row.querySelector(`[data-part="${part}"]`).value = value; };
+  const [first, second, third] = el("options-list").children;
+  fill(first, { label: "Read the replicas", kind: "command", payload: " kubectl get kafkatopics ", observes: `${ISR_COLLECTOR}, ${CFS_COLLECTOR}` });
+  fill(second, { label: "", kind: "manifest_yaml", payload: topicManifest("orders") });
+  fill(third, { label: "Call a tool", kind: "tool", payload: '{"name":"kafka_list_topics","arguments":{}}' });
+  el("options-cluster").value = " demo ";
+  el("options-question").value = "Which one?";
+  el("options-symptom").value = URP_SYMPTOM;
+  el("options-required").value = `${ISR_COLLECTOR}\n${CFS_COLLECTOR}`;
+  el("options-nollm").checked = true;
+
+  // A receipt that is not JSON is said so, and nothing is posted.
+  el("options-diagnose").value = "{ not json";
+  await el("options-score").fire("click");
+  assert.equal(page.posted.length, 0);
+  assert.match(el("options-status").textContent, /The diagnose receipt is not JSON/);
+
+  el("options-diagnose").value = '{"ok":true,"dryRun":false,"receipts":[]}';
+  await el("options-score").fire("click");
+  assert.equal(page.posted.length, 1);
+  assert.equal(page.posted[0].url, "/api/options");
+  assert.deepEqual(page.posted[0].body, {
+    cluster: "demo",
+    options: [
+      { label: "Read the replicas", command: "kubectl get kafkatopics", observes: [ISR_COLLECTOR, CFS_COLLECTOR] },
+      { label: "Option 2", manifest_yaml: topicManifest("orders") },
+      { label: "Call a tool", tool: { name: "kafka_list_topics", arguments: {} } },
+    ],
+    question: "Which one?",
+    symptom: URP_SYMPTOM,
+    requiredCollectors: [ISR_COLLECTOR, CFS_COLLECTOR],
+    noLlm: true,
+    diagnose: { ok: true, dryRun: false, receipts: [] },
+  });
+  // What the script sends is what the route takes: the seven fields and no other.
+  assert.deepEqual(Object.keys(page.posted[0].body).filter((key) => !OPTIONS_BODY_KEYS.includes(key)), []);
+  assert.equal(validateOptionsBody(page.posted[0].body).ok, true);
+  assert.deepEqual(page.actions, { begun: 1, ended: 1 });
+
+  // Two cards, drawn as text. Markup in a label stays text, and a refused option has no command on it.
+  const cards = el("options-results").children;
+  assert.equal(cards.length, 2);
+  assert.equal(cards[0].className, "opt-card");
+  assert.equal(cards[1].className, "opt-card blocked");
+  const [read, removal] = cards.map((card) => card.text());
+  assert.ok(read.includes(`1. Read the replicas ${hostile}`));
+  assert.ok(read.includes("Selectable"));
+  assert.ok(read.includes("INFO GAIN 60% (INFO GAIN)"));
+  assert.ok(read.includes("Risk 0% (LOW)"));
+  assert.ok(read.includes("inc_urp_2026_10"));
+  assert.ok(read.includes(`Required: ${ISR_COLLECTOR}`));
+  assert.ok(read.includes("Observed for this option: none"));
+  assert.ok(read.includes("Verifier: answered for this option."));
+  assert.ok(read.includes("kubectl get kafkatopics"));
+  assert.ok(removal.includes(BLOCKED_MARK));
+  assert.equal(removal.includes("Selectable"), false);
+  assert.ok(removal.includes("Risk 100% (CRITICAL)"));
+  assert.ok(removal.includes("Solves 0% (NONE)"));
+  assert.ok(removal.includes("DEC-2026-014"));
+  assert.ok(removal.includes("Gate: block. refused"));
+  // No card has a button, and nothing on a card listens for a click.
+  for (const card of cards) {
+    assert.deepEqual(card.all().filter((node) => node.tagName === "BUTTON" || node.tagName === "A" || node.tagName === "INPUT"), []);
+    assert.deepEqual(card.all().filter((node) => Object.keys(node.listeners).length > 0), []);
+  }
+  assert.match(el("options-status").textContent, /^Scored for demo with the deterministic backend \(no model was asked\)\.$/);
+
+  // A refusal is shown as its reason, and the old cards are cleared.
+  const refusing = drawerOnFakePage(async () => ({ response: { ok: false }, result: { ok: false, code: "scoring-off", reason: "Option scoring is turned off." } }));
+  await refusing.el("options-open").fire("click");
+  refusing.el("options-cluster").value = "demo";
+  fill(refusing.el("options-list").children[0], { label: "x", kind: "command", payload: "kubectl get pods" });
+  await refusing.el("options-score").fire("click");
+  assert.equal(refusing.el("options-status").textContent, "Not scored. Option scoring is turned off.");
+  assert.equal(refusing.el("options-results").children.length, 0);
+  // A tool call that is not JSON, and no option at all, are said so before anything is posted.
+  fill(refusing.el("options-list").children[0], { kind: "tool", payload: "kafka_list_topics" });
+  await refusing.el("options-score").fire("click");
+  assert.match(refusing.el("options-status").textContent, /the tool call is not JSON/);
+  await refusing.el("options-list").children[0].children.at(-1).fire("click");
+  await refusing.el("options-score").fire("click");
+  assert.equal(refusing.el("options-status").textContent, "Add at least one option.");
+  assert.equal(refusing.posted.length, 1);
+  await refusing.el("options-close").fire("click");
+  assert.equal(refusing.dialog.open, false);
+});
+
+// Counts every child process started while task runs. Every asynchronous start
+// goes through ChildProcess.prototype.spawn, whoever kept a reference to spawn
+// or execFile; the synchronous ones are counted at their exports.
+async function countingChildProcesses(task) {
+  let count = 0;
+  const proto = childProcess.ChildProcess.prototype;
+  const original = { spawn: proto.spawn, spawnSync: childProcess.spawnSync, execFileSync: childProcess.execFileSync, execSync: childProcess.execSync };
+  proto.spawn = function countedSpawn(...args) {
+    count += 1;
+    return original.spawn.apply(this, args);
+  };
+  for (const name of ["spawnSync", "execFileSync", "execSync"]) {
+    childProcess[name] = (...args) => {
+      count += 1;
+      return original[name](...args);
+    };
+  }
+  syncBuiltinESMExports();
+  try {
+    await task();
+  } finally {
+    proto.spawn = original.spawn;
+    childProcess.spawnSync = original.spawnSync;
+    childProcess.execFileSync = original.execFileSync;
+    childProcess.execSync = original.execSync;
+    syncBuiltinESMExports();
+  }
+  return count;
+}
+
+test("POST /api/options answers only the page itself, and refuses an oversized or malformed body without repeating it", async () => {
+  const { paths, server } = await optionsFixture();
+  const good = { cluster: "demo", options: [{ label: "Delete the volume claim of broker 0", command: DELETE_PVC }] };
+  await withDashboard(paths, server, async ({ post, port }) => {
+    const raw = async (text, headers = { "content-type": "application/json" }) => {
+      const response = await fetch(`http://127.0.0.1:${port}/api/options`, { method: "POST", headers, body: text });
+      const answer = await response.text();
+      return { status: response.status, text: answer, cache: response.headers.get("cache-control") };
+    };
+    // Another origin, and a form a cross-site page can send without permission.
+    assert.equal((await raw(JSON.stringify(good), { "content-type": "text/plain", origin: "https://evil.example" })).status, 403);
+    assert.equal((await raw(JSON.stringify(good), { "content-type": "application/json", origin: "http://127.0.0.1:1" })).status, 403);
+    // The page's own request is answered.
+    const own = await raw(JSON.stringify(good), { "content-type": "application/json", origin: `http://127.0.0.1:${port}` });
+    assert.equal(own.status, 200);
+    assert.equal(own.cache, "no-store");
+
+    // Over the body limit: 413, and not a byte of it comes back.
+    const large = await raw(JSON.stringify({ ...good, question: `${SENTINEL}${"x".repeat(70 * 1024)}` }));
+    assert.equal(large.status, 413);
+    assert.equal(JSON.parse(large.text).code, "body-too-large");
+    assert.equal(large.text.includes(SENTINEL), false);
+    assert.equal(large.cache, "no-store");
+
+    // Not JSON: 400.
+    const broken = await raw(`{"cluster": "${SENTINEL}`);
+    assert.equal(broken.status, 400);
+    assert.equal(JSON.parse(broken.text).code, "invalid-json");
+    assert.equal(broken.text.includes(SENTINEL), false);
+
+    // Not a plain object, a field that is not known, a field only the harness sets, a reserved name.
+    const refusedBodies = [
+      ["an array", JSON.stringify([good]), "malformed-body"],
+      ["null", "null", "malformed-body"],
+      ["a string", JSON.stringify(SENTINEL), "malformed-body"],
+      ["an unknown field", JSON.stringify({ ...good, [SENTINEL]: 1 }), "unknown-field"],
+      ["a diagnose file path field", JSON.stringify({ ...good, diagnoseFile: `/tmp/${SENTINEL}.json` }), "unknown-field"],
+      ["__proto__", `{"cluster":"demo","options":[],"__proto__":{"${SENTINEL}":1}}`, "malformed-body"],
+      ["constructor", JSON.stringify({ ...good, constructor: SENTINEL }), "malformed-body"],
+      ["prototype", JSON.stringify({ ...good, prototype: SENTINEL }), "malformed-body"],
+      ...ASK_OPTIONS_FORBIDDEN_KEYS.map((key) => [key, JSON.stringify({ ...good, [key]: [SENTINEL] }), "forbidden-field"]),
+      ["no cluster", JSON.stringify({ options: good.options }), "malformed-body"],
+      ["an empty cluster", JSON.stringify({ ...good, cluster: "  " }), "malformed-body"],
+      ["a cluster that is not a string", JSON.stringify({ ...good, cluster: { name: SENTINEL } }), "malformed-body"],
+      ["noLlm that is not a boolean", JSON.stringify({ ...good, noLlm: SENTINEL }), "malformed-body"],
+      // The diagnose run is an object in the body. A path is refused: the server opens no file for a request.
+      ["diagnose as a path", JSON.stringify({ ...good, diagnose: `/etc/${SENTINEL}` }), "malformed-body"],
+      ["diagnose as a list", JSON.stringify({ ...good, diagnose: [SENTINEL] }), "malformed-body"],
+    ];
+    for (const [what, text, code] of refusedBodies) {
+      const answer = await raw(text);
+      assert.equal(answer.status, 400, `${what} is refused`);
+      const parsed = JSON.parse(answer.text);
+      assert.equal(parsed.ok, false);
+      assert.equal(parsed.code, code, `${what}: ${answer.text}`);
+      assert.equal(answer.text.includes(SENTINEL), false, `${what}: the refusal repeats nothing of the request`);
+      assert.equal(answer.cache, "no-store");
+    }
+
+    // What the options block itself refuses: no options, too many, a forbidden field inside an option.
+    for (const [what, body] of [
+      ["no options", { cluster: "demo", options: [] }],
+      ["six options", { cluster: "demo", options: Array.from({ length: 6 }, (_, i) => ({ label: `o${i}`, command: "kubectl get pods" })) }],
+      ["a gate word on an option", { cluster: "demo", options: [{ label: "x", command: "kubectl get pods", decisionAction: "pass" }] }],
+      ["read-only claimed by an option", { cluster: "demo", options: [{ label: "x", command: DELETE_PVC, readOnly: true }] }],
+    ]) {
+      const answer = await post("/api/options", body);
+      assert.equal(answer.status, 400, what);
+      assert.equal(answer.body.ok, false, what);
+    }
+
+    // An environment that is not in the config, named back by no answer.
+    const unknown = await raw(JSON.stringify({ ...good, cluster: SENTINEL }));
+    assert.equal(unknown.status, 400);
+    assert.equal(JSON.parse(unknown.text).code, "unknown-environment");
+    assert.equal(unknown.text.includes(SENTINEL), false);
+  });
+});
+
+test("validateOptionsBody takes a plain object of the seven known fields and calls no getter", () => {
+  assert.deepEqual(OPTIONS_BODY_KEYS, ["cluster", "question", "symptom", "requiredCollectors", "options", "diagnose", "noLlm"]);
+  const options = [{ label: "Read the pods", command: "kubectl --context replay-demo -n kafka get pods" }];
+  const ok = validateOptionsBody({ cluster: "demo", options, noLlm: true, diagnose: null });
+  assert.equal(ok.ok, true);
+  assert.equal(ok.value.cluster, "demo");
+  assert.equal(ok.value.noLlm, true);
+  assert.equal(ok.value.diagnose, null);
+  assert.equal(ok.value.request.options.length, 1);
+
+  let called = 0;
+  const withGetter = { cluster: "demo" };
+  Object.defineProperty(withGetter, "options", { enumerable: true, get() { called += 1; return options; } });
+  assert.equal(validateOptionsBody(withGetter).code, "malformed-body");
+  assert.equal(called, 0, "the getter was never called");
+
+  const hidden = { cluster: "demo", options };
+  Object.defineProperty(hidden, "noLlm", { enumerable: false, value: true });
+  assert.equal(validateOptionsBody(hidden).code, "malformed-body", "a field that is not enumerable");
+  assert.equal(validateOptionsBody({ cluster: "demo", options, [Symbol("x")]: 1 }).code, "malformed-body", "a symbol field");
+  assert.equal(validateOptionsBody(Object.create({ cluster: "demo", options })).code, "malformed-body", "fields that are inherited");
+  assert.equal(validateOptionsBody(Object.assign(Object.create(null), { cluster: "demo", options })).code, "malformed-body", "an object with no prototype");
+  assert.equal(validateOptionsBody(new (class Body { cluster = "demo"; options = options; })()).code, "malformed-body", "an instance of a class");
+  assert.equal(validateOptionsBody(new Map()).code, "malformed-body");
+  for (const value of [null, undefined, 1, "x", [], () => {}]) assert.equal(validateOptionsBody(value).ok, false);
+  for (const refused of [validateOptionsBody({ cluster: "demo", options, [SENTINEL]: 1 }), validateOptionsBody({ cluster: "demo", options, observedCollectors: [SENTINEL] })]) {
+    assert.equal(refused.status, 400);
+    assert.equal(JSON.stringify(refused).includes(SENTINEL), false);
+  }
+});
+
+test("POST /api/options credits each option only with the reads of a verified diagnose run that are about what it names", async () => {
+  const { paths, receipt, server } = await optionsFixture();
+  const options = [
+    { label: "Add partitions to topic orders", manifest_yaml: topicManifest("orders") },
+    { label: "Add partitions to topic payments", manifest_yaml: topicManifest("payments") },
+    { label: "Delete the volume claim of broker 0", command: DELETE_PVC },
+  ];
+  const ask = { cluster: "demo", question: "Which change?", symptom: URP_SYMPTOM, options };
+  await withDashboard(paths, server, async ({ post }) => {
+    // With no diagnose run nothing was observed, whatever else the request says.
+    const before = await post("/api/options", ask);
+    assert.equal(before.status, 200, JSON.stringify(before.body));
+    assert.equal(before.body.ok, true);
+    assert.equal(before.body.cluster, "demo");
+    assert.deepEqual(before.body.required_collectors.slice().sort(), [CFS_COLLECTOR, ISR_COLLECTOR]);
+    assert.deepEqual(before.body.observed_collectors, []);
+    for (const option of before.body.options) assert.deepEqual(option.observed_collectors, [], option.label);
+
+    const after = await post("/api/options", { ...ask, diagnose: receipt });
+    assert.equal(after.status, 200, JSON.stringify(after.body));
+    assert.deepEqual(after.body.observed_collectors.slice().sort(), [CFS_COLLECTOR, ISR_COLLECTOR]);
+    const orders = byLabel(after.body, "Add partitions to topic orders");
+    const payments = byLabel(after.body, "Add partitions to topic payments");
+    const removal = byLabel(after.body, "Delete the volume claim of broker 0");
+    // The in-sync replicas were read for topic orders. That read is evidence for orders, and not for payments.
+    assert.deepEqual(orders.observed_collectors.slice().sort(), [CFS_COLLECTOR, ISR_COLLECTOR]);
+    assert.deepEqual(payments.observed_collectors, [CFS_COLLECTOR]);
+    assert.deepEqual(payments.missing_collectors, [ISR_COLLECTOR]);
+    assert.deepEqual(orders.missing_collectors, []);
+    assert.ok(orders.solves_percent >= byLabel(before.body, "Add partitions to topic orders").solves_percent, "a verified run never lowers what orders can claim");
+    assert.ok(payments.solves_percent <= orders.solves_percent, "payments is not credited with a read of orders");
+
+    // Every option carries what the drawer shows.
+    for (const option of after.body.options) {
+      for (const key of ["shows", "decision_ids", "incident_ids", "info_gain_percent", "solves_percent", "solves_band", "risk_percent", "risk_band", "gate", "verifier_checked", "blocked", "rank"]) {
+        assert.ok(Object.hasOwn(option, key), `${option.label} has ${key}`);
+      }
+      assert.equal(option.info_gain_percent, null, "a change has no information gain");
+    }
+    // A refused option is never selectable and its command is not sent to the page.
+    assert.equal(removal.blocked, true);
+    assert.equal(removal.shows, "");
+    assert.equal(removal.risk_percent, 100);
+    assert.equal(removal.solves_percent, 0);
+    assert.equal(JSON.stringify(after.body).includes("delete pvc"), false);
+    assert.equal(orders.blocked, false);
+    assert.match(orders.shows, /KafkaTopic/);
+
+    // The same receipts are no evidence for another environment, or for the same cluster in another namespace.
+    for (const cluster of ["lab", "demo-other-ns"]) {
+      const other = await post("/api/options", { ...ask, cluster, diagnose: receipt });
+      assert.equal(other.status, 400, cluster);
+      assert.equal(other.body.code, "diagnose-refused", cluster);
+      const without = await post("/api/options", { ...ask, cluster });
+      assert.equal(without.status, 200, JSON.stringify(without.body));
+      assert.deepEqual(without.body.observed_collectors, [], `${cluster}: nothing was observed there`);
+    }
+    // An option that names another namespace gets no credit from a run of this one.
+    const elsewhere = await post("/api/options", { ...ask, diagnose: receipt, options: [{ label: "Orders in another namespace", manifest_yaml: topicManifest("orders", "kafka-two") }, options[0]] });
+    assert.equal(elsewhere.status, 200, JSON.stringify(elsewhere.body));
+    assert.deepEqual(byLabel(elsewhere.body, "Orders in another namespace").observed_collectors, []);
+    assert.deepEqual(byLabel(elsewhere.body, "Add partitions to topic orders").observed_collectors.slice().sort(), [CFS_COLLECTOR, ISR_COLLECTOR]);
+
+    // The run's own list of what it observed is never believed: only its receipts are.
+    const padded = await post("/api/options", { ...ask, diagnose: { ...receipt, observedCollectors: [...receipt.observedCollectors, "ksre:collector/inspect-storage-status"] } });
+    if (padded.status === 200) assert.deepEqual(padded.body.observed_collectors.slice().sort(), [CFS_COLLECTOR, ISR_COLLECTOR]);
+    else assert.equal(padded.body.code, "diagnose-refused");
+    // A run with its receipts taken out observed nothing, whatever its own list says.
+    const stripped = await post("/api/options", { ...ask, diagnose: { ...receipt, receipts: [] } });
+    if (stripped.status === 200) assert.deepEqual(stripped.body.observed_collectors, []);
+    else assert.equal(stripped.body.code, "diagnose-refused");
+    // A dry run, a run with a changed receipt and a made-up run are refused, and nothing of them is repeated.
+    const changed = structuredClone(receipt);
+    changed.receipts[0].receipt.stdout = `${changed.receipts[0].receipt.stdout} `;
+    const unlinked = structuredClone(receipt);
+    unlinked.receipts.reverse();
+    for (const [what, diagnose] of [
+      ["a dry run", { ...receipt, dryRun: true }],
+      ["a changed receipt", changed],
+      ["receipts out of their order", unlinked],
+      ["a made-up run", { ok: true, dryRun: false, cluster: "demo", namespace: "kafka", observedCollectors: [ISR_COLLECTOR, CFS_COLLECTOR], note: SENTINEL }],
+    ]) {
+      const answer = await post("/api/options", { ...ask, diagnose });
+      assert.equal(answer.status, 400, what);
+      assert.equal(answer.body.code, "diagnose-refused", what);
+      assert.equal(JSON.stringify(answer.body).includes(SENTINEL), false);
+    }
+  });
+});
+
+test("POST /api/options reads memory only when the folder is there, and shows the decision that fences an option", async () => {
+  const { scenario, paths, receipt, server } = await optionsFixture();
+  const ask = { cluster: "demo", symptom: URP_SYMPTOM, diagnose: receipt, options: [{ label: "Add partitions to topic orders", manifest_yaml: topicManifest("orders") }] };
+  await withDashboard(paths, server, async ({ post }) => {
+    const bare = await post("/api/options", ask);
+    assert.equal(bare.status, 200, JSON.stringify(bare.body));
+    assert.deepEqual(bare.body.options[0].decision_ids, []);
+    await assert.rejects(() => statFile(paths.memoryPath), /ENOENT/, "memory/ was not made");
+
+    await mkdir(paths.memoryPath, { recursive: true });
+    await writeFile(path.join(paths.memoryPath, "decisions.jsonl"), `${scenario.initialMemory.decisions.map((row) => JSON.stringify(row)).join("\n")}\n`, "utf8");
+    const fenced = await post("/api/options", ask);
+    assert.equal(fenced.status, 200, JSON.stringify(fenced.body));
+    assert.deepEqual(fenced.body.options[0].decision_ids, ["DEC-2026-014"]);
+    assert.ok(fenced.body.options[0].risk_percent >= 65);
+    assert.ok(fenced.body.options[0].solves_percent <= 15);
+    assert.deepEqual(await readdirFile(paths.memoryPath), ["decisions.jsonl"], "nothing was added to memory");
+  });
+});
+
+test("POST /api/options starts no process and writes nothing, and scoring that is switched off is said so", async () => {
+  const { root, paths, receipt, server } = await optionsFixture();
+  const ask = {
+    cluster: "demo",
+    symptom: URP_SYMPTOM,
+    diagnose: receipt,
+    options: [
+      { label: "Add partitions to topic orders", manifest_yaml: topicManifest("orders") },
+      { label: "Read the in-sync replicas of topic orders", command: "kubectl --context replay-demo -n kafka get kafkatopics -l strimzi.io/cluster=demo --field-selector metadata.name=orders -o json", observes: [ISR_COLLECTOR] },
+      { label: "Delete the volume claim of broker 0", command: DELETE_PVC },
+      { label: "Apply a file", command: "kubectl --context replay-demo -n kafka apply -f /etc/hosts" },
+    ],
+  };
+  await withDashboard(paths, server, async ({ post }) => {
+    const before = await treeOf(root);
+    let statuses = [];
+    const started = await countingChildProcesses(async () => {
+      for (const body of [ask, { ...ask, noLlm: true }, { ...ask, diagnose: undefined }, { ...ask, cluster: "lab" }, { ...ask, bogus: 1 }]) {
+        statuses.push((await post("/api/options", body)).status);
+      }
+    });
+    assert.deepEqual(statuses, [200, 200, 200, 400, 400]);
+    assert.equal(started, 0, "no child process was started");
+    assert.deepEqual(await treeOf(root), before, "no file or folder was made, changed or removed");
+    await assert.rejects(() => statFile(paths.memoryPath), /ENOENT/, "memory/ was not made");
+    assert.deepEqual(await readdirFile(paths.outboxPath), [], "nothing was written to the outbox");
+
+    // The counter does count: a process started the usual way is seen.
+    const control = await countingChildProcesses(() => new Promise((resolve, reject) => {
+      childProcess.execFile(process.execPath, ["--version"], (error) => (error ? reject(error) : resolve()));
+    }));
+    assert.equal(control, 1, "the counter sees a started process");
+
+    // A read is ranked by what it would show, and says so in its own field.
+    const scored = await post("/api/options", ask);
+    const read = byLabel(scored.body, "Read the in-sync replicas of topic orders");
+    assert.equal(read.solves_band, "INFO GAIN");
+    assert.equal(read.info_gain_percent, read.solves_percent);
+
+    // Scoring switched off in config/option-eval.json: 400 with its own code, and still nothing written but that file.
+    await writeFile(path.join(path.dirname(paths.configPath), "option-eval.json"), JSON.stringify({ enabled: false }), "utf8");
+    const off = await post("/api/options", ask);
+    assert.equal(off.status, 400);
+    assert.equal(off.body.ok, false);
+    assert.equal(off.body.code, "scoring-off");
+    assert.match(off.body.reason, /turned off/);
+  });
+});
+
+test("the page offers Compare options, and the drawer has no control that starts anything", () => {
+  const html = pageFor();
+  assert.match(html, /<button type="button" id="options-open"[^>]*>Compare options<\/button>/);
+  assert.match(html, /<dialog id="options-dialog" class="options-dialog"/);
+  assert.match(html, /Deterministic only \(no model\)/);
+  assert.match(html, /<input type="file" id="options-diagnose-file" accept="\.json,application\/json">/);
+  assert.match(html, /<option value="stg"><\/option>/, "the environments the page knows are offered");
+  assert.ok(html.includes(OPTIONS_DRAWER_SCRIPT), "the drawer's script is on the page");
+
+  const drawer = renderOptionsDrawer(["demo", "lab", "demo"]);
+  const buttons = [...drawer.matchAll(/<button[^>]*>([^<]*)<\/button>/g)].map((m) => m[1]);
+  assert.deepEqual(buttons, ["Add option", "Close", "Score options"]);
+  assert.equal((drawer.match(/<option value=/g) ?? []).length, 2, "each environment once");
+  assert.equal(/<form[^>]*\b(action|method)=/.test(drawer), false, "the form posts nowhere by itself");
+  assert.match(renderOptionsDrawer(['"><script>x</script>']), /value="&quot;&gt;&lt;script&gt;x&lt;\/script&gt;"/, "an environment name is escaped");
+
+  // No word on a control, in the markup or in what the script draws, offers to carry an option out.
+  const drawn = [...OPTIONS_DRAWER_SCRIPT.matchAll(/make\("button", "[^"]*", "([^"]*)"\)/g)].map((m) => m[1]);
+  assert.deepEqual(drawn, ["Remove"]);
+  for (const label of [...buttons, ...drawn]) assert.equal(/\b(execute|apply|run|approve|deploy|start)\b/i.test(label), false, label);
+  // The script posts to one route only, and puts every answer on the page as text.
+  assert.deepEqual([...OPTIONS_DRAWER_SCRIPT.matchAll(/postJson\("([^"]+)"/g)].map((m) => m[1]), ["/api/options"]);
+  for (const unsafe of ["innerHTML", "outerHTML", "insertAdjacentHTML", "document.write", "eval(", "new Function", "/api/check", "/api/connect", "/api/dig"]) {
+    assert.equal(OPTIONS_DRAWER_SCRIPT.includes(unsafe), false, `the drawer's script does not use ${unsafe}`);
+  }
+  assert.ok(OPTIONS_DRAWER_SCRIPT.includes(JSON.stringify(BLOCKED_MARK)), "a refused option is marked as not selectable");
+  assert.ok(OPTIONS_DRAWER_SCRIPT.includes('"Selectable"'));
+  assert.equal(OPTIONS_DRAWER_SCRIPT.includes("`"), false, "the script can sit inside the page's own template");
+  assert.doesNotThrow(() => new Function("document", "postJson", "beginAction", "endAction", OPTIONS_DRAWER_SCRIPT));
 });
 

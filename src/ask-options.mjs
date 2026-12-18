@@ -19,7 +19,8 @@ import { enforceShell, enforceTool } from "./environments.mjs";
 import { planChecks } from "./evidence.mjs";
 import { decideProposal } from "./gitops.mjs";
 import { traceEnvironment, traceEnvironmentFor } from "./memory-traces.mjs";
-import { formatAskOptionScore, scoreAskOptions } from "./option-scorer.mjs";
+import { formatAskOptionScore, optionTargets, scoreAskOptions } from "./option-scorer.mjs";
+import { gatedCommands, tokenize } from "./policy.mjs";
 import { scrubText } from "./scrub.mjs";
 import { verifyGatedCommand } from "./verifier-execution.mjs";
 import { scrubClaims } from "./verifier-proposals.mjs";
@@ -517,6 +518,170 @@ export async function plannedCollectors(symptom, verifierOptions = {}) {
   return { ok: true, checks };
 }
 
+// ---- what a verified read is evidence for -----------------------------------------------------------------
+
+// A diagnose receipt says what was read: one environment, one namespace, and
+// for a collector that takes a parameter, one topic, broker, consumer group or
+// subject. An option about something else was not observed by that read, so it
+// is not credited with it. Everything below reads what the option itself names
+// and nothing a caller says about it.
+
+const BROKER_POD = /-(?:broker|kafka)-(\d{1,4})$/;
+const POD_ORDINAL = /-(\d{1,4})$/;
+const TOPIC_KINDS = new Set(["kafkatopic"]);
+const GROUP_KINDS = new Set(["kafkaconsumergroup", "kafkaconsumergroups"]);
+const TOOL_SCOPE_KEYS = Object.freeze({
+  topic: "topics", topicName: "topics", topic_name: "topics",
+  group: "groups", groupId: "groups", group_id: "groups",
+  subject: "subjects",
+  broker: "brokers", brokerId: "brokers", broker_id: "brokers",
+});
+
+// Every value of a flag in a word list: `--flag value` and `--flag=value`.
+function flagValues(tokens, names) {
+  const out = [];
+  for (let i = 0; i < tokens.length; i += 1) {
+    const token = String(tokens[i]);
+    if (token === "--") break;
+    for (const name of names) {
+      if (token === name) out.push(tokens[i + 1] === undefined ? "" : String(tokens[i + 1]));
+      else if (token.startsWith(`${name}=`)) out.push(token.slice(name.length + 1));
+    }
+  }
+  return out;
+}
+
+// The namespaces a command names: -n ns, -n=ns, -nns, --namespace ns, --namespace=ns.
+function commandNamespaces(tokens) {
+  const out = flagValues(tokens, ["-n", "--namespace"]);
+  for (const raw of tokens) {
+    const token = String(raw);
+    if (token === "--") break;
+    if (/^-n[^=-]/.test(token)) out.push(token.slice(2));
+  }
+  return out;
+}
+
+function commandWords(command) {
+  let gated = [];
+  try {
+    gated = gatedCommands(command);
+  } catch {
+    gated = [];
+  }
+  if (gated.length > 0) return gated;
+  try {
+    return [tokenize(command)];
+  } catch {
+    return [String(command).split(/\s+/).filter(Boolean)];
+  }
+}
+
+function brokerOf(value) {
+  const text = String(value ?? "");
+  return /^(?:0|[1-9][0-9]{0,3})$/.test(text) ? Number(text) : null;
+}
+
+// What one option names, each as it was written: the namespaces, and the
+// topics, brokers, consumer groups and subjects. An empty set says the option
+// names none of that kind, which is not the same as naming another one.
+export function optionEvidenceTargets(option) {
+  const found = { namespaces: new Set(), topics: new Set(), brokers: new Set(), groups: new Set(), subjects: new Set() };
+  const raw = isObject(option) ? option : {};
+  const addBroker = (value) => {
+    const id = brokerOf(value);
+    if (id !== null) found.brokers.add(id);
+  };
+  const put = (kind, value) => {
+    if (kind === "brokers") addBroker(value);
+    else if (typeof value === "string" && value !== "") found[kind].add(value);
+  };
+  let shape = {};
+  if (typeof raw.command === "string") {
+    shape = { command: raw.command };
+    for (const tokens of commandWords(raw.command)) {
+      for (const value of commandNamespaces(tokens)) found.namespaces.add(value);
+      for (const value of flagValues(tokens, ["--topic"])) put("topics", value);
+      for (const value of flagValues(tokens, ["--group"])) put("groups", value);
+      for (const value of flagValues(tokens, ["--subject"])) put("subjects", value);
+      for (const value of flagValues(tokens, ["--broker-id", "--broker"])) addBroker(value);
+    }
+  } else if (typeof raw.manifest_yaml === "string") {
+    shape = { proposed: raw.manifest_yaml };
+    for (const doc of raw.manifest_yaml.split(/^---[ \t]*$/m).slice(0, 40)) {
+      if (!/^kind[ \t]*:[ \t]*["']?KafkaTopic\b/m.test(doc)) continue;
+      const named = /^[ \t]+topicName[ \t]*:[ \t]*["']?([^"'\s#]+)/m.exec(doc)?.[1];
+      if (named) put("topics", named);
+    }
+  } else if (isObject(raw.tool)) {
+    shape = { toolName: raw.tool.name, ...(isObject(raw.tool.arguments) ? { input: raw.tool.arguments } : {}) };
+    const input = isObject(raw.tool.arguments) ? raw.tool.arguments : {};
+    for (const [key, kind] of Object.entries(TOOL_SCOPE_KEYS)) {
+      if (!Object.hasOwn(input, key)) continue;
+      const value = input[key];
+      put(kind, typeof value === "number" ? String(value) : value);
+    }
+    if (typeof input.namespace === "string" && input.namespace !== "") found.namespaces.add(input.namespace);
+  }
+  let targets = null;
+  try {
+    // No context and no place of the harness: only what the option names itself.
+    targets = optionTargets(shape, {});
+  } catch {
+    targets = null;
+  }
+  if (targets) {
+    for (const namespace of targets.namespaces) found.namespaces.add(namespace);
+    for (const pair of targets.pairs) {
+      const at = pair.indexOf("/");
+      const kind = pair.slice(0, at);
+      const name = pair.slice(at + 1);
+      if (TOPIC_KINDS.has(kind)) found.topics.add(name);
+      else if (GROUP_KINDS.has(kind)) found.groups.add(name);
+      else if (kind === "pod" && POD_ORDINAL.test(name)) addBroker(POD_ORDINAL.exec(name)[1]);
+    }
+    for (const name of targets.names) {
+      const broker = BROKER_POD.exec(name);
+      if (broker) addBroker(broker[1]);
+    }
+  }
+  return found;
+}
+
+function sameName(a, b) {
+  return String(a).toLowerCase() === String(b).toLowerCase();
+}
+
+// True when a read with these parameters is evidence for what the option names.
+// A parameter the read did not carry limits nothing. One it carried admits an
+// option that names nothing of that kind, or that same one, and no other.
+function scopeAdmits(params, targets) {
+  const given = isObject(params) ? params : {};
+  if (given.topic !== undefined && [...targets.topics].some((name) => !sameName(name, given.topic))) return false;
+  if (given.group_id !== undefined && [...targets.groups].some((name) => name !== given.group_id)) return false;
+  if (given.subject !== undefined && [...targets.subjects].some((name) => name !== given.subject)) return false;
+  if (given.broker_id !== undefined && [...targets.brokers].some((id) => id !== given.broker_id)) return false;
+  return true;
+}
+
+// The collectors of a verified diagnose run that one option may be credited
+// with. scopes is the collectorScopes of verifyDiagnoseEvidence, and namespace
+// the one the run read. An option that names another namespace gets none. A
+// collector read for one topic, broker, group or subject is left out for an
+// option that names another. A read of the whole environment ({}) counts for
+// every resource in it.
+export function boundObservedCollectors(option, scopes, namespace) {
+  const targets = optionEvidenceTargets(option);
+  if (typeof namespace !== "string" || namespace === "") return [];
+  if ([...targets.namespaces].some((name) => !sameName(name, namespace))) return [];
+  const out = [];
+  for (const scope of Array.isArray(scopes) ? scopes : []) {
+    if (!isObject(scope) || typeof scope.collector !== "string" || !COLLECTOR.test(scope.collector)) continue;
+    if (scopeAdmits(scope.params, targets) && !out.includes(scope.collector)) out.push(scope.collector);
+  }
+  return out;
+}
+
 // ---- the whole question -----------------------------------------------------------------------------------
 
 // Checks every option and scores the lot. request is what validateAskOptions
@@ -531,6 +696,9 @@ export async function plannedCollectors(symptom, verifierOptions = {}) {
 //   verifyExecution     (command) => review: a test seam for verifyGatedCommand
 //   observedCollectors  what the harness observed. The block cannot add to it. With an
 //                       environmentName, only the options about that environment are credited with it
+//   observedScopes      the collectorScopes of verifyDiagnoseEvidence, with observedNamespace, the
+//                       namespace that run read. With them an option is credited only with the reads
+//                       that are evidence for the namespace, topic, broker, group or subject it names
 //   requiredCollectors  what the session already requires. The block can add to it, never take away
 //   findings, private   passed to the scorer as they are
 //   scorerOptions       what resolveOptionScorerOptions returned; { enabled: false } scores nothing
@@ -594,16 +762,25 @@ export async function evaluateAskOptions(request, runtime = {}) {
     // What was observed was observed on the environment the caller names, so an option about
     // another one, or about none, is not credited with it.
     const selected = traceEnvironment(context.environmentName);
-    const scoredOptions = checks.map((check) => {
+    // With the scopes of a verified diagnose run (observedScopes, and the namespace it read),
+    // an option is credited only with the reads that are evidence for what it names: none when
+    // it names another namespace, and not a read of one topic, broker, group or subject when it
+    // names another. Without them the credit is what it was.
+    const scopes = Array.isArray(settings.observedScopes) ? settings.observedScopes : null;
+    const scopeNamespace = typeof settings.observedNamespace === "string" ? settings.observedNamespace : "";
+    const scoredOptions = checks.map((check, position) => {
       if (check.refused) return check.scored;
       const own = typeof check.environment === "string" ? check.environment : "";
       const placed = own && context.environments ? context.environments.find((item) => item?.name === own) : null;
+      let credited = null;
+      if (selected && own !== selected) credited = [];
+      else if (scopes) credited = selected ? boundObservedCollectors(asked.options[position], scopes, scopeNamespace) : [];
       return {
         ...check.scored,
         environment: own,
         ...(typeof placed?.kafka === "string" && placed.kafka !== "" ? { cluster: placed.kafka } : {}),
         ...(typeof placed?.namespace === "string" && placed.namespace !== "" ? { namespace: placed.namespace } : {}),
-        ...(selected && own !== selected ? { observedCollectors: [] } : {}),
+        ...(credited ? { observedCollectors: credited } : {}),
       };
     });
     // The environment of the whole question: the one every option that was not refused is

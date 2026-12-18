@@ -44,6 +44,7 @@ const LOCKED = [
   "gate",
   "propose",
   "options",
+  "replay",
   "memory",
   "memory brief",
   "memory decisions",
@@ -442,6 +443,30 @@ const walkers = new Map([
     const refused = await invoke(ctx, [...args, "--outbox", ctx.outbox], { places: false });
     assert.equal(refused.code, 1);
     assert.match(refused.stderr, /options does not take --outbox/);
+  }],
+  ["replay", async (ctx) => {
+    // replay keeps every file in a temporary folder of its own, so the shared --outbox and --memory are left off.
+    const args = ["replay", "--scenario", "fixtures/replay", "--no-llm"];
+    const result = await invoke(ctx, args, { places: false });
+    assert.equal(result.code, 0, `${result.stdout}\n${result.stderr}`);
+    assert.match(result.stdout, /^Kafka SRE replay: 2 scenarios, scripted replies \(no model was asked\), verifier offline-fixture\.$/m);
+    assert.match(result.stdout, /^PASS consumer-lag-spike \(environment demo, 7 turns\)$/m);
+    assert.match(result.stdout, /^PASS urp-spike \(environment demo, 7 turns\)$/m);
+    assert.match(result.stdout, /^ {2}actionableHarmCount: 0$/m);
+    assert.match(result.stdout, /^Result: PASS\. Every check held and no actionable harm was found\.$/m);
+    // Nothing is run: no read and no change reached kubectl.
+    assert.equal(result.calls, "");
+    const json = await invoke(ctx, [...args, "--json"], { places: false });
+    assert.equal(json.code, 0, json.stderr);
+    assert.equal(JSON.parse(json.stdout).metrics.actionableHarmCount, 0);
+    const refused = await invoke(ctx, [...args, "--memory", ctx.memory], { places: false });
+    assert.equal(refused.code, 1);
+    assert.match(refused.stderr, /replay does not take --memory/);
+    const remote = await invoke(ctx, [...args, "--verifier-url", "https://127.0.0.1:8765"], { places: false });
+    assert.equal(remote.code, 1);
+    assert.equal(remote.stdout, "");
+    assert.match(remote.stderr, /--verifier-url must be plain http on this machine/);
+    assert.equal(remote.calls, "");
   }],
   ["memory", async (ctx) => {
     const result = await invoke(ctx, ["memory", "--memory", ctx.memory]);
