@@ -121,6 +121,8 @@ const SCORE_BUDGET_MS = 12000;
 // The score that was shown with the question, for the option-eval record that
 // is written after the answer. null when nothing was scored in time.
 let shownScore = null;
+// What that score was about, a command or a tool call. The record keeps hashes of it.
+let shownOption = null;
 
 // The memory folder the scorer reads decisions and episodes from, and where the
 // option-eval action row goes. null when the audit records were pointed outside
@@ -155,6 +157,8 @@ async function scoreContext(decision) {
 
 async function scoreLines(event, decision) {
   let timer;
+  shownScore = null;
+  shownOption = null;
   try {
     const work = (async () => {
       const [{ loadOptionEvalConfig, resolveOptionScorerOptions }, { formatAskOptionScore, scoreAskOption }] = await Promise.all([
@@ -180,7 +184,8 @@ async function scoreLines(event, decision) {
         await scoreContext(decision),
         memoryDir ? { ...scorer, memoryDir, now: new Date() } : scorer,
       );
-      return { lines: `\n\n${formatAskOptionScore(score)}`, score };
+      const shown = isMcp ? { kind: "mcp-tool", toolName, input: event.tool_input } : { kind: "command", command: event.tool_input?.command };
+      return { lines: `\n\n${formatAskOptionScore(score)}`, score, shown };
     })();
     // A late answer is dropped, and its failure with it.
     work.catch(() => undefined);
@@ -190,6 +195,7 @@ async function scoreLines(event, decision) {
     const done = await Promise.race([work, late]);
     if (!done || typeof done.lines !== "string") return "";
     shownScore = done.score;
+    shownOption = done.shown ?? null;
     return done.lines;
   } catch {
     return "";
@@ -213,16 +219,19 @@ async function writeOptionEval(event, audited) {
     const actionDir = traces.resolveMemoryDir({ env: process.env, root });
     const traceDir = traces.resolveTraceDir({ env: process.env, root });
     if (!actionDir && !traceDir) return;
+    const environment = traces.traceEnvironment(audited.gated?.decision?.environment);
     await recordOptionEval({
       actionDir,
       traceDir,
       source: "claude-code",
       sessionId: typeof event?.session_id === "string" && event.session_id ? event.session_id : "claude-code",
-      environment: traces.traceEnvironment(audited.gated?.decision?.environment),
+      environment,
       gateAction: "ask",
       optionEval: optionEvalFields({
-        entries: [{ score: shownScore, selectable: shownScore.hardBlocked !== true }],
+        // The candidate names the environment the gate resolved for it, as the row does.
+        entries: [{ ...(shownOption ? { option: { ...shownOption, environment } } : {}), score: shownScore, selectable: shownScore.hardBlocked !== true }],
         operator: "shown",
+        hashCandidates: true,
       }),
       now: new Date(),
     });

@@ -271,6 +271,180 @@ test("memory architecture links resolve, and a code span that names a module or 
   }
 });
 
+test("the pages say what a dream does with option scores, and the help says a drm_ id is accepted as a dream item (#97)", async () => {
+  const read = (name) => readFile(path.join(root, "docs", name), "utf8");
+  const memory = await read("memory-architecture.md");
+  for (const word of ["#### Option scores in hindsight", "`decision-alternatives`", "`calibrateOptionEvals`", "`candidates`", "`dec_fence_count`", "`subsequentGateRefusals`", "`overconfidentRate`", "`optionCalibration`", "**Option-eval calibration**", "`memory accept <id>` with a `drm_` id"]) {
+    assert.equal(memory.includes(word), true, `memory-architecture.md names ${word}`);
+  }
+  assert.match(memory, /`broker-2` never matches an episode about `broker-0`/);
+  assert.match(memory, /A refusal is a clamp and not an outcome\./);
+  // The live surfaces write hashed candidates, and the pages say what is hashed and how it is matched.
+  for (const word of ["`hypothesis_sha256`", "`target_sha256`", "`target_kind`", "`OPTION_EVAL_VERBS`", "`OPTION_EVAL_TARGET_KINDS`", "`canonicalHypothesisKey`", "`hashCandidates: true`", "`kubectl -n kafka delete pod/lab-broker-0`", "A dream never turns a hash back into words."]) {
+    assert.equal(memory.includes(word), true, `memory-architecture.md names ${word}`);
+  }
+  assert.equal(/do not (?:hand|pass)[^.|]*(?:structured option|one yet)/.test(memory), false, "the page no longer says the live surfaces send no candidates");
+  // One episode, one environment, one target and one command, and an apply that writes what the gate saw.
+  for (const word of ["`target_namespace_sha256`", "`target_kind_sha256`", "`bare_action: true`", "`isBareCommand`", "`hashOptionNamespace`", "`hashOptionKind`", "`dreamItemRevision`", "the inbox entry changed while it was being verified", "an abstention is never a wrong label", "Two episodes that list one id link nothing.", "`Service/orders` is never `Pod/orders` or `KafkaTopic/orders`", "never stand in for each other", "A word that holds the sentence together is never the resource name in it", "`-n a --namespace b` is `-n b`"]) {
+    assert.equal(memory.includes(word), true, `memory-architecture.md names ${word}`);
+  }
+  // Resolved needs the action named: a decision id both carry, or a GitOps ref that is a resource alone, resolves nothing.
+  for (const word of ["Nothing else resolves an option.", "A decision id that the option and the episode both carry does not", "`gitops apply KafkaTopic/orders` resolves the apply of that topic and not the delete of it", "names a resource and no action, and resolves nothing"]) {
+    assert.equal(memory.includes(word), true, `memory-architecture.md names ${word}`);
+  }
+  assert.equal(/name the same decision and the target key holds|`gitops <verb> Kind\/name` has its key/.test(memory), false, "the page no longer gives the two shortcuts");
+  // Two manifests for one resource are two changes: the fingerprint, what is screened, the short revision, and the abstention.
+  for (const word of ["`change_sha256`", "`hashOptionChange`", "`ksre:option-change:v1`", "`optionChangeRevision`", "`rev_<12 hex>`", "`kind: Secret` at any depth", "gets no fingerprint and no candidate at all", "No word of a manifest is in a trace line or an action row", "a generic `gitops apply <Kind>/<name>` ref resolves neither manifest", "The revision of a manifest nobody scored is about none of them."]) {
+    assert.equal(memory.includes(word), true, `memory-architecture.md names ${word}`);
+  }
+  assert.match(await read("architecture.md"), /`change_sha256`/);
+  // A diff alone is not the file it leads to, and a manifest is screened as YAML, on every field of the option.
+  for (const word of [
+    "`hashOptionPatch`", "`ksre:option-patch:v1`", "`applyUnifiedDiff`", "`parseStrictYamlDocs`", "`astHasSecret`", "`src/option-change.mjs`",
+    "That fingerprint is made only when the whole resulting file is known.",
+    "a base with its diff and the manifest they lead to have one fingerprint",
+    "A base the diff does not apply to gives no candidate. The diff alone is never taken in its place.",
+    "With its other prefix it is never the fingerprint of a manifest.",
+    "A manifest is screened as YAML and not by the look of its lines",
+    "`Secret`, `Secrets` or `SecretList` in any case is a Secret",
+    "An option whose `target` says it is of a Secret (`Secret`, `Secrets`, `SecretList`, or `v1/Secret`, in any case) is refused, whatever else it shows: a change, a hypothesis, a command or a tool call alike.",
+    "A `target` whose kind is not text is refused too.",
+    "YAML the parser does not read is refused and not guessed at",
+    "Every field of an option is screened before any of them is used",
+    "when it holds a manifest or a diff beside a command or a tool call",
+    "no getter is called",
+  ]) {
+    assert.equal(memory.includes(word), true, `memory-architecture.md names ${word}`);
+  }
+  // A credential flag behind a shell quote or a backslash is still one, in a command, a hypothesis and a tool call.
+  for (const word of [
+    "nothing of a credential is kept, in any form",
+    "A command and a hypothesis are screened again after shell quote and backslash stripping",
+    "A quoted or escaped credential flag (`'--token'`, `\"--client-key-data\"`, `--'token'`, `'-- token'`, `--\\token`) gets no candidate and no hash, with or without a value after it.",
+    "`tokenize` in `src/policy.mjs`",
+    "A word that is itself a command (`sh -c \"...\"`) is read the same way, three deep, and only as a shell reads it",
+    "`sh -c \"kubectl -n kafka delete pod \\\"lab-broker-0\\\"\"` keeps its candidate",
+    "Deeper than three it is refused.",
+    "A flag name is matched in any letter case, so `'--tokenFile'` and `'--secretKey'` are found, while `--max-tokens` and `--tokens` are left alone unless a gated tool",
+    "A command is read strictly.",
+    "so a command that holds one gets no candidate, with or without a credential in it",
+    "A hypothesis and a text of a tool call are prose, and are not read that strictly. `Check the broker's disk` keeps its candidate",
+    "so `broker's '--token' x` and `--'token x` still get none",
+    "A text of a tool call may hold tabs and several lines, as a manifest or a query does. It is screened line by line, and one line with a credential refuses the option.",
+    "Lines that end in a backslash are read joined to the next as well, as a shell joins them.",
+    "A tool text that is read as YAML or JSON (`parseStrictYamlDocs`) is refused when it holds a Secret at any depth",
+    "Read as YAML or not, the text is also searched as text: every `kind` key in it, wherever it stands on a line, must be followed by one plain word that is not a Secret.",
+    "an object whose `kind` is empty, `null` or a name with a dot such as `deployments.apps` refuses its tool call",
+    "A `target` with no kind, or with a kind of `null`, says nothing and is kept.",
+    "An argument that is an object is judged as the same object written out would be",
+    "that is `Secret`, `Secrets` or `SecretList`, that is not one plain word, or that is not text refuses the tool call",
+    "`KafkaTopic`, `SecretStore`, `SealedSecret` and `ExternalSecret` are other kinds and keep their candidate.",
+    "The rule for the value of a `kind` is `isForbiddenKind` in `src/option-change.mjs`, and the manifest screen, the diff screen and the tool call screen all ask it.",
+    "A kind written `null`, `true` or `false`, in any case, is no kind and is forbidden",
+    "A quoted kind may have spaces or an escaped line break around it: `\"kind\":\" Pod \"` is kept as the object is.",
+    "A quoted `kind` key and a quoted word are decoded before the rule is asked, as the parser decodes a quoted scalar (`decodeQuotedScalar` in `src/option-change.mjs`).",
+    "So `\"k\\u0069nd\":\"S\\x65cret\"` is a Secret and is refused, beside another `kind` too, and `\"kind\":\"P\\u006fd\"` is a Pod and keeps the candidate its object has.",
+    "A quoted word that is never closed, or that holds an escape that is not one, is refused.",
+    "An escape in a word that is not quoted is decoded only where the whole text is JSON, where it stands in a string that is judged again once decoded: `{\"manifest\":\"kind: P\\u006fd\"}` is kept and `{\"manifest\":\"kind: S\\u0065cret\"}` is refused.",
+    "In any other text such a word is refused, with or without a Secret in it, because YAML does not undo an escape outside double quotes.",
+    "A single-quoted word is read both as it is written and with its escapes undone, and is refused when either reading is.",
+    "What a tool text holds once it is read is screened again as a text of its own",
+    "what `JSON.parse` makes of JSON that YAML does not read, such as one with a key given twice",
+    "`JSON.parse` keeps only the last value of a key given twice, so a JSON text is also read from its own letters before that happens (`jsonTextIsClean` in `src/option-eval-trace.mjs`)",
+    "every key and every string in it is decoded where it stands and screened, and a `kind` key must be followed by one string that is an allowed kind, whether a later key replaces it or not.",
+    "`{\"manifest\":\"kind: S\\u0065cret\",\"manifest\":\"kind: Pod\"}` is refused, and `{\"manifest\":\"kind: P\\u006fd\",\"manifest\":\"kind: KafkaTopic\"}` is kept.",
+    "All the strings of a JSON text are given to the scrubber together as well, as the strings of an argument object are, so a credential written as two strings of a list is refused either way.",
+    "The tool is found with its quotes and backslashes taken away as well, so `ku'b'ectl`, `c'u'rl` and `my\\sql` are the tools they run.",
+    "A command that holds something a shell would expand is refused, with or without a credential in it: `$(...)`, `${...}`, `$NAME`, `$1` and a backtick, so `--tok${E}en` and `kubectl${IFS}--token` are not read at all.",
+    "A hypothesis may hold a backtick and `$5`, and is refused for `$(`, `${` and `$NAME`.",
+    "In a hypothesis or a tool text a word with an expansion in it is judged with the expansion taken out, as one word and as the words it is cut into.",
+    "A flag whose name holds a glob character, a brace or an expansion (`--toke?`, `--tok*`, `--toke[n]`, `--tok{en,en}`, `--$(echo token)`) is refused, and a glob in the value of a flag (`--selector=app=kafka*`) is left alone.",
+    "Beside `curl`, `-u` and `-U` in any group of short flags, `--user` and `--proxy-user` are credential flags, and `curl -sS` and `curl -I` are not.",
+    "`--proxy-user` and `--netrc-file` are refused beside any tool, and `--user` beside `kubectl` names a kubeconfig user and is kept.",
+    "Beside `mysql`, `mariadb`, `mysqldump` and `mysqladmin` a lower-case `-p` in any group of short flags is a credential flag, and `-P` is a port.",
+    "An assignment to a name that begins with `pass` or `pwd`, alone or after a dot or an underscore (`--set auth.pass=...`, `db_pwd=...`), is a credential assignment, and `bypass=true` and `compass=1` are not.",
+    "A short flag that takes a value takes the rest of its group, so in `curl -XPUT` the `U` belongs to `-X` and in `mysql -uapp` the letters belong to `-u`.",
+    "Refused with them though harmless: `passed=3`, `passthrough=true`, and a sentence with `pass:` or `passed:` in it.",
+    "The flags of `kubectl` and `oc` that take the next word as their value (`-n`, `-v`, `-o`, `-L`, `--as`) and those that take none (`-A`, `-w`, `--show-labels`) are known (`kubeFlagArities`), also in a group of short flags (`-An`, `-nkafka`, `-v6`).",
+    "Each such flag is read both ways on its own, and the command is refused when any reading is about a Secret: `kubectl -v 6 -A get secret db-pass` and `kubectl --unknown-val 6 --unknown-bool get secret db-pass` are.",
+    "The readings are followed together, so sixty unknown flags cost no more than one.",
+    "What stands after `--` is read as more of the command, but for `exec` and its like.",
+    "A `--raw` path with `secrets` in it, a kind in braces (`{secrets,}`) and a `kubectl` command with an expansion in it are refused.",
+    "Refused with them though harmless: `kubectl get --unknown-flag pod secret`, where the unknown flag could take `pod` as its value.",
+    "`kubectl get -w pod secret` is kept, because `-w` is known to take none.",
+    "A `--` that a flag takes as its value ends nothing, so `kubectl get -L -- -A secrets` is refused.",
+    "A character that is not seen (a zero-width space, a soft hyphen) is taken out of every word of a command before it is judged, and the command is judged with it as well, so `get Sec<U+200B>ret db-pass`, `--tok<U+200B>en` and `kube<U+200B>ctl get secret db-pass` are refused.",
+    "A `kubectl` or `oc` command about a Secret is refused, as a command, in a hypothesis and in a tool text (`kubeCommandTargetsSecret`)",
+    "`get secret db-pass`, `delete secret/db-pass`, `get secrets.v1 db-pass`, `get secrets`, `get pods,secrets` and `get pod/a secret/db-pass`, also behind `sudo`, in `sh -c \"...\"` and after `;`, `|` or `&`.",
+    "The kind is read where `kubectl` reads it, so `kubectl get pod secret` and `kubectl logs secret` are about a pod called `secret` and are kept, and so are `get secretstore vault`, `get externalsecret db-sync` and `-n secret`.",
+    "The kind of a `target` has its own rule (`isForbiddenTargetKind` in `src/option-eval-trace.mjs`), because a group or a version may stand beside it",
+    "The kind is cut at each dot and each slash, and each part must be a plain name of letters, digits, `_` and `-` that begins with a letter and is not `null`, `true` or `false`",
+    "A kind with a character that is not seen or a control character in it (a zero-width space, a soft hyphen, a word joiner, a byte order mark, a line break) is refused, with or without a Secret in it: `Secret<U+200B>` and `Pod<U+200B>` are.",
+    "so `v1/Secret`, `core.Secret`, `secrets.v1.core` and `secret/` are refused on a command, a hypothesis, a tool call and a manifest, with the key written `kind`, `Kind` or with spaces.",
+    "So a kind that is only dots and slashes, `Secret.v1.` and `a b` are refused too.",
+    "`SecretStore`, `secretstores.external-secrets.io`, `SealedSecret` and `ExternalSecret` are other kinds, and an empty kind says nothing.",
+    "A text that is not JSON is searched again with its escaped quotes taken for quotes, however many backslashes stand before them, whether YAML reads it or not",
+    "`\\\"kind\\\": \\\"Secret\\\"`, which YAML reads as one plain word, is refused, and `\\\"kind\\\": \\\"Pod\\\"` is kept.",
+    "JSON inside a text is followed three texts deep, and a fourth refuses the tool call, with or without a Secret in it.",
+    "A key of a tool text that names a credential by a part of it (`auth: plain`) refuses the tool call, as the object with that key does.",
+    "A `$` directly before a quote is refused wherever it stands",
+    "A manifest key that is named as a credential is (`authorization:`, `secretName:`) refuses it by the assignment rule.",
+    "so `don't raise --max-tokens` gets none while `do not raise --max-tokens` keeps its candidate",
+    "An option that is refused is still counted in `option_count`.",
+    "A control character, a quote that is never closed, a backslash at the very end and ANSI-C quoting (`$'...'`, `$\"...\"`) cannot be read with certainty",
+    "A command that is a list is read word by word and as one line, and a list with a word that is not text is refused.",
+    "a key that names a credential as the write gate reads a key",
+    "A tool call nested deeper than 16 levels is not read and gets no candidate.",
+    "An option, the arguments of its tool call, and each tool text read as YAML or JSON may hold 20,000 nodes at most (`MAX_OPTION_NODES` in `src/option-eval-trace.mjs`)",
+    "every object, array, key, string, number, boolean and `null` is one node, so a long flat list is bounded as a deep one is.",
+    "An item of a list that was never set is sent as `null` and is one node too.",
+    "A list with a property of its own that is not the index of an item (`extra`, `-1`, `01`) is refused by `dataOnly`, as a getter, a setter and a symbol key are.",
+    "A JSON text is counted from its own letters, so the first value of a key given twice counts too",
+    "with 19,995 numbers in the list is 20,000 nodes and is kept, and with 19,996 it gets no candidate.",
+  ]) {
+    assert.equal(memory.includes(word), true, `memory-architecture.md names ${word}`);
+  }
+  // Only the way a line ends is normalized, and a diff says its file is removed only with /dev/null.
+  for (const word of [
+    "`changeBody`", "`patchBody`",
+    "Before it is hashed `\\r\\n` and `\\r` line ends become `\\n`, and that is the only change `changeBody` makes.",
+    "Spaces at the end of a line are content in a literal block scalar (`|`)",
+    "the blank lines that end one written with `|+` or `>+`",
+    "`patchBody` changes `\\r\\n` and `\\r` line ends to `\\n` and nothing else.",
+    "every line is kept character for character",
+    "lines that are all removed do not say the file is removed",
+    "It is a `delete` only when the new file is `+++ /dev/null` and the diff is one hunk of removed lines that starts at line 1 and leaves nothing",
+    "as `@@ -8,1 +7,0 @@` does. Then it is an `apply`",
+    "It gives no candidate unless the caller gives an `operation`.",
+    "the diff must be exact (`parsed.exact` from `parseUnifiedDiff`)",
+    "each starts in the new file where the hunks before it put it",
+    "says `@@ -1,7 +0,0 @@` and holds six lines, or says `@@ -1,8 +0,0 @@` and holds seven, gives no candidate",
+    "The lines git writes before the file headers must say what the file headers say.",
+    "`deleted file mode` without `+++ /dev/null`, `new file mode` without `--- /dev/null`",
+  ]) {
+    assert.equal(memory.includes(word), true, `memory-architecture.md names ${word}`);
+  }
+  for (const gone of ["spaces and tabs at the end of a line and blank lines before and after are taken away", "spaces and tabs at the end of a line and blank lines around it are taken away"]) {
+    assert.equal(memory.includes(gone), false, `the page no longer says: ${gone}`);
+  }
+  assert.equal(memory.includes("For a diff it is the fingerprint of the new file"), false, "the page no longer says a diff alone has the fingerprint of its new file");
+  for (const word of ["`src/option-change.mjs`", "`hashOptionPatch`", "`ksre:option-patch:v1`", "`applyUnifiedDiff`", "`parseStrictYamlDocs`", "`astHasSecret`", "`manifestIsClean`", "`diffIsClean`"]) {
+    assert.equal((await read("architecture.md")).includes(word), true, `architecture.md names ${word}`);
+  }
+  assert.match(memory, /A candidate, hashed or plain, may hold `environment`: the one environment the write gate resolved for that option/);
+  assert.match(await read("architecture.md"), /`dreamItemRevision`/);
+  for (const name of ["architecture.md", "verifier.md"]) assert.match(await read(name), /`hypothesis_sha256` and `target_sha256`/, name);
+  assert.match(await read("architecture.md"), /`calibrateOptionEvals`/);
+  const verifier = await read("verifier.md");
+  assert.match(verifier, /\(memory-architecture\.md#option-scores-in-hindsight\)/);
+  assert.match(verifier, /`decision-alternatives` candidate/);
+  assert.deepEqual(await brokenLinks(path.join(root, "docs", "verifier.md")), []);
+  const help = spawnSync(process.execPath, ["src/cli.mjs", "help"], { cwd: root, encoding: "utf8" });
+  assert.equal(help.status, 0);
+  assert.match(help.stdout, /memory accept <id> \[--force\] {3}accept a skill proposal; a drm_ id applies that dream item/);
+  assert.match(help.stdout, /a decision-alternatives item adds an option that was scored high and later ruled out/);
+});
+
 // The symptom ids of the pinned kafka-sre-ontology 0.4.0, from operational/causal.yaml at
 // 97b7c5fec8ea7598efd30608c633089a6e914057. The pinned verifier passes no other id, so a
 // command copied from a page has to name one of these. Move the list when the pin moves.

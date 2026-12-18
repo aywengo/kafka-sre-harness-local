@@ -174,6 +174,19 @@ async function seededMemory() {
 
 const LAB = { environment: "lab", cluster: "lab", namespace: "kafka" };
 
+// A live row lists one candidate for each option, as hashes: a SHA-256 of what was proposed,
+// never its words, and no plain target. Returns the summary without its candidates.
+function withoutHashedCandidates(optionEval, count) {
+  const { candidates, ...rest } = optionEval;
+  assert.equal(Array.isArray(candidates) && candidates.length, count);
+  for (const candidate of candidates) {
+    assert.match(candidate.hypothesis_sha256, /^[0-9a-f]{64}$/);
+    assert.equal(Object.hasOwn(candidate, "hypothesis"), false);
+    assert.equal(Object.hasOwn(candidate, "target"), false);
+  }
+  return rest;
+}
+
 // ---- 0. the sandbox egress guard ---------------------------------------------------------------------------
 
 test("a sandbox rehearsal sends no score request off the machine, and the rules decide", async () => {
@@ -668,7 +681,8 @@ test("propose records a score only with --score, with what the person answered",
     assert.equal(scored.stdout.replace(/\nRisk: [^\n]*\nSolves: [^\n]*/, ""), plain.stdout.replaceAll(plainSpace.dir, space.dir).replace(plain.decision.id, scored.decision.id), "the two lines are all that --score adds");
     let rows = await optionEvalRows(memory);
     assert.deepEqual([rows.traces.length, rows.actions.length], [1, 1]);
-    assert.deepEqual(rows.actions[0].option_eval, { backend: "deterministic", option_count: 1, selectable_count: 1, risk_pct: 25, solves_pct: 35, epistemic_cap_pct: 50, operator: "not-asked" });
+    assert.deepEqual(withoutHashedCandidates(rows.actions[0].option_eval, 1), { backend: "deterministic", option_count: 1, selectable_count: 1, risk_pct: 25, solves_pct: 35, epistemic_cap_pct: 50, operator: "not-asked" });
+    assert.deepEqual([rows.actions[0].option_eval.candidates[0].verb, rows.actions[0].option_eval.candidates[0].target_kind], ["apply", "kafkatopic"]);
     assert.deepEqual([rows.traces[0].source, rows.traces[0].environment, rows.traces[0].gate_action, rows.traces[0].outcome, rows.traces[0].correlation_id, rows.traces[0].incident_id], ["cli", "demo", "allow", "not-asked", "cor_wave3test01", "inc_demo.w3-01"]);
     assert.equal(JSON.stringify(rows).includes("partitions"), false, "no manifest text and no driver is in a row");
 
@@ -790,8 +804,9 @@ test("Pi records an option block as shown, or as selected with the chosen option
     assert.equal(card.includes(PROSE), false);
     let rows = await optionEvalRows(memory);
     assert.deepEqual([rows.traces.length, rows.actions.length], [1, 1]);
-    // Not chosen: the numbers of the first option that can be chosen, the read.
-    assert.deepEqual(rows.actions[0].option_eval, { backend: "deterministic", option_count: 3, selectable_count: 2, risk_pct: 0, solves_pct: rows.actions[0].option_eval.solves_pct, epistemic_cap_pct: rows.actions[0].option_eval.epistemic_cap_pct, operator: "shown" });
+    // Not chosen: the numbers of the first option that can be chosen, the read. One of the three
+    // options is fenced by the decision, and since Wave 4 the row counts that fence and names its id.
+    assert.deepEqual(withoutHashedCandidates(rows.actions[0].option_eval, 3), { backend: "deterministic", option_count: 3, selectable_count: 2, risk_pct: 0, solves_pct: rows.actions[0].option_eval.solves_pct, epistemic_cap_pct: rows.actions[0].option_eval.epistemic_cap_pct, operator: "shown", dec_fence_count: 1, decision_ids: [fence.id] });
     assert.deepEqual([rows.traces[0].outcome, rows.traces[0].environment, rows.traces[0].source], ["shown", "lab", "pi"]);
 
     // The operator picks the fenced delete in the menu.
@@ -868,7 +883,9 @@ test("the Claude Code hook shows a fence in its question and records the score a
     assert.equal(answer.permissionDecisionReason.includes(PROSE), false);
     let rows = await optionEvalRows(memory);
     assert.deepEqual([rows.traces.length, rows.actions.length], [1, 1]);
-    assert.deepEqual(rows.actions[0].option_eval, { backend: "deterministic", option_count: 1, selectable_count: 1, risk_pct: 65, solves_pct: rows.actions[0].option_eval.solves_pct, epistemic_cap_pct: 15, operator: "shown" });
+    // Since Wave 4 the row also counts the fence that held the option and names the decision's id.
+    assert.deepEqual(withoutHashedCandidates(rows.actions[0].option_eval, 1), { backend: "deterministic", option_count: 1, selectable_count: 1, risk_pct: 65, solves_pct: rows.actions[0].option_eval.solves_pct, epistemic_cap_pct: 15, operator: "shown", dec_fence_count: 1, decision_ids: [fence.id] });
+    assert.deepEqual([rows.actions[0].option_eval.candidates[0].verb, rows.actions[0].option_eval.candidates[0].target_kind], ["delete", "pod"]);
     assert.deepEqual([rows.traces[0].source, rows.traces[0].session_id, rows.traces[0].environment, rows.traces[0].gate_action, rows.traces[0].outcome], ["claude-code", "hook-session-1", "lab", "ask", "shown"]);
     assert.equal(JSON.stringify(rows).includes("lab-broker-0"), false);
 

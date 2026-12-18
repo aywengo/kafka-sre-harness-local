@@ -265,7 +265,7 @@ export default function writeGate(pi, options = {}) {
         correlationId: options.correlationId,
         incidentId: options.incidentId,
         gateAction,
-        optionEval: optionEvalFields({ backend, entries, chosen, operator }),
+        optionEval: optionEvalFields({ backend, entries, chosen, operator, hashCandidates: true }),
         now: now(),
       });
     } catch {
@@ -274,12 +274,15 @@ export default function writeGate(pi, options = {}) {
   }
 
   // The option-eval record of one confirmation, when it was scored.
-  async function recordAsk(result, original, command, environments) {
+  // option is what was asked about, a command or a tool call: the row keeps hashes of it.
+  async function recordAsk(result, original, command, environments, option) {
     if (!result?.score) return;
+    const environment = traceEnvironmentFor(original, command, environments);
     await recordScore({
-      environment: traceEnvironmentFor(original, command, environments),
+      environment,
       gateAction: "ask",
-      entries: [{ score: result.score, selectable: result.score.hardBlocked !== true }],
+      // The candidate names the environment the gate resolved for it, as the row does.
+      entries: [{ ...(option ? { option: { ...option, environment } } : {}), score: result.score, selectable: result.score.hardBlocked !== true }],
       operator: result.operator,
     });
   }
@@ -414,7 +417,9 @@ export default function writeGate(pi, options = {}) {
       review: checked?.review,
       failed: checked?.failed,
     });
-    await recordAsk(result, checked?.original ?? decision, event.input?.command, environments);
+    await recordAsk(result, checked?.original ?? decision, event.input?.command, environments, shell
+      ? { kind: "command", command: event.input?.command }
+      : { kind: "mcp-tool", toolName: event.toolName, input: event.input });
     await traceCall(event.toolName, event.input?.command, request, {
       original: checked?.original ?? decision,
       final: decision,
@@ -444,7 +449,7 @@ export default function writeGate(pi, options = {}) {
       review: checked.review,
       failed: checked.failed,
     });
-    await recordAsk(result, checked.original, event.command, environments);
+    await recordAsk(result, checked.original, event.command, environments, { kind: "command", command: event.command });
     await traceCall("user_bash", event.command, request, {
       original: checked.original,
       final: checked.decision,

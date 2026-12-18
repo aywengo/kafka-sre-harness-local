@@ -13,6 +13,10 @@
 //
 // An unattended run never writes decisions.jsonl, incidents/, skills/, runbooks/ or config/, and
 // it changes agent.md only through the Stage 1 archive.
+//
+// Stage 2 also judges the scores that were shown (option-eval rows) against the confirmed
+// episodes: counts for each backend go into the run's result and beside the digest, and a
+// high score that an episode ruled out is staged as a decision-alternatives candidate.
 
 import { createHash, randomUUID } from "node:crypto";
 import { access, mkdir, readdir, readFile, rename, unlink, writeFile } from "node:fs/promises";
@@ -22,6 +26,7 @@ import { listIncidents, recordIncident } from "./incidents-memory.mjs";
 import { isLocalModelUrl, summarize } from "./llm.mjs";
 import { acquireLoopLock, LoopBusyError, readLoopLock } from "./lock.mjs";
 import {
+  appendDecision,
   appendNoteEvent,
   digestSourceHash,
   DRAFT_LINE,
@@ -41,7 +46,8 @@ import {
   withMemoryLock,
   writeDigest,
 } from "./memory.mjs";
-import { readSessionTraces } from "./memory-traces.mjs";
+import { OPTION_EVAL_BACKENDS, OPTION_EVAL_TARGET_KINDS, OPTION_EVAL_VERBS, optionEvalSummary, readSessionTraces } from "./memory-traces.mjs";
+import { canonicalKind, describeOption, endsOnOpenFlag, hashOptionHypothesis, hashOptionKind, hashOptionNamespace, hashOptionTarget, optionChangeRevision } from "./option-eval-trace.mjs";
 import { holdsCredentialFlag, redactSecrets, scrubText } from "./scrub.mjs";
 import { dayBounds, isDay, warsawDay } from "./time.mjs";
 import { extractProposals } from "./verifier-proposals.mjs";
@@ -52,7 +58,9 @@ export const ARCHIVE_DAYS_DEFAULT = 90;
 export const DREAM_SINCE_DEFAULT = "7d";
 export const DREAM_AT_DEFAULT = "23:45";
 export const DREAM_INBOX = "dream-inbox.jsonl";
-export const DREAM_KINDS = Object.freeze(["note-merge", "note-retire", "decision-supersede", "incident-episode", "skill-proposal"]);
+export const DREAM_KINDS = Object.freeze(["note-merge", "note-retire", "decision-supersede", "incident-episode", "skill-proposal", "decision-alternatives"]);
+// A Solves % at or above this that was later ruled out counts as overconfident.
+export const HIGH_SOLVES_PCT = 65;
 export const DREAM_STATUSES = Object.freeze(["pending", "quarantined", "applied", "dismissed"]);
 
 const DAY_MS = 86_400_000;
@@ -629,13 +637,18 @@ async function linkedAudit(auditDir, correlationIds, since, now) {
 // Everything a dream reads, for one environment and nothing else. A decision
 // with no environment is global and is read. A trace, an action, a note, an
 // acknowledgement, a flag or an incident of another environment is never read
-// into the result, and neither is one that names no environment.
+// into the result, and neither is one that names no environment. Two things
+// are read beside them and kept apart, for the option-eval hindsight alone:
+// incidentLinks (which episode has which id, in every environment, with no
+// word of any episode) and sharedOptionEvals (the option-eval rows that name no
+// environment and hold a candidate stamped with this one).
 export async function collectDreamSources(memoryDir, { env, since, now, auditDir } = {}) {
   const root = path.resolve(memoryDir);
   const files = memoryPaths(root);
   const mine = (row) => row && row.environment === env;
   const traces = await readSessionTraces(root, { environment: env, since, until: now });
-  const actions = (await readActionsSince(root, since.toISOString())).filter((row) => mine(row) && Date.parse(row.at) <= now.getTime());
+  const everyAction = await readActionsSince(root, since.toISOString());
+  const actions = everyAction.filter((row) => mine(row) && Date.parse(row.at) <= now.getTime());
   const correlationIds = new Set();
   for (const row of [...traces, ...actions]) {
     const id = acceptId(row.correlation_id, CORRELATION_ID);
@@ -646,9 +659,27 @@ export async function collectDreamSources(memoryDir, { env, since, now, auditDir
   const acks = (await readLines(files.acks)).map((line) => line.row).filter(mine);
   const flags = (await readLines(files.flags)).map((line) => line.row).filter(mine);
   const incidents = await listIncidents(root, { environment: env });
-  const everyIncident = new Set((await listIncidents(root)).map((episode) => episode.id));
+  const everyEpisode = await listIncidents(root);
+  const everyIncident = new Set(everyEpisode.map((episode) => episode.id));
+  // Which episode is which, in every environment: an id, an environment and the correlation
+  // ids it lists, and no word of any episode. A dream uses it to see that an id two episodes
+  // share says nothing about either.
+  const incidentLinks = everyEpisode.map((episode) => ({ id: episode.id, environment: episode.environment, correlation_ids: [...(episode.correlation_ids ?? [])] }));
+  // A question may hold options about two environments. Its option-eval row then names no
+  // environment and each candidate names its own. Such a row is read for the candidates that
+  // are about this environment, and kept apart: nothing else counts it or quotes it.
+  const shared = (row) => row && row.kind === "option-eval" && row.environment === ""
+    && (optionEvalSummary(row.option_eval)?.candidates ?? []).some((candidate) => candidate.environment === env);
+  const sharedOptionEvals = {
+    traces: (await readSessionTraces(root, { environment: "", since, until: now })).filter(shared),
+    actions: everyAction.filter((row) => shared(row) && Date.parse(row.at) <= now.getTime()),
+  };
+  for (const row of [...sharedOptionEvals.traces, ...sharedOptionEvals.actions]) {
+    const id = acceptId(row.correlation_id, CORRELATION_ID);
+    if (id) correlationIds.add(id);
+  }
   const audit = await linkedAudit(auditDir, correlationIds, since, now);
-  return { env, since, now, traces, actions, audit, decisions, notes, acks, flags, incidents, everyIncident };
+  return { env, since, now, traces, actions, audit, decisions, notes, acks, flags, incidents, everyIncident, incidentLinks, sharedOptionEvals };
 }
 
 // ---- Stage 2: deterministic hindsight ---------------------------------------------------------
@@ -729,6 +760,842 @@ export function hindsightOf(sources) {
   const passes = sources.audit.filter((row) => row.verifier_verdict === "pass").length;
   const refusals = sources.audit.filter((row) => ["deny", "block", "redirect"].includes(row.final_verdict)).length;
   return { ruledOut, verified, auditPasses: passes, auditRefusals: refusals };
+}
+
+// ---- Stage 2: option-eval hindsight -----------------------------------------------------------
+//
+// What became of the options that were scored. An option is given an outcome only when four
+// keys agree with one confirmed episode of this environment:
+//   environment   the option and the episode are both this environment's. The option's is
+//                 the one the write gate resolved for it (candidateEnv)
+//   incident      the row names the episode, or names none and carries a correlation id that
+//                 one episode alone lists (linkedEpisode)
+//   target        the option pointed at a thing the episode names: the same resource, of the
+//                 same kind, in the same namespace (targetAgrees)
+//   hypothesis    what the option proposed is in the episode's ruled_out list (ruled out), or
+//                 in what resolved it (resolved): the same command by its canonical key, or a
+//                 bare command a sentence names (aboutOption)
+// and, for a GitOps option, a fifth:
+//   change        two manifests for one resource are one action and two changes. A line that
+//                 names a revision is about the change with that fingerprint, and a line
+//                 that names none is about neither (changeAgrees)
+// The same environment and the same days are never enough. Everything else is unknown, and
+// so is anything that could be read two ways: an abstention is never a wrong label.
+// A refusal by the write gate or the verifier is a clamp, counted beside the outcomes and
+// never as one.
+
+const TARGET_PART = /^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$/;
+const DECISION_REF = /^DEC-\d{4}-\d{3,}$/;
+const MAX_ALTERNATIVES_STAGED = 8;
+const REFUSED_WORDS = ["deny", "block", "redirect"];
+
+function emptyCalibration() {
+  return {
+    evaluations: 0,
+    totalOptions: 0,
+    selectable: 0,
+    blocked: 0,
+    outcomes: { matched: 0, unknown: 0, ruledOut: 0, resolved: 0, highSolvesMatched: 0, overconfident: 0, overconfidentRate: null },
+    clamps: { blocked: 0, decFence: 0, incFence: 0, subsequentGateRefusals: 0 },
+  };
+}
+
+// The option-eval rows of the window as evaluations. The trace line and the action row one
+// recordOptionEval call wrote are the same evaluation: same environment, source, time, join
+// ids and summary. They count once. A row with no partner (traces off, or no action folder)
+// counts once too, and two evaluations that differ in any of those are two.
+// A row is this environment's when it names it, or when it names none and one of its
+// candidates is stamped with it: a question about two environments (see candidateEnv).
+function optionEvaluations(sources) {
+  const groups = new Map();
+  const add = (row, side) => {
+    if (!row || row.kind !== "option-eval" || (row.environment !== sources.env && row.environment !== "")) return;
+    // Checked again as if it were being written: a hand-edited row carries no text through.
+    const summary = optionEvalSummary(row.option_eval);
+    if (!summary) return;
+    if (row.environment === "" && !(summary.candidates ?? []).some((candidate) => candidate.environment === sources.env)) return;
+    const correlation = acceptId(row.correlation_id, CORRELATION_ID) ?? "";
+    const incident = acceptId(row.incident_id, INCIDENT_ID) ?? "";
+    const key = JSON.stringify([row.environment, String(row.source ?? ""), String(row.at ?? ""), correlation, incident, summary]);
+    if (!groups.has(key)) {
+      groups.set(key, { traces: 0, actions: 0, record: { at: String(row.at ?? ""), environment: row.environment, correlation_id: correlation, incident_id: incident, summary } });
+    }
+    groups.get(key)[side] += 1;
+  };
+  for (const row of [...(sources.traces ?? []), ...(sources.sharedOptionEvals?.traces ?? [])]) add(row, "traces");
+  for (const row of [...(sources.actions ?? []), ...(sources.sharedOptionEvals?.actions ?? [])]) add(row, "actions");
+  const evaluations = [];
+  let duplicatesDropped = 0;
+  for (const group of groups.values()) {
+    const count = Math.max(group.traces, group.actions);
+    duplicatesDropped += group.traces + group.actions - count;
+    for (let index = 0; index < count; index += 1) evaluations.push(group.record);
+  }
+  evaluations.sort((left, right) => left.at.localeCompare(right.at));
+  return { evaluations, duplicatesDropped };
+}
+
+// The names in a text: runs of letters, digits, dots, dashes and underscores, whole.
+// lab-broker-1 is not in "lab-broker-10", and not in "my-lab-broker-1".
+function nameTokens(text) {
+  return new Set(String(text ?? "").toLowerCase().split(/[^a-z0-9._-]+/).map((word) => word.replace(/^[.-]+|[.-]+$/g, "")).filter(Boolean));
+}
+
+// ---- matching an option to what an episode says ----
+// An option is known by hashes: of its canonical key, of its resource name, of the kind and
+// of the namespace of that resource. A live surface writes the hashes and not the words. A
+// row in plain text is hashed here, with the same functions, so both are matched one way.
+// A dream hashes what the confirmed episode says and compares. It never turns a hash back
+// into text: the only words it can show are the episode's own.
+
+const SPAN_TOOL = /^(?:kubectl|oc|helm|kafka-[a-z0-9-]+(?:\.sh)?|gitops|tool)$/;
+const MAX_SPAN_WORDS = 16;
+const MAX_CACHED_LINES = 4000;
+const LINE_HYPOTHESES = new Map();
+const LINE_TOKEN_HASHES = new Map();
+const LINE_FACTS = new Map();
+const EPISODE_FACTS = new WeakMap();
+const CANDIDATE_FACTS = new WeakMap();
+const KIND_NAME = /^[A-Za-z][A-Za-z0-9.]*\/[A-Za-z0-9][A-Za-z0-9._-]*$/;
+const NAMESPACE_KIND_NAME = /^[A-Za-z0-9][A-Za-z0-9.-]*\/[A-Za-z][A-Za-z0-9.]*\/[A-Za-z0-9][A-Za-z0-9._-]*$/;
+// Words that follow "namespace" in a sentence and are not the name of one.
+const NOT_A_NAMESPACE = new Set(["is", "was", "of", "the", "and", "or", "for", "to", "in", "on", "has", "had", "that", "which", "with", "a", "an", "it"]);
+// What a person writes in a sentence the way the command says it, for a command that is its
+// verb and its target and nothing more. A patch, a new count of replicas, a changed setting, a
+// label or a tool call is never matched to prose: the sentence cannot say which one it was.
+const BARE_PROSE_VERBS = new Set(["delete", "rollout restart", "rollout pause", "rollout resume", "cordon", "uncordon", "drain", "reconcile", "uninstall"]);
+
+function remember(cache, key, make) {
+  if (cache.has(key)) return cache.get(key);
+  if (cache.size >= MAX_CACHED_LINES) cache.clear();
+  const value = make();
+  cache.set(key, value);
+  return value;
+}
+
+function unwrap(word) {
+  return String(word).replace(/^[("'[]+/, "").replace(/[)"'\],;:.!?]+$/, "");
+}
+
+// A word of a line that names one change of a resource, as lower-case hex of 12 to 64
+// characters, or "": "rev_4a8b9c0d1e2f" (optionChangeRevision), "sha256:<hex>", either in
+// brackets, or a digest that stands alone as a word and holds a digit and a letter. A digest
+// inside a longer word (a pod name, an image reference) is not one.
+const TAGGED_REVISION = /^(?:rev_|sha256:)([0-9a-f]{12,64})$/i;
+const BARE_DIGEST = /^[0-9a-f]{12,64}$/;
+
+function revisionOf(word) {
+  const token = unwrap(word);
+  const tagged = TAGGED_REVISION.exec(token);
+  if (tagged) return tagged[1].toLowerCase();
+  return BARE_DIGEST.test(token) && /[0-9]/.test(token) && /[a-f]/.test(token) ? token : "";
+}
+
+// Every stretch of a line that may be a command or an action, by the hash of its canonical
+// key: the line whole, each `quoted` stretch, and each run of 1 to 16 words that starts at
+// kubectl, oc, helm, a kafka-* tool, "gitops" or "tool". A run that stops just before a flag
+// is half a command and is not taken, so `... --force` is never read as the command without it.
+// A revision word names which change it was and is no part of the action: "gitops apply
+// KafkaTopic/orders rev_4a8b9c0d1e2f", the same with the word in the middle or in brackets,
+// and the same with "sha256:..." all hold the action "gitops apply KafkaTopic/orders".
+function lineHypotheses(text) {
+  const line = String(text ?? "");
+  return remember(LINE_HYPOTHESES, line, () => {
+    const found = new Map();
+    const tidy = (span) => unwrap(oneLine(String(span).replaceAll("`", " ")).split(" ").filter((word) => !revisionOf(word)).join(" "));
+    const add = (span) => {
+      const clean = tidy(span);
+      if (clean === "") return;
+      const hash = hashOptionHypothesis(clean);
+      if (!found.has(hash)) found.set(hash, clean);
+    };
+    for (const quoted of line.matchAll(/`([^`]+)`/g)) add(quoted[1]);
+    const words = line.replaceAll("`", " ").split(/\s+/).filter((word) => word && !revisionOf(word));
+    add(words.join(" "));
+    for (let start = 0; start < words.length; start += 1) {
+      const tool = words[start].replace(/^[("'[]+/, "").split("/").at(-1);
+      if (!SPAN_TOOL.test(tool)) continue;
+      for (let length = 1; length <= MAX_SPAN_WORDS && start + length <= words.length; length += 1) {
+        const next = words[start + length];
+        if (next !== undefined && next.startsWith("-") && next !== "-") continue;
+        const run = [tool, ...words.slice(start + 1, start + length)];
+        if (next !== undefined && endsOnOpenFlag(run)) continue;
+        add(run.join(" "));
+      }
+    }
+    return found;
+  });
+}
+
+// Words that hold a line together and are never the name of a resource in it: every form of
+// every listed verb ("delete", "deleted", "restarting"), written out once.
+const VERB_WORDS = new Set(OPTION_EVAL_VERBS.flatMap((verb) => verb.split(" ")).flatMap((word) => [...verbForms(word)]));
+
+function structuralWord(word) {
+  if (SPAN_TOOL.test(word) || VERB_WORDS.has(word)) return true;
+  // A kind, in any form a person or kubectl writes it: pod, pods, po, Pod, statefulsets, sts.
+  return OPTION_EVAL_TARGET_KINDS.includes(canonicalKind(word));
+}
+
+// The bare words of a line that may be the name of a resource. A tool (kubectl, helm), a verb
+// in any form, a kind (pod, pods, sts) and the name of a namespace the line gives (-n kafka,
+// --namespace=kafka, "in namespace kafka", kafka/Pod/x, ns/kafka) are not: a resource that is
+// called "pod", "kafka" or "delete" is never found in a line because the line says pod, kafka
+// or delete. The one place such a word is a name is after a kind and a slash: Pod/pod.
+function lineResourceTokens(text) {
+  const line = String(text ?? "");
+  const facts = lineFacts(line);
+  const namespaces = new Set([...facts.namespaces.values()].map((name) => name.toLowerCase()));
+  const afterKind = facts.targets.filter((target) => target.afterKind);
+  // "ns/kafka" names a namespace too.
+  for (const target of afterKind) if (canonicalKind(target.kind) === "namespace") namespaces.add(target.resource.toLowerCase());
+  const names = new Set();
+  for (const name of nameTokens(line)) {
+    // A revision word says which change it was. It is never the name of a resource.
+    // Neither are the pieces it falls into here: "rev", "sha256" and the digest.
+    if (facts.revisions.length > 0 && (name === "rev" || name === "sha256" || facts.revisions.includes(name))) continue;
+    if (!structuralWord(name) && !namespaces.has(name)) names.add(name);
+  }
+  for (const target of afterKind) {
+    if (canonicalKind(target.kind) !== "namespace") names.add(target.resource.toLowerCase());
+  }
+  return names;
+}
+
+function lineTokenHashes(text) {
+  const line = String(text ?? "");
+  return remember(LINE_TOKEN_HASHES, line, () => new Set([...lineResourceTokens(line)].map((name) => hashOptionTarget(name))));
+}
+
+// One thing a text points at, in words and as hashes: its resource name and, when the text
+// gives them, its kind and its namespace.
+function namedTarget(resource, kind = "", namespace = "") {
+  const name = String(resource ?? "").trim();
+  if (!name) return null;
+  const kindText = String(kind ?? "").trim();
+  const namespaceText = String(namespace ?? "").trim();
+  return {
+    resource: name,
+    kind: kindText,
+    namespace: namespaceText,
+    resourceHash: hashOptionTarget(name),
+    kindHash: kindText ? hashOptionKind(kindText) : "",
+    namespaceHash: namespaceText ? hashOptionNamespace(namespaceText) : "",
+  };
+}
+
+// What a line of an episode says in a form that can be checked:
+//   explicit    it holds a command, a GitOps action or a tool call: a word that is kubectl,
+//               oc, helm, a kafka-* tool, "gitops" or "tool"
+//   targets     the things it points at with a name that is qualified: the target of each
+//               command in it, and each "Kind/name" or "namespace/Kind/name" word
+//   namespaces  every namespace it names, in a command (-n, --namespace) or in words
+//               ("namespace kafka-a"), by hash, with the word
+//   revisions   every change it names (revisionOf), as lower-case hex, each once
+// A bare name in a sentence is not a target here: only the episode can vouch for it.
+function lineFacts(text) {
+  const line = String(text ?? "");
+  return remember(LINE_FACTS, line, () => {
+    const targets = [];
+    const namespaces = new Map();
+    const push = (target) => {
+      if (!target) return;
+      targets.push(target);
+      if (target.namespaceHash) namespaces.set(target.namespaceHash, target.namespace);
+    };
+    const words = line.replaceAll("`", " ").split(/\s+/).filter(Boolean);
+    let explicit = words.some((word) => SPAN_TOOL.test(word.replace(/^[("'[]+/, "").split("/").at(-1)));
+    for (const span of lineHypotheses(line).values()) {
+      if (!SPAN_TOOL.test(span.split(" ")[0].split("/").at(-1))) continue;
+      explicit = true;
+      const target = describeOption({ command: span })?.target;
+      if (target?.resource) push(namedTarget(target.resource, target.kind, target.namespace));
+    }
+    for (const word of words) {
+      const token = unwrap(word);
+      const parts = token.split("/");
+      // afterKind: the name stands after a kind and a slash, so it is a name whatever it is called.
+      if (NAMESPACE_KIND_NAME.test(token)) push({ ...namedTarget(parts[2], parts[1], parts[0]), afterKind: true });
+      else if (KIND_NAME.test(token)) push({ ...namedTarget(parts[1], parts[0]), afterKind: true });
+    }
+    const named = (value) => {
+      const name = String(value ?? "").replace(/[.-]+$/, "");
+      if (name && !NOT_A_NAMESPACE.has(name.toLowerCase())) namespaces.set(hashOptionNamespace(name), name);
+    };
+    for (const found of line.matchAll(/(?:^|[\s`("'[])(?:-n|--namespace)(?:=|\s+)["']?([A-Za-z0-9][A-Za-z0-9._-]*)/g)) named(found[1]);
+    for (const found of line.matchAll(/\bnamespace\s+[`"']?([A-Za-z0-9][A-Za-z0-9._-]*)/gi)) named(found[1]);
+    const revisions = [...new Set(words.map((word) => revisionOf(word)).filter(Boolean))];
+    return { explicit, targets, namespaces, revisions };
+  });
+}
+
+// The things an episode points at: each of its resources ("name", "Kind/name" or
+// "namespace/Kind/name") and the resource of each finding key ("resource|Kind|cause" or
+// "namespace/resource|Kind|cause"). The name is the resource alone: "Pod/lab-broker-0" names
+// lab-broker-0. It does not name "pod", and "kafka/StatefulSet/lab-kafka" does not name
+// "kafka": a kind and a namespace are not resources.
+function episodeFacts(episode) {
+  if (EPISODE_FACTS.has(episode)) return EPISODE_FACTS.get(episode);
+  const targets = [];
+  const push = (target) => {
+    if (target) targets.push(target);
+  };
+  for (const value of episode.resources ?? []) {
+    const parts = String(value ?? "").trim().split("/");
+    if (parts.length === 1) push(namedTarget(parts[0]));
+    else if (parts.length === 2) push(namedTarget(parts[1], parts[0]));
+    else push(namedTarget(parts.slice(2).join("/"), parts[1], parts[0]));
+  }
+  for (const key of episode.finding_keys ?? []) {
+    const fields = String(key ?? "").split("|");
+    if (fields.length < 2) continue;
+    const parts = fields[0].trim().split("/");
+    push(namedTarget(parts.at(-1), fields[1], parts.length > 1 ? parts[0] : ""));
+  }
+  const facts = { targets };
+  EPISODE_FACTS.set(episode, facts);
+  return facts;
+}
+
+// A candidate as the hashes it is matched on, whether its row holds hashes or plain text:
+//   hash       of the canonical key of what was proposed
+//   verb       what it does, in one or two words
+//   bare       it is a bare command (isBareCommand in src/option-eval-trace.mjs)
+//   target, kind, namespace   the hashes of its resource name, its kind and its namespace,
+//                             "" for one it does not give
+//   change     the fingerprint of the manifest a GitOps option proposed (change_sha256)
+function candidateFacts(candidate) {
+  if (CANDIDATE_FACTS.has(candidate)) return CANDIDATE_FACTS.get(candidate);
+  const hashed = typeof candidate.hypothesis_sha256 === "string";
+  const text = (value) => (typeof value === "string" ? value : "");
+  let facts;
+  if (hashed) {
+    facts = {
+      hashed,
+      hash: candidate.hypothesis_sha256,
+      verb: text(candidate.verb),
+      bare: candidate.bare_action === true,
+      target: text(candidate.target_sha256),
+      kind: text(candidate.target_kind_sha256) || (text(candidate.target_kind) ? hashOptionKind(candidate.target_kind) : ""),
+      namespace: text(candidate.target_namespace_sha256),
+    };
+  } else {
+    const read = describeOption({ command: text(candidate.hypothesis) });
+    const words = text(candidate.hypothesis).toLowerCase().split(/\s+/);
+    const kind = text(candidate.target?.kind) || text(candidate.target_kind);
+    facts = {
+      hashed,
+      hash: hashOptionHypothesis(text(candidate.hypothesis)),
+      verb: text(candidate.verb) || read?.verb || (words[0] === "gitops" && words[1] ? words[1] : ""),
+      bare: read?.bare === true,
+      target: text(candidate.target?.resource) ? hashOptionTarget(candidate.target.resource) : "",
+      kind: kind ? hashOptionKind(kind) : "",
+      namespace: text(candidate.target?.namespace) ? hashOptionNamespace(candidate.target.namespace) : "",
+    };
+  }
+  // The fingerprint of the change a GitOps option proposed, "" for an option that has none.
+  facts.change = /^[0-9a-f]{64}$/.test(text(candidate.change_sha256)) ? candidate.change_sha256 : "";
+  CANDIDATE_FACTS.set(candidate, facts);
+  return facts;
+}
+
+// The forms of a verb a person writes: delete, deletes, deleted, deleting. Each is a whole
+// word, so "top" is never "topic" and "describe" is never "delete".
+function verbForms(word) {
+  const forms = new Set([word, `${word}s`, `${word}d`, `${word}ed`, `${word}ing`]);
+  if (word.endsWith("e")) forms.add(`${word.slice(0, -1)}ing`);
+  if (word.endsWith("y")) {
+    forms.add(`${word.slice(0, -1)}ied`);
+    forms.add(`${word.slice(0, -1)}ies`);
+  }
+  if (/(?:ch|sh|s|x)$/.test(word)) forms.add(`${word}es`);
+  if (/[^aeiou][aeiou][^aeiouwxy]$/.test(word)) {
+    forms.add(`${word}${word.at(-1)}ed`);
+    forms.add(`${word}${word.at(-1)}ing`);
+  }
+  return forms;
+}
+
+function namesVerb(verb, names) {
+  return verb.split(" ").every((word) => {
+    for (const form of verbForms(word)) if (names.has(form)) return true;
+    return false;
+  });
+}
+
+// The hypothesis key. Whether a line of an episode is about this option:
+//   by hash   a stretch of the line has the option's canonical key: the same command, however
+//             it is written. `... --force` is another key, so it is another option. This is
+//             the only way a line that holds a command, a GitOps action or a tool call is
+//             matched: such a line says which command it means.
+//             A GitOps ref is read the same way, so it must say the operation: "gitops apply
+//             KafkaTopic/orders" is the apply and not the delete, and "KafkaTopic/orders"
+//             alone is neither.
+//   by name  the line is a sentence with no command in it, it names the option's verb and
+//             its resource, the verb is one a sentence says plainly (BARE_PROSE_VERBS), the
+//             option is a bare command, and no other option scored for the same episode does
+//             the same to the same thing (context.competing). Never in a root cause.
+// The answer may carry `span`, the stretch of the line whose hash is a hashed option's.
+function aboutOption(candidate, text, { byName = true, context = null } = {}) {
+  const facts = candidateFacts(candidate);
+  const span = lineHypotheses(text).get(facts.hash);
+  if (span !== undefined) return { matched: true, span: facts.hashed ? span : "" };
+  if (!byName || !facts.bare || !facts.target || !BARE_PROSE_VERBS.has(facts.verb)) return false;
+  if (lineFacts(text).explicit) return false;
+  if (context?.competing?.(facts) === true) return false;
+  return lineTokenHashes(text).has(facts.target) && namesVerb(facts.verb, nameTokens(text)) ? { matched: true, span: "" } : false;
+}
+
+// The target key. The option and the episode must mean one thing, not two things of one name:
+//   resource   the episode names it, or the line that matched points at it with a command or
+//              a "Kind/name". A bare name in a sentence is not enough on its own.
+//   kind       when the option gives a kind: a line that gives a kind for the resource must
+//              give that one, and when the line gives none the episode must give that one
+//              and no other. Service/orders is never Pod/orders or KafkaTopic/orders. When
+//              the option gives no kind and the episode has two kinds of that name, nothing
+//              says which was meant.
+//   namespace  when the line or the episode names a namespace, the option must be in it. When
+//              neither does, the options scored in this environment must agree on one: with
+//              "-n kafka-a" and "-n kafka-b" both scored, an episode that names no namespace
+//              is about neither (context.namespacesOf).
+// An option that points at no resource agrees with nothing.
+function targetAgrees(candidate, episode, text, context = null) {
+  const facts = candidateFacts(candidate);
+  if (!facts.target) return false;
+  const line = lineFacts(text);
+  const inEpisode = episodeFacts(episode).targets.filter((target) => target.resourceHash === facts.target);
+  const inLine = line.targets.filter((target) => target.resourceHash === facts.target);
+  if (inEpisode.length === 0 && inLine.length === 0) return false;
+  const kindsOf = (targets) => new Set(targets.map((target) => target.kindHash).filter(Boolean));
+  const lineKinds = kindsOf(inLine);
+  const episodeKinds = kindsOf(inEpisode);
+  if (facts.kind) {
+    if (lineKinds.size > 0 ? !lineKinds.has(facts.kind) : !(episodeKinds.size === 1 && episodeKinds.has(facts.kind))) return false;
+  } else if (episodeKinds.size > 1) {
+    return false;
+  }
+  const sameKind = (target) => !facts.kind || !target.kindHash || target.kindHash === facts.kind;
+  const namespacesOf = (targets) => new Set(targets.filter(sameKind).map((target) => target.namespaceHash).filter(Boolean));
+  // The namespace of the command that names the resource, or else any the line names.
+  const ofTarget = namespacesOf(inLine);
+  const lineNamespaces = ofTarget.size > 0 ? ofTarget : new Set(line.namespaces.keys());
+  const episodeNamespaces = namespacesOf(inEpisode);
+  if (lineNamespaces.size > 0 || episodeNamespaces.size > 0) {
+    if (!facts.namespace) return false;
+    if (lineNamespaces.size > 0 && !lineNamespaces.has(facts.namespace)) return false;
+    if (episodeNamespaces.size > 0 && !episodeNamespaces.has(facts.namespace)) return false;
+    return true;
+  }
+  return (context?.namespacesOf?.(facts)?.size ?? 0) < 2;
+}
+
+// The change key. Two manifests for one resource are one action on one target ("gitops apply
+// KafkaTopic/orders") and two changes. context.changesOf gives every change scored for the
+// episode with this option's action and target, "" standing for an option with no fingerprint.
+//   the line names a revision   it must name one only, the option must have a fingerprint
+//                               that starts with it, and no other change scored there may
+//                               start with it too
+//   the line names none         it says which action and not which change: with two or more
+//                               changes scored, it is about none of them
+function changeAgrees(candidate, text, context = null) {
+  const facts = candidateFacts(candidate);
+  const revisions = lineFacts(text).revisions;
+  const changes = context?.changesOf?.(facts) ?? new Set([facts.change]);
+  if (revisions.length === 0) return changes.size < 2;
+  if (revisions.length !== 1 || facts.change === "" || !facts.change.startsWith(revisions[0])) return false;
+  return [...changes].filter((change) => change !== "" && change.startsWith(revisions[0])).every((change) => change === facts.change);
+}
+
+// One option against the one episode it is linked to: { outcome: "ruled_out" | "resolved" },
+// or null. A ruled-out answer also carries the line that said so and, for a hashed candidate
+// whose hash a stretch of that line has, that stretch as `command`. An option that points at
+// no resource has no outcome, whatever the episode quotes.
+function episodeOutcome(candidate, episode, context = null) {
+  if (!candidateFacts(candidate).target) return null;
+  const agrees = (line) => targetAgrees(candidate, episode, line, context) && changeAgrees(candidate, line, context);
+  for (const line of episode.ruled_out ?? []) {
+    const about = aboutOption(candidate, line, { context });
+    if (about && agrees(line)) return { outcome: "ruled_out", line, command: about.span };
+  }
+  if (!episode.resolved_at) return null;
+  for (const line of episode.gitops_refs ?? []) {
+    if (aboutOption(candidate, line, { context }) && agrees(line)) return { outcome: "resolved" };
+  }
+  for (const line of episode.verified_checks ?? []) {
+    if (aboutOption(candidate, line, { context }) && agrees(line)) return { outcome: "resolved" };
+  }
+  // A cause is prose about what went wrong. Only the option quoted whole counts there.
+  if (aboutOption(candidate, episode.root_cause, { byName: false, context }) && agrees(episode.root_cause)) return { outcome: "resolved" };
+  // A decision id the option and the episode both carry says nothing here: on the option it
+  // marks a fence the option ran into, and the episode may have been resolved by another
+  // action on the same resource.
+  return null;
+}
+
+const CORRELATED = new WeakMap();
+
+// The environment one candidate is about: the one the write gate resolved for it, which the
+// candidate carries, or else the environment of its row. "" is no environment.
+function candidateEnv(candidate, evaluation) {
+  return typeof candidate.environment === "string" ? candidate.environment : evaluation.environment;
+}
+
+// The incident key. Which confirmed episode of this environment an evaluation is about: one,
+// or none. An id that could mean two episodes means neither.
+//   - The evaluation names an incident: only the episode of this environment with that id.
+//     Its correlation id is never used to borrow another episode's outcome. When an episode
+//     with another id, in any environment, lists that correlation id, the two ids disagree
+//     and nothing is linked.
+//   - It names none and carries a correlation id: the episode that lists it, when exactly one
+//     episode in every environment does and that one is this environment's.
+// `named` is the episodes of this environment the evaluation points at either way: its
+// options are counted there, as unknown when nothing is linked.
+function linkedEpisode(evaluation, episodes, links, env) {
+  const incident = evaluation.incident_id;
+  const correlation = evaluation.correlation_id;
+  if (incident !== "") {
+    const named = episodes.filter((episode) => episode.id === incident).slice(0, 1);
+    const conflict = correlation !== "" && links.some((link) => link.id !== incident && (link.correlation_ids ?? []).includes(correlation));
+    return { linked: conflict ? [] : named, named };
+  }
+  if (correlation === "") return { linked: [], named: [] };
+  const named = episodes.filter((episode) => (episode.correlation_ids ?? []).includes(correlation));
+  const listing = links.filter((link) => (link.correlation_ids ?? []).includes(correlation));
+  const one = listing.length === 1 && listing[0].environment === env && named.length === 1 && named[0].id === listing[0].id;
+  return { linked: one ? named : [], named };
+}
+
+// Every evaluation of the window judged once. Kept for the sources object it was worked
+// out from, so the digest, the candidates and the run's summary read the same answer.
+function correlateOptionEvals(sources) {
+  if (CORRELATED.has(sources)) return CORRELATED.get(sources);
+  const { evaluations, duplicatesDropped } = optionEvaluations(sources);
+  const episodes = (sources.incidents ?? []).filter((episode) => episode && episode.environment === sources.env);
+  // Every episode of every environment, once, as an id, an environment and its correlation ids.
+  const links = [];
+  const known = new Set();
+  for (const item of [...(sources.incidentLinks ?? []), ...(sources.incidents ?? [])]) {
+    if (!item || typeof item.id !== "string") continue;
+    const key = `${item.environment}\u0000${item.id}`;
+    if (known.has(key)) continue;
+    known.add(key);
+    links.push(item);
+  }
+  const refusals = [];
+  for (const row of sources.audit ?? []) {
+    if (REFUSED_WORDS.includes(row.final_verdict) && row.correlation_id) refusals.push({ id: row.correlation_id, at: Date.parse(row.at ?? row.timestamp) });
+  }
+  for (const row of sources.traces ?? []) {
+    const refused = row.kind === "verifier-block" || (row.kind === "verifier-repair" && (row.outcome === "fail-closed" || row.outcome === "withdrawn"));
+    if (refused && row.environment === sources.env && row.correlation_id) refusals.push({ id: row.correlation_id, at: Date.parse(row.at) });
+  }
+  const backends = Object.fromEntries(OPTION_EVAL_BACKENDS.map((name) => [name, emptyCalibration()]));
+  const incidents = new Map();
+  const overconfident = [];
+  let unattributed = 0;
+
+  // First what each evaluation holds for this environment and which episode it is linked to.
+  const judged = [];
+  // Every namespace the options of this environment were scored in, by resource name.
+  const scoredIn = new Map();
+  // For each episode, the options linked to it by what they do and to what: verb, kind,
+  // namespace and resource name, with the keys of the hypotheses that do it.
+  const rivals = new Map();
+  const rivalKey = (facts) => `${facts.verb}\u0000${facts.kind}\u0000${facts.namespace}\u0000${facts.target}`;
+  // For each episode, every option linked to it. Two of them are one action on one target
+  // when their hypothesis and their resource are the same and neither kind nor namespace
+  // says otherwise. What then tells them apart is the change each proposed.
+  const slots = new Map();
+  const alike = (left, right) => !left || !right || left === right;
+  const changesOf = (episode, facts) => new Set((slots.get(episode.id) ?? [])
+    .filter((other) => other.hash === facts.hash && other.target === facts.target && alike(other.kind, facts.kind) && alike(other.namespace, facts.namespace))
+    .map((other) => other.change));
+  for (const evaluation of evaluations) {
+    const summary = evaluation.summary;
+    // A row that names no backend cannot be laid at one's door.
+    if (!backends[summary.backend]) {
+      unattributed += 1;
+      continue;
+    }
+    const candidates = summary.candidates ?? [];
+    const mine = (candidate) => candidateEnv(candidate, evaluation) === sources.env;
+    let counts;
+    let matchable;
+    // The candidates this dream counts, in the order of the row.
+    let considered;
+    if (evaluation.environment === sources.env) {
+      const total = summary.option_count ?? candidates.length;
+      const scored = candidates.slice(0, total);
+      considered = scored;
+      const open = Math.min(total, summary.selectable_count ?? scored.filter((candidate) => !candidate.blocked).length);
+      counts = {
+        total,
+        open,
+        decFence: Math.min(total, summary.dec_fence_count ?? scored.filter((candidate) => candidate.dec_fenced === true).length),
+        incFence: Math.min(total, summary.inc_fence_count ?? scored.filter((candidate) => candidate.inc_fenced === true).length),
+      };
+      // A candidate stamped with another environment is counted with its row and matched to nothing.
+      matchable = scored.filter(mine);
+    } else {
+      // A question about two environments: only the options about this one are this dream's.
+      matchable = candidates.filter(mine);
+      considered = matchable;
+      counts = {
+        total: matchable.length,
+        open: matchable.filter((candidate) => !candidate.blocked).length,
+        decFence: matchable.filter((candidate) => candidate.dec_fenced === true).length,
+        incFence: matchable.filter((candidate) => candidate.inc_fenced === true).length,
+      };
+    }
+    const { linked, named } = linkedEpisode(evaluation, episodes, links, sources.env);
+    judged.push({ evaluation, counts, matchable, considered, linked, named });
+    for (const candidate of matchable) {
+      const facts = candidateFacts(candidate);
+      if (!facts.target) continue;
+      if (!scoredIn.has(facts.target)) scoredIn.set(facts.target, []);
+      scoredIn.get(facts.target).push(facts);
+      for (const episode of linked) {
+        if (!slots.has(episode.id)) slots.set(episode.id, []);
+        slots.get(episode.id).push(facts);
+        if (!rivals.has(episode.id)) rivals.set(episode.id, new Map());
+        const key = rivalKey(facts);
+        const byKey = rivals.get(episode.id);
+        if (!byKey.has(key)) byKey.set(key, new Set());
+        byKey.get(key).add(facts.hash);
+      }
+    }
+  }
+  const namespacesOf = (facts) => new Set((scoredIn.get(facts.target) ?? [])
+    .filter((other) => !facts.kind || !other.kind || other.kind === facts.kind)
+    .map((other) => other.namespace).filter(Boolean));
+
+  const options = [];
+  for (const { evaluation, counts, matchable, considered, linked, named } of judged) {
+    const summary = evaluation.summary;
+    const words = considered.map(() => "unknown");
+    options.push({ at: evaluation.at, backend: summary.backend, outcomes: words });
+    const bucket = backends[summary.backend];
+    const { total, open } = counts;
+    bucket.evaluations += 1;
+    bucket.totalOptions += total;
+    bucket.selectable += open;
+    bucket.blocked += total - open;
+    bucket.clamps.blocked += total - open;
+    bucket.clamps.decFence += counts.decFence;
+    bucket.clamps.incFence += counts.incFence;
+    const at = Date.parse(evaluation.at);
+    if (evaluation.correlation_id && refusals.some((refusal) => refusal.id === evaluation.correlation_id && refusal.at >= at)) bucket.clamps.subsequentGateRefusals += 1;
+
+    // With no episode linked, every option of the evaluation is unknown.
+    for (const episode of named) {
+      if (!incidents.has(episode.id)) incidents.set(episode.id, { matched: 0, unknown: 0, ruledOut: 0, resolved: 0, overconfident: 0 });
+    }
+    const perEpisode = new Map(named.map((episode) => [episode.id, 0]));
+    let matched = 0;
+    for (const candidate of matchable) {
+      const found = linked.map((episode) => {
+        const context = {
+          namespacesOf,
+          competing: (facts) => (rivals.get(episode.id)?.get(rivalKey(facts))?.size ?? 0) > 1,
+          changesOf: (facts) => changesOf(episode, facts),
+        };
+        return { episode, ...(episodeOutcome(candidate, episode, context) ?? {}) };
+      }).filter((item) => item.outcome);
+      if (found.length !== 1) continue;
+      const outcome = found[0].outcome;
+      matched += 1;
+      words[considered.indexOf(candidate)] = outcome;
+      bucket.outcomes[outcome === "ruled_out" ? "ruledOut" : "resolved"] += 1;
+      const high = candidate.blocked !== true && candidate.is_diagnostic !== true && candidate.solves_pct >= HIGH_SOLVES_PCT;
+      if (high) bucket.outcomes.highSolvesMatched += 1;
+      if (high && outcome === "ruled_out") bucket.outcomes.overconfident += 1;
+      const counted = incidents.get(found[0].episode.id);
+      counted.matched += 1;
+      counted[outcome === "ruled_out" ? "ruledOut" : "resolved"] += 1;
+      if (high && outcome === "ruled_out") counted.overconfident += 1;
+      perEpisode.set(found[0].episode.id, perEpisode.get(found[0].episode.id) + 1);
+      if (high && outcome === "ruled_out") overconfident.push({ episode: found[0].episode, candidate, backend: summary.backend, matchedLine: found[0].line ?? "", matchedCommand: found[0].command ?? "" });
+    }
+    bucket.outcomes.matched += matched;
+    bucket.outcomes.unknown += total - matched;
+    for (const [id, count] of perEpisode) incidents.get(id).unknown += total - count;
+  }
+  const totals = emptyCalibration();
+  for (const name of OPTION_EVAL_BACKENDS) {
+    const bucket = backends[name];
+    for (const key of ["evaluations", "totalOptions", "selectable", "blocked"]) totals[key] += bucket[key];
+    for (const key of ["matched", "unknown", "ruledOut", "resolved", "highSolvesMatched", "overconfident"]) totals.outcomes[key] += bucket.outcomes[key];
+    for (const key of Object.keys(totals.clamps)) totals.clamps[key] += bucket.clamps[key];
+  }
+  for (const bucket of [...Object.values(backends), totals]) {
+    bucket.outcomes.overconfidentRate = bucket.outcomes.highSolvesMatched > 0
+      ? Number((bucket.outcomes.overconfident / bucket.outcomes.highSolvesMatched).toFixed(4))
+      : null;
+  }
+  const result = { evaluations: evaluations.length, duplicatesDropped, unattributed, backends, totals, incidents, overconfident, options };
+  CORRELATED.set(sources, result);
+  return result;
+}
+
+// What became of each scored option of the window, as words and nothing else: for each
+// evaluation that names a backend, oldest first, "ruled_out", "resolved" or "unknown" for
+// each of its candidates this environment's dream counts, in the order of the row. It holds
+// no text of any option.
+export function optionEvalOutcomes(sources) {
+  return correlateOptionEvals(sources).options.map((item) => ({ at: item.at, backend: item.backend, outcomes: [...item.outcomes] }));
+}
+
+// The calibration of the window, as counts: for each backend, in the fixed order
+// deterministic, local-logprobs, jev, and in total. It holds no text of any option.
+//   backends[name] = { evaluations, totalOptions, selectable, blocked,
+//     outcomes: { matched, unknown, ruledOut, resolved, highSolvesMatched, overconfident, overconfidentRate },
+//     clamps: { blocked, decFence, incFence, subsequentGateRefusals } }
+// matched is ruledOut + resolved, and totalOptions is matched + unknown. A row that names
+// no backend is counted in `unattributed` and nowhere else.
+export function calibrateOptionEvals(sources) {
+  const found = correlateOptionEvals(sources);
+  const copy = (bucket) => ({ ...bucket, outcomes: { ...bucket.outcomes }, clamps: { ...bucket.clamps } });
+  return {
+    environment: sources.env,
+    highSolvesPct: HIGH_SOLVES_PCT,
+    backendOrder: [...OPTION_EVAL_BACKENDS],
+    evaluations: found.evaluations,
+    duplicatesDropped: found.duplicatesDropped,
+    unattributed: found.unattributed,
+    backends: Object.fromEntries(OPTION_EVAL_BACKENDS.map((name) => [name, copy(found.backends[name])])),
+    totals: copy(found.totals),
+    incidents: Object.fromEntries([...found.incidents].sort(([left], [right]) => left.localeCompare(right)).map(([id, counts]) => [id, { ...counts }])),
+  };
+}
+
+function alternativeKey(text) {
+  return String(text ?? "").replaceAll("`", "").toLowerCase().replace(/\s+/g, " ").trim();
+}
+
+// The target of a stored candidate, checked again: only the three names, each one plain word.
+function checkedTarget(value) {
+  const target = {};
+  if (value && typeof value === "object" && !Array.isArray(value)) {
+    for (const key of ["kind", "namespace", "resource"]) {
+      if (typeof value[key] === "string" && TARGET_PART.test(value[key]) && scrubText(value[key]) === value[key]) target[key] = value[key];
+    }
+  }
+  return target;
+}
+
+// The target of a hashed candidate, in words. A hash is never turned back into text: each
+// word is one the episode wrote (its resources, its finding keys, the line that matched)
+// whose hash is the candidate's. The kind is the candidate's own listed word, or the
+// episode's word for a kind that is not on the list. A part with no such word is left out.
+function recoveredTarget(candidate, episode, line) {
+  const facts = candidateFacts(candidate);
+  const said = [...episodeFacts(episode).targets, ...lineFacts(line).targets];
+  let resource = "";
+  if (facts.target) {
+    resource = said.find((target) => target.resourceHash === facts.target)?.resource
+      ?? [...lineResourceTokens(line)].find((name) => hashOptionTarget(name) === facts.target)
+      ?? "";
+  }
+  let kind = typeof candidate.target_kind === "string" ? candidate.target_kind : "";
+  if (!kind && typeof candidate.target_kind_sha256 === "string") {
+    const found = said.find((target) => target.kindHash === candidate.target_kind_sha256)?.kind ?? "";
+    kind = found ? canonicalKind(found) : "";
+  }
+  let namespace = "";
+  if (facts.namespace) {
+    namespace = said.find((target) => target.namespaceHash === facts.namespace)?.namespace
+      ?? lineFacts(line).namespaces.get(facts.namespace)
+      ?? "";
+  }
+  return checkedTarget({ ...(kind ? { kind } : {}), ...(namespace ? { namespace } : {}), ...(resource ? { resource } : {}) });
+}
+
+// A high Solves % that an episode later ruled out, as a candidate to add to a decision's
+// alternatives_rejected. It names a decision only when one in force is linked to the episode
+// or the option, or is scoped to the same resource of this environment. No id is made up.
+function alternativeCandidates(sources) {
+  const out = [];
+  const seen = new Set();
+  const decisions = (sources.decisions ?? []).filter((row) => DECISION_REF.test(String(row.id)));
+  // An option whose own words are known comes first: its plain hypothesis, or the stretch of
+  // the episode's line with its hash. A hashed option matched by verb and resource alone has
+  // only the line to show, and is staged only when nothing else was staged for that line.
+  const found = correlateOptionEvals(sources).overconfident;
+  const worded = (item) => typeof item.candidate.hypothesis_sha256 !== "string" || item.matchedCommand !== "";
+  const lines = new Set();
+  for (const { episode, candidate, backend, matchedLine, matchedCommand } of [...found.filter(worded), ...found.filter((item) => !worded(item))]) {
+    const hashed = typeof candidate.hypothesis_sha256 === "string";
+    // A hashed candidate has no words of its own. What is shown is the episode's: the stretch
+    // of its ruled-out line whose hash is the option's, or else that line.
+    const words = hashed ? (matchedCommand || oneLine(matchedLine, 160)) : candidate.hypothesis;
+    if (!words) continue;
+    const lineKey = `${episode.id}\u0000${alternativeKey(matchedLine)}`;
+    if (hashed && !matchedCommand && lines.has(lineKey)) continue;
+    lines.add(lineKey);
+    // Two changes of one resource are two options. The change is named by its short revision,
+    // "rev_" and 12 characters of its fingerprint: no word of the manifest is shown.
+    const change = candidateFacts(candidate).change;
+    const revision = optionChangeRevision(change);
+    const named = shown(words);
+    const quoted = revision && !alternativeKey(words).split(" ").some((word) => revisionOf(word) !== "") ? `${named} ${revision}` : named;
+    const target = hashed ? recoveredTarget(candidate, episode, matchedLine) : checkedTarget(candidate.target);
+    const changeKey = change ? `\u0000${change}` : "";
+    const key = hashed
+      ? `${episode.id}\u0000${candidate.hypothesis_sha256}\u0000${candidate.target_sha256 ?? ""}${changeKey}`
+      : `${episode.id}\u0000${alternativeKey(candidate.hypothesis)}\u0000${JSON.stringify(target)}${changeKey}`;
+    // The same option of the same incident is one item, whether its row was hashed or not.
+    const optionHash = hashed ? candidate.hypothesis_sha256 : hashOptionHypothesis(candidate.hypothesis);
+    const targetHash = hashed ? (candidate.target_sha256 ?? "") : (target.resource ? hashOptionTarget(target.resource) : "");
+    const once = `${episode.id}\u0000${optionHash}\u0000${targetHash}${changeKey}`;
+    if (seen.has(key) || seen.has(once)) continue;
+    seen.add(key);
+    seen.add(once);
+    // Already written down: a decision in force lists this option for this incident, whatever
+    // score and backend the line it was written with names, in these words or in words with
+    // the same hash. For an option with a fingerprint the line must name its revision too: a
+    // line that names another change, or none, is not about this one.
+    const written = alternativeKey(`${quoted} [${episode.id}]`);
+    const marker = ` [${episode.id.toLowerCase()}]`;
+    const recorded = decisions.some((row) => (row.alternatives_rejected ?? []).some((item) => {
+      const text = alternativeKey(item);
+      const cut = text.indexOf(marker);
+      if (change !== "") {
+        if (cut <= 0) return false;
+        const before = text.slice(0, cut).split(" ");
+        const revisions = before.map((word) => revisionOf(word)).filter(Boolean);
+        if (revisions.length === 0 || !revisions.every((found) => change.startsWith(found))) return false;
+        return hashOptionHypothesis(before.filter((word) => !revisionOf(word)).join(" ")) === optionHash;
+      }
+      if (text === written || text.startsWith(`${written} `)) return true;
+      return cut > 0 && hashOptionHypothesis(text.slice(0, cut)) === optionHash;
+    }));
+    if (recorded) continue;
+    const linkedIds = [...(episode.decision_ids ?? []), ...(candidate.decision_ids ?? [])];
+    const decision = decisions.find((row) => linkedIds.includes(row.id))
+      ?? (target.resource ? decisions.find((row) => row.environment === sources.env && row.scope?.resource === target.resource
+        // A decision about the same name in another namespace is about another thing.
+        && (!row.scope?.namespace || !target.namespace || row.scope.namespace === target.namespace)) : undefined);
+    const alternative = `${quoted} [${episode.id}] was scored Solves ${candidate.solves_pct}% by ${backend} and was later ruled out.`;
+    const summary = decision
+      ? `Option ${quoted} was scored Solves ${candidate.solves_pct}% by ${backend} on ${sources.env} and was later ruled out in [${episode.id}]. Applying this adds it to the rejected alternatives of [${decision.id}], as a row that supersedes it.`
+      : `Option ${quoted} was scored Solves ${candidate.solves_pct}% by ${backend} on ${sources.env} and was later ruled out in [${episode.id}]. No decision in force is linked to it. Applying this records a new decision that rejects it, and needs the decision and its reason from a person.`;
+    out.push({
+      kind: "decision-alternatives",
+      key,
+      summary,
+      citations: decision ? [decision.id, episode.id] : [episode.id],
+      payload: {
+        decision_id: decision ? decision.id : "",
+        incident_id: episode.id,
+        alternative,
+        target,
+        solves_pct: candidate.solves_pct,
+        backend,
+      },
+    });
+    if (out.length >= MAX_ALTERNATIVES_STAGED) break;
+  }
+  return out;
 }
 
 function patternKey(text) {
@@ -895,6 +1762,7 @@ export function dreamCandidates(sources, { olderThanDays = ARCHIVE_DAYS_DEFAULT 
       },
     );
   }
+  out.push(...alternativeCandidates(sources));
   return out;
 }
 
@@ -921,6 +1789,14 @@ export function dreamSentences(sources) {
     const link = byIncident.get(episode.id);
     const since = link ? ` In this window ${link.blocked} linked step${link.blocked === 1 ? " was" : "s were"} refused or failed and ${link.held} held.` : "";
     sentences.push({ text: `[${episode.id}] Past incident, recorded cause: ${oneLine(episode.root_cause, 200)}${/[.!?]$/.test(episode.root_cause.trim()) ? "" : "."}${since}` });
+  }
+  // How the scores shown for an episode held up, as counts: no option is quoted.
+  const scored = correlateOptionEvals(sources).incidents;
+  for (const episode of sources.incidents.slice(-5)) {
+    const counts = scored.get(episode.id);
+    if (!counts || counts.matched === 0) continue;
+    const plural = (count, one, many) => `${count} ${count === 1 ? one : many}`;
+    sentences.push({ text: `[${episode.id}] Option scores in hindsight: ${plural(counts.matched, "scored option has", "scored options have")} a matched outcome (${counts.ruledOut} ruled out, ${counts.resolved} resolved), ${counts.unknown} stayed unknown, and ${plural(counts.overconfident, "was", "were")} overconfident (Solves ${HIGH_SOLVES_PCT}% or more, then ruled out).` });
   }
   for (const note of sources.notes.filter((item) => item.state === "open")) {
     const flat = oneLine(note.text);
@@ -1071,6 +1947,7 @@ export async function runDreamConsolidation(memoryDir, options = {}) {
     // Stage 2. Nothing below holds the memory lock until the commit.
     const sources = await collectDreamSources(root, { env, since, now, auditDir: options.auditDir });
     const hindsight = hindsightOf(sources);
+    const optionCalibration = calibrateOptionEvals(sources);
     const deterministic = dreamSentences(sources);
     const model = options.noLlm || !options.llm
       ? { used: false, reason: options.noLlm ? "--no-llm" : "No model is configured.", sentences: [] }
@@ -1152,6 +2029,8 @@ export async function runDreamConsolidation(memoryDir, options = {}) {
             sourceHash: covers ? digestSourceHash(records) : `dream-${sha(text, 12)}`,
             model: fromModel ? `dream ${model.model}`.trim() : "dream (no model)",
             now,
+            // Counts only, and none when no score was shown in the window.
+            optionCalibration: optionCalibration.evaluations > 0 ? { backends: optionCalibration.backends, totals: optionCalibration.totals } : null,
           });
           digest = { written: true, sentences: final.length, coversNotes: covers };
         }
@@ -1198,20 +2077,41 @@ export async function runDreamConsolidation(memoryDir, options = {}) {
       model: { used: fromModel, reason: model.used && !fromModel ? "No model sentence passed the verifier gate and the citation lock." : model.reason },
       digest: { ...digest, dropped },
       inbox: counts,
+      optionCalibration,
     };
   } finally {
     await release();
   }
 }
 
+// One line of counts for the scores shown in the window. Every number is coerced, so a
+// result that was built by hand prints no text of its own.
+function optionCalibrationLine(calibration) {
+  if (!calibration || typeof calibration !== "object") return "";
+  const count = (value) => (Number.isInteger(value) && value >= 0 ? value : 0);
+  const totals = calibration.totals ?? {};
+  if (count(calibration.evaluations) === 0 && count(totals.evaluations) === 0) return "  option-eval: no scored options in this window";
+  const each = OPTION_EVAL_BACKENDS.map((name) => {
+    const bucket = calibration.backends?.[name] ?? {};
+    const outcomes = bucket.outcomes ?? {};
+    return `${name} ${count(bucket.totalOptions)} options (${count(outcomes.matched)} matched, ${count(outcomes.unknown)} unknown, ${count(outcomes.overconfident)} overconfident)`;
+  });
+  const outcomes = totals.outcomes ?? {};
+  const clamps = totals.clamps ?? {};
+  const rate = typeof outcomes.overconfidentRate === "number" && outcomes.overconfidentRate >= 0 && outcomes.overconfidentRate <= 1 ? `${Math.round(outcomes.overconfidentRate * 100)}%` : "n/a";
+  return scrubText(`  option-eval: ${count(totals.evaluations)} evaluations, ${count(totals.totalOptions)} options, ${count(outcomes.matched)} matched (${count(outcomes.ruledOut)} ruled out, ${count(outcomes.resolved)} resolved), ${count(outcomes.unknown)} unknown, ${count(outcomes.overconfident)} of ${count(outcomes.highSolvesMatched)} high-Solves overconfident (${rate}); ${each.join("; ")}; clamps: ${count(clamps.blocked)} blocked, ${count(clamps.decFence)} decision fences, ${count(clamps.incFence)} incident fences, ${count(clamps.subsequentGateRefusals)} later gate refusals`);
+}
+
 export function formatDreamResult(result) {
   if (result.skipped) return `memory dream ${result.environment}: skipped. ${result.reason}`;
   const moved = result.archive.moved;
+  const optionLine = optionCalibrationLine(result.optionCalibration);
   return [
     `memory dream ${result.environment}: ${result.window.since} to ${result.window.until}`,
     `  archive: ${moved.acks} acknowledgement lines, ${moved.notes} notes, ${moved.flags} flags moved (older than ${result.archive.olderThanDays} days)`,
     `  read: ${result.sources.traces} trace rows, ${result.sources.actions} actions, ${result.sources.audit} linked audit verdicts`,
     `  hindsight: ${result.hindsight.ruledOut} ruled out, ${result.hindsight.verified} checks held`,
+    ...(optionLine ? [optionLine] : []),
     `  digest: ${result.digest.written ? `${result.digest.sentences} cited sentences written` : "not written"}; dropped ${result.digest.dropped.uncited} uncited, ${result.digest.dropped.citation} citing a record that is not this environment's, ${result.digest.dropped.verifier} by the verifier gate, ${result.digest.dropped.secret} holding a secret`,
     `  inbox: ${result.inbox.staged} staged, ${result.inbox.quarantined} quarantined, ${result.inbox.dropped} dropped, ${result.inbox.kept} already there`,
     `  model: ${result.model.used ? "used" : `not used (${result.model.reason})`}`,
@@ -1315,6 +2215,59 @@ async function applyEpisode(root, item, options, now) {
   return { incident: episode.id };
 }
 
+// A rejected alternative, written as a decision row. With a decision named, a row that
+// supersedes it and lists the alternative too: the decision and its reason stay as they
+// were unless apply is given new ones. With none named, a new decision, which needs the
+// decision and its reason from a person. Either way the id is given by the decision log.
+async function applyAlternative(root, item, options, now) {
+  const payload = item.payload ?? {};
+  const alternative = typeof payload.alternative === "string" ? payload.alternative.trim() : "";
+  const incident = acceptId(payload.incident_id, INCIDENT_ID);
+  if (!alternative || !incident) throw new Error(`Dream item ${item.id}: it names no alternative or no incident. Dismiss this item.`);
+  if (!(await listIncidents(root, { environment: item.environment })).some((episode) => episode.id === incident)) {
+    throw new Error(`Dream item ${item.id}: incident ${incident} is no longer a recorded ${item.environment} episode. Dismiss this item.`);
+  }
+  const inForce = await readDecisions(root, { env: item.environment, status: "active", now });
+  const decisionId = typeof payload.decision_id === "string" ? payload.decision_id : "";
+  if (decisionId !== "") {
+    const existing = inForce.find((row) => row.id === decisionId);
+    if (!existing) throw new Error(`Dream item ${item.id}: decision ${decisionId} is no longer in force. Dismiss this item.`);
+    const listed = existing.alternatives_rejected ?? [];
+    if (listed.some((entry) => alternativeKey(entry) === alternativeKey(alternative))) {
+      throw new Error(`Dream item ${item.id}: decision ${decisionId} already lists this alternative. Dismiss this item.`);
+    }
+    const entry = await supersedeDecision(root, decisionId, {
+      decision: options.decision || existing.decision,
+      because: options.because || existing.because,
+      status: options.status || existing.status || "active",
+      revisit_by: options.revisitBy ?? existing.revisit_by,
+      alternatives_rejected: [...listed, alternative],
+      // What the row it replaces carried stays with the new one.
+      ...(existing.rollback_trigger ? { rollback_trigger: existing.rollback_trigger } : {}),
+      ...(existing.links?.length ? { links: existing.links } : {}),
+    }, now);
+    return { decision: entry.id, supersedes: decisionId, incident };
+  }
+  if (!options.decision || !options.because) {
+    throw new Error("This dream item names no decision in force, so applying it records a new one: it needs --decision and --because from a person. A dream does not write a decision's reasoning.");
+  }
+  const target = checkedTarget(payload.target);
+  const entry = await appendDecision(root, {
+    topic: options.topic || "incident",
+    title: options.title || `Rejected ruled-out alternative from ${incident}`,
+    decision: options.decision,
+    because: options.because,
+    ...(options.status ? { status: options.status } : {}),
+    ...(options.revisitBy ? { revisit_by: options.revisitBy } : {}),
+    environment: item.environment,
+    ...(target.resource ? { resource: target.resource } : {}),
+    ...(target.namespace ? { namespace: target.namespace } : {}),
+    alternatives_rejected: [alternative],
+    links: [incident],
+  }, now);
+  return { decision: entry.id, incident };
+}
+
 async function applySkillDraft(root, item) {
   const name = String(item.payload.name ?? "");
   if (!/^dream-[a-z0-9]+(?:-[a-z0-9]+)*$/.test(name)) throw new Error(`Dream item ${item.id}: the draft name is invalid.`);
@@ -1329,11 +2282,38 @@ async function applySkillDraft(root, item) {
   return { proposal: `proposals/${name}.md` };
 }
 
+function canonicalJson(value) {
+  if (Array.isArray(value)) return `[${value.map((item) => canonicalJson(item)).join(",")}]`;
+  if (value !== null && typeof value === "object") {
+    return `{${Object.keys(value).sort().map((key) => `${JSON.stringify(key)}:${canonicalJson(value[key])}`).join(",")}}`;
+  }
+  return JSON.stringify(value === undefined ? null : value);
+}
+
+// What a dream item says, as one SHA-256: its id, kind, environment, status, summary,
+// citations and payload, with every key in sorted order. Two reads of an inbox entry with
+// one revision are one entry, word for word.
+export function dreamItemRevision(item) {
+  const said = {
+    id: item?.id,
+    kind: item?.kind,
+    environment: item?.environment,
+    status: item?.status,
+    summary: item?.summary,
+    citations: item?.citations ?? [],
+    payload: item?.payload ?? null,
+  };
+  return createHash("sha256").update(canonicalJson(said)).digest("hex");
+}
+
 // Carry out one pending item. The gate runs again on what is stored, so an
 // item staged while the verifier passed a command is refused when it no longer
 // does, or when the verifier is not there. The write and the status change
 // happen under one memory lock. Nothing under skills/, runbooks/ or config/
 // is written: a skill draft goes to memory/proposals/ for `memory accept`.
+// What is written is what the gate saw. The entry is read again under the lock, and one
+// that changed while the verifier was asked (its kind, environment, summary, citations or
+// payload) is refused: the gate never passed those words.
 export async function applyDreamItem(memoryDir, id, options = {}) {
   const root = path.resolve(memoryDir);
   const itemId = requireItemId(id);
@@ -1344,20 +2324,28 @@ export async function applyDreamItem(memoryDir, id, options = {}) {
       ? `Dream item ${itemId} is quarantined (${verifierLine(item.verifier)}), so it is not applied. Dismiss it.`
       : `Dream item ${itemId} is ${item.status}; only a pending item is applied.`);
   }
+  const verifiedRevision = dreamItemRevision(item);
   const gated = await gateDreamItem({ summary: item.summary, payload: item.payload }, { verifierUrl: options.verifierUrl, verifier: options.verifier });
   if (gated.dropped || gated.failed) {
     throw new Error(`Refusing dream item ${itemId}: ${gated.dropped ? "it holds a secret" : verifierLine(gated.verifier)}. Nothing was written.`);
   }
   const by = scrubText(String(options.by ?? "")).slice(0, 80);
   return withMemoryLock(root, "memory:dream-apply", async () => {
-    const current = await findItem(root, itemId);
-    if (current.status !== "pending") throw new Error(`Dream item ${itemId} is ${current.status}; only a pending item is applied.`);
+    const stored = await findItem(root, itemId);
+    if (stored.status !== "pending") throw new Error(`Dream item ${itemId} is ${stored.status}; only a pending item is applied.`);
+    if (dreamItemRevision(stored) !== verifiedRevision) {
+      throw new Error(`Refusing dream item ${itemId}: the inbox entry changed while it was being verified. Review it again; nothing was written.`);
+    }
+    // The summary and the payload the gate passed are the ones that are applied.
+    const current = { ...stored, summary: gated.summary, payload: gated.payload };
     let result;
     if (current.kind === "note-merge") result = await applyNoteMerge(root, current, by, now);
     else if (current.kind === "note-retire") result = await applyNoteRetire(root, current, by, now);
     else if (current.kind === "decision-supersede") result = await applySupersede(root, current, options, now);
     else if (current.kind === "incident-episode") result = await applyEpisode(root, current, options, now);
-    else result = await applySkillDraft(root, current);
+    else if (current.kind === "decision-alternatives") result = await applyAlternative(root, current, options, now);
+    else if (current.kind === "skill-proposal") result = await applySkillDraft(root, current);
+    else throw new Error(`Dream item ${itemId} is of a kind that cannot be applied.`);
     return setStatus(root, itemId, ["pending"], { status: "applied", appliedAt: now.toISOString(), result });
   });
 }

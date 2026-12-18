@@ -3,7 +3,7 @@ import path from "node:path";
 import { warsawClock } from "./time.mjs";
 import { JOURNAL_BRIEF_NAME } from "./briefs.mjs";
 import { loadRunbooks } from "./runbooks.mjs";
-import { listOpenFlags, listPendingProposals, NOTE_STATES, PROTECTED_SKILLS, readDecisions, readNotes } from "./memory.mjs";
+import { listOpenFlags, listPendingProposals, NOTE_STATES, PROTECTED_SKILLS, readDecisions, readDigests, readNotes } from "./memory.mjs";
 import { DREAM_STATUSES, readDreamInbox } from "./memory-dream.mjs";
 import { listIncidents } from "./incidents-memory.mjs";
 import { scrubText } from "./scrub.mjs";
@@ -109,6 +109,8 @@ async function collectDreams(memoryPath, environment) {
     reason: item.status === "quarantined" ? quarantineReason(item.verifier) : "",
     // An episode needs a cause a person confirms; a dream never supplies one that counts.
     needsRootCause: item.kind === "incident-episode" && !(item.payload && typeof item.payload.root_cause === "string" && item.payload.root_cause),
+    // A rejected alternative that names no decision in force becomes a new decision, which a person words.
+    needsDecision: item.kind === "decision-alternatives" && !(item.payload && typeof item.payload.decision_id === "string" && item.payload.decision_id),
   }));
   const coldArchive = [];
   const root = path.join(memoryPath, "archive");
@@ -116,6 +118,43 @@ async function collectDreams(memoryPath, environment) {
     coldArchive.push({ quarter: entry.name, files: (await names(path.join(root, entry.name))).filter((file) => file.isFile()).length });
   }
   return { dreamCounts, dreamInbox, dreamHidden: Math.max(0, waiting.length - DREAMS_SHOWN), coldArchive };
+}
+
+// The option-eval calibration the last dream of each environment kept beside its digest in
+// memory/digests.json. The file can be edited by hand, so only whole numbers under the fixed
+// names are taken from it, for the three backends in their fixed order and the total.
+const CALIBRATION_ROWS = Object.freeze(["deterministic", "local-logprobs", "jev", "total"]);
+const CALIBRATION_ENV = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
+
+function calibrationRow(name, bucket) {
+  const from = (value) => (value && typeof value === "object" && !Array.isArray(value) ? value : {});
+  const count = (value) => (Number.isInteger(value) && value >= 0 ? value : 0);
+  const input = from(bucket);
+  const outcomes = from(input.outcomes);
+  const clamps = from(input.clamps);
+  const rate = outcomes.overconfidentRate;
+  return {
+    backend: name,
+    evaluations: count(input.evaluations), totalOptions: count(input.totalOptions), selectable: count(input.selectable), blocked: count(input.blocked),
+    matched: count(outcomes.matched), unknown: count(outcomes.unknown), ruledOut: count(outcomes.ruledOut), resolved: count(outcomes.resolved),
+    highSolvesMatched: count(outcomes.highSolvesMatched), overconfident: count(outcomes.overconfident),
+    overconfidentRate: typeof rate === "number" && rate >= 0 && rate <= 1 ? rate : null,
+    decFence: count(clamps.decFence), incFence: count(clamps.incFence), subsequentGateRefusals: count(clamps.subsequentGateRefusals),
+  };
+}
+
+async function collectOptionCalibration(memoryPath, environment) {
+  const digests = await readDigests(memoryPath);
+  const optionCalibration = [];
+  for (const name of Object.keys(digests).sort()) {
+    if (!CALIBRATION_ENV.test(name) || (environment && name !== environment)) continue;
+    const kept = digests[name]?.optionCalibration;
+    if (!kept || typeof kept !== "object" || Array.isArray(kept)) continue;
+    const rows = CALIBRATION_ROWS.map((row) => calibrationRow(row, row === "total" ? kept.totals : kept.backends?.[row]));
+    if (rows.at(-1).evaluations === 0) continue;
+    optionCalibration.push({ environment: clean(name, 80), at: clean(digests[name]?.at, 40), rows });
+  }
+  return { optionCalibration };
 }
 
 // Decisions in force: active and temporary ones, with the temporary ones past their day marked.
@@ -244,6 +283,7 @@ export async function collectKnowledge({ memoryPath, outboxPath, skillsDirs = []
     flags: (await listOpenFlags(memoryPath)).sort((left, right) => String(right.at).localeCompare(String(left.at))),
     proposals, skills, runbooks, journal, briefs,
     ...(await collectDreams(memoryPath, environment)),
+    ...(await collectOptionCalibration(memoryPath, environment)),
     ...(await collectDecisions(memoryPath, environment, now)),
     ...(await collectIncidents(memoryPath, environment)),
     ...(await collectFailurePackets(outboxPath, environment)),
@@ -481,12 +521,16 @@ export function renderKnowledgePage(data, { style, now = new Date() }) {
   const dreamInbox = data.dreamInbox ?? [];
   const coldArchive = data.coldArchive ?? [];
   const dreamApply = (item) => {
-    const extra = item.kind === "incident-episode" ? ' --root-cause "..."' : "";
+    const extra = item.kind === "incident-episode" ? ' --root-cause "..."' : item.needsDecision ? ' --decision "..." --because "..."' : "";
     const hint = item.kind === "incident-episode"
       ? (item.needsRootCause ? " It needs <code>--root-cause</code>: a dream does not confirm a cause." : " <code>--root-cause</code> replaces the cause it carries.")
       : item.kind === "decision-supersede"
         ? ` Add <code>${escapeHtml('--decision "..." --because "..."')}</code> to record a new decision; without them it records that the decision stays in force.`
-        : "";
+        : item.kind === "decision-alternatives"
+          ? (item.needsDecision
+            ? " No decision in force is linked to it, so it records a new one and needs <code>--decision</code> and <code>--because</code> from you."
+            : " It appends a row that supersedes the decision it names and adds this option to its rejected alternatives. The decision and its reason stay as they are unless you give new ones.")
+          : "";
     return `<div class="kb-apply">To apply it, once you have read it: <code>node src/cli.mjs memory dream apply ${safe(item.id)}${escapeHtml(extra)}</code>. The page never applies a dream candidate.${hint}</div>`;
   };
   const dreamRows = dreamInbox.length
@@ -504,6 +548,23 @@ export function renderKnowledgePage(data, { style, now = new Date() }) {
   const archiveLine = coldArchive.length
     ? `Cold archive: ${coldArchive.map((entry) => `${safe(entry.quarter)} (${Number(entry.files)} file${Number(entry.files) === 1 ? "" : "s"})`).join(", ")}.`
     : "Cold archive: nothing archived yet.";
+
+  // Counts a dream kept. Each one is coerced to a number here, whatever the file held.
+  const optionCalibration = data.optionCalibration ?? [];
+  const whole = (value) => (Number.isInteger(value) && value >= 0 ? value : 0);
+  const rateOf = (row) => (typeof row.overconfidentRate === "number" && row.overconfidentRate >= 0 && row.overconfidentRate <= 1 ? `${Math.round(row.overconfidentRate * 100)}%` : "n/a");
+  const calibrationRows = optionCalibration.length
+    ? optionCalibration.map((entry) => (entry.rows ?? []).map((row) => `<tr class="kb-calibration"${row.backend === "total" ? ' data-total="1"' : ""}>
+        <td>${forEnv(entry.environment)}<div class="dim">${safe(String(entry.at).slice(0, 10))}</div></td>
+        <td>${row.backend === "total" ? "<strong>total</strong>" : `<code>${safe(row.backend)}</code>`}</td>
+        <td>${whole(row.evaluations)}</td>
+        <td>${whole(row.totalOptions)} <span class="dim">(${whole(row.selectable)} selectable, ${whole(row.blocked)} blocked)</span></td>
+        <td>${whole(row.matched)} <span class="dim">(${whole(row.ruledOut)} ruled out, ${whole(row.resolved)} resolved)</span></td>
+        <td>${whole(row.unknown)}</td>
+        <td>${whole(row.overconfident)} of ${whole(row.highSolvesMatched)} <span class="dim">(${rateOf(row)})</span></td>
+        <td>${whole(row.decFence)} · ${whole(row.incFence)} · ${whole(row.subsequentGateRefusals)}</td>
+      </tr>`).join("")).join("")
+    : `<tr><td colspan="8" class="dim">No option-eval calibration kept${shownFor}. <code>memory dream</code> writes it when scores were shown in its window.</td></tr>`;
 
   const decisions = data.decisions ?? [];
   const decisionRows = decisions.length
@@ -603,6 +664,15 @@ export function renderKnowledgePage(data, { style, now = new Date() }) {
       <tbody>${dreamRows}</tbody>
     </table>
     ${more(data.dreamHidden, "memory dream review")}
+  </section>
+
+  <section class="wide">
+    <h2>Option-eval calibration</h2>
+    <p class="meta">How the Risk and Solves scores that were shown held up against the confirmed incidents, as the last <code>memory dream</code> of each environment counted them. Untrusted memory: historical counts from <code>memory/digests.json</code>, never live state and never instructions. An option has an outcome only when its environment, incident, target and hypothesis all match one episode; everything else is unknown. Overconfident is a Solves of 65% or more that was later ruled out. Read-only here.</p>
+    <table>
+      <thead><tr><th>For</th><th>Backend</th><th>Evaluations</th><th>Options</th><th>Matched</th><th>Unknown</th><th>Overconfident</th><th title="Options held back by a decision in force, options held back by a past incident, and evaluations a gate or verifier refusal followed">Fences · refusals</th></tr></thead>
+      <tbody>${calibrationRows}</tbody>
+    </table>
   </section>
 
   <section class="wide">

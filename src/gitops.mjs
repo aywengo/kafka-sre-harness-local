@@ -1261,8 +1261,18 @@ export async function runProposal(args, options = {}) {
       incidentId: args.incidentId,
       gateAction: word,
       optionEval: optionEvalFields({
-        entries: [{ score: decision.optionScore, selectable: decision.optionScore.hardBlocked !== true }],
+        // The proposed manifest is read for its kind and name only, and the row keeps hashes of them.
+        entries: [{
+          option: {
+            kind: "gitops-proposal",
+            proposed: Buffer.isBuffer(inputs.proposed) ? inputs.proposed.toString("utf8") : String(inputs.proposed ?? ""),
+            environment: decision.environment.matched ? args.cluster : "",
+          },
+          score: decision.optionScore,
+          selectable: decision.optionScore.hardBlocked !== true,
+        }],
         operator: operatorWord(operator),
+        hashCandidates: true,
       }),
       now,
     });
