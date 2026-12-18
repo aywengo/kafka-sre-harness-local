@@ -55,6 +55,18 @@ function isSpace(char) {
 const SIMPLE_ESCAPES = { "\"": "\"", "\\": "\\", "/": "/", b: "\b", f: "\f", n: "\n", r: "\r", t: "\t" };
 const HEX_ESCAPES = { x: 2, u: 4, U: 8 };
 
+// A quoted scalar that starts at `start`, read as the parser reads one: { value, end }, with
+// the escapes of a double-quoted one undone. null when no quote opens there, the quote is
+// never closed on its line, or an escape is not one.
+export function decodeQuotedScalar(text, start = 0) {
+  if (typeof text !== "string" || (text[start] !== "\"" && text[start] !== "'")) return null;
+  try {
+    return readQuoted(text, start);
+  } catch {
+    return null;
+  }
+}
+
 function readQuoted(text, start) {
   const quote = text[start];
   let out = "";

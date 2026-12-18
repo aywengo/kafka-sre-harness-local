@@ -3769,3 +3769,103 @@ test("an argument object and the same object written as JSON or YAML have one ve
     for (const leak of ["Secret", "token", "apiKey", "\"db\""]) assert.equal(besideLines.text.includes(leak), false, `${leak} (${mode})`);
   }
 });
+
+test("a quoted kind is decoded before it is judged: a Pod written with escapes keeps the candidate its object has, and a Secret written with escapes leaves none", async () => {
+  const APPLY = "mcp__kubernetes__resources_apply";
+  const asText = (manifest) => ({ toolName: APPLY, input: { manifest } });
+  const native = { toolName: APPLY, input: { manifest: { apiVersion: "v1", kind: "Pod", metadata: { name: "orders" } } } };
+  // Each of these is the Pod above, or a part of it, with a letter of the key or of the word written as an escape.
+  const pods = {
+    "an escaped word in JSON": "{\"apiVersion\":\"v1\",\"kind\":\"P\\u006fd\",\"metadata\":{\"name\":\"orders\"}}",
+    "an escaped key and word in JSON": "{\"k\\u0069nd\":\"P\\u006fd\",\"metadata\":{\"name\":\"orders\"}}",
+    "an escaped word in YAML": "apiVersion: v1\n\"kind\": \"P\\x6fd\"\nmetadata:\n  name: orders\n",
+    "an escaped word after a key given twice": "{\"a\":1,\"a\":2,\"kind\":\"P\\u006fd\"}",
+    "an escaped word with spaces and a line break": "{\"kind\":\" P\\u006fd\\n\",\"name\":\"orders\"}",
+    "an escaped word in JSON in a text": JSON.stringify({ inner: "{\"kind\":\"P\\u006fd\"}" }),
+    "two escaped kinds on one line": "{\"items\":[{\"kind\":\"P\\u006fd\"},{\"k\\u0069nd\":\"KafkaT\\u006fpic\"}]}",
+    "an escaped word in a manifest inside JSON": "{\"manifest\":\"kind: P\\u006fd\"}",
+    "an escaped word in a manifest inside JSON, a key given twice": "{\"a\":1,\"a\":2,\"m\":\"kind: P\\u006fd\"}",
+    "a quoted escaped word in a line nothing reads": "a line with \"kind\": \"P\\u006fd\" [",
+    "a Pod in JSON in JSON in a text nothing reads": `{"a":1,"a":2,"m":${JSON.stringify(JSON.stringify({ m: "{\"kind\":\"Pod\"}" }))},}`,
+  };
+  const secrets = {
+    "an escaped Secret in JSON": "{\"apiVersion\":\"v1\",\"kind\":\"S\\u0065cret\",\"metadata\":{\"name\":\"db\"}}",
+    "an escaped key and Secret before a Pod": "{\"k\\u0069nd\":\"S\\x65cret\",\"kind\":\"Pod\"}",
+    "an escaped key and Secret after a Pod": "{\"kind\":\"Pod\",\"k\\u0069nd\":\"S\\u0065cret\"}",
+    "an escaped Secret in YAML": "apiVersion: v1\n\"kind\": \"S\\x65cret\"\nmetadata:\n  name: db\n",
+    "an escaped Secret after a key given twice": "{\"a\":1,\"a\":2,\"kind\":\"S\\u0065cret\"}",
+    "an escaped Secret after an escaped Pod on one line": "{\"items\":[{\"kind\":\"P\\u006fd\"},{\"kind\":\"S\\u0065cret\"}]}",
+    "an escaped Secret in a line nothing reads": "a line with \"kind\": \"S\\u0065cret\" [",
+    "an escaped Secret behind an apostrophe": "the broker's \"kind\": \"S\\u0065cret\" [",
+    "an escaped Secret in a quoted text nothing reads": "a \"kind: S\\u0065cret\" [",
+    "an escaped Secret in single quotes, a key given twice": "{'a':1,'a':2,'kind':'S\\u0065cret'}",
+    "an escaped Secret behind escaped quotes": "{\"a\":1,\"a\":2,\"m\":\"\\\"kind\\\": \\\"S\\u0065cret\\\"\",}",
+    // A quoted word that cannot be decoded could be anything.
+    "an escape that is not one": "{\"a\":1,\"a\":2,\"kind\":\"P\\qd\"}",
+    "a quote that is never closed": "{\"a\":1,\"a\":2,\"kind\":\"Pod}",
+    "a word glued to what follows it": "{\"a\":1,\"a\":2,\"kind\":\"Pod\"x}",
+    // An escaped Secret in a manifest inside a text: in JSON, behind a YAML key that only looks like a quote, in a
+    // YAML list, and in JSON in JSON in a text nothing reads.
+    "an escaped Secret in a manifest inside JSON": "{\"manifest\":\"kind: S\\u0065cret\"}",
+    "a quoted escaped Secret in a manifest inside JSON": "{\"manifest\":\"kind: \\\"S\\u0065cret\\\"\"}",
+    "an escaped Secret in a manifest inside JSON, a key given twice": "{\"a\":1,\"a\":2,\"m\":\"kind: S\\u0065cret\"}",
+    "an escaped Secret in a manifest inside YAML": "manifest: \"kind: S\\x65cret\"\nname: db\n",
+    "an escaped Secret in an item of a YAML list": "- a \"kind: S\\u0065cret\" [",
+    "a Secret in JSON in JSON in a text nothing reads": `{"a":1,"a":2,"m":${JSON.stringify(JSON.stringify({ m: "{\"kind\":\"Secret\"}" }))},}`,
+    // Refused though harmless. An escape in a word that is not quoted is decoded only where the text is JSON.
+    "an escaped Pod with no quotes of its own": "a \"kind: P\\u006fd\" [",
+    "an escaped Pod in a manifest inside YAML": "manifest: \"kind: P\\x6fd\"\nname: orders\n",
+    "an escaped Pod in single quotes": "{'a':1,'a':2,'kind':'P\\u006fd'}",
+    "a Pod behind escaped quotes in a text nothing reads": "{\"a\":1,\"a\":2,\"m\":\"\\\"kind\\\": \\\"Pod\\\"\",}",
+  };
+  for (const [name, manifest] of Object.entries(pods)) assert.equal(describeOption(asText(manifest))?.hypothesis, `tool ${APPLY}`, name);
+  for (const [name, manifest] of Object.entries(secrets)) assert.equal(describeOption(asText(manifest)), null, name);
+  assert.equal(describeOption(native).hypothesis, `tool ${APPLY}`);
+  // The same texts as the whole argument and as a tool object.
+  for (const [name, manifest] of Object.entries(pods)) assert.notEqual(describeOption({ tool: { name: APPLY, arguments: { resources: [manifest] } } }), null, name);
+  for (const [name, manifest] of Object.entries(secrets)) assert.equal(describeOption({ tool: { name: APPLY, arguments: { resources: [manifest] } } }), null, name);
+
+  for (const hashed of [false, true]) {
+    const mode = hashed ? "hashed" : "plain text";
+    const fieldsOf = (options) => optionEvalFields({ entries: options.map((option) => ({ label: PROSE, selectable: true, option, score: liveScore(80) })), operator: "shown", hashCandidates: hashed });
+    const [want] = fieldsOf([native]).candidates;
+    assert.equal(typeof (hashed ? want.hypothesis_sha256 : want.hypothesis), "string", mode);
+    const sameAs = (item) => (hashed ? item.hypothesis_sha256 === want.hypothesis_sha256 && item.verb === want.verb : item.hypothesis === want.hypothesis && item.verb === want.verb);
+    // Each escaped Pod alone in its row: one candidate, the one the object has.
+    const keptDir = path.join(await tempDir(`decoded-kind-kept-${hashed ? "hashed" : "plain"}`), "memory");
+    for (const [index, manifest] of Object.values(pods).entries()) {
+      const fields = fieldsOf([asText(manifest)]);
+      assert.deepEqual([fields.option_count, fields.candidates.length, sameAs(fields.candidates[0])], [1, 1, true], `${Object.keys(pods)[index]} (${mode})`);
+      assert.deepEqual(await evaluation(keptDir, fields, { when: `2026-12-08T10:${String(index).padStart(2, "0")}:00Z`, incidentId: INCIDENT }), { trace: true, action: true });
+    }
+    const keptLines = await optionEvalLines(keptDir);
+    assert.deepEqual([keptLines.traces.length, keptLines.actions.length], [Object.keys(pods).length, Object.keys(pods).length], mode);
+    for (const row of [...keptLines.traces, ...keptLines.actions]) assert.deepEqual([row.option_eval.candidates.length, sameAs(row.option_eval.candidates[0])], [1, true], mode);
+    assert.equal(keptLines.text.includes("hypothesis_sha256"), hashed, mode);
+    for (const leak of ["u006f", "x6f", "orders", "manifest"]) assert.equal(keptLines.text.includes(leak), false, `${leak} (${mode})`);
+
+    // The escaped Secrets: no candidate alone, and none beside the object, which keeps its own.
+    const refusedDir = path.join(await tempDir(`decoded-kind-refused-${hashed ? "hashed" : "plain"}`), "memory");
+    const besideDir = path.join(await tempDir(`decoded-kind-beside-${hashed ? "hashed" : "plain"}`), "memory");
+    const dirty = Object.values(secrets).map(asText);
+    let rows = 0;
+    for (let from = 0; from < dirty.length; from += MAX_ASK_OPTIONS - 1, rows += 1) {
+      const some = dirty.slice(from, from + MAX_ASK_OPTIONS - 1);
+      const when = `2026-12-08T11:${String(rows).padStart(2, "0")}:00Z`;
+      const alone = fieldsOf(some);
+      assert.deepEqual([alone.option_count, Object.hasOwn(alone, "candidates")], [some.length, false], mode);
+      assert.deepEqual(await evaluation(refusedDir, alone, { when, incidentId: INCIDENT }), { trace: true, action: true });
+      const beside = fieldsOf([some[0], native, ...some.slice(1)]);
+      assert.deepEqual([beside.option_count, beside.candidates], [some.length + 1, [want]], mode);
+      assert.deepEqual(await evaluation(besideDir, beside, { when, incidentId: INCIDENT }), { trace: true, action: true });
+    }
+    const refusedLines = await optionEvalLines(refusedDir);
+    assert.deepEqual([refusedLines.traces.length, refusedLines.actions.length], [rows, rows], mode);
+    for (const row of [...refusedLines.traces, ...refusedLines.actions]) assert.equal(Object.hasOwn(row.option_eval, "candidates"), false, mode);
+    for (const leak of ["candidates", "hypothesis", "u0065", "x65", "cret", "\"db\"", APPLY]) assert.equal(refusedLines.text.includes(leak), false, `${leak} (${mode})`);
+    const besideLines = await optionEvalLines(besideDir);
+    assert.deepEqual([besideLines.traces.length, besideLines.actions.length], [rows, rows], mode);
+    for (const row of [...besideLines.traces, ...besideLines.actions]) assert.deepEqual(row.option_eval.candidates, [want], mode);
+    for (const leak of ["u0065", "x65", "cret", "\"db\""]) assert.equal(besideLines.text.includes(leak), false, `${leak} (${mode})`);
+  }
+});

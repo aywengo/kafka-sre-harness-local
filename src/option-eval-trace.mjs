@@ -16,7 +16,7 @@
 import { createHash } from "node:crypto";
 import { appendAction } from "./memory.mjs";
 import { appendSessionTrace, MAX_OPTION_EVAL_COUNT, OPTION_EVAL_TARGET_KINDS, OPTION_EVAL_VERBS, optionEvalSummary, traceEnvironment } from "./memory-traces.mjs";
-import { applyUnifiedDiff, astHasSecret, changeBody, diffAfter, diffBefore, diffIsClean, hashOptionChange, hashOptionPatch, isForbiddenKind, manifestIsClean, parseStrictYamlDocs, parseUnifiedDiff, patchBody, readFragment, readManifest } from "./option-change.mjs";
+import { applyUnifiedDiff, astHasSecret, changeBody, decodeQuotedScalar, diffAfter, diffBefore, diffIsClean, hashOptionChange, hashOptionPatch, isForbiddenKind, manifestIsClean, parseStrictYamlDocs, parseUnifiedDiff, patchBody, readFragment, readManifest } from "./option-change.mjs";
 import { tokenize } from "./policy.mjs";
 import { holdsCredentialFlag, scrubText } from "./scrub.mjs";
 
@@ -487,32 +487,78 @@ function commandTextIsClean(text, depth = 0, gated = false, prose = false) {
 const ANSI_C_QUOTE = /\$['"]/;
 // Control characters other than a tab, a line feed and a carriage return.
 const HARD_CONTROL = /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f\u2028\u2029]/;
-// A `kind` key in a tool text, read as text, with what follows it on its line,
-// and the one plain word that may follow: `kind: Pod`, `"kind":"Pod",`.
-// The key may stand in quotes with spaces around it, as `" kind "` does, and so may the word.
-const KIND_IN_TEXT = /(?:^|[\s{,[])(?:"[ \t]*kind[ \t]*"|'[ \t]*kind[ \t]*'|kind)[ \t]*:[ \t]*/gim;
-// A bare word may end at the quote that closes a text it stands in: "...\nkind: Pod".
-const KIND_WORD_IN_TEXT = /^(?:"([^"\\]*)"|'([^']*)'|([^\s"',}\]#]+))(?:[\s,}\]#"']|$)/;
-// \u0069 and \x65 are i and e: the escapes of printable ASCII, which a quoted key or word may hold.
-const ASCII_ESCAPE = /\\u00([2-7][0-9a-fA-F])|\\x([2-7][0-9a-fA-F])/g;
+// Where a key may start on a line: at its start, after a space, a bracket, a comma or a
+// quote, or after an escaped line break or tab of a text the line stands in.
+function keyMayStartAt(line, at) {
+  if (at === 0 || /[\s{,[("']/.test(line[at - 1])) return true;
+  return at >= 2 && line[at - 2] === "\\" && (line[at - 1] === "n" || line[at - 1] === "r" || line[at - 1] === "t");
+}
+
+// What a quoted scalar at `start` may stand for: as the parser reads it (decodeQuotedScalar in
+// src/option-change.mjs) and, for a single-quoted one that holds a backslash, with its
+// escapes undone as well, since some readers undo them there. `unsure` says the second
+// reading could not be made. null when the quote is not closed or an escape is not one.
+function quotedReadings(line, start) {
+  const read = decodeQuotedScalar(line, start);
+  if (!read) return null;
+  const values = [read.value];
+  let unsure = false;
+  if (line[start] === "'" && read.value.includes("\\")) {
+    const again = decodeQuotedScalar(`"${read.value.replace(/"/g, "\\\"")}"`, 0);
+    if (again) values.push(again.value);
+    else unsure = true;
+  }
+  return { values, end: read.end, unsure };
+}
 
 // Whether a text names a kind that is forbidden, read as text and not as YAML: every `kind`
-// key in it, wherever it stands on a line, must be followed by one plain word that
-// isForbiddenKind lets through. So `{"kind":["Secret"]}`, `kind: v1/Secret` and
-// `kind: { name: Secret }` are refused as the objects they stand for are, and so is a Secret
-// inside a block scalar, which YAML reads as a text.
-// The text is searched as it is and with its ASCII escapes undone, so "k\u0069nd":"S\x65cret"
-// is found beside another kind.
-// An escaped line break or tab is the space it stands for, so "Pod\n" is the word Pod.
-function textHoldsForbiddenKind(given) {
-  const text = given.replace(/\\[nrt]/g, " ");
-  const unescaped = text.replace(ASCII_ESCAPE, (_, u, x) => String.fromCharCode(parseInt(u ?? x, 16)));
-  for (const whole of unescaped === text ? [text] : [text, unescaped]) {
-    for (const found of whole.matchAll(KIND_IN_TEXT)) {
-      const [rest] = whole.slice(found.index + found[0].length).split(/[\r\n]/, 1);
-      const word = KIND_WORD_IN_TEXT.exec(rest);
-      const kindWord = word && (word[1] ?? word[2] ?? word[3]);
-      if (!word || isForbiddenKind(kindWord)) return true;
+// key in it, wherever it stands on a line, must be followed by one word that isForbiddenKind
+// lets through. So `{"kind":["Secret"]}`, `kind: v1/Secret` and `kind: { name: Secret }` are
+// refused as the objects they stand for are, and so is a Secret inside a block scalar, which
+// YAML reads as a text.
+// A quoted key and a quoted word are decoded first, so "k\u0069nd":"S\x65cret" is a Secret
+// and "kind":"P\u006fd" is a Pod, as the objects they stand for are. A quoted word that is
+// not closed, or that holds an escape that is not one, is refused.
+// Each line is read from left to right, and a quote that is not a key hides nothing after it.
+// `decodedAgain` says the caller judges what the text decodes to as well: a bare word that
+// stops at an escape is then left to it.
+function textHoldsForbiddenKind(text, decodedAgain = false) {
+  for (const line of text.replace(/\r\n?/g, "\n").split("\n")) {
+    for (let at = 0; at < line.length;) {
+      if (!keyMayStartAt(line, at)) {
+        at += 1;
+        continue;
+      }
+      let valueStart = -1;
+      if (line[at] === "\"" || line[at] === "'") {
+        const key = quotedReadings(line, at);
+        const colon = key && key.values.some((value) => value.trim().toLowerCase() === "kind") ? /^[ \t]*:[ \t]*/.exec(line.slice(key.end)) : null;
+        if (colon) valueStart = key.end + colon[0].length;
+      } else {
+        const plainKey = /^kind[ \t]*:[ \t]*/i.exec(line.slice(at));
+        if (plainKey) valueStart = at + plainKey[0].length;
+      }
+      if (valueStart < 0) {
+        at += 1;
+        continue;
+      }
+      const rest = line.slice(valueStart);
+      if (rest[0] === "\"" || rest[0] === "'") {
+        const word = quotedReadings(rest, 0);
+        if (!word || word.unsure) return true;
+        const after = rest[word.end];
+        if (after !== undefined && !/[\s,}\]#]/.test(after) && !/^\\[nrt]/.test(rest.slice(word.end, word.end + 2))) return true;
+        if (word.values.some((value) => isForbiddenKind(value))) return true;
+        at = valueStart + word.end;
+      } else {
+        const bare = /^([^\s"',}\]#\\]+)(?:[\s,}\]#"']|\\[nrt]|$)/.exec(rest);
+        if (!bare && decodedAgain && /^[^\s"',}\]#\\]*\\/.test(rest)) {
+          at = valueStart;
+          continue;
+        }
+        if (!bare || isForbiddenKind(bare[1])) return true;
+        at = valueStart + bare[1].length;
+      }
     }
   }
   return false;
@@ -549,23 +595,29 @@ function toolStringIsClean(text, parseDepth = 0) {
   if (parseDepth > MAX_PARSE_DEPTH) return false;
   if (HARD_CONTROL.test(text) || !leavesAlone(text)) return false;
   const docs = parseStrictYamlDocs(text);
-  if ((docs && astHasSecret(docs)) || textHoldsForbiddenKind(text)) return false;
-  let read = docs !== null;
-  if (docs) {
-    if (!docs.every((doc) => parsedNodeIsClean(doc, text, parseDepth))) return false;
-  } else if (/^[\s\uFEFF]*[[{]/.test(text)) {
-    let parsed;
+  if (docs && astHasSecret(docs)) return false;
+  let parsed;
+  let json = false;
+  if (/^[\s\uFEFF]*[[{]/.test(text)) {
     try {
       parsed = JSON.parse(text);
-      read = true;
+      json = true;
     } catch {
-      read = false;
+      json = false;
     }
-    if (read && !(dataOnly(parsed, [], { left: MAX_OPTION_NODES }) && toolTextIsClean(parsed, parseDepth + 1))) return false;
   }
+  const read = docs !== null || json;
+  // In JSON every escape stands in a string, and every string of it is judged again below
+  // with its escapes undone. A bare word the search cannot follow past an escape, as in
+  // {"manifest":"kind: P\u006fd"}, is then left to that reading. YAML does not undo an
+  // escape outside double quotes, so in any other text such a word is refused here.
+  if (textHoldsForbiddenKind(text, json)) return false;
+  if (docs && !docs.every((doc) => parsedNodeIsClean(doc, text, parseDepth))) return false;
+  if (json && !(dataOnly(parsed, [], { left: MAX_OPTION_NODES }) && toolTextIsClean(parsed, parseDepth + 1))) return false;
   // A text that nothing reads may still hold a text with a kind in it, behind a quote. It is
-  // searched once more with its quotes and its escapes taken for spaces.
-  if (!read && textHoldsForbiddenKind(text.replace(/\\./g, " ").replace(/["']/g, " "))) return false;
+  // searched again with its escaped quotes taken for quotes, one backslash deep and any
+  // number deep. Every other escape stays as it is, for the search to decode.
+  if (!read && [/\\(["'])/g, /\\+(["'])/g].some((escaped) => textHoldsForbiddenKind(text.replace(escaped, "$1")))) return false;
   const joined = text.replace(/\\\r?\n/g, "");
   return [text, joined].every((whole) => whole.split(/[\r\n]+/).every((line) => commandTextIsClean(line, 0, false, true)));
 }
