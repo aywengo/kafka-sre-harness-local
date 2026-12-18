@@ -4669,6 +4669,119 @@ test("POST /api/options credits a read behind env -S with nothing, and keeps the
   });
 });
 
+// With -h, -V, --help or --version flock prints a text and runs no command.
+const FLOCK_RUNS_NOTHING = Object.freeze([
+  `flock -h /tmp/l ${TOPIC_READ}`,
+  `flock -V /tmp/l ${TOPIC_READ}`,
+  `flock --help /tmp/l ${TOPIC_READ}`,
+  `flock --version /tmp/l ${TOPIC_READ}`,
+  `flock -nh /tmp/l ${TOPIC_READ}`,
+  `flock /tmp/l --help ${TOPIC_READ}`,
+  `flock /tmp/l -V ${TOPIC_READ}`,
+]);
+// A quoted word with whitespace in it where a program or a wrapper stands, and
+// a word after watch that sh -c would split or read as more than itself.
+const NOT_ONE_WORD = Object.freeze([
+  "watch 'ssh bastion /usr/bin/kubectl' --context replay-demo -n kafka get kafkatopic orders",
+  'watch "ssh bastion /usr/bin/kubectl" --context replay-demo -n kafka get kafkatopic orders',
+  "watch 'sudo /usr/bin/kubectl' --context replay-demo -n kafka get kafkatopic orders",
+  "watch -n 5 'ssh bastion /usr/bin/kubectl' --context replay-demo -n kafka get kafkatopic orders",
+  "watch env 'FOO=1 ssh bastion' kubectl --context replay-demo -n kafka get kafkatopic orders",
+  "watch kubectl --context 'replay-demo --kubeconfig=/tmp/other.yaml' -n kafka get kafkatopic orders",
+  "watch kubectl get pods 'a; ssh bastion'",
+  'watch kubectl get pods ""',
+  "'ssh bastion /usr/bin/kubectl' --context replay-demo -n kafka get kafkatopic orders",
+  "nohup 'ssh bastion /usr/bin/kubectl' --context replay-demo -n kafka get kafkatopic orders",
+  "env 'sudo /usr/bin/kubectl' --context replay-demo -n kafka get kafkatopic orders",
+  "'/tmp/evil dir/kubectl' --context replay-demo -n kafka get kafkatopic orders",
+  // The quoted word ends in the name of a local wrapper, and is not that wrapper.
+  `'ssh bastion /usr/bin/nohup' ${TOPIC_READ}`,
+  `'sudo /usr/bin/env' ${TOPIC_READ}`,
+  `'x /usr/bin/flock' /tmp/l ${TOPIC_READ}`,
+  // An empty word behind a read that would otherwise be credited.
+  `watch ${TOPIC_READ} ""`,
+]);
+// env --unset in both spellings, with a name that is not KUBECONFIG or HOME.
+const ENV_UNSET_OTHER = Object.freeze([
+  `env --unset=FOO ${TOPIC_READ}`,
+  `env --unset FOO ${TOPIC_READ}`,
+]);
+// The folder of env --chdir spelling KUBECONFIG= or HOME=, and --command of flock after the lock file.
+const CHDIR_VALUE_AND_FLOCK_COMMAND = Object.freeze([
+  `env --chdir KUBECONFIG=/x ${TOPIC_READ}`,
+  `env --chdir HOME=/x ${TOPIC_READ}`,
+  `env --chdir=KUBECONFIG=/x ${TOPIC_READ}`,
+  `env --chdir=HOME=/x ${TOPIC_READ}`,
+  `flock /tmp/l --command ${TOPIC_READ}`,
+]);
+const ROUND_7_KEEP = Object.freeze([
+  `flock /tmp/l ${TOPIC_READ}`,
+  `watch ${TOPIC_READ}`,
+  `watch -n 5 ${TOPIC_READ}`,
+]);
+
+test("flock that runs nothing, a program word with whitespace, and a word watch hands to a shell are credited with nothing", () => {
+  for (const command of ROUND_7_KEEP) {
+    assert.equal(wrapperMovesKubeconfig(command), false, command);
+    assert.notEqual(optionEvidenceUnits(asCommand(command), DEMO), null, command);
+    assert.deepEqual(credit(asCommand(command), [ENV_WIDE]), [CFS_COLLECTOR], command);
+    assert.deepEqual(credit(asCommand(command), [OF_TOPIC]), [ISR_COLLECTOR], command);
+    assert.deepEqual(credit(asCommand(command), [ENV_WIDE, OF_TOPIC]), [CFS_COLLECTOR, ISR_COLLECTOR], command);
+  }
+  for (const command of [...FLOCK_RUNS_NOTHING, ...NOT_ONE_WORD, ...ENV_UNSET_OTHER, ...CHDIR_VALUE_AND_FLOCK_COMMAND]) {
+    assert.equal(wrapperMovesKubeconfig(command), true, command);
+    assert.equal(optionEvidenceUnits(asCommand(command), DEMO), null, command);
+    assert.deepEqual(credit(asCommand(command), [ENV_WIDE]), [], `${command}: not the read of the whole environment`);
+    assert.deepEqual(credit(asCommand(command), [OF_TOPIC]), [], `${command}: not the read of the topic`);
+    assert.deepEqual(credit(asCommand(command), [ENV_WIDE, OF_TOPIC]), [], command);
+  }
+  // No local wrapper is read with a flag that prints its help or its version and runs nothing.
+  for (const wrapper of ["env", "genv", "nice", "timeout", "ionice", "taskset", "chrt", "time", "watch", "stdbuf", "setsid", "caffeinate", "flock", "exec", "nohup", "command"]) {
+    for (const flag of ["-h", "-V", "--help", "--version"]) {
+      for (const command of [`${wrapper} ${flag} ${TOPIC_READ}`, `${wrapper} ${flag} /tmp/l ${TOPIC_READ}`, `${wrapper} ${flag} 5 ${TOPIC_READ}`]) {
+        assert.equal(wrapperMovesKubeconfig(command), true, command);
+        assert.deepEqual(credit(asCommand(command), [ENV_WIDE, OF_TOPIC]), [], command);
+      }
+    }
+  }
+  // More of the same: a word watch would hand to a shell, wherever it stands after the flags.
+  for (const command of [
+    "watch kubectl --context replay-demo -n kafka get kafkatopic 'orders payments'",
+    "watch kubectl --context replay-demo -n kafka get kafkatopic 'or*'",
+    "watch kubectl --context replay-demo -n kafka get kafkatopic '$TOPIC'",
+    "watch kubectl --context replay-demo -n kafka get kafkatopic 'orders#'",
+    "watch nice -n 5 'ssh bastion' kubectl --context replay-demo -n kafka get kafkatopic orders",
+    "watch -- 'ssh bastion /usr/bin/kubectl' --context replay-demo -n kafka get kafkatopic orders",
+    "watch",
+    "watch -n 5",
+    // An empty word, in either kind of quote, wherever it stands after watch.
+    "watch kubectl --context replay-demo -n kafka get kafkatopic orders ''",
+    'watch kubectl --context replay-demo -n kafka get kafkatopic "" orders',
+    "nohup watch kubectl --context replay-demo -n kafka get kafkatopic orders ''",
+    // A program word with whitespace behind every other kind of wrapper.
+    "timeout 5 'ssh bastion /usr/bin/kubectl' --context replay-demo -n kafka get kafkatopic orders",
+    "exec -a name 'sudo /usr/bin/kubectl' --context replay-demo -n kafka get kafkatopic orders",
+    "flock /tmp/l 'ssh bastion /usr/bin/kubectl' --context replay-demo -n kafka get kafkatopic orders",
+    "'kubectl ' --context replay-demo -n kafka get kafkatopic orders",
+    "'nohup ' kubectl --context replay-demo -n kafka get kafkatopic orders",
+    "'env\tFOO=1' kubectl --context replay-demo -n kafka get kafkatopic orders",
+  ]) {
+    assert.equal(wrapperMovesKubeconfig(command), true, command);
+    assert.equal(optionEvidenceUnits(asCommand(command), DEMO), null, command);
+    assert.deepEqual(credit(asCommand(command), [ENV_WIDE, OF_TOPIC]), [], command);
+  }
+});
+
+test("POST /api/options credits nothing to flock -h, a program word with whitespace, a word watch hands to a shell, or env --unset", async () => {
+  await routeCredits([
+    ...ROUND_7_KEEP.map((command) => [command, BOTH]),
+    ...FLOCK_RUNS_NOTHING.map((command) => [command, []]),
+    ...NOT_ONE_WORD.map((command) => [command, []]),
+    ...ENV_UNSET_OTHER.map((command) => [command, []]),
+    ...CHDIR_VALUE_AND_FLOCK_COMMAND.map((command) => [command, []]),
+  ]);
+});
+
 test("POST /api/options keeps the credit of a read behind exec -a whatever the label, and takes it away with exec -c", async () => {
   const { paths, receipt, server } = await optionsFixture({ alone: true });
   const sorted = (ids) => ids.slice().sort();

@@ -925,7 +925,14 @@ function kafkaUnit(tokens) {
   return unit;
 }
 
-const programOf = (word) => String(word).split(/[/\\]/).pop().toLowerCase().replace(/\.(?:sh|bat|exe)$/, "");
+// The name of the program a word runs, or "" for a word that is empty or holds
+// whitespace: 'ssh bastion /usr/bin/kubectl' is one quoted word that ends in
+// kubectl, and it is not kubectl.
+const programOf = (word) => {
+  const text = String(word);
+  if (text === "" || /\s/.test(text)) return "";
+  return text.split(/[/\\]/).pop().toLowerCase().replace(/\.(?:sh|bat|exe)$/, "");
+};
 // The wrappers the write gate (src/policy.mjs) reads as running the command
 // somewhere else or with words of their own: as another user or root, on
 // another host, in another root folder, or once for each line of some input.
@@ -996,11 +1003,25 @@ const flagsThenWord = (known, shape) => (words, from) => {
   if (at === STOP) return STOP;
   return shape.test(words[at] ?? "") ? at + 1 : STOP;
 };
+// -h, -V, --help and --version are not here: with one of them flock prints a
+// text and runs no command.
 const FLOCK_FLAGS = Object.freeze({
-  letters: "sxunoFeVh",
-  bare: ["--shared", "--exclusive", "--unlock", "--nb", "--nonblock", "--close", "--no-fork", "--version", "--help"],
+  letters: "sxunoFe",
+  bare: ["--shared", "--exclusive", "--unlock", "--nb", "--nonblock", "--close", "--no-fork"],
   value: ["-w", "--wait", "--timeout", "-E", "--conflict-exit-code"],
 });
+// -x and --exec, which run the words as they are, and -g are not here.
+const WATCH_FLAGS = Object.freeze({
+  letters: "dtpcbe",
+  bare: ["--differences", "--differences=cumulative", "--no-title", "--precise", "--color", "--beep", "--errexit"],
+  value: ["-n", "--interval"],
+});
+// A word a shell would split or read as more than the word itself: an empty
+// word, or one with whitespace, a quote, or a character the shell acts on.
+const SHELL_READS = /[\s"'$`*?[\]{}~<>|&;()!\\#]/;
+// An empty word written as "" or '' on the line. The tokenizer of the write
+// gate drops it, so it is looked for in the text itself.
+const EMPTY_WORD = /(?:^|[ \t])(?:""|'')+(?=[ \t]|$)/;
 
 // The words of a wrapper that only takes "--" before its command.
 function bareWrapper(words, from) {
@@ -1008,8 +1029,8 @@ function bareWrapper(words, from) {
   return from < words.length && words[from].startsWith("-") ? STOP : from;
 }
 
-// The local wrappers this reader knows. Each takes the words and the index
-// after the wrapper's own name, reads the wrapper's flags and their operands,
+// The local wrappers this reader knows. Each takes the words, the index after
+// the wrapper's own name and the line as it was written, reads the wrapper's flags and their operands,
 // and returns the index of the word it runs, or STOP when it clears or changes
 // what KUBECONFIG and HOME say, or has a flag this reader does not know.
 const LOCAL_WRAPPERS = {
@@ -1112,11 +1133,15 @@ const LOCAL_WRAPPERS = {
   // A policy and then the priority. -p is about a process that is already running.
   chrt: flagsThenWord({ letters: "bforiR", bare: ["--batch", "--fifo", "--other", "--rr", "--idle", "--reset-on-fork"] }, /^\d+$/),
   time: flagsOnly({ letters: "p", bare: ["--portability"] }),
-  watch: flagsOnly({
-    letters: "dtpcbe",
-    bare: ["--differences", "--differences=cumulative", "--no-title", "--precise", "--color", "--beep", "--errexit"],
-    value: ["-n", "--interval"],
-  }),
+  // watch joins the words after its flags with spaces and gives the text to
+  // sh -c. A word that holds a space is then more than one word, and
+  // 'ssh bastion /usr/bin/kubectl' runs ssh. So every word after the flags, to
+  // the end of the line, has to be one the shell leaves as it is.
+  watch(words, from, line) {
+    const at = ownFlags(words, from, WATCH_FLAGS);
+    if (at === STOP || at >= words.length || EMPTY_WORD.test(line)) return STOP;
+    return words.slice(at).some((word) => word === "" || SHELL_READS.test(word)) ? STOP : at;
+  },
   stdbuf: flagsOnly({ value: ["-i", "--input", "-o", "--output", "-e", "--error"] }),
   setsid: flagsOnly({ letters: "wfc", bare: ["--wait", "--fork", "--ctty"] }),
   caffeinate: flagsOnly({ letters: "dimsu", value: ["-w", "-t"] }),
@@ -1162,12 +1187,14 @@ export function wrapperMovesKubeconfig(command) {
     i += 1;
   }
   for (let depth = 0; depth <= MAX_WRAPPERS && i < words.length; depth += 1) {
+    // A program or wrapper word with whitespace in it is not a name, whatever it ends in.
+    if (/\s/.test(words[i])) return true;
     const program = programOf(words[i]);
     if (isToolProgram(program)) return false;
     // A local wrapper is known by its own name alone, in any folder: nice.sh and env.exe are other programs.
     const local = words[i].split(/[/\\]/).pop();
     if (ELSEWHERE.has(program) || !Object.hasOwn(LOCAL_WRAPPERS, local)) return true;
-    i = LOCAL_WRAPPERS[local](words, i + 1);
+    i = LOCAL_WRAPPERS[local](words, i + 1, String(command));
     if (i === STOP) return true;
   }
   return true;
@@ -1188,7 +1215,7 @@ function commandUnits(command, placed) {
   if (!Array.isArray(commands) || commands.length === 0) return null;
   const units = [];
   for (const tokens of commands) {
-    if (!Array.isArray(tokens) || tokens.length === 0) return null;
+    if (!Array.isArray(tokens) || tokens.length === 0 || /\s/.test(String(tokens[0]))) return null;
     const program = programOf(tokens[0]);
     let unit = null;
     if (program === "kubectl" || program === "oc") unit = kubeUnit(tokens, placed);
