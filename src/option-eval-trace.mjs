@@ -309,9 +309,6 @@ const FULL_KEYS = ["manifest", "proposed", "manifest_yaml"];
 const BASE_KEYS = ["base", "base_yaml"];
 const MANIFEST_KEYS = [...FULL_KEYS, ...BASE_KEYS];
 const DIFF_KEYS = ["diff", "patch"];
-// The kind of a target that says Secret: Secret, Secrets and SecretList in any case, with
-// or without a version before a slash.
-const SECRET_TARGET = /(?:^|\/)\s*secret(?:list|s)?$/i;
 const MAX_OPTION_DEPTH = 16;
 const MAX_OPTION_NODES = 20000;
 
@@ -386,7 +383,7 @@ function scrubberLeaves(strings) {
 // alone, with or without a value after it.
 
 const CREDENTIAL_FLAG_WORDS =
-  "password|passwd|credentials?|passphrase|api[-_ ]?key|apikey|private[-_ ]?key|access[-_ ]?key|client[-_ ]?key|client[-_ ]?cert(?:ificate)?|kubeconfig|bearer|authorization";
+  "password|passwd|credentials?|passphrase|api[-_ ]?key|apikey|private[-_ ]?key|access[-_ ]?key|client[-_ ]?key|client[-_ ]?cert(?:ificate)?|kubeconfig|bearer|authorization|proxy[-_ ]?user|netrc[-_ ]?file";
 // Each letter is folded by hand and the lookahead is left as written, as src/scrub.mjs does:
 // with the i flag (?![a-z]) would turn away a capital too, and --tokenFile and --secretKey
 // would not be found. --tokens and --max-tokens are still left alone.
@@ -410,7 +407,7 @@ const CREDENTIAL_FLAG_NAME = new RegExp(foldLetters(`token(?![a-z])|secret(?![a-
 const CREDENTIAL_FLAG_NAME_GATED = new RegExp(`token|secret|${CREDENTIAL_FLAG_WORDS}`, "i");
 const GATED_TOOL = /(?:^|[\s/'"\\])(?:kubectl|oc|helm|kafka-[a-z0-9-]+)(?![a-z0-9])/i;
 const CREDENTIAL_ASSIGNMENT =
-  /(?:token|password|passwd|secret|credential|authorization|api[-_ ]?key|apikey|bearer|passphrase|private[-_ ]?key|access[-_ ]?key|client[-_ ]?key)[-_a-z0-9.]*\s*[:=]/i;
+  /(?:(?:token|password|passwd|secret|credential|authorization|api[-_ ]?key|apikey|bearer|passphrase|private[-_ ]?key|access[-_ ]?key|client[-_ ]?key)|(?:^|[^a-z0-9])(?:pass|pwd))[-_a-z0-9.]*\s*[:=]/i;
 const USER_INFO = /:\/\/[^/\s?#]*@|\/\/[^/\s?#]*@/;
 // The name of a tool argument that carries a credential, as the write gate reads it.
 const CREDENTIAL_KEY = /token|password|passwd|secret|credential|authorization|api[-_ ]?key|bearer|passphrase|private[-_ ]?key|client[-_]?key/i;
@@ -469,13 +466,153 @@ function shellWords(text) {
   return out;
 }
 
-function credentialWord(word, flagName) {
+// Which tools a text names, read as it is written and with its quotes and backslashes taken
+// away, so c'u'rl, my\sql and ku'b'ectl are the tools they run. `given` is what the text
+// around it names already: a word of a command is judged beside the tool of the command.
+function toolsNamed(texts, given = NO_TOOLS) {
+  const seen = texts.flatMap((text) => [text, text.replace(/['"\\]/g, "")]);
+  return {
+    gated: given.gated || seen.some((text) => GATED_TOOL.test(text)),
+    curl: given.curl || seen.some((text) => CURL_TOOL.test(text)),
+    mysql: given.mysql || seen.some((text) => MYSQL_TOOL.test(text)),
+  };
+}
+
+// Whether a word is a credential flag, a credential assignment or a URL with user information.
+// A flag whose name holds a glob character (--toke?, --tok*, --toke[n]) could become any flag
+// once a shell has read it, so it is one too. A glob in the value of a flag is left alone.
+// Beside curl, -u and -U in a group of short flags, --user and --proxy-user carry a password.
+// Beside mysql, mariadb, mysqldump and mysqladmin a lower-case -p does, and -P is a port.
+//
+// A word of a sentence or a tool text may hold something a shell would expand (a command
+// refuses that outright). It is then judged with each expansion taken out, as one word
+// (--tok${E}en is --token) and as the words it is cut into (kubectl${IFS}--token).
+function credentialWord(word, tools = NO_TOOLS, expanded = false) {
+  if (!expanded && /[$`]/.test(word)) {
+    const pieces = word.split(EXPANSION_IN_WORD);
+    if (pieces.length > 1 && [pieces.join(""), ...pieces].some((piece) => credentialWord(piece, tools, true))) return true;
+  }
+  const flagName = tools.gated ? CREDENTIAL_FLAG_NAME_GATED : CREDENTIAL_FLAG_NAME;
   if (word.startsWith("-") && word !== "-" && word !== "--") {
     const name = word.split("=")[0];
+    if (/[*?[{$`]/.test(name)) return true;
     if (flagName.test(name) || flagName.test(name.replace(/\s+/g, "-"))) return true;
+    const short = !word.startsWith("--");
+    if (tools.curl && ((short && shortFlagHolds(word, "uU", CURL_VALUE_FLAGS)) || /^--(?:proxy[-_]?)?user$/i.test(name))) return true;
+    if (tools.mysql && short && shortFlagHolds(word, "p", MYSQL_VALUE_FLAGS)) return true;
   }
   return CREDENTIAL_ASSIGNMENT.test(word) || USER_INFO.test(word);
 }
+
+// ---- a command of kubectl or oc that is about a Secret ----------------------------------------
+
+// Whether the kind of a target, or the kind a command names, says Secret: Secret, Secrets and
+// SecretList in any case, alone or as one part of a name with dots or slashes (v1/Secret,
+// core.Secret, secrets.v1.core). A kind that is only dots and slashes names nothing and is
+// refused with them. SecretStore, SealedSecret and ExternalSecret are other kinds, and so is
+// secretstores.external-secrets.io. An empty kind says nothing.
+export function isSecretTargetKind(kind) {
+  const trimmed = String(kind ?? "").trim();
+  if (trimmed === "") return false;
+  const segments = trimmed.split(/[./]+/);
+  if (segments.some((segment) => /^(?:secret|secrets|secretlist)$/i.test(segment.trim()))) return true;
+  return segments.every((segment) => segment.trim() === "");
+}
+
+// The words of a kubectl or oc command that are not flags and not the values of flags, read
+// as readCommand reads them, and the words after "--". A flag readCommand does not know
+// (-v, -L) may take the next word or not: `unknownTakesNext` says which way to read it.
+function kubeCommandPositionals(words, unknownTakesNext) {
+  const positionals = [];
+  let tail = [];
+  for (let index = 1; index < words.length; index += 1) {
+    const word = words[index];
+    if (word === "--") {
+      tail = words.slice(index + 1);
+      break;
+    }
+    if (!word.startsWith("-") || word === "-") {
+      positionals.push(word);
+      continue;
+    }
+    if (!word.includes("=") && (VALUE_FLAGS.has(word) || unknownTakesNext)) index += 1;
+  }
+  return { positionals, tail };
+}
+
+// Whether a word that holds a slash names a Secret before it: secret/db, pod/a,secret/db.
+// A word with a brace in it is more than one word for a shell, so any part of it counts.
+function namesSecretWithSlash(word) {
+  if (!word.includes("/")) return false;
+  if (/[{}]/.test(word)) return word.split(/[{},/]+/).some((item) => isSecretTargetKind(item));
+  return word.split(",").some((item) => item.includes("/") && isSecretTargetKind(item.split("/")[0]));
+}
+
+function secretInPositionals({ positionals, tail }) {
+  const rest = [...positionals];
+  let verb = rest.shift() ?? "";
+  if (KUBE_TWO_WORD_VERBS.has(verb) && rest.length > 0) verb = `${verb} ${rest.shift()}`;
+  const namesItself = KUBE_POD_VERBS.has(verb) || KUBE_NODE_VERBS.has(verb);
+  // What stands after "--" is a command to run in a pod for exec and its like, and more
+  // words of the same command for every other verb.
+  if (!namesItself) rest.push(...tail);
+  const first = rest[0] ?? "";
+  if (first.includes("/")) {
+    if (namesSecretWithSlash(first)) return true;
+  } else if (first && !namesItself) {
+    if (first.split(/[{},]+/).some((item) => isSecretTargetKind(item))) return true;
+  }
+  return rest.slice(1).some((word) => namesSecretWithSlash(word));
+}
+
+// Whether a kubectl or oc command, given as its words, is about a Secret: `get secret db`,
+// `delete secret/db`, `get secrets.v1 db`, `get secrets`, `get pods,secrets` and
+// `get pod/a secret/db`. A verb that takes the name of a pod or a node (logs, exec, drain)
+// names no kind with its first word, so `logs secret` is a pod called secret, and in
+// `get pod secret` the kind is pod.
+// The command is read both ways a flag that is not known may be read, and is about a Secret
+// when either reading is: `get -v 6 secret db` is. So is a --raw path with secrets in it,
+// and a command with something a shell would expand in it, which could be anything.
+function kubeWordsTargetSecret(words) {
+  if (!KUBE_TOOLS.has(toolOf(words[0]))) return false;
+  if (words.some((word) => KUBE_EXPANSION.test(word))) return true;
+  for (const [index, word] of words.entries()) {
+    const raw = word === "--raw" ? words[index + 1] ?? "" : (word.startsWith("--raw=") ? word.slice("--raw=".length) : "");
+    if (raw.split(/[/?]+/).some((piece) => /^secrets?$/i.test(piece))) return true;
+  }
+  return [false, true].some((unknownTakesNext) => secretInPositionals(kubeCommandPositionals(words, unknownTakesNext)));
+}
+
+const KUBE_EXPANSION = /\$(?:\(|\{|[A-Za-z_])|`/;
+
+// The same for a line that may hold more than one command, or a command behind another word
+// (sudo, env, a variable, a pipe): every place where kubectl or oc stands is read as the start
+// of a command, up to the next ; | or &. A backtick or a bracket around the command, as a
+// sentence may have, is taken away first.
+function kubeCommandTargetsSecret(words) {
+  const split = words
+    .flatMap((word) => word.split(/([;|&]+)/))
+    .map((piece) => (/^[;|&]+$/.test(piece) ? ";" : piece.replace(/^[`(]+|[`),.:]+$/g, "")))
+    .filter(Boolean);
+  for (let from = 0; from < split.length; from += 1) {
+    if (!KUBE_TOOLS.has(toolOf(split[from]))) continue;
+    const until = split.indexOf(";", from);
+    if (kubeWordsTargetSecret(split.slice(from, until === -1 ? split.length : until))) return true;
+  }
+  return false;
+}
+
+// Whether a group of short flags holds one of `wanted` before any flag that takes the rest
+// of the group as its value: in -XPUT the U belongs to -X, and in -su the u is a flag.
+function shortFlagHolds(word, wanted, takesValue) {
+  for (const letter of word.slice(1)) {
+    if (wanted.includes(letter)) return true;
+    if (takesValue.includes(letter) || !/[a-zA-Z0-9#:]/.test(letter)) return false;
+  }
+  return false;
+}
+const CURL_VALUE_FLAGS = "AbcCdDeEFhHKmoPQrtTwxXyYz";
+const MYSQL_VALUE_FLAGS = "uhPDeS";
 
 // Whether a text holds no credential flag, no credential assignment and no URL with user
 // information, read both as the write gate splits it and as a shell would, with every
@@ -489,17 +626,25 @@ function credentialWord(word, flagName) {
 // argument of a tool call, where an apostrophe is only an apostrophe: what a shell cannot
 // read is then judged word by word with its quotes and backslashes taken away
 // (proseWordsAreClean). The caller of prose says which control characters it takes.
-function commandTextIsClean(text, depth = 0, gated = false, prose = false) {
+//
+// A command is also refused when it holds something a shell would expand ($(...), ${...},
+// $NAME, a backtick): what the tool is given is then not what is written, so --tok${E}en and
+// kubectl${IFS}--token are not read at all. And a command, a sentence or a tool text that
+// holds a kubectl or oc command about a Secret is refused (kubeCommandTargetsSecret).
+// `tools` says which tools the text around this one names (toolsNamed).
+function commandTextIsClean(text, depth = 0, tools = NO_TOOLS, prose = false) {
   if (typeof text !== "string" || (!prose && CONTROL.test(text)) || !leavesAlone(text)) return false;
   if (prose && ANSI_C_QUOTE.test(text)) return false;
+  if (!prose && SHELL_EXPANSION.test(text)) return false;
   const words = shellWords(text);
   if (!words) return prose && proseWordsAreClean(text);
-  const beside = gated || GATED_TOOL.test(text);
-  const flagName = beside ? CREDENTIAL_FLAG_NAME_GATED : CREDENTIAL_FLAG_NAME;
-  for (const tokens of [tokenize(text), words]) {
+  const split = tokenize(text);
+  const beside = toolsNamed([text, words.join(" "), split.join(" ")], tools);
+  for (const tokens of [split, words]) {
     const bare = tokens.map((token) => token.replace(/\\/g, ""));
     if (!leavesAlone(tokens.join(" ")) || !leavesAlone(bare.join(" "))) return false;
-    for (const word of [...tokens, ...bare]) if (credentialWord(word, flagName)) return false;
+    for (const word of [...tokens, ...bare]) if (credentialWord(word, beside)) return false;
+    if (kubeCommandTargetsSecret(tokens) || kubeCommandTargetsSecret(bare)) return false;
   }
   for (const word of words) {
     if (word === text || !/[\s'"-]/.test(word)) continue;
@@ -513,6 +658,14 @@ function commandTextIsClean(text, depth = 0, gated = false, prose = false) {
 }
 
 const ANSI_C_QUOTE = /\$['"]/;
+// What a shell expands in a command: $(...), ${...}, $NAME, $1, $@ and the like, and a backtick.
+const SHELL_EXPANSION = /\$(?:\(|\{|[A-Za-z0-9_@*#?!-])|`/;
+// The same in a sentence, where a backtick only marks a word and $5 may be a price.
+const PROSE_EXPANSION = /\$(?:\(|\{|[A-Za-z_])/;
+const EXPANSION_IN_WORD = /\$\{[^}]*\}|\$\([^)]*\)|\$[A-Za-z_][A-Za-z0-9_]*|\$[0-9@*#?!-]|`[^`]*`|`/;
+const CURL_TOOL =/(?:^|[\s/'"\\])curl(?![a-z0-9])/i;
+const MYSQL_TOOL = /(?:^|[\s/'"\\])(?:mysql|mariadb|mysqldump|mysqladmin)(?![a-z0-9])/i;
+const NO_TOOLS = Object.freeze({ gated: false, curl: false, mysql: false });
 // Control characters other than a tab, a line feed and a carriage return.
 const HARD_CONTROL = /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f\u2028\u2029]/;
 // Where a key may start on a line: at its start, after a space, a bracket, a comma or a
@@ -599,12 +752,14 @@ function proseWordsAreClean(text) {
   const stripped = text.split(/\s+/).filter(Boolean).map((word) => word.replace(/['"\\]/g, ""));
   const line = stripped.join(" ");
   const glued = line.replace(/(^|\s)--\s+(?=\S)/g, "$1--").split(" ");
-  return leavesAlone(text) && leavesAlone(line) && ![...stripped, ...glued].some((word) => credentialWord(word, CREDENTIAL_FLAG_NAME_GATED));
+  const tools = toolsNamed([text, line], { gated: true, curl: false, mysql: false });
+  if (kubeCommandTargetsSecret(stripped)) return false;
+  return leavesAlone(text) && leavesAlone(line) && ![...stripped, ...glued].some((word) => credentialWord(word, tools));
 }
 
 // A hypothesis is one line of prose: no control character, as hypothesisText has it.
 function hypothesisIsClean(text) {
-  return typeof text === "string" && !CONTROL.test(text) && commandTextIsClean(text, 0, false, true);
+  return typeof text === "string" && !CONTROL.test(text) && !PROSE_EXPANSION.test(text) && commandTextIsClean(text, 0, NO_TOOLS, true);
 }
 
 // A key or a text of a tool call. It may hold tabs and several lines, as a manifest or a
@@ -635,7 +790,6 @@ function toolStringIsClean(text, parseDepth = 0) {
       json = false;
     }
   }
-  const read = docs !== null || json;
   // In JSON every escape stands in a string, and every string of it is judged again below
   // with its escapes undone. A bare word the search cannot follow past an escape, as in
   // {"manifest":"kind: P\u006fd"}, is then left to that reading. YAML does not undo an
@@ -647,12 +801,14 @@ function toolStringIsClean(text, parseDepth = 0) {
     if (!docs.every((doc) => parsedNodeIsClean(doc, text, parseDepth, budget, seen))) return false;
   }
   if (json && !(jsonTextIsClean(text, parseDepth) && dataOnly(parsed, [], { left: MAX_OPTION_NODES }) && toolTextIsClean(parsed, parseDepth + 1))) return false;
-  // A text that nothing reads may still hold a text with a kind in it, behind a quote. It is
+  // A text that is not JSON may still hold a text with a kind in it, behind an escaped quote,
+  // whether YAML reads it (as one plain scalar, or a mapping with an odd key) or not. It is
   // searched again with its escaped quotes taken for quotes, one backslash deep and any
-  // number deep. Every other escape stays as it is, for the search to decode.
-  if (!read && [/\\(["'])/g, /\\+(["'])/g].some((escaped) => textHoldsForbiddenKind(text.replace(escaped, "$1")))) return false;
+  // number deep. Every other escape stays as it is, for the search to decode. In JSON every
+  // such text is a string of it, and is judged once decoded.
+  if (!json && [/\\(["'])/g, /\\+(["'])/g].some((escaped) => textHoldsForbiddenKind(text.replace(escaped, "$1")))) return false;
   const joined = text.replace(/\\\r?\n/g, "");
-  return [text, joined].every((whole) => whole.split(/[\r\n]+/).every((line) => commandTextIsClean(line, 0, false, true)));
+  return [text, joined].every((whole) => whole.split(/[\r\n]+/).every((line) => commandTextIsClean(line, 0, NO_TOOLS, true)));
 }
 
 const MAX_PARSE_DEPTH = 4;
@@ -781,10 +937,12 @@ function parsedNodeIsClean(node, sourceText, parseDepth, budget, seen) {
 // A command is one text, or a list of words that are all texts. Each word of a list is read
 // on its own, as given, and so is the list as one line.
 function commandIsClean(command) {
-  if (typeof command === "string") return commandTextIsClean(command);
+  if (typeof command === "string") return commandTextIsClean(command, 0, NO_TOOLS);
   if (!Array.isArray(command) || command.some((word) => typeof word !== "string")) return false;
-  const gated = GATED_TOOL.test(command.join(" "));
-  return command.every((word) => commandTextIsClean(word, 0, gated)) && commandTextIsClean(command.join(" "));
+  // The list is the words the tool is given, so it is read as it stands as well.
+  const tools = toolsNamed([command.join(" ")]);
+  if (command.some((word) => credentialWord(word, tools)) || kubeCommandTargetsSecret(command)) return false;
+  return command.every((word) => commandTextIsClean(word, 0, tools)) && commandTextIsClean(command.join(" "), 0, tools);
 }
 
 function credentialKey(name) {
@@ -972,7 +1130,7 @@ export function describeOption(option) {
       if (name.trim().toLowerCase() !== "kind") continue;
       const kind = option.target[name];
       // No kind (undefined or null) says nothing. A kind that is not text could say anything.
-      if (kind !== undefined && kind !== null && (typeof kind !== "string" || SECRET_TARGET.test(kind.trim()))) return null;
+      if (kind !== undefined && kind !== null && (typeof kind !== "string" || isSecretTargetKind(kind))) return null;
     }
   }
   const explicitTarget = plain(option.target) ? targetOf(option.target) : null;

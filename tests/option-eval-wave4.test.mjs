@@ -4059,3 +4059,309 @@ test("an option holds 20,000 nodes at most, and a number, a boolean, a null and 
     for (const leak of ["0,0,0", "k9999"]) assert.equal(besideLines.text.includes(leak), false, `${leak} (${mode})`);
   }
 });
+
+// ---- Round 17: what a shell expands, the flags of curl and mysql, escaped quotes, the kind of a target, and a command about a Secret
+
+const R17_TOOL = "mcp__kafka__describe_topic";
+const R17_APPLY = "mcp__kubernetes__resources_apply";
+// A shell would make a credential flag of each of these, or the tool reads a password from them.
+const R17_EXPANSIONS = {
+  "a variable inside the flag": `${QUOTED_READ} --tok\${E}en ${QUOTED_VALUE}`,
+  "a command inside the flag": `${QUOTED_READ} --tok$(true)en ${QUOTED_VALUE}`,
+  "a backtick inside the flag": `${QUOTED_READ} --tok\`true\`en ${QUOTED_VALUE}`,
+  "a question mark in the flag": `${QUOTED_READ} --toke? ${QUOTED_VALUE}`,
+  "a star in the flag": `${QUOTED_READ} --tok* ${QUOTED_VALUE}`,
+  "a bracket in the flag": `${QUOTED_READ} --toke[n] ${QUOTED_VALUE}`,
+  "IFS for the spaces": `kubectl\${IFS}--token\${IFS}${QUOTED_VALUE}`,
+  "a variable inside the flag, in a wrapper": `sh -c "kubectl get pods --tok\${E}en ${QUOTED_VALUE}"`,
+  "braces in the flag": `${QUOTED_READ} --tok{en,en}=${QUOTED_VALUE}`,
+  "a command that prints a letter of the flag": `${QUOTED_READ} --tok$(echo e)n ${QUOTED_VALUE}`,
+  "a command that prints the flag": `${QUOTED_READ} --$(echo token) ${QUOTED_VALUE}`,
+  "a variable inside the kind": "kubectl get se${E}cret db-pass",
+};
+const R17_TOOL_FLAGS = {
+  "curl -u": `curl -u admin:${QUOTED_VALUE} https://example.com/health`,
+  "curl -u glued to its value": `curl -uadmin:${QUOTED_VALUE} https://example.com/health`,
+  "curl -u in a group of short flags": `curl -su admin:${QUOTED_VALUE} https://example.com/health`,
+  "curl -U": `curl -U proxy:${QUOTED_VALUE} https://example.com/health`,
+  "curl with a quoted -u": `curl '-u' admin:${QUOTED_VALUE} https://example.com/health`,
+  "curl --user": `curl --user admin:${QUOTED_VALUE} https://example.com/health`,
+  "curl --user=": `curl --user=admin:${QUOTED_VALUE} https://example.com/health`,
+  "curl --proxy-user": `curl --proxy-user admin:${QUOTED_VALUE} https://example.com/health`,
+  "curl --netrc-file": "curl --netrc-file /tmp/madeup https://example.com/health",
+  "curl written with quotes": `c'u'rl -u admin:${QUOTED_VALUE} https://example.com/health`,
+  "curl in a wrapper": `sh -c 'curl -u admin:${QUOTED_VALUE} https://example.com/health'`,
+  "mysql -p glued to its value": `mysql -p${QUOTED_VALUE}`,
+  "mysql -p": `mysql -p ${QUOTED_VALUE}`,
+  "mysql -p with no value": "mysql -uroot -p",
+  "mysql with a quoted -p": `mysql '-p'${QUOTED_VALUE}`,
+  "mysql written with a backslash": `my\\sql -p${QUOTED_VALUE}`,
+  "mariadb -p": `mariadb -p${QUOTED_VALUE}`,
+  "mysqldump -p": `mysqldump -p${QUOTED_VALUE} orders`,
+  "mysqladmin -p": `mysqladmin -p${QUOTED_VALUE} status`,
+  "helm --set auth.pass=": `helm upgrade x y --set auth.pass=${QUOTED_VALUE}`,
+  "helm --set-string db_pwd=": `helm upgrade x y --set-string db_pwd=${QUOTED_VALUE}`,
+  "pass= alone": `mytool pass=${QUOTED_VALUE}`,
+  "kubectl written with quotes, --tokens": `ku'b'ectl get pods --tokens ${QUOTED_VALUE}`,
+};
+const R17_SECRET_COMMANDS = {
+  "get secret": "kubectl -n kafka get secret db-pass -o yaml",
+  "delete secret/": "kubectl delete secret/db-pass",
+  "get secrets.v1": "kubectl get secrets.v1 db-pass",
+  "get secrets": "kubectl get secrets",
+  "get pods,secrets": "kubectl get pods,secrets",
+  "get pod/a secret/": "kubectl get pod/a secret/db-pass",
+  "oc get secret": "oc get secret db-pass",
+  "get secret in a wrapper": "sh -c \"kubectl get secret db-pass\"",
+  "get secret behind sudo": "sudo kubectl get secret db-pass",
+  "get secret after another command": "kubectl get pods; kubectl get secret db-pass",
+  "get secret after a flag": "kubectl get -n kafka secret db-pass",
+  "get Secret": "kubectl get Secret db-pass",
+  "create secret": "kubectl create secret generic db-pass",
+  "describe secrets": "kubectl describe secrets -A",
+  "get a quoted secret": "kubectl get 'secret' db-pass",
+  "kubectl by its path": "/usr/local/bin/kubectl get secret db-pass",
+  // A flag that is not known may take the next word or not: the command is read both ways.
+  "get secret after -v 6": "kubectl get -v 6 secret db-pass",
+  "get secret, -v 6 before the verb": "kubectl -v 6 get secret db-pass",
+  "get secret after -L app": "kubectl get -L app secret db-pass",
+  "get secret after --": "kubectl get -- secret db-pass",
+  "get --raw with a path to a Secret": "kubectl get --raw /api/v1/namespaces/kafka/secrets/db-pass",
+  "get --raw= with a path to the Secrets": "kubectl get --raw=/api/v1/secrets?limit=5",
+  "get a kind in braces": "kubectl get {secrets,} db-pass",
+  "get a kind in braces before a slash": "kubectl get {secret,pod}/db-pass",
+  "get all,secret": "kubectl get all,secret",
+  "patch secret": "kubectl patch secret db-pass -p x",
+};
+// None of these holds a credential or is about a Secret.
+const R17_KEPT_COMMANDS = {
+  "curl with other short flags": "curl -sS https://example.com/health",
+  "curl -I": "curl -I https://example.com/health",
+  "curl -fsSL": "curl -fsSL https://example.com/health",
+  "mysql -P is a port": "mysql -h 127.0.0.1 -P 3306 -e 'SHOW STATUS'",
+  "helm --set bypass": "helm upgrade x y --set bypass=true",
+  "helm --set compass": "helm upgrade x y --set compass=1",
+  "a glob in the value of a flag": "kubectl -n kafka get pods --selector=app=kafka*",
+  "a pod called secret": "kubectl -n kafka get pod secret",
+  "the logs of a pod called secret": "kubectl -n kafka logs secret",
+  "a SecretStore": "kubectl -n kafka get secretstore vault",
+  "an ExternalSecret": "kubectl -n kafka get externalsecret db-sync",
+  "a label that says secret": "kubectl -n kafka get pods -l app=secret",
+  "curl -XPUT: the U belongs to -X": "curl -XPUT https://example.com/health",
+  "mysql -uapp: the user, and no -p": "mysql -uapp -h db",
+  "a namespace called secret": "kubectl -n secret get pods",
+  "a pod called secret after -w": "kubectl -n kafka get pod -w secret",
+  "the logs of a pod called secret, followed": "kubectl -n kafka logs -f secret",
+  "a command run in a pod": "kubectl -n kafka exec broker-0 -- cat /var/run/secrets/x",
+  "a KafkaTopic called secret": "kubectl -n kafka get kafkatopic secret",
+};
+const R17_ESCAPED_SECRETS = [
+  "\\\"kind\\\": \\\"Secret\\\"",
+  "{\\\"kind\\\": \\\"Secret\\\"}",
+  "foo {\\\"kind\\\":\\\"Secret\\\"} bar",
+  "(\\\"kind\\\": \\\"Secret\\\")",
+  "\\'kind\\': \\'Secret\\'",
+  "note {\\\\\\\"kind\\\\\\\":\\\\\\\"Secret\\\\\\\"}",
+  "x \\\"kind\\\": \\\"Secret\\\" y",
+  "prefix \\\"kind\\\":\\\"Secret\\\"",
+  "say \\\"kind\\\" : \\\"Secret\\\" please",
+];
+const R17_ESCAPED_PODS = ["\\\"kind\\\": \\\"Pod\\\"", "{\"manifest\":\"{\\\"kind\\\":\\\"P\\\\u006fd\\\"}\"}"];
+const R17_SECRET_KINDS = ["Secret", "secret", " Secret ", "SECRET", "Secrets", "SecretList", "v1/Secret", "core/v1/Secret", "core.Secret", "v1.Secret", "secrets.v1", "Secret.v1.", "secrets.v1.core", "Secrets/x", "secret/", "/", "."];
+const R17_OTHER_KINDS = ["Pod", "KafkaTopic", "SecretStore", "secretstores.external-secrets.io", "SealedSecret", "ExternalSecret"];
+const R17_LEAKS = [QUOTED_VALUE, "madeup", "token", "curl", "mysql", "mariadb", "auth.pass", "db_pwd", "db-pass", "IFS", "ecret", "example.com", "Bearer", "abcdefghijklmnop"];
+
+test("what a shell would expand, a globbed flag, the password flags of curl and mysql and a pass= assignment leave no candidate, and what only looks like them keeps one", () => {
+  const dirty = { ...R17_EXPANSIONS, ...R17_TOOL_FLAGS };
+  const shapesOf = (text) => [
+    { command: text },
+    { hypothesis: text },
+    { command: QUOTED_READ, hypothesis: text },
+    { toolName: R17_TOOL, input: { topic: "orders", note: text } },
+    { tool: { name: R17_TOOL, arguments: { topic: "orders", filters: [{ expr: text }] } } },
+  ];
+  for (const [name, text] of Object.entries(dirty)) {
+    for (const [index, option] of shapesOf(text).entries()) assert.equal(describeOption(option), null, `${name} (shape ${index})`);
+  }
+  for (const [name, text] of Object.entries(R17_KEPT_COMMANDS)) {
+    for (const [index, option] of shapesOf(text).entries()) assert.notEqual(describeOption(option), null, `${name} (shape ${index})`);
+  }
+  // A command as a list of words: the list is what the tool is given.
+  for (const command of [["curl", "-u", `admin:${QUOTED_VALUE}`, "https://example.com/health"], ["curl", "--user", "admin"], ["mysql", "-p", QUOTED_VALUE], ["mysql", "-uroot", "-p"], ["helm", "upgrade", "x", "y", "--set", `auth.pass=${QUOTED_VALUE}`], ["kubectl", "get", "pods", "--toke?", QUOTED_VALUE]]) {
+    assert.equal(describeOption({ command }), null, command.join(" "));
+  }
+  for (const command of [["curl", "-sS", "https://example.com/health"], ["mysql", "-h", "127.0.0.1", "-P", "3306"], ["kubectl", "get", "pods", "--user", "admin"]]) assert.notEqual(describeOption({ command }), null, command.join(" "));
+  // A command is strict about what a shell expands, with or without a credential in it.
+  for (const command of ["kubectl get pods -n $NS", "kubectl get pods -n ${NS}", "kubectl get pods -n $(cat ns)", "kubectl get pods -n `cat ns`", "kubectl get pods $1", "kubectl get pods $@"]) assert.equal(describeOption({ command }), null, command);
+  // A sentence may hold a backtick and a price. It may not hold a variable or a command to run.
+  for (const hypothesis of ["run `kubectl -n kafka get pods` and look at the restarts", "the larger disk costs $5 more a month"]) assert.notEqual(describeOption({ hypothesis }), null, hypothesis);
+  for (const hypothesis of ["look at the pods in $NS", "look at the pods in ${NS}", "look at the pods in $(cat ns)"]) assert.equal(describeOption({ hypothesis }), null, hypothesis);
+  // --user names a kubeconfig user beside kubectl, and a password only beside curl.
+  assert.notEqual(describeOption({ command: "kubectl -n kafka get pods --user admin" }), null);
+  // Refused though harmless: a key or a word that begins with pass or pwd and is given a value.
+  for (const command of ["mytool run passed=3", "mytool run passthrough=true"]) assert.equal(describeOption({ command }), null, command);
+  for (const hypothesis of ["first pass: check the consumer lag", "the canary passed: restart the broker"]) assert.equal(describeOption({ hypothesis }), null, hypothesis);
+  // And a kubectl command read the other way a flag may be read: here -w would take the kind.
+  assert.equal(describeOption({ command: "kubectl -n kafka get -w pod secret" }), null);
+});
+
+test("a kubectl or oc command about a Secret leaves no candidate, however the kind is written, and a pod called secret, a SecretStore and an ExternalSecret keep theirs", () => {
+  const shapesOf = (text) => [
+    { command: text },
+    { hypothesis: text },
+    { command: QUOTED_READ, hypothesis: text },
+    { toolName: R17_TOOL, input: { topic: "orders", note: text } },
+  ];
+  for (const [name, text] of Object.entries(R17_SECRET_COMMANDS)) {
+    for (const [index, option] of shapesOf(text).entries()) assert.equal(describeOption(option), null, `${name} (shape ${index})`);
+  }
+  for (const command of [["kubectl", "get", "secret", "db-pass"], ["kubectl", "-n", "kafka", "delete", "secret/db-pass"], ["oc", "get", "pods,secrets"], ["sudo", "kubectl", "get", "secrets"]]) assert.equal(describeOption({ command }), null, command.join(" "));
+  assert.notEqual(describeOption({ command: ["kubectl", "-n", "kafka", "get", "pod", "secret"] }), null);
+  // In a sentence, with backticks around the command or an apostrophe before it.
+  for (const hypothesis of ["run `kubectl -n kafka get secret db-pass` and read it", "the broker's kubectl get secret db-pass says more"]) assert.equal(describeOption({ hypothesis }), null, hypothesis);
+  // The value of a flag is not the kind: -n secret is a namespace, and -l app=secret a label.
+  for (const command of ["kubectl -n secret get pods", "kubectl get pods -n secret", "kubectl -n kafka get pods -l app=secret", "kubectl -n kafka exec secret -- ls", "kubectl drain secret", "kubectl auth can-i get secrets", "helm get secret x"]) {
+    assert.notEqual(describeOption({ command }), null, command);
+  }
+
+  // The kind of a target, on every kind of option and however the key is written.
+  const hosts = {
+    command: { command: QUOTED_READ },
+    hypothesis: { hypothesis: "restart the broker pod and watch the consumer lag" },
+    tool: { toolName: R17_TOOL, input: { topic: "orders" } },
+    manifest: { manifest: TOPIC_B },
+  };
+  for (const [host, option] of Object.entries(hosts)) {
+    assert.notEqual(describeOption(option), null, host);
+    for (const key of ["kind", "Kind", " kind "]) {
+      for (const kind of R17_SECRET_KINDS) assert.equal(describeOption({ ...option, target: { [key]: kind, resource: "db" } }), null, `${host}, ${key}, ${JSON.stringify(kind)}`);
+      for (const kind of ["", "   "]) assert.notEqual(describeOption({ ...option, target: { [key]: kind } }), null, `${host}, ${key}, an empty kind`);
+      for (const kind of [1, true, ["Pod"], { name: "Pod" }]) assert.equal(describeOption({ ...option, target: { [key]: kind } }), null, `${host}, ${key}, ${JSON.stringify(kind)}`);
+    }
+  }
+  for (const [host, option] of Object.entries(hosts)) {
+    if (host === "manifest") continue;
+    for (const key of ["kind", "Kind", " kind "]) {
+      for (const kind of R17_OTHER_KINDS) assert.notEqual(describeOption({ ...option, target: { [key]: kind, resource: "db" } }), null, `${host}, ${key}, ${kind}`);
+    }
+  }
+  // A manifest says its own kind, so a target beside it only has to say no Secret.
+  assert.notEqual(describeOption({ manifest: TOPIC_B, target: { kind: "KafkaTopic" } }), null);
+});
+
+test("a Secret behind escaped quotes in a tool text that YAML reads leaves no candidate, and a Pod written the same way keeps one", () => {
+  const asText = (manifest) => ({ toolName: R17_APPLY, input: { manifest } });
+  for (const text of R17_ESCAPED_SECRETS) {
+    assert.equal(describeOption(asText(text)), null, text);
+    assert.equal(describeOption({ tool: { name: R17_APPLY, arguments: { resources: [text] } } }), null, text);
+    assert.equal(describeOption({ toolName: R17_TOOL, input: { topic: "orders", note: text } }), null, text);
+  }
+  for (const text of R17_ESCAPED_PODS) {
+    assert.equal(describeOption(asText(text))?.hypothesis, `tool ${R17_APPLY}`, text);
+    assert.notEqual(describeOption({ tool: { name: R17_APPLY, arguments: { resources: [text] } } }), null, text);
+  }
+  // YAML reads the first of these as one plain scalar: the fallback is what refuses it.
+  assert.notEqual(parseStrictYamlDocs(R17_ESCAPED_SECRETS[0]), null);
+});
+
+test("the Round 17 refusals write no candidate and no hash, in plain text, as hashes and through the options command, and the controls write one each", async () => {
+  const asNote = (text) => ({ toolName: R17_TOOL, input: { topic: "orders", note: text } });
+  const asManifest = (text) => ({ toolName: R17_APPLY, input: { manifest: text } });
+  const dirtyTexts = [...Object.values(R17_EXPANSIONS), ...Object.values(R17_TOOL_FLAGS), ...Object.values(R17_SECRET_COMMANDS)];
+  const dirty = [
+    ...dirtyTexts.flatMap((text) => [{ command: text }, { hypothesis: text }, asNote(text)]),
+    ...R17_ESCAPED_SECRETS.map(asManifest),
+    ...R17_SECRET_KINDS.flatMap((kind) => [{ command: QUOTED_READ, target: { kind, resource: "db" } }, { hypothesis: "restart the broker pod", target: { Kind: kind } }, { toolName: R17_TOOL, input: { topic: "orders" }, target: { " kind ": kind } }, { manifest: TOPIC_B, target: { kind } }]),
+  ];
+  const kept = [
+    ...Object.values(R17_KEPT_COMMANDS).map((command) => ({ command })),
+    ...R17_ESCAPED_PODS.map(asManifest),
+    ...R17_OTHER_KINDS.flatMap((kind) => [{ command: QUOTED_READ, target: { kind, resource: "db" } }, { toolName: R17_TOOL, input: { topic: "orders" }, target: { Kind: kind } }]),
+  ];
+  // A bearer credential cut into two words of a list: the scrubber reads the words together, and so does the line.
+  const splitBearer = { command: ["curl", "Bearer", "abcdefghijklmnopqrstuvwxyz012345"] };
+  const cleanList = { command: ["curl", "-sS", "https://example.com/health"] };
+  assert.equal(describeOption(splitBearer), null);
+  assert.notEqual(describeOption(cleanList), null);
+  assert.equal(optionEvalFields({ entries: [splitBearer, cleanList].map((option) => ({ selectable: true, option, score: liveScore(80) })), operator: "shown" }).candidates.length, 1);
+  dirty.push(splitBearer, { command: ["curl", "-H", "Authorization:", "Bearer", "abcdefghijklmnopqrstuvwxyz012345"] });
+  kept.push(cleanList);
+  const refusedHashes = hashesOfRefused([...dirtyTexts, splitBearer.command.join(" ")]);
+  for (const hashed of [false, true]) {
+    const mode = hashed ? "hashed" : "plain text";
+    const fieldsOf = (options) => optionEvalFields({ entries: options.map((option) => ({ label: PROSE, selectable: true, option, score: liveScore(80) })), operator: "shown", hashCandidates: hashed });
+    const alone = path.join(await tempDir(`r17-alone-${hashed ? "hashed" : "plain"}`), "memory");
+    let rows = 0;
+    for (let from = 0; from < dirty.length; from += MAX_ASK_OPTIONS, rows += 1) {
+      const some = dirty.slice(from, from + MAX_ASK_OPTIONS);
+      const fields = fieldsOf(some);
+      assert.deepEqual([fields.option_count, Object.hasOwn(fields, "candidates")], [some.length, false], `${mode}, from ${from}`);
+      assert.deepEqual(await evaluation(alone, fields, { when: `2026-12-11T10:${String(Math.floor(rows / 60)).padStart(2, "0")}:${String(rows % 60).padStart(2, "0")}Z`, incidentId: INCIDENT }), { trace: true, action: true });
+    }
+    const afterAlone = await optionEvalLines(alone);
+    assert.deepEqual([afterAlone.traces.length, afterAlone.actions.length], [rows, rows], mode);
+    for (const row of [...afterAlone.traces, ...afterAlone.actions]) assert.equal(Object.hasOwn(row.option_eval, "candidates"), false, mode);
+    for (const leak of [...R17_LEAKS, ...refusedHashes, "candidates", "hypothesis", "kubectl", "orders", R17_TOOL, R17_APPLY]) assert.equal(afterAlone.text.includes(leak), false, `${leak} (${mode})`);
+
+    const keptDir = path.join(await tempDir(`r17-kept-${hashed ? "hashed" : "plain"}`), "memory");
+    for (const [index, option] of kept.entries()) {
+      const fields = fieldsOf([option]);
+      assert.deepEqual([fields.option_count, fields.candidates?.length], [1, 1], `${JSON.stringify(option)} (${mode})`);
+      assert.equal(typeof (hashed ? fields.candidates[0].hypothesis_sha256 : fields.candidates[0].hypothesis), "string", mode);
+      assert.deepEqual(await evaluation(keptDir, fields, { when: `2026-12-11T11:${String(index).padStart(2, "0")}:00Z`, incidentId: INCIDENT }), { trace: true, action: true });
+    }
+    const afterKept = await optionEvalLines(keptDir);
+    assert.deepEqual([afterKept.traces.length, afterKept.actions.length], [kept.length, kept.length], mode);
+    for (const row of [...afterKept.traces, ...afterKept.actions]) assert.equal(row.option_eval.candidates.length, 1, mode);
+    assert.equal(afterKept.text.includes("hypothesis_sha256"), hashed, mode);
+  }
+
+  // Through the options command, which writes hashes. A refused option is still an option of the row.
+  const started = new Date();
+  const today = started.toISOString().slice(0, 10);
+  const dir = await tempDir("r17-cli");
+  const environments = [{ name: "lab", trust: "allow-all", kubeContext: LIVE_CTX, namespace: "kafka", kafka: "lab", ownership: { verifiedAt: today, gitopsManaged: false } }];
+  const config = path.join(dir, "clusters.json");
+  await writeFile(config, JSON.stringify({ environments }), "utf8");
+  const evalFile = path.join(dir, "eval.json");
+  await writeFile(evalFile, JSON.stringify({ enabled: true, backend: "deterministic" }), "utf8");
+  const pass = await startFixture({ kind: "pass" });
+  try {
+    const env = { KAFKA_SRE_CONFIG: config, KAFKA_SRE_VERIFIER_URL: pass.url, KAFKA_SRE_VERIFIER_TIMEOUT_MS: "20000", KAFKA_SRE_AUDIT: path.join(dir, "audit") };
+    const want = optionEvalFields({ entries: [{ selectable: true, option: { command: QUOTED_READ }, score: liveScore(80) }], operator: "shown", hashCandidates: true }).candidates[0].hypothesis_sha256;
+    const plainRead = { label: "The plain read", command: QUOTED_READ };
+    const withContext = (text) => text.replace(/^(kubectl|oc) /, `$1 --context ${LIVE_CTX} `);
+    const cards = [];
+    const cliCommands = [...Object.values(R17_EXPANSIONS), R17_TOOL_FLAGS["curl -u"], R17_TOOL_FLAGS["curl --user"], R17_TOOL_FLAGS["helm --set auth.pass="], R17_TOOL_FLAGS["mysql -p glued to its value"], R17_TOOL_FLAGS["mysql -p"], ...["get secret", "delete secret/", "get secrets.v1", "get secrets", "get pods,secrets"].map((name) => withContext(R17_SECRET_COMMANDS[name]))];
+    for (let from = 0; from < cliCommands.length; from += MAX_ASK_OPTIONS - 1) {
+      const some = cliCommands.slice(from, from + MAX_ASK_OPTIONS - 1);
+      cards.push({ expect: [want], request: { question: "Which read is run?", options: [plainRead, ...some.map((command, index) => ({ label: `Refused ${index + 1}`, command }))] } });
+    }
+    for (let from = 0; from < R17_ESCAPED_SECRETS.length; from += MAX_ASK_OPTIONS - 1) {
+      const some = R17_ESCAPED_SECRETS.slice(from, from + MAX_ASK_OPTIONS - 1);
+      cards.push({ expect: [want], request: { question: "Which read is run?", options: [...some.map((text, index) => ({ label: `Tool ${index + 1}`, tool: { name: R17_APPLY, arguments: { manifest: text } } })), plainRead] } });
+    }
+    // The controls: each is a candidate of its row.
+    const keptCommands = ["a pod called secret", "the logs of a pod called secret", "a SecretStore", "an ExternalSecret"].map((name) => withContext(R17_KEPT_COMMANDS[name]));
+    cards.push({ expect: keptCommands.map((command) => optionEvalFields({ entries: [{ selectable: true, option: { command }, score: liveScore(80) }], operator: "shown", hashCandidates: true }).candidates[0].hypothesis_sha256), request: { question: "Which read is run?", options: keptCommands.map((command, index) => ({ label: `Kept ${index + 1}`, command })) } });
+    const toolWant = optionEvalFields({ entries: [{ selectable: true, option: { tool: { name: R17_APPLY, arguments: { manifest: R17_ESCAPED_PODS[0] } } }, score: liveScore(80) }], operator: "shown", hashCandidates: true }).candidates[0].hypothesis_sha256;
+    cards.push({ expect: [toolWant, toolWant, want], request: { question: "Which read is run?", options: [...R17_ESCAPED_PODS.map((text, index) => ({ label: `Tool ${index + 1}`, tool: { name: R17_APPLY, arguments: { manifest: text } } })), plainRead] } });
+    for (const [index, card] of cards.entries()) {
+      const file = path.join(dir, `options-${index}.json`);
+      await writeFile(file, JSON.stringify(card.request), "utf8");
+      const cli = await runNode(["src/cli.mjs", "options", "--cluster", "lab", "--config", config, "--option-eval-config", evalFile, "--file", file, "--no-llm", "--memory", path.join(dir, "memory"), "--incident-id", "inc_lab.w4-r17"], { env });
+      assert.equal(cli.code, 0, cli.stderr);
+    }
+    const lines = await optionEvalLines(path.join(dir, "memory"));
+    assert.deepEqual([lines.traces.length, lines.actions.length], [cards.length, cards.length]);
+    for (const [index, row] of [...lines.traces, ...lines.actions].entries()) {
+      const card = cards[index % cards.length];
+      assert.equal(row.option_eval.option_count, card.request.options.length, `card ${index % cards.length}`);
+      // The candidates of a row are in the order of their scores, not of the card.
+      assert.deepEqual((row.option_eval.candidates ?? []).map((item) => item.hypothesis_sha256).sort(), [...card.expect].sort(), `card ${index % cards.length}`);
+    }
+    for (const leak of [...R17_LEAKS, ...refusedHashes, "kubectl", "Refused", "The plain read", R17_APPLY]) assert.equal(lines.text.includes(leak), false, leak);
+  } finally {
+    await pass.close();
+  }
+});
