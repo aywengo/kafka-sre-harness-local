@@ -3061,7 +3061,7 @@ import { fileURLToPath as fileUrlToPath } from "node:url";
 import { runDiagnose, verifyDiagnoseEvidence } from "../src/diagnose.mjs";
 import { resolveCluster as resolveClusterFor } from "../src/clusters.mjs";
 import { listEnvironments as listEnvironmentsOf } from "../src/environments.mjs";
-import { boundObservedCollectors, evaluateAskOptions, optionEvidenceUnits } from "../src/ask-options.mjs";
+import { boundObservedCollectors, evaluateAskOptions, optionEvidenceUnits, wrapperMovesKubeconfig } from "../src/ask-options.mjs";
 import { OPTIONS_BODY_KEYS, OPTIONS_DRAWER_SCRIPT, renderOptionsDrawer, validateOptionsBody } from "../src/options-drawer.mjs";
 import { offlineVerifierFetch, recordedRunners } from "../src/replay.mjs";
 import { ASK_OPTIONS_FORBIDDEN_KEYS, BLOCKED_MARK } from "../src/ask-options.mjs";
@@ -4364,6 +4364,331 @@ test("a command behind a wrapper that may move it to another kubeconfig is credi
   assert.deepEqual(credit(asCommand("ssh bastion kafka-topics.sh --bootstrap-server demo:9092 --describe --topic orders"), scopes), [], "a Kafka tool over ssh");
   // A name that only holds the word is another variable.
   assert.deepEqual(credit(asCommand(`MY_KUBECONFIG_BACKUP=/x ${read}`), scopes), [CFS_COLLECTOR, ISR_COLLECTOR]);
+});
+
+// ---- round 6: the words in front of a command are walked from the left, one wrapper at a time ----
+
+const TOPIC_READ = "kubectl --context replay-demo -n kafka get kafkatopic orders";
+// exec -a LABEL only names argv[0]. Whatever the label is, the command is the same command.
+const EXEC_LABEL_ONLY = Object.freeze([
+  "exec -a name",
+  "exec -a kubectl",
+  "exec -a ssh",
+  "exec -la ssh",
+  "exec -la kubectl",
+  "exec -assh",
+  "exec -akubectl",
+  "exec -ac",
+  "exec -al",
+  "exec -a sudo",
+  "exec -a -c",
+  "exec -a KUBECONFIG",
+  "exec -l -a ssh",
+  "exec -a ssh --",
+  "exec --",
+]);
+// The same with the flag that empties the environment, or with a real wrapper after the label.
+const EXEC_CLEARS_OR_ELSEWHERE = Object.freeze([
+  "exec -a name -c",
+  "exec -a kubectl -c",
+  "exec -a ssh -c",
+  "exec -la kubectl -c",
+  "exec -ca ssh",
+  "exec -akubectl -c",
+  "exec -a kubectl --clear",
+  "exec -a kubectl ssh bastion",
+  "exec -a kubectl -lc",
+  "exec -a kubectl -cl",
+  "exec -a kubectl -a ssh -c",
+  "exec -a kubectl sudo",
+  "exec -a kubectl env -i",
+  "exec -a kubectl env KUBECONFIG=/tmp/other.yaml",
+  "exec -c -a kubectl",
+  "exec -lca kubectl",
+]);
+
+test("the label of exec -a is a name and not a program, and a flag or a wrapper after it is still read", () => {
+  const scopes = [ENV_WIDE, OF_TOPIC];
+  for (const front of EXEC_LABEL_ONLY) {
+    assert.deepEqual(credit(asCommand(`${front} ${TOPIC_READ}`), scopes), [CFS_COLLECTOR, ISR_COLLECTOR], front);
+  }
+  for (const front of EXEC_CLEARS_OR_ELSEWHERE) {
+    assert.deepEqual(credit(asCommand(`${front} ${TOPIC_READ}`), scopes), [], front);
+    assert.deepEqual(credit(asCommand(`${front} ${TOPIC_READ}`), [ENV_WIDE]), [], `${front}: not even the read of the whole environment`);
+    assert.equal(optionEvidenceUnits(asCommand(`${front} ${TOPIC_READ}`), DEMO), null, front);
+  }
+  // A label with nothing after it, and a flag of exec this reader does not know.
+  for (const line of ["exec -a", "exec -la", "exec -a kubectl", `exec -x ${TOPIC_READ}`, `exec --login ${TOPIC_READ}`, `exec -lx ${TOPIC_READ}`, `exec - ${TOPIC_READ}`]) {
+    assert.deepEqual(credit(asCommand(line), scopes), [], line);
+  }
+});
+
+test("a local wrapper keeps the credit with the flags it is known by, and loses it with any other", () => {
+  const scopes = [ENV_WIDE, OF_TOPIC];
+  // Each wrapper with each of its flags and operands this reader knows.
+  for (const front of [
+    "env", "env --", "env FOO=1", "env FOO=1 BAR=2", "env -C /tmp", "env --chdir /tmp", "env --chdir=/tmp", "env -v", "env -v -C /tmp FOO=1", "env -vC /tmp", "env -C/tmp", "env -Cv", "env -vv", "env FOO=1 -v", "genv FOO=1", "genv -C /tmp", "genv --chdir=/tmp",
+    "nice", "nice -n 5", "nice -n -5", "nice -n5", "nice -5", "nice --adjustment 5", "nice --adjustment=5", "nice -n 5 --",
+    "timeout 5", "timeout 5s", "timeout 1.5m", "timeout -s KILL 5", "timeout --signal KILL 5", "timeout --signal=KILL 5", "timeout -k 2 5", "timeout --kill-after 2 5",
+    "timeout --kill-after=2 5", "timeout --preserve-status 5", "timeout --foreground 5", "timeout -v 5", "timeout -- 5",
+    "ionice -c 2", "ionice -c 2 -n 7", "ionice --class 2 --classdata 7", "ionice --class=2", "ionice -c2", "ionice -t -c 3", "ionice -c 2 --",
+    "taskset -c 0", "taskset -c 0-3,5", "taskset --cpu-list 0", "taskset 0x3", "taskset ff",
+    "nohup", "nohup --", "setsid", "setsid --", "command", "command --",
+    "timeout --verbose 5", "timeout -v -k 2 5s", "ionice -t", "ionice --ignore -c 2",
+    "time", "time -p", "time --portability", "time --",
+    "watch", "watch -n 5", "watch -n5", "watch --interval 5", "watch --interval=5", "watch -d", "watch --differences", "watch --differences=cumulative", "watch -dt -n 2", "watch -t -p -c -b -e",
+    "watch --no-title --precise --color --beep --errexit",
+    "stdbuf -oL", "stdbuf -o0", "stdbuf -i0 -oL -eL", "stdbuf --output=L", "stdbuf --input=0 --error=L",
+    "setsid -w", "setsid -f", "setsid -c", "setsid -wf", "setsid --wait --fork --ctty",
+    "caffeinate", "caffeinate -d", "caffeinate -i", "caffeinate -m", "caffeinate -s", "caffeinate -u", "caffeinate -dims", "caffeinate -w 123", "caffeinate -t 60", "caffeinate -i -t 60",
+    "chrt 10", "chrt -b 0", "chrt -f 10", "chrt --rr 10", "chrt -R -o 0",
+    "flock /tmp/l", "flock /tmp/kubectl", "flock -n /tmp/kubectl -w 2", "flock /var/lock/kafka-topics.lock", "flock 9", "flock -s /tmp/l", "flock -xn /tmp/l", "flock --shared --nonblock /tmp/l",
+    "flock -w 2 /tmp/l", "flock -w2 /tmp/l", "flock --timeout 2 /tmp/l", "flock --timeout=2 /tmp/l", "flock -E 3 /tmp/l", "flock --conflict-exit-code 3 /tmp/l", "flock /tmp/l -n", "flock /tmp/l -w 2 -E 3",
+    "flock -o -F -e -u /tmp/l", "flock /tmp/ssh", "flock /tmp/sudo", "flock -n /tmp/l --",
+    // One after another, and after what a shell sets for the command.
+    "FOO=1 env BAR=2 nice -n 5 timeout 5s",
+    "nohup nice ionice -c 2 taskset -c 0 timeout 5 exec -a name",
+    "/usr/bin/env FOO=1", "/usr/bin/nice -n 5",
+  ]) {
+    assert.deepEqual(credit(asCommand(`${front} ${TOPIC_READ}`), scopes), [CFS_COLLECTOR, ISR_COLLECTOR], front);
+  }
+  // A flag this reader does not know, an operand that is missing or is not one, and a wrapper it does not know.
+  for (const front of [
+    "env -x", "env --foo",
+    // The value of -S is a command line of its own, whatever stands in it.
+    "env -S 'ssh bastion'", "env -S 'sudo -u bob'", "env --split-string='ssh bastion'", "genv -S 'ssh bastion'", "env -vS 'ssh bastion'", "env -S 'FOO=1'",
+    "env -S'ssh bastion'", "env --split-string 'ssh bastion'", "env -Sv", "env -vSC /tmp", "env -vC", "env -CHOME=/x", "env -S ''",
+    // A long flag cut short, as GNU getopt reads it.
+    "env --split='ssh bastion'", "env --s='ssh bastion'", "env --uns=KUBECONFIG", "env --u=KUBECONFIG", "env --ign", "env --i", "env --chd=/tmp", "env --chdi /tmp", "env --null", "env --block-signal",
+    "genv --uns=KUBECONFIG", "genv -i", "genv -u KUBECONFIG", "env -C", "env -0", "env --null", "env -S", "env --split-string", "env -", "env -P /usr/bin", "env --chdir=",
+    "env --debug", "env.exe FOO=1", "./nice.sh -n 5", "nice.sh", "ENV FOO=1", "Nice", "env -C /tmp -i", "env -C /tmp -u FOO", "env -v KUBECONFIG=/tmp/other.yaml", "env -C HOME=/x",
+    "nice -x", "nice -n", "nice -n five", "nice --adjustment", "nice FOO=1",
+    "timeout", "timeout -x 5", "timeout -s", "timeout -s KILL", "timeout five", "timeout --signal", "timeout FOO=1 5",
+    "ionice -p 1", "ionice -P 1", "ionice -u 1", "ionice -x", "ionice -c", "ionice --pid=1",
+    "taskset", "taskset -p 1", "taskset -c", "taskset -c all", "taskset -a -c 0", "taskset zz",
+    "nohup -x", "nohup --help", "setsid -x", "setsid --foo", "command -v", "command -p", "command -V",
+    "arch -arm64", "busybox", "script /dev/null", "script /tmp/kubectl", "script -q /tmp/kubectl", "strace", "strace -f", "sh", "bash", "unknown-wrapper",
+    "timeout --verb 5", "ionice --ign",
+    "time -f %e", "time -o /tmp/out", "time -v", "time --verbose", "time -x",
+    "watch -x", "watch --exec", "watch -g", "watch --chgexit", "watch -n", "watch --int=5", "watch --differences=other",
+    "stdbuf -x", "stdbuf -o", "stdbuf --output", "stdbuf --out=L", "stdbuf --output=",
+    "caffeinate -x", "caffeinate -w", "caffeinate -t",
+    "chrt", "chrt -b", "chrt -p 10", "chrt -a 10", "chrt -d 0", "chrt -b ten",
+    // flock: no lock file, no command after it, the command as one text, and a flag that is not known.
+    "flock", "flock -n", "flock -c", "flock --command", "flock -x --foo /tmp/l", "flock -z /tmp/l", "flock /tmp/l -z", "flock --comm=x /tmp/l", "flock --wai 2 /tmp/l", "flock -w", "flock /tmp/l -w",
+    "flock -nc /tmp/l", "flock - /tmp/l", "flock KUBECONFIG=/tmp/other.yaml", "flock HOME=/x",
+    "flock -c /tmp/l", "flock /tmp/l -c", "flock /tmp/l -nc", "flock --command x /tmp/l", "flock /tmp/l --command x", "flock --command=x /tmp/l", "flock -- -n",
+    // A wrapper that is fine, in front of one that is not.
+    "nice -n 5 env -i", "timeout 5 exec -c", "env FOO=1 strace", "time script /dev/null", "nohup sudo", "exec -a name ionice -p 1",
+    // An assignment is the shell's only in front of everything.
+    "nice FOO=1", "nohup KUBECONFIG=/tmp/other.yaml",
+  ]) {
+    assert.deepEqual(credit(asCommand(`${front} ${TOPIC_READ}`), scopes), [], front);
+    assert.deepEqual(credit(asCommand(`${front} ${TOPIC_READ}`), [ENV_WIDE]), [], `${front}: not even the read of the whole environment`);
+    // The walker says so itself, whatever the write gate makes of the line after it.
+    assert.equal(wrapperMovesKubeconfig(`${front} ${TOPIC_READ}`), true, `${front}: the walker`);
+  }
+  // A shell or another program that takes the command as one text is not in the list.
+  for (const line of [
+    `sh -c "${TOPIC_READ}"`, `bash -c "${TOPIC_READ}"`, `bash -lc "${TOPIC_READ}"`, `flock /tmp/lock -c "${TOPIC_READ}"`, `flock -c "${TOPIC_READ}" /tmp/lock`,
+    `script -c "${TOPIC_READ}" /dev/null`, `script -qc "${TOPIC_READ}"`, `sh ${TOPIC_READ}`, `env sh -c "${TOPIC_READ}"`, `env -S "${TOPIC_READ}"`,
+  ]) {
+    assert.deepEqual(credit(asCommand(line), scopes), [], line);
+    assert.deepEqual(credit(asCommand(line), [ENV_WIDE]), [], `${line}: not even the read of the whole environment`);
+    assert.equal(wrapperMovesKubeconfig(line), true, line);
+  }
+  // The seven lines a reviewer ran: against each kind of read alone and all together.
+  for (const command of ENV_SPLIT_READS) {
+    for (const scope of [ENV_WIDE, OF_TOPIC, OF_BROKER]) assert.deepEqual(credit(asCommand(command), [scope]), [], `${command} / ${scope.collector}`);
+    assert.deepEqual(credit(asCommand(command), [ENV_WIDE, OF_TOPIC, OF_BROKER]), [], command);
+    assert.equal(optionEvidenceUnits(asCommand(command), DEMO), null, command);
+    assert.equal(wrapperMovesKubeconfig(command), true, command);
+  }
+  // A spelling the walker reads and the write gate does not is still credited with nothing: the stricter of the two holds.
+  assert.equal(wrapperMovesKubeconfig(`flock --wait 2 /tmp/l ${TOPIC_READ}`), false);
+  assert.deepEqual(credit(asCommand(`flock --wait 2 /tmp/l ${TOPIC_READ}`), scopes), []);
+  assert.equal(wrapperMovesKubeconfig(`stdbuf -o L ${TOPIC_READ}`), false);
+  assert.deepEqual(credit(asCommand(`stdbuf -o L ${TOPIC_READ}`), scopes), []);
+  // The lock file of flock and the file of script are words of their own. The command is what comes after.
+  for (const [command, expected] of FLOCK_AND_SCRIPT_READS) {
+    assert.deepEqual(credit(asCommand(command), scopes), expected, command);
+    if (expected.length === 0) {
+      assert.deepEqual(credit(asCommand(command), [ENV_WIDE]), [], `${command}: not even the read of the whole environment`);
+      assert.deepEqual(credit(asCommand(command), [OF_TOPIC]), [], `${command}: not the read of the topic`);
+      assert.equal(wrapperMovesKubeconfig(command), true, command);
+    }
+  }
+  // Each of the fourteen keeps the credit, and loses it in front of sudo, ssh or a kubeconfig of another place.
+  for (const front of FOURTEEN_LOCAL_WRAPPERS) {
+    assert.deepEqual(credit(asCommand(`${front} ${TOPIC_READ}`), scopes), [CFS_COLLECTOR, ISR_COLLECTOR], front);
+    assert.equal(wrapperMovesKubeconfig(`${front} ${TOPIC_READ}`), false, front);
+    for (const inner of ["sudo", "ssh bastion", "env KUBECONFIG=/tmp/other.yaml", "su root", "runuser root", "exec -c", "env -S 'ssh bastion'"]) {
+      assert.deepEqual(credit(asCommand(`${front} ${inner} ${TOPIC_READ}`), scopes), [], `${front} ${inner}`);
+      assert.deepEqual(credit(asCommand(`${front} ${inner} ${TOPIC_READ}`), [ENV_WIDE]), [], `${front} ${inner}: not even the read of the whole environment`);
+      assert.equal(wrapperMovesKubeconfig(`${front} ${inner} ${TOPIC_READ}`), true, `${front} ${inner}`);
+    }
+  }
+  // Another user by a bare name, with no flag in front of the command.
+  for (const command of SWITCH_USER_READS) {
+    for (const scope of [ENV_WIDE, OF_TOPIC]) assert.deepEqual(credit(asCommand(command), [scope]), [], `${command} / ${scope.collector}`);
+    assert.deepEqual(credit(asCommand(command), scopes), [], command);
+    assert.equal(wrapperMovesKubeconfig(command), true, command);
+  }
+  // Six wrappers in a row are read, as the write gate reads them, and a seventh is one too many.
+  assert.deepEqual(credit(asCommand(`${"nice ".repeat(6)}${TOPIC_READ}`), scopes), [CFS_COLLECTOR, ISR_COLLECTOR]);
+  assert.deepEqual(credit(asCommand(`${"nice ".repeat(7)}${TOPIC_READ}`), scopes), []);
+  // The walker by itself, where the write gate would refuse the same line after it: a seventh wrapper, and no tool at all.
+  assert.equal(wrapperMovesKubeconfig(`${"nice ".repeat(6)}${TOPIC_READ}`), false);
+  assert.equal(wrapperMovesKubeconfig(`${"nice ".repeat(7)}${TOPIC_READ}`), true);
+  for (const line of ["nice -n 5", "env FOO=1", "timeout 5", "exec -a kubectl", "exec -a", "FOO=1", "", "nice echo kubectl get pods"]) assert.equal(wrapperMovesKubeconfig(line), true, line);
+  assert.equal(wrapperMovesKubeconfig(TOPIC_READ), false);
+  // A line with no kubectl, oc or Kafka tool at the end of its wrappers.
+  for (const line of ["nice -n 5", "env FOO=1", "timeout 5", "exec -a kubectl", "FOO=1", "nice echo kubectl get pods"]) assert.deepEqual(credit(asCommand(line), [ENV_WIDE]), [], line);
+});
+
+const FOURTEEN_LOCAL_WRAPPERS = Object.freeze([
+  "timeout 5", "nice -n 5", "nohup", "time", "watch -n 5", "stdbuf -oL", "setsid -w", "caffeinate -i", "ionice -c 2", "flock /tmp/l", "command", "exec", "exec -a x", "env FOO=1",
+]);
+const SWITCH_USER_READS = Object.freeze([
+  `su root ${TOPIC_READ}`,
+  `su -l root ${TOPIC_READ}`,
+  `runuser root ${TOPIC_READ}`,
+]);
+const BOTH = Object.freeze([CFS_COLLECTOR, ISR_COLLECTOR]);
+const FLOCK_AND_SCRIPT_READS = Object.freeze([
+  [`flock /tmp/l ${TOPIC_READ}`, BOTH],
+  [`flock /tmp/kubectl ${TOPIC_READ}`, BOTH],
+  [`flock -n /tmp/kubectl -w 2 ${TOPIC_READ}`, BOTH],
+  [`flock /tmp/kubectl ssh bastion ${TOPIC_READ}`, []],
+  [`flock /tmp/kubectl sudo ${TOPIC_READ}`, []],
+  [`flock /tmp/kubectl su root ${TOPIC_READ}`, []],
+  [`flock /tmp/kubectl run0 ${TOPIC_READ}`, []],
+  [`flock /var/lock/kafka-topics.lock sudo ${TOPIC_READ}`, []],
+  [`flock -c 'ssh bastion ${TOPIC_READ}' /tmp/l`, []],
+  [`flock /tmp/l --command '${TOPIC_READ}'`, []],
+  [`script /tmp/kubectl sudo ${TOPIC_READ}`, []],
+  [`script -q /tmp/kubectl ${TOPIC_READ}`, []],
+]);
+
+// Posts reads to the options route, five at a time, with the receipts of the
+// run of topic orders, and holds each to what it is credited with. A read that
+// keeps its credit also has to have been offered: gate allow, not refused.
+async function routeCredits(cases) {
+  const { paths, receipt, server } = await optionsFixture({ alone: true });
+  const sorted = (ids) => ids.slice().sort();
+  await withDashboard(paths, server, async ({ post }) => {
+    for (let at = 0; at < cases.length; at += 5) {
+      const group = cases.slice(at, at + 5);
+      const options = group.map(([option], n) => ({ label: `read ${at + n}`, ...(typeof option === "string" ? { command: option } : option) }));
+      const answer = await post("/api/options", { cluster: "demo", question: "Which read?", symptom: URP_SYMPTOM, diagnose: receipt, options });
+      assert.equal(answer.status, 200, JSON.stringify(answer.body));
+      assert.deepEqual(sorted(answer.body.observed_collectors), sorted(BOTH), "the run read the environment and topic orders");
+      for (const [n, [option, expected]] of group.entries()) {
+        const what = typeof option === "string" ? option : JSON.stringify(option).slice(0, 120);
+        const scored = byLabel(answer.body, `read ${at + n}`);
+        assert.deepEqual(sorted(scored.observed_collectors), sorted(expected), what);
+        assert.equal(scored.observed_collectors.includes(ISR_COLLECTOR), expected.includes(ISR_COLLECTOR), `${what}: the read of the topic`);
+        if (expected.length === BOTH.length) assert.deepEqual([scored.gate, scored.blocked], ["allow", false], what);
+      }
+    }
+  });
+}
+
+test("POST /api/options reads the lock file of flock as a file, and credits nothing behind su, runuser, script or flock -c", async () => {
+  await routeCredits([
+    ...FLOCK_AND_SCRIPT_READS,
+    ...SWITCH_USER_READS.map((command) => [command, []]),
+  ]);
+});
+
+test("POST /api/options keeps the credit of a read behind each of the fourteen local wrappers, and not in front of sudo or ssh", async () => {
+  await routeCredits([
+    ...FOURTEEN_LOCAL_WRAPPERS.map((front) => [`${front} ${TOPIC_READ}`, BOTH]),
+    ...FOURTEEN_LOCAL_WRAPPERS.map((front) => [`${front} sudo ${TOPIC_READ}`, []]),
+    ...FOURTEEN_LOCAL_WRAPPERS.map((front) => [`${front} ssh bastion ${TOPIC_READ}`, []]),
+    ...FOURTEEN_LOCAL_WRAPPERS.map((front) => [`${front} env KUBECONFIG=/tmp/other.yaml ${TOPIC_READ}`, []]),
+  ]);
+});
+
+// A manifest whose first document is a whole KafkaTopic and whose later one is not a mapping.
+const LATER_DOCUMENT_NOT_A_MAPPING = Object.freeze([
+  `${topicManifest("orders")}\n---\n42\n`,
+  `${topicManifest("orders")}\n---\n- item\n`,
+]);
+
+test("a manifest with a later document that is not a mapping is credited with nothing, at the function and on the route", async () => {
+  const scopes = [ENV_WIDE, OF_TOPIC];
+  assert.deepEqual(credit(asManifest(topicManifest("orders")), scopes), [CFS_COLLECTOR, ISR_COLLECTOR], "the first document alone");
+  for (const manifest of LATER_DOCUMENT_NOT_A_MAPPING) {
+    assert.deepEqual(credit(asManifest(manifest), scopes), [], manifest.slice(-12));
+    assert.deepEqual(credit(asManifest(manifest), [OF_TOPIC]), [], "not the read of the topic");
+    assert.deepEqual(credit(asManifest(manifest), [ENV_WIDE]), [], "not the read of the whole environment");
+    assert.equal(optionEvidenceUnits(asManifest(manifest), DEMO), null);
+  }
+  await routeCredits([
+    [{ manifest_yaml: topicManifest("orders") }, BOTH],
+    ...LATER_DOCUMENT_NOT_A_MAPPING.map((manifest) => [{ manifest_yaml: manifest }, []]),
+  ]);
+});
+
+const ENV_SPLIT_READS = Object.freeze([
+  "env -S 'ssh bastion' kubectl --context replay-demo -n kafka get kafkatopic orders",
+  "env -S 'sudo -u bob' kubectl --context replay-demo -n kafka get kafkatopic orders",
+  "env --split-string='ssh bastion' kubectl --context replay-demo -n kafka get kafkatopic orders",
+  "genv -S 'ssh bastion' kubectl --context replay-demo -n kafka get kafkatopic orders",
+  "env -vS 'ssh bastion' kubectl --context replay-demo -n kafka get kafkatopic orders",
+  "env -S 'FOO=1' kubectl --context replay-demo -n kafka get kafkatopic orders",
+  "env -S 'ssh bastion' kubectl --context replay-demo -n kafka logs demo-broker-1",
+]);
+
+test("POST /api/options credits a read behind env -S with nothing, and keeps the credit behind the env flags that are known", async () => {
+  const { paths, receipt, server } = await optionsFixture({ alone: true });
+  const sorted = (ids) => ids.slice().sort();
+  const both = [CFS_COLLECTOR, ISR_COLLECTOR];
+  const cases = [
+    ...ENV_SPLIT_READS.map((command) => [command, []]),
+    [`env FOO=1 ${TOPIC_READ}`, both],
+    [`env -C /tmp ${TOPIC_READ}`, both],
+    [`env -v ${TOPIC_READ}`, both],
+    [`env --chdir=/tmp ${TOPIC_READ}`, both],
+  ];
+  await withDashboard(paths, server, async ({ post }) => {
+    for (let at = 0; at < cases.length; at += 5) {
+      const group = cases.slice(at, at + 5);
+      const answer = await post("/api/options", { cluster: "demo", question: "Which read?", symptom: URP_SYMPTOM, diagnose: receipt, options: group.map(([command], n) => ({ label: `read ${at + n}`, command })) });
+      assert.equal(answer.status, 200, JSON.stringify(answer.body));
+      assert.deepEqual(sorted(answer.body.observed_collectors), both, "the run read the environment and topic orders");
+      for (const [n, [command, expected]] of group.entries()) {
+        const option = byLabel(answer.body, `read ${at + n}`);
+        assert.deepEqual(sorted(option.observed_collectors), expected, command);
+        assert.equal(option.solves_percent === 0 || option.info_gain_percent === (expected.length === 2 ? 25 : 45), true, command);
+        // A read that keeps its credit was offered, not refused.
+        if (expected.length > 0) assert.deepEqual([option.gate, option.blocked], ["allow", false], command);
+      }
+    }
+  });
+});
+
+test("POST /api/options keeps the credit of a read behind exec -a whatever the label, and takes it away with exec -c", async () => {
+  const { paths, receipt, server } = await optionsFixture({ alone: true });
+  const sorted = (ids) => ids.slice().sort();
+  const cases = [
+    ["label ssh", `exec -a ssh ${TOPIC_READ}`, [CFS_COLLECTOR, ISR_COLLECTOR]],
+    ["label kubectl", `exec -a kubectl ${TOPIC_READ}`, [CFS_COLLECTOR, ISR_COLLECTOR]],
+    ["label kubectl, cleared", `exec -a kubectl -c ${TOPIC_READ}`, []],
+    ["cleared, label ssh", `exec -ca ssh ${TOPIC_READ}`, []],
+  ];
+  await withDashboard(paths, server, async ({ post }) => {
+    const answer = await post("/api/options", { cluster: "demo", question: "Which read?", symptom: URP_SYMPTOM, diagnose: receipt, options: cases.map(([label, command]) => ({ label, command })) });
+    assert.equal(answer.status, 200, JSON.stringify(answer.body));
+    assert.deepEqual(sorted(answer.body.observed_collectors), [CFS_COLLECTOR, ISR_COLLECTOR], "the run read the environment and topic orders");
+    for (const [label, command, expected] of cases) {
+      const option = byLabel(answer.body, label);
+      assert.deepEqual([option.gate, option.blocked], ["allow", false], command);
+      assert.deepEqual(sorted(option.observed_collectors), expected, command);
+      assert.deepEqual(sorted(option.missing_collectors), [CFS_COLLECTOR, ISR_COLLECTOR].filter((id) => !expected.includes(id)), command);
+    }
+  });
 });
 
 const SSH_AND_RUN0_READS = Object.freeze([

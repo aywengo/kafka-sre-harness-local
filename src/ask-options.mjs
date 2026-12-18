@@ -934,41 +934,243 @@ const ELSEWHERE = new Set([
   "ssh", "autossh", "mosh",
   "xargs", "gxargs", "parallel", "sem", "find", "gfind",
 ]);
-const ENV_CLEARS = new Set(["-i", "-", "--ignore-environment", "-u", "--unset"]);
+const MOVES_KUBECONFIG = /(?:^|[^A-Za-z0-9_])(?:KUBECONFIG|HOME)(?:$|[^A-Za-z0-9_])/;
+const isAssignmentWord = (word) => /^[A-Za-z_][A-Za-z0-9_]*=/.test(word);
+const isToolProgram = (program) => program === "kubectl" || program === "oc" || program === "helm" || program.startsWith("kafka-");
+// How many wrappers may stand in front of one command before it is not read. The write gate reads
+// as many (resolveItems in src/policy.mjs stops past depth 5).
+const MAX_WRAPPERS = 6;
+const STOP = -1;
+
+// Reads the flags of one wrapper from words[from] on, and returns the index of
+// the first word that is not one of them (a "--" is read and ends them), or
+// STOP for a flag that is not in the wrapper's list. known is:
+//   letters  the short flags that take no value, alone or bundled (-sn)
+//   bare     the long flags that take no value, each written in full
+//   value    the flags that take a value, short and long. The value is the next
+//            word, or is attached: -w2, --wait=2
+// A long flag cut short, a lone "-", and a letter that is in neither list stop the reading.
+function ownFlags(words, from, known) {
+  const letters = known.letters ?? "";
+  const bare = known.bare ?? [];
+  const value = known.value ?? [];
+  let i = from;
+  while (i < words.length) {
+    const token = words[i];
+    if (token === "--") return i + 1;
+    if (!token.startsWith("-")) return i;
+    if (token === "-") return STOP;
+    if (token.startsWith("--")) {
+      const equals = token.indexOf("=");
+      if (equals === -1) {
+        if (bare.includes(token)) i += 1;
+        else if (value.includes(token) && i + 1 < words.length) i += 2;
+        else return STOP;
+      } else if (bare.includes(token) || (value.includes(token.slice(0, equals)) && equals < token.length - 1)) {
+        i += 1;
+      } else {
+        return STOP;
+      }
+      continue;
+    }
+    for (let j = 1; j < token.length; j += 1) {
+      if (letters.includes(token[j])) continue;
+      if (!value.includes(`-${token[j]}`)) return STOP;
+      // The value is the rest of this word, or the next word.
+      if (j === token.length - 1) {
+        if (i + 1 >= words.length) return STOP;
+        i += 1;
+      }
+      break;
+    }
+    i += 1;
+  }
+  return i;
+}
+
+// A wrapper that takes only flags of its own in front of the command.
+const flagsOnly = (known) => (words, from) => ownFlags(words, from, known);
+// A wrapper that takes its flags and then one word of its own (a duration, a priority) that has to look like one.
+const flagsThenWord = (known, shape) => (words, from) => {
+  const at = ownFlags(words, from, known);
+  if (at === STOP) return STOP;
+  return shape.test(words[at] ?? "") ? at + 1 : STOP;
+};
+const FLOCK_FLAGS = Object.freeze({
+  letters: "sxunoFeVh",
+  bare: ["--shared", "--exclusive", "--unlock", "--nb", "--nonblock", "--close", "--no-fork", "--version", "--help"],
+  value: ["-w", "--wait", "--timeout", "-E", "--conflict-exit-code"],
+});
+
+// The words of a wrapper that only takes "--" before its command.
+function bareWrapper(words, from) {
+  if (words[from] === "--") return from + 1;
+  return from < words.length && words[from].startsWith("-") ? STOP : from;
+}
+
+// The local wrappers this reader knows. Each takes the words and the index
+// after the wrapper's own name, reads the wrapper's flags and their operands,
+// and returns the index of the word it runs, or STOP when it clears or changes
+// what KUBECONFIG and HOME say, or has a flag this reader does not know.
+const LOCAL_WRAPPERS = {
+  // bash's exec: -l is a login shell, -a LABEL (or -aLABEL) only names argv[0],
+  // and -c, alone or in a bundle, starts the command with an empty environment.
+  exec(words, from) {
+    let i = from;
+    while (i < words.length) {
+      const token = words[i];
+      if (token === "--") return i + 1;
+      if (!token.startsWith("-") || token === "-") break;
+      if (token.startsWith("--")) return STOP;
+      for (let j = 1; j < token.length; j += 1) {
+        const letter = token[j];
+        if (letter === "l") continue;
+        if (letter !== "a") return STOP;
+        // The label is the rest of this word, or the next word. It is a name and is not read as a program.
+        if (j === token.length - 1) {
+          if (i + 1 >= words.length) return STOP;
+          i += 1;
+        }
+        break;
+      }
+      i += 1;
+    }
+    return i;
+  },
+  // env takes only what is listed here: NAME=VALUE, --, -v, -C DIR (or -CDIR),
+  // --chdir DIR and --chdir=DIR. Everything else is not read: -, -i and -u, which
+  // change the environment, -S and --split-string, whose value is a command line
+  // of its own (env -S 'ssh bastion' kubectl ...), a long flag cut short as GNU
+  // getopt allows (--split=, --uns=, --ign=), and any flag not known here.
+  env(words, from) {
+    let i = from;
+    while (i < words.length) {
+      const token = words[i];
+      if (token === "--") return i + 1;
+      if (isAssignmentWord(token)) {
+        if (MOVES_KUBECONFIG.test(token)) return STOP;
+        i += 1;
+        continue;
+      }
+      if (!token.startsWith("-")) break;
+      if (token === "--chdir") {
+        // The folder is a name, but one that spells KUBECONFIG= or HOME= is not taken on trust.
+        if (i + 1 >= words.length || MOVES_KUBECONFIG.test(words[i + 1])) return STOP;
+        i += 2;
+        continue;
+      }
+      if (token.startsWith("--")) {
+        if (!/^--chdir=./.test(token) || MOVES_KUBECONFIG.test(token)) return STOP;
+        i += 1;
+        continue;
+      }
+      if (token === "-") return STOP;
+      for (let j = 1; j < token.length; j += 1) {
+        const letter = token[j];
+        if (letter === "v") continue;
+        if (letter !== "C") return STOP;
+        // The folder is the rest of this word, or the next word.
+        let folder = token.slice(j + 1);
+        if (folder === "") {
+          if (i + 1 >= words.length) return STOP;
+          i += 1;
+          folder = words[i];
+        }
+        if (MOVES_KUBECONFIG.test(folder)) return STOP;
+        break;
+      }
+      i += 1;
+    }
+    return i;
+  },
+  nice(words, from) {
+    let i = from;
+    while (i < words.length) {
+      const token = words[i];
+      if (token === "--") return i + 1;
+      if (!token.startsWith("-")) break;
+      if (token === "-n" || token === "--adjustment") {
+        if (!/^[+-]?\d+$/.test(words[i + 1] ?? "")) return STOP;
+        i += 2;
+      } else if (/^-(?:n[+-]?)?\d+$/.test(token) || /^--adjustment=[+-]?\d+$/.test(token)) {
+        i += 1;
+      } else {
+        return STOP;
+      }
+    }
+    return i;
+  },
+  // The duration is not optional.
+  timeout: flagsThenWord({ letters: "v", bare: ["--preserve-status", "--foreground", "--verbose"], value: ["-s", "--signal", "-k", "--kill-after"] }, /^\d+(?:\.\d+)?[smhd]?$/),
+  // -p, -P and -u are about a process that is already running, and are not in the list.
+  ionice: flagsOnly({ letters: "t", bare: ["--ignore"], value: ["-c", "--class", "-n", "--classdata"] }),
+  taskset(words, from) {
+    const token = words[from] ?? "";
+    if (token === "-c" || token === "--cpu-list") return /^\d+(?:[-,:]\d+)*$/.test(words[from + 1] ?? "") ? from + 2 : STOP;
+    return /^(?:0x)?[0-9a-fA-F]+$/.test(token) ? from + 1 : STOP;
+  },
+  // A policy and then the priority. -p is about a process that is already running.
+  chrt: flagsThenWord({ letters: "bforiR", bare: ["--batch", "--fifo", "--other", "--rr", "--idle", "--reset-on-fork"] }, /^\d+$/),
+  time: flagsOnly({ letters: "p", bare: ["--portability"] }),
+  watch: flagsOnly({
+    letters: "dtpcbe",
+    bare: ["--differences", "--differences=cumulative", "--no-title", "--precise", "--color", "--beep", "--errexit"],
+    value: ["-n", "--interval"],
+  }),
+  stdbuf: flagsOnly({ value: ["-i", "--input", "-o", "--output", "-e", "--error"] }),
+  setsid: flagsOnly({ letters: "wfc", bare: ["--wait", "--fork", "--ctty"] }),
+  caffeinate: flagsOnly({ letters: "dimsu", value: ["-w", "-t"] }),
+  // flock [flags] FILE [flags] command. The lock file (or the number of an open
+  // file) is one word of flock's own, whatever it is called: /tmp/kubectl is a
+  // file here, and the command is what comes after it. -c and --command take the
+  // command as one text, and are not in the list.
+  flock(words, from) {
+    let at = ownFlags(words, from, FLOCK_FLAGS);
+    if (at === STOP || at >= words.length || words[at].startsWith("-") || MOVES_KUBECONFIG.test(words[at])) return STOP;
+    at = ownFlags(words, at + 1, FLOCK_FLAGS);
+    return at === STOP || at >= words.length ? STOP : at;
+  },
+  nohup: bareWrapper,
+  // command -p changes the PATH, and -v and -V run nothing.
+  command: bareWrapper,
+};
+LOCAL_WRAPPERS.genv = LOCAL_WRAPPERS.env;
+Object.freeze(LOCAL_WRAPPERS);
 
 // True when what stands in front of the command may point it at another
-// cluster: a word that sets or unsets KUBECONFIG or HOME (KUBECONFIG=...,
-// env -u KUBECONFIG, env --unset=KUBECONFIG), env -i, which empties the
-// environment, as exec -c does, sudo, run0 or another change of user, which
-// changes the home folder and with it the default kubeconfig, ssh, which runs
-// it on another host, and xargs, parallel or find, which run it with words of
-// their own. The context such a command names is then not known to be the one
-// of this environment.
-function wrapperMovesKubeconfig(command) {
+// cluster, or cannot be read. The line is walked from the left, one wrapper at
+// a time, and every flag and operand of a wrapper is read as that wrapper's own,
+// so the label of exec -a is never taken for a program and a flag after it is
+// never missed. It may point elsewhere when a word sets KUBECONFIG or HOME,
+// env unsets a variable or empties the environment (-u, --unset, -i, -), as
+// exec -c does, sudo, run0 or another change of user changes the home folder
+// and with it the default kubeconfig, ssh runs it on another host, or xargs,
+// parallel or find run it with words of their own. A wrapper this reader does
+// not know, a flag of a wrapper it does not know, and a line with no kubectl,
+// oc, helm or Kafka tool at the end of its wrappers are not read either.
+export function wrapperMovesKubeconfig(command) {
   let words = [];
   try {
     words = tokenize(command).map(String);
   } catch {
     return true;
   }
-  // A word with `=` in it is an assignment or a flag with its value, never the program,
-  // whatever its value ends in (X=/usr/bin/kubectl).
-  const at = words.findIndex((word) => {
-    if (word.includes("=")) return false;
-    const program = programOf(word);
-    return program === "kubectl" || program === "oc" || program === "helm" || program.startsWith("kafka-");
-  });
-  if (at === -1) return true;
-  let afterExec = false;
-  for (const word of words.slice(0, at)) {
-    if (ELSEWHERE.has(programOf(word))) return true;
-    // exec -c and exec --clear start the command with an empty environment.
-    if (afterExec && (word === "--clear" || /^-[A-Za-z]*c/.test(word))) return true;
-    if (programOf(word) === "exec") afterExec = true;
-    if (ENV_CLEARS.has(word) || word.startsWith("--unset=") || /^-[A-Za-z]*[iu]/.test(word)) return true;
-    if (/(?:^|[^A-Za-z0-9_])(?:KUBECONFIG|HOME)(?:$|[^A-Za-z0-9_])/.test(word)) return true;
+  let i = 0;
+  // What a shell sets for the one command: NAME=VALUE words in front of it.
+  while (i < words.length && isAssignmentWord(words[i])) {
+    if (MOVES_KUBECONFIG.test(words[i])) return true;
+    i += 1;
   }
-  return false;
+  for (let depth = 0; depth <= MAX_WRAPPERS && i < words.length; depth += 1) {
+    const program = programOf(words[i]);
+    if (isToolProgram(program)) return false;
+    // A local wrapper is known by its own name alone, in any folder: nice.sh and env.exe are other programs.
+    const local = words[i].split(/[/\\]/).pop();
+    if (ELSEWHERE.has(program) || !Object.hasOwn(LOCAL_WRAPPERS, local)) return true;
+    i = LOCAL_WRAPPERS[local](words, i + 1);
+    if (i === STOP) return true;
+  }
+  return true;
 }
 
 // One unit for each kubectl, oc or Kafka tool command a command line runs, or
