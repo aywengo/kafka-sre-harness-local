@@ -1939,13 +1939,50 @@ export async function readDigests(dir) {
   }
 }
 
-export async function writeDigest(dir, environment, { text, sourceHash, model = "", now = new Date() }) {
+// The option-eval calibration a dream keeps beside a digest: whole numbers under fixed
+// names for the three backends and their total, and nothing else. Anything that does not
+// fit is left out, so a hand-edited or older file cannot carry text through. null when
+// there is nothing to keep.
+const CALIBRATION_BACKENDS = ["deterministic", "local-logprobs", "jev"];
+const CALIBRATION_COUNTS = ["evaluations", "totalOptions", "selectable", "blocked"];
+const CALIBRATION_OUTCOMES = ["matched", "unknown", "ruledOut", "resolved", "highSolvesMatched", "overconfident"];
+const CALIBRATION_CLAMPS = ["blocked", "decFence", "incFence", "subsequentGateRefusals"];
+const MAX_CALIBRATION_COUNT = 1_000_000;
+
+function calibrationBucket(value) {
+  const input = value && typeof value === "object" && !Array.isArray(value) ? value : {};
+  const count = (found) => (Number.isInteger(found) && found >= 0 ? Math.min(found, MAX_CALIBRATION_COUNT) : 0);
+  const counts = (holder, names) => {
+    const from = holder && typeof holder === "object" && !Array.isArray(holder) ? holder : {};
+    return Object.fromEntries(names.map((name) => [name, count(from[name])]));
+  };
+  const outcomes = counts(input.outcomes, CALIBRATION_OUTCOMES);
+  const rate = input.outcomes?.overconfidentRate;
+  outcomes.overconfidentRate = typeof rate === "number" && rate >= 0 && rate <= 1 ? Number(rate.toFixed(4)) : null;
+  return { ...counts(input, CALIBRATION_COUNTS), outcomes, clamps: counts(input.clamps, CALIBRATION_CLAMPS) };
+}
+
+export function digestOptionCalibration(value) {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return null;
+  const totals = calibrationBucket(value.totals);
+  if (totals.evaluations === 0) return null;
+  const backends = {};
+  for (const name of CALIBRATION_BACKENDS) backends[name] = calibrationBucket(value.backends?.[name]);
+  return { backends, totals };
+}
+
+// optionCalibration: what a dream counted, kept beside the text. A caller that passes none
+// (a brief written from the dashboard) leaves the counts of the last dream in place, and
+// null takes them away.
+export async function writeDigest(dir, environment, { text, sourceHash, model = "", now = new Date(), optionCalibration } = {}) {
   const clean = tidyBriefText(scrubText(text)).slice(0, 1500);
   if (!clean) throw new Error("A digest needs text.");
   if (!environment || typeof environment !== "string") throw new Error("A digest is for one environment.");
   return withMemoryLock(dir, "memory:digest", async () => {
     const digests = await readDigests(dir);
     const entry = { at: now.toISOString(), text: clean, sourceHash, model: String(model).slice(0, 80) };
+    const calibration = digestOptionCalibration(optionCalibration === undefined ? digests[environment]?.optionCalibration : optionCalibration);
+    if (calibration) entry.optionCalibration = calibration;
     digests[environment] = entry;
     await atomicWrite(memoryPaths(dir).digests, `${JSON.stringify(digests, null, 2)}\n`);
     return entry;

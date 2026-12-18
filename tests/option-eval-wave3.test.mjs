@@ -790,8 +790,9 @@ test("Pi records an option block as shown, or as selected with the chosen option
     assert.equal(card.includes(PROSE), false);
     let rows = await optionEvalRows(memory);
     assert.deepEqual([rows.traces.length, rows.actions.length], [1, 1]);
-    // Not chosen: the numbers of the first option that can be chosen, the read.
-    assert.deepEqual(rows.actions[0].option_eval, { backend: "deterministic", option_count: 3, selectable_count: 2, risk_pct: 0, solves_pct: rows.actions[0].option_eval.solves_pct, epistemic_cap_pct: rows.actions[0].option_eval.epistemic_cap_pct, operator: "shown" });
+    // Not chosen: the numbers of the first option that can be chosen, the read. One of the three
+    // options is fenced by the decision, and since Wave 4 the row counts that fence and names its id.
+    assert.deepEqual(rows.actions[0].option_eval, { backend: "deterministic", option_count: 3, selectable_count: 2, risk_pct: 0, solves_pct: rows.actions[0].option_eval.solves_pct, epistemic_cap_pct: rows.actions[0].option_eval.epistemic_cap_pct, operator: "shown", dec_fence_count: 1, decision_ids: [fence.id] });
     assert.deepEqual([rows.traces[0].outcome, rows.traces[0].environment, rows.traces[0].source], ["shown", "lab", "pi"]);
 
     // The operator picks the fenced delete in the menu.
@@ -868,7 +869,8 @@ test("the Claude Code hook shows a fence in its question and records the score a
     assert.equal(answer.permissionDecisionReason.includes(PROSE), false);
     let rows = await optionEvalRows(memory);
     assert.deepEqual([rows.traces.length, rows.actions.length], [1, 1]);
-    assert.deepEqual(rows.actions[0].option_eval, { backend: "deterministic", option_count: 1, selectable_count: 1, risk_pct: 65, solves_pct: rows.actions[0].option_eval.solves_pct, epistemic_cap_pct: 15, operator: "shown" });
+    // Since Wave 4 the row also counts the fence that held the option and names the decision's id.
+    assert.deepEqual(rows.actions[0].option_eval, { backend: "deterministic", option_count: 1, selectable_count: 1, risk_pct: 65, solves_pct: rows.actions[0].option_eval.solves_pct, epistemic_cap_pct: 15, operator: "shown", dec_fence_count: 1, decision_ids: [fence.id] });
     assert.deepEqual([rows.traces[0].source, rows.traces[0].session_id, rows.traces[0].environment, rows.traces[0].gate_action, rows.traces[0].outcome], ["claude-code", "hook-session-1", "lab", "ask", "shown"]);
     assert.equal(JSON.stringify(rows).includes("lab-broker-0"), false);
 

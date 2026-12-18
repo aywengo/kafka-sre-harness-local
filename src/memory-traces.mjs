@@ -21,12 +21,16 @@ export const TRACE_KINDS = Object.freeze([
 ]);
 // What an option-eval row may say about the score an operator was shown: which backend, how
 // many options, and the numbers of the one that was chosen or ranked first. Numbers and fixed
-// words only, so a row holds no text an option or a model wrote.
+// words, and no label or driver. A caller that hands over the structured options may add
+// `candidates`: for each option a short canonical key of what was proposed, where it pointed
+// and its numbers, each checked and left alone by the scrubber, so `memory dream` can tell
+// later which score led to which outcome.
 export const OPTION_EVAL_BACKENDS = Object.freeze(["deterministic", "local-logprobs", "jev"]);
 export const OPTION_EVAL_OPERATORS = Object.freeze(["approved", "rejected", "selected", "not-asked", "shown"]);
 const OPTION_EVAL_COUNTS = Object.freeze(["option_count", "selectable_count"]);
 const OPTION_EVAL_PERCENTS = Object.freeze(["risk_pct", "solves_pct", "epistemic_cap_pct"]);
-const MAX_OPTION_EVAL_COUNT = 32;
+const OPTION_EVAL_CLAMP_COUNTS = Object.freeze(["dec_fence_count", "inc_fence_count"]);
+export const MAX_OPTION_EVAL_COUNT = 32;
 const GATE_ACTIONS = new Set(["allow", "ask", "deny", "redirect", "block"]);
 const VERDICTS = new Set(["pass", "repair", "block", "escalate", "none"]);
 
@@ -109,18 +113,106 @@ function pick(value, pattern) {
   return typeof value === "string" && pattern.test(value) ? value : "";
 }
 
+// One own field of a plain object or one index of an array, from its descriptor: no getter
+// is called. strict also refuses a field that is not enumerable.
+function ownField(holder, name, strict = false) {
+  const d = Object.getOwnPropertyDescriptor(holder, name);
+  if (!d) return { given: false };
+  if (d.get !== undefined || d.set !== undefined || !Object.hasOwn(d, "value")) return { given: true, bad: true };
+  if (strict && d.enumerable !== true) return { given: true, bad: true };
+  return d.value === undefined ? { given: false } : { given: true, value: d.value };
+}
+
+function plainObject(value) {
+  if (value === null || typeof value !== "object" || Array.isArray(value)) return false;
+  const proto = Object.getPrototypeOf(value);
+  return proto === Object.prototype || proto === null;
+}
+
+// The items of an array, each read from its descriptor, or null: not an array, too short,
+// too long, a hole, or an index that is an accessor.
+function ownItems(value, min, max) {
+  if (!Array.isArray(value)) return null;
+  const length = Object.getOwnPropertyDescriptor(value, "length")?.value;
+  if (!Number.isInteger(length) || length < min || length > max) return null;
+  const items = [];
+  for (let index = 0; index < length; index += 1) {
+    const found = ownField(value, String(index), true);
+    if (!found.given || found.bad) return null;
+    items.push(found.value);
+  }
+  return items;
+}
+
+const OPTION_EVAL_DECISION_ID = /^DEC-\d{4}-\d{3,}$/;
+const OPTION_EVAL_TARGET_PART = /^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$/;
+const OPTION_EVAL_TARGET_KEYS = Object.freeze(["kind", "namespace", "resource"]);
+const OPTION_EVAL_FLAGS = Object.freeze(["is_diagnostic", "dec_fenced", "inc_fenced"]);
+const MAX_OPTION_EVAL_DECISIONS = 8;
+const MAX_OPTION_EVAL_HYPOTHESIS = 160;
+// Control characters and the line and paragraph separators: a hypothesis is one line.
+const NOT_ONE_LINE = /[\u0000-\u001f\u007f-\u009f\u2028\u2029]/;
+
+function decisionIdList(value, min) {
+  const items = ownItems(value, min, MAX_OPTION_EVAL_DECISIONS);
+  if (!items || items.some((item) => typeof item !== "string" || !OPTION_EVAL_DECISION_ID.test(item))) return null;
+  return items;
+}
+
+// One scored option of an option-eval row, checked, or null: the canonical key of what was
+// proposed (never a label or a driver), where it pointed, its two numbers and whether it was refused.
+function optionEvalCandidate(value) {
+  if (!plainObject(value)) return null;
+  const read = (name) => ownField(value, name, true);
+  const out = {};
+  const hypothesis = read("hypothesis");
+  if (!hypothesis.given || hypothesis.bad || typeof hypothesis.value !== "string") return null;
+  const text = hypothesis.value;
+  if (text.length < 1 || text.length > MAX_OPTION_EVAL_HYPOTHESIS || text !== text.trim() || NOT_ONE_LINE.test(text) || scrubText(text) !== text) return null;
+  out.hypothesis = text;
+  const target = read("target");
+  if (target.given) {
+    if (target.bad || !plainObject(target.value)) return null;
+    const kept = {};
+    for (const key of OPTION_EVAL_TARGET_KEYS) {
+      const part = ownField(target.value, key, true);
+      if (!part.given) continue;
+      if (part.bad || typeof part.value !== "string" || !OPTION_EVAL_TARGET_PART.test(part.value) || scrubText(part.value) !== part.value) return null;
+      kept[key] = part.value;
+    }
+    if (Object.keys(kept).length > 0) out.target = kept;
+  }
+  for (const name of ["risk_pct", "solves_pct"]) {
+    const found = read(name);
+    if (!found.given || found.bad || !Number.isInteger(found.value) || found.value < 0 || found.value > 100) return null;
+    out[name] = found.value;
+  }
+  const blocked = read("blocked");
+  if (!blocked.given || blocked.bad || typeof blocked.value !== "boolean") return null;
+  out.blocked = blocked.value;
+  for (const name of OPTION_EVAL_FLAGS) {
+    const found = read(name);
+    if (!found.given) continue;
+    if (found.bad || typeof found.value !== "boolean") return null;
+    out[name] = found.value;
+  }
+  const decisions = read("decision_ids");
+  if (decisions.given) {
+    const ids = decisions.bad ? null : decisionIdList(decisions.value, 0);
+    if (!ids) return null;
+    if (ids.length > 0) out.decision_ids = ids;
+  }
+  return out;
+}
+
 // The option_eval summary of an option-eval row, checked, or null. Each field is optional. A
-// field that is given and is not a whole number in its range, or one of the fixed words,
-// drops the whole summary: half a score is not kept. A field that is not listed is ignored.
-// Every field is read once, from its descriptor, so no getter is called.
+// field that is given and is not a whole number in its range, one of the fixed words, a list
+// of decision ids or a list of checked candidates drops the whole summary: half a score is not
+// kept. A field that is not listed is ignored. Every field and every list item is read once,
+// from its descriptor, so no getter is called.
 export function optionEvalSummary(value) {
   if (value === null || typeof value !== "object" || Array.isArray(value)) return null;
-  const read = (name) => {
-    const d = Object.getOwnPropertyDescriptor(value, name);
-    if (!d) return { given: false };
-    if (d.get !== undefined || d.set !== undefined || !Object.hasOwn(d, "value")) return { given: true, bad: true };
-    return d.value === undefined ? { given: false } : { given: true, value: d.value };
-  };
+  const read = (name) => ownField(value, name);
   const whole = (found, max) => Number.isInteger(found.value) && found.value >= 0 && found.value <= max;
   const out = {};
   const backend = read("backend");
@@ -140,6 +232,31 @@ export function optionEvalSummary(value) {
   if (operator.given) {
     if (operator.bad || !OPTION_EVAL_OPERATORS.includes(operator.value)) return null;
     out.operator = operator.value;
+  }
+  // How many options a decision in force, or a past incident, held back.
+  for (const name of OPTION_EVAL_CLAMP_COUNTS) {
+    const found = ownField(value, name, true);
+    if (!found.given) continue;
+    if (found.bad || !whole(found, MAX_OPTION_EVAL_COUNT)) return null;
+    out[name] = found.value;
+  }
+  const decisions = ownField(value, "decision_ids", true);
+  if (decisions.given) {
+    const ids = decisions.bad ? null : decisionIdList(decisions.value, 1);
+    if (!ids) return null;
+    out.decision_ids = ids;
+  }
+  const candidates = ownField(value, "candidates", true);
+  if (candidates.given) {
+    const items = candidates.bad ? null : ownItems(candidates.value, 1, MAX_OPTION_EVAL_COUNT);
+    if (!items) return null;
+    const kept = [];
+    for (const item of items) {
+      const candidate = optionEvalCandidate(item);
+      if (!candidate) return null;
+      kept.push(candidate);
+    }
+    out.candidates = kept;
   }
   return Object.keys(out).length > 0 ? out : null;
 }

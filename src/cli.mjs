@@ -852,6 +852,26 @@ function dreamPrint(flags, value, text) {
   process.stdout.write(flags.json === true ? `${JSON.stringify(value, null, 2)}\n` : `${text}\n`);
 }
 
+// `memory dream apply <id>` and `memory accept <drm_id>`: one pending dream item, checked
+// again by the loopback verifier and then written under the memory lock.
+async function applyDream(flags, dir, id, now) {
+  requireBare(flags, "json");
+  const text = (name) => (flags[name] === undefined ? "" : flagText(flags, name));
+  const item = await applyDreamItem(dir, id, {
+    now,
+    ...dreamVerifierOptions(),
+    rootCause: text("root-cause"),
+    topic: text("topic"),
+    title: text("title"),
+    decision: text("decision"),
+    because: text("because"),
+    status: text("status"),
+    revisitBy: flags["revisit-by"] === undefined ? undefined : flagText(flags, "revisit-by"),
+    by: text("by"),
+  });
+  dreamPrint(flags, item, `${item.id} applied: ${item.kind} [${item.environment}] ${JSON.stringify(item.result)}`);
+}
+
 async function runMemoryDream(flags, positionals) {
   requireBare(flags, "json");
   requireBare(flags, "no-llm");
@@ -877,17 +897,7 @@ async function runMemoryDream(flags, positionals) {
     return;
   }
   if (action === "apply") {
-    const item = await applyDreamItem(dir, positionals[2], {
-      now,
-      ...dreamVerifierOptions(),
-      rootCause: flags["root-cause"] === undefined ? "" : flagText(flags, "root-cause"),
-      decision: flags.decision === undefined ? "" : flagText(flags, "decision"),
-      because: flags.because === undefined ? "" : flagText(flags, "because"),
-      status: flags.status === undefined ? "" : flagText(flags, "status"),
-      revisitBy: flags["revisit-by"] === undefined ? undefined : flagText(flags, "revisit-by"),
-      by: flags.by === undefined ? "" : flagText(flags, "by"),
-    });
-    dreamPrint(flags, item, `${item.id} applied: ${item.kind} [${item.environment}] ${JSON.stringify(item.result)}`);
+    await applyDream(flags, dir, positionals[2], now);
     return;
   }
   if (action === "dismiss") {
@@ -1182,7 +1192,10 @@ async function main() {
                       and stages everything else in memory/dream-inbox.jsonl; it reads no cluster and applies nothing
   memory dream [archive|review|apply|dismiss] ...
                       archive [--older-than-days 90] [--json]; review [--env <env>] [--status pending|quarantined|applied|dismissed|all] [--unframed] [--json];
-                      apply <id> [--root-cause "..."] [--decision "..."] [--because "..."] [--json]; dismiss <id> [--reason "..."] [--json]
+                      apply <id> [--root-cause "..."] [--decision "..."] [--because "..."] [--topic t] [--title "..."] [--json]; dismiss <id> [--reason "..."] [--json]
+                      a decision-alternatives item adds an option that was scored high and later ruled out to a decision's rejected alternatives;
+                      one that names no decision records a new one and needs --decision and --because
+  memory accept <id> [--force]   accept a skill proposal; a drm_ id applies that dream item, as memory dream apply <id> does, with the same flags
   memory decisions [--env <env>] [--status active|overdue|all] [--resource <name>] [--json]
   memory incident record --id <inc_id> --env <env> --root-cause "..." [--cluster name]
                       [--started-at ISO] [--resolved-at ISO] [--finding-key k] [--resource name]
@@ -1514,6 +1527,11 @@ Real routes stay in config/clusters.json and config/schedules.json.
     if (sub === "accept") {
       const id = positionals[1];
       if (!id) throw new Error("memory accept needs a proposal id.");
+      // A dream item is accepted the way `memory dream apply` applies it. Any other id is a proposal.
+      if (/^drm_/.test(id)) {
+        await applyDream(flags, dir, id, when);
+        return;
+      }
       const result = await acceptProposal(dir, id, {
         now: when,
         repoRoot: path.resolve("."),

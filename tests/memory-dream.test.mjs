@@ -17,10 +17,13 @@ import { acquireLoopLock } from "../src/lock.mjs";
 import {
   applyDreamItem,
   archiveColdMemory,
+  calibrateOptionEvals,
   collectDreamSources,
   dismissDreamItem,
+  DREAM_KINDS,
   enforceCitationLock,
   formatDreamInbox,
+  formatDreamResult,
   frameDreamInbox,
   gateDreamText,
   loadDreamConfig,
@@ -43,6 +46,7 @@ import {
   UNTRUSTED_MEMORY_BEGIN,
   UNTRUSTED_MEMORY_END,
 } from "../src/memory.mjs";
+import { recordOptionEval } from "../src/option-eval-trace.mjs";
 import { topic } from "./gitops-fixture.mjs";
 import { startPinnedVerifier } from "./pinned-verifier.mjs";
 import { startFixture } from "./verifier-fixture.mjs";
@@ -1438,4 +1442,40 @@ test("a dream digest stands in for the open notes in the brief only when it hold
   const next = await buildMemoryBrief(dir, { env: "prod", now: NOW });
   assert.match(next, /Every environment rotates certificates in March\./);
   assert.match(next, /Prod brokers are pinned to zone a\./);
+});
+
+// #97. The whole of it is in tests/option-eval-wave4.test.mjs. Here: what a dream says about scores when
+// there are none, and that a score with no per-option record is counted once and never given an outcome.
+test("a dream counts the scores that were shown: none is said plainly, and a row with no candidates stays unknown", async () => {
+  assert.deepEqual([...DREAM_KINDS], ["note-merge", "note-retire", "decision-supersede", "incident-episode", "skill-proposal", "decision-alternatives"]);
+  const dir = path.join(await temp(), "memory");
+  await mkdir(dir, { recursive: true });
+  await recordIncident(dir, { id: "inc_prod.score-01", at: "2026-12-08T10:00:00.000Z", environment: "prod", root_cause: "A full disk on broker 2.", resources: ["Pod/prod-broker-2"], ruled_out: ["kubectl delete pod prod-broker-2 -n kafka"], resolved_at: "2026-12-08T12:00:00.000Z" });
+  const quiet = await runDreamConsolidation(dir, { env: "prod", now: NOW, noLlm: true, ...DOWN });
+  assert.deepEqual([quiet.optionCalibration.evaluations, quiet.optionCalibration.totals.totalOptions, Object.keys(quiet.optionCalibration.backends)], [0, 0, ["deterministic", "local-logprobs", "jev"]]);
+  assert.match(formatDreamResult(quiet), /\n  hindsight: 0 ruled out, 0 checks held\n  option-eval: no scored options in this window\n  digest: /);
+  assert.deepEqual(Object.keys((await readDigests(dir)).prod), ["at", "text", "sourceHash", "model"], "no counts are kept when no score was shown");
+  // A result from before the counts existed still prints.
+  const { optionCalibration: _none, ...older } = quiet;
+  assert.equal(formatDreamResult(older).includes("option-eval"), false);
+
+  // One score, as the surfaces write it today: a trace line and an action row with numbers and no candidates.
+  const summary = { backend: "deterministic", option_count: 2, selectable_count: 1, risk_pct: 45, solves_pct: 90, epistemic_cap_pct: 90, operator: "shown" };
+  await recordOptionEval({ actionDir: dir, traceDir: dir, source: "cli", sessionId: "cli-2026-12-09", environment: "prod", incidentId: "inc_prod.score-01", correlationId: CORRELATION, gateAction: "ask", optionEval: summary, now: day("2026-12-09T10:00:00Z") });
+  const scored = await runDreamConsolidation(dir, { env: "prod", now: NOW, noLlm: true, ...DOWN });
+  assert.deepEqual([scored.sources.traces, scored.sources.actions], [1, 1]);
+  assert.deepEqual([scored.optionCalibration.evaluations, scored.optionCalibration.duplicatesDropped], [1, 1], "the pair is one evaluation");
+  assert.deepEqual(scored.optionCalibration.backends.deterministic, {
+    evaluations: 1, totalOptions: 2, selectable: 1, blocked: 1,
+    outcomes: { matched: 0, unknown: 2, ruledOut: 0, resolved: 0, highSolvesMatched: 0, overconfident: 0, overconfidentRate: null },
+    clamps: { blocked: 1, decFence: 0, incFence: 0, subsequentGateRefusals: 0 },
+  });
+  assert.deepEqual(scored.optionCalibration.incidents, { "inc_prod.score-01": { matched: 0, unknown: 2, ruledOut: 0, resolved: 0, overconfident: 0 } });
+  assert.deepEqual([scored.hindsight, scored.inbox], [{ ruledOut: 0, verified: 0, auditPasses: 0, auditRefusals: 0 }, { staged: 0, quarantined: 0, dropped: 0, kept: 0 }]);
+  assert.match(formatDreamResult(scored), /\n  option-eval: 1 evaluations, 2 options, 0 matched \(0 ruled out, 0 resolved\), 2 unknown, 0 of 0 high-Solves overconfident \(n\/a\); deterministic 2 options \(0 matched, 2 unknown, 0 overconfident\); /);
+  // No outcome matched, so the digest says nothing new about the episode. The counts are kept beside it.
+  const digest = (await readDigests(dir)).prod;
+  assert.equal(digest.text, "[inc_prod.score-01] Past incident, recorded cause: A full disk on broker 2.");
+  assert.deepEqual(digest.optionCalibration.totals, scored.optionCalibration.totals);
+  assert.deepEqual(calibrateOptionEvals(await collectDreamSources(dir, { env: "stg", since: day("2026-12-01T00:00:00Z"), now: NOW })).evaluations, 0, "another environment's dream counts none of it");
 });

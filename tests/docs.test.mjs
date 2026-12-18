@@ -271,6 +271,25 @@ test("memory architecture links resolve, and a code span that names a module or 
   }
 });
 
+test("the pages say what a dream does with option scores, and the help says a drm_ id is accepted as a dream item (#97)", async () => {
+  const read = (name) => readFile(path.join(root, "docs", name), "utf8");
+  const memory = await read("memory-architecture.md");
+  for (const word of ["#### Option scores in hindsight", "`decision-alternatives`", "`calibrateOptionEvals`", "`candidates`", "`dec_fence_count`", "`subsequentGateRefusals`", "`overconfidentRate`", "`optionCalibration`", "**Option-eval calibration**", "`memory accept <id>` with a `drm_` id"]) {
+    assert.equal(memory.includes(word), true, `memory-architecture.md names ${word}`);
+  }
+  assert.match(memory, /`broker-2` never matches an episode about `broker-0`/);
+  assert.match(memory, /A refusal is a clamp and not an outcome\./);
+  assert.match(await read("architecture.md"), /`calibrateOptionEvals`/);
+  const verifier = await read("verifier.md");
+  assert.match(verifier, /\(memory-architecture\.md#option-scores-in-hindsight\)/);
+  assert.match(verifier, /`decision-alternatives` candidate/);
+  assert.deepEqual(await brokenLinks(path.join(root, "docs", "verifier.md")), []);
+  const help = spawnSync(process.execPath, ["src/cli.mjs", "help"], { cwd: root, encoding: "utf8" });
+  assert.equal(help.status, 0);
+  assert.match(help.stdout, /memory accept <id> \[--force\] {3}accept a skill proposal; a drm_ id applies that dream item/);
+  assert.match(help.stdout, /a decision-alternatives item adds an option that was scored high and later ruled out/);
+});
+
 // The symptom ids of the pinned kafka-sre-ontology 0.4.0, from operational/causal.yaml at
 // 97b7c5fec8ea7598efd30608c633089a6e914057. The pinned verifier passes no other id, so a
 // command copied from a page has to name one of these. Move the list when the pin moves.

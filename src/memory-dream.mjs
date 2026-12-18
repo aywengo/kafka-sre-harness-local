@@ -13,6 +13,10 @@
 //
 // An unattended run never writes decisions.jsonl, incidents/, skills/, runbooks/ or config/, and
 // it changes agent.md only through the Stage 1 archive.
+//
+// Stage 2 also judges the scores that were shown (option-eval rows) against the confirmed
+// episodes: counts for each backend go into the run's result and beside the digest, and a
+// high score that an episode ruled out is staged as a decision-alternatives candidate.
 
 import { createHash, randomUUID } from "node:crypto";
 import { access, mkdir, readdir, readFile, rename, unlink, writeFile } from "node:fs/promises";
@@ -22,6 +26,7 @@ import { listIncidents, recordIncident } from "./incidents-memory.mjs";
 import { isLocalModelUrl, summarize } from "./llm.mjs";
 import { acquireLoopLock, LoopBusyError, readLoopLock } from "./lock.mjs";
 import {
+  appendDecision,
   appendNoteEvent,
   digestSourceHash,
   DRAFT_LINE,
@@ -41,7 +46,7 @@ import {
   withMemoryLock,
   writeDigest,
 } from "./memory.mjs";
-import { readSessionTraces } from "./memory-traces.mjs";
+import { OPTION_EVAL_BACKENDS, optionEvalSummary, readSessionTraces } from "./memory-traces.mjs";
 import { holdsCredentialFlag, redactSecrets, scrubText } from "./scrub.mjs";
 import { dayBounds, isDay, warsawDay } from "./time.mjs";
 import { extractProposals } from "./verifier-proposals.mjs";
@@ -52,7 +57,9 @@ export const ARCHIVE_DAYS_DEFAULT = 90;
 export const DREAM_SINCE_DEFAULT = "7d";
 export const DREAM_AT_DEFAULT = "23:45";
 export const DREAM_INBOX = "dream-inbox.jsonl";
-export const DREAM_KINDS = Object.freeze(["note-merge", "note-retire", "decision-supersede", "incident-episode", "skill-proposal"]);
+export const DREAM_KINDS = Object.freeze(["note-merge", "note-retire", "decision-supersede", "incident-episode", "skill-proposal", "decision-alternatives"]);
+// A Solves % at or above this that was later ruled out counts as overconfident.
+export const HIGH_SOLVES_PCT = 65;
 export const DREAM_STATUSES = Object.freeze(["pending", "quarantined", "applied", "dismissed"]);
 
 const DAY_MS = 86_400_000;
@@ -731,6 +738,335 @@ export function hindsightOf(sources) {
   return { ruledOut, verified, auditPasses: passes, auditRefusals: refusals };
 }
 
+// ---- Stage 2: option-eval hindsight -----------------------------------------------------------
+//
+// What became of the options that were scored. An option is given an outcome only when four
+// keys agree with one confirmed episode of this environment:
+//   environment   the row and the episode are both this environment's
+//   incident      the row names the episode, or carries a correlation id the episode lists
+//   target        the resource the option pointed at is one the episode names
+//   hypothesis    what the option proposed is in the episode's ruled_out list (ruled out), or
+//                 in what resolved it (resolved)
+// The same environment and the same days are never enough. Everything else is unknown.
+// A refusal by the write gate or the verifier is a clamp, counted beside the outcomes and
+// never as one.
+
+const TARGET_PART = /^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$/;
+const DECISION_REF = /^DEC-\d{4}-\d{3,}$/;
+const MAX_ALTERNATIVES_STAGED = 8;
+const REFUSED_WORDS = ["deny", "block", "redirect"];
+
+function emptyCalibration() {
+  return {
+    evaluations: 0,
+    totalOptions: 0,
+    selectable: 0,
+    blocked: 0,
+    outcomes: { matched: 0, unknown: 0, ruledOut: 0, resolved: 0, highSolvesMatched: 0, overconfident: 0, overconfidentRate: null },
+    clamps: { blocked: 0, decFence: 0, incFence: 0, subsequentGateRefusals: 0 },
+  };
+}
+
+// The option-eval rows of the window as evaluations. The trace line and the action row one
+// recordOptionEval call wrote are the same evaluation: same environment, source, time, join
+// ids and summary. They count once. A row with no partner (traces off, or no action folder)
+// counts once too, and two evaluations that differ in any of those are two.
+function optionEvaluations(sources) {
+  const groups = new Map();
+  const add = (row, side) => {
+    if (!row || row.kind !== "option-eval" || row.environment !== sources.env) return;
+    // Checked again as if it were being written: a hand-edited row carries no text through.
+    const summary = optionEvalSummary(row.option_eval);
+    if (!summary) return;
+    const correlation = acceptId(row.correlation_id, CORRELATION_ID) ?? "";
+    const incident = acceptId(row.incident_id, INCIDENT_ID) ?? "";
+    const key = JSON.stringify([row.environment, String(row.source ?? ""), String(row.at ?? ""), correlation, incident, summary]);
+    if (!groups.has(key)) {
+      groups.set(key, { traces: 0, actions: 0, record: { at: String(row.at ?? ""), environment: row.environment, correlation_id: correlation, incident_id: incident, summary } });
+    }
+    groups.get(key)[side] += 1;
+  };
+  for (const row of sources.traces ?? []) add(row, "traces");
+  for (const row of sources.actions ?? []) add(row, "actions");
+  const evaluations = [];
+  let duplicatesDropped = 0;
+  for (const group of groups.values()) {
+    const count = Math.max(group.traces, group.actions);
+    duplicatesDropped += group.traces + group.actions - count;
+    for (let index = 0; index < count; index += 1) evaluations.push(group.record);
+  }
+  evaluations.sort((left, right) => left.at.localeCompare(right.at));
+  return { evaluations, duplicatesDropped };
+}
+
+function matchWords(text) {
+  return String(text ?? "").replaceAll("`", "").toLowerCase().split(/\s+/)
+    .map((word) => word.replace(/^[("'[]+/, "").replace(/[)"'\],;:.!?]+$/, "")).filter(Boolean);
+}
+
+// The names in a text: runs of letters, digits, dots, dashes and underscores, whole.
+// lab-broker-1 is not in "lab-broker-10", and not in "my-lab-broker-1".
+function nameTokens(text) {
+  return new Set(String(text ?? "").toLowerCase().split(/[^a-z0-9._-]+/).map((word) => word.replace(/^[.-]+|[.-]+$/g, "")).filter(Boolean));
+}
+
+function holdsRun(words, run) {
+  if (run.length === 0 || run.length > words.length) return false;
+  for (let start = 0; start + run.length <= words.length; start += 1) {
+    if (run.every((word, index) => words[start + index] === word)) return true;
+  }
+  return false;
+}
+
+const VERB_TOOLS = new Set(["kubectl", "oc", "helm", "gitops", "tool"]);
+const VERB_SKIPS = new Set(["-n", "--namespace", "-f", "--filename", "-l", "--selector", "-o", "--output", "-c", "--container"]);
+
+// What a hypothesis does, as the words to look for: "delete", "rollout restart", a tool's name.
+function verbWords(hypothesis) {
+  const words = matchWords(hypothesis);
+  if (words.length === 0) return [];
+  if (words[0].startsWith("kafka-")) {
+    const flag = words.find((word) => /^--[a-z][a-z-]*$/.test(word) && !["--topic", "--group", "--bootstrap-server", "--command-config", "--entity-type", "--entity-name"].includes(word));
+    return flag ? [flag.slice(2)] : [];
+  }
+  const rest = [];
+  for (let index = VERB_TOOLS.has(words[0]) ? 1 : 0; index < words.length; index += 1) {
+    if (VERB_SKIPS.has(words[index])) index += 1;
+    else if (!words[index].startsWith("-")) rest.push(words[index]);
+  }
+  if (rest.length === 0) return [];
+  return ["rollout", "adm", "auth", "set"].includes(rest[0]) && rest[1] ? [rest[0], rest[1]] : [rest[0]];
+}
+
+// Whether a line of an episode is about this option: it quotes the option whole, or it
+// names both what the option does and the resource it pointed at.
+function aboutOption(candidate, text, { byName = true } = {}) {
+  const run = matchWords(candidate.hypothesis);
+  const words = matchWords(text);
+  if (run.length > 0 && (run.length >= 2 ? holdsRun(words, run) : words.length === 1 && words[0] === run[0])) return true;
+  const resource = candidate.target?.resource?.toLowerCase() ?? "";
+  const verb = verbWords(candidate.hypothesis);
+  if (!byName || !resource || verb.length === 0) return false;
+  const names = nameTokens(text);
+  return names.has(resource) && verb.every((word) => names.has(word));
+}
+
+// The resources an episode names: each of its resources and the resource of each finding
+// key ("resource|kind|cause"), whole and by segment, so "Pod/lab-broker-0" names lab-broker-0.
+function episodeNames(episode) {
+  const names = new Set();
+  const add = (value) => {
+    const text = String(value ?? "").toLowerCase().trim();
+    if (!text) return;
+    names.add(text);
+    for (const segment of text.split("/")) if (segment) names.add(segment);
+  };
+  for (const resource of episode.resources ?? []) add(resource);
+  for (const key of episode.finding_keys ?? []) add(String(key).split("|")[0]);
+  return names;
+}
+
+// The target key. An option that pointed at a resource agrees only when the episode names
+// that resource, or the line that matched does. broker-2 never agrees with a broker-0 episode.
+function targetAgrees(candidate, episode, text) {
+  const resource = candidate.target?.resource?.toLowerCase() ?? "";
+  if (!resource) return true;
+  return episodeNames(episode).has(resource) || nameTokens(text).has(resource);
+}
+
+// "ruled_out", "resolved" or "" for one option against one episode it is linked to.
+function episodeOutcome(candidate, episode) {
+  for (const line of episode.ruled_out ?? []) {
+    if (aboutOption(candidate, line) && targetAgrees(candidate, episode, line)) return "ruled_out";
+  }
+  if (!episode.resolved_at) return "";
+  for (const line of [...(episode.gitops_refs ?? []), ...(episode.verified_checks ?? [])]) {
+    if (aboutOption(candidate, line) && targetAgrees(candidate, episode, line)) return "resolved";
+  }
+  // A cause is prose about what went wrong. Only the option quoted whole counts there.
+  if (aboutOption(candidate, episode.root_cause, { byName: false }) && targetAgrees(candidate, episode, episode.root_cause)) return "resolved";
+  // A decision both name, when the option pointed at a resource the episode names.
+  const shared = (candidate.decision_ids ?? []).some((id) => (episode.decision_ids ?? []).includes(id));
+  if (shared && candidate.target?.resource && episodeNames(episode).has(candidate.target.resource.toLowerCase())) return "resolved";
+  return "";
+}
+
+const CORRELATED = new WeakMap();
+
+// Every evaluation of the window judged once. Kept for the sources object it was worked
+// out from, so the digest, the candidates and the run's summary read the same answer.
+function correlateOptionEvals(sources) {
+  if (CORRELATED.has(sources)) return CORRELATED.get(sources);
+  const { evaluations, duplicatesDropped } = optionEvaluations(sources);
+  const episodes = (sources.incidents ?? []).filter((episode) => episode && episode.environment === sources.env);
+  const refusals = [];
+  for (const row of sources.audit ?? []) {
+    if (REFUSED_WORDS.includes(row.final_verdict) && row.correlation_id) refusals.push({ id: row.correlation_id, at: Date.parse(row.at) });
+  }
+  for (const row of sources.traces ?? []) {
+    const refused = row.kind === "verifier-block" || (row.kind === "verifier-repair" && (row.outcome === "fail-closed" || row.outcome === "withdrawn"));
+    if (refused && row.environment === sources.env && row.correlation_id) refusals.push({ id: row.correlation_id, at: Date.parse(row.at) });
+  }
+  const backends = Object.fromEntries(OPTION_EVAL_BACKENDS.map((name) => [name, emptyCalibration()]));
+  const incidents = new Map();
+  const overconfident = [];
+  let unattributed = 0;
+  for (const evaluation of evaluations) {
+    const summary = evaluation.summary;
+    const bucket = backends[summary.backend];
+    // A row that names no backend cannot be laid at one's door.
+    if (!bucket) {
+      unattributed += 1;
+      continue;
+    }
+    const candidates = summary.candidates ?? [];
+    const total = summary.option_count ?? candidates.length;
+    const scored = candidates.slice(0, total);
+    const open = Math.min(total, summary.selectable_count ?? scored.filter((candidate) => !candidate.blocked).length);
+    bucket.evaluations += 1;
+    bucket.totalOptions += total;
+    bucket.selectable += open;
+    bucket.blocked += total - open;
+    bucket.clamps.blocked += total - open;
+    bucket.clamps.decFence += Math.min(total, summary.dec_fence_count ?? scored.filter((candidate) => candidate.dec_fenced === true).length);
+    bucket.clamps.incFence += Math.min(total, summary.inc_fence_count ?? scored.filter((candidate) => candidate.inc_fenced === true).length);
+    const at = Date.parse(evaluation.at);
+    if (evaluation.correlation_id && refusals.some((refusal) => refusal.id === evaluation.correlation_id && refusal.at >= at)) bucket.clamps.subsequentGateRefusals += 1;
+
+    // The incident key. With no episode linked, every option of the evaluation is unknown.
+    const linked = episodes.filter((episode) => (evaluation.incident_id !== "" && episode.id === evaluation.incident_id)
+      || (evaluation.correlation_id !== "" && (episode.correlation_ids ?? []).includes(evaluation.correlation_id)));
+    for (const episode of linked) {
+      if (!incidents.has(episode.id)) incidents.set(episode.id, { matched: 0, unknown: 0, ruledOut: 0, resolved: 0, overconfident: 0 });
+    }
+    const perEpisode = new Map(linked.map((episode) => [episode.id, 0]));
+    let matched = 0;
+    for (const candidate of scored) {
+      const found = linked.map((episode) => ({ episode, outcome: episodeOutcome(candidate, episode) })).filter((item) => item.outcome);
+      const words = new Set(found.map((item) => item.outcome));
+      // Two episodes that disagree label nothing: neither word wins.
+      if (words.size !== 1) continue;
+      const outcome = found[0].outcome;
+      matched += 1;
+      bucket.outcomes[outcome === "ruled_out" ? "ruledOut" : "resolved"] += 1;
+      const high = candidate.blocked !== true && candidate.is_diagnostic !== true && candidate.solves_pct >= HIGH_SOLVES_PCT;
+      if (high) bucket.outcomes.highSolvesMatched += 1;
+      if (high && outcome === "ruled_out") bucket.outcomes.overconfident += 1;
+      for (const item of found) {
+        const counts = incidents.get(item.episode.id);
+        counts.matched += 1;
+        counts[outcome === "ruled_out" ? "ruledOut" : "resolved"] += 1;
+        if (high && outcome === "ruled_out") counts.overconfident += 1;
+        perEpisode.set(item.episode.id, perEpisode.get(item.episode.id) + 1);
+      }
+      if (high && outcome === "ruled_out") overconfident.push({ episode: found[0].episode, candidate, backend: summary.backend });
+    }
+    bucket.outcomes.matched += matched;
+    bucket.outcomes.unknown += total - matched;
+    for (const [id, count] of perEpisode) incidents.get(id).unknown += total - count;
+  }
+  const totals = emptyCalibration();
+  for (const name of OPTION_EVAL_BACKENDS) {
+    const bucket = backends[name];
+    for (const key of ["evaluations", "totalOptions", "selectable", "blocked"]) totals[key] += bucket[key];
+    for (const key of ["matched", "unknown", "ruledOut", "resolved", "highSolvesMatched", "overconfident"]) totals.outcomes[key] += bucket.outcomes[key];
+    for (const key of Object.keys(totals.clamps)) totals.clamps[key] += bucket.clamps[key];
+  }
+  for (const bucket of [...Object.values(backends), totals]) {
+    bucket.outcomes.overconfidentRate = bucket.outcomes.highSolvesMatched > 0
+      ? Number((bucket.outcomes.overconfident / bucket.outcomes.highSolvesMatched).toFixed(4))
+      : null;
+  }
+  const result = { evaluations: evaluations.length, duplicatesDropped, unattributed, backends, totals, incidents, overconfident };
+  CORRELATED.set(sources, result);
+  return result;
+}
+
+// The calibration of the window, as counts: for each backend, in the fixed order
+// deterministic, local-logprobs, jev, and in total. It holds no text of any option.
+//   backends[name] = { evaluations, totalOptions, selectable, blocked,
+//     outcomes: { matched, unknown, ruledOut, resolved, highSolvesMatched, overconfident, overconfidentRate },
+//     clamps: { blocked, decFence, incFence, subsequentGateRefusals } }
+// matched is ruledOut + resolved, and totalOptions is matched + unknown. A row that names
+// no backend is counted in `unattributed` and nowhere else.
+export function calibrateOptionEvals(sources) {
+  const found = correlateOptionEvals(sources);
+  const copy = (bucket) => ({ ...bucket, outcomes: { ...bucket.outcomes }, clamps: { ...bucket.clamps } });
+  return {
+    environment: sources.env,
+    highSolvesPct: HIGH_SOLVES_PCT,
+    backendOrder: [...OPTION_EVAL_BACKENDS],
+    evaluations: found.evaluations,
+    duplicatesDropped: found.duplicatesDropped,
+    unattributed: found.unattributed,
+    backends: Object.fromEntries(OPTION_EVAL_BACKENDS.map((name) => [name, copy(found.backends[name])])),
+    totals: copy(found.totals),
+    incidents: Object.fromEntries([...found.incidents].sort(([left], [right]) => left.localeCompare(right)).map(([id, counts]) => [id, { ...counts }])),
+  };
+}
+
+function alternativeKey(text) {
+  return String(text ?? "").replaceAll("`", "").toLowerCase().replace(/\s+/g, " ").trim();
+}
+
+// The target of a stored candidate, checked again: only the three names, each one plain word.
+function checkedTarget(value) {
+  const target = {};
+  if (value && typeof value === "object" && !Array.isArray(value)) {
+    for (const key of ["kind", "namespace", "resource"]) {
+      if (typeof value[key] === "string" && TARGET_PART.test(value[key]) && scrubText(value[key]) === value[key]) target[key] = value[key];
+    }
+  }
+  return target;
+}
+
+// A high Solves % that an episode later ruled out, as a candidate to add to a decision's
+// alternatives_rejected. It names a decision only when one in force is linked to the episode
+// or the option, or is scoped to the same resource of this environment. No id is made up.
+function alternativeCandidates(sources) {
+  const out = [];
+  const seen = new Set();
+  const decisions = (sources.decisions ?? []).filter((row) => DECISION_REF.test(String(row.id)));
+  for (const { episode, candidate, backend } of correlateOptionEvals(sources).overconfident) {
+    const target = checkedTarget(candidate.target);
+    const key = `${episode.id}\u0000${alternativeKey(candidate.hypothesis)}\u0000${JSON.stringify(target)}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    // Already written down: a decision in force lists this option for this incident, whatever
+    // score and backend the line it was written with names.
+    const written = alternativeKey(`${shown(candidate.hypothesis)} [${episode.id}]`);
+    const recorded = decisions.some((row) => (row.alternatives_rejected ?? []).some((item) => {
+      const text = alternativeKey(item);
+      return text === written || text.startsWith(`${written} `);
+    }));
+    if (recorded) continue;
+    const linkedIds = [...(episode.decision_ids ?? []), ...(candidate.decision_ids ?? [])];
+    const decision = decisions.find((row) => linkedIds.includes(row.id))
+      ?? (target.resource ? decisions.find((row) => row.environment === sources.env && row.scope?.resource === target.resource) : undefined);
+    const quoted = shown(candidate.hypothesis);
+    const alternative = `${quoted} [${episode.id}] was scored Solves ${candidate.solves_pct}% by ${backend} and was later ruled out.`;
+    const summary = decision
+      ? `Option ${quoted} was scored Solves ${candidate.solves_pct}% by ${backend} on ${sources.env} and was later ruled out in [${episode.id}]. Applying this adds it to the rejected alternatives of [${decision.id}], as a row that supersedes it.`
+      : `Option ${quoted} was scored Solves ${candidate.solves_pct}% by ${backend} on ${sources.env} and was later ruled out in [${episode.id}]. No decision in force is linked to it. Applying this records a new decision that rejects it, and needs the decision and its reason from a person.`;
+    out.push({
+      kind: "decision-alternatives",
+      key,
+      summary,
+      citations: decision ? [decision.id, episode.id] : [episode.id],
+      payload: {
+        decision_id: decision ? decision.id : "",
+        incident_id: episode.id,
+        alternative,
+        target,
+        solves_pct: candidate.solves_pct,
+        backend,
+      },
+    });
+    if (out.length >= MAX_ALTERNATIVES_STAGED) break;
+  }
+  return out;
+}
+
 function patternKey(text) {
   return oneLine(text).toLowerCase().replace(/\d+/g, "#").replace(/[^a-z#._/ -]+/g, " ").replace(/\s+/g, " ").trim().slice(0, 120);
 }
@@ -895,6 +1231,7 @@ export function dreamCandidates(sources, { olderThanDays = ARCHIVE_DAYS_DEFAULT 
       },
     );
   }
+  out.push(...alternativeCandidates(sources));
   return out;
 }
 
@@ -921,6 +1258,14 @@ export function dreamSentences(sources) {
     const link = byIncident.get(episode.id);
     const since = link ? ` In this window ${link.blocked} linked step${link.blocked === 1 ? " was" : "s were"} refused or failed and ${link.held} held.` : "";
     sentences.push({ text: `[${episode.id}] Past incident, recorded cause: ${oneLine(episode.root_cause, 200)}${/[.!?]$/.test(episode.root_cause.trim()) ? "" : "."}${since}` });
+  }
+  // How the scores shown for an episode held up, as counts: no option is quoted.
+  const scored = correlateOptionEvals(sources).incidents;
+  for (const episode of sources.incidents.slice(-5)) {
+    const counts = scored.get(episode.id);
+    if (!counts || counts.matched === 0) continue;
+    const plural = (count, one, many) => `${count} ${count === 1 ? one : many}`;
+    sentences.push({ text: `[${episode.id}] Option scores in hindsight: ${plural(counts.matched, "scored option has", "scored options have")} a matched outcome (${counts.ruledOut} ruled out, ${counts.resolved} resolved), ${counts.unknown} stayed unknown, and ${plural(counts.overconfident, "was", "were")} overconfident (Solves ${HIGH_SOLVES_PCT}% or more, then ruled out).` });
   }
   for (const note of sources.notes.filter((item) => item.state === "open")) {
     const flat = oneLine(note.text);
@@ -1071,6 +1416,7 @@ export async function runDreamConsolidation(memoryDir, options = {}) {
     // Stage 2. Nothing below holds the memory lock until the commit.
     const sources = await collectDreamSources(root, { env, since, now, auditDir: options.auditDir });
     const hindsight = hindsightOf(sources);
+    const optionCalibration = calibrateOptionEvals(sources);
     const deterministic = dreamSentences(sources);
     const model = options.noLlm || !options.llm
       ? { used: false, reason: options.noLlm ? "--no-llm" : "No model is configured.", sentences: [] }
@@ -1152,6 +1498,8 @@ export async function runDreamConsolidation(memoryDir, options = {}) {
             sourceHash: covers ? digestSourceHash(records) : `dream-${sha(text, 12)}`,
             model: fromModel ? `dream ${model.model}`.trim() : "dream (no model)",
             now,
+            // Counts only, and none when no score was shown in the window.
+            optionCalibration: optionCalibration.evaluations > 0 ? { backends: optionCalibration.backends, totals: optionCalibration.totals } : null,
           });
           digest = { written: true, sentences: final.length, coversNotes: covers };
         }
@@ -1198,20 +1546,41 @@ export async function runDreamConsolidation(memoryDir, options = {}) {
       model: { used: fromModel, reason: model.used && !fromModel ? "No model sentence passed the verifier gate and the citation lock." : model.reason },
       digest: { ...digest, dropped },
       inbox: counts,
+      optionCalibration,
     };
   } finally {
     await release();
   }
 }
 
+// One line of counts for the scores shown in the window. Every number is coerced, so a
+// result that was built by hand prints no text of its own.
+function optionCalibrationLine(calibration) {
+  if (!calibration || typeof calibration !== "object") return "";
+  const count = (value) => (Number.isInteger(value) && value >= 0 ? value : 0);
+  const totals = calibration.totals ?? {};
+  if (count(calibration.evaluations) === 0 && count(totals.evaluations) === 0) return "  option-eval: no scored options in this window";
+  const each = OPTION_EVAL_BACKENDS.map((name) => {
+    const bucket = calibration.backends?.[name] ?? {};
+    const outcomes = bucket.outcomes ?? {};
+    return `${name} ${count(bucket.totalOptions)} options (${count(outcomes.matched)} matched, ${count(outcomes.unknown)} unknown, ${count(outcomes.overconfident)} overconfident)`;
+  });
+  const outcomes = totals.outcomes ?? {};
+  const clamps = totals.clamps ?? {};
+  const rate = typeof outcomes.overconfidentRate === "number" && outcomes.overconfidentRate >= 0 && outcomes.overconfidentRate <= 1 ? `${Math.round(outcomes.overconfidentRate * 100)}%` : "n/a";
+  return scrubText(`  option-eval: ${count(totals.evaluations)} evaluations, ${count(totals.totalOptions)} options, ${count(outcomes.matched)} matched (${count(outcomes.ruledOut)} ruled out, ${count(outcomes.resolved)} resolved), ${count(outcomes.unknown)} unknown, ${count(outcomes.overconfident)} of ${count(outcomes.highSolvesMatched)} high-Solves overconfident (${rate}); ${each.join("; ")}; clamps: ${count(clamps.blocked)} blocked, ${count(clamps.decFence)} decision fences, ${count(clamps.incFence)} incident fences, ${count(clamps.subsequentGateRefusals)} later gate refusals`);
+}
+
 export function formatDreamResult(result) {
   if (result.skipped) return `memory dream ${result.environment}: skipped. ${result.reason}`;
   const moved = result.archive.moved;
+  const optionLine = optionCalibrationLine(result.optionCalibration);
   return [
     `memory dream ${result.environment}: ${result.window.since} to ${result.window.until}`,
     `  archive: ${moved.acks} acknowledgement lines, ${moved.notes} notes, ${moved.flags} flags moved (older than ${result.archive.olderThanDays} days)`,
     `  read: ${result.sources.traces} trace rows, ${result.sources.actions} actions, ${result.sources.audit} linked audit verdicts`,
     `  hindsight: ${result.hindsight.ruledOut} ruled out, ${result.hindsight.verified} checks held`,
+    ...(optionLine ? [optionLine] : []),
     `  digest: ${result.digest.written ? `${result.digest.sentences} cited sentences written` : "not written"}; dropped ${result.digest.dropped.uncited} uncited, ${result.digest.dropped.citation} citing a record that is not this environment's, ${result.digest.dropped.verifier} by the verifier gate, ${result.digest.dropped.secret} holding a secret`,
     `  inbox: ${result.inbox.staged} staged, ${result.inbox.quarantined} quarantined, ${result.inbox.dropped} dropped, ${result.inbox.kept} already there`,
     `  model: ${result.model.used ? "used" : `not used (${result.model.reason})`}`,
@@ -1315,6 +1684,59 @@ async function applyEpisode(root, item, options, now) {
   return { incident: episode.id };
 }
 
+// A rejected alternative, written as a decision row. With a decision named, a row that
+// supersedes it and lists the alternative too: the decision and its reason stay as they
+// were unless apply is given new ones. With none named, a new decision, which needs the
+// decision and its reason from a person. Either way the id is given by the decision log.
+async function applyAlternative(root, item, options, now) {
+  const payload = item.payload ?? {};
+  const alternative = typeof payload.alternative === "string" ? payload.alternative.trim() : "";
+  const incident = acceptId(payload.incident_id, INCIDENT_ID);
+  if (!alternative || !incident) throw new Error(`Dream item ${item.id}: it names no alternative or no incident. Dismiss this item.`);
+  if (!(await listIncidents(root, { environment: item.environment })).some((episode) => episode.id === incident)) {
+    throw new Error(`Dream item ${item.id}: incident ${incident} is no longer a recorded ${item.environment} episode. Dismiss this item.`);
+  }
+  const inForce = await readDecisions(root, { env: item.environment, status: "active", now });
+  const decisionId = typeof payload.decision_id === "string" ? payload.decision_id : "";
+  if (decisionId !== "") {
+    const existing = inForce.find((row) => row.id === decisionId);
+    if (!existing) throw new Error(`Dream item ${item.id}: decision ${decisionId} is no longer in force. Dismiss this item.`);
+    const listed = existing.alternatives_rejected ?? [];
+    if (listed.some((entry) => alternativeKey(entry) === alternativeKey(alternative))) {
+      throw new Error(`Dream item ${item.id}: decision ${decisionId} already lists this alternative. Dismiss this item.`);
+    }
+    const entry = await supersedeDecision(root, decisionId, {
+      decision: options.decision || existing.decision,
+      because: options.because || existing.because,
+      status: options.status || existing.status || "active",
+      revisit_by: options.revisitBy ?? existing.revisit_by,
+      alternatives_rejected: [...listed, alternative],
+      // What the row it replaces carried stays with the new one.
+      ...(existing.rollback_trigger ? { rollback_trigger: existing.rollback_trigger } : {}),
+      ...(existing.links?.length ? { links: existing.links } : {}),
+    }, now);
+    return { decision: entry.id, supersedes: decisionId, incident };
+  }
+  if (!options.decision || !options.because) {
+    throw new Error("This dream item names no decision in force, so applying it records a new one: it needs --decision and --because from a person. A dream does not write a decision's reasoning.");
+  }
+  const target = checkedTarget(payload.target);
+  const entry = await appendDecision(root, {
+    topic: options.topic || "incident",
+    title: options.title || `Rejected ruled-out alternative from ${incident}`,
+    decision: options.decision,
+    because: options.because,
+    ...(options.status ? { status: options.status } : {}),
+    ...(options.revisitBy ? { revisit_by: options.revisitBy } : {}),
+    environment: item.environment,
+    ...(target.resource ? { resource: target.resource } : {}),
+    ...(target.namespace ? { namespace: target.namespace } : {}),
+    alternatives_rejected: [alternative],
+    links: [incident],
+  }, now);
+  return { decision: entry.id, incident };
+}
+
 async function applySkillDraft(root, item) {
   const name = String(item.payload.name ?? "");
   if (!/^dream-[a-z0-9]+(?:-[a-z0-9]+)*$/.test(name)) throw new Error(`Dream item ${item.id}: the draft name is invalid.`);
@@ -1357,7 +1779,9 @@ export async function applyDreamItem(memoryDir, id, options = {}) {
     else if (current.kind === "note-retire") result = await applyNoteRetire(root, current, by, now);
     else if (current.kind === "decision-supersede") result = await applySupersede(root, current, options, now);
     else if (current.kind === "incident-episode") result = await applyEpisode(root, current, options, now);
-    else result = await applySkillDraft(root, current);
+    else if (current.kind === "decision-alternatives") result = await applyAlternative(root, current, options, now);
+    else if (current.kind === "skill-proposal") result = await applySkillDraft(root, current);
+    else throw new Error(`Dream item ${itemId} is of a kind that cannot be applied.`);
     return setStatus(root, itemId, ["pending"], { status: "applied", appliedAt: now.toISOString(), result });
   });
 }
