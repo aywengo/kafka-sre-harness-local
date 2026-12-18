@@ -296,8 +296,46 @@ function readManifest(text) {
 // The same three fields from a unified diff: its added and unchanged lines are the new file.
 function readDiff(text) {
   if (typeof text !== "string" || text === "") return null;
-  const after = text.split("\n").filter((line) => /^[ +]/.test(line) && !line.startsWith("+++")).map((line) => line.slice(1)).join("\n");
-  return readManifest(after);
+  return readManifest(diffAfter(text));
+}
+
+// The new file of a unified diff: its added and unchanged lines, without their markers.
+function diffAfter(text) {
+  return text.replace(/\r\n/g, "\n").split("\n").filter((line) => /^[ +]/.test(line) && !line.startsWith("+++")).map((line) => line.slice(1)).join("\n");
+}
+
+const SHA256_HEX = /^[0-9a-f]{64}$/;
+// A document or a list item that says it is a Secret: "kind: Secret", indented or not, quoted
+// or not, and "- kind: Secret".
+const SECRET_KIND = /^\s*(?:-\s+)?kind\s*:\s*["']?Secret["']?\s*(?:#.*)?$/mi;
+
+// Whether a manifest or a diff may be fingerprinted: the scrubber leaves it as it is, and no
+// document in it is a Secret, at any depth. A diff is read whole, with the lines it removes.
+function changeIsClean(text, isDiff = false) {
+  if (typeof text !== "string" || scrubText(text) !== text) return false;
+  return !SECRET_KIND.test(text) && !(isDiff && SECRET_KIND.test(text.replace(/^[ +-]/gm, "")));
+}
+
+// A manifest as the text that is hashed: \n line ends, no spaces or tabs at the end of a
+// line, no blank lines before or after.
+function changeBody(text) {
+  return text.replace(/\r\n?/g, "\n").split("\n").map((line) => line.replace(/[ \t]+$/, "")).join("\n").replace(/^\n+|\n+$/g, "");
+}
+
+// The fingerprint of a GitOps change: a SHA-256 of the manifest, with a prefix of its own.
+// "" for no text, and for text that holds a credential or a Secret: nothing of those is
+// kept, in any form. Two manifests that differ in one value have two fingerprints, and the
+// same manifest written with other line ends has one.
+export function hashOptionChange(text) {
+  if (typeof text !== "string" || !changeIsClean(text)) return "";
+  const body = changeBody(text);
+  return body === "" ? "" : createHash("sha256").update(`ksre:option-change:v1\0${body}`).digest("hex");
+}
+
+// The short name of a fingerprint that a person writes in an episode to say which change it
+// was: "rev_" and its first 12 characters. "" for anything that is not a fingerprint.
+export function optionChangeRevision(changeSha256) {
+  return typeof changeSha256 === "string" && SHA256_HEX.test(changeSha256) ? `rev_${changeSha256.slice(0, 12)}` : "";
 }
 
 function toolArguments(option) {
@@ -324,9 +362,11 @@ export function describeOption(option) {
   const explicitTarget = plain(option.target) ? targetOf(option.target) : null;
   const explicit = hypothesisText(option.hypothesis);
   const hasCommand = typeof option.command === "string" || Array.isArray(option.command);
+  // A fingerprint the caller worked out itself, for an option it names by its hypothesis.
+  const givenChange = typeof option.change_sha256 === "string" && SHA256_HEX.test(option.change_sha256) ? option.change_sha256 : "";
   if (explicit) {
     const read = hasCommand ? readCommand(option.command) : null;
-    return { hypothesis: explicit, key: canonicalHypothesisKey(explicit), verb: read?.verb ?? "", target: explicitTarget ?? read?.target ?? null, bare: isBareCommand(explicit) };
+    return { hypothesis: explicit, key: canonicalHypothesisKey(explicit), verb: read?.verb ?? "", target: explicitTarget ?? read?.target ?? null, bare: isBareCommand(explicit), ...(givenChange ? { changeSha256: givenChange } : {}) };
   }
   if (hasCommand) {
     const read = readCommand(option.command);
@@ -341,12 +381,20 @@ export function describeOption(option) {
     const short = hypothesisText([read.tool, read.verb, target?.kind && target?.resource ? `${target.kind}/${target.resource}` : (target?.resource ?? "")].filter(Boolean).join(" "));
     return { hypothesis: short && read.tool && read.verb && target?.resource ? short : "", key, verb: read.verb, target, bare };
   }
-  const manifest = readManifest(option.manifest) ?? readManifest(option.proposed) ?? readManifest(option.manifest_yaml) ?? readDiff(option.diff);
+  // The manifest that is read, and the text its fingerprint is made from: the manifest itself,
+  // or the new file of a diff, so a diff and the manifest it leads to have one fingerprint.
+  const whole = [option.manifest, option.proposed, option.manifest_yaml].find((text) => readManifest(text));
+  const manifest = whole !== undefined ? readManifest(whole) : readDiff(option.diff);
   if (manifest) {
+    // A manifest or a diff that holds a credential or a Secret gets no candidate at all, as a
+    // command with a credential gets none: nothing of it is kept, not even a hash.
+    if (!(whole !== undefined ? changeIsClean(whole) : changeIsClean(option.diff, true))) return null;
+    const changeSha256 = hashOptionChange(whole !== undefined ? whole : diffAfter(option.diff));
+    if (!changeSha256) return null;
     const operation = typeof option.operation === "string" && /^[a-z][a-z-]{0,31}$/.test(option.operation) ? option.operation : "apply";
     const target = explicitTarget ?? targetOf({ kind: manifest.kind, namespace: manifest.namespace, resource: manifest.name });
     const hypothesis = hypothesisText(`gitops ${operation} ${manifest.kind}${part(manifest.name) ? `/${manifest.name}` : ""}`);
-    return hypothesis ? { hypothesis, key: canonicalHypothesisKey(hypothesis), verb: operation, target } : null;
+    return hypothesis ? { hypothesis, key: canonicalHypothesisKey(hypothesis), verb: operation, target, changeSha256 } : null;
   }
   const toolName = typeof option.toolName === "string" ? option.toolName : (typeof option.tool?.name === "string" ? option.tool.name : "");
   if (toolName && /^[A-Za-z][A-Za-z0-9_.:-]{0,119}$/.test(toolName)) {
@@ -404,6 +452,8 @@ function candidateOf(entry, { hashCandidates = false } = {}) {
     : { hypothesis: found.hypothesis, ...(found.target ? { target: found.target } : {}) };
   const candidate = {
     ...named,
+    // Which change of that resource a GitOps option proposed, as a fingerprint: in both modes.
+    ...(found.changeSha256 ? { change_sha256: found.changeSha256 } : {}),
     // The environment the write gate resolved for this one option, when the caller says it.
     ...(Object.hasOwn(entry.option, "environment") ? { environment: traceEnvironment(entry.option.environment) } : {}),
     risk_pct: risk,

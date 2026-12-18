@@ -47,7 +47,7 @@ import {
   writeDigest,
 } from "./memory.mjs";
 import { OPTION_EVAL_BACKENDS, OPTION_EVAL_TARGET_KINDS, OPTION_EVAL_VERBS, optionEvalSummary, readSessionTraces } from "./memory-traces.mjs";
-import { canonicalKind, describeOption, endsOnOpenFlag, hashOptionHypothesis, hashOptionKind, hashOptionNamespace, hashOptionTarget } from "./option-eval-trace.mjs";
+import { canonicalKind, describeOption, endsOnOpenFlag, hashOptionHypothesis, hashOptionKind, hashOptionNamespace, hashOptionTarget, optionChangeRevision } from "./option-eval-trace.mjs";
 import { holdsCredentialFlag, redactSecrets, scrubText } from "./scrub.mjs";
 import { dayBounds, isDay, warsawDay } from "./time.mjs";
 import { extractProposals } from "./verifier-proposals.mjs";
@@ -775,6 +775,10 @@ export function hindsightOf(sources) {
 //   hypothesis    what the option proposed is in the episode's ruled_out list (ruled out), or
 //                 in what resolved it (resolved): the same command by its canonical key, or a
 //                 bare command a sentence names (aboutOption)
+// and, for a GitOps option, a fifth:
+//   change        two manifests for one resource are one action and two changes. A line that
+//                 names a revision is about the change with that fingerprint, and a line
+//                 that names none is about neither (changeAgrees)
 // The same environment and the same days are never enough. Everything else is unknown, and
 // so is anything that could be read two ways: an abstention is never a wrong label.
 // A refusal by the write gate or the verifier is a clamp, counted beside the outcomes and
@@ -873,15 +877,32 @@ function unwrap(word) {
   return String(word).replace(/^[("'[]+/, "").replace(/[)"'\],;:.!?]+$/, "");
 }
 
+// A word of a line that names one change of a resource, as lower-case hex of 12 to 64
+// characters, or "": "rev_4a8b9c0d1e2f" (optionChangeRevision), "sha256:<hex>", either in
+// brackets, or a digest that stands alone as a word and holds a digit and a letter. A digest
+// inside a longer word (a pod name, an image reference) is not one.
+const TAGGED_REVISION = /^(?:rev_|sha256:)([0-9a-f]{12,64})$/i;
+const BARE_DIGEST = /^[0-9a-f]{12,64}$/;
+
+function revisionOf(word) {
+  const token = unwrap(word);
+  const tagged = TAGGED_REVISION.exec(token);
+  if (tagged) return tagged[1].toLowerCase();
+  return BARE_DIGEST.test(token) && /[0-9]/.test(token) && /[a-f]/.test(token) ? token : "";
+}
+
 // Every stretch of a line that may be a command or an action, by the hash of its canonical
 // key: the line whole, each `quoted` stretch, and each run of 1 to 16 words that starts at
 // kubectl, oc, helm, a kafka-* tool, "gitops" or "tool". A run that stops just before a flag
 // is half a command and is not taken, so `... --force` is never read as the command without it.
+// A revision word names which change it was and is no part of the action: "gitops apply
+// KafkaTopic/orders rev_4a8b9c0d1e2f", the same with the word in the middle or in brackets,
+// and the same with "sha256:..." all hold the action "gitops apply KafkaTopic/orders".
 function lineHypotheses(text) {
   const line = String(text ?? "");
   return remember(LINE_HYPOTHESES, line, () => {
     const found = new Map();
-    const tidy = (span) => unwrap(oneLine(String(span).replaceAll("`", " ")));
+    const tidy = (span) => unwrap(oneLine(String(span).replaceAll("`", " ")).split(" ").filter((word) => !revisionOf(word)).join(" "));
     const add = (span) => {
       const clean = tidy(span);
       if (clean === "") return;
@@ -889,7 +910,7 @@ function lineHypotheses(text) {
       if (!found.has(hash)) found.set(hash, clean);
     };
     for (const quoted of line.matchAll(/`([^`]+)`/g)) add(quoted[1]);
-    const words = line.replaceAll("`", " ").split(/\s+/).filter(Boolean);
+    const words = line.replaceAll("`", " ").split(/\s+/).filter((word) => word && !revisionOf(word));
     add(words.join(" "));
     for (let start = 0; start < words.length; start += 1) {
       const tool = words[start].replace(/^[("'[]+/, "").split("/").at(-1);
@@ -930,6 +951,9 @@ function lineResourceTokens(text) {
   for (const target of afterKind) if (canonicalKind(target.kind) === "namespace") namespaces.add(target.resource.toLowerCase());
   const names = new Set();
   for (const name of nameTokens(line)) {
+    // A revision word says which change it was. It is never the name of a resource.
+    // Neither are the pieces it falls into here: "rev", "sha256" and the digest.
+    if (facts.revisions.length > 0 && (name === "rev" || name === "sha256" || facts.revisions.includes(name))) continue;
     if (!structuralWord(name) && !namespaces.has(name)) names.add(name);
   }
   for (const target of afterKind) {
@@ -967,6 +991,7 @@ function namedTarget(resource, kind = "", namespace = "") {
 //               command in it, and each "Kind/name" or "namespace/Kind/name" word
 //   namespaces  every namespace it names, in a command (-n, --namespace) or in words
 //               ("namespace kafka-a"), by hash, with the word
+//   revisions   every change it names (revisionOf), as lower-case hex, each once
 // A bare name in a sentence is not a target here: only the episode can vouch for it.
 function lineFacts(text) {
   const line = String(text ?? "");
@@ -999,7 +1024,8 @@ function lineFacts(text) {
     };
     for (const found of line.matchAll(/(?:^|[\s`("'[])(?:-n|--namespace)(?:=|\s+)["']?([A-Za-z0-9][A-Za-z0-9._-]*)/g)) named(found[1]);
     for (const found of line.matchAll(/\bnamespace\s+[`"']?([A-Za-z0-9][A-Za-z0-9._-]*)/gi)) named(found[1]);
-    return { explicit, targets, namespaces };
+    const revisions = [...new Set(words.map((word) => revisionOf(word)).filter(Boolean))];
+    return { explicit, targets, namespaces, revisions };
   });
 }
 
@@ -1037,6 +1063,7 @@ function episodeFacts(episode) {
 //   bare       it is a bare command (isBareCommand in src/option-eval-trace.mjs)
 //   target, kind, namespace   the hashes of its resource name, its kind and its namespace,
 //                             "" for one it does not give
+//   change     the fingerprint of the manifest a GitOps option proposed (change_sha256)
 function candidateFacts(candidate) {
   if (CANDIDATE_FACTS.has(candidate)) return CANDIDATE_FACTS.get(candidate);
   const hashed = typeof candidate.hypothesis_sha256 === "string";
@@ -1066,6 +1093,8 @@ function candidateFacts(candidate) {
       namespace: text(candidate.target?.namespace) ? hashOptionNamespace(candidate.target.namespace) : "",
     };
   }
+  // The fingerprint of the change a GitOps option proposed, "" for an option that has none.
+  facts.change = /^[0-9a-f]{64}$/.test(text(candidate.change_sha256)) ? candidate.change_sha256 : "";
   CANDIDATE_FACTS.set(candidate, facts);
   return facts;
 }
@@ -1160,25 +1189,43 @@ function targetAgrees(candidate, episode, text, context = null) {
   return (context?.namespacesOf?.(facts)?.size ?? 0) < 2;
 }
 
+// The change key. Two manifests for one resource are one action on one target ("gitops apply
+// KafkaTopic/orders") and two changes. context.changesOf gives every change scored for the
+// episode with this option's action and target, "" standing for an option with no fingerprint.
+//   the line names a revision   it must name one only, the option must have a fingerprint
+//                               that starts with it, and no other change scored there may
+//                               start with it too
+//   the line names none         it says which action and not which change: with two or more
+//                               changes scored, it is about none of them
+function changeAgrees(candidate, text, context = null) {
+  const facts = candidateFacts(candidate);
+  const revisions = lineFacts(text).revisions;
+  const changes = context?.changesOf?.(facts) ?? new Set([facts.change]);
+  if (revisions.length === 0) return changes.size < 2;
+  if (revisions.length !== 1 || facts.change === "" || !facts.change.startsWith(revisions[0])) return false;
+  return [...changes].filter((change) => change !== "" && change.startsWith(revisions[0])).every((change) => change === facts.change);
+}
+
 // One option against the one episode it is linked to: { outcome: "ruled_out" | "resolved" },
 // or null. A ruled-out answer also carries the line that said so and, for a hashed candidate
 // whose hash a stretch of that line has, that stretch as `command`. An option that points at
 // no resource has no outcome, whatever the episode quotes.
 function episodeOutcome(candidate, episode, context = null) {
   if (!candidateFacts(candidate).target) return null;
+  const agrees = (line) => targetAgrees(candidate, episode, line, context) && changeAgrees(candidate, line, context);
   for (const line of episode.ruled_out ?? []) {
     const about = aboutOption(candidate, line, { context });
-    if (about && targetAgrees(candidate, episode, line, context)) return { outcome: "ruled_out", line, command: about.span };
+    if (about && agrees(line)) return { outcome: "ruled_out", line, command: about.span };
   }
   if (!episode.resolved_at) return null;
   for (const line of episode.gitops_refs ?? []) {
-    if (aboutOption(candidate, line, { context }) && targetAgrees(candidate, episode, line, context)) return { outcome: "resolved" };
+    if (aboutOption(candidate, line, { context }) && agrees(line)) return { outcome: "resolved" };
   }
   for (const line of episode.verified_checks ?? []) {
-    if (aboutOption(candidate, line, { context }) && targetAgrees(candidate, episode, line, context)) return { outcome: "resolved" };
+    if (aboutOption(candidate, line, { context }) && agrees(line)) return { outcome: "resolved" };
   }
   // A cause is prose about what went wrong. Only the option quoted whole counts there.
-  if (aboutOption(candidate, episode.root_cause, { byName: false, context }) && targetAgrees(candidate, episode, episode.root_cause, context)) return { outcome: "resolved" };
+  if (aboutOption(candidate, episode.root_cause, { byName: false, context }) && agrees(episode.root_cause)) return { outcome: "resolved" };
   // A decision id the option and the episode both carry says nothing here: on the option it
   // marks a fence the option ran into, and the episode may have been resolved by another
   // action on the same resource.
@@ -1255,6 +1302,14 @@ function correlateOptionEvals(sources) {
   // namespace and resource name, with the keys of the hypotheses that do it.
   const rivals = new Map();
   const rivalKey = (facts) => `${facts.verb}\u0000${facts.kind}\u0000${facts.namespace}\u0000${facts.target}`;
+  // For each episode, every option linked to it. Two of them are one action on one target
+  // when their hypothesis and their resource are the same and neither kind nor namespace
+  // says otherwise. What then tells them apart is the change each proposed.
+  const slots = new Map();
+  const alike = (left, right) => !left || !right || left === right;
+  const changesOf = (episode, facts) => new Set((slots.get(episode.id) ?? [])
+    .filter((other) => other.hash === facts.hash && other.target === facts.target && alike(other.kind, facts.kind) && alike(other.namespace, facts.namespace))
+    .map((other) => other.change));
   for (const evaluation of evaluations) {
     const summary = evaluation.summary;
     // A row that names no backend cannot be laid at one's door.
@@ -1300,6 +1355,8 @@ function correlateOptionEvals(sources) {
       if (!scoredIn.has(facts.target)) scoredIn.set(facts.target, []);
       scoredIn.get(facts.target).push(facts);
       for (const episode of linked) {
+        if (!slots.has(episode.id)) slots.set(episode.id, []);
+        slots.get(episode.id).push(facts);
         if (!rivals.has(episode.id)) rivals.set(episode.id, new Map());
         const key = rivalKey(facts);
         const byKey = rivals.get(episode.id);
@@ -1340,6 +1397,7 @@ function correlateOptionEvals(sources) {
         const context = {
           namespacesOf,
           competing: (facts) => (rivals.get(episode.id)?.get(rivalKey(facts))?.size ?? 0) > 1,
+          changesOf: (facts) => changesOf(episode, facts),
         };
         return { episode, ...(episodeOutcome(candidate, episode, context) ?? {}) };
       }).filter((item) => item.outcome);
@@ -1474,27 +1532,41 @@ function alternativeCandidates(sources) {
     const lineKey = `${episode.id}\u0000${alternativeKey(matchedLine)}`;
     if (hashed && !matchedCommand && lines.has(lineKey)) continue;
     lines.add(lineKey);
-    const quoted = shown(words);
+    // Two changes of one resource are two options. The change is named by its short revision,
+    // "rev_" and 12 characters of its fingerprint: no word of the manifest is shown.
+    const change = candidateFacts(candidate).change;
+    const revision = optionChangeRevision(change);
+    const named = shown(words);
+    const quoted = revision && !alternativeKey(words).split(" ").some((word) => revisionOf(word) !== "") ? `${named} ${revision}` : named;
     const target = hashed ? recoveredTarget(candidate, episode, matchedLine) : checkedTarget(candidate.target);
+    const changeKey = change ? `\u0000${change}` : "";
     const key = hashed
-      ? `${episode.id}\u0000${candidate.hypothesis_sha256}\u0000${candidate.target_sha256 ?? ""}`
-      : `${episode.id}\u0000${alternativeKey(candidate.hypothesis)}\u0000${JSON.stringify(target)}`;
+      ? `${episode.id}\u0000${candidate.hypothesis_sha256}\u0000${candidate.target_sha256 ?? ""}${changeKey}`
+      : `${episode.id}\u0000${alternativeKey(candidate.hypothesis)}\u0000${JSON.stringify(target)}${changeKey}`;
     // The same option of the same incident is one item, whether its row was hashed or not.
     const optionHash = hashed ? candidate.hypothesis_sha256 : hashOptionHypothesis(candidate.hypothesis);
     const targetHash = hashed ? (candidate.target_sha256 ?? "") : (target.resource ? hashOptionTarget(target.resource) : "");
-    const once = `${episode.id}\u0000${optionHash}\u0000${targetHash}`;
+    const once = `${episode.id}\u0000${optionHash}\u0000${targetHash}${changeKey}`;
     if (seen.has(key) || seen.has(once)) continue;
     seen.add(key);
     seen.add(once);
     // Already written down: a decision in force lists this option for this incident, whatever
     // score and backend the line it was written with names, in these words or in words with
-    // the same hash.
+    // the same hash. For an option with a fingerprint the line must name its revision too: a
+    // line that names another change, or none, is not about this one.
     const written = alternativeKey(`${quoted} [${episode.id}]`);
     const marker = ` [${episode.id.toLowerCase()}]`;
     const recorded = decisions.some((row) => (row.alternatives_rejected ?? []).some((item) => {
       const text = alternativeKey(item);
-      if (text === written || text.startsWith(`${written} `)) return true;
       const cut = text.indexOf(marker);
+      if (change !== "") {
+        if (cut <= 0) return false;
+        const before = text.slice(0, cut).split(" ");
+        const revisions = before.map((word) => revisionOf(word)).filter(Boolean);
+        if (revisions.length === 0 || !revisions.every((found) => change.startsWith(found))) return false;
+        return hashOptionHypothesis(before.filter((word) => !revisionOf(word)).join(" ")) === optionHash;
+      }
+      if (text === written || text.startsWith(`${written} `)) return true;
       return cut > 0 && hashOptionHypothesis(text.slice(0, cut)) === optionHash;
     }));
     if (recorded) continue;

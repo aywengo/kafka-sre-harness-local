@@ -293,6 +293,11 @@ test("the pages say what a dream does with option scores, and the help says a dr
     assert.equal(memory.includes(word), true, `memory-architecture.md names ${word}`);
   }
   assert.equal(/name the same decision and the target key holds|`gitops <verb> Kind\/name` has its key/.test(memory), false, "the page no longer gives the two shortcuts");
+  // Two manifests for one resource are two changes: the fingerprint, what is screened, the short revision, and the abstention.
+  for (const word of ["`change_sha256`", "`hashOptionChange`", "`ksre:option-change:v1`", "`optionChangeRevision`", "`rev_<12 hex>`", "`kind: Secret` at any depth", "gets no fingerprint and no candidate at all", "No word of a manifest is in a trace line or an action row", "a generic `gitops apply <Kind>/<name>` ref resolves neither manifest", "The revision of a manifest nobody scored is about none of them."]) {
+    assert.equal(memory.includes(word), true, `memory-architecture.md names ${word}`);
+  }
+  assert.match(await read("architecture.md"), /`change_sha256`/);
   assert.match(memory, /A candidate, hashed or plain, may hold `environment`: the one environment the write gate resolved for that option/);
   assert.match(await read("architecture.md"), /`dreamItemRevision`/);
   for (const name of ["architecture.md", "verifier.md"]) assert.match(await read(name), /`hypothesis_sha256` and `target_sha256`/, name);

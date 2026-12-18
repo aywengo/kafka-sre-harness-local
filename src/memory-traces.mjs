@@ -236,6 +236,14 @@ function optionEvalCandidate(value) {
     if (target.given || targetKind.given || kindHash.bad || typeof kindHash.value !== "string" || !SHA256_HEX.test(kindHash.value)) return null;
     out.target_kind_sha256 = kindHash.value;
   }
+  // The fingerprint of a GitOps change: a SHA-256 of the manifest the option proposed, beside
+  // a plain or a hashed hypothesis. It tells two changes of one resource apart. No word of
+  // the manifest is kept.
+  const change = read("change_sha256");
+  if (change.given) {
+    if (change.bad || typeof change.value !== "string" || !SHA256_HEX.test(change.value)) return null;
+    out.change_sha256 = change.value;
+  }
   // The one environment the write gate resolved for this option, or "" when it resolved none.
   // Without the field, the option is about the environment of its row.
   const environment = read("environment");
