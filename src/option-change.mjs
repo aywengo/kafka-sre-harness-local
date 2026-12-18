@@ -329,7 +329,8 @@ function parseDocument(rawLines) {
     while (at < lines.length) {
       const line = lines[at];
       if (line.raw.trim() === "") {
-        out.push("");
+        // A line of spaces only: the spaces past the indentation of the scalar are content.
+        out.push(blockIndent === null ? "" : line.raw.slice(blockIndent));
       } else {
         if (blockIndent === null) {
           if (line.indent <= parentIndent) break;
@@ -779,25 +780,29 @@ export function applyUnifiedDiff(baseText, diffText) {
 
 // ---- the two fingerprints ------------------------------------------------------------------
 
-// A manifest as the text that is hashed: \n line ends, no spaces or tabs at the end of a
-// line, no blank lines before or after.
+// A manifest as the text that is hashed: \r\n and \r line ends become \n, and nothing else
+// is changed. Spaces at the end of a line are content in a literal block scalar, and so are
+// the blank lines that end one written with `|+`, so both are kept, as are blank lines
+// before and after. "" for text that is only spaces and line ends.
 export function changeBody(text) {
-  return String(text).replace(/\r\n?/g, "\n").split("\n").map((line) => line.replace(/[ \t]+$/, "")).join("\n").replace(/^\n+|\n+$/g, "");
+  const normal = String(text).replace(/\r\n?/g, "\n");
+  return normal.trim() === "" ? "" : normal;
 }
 
-// A diff as the text that is hashed: \n line ends, no blank lines around it, no spaces or
-// tabs at the end of a line, and everything else as it is: the file headers, the position
-// of every hunk, and every removed, added and unchanged line. An unchanged empty line keeps
-// its one space. "" for text that is not a diff.
+// A diff as the text that is hashed: \n line ends, and from its first header line to the
+// last line of its last hunk every line as it is, character for character: the file headers,
+// the position of every hunk, and every removed, added and unchanged line with the spaces
+// it ends in. Only blank lines before the diff and after its last hunk are left out: they
+// are not lines of it. "" for text that is not a diff.
 export function patchBody(text) {
   const parsed = parseUnifiedDiff(text);
   if (!parsed) return "";
-  const tidy = (line) => line.replace(/[ \t]+$/, "");
-  const out = [...parsed.preamble.map(tidy), tidy(parsed.oldHeader), tidy(parsed.newHeader)];
+  const out = [...parsed.preamble, parsed.oldHeader, parsed.newHeader];
   for (const hunk of parsed.hunks) {
-    out.push(tidy(hunk.header));
+    out.push(hunk.header);
     for (const line of hunk.lines) {
-      out.push(`${line.op}${tidy(line.text)}`);
+      // An unchanged empty line written with no space is kept with none.
+      out.push(line.bare ? "" : `${line.op}${line.text}`);
       if (line.noNewline) out.push(NO_NEWLINE);
     }
   }

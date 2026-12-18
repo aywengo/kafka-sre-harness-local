@@ -315,6 +315,24 @@ test("the pages say what a dream does with option scores, and the help says a dr
   ]) {
     assert.equal(memory.includes(word), true, `memory-architecture.md names ${word}`);
   }
+  // Only the way a line ends is normalized, and a diff says its file is removed only with /dev/null.
+  for (const word of [
+    "`changeBody`", "`patchBody`",
+    "Before it is hashed `\\r\\n` and `\\r` line ends become `\\n`, and that is the only change `changeBody` makes.",
+    "Spaces at the end of a line are content in a literal block scalar (`|`)",
+    "the blank lines that end one written with `|+` or `>+`",
+    "`patchBody` changes `\\r\\n` and `\\r` line ends to `\\n` and nothing else.",
+    "every line is kept character for character",
+    "lines that are all removed do not say the file is removed",
+    "It is a `delete` only when the new file is `+++ /dev/null` and the diff is one hunk of removed lines that starts at line 1 and leaves nothing",
+    "as `@@ -8,1 +7,0 @@` does. Then it is an `apply`",
+    "It gives no candidate unless the caller gives an `operation`.",
+  ]) {
+    assert.equal(memory.includes(word), true, `memory-architecture.md names ${word}`);
+  }
+  for (const gone of ["spaces and tabs at the end of a line and blank lines before and after are taken away", "spaces and tabs at the end of a line and blank lines around it are taken away"]) {
+    assert.equal(memory.includes(gone), false, `the page no longer says: ${gone}`);
+  }
   assert.equal(memory.includes("For a diff it is the fingerprint of the new file"), false, "the page no longer says a diff alone has the fingerprint of its new file");
   for (const word of ["`src/option-change.mjs`", "`hashOptionPatch`", "`ksre:option-patch:v1`", "`applyUnifiedDiff`", "`parseStrictYamlDocs`", "`astHasSecret`", "`manifestIsClean`", "`diffIsClean`"]) {
     assert.equal((await read("architecture.md")).includes(word), true, `architecture.md names ${word}`);

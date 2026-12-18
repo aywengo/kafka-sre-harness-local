@@ -16,7 +16,7 @@
 import { createHash } from "node:crypto";
 import { appendAction } from "./memory.mjs";
 import { appendSessionTrace, MAX_OPTION_EVAL_COUNT, OPTION_EVAL_TARGET_KINDS, OPTION_EVAL_VERBS, optionEvalSummary, traceEnvironment } from "./memory-traces.mjs";
-import { applyUnifiedDiff, changeBody, diffAfter, diffBefore, diffIsClean, hashOptionChange, hashOptionPatch, manifestIsClean, patchBody, readFragment, readManifest } from "./option-change.mjs";
+import { applyUnifiedDiff, changeBody, diffAfter, diffBefore, diffIsClean, hashOptionChange, hashOptionPatch, manifestIsClean, parseUnifiedDiff, patchBody, readFragment, readManifest } from "./option-change.mjs";
 import { scrubText } from "./scrub.mjs";
 
 export { applyUnifiedDiff, astHasSecret, diffIsClean, hashOptionChange, hashOptionPatch, manifestIsClean, parseFlowNode, parseStrictYamlDocs, parseUnifiedDiff } from "./option-change.mjs";
@@ -385,14 +385,50 @@ function changeOf(option, explicitTarget, named = false) {
   if (diffs.length === 0) return null;
   const changeSha256 = hashOptionPatch(diffs[0]);
   if (!changeSha256) return null;
+  const operation = diffOperation(diffs[0], option.operation, named);
+  if (operation === null) return null;
   // What the diff is about: the kind and the name its new file shows, or else its old file,
   // or else the target the caller named.
-  const after = diffAfter(diffs[0]);
-  const manifest = readFragment(after) ?? readFragment(diffBefore(diffs[0]))
+  const manifest = readFragment(diffAfter(diffs[0])) ?? readFragment(diffBefore(diffs[0]))
     ?? (explicitTarget?.kind ? { kind: explicitTarget.kind, name: explicitTarget.resource ?? "", namespace: explicitTarget.namespace ?? "" } : null);
   if (!manifest && !named) return null;
-  // A diff that leaves nothing of the file removes it.
-  return { changeSha256, manifest, operation: after.trim() === "" ? "delete" : "apply" };
+  return { changeSha256, manifest, operation };
+}
+
+const OPERATION = /^[a-z][a-z-]{0,31}$/;
+
+// What a diff with no base does to its file, or null when the diff does not say and the
+// caller did not either. Lines that are all removed do not say the file is removed: a diff
+// with no context that takes one field out of a file shows only removed lines too.
+//   the new file is /dev/null   "delete", when the diff is one hunk of removed lines from
+//                               line 1 that leaves nothing. Anything else under that header
+//                               contradicts it, and so does another operation from the caller
+//   the old file is /dev/null   a new file: one hunk of added lines from nothing. Never "delete"
+//   neither                     the file is still there when a line stays or is added, or a
+//                               hunk starts after line 1 or leaves lines. Then it is "apply",
+//                               or what the caller says, and never "delete". When nothing
+//                               shows that, the caller must say what it is
+// `named` says the caller names the option by its own hypothesis, which needs no operation.
+function diffOperation(diffText, given, named) {
+  if (given !== undefined && !(typeof given === "string" && OPERATION.test(given))) return null;
+  const parsed = parseUnifiedDiff(diffText);
+  if (!parsed) return null;
+  const oldDevNull = /^--- \/dev\/null(?:\s|$)/.test(parsed.oldHeader);
+  const newDevNull = /^\+\+\+ \/dev\/null(?:\s|$)/.test(parsed.newHeader);
+  if (oldDevNull && newDevNull) return null;
+  const [first] = parsed.hunks;
+  const only = (op) => parsed.hunks.length === 1 && first.lines.every((line) => line.op === op);
+  if (newDevNull) {
+    if (!only("-") || first.oldStart !== 1 || first.newStart !== 0 || first.newCount !== 0) return null;
+    return given === undefined || given === "delete" ? "delete" : null;
+  }
+  if (oldDevNull) {
+    if (!only("+") || first.oldStart !== 0 || first.oldCount !== 0) return null;
+    return given === "delete" ? null : (given ?? "apply");
+  }
+  const survives = parsed.hunks.some((hunk) => hunk.oldStart > 1 || hunk.newStart > 0 || hunk.newCount > 0 || hunk.lines.some((line) => line.op !== "-"));
+  if (survives) return given === "delete" ? null : (given ?? "apply");
+  return given ?? (named ? "" : null);
 }
 
 // What an option proposes, as { hypothesis, target }, or null when no clean key can be

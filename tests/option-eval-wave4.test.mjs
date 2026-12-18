@@ -1703,9 +1703,16 @@ test("the fingerprint of a change is of the manifest alone, the same for a diff 
   const [changeA, changeB, changeC] = [TOPIC_A, TOPIC_B, TOPIC_C].map((text) => hashOptionChange(text));
   for (const change of [changeA, changeB, changeC]) assert.match(change, /^[0-9a-f]{64}$/);
   assert.equal(new Set([changeA, changeB, changeC]).size, 3);
-  assert.equal(changeB, createHash("sha256").update(`ksre:option-change:v1\0${TOPIC_B.trimEnd()}`).digest("hex"), "a prefix of its own, over the manifest with no blank line after it");
-  // Line ends, spaces at the end of a line and blank lines around it do not make another change. Anything else does.
-  for (const same of [TOPIC_B.replaceAll("\n", "\r\n"), `\n\n${TOPIC_B}\n\n`, TOPIC_B.replace("partitions: 12", "partitions: 12  \t"), TOPIC_B.trimEnd()]) assert.equal(hashOptionChange(same), changeB);
+  assert.equal(changeB, createHash("sha256").update(`ksre:option-change:v1\0${TOPIC_B}`).digest("hex"), "a prefix of its own, over the manifest as it is");
+  // The way a line ends, \r\n or \r or \n, does not make another change. Anything else does: spaces at the end of a
+  // line and blank lines before and after are content in a block scalar, and are never taken away.
+  for (const same of [TOPIC_B.replaceAll("\n", "\r\n"), TOPIC_B.replaceAll("\n", "\r"), TOPIC_B.replace("\n", "\r\n")]) assert.equal(hashOptionChange(same), changeB);
+  for (const other of [`\n\n${TOPIC_B}\n\n`, `\n${TOPIC_B}`, `${TOPIC_B}\n`, TOPIC_B.replace("partitions: 12", "partitions: 12 "), TOPIC_B.replace("partitions: 12", "partitions: 12  \t"), TOPIC_B.replace("name: orders", "name: orders "), TOPIC_B.trimEnd()]) {
+    assert.match(hashOptionChange(other), /^[0-9a-f]{64}$/);
+    assert.notEqual(hashOptionChange(other), changeB);
+    // And a field that holds one beside a field that holds the other says two things.
+    assert.equal(describeOption({ manifest: TOPIC_B, proposed: other }), null);
+  }
   for (const other of [TOPIC_B.replace("12", "13"), TOPIC_B.replace("  partitions", "   partitions"), TOPIC_B.replace("orders", "Orders"), `${TOPIC_B}  replicas: 3\n`]) assert.notEqual(hashOptionChange(other), changeB);
   for (const none of ["", " \n\t\n", null, undefined, 7, [TOPIC_B], { manifest: TOPIC_B }]) assert.equal(hashOptionChange(none), "");
 
@@ -1719,7 +1726,7 @@ test("the fingerprint of a change is of the manifest alone, the same for a diff 
   const patchB = hashOptionPatch(TOPIC_B_DIFF);
   for (const option of [
     { proposed: TOPIC_B }, { manifest: TOPIC_B }, { manifest_yaml: TOPIC_B }, { manifest: TOPIC_B, operation: "delete" },
-    { manifest: TOPIC_B, proposed: TOPIC_B.replaceAll("\n", "\r\n"), manifest_yaml: `\n${TOPIC_B}` },
+    { manifest: TOPIC_B, proposed: TOPIC_B.replaceAll("\n", "\r\n"), manifest_yaml: TOPIC_B.replaceAll("\n", "\r") },
     { base: TOPIC_A, diff: TOPIC_A_TO_B_DIFF }, { base_yaml: TOPIC_A, patch: TOPIC_A_TO_B_DIFF }, { base: TOPIC_B_BASE, diff: TOPIC_B_DIFF },
     { base: TOPIC_A.replaceAll("\n", "\r\n"), diff: TOPIC_A_TO_B_DIFF.replaceAll("\n", "\r\n") },
     { base: TOPIC_A, base_yaml: TOPIC_A, diff: TOPIC_A_TO_B_DIFF, patch: TOPIC_A_TO_B_DIFF, proposed: TOPIC_B },
@@ -1740,9 +1747,14 @@ test("the fingerprint of a change is of the manifest alone, the same for a diff 
     assert.equal(describeOption(option).changeSha256, patchB, Object.keys(option).join(","));
     assert.equal(describeOption(option).hypothesis, "gitops apply KafkaTopic/orders");
   }
-  for (const other of [TOPIC_B_DIFF.replace("orders.yaml\n+++", "orders-b.yaml\n+++"), TOPIC_B_DIFF.replace("@@ -1,7 +1,7 @@", "@@ -1,7 +1,7 @@ spec"), TOPIC_B_DIFF.replace("-  partitions: 6", "-  partitions: 3"), TOPIC_A_TO_B_DIFF]) {
+  for (const other of [
+    TOPIC_B_DIFF.replace("orders.yaml\n+++", "orders-b.yaml\n+++"), TOPIC_B_DIFF.replace("@@ -1,7 +1,7 @@", "@@ -1,7 +1,7 @@ spec"), TOPIC_B_DIFF.replace("-  partitions: 6", "-  partitions: 3"), TOPIC_A_TO_B_DIFF,
+    // Spaces at the end of an added, a removed and an unchanged line are part of the line.
+    TOPIC_B_DIFF.replace("+  partitions: 12", "+  partitions: 12 "), TOPIC_B_DIFF.replace("-  partitions: 6", "-  partitions: 6  "), TOPIC_B_DIFF.replace(" spec:", " spec: "), TOPIC_B_DIFF.replace("+  partitions: 12", "+  partitions: 12\t"),
+  ]) {
     assert.match(hashOptionPatch(other), /^[0-9a-f]{64}$/);
     assert.notEqual(hashOptionPatch(other), patchB);
+    assert.equal(describeOption({ diff: TOPIC_B_DIFF, patch: other }), null);
   }
   for (const none of ["", TOPIC_B, "--- a/x.yaml\n+++ b/x.yaml\n", "--- a/x.yaml\n+++ b/x.yaml\n@@ -1,2 +1,2 @@\n kind: KafkaTopic\n spec: none\n", "@@ -1 +1 @@\n-a: 1\n+a: 2\n", `${TOPIC_B_DIFF}${TOPIC_B_DIFF}`, TOPIC_B_DIFF.replace("+  partitions", "?  partitions"), null, 7, [TOPIC_B_DIFF]]) assert.equal(hashOptionPatch(none), "", String(none).slice(0, 40));
   // A base the diff does not apply to gives nothing, and the diff alone is not taken in its place. Nor is half a statement.
@@ -2607,6 +2619,217 @@ test("Secrets is a Secret too, a proposal with a Secret as its second document l
     const lettered = { ...a, change_sha256: `deadbeefcafe${"0".repeat(52)}` };
     assert.deepEqual(judged([[lettered, b]], { gitops_refs: [`${GENERIC} deadbeefcafe`] }), [["unknown", "unknown"]], mode);
     assert.deepEqual(judged([[lettered, b]], { gitops_refs: [`${GENERIC} rev_deadbeefcafe`] }), [["resolved", "unknown"]], mode);
+  }
+});
+
+// What a dream says of the options of one card, from disk: the rows a surface wrote, an episode a person recorded,
+// and what is read back. `words` are words of the manifests that no row may hold.
+async function judgedOnDisk(label, fields, episodeFields, words) {
+  const dir = path.join(await tempDir(label), "memory");
+  await episode(dir, { root_cause: "The brokers were set up wrongly.", finding_keys: [], ruled_out: [], verified_checks: [], ...episodeFields });
+  assert.deepEqual(await evaluation(dir, fields, { incidentId: INCIDENT }), { trace: true, action: true });
+  const lines = await optionEvalLines(dir);
+  assert.deepEqual([lines.traces.length, lines.actions.length], [1, 1], label);
+  for (const row of [lines.traces[0], lines.actions[0]]) assert.deepEqual(row.option_eval.candidates, fields.candidates, label);
+  for (const leak of words) assert.equal(lines.text.includes(leak), false, `${leak} (${label})`);
+  const sources = await sourcesOf(dir);
+  return { outcomes: optionEvalOutcomes(sources).map((item) => item.outcomes), found: calibrateOptionEvals(sources).totals.outcomes, staged: dreamCandidates(sources).filter((item) => item.kind === "decision-alternatives") };
+}
+
+test("spaces at the end of a line and the blank lines that end a block scalar are content: two manifests, or two diffs, that differ only in them are two changes", async () => {
+  const GENERIC = "gitops apply ConfigMap/broker-config";
+  const target = { kind: "ConfigMap", namespace: "kafka", resource: "broker-config" };
+  const configMap = (data) => `apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: broker-config\n  namespace: kafka\ndata:\n${data}`;
+  const header = "--- a/config/broker-config.yaml\n+++ b/config/broker-config.yaml\n";
+  const pairs = {
+    // A literal block scalar: the spaces at the end of its line are in the value.
+    "manifests, spaces at the end of a line": [1, 2].map((count) => ({ proposed: configMap(`  server.properties: |\n    log.dirs=/var/lib/kafka${" ".repeat(count)}\n    num.partitions=3\n`) })),
+    // A block scalar that keeps the blank lines after it: one more blank line is one more line break in the value.
+    "manifests, blank lines kept by |+": [2, 3].map((count) => ({ proposed: configMap(`  server.properties: |+\n    num.partitions=3${"\n".repeat(count)}`) })),
+    "diffs, spaces at the end of an added line": [1, 2].map((count) => ({ target, diff: `${header}@@ -8,2 +8,2 @@\n-    log.dirs=/data\n+    log.dirs=/var/lib/kafka${" ".repeat(count)}\n     num.partitions=3\n` })),
+    "diffs, spaces at the end of a removed line": [1, 2].map((count) => ({ target, diff: `${header}@@ -8,2 +8,2 @@\n-    log.dirs=/var/lib/kafka${" ".repeat(count)}\n+    log.dirs=/data\n     num.partitions=3\n` })),
+    "diffs, spaces at the end of an unchanged line": [1, 2].map((count) => ({ target, diff: `${header}@@ -8,2 +8,2 @@\n     log.dirs=/var/lib/kafka${" ".repeat(count)}\n-    num.partitions=3\n+    num.partitions=6\n` })),
+    "diffs, blank lines added under |+": [1, 2].map((count) => ({ target, diff: `${header}@@ -8,1 +8,${1 + count} @@\n     num.partitions=3\n${"+\n".repeat(count)}` })),
+    "diffs, blank lines removed under |+": [1, 2].map((count) => ({ target, diff: `${header}@@ -8,${1 + count} +8,1 @@\n     num.partitions=3\n${"-\n".repeat(count)}` })),
+  };
+  const words = ["log.dirs", "num.partitions", "server.properties", "/var/lib", "/data", "apiVersion", "config/", "@@"];
+
+  // The values are two values to YAML too, and a line of spaces inside a block scalar keeps the spaces past its indentation.
+  const valueOf = (text) => parseStrictYamlDocs(text)[0].get("data").get("server.properties");
+  assert.deepEqual(pairs["manifests, spaces at the end of a line"].map((option) => valueOf(option.proposed)), ["log.dirs=/var/lib/kafka \nnum.partitions=3\n", "log.dirs=/var/lib/kafka  \nnum.partitions=3\n"]);
+  assert.deepEqual(pairs["manifests, blank lines kept by |+"].map((option) => valueOf(option.proposed)), ["num.partitions=3\n\n", "num.partitions=3\n\n\n"]);
+  assert.equal(valueOf(configMap("  server.properties: |\n    first\n      \n    last\n")), "first\n  \nlast\n");
+  assert.equal(valueOf(configMap("  server.properties: |\n    first\n  \n    last\n")), "first\n\nlast\n");
+
+  for (const [name, [first, second]] of Object.entries(pairs)) {
+    const isDiff = Object.hasOwn(first, "diff");
+    const hash = (option) => (isDiff ? hashOptionPatch(option.diff) : hashOptionChange(option.proposed));
+    const [changeFirst, changeSecond] = [hash(first), hash(second)];
+    for (const change of [changeFirst, changeSecond]) assert.match(change, /^[0-9a-f]{64}$/, name);
+    assert.notEqual(changeFirst, changeSecond, name);
+    const [revFirst, revSecond] = [changeFirst, changeSecond].map((change) => optionChangeRevision(change));
+    assert.notEqual(revFirst, revSecond, name);
+    // Without the spaces and the blank lines the two are one text: nothing else tells them apart.
+    const bare = (text) => text.split("\n").map((line) => line.trimEnd()).filter((line) => !["", "+", "-"].includes(line)).join("\n").replace(/@@.*@@/, "@@");
+    assert.equal(bare(isDiff ? first.diff : first.proposed), bare(isDiff ? second.diff : second.proposed), name);
+    // The way a line ends is still not content.
+    const crlf = (option) => (isDiff ? { ...option, diff: option.diff.replaceAll("\n", "\r\n") } : { proposed: option.proposed.replaceAll("\n", "\r\n") });
+    assert.deepEqual([hash(crlf(first)), hash(crlf(second))], [changeFirst, changeSecond], name);
+
+    // One option that holds both says two things, and is refused.
+    const both = isDiff ? { target, diff: first.diff, patch: second.diff } : { manifest: first.proposed, proposed: second.proposed };
+    assert.equal(describeOption(both), null, name);
+    assert.equal(canonicalOption(both), null, name);
+    assert.notEqual(describeOption(isDiff ? { target, diff: first.diff, patch: first.diff } : { manifest: first.proposed, proposed: first.proposed }), null, name);
+
+    for (const hashed of [false, true]) {
+      const mode = `${name}, ${hashed ? "hashed" : "plain text"}`;
+      const tag = `ws-${Object.keys(pairs).indexOf(name)}-${hashed ? "hashed" : "plain"}`;
+      assert.equal(scoredChange(both, hashed), null, mode);
+      const refused = optionEvalFields({ entries: [{ label: PROSE, selectable: true, option: both, score: liveScore(90) }], operator: "shown", hashCandidates: hashed });
+      assert.deepEqual([refused.option_count, Object.hasOwn(refused, "candidates")], [1, false], mode);
+
+      const fields = optionEvalFields({ entries: [first, second].map((option) => ({ label: PROSE, selectable: true, option, score: liveScore(90) })), operator: "shown", hashCandidates: hashed });
+      assert.deepEqual(fields.candidates.map((item) => item.change_sha256), [changeFirst, changeSecond], mode);
+      const { change_sha256: _one, ...one } = fields.candidates[0];
+      const { change_sha256: _two, ...two } = fields.candidates[1];
+      assert.deepEqual(one, two, `one action on one target (${mode})`);
+      if (!hashed) assert.deepEqual([one.hypothesis, one.target], [GENERIC, target], mode);
+      const leaks = hashed ? [...words, "broker-config", "ConfigMap", "gitops"] : words;
+      const about = { resources: ["kafka/ConfigMap/broker-config"] };
+
+      // A line that names no revision is about neither.
+      const generic = await judgedOnDisk(`${tag}-generic`, fields, { ...about, gitops_refs: [GENERIC], ruled_out: [`${GENERIC} did not bring the brokers back`] }, leaks);
+      assert.deepEqual([generic.outcomes, generic.found.matched, generic.found.resolved, generic.found.ruledOut, generic.staged.length], [[["unknown", "unknown"]], 0, 0, 0, 0], mode);
+      // A line that names one is about that one alone.
+      const named = await judgedOnDisk(`${tag}-named`, fields, { ...about, gitops_refs: [`${GENERIC} ${revFirst}`], ruled_out: [`${GENERIC} ${revSecond} did not bring the brokers back`] }, leaks);
+      assert.deepEqual([named.outcomes, named.found.matched, named.found.resolved, named.found.ruledOut, named.staged.length], [[["resolved", "ruled_out"]], 2, 1, 1, 1], mode);
+      assert.equal(named.staged[0].payload.alternative.startsWith(`${GENERIC} ${revSecond} [${INCIDENT}]`), true, mode);
+      const other = await judgedOnDisk(`${tag}-other`, fields, { ...about, gitops_refs: [`${GENERIC} ${revSecond}`] }, leaks);
+      assert.deepEqual([other.outcomes, other.found.matched, other.staged.length], [[["unknown", "resolved"]], 1, 0], mode);
+      const out = await judgedOnDisk(`${tag}-out`, fields, { ...about, ruled_out: [`${GENERIC} ${revFirst} did not bring the brokers back`] }, leaks);
+      assert.deepEqual([out.outcomes, out.found.ruledOut, out.staged.length], [[["ruled_out", "unknown"]], 1, 1], mode);
+    }
+  }
+});
+
+test("a diff says its file is removed only with /dev/null as the new file and every line of it removed: lines that are all removed are an apply when the file is shown to stay, and nothing when it is not", async () => {
+  const APPLY = "gitops apply KafkaTopic/orders";
+  const DELETE = "gitops delete KafkaTopic/orders";
+  const target = { kind: "KafkaTopic", namespace: "kafka", resource: "orders" };
+  const head = "--- a/topics/orders.yaml\n+++ b/topics/orders.yaml\n";
+  const removed = TOPIC_B.replace(/^/gm, "-").replace(/-$/, "");
+  const added = TOPIC_B.replace(/^/gm, "+").replace(/\+$/, "");
+  // One field taken out of a file that stays, with no context: every line is a removed line, and nothing is left to show.
+  const fieldOut = `${head}@@ -8,1 +7,0 @@\n-    retention.ms: 86400000\n`;
+  // The whole file removed.
+  const fileOut = `--- a/topics/orders.yaml\n+++ /dev/null\n@@ -1,7 +0,0 @@\n${removed}`;
+  // Every line removed from line 1, and the header does not say the file is gone.
+  const ambiguous = `${head}@@ -1,7 +0,0 @@\n${removed}`;
+  const newFile = `--- /dev/null\n+++ b/topics/orders.yaml\n@@ -0,0 +1,7 @@\n${added}`;
+
+  const said = (option) => {
+    const found = describeOption(option);
+    return found === null ? null : [found.hypothesis, found.verb];
+  };
+  assert.deepEqual(said({ diff: fieldOut, target }), [APPLY, "apply"]);
+  assert.deepEqual(said({ diff: fileOut, target }), [DELETE, "delete"]);
+  assert.deepEqual(said({ diff: fileOut }), [DELETE, "delete"], "the removed lines name the topic");
+  assert.deepEqual(describeOption({ diff: fileOut }).target, target);
+  assert.deepEqual(said({ diff: fileOut, target, operation: "delete" }), [DELETE, "delete"]);
+  assert.deepEqual(said({ diff: newFile }), [APPLY, "apply"]);
+  assert.deepEqual(said({ diff: newFile, operation: "create" }), ["gitops create KafkaTopic/orders", "create"]);
+  // The file is shown to stay by a line that stays, a line that is added, or a hunk that starts after line 1 or leaves lines.
+  for (const [name, diff] of Object.entries({
+    "a hunk after line 1": fieldOut,
+    "a line that stays": `${head}@@ -1,2 +1,1 @@\n apiVersion: kafka.strimzi.io/v1beta2\n-kind: KafkaTopic\n`.replace("-kind: KafkaTopic", "-note: old"),
+    "a line that is added": `${head}@@ -1,1 +1,1 @@\n-note: old\n+note: new\n`,
+    "a hunk that leaves lines": `${head}@@ -1,1 +1,3 @@\n-note: old\n`,
+    "a second hunk after line 1": `${head}@@ -1,1 +0,0 @@\n-note: old\n@@ -5,1 +3,0 @@\n-other: old\n`,
+  })) {
+    assert.deepEqual(said({ diff, target }), [APPLY, "apply"], name);
+    assert.deepEqual(said({ diff, target, operation: "apply" }), [APPLY, "apply"], name);
+    assert.deepEqual(said({ diff, target, operation: "patch" }), ["gitops patch KafkaTopic/orders", "patch"], name);
+    assert.equal(said({ diff, target, operation: "delete" }), null, `${name}: the file stays, so it is not a delete`);
+  }
+  // When nothing shows what happens to the file, the caller says it, or there is no candidate.
+  assert.deepEqual(said({ diff: ambiguous, target, operation: "delete" }), [DELETE, "delete"]);
+  assert.deepEqual(said({ diff: ambiguous, target, operation: "apply" }), [APPLY, "apply"]);
+  // A caller that names the option itself needs no operation.
+  assert.equal(describeOption({ hypothesis: "empty the orders file", diff: ambiguous }).changeSha256, hashOptionPatch(ambiguous));
+  const refused = {
+    "every line removed, with no /dev/null and no operation": { diff: ambiguous, target },
+    "the same, with no target": { diff: ambiguous },
+    "the first line removed, with no context": { diff: `${head}@@ -1,1 +0,0 @@\n-apiVersion: kafka.strimzi.io/v1beta2\n`, target },
+    "/dev/null with a line that stays": { diff: fileOut.replace("-spec:", " spec:"), target },
+    "/dev/null with a line that is added": { diff: `${fileOut}+kind: KafkaTopic\n`, target },
+    "/dev/null with a hunk after line 1": { diff: fileOut.replace("@@ -1,7 +0,0 @@", "@@ -2,7 +0,0 @@"), target },
+    "/dev/null with a hunk that leaves a line": { diff: fileOut.replace("@@ -1,7 +0,0 @@", "@@ -1,7 +0,1 @@"), target },
+    "/dev/null with a hunk that starts in a new file": { diff: fileOut.replace("@@ -1,7 +0,0 @@", "@@ -1,7 +1,0 @@"), target },
+    "/dev/null with two hunks": { diff: fileOut.replace("@@ -1,7 +0,0 @@", "@@ -1,3 +0,0 @@").replace("-metadata:", "-metadata:\n@@ -4,4 +0,0 @@"), target },
+    "/dev/null said to be an apply": { diff: fileOut, target, operation: "apply" },
+    "/dev/null said to be a patch": { diff: fileOut, target, operation: "patch" },
+    "/dev/null on both sides, removed": { diff: fileOut.replace("--- a/topics/orders.yaml", "--- /dev/null"), target },
+    "/dev/null on both sides, added": { diff: newFile.replace("+++ b/topics/orders.yaml", "+++ /dev/null"), target },
+    "a new file said to be a delete": { diff: newFile, operation: "delete" },
+    "a new file with a removed line": { diff: `${newFile}-note: old\n` },
+    "a new file with a line that stays": { diff: newFile.replace("+spec:", " spec:") },
+    "a new file that starts after nothing": { diff: newFile.replace("@@ -0,0 +1,7 @@", "@@ -1,0 +1,7 @@") },
+    "a new file with old lines": { diff: newFile.replace("@@ -0,0 +1,7 @@", "@@ -0,1 +1,7 @@") },
+    "an operation in upper case": { diff: fieldOut, target, operation: "Apply" },
+    "an operation that is not a word": { diff: fieldOut, target, operation: "apply now" },
+    "an operation that is empty": { diff: fieldOut, target, operation: "" },
+    "an operation that is not text": { diff: fieldOut, target, operation: 7 },
+    "an operation that is not text, on a whole removal": { diff: fileOut, target, operation: ["delete"] },
+  };
+  for (const [name, option] of Object.entries(refused)) {
+    assert.equal(describeOption(option), null, name);
+    assert.equal(canonicalOption(option), null, name);
+    for (const hashed of [false, true]) assert.equal(scoredChange(option, hashed), null, `${name} (${hashed ? "hashed" : "plain text"})`);
+  }
+  // Each of them is a diff that is read and is clean: it is what it does that is not known.
+  for (const [name, option] of Object.entries(refused)) assert.match(hashOptionPatch(option.diff), /^[0-9a-f]{64}$/, name);
+  // A whole manifest is not a diff: the caller's word for what is done with it stays what it was.
+  assert.deepEqual(said({ manifest: TOPIC_B, operation: "delete" }), [DELETE, "delete"]);
+  assert.deepEqual(said({ manifest: TOPIC_B }), [APPLY, "apply"]);
+
+  const words = [...MANIFEST_WORDS, "topics/", "/dev/null", "@@"];
+  for (const hashed of [false, true]) {
+    const mode = hashed ? "hashed" : "plain text";
+    const tag = `op-${hashed ? "hashed" : "plain"}`;
+    const fieldsOf = (options) => optionEvalFields({ entries: options.map((option) => ({ label: PROSE, selectable: true, option, score: liveScore(90) })), operator: "shown", hashCandidates: hashed });
+    // The refused ones leave no candidate on disk.
+    const dir = path.join(await tempDir(`${tag}-refused`), "memory");
+    const options = Object.values(refused);
+    for (let from = 0, row = 0; from < options.length; from += MAX_ASK_OPTIONS, row += 1) {
+      const none = fieldsOf(options.slice(from, from + MAX_ASK_OPTIONS));
+      assert.equal(Object.hasOwn(none, "candidates"), false, mode);
+      assert.deepEqual(await evaluation(dir, none, { when: `2026-12-08T10:${String(row).padStart(2, "0")}:00Z`, incidentId: INCIDENT }), { trace: true, action: true });
+    }
+    const empty = await optionEvalLines(dir);
+    assert.equal(empty.traces.length, Math.ceil(options.length / MAX_ASK_OPTIONS), mode);
+    for (const leak of [...words, "candidates", "change_sha256", "hypothesis", "orders", "delete", "apply"]) assert.equal(empty.text.includes(leak), false, `${leak} (${mode})`);
+
+    // One card: the field taken out, which is an apply, and the file removed, which is a delete. One target.
+    const fields = fieldsOf([{ diff: fieldOut, target }, { diff: fileOut, target }, { diff: ambiguous, target }]);
+    assert.equal(fields.option_count, 3, mode);
+    assert.deepEqual(fields.candidates.map((item) => item.change_sha256), [hashOptionPatch(fieldOut), hashOptionPatch(fileOut)], mode);
+    if (hashed) {
+      assert.deepEqual(fields.candidates.map((item) => [item.hypothesis_sha256, item.verb, item.target_sha256, item.target_namespace_sha256, item.target_kind]), [APPLY, DELETE].map((text) => [hashOptionHypothesis(text), text.split(" ")[1], hashOptionTarget("orders"), hashOptionNamespace("kafka"), "kafkatopic"]), mode);
+    } else {
+      assert.deepEqual(fields.candidates.map((item) => [item.hypothesis, item.target]), [[APPLY, target], [DELETE, target]], mode);
+    }
+    const leaks = hashed ? [...words, "orders", "KafkaTopic", "gitops"] : words;
+    const about = { resources: ["kafka/KafkaTopic/orders"] };
+    const applied = await judgedOnDisk(`${tag}-apply`, fields, { ...about, gitops_refs: [APPLY] }, leaks);
+    assert.deepEqual([applied.outcomes, applied.found.matched, applied.found.resolved, applied.staged.length], [[["resolved", "unknown"]], 1, 1, 0], mode);
+    const deleted = await judgedOnDisk(`${tag}-delete`, fields, { ...about, gitops_refs: [DELETE] }, leaks);
+    assert.deepEqual([deleted.outcomes, deleted.found.matched, deleted.found.resolved, deleted.staged.length], [[["unknown", "resolved"]], 1, 1, 0], mode);
+    const split = await judgedOnDisk(`${tag}-split`, fields, { ...about, gitops_refs: [APPLY], ruled_out: [`${DELETE} did not bring the consumers back`] }, leaks);
+    assert.deepEqual([split.outcomes, split.found.matched, split.found.resolved, split.found.ruledOut, split.staged.length], [[["resolved", "ruled_out"]], 2, 1, 1, 1], mode);
+    assert.equal(split.staged[0].payload.alternative.startsWith(DELETE), true, mode);
+    const neither = await judgedOnDisk(`${tag}-neither`, fields, { ...about, gitops_refs: ["KafkaTopic/orders"] }, leaks);
+    assert.deepEqual([neither.outcomes, neither.found.matched], [[["unknown", "unknown"]], 0], mode);
   }
 });
 
