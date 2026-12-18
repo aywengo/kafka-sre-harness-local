@@ -1529,14 +1529,14 @@ function diagnoseCommand(cluster, symptom, topic) {
   return command;
 }
 
-// One check for one symptom: its command, read back through diagnose, with a topic only when every changed
-// topic behind it is one topic that is still there.
+// One check for one symptom: its command, read back through diagnose, with a topic only when exactly one
+// changed KafkaTopic resource is behind it and it is still there. Resources are counted, not names: two
+// changed topics named alike in two namespaces give no --topic.
 function checkFor(cluster, chosen, group) {
   let topic = null;
-  if (chosen === POST_CHECK_SYMPTOMS.topic) {
-    const names = new Set(group.map((entry) => (entry.deleted ? null : postCheckTopicName(entry))));
-    const [only] = names;
-    if (names.size === 1 && only !== null && safeTopicName(only)) topic = only;
+  if (chosen === POST_CHECK_SYMPTOMS.topic && group.length === 1 && !group[0].deleted) {
+    const only = postCheckTopicName(group[0]);
+    if (only !== null && safeTopicName(only)) topic = only;
   }
   let command = diagnoseCommand(cluster, chosen.symptom, topic);
   let parameters = topic && command ? { topic } : {};
@@ -1592,7 +1592,8 @@ function postCheckOf({ cluster, base, proposed, documents, found, trees, diff, t
   if (checks.length > 1) coverageReasons.push("multi-symptom");
   if (allNamespaces.size > 1) coverageReasons.push("multi-namespace");
   if (uncoveredNamespaces.length > 0 || unsafeNamespace) coverageReasons.push("namespace-mismatch");
-  if (unparsedBase && documents.length > 1) coverageReasons.push("unparsed-base");
+  // A base that is not read as a tree may hide a resource the proposal dropped, whatever the proposal holds.
+  if (unparsedBase) coverageReasons.push("unparsed-base");
   const complete = coverageReasons.length === 0;
   return {
     command: primary.command,

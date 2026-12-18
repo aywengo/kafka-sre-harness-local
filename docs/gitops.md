@@ -134,7 +134,7 @@ Post-check (not yet observed): kafka-sre diagnose --cluster demo --symptom ksre:
 Run it after the GitOps controller syncs. It is read-only, and until it runs it is not observed evidence.
 ```
 
-**What changed.** The checks follow the resources the change touches, not the order of the documents. Resources are matched across the two files by API group, kind, namespace and name. A resource that is added, removed, or whose parsed tree differs counts as changed. An unchanged resource beside it does not. When no parsed tree differs (a comment or a layout edit), the raw text of each document says which one changed. When the current file cannot be read as a tree, only a document whose raw text is the same on both sides is left out. The changed resources are sorted by API group, kind, namespace and name, so reordering the documents changes nothing in the result.
+**What changed.** The checks follow the resources the change touches, not the order of the documents. Resources are matched across the two files by API group, kind, namespace and name. A resource that is added, removed, or whose parsed tree differs counts as changed. An unchanged resource beside it does not. When no parsed tree differs (a comment or a layout edit), the raw text of each document says which one changed. When the current file cannot be read as a tree, only a document whose raw text is the same on both sides is left out, and the coverage is always partial, because what the change dropped may not be visible. The changed resources are sorted by API group, kind, namespace and name, so reordering the documents changes nothing in the result.
 
 Each changed resource maps to a symptom, using the pinned ontology's symptoms and their collectors:
 
@@ -142,7 +142,7 @@ Each changed resource maps to a symptom, using the pinned ontology's symptoms an
 | --- | --- | --- |
 | `KafkaUser`, `KafkaAccess`, or a `Kafka` whose listener TLS, authentication or certificate authorities change | `ksre:symptom/tls-handshake-failure` | `inspect-tls-cert-metadata` |
 | Any other kind (a `Kafka` with no TLS change, a `KafkaNodePool`, an Argo CD resource) | `ksre:symptom/broker-crashloop` | `inspect-storage-status`, `inspect-broker-health` |
-| `KafkaTopic` | `ksre:symptom/urp-spike` (with `--topic` only when every changed topic is one topic, still there, whose name is safe to print; see below) | `inspect-cfs-cpu-throttling`, `inspect-isr-status` |
+| `KafkaTopic` | `ksre:symptom/urp-spike` (with `--topic` only when exactly one `KafkaTopic` resource changed, it is still there, and its name is safe to print; two changed topics with the same name in two namespaces get no `--topic`; see below) | `inspect-cfs-cpu-throttling`, `inspect-isr-status` |
 
 A `Kafka` added or removed whole counts as a TLS change when it holds a TLS part. There is one check per symptom, at most three, always in the order of the table. The first is the primary check.
 
@@ -161,7 +161,7 @@ The reasons, in this order:
 | `multi-symptom` | The change calls for more than one check. |
 | `multi-namespace` | The changed resources run their workloads in more than one namespace. |
 | `namespace-mismatch` | A changed resource runs its workload outside the environment's namespace. Those namespaces are listed in `post_check.uncovered_namespaces`, but only names that are valid Kubernetes namespace names and that the scrubber leaves as they are. A namespace that is not listed still gives this reason. |
-| `unparsed-base` | The current file could not be read as a tree and holds more than one document. |
+| `unparsed-base` | The current file could not be read as a tree, so the full changed set could not be established. |
 
 The workload namespace of an Argo CD `Application` is its `spec.destination.namespace`, of an `AppProject` the environment's namespace, and of anything else its own namespace.
 

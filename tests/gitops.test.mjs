@@ -2312,11 +2312,17 @@ test("a verified proposal names one read-only diagnose post-check for the resour
       assert.equal(check.command, command, label);
       assert.match(check.command, POST_CHECK_COMMAND, label);
       assert.ok(check.command.length <= 200, label);
+      // A base that cannot be parsed hides what the change dropped, so its coverage is partial (round 3, fix 2).
+      const unparsed = typeof base === "string" && base.includes("&v ");
+      const coverage = unparsed
+        ? { coverage: "partial", complete: false, coverage_reasons: ["unparsed-base"] }
+        : { coverage: "complete", complete: true, coverage_reasons: [] };
       assert.deepEqual({ ...check, targets: undefined, changed_targets: undefined }, {
         command, cluster: "demo", namespace: label === "an Application" ? "argocd" : "kafka", targets: undefined, symptom, collectors, parameters,
         checks: [{ command, symptom, collectors, parameters }], commands: [command], changed_targets: undefined,
-        coverage: "complete", complete: true, coverage_reasons: [], uncovered_namespaces: [], observed: false, observed_collectors: [],
+        ...coverage, uncovered_namespaces: [], observed: false, observed_collectors: [],
       }, label);
+      assert.equal(preview(decision).includes("\nPost-check coverage: partial (unparsed-base). The checks above do not cover the whole change.\n"), unparsed, label);
       // The same targets as the rollback, in identity order rather than document order.
       const asSet = (list) => list.map((item) => JSON.stringify(item)).sort();
       assert.deepEqual(asSet(check.targets), asSet(decision.rollback.targets), label);
@@ -2668,6 +2674,107 @@ test("with a base that is not read as a tree, a document only in the base is a d
     assert.equal(check.command, `kafka-sre diagnose --cluster demo --symptom ${URP}`);
     assert.deepEqual(check.coverage_reasons, ["unparsed-base"]);
   });
+});
+
+// ---- round 3: count changed topic resources, and an unparsed base is always partial
+
+test("two changed KafkaTopics named orders in two namespaces give no --topic, in either document order", async () => {
+  const orders = (namespace, options = {}) => topic(3, { name: "orders", namespace, ...options });
+  const runs = await postCheckOfBoth("same name, two namespaces", bothOrders("orders in kafka and orders in other-ns",
+    [orders("kafka"), orders("other-ns")], [orders("kafka", { compression: "lz4" }), orders("other-ns", { compression: "lz4" })]));
+  for (const { name, decision } of runs) {
+    const check = decision.postCheck;
+    assert.equal(check.command, `kafka-sre diagnose --cluster demo --symptom ${URP}`, name);
+    assert.deepEqual(check.parameters, {}, name);
+    assert.deepEqual(check.changed_targets.map((item) => [item.namespace, item.name, item.deleted]), [["kafka", "orders", false], ["other-ns", "orders", false]], name);
+    assert.deepEqual([check.complete, check.coverage, check.coverage_reasons, check.uncovered_namespaces], [false, "partial", ["multi-namespace", "namespace-mismatch"], ["other-ns"]], name);
+  }
+});
+
+// A base whose first document has no metadata.name: the scanner cannot read it, so neither a tree nor the
+// raw blocks can say what the proposal dropped. The proposal keeps only the topic.
+const UNREADABLE_BASE = `apiVersion: kafka.strimzi.io/v1\nkind: KafkaUser\nmetadata:\n  namespace: kafka\n---\n${topic(3)}`;
+const DROPPED_PROPOSAL = topic(3, { compression: "lz4" });
+const UNPARSED_COVERAGE_LINE = "\nPost-check coverage: partial (unparsed-base). The checks above do not cover the whole change.\n";
+
+test("a base the scanner cannot read makes the coverage partial even when the proposal holds one document", async () => {
+  await withFixture({ kind: "pass" }, async (fixture, verifier) => {
+    const decision = await decide({ base: UNREADABLE_BASE, proposed: DROPPED_PROPOSAL }, verifier);
+    assert.equal(decision.word, "allow", decision.reason);
+    assert.equal(decision.verified, true);
+    assert.equal(decision.rollback.status, "withheld");
+    assert.deepEqual(decision.rollback.reasons, ["unparseable-or-ambiguous-base"]);
+    const check = decision.postCheck;
+    assert.deepEqual([check.complete, check.coverage], [false, "partial"]);
+    assert.ok(check.coverage_reasons.includes("unparsed-base"), JSON.stringify(check.coverage_reasons));
+    assert.deepEqual([check.observed, check.observed_collectors], [false, []]);
+    assert.ok(preview(decision).includes(UNPARSED_COVERAGE_LINE));
+    capture("post-check unreadable base, one proposed document", preview(decision));
+  });
+});
+
+test("through the CLI, a base the scanner cannot read gives a partial post-check that earns no observed credit", async () => {
+  const cited = lookupRecord({
+    id: "overlay:runbooks/isr-shrink.md#1", provenance: "org-overlay", kind: "runbook", component: "kafka", version: "4.3.2",
+    conditions: ["ISR shrinks on one broker only"], required_collectors: [ISR], title: "ISR shrink", text: "Check the in-sync replicas.",
+    source: { path: "runbooks/isr-shrink.md", lines: [36, 43], upstream: [] },
+  });
+  const fixture = await startFixture({ byTool: { plan_diagnostics: planScript([CFS, ISR]), lookup_kb: { kind: "pass", details: lookupDetails([cited]) } } });
+  const command = `kafka-sre diagnose --cluster demo --symptom ${URP} --topic events`;
+  try {
+    const emptyBin = keep(await temp("postcheck-unreadable-bin"));
+    const env = { KAFKA_SRE_VERIFIER_URL: fixture.url, KAFKA_SRE_VERIFIER_TIMEOUT_MS: "5000", PATH: emptyBin };
+    const w = await cliWorkspace("postcheck-unreadable", { base: UNREADABLE_BASE, proposed: DROPPED_PROPOSAL });
+    const memory = path.join(w.dir, "memory");
+    const own = ["--memory", memory, "--lock", path.join(w.dir, "loop.lock")];
+    const result = await runCli(["propose", ...argvOf(w.flags({ json: true })), ...own], { env });
+    assert.equal(result.code, 0, result.stderr);
+    const parsed = JSON.parse(result.stdout);
+    assert.equal(parsed.action, "allow");
+    assert.equal(parsed.rollback.status, "withheld");
+    assert.deepEqual(parsed.rollback.reasons, ["unparseable-or-ambiguous-base"]);
+    assert.equal(parsed.post_check.command, command);
+    assert.deepEqual([parsed.post_check.complete, parsed.post_check.coverage], [false, "partial"]);
+    assert.ok(parsed.post_check.coverage_reasons.includes("unparsed-base"));
+    assert.deepEqual([parsed.post_check.observed, parsed.post_check.observed_collectors], [false, []]);
+    // The text output says the same, on its coverage line.
+    const text = await runCli(["propose", ...argvOf(w.flags()), "--memory", path.join(w.dir, "memory-text"), "--lock", path.join(w.dir, "loop-text.lock")], { env });
+    assert.equal(text.code, 0, text.stderr);
+    assert.ok(text.stdout.includes(UNPARSED_COVERAGE_LINE), text.stdout);
+    // The action row: the post-check is a reference with zero observed credit.
+    const rows = await jsonLines(path.join(memory, "actions"));
+    const proposals = rows.filter((item) => item.row.kind === "propose");
+    assert.equal(proposals.length, 1);
+    assert.match(path.relative(memory, proposals[0].file), /^actions\/\d{4}-\d{2}\/log\.jsonl$/);
+    assert.equal(proposals[0].row.post_check_ref, command);
+    assert.equal(proposals[0].row.outcome, "proposed");
+    assert.equal(proposals[0].row.ref, parsed.proposal);
+    for (const { row } of await jsonLines(memory)) {
+      assert.notEqual(row.outcome, "observed");
+      assert.notEqual(row.observed, true);
+      if (Array.isArray(row.verified_checks)) assert.deepEqual(row.verified_checks, []);
+      assert.equal(JSON.stringify(row.observed_collectors ?? []), "[]");
+    }
+    const optionsFile = path.join(w.dir, "options.json");
+    await writeFile(optionsFile, JSON.stringify({
+      question: "Is the topic healthy after the sync?",
+      requiredCollectors: [CFS, ISR],
+      options: [{ label: "Read the topic", command: "kubectl --context demo-ctx -n kafka get kafkatopics -o json", observes: [ISR] }],
+    }));
+    const evalFile = path.join(w.dir, "eval.json");
+    await writeFile(evalFile, JSON.stringify({ enabled: true, backend: "deterministic", timeoutMs: 1500 }));
+    const options = await runCli(["options", "--cluster", "demo", "--config", w.config, "--file", optionsFile, "--option-eval-config", evalFile, "--no-llm", "--json", "--memory", memory], { env });
+    assert.equal(options.code, 0, options.stderr);
+    assert.deepEqual(JSON.parse(options.stdout).observed_collectors, []);
+    const outbox = keep(await temp("postcheck-unreadable-outbox"));
+    const triage = await runCli(["triage", "--file", "incidents/example-lag.json", "--config", "config/clusters.example.json", "--no-llm", "--cite", "--max-retries", "0", "--outbox", outbox, "--audit", path.join(outbox, "audit"), ...own], { env });
+    assert.equal(triage.code, 0, triage.stderr);
+    assert.match(triage.stdout, new RegExp(`Insufficient live evidence — run ${ISR} first`));
+    assert.equal(triage.stdout.includes(command), false, "the planned post-check is not cited as evidence");
+    assert.equal(fixture.requests.some((item) => item.url === "/v1/plan-diagnostics"), false, "nothing planned a diagnose run");
+  } finally {
+    await fixture.close();
+  }
 });
 
 test("through the CLI, both document orders persist the same TLS post_check_ref, and it earns no observed credit", async () => {
