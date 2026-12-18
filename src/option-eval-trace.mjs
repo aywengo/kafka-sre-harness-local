@@ -16,7 +16,7 @@
 import { createHash } from "node:crypto";
 import { appendAction } from "./memory.mjs";
 import { appendSessionTrace, MAX_OPTION_EVAL_COUNT, OPTION_EVAL_TARGET_KINDS, OPTION_EVAL_VERBS, optionEvalSummary, traceEnvironment } from "./memory-traces.mjs";
-import { applyUnifiedDiff, changeBody, diffAfter, diffBefore, diffIsClean, hashOptionChange, hashOptionPatch, manifestIsClean, parseUnifiedDiff, patchBody, readFragment, readManifest } from "./option-change.mjs";
+import { applyUnifiedDiff, astHasSecret, changeBody, diffAfter, diffBefore, diffIsClean, hashOptionChange, hashOptionPatch, manifestIsClean, parseStrictYamlDocs, parseUnifiedDiff, patchBody, readFragment, readManifest } from "./option-change.mjs";
 import { tokenize } from "./policy.mjs";
 import { holdsCredentialFlag, scrubText } from "./scrub.mjs";
 
@@ -359,7 +359,25 @@ function scrubberLeaves(strings) {
 
 const CREDENTIAL_FLAG_WORDS =
   "password|passwd|credentials?|passphrase|api[-_ ]?key|apikey|private[-_ ]?key|access[-_ ]?key|client[-_ ]?key|client[-_ ]?cert(?:ificate)?|kubeconfig|bearer|authorization";
-const CREDENTIAL_FLAG_NAME = new RegExp(`token(?![a-z])|secret(?![a-z])|${CREDENTIAL_FLAG_WORDS}`, "i");
+// Each letter is folded by hand and the lookahead is left as written, as src/scrub.mjs does:
+// with the i flag (?![a-z]) would turn away a capital too, and --tokenFile and --secretKey
+// would not be found. --tokens and --max-tokens are still left alone.
+function foldLetters(source) {
+  let out = "";
+  for (let i = 0; i < source.length; i += 1) {
+    if (source.startsWith("(?![a-z])", i)) {
+      out += "(?![a-z])";
+      i += "(?![a-z])".length - 1;
+      continue;
+    }
+    const ch = source[i];
+    if (ch >= "a" && ch <= "z") out += `[${ch}${ch.toUpperCase()}]`;
+    else if (ch >= "A" && ch <= "Z") out += `[${ch.toLowerCase()}${ch}]`;
+    else out += ch;
+  }
+  return out;
+}
+const CREDENTIAL_FLAG_NAME = new RegExp(foldLetters(`token(?![a-z])|secret(?![a-z])|${CREDENTIAL_FLAG_WORDS}`));
 // Beside a gated tool the write gate reads tokens and secrets as credential words too.
 const CREDENTIAL_FLAG_NAME_GATED = new RegExp(`token|secret|${CREDENTIAL_FLAG_WORDS}`, "i");
 const GATED_TOOL = /(?:^|[\s/'"\\])(?:kubectl|oc|helm|kafka-[a-z0-9-]+)(?![a-z0-9])/i;
@@ -434,27 +452,71 @@ function credentialWord(word, flagName) {
 // Whether a text holds no credential flag, no credential assignment and no URL with user
 // information, read both as the write gate splits it and as a shell would, with every
 // backslash taken away as well. A word that is itself a command (sh -c "...") is read the
-// same way, three deep; deeper than that it is refused.
-function commandTextIsClean(text, depth = 0, gated = false) {
-  if (typeof text !== "string" || CONTROL.test(text) || !leavesAlone(text)) return false;
+// same way, three deep; deeper than that it is refused. Only the words a shell makes are
+// read as commands: the write gate's split does not undo \" inside double quotes, so its
+// pieces of such a word are judged as words and not read again.
+//
+// A command is strict: a control character, a quote that is never closed, a backslash at
+// the very end and ANSI-C quoting refuse it. With `prose` the text is a sentence or an
+// argument of a tool call, where an apostrophe is only an apostrophe: what a shell cannot
+// read is then judged word by word with its quotes and backslashes taken away
+// (proseWordsAreClean). The caller of prose says which control characters it takes.
+function commandTextIsClean(text, depth = 0, gated = false, prose = false) {
+  if (typeof text !== "string" || (!prose && CONTROL.test(text)) || !leavesAlone(text)) return false;
+  if (prose && ANSI_C_QUOTE.test(text)) return false;
   const words = shellWords(text);
-  if (!words) return false;
+  if (!words) return prose && proseWordsAreClean(text);
   const beside = gated || GATED_TOOL.test(text);
   const flagName = beside ? CREDENTIAL_FLAG_NAME_GATED : CREDENTIAL_FLAG_NAME;
   for (const tokens of [tokenize(text), words]) {
     const bare = tokens.map((token) => token.replace(/\\/g, ""));
     if (!leavesAlone(tokens.join(" ")) || !leavesAlone(bare.join(" "))) return false;
-    for (const word of [...tokens, ...bare]) {
-      if (credentialWord(word, flagName)) return false;
-      if (word === text || !/[\s'"-]/.test(word)) continue;
-      if (depth >= MAX_WRAPPER_DEPTH) {
-        if (/[\s'"]/.test(word)) return false;
-        continue;
-      }
-      if (!commandTextIsClean(word, depth + 1, beside)) return false;
+    for (const word of [...tokens, ...bare]) if (credentialWord(word, flagName)) return false;
+  }
+  for (const word of words) {
+    if (word === text || !/[\s'"-]/.test(word)) continue;
+    if (depth >= MAX_WRAPPER_DEPTH) {
+      if (/[\s'"]/.test(word)) return false;
+      continue;
     }
+    if (!commandTextIsClean(word, depth + 1, beside, prose)) return false;
   }
   return true;
+}
+
+const ANSI_C_QUOTE = /\$['"]/;
+// Control characters other than a tab, a line feed and a carriage return.
+const HARD_CONTROL = /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f\u2028\u2029]/;
+// A line of a tool text that says the document is a Secret.
+const SECRET_KIND_LINE = /^\s*(?:-\s+)?["']?kind["']?\s*:\s*["']?secret(?:list|s)?["']?\s*,?\s*$/i;
+
+// A text a shell cannot read, judged without one: every quote and backslash is taken out of
+// each word, and no word may then be a credential flag, a credential assignment or a URL
+// with user information. A lone -- is also read together with the word after it.
+function proseWordsAreClean(text) {
+  const stripped = text.split(/\s+/).filter(Boolean).map((word) => word.replace(/['"\\]/g, ""));
+  const line = stripped.join(" ");
+  const glued = line.replace(/(^|\s)--\s+(?=\S)/g, "$1--").split(" ");
+  return leavesAlone(text) && leavesAlone(line) && ![...stripped, ...glued].some((word) => credentialWord(word, CREDENTIAL_FLAG_NAME_GATED));
+}
+
+// A hypothesis is one line of prose: no control character, as hypothesisText has it.
+function hypothesisIsClean(text) {
+  return typeof text === "string" && !CONTROL.test(text) && commandTextIsClean(text, 0, false, true);
+}
+
+// A key or a text of a tool call. It may hold tabs and several lines, as a manifest or a
+// query does: it is read whole by the scrubber and line by line as prose.
+// When the whole text is YAML or JSON that is read (src/option-change.mjs), a Secret at any
+// depth of it refuses it, written any way YAML allows. A line that says kind: Secret refuses
+// a text that is not read as YAML. A backslash at the end of a line joins it to the next for
+// a shell, so the text is read with those lines joined as well.
+function toolStringIsClean(text) {
+  if (HARD_CONTROL.test(text) || !leavesAlone(text)) return false;
+  const docs = parseStrictYamlDocs(text);
+  if (docs && astHasSecret(docs)) return false;
+  const joined = text.replace(/\\\r?\n/g, "");
+  return [text, joined].every((whole) => whole.split(/[\r\n]+/).every((line) => !SECRET_KIND_LINE.test(line) && commandTextIsClean(line, 0, false, true)));
 }
 
 // A command is one text, or a list of words that are all texts. Each word of a list is read
@@ -473,11 +535,11 @@ function credentialKey(name) {
 // Whether no key of a tool call names a credential and every key and text in it is clean.
 // The value was found to be plain data first (dataOnly), so reading it calls nothing.
 function toolTextIsClean(value) {
-  if (typeof value === "string") return commandTextIsClean(value);
+  if (typeof value === "string") return toolStringIsClean(value);
   if (value === null || typeof value !== "object") return true;
   if (Array.isArray(value)) return value.every((item) => toolTextIsClean(item));
   for (const name of Object.getOwnPropertyNames(value)) {
-    if (credentialKey(name) || !commandTextIsClean(name)) return false;
+    if (credentialKey(name) || !toolStringIsClean(name)) return false;
     if (!toolTextIsClean(value[name])) return false;
   }
   return true;
@@ -591,7 +653,9 @@ function diffOperation(diffText, given, named) {
 //   - the scrubber would change its command, its hypothesis, its tool name or its arguments
 //   - its command, its hypothesis or a text of its tool call holds a credential flag, a
 //     credential assignment or a URL with user information once the quotes and backslashes
-//     of a shell are taken away, or cannot be read as a shell would (commandTextIsClean)
+//     of a shell are taken away (commandTextIsClean). A command a shell cannot read is
+//     refused. A hypothesis or a tool text a shell cannot read (an apostrophe) is judged
+//     word by word, and a tool text may hold tabs and several lines
 //   - its command is a list with a word that is not a text, or a key of its tool call names
 //     a credential
 //   - it holds a manifest or a diff beside a command or a tool call: it cannot be both
@@ -612,7 +676,7 @@ export function describeOption(option) {
     const words = Array.isArray(option.command) ? option.command : [option.command];
     if (!commandIsClean(option.command) || !scrubberLeaves(words) || !readCommand(option.command)) return null;
   }
-  if (option.hypothesis !== undefined && (typeof option.hypothesis !== "string" || !commandTextIsClean(option.hypothesis))) return null;
+  if (option.hypothesis !== undefined && !hypothesisIsClean(option.hypothesis)) return null;
   const hasTool = option.toolName !== undefined || option.tool !== undefined;
   if (hasTool || option.arguments !== undefined || option.input !== undefined) {
     const strings = [];

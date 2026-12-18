@@ -3229,24 +3229,20 @@ test("a credential flag behind a shell quote or a backslash is still one: the co
   assert.notEqual(describeOption({ command: ["kubectl", "-n", "kafka", "get", "pods"] }), null);
   assert.equal(describeOption({ hypothesis: "restart the broker pod and watch the consumer lag" }).hypothesis, "restart the broker pod and watch the consumer lag");
   assert.equal(describeOption({ toolName: TOOL, input: { topic: "orders", namespace: "kafka", note: "the tokenizer of the search index" } }).hypothesis, `tool ${TOOL}`);
-  // What cannot be read with certainty is refused though it holds no credential: a wrapper whose inner quotes are
-  // escaped, which the write gate does not split as a shell does, one four deep, and a backslash the gate's split
-  // leaves at the end of a word with a dash in it.
-  const unsure = {
-    "a wrapper with escaped quotes": "sh -c \"sh -c 'sh -c \\\"kubectl -n kafka get pods\\\"'\"",
-    "a wrapper four deep": "sh -c \"sh -c 'sh -c \\\"sh -c \\\\\\\"kubectl get pods\\\\\\\"\\\"'\"",
+  // A wrapper is read as a shell reads it, so quotes that are escaped inside double quotes are only quotes, and a
+  // backslash before a space is only a space. Four deep it is refused though it holds no credential.
+  const wrapped = {
+    "a wrapper with an escaped quote": "sh -c \"kubectl -n kafka delete pod \\\"lab-broker-0\\\"\"",
+    "a wrapper three deep with escaped quotes": "sh -c \"sh -c 'sh -c \\\"kubectl -n kafka get pods\\\"'\"",
     "an escaped space after a dashed word": "kubectl -n kafka get pod lab-broker\\ x",
+    "tokens in a wrapper with no gated tool": "sh -c \"mytool run '--max-tokens' 5 '--tokens'\"",
   };
-  for (const [name, command] of Object.entries(unsure)) assert.equal(describeOption({ command }), null, name);
-  // So is ordinary text with a quote that is never closed, a line break or a tab, in a hypothesis and in a tool call.
-  for (const [name, option] of Object.entries({
-    "an apostrophe in a hypothesis": { hypothesis: "the broker's disk filled up" },
-    "an apostrophe in a tool text": { toolName: TOOL, input: { topic: "orders", note: "the operator's note" } },
-    "a line break in a hypothesis": { hypothesis: "restart the broker\nthen watch the lag" },
-    "a line break in a tool text": { tool: { name: "write", arguments: { path: "notes.md", content: "line one\nline two" } } },
-    "a tab in a tool text": { toolName: TOOL, input: { topic: "orders", note: "one\ttwo" } },
-  })) assert.equal(describeOption(option), null, name);
-  assert.notEqual(describeOption({ hypothesis: "the disk of the broker filled up" }), null);
+  for (const [name, command] of Object.entries(wrapped)) assert.notEqual(describeOption({ command }), null, name);
+  assert.equal(describeOption({ command: "sh -c \"sh -c 'sh -c \\\"sh -c \\\\\\\"kubectl get pods\\\\\\\"\\\"'\"" }), null, "a wrapper four deep");
+  // A command is strict: what a shell cannot read is refused, with or without a credential in it.
+  for (const command of ["kubectl get pods '--token secret", "kubectl get pods -l app=broker's", "kubectl get pods -n kafka\\", "kubectl get pods $\"x\"", "kubectl get pods\n-n kafka", "kubectl get pods\t-n kafka"]) {
+    assert.equal(describeOption({ command }), null, JSON.stringify(command));
+  }
   // The canonical key itself is as before. Only describing an option refuses.
   assert.equal(typeof canonicalHypothesisKey(`${QUOTED_READ} --kubeconfig /tmp/config`), "string");
 
@@ -3402,5 +3398,98 @@ test("a command that is a list is read word by word and as one line, and a tool 
     const kept = await optionEvalLines(dirTwo);
     for (const row of [kept.traces[0], kept.actions[0]]) assert.equal(row.option_eval.candidates.length, 2, mode);
     for (const leak of ["madeup", "token", "inner"]) assert.equal(kept.text.includes(leak), false, `${leak} (${mode})`);
+  }
+});
+
+test("a command is read strictly and a sentence or a tool text is not: an apostrophe and several lines keep their candidate, and a credential flag in any letter case, behind an escaped quote or beside an apostrophe leaves none", async () => {
+  const QUERY = "mcp__kafka__query";
+  const POD = { kind: "Pod", resource: "lab-broker-0" };
+  const TOPIC_YAML = "apiVersion: kafka.strimzi.io/v1beta2\nkind: KafkaTopic\nmetadata:\n  name: orders\nspec:\n  partitions: 3\n";
+  const kept = {
+    "a wrapper with an escaped quote": { command: "sh -c \"kubectl -n kafka delete pod \\\"lab-broker-0\\\"\"" },
+    "an apostrophe in a hypothesis": { hypothesis: "Check the broker's disk", target: POD },
+    "tabs and lines in a tool text": { toolName: QUERY, input: { query: "line 1\nline 2\tit" } },
+    "an apostrophe in a tool text": { toolName: QUERY, input: { query: "the operator's note\r\nand a second line" } },
+    "a manifest in a tool text": { toolName: "mcp__kafka-sre-verifier__check_manifest", input: { manifest: TOPIC_YAML } },
+    "tokens with no gated tool": { hypothesis: "raise '--max-tokens' to 5 and keep '--tokens'", target: POD },
+  };
+  for (const [name, option] of Object.entries(kept)) assert.notEqual(describeOption(option), null, name);
+  assert.equal(describeOption(kept["an apostrophe in a hypothesis"]).hypothesis, "Check the broker's disk");
+  assert.equal(describeOption(kept["tabs and lines in a tool text"]).hypothesis, `tool ${QUERY}`);
+  assert.notEqual(describeOption({ hypothesis: "do not raise --max-tokens", target: POD }), null);
+
+  const refused = {
+    // A capital after the word is still the word: --tokenFile and --secretKey, with no gated tool beside them.
+    "--tokenFile in a hypothesis": { hypothesis: "pass '--tokenFile' to the client", target: POD },
+    "--secretKey in a hypothesis": { hypothesis: "pass '--secretKey' to the client", target: POD },
+    "--tokenFile in a wrapper": { command: "sh -c \"mytool run '--tokenFile'\"" },
+    "--secretKey in a wrapper": { command: "sh -c \"mytool run '--secretKey'\"" },
+    "--TOKEN-FILE in a wrapper": { command: "sh -c \"mytool run '--TOKEN-FILE'\"" },
+    "--tokenFile in a tool text": { toolName: QUERY, input: { query: "run with '--tokenFile'" } },
+    // Behind a quote that is escaped inside double quotes.
+    "a flag behind an escaped quote": { command: "sh -c \"kubectl -n kafka get pods \\\"--token\\\" \\\"secret-val\\\"\"" },
+    // Beside an apostrophe, where a shell reads no words.
+    "a quoted flag after an apostrophe": { hypothesis: "broker's '--token' secret", target: POD },
+    "a quote inside a flag, never closed": { hypothesis: "--'token secret", target: POD },
+    "a spaced flag after an apostrophe": { hypothesis: "it's '-- token' secret-val", target: POD },
+    "an assignment after an apostrophe": { hypothesis: "the broker's password=secret-val", target: POD },
+    "user information after an apostrophe": { hypothesis: "don't open https://secret-val@cluster.local", target: POD },
+    "ANSI-C quoting in a hypothesis": { hypothesis: "the broker's $'--token' value", target: POD },
+    "ANSI-C quoting in a tool text": { toolName: QUERY, input: { query: "line 1\n$\"x\"" } },
+    "a line break in a hypothesis": { hypothesis: "restart the broker\nthen watch the lag", target: POD },
+    // In one line of a tool text of several.
+    "a quoted flag on a second line": { toolName: QUERY, input: { query: "line 1\n'--token' 'secret'" } },
+    "a quoted flag after an apostrophe on a second line": { toolName: QUERY, input: { query: "line 1\nit's '--password' secret-val\tx" } },
+    "a Secret in a tool text": { toolName: "mcp__kafka-sre-verifier__check_manifest", input: { manifest: "apiVersion: v1\nkind: Secret\nmetadata:\n  name: inner\n" } },
+    "a quoted Secret in a tool text": { toolName: "mcp__kafka-sre-verifier__check_manifest", input: { manifest: "apiVersion: v1\n\"kind\": 'SecretList'\n" } },
+    // A Secret in a tool text is read as YAML, written any way YAML allows.
+    "a Secret as JSON on one line": { toolName: QUERY, input: { query: "{\"apiVersion\":\"v1\",\"kind\":\"Secret\"}" } },
+    "a Secret in a flow mapping": { toolName: QUERY, input: { query: "apiVersion: v1\nkind: List\nitems:\n  - { kind: Secret }\n" } },
+    "a Secret with a comment after it": { toolName: QUERY, input: { query: "apiVersion: v1\nkind: Secret # note\n" } },
+    "a Secret written with escapes": { toolName: QUERY, input: { query: "apiVersion: v1\n\"k\\u0069nd\": \"S\\x65cret\"\n" } },
+    "a Secret as the second document": { toolName: QUERY, input: { query: `${TOPIC_YAML}---\napiVersion: v1\nkind: Secret\nmetadata:\n  name: inner\n` } },
+    // A backslash at the end of a line joins it to the next one.
+    "a flag over two lines": { toolName: QUERY, input: { query: "kubectl get pods --to\\\nken secret-val" } },
+    "a flag over two lines, CRLF": { toolName: QUERY, input: { query: "run --pass\\\r\nword secret-val" } },
+    // Refused though harmless: $ before a quote, a key of a manifest named as a credential is, and tokens
+    // beside an apostrophe, where the words are judged as beside a gated tool.
+    "a $ before a closing quote": { toolName: QUERY, input: { query: `${TOPIC_YAML}  pattern: '^orders-.*$'\n` } },
+    "a $ before a closing double quote": { toolName: QUERY, input: { query: "topic=~\"orders.*$\"" } },
+    "an authorization key in a manifest": { toolName: QUERY, input: { query: "kind: KafkaUser\nspec:\n  authorization:\n    type: simple\n" } },
+    "a secretName key in a manifest": { toolName: QUERY, input: { query: "spec:\n  secretName: inner\n" } },
+    "tokens beside an apostrophe": { hypothesis: "don't raise --max-tokens", target: POD },
+    "a bell in a tool text": { toolName: QUERY, input: { query: "line 1\u0007" } },
+    "a key of several lines with a flag": { toolName: QUERY, input: { "a\n'--token'": 1 } },
+  };
+  for (const [name, option] of Object.entries(refused)) assert.equal(describeOption(option), null, name);
+
+  for (const hashed of [false, true]) {
+    const mode = hashed ? "hashed" : "plain text";
+    const fieldsOf = (options) => optionEvalFields({ entries: options.map((option) => ({ label: PROSE, selectable: true, option, score: liveScore(80) })), operator: "shown", hashCandidates: hashed });
+    const rowsOf = async (label, options, check) => {
+      const dir = path.join(await tempDir(`${label}-${hashed ? "hashed" : "plain"}`), "memory");
+      let rows = 0;
+      for (let from = 0; from < options.length; from += MAX_ASK_OPTIONS, rows += 1) {
+        const some = options.slice(from, from + MAX_ASK_OPTIONS);
+        const fields = fieldsOf(some);
+        assert.equal(fields.option_count, some.length, mode);
+        check(fields, some);
+        assert.deepEqual(await evaluation(dir, fields, { when: `2026-12-08T10:${String(rows).padStart(2, "0")}:00Z`, incidentId: INCIDENT }), { trace: true, action: true });
+      }
+      const lines = await optionEvalLines(dir);
+      assert.deepEqual([lines.traces.length, lines.actions.length], [rows, rows], mode);
+      return lines;
+    };
+    // Every one that is kept is a candidate of its row.
+    const keptLines = await rowsOf("strict-kept", Object.values(kept), (fields, some) => assert.equal(fields.candidates.length, some.length, mode));
+    assert.equal([...keptLines.traces, ...keptLines.actions].reduce((sum, row) => sum + row.option_eval.candidates.length, 0), Object.keys(kept).length * 2, mode);
+    assert.equal(keptLines.text.includes("hypothesis_sha256"), hashed, mode);
+    // None that is refused is, alone or beside one that is kept.
+    const refusedLines = await rowsOf("strict-refused", Object.values(refused), (fields) => assert.equal(Object.hasOwn(fields, "candidates"), false, mode));
+    for (const leak of ["candidates", "hypothesis", "token", "TOKEN", "secret", "Secret", "password", "cluster.local", "mytool", "orders", "inner", "authorization", QUERY]) assert.equal(refusedLines.text.includes(leak), false, `${leak} (${mode})`);
+    const names = Object.keys(refused);
+    const besideLines = await rowsOf("strict-beside", names.flatMap((name, index) => (index % (MAX_ASK_OPTIONS - 1) === 0 ? [kept["a wrapper with an escaped quote"], refused[name]] : [refused[name]])), (fields) => assert.equal(fields.candidates.length, 1, mode));
+    for (const row of [...besideLines.traces, ...besideLines.actions]) assert.equal(row.option_eval.candidates.length, 1, mode);
+    for (const leak of ["token", "TOKEN", "secret", "Secret", "password", "cluster.local", "mytool", QUERY]) assert.equal(besideLines.text.includes(leak), false, `${leak} (${mode})`);
   }
 });
