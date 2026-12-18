@@ -3663,3 +3663,109 @@ test("an argument of a tool call that is a Secret as an object is refused as the
     await pass.close();
   }
 });
+
+test("an argument object and the same object written as JSON or YAML have one verdict: a kind of null, true or false, a text inside a text, a quoted kind with spaces, and an escaped kind beside another", async () => {
+  const APPLY = "mcp__kubernetes__resources_apply";
+  const SECRET_TEXT = "apiVersion: v1\nkind: Secret\nmetadata:\n  name: db\n";
+  const TOPIC_TEXT = "apiVersion: v1\nkind: KafkaTopic\nmetadata:\n  name: orders\n";
+  const quoted = (text) => JSON.stringify(text);
+  // The three ways one argument may be given: the object, its JSON in a text, and YAML in a text.
+  const waysOf = ({ native, yaml }) => [
+    { toolName: APPLY, input: native },
+    { tool: { name: APPLY, arguments: native } },
+    { toolName: APPLY, input: { manifest: JSON.stringify(native) } },
+    { toolName: APPLY, input: { manifest: JSON.stringify(native, null, 2) } },
+    { toolName: APPLY, input: { manifest: yaml } },
+  ];
+  const refusedBoth = {
+    "a kind of null": { native: { kind: null, name: "orders" }, yaml: "kind: null\nname: orders\n" },
+    "a kind of true": { native: { kind: true, name: "orders" }, yaml: "kind: true\nname: orders\n" },
+    "a kind of false": { native: { kind: false, name: "orders" }, yaml: "kind: false\nname: orders\n" },
+    "a Secret in a text inside the object": { native: { outer: { manifest: SECRET_TEXT } }, yaml: `outer:\n  manifest: ${quoted(SECRET_TEXT)}\n` },
+    "a quoted flag in a text inside the object": { native: { outer: { cmd: "kubectl get pods \"--token\" x" } }, yaml: "outer:\n  cmd: 'kubectl get pods \"--token\" x'\n" },
+    "a credential key inside a text inside the object": { native: { outer: { body: "{\"apiKey\":\"orders\"}" } }, yaml: "outer:\n  body: '{\"apiKey\":\"orders\"}'\n" },
+  };
+  for (const [name, forms] of Object.entries(refusedBoth)) {
+    for (const [index, option] of waysOf(forms).entries()) assert.equal(describeOption(option), null, `${name} (way ${index})`);
+  }
+  const keptBoth = {
+    "a quoted kind with spaces": { native: { kind: " Pod ", name: "orders" }, yaml: "kind: \" Pod \"\nname: orders\n" },
+    "a kind with a line break after it": { native: { kind: "Pod\n", name: "orders" }, yaml: "kind: \"Pod\\n\"\nname: orders\n" },
+    "a topic in a text inside the object": { native: { outer: { manifest: TOPIC_TEXT } }, yaml: `outer:\n  manifest: ${quoted(TOPIC_TEXT)}\n` },
+  };
+  for (const [name, forms] of Object.entries(keptBoth)) {
+    for (const [index, option] of waysOf(forms).entries()) assert.equal(describeOption(option)?.hypothesis, `tool ${APPLY}`, `${name} (way ${index})`);
+  }
+
+  // The rule for a kind: null, true and false are no kinds, in any case. The manifest screen asks the same rule.
+  for (const kind of ["null", "NULL", "Null", "true", "TRUE", "false", "FALSE", " null "]) assert.equal(isForbiddenKind(kind), true, kind);
+  for (const kind of ["Nullable", "trueish", "KafkaTopic", " Pod "]) assert.equal(isForbiddenKind(kind), false, kind);
+  for (const word of ["null", "true", "false", "NULL"]) assert.equal(manifestIsClean(`apiVersion: v1\nkind: ${word}\nmetadata:\n  name: orders\n`), false, word);
+  assert.equal(manifestIsClean(TOPIC_TEXT), true);
+
+  // Texts that are JSON only JSON reads (a key given twice), and escapes in a key and a word.
+  const nest = (levels, inner) => {
+    let text = JSON.stringify(inner);
+    for (let level = 0; level < levels; level += 1) text = JSON.stringify({ inner: text });
+    return text;
+  };
+  const refusedTexts = {
+    "a spaced kind after a key given twice": "{\"a\":1,\"a\":2,\" kind \":\" secret \"}",
+    "a Secret in a text after a key given twice": "{\"a\":1,\"a\":2,\"manifest\":\"apiVersion: v1\\nkind: Secret\"}",
+    "a credential key after a key given twice": "{\"a\":1,\"a\":2,\"outer\":{\"apiKey\":\"orders\"}}",
+    "a quoted flag in a text after a key given twice": "{\"a\":1,\"a\":2,\"cmd\":\"kubectl get pods '--token' x\"}",
+    "an escaped kind beside another kind": "{\"k\\u0069nd\":\"S\\x65cret\",\"kind\":\"KafkaTopic\"}",
+    "an escaped Secret in single quotes": "{'k\\x69nd': 'S\\u0065cret', 'kind': 'KafkaTopic'}",
+    "JSON in a text, six deep": nest(6, { kind: "KafkaTopic", name: "orders" }),
+    "JSON in a text, four deep": nest(4, { kind: "KafkaTopic", name: "orders" }),
+    // Read by neither YAML nor JSON: the kind stands behind a quote, in a text inside it.
+    "a Secret in a text in single quotes, a key given twice": "{'a':1,'a':2,'m':'kind: Secret'}",
+    "a Secret in a text, a key given twice and a comma too many": "{\"a\":1,\"a\":2,\"m\":\"kind: Secret\",}",
+    "a manifest of a Secret in a text, a comma too many": "{\"a\":1,\"a\":2,\"manifest\":\"apiVersion: v1\\nkind: Secret\",}",
+    // Refused though harmless, as the object { auth: "plain" } is: a key that names a credential by a part of it.
+    "a YAML key that names a credential by a part": "auth: plain\nname: orders\n",
+    "a Secret in JSON in a text, three deep": nest(3, { kind: "Secret", name: "db" }),
+  };
+  for (const [name, manifest] of Object.entries(refusedTexts)) assert.equal(describeOption({ toolName: APPLY, input: { manifest } }), null, name);
+  const keptTexts = {
+    "JSON in a text, three deep": nest(3, { kind: "KafkaTopic", name: "orders" }),
+    "a key given twice and nothing else": "{\"a\":1,\"a\":2,\"kind\":\"KafkaTopic\"}",
+    "a topic in a text that nothing reads": "{\"a\":1,\"a\":2,\"m\":\"kind: KafkaTopic\",}",
+    "a kind that ends a text inside JSON": JSON.stringify({ manifest: "apiVersion: v1\nkind: KafkaTopic" }),
+    "a kind that is part of another key": "sub-kind: Secret\nname: orders\n",
+    "a single-quoted kind with spaces": "{ ' kind ': ' Pod ', name: orders }",
+  };
+  for (const [name, manifest] of Object.entries(keptTexts)) assert.equal(describeOption({ toolName: APPLY, input: { manifest } })?.hypothesis, `tool ${APPLY}`, name);
+  assert.equal(describeOption({ toolName: APPLY, input: { auth: "plain", name: "orders" } }), null, "the object with that key is refused too");
+
+  const refused = [...Object.values(refusedBoth).flatMap(waysOf), ...Object.values(refusedTexts).map((manifest) => ({ toolName: APPLY, input: { manifest } }))];
+  const kept = [...Object.values(keptBoth).flatMap(waysOf), ...Object.values(keptTexts).map((manifest) => ({ toolName: APPLY, input: { manifest } }))];
+  for (const hashed of [false, true]) {
+    const mode = hashed ? "hashed" : "plain text";
+    const fieldsOf = (options) => optionEvalFields({ entries: options.map((option) => ({ label: PROSE, selectable: true, option, score: liveScore(80) })), operator: "shown", hashCandidates: hashed });
+    const rowsOf = async (label, options, check) => {
+      const dir = path.join(await tempDir(`${label}-${hashed ? "hashed" : "plain"}`), "memory");
+      let rows = 0;
+      for (let from = 0; from < options.length; from += MAX_ASK_OPTIONS, rows += 1) {
+        const some = options.slice(from, from + MAX_ASK_OPTIONS);
+        const fields = fieldsOf(some);
+        assert.equal(fields.option_count, some.length, mode);
+        check(fields);
+        assert.deepEqual(await evaluation(dir, fields, { when: `2026-12-08T10:${String(rows).padStart(2, "0")}:00Z`, incidentId: INCIDENT }), { trace: true, action: true });
+      }
+      const lines = await optionEvalLines(dir);
+      assert.deepEqual([lines.traces.length, lines.actions.length], [rows, rows], mode);
+      return lines;
+    };
+    const refusedLines = await rowsOf("one-verdict-refused", refused, (fields) => assert.equal(Object.hasOwn(fields, "candidates"), false, mode));
+    for (const row of [...refusedLines.traces, ...refusedLines.actions]) assert.equal(Object.hasOwn(row.option_eval, "candidates"), false, mode);
+    for (const leak of ["candidates", "hypothesis", "Secret", "token", "apiKey", "orders", "\"db\"", APPLY]) assert.equal(refusedLines.text.includes(leak), false, `${leak} (${mode})`);
+    const keptLines = await rowsOf("one-verdict-kept", kept, (fields) => assert.equal(fields.candidates.length, fields.option_count, mode));
+    assert.equal([...keptLines.traces, ...keptLines.actions].reduce((sum, row) => sum + row.option_eval.candidates.length, 0), kept.length * 2, mode);
+    // One refused beside one kept: the kept one is the only candidate.
+    const [first] = kept;
+    const besideLines = await rowsOf("one-verdict-beside", refused.flatMap((option, index) => (index % (MAX_ASK_OPTIONS - 1) === 0 ? [first, option] : [option])), (fields) => assert.equal(fields.candidates.length, 1, mode));
+    for (const row of [...besideLines.traces, ...besideLines.actions]) assert.equal(row.option_eval.candidates.length, 1, mode);
+    for (const leak of ["Secret", "token", "apiKey", "\"db\""]) assert.equal(besideLines.text.includes(leak), false, `${leak} (${mode})`);
+  }
+});

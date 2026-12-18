@@ -487,21 +487,33 @@ function commandTextIsClean(text, depth = 0, gated = false, prose = false) {
 const ANSI_C_QUOTE = /\$['"]/;
 // Control characters other than a tab, a line feed and a carriage return.
 const HARD_CONTROL = /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f\u2028\u2029]/;
-// A `kind` key in a tool text that is not read as YAML, with what follows it on its line,
+// A `kind` key in a tool text, read as text, with what follows it on its line,
 // and the one plain word that may follow: `kind: Pod`, `"kind":"Pod",`.
-const KIND_IN_TEXT = /(?:^|[\s{,["'-])kind["']?[ \t]*:[ \t]*/gim;
-const KIND_WORD_IN_TEXT = /^["']?([^\s"',}\]#]+)["']?(?:[\s,}\]#]|$)/;
+// The key may stand in quotes with spaces around it, as `" kind "` does, and so may the word.
+const KIND_IN_TEXT = /(?:^|[\s{,[])(?:"[ \t]*kind[ \t]*"|'[ \t]*kind[ \t]*'|kind)[ \t]*:[ \t]*/gim;
+// A bare word may end at the quote that closes a text it stands in: "...\nkind: Pod".
+const KIND_WORD_IN_TEXT = /^(?:"([^"\\]*)"|'([^']*)'|([^\s"',}\]#]+))(?:[\s,}\]#"']|$)/;
+// \u0069 and \x65 are i and e: the escapes of printable ASCII, which a quoted key or word may hold.
+const ASCII_ESCAPE = /\\u00([2-7][0-9a-fA-F])|\\x([2-7][0-9a-fA-F])/g;
 
 // Whether a text names a kind that is forbidden, read as text and not as YAML: every `kind`
 // key in it, wherever it stands on a line, must be followed by one plain word that
 // isForbiddenKind lets through. So `{"kind":["Secret"]}`, `kind: v1/Secret` and
 // `kind: { name: Secret }` are refused as the objects they stand for are, and so is a Secret
 // inside a block scalar, which YAML reads as a text.
-function textHoldsForbiddenKind(text) {
-  for (const found of text.matchAll(KIND_IN_TEXT)) {
-    const [rest] = text.slice(found.index + found[0].length).split(/[\r\n]/, 1);
-    const word = KIND_WORD_IN_TEXT.exec(rest);
-    if (!word || isForbiddenKind(word[1])) return true;
+// The text is searched as it is and with its ASCII escapes undone, so "k\u0069nd":"S\x65cret"
+// is found beside another kind.
+// An escaped line break or tab is the space it stands for, so "Pod\n" is the word Pod.
+function textHoldsForbiddenKind(given) {
+  const text = given.replace(/\\[nrt]/g, " ");
+  const unescaped = text.replace(ASCII_ESCAPE, (_, u, x) => String.fromCharCode(parseInt(u ?? x, 16)));
+  for (const whole of unescaped === text ? [text] : [text, unescaped]) {
+    for (const found of whole.matchAll(KIND_IN_TEXT)) {
+      const [rest] = whole.slice(found.index + found[0].length).split(/[\r\n]/, 1);
+      const word = KIND_WORD_IN_TEXT.exec(rest);
+      const kindWord = word && (word[1] ?? word[2] ?? word[3]);
+      if (!word || isForbiddenKind(kindWord)) return true;
+    }
   }
   return false;
 }
@@ -527,12 +539,54 @@ function hypothesisIsClean(text) {
 // depth of it refuses it, written any way YAML allows. Read or not, the text is also searched
 // for a `kind` that is forbidden (textHoldsForbiddenKind). A backslash at the end of a line joins it to the next for
 // a shell, so the text is read with those lines joined as well.
-function toolStringIsClean(text) {
+//
+// What the text holds once it is read is screened again, so a text inside a text is judged as
+// it would be on its own: every key and every scalar of the YAML that was read, and, for
+// JSON that YAML does not read (a key given twice), what JSON.parse makes of it. A manifest
+// written as a string inside JSON inside a string is found that way. `parseDepth` counts the
+// texts inside texts: more than MAX_PARSE_DEPTH of them is refused.
+function toolStringIsClean(text, parseDepth = 0) {
+  if (parseDepth > MAX_PARSE_DEPTH) return false;
   if (HARD_CONTROL.test(text) || !leavesAlone(text)) return false;
   const docs = parseStrictYamlDocs(text);
   if ((docs && astHasSecret(docs)) || textHoldsForbiddenKind(text)) return false;
+  let read = docs !== null;
+  if (docs) {
+    if (!docs.every((doc) => parsedNodeIsClean(doc, text, parseDepth))) return false;
+  } else if (/^[\s\uFEFF]*[[{]/.test(text)) {
+    let parsed;
+    try {
+      parsed = JSON.parse(text);
+      read = true;
+    } catch {
+      read = false;
+    }
+    if (read && !(dataOnly(parsed, [], { left: MAX_OPTION_NODES }) && toolTextIsClean(parsed, parseDepth + 1))) return false;
+  }
+  // A text that nothing reads may still hold a text with a kind in it, behind a quote. It is
+  // searched once more with its quotes and its escapes taken for spaces.
+  if (!read && textHoldsForbiddenKind(text.replace(/\\./g, " ").replace(/["']/g, " "))) return false;
   const joined = text.replace(/\\\r?\n/g, "");
   return [text, joined].every((whole) => whole.split(/[\r\n]+/).every((line) => commandTextIsClean(line, 0, false, true)));
+}
+
+const MAX_PARSE_DEPTH = 4;
+
+// Whether what the parser made of a text is clean: no key of it names a credential, and
+// every key and scalar is a clean text of its own. A scalar that is the whole text it was
+// read from has been judged already.
+function parsedNodeIsClean(node, sourceText, parseDepth) {
+  if (typeof node === "string") return node === sourceText || toolStringIsClean(node, parseDepth + 1);
+  if (Array.isArray(node)) return node.every((item) => parsedNodeIsClean(item, sourceText, parseDepth));
+  if (node instanceof Map) {
+    for (const [key, value] of node) {
+      const keyText = typeof key === "string" ? key : String(key);
+      if (credentialKey(keyText)) return false;
+      if (keyText !== sourceText && !toolStringIsClean(keyText, parseDepth + 1)) return false;
+      if (!parsedNodeIsClean(value, sourceText, parseDepth)) return false;
+    }
+  }
+  return true;
 }
 
 // A command is one text, or a list of words that are all texts. Each word of a list is read
@@ -550,18 +604,19 @@ function credentialKey(name) {
 
 // Whether no key of a tool call names a credential and every key and text in it is clean.
 // The value was found to be plain data first (dataOnly), so reading it calls nothing.
-function toolTextIsClean(value) {
-  if (typeof value === "string") return toolStringIsClean(value);
+function toolTextIsClean(value, parseDepth = 0) {
+  if (parseDepth > MAX_PARSE_DEPTH) return false;
+  if (typeof value === "string") return toolStringIsClean(value, parseDepth);
   if (value === null || typeof value !== "object") return true;
-  if (Array.isArray(value)) return value.every((item) => toolTextIsClean(item));
+  if (Array.isArray(value)) return value.every((item) => toolTextIsClean(item, parseDepth));
   // An argument that is an object is judged as the same object written as JSON or YAML would
   // be: a `kind` of it that is a Secret, or is not one plain word, refuses the tool call
   // before anything in the object is read (isForbiddenKind in src/option-change.mjs).
   const names = Object.getOwnPropertyNames(value);
   if (names.some((name) => name.trim().toLowerCase() === "kind" && isForbiddenKind(value[name]))) return false;
   for (const name of names) {
-    if (credentialKey(name) || !toolStringIsClean(name)) return false;
-    if (!toolTextIsClean(value[name])) return false;
+    if (credentialKey(name) || !toolStringIsClean(name, parseDepth)) return false;
+    if (!toolTextIsClean(value[name], parseDepth)) return false;
   }
   return true;
 }

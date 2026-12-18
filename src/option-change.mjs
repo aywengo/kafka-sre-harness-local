@@ -23,6 +23,9 @@ const NOT_TEXT = /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f\u2028\u20
 const KIND_VALUE = /^[A-Za-z][A-Za-z0-9_-]{0,62}$/;
 const MANIFEST_KIND = /^[A-Za-z][A-Za-z0-9]{0,62}$/;
 const SECRET_KINDS = ["secret", "secrets", "secretlist"];
+// A kind written null, true or false with no quotes is read here as that word, and is no
+// kind at all in the object it stands for. It is refused as that object's kind is.
+const NOT_A_KIND = ["null", "true", "false"];
 // What a plain scalar may not start with: a tag, an anchor, an alias, a directive, a
 // reserved indicator, or a block scalar where none belongs.
 const NOT_A_PLAIN_START = "!&*%@`|>";
@@ -504,7 +507,9 @@ export function parseStrictYamlDocs(text) {
 // the parsed text here, a line of a diff, and an argument object of a tool call
 // (src/option-eval-trace.mjs) all ask it.
 export function isForbiddenKind(value) {
-  return !isKindWord(value) || SECRET_KINDS.includes(value.trim().toLowerCase());
+  if (!isKindWord(value)) return true;
+  const word = value.trim().toLowerCase();
+  return SECRET_KINDS.includes(word) || NOT_A_KIND.includes(word);
 }
 
 export function astHasSecret(docs) {
