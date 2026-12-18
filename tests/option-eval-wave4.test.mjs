@@ -279,7 +279,7 @@ test("optionEvalFields adds provenance only when there is some, and never a labe
   // A structured option gives a candidate: the command as one line, without the path of its tool
   // and without the flags that only say where it runs, and what it points at.
   const manifest = "apiVersion: kafka.strimzi.io/v1beta2\nkind: KafkaTopic\nmetadata:\n  name: orders\n  namespace: kafka\n  labels:\n    name: not-this\nspec:\n  partitions: 6\n";
-  const paymentsDiff = "--- a/topic.yaml\n+++ b/topic.yaml\n@@ -1,6 +1,6 @@\n kind: KafkaTopic\n metadata:\n   name: payments\n spec:\n-  partitions: 3\n+  partitions: 6\n";
+  const paymentsDiff = "--- a/topic.yaml\n+++ b/topic.yaml\n@@ -1,5 +1,5 @@\n kind: KafkaTopic\n metadata:\n   name: payments\n spec:\n-  partitions: 3\n+  partitions: 6\n";
   const entries = [
     { label: `Delete ${PROSE}`, selectable: true, option: { kind: "command", label: PROSE, command: "  /usr/local/bin/kubectl --context ctx-lab   delete pod lab-broker-0 -n kafka " }, score: score({ solvesPercent: 80, decisionIds: ["DEC-2026-001"], incidentIds: ["inc_lab.w4-01"] }) },
     { label: PROSE, selectable: true, option: { command: ["kubectl", "-n", "kafka", "rollout", "restart", "statefulset/lab-kafka"] }, score: score({ isDiagnostic: false }) },
@@ -2744,7 +2744,9 @@ test("a diff says its file is removed only with /dev/null as the new file and ev
     "a hunk after line 1": fieldOut,
     "a line that stays": `${head}@@ -1,2 +1,1 @@\n apiVersion: kafka.strimzi.io/v1beta2\n-kind: KafkaTopic\n`.replace("-kind: KafkaTopic", "-note: old"),
     "a line that is added": `${head}@@ -1,1 +1,1 @@\n-note: old\n+note: new\n`,
-    "a hunk that leaves lines": `${head}@@ -1,1 +1,3 @@\n-note: old\n`,
+    "a hunk after line 1 of the new file": `${head}@@ -2,1 +1,0 @@\n-note: old\n`,
+    "a hunk that leaves a line": `${head}@@ -1,2 +1,1 @@\n-note: old\n-other: old\n+note: new\n`,
+    "git's own header lines, for a file that stays": `diff --git a/topics/orders.yaml b/topics/orders.yaml\nindex 3f2a1b0..9c8d7e6 100644\n${fieldOut}`,
     "a second hunk after line 1": `${head}@@ -1,1 +0,0 @@\n-note: old\n@@ -5,1 +3,0 @@\n-other: old\n`,
   })) {
     assert.deepEqual(said({ diff, target }), [APPLY, "apply"], name);
@@ -2776,6 +2778,31 @@ test("a diff says its file is removed only with /dev/null as the new file and ev
     "a new file with a line that stays": { diff: newFile.replace("+spec:", " spec:") },
     "a new file that starts after nothing": { diff: newFile.replace("@@ -0,0 +1,7 @@", "@@ -1,0 +1,7 @@") },
     "a new file with old lines": { diff: newFile.replace("@@ -0,0 +1,7 @@", "@@ -0,1 +1,7 @@") },
+    // A hunk must hold the lines its header says, and start where the hunks before it put it. One that does not
+    // is not taken at its word, with an operation from the caller or without.
+    "a hunk that says it leaves lines and holds none": { diff: `${head}@@ -1,1 +1,3 @@\n-note: old\n`, target },
+    "the same, said to be an apply": { diff: `${head}@@ -1,1 +1,3 @@\n-note: old\n`, target, operation: "apply" },
+    "a whole removal with a line fewer than its header says": { diff: fileOut.replace("-  partitions: 12\n", ""), target },
+    "a whole removal with a line more than its header says": { diff: fileOut.replace("@@ -1,7 +0,0 @@", "@@ -1,6 +0,0 @@"), target },
+    "a whole removal whose header says 8 lines": { diff: fileOut.replace("@@ -1,7 +0,0 @@", "@@ -1,8 +0,0 @@"), target },
+    "a whole removal with a line fewer, said to be a delete": { diff: fileOut.replace("-  partitions: 12\n", ""), target, operation: "delete" },
+    "a whole removal with a line fewer, named by a hypothesis": { hypothesis: "remove the orders topic", diff: fileOut.replace("-  partitions: 12\n", ""), target },
+    "a new file with a line fewer than its header says": { diff: newFile.replace("+  partitions: 12\n", "") },
+    "a field removal that says two lines": { diff: fieldOut.replace("@@ -8,1 +7,0 @@", "@@ -8,2 +7,0 @@"), target },
+    "a field removal that starts on the wrong new line": { diff: fieldOut.replace("@@ -8,1 +7,0 @@", "@@ -8,1 +9,0 @@"), target },
+    "a second hunk that starts before the first ends": { diff: `${head}@@ -5,2 +5,1 @@\n keep: this\n-note: old\n@@ -6,1 +5,0 @@\n-other: old\n`, target },
+    "a second hunk on the wrong new line": { diff: `${head}@@ -1,1 +0,0 @@\n-note: old\n@@ -5,1 +5,0 @@\n-other: old\n`, target },
+    // What git writes before the file headers must say what the file headers say.
+    "deleted file mode, and a new file that is not /dev/null": { diff: `diff --git a/topics/orders.yaml b/topics/orders.yaml\ndeleted file mode 100644\n${ambiguous}`, target },
+    "deleted file mode, said to be a delete": { diff: `diff --git a/topics/orders.yaml b/topics/orders.yaml\ndeleted file mode 100644\n${ambiguous}`, target, operation: "delete" },
+    "deleted file mode, on a field removal": { diff: `deleted file mode 100644\n${fieldOut}`, target },
+    "deleted file mode, on a new file": { diff: `deleted file mode 100644\n${newFile}` },
+    "new file mode, and an old file that is not /dev/null": { diff: `diff --git a/topics/orders.yaml b/topics/orders.yaml\nnew file mode 100644\n${fieldOut}`, target },
+    "new file mode, on a whole removal": { diff: `new file mode 100644\n${fileOut}`, target },
+    "new file mode, on every line removed, said to be an apply": { diff: `new file mode 100644\n${ambiguous}`, target, operation: "apply" },
+    "both modes": { diff: `new file mode 100644\ndeleted file mode 100644\n${fileOut}`, target },
+    "a rename, of a file that is removed": { diff: `rename from topics/orders.yaml\nrename to topics/orders-old.yaml\n${fileOut}`, target },
+    "a rename, of a new file": { diff: `rename from topics/orders.yaml\nrename to topics/orders-new.yaml\n${newFile}` },
     "an operation in upper case": { diff: fieldOut, target, operation: "Apply" },
     "an operation that is not a word": { diff: fieldOut, target, operation: "apply now" },
     "an operation that is empty": { diff: fieldOut, target, operation: "" },
@@ -2789,6 +2816,14 @@ test("a diff says its file is removed only with /dev/null as the new file and ev
   }
   // Each of them is a diff that is read and is clean: it is what it does that is not known.
   for (const [name, option] of Object.entries(refused)) assert.match(hashOptionPatch(option.diff), /^[0-9a-f]{64}$/, name);
+  // A hunk with no line in it is not a diff at all.
+  assert.equal(describeOption({ diff: `${head}@@ -3,0 +2,0 @@\n@@ -8,1 +7,0 @@\n-    retention.ms: 86400000\n`, target }), null);
+  // git's own header lines, when they agree with the file headers, change nothing but the fingerprint.
+  const gitOut = `diff --git a/topics/orders.yaml b/topics/orders.yaml\ndeleted file mode 100644\nindex 3f2a1b0..0000000\n${fileOut}`;
+  const gitNew = `diff --git a/topics/orders.yaml b/topics/orders.yaml\nnew file mode 100644\nindex 0000000..3f2a1b0\n${newFile}`;
+  const gitMoved = `diff --git a/topics/orders.yaml b/topics/orders-old.yaml\nsimilarity index 90%\nrename from topics/orders.yaml\nrename to topics/orders-old.yaml\n${fieldOut.replace("+++ b/topics/orders.yaml", "+++ b/topics/orders-old.yaml")}`;
+  assert.deepEqual([said({ diff: gitOut, target }), said({ diff: gitNew }), said({ diff: gitMoved, target })], [[DELETE, "delete"], [APPLY, "apply"], [APPLY, "apply"]]);
+  assert.notEqual(hashOptionPatch(gitOut), hashOptionPatch(fileOut));
   // A whole manifest is not a diff: the caller's word for what is done with it stays what it was.
   assert.deepEqual(said({ manifest: TOPIC_B, operation: "delete" }), [DELETE, "delete"]);
   assert.deepEqual(said({ manifest: TOPIC_B }), [APPLY, "apply"]);
@@ -2830,6 +2865,27 @@ test("a diff says its file is removed only with /dev/null as the new file and ev
     assert.equal(split.staged[0].payload.alternative.startsWith(DELETE), true, mode);
     const neither = await judgedOnDisk(`${tag}-neither`, fields, { ...about, gitops_refs: ["KafkaTopic/orders"] }, leaks);
     assert.deepEqual([neither.outcomes, neither.found.matched], [[["unknown", "unknown"]], 0], mode);
+
+    // A removal that differs from the whole one only in a count, or whose git header says another thing than its
+    // file headers, is not a delete: no candidate on disk, and nothing for an episode that says the topic was deleted.
+    const miscounted = [
+      { diff: fileOut.replace("-  partitions: 12\n", ""), target },
+      { diff: fileOut.replace("@@ -1,7 +0,0 @@", "@@ -1,8 +0,0 @@"), target },
+      { diff: `deleted file mode 100644\n${ambiguous}`, target },
+      { diff: `new file mode 100644\n${fileOut.replace("+++ /dev/null", "+++ b/topics/orders.yaml")}`, target },
+      { diff: `new file mode 100644\n${fileOut}`, target },
+    ];
+    for (const option of miscounted) assert.equal(describeOption(option), null, mode);
+    const none = fieldsOf(miscounted);
+    assert.deepEqual([none.option_count, Object.hasOwn(none, "candidates")], [miscounted.length, false], mode);
+    const wrong = await judgedOnDisk(`${tag}-miscounted`, none, { ...about, gitops_refs: [DELETE] }, [...leaks, "candidates", "change_sha256", "hypothesis"]);
+    assert.deepEqual([wrong.outcomes, wrong.found.matched, wrong.found.resolved, wrong.found.unknown, wrong.staged.length], [[[]], 0, 0, miscounted.length, 0], mode);
+    // The exact removal beside them is the one delete, and the one that is resolved.
+    const beside = fieldsOf([...miscounted.slice(0, 4), { diff: fileOut, target }]);
+    assert.deepEqual([beside.option_count, beside.candidates.length, beside.candidates[0].change_sha256], [5, 1, hashOptionPatch(fileOut)], mode);
+    assert.equal(hashed ? beside.candidates[0].verb : beside.candidates[0].hypothesis, hashed ? "delete" : DELETE, mode);
+    const right = await judgedOnDisk(`${tag}-exact`, beside, { ...about, gitops_refs: [DELETE] }, leaks);
+    assert.deepEqual([right.outcomes, right.found.matched, right.found.resolved, right.staged.length], [[["resolved"]], 1, 1, 0], mode);
   }
 });
 

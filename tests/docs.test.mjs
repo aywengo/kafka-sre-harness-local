@@ -327,6 +327,11 @@ test("the pages say what a dream does with option scores, and the help says a dr
     "It is a `delete` only when the new file is `+++ /dev/null` and the diff is one hunk of removed lines that starts at line 1 and leaves nothing",
     "as `@@ -8,1 +7,0 @@` does. Then it is an `apply`",
     "It gives no candidate unless the caller gives an `operation`.",
+    "the diff must be exact (`parsed.exact` from `parseUnifiedDiff`)",
+    "each starts in the new file where the hunks before it put it",
+    "says `@@ -1,7 +0,0 @@` and holds six lines, or says `@@ -1,8 +0,0 @@` and holds seven, gives no candidate",
+    "The lines git writes before the file headers must say what the file headers say.",
+    "`deleted file mode` without `+++ /dev/null`, `new file mode` without `--- /dev/null`",
   ]) {
     assert.equal(memory.includes(word), true, `memory-architecture.md names ${word}`);
   }

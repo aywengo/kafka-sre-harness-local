@@ -557,7 +557,8 @@ const NO_NEWLINE = "\\ No newline at end of file";
 
 // A unified diff of one file, parsed, or null: its header lines, and its hunks with every
 // line as { op, text }. `exact` says each hunk holds as many old and new lines as its header
-// says and the hunks follow each other without overlap. A diff a person wrote by hand may
+// says, the hunks follow each other without overlap, and each starts in the new file where
+// the hunks before it put it. A diff a person wrote by hand may
 // have counts that are a little off: it is still a diff, and it is not exact.
 export function parseUnifiedDiff(text) {
   if (typeof text !== "string" || text.length > MAX_TEXT_CHARS || NOT_TEXT.test(text)) return null;
@@ -580,7 +581,9 @@ export function parseUnifiedDiff(text) {
   const hunks = [];
   let exact = true;
   let changes = 0;
-  let oldEnd = 0;
+  // The lines of the old file and of the new file that the hunks so far account for.
+  let oldPos = 0;
+  let newPos = 0;
   while (at < all.length) {
     const found = HUNK_HEADER.exec(all[at]);
     if (!found) {
@@ -618,9 +621,13 @@ export function parseUnifiedDiff(text) {
     while (hunk.lines.at(-1)?.bare && (count(" -") > hunk.oldCount || count(" +") > hunk.newCount)) hunk.lines.pop();
     if (hunk.lines.length === 0) return null;
     changes += count("+-");
-    const first = hunk.oldCount === 0 ? hunk.oldStart + 1 : hunk.oldStart;
-    if (count(" -") !== hunk.oldCount || count(" +") !== hunk.newCount || first <= oldEnd) exact = false;
-    oldEnd = first + hunk.oldCount - 1;
+    // The lines of the old file between the last hunk and this one. They are in the new file
+    // too, so they say where this hunk must start there.
+    const skipped = hunk.oldCount === 0 ? hunk.oldStart - oldPos : hunk.oldStart - 1 - oldPos;
+    const expectedNewStart = hunk.newCount === 0 ? newPos + skipped : newPos + skipped + 1;
+    if (skipped < 0 || hunk.newStart !== expectedNewStart || count(" -") !== hunk.oldCount || count(" +") !== hunk.newCount || (hunk.oldCount === 0 && hunk.newCount === 0)) exact = false;
+    oldPos += skipped + hunk.oldCount;
+    newPos += skipped + hunk.newCount;
     hunks.push(hunk);
   }
   if (hunks.length === 0 || changes === 0) return null;

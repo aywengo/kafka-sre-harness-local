@@ -412,10 +412,17 @@ const OPERATION = /^[a-z][a-z-]{0,31}$/;
 function diffOperation(diffText, given, named) {
   if (given !== undefined && !(typeof given === "string" && OPERATION.test(given))) return null;
   const parsed = parseUnifiedDiff(diffText);
-  if (!parsed) return null;
+  // A hunk that holds more or fewer lines than its header says, or that starts where the
+  // hunks before it do not put it, is not a diff whose word can be taken for what it does.
+  if (!parsed || !parsed.exact) return null;
   const oldDevNull = /^--- \/dev\/null(?:\s|$)/.test(parsed.oldHeader);
   const newDevNull = /^\+\+\+ \/dev\/null(?:\s|$)/.test(parsed.newHeader);
   if (oldDevNull && newDevNull) return null;
+  // The lines git writes before the file headers must say what the file headers say.
+  const says = (...starts) => parsed.preamble.some((line) => starts.some((start) => line.startsWith(start)));
+  if (says("new file mode ") && !oldDevNull) return null;
+  if (says("deleted file mode ") && !newDevNull) return null;
+  if (says("rename from ", "rename to ") && (oldDevNull || newDevNull)) return null;
   const [first] = parsed.hunks;
   const only = (op) => parsed.hunks.length === 1 && first.lines.every((line) => line.op === op);
   if (newDevNull) {
