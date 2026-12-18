@@ -171,7 +171,10 @@ test("GET /evals is GET only, and keeps the loopback Host and Origin checks", as
   }
   // No route was added that changes anything: the POST routes are the ones there were.
   const source = await readFile(path.join(root, "src", "dashboard.mjs"), "utf8");
-  assert.equal(source.split('req.method === "POST"').length - 1, 21);
+  // The one after those is POST /api/options (#99), which scores options and writes nothing
+  // (tests/dashboard.test.mjs holds it to that).
+  assert.equal(source.split('req.method === "POST"').length - 1, 22);
+  assert.equal(source.split("url.pathname === OPTIONS_ROUTE").length - 1, 1);
 });
 
 test("nothing a file or a query holds is rendered as markup", async () => {

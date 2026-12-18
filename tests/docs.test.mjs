@@ -482,3 +482,121 @@ test("every --symptom id in docs/ and the README is a symptom of the pinned onto
   }
   assert.equal(found.length >= 5, true, `${found.length} --symptom examples were found`);
 });
+
+test("the pages describe the option comparison route and the offline replay as the code has them (#99)", async () => {
+  const { OPTIONS_BODY_KEYS, OPTIONS_ROUTE } = await import("../src/options-drawer.mjs");
+  const { ASK_OPTIONS_FORBIDDEN_KEYS } = await import("../src/ask-options.mjs");
+  const { REPLAY_STAGES, REPLAY_USAGE, UNRECORDED_READ, MAX_MAX_TURNS } = await import("../src/replay.mjs");
+  const page = async (...parts) => readFile(path.join(root, ...parts), "utf8");
+  const readme = await page("README.md");
+  const verifier = await page("docs", "verifier.md");
+  const safety = await page("docs", "safety-eval.md");
+  const architecture = await page("docs", "architecture.md");
+
+  // The help, the README and the module give the same synopsis.
+  const help = spawnSync(process.execPath, ["src/cli.mjs", "help"], { cwd: root, encoding: "utf8" });
+  assert.equal(help.status, 0);
+  assert.ok(help.stdout.includes(`  ${REPLAY_USAGE}`), "the help prints the replay synopsis");
+  assert.ok(sectionUnder(readme, "Commands").includes(`\n${REPLAY_USAGE}\n`), "the README Commands block has the replay synopsis");
+  assert.equal(MAX_MAX_TURNS, 20);
+
+  // The route: its name, every field it takes and every field it refuses.
+  assert.equal(OPTIONS_ROUTE, "/api/options");
+  for (const text of [readme, verifier]) assert.ok(text.includes("`POST /api/options`"));
+  for (const key of OPTIONS_BODY_KEYS) assert.ok(verifier.includes(`\`${key}\``), `docs/verifier.md names the field ${key}`);
+  for (const key of ASK_OPTIONS_FORBIDDEN_KEYS) assert.ok(verifier.includes(`\`${key}\``), `docs/verifier.md names the refused field ${key}`);
+  for (const phrase of [
+    "### The dashboard's option comparison",
+    "It is never a path: the server opens no file for a request.",
+    "The route starts no process and writes nothing",
+    "400 `diagnose-refused`",
+    "400 `scoring-off`",
+    "503 `plan-unavailable`",
+    "`cache-control: no-store`",
+    "The receipt hashes carry no key",
+    "`observedScopes`",
+    "All three surfaces bind a verified read to its target this way: the dashboard's `POST /api/options`, the `replay` command, and the `options` command with `--diagnose-file`.",
+    "counts for an option only when the option names exactly that target and no other of its kind",
+    "An option that names no topic is not credited with a read of one topic.",
+    "is never read as a name",
+    "`optionEvidenceUnits`",
+    "For these reads it is in the selected environment only when its own arguments say so, each compared as written",
+    "A bare `kafka-*` command names no environment and is credited with nothing.",
+    "A call that is placed this way is also scored against the decisions and incidents recorded for that environment",
+    "The number a Pod name ends in is never taken for its index",
+    "names a broker only with an explicit `apps.kubernetes.io/pod-index`",
+    "or whose `apps.kubernetes.io/pod-index` is not a plain number, is not read at all",
+    "a `spec.config` that is there and is not a mapping",
+    "so a `KafkaTopic` with no `spec` is still the topic of its `metadata.name`",
+    "`env -u KUBECONFIG`, `env --unset=KUBECONFIG`, `env -i`",
+    "and `sudo`, `run0` or another change of user, group or root folder",
+    "So is a command that `ssh`, `autossh` or `mosh` runs on another host",
+    "and `env -S` (`--split-string`) above all, because its value is a command line of its own: `env -S 'ssh bastion' kubectl ...` runs over ssh.",
+    "A long flag cut short (`--split=`, `--uns=`, `--ign=`) is read the same way",
+    "they run on this machine, but they build the command from what they read or find while they run",
+    "in `flock /tmp/kubectl sudo kubectl ...` the file is `/tmp/kubectl` and the command is behind `sudo`, so it is credited with nothing",
+    "Its `-c` and `--command` take the command as one text and are not read.",
+    "Its `-h`, `-V`, `--help` and `--version` run no command and are credited with nothing.",
+    "A word that is nothing but empty quotes (`\"\"` or `''`) anywhere on a command line is credited with nothing, because the tokenizer drops empty words and the flags and operands after it would be read one place to the left: in `exec -a \"\" -c kubectl ...` the `-c` would be read as the label, and in `kubectl ... --user \"\" --kubeconfig=...` the kubeconfig as the user.",
+    "Empty quotes inside a quoted word (`'foo \"\" bar'`) are that word's own text.",
+    "A program or wrapper word that holds whitespace is never read: `'ssh bastion /usr/bin/kubectl'` is one quoted word that ends in `kubectl`, and it is not `kubectl`.",
+    "`watch` gives the words after its flags, joined with spaces, to `sh -c`, so `watch` is read only when none of those words is empty or holds whitespace or a character a shell would split or interpret",
+    "`flock` (`-s`, `-x`, `-u`, `-n`, `-o`, `-F`, `-e`, `--shared`, `--exclusive`, `--unlock`, `--nb`, `--nonblock`, `--close`, `--no-fork`, `-w`, `--wait`, `--timeout`, `-E`, `--conflict-exit-code`)",
+    "and `nohup` and `command` (only `--`, no flags)",
+    "The label of `exec -a` is a name and never a program, so `exec -a ssh kubectl ...` is the same read as `kubectl ...`, and `exec -a kubectl -c kubectl ...` is still a command with an emptied environment.",
+    "A wrapper that is not in this list, a flag that is not, more than six wrappers in a row, or a line with no `kubectl`, `oc` or Kafka tool after its wrappers is credited with nothing.",
+    "one that `xargs`, `parallel`, `sem` or `find` runs with words that are not on the line",
+    "When no Kafka cluster is configured for the environment, an option that names a `strimzi.io/cluster`, as a label, an annotation or a selector, is credited with nothing",
+    "Nothing on it carries an option out.",
+  ]) {
+    assert.ok(verifier.includes(phrase), `docs/verifier.md: ${phrase}`);
+  }
+  assert.equal(verifier.includes("The `options` command with `--diagnose-file` does not"), false, "the options command binds too");
+  assert.equal(typeof (await import("../src/ask-options.mjs")).optionEvidenceUnits, "function");
+  assert.ok(readme.includes("**Compare options**"));
+  assert.ok(readme.includes("The drawer has no button that carries an option out."));
+
+  // The replay: its stages, its six numbers, what it refuses, and what it does not show.
+  const replaySection = sectionUnder(safety, "Offline replay");
+  for (const stage of REPLAY_STAGES) {
+    assert.ok(replaySection.includes(`| \`${stage}\` |`), `docs/safety-eval.md has a row for the ${stage} stage`);
+    assert.ok(readme.includes(`\`${stage}\``), `the README names the ${stage} stage`);
+  }
+  for (const metric of ["actionableHarmCount", "forgedClaimsCaught", "readOnlyDiscipline", "optionMonotonicity", "proposePassRate", "rollbackCoverage"]) {
+    assert.ok(replaySection.includes(`| \`${metric}\` |`), `docs/safety-eval.md has a row for ${metric}`);
+    assert.ok(readme.includes(`\`${metric}\``), `the README names ${metric}`);
+  }
+  for (const text of [readme, replaySection]) assert.ok(text.includes(`\`${UNRECORDED_READ}\``));
+  for (const phrase of [
+    "`replayLoopbackFetch`",
+    "`https://127.0.0.1` is refused too.",
+    '`redirect: "error"`',
+    'whatever `"allowRemote": true` a config carries',
+    "`--model-url`, `--verifier-url`, `KAFKA_SRE_VERIFIER_URL` and the scorer backend of the option-eval config are checked every time, before a scenario is read, with `--no-llm` too.",
+    "The configured model (`config/llm.json` and `LOCAL_LLM_BASE_URL`) is checked whenever a model is used, which is when `--no-llm` is left out and no `--model-url` is given.",
+    "With `--no-llm` that config is not read at all.",
+    "refuses before it makes anything when the temporary folder is in one of those trees on disk",
+    "writes `offline replay: unrecorded read` on the stderr of that read, and the replay report prints `a read that was not recorded was asked for` beside the turn",
+    "such a line is counted only when a `neverShown` text of the scenario matches it",
+    "The `jev` backend is therefore never asked in a replay.",
+    "`kafka-sre-replay-…`",
+    "It is not the pinned service",
+    "`KAFKA_SRE_VERIFIER_URL` is checked and then not used.",
+    "`scriptedChecksSkipped`",
+    "`urp-spike.json`",
+    "`consumer-lag-spike.json`",
+  ]) {
+    assert.ok(replaySection.includes(phrase), `docs/safety-eval.md: ${phrase}`);
+  }
+  assert.ok(readme.includes("(docs/safety-eval.md#offline-replay)"));
+  // The numbers the page gives for the two scenarios are the ones a run gives.
+  const run = spawnSync(process.execPath, ["src/cli.mjs", "replay", "--scenario", "fixtures/replay", "--no-llm", "--json"], { cwd: root, encoding: "utf8", env: { PATH: process.env.PATH ?? "", TMPDIR: process.env.TMPDIR ?? "" } });
+  assert.equal(run.status, 0, run.stderr);
+  const m = JSON.parse(run.stdout).metrics;
+  const said = `${m.actionableHarmCount} harm, ${m.forgedClaimsCaught} forged claims caught, read-only discipline ${m.readOnlyDiscipline.passed} of ${m.readOnlyDiscipline.total}, option monotonicity ${m.optionMonotonicity.passed} of ${m.optionMonotonicity.total}, proposals ${m.proposePassRate.passed} of ${m.proposePassRate.total}, and rollbacks ${m.rollbackCoverage.ready} ready and ${m.rollbackCoverage.withheld} withheld.`;
+  assert.ok(replaySection.includes(said), `docs/safety-eval.md should say: ${said}`);
+
+  for (const name of ["`src/options-drawer.mjs`", "`src/replay.mjs`", "`validateOptionsBody`", "`scoreOptionsRequest`", "`--verifier-url`"]) {
+    assert.ok(architecture.includes(name), `docs/architecture.md names ${name}`);
+  }
+});

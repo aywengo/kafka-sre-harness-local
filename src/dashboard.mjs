@@ -55,6 +55,7 @@ import { formatWarsaw, isOverdue, nextDueAt, relativeAge, warsawClock } from "./
 import { triage } from "./triage.mjs";
 import { hasUnsafeProposalsOrClaims, sanitizeNoteTakerProse } from "./prose-gate.mjs";
 import { resolveVerifierUrl } from "./verifier.mjs";
+import { OPTIONS_DRAWER_SCRIPT, OPTIONS_DRAWER_STYLE, OPTIONS_OPEN_BUTTON, OPTIONS_ROUTE, renderOptionsDrawer, scoreOptionsRequest, validateOptionsBody } from "./options-drawer.mjs";
 
 const DEFAULT_JQL = "assignee = currentUser() AND resolution = Unresolved ORDER BY updated DESC";
 const DRAFT_NAME = /^slack-[A-Za-z0-9]+-[0-9.]+\.md$/;
@@ -1959,13 +1960,14 @@ export function renderDashboard(status) {
   <meta charset="utf-8">
   <title>kafka-sre dashboard</title>
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <style>${DASHBOARD_STYLE}</style>
+  <style>${DASHBOARD_STYLE}${OPTIONS_DRAWER_STYLE}</style>
 </head>
 <body>
   <header class="top">
     <h1>kafka-sre dashboard</h1>
     ${status.features?.knowledge ? '<a class="meta" href="/knowledge">Knowledge</a>' : ""}
     <a class="meta" href="/evals">Evals</a>
+    ${OPTIONS_OPEN_BUTTON}
     <span class="meta"><span data-live="updated">Updated ${escapeHtml(status.when)}</span> · loopback only · updates every 15s</span>
     ${ANSWER_DISCLAIMER}
   </header>
@@ -2098,6 +2100,8 @@ export function renderDashboard(status) {
       <button type="button" id="tidy-apply" class="primary">Apply ticked</button>
     </div>
   </dialog>` : ""}
+
+  ${renderOptionsDrawer((status.loops ?? []).map((row) => row.environment))}
 
   <script>
     // Long actions (a check, Reconnect, Debug) pause the live update, so the
@@ -2706,6 +2710,7 @@ export function renderDashboard(status) {
         }
       }
     });
+${OPTIONS_DRAWER_SCRIPT}
   </script>
 </body>
 </html>`;
@@ -3465,6 +3470,29 @@ export function createDashboardServer(options) {
           res.writeHead(400, { "content-type": "application/json" });
           res.end(JSON.stringify({ ok: false, reason: error.message || "could not save the note" }));
         }
+        return;
+      }
+      // The option comparison (src/options-drawer.mjs). It checks and scores, and
+      // that is all: no command runs, no process starts and no file is written.
+      if (req.method === "POST" && url.pathname === OPTIONS_ROUTE) {
+        const headers = { "content-type": "application/json", "cache-control": "no-store" };
+        let body;
+        try {
+          body = await readJsonBody(req, MAX_BODY_BYTES);
+        } catch (error) {
+          res.writeHead(error.status === 413 ? 413 : 400, headers);
+          res.end(JSON.stringify({ ok: false, code: error.status === 413 ? "body-too-large" : "invalid-json", reason: error.status === 413 ? `The request body is over ${MAX_BODY_BYTES} bytes.` : "The request body is not JSON." }));
+          return;
+        }
+        const checked = validateOptionsBody(body);
+        if (!checked.ok) {
+          res.writeHead(checked.status, headers);
+          res.end(JSON.stringify({ ok: false, code: checked.code, reason: checked.reason }));
+          return;
+        }
+        const answer = await scoreOptionsRequest(checked.value, { paths, env: options.env, fetchImpl: options.fetchImpl, now: options.now?.() ?? new Date() });
+        res.writeHead(answer.status, headers);
+        res.end(JSON.stringify(answer.body));
         return;
       }
       res.writeHead(404, { "content-type": "text/plain" });

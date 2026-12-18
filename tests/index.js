@@ -68,6 +68,7 @@ import "./option-eval-wave4.test.mjs";
 import "./option-calibration.test.mjs";
 import "./calibrate-option-scorer.test.mjs";
 import "./pi-web.test.mjs";
+import "./replay.test.mjs";
 import "./policy.test.mjs";
 import "./report-wording.test.mjs";
 import "./risk-judge.test.mjs";

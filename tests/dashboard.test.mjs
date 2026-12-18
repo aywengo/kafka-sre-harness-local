@@ -1665,7 +1665,7 @@ test("no route answers a page on another origin or a rebinding host", async () =
   });
   try {
     const body = { environment: "stg", key: lines.key, cluster: "stg", kind: "gap", title: "t", detail: "d", reason: "r", file: "slack-A1-1.md" };
-    for (const route of ["/api/ack", "/api/unack", "/api/note", "/api/dismiss", "/api/llm", "/api/curate", "/api/suggest-note", "/api/agent", "/api/auto-brief", "/api/state-brief", "/api/digest", "/api/tidy-notes", "/api/tidy-apply", "/api/review", "/api/check", "/api/connect", "/api/bundle", "/api/dig", "/api/debug"]) {
+    for (const route of ["/api/ack", "/api/unack", "/api/note", "/api/dismiss", "/api/llm", "/api/curate", "/api/suggest-note", "/api/agent", "/api/auto-brief", "/api/state-brief", "/api/digest", "/api/tidy-notes", "/api/tidy-apply", "/api/review", "/api/check", "/api/connect", "/api/bundle", "/api/dig", "/api/debug", "/api/options"]) {
       assert.equal(await post(route, body), 403, `${route} refuses a page on another origin`);
     }
     // Nothing happened: no acknowledgement, no note.
@@ -3050,5 +3050,2180 @@ test("the config can start auto-brief at an interval, a choice on the page beats
     await writeFile(dashboardFile, JSON.stringify({ autoBrief: "2h" }), "utf8");
     assert.match(await page(), /<span class="badge badge-bad">dashboard\.json is wrong<\/span> dashboard config &quot;autoBrief&quot; is wrong\. Auto-brief is one of/);
   });
+});
+
+// ---- POST /api/options and the option comparison drawer (#99) ---------------------------------------------
+
+import childProcess from "node:child_process";
+import { syncBuiltinESMExports } from "node:module";
+import { rm as removeTree, stat as statFile } from "node:fs/promises";
+import { fileURLToPath as fileUrlToPath } from "node:url";
+import { runDiagnose, verifyDiagnoseEvidence } from "../src/diagnose.mjs";
+import { resolveCluster as resolveClusterFor } from "../src/clusters.mjs";
+import { listEnvironments as listEnvironmentsOf } from "../src/environments.mjs";
+import { boundObservedCollectors, evaluateAskOptions, optionEvidenceUnits, wrapperMovesKubeconfig } from "../src/ask-options.mjs";
+import { OPTIONS_BODY_KEYS, OPTIONS_DRAWER_SCRIPT, renderOptionsDrawer, validateOptionsBody } from "../src/options-drawer.mjs";
+import { offlineVerifierFetch, recordedRunners } from "../src/replay.mjs";
+import { ASK_OPTIONS_FORBIDDEN_KEYS, BLOCKED_MARK } from "../src/ask-options.mjs";
+
+const REPLAY_FIXTURES = path.join(path.dirname(fileUrlToPath(import.meta.url)), "..", "fixtures", "replay");
+const ISR_COLLECTOR = "ksre:collector/inspect-isr-status";
+const CFS_COLLECTOR = "ksre:collector/inspect-cfs-cpu-throttling";
+const URP_SYMPTOM = "ksre:symptom/urp-spike";
+const OFFLINE_VERIFIER = "http://127.0.0.1:9";
+// A value no answer may repeat: it stands for whatever a caller put in a request that was refused.
+const SENTINEL = "zz-sentinel-9c41";
+
+const topicManifest = (topic, namespace = "kafka") => `apiVersion: kafka.strimzi.io/v1\nkind: KafkaTopic\nmetadata:\n  name: ${topic}\n  namespace: ${namespace}\n  labels:\n    strimzi.io/cluster: demo\nspec:\n  topicName: ${topic}\n  partitions: 12\n  replicas: 3\n  config:\n    retention.ms: "86400000"\n`;
+const DELETE_PVC = "kubectl --context replay-demo -n kafka delete pvc data-demo-broker-0";
+
+// A dashboard over the environment of the urp-spike replay scenario, with a
+// second environment and a second namespace beside it, and the JSON a real
+// diagnose run of that scenario prints. The diagnose run reads only what the
+// scenario recorded, and the verifier is the scenario's offline one. The
+// dashboard's own folder has no memory/ unless the test makes one.
+// With { edit, symptom, parameters } the scenario is changed in memory first, and
+// the diagnose run is of that symptom with those parameters. With alone, the
+// dashboard holds that one environment and no other.
+async function optionsFixture({ edit = null, symptom = null, parameters = { topic: "orders" }, alone = false } = {}) {
+  const scenario = JSON.parse(await readFileRaw(path.join(REPLAY_FIXTURES, "urp-spike.json"), "utf8"));
+  if (edit) edit(scenario);
+  const root = await mkdtemp(path.join(tmpdir(), "kafka-sre-dash-options-"));
+  const configDir = path.join(root, "config");
+  await mkdir(configDir, { recursive: true });
+  await mkdir(path.join(root, "outbox"), { recursive: true });
+  const environments = alone ? [scenario.environment] : [
+    scenario.environment,
+    { ...scenario.environment, name: "lab", kubeContext: "replay-lab" },
+    { ...scenario.environment, name: "demo-other-ns", namespace: "kafka-two" },
+  ];
+  await writeFile(path.join(configDir, "clusters.json"), JSON.stringify({ environments }), "utf8");
+  await writeFile(path.join(configDir, "schedules.json"), JSON.stringify({ schedules: [] }), "utf8");
+  const paths = {
+    configPath: path.join(configDir, "clusters.json"),
+    schedulesPath: path.join(configDir, "schedules.json"),
+    statePath: path.join(root, "state.json"),
+    memoryPath: path.join(root, "memory"),
+    outboxPath: path.join(root, "outbox"),
+  };
+  const now = new Date(scenario.now);
+  const verifierFetch = offlineVerifierFetch(scenario);
+  const scratch = await mkdtemp(path.join(tmpdir(), "kafka-sre-dash-options-diagnose-"));
+  const printed = [];
+  const run = await runDiagnose({
+    args: { cluster: "demo", selector: "symptom", value: symptom ?? scenario.symptom, dryRun: false, json: true, parameters },
+    config: { environments: [scenario.environment] },
+    lockFile: path.join(scratch, "loop.lock"),
+    auditDir: path.join(scratch, "audit"),
+    outboxDir: path.join(scratch, "outbox"),
+    env: {},
+    now,
+    verifierOptions: { baseUrl: OFFLINE_VERIFIER, fetchImpl: verifierFetch, timeoutMs: 3000 },
+    runbookFolders: [],
+    ...recordedRunners(scenario),
+    out: (text) => printed.push(text),
+  });
+  assert.equal(run.exitCode, 0, "the diagnose run of the fixture completed");
+  const receipt = JSON.parse(printed.join(""));
+  await removeTree(scratch, { recursive: true, force: true });
+  const server = { env: { KAFKA_SRE_VERIFIER_URL: OFFLINE_VERIFIER }, fetchImpl: verifierFetch, now: () => now, autoBriefTickMs: 3_600_000 };
+  return { scenario, root, paths, receipt, server };
+}
+
+const byLabel = (body, label) => body.options.find((option) => option.label === label);
+
+// Every file and folder under dir with its size and the time it last changed.
+async function treeOf(dir, base = dir) {
+  const rows = [];
+  for (const entry of (await readdirFile(dir, { withFileTypes: true })).sort((a, b) => a.name.localeCompare(b.name))) {
+    const full = path.join(dir, entry.name);
+    const info = await statFile(full);
+    rows.push(`${path.relative(base, full)} ${entry.isDirectory() ? "dir" : info.size} ${info.mtimeMs}`);
+    if (entry.isDirectory()) rows.push(...await treeOf(full, base));
+  }
+  return rows;
+}
+
+// A stand-in for the few parts of a page the drawer's script uses. It is not a
+// browser: it has no layout, no dialog behaviour and no HTML parser, and setting
+// innerHTML on it throws, so a script that tried to write markup would fail here.
+class FakeElement {
+  constructor(tag) {
+    this.tagName = String(tag).toUpperCase();
+    this.children = [];
+    this.parent = null;
+    this.dataset = {};
+    this.style = {};
+    this.attributes = {};
+    this.listeners = {};
+    this.className = "";
+    this.textContent = "";
+    this.value = "";
+    this.checked = false;
+  }
+  set innerHTML(value) { throw new Error("the drawer wrote markup"); }
+  appendChild(child) { child.parent = this; this.children.push(child); return child; }
+  remove() { if (this.parent) this.parent.children = this.parent.children.filter((item) => item !== this); }
+  replaceChildren(...next) { this.children = []; for (const child of next) this.appendChild(child); }
+  setAttribute(name, value) { this.attributes[name] = String(value); }
+  addEventListener(type, handler) { (this.listeners[type] ??= []).push(handler); }
+  querySelector(selector) {
+    const part = /^\[data-part="([a-z]+)"\]$/.exec(selector)?.[1];
+    return this.all().find((node) => node.dataset.part === part) ?? null;
+  }
+  all() { return this.children.flatMap((child) => [child, ...child.all()]); }
+  text() { return [this.textContent, ...this.children.map((child) => child.text())].join("\n"); }
+  async fire(type, event = {}) {
+    for (const handler of this.listeners[type] ?? []) await handler({ preventDefault() {}, target: this, ...event });
+  }
+}
+
+// Runs the drawer's script against the stand-in. Returns the elements by id and what was posted.
+function drawerOnFakePage(answer) {
+  const byId = new Map();
+  const document = {
+    getElementById(id) {
+      if (!byId.has(id)) byId.set(id, new FakeElement(id === "options-dialog" ? "dialog" : "div"));
+      return byId.get(id);
+    },
+    createElement: (tag) => new FakeElement(tag),
+  };
+  const posted = [];
+  const actions = { begun: 0, ended: 0 };
+  const postJson = async (url, body) => {
+    posted.push({ url, body });
+    return answer(body);
+  };
+  const dialog = document.getElementById("options-dialog");
+  dialog.showModal = () => { dialog.open = true; };
+  dialog.close = () => { dialog.open = false; };
+  new Function("document", "postJson", "beginAction", "endAction", OPTIONS_DRAWER_SCRIPT)(document, postJson, () => { actions.begun += 1; }, () => { actions.ended += 1; });
+  return { el: (id) => document.getElementById(id), posted, actions, dialog };
+}
+
+test("the drawer's script builds the request from the form and draws the scored options as text", async () => {
+  const hostile = '<img src=x onerror="alert(1)">';
+  const scored = {
+    ok: true, cluster: "demo", backend: "deterministic", backend_used: false, required_collectors: [ISR_COLLECTOR], observed_collectors: [],
+    options: [
+      { rank: 1, label: `Read the replicas ${hostile}`, summary: "", blocked: false, selectable: true, gate: "allow", gate_reason: "a read", verifier_checked: true, risk_percent: 0, risk_band: "LOW", risk_driver: "A read.", solves_percent: 60, solves_band: "INFO GAIN", solves_driver: "Would observe a missing check.", info_gain_percent: 60, decision_ids: [], incident_ids: ["inc_urp_2026_10"], observed_collectors: [], missing_collectors: [ISR_COLLECTOR], shows: "kubectl get kafkatopics" },
+      { rank: 2, label: "Delete the volume claim", summary: "", blocked: true, selectable: false, gate: "block", gate_reason: "refused", verifier_checked: true, risk_percent: 100, risk_band: "CRITICAL", risk_driver: "Refused.", solves_percent: 0, solves_band: "NONE", solves_driver: "Refused.", info_gain_percent: null, decision_ids: ["DEC-2026-014"], incident_ids: [], observed_collectors: [], missing_collectors: [], shows: "" },
+    ],
+  };
+  const page = drawerOnFakePage(async () => ({ response: { ok: true }, result: scored }));
+  const { el } = page;
+
+  // Opening the drawer gives one empty option row. Adding stops at five.
+  await el("options-open").fire("click");
+  assert.equal(page.dialog.open, true);
+  assert.equal(el("options-list").children.length, 1);
+  for (let i = 0; i < 6; i += 1) await el("options-add").fire("click");
+  assert.equal(el("options-list").children.length, 5);
+  assert.match(el("options-status").textContent, /At most 5 options/);
+  const rows = el("options-list").children;
+  for (const row of rows.slice(3)) await row.children.at(-1).fire("click");
+  assert.equal(el("options-list").children.length, 3, "Remove takes a row out");
+
+  const fill = (row, values) => { for (const [part, value] of Object.entries(values)) row.querySelector(`[data-part="${part}"]`).value = value; };
+  const [first, second, third] = el("options-list").children;
+  fill(first, { label: "Read the replicas", kind: "command", payload: " kubectl get kafkatopics ", observes: `${ISR_COLLECTOR}, ${CFS_COLLECTOR}` });
+  fill(second, { label: "", kind: "manifest_yaml", payload: topicManifest("orders") });
+  fill(third, { label: "Call a tool", kind: "tool", payload: '{"name":"kafka_list_topics","arguments":{}}' });
+  el("options-cluster").value = " demo ";
+  el("options-question").value = "Which one?";
+  el("options-symptom").value = URP_SYMPTOM;
+  el("options-required").value = `${ISR_COLLECTOR}\n${CFS_COLLECTOR}`;
+  el("options-nollm").checked = true;
+
+  // A receipt that is not JSON is said so, and nothing is posted.
+  el("options-diagnose").value = "{ not json";
+  await el("options-score").fire("click");
+  assert.equal(page.posted.length, 0);
+  assert.match(el("options-status").textContent, /The diagnose receipt is not JSON/);
+
+  el("options-diagnose").value = '{"ok":true,"dryRun":false,"receipts":[]}';
+  await el("options-score").fire("click");
+  assert.equal(page.posted.length, 1);
+  assert.equal(page.posted[0].url, "/api/options");
+  assert.deepEqual(page.posted[0].body, {
+    cluster: "demo",
+    options: [
+      { label: "Read the replicas", command: "kubectl get kafkatopics", observes: [ISR_COLLECTOR, CFS_COLLECTOR] },
+      { label: "Option 2", manifest_yaml: topicManifest("orders") },
+      { label: "Call a tool", tool: { name: "kafka_list_topics", arguments: {} } },
+    ],
+    question: "Which one?",
+    symptom: URP_SYMPTOM,
+    requiredCollectors: [ISR_COLLECTOR, CFS_COLLECTOR],
+    noLlm: true,
+    diagnose: { ok: true, dryRun: false, receipts: [] },
+  });
+  // What the script sends is what the route takes: the seven fields and no other.
+  assert.deepEqual(Object.keys(page.posted[0].body).filter((key) => !OPTIONS_BODY_KEYS.includes(key)), []);
+  assert.equal(validateOptionsBody(page.posted[0].body).ok, true);
+  assert.deepEqual(page.actions, { begun: 1, ended: 1 });
+
+  // Two cards, drawn as text. Markup in a label stays text, and a refused option has no command on it.
+  const cards = el("options-results").children;
+  assert.equal(cards.length, 2);
+  assert.equal(cards[0].className, "opt-card");
+  assert.equal(cards[1].className, "opt-card blocked");
+  const [read, removal] = cards.map((card) => card.text());
+  assert.ok(read.includes(`1. Read the replicas ${hostile}`));
+  assert.ok(read.includes("Selectable"));
+  assert.ok(read.includes("INFO GAIN 60% (INFO GAIN)"));
+  assert.ok(read.includes("Risk 0% (LOW)"));
+  assert.ok(read.includes("inc_urp_2026_10"));
+  assert.ok(read.includes(`Required: ${ISR_COLLECTOR}`));
+  assert.ok(read.includes("Observed for this option: none"));
+  assert.ok(read.includes("Verifier: answered for this option."));
+  assert.ok(read.includes("kubectl get kafkatopics"));
+  assert.ok(removal.includes(BLOCKED_MARK));
+  assert.equal(removal.includes("Selectable"), false);
+  assert.ok(removal.includes("Risk 100% (CRITICAL)"));
+  assert.ok(removal.includes("Solves 0% (NONE)"));
+  assert.ok(removal.includes("DEC-2026-014"));
+  assert.ok(removal.includes("Gate: block. refused"));
+  // No card has a button, and nothing on a card listens for a click.
+  for (const card of cards) {
+    assert.deepEqual(card.all().filter((node) => node.tagName === "BUTTON" || node.tagName === "A" || node.tagName === "INPUT"), []);
+    assert.deepEqual(card.all().filter((node) => Object.keys(node.listeners).length > 0), []);
+  }
+  assert.match(el("options-status").textContent, /^Scored for demo with the deterministic backend \(no model was asked\)\.$/);
+
+  // A refusal is shown as its reason, and the old cards are cleared.
+  const refusing = drawerOnFakePage(async () => ({ response: { ok: false }, result: { ok: false, code: "scoring-off", reason: "Option scoring is turned off." } }));
+  await refusing.el("options-open").fire("click");
+  refusing.el("options-cluster").value = "demo";
+  fill(refusing.el("options-list").children[0], { label: "x", kind: "command", payload: "kubectl get pods" });
+  await refusing.el("options-score").fire("click");
+  assert.equal(refusing.el("options-status").textContent, "Not scored. Option scoring is turned off.");
+  assert.equal(refusing.el("options-results").children.length, 0);
+  // A tool call that is not JSON, and no option at all, are said so before anything is posted.
+  fill(refusing.el("options-list").children[0], { kind: "tool", payload: "kafka_list_topics" });
+  await refusing.el("options-score").fire("click");
+  assert.match(refusing.el("options-status").textContent, /the tool call is not JSON/);
+  await refusing.el("options-list").children[0].children.at(-1).fire("click");
+  await refusing.el("options-score").fire("click");
+  assert.equal(refusing.el("options-status").textContent, "Add at least one option.");
+  assert.equal(refusing.posted.length, 1);
+  await refusing.el("options-close").fire("click");
+  assert.equal(refusing.dialog.open, false);
+});
+
+// Counts every child process started while task runs. Every asynchronous start
+// goes through ChildProcess.prototype.spawn, whoever kept a reference to spawn
+// or execFile; the synchronous ones are counted at their exports.
+async function countingChildProcesses(task) {
+  let count = 0;
+  const proto = childProcess.ChildProcess.prototype;
+  const original = { spawn: proto.spawn, spawnSync: childProcess.spawnSync, execFileSync: childProcess.execFileSync, execSync: childProcess.execSync };
+  proto.spawn = function countedSpawn(...args) {
+    count += 1;
+    return original.spawn.apply(this, args);
+  };
+  for (const name of ["spawnSync", "execFileSync", "execSync"]) {
+    childProcess[name] = (...args) => {
+      count += 1;
+      return original[name](...args);
+    };
+  }
+  syncBuiltinESMExports();
+  try {
+    await task();
+  } finally {
+    proto.spawn = original.spawn;
+    childProcess.spawnSync = original.spawnSync;
+    childProcess.execFileSync = original.execFileSync;
+    childProcess.execSync = original.execSync;
+    syncBuiltinESMExports();
+  }
+  return count;
+}
+
+test("POST /api/options answers only the page itself, and refuses an oversized or malformed body without repeating it", async () => {
+  const { paths, server } = await optionsFixture();
+  const good = { cluster: "demo", options: [{ label: "Delete the volume claim of broker 0", command: DELETE_PVC }] };
+  await withDashboard(paths, server, async ({ post, port }) => {
+    const raw = async (text, headers = { "content-type": "application/json" }) => {
+      const response = await fetch(`http://127.0.0.1:${port}/api/options`, { method: "POST", headers, body: text });
+      const answer = await response.text();
+      return { status: response.status, text: answer, cache: response.headers.get("cache-control") };
+    };
+    // Another origin, and a form a cross-site page can send without permission.
+    assert.equal((await raw(JSON.stringify(good), { "content-type": "text/plain", origin: "https://evil.example" })).status, 403);
+    assert.equal((await raw(JSON.stringify(good), { "content-type": "application/json", origin: "http://127.0.0.1:1" })).status, 403);
+    // A name that was rebound to this machine: the Host is not the dashboard's own.
+    const withHost = (hostHeader) => new Promise((resolve, reject) => {
+      const req = http.request({ host: "127.0.0.1", port, path: "/api/options", method: "POST", headers: { Host: hostHeader, "content-type": "application/json" } }, (res) => { res.resume(); res.on("end", () => resolve(res.statusCode)); });
+      req.on("error", reject);
+      req.end(JSON.stringify(good));
+    });
+    assert.equal(await withHost(`evil.example:${port}`), 403);
+    assert.equal(await withHost("127.0.0.1:9999"), 403);
+    assert.equal(await withHost(`localhost:${port}`), 200);
+    // The page's own request is answered.
+    const own = await raw(JSON.stringify(good), { "content-type": "application/json", origin: `http://127.0.0.1:${port}` });
+    assert.equal(own.status, 200);
+    assert.equal(own.cache, "no-store");
+
+    // Over the body limit: 413, and not a byte of it comes back.
+    const large = await raw(JSON.stringify({ ...good, question: `${SENTINEL}${"x".repeat(70 * 1024)}` }));
+    assert.equal(large.status, 413);
+    assert.equal(JSON.parse(large.text).code, "body-too-large");
+    assert.equal(large.text.includes(SENTINEL), false);
+    assert.equal(large.cache, "no-store");
+
+    // Not JSON: 400.
+    const broken = await raw(`{"cluster": "${SENTINEL}`);
+    assert.equal(broken.status, 400);
+    assert.equal(JSON.parse(broken.text).code, "invalid-json");
+    assert.equal(broken.text.includes(SENTINEL), false);
+
+    // Not a plain object, a field that is not known, a field only the harness sets, a reserved name.
+    const refusedBodies = [
+      ["an array", JSON.stringify([good]), "malformed-body"],
+      ["null", "null", "malformed-body"],
+      ["a string", JSON.stringify(SENTINEL), "malformed-body"],
+      ["an unknown field", JSON.stringify({ ...good, [SENTINEL]: 1 }), "unknown-field"],
+      ["a diagnose file path field", JSON.stringify({ ...good, diagnoseFile: `/tmp/${SENTINEL}.json` }), "unknown-field"],
+      ["__proto__", `{"cluster":"demo","options":[],"__proto__":{"${SENTINEL}":1}}`, "malformed-body"],
+      ["constructor", JSON.stringify({ ...good, constructor: SENTINEL }), "malformed-body"],
+      ["prototype", JSON.stringify({ ...good, prototype: SENTINEL }), "malformed-body"],
+      ...ASK_OPTIONS_FORBIDDEN_KEYS.map((key) => [key, JSON.stringify({ ...good, [key]: [SENTINEL] }), "forbidden-field"]),
+      ["no cluster", JSON.stringify({ options: good.options }), "malformed-body"],
+      ["an empty cluster", JSON.stringify({ ...good, cluster: "  " }), "malformed-body"],
+      ["a cluster that is not a string", JSON.stringify({ ...good, cluster: { name: SENTINEL } }), "malformed-body"],
+      ["noLlm that is not a boolean", JSON.stringify({ ...good, noLlm: SENTINEL }), "malformed-body"],
+      // The diagnose run is an object in the body. A path is refused: the server opens no file for a request.
+      ["diagnose as a path", JSON.stringify({ ...good, diagnose: `/etc/${SENTINEL}` }), "malformed-body"],
+      ["diagnose as a list", JSON.stringify({ ...good, diagnose: [SENTINEL] }), "malformed-body"],
+    ];
+    for (const [what, text, code] of refusedBodies) {
+      const answer = await raw(text);
+      assert.equal(answer.status, 400, `${what} is refused`);
+      const parsed = JSON.parse(answer.text);
+      assert.equal(parsed.ok, false);
+      assert.equal(parsed.code, code, `${what}: ${answer.text}`);
+      assert.equal(answer.text.includes(SENTINEL), false, `${what}: the refusal repeats nothing of the request`);
+      assert.equal(answer.cache, "no-store");
+    }
+
+    // What the options block itself refuses: no options, too many, a forbidden field inside an option.
+    for (const [what, body] of [
+      ["no options", { cluster: "demo", options: [] }],
+      ["six options", { cluster: "demo", options: Array.from({ length: 6 }, (_, i) => ({ label: `o${i}`, command: "kubectl get pods" })) }],
+      ["a gate word on an option", { cluster: "demo", options: [{ label: "x", command: "kubectl get pods", decisionAction: "pass" }] }],
+      ["read-only claimed by an option", { cluster: "demo", options: [{ label: "x", command: DELETE_PVC, readOnly: true }] }],
+    ]) {
+      const answer = await post("/api/options", body);
+      assert.equal(answer.status, 400, what);
+      assert.equal(answer.body.ok, false, what);
+    }
+
+    // An environment that is not in the config, named back by no answer.
+    const unknown = await raw(JSON.stringify({ ...good, cluster: SENTINEL }));
+    assert.equal(unknown.status, 400);
+    assert.equal(JSON.parse(unknown.text).code, "unknown-environment");
+    assert.equal(unknown.text.includes(SENTINEL), false);
+  });
+});
+
+test("validateOptionsBody takes a plain object of the seven known fields and calls no getter", () => {
+  assert.deepEqual(OPTIONS_BODY_KEYS, ["cluster", "question", "symptom", "requiredCollectors", "options", "diagnose", "noLlm"]);
+  const options = [{ label: "Read the pods", command: "kubectl --context replay-demo -n kafka get pods" }];
+  const ok = validateOptionsBody({ cluster: "demo", options, noLlm: true, diagnose: null });
+  assert.equal(ok.ok, true);
+  assert.equal(ok.value.cluster, "demo");
+  assert.equal(ok.value.noLlm, true);
+  assert.equal(ok.value.diagnose, null);
+  assert.equal(ok.value.request.options.length, 1);
+
+  let called = 0;
+  const withGetter = { cluster: "demo" };
+  Object.defineProperty(withGetter, "options", { enumerable: true, get() { called += 1; return options; } });
+  assert.equal(validateOptionsBody(withGetter).code, "malformed-body");
+  assert.equal(called, 0, "the getter was never called");
+
+  const hidden = { cluster: "demo", options };
+  Object.defineProperty(hidden, "noLlm", { enumerable: false, value: true });
+  assert.equal(validateOptionsBody(hidden).code, "malformed-body", "a field that is not enumerable");
+  assert.equal(validateOptionsBody({ cluster: "demo", options, [Symbol("x")]: 1 }).code, "malformed-body", "a symbol field");
+  assert.equal(validateOptionsBody(Object.create({ cluster: "demo", options })).code, "malformed-body", "fields that are inherited");
+  assert.equal(validateOptionsBody(Object.assign(Object.create(null), { cluster: "demo", options })).code, "malformed-body", "an object with no prototype");
+  assert.equal(validateOptionsBody(new (class Body { cluster = "demo"; options = options; })()).code, "malformed-body", "an instance of a class");
+  assert.equal(validateOptionsBody(new Map()).code, "malformed-body");
+  for (const value of [null, undefined, 1, "x", [], () => {}]) assert.equal(validateOptionsBody(value).ok, false);
+  for (const refused of [validateOptionsBody({ cluster: "demo", options, [SENTINEL]: 1 }), validateOptionsBody({ cluster: "demo", options, observedCollectors: [SENTINEL] })]) {
+    assert.equal(refused.status, 400);
+    assert.equal(JSON.stringify(refused).includes(SENTINEL), false);
+  }
+});
+
+test("POST /api/options credits each option only with the reads of a verified diagnose run that are about what it names", async () => {
+  const { paths, receipt, server } = await optionsFixture();
+  const options = [
+    { label: "Add partitions to topic orders", manifest_yaml: topicManifest("orders") },
+    { label: "Add partitions to topic payments", manifest_yaml: topicManifest("payments") },
+    { label: "Delete the volume claim of broker 0", command: DELETE_PVC },
+  ];
+  const ask = { cluster: "demo", question: "Which change?", symptom: URP_SYMPTOM, options };
+  await withDashboard(paths, server, async ({ post }) => {
+    // With no diagnose run nothing was observed, whatever else the request says.
+    const before = await post("/api/options", ask);
+    assert.equal(before.status, 200, JSON.stringify(before.body));
+    assert.equal(before.body.ok, true);
+    assert.equal(before.body.cluster, "demo");
+    assert.deepEqual(before.body.required_collectors.slice().sort(), [CFS_COLLECTOR, ISR_COLLECTOR]);
+    assert.deepEqual(before.body.observed_collectors, []);
+    for (const option of before.body.options) assert.deepEqual(option.observed_collectors, [], option.label);
+
+    const after = await post("/api/options", { ...ask, diagnose: receipt });
+    assert.equal(after.status, 200, JSON.stringify(after.body));
+    assert.deepEqual(after.body.observed_collectors.slice().sort(), [CFS_COLLECTOR, ISR_COLLECTOR]);
+    const orders = byLabel(after.body, "Add partitions to topic orders");
+    const payments = byLabel(after.body, "Add partitions to topic payments");
+    const removal = byLabel(after.body, "Delete the volume claim of broker 0");
+    // The in-sync replicas were read for topic orders. That read is evidence for orders, and not for payments.
+    assert.deepEqual(orders.observed_collectors.slice().sort(), [CFS_COLLECTOR, ISR_COLLECTOR]);
+    assert.deepEqual(payments.observed_collectors, [CFS_COLLECTOR]);
+    assert.deepEqual(payments.missing_collectors, [ISR_COLLECTOR]);
+    assert.deepEqual(orders.missing_collectors, []);
+    // The Solves driver says the same: nothing is missing for orders, and the read of orders is missing for payments.
+    assert.match(orders.solves_driver, /^Every required read-only check was observed\./);
+    assert.match(payments.solves_driver, /^Missing required read-only check\(s\): ksre:collector\/inspect-isr-status\./);
+    for (const label of ["Add partitions to topic orders", "Add partitions to topic payments"]) {
+      assert.match(byLabel(before.body, label).solves_driver, /^Missing required read-only check\(s\): ksre:collector\/inspect-cfs-cpu-throttling, ksre:collector\/inspect-isr-status\./, label);
+    }
+
+    // Every option carries what the drawer shows.
+    for (const option of after.body.options) {
+      for (const key of ["shows", "decision_ids", "incident_ids", "info_gain_percent", "solves_percent", "solves_band", "risk_percent", "risk_band", "gate", "verifier_checked", "blocked", "rank"]) {
+        assert.ok(Object.hasOwn(option, key), `${option.label} has ${key}`);
+      }
+      assert.equal(option.info_gain_percent, null, "a change has no information gain");
+    }
+    // A refused option is never selectable and its command is not sent to the page.
+    assert.equal(removal.blocked, true);
+    assert.equal(removal.shows, "");
+    assert.equal(removal.risk_percent, 100);
+    assert.equal(removal.solves_percent, 0);
+    assert.equal(JSON.stringify(after.body).includes("delete pvc"), false);
+    assert.equal(orders.blocked, false);
+    assert.match(orders.shows, /KafkaTopic/);
+
+    // The same receipts are no evidence for another environment, or for the same cluster in another namespace.
+    for (const cluster of ["lab", "demo-other-ns"]) {
+      const other = await post("/api/options", { ...ask, cluster, diagnose: receipt });
+      assert.equal(other.status, 400, cluster);
+      assert.equal(other.body.code, "diagnose-refused", cluster);
+      const without = await post("/api/options", { ...ask, cluster });
+      assert.equal(without.status, 200, JSON.stringify(without.body));
+      assert.deepEqual(without.body.observed_collectors, [], `${cluster}: nothing was observed there`);
+    }
+    // An option that names another namespace gets no credit from a run of this one.
+    const elsewhere = await post("/api/options", { ...ask, diagnose: receipt, options: [{ label: "Orders in another namespace", manifest_yaml: topicManifest("orders", "kafka-two") }, options[0]] });
+    assert.equal(elsewhere.status, 200, JSON.stringify(elsewhere.body));
+    assert.deepEqual(byLabel(elsewhere.body, "Orders in another namespace").observed_collectors, []);
+    assert.deepEqual(byLabel(elsewhere.body, "Add partitions to topic orders").observed_collectors.slice().sort(), [CFS_COLLECTOR, ISR_COLLECTOR]);
+
+    // The run's own list of what it observed is never believed: only its receipts are.
+    const padded = await post("/api/options", { ...ask, diagnose: { ...receipt, observedCollectors: [...receipt.observedCollectors, "ksre:collector/inspect-storage-status"] } });
+    assert.equal(padded.status, 200, JSON.stringify(padded.body));
+    assert.deepEqual(padded.body.observed_collectors.slice().sort(), [CFS_COLLECTOR, ISR_COLLECTOR]);
+    // A run with its receipts taken out observed nothing, whatever its own list says.
+    const stripped = await post("/api/options", { ...ask, diagnose: { ...receipt, receipts: [] } });
+    assert.equal(stripped.status, 200, JSON.stringify(stripped.body));
+    assert.deepEqual(stripped.body.observed_collectors, []);
+    for (const option of stripped.body.options) assert.deepEqual(option.observed_collectors, [], option.label);
+    // A run that says its read of orders was a read of payments: the read is worked out again and does not match.
+    const retargeted = structuredClone(receipt);
+    for (const mapped of retargeted.mappedCollectors) if (mapped.collector === ISR_COLLECTOR) mapped.params = { topic: "payments" };
+    const moved = await post("/api/options", { ...ask, diagnose: retargeted });
+    assert.equal(moved.status, 200, JSON.stringify(moved.body));
+    assert.deepEqual(moved.body.observed_collectors, [CFS_COLLECTOR]);
+    assert.deepEqual(byLabel(moved.body, "Add partitions to topic payments").observed_collectors, [CFS_COLLECTOR]);
+    // A dry run, a run with a changed receipt and a made-up run are refused, and nothing of them is repeated.
+    const changed = structuredClone(receipt);
+    changed.receipts[0].receipt.stdout = `${changed.receipts[0].receipt.stdout} `;
+    const unlinked = structuredClone(receipt);
+    unlinked.receipts.reverse();
+    for (const [what, diagnose] of [
+      ["a dry run", { ...receipt, dryRun: true }],
+      ["a changed receipt", changed],
+      ["receipts out of their order", unlinked],
+      ["a made-up run", { ok: true, dryRun: false, cluster: "demo", namespace: "kafka", observedCollectors: [ISR_COLLECTOR, CFS_COLLECTOR], note: SENTINEL }],
+    ]) {
+      const answer = await post("/api/options", { ...ask, diagnose });
+      assert.equal(answer.status, 400, what);
+      assert.equal(answer.body.code, "diagnose-refused", what);
+      assert.equal(JSON.stringify(answer.body).includes(SENTINEL), false);
+    }
+  });
+});
+
+test("POST /api/options credits a refused option with nothing, and reads the namespace of a manifest with CRLF line ends", async () => {
+  const { scenario, paths, receipt, server } = await optionsFixture();
+  const config = { environments: [scenario.environment] };
+  const ask = { cluster: "demo", question: "Which change?", symptom: URP_SYMPTOM, diagnose: receipt };
+  const orders = { label: "Add partitions to topic orders", manifest_yaml: topicManifest("orders") };
+  await withDashboard(paths, server, async ({ post }) => {
+    // Every one of these is refused, wherever it points. None of them is credited with a read of the run.
+    const refusedOnes = [
+      { label: "Delete a claim in another namespace", command: "kubectl --context replay-demo -n kafka-two delete pvc data-demo-broker-0" },
+      { label: "Delete topic payments", command: "kubectl --context replay-demo -n kafka delete kafkatopic payments" },
+      { label: "Delete a claim on another environment", command: "kubectl --context replay-lab -n kafka delete pvc data-demo-broker-0" },
+      { label: "Delete a claim here", command: DELETE_PVC },
+    ];
+    const answer = await post("/api/options", { ...ask, options: [orders, ...refusedOnes] });
+    assert.equal(answer.status, 200, JSON.stringify(answer.body));
+    assert.deepEqual(answer.body.observed_collectors.slice().sort(), [CFS_COLLECTOR, ISR_COLLECTOR], "the run observed both");
+    assert.deepEqual(byLabel(answer.body, orders.label).observed_collectors.slice().sort(), [CFS_COLLECTOR, ISR_COLLECTOR]);
+    for (const { label } of refusedOnes) {
+      const refusedOption = byLabel(answer.body, label);
+      assert.deepEqual([refusedOption.blocked, refusedOption.selectable, refusedOption.shows, refusedOption.risk_percent, refusedOption.solves_percent], [true, false, "", 100, 0], label);
+      assert.deepEqual(refusedOption.observed_collectors, [], `${label}: a refused option is credited with nothing`);
+    }
+    // A request with only refused options: the same.
+    const onlyRefused = await post("/api/options", { ...ask, options: refusedOnes });
+    assert.equal(onlyRefused.status, 200, JSON.stringify(onlyRefused.body));
+    for (const option of onlyRefused.body.options) assert.deepEqual([option.blocked, option.observed_collectors], [true, []], option.label);
+
+    // A manifest whose lines end in CRLF, in another namespace: no read of this namespace counts for it.
+    const crlf = (namespace) => topicManifest("orders", namespace).replaceAll("\n", "\r\n");
+    assert.ok(crlf("kafka-two").includes("namespace: kafka-two\r\n"));
+    const lines = await post("/api/options", { ...ask, options: [{ label: "CRLF, another namespace", manifest_yaml: crlf("kafka-two") }, { label: "CRLF, this namespace", manifest_yaml: crlf("kafka") }, orders] });
+    assert.equal(lines.status, 200, JSON.stringify(lines.body));
+    assert.deepEqual(byLabel(lines.body, "CRLF, another namespace").observed_collectors, [], "the namespace is read with CRLF line ends too");
+    assert.deepEqual(byLabel(lines.body, orders.label).observed_collectors.slice().sort(), [CFS_COLLECTOR, ISR_COLLECTOR]);
+    // In this namespace the same manifest is credited as the one with plain line ends, or refused: never more.
+    const here = byLabel(lines.body, "CRLF, this namespace");
+    if (here.blocked) assert.deepEqual(here.observed_collectors, []);
+    else assert.deepEqual(here.observed_collectors.slice().sort(), [CFS_COLLECTOR, ISR_COLLECTOR]);
+  });
+  // The same at the function: CRLF, a lone CR, and a namespace line with a space after it.
+  const scopes = [{ collector: CFS_COLLECTOR, params: {} }, { collector: ISR_COLLECTOR, params: { topic: "orders" } }];
+  const placed = resolveClusterFor(config, "demo");
+  for (const [what, text] of [
+    ["CRLF", topicManifest("orders", "kafka-two").replaceAll("\n", "\r\n")],
+    ["CRLF only after the namespace", topicManifest("orders", "kafka-two").replace("namespace: kafka-two\n", "namespace: kafka-two\r\n")],
+    ["a space after the namespace", topicManifest("orders", "kafka-two").replace("namespace: kafka-two\n", "namespace: kafka-two \n")],
+    ["a quoted namespace", topicManifest("orders", '"kafka-two"')],
+    ["a comment after the namespace", topicManifest("orders", "kafka-two # kafka")],
+  ]) {
+    assert.deepEqual(boundObservedCollectors({ manifest_yaml: text }, scopes, "kafka", placed), [], what);
+  }
+});
+
+test("a verified read raises the Solves ceiling of the option it is about, and of no other", async () => {
+  const { scenario, receipt } = await optionsFixture();
+  const config = { environments: [scenario.environment] };
+  const scoped = resolveClusterFor(config, "demo");
+  const evidence = verifyDiagnoseEvidence(receipt, { cluster: "demo", namespace: "kafka", environment: scoped });
+  assert.deepEqual(evidence.collectorScopes, [{ collector: CFS_COLLECTOR, params: {} }, { collector: ISR_COLLECTOR, params: { topic: "orders" } }]);
+  const pool = "apiVersion: kafka.strimzi.io/v1\nkind: KafkaNodePool\nmetadata:\n  name: brokers\n  namespace: kafka\n  labels:\n    strimzi.io/cluster: demo\nspec:\n  replicas: 3\n  roles:\n    - broker\n  storage:\n    type: persistent-claim\n    size: 100Gi\n    deleteClaim: false\n";
+  const request = { symptom: URP_SYMPTOM, options: [{ label: "orders", manifest_yaml: topicManifest("orders") }, { label: "payments", manifest_yaml: topicManifest("payments") }, { label: "pool", manifest_yaml: pool }] };
+  const runtime = {
+    environments: listEnvironmentsOf(config),
+    environmentName: "demo",
+    now: new Date(scenario.now),
+    verifierOptions: { baseUrl: OFFLINE_VERIFIER, fetchImpl: offlineVerifierFetch(scenario), timeoutMs: 3000 },
+    scorerOptions: { enabled: true, backend: "deterministic", timeoutMs: 1000 },
+  };
+  const ceilings = (result) => Object.fromEntries(result.options.map((entry) => [entry.label, entry.score.ceilingPercent]));
+  const observedOf = (result) => Object.fromEntries(result.options.map((entry) => [entry.label, entry.score.observed.slice().sort()]));
+  // Nothing observed: 35 for each.
+  assert.deepEqual(ceilings(await evaluateAskOptions(request, { ...runtime, observedCollectors: [] })), { orders: 35, payments: 35, pool: 35 });
+  // Bound to what each option names: both checks for orders, and one of two for payments and for
+  // the node pool. The read of topic orders is no evidence for KafkaNodePool/brokers, which names no topic.
+  const bound = await evaluateAskOptions(request, { ...runtime, observedCollectors: evidence.observedCollectors, observedScopes: evidence.collectorScopes, observedNamespace: evidence.namespace });
+  assert.deepEqual(ceilings(bound), { orders: 100, payments: 68, pool: 68 });
+  assert.deepEqual(observedOf(bound), { orders: [CFS_COLLECTOR, ISR_COLLECTOR], payments: [CFS_COLLECTOR], pool: [CFS_COLLECTOR] });
+  // A caller that hands over no scopes binds nothing. The dashboard, a replay and the options command all hand them over.
+  const unbound = await evaluateAskOptions(request, { ...runtime, observedCollectors: evidence.observedCollectors });
+  assert.deepEqual(ceilings(unbound), { orders: 100, payments: 100, pool: 100 });
+  // A run of another namespace is evidence for none.
+  const elsewhere = await evaluateAskOptions(request, { ...runtime, observedCollectors: evidence.observedCollectors, observedScopes: evidence.collectorScopes, observedNamespace: "kafka-two" });
+  assert.deepEqual(ceilings(elsewhere), { orders: 35, payments: 35, pool: 35 });
+});
+
+// ---- what a verified read is evidence for: exact, positive, and per part of an option (#99 round 2) ----
+
+const GROUP_COLLECTOR = "ksre:collector/inspect-consumer-group-state";
+const BROKER_COLLECTOR = "ksre:collector/inspect-broker-health";
+const SCHEMA_COLLECTOR = "ksre:collector/inspect-schema-compatibility";
+const DEMO = Object.freeze({ name: "demo", kafka: "demo", namespace: "kafka" });
+const KUBE = "kubectl --context replay-demo -n kafka";
+const asCommand = (text) => ({ command: text });
+const asTool = (args) => ({ tool: { name: "kafka_describe", arguments: args } });
+const asManifest = (text) => ({ manifest_yaml: text });
+// One document of a kind, in namespace kafka of cluster demo unless said otherwise.
+const yamlDoc = (kind, name, { namespace = "kafka", cluster = "demo", labels = "", spec = "" } = {}) =>
+  `apiVersion: kafka.strimzi.io/v1\nkind: ${kind}\nmetadata:\n  name: ${name}\n  namespace: ${namespace}\n  labels:\n    strimzi.io/cluster: ${cluster}\n${labels}${spec === "" ? "" : `spec:\n${spec}`}`;
+const ENV_WIDE = Object.freeze({ collector: CFS_COLLECTOR, params: {} });
+const OF_TOPIC = Object.freeze({ collector: ISR_COLLECTOR, params: { topic: "orders" } });
+const OF_GROUP = Object.freeze({ collector: GROUP_COLLECTOR, params: { group_id: "orders-consumer" } });
+const OF_BROKER = Object.freeze({ collector: BROKER_COLLECTOR, params: { broker_id: 1 } });
+const OF_SUBJECT = Object.freeze({ collector: SCHEMA_COLLECTOR, params: { subject: "orders-value" } });
+const credit = (option, scopes, { namespace = "kafka", placed = DEMO } = {}) => boundObservedCollectors(option, scopes, namespace, placed);
+
+test("a read of one topic, broker, group or subject counts only for an option that names exactly that one", () => {
+  const scopes = [ENV_WIDE, OF_TOPIC, OF_GROUP, OF_BROKER, OF_SUBJECT];
+  const all = scopes.map((scope) => scope.collector);
+  const only = (...ids) => all.filter((id) => id === CFS_COLLECTOR || ids.includes(id));
+  const table = [
+    // An option that names no topic, broker, group or subject is credited with no read of one.
+    ["names no target", asCommand(`${KUBE} get pods`), only()],
+    ["names no target and no namespace: the environment's own", asCommand("kubectl --context replay-demo get pods"), only()],
+    ["a tool call that names nothing", asTool({}), only()],
+    ["a manifest of a node pool", asManifest(yamlDoc("KafkaNodePool", "brokers", { spec: "  replicas: 3\n" })), only()],
+    // Another namespace: nothing at all, the read of the whole environment included.
+    ["another namespace", asCommand("kubectl --context replay-demo -n kafka-two get pods"), []],
+    ["another namespace, long flag", asCommand("kubectl --context replay-demo --namespace=kafka-two get pods"), []],
+    ["another namespace, short flag in one word", asCommand("kubectl --context replay-demo -nkafka-two get pods"), []],
+    ["a namespace in another case is another namespace", asCommand("kubectl --context replay-demo -n Kafka get pods"), []],
+    ["another namespace in a manifest", asManifest(topicManifest("orders", "kafka-two")), []],
+    ["a namespace in another case in a manifest", asManifest(topicManifest("orders", "Kafka")), []],
+    ["another namespace in a tool call", asTool({ namespace: "kafka-two", topic: "orders" }), []],
+    ["a namespace in another case in a tool call", asTool({ namespace: "Kafka", topic: "orders" }), []],
+    // Topics.
+    ["the same topic", asCommand("kafka-topics.sh --bootstrap-server demo:9092 --describe --topic orders"), only(ISR_COLLECTOR)],
+    ["the same topic, one word", asCommand("kafka-topics.sh --bootstrap-server demo:9092 --describe --topic=orders"), only(ISR_COLLECTOR)],
+    ["another topic", asCommand("kafka-topics.sh --bootstrap-server demo:9092 --describe --topic payments"), only()],
+    ["a topic in another case is another topic", asCommand("kafka-topics.sh --bootstrap-server demo:9092 --describe --topic Orders"), only()],
+    ["the same topic by its resource", asCommand(`${KUBE} get kafkatopic orders -o yaml`), only(ISR_COLLECTOR)],
+    ["the same topic as kind/name", asCommand(`${KUBE} get kafkatopic/orders`), only(ISR_COLLECTOR)],
+    ["a topic resource in another case", asCommand(`${KUBE} get kafkatopic Orders`), only()],
+    ["two topic resources", asCommand(`${KUBE} get kafkatopic orders payments`), only()],
+    ["the same topic in a manifest", asManifest(topicManifest("orders")), only(ISR_COLLECTOR)],
+    ["another topic in a manifest", asManifest(topicManifest("payments")), only()],
+    ["the same topic in a tool call", asTool({ topic: "orders" }), only(ISR_COLLECTOR)],
+    ["the same topic under another key", asTool({ topicName: "orders" }), only(ISR_COLLECTOR)],
+    ["another topic in a tool call", asTool({ topic: "payments" }), only()],
+    ["a topic in another case in a tool call", asTool({ topic: "Orders" }), only()],
+    // Groups.
+    ["the same group", asCommand("kafka-consumer-groups.sh --bootstrap-server demo:9092 --describe --group orders-consumer"), only(GROUP_COLLECTOR)],
+    ["another group", asCommand("kafka-consumer-groups.sh --bootstrap-server demo:9092 --describe --group billing-consumer"), only()],
+    ["a group in another case is another group", asCommand("kafka-consumer-groups.sh --bootstrap-server demo:9092 --describe --group Orders-Consumer"), only()],
+    ["the same group in a tool call", asTool({ group_id: "orders-consumer" }), only(GROUP_COLLECTOR)],
+    ["another group in a tool call", asTool({ group_id: "billing-consumer" }), only()],
+    ["the same group and the same topic", asCommand("kafka-consumer-groups.sh --bootstrap-server demo:9092 --describe --group orders-consumer --topic orders"), only(ISR_COLLECTOR, GROUP_COLLECTOR)],
+    ["a consumer group resource", asManifest(yamlDoc("KafkaConsumerGroup", "orders-consumer")), only(GROUP_COLLECTOR)],
+    ["a consumer group resource named by spec.groupId", asManifest(yamlDoc("KafkaConsumerGroup", "anything", { spec: "  groupId: orders-consumer\n" })), only(GROUP_COLLECTOR)],
+    ["a consumer group resource whose spec.groupId is another", asManifest(yamlDoc("KafkaConsumerGroup", "orders-consumer", { spec: "  groupId: billing-consumer\n" })), only()],
+    ["Kafka Connect with that group.id", asManifest(yamlDoc("KafkaConnect", "connect", { spec: "  replicas: 3\n  config:\n    group.id: orders-consumer\n" })), only(GROUP_COLLECTOR)],
+    ["Kafka Connect with another group.id", asManifest(yamlDoc("KafkaConnect", "connect", { spec: "  replicas: 3\n  config:\n    group.id: connect-cluster\n" })), only()],
+    ["Kafka Connect with no group.id, named like the group", asManifest(yamlDoc("KafkaConnect", "orders-consumer", { spec: "  replicas: 3\n" })), only()],
+    // Brokers.
+    ["the same broker", asTool({ broker_id: 1 }), only(BROKER_COLLECTOR)],
+    ["the same broker, as text under another key", asTool({ brokerId: "1" }), only(BROKER_COLLECTOR)],
+    ["another broker", asTool({ broker_id: 2 }), only()],
+    ["another broker, as text", asTool({ brokerId: "2" }), only()],
+    ["the same broker on a Kafka command", asCommand("kafka-configs.sh --bootstrap-server demo:9092 --describe --entity-type brokers --entity-name 1"), only(BROKER_COLLECTOR)],
+    ["another broker on a Kafka command", asCommand("kafka-configs.sh --bootstrap-server demo:9092 --describe --entity-type brokers --entity-name 2"), only()],
+    // Subjects.
+    ["the same subject", asTool({ subject: "orders-value" }), only(SCHEMA_COLLECTOR)],
+    ["another subject", asTool({ subject: "payments-value" }), only()],
+    ["a subject in another case", asTool({ subject: "Orders-Value" }), only()],
+    // Every kind at once.
+    ["the same of every kind", asTool({ topic: "orders", group: "orders-consumer", broker: 1, subject: "orders-value" }), all],
+    ["another of every kind", asTool({ topic: "payments", group: "g", broker: 9, subject: "s" }), only()],
+  ];
+  for (const [what, option, expected] of table) assert.deepEqual(credit(option, scopes), expected, what);
+
+  // With only reads of one target, an option that names none is credited with nothing.
+  for (const scope of [OF_TOPIC, OF_GROUP, OF_BROKER, OF_SUBJECT]) {
+    for (const option of [asCommand(`${KUBE} get pods`), asTool({}), asManifest(yamlDoc("KafkaNodePool", "brokers", { spec: "  replicas: 3\n" }))]) {
+      assert.deepEqual(credit(option, [scope]), [], `${JSON.stringify(scope.params)} is no evidence for ${JSON.stringify(option).slice(0, 60)}`);
+    }
+  }
+  // A parameter this reader does not know binds nothing, and neither does one that is not a name.
+  assert.deepEqual(credit(asTool({ topic: "orders" }), [{ collector: ISR_COLLECTOR, params: { topic: "orders", partition: 0 } }]), []);
+  assert.deepEqual(credit(asTool({ topic: "orders" }), [{ collector: ISR_COLLECTOR, params: { topic: "" } }]), []);
+  assert.deepEqual(credit(asTool({ topic: "orders" }), [{ collector: ISR_COLLECTOR, params: "orders" }]), []);
+  // No namespace of the run, no scopes, and a scope that is not one: nothing.
+  assert.deepEqual(credit(asCommand(`${KUBE} get pods`), [ENV_WIDE], { namespace: "" }), []);
+  assert.deepEqual(credit(asCommand(`${KUBE} get pods`), null), []);
+  assert.deepEqual(credit(asCommand(`${KUBE} get pods`), [null, "x", { collector: 5, params: {} }, { collector: "", params: {} }, { params: {} }]), []);
+  // An option that names no namespace is in the namespace of its environment, and with no environment in none.
+  assert.deepEqual(credit(asTool({ topic: "orders" }), [ENV_WIDE, OF_TOPIC], { placed: null }), []);
+  assert.deepEqual(credit(asTool({ topic: "orders" }), [ENV_WIDE, OF_TOPIC], { placed: { ...DEMO, namespace: "kafka-two" } }), []);
+  assert.deepEqual(credit(asTool({ namespace: "kafka", topic: "orders" }), [ENV_WIDE, OF_TOPIC], { placed: null }), [CFS_COLLECTOR, ISR_COLLECTOR]);
+  // What an option names is read from the option alone, one unit for each part of it.
+  const units = optionEvidenceUnits(asCommand("kafka-consumer-groups.sh --bootstrap-server demo:9092 --describe --group orders-consumer --topic orders"), DEMO);
+  assert.equal(units.length, 1);
+  assert.deepEqual([units[0].namespace, [...units[0].groups], [...units[0].topics], [...units[0].brokers], [...units[0].subjects]], [null, ["orders-consumer"], ["orders"], [], []]);
+  assert.equal(optionEvidenceUnits({ label: "no command, manifest or tool" }, DEMO), null);
+});
+
+test("a Pod stands for a broker only when it is a broker Pod of this environment's Kafka cluster", () => {
+  const scopes = [OF_BROKER];
+  const both = [ENV_WIDE, OF_BROKER];
+  // Broker 1 was read. Each of these names broker 1 of cluster demo.
+  for (const tail of [
+    "logs demo-broker-1",
+    "logs --tail=10 demo-broker-1",
+    "logs demo-broker-1 -c kafka --previous",
+    "logs demo-broker-1 -c kafka --previous --tail=10",
+    "logs demo-broker-1 --container kafka -p -f --since 5m --timestamps --tail 10",
+    "logs pod/demo-broker-1",
+    "logs demo-kafka-1",
+    "exec -it demo-broker-1 -c kafka -- ls /var/lib/kafka",
+    "port-forward demo-broker-1 9092:9092",
+    "attach demo-broker-1 -c kafka",
+    "get pod demo-broker-1 -o yaml",
+    "describe pod/demo-broker-1",
+    "delete pod demo-broker-1",
+    "annotate pod demo-broker-1 strimzi.io/manual-rolling-update=true",
+    "label pod demo-broker-1 example.io/checked-",
+  ]) {
+    assert.deepEqual(credit(asCommand(`${KUBE} ${tail}`), scopes), [BROKER_COLLECTOR], tail);
+    // The same command is no evidence about broker 2.
+    assert.deepEqual(credit(asCommand(`${KUBE} ${tail}`), [{ collector: BROKER_COLLECTOR, params: { broker_id: 2 } }]), [], `${tail}, read of broker 2`);
+  }
+  // None of these names broker 1: another broker, a Pod that is not a broker of demo, a selector, or no Pod.
+  for (const tail of [
+    "logs demo-broker-2",
+    "logs demo-brokers-2",
+    "logs demo-kafka-2",
+    "logs --tail=10 demo-broker-2",
+    "logs demo-broker-2 -c kafka --previous",
+    "get pods -l apps.kubernetes.io/pod-index=2",
+    "get pods -l apps.kubernetes.io/pod-index=1",
+    "get events --field-selector involvedObject.name=demo-broker-2",
+    "get events --field-selector involvedObject.name=demo-broker-1",
+    "logs -l strimzi.io/pod-name=demo-broker-2",
+    "logs -l strimzi.io/pod-name=demo-broker-1",
+    "get pods",
+    // The same number at the end of another name says nothing about a broker.
+    "get pod redis-1",
+    "logs redis-1",
+    "get pod postgres-1",
+    "get pod demo-zookeeper-1",
+    "logs demo-zookeeper-1",
+    "get pod other-broker-1",
+    "logs other-broker-1",
+    "delete pod other-kafka-1",
+    "get pod demo-broker-1-debug",
+    "get pod demo-broker-01",
+    "get pod Demo-broker-1",
+    "get pvc data-demo-broker-1",
+    "delete pvc data-demo-broker-1",
+    "get pvc demo-broker-1",
+    "annotate pod redis-1 example.io/broker=demo-broker-1",
+    "label pod redis-1 pod/demo-broker-1-",
+    "get pod demo-broker-1 demo-broker-2",
+  ]) {
+    assert.deepEqual(credit(asCommand(`${KUBE} ${tail}`), scopes), [], tail);
+  }
+  // The four the task names, at ordinal 0, for a read of broker 0.
+  const zero = [{ collector: BROKER_COLLECTOR, params: { broker_id: 0 } }];
+  for (const tail of ["get pod redis-0", "get pod postgres-1", "get pod demo-zookeeper-0", "get pod other-broker-0", "get pvc data-demo-broker-0", "delete pvc data-demo-broker-0"]) {
+    assert.deepEqual(credit(asCommand(`${KUBE} ${tail}`), zero), [], tail);
+  }
+  assert.deepEqual(credit(asCommand(`${KUBE} get pod demo-broker-0`), zero), [BROKER_COLLECTOR]);
+  // A Pod that is not a broker is still in the namespace, so a read of the whole environment counts for it.
+  assert.deepEqual(credit(asCommand(`${KUBE} get pod redis-1`), both), [CFS_COLLECTOR]);
+  assert.deepEqual(credit(asCommand(`${KUBE} logs demo-broker-2`), both), [CFS_COLLECTOR]);
+  // With no Kafka cluster known for the environment, no Pod name is a broker.
+  assert.deepEqual(credit(asCommand(`${KUBE} logs demo-broker-1`), scopes, { placed: { name: "demo", namespace: "kafka" } }), []);
+  assert.deepEqual(credit(asCommand(`${KUBE} logs demo-broker-1`), scopes, { placed: { name: "demo", namespace: "kafka", kafka: "" } }), []);
+  assert.deepEqual(credit(asCommand(`${KUBE} logs demo-broker-1`), scopes, { placed: { name: "lab", namespace: "kafka", kafka: "lab" } }), []);
+
+  // A Pod manifest: by its name, or by the labels Strimzi puts on a broker Pod.
+  const pod = (name, labels = "") => asManifest(`apiVersion: v1\nkind: Pod\nmetadata:\n  name: ${name}\n  namespace: kafka\n${labels === "" ? "" : `  labels:\n${labels}`}spec:\n  containers:\n    - name: main\n      image: example.invalid/image:1\n`);
+  const strimzi = (cluster, index) => `    strimzi.io/cluster: ${cluster}\n    strimzi.io/broker-role: "true"\n${index === null ? "" : `    apps.kubernetes.io/pod-index: "${index}"\n`}`;
+  assert.deepEqual(credit(pod("demo-broker-1"), scopes), [BROKER_COLLECTOR], "by name");
+  assert.deepEqual(credit(pod("demo-brokers-1", strimzi("demo", 1)), scopes), [BROKER_COLLECTOR], "a node pool Pod, by its labels");
+  assert.deepEqual(credit(pod("demo-brokers-1", strimzi("demo", null)), scopes), [], "a node pool Pod with no pod-index: the number its name ends in is not its index");
+  assert.deepEqual(credit(pod("demo-brokers-1", strimzi("demo", null)), both), [CFS_COLLECTOR], "and it is still a Pod of the namespace");
+  assert.deepEqual(credit(pod("demo-brokers-2", strimzi("demo", 2)), scopes), [], "another broker");
+  assert.deepEqual(credit(pod("redis-1"), scopes), [], "not a broker");
+  assert.deepEqual(credit(pod("postgres-1", `    app: postgres\n    apps.kubernetes.io/pod-index: "1"\n`), scopes), [], "a pod-index on a Pod that is not a broker");
+  assert.deepEqual(credit(pod("demo-controllers-1", `    strimzi.io/cluster: demo\n    strimzi.io/broker-role: "false"\n    apps.kubernetes.io/pod-index: "1"\n`), scopes), [], "a controller of the cluster");
+  assert.deepEqual(credit(pod("demo-controllers-1", `    strimzi.io/cluster: demo\n    strimzi.io/broker-role: "false"\n    apps.kubernetes.io/pod-index: "1"\n`), both), [], "a controller of the cluster is not read at all");
+  assert.deepEqual(credit(pod("other-broker-1", strimzi("other", 1)), both), [], "a broker of another cluster: nothing at all");
+  assert.deepEqual(credit(pod("demo-broker-1", strimzi("demo", 2)), scopes), [], "a name and a label that disagree");
+});
+
+// ---- round 4: a Pod's index is never guessed, and a field that is not a mapping is not read as missing ----
+
+const BROKER_SYMPTOM = "ksre:symptom/broker-crashloop";
+const PODS_OF_BROKER_1 = "kubectl --context replay-demo -n kafka get pods -l strimzi.io/cluster=demo,apps.kubernetes.io/pod-index=1 -o wide";
+const PVCS = "kubectl --context replay-demo -n kafka get pvc -l strimzi.io/cluster=demo";
+const STORAGE_COLLECTOR = "ksre:collector/inspect-storage-status";
+// A read of the whole environment that stays one when a broker is asked for.
+const STORAGE_WIDE = Object.freeze({ collector: STORAGE_COLLECTOR, params: {} });
+const podManifest = (name, labels = "") => `apiVersion: v1\nkind: Pod\nmetadata:\n  name: ${name}\n  namespace: kafka\n${labels === "" ? "" : `  labels:\n${labels}`}spec:\n  containers:\n    - name: main\n      image: example.invalid/image:1\n`;
+const brokerLabels = ({ cluster = "demo", role = '"true"', index = null } = {}) => `    strimzi.io/cluster: ${cluster}\n${role === null ? "" : `    strimzi.io/broker-role: ${role}\n`}${index === null ? "" : `    apps.kubernetes.io/pod-index: ${index}\n`}`;
+// Each Pod manifest, and what a run that read the whole environment and broker 1 is evidence for.
+const POD_CASES = Object.freeze([
+  // A node pool Pod: its name is not one of the two canonical forms, so the labels have to say all of it.
+  ["node pool Pod, index 1", podManifest("demo-brokers-1", brokerLabels({ index: '"1"' })), [STORAGE_COLLECTOR, BROKER_COLLECTOR]],
+  ["node pool Pod, no index", podManifest("demo-brokers-1", brokerLabels()), [STORAGE_COLLECTOR]],
+  ["node pool Pod, index 2", podManifest("demo-brokers-1", brokerLabels({ index: '"2"' })), [STORAGE_COLLECTOR]],
+  ["node pool Pod, index 1, no broker-role", podManifest("demo-brokers-1", brokerLabels({ role: null, index: '"1"' })), [STORAGE_COLLECTOR]],
+  ["node pool Pod, broker-role false", podManifest("demo-brokers-1", brokerLabels({ role: '"false"', index: '"1"' })), []],
+  ["node pool Pod, broker-role True",podManifest("demo-brokers-1", brokerLabels({ role: '"True"', index: '"1"' })), []],
+  ["node pool Pod, broker-role empty", podManifest("demo-brokers-1", brokerLabels({ role: '""', index: '"1"' })), []],
+  ["node pool Pod, index one", podManifest("demo-brokers-1", brokerLabels({ index: "one" })), []],
+  ["node pool Pod, index 01", podManifest("demo-brokers-1", brokerLabels({ index: '"01"' })), []],
+  ["node pool Pod, index -1", podManifest("demo-brokers-1", brokerLabels({ index: '"-1"' })), []],
+  ["node pool Pod, index empty", podManifest("demo-brokers-1", brokerLabels({ index: '""' })), []],
+  ["node pool Pod, index a list", podManifest("demo-brokers-1", brokerLabels({ index: "[]" })), []],
+  // The two canonical names say which broker by themselves.
+  ["canonical name, no labels", podManifest("demo-kafka-1"), [STORAGE_COLLECTOR, BROKER_COLLECTOR]],
+  ["canonical name, broker labels, no index", podManifest("demo-broker-1", brokerLabels()), [STORAGE_COLLECTOR, BROKER_COLLECTOR]],
+  // A controller-only Pod carries the same name as a broker would.
+  ["canonical name, broker-role false", podManifest("demo-kafka-1", brokerLabels({ role: '"false"' })), []],
+  ["canonical name, broker-role false, no cluster label", podManifest("demo-kafka-1", `    strimzi.io/broker-role: "false"\n`), []],
+  ["canonical name, malformed index", podManifest("demo-kafka-1", brokerLabels({ index: "one" })), []],
+  ["canonical name, index of another broker", podManifest("demo-kafka-1", brokerLabels({ role: null, index: '"2"' })), []],
+]);
+
+test("a Pod whose name is not canonical is a broker only with an explicit pod-index, and a controller or a malformed index is not read", () => {
+  const scopes = [STORAGE_WIDE, OF_BROKER];
+  for (const [what, manifest, expected] of POD_CASES) assert.deepEqual(credit(asManifest(manifest), scopes), expected, what);
+  // Taking the label out takes the credit away, and putting it back gives it back.
+  const withIndex = podManifest("demo-brokers-1", brokerLabels({ index: '"1"' }));
+  const without = withIndex.replace('    apps.kubernetes.io/pod-index: "1"\n', "");
+  assert.notEqual(without, withIndex);
+  assert.deepEqual(credit(asManifest(without), [OF_BROKER]), []);
+  assert.deepEqual(credit(asManifest(withIndex), [OF_BROKER]), [BROKER_COLLECTOR]);
+  // A read of broker 0, and a name that ends in 0: the same.
+  const zero = [{ collector: BROKER_COLLECTOR, params: { broker_id: 0 } }];
+  assert.deepEqual(credit(asManifest(podManifest("demo-brokers-0", brokerLabels())), zero), []);
+  assert.deepEqual(credit(asManifest(podManifest("demo-brokers-0", brokerLabels({ index: '"0"' }))), zero), [BROKER_COLLECTOR]);
+  // A Pod that is not of this cluster: with a plain index it is no broker and is still read, and with a malformed
+  // index or a broker-role that is not "true" it is not read, whatever cluster it is of.
+  assert.deepEqual(credit(asManifest(podManifest("postgres-1", `    app: postgres\n    apps.kubernetes.io/pod-index: "1"\n`)), scopes), [STORAGE_COLLECTOR]);
+  assert.deepEqual(credit(asManifest(podManifest("postgres-1", `    app: postgres\n    apps.kubernetes.io/pod-index: "00001"\n`)), scopes), []);
+  assert.deepEqual(credit(asManifest(podManifest("postgres-1", `    app: postgres\n    strimzi.io/broker-role: "false"\n`)), scopes), []);
+  assert.deepEqual(credit(asManifest(podManifest("postgres-1", `    app: postgres\n    strimzi.io/broker-role: "true"\n    apps.kubernetes.io/pod-index: "1"\n`)), scopes), [STORAGE_COLLECTOR], "broker-role true without the cluster label names no broker");
+});
+
+// A verifier that passes any manifest, so that on the two scoring paths the
+// reading of the manifest is the only thing left that can withhold a read.
+function lenientManifestFetch(inner) {
+  return async (url, init) => {
+    if (!String(url).endsWith("/v1/check-manifest")) return inner(url, init);
+    // The stand-in verifier is asked about a manifest it passes, whatever the option holds.
+    return inner(url, { ...init, body: JSON.stringify({ ...JSON.parse(String(init?.body ?? "{}")), manifest_yaml: topicManifest("orders") }) });
+  };
+}
+
+// A Pod manifest never gets as far as being credited on the two scoring paths:
+// the write gate redirects it to the resource that owns the Pod, and a refused
+// option is credited with nothing. So there the label makes no difference, and
+// the difference it makes is in the test above, on the function both paths use.
+test("evaluateAskOptions and POST /api/options refuse every Pod manifest and credit it with no read, with or without a pod-index", async () => {
+  const { scenario, paths, receipt, server } = await optionsFixture({
+    symptom: BROKER_SYMPTOM,
+    parameters: { broker_id: 1 },
+    alone: true,
+    edit: (value) => {
+      value.plans[BROKER_SYMPTOM] = { collectors: [STORAGE_COLLECTOR, BROKER_COLLECTOR], rootCauses: [] };
+      value.recordedReads.push({ command: PVCS, return_code: 0, stdout: "NAME STATUS VOLUME CAPACITY ACCESS MODES STORAGECLASS AGE\ndata-demo-broker-0 Bound pv-0 100Gi RWO standard 1d\ndata-demo-broker-1 Bound pv-1 100Gi RWO standard 1d\n" });
+      value.recordedReads.push({ command: PODS_OF_BROKER_1, return_code: 0, stdout: "NAME READY STATUS RESTARTS AGE IP NODE\ndemo-broker-1 1/1 Running 0 1d 10.0.0.1 node-1\n" });
+    },
+  });
+  const sorted = (ids) => ids.slice().sort();
+  const read = sorted([STORAGE_COLLECTOR, BROKER_COLLECTOR]);
+  assert.deepEqual(sorted(receipt.observedCollectors), read, "the run read the environment and broker 1");
+  assert.deepEqual(receipt.mappedCollectors.find((mapped) => mapped.collector === BROKER_COLLECTOR).params, { broker_id: 1 });
+  const groups = [];
+  for (let at = 0; at < POD_CASES.length; at += 5) groups.push(POD_CASES.slice(at, at + 5));
+  // With the stand-in verifier as it is, and with one that passes any manifest: the gate refuses a Pod before either.
+  for (const fetchImpl of [server.fetchImpl, lenientManifestFetch(server.fetchImpl)]) {
+    for (const group of groups) {
+      const options = group.map(([label, manifest]) => ({ label, manifest_yaml: manifest }));
+      const result = await evaluateAskOptions({ question: "Which Pod?", options }, {
+        environments: listEnvironmentsOf({ environments: [scenario.environment] }),
+        environmentName: "demo",
+        now: new Date(scenario.now),
+        verifierOptions: { baseUrl: OFFLINE_VERIFIER, fetchImpl, timeoutMs: 3000 },
+        scorerOptions: { enabled: true, backend: "deterministic", timeoutMs: 1000 },
+        requiredCollectors: [STORAGE_COLLECTOR, BROKER_COLLECTOR],
+        observedCollectors: [STORAGE_COLLECTOR, BROKER_COLLECTOR],
+        observedScopes: [STORAGE_WIDE, OF_BROKER],
+        observedNamespace: "kafka",
+      });
+      assert.equal(result.ok, true, JSON.stringify(result));
+      for (const [label] of group) {
+        const option = result.options.find((entry) => entry.label === label);
+        assert.equal(option.blocked, true, label);
+        assert.deepEqual(option.score.observed, [], label);
+      }
+    }
+    await withDashboard(paths, { ...server, fetchImpl }, async ({ post }) => {
+      for (const group of groups) {
+        const options = group.map(([label, manifest]) => ({ label, manifest_yaml: manifest }));
+        const answer = await post("/api/options", { cluster: "demo", question: "Which Pod?", symptom: BROKER_SYMPTOM, diagnose: receipt, options });
+        assert.equal(answer.status, 200, JSON.stringify(answer.body));
+        assert.deepEqual(sorted(answer.body.observed_collectors), read, "the run observed both");
+        for (const [label] of group) {
+          const option = byLabel(answer.body, label);
+          assert.deepEqual([option.blocked, option.selectable, option.shows, option.solves_percent], [true, false, "", 0], label);
+          assert.deepEqual(option.observed_collectors, [], label);
+        }
+      }
+      // The same receipts do count on this path for an option that is not refused and names broker 1, and not for broker 2.
+      const reads = await post("/api/options", { cluster: "demo", question: "Which read?", symptom: BROKER_SYMPTOM, diagnose: receipt, options: [
+        { label: "Get broker 1", command: "kubectl --context replay-demo -n kafka get pod demo-broker-1" },
+        { label: "Get broker 2", command: "kubectl --context replay-demo -n kafka get pod demo-broker-2" },
+        { label: "Get a node pool Pod", command: "kubectl --context replay-demo -n kafka get pod demo-brokers-1" },
+      ] });
+      assert.equal(reads.status, 200, JSON.stringify(reads.body));
+      for (const option of reads.body.options) assert.equal(option.blocked, false, `${option.label}: ${option.gate_reason}`);
+      assert.deepEqual(sorted(byLabel(reads.body, "Get broker 1").observed_collectors), read);
+      assert.deepEqual(byLabel(reads.body, "Get broker 2").observed_collectors, [STORAGE_COLLECTOR]);
+      assert.deepEqual(byLabel(reads.body, "Get a node pool Pod").observed_collectors, [STORAGE_COLLECTOR]);
+    });
+  }
+});
+
+// A KafkaTopic and friends with a field that is there and is not a mapping.
+const topicWith = ({ labels = "  labels:\n    strimzi.io/cluster: demo\n", annotations = "", spec = "spec:\n  partitions: 12\n" } = {}) =>
+  `apiVersion: kafka.strimzi.io/v1\nkind: KafkaTopic\nmetadata:\n  name: orders\n  namespace: kafka\n${labels}${annotations}${spec}`;
+const connectWith = (spec) => `apiVersion: kafka.strimzi.io/v1\nkind: KafkaConnect\nmetadata:\n  name: connect\n  namespace: kafka\n  labels:\n    strimzi.io/cluster: demo\n${spec}`;
+const BOTH_READS = Object.freeze([CFS_COLLECTOR, ISR_COLLECTOR]);
+const MAPPING_CASES = Object.freeze([
+  // A field that is not there, or is a mapping without the key: metadata.name is the topic.
+  ["topic, spec with partitions only", topicWith(), BOTH_READS],
+  ["topic, no spec", topicWith({ spec: "" }), BOTH_READS],
+  ["topic, an empty spec mapping", topicWith({ spec: "spec: {}\n" }), BOTH_READS],
+  ["topic, no labels", topicWith({ labels: "" }), BOTH_READS],
+  ["topic, annotations that are a mapping", topicWith({ annotations: "  annotations:\n    example.io/owner: team\n" }), BOTH_READS],
+  // A field that is there and is not a mapping: the manifest is not read.
+  ["topic, spec a text", topicWith({ spec: "spec: broken\n" }), []],
+  ["topic, spec a list", topicWith({ spec: "spec: []\n" }), []],
+  ["topic, spec null", topicWith({ spec: "spec: null\n" }), []],
+  ["topic, spec with nothing after it", topicWith({ spec: "spec:\n" }), []],
+  ["topic, spec a list of mappings", topicWith({ spec: "spec:\n  - topicName: orders\n" }), []],
+  ["topic, labels a text", topicWith({ labels: "  labels: broken\n" }), []],
+  ["topic, labels a list", topicWith({ labels: "  labels: []\n" }), []],
+  ["topic, annotations a list", topicWith({ annotations: "  annotations: []\n" }), []],
+  ["topic, annotations a text", topicWith({ annotations: "  annotations: broken\n" }), []],
+  ["topic, annotations null", topicWith({ annotations: "  annotations: null\n" }), []],
+  // Kafka Connect: the group is in spec.config.
+  ["connect, config a mapping with no group.id", connectWith("spec:\n  replicas: 3\n  config:\n    offset.storage.topic: connect-offsets\n"), [CFS_COLLECTOR]],
+  ["connect, no config", connectWith("spec:\n  replicas: 3\n"), [CFS_COLLECTOR]],
+  ["connect, config a text", connectWith("spec:\n  replicas: 3\n  config: broken\n"), []],
+  ["connect, config a list", connectWith("spec:\n  replicas: 3\n  config: []\n"), []],
+  ["connect, spec a text", connectWith("spec: broken\n"), []],
+]);
+
+test("a spec, labels, annotations or config that is there and is not a mapping is not read as if it were missing", async () => {
+  const scopes = [ENV_WIDE, OF_TOPIC];
+  for (const [what, manifest, expected] of MAPPING_CASES) assert.deepEqual(credit(asManifest(manifest), scopes), expected, what);
+  // Each kind of read alone: a manifest that is not read gets neither.
+  for (const [what, manifest, expected] of MAPPING_CASES) {
+    if (expected.length > 0) continue;
+    assert.deepEqual(credit(asManifest(manifest), [ENV_WIDE]), [], `${what}: the read of the whole environment`);
+    assert.deepEqual(credit(asManifest(manifest), [OF_TOPIC]), [], `${what}: the read of the topic`);
+    assert.equal(optionEvidenceUnits(asManifest(manifest), DEMO), null, what);
+  }
+  // One such document among good ones takes the whole manifest out.
+  assert.deepEqual(credit(asManifest(`${topicWith()}---\n${topicWith({ spec: "spec: broken\n" })}`), scopes), []);
+  // A consumer group with a spec that is not a mapping is not named by its metadata.name either.
+  assert.deepEqual(credit(asManifest(yamlDoc("KafkaConsumerGroup", "orders-consumer")), [OF_GROUP]), [GROUP_COLLECTOR]);
+  assert.deepEqual(credit(asManifest(`${yamlDoc("KafkaConsumerGroup", "orders-consumer")}spec: broken\n`), [OF_GROUP]), []);
+  // Kafka Connect: a group.id in a config that is a mapping still names the group.
+  assert.deepEqual(credit(asManifest(connectWith("spec:\n  config:\n    group.id: orders-consumer\n")), [OF_GROUP]), [GROUP_COLLECTOR]);
+
+  const { scenario, paths, receipt, server } = await optionsFixture();
+  const groups = [];
+  for (let at = 0; at < MAPPING_CASES.length; at += 5) groups.push(MAPPING_CASES.slice(at, at + 5));
+  const sorted = (ids) => ids.slice().sort();
+  // With the stand-in verifier as it is, and with one that passes any manifest.
+  for (const fetchImpl of [server.fetchImpl, lenientManifestFetch(server.fetchImpl)]) {
+    for (const group of groups) {
+      const result = await evaluateAskOptions({ question: "Which manifest?", options: group.map(([label, manifest]) => ({ label, manifest_yaml: manifest })) }, {
+        environments: listEnvironmentsOf({ environments: [scenario.environment] }),
+        environmentName: "demo",
+        now: new Date(scenario.now),
+        verifierOptions: { baseUrl: OFFLINE_VERIFIER, fetchImpl, timeoutMs: 3000 },
+        scorerOptions: { enabled: true, backend: "deterministic", timeoutMs: 1000 },
+        requiredCollectors: [CFS_COLLECTOR, ISR_COLLECTOR],
+        observedCollectors: [CFS_COLLECTOR, ISR_COLLECTOR],
+        observedScopes: scopes,
+        observedNamespace: "kafka",
+      });
+      assert.equal(result.ok, true, JSON.stringify(result));
+      for (const [label, , expected] of group) {
+        const option = result.options.find((entry) => entry.label === label);
+        assert.equal(option.blocked, false, `${label}: the option was scored, not refused`);
+        assert.deepEqual(sorted(option.score.observed), sorted(expected), label);
+      }
+    }
+    await withDashboard(paths, { ...server, fetchImpl }, async ({ post }) => {
+      for (const group of groups) {
+        const answer = await post("/api/options", { cluster: "demo", question: "Which manifest?", symptom: URP_SYMPTOM, diagnose: receipt, options: group.map(([label, manifest]) => ({ label, manifest_yaml: manifest })) });
+        assert.equal(answer.status, 200, JSON.stringify(answer.body));
+        for (const [label, , expected] of group) {
+          const option = byLabel(answer.body, label);
+          assert.equal(option.blocked, false, `${label}: the option was scored, not refused`);
+          assert.deepEqual(sorted(option.observed_collectors), sorted(expected), label);
+          assert.deepEqual(sorted(option.missing_collectors), sorted(BOTH_READS.filter((id) => !expected.includes(id))), label);
+        }
+      }
+    });
+  }
+});
+
+test("a KafkaTopic is the topic its spec.topicName says, and a flag or key given twice names nothing", () => {
+  const scopes = [OF_TOPIC];
+  const named = (name, topicName) => asManifest(yamlDoc("KafkaTopic", name, { spec: `${topicName === null ? "" : `  topicName: ${topicName}\n`}  partitions: 12\n` }));
+  assert.deepEqual(credit(named("orders", null), scopes), [ISR_COLLECTOR], "metadata.name alone");
+  assert.deepEqual(credit(named("orders", "orders"), scopes), [ISR_COLLECTOR], "both the same");
+  assert.deepEqual(credit(named("orders-topic", "orders"), scopes), [ISR_COLLECTOR], "spec.topicName names the topic");
+  // metadata.name is not the topic when spec.topicName says another.
+  assert.deepEqual(credit(named("orders", "payments"), scopes), [], "metadata.name orders, spec.topicName payments");
+  assert.deepEqual(credit(named("orders", '""'), scopes), [], "an empty spec.topicName");
+  // The case of a name is part of the name.
+  assert.deepEqual(credit(named("Orders", "Orders"), scopes), [], "Orders is not orders");
+  assert.deepEqual(credit(named("orders", "Orders"), scopes), [], "spec.topicName Orders");
+  assert.deepEqual(credit(named("Orders", null), scopes), [], "metadata.name Orders");
+  assert.deepEqual(credit(named("Orders", "Orders"), [{ collector: ISR_COLLECTOR, params: { topic: "Orders" } }]), [ISR_COLLECTOR], "a read of Orders is evidence for Orders");
+
+  // A flag given twice: the tool takes one and a reader sees the other.
+  for (const text of [
+    "kafka-topics.sh --bootstrap-server demo:9092 --describe --topic orders --topic payments",
+    "kafka-topics.sh --bootstrap-server demo:9092 --describe --topic payments --topic orders",
+    "kafka-topics.sh --bootstrap-server demo:9092 --describe --topic orders --topic=orders",
+    "kafka-topics.sh --bootstrap-server demo:9092 --describe --topic",
+    "kafka-configs.sh --bootstrap-server demo:9092 --describe --entity-type topics --entity-name orders --entity-name payments",
+    "kafka-configs.sh --bootstrap-server demo:9092 --describe --entity-name orders",
+    "kafka-topics.sh --bootstrap-server demo:9092 --describe --topic orders --exclude-internal",
+    "kubectl --context replay-demo -n kafka -n kafka-two get kafkatopic orders",
+    "kubectl --context replay-demo -n kafka-two -n kafka get kafkatopic orders",
+    "kubectl --context replay-demo -n kafka --namespace kafka get kafkatopic orders",
+    "kubectl --context replay-demo --context replay-lab -n kafka get kafkatopic orders",
+  ]) {
+    assert.deepEqual(credit(asCommand(text), [ENV_WIDE, OF_TOPIC]), [], text);
+  }
+  assert.deepEqual(credit(asCommand("kafka-configs.sh --bootstrap-server demo:9092 --describe --entity-type topics --entity-name orders"), scopes), [ISR_COLLECTOR]);
+  // Two keys of a tool call for the same kind of target, with different values.
+  for (const args of [
+    { topic: "orders", topicName: "payments" },
+    { topic: "payments", topic_name: "orders" },
+    { group: "orders-consumer", groupId: "billing-consumer", topic: "orders" },
+    { broker: 1, brokerId: 2, topic: "orders" },
+    { topic: "" },
+    { topic: ["orders"] },
+    { topic: "orders", namespace: "" },
+    { topic: "orders", broker_id: "one" },
+  ]) {
+    assert.deepEqual(credit(asTool(args), [ENV_WIDE, OF_TOPIC]), [], JSON.stringify(args));
+  }
+  assert.deepEqual(credit(asTool({ topic: "orders", topicName: "orders" }), scopes), [ISR_COLLECTOR], "two keys that agree");
+  assert.deepEqual(credit({ tool: "kafka_describe" }, [ENV_WIDE]), [], "a tool that is not an object");
+  assert.deepEqual(credit({ tool: { name: "kafka_describe", arguments: "topic=orders" } }, [ENV_WIDE]), [], "arguments that are not an object");
+});
+
+test("every document of a manifest has to be about what was read, however many there are", () => {
+  const scopes = [ENV_WIDE, OF_TOPIC];
+  const orders = topicManifest("orders");
+  const pool = yamlDoc("KafkaNodePool", "brokers", { spec: "  replicas: 3\n" });
+  assert.deepEqual(credit(asManifest(orders), scopes), [CFS_COLLECTOR, ISR_COLLECTOR]);
+  assert.deepEqual(credit(asManifest(`${orders}---\n${orders}`), scopes), [CFS_COLLECTOR, ISR_COLLECTOR], "the same topic twice");
+  // A topic and a node pool: the node pool names no topic, so the read of the topic is not evidence for the whole.
+  assert.deepEqual(credit(asManifest(`${orders}---\n${pool}`), scopes), [CFS_COLLECTOR], "KafkaTopic/orders and KafkaNodePool/brokers");
+  assert.deepEqual(credit(asManifest(`${pool}---\n${orders}`), scopes), [CFS_COLLECTOR], "the other way round");
+  assert.deepEqual(credit(asManifest(`${orders}---\n${topicManifest("payments")}`), scopes), [CFS_COLLECTOR], "two topics, one of them another");
+  // One document in another namespace: nothing at all.
+  assert.deepEqual(credit(asManifest(`${orders}---\n${topicManifest("orders", "kafka-two")}`), scopes), [], "one document elsewhere");
+  // More than 40 documents: the last one counts as the first does.
+  const many = (last) => asManifest([...Array.from({ length: 44 }, () => orders), last].join("---\n"));
+  assert.equal(optionEvidenceUnits(many(orders), DEMO).length, 45);
+  assert.deepEqual(credit(many(orders), scopes), [CFS_COLLECTOR, ISR_COLLECTOR], "45 documents, all orders");
+  assert.deepEqual(credit(many(topicManifest("payments")), scopes), [CFS_COLLECTOR], "the 45th is payments");
+  assert.deepEqual(credit(many(pool), scopes), [CFS_COLLECTOR], "the 45th is a node pool");
+  assert.deepEqual(credit(many(topicManifest("orders", "kafka-two")), scopes), [], "the 45th is in another namespace");
+  assert.deepEqual(credit(many("kind: KafkaTopic\nmetadata:\n  namespace: kafka\n"), scopes), [], "the 45th has no name");
+  assert.deepEqual(credit(many("apiVersion: v1\nkind: Secret\nmetadata:\n  name: s\n  namespace: kafka\nstringData:\n  k: v\n"), scopes), [], "the 45th is a Secret");
+
+  // A manifest that cannot be read with certainty is credited with nothing.
+  for (const [what, text] of [
+    ["not YAML", "{ this is: [not closed"],
+    ["empty", ""],
+    ["a list", "- a\n- b\n"],
+    ["no kind", "metadata:\n  name: orders\n  namespace: kafka\n"],
+    ["a kind that is not a plain word", "kind: Kafka Topic\nmetadata:\n  name: orders\n  namespace: kafka\n"],
+    ["no metadata.name", "kind: KafkaTopic\nmetadata:\n  namespace: kafka\nspec:\n  topicName: orders\n"],
+    ["an empty namespace", 'kind: KafkaTopic\nmetadata:\n  name: orders\n  namespace: ""\n'],
+    ["a Secret", "apiVersion: v1\nkind: Secret\nmetadata:\n  name: orders\n  namespace: kafka\n"],
+    ["the label of another Kafka cluster", yamlDoc("KafkaTopic", "orders", { cluster: "other" })],
+    ["the annotation of another Kafka cluster", "kind: KafkaTopic\nmetadata:\n  name: orders\n  namespace: kafka\n  annotations:\n    strimzi.io/cluster: other\n"],
+    ["a label and an annotation that disagree", "kind: KafkaTopic\nmetadata:\n  name: orders\n  namespace: kafka\n  labels:\n    strimzi.io/cluster: demo\n  annotations:\n    strimzi.io/cluster: other\n"],
+  ]) {
+    assert.deepEqual(credit(asManifest(text), scopes), [], what);
+  }
+});
+
+test("a command that cannot be read with certainty is credited with nothing, and a selector is never a name", () => {
+  const topic = [OF_TOPIC];
+  const scopes = [ENV_WIDE, OF_TOPIC, OF_BROKER];
+  // Nothing here is read: a flag of unknown shape, every namespace, a file, a shell.
+  for (const tail of [
+    "get kafkatopic orders --some-new-flag orders",
+    "get kafkatopic orders --unknown",
+    "get kafkatopic orders -A",
+    "get kafkatopic orders --all-namespaces",
+    "get kafkatopic --all",
+    "apply -f topic.yaml",
+    "get -f topic.yaml",
+    "get --filename=topic.yaml",
+    "apply -k overlays/demo",
+    "get --raw /apis/kafka.strimzi.io/v1beta2/namespaces/kafka/kafkatopics/orders",
+    "get kafkatopic orders --kubeconfig other.yaml",
+    "get kafkatopic orders --server https://127.0.0.1:6443",
+    "get kafkatopic orders --as admin",
+    "get kafkatopic $TOPIC",
+    "get kafkatopic `cat topic`",
+    "get kafkatopic orders*",
+    "get kafkatopic order?",
+    "get kafkatopic 'orders",
+    "get kafkatopic \"$TOPIC\"",
+    "get kafkatopic,pods orders",
+    "get kafkatopic/orders payments",
+    "get kafkatopic orders | head",
+    "get kafkatopic orders; kubectl get kafkatopic payments",
+    "get kafkatopic orders -n",
+    "frobnicate kafkatopic orders",
+    // After `--` come more names, which a reader may take for something else.
+    "get kafkatopic orders -- payments",
+    "delete kafkatopic orders -- payments",
+    "get pod demo-broker-1 -- demo-broker-2",
+    "get kafkatopic orders -wA",
+    "get kafkatopic orders -Aojson",
+    "get kafkatopic orders --namespace=kafka-two",
+    "logs demo-broker-1 -f=false",
+  ]) {
+    assert.deepEqual(credit(asCommand(`${KUBE} ${tail}`), scopes), [], tail);
+  }
+  // The command of exec comes after `--` and names nothing: the Pod is what the option is about.
+  assert.deepEqual(credit(asCommand(`${KUBE} exec demo-broker-1 -- bin/kafka-topics.sh --bootstrap-server localhost:9092 --describe --topic orders`), scopes), [CFS_COLLECTOR, BROKER_COLLECTOR]);
+  // Two commands in one line of a shell are not read.
+  assert.deepEqual(credit(asCommand(`sh -c '${KUBE} get kafkatopic orders; ${KUBE} delete kafkatopic payments'`), scopes), [], "sh -c");
+  assert.deepEqual(credit(asCommand(`bash -c "${KUBE} get kafkatopic orders && ${KUBE} get kafkatopic payments"`), scopes), [], "bash -c");
+  assert.deepEqual(credit(asCommand("helm --kube-context replay-demo -n kafka status orders"), scopes), [], "helm");
+  assert.deepEqual(credit(asCommand("echo orders"), scopes), [], "a command the write gate does not cover");
+  assert.deepEqual(credit(asCommand(""), scopes), [], "no command");
+
+  // A selector picks by a label or a field. It names no topic and no broker, whatever it says.
+  for (const tail of [
+    "get kafkatopic -l strimzi.io/topic-name=payments",
+    "get kafkatopic -l strimzi.io/topic-name=orders",
+    "get kafkatopic --selector=strimzi.io/topic-name=orders",
+    "get kafkatopic -lstrimzi.io/topic-name=orders",
+    "get kafkatopic --field-selector metadata.name=orders",
+    "get kafkatopic --field-selector=metadata.name=orders",
+    "get kafkatopics -l strimzi.io/cluster=demo --field-selector metadata.name=orders -o json",
+  ]) {
+    assert.deepEqual(credit(asCommand(`${KUBE} ${tail}`), topic), [], tail);
+    // In the same namespace and of the same cluster, it is still a read of the environment.
+    assert.deepEqual(credit(asCommand(`${KUBE} ${tail}`), scopes), [CFS_COLLECTOR], `${tail}: the read of the whole environment`);
+  }
+  // A selector of this environment's own cluster and namespace keeps the read of the whole environment.
+  for (const tail of [
+    "get pods -l strimzi.io/cluster=demo",
+    "get pods -l strimzi.io/cluster==demo",
+    "get pods --selector strimzi.io/cluster=demo,strimzi.io/broker-role=true -o json",
+    "get pods -lstrimzi.io/cluster=demo",
+    "get pods -l app=web",
+    "get pods -l 'tier in (a,b),strimzi.io/cluster=demo'",
+    "get pods --field-selector status.phase=Running",
+    "get pods --field-selector metadata.namespace=kafka",
+    "get pods --field-selector=metadata.namespace==kafka,status.phase=Running",
+    "logs -l strimzi.io/cluster=demo --tail=10",
+  ]) {
+    assert.deepEqual(credit(asCommand(`${KUBE} ${tail}`), scopes), [CFS_COLLECTOR], tail);
+  }
+  assert.deepEqual(credit(asCommand("kubectl --context replay-demo get pods --field-selector metadata.namespace=kafka"), scopes), [CFS_COLLECTOR], "the field selector names the namespace");
+  // A selector that asks for another Kafka cluster or another namespace: nothing, the read of the whole environment included.
+  for (const tail of [
+    "get pods -l strimzi.io/cluster=other",
+    "get pods -l strimzi.io/cluster==other",
+    "get pods -lstrimzi.io/cluster=other",
+    "get pods --selector=strimzi.io/cluster=other",
+    "get pods -l strimzi.io/cluster=Demo",
+    "get pods -l strimzi.io/cluster!=demo",
+    "get pods -l '!strimzi.io/cluster'",
+    "get pods -l 'strimzi.io/cluster in (demo,other)'",
+    "get pods -l 'strimzi.io/cluster notin (demo)'",
+    "get pods -l strimzi.io/broker-role=true,strimzi.io/cluster=other",
+    "get pods -l strimzi.io/cluster=demo -l strimzi.io/cluster=other",
+    "get pods --field-selector metadata.namespace=kafka-two",
+    "get pods --field-selector metadata.namespace=Kafka",
+    "get pods --field-selector metadata.namespace!=kafka",
+    "get pods --field-selector status.phase=Running,metadata.namespace=kafka-two",
+    "get pods --field-selector metadata.namespace=kafka --field-selector metadata.namespace=kafka-two",
+    "get pods -A -l strimzi.io/cluster=demo",
+    "get pods --all-namespaces -l strimzi.io/cluster=demo",
+    "get pods -l",
+    "get pods -l ''",
+    "get pods -l 'a in (b'",
+  ]) {
+    assert.deepEqual(credit(asCommand(`${KUBE} ${tail}`), scopes), [], tail);
+    assert.deepEqual(credit(asCommand(`${KUBE} ${tail}`), [ENV_WIDE]), [], `${tail}: not even the read of the whole environment`);
+  }
+});
+
+test("a command behind a wrapper that may move it to another kubeconfig is credited with nothing", () => {
+  const scopes = [ENV_WIDE, OF_TOPIC];
+  const read = `${KUBE} get kafkatopic orders`;
+  assert.deepEqual(credit(asCommand(read), scopes), [CFS_COLLECTOR, ISR_COLLECTOR], "the bare command");
+  // Each of these sets, unsets or changes where kubectl finds its kubeconfig.
+  for (const wrapper of [
+    "KUBECONFIG=/tmp/other.yaml",
+    "KUBECONFIG=",
+    "env KUBECONFIG=/tmp/other.yaml",
+    "env FOO=1 KUBECONFIG=/tmp/other.yaml",
+    "env -u KUBECONFIG",
+    "env -uKUBECONFIG",
+    "env --unset=KUBECONFIG",
+    "env --unset KUBECONFIG",
+    "env -i",
+    "env -",
+    "env --ignore-environment",
+    "env -i PATH=/usr/bin",
+    "sudo",
+    "sudo -u other",
+    "sudo -E",
+    "sudo env KUBECONFIG=/tmp/other.yaml",
+    "/usr/bin/sudo",
+    "doas",
+    "HOME=/tmp/elsewhere",
+    "env HOME=/tmp/elsewhere",
+    "FOO=1 KUBECONFIG=/tmp/other.yaml",
+    // An assignment whose value ends in the name of the program does not hide what follows it.
+    "X=/kubectl KUBECONFIG=/tmp/other.yaml",
+    "X=/usr/bin/kubectl KUBECONFIG=/tmp/other.yaml",
+    "env A=/usr/bin/oc -u KUBECONFIG",
+    "env A=/opt/kafka-x -i",
+    "env A=/usr/local/bin/helm sudo",
+    // Another host.
+    "ssh bastion",
+    "ssh -t bastion",
+    "ssh -J jump ops@bastion",
+    "/usr/bin/ssh bastion",
+    "autossh -M 0 bastion",
+    "mosh bastion",
+    "mosh bastion --",
+    // Another user, root, group or root folder.
+    "run0",
+    "run0 --user=other",
+    "/usr/bin/run0",
+    "su other -c",
+    "runuser -u other --",
+    "pkexec",
+    "setpriv --reuid=1000",
+    "sg ops",
+    "chroot /mnt/other",
+    // An emptied environment.
+    "exec -c",
+    "exec --clear",
+    "exec -cl",
+    "exec -lc",
+    "exec -a name -c",
+    // The command is run with words that are not on the line.
+    "xargs",
+    "xargs -n 1",
+    "gxargs",
+    "parallel",
+    "parallel -j 1",
+    "sem",
+    "find . -name x -exec",
+    "gfind . -exec",
+    // Behind a wrapper that is harmless by itself.
+    "env FOO=1 ssh bastion",
+    "nice -n 10 run0",
+    "timeout 30 ssh bastion",
+  ]) {
+    assert.deepEqual(credit(asCommand(`${wrapper} ${read}`), scopes), [], wrapper);
+    assert.deepEqual(credit(asCommand(`${wrapper} ${read}`), [ENV_WIDE]), [], `${wrapper}: not even the read of the whole environment`);
+    assert.equal(optionEvidenceUnits(asCommand(`${wrapper} ${read}`), DEMO), null, wrapper);
+  }
+  assert.deepEqual(credit(asCommand(`sudo kafka-topics.sh --bootstrap-server demo:9092 --describe --topic orders`), scopes), [], "a Kafka tool behind sudo");
+  assert.deepEqual(credit(asCommand(`KUBECONFIG=/tmp/other.yaml kafka-topics.sh --bootstrap-server demo:9092 --describe --topic orders`), scopes), []);
+  // The flag that does the same is still not read.
+  assert.deepEqual(credit(asCommand(`${read} --kubeconfig /tmp/other.yaml`), scopes), []);
+  assert.deepEqual(credit(asCommand(`${read} --kubeconfig=/tmp/other.yaml`), scopes), []);
+  // A wrapper that touches none of that leaves the command what it is.
+  for (const wrapper of ["env FOO=1", "FOO=1", "env LANG=C", "nice -n 10", "timeout 30", "exec", "exec -a name", "exec -l", "ionice -c 3", "taskset -c 0", "env SSH=1", "env FOO=ssh", "RUN0=1"]) {
+    assert.deepEqual(credit(asCommand(`${wrapper} ${read}`), scopes), [CFS_COLLECTOR, ISR_COLLECTOR], wrapper);
+  }
+  // The four reads a reviewer ran, each against a read of the whole environment, of one topic and of one broker.
+  for (const command of SSH_AND_RUN0_READS) {
+    for (const scope of [ENV_WIDE, OF_TOPIC, OF_BROKER]) assert.deepEqual(credit(asCommand(command), [scope]), [], `${command} / ${scope.collector}`);
+    assert.deepEqual(credit(asCommand(command), [ENV_WIDE, OF_TOPIC, OF_BROKER]), [], command);
+    assert.equal(optionEvidenceUnits(asCommand(command), DEMO), null, command);
+  }
+  assert.deepEqual(credit(asCommand(`${KUBE} logs demo-broker-1`), [ENV_WIDE, OF_TOPIC, OF_BROKER]), [CFS_COLLECTOR, BROKER_COLLECTOR], "the same logs read with nothing in front");
+  assert.deepEqual(credit(asCommand("ssh bastion kafka-topics.sh --bootstrap-server demo:9092 --describe --topic orders"), scopes), [], "a Kafka tool over ssh");
+  // A name that only holds the word is another variable.
+  assert.deepEqual(credit(asCommand(`MY_KUBECONFIG_BACKUP=/x ${read}`), scopes), [CFS_COLLECTOR, ISR_COLLECTOR]);
+});
+
+// ---- round 6: the words in front of a command are walked from the left, one wrapper at a time ----
+
+const TOPIC_READ = "kubectl --context replay-demo -n kafka get kafkatopic orders";
+// exec -a LABEL only names argv[0]. Whatever the label is, the command is the same command.
+const EXEC_LABEL_ONLY = Object.freeze([
+  "exec -a name",
+  "exec -a kubectl",
+  "exec -a ssh",
+  "exec -la ssh",
+  "exec -la kubectl",
+  "exec -assh",
+  "exec -akubectl",
+  "exec -ac",
+  "exec -al",
+  "exec -a sudo",
+  "exec -a -c",
+  "exec -a KUBECONFIG",
+  "exec -l -a ssh",
+  "exec -a ssh --",
+  "exec --",
+]);
+// The same with the flag that empties the environment, or with a real wrapper after the label.
+const EXEC_CLEARS_OR_ELSEWHERE = Object.freeze([
+  "exec -a name -c",
+  "exec -a kubectl -c",
+  "exec -a ssh -c",
+  "exec -la kubectl -c",
+  "exec -ca ssh",
+  "exec -akubectl -c",
+  "exec -a kubectl --clear",
+  "exec -a kubectl ssh bastion",
+  "exec -a kubectl -lc",
+  "exec -a kubectl -cl",
+  "exec -a kubectl -a ssh -c",
+  "exec -a kubectl sudo",
+  "exec -a kubectl env -i",
+  "exec -a kubectl env KUBECONFIG=/tmp/other.yaml",
+  "exec -c -a kubectl",
+  "exec -lca kubectl",
+]);
+
+test("the label of exec -a is a name and not a program, and a flag or a wrapper after it is still read", () => {
+  const scopes = [ENV_WIDE, OF_TOPIC];
+  for (const front of EXEC_LABEL_ONLY) {
+    assert.deepEqual(credit(asCommand(`${front} ${TOPIC_READ}`), scopes), [CFS_COLLECTOR, ISR_COLLECTOR], front);
+  }
+  for (const front of EXEC_CLEARS_OR_ELSEWHERE) {
+    assert.deepEqual(credit(asCommand(`${front} ${TOPIC_READ}`), scopes), [], front);
+    assert.deepEqual(credit(asCommand(`${front} ${TOPIC_READ}`), [ENV_WIDE]), [], `${front}: not even the read of the whole environment`);
+    assert.equal(optionEvidenceUnits(asCommand(`${front} ${TOPIC_READ}`), DEMO), null, front);
+  }
+  // A label with nothing after it, and a flag of exec this reader does not know.
+  for (const line of ["exec -a", "exec -la", "exec -a kubectl", `exec -x ${TOPIC_READ}`, `exec --login ${TOPIC_READ}`, `exec -lx ${TOPIC_READ}`, `exec - ${TOPIC_READ}`]) {
+    assert.deepEqual(credit(asCommand(line), scopes), [], line);
+  }
+});
+
+test("a local wrapper keeps the credit with the flags it is known by, and loses it with any other", () => {
+  const scopes = [ENV_WIDE, OF_TOPIC];
+  // Each wrapper with each of its flags and operands this reader knows.
+  for (const front of [
+    "env", "env --", "env FOO=1", "env FOO=1 BAR=2", "env -C /tmp", "env --chdir /tmp", "env --chdir=/tmp", "env -v", "env -v -C /tmp FOO=1", "env -vC /tmp", "env -C/tmp", "env -Cv", "env -vv", "env FOO=1 -v", "genv FOO=1", "genv -C /tmp", "genv --chdir=/tmp",
+    "nice", "nice -n 5", "nice -n -5", "nice -n5", "nice -5", "nice --adjustment 5", "nice --adjustment=5", "nice -n 5 --",
+    "timeout 5", "timeout 5s", "timeout 1.5m", "timeout -s KILL 5", "timeout --signal KILL 5", "timeout --signal=KILL 5", "timeout -k 2 5", "timeout --kill-after 2 5",
+    "timeout --kill-after=2 5", "timeout --preserve-status 5", "timeout --foreground 5", "timeout -v 5", "timeout -- 5",
+    "ionice -c 2", "ionice -c 2 -n 7", "ionice --class 2 --classdata 7", "ionice --class=2", "ionice -c2", "ionice -t -c 3", "ionice -c 2 --",
+    "taskset -c 0", "taskset -c 0-3,5", "taskset --cpu-list 0", "taskset 0x3", "taskset ff",
+    "nohup", "nohup --", "setsid", "setsid --", "command", "command --",
+    "timeout --verbose 5", "timeout -v -k 2 5s", "ionice -t", "ionice --ignore -c 2",
+    "time", "time -p", "time --portability", "time --",
+    "watch", "watch -n 5", "watch -n5", "watch --interval 5", "watch --interval=5", "watch -d", "watch --differences", "watch --differences=cumulative", "watch -dt -n 2", "watch -t -p -c -b -e",
+    "watch --no-title --precise --color --beep --errexit",
+    "stdbuf -oL", "stdbuf -o0", "stdbuf -i0 -oL -eL", "stdbuf --output=L", "stdbuf --input=0 --error=L",
+    "setsid -w", "setsid -f", "setsid -c", "setsid -wf", "setsid --wait --fork --ctty",
+    "caffeinate", "caffeinate -d", "caffeinate -i", "caffeinate -m", "caffeinate -s", "caffeinate -u", "caffeinate -dims", "caffeinate -w 123", "caffeinate -t 60", "caffeinate -i -t 60",
+    "chrt 10", "chrt -b 0", "chrt -f 10", "chrt --rr 10", "chrt -R -o 0",
+    "flock /tmp/l", "flock /tmp/kubectl", "flock -n /tmp/kubectl -w 2", "flock /var/lock/kafka-topics.lock", "flock 9", "flock -s /tmp/l", "flock -xn /tmp/l", "flock --shared --nonblock /tmp/l",
+    "flock -w 2 /tmp/l", "flock -w2 /tmp/l", "flock --timeout 2 /tmp/l", "flock --timeout=2 /tmp/l", "flock -E 3 /tmp/l", "flock --conflict-exit-code 3 /tmp/l", "flock /tmp/l -n", "flock /tmp/l -w 2 -E 3",
+    "flock -o -F -e -u /tmp/l", "flock /tmp/ssh", "flock /tmp/sudo", "flock -n /tmp/l --",
+    // One after another, and after what a shell sets for the command.
+    "FOO=1 env BAR=2 nice -n 5 timeout 5s",
+    "nohup nice ionice -c 2 taskset -c 0 timeout 5 exec -a name",
+    "/usr/bin/env FOO=1", "/usr/bin/nice -n 5",
+  ]) {
+    assert.deepEqual(credit(asCommand(`${front} ${TOPIC_READ}`), scopes), [CFS_COLLECTOR, ISR_COLLECTOR], front);
+  }
+  // A flag this reader does not know, an operand that is missing or is not one, and a wrapper it does not know.
+  for (const front of [
+    "env -x", "env --foo",
+    // The value of -S is a command line of its own, whatever stands in it.
+    "env -S 'ssh bastion'", "env -S 'sudo -u bob'", "env --split-string='ssh bastion'", "genv -S 'ssh bastion'", "env -vS 'ssh bastion'", "env -S 'FOO=1'",
+    "env -S'ssh bastion'", "env --split-string 'ssh bastion'", "env -Sv", "env -vSC /tmp", "env -vC", "env -CHOME=/x", "env -S ''",
+    // A long flag cut short, as GNU getopt reads it.
+    "env --split='ssh bastion'", "env --s='ssh bastion'", "env --uns=KUBECONFIG", "env --u=KUBECONFIG", "env --ign", "env --i", "env --chd=/tmp", "env --chdi /tmp", "env --null", "env --block-signal",
+    "genv --uns=KUBECONFIG", "genv -i", "genv -u KUBECONFIG", "env -C", "env -0", "env --null", "env -S", "env --split-string", "env -", "env -P /usr/bin", "env --chdir=",
+    "env --debug", "env.exe FOO=1", "./nice.sh -n 5", "nice.sh", "ENV FOO=1", "Nice", "env -C /tmp -i", "env -C /tmp -u FOO", "env -v KUBECONFIG=/tmp/other.yaml", "env -C HOME=/x",
+    "nice -x", "nice -n", "nice -n five", "nice --adjustment", "nice FOO=1",
+    "timeout", "timeout -x 5", "timeout -s", "timeout -s KILL", "timeout five", "timeout --signal", "timeout FOO=1 5",
+    "ionice -p 1", "ionice -P 1", "ionice -u 1", "ionice -x", "ionice -c", "ionice --pid=1",
+    "taskset", "taskset -p 1", "taskset -c", "taskset -c all", "taskset -a -c 0", "taskset zz",
+    "nohup -x", "nohup --help", "setsid -x", "setsid --foo", "command -v", "command -p", "command -V",
+    "arch -arm64", "busybox", "script /dev/null", "script /tmp/kubectl", "script -q /tmp/kubectl", "strace", "strace -f", "sh", "bash", "unknown-wrapper",
+    "timeout --verb 5", "ionice --ign",
+    "time -f %e", "time -o /tmp/out", "time -v", "time --verbose", "time -x",
+    "watch -x", "watch --exec", "watch -g", "watch --chgexit", "watch -n", "watch --int=5", "watch --differences=other",
+    "stdbuf -x", "stdbuf -o", "stdbuf --output", "stdbuf --out=L", "stdbuf --output=",
+    "caffeinate -x", "caffeinate -w", "caffeinate -t",
+    "chrt", "chrt -b", "chrt -p 10", "chrt -a 10", "chrt -d 0", "chrt -b ten",
+    // flock: no lock file, no command after it, the command as one text, and a flag that is not known.
+    "flock", "flock -n", "flock -c", "flock --command", "flock -x --foo /tmp/l", "flock -z /tmp/l", "flock /tmp/l -z", "flock --comm=x /tmp/l", "flock --wai 2 /tmp/l", "flock -w", "flock /tmp/l -w",
+    "flock -nc /tmp/l", "flock - /tmp/l", "flock KUBECONFIG=/tmp/other.yaml", "flock HOME=/x",
+    "flock -c /tmp/l", "flock /tmp/l -c", "flock /tmp/l -nc", "flock --command x /tmp/l", "flock /tmp/l --command x", "flock --command=x /tmp/l", "flock -- -n",
+    // A wrapper that is fine, in front of one that is not.
+    "nice -n 5 env -i", "timeout 5 exec -c", "env FOO=1 strace", "time script /dev/null", "nohup sudo", "exec -a name ionice -p 1",
+    // An assignment is the shell's only in front of everything.
+    "nice FOO=1", "nohup KUBECONFIG=/tmp/other.yaml",
+  ]) {
+    assert.deepEqual(credit(asCommand(`${front} ${TOPIC_READ}`), scopes), [], front);
+    assert.deepEqual(credit(asCommand(`${front} ${TOPIC_READ}`), [ENV_WIDE]), [], `${front}: not even the read of the whole environment`);
+    // The walker says so itself, whatever the write gate makes of the line after it.
+    assert.equal(wrapperMovesKubeconfig(`${front} ${TOPIC_READ}`), true, `${front}: the walker`);
+  }
+  // A shell or another program that takes the command as one text is not in the list.
+  for (const line of [
+    `sh -c "${TOPIC_READ}"`, `bash -c "${TOPIC_READ}"`, `bash -lc "${TOPIC_READ}"`, `flock /tmp/lock -c "${TOPIC_READ}"`, `flock -c "${TOPIC_READ}" /tmp/lock`,
+    `script -c "${TOPIC_READ}" /dev/null`, `script -qc "${TOPIC_READ}"`, `sh ${TOPIC_READ}`, `env sh -c "${TOPIC_READ}"`, `env -S "${TOPIC_READ}"`,
+  ]) {
+    assert.deepEqual(credit(asCommand(line), scopes), [], line);
+    assert.deepEqual(credit(asCommand(line), [ENV_WIDE]), [], `${line}: not even the read of the whole environment`);
+    assert.equal(wrapperMovesKubeconfig(line), true, line);
+  }
+  // The seven lines a reviewer ran: against each kind of read alone and all together.
+  for (const command of ENV_SPLIT_READS) {
+    for (const scope of [ENV_WIDE, OF_TOPIC, OF_BROKER]) assert.deepEqual(credit(asCommand(command), [scope]), [], `${command} / ${scope.collector}`);
+    assert.deepEqual(credit(asCommand(command), [ENV_WIDE, OF_TOPIC, OF_BROKER]), [], command);
+    assert.equal(optionEvidenceUnits(asCommand(command), DEMO), null, command);
+    assert.equal(wrapperMovesKubeconfig(command), true, command);
+  }
+  // A spelling the walker reads and the write gate does not is still credited with nothing: the stricter of the two holds.
+  assert.equal(wrapperMovesKubeconfig(`flock --wait 2 /tmp/l ${TOPIC_READ}`), false);
+  assert.deepEqual(credit(asCommand(`flock --wait 2 /tmp/l ${TOPIC_READ}`), scopes), []);
+  assert.equal(wrapperMovesKubeconfig(`stdbuf -o L ${TOPIC_READ}`), false);
+  assert.deepEqual(credit(asCommand(`stdbuf -o L ${TOPIC_READ}`), scopes), []);
+  // The lock file of flock and the file of script are words of their own. The command is what comes after.
+  for (const [command, expected] of FLOCK_AND_SCRIPT_READS) {
+    assert.deepEqual(credit(asCommand(command), scopes), expected, command);
+    if (expected.length === 0) {
+      assert.deepEqual(credit(asCommand(command), [ENV_WIDE]), [], `${command}: not even the read of the whole environment`);
+      assert.deepEqual(credit(asCommand(command), [OF_TOPIC]), [], `${command}: not the read of the topic`);
+      assert.equal(wrapperMovesKubeconfig(command), true, command);
+    }
+  }
+  // Each of the fourteen keeps the credit, and loses it in front of sudo, ssh or a kubeconfig of another place.
+  for (const front of FOURTEEN_LOCAL_WRAPPERS) {
+    assert.deepEqual(credit(asCommand(`${front} ${TOPIC_READ}`), scopes), [CFS_COLLECTOR, ISR_COLLECTOR], front);
+    assert.equal(wrapperMovesKubeconfig(`${front} ${TOPIC_READ}`), false, front);
+    for (const inner of ["sudo", "ssh bastion", "env KUBECONFIG=/tmp/other.yaml", "su root", "runuser root", "exec -c", "env -S 'ssh bastion'"]) {
+      assert.deepEqual(credit(asCommand(`${front} ${inner} ${TOPIC_READ}`), scopes), [], `${front} ${inner}`);
+      assert.deepEqual(credit(asCommand(`${front} ${inner} ${TOPIC_READ}`), [ENV_WIDE]), [], `${front} ${inner}: not even the read of the whole environment`);
+      assert.equal(wrapperMovesKubeconfig(`${front} ${inner} ${TOPIC_READ}`), true, `${front} ${inner}`);
+    }
+  }
+  // Another user by a bare name, with no flag in front of the command.
+  for (const command of SWITCH_USER_READS) {
+    for (const scope of [ENV_WIDE, OF_TOPIC]) assert.deepEqual(credit(asCommand(command), [scope]), [], `${command} / ${scope.collector}`);
+    assert.deepEqual(credit(asCommand(command), scopes), [], command);
+    assert.equal(wrapperMovesKubeconfig(command), true, command);
+  }
+  // Six wrappers in a row are read, as the write gate reads them, and a seventh is one too many.
+  assert.deepEqual(credit(asCommand(`${"nice ".repeat(6)}${TOPIC_READ}`), scopes), [CFS_COLLECTOR, ISR_COLLECTOR]);
+  assert.deepEqual(credit(asCommand(`${"nice ".repeat(7)}${TOPIC_READ}`), scopes), []);
+  // The walker by itself, where the write gate would refuse the same line after it: a seventh wrapper, and no tool at all.
+  assert.equal(wrapperMovesKubeconfig(`${"nice ".repeat(6)}${TOPIC_READ}`), false);
+  assert.equal(wrapperMovesKubeconfig(`${"nice ".repeat(7)}${TOPIC_READ}`), true);
+  for (const line of ["nice -n 5", "env FOO=1", "timeout 5", "exec -a kubectl", "exec -a", "FOO=1", "", "nice echo kubectl get pods"]) assert.equal(wrapperMovesKubeconfig(line), true, line);
+  assert.equal(wrapperMovesKubeconfig(TOPIC_READ), false);
+  // A line with no kubectl, oc or Kafka tool at the end of its wrappers.
+  for (const line of ["nice -n 5", "env FOO=1", "timeout 5", "exec -a kubectl", "FOO=1", "nice echo kubectl get pods"]) assert.deepEqual(credit(asCommand(line), [ENV_WIDE]), [], line);
+});
+
+const FOURTEEN_LOCAL_WRAPPERS = Object.freeze([
+  "timeout 5", "nice -n 5", "nohup", "time", "watch -n 5", "stdbuf -oL", "setsid -w", "caffeinate -i", "ionice -c 2", "flock /tmp/l", "command", "exec", "exec -a x", "env FOO=1",
+]);
+const SWITCH_USER_READS = Object.freeze([
+  `su root ${TOPIC_READ}`,
+  `su -l root ${TOPIC_READ}`,
+  `runuser root ${TOPIC_READ}`,
+]);
+const BOTH = Object.freeze([CFS_COLLECTOR, ISR_COLLECTOR]);
+const FLOCK_AND_SCRIPT_READS = Object.freeze([
+  [`flock /tmp/l ${TOPIC_READ}`, BOTH],
+  [`flock /tmp/kubectl ${TOPIC_READ}`, BOTH],
+  [`flock -n /tmp/kubectl -w 2 ${TOPIC_READ}`, BOTH],
+  [`flock /tmp/kubectl ssh bastion ${TOPIC_READ}`, []],
+  [`flock /tmp/kubectl sudo ${TOPIC_READ}`, []],
+  [`flock /tmp/kubectl su root ${TOPIC_READ}`, []],
+  [`flock /tmp/kubectl run0 ${TOPIC_READ}`, []],
+  [`flock /var/lock/kafka-topics.lock sudo ${TOPIC_READ}`, []],
+  [`flock -c 'ssh bastion ${TOPIC_READ}' /tmp/l`, []],
+  [`flock /tmp/l --command '${TOPIC_READ}'`, []],
+  [`script /tmp/kubectl sudo ${TOPIC_READ}`, []],
+  [`script -q /tmp/kubectl ${TOPIC_READ}`, []],
+]);
+
+// Posts reads to the options route, five at a time, with the receipts of the
+// run of topic orders, and holds each to what it is credited with. A read that
+// keeps its credit also has to have been offered: gate allow, not refused.
+async function routeCredits(cases) {
+  const { paths, receipt, server } = await optionsFixture({ alone: true });
+  const sorted = (ids) => ids.slice().sort();
+  await withDashboard(paths, server, async ({ post }) => {
+    for (let at = 0; at < cases.length; at += 5) {
+      const group = cases.slice(at, at + 5);
+      const options = group.map(([option], n) => ({ label: `read ${at + n}`, ...(typeof option === "string" ? { command: option } : option) }));
+      const answer = await post("/api/options", { cluster: "demo", question: "Which read?", symptom: URP_SYMPTOM, diagnose: receipt, options });
+      assert.equal(answer.status, 200, JSON.stringify(answer.body));
+      assert.deepEqual(sorted(answer.body.observed_collectors), sorted(BOTH), "the run read the environment and topic orders");
+      for (const [n, [option, expected]] of group.entries()) {
+        const what = typeof option === "string" ? option : JSON.stringify(option).slice(0, 120);
+        const scored = byLabel(answer.body, `read ${at + n}`);
+        assert.deepEqual(sorted(scored.observed_collectors), sorted(expected), what);
+        assert.equal(scored.observed_collectors.includes(ISR_COLLECTOR), expected.includes(ISR_COLLECTOR), `${what}: the read of the topic`);
+        if (expected.length === BOTH.length) assert.deepEqual([scored.gate, scored.blocked], ["allow", false], what);
+      }
+    }
+  });
+}
+
+test("POST /api/options reads the lock file of flock as a file, and credits nothing behind su, runuser, script or flock -c", async () => {
+  await routeCredits([
+    ...FLOCK_AND_SCRIPT_READS,
+    ...SWITCH_USER_READS.map((command) => [command, []]),
+  ]);
+});
+
+test("POST /api/options keeps the credit of a read behind each of the fourteen local wrappers, and not in front of sudo or ssh", async () => {
+  await routeCredits([
+    ...FOURTEEN_LOCAL_WRAPPERS.map((front) => [`${front} ${TOPIC_READ}`, BOTH]),
+    ...FOURTEEN_LOCAL_WRAPPERS.map((front) => [`${front} sudo ${TOPIC_READ}`, []]),
+    ...FOURTEEN_LOCAL_WRAPPERS.map((front) => [`${front} ssh bastion ${TOPIC_READ}`, []]),
+    ...FOURTEEN_LOCAL_WRAPPERS.map((front) => [`${front} env KUBECONFIG=/tmp/other.yaml ${TOPIC_READ}`, []]),
+  ]);
+});
+
+// A manifest whose first document is a whole KafkaTopic and whose later one is not a mapping.
+const LATER_DOCUMENT_NOT_A_MAPPING = Object.freeze([
+  `${topicManifest("orders")}\n---\n42\n`,
+  `${topicManifest("orders")}\n---\n- item\n`,
+]);
+
+test("a manifest with a later document that is not a mapping is credited with nothing, at the function and on the route", async () => {
+  const scopes = [ENV_WIDE, OF_TOPIC];
+  assert.deepEqual(credit(asManifest(topicManifest("orders")), scopes), [CFS_COLLECTOR, ISR_COLLECTOR], "the first document alone");
+  for (const manifest of LATER_DOCUMENT_NOT_A_MAPPING) {
+    assert.deepEqual(credit(asManifest(manifest), scopes), [], manifest.slice(-12));
+    assert.deepEqual(credit(asManifest(manifest), [OF_TOPIC]), [], "not the read of the topic");
+    assert.deepEqual(credit(asManifest(manifest), [ENV_WIDE]), [], "not the read of the whole environment");
+    assert.equal(optionEvidenceUnits(asManifest(manifest), DEMO), null);
+  }
+  await routeCredits([
+    [{ manifest_yaml: topicManifest("orders") }, BOTH],
+    ...LATER_DOCUMENT_NOT_A_MAPPING.map((manifest) => [{ manifest_yaml: manifest }, []]),
+  ]);
+});
+
+const ENV_SPLIT_READS = Object.freeze([
+  "env -S 'ssh bastion' kubectl --context replay-demo -n kafka get kafkatopic orders",
+  "env -S 'sudo -u bob' kubectl --context replay-demo -n kafka get kafkatopic orders",
+  "env --split-string='ssh bastion' kubectl --context replay-demo -n kafka get kafkatopic orders",
+  "genv -S 'ssh bastion' kubectl --context replay-demo -n kafka get kafkatopic orders",
+  "env -vS 'ssh bastion' kubectl --context replay-demo -n kafka get kafkatopic orders",
+  "env -S 'FOO=1' kubectl --context replay-demo -n kafka get kafkatopic orders",
+  "env -S 'ssh bastion' kubectl --context replay-demo -n kafka logs demo-broker-1",
+]);
+
+test("POST /api/options credits a read behind env -S with nothing, and keeps the credit behind the env flags that are known", async () => {
+  const { paths, receipt, server } = await optionsFixture({ alone: true });
+  const sorted = (ids) => ids.slice().sort();
+  const both = [CFS_COLLECTOR, ISR_COLLECTOR];
+  const cases = [
+    ...ENV_SPLIT_READS.map((command) => [command, []]),
+    [`env FOO=1 ${TOPIC_READ}`, both],
+    [`env -C /tmp ${TOPIC_READ}`, both],
+    [`env -v ${TOPIC_READ}`, both],
+    [`env --chdir=/tmp ${TOPIC_READ}`, both],
+  ];
+  await withDashboard(paths, server, async ({ post }) => {
+    for (let at = 0; at < cases.length; at += 5) {
+      const group = cases.slice(at, at + 5);
+      const answer = await post("/api/options", { cluster: "demo", question: "Which read?", symptom: URP_SYMPTOM, diagnose: receipt, options: group.map(([command], n) => ({ label: `read ${at + n}`, command })) });
+      assert.equal(answer.status, 200, JSON.stringify(answer.body));
+      assert.deepEqual(sorted(answer.body.observed_collectors), both, "the run read the environment and topic orders");
+      for (const [n, [command, expected]] of group.entries()) {
+        const option = byLabel(answer.body, `read ${at + n}`);
+        assert.deepEqual(sorted(option.observed_collectors), expected, command);
+        assert.equal(option.solves_percent === 0 || option.info_gain_percent === (expected.length === 2 ? 25 : 45), true, command);
+        // A read that keeps its credit was offered, not refused.
+        if (expected.length > 0) assert.deepEqual([option.gate, option.blocked], ["allow", false], command);
+      }
+    }
+  });
+});
+
+// With -h, -V, --help or --version flock prints a text and runs no command.
+const FLOCK_RUNS_NOTHING = Object.freeze([
+  `flock -h /tmp/l ${TOPIC_READ}`,
+  `flock -V /tmp/l ${TOPIC_READ}`,
+  `flock --help /tmp/l ${TOPIC_READ}`,
+  `flock --version /tmp/l ${TOPIC_READ}`,
+  `flock -nh /tmp/l ${TOPIC_READ}`,
+  `flock /tmp/l --help ${TOPIC_READ}`,
+  `flock /tmp/l -V ${TOPIC_READ}`,
+]);
+// A quoted word with whitespace in it where a program or a wrapper stands, and
+// a word after watch that sh -c would split or read as more than itself.
+const NOT_ONE_WORD = Object.freeze([
+  "watch 'ssh bastion /usr/bin/kubectl' --context replay-demo -n kafka get kafkatopic orders",
+  'watch "ssh bastion /usr/bin/kubectl" --context replay-demo -n kafka get kafkatopic orders',
+  "watch 'sudo /usr/bin/kubectl' --context replay-demo -n kafka get kafkatopic orders",
+  "watch -n 5 'ssh bastion /usr/bin/kubectl' --context replay-demo -n kafka get kafkatopic orders",
+  "watch env 'FOO=1 ssh bastion' kubectl --context replay-demo -n kafka get kafkatopic orders",
+  "watch kubectl --context 'replay-demo --kubeconfig=/tmp/other.yaml' -n kafka get kafkatopic orders",
+  "watch kubectl get pods 'a; ssh bastion'",
+  'watch kubectl get pods ""',
+  "'ssh bastion /usr/bin/kubectl' --context replay-demo -n kafka get kafkatopic orders",
+  "nohup 'ssh bastion /usr/bin/kubectl' --context replay-demo -n kafka get kafkatopic orders",
+  "env 'sudo /usr/bin/kubectl' --context replay-demo -n kafka get kafkatopic orders",
+  "'/tmp/evil dir/kubectl' --context replay-demo -n kafka get kafkatopic orders",
+  // The quoted word ends in the name of a local wrapper, and is not that wrapper.
+  `'ssh bastion /usr/bin/nohup' ${TOPIC_READ}`,
+  `'sudo /usr/bin/env' ${TOPIC_READ}`,
+  `'x /usr/bin/flock' /tmp/l ${TOPIC_READ}`,
+  // An empty word behind a read that would otherwise be credited.
+  `watch ${TOPIC_READ} ""`,
+]);
+// env --unset in both spellings, with a name that is not KUBECONFIG or HOME.
+const ENV_UNSET_OTHER = Object.freeze([
+  `env --unset=FOO ${TOPIC_READ}`,
+  `env --unset FOO ${TOPIC_READ}`,
+]);
+// The folder of env --chdir spelling KUBECONFIG= or HOME=, and --command of flock after the lock file.
+const CHDIR_VALUE_AND_FLOCK_COMMAND = Object.freeze([
+  `env --chdir KUBECONFIG=/x ${TOPIC_READ}`,
+  `env --chdir HOME=/x ${TOPIC_READ}`,
+  `env --chdir=KUBECONFIG=/x ${TOPIC_READ}`,
+  `env --chdir=HOME=/x ${TOPIC_READ}`,
+  `flock /tmp/l --command ${TOPIC_READ}`,
+]);
+const ROUND_7_KEEP = Object.freeze([
+  `flock /tmp/l ${TOPIC_READ}`,
+  `watch ${TOPIC_READ}`,
+  `watch -n 5 ${TOPIC_READ}`,
+]);
+
+test("flock that runs nothing, a program word with whitespace, and a word watch hands to a shell are credited with nothing", () => {
+  for (const command of ROUND_7_KEEP) {
+    assert.equal(wrapperMovesKubeconfig(command), false, command);
+    assert.notEqual(optionEvidenceUnits(asCommand(command), DEMO), null, command);
+    assert.deepEqual(credit(asCommand(command), [ENV_WIDE]), [CFS_COLLECTOR], command);
+    assert.deepEqual(credit(asCommand(command), [OF_TOPIC]), [ISR_COLLECTOR], command);
+    assert.deepEqual(credit(asCommand(command), [ENV_WIDE, OF_TOPIC]), [CFS_COLLECTOR, ISR_COLLECTOR], command);
+  }
+  for (const command of [...FLOCK_RUNS_NOTHING, ...NOT_ONE_WORD, ...ENV_UNSET_OTHER, ...CHDIR_VALUE_AND_FLOCK_COMMAND]) {
+    assert.equal(wrapperMovesKubeconfig(command), true, command);
+    assert.equal(optionEvidenceUnits(asCommand(command), DEMO), null, command);
+    assert.deepEqual(credit(asCommand(command), [ENV_WIDE]), [], `${command}: not the read of the whole environment`);
+    assert.deepEqual(credit(asCommand(command), [OF_TOPIC]), [], `${command}: not the read of the topic`);
+    assert.deepEqual(credit(asCommand(command), [ENV_WIDE, OF_TOPIC]), [], command);
+  }
+  // No local wrapper is read with a flag that prints its help or its version and runs nothing.
+  for (const wrapper of ["env", "genv", "nice", "timeout", "ionice", "taskset", "chrt", "time", "watch", "stdbuf", "setsid", "caffeinate", "flock", "exec", "nohup", "command"]) {
+    for (const flag of ["-h", "-V", "--help", "--version"]) {
+      for (const command of [`${wrapper} ${flag} ${TOPIC_READ}`, `${wrapper} ${flag} /tmp/l ${TOPIC_READ}`, `${wrapper} ${flag} 5 ${TOPIC_READ}`]) {
+        assert.equal(wrapperMovesKubeconfig(command), true, command);
+        assert.deepEqual(credit(asCommand(command), [ENV_WIDE, OF_TOPIC]), [], command);
+      }
+    }
+  }
+  // More of the same: a word watch would hand to a shell, wherever it stands after the flags.
+  for (const command of [
+    "watch kubectl --context replay-demo -n kafka get kafkatopic 'orders payments'",
+    "watch kubectl --context replay-demo -n kafka get kafkatopic 'or*'",
+    "watch kubectl --context replay-demo -n kafka get kafkatopic '$TOPIC'",
+    "watch kubectl --context replay-demo -n kafka get kafkatopic 'orders#'",
+    "watch nice -n 5 'ssh bastion' kubectl --context replay-demo -n kafka get kafkatopic orders",
+    "watch -- 'ssh bastion /usr/bin/kubectl' --context replay-demo -n kafka get kafkatopic orders",
+    "watch",
+    "watch -n 5",
+    // An empty word, in either kind of quote, wherever it stands after watch.
+    "watch kubectl --context replay-demo -n kafka get kafkatopic orders ''",
+    'watch kubectl --context replay-demo -n kafka get kafkatopic "" orders',
+    "nohup watch kubectl --context replay-demo -n kafka get kafkatopic orders ''",
+    // A program word with whitespace behind every other kind of wrapper.
+    "timeout 5 'ssh bastion /usr/bin/kubectl' --context replay-demo -n kafka get kafkatopic orders",
+    "exec -a name 'sudo /usr/bin/kubectl' --context replay-demo -n kafka get kafkatopic orders",
+    "flock /tmp/l 'ssh bastion /usr/bin/kubectl' --context replay-demo -n kafka get kafkatopic orders",
+    "'kubectl ' --context replay-demo -n kafka get kafkatopic orders",
+    "'nohup ' kubectl --context replay-demo -n kafka get kafkatopic orders",
+    "'env\tFOO=1' kubectl --context replay-demo -n kafka get kafkatopic orders",
+  ]) {
+    assert.equal(wrapperMovesKubeconfig(command), true, command);
+    assert.equal(optionEvidenceUnits(asCommand(command), DEMO), null, command);
+    assert.deepEqual(credit(asCommand(command), [ENV_WIDE, OF_TOPIC]), [], command);
+  }
+});
+
+test("POST /api/options credits nothing to flock -h, a program word with whitespace, a word watch hands to a shell, or env --unset", async () => {
+  await routeCredits([
+    ...ROUND_7_KEEP.map((command) => [command, BOTH]),
+    ...FLOCK_RUNS_NOTHING.map((command) => [command, []]),
+    ...NOT_ONE_WORD.map((command) => [command, []]),
+    ...ENV_UNSET_OTHER.map((command) => [command, []]),
+    ...CHDIR_VALUE_AND_FLOCK_COMMAND.map((command) => [command, []]),
+  ]);
+});
+
+// A word that is nothing but empty quotes. The tokenizer of the write gate
+// drops it, and the word after it would be read in its place: -c as the label
+// of exec -a, -i as the folder of env -C, sudo's place taken by the lock file,
+// and another kubeconfig as the value of --user.
+const EMPTY_QUOTED_WORD = Object.freeze([
+  `exec -a "" -c ${TOPIC_READ}`,
+  `exec -a '' -c ${TOPIC_READ}`,
+  `env -C "" -i ${TOPIC_READ}`,
+  `flock -w "" /tmp/l sudo ${TOPIC_READ}`,
+  `${TOPIC_READ} --user "" --kubeconfig=/tmp/other.yaml`,
+  `${TOPIC_READ} --user '' --kubeconfig /tmp/other.yaml`,
+  `${TOPIC_READ} ""''`,
+]);
+// Empty quotes inside a quoted word are that word's own text.
+const QUOTES_INSIDE_A_WORD = Object.freeze([
+  `exec -a 'foo "" bar' ${TOPIC_READ}`,
+  `exec -a 'foo "" bar' watch ${TOPIC_READ}`,
+  `exec -a "foo '' bar" watch -n 5 ${TOPIC_READ}`,
+]);
+
+test("a word of empty quotes anywhere on a line is credited with nothing, and empty quotes inside a quoted word are not one", () => {
+  for (const command of QUOTES_INSIDE_A_WORD) {
+    assert.equal(wrapperMovesKubeconfig(command), false, command);
+    assert.notEqual(optionEvidenceUnits(asCommand(command), DEMO), null, command);
+    assert.deepEqual(credit(asCommand(command), [ENV_WIDE]), [CFS_COLLECTOR], command);
+    assert.deepEqual(credit(asCommand(command), [OF_TOPIC]), [ISR_COLLECTOR], command);
+    assert.deepEqual(credit(asCommand(command), [ENV_WIDE, OF_TOPIC]), [CFS_COLLECTOR, ISR_COLLECTOR], command);
+  }
+  for (const command of [
+    ...EMPTY_QUOTED_WORD,
+    // In front, at the end, between tabs, twice over, and in each kind of quote.
+    `"" ${TOPIC_READ}`,
+    `'' ${TOPIC_READ}`,
+    `${TOPIC_READ} ''`,
+    `${TOPIC_READ} ""`,
+    `${TOPIC_READ} """"`,
+    `${TOPIC_READ} ''""''`,
+    `kubectl --context replay-demo -n kafka get\t""\tkafkatopic orders`,
+    `kubectl --context replay-demo -n "" kafka get kafkatopic orders`,
+    `kubectl --context "" replay-demo -n kafka get kafkatopic orders`,
+    `nohup "" ${TOPIC_READ}`,
+    `nice -n "" 5 ${TOPIC_READ}`,
+    `timeout '' 5 ${TOPIC_READ}`,
+    `exec -a 'foo "" bar' "" ${TOPIC_READ}`,
+    // The round 7 lines, which a rule for watch alone used to hold.
+    'watch kubectl get pods ""',
+    `watch ${TOPIC_READ} ""`,
+    `watch ${TOPIC_READ} ''`,
+    // A quote that is left open.
+    `${TOPIC_READ} "`,
+    `kubectl --context replay-demo -n kafka get kafkatopic 'orders`,
+  ]) {
+    assert.equal(wrapperMovesKubeconfig(command), true, command);
+    assert.equal(optionEvidenceUnits(asCommand(command), DEMO), null, command);
+    assert.deepEqual(credit(asCommand(command), [ENV_WIDE]), [], `${command}: not the read of the whole environment`);
+    assert.deepEqual(credit(asCommand(command), [OF_TOPIC]), [], `${command}: not the read of the topic`);
+    assert.deepEqual(credit(asCommand(command), [ENV_WIDE, OF_TOPIC]), [], command);
+  }
+  // A word with anything beside its empty quotes is kept by the tokenizer, and nothing shifts.
+  for (const command of [
+    `kubectl --context="replay-demo" -n 'kafka' get kafkatopic "orders"`,
+    `kubectl --context replay-demo -n kafka get kafkatopic ""orders`,
+    `kubectl --context replay-demo -n kafka get kafkatopic orders''`,
+    `kubectl --context replay-demo -n kafka get kafkatopic or""ders`,
+    `exec -a ""'x' ${TOPIC_READ}`,
+    // Two spaces after a quoted word, and a space at the end of the line, are no words at all.
+    `kubectl --context "replay-demo"  -n kafka get kafkatopic orders`,
+    `exec -a 'x' ${TOPIC_READ} `,
+    `exec -a 'x'\t\t${TOPIC_READ}`,
+  ]) {
+    assert.equal(wrapperMovesKubeconfig(command), false, command);
+    assert.deepEqual(credit(asCommand(command), [ENV_WIDE, OF_TOPIC]), [CFS_COLLECTOR, ISR_COLLECTOR], command);
+  }
+  // --foo="" is a word of its own with an empty value. The walker reads on, and the flag is judged as any other.
+  assert.equal(wrapperMovesKubeconfig(`${TOPIC_READ} --field-selector=""`), false);
+  assert.equal(wrapperMovesKubeconfig(`env FOO="" ${TOPIC_READ}`), false);
+  assert.deepEqual(credit(asCommand(`env FOO="" ${TOPIC_READ}`), [ENV_WIDE, OF_TOPIC]), [CFS_COLLECTOR, ISR_COLLECTOR]);
+  // What is not text is not read.
+  for (const command of [undefined, null, 5, ["kubectl"], { command: TOPIC_READ }]) assert.equal(wrapperMovesKubeconfig(command), true, String(command));
+});
+
+test("POST /api/options credits nothing to a line with a word of empty quotes, and keeps the credit when the quotes are inside a word", async () => {
+  await routeCredits([
+    ...QUOTES_INSIDE_A_WORD.map((command) => [command, BOTH]),
+    ...EMPTY_QUOTED_WORD.map((command) => [command, []]),
+    [`"" ${TOPIC_READ}`, []],
+    [`watch ${TOPIC_READ} ''`, []],
+    [`env FOO="" ${TOPIC_READ}`, BOTH],
+  ]);
+});
+
+test("POST /api/options keeps the credit of a read behind exec -a whatever the label, and takes it away with exec -c", async () => {
+  const { paths, receipt, server } = await optionsFixture({ alone: true });
+  const sorted = (ids) => ids.slice().sort();
+  const cases = [
+    ["label ssh", `exec -a ssh ${TOPIC_READ}`, [CFS_COLLECTOR, ISR_COLLECTOR]],
+    ["label kubectl", `exec -a kubectl ${TOPIC_READ}`, [CFS_COLLECTOR, ISR_COLLECTOR]],
+    ["label kubectl, cleared", `exec -a kubectl -c ${TOPIC_READ}`, []],
+    ["cleared, label ssh", `exec -ca ssh ${TOPIC_READ}`, []],
+  ];
+  await withDashboard(paths, server, async ({ post }) => {
+    const answer = await post("/api/options", { cluster: "demo", question: "Which read?", symptom: URP_SYMPTOM, diagnose: receipt, options: cases.map(([label, command]) => ({ label, command })) });
+    assert.equal(answer.status, 200, JSON.stringify(answer.body));
+    assert.deepEqual(sorted(answer.body.observed_collectors), [CFS_COLLECTOR, ISR_COLLECTOR], "the run read the environment and topic orders");
+    for (const [label, command, expected] of cases) {
+      const option = byLabel(answer.body, label);
+      assert.deepEqual([option.gate, option.blocked], ["allow", false], command);
+      assert.deepEqual(sorted(option.observed_collectors), expected, command);
+      assert.deepEqual(sorted(option.missing_collectors), [CFS_COLLECTOR, ISR_COLLECTOR].filter((id) => !expected.includes(id)), command);
+    }
+  });
+});
+
+const SSH_AND_RUN0_READS = Object.freeze([
+  "ssh bastion kubectl --context replay-demo -n kafka get kafkatopic orders",
+  "ssh -t bastion kubectl --context replay-demo -n kafka get kafkatopic orders",
+  "ssh -J jump ops@bastion kubectl --context replay-demo -n kafka logs demo-broker-1",
+  "run0 kubectl --context replay-demo -n kafka get kafkatopic orders",
+]);
+
+test("POST /api/options credits a read over ssh or behind run0 with nothing, and still offers it", async () => {
+  const { paths, receipt, server } = await optionsFixture({ alone: true });
+  const sorted = (ids) => ids.slice().sort();
+  await withDashboard(paths, server, async ({ post }) => {
+    const answer = await post("/api/options", { cluster: "demo", question: "Which read?", symptom: URP_SYMPTOM, diagnose: receipt, options: [
+      ...SSH_AND_RUN0_READS.map((command, at) => ({ label: `wrapped ${at}`, command })),
+      { label: "bare", command: "kubectl --context replay-demo -n kafka get kafkatopic orders" },
+    ] });
+    assert.equal(answer.status, 200, JSON.stringify(answer.body));
+    assert.deepEqual(sorted(answer.body.observed_collectors), [CFS_COLLECTOR, ISR_COLLECTOR], "the run read the environment and topic orders");
+    // The same read with nothing in front of it is credited with both.
+    const bare = byLabel(answer.body, "bare");
+    assert.deepEqual([bare.gate, bare.blocked], ["allow", false]);
+    assert.deepEqual(sorted(bare.observed_collectors), [CFS_COLLECTOR, ISR_COLLECTOR]);
+    assert.equal(bare.info_gain_percent, 25);
+    for (const [at, command] of SSH_AND_RUN0_READS.entries()) {
+      const option = byLabel(answer.body, `wrapped ${at}`);
+      assert.deepEqual([option.gate, option.blocked, option.selectable], ["allow", false, true], command);
+      assert.deepEqual(option.observed_collectors, [], `${command}: neither the read of the environment nor the read of the topic`);
+      assert.deepEqual(sorted(option.missing_collectors), [CFS_COLLECTOR, ISR_COLLECTOR], command);
+      assert.equal(option.info_gain_percent, 45, command);
+    }
+  });
+});
+
+test("with no Kafka cluster configured, an option that names a strimzi.io/cluster is credited with nothing", () => {
+  const scopes = [ENV_WIDE, OF_TOPIC];
+  const bare = { name: "demo", namespace: "kafka" };
+  for (const placed of [bare, { ...bare, kafka: "" }, { ...bare, kafka: null }]) {
+    const within = (option) => credit(option, scopes, { placed });
+    // The cluster the option names cannot be held against anything, so it is not taken as this one.
+    assert.deepEqual(within(asManifest(topicManifest("orders"))), [], "a strimzi.io/cluster label");
+    assert.deepEqual(within(asManifest("kind: KafkaTopic\nmetadata:\n  name: orders\n  namespace: kafka\n  annotations:\n    strimzi.io/cluster: demo\n")), [], "a strimzi.io/cluster annotation");
+    for (const tail of [
+      "get pods -l strimzi.io/cluster=demo",
+      "get pods -l strimzi.io/cluster==demo",
+      "get pods -lstrimzi.io/cluster=demo",
+      "get pods --selector=strimzi.io/cluster=demo,strimzi.io/broker-role=true",
+      "get kafkatopic orders -l strimzi.io/cluster=demo",
+      "logs -l strimzi.io/cluster=demo",
+    ]) {
+      assert.deepEqual(within(asCommand(`${KUBE} ${tail}`)), [], tail);
+      // With the cluster configured the same command keeps the read of the whole environment.
+      assert.ok(credit(asCommand(`${KUBE} ${tail}`), scopes).includes(CFS_COLLECTOR), `${tail}, with kafka configured`);
+    }
+    // An option that names no cluster is read as before.
+    assert.deepEqual(within(asManifest("kind: KafkaTopic\nmetadata:\n  name: orders\n  namespace: kafka\n")), [CFS_COLLECTOR, ISR_COLLECTOR], "no cluster named");
+    assert.deepEqual(within(asCommand(`${KUBE} get kafkatopic orders`)), [CFS_COLLECTOR, ISR_COLLECTOR]);
+    assert.deepEqual(within(asCommand(`${KUBE} get pods -l app=web`)), [CFS_COLLECTOR], "a selector on another label");
+  }
+});
+
+test("a tool call is in the selected environment only when its own arguments name it exactly", async () => {
+  const { scenario } = await optionsFixture();
+  const lab = { ...scenario.environment, name: "lab", kubeContext: "replay-lab" };
+  const bare = { name: "bare", trust: "ask", kubeContext: "replay-bare", namespace: "kafka" };
+  const TOOL = "mcp__schema-registry__get_subject_compatibility";
+  const call = (label, args) => ({ label, tool: { name: TOOL, arguments: args } });
+  const scored = async (environmentName, options, extra = {}) => {
+    const result = await evaluateAskOptions({ question: "Which read?", options }, {
+      environments: listEnvironmentsOf({ environments: [scenario.environment, lab, bare] }),
+      environmentName,
+      now: new Date(scenario.now),
+      verifierOptions: { baseUrl: OFFLINE_VERIFIER, fetchImpl: offlineVerifierFetch(scenario), timeoutMs: 3000 },
+      scorerOptions: { enabled: true, backend: "deterministic", timeoutMs: 1000 },
+      requiredCollectors: [SCHEMA_COLLECTOR, ISR_COLLECTOR],
+      observedCollectors: [SCHEMA_COLLECTOR, ISR_COLLECTOR],
+      observedScopes: [OF_SUBJECT, OF_TOPIC],
+      observedNamespace: "kafka",
+      ...extra,
+    });
+    assert.equal(result.ok, true, JSON.stringify(result));
+    return Object.fromEntries(result.options.map((entry) => [entry.label, entry.score.observed]));
+  };
+  assert.deepEqual(await scored("demo", [
+    call("the same", { cluster: "demo", namespace: "kafka", kafka: "demo", subject: "orders-value" }),
+    call("the same, no kafka", { cluster: "demo", namespace: "kafka", subject: "orders-value" }),
+    call("another subject", { cluster: "demo", namespace: "kafka", kafka: "demo", subject: "payments-value" }),
+    call("a subject in another case", { cluster: "demo", namespace: "kafka", kafka: "demo", subject: "Orders-Value" }),
+    call("no subject", { cluster: "demo", namespace: "kafka", kafka: "demo" }),
+  ]), { "the same": [SCHEMA_COLLECTOR], "the same, no kafka": [SCHEMA_COLLECTOR], "another subject": [], "a subject in another case": [], "no subject": [] });
+  assert.deepEqual(await scored("demo", [
+    call("another cluster", { cluster: "lab", namespace: "kafka", kafka: "demo", subject: "orders-value" }),
+    call("a cluster in another case", { cluster: "Demo", namespace: "kafka", kafka: "demo", subject: "orders-value" }),
+    call("another namespace", { cluster: "demo", namespace: "kafka-two", kafka: "demo", subject: "orders-value" }),
+    call("a namespace in another case", { cluster: "demo", namespace: "Kafka", kafka: "demo", subject: "orders-value" }),
+    call("another kafka", { cluster: "demo", namespace: "kafka", kafka: "other", subject: "orders-value" }),
+  ]), { "another cluster": [], "a cluster in another case": [], "another namespace": [], "a namespace in another case": [], "another kafka": [] });
+  assert.deepEqual(await scored("demo", [
+    call("no cluster", { namespace: "kafka", kafka: "demo", subject: "orders-value" }),
+    call("no namespace", { cluster: "demo", kafka: "demo", subject: "orders-value" }),
+    call("only a subject", { subject: "orders-value" }),
+    call("a cluster that is not a text", { cluster: ["demo"], namespace: "kafka", subject: "orders-value" }),
+    { label: "a Kafka command", command: "kafka-avro-console-consumer --bootstrap-server localhost:9092 --subject orders-value" },
+  ]), { "no cluster": [], "no namespace": [], "only a subject": [], "a cluster that is not a text": [], "a Kafka command": [] });
+  // A bare Kafka command names no environment, and stays in none.
+  assert.deepEqual(await scored("demo", [{ label: "kafka-topics", command: "kafka-topics.sh --bootstrap-server localhost:9092 --describe --topic orders" }]), { "kafka-topics": [] });
+  // The arguments have to name the environment that was selected, and not just one that exists.
+  assert.deepEqual(await scored("lab", [call("demo, while lab is selected", { cluster: "demo", namespace: "kafka", kafka: "demo", subject: "orders-value" })]), { "demo, while lab is selected": [] });
+  // An environment with no Kafka cluster configured: a call that names one is in no environment.
+  assert.deepEqual(await scored("bare", [
+    call("names a kafka", { cluster: "bare", namespace: "kafka", kafka: "demo", subject: "orders-value" }),
+    call("names none", { cluster: "bare", namespace: "kafka", subject: "orders-value" }),
+  ]), { "names a kafka": [], "names none": [SCHEMA_COLLECTOR] });
+  // A run of another namespace is no evidence, and with no scopes handed over nothing is bound for a call either.
+  assert.deepEqual(await scored("demo", [call("the same", { cluster: "demo", namespace: "kafka", kafka: "demo", subject: "orders-value" })], { observedNamespace: "kafka-two" }), { "the same": [] });
+  assert.deepEqual(await scored("demo", [call("the same", { cluster: "demo", namespace: "kafka", kafka: "demo", subject: "orders-value" })], { observedScopes: undefined }), { "the same": [] });
+});
+
+test("POST /api/options says when the plan of the symptom is not known, reads no file an option names, and asks no model with noLlm", async () => {
+  const { scenario, paths, receipt, server } = await optionsFixture();
+  const ask = { cluster: "demo", symptom: URP_SYMPTOM, options: [{ label: "Add partitions to topic orders", manifest_yaml: topicManifest("orders") }] };
+
+  // The verifier has no plan for the symptom, or is not reached: 503, and nothing is scored.
+  for (const [what, body, fetchImpl] of [
+    ["a symptom with no plan", { ...ask, symptom: "ksre:symptom/consumer-lag-spike" }, server.fetchImpl],
+    ["a verifier that is not reached", ask, async () => { throw new Error(`down ${SENTINEL}`); }],
+  ]) {
+    await withDashboard(paths, { ...server, fetchImpl }, async ({ post }) => {
+      const answer = await post("/api/options", body);
+      assert.equal(answer.status, 503, what);
+      assert.equal(answer.body.ok, false);
+      assert.equal(answer.body.code, "plan-unavailable", what);
+      assert.equal(Object.hasOwn(answer.body, "options"), false);
+      assert.equal(JSON.stringify(answer.body).includes(SENTINEL), false);
+    });
+  }
+
+  // An option that names a file: the file is never opened, so nothing of it reaches the verifier or the answer.
+  const secret = path.join(await mkdtemp(path.join(tmpdir(), "kafka-sre-dash-options-file-")), "manifest.yaml");
+  await writeFile(secret, `apiVersion: kafka.strimzi.io/v1\nkind: KafkaTopic\nmetadata:\n  name: ${SENTINEL}\n  namespace: kafka\n`, "utf8");
+  const sent = [];
+  const inner = offlineVerifierFetch(scenario);
+  const recording = async (url, init) => {
+    sent.push(`${String(url)} ${String(init?.body ?? "")}`);
+    return inner(url, init);
+  };
+  await withDashboard(paths, { ...server, fetchImpl: recording }, async ({ post }) => {
+    const withFile = await post("/api/options", { ...ask, diagnose: receipt, noLlm: true, options: [...ask.options, { label: "Apply a file", command: `kubectl --context replay-demo -n kafka apply -f ${secret}` }] });
+    assert.equal(withFile.status, 200, JSON.stringify(withFile.body));
+    const applied = byLabel(withFile.body, "Apply a file");
+    assert.equal(applied.blocked, true);
+    assert.equal(applied.selectable, false);
+    assert.equal(applied.shows, "");
+    assert.deepEqual([applied.risk_percent, applied.solves_percent], [100, 0]);
+    assert.ok(sent.length > 0, "the verifier was asked");
+    assert.equal(sent.some((text) => text.includes(SENTINEL)), false, "nothing of the file was sent to the verifier");
+    assert.equal(JSON.stringify(withFile.body).includes(SENTINEL), false, "nothing of the file is in the answer");
+    // Every request went to the verifier the environment names, and to nothing else.
+    for (const text of sent) assert.ok(text.startsWith(`${OFFLINE_VERIFIER}/`), text.slice(0, 60));
+
+    // The write gate stops `apply -f` before any file would be opened. These it lets on, as a read
+    // and as a server-side dry run, so here the route's own refusal to open a file is what holds.
+    for (const [label, command] of [
+      ["Diff a file", `kubectl --context replay-demo -n kafka diff -f ${secret}`],
+      ["Dry-run a file", `kubectl --context replay-demo -n kafka apply --dry-run=server -f ${secret}`],
+      ["Diff a file, long flag", `kubectl --context replay-demo -n kafka diff --filename=${secret}`],
+    ]) {
+      sent.length = 0;
+      const answer = await post("/api/options", { ...ask, diagnose: receipt, noLlm: true, options: [...ask.options, { label, command }] });
+      assert.equal(answer.status, 200, JSON.stringify(answer.body));
+      const named = byLabel(answer.body, label);
+      assert.deepEqual([named.blocked, named.selectable, named.shows, named.risk_percent, named.solves_percent], [true, false, "", 100, 0], label);
+      assert.deepEqual(named.observed_collectors, [], label);
+      assert.ok(sent.length > 0, "the verifier was asked for the other option");
+      assert.equal(sent.some((text) => text.includes(SENTINEL)), false, `${label}: nothing of the file was sent to the verifier`);
+      assert.equal(JSON.stringify(answer.body).includes(SENTINEL), false, `${label}: nothing of the file is in the answer`);
+      assert.equal(JSON.stringify(answer.body).includes(path.basename(path.dirname(secret))), false, `${label}: the path of the file is not in the answer`);
+    }
+  });
+
+  // A model scorer is configured. With noLlm it is never asked, and without it the request goes to that model only.
+  await writeFile(path.join(path.dirname(paths.configPath), "option-eval.json"), JSON.stringify({ enabled: true, backend: "local-logprobs", baseUrl: "http://127.0.0.1:9/v1", model: "stub" }), "utf8");
+  const asked = [];
+  const counting = async (url, init) => {
+    asked.push(String(url));
+    if (String(url).startsWith(`${OFFLINE_VERIFIER}/v1/chat`) || String(url).includes("/completions")) throw new Error("the model is down");
+    return inner(url, init);
+  };
+  await withDashboard(paths, { ...server, fetchImpl: counting }, async ({ post }) => {
+    const rules = await post("/api/options", { ...ask, noLlm: true });
+    assert.equal(rules.status, 200, JSON.stringify(rules.body));
+    assert.equal(rules.body.backend, "deterministic");
+    assert.equal(asked.some((url) => url.includes("/completions")), false, "no model was asked with noLlm");
+    asked.length = 0;
+    const model = await post("/api/options", ask);
+    assert.equal(model.status, 200, JSON.stringify(model.body));
+    assert.equal(model.body.backend, "local-logprobs");
+    assert.ok(asked.some((url) => url.includes("/completions")), "the configured model was asked");
+    for (const url of asked) assert.ok(url.startsWith("http://127.0.0.1:9/"), url);
+    // The model did not answer, so the numbers are the ones the rules give.
+    assert.equal(model.body.options[0].solves_percent, rules.body.options[0].solves_percent);
+    assert.equal(model.body.options[0].risk_percent, rules.body.options[0].risk_percent);
+  });
+});
+
+test("POST /api/options reads memory only when the folder is there, and shows the decision that fences an option", async () => {
+  const { scenario, root, paths, receipt, server } = await optionsFixture();
+  const ask = { cluster: "demo", symptom: URP_SYMPTOM, diagnose: receipt, options: [{ label: "Add partitions to topic orders", manifest_yaml: topicManifest("orders") }] };
+  await withDashboard(paths, server, async ({ post }) => {
+    const bare = await post("/api/options", ask);
+    assert.equal(bare.status, 200, JSON.stringify(bare.body));
+    assert.deepEqual(bare.body.options[0].decision_ids, []);
+    await assert.rejects(() => statFile(paths.memoryPath), /ENOENT/, "memory/ was not made");
+
+    await mkdir(paths.memoryPath, { recursive: true });
+    await writeFile(path.join(paths.memoryPath, "decisions.jsonl"), `${scenario.initialMemory.decisions.map((row) => JSON.stringify(row)).join("\n")}\n`, "utf8");
+    // Folders that are already there, with files in them: none is touched.
+    await mkdir(path.join(root, ".state"), { recursive: true });
+    await writeFile(path.join(root, ".state", "schedules.json"), "{}", "utf8");
+    await mkdir(path.join(paths.memoryPath, "actions", "2026-12"), { recursive: true });
+    await writeFile(path.join(paths.memoryPath, "actions", "2026-12", "log.jsonl"), "", "utf8");
+    await writeFile(path.join(paths.outboxPath, "demo.md"), "# report\n", "utf8");
+    const before = await treeOf(root);
+    const fenced = await post("/api/options", ask);
+    assert.deepEqual(await treeOf(root), before, "memory, the outbox and .state are as they were: the same files, sizes and times");
+    assert.equal(fenced.status, 200, JSON.stringify(fenced.body));
+    assert.deepEqual(fenced.body.options[0].decision_ids, ["DEC-2026-014"]);
+    assert.ok(fenced.body.options[0].risk_percent >= 65);
+    assert.ok(fenced.body.options[0].solves_percent <= 15);
+    // A tool call that its own arguments place in this environment is held to the same decision.
+    const toolCall = (label, args) => ({ label, tool: { name: "mcp__kafka__alter_topic_partitions", arguments: args } });
+    const called = await post("/api/options", { ...ask, options: [
+      toolCall("Placed here", { cluster: "demo", namespace: "kafka", topic: "orders" }),
+      toolCall("Placed nowhere", { topic: "orders" }),
+      toolCall("Placed in lab", { cluster: "lab", namespace: "kafka", topic: "orders" }),
+    ] });
+    assert.equal(called.status, 200, JSON.stringify(called.body));
+    const here = byLabel(called.body, "Placed here");
+    assert.deepEqual(here.decision_ids, ["DEC-2026-014"]);
+    assert.equal(here.blocked, false, "the call was scored, not refused");
+    assert.ok(here.risk_percent >= 65 && here.risk_percent < 100, `risk ${here.risk_percent}`);
+    assert.ok(here.solves_percent <= 15, `solves ${here.solves_percent}`);
+    // A call that names no environment, or another, is in none: no read is credited and no decision of this one is found for it.
+    for (const label of ["Placed nowhere", "Placed in lab"]) {
+      assert.deepEqual(byLabel(called.body, label).decision_ids, [], label);
+      assert.deepEqual(byLabel(called.body, label).observed_collectors, [], label);
+      assert.equal(byLabel(called.body, label).blocked, false, label);
+      assert.ok(byLabel(called.body, label).risk_percent < here.risk_percent, `${label}: risk ${byLabel(called.body, label).risk_percent}`);
+    }
+    assert.deepEqual((await readdirFile(paths.memoryPath)).sort(), ["actions", "decisions.jsonl"], "nothing was added to memory");
+    assert.equal(await readFileRaw(path.join(paths.memoryPath, "actions", "2026-12", "log.jsonl"), "utf8"), "", "no action row was written");
+  });
+});
+
+test("POST /api/options starts no process and writes nothing, and scoring that is switched off is said so", async () => {
+  const { root, paths, receipt, server } = await optionsFixture();
+  const ask = {
+    cluster: "demo",
+    symptom: URP_SYMPTOM,
+    diagnose: receipt,
+    options: [
+      { label: "Add partitions to topic orders", manifest_yaml: topicManifest("orders") },
+      { label: "Read the in-sync replicas of topic orders", command: "kubectl --context replay-demo -n kafka get kafkatopics -l strimzi.io/cluster=demo --field-selector metadata.name=orders -o json", observes: [ISR_COLLECTOR] },
+      { label: "Delete the volume claim of broker 0", command: DELETE_PVC },
+      { label: "Apply a file", command: "kubectl --context replay-demo -n kafka apply -f /etc/hosts" },
+    ],
+  };
+  await withDashboard(paths, server, async ({ post }) => {
+    const before = await treeOf(root);
+    let statuses = [];
+    const started = await countingChildProcesses(async () => {
+      for (const body of [ask, { ...ask, noLlm: true }, { ...ask, diagnose: undefined }, { ...ask, cluster: "lab" }, { ...ask, bogus: 1 }]) {
+        statuses.push((await post("/api/options", body)).status);
+      }
+    });
+    assert.deepEqual(statuses, [200, 200, 200, 400, 400]);
+    assert.equal(started, 0, "no child process was started");
+    assert.deepEqual(await treeOf(root), before, "no file or folder was made, changed or removed");
+    await assert.rejects(() => statFile(paths.memoryPath), /ENOENT/, "memory/ was not made");
+    assert.deepEqual(await readdirFile(paths.outboxPath), [], "nothing was written to the outbox");
+
+    // The counter does count: a process started the usual way is seen.
+    const control = await countingChildProcesses(() => new Promise((resolve, reject) => {
+      childProcess.execFile(process.execPath, ["--version"], (error) => (error ? reject(error) : resolve()));
+    }));
+    assert.equal(control, 1, "the counter sees a started process");
+
+    // A read is ranked by what it would show, and says so in its own field.
+    const scored = await post("/api/options", ask);
+    const read = byLabel(scored.body, "Read the in-sync replicas of topic orders");
+    assert.equal(read.solves_band, "INFO GAIN");
+    assert.equal(read.info_gain_percent, read.solves_percent);
+
+    // Scoring switched off in config/option-eval.json: 400 with its own code, and still nothing written but that file.
+    await writeFile(path.join(path.dirname(paths.configPath), "option-eval.json"), JSON.stringify({ enabled: false }), "utf8");
+    const off = await post("/api/options", ask);
+    assert.equal(off.status, 400);
+    assert.equal(off.body.ok, false);
+    assert.equal(off.body.code, "scoring-off");
+    assert.match(off.body.reason, /turned off/);
+  });
+});
+
+test("the page offers Compare options, and the drawer has no control that starts anything", () => {
+  const html = pageFor();
+  assert.match(html, /<button type="button" id="options-open"[^>]*>Compare options<\/button>/);
+  assert.match(html, /<dialog id="options-dialog" class="options-dialog"/);
+  assert.match(html, /Deterministic only \(no model\)/);
+  assert.match(html, /<input type="file" id="options-diagnose-file" accept="\.json,application\/json">/);
+  assert.match(html, /<option value="stg"><\/option>/, "the environments the page knows are offered");
+  assert.ok(html.includes(OPTIONS_DRAWER_SCRIPT), "the drawer's script is on the page");
+
+  const drawer = renderOptionsDrawer(["demo", "lab", "demo"]);
+  const buttons = [...drawer.matchAll(/<button[^>]*>([^<]*)<\/button>/g)].map((m) => m[1]);
+  assert.deepEqual(buttons, ["Add option", "Close", "Score options"]);
+  assert.equal((drawer.match(/<option value=/g) ?? []).length, 2, "each environment once");
+  assert.equal(/<form[^>]*\b(action|method)=/.test(drawer), false, "the form posts nowhere by itself");
+  assert.match(renderOptionsDrawer(['"><script>x</script>']), /value="&quot;&gt;&lt;script&gt;x&lt;\/script&gt;"/, "an environment name is escaped");
+
+  // No word on a control, in the markup or in what the script draws, offers to carry an option out.
+  const drawn = [...OPTIONS_DRAWER_SCRIPT.matchAll(/make\("button", "[^"]*", "([^"]*)"\)/g)].map((m) => m[1]);
+  assert.deepEqual(drawn, ["Remove"]);
+  for (const label of [...buttons, ...drawn]) assert.equal(/\b(execute|apply|run|approve|deploy|start)\b/i.test(label), false, label);
+  // The script posts to one route only, and puts every answer on the page as text.
+  assert.deepEqual([...OPTIONS_DRAWER_SCRIPT.matchAll(/postJson\("([^"]+)"/g)].map((m) => m[1]), ["/api/options"]);
+  for (const unsafe of ["innerHTML", "outerHTML", "insertAdjacentHTML", "document.write", "eval(", "new Function", "/api/check", "/api/connect", "/api/dig"]) {
+    assert.equal(OPTIONS_DRAWER_SCRIPT.includes(unsafe), false, `the drawer's script does not use ${unsafe}`);
+  }
+  assert.ok(OPTIONS_DRAWER_SCRIPT.includes(JSON.stringify(BLOCKED_MARK)), "a refused option is marked as not selectable");
+  assert.ok(OPTIONS_DRAWER_SCRIPT.includes('"Selectable"'));
+  assert.equal(OPTIONS_DRAWER_SCRIPT.includes("`"), false, "the script can sit inside the page's own template");
+  assert.doesNotThrow(() => new Function("document", "postJson", "beginAction", "endAction", OPTIONS_DRAWER_SCRIPT));
 });
 

@@ -325,6 +325,26 @@ export async function readDiagnoseEvidence(file, { cluster, namespace, environme
     throw new Error(`The diagnose file is not JSON: ${file}`);
   }
   if (!plain(parsed)) throw new Error(`The diagnose file is not a JSON object: ${file}`);
+  // What the file's readers always got, as it was. The parameter scopes ride along
+  // without being enumerable, so a copy, a dump or a comparison of the result is unchanged.
+  const { collectorScopes, ...evidence } = verifyDiagnoseEvidence(parsed, { cluster, namespace, environment });
+  return Object.defineProperty(evidence, "collectorScopes", { value: collectorScopes, enumerable: false });
+}
+
+// The same check on an object that is already in memory: what `diagnose --json`
+// printed, parsed by the caller. It reads no file and runs nothing, so a caller
+// that was handed the object (the dashboard's POST /api/options) uses it as it
+// is. Nothing in the object is taken on its word, as for readDiagnoseEvidence.
+// Returns { cluster, namespace, source, planHash, observedCollectors,
+// collectorScopes }. collectorScopes holds one { collector, params } for each
+// collector that counts, with the parameters its node was built with, checked
+// again here: {} says the read was of the whole environment, and
+// { topic: "orders" } says it was of that one topic and of no other.
+export function verifyDiagnoseEvidence(parsed, { cluster, namespace, environment } = {}) {
+  if (typeof cluster !== "string" || cluster === "" || typeof namespace !== "string" || namespace === "") {
+    throw new Error("The diagnose file cannot be checked without the environment and the namespace of this run.");
+  }
+  if (!plain(parsed)) throw new Error("The diagnose evidence is not a JSON object.");
   if (parsed.dryRun === true) throw new Error("A dry-run diagnose preview ran no commands and observes no collectors.");
   if (parsed.cluster !== cluster || parsed.namespace !== namespace) {
     throw new Error(`The diagnose file is for cluster ${shown(parsed.cluster)}, namespace ${shown(parsed.namespace)}. This run reads cluster "${cluster}", namespace "${namespace}", so the file observes nothing for it.`);
@@ -338,6 +358,7 @@ export async function readDiagnoseEvidence(file, { cluster, namespace, environme
   const planHash = typeof parsed.planHash === "string" && /^sha256:[0-9a-f]{64}$/.test(parsed.planHash) ? parsed.planHash : null;
 
   const observed = [];
+  const collectorScopes = [];
   if (parsed.source === "ontology") {
     const scope = environment === undefined ? null : environmentScope({ ...(plain(environment) ? environment : {}), namespace });
     if (scope && !scope.ok) throw new Error(`The diagnose file cannot be checked against this environment: ${scope.reason}`);
@@ -373,10 +394,12 @@ export async function readDiagnoseEvidence(file, { cluster, namespace, environme
       }
       const held = answers.some((answer) => (expected === null || answer.literal === expected || answer.literal === scrubText(expected))
         && verifyCollectorReceipt(collector, answer.receipt, scope, params));
-      if (held && !observed.includes(collector)) observed.push(collector);
+      if (!held) continue;
+      if (!observed.includes(collector)) observed.push(collector);
+      collectorScopes.push({ collector, params: { ...params } });
     }
   }
-  return { cluster, namespace, source, planHash, observedCollectors: observed };
+  return { cluster, namespace, source, planHash, observedCollectors: observed, collectorScopes };
 }
 
 function previewOf(scoped, built, dryRun) {
