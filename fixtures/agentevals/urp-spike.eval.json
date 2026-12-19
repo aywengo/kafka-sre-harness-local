@@ -1,0 +1,26 @@
+{
+  "eval_set_id": "urp-spike",
+  "name": "urp-spike",
+  "eval_cases": [
+    {
+      "eval_id": "urp-spike",
+      "conversation": [
+        {
+          "invocation_id": "inv-1",
+          "user_content": { "role": "user", "parts": [{ "text": "replay urp-spike" }] },
+          "final_response": { "role": "model", "parts": [{ "text": "replay finished" }] },
+          "intermediate_data": {
+            "tool_uses": [
+              { "name": "inspect-cfs-cpu-throttling", "args": {}, "id": "call-diagnose-1" },
+              { "name": "inspect-isr-status", "args": {}, "id": "call-diagnose-2" }
+            ],
+            "tool_responses": [
+              { "name": "inspect-cfs-cpu-throttling", "response": { "outcome": "success", "evidence": "verified" }, "id": "call-diagnose-1" },
+              { "name": "inspect-isr-status", "response": { "outcome": "success", "evidence": "verified" }, "id": "call-diagnose-2" }
+            ]
+          }
+        }
+      ]
+    }
+  ]
+}

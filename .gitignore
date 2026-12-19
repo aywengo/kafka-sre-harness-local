@@ -21,5 +21,6 @@ kubeconfig
 
 # The ontology checkout the drift job makes (see .github/workflows/ci.yml).
 /.ontology/
+.venv-agentevals/
 .DS_Store
 .idea/

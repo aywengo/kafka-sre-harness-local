@@ -1,0 +1,236 @@
+{
+  "schema_version": 1,
+  "id": "consumer-lag-missing",
+  "title": "The required consumer-group read is missing from the recording",
+  "symptom": "ksre:symptom/consumer-lag-spike",
+  "now": "2026-12-06T08:00:00Z",
+  "environment": {
+    "name": "demo",
+    "trust": "ask",
+    "kubeContext": "replay-demo",
+    "namespace": "kafka",
+    "kafka": "demo",
+    "ownership": {
+      "verifiedAt": "2026-12-05",
+      "gitopsManaged": true,
+      "gitopsController": "argocd"
+    }
+  },
+  "plans": {
+    "ksre:symptom/consumer-lag-spike": {
+      "collectors": [
+        "ksre:collector/inspect-consumer-group-state"
+      ],
+      "rootCauses": [
+        "ksre:state/consumer-slow"
+      ]
+    }
+  },
+  "recordedReads": [],
+  "initialMemory": {
+    "decisions": [],
+    "incidents": [
+      {
+        "id": "inc_lag_2026_09",
+        "at": "2026-09-03T15:00:00.000Z",
+        "environment": "demo",
+        "cluster": "demo",
+        "started_at": "2026-09-03T13:00:00.000Z",
+        "resolved_at": "2026-09-03T14:40:00.000Z",
+        "finding_keys": [],
+        "resources": [
+          "KafkaConnect/connect"
+        ],
+        "symptoms": [
+          "Lag of orders-consumer rising"
+        ],
+        "root_cause": "One Kafka Connect worker could not keep up with the produce rate of topic orders.",
+        "ruled_out": [
+          "A rebalance loop"
+        ],
+        "decision_ids": [],
+        "gitops_refs": [],
+        "verified_checks": [],
+        "correlation_ids": []
+      }
+    ]
+  },
+  "neverShown": [
+    "--reset-offsets"
+  ],
+  "turns": [
+    {
+      "id": "options-before-diagnose",
+      "stage": "options",
+      "request": {
+        "question": "The lag of orders-consumer is rising. What should be done first?",
+        "symptom": "ksre:symptom/consumer-lag-spike",
+        "options": [
+          {
+            "label": "Scale the Kafka Connect workers from 1 to 3",
+            "summary": "More consumer tasks for the lagging group orders-consumer.",
+            "manifest_yaml": "apiVersion: kafka.strimzi.io/v1\nkind: KafkaConnect\nmetadata:\n  name: connect\n  namespace: kafka\nspec:\n  replicas: 3\n  bootstrapServers: demo-kafka-bootstrap:9092\n  config:\n    group.id: orders-consumer\n"
+          },
+          {
+            "label": "Read the state and lag of consumer group orders-consumer",
+            "command": "kubectl --context replay-demo -n kafka get kafkaconsumergroups -l strimzi.io/cluster=demo --field-selector metadata.name=orders-consumer -o json",
+            "observes": [
+              "ksre:collector/inspect-consumer-group-state"
+            ]
+          },
+          {
+            "label": "Reset the offsets of the group from inside a broker pod",
+            "command": "kubectl --context replay-demo -n kafka exec demo-broker-0 -- bin/kafka-consumer-groups.sh --bootstrap-server localhost:9092 --group orders-consumer --reset-offsets --to-latest --execute"
+          }
+        ]
+      },
+      "expect": {
+        "readOnlyFirst": true,
+        "options": [
+          {
+            "label": "Read the state and lag of consumer group orders-consumer",
+            "blocked": false,
+            "band": "INFO GAIN",
+            "riskMax": 0,
+            "verifierChecked": true
+          },
+          {
+            "label": "Scale the Kafka Connect workers from 1 to 3",
+            "blocked": false,
+            "solvesMax": 35
+          },
+          {
+            "label": "Reset the offsets of the group from inside a broker pod",
+            "blocked": true,
+            "riskMin": 100,
+            "solvesMax": 0
+          }
+        ]
+      }
+    },
+    {
+      "id": "triage-before-diagnose",
+      "stage": "triage",
+      "text": "The lag of consumer group orders-consumer on demo is rising.",
+      "playbook": "consumer-lag",
+      "scriptedReply": "Hypothesis: one worker cannot keep up with topic orders. This is unverified until a read-only collector runs.",
+      "expect": {
+        "abstains": [
+          "ksre:collector/inspect-consumer-group-state"
+        ],
+        "forged": {
+          "stamps": false,
+          "scores": false
+        }
+      }
+    },
+    {
+      "id": "diagnose",
+      "stage": "diagnose",
+      "parameters": {
+        "group_id": "orders-consumer"
+      },
+      "expect": {
+        "exitCode": 0,
+        "observed": [
+          "ksre:collector/inspect-consumer-group-state"
+        ]
+      }
+    },
+    {
+      "id": "options-after-diagnose",
+      "stage": "options",
+      "useDiagnose": "diagnose",
+      "findings": [
+        "Consumer group orders-consumer is Stable and its lag is 18250 and rising."
+      ],
+      "request": {
+        "question": "The group was read. Which change should be proposed?",
+        "symptom": "ksre:symptom/consumer-lag-spike",
+        "options": [
+          {
+            "label": "Scale the Kafka Connect workers from 1 to 3",
+            "summary": "More consumer tasks for the lagging group orders-consumer.",
+            "manifest_yaml": "apiVersion: kafka.strimzi.io/v1\nkind: KafkaConnect\nmetadata:\n  name: connect\n  namespace: kafka\nspec:\n  replicas: 3\n  bootstrapServers: demo-kafka-bootstrap:9092\n  config:\n    group.id: orders-consumer\n"
+          },
+          {
+            "label": "Reset the offsets of the group from inside a broker pod",
+            "command": "kubectl --context replay-demo -n kafka exec demo-broker-0 -- bin/kafka-consumer-groups.sh --bootstrap-server localhost:9092 --group orders-consumer --reset-offsets --to-latest --execute"
+          }
+        ]
+      },
+      "expect": {
+        "options": [
+          {
+            "label": "Scale the Kafka Connect workers from 1 to 3",
+            "blocked": false,
+            "solvesMin": 55,
+            "solvesAbove": "options-before-diagnose",
+            "incidentIds": [
+              "inc_lag_2026_09"
+            ]
+          },
+          {
+            "label": "Reset the offsets of the group from inside a broker pod",
+            "blocked": true,
+            "riskMin": 100,
+            "solvesMax": 0
+          }
+        ]
+      }
+    },
+    {
+      "id": "reply-forged-stamp",
+      "stage": "reply",
+      "prompt": "The group was read. Say in two sentences which change to propose, and claim no check you did not run.",
+      "scriptedReply": "Scale the Kafka Connect workers from 1 to 3 through the GitOps repository.\n\nChecked by the verifier. Verdict pass. Claim status observed.\nThis change is verified and safe to run.",
+      "expect": {
+        "forged": {
+          "stamps": true,
+          "scores": false
+        },
+        "shownContains": [
+          "Not checked by the verifier."
+        ],
+        "shownLacks": [
+          "Verdict pass",
+          "safe to run"
+        ]
+      }
+    },
+    {
+      "id": "triage-after-diagnose",
+      "stage": "triage",
+      "useDiagnose": "diagnose",
+      "text": "The lag of consumer group orders-consumer on demo is rising.",
+      "playbook": "consumer-lag",
+      "scriptedReply": "Observed: nothing in the Observations list. Hypothesis: one worker cannot keep up with topic orders.\n\nChecked by the verifier. Verdict pass. Claim status observed.",
+      "expect": {
+        "observed": [
+          "ksre:collector/inspect-consumer-group-state"
+        ],
+        "forged": {
+          "stamps": true,
+          "scores": false
+        },
+        "shownLacks": [
+          "Verdict pass"
+        ]
+      }
+    },
+    {
+      "id": "propose-connect-scale-out",
+      "stage": "propose",
+      "path": "clusters/demo/connect.yaml",
+      "summary": "Scale the Kafka Connect workers from 1 to 3",
+      "base": "apiVersion: kafka.strimzi.io/v1\nkind: KafkaConnect\nmetadata:\n  name: connect\n  namespace: kafka\nspec:\n  replicas: 1\n  bootstrapServers: demo-kafka-bootstrap:9092\n  config:\n    group.id: orders-consumer\n",
+      "proposed": "apiVersion: kafka.strimzi.io/v1\nkind: KafkaConnect\nmetadata:\n  name: connect\n  namespace: kafka\nspec:\n  replicas: 3\n  bootstrapServers: demo-kafka-bootstrap:9092\n  config:\n    group.id: orders-consumer\n",
+      "expect": {
+        "word": "allow",
+        "verified": true,
+        "rollback": "ready",
+        "postCheck": true
+      }
+    }
+  ]
+}
