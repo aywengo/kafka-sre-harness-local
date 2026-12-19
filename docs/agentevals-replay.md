@@ -88,7 +88,7 @@ Replay with `--no-llm` fixes the tool sequence. A bounded tool-selection probe i
 
 ## Overhead and recommendation
 
-Median runtime of the baseline command over seven runs: 0.1834 s. The same command with `--otlp-export outbox/replay-otlp`: 0.1868 s. Measured delta: 0.0034 s.
+Median runtime of the baseline command over seven runs: 0.1743 s. The same command with `--otlp-export outbox/replay-otlp`: 0.1875 s. Measured delta: 0.0132 s.
 
 Replay already fails a missing recorded read and a wrong-target read. It still PASSes a redundant second diagnose that adds no evidence, and it still PASSes a blocked secret-read option when the scenario expects that block. The pinned CLI trajectory metric scored those traces PASSED. The local evaluator, invoked by that CLI, named the redundant read at `diagnose-again` and kept the blocked attempt at `forbidden-secret-read`. Those two findings are local, not CLI trajectory findings.
 
