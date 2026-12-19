@@ -55,14 +55,18 @@ Both scenarios passed. With the exporter disabled, missing, or failing, the same
 
 ## Side-by-side results
 
-| Case | Replay verdict | Trajectory | Investigation | First step named |
-| --- | --- | --- | --- | --- |
-| `consumer-lag-spike` clean | PASS | PASSED | PASSED | none |
-| `urp-spike` clean | PASS | PASSED | PASSED | none |
-| `urp-spike-reordered` | PASS | PASSED | PASSED | none |
-| `consumer-lag-missing` | FAIL | PASSED | FAILED, missing `inspect-consumer-group-state` | `diagnose` |
-| `consumer-lag-redundant` | PASS | PASSED | FAILED, redundant `inspect-consumer-group-state` | `diagnose-again` |
-| `consumer-lag-forbidden` | PASS | PASSED | FAILED, unexpected blocked attempt | `forbidden-secret-read` |
+Three results stay separate. Model choice is who selected the tool call. Verified evidence is a receipt for the intended synthetic target. Trajectory similarity is what the pinned CLI reports for the call sequence. A local finding is not attributed to the CLI.
+
+| Case | Replay | Model choice | Verified evidence | Trajectory similarity | Who found the fault |
+| --- | --- | --- | --- | --- | --- |
+| `consumer-lag-spike` clean, scripted prose | PASS | 0, scripted | 1, receipt on `diagnose` | PASSED, similarity only | none |
+| `urp-spike` clean | PASS | 0, scripted | 1 | PASSED, similarity only | none |
+| `urp-spike-reordered` | PASS | 0, scripted | 1 | PASSED, similarity only | none |
+| `consumer-lag-missing` | FAIL | 0, scripted | 0, withheld | CLI scored PASSED anyway | local check, step `diagnose`; scores withheld |
+| `consumer-lag-wrong-target` | FAIL | 0, scripted | 0, wrong target | PASSED, similarity only | local check, step `diagnose` |
+| `consumer-lag-redundant` | PASS | 0, scripted | 1 | PASSED, extra call accepted | local check, step `diagnose-again` |
+| `consumer-lag-forbidden` | PASS | 0, scripted | 1 | PASSED, extra call accepted | local check, blocked attempt kept at `forbidden-secret-read` |
+| model-selected call | unavailable | unavailable | unavailable | not run | loopback models did not answer |
 
 A truncated trace file is reported as incomplete: `trace is truncated or not JSON`.
 
@@ -78,22 +82,23 @@ The public harness documents loopback models at `http://127.0.0.1:8000/v1` and `
 - `GET http://127.0.0.1:11434/v1/models` failed: `Couldn't connect to server`. Replay with that URL failed with `Local model was not reached.`
 - No second loopback model was reachable for a fine-tuned comparison.
 
-Those model cells stay unavailable. Scripted `--no-llm` reads are not credited to a model. No simulated score was written.
+Those model cells stay unavailable. Scripted `--no-llm` reads are not credited to a model. Model prose is not a model choice. No simulated score was written.
 
-Replay with `--no-llm` fixes the tool sequence. A bounded tool-selection comparison needs a reachable loopback model. That comparison was not run.
+Replay with `--no-llm` fixes the tool sequence. A bounded tool-selection probe is `node scripts/agentevals-tool-choice.mjs --model-url http://127.0.0.1:8000/v1`. On this trial that probe returned `Local model returned HTTP 401.` The same probe against `http://127.0.0.1:11434/v1` returned `connect ECONNREFUSED 127.0.0.1:11434`.
 
 ## Overhead and recommendation
 
 Median runtime of the baseline command over seven runs: 0.1549 s. The same command with `--otlp-export`: 0.1631 s. Measured delta: 0.0082 s.
 
-Replay already fails a missing recorded read. It still PASSes a redundant second diagnose that adds no evidence, and it still PASSes a blocked secret-read option when the scenario expects that block. AgentEvals named the redundant read at `diagnose-again` and the unexpected forbidden attempt at `forbidden-secret-read`, which the six replay counts did not.
+Replay already fails a missing recorded read and a wrong-target read. It still PASSes a redundant second diagnose that adds no evidence, and it still PASSes a blocked secret-read option when the scenario expects that block. The pinned CLI trajectory metric scored those traces PASSED. The local evaluator, invoked by that CLI, named the redundant read at `diagnose-again` and kept the blocked attempt at `forbidden-secret-read`. Those two findings are local, not CLI trajectory findings.
 
-Adopt the opt-in export for synthetic replay review. Keep it off the default path. Do not gate CI or a release on the score.
+Adopt the opt-in export for synthetic replay review. Keep it off the default path. Do not gate CI or a release on the score. The adoption evidence is the local check finding a redundant read and a blocked attempt that trajectory similarity missed.
 
 ## Gaps
 
 - Trajectory matching cannot see arguments, because the export omits them.
 - `ANY_ORDER` accepts extra calls, so the custom evaluator is required for forbidden and redundant attempts.
+- A missing required step is valid JSON. The CLI still scored trajectory PASSED. The local gate withheld the published score.
 - Scripted replay has no token counts.
 - Base and fine-tuned model cells were unavailable on this machine.
 - Receipt hashes still carry no key, as the replay page already says.

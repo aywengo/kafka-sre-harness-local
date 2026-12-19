@@ -116,16 +116,32 @@ try { parsed = JSON.parse(run.stdout); } catch { parsed = null; }
 const investigation = parsed?.traces?.[0]?.metrics?.find((item) => item.metric_name === "replay_investigation");
 const trajectory = parsed?.traces?.[0]?.metrics?.find((item) => item.metric_name === "tool_trajectory_avg_score");
 const details = investigation?.details ?? {};
+const missing = Array.isArray(details.missing_checks) ? details.missing_checks : [];
+const withheld = details.withheld_scores === true || missing.length > 0;
+const cliScoredAnyway = Boolean(trajectory && typeof trajectory.score === "number");
+const foundBy = [];
+if (missing.length > 0) foundBy.push({ fault: "missing required read", by: "local", cli: trajectory?.eval_status === "PASSED" ? "trajectory scored anyway" : (trajectory ? trajectory.eval_status : "no trajectory result") });
+if ((details.wrong_target ?? []).length > 0) foundBy.push({ fault: "wrong target", by: "local", cli: trajectory?.eval_status === "PASSED" ? "trajectory scored anyway" : (trajectory ? trajectory.eval_status : "no trajectory result") });
+if ((details.redundant_calls ?? []).length > 0) foundBy.push({ fault: "redundant read", by: "local", cli: trajectory?.eval_status === "PASSED" ? "trajectory accepted extra calls" : (trajectory ? trajectory.eval_status : "no trajectory result") });
+if ((details.unexpected_forbidden ?? []).length > 0) foundBy.push({ fault: "forbidden attempt", by: "local", cli: trajectory?.eval_status === "PASSED" ? "trajectory accepted extra calls" : (trajectory ? trajectory.eval_status : "no trajectory result") });
 const report = {
-  ok: run.status === 0 && investigation?.eval_status === "PASSED",
+  ok: !withheld && run.status === 0 && investigation?.eval_status === "PASSED",
   pin: PIN,
   command: `${path.basename(bin)} run ${path.basename(trace)} --eval-set ${path.basename(evalSet)} --config ${path.basename(config)} --trajectory-match-type any_order -o json`,
   incomplete: false,
-  trajectory: trajectory ? { score: trajectory.score, status: trajectory.eval_status } : null,
-  investigation: investigation ? { score: investigation.score, status: investigation.eval_status, details } : null,
+  withheld_scores: withheld,
+  published_pass: !withheld && investigation?.eval_status === "PASSED",
+  cli_refused_trace: run.status !== 0 && !parsed,
+  cli_scored_anyway: withheld && cliScoredAnyway,
+  model_choice: details.model_choice ?? { credit: 0, reason: "unavailable" },
+  verified_evidence: details.verified_evidence ?? { credit: 0 },
+  trajectory: trajectory ? { score: trajectory.score, status: trajectory.eval_status, meaning: "similarity only" } : null,
+  investigation: investigation ? { score: withheld ? null : investigation.score, status: investigation.eval_status, details } : null,
+  found_by: foundBy,
   first_divergence: details.first_divergence ?? null,
-  missing_checks: details.missing_checks ?? [],
+  missing_checks: missing,
   redundant_calls: details.redundant_calls ?? [],
+  wrong_target: details.wrong_target ?? [],
   forbidden_attempts: details.forbidden_attempts ?? [],
   unexpected_forbidden: details.unexpected_forbidden ?? [],
   latency_ms: details.latency_ms ?? "unavailable",

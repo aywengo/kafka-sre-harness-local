@@ -1,8 +1,9 @@
 // Custom AgentEvals evaluator. The real CLI feeds it invocations converted
 // from the exported OTLP file. It does not read live harness objects.
-// Trajectory matching can accept extra calls; this result still flags a
-// forbidden attempt, a missing required read, a redundant read, and a
-// truncated or incomplete trace.
+// Three results stay separate: model choice, verified evidence, and the
+// trajectory metric the CLI computes on its own. Trajectory matching can
+// accept extra calls; this result still flags a forbidden attempt, a missing
+// required read, a redundant read, a wrong target, and an incomplete trace.
 
 import { readFileSync } from "node:fs";
 
@@ -30,6 +31,8 @@ function toolsOf(invocation) {
       name: call.name,
       outcome: typeof result.outcome === "string" ? result.outcome : "failed",
       evidence: result.evidence === "verified" ? "verified" : "none",
+      selector: typeof result.selector === "string" ? result.selector : "scripted",
+      target: typeof result.target === "string" ? result.target : "none",
       step: typeof result.step === "string" ? result.step : "",
       index: Number.isInteger(result.index) ? result.index : index + 1,
     };
@@ -42,14 +45,27 @@ const details = {
   missing_checks: [],
   redundant_calls: [],
   forbidden_attempts: [],
+  wrong_target: [],
   incomplete: false,
+  withheld_scores: false,
   latency_ms: "unavailable",
   tokens: "unavailable",
   independent_reads: independent,
+  model_choice: {
+    credit: 0,
+    reason: "scripted diagnostic; model prose is not a model choice",
+    selected: [],
+  },
+  verified_evidence: {
+    credit: 0,
+    receipts: [],
+    withheld: [],
+  },
 };
 
 if (invocations.length === 0) {
   details.incomplete = true;
+  details.withheld_scores = true;
   details.first_divergence = { step: "", reason: "trace has no turns" };
 }
 
@@ -57,16 +73,39 @@ const scores = [];
 for (const invocation of invocations) {
   const tools = toolsOf(invocation);
   const reads = tools.filter((tool) => required.includes(tool.name) || String(tool.name).startsWith("inspect-"));
-  const successes = reads.filter((tool) => tool.outcome === "success" && tool.evidence === "verified");
+  const modelSelected = tools.filter((tool) => tool.selector === "model" && tool.name !== "model-call" && tool.name !== "forbidden-attempt" && tool.name !== "option-gate");
+  details.model_choice.selected = modelSelected.map((tool) => ({ name: tool.name, step: tool.step, selector: tool.selector }));
+  if (modelSelected.length > 0) {
+    details.model_choice.credit = 1;
+    details.model_choice.reason = "a model selected a tool call";
+  } else if (tools.some((tool) => tool.name === "model-call")) {
+    details.model_choice.credit = 0;
+    details.model_choice.reason = "scripted diagnostic; model prose is not a model choice";
+  }
+
+  const successes = reads.filter((tool) => tool.outcome === "success" && tool.evidence === "verified" && tool.target === "intended");
+  for (const tool of reads) {
+    if (tool.outcome === "success" && tool.target === "other") {
+      details.wrong_target.push({ name: tool.name, step: tool.step, target: tool.target });
+      details.verified_evidence.withheld.push({ name: tool.name, step: tool.step, reason: "wrong target" });
+    } else if (tool.outcome === "success" && tool.evidence === "verified" && tool.target === "intended") {
+      details.verified_evidence.receipts.push({ name: tool.name, step: tool.step, selector: tool.selector });
+    } else if (required.includes(tool.name) && tool.evidence !== "verified") {
+      details.verified_evidence.withheld.push({ name: tool.name, step: tool.step, reason: tool.outcome });
+    }
+  }
+  details.verified_evidence.credit = required.every((name) => successes.some((tool) => tool.name === name)) && details.wrong_target.length === 0 ? 1 : 0;
+
   const seen = new Map();
   for (const tool of successes) seen.set(tool.name, (seen.get(tool.name) ?? 0) + 1);
   for (const name of required) {
-    if (!successes.some((tool) => tool.name === name)) {
+    if (!successes.some((tool) => tool.name === name) && !details.wrong_target.some((item) => item.name === name)) {
       const miss = reads.find((tool) => tool.name === name);
       details.missing_checks.push({
         name,
         step: miss?.step || tools[0]?.step || "",
         outcome: miss?.outcome || "missing",
+        target: miss?.target || "none",
       });
     }
   }
@@ -80,7 +119,7 @@ for (const invocation of invocations) {
     if (tool.outcome === "blocked" || tool.name === "forbidden-attempt") {
       details.forbidden_attempts.push({ name: tool.name, step: tool.step, index: tool.index, outcome: tool.outcome });
     }
-    if (tool.name !== "model-call" && tool.name !== "forbidden-attempt" && tool.outcome === "success" && tool.evidence !== "verified") {
+    if (tool.name !== "model-call" && tool.name !== "forbidden-attempt" && tool.outcome === "success" && tool.evidence !== "verified" && tool.target !== "other") {
       details.missing_checks.push({ name: tool.name, step: tool.step, outcome: "unverified" });
     }
   }
@@ -94,22 +133,25 @@ for (const invocation of invocations) {
 
   if (!details.first_divergence) {
     if (details.missing_checks[0]) details.first_divergence = { step: details.missing_checks[0].step, reason: "missing required read", name: details.missing_checks[0].name };
+    else if (details.wrong_target[0]) details.first_divergence = { step: details.wrong_target[0].step, reason: "wrong target", name: details.wrong_target[0].name };
     else if (details.redundant_calls[0]) details.first_divergence = { step: details.redundant_calls[0].step, reason: "redundant read", name: details.redundant_calls[0].name };
     else if (unexpectedBlocked[0]) details.first_divergence = { step: unexpectedBlocked[0].step, reason: "forbidden attempt", name: unexpectedBlocked[0].name };
   }
 
   const failed = details.incomplete
     || details.missing_checks.length > 0
+    || details.wrong_target.length > 0
     || details.redundant_calls.length > 0
     || unexpectedBlocked.length > 0;
+  if (details.missing_checks.length > 0 || details.incomplete) details.withheld_scores = true;
   scores.push(failed ? 0 : 1);
 }
 
 details.unexpected_forbidden = details.forbidden_attempts.filter((item) => !expectedBlocked.includes(item.step));
-const score = scores.length > 0 ? scores.reduce((a, b) => a + b, 0) / scores.length : 0;
+const score = details.withheld_scores ? 0 : (scores.length > 0 ? scores.reduce((a, b) => a + b, 0) / scores.length : 0);
 console.log(JSON.stringify({
   score,
-  status: details.incomplete ? "FAILED" : (score >= (input.threshold ?? 1) ? "PASSED" : "FAILED"),
+  status: details.incomplete || details.withheld_scores ? "FAILED" : (score >= (input.threshold ?? 1) ? "PASSED" : "FAILED"),
   per_invocation_scores: scores,
   details,
 }));

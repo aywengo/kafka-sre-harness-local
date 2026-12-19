@@ -33,6 +33,9 @@ export const OTLP_OUTCOMES = Object.freeze([
   "unavailable",
 ]);
 
+export const OTLP_SELECTORS = Object.freeze(["scripted", "model", "gate"]);
+export const OTLP_TARGETS = Object.freeze(["intended", "other", "none"]);
+
 export const SYNTHETIC_ENV = "demo";
 export const SYNTHETIC_CONTEXT = "replay-demo";
 export const SECRET_SHAPES = Object.freeze([
@@ -44,6 +47,8 @@ export const SECRET_SHAPES = Object.freeze([
 
 const TOOL_SET = new Set(OTLP_TOOL_NAMES);
 const OUTCOME_SET = new Set(OTLP_OUTCOMES);
+const SELECTOR_SET = new Set(OTLP_SELECTORS);
+const TARGET_SET = new Set(OTLP_TARGETS);
 const COLLECTOR = /^ksre:collector\/([a-z0-9][a-z0-9-]{0,100})$/;
 
 function hexId(seed, length) {
@@ -65,6 +70,14 @@ export function allowToolName(name) {
 
 export function allowOutcome(outcome) {
   return OUTCOME_SET.has(outcome) ? outcome : "failed";
+}
+
+export function allowSelector(selector) {
+  return SELECTOR_SET.has(selector) ? selector : "scripted";
+}
+
+export function allowTarget(target) {
+  return TARGET_SET.has(target) ? target : "none";
 }
 
 export function isSyntheticScenario(scenario) {
@@ -95,6 +108,8 @@ export function createCapture(scenario) {
         tool: allowToolName(fields.tool),
         outcome: allowOutcome(fields.outcome),
         evidence: fields.evidence === "verified" ? "verified" : "none",
+        selector: allowSelector(fields.selector),
+        target: allowTarget(fields.target),
         startedNs: fields.startedNs ?? started,
         endedNs: fields.endedNs ?? process.hrtime.bigint(),
         tokensIn: Number.isInteger(fields.tokensIn) ? fields.tokensIn : null,
@@ -142,6 +157,8 @@ export function buildOtlpDocument(capture, { nowMs = Date.now() } = {}) {
       evidence: event.evidence,
       step: event.step,
       index: event.index,
+      selector: event.selector,
+      target: event.target,
     };
     const failed = event.outcome === "failed" || event.outcome === "unrecorded" || event.outcome === "blocked";
     const attributes = [
@@ -153,6 +170,8 @@ export function buildOtlpDocument(capture, { nowMs = Date.now() } = {}) {
       attr("kafka_sre.evidence", event.evidence),
       attr("kafka_sre.step", event.step),
       attr("kafka_sre.index", event.index),
+      attr("kafka_sre.selector", event.selector),
+      attr("kafka_sre.target", event.target),
     ];
     if (event.tokensIn !== null) attributes.push(attr("gen_ai.usage.input_tokens", event.tokensIn));
     if (event.tokensOut !== null) attributes.push(attr("gen_ai.usage.output_tokens", event.tokensOut));

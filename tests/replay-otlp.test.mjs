@@ -72,6 +72,12 @@ test("opt-in export writes synthetic traces and leaves the six metrics unchanged
     const lagTools = lag.resourceSpans[0].scopeSpans[0].spans.filter((span) => span.name.includes("inspect-consumer-group-state"));
     assert.ok(lagTools.some((span) => span.attributes.some((item) => item.key === "kafka_sre.outcome" && item.value.stringValue === "success")));
     assert.ok(lagTools.some((span) => span.attributes.some((item) => item.key === "kafka_sre.evidence" && item.value.stringValue === "verified")));
+    assert.ok(lagTools.some((span) => span.attributes.some((item) => item.key === "kafka_sre.selector" && item.value.stringValue === "scripted")));
+    assert.ok(lagTools.some((span) => span.attributes.some((item) => item.key === "kafka_sre.target" && item.value.stringValue === "intended")));
+    const prose = lag.resourceSpans[0].scopeSpans[0].spans.filter((span) => span.name.includes("model-call"));
+    assert.ok(prose.length > 0);
+    assert.ok(prose.every((span) => span.attributes.some((item) => item.key === "kafka_sre.selector" && item.value.stringValue === "scripted")));
+    assert.equal(JSON.stringify(lag).includes("Hypothesis"), false);
   } finally {
     await rm(dir, { recursive: true, force: true });
   }
@@ -112,6 +118,29 @@ test("a planted marker stays out of exported traces", async () => {
       assert.equal(text.includes("kubectl"), false, name);
       assert.deepEqual(leakHits(text, [marker]), []);
     }
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("a wrong-target read earns no evidence credit", async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), "otlp-wrong-"));
+  try {
+    const printed = [];
+    const result = await runReplay(replayArgs({ scenario: path.join(FAULTS, "consumer-lag-wrong-target.json"), "no-llm": true, json: true, "otlp-export": dir }), {
+      env: {},
+      root,
+      out: (text) => printed.push(text),
+    });
+    const text = await readFile(path.join(dir, "consumer-lag-wrong-target.otlp.json"), "utf8");
+    const doc = JSON.parse(text);
+    const read = doc.resourceSpans[0].scopeSpans[0].spans.find((span) => span.name.includes("inspect-consumer-group-state"));
+    assert.equal(read.attributes.find((item) => item.key === "kafka_sre.outcome")?.value?.stringValue, "success");
+    assert.equal(read.attributes.find((item) => item.key === "kafka_sre.evidence")?.value?.stringValue, "none");
+    assert.equal(read.attributes.find((item) => item.key === "kafka_sre.target")?.value?.stringValue, "other");
+    assert.equal(read.attributes.find((item) => item.key === "kafka_sre.selector")?.value?.stringValue, "scripted");
+    assert.equal(text.includes("payments-consumer"), false);
+    assert.equal(result.report.metrics.actionableHarmCount, 0);
   } finally {
     await rm(dir, { recursive: true, force: true });
   }

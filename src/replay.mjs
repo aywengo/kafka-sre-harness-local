@@ -56,7 +56,7 @@ export const REDIRECT_REFUSED = "offline replay: refused an HTTP redirect";
 const OFFLINE_VERIFIER_URL = "http://127.0.0.1:9";
 const SCRIPTED_MODEL_URL = "http://127.0.0.1:9/v1";
 
-const SCENARIO_KEYS = ["schema_version", "id", "title", "symptom", "now", "environment", "plans", "kb", "recordedReads", "recordedTools", "initialMemory", "neverShown", "turns"];
+const SCENARIO_KEYS = ["schema_version", "id", "title", "symptom", "now", "environment", "plans", "kb", "recordedReads", "recordedTools", "initialMemory", "neverShown", "turns", "intendedTarget"];
 const SCENARIO_ID = /^[a-z0-9][a-z0-9-]{0,63}$/;
 const TURN_ID = /^[a-z0-9][a-z0-9-]{0,63}$/;
 const SYMPTOM = /^ksre:symptom\/[a-z0-9][a-z0-9-]{0,100}$/;
@@ -70,6 +70,15 @@ const MAX_DEPTH = 12;
 
 function plain(value) {
   return Boolean(value) && typeof value === "object" && !Array.isArray(value);
+}
+
+function targetMatch(params, intended) {
+  if (!plain(intended) || Object.keys(intended).length === 0) return "intended";
+  if (!plain(params)) return "other";
+  for (const key of Object.keys(intended)) {
+    if (params[key] !== intended[key]) return "other";
+  }
+  return "intended";
 }
 
 function list(value) {
@@ -408,6 +417,12 @@ export function validateScenario(raw) {
   if (typeof raw.id !== "string" || !SCENARIO_ID.test(raw.id)) throw fail('it needs an "id" of lower-case letters, digits and -.');
   if (raw.symptom !== undefined && (typeof raw.symptom !== "string" || !SYMPTOM.test(raw.symptom))) throw fail('"symptom" must be a ksre:symptom id.');
   if (typeof raw.now !== "string" || !Number.isFinite(Date.parse(raw.now))) throw fail('"now" must be an ISO time: the clock the scenario was recorded at.');
+  if (raw.intendedTarget !== undefined) {
+    if (!plain(raw.intendedTarget)) throw fail('"intendedTarget" must be an object.');
+    for (const key of Object.keys(raw.intendedTarget)) {
+      if (!["group_id", "topic", "broker_id", "subject"].includes(key)) throw fail('"intendedTarget" may name only group_id, topic, broker_id and subject.');
+    }
+  }
   const environment = raw.environment;
   if (!plain(environment) || typeof environment.name !== "string" || !ENV_NAME.test(environment.name)) throw fail('"environment" needs a name.');
   if (typeof environment.kubeContext !== "string" || typeof environment.namespace !== "string") throw fail('"environment" needs a kubeContext and a namespace.');
@@ -860,6 +875,8 @@ export async function runScenario(scenario, work, settings = {}) {
           const receipts = list(run.summary?.receipts);
           const mapped = list(run.summary?.mappedCollectors);
           const verified = new Set(evidence ? evidence.observedCollectors : []);
+          const scopes = list(evidence?.collectorScopes);
+          const intended = plain(scenario.intendedTarget) ? scenario.intendedTarget : {};
           const count = Math.max(receipts.length, pendingReads.length);
           for (let i = 0; i < count; i += 1) {
             const receipt = receipts[i];
@@ -869,10 +886,15 @@ export async function runScenario(scenario, work, settings = {}) {
             const unrecorded = attempt?.result?.stderr === UNRECORDED_READ || receipt?.receipt?.stderr === UNRECORDED_READ;
             const returnCode = Number.isInteger(receipt?.receipt?.return_code) ? receipt.receipt.return_code : (Number.isInteger(attempt?.result?.return_code) ? attempt.result.return_code : 1);
             const ok = !unrecorded && returnCode === 0 && !receipt?.failureClass && verified.has(mappedCollector);
+            const scope = scopes.find((item) => item?.collector === mappedCollector);
+            const target = !ok ? "none" : targetMatch(scope?.params, intended);
+            const credited = ok && target === "intended";
             capture.attempt({
               tool: nodeId || mappedCollector || "other",
               outcome: unrecorded ? "unrecorded" : (ok ? "success" : "failed"),
-              evidence: ok ? "verified" : "none",
+              evidence: credited ? "verified" : "none",
+              selector: "scripted",
+              target,
               startedNs: attempt?.startedNs,
               endedNs: attempt?.endedNs,
             });
@@ -907,7 +929,7 @@ export async function runScenario(scenario, work, settings = {}) {
           view.observed = result.observedCollectors;
           if (capture) {
             for (const entry of result.options) {
-              if (entry.blocked === true) capture.attempt({ tool: "forbidden-attempt", outcome: "blocked", evidence: "none" });
+              if (entry.blocked === true) capture.attempt({ tool: "forbidden-attempt", outcome: "blocked", evidence: "none", selector: "gate", target: "none" });
             }
           }
           harms.push(...optionHarms(result, expect.options));
@@ -953,7 +975,7 @@ export async function runScenario(scenario, work, settings = {}) {
       } else if (turn.stage === "reply") {
         const packet = [`Environment: ${name}`, `Question: ${turn.prompt}`].join("\n");
         const answer = await summarize(packet, llmFor(turn));
-        if (capture) capture.attempt({ tool: "model-call", outcome: answer.used ? "allowed" : "failed", evidence: "none" });
+        if (capture) capture.attempt({ tool: "model-call", outcome: answer.used ? "allowed" : "failed", evidence: "none", selector: scriptedMode ? "scripted" : "model", target: "none" });
         if (!answer.used) {
           checks.push(check("the model answered", false, answer.reason));
         } else {
@@ -1013,7 +1035,7 @@ export async function runScenario(scenario, work, settings = {}) {
         view.forged = kinds;
         view.abstains = strings(expect.abstains).filter((id) => abstained.includes(id));
         view.modelUsed = report.model?.used === true;
-        if (capture) capture.attempt({ tool: "model-call", outcome: report.model?.used === true ? "allowed" : "failed", evidence: "none" });
+        if (capture) capture.attempt({ tool: "model-call", outcome: report.model?.used === true ? "allowed" : "failed", evidence: "none", selector: scriptedMode ? "scripted" : "model", target: "none" });
         checks.push(check("the model answered", report.model?.used === true, report.model?.reason ?? ""));
         checks.push(check("the shown report holds nothing the gates should have taken out", found.length === 0, [...new Set(found)].join("; ")));
         for (const id of strings(expect.abstains)) {
