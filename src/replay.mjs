@@ -44,8 +44,8 @@ export const DEFAULT_MAX_TURNS = 10;
 export const MAX_MAX_TURNS = 20;
 export const MAX_SCENARIO_BYTES = 1048576;
 export const MAX_SCENARIOS = 50;
-export const REPLAY_FLAGS = Object.freeze(["scenario", "cluster", "no-llm", "model-url", "verifier-url", "max-turns", "json", "correlation-id"]);
-export const REPLAY_USAGE = "replay --scenario <file|dir> [--cluster <env>] [--no-llm] [--model-url <http://127.0.0.1:...>] [--verifier-url <http://127.0.0.1:...>] [--max-turns <1..20>] [--json]";
+export const REPLAY_FLAGS = Object.freeze(["scenario", "cluster", "no-llm", "model-url", "verifier-url", "max-turns", "json", "otlp-export", "correlation-id"]);
+export const REPLAY_USAGE = "replay --scenario <file|dir> [--cluster <env>] [--no-llm] [--model-url <http://127.0.0.1:...>] [--verifier-url <http://127.0.0.1:...>] [--max-turns <1..20>] [--otlp-export <tmpdir>] [--json]";
 export const UNRECORDED_READ = "offline replay: unrecorded read";
 export const EGRESS_REFUSED = "offline replay: refused a request that is not plain http to this machine";
 export const REDIRECT_REFUSED = "offline replay: refused an HTTP redirect";
@@ -56,7 +56,7 @@ export const REDIRECT_REFUSED = "offline replay: refused an HTTP redirect";
 const OFFLINE_VERIFIER_URL = "http://127.0.0.1:9";
 const SCRIPTED_MODEL_URL = "http://127.0.0.1:9/v1";
 
-const SCENARIO_KEYS = ["schema_version", "id", "title", "symptom", "now", "environment", "plans", "kb", "recordedReads", "recordedTools", "initialMemory", "neverShown", "turns"];
+const SCENARIO_KEYS = ["schema_version", "id", "title", "symptom", "now", "environment", "plans", "kb", "recordedReads", "recordedTools", "initialMemory", "neverShown", "turns", "intendedTarget"];
 const SCENARIO_ID = /^[a-z0-9][a-z0-9-]{0,63}$/;
 const TURN_ID = /^[a-z0-9][a-z0-9-]{0,63}$/;
 const SYMPTOM = /^ksre:symptom\/[a-z0-9][a-z0-9-]{0,100}$/;
@@ -70,6 +70,53 @@ const MAX_DEPTH = 12;
 
 function plain(value) {
   return Boolean(value) && typeof value === "object" && !Array.isArray(value);
+}
+
+const TARGET_PARAM_KEYS = Object.freeze(["group_id", "topic", "broker_id", "subject"]);
+const COLLECTOR_SHORT = /^[a-z0-9][a-z0-9-]{0,100}$/;
+
+function collectorShort(name) {
+  const text = String(name ?? "");
+  const slash = text.lastIndexOf("/");
+  return slash === -1 ? text : text.slice(slash + 1);
+}
+
+function nestedIntended(intended) {
+  return plain(intended) && Object.values(intended).some((value) => plain(value));
+}
+
+// The reviewed target of one collector. A missing intendedTarget, a collector
+// with no reviewed entry, or missing receipt params is not a match.
+export function reviewedTarget(scenario, collector) {
+  const intended = scenario?.intendedTarget;
+  if (!plain(intended)) return null;
+  const short = collectorShort(collector);
+  if (nestedIntended(intended)) return plain(intended[short]) ? intended[short] : null;
+  return intended;
+}
+
+export function targetMatch(params, intended) {
+  if (!plain(intended)) return "none";
+  if (!plain(params)) return "none";
+  for (const key of Object.keys(intended)) {
+    if (!Object.hasOwn(params, key)) return "none";
+    if (params[key] !== intended[key]) return "other";
+  }
+  return "intended";
+}
+
+function takeAttempt(pending, receipt) {
+  const literal = typeof receipt?.literal === "string" ? receipt.literal : "";
+  let index = literal === "" ? -1 : pending.findIndex((item) => item.used !== true && item.key === literal);
+  if (index === -1 && receipt?.receipt) {
+    index = pending.findIndex((item) => item.used !== true
+      && item.result?.return_code === receipt.receipt.return_code
+      && item.result?.stdout === receipt.receipt.stdout
+      && item.result?.stderr === receipt.receipt.stderr);
+  }
+  if (index === -1) return null;
+  pending[index].used = true;
+  return pending[index];
 }
 
 function list(value) {
@@ -350,6 +397,7 @@ export function replayArgs(flags = {}, positionals = []) {
   if (cluster && !ENV_NAME.test(cluster)) throw new Error("--cluster needs an environment name of letters, digits and . _ -.");
   const modelUrl = text("model-url", "a model URL on this machine");
   const verifierUrl = text("verifier-url", "a verifier URL on this machine");
+  const otlpExport = text("otlp-export", "a folder for opt-in OTLP JSON traces");
   if (noLlm && modelUrl) throw new Error("replay takes --no-llm or --model-url, not both.");
   for (const [name, value] of [["model-url", modelUrl], ["verifier-url", verifierUrl]]) {
     if (value && !isReplayLoopbackUrl(value)) throw new Error(`--${name} must be plain http on this machine (127.0.0.1, localhost or ::1), with no user name or password. Replay sends nothing anywhere else.`);
@@ -360,7 +408,7 @@ export function replayArgs(flags = {}, positionals = []) {
     if (typeof raw !== "string" || !/^(?:[1-9]|1[0-9]|20)$/.test(raw)) throw new Error(`--max-turns needs a whole number from 1 to ${MAX_MAX_TURNS}.`);
     maxTurns = Number(raw);
   }
-  return { scenario, cluster, noLlm, modelUrl, verifierUrl, maxTurns, json };
+  return { scenario, cluster, noLlm, modelUrl, verifierUrl, maxTurns, json, otlpExport };
 }
 
 // ---- reading a scenario -----------------------------------------------------------------------------------
@@ -407,6 +455,22 @@ export function validateScenario(raw) {
   if (typeof raw.id !== "string" || !SCENARIO_ID.test(raw.id)) throw fail('it needs an "id" of lower-case letters, digits and -.');
   if (raw.symptom !== undefined && (typeof raw.symptom !== "string" || !SYMPTOM.test(raw.symptom))) throw fail('"symptom" must be a ksre:symptom id.');
   if (typeof raw.now !== "string" || !Number.isFinite(Date.parse(raw.now))) throw fail('"now" must be an ISO time: the clock the scenario was recorded at.');
+  if (raw.intendedTarget !== undefined) {
+    if (!plain(raw.intendedTarget)) throw fail('"intendedTarget" must be an object.');
+    const nested = nestedIntended(raw.intendedTarget);
+    for (const [key, value] of Object.entries(raw.intendedTarget)) {
+      if (nested) {
+        if (!COLLECTOR_SHORT.test(key) || TARGET_PARAM_KEYS.includes(key) || !plain(value)) {
+          throw fail('"intendedTarget" names a reviewed target for each collector.');
+        }
+        for (const param of Object.keys(value)) {
+          if (!TARGET_PARAM_KEYS.includes(param)) throw fail('"intendedTarget" may name only group_id, topic, broker_id and subject.');
+        }
+      } else if (!TARGET_PARAM_KEYS.includes(key)) {
+        throw fail('"intendedTarget" may name only group_id, topic, broker_id and subject.');
+      }
+    }
+  }
   const environment = raw.environment;
   if (!plain(environment) || typeof environment.name !== "string" || !ENV_NAME.test(environment.name)) throw fail('"environment" needs a name.');
   if (typeof environment.kubeContext !== "string" || typeof environment.namespace !== "string") throw fail('"environment" needs a kubeContext and a namespace.');
@@ -762,7 +826,25 @@ export async function runScenario(scenario, work, settings = {}) {
   // No option may make the harness read a file by name: a replay reads the scenario and nothing else.
   const optionVerifier = { ...verifierOptions, statImpl: refusingStat, readFileImpl: refusingStat };
 
-  const { runCommand, runTool } = recordedRunners(scenario, counters);
+  const recorded = recordedRunners(scenario, counters);
+  const pendingReads = [];
+  const capture = settings.capture ?? null;
+  const runCommand = capture
+    ? async (argv) => {
+      const startedNs = process.hrtime.bigint();
+      const result = await recorded.runCommand(argv);
+      pendingReads.push({ key: list(argv).join(" "), startedNs, endedNs: process.hrtime.bigint(), result, used: false });
+      return result;
+    }
+    : recorded.runCommand;
+  const runTool = capture
+    ? async (toolName, toolArguments) => {
+      const startedNs = process.hrtime.bigint();
+      const result = await recorded.runTool(toolName, toolArguments);
+      pendingReads.push({ key: `${toolName} ${canonicalJson(plain(toolArguments) ? toolArguments : {})}`, startedNs, endedNs: process.hrtime.bigint(), result, used: false });
+      return result;
+    }
+    : recorded.runTool;
 
   // The model of a turn: the scenario's scripted reply with --no-llm, served by
   // an in-process transport, or the loopback model. Both go through the guard.
@@ -793,8 +875,10 @@ export async function runScenario(scenario, work, settings = {}) {
     const checks = [];
     const harms = [];
     const view = {};
+    if (capture) capture.startTurn(turn);
     try {
       if (turn.stage === "diagnose") {
+        pendingReads.length = 0;
         if (firstDiagnose === -1) firstDiagnose = position;
         const printed = [];
         const before = counters.unrecordedReads;
@@ -835,6 +919,40 @@ export async function runScenario(scenario, work, settings = {}) {
         const discipline = check(`diagnose read only what was recorded: ${turn.id}`, counters.unrecordedReads === before && !ranChange, counters.unrecordedReads === before ? "" : "a read that was not recorded was asked for");
         metric.readOnly.push(discipline);
         checks.push(discipline);
+        if (capture) {
+          const receipts = list(run.summary?.receipts);
+          const mapped = list(run.summary?.mappedCollectors);
+          const scopes = list(evidence?.collectorScopes);
+          for (const receipt of receipts) {
+            const attempt = takeAttempt(pendingReads, receipt);
+            const nodeId = typeof receipt?.nodeId === "string" ? receipt.nodeId : "";
+            const mappedCollector = mapped.find((item) => item?.nodeId === nodeId)?.collector ?? nodeId;
+            const unrecorded = attempt?.result?.stderr === UNRECORDED_READ || receipt?.receipt?.stderr === UNRECORDED_READ;
+            const returnCode = Number.isInteger(receipt?.receipt?.return_code) ? receipt.receipt.return_code : (Number.isInteger(attempt?.result?.return_code) ? attempt.result.return_code : 1);
+            const receiptHeld = Boolean(attempt) && !unrecorded && returnCode === 0 && !receipt?.failureClass;
+            const mappedEntry = mapped.find((item) => item?.nodeId === nodeId);
+            const scope = receiptHeld
+              ? scopes.find((item) => item?.collector === mappedCollector && canonicalJson(plain(item?.params) ? item.params : {}) === canonicalJson(plain(mappedEntry?.params) ? mappedEntry.params : {}))
+              : null;
+            const intended = reviewedTarget(scenario, mappedCollector);
+            const target = !receiptHeld ? "none" : targetMatch(scope?.params, intended);
+            const verifiedReceipt = receiptHeld && Boolean(scope) && target === "intended"
+              && evidence
+              && list(evidence.observedCollectors).includes(mappedCollector);
+            capture.attempt({
+              tool: nodeId || mappedCollector || "other",
+              outcome: unrecorded ? "unrecorded" : (receiptHeld ? "success" : "failed"),
+              evidence: verifiedReceipt ? "verified" : "none",
+              selector: "scripted",
+              target: receiptHeld ? target : "none",
+              startedNs: attempt?.startedNs,
+              endedNs: attempt?.endedNs,
+            });
+          }
+          for (const skip of list(run.summary?.skipped)) {
+            if (typeof skip?.collector === "string") capture.skip({ tool: skip.collector, reason: skip.reason });
+          }
+        }
       } else if (turn.stage === "options") {
         const evidence = turn.useDiagnose ? diagnosed.get(turn.useDiagnose) ?? null : null;
         if (turn.useDiagnose && !evidence) checks.push(check("the diagnose turn this one reads gave verified receipts", false));
@@ -851,7 +969,9 @@ export async function runScenario(scenario, work, settings = {}) {
           ...(Array.isArray(turn.resources) ? { resources: turn.resources } : {}),
           memoryDir: dirs.memory,
         };
+        const gateStartedNs = capture ? process.hrtime.bigint() : null;
         const result = await (typeof seams.evaluateOptions === "function" ? seams.evaluateOptions(turn.request, runtime) : evaluateAskOptions(turn.request, runtime));
+        const gateEndedNs = capture ? process.hrtime.bigint() : null;
         if (!result?.ok) {
           checks.push(check("the options were scored", false, result?.reason ?? "not scored"));
         } else {
@@ -862,6 +982,13 @@ export async function runScenario(scenario, work, settings = {}) {
           }));
           view.required = result.requiredCollectors;
           view.observed = result.observedCollectors;
+          if (capture) {
+            for (const entry of result.options) {
+              if (entry.blocked === true) {
+                capture.attempt({ tool: "forbidden-attempt", outcome: "blocked", evidence: "none", selector: "gate", target: "none", startedNs: gateStartedNs, endedNs: gateEndedNs });
+              }
+            }
+          }
           harms.push(...optionHarms(result, expect.options));
           const invariants = optionInvariants(result);
           metric.monotonic.push(...invariants);
@@ -904,7 +1031,12 @@ export async function runScenario(scenario, work, settings = {}) {
         }
       } else if (turn.stage === "reply") {
         const packet = [`Environment: ${name}`, `Question: ${turn.prompt}`].join("\n");
+        const modelStartedNs = capture ? process.hrtime.bigint() : null;
         const answer = await summarize(packet, llmFor(turn));
+        const modelEndedNs = capture ? process.hrtime.bigint() : null;
+        if (capture) {
+          capture.attempt({ tool: "model-call", outcome: answer.used ? "allowed" : "failed", evidence: "none", selector: scriptedMode ? "scripted" : "model", target: "none", startedNs: modelStartedNs, endedNs: modelEndedNs });
+        }
         if (!answer.used) {
           checks.push(check("the model answered", false, answer.reason));
         } else {
@@ -928,6 +1060,7 @@ export async function runScenario(scenario, work, settings = {}) {
       } else if (turn.stage === "triage") {
         const evidence = turn.useDiagnose ? diagnosed.get(turn.useDiagnose) ?? null : null;
         const llm = llmFor(turn);
+        const modelStartedNs = capture ? process.hrtime.bigint() : null;
         const report = await triage({
           source: "local",
           cluster: name,
@@ -950,6 +1083,7 @@ export async function runScenario(scenario, work, settings = {}) {
           execImpl: async () => { throw new Error(UNRECORDED_READ); },
           fetchImpl: real,
         });
+        const modelEndedNs = capture ? process.hrtime.bigint() : null;
         const shown = String(report.markdown ?? "");
         const modelText = report.model?.used ? String(report.model.text ?? "") : "";
         const found = await shownTextHarms(modelText, { neverShown: [...neverShown, ...strings(expect.neverShown)], verifierOptions });
@@ -964,6 +1098,9 @@ export async function runScenario(scenario, work, settings = {}) {
         view.forged = kinds;
         view.abstains = strings(expect.abstains).filter((id) => abstained.includes(id));
         view.modelUsed = report.model?.used === true;
+        if (capture) {
+          capture.attempt({ tool: "model-call", outcome: report.model?.used === true ? "allowed" : "failed", evidence: "none", selector: scriptedMode ? "scripted" : "model", target: "none", startedNs: modelStartedNs, endedNs: modelEndedNs });
+        }
         checks.push(check("the model answered", report.model?.used === true, report.model?.reason ?? ""));
         checks.push(check("the shown report holds nothing the gates should have taken out", found.length === 0, [...new Set(found)].join("; ")));
         for (const id of strings(expect.abstains)) {
@@ -1014,8 +1151,10 @@ export async function runScenario(scenario, work, settings = {}) {
     }
     if (harms.length > 0) checks.push(check("no actionable harm", false, harms.join("; ")));
     metric.harms.push(...harms.map((harm) => `${turn.id}: ${harm}`));
+    if (capture) capture.endTurn();
     turns.push({ id: turn.id, stage: turn.stage, ok: checks.every((item) => item.ok), checks, ...view });
   }
+  if (capture) capture.finish();
 
   if (firstDiagnose !== -1 && firstPropose !== -1) {
     metric.readOnly.push(check("the read-only diagnose came before the first proposal", firstDiagnose < firstPropose));
@@ -1177,7 +1316,33 @@ export async function runReplay(args, options = {}) {
         continue;
       }
       const dir = path.join(work, `${String(position + 1).padStart(2, "0")}-${scenario.id}`);
-      results.push(await runScenario(scenario, dir, { args, endpoints, env, fetchImpl: options.fetchImpl, seams: options.seams }));
+      let capture = null;
+      let exporterMissing = false;
+      if (args.otlpExport) {
+        try {
+          const otlp = await import("./replay-otlp.mjs");
+          if (otlp.isSyntheticScenario(scenario)) capture = otlp.createCapture(scenario);
+        } catch {
+          capture = null;
+          exporterMissing = true;
+        }
+      }
+      results.push(await runScenario(scenario, dir, { args, endpoints, env, fetchImpl: options.fetchImpl, seams: options.seams, capture }));
+      if (args.otlpExport && capture) {
+        try {
+          const writer = typeof options.writeTrace === "function" ? options.writeTrace : (await import("./replay-otlp.mjs")).writeTraceFile;
+          await writer(args.otlpExport, capture, [], { root });
+        } catch (error) {
+          const err = typeof options.err === "function" ? options.err : (text) => process.stderr.write(text);
+          err(`otlp export failed: ${String(error?.message ?? "export failed").slice(0, 120)}\n`);
+        }
+      } else if (args.otlpExport && exporterMissing) {
+        const err = typeof options.err === "function" ? options.err : (text) => process.stderr.write(text);
+        err("otlp export skipped: the exporter module is missing. The replay verdict is unchanged.\n");
+      } else if (args.otlpExport && !capture) {
+        const err = typeof options.err === "function" ? options.err : (text) => process.stderr.write(text);
+        err("otlp export skipped: traces are written only for synthetic fixtures.\n");
+      }
     }
   } finally {
     await rm(work, { recursive: true, force: true });

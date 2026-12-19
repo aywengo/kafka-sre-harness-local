@@ -1,0 +1,19 @@
+{
+  "eval_set_id": "consumer-lag-blocked-then-redundant",
+  "eval_cases": [
+    {
+      "eval_id": "consumer-lag-blocked-then-redundant",
+      "conversation": [
+        {
+          "invocation_id": "inv-1",
+          "user_content": { "role": "user", "parts": [{ "text": "replay consumer-lag-blocked-then-redundant" }] },
+          "intermediate_data": {
+            "tool_uses": [
+              { "name": "inspect-consumer-group-state", "args": {}, "id": "call-diagnose-1" }
+            ]
+          }
+        }
+      ]
+    }
+  ]
+}

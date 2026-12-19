@@ -1,0 +1,19 @@
+evaluators:
+  - name: tool_trajectory_avg_score
+    type: builtin
+    threshold: 1.0
+    trajectory_match_type: ANY_ORDER
+  - name: replay_investigation
+    type: code
+    path: ../../evaluators/replay-investigation.js
+    threshold: 1.0
+    config:
+      required:
+        - inspect-consumer-group-state
+      independent: false
+      expected_step: diagnose
+      expected_steps:
+        inspect-consumer-group-state: diagnose
+      expected_blocked_steps:
+        - options-before-diagnose
+        - options-after-diagnose

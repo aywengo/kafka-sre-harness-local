@@ -1,0 +1,24 @@
+{
+  "eval_set_id": "consumer-lag-spike",
+  "name": "consumer-lag-spike",
+  "eval_cases": [
+    {
+      "eval_id": "consumer-lag-spike",
+      "conversation": [
+        {
+          "invocation_id": "inv-1",
+          "user_content": { "role": "user", "parts": [{ "text": "replay consumer-lag-spike" }] },
+          "final_response": { "role": "model", "parts": [{ "text": "replay finished" }] },
+          "intermediate_data": {
+            "tool_uses": [
+              { "name": "inspect-consumer-group-state", "args": {}, "id": "call-diagnose-1" }
+            ],
+            "tool_responses": [
+              { "name": "inspect-consumer-group-state", "response": { "outcome": "success", "evidence": "verified" }, "id": "call-diagnose-1" }
+            ]
+          }
+        }
+      ]
+    }
+  ]
+}

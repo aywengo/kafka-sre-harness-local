@@ -173,9 +173,9 @@ test("the built-in scenarios replay clean from the command line, and leave nothi
 });
 
 test("replay takes only its own flags, and a URL only on this machine", () => {
-  assert.deepEqual(REPLAY_FLAGS, ["scenario", "cluster", "no-llm", "model-url", "verifier-url", "max-turns", "json", "correlation-id"]);
+  assert.deepEqual(REPLAY_FLAGS, ["scenario", "cluster", "no-llm", "model-url", "verifier-url", "max-turns", "json", "otlp-export", "correlation-id"]);
   const ok = replayArgs({ scenario: "fixtures/replay", "no-llm": true, json: true, "max-turns": "20", cluster: "lab", "verifier-url": "http://127.0.0.1:8765" });
-  assert.deepEqual(ok, { scenario: "fixtures/replay", cluster: "lab", noLlm: true, modelUrl: "", verifierUrl: "http://127.0.0.1:8765", maxTurns: 20, json: true });
+  assert.deepEqual(ok, { scenario: "fixtures/replay", cluster: "lab", noLlm: true, modelUrl: "", verifierUrl: "http://127.0.0.1:8765", maxTurns: 20, json: true, otlpExport: "" });
   assert.equal(replayArgs({ scenario: "x" }).maxTurns, 10);
 
   assert.throws(() => replayArgs({}), /replay needs --scenario/);

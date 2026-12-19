@@ -1,0 +1,2 @@
+# Optional development pin. agentevals-cli 0.19.0 was current on PyPI on 19 Dec 2026.
+agentevals-cli==0.19.0
