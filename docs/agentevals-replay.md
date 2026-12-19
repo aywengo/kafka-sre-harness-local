@@ -26,7 +26,7 @@ node scripts/agentevals-score.mjs --bin .venv-agentevals/bin/agentevals \
   --scenario consumer-lag-spike
 ```
 
-`--otlp-export` writes only to a temporary folder. A symlink overwrite is refused. Scoring uses deterministic metrics only: `tool_trajectory_avg_score` with `ANY_ORDER`, plus the custom evaluator `evaluators/replay-investigation.js` that the real CLI invokes. It reads the exported trace. It does not call a remote judge, does not start `agentevals serve`, and does not send telemetry to a collector. The scorer accepts only a reviewed scenario id. It does not fall back to another case.
+`--otlp-export` writes only to a temporary folder. A symlink overwrite is refused. Scoring uses deterministic metrics only: `tool_trajectory_avg_score` with `ANY_ORDER`, plus the custom evaluator `evaluators/replay-investigation.js` that the real CLI invokes. It reads the exported trace. It does not call a remote judge, does not start `agentevals serve`, and does not send telemetry to a collector. The scorer accepts only a reviewed scenario id. It does not fall back to another case. The pinned CLI is optional. When it is absent, the scorer still prints closed JSON with `pinned CLI unavailable`. CI does not require that CLI.
 
 `tool_trajectory_avg_score` matches tool names and arguments. This export does not contain raw arguments, so that metric matches names only. Extra calls still pass `ANY_ORDER`. The custom evaluator flags a forbidden attempt even when trajectory matching accepts those extra calls.
 

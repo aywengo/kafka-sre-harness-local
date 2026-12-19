@@ -61,11 +61,9 @@ function closed(report, code) {
 
 async function resolveBin() {
   const named = arg("--bin") || process.env.AGENTEVALS_BIN || "";
-  const candidates = [
-    named,
-    path.join(root, ".venv-agentevals", "bin", "agentevals"),
-    "agentevals",
-  ].filter(Boolean);
+  const candidates = named
+    ? [named]
+    : [path.join(root, ".venv-agentevals", "bin", "agentevals"), "agentevals"];
   for (const candidate of candidates) {
     const resolved = candidate.includes("/") || candidate.includes("\\") ? path.resolve(candidate) : candidate;
     const probe = spawnSync(resolved, ["--version"], { encoding: "utf8" });
@@ -163,13 +161,11 @@ let binInfo;
 try {
   binInfo = await resolveBin();
 } catch {
-  process.stderr.write("the pinned agentevals CLI was not found\n");
-  process.exit(2);
+  closed({ ok: false, incomplete: false, reason: "pinned CLI unavailable", scenario, withheld_scores: true }, 2);
 }
 const { bin, versionText } = binInfo;
 if (!versionText.includes(PIN)) {
-  process.stderr.write(`agentevals CLI is not the pinned ${PIN}\n`);
-  process.exit(2);
+  closed({ ok: false, incomplete: false, reason: "pinned CLI unavailable", scenario, withheld_scores: true }, 2);
 }
 
 const evalSet = path.join(root, "fixtures", "agentevals", `${scenario}.eval.json`);

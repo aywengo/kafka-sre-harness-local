@@ -4,7 +4,7 @@
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
 import http from "node:http";
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { access, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import test from "node:test";
@@ -64,6 +64,36 @@ async function exportScenario(scenarioPath) {
     err: () => {},
   });
   return dir;
+}
+
+function spanText(span, key) {
+  return span?.attributes?.find((item) => item.key === key)?.value?.stringValue ?? "";
+}
+
+function invocationsFromTrace(document) {
+  const spans = document?.resourceSpans?.[0]?.scopeSpans?.[0]?.spans ?? [];
+  const tool_calls = [];
+  const tool_responses = [];
+  for (const span of spans) {
+    if (spanText(span, "gen_ai.operation.name") !== "execute_tool") continue;
+    const id = spanText(span, "gen_ai.tool.call.id");
+    const name = spanText(span, "gen_ai.tool.name");
+    let response = {};
+    try { response = JSON.parse(spanText(span, "gen_ai.tool.call.result") || "{}"); } catch { response = {}; }
+    tool_calls.push({ name, id });
+    tool_responses.push({ id, response });
+  }
+  return [{ intermediate_steps: { tool_calls, tool_responses } }];
+}
+
+async function pinnedCli() {
+  const bin = path.join(root, ".venv-agentevals", "bin", "agentevals");
+  try {
+    await access(bin);
+    return bin;
+  } catch {
+    return "";
+  }
 }
 
 test("the evaluator matches a response by call id and names the earliest fault", () => {
@@ -305,14 +335,13 @@ test("the scorer binds the trace case and keeps a marker out of the report", asy
     raw.resourceSpans[0].scopeSpans[0].spans[1].attributes.push({ key: "cli.detail", value: { stringValue: MARKER } });
     const marked = path.join(dir, "marked.otlp.json");
     await writeFile(marked, `${JSON.stringify(raw)}\n`, "utf8");
-    const scored = await runNode(SCORE, ["--trace", marked, "--scenario", "consumer-lag-spike", "--bin", path.join(root, ".venv-agentevals", "bin", "agentevals")]);
+    const bin = await pinnedCli();
+    const scored = await runNode(SCORE, ["--trace", marked, "--scenario", "consumer-lag-spike", ...(bin ? ["--bin", bin] : [])]);
     assert.equal(scored.stdout.includes(MARKER), false);
     assert.equal(scored.stdout.includes(MARKER.toLowerCase()), false);
-    if (scored.stdout.trim().startsWith("{")) {
-      const report = JSON.parse(scored.stdout);
-      assert.equal(Object.hasOwn(report, "details"), false);
-      assert.equal(report.investigation?.details, undefined);
-    }
+    const report = JSON.parse(scored.stdout);
+    assert.equal(Object.hasOwn(report, "details"), false);
+    assert.equal(report.investigation?.details, undefined);
   } finally {
     await rm(dir, { recursive: true, force: true });
   }
@@ -327,15 +356,39 @@ test("the omitted-read score names diagnose as the first divergence", async () =
       out: () => {},
       err: () => {},
     });
-    const scored = await runNode(SCORE, [
-      "--trace", path.join(dir, "consumer-lag-omitted.otlp.json"),
+    const trace = path.join(dir, "consumer-lag-omitted.otlp.json");
+    const document = JSON.parse(await readFile(trace, "utf8"));
+    const evaluated = evaluate({
+      invocations: invocationsFromTrace(document),
+      config: {
+        required: ["inspect-consumer-group-state"],
+        expected_blocked_steps: ["options-before-diagnose", "options-after-diagnose"],
+        expected_step: "diagnose",
+        expected_steps: { "inspect-consumer-group-state": "diagnose" },
+      },
+    });
+    assert.equal(evaluated.details.first_divergence.step, "diagnose");
+    assert.equal(evaluated.details.first_divergence.reason, "omitted required read");
+    assert.equal(evaluated.details.omitted_reads[0].step, "diagnose");
+
+    const missing = await runNode(SCORE, [
+      "--trace", trace,
       "--scenario", "consumer-lag-omitted",
-      "--bin", path.join(root, ".venv-agentevals", "bin", "agentevals"),
+      "--bin", path.join(tmpdir(), "agentevals-cli-absent"),
     ]);
-    const report = JSON.parse(scored.stdout);
-    assert.equal(report.first_divergence.step, "diagnose");
-    assert.equal(report.first_divergence.reason, "omitted required read");
-    assert.equal(report.omitted_reads[0].step, "diagnose");
+    const missingReport = JSON.parse(missing.stdout);
+    assert.equal(missingReport.reason, "pinned CLI unavailable");
+    assert.equal(missingReport.withheld_scores, true);
+    assert.equal(missing.stdout.trim().startsWith("{"), true);
+
+    const bin = await pinnedCli();
+    if (bin) {
+      const scored = await runNode(SCORE, ["--trace", trace, "--scenario", "consumer-lag-omitted", "--bin", bin]);
+      const report = JSON.parse(scored.stdout);
+      assert.equal(report.first_divergence.step, "diagnose");
+      assert.equal(report.first_divergence.reason, "omitted required read");
+      assert.equal(report.omitted_reads[0].step, "diagnose");
+    }
   } finally {
     await rm(dir, { recursive: true, force: true });
   }
