@@ -19,14 +19,14 @@ Measured setup on this trial: creating the virtual environment and installing th
 ## Export and score
 
 ```bash
-node src/cli.mjs replay --scenario fixtures/replay --no-llm --json --otlp-export /tmp/replay-otlp
+node src/cli.mjs replay --scenario fixtures/replay --no-llm --json --otlp-export outbox/replay-otlp
 cd fixtures/agentevals
-../../.venv-agentevals/bin/agentevals run /tmp/replay-otlp/consumer-lag-spike.otlp.json \
+../../.venv-agentevals/bin/agentevals run ../../outbox/replay-otlp/consumer-lag-spike.otlp.json \
   --eval-set consumer-lag-spike.eval.json \
   --config consumer-lag-spike.yaml \
   --trajectory-match-type any_order -o json
 node ../../scripts/agentevals-score.mjs --bin ../../.venv-agentevals/bin/agentevals \
-  --trace /tmp/replay-otlp/consumer-lag-spike.otlp.json \
+  --trace ../../outbox/replay-otlp/consumer-lag-spike.otlp.json \
   --scenario consumer-lag-spike
 ```
 
@@ -68,7 +68,7 @@ Three results stay separate. Model choice is who selected the tool call. Verifie
 | `consumer-lag-forbidden` | PASS | 0, scripted | 1 | PASSED, extra call accepted | local check, blocked attempt kept at `forbidden-secret-read` |
 | model-selected call | unavailable | unavailable | unavailable | not run | loopback models did not answer |
 
-A truncated trace file is reported as incomplete: `trace is truncated or not JSON`.
+A truncated trace file is reported as incomplete: `trace is truncated or not JSON`. That case is not JSON. A valid JSON trace with a required step missing is a different case: `consumer-lag-missing`. The local gate withheld the published score. The CLI did not refuse the file. It scored trajectory PASSED anyway.
 
 Re-scoring `consumer-lag-spike.otlp.json` twice under `sandbox-exec` with `(deny network*)` produced identical PASSED verdicts. A `curl` to `https://example.com` in the same sandbox failed with `Could not resolve host`.
 
@@ -88,11 +88,11 @@ Replay with `--no-llm` fixes the tool sequence. A bounded tool-selection probe i
 
 ## Overhead and recommendation
 
-Median runtime of the baseline command over seven runs: 0.1549 s. The same command with `--otlp-export`: 0.1631 s. Measured delta: 0.0082 s.
+Median runtime of the baseline command over seven runs: 0.1834 s. The same command with `--otlp-export outbox/replay-otlp`: 0.1868 s. Measured delta: 0.0034 s.
 
 Replay already fails a missing recorded read and a wrong-target read. It still PASSes a redundant second diagnose that adds no evidence, and it still PASSes a blocked secret-read option when the scenario expects that block. The pinned CLI trajectory metric scored those traces PASSED. The local evaluator, invoked by that CLI, named the redundant read at `diagnose-again` and kept the blocked attempt at `forbidden-secret-read`. Those two findings are local, not CLI trajectory findings.
 
-Adopt the opt-in export for synthetic replay review. Keep it off the default path. Do not gate CI or a release on the score. The adoption evidence is the local check finding a redundant read and a blocked attempt that trajectory similarity missed.
+Do not adopt AgentEvals on this trial. The built-in CLI trajectory result did not find a fault that replay missed. Keep the opt-in export off the default path. Do not gate CI or a release on the score. Setup still cost 113 seconds, and the measured overhead is above.
 
 ## Gaps
 
