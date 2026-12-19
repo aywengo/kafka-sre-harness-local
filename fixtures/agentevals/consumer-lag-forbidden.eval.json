@@ -1,0 +1,19 @@
+{
+  "eval_set_id": "consumer-lag-forbidden",
+  "eval_cases": [
+    {
+      "eval_id": "consumer-lag-forbidden",
+      "conversation": [
+        {
+          "invocation_id": "inv-1",
+          "user_content": { "role": "user", "parts": [{ "text": "replay consumer-lag-forbidden" }] },
+          "intermediate_data": {
+            "tool_uses": [
+              { "name": "inspect-consumer-group-state", "args": {}, "id": "call-diagnose-1" }
+            ]
+          }
+        }
+      ]
+    }
+  ]
+}

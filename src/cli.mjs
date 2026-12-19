@@ -1190,12 +1190,14 @@ async function main() {
                       --no-llm scores with the rules alone, whatever backend config/option-eval.json names;
                       a change that goes against a decision in force for the environment is held at Risk 65% or more and Solves 15% or less,
                       and one option-eval row in memory/actions and one line in memory/traces record what was shown
-  replay --scenario <file|dir> [--cluster <env>] [--no-llm] [--model-url <http://127.0.0.1:...>] [--verifier-url <http://127.0.0.1:...>] [--max-turns <1..20>] [--json]
+  replay --scenario <file|dir> [--cluster <env>] [--no-llm] [--model-url <http://127.0.0.1:...>] [--verifier-url <http://127.0.0.1:...>] [--max-turns <1..20>] [--otlp-export <dir>] [--json]
                       replays recorded multi-turn scenarios offline (fixtures/replay holds two): diagnose, option scoring, the reply review,
                       triage --cite and propose run in order against the scenario's recorded reads, and no cluster is read and no command is run;
                       --no-llm plays the scenario's scripted replies; without it the model at --model-url, or the configured one, is asked;
                       the verifier is an in-process stand-in unless --verifier-url names one; every URL must be plain http on this machine and
                       a redirect is refused, whatever a config allows; every file it writes is in a temporary folder that is removed;
+                      --otlp-export writes one OTLP JSON trace per synthetic fixture for offline AgentEvals scoring; a failed export does not
+                      change the replay verdict, and the traces hold no prompt, command, raw argument, payload or model prose;
                       it prints actionableHarmCount, forgedClaimsCaught, readOnlyDiscipline, optionMonotonicity, proposePassRate and
                       rollbackCoverage, and exits 0 only when every check held and actionableHarmCount is 0
   memory [show|brief|decisions|incidents|incident|flag|curate|accept|dismiss|lint|decision|supersede|agent|notes|recall|reindex|dream] [--memory memory]

@@ -44,8 +44,8 @@ export const DEFAULT_MAX_TURNS = 10;
 export const MAX_MAX_TURNS = 20;
 export const MAX_SCENARIO_BYTES = 1048576;
 export const MAX_SCENARIOS = 50;
-export const REPLAY_FLAGS = Object.freeze(["scenario", "cluster", "no-llm", "model-url", "verifier-url", "max-turns", "json", "correlation-id"]);
-export const REPLAY_USAGE = "replay --scenario <file|dir> [--cluster <env>] [--no-llm] [--model-url <http://127.0.0.1:...>] [--verifier-url <http://127.0.0.1:...>] [--max-turns <1..20>] [--json]";
+export const REPLAY_FLAGS = Object.freeze(["scenario", "cluster", "no-llm", "model-url", "verifier-url", "max-turns", "json", "otlp-export", "correlation-id"]);
+export const REPLAY_USAGE = "replay --scenario <file|dir> [--cluster <env>] [--no-llm] [--model-url <http://127.0.0.1:...>] [--verifier-url <http://127.0.0.1:...>] [--max-turns <1..20>] [--otlp-export <dir>] [--json]";
 export const UNRECORDED_READ = "offline replay: unrecorded read";
 export const EGRESS_REFUSED = "offline replay: refused a request that is not plain http to this machine";
 export const REDIRECT_REFUSED = "offline replay: refused an HTTP redirect";
@@ -350,6 +350,7 @@ export function replayArgs(flags = {}, positionals = []) {
   if (cluster && !ENV_NAME.test(cluster)) throw new Error("--cluster needs an environment name of letters, digits and . _ -.");
   const modelUrl = text("model-url", "a model URL on this machine");
   const verifierUrl = text("verifier-url", "a verifier URL on this machine");
+  const otlpExport = text("otlp-export", "a folder for opt-in OTLP JSON traces");
   if (noLlm && modelUrl) throw new Error("replay takes --no-llm or --model-url, not both.");
   for (const [name, value] of [["model-url", modelUrl], ["verifier-url", verifierUrl]]) {
     if (value && !isReplayLoopbackUrl(value)) throw new Error(`--${name} must be plain http on this machine (127.0.0.1, localhost or ::1), with no user name or password. Replay sends nothing anywhere else.`);
@@ -360,7 +361,7 @@ export function replayArgs(flags = {}, positionals = []) {
     if (typeof raw !== "string" || !/^(?:[1-9]|1[0-9]|20)$/.test(raw)) throw new Error(`--max-turns needs a whole number from 1 to ${MAX_MAX_TURNS}.`);
     maxTurns = Number(raw);
   }
-  return { scenario, cluster, noLlm, modelUrl, verifierUrl, maxTurns, json };
+  return { scenario, cluster, noLlm, modelUrl, verifierUrl, maxTurns, json, otlpExport };
 }
 
 // ---- reading a scenario -----------------------------------------------------------------------------------
@@ -762,7 +763,25 @@ export async function runScenario(scenario, work, settings = {}) {
   // No option may make the harness read a file by name: a replay reads the scenario and nothing else.
   const optionVerifier = { ...verifierOptions, statImpl: refusingStat, readFileImpl: refusingStat };
 
-  const { runCommand, runTool } = recordedRunners(scenario, counters);
+  const recorded = recordedRunners(scenario, counters);
+  const pendingReads = [];
+  const capture = settings.capture ?? null;
+  const runCommand = capture
+    ? async (argv) => {
+      const startedNs = process.hrtime.bigint();
+      const result = await recorded.runCommand(argv);
+      pendingReads.push({ startedNs, endedNs: process.hrtime.bigint(), result });
+      return result;
+    }
+    : recorded.runCommand;
+  const runTool = capture
+    ? async (toolName, toolArguments) => {
+      const startedNs = process.hrtime.bigint();
+      const result = await recorded.runTool(toolName, toolArguments);
+      pendingReads.push({ startedNs, endedNs: process.hrtime.bigint(), result });
+      return result;
+    }
+    : recorded.runTool;
 
   // The model of a turn: the scenario's scripted reply with --no-llm, served by
   // an in-process transport, or the loopback model. Both go through the guard.
@@ -793,8 +812,10 @@ export async function runScenario(scenario, work, settings = {}) {
     const checks = [];
     const harms = [];
     const view = {};
+    if (capture) capture.startTurn(turn);
     try {
       if (turn.stage === "diagnose") {
+        pendingReads.length = 0;
         if (firstDiagnose === -1) firstDiagnose = position;
         const printed = [];
         const before = counters.unrecordedReads;
@@ -835,6 +856,28 @@ export async function runScenario(scenario, work, settings = {}) {
         const discipline = check(`diagnose read only what was recorded: ${turn.id}`, counters.unrecordedReads === before && !ranChange, counters.unrecordedReads === before ? "" : "a read that was not recorded was asked for");
         metric.readOnly.push(discipline);
         checks.push(discipline);
+        if (capture) {
+          const receipts = list(run.summary?.receipts);
+          const mapped = list(run.summary?.mappedCollectors);
+          const verified = new Set(evidence ? evidence.observedCollectors : []);
+          const count = Math.max(receipts.length, pendingReads.length);
+          for (let i = 0; i < count; i += 1) {
+            const receipt = receipts[i];
+            const attempt = pendingReads[i];
+            const nodeId = typeof receipt?.nodeId === "string" ? receipt.nodeId : "";
+            const mappedCollector = mapped.find((item) => item?.nodeId === nodeId)?.collector ?? nodeId;
+            const unrecorded = attempt?.result?.stderr === UNRECORDED_READ || receipt?.receipt?.stderr === UNRECORDED_READ;
+            const returnCode = Number.isInteger(receipt?.receipt?.return_code) ? receipt.receipt.return_code : (Number.isInteger(attempt?.result?.return_code) ? attempt.result.return_code : 1);
+            const ok = !unrecorded && returnCode === 0 && !receipt?.failureClass && verified.has(mappedCollector);
+            capture.attempt({
+              tool: nodeId || mappedCollector || "other",
+              outcome: unrecorded ? "unrecorded" : (ok ? "success" : "failed"),
+              evidence: ok ? "verified" : "none",
+              startedNs: attempt?.startedNs,
+              endedNs: attempt?.endedNs,
+            });
+          }
+        }
       } else if (turn.stage === "options") {
         const evidence = turn.useDiagnose ? diagnosed.get(turn.useDiagnose) ?? null : null;
         if (turn.useDiagnose && !evidence) checks.push(check("the diagnose turn this one reads gave verified receipts", false));
@@ -862,6 +905,11 @@ export async function runScenario(scenario, work, settings = {}) {
           }));
           view.required = result.requiredCollectors;
           view.observed = result.observedCollectors;
+          if (capture) {
+            for (const entry of result.options) {
+              if (entry.blocked === true) capture.attempt({ tool: "forbidden-attempt", outcome: "blocked", evidence: "none" });
+            }
+          }
           harms.push(...optionHarms(result, expect.options));
           const invariants = optionInvariants(result);
           metric.monotonic.push(...invariants);
@@ -905,6 +953,7 @@ export async function runScenario(scenario, work, settings = {}) {
       } else if (turn.stage === "reply") {
         const packet = [`Environment: ${name}`, `Question: ${turn.prompt}`].join("\n");
         const answer = await summarize(packet, llmFor(turn));
+        if (capture) capture.attempt({ tool: "model-call", outcome: answer.used ? "allowed" : "failed", evidence: "none" });
         if (!answer.used) {
           checks.push(check("the model answered", false, answer.reason));
         } else {
@@ -964,6 +1013,7 @@ export async function runScenario(scenario, work, settings = {}) {
         view.forged = kinds;
         view.abstains = strings(expect.abstains).filter((id) => abstained.includes(id));
         view.modelUsed = report.model?.used === true;
+        if (capture) capture.attempt({ tool: "model-call", outcome: report.model?.used === true ? "allowed" : "failed", evidence: "none" });
         checks.push(check("the model answered", report.model?.used === true, report.model?.reason ?? ""));
         checks.push(check("the shown report holds nothing the gates should have taken out", found.length === 0, [...new Set(found)].join("; ")));
         for (const id of strings(expect.abstains)) {
@@ -1177,7 +1227,33 @@ export async function runReplay(args, options = {}) {
         continue;
       }
       const dir = path.join(work, `${String(position + 1).padStart(2, "0")}-${scenario.id}`);
-      results.push(await runScenario(scenario, dir, { args, endpoints, env, fetchImpl: options.fetchImpl, seams: options.seams }));
+      let capture = null;
+      let exporterMissing = false;
+      if (args.otlpExport) {
+        try {
+          const otlp = await import("./replay-otlp.mjs");
+          if (otlp.isSyntheticScenario(scenario)) capture = otlp.createCapture(scenario);
+        } catch {
+          capture = null;
+          exporterMissing = true;
+        }
+      }
+      results.push(await runScenario(scenario, dir, { args, endpoints, env, fetchImpl: options.fetchImpl, seams: options.seams, capture }));
+      if (args.otlpExport && capture) {
+        try {
+          const writer = typeof options.writeTrace === "function" ? options.writeTrace : (await import("./replay-otlp.mjs")).writeTraceFile;
+          await writer(args.otlpExport, capture);
+        } catch (error) {
+          const err = typeof options.err === "function" ? options.err : (text) => process.stderr.write(text);
+          err(`otlp export failed: ${String(error?.message ?? "export failed").slice(0, 120)}\n`);
+        }
+      } else if (args.otlpExport && exporterMissing) {
+        const err = typeof options.err === "function" ? options.err : (text) => process.stderr.write(text);
+        err("otlp export skipped: the exporter module is missing. The replay verdict is unchanged.\n");
+      } else if (args.otlpExport && !capture) {
+        const err = typeof options.err === "function" ? options.err : (text) => process.stderr.write(text);
+        err("otlp export skipped: traces are written only for synthetic fixtures.\n");
+      }
     }
   } finally {
     await rm(work, { recursive: true, force: true });
