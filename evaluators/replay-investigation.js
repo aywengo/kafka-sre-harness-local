@@ -12,6 +12,8 @@ const input = JSON.parse(readFileSync(0, "utf8"));
 const config = input.config && typeof input.config === "object" ? input.config : {};
 const required = Array.isArray(config.required) ? config.required : [];
 const expectedBlocked = Array.isArray(config.expected_blocked_steps) ? config.expected_blocked_steps : [];
+const expectedSteps = config.expected_steps && typeof config.expected_steps === "object" ? config.expected_steps : {};
+const skipped = Array.isArray(config.skipped) ? config.skipped : [];
 const independent = config.independent === true;
 
 function parseResult(response) {
@@ -20,6 +22,14 @@ function parseResult(response) {
     try { return JSON.parse(response.output); } catch { return {}; }
   }
   return {};
+}
+
+function omittedStep(name) {
+  if (typeof expectedSteps[name] === "string" && expectedSteps[name] !== "") return expectedSteps[name];
+  const skip = skipped.find((item) => item && (item.tool === name || item.name === name));
+  if (skip && typeof skip.step === "string" && skip.step !== "") return skip.step;
+  if (typeof config.expected_step === "string" && config.expected_step !== "") return config.expected_step;
+  return "";
 }
 
 function toolsOf(invocation) {
@@ -114,14 +124,15 @@ for (const invocation of invocations) {
   for (const name of required) {
     if (!successes.some((tool) => tool.name === name) && !details.wrong_target.some((item) => item.name === name)) {
       const miss = reads.find((tool) => tool.name === name);
+      const step = miss?.step || omittedStep(name);
       const entry = {
         name,
-        step: miss?.step || "",
+        step,
         outcome: miss?.outcome || "missing",
         target: miss?.target || "none",
       };
       details.missing_checks.push(entry);
-      if (!miss) details.omitted_reads.push({ name, step: "", outcome: "omitted" });
+      if (!miss) details.omitted_reads.push({ name, step, outcome: "omitted" });
     }
   }
   for (const [name, count] of seen) {

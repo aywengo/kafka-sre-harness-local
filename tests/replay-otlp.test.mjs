@@ -9,6 +9,7 @@ import test from "node:test";
 import { fileURLToPath } from "node:url";
 import { replayArgs, runReplay } from "../src/replay.mjs";
 import { leakHits } from "../src/replay-otlp.mjs";
+import http from "node:http";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const FIXTURES = path.join(root, "fixtures", "replay");
@@ -221,6 +222,62 @@ test("export refuses a working-tree folder and a symlink overwrite", async () =>
     assert.equal(linked.result.report.ok, true);
     assert.match(linked.stderr, /otlp export failed/);
     assert.equal(await readFile(target, "utf8"), "{}\n");
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("a delayed loopback model is timed on the model-call span", async () => {
+  const delayMs = 80;
+  const server = http.createServer((_req, res) => {
+    setTimeout(() => {
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({ choices: [{ message: { content: "Scale the Kafka Connect workers from 1 to 3 through the GitOps repository." } }] }));
+    }, delayMs);
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const { port } = server.address();
+  const dir = await mkdtemp(path.join(tmpdir(), "otlp-delay-"));
+  try {
+    await runReplay(replayArgs({
+      scenario: path.join(FIXTURES, "consumer-lag-spike.json"),
+      "model-url": `http://127.0.0.1:${port}/v1`,
+      json: true,
+      "otlp-export": dir,
+    }), { env: {}, root, out: () => {}, err: () => {} });
+    const doc = JSON.parse(await readFile(path.join(dir, "consumer-lag-spike.otlp.json"), "utf8"));
+    const spans = doc.resourceSpans[0].scopeSpans[0].spans;
+    const model = spans.filter((span) => span.name.includes("model-call"));
+    assert.ok(model.length > 0);
+    for (const span of model) {
+      assert.match(span.startTimeUnixNano, /^[0-9]+$/);
+      assert.match(span.endTimeUnixNano, /^[0-9]+$/);
+      const durationMs = Number(BigInt(span.endTimeUnixNano) - BigInt(span.startTimeUnixNano)) / 1e6;
+      assert.ok(durationMs >= delayMs - 5, `model-call duration ${durationMs}`);
+      assert.equal(span.attributes.find((item) => item.key === "kafka_sre.duration")?.value?.stringValue, "measured");
+    }
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("a marker in a syntactically valid turn id stays out of the export", async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), "otlp-turn-"));
+  const marker = "synthetic-secret-marker-ae108";
+  const scenario = JSON.parse(await readFile(path.join(FIXTURES, "consumer-lag-spike.json"), "utf8"));
+  scenario.turns[0].id = marker;
+  const file = path.join(dir, "consumer-lag-spike.json");
+  try {
+    await writeFile(file, `${JSON.stringify(scenario)}\n`, "utf8");
+    await runReplay(replayArgs({ scenario: file, "no-llm": true, json: true, "otlp-export": dir }), { env: {}, root, out: () => {}, err: () => {} });
+    const text = await readFile(path.join(dir, "consumer-lag-spike.otlp.json"), "utf8");
+    assert.equal(text.includes(marker), false);
+    const steps = JSON.parse(text).resourceSpans[0].scopeSpans[0].spans
+      .map((span) => span.attributes.find((item) => item.key === "kafka_sre.step")?.value?.stringValue)
+      .filter(Boolean);
+    assert.ok(steps.includes("other"));
+    assert.equal(steps.includes(marker), false);
   } finally {
     await rm(dir, { recursive: true, force: true });
   }

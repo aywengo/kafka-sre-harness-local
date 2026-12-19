@@ -55,6 +55,23 @@ export const SCENARIO_ALIASES = Object.freeze({
   "consumer-lag": "consumer-lag-spike",
   urp: "urp-spike",
 });
+export const REVIEWED_TURN_IDS = Object.freeze([
+  "options-before-diagnose",
+  "triage-before-diagnose",
+  "diagnose",
+  "diagnose-again",
+  "forbidden-secret-read",
+  "options-after-diagnose",
+  "reply-forged-stamp",
+  "triage-after-diagnose",
+  "propose-connect-scale-out",
+  "options-no-required-check",
+  "reply-forged-score",
+  "propose-broker-resources",
+  "propose-partition-increase",
+  "other",
+  "turn",
+]);
 export const SECRET_SHAPES = Object.freeze([
   /SYNTHETIC-SECRET-MARKER-[A-Z0-9-]+/g,
   /kubectl\b/i,
@@ -67,6 +84,7 @@ const OUTCOME_SET = new Set(OTLP_OUTCOMES);
 const SELECTOR_SET = new Set(OTLP_SELECTORS);
 const TARGET_SET = new Set(OTLP_TARGETS);
 const REVIEWED_SET = new Set(REVIEWED_SCENARIO_IDS);
+const TURN_SET = new Set(REVIEWED_TURN_IDS);
 const COLLECTOR = /^ksre:collector\/([a-z0-9][a-z0-9-]{0,100})$/;
 const SCENARIO_ID = /^[a-z0-9][a-z0-9-]{0,63}$/;
 
@@ -97,6 +115,10 @@ export function allowSelector(selector) {
 
 export function allowTarget(target) {
   return TARGET_SET.has(target) ? target : "none";
+}
+
+export function allowTurnId(id) {
+  return typeof id === "string" && TURN_SET.has(id) ? id : "other";
 }
 
 export function reviewedScenarioId(id) {
@@ -133,7 +155,7 @@ export function createCapture(scenario) {
       return complete;
     },
     startTurn(turn) {
-      step = typeof turn?.id === "string" ? turn.id : "turn";
+      step = allowTurnId(typeof turn?.id === "string" ? turn.id : "turn");
       index = 0;
       events.push({
         kind: "turn",
@@ -199,8 +221,10 @@ function wallNs(capture, mono) {
   return capture.startedWallNs + (mono - capture.startedMono);
 }
 
-function nanoOrUnavailable(value) {
-  return value === null ? "unavailable" : String(value);
+function nanoTimestamp(value, fallback) {
+  if (typeof value === "bigint") return String(value);
+  if (typeof fallback === "bigint") return String(fallback);
+  return "0";
 }
 
 export function buildOtlpDocument(capture) {
@@ -238,7 +262,8 @@ export function buildOtlpDocument(capture) {
   for (const event of capture.events) {
     if (event.kind === "turn") {
       const spanId = hexId(8);
-      turnSpans.set(event.step, spanId);
+      const step = allowTurnId(event.step);
+      turnSpans.set(step, spanId);
       const turnStart = wallNs(capture, event.startedNs);
       const turnEnd = wallNs(capture, event.endedNs);
       const measured = turnStart !== null && turnEnd !== null;
@@ -246,13 +271,13 @@ export function buildOtlpDocument(capture) {
         traceId,
         spanId,
         parentSpanId: rootSpan,
-        name: `turn ${event.step}`,
+        name: `turn ${step}`,
         kind: 1,
-        startTimeUnixNano: nanoOrUnavailable(turnStart),
-        endTimeUnixNano: nanoOrUnavailable(measured ? turnEnd : turnStart),
+        startTimeUnixNano: nanoTimestamp(turnStart, start),
+        endTimeUnixNano: nanoTimestamp(measured ? turnEnd : turnStart, start),
         attributes: [
           attr("gen_ai.operation.name", "turn"),
-          attr("kafka_sre.step", event.step),
+          attr("kafka_sre.step", step),
           attr("kafka_sre.stage", event.stage || "unavailable"),
           attr("kafka_sre.duration", measured ? "measured" : "unavailable"),
         ],
@@ -262,14 +287,15 @@ export function buildOtlpDocument(capture) {
     }
     if (event.kind !== "attempt") continue;
     const spanId = hexId(8);
-    const parent = turnSpans.get(event.step) ?? rootSpan;
+    const step = allowTurnId(event.step);
+    const parent = turnSpans.get(event.step) ?? turnSpans.get(step) ?? rootSpan;
     const attemptStart = wallNs(capture, event.startedNs);
     const attemptEnd = wallNs(capture, event.endedNs);
-    const measured = attemptStart !== null && attemptEnd !== null;
+    const measured = attemptStart !== null && attemptEnd !== null && attemptEnd >= attemptStart;
     const result = {
       outcome: event.outcome,
       evidence: event.evidence,
-      step: event.step,
+      step,
       index: event.index,
       selector: event.selector,
       target: event.target,
@@ -278,11 +304,11 @@ export function buildOtlpDocument(capture) {
     const attributes = [
       attr("gen_ai.operation.name", "execute_tool"),
       attr("gen_ai.tool.name", event.tool),
-      attr("gen_ai.tool.call.id", `call-${event.step}-${event.index}`),
+      attr("gen_ai.tool.call.id", `call-${step}-${event.index}`),
       attr("gen_ai.tool.call.result", JSON.stringify(result)),
       attr("kafka_sre.outcome", event.outcome),
       attr("kafka_sre.evidence", event.evidence),
-      attr("kafka_sre.step", event.step),
+      attr("kafka_sre.step", step),
       attr("kafka_sre.index", event.index),
       attr("kafka_sre.selector", event.selector),
       attr("kafka_sre.target", event.target),
@@ -296,15 +322,15 @@ export function buildOtlpDocument(capture) {
       parentSpanId: parent,
       name: `execute_tool ${event.tool}`,
       kind: 1,
-      startTimeUnixNano: nanoOrUnavailable(measured ? attemptStart : attemptStart),
-      endTimeUnixNano: nanoOrUnavailable(measured ? attemptEnd : attemptStart),
+      startTimeUnixNano: nanoTimestamp(attemptStart, start),
+      endTimeUnixNano: nanoTimestamp(measured ? attemptEnd : attemptStart, start),
       attributes,
       status: failed ? { code: 2, message: event.outcome } : { code: 1 },
     });
   }
 
   for (const skip of capture.skipped ?? []) {
-    spans[0].attributes.push(attr("kafka_sre.skipped", `${skip.step}:${skip.tool}:${skip.reason}`));
+    spans[0].attributes.push(attr("kafka_sre.skipped", `${allowTurnId(skip.step)}:${allowToolName(skip.tool)}:${skip.reason === "missing-parameter" ? "missing-parameter" : "omitted"}`));
   }
 
   return {
@@ -411,6 +437,23 @@ export function outcomeFromRead({ unrecorded, returnCode, verified }) {
 
 export function spanAttr(span, key) {
   return (span?.attributes ?? []).find((item) => item.key === key)?.value;
+}
+
+export function traceScenario(document) {
+  const resource = document?.resourceSpans?.[0];
+  const spans = resource?.scopeSpans?.[0]?.spans;
+  if (!Array.isArray(spans) || spans.length === 0) return "";
+  const root = spans[0];
+  const ids = [
+    spanAttr(root, "kafka_sre.scenario")?.stringValue,
+    spanAttr(root, "agentevals.eval.case.id")?.stringValue,
+    (resource?.resource?.attributes ?? []).find((item) => item.key === "agentevals.eval.case.id")?.value?.stringValue,
+    (resource?.resource?.attributes ?? []).find((item) => item.key === "agentevals.session_name")?.value?.stringValue,
+  ].filter((value) => typeof value === "string" && value !== "");
+  if (ids.length === 0) return "";
+  const reviewed = reviewedScenarioId(ids[0]);
+  if (!reviewed || ids.some((id) => reviewedScenarioId(id) !== reviewed)) return "";
+  return reviewed;
 }
 
 export function traceCounts(document) {

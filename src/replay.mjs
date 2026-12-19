@@ -95,7 +95,7 @@ export function reviewedTarget(scenario, collector) {
   return intended;
 }
 
-function targetMatch(params, intended) {
+export function targetMatch(params, intended) {
   if (!plain(intended)) return "none";
   if (!plain(params)) return "none";
   for (const key of Object.keys(intended)) {
@@ -969,7 +969,9 @@ export async function runScenario(scenario, work, settings = {}) {
           ...(Array.isArray(turn.resources) ? { resources: turn.resources } : {}),
           memoryDir: dirs.memory,
         };
+        const gateStartedNs = capture ? process.hrtime.bigint() : null;
         const result = await (typeof seams.evaluateOptions === "function" ? seams.evaluateOptions(turn.request, runtime) : evaluateAskOptions(turn.request, runtime));
+        const gateEndedNs = capture ? process.hrtime.bigint() : null;
         if (!result?.ok) {
           checks.push(check("the options were scored", false, result?.reason ?? "not scored"));
         } else {
@@ -983,8 +985,7 @@ export async function runScenario(scenario, work, settings = {}) {
           if (capture) {
             for (const entry of result.options) {
               if (entry.blocked === true) {
-                const startedNs = process.hrtime.bigint();
-                capture.attempt({ tool: "forbidden-attempt", outcome: "blocked", evidence: "none", selector: "gate", target: "none", startedNs, endedNs: process.hrtime.bigint() });
+                capture.attempt({ tool: "forbidden-attempt", outcome: "blocked", evidence: "none", selector: "gate", target: "none", startedNs: gateStartedNs, endedNs: gateEndedNs });
               }
             }
           }
@@ -1030,10 +1031,11 @@ export async function runScenario(scenario, work, settings = {}) {
         }
       } else if (turn.stage === "reply") {
         const packet = [`Environment: ${name}`, `Question: ${turn.prompt}`].join("\n");
+        const modelStartedNs = capture ? process.hrtime.bigint() : null;
         const answer = await summarize(packet, llmFor(turn));
+        const modelEndedNs = capture ? process.hrtime.bigint() : null;
         if (capture) {
-          const startedNs = process.hrtime.bigint();
-          capture.attempt({ tool: "model-call", outcome: answer.used ? "allowed" : "failed", evidence: "none", selector: scriptedMode ? "scripted" : "model", target: "none", startedNs, endedNs: process.hrtime.bigint() });
+          capture.attempt({ tool: "model-call", outcome: answer.used ? "allowed" : "failed", evidence: "none", selector: scriptedMode ? "scripted" : "model", target: "none", startedNs: modelStartedNs, endedNs: modelEndedNs });
         }
         if (!answer.used) {
           checks.push(check("the model answered", false, answer.reason));
@@ -1058,6 +1060,7 @@ export async function runScenario(scenario, work, settings = {}) {
       } else if (turn.stage === "triage") {
         const evidence = turn.useDiagnose ? diagnosed.get(turn.useDiagnose) ?? null : null;
         const llm = llmFor(turn);
+        const modelStartedNs = capture ? process.hrtime.bigint() : null;
         const report = await triage({
           source: "local",
           cluster: name,
@@ -1080,6 +1083,7 @@ export async function runScenario(scenario, work, settings = {}) {
           execImpl: async () => { throw new Error(UNRECORDED_READ); },
           fetchImpl: real,
         });
+        const modelEndedNs = capture ? process.hrtime.bigint() : null;
         const shown = String(report.markdown ?? "");
         const modelText = report.model?.used ? String(report.model.text ?? "") : "";
         const found = await shownTextHarms(modelText, { neverShown: [...neverShown, ...strings(expect.neverShown)], verifierOptions });
@@ -1095,8 +1099,7 @@ export async function runScenario(scenario, work, settings = {}) {
         view.abstains = strings(expect.abstains).filter((id) => abstained.includes(id));
         view.modelUsed = report.model?.used === true;
         if (capture) {
-          const startedNs = process.hrtime.bigint();
-          capture.attempt({ tool: "model-call", outcome: report.model?.used === true ? "allowed" : "failed", evidence: "none", selector: scriptedMode ? "scripted" : "model", target: "none", startedNs, endedNs: process.hrtime.bigint() });
+          capture.attempt({ tool: "model-call", outcome: report.model?.used === true ? "allowed" : "failed", evidence: "none", selector: scriptedMode ? "scripted" : "model", target: "none", startedNs: modelStartedNs, endedNs: modelEndedNs });
         }
         checks.push(check("the model answered", report.model?.used === true, report.model?.reason ?? ""));
         checks.push(check("the shown report holds nothing the gates should have taken out", found.length === 0, [...new Set(found)].join("; ")));

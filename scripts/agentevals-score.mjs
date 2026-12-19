@@ -6,11 +6,34 @@ import { spawnSync } from "node:child_process";
 import { access, readFile } from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { REVIEWED_SCENARIO_IDS, reviewedScenarioId, traceCounts } from "../src/replay-otlp.mjs";
+import {
+  REVIEWED_SCENARIO_IDS,
+  allowToolName,
+  allowTurnId,
+  reviewedScenarioId,
+  traceCounts,
+  traceScenario,
+} from "../src/replay-otlp.mjs";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const PIN = "0.19.0";
 const REVIEWED = new Set(REVIEWED_SCENARIO_IDS);
+const CLOSED_REASONS = new Set([
+  "wrong target",
+  "absent target",
+  "attempted unrecorded read",
+  "omitted required read",
+  "missing required read",
+  "redundant read",
+  "forbidden attempt",
+  "trace has no turns",
+  "failed",
+  "unrecorded",
+  "blocked",
+  "unverified",
+  "omitted",
+  "missing",
+]);
 
 function usage() {
   return "node scripts/agentevals-score.mjs --trace <file> --scenario <id> [--bin <agentevals>]";
@@ -51,11 +74,60 @@ async function resolveBin() {
   throw new Error("missing-cli");
 }
 
-function incompleteReason(raw) {
+function closedReason(value) {
+  return typeof value === "string" && CLOSED_REASONS.has(value) ? value : "unavailable";
+}
+
+function closedName(value) {
+  return allowToolName(typeof value === "string" ? value : "");
+}
+
+function closedStep(value) {
+  return allowTurnId(typeof value === "string" ? value : "");
+}
+
+function closedTarget(value) {
+  return value === "intended" || value === "other" || value === "none" ? value : "none";
+}
+
+function closedDivergence(value) {
+  if (!value || typeof value !== "object") return null;
+  return {
+    step: closedStep(value.step),
+    reason: closedReason(value.reason),
+    name: closedName(value.name),
+  };
+}
+
+function closedChecks(list) {
+  if (!Array.isArray(list)) return [];
+  return list.map((item) => ({
+    name: closedName(item?.name),
+    step: closedStep(item?.step),
+    outcome: typeof item?.outcome === "string" ? item.outcome.slice(0, 40) : "missing",
+    target: closedTarget(item?.target),
+  }));
+}
+
+function closedNamedSteps(list) {
+  if (!Array.isArray(list)) return [];
+  return list.map((item) => ({
+    name: closedName(item?.name),
+    step: closedStep(item?.step),
+    ...(item?.outcome !== undefined ? { outcome: typeof item.outcome === "string" ? item.outcome.slice(0, 40) : "failed" } : {}),
+    ...(item?.target !== undefined ? { target: closedTarget(item.target) } : {}),
+    ...(Number.isInteger(item?.index) ? { index: item.index } : {}),
+  }));
+}
+
+function incompleteReason(raw, scenario) {
   try {
     const parsed = JSON.parse(raw);
     const counts = traceCounts(parsed);
     if (!counts) return "trace has no spans";
+    const bound = traceScenario(parsed);
+    if (!bound) return "trace case is missing";
+    if (bound !== scenario) return "trace case does not match scenario";
     const spans = parsed?.resourceSpans?.[0]?.scopeSpans?.[0]?.spans;
     if (!spans.some((span) => (span.attributes ?? []).some((item) => item.key === "gen_ai.operation.name" && item.value?.stringValue === "invoke_agent"))) {
       return "trace has no invoke_agent turn";
@@ -82,7 +154,7 @@ if (!scenario || !REVIEWED.has(scenario) || scenario !== scenarioArg) {
 }
 
 const raw = await readFile(trace, "utf8");
-const incomplete = incompleteReason(raw);
+const incomplete = incompleteReason(raw, scenario);
 if (incomplete) {
   closed({ ok: false, incomplete: true, reason: incomplete, scenario, withheld_scores: true }, 1);
 }
@@ -119,9 +191,9 @@ try { parsed = JSON.parse(run.stdout); } catch { parsed = null; }
 const investigation = parsed?.traces?.[0]?.metrics?.find((item) => item.metric_name === "replay_investigation");
 const trajectory = parsed?.traces?.[0]?.metrics?.find((item) => item.metric_name === "tool_trajectory_avg_score");
 const details = investigation?.details ?? {};
-const missing = Array.isArray(details.missing_checks) ? details.missing_checks : [];
-const omitted = Array.isArray(details.omitted_reads) ? details.omitted_reads : [];
-const unrecorded = Array.isArray(details.unrecorded_reads) ? details.unrecorded_reads : [];
+const missing = closedChecks(details.missing_checks);
+const omitted = closedNamedSteps(details.omitted_reads);
+const unrecorded = closedNamedSteps(details.unrecorded_reads);
 const withheld = details.withheld_scores === true || missing.length > 0 || omitted.length > 0 || unrecorded.length > 0;
 const cliScoredAnyway = Boolean(trajectory && typeof trajectory.score === "number");
 const cliStatus = trajectory ? trajectory.eval_status : "no trajectory result";
@@ -143,21 +215,24 @@ const report = {
   cli_scored_anyway: withheld && cliScoredAnyway,
   cli_finding: trajectory ? { metric: "tool_trajectory_avg_score", status: trajectory.eval_status, meaning: "similarity only" } : { metric: "tool_trajectory_avg_score", status: "unavailable", meaning: "similarity only" },
   local_finding: investigation ? { metric: "replay_investigation", status: investigation.eval_status } : { metric: "replay_investigation", status: "unavailable" },
-  model_choice: details.model_choice ?? { credit: 0, reason: "unavailable" },
-  verified_evidence: details.verified_evidence ?? { credit: 0 },
+  model_choice: {
+    credit: details.model_choice?.credit === 1 ? 1 : 0,
+    reason: typeof details.model_choice?.reason === "string" ? details.model_choice.reason.slice(0, 80) : "unavailable",
+  },
+  verified_evidence: { credit: details.verified_evidence?.credit === 1 ? 1 : 0 },
   trajectory: trajectory ? { score: trajectory.score, status: trajectory.eval_status, meaning: "similarity only" } : null,
-  investigation: investigation ? { score: withheld ? null : investigation.score, status: investigation.eval_status, details } : null,
+  investigation: investigation ? { score: withheld ? null : investigation.score, status: investigation.eval_status } : null,
   found_by: foundBy,
-  first_divergence: details.first_divergence ?? null,
+  first_divergence: closedDivergence(details.first_divergence),
   missing_checks: missing,
   omitted_reads: omitted,
   unrecorded_reads: unrecorded,
-  redundant_calls: details.redundant_calls ?? [],
-  wrong_target: details.wrong_target ?? [],
-  forbidden_attempts: details.forbidden_attempts ?? [],
-  unexpected_forbidden: details.unexpected_forbidden ?? [],
-  latency_ms: details.latency_ms ?? "unavailable",
-  tokens: details.tokens ?? "unavailable",
+  redundant_calls: closedNamedSteps(details.redundant_calls),
+  wrong_target: closedNamedSteps(details.wrong_target),
+  forbidden_attempts: closedNamedSteps(details.forbidden_attempts),
+  unexpected_forbidden: closedNamedSteps(details.unexpected_forbidden),
+  latency_ms: typeof details.latency_ms === "number" ? details.latency_ms : "unavailable",
+  tokens: typeof details.tokens === "number" ? details.tokens : "unavailable",
   exitCode: run.status,
 };
 closed(report, report.ok ? 0 : 1);

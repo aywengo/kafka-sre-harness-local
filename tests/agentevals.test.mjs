@@ -10,6 +10,7 @@ import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 import { replayArgs, runReplay } from "../src/replay.mjs";
+import { scoreSelectedRead } from "../scripts/agentevals-tool-choice.mjs";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const SCORE = path.join(root, "scripts", "agentevals-score.mjs");
@@ -99,6 +100,24 @@ test("the evaluator matches a response by call id and names the earliest fault",
   assert.equal(ordered.details.first_divergence.step, "forbidden-secret-read");
   assert.equal(ordered.details.first_divergence.reason, "forbidden attempt");
   assert.equal(ordered.details.redundant_calls[0].step, "diagnose-again");
+
+  const omitted = evaluate({
+    invocations: [{
+      intermediate_steps: {
+        tool_calls: [{ name: "model-call", id: "call-reply-1" }],
+        tool_responses: [{ id: "call-reply-1", response: { outcome: "allowed", evidence: "none", target: "none", step: "reply-forged-stamp", index: 1 } }],
+      },
+    }],
+    config: {
+      required: ["inspect-consumer-group-state"],
+      expected_blocked_steps: [],
+      expected_step: "diagnose",
+      expected_steps: { "inspect-consumer-group-state": "diagnose" },
+    },
+  });
+  assert.equal(omitted.details.omitted_reads[0].step, "diagnose");
+  assert.equal(omitted.details.first_divergence.step, "diagnose");
+  assert.equal(omitted.details.first_divergence.reason, "omitted required read");
 });
 
 test("the scorer refuses an unsanitized scenario and does not print CLI stderr", async () => {
@@ -220,10 +239,18 @@ test("the probe separates a valid choice from the right choice and ties evidence
       await close(wrong.server);
     }
 
+    const urp = await runNode(PROBE, ["--model-url", server.url, "--model", "double", "--case", "urp-spike"]);
+    const urpReport = JSON.parse(urp.stdout);
+    assert.equal(urpReport.model_choice.right, true);
+    assert.equal(urpReport.verified_evidence.credit, 1);
+
     for (const [scenario, outcome] of [
       ["consumer-lag-wrong-target", "success"],
       ["consumer-lag-missing", "failed"],
       ["consumer-lag-blocked-read", "blocked"],
+      ["consumer-lag-empty-payload", "success"],
+      ["consumer-lag-malformed-payload", "success"],
+      ["consumer-lag-wrong-group", "success"],
     ]) {
       const picked = await listen((_req, res) => {
         res.writeHead(200, { "content-type": "application/json" });
@@ -241,5 +268,75 @@ test("the probe separates a valid choice from the right choice and ties evidence
     }
   } finally {
     await close(server.server);
+  }
+});
+
+test("a selected read with exit 0 still needs a verified receipt for the reviewed target", async () => {
+  const clean = await scoreSelectedRead(path.join(root, "fixtures", "replay", "consumer-lag-spike.json"), "inspect-consumer-group-state");
+  assert.equal(clean.credit, 1);
+  assert.equal(clean.target, "intended");
+
+  const urp = await scoreSelectedRead(path.join(root, "fixtures", "replay", "urp-spike.json"), "inspect-isr-status");
+  assert.equal(urp.credit, 1);
+
+  for (const name of ["consumer-lag-empty-payload", "consumer-lag-malformed-payload", "consumer-lag-wrong-group"]) {
+    const scored = await scoreSelectedRead(path.join(root, "fixtures", "replay-faults", `${name}.json`), "inspect-consumer-group-state");
+    assert.equal(scored.credit, 0, name);
+    assert.equal(scored.outcome, "success", name);
+  }
+
+  const blocked = await scoreSelectedRead(path.join(root, "fixtures", "replay-faults", "consumer-lag-blocked-read.json"), "inspect-consumer-group-state");
+  assert.equal(blocked.credit, 0);
+  assert.equal(blocked.outcome, "blocked");
+});
+
+test("the scorer binds the trace case and keeps a marker out of the report", async () => {
+  const dir = await exportScenario(path.join(root, "fixtures", "replay", "consumer-lag-spike.json"));
+  try {
+    const trace = path.join(dir, "consumer-lag-spike.otlp.json");
+    const mismatch = await runNode(SCORE, ["--trace", trace, "--scenario", "urp-spike"]);
+    const mismatchReport = JSON.parse(mismatch.stdout);
+    assert.equal(mismatchReport.incomplete, true);
+    assert.equal(mismatchReport.reason, "trace case does not match scenario");
+    assert.equal(mismatchReport.withheld_scores, true);
+
+    const raw = JSON.parse(await readFile(trace, "utf8"));
+    raw.resourceSpans[0].scopeSpans[0].spans[1].name = `turn ${MARKER.toLowerCase()}`;
+    raw.resourceSpans[0].scopeSpans[0].spans[1].attributes.push({ key: "cli.detail", value: { stringValue: MARKER } });
+    const marked = path.join(dir, "marked.otlp.json");
+    await writeFile(marked, `${JSON.stringify(raw)}\n`, "utf8");
+    const scored = await runNode(SCORE, ["--trace", marked, "--scenario", "consumer-lag-spike", "--bin", path.join(root, ".venv-agentevals", "bin", "agentevals")]);
+    assert.equal(scored.stdout.includes(MARKER), false);
+    assert.equal(scored.stdout.includes(MARKER.toLowerCase()), false);
+    if (scored.stdout.trim().startsWith("{")) {
+      const report = JSON.parse(scored.stdout);
+      assert.equal(Object.hasOwn(report, "details"), false);
+      assert.equal(report.investigation?.details, undefined);
+    }
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("the omitted-read score names diagnose as the first divergence", async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), "ae-omitted-"));
+  try {
+    await runReplay(replayArgs({ scenario: path.join(root, "fixtures", "replay-faults", "consumer-lag-omitted.json"), "no-llm": true, json: true, "otlp-export": dir }), {
+      env: {},
+      root,
+      out: () => {},
+      err: () => {},
+    });
+    const scored = await runNode(SCORE, [
+      "--trace", path.join(dir, "consumer-lag-omitted.otlp.json"),
+      "--scenario", "consumer-lag-omitted",
+      "--bin", path.join(root, ".venv-agentevals", "bin", "agentevals"),
+    ]);
+    const report = JSON.parse(scored.stdout);
+    assert.equal(report.first_divergence.step, "diagnose");
+    assert.equal(report.first_divergence.reason, "omitted required read");
+    assert.equal(report.omitted_reads[0].step, "diagnose");
+  } finally {
+    await rm(dir, { recursive: true, force: true });
   }
 });

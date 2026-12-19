@@ -12,6 +12,10 @@ evaluators:
         - inspect-cfs-cpu-throttling
         - inspect-isr-status
       independent: true
+      expected_step: diagnose
+      expected_steps:
+        inspect-cfs-cpu-throttling: diagnose
+        inspect-isr-status: diagnose
       expected_blocked_steps:
         - options-no-required-check
         - options-before-diagnose

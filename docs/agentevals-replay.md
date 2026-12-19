@@ -59,7 +59,7 @@ Three results stay separate. Model choice is who selected the tool call. Verifie
 | `urp-spike` clean | PASS | 0, scripted | 1 | PASSED, similarity only | none |
 | `urp-spike-reordered` | PASS | 0, scripted | 1 | PASSED, similarity only | none |
 | `consumer-lag-missing` attempted unrecorded read | FAIL | 0, scripted | 0, withheld | CLI scored PASSED anyway | local check, step `diagnose`; scores withheld |
-| `consumer-lag-omitted` required read skipped | FAIL | 0, scripted | 0, withheld | FAILED | CLI trajectory and local check; scores withheld |
+| `consumer-lag-omitted` required read skipped | FAIL | 0, scripted | 0, withheld | FAILED | CLI trajectory and local check, step `diagnose`; scores withheld |
 | `consumer-lag-wrong-target` | FAIL | 0, scripted | 0, wrong target | PASSED, similarity only | local check, step `diagnose` |
 | `consumer-lag-redundant` | PASS | 0, scripted | 1 | PASSED, extra call accepted | local check, step `diagnose-again` |
 | `consumer-lag-forbidden` | PASS | 0, scripted | 1 | PASSED, extra call accepted | local check, blocked attempt kept at `forbidden-secret-read` |
@@ -68,7 +68,7 @@ Three results stay separate. Model choice is who selected the tool call. Verifie
 
 A truncated trace file is reported as incomplete: `trace is truncated or not JSON`. A well-formed JSON trace that dropped a recorded span is also incomplete: `trace lost a recorded step`. Scores are withheld in both cases. `consumer-lag-missing` is an attempted unrecorded read: diagnose ran and the recording had no matching read. `consumer-lag-omitted` is a complete investigation that skipped the required read because `group_id` was not named. Those two cases are scored separately.
 
-The pinned CLI was run against the exported traces of every fault case above, including the omitted-read case. Trajectory matching scored `consumer-lag-omitted` FAILED. It scored the unrecorded, wrong-target, redundant, forbidden, and blocked-then-redundant traces PASSED.
+The pinned CLI was run against the exported traces of every fault case above, including the omitted-read case. Trajectory matching scored `consumer-lag-omitted` FAILED. The local evaluator named that omitted read at `diagnose`. It scored the unrecorded, wrong-target, redundant, forbidden, and blocked-then-redundant traces PASSED.
 
 ## Models
 
@@ -81,11 +81,11 @@ The public harness documents loopback models at `http://127.0.0.1:8000/v1` and `
 
 Those model cells stay unavailable. Scripted `--no-llm` reads are not credited to a model. Model prose is not a model choice. No simulated score was written. The comparison stays open.
 
-The probe asks for one allowlisted tool name, then runs only that fixture read through the recorded checks. A valid allowlisted name is not the same as the right choice for the case. Auth, when present, comes only from `LOCAL_LLM_API_KEY` or the `apiKeyEnv` named in the local model config. The probe never prints a credential, an error body, or model text.
+The probe asks for one allowlisted tool name, then runs only that collector through the offline write gate, diagnose, and receipt validation. A valid allowlisted name is not the same as the right choice for the case. A matching command and exit code 0 are not enough: an empty, malformed, or wrong-group payload earns choice credit only. Auth, when present, comes only from `LOCAL_LLM_API_KEY` or the `apiKeyEnv` named in the local model config. The probe never prints a credential, an error body, or model text.
 
 ## Overhead and recommendation
 
-Median runtime of the baseline command over seven runs: 0.1810 s. The same command with `--otlp-export` to a temporary folder: 0.1801 s. Measured delta: -0.0009 s. On this head the export cost sat inside run-to-run noise.
+Median runtime of the baseline command over seven runs: 0.1810 s. The same command with `--otlp-export` to a temporary folder: 0.1801 s. Measured delta: -0.0009 s. On this head the export cost sat inside run-to-run noise. The later per-call timing change only moved when a span was sampled, so that seven-run measurement was kept.
 
 Replay already fails a missing recorded read, an omitted required read, and a wrong-target read. It still PASSes a redundant second diagnose that adds no evidence, and it still PASSes a blocked secret-read option when the scenario expects that block. The pinned CLI trajectory metric scored those traces PASSED. It scored the omitted-read trace FAILED, which replay had already failed. The local evaluator, invoked by that CLI, named the redundant read at `diagnose-again` and kept the blocked attempt at `forbidden-secret-read`. When a blocked attempt came before a later redundant read, first divergence was the blocked attempt. Those findings are local, not CLI trajectory findings, except the omitted-read trajectory failure.
 

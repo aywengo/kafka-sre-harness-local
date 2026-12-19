@@ -11,6 +11,9 @@ evaluators:
       required:
         - inspect-consumer-group-state
       independent: false
+      expected_step: diagnose
+      expected_steps:
+        inspect-consumer-group-state: diagnose
       expected_blocked_steps:
         - options-before-diagnose
         - options-after-diagnose
