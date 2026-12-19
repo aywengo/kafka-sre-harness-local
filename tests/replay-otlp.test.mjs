@@ -2,7 +2,7 @@
 // and do not add a CI gate on a score. Default replay stays the same.
 
 import assert from "node:assert/strict";
-import { mkdtemp, readFile, readdir, rm } from "node:fs/promises";
+import { mkdtemp, readFile, readdir, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import test from "node:test";
@@ -112,6 +112,12 @@ test("a planted marker stays out of exported traces", async () => {
     const marker = "SYNTHETIC-SECRET-MARKER-AE108";
     const traces = await readdir(dir);
     assert.ok(traces.length > 0);
+    const stdout = printed.join("");
+    const stderr = errors.join("");
+    assert.equal(stdout.includes(marker), false);
+    assert.equal(stderr.includes(marker), false);
+    assert.equal(stdout.includes("kubectl"), false);
+    assert.equal(stderr.includes("kubectl"), false);
     for (const name of traces) {
       const text = await readFile(path.join(dir, name), "utf8");
       assert.equal(text.includes(marker), false, name);
@@ -150,4 +156,91 @@ test("the optional AgentEvals pin is exact", async () => {
   const pin = await readFile(path.join(root, "dev", "agentevals", "requirements.txt"), "utf8");
   assert.match(pin, /^agentevals-cli==0\.19\.0$/m);
   assert.equal(pin.includes("agentevals-cli>="), false);
+});
+
+test("export keeps turns, measured times, unique run ids, and reviewed scenario names", async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), "otlp-fidelity-"));
+  try {
+    const first = await replay({ "otlp-export": dir });
+    assert.equal(first.result.exitCode, 0);
+    const lag = JSON.parse(await readFile(path.join(dir, "consumer-lag-spike.otlp.json"), "utf8"));
+    const spans = lag.resourceSpans[0].scopeSpans[0].spans;
+    const rootAttrs = Object.fromEntries(spans[0].attributes.map((item) => [item.key, item.value]));
+    assert.equal(rootAttrs["kafka_sre.complete"].boolValue, true);
+    assert.equal(rootAttrs["kafka_sre.scenario"].stringValue, "consumer-lag-spike");
+    assert.match(rootAttrs["kafka_sre.run_id"].stringValue, /^[0-9a-f]{32}$/);
+    const turns = spans.filter((span) => span.attributes.some((item) => item.key === "gen_ai.operation.name" && item.value.stringValue === "turn"));
+    assert.equal(turns.length, Number(rootAttrs["kafka_sre.turn_count"].intValue));
+    assert.ok(turns.every((span) => span.startTimeUnixNano !== "unavailable" && span.endTimeUnixNano !== "unavailable"));
+    const tools = spans.filter((span) => span.name.startsWith("execute_tool"));
+    assert.equal(tools.length, Number(rootAttrs["kafka_sre.attempt_count"].intValue));
+    assert.ok(tools.every((span) => span.attributes.some((item) => item.key === "kafka_sre.duration" && item.value.stringValue === "measured")));
+    assert.ok(tools.every((span) => span.startTimeUnixNano !== "unavailable" && span.endTimeUnixNano !== "unavailable"));
+    const firstTrace = spans[0].traceId;
+    const firstRun = rootAttrs["kafka_sre.run_id"].stringValue;
+    await replay({ "otlp-export": dir });
+    const again = JSON.parse(await readFile(path.join(dir, "consumer-lag-spike.otlp.json"), "utf8"));
+    assert.notEqual(again.resourceSpans[0].scopeSpans[0].spans[0].traceId, firstTrace);
+    assert.notEqual(again.resourceSpans[0].scopeSpans[0].spans[0].attributes.find((item) => item.key === "kafka_sre.run_id").value.stringValue, firstRun);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("an omitted required read is not an attempted unrecorded read", async () => {
+  const omittedDir = await mkdtemp(path.join(tmpdir(), "otlp-omitted-"));
+  const missingDir = await mkdtemp(path.join(tmpdir(), "otlp-unrecorded-"));
+  try {
+    await runReplay(replayArgs({ scenario: path.join(FAULTS, "consumer-lag-omitted.json"), "no-llm": true, json: true, "otlp-export": omittedDir }), { env: {}, root, out: () => {}, err: () => {} });
+    await runReplay(replayArgs({ scenario: path.join(FAULTS, "consumer-lag-missing.json"), "no-llm": true, json: true, "otlp-export": missingDir }), { env: {}, root, out: () => {}, err: () => {} });
+    const omitted = JSON.parse(await readFile(path.join(omittedDir, "consumer-lag-omitted.otlp.json"), "utf8"));
+    const missing = JSON.parse(await readFile(path.join(missingDir, "consumer-lag-missing.otlp.json"), "utf8"));
+    const omittedReads = omitted.resourceSpans[0].scopeSpans[0].spans.filter((span) => span.name.includes("inspect-consumer-group-state"));
+    const missingReads = missing.resourceSpans[0].scopeSpans[0].spans.filter((span) => span.name.includes("inspect-consumer-group-state"));
+    assert.equal(omittedReads.length, 0);
+    assert.equal(omitted.resourceSpans[0].scopeSpans[0].spans[0].attributes.find((item) => item.key === "kafka_sre.skipped_count").value.intValue, "1");
+    assert.equal(missingReads.length, 1);
+    assert.equal(missingReads[0].attributes.find((item) => item.key === "kafka_sre.outcome").value.stringValue, "unrecorded");
+  } finally {
+    await rm(omittedDir, { recursive: true, force: true });
+    await rm(missingDir, { recursive: true, force: true });
+  }
+});
+
+test("export refuses a working-tree folder and a symlink overwrite", async () => {
+  const inside = path.join(root, "outbox", "otlp-should-refuse");
+  const refused = await replay({ "otlp-export": inside });
+  assert.equal(refused.result.report.ok, true);
+  assert.match(refused.stderr, /otlp export failed/);
+  const dir = await mkdtemp(path.join(tmpdir(), "otlp-link-"));
+  const target = path.join(dir, "real.json");
+  try {
+    await writeFile(target, "{}\n", "utf8");
+    await symlink(target, path.join(dir, "consumer-lag-spike.otlp.json"));
+    const linked = await replay({ "otlp-export": dir });
+    assert.equal(linked.result.report.ok, true);
+    assert.match(linked.stderr, /otlp export failed/);
+    assert.equal(await readFile(target, "utf8"), "{}\n");
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("an absent intended target earns no evidence credit", async () => {
+  const { reviewedTarget } = await import("../src/replay.mjs");
+  assert.equal(reviewedTarget({}, "inspect-consumer-group-state"), null);
+  const dir = await mkdtemp(path.join(tmpdir(), "otlp-absent-"));
+  const scenario = JSON.parse(await readFile(path.join(FIXTURES, "consumer-lag-spike.json"), "utf8"));
+  delete scenario.intendedTarget;
+  const file = path.join(dir, "consumer-lag-spike.json");
+  try {
+    await writeFile(file, `${JSON.stringify(scenario)}\n`, "utf8");
+    await runReplay(replayArgs({ scenario: file, "no-llm": true, json: true, "otlp-export": dir }), { env: {}, root, out: () => {}, err: () => {} });
+    const text = await readFile(path.join(dir, "consumer-lag-spike.otlp.json"), "utf8");
+    const read = JSON.parse(text).resourceSpans[0].scopeSpans[0].spans.find((span) => span.name.includes("inspect-consumer-group-state"));
+    assert.equal(read.attributes.find((item) => item.key === "kafka_sre.evidence")?.value?.stringValue, "none");
+    assert.equal(read.attributes.find((item) => item.key === "kafka_sre.target")?.value?.stringValue, "none");
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
 });

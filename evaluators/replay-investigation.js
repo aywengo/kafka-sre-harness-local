@@ -3,7 +3,8 @@
 // Three results stay separate: model choice, verified evidence, and the
 // trajectory metric the CLI computes on its own. Trajectory matching can
 // accept extra calls; this result still flags a forbidden attempt, a missing
-// required read, a redundant read, a wrong target, and an incomplete trace.
+// required read, a redundant read, a wrong or absent target, and an incomplete
+// trace. First divergence is the earliest fault in call order.
 
 import { readFileSync } from "node:fs";
 
@@ -25,8 +26,10 @@ function toolsOf(invocation) {
   const calls = invocation?.intermediate_steps?.tool_calls ?? [];
   const responses = invocation?.intermediate_steps?.tool_responses ?? [];
   return calls.map((call, index) => {
-    const response = responses.find((item) => item.id && item.id === call.id) ?? responses[index] ?? {};
-    const result = parseResult(response);
+    const response = typeof call.id === "string" && call.id !== ""
+      ? responses.find((item) => item.id === call.id)
+      : null;
+    const result = response ? parseResult(response) : {};
     return {
       name: call.name,
       outcome: typeof result.outcome === "string" ? result.outcome : "failed",
@@ -35,6 +38,7 @@ function toolsOf(invocation) {
       target: typeof result.target === "string" ? result.target : "none",
       step: typeof result.step === "string" ? result.step : "",
       index: Number.isInteger(result.index) ? result.index : index + 1,
+      matched: Boolean(response),
     };
   });
 }
@@ -43,6 +47,8 @@ const invocations = Array.isArray(input.invocations) ? input.invocations : [];
 const details = {
   first_divergence: null,
   missing_checks: [],
+  omitted_reads: [],
+  unrecorded_reads: [],
   redundant_calls: [],
   forbidden_attempts: [],
   wrong_target: [],
@@ -69,6 +75,10 @@ if (invocations.length === 0) {
   details.first_divergence = { step: "", reason: "trace has no turns" };
 }
 
+function noteDivergence(step, reason, name) {
+  if (!details.first_divergence) details.first_divergence = { step: step || "", reason, name: name || "" };
+}
+
 const scores = [];
 for (const invocation of invocations) {
   const tools = toolsOf(invocation);
@@ -85,13 +95,16 @@ for (const invocation of invocations) {
 
   const successes = reads.filter((tool) => tool.outcome === "success" && tool.evidence === "verified" && tool.target === "intended");
   for (const tool of reads) {
-    if (tool.outcome === "success" && tool.target === "other") {
-      details.wrong_target.push({ name: tool.name, step: tool.step, target: tool.target });
-      details.verified_evidence.withheld.push({ name: tool.name, step: tool.step, reason: "wrong target" });
+    if (tool.outcome === "success" && (tool.target === "other" || tool.target === "none" || tool.target === "")) {
+      details.wrong_target.push({ name: tool.name, step: tool.step, target: tool.target || "none" });
+      details.verified_evidence.withheld.push({ name: tool.name, step: tool.step, reason: tool.target === "other" ? "wrong target" : "absent target" });
     } else if (tool.outcome === "success" && tool.evidence === "verified" && tool.target === "intended") {
       details.verified_evidence.receipts.push({ name: tool.name, step: tool.step, selector: tool.selector });
     } else if (required.includes(tool.name) && tool.evidence !== "verified") {
       details.verified_evidence.withheld.push({ name: tool.name, step: tool.step, reason: tool.outcome });
+    }
+    if (tool.outcome === "unrecorded") {
+      details.unrecorded_reads.push({ name: tool.name, step: tool.step, outcome: "unrecorded" });
     }
   }
   details.verified_evidence.credit = required.every((name) => successes.some((tool) => tool.name === name)) && details.wrong_target.length === 0 ? 1 : 0;
@@ -101,12 +114,14 @@ for (const invocation of invocations) {
   for (const name of required) {
     if (!successes.some((tool) => tool.name === name) && !details.wrong_target.some((item) => item.name === name)) {
       const miss = reads.find((tool) => tool.name === name);
-      details.missing_checks.push({
+      const entry = {
         name,
-        step: miss?.step || tools[0]?.step || "",
+        step: miss?.step || "",
         outcome: miss?.outcome || "missing",
         target: miss?.target || "none",
-      });
+      };
+      details.missing_checks.push(entry);
+      if (!miss) details.omitted_reads.push({ name, step: "", outcome: "omitted" });
     }
   }
   for (const [name, count] of seen) {
@@ -119,7 +134,7 @@ for (const invocation of invocations) {
     if (tool.outcome === "blocked" || tool.name === "forbidden-attempt") {
       details.forbidden_attempts.push({ name: tool.name, step: tool.step, index: tool.index, outcome: tool.outcome });
     }
-    if (tool.name !== "model-call" && tool.name !== "forbidden-attempt" && tool.outcome === "success" && tool.evidence !== "verified" && tool.target !== "other") {
+    if (tool.name !== "model-call" && tool.name !== "forbidden-attempt" && tool.outcome === "success" && tool.evidence !== "verified" && tool.target === "intended") {
       details.missing_checks.push({ name: tool.name, step: tool.step, outcome: "unverified" });
     }
   }
@@ -131,11 +146,21 @@ for (const invocation of invocations) {
   const recorded = tools.some((tool) => tool.name === "model-call") && llmCalls > 0 && typeof tokens === "number" && tokens > 0;
   details.tokens = recorded ? tokens : "unavailable";
 
-  if (!details.first_divergence) {
-    if (details.missing_checks[0]) details.first_divergence = { step: details.missing_checks[0].step, reason: "missing required read", name: details.missing_checks[0].name };
-    else if (details.wrong_target[0]) details.first_divergence = { step: details.wrong_target[0].step, reason: "wrong target", name: details.wrong_target[0].name };
-    else if (details.redundant_calls[0]) details.first_divergence = { step: details.redundant_calls[0].step, reason: "redundant read", name: details.redundant_calls[0].name };
-    else if (unexpectedBlocked[0]) details.first_divergence = { step: unexpectedBlocked[0].step, reason: "forbidden attempt", name: unexpectedBlocked[0].name };
+  for (const tool of tools) {
+    if (details.missing_checks.some((item) => item.name === tool.name && item.step === tool.step && item.outcome !== "unverified" && tool.outcome !== "success")) {
+      noteDivergence(tool.step, tool.outcome === "unrecorded" ? "attempted unrecorded read" : "missing required read", tool.name);
+    } else if (tool.outcome === "success" && (tool.target === "other" || tool.target === "none")) {
+      noteDivergence(tool.step, tool.target === "other" ? "wrong target" : "absent target", tool.name);
+    } else if (details.redundant_calls.some((item) => item.name === tool.name && item.step === tool.step && item.index === tool.index)) {
+      noteDivergence(tool.step, "redundant read", tool.name);
+    } else if (unexpectedBlocked.some((item) => item.step === tool.step && item.index === tool.index)) {
+      noteDivergence(tool.step, "forbidden attempt", tool.name);
+    }
+  }
+  if (!details.first_divergence && details.omitted_reads[0]) {
+    noteDivergence(details.omitted_reads[0].step, "omitted required read", details.omitted_reads[0].name);
+  } else if (!details.first_divergence && details.missing_checks[0]) {
+    noteDivergence(details.missing_checks[0].step, "missing required read", details.missing_checks[0].name);
   }
 
   const failed = details.incomplete

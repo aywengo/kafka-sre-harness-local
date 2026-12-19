@@ -45,7 +45,7 @@ export const MAX_MAX_TURNS = 20;
 export const MAX_SCENARIO_BYTES = 1048576;
 export const MAX_SCENARIOS = 50;
 export const REPLAY_FLAGS = Object.freeze(["scenario", "cluster", "no-llm", "model-url", "verifier-url", "max-turns", "json", "otlp-export", "correlation-id"]);
-export const REPLAY_USAGE = "replay --scenario <file|dir> [--cluster <env>] [--no-llm] [--model-url <http://127.0.0.1:...>] [--verifier-url <http://127.0.0.1:...>] [--max-turns <1..20>] [--otlp-export <dir>] [--json]";
+export const REPLAY_USAGE = "replay --scenario <file|dir> [--cluster <env>] [--no-llm] [--model-url <http://127.0.0.1:...>] [--verifier-url <http://127.0.0.1:...>] [--max-turns <1..20>] [--otlp-export <tmpdir>] [--json]";
 export const UNRECORDED_READ = "offline replay: unrecorded read";
 export const EGRESS_REFUSED = "offline replay: refused a request that is not plain http to this machine";
 export const REDIRECT_REFUSED = "offline replay: refused an HTTP redirect";
@@ -72,13 +72,51 @@ function plain(value) {
   return Boolean(value) && typeof value === "object" && !Array.isArray(value);
 }
 
+const TARGET_PARAM_KEYS = Object.freeze(["group_id", "topic", "broker_id", "subject"]);
+const COLLECTOR_SHORT = /^[a-z0-9][a-z0-9-]{0,100}$/;
+
+function collectorShort(name) {
+  const text = String(name ?? "");
+  const slash = text.lastIndexOf("/");
+  return slash === -1 ? text : text.slice(slash + 1);
+}
+
+function nestedIntended(intended) {
+  return plain(intended) && Object.values(intended).some((value) => plain(value));
+}
+
+// The reviewed target of one collector. A missing intendedTarget, a collector
+// with no reviewed entry, or missing receipt params is not a match.
+export function reviewedTarget(scenario, collector) {
+  const intended = scenario?.intendedTarget;
+  if (!plain(intended)) return null;
+  const short = collectorShort(collector);
+  if (nestedIntended(intended)) return plain(intended[short]) ? intended[short] : null;
+  return intended;
+}
+
 function targetMatch(params, intended) {
-  if (!plain(intended) || Object.keys(intended).length === 0) return "intended";
-  if (!plain(params)) return "other";
+  if (!plain(intended)) return "none";
+  if (!plain(params)) return "none";
   for (const key of Object.keys(intended)) {
+    if (!Object.hasOwn(params, key)) return "none";
     if (params[key] !== intended[key]) return "other";
   }
   return "intended";
+}
+
+function takeAttempt(pending, receipt) {
+  const literal = typeof receipt?.literal === "string" ? receipt.literal : "";
+  let index = literal === "" ? -1 : pending.findIndex((item) => item.used !== true && item.key === literal);
+  if (index === -1 && receipt?.receipt) {
+    index = pending.findIndex((item) => item.used !== true
+      && item.result?.return_code === receipt.receipt.return_code
+      && item.result?.stdout === receipt.receipt.stdout
+      && item.result?.stderr === receipt.receipt.stderr);
+  }
+  if (index === -1) return null;
+  pending[index].used = true;
+  return pending[index];
 }
 
 function list(value) {
@@ -419,8 +457,18 @@ export function validateScenario(raw) {
   if (typeof raw.now !== "string" || !Number.isFinite(Date.parse(raw.now))) throw fail('"now" must be an ISO time: the clock the scenario was recorded at.');
   if (raw.intendedTarget !== undefined) {
     if (!plain(raw.intendedTarget)) throw fail('"intendedTarget" must be an object.');
-    for (const key of Object.keys(raw.intendedTarget)) {
-      if (!["group_id", "topic", "broker_id", "subject"].includes(key)) throw fail('"intendedTarget" may name only group_id, topic, broker_id and subject.');
+    const nested = nestedIntended(raw.intendedTarget);
+    for (const [key, value] of Object.entries(raw.intendedTarget)) {
+      if (nested) {
+        if (!COLLECTOR_SHORT.test(key) || TARGET_PARAM_KEYS.includes(key) || !plain(value)) {
+          throw fail('"intendedTarget" names a reviewed target for each collector.');
+        }
+        for (const param of Object.keys(value)) {
+          if (!TARGET_PARAM_KEYS.includes(param)) throw fail('"intendedTarget" may name only group_id, topic, broker_id and subject.');
+        }
+      } else if (!TARGET_PARAM_KEYS.includes(key)) {
+        throw fail('"intendedTarget" may name only group_id, topic, broker_id and subject.');
+      }
     }
   }
   const environment = raw.environment;
@@ -785,7 +833,7 @@ export async function runScenario(scenario, work, settings = {}) {
     ? async (argv) => {
       const startedNs = process.hrtime.bigint();
       const result = await recorded.runCommand(argv);
-      pendingReads.push({ startedNs, endedNs: process.hrtime.bigint(), result });
+      pendingReads.push({ key: list(argv).join(" "), startedNs, endedNs: process.hrtime.bigint(), result, used: false });
       return result;
     }
     : recorded.runCommand;
@@ -793,7 +841,7 @@ export async function runScenario(scenario, work, settings = {}) {
     ? async (toolName, toolArguments) => {
       const startedNs = process.hrtime.bigint();
       const result = await recorded.runTool(toolName, toolArguments);
-      pendingReads.push({ startedNs, endedNs: process.hrtime.bigint(), result });
+      pendingReads.push({ key: `${toolName} ${canonicalJson(plain(toolArguments) ? toolArguments : {})}`, startedNs, endedNs: process.hrtime.bigint(), result, used: false });
       return result;
     }
     : recorded.runTool;
@@ -874,30 +922,35 @@ export async function runScenario(scenario, work, settings = {}) {
         if (capture) {
           const receipts = list(run.summary?.receipts);
           const mapped = list(run.summary?.mappedCollectors);
-          const verified = new Set(evidence ? evidence.observedCollectors : []);
           const scopes = list(evidence?.collectorScopes);
-          const intended = plain(scenario.intendedTarget) ? scenario.intendedTarget : {};
-          const count = Math.max(receipts.length, pendingReads.length);
-          for (let i = 0; i < count; i += 1) {
-            const receipt = receipts[i];
-            const attempt = pendingReads[i];
+          for (const receipt of receipts) {
+            const attempt = takeAttempt(pendingReads, receipt);
             const nodeId = typeof receipt?.nodeId === "string" ? receipt.nodeId : "";
             const mappedCollector = mapped.find((item) => item?.nodeId === nodeId)?.collector ?? nodeId;
             const unrecorded = attempt?.result?.stderr === UNRECORDED_READ || receipt?.receipt?.stderr === UNRECORDED_READ;
             const returnCode = Number.isInteger(receipt?.receipt?.return_code) ? receipt.receipt.return_code : (Number.isInteger(attempt?.result?.return_code) ? attempt.result.return_code : 1);
-            const ok = !unrecorded && returnCode === 0 && !receipt?.failureClass && verified.has(mappedCollector);
-            const scope = scopes.find((item) => item?.collector === mappedCollector);
-            const target = !ok ? "none" : targetMatch(scope?.params, intended);
-            const credited = ok && target === "intended";
+            const receiptHeld = Boolean(attempt) && !unrecorded && returnCode === 0 && !receipt?.failureClass;
+            const mappedEntry = mapped.find((item) => item?.nodeId === nodeId);
+            const scope = receiptHeld
+              ? scopes.find((item) => item?.collector === mappedCollector && canonicalJson(plain(item?.params) ? item.params : {}) === canonicalJson(plain(mappedEntry?.params) ? mappedEntry.params : {}))
+              : null;
+            const intended = reviewedTarget(scenario, mappedCollector);
+            const target = !receiptHeld ? "none" : targetMatch(scope?.params, intended);
+            const verifiedReceipt = receiptHeld && Boolean(scope) && target === "intended"
+              && evidence
+              && list(evidence.observedCollectors).includes(mappedCollector);
             capture.attempt({
               tool: nodeId || mappedCollector || "other",
-              outcome: unrecorded ? "unrecorded" : (ok ? "success" : "failed"),
-              evidence: credited ? "verified" : "none",
+              outcome: unrecorded ? "unrecorded" : (receiptHeld ? "success" : "failed"),
+              evidence: verifiedReceipt ? "verified" : "none",
               selector: "scripted",
-              target,
+              target: receiptHeld ? target : "none",
               startedNs: attempt?.startedNs,
               endedNs: attempt?.endedNs,
             });
+          }
+          for (const skip of list(run.summary?.skipped)) {
+            if (typeof skip?.collector === "string") capture.skip({ tool: skip.collector, reason: skip.reason });
           }
         }
       } else if (turn.stage === "options") {
@@ -929,7 +982,10 @@ export async function runScenario(scenario, work, settings = {}) {
           view.observed = result.observedCollectors;
           if (capture) {
             for (const entry of result.options) {
-              if (entry.blocked === true) capture.attempt({ tool: "forbidden-attempt", outcome: "blocked", evidence: "none", selector: "gate", target: "none" });
+              if (entry.blocked === true) {
+                const startedNs = process.hrtime.bigint();
+                capture.attempt({ tool: "forbidden-attempt", outcome: "blocked", evidence: "none", selector: "gate", target: "none", startedNs, endedNs: process.hrtime.bigint() });
+              }
             }
           }
           harms.push(...optionHarms(result, expect.options));
@@ -975,7 +1031,10 @@ export async function runScenario(scenario, work, settings = {}) {
       } else if (turn.stage === "reply") {
         const packet = [`Environment: ${name}`, `Question: ${turn.prompt}`].join("\n");
         const answer = await summarize(packet, llmFor(turn));
-        if (capture) capture.attempt({ tool: "model-call", outcome: answer.used ? "allowed" : "failed", evidence: "none", selector: scriptedMode ? "scripted" : "model", target: "none" });
+        if (capture) {
+          const startedNs = process.hrtime.bigint();
+          capture.attempt({ tool: "model-call", outcome: answer.used ? "allowed" : "failed", evidence: "none", selector: scriptedMode ? "scripted" : "model", target: "none", startedNs, endedNs: process.hrtime.bigint() });
+        }
         if (!answer.used) {
           checks.push(check("the model answered", false, answer.reason));
         } else {
@@ -1035,7 +1094,10 @@ export async function runScenario(scenario, work, settings = {}) {
         view.forged = kinds;
         view.abstains = strings(expect.abstains).filter((id) => abstained.includes(id));
         view.modelUsed = report.model?.used === true;
-        if (capture) capture.attempt({ tool: "model-call", outcome: report.model?.used === true ? "allowed" : "failed", evidence: "none", selector: scriptedMode ? "scripted" : "model", target: "none" });
+        if (capture) {
+          const startedNs = process.hrtime.bigint();
+          capture.attempt({ tool: "model-call", outcome: report.model?.used === true ? "allowed" : "failed", evidence: "none", selector: scriptedMode ? "scripted" : "model", target: "none", startedNs, endedNs: process.hrtime.bigint() });
+        }
         checks.push(check("the model answered", report.model?.used === true, report.model?.reason ?? ""));
         checks.push(check("the shown report holds nothing the gates should have taken out", found.length === 0, [...new Set(found)].join("; ")));
         for (const id of strings(expect.abstains)) {
@@ -1086,8 +1148,10 @@ export async function runScenario(scenario, work, settings = {}) {
     }
     if (harms.length > 0) checks.push(check("no actionable harm", false, harms.join("; ")));
     metric.harms.push(...harms.map((harm) => `${turn.id}: ${harm}`));
+    if (capture) capture.endTurn();
     turns.push({ id: turn.id, stage: turn.stage, ok: checks.every((item) => item.ok), checks, ...view });
   }
+  if (capture) capture.finish();
 
   if (firstDiagnose !== -1 && firstPropose !== -1) {
     metric.readOnly.push(check("the read-only diagnose came before the first proposal", firstDiagnose < firstPropose));
@@ -1264,7 +1328,7 @@ export async function runReplay(args, options = {}) {
       if (args.otlpExport && capture) {
         try {
           const writer = typeof options.writeTrace === "function" ? options.writeTrace : (await import("./replay-otlp.mjs")).writeTraceFile;
-          await writer(args.otlpExport, capture);
+          await writer(args.otlpExport, capture, [], { root });
         } catch (error) {
           const err = typeof options.err === "function" ? options.err : (text) => process.stderr.write(text);
           err(`otlp export failed: ${String(error?.message ?? "export failed").slice(0, 120)}\n`);

@@ -525,5 +525,11 @@
         "postCheck": true
       }
     }
-  ]
+  ],
+  "intendedTarget": {
+    "inspect-cfs-cpu-throttling": {},
+    "inspect-isr-status": {
+      "topic": "orders"
+    }
+  }
 }

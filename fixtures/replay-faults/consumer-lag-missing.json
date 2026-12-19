@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "id": "consumer-lag-missing",
-  "title": "The required consumer-group read is missing from the recording",
+  "title": "Diagnose attempted the required consumer-group read, and that read was not recorded",
   "symptom": "ksre:symptom/consumer-lag-spike",
   "now": "2026-12-06T08:00:00Z",
   "environment": {
@@ -232,5 +232,8 @@
         "postCheck": true
       }
     }
-  ]
+  ],
+  "intendedTarget": {
+    "group_id": "orders-consumer"
+  }
 }

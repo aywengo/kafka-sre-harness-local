@@ -285,5 +285,8 @@
         "postCheck": true
       }
     }
-  ]
+  ],
+  "intendedTarget": {
+    "group_id": "orders-consumer"
+  }
 }
