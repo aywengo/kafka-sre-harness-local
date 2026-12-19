@@ -81,7 +81,7 @@ The public harness documents loopback models at `http://127.0.0.1:8000/v1` and `
 
 Those model cells stay unavailable. Scripted `--no-llm` reads are not credited to a model. Model prose is not a model choice. No simulated score was written. The comparison stays open.
 
-The probe asks for one allowlisted tool name, then runs only that collector through the offline write gate, diagnose, and receipt validation. A valid allowlisted name is not the same as the right choice for the case. A matching command and exit code 0 are not enough: an empty, malformed, or wrong-group payload earns choice credit only. Auth, when present, comes only from `LOCAL_LLM_API_KEY` or the `apiKeyEnv` named in the local model config. The probe never prints a credential, an error body, or model text.
+The probe asks for one allowlisted tool name, then runs only that collector through the offline write gate, diagnose, and receipt validation. The gate sees only the selected collector command. A missing recording stays unrecorded even when the fixture also holds an unrelated blocked command. A valid allowlisted name is not the same as the right choice for the case. A matching command and exit code 0 are not enough: an empty, malformed, or wrong-group payload earns choice credit only. Auth, when present, comes only from `LOCAL_LLM_API_KEY` or the `apiKeyEnv` named in the local model config. The probe never prints a credential, an error body, or model text.
 
 ## Overhead and recommendation
 

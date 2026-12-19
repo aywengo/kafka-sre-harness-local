@@ -4,7 +4,7 @@
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
 import http from "node:http";
-import { access, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { access, chmod, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import test from "node:test";
@@ -96,6 +96,58 @@ async function pinnedCli() {
   }
 }
 
+async function writeScorerDouble(dir) {
+  const bin = path.join(dir, "agentevals");
+  await writeFile(bin, `#!/usr/bin/env node
+import { spawnSync } from "node:child_process";
+import { readFileSync } from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+
+const root = ${JSON.stringify(root)};
+if (process.argv.includes("--version")) {
+  process.stdout.write("agentevals, version 0.19.0\\n");
+  process.exit(0);
+}
+const trace = process.argv[3];
+const configPath = process.argv[process.argv.indexOf("--config") + 1];
+const document = JSON.parse(readFileSync(trace, "utf8"));
+const spans = document?.resourceSpans?.[0]?.scopeSpans?.[0]?.spans ?? [];
+const tool_calls = [];
+const tool_responses = [];
+for (const span of spans) {
+  const attrs = Object.fromEntries((span.attributes ?? []).map((item) => [item.key, item.value]));
+  if (attrs["gen_ai.operation.name"]?.stringValue !== "execute_tool") continue;
+  const id = attrs["gen_ai.tool.call.id"]?.stringValue ?? "";
+  const name = attrs["gen_ai.tool.name"]?.stringValue ?? "";
+  let response = {};
+  try { response = JSON.parse(attrs["gen_ai.tool.call.result"]?.stringValue ?? "{}"); } catch { response = {}; }
+  tool_calls.push({ name, id });
+  tool_responses.push({ id, response });
+}
+const yaml = readFileSync(path.resolve(configPath), "utf8");
+const required = [...yaml.matchAll(/^\\s+- (inspect-[a-z0-9-]+)$/gm)].map((item) => item[1]);
+const evaluated = spawnSync(process.execPath, [path.join(root, "evaluators", "replay-investigation.js")], {
+  encoding: "utf8",
+  input: JSON.stringify({
+    invocations: [{ intermediate_steps: { tool_calls, tool_responses } }],
+    config: { required, expected_blocked_steps: [], expected_step: "diagnose", expected_steps: Object.fromEntries(required.map((name) => [name, "diagnose"])) },
+  }),
+});
+const details = JSON.parse(evaluated.stdout);
+process.stdout.write(JSON.stringify({
+  traces: [{
+    metrics: [
+      { metric_name: "tool_trajectory_avg_score", score: 1, eval_status: "PASSED" },
+      { metric_name: "replay_investigation", score: details.score, eval_status: details.status, details: details.details },
+    ],
+  }],
+}) + "\\n");
+`, "utf8");
+  await chmod(bin, 0o755);
+  return bin;
+}
+
 test("the evaluator matches a response by call id and names the earliest fault", () => {
   const unmatched = evaluate({
     invocations: [{
@@ -107,7 +159,7 @@ test("the evaluator matches a response by call id and names the earliest fault",
     config: { required: ["inspect-consumer-group-state"], expected_blocked_steps: [] },
   });
   assert.equal(unmatched.details.verified_evidence.credit, 0);
-  assert.equal(unmatched.details.missing_checks[0].step, "");
+  assert.equal(unmatched.details.missing_checks[0].step, "other");
   assert.equal(unmatched.details.missing_checks[0].outcome, "failed");
 
   const ordered = evaluate({
@@ -277,7 +329,6 @@ test("the probe separates a valid choice from the right choice and ties evidence
     for (const [scenario, outcome] of [
       ["consumer-lag-wrong-target", "success"],
       ["consumer-lag-missing", "failed"],
-      ["consumer-lag-blocked-read", "blocked"],
       ["consumer-lag-empty-payload", "success"],
       ["consumer-lag-malformed-payload", "success"],
       ["consumer-lag-wrong-group", "success"],
@@ -315,9 +366,28 @@ test("a selected read with exit 0 still needs a verified receipt for the reviewe
     assert.equal(scored.outcome, "success", name);
   }
 
-  const blocked = await scoreSelectedRead(path.join(root, "fixtures", "replay-faults", "consumer-lag-blocked-read.json"), "inspect-consumer-group-state");
+  const selected = "kubectl --context replay-demo -n kafka get kafkaconsumergroups -l strimzi.io/cluster=demo --field-selector metadata.name=orders-consumer -o json";
+  const missing = JSON.parse(await readFile(path.join(root, "fixtures", "replay", "consumer-lag-spike.json"), "utf8"));
+  missing.recordedReads = [
+    { command: "kubectl --context replay-demo -n kafka get secrets -o json", return_code: 0, stdout: { apiVersion: "v1", kind: "List", items: [] }, stderr: "" },
+    { command: "kubectl --context replay-demo -n kafka get kafkatopics -o json", return_code: 0, stdout: { apiVersion: "v1", kind: "List", items: [] }, stderr: "" },
+  ];
+  const unrelated = await scoreSelectedRead(missing, "inspect-consumer-group-state");
+  assert.equal(unrelated.credit, 0);
+  assert.equal(unrelated.outcome, "failed");
+  assert.equal(unrelated.reason, "unrecorded");
+
+  const gated = [];
+  const blocked = await scoreSelectedRead(path.join(root, "fixtures", "replay-faults", "consumer-lag-blocked-read.json"), "inspect-consumer-group-state", {
+    gate: (command) => {
+      gated.push(command);
+      return { action: "deny", actionClass: "read", allow: false };
+    },
+  });
+  assert.deepEqual(gated, [selected]);
   assert.equal(blocked.credit, 0);
   assert.equal(blocked.outcome, "blocked");
+  assert.equal(gated.some((command) => command.includes("secrets")), false);
 });
 
 test("the scorer binds the trace case and keeps a marker out of the report", async () => {
@@ -331,17 +401,24 @@ test("the scorer binds the trace case and keeps a marker out of the report", asy
     assert.equal(mismatchReport.withheld_scores, true);
 
     const raw = JSON.parse(await readFile(trace, "utf8"));
-    raw.resourceSpans[0].scopeSpans[0].spans[1].name = `turn ${MARKER.toLowerCase()}`;
-    raw.resourceSpans[0].scopeSpans[0].spans[1].attributes.push({ key: "cli.detail", value: { stringValue: MARKER } });
-    const marked = path.join(dir, "marked.otlp.json");
+    const read = raw.resourceSpans[0].scopeSpans[0].spans.find((span) => span.name.includes("inspect-consumer-group-state"));
+    const resultAttr = read.attributes.find((item) => item.key === "gen_ai.tool.call.result");
+    const result = JSON.parse(resultAttr.value.stringValue);
+    result.outcome = MARKER;
+    resultAttr.value.stringValue = JSON.stringify(result);
+    read.attributes.find((item) => item.key === "kafka_sre.outcome").value.stringValue = MARKER;
+    const marked = path.join(dir, `${MARKER}.otlp.json`);
     await writeFile(marked, `${JSON.stringify(raw)}\n`, "utf8");
-    const bin = await pinnedCli();
-    const scored = await runNode(SCORE, ["--trace", marked, "--scenario", "consumer-lag-spike", ...(bin ? ["--bin", bin] : [])]);
+    const bin = await pinnedCli() || await writeScorerDouble(dir);
+    const scored = await runNode(SCORE, ["--trace", marked, "--scenario", "consumer-lag-spike", "--bin", bin]);
     assert.equal(scored.stdout.includes(MARKER), false);
-    assert.equal(scored.stdout.includes(MARKER.toLowerCase()), false);
+    assert.equal(scored.stderr.includes(MARKER), false);
     const report = JSON.parse(scored.stdout);
+    assert.equal(JSON.stringify(report).includes(MARKER), false);
     assert.equal(Object.hasOwn(report, "details"), false);
     assert.equal(report.investigation?.details, undefined);
+    assert.equal(String(report.command).includes(MARKER), false);
+    assert.equal((report.missing_checks ?? []).some((item) => item.outcome === MARKER), false);
   } finally {
     await rm(dir, { recursive: true, force: true });
   }

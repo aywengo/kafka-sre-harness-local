@@ -33,6 +33,12 @@ export const OTLP_OUTCOMES = Object.freeze([
   "allowed",
   "unavailable",
 ]);
+export const REPORT_OUTCOMES = Object.freeze([
+  ...OTLP_OUTCOMES,
+  "missing",
+  "omitted",
+  "unverified",
+]);
 
 export const OTLP_SELECTORS = Object.freeze(["scripted", "model", "gate"]);
 export const OTLP_TARGETS = Object.freeze(["intended", "other", "none"]);
@@ -81,6 +87,7 @@ export const SECRET_SHAPES = Object.freeze([
 
 const TOOL_SET = new Set(OTLP_TOOL_NAMES);
 const OUTCOME_SET = new Set(OTLP_OUTCOMES);
+const REPORT_OUTCOME_SET = new Set(REPORT_OUTCOMES);
 const SELECTOR_SET = new Set(OTLP_SELECTORS);
 const TARGET_SET = new Set(OTLP_TARGETS);
 const REVIEWED_SET = new Set(REVIEWED_SCENARIO_IDS);
@@ -107,6 +114,11 @@ export function allowToolName(name) {
 
 export function allowOutcome(outcome) {
   return OUTCOME_SET.has(outcome) ? outcome : "failed";
+}
+
+export function allowReportOutcome(outcome, fallback = "failed") {
+  if (REPORT_OUTCOME_SET.has(outcome)) return outcome;
+  return REPORT_OUTCOME_SET.has(fallback) ? fallback : "failed";
 }
 
 export function allowSelector(selector) {

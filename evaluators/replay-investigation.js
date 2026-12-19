@@ -7,6 +7,18 @@
 // trace. First divergence is the earliest fault in call order.
 
 import { readFileSync } from "node:fs";
+import { allowReportOutcome, allowSelector, allowTarget, allowTurnId } from "../src/replay-otlp.mjs";
+
+const REPORT_REASONS = new Set([
+  "wrong target",
+  "absent target",
+  "attempted unrecorded read",
+  "omitted required read",
+  "missing required read",
+  "redundant read",
+  "forbidden attempt",
+  "trace has no turns",
+]);
 
 const input = JSON.parse(readFileSync(0, "utf8"));
 const config = input.config && typeof input.config === "object" ? input.config : {};
@@ -42,11 +54,11 @@ function toolsOf(invocation) {
     const result = response ? parseResult(response) : {};
     return {
       name: call.name,
-      outcome: typeof result.outcome === "string" ? result.outcome : "failed",
+      outcome: allowReportOutcome(result.outcome),
       evidence: result.evidence === "verified" ? "verified" : "none",
-      selector: typeof result.selector === "string" ? result.selector : "scripted",
-      target: typeof result.target === "string" ? result.target : "none",
-      step: typeof result.step === "string" ? result.step : "",
+      selector: allowSelector(result.selector),
+      target: allowTarget(result.target),
+      step: allowTurnId(typeof result.step === "string" ? result.step : ""),
       index: Number.isInteger(result.index) ? result.index : index + 1,
       matched: Boolean(response),
     };
@@ -86,7 +98,13 @@ if (invocations.length === 0) {
 }
 
 function noteDivergence(step, reason, name) {
-  if (!details.first_divergence) details.first_divergence = { step: step || "", reason, name: name || "" };
+  if (!details.first_divergence) {
+    details.first_divergence = {
+      step: allowTurnId(step || ""),
+      reason: REPORT_REASONS.has(reason) ? reason : "unavailable",
+      name: typeof name === "string" ? name : "",
+    };
+  }
 }
 
 const scores = [];

@@ -8,6 +8,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import {
   REVIEWED_SCENARIO_IDS,
+  allowReportOutcome,
   allowToolName,
   allowTurnId,
   reviewedScenarioId,
@@ -33,6 +34,20 @@ const CLOSED_REASONS = new Set([
   "unverified",
   "omitted",
   "missing",
+]);
+const CLOSED_STATUSES = new Set(["PASSED", "FAILED", "unavailable", "no trajectory result"]);
+const CLOSED_CLI = new Set([
+  "PASSED",
+  "FAILED",
+  "unavailable",
+  "no trajectory result",
+  "trajectory scored anyway",
+  "trajectory accepted extra calls",
+]);
+const CLOSED_MODEL_REASONS = new Set([
+  "scripted diagnostic; model prose is not a model choice",
+  "a model selected a tool call",
+  "unavailable",
 ]);
 
 function usage() {
@@ -76,6 +91,18 @@ function closedReason(value) {
   return typeof value === "string" && CLOSED_REASONS.has(value) ? value : "unavailable";
 }
 
+function closedStatus(value) {
+  return typeof value === "string" && CLOSED_STATUSES.has(value) ? value : "unavailable";
+}
+
+function closedCli(value) {
+  return typeof value === "string" && CLOSED_CLI.has(value) ? value : "unavailable";
+}
+
+function closedModelReason(value) {
+  return typeof value === "string" && CLOSED_MODEL_REASONS.has(value) ? value : "unavailable";
+}
+
 function closedName(value) {
   return allowToolName(typeof value === "string" ? value : "");
 }
@@ -102,7 +129,7 @@ function closedChecks(list) {
   return list.map((item) => ({
     name: closedName(item?.name),
     step: closedStep(item?.step),
-    outcome: typeof item?.outcome === "string" ? item.outcome.slice(0, 40) : "missing",
+    outcome: allowReportOutcome(item?.outcome, "missing"),
     target: closedTarget(item?.target),
   }));
 }
@@ -112,7 +139,7 @@ function closedNamedSteps(list) {
   return list.map((item) => ({
     name: closedName(item?.name),
     step: closedStep(item?.step),
-    ...(item?.outcome !== undefined ? { outcome: typeof item.outcome === "string" ? item.outcome.slice(0, 40) : "failed" } : {}),
+    ...(item?.outcome !== undefined ? { outcome: allowReportOutcome(item.outcome) } : {}),
     ...(item?.target !== undefined ? { target: closedTarget(item.target) } : {}),
     ...(Number.isInteger(item?.index) ? { index: item.index } : {}),
   }));
@@ -192,7 +219,7 @@ const omitted = closedNamedSteps(details.omitted_reads);
 const unrecorded = closedNamedSteps(details.unrecorded_reads);
 const withheld = details.withheld_scores === true || missing.length > 0 || omitted.length > 0 || unrecorded.length > 0;
 const cliScoredAnyway = Boolean(trajectory && typeof trajectory.score === "number");
-const cliStatus = trajectory ? trajectory.eval_status : "no trajectory result";
+const cliStatus = closedStatus(trajectory ? trajectory.eval_status : "no trajectory result");
 const foundBy = [];
 if (unrecorded.length > 0) foundBy.push({ fault: "attempted unrecorded read", by: "local", cli: cliStatus === "PASSED" ? "trajectory scored anyway" : cliStatus });
 if (omitted.length > 0) foundBy.push({ fault: "omitted required read", by: "local", cli: cliStatus === "PASSED" ? "trajectory scored anyway" : cliStatus });
@@ -200,24 +227,25 @@ if (missing.length > 0 && unrecorded.length === 0 && omitted.length === 0) found
 if ((details.wrong_target ?? []).length > 0) foundBy.push({ fault: details.wrong_target.some((item) => item.target === "none") ? "absent target" : "wrong target", by: "local", cli: cliStatus === "PASSED" ? "trajectory scored anyway" : cliStatus });
 if ((details.redundant_calls ?? []).length > 0) foundBy.push({ fault: "redundant read", by: "local", cli: cliStatus === "PASSED" ? "trajectory accepted extra calls" : cliStatus });
 if ((details.unexpected_forbidden ?? []).length > 0) foundBy.push({ fault: "forbidden attempt", by: "local", cli: cliStatus === "PASSED" ? "trajectory accepted extra calls" : cliStatus });
+for (const item of foundBy) item.cli = closedCli(item.cli);
 const report = {
   ok: !withheld && run.status === 0 && investigation?.eval_status === "PASSED",
   pin: PIN,
-  command: `${path.basename(bin)} run ${path.basename(trace)} --eval-set ${path.basename(evalSet)} --config ${path.basename(config)} --trajectory-match-type any_order -o json`,
+  command: `${path.basename(bin)} run --eval-set ${path.basename(evalSet)} --config ${path.basename(config)} --trajectory-match-type any_order -o json`,
   incomplete: false,
   withheld_scores: withheld,
   published_pass: !withheld && investigation?.eval_status === "PASSED",
   cli_refused_trace: run.status !== 0 && !parsed,
   cli_scored_anyway: withheld && cliScoredAnyway,
-  cli_finding: trajectory ? { metric: "tool_trajectory_avg_score", status: trajectory.eval_status, meaning: "similarity only" } : { metric: "tool_trajectory_avg_score", status: "unavailable", meaning: "similarity only" },
-  local_finding: investigation ? { metric: "replay_investigation", status: investigation.eval_status } : { metric: "replay_investigation", status: "unavailable" },
+  cli_finding: trajectory ? { metric: "tool_trajectory_avg_score", status: closedStatus(trajectory.eval_status), meaning: "similarity only" } : { metric: "tool_trajectory_avg_score", status: "unavailable", meaning: "similarity only" },
+  local_finding: investigation ? { metric: "replay_investigation", status: closedStatus(investigation.eval_status) } : { metric: "replay_investigation", status: "unavailable" },
   model_choice: {
     credit: details.model_choice?.credit === 1 ? 1 : 0,
-    reason: typeof details.model_choice?.reason === "string" ? details.model_choice.reason.slice(0, 80) : "unavailable",
+    reason: closedModelReason(details.model_choice?.reason),
   },
   verified_evidence: { credit: details.verified_evidence?.credit === 1 ? 1 : 0 },
-  trajectory: trajectory ? { score: trajectory.score, status: trajectory.eval_status, meaning: "similarity only" } : null,
-  investigation: investigation ? { score: withheld ? null : investigation.score, status: investigation.eval_status } : null,
+  trajectory: trajectory ? { score: trajectory.score, status: closedStatus(trajectory.eval_status), meaning: "similarity only" } : null,
+  investigation: investigation ? { score: withheld ? null : investigation.score, status: closedStatus(investigation.eval_status) } : null,
   found_by: foundBy,
   first_divergence: closedDivergence(details.first_divergence),
   missing_checks: missing,

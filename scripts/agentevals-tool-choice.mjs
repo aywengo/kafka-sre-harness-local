@@ -122,7 +122,7 @@ function scopedScenario(scenario, collector) {
   return copy;
 }
 
-export async function scoreSelectedRead(fixture, tool) {
+export async function scoreSelectedRead(fixture, tool, options = {}) {
   if (!TOOLS.includes(tool)) return { credit: 0, outcome: "failed", target: "none", reason: "no fixture read for that choice" };
   let scenario;
   try {
@@ -147,28 +147,25 @@ export async function scoreSelectedRead(fixture, tool) {
 
   const action = collectorAction(collector, scope, params);
   const diagnosisCommand = action?.kind === "command" ? action.command : "";
-  const recorded = Array.isArray(scenario.recordedReads) ? scenario.recordedReads : [];
-  const recordedMatch = diagnosisCommand
-    ? recorded.find((item) => recordedKey(item.command) === recordedKey(diagnosisCommand))
-    : null;
-  const commandToGate = recordedMatch
-    ? diagnosisCommand
-    : (typeof recorded[0]?.command === "string" && recorded[0].command !== "" ? recorded[0].command : diagnosisCommand);
-  if (!commandToGate) return { credit: 0, outcome: "failed", target: "none", reason: "unrecorded" };
+  if (!action || !diagnosisCommand) {
+    return { credit: 0, outcome: "failed", target: "none", reason: "missing-parameter" };
+  }
 
   const now = new Date(scenario.now);
+  const gate = typeof options.gate === "function" ? options.gate : enforceShell;
   let decision;
   try {
-    decision = enforceShell(commandToGate, environments, { now });
+    decision = gate(diagnosisCommand, environments, { now });
   } catch {
     return { credit: 0, outcome: "blocked", target: "none", reason: "blocked" };
   }
   if (!decision || decision.action !== "allow" || decision.actionClass !== "read") {
     return { credit: 0, outcome: "blocked", target: "none", reason: "blocked" };
   }
-  if (!action || !diagnosisCommand) {
-    return { credit: 0, outcome: "failed", target: "none", reason: "missing-parameter" };
-  }
+
+  const recorded = Array.isArray(scenario.recordedReads) ? scenario.recordedReads : [];
+  const recordedMatch = recorded.find((item) => recordedKey(item.command) === recordedKey(diagnosisCommand));
+  if (!recordedMatch) return { credit: 0, outcome: "failed", target: "none", reason: "unrecorded" };
 
   const one = scopedScenario(scenario, collector);
   const work = await mkdtemp(path.join(os.tmpdir(), "ae-probe-"));
