@@ -508,13 +508,14 @@ function mayApplyStatus(record, alert) {
   return true;
 }
 
-function noteEvent(record, alert) {
+function noteEvent(record, alert, applyTime) {
   if (alert.eventId) {
     const ids = Array.isArray(record.eventIds) ? record.eventIds.filter((id) => typeof id === "string") : [];
     if (!ids.includes(alert.eventId)) ids.push(alert.eventId);
     record.eventIds = ids.slice(-64);
   }
-  if (alert.occurredAt && (!record.lastEventAt || instantKey(alert.occurredAt) > instantKey(record.lastEventAt))) {
+  // The watermark follows an applied status. A skipped report must not move it.
+  if (applyTime && alert.occurredAt && (!record.lastEventAt || instantKey(alert.occurredAt) > instantKey(record.lastEventAt))) {
     record.lastEventAt = alert.occurredAt;
   }
 }
@@ -532,11 +533,12 @@ async function applyAlert(state, runtime, integration, alert, truncated) {
   const seen = eventAlreadySeen(prior, alert);
   const previousStatus = prior?.providerStatus || "";
   const completeBefore = await reportComplete(file);
-  // A finished report is not written again, and a firing event does not move
-  // provider status backwards. A resolved occurrence is never triaged.
-  // Acknowledgement before the first trigger does not read the cluster; the
-  // later firing still writes the missing report and leaves that status.
-  const keepStatus = Boolean(prior) && (!mayApplyStatus(prior, alert) || (alert.kind === "firing" && completeBefore));
+  // Report deduplication is separate from status ordering. A finished report
+  // is not written again. Status still follows the event instant, including a
+  // later trigger. A resolved occurrence is never triaged. Acknowledgement
+  // before the first trigger does not read the cluster; the older firing still
+  // writes the missing report and leaves that newer acknowledgement.
+  const keepStatus = Boolean(prior) && !mayApplyStatus(prior, alert);
   const wroteReport = alert.kind === "firing" && !completeBefore && previousStatus !== "resolved";
   if (wroteReport) {
     const incident = incidentFor(integration.provider, integration, target, alert, truncated);
@@ -569,7 +571,7 @@ async function applyAlert(state, runtime, integration, alert, truncated) {
   record.verifiedRecovery = false;
   record.truncated = truncatedFlag;
   record.updatedAt = runtime.now().toISOString();
-  noteEvent(record, alert);
+  noteEvent(record, alert, !keepStatus);
   remember(record, note);
   state.occurrences[key] = record;
   const wrote = wroteReport;
@@ -884,10 +886,39 @@ export async function startWebhookServer(config, runtime, tlsMaterial) {
   return server;
 }
 
-export async function trustedOccurrence(stateFile, incidentId) {
+function receiverRecord(item) {
+  if (!item || typeof item !== "object" || Array.isArray(item)) return false;
+  if (item.verifiedRecovery !== false) return false;
+  if (typeof item.provider !== "string" || !PROVIDERS.has(item.provider)) return false;
+  if (typeof item.integrationId !== "string" || !ID_PATTERN.test(item.integrationId)) return false;
+  if (typeof item.occurrenceId !== "string" || item.occurrenceId.length === 0 || item.occurrenceId.length > 180) return false;
+  if (typeof item.lookupId !== "string" || item.lookupId.length === 0 || item.lookupId.length > 128) return false;
+  if (item.occurrenceId !== item.lookupId && !item.occurrenceId.startsWith(`${item.lookupId}:`)) return false;
+  if (typeof item.cluster !== "string" || !ID_PATTERN.test(item.cluster)) return false;
+  if (typeof item.namespace !== "string" || !ID_PATTERN.test(item.namespace)) return false;
+  if (item.incidentId !== `${item.provider}:${item.occurrenceId}`) return false;
+  if (typeof item.providerStatus !== "string" || item.providerStatus.length === 0) return false;
+  if (!Array.isArray(item.notifications) || item.notifications.length === 0) return false;
+  if (!item.notifications.every((id) => typeof id === "string" && /^[a-f0-9]{32}$/.test(id))) return false;
+  return true;
+}
+
+export async function trustedOccurrence(stateFile, incidentId, binding = null) {
   if (typeof incidentId !== "string" || incidentId.length === 0 || incidentId.length > 201) return null;
   const state = await readState(stateFile);
-  return Object.values(state.occurrences).find((item) => item && item.incidentId === incidentId) ?? null;
+  let matches = Object.values(state.occurrences).filter((item) => receiverRecord(item) && item.incidentId === incidentId);
+  if (binding && typeof binding === "object" && !Array.isArray(binding)) {
+    const integrationId = typeof binding.integrationId === "string" ? binding.integrationId : "";
+    const cluster = typeof binding.cluster === "string" ? binding.cluster : "";
+    const namespace = typeof binding.namespace === "string" ? binding.namespace : "";
+    if (integrationId) matches = matches.filter((item) => item.integrationId === integrationId);
+    if (cluster) matches = matches.filter((item) => item.cluster === cluster);
+    if (namespace) matches = matches.filter((item) => item.namespace === namespace);
+  }
+  // Two integrations can share a provider occurrence id. Returning the first row
+  // would let one target authorize the other. Zero or several rows is not a match.
+  if (matches.length !== 1) return null;
+  return matches[0];
 }
 
 export async function lookupOccurrences(stateFile, source, id) {
