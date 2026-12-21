@@ -1,13 +1,14 @@
 import { execFile } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
-import { mkdir, open, readFile, rename, unlink, writeFile } from "node:fs/promises";
+import { mkdir, open, readFile, realpath, rename, unlink, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { promisify } from "node:util";
-import { hashRequest, recordAudit, resolveAuditDir } from "./audit.mjs";
+import { INCIDENT_ID as AUDIT_INCIDENT_ID, hashRequest, recordAudit, resolveAuditDir, reviewFields } from "./audit.mjs";
 import { enforceArgv, listEnvironments, ownershipEvidence } from "./environments.mjs";
-import { LoopBusyError, withLoopLock } from "./lock.mjs";
+import { acquireLoopLock, LoopBusyError } from "./lock.mjs";
 import { loadRunbooks, matchRunbooks } from "./runbooks.mjs";
-import { resolveVerifierUrl } from "./verifier.mjs";
+import { callVerifier, permitsExecution, verdictOf } from "./verifier.mjs";
+import { looksOpaque } from "./verifier-repair.mjs";
 import { trustedOccurrence } from "./webhooks.mjs";
 
 // Opt-in execution of a matched runbook for one normalized incident. The webhook
@@ -311,12 +312,12 @@ function annotate(action, env, environments, now, trust, executionEnabled, measu
   } else if (!action.enabled) {
     disposition = "manual";
     note = "This step is disabled. An approval does not enable it.";
-  } else if (action.destructive || gate.actionClass === "destructive") {
-    disposition = "approve-step";
-    note = "A destructive step needs the exact plan decision and a fresh single-use approval of this step.";
   } else if (action.lagForbidden) {
     disposition = "manual";
     note = "A consumer lag alert does not run this step.";
+  } else if (action.destructive || gate.actionClass === "destructive") {
+    disposition = "approve-step";
+    note = "A destructive step needs the exact plan decision and a fresh single-use approval of this step.";
   } else if (!executionEnabled) {
     disposition = trust === "ask" ? "confirm" : "auto";
     note = "Execution is off for this environment. The plan stays proposal-only.";
@@ -519,7 +520,9 @@ function lifetimeOk(approval, plan) {
   const issued = Date.parse(approval?.issuedAt ?? "");
   const expires = Date.parse(approval?.expiresAt ?? "");
   const nowMs = Date.parse(plan.now);
-  const ttlMs = (plan.approvalTtlSeconds ?? DEFAULT_TTL_SECONDS) * 1000;
+  const ttlSeconds = Number(plan?.approvalTtlSeconds ?? DEFAULT_TTL_SECONDS);
+  const ttlMs = ttlSeconds * 1000;
+  if (!Number.isFinite(ttlMs) || ttlMs <= 0) return false;
   if (!Number.isFinite(issued) || !Number.isFinite(expires) || !Number.isFinite(nowMs)) return false;
   if (expires <= issued || expires - issued > ttlMs) return false;
   // issuedAt <= now < expiry, and the expiry cannot sit past now plus the configured lifetime.
@@ -599,6 +602,7 @@ async function saveState(file, state, persist = true) {
 
 async function withFileLock(file, fn) {
   if (!file) return fn();
+  await mkdir(path.dirname(file), { recursive: true });
   const lock = `${file}.lock`;
   for (let attempt = 0; attempt < 80; attempt += 1) {
     try {
@@ -617,10 +621,20 @@ async function withFileLock(file, fn) {
   throw new Error("Runbook executor state is locked.");
 }
 
+function claimPath(file, incidentId, stepId, scope = "") {
+  const name = `.${path.basename(file)}.${sha256(`${incidentId}\n${scope}\n${stepId}`).slice(0, 24)}.claim`;
+  return path.join(path.dirname(file), name);
+}
+
+async function unlinkClaim(file, incidentId, stepId, scope = "") {
+  if (!file) return;
+  await unlink(claimPath(file, incidentId, stepId, scope)).catch(() => {});
+}
+
 async function claimStep(file, incidentId, stepId, scope = "") {
   if (!file) return { held: true, release: async () => {}, close: async () => {} };
-  const name = `.${path.basename(file)}.${sha256(`${incidentId}\n${scope}\n${stepId}`).slice(0, 24)}.claim`;
-  const claim = path.join(path.dirname(file), name);
+  await mkdir(path.dirname(file), { recursive: true });
+  const claim = claimPath(file, incidentId, stepId, scope);
   try {
     const handle = await open(claim, "wx");
     await handle.writeFile(`${process.pid}\n`);
@@ -668,7 +682,55 @@ const STOP = new Set([
   "failed", "timeout", "uncertain", "needs-reconcile", "resolved", "read-only",
   "proposal-only", "declined", "expired", "incident-not-firing",
   "awaiting-approval", "stale-approval", "reused-approval",
+  "verifier", "loop-busy",
 ]);
+const GATE_REFUSALS = new Set(["read-only", "deny", "block", "redirect"]);
+const FILE_FLAGS = ["config", "webhooks", "reconcile", "lock", "outbox", "audit", "dir", "examples"];
+
+function scopeText(plan) {
+  return `${plan.integrationId || ""}\n${plan.target?.cluster || ""}\n${plan.target?.namespace || ""}`;
+}
+
+function auditIncidentId(incidentId) {
+  if (typeof incidentId !== "string" || incidentId.length === 0) return undefined;
+  if (AUDIT_INCIDENT_ID.test(incidentId) && !looksOpaque(incidentId)) return incidentId;
+  const chunks = sha256(incidentId).slice(0, 40).match(/.{1,8}/g) ?? [];
+  const derived = `inc_${chunks.join("_")}`;
+  if (AUDIT_INCIDENT_ID.test(derived) && !looksOpaque(derived)) return derived;
+  return undefined;
+}
+
+function ownershipWord(plan) {
+  return plan?.ownership === "fresh" || plan?.ownership === "stale" || plan?.ownership === "missing" ? plan.ownership : undefined;
+}
+
+function reviewFromReply(reply) {
+  const verdict = verdictOf(reply?.envelope);
+  return {
+    checked: true,
+    sent: reply?.sent === true,
+    verdict: verdict.verdict,
+    codes: verdict.codes,
+    rules: verdict.rules,
+    claimStatus: verdict.claimStatus,
+    failureMode: verdict.failureMode,
+    envelope: reply?.envelope,
+  };
+}
+
+async function canonicalPath(file) {
+  const resolved = path.resolve(file);
+  try {
+    return await realpath(resolved);
+  } catch (error) {
+    if (error?.code !== "ENOENT") return resolved;
+  }
+  try {
+    return path.join(await realpath(path.dirname(resolved)), path.basename(resolved));
+  } catch {
+    return resolved;
+  }
+}
 
 function decideApproval(approval, plan, record, kind, stepId, seen) {
   if (!approval || typeof approval !== "object" || Array.isArray(approval)) return { call: false, reason: "awaiting-approval" };
@@ -697,7 +759,7 @@ function authorize(step, plan, approval, record, seen) {
     return { call: false, reason: step.disposition };
   }
   if (!step.enabled) return { call: false, reason: "disabled" };
-  if (step.lagForbidden && step.destructive !== true) return { call: false, reason: "disabled" };
+  if (step.lagForbidden) return { call: false, reason: "disabled" };
   if (!plan.executionEnabled) return { call: false, reason: "proposal-only" };
   const prior = record.steps[step.id];
   if (prior?.status === "executed") return { call: false, reason: "duplicate" };
@@ -752,9 +814,10 @@ export async function replayIncident({
   persist = true,
   lockFile = null,
   auditDir = null,
-  // Execute passes a callback that re-reads the occurrence and the cluster
-  // trust. Library callers omit it and keep the objects they passed in.
+  // Execute passes a callback that re-reads disk state. Library callers omit
+  // it and keep the objects they passed in.
   reload = null,
+  verifier = null,
 } = {}) {
   const liveNow = offline ? now : new Date();
   const liveTrust = offline ? trust : "";
@@ -768,164 +831,234 @@ export async function replayIncident({
   const seenApprovals = new Set();
   let liveEnvironments = environments;
   const freshPlan = () => buildPlan({ ...planArgs, environments: liveEnvironments, now: offline ? now : new Date() });
+  const auditLive = async (checked, step, { operator, review, finalVerdict }) => {
+    if (offline || !auditDir) return;
+    const gateAction = GATE_WORDS.has(step?.gate?.action) ? step.gate.action : "deny";
+    const verdict = GATE_WORDS.has(finalVerdict) ? finalVerdict : "block";
+    await recordAudit(auditDir, {
+      event: "gate",
+      source: "cli",
+      tool: "gate",
+      requestKind: "command",
+      requestHash: hashRequest({ incidentId: checked.incidentId, argv: step?.argv }),
+      incidentId: auditIncidentId(checked.incidentId),
+      environment: checked.target?.cluster ? [checked.target.cluster] : [],
+      environmentMatched: Boolean(checked.target?.cluster),
+      gate: {
+        action: gateAction,
+        actionClass: step?.gate?.actionClass || "read",
+        trust: checked.trust,
+        ownership: ownershipWord(checked),
+        redirectInvariant: step?.gate?.invariant || undefined,
+      },
+      verifier: review ? reviewFields(review) : { called: false, reviewed: false },
+      finalVerdict: verdict,
+      operator,
+    }, new Date());
+  };
   await withLock(key, async () => {
     let stop = false;
     for (const step of plan.steps) {
       if (stop) break;
       let job = null;
-      await withFileLock(stateFile, async () => {
-        const loaded = await loadState(stateFile, memory);
-        const record = bucket(loaded, plan.incidentId);
-        if (typeof reload === "function") {
-          const refreshed = await reload();
-          if (!refreshed?.incident || !Array.isArray(refreshed.environments)) {
-            plan.decisions.push({ stepId: step.id, reason: "incident-not-firing" });
+      let loopLock = null;
+      // A rehearsal does not create a lock or a claim. Live execute takes the
+      // loop lock before the claim, and a busy lock records nothing.
+      const durable = persist === false ? null : stateFile;
+      try {
+        await withFileLock(durable, async () => {
+          const loaded = await loadState(stateFile, memory);
+          const record = bucket(loaded, plan.incidentId);
+          if (typeof reload === "function") {
+            const refreshed = await reload();
+            if (!refreshed?.incident || !Array.isArray(refreshed.environments)) {
+              plan.decisions.push({ stepId: step.id, reason: "incident-not-firing" });
+              stop = true;
+              await saveState(stateFile, loaded, persist);
+              return;
+            }
+            planArgs.incident = refreshed.incident;
+            planArgs.environments = refreshed.environments;
+            planArgs.executionEnabled = refreshed.executionEnabled === true;
+            if (Number.isFinite(refreshed.approvalTtlSeconds)) planArgs.approvalTtlSeconds = refreshed.approvalTtlSeconds;
+            if (Array.isArray(refreshed.runbooks)) planArgs.runbooks = refreshed.runbooks;
+            liveEnvironments = refreshed.environments;
+          }
+          const checked = freshPlan();
+          const freshStep = checked.steps.find((item) => item.id === step.id) ?? step;
+          const scope = scopeText(checked);
+          let blocked = "";
+          if (checked.stopped) blocked = checked.stopped;
+          else if (checked.status !== "firing") blocked = checked.status === "resolved" ? "resolved" : "incident-not-firing";
+          else if (checked.trust === "read-only") blocked = "read-only";
+          else if (checked.trust !== plan.trust || checked.ownership !== plan.ownership) blocked = "stale-approval";
+          else if (canonical(checked.preconditions) !== canonical(plan.preconditions) || canonical(checked.target) !== canonical(plan.target)) {
+            blocked = "stale-approval";
+          }
+          else if (checked.match?.revision !== plan.match?.revision) blocked = "stale-approval";
+          if (!blocked && freshStep.argv && freshStep.enabled) {
+            const liveGate = enforceArgv(freshStep.argv, liveEnvironments, { now: clock(checked.now) });
+            const recorded = freshStep.gate ?? {};
+            if (liveGate.action !== recorded.action || (liveGate.actionClass ?? "") !== (recorded.actionClass ?? "")) {
+              blocked = "stale-approval";
+            }
+          }
+          if (!blocked && freshStep.enabled && (freshStep.disposition === "confirm" || freshStep.disposition === "approve-step")) {
+            const pair = approvalPair(approval);
+            if (pair.plan && !lifetimeOk(pair.plan, checked)) blocked = "expired";
+            else if (pair.step && freshStep.disposition === "approve-step" && !lifetimeOk(pair.step, checked)) blocked = "expired";
+          }
+          if (blocked) {
+            if (!checked.stopped && checked.status) plan.status = checked.status;
+            if (!checked.stopped && checked.trust) plan.trust = checked.trust;
+            if (!checked.stopped && checked.ownership) plan.ownership = checked.ownership;
+            plan.decisions.push({ stepId: step.id, reason: blocked });
+            stop = true;
+            if (GATE_REFUSALS.has(blocked)) {
+              await auditLive(checked, freshStep, { operator: "not-asked", review: null, finalVerdict: blocked === "read-only" ? "deny" : blocked });
+            }
+            await saveState(stateFile, loaded, persist);
+            return;
+          }
+          let decision = authorize(freshStep, checked, approval, record, seenApprovals);
+          if (decision.reason === "uncertain" && typeof reconcile === "function") {
+            const priorStatus = record.steps[step.id]?.status;
+            const judged = await reconcilePrior(reconcile, step);
+            if (priorStatus === "uncertain" && judged.mark === "executed") {
+              record.steps[step.id] = { status: "executed", at: plan.now };
+              decision = { call: false, reason: "already-applied" };
+              await unlinkClaim(durable, plan.incidentId, step.id, scope);
+            } else if (priorStatus === "uncertain" && judged.proceed === true) {
+              record.steps[step.id] = { status: "failed", at: plan.now };
+              decision = { call: false, reason: "failed" };
+              await unlinkClaim(durable, plan.incidentId, step.id, scope);
+            } else if (judged.mark === "executed") {
+              record.steps[step.id] = { status: "executed", at: plan.now };
+              decision = { call: false, reason: "already-applied" };
+              await unlinkClaim(durable, plan.incidentId, step.id, scope);
+            }
+          }
+          if (decision.reason === "reconcile") {
+            if (typeof reconcile !== "function") decision = { call: false, reason: "needs-reconcile" };
+            else {
+              const judged = await reconcilePrior(reconcile, step);
+              if (!judged.proceed) {
+                if (judged.mark) record.steps[step.id] = { status: judged.mark, at: plan.now };
+                decision = { call: false, reason: judged.reason };
+                if (judged.mark) await unlinkClaim(durable, plan.incidentId, step.id, scope);
+              } else if (record.steps[step.id]?.status === "uncertain" || record.steps[step.id]?.status === "started") {
+                decision = { call: false, reason: "uncertain" };
+              } else {
+                delete record.steps[step.id];
+                decision = authorize(freshStep, checked, approval, record, seenApprovals);
+              }
+            }
+          }
+          if (!decision.call) {
+            plan.decisions.push({ stepId: step.id, reason: decision.reason });
+            if (STOP.has(decision.reason)) stop = true;
+            if (GATE_REFUSALS.has(decision.reason)) {
+              await auditLive(checked, freshStep, {
+                operator: "not-asked",
+                review: null,
+                finalVerdict: decision.reason === "read-only" ? "deny" : decision.reason,
+              });
+            }
+            await saveState(stateFile, loaded, persist);
+            return;
+          }
+          let review = null;
+          if (!offline) {
+            const reply = await callVerifier("check_command", {
+              command: freshStep.argv,
+              gate_context: "tool-execution",
+            }, verifier ?? {});
+            review = reviewFromReply(reply);
+            if (!permitsExecution(reply.envelope)) {
+              plan.decisions.push({ stepId: step.id, reason: "verifier" });
+              stop = true;
+              await auditLive(checked, freshStep, { operator: "not-asked", review, finalVerdict: "block" });
+              await saveState(stateFile, loaded, persist);
+              return;
+            }
+          }
+          if (!offline && lockFile) {
+            try {
+              loopLock = await acquireLoopLock(lockFile, { owner: "runbooks", environment: checked.target?.cluster || "" });
+            } catch (error) {
+              if (error instanceof LoopBusyError || error?.name === "LoopBusyError") {
+                plan.decisions.push({ stepId: step.id, reason: "loop-busy" });
+                stop = true;
+                await saveState(stateFile, loaded, persist);
+                return;
+              }
+              throw error;
+            }
+          }
+          const claim = await claimStep(durable, plan.incidentId, step.id, scope);
+          if (!claim.held) {
+            if (loopLock) {
+              await loopLock.release();
+              loopLock = null;
+            }
+            plan.decisions.push({ stepId: step.id, reason: "uncertain" });
             stop = true;
             await saveState(stateFile, loaded, persist);
             return;
           }
-          planArgs.incident = refreshed.incident;
-          planArgs.environments = refreshed.environments;
-          planArgs.executionEnabled = refreshed.executionEnabled === true;
-          if (Number.isInteger(refreshed.approvalTtlSeconds)) planArgs.approvalTtlSeconds = refreshed.approvalTtlSeconds;
-          liveEnvironments = refreshed.environments;
-        }
-        const checked = freshPlan();
-        const freshStep = checked.steps.find((item) => item.id === step.id) ?? step;
-        let blocked = "";
-        if (checked.stopped) blocked = checked.stopped;
-        else if (checked.status !== "firing") blocked = checked.status === "resolved" ? "resolved" : "incident-not-firing";
-        else if (checked.trust === "read-only") blocked = "read-only";
-        else if (checked.trust !== plan.trust || checked.ownership !== plan.ownership) blocked = "stale-approval";
-        else if (canonical(checked.preconditions) !== canonical(plan.preconditions) || canonical(checked.target) !== canonical(plan.target)) {
-          blocked = "stale-approval";
-        }
-        else if (checked.match?.revision !== plan.match?.revision) blocked = "stale-approval";
-        if (!blocked && freshStep.argv && freshStep.enabled) {
-          const liveGate = enforceArgv(freshStep.argv, liveEnvironments, { now: clock(checked.now) });
-          const recorded = freshStep.gate ?? {};
-          if (liveGate.action !== recorded.action || (liveGate.actionClass ?? "") !== (recorded.actionClass ?? "")) {
-            blocked = "stale-approval";
+          const hashes = decision.hashes ?? (decision.hash ? [decision.hash] : []);
+          for (const hash of hashes) {
+            record.approvals[hash] = { usedAt: plan.now, decision: "confirm" };
+            seenApprovals.add(hash);
           }
-        }
-        if (!blocked && freshStep.enabled && (freshStep.disposition === "confirm" || freshStep.disposition === "approve-step")) {
-          const pair = approvalPair(approval);
-          if (pair.plan && !lifetimeOk(pair.plan, checked)) blocked = "expired";
-          else if (pair.step && freshStep.disposition === "approve-step" && !lifetimeOk(pair.step, checked)) blocked = "expired";
-        }
-        if (blocked) {
-          if (!checked.stopped && checked.status) plan.status = checked.status;
-          if (!checked.stopped && checked.trust) plan.trust = checked.trust;
-          plan.decisions.push({ stepId: step.id, reason: blocked });
-          stop = true;
+          record.steps[step.id] = { status: "started", at: plan.now };
           await saveState(stateFile, loaded, persist);
-          return;
+          job = {
+            claim,
+            freshStep,
+            checked,
+            review,
+            operator: decision.reason === "auto" ? "not-asked" : "approved",
+          };
+        });
+        if (!job) continue;
+        let outcome;
+        try {
+          outcome = await withTimeout(() => executor(job.freshStep, timeoutMs), timeoutMs);
+        } catch (error) {
+          outcome = {
+            ok: false,
+            uncertain: error?.code === "TIMEOUT",
+            reason: error?.code === "TIMEOUT" ? "timeout" : "failed",
+          };
         }
-        if (!offline && !resolveVerifierUrl()) {
-          plan.decisions.push({ stepId: step.id, reason: "uncertain" });
-          stop = true;
-          await saveState(stateFile, loaded, persist);
-          return;
-        }
-        let decision = authorize(freshStep, checked, approval, record, seenApprovals);
-        if (decision.reason === "uncertain" && typeof reconcile === "function") {
-          const judged = await reconcilePrior(reconcile, step);
-          if (judged.mark === "executed") {
-            record.steps[step.id] = { status: "executed", at: plan.now };
-            decision = { call: false, reason: "already-applied" };
-          }
-        }
-        if (decision.reason === "reconcile") {
-          if (typeof reconcile !== "function") decision = { call: false, reason: "needs-reconcile" };
-          else {
-            const judged = await reconcilePrior(reconcile, step);
-            if (!judged.proceed) {
-              if (judged.mark) record.steps[step.id] = { status: judged.mark, at: plan.now };
-              decision = { call: false, reason: judged.reason };
-            } else if (record.steps[step.id]?.status === "uncertain" || record.steps[step.id]?.status === "started") {
-              decision = { call: false, reason: "uncertain" };
-            } else {
-              delete record.steps[step.id];
-              decision = authorize(freshStep, checked, approval, record, seenApprovals);
-            }
-          }
-        }
-        if (!decision.call) {
-          plan.decisions.push({ stepId: step.id, reason: decision.reason });
-          if (STOP.has(decision.reason)) stop = true;
-          await saveState(stateFile, loaded, persist);
-          return;
-        }
-        const scope = `${checked.integrationId || ""}\n${checked.target?.cluster || ""}\n${checked.target?.namespace || ""}`;
-        const claim = await claimStep(stateFile, plan.incidentId, step.id, scope);
-        if (!claim.held) {
-          plan.decisions.push({ stepId: step.id, reason: "uncertain" });
-          stop = true;
-          await saveState(stateFile, loaded, persist);
-          return;
-        }
-        const hashes = decision.hashes ?? (decision.hash ? [decision.hash] : []);
-        for (const hash of hashes) {
-          record.approvals[hash] = { usedAt: plan.now, decision: "confirm" };
-          seenApprovals.add(hash);
-        }
-        record.steps[step.id] = { status: "started", at: plan.now };
-        await saveState(stateFile, loaded, persist);
-        job = { claim, freshStep };
-      });
-      if (!job) continue;
-      let outcome;
-      try {
-        const runStep = () => withTimeout(() => executor(job.freshStep, timeoutMs), timeoutMs);
-        outcome = offline
-          ? await runStep()
-          : await withLoopLock(lockFile, "runbooks", runStep, { environment: plan.target?.cluster || "" });
-      } catch (error) {
-        const busy = error instanceof LoopBusyError || error?.name === "LoopBusyError";
-        outcome = {
-          ok: false,
-          uncertain: busy || error?.code === "TIMEOUT",
-          reason: busy || error?.code === "TIMEOUT" ? "timeout" : "failed",
-        };
-      }
-      if (!offline && auditDir) {
         const gateAction = GATE_WORDS.has(job.freshStep.gate?.action) ? job.freshStep.gate.action : "deny";
-        await recordAudit(auditDir, {
-          event: "gate",
-          source: "cli",
-          tool: "gate",
-          requestKind: "command",
-          requestHash: hashRequest({ incidentId: plan.incidentId, argv: job.freshStep.argv }),
-          incidentId: plan.incidentId,
-          environment: plan.target?.cluster ? [plan.target.cluster] : [],
-          environmentMatched: Boolean(plan.target?.cluster),
-          gate: { action: gateAction, actionClass: job.freshStep.gate?.actionClass || "read", trust: plan.trust },
-          finalVerdict: gateAction,
-          operator: "approved",
-        }, new Date());
-      }
-      const uncertain = !(outcome?.ok === true && outcome.uncertain !== true)
-        && (outcome?.uncertain === true || outcome?.reason === "timeout");
-      await withFileLock(stateFile, async () => {
-        const loaded = await loadState(stateFile, memory);
-        const record = bucket(loaded, plan.incidentId);
-        if (outcome?.ok === true && outcome.uncertain !== true) {
-          record.steps[step.id] = { status: "executed", at: plan.now };
-          plan.executed.push({ stepId: step.id, argv: job.freshStep.argv });
+        await auditLive(job.checked, job.freshStep, { operator: job.operator, review: job.review, finalVerdict: gateAction });
+        const uncertain = !(outcome?.ok === true && outcome.uncertain !== true)
+          && (outcome?.uncertain === true || outcome?.reason === "timeout");
+        await withFileLock(durable, async () => {
+          const loaded = await loadState(stateFile, memory);
+          const record = bucket(loaded, plan.incidentId);
+          if (outcome?.ok === true && outcome.uncertain !== true) {
+            record.steps[step.id] = { status: "executed", at: plan.now };
+            plan.executed.push({ stepId: step.id, argv: job.freshStep.argv });
+            plan.calls += 1;
+            plan.decisions.push({ stepId: step.id, reason: "executed" });
+            await saveState(stateFile, loaded, persist);
+            await job.claim.release();
+            return;
+          }
+          record.steps[step.id] = { status: uncertain ? "uncertain" : "failed", at: plan.now };
           plan.calls += 1;
-          plan.decisions.push({ stepId: step.id, reason: "executed" });
+          plan.decisions.push({ stepId: step.id, reason: uncertain ? "timeout" : "failed" });
           await saveState(stateFile, loaded, persist);
-          await job.claim.release();
-          return;
-        }
-        record.steps[step.id] = { status: uncertain ? "uncertain" : "failed", at: plan.now };
-        plan.calls += 1;
-        plan.decisions.push({ stepId: step.id, reason: uncertain ? "timeout" : "failed" });
-        await saveState(stateFile, loaded, persist);
-        if (uncertain) await job.claim.close();
-        else await job.claim.release();
-        stop = true;
-      });
+          if (uncertain) await job.claim.close();
+          else await job.claim.release();
+          stop = true;
+        });
+      } finally {
+        if (loopLock) await loopLock.release();
+      }
     }
     if (state && (persist !== false || !stateFile)) {
       const loaded = await loadState(stateFile, memory);
@@ -1076,6 +1209,9 @@ export async function runRunbookExecutorCommand({ positionals, flags, stdout, st
   if (!["preview", "replay", "execute"].includes(mode) || positionals.length > 1) {
     throw new Error("runbooks takes preview, replay, or execute, and no other words.");
   }
+  for (const name of FILE_FLAGS) {
+    if (flags[name] === true) throw new Error(`--${name} needs a file.`);
+  }
   if (flags.execution === true) throw new Error("--execution needs a file.");
   if (flags.approval === true) throw new Error("--approval needs a file.");
   if (flags.state === true) throw new Error("--state needs a file.");
@@ -1088,7 +1224,7 @@ export async function runRunbookExecutorCommand({ positionals, flags, stdout, st
   if (flags.trust === true) throw new Error("--trust needs read-only, ask, or allow-all.");
   const incident = await readIncident(flags.incident);
   const configDefault = mode === "execute" ? "config/clusters.json" : "config/clusters.example.json";
-  const configPath = flags.config || path.resolve(configDefault);
+  const configPath = typeof flags.config === "string" ? flags.config : path.resolve(configDefault);
   const clusters = await loadClusters(configPath);
   const environments = listEnvironments(clusters);
   const executionPath = typeof flags.execution === "string"
@@ -1096,8 +1232,8 @@ export async function runRunbookExecutorCommand({ positionals, flags, stdout, st
     : (mode === "execute" ? path.resolve("config/runbook-execution.json") : "");
   const execution = await loadExecutionConfig(executionPath);
   const folders = [
-    { dir: flags.dir || path.resolve("runbooks"), source: "own" },
-    { dir: flags.examples || path.resolve("examples/runbooks"), source: "example" },
+    { dir: typeof flags.dir === "string" ? flags.dir : path.resolve("runbooks"), source: "own" },
+    { dir: typeof flags.examples === "string" ? flags.examples : path.resolve("examples/runbooks"), source: "example" },
   ];
   const runbooks = await loadRunbooksImpl(folders);
   const offline = mode !== "execute";
@@ -1117,6 +1253,8 @@ export async function runRunbookExecutorCommand({ positionals, flags, stdout, st
   let current = incident;
   let reload = null;
   if (mode === "execute") {
+    const screened = screenIncident(incident);
+    if (screened) throw new Error(screened);
     const webhookFile = typeof flags.webhooks === "string" ? flags.webhooks : path.resolve(".state/webhooks.json");
     const row = await selectOccurrence(webhookFile, incident);
     if (!row) throw new Error("The incident is not a recorded webhook occurrence.");
@@ -1129,32 +1267,42 @@ export async function runRunbookExecutorCommand({ positionals, flags, stdout, st
       namespace: row.namespace,
     };
     reload = async () => {
+      let raw;
+      try {
+        raw = await readIncident(flags.incident);
+      } catch {
+        return null;
+      }
+      if (screenIncident(raw)) return null;
       const freshClusters = await loadClusters(configPath);
       const freshEnvironments = listEnvironments(freshClusters);
       const freshExecution = await loadExecutionConfig(executionPath);
+      const freshRunbooks = await loadRunbooksImpl(folders);
       const live = await trustedOccurrence(webhookFile, incident.id, selected);
       if (!live) return null;
       const liveStatus = live.providerStatus === "unacknowledged" ? "firing" : live.providerStatus;
       if (!STATUSES.has(liveStatus)) return null;
       return {
-        incident: incidentFromRow(incident, live),
+        incident: incidentFromRow(raw, live),
         environments: freshEnvironments,
         executionEnabled: executionEnabledFor(freshExecution, live.cluster),
         approvalTtlSeconds: freshExecution.approvalTtlSeconds,
+        runbooks: freshRunbooks,
       };
     };
   }
   const trusts = offline && mode === "replay" && !flags.trust ? ["read-only", "ask", "allow-all"] : [offline ? (flags.trust || "") : ""];
-  const liveState = path.resolve(".state/runbook-executor.json");
+  const liveState = await canonicalPath(".state/runbook-executor.json");
   let exit = 0;
   for (const trust of trusts) {
     const cluster = typeof current.cluster === "string" ? current.cluster.trim() : "";
     const enabled = executionEnabledFor(execution, cluster);
     const executor = mode === "execute" ? processExecutor(execImpl) : recordingExecutor([]);
     // Replay stays in memory unless --state names a file that is not the live executor file.
-    // That rehearsal file is not written, so a replay cannot burn an approval or suppress execute.
-    const replayState = mode === "replay" && typeof flags.state === "string" && path.resolve(flags.state) !== liveState
-      ? flags.state
+    // Symlinks are resolved first. That rehearsal file is not written.
+    const stateArg = typeof flags.state === "string" ? flags.state : "";
+    const replayState = mode === "replay" && stateArg && await canonicalPath(stateArg) !== liveState
+      ? stateArg
       : null;
     const stateFile = mode === "execute"
       ? (typeof flags.state === "string" ? flags.state : liveState)
@@ -1177,7 +1325,11 @@ export async function runRunbookExecutorCommand({ positionals, flags, stdout, st
       persist: mode === "execute",
       lockFile: mode === "execute" ? (typeof flags.lock === "string" ? flags.lock : path.resolve(".state/loop.lock")) : null,
       auditDir: mode === "execute"
-        ? resolveAuditDir({ flag: flags.audit, outbox: flags.outbox || path.resolve("outbox"), env: process.env })
+        ? resolveAuditDir({
+          flag: typeof flags.audit === "string" ? flags.audit : undefined,
+          outbox: typeof flags.outbox === "string" ? flags.outbox : path.resolve("outbox"),
+          env: process.env,
+        })
         : null,
       reload,
     });

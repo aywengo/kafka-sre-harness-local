@@ -1825,6 +1825,9 @@ Real routes stay in config/clusters.json and config/schedules.json.
   if (cmd === "runbooks") {
     if (positionals.length > 0) {
       const mode = positionals[0];
+      for (const name of ["config", "webhooks", "reconcile", "lock", "outbox", "audit", "dir", "examples"]) {
+        if (flags[name] === true) throw new Error(`--${name} needs a file.`);
+      }
       const asPath = (value) => (value === true ? true : (typeof value === "string" ? path.resolve(value) : undefined));
       const code = await runRunbookExecutorCommand({
         positionals,
