@@ -15,7 +15,7 @@ node src/cli.mjs runbooks replay --incident fixtures/runbook-executor/consumer-l
 
 `preview` prints the matched runbook, the match reason, the target, the trust decision, the evidence that is present or missing, the numbered manual steps, and how recovery is verified. It runs nothing.
 
-`replay` does the same offline, with a recording executor. Omit `--trust` to print the same incident at `read-only`, `ask`, and `allow-all`. Pass `--trust` to print one level. No kubectl, oc, helm, or kafka client is started.
+`replay` does the same offline, with a recording executor. Omit `--trust` to print the same incident at `read-only`, `ask`, and `allow-all`. Pass `--trust` to print one level. `--now` fixes the rehearsal clock. Replay does not read or write `.state/runbook-executor.json`, so a rehearsal cannot mark a live step as already run. No kubectl, oc, helm, or kafka client is started.
 
 The example execution file leaves every environment off, so every level prints `Executed: 0`.
 
@@ -25,7 +25,7 @@ The trust levels are the ones in [environments](how-to.md). The executor applies
 
 - `read-only`: no step runs, including a diagnostic. The report shows the proposed runbook, the match reason, numbered manual steps, and how to verify recovery. There is no approval to give.
 - `ask`: the report shows the exact target, the ordered steps, the expected effect, the risk, and the recovery limit. Nothing runs until an authorized operator confirms the plan. A rejection, silence, or an expired approval leaves the plan for manual use and executes nothing.
-- `allow-all`: an explicitly enabled, validated step that the policy gate allows can run once. A destructive action, including an offset reset, pauses for a fresh approval of that step alone.
+- `allow-all`: an explicitly enabled, validated step that the policy gate allows can run once. A disabled step never runs. A destructive action needs an approval of the exact plan and a separate single-use approval of that step, and the offset reset stays disabled.
 
 A block, a denial, or an ownership redirect is final. An approval does not override it. GitOps and Strimzi ownership use the same redirects as the write gate.
 
@@ -58,7 +58,11 @@ Then:
 node src/cli.mjs runbooks execute --incident <file.json> --config config/clusters.json --execution config/runbook-execution.json
 ```
 
-`execute` is the only mode that can start a program. It still runs nothing when that environment's `enabled` is false, when trust is `read-only`, when the step is not in the registry, or when the gate answers `deny`, `block`, or `redirect`. On `ask`, pass `--approval <file.json>` for a confirmation bound to this incident. On `allow-all`, the one enabled read can run without that file. A destructive step still needs its own approval.
+`execute` is the only mode that can start a program. It reads the environment's trust from the cluster config and the clock from the machine. `--trust` and `--now` do not change either one. A read-only environment runs nothing, including when the command line asks for another trust level. It still runs nothing when that environment's `enabled` is false, when the step is disabled, or when the gate answers `deny`, `block`, or `redirect`.
+
+The incident id and the provider status come from the webhook occurrence store (`--webhooks`, default `.state/webhooks.json`). The incident file supplies the text used to match a runbook. It does not supply the status, and its evidence flags are not measurements. A resolution recorded before approval runs nothing.
+
+On `ask`, pass `--approval <file.json>` for a confirmation bound to this incident. On `allow-all`, the one enabled read can run without that file. A destructive step needs both that plan decision and a fresh step approval. An approval lives at most `approvalTtlSeconds` (default 900). A longer expiry is rejected.
 
 ## Return to proposal-only
 
@@ -70,14 +74,14 @@ Trust and execution are separate. `read-only` runs nothing even when `enabled` i
 
 `examples/runbooks/consumer-lag.md` matches a line such as `Consumer group orders-group lag is climbing`. It is a gap: the line is a claim, not a measurement.
 
-The report names lag trend, partition skew, rebalances, and downstream capacity. Each one is `missing` until the incident's evidence carries it. Recovery is verified only when consumer progress and application impact are both present as structured results and both say the incident is over. Pod health does not stand in for either. A string in the alert text does not either.
+The report names lag trend, partition skew, rebalances, and downstream capacity. Each one is `missing` until the executor has a measurement. Values copied onto the incident file do not count, and they do not verify recovery. Recovery is verified only when a measurement says consumer progress has recovered and application impact is healthy. Pod health does not stand in for either. A string in the alert text does not either.
 
-The lag alert alone never scales a workload and never resets offsets. The registered read is `kubectl get kafka` for the environment named by the incident, not by the alert text. Scale and a Kafka patch stay ownership redirects. An offset reset stays a separate step and runs only with a fresh approval of that step, and only when the gate asks rather than denies or redirects.
+The lag alert alone never scales a workload and never resets offsets. The registered read is `kubectl get kafka` for the environment named by the occurrence, not by the alert text. Scale and a Kafka patch stay ownership redirects. The offset reset is disabled. It has no arguments until a measurement names the group and the partitions, and an approval cannot enable it.
 
 ## Approvals, duplicates, and retries
 
-An approval is bound to the incident id, the target, the runbook revision, the exact actions and arguments, the preconditions, and an expiry (`approvalTtlSeconds`, default 900). A changed target, a changed plan, or a changed argument makes it stale. A used approval is not accepted again. Decline and expiry execute nothing.
+An approval is bound to the incident id, the cluster, the namespace, the measured group and partitions, the runbook revision, the exact arguments, the preconditions, the measured evidence values, and an expiry (`approvalTtlSeconds`, default 900). A changed target, a changed plan, a changed argument, or changed evidence makes it stale. A missing field is not a decision. A used approval is not accepted again. Decline and expiry execute nothing. Before each call the executor reads the occurrence status, the ownership evidence, the environment policy, and the measured evidence again. A resolution, a read-only policy, a stale ownership record, or a changed measurement stops the run before that call.
 
-Decisions and outcomes are stored under that one incident id, in `.state/runbook-executor.json` unless `--state` names another file. A redelivery, a restart, or a second process finds the same record and does not run the step again. A failure, a timeout, or an empty result stops the run. The next attempt waits until a reconcile says whether the step was applied. The report and the remaining manual steps stay available.
+Decisions and outcomes are stored under that one incident id, in `.state/runbook-executor.json` unless `--state` names another file. A claim file makes a second process wait instead of starting the same step. A redelivery or a restart finds the same record and does not run the step again. A failure, a timeout, or an empty result stops the run. A timeout stays uncertain: a reconcile that says the step was not applied does not start it again, because the first attempt can still finish. `--reconcile <file.json>` is `{ "known": true, "applied": true }` or `{ "known": true, "applied": false }` and is read only by `execute`. `applied: true` records the step as already done and does not call it. The report and the remaining manual steps stay available.
 
-`--now` fixes the clock for a rehearsal, so ownership evidence is judged at that time. Omit it for a live `execute`.
+`--now` fixes the clock for `preview` and `replay` only. `execute` uses the machine clock.

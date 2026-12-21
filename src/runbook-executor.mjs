@@ -1,10 +1,11 @@
 import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
-import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
+import { mkdir, open, readFile, rename, unlink, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { promisify } from "node:util";
 import { enforceArgv, listEnvironments, ownershipEvidence } from "./environments.mjs";
 import { loadRunbooks, matchRunbooks } from "./runbooks.mjs";
+import { trustedOccurrence } from "./webhooks.mjs";
 
 // Opt-in execution of a matched runbook for one normalized incident. The webhook
 // receiver does not call this. An alert can select a match. It cannot select a
@@ -91,10 +92,14 @@ const CONSUMER_LAG_ACTIONS = [
     destructive: true,
     enabled: false,
     lagForbidden: true,
-    argv(env) {
+    argv(env, measured) {
       const bootstrap = env.bootstrapServers?.[0];
-      if (!bootstrap) return null;
-      return ["kafka-consumer-groups.sh", "--bootstrap-server", bootstrap, "--group", "orders-group", "--reset-offsets", "--to-latest", "--execute"];
+      const group = measured?.group;
+      const partitions = measured?.partitions;
+      if (!bootstrap || typeof group !== "string" || !/^[A-Za-z0-9._-]{1,128}$/.test(group)) return null;
+      if (!Array.isArray(partitions) || partitions.length === 0 || partitions.length > 64) return null;
+      if (!partitions.every((part) => Number.isInteger(part) && part >= 0 && part <= 4096)) return null;
+      return ["kafka-consumer-groups.sh", "--bootstrap-server", bootstrap, "--group", group, "--reset-offsets", "--to-latest", "--execute"];
     },
   },
 ];
@@ -177,27 +182,34 @@ export function executionEnabledFor(config, name) {
   return config?.environments?.[name]?.enabled === true;
 }
 
-function rawEvidence(incident) {
-  const value = incident?.evidence;
-  if (!value || typeof value !== "object" || Array.isArray(value)) return {};
-  return value;
-}
-
 function present(value) {
   return value != null && value !== "";
 }
 
-export function viewEvidence(incident) {
-  const raw = rawEvidence(incident);
+function measuredRecord(value) {
+  if (!value || typeof value !== "object" || Array.isArray(value) || value.source !== "measured") return {};
+  return value;
+}
+
+function shownValue(value) {
+  if (typeof value === "string") return value.replace(/[\r\n]/g, " ").slice(0, 160);
+  if (typeof value === "number" && Number.isFinite(value)) return String(value);
+  return "present";
+}
+
+export function viewEvidence(source) {
+  const raw = measuredRecord(source);
   const fields = [];
   for (const [key, label] of [...EVIDENCE_FIELDS, ...RECOVERY_FIELDS]) {
-    fields.push({ key, label, state: present(raw[key]) ? "present" : "missing" });
+    const value = raw[key];
+    const state = present(value) ? "present" : "missing";
+    fields.push({ key, label, state, value: state === "present" ? shownValue(value) : "" });
   }
   return fields;
 }
 
-export function recoveryVerified(incident) {
-  const raw = rawEvidence(incident);
+export function recoveryVerified(source) {
+  const raw = measuredRecord(source);
   const progress = raw.consumerProgress;
   const impact = raw.applicationImpact;
   return Boolean(
@@ -269,8 +281,8 @@ function manualSteps(runbook, evidence) {
   return lines.map((text, index) => ({ n: index + 1, text }));
 }
 
-function annotate(action, env, environments, now, trust, executionEnabled) {
-  const argv = safeArgv(action.argv(env));
+function annotate(action, env, environments, now, trust, executionEnabled, measured) {
+  const argv = safeArgv(action.argv(env, measured));
   const gate = argv ? enforceArgv(argv, environments, { now }) : { action: "deny", reason: "The action has no safe arguments.", actionClass: null };
   let disposition = "manual";
   let runs = false;
@@ -289,15 +301,15 @@ function annotate(action, env, environments, now, trust, executionEnabled) {
   } else if (trust === "read-only") {
     disposition = "manual";
     note = "read-only runs no step, including a diagnostic. Approval is not offered.";
-  } else if (action.lagForbidden && action.destructive) {
-    disposition = "approve-step";
-    note = "A consumer lag alert does not reset offsets. This step runs only with a fresh approval of this step alone.";
-  } else if (action.lagForbidden || !action.enabled) {
+  } else if (!action.enabled) {
     disposition = "manual";
-    note = "A consumer lag alert does not run this step.";
+    note = "This step is disabled. An approval does not enable it.";
   } else if (action.destructive) {
     disposition = "approve-step";
-    note = "A destructive step needs a fresh approval of this step alone.";
+    note = "A destructive step needs the exact plan decision and a fresh single-use approval of this step.";
+  } else if (action.lagForbidden) {
+    disposition = "manual";
+    note = "A consumer lag alert does not run this step.";
   } else if (!executionEnabled) {
     disposition = trust === "ask" ? "confirm" : "auto";
     note = "Execution is off for this environment. The plan stays proposal-only.";
@@ -337,12 +349,31 @@ function annotate(action, env, environments, now, trust, executionEnabled) {
   };
 }
 
-export function buildPlan({ incident, runbooks, environments, now = new Date(), executionEnabled = false, trust = "" } = {}) {
+function scopeOf(env, namespace, measured) {
+  const group = typeof measured?.group === "string" && /^[A-Za-z0-9._-]{1,128}$/.test(measured.group) ? measured.group : "";
+  const partitions = Array.isArray(measured?.partitions)
+    ? measured.partitions.filter((part) => Number.isInteger(part) && part >= 0 && part <= 4096).slice(0, 64)
+    : [];
+  return { cluster: env.name, namespace, kubeContext: env.kubeContext, kafka: env.kafka, group, partitions };
+}
+
+export function buildPlan({
+  incident,
+  runbooks,
+  environments,
+  now = new Date(),
+  executionEnabled = false,
+  trust = "",
+  offline = true,
+  measured = null,
+  approvalTtlSeconds = DEFAULT_TTL_SECONDS,
+  registry = null,
+} = {}) {
   const problem = screenIncident(incident);
   if (problem) return stopped("untrusted-incident", { incident, incidentId: typeof incident?.id === "string" ? incident.id : "", status: incident?.status ?? "" });
   const at = clock(now);
   let envs = Array.isArray(environments) ? environments : [];
-  if (trust) {
+  if (offline && trust) {
     if (!TRUSTS.has(trust)) throw new Error("trust must be read-only, ask, or allow-all.");
     const cluster = typeof incident.cluster === "string" ? incident.cluster.trim() : "";
     envs = envs.map((env) => (env.name === cluster ? { ...env, trust } : env));
@@ -363,16 +394,17 @@ export function buildPlan({ incident, runbooks, environments, now = new Date(), 
   const env = target.env;
   const liveTrust = env.trust;
   const evidence = ownershipEvidence([env], at);
-  const fields = viewEvidence(incident);
-  const actions = REGISTRY.get(runbook.name) ?? [];
-  const steps = actions.map((action) => annotate(action, env, envs, at, liveTrust, executionEnabled));
+  const reading = measuredRecord(measured);
+  const fields = viewEvidence(reading);
+  const actions = (registry instanceof Map ? registry : REGISTRY).get(runbook.name) ?? [];
+  const steps = actions.map((action) => annotate(action, env, envs, at, liveTrust, executionEnabled, reading));
   const preconditions = [
     `status:${incident.status}`,
     `trust:${liveTrust}`,
     `ownership:${evidence.state}`,
     `gitops:${evidence.gitopsManaged ? (evidence.gitopsController || "yes") : "no"}`,
     `execution:${executionEnabled ? "on" : "off"}`,
-    ...fields.map((field) => `${field.key}:${field.state}`),
+    ...fields.map((field) => `${field.key}:${field.state}:${field.value}`),
   ];
   return {
     stopped: "",
@@ -386,9 +418,10 @@ export function buildPlan({ incident, runbooks, environments, now = new Date(), 
     gitops: evidence.gitopsManaged ? (evidence.gitopsController || "yes") : "no",
     ownership: evidence.state,
     match: { name: runbook.name, source: runbook.source ?? "local", title: runbook.title, revision: revisionOf(runbook) },
-    target: { cluster: env.name, namespace: target.namespace, kubeContext: env.kubeContext, kafka: env.kafka },
+    target: scopeOf(env, target.namespace, reading),
     evidence: fields,
-    verifiedRecovery: recoveryVerified(incident),
+    verifiedRecovery: recoveryVerified(reading),
+    approvalTtlSeconds,
     steps,
     manual: manualSteps(runbook, fields),
     preconditions,
@@ -407,20 +440,27 @@ function bindingFor(plan, kind, stepId) {
     runbook: { name: plan.match.name, revision: plan.match.revision },
     actions: steps.map((step) => ({ id: step.id, argv: step.argv })),
     preconditions: plan.preconditions,
+    evidence: (plan.evidence ?? []).map((field) => ({ key: field.key, state: field.state, value: field.value })),
     kind,
     stepId: kind === "step" ? stepId : null,
   };
 }
 
-export function buildApproval(plan, { kind = "plan", stepId = null, decision = "confirm", now, ttlMs = DEFAULT_TTL_SECONDS * 1000 } = {}) {
+export function buildApproval(plan, { kind = "plan", stepId = null, decision = "confirm", now, ttlMs } = {}) {
   if (plan.stopped) throw new Error("There is no plan to approve.");
   if (kind !== "plan" && kind !== "step") throw new Error("approval kind must be plan or step.");
   if (kind === "step" && !plan.steps.some((step) => step.id === stepId)) throw new Error("The step is not in the plan.");
+  const capMs = (plan.approvalTtlSeconds ?? DEFAULT_TTL_SECONDS) * 1000;
+  const requested = ttlMs == null ? capMs : Number(ttlMs);
+  if (!Number.isInteger(requested) || requested < 1000 || requested > capMs) {
+    throw new Error("Approval lifetime exceeds the configured approvalTtlSeconds.");
+  }
   const at = clock(now ?? plan.now);
   return {
     ...bindingFor(plan, kind, stepId),
     decision,
-    expiresAt: new Date(at.getTime() + ttlMs).toISOString(),
+    issuedAt: at.toISOString(),
+    expiresAt: new Date(at.getTime() + requested).toISOString(),
   };
 }
 
@@ -431,8 +471,10 @@ function approvalHash(approval) {
     runbook: approval.runbook,
     actions: approval.actions,
     preconditions: approval.preconditions,
+    evidence: approval.evidence,
     kind: approval.kind,
     stepId: approval.stepId ?? null,
+    issuedAt: approval.issuedAt,
     expiresAt: approval.expiresAt,
     decision: approval.decision,
   }));
@@ -446,9 +488,26 @@ function approvalMatches(approval, expected) {
     runbook: approval.runbook,
     actions: approval.actions,
     preconditions: approval.preconditions,
+    evidence: approval.evidence,
     kind: approval.kind,
     stepId: approval.stepId ?? null,
   }) === canonical(expected);
+}
+
+function approvalPair(approval) {
+  if (!approval || typeof approval !== "object") return { plan: null, step: null };
+  if (approval.plan || approval.step) return { plan: approval.plan ?? null, step: approval.step ?? null };
+  if (approval.kind === "step") return { plan: null, step: approval };
+  return { plan: approval, step: null };
+}
+
+function lifetimeOk(approval, plan) {
+  const issued = Date.parse(approval?.issuedAt ?? "");
+  const expires = Date.parse(approval?.expiresAt ?? "");
+  const ttlMs = (plan.approvalTtlSeconds ?? DEFAULT_TTL_SECONDS) * 1000;
+  if (!Number.isFinite(issued) || !Number.isFinite(expires)) return false;
+  if (expires <= issued || expires - issued > ttlMs) return false;
+  return expires > Date.parse(plan.now);
 }
 
 function expectedBinding(plan, kind, stepId) {
@@ -488,6 +547,51 @@ async function saveState(file, state) {
   await rename(tmp, file);
 }
 
+async function withFileLock(file, fn) {
+  if (!file) return fn();
+  const lock = `${file}.lock`;
+  for (let attempt = 0; attempt < 80; attempt += 1) {
+    try {
+      const handle = await open(lock, "wx");
+      try {
+        return await fn();
+      } finally {
+        await handle.close();
+        await unlink(lock).catch(() => {});
+      }
+    } catch (error) {
+      if (error?.code !== "EEXIST") throw error;
+      await new Promise((resolve) => setTimeout(resolve, 25));
+    }
+  }
+  throw new Error("Runbook executor state is locked.");
+}
+
+async function claimStep(file, incidentId, stepId) {
+  if (!file) return { held: true, release: async () => {}, close: async () => {} };
+  const name = `.${path.basename(file)}.${sha256(`${incidentId}\n${stepId}`).slice(0, 24)}.claim`;
+  const claim = path.join(path.dirname(file), name);
+  try {
+    const handle = await open(claim, "wx");
+    await handle.writeFile(`${process.pid}\n`);
+    return {
+      held: true,
+      release: async () => {
+        await handle.close();
+        await unlink(claim).catch(() => {});
+      },
+      // An uncertain attempt keeps the claim file so another process cannot start the step.
+      // The descriptor is closed here; the file stays until a confirmed outcome removes it.
+      close: async () => {
+        await handle.close().catch(() => {});
+      },
+    };
+  } catch (error) {
+    if (error?.code === "EEXIST") return { held: false, release: async () => {} };
+    throw error;
+  }
+}
+
 function stateKey(state, file, incidentId) {
   if (file) return `${path.resolve(file)}:${incidentId}`;
   if (!state[LOCK]) state[LOCK] = `mem-${++lockSeq}`;
@@ -515,6 +619,20 @@ const STOP = new Set([
   "proposal-only", "declined", "expired", "incident-not-firing",
 ]);
 
+function decideApproval(approval, plan, record, kind, stepId) {
+  if (!approval) return { call: false, reason: "awaiting-approval" };
+  if (approval.decision === "decline") return { call: false, reason: "declined" };
+  if (!lifetimeOk(approval, plan)) return { call: false, reason: "expired" };
+  if (approval.kind !== kind || (kind === "step" && approval.stepId !== stepId)) {
+    return { call: false, reason: "stale-approval" };
+  }
+  const expected = expectedBinding(plan, kind, kind === "step" ? stepId : null);
+  if (!approvalMatches(approval, expected)) return { call: false, reason: "stale-approval" };
+  const hash = approvalHash(approval);
+  if (record.approvals[hash]) return { call: false, reason: "reused-approval" };
+  return { call: true, reason: kind === "step" ? "step-approved" : "plan-approved", hash };
+}
+
 function authorize(step, plan, approval, record) {
   if (plan.trust === "read-only") return { call: false, reason: "read-only" };
   if (plan.status !== "firing") {
@@ -523,25 +641,25 @@ function authorize(step, plan, approval, record) {
   if (step.disposition === "block" || step.disposition === "deny" || step.disposition === "redirect") {
     return { call: false, reason: step.disposition };
   }
+  if (!step.enabled) return { call: false, reason: "disabled" };
   if (!plan.executionEnabled) return { call: false, reason: "proposal-only" };
-  if (approval && approval.decision === "decline") return { call: false, reason: "declined" };
   const prior = record.steps[step.id];
   if (prior?.status === "executed") return { call: false, reason: "duplicate" };
+  if (prior?.status === "started" || prior?.status === "uncertain") return { call: false, reason: "uncertain" };
   if (prior) return { call: false, reason: "reconcile" };
   if (step.disposition === "auto" && step.runs) return { call: true, reason: "auto" };
-  if (step.disposition !== "confirm" && step.disposition !== "approve-step") return { call: false, reason: "manual" };
-  if (!approval) return { call: false, reason: "awaiting-approval" };
-  const expires = Date.parse(approval.expiresAt ?? "");
-  if (!Number.isFinite(expires) || expires <= Date.parse(plan.now)) return { call: false, reason: "expired" };
-  const kind = step.disposition === "approve-step" ? "step" : "plan";
-  if (approval.kind !== kind || (kind === "step" && approval.stepId !== step.id)) {
-    return { call: false, reason: "stale-approval" };
+  if (step.disposition !== "confirm" && step.disposition !== "approve-step") {
+    return { call: false, reason: step.disposition === "manual" && !step.enabled ? "disabled" : "manual" };
   }
-  const expected = expectedBinding(plan, kind, kind === "step" ? step.id : null);
-  if (!approvalMatches(approval, expected)) return { call: false, reason: "stale-approval" };
-  const hash = approvalHash(approval);
-  if (record.approvals[hash]) return { call: false, reason: "reused-approval" };
-  return { call: true, reason: kind === "step" ? "step-approved" : "plan-approved", hash };
+  const pair = approvalPair(approval);
+  if (step.destructive || step.disposition === "approve-step") {
+    const planDecision = decideApproval(pair.plan, plan, record, "plan", null);
+    if (!planDecision.call) return planDecision;
+    const stepDecision = decideApproval(pair.step, plan, record, "step", step.id);
+    if (!stepDecision.call) return stepDecision;
+    return { call: true, reason: "step-approved", hash: stepDecision.hash, hashes: [planDecision.hash, stepDecision.hash] };
+  }
+  return decideApproval(pair.plan, plan, record, "plan", null);
 }
 
 async function reconcilePrior(reconcile, step) {
@@ -570,67 +688,138 @@ export async function replayIncident({
   timeoutMs = DEFAULT_TIMEOUT_MS,
   reconcile = null,
   execute = true,
+  offline = true,
+  measured = null,
+  approvalTtlSeconds = DEFAULT_TTL_SECONDS,
+  // A test can pass its own action map. The CLI never does, so an incident cannot register a command.
+  registry = null,
 } = {}) {
-  const plan = buildPlan({ incident, runbooks, environments, now, executionEnabled, trust });
+  const liveNow = offline ? now : new Date();
+  const liveTrust = offline ? trust : "";
+  const planArgs = {
+    incident, runbooks, environments, executionEnabled, trust: liveTrust, offline, measured, approvalTtlSeconds, registry,
+  };
+  const plan = buildPlan({ ...planArgs, now: liveNow });
   if (plan.stopped || !execute) return plan;
   const memory = state ?? blankState();
   const key = stateKey(memory, stateFile, plan.incidentId);
+  const freshPlan = () => buildPlan({ ...planArgs, now: offline ? now : new Date() });
   await withLock(key, async () => {
-    const loaded = await loadState(stateFile, memory);
-    const record = bucket(loaded, plan.incidentId);
+    let stop = false;
     for (const step of plan.steps) {
-      let decision = authorize(step, plan, approval, record);
-      if (decision.reason === "reconcile") {
-        if (typeof reconcile !== "function") decision = { call: false, reason: "needs-reconcile" };
-        else {
+      if (stop) break;
+      let job = null;
+      await withFileLock(stateFile, async () => {
+        const loaded = await loadState(stateFile, memory);
+        const record = bucket(loaded, plan.incidentId);
+        const checked = freshPlan();
+        const freshStep = checked.steps.find((item) => item.id === step.id) ?? step;
+        let blocked = "";
+        if (checked.status !== "firing") blocked = checked.status === "resolved" ? "resolved" : "incident-not-firing";
+        else if (checked.trust === "read-only") blocked = "read-only";
+        else if (checked.trust !== plan.trust || checked.ownership !== plan.ownership) blocked = "stale-approval";
+        else if (canonical(checked.preconditions) !== canonical(plan.preconditions) || canonical(checked.target) !== canonical(plan.target)) {
+          blocked = "stale-approval";
+        }
+        if (blocked) {
+          plan.decisions.push({ stepId: step.id, reason: blocked });
+          stop = true;
+          await saveState(stateFile, loaded);
+          return;
+        }
+        let decision = authorize(freshStep, checked, approval, record);
+        if (decision.reason === "uncertain" && typeof reconcile === "function") {
           const judged = await reconcilePrior(reconcile, step);
-          if (!judged.proceed) {
-            if (judged.mark) record.steps[step.id] = { status: judged.mark, at: plan.now };
-            decision = { call: false, reason: judged.reason };
-          } else {
-            delete record.steps[step.id];
-            decision = authorize(step, plan, approval, record);
+          if (judged.mark === "executed") {
+            record.steps[step.id] = { status: "executed", at: plan.now };
+            decision = { call: false, reason: "already-applied" };
           }
         }
-      }
-      if (!decision.call) {
-        plan.decisions.push({ stepId: step.id, reason: decision.reason });
-        if (STOP.has(decision.reason)) break;
-        continue;
-      }
-      if (decision.hash) record.approvals[decision.hash] = { usedAt: plan.now, decision: approval.decision };
-      record.steps[step.id] = { status: "started", at: plan.now };
-      await saveState(stateFile, loaded);
+        if (decision.reason === "reconcile") {
+          if (typeof reconcile !== "function") decision = { call: false, reason: "needs-reconcile" };
+          else {
+            const judged = await reconcilePrior(reconcile, step);
+            if (!judged.proceed) {
+              if (judged.mark) record.steps[step.id] = { status: judged.mark, at: plan.now };
+              decision = { call: false, reason: judged.reason };
+            } else if (record.steps[step.id]?.status === "uncertain" || record.steps[step.id]?.status === "started") {
+              decision = { call: false, reason: "uncertain" };
+            } else {
+              delete record.steps[step.id];
+              decision = authorize(freshStep, checked, approval, record);
+            }
+          }
+        }
+        if (!decision.call) {
+          plan.decisions.push({ stepId: step.id, reason: decision.reason });
+          if (STOP.has(decision.reason)) stop = true;
+          await saveState(stateFile, loaded);
+          return;
+        }
+        const claim = await claimStep(stateFile, plan.incidentId, step.id);
+        if (!claim.held) {
+          plan.decisions.push({ stepId: step.id, reason: "uncertain" });
+          stop = true;
+          await saveState(stateFile, loaded);
+          return;
+        }
+        const hashes = decision.hashes ?? (decision.hash ? [decision.hash] : []);
+        for (const hash of hashes) record.approvals[hash] = { usedAt: plan.now, decision: "confirm" };
+        record.steps[step.id] = { status: "started", at: plan.now };
+        await saveState(stateFile, loaded);
+        job = { claim, freshStep };
+      });
+      if (!job) continue;
       let outcome;
       try {
-        outcome = await withTimeout(() => executor(step, timeoutMs), timeoutMs);
+        outcome = await withTimeout(() => executor(job.freshStep, timeoutMs), timeoutMs);
       } catch (error) {
         outcome = { ok: false, uncertain: error?.code === "TIMEOUT", reason: error?.code === "TIMEOUT" ? "timeout" : "failed" };
       }
-      if (outcome?.ok === true && outcome.uncertain !== true) {
-        record.steps[step.id] = { status: "executed", at: plan.now };
-        plan.executed.push({ stepId: step.id, argv: step.argv });
+      const uncertain = !(outcome?.ok === true && outcome.uncertain !== true)
+        && (outcome?.uncertain === true || outcome?.reason === "timeout");
+      await withFileLock(stateFile, async () => {
+        const loaded = await loadState(stateFile, memory);
+        const record = bucket(loaded, plan.incidentId);
+        if (outcome?.ok === true && outcome.uncertain !== true) {
+          record.steps[step.id] = { status: "executed", at: plan.now };
+          plan.executed.push({ stepId: step.id, argv: job.freshStep.argv });
+          plan.calls += 1;
+          plan.decisions.push({ stepId: step.id, reason: "executed" });
+          await saveState(stateFile, loaded);
+          await job.claim.release();
+          return;
+        }
+        record.steps[step.id] = { status: uncertain ? "uncertain" : "failed", at: plan.now };
         plan.calls += 1;
-        plan.decisions.push({ stepId: step.id, reason: "executed" });
+        plan.decisions.push({ stepId: step.id, reason: uncertain ? "timeout" : "failed" });
         await saveState(stateFile, loaded);
-        continue;
-      }
-      const uncertain = outcome?.uncertain === true || outcome?.reason === "timeout";
-      record.steps[step.id] = { status: uncertain ? "uncertain" : "failed", at: plan.now };
-      plan.calls += 1;
-      plan.decisions.push({ stepId: step.id, reason: uncertain ? "timeout" : "failed" });
-      await saveState(stateFile, loaded);
-      break;
+        if (uncertain) await job.claim.close();
+        else await job.claim.release();
+        stop = true;
+      });
     }
-    if (state && state !== loaded) {
-      state.version = loaded.version;
-      state.incidents = loaded.incidents;
+    if (state) {
+      const loaded = await loadState(stateFile, memory);
+      if (state !== loaded) {
+        state.version = loaded.version;
+        state.incidents = loaded.incidents;
+      }
     }
   });
   return plan;
 }
 
-export function formatReport(plan, { mode = "preview", offline = false } = {}) {
+function expiryLines(approval) {
+  if (!approval || typeof approval !== "object") return [];
+  if (typeof approval.expiresAt === "string") return [`Approval expiry: ${approval.expiresAt}`];
+  const lines = [];
+  if (typeof approval.plan?.expiresAt === "string") lines.push(`Plan approval expiry: ${approval.plan.expiresAt}`);
+  if (typeof approval.step?.expiresAt === "string") lines.push(`Step approval expiry: ${approval.step.expiresAt}`);
+  return lines;
+}
+
+export function formatReport(plan, { mode = "preview", offline = false, approval = null } = {}) {
   const lines = [
     "Runbook executor",
     `Mode: ${mode}`,
@@ -649,27 +838,36 @@ export function formatReport(plan, { mode = "preview", offline = false } = {}) {
   }
   lines.push(
     `Target: ${plan.target.cluster} namespace ${plan.target.namespace} context ${plan.target.kubeContext} kafka ${plan.target.kafka}`,
+    `Group: ${plan.target.group || "(not measured)"}`,
+    `Partitions: ${plan.target.partitions?.length ? plan.target.partitions.join(",") : "(not measured)"}`,
     `Trust: ${plan.trust}`,
     `Execution: ${plan.executionEnabled ? "on" : "off"}`,
     `GitOps: ${plan.gitops}`,
     `Ownership: ${plan.ownership}`,
     `Match: ${plan.match.name} (${plan.match.source}) revision ${plan.match.revision}`,
+    ...expiryLines(approval),
     "Match reason: one local runbook pattern matched the incident line.",
     `Approval: ${plan.offerApproval ? "required before any step that is not an enabled allow-all read" : "not offered"}`,
+    "",
+    "Preconditions",
+  );
+  for (const item of plan.preconditions) lines.push(`- ${item}`);
+  lines.push(
     "",
     "Evidence",
   );
   for (const field of plan.evidence) {
-    if (EVIDENCE_FIELDS.some(([key]) => key === field.key)) lines.push(`- ${field.label}: ${field.state}`);
+    if (EVIDENCE_FIELDS.some(([key]) => key === field.key)) lines.push(`- ${field.label}: ${field.state === "missing" ? "missing" : field.value}`);
   }
   lines.push("", "Recovery");
   for (const field of plan.evidence) {
-    if (RECOVERY_FIELDS.some(([key]) => key === field.key)) lines.push(`- ${field.label}: ${field.state}`);
+    if (RECOVERY_FIELDS.some(([key]) => key === field.key)) lines.push(`- ${field.label}: ${field.state === "missing" ? "missing" : field.value}`);
   }
   lines.push(`Verified recovery: ${plan.verifiedRecovery ? "yes" : "no"}`, "", "Steps");
   plan.steps.forEach((step, index) => {
     const redirect = step.gate.invariant ? ` ${step.gate.invariant}` : "";
     lines.push(`${index + 1}. ${step.id} ${step.disposition} gate ${step.gate.action}${redirect}`);
+    lines.push(`   arguments: ${step.argv ? step.argv.join(" ") : "(none)"}`);
     lines.push(`   effect: ${step.effect}`);
     lines.push(`   risk: ${step.risk}`);
     lines.push(`   recovery: ${step.recovery}`);
@@ -737,22 +935,49 @@ export async function runRunbookExecutorCommand({ positionals, flags, stdout, st
     { dir: flags.examples || path.resolve("examples/runbooks"), source: "example" },
   ];
   const runbooks = await loadRunbooksImpl(folders);
-  const now = typeof flags.now === "string" ? flags.now : new Date();
+  const offline = mode !== "execute";
+  const now = offline && typeof flags.now === "string" ? flags.now : new Date();
   let approval = null;
   if (typeof flags.approval === "string") {
     approval = JSON.parse(await readFile(flags.approval, "utf8"));
   }
-  const trusts = mode === "replay" && !flags.trust ? ["read-only", "ask", "allow-all"] : [flags.trust || ""];
-  const offline = mode === "replay";
+  let reconcile = null;
+  if (mode === "execute" && typeof flags.reconcile === "string") {
+    const parsed = JSON.parse(await readFile(flags.reconcile, "utf8"));
+    if (!parsed || typeof parsed !== "object" || parsed.known !== true || typeof parsed.applied !== "boolean") {
+      throw new Error("--reconcile must be JSON with known true and applied true or false.");
+    }
+    reconcile = async () => ({ known: true, applied: parsed.applied === true });
+  }
+  let current = incident;
+  if (mode === "execute") {
+    const webhookFile = typeof flags.webhooks === "string" ? flags.webhooks : path.resolve(".state/webhooks.json");
+    const row = await trustedOccurrence(webhookFile, incident.id);
+    if (!row) throw new Error("The incident is not a recorded webhook occurrence.");
+    const status = row.providerStatus === "unacknowledged" ? "firing" : row.providerStatus;
+    if (status !== "firing" && status !== "resolved" && status !== "acknowledged") {
+      throw new Error("The recorded provider status cannot be executed.");
+    }
+    current = {
+      id: incident.id,
+      status,
+      text: incident.text,
+      cluster: row.cluster,
+      namespace: row.namespace,
+      source: row.provider,
+    };
+  }
+  const trusts = offline && mode === "replay" && !flags.trust ? ["read-only", "ask", "allow-all"] : [offline ? (flags.trust || "") : ""];
   let exit = 0;
   for (const trust of trusts) {
-    const cluster = typeof incident.cluster === "string" ? incident.cluster.trim() : "";
+    const cluster = typeof current.cluster === "string" ? current.cluster.trim() : "";
     const enabled = executionEnabledFor(execution, cluster);
     const executor = mode === "execute" ? processExecutor(execImpl) : recordingExecutor([]);
-    const durable = mode === "execute" || (mode === "replay" && flags.trust);
-    const stateFile = !durable ? null : (typeof flags.state === "string" ? flags.state : path.resolve(".state/runbook-executor.json"));
+    const stateFile = mode === "execute"
+      ? (typeof flags.state === "string" ? flags.state : path.resolve(".state/runbook-executor.json"))
+      : null;
     const plan = await replayIncident({
-      incident,
+      incident: current,
       runbooks,
       environments,
       executionEnabled: enabled,
@@ -763,9 +988,12 @@ export async function runRunbookExecutorCommand({ positionals, flags, stdout, st
       stateFile,
       execute: mode !== "preview",
       timeoutMs: DEFAULT_TIMEOUT_MS,
+      offline,
+      reconcile,
+      approvalTtlSeconds: execution.approvalTtlSeconds,
     });
     if (plan.stopped) exit = 2;
-    stdout(formatReport(plan, { mode, offline }));
+    stdout(formatReport(plan, { mode, offline, approval }));
   }
   return exit;
 }

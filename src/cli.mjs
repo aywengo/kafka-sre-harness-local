@@ -1164,10 +1164,10 @@ async function main() {
   runbooks [--match "<finding line>"] [--dir runbooks] [--examples examples/runbooks]   list runbooks, or find the one for a finding
   runbooks preview --incident <file.json> [--config config/clusters.example.json] [--execution config/runbook-execution.json] [--dir runbooks] [--examples examples/runbooks]
                       prints the matched runbook, the trust decision, and the manual steps; it runs nothing
-  runbooks replay --incident <file.json> [--trust read-only|ask|allow-all] [--config config/clusters.example.json] [--execution config/runbook-execution.json] [--approval <file.json>] [--state .state/runbook-executor.json]
-                      replays one normalized incident offline at one trust level, or at all three when --trust is omitted; no cluster command starts
-  runbooks execute --incident <file.json> [--config config/clusters.json] [--execution config/runbook-execution.json] [--approval <file.json>] [--state .state/runbook-executor.json]
-                      runs an enabled step only when that environment turns execution on; otherwise the plan stays proposal-only
+  runbooks replay --incident <file.json> [--trust read-only|ask|allow-all] [--now <ISO>] [--config config/clusters.example.json] [--execution config/runbook-execution.json] [--approval <file.json>]
+                      replays offline at one trust level, or at all three when --trust is omitted; --trust and --now stay here and no executor state is written
+  runbooks execute --incident <file.json> [--config config/clusters.json] [--execution config/runbook-execution.json] [--approval <file.json>] [--state .state/runbook-executor.json] [--webhooks .state/webhooks.json] [--reconcile <file.json>]
+                      runs an enabled step only when that environment turns execution on; the environment trust and the clock are read at execution, and --trust and --now are ignored
   diagnose --cluster demo [--symptom <ksre:symptom/...>] [--runbook <name>] [--finding "<line>"] [--plan <file.json>] [--config config/clusters.json] [--dry-run] [--json]
                       [--group <id>] [--topic <name>] [--broker-id <n>] [--subject <subject>]
                       runs one read-only guarded diagnostic chain on one environment, with no model: give exactly one of --symptom, --runbook,
@@ -1834,6 +1834,8 @@ Real routes stay in config/clusters.json and config/schedules.json.
           examples: flagPath(flags, "examples", path.join(path.dirname(fileURLToPath(import.meta.url)), "..", "examples", "runbooks")),
           state: typeof flags.state === "string" ? path.resolve(flags.state) : undefined,
           approval: typeof flags.approval === "string" ? path.resolve(flags.approval) : undefined,
+          webhooks: typeof flags.webhooks === "string" ? path.resolve(flags.webhooks) : undefined,
+          reconcile: typeof flags.reconcile === "string" ? path.resolve(flags.reconcile) : undefined,
           incident: typeof flags.incident === "string" ? path.resolve(flags.incident) : flags.incident,
         },
         stdout: (text) => process.stdout.write(text),
