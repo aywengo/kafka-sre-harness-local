@@ -400,6 +400,9 @@ export function buildPlan({
   const runbook = hits[0];
   const env = target.env;
   const liveTrust = env.trust;
+  const integrationId = typeof incident.integrationId === "string" && /^[a-z0-9][a-z0-9-]{0,63}$/.test(incident.integrationId)
+    ? incident.integrationId
+    : "";
   const evidence = ownershipEvidence([env], at);
   const reading = measuredRecord(measured);
   const fields = viewEvidence(reading);
@@ -417,6 +420,7 @@ export function buildPlan({
     stopped: "",
     candidates: [],
     incidentId: incident.id,
+    integrationId,
     status: incident.status,
     source: typeof incident.source === "string" ? incident.source : "file",
     trust: liveTrust,
@@ -443,6 +447,7 @@ function bindingFor(plan, kind, stepId) {
   const steps = kind === "step" ? plan.steps.filter((step) => step.id === stepId && step.argv) : plan.steps.filter((step) => step.argv);
   return {
     incidentId: plan.incidentId,
+    integrationId: plan.integrationId || "",
     target: plan.target,
     runbook: { name: plan.match.name, revision: plan.match.revision },
     actions: steps.map((step) => ({ id: step.id, argv: step.argv })),
@@ -474,6 +479,7 @@ export function buildApproval(plan, { kind = "plan", stepId = null, decision = "
 function approvalHash(approval) {
   return sha256(canonical({
     incidentId: approval.incidentId,
+    integrationId: approval.integrationId || "",
     target: approval.target,
     runbook: approval.runbook,
     actions: approval.actions,
@@ -491,6 +497,7 @@ function approvalMatches(approval, expected) {
   if (!approval || typeof approval !== "object") return false;
   return canonical({
     incidentId: approval.incidentId,
+    integrationId: approval.integrationId || "",
     target: approval.target,
     runbook: approval.runbook,
     actions: approval.actions,
@@ -515,8 +522,8 @@ function lifetimeOk(approval, plan) {
   const ttlMs = (plan.approvalTtlSeconds ?? DEFAULT_TTL_SECONDS) * 1000;
   if (!Number.isFinite(issued) || !Number.isFinite(expires) || !Number.isFinite(nowMs)) return false;
   if (expires <= issued || expires - issued > ttlMs) return false;
-  // The remaining window has to be positive, and the expiry cannot sit past now plus the configured lifetime.
-  if (expires <= nowMs || expires > nowMs + ttlMs) return false;
+  // issuedAt <= now < expiry, and the expiry cannot sit past now plus the configured lifetime.
+  if (issued > nowMs || expires <= nowMs || expires > nowMs + ttlMs) return false;
   return true;
 }
 
@@ -610,9 +617,9 @@ async function withFileLock(file, fn) {
   throw new Error("Runbook executor state is locked.");
 }
 
-async function claimStep(file, incidentId, stepId) {
+async function claimStep(file, incidentId, stepId, scope = "") {
   if (!file) return { held: true, release: async () => {}, close: async () => {} };
-  const name = `.${path.basename(file)}.${sha256(`${incidentId}\n${stepId}`).slice(0, 24)}.claim`;
+  const name = `.${path.basename(file)}.${sha256(`${incidentId}\n${scope}\n${stepId}`).slice(0, 24)}.claim`;
   const claim = path.join(path.dirname(file), name);
   try {
     const handle = await open(claim, "wx");
@@ -745,6 +752,9 @@ export async function replayIncident({
   persist = true,
   lockFile = null,
   auditDir = null,
+  // Execute passes a callback that re-reads the occurrence and the cluster
+  // trust. Library callers omit it and keep the objects they passed in.
+  reload = null,
 } = {}) {
   const liveNow = offline ? now : new Date();
   const liveTrust = offline ? trust : "";
@@ -756,7 +766,8 @@ export async function replayIncident({
   const memory = state ?? blankState();
   const key = stateKey(memory, stateFile);
   const seenApprovals = new Set();
-  const freshPlan = () => buildPlan({ ...planArgs, now: offline ? now : new Date() });
+  let liveEnvironments = environments;
+  const freshPlan = () => buildPlan({ ...planArgs, environments: liveEnvironments, now: offline ? now : new Date() });
   await withLock(key, async () => {
     let stop = false;
     for (const step of plan.steps) {
@@ -765,10 +776,25 @@ export async function replayIncident({
       await withFileLock(stateFile, async () => {
         const loaded = await loadState(stateFile, memory);
         const record = bucket(loaded, plan.incidentId);
+        if (typeof reload === "function") {
+          const refreshed = await reload();
+          if (!refreshed?.incident || !Array.isArray(refreshed.environments)) {
+            plan.decisions.push({ stepId: step.id, reason: "incident-not-firing" });
+            stop = true;
+            await saveState(stateFile, loaded, persist);
+            return;
+          }
+          planArgs.incident = refreshed.incident;
+          planArgs.environments = refreshed.environments;
+          planArgs.executionEnabled = refreshed.executionEnabled === true;
+          if (Number.isInteger(refreshed.approvalTtlSeconds)) planArgs.approvalTtlSeconds = refreshed.approvalTtlSeconds;
+          liveEnvironments = refreshed.environments;
+        }
         const checked = freshPlan();
         const freshStep = checked.steps.find((item) => item.id === step.id) ?? step;
         let blocked = "";
-        if (checked.status !== "firing") blocked = checked.status === "resolved" ? "resolved" : "incident-not-firing";
+        if (checked.stopped) blocked = checked.stopped;
+        else if (checked.status !== "firing") blocked = checked.status === "resolved" ? "resolved" : "incident-not-firing";
         else if (checked.trust === "read-only") blocked = "read-only";
         else if (checked.trust !== plan.trust || checked.ownership !== plan.ownership) blocked = "stale-approval";
         else if (canonical(checked.preconditions) !== canonical(plan.preconditions) || canonical(checked.target) !== canonical(plan.target)) {
@@ -776,7 +802,7 @@ export async function replayIncident({
         }
         else if (checked.match?.revision !== plan.match?.revision) blocked = "stale-approval";
         if (!blocked && freshStep.argv && freshStep.enabled) {
-          const liveGate = enforceArgv(freshStep.argv, environments, { now: clock(checked.now) });
+          const liveGate = enforceArgv(freshStep.argv, liveEnvironments, { now: clock(checked.now) });
           const recorded = freshStep.gate ?? {};
           if (liveGate.action !== recorded.action || (liveGate.actionClass ?? "") !== (recorded.actionClass ?? "")) {
             blocked = "stale-approval";
@@ -788,6 +814,8 @@ export async function replayIncident({
           else if (pair.step && freshStep.disposition === "approve-step" && !lifetimeOk(pair.step, checked)) blocked = "expired";
         }
         if (blocked) {
+          if (!checked.stopped && checked.status) plan.status = checked.status;
+          if (!checked.stopped && checked.trust) plan.trust = checked.trust;
           plan.decisions.push({ stepId: step.id, reason: blocked });
           stop = true;
           await saveState(stateFile, loaded, persist);
@@ -828,7 +856,8 @@ export async function replayIncident({
           await saveState(stateFile, loaded, persist);
           return;
         }
-        const claim = await claimStep(stateFile, plan.incidentId, step.id);
+        const scope = `${checked.integrationId || ""}\n${checked.target?.cluster || ""}\n${checked.target?.namespace || ""}`;
+        const claim = await claimStep(stateFile, plan.incidentId, step.id, scope);
         if (!claim.held) {
           plan.decisions.push({ stepId: step.id, reason: "uncertain" });
           stop = true;
@@ -1006,6 +1035,31 @@ function recordingExecutor(sink) {
   };
 }
 
+function incidentFromRow(incident, row) {
+  const status = row.providerStatus === "unacknowledged" ? "firing" : row.providerStatus;
+  return {
+    id: incident.id,
+    status,
+    text: typeof incident.text === "string" ? incident.text : "",
+    cluster: row.cluster,
+    namespace: row.namespace,
+    source: row.provider,
+    integrationId: row.integrationId,
+  };
+}
+
+async function selectOccurrence(webhookFile, incident) {
+  if (!incident || typeof incident.id !== "string") return null;
+  const unbound = await trustedOccurrence(webhookFile, incident.id);
+  if (unbound) return unbound;
+  const binding = {};
+  if (typeof incident.integrationId === "string" && incident.integrationId) binding.integrationId = incident.integrationId;
+  if (typeof incident.cluster === "string" && incident.cluster) binding.cluster = incident.cluster;
+  if (typeof incident.namespace === "string" && incident.namespace) binding.namespace = incident.namespace;
+  if (!binding.integrationId && !binding.cluster && !binding.namespace) return null;
+  return trustedOccurrence(webhookFile, incident.id, binding);
+}
+
 async function readIncident(file) {
   let parsed;
   try {
@@ -1034,7 +1088,8 @@ export async function runRunbookExecutorCommand({ positionals, flags, stdout, st
   if (flags.trust === true) throw new Error("--trust needs read-only, ask, or allow-all.");
   const incident = await readIncident(flags.incident);
   const configDefault = mode === "execute" ? "config/clusters.json" : "config/clusters.example.json";
-  const clusters = await loadClusters(flags.config || path.resolve(configDefault));
+  const configPath = flags.config || path.resolve(configDefault);
+  const clusters = await loadClusters(configPath);
   const environments = listEnvironments(clusters);
   const executionPath = typeof flags.execution === "string"
     ? flags.execution
@@ -1060,21 +1115,33 @@ export async function runRunbookExecutorCommand({ positionals, flags, stdout, st
     reconcile = async () => ({ known: true, applied: parsed.applied === true });
   }
   let current = incident;
+  let reload = null;
   if (mode === "execute") {
     const webhookFile = typeof flags.webhooks === "string" ? flags.webhooks : path.resolve(".state/webhooks.json");
-    const row = await trustedOccurrence(webhookFile, incident.id);
+    const row = await selectOccurrence(webhookFile, incident);
     if (!row) throw new Error("The incident is not a recorded webhook occurrence.");
     const status = row.providerStatus === "unacknowledged" ? "firing" : row.providerStatus;
-    if (status !== "firing" && status !== "resolved" && status !== "acknowledged") {
-      throw new Error("The recorded provider status cannot be executed.");
-    }
-    current = {
-      id: incident.id,
-      status,
-      text: incident.text,
+    if (!STATUSES.has(status)) throw new Error("The recorded provider status cannot be executed.");
+    current = incidentFromRow(incident, row);
+    const selected = {
+      integrationId: row.integrationId,
       cluster: row.cluster,
       namespace: row.namespace,
-      source: row.provider,
+    };
+    reload = async () => {
+      const freshClusters = await loadClusters(configPath);
+      const freshEnvironments = listEnvironments(freshClusters);
+      const freshExecution = await loadExecutionConfig(executionPath);
+      const live = await trustedOccurrence(webhookFile, incident.id, selected);
+      if (!live) return null;
+      const liveStatus = live.providerStatus === "unacknowledged" ? "firing" : live.providerStatus;
+      if (!STATUSES.has(liveStatus)) return null;
+      return {
+        incident: incidentFromRow(incident, live),
+        environments: freshEnvironments,
+        executionEnabled: executionEnabledFor(freshExecution, live.cluster),
+        approvalTtlSeconds: freshExecution.approvalTtlSeconds,
+      };
     };
   }
   const trusts = offline && mode === "replay" && !flags.trust ? ["read-only", "ask", "allow-all"] : [offline ? (flags.trust || "") : ""];
@@ -1112,6 +1179,7 @@ export async function runRunbookExecutorCommand({ positionals, flags, stdout, st
       auditDir: mode === "execute"
         ? resolveAuditDir({ flag: flags.audit, outbox: flags.outbox || path.resolve("outbox"), env: process.env })
         : null,
+      reload,
     });
     if (plan.stopped) exit = 2;
     stdout(formatReport(plan, { mode, offline, approval }));

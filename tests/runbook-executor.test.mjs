@@ -1,13 +1,13 @@
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
-import { mkdtemp, mkdir, readdir, readFile, writeFile } from "node:fs/promises";
+import { mkdtemp, mkdir, open, readdir, readFile, unlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 import { listEnvironments } from "../src/environments.mjs";
 import { loadRunbooks } from "../src/runbooks.mjs";
-import { handleWebhookRequest, loadWebhookConfig, signGrafana, trustedOccurrence } from "../src/webhooks.mjs";
+import { handleWebhookRequest, loadWebhookConfig, parseWebhookConfig, signGrafana, trustedOccurrence } from "../src/webhooks.mjs";
 import {
   buildApproval,
   buildPlan,
@@ -18,6 +18,7 @@ import {
   processExecutor,
   recoveryVerified,
   replayIncident,
+  runRunbookExecutorCommand,
 } from "../src/runbook-executor.mjs";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
@@ -713,6 +714,20 @@ test("a destructive step needs the exact plan and a fresh single-use step approv
   assert.equal(longer.plan.decisions[0].reason, "expired");
   assert.throws(() => buildApproval(plan, { now: NOW, ttlMs: 901_000 }), /approvalTtlSeconds/);
 
+  const issuedEarly = new Date(Date.parse(NOW) + 60_000).toISOString();
+  const expiresInside = new Date(Date.parse(NOW) + 10 * 60_000).toISOString();
+  const ahead = {
+    plan: buildApproval(plan, { now: NOW, decision: "confirm", ttlMs: 120_000 }),
+    step: buildApproval(plan, { kind: "step", stepId: "reset-offsets", now: NOW, decision: "confirm", ttlMs: 120_000 }),
+  };
+  ahead.plan.issuedAt = issuedEarly;
+  ahead.plan.expiresAt = expiresInside;
+  ahead.step.issuedAt = issuedEarly;
+  ahead.step.expiresAt = expiresInside;
+  const futureReset = await run({ runbooks, environments: envs, registry, measured: MEASURED, approval: ahead });
+  assert.equal(futureReset.calls.length, 0);
+  assert.equal(futureReset.plan.decisions[0].reason, "expired");
+
   const incomplete = await run({
     trust: "ask",
     runbooks,
@@ -1233,4 +1248,283 @@ test("prototype incident ids and array state do not run, and a lag-forbidden ste
   });
   assert.equal(blocked.calls.length, 0);
   assert.equal(blocked.plan.decisions[0].reason, "disabled");
+});
+
+function delay(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+test("a reload under the state lock sees a resolution or a read-only trust before the call", async () => {
+  const runbooks = await examples();
+  const dir = await mkdtemp(path.join(tmpdir(), "kafka-sre-executor-reload-"));
+  const calls = [];
+  const executor = async (step) => { calls.push(step.id); return { ok: true }; };
+
+  const resolvedFile = path.join(dir, "resolved.json");
+  const resolvedLock = await open(`${resolvedFile}.lock`, "wx");
+  let status = "firing";
+  const resolvedRun = replayIncident({
+    incident: incident(), runbooks, environments: environments("allow-all"), executionEnabled: true, now: NOW,
+    stateFile: resolvedFile, offline: true, executor,
+    reload: async () => ({ incident: incident({ status }), environments: environments("allow-all"), executionEnabled: true }),
+  });
+  await delay(40);
+  status = "resolved";
+  await resolvedLock.close();
+  await unlink(`${resolvedFile}.lock`);
+  const resolved = await resolvedRun;
+  assert.equal(calls.length, 0);
+  assert.equal(resolved.decisions[0].reason, "resolved");
+  assert.equal(resolved.status, "resolved");
+  assert.equal(resolved.calls, 0);
+
+  const trustFile = path.join(dir, "trust.json");
+  const trustLock = await open(`${trustFile}.lock`, "wx");
+  let trust = "allow-all";
+  const trustRun = replayIncident({
+    incident: incident(), runbooks, environments: environments("allow-all"), executionEnabled: true, now: NOW,
+    stateFile: trustFile, offline: true, executor,
+    reload: async () => ({ incident: incident(), environments: environments(trust), executionEnabled: true }),
+  });
+  await delay(40);
+  trust = "read-only";
+  await trustLock.close();
+  await unlink(`${trustFile}.lock`);
+  const tightened = await trustRun;
+  assert.equal(calls.length, 0);
+  assert.equal(tightened.decisions[0].reason, "read-only");
+  assert.equal(tightened.trust, "read-only");
+  assert.equal(tightened.calls, 0);
+});
+
+function savedEnv(keys) {
+  const prior = new Map(keys.map((key) => [key, process.env[key]]));
+  for (const key of keys) delete process.env[key];
+  return () => {
+    for (const [key, value] of prior) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+  };
+}
+
+test("execute re-reads status and trust after the state lock is held", async () => {
+  const clusterBody = (trust) => ({
+    environments: [{
+      name: "demo", trust, kubeContext: "kind-strimzi", namespace: "kafka", kafka: "demo",
+      bootstrapServers: ["127.0.0.1:9092"],
+      ownership: { verifiedAt: "2026-12-01", gitopsManaged: true, gitopsController: "argocd" },
+    }],
+  });
+  const held = async (label, mutate) => {
+    const dir = await mkdtemp(path.join(tmpdir(), `kafka-sre-executor-${label}-`));
+    const received = await receiveGrafana(dir);
+    const incidentFile = path.join(dir, "incident.json");
+    await writeJson(incidentFile, incident({ status: "firing", cluster: "prod", namespace: "kube-system" }));
+    const clusters = path.join(dir, "clusters.json");
+    await writeJson(clusters, clusterBody("allow-all"));
+    const execution = path.join(dir, "execution.json");
+    await writeJson(execution, { approvalTtlSeconds: 900, environments: { demo: { enabled: true } } });
+    const stateFile = path.join(dir, "executor.json");
+    const calls = [];
+    const trusts = [];
+    let stdout = "";
+    const flags = {
+      incident: incidentFile,
+      config: clusters,
+      execution,
+      state: stateFile,
+      webhooks: received.stateFile,
+      lock: path.join(dir, "loop.lock"),
+      outbox: path.join(dir, "outbox"),
+      dir: path.join(dir, "none"),
+      examples: path.join(root, "examples/runbooks"),
+    };
+    const lock = await open(`${stateFile}.lock`, "wx");
+    const pending = runRunbookExecutorCommand({
+      positionals: ["execute"],
+      flags,
+      stdout(text) { stdout += text; },
+      stderr() {},
+      loadClusters: async (file) => {
+        const parsed = JSON.parse(await readFile(file, "utf8"));
+        trusts.push(parsed.environments[0].trust);
+        return parsed;
+      },
+      execImpl: async (command, args) => {
+        calls.push([command, ...args]);
+        return { stdout: "{\"kind\":\"Kafka\"}\n" };
+      },
+    });
+    await delay(80);
+    await mutate({ clusters, clusterBody, stateFile: received.stateFile });
+    await lock.close();
+    await unlink(`${stateFile}.lock`);
+    const code = await pending;
+    const again = await runRunbookExecutorCommand({
+      positionals: ["execute"],
+      flags: { ...flags, state: path.join(dir, "executor-again.json"), lock: path.join(dir, "loop-again.lock"), outbox: path.join(dir, "outbox-again") },
+      stdout() {},
+      stderr() {},
+      loadClusters: async (file) => JSON.parse(await readFile(file, "utf8")),
+      execImpl: async (command, args) => {
+        calls.push([command, ...args]);
+        return { stdout: "{\"kind\":\"Kafka\"}\n" };
+      },
+    });
+    return { code, again, stdout, calls, trusts };
+  };
+  const restore = savedEnv(["KAFKA_SRE_VERIFIER_URL", "KAFKA_SRE_SANDBOX", "KAFKA_SRE_AUDIT", "FORCE_COLOR", "CLICOLOR_FORCE"]);
+  try {
+    const resolved = await held("resolved", async ({ stateFile }) => {
+      const stored = JSON.parse(await readFile(stateFile, "utf8"));
+      const row = Object.values(stored.occurrences)[0];
+      row.providerStatus = "resolved";
+      await writeFile(stateFile, `${JSON.stringify(stored)}\n`);
+    });
+    assert.equal(resolved.code, 0);
+    assert.equal(resolved.again, 0);
+    assert.deepEqual(resolved.calls, []);
+    assert.deepEqual(resolved.trusts, ["allow-all", "allow-all"]);
+    assert.match(resolved.stdout, /Status: resolved/);
+    assert.match(resolved.stdout, /Executed: 0/);
+
+    const tightened = await held("trust", async ({ clusters, clusterBody: body }) => {
+      await writeJson(clusters, body("read-only"));
+    });
+    assert.equal(tightened.code, 0);
+    assert.equal(tightened.again, 0);
+    assert.deepEqual(tightened.calls, []);
+    assert.deepEqual(tightened.trusts, ["allow-all", "read-only"]);
+    assert.match(tightened.stdout, /Status: firing/);
+    assert.match(tightened.stdout, /Trust: read-only/);
+    assert.match(tightened.stdout, /Executed: 0/);
+  } finally {
+    restore();
+  }
+});
+
+test("a status-only webhooks file and a resolved sibling do not authorize a read", async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), "kafka-sre-executor-bind-"));
+  const mark = await fakeKubectl(dir);
+  const incidentId = incident().id;
+  const minimal = path.join(dir, "minimal-webhooks.json");
+  await writeJson(minimal, {
+    version: 1,
+    occurrences: {
+      shortcut: {
+        incidentId,
+        provider: "grafana",
+        providerStatus: "firing",
+        cluster: "demo",
+        namespace: "kafka",
+      },
+    },
+  });
+  const clusters = path.join(dir, "clusters.json");
+  await writeJson(clusters, {
+    environments: [
+      {
+        name: "demo", trust: "allow-all", kubeContext: "kind-strimzi", namespace: "kafka", kafka: "demo",
+        bootstrapServers: ["127.0.0.1:9092"],
+        ownership: { verifiedAt: "2026-12-01", gitopsManaged: true, gitopsController: "argocd" },
+      },
+      {
+        name: "lab", trust: "allow-all", kubeContext: "kind-lab", namespace: "kafka", kafka: "lab",
+        bootstrapServers: ["127.0.0.1:9093"],
+        ownership: { verifiedAt: "2026-12-01", gitopsManaged: true, gitopsController: "argocd" },
+      },
+    ],
+  });
+  const execution = path.join(dir, "execution.json");
+  await writeJson(execution, { approvalTtlSeconds: 900, environments: { demo: { enabled: true }, lab: { enabled: true } } });
+  const incidentFile = path.join(dir, "incident.json");
+  await writeJson(incidentFile, incident({ status: "firing", cluster: "demo", namespace: "kafka" }));
+  const shared = [
+    "--config", clusters, "--execution", execution,
+    "--lock", path.join(dir, "loop.lock"), "--outbox", path.join(dir, "outbox"),
+    "--dir", path.join(dir, "none"), "--examples", path.join(root, "examples/runbooks"),
+  ];
+  const refused = spawnSync(process.execPath, [
+    "src/cli.mjs", "runbooks", "execute", "--incident", incidentFile, ...shared,
+    "--state", path.join(dir, "minimal-executor.json"), "--webhooks", minimal,
+  ], { cwd: root, env: quietEnv(dir), encoding: "utf8" });
+  assert.notEqual(refused.status, 0);
+  assert.match(refused.stderr, /not a recorded webhook occurrence/);
+  await assert.rejects(readFile(mark, "utf8"));
+
+  const config = parseWebhookConfig({
+    enabled: true,
+    host: "127.0.0.1",
+    port: 8788,
+    maxBodyBytes: 262144,
+    tls: { certFile: "", keyFile: "" },
+    integrations: [
+      {
+        id: "grafana-demo",
+        provider: "grafana",
+        secretEnv: "GRAFANA_WEBHOOK_SECRET",
+        rules: [{ labels: { service: "orders" }, cluster: "demo", namespace: "kafka" }],
+      },
+      {
+        id: "grafana-lab",
+        provider: "grafana",
+        secretEnv: "GRAFANA_WEBHOOK_SECRET",
+        rules: [{ labels: { service: "orders" }, cluster: "lab", namespace: "kafka" }],
+      },
+    ],
+  });
+  const stateFile = path.join(dir, "webhooks.json");
+  const now = new Date(NOW);
+  const runtime = {
+    config,
+    clusterConfig: {
+      environments: [
+        { name: "demo", trust: "read-only", kubeContext: "kind-strimzi", namespace: "kafka", kafka: "demo" },
+        { name: "lab", trust: "read-only", kubeContext: "kind-lab", namespace: "kafka", kafka: "lab" },
+      ],
+    },
+    stateFile,
+    outbox: path.join(dir, "pair-outbox"),
+    env: { GRAFANA_WEBHOOK_SECRET: "test-grafana-secret" },
+    now: () => now,
+    execImpl: async () => ({ stdout: JSON.stringify({ items: [] }) }),
+    fetchImpl: async () => { throw new Error("The webhook receiver does not fetch URLs."); },
+    logger: () => {},
+  };
+  const stamp = String(Math.floor(now.getTime() / 1000));
+  const post = async (integration, name) => {
+    const body = await readFile(path.join(root, "fixtures/webhooks", name));
+    return handleWebhookRequest({
+      method: "POST",
+      path: `/webhooks/grafana/${integration}`,
+      headers: {
+        "X-Grafana-Alerting-Signature": signGrafana("test-grafana-secret", stamp, body),
+        "X-Grafana-Alerting-Signature-Timestamp": stamp,
+      },
+      body,
+    }, runtime);
+  };
+  const demo = await post("grafana-demo", "grafana-firing.json");
+  const lab = await post("grafana-lab", "grafana-firing.json");
+  assert.equal(demo.status, 200, JSON.stringify(demo.body));
+  assert.equal(lab.status, 200, JSON.stringify(lab.body));
+  const closed = await post("grafana-lab", "grafana-resolved.json");
+  assert.equal(closed.status, 200, JSON.stringify(closed.body));
+  assert.equal(await trustedOccurrence(stateFile, incidentId), null);
+  await writeJson(incidentFile, incident({
+    status: "firing",
+    cluster: "lab",
+    namespace: "kafka",
+    integrationId: "grafana-lab",
+  }));
+  const labRun = spawnSync(process.execPath, [
+    "src/cli.mjs", "runbooks", "execute", "--incident", incidentFile, ...shared,
+    "--state", path.join(dir, "lab-executor.json"), "--webhooks", stateFile,
+  ], { cwd: root, env: quietEnv(dir), encoding: "utf8" });
+  assert.equal(labRun.status, 0, labRun.stderr);
+  assert.match(labRun.stdout, /Status: resolved/);
+  assert.match(labRun.stdout, /Target: lab namespace kafka/);
+  assert.match(labRun.stdout, /Executed: 0/);
+  await assert.rejects(readFile(mark, "utf8"));
 });
