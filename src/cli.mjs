@@ -73,6 +73,7 @@ import { loadOptionEvalConfig, resolveOptionScorerOptions } from "./option-eval-
 import { scrubText } from "./scrub.mjs";
 import { pollSlack, tokenSource } from "./slack.mjs";
 import { commandSource, loadSlackConfig } from "./slack-source.mjs";
+import { runWebhookCommand } from "./webhooks.mjs";
 import { readTriageJoin, triage } from "./triage.mjs";
 import { resolveMaxRetries } from "./verifier-repair.mjs";
 import { resolveTimeout, resolveVerifierUrl } from "./verifier.mjs";
@@ -1171,6 +1172,12 @@ async function main() {
   clusters --config config/clusters.example.json
   connect --cluster demo [--config config/clusters.json]
   slack [--config config/clusters.json] [--slack-config config/slack.json] [--state .state/slack.json] [--no-llm] [--watch] [--max-retries 0|1|2]
+  webhooks serve [--config config/webhooks.json] [--clusters config/clusters.json] [--state .state/webhooks.json] [--outbox outbox]
+                      receives Grafana, PagerDuty and Alertmanager on loopback when enabled is true; it is off by default and refuses port 4173
+  webhooks lookup --source <grafana|pagerduty|alertmanager> --id <id> [--state .state/webhooks.json]
+                      prints recorded provider status for one fingerprint or incident id; verified recovery stays no
+  webhooks deliver --fixture <file.json> --integration <id> [--config config/webhooks.json]
+                      posts one local fixture to the receiver on this machine
   gate [--config config/clusters.json] [--audit outbox/audit] -- kubectl get kafka -n kafka
   propose --cluster demo --file proposed.yaml [--base current.yaml] [--path <path in the GitOps repository>] [--summary "<one line>"]
                       [--config config/clusters.json] [--json] [--bundle] [--repo <local clone> --branch <new branch>] [--outbox outbox] [--audit outbox/audit] [--root <harness root>] [--correlation-id <id>] [--incident-id <id>]
@@ -1899,6 +1906,19 @@ Real routes stay in config/clusters.json and config/schedules.json.
       if (!(error instanceof LoopBusyError)) throw error;
       process.stderr.write(`${error.message} Skipping this tick.\n`);
     }
+    return;
+  }
+
+  if (cmd === "webhooks") {
+    const code = await runWebhookCommand({
+      positionals,
+      flags,
+      stdout: (text) => process.stdout.write(text),
+      stderr: (text) => process.stderr.write(text),
+      env: process.env,
+      loadClusters: (file) => loadClusterConfig(file),
+    });
+    if (code) process.exitCode = code;
     return;
   }
 

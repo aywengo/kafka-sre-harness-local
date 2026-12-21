@@ -160,6 +160,7 @@ The second layer is the containment. `auto` tries Seatbelt, then docker, then po
 | --- | --- |
 | `src/cli.mjs` | Argv, commands, state file |
 | `src/triage.mjs` | One incident to a report object |
+| `src/webhooks.mjs` | Opt-in Grafana, PagerDuty and Alertmanager receiver: authenticate, map to one cluster, one local read-only triage report |
 | `src/k8s.mjs` | Three kubectl gets, redaction, one-line summaries |
 | `src/failure-classifier.mjs` | TEMPORARY, NEEDS_HUMAN, BAD_ARGUMENTS, and CONTRACT_VIOLATION, plus the scrubbed failure packet |
 | `src/registry.mjs` | `GET /subjects` |

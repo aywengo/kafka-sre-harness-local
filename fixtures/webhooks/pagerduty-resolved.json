@@ -1,0 +1,18 @@
+{
+  "event": {
+    "id": "EVTRESOLVE01",
+    "event_type": "incident.resolved",
+    "resource_type": "incident",
+    "occurred_at": "2026-12-21T08:30:00.000Z",
+    "agent": { "summary": "RAWMARKER-do-not-log" },
+    "data": {
+      "id": "QDEMO123",
+      "type": "incident",
+      "html_url": "http://127.0.0.1:9/incidents/QDEMO123?marker=RAWMARKER-do-not-log",
+      "status": "resolved",
+      "title": "orders-group lag is climbing",
+      "service": { "id": "PDEMO1", "type": "service_reference" },
+      "body": { "details": "RAWMARKER-do-not-log" }
+    }
+  }
+}

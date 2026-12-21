@@ -1,0 +1,18 @@
+{
+  "receiver": "kafka-sre",
+  "status": "firing",
+  "alerts": [
+    {
+      "status": "firing",
+      "labels": { "alertname": "KafkaConsumerLag", "service": "billing" },
+      "annotations": { "summary": "billing lag" },
+      "startsAt": "2026-12-21T08:00:00.000Z",
+      "endsAt": "0001-01-01T00:00:00Z",
+      "generatorURL": "http://127.0.0.1:9/nomatch",
+      "fingerprint": "fingerprintnomatch1",
+      "valueString": "RAWMARKER-do-not-log"
+    }
+  ],
+  "truncatedAlerts": 0,
+  "message": "RAWMARKER-do-not-log"
+}

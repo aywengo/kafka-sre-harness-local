@@ -77,6 +77,8 @@ node src/cli.mjs triage \
 
 You should see `demo-broker-0`, `CrashLoopBackOff`, `Ready=False`, and a line that consumer lag was not read. `SHOULD_NOT_APPEAR` is a certificate planted in the fixture; it must not show up. A markdown file lands in `outbox/`. The same command is `npm run triage:example`. The report also has Cited and Hypothesis sections. Nothing is asked of the verifier without `--cite`, so they say nothing was cited.
 
+An opt-in webhook can start that same read-only triage. It stays off until `config/webhooks.json` sets `enabled` to true. Grafana, PagerDuty and Alertmanager each authenticate, then a local rule picks one cluster and one namespace. The receiver writes one report and does not change the cluster or the provider. `incidents/example-lag.json` stays the rehearsal fixture. Setup, a signed test delivery, and report lookup are in [Webhooks](docs/webhooks.md).
+
 ## Start the dashboard and Pi
 
 ```bash
@@ -280,6 +282,9 @@ tick [--schedules config/schedules.json] [--state .state/schedules.json] [--max-
 clusters --config config/clusters.example.json
 connect --cluster demo [--config config/clusters.json]
 slack [--config config/clusters.json] [--no-llm] [--max-retries 0|1|2] [--watch]
+webhooks serve [--config config/webhooks.json] [--clusters config/clusters.json] [--state .state/webhooks.json] [--outbox outbox]
+webhooks lookup --source <grafana|pagerduty|alertmanager> --id <id> [--state .state/webhooks.json]
+webhooks deliver --fixture <file.json> --integration <id> [--config config/webhooks.json]
 gate [--config config/clusters.json] -- kubectl …
 propose --cluster demo --file proposed.yaml [--base current.yaml] [--path <path>] [--summary "<one line>"] [--config config/clusters.json] [--json] [--bundle] [--repo <clone> --branch <new>] [--outbox outbox] [--audit outbox/audit] [--root <harness root>] [--correlation-id <id>] [--incident-id <id>] [--score] [--option-eval-config config/option-eval.json]
 options --cluster demo --file options.json [--symptom <ksre:symptom/...>] [--diagnose-file <file.json>] [--option-eval-config config/option-eval.json] [--llm-env .env] [--config config/clusters.json] [--memory memory] [--correlation-id <id>] [--incident-id <id>] [--no-llm] [--json]

@@ -41,6 +41,7 @@ const LOCKED = [
   "clusters",
   "connect",
   "slack",
+  "webhooks",
   "gate",
   "propose",
   "options",
@@ -365,6 +366,12 @@ const walkers = new Map([
     assert.equal(result.code, 1);
     assert.match(result.stderr, /Slack has no source: set SLACK_TOKEN, or create config\/slack\.json/);
     await absent(path.join(ctx.dir, "slack-state.json"));
+  }],
+  ["webhooks", async (ctx) => {
+    const result = await invoke(ctx, ["webhooks", "serve", "--config", "config/webhooks.example.json"]);
+    assert.equal(result.code, 0, result.stderr);
+    assert.match(result.stdout, /Webhook receiver is off/);
+    assert.equal(result.calls, "");
   }],
   ["gate", async (ctx) => {
     const result = await invoke(ctx, [

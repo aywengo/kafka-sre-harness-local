@@ -1,0 +1,14 @@
+{
+  "event": {
+    "id": "EVTNOMATCH01",
+    "event_type": "incident.triggered",
+    "resource_type": "incident",
+    "data": {
+      "id": "QOTHER999",
+      "title": "billing lag",
+      "html_url": "http://127.0.0.1:9/other?marker=RAWMARKER-do-not-log",
+      "service": { "id": "OTHER1", "type": "service_reference" },
+      "body": { "details": "RAWMARKER-do-not-log" }
+    }
+  }
+}

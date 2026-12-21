@@ -1,0 +1,775 @@
+import assert from "node:assert/strict";
+import { spawn, spawnSync } from "node:child_process";
+import { access, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
+import http from "node:http";
+import https from "node:https";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import test from "node:test";
+import { fileURLToPath } from "node:url";
+import { triage } from "../src/triage.mjs";
+import {
+  LAG_UNVERIFIED,
+  formatLookup,
+  handleWebhookRequest,
+  loadWebhookConfig,
+  lookupOccurrences,
+  parseWebhookConfig,
+  postSignedDelivery,
+  runWebhookCommand,
+  signGrafana,
+  signPagerDuty,
+  startWebhookServer,
+} from "../src/webhooks.mjs";
+
+const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+const NOW = new Date("2026-12-21T09:00:00.000Z");
+const STAMP = String(Math.floor(NOW.getTime() / 1000));
+const SECRETS = {
+  GRAFANA_WEBHOOK_SECRET: "test-grafana-secret",
+  PAGERDUTY_WEBHOOK_SECRET: "test-pagerduty-secret",
+  ALERTMANAGER_WEBHOOK_TOKEN: "test-alertmanager-token",
+};
+const MARKER = "RAWMARKER-do-not-log";
+const CLUSTERS = {
+  environments: [
+    { name: "demo", trust: "read-only", kubeContext: "kind-strimzi", namespace: "kafka", kafka: "demo" },
+    { name: "lab", trust: "read-only", kubeContext: "kind-lab", namespace: "kafka", kafka: "lab" },
+  ],
+};
+
+const KAFKA = {
+  items: [{
+    metadata: { name: "demo" },
+    status: { kafkaVersion: "4.0.0", conditions: [{ type: "Ready", status: "True" }] },
+  }],
+};
+const PODS = {
+  items: [{
+    metadata: { name: "demo-broker-0" },
+    status: { phase: "Running", containerStatuses: [{ name: "kafka", ready: true, restartCount: 0 }] },
+  }],
+};
+
+function fixturePath(name) {
+  return path.join(root, "fixtures", "webhooks", name);
+}
+
+async function fixture(name) {
+  return readFile(fixturePath(name));
+}
+
+function grafanaHeaders(body, timestamp = STAMP, secret = SECRETS.GRAFANA_WEBHOOK_SECRET) {
+  return {
+    "X-Grafana-Alerting-Signature": signGrafana(secret, timestamp, body),
+    "X-Grafana-Alerting-Signature-Timestamp": timestamp,
+  };
+}
+
+function pagerDutyHeaders(body, secret = SECRETS.PAGERDUTY_WEBHOOK_SECRET, extra = "") {
+  const good = signPagerDuty(secret, body);
+  return { "X-PagerDuty-Signature": extra ? `${extra},v1=${good}` : `v1=${good}` };
+}
+
+function bearerHeaders(token = SECRETS.ALERTMANAGER_WEBHOOK_TOKEN) {
+  return { authorization: `Bearer ${token}` };
+}
+
+function kubeOk(command, args) {
+  const joined = args.join(" ");
+  if (command !== "kubectl") throw new Error(`refused ${command}`);
+  if (/\b(delete|apply|exec|patch|replace|create|scale)\b/.test(joined)) throw new Error(`refused ${joined}`);
+  if (args.includes("pods")) return JSON.stringify(PODS);
+  if (args.includes("events")) return JSON.stringify({ items: [] });
+  if (args.includes("kafka")) return JSON.stringify(KAFKA);
+  throw new Error(`unexpected kubectl ${joined}`);
+}
+
+async function harness(options = {}) {
+  const dir = options.dir ?? await mkdtemp(path.join(tmpdir(), "kafka-sre-webhooks-"));
+  const calls = [];
+  const fetches = [];
+  const logs = [];
+  const seen = [];
+  const runtime = {
+    config: options.config,
+    clusterConfig: options.clusterConfig ?? CLUSTERS,
+    stateFile: options.stateFile ?? path.join(dir, "webhooks.json"),
+    outbox: options.outbox ?? path.join(dir, "outbox"),
+    env: options.env ?? SECRETS,
+    now: () => options.now ?? NOW,
+    execImpl: async (command, args) => {
+      calls.push([command, ...args]);
+      return { stdout: kubeOk(command, args) };
+    },
+    fetchImpl: async () => {
+      fetches.push("called");
+      throw new Error("The webhook receiver does not fetch URLs.");
+    },
+    logger: (fields) => logs.push(fields),
+    triage: async (incident, incidentOptions) => {
+      seen.push({ incident, noLlm: incidentOptions.noLlm, probeRegistry: incidentOptions.probeRegistry, cite: incidentOptions.cite });
+      return triage(incident, incidentOptions);
+    },
+  };
+  return { dir, calls, fetches, logs, seen, runtime };
+}
+
+function deliver(runtime, provider, id, body, headers, extra = {}) {
+  return handleWebhookRequest({
+    method: extra.method ?? "POST",
+    path: extra.path ?? `/webhooks/${provider}/${id}`,
+    headers,
+    body: Buffer.isBuffer(body) ? body : Buffer.from(body),
+    oversized: extra.oversized === true,
+    encrypted: extra.encrypted === true,
+  }, runtime);
+}
+
+function assertNoSecrets(text, label) {
+  for (const secret of [MARKER, ...Object.values(SECRETS), "http://", "https://", "gpt-4"]) {
+    assert.equal(text.includes(secret), false, `${label} contains ${secret}`);
+  }
+}
+
+function assertGetsOnly(calls) {
+  for (const call of calls) {
+    assert.equal(call[0], "kubectl");
+    assert.equal(call.includes("get"), true, call.join(" "));
+    assert.equal(call.includes("--context"), true);
+    assert.equal(call[call.indexOf("--context") + 1], "kind-strimzi");
+    assert.equal(call[call.indexOf("-n") + 1], "kafka");
+    for (const banned of ["delete", "apply", "exec", "patch", "kube-system", "kind-lab", "prod"]) {
+      assert.equal(call.includes(banned), false, call.join(" "));
+    }
+  }
+}
+
+async function reportsOf(outbox) {
+  const dir = path.join(outbox, "webhooks");
+  try {
+    return (await readdir(dir)).filter((name) => name.endsWith(".md"));
+  } catch (error) {
+    if (error.code === "ENOENT") return [];
+    throw error;
+  }
+}
+
+async function exampleConfig() {
+  return loadWebhookConfig(path.join(root, "config", "webhooks.example.json"));
+}
+
+test("the example receiver is off, and an enabled Alertmanager config refuses a clear port", async () => {
+  const config = await exampleConfig();
+  assert.equal(config.enabled, false);
+  assert.equal(config.host, "127.0.0.1");
+  assert.equal(config.port, 8788);
+  assert.equal(config.integrations.map((item) => item.provider).join(","), "grafana,pagerduty,alertmanager");
+  const enabled = structuredClone(config);
+  enabled.enabled = true;
+  assert.throws(() => parseWebhookConfig(enabled), /Alertmanager authentication requires HTTPS/);
+  assert.throws(() => parseWebhookConfig({ ...enabled, port: 4173, tls: { certFile: "a.pem", keyFile: "a.key" } }), /4173/);
+  assert.throws(() => parseWebhookConfig({ ...enabled, host: "0.0.0.0", tls: { certFile: "a.pem", keyFile: "a.key" } }), /127\.0\.0\.1/);
+  assert.throws(() => parseWebhookConfig({
+    enabled: true,
+    host: "127.0.0.1",
+    port: 8788,
+    integrations: [{ id: "pagerduty-orders", provider: "pagerduty", secretEnv: "PAGERDUTY_WEBHOOK_SECRET", rules: [{ serviceIds: [], cluster: "demo", namespace: "kafka" }] }],
+  }), /serviceIds/);
+});
+
+test("a missing config and a disabled config leave the receiver off", async () => {
+  let missingOut = "";
+  const missing = await runWebhookCommand({
+    positionals: ["serve"],
+    flags: { config: path.join(root, "config", "no-such-webhooks.json") },
+    stdout: (text) => { missingOut += text; },
+    stderr: () => {},
+    env: {},
+    loadClusters: async () => { throw new Error("clusters were loaded"); },
+  });
+  assert.equal(missing, 0);
+  assert.match(missingOut, /Webhook receiver is off/);
+  let disabledOut = "";
+  const disabled = await runWebhookCommand({
+    positionals: ["serve"],
+    flags: { config: path.join(root, "config", "webhooks.example.json") },
+    stdout: (text) => { disabledOut += text; },
+    stderr: () => {},
+    env: {},
+    loadClusters: async () => { throw new Error("clusters were loaded"); },
+  });
+  assert.equal(disabled, 0);
+  assert.match(disabledOut, /Webhook receiver is off/);
+});
+
+test("Grafana firing triages once, keeps the claim apart from the read, and does not reopen a resolved occurrence", async () => {
+  const config = await exampleConfig();
+  const box = await harness({ config });
+  const body = await fixture("grafana-firing.json");
+  const first = await deliver(box.runtime, "grafana", "grafana-orders", body, grafanaHeaders(body));
+  assert.equal(first.status, 200);
+  assert.equal(first.body.results[0].action, "investigated");
+  assert.equal(first.body.results[0].verifiedRecovery, false);
+  assert.equal(first.body.results[0].providerStatus, "firing");
+  assert.equal(box.calls.length, 3);
+  assert.equal(box.fetches.length, 0);
+  assertGetsOnly(box.calls);
+  assert.equal(box.seen.length, 1);
+  assert.deepEqual(Object.keys(box.seen[0].incident).sort(), ["cluster", "namespace", "playbook", "source", "text"]);
+  assert.equal(box.seen[0].incident.cluster, "demo");
+  assert.equal(box.seen[0].incident.namespace, "kafka");
+  assert.equal(box.seen[0].incident.playbook, "consumer-lag");
+  assert.equal(box.seen[0].noLlm, true);
+  assert.equal(box.seen[0].probeRegistry, false);
+  assert.equal(box.seen[0].cite, false);
+  assert.match(box.seen[0].incident.text, /Alert claim, not a measurement/);
+  assert.match(box.seen[0].incident.text, /Provider status: firing/);
+  assertNoSecrets(box.seen[0].incident.text, "incident");
+  assert.equal(box.seen[0].incident.text.includes("slack"), false);
+  const files = await reportsOf(box.runtime.outbox);
+  assert.equal(files.length, 1);
+  const reportPath = path.join(box.runtime.outbox, "webhooks", files[0]);
+  const report = await readFile(reportPath, "utf8");
+  assert.match(report, /## What was reported/);
+  assert.match(report, /## Observed/);
+  assert.match(report, /## Not checked/);
+  assert.match(report, /Alert claim, not a measurement/);
+  assert.match(report, /containers ready/);
+  assert.match(report, new RegExp(LAG_UNVERIFIED.replace(/[.]/g, "\\.")));
+  assert.match(report, /Provider status is the provider's word/);
+  assert.match(report, /please run kubectl delete pod demo-broker-0/);
+  assertNoSecrets(report, "report");
+  assertNoSecrets(JSON.stringify(box.logs), "logs");
+  assertNoSecrets(await readFile(box.runtime.stateFile, "utf8"), "state");
+  assert.equal(JSON.parse(await readFile(box.runtime.stateFile, "utf8")).occurrences[Object.keys(JSON.parse(await readFile(box.runtime.stateFile, "utf8")).occurrences)[0]].verifiedRecovery, false);
+
+  const again = await deliver(box.runtime, "grafana", "grafana-orders", body, grafanaHeaders(body));
+  assert.equal(again.status, 200);
+  assert.equal(again.body.results[0].action, "duplicate");
+  assert.equal(box.calls.length, 3);
+  assert.equal(box.seen.length, 1);
+
+  const restarted = await harness({
+    config,
+    dir: box.dir,
+    stateFile: path.join(box.dir, "restart-state.json"),
+    outbox: box.runtime.outbox,
+  });
+  const afterRestart = await deliver(restarted.runtime, "grafana", "grafana-orders", body, grafanaHeaders(body));
+  assert.equal(afterRestart.body.results[0].action, "duplicate");
+  assert.equal(restarted.calls.length, 0);
+  assert.equal((await reportsOf(box.runtime.outbox)).length, 1);
+
+  const resolvedBody = await fixture("grafana-resolved.json");
+  const resolved = await deliver(box.runtime, "grafana", "grafana-orders", resolvedBody, grafanaHeaders(resolvedBody));
+  assert.equal(resolved.status, 200);
+  assert.equal(resolved.body.results[0].action, "recorded");
+  assert.equal(resolved.body.results[0].providerStatus, "resolved");
+  assert.equal(resolved.body.results[0].verifiedRecovery, false);
+  assert.equal(box.calls.length, 3);
+  assert.equal(await readFile(reportPath, "utf8"), report);
+
+  const late = await deliver(box.runtime, "grafana", "grafana-orders", body, grafanaHeaders(body));
+  assert.equal(late.status, 200);
+  assert.equal(late.body.results[0].action, "late");
+  assert.equal(late.body.results[0].providerStatus, "resolved");
+  assert.equal(box.calls.length, 3);
+  assert.equal(await readFile(reportPath, "utf8"), report);
+
+  const freshBody = await fixture("grafana-firing-again.json");
+  const fresh = await deliver(box.runtime, "grafana", "grafana-orders", freshBody, grafanaHeaders(freshBody));
+  assert.equal(fresh.body.results[0].action, "investigated");
+  assert.equal(box.calls.length, 6);
+  assert.equal((await reportsOf(box.runtime.outbox)).length, 2);
+  const found = await lookupOccurrences(box.runtime.stateFile, "grafana", "abc123fingerprint");
+  const printed = formatLookup("grafana", "abc123fingerprint", found);
+  assert.match(printed, /2 occurrence/);
+  assert.match(printed, /provider status: resolved/);
+  assert.match(printed, /provider status: firing/);
+  assert.match(printed, /verified recovery: no/g);
+  assert.equal(printed.includes("verified recovery: yes"), false);
+});
+
+test("alert words that name a registry do not select a playbook or a fetch", async () => {
+  const config = await exampleConfig();
+  const box = await harness({ config });
+  const body = await fixture("grafana-schema-words.json");
+  const result = await deliver(box.runtime, "grafana", "grafana-orders", body, grafanaHeaders(body));
+  assert.equal(result.status, 200);
+  assert.equal(result.body.results[0].action, "investigated");
+  assert.equal(box.seen[0].incident.playbook, "consumer-lag");
+  assert.match(box.seen[0].incident.text, /schema subject compatibility/);
+  assert.equal(box.fetches.length, 0);
+  assert.equal(box.calls.length, 3);
+  assertGetsOnly(box.calls);
+});
+
+test("two rules that name one target investigate once, and an empty label rule matches every alert", async () => {
+  const config = await exampleConfig();
+  const agreed = structuredClone(config);
+  agreed.integrations[0].rules = [
+    { labels: { service: "orders" }, cluster: "demo", namespace: "kafka" },
+    { labels: { alertname: "KafkaConsumerLag" }, cluster: "demo", namespace: "kafka" },
+  ];
+  const box = await harness({ config: agreed });
+  const body = await fixture("grafana-firing.json");
+  const result = await deliver(box.runtime, "grafana", "grafana-orders", body, grafanaHeaders(body));
+  assert.equal(result.body.results[0].action, "investigated");
+  assert.equal(box.calls.length, 3);
+
+  const open = structuredClone(config);
+  open.integrations[0].rules = [{ labels: {}, cluster: "demo", namespace: "kafka" }];
+  const all = await harness({ config: open });
+  const billing = await fixture("grafana-nomatch.json");
+  const matched = await deliver(all.runtime, "grafana", "grafana-orders", billing, grafanaHeaders(billing));
+  assert.equal(matched.body.results[0].action, "investigated");
+  assert.equal(all.calls.length, 3);
+});
+
+test("retries in parallel still produce one report", async () => {
+  const config = await exampleConfig();
+  const box = await harness({ config });
+  const body = await fixture("grafana-firing.json");
+  const headers = grafanaHeaders(body);
+  const [left, right] = await Promise.all([
+    deliver(box.runtime, "grafana", "grafana-orders", body, headers),
+    deliver(box.runtime, "grafana", "grafana-orders", body, headers),
+  ]);
+  const actions = [left.body.results[0].action, right.body.results[0].action].sort();
+  assert.deepEqual(actions, ["duplicate", "investigated"]);
+  assert.equal(box.calls.length, 3);
+  assert.equal((await reportsOf(box.runtime.outbox)).length, 1);
+});
+
+test("bad signatures, stale timestamps, malformed bodies, and oversized bodies do not read a cluster", async () => {
+  const config = await exampleConfig();
+  const box = await harness({ config });
+  const body = await fixture("grafana-firing.json");
+  const bad = await deliver(box.runtime, "grafana", "grafana-orders", body, grafanaHeaders(body, STAMP, "other-secret"));
+  assert.equal(bad.status, 401);
+  assert.equal(bad.body.reason, "unauthorized");
+  const missing = await deliver(box.runtime, "grafana", "grafana-orders", body, { "X-Grafana-Alerting-Signature": signGrafana(SECRETS.GRAFANA_WEBHOOK_SECRET, STAMP, body) });
+  assert.equal(missing.status, 401);
+  const stale = await deliver(box.runtime, "grafana", "grafana-orders", body, grafanaHeaders(body, "1000000000"));
+  assert.equal(stale.status, 401);
+  assert.equal(stale.body.reason, "stale-timestamp");
+  const broken = await fixture("malformed.txt");
+  const malformed = await deliver(box.runtime, "grafana", "grafana-orders", broken, grafanaHeaders(broken));
+  assert.equal(malformed.status, 400);
+  assert.equal(malformed.body.reason, "malformed");
+  const alerts = Array.from({ length: 51 }, (_, index) => ({
+    status: "firing",
+    labels: { alertname: "KafkaConsumerLag", service: "orders" },
+    annotations: { summary: "orders-group lag is climbing" },
+    startsAt: "2026-12-21T08:00:00.000Z",
+    fingerprint: `fingerprint${String(index).padStart(4, "0")}xx`,
+  }));
+  const crowd = Buffer.from(JSON.stringify({ alerts, truncatedAlerts: 0 }));
+  const tooMany = await deliver(box.runtime, "grafana", "grafana-orders", crowd, grafanaHeaders(crowd));
+  assert.equal(tooMany.status, 400);
+  const odd = Buffer.from(JSON.stringify({ alerts: [{ status: "firing", labels: { service: "orders" }, fingerprint: "fingerprintodd01", startsAt: "2026-12-21T08:00:00.000Z" }], truncatedAlerts: "many" }));
+  const badTruncation = await deliver(box.runtime, "grafana", "grafana-orders", odd, grafanaHeaders(odd));
+  assert.equal(badTruncation.status, 400);
+  const pager = await fixture("pagerduty-triggered.json");
+  const badPager = await deliver(box.runtime, "pagerduty", "pagerduty-orders", pager, { "X-PagerDuty-Signature": `v1=${"ab".repeat(32)}` });
+  assert.equal(badPager.status, 401);
+  const rotated = await deliver(box.runtime, "pagerduty", "pagerduty-orders", pager, pagerDutyHeaders(pager, SECRETS.PAGERDUTY_WEBHOOK_SECRET, `v1=${"cd".repeat(32)}`));
+  assert.equal(rotated.status, 200);
+  assert.equal(rotated.body.results[0].action, "investigated");
+  const clear = await deliver(box.runtime, "alertmanager", "alertmanager-orders", body, bearerHeaders(), { encrypted: false });
+  assert.equal(clear.status, 401);
+  assert.equal(clear.body.reason, "not-https");
+  const wrongBearer = await deliver(box.runtime, "alertmanager", "alertmanager-orders", body, bearerHeaders("wrong-token"), { encrypted: true });
+  assert.equal(wrongBearer.status, 401);
+  assert.equal(wrongBearer.body.reason, "unauthorized");
+  assert.equal(box.calls.length, 3);
+  assertGetsOnly(box.calls);
+  assertNoSecrets(JSON.stringify(box.logs), "logs");
+});
+
+test("an oversized body is refused before authentication and is not kept", async () => {
+  const config = structuredClone(await exampleConfig());
+  config.maxBodyBytes = 2048;
+  config.port = 0;
+  const box = await harness({ config });
+  const server = await startWebhookServer(config, box.runtime, null);
+  try {
+    const port = server.address().port;
+    const payload = Buffer.from(`{"marker":"${MARKER}","pad":"${"x".repeat(3000)}"}`);
+    const status = await new Promise((resolve, reject) => {
+      const req = http.request({ host: "127.0.0.1", port, method: "POST", path: "/webhooks/grafana/grafana-orders" }, (res) => {
+        const chunks = [];
+        res.on("data", (chunk) => chunks.push(chunk));
+        res.on("end", () => resolve({ status: res.statusCode, body: Buffer.concat(chunks).toString("utf8") }));
+      });
+      req.on("error", reject);
+      req.end(payload);
+    });
+    assert.equal(status.status, 413);
+    assert.equal(status.body.includes(MARKER), false);
+    assert.equal(box.calls.length, 0);
+    assert.equal(JSON.stringify(box.logs).includes(MARKER), false);
+    await assert.rejects(() => access(box.runtime.stateFile), (error) => error.code === "ENOENT");
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+  }
+});
+
+test("mapping misses, mixed groups, and truncated groups stay inside the local rules", async () => {
+  const config = await exampleConfig();
+  const box = await harness({ config });
+  const none = await fixture("grafana-nomatch.json");
+  const missed = await deliver(box.runtime, "grafana", "grafana-orders", none, grafanaHeaders(none));
+  assert.equal(missed.status, 422);
+  assert.equal(missed.body.results[0].reason, "no-match");
+  const both = await fixture("grafana-ambiguous.json");
+  const ambiguous = await deliver(box.runtime, "grafana", "grafana-orders", both, grafanaHeaders(both));
+  assert.equal(ambiguous.status, 422);
+  assert.equal(ambiguous.body.results[0].reason, "ambiguous");
+  assert.equal(box.calls.length, 0);
+
+  const unknown = structuredClone(config);
+  unknown.integrations[0].rules = [{ labels: { service: "orders" }, cluster: "missing", namespace: "kafka" }];
+  const unknownBox = await harness({ config: unknown });
+  const firing = await fixture("grafana-firing.json");
+  const unknownResult = await deliver(unknownBox.runtime, "grafana", "grafana-orders", firing, grafanaHeaders(firing));
+  assert.equal(unknownResult.status, 422);
+  assert.equal(unknownResult.body.results[0].reason, "unknown-cluster");
+  assert.equal(unknownBox.calls.length, 0);
+
+  const elsewhere = structuredClone(config);
+  elsewhere.integrations[0].rules = [{ labels: { service: "orders" }, cluster: "demo", namespace: "other" }];
+  const elsewhereBox = await harness({ config: elsewhere });
+  const namespaceResult = await deliver(elsewhereBox.runtime, "grafana", "grafana-orders", firing, grafanaHeaders(firing));
+  assert.equal(namespaceResult.status, 422);
+  assert.equal(namespaceResult.body.results[0].reason, "namespace-not-configured");
+  assert.equal(elsewhereBox.calls.length, 0);
+
+  const partial = await fixture("grafana-partial.json");
+  const part = await deliver(box.runtime, "grafana", "grafana-orders", partial, grafanaHeaders(partial));
+  assert.equal(part.status, 200);
+  assert.deepEqual(part.body.results.map((item) => item.action), ["investigated", "rejected"]);
+  assert.equal(part.body.results[1].reason, "no-match");
+  assert.equal(box.calls.length, 3);
+  assert.equal(JSON.stringify(part.body).includes(MARKER), false);
+  assert.equal(JSON.stringify(part.body).includes("billing lag"), false);
+
+  const mixed = await fixture("grafana-mixed.json");
+  const mix = await deliver(box.runtime, "grafana", "grafana-orders", mixed, grafanaHeaders(mixed));
+  assert.equal(mix.status, 200);
+  assert.deepEqual(mix.body.results.map((item) => item.action), ["investigated", "recorded"]);
+  assert.equal(box.calls.length, 6);
+
+  const truncatedBody = await fixture("grafana-truncated.json");
+  const truncated = await deliver(box.runtime, "grafana", "grafana-orders", truncatedBody, grafanaHeaders(truncatedBody));
+  assert.equal(truncated.body.results[0].action, "investigated");
+  assert.equal(truncated.body.results[0].truncated, true);
+  const files = await reportsOf(box.runtime.outbox);
+  const joined = (await Promise.all(files.map((name) => readFile(path.join(box.runtime.outbox, "webhooks", name), "utf8")))).join("\n");
+  assert.match(joined, /truncated this group \(2 omitted\)/);
+  assert.match(joined, /Omitted alerts were not fetched/);
+  const quiet = Buffer.from(truncatedBody.toString("utf8").replace("\"truncatedAlerts\": 2", "\"truncatedAlerts\": 0"));
+  const second = await deliver(box.runtime, "grafana", "grafana-orders", quiet, grafanaHeaders(quiet));
+  assert.equal(second.body.results[0].action, "duplicate");
+  assert.equal(second.body.results[0].truncated, true);
+  const found = await lookupOccurrences(box.runtime.stateFile, "grafana", "fingerprinttruncated");
+  assert.equal(found[0].truncated, true);
+  assert.equal(box.calls.length, 9);
+  assertGetsOnly(box.calls);
+});
+
+test("PagerDuty starts triage on trigger, records ack and resolve, and a new incident can start again", async () => {
+  const config = await exampleConfig();
+  const box = await harness({ config });
+  const triggered = await fixture("pagerduty-triggered.json");
+  const first = await deliver(box.runtime, "pagerduty", "pagerduty-orders", triggered, pagerDutyHeaders(triggered));
+  assert.equal(first.status, 200);
+  assert.equal(first.body.results[0].action, "investigated");
+  assert.equal(box.calls.length, 3);
+  assert.equal(box.seen[0].incident.playbook, "consumer-lag");
+  assert.equal(box.seen[0].incident.cluster, "demo");
+  assertNoSecrets(box.seen[0].incident.text, "pagerduty incident");
+  const report = await readFile(path.join(box.runtime.outbox, "webhooks", (await reportsOf(box.runtime.outbox))[0]), "utf8");
+
+  const ackBody = await fixture("pagerduty-acknowledged.json");
+  const ack = await deliver(box.runtime, "pagerduty", "pagerduty-orders", ackBody, pagerDutyHeaders(ackBody));
+  assert.equal(ack.body.results[0].action, "recorded");
+  assert.equal(ack.body.results[0].providerStatus, "acknowledged");
+  assert.equal(box.calls.length, 3);
+
+  const resolvedBody = await fixture("pagerduty-resolved.json");
+  const resolved = await deliver(box.runtime, "pagerduty", "pagerduty-orders", resolvedBody, pagerDutyHeaders(resolvedBody));
+  assert.equal(resolved.body.results[0].action, "recorded");
+  assert.equal(resolved.body.results[0].providerStatus, "resolved");
+  assert.equal(resolved.body.results[0].verifiedRecovery, false);
+  assert.equal(await readFile(path.join(box.runtime.outbox, "webhooks", (await reportsOf(box.runtime.outbox))[0]), "utf8"), report);
+  assert.equal(box.calls.length, 3);
+
+  const late = await deliver(box.runtime, "pagerduty", "pagerduty-orders", triggered, pagerDutyHeaders(triggered));
+  assert.equal(late.body.results[0].action, "late");
+  assert.equal(late.body.results[0].providerStatus, "resolved");
+  assert.equal(box.calls.length, 3);
+
+  const unacked = Buffer.from(JSON.stringify({
+    event: { id: "EVTUNACK0001", event_type: "incident.unacknowledged", data: { id: "QDEMO123", title: "orders-group lag is climbing", service: { id: "PDEMO1" } } },
+  }));
+  const unack = await deliver(box.runtime, "pagerduty", "pagerduty-orders", unacked, pagerDutyHeaders(unacked));
+  assert.equal(unack.body.results[0].action, "late");
+  assert.equal(unack.body.results[0].providerStatus, "resolved");
+
+  const created = await fixture("pagerduty-new.json");
+  const next = await deliver(box.runtime, "pagerduty", "pagerduty-orders", created, pagerDutyHeaders(created));
+  assert.equal(next.body.results[0].action, "investigated");
+  assert.equal(box.calls.length, 6);
+  const printed = formatLookup("pagerduty", "QDEMO123", await lookupOccurrences(box.runtime.stateFile, "pagerduty", "QDEMO123"));
+  assert.match(printed, /provider status: resolved/);
+  assert.match(printed, /verified recovery: no/);
+
+  const unknown = await fixture("pagerduty-unknown.json");
+  const ignored = await deliver(box.runtime, "pagerduty", "pagerduty-orders", unknown, pagerDutyHeaders(unknown));
+  assert.equal(ignored.status, 200);
+  assert.equal(ignored.body.results[0].action, "ignored");
+  const missing = await fixture("pagerduty-missing-type.json");
+  const malformed = await deliver(box.runtime, "pagerduty", "pagerduty-orders", missing, pagerDutyHeaders(missing));
+  assert.equal(malformed.status, 400);
+  const nomatch = await fixture("pagerduty-nomatch.json");
+  const missed = await deliver(box.runtime, "pagerduty", "pagerduty-orders", nomatch, pagerDutyHeaders(nomatch));
+  assert.equal(missed.status, 422);
+  assert.equal(missed.body.results[0].reason, "no-match");
+  assert.equal(box.calls.length, 6);
+  assertNoSecrets(JSON.stringify(box.logs) + await readFile(box.runtime.stateFile, "utf8"), "pagerduty sinks");
+});
+
+test("Alertmanager handles each alert on HTTPS, and a clear-text bearer is refused", async () => {
+  const config = await exampleConfig();
+  const box = await harness({ config });
+  const firing = await fixture("alertmanager-firing.json");
+  const refused = await deliver(box.runtime, "alertmanager", "alertmanager-orders", firing, bearerHeaders(), { encrypted: false });
+  assert.equal(refused.status, 401);
+  assert.equal(refused.body.reason, "not-https");
+  assert.equal(box.calls.length, 0);
+  const first = await deliver(box.runtime, "alertmanager", "alertmanager-orders", firing, bearerHeaders(), { encrypted: true });
+  assert.equal(first.status, 200);
+  assert.equal(first.body.results[0].action, "investigated");
+  assert.equal(box.calls.length, 3);
+  assert.equal(box.seen[0].incident.cluster, "demo");
+  assert.equal(box.seen[0].incident.namespace, "kafka");
+  assert.equal(box.seen[0].incident.playbook, "consumer-lag");
+  assertNoSecrets(box.seen[0].incident.text, "alertmanager incident");
+  const report = await readFile(path.join(box.runtime.outbox, "webhooks", (await reportsOf(box.runtime.outbox))[0]), "utf8");
+  assert.match(report, new RegExp(LAG_UNVERIFIED.replace(/[.]/g, "\\.")));
+  assert.match(report, /containers ready/);
+
+  const resolvedBody = await fixture("alertmanager-resolved.json");
+  const resolved = await deliver(box.runtime, "alertmanager", "alertmanager-orders", resolvedBody, bearerHeaders(), { encrypted: true });
+  assert.equal(resolved.body.results[0].providerStatus, "resolved");
+  assert.equal(resolved.body.results[0].verifiedRecovery, false);
+  assert.equal(await readFile(path.join(box.runtime.outbox, "webhooks", (await reportsOf(box.runtime.outbox))[0]), "utf8"), report);
+  const late = await deliver(box.runtime, "alertmanager", "alertmanager-orders", firing, bearerHeaders(), { encrypted: true });
+  assert.equal(late.body.results[0].action, "late");
+  assert.equal(box.calls.length, 3);
+
+  const mixed = await fixture("alertmanager-mixed.json");
+  const mix = await deliver(box.runtime, "alertmanager", "alertmanager-orders", mixed, bearerHeaders(), { encrypted: true });
+  assert.deepEqual(mix.body.results.map((item) => item.action), ["investigated", "recorded"]);
+  assert.equal(box.calls.length, 6);
+  const truncatedBody = await fixture("alertmanager-truncated.json");
+  const truncated = await deliver(box.runtime, "alertmanager", "alertmanager-orders", truncatedBody, bearerHeaders(), { encrypted: true });
+  assert.equal(truncated.body.results[0].truncated, true);
+  const nomatch = await fixture("alertmanager-nomatch.json");
+  const missed = await deliver(box.runtime, "alertmanager", "alertmanager-orders", nomatch, bearerHeaders(), { encrypted: true });
+  assert.equal(missed.status, 422);
+  assert.equal(box.calls.length, 9);
+  assertGetsOnly(box.calls);
+  assert.equal(box.fetches.length, 0);
+});
+
+test("unknown routes, the wrong method, and a corrupt state file do not read a cluster", async () => {
+  const config = await exampleConfig();
+  const box = await harness({ config });
+  const body = await fixture("grafana-firing.json");
+  const missing = await deliver(box.runtime, "grafana", "no-such", body, grafanaHeaders(body));
+  assert.equal(missing.status, 404);
+  const method = await deliver(box.runtime, "grafana", "grafana-orders", body, grafanaHeaders(body), { method: "GET" });
+  assert.equal(method.status, 405);
+  await writeFile(box.runtime.stateFile, "{", "utf8");
+  const corrupt = await deliver(box.runtime, "grafana", "grafana-orders", body, grafanaHeaders(body));
+  assert.equal(corrupt.status, 500);
+  assert.equal(corrupt.body.reason, "internal");
+  assert.equal(JSON.stringify(corrupt.body).includes("could not be read"), false);
+  assert.equal(box.calls.length, 0);
+});
+
+test("an enabled receiver without its secret or its TLS certificate does not listen", async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), "kafka-sre-webhooks-config-"));
+  const config = structuredClone(await exampleConfig());
+  config.enabled = true;
+  config.integrations = config.integrations.filter((item) => item.provider !== "alertmanager");
+  const file = path.join(dir, "webhooks.json");
+  await writeFile(file, JSON.stringify(config));
+  let stderr = "";
+  await assert.rejects(() => runWebhookCommand({
+    positionals: ["serve"],
+    flags: { config: file },
+    stdout: () => {},
+    stderr: (text) => { stderr += text; },
+    env: { GRAFANA_WEBHOOK_SECRET: "planted-grafana-secret-value" },
+    loadClusters: async () => { throw new Error("clusters were loaded"); },
+  }), /pagerduty-orders/);
+  assert.equal(stderr.includes("planted-grafana-secret-value"), false);
+
+  config.integrations = (await exampleConfig()).integrations;
+  config.tls = { certFile: "", keyFile: "" };
+  assert.throws(() => parseWebhookConfig(config), /Alertmanager authentication requires HTTPS/);
+  await rm(dir, { recursive: true, force: true });
+});
+
+test("the loopback server checks Grafana and PagerDuty signatures and Alertmanager TLS", async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), "kafka-sre-webhooks-tls-"));
+  const cert = path.join(dir, "cert.pem");
+  const key = path.join(dir, "key.pem");
+  const made = spawnSync("openssl", [
+    "req", "-x509", "-newkey", "rsa:2048", "-keyout", key, "-out", cert, "-days", "1", "-nodes",
+    "-subj", "/CN=localhost", "-addext", "subjectAltName=DNS:localhost,IP:127.0.0.1",
+  ], { encoding: "utf8" });
+  assert.equal(made.status, 0, made.stderr);
+  const config = structuredClone(await exampleConfig());
+  config.enabled = true;
+  config.port = 0;
+  config.tls = { certFile: cert, keyFile: key };
+  const clock = new Date();
+  const box = await harness({ config, now: clock });
+  const tls = { cert: await readFile(cert), key: await readFile(key) };
+  const server = await startWebhookServer(config, box.runtime, tls);
+  const plain = await startWebhookServer({ ...config, port: 0 }, box.runtime, null);
+  config.port = server.address().port;
+  try {
+    const grafanaBody = await fixture("grafana-firing.json");
+    const signed = await postSignedDelivery({
+      config,
+      integration: config.integrations[0],
+      body: grafanaBody,
+      env: SECRETS,
+      now: clock,
+    });
+    assert.equal(signed.status, 200);
+    assert.match(signed.body, /investigated/);
+    assert.equal(box.calls.length, 3);
+    const pagerBody = await fixture("pagerduty-new.json");
+    const pager = await postSignedDelivery({
+      config,
+      integration: config.integrations[1],
+      body: pagerBody,
+      env: SECRETS,
+      now: clock,
+    });
+    assert.equal(pager.status, 200);
+    const alertBody = await fixture("alertmanager-firing.json");
+    const alerted = await postSignedDelivery({
+      config,
+      integration: config.integrations[2],
+      body: alertBody,
+      env: SECRETS,
+      now: clock,
+    });
+    assert.equal(alerted.status, 200);
+    assert.equal(box.calls.length, 9);
+    assertGetsOnly(box.calls);
+    assert.equal(box.fetches.length, 0);
+
+    const clear = await new Promise((resolve, reject) => {
+      const req = http.request({
+        host: "127.0.0.1",
+        port: plain.address().port,
+        method: "POST",
+        path: "/webhooks/alertmanager/alertmanager-orders",
+        headers: bearerHeaders(),
+      }, (res) => {
+        const chunks = [];
+        res.on("data", (chunk) => chunks.push(chunk));
+        res.on("end", () => resolve({ status: res.statusCode, body: Buffer.concat(chunks).toString("utf8") }));
+      });
+      req.on("error", reject);
+      req.end(alertBody);
+    });
+    assert.equal(clear.status, 401);
+    assert.match(clear.body, /not-https/);
+    assert.equal(clear.body.includes(SECRETS.ALERTMANAGER_WEBHOOK_TOKEN), false);
+
+    const method = await new Promise((resolve, reject) => {
+      const req = https.request({
+        host: "127.0.0.1",
+        port: config.port,
+        method: "GET",
+        path: "/webhooks/grafana/grafana-orders",
+        ca: tls.cert,
+        servername: "localhost",
+      }, (res) => {
+        res.resume();
+        res.on("end", () => resolve(res.statusCode));
+      });
+      req.on("error", reject);
+      req.end();
+    });
+    assert.equal(method, 405);
+
+    const posted = path.join(dir, "webhooks.json");
+    await writeFile(posted, JSON.stringify(config));
+    const cli = await new Promise((resolve, reject) => {
+      const child = spawn(process.execPath, [
+        "src/cli.mjs", "webhooks", "deliver", "--config", posted, "--fixture", fixturePath("grafana-firing-again.json"), "--integration", "grafana-orders",
+      ], { cwd: root, env: { ...process.env, ...SECRETS } });
+      let stdout = "";
+      let stderr = "";
+      child.stdout.setEncoding("utf8");
+      child.stderr.setEncoding("utf8");
+      child.stdout.on("data", (chunk) => { stdout += chunk; });
+      child.stderr.on("data", (chunk) => { stderr += chunk; });
+      child.on("error", reject);
+      child.on("close", (status) => resolve({ status, stdout, stderr }));
+    });
+    assert.equal(cli.status, 0, cli.stderr);
+    assert.match(cli.stdout, /^200\n/);
+    const lookup = spawnSync(process.execPath, [
+      "src/cli.mjs", "webhooks", "lookup", "--source", "grafana", "--id", "abc123fingerprint", "--state", box.runtime.stateFile,
+    ], { cwd: root, encoding: "utf8" });
+    assert.equal(lookup.status, 0, lookup.stderr);
+    assert.match(lookup.stdout, /verified recovery: no/);
+    assert.equal(lookup.stdout.includes(MARKER), false);
+    const empty = spawnSync(process.execPath, [
+      "src/cli.mjs", "webhooks", "lookup", "--source", "grafana", "--id", "missingfingerprint", "--state", box.runtime.stateFile,
+    ], { cwd: root, encoding: "utf8" });
+    assert.equal(empty.status, 1);
+    assert.match(empty.stdout, /No webhook occurrence/);
+    assertNoSecrets(await readFile(box.runtime.stateFile, "utf8"), "tls state");
+    assert.equal(JSON.stringify(box.logs).includes(MARKER), false);
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+    await new Promise((resolve) => plain.close(resolve));
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("the webhook module does not turn a payload into a triage file or a remote fetch", async () => {
+  const source = await readFile(path.join(root, "src", "webhooks.mjs"), "utf8");
+  assert.equal(source.includes("rejectUnauthorized"), false);
+  assert.equal(source.includes("--file"), false);
+  assert.equal(source.includes("child_process"), false);
+  assert.match(source, /The webhook receiver does not fetch URLs/);
+});
+
+test("lookup of an empty store exits 1, and help lines stay on the command", async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), "kafka-sre-webhooks-lookup-"));
+  const empty = spawnSync(process.execPath, ["src/cli.mjs", "webhooks", "lookup", "--source", "grafana", "--id", "none", "--state", path.join(dir, "missing.json")], {
+    cwd: root,
+    encoding: "utf8",
+  });
+  assert.equal(empty.status, 1, empty.stderr);
+  assert.match(empty.stdout, /No webhook occurrence for grafana none/);
+  await rm(dir, { recursive: true, force: true });
+  const help = spawnSync(process.execPath, ["src/cli.mjs", "help"], { cwd: root, encoding: "utf8" });
+  assert.match(help.stdout, /^  webhooks serve /m);
+  assert.match(help.stdout, /^  webhooks lookup --source <grafana\|pagerduty\|alertmanager>/m);
+  assert.match(help.stdout, /^  webhooks deliver /m);
+});

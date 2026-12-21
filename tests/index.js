@@ -96,3 +96,4 @@ import "./scrub-surfaces.test.mjs";
 import "./curate-quarantine.test.mjs";
 import "./verifier-repair.test.mjs";
 import "./verifier-repair-hooks.test.mjs";
+import "./webhooks.test.mjs";

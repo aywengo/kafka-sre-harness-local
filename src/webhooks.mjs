@@ -1,0 +1,968 @@
+// Opt-in intake for Grafana Alerting, PagerDuty Webhooks V3, and Prometheus
+// Alertmanager. The receiver does not listen unless a config file sets
+// enabled to true. A delivery is authenticated, then mapped by local rules
+// to one cluster and namespace. Only a firing occurrence is triaged, and
+// only through the existing read-only path. The raw body is never written
+// as an incident file, never logged, and never asked to choose a command,
+// a credential, a model, or a delivery target. Provider status is recorded
+// beside the report. It is not a verified recovery, and a resolved
+// occurrence is not opened again.
+
+import { createHmac, createHash, timingSafeEqual } from "node:crypto";
+import { mkdir, readFile, rename, stat, writeFile } from "node:fs/promises";
+import http from "node:http";
+import https from "node:https";
+import path from "node:path";
+import { resolveCluster } from "./clusters.mjs";
+import { renderReport } from "./report.mjs";
+import { scrubText } from "./scrub.mjs";
+import { triage } from "./triage.mjs";
+
+export const LAG_UNVERIFIED = "Consumer lag is unverified: offsets were not read. Healthy pods do not confirm the lag the alert claims.";
+export const DEFAULT_MAX_BODY = 256 * 1024;
+export const MAX_ALERTS = 50;
+const DASHBOARD_PORT = 4173;
+const ID_PATTERN = /^[a-z0-9][a-z0-9-]{0,63}$/;
+const ENV_PATTERN = /^[A-Z][A-Z0-9_]{0,63}$/;
+const LABEL_KEY = /^[A-Za-z][A-Za-z0-9_.-]{0,63}$/;
+const SERVICE_ID = /^[A-Za-z0-9]{1,32}$/;
+const FINGERPRINT = /^[A-Za-z0-9]{8,128}$/;
+const PD_EVENT_ID = /^[A-Za-z0-9]{1,64}$/;
+const TIMESTAMP = /^[0-9]{10}$/;
+const PROVIDERS = new Set(["grafana", "pagerduty", "alertmanager"]);
+const PD_KIND = {
+  "incident.triggered": "firing",
+  "incident.acknowledged": "acknowledged",
+  "incident.unacknowledged": "unacknowledged",
+  "incident.resolved": "resolved",
+};
+
+const OFF_MISSING = "Webhook receiver is off. No webhook config file was found. Copy config/webhooks.example.json and set enabled to true.\n";
+const OFF_DISABLED = "Webhook receiver is off. Set enabled to true in the webhook config to listen.\n";
+
+function fail(status, reason) {
+  const error = new Error(reason);
+  error.status = status;
+  error.reason = reason;
+  return error;
+}
+
+function hmacHex(secret, material) {
+  return createHmac("sha256", secret).update(material).digest("hex");
+}
+
+function sameHex(expected, presented) {
+  if (typeof expected !== "string" || typeof presented !== "string") return false;
+  const left = Buffer.from(expected.toLowerCase());
+  const right = Buffer.from(presented.toLowerCase());
+  if (left.length === 0 || left.length !== right.length) return false;
+  return timingSafeEqual(left, right);
+}
+
+function headerValue(headers, name) {
+  if (!headers) return "";
+  const want = String(name).toLowerCase();
+  for (const [key, raw] of Object.entries(headers)) {
+    if (String(key).toLowerCase() !== want) continue;
+    const value = Array.isArray(raw) ? raw[0] : raw;
+    return typeof value === "string" ? value.trim() : "";
+  }
+  return "";
+}
+
+function oneLine(value, max = 240) {
+  if (typeof value !== "string") return "";
+  const withoutLinks = value.replace(/https?:\/\/\S{1,200}/gi, "[link removed]");
+  return scrubText(withoutLinks).replace(/\s+/g, " ").trim().slice(0, max);
+}
+
+function allowedLabelKeys(integration) {
+  const keys = new Set(["alertname"]);
+  for (const rule of integration.rules) {
+    for (const key of Object.keys(rule.labels ?? {})) keys.add(key);
+  }
+  return keys;
+}
+
+function pickLabels(raw, allowed) {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return {};
+  const out = Object.create(null);
+  for (const key of Object.keys(raw)) {
+    if (!allowed.has(key) || !LABEL_KEY.test(key)) continue;
+    const value = raw[key];
+    if (typeof value !== "string" || value.length === 0 || value.length > 256) continue;
+    out[key] = value;
+  }
+  return out;
+}
+
+function annotationText(raw) {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return "";
+  return oneLine([raw.summary, raw.description].filter((part) => typeof part === "string").join(" "));
+}
+
+export function signGrafana(secret, timestamp, body) {
+  const material = Buffer.concat([Buffer.from(`${timestamp}:`), Buffer.from(body)]);
+  return hmacHex(secret, material);
+}
+
+export function signPagerDuty(secret, body) {
+  return hmacHex(secret, body);
+}
+
+function verifyGrafana(integration, headers, body, env, now) {
+  const secret = envValue(env, integration.secretEnv);
+  if (!secret) throw fail(401, "unauthorized");
+  const signature = headerValue(headers, integration.signatureHeader);
+  const timestamp = headerValue(headers, integration.timestampHeader);
+  if (!signature || !timestamp) throw fail(401, "unauthorized");
+  if (!TIMESTAMP.test(timestamp)) throw fail(401, "unauthorized");
+  const skew = Math.abs(Math.floor(now.getTime() / 1000) - Number(timestamp));
+  if (skew > integration.maxSkewSeconds) throw fail(401, "stale-timestamp");
+  const expected = signGrafana(secret, timestamp, body);
+  if (!sameHex(expected, signature)) throw fail(401, "unauthorized");
+}
+
+function verifyPagerDuty(integration, headers, body, env) {
+  const secret = envValue(env, integration.secretEnv);
+  if (!secret) throw fail(401, "unauthorized");
+  const header = headerValue(headers, "x-pagerduty-signature");
+  if (!header) throw fail(401, "unauthorized");
+  const expected = signPagerDuty(secret, body);
+  let matched = false;
+  for (const part of header.split(",")) {
+    const piece = part.trim();
+    if (!piece.startsWith("v1=")) continue;
+    const presented = piece.slice(3);
+    if (!/^[0-9a-fA-F]{64}$/.test(presented)) continue;
+    if (sameHex(expected, presented)) matched = true;
+  }
+  if (!matched) throw fail(401, "unauthorized");
+}
+
+function verifyAlertmanager(integration, headers, encrypted, env) {
+  if (!encrypted) throw fail(401, "not-https");
+  const secret = envValue(env, integration.secretEnv);
+  if (!secret) throw fail(401, "unauthorized");
+  const header = headerValue(headers, "authorization");
+  const match = /^Bearer ([A-Za-z0-9._~+/-]{1,256})$/.exec(header);
+  if (!match) throw fail(401, "unauthorized");
+  const left = Buffer.from(match[1]);
+  const right = Buffer.from(secret);
+  if (left.length !== right.length || !timingSafeEqual(left, right)) throw fail(401, "unauthorized");
+}
+
+function envValue(env, name) {
+  const value = env?.[name];
+  return typeof value === "string" ? value : "";
+}
+
+function requireObject(value, label) {
+  if (!value || typeof value !== "object" || Array.isArray(value)) {
+    throw new Error(`Webhook config ${label} must be an object.`);
+  }
+}
+
+function parseRule(rule, provider, index) {
+  requireObject(rule, `rules[${index}]`);
+  if (!ID_PATTERN.test(String(rule.cluster ?? "")) || !ID_PATTERN.test(String(rule.namespace ?? ""))) {
+    throw new Error(`Webhook config rules[${index}] needs a cluster and a namespace.`);
+  }
+  if (provider === "pagerduty") {
+    if (!Array.isArray(rule.serviceIds) || rule.serviceIds.length === 0 || rule.serviceIds.length > 20) {
+      throw new Error(`Webhook config rules[${index}] needs serviceIds.`);
+    }
+    for (const id of rule.serviceIds) {
+      if (typeof id !== "string" || !SERVICE_ID.test(id)) throw new Error(`Webhook config rules[${index}] has a service id that was refused.`);
+    }
+    return { serviceIds: [...rule.serviceIds], cluster: rule.cluster, namespace: rule.namespace };
+  }
+  const labels = rule.labels ?? {};
+  requireObject(labels, `rules[${index}].labels`);
+  const picked = Object.create(null);
+  const keys = Object.keys(labels);
+  if (keys.length > 12) throw new Error(`Webhook config rules[${index}] has too many labels.`);
+  for (const key of keys) {
+    if (!LABEL_KEY.test(key)) throw new Error(`Webhook config rules[${index}] has a label key that was refused.`);
+    const value = labels[key];
+    if (typeof value !== "string" || value.length === 0 || value.length > 128) {
+      throw new Error(`Webhook config rules[${index}] has a label value that was refused.`);
+    }
+    picked[key] = value;
+  }
+  return { labels: picked, cluster: rule.cluster, namespace: rule.namespace };
+}
+
+function parseIntegration(entry, index) {
+  requireObject(entry, `integrations[${index}]`);
+  if (!ID_PATTERN.test(String(entry.id ?? ""))) throw new Error(`Webhook config integrations[${index}] has an id that was refused.`);
+  if (!PROVIDERS.has(entry.provider)) throw new Error(`Webhook config integrations[${index}] has a provider that was refused.`);
+  if (!ENV_PATTERN.test(String(entry.secretEnv ?? ""))) throw new Error(`Webhook config integrations[${index}] needs secretEnv.`);
+  if (!Array.isArray(entry.rules) || entry.rules.length === 0 || entry.rules.length > 20) {
+    throw new Error(`Webhook config integrations[${index}] needs rules.`);
+  }
+  const integration = {
+    id: entry.id,
+    provider: entry.provider,
+    secretEnv: entry.secretEnv,
+    rules: entry.rules.map((rule, ruleIndex) => parseRule(rule, entry.provider, ruleIndex)),
+  };
+  if (entry.provider === "grafana") {
+    integration.signatureHeader = typeof entry.signatureHeader === "string" && entry.signatureHeader.trim()
+      ? entry.signatureHeader.trim()
+      : "X-Grafana-Alerting-Signature";
+    integration.timestampHeader = typeof entry.timestampHeader === "string" && entry.timestampHeader.trim()
+      ? entry.timestampHeader.trim()
+      : "X-Grafana-Alerting-Signature-Timestamp";
+    if (integration.signatureHeader.length > 80 || integration.timestampHeader.length > 80) {
+      throw new Error(`Webhook config integrations[${index}] has a header name that was refused.`);
+    }
+    const skew = entry.maxSkewSeconds === undefined ? 300 : entry.maxSkewSeconds;
+    if (!Number.isInteger(skew) || skew < 30 || skew > 3600) {
+      throw new Error(`Webhook config integrations[${index}] maxSkewSeconds must be 30 to 3600.`);
+    }
+    integration.maxSkewSeconds = skew;
+  }
+  return integration;
+}
+
+export function parseWebhookConfig(raw) {
+  requireObject(raw, "");
+  const enabled = raw.enabled === true;
+  if (raw.enabled !== undefined && raw.enabled !== true && raw.enabled !== false) {
+    throw new Error("Webhook config enabled must be true or false.");
+  }
+  const host = raw.host === undefined ? "127.0.0.1" : String(raw.host);
+  if (host !== "127.0.0.1" && host !== "::1") {
+    throw new Error("Webhook config host must be 127.0.0.1 or ::1.");
+  }
+  const port = raw.port === undefined ? 8788 : raw.port;
+  if (!Number.isInteger(port) || port < 0 || port > 65535 || port === DASHBOARD_PORT) {
+    throw new Error("Webhook config port must be a free port. 4173 is the dashboard and is refused.");
+  }
+  const maxBodyBytes = raw.maxBodyBytes === undefined ? DEFAULT_MAX_BODY : raw.maxBodyBytes;
+  if (!Number.isInteger(maxBodyBytes) || maxBodyBytes < 1024 || maxBodyBytes > 1024 * 1024) {
+    throw new Error("Webhook config maxBodyBytes must be 1024 to 1048576.");
+  }
+  const tls = raw.tls ?? {};
+  requireObject(tls, "tls");
+  const certFile = tls.certFile === undefined || tls.certFile === "" ? "" : String(tls.certFile);
+  const keyFile = tls.keyFile === undefined || tls.keyFile === "" ? "" : String(tls.keyFile);
+  if ((certFile === "") !== (keyFile === "")) throw new Error("Webhook config tls needs both certFile and keyFile, or neither.");
+  if (!Array.isArray(raw.integrations)) throw new Error("Webhook config integrations must be a list.");
+  const integrations = raw.integrations.map((entry, index) => parseIntegration(entry, index));
+  const ids = new Set();
+  for (const integration of integrations) {
+    if (ids.has(integration.id)) throw new Error("Webhook config repeats an integration id.");
+    ids.add(integration.id);
+  }
+  if (enabled && integrations.length === 0) throw new Error("Webhook config has no integrations.");
+  const wantsHttps = integrations.some((integration) => integration.provider === "alertmanager");
+  if (enabled && wantsHttps && (certFile === "" || keyFile === "")) {
+    throw new Error("Alertmanager authentication requires HTTPS. Set tls.certFile and tls.keyFile. The receiver does not listen on the dashboard port.");
+  }
+  return { enabled, host, port, maxBodyBytes, tls: { certFile, keyFile }, integrations };
+}
+
+export async function loadWebhookConfig(file) {
+  let text;
+  try {
+    text = await readFile(file, "utf8");
+  } catch (error) {
+    if (error.code === "ENOENT") {
+      const missing = new Error(OFF_MISSING.trim());
+      missing.code = "ENOENT";
+      throw missing;
+    }
+    throw new Error("Webhook config could not be read.");
+  }
+  let raw;
+  try {
+    raw = JSON.parse(text);
+  } catch {
+    throw new Error("Webhook config is not JSON.");
+  }
+  return parseWebhookConfig(raw);
+}
+
+function integrationById(config, provider, id) {
+  return config.integrations.find((integration) => integration.provider === provider && integration.id === id) ?? null;
+}
+
+function matchTarget(integration, alert) {
+  const hits = [];
+  for (const rule of integration.rules) {
+    if (integration.provider === "pagerduty") {
+      if (rule.serviceIds.includes(alert.serviceId)) hits.push(rule);
+      continue;
+    }
+    const labels = alert.labels ?? {};
+    const matched = Object.entries(rule.labels).every(([key, value]) => labels[key] === value);
+    if (matched) hits.push(rule);
+  }
+  const targets = new Map();
+  for (const rule of hits) targets.set(`${rule.cluster}\n${rule.namespace}`, rule);
+  if (targets.size === 0) return { ok: false, reason: "no-match" };
+  if (targets.size > 1) return { ok: false, reason: "ambiguous" };
+  return { ok: true, rule: [...targets.values()][0] };
+}
+
+function configuredTarget(clusterConfig, rule) {
+  let environment;
+  try {
+    environment = resolveCluster(clusterConfig, rule.cluster);
+  } catch {
+    return { ok: false, reason: "unknown-cluster" };
+  }
+  const allowed = new Set();
+  if (environment.namespace) allowed.add(environment.namespace);
+  for (const connect of environment.kafkaConnect ?? []) {
+    if (connect.namespace) allowed.add(connect.namespace);
+  }
+  if (!allowed.has(rule.namespace)) return { ok: false, reason: "namespace-not-configured" };
+  return { ok: true, environment, namespace: rule.namespace };
+}
+
+function claimFor(alert) {
+  const name = oneLine(alert.alertname, 80);
+  const text = oneLine(alert.claim, 240);
+  const bits = ["Alert claim, not a measurement."];
+  if (name) bits.push(`Alert name: ${name}.`);
+  if (text) bits.push(`Claim: ${text}.`);
+  return bits.join(" ");
+}
+
+function incidentFor(provider, integration, target, alert, truncated) {
+  const sentences = [
+    claimFor(alert),
+    `Provider: ${provider}. Integration: ${integration.id}. Provider status: ${alert.kind}.`,
+    "That status is the provider's word, not a verified recovery and not a harness measurement.",
+  ];
+  if (truncated > 0) {
+    sentences.push(`The provider truncated this group (${truncated} omitted). Omitted alerts were not fetched.`);
+  }
+  return {
+    source: provider,
+    cluster: target.environment.name,
+    namespace: target.namespace,
+    playbook: "consumer-lag",
+    text: sentences.join(" "),
+  };
+}
+
+function occurrenceKey(provider, integrationId, occurrenceId, cluster, namespace) {
+  return [provider, integrationId, occurrenceId, cluster, namespace].join("\n");
+}
+
+function reportPath(outbox, key) {
+  const name = createHash("sha256").update(key).digest("hex").slice(0, 20);
+  return path.join(outbox, "webhooks", `${name}.md`);
+}
+
+function notificationId(parts) {
+  return createHash("sha256").update(parts.join("\n")).digest("hex").slice(0, 32);
+}
+
+function remember(record, id) {
+  const list = Array.isArray(record.notifications) ? record.notifications : [];
+  if (!list.includes(id)) list.push(id);
+  record.notifications = list.slice(-32);
+}
+
+async function readState(file) {
+  try {
+    const text = await readFile(file, "utf8");
+    const parsed = JSON.parse(text);
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed) || !parsed.occurrences || typeof parsed.occurrences !== "object") {
+      throw new Error("Webhook state could not be read.");
+    }
+    return { version: 1, occurrences: parsed.occurrences };
+  } catch (error) {
+    if (error.code === "ENOENT") return { version: 1, occurrences: {} };
+    if (error.message === "Webhook state could not be read.") throw error;
+    throw new Error("Webhook state could not be read.");
+  }
+}
+
+async function writeState(file, state) {
+  await mkdir(path.dirname(file), { recursive: true });
+  const temp = `${file}.${process.pid}.tmp`;
+  await writeFile(temp, JSON.stringify({ version: 1, occurrences: state.occurrences }), "utf8");
+  await rename(temp, file);
+}
+
+function enqueue(runtime, fn) {
+  const previous = runtime.queue || Promise.resolve();
+  const run = previous.then(fn, fn);
+  runtime.queue = run.then(() => undefined, () => undefined);
+  return run;
+}
+
+function baseName(file) {
+  return file ? path.basename(file) : "";
+}
+
+async function investigate(incident, runtime, file, truncated) {
+  const run = runtime.triage || triage;
+  const report = await run(incident, {
+    config: runtime.clusterConfig,
+    noLlm: true,
+    probeRegistry: false,
+    cite: false,
+    now: runtime.now(),
+    execImpl: runtime.execImpl,
+    fetchImpl: runtime.fetchImpl,
+    diskFetchImpl: runtime.fetchImpl,
+    outbox: runtime.outbox,
+    emitPackets: false,
+  });
+  if (!Array.isArray(report.gaps)) report.gaps = [];
+  if (!report.gaps.includes(LAG_UNVERIFIED)) report.gaps.push(LAG_UNVERIFIED);
+  const providerGap = "Provider status is the provider's word. It is not a verified recovery and not a harness measurement.";
+  if (!report.gaps.includes(providerGap)) report.gaps.push(providerGap);
+  if (truncated) {
+    const truncatedGap = "The provider truncated this group. Omitted alerts were not fetched.";
+    if (!report.gaps.includes(truncatedGap)) report.gaps.push(truncatedGap);
+  }
+  report.markdown = renderReport(report);
+  await mkdir(path.dirname(file), { recursive: true });
+  try {
+    await writeFile(file, report.markdown, { encoding: "utf8", flag: "wx" });
+  } catch (error) {
+    if (error.code !== "EEXIST") throw error;
+  }
+  return file;
+}
+
+function publicAlertResult(result) {
+  const out = { action: result.action, verifiedRecovery: false };
+  if (result.reason) out.reason = result.reason;
+  if (result.providerStatus) out.providerStatus = result.providerStatus;
+  if (result.report) out.report = result.report;
+  if (result.truncated) out.truncated = true;
+  if (result.occurrenceId) out.occurrenceId = result.occurrenceId;
+  return out;
+}
+
+async function applyAlert(state, runtime, integration, alert, truncated) {
+  const mapped = matchTarget(integration, alert);
+  if (!mapped.ok) return { action: "rejected", reason: mapped.reason, truncated: truncated > 0 };
+  const target = configuredTarget(runtime.clusterConfig, mapped.rule);
+  if (!target.ok) return { action: "rejected", reason: target.reason, truncated: truncated > 0 };
+  const key = occurrenceKey(integration.provider, integration.id, alert.occurrenceId, target.environment.name, target.namespace);
+  const note = notificationId([integration.provider, integration.id, alert.occurrenceId, alert.kind, alert.noticeId]);
+  const existing = state.occurrences[key];
+  const file = reportPath(runtime.outbox, key);
+  const truncatedFlag = truncated > 0 || existing?.truncated === true;
+
+  if (alert.kind === "firing") {
+    if (existing?.providerStatus === "resolved") {
+      existing.lateEvents = (existing.lateEvents || 0) + 1;
+      existing.truncated = truncatedFlag;
+      existing.updatedAt = runtime.now().toISOString();
+      existing.verifiedRecovery = false;
+      remember(existing, note);
+      return {
+        action: "late",
+        reason: "A resolved occurrence was not reopened.",
+        providerStatus: "resolved",
+        report: baseName(existing.reportFile),
+        occurrenceId: alert.occurrenceId,
+        truncated: truncatedFlag,
+      };
+    }
+    if (existing?.reportFile) {
+      existing.truncated = truncatedFlag;
+      existing.updatedAt = runtime.now().toISOString();
+      existing.verifiedRecovery = false;
+      remember(existing, note);
+      return {
+        action: "duplicate",
+        providerStatus: existing.providerStatus,
+        report: baseName(existing.reportFile),
+        occurrenceId: alert.occurrenceId,
+        truncated: truncatedFlag,
+      };
+    }
+    let already = false;
+    try {
+      await stat(file);
+      already = true;
+    } catch (error) {
+      if (error.code !== "ENOENT") throw error;
+    }
+    if (!already) {
+      const incident = incidentFor(integration.provider, integration, target, alert, truncated);
+      await investigate(incident, runtime, file, truncated > 0);
+    }
+    const record = existing ?? {
+      provider: integration.provider,
+      integrationId: integration.id,
+      occurrenceId: alert.occurrenceId,
+      lookupId: alert.lookupId,
+      cluster: target.environment.name,
+      namespace: target.namespace,
+      createdAt: runtime.now().toISOString(),
+      notifications: [],
+    };
+    record.providerStatus = "firing";
+    record.verifiedRecovery = false;
+    record.reportFile = file;
+    record.truncated = truncatedFlag;
+    record.updatedAt = runtime.now().toISOString();
+    remember(record, note);
+    state.occurrences[key] = record;
+    return {
+      action: already ? "duplicate" : "investigated",
+      providerStatus: "firing",
+      report: baseName(file),
+      occurrenceId: alert.occurrenceId,
+      truncated: truncatedFlag,
+    };
+  }
+
+  const record = existing ?? {
+    provider: integration.provider,
+    integrationId: integration.id,
+    occurrenceId: alert.occurrenceId,
+    lookupId: alert.lookupId,
+    cluster: target.environment.name,
+    namespace: target.namespace,
+    createdAt: runtime.now().toISOString(),
+    notifications: [],
+    reportFile: "",
+  };
+  if (record.providerStatus === "resolved") {
+    record.lateEvents = (record.lateEvents || 0) + 1;
+    record.truncated = truncatedFlag;
+    record.updatedAt = runtime.now().toISOString();
+    record.verifiedRecovery = false;
+    remember(record, note);
+    state.occurrences[key] = record;
+    return {
+      action: alert.kind === "resolved" ? "duplicate" : "late",
+      reason: alert.kind === "resolved" ? "" : "A resolved occurrence was not reopened.",
+      providerStatus: "resolved",
+      report: baseName(record.reportFile),
+      occurrenceId: alert.occurrenceId,
+      truncated: truncatedFlag,
+    };
+  }
+  record.providerStatus = alert.kind === "resolved" ? "resolved" : alert.kind;
+  if (alert.kind === "resolved") record.resolvedAt = runtime.now().toISOString();
+  if (alert.kind === "acknowledged") record.acknowledgedAt = runtime.now().toISOString();
+  record.verifiedRecovery = false;
+  record.truncated = truncatedFlag;
+  record.updatedAt = runtime.now().toISOString();
+  remember(record, note);
+  state.occurrences[key] = record;
+  return {
+    action: "recorded",
+    providerStatus: record.providerStatus,
+    report: baseName(record.reportFile),
+    occurrenceId: alert.occurrenceId,
+    truncated: truncatedFlag,
+  };
+}
+
+function truncatedCount(value) {
+  if (value === undefined) return 0;
+  if (!Number.isInteger(value) || value < 0 || value > 100000) throw fail(400, "malformed");
+  return value;
+}
+
+function extractGroupAlert(raw, allowed) {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) throw fail(400, "malformed");
+  if (raw.status !== "firing" && raw.status !== "resolved") throw fail(400, "malformed");
+  if (typeof raw.fingerprint !== "string" || !FINGERPRINT.test(raw.fingerprint)) throw fail(400, "malformed");
+  if (typeof raw.startsAt !== "string" || Number.isNaN(Date.parse(raw.startsAt))) throw fail(400, "malformed");
+  const labels = pickLabels(raw.labels, allowed);
+  return {
+    kind: raw.status,
+    occurrenceId: `${raw.fingerprint}:${raw.startsAt}`,
+    lookupId: raw.fingerprint,
+    noticeId: `${raw.status}:${raw.startsAt}`,
+    labels,
+    alertname: typeof labels.alertname === "string" ? labels.alertname : "",
+    claim: annotationText(raw.annotations),
+    serviceId: "",
+  };
+}
+
+function extractGrafana(body, integration) {
+  let parsed;
+  try {
+    parsed = JSON.parse(body.toString("utf8"));
+  } catch {
+    throw fail(400, "malformed");
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed) || !Array.isArray(parsed.alerts)) throw fail(400, "malformed");
+  if (parsed.alerts.length === 0 || parsed.alerts.length > MAX_ALERTS) throw fail(400, "malformed");
+  const truncated = truncatedCount(parsed.truncatedAlerts);
+  const allowed = allowedLabelKeys(integration);
+  return { alerts: parsed.alerts.map((alert) => extractGroupAlert(alert, allowed)), truncated };
+}
+
+function extractAlertmanager(body, integration) {
+  return extractGrafana(body, integration);
+}
+
+function extractPagerDuty(body) {
+  let parsed;
+  try {
+    parsed = JSON.parse(body.toString("utf8"));
+  } catch {
+    throw fail(400, "malformed");
+  }
+  const event = parsed?.event;
+  if (!event || typeof event !== "object" || Array.isArray(event)) throw fail(400, "malformed");
+  if (typeof event.event_type !== "string") throw fail(400, "malformed");
+  const kind = PD_KIND[event.event_type];
+  if (!kind) return { alerts: [], ignored: true, truncated: 0 };
+  const data = event.data;
+  if (!data || typeof data !== "object" || Array.isArray(data)) throw fail(400, "malformed");
+  if (typeof event.id !== "string" || !PD_EVENT_ID.test(event.id)) throw fail(400, "malformed");
+  if (typeof data.id !== "string" || !SERVICE_ID.test(data.id)) throw fail(400, "malformed");
+  const serviceId = data.service?.id;
+  if (typeof serviceId !== "string" || !SERVICE_ID.test(serviceId)) throw fail(400, "malformed");
+  return {
+    alerts: [{
+      kind,
+      occurrenceId: data.id,
+      lookupId: data.id,
+      noticeId: event.id,
+      labels: Object.create(null),
+      alertname: "",
+      claim: oneLine(data.title, 240),
+      serviceId,
+    }],
+    truncated: 0,
+  };
+}
+
+function authenticate(integration, headers, body, encrypted, env, now) {
+  if (integration.provider === "grafana") verifyGrafana(integration, headers, body, env, now);
+  else if (integration.provider === "pagerduty") verifyPagerDuty(integration, headers, body, env);
+  else verifyAlertmanager(integration, headers, encrypted, env);
+}
+
+export async function handleWebhookRequest(request, runtime) {
+  const method = String(request.method || "").toUpperCase();
+  if (method !== "POST") return { status: 405, body: { ok: false, reason: "method-not-allowed" } };
+  if (request.oversized) return { status: 413, body: { ok: false, reason: "oversized" } };
+  const body = Buffer.isBuffer(request.body) ? request.body : Buffer.alloc(0);
+  if (body.length > runtime.config.maxBodyBytes) return { status: 413, body: { ok: false, reason: "oversized" } };
+  let pathname = "";
+  try {
+    pathname = new URL(request.path || "/", "http://127.0.0.1").pathname;
+  } catch {
+    return { status: 404, body: { ok: false, reason: "unknown-integration" } };
+  }
+  const route = /^\/webhooks\/(grafana|pagerduty|alertmanager)\/([a-z0-9][a-z0-9-]{0,63})$/.exec(pathname);
+  if (!route) return { status: 404, body: { ok: false, reason: "unknown-integration" } };
+  const integration = integrationById(runtime.config, route[1], route[2]);
+  if (!integration) return { status: 404, body: { ok: false, reason: "unknown-integration" } };
+  const now = runtime.now();
+  try {
+    authenticate(integration, request.headers || {}, body, request.encrypted === true, runtime.env || {}, now);
+  } catch (error) {
+    const reason = error.reason || "unauthorized";
+    runtime.logger?.({ provider: integration.provider, integration: integration.id, result: reason, status: error.status || 401 });
+    return { status: error.status || 401, body: { ok: false, reason } };
+  }
+  let extracted;
+  try {
+    if (integration.provider === "grafana") extracted = extractGrafana(body, integration);
+    else if (integration.provider === "pagerduty") extracted = extractPagerDuty(body);
+    else extracted = extractAlertmanager(body, integration);
+  } catch (error) {
+    const reason = error.reason || "malformed";
+    runtime.logger?.({ provider: integration.provider, integration: integration.id, result: reason, status: error.status || 400 });
+    return { status: error.status || 400, body: { ok: false, reason } };
+  }
+  if (extracted.ignored) {
+    runtime.logger?.({ provider: integration.provider, integration: integration.id, result: "ignored", status: 200 });
+    return { status: 200, body: { ok: true, results: [{ action: "ignored", verifiedRecovery: false }] } };
+  }
+  try {
+    const results = await enqueue(runtime, async () => {
+      const state = await readState(runtime.stateFile);
+      const applied = [];
+      for (const alert of extracted.alerts) {
+        applied.push(await applyAlert(state, runtime, integration, alert, extracted.truncated));
+      }
+      await writeState(runtime.stateFile, state);
+      return applied;
+    });
+    const rejected = results.every((result) => result.action === "rejected");
+    const status = rejected ? 422 : 200;
+    for (const result of results) {
+      runtime.logger?.({
+        provider: integration.provider,
+        integration: integration.id,
+        result: result.action === "rejected" ? result.reason : result.action,
+        status,
+      });
+    }
+    return {
+      status,
+      body: {
+        ok: !rejected,
+        results: results.map(publicAlertResult),
+      },
+    };
+  } catch {
+    runtime.logger?.({ provider: integration.provider, integration: integration.id, result: "internal", status: 500 });
+    return { status: 500, body: { ok: false, reason: "internal" } };
+  }
+}
+
+function readLimited(req, max) {
+  return new Promise((resolve, reject) => {
+    const chunks = [];
+    let size = 0;
+    let settled = false;
+    const finish = (value) => {
+      if (settled) return;
+      settled = true;
+      resolve(value);
+    };
+    req.on("data", (chunk) => {
+      if (settled) return;
+      size += chunk.length;
+      if (size > max) {
+        chunks.length = 0;
+        finish({ oversized: true, body: Buffer.alloc(0) });
+        req.resume();
+        return;
+      }
+      chunks.push(chunk);
+    });
+    req.on("end", () => finish({ oversized: false, body: Buffer.concat(chunks) }));
+    req.on("error", (error) => {
+      if (!settled) reject(error);
+    });
+  });
+}
+
+async function onRequest(req, res, config, runtime) {
+  const encrypted = req.socket?.encrypted === true;
+  if (String(req.method || "").toUpperCase() !== "POST") {
+    const payload = JSON.stringify({ ok: false, reason: "method-not-allowed" });
+    res.writeHead(405, { "content-type": "application/json; charset=utf-8", "content-length": Buffer.byteLength(payload) });
+    res.end(payload);
+    req.resume();
+    return;
+  }
+  let read;
+  try {
+    const declared = Number(req.headers["content-length"]);
+    if (Number.isFinite(declared) && declared > config.maxBodyBytes) {
+      read = { oversized: true, body: Buffer.alloc(0) };
+      req.resume();
+    } else {
+      read = await readLimited(req, config.maxBodyBytes);
+    }
+  } catch {
+    const payload = JSON.stringify({ ok: false, reason: "malformed" });
+    res.writeHead(400, { "content-type": "application/json; charset=utf-8" });
+    res.end(payload);
+    return;
+  }
+  const result = await handleWebhookRequest({
+    method: req.method,
+    path: req.url,
+    headers: req.headers,
+    body: read.body,
+    oversized: read.oversized,
+    encrypted,
+  }, runtime);
+  const payload = JSON.stringify(result.body);
+  res.writeHead(result.status, {
+    "content-type": "application/json; charset=utf-8",
+    "content-length": Buffer.byteLength(payload),
+  });
+  res.end(payload);
+}
+
+export async function startWebhookServer(config, runtime, tlsMaterial) {
+  const server = tlsMaterial
+    ? https.createServer({ cert: tlsMaterial.cert, key: tlsMaterial.key }, (req, res) => {
+      onRequest(req, res, config, runtime).catch(() => {
+        if (!res.headersSent) res.writeHead(500, { "content-type": "application/json; charset=utf-8" });
+        res.end(JSON.stringify({ ok: false, reason: "internal" }));
+      });
+    })
+    : http.createServer((req, res) => {
+      onRequest(req, res, config, runtime).catch(() => {
+        if (!res.headersSent) res.writeHead(500, { "content-type": "application/json; charset=utf-8" });
+        res.end(JSON.stringify({ ok: false, reason: "internal" }));
+      });
+    });
+  server.requestTimeout = 10_000;
+  server.headersTimeout = 5_000;
+  await new Promise((resolve, reject) => {
+    server.once("error", reject);
+    server.listen(config.port, config.host, () => resolve());
+  });
+  return server;
+}
+
+export async function lookupOccurrences(stateFile, source, id) {
+  if (!PROVIDERS.has(source)) throw new Error("--source is grafana, pagerduty, or alertmanager.");
+  if (typeof id !== "string" || id.length === 0 || id.length > 128) throw new Error("--id was refused.");
+  const state = await readState(stateFile);
+  return Object.values(state.occurrences)
+    .filter((item) => item && item.provider === source && item.lookupId === id)
+    .sort((a, b) => String(a.createdAt).localeCompare(String(b.createdAt)));
+}
+
+export function formatLookup(source, id, occurrences) {
+  if (occurrences.length === 0) return `No webhook occurrence for ${source} ${id}.\n`;
+  const lines = [`${source} ${id}: ${occurrences.length} occurrence(s). Verified recovery is never taken from the provider.`];
+  for (const item of occurrences) {
+    lines.push([
+      `- occurrence ${item.occurrenceId}`,
+      `  cluster ${item.cluster} namespace ${item.namespace}`,
+      `  provider status: ${item.providerStatus}`,
+      "  verified recovery: no",
+      `  report: ${item.reportFile || "(none)"}`,
+      `  truncated: ${item.truncated ? "yes" : "no"}`,
+    ].join("\n"));
+  }
+  return `${lines.join("\n")}\n`;
+}
+
+function flagValue(flags, name) {
+  const value = flags[name];
+  if (value === undefined) return "";
+  if (value === true) throw new Error(`--${name} needs a value.`);
+  return String(value);
+}
+
+async function assertSecrets(config, env) {
+  if (!config.enabled) return;
+  for (const integration of config.integrations) {
+    if (!envValue(env, integration.secretEnv)) {
+      throw new Error(`The webhook secret for integration ${integration.id} is unset.`);
+    }
+  }
+}
+
+async function loadTls(config) {
+  if (!config.tls.certFile) return null;
+  const cert = await readFile(config.tls.certFile);
+  const key = await readFile(config.tls.keyFile);
+  return { cert, key };
+}
+
+export async function postSignedDelivery({ config, integration, body, env, now = new Date() }) {
+  if (config.host !== "127.0.0.1" && config.host !== "::1") {
+    throw new Error("Webhook delivery stays on loopback.");
+  }
+  const headers = { "content-type": "application/json" };
+  if (integration.provider === "grafana") {
+    const timestamp = String(Math.floor(now.getTime() / 1000));
+    headers[integration.signatureHeader] = signGrafana(envValue(env, integration.secretEnv), timestamp, body);
+    headers[integration.timestampHeader] = timestamp;
+  } else if (integration.provider === "pagerduty") {
+    headers["X-PagerDuty-Signature"] = `v1=${signPagerDuty(envValue(env, integration.secretEnv), body)}`;
+  } else {
+    headers.Authorization = `Bearer ${envValue(env, integration.secretEnv)}`;
+  }
+  const tls = config.tls.certFile ? { ca: await readFile(config.tls.certFile) } : null;
+  if (integration.provider === "alertmanager" && !tls) {
+    throw new Error("Alertmanager delivery requires the receiver's TLS certificate.");
+  }
+  const port = config.port;
+  const requestPath = `/webhooks/${integration.provider}/${integration.id}`;
+  const mod = tls ? https : http;
+  return new Promise((resolve, reject) => {
+    const req = mod.request({
+      host: config.host === "::1" ? "::1" : "127.0.0.1",
+      port,
+      path: requestPath,
+      method: "POST",
+      headers,
+      timeout: 10_000,
+      ca: tls?.ca,
+      servername: "localhost",
+    }, (res) => {
+      const chunks = [];
+      res.on("data", (chunk) => chunks.push(chunk));
+      res.on("end", () => resolve({ status: res.statusCode, body: Buffer.concat(chunks).toString("utf8") }));
+    });
+    req.on("error", reject);
+    req.on("timeout", () => req.destroy(new Error("The webhook receiver did not answer.")));
+    req.end(body);
+  });
+}
+
+export async function runWebhookCommand({ positionals, flags, stdout, stderr, env, loadClusters }) {
+  const sub = positionals[0] || "";
+  const configPath = flagValue(flags, "config") || path.resolve("config/webhooks.json");
+  const stateFile = flagValue(flags, "state") || path.resolve(".state/webhooks.json");
+  const outbox = flagValue(flags, "outbox") || path.resolve("outbox");
+  if (sub === "lookup") {
+    const source = flagValue(flags, "source");
+    const id = flagValue(flags, "id");
+    if (!source || !id) throw new Error("webhooks lookup needs --source and --id.");
+    const found = await lookupOccurrences(stateFile, source, id);
+    stdout(formatLookup(source, id, found));
+    return found.length === 0 ? 1 : 0;
+  }
+  if (sub !== "serve" && sub !== "deliver") {
+    throw new Error("webhooks takes serve, lookup, or deliver.");
+  }
+  let config;
+  try {
+    config = await loadWebhookConfig(configPath);
+  } catch (error) {
+    if (error.code === "ENOENT" && sub === "serve") {
+      stdout(OFF_MISSING);
+      return 0;
+    }
+    throw error;
+  }
+  if (sub === "serve" && !config.enabled) {
+    stdout(OFF_DISABLED);
+    return 0;
+  }
+  if (sub === "deliver") {
+    const fixture = flagValue(flags, "fixture");
+    const integrationId = flagValue(flags, "integration");
+    if (!fixture || !integrationId) throw new Error("webhooks deliver needs --fixture and --integration.");
+    const integration = config.integrations.find((item) => item.id === integrationId);
+    if (!integration) throw new Error("The named integration is not in the webhook config.");
+    const info = await stat(fixture);
+    if (!info.isFile() || info.size > config.maxBodyBytes) throw new Error("The fixture was refused.");
+    const body = await readFile(fixture);
+    const result = await postSignedDelivery({ config, integration, body, env, now: new Date() });
+    stdout(`${result.status}\n${result.body}\n`);
+    return result.status >= 200 && result.status < 300 ? 0 : 1;
+  }
+  await assertSecrets(config, env);
+  const clustersPath = flagValue(flags, "clusters") || path.resolve("config/clusters.json");
+  const clusterConfig = await loadClusters(clustersPath);
+  const tlsMaterial = await loadTls(config);
+  const runtime = {
+    config,
+    clusterConfig,
+    stateFile,
+    outbox,
+    env,
+    now: () => new Date(),
+    fetchImpl: async () => {
+      throw new Error("The webhook receiver does not fetch URLs.");
+    },
+    logger: (fields) => {
+      stderr(`${fields.provider || "-"} ${fields.integration || "-"} ${fields.result} ${fields.status}\n`);
+    },
+  };
+  const server = await startWebhookServer(config, runtime, tlsMaterial);
+  const address = server.address();
+  stdout(`Webhook receiver listening on ${config.host}:${address.port}. The dashboard is not this port.\n`);
+  await new Promise(() => {});
+  return 0;
+}
+

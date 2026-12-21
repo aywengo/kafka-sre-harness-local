@@ -1,0 +1,18 @@
+{
+  "event": {
+    "id": "EVTTRIGGER02",
+    "event_type": "incident.triggered",
+    "resource_type": "incident",
+    "occurred_at": "2026-12-21T10:00:00.000Z",
+    "agent": { "summary": "RAWMARKER-do-not-log" },
+    "data": {
+      "id": "QDEMO456",
+      "type": "incident",
+      "html_url": "http://127.0.0.1:9/incidents/QDEMO456?marker=RAWMARKER-do-not-log",
+      "status": "triggered",
+      "title": "orders-group lag is climbing again",
+      "service": { "id": "PDEMO1", "type": "service_reference" },
+      "body": { "details": "RAWMARKER-do-not-log" }
+    }
+  }
+}
