@@ -15,6 +15,7 @@ import {
   loadWebhookConfig,
   lookupOccurrences,
   parseWebhookConfig,
+  trustedOccurrence,
   postSignedDelivery,
   runWebhookCommand,
   signGrafana,
@@ -248,6 +249,10 @@ test("Grafana firing triages once, keeps the claim apart from the read, and does
   assertNoSecrets(JSON.stringify(box.logs), "logs");
   assertNoSecrets(await readFile(box.runtime.stateFile, "utf8"), "state");
   assert.equal(JSON.parse(await readFile(box.runtime.stateFile, "utf8")).occurrences[Object.keys(JSON.parse(await readFile(box.runtime.stateFile, "utf8")).occurrences)[0]].verifiedRecovery, false);
+  const trusted = await trustedOccurrence(box.runtime.stateFile, "grafana:abc123fingerprint:2026-12-21T08:00:00.000Z");
+  assert.equal(trusted.providerStatus, "firing");
+  assert.equal(trusted.cluster, "demo");
+  assert.equal(trusted.namespace, "kafka");
 
   const again = await deliver(box.runtime, "grafana", "grafana-orders", body, grafanaHeaders(body));
   assert.equal(again.status, 200);
@@ -290,6 +295,7 @@ test("Grafana firing triages once, keeps the claim apart from the read, and does
   const found = await lookupOccurrences(box.runtime.stateFile, "grafana", "abc123fingerprint");
   const printed = formatLookup("grafana", "abc123fingerprint", found);
   assert.match(printed, /2 occurrence/);
+  assert.match(printed, /incident: grafana:abc123fingerprint:2026-12-21T08:00:00\.000Z/);
   assert.match(printed, /provider status: resolved/);
   assert.match(printed, /provider status: firing/);
   assert.match(printed, /verified recovery: no/g);
@@ -919,7 +925,7 @@ test("equivalent Grafana and Alertmanager instants are one occurrence, and inval
     "2026-12-21 08:00:00Z",
     "2026-12-21T08:00:00",
     "2026-02-31T00:00:00Z",
-    "2026-12-21T08:00:00.123456Z",
+    "2026-12-21T08:00:00.1234567890Z",
     "not-a-timestamp",
   ];
   for (const provider of ["grafana", "alertmanager"]) {
@@ -1157,6 +1163,185 @@ test("a later alert failure keeps the earlier resolution across restart", async 
   assert.equal(after.length, 1);
   assert.equal(after[0].providerStatus, "resolved");
   assert.equal((await lookupOccurrences(restarted.runtime.stateFile, "grafana", "secondprint01")).length, 1);
+});
+
+test("nine fractional digits stay distinct, and equivalent instants are one occurrence", async () => {
+  const config = await exampleConfig();
+  for (const provider of ["grafana", "alertmanager"]) {
+    const id = provider === "grafana" ? "grafana-orders" : "alertmanager-orders";
+    const box = await harness({ config });
+    const send = (runtime, startsAt, status = "firing", fingerprint = "fracprint0001") => {
+      const body = groupBody([oneAlert({ status, startsAt, fingerprint })]);
+      return deliver(runtime, provider, id, body, provider === "grafana" ? grafanaHeaders(body) : bearerHeaders(), provider === "alertmanager" ? { encrypted: true } : {});
+    };
+    const grafana = await send(box.runtime, "2021-10-12T09:51:03.157076+02:00");
+    assert.equal(grafana.status, 200, provider);
+    assert.equal(grafana.body.results[0].action, "investigated");
+    assert.match(grafana.body.results[0].occurrenceId, /2021-10-12T07:51:03\.157076Z$/);
+    assert.equal((await send(box.runtime, "2021-10-12T07:51:03.157076Z")).body.results[0].action, "duplicate");
+    assert.equal((await send(box.runtime, "2021-10-12T07:51:03.157076000Z")).body.results[0].action, "duplicate");
+    const next = await send(box.runtime, "2021-10-12T07:51:03.157077Z");
+    assert.equal(next.body.results[0].action, "investigated");
+    assert.match(next.body.results[0].occurrenceId, /2021-10-12T07:51:03\.157077Z$/);
+    const nanos = await send(box.runtime, "2026-12-21T08:00:00.123456789Z", "firing", "nanoprint00001");
+    assert.equal(nanos.body.results[0].action, "investigated");
+    assert.match(nanos.body.results[0].occurrenceId, /2026-12-21T08:00:00\.123456789Z$/);
+    assert.equal((await send(box.runtime, "2026-12-21T09:00:00.123456789+01:00", "firing", "nanoprint00001")).body.results[0].action, "duplicate");
+    const other = await send(box.runtime, "2026-12-21T08:00:00.123456788Z", "firing", "nanoprint00001");
+    assert.equal(other.body.results[0].action, "investigated");
+    assert.equal((await lookupOccurrences(box.runtime.stateFile, provider, "nanoprint00001")).length, 2);
+    assert.equal(box.calls.length, 12, provider);
+    assert.equal(box.fetches.length, 0, provider);
+  }
+});
+
+test("a resolved occurrence is not triaged for any provider, including after restart", async () => {
+  const config = await exampleConfig();
+  const cases = [
+    {
+      provider: "grafana",
+      id: "grafana-orders",
+      resolved: await fixture("grafana-resolved.json"),
+      firing: await fixture("grafana-firing.json"),
+      headers: (body) => grafanaHeaders(body),
+    },
+    {
+      provider: "alertmanager",
+      id: "alertmanager-orders",
+      resolved: await fixture("alertmanager-resolved.json"),
+      firing: await fixture("alertmanager-firing.json"),
+      headers: () => bearerHeaders(),
+      extra: { encrypted: true },
+    },
+  ];
+  for (const item of cases) {
+    const box = await harness({ config });
+    const resolved = await deliver(box.runtime, item.provider, item.id, item.resolved, item.headers(item.resolved), item.extra);
+    assert.equal(resolved.status, 200, item.provider);
+    assert.equal(resolved.body.results[0].action, "recorded");
+    assert.equal(resolved.body.results[0].providerStatus, "resolved");
+    assert.equal(box.calls.length, 0, item.provider);
+    assert.equal((await reportsOf(box.runtime.outbox)).length, 0);
+    const restarted = await harness({ config, dir: box.dir, stateFile: box.runtime.stateFile, outbox: box.runtime.outbox });
+    const late = await deliver(restarted.runtime, item.provider, item.id, item.firing, item.headers(item.firing), item.extra);
+    assert.equal(late.body.results[0].action, "late");
+    assert.equal(late.body.results[0].providerStatus, "resolved");
+    assert.equal(restarted.calls.length, 0, item.provider);
+    assert.equal((await reportsOf(restarted.runtime.outbox)).length, 0);
+  }
+
+  const box = await harness({ config });
+  const resolvedBody = pagerDutyEvent({ id: "EVTRESOLATE1", type: "incident.resolved", at: "2026-12-21T08:30:00.000Z", incident: "QLATEORDER1" });
+  const resolved = await deliver(box.runtime, "pagerduty", "pagerduty-orders", resolvedBody, pagerDutyHeaders(resolvedBody));
+  assert.equal(resolved.body.results[0].action, "recorded");
+  assert.equal(resolved.body.results[0].providerStatus, "resolved");
+  const restarted = await harness({ config, dir: box.dir, stateFile: box.runtime.stateFile, outbox: box.runtime.outbox });
+  const lateBody = pagerDutyEvent({ id: "EVTFIRELATE1", type: "incident.triggered", at: "2026-12-21T09:00:00.000Z", incident: "QLATEORDER1" });
+  const late = await deliver(restarted.runtime, "pagerduty", "pagerduty-orders", lateBody, pagerDutyHeaders(lateBody));
+  assert.equal(late.body.results[0].action, "late");
+  assert.equal(late.body.results[0].providerStatus, "resolved");
+  assert.equal(restarted.calls.length, 0);
+  assert.equal((await reportsOf(restarted.runtime.outbox)).length, 0);
+
+  const ackBody = pagerDutyEvent({ id: "EVTACKDELAY1", type: "incident.acknowledged", at: "2026-12-21T08:40:00.000Z", incident: "QACKDELAY1" });
+  const ack = await deliver(restarted.runtime, "pagerduty", "pagerduty-orders", ackBody, pagerDutyHeaders(ackBody));
+  assert.equal(ack.body.results[0].providerStatus, "acknowledged");
+  const delayedBody = pagerDutyEvent({ id: "EVTTRIGDLAY1", type: "incident.triggered", at: "2026-12-21T08:00:00.000Z", incident: "QACKDELAY1" });
+  const delayed = await deliver(restarted.runtime, "pagerduty", "pagerduty-orders", delayedBody, pagerDutyHeaders(delayedBody));
+  assert.equal(delayed.body.results[0].action, "investigated");
+  assert.equal(delayed.body.results[0].providerStatus, "acknowledged");
+  assert.equal(restarted.calls.length, 3);
+  assert.equal((await reportsOf(restarted.runtime.outbox)).length, 1);
+});
+
+test("a PagerDuty resolution wins a tie with a trigger, in both orders, across restart", async () => {
+  const config = await exampleConfig();
+  const at = "2026-12-21T08:15:00.157076Z";
+  const same = "2026-12-21T08:15:00.157076000Z";
+  const triggerFirst = await harness({ config });
+  const trigger = pagerDutyEvent({ id: "EVTIEFIRE001", type: "incident.triggered", at, incident: "QTIEORDER01" });
+  const resolve = pagerDutyEvent({ id: "EVTIERES0001", type: "incident.resolved", at: same, incident: "QTIEORDER01" });
+  const opened = await deliver(triggerFirst.runtime, "pagerduty", "pagerduty-orders", trigger, pagerDutyHeaders(trigger));
+  assert.equal(opened.body.results[0].action, "investigated");
+  assert.equal(opened.body.results[0].providerStatus, "firing");
+  const closed = await deliver(triggerFirst.runtime, "pagerduty", "pagerduty-orders", resolve, pagerDutyHeaders(resolve));
+  assert.equal(closed.body.results[0].action, "recorded");
+  assert.equal(closed.body.results[0].providerStatus, "resolved");
+  assert.equal(triggerFirst.calls.length, 3);
+  assert.equal((await reportsOf(triggerFirst.runtime.outbox)).length, 1);
+  const restarted = await harness({ config, dir: triggerFirst.dir, stateFile: triggerFirst.runtime.stateFile, outbox: triggerFirst.runtime.outbox });
+  const replayResolve = await deliver(restarted.runtime, "pagerduty", "pagerduty-orders", resolve, pagerDutyHeaders(resolve));
+  assert.equal(replayResolve.body.results[0].action, "duplicate");
+  assert.equal(replayResolve.body.results[0].providerStatus, "resolved");
+  const replayTrigger = await deliver(restarted.runtime, "pagerduty", "pagerduty-orders", trigger, pagerDutyHeaders(trigger));
+  assert.equal(replayTrigger.body.results[0].action, "late");
+  assert.equal(replayTrigger.body.results[0].providerStatus, "resolved");
+  assert.equal(restarted.calls.length, 0);
+  assert.equal((await reportsOf(restarted.runtime.outbox)).length, 1);
+
+  const resolveFirst = await harness({ config });
+  const early = pagerDutyEvent({ id: "EVTIERES0002", type: "incident.resolved", at, incident: "QTIEORDER02" });
+  const later = pagerDutyEvent({ id: "EVTIEFIRE002", type: "incident.triggered", at: same, incident: "QTIEORDER02" });
+  const recorded = await deliver(resolveFirst.runtime, "pagerduty", "pagerduty-orders", early, pagerDutyHeaders(early));
+  assert.equal(recorded.body.results[0].action, "recorded");
+  assert.equal(recorded.body.results[0].providerStatus, "resolved");
+  const blocked = await deliver(resolveFirst.runtime, "pagerduty", "pagerduty-orders", later, pagerDutyHeaders(later));
+  assert.equal(blocked.body.results[0].action, "late");
+  assert.equal(blocked.body.results[0].providerStatus, "resolved");
+  assert.equal(resolveFirst.calls.length, 0);
+  assert.equal((await reportsOf(resolveFirst.runtime.outbox)).length, 0);
+  const again = await harness({ config, dir: resolveFirst.dir, stateFile: resolveFirst.runtime.stateFile, outbox: resolveFirst.runtime.outbox });
+  const replay = await deliver(again.runtime, "pagerduty", "pagerduty-orders", early, pagerDutyHeaders(early));
+  assert.equal(replay.body.results[0].action, "duplicate");
+  assert.equal(replay.body.results[0].providerStatus, "resolved");
+  const replayFire = await deliver(again.runtime, "pagerduty", "pagerduty-orders", later, pagerDutyHeaders(later));
+  assert.equal(replayFire.body.results[0].action, "late");
+  assert.equal(replayFire.body.results[0].providerStatus, "resolved");
+  assert.equal(again.calls.length, 0);
+  assert.equal((await reportsOf(again.runtime.outbox)).length, 0);
+});
+
+test("a resolution reconnects a published report after the checkpoint fails", async () => {
+  const config = await exampleConfig();
+  const box = await harness({ config });
+  const firing = groupBody([oneAlert({ startsAt: "2026-12-21T13:00:00.000Z", fingerprint: "lostlinkprint" })]);
+  const firingHeaders = grafanaHeaders(firing);
+  const stateDir = path.join(box.dir, "lost-link-state");
+  await mkdir(stateDir);
+  box.runtime.stateFile = path.join(stateDir, "webhooks.json");
+  await chmod(stateDir, 0o555);
+  let failed;
+  try {
+    failed = await deliver(box.runtime, "grafana", "grafana-orders", firing, firingHeaders);
+  } finally {
+    await chmod(stateDir, 0o755);
+  }
+  assert.equal(failed.status, 500);
+  assert.equal(box.calls.length, 3);
+  const names = await reportsOf(box.runtime.outbox);
+  assert.equal(names.length, 1);
+  const reportFile = path.join(box.runtime.outbox, "webhooks", names[0]);
+  const snapshot = await readFile(reportFile, "utf8");
+  assert.match(snapshot, /<!-- webhook-report-complete -->/);
+  const resolved = groupBody([oneAlert({ status: "resolved", startsAt: "2026-12-21T13:00:00.000Z", fingerprint: "lostlinkprint" })]);
+  const recorded = await deliver(box.runtime, "grafana", "grafana-orders", resolved, grafanaHeaders(resolved));
+  assert.equal(recorded.status, 200);
+  assert.equal(recorded.body.results[0].action, "recorded");
+  assert.equal(recorded.body.results[0].providerStatus, "resolved");
+  assert.equal(recorded.body.results[0].report, names[0]);
+  assert.equal(box.calls.length, 3);
+  const found = await lookupOccurrences(box.runtime.stateFile, "grafana", "lostlinkprint");
+  const printed = formatLookup("grafana", "lostlinkprint", found);
+  assert.match(printed, new RegExp(names[0].replace(".", "\\.")));
+  assert.match(printed, /provider status: resolved/);
+  assert.equal(await readFile(reportFile, "utf8"), snapshot);
+  const retry = await deliver(box.runtime, "grafana", "grafana-orders", firing, firingHeaders);
+  assert.equal(retry.body.results[0].action, "late");
+  assert.equal(retry.body.results[0].providerStatus, "resolved");
+  assert.equal(retry.body.results[0].report, names[0]);
+  assert.equal(box.calls.length, 3);
+  assert.equal((await reportsOf(box.runtime.outbox)).length, 1);
+  assert.equal(await readFile(reportFile, "utf8"), snapshot);
 });
 
 test("the three sample deliveries authenticate and investigate once", async () => {
