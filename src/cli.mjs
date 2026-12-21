@@ -67,6 +67,7 @@ import { tidyBriefText } from "./style.mjs";
 import { isDay, shiftDay, warsawClock, warsawDay } from "./time.mjs";
 import { readStateBrief } from "./state-brief.mjs";
 import { loadRunbooks, matchRunbooks } from "./runbooks.mjs";
+import { runRunbookExecutorCommand } from "./runbook-executor.mjs";
 import { alertMessage, describeLoops, readLoopJoin, readLoopState, runLoops, writeLoopState } from "./loops.mjs";
 import { loadModelEnv, modelRequestOptions, resolveLlm } from "./models.mjs";
 import { loadOptionEvalConfig, resolveOptionScorerOptions } from "./option-eval-config.mjs";
@@ -1161,6 +1162,12 @@ async function main() {
   journal timeline --incident <inc_id> | --since <6h|24h|7d|ISO> [--env <name>] [--until <ISO>] [--out] [--json]
                       historical records from actions, audit, decisions, acks, and notes; not a live cluster read
   runbooks [--match "<finding line>"] [--dir runbooks] [--examples examples/runbooks]   list runbooks, or find the one for a finding
+  runbooks preview --incident <file.json> [--config config/clusters.example.json] [--execution config/runbook-execution.json] [--dir runbooks] [--examples examples/runbooks]
+                      prints the matched runbook, the trust decision, and the manual steps; it runs nothing
+  runbooks replay --incident <file.json> [--trust read-only|ask|allow-all] [--config config/clusters.example.json] [--execution config/runbook-execution.json] [--approval <file.json>] [--state .state/runbook-executor.json]
+                      replays one normalized incident offline at one trust level, or at all three when --trust is omitted; no cluster command starts
+  runbooks execute --incident <file.json> [--config config/clusters.json] [--execution config/runbook-execution.json] [--approval <file.json>] [--state .state/runbook-executor.json]
+                      runs an enabled step only when that environment turns execution on; otherwise the plan stays proposal-only
   diagnose --cluster demo [--symptom <ksre:symptom/...>] [--runbook <name>] [--finding "<line>"] [--plan <file.json>] [--config config/clusters.json] [--dry-run] [--json]
                       [--group <id>] [--topic <name>] [--broker-id <n>] [--subject <subject>]
                       runs one read-only guarded diagnostic chain on one environment, with no model: give exactly one of --symptom, --runbook,
@@ -1816,6 +1823,26 @@ Real routes stay in config/clusters.json and config/schedules.json.
     return;
   }
   if (cmd === "runbooks") {
+    if (positionals.length > 0) {
+      const code = await runRunbookExecutorCommand({
+        positionals,
+        flags: {
+          ...flags,
+          config: clusterFile(flags, "config/clusters.example.json"),
+          execution: typeof flags.execution === "string" ? path.resolve(flags.execution) : "",
+          dir: flagPath(flags, "dir", "runbooks"),
+          examples: flagPath(flags, "examples", path.join(path.dirname(fileURLToPath(import.meta.url)), "..", "examples", "runbooks")),
+          state: typeof flags.state === "string" ? path.resolve(flags.state) : undefined,
+          approval: typeof flags.approval === "string" ? path.resolve(flags.approval) : undefined,
+          incident: typeof flags.incident === "string" ? path.resolve(flags.incident) : flags.incident,
+        },
+        stdout: (text) => process.stdout.write(text),
+        stderr: (text) => process.stderr.write(text),
+        loadClusters: (file) => loadClusterConfig(file),
+      });
+      if (code) process.exitCode = code;
+      return;
+    }
     // The operator's own (runbooks/, not committed) come first and hide an example of the same name.
     const own = flagPath(flags, "dir", "runbooks");
     const examples = flagPath(flags, "examples", path.join(path.dirname(fileURLToPath(import.meta.url)), "..", "examples", "runbooks"));

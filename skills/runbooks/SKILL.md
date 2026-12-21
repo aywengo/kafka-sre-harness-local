@@ -36,3 +36,7 @@ Copy the closest example into `runbooks/`, or start from this shape, and check i
 - In a runbook of the operator's own, their names, owners and queues belong. In one meant for the repository, keep every name generic and leave out URLs, secrets and people.
 
 A procedure that needs something the harness cannot read (consumer lag, partition sizes) says so under Not checked and points at a Kafka client outside the harness. It does not put a Kafka client command in Check unless the gate recognises it as a read.
+
+## An alert is not permission
+
+`runbooks preview` and `runbooks replay` show the matched runbook for a normalized incident and run nothing. `runbooks execute` runs a registered step only when `config/runbook-execution.json` enables that environment. The webhook receiver does not call it. `read-only` runs no step. A consumer lag alert never scales a workload and never resets offsets. The rules are in [Runbook execution](../../docs/runbook-executor.md).

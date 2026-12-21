@@ -79,6 +79,8 @@ You should see `demo-broker-0`, `CrashLoopBackOff`, `Ready=False`, and a line th
 
 An opt-in webhook can start that same read-only triage. It stays off until `config/webhooks.json` sets `enabled` to true. Grafana, PagerDuty and Alertmanager each authenticate, then a local rule picks one cluster and one namespace. The receiver writes one report and does not change the cluster or the provider. `incidents/example-lag.json` stays the rehearsal fixture. Setup, a signed test delivery, and report lookup are in [Webhooks](docs/webhooks.md).
 
+A separate opt-in can match a runbook to that normalized incident and, only when the environment enables it, run a registered step. An alert does not grant permission. Preview and replay start nothing on the cluster. How to turn execution on for one environment, and how to turn it back off, is in [Runbook execution](docs/runbook-executor.md).
+
 ## Start the dashboard and Pi
 
 ```bash
@@ -277,6 +279,9 @@ briefs export [--outbox outbox]
 journal [--day YYYY-MM-DD] [--no-llm] [--summaries]
 journal timeline --incident <inc_id> | --since <6h|24h|7d|ISO>
 runbooks [--match "<finding line>"]
+runbooks preview --incident <file.json>
+runbooks replay --incident <file.json> [--trust read-only|ask|allow-all]
+runbooks execute --incident <file.json>
 diagnose --cluster demo [--symptom <ksre:symptom/...>] [--runbook <name>] [--finding "<line>"] [--plan <file.json>] [--config config/clusters.json] [--dry-run] [--json] [--group <id>] [--topic <name>] [--broker-id <n>] [--subject <subject>]
 tick [--schedules config/schedules.json] [--state .state/schedules.json] [--max-retries 0|1|2]
 clusters --config config/clusters.example.json

@@ -121,6 +121,8 @@ What was reported is the claim: the alert name and the summary or description, o
 
 A truncated group adds the count the provider omitted. Those alerts are not retrieved.
 
+The receiver does not call the runbook executor. A later, separate command can match a runbook to the normalized incident. Matching does not run a step. See [Runbook execution](runbook-executor.md).
+
 ## Fixtures
 
 The files in [fixtures/webhooks](../fixtures/webhooks) are offline. A hostile marker, URL, and command-shaped label sit in fields the receiver must drop.

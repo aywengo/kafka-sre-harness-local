@@ -1,0 +1,10 @@
+{
+  "id": "grafana:abc123fingerprint:2026-12-21T08:00:00.000Z",
+  "source": "grafana",
+  "status": "firing",
+  "cluster": "demo",
+  "namespace": "kafka",
+  "playbook": "consumer-lag",
+  "text": "Consumer group orders-group lag is climbing",
+  "evidence": {}
+}

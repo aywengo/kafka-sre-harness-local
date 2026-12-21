@@ -83,11 +83,11 @@ test("each way a runbook can break the format is named", () => {
   one((t) => t.replace("kubectl --context CONTEXT -n NAMESPACE get pods -l strimzi.io/cluster=KAFKA", "kubectl --context CONTEXT get secret x -o yaml"), /not a read \(the gate says (block|deny|confirm)\)/);
 });
 
-test("the examples that ship are the four, each valid, each tied to a real line, and each usable as a loop's match", async () => {
+test("the examples that ship are the five, each valid, each tied to a real line, and each usable as a loop's match", async () => {
   const names = (await readdir(EXAMPLES)).sort();
-  assert.deepEqual(names, ["broker-disk-low.md", "broker-pod-not-ready.md", "cluster-unreadable.md", "connector-task-failed.md"]);
+  assert.deepEqual(names, ["broker-disk-low.md", "broker-pod-not-ready.md", "cluster-unreadable.md", "connector-task-failed.md", "consumer-lag.md"]);
   const runbooks = await loadRunbooks([{ dir: EXAMPLES, source: "example" }]);
-  assert.equal(runbooks.length, 4);
+  assert.equal(runbooks.length, 5);
   for (const runbook of runbooks) {
     assert.deepEqual(runbook.problems, [], `${runbook.name}: ${runbook.problems.join(" | ")}`);
     assert.ok(runbook.check.length >= 2, `${runbook.name} says how to check`);
@@ -123,7 +123,7 @@ test("a runbook of your own hides the example of the same name, and a broken one
   const runbooks = await loadRunbooks([{ dir: own, source: "own" }, { dir: EXAMPLES, source: "example" }]);
   const pod = runbooks.filter((r) => r.name === "broker-pod-not-ready");
   assert.deepEqual(pod.map((r) => [r.source, r.title]), [["own", "Our broker runbook"]], "one of that name, and it is yours");
-  assert.equal(runbooks.length, 5, "the other three examples, yours, and the broken one");
+  assert.equal(runbooks.length, 6, "the other four examples, yours, and the broken one");
   assert.ok(runbooks.find((r) => r.name === "broken").problems.length > 0);
   // A folder that is not there is just empty.
   assert.deepEqual(await loadRunbooks([{ dir: path.join(dir, "none"), source: "own" }]), []);
