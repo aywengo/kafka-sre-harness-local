@@ -4,8 +4,8 @@
   "port": 8788,
   "maxBodyBytes": 262144,
   "tls": {
-    "certFile": "",
-    "keyFile": ""
+    "certFile": "config/certs/webhook.pem",
+    "keyFile": "config/certs/webhook.key"
   },
   "integrations": [
     {

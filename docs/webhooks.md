@@ -16,7 +16,14 @@ Copy [the example](../config/webhooks.example.json):
 cp config/webhooks.example.json config/webhooks.json
 ```
 
-Set `enabled` to true. `host` is `127.0.0.1` or `::1`. `port` defaults to 8788. Port 4173 is refused, because that is the dashboard.
+The example includes Alertmanager, so the receiver is HTTPS. Create the certificate and key before you set `enabled` to true. The example already names `config/certs/webhook.pem` and `config/certs/webhook.key`. An enabled Alertmanager integration with either path empty does not listen.
+
+```bash
+mkdir -p config/certs
+openssl req -x509 -newkey rsa:2048 -keyout config/certs/webhook.key -out config/certs/webhook.pem -days 365 -nodes -subj /CN=localhost -addext subjectAltName=DNS:localhost,IP:127.0.0.1
+```
+
+Set `enabled` to true only after those two files exist. `host` is `127.0.0.1` or `::1`. `port` defaults to 8788. Port 4173 is refused, because that is the dashboard.
 
 Each integration names its secret with `secretEnv`. The example uses `GRAFANA_WEBHOOK_SECRET`, `PAGERDUTY_WEBHOOK_SECRET`, and `ALERTMANAGER_WEBHOOK_TOKEN`. The file stores the name, not the value. Export the values in the shell that starts the receiver. An enabled integration with an empty variable does not listen, and the message names the integration.
 
@@ -43,21 +50,23 @@ Point the contact point at:
 
 The example id is `grafana-orders`. Use the contact-point HMAC secret as `GRAFANA_WEBHOOK_SECRET`. Grafana signs the raw body with HMAC-SHA256 and sends the hex digest in `X-Grafana-Alerting-Signature`. Also send `X-Grafana-Alerting-Signature-Timestamp`, ten unix seconds. The signed bytes are the timestamp, a colon, and the raw body. The default allowed skew is 300 seconds (`maxSkewSeconds`, from 30 to 3600). A missing signature, a bad signature, or a stale timestamp is rejected before any cluster read.
 
-Each alert is handled on its own. `firing` starts one triage for that fingerprint and `startsAt`. `resolved` records provider status on the same occurrence and does not read the cluster again. A later firing of that same occurrence does not reopen it. A new `startsAt` is a new occurrence and can start another investigation.
+Each alert is handled on its own. `firing` starts one triage for that fingerprint and start instant. The instant is normalized to UTC with millisecond precision, so `Z`, `.000Z`, and `+00:00` for the same moment are one occurrence, and a fractional second that fits in milliseconds is kept. A value that is not a bounded RFC 3339 timestamp is refused before any cluster read. `resolved` records provider status on the same occurrence and does not read the cluster again. A later firing of that same occurrence does not reopen it. A different instant is a new occurrence and can start another investigation.
 
 ## PagerDuty
 
+PagerDuty's cloud cannot call loopback. A reverse proxy on a reachable host may forward only `/webhooks/` to `https://127.0.0.1:8788`. No other path is forwarded. Port 4173 stays closed.
+
 Point the subscription at:
 
-`https://127.0.0.1:8788/webhooks/pagerduty/<integration id>`
+`https://<reachable-host>/webhooks/pagerduty/<integration id>`
 
 The example id is `pagerduty-orders`. The secret is the subscription secret, used as UTF-8. PagerDuty sends `X-PagerDuty-Signature` as one or more comma-separated `v1=` HMAC-SHA256 hex digests of the raw body. Any one match is accepted, which is how a rotated secret still verifies. There is no timestamp check.
 
-`incident.triggered` starts triage. `incident.acknowledged`, `incident.unacknowledged`, and `incident.resolved` are recorded against `event.data.id`. They do not read the cluster. A triggered event that arrives after resolved does not reopen that incident. A new incident id can start another investigation. Any other `event_type` is ignored and changes nothing.
+`incident.triggered` starts triage when that event is the newest one and the report is not already written. `incident.acknowledged`, `incident.unacknowledged`, and `incident.resolved` are recorded against `event.data.id`. They do not read the cluster. The receiver keeps each event id and its `occurred_at`. An older event does not replace a newer status. A delayed trigger still writes a missing report and leaves the newer status unchanged. Resolved stays resolved. A new incident id can start another investigation. Any other `event_type` is ignored and changes nothing.
 
 ## Alertmanager
 
-Alertmanager is authenticated with HTTPS and a bearer token. Set `tls.certFile` and `tls.keyFile`. An enabled config that includes an Alertmanager integration and no certificate does not listen. A request that is not TLS is rejected even when the bearer is correct.
+Alertmanager is authenticated with HTTPS and a bearer token. Create the certificate in [Turn it on](#turn-it-on) before startup, and keep `tls.certFile` and `tls.keyFile` pointed at those files. An enabled config that includes an Alertmanager integration and an empty certificate path does not listen. A request that is not TLS is rejected even when the bearer is correct. When Alertmanager is not on this machine, use the same proxy and only the `/webhooks/` prefix.
 
 Point Alertmanager at:
 
@@ -81,7 +90,7 @@ receivers:
 
 The token is the value of `ALERTMANAGER_WEBHOOK_TOKEN`. It is one line, 1 to 256 characters, from `A-Z`, `a-z`, `0-9`, `.`, `_`, `~`, `+`, `/`, and `-`. The header is `Authorization: Bearer <token>`.
 
-The body is webhook version 4. Each alert uses its own status, so one group can mix firing and resolved. `truncatedAlerts` above zero is stored on each occurrence in that delivery and printed on the report. The omitted alerts are not fetched. A firing alert is triaged once per fingerprint and `startsAt`. Resolved only records provider status.
+The body is webhook version 4. Each alert uses its own status, so one group can mix firing and resolved. `truncatedAlerts` above zero is stored on each occurrence in that delivery and printed on the report. The omitted alerts are not fetched. A firing alert is triaged once per fingerprint and start instant, using the same UTC normalization as Grafana. Resolved only records provider status.
 
 ## Test delivery
 
@@ -92,6 +101,8 @@ node src/cli.mjs webhooks deliver --config config/webhooks.json --fixture fixtur
 node src/cli.mjs webhooks deliver --config config/webhooks.json --fixture fixtures/webhooks/pagerduty-triggered.json --integration pagerduty-orders
 node src/cli.mjs webhooks deliver --config config/webhooks.json --fixture fixtures/webhooks/alertmanager-firing.json --integration alertmanager-orders
 ```
+
+Verify all three. The first post of each fixture prints `200` and `"action":"investigated"`. Grafana and PagerDuty are signed. Alertmanager is HTTPS with the bearer. A second post of the same firing fixture does not triage again.
 
 A 200 response has one result per alert. `investigated` means a report was written. `duplicate` means that occurrence already had one. `recorded` means provider status was saved and the cluster was not read. `late` means the occurrence was already resolved and was not reopened. `rejected` means the alert did not map to one target. `verifiedRecovery` is false on every result.
 
@@ -105,13 +116,13 @@ node src/cli.mjs webhooks lookup --source alertmanager --id amfingerprint01
 
 `--source` is `grafana`, `pagerduty`, or `alertmanager`. For Grafana and Alertmanager, `--id` is the alert fingerprint. For PagerDuty it is the incident id. The output lists each occurrence, the cluster and namespace, the provider status, `verified recovery: no`, the report path, and whether the group was truncated. No match exits 1.
 
-The firing report is `outbox/webhooks/<20 hex characters>.md`. State is `.state/webhooks.json`. A retry, a repeated notification, or a process restart finds the same report and does not triage again. Lookup shows the latest provider status. The report file stays the snapshot from the firing triage, so a later resolved notification does not rewrite it.
+The firing report is `outbox/webhooks/<20 hex characters>.md`. State is `.state/webhooks.json`. The report is written to a temporary file and renamed into place, so a partial write is not a finished report. Each alert in a group is saved before the next alert runs. A retry, a repeated notification, or a process restart finds the finished report and does not triage again. If the report was renamed and the state write failed, the restart records that report and does not read the cluster again. Lookup shows the latest provider status. The report file stays the snapshot from the firing triage, so a later resolved notification does not rewrite it.
 
 ## HTTPS without exposing the dashboard
 
 The dashboard listens on `127.0.0.1:4173` and has no webhook route. Leave it there. The receiver binds `127.0.0.1:8788` (or another free loopback port) and refuses 4173.
 
-When the config includes Alertmanager, the receiver itself is HTTPS. A reverse proxy on this machine may forward only `/webhooks/` to `https://127.0.0.1:8788`, using the receiver certificate as the upstream CA and `localhost` as the server name. Do not publish port 4173, and do not send `/webhooks/` to the dashboard. Plain HTTP to the receiver fails Alertmanager authentication, because the check is the TLS socket and not only the bearer token.
+When the config includes Alertmanager, the receiver itself is HTTPS. Create the certificate before startup. A reverse proxy may route only `/webhooks/` to `https://127.0.0.1:8788`, using the receiver certificate as the upstream CA and `localhost` as the server name. It does not route `/`, and it does not route anything to port 4173. Do not publish port 4173, and do not send `/webhooks/` to the dashboard. Plain HTTP to the receiver fails Alertmanager authentication, because the check is the TLS socket and not only the bearer token.
 
 Grafana and PagerDuty use the same HTTPS port when a certificate is configured. Their check is still the HMAC.
 

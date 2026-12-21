@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
-import { access, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
+import { access, chmod, mkdir, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import http from "node:http";
 import https from "node:https";
 import { tmpdir } from "node:os";
@@ -164,10 +164,15 @@ test("the example receiver is off, and an enabled Alertmanager config refuses a 
   assert.equal(config.enabled, false);
   assert.equal(config.host, "127.0.0.1");
   assert.equal(config.port, 8788);
+  assert.equal(config.tls.certFile, "config/certs/webhook.pem");
+  assert.equal(config.tls.keyFile, "config/certs/webhook.key");
   assert.equal(config.integrations.map((item) => item.provider).join(","), "grafana,pagerduty,alertmanager");
   const enabled = structuredClone(config);
   enabled.enabled = true;
-  assert.throws(() => parseWebhookConfig(enabled), /Alertmanager authentication requires HTTPS/);
+  assert.equal(parseWebhookConfig(enabled).tls.certFile, "config/certs/webhook.pem");
+  const clear = structuredClone(enabled);
+  clear.tls = { certFile: "", keyFile: "" };
+  assert.throws(() => parseWebhookConfig(clear), /Alertmanager authentication requires HTTPS/);
   assert.throws(() => parseWebhookConfig({ ...enabled, port: 4173, tls: { certFile: "a.pem", keyFile: "a.key" } }), /4173/);
   assert.throws(() => parseWebhookConfig({ ...enabled, host: "0.0.0.0", tls: { certFile: "a.pem", keyFile: "a.key" } }), /127\.0\.0\.1/);
   assert.throws(() => parseWebhookConfig({
@@ -512,7 +517,12 @@ test("PagerDuty starts triage on trigger, records ack and resolve, and a new inc
   assert.equal(box.calls.length, 3);
 
   const unacked = Buffer.from(JSON.stringify({
-    event: { id: "EVTUNACK0001", event_type: "incident.unacknowledged", data: { id: "QDEMO123", title: "orders-group lag is climbing", service: { id: "PDEMO1" } } },
+    event: {
+      id: "EVTUNACK0001",
+      event_type: "incident.unacknowledged",
+      occurred_at: "2026-12-21T08:40:00.000Z",
+      data: { id: "QDEMO123", title: "orders-group lag is climbing", service: { id: "PDEMO1" } },
+    },
   }));
   const unack = await deliver(box.runtime, "pagerduty", "pagerduty-orders", unacked, pagerDutyHeaders(unacked));
   assert.equal(unack.body.results[0].action, "late");
@@ -772,4 +782,397 @@ test("lookup of an empty store exits 1, and help lines stay on the command", asy
   assert.match(help.stdout, /^  webhooks serve /m);
   assert.match(help.stdout, /^  webhooks lookup --source <grafana\|pagerduty\|alertmanager>/m);
   assert.match(help.stdout, /^  webhooks deliver /m);
+});
+
+function groupBody(alerts) {
+  return Buffer.from(JSON.stringify({ alerts, truncatedAlerts: 0 }));
+}
+
+function oneAlert({ status = "firing", startsAt, fingerprint, summary = "orders-group lag is climbing" }) {
+  return {
+    status,
+    labels: { alertname: "KafkaConsumerLag", service: "orders" },
+    annotations: { summary },
+    startsAt,
+    fingerprint,
+  };
+}
+
+function pagerDutyEvent({ id, type, at, incident = "QORDER123" }) {
+  return Buffer.from(JSON.stringify({
+    event: {
+      id,
+      event_type: type,
+      occurred_at: at,
+      data: {
+        id: incident,
+        title: "orders-group lag is climbing",
+        service: { id: "PDEMO1" },
+      },
+    },
+  }));
+}
+
+function scopedClusters() {
+  return {
+    environments: [
+      {
+        name: "demo",
+        trust: "read-only",
+        kubeContext: "kind-strimzi",
+        namespace: "kafka",
+        kafka: "demo",
+        kafkaConnect: [
+          { name: "orders-connect", namespace: "other" },
+          { name: "mixed-connect", namespace: "mixed" },
+        ],
+        connect: { command: "tunnel-stub", args: ["--up"] },
+        monitoring: { project: "demo-project", cluster: "demo" },
+      },
+      { name: "lab", trust: "read-only", kubeContext: "kind-lab", namespace: "kafka", kafka: "lab" },
+    ],
+  };
+}
+
+function armFailedProbe(box) {
+  box.calls.length = 0;
+  box.fetches.length = 0;
+  box.runtime.execImpl = async (command, args = []) => {
+    const list = Array.isArray(args) ? args : [];
+    box.calls.push([command, ...list]);
+    if (command === "tunnel-stub") return { stdout: "tunneled", stderr: "" };
+    if (command === "gcloud") throw new Error("token requested");
+    if (command !== "kubectl") throw new Error(`unexpected ${command}`);
+    if (list.includes("--raw")) throw new Error("probe failed");
+    if (list.includes("pods")) return { stdout: JSON.stringify(PODS) };
+    if (list.includes("events")) return { stdout: JSON.stringify({ items: [] }) };
+    if (list.includes("kafkaconnect") || list.includes("kafkaconnector")) return { stdout: JSON.stringify({ items: [] }) };
+    if (list.includes("kafka")) return { stdout: JSON.stringify(KAFKA) };
+    throw new Error(`unexpected kubectl ${list.join(" ")}`);
+  };
+  box.runtime.fetchImpl = async (url) => {
+    box.fetches.push(String(url));
+    throw new Error("token or url requested");
+  };
+}
+
+function assertInNamespace(calls, namespace) {
+  assert.equal(calls.length > 0, true);
+  for (const call of calls) {
+    assert.equal(call[0], "kubectl", call.join(" "));
+    assert.equal(call.includes("tunnel-stub"), false);
+    assert.equal(call.includes("--raw"), false);
+    assert.equal(call[call.indexOf("--context") + 1], "kind-strimzi");
+    assert.equal(call[call.indexOf("-n") + 1], namespace, call.join(" "));
+  }
+}
+
+test("the setup docs name the certificate, the reachable PagerDuty URL, and the three sample deliveries", async () => {
+  const docs = await readFile(path.join(root, "docs", "webhooks.md"), "utf8");
+  assert.match(docs, /openssl req -x509/);
+  assert.match(docs, /config\/certs\/webhook\.pem/);
+  assert.match(docs, /https:\/\/<reachable-host>\/webhooks\/pagerduty\/<integration id>/);
+  assert.match(docs, /forward only `\/webhooks\/`/);
+  assert.match(docs, /fixtures\/webhooks\/grafana-firing\.json/);
+  assert.match(docs, /fixtures\/webhooks\/pagerduty-triggered\.json/);
+  assert.match(docs, /fixtures\/webhooks\/alertmanager-firing\.json/);
+  assert.match(docs, /Verify all three/);
+});
+
+test("triage stays in the mapped namespace when Connect, monitoring, and a failed probe are configured", async () => {
+  const config = await exampleConfig();
+  const clusters = scopedClusters();
+  const box = await harness({ config, clusterConfig: clusters });
+  armFailedProbe(box);
+  const body = await fixture("grafana-firing.json");
+  const result = await deliver(box.runtime, "grafana", "grafana-orders", body, grafanaHeaders(body));
+  assert.equal(result.status, 200);
+  assert.equal(result.body.results[0].action, "investigated");
+  assert.equal(box.seen[0].incident.namespace, "kafka");
+  assertInNamespace(box.calls, "kafka");
+  assert.equal(box.calls.some((call) => call.includes("kafkaconnect") || call.includes("kafkaconnector")), false);
+  assert.equal(box.calls.some((call) => call[0] === "tunnel-stub" || call[0] === "gcloud"), false);
+  assert.equal(box.fetches.length, 0);
+  assert.equal(box.calls.length, 3);
+
+  const connectRule = structuredClone(config);
+  connectRule.integrations[0].rules = [{ labels: { service: "orders" }, cluster: "demo", namespace: "other" }];
+  const connectBox = await harness({ config: connectRule, clusterConfig: clusters });
+  armFailedProbe(connectBox);
+  const connectResult = await deliver(connectBox.runtime, "grafana", "grafana-orders", body, grafanaHeaders(body));
+  assert.equal(connectResult.body.results[0].action, "investigated");
+  assert.equal(connectBox.seen[0].incident.namespace, "other");
+  assertInNamespace(connectBox.calls, "other");
+  assert.equal(connectBox.calls.some((call) => call.includes("kafkaconnect")), true);
+  assert.equal(connectBox.calls.some((call) => call.includes("kafkaconnector")), true);
+  assert.equal(connectBox.calls.some((call) => call.includes("mixed") || call.includes("kafka") && call[call.indexOf("-n") + 1] !== "other"), false);
+  assert.equal(connectBox.fetches.length, 0);
+  assert.equal(connectBox.calls.some((call) => call[0] === "tunnel-stub" || call[0] === "gcloud"), false);
+});
+
+test("equivalent Grafana and Alertmanager instants are one occurrence, and invalid timestamps are not read", async () => {
+  const config = await exampleConfig();
+  const badValues = [
+    "2026-12-21T08:00:00.000Z\n",
+    `${" ".repeat(80)}2026-12-21T08:00:00.000Z`,
+    `2026-12-21T08:00:00.000Z${" ".repeat(80)}`,
+    "2026-12-21 08:00:00Z",
+    "2026-12-21T08:00:00",
+    "2026-02-31T00:00:00Z",
+    "2026-12-21T08:00:00.123456Z",
+    "not-a-timestamp",
+  ];
+  for (const provider of ["grafana", "alertmanager"]) {
+    const id = provider === "grafana" ? "grafana-orders" : "alertmanager-orders";
+    const box = await harness({ config });
+    const send = (runtime, startsAt, status = "firing", fingerprint = "timeprint0001") => {
+      const body = groupBody([oneAlert({ status, startsAt, fingerprint })]);
+      return deliver(runtime, provider, id, body, provider === "grafana" ? grafanaHeaders(body) : bearerHeaders(), provider === "alertmanager" ? { encrypted: true } : {});
+    };
+    for (const startsAt of badValues) {
+      const refused = await send(box.runtime, startsAt, "firing", "badprint0001");
+      assert.equal(refused.status, 400, `${provider} ${JSON.stringify(startsAt)}`);
+      assert.equal(refused.body.reason, "malformed");
+    }
+    assert.equal(box.calls.length, 0, provider);
+    assert.equal(box.fetches.length, 0, provider);
+    await assert.rejects(() => access(box.runtime.stateFile), (error) => error.code === "ENOENT");
+
+    const first = await send(box.runtime, "2026-12-21T08:00:00Z");
+    assert.equal(first.status, 200);
+    assert.equal(first.body.results[0].action, "investigated");
+    assert.match(first.body.results[0].occurrenceId, /2026-12-21T08:00:00\.000Z$/);
+    assert.equal((await send(box.runtime, "2026-12-21T08:00:00.000Z")).body.results[0].action, "duplicate");
+    assert.equal((await send(box.runtime, "2026-12-21T08:00:00.000+00:00")).body.results[0].action, "duplicate");
+    const resolved = await send(box.runtime, "2026-12-21T09:00:00+01:00", "resolved");
+    assert.equal(resolved.body.results[0].action, "recorded");
+    assert.equal(resolved.body.results[0].providerStatus, "resolved");
+    const late = await send(box.runtime, "2026-12-21T08:00:00Z");
+    assert.equal(late.body.results[0].action, "late");
+    assert.equal(late.body.results[0].providerStatus, "resolved");
+    assert.equal(box.calls.length, 3, provider);
+    assert.equal((await reportsOf(box.runtime.outbox)).length, 1);
+    const stateText = await readFile(box.runtime.stateFile, "utf8");
+    assert.equal(stateText.includes("+00:00"), false);
+    assert.equal(stateText.includes("+01:00"), false);
+    assert.equal(stateText.includes("\n\ninjected"), false);
+
+    const restarted = await harness({
+      config,
+      dir: box.dir,
+      stateFile: box.runtime.stateFile,
+      outbox: box.runtime.outbox,
+    });
+    const afterRestart = await send(restarted.runtime, "2026-12-21T08:00:00.000+00:00");
+    assert.equal(afterRestart.body.results[0].action, "late");
+    assert.equal(afterRestart.body.results[0].providerStatus, "resolved");
+    assert.equal(restarted.calls.length, 0);
+    const distinct = await send(restarted.runtime, "2026-12-21T08:00:01.000Z", "firing", "timeprint0001");
+    assert.equal(distinct.body.results[0].action, "investigated");
+    assert.equal(restarted.calls.length, 3);
+    assert.equal((await lookupOccurrences(restarted.runtime.stateFile, provider, "timeprint0001")).length, 2);
+
+    const precise = await send(restarted.runtime, "2026-12-21T08:00:00.123Z", "firing", "fracprint0001");
+    assert.equal(precise.body.results[0].action, "investigated");
+    assert.match(precise.body.results[0].occurrenceId, /2026-12-21T08:00:00\.123Z$/);
+    const sameFraction = await send(restarted.runtime, "2026-12-21T08:00:00.123+00:00", "firing", "fracprint0001");
+    assert.equal(sameFraction.body.results[0].action, "duplicate");
+    assert.equal((await lookupOccurrences(restarted.runtime.stateFile, provider, "fracprint0001")).length, 1);
+    assert.equal(restarted.fetches.length, 0);
+  }
+});
+
+test("PagerDuty does not let an older event replace a newer status", async () => {
+  const config = await exampleConfig();
+  const box = await harness({ config });
+  const ackBody = pagerDutyEvent({ id: "EVTACKORDER1", type: "incident.acknowledged", at: "2026-12-21T08:10:00.000Z" });
+  const ack = await deliver(box.runtime, "pagerduty", "pagerduty-orders", ackBody, pagerDutyHeaders(ackBody));
+  assert.equal(ack.body.results[0].action, "recorded");
+  assert.equal(ack.body.results[0].providerStatus, "acknowledged");
+  assert.equal(box.calls.length, 0);
+  const triggerBody = pagerDutyEvent({ id: "EVTTRIGORDR1", type: "incident.triggered", at: "2026-12-21T08:00:00.000Z" });
+  const trigger = await deliver(box.runtime, "pagerduty", "pagerduty-orders", triggerBody, pagerDutyHeaders(triggerBody));
+  assert.equal(trigger.body.results[0].action, "investigated");
+  assert.equal(trigger.body.results[0].providerStatus, "acknowledged");
+  assert.equal(box.calls.length, 3);
+  assert.equal((await reportsOf(box.runtime.outbox)).length, 1);
+
+  const restarted = await harness({ config, dir: box.dir, stateFile: box.runtime.stateFile, outbox: box.runtime.outbox });
+  const replayTrigger = await deliver(restarted.runtime, "pagerduty", "pagerduty-orders", triggerBody, pagerDutyHeaders(triggerBody));
+  assert.equal(replayTrigger.body.results[0].action, "duplicate");
+  assert.equal(replayTrigger.body.results[0].providerStatus, "acknowledged");
+  assert.equal(restarted.calls.length, 0);
+
+  const second = pagerDutyEvent({ id: "EVTTRIGORDR2", type: "incident.triggered", at: "2026-12-21T08:00:00.000Z", incident: "QORDER456" });
+  const opened = await deliver(restarted.runtime, "pagerduty", "pagerduty-orders", second, pagerDutyHeaders(second));
+  assert.equal(opened.body.results[0].providerStatus, "firing");
+  const unackBody = pagerDutyEvent({ id: "EVTUNACKORDR", type: "incident.unacknowledged", at: "2026-12-21T08:20:00.000Z", incident: "QORDER456" });
+  const unack = await deliver(restarted.runtime, "pagerduty", "pagerduty-orders", unackBody, pagerDutyHeaders(unackBody));
+  assert.equal(unack.body.results[0].providerStatus, "unacknowledged");
+  const oldAckBody = pagerDutyEvent({ id: "EVTACKOLDER1", type: "incident.acknowledged", at: "2026-12-21T08:10:00.000Z", incident: "QORDER456" });
+  const oldAck = await deliver(restarted.runtime, "pagerduty", "pagerduty-orders", oldAckBody, pagerDutyHeaders(oldAckBody));
+  assert.equal(oldAck.body.results[0].providerStatus, "unacknowledged");
+  assert.equal(restarted.calls.length, 3);
+
+  const again = await harness({ config, dir: box.dir, stateFile: restarted.runtime.stateFile, outbox: box.runtime.outbox });
+  const replayAck = await deliver(again.runtime, "pagerduty", "pagerduty-orders", oldAckBody, pagerDutyHeaders(oldAckBody));
+  assert.equal(replayAck.body.results[0].action, "duplicate");
+  assert.equal(replayAck.body.results[0].providerStatus, "unacknowledged");
+  const resolveBody = pagerDutyEvent({ id: "EVTRESOLVORD", type: "incident.resolved", at: "2026-12-21T08:30:00.000Z" });
+  const resolved = await deliver(again.runtime, "pagerduty", "pagerduty-orders", resolveBody, pagerDutyHeaders(resolveBody));
+  assert.equal(resolved.body.results[0].providerStatus, "resolved");
+  const newerBody = pagerDutyEvent({ id: "EVTTRIGAFTER", type: "incident.triggered", at: "2026-12-21T09:30:00.000Z" });
+  const newer = await deliver(again.runtime, "pagerduty", "pagerduty-orders", newerBody, pagerDutyHeaders(newerBody));
+  assert.equal(newer.body.results[0].action, "late");
+  assert.equal(newer.body.results[0].providerStatus, "resolved");
+  assert.equal(again.calls.length, 0);
+});
+
+test("prototype PagerDuty event types do not record, and array state is refused", async () => {
+  const config = await exampleConfig();
+  const box = await harness({ config });
+  const opened = await fixture("pagerduty-triggered.json");
+  const first = await deliver(box.runtime, "pagerduty", "pagerduty-orders", opened, pagerDutyHeaders(opened));
+  assert.equal(first.body.results[0].providerStatus, "firing");
+  for (const eventType of ["__proto__", "constructor", "toString", "valueOf"]) {
+    const body = Buffer.from(JSON.stringify({
+      event: {
+        id: "EVTPROTO01",
+        event_type: eventType,
+        occurred_at: "2026-12-21T08:05:00.000Z",
+        data: { id: "QDEMO123", title: "orders-group lag is climbing", service: { id: "PDEMO1" } },
+      },
+    }));
+    const result = await deliver(box.runtime, "pagerduty", "pagerduty-orders", body, pagerDutyHeaders(body));
+    assert.equal(result.status, 200, eventType);
+    assert.equal(result.body.results[0].action, "ignored", eventType);
+  }
+  assert.equal(box.calls.length, 3);
+  assert.equal(box.fetches.length, 0);
+  const saved = JSON.parse(await readFile(box.runtime.stateFile, "utf8"));
+  const rows = Object.values(saved.occurrences);
+  assert.equal(rows.length, 1);
+  assert.equal(rows[0].providerStatus, "firing");
+  for (const banned of ["__proto__", "constructor", "toString", "valueOf"]) {
+    assert.equal(Object.hasOwn(saved.occurrences, banned), false, banned);
+  }
+
+  const arrayState = path.join(box.dir, "array-state.json");
+  await writeFile(arrayState, JSON.stringify({ version: 1, occurrences: [] }), "utf8");
+  const arrayBox = await harness({ config, dir: box.dir, stateFile: arrayState, outbox: path.join(box.dir, "array-outbox") });
+  const refused = await deliver(arrayBox.runtime, "pagerduty", "pagerduty-orders", opened, pagerDutyHeaders(opened));
+  assert.equal(refused.status, 500);
+  assert.equal(refused.body.reason, "internal");
+  assert.equal(JSON.stringify(refused.body).includes("could not be read"), false);
+  assert.equal(arrayBox.calls.length, 0);
+
+  const nested = path.join(box.dir, "nested-array.json");
+  await writeFile(nested, JSON.stringify({ version: 1, occurrences: { bad: [] } }), "utf8");
+  const nestedBox = await harness({ config, dir: box.dir, stateFile: nested, outbox: path.join(box.dir, "nested-outbox") });
+  const firing = await fixture("grafana-firing.json");
+  const nestedResult = await deliver(nestedBox.runtime, "grafana", "grafana-orders", firing, grafanaHeaders(firing));
+  assert.equal(nestedResult.status, 500);
+  assert.equal(nestedBox.calls.length, 0);
+});
+
+test("a partial report is rewritten, and a finished report survives a failed state write", async () => {
+  const config = await exampleConfig();
+  const box = await harness({ config });
+  const body = await fixture("grafana-firing.json");
+  const headers = grafanaHeaders(body);
+  const first = await deliver(box.runtime, "grafana", "grafana-orders", body, headers);
+  assert.equal(first.body.results[0].action, "investigated");
+  const reportFile = path.join(box.runtime.outbox, "webhooks", (await reportsOf(box.runtime.outbox))[0]);
+  await writeFile(reportFile, "PARTIAL", "utf8");
+  const repaired = await deliver(box.runtime, "grafana", "grafana-orders", body, headers);
+  assert.equal(repaired.body.results[0].action, "investigated");
+  assert.equal(box.calls.length, 6);
+  const repairedText = await readFile(reportFile, "utf8");
+  assert.equal(repairedText.includes("PARTIAL"), false);
+  assert.match(repairedText, /## Observed/);
+  assert.match(repairedText, /<!-- webhook-report-complete -->/);
+  const names = await readdir(path.join(box.runtime.outbox, "webhooks"));
+  assert.equal(names.some((name) => name.endsWith(".tmp")), false);
+
+  const fresh = groupBody([oneAlert({ startsAt: "2026-12-21T12:00:00.000Z", fingerprint: "freshprint01" })]);
+  const freshHeaders = grafanaHeaders(fresh);
+  const stateDir = path.join(box.dir, "locked-state");
+  await mkdir(stateDir);
+  const goodState = box.runtime.stateFile;
+  box.runtime.stateFile = path.join(stateDir, "webhooks.json");
+  await chmod(stateDir, 0o555);
+  let failed;
+  try {
+    failed = await deliver(box.runtime, "grafana", "grafana-orders", fresh, freshHeaders);
+  } finally {
+    await chmod(stateDir, 0o755);
+  }
+  assert.equal(failed.status, 500);
+  assert.equal(failed.body.reason, "internal");
+  assert.equal(box.calls.length, 9);
+  const replay = await deliver(box.runtime, "grafana", "grafana-orders", fresh, freshHeaders);
+  assert.equal(replay.body.results[0].action, "duplicate");
+  assert.equal(replay.body.results[0].providerStatus, "firing");
+  assert.equal(box.calls.length, 9);
+  const reconciled = JSON.parse(await readFile(box.runtime.stateFile, "utf8"));
+  assert.equal(Object.values(reconciled.occurrences).length, 1);
+  assert.equal(Object.values(reconciled.occurrences)[0].providerStatus, "firing");
+  const original = JSON.parse(await readFile(goodState, "utf8"));
+  assert.equal(Object.values(original.occurrences).some((row) => row.providerStatus === "firing"), true);
+  assert.equal(box.fetches.length, 0);
+});
+
+test("a later alert failure keeps the earlier resolution across restart", async () => {
+  const config = await exampleConfig();
+  const box = await harness({ config });
+  const firing = await fixture("grafana-firing.json");
+  const opened = await deliver(box.runtime, "grafana", "grafana-orders", firing, grafanaHeaders(firing));
+  assert.equal(opened.body.results[0].action, "investigated");
+  box.runtime.triage = async () => {
+    throw new Error("stopped");
+  };
+  const mixed = groupBody([
+    oneAlert({ status: "resolved", startsAt: "2026-12-21T08:00:00.000Z", fingerprint: "abc123fingerprint" }),
+    oneAlert({ status: "firing", startsAt: "2026-12-21T11:00:00.000Z", fingerprint: "secondprint01", summary: "a second lag" }),
+  ]);
+  const failed = await deliver(box.runtime, "grafana", "grafana-orders", mixed, grafanaHeaders(mixed));
+  assert.equal(failed.status, 500);
+  assert.equal(failed.body.reason, "internal");
+  const during = JSON.parse(await readFile(box.runtime.stateFile, "utf8"));
+  const duringRows = Object.values(during.occurrences);
+  assert.equal(duringRows.length, 1);
+  assert.equal(duringRows[0].providerStatus, "resolved");
+  assert.equal(duringRows[0].lookupId, "abc123fingerprint");
+  assert.equal(box.calls.length, 3);
+
+  const restarted = await harness({ config, dir: box.dir, stateFile: box.runtime.stateFile, outbox: box.runtime.outbox });
+  const replay = await deliver(restarted.runtime, "grafana", "grafana-orders", mixed, grafanaHeaders(mixed));
+  assert.equal(replay.status, 200);
+  assert.equal(replay.body.results[0].action, "duplicate");
+  assert.equal(replay.body.results[0].providerStatus, "resolved");
+  assert.equal(replay.body.results[1].action, "investigated");
+  assert.equal(replay.body.results[1].providerStatus, "firing");
+  assert.equal(restarted.calls.length, 3);
+  const after = await lookupOccurrences(restarted.runtime.stateFile, "grafana", "abc123fingerprint");
+  assert.equal(after.length, 1);
+  assert.equal(after[0].providerStatus, "resolved");
+  assert.equal((await lookupOccurrences(restarted.runtime.stateFile, "grafana", "secondprint01")).length, 1);
+});
+
+test("the three sample deliveries authenticate and investigate once", async () => {
+  const config = await exampleConfig();
+  const box = await harness({ config });
+  const grafana = await fixture("grafana-firing.json");
+  const pager = await fixture("pagerduty-triggered.json");
+  const alertmanager = await fixture("alertmanager-firing.json");
+  const first = await deliver(box.runtime, "grafana", "grafana-orders", grafana, grafanaHeaders(grafana));
+  const second = await deliver(box.runtime, "pagerduty", "pagerduty-orders", pager, pagerDutyHeaders(pager));
+  const third = await deliver(box.runtime, "alertmanager", "alertmanager-orders", alertmanager, bearerHeaders(), { encrypted: true });
+  assert.equal(first.status, 200);
+  assert.equal(second.status, 200);
+  assert.equal(third.status, 200);
+  assert.deepEqual([first, second, third].map((result) => result.body.results[0].action), ["investigated", "investigated", "investigated"]);
+  assert.equal(box.calls.length, 9);
+  assert.equal((await reportsOf(box.runtime.outbox)).length, 3);
+  assert.equal(box.fetches.length, 0);
 });

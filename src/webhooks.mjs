@@ -30,12 +30,12 @@ const FINGERPRINT = /^[A-Za-z0-9]{8,128}$/;
 const PD_EVENT_ID = /^[A-Za-z0-9]{1,64}$/;
 const TIMESTAMP = /^[0-9]{10}$/;
 const PROVIDERS = new Set(["grafana", "pagerduty", "alertmanager"]);
-const PD_KIND = {
-  "incident.triggered": "firing",
-  "incident.acknowledged": "acknowledged",
-  "incident.unacknowledged": "unacknowledged",
-  "incident.resolved": "resolved",
-};
+// A plain object would treat __proto__, constructor, and toString as kinds.
+const PD_KIND = Object.create(null);
+PD_KIND["incident.triggered"] = "firing";
+PD_KIND["incident.acknowledged"] = "acknowledged";
+PD_KIND["incident.unacknowledged"] = "unacknowledged";
+PD_KIND["incident.resolved"] = "resolved";
 
 const OFF_MISSING = "Webhook receiver is off. No webhook config file was found. Copy config/webhooks.example.json and set enabled to true.\n";
 const OFF_DISABLED = "Webhook receiver is off. Set enabled to true in the webhook config to listen.\n";
@@ -369,16 +369,34 @@ function remember(record, id) {
   record.notifications = list.slice(-32);
 }
 
+function emptyOccurrences() {
+  return Object.create(null);
+}
+
+function emptyState() {
+  return { version: 1, occurrences: emptyOccurrences() };
+}
+
+function stateRecord(value) {
+  return Boolean(value) && typeof value === "object" && !Array.isArray(value);
+}
+
 async function readState(file) {
   try {
     const text = await readFile(file, "utf8");
     const parsed = JSON.parse(text);
-    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed) || !parsed.occurrences || typeof parsed.occurrences !== "object") {
+    if (!stateRecord(parsed) || !stateRecord(parsed.occurrences)) {
       throw new Error("Webhook state could not be read.");
     }
-    return { version: 1, occurrences: parsed.occurrences };
+    const occurrences = emptyOccurrences();
+    for (const key of Object.keys(parsed.occurrences)) {
+      const value = parsed.occurrences[key];
+      if (!stateRecord(value)) throw new Error("Webhook state could not be read.");
+      occurrences[key] = value;
+    }
+    return { version: 1, occurrences };
   } catch (error) {
-    if (error.code === "ENOENT") return { version: 1, occurrences: {} };
+    if (error.code === "ENOENT") return emptyState();
     if (error.message === "Webhook state could not be read.") throw error;
     throw new Error("Webhook state could not be read.");
   }
@@ -402,6 +420,26 @@ function baseName(file) {
   return file ? path.basename(file) : "";
 }
 
+let reportSerial = 0;
+
+async function publishReport(file, markdown) {
+  await mkdir(path.dirname(file), { recursive: true });
+  const temp = `${file}.${process.pid}.${reportSerial += 1}.tmp`;
+  const body = `${markdown.endsWith("\n") ? markdown : `${markdown}\n`}<!-- webhook-report-complete -->\n`;
+  await writeFile(temp, body, { encoding: "utf8", flag: "wx" });
+  await rename(temp, file);
+}
+
+async function reportComplete(file) {
+  try {
+    const text = await readFile(file, "utf8");
+    return text.includes("\n## Not checked\n") && text.endsWith("<!-- webhook-report-complete -->\n");
+  } catch (error) {
+    if (error.code === "ENOENT") return false;
+    throw error;
+  }
+}
+
 async function investigate(incident, runtime, file, truncated) {
   const run = runtime.triage || triage;
   const report = await run(incident, {
@@ -409,6 +447,7 @@ async function investigate(incident, runtime, file, truncated) {
     noLlm: true,
     probeRegistry: false,
     cite: false,
+    mappedOnly: true,
     now: runtime.now(),
     execImpl: runtime.execImpl,
     fetchImpl: runtime.fetchImpl,
@@ -425,12 +464,7 @@ async function investigate(incident, runtime, file, truncated) {
     if (!report.gaps.includes(truncatedGap)) report.gaps.push(truncatedGap);
   }
   report.markdown = renderReport(report);
-  await mkdir(path.dirname(file), { recursive: true });
-  try {
-    await writeFile(file, report.markdown, { encoding: "utf8", flag: "wx" });
-  } catch (error) {
-    if (error.code !== "EEXIST") throw error;
-  }
+  await publishReport(file, report.markdown);
   return file;
 }
 
@@ -444,6 +478,28 @@ function publicAlertResult(result) {
   return out;
 }
 
+function eventAlreadySeen(record, alert) {
+  return Boolean(alert.eventId) && Array.isArray(record?.eventIds) && record.eventIds.includes(alert.eventId);
+}
+
+function mayApplyStatus(record, alert) {
+  if (!record || record.providerStatus === "resolved") return false;
+  if (eventAlreadySeen(record, alert)) return false;
+  if (alert.occurredAt && record.lastEventAt && alert.occurredAt <= record.lastEventAt && record.providerStatus) return false;
+  return true;
+}
+
+function noteEvent(record, alert) {
+  if (alert.eventId) {
+    const ids = Array.isArray(record.eventIds) ? record.eventIds.filter((id) => typeof id === "string") : [];
+    if (!ids.includes(alert.eventId)) ids.push(alert.eventId);
+    record.eventIds = ids.slice(-64);
+  }
+  if (alert.occurredAt && (!record.lastEventAt || alert.occurredAt > record.lastEventAt)) {
+    record.lastEventAt = alert.occurredAt;
+  }
+}
+
 async function applyAlert(state, runtime, integration, alert, truncated) {
   const mapped = matchTarget(integration, alert);
   if (!mapped.ok) return { action: "rejected", reason: mapped.reason, truncated: truncated > 0 };
@@ -451,77 +507,20 @@ async function applyAlert(state, runtime, integration, alert, truncated) {
   if (!target.ok) return { action: "rejected", reason: target.reason, truncated: truncated > 0 };
   const key = occurrenceKey(integration.provider, integration.id, alert.occurrenceId, target.environment.name, target.namespace);
   const note = notificationId([integration.provider, integration.id, alert.occurrenceId, alert.kind, alert.noticeId]);
-  const existing = state.occurrences[key];
+  const prior = state.occurrences[key];
   const file = reportPath(runtime.outbox, key);
-  const truncatedFlag = truncated > 0 || existing?.truncated === true;
-
-  if (alert.kind === "firing") {
-    if (existing?.providerStatus === "resolved") {
-      existing.lateEvents = (existing.lateEvents || 0) + 1;
-      existing.truncated = truncatedFlag;
-      existing.updatedAt = runtime.now().toISOString();
-      existing.verifiedRecovery = false;
-      remember(existing, note);
-      return {
-        action: "late",
-        reason: "A resolved occurrence was not reopened.",
-        providerStatus: "resolved",
-        report: baseName(existing.reportFile),
-        occurrenceId: alert.occurrenceId,
-        truncated: truncatedFlag,
-      };
-    }
-    if (existing?.reportFile) {
-      existing.truncated = truncatedFlag;
-      existing.updatedAt = runtime.now().toISOString();
-      existing.verifiedRecovery = false;
-      remember(existing, note);
-      return {
-        action: "duplicate",
-        providerStatus: existing.providerStatus,
-        report: baseName(existing.reportFile),
-        occurrenceId: alert.occurrenceId,
-        truncated: truncatedFlag,
-      };
-    }
-    let already = false;
-    try {
-      await stat(file);
-      already = true;
-    } catch (error) {
-      if (error.code !== "ENOENT") throw error;
-    }
-    if (!already) {
-      const incident = incidentFor(integration.provider, integration, target, alert, truncated);
-      await investigate(incident, runtime, file, truncated > 0);
-    }
-    const record = existing ?? {
-      provider: integration.provider,
-      integrationId: integration.id,
-      occurrenceId: alert.occurrenceId,
-      lookupId: alert.lookupId,
-      cluster: target.environment.name,
-      namespace: target.namespace,
-      createdAt: runtime.now().toISOString(),
-      notifications: [],
-    };
-    record.providerStatus = "firing";
-    record.verifiedRecovery = false;
-    record.reportFile = file;
-    record.truncated = truncatedFlag;
-    record.updatedAt = runtime.now().toISOString();
-    remember(record, note);
-    state.occurrences[key] = record;
-    return {
-      action: already ? "duplicate" : "investigated",
-      providerStatus: "firing",
-      report: baseName(file),
-      occurrenceId: alert.occurrenceId,
-      truncated: truncatedFlag,
-    };
+  const truncatedFlag = truncated > 0 || prior?.truncated === true;
+  const seen = eventAlreadySeen(prior, alert);
+  const previousStatus = prior?.providerStatus || "";
+  const completeBefore = alert.kind === "firing" ? await reportComplete(file) : false;
+  // A finished report is not written again, and a firing event does not move
+  // provider status backwards. A missing report is still published.
+  const keepStatus = Boolean(prior) && (!mayApplyStatus(prior, alert) || (alert.kind === "firing" && completeBefore));
+  if (alert.kind === "firing" && !completeBefore) {
+    const incident = incidentFor(integration.provider, integration, target, alert, truncated);
+    await investigate(incident, runtime, file, truncated > 0);
   }
-
-  const record = existing ?? {
+  const record = prior ?? {
     provider: integration.provider,
     integrationId: integration.id,
     occurrenceId: alert.occurrenceId,
@@ -531,38 +530,37 @@ async function applyAlert(state, runtime, integration, alert, truncated) {
     createdAt: runtime.now().toISOString(),
     notifications: [],
     reportFile: "",
+    verifiedRecovery: false,
   };
-  if (record.providerStatus === "resolved") {
+  if (alert.kind === "firing") record.reportFile = file;
+  if (!keepStatus) {
+    record.providerStatus = alert.kind;
+    if (alert.kind === "resolved") record.resolvedAt = runtime.now().toISOString();
+    if (alert.kind === "acknowledged") record.acknowledgedAt = runtime.now().toISOString();
+  } else if (prior?.providerStatus === "resolved") {
     record.lateEvents = (record.lateEvents || 0) + 1;
-    record.truncated = truncatedFlag;
-    record.updatedAt = runtime.now().toISOString();
-    record.verifiedRecovery = false;
-    remember(record, note);
-    state.occurrences[key] = record;
-    return {
-      action: alert.kind === "resolved" ? "duplicate" : "late",
-      reason: alert.kind === "resolved" ? "" : "A resolved occurrence was not reopened.",
-      providerStatus: "resolved",
-      report: baseName(record.reportFile),
-      occurrenceId: alert.occurrenceId,
-      truncated: truncatedFlag,
-    };
   }
-  record.providerStatus = alert.kind === "resolved" ? "resolved" : alert.kind;
-  if (alert.kind === "resolved") record.resolvedAt = runtime.now().toISOString();
-  if (alert.kind === "acknowledged") record.acknowledgedAt = runtime.now().toISOString();
   record.verifiedRecovery = false;
   record.truncated = truncatedFlag;
   record.updatedAt = runtime.now().toISOString();
+  noteEvent(record, alert);
   remember(record, note);
   state.occurrences[key] = record;
-  return {
-    action: "recorded",
+  const wrote = alert.kind === "firing" && !completeBefore;
+  let action;
+  if (wrote) action = "investigated";
+  else if (previousStatus === "resolved" && alert.kind !== "resolved") action = "late";
+  else if (previousStatus === "resolved" || alert.kind === "firing" || seen) action = "duplicate";
+  else action = "recorded";
+  const result = {
+    action,
     providerStatus: record.providerStatus,
     report: baseName(record.reportFile),
     occurrenceId: alert.occurrenceId,
     truncated: truncatedFlag,
   };
+  if (action === "late") result.reason = "A resolved occurrence was not reopened.";
+  return result;
 }
 
 function truncatedCount(value) {
@@ -571,17 +569,57 @@ function truncatedCount(value) {
   return value;
 }
 
+function normalizeTimestamp(value) {
+  if (typeof value !== "string" || value.length < 20 || value.length > 32) return "";
+  const match = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(\.(\d{1,3}))?(Z|[+-](\d{2}):(\d{2}))$/.exec(value);
+  if (!match) return "";
+  const year = Number(match[1]);
+  const month = Number(match[2]);
+  const day = Number(match[3]);
+  const hour = Number(match[4]);
+  const minute = Number(match[5]);
+  const second = Number(match[6]);
+  const fraction = match[8] ? match[8].padEnd(3, "0") : "000";
+  const millis = Number(fraction);
+  const zone = match[9];
+  let offsetMinutes = 0;
+  if (zone !== "Z") {
+    const sign = zone.startsWith("-") ? -1 : 1;
+    const offsetHour = Number(match[10]);
+    const offsetMinute = Number(match[11]);
+    if (offsetHour > 23 || offsetMinute > 59) return "";
+    offsetMinutes = sign * (offsetHour * 60 + offsetMinute);
+  }
+  if (month < 1 || month > 12 || day < 1 || day > 31 || hour > 23 || minute > 59 || second > 59) return "";
+  const utc = Date.UTC(year, month - 1, day, hour, minute, second, millis) - offsetMinutes * 60_000;
+  if (!Number.isFinite(utc)) return "";
+  const check = new Date(utc + offsetMinutes * 60_000);
+  if (
+    check.getUTCFullYear() !== year
+    || check.getUTCMonth() !== month - 1
+    || check.getUTCDate() !== day
+    || check.getUTCHours() !== hour
+    || check.getUTCMinutes() !== minute
+    || check.getUTCSeconds() !== second
+    || check.getUTCMilliseconds() !== millis
+  ) return "";
+  const parsed = Date.parse(value);
+  if (!Number.isFinite(parsed) || parsed !== utc) return "";
+  return new Date(utc).toISOString();
+}
+
 function extractGroupAlert(raw, allowed) {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) throw fail(400, "malformed");
   if (raw.status !== "firing" && raw.status !== "resolved") throw fail(400, "malformed");
   if (typeof raw.fingerprint !== "string" || !FINGERPRINT.test(raw.fingerprint)) throw fail(400, "malformed");
-  if (typeof raw.startsAt !== "string" || Number.isNaN(Date.parse(raw.startsAt))) throw fail(400, "malformed");
+  const startsAt = normalizeTimestamp(raw.startsAt);
+  if (!startsAt) throw fail(400, "malformed");
   const labels = pickLabels(raw.labels, allowed);
   return {
     kind: raw.status,
-    occurrenceId: `${raw.fingerprint}:${raw.startsAt}`,
+    occurrenceId: `${raw.fingerprint}:${startsAt}`,
     lookupId: raw.fingerprint,
-    noticeId: `${raw.status}:${raw.startsAt}`,
+    noticeId: `${raw.status}:${startsAt}`,
     labels,
     alertname: typeof labels.alertname === "string" ? labels.alertname : "",
     claim: annotationText(raw.annotations),
@@ -616,12 +654,19 @@ function extractPagerDuty(body) {
   }
   const event = parsed?.event;
   if (!event || typeof event !== "object" || Array.isArray(event)) throw fail(400, "malformed");
-  if (typeof event.event_type !== "string") throw fail(400, "malformed");
+  if (typeof event.event_type !== "string" || !Object.hasOwn(PD_KIND, event.event_type)) {
+    if (typeof event.event_type !== "string") throw fail(400, "malformed");
+    return { alerts: [], ignored: true, truncated: 0 };
+  }
   const kind = PD_KIND[event.event_type];
-  if (!kind) return { alerts: [], ignored: true, truncated: 0 };
+  if (kind !== "firing" && kind !== "acknowledged" && kind !== "unacknowledged" && kind !== "resolved") {
+    return { alerts: [], ignored: true, truncated: 0 };
+  }
   const data = event.data;
   if (!data || typeof data !== "object" || Array.isArray(data)) throw fail(400, "malformed");
   if (typeof event.id !== "string" || !PD_EVENT_ID.test(event.id)) throw fail(400, "malformed");
+  const occurredAt = normalizeTimestamp(event.occurred_at);
+  if (!occurredAt) throw fail(400, "malformed");
   if (typeof data.id !== "string" || !SERVICE_ID.test(data.id)) throw fail(400, "malformed");
   const serviceId = data.service?.id;
   if (typeof serviceId !== "string" || !SERVICE_ID.test(serviceId)) throw fail(400, "malformed");
@@ -631,6 +676,8 @@ function extractPagerDuty(body) {
       occurrenceId: data.id,
       lookupId: data.id,
       noticeId: event.id,
+      eventId: event.id,
+      occurredAt,
       labels: Object.create(null),
       alertname: "",
       claim: oneLine(data.title, 240),
@@ -690,8 +737,8 @@ export async function handleWebhookRequest(request, runtime) {
       const applied = [];
       for (const alert of extracted.alerts) {
         applied.push(await applyAlert(state, runtime, integration, alert, extracted.truncated));
+        await writeState(runtime.stateFile, state);
       }
-      await writeState(runtime.stateFile, state);
       return applied;
     });
     const rejected = results.every((result) => result.action === "rejected");
