@@ -15,6 +15,7 @@ import {
   loadWebhookConfig,
   lookupOccurrences,
   parseWebhookConfig,
+  trustedOccurrence,
   postSignedDelivery,
   runWebhookCommand,
   signGrafana,
@@ -248,6 +249,10 @@ test("Grafana firing triages once, keeps the claim apart from the read, and does
   assertNoSecrets(JSON.stringify(box.logs), "logs");
   assertNoSecrets(await readFile(box.runtime.stateFile, "utf8"), "state");
   assert.equal(JSON.parse(await readFile(box.runtime.stateFile, "utf8")).occurrences[Object.keys(JSON.parse(await readFile(box.runtime.stateFile, "utf8")).occurrences)[0]].verifiedRecovery, false);
+  const trusted = await trustedOccurrence(box.runtime.stateFile, "grafana:abc123fingerprint:2026-12-21T08:00:00.000Z");
+  assert.equal(trusted.providerStatus, "firing");
+  assert.equal(trusted.cluster, "demo");
+  assert.equal(trusted.namespace, "kafka");
 
   const again = await deliver(box.runtime, "grafana", "grafana-orders", body, grafanaHeaders(body));
   assert.equal(again.status, 200);
@@ -290,6 +295,7 @@ test("Grafana firing triages once, keeps the claim apart from the read, and does
   const found = await lookupOccurrences(box.runtime.stateFile, "grafana", "abc123fingerprint");
   const printed = formatLookup("grafana", "abc123fingerprint", found);
   assert.match(printed, /2 occurrence/);
+  assert.match(printed, /incident: grafana:abc123fingerprint:2026-12-21T08:00:00\.000Z/);
   assert.match(printed, /provider status: resolved/);
   assert.match(printed, /provider status: firing/);
   assert.match(printed, /verified recovery: no/g);

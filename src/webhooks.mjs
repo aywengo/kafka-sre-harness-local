@@ -540,12 +540,14 @@ async function applyAlert(state, runtime, integration, alert, truncated) {
     lookupId: alert.lookupId,
     cluster: target.environment.name,
     namespace: target.namespace,
+    incidentId: `${integration.provider}:${alert.occurrenceId}`,
     createdAt: runtime.now().toISOString(),
     notifications: [],
     reportFile: "",
     verifiedRecovery: false,
   };
   if (completeBefore || (alert.kind === "firing" && previousStatus !== "resolved")) record.reportFile = file;
+  record.incidentId = `${integration.provider}:${alert.occurrenceId}`;
   if (!keepStatus) {
     record.providerStatus = alert.kind;
     if (alert.kind === "resolved") record.resolvedAt = runtime.now().toISOString();
@@ -871,6 +873,12 @@ export async function startWebhookServer(config, runtime, tlsMaterial) {
   return server;
 }
 
+export async function trustedOccurrence(stateFile, incidentId) {
+  if (typeof incidentId !== "string" || incidentId.length === 0 || incidentId.length > 201) return null;
+  const state = await readState(stateFile);
+  return Object.values(state.occurrences).find((item) => item && item.incidentId === incidentId) ?? null;
+}
+
 export async function lookupOccurrences(stateFile, source, id) {
   if (!PROVIDERS.has(source)) throw new Error("--source is grafana, pagerduty, or alertmanager.");
   if (typeof id !== "string" || id.length === 0 || id.length > 128) throw new Error("--id was refused.");
@@ -886,6 +894,7 @@ export function formatLookup(source, id, occurrences) {
   for (const item of occurrences) {
     lines.push([
       `- occurrence ${item.occurrenceId}`,
+      `  incident: ${item.incidentId || "(none)"}`,
       `  cluster ${item.cluster} namespace ${item.namespace}`,
       `  provider status: ${item.providerStatus}`,
       "  verified recovery: no",

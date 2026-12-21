@@ -114,7 +114,7 @@ node src/cli.mjs webhooks lookup --source pagerduty --id QDEMO123
 node src/cli.mjs webhooks lookup --source alertmanager --id amfingerprint01
 ```
 
-`--source` is `grafana`, `pagerduty`, or `alertmanager`. For Grafana and Alertmanager, `--id` is the alert fingerprint. For PagerDuty it is the incident id. The output lists each occurrence, the cluster and namespace, the provider status, `verified recovery: no`, the report path, and whether the group was truncated. No match exits 1.
+`--source` is `grafana`, `pagerduty`, or `alertmanager`. For Grafana and Alertmanager, `--id` is the alert fingerprint. For PagerDuty it is the incident id. The output lists each occurrence, its incident id, the cluster and namespace, the provider status, `verified recovery: no`, the report path, and whether the group was truncated. The incident id is `<provider>:<occurrence id>`. No match exits 1.
 
 The firing report is `outbox/webhooks/<20 hex characters>.md`. State is `.state/webhooks.json`. The report is written to a temporary file and renamed into place, so a partial write is not a finished report. Each alert in a group is saved before the next alert runs. A retry, a repeated notification, or a process restart finds the finished report and does not triage again. If the report was renamed and the state write failed, a later mapped event for that occurrence, including a resolution, records the finished report and does not read the cluster again. Lookup shows the latest provider status. The report file stays the snapshot from the firing triage, so a later resolved notification does not rewrite it.
 
