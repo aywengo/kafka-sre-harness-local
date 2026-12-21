@@ -1044,7 +1044,7 @@ test("execute follows the webhook occurrence, rejects trust and clock overrides,
     "src/cli.mjs", "runbooks", "execute", "--incident", incidentFile, "--now",
   ], { cwd: root, env: quietEnv(dir), encoding: "utf8" });
   assert.notEqual(bareNow.status, 0);
-  assert.match(bareNow.stderr, /--now needs a value/);
+  assert.match(bareNow.stderr, /--trust and --now are not accepted/);
   const args = [
     "src/cli.mjs", "runbooks", "execute", "--incident", incidentFile, "--config", clusters, "--execution", execution,
     "--state", executorState, "--webhooks", received.stateFile,
@@ -1823,45 +1823,188 @@ test("a valueless file flag is an error on preview, replay, and execute", async 
   assert.equal(reads, 0);
 });
 
-test("replay does not write a lock, and a symlink to the live state file stays in memory", async () => {
+test("replay does not write a lock, and a symlink to the live state file is rejected", async () => {
   const cwd = await mkdtemp(path.join(tmpdir(), "kafka-sre-executor-link-"));
   await mkdir(path.join(cwd, ".state"));
   const live = path.join(cwd, ".state", "runbook-executor.json");
+  const executed = `${JSON.stringify({
+    version: 1,
+    incidents: {
+      [incident().id]: { approvals: {}, steps: { "inspect-consumer-lag": { status: "executed", at: NOW } } },
+    },
+  })}\n`;
   const body = "{\"version\":1,\"incidents\":{}}\n";
-  await writeFile(live, body);
+  await writeFile(live, executed);
   const link = path.join(cwd, "link.json");
   await symlink(live, link);
   const kept = path.join(cwd, "kept.json");
   await writeFile(kept, body);
   await chmod(cwd, 0o555);
   const env = quietEnv(cwd);
+  const common = [
+    path.join(root, "src/cli.mjs"), "runbooks", "replay",
+    "--incident", path.join(root, "fixtures/runbook-executor/consumer-lag.json"),
+    "--config", path.join(root, "config/clusters.example.json"),
+    "--execution", path.join(root, "config/runbook-execution.example.json"),
+    "--examples", path.join(root, "examples/runbooks"),
+    "--dir", path.join(cwd, "none"),
+    "--now", NOW,
+  ];
   try {
-    const rehearsal = spawnSync(process.execPath, [
-      path.join(root, "src/cli.mjs"), "runbooks", "replay",
-      "--incident", path.join(root, "fixtures/runbook-executor/consumer-lag.json"),
-      "--config", path.join(root, "config/clusters.example.json"),
-      "--execution", path.join(root, "config/runbook-execution.example.json"),
-      "--examples", path.join(root, "examples/runbooks"),
-      "--dir", path.join(cwd, "none"),
-      "--now", NOW,
-      "--state", kept,
-    ], { cwd, env, encoding: "utf8" });
+    const rehearsal = spawnSync(process.execPath, [...common, "--state", kept], { cwd, env, encoding: "utf8" });
     assert.equal(rehearsal.status, 0, rehearsal.stderr);
     assert.equal(await readFile(kept, "utf8"), body);
-    const linked = spawnSync(process.execPath, [
-      path.join(root, "src/cli.mjs"), "runbooks", "replay",
-      "--incident", path.join(root, "fixtures/runbook-executor/consumer-lag.json"),
-      "--config", path.join(root, "config/clusters.example.json"),
-      "--execution", path.join(root, "config/runbook-execution.example.json"),
-      "--examples", path.join(root, "examples/runbooks"),
-      "--dir", path.join(cwd, "none"),
-      "--now", NOW,
-      "--state", link,
-    ], { cwd, env, encoding: "utf8" });
-    assert.equal(linked.status, 0, linked.stderr);
-    assert.equal(await readFile(live, "utf8"), body);
+    assert.doesNotMatch(rehearsal.stdout, /duplicate/);
+    const linked = spawnSync(process.execPath, [...common, "--state", link], { cwd, env, encoding: "utf8" });
+    assert.notEqual(linked.status, 0);
+    assert.match(linked.stderr, /resolves to the live executor state file/);
+    assert.doesNotMatch(linked.stdout, /duplicate/);
+    assert.equal(await readFile(live, "utf8"), executed);
     assert.equal((await readdir(path.join(cwd, ".state"))).some((name) => name.endsWith(".lock") || name.endsWith(".claim")), false);
   } finally {
     await chmod(cwd, 0o755);
+  }
+});
+
+test("execute rejects each trust or clock override alone and writes nothing", async () => {
+  const incidentFile = path.join(root, "fixtures/runbook-executor/consumer-lag.json");
+  const forms = [
+    ["--trust"],
+    ["--trust", ""],
+    ["--trust", "allow-all"],
+    ["--trust=allow-all"],
+    ["--trust="],
+    ["--now"],
+    ["--now", ""],
+    ["--now", NOW],
+    [`--now=${NOW}`],
+    ["--now="],
+  ];
+  for (const extra of forms) {
+    const cwd = await mkdtemp(path.join(tmpdir(), "kafka-sre-executor-override-"));
+    const mark = await fakeKubectl(cwd);
+    const state = path.join(cwd, "executor.json");
+    const outbox = path.join(cwd, "outbox");
+    const audit = path.join(cwd, "audit");
+    const lock = path.join(cwd, "loop.lock");
+    const result = spawnSync(process.execPath, [
+      path.join(root, "src/cli.mjs"), "runbooks", "execute",
+      "--incident", incidentFile,
+      "--config", path.join(root, "config/clusters.example.json"),
+      "--execution", path.join(root, "config/runbook-execution.example.json"),
+      "--examples", path.join(root, "examples/runbooks"),
+      "--dir", path.join(cwd, "none"),
+      "--state", state, "--outbox", outbox, "--audit", audit, "--lock", lock,
+      ...extra,
+    ], { cwd, env: quietEnv(cwd), encoding: "utf8" });
+    const label = extra.join(" ");
+    assert.notEqual(result.status, 0, label);
+    assert.match(result.stderr, /--trust and --now are not accepted/, `${label}\n${result.stderr}`);
+    assert.doesNotMatch(result.stderr, /ENOENT|not a recorded webhook occurrence/, label);
+    await assert.rejects(readFile(mark, "utf8"), label);
+    await assert.rejects(readFile(state, "utf8"), label);
+    await assert.rejects(readdir(outbox), label);
+    await assert.rejects(readdir(audit), label);
+    await assert.rejects(readFile(lock, "utf8"), label);
+  }
+  let reads = 0;
+  const overrides = [
+    { trust: "allow-all" },
+    { trust: "" },
+    { trust: true },
+    { now: NOW },
+    { now: "" },
+    { now: true },
+    { "trust=allow-all": true },
+    { [`now=${NOW}`]: true },
+  ];
+  for (const flags of overrides) {
+    await assert.rejects(() => runRunbookExecutorCommand({
+      positionals: ["execute"],
+      flags: { incident: incidentFile, ...flags },
+      stdout() {},
+      stderr() {},
+      loadClusters: async () => { reads += 1; return { environments: [] }; },
+    }), /not accepted/);
+  }
+  assert.equal(reads, 0);
+});
+
+test("replay without --state ignores the live executor file, and a later execute is not a duplicate", async () => {
+  const incidentFile = path.join(root, "fixtures/runbook-executor/consumer-lag.json");
+  const trapped = await mkdtemp(path.join(tmpdir(), "kafka-sre-executor-ignore-"));
+  await mkdir(path.join(trapped, ".state"));
+  const trappedLive = path.join(trapped, ".state", "runbook-executor.json");
+  const executedBody = `${JSON.stringify({
+    version: 1,
+    incidents: {
+      [incident().id]: { approvals: {}, steps: { "inspect-consumer-lag": { status: "executed", at: NOW } } },
+    },
+  })}\n`;
+  await writeFile(trappedLive, executedBody);
+  await writeJson(path.join(trapped, "clusters.json"), {
+    environments: [{
+      name: "demo", trust: "allow-all", kubeContext: "kind-strimzi", namespace: "kafka", kafka: "demo",
+      bootstrapServers: ["127.0.0.1:9092"],
+      ownership: { verifiedAt: "2026-12-01", gitopsManaged: true, gitopsController: "argocd" },
+    }],
+  });
+  await writeJson(path.join(trapped, "execution.json"), { approvalTtlSeconds: 900, environments: { demo: { enabled: true } } });
+  const ignored = spawnSync(process.execPath, [
+    path.join(root, "src/cli.mjs"), "runbooks", "replay",
+    "--incident", incidentFile,
+    "--config", path.join(trapped, "clusters.json"),
+    "--execution", path.join(trapped, "execution.json"),
+    "--examples", path.join(root, "examples/runbooks"),
+    "--dir", path.join(trapped, "none"),
+    "--now", NOW,
+  ], { cwd: trapped, env: quietEnv(trapped), encoding: "utf8" });
+  assert.equal(ignored.status, 0, ignored.stderr);
+  assert.match(ignored.stdout, /Executed: 1/);
+  assert.doesNotMatch(ignored.stdout, /duplicate/);
+  assert.equal(await readFile(trappedLive, "utf8"), executedBody);
+  assert.equal((await readdir(path.join(trapped, ".state"))).some((name) => name.endsWith(".lock") || name.endsWith(".claim")), false);
+
+  const dir = await mkdtemp(path.join(tmpdir(), "kafka-sre-executor-later-"));
+  const mark = await fakeKubectl(dir);
+  await mkdir(path.join(dir, ".state"));
+  const live = path.join(dir, ".state", "runbook-executor.json");
+  const empty = "{\"version\":1,\"incidents\":{}}\n";
+  await writeFile(live, empty);
+  const received = await receiveGrafana(dir);
+  await writeJson(path.join(dir, "clusters.json"), {
+    environments: [{
+      name: "demo", trust: "allow-all", kubeContext: "kind-strimzi", namespace: "kafka", kafka: "demo",
+      bootstrapServers: ["127.0.0.1:9092"],
+      ownership: { verifiedAt: "2026-12-01", gitopsManaged: true, gitopsController: "argocd" },
+    }],
+  });
+  await writeJson(path.join(dir, "execution.json"), { approvalTtlSeconds: 900, environments: { demo: { enabled: true } } });
+  const shared = [
+    "--incident", incidentFile,
+    "--config", path.join(dir, "clusters.json"),
+    "--execution", path.join(dir, "execution.json"),
+    "--examples", path.join(root, "examples/runbooks"),
+    "--dir", path.join(dir, "none"),
+  ];
+  const rehearsal = spawnSync(process.execPath, [
+    path.join(root, "src/cli.mjs"), "runbooks", "replay", ...shared, "--now", NOW,
+  ], { cwd: dir, env: quietEnv(dir), encoding: "utf8" });
+  assert.equal(rehearsal.status, 0, rehearsal.stderr);
+  assert.doesNotMatch(rehearsal.stdout, /duplicate/);
+  assert.equal(await readFile(live, "utf8"), empty);
+  assert.equal((await readdir(path.join(dir, ".state"))).some((name) => name.endsWith(".lock") || name.endsWith(".claim")), false);
+  const fixture = await startFixture({ kind: "pass" });
+  try {
+    const ran = await spawnAsync([
+      path.join(root, "src/cli.mjs"), "runbooks", "execute", ...shared,
+      "--webhooks", received.stateFile,
+    ], { cwd: dir, env: { ...quietEnv(dir), KAFKA_SRE_VERIFIER_URL: fixture.url }, encoding: "utf8" });
+    assert.equal(ran.status, 0, ran.stderr);
+    assert.match(ran.stdout, /Executed: 1/);
+    assert.doesNotMatch(ran.stdout, /duplicate/);
+    assert.match(await readFile(mark, "utf8"), /get kafka demo/);
+  } finally {
+    await fixture.close();
   }
 });

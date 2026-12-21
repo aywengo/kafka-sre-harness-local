@@ -687,6 +687,12 @@ const STOP = new Set([
 const GATE_REFUSALS = new Set(["read-only", "deny", "block", "redirect"]);
 const FILE_FLAGS = ["config", "webhooks", "reconcile", "lock", "outbox", "audit", "dir", "examples"];
 
+// parseArgs keeps "--trust=allow-all" as one key. Execute rejects that form too.
+function executeClockOverride(flags) {
+  if (!flags || typeof flags !== "object") return false;
+  return Object.keys(flags).some((key) => key === "trust" || key === "now" || key.startsWith("trust=") || key.startsWith("now="));
+}
+
 function scopeText(plan) {
   return `${plan.integrationId || ""}\n${plan.target?.cluster || ""}\n${plan.target?.namespace || ""}`;
 }
@@ -1212,13 +1218,13 @@ export async function runRunbookExecutorCommand({ positionals, flags, stdout, st
   for (const name of FILE_FLAGS) {
     if (flags[name] === true) throw new Error(`--${name} needs a file.`);
   }
+  if (mode === "execute" && executeClockOverride(flags)) {
+    throw new Error("execute reads the environment trust and the clock. --trust and --now are not accepted.");
+  }
   if (flags.execution === true) throw new Error("--execution needs a file.");
   if (flags.approval === true) throw new Error("--approval needs a file.");
   if (flags.state === true) throw new Error("--state needs a file.");
   if (flags.now === true) throw new Error("--now needs a value.");
-  if (mode === "execute" && (flags.trust != null || flags.now != null)) {
-    throw new Error("execute reads the environment trust and the clock. --trust and --now are not accepted.");
-  }
   if (typeof flags.incident !== "string" || !flags.incident) throw new Error("--incident needs the normalized incident file.");
   if (flags.trust != null && flags.trust !== true && !TRUSTS.has(flags.trust)) throw new Error("--trust must be read-only, ask, or allow-all.");
   if (flags.trust === true) throw new Error("--trust needs read-only, ask, or allow-all.");
@@ -1293,17 +1299,18 @@ export async function runRunbookExecutorCommand({ positionals, flags, stdout, st
   }
   const trusts = offline && mode === "replay" && !flags.trust ? ["read-only", "ask", "allow-all"] : [offline ? (flags.trust || "") : ""];
   const liveState = await canonicalPath(".state/runbook-executor.json");
+  // No --state stays in memory and does not open the live file. A symlink that
+  // resolves to that file is rejected before the file is read.
+  const stateArg = typeof flags.state === "string" ? flags.state : "";
+  if (mode === "replay" && stateArg && await canonicalPath(stateArg) === liveState) {
+    throw new Error("--state resolves to the live executor state file. Replay does not read it.");
+  }
+  const replayState = mode === "replay" && stateArg ? stateArg : null;
   let exit = 0;
   for (const trust of trusts) {
     const cluster = typeof current.cluster === "string" ? current.cluster.trim() : "";
     const enabled = executionEnabledFor(execution, cluster);
     const executor = mode === "execute" ? processExecutor(execImpl) : recordingExecutor([]);
-    // Replay stays in memory unless --state names a file that is not the live executor file.
-    // Symlinks are resolved first. That rehearsal file is not written.
-    const stateArg = typeof flags.state === "string" ? flags.state : "";
-    const replayState = mode === "replay" && stateArg && await canonicalPath(stateArg) !== liveState
-      ? stateArg
-      : null;
     const stateFile = mode === "execute"
       ? (typeof flags.state === "string" ? flags.state : liveState)
       : replayState;
