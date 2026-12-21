@@ -508,13 +508,14 @@ function mayApplyStatus(record, alert) {
   return true;
 }
 
-function noteEvent(record, alert) {
+function noteEvent(record, alert, applyTime) {
   if (alert.eventId) {
     const ids = Array.isArray(record.eventIds) ? record.eventIds.filter((id) => typeof id === "string") : [];
     if (!ids.includes(alert.eventId)) ids.push(alert.eventId);
     record.eventIds = ids.slice(-64);
   }
-  if (alert.occurredAt && (!record.lastEventAt || instantKey(alert.occurredAt) > instantKey(record.lastEventAt))) {
+  // The watermark follows an applied status. A skipped report must not move it.
+  if (applyTime && alert.occurredAt && (!record.lastEventAt || instantKey(alert.occurredAt) > instantKey(record.lastEventAt))) {
     record.lastEventAt = alert.occurredAt;
   }
 }
@@ -532,11 +533,12 @@ async function applyAlert(state, runtime, integration, alert, truncated) {
   const seen = eventAlreadySeen(prior, alert);
   const previousStatus = prior?.providerStatus || "";
   const completeBefore = await reportComplete(file);
-  // A finished report is not written again, and a firing event does not move
-  // provider status backwards. A resolved occurrence is never triaged.
-  // Acknowledgement before the first trigger does not read the cluster; the
-  // later firing still writes the missing report and leaves that status.
-  const keepStatus = Boolean(prior) && (!mayApplyStatus(prior, alert) || (alert.kind === "firing" && completeBefore));
+  // Report deduplication is separate from status ordering. A finished report
+  // is not written again. Status still follows the event instant, including a
+  // later trigger. A resolved occurrence is never triaged. Acknowledgement
+  // before the first trigger does not read the cluster; the older firing still
+  // writes the missing report and leaves that newer acknowledgement.
+  const keepStatus = Boolean(prior) && !mayApplyStatus(prior, alert);
   const wroteReport = alert.kind === "firing" && !completeBefore && previousStatus !== "resolved";
   if (wroteReport) {
     const incident = incidentFor(integration.provider, integration, target, alert, truncated);
@@ -569,7 +571,7 @@ async function applyAlert(state, runtime, integration, alert, truncated) {
   record.verifiedRecovery = false;
   record.truncated = truncatedFlag;
   record.updatedAt = runtime.now().toISOString();
-  noteEvent(record, alert);
+  noteEvent(record, alert, !keepStatus);
   remember(record, note);
   state.occurrences[key] = record;
   const wrote = wroteReport;

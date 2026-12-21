@@ -1388,6 +1388,49 @@ test("a PagerDuty acknowledgement at the trigger instant is kept, and resolution
   assert.equal((await reportsOf(resumed.runtime.outbox)).length, 0);
 });
 
+test("a later PagerDuty trigger does not hide an unacknowledgement at that instant", async () => {
+  const config = await exampleConfig();
+  const base = "2026-12-21T08:15:00";
+  const orders = [
+    ["trigger then unacknowledgement", ["triggered", "unacknowledged"], "QSTALE0001", ["EVTSTALE0001", "EVTSTALE0002"]],
+    ["unacknowledgement then trigger", ["unacknowledged", "triggered"], "QSTALE0002", ["EVTSTALE0003", "EVTSTALE0004"]],
+  ];
+  for (const [label, pair, incident, ids] of orders) {
+    const box = await harness({ config });
+    const opened = pagerDutyEvent({ id: `${incident}A`, type: "incident.triggered", at: `${base}.123456781Z`, incident });
+    const acknowledged = pagerDutyEvent({ id: `${incident}B`, type: "incident.acknowledged", at: `${base}.123456782Z`, incident });
+    const first = await deliver(box.runtime, "pagerduty", "pagerduty-orders", opened, pagerDutyHeaders(opened));
+    assert.equal(first.body.results[0].action, "investigated", label);
+    assert.equal(first.body.results[0].providerStatus, "firing", label);
+    const acked = await deliver(box.runtime, "pagerduty", "pagerduty-orders", acknowledged, pagerDutyHeaders(acknowledged));
+    assert.equal(acked.body.results[0].providerStatus, "acknowledged", label);
+    for (let index = 0; index < pair.length; index += 1) {
+      const body = pagerDutyEvent({
+        id: ids[index],
+        type: `incident.${pair[index]}`,
+        at: `${base}.123456783Z`,
+        incident,
+      });
+      const result = await deliver(box.runtime, "pagerduty", "pagerduty-orders", body, pagerDutyHeaders(body));
+      assert.equal(result.status, 200, label);
+    }
+    const found = await lookupOccurrences(box.runtime.stateFile, "pagerduty", incident);
+    assert.equal(found.length, 1, label);
+    assert.equal(found[0].providerStatus, "unacknowledged", label);
+    assert.match(formatLookup("pagerduty", incident, found), /provider status: unacknowledged/);
+    assert.equal(box.calls.length, 3, label);
+    assert.equal((await reportsOf(box.runtime.outbox)).length, 1, label);
+    const restarted = await harness({ config, dir: box.dir, stateFile: box.runtime.stateFile, outbox: box.runtime.outbox });
+    const replay = pagerDutyEvent({ id: ids[1], type: `incident.${pair[1]}`, at: `${base}.123456783Z`, incident });
+    const again = await deliver(restarted.runtime, "pagerduty", "pagerduty-orders", replay, pagerDutyHeaders(replay));
+    assert.equal(again.body.results[0].action, "duplicate", label);
+    assert.equal(again.body.results[0].providerStatus, "unacknowledged", label);
+    assert.equal(restarted.calls.length, 0, label);
+    const still = await lookupOccurrences(restarted.runtime.stateFile, "pagerduty", incident);
+    assert.equal(still[0].providerStatus, "unacknowledged", label);
+  }
+});
+
 test("a resolution reconnects a published report after the checkpoint fails", async () => {
   const config = await exampleConfig();
   const box = await harness({ config });
