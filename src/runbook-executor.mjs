@@ -1,10 +1,13 @@
 import { execFile } from "node:child_process";
-import { createHash } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import { mkdir, open, readFile, rename, unlink, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { promisify } from "node:util";
+import { hashRequest, recordAudit, resolveAuditDir } from "./audit.mjs";
 import { enforceArgv, listEnvironments, ownershipEvidence } from "./environments.mjs";
+import { LoopBusyError, withLoopLock } from "./lock.mjs";
 import { loadRunbooks, matchRunbooks } from "./runbooks.mjs";
+import { resolveVerifierUrl } from "./verifier.mjs";
 import { trustedOccurrence } from "./webhooks.mjs";
 
 // Opt-in execution of a matched runbook for one normalized incident. The webhook
@@ -20,6 +23,8 @@ const chains = new Map();
 
 const TRUSTS = new Set(["read-only", "ask", "allow-all"]);
 const STATUSES = new Set(["firing", "resolved", "acknowledged"]);
+const BANNED_KEYS = new Set(["__proto__", "constructor", "toString", "valueOf"]);
+const GATE_WORDS = new Set(["allow", "ask", "deny", "redirect", "block"]);
 const PROGRAM = /^(kubectl|oc|helm|kafka-[\w.-]+)$/;
 const INCIDENT_ID = /^[A-Za-z0-9][A-Za-z0-9:._-]{0,200}$/;
 const FORBIDDEN_INCIDENT_KEYS = ["command", "argv", "script", "shell", "actions", "runbook", "approval"];
@@ -149,7 +154,7 @@ export function parseExecutionConfig(value) {
   if (typeof value !== "object" || Array.isArray(value)) throw new Error("Runbook execution config must be an object.");
   const raw = value.environments ?? {};
   if (typeof raw !== "object" || raw === null || Array.isArray(raw)) throw new Error("environments must be an object keyed by environment name.");
-  const environments = {};
+  const environments = Object.create(null);
   for (const [name, entry] of Object.entries(raw)) {
     if (!/^[a-z0-9][a-z0-9-]{0,63}$/.test(name)) throw new Error(`Invalid environment name "${name}".`);
     if (!entry || typeof entry !== "object" || typeof entry.enabled !== "boolean") {
@@ -245,7 +250,9 @@ function screenIncident(incident) {
   for (const key of FORBIDDEN_INCIDENT_KEYS) {
     if (Object.hasOwn(incident, key)) return "The incident carries a command, a runbook name, or an approval. An alert cannot grant those.";
   }
-  if (typeof incident.id !== "string" || !INCIDENT_ID.test(incident.id) || incident.id.includes("..")) return "The incident id is missing or not a plain id.";
+  if (typeof incident.id !== "string" || !INCIDENT_ID.test(incident.id) || incident.id.includes("..") || BANNED_KEYS.has(incident.id)) {
+    return "The incident id is missing or not a plain id.";
+  }
   if (!STATUSES.has(incident.status)) return "The incident status must be firing, resolved, or acknowledged.";
   if (typeof incident.text !== "string" || incident.text.length === 0 || incident.text.length > 4000) return "The incident text must be a short string.";
   if (incident.cluster != null && typeof incident.cluster !== "string") return "The incident cluster must be a string when it is set.";
@@ -304,7 +311,7 @@ function annotate(action, env, environments, now, trust, executionEnabled, measu
   } else if (!action.enabled) {
     disposition = "manual";
     note = "This step is disabled. An approval does not enable it.";
-  } else if (action.destructive) {
+  } else if (action.destructive || gate.actionClass === "destructive") {
     disposition = "approve-step";
     note = "A destructive step needs the exact plan decision and a fresh single-use approval of this step.";
   } else if (action.lagForbidden) {
@@ -332,7 +339,7 @@ function annotate(action, env, environments, now, trust, executionEnabled, measu
     effect: action.effect,
     risk: action.risk,
     recovery: action.recovery,
-    destructive: action.destructive,
+    destructive: action.destructive === true || gate.actionClass === "destructive",
     enabled: action.enabled,
     lagForbidden: action.lagForbidden,
     argv,
@@ -504,10 +511,17 @@ function approvalPair(approval) {
 function lifetimeOk(approval, plan) {
   const issued = Date.parse(approval?.issuedAt ?? "");
   const expires = Date.parse(approval?.expiresAt ?? "");
+  const nowMs = Date.parse(plan.now);
   const ttlMs = (plan.approvalTtlSeconds ?? DEFAULT_TTL_SECONDS) * 1000;
-  if (!Number.isFinite(issued) || !Number.isFinite(expires)) return false;
+  if (!Number.isFinite(issued) || !Number.isFinite(expires) || !Number.isFinite(nowMs)) return false;
   if (expires <= issued || expires - issued > ttlMs) return false;
-  return expires > Date.parse(plan.now);
+  // The remaining window has to be positive, and the expiry cannot sit past now plus the configured lifetime.
+  if (expires <= nowMs || expires > nowMs + ttlMs) return false;
+  return true;
+}
+
+function plainObject(value) {
+  return Boolean(value) && typeof value === "object" && !Array.isArray(value);
 }
 
 function expectedBinding(plan, kind, stepId) {
@@ -515,35 +529,64 @@ function expectedBinding(plan, kind, stepId) {
 }
 
 function blankState() {
-  return { version: 1, incidents: {} };
+  return { version: 1, incidents: Object.create(null) };
 }
 
 function bucket(state, incidentId) {
-  if (!state.incidents || typeof state.incidents !== "object") state.incidents = {};
-  if (!state.incidents[incidentId]) state.incidents[incidentId] = { approvals: {}, steps: {} };
-  return state.incidents[incidentId];
+  if (!plainObject(state.incidents)) state.incidents = Object.create(null);
+  if (!Object.hasOwn(state.incidents, incidentId)) {
+    state.incidents[incidentId] = { approvals: Object.create(null), steps: Object.create(null) };
+  }
+  const row = state.incidents[incidentId];
+  if (!plainObject(row.approvals)) row.approvals = Object.create(null);
+  if (!plainObject(row.steps)) row.steps = Object.create(null);
+  return row;
+}
+
+function copyMap(value, label) {
+  if (value == null) return Object.create(null);
+  if (!plainObject(value)) throw new Error("Runbook executor state could not be read.");
+  const out = Object.create(null);
+  for (const [key, entry] of Object.entries(value)) {
+    if (BANNED_KEYS.has(key) || !plainObject(entry)) throw new Error(`Runbook executor state could not be read. ${label}`);
+    out[key] = entry;
+  }
+  return out;
 }
 
 async function loadState(file, fallback) {
   if (!file) return fallback ?? blankState();
   try {
     const parsed = JSON.parse(await readFile(file, "utf8"));
-    if (!parsed || parsed.version !== 1 || !parsed.incidents || typeof parsed.incidents !== "object") {
+    if (!plainObject(parsed) || parsed.version !== 1 || !plainObject(parsed.incidents)) {
       throw new Error("Runbook executor state could not be read.");
     }
-    return parsed;
+    const incidents = Object.create(null);
+    for (const [id, row] of Object.entries(parsed.incidents)) {
+      if (BANNED_KEYS.has(id) || !plainObject(row)) throw new Error("Runbook executor state could not be read.");
+      incidents[id] = { approvals: copyMap(row.approvals, "approvals"), steps: copyMap(row.steps, "steps") };
+    }
+    return { version: 1, incidents };
   } catch (error) {
     if (error?.code === "ENOENT") return fallback ?? blankState();
-    if (error?.message === "Runbook executor state could not be read.") throw error;
+    if (error?.message?.startsWith("Runbook executor state could not be read.")) throw new Error("Runbook executor state could not be read.");
     throw new Error("Runbook executor state could not be read.");
   }
 }
 
-async function saveState(file, state) {
-  if (!file) return;
+async function saveState(file, state, persist = true) {
+  if (!file || persist === false) return;
   await mkdir(path.dirname(file), { recursive: true });
-  const tmp = path.join(path.dirname(file), `.${path.basename(file)}.${process.pid}.${lockSeq}.tmp`);
-  await writeFile(tmp, `${JSON.stringify(state)}\n`, "utf8");
+  const tmp = path.join(
+    path.dirname(file),
+    `.${path.basename(file)}.${process.pid}.${Date.now()}.${++lockSeq}.${randomBytes(4).toString("hex")}.tmp`,
+  );
+  const handle = await open(tmp, "wx");
+  try {
+    await handle.writeFile(`${JSON.stringify(state)}\n`, "utf8");
+  } finally {
+    await handle.close();
+  }
   await rename(tmp, file);
 }
 
@@ -587,15 +630,15 @@ async function claimStep(file, incidentId, stepId) {
       },
     };
   } catch (error) {
-    if (error?.code === "EEXIST") return { held: false, release: async () => {} };
+    if (error?.code === "EEXIST") return { held: false, release: async () => {}, close: async () => {} };
     throw error;
   }
 }
 
-function stateKey(state, file, incidentId) {
-  if (file) return `${path.resolve(file)}:${incidentId}`;
-  if (!state[LOCK]) state[LOCK] = `mem-${++lockSeq}`;
-  return `${state[LOCK]}:${incidentId}`;
+function stateKey(state, file) {
+  if (file) return path.resolve(file);
+  if (!state[LOCK]) state[LOCK] = `mem-${++lockSeq}-${randomBytes(4).toString("hex")}`;
+  return state[LOCK];
 }
 
 function withLock(key, fn) {
@@ -617,11 +660,15 @@ function withTimeout(work, timeoutMs) {
 const STOP = new Set([
   "failed", "timeout", "uncertain", "needs-reconcile", "resolved", "read-only",
   "proposal-only", "declined", "expired", "incident-not-firing",
+  "awaiting-approval", "stale-approval", "reused-approval",
 ]);
 
-function decideApproval(approval, plan, record, kind, stepId) {
-  if (!approval) return { call: false, reason: "awaiting-approval" };
-  if (approval.decision === "decline") return { call: false, reason: "declined" };
+function decideApproval(approval, plan, record, kind, stepId, seen) {
+  if (!approval || typeof approval !== "object" || Array.isArray(approval)) return { call: false, reason: "awaiting-approval" };
+  if (approval.decision !== "confirm") {
+    if (approval.decision === "decline") return { call: false, reason: "declined" };
+    return { call: false, reason: "awaiting-approval" };
+  }
   if (!lifetimeOk(approval, plan)) return { call: false, reason: "expired" };
   if (approval.kind !== kind || (kind === "step" && approval.stepId !== stepId)) {
     return { call: false, reason: "stale-approval" };
@@ -629,11 +676,12 @@ function decideApproval(approval, plan, record, kind, stepId) {
   const expected = expectedBinding(plan, kind, kind === "step" ? stepId : null);
   if (!approvalMatches(approval, expected)) return { call: false, reason: "stale-approval" };
   const hash = approvalHash(approval);
-  if (record.approvals[hash]) return { call: false, reason: "reused-approval" };
+  // A hash used earlier in this same run still covers the later confirm steps. A later run does not.
+  if (Object.hasOwn(record.approvals, hash) && !(seen && seen.has(hash))) return { call: false, reason: "reused-approval" };
   return { call: true, reason: kind === "step" ? "step-approved" : "plan-approved", hash };
 }
 
-function authorize(step, plan, approval, record) {
+function authorize(step, plan, approval, record, seen) {
   if (plan.trust === "read-only") return { call: false, reason: "read-only" };
   if (plan.status !== "firing") {
     return { call: false, reason: plan.status === "resolved" ? "resolved" : "incident-not-firing" };
@@ -642,6 +690,7 @@ function authorize(step, plan, approval, record) {
     return { call: false, reason: step.disposition };
   }
   if (!step.enabled) return { call: false, reason: "disabled" };
+  if (step.lagForbidden && step.destructive !== true) return { call: false, reason: "disabled" };
   if (!plan.executionEnabled) return { call: false, reason: "proposal-only" };
   const prior = record.steps[step.id];
   if (prior?.status === "executed") return { call: false, reason: "duplicate" };
@@ -653,13 +702,13 @@ function authorize(step, plan, approval, record) {
   }
   const pair = approvalPair(approval);
   if (step.destructive || step.disposition === "approve-step") {
-    const planDecision = decideApproval(pair.plan, plan, record, "plan", null);
+    const planDecision = decideApproval(pair.plan, plan, record, "plan", null, seen);
     if (!planDecision.call) return planDecision;
-    const stepDecision = decideApproval(pair.step, plan, record, "step", step.id);
+    const stepDecision = decideApproval(pair.step, plan, record, "step", step.id, seen);
     if (!stepDecision.call) return stepDecision;
     return { call: true, reason: "step-approved", hash: stepDecision.hash, hashes: [planDecision.hash, stepDecision.hash] };
   }
-  return decideApproval(pair.plan, plan, record, "plan", null);
+  return decideApproval(pair.plan, plan, record, "plan", null, seen);
 }
 
 async function reconcilePrior(reconcile, step) {
@@ -693,6 +742,9 @@ export async function replayIncident({
   approvalTtlSeconds = DEFAULT_TTL_SECONDS,
   // A test can pass its own action map. The CLI never does, so an incident cannot register a command.
   registry = null,
+  persist = true,
+  lockFile = null,
+  auditDir = null,
 } = {}) {
   const liveNow = offline ? now : new Date();
   const liveTrust = offline ? trust : "";
@@ -702,7 +754,8 @@ export async function replayIncident({
   const plan = buildPlan({ ...planArgs, now: liveNow });
   if (plan.stopped || !execute) return plan;
   const memory = state ?? blankState();
-  const key = stateKey(memory, stateFile, plan.incidentId);
+  const key = stateKey(memory, stateFile);
+  const seenApprovals = new Set();
   const freshPlan = () => buildPlan({ ...planArgs, now: offline ? now : new Date() });
   await withLock(key, async () => {
     let stop = false;
@@ -721,13 +774,32 @@ export async function replayIncident({
         else if (canonical(checked.preconditions) !== canonical(plan.preconditions) || canonical(checked.target) !== canonical(plan.target)) {
           blocked = "stale-approval";
         }
+        else if (checked.match?.revision !== plan.match?.revision) blocked = "stale-approval";
+        if (!blocked && freshStep.argv && freshStep.enabled) {
+          const liveGate = enforceArgv(freshStep.argv, environments, { now: clock(checked.now) });
+          const recorded = freshStep.gate ?? {};
+          if (liveGate.action !== recorded.action || (liveGate.actionClass ?? "") !== (recorded.actionClass ?? "")) {
+            blocked = "stale-approval";
+          }
+        }
+        if (!blocked && freshStep.enabled && (freshStep.disposition === "confirm" || freshStep.disposition === "approve-step")) {
+          const pair = approvalPair(approval);
+          if (pair.plan && !lifetimeOk(pair.plan, checked)) blocked = "expired";
+          else if (pair.step && freshStep.disposition === "approve-step" && !lifetimeOk(pair.step, checked)) blocked = "expired";
+        }
         if (blocked) {
           plan.decisions.push({ stepId: step.id, reason: blocked });
           stop = true;
-          await saveState(stateFile, loaded);
+          await saveState(stateFile, loaded, persist);
           return;
         }
-        let decision = authorize(freshStep, checked, approval, record);
+        if (!offline && !resolveVerifierUrl()) {
+          plan.decisions.push({ stepId: step.id, reason: "uncertain" });
+          stop = true;
+          await saveState(stateFile, loaded, persist);
+          return;
+        }
+        let decision = authorize(freshStep, checked, approval, record, seenApprovals);
         if (decision.reason === "uncertain" && typeof reconcile === "function") {
           const judged = await reconcilePrior(reconcile, step);
           if (judged.mark === "executed") {
@@ -746,35 +818,62 @@ export async function replayIncident({
               decision = { call: false, reason: "uncertain" };
             } else {
               delete record.steps[step.id];
-              decision = authorize(freshStep, checked, approval, record);
+              decision = authorize(freshStep, checked, approval, record, seenApprovals);
             }
           }
         }
         if (!decision.call) {
           plan.decisions.push({ stepId: step.id, reason: decision.reason });
           if (STOP.has(decision.reason)) stop = true;
-          await saveState(stateFile, loaded);
+          await saveState(stateFile, loaded, persist);
           return;
         }
         const claim = await claimStep(stateFile, plan.incidentId, step.id);
         if (!claim.held) {
           plan.decisions.push({ stepId: step.id, reason: "uncertain" });
           stop = true;
-          await saveState(stateFile, loaded);
+          await saveState(stateFile, loaded, persist);
           return;
         }
         const hashes = decision.hashes ?? (decision.hash ? [decision.hash] : []);
-        for (const hash of hashes) record.approvals[hash] = { usedAt: plan.now, decision: "confirm" };
+        for (const hash of hashes) {
+          record.approvals[hash] = { usedAt: plan.now, decision: "confirm" };
+          seenApprovals.add(hash);
+        }
         record.steps[step.id] = { status: "started", at: plan.now };
-        await saveState(stateFile, loaded);
+        await saveState(stateFile, loaded, persist);
         job = { claim, freshStep };
       });
       if (!job) continue;
       let outcome;
       try {
-        outcome = await withTimeout(() => executor(job.freshStep, timeoutMs), timeoutMs);
+        const runStep = () => withTimeout(() => executor(job.freshStep, timeoutMs), timeoutMs);
+        outcome = offline
+          ? await runStep()
+          : await withLoopLock(lockFile, "runbooks", runStep, { environment: plan.target?.cluster || "" });
       } catch (error) {
-        outcome = { ok: false, uncertain: error?.code === "TIMEOUT", reason: error?.code === "TIMEOUT" ? "timeout" : "failed" };
+        const busy = error instanceof LoopBusyError || error?.name === "LoopBusyError";
+        outcome = {
+          ok: false,
+          uncertain: busy || error?.code === "TIMEOUT",
+          reason: busy || error?.code === "TIMEOUT" ? "timeout" : "failed",
+        };
+      }
+      if (!offline && auditDir) {
+        const gateAction = GATE_WORDS.has(job.freshStep.gate?.action) ? job.freshStep.gate.action : "deny";
+        await recordAudit(auditDir, {
+          event: "gate",
+          source: "cli",
+          tool: "gate",
+          requestKind: "command",
+          requestHash: hashRequest({ incidentId: plan.incidentId, argv: job.freshStep.argv }),
+          incidentId: plan.incidentId,
+          environment: plan.target?.cluster ? [plan.target.cluster] : [],
+          environmentMatched: Boolean(plan.target?.cluster),
+          gate: { action: gateAction, actionClass: job.freshStep.gate?.actionClass || "read", trust: plan.trust },
+          finalVerdict: gateAction,
+          operator: "approved",
+        }, new Date());
       }
       const uncertain = !(outcome?.ok === true && outcome.uncertain !== true)
         && (outcome?.uncertain === true || outcome?.reason === "timeout");
@@ -786,20 +885,20 @@ export async function replayIncident({
           plan.executed.push({ stepId: step.id, argv: job.freshStep.argv });
           plan.calls += 1;
           plan.decisions.push({ stepId: step.id, reason: "executed" });
-          await saveState(stateFile, loaded);
+          await saveState(stateFile, loaded, persist);
           await job.claim.release();
           return;
         }
         record.steps[step.id] = { status: uncertain ? "uncertain" : "failed", at: plan.now };
         plan.calls += 1;
         plan.decisions.push({ stepId: step.id, reason: uncertain ? "timeout" : "failed" });
-        await saveState(stateFile, loaded);
+        await saveState(stateFile, loaded, persist);
         if (uncertain) await job.claim.close();
         else await job.claim.release();
         stop = true;
       });
     }
-    if (state) {
+    if (state && (persist !== false || !stateFile)) {
       const loaded = await loadState(stateFile, memory);
       if (state !== loaded) {
         state.version = loaded.version;
@@ -923,13 +1022,24 @@ export async function runRunbookExecutorCommand({ positionals, flags, stdout, st
   if (!["preview", "replay", "execute"].includes(mode) || positionals.length > 1) {
     throw new Error("runbooks takes preview, replay, or execute, and no other words.");
   }
+  if (flags.execution === true) throw new Error("--execution needs a file.");
+  if (flags.approval === true) throw new Error("--approval needs a file.");
+  if (flags.state === true) throw new Error("--state needs a file.");
+  if (flags.now === true) throw new Error("--now needs a value.");
+  if (mode === "execute" && (flags.trust != null || flags.now != null)) {
+    throw new Error("execute reads the environment trust and the clock. --trust and --now are not accepted.");
+  }
   if (typeof flags.incident !== "string" || !flags.incident) throw new Error("--incident needs the normalized incident file.");
   if (flags.trust != null && flags.trust !== true && !TRUSTS.has(flags.trust)) throw new Error("--trust must be read-only, ask, or allow-all.");
   if (flags.trust === true) throw new Error("--trust needs read-only, ask, or allow-all.");
   const incident = await readIncident(flags.incident);
-  const clusters = await loadClusters(flags.config || path.resolve("config/clusters.example.json"));
+  const configDefault = mode === "execute" ? "config/clusters.json" : "config/clusters.example.json";
+  const clusters = await loadClusters(flags.config || path.resolve(configDefault));
   const environments = listEnvironments(clusters);
-  const execution = await loadExecutionConfig(typeof flags.execution === "string" ? flags.execution : "");
+  const executionPath = typeof flags.execution === "string"
+    ? flags.execution
+    : (mode === "execute" ? path.resolve("config/runbook-execution.json") : "");
+  const execution = await loadExecutionConfig(executionPath);
   const folders = [
     { dir: flags.dir || path.resolve("runbooks"), source: "own" },
     { dir: flags.examples || path.resolve("examples/runbooks"), source: "example" },
@@ -968,14 +1078,20 @@ export async function runRunbookExecutorCommand({ positionals, flags, stdout, st
     };
   }
   const trusts = offline && mode === "replay" && !flags.trust ? ["read-only", "ask", "allow-all"] : [offline ? (flags.trust || "") : ""];
+  const liveState = path.resolve(".state/runbook-executor.json");
   let exit = 0;
   for (const trust of trusts) {
     const cluster = typeof current.cluster === "string" ? current.cluster.trim() : "";
     const enabled = executionEnabledFor(execution, cluster);
     const executor = mode === "execute" ? processExecutor(execImpl) : recordingExecutor([]);
-    const stateFile = mode === "execute"
-      ? (typeof flags.state === "string" ? flags.state : path.resolve(".state/runbook-executor.json"))
+    // Replay stays in memory unless --state names a file that is not the live executor file.
+    // That rehearsal file is not written, so a replay cannot burn an approval or suppress execute.
+    const replayState = mode === "replay" && typeof flags.state === "string" && path.resolve(flags.state) !== liveState
+      ? flags.state
       : null;
+    const stateFile = mode === "execute"
+      ? (typeof flags.state === "string" ? flags.state : liveState)
+      : replayState;
     const plan = await replayIncident({
       incident: current,
       runbooks,
@@ -991,6 +1107,11 @@ export async function runRunbookExecutorCommand({ positionals, flags, stdout, st
       offline,
       reconcile,
       approvalTtlSeconds: execution.approvalTtlSeconds,
+      persist: mode === "execute",
+      lockFile: mode === "execute" ? (typeof flags.lock === "string" ? flags.lock : path.resolve(".state/loop.lock")) : null,
+      auditDir: mode === "execute"
+        ? resolveAuditDir({ flag: flags.audit, outbox: flags.outbox || path.resolve("outbox"), env: process.env })
+        : null,
     });
     if (plan.stopped) exit = 2;
     stdout(formatReport(plan, { mode, offline, approval }));
