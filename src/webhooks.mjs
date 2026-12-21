@@ -482,10 +482,22 @@ function eventAlreadySeen(record, alert) {
   return Boolean(alert.eventId) && Array.isArray(record?.eventIds) && record.eventIds.includes(alert.eventId);
 }
 
+function instantKey(value) {
+  const match = /^(.*)\.(\d+)Z$/.exec(value);
+  if (!match) return value;
+  return `${match[1]}.${match[2].padEnd(9, "0")}Z`;
+}
+
 function mayApplyStatus(record, alert) {
   if (!record || record.providerStatus === "resolved") return false;
   if (eventAlreadySeen(record, alert)) return false;
-  if (alert.occurredAt && record.lastEventAt && alert.occurredAt <= record.lastEventAt && record.providerStatus) return false;
+  if (alert.occurredAt && record.lastEventAt && record.providerStatus) {
+    const incoming = instantKey(alert.occurredAt);
+    const seenAt = instantKey(record.lastEventAt);
+    if (incoming < seenAt) return false;
+    // The same instant is a tie. Resolution wins over a trigger or an acknowledgement.
+    if (incoming === seenAt && alert.kind !== "resolved") return false;
+  }
   return true;
 }
 
@@ -495,7 +507,7 @@ function noteEvent(record, alert) {
     if (!ids.includes(alert.eventId)) ids.push(alert.eventId);
     record.eventIds = ids.slice(-64);
   }
-  if (alert.occurredAt && (!record.lastEventAt || alert.occurredAt > record.lastEventAt)) {
+  if (alert.occurredAt && (!record.lastEventAt || instantKey(alert.occurredAt) > instantKey(record.lastEventAt))) {
     record.lastEventAt = alert.occurredAt;
   }
 }
@@ -512,11 +524,12 @@ async function applyAlert(state, runtime, integration, alert, truncated) {
   const truncatedFlag = truncated > 0 || prior?.truncated === true;
   const seen = eventAlreadySeen(prior, alert);
   const previousStatus = prior?.providerStatus || "";
-  const completeBefore = alert.kind === "firing" ? await reportComplete(file) : false;
+  const completeBefore = await reportComplete(file);
   // A finished report is not written again, and a firing event does not move
-  // provider status backwards. A missing report is still published.
+  // provider status backwards. A resolved occurrence is never triaged. A
+  // missing report is still published for a firing event that is not resolved.
   const keepStatus = Boolean(prior) && (!mayApplyStatus(prior, alert) || (alert.kind === "firing" && completeBefore));
-  if (alert.kind === "firing" && !completeBefore) {
+  if (alert.kind === "firing" && !completeBefore && previousStatus !== "resolved") {
     const incident = incidentFor(integration.provider, integration, target, alert, truncated);
     await investigate(incident, runtime, file, truncated > 0);
   }
@@ -532,7 +545,7 @@ async function applyAlert(state, runtime, integration, alert, truncated) {
     reportFile: "",
     verifiedRecovery: false,
   };
-  if (alert.kind === "firing") record.reportFile = file;
+  if (completeBefore || (alert.kind === "firing" && previousStatus !== "resolved")) record.reportFile = file;
   if (!keepStatus) {
     record.providerStatus = alert.kind;
     if (alert.kind === "resolved") record.resolvedAt = runtime.now().toISOString();
@@ -546,7 +559,7 @@ async function applyAlert(state, runtime, integration, alert, truncated) {
   noteEvent(record, alert);
   remember(record, note);
   state.occurrences[key] = record;
-  const wrote = alert.kind === "firing" && !completeBefore;
+  const wrote = alert.kind === "firing" && !completeBefore && previousStatus !== "resolved";
   let action;
   if (wrote) action = "investigated";
   else if (previousStatus === "resolved" && alert.kind !== "resolved") action = "late";
@@ -570,8 +583,8 @@ function truncatedCount(value) {
 }
 
 function normalizeTimestamp(value) {
-  if (typeof value !== "string" || value.length < 20 || value.length > 32) return "";
-  const match = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(\.(\d{1,3}))?(Z|[+-](\d{2}):(\d{2}))$/.exec(value);
+  if (typeof value !== "string" || value.length < 20 || value.length > 35) return "";
+  const match = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(\.(\d{1,9}))?(Z|[+-](\d{2}):(\d{2}))$/.exec(value);
   if (!match) return "";
   const year = Number(match[1]);
   const month = Number(match[2]);
@@ -579,8 +592,9 @@ function normalizeTimestamp(value) {
   const hour = Number(match[4]);
   const minute = Number(match[5]);
   const second = Number(match[6]);
-  const fraction = match[8] ? match[8].padEnd(3, "0") : "000";
-  const millis = Number(fraction);
+  const digits = match[8] || "";
+  const millis = Number((digits + "000").slice(0, 3));
+  const extra = digits.slice(3).replace(/0+$/, "");
   const zone = match[9];
   let offsetMinutes = 0;
   if (zone !== "Z") {
@@ -605,7 +619,9 @@ function normalizeTimestamp(value) {
   ) return "";
   const parsed = Date.parse(value);
   if (!Number.isFinite(parsed) || parsed !== utc) return "";
-  return new Date(utc).toISOString();
+  const iso = new Date(utc).toISOString();
+  if (!extra) return iso;
+  return iso.replace(/Z$/, `${extra}Z`);
 }
 
 function extractGroupAlert(raw, allowed) {
