@@ -494,9 +494,16 @@ function mayApplyStatus(record, alert) {
   if (alert.occurredAt && record.lastEventAt && record.providerStatus) {
     const incoming = instantKey(alert.occurredAt);
     const seenAt = instantKey(record.lastEventAt);
+    // Older than the stored instant does not apply. Equal instants are a tie.
     if (incoming < seenAt) return false;
-    // The same instant is a tie. Resolution wins over a trigger or an acknowledgement.
-    if (incoming === seenAt && alert.kind !== "resolved") return false;
+    if (incoming === seenAt) {
+      // Firing must not overwrite a recorded status at the same instant.
+      if (alert.kind === "firing") return false;
+      // Resolution wins the tie, including against acknowledgement.
+      if (alert.kind === "resolved") return true;
+      // Acknowledgement or unacknowledgement replaces only a firing status.
+      return record.providerStatus === "firing";
+    }
   }
   return true;
 }
@@ -526,10 +533,12 @@ async function applyAlert(state, runtime, integration, alert, truncated) {
   const previousStatus = prior?.providerStatus || "";
   const completeBefore = await reportComplete(file);
   // A finished report is not written again, and a firing event does not move
-  // provider status backwards. A resolved occurrence is never triaged. A
-  // missing report is still published for a firing event that is not resolved.
+  // provider status backwards. A resolved occurrence is never triaged.
+  // Acknowledgement before the first trigger does not read the cluster; the
+  // later firing still writes the missing report and leaves that status.
   const keepStatus = Boolean(prior) && (!mayApplyStatus(prior, alert) || (alert.kind === "firing" && completeBefore));
-  if (alert.kind === "firing" && !completeBefore && previousStatus !== "resolved") {
+  const wroteReport = alert.kind === "firing" && !completeBefore && previousStatus !== "resolved";
+  if (wroteReport) {
     const incident = incidentFor(integration.provider, integration, target, alert, truncated);
     await investigate(incident, runtime, file, truncated > 0);
   }
@@ -546,7 +555,9 @@ async function applyAlert(state, runtime, integration, alert, truncated) {
     reportFile: "",
     verifiedRecovery: false,
   };
-  if (completeBefore || (alert.kind === "firing" && previousStatus !== "resolved")) record.reportFile = file;
+  // Point at a report only after this event wrote one, or when a complete
+  // report is already on disk. A resolved occurrence with no report stays empty.
+  if (completeBefore || wroteReport) record.reportFile = file;
   record.incidentId = `${integration.provider}:${alert.occurrenceId}`;
   if (!keepStatus) {
     record.providerStatus = alert.kind;
@@ -561,7 +572,7 @@ async function applyAlert(state, runtime, integration, alert, truncated) {
   noteEvent(record, alert);
   remember(record, note);
   state.occurrences[key] = record;
-  const wrote = alert.kind === "firing" && !completeBefore && previousStatus !== "resolved";
+  const wrote = wroteReport;
   let action;
   if (wrote) action = "investigated";
   else if (previousStatus === "resolved" && alert.kind !== "resolved") action = "late";
@@ -596,7 +607,7 @@ function normalizeTimestamp(value) {
   const second = Number(match[6]);
   const digits = match[8] || "";
   const millis = Number((digits + "000").slice(0, 3));
-  const extra = digits.slice(3).replace(/0+$/, "");
+  const fraction = `${digits}000000000`.slice(0, 9);
   const zone = match[9];
   let offsetMinutes = 0;
   if (zone !== "Z") {
@@ -621,9 +632,9 @@ function normalizeTimestamp(value) {
   ) return "";
   const parsed = Date.parse(value);
   if (!Number.isFinite(parsed) || parsed !== utc) return "";
+  // Nine digits, zero-padded, so the string sorts in chronological order.
   const iso = new Date(utc).toISOString();
-  if (!extra) return iso;
-  return iso.replace(/Z$/, `${extra}Z`);
+  return iso.replace(/\.\d{3}Z$/, `.${fraction}Z`);
 }
 
 function extractGroupAlert(raw, allowed) {
