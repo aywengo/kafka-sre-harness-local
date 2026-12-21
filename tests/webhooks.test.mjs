@@ -1491,3 +1491,79 @@ test("the three sample deliveries authenticate and investigate once", async () =
   assert.equal((await reportsOf(box.runtime.outbox)).length, 3);
   assert.equal(box.fetches.length, 0);
 });
+
+test("two Grafana integrations that share an occurrence id are not one trusted lookup", async () => {
+  const config = parseWebhookConfig({
+    enabled: true,
+    host: "127.0.0.1",
+    port: 8788,
+    maxBodyBytes: 262144,
+    tls: { certFile: "", keyFile: "" },
+    integrations: [
+      {
+        id: "grafana-demo",
+        provider: "grafana",
+        secretEnv: "GRAFANA_WEBHOOK_SECRET",
+        rules: [{ labels: { service: "orders" }, cluster: "demo", namespace: "kafka" }],
+      },
+      {
+        id: "grafana-lab",
+        provider: "grafana",
+        secretEnv: "GRAFANA_WEBHOOK_SECRET",
+        rules: [{ labels: { service: "orders" }, cluster: "lab", namespace: "kafka" }],
+      },
+    ],
+  });
+  const box = await harness({ config });
+  const firing = await fixture("grafana-firing.json");
+  const resolved = await fixture("grafana-resolved.json");
+  const stamp = String(Math.floor(NOW.getTime() / 1000));
+  const headers = (body) => ({
+    "X-Grafana-Alerting-Signature": signGrafana(SECRETS.GRAFANA_WEBHOOK_SECRET, stamp, body),
+    "X-Grafana-Alerting-Signature-Timestamp": stamp,
+  });
+  const demo = await deliver(box.runtime, "grafana", "grafana-demo", firing, headers(firing));
+  const lab = await deliver(box.runtime, "grafana", "grafana-lab", firing, headers(firing));
+  assert.equal(demo.status, 200, JSON.stringify(demo.body));
+  assert.equal(lab.status, 200, JSON.stringify(lab.body));
+  const incidentId = "grafana:abc123fingerprint:2026-12-21T08:00:00.000000000Z";
+  assert.equal(await trustedOccurrence(box.runtime.stateFile, incidentId), null);
+  const labRow = await trustedOccurrence(box.runtime.stateFile, incidentId, {
+    integrationId: "grafana-lab",
+    cluster: "lab",
+    namespace: "kafka",
+  });
+  assert.equal(labRow.cluster, "lab");
+  assert.equal(labRow.integrationId, "grafana-lab");
+  assert.equal(labRow.providerStatus, "firing");
+  const closed = await deliver(box.runtime, "grafana", "grafana-lab", resolved, headers(resolved));
+  assert.equal(closed.body.results[0].providerStatus, "resolved");
+  const after = await trustedOccurrence(box.runtime.stateFile, incidentId, {
+    integrationId: "grafana-lab",
+    cluster: "lab",
+    namespace: "kafka",
+  });
+  assert.equal(after.providerStatus, "resolved");
+  const demoRow = await trustedOccurrence(box.runtime.stateFile, incidentId, {
+    integrationId: "grafana-demo",
+    cluster: "demo",
+    namespace: "kafka",
+  });
+  assert.equal(demoRow.providerStatus, "firing");
+  assert.equal(demoRow.cluster, "demo");
+  const minimal = path.join(box.dir, "minimal-webhooks.json");
+  await writeFile(minimal, `${JSON.stringify({
+    version: 1,
+    occurrences: {
+      shortcut: {
+        incidentId,
+        provider: "grafana",
+        providerStatus: "firing",
+        cluster: "demo",
+        namespace: "kafka",
+      },
+    },
+  })}\n`);
+  assert.equal(await trustedOccurrence(minimal, incidentId), null);
+  assert.equal(await trustedOccurrence(minimal, incidentId, { cluster: "demo", namespace: "kafka" }), null);
+});

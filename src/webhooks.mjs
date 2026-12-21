@@ -886,10 +886,39 @@ export async function startWebhookServer(config, runtime, tlsMaterial) {
   return server;
 }
 
-export async function trustedOccurrence(stateFile, incidentId) {
+function receiverRecord(item) {
+  if (!item || typeof item !== "object" || Array.isArray(item)) return false;
+  if (item.verifiedRecovery !== false) return false;
+  if (typeof item.provider !== "string" || !PROVIDERS.has(item.provider)) return false;
+  if (typeof item.integrationId !== "string" || !ID_PATTERN.test(item.integrationId)) return false;
+  if (typeof item.occurrenceId !== "string" || item.occurrenceId.length === 0 || item.occurrenceId.length > 180) return false;
+  if (typeof item.lookupId !== "string" || item.lookupId.length === 0 || item.lookupId.length > 128) return false;
+  if (item.occurrenceId !== item.lookupId && !item.occurrenceId.startsWith(`${item.lookupId}:`)) return false;
+  if (typeof item.cluster !== "string" || !ID_PATTERN.test(item.cluster)) return false;
+  if (typeof item.namespace !== "string" || !ID_PATTERN.test(item.namespace)) return false;
+  if (item.incidentId !== `${item.provider}:${item.occurrenceId}`) return false;
+  if (typeof item.providerStatus !== "string" || item.providerStatus.length === 0) return false;
+  if (!Array.isArray(item.notifications) || item.notifications.length === 0) return false;
+  if (!item.notifications.every((id) => typeof id === "string" && /^[a-f0-9]{32}$/.test(id))) return false;
+  return true;
+}
+
+export async function trustedOccurrence(stateFile, incidentId, binding = null) {
   if (typeof incidentId !== "string" || incidentId.length === 0 || incidentId.length > 201) return null;
   const state = await readState(stateFile);
-  return Object.values(state.occurrences).find((item) => item && item.incidentId === incidentId) ?? null;
+  let matches = Object.values(state.occurrences).filter((item) => receiverRecord(item) && item.incidentId === incidentId);
+  if (binding && typeof binding === "object" && !Array.isArray(binding)) {
+    const integrationId = typeof binding.integrationId === "string" ? binding.integrationId : "";
+    const cluster = typeof binding.cluster === "string" ? binding.cluster : "";
+    const namespace = typeof binding.namespace === "string" ? binding.namespace : "";
+    if (integrationId) matches = matches.filter((item) => item.integrationId === integrationId);
+    if (cluster) matches = matches.filter((item) => item.cluster === cluster);
+    if (namespace) matches = matches.filter((item) => item.namespace === namespace);
+  }
+  // Two integrations can share a provider occurrence id. Returning the first row
+  // would let one target authorize the other. Zero or several rows is not a match.
+  if (matches.length !== 1) return null;
+  return matches[0];
 }
 
 export async function lookupOccurrences(stateFile, source, id) {
