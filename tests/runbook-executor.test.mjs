@@ -2224,6 +2224,14 @@ test("equals forms and blank values do not fall back to the live files", async (
   assert.notEqual(swallowed.status, 0);
   assert.match(swallowed.stderr, /equals form is not accepted/);
   assert.doesNotMatch(swallowed.stdout, /Preview runs nothing/);
+  const keptWord = spawnSync(process.execPath, [
+    path.join(root, "src/cli.mjs"), "runbooks", "preview",
+    `--incident=${incidentFile}`,
+    "--config",
+  ], { cwd, env: quietEnv(cwd), encoding: "utf8" });
+  assert.notEqual(keptWord.status, 0);
+  assert.match(keptWord.stderr, /--config needs a file/);
+  assert.doesNotMatch(keptWord.stdout, /Preview runs nothing/);
   const configEquals = spawnSync(process.execPath, [
     path.join(root, "src/cli.mjs"), "runbooks", "preview",
     "--incident", incidentFile,
@@ -2566,6 +2574,52 @@ test("an older incident-only record cannot spend the same approval again", async
   }), /older incident record/);
   assert.equal(calls.length, 1);
   assert.equal(await readFile(stateFile, "utf8"), ambiguousBody);
+});
+
+test("a different integration does not take a spent legacy approval", async () => {
+  const runbooks = await examples();
+  const envs = environments("ask");
+  const owner = incident({ integrationId: "grafana-a" });
+  const other = incident({ integrationId: "grafana-b" });
+  const approval = buildApproval(buildPlan({
+    incident: owner, runbooks, environments: envs, now: NOW, executionEnabled: true,
+  }), { now: NOW, decision: "confirm" });
+  const dir = await mkdtemp(path.join(tmpdir(), "kafka-sre-executor-legacy-order-"));
+  const stateFile = path.join(dir, "executor.json");
+  const calls = [];
+  const executor = async (step) => { calls.push(step.argv.join(" ")); return { ok: true }; };
+  const spent = await replayIncident({
+    incident: owner, runbooks, environments: envs, executionEnabled: true, approval, now: NOW, stateFile, executor,
+  });
+  assert.equal(spent.calls, 1);
+  assert.equal(calls.length, 1);
+  const saved = JSON.parse(await readFile(stateFile, "utf8"));
+  const row = saved.incidents[occurrenceKey(owner)];
+  assert.ok(row);
+  assert.ok(Object.keys(row.approvals).length >= 1);
+  await writeFile(stateFile, `${JSON.stringify({ version: 1, incidents: { [owner.id]: row } })}\n`);
+
+  const visitor = await replayIncident({
+    incident: other, runbooks, environments: envs, executionEnabled: true, now: NOW, stateFile, executor,
+  });
+  assert.equal(visitor.calls, 0);
+  assert.equal(visitor.decisions[0].reason, "awaiting-approval");
+  assert.equal(calls.length, 1);
+  const parked = JSON.parse(await readFile(stateFile, "utf8"));
+  assert.deepEqual(parked.incidents[owner.id].approvals, row.approvals);
+  assert.equal(parked.incidents[occurrenceKey(other)].steps["inspect-consumer-lag"], undefined);
+  assert.deepEqual(parked.incidents[occurrenceKey(other)].approvals, {});
+
+  const again = await replayIncident({
+    incident: owner, runbooks, environments: envs, executionEnabled: true, approval, now: NOW, stateFile, executor,
+  });
+  assert.equal(again.calls, 0);
+  assert.equal(again.decisions[0].reason, "duplicate");
+  assert.equal(calls.length, 1);
+  const migrated = JSON.parse(await readFile(stateFile, "utf8"));
+  assert.equal(Object.hasOwn(migrated.incidents, owner.id), false);
+  assert.deepEqual(migrated.incidents[occurrenceKey(owner)].approvals, row.approvals);
+  assert.deepEqual(migrated.incidents[occurrenceKey(other)].approvals, {});
 });
 
 test("execute does not write through a symlinked parent directory", async () => {

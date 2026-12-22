@@ -559,19 +559,38 @@ function bucket(state, incidentId, scope = "") {
   return row;
 }
 
-// An older file keys the row by incident id only. Move that row onto this
-// target when no other target already has one, so a spent approval stays spent.
-// Two targets make the old row ambiguous, and execution stops before a call.
-function settleLegacyRecord(state, incidentId, scope) {
+function presentedApprovalHashes(approval) {
+  const pair = approvalPair(approval);
+  const hashes = [];
+  if (pair.plan && typeof pair.plan === "object") hashes.push(approvalHash(pair.plan));
+  if (pair.step && typeof pair.step === "object") hashes.push(approvalHash(pair.step));
+  return hashes;
+}
+
+function rowCarriesSpend(row) {
+  if (!plainObject(row)) return false;
+  const approvals = plainObject(row.approvals) ? Object.keys(row.approvals).length : 0;
+  const steps = plainObject(row.steps) ? Object.keys(row.steps).length : 0;
+  return approvals > 0 || steps > 0;
+}
+
+// An older file keys the row by incident id only. The spent hashes stay there
+// until the approval presented for this integration matches one of them.
+// Another integration does not receive the row. A different target that already
+// has a step or an approval makes the old row ambiguous.
+function settleLegacyRecord(state, incidentId, scope, approval) {
   if (!plainObject(state?.incidents) || typeof incidentId !== "string" || !Object.hasOwn(state.incidents, incidentId)) return;
   const cluster = String(scope ?? "").split("\n")[1] ?? "";
   const destination = `${incidentId}\n${scope}`;
   const prefix = `${incidentId}\n`;
   const others = Object.keys(state.incidents).filter((key) => key.startsWith(prefix) && key !== destination);
-  if (!cluster || others.length > 0) {
+  const legacy = state.incidents[incidentId];
+  const owned = presentedApprovalHashes(approval).some((hash) => Object.hasOwn(legacy?.approvals ?? {}, hash));
+  const busy = others.some((key) => rowCarriesSpend(state.incidents[key]));
+  if (!cluster || busy) {
     throw new Error("The executor state is an older incident record and its target is not one binding.");
   }
-  const legacy = state.incidents[incidentId];
+  if (!owned) return;
   if (!Object.hasOwn(state.incidents, destination)) {
     state.incidents[destination] = legacy;
   } else {
@@ -1020,7 +1039,7 @@ export async function replayIncident({
           let checked = freshPlan();
           let freshStep = checked.steps.find((item) => item.id === step.id) ?? step;
           let scope = scopeText(checked);
-          if (!checked.stopped) settleLegacyRecord(loaded, checked.incidentId, scope);
+          if (!checked.stopped) settleLegacyRecord(loaded, checked.incidentId, scope, approval);
           let record = bucket(loaded, checked.incidentId, scope);
           const refusalOf = (checkedPlan, stepPlan) => {
             if (checkedPlan.stopped) return checkedPlan.stopped;

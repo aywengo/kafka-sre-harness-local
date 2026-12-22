@@ -98,6 +98,8 @@ function parseArgs(argv) {
       const repeated = key === "alternative" || key === "link" || key === "finding-key" || key === "resource"
         || key === "symptom" || key === "ruled-out" || key === "decision-id" || key === "gitops-ref"
         || key === "verified-check" || key === "ro-bind";
+      // Runbook equals forms are rejected later. Leave the next word unconsumed.
+      const equalsForm = cmd === "runbooks" && key.includes("=");
       if (repeated) {
         if (!hasValue) flags[key] = true;
         else {
@@ -106,7 +108,7 @@ function parseArgs(argv) {
           else flags[key] = [next];
           i += 1;
         }
-      } else if (!hasValue) flags[key] = true;
+      } else if (!hasValue || equalsForm) flags[key] = true;
       else {
         flags[key] = next;
         i += 1;
