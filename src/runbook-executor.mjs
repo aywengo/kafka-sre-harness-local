@@ -593,9 +593,33 @@ function legacyRow(state, incidentId) {
   return state.incidents[incidentId];
 }
 
-function ownsLegacy(legacy, approval) {
-  if (!legacy) return false;
-  return presentedApprovalHashes(approval).some((hash) => Object.hasOwn(legacy.approvals ?? {}, hash));
+function bindsThisTarget(candidate, plan) {
+  if (!candidate || typeof candidate !== "object" || Array.isArray(candidate) || !plan) return false;
+  const target = candidate.target;
+  if (!target || typeof target !== "object") return false;
+  return candidate.incidentId === plan.incidentId
+    && (candidate.integrationId || "") === (plan.integrationId || "")
+    && (target.cluster || "") === (plan.target?.cluster || "")
+    && (target.namespace || "") === (plan.target?.namespace || "");
+}
+
+// A hash hit is ownership only when that approval object binds to this incident,
+// integration, cluster, and namespace. Another target's approval does not.
+function ownsLegacy(legacy, approval, plan) {
+  if (!legacy || !plan) return false;
+  const pair = approvalPair(approval);
+  const candidates = [pair.plan, pair.step].filter((item) => item && typeof item === "object");
+  return candidates.some((candidate) => bindsThisTarget(candidate, plan) && Object.hasOwn(legacy.approvals ?? {}, approvalHash(candidate)));
+}
+
+// Drop only the failed step. Approvals and every other step stay visible.
+function legacyWithoutFailedStep(legacy, stepId) {
+  if (!legacy || legacy.steps?.[stepId]?.status !== "failed") return legacy ?? null;
+  const steps = Object.create(null);
+  for (const [id, entry] of Object.entries(legacy.steps)) {
+    if (id !== stepId) steps[id] = entry;
+  }
+  return { approvals: legacy.approvals ?? Object.create(null), steps };
 }
 
 function legacyBusy(state, incidentId, scope) {
@@ -1064,28 +1088,21 @@ export async function replayIncident({
           const createdKeys = new Set();
           if (!Object.hasOwn(loaded.incidents, destinationOf())) createdKeys.add(destinationOf());
           let record = bucket(loaded, checked.incidentId, scope);
-          const NO_PERSIST = new Set(["read-only", "proposal-only", "stopped", "awaiting-approval"]);
           const legacyPresent = () => Object.hasOwn(loaded.incidents, checked.incidentId);
           const dropEmptyCreated = () => {
             for (const key of createdKeys) {
               if (!rowCarriesSpend(loaded.incidents[key])) delete loaded.incidents[key];
             }
           };
-          // Ownership is the presented approval hash plus one target. A refusal
-          // or any other visitor leaves the incident-id row where it is.
+          // The row moves only for a real run or a reconcile that rewrites a step,
+          // and only when the presented approval binds to this target.
           const claimOwnerNow = () => {
             const row = legacyRow(loaded, checked.incidentId);
             const clusterName = String(scope).split("\n")[1] ?? "";
-            if (!ownsLegacy(row, approval) || !clusterName) return false;
+            if (!ownsLegacy(row, approval, checked) || !clusterName) return false;
             return !legacyBusy(loaded, checked.incidentId, scope);
           };
-          const holdLegacy = (reason, checkedPlan) => {
-            if (!legacyPresent()) return false;
-            if (NO_PERSIST.has(reason) || checkedPlan.stopped) return true;
-            if (claimOwnerNow()) return false;
-            const spent = rowCarriesSpend(loaded.incidents[destinationOf()]);
-            return reason === "duplicate" || reason === "uncertain" || !spent;
-          };
+          const recordChanged = (reason) => reason === "already-applied" || reason === "failed";
           const refusalOf = (checkedPlan, stepPlan) => {
             if (checkedPlan.stopped) return checkedPlan.stopped;
             if (checkedPlan.status !== "firing") return checkedPlan.status === "resolved" ? "resolved" : "incident-not-firing";
@@ -1126,9 +1143,29 @@ export async function replayIncident({
                 finalVerdict: reason === "read-only" ? "deny" : reason,
               });
             }
-            if (holdLegacy(reason, checkedPlan)) {
+            if (legacyPresent()) {
               dropEmptyCreated();
               return;
+            }
+            await saveState(stateFile, loaded, persist);
+          };
+          const finishDecision = async (reason, checkedPlan, stepPlan) => {
+            plan.decisions.push({ stepId: step.id, reason });
+            if (STOP.has(reason)) stop = true;
+            if (GATE_REFUSALS.has(reason)) {
+              await auditLive(checkedPlan, stepPlan, {
+                operator: "not-asked",
+                review: null,
+                finalVerdict: reason === "read-only" ? "deny" : reason,
+              });
+            }
+            if (legacyPresent() && !recordChanged(reason)) {
+              dropEmptyCreated();
+              return;
+            }
+            if (recordChanged(reason) && legacyPresent() && claimOwnerNow()) {
+              settleLegacyRecord(loaded, checked.incidentId, scope);
+              record = loaded.incidents[destinationOf()];
             }
             await saveState(stateFile, loaded, persist);
           };
@@ -1138,7 +1175,8 @@ export async function replayIncident({
             return;
           }
           const legacyNow = legacyRow(loaded, checked.incidentId);
-          if (ownsLegacy(legacyNow, approval) && !claimOwnerNow()) {
+          let omitFailedLegacy = false;
+          if (ownsLegacy(legacyNow, approval, checked) && !claimOwnerNow()) {
             dropEmptyCreated();
             throw new Error("The executor state is an older incident record and its target is not one binding.");
           }
@@ -1177,29 +1215,13 @@ export async function replayIncident({
                 decision = { call: false, reason: legacyStatus === "executed" ? "duplicate" : "uncertain" };
               } else {
                 delete record.steps[step.id];
-                decision = authorize(freshStep, checked, approval, record, seenApprovals, null);
+                omitFailedLegacy = true;
+                decision = authorize(freshStep, checked, approval, record, seenApprovals, legacyWithoutFailedStep(legacyNow, step.id));
               }
             }
           }
           if (!decision.call) {
-            plan.decisions.push({ stepId: step.id, reason: decision.reason });
-            if (STOP.has(decision.reason)) stop = true;
-            if (GATE_REFUSALS.has(decision.reason)) {
-              await auditLive(checked, freshStep, {
-                operator: "not-asked",
-                review: null,
-                finalVerdict: decision.reason === "read-only" ? "deny" : decision.reason,
-              });
-            }
-            if (holdLegacy(decision.reason, checked)) {
-              dropEmptyCreated();
-              return;
-            }
-            if (claimOwnerNow() && !NO_PERSIST.has(decision.reason) && !checked.stopped) {
-              settleLegacyRecord(loaded, checked.incidentId, scope);
-              record = loaded.incidents[destinationOf()];
-            }
-            await saveState(stateFile, loaded, persist);
+            await finishDecision(decision.reason, checked, freshStep);
             return;
           }
           let review = null;
@@ -1266,8 +1288,9 @@ export async function replayIncident({
             scope = scopeText(checked);
             if (!Object.hasOwn(loaded.incidents, destinationOf())) createdKeys.add(destinationOf());
             record = bucket(loaded, checked.incidentId, scope);
-            const lateLegacy = legacyRow(loaded, checked.incidentId);
-            if (ownsLegacy(lateLegacy, approval) && !claimOwnerNow()) {
+            const lateRow = legacyRow(loaded, checked.incidentId);
+            const lateLegacy = omitFailedLegacy ? legacyWithoutFailedStep(lateRow, step.id) : lateRow;
+            if (ownsLegacy(lateLegacy, approval, checked) && !claimOwnerNow()) {
               dropEmptyCreated();
               throw new Error("The executor state is an older incident record and its target is not one binding.");
             }
@@ -1277,24 +1300,7 @@ export async function replayIncident({
                 await loopLock.release();
                 loopLock = null;
               }
-              plan.decisions.push({ stepId: step.id, reason: decision.reason });
-              if (STOP.has(decision.reason)) stop = true;
-              if (GATE_REFUSALS.has(decision.reason)) {
-                await auditLive(checked, freshStep, {
-                  operator: "not-asked",
-                  review: null,
-                  finalVerdict: decision.reason === "read-only" ? "deny" : decision.reason,
-                });
-              }
-              if (holdLegacy(decision.reason, checked)) {
-                dropEmptyCreated();
-                return;
-              }
-              if (claimOwnerNow() && !NO_PERSIST.has(decision.reason) && !checked.stopped) {
-                settleLegacyRecord(loaded, checked.incidentId, scope);
-                record = loaded.incidents[destinationOf()];
-              }
-              await saveState(stateFile, loaded, persist);
+              await finishDecision(decision.reason, checked, freshStep);
               return;
             }
           }
@@ -1306,7 +1312,7 @@ export async function replayIncident({
             }
             plan.decisions.push({ stepId: step.id, reason: "uncertain" });
             stop = true;
-            if (legacyPresent() && !rowCarriesSpend(loaded.incidents[destinationOf()])) dropEmptyCreated();
+            if (legacyPresent()) dropEmptyCreated();
             else await saveState(stateFile, loaded, persist);
             return;
           }
