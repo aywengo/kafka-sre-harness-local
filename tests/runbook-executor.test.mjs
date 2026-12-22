@@ -2599,16 +2599,14 @@ test("a different integration does not take a spent legacy approval", async () =
   assert.ok(Object.keys(row.approvals).length >= 1);
   await writeFile(stateFile, `${JSON.stringify({ version: 1, incidents: { [owner.id]: row } })}\n`);
 
+  const parkedBody = await readFile(stateFile, "utf8");
   const visitor = await replayIncident({
     incident: other, runbooks, environments: envs, executionEnabled: true, now: NOW, stateFile, executor,
   });
   assert.equal(visitor.calls, 0);
-  assert.equal(visitor.decisions[0].reason, "awaiting-approval");
+  assert.equal(visitor.decisions[0].reason, "duplicate");
   assert.equal(calls.length, 1);
-  const parked = JSON.parse(await readFile(stateFile, "utf8"));
-  assert.deepEqual(parked.incidents[owner.id].approvals, row.approvals);
-  assert.equal(parked.incidents[occurrenceKey(other)].steps["inspect-consumer-lag"], undefined);
-  assert.deepEqual(parked.incidents[occurrenceKey(other)].approvals, {});
+  assert.equal(await readFile(stateFile, "utf8"), parkedBody);
 
   const again = await replayIncident({
     incident: owner, runbooks, environments: envs, executionEnabled: true, approval, now: NOW, stateFile, executor,
@@ -2619,7 +2617,122 @@ test("a different integration does not take a spent legacy approval", async () =
   const migrated = JSON.parse(await readFile(stateFile, "utf8"));
   assert.equal(Object.hasOwn(migrated.incidents, owner.id), false);
   assert.deepEqual(migrated.incidents[occurrenceKey(owner)].approvals, row.approvals);
-  assert.deepEqual(migrated.incidents[occurrenceKey(other)].approvals, {});
+  assert.equal(migrated.incidents[occurrenceKey(owner)].steps["inspect-consumer-lag"].status, "executed");
+  assert.equal(Object.hasOwn(migrated.incidents, occurrenceKey(other)), false);
+});
+
+test("a refused visit does not rewrite a legacy incident row", async () => {
+  const runbooks = await examples();
+  const envs = environments("ask");
+  const owner = incident({ integrationId: "grafana-a" });
+  const approval = buildApproval(buildPlan({
+    incident: owner, runbooks, environments: envs, now: NOW, executionEnabled: true,
+  }), { now: NOW, decision: "confirm" });
+  const dir = await mkdtemp(path.join(tmpdir(), "kafka-sre-executor-legacy-refuse-"));
+  const stateFile = path.join(dir, "executor.json");
+  const calls = [];
+  const executor = async (step) => { calls.push(step.argv.join(" ")); return { ok: true }; };
+  const spent = await replayIncident({
+    incident: owner, runbooks, environments: envs, executionEnabled: true, approval, now: NOW, stateFile, executor,
+  });
+  assert.equal(spent.calls, 1);
+  const saved = JSON.parse(await readFile(stateFile, "utf8"));
+  const row = saved.incidents[occurrenceKey(owner)];
+  const legacyBody = `${JSON.stringify({ version: 1, incidents: { [owner.id]: row } })}\n`;
+  await writeFile(stateFile, legacyBody);
+  const readOnly = await replayIncident({
+    incident: owner, runbooks, environments: environments("read-only"), executionEnabled: true, approval, now: NOW, stateFile, executor,
+  });
+  assert.equal(readOnly.calls, 0);
+  assert.equal(readOnly.decisions[0].reason, "read-only");
+  assert.equal(calls.length, 1);
+  assert.equal(await readFile(stateFile, "utf8"), legacyBody);
+  const proposal = await replayIncident({
+    incident: owner, runbooks, environments: envs, executionEnabled: false, approval, now: NOW, stateFile, executor,
+  });
+  assert.equal(proposal.calls, 0);
+  assert.equal(proposal.decisions[0].reason, "proposal-only");
+  assert.equal(calls.length, 1);
+  assert.equal(await readFile(stateFile, "utf8"), legacyBody);
+  const waitingBody = `${JSON.stringify({ version: 1, incidents: { [owner.id]: { approvals: row.approvals, steps: {} } } })}\n`;
+  await writeFile(stateFile, waitingBody);
+  const waiting = await replayIncident({
+    incident: owner, runbooks, environments: envs, executionEnabled: true, now: NOW, stateFile, executor,
+  });
+  assert.equal(waiting.calls, 0);
+  assert.equal(waiting.decisions[0].reason, "awaiting-approval");
+  assert.equal(calls.length, 1);
+  assert.equal(await readFile(stateFile, "utf8"), waitingBody);
+});
+
+test("a legacy executed step is not run when the scoped entry is missing or failed", async () => {
+  const runbooks = await examples();
+  const envs = environments("allow-all");
+  const owner = incident({ integrationId: "grafana-a" });
+  const dir = await mkdtemp(path.join(tmpdir(), "kafka-sre-executor-legacy-force-"));
+  const stateFile = path.join(dir, "executor.json");
+  const calls = [];
+  const executor = async (step) => { calls.push(step.argv.join(" ")); return { ok: true }; };
+  const spent = await replayIncident({
+    incident: owner, runbooks, environments: envs, executionEnabled: true, now: NOW, stateFile, executor,
+  });
+  assert.equal(spent.calls, 1);
+  assert.equal(calls.length, 1);
+  const saved = JSON.parse(await readFile(stateFile, "utf8"));
+  const row = saved.incidents[occurrenceKey(owner)];
+  assert.equal(row.steps["inspect-consumer-lag"].status, "executed");
+  const legacyBody = `${JSON.stringify({ version: 1, incidents: { [owner.id]: row } })}\n`;
+  await writeFile(stateFile, legacyBody);
+  const missing = await replayIncident({
+    incident: owner, runbooks, environments: envs, executionEnabled: true, now: NOW, stateFile, executor,
+  });
+  assert.equal(missing.calls, 0);
+  assert.equal(missing.decisions[0].reason, "duplicate");
+  assert.equal(calls.length, 1);
+  assert.equal(await readFile(stateFile, "utf8"), legacyBody);
+  const again = await replayIncident({
+    incident: owner, runbooks, environments: envs, executionEnabled: true, now: NOW, stateFile, executor,
+  });
+  assert.equal(again.calls, 0);
+  assert.equal(again.decisions[0].reason, "duplicate");
+  assert.equal(calls.length, 1);
+  assert.equal(await readFile(stateFile, "utf8"), legacyBody);
+  const uncertainRow = { approvals: row.approvals, steps: { "inspect-consumer-lag": { status: "uncertain", at: NOW } } };
+  const uncertainBody = `${JSON.stringify({ version: 1, incidents: { [owner.id]: uncertainRow } })}\n`;
+  await writeFile(stateFile, uncertainBody);
+  const uncertain = await replayIncident({
+    incident: owner, runbooks, environments: envs, executionEnabled: true, now: NOW, stateFile, executor,
+  });
+  assert.equal(uncertain.calls, 0);
+  assert.equal(uncertain.decisions[0].reason, "uncertain");
+  assert.equal(calls.length, 1);
+  assert.equal(await readFile(stateFile, "utf8"), uncertainBody);
+  const startedRow = { approvals: row.approvals, steps: { "inspect-consumer-lag": { status: "started", at: NOW } } };
+  const startedBody = `${JSON.stringify({ version: 1, incidents: { [owner.id]: startedRow } })}\n`;
+  await writeFile(stateFile, startedBody);
+  const started = await replayIncident({
+    incident: owner, runbooks, environments: envs, executionEnabled: true, now: NOW, stateFile, executor,
+  });
+  assert.equal(started.calls, 0);
+  assert.equal(started.decisions[0].reason, "uncertain");
+  assert.equal(calls.length, 1);
+  assert.equal(await readFile(stateFile, "utf8"), startedBody);
+  const failedBody = `${JSON.stringify({
+    version: 1,
+    incidents: {
+      [owner.id]: row,
+      [occurrenceKey(owner)]: { approvals: {}, steps: { "inspect-consumer-lag": { status: "failed", at: NOW } } },
+    },
+  })}\n`;
+  await writeFile(stateFile, failedBody);
+  const failed = await replayIncident({
+    incident: owner, runbooks, environments: envs, executionEnabled: true, now: NOW, stateFile, executor,
+    reconcile: async () => ({ known: true, applied: false }),
+  });
+  assert.equal(failed.calls, 0);
+  assert.equal(failed.decisions[0].reason, "duplicate");
+  assert.equal(calls.length, 1);
+  assert.equal(await readFile(stateFile, "utf8"), failedBody);
 });
 
 test("execute does not write through a symlinked parent directory", async () => {

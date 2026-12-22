@@ -574,34 +574,54 @@ function rowCarriesSpend(row) {
   return approvals > 0 || steps > 0;
 }
 
-// An older file keys the row by incident id only. The spent hashes stay there
-// until the approval presented for this integration matches one of them.
-// Another integration does not receive the row. A different target that already
-// has a step or an approval makes the old row ambiguous.
-function settleLegacyRecord(state, incidentId, scope, approval) {
-  if (!plainObject(state?.incidents) || typeof incidentId !== "string" || !Object.hasOwn(state.incidents, incidentId)) return;
-  const cluster = String(scope ?? "").split("\n")[1] ?? "";
+function stepRank(status) {
+  if (status === "executed") return 3;
+  if (status === "uncertain" || status === "started") return 2;
+  if (status === "failed") return 1;
+  return 0;
+}
+
+// executed beats uncertain and started. Those beat failed.
+function stricterStep(current, incoming) {
+  if (!incoming?.status) return current;
+  if (!current?.status) return incoming;
+  return stepRank(incoming.status) > stepRank(current.status) ? incoming : current;
+}
+
+function legacyRow(state, incidentId) {
+  if (!plainObject(state?.incidents) || typeof incidentId !== "string" || !Object.hasOwn(state.incidents, incidentId)) return null;
+  return state.incidents[incidentId];
+}
+
+function ownsLegacy(legacy, approval) {
+  if (!legacy) return false;
+  return presentedApprovalHashes(approval).some((hash) => Object.hasOwn(legacy.approvals ?? {}, hash));
+}
+
+function legacyBusy(state, incidentId, scope) {
+  if (!plainObject(state?.incidents)) return false;
   const destination = `${incidentId}\n${scope}`;
   const prefix = `${incidentId}\n`;
-  const others = Object.keys(state.incidents).filter((key) => key.startsWith(prefix) && key !== destination);
-  const legacy = state.incidents[incidentId];
-  const owned = presentedApprovalHashes(approval).some((hash) => Object.hasOwn(legacy?.approvals ?? {}, hash));
-  const busy = others.some((key) => rowCarriesSpend(state.incidents[key]));
-  if (!cluster || busy) {
-    throw new Error("The executor state is an older incident record and its target is not one binding.");
-  }
-  if (!owned) return;
+  return Object.keys(state.incidents).some((key) => key.startsWith(prefix) && key !== destination && rowCarriesSpend(state.incidents[key]));
+}
+
+// Move the incident-id row onto this target only after ownership is unique.
+// A refused visit never calls this. Shared step ids keep the stricter status.
+function settleLegacyRecord(state, incidentId, scope) {
+  const legacy = legacyRow(state, incidentId);
+  if (!legacy) return;
+  const destination = `${incidentId}\n${scope}`;
   if (!Object.hasOwn(state.incidents, destination)) {
     state.incidents[destination] = legacy;
   } else {
     const dest = state.incidents[destination];
     if (!plainObject(dest.approvals)) dest.approvals = Object.create(null);
     if (!plainObject(dest.steps)) dest.steps = Object.create(null);
-    for (const [hash, entry] of Object.entries(legacy?.approvals ?? {})) {
+    for (const [hash, entry] of Object.entries(legacy.approvals ?? {})) {
       if (!Object.hasOwn(dest.approvals, hash)) dest.approvals[hash] = entry;
     }
-    for (const [stepId, entry] of Object.entries(legacy?.steps ?? {})) {
-      if (!Object.hasOwn(dest.steps, stepId)) dest.steps[stepId] = entry;
+    for (const [stepId, entry] of Object.entries(legacy.steps ?? {})) {
+      dest.steps[stepId] = stricterStep(dest.steps[stepId], entry);
     }
   }
   delete state.incidents[incidentId];
@@ -885,7 +905,7 @@ async function assertNotSymlink(file) {
   }
 }
 
-function decideApproval(approval, plan, record, kind, stepId, seen) {
+function decideApproval(approval, plan, record, kind, stepId, seen, legacy) {
   if (!approval || typeof approval !== "object" || Array.isArray(approval)) return { call: false, reason: "awaiting-approval" };
   if (approval.decision !== "confirm") {
     if (approval.decision === "decline") return { call: false, reason: "declined" };
@@ -898,12 +918,13 @@ function decideApproval(approval, plan, record, kind, stepId, seen) {
   const expected = expectedBinding(plan, kind, kind === "step" ? stepId : null);
   if (!approvalMatches(approval, expected)) return { call: false, reason: "stale-approval" };
   const hash = approvalHash(approval);
+  const spent = Object.hasOwn(record.approvals, hash) || Boolean(legacy && Object.hasOwn(legacy.approvals ?? {}, hash));
   // A hash used earlier in this same run still covers the later confirm steps. A later run does not.
-  if (Object.hasOwn(record.approvals, hash) && !(seen && seen.has(hash))) return { call: false, reason: "reused-approval" };
+  if (spent && !(seen && seen.has(hash))) return { call: false, reason: "reused-approval" };
   return { call: true, reason: kind === "step" ? "step-approved" : "plan-approved", hash };
 }
 
-function authorize(step, plan, approval, record, seen) {
+function authorize(step, plan, approval, record, seen, legacy) {
   if (plan.trust === "read-only") return { call: false, reason: "read-only" };
   if (plan.status !== "firing") {
     return { call: false, reason: plan.status === "resolved" ? "resolved" : "incident-not-firing" };
@@ -914,7 +935,7 @@ function authorize(step, plan, approval, record, seen) {
   if (!step.enabled) return { call: false, reason: "disabled" };
   if (step.lagForbidden) return { call: false, reason: "disabled" };
   if (!plan.executionEnabled) return { call: false, reason: "proposal-only" };
-  const prior = record.steps[step.id];
+  const prior = stricterStep(record.steps[step.id], legacy?.steps?.[step.id]);
   if (prior?.status === "executed") return { call: false, reason: "duplicate" };
   if (prior?.status === "started" || prior?.status === "uncertain") return { call: false, reason: "uncertain" };
   if (prior) return { call: false, reason: "reconcile" };
@@ -924,13 +945,13 @@ function authorize(step, plan, approval, record, seen) {
   }
   const pair = approvalPair(approval);
   if (step.destructive || step.disposition === "approve-step") {
-    const planDecision = decideApproval(pair.plan, plan, record, "plan", null, seen);
+    const planDecision = decideApproval(pair.plan, plan, record, "plan", null, seen, legacy);
     if (!planDecision.call) return planDecision;
-    const stepDecision = decideApproval(pair.step, plan, record, "step", step.id, seen);
+    const stepDecision = decideApproval(pair.step, plan, record, "step", step.id, seen, legacy);
     if (!stepDecision.call) return stepDecision;
     return { call: true, reason: "step-approved", hash: stepDecision.hash, hashes: [planDecision.hash, stepDecision.hash] };
   }
-  return decideApproval(pair.plan, plan, record, "plan", null, seen);
+  return decideApproval(pair.plan, plan, record, "plan", null, seen, legacy);
 }
 
 async function reconcilePrior(reconcile, step) {
@@ -1026,7 +1047,7 @@ export async function replayIncident({
             if (!refreshed?.incident || !Array.isArray(refreshed.environments)) {
               plan.decisions.push({ stepId: step.id, reason: "incident-not-firing" });
               stop = true;
-              await saveState(stateFile, loaded, persist);
+              if (!Object.hasOwn(loaded.incidents ?? {}, plan.incidentId)) await saveState(stateFile, loaded, persist);
               return;
             }
             planArgs.incident = refreshed.incident;
@@ -1039,8 +1060,32 @@ export async function replayIncident({
           let checked = freshPlan();
           let freshStep = checked.steps.find((item) => item.id === step.id) ?? step;
           let scope = scopeText(checked);
-          if (!checked.stopped) settleLegacyRecord(loaded, checked.incidentId, scope, approval);
+          const destinationOf = () => `${checked.incidentId}\n${scope}`;
+          const createdKeys = new Set();
+          if (!Object.hasOwn(loaded.incidents, destinationOf())) createdKeys.add(destinationOf());
           let record = bucket(loaded, checked.incidentId, scope);
+          const NO_PERSIST = new Set(["read-only", "proposal-only", "stopped", "awaiting-approval"]);
+          const legacyPresent = () => Object.hasOwn(loaded.incidents, checked.incidentId);
+          const dropEmptyCreated = () => {
+            for (const key of createdKeys) {
+              if (!rowCarriesSpend(loaded.incidents[key])) delete loaded.incidents[key];
+            }
+          };
+          // Ownership is the presented approval hash plus one target. A refusal
+          // or any other visitor leaves the incident-id row where it is.
+          const claimOwnerNow = () => {
+            const row = legacyRow(loaded, checked.incidentId);
+            const clusterName = String(scope).split("\n")[1] ?? "";
+            if (!ownsLegacy(row, approval) || !clusterName) return false;
+            return !legacyBusy(loaded, checked.incidentId, scope);
+          };
+          const holdLegacy = (reason, checkedPlan) => {
+            if (!legacyPresent()) return false;
+            if (NO_PERSIST.has(reason) || checkedPlan.stopped) return true;
+            if (claimOwnerNow()) return false;
+            const spent = rowCarriesSpend(loaded.incidents[destinationOf()]);
+            return reason === "duplicate" || reason === "uncertain" || !spent;
+          };
           const refusalOf = (checkedPlan, stepPlan) => {
             if (checkedPlan.stopped) return checkedPlan.stopped;
             if (checkedPlan.status !== "firing") return checkedPlan.status === "resolved" ? "resolved" : "incident-not-firing";
@@ -1081,6 +1126,10 @@ export async function replayIncident({
                 finalVerdict: reason === "read-only" ? "deny" : reason,
               });
             }
+            if (holdLegacy(reason, checkedPlan)) {
+              dropEmptyCreated();
+              return;
+            }
             await saveState(stateFile, loaded, persist);
           };
           const blocked = refusalOf(checked, freshStep);
@@ -1088,22 +1137,29 @@ export async function replayIncident({
             await stopFor(blocked, checked, freshStep);
             return;
           }
-          let decision = authorize(freshStep, checked, approval, record, seenApprovals);
+          const legacyNow = legacyRow(loaded, checked.incidentId);
+          if (ownsLegacy(legacyNow, approval) && !claimOwnerNow()) {
+            dropEmptyCreated();
+            throw new Error("The executor state is an older incident record and its target is not one binding.");
+          }
+          let decision = authorize(freshStep, checked, approval, record, seenApprovals, legacyNow);
           if (decision.reason === "uncertain" && typeof reconcile === "function") {
             const priorStatus = record.steps[step.id]?.status;
-            const judged = await reconcilePrior(reconcile, step);
-            if (priorStatus === "uncertain" && judged.mark === "executed") {
-              record.steps[step.id] = { status: "executed", at: plan.now };
-              decision = { call: false, reason: "already-applied" };
-              await unlinkClaim(durable, checked.incidentId, step.id, scope);
-            } else if ((priorStatus === "uncertain" || priorStatus === "started") && judged.proceed === true) {
-              record.steps[step.id] = { status: "failed", at: plan.now };
-              decision = { call: false, reason: "failed" };
-              await unlinkClaim(durable, checked.incidentId, step.id, scope);
-            } else if (judged.mark === "executed") {
-              record.steps[step.id] = { status: "executed", at: plan.now };
-              decision = { call: false, reason: "already-applied" };
-              await unlinkClaim(durable, checked.incidentId, step.id, scope);
+            if (priorStatus === "uncertain" || priorStatus === "started") {
+              const judged = await reconcilePrior(reconcile, step);
+              if (priorStatus === "uncertain" && judged.mark === "executed") {
+                record.steps[step.id] = { status: "executed", at: plan.now };
+                decision = { call: false, reason: "already-applied" };
+                await unlinkClaim(durable, checked.incidentId, step.id, scope);
+              } else if (judged.proceed === true) {
+                record.steps[step.id] = { status: "failed", at: plan.now };
+                decision = { call: false, reason: "failed" };
+                await unlinkClaim(durable, checked.incidentId, step.id, scope);
+              } else if (judged.mark === "executed") {
+                record.steps[step.id] = { status: "executed", at: plan.now };
+                decision = { call: false, reason: "already-applied" };
+                await unlinkClaim(durable, checked.incidentId, step.id, scope);
+              }
             }
           }
           if (decision.reason === "reconcile") {
@@ -1116,9 +1172,12 @@ export async function replayIncident({
                 if (judged.mark) await unlinkClaim(durable, checked.incidentId, step.id, scope);
               } else if (record.steps[step.id]?.status === "uncertain" || record.steps[step.id]?.status === "started") {
                 decision = { call: false, reason: "uncertain" };
+              } else if (stepRank(legacyNow?.steps?.[step.id]?.status) > stepRank("failed")) {
+                const legacyStatus = legacyNow.steps[step.id].status;
+                decision = { call: false, reason: legacyStatus === "executed" ? "duplicate" : "uncertain" };
               } else {
                 delete record.steps[step.id];
-                decision = authorize(freshStep, checked, approval, record, seenApprovals);
+                decision = authorize(freshStep, checked, approval, record, seenApprovals, null);
               }
             }
           }
@@ -1131,6 +1190,14 @@ export async function replayIncident({
                 review: null,
                 finalVerdict: decision.reason === "read-only" ? "deny" : decision.reason,
               });
+            }
+            if (holdLegacy(decision.reason, checked)) {
+              dropEmptyCreated();
+              return;
+            }
+            if (claimOwnerNow() && !NO_PERSIST.has(decision.reason) && !checked.stopped) {
+              settleLegacyRecord(loaded, checked.incidentId, scope);
+              record = loaded.incidents[destinationOf()];
             }
             await saveState(stateFile, loaded, persist);
             return;
@@ -1146,7 +1213,8 @@ export async function replayIncident({
               plan.decisions.push({ stepId: step.id, reason: "verifier" });
               stop = true;
               await auditLive(checked, freshStep, { operator: "not-asked", review, finalVerdict: "block" });
-              await saveState(stateFile, loaded, persist);
+              if (legacyPresent()) dropEmptyCreated();
+              else await saveState(stateFile, loaded, persist);
               return;
             }
           }
@@ -1157,7 +1225,8 @@ export async function replayIncident({
               if (error instanceof LoopBusyError || error?.name === "LoopBusyError") {
                 plan.decisions.push({ stepId: step.id, reason: "loop-busy" });
                 stop = true;
-                await saveState(stateFile, loaded, persist);
+                if (legacyPresent()) dropEmptyCreated();
+                else await saveState(stateFile, loaded, persist);
                 return;
               }
               throw error;
@@ -1176,7 +1245,8 @@ export async function replayIncident({
                 }
                 plan.decisions.push({ stepId: step.id, reason: "incident-not-firing" });
                 stop = true;
-                await saveState(stateFile, loaded, persist);
+                if (legacyPresent()) dropEmptyCreated();
+                else await saveState(stateFile, loaded, persist);
                 return;
               }
               planArgs.incident = again.incident;
@@ -1194,8 +1264,14 @@ export async function replayIncident({
               return;
             }
             scope = scopeText(checked);
+            if (!Object.hasOwn(loaded.incidents, destinationOf())) createdKeys.add(destinationOf());
             record = bucket(loaded, checked.incidentId, scope);
-            decision = authorize(freshStep, checked, approval, record, seenApprovals);
+            const lateLegacy = legacyRow(loaded, checked.incidentId);
+            if (ownsLegacy(lateLegacy, approval) && !claimOwnerNow()) {
+              dropEmptyCreated();
+              throw new Error("The executor state is an older incident record and its target is not one binding.");
+            }
+            decision = authorize(freshStep, checked, approval, record, seenApprovals, lateLegacy);
             if (!decision.call) {
               if (loopLock) {
                 await loopLock.release();
@@ -1210,6 +1286,14 @@ export async function replayIncident({
                   finalVerdict: decision.reason === "read-only" ? "deny" : decision.reason,
                 });
               }
+              if (holdLegacy(decision.reason, checked)) {
+                dropEmptyCreated();
+                return;
+              }
+              if (claimOwnerNow() && !NO_PERSIST.has(decision.reason) && !checked.stopped) {
+                settleLegacyRecord(loaded, checked.incidentId, scope);
+                record = loaded.incidents[destinationOf()];
+              }
               await saveState(stateFile, loaded, persist);
               return;
             }
@@ -1222,8 +1306,13 @@ export async function replayIncident({
             }
             plan.decisions.push({ stepId: step.id, reason: "uncertain" });
             stop = true;
-            await saveState(stateFile, loaded, persist);
+            if (legacyPresent() && !rowCarriesSpend(loaded.incidents[destinationOf()])) dropEmptyCreated();
+            else await saveState(stateFile, loaded, persist);
             return;
+          }
+          if (claimOwnerNow() && legacyPresent()) {
+            settleLegacyRecord(loaded, checked.incidentId, scope);
+            record = loaded.incidents[destinationOf()];
           }
           const hashes = decision.hashes ?? (decision.hash ? [decision.hash] : []);
           for (const hash of hashes) {
