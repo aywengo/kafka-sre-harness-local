@@ -67,6 +67,7 @@ import { tidyBriefText } from "./style.mjs";
 import { isDay, shiftDay, warsawClock, warsawDay } from "./time.mjs";
 import { readStateBrief } from "./state-brief.mjs";
 import { loadRunbooks, matchRunbooks } from "./runbooks.mjs";
+import { prepareRunbookFlags, runRunbookExecutorCommand } from "./runbook-executor.mjs";
 import { alertMessage, describeLoops, readLoopJoin, readLoopState, runLoops, writeLoopState } from "./loops.mjs";
 import { loadModelEnv, modelRequestOptions, resolveLlm } from "./models.mjs";
 import { loadOptionEvalConfig, resolveOptionScorerOptions } from "./option-eval-config.mjs";
@@ -97,6 +98,8 @@ function parseArgs(argv) {
       const repeated = key === "alternative" || key === "link" || key === "finding-key" || key === "resource"
         || key === "symptom" || key === "ruled-out" || key === "decision-id" || key === "gitops-ref"
         || key === "verified-check" || key === "ro-bind";
+      // Runbook equals forms are rejected later. Leave the next word unconsumed.
+      const equalsForm = cmd === "runbooks" && key.includes("=");
       if (repeated) {
         if (!hasValue) flags[key] = true;
         else {
@@ -105,7 +108,7 @@ function parseArgs(argv) {
           else flags[key] = [next];
           i += 1;
         }
-      } else if (!hasValue) flags[key] = true;
+      } else if (!hasValue || equalsForm) flags[key] = true;
       else {
         flags[key] = next;
         i += 1;
@@ -1161,6 +1164,14 @@ async function main() {
   journal timeline --incident <inc_id> | --since <6h|24h|7d|ISO> [--env <name>] [--until <ISO>] [--out] [--json]
                       historical records from actions, audit, decisions, acks, and notes; not a live cluster read
   runbooks [--match "<finding line>"] [--dir runbooks] [--examples examples/runbooks]   list runbooks, or find the one for a finding
+  runbooks preview --incident <file.json> [--config config/clusters.example.json] [--execution config/runbook-execution.json] [--dir runbooks] [--examples examples/runbooks]
+                      prints the matched runbook, the trust decision, and the manual steps; it runs nothing
+  runbooks replay --incident <file.json> [--trust read-only|ask|allow-all] [--now <ISO>] [--config config/clusters.example.json] [--execution config/runbook-execution.json] [--approval <file.json>] [--state <file.json>]
+                      replays offline at one trust level, or at all three when --trust is omitted; --trust and --now stay here; an omitted --state keeps the rehearsal in memory and this command does not write executor state
+  runbooks execute --incident <file.json> [--config config/clusters.json] [--execution config/runbook-execution.json] [--approval <file.json>] [--state .state/runbook-executor.json] [--webhooks .state/webhooks.json] [--reconcile <file.json>]
+                      runs an enabled step only when that environment turns execution on; the environment trust and the clock are read at execution, and --trust and --now are rejected in every form, including a bare flag, an empty value, and --trust= or --now=
+                      a blank value is rejected for every value-taking flag; an equals form is rejected on preview, replay, and execute even when that flag was already set, and it does not take the next word
+                      execute refuses a symlink at .state, at the state file, or in any parent of --state below the workspace; a symlink above the workspace, such as /tmp, is not a refusal
   diagnose --cluster demo [--symptom <ksre:symptom/...>] [--runbook <name>] [--finding "<line>"] [--plan <file.json>] [--config config/clusters.json] [--dry-run] [--json]
                       [--group <id>] [--topic <name>] [--broker-id <n>] [--subject <subject>]
                       runs one read-only guarded diagnostic chain on one environment, with no model: give exactly one of --symptom, --runbook,
@@ -1816,6 +1827,37 @@ Real routes stay in config/clusters.json and config/schedules.json.
     return;
   }
   if (cmd === "runbooks") {
+    if (positionals.length > 0) {
+      const mode = positionals[0];
+      const runFlags = prepareRunbookFlags(flags, mode);
+      for (const name of ["config", "webhooks", "reconcile", "lock", "outbox", "audit", "dir", "examples"]) {
+        if (runFlags[name] === true) throw new Error(`--${name} needs a file.`);
+      }
+      const asPath = (value) => (value === true ? true : (typeof value === "string" ? path.resolve(value) : undefined));
+      const code = await runRunbookExecutorCommand({
+        positionals,
+        flags: {
+          ...runFlags,
+          config: clusterFile(runFlags, mode === "execute" ? "config/clusters.json" : "config/clusters.example.json"),
+          execution: asPath(runFlags.execution),
+          dir: flagPath(runFlags, "dir", "runbooks"),
+          examples: flagPath(runFlags, "examples", path.join(path.dirname(fileURLToPath(import.meta.url)), "..", "examples", "runbooks")),
+          state: asPath(runFlags.state),
+          approval: asPath(runFlags.approval),
+          webhooks: typeof runFlags.webhooks === "string" ? path.resolve(runFlags.webhooks) : undefined,
+          reconcile: typeof runFlags.reconcile === "string" ? path.resolve(runFlags.reconcile) : undefined,
+          incident: typeof runFlags.incident === "string" ? path.resolve(runFlags.incident) : runFlags.incident,
+          lock: typeof runFlags.lock === "string" ? path.resolve(runFlags.lock) : undefined,
+          outbox: typeof runFlags.outbox === "string" ? path.resolve(runFlags.outbox) : undefined,
+          audit: typeof runFlags.audit === "string" ? path.resolve(runFlags.audit) : undefined,
+        },
+        stdout: (text) => process.stdout.write(text),
+        stderr: (text) => process.stderr.write(text),
+        loadClusters: (file) => loadClusterConfig(file),
+      });
+      if (code) process.exitCode = code;
+      return;
+    }
     // The operator's own (runbooks/, not committed) come first and hide an example of the same name.
     const own = flagPath(flags, "dir", "runbooks");
     const examples = flagPath(flags, "examples", path.join(path.dirname(fileURLToPath(import.meta.url)), "..", "examples", "runbooks"));

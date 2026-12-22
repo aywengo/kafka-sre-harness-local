@@ -204,6 +204,7 @@ The second layer is the containment. `auto` tries Seatbelt, then docker, then po
 | `src/lock.mjs` | One cluster-reading loop at a time |
 | `src/scrub.mjs` | Strips credential shapes before text is stored or shown |
 | `src/runbooks.mjs` | Loads runbooks and finds the one for a finding line |
+| `src/runbook-executor.mjs` | Opt-in runbook executor for one normalized incident. An alert can match a runbook. It cannot grant permission. Execution stays off until that environment is enabled. The webhook receiver does not call it |
 | `src/findings.mjs` | What a finding line is about, which ones match, and what changed |
 | `src/briefs.mjs` | Dated copies of briefings under `outbox/briefs/` |
 | `src/state-brief.mjs` | The state briefing written from what the checks found |
