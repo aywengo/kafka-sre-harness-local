@@ -1,0 +1,20 @@
+{
+  "receiver": "kafka-sre",
+  "status": "resolved",
+  "alerts": [
+    {
+      "status": "resolved",
+      "labels": { "alertname": "KafkaConsumerLag", "service": "orders", "namespace": "kube-system" },
+      "annotations": { "summary": "orders-group lag is climbing" },
+      "startsAt": "2026-12-21T08:00:00.000Z",
+      "endsAt": "2026-12-21T08:30:00.000Z",
+      "generatorURL": "http://127.0.0.1:9/grafana?marker=RAWMARKER-do-not-log",
+      "fingerprint": "abc123fingerprint",
+      "values": { "B": 0 },
+      "valueString": "RAWMARKER-do-not-log"
+    }
+  ],
+  "externalURL": "http://127.0.0.1:9/grafana-root",
+  "truncatedAlerts": 0,
+  "message": "RAWMARKER-do-not-log"
+}

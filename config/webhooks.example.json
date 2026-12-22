@@ -1,0 +1,56 @@
+{
+  "enabled": false,
+  "host": "127.0.0.1",
+  "port": 8788,
+  "maxBodyBytes": 262144,
+  "tls": {
+    "certFile": "config/certs/webhook.pem",
+    "keyFile": "config/certs/webhook.key"
+  },
+  "integrations": [
+    {
+      "id": "grafana-orders",
+      "provider": "grafana",
+      "secretEnv": "GRAFANA_WEBHOOK_SECRET",
+      "signatureHeader": "X-Grafana-Alerting-Signature",
+      "timestampHeader": "X-Grafana-Alerting-Signature-Timestamp",
+      "maxSkewSeconds": 300,
+      "rules": [
+        {
+          "labels": { "service": "orders" },
+          "cluster": "demo",
+          "namespace": "kafka"
+        },
+        {
+          "labels": { "service": "orders", "severity": "page" },
+          "cluster": "lab",
+          "namespace": "kafka"
+        }
+      ]
+    },
+    {
+      "id": "pagerduty-orders",
+      "provider": "pagerduty",
+      "secretEnv": "PAGERDUTY_WEBHOOK_SECRET",
+      "rules": [
+        {
+          "serviceIds": ["PDEMO1"],
+          "cluster": "demo",
+          "namespace": "kafka"
+        }
+      ]
+    },
+    {
+      "id": "alertmanager-orders",
+      "provider": "alertmanager",
+      "secretEnv": "ALERTMANAGER_WEBHOOK_TOKEN",
+      "rules": [
+        {
+          "labels": { "service": "orders" },
+          "cluster": "demo",
+          "namespace": "kafka"
+        }
+      ]
+    }
+  ]
+}

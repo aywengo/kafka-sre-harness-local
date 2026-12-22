@@ -87,7 +87,8 @@ When a lookup returns this runbook, the report cites `runbooks/isr-shrink.md` wi
 | `broker-pod-not-ready.md` | A Strimzi pod with a container that is not ready | Crash loops, `OOMKilled`, pending pods, a broker catching up, and why not to delete a broker pod by hand |
 | `broker-disk-low.md` | A broker volume below the minimum, or projected to cross it | Uneven brokers against not enough disk, whether the volume can grow, retention, and a rebalance |
 | `cluster-unreadable.md` | An environment the harness could not read | Which kind of failure it is, the connect command, and what only the operator's own terminal can fix |
+| `consumer-lag.md` | A consumer group reported behind | Lag trend, partition skew, rebalances, and downstream capacity, each marked missing when it was not read. A lag alert does not scale or reset offsets |
 
-Ideas that are not written yet: Kafka `Ready=False` with under-replicated partitions, a Schema Registry that is down, Warning events from the operator, and an expiring certificate. Consumer lag needs a Kafka client the harness does not run, so a runbook for it would point at one outside the harness.
+Ideas that are not written yet: Kafka `Ready=False` with under-replicated partitions, a Schema Registry that is down, Warning events from the operator, and an expiring certificate. `consumer-lag.md` is a gap: the webhook does not read offsets, and the Check section names a describe the operator can run. Execution of a matched runbook is a separate opt-in in [Runbook execution](runbook-executor.md).
 
 A test checks every example: that it follows the format, that its commands are what it says (reads under Check, changes under Change), that its pattern matches its own example and works as a loop's `match`, and that it holds no URL or secret.

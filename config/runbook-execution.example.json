@@ -1,0 +1,8 @@
+{
+  "approvalTtlSeconds": 900,
+  "environments": {
+    "lab": { "enabled": false },
+    "demo": { "enabled": false },
+    "prod": { "enabled": false }
+  }
+}

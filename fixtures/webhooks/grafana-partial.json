@@ -1,0 +1,28 @@
+{
+  "receiver": "kafka-sre",
+  "status": "firing",
+  "alerts": [
+    {
+      "status": "firing",
+      "labels": { "alertname": "KafkaConsumerLag", "service": "orders" },
+      "annotations": { "summary": "orders-group lag is climbing" },
+      "startsAt": "2026-12-21T08:20:00.000Z",
+      "endsAt": "0001-01-01T00:00:00Z",
+      "generatorURL": "http://127.0.0.1:9/partial-orders",
+      "fingerprint": "fingerprintpartial01",
+      "valueString": "RAWMARKER-do-not-log"
+    },
+    {
+      "status": "firing",
+      "labels": { "alertname": "KafkaConsumerLag", "service": "billing" },
+      "annotations": { "summary": "billing lag" },
+      "startsAt": "2026-12-21T08:20:00.000Z",
+      "endsAt": "0001-01-01T00:00:00Z",
+      "generatorURL": "http://127.0.0.1:9/partial-billing",
+      "fingerprint": "fingerprintpartial02",
+      "valueString": "RAWMARKER-do-not-log"
+    }
+  ],
+  "truncatedAlerts": 0,
+  "message": "RAWMARKER-do-not-log"
+}

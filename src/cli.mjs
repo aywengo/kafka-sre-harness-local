@@ -67,12 +67,14 @@ import { tidyBriefText } from "./style.mjs";
 import { isDay, shiftDay, warsawClock, warsawDay } from "./time.mjs";
 import { readStateBrief } from "./state-brief.mjs";
 import { loadRunbooks, matchRunbooks } from "./runbooks.mjs";
+import { prepareRunbookFlags, runRunbookExecutorCommand } from "./runbook-executor.mjs";
 import { alertMessage, describeLoops, readLoopJoin, readLoopState, runLoops, writeLoopState } from "./loops.mjs";
 import { loadModelEnv, modelRequestOptions, resolveLlm } from "./models.mjs";
 import { loadOptionEvalConfig, resolveOptionScorerOptions } from "./option-eval-config.mjs";
 import { scrubText } from "./scrub.mjs";
 import { pollSlack, tokenSource } from "./slack.mjs";
 import { commandSource, loadSlackConfig } from "./slack-source.mjs";
+import { runWebhookCommand } from "./webhooks.mjs";
 import { readTriageJoin, triage } from "./triage.mjs";
 import { resolveMaxRetries } from "./verifier-repair.mjs";
 import { resolveTimeout, resolveVerifierUrl } from "./verifier.mjs";
@@ -96,6 +98,8 @@ function parseArgs(argv) {
       const repeated = key === "alternative" || key === "link" || key === "finding-key" || key === "resource"
         || key === "symptom" || key === "ruled-out" || key === "decision-id" || key === "gitops-ref"
         || key === "verified-check" || key === "ro-bind";
+      // Runbook equals forms are rejected later. Leave the next word unconsumed.
+      const equalsForm = cmd === "runbooks" && key.includes("=");
       if (repeated) {
         if (!hasValue) flags[key] = true;
         else {
@@ -104,7 +108,7 @@ function parseArgs(argv) {
           else flags[key] = [next];
           i += 1;
         }
-      } else if (!hasValue) flags[key] = true;
+      } else if (!hasValue || equalsForm) flags[key] = true;
       else {
         flags[key] = next;
         i += 1;
@@ -1160,6 +1164,14 @@ async function main() {
   journal timeline --incident <inc_id> | --since <6h|24h|7d|ISO> [--env <name>] [--until <ISO>] [--out] [--json]
                       historical records from actions, audit, decisions, acks, and notes; not a live cluster read
   runbooks [--match "<finding line>"] [--dir runbooks] [--examples examples/runbooks]   list runbooks, or find the one for a finding
+  runbooks preview --incident <file.json> [--config config/clusters.example.json] [--execution config/runbook-execution.json] [--dir runbooks] [--examples examples/runbooks]
+                      prints the matched runbook, the trust decision, and the manual steps; it runs nothing
+  runbooks replay --incident <file.json> [--trust read-only|ask|allow-all] [--now <ISO>] [--config config/clusters.example.json] [--execution config/runbook-execution.json] [--approval <file.json>] [--state <file.json>]
+                      replays offline at one trust level, or at all three when --trust is omitted; --trust and --now stay here; an omitted --state keeps the rehearsal in memory and this command does not write executor state
+  runbooks execute --incident <file.json> [--config config/clusters.json] [--execution config/runbook-execution.json] [--approval <file.json>] [--state .state/runbook-executor.json] [--webhooks .state/webhooks.json] [--reconcile <file.json>]
+                      runs an enabled step only when that environment turns execution on; the environment trust and the clock are read at execution, and --trust and --now are rejected in every form, including a bare flag, an empty value, and --trust= or --now=
+                      a blank value is rejected for every value-taking flag; an equals form is rejected on preview, replay, and execute even when that flag was already set, and it does not take the next word
+                      execute refuses a symlink at .state, at the state file, or in any parent of --state below the workspace; a symlink above the workspace, such as /tmp, is not a refusal
   diagnose --cluster demo [--symptom <ksre:symptom/...>] [--runbook <name>] [--finding "<line>"] [--plan <file.json>] [--config config/clusters.json] [--dry-run] [--json]
                       [--group <id>] [--topic <name>] [--broker-id <n>] [--subject <subject>]
                       runs one read-only guarded diagnostic chain on one environment, with no model: give exactly one of --symptom, --runbook,
@@ -1171,6 +1183,12 @@ async function main() {
   clusters --config config/clusters.example.json
   connect --cluster demo [--config config/clusters.json]
   slack [--config config/clusters.json] [--slack-config config/slack.json] [--state .state/slack.json] [--no-llm] [--watch] [--max-retries 0|1|2]
+  webhooks serve [--config config/webhooks.json] [--clusters config/clusters.json] [--state .state/webhooks.json] [--outbox outbox]
+                      receives Grafana, PagerDuty and Alertmanager on loopback when enabled is true; it is off by default and refuses port 4173
+  webhooks lookup --source <grafana|pagerduty|alertmanager> --id <id> [--state .state/webhooks.json]
+                      prints recorded provider status for one fingerprint or incident id; verified recovery stays no
+  webhooks deliver --fixture <file.json> --integration <id> [--config config/webhooks.json]
+                      posts one local fixture to the receiver on this machine
   gate [--config config/clusters.json] [--audit outbox/audit] -- kubectl get kafka -n kafka
   propose --cluster demo --file proposed.yaml [--base current.yaml] [--path <path in the GitOps repository>] [--summary "<one line>"]
                       [--config config/clusters.json] [--json] [--bundle] [--repo <local clone> --branch <new branch>] [--outbox outbox] [--audit outbox/audit] [--root <harness root>] [--correlation-id <id>] [--incident-id <id>]
@@ -1809,6 +1827,37 @@ Real routes stay in config/clusters.json and config/schedules.json.
     return;
   }
   if (cmd === "runbooks") {
+    if (positionals.length > 0) {
+      const mode = positionals[0];
+      const runFlags = prepareRunbookFlags(flags, mode);
+      for (const name of ["config", "webhooks", "reconcile", "lock", "outbox", "audit", "dir", "examples"]) {
+        if (runFlags[name] === true) throw new Error(`--${name} needs a file.`);
+      }
+      const asPath = (value) => (value === true ? true : (typeof value === "string" ? path.resolve(value) : undefined));
+      const code = await runRunbookExecutorCommand({
+        positionals,
+        flags: {
+          ...runFlags,
+          config: clusterFile(runFlags, mode === "execute" ? "config/clusters.json" : "config/clusters.example.json"),
+          execution: asPath(runFlags.execution),
+          dir: flagPath(runFlags, "dir", "runbooks"),
+          examples: flagPath(runFlags, "examples", path.join(path.dirname(fileURLToPath(import.meta.url)), "..", "examples", "runbooks")),
+          state: asPath(runFlags.state),
+          approval: asPath(runFlags.approval),
+          webhooks: typeof runFlags.webhooks === "string" ? path.resolve(runFlags.webhooks) : undefined,
+          reconcile: typeof runFlags.reconcile === "string" ? path.resolve(runFlags.reconcile) : undefined,
+          incident: typeof runFlags.incident === "string" ? path.resolve(runFlags.incident) : runFlags.incident,
+          lock: typeof runFlags.lock === "string" ? path.resolve(runFlags.lock) : undefined,
+          outbox: typeof runFlags.outbox === "string" ? path.resolve(runFlags.outbox) : undefined,
+          audit: typeof runFlags.audit === "string" ? path.resolve(runFlags.audit) : undefined,
+        },
+        stdout: (text) => process.stdout.write(text),
+        stderr: (text) => process.stderr.write(text),
+        loadClusters: (file) => loadClusterConfig(file),
+      });
+      if (code) process.exitCode = code;
+      return;
+    }
     // The operator's own (runbooks/, not committed) come first and hide an example of the same name.
     const own = flagPath(flags, "dir", "runbooks");
     const examples = flagPath(flags, "examples", path.join(path.dirname(fileURLToPath(import.meta.url)), "..", "examples", "runbooks"));
@@ -1899,6 +1948,19 @@ Real routes stay in config/clusters.json and config/schedules.json.
       if (!(error instanceof LoopBusyError)) throw error;
       process.stderr.write(`${error.message} Skipping this tick.\n`);
     }
+    return;
+  }
+
+  if (cmd === "webhooks") {
+    const code = await runWebhookCommand({
+      positionals,
+      flags,
+      stdout: (text) => process.stdout.write(text),
+      stderr: (text) => process.stderr.write(text),
+      env: process.env,
+      loadClusters: (file) => loadClusterConfig(file),
+    });
+    if (code) process.exitCode = code;
     return;
   }
 

@@ -178,3 +178,7 @@ During and after, record what you learned, so the next incident starts further a
 3. Give cron's environment the webhook for any channel an alert names.
 4. Copy the runbooks you want from `examples/runbooks/` into `runbooks/` and put your own names and owners in. `node src/cli.mjs runbooks` checks them.
 5. Set up the agents you use (`config/debug.json` for Pi, `config/claude.json`, `config/opencode.json`), and pick a model on the dashboard if you want the model's help.
+
+## Webhook intake
+
+The receiver is off unless you configure it. A signed Grafana or PagerDuty delivery, or an Alertmanager delivery over HTTPS, can start one local read-only triage without an incident file. What the alert says is the claim. What the harness read is Observed. Provider status is not a verified recovery. Consumer lag stays unverified when offsets were not read, including when every pod is healthy. The receiver does not remediate, run a runbook, or change the provider. See [Webhooks](webhooks.md).

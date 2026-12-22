@@ -1,0 +1,28 @@
+{
+  "version": "4",
+  "truncatedAlerts": 0,
+  "status": "firing",
+  "receiver": "kafka-sre",
+  "externalURL": "http://127.0.0.1:9/alertmanager?marker=RAWMARKER-do-not-log",
+  "alerts": [
+    {
+      "status": "firing",
+      "labels": { "alertname": "KafkaConsumerLag", "service": "orders" },
+      "annotations": { "summary": "orders-group lag is climbing" },
+      "startsAt": "2026-12-21T08:05:00.000Z",
+      "endsAt": "0001-01-01T00:00:00Z",
+      "generatorURL": "http://127.0.0.1:9/mixed-firing?marker=RAWMARKER-do-not-log",
+      "fingerprint": "ammixedfire01"
+    },
+    {
+      "status": "resolved",
+      "labels": { "alertname": "KafkaConsumerLag", "service": "orders" },
+      "annotations": { "summary": "a different occurrence cleared at the provider" },
+      "startsAt": "2026-12-21T07:00:00.000Z",
+      "endsAt": "2026-12-21T08:05:00.000Z",
+      "generatorURL": "http://127.0.0.1:9/mixed-resolved?marker=RAWMARKER-do-not-log",
+      "fingerprint": "ammixeddone01"
+    }
+  ],
+  "message": "RAWMARKER-do-not-log"
+}

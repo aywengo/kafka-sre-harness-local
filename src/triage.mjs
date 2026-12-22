@@ -77,7 +77,17 @@ export async function triage(incident, options) {
   const maxRetries = options.noLlm ? undefined : requireMaxRetries({ maxRetries: options.maxRetries });
   const cluster = resolveCluster(options.config, incident.cluster);
   const namespace = incident.namespace || cluster.namespace;
-  const scoped = { ...cluster, namespace };
+  // A webhook names one namespace. It does not open a tunnel, read Connect in
+  // any other namespace, or ask monitoring for a disk token.
+  const mappedOnly = options.mappedOnly === true;
+  const scoped = mappedOnly
+    ? {
+      ...cluster,
+      namespace,
+      connect: null,
+      kafkaConnect: (cluster.kafkaConnect ?? []).filter((entry) => entry?.namespace === namespace),
+    }
+    : { ...cluster, namespace };
   // Incident text is a report, never a command line. It is free text from a
   // person or a chat, so it is scrubbed here, once, before any sink sees it.
   const text = scrubText(incident.text);
@@ -93,7 +103,7 @@ export async function triage(incident, options) {
   // Before reading a live cluster, make sure it answers. An environment with a
   // connect command and no answer gets that command run once, then is read.
   // A fixture (incident.observed) never touches a cluster, so it skips this.
-  const reach = incident.observed
+  const reach = incident.observed || mappedOnly
     ? { checked: false, reachable: null, connected: false, reason: "" }
     : await ensureReachable(cluster, {
       cache: options.reachability,
@@ -128,7 +138,7 @@ export async function triage(incident, options) {
   // cluster: a fixture has no cluster to ask about, and an unreachable one
   // cannot be listed. It never throws, and a check that cannot run says so
   // under "Not checked".
-  const disk = incident.observed || unreachable || !wants("disk")
+  const disk = incident.observed || unreachable || mappedOnly || !wants("disk")
     ? null
     : await collectDisk(cluster, { execImpl: options.execImpl, fetchImpl: options.diskFetchImpl, token: options.diskToken, now: options.now, retryCap: options.retryCap, delay: options.failureDelay });
 

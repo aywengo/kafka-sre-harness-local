@@ -36,11 +36,15 @@ const LOCKED = [
   "journal",
   "journal timeline",
   "runbooks",
+  "runbooks preview",
+  "runbooks replay",
+  "runbooks execute",
   "diagnose",
   "tick",
   "clusters",
   "connect",
   "slack",
+  "webhooks",
   "gate",
   "propose",
   "options",
@@ -96,6 +100,10 @@ function commandsFromHelp(text) {
     }
     if (words[0] === "sandbox" && (words[1] === "check" || words[1] === "run" || words[1] === "build")) {
       commands.push(`sandbox ${words[1]}`);
+      continue;
+    }
+    if (words[0] === "runbooks" && (words[1] === "preview" || words[1] === "replay" || words[1] === "execute")) {
+      commands.push(`runbooks ${words[1]}`);
       continue;
     }
     if (words[0] === "memory" && words[1] === "notes" && words[2] === "archive") {
@@ -299,6 +307,45 @@ const walkers = new Map([
     assert.doesNotMatch(result.stdout, /\(no runbooks\)/);
     assert.equal(result.calls, "");
   }],
+  ["runbooks preview", async (ctx) => {
+    const result = await invoke(ctx, [
+      "runbooks", "preview", "--incident", "fixtures/runbook-executor/consumer-lag.json",
+      "--config", EXAMPLE, "--execution", "config/runbook-execution.example.json",
+      "--dir", ctx.emptyRunbooks, "--examples", "examples/runbooks",
+      "--now", "2026-12-21T09:00:00.000Z",
+    ]);
+    assert.equal(result.code, 0, result.stderr);
+    assert.match(result.stdout, /Preview runs nothing/);
+    assert.match(result.stdout, /Executed: 0/);
+    assert.equal(result.calls, "");
+  }],
+  ["runbooks replay", async (ctx) => {
+    const kept = path.join(ctx.dir, "replay-executor.json");
+    await writeFile(kept, "{\"version\":1,\"incidents\":{}}\n");
+    const result = await invoke(ctx, [
+      "runbooks", "replay", "--incident", "fixtures/runbook-executor/consumer-lag.json",
+      "--config", EXAMPLE, "--execution", "config/runbook-execution.example.json",
+      "--dir", ctx.emptyRunbooks, "--examples", "examples/runbooks",
+      "--now", "2026-12-21T09:00:00.000Z", "--state", kept,
+    ]);
+    assert.equal(result.code, 0, result.stderr);
+    assert.match(result.stdout, /Offline replay/);
+    assert.equal([...result.stdout.matchAll(/Executed: 0/g)].length, 3);
+    assert.equal(result.calls, "");
+    assert.equal(await readFile(kept, "utf8"), "{\"version\":1,\"incidents\":{}}\n");
+  }],
+  ["runbooks execute", async (ctx) => {
+    const result = await invoke(ctx, [
+      "runbooks", "execute", "--incident", "fixtures/runbook-executor/consumer-lag.json",
+      "--config", EXAMPLE, "--execution", "config/runbook-execution.example.json",
+      "--dir", ctx.emptyRunbooks, "--examples", "examples/runbooks",
+      "--state", path.join(ctx.dir, "executor.json"),
+      "--webhooks", path.join(ctx.dir, "missing-webhooks.json"),
+    ]);
+    assert.notEqual(result.code, 0);
+    assert.match(result.stderr, /not a recorded webhook occurrence/);
+    assert.equal(result.calls, "");
+  }],
   ["diagnose", async (ctx) => {
     // A preview: the plan of the example runbook for demo, with no lock, no verifier call and no kubectl.
     const result = await invoke(ctx, [
@@ -365,6 +412,12 @@ const walkers = new Map([
     assert.equal(result.code, 1);
     assert.match(result.stderr, /Slack has no source: set SLACK_TOKEN, or create config\/slack\.json/);
     await absent(path.join(ctx.dir, "slack-state.json"));
+  }],
+  ["webhooks", async (ctx) => {
+    const result = await invoke(ctx, ["webhooks", "serve", "--config", "config/webhooks.example.json"]);
+    assert.equal(result.code, 0, result.stderr);
+    assert.match(result.stdout, /Webhook receiver is off/);
+    assert.equal(result.calls, "");
   }],
   ["gate", async (ctx) => {
     const result = await invoke(ctx, [
