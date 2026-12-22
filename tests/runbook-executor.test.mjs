@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import { chmod, mkdtemp, mkdir, open, readdir, readFile, symlink, unlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -41,6 +42,15 @@ function incident(overrides = {}) {
     evidence: {},
     ...overrides,
   };
+}
+
+function occurrenceKey(item = incident()) {
+  const integrationId = typeof item.integrationId === "string" && /^[a-z0-9][a-z0-9-]{0,63}$/.test(item.integrationId)
+    ? item.integrationId
+    : "";
+  const cluster = typeof item.cluster === "string" ? item.cluster.trim() : "";
+  const namespace = typeof item.namespace === "string" ? item.namespace.trim() : "";
+  return `${item.id}\n${integrationId}\n${cluster}\n${namespace}`;
 }
 
 function environments(trust = "allow-all", extra = {}) {
@@ -202,7 +212,7 @@ test("execution off keeps allow-all at proposal-only, and a decline, expiry, reu
   const state = blank();
   const first = await run({ trust: "ask", runbooks, environments: envs, approval, state });
   assert.equal(first.calls.length, 1);
-  delete state.incidents[incident().id].steps["inspect-consumer-lag"];
+  delete state.incidents[occurrenceKey()].steps["inspect-consumer-lag"];
   const calls = [];
   const reused = await replayIncident({
     incident: incident(),
@@ -414,7 +424,7 @@ test("concurrent replays and a restart from the state file run the eligible step
   assert.equal(restarted.decisions[0].reason, "duplicate");
   assert.equal(diskCalls.length, 1);
   const saved = JSON.parse(await readFile(stateFile, "utf8"));
-  assert.equal(saved.incidents[incident().id].steps["inspect-consumer-lag"].status, "executed");
+  assert.equal(saved.incidents[occurrenceKey()].steps["inspect-consumer-lag"].status, "executed");
 });
 
 test("a timeout or a failed step stops, and a retry waits for a reconcile that knows the outcome", async () => {
@@ -704,7 +714,7 @@ test("a destructive step needs the exact plan and a fresh single-use step approv
   const twice = await run({ runbooks, environments: envs, registry, measured: MEASURED, approval: both, state });
   assert.equal(twice.calls.length, 0);
   assert.equal(twice.plan.decisions[0].reason, "duplicate");
-  delete state.incidents[incident().id].steps["reset-offsets"];
+  delete state.incidents[occurrenceKey()].steps["reset-offsets"];
   const reused = await run({ runbooks, environments: envs, registry, measured: MEASURED, approval: both, state });
   assert.equal(reused.calls.length, 0);
   assert.equal(reused.plan.decisions[0].reason, "reused-approval");
@@ -837,7 +847,7 @@ test("an uncertain attempt is not started again, and a finished failure can be r
   assert.equal(late.decisions[0].reason, "needs-reconcile");
   assert.equal(started, 1);
   const saved = JSON.parse(await readFile(stateFile, "utf8"));
-  assert.equal(saved.incidents[incident().id].steps["inspect-consumer-lag"].status, "failed");
+  assert.equal(saved.incidents[occurrenceKey()].steps["inspect-consumer-lag"].status, "failed");
 
   const failedState = blank();
   await replayIncident({
@@ -1197,7 +1207,7 @@ test("execute follows the webhook occurrence, rejects trust and clock overrides,
   assert.match(closed.stdout, /inspect-consumer-lag already-applied/);
   assert.match(closed.stdout, /Executed: 0/);
   await assert.rejects(readFile(reconcileMark, "utf8"));
-  assert.equal(JSON.parse(await readFile(uncertain, "utf8")).incidents[incident().id].steps["inspect-consumer-lag"].status, "executed");
+  assert.equal(JSON.parse(await readFile(uncertain, "utf8")).incidents[occurrenceKey(incident({ integrationId: "grafana-orders" }))].steps["inspect-consumer-lag"].status, "executed");
 });
 
 function readAction(id, extra = {}) {
@@ -1229,8 +1239,8 @@ test("one plan confirmation covers later steps in the same run, and only confirm
   const first = await run({ trust: "ask", runbooks, environments: envs, registry, approval, state });
   assert.deepEqual(first.calls.map((argv) => argv[0]), ["kubectl", "kubectl"]);
   assert.equal(first.plan.decisions.filter((item) => item.reason === "executed").length, 2);
-  delete state.incidents[incident().id].steps["inspect-consumer-lag"];
-  delete state.incidents[incident().id].steps["inspect-again"];
+  delete state.incidents[occurrenceKey()].steps["inspect-consumer-lag"];
+  delete state.incidents[occurrenceKey()].steps["inspect-again"];
   const again = await run({ trust: "ask", runbooks, environments: envs, registry, approval, state });
   assert.equal(again.calls.length, 0);
   assert.equal(again.plan.decisions[0].reason, "reused-approval");
@@ -1657,7 +1667,7 @@ test("reconcile finishes an uncertain step and removes the claim", async () => {
   assert.equal(done.calls, 0);
   assert.equal(done.decisions[0].reason, "already-applied");
   assert.equal((await readdir(dir)).some((name) => name.endsWith(".claim")), false);
-  assert.equal(JSON.parse(await readFile(applied, "utf8")).incidents[incident().id].steps["inspect-consumer-lag"].status, "executed");
+  assert.equal(JSON.parse(await readFile(applied, "utf8")).incidents[occurrenceKey()].steps["inspect-consumer-lag"].status, "executed");
 });
 
 test("a live verifier refusal runs nothing and still records the gate", async () => {
@@ -1710,8 +1720,8 @@ test("a busy loop lock does not claim, burn an approval, or mark the step uncert
     assert.equal(plan.calls, 0);
     assert.equal(plan.decisions[0].reason, "loop-busy");
     const saved = JSON.parse(await readFile(stateFile, "utf8"));
-    assert.equal(saved.incidents[incident().id].steps["inspect-consumer-lag"], undefined);
-    assert.deepEqual(saved.incidents[incident().id].approvals, {});
+    assert.equal(saved.incidents[occurrenceKey()].steps["inspect-consumer-lag"], undefined);
+    assert.deepEqual(saved.incidents[occurrenceKey()].approvals, {});
     assert.equal((await readdir(dir)).some((name) => name.endsWith(".claim")), false);
     await assert.rejects(readdir(path.join(dir, "audit")));
   } finally {
@@ -1830,7 +1840,7 @@ test("replay does not write a lock, and a symlink to the live state file is reje
   const executed = `${JSON.stringify({
     version: 1,
     incidents: {
-      [incident().id]: { approvals: {}, steps: { "inspect-consumer-lag": { status: "executed", at: NOW } } },
+      [occurrenceKey()]: { approvals: {}, steps: { "inspect-consumer-lag": { status: "executed", at: NOW } } },
     },
   })}\n`;
   const body = "{\"version\":1,\"incidents\":{}}\n";
@@ -1938,7 +1948,7 @@ test("replay without --state ignores the live executor file, and a later execute
   const executedBody = `${JSON.stringify({
     version: 1,
     incidents: {
-      [incident().id]: { approvals: {}, steps: { "inspect-consumer-lag": { status: "executed", at: NOW } } },
+      [occurrenceKey()]: { approvals: {}, steps: { "inspect-consumer-lag": { status: "executed", at: NOW } } },
     },
   })}\n`;
   await writeFile(trappedLive, executedBody);
@@ -2005,6 +2015,422 @@ test("replay without --state ignores the live executor file, and a later execute
     assert.doesNotMatch(ran.stdout, /duplicate/);
     assert.match(await readFile(mark, "utf8"), /get kafka demo/);
   } finally {
+    await fixture.close();
+  }
+});
+
+function bothOpen(trust = "allow-all") {
+  return listEnvironments({
+    environments: ["demo", "lab"].map((name) => ({
+      name,
+      trust,
+      kubeContext: name === "demo" ? "kind-strimzi" : "kind-lab",
+      namespace: "kafka",
+      kafka: name,
+      bootstrapServers: [name === "demo" ? "127.0.0.1:9092" : "127.0.0.1:9093"],
+      ownership: OWNED,
+    })),
+  });
+}
+
+function claimFile(file, item, stepId = "inspect-consumer-lag") {
+  const integrationId = typeof item.integrationId === "string" && /^[a-z0-9][a-z0-9-]{0,63}$/.test(item.integrationId)
+    ? item.integrationId
+    : "";
+  const scope = `${integrationId}\n${typeof item.cluster === "string" ? item.cluster.trim() : ""}\n${typeof item.namespace === "string" ? item.namespace.trim() : ""}`;
+  const digest = createHash("sha256").update(`${item.id}\n${scope}\n${stepId}`).digest("hex").slice(0, 24);
+  return path.join(path.dirname(file), `.${path.basename(file)}.${digest}.claim`);
+}
+
+function passFetch(ms, during) {
+  const body = passEnvelope("check_command");
+  return async () => {
+    if (during) await during();
+    if (ms) await delay(ms);
+    return { ok: true, status: 200, text: async () => JSON.stringify(body) };
+  };
+}
+
+test("a live step is checked again after the verifier and the loop lock", async () => {
+  const runbooks = await examples();
+  const dir = await mkdtemp(path.join(tmpdir(), "kafka-sre-executor-recheck-"));
+  const askEnvs = bothOpen("ask");
+  const current = incident();
+  const askPlan = buildPlan({
+    incident: current, runbooks, environments: askEnvs, now: new Date(), executionEnabled: true, offline: false,
+  });
+  const approval = buildApproval(askPlan, { now: new Date().toISOString(), decision: "confirm", ttlMs: 60_000 });
+  let verified = 0;
+  const calls = [];
+  const tightened = await replayIncident({
+    incident: current, runbooks, environments: askEnvs, executionEnabled: true, approval, offline: false,
+    stateFile: path.join(dir, "trust.json"), lockFile: path.join(dir, "trust.lock"),
+    reload: async () => ({ incident: current, environments: askEnvs, executionEnabled: true }),
+    verifier: { baseUrl: "http://127.0.0.1:9", timeoutMs: 1000, fetchImpl: passFetch(20, () => { verified += 1; askEnvs[0].trust = "read-only"; }) },
+    executor: async () => { calls.push("trust"); return { ok: true }; },
+  });
+  assert.equal(verified, 1);
+  assert.equal(calls.length, 0);
+  assert.equal(tightened.calls, 0);
+  assert.equal(tightened.decisions[0].reason, "read-only");
+  assert.equal((await readdir(dir)).some((name) => name.endsWith(".claim")), false);
+  assert.deepEqual(JSON.parse(await readFile(path.join(dir, "trust.json"), "utf8")).incidents[occurrenceKey()].approvals, {});
+
+  const resolvedIncident = incident();
+  let resolvedChecks = 0;
+  const resolved = await replayIncident({
+    incident: resolvedIncident, runbooks, environments: bothOpen("allow-all"), executionEnabled: true, offline: false,
+    stateFile: path.join(dir, "resolved.json"), lockFile: path.join(dir, "resolved.lock"),
+    reload: async () => ({ incident: resolvedIncident, environments: bothOpen("allow-all"), executionEnabled: true }),
+    verifier: { baseUrl: "http://127.0.0.1:9", timeoutMs: 1000, fetchImpl: passFetch(20, () => { resolvedChecks += 1; resolvedIncident.status = "resolved"; }) },
+    executor: async () => { calls.push("resolved"); return { ok: true }; },
+  });
+  assert.equal(resolvedChecks, 1);
+  assert.equal(resolved.calls, 0);
+  assert.equal(resolved.decisions[0].reason, "resolved");
+
+  const expiringEnvs = bothOpen("ask");
+  const issued = new Date(Date.now() - 600);
+  const expiringPlan = buildPlan({
+    incident: incident(), runbooks, environments: expiringEnvs, now: issued, executionEnabled: true, offline: false,
+  });
+  const short = buildApproval(expiringPlan, { now: issued.toISOString(), decision: "confirm", ttlMs: 1000 });
+  let expiredChecks = 0;
+  const expired = await replayIncident({
+    incident: incident(), runbooks, environments: expiringEnvs, executionEnabled: true, approval: short, offline: false,
+    stateFile: path.join(dir, "expired.json"), lockFile: path.join(dir, "expired.lock"),
+    verifier: { baseUrl: "http://127.0.0.1:9", timeoutMs: 2000, fetchImpl: passFetch(500, () => { expiredChecks += 1; }) },
+    executor: async () => { calls.push("expired"); return { ok: true }; },
+  });
+  assert.equal(expiredChecks, 1);
+  assert.equal(expired.calls, 0);
+  assert.equal(expired.decisions[0].reason, "expired");
+  assert.equal(calls.length, 0);
+  assert.equal((await readdir(dir)).some((name) => name.endsWith(".claim")), false);
+  assert.deepEqual(JSON.parse(await readFile(path.join(dir, "expired.json"), "utf8")).incidents[occurrenceKey()].approvals, {});
+});
+
+test("equals forms and blank values do not fall back to the live files", async () => {
+  const incidentFile = path.join(root, "fixtures/runbook-executor/consumer-lag.json");
+  const names = ["config", "webhooks", "execution", "state", "lock", "outbox", "audit", "dir", "examples"];
+  for (const mode of ["preview", "replay", "execute"]) {
+    for (const name of names) {
+      for (const extra of [[`--${name}=`], [`--${name}`, ""], [`--${name}`, "   "]]) {
+        const cwd = await mkdtemp(path.join(tmpdir(), "kafka-sre-executor-blank-"));
+        await mkdir(path.join(cwd, "config"), { recursive: true });
+        await writeFile(path.join(cwd, "config", "clusters.json"), "{");
+        await mkdir(path.join(cwd, ".state"), { recursive: true });
+        await writeFile(path.join(cwd, ".state", "webhooks.json"), "{");
+        await writeFile(path.join(cwd, "config", "runbook-execution.json"), "{");
+        const result = spawnSync(process.execPath, [
+          path.join(root, "src/cli.mjs"), "runbooks", mode, "--incident", incidentFile, ...extra,
+        ], { cwd, env: quietEnv(cwd), encoding: "utf8" });
+        const label = `${mode} ${extra.join(" ")}`;
+        assert.notEqual(result.status, 0, label);
+        assert.match(result.stderr, new RegExp(`--${name} needs a file`), `${label}\n${result.stderr}`);
+        assert.doesNotMatch(result.stderr, /could not be read|not a recorded webhook occurrence/, label);
+        assert.equal((await readdir(cwd)).includes("outbox"), false, label);
+      }
+    }
+  }
+  const cwd = await mkdtemp(path.join(tmpdir(), "kafka-sre-executor-equals-"));
+  await mkdir(path.join(cwd, ".state"));
+  const live = path.join(cwd, ".state", "runbook-executor.json");
+  const planted = `${JSON.stringify({ version: 1, incidents: { [occurrenceKey()]: { approvals: {}, steps: { "inspect-consumer-lag": { status: "executed", at: NOW } } } } })}\n`;
+  await writeFile(live, planted);
+  const linked = spawnSync(process.execPath, [
+    path.join(root, "src/cli.mjs"), "runbooks", "replay",
+    "--incident", incidentFile,
+    "--config", path.join(root, "config/clusters.example.json"),
+    "--examples", path.join(root, "examples/runbooks"),
+    "--dir", path.join(cwd, "none"),
+    "--now", NOW,
+    "--state=.state/runbook-executor.json",
+  ], { cwd, env: quietEnv(cwd), encoding: "utf8" });
+  assert.notEqual(linked.status, 0);
+  assert.match(linked.stderr, /live executor state file/);
+  assert.equal(await readFile(live, "utf8"), planted);
+  let reads = 0;
+  await assert.rejects(() => runRunbookExecutorCommand({
+    positionals: ["replay"],
+    flags: { incident: incidentFile, "config=": true, outbox: "  ", "state=.state/runbook-executor.json": true },
+    stdout() {},
+    stderr() {},
+    loadClusters: async () => { reads += 1; return { environments: [] }; },
+  }), /--config needs a file/);
+  await assert.rejects(() => runRunbookExecutorCommand({
+    positionals: ["preview"],
+    flags: { incident: "  ", config: path.join(root, "config/clusters.example.json") },
+    stdout() {},
+    stderr() {},
+    loadClusters: async () => { reads += 1; return { environments: [] }; },
+  }), /--incident needs the normalized incident file/);
+  assert.equal(reads, 0);
+});
+
+test("dangling symlinks to the live state file are rejected, and an ancestor symlink is not", async () => {
+  const cwd = await mkdtemp(path.join(tmpdir(), "kafka-sre-executor-dangling-"));
+  const live = path.join(cwd, ".state", "runbook-executor.json");
+  const dangling = path.join(cwd, "dangling.json");
+  await symlink(live, dangling);
+  const slot = path.join(cwd, "slot");
+  await symlink(path.join(cwd, ".state"), slot);
+  const kept = path.join(cwd, "kept.json");
+  const body = "{\"version\":1,\"incidents\":{}}\n";
+  await writeFile(kept, body);
+  const keptLink = path.join(cwd, "kept-link.json");
+  await symlink(kept, keptLink);
+  const common = [
+    path.join(root, "src/cli.mjs"), "runbooks", "replay",
+    "--incident", path.join(root, "fixtures/runbook-executor/consumer-lag.json"),
+    "--config", path.join(root, "config/clusters.example.json"),
+    "--examples", path.join(root, "examples/runbooks"),
+    "--dir", path.join(cwd, "none"),
+    "--now", NOW,
+  ];
+  const missingFile = spawnSync(process.execPath, [...common, "--state", dangling], { cwd, env: quietEnv(cwd), encoding: "utf8" });
+  assert.notEqual(missingFile.status, 0);
+  assert.match(missingFile.stderr, /live executor state file/);
+  const missingDir = spawnSync(process.execPath, [...common, "--state", path.join(slot, "runbook-executor.json")], { cwd, env: quietEnv(cwd), encoding: "utf8" });
+  assert.notEqual(missingDir.status, 0);
+  assert.match(missingDir.stderr, /live executor state file/);
+  const rehearsal = spawnSync(process.execPath, [...common, "--state", keptLink], { cwd, env: quietEnv(cwd), encoding: "utf8" });
+  assert.equal(rehearsal.status, 0, rehearsal.stderr);
+  assert.equal(await readFile(kept, "utf8"), body);
+  assert.doesNotMatch(rehearsal.stdout, /duplicate/);
+
+  const outside = path.join(cwd, "outside.json");
+  await writeFile(outside, "keep\n");
+  const leaf = path.join(cwd, "leaf.json");
+  await symlink(outside, leaf);
+  const hidden = path.join(cwd, "hidden");
+  await mkdir(hidden);
+  const stateDir = path.join(cwd, ".state");
+  await symlink(hidden, stateDir);
+  const throughDir = spawnSync(process.execPath, [
+    path.join(root, "src/cli.mjs"), "runbooks", "execute",
+    "--incident", path.join(root, "fixtures/runbook-executor/consumer-lag.json"),
+    "--state", path.join(cwd, "regular.json"),
+  ], { cwd, env: quietEnv(cwd), encoding: "utf8" });
+  assert.notEqual(throughDir.status, 0);
+  assert.match(throughDir.stderr, /does not write through a symlink/);
+  assert.equal(await readFile(outside, "utf8"), "keep\n");
+  assert.equal((await readdir(hidden)).length, 0);
+  await unlink(stateDir);
+  await mkdir(stateDir);
+  await symlink(outside, path.join(stateDir, "runbook-executor.json"));
+  const throughFile = spawnSync(process.execPath, [
+    path.join(root, "src/cli.mjs"), "runbooks", "execute",
+    "--incident", path.join(root, "fixtures/runbook-executor/consumer-lag.json"),
+  ], { cwd, env: quietEnv(cwd), encoding: "utf8" });
+  assert.notEqual(throughFile.status, 0);
+  assert.match(throughFile.stderr, /does not write through a symlink/);
+  assert.equal(await readFile(outside, "utf8"), "keep\n");
+  await unlink(path.join(stateDir, "runbook-executor.json"));
+  const throughLeaf = spawnSync(process.execPath, [
+    path.join(root, "src/cli.mjs"), "runbooks", "execute",
+    "--incident", path.join(root, "fixtures/runbook-executor/consumer-lag.json"),
+    "--state", leaf,
+  ], { cwd, env: quietEnv(cwd), encoding: "utf8" });
+  assert.notEqual(throughLeaf.status, 0);
+  assert.match(throughLeaf.stderr, /does not write through a symlink/);
+  assert.equal(await readFile(outside, "utf8"), "keep\n");
+});
+
+test("a started step with applied false is failed and its claim is removed", async () => {
+  const runbooks = await examples();
+  const dir = await mkdtemp(path.join(tmpdir(), "kafka-sre-executor-started-"));
+  const stateFile = path.join(dir, "executor.json");
+  const item = incident();
+  await writeFile(stateFile, `${JSON.stringify({
+    version: 1,
+    incidents: {
+      [occurrenceKey(item)]: { approvals: {}, steps: { "inspect-consumer-lag": { status: "started", at: NOW } } },
+    },
+  })}\n`);
+  const claim = claimFile(stateFile, item);
+  await writeFile(claim, "1\n");
+  const calls = [];
+  const failed = await replayIncident({
+    incident: item, runbooks, environments: environments("allow-all"), executionEnabled: true, now: NOW, stateFile,
+    reconcile: async () => ({ known: true, applied: false }),
+    executor: async () => { calls.push("ran"); return { ok: true }; },
+  });
+  assert.equal(calls.length, 0);
+  assert.equal(failed.calls, 0);
+  assert.equal(failed.decisions[0].reason, "failed");
+  assert.equal(JSON.parse(await readFile(stateFile, "utf8")).incidents[occurrenceKey(item)].steps["inspect-consumer-lag"].status, "failed");
+  await assert.rejects(readFile(claim, "utf8"));
+
+  await writeFile(stateFile, `${JSON.stringify({
+    version: 1,
+    incidents: {
+      [occurrenceKey(item)]: { approvals: {}, steps: { "inspect-consumer-lag": { status: "started", at: NOW } } },
+    },
+  })}\n`);
+  const kept = claimFile(stateFile, item);
+  await writeFile(kept, "1\n");
+  const done = await replayIncident({
+    incident: item, runbooks, environments: environments("allow-all"), executionEnabled: true, now: NOW, stateFile,
+    reconcile: async () => ({ known: true, applied: true }),
+    executor: async () => { calls.push("done"); return { ok: true }; },
+  });
+  assert.equal(done.calls, 0);
+  assert.equal(done.decisions[0].reason, "already-applied");
+  assert.equal(calls.length, 0);
+  await assert.rejects(readFile(kept, "utf8"));
+});
+
+test("two targets that share an incident id do not share a step", async () => {
+  const runbooks = await examples();
+  const demo = incident({ integrationId: "grafana-demo", cluster: "demo", namespace: "kafka" });
+  const lab = incident({ integrationId: "grafana-lab", cluster: "lab", namespace: "kafka" });
+  const envs = bothOpen("allow-all");
+  const dir = await mkdtemp(path.join(tmpdir(), "kafka-sre-executor-shared-"));
+  const stateFile = path.join(dir, "executor.json");
+  const calls = [];
+  const executor = async (step) => { calls.push(step.argv.join(" ")); return { ok: true }; };
+  const first = await replayIncident({
+    incident: demo, runbooks, environments: envs, executionEnabled: true, now: NOW, stateFile, executor,
+  });
+  const second = await replayIncident({
+    incident: lab, runbooks, environments: envs, executionEnabled: true, now: NOW, stateFile, executor,
+  });
+  assert.equal(first.calls, 1);
+  assert.equal(second.calls, 1);
+  assert.equal(calls.length, 2);
+  assert.match(calls[0], /kind-strimzi/);
+  assert.match(calls[1], /kind-lab/);
+  const repeat = await replayIncident({
+    incident: demo, runbooks, environments: envs, executionEnabled: true, now: NOW, stateFile, executor,
+  });
+  assert.equal(repeat.calls, 0);
+  assert.equal(repeat.decisions[0].reason, "duplicate");
+  assert.equal(calls.length, 2);
+  const concurrentFile = path.join(dir, "concurrent.json");
+  let concurrent = 0;
+  const together = await Promise.all([
+    replayIncident({
+      incident: demo, runbooks, environments: envs, executionEnabled: true, now: NOW, stateFile: concurrentFile,
+      executor: async () => { concurrent += 1; return { ok: true }; },
+    }),
+    replayIncident({
+      incident: demo, runbooks, environments: envs, executionEnabled: true, now: NOW, stateFile: concurrentFile,
+      executor: async () => { concurrent += 1; return { ok: true }; },
+    }),
+  ]);
+  assert.equal(concurrent, 1);
+  assert.equal(together[0].calls + together[1].calls, 1);
+
+  const reconcileFile = path.join(dir, "reconcile.json");
+  await writeFile(reconcileFile, `${JSON.stringify({
+    version: 1,
+    incidents: {
+      [occurrenceKey(demo)]: { approvals: {}, steps: { "inspect-consumer-lag": { status: "started", at: NOW } } },
+      [occurrenceKey(lab)]: { approvals: {}, steps: { "inspect-consumer-lag": { status: "started", at: NOW } } },
+    },
+  })}\n`);
+  const demoClaim = claimFile(reconcileFile, demo);
+  const labClaim = claimFile(reconcileFile, lab);
+  await writeFile(demoClaim, "1\n");
+  await writeFile(labClaim, "1\n");
+  const reconciled = await replayIncident({
+    incident: demo, runbooks, environments: envs, executionEnabled: true, now: NOW, stateFile: reconcileFile,
+    reconcile: async () => ({ known: true, applied: false }),
+    executor: async () => { calls.push("reconcile"); return { ok: true }; },
+  });
+  assert.equal(reconciled.calls, 0);
+  assert.equal(reconciled.decisions[0].reason, "failed");
+  const saved = JSON.parse(await readFile(reconcileFile, "utf8"));
+  assert.equal(saved.incidents[occurrenceKey(demo)].steps["inspect-consumer-lag"].status, "failed");
+  assert.equal(saved.incidents[occurrenceKey(lab)].steps["inspect-consumer-lag"].status, "started");
+  await assert.rejects(readFile(demoClaim, "utf8"));
+  assert.equal(await readFile(labClaim, "utf8"), "1\n");
+  assert.equal(calls.length, 2);
+});
+
+test("prototype keys and a changed incident id fail closed", async () => {
+  const runbooks = await examples();
+  for (const key of ["__proto__", "constructor", "prototype"]) {
+    const poisoned = incident();
+    Object.defineProperty(poisoned, key, { value: { admin: true }, enumerable: true });
+    const refused = await run({ runbooks, incident: poisoned });
+    assert.equal(refused.plan.stopped, "untrusted-incident", key);
+    assert.equal(refused.calls.length, 0, key);
+  }
+  const inherited = await run({ runbooks, incident: incident() });
+  assert.equal(inherited.calls.length, 1);
+  assert.equal(Object.getOwnPropertyNames(incident()).includes("constructor"), false);
+
+  const dir = await mkdtemp(path.join(tmpdir(), "kafka-sre-executor-proto-"));
+  const incidentFile = path.join(dir, "incident.json");
+  const text = JSON.stringify(incident());
+  await writeFile(incidentFile, text.replace("{", "{\"constructor\":{\"admin\":true},"));
+  const commandCalls = [];
+  await assert.rejects(() => runRunbookExecutorCommand({
+    positionals: ["execute"],
+    flags: {
+      incident: incidentFile,
+      config: path.join(root, "config/clusters.example.json"),
+      execution: path.join(root, "config/runbook-execution.example.json"),
+      dir: path.join(dir, "none"),
+      examples: path.join(root, "examples/runbooks"),
+      state: path.join(dir, "executor.json"),
+      webhooks: path.join(dir, "missing-webhooks.json"),
+      lock: path.join(dir, "loop.lock"),
+      outbox: path.join(dir, "outbox"),
+    },
+    stdout() {},
+    stderr() {},
+    loadClusters: async (file) => JSON.parse(await readFile(file, "utf8")),
+    execImpl: async () => { commandCalls.push("ran"); return { stdout: "{}\n" }; },
+  }), /prototype key/);
+  assert.equal(commandCalls.length, 0);
+
+  const received = await receiveGrafana(dir);
+  await writeJson(incidentFile, incident());
+  await writeJson(path.join(dir, "clusters.json"), {
+    environments: [{
+      name: "demo", trust: "allow-all", kubeContext: "kind-strimzi", namespace: "kafka", kafka: "demo",
+      bootstrapServers: ["127.0.0.1:9092"],
+      ownership: { verifiedAt: "2026-12-01", gitopsManaged: true, gitopsController: "argocd" },
+    }],
+  });
+  await writeJson(path.join(dir, "execution.json"), { approvalTtlSeconds: 900, environments: { demo: { enabled: true } } });
+  const fixture = await startFixture({ kind: "pass" });
+  const previous = process.env.KAFKA_SRE_VERIFIER_URL;
+  process.env.KAFKA_SRE_VERIFIER_URL = fixture.url;
+  let stdout = "";
+  try {
+    const code = await runRunbookExecutorCommand({
+      positionals: ["execute"],
+      flags: {
+        incident: incidentFile,
+        config: path.join(dir, "clusters.json"),
+        execution: path.join(dir, "execution.json"),
+        webhooks: received.stateFile,
+        state: path.join(dir, "id-executor.json"),
+        lock: path.join(dir, "loop.lock"),
+        outbox: path.join(dir, "outbox"),
+        dir: path.join(dir, "none"),
+        examples: path.join(root, "examples/runbooks"),
+      },
+      stdout: (chunk) => { stdout += chunk; },
+      stderr() {},
+      loadClusters: async (file) => {
+        const clusters = JSON.parse(await readFile(file, "utf8"));
+        await writeJson(incidentFile, incident({ id: "grafana:otherfingerprint:2026-12-21T08:00:00.000000000Z" }));
+        return clusters;
+      },
+      execImpl: async () => { commandCalls.push("ran"); return { stdout: "{}\n" }; },
+    });
+    assert.equal(code, 0);
+    assert.match(stdout, /incident-not-firing/);
+    assert.equal(commandCalls.length, 0);
+    assert.equal(fixture.requests.length, 0);
+  } finally {
+    if (previous === undefined) delete process.env.KAFKA_SRE_VERIFIER_URL;
+    else process.env.KAFKA_SRE_VERIFIER_URL = previous;
     await fixture.close();
   }
 });

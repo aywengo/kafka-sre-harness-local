@@ -67,7 +67,7 @@ import { tidyBriefText } from "./style.mjs";
 import { isDay, shiftDay, warsawClock, warsawDay } from "./time.mjs";
 import { readStateBrief } from "./state-brief.mjs";
 import { loadRunbooks, matchRunbooks } from "./runbooks.mjs";
-import { runRunbookExecutorCommand } from "./runbook-executor.mjs";
+import { prepareRunbookFlags, runRunbookExecutorCommand } from "./runbook-executor.mjs";
 import { alertMessage, describeLoops, readLoopJoin, readLoopState, runLoops, writeLoopState } from "./loops.mjs";
 import { loadModelEnv, modelRequestOptions, resolveLlm } from "./models.mjs";
 import { loadOptionEvalConfig, resolveOptionScorerOptions } from "./option-eval-config.mjs";
@@ -1168,6 +1168,7 @@ async function main() {
                       replays offline at one trust level, or at all three when --trust is omitted; --trust and --now stay here; an omitted --state keeps the rehearsal in memory and this command does not write executor state
   runbooks execute --incident <file.json> [--config config/clusters.json] [--execution config/runbook-execution.json] [--approval <file.json>] [--state .state/runbook-executor.json] [--webhooks .state/webhooks.json] [--reconcile <file.json>]
                       runs an enabled step only when that environment turns execution on; the environment trust and the clock are read at execution, and --trust and --now are rejected in every form, including a bare flag, an empty value, and --trust= or --now=
+                      a blank value or an equals form is rejected for every value-taking flag, and execute refuses a symlink at .state, at the state file, or at --state
   diagnose --cluster demo [--symptom <ksre:symptom/...>] [--runbook <name>] [--finding "<line>"] [--plan <file.json>] [--config config/clusters.json] [--dry-run] [--json]
                       [--group <id>] [--topic <name>] [--broker-id <n>] [--subject <subject>]
                       runs one read-only guarded diagnostic chain on one environment, with no model: give exactly one of --symptom, --runbook,
@@ -1825,26 +1826,27 @@ Real routes stay in config/clusters.json and config/schedules.json.
   if (cmd === "runbooks") {
     if (positionals.length > 0) {
       const mode = positionals[0];
+      const runFlags = prepareRunbookFlags(flags, mode);
       for (const name of ["config", "webhooks", "reconcile", "lock", "outbox", "audit", "dir", "examples"]) {
-        if (flags[name] === true) throw new Error(`--${name} needs a file.`);
+        if (runFlags[name] === true) throw new Error(`--${name} needs a file.`);
       }
       const asPath = (value) => (value === true ? true : (typeof value === "string" ? path.resolve(value) : undefined));
       const code = await runRunbookExecutorCommand({
         positionals,
         flags: {
-          ...flags,
-          config: clusterFile(flags, mode === "execute" ? "config/clusters.json" : "config/clusters.example.json"),
-          execution: asPath(flags.execution),
-          dir: flagPath(flags, "dir", "runbooks"),
-          examples: flagPath(flags, "examples", path.join(path.dirname(fileURLToPath(import.meta.url)), "..", "examples", "runbooks")),
-          state: asPath(flags.state),
-          approval: asPath(flags.approval),
-          webhooks: typeof flags.webhooks === "string" ? path.resolve(flags.webhooks) : undefined,
-          reconcile: typeof flags.reconcile === "string" ? path.resolve(flags.reconcile) : undefined,
-          incident: typeof flags.incident === "string" ? path.resolve(flags.incident) : flags.incident,
-          lock: typeof flags.lock === "string" ? path.resolve(flags.lock) : undefined,
-          outbox: typeof flags.outbox === "string" ? path.resolve(flags.outbox) : undefined,
-          audit: typeof flags.audit === "string" ? path.resolve(flags.audit) : undefined,
+          ...runFlags,
+          config: clusterFile(runFlags, mode === "execute" ? "config/clusters.json" : "config/clusters.example.json"),
+          execution: asPath(runFlags.execution),
+          dir: flagPath(runFlags, "dir", "runbooks"),
+          examples: flagPath(runFlags, "examples", path.join(path.dirname(fileURLToPath(import.meta.url)), "..", "examples", "runbooks")),
+          state: asPath(runFlags.state),
+          approval: asPath(runFlags.approval),
+          webhooks: typeof runFlags.webhooks === "string" ? path.resolve(runFlags.webhooks) : undefined,
+          reconcile: typeof runFlags.reconcile === "string" ? path.resolve(runFlags.reconcile) : undefined,
+          incident: typeof runFlags.incident === "string" ? path.resolve(runFlags.incident) : runFlags.incident,
+          lock: typeof runFlags.lock === "string" ? path.resolve(runFlags.lock) : undefined,
+          outbox: typeof runFlags.outbox === "string" ? path.resolve(runFlags.outbox) : undefined,
+          audit: typeof runFlags.audit === "string" ? path.resolve(runFlags.audit) : undefined,
         },
         stdout: (text) => process.stdout.write(text),
         stderr: (text) => process.stderr.write(text),

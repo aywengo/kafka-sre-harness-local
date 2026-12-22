@@ -1,6 +1,6 @@
 import { execFile } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
-import { mkdir, open, readFile, realpath, rename, unlink, writeFile } from "node:fs/promises";
+import { lstat, mkdir, open, readFile, readlink, rename, unlink, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { promisify } from "node:util";
 import { INCIDENT_ID as AUDIT_INCIDENT_ID, hashRequest, recordAudit, resolveAuditDir, reviewFields } from "./audit.mjs";
@@ -29,6 +29,7 @@ const GATE_WORDS = new Set(["allow", "ask", "deny", "redirect", "block"]);
 const PROGRAM = /^(kubectl|oc|helm|kafka-[\w.-]+)$/;
 const INCIDENT_ID = /^[A-Za-z0-9][A-Za-z0-9:._-]{0,200}$/;
 const FORBIDDEN_INCIDENT_KEYS = ["command", "argv", "script", "shell", "actions", "runbook", "approval"];
+const PROTOTYPE_KEYS = new Set(["__proto__", "constructor", "prototype"]);
 const DEFAULT_TTL_SECONDS = 900;
 const DEFAULT_TIMEOUT_MS = 10_000;
 
@@ -248,6 +249,9 @@ function stopped(reason, extra = {}) {
 
 function screenIncident(incident) {
   if (!incident || typeof incident !== "object" || Array.isArray(incident)) return "The incident must be an object.";
+  for (const key of Object.getOwnPropertyNames(incident)) {
+    if (PROTOTYPE_KEYS.has(key)) return "The incident carries a prototype key. An alert cannot grant those.";
+  }
   for (const key of FORBIDDEN_INCIDENT_KEYS) {
     if (Object.hasOwn(incident, key)) return "The incident carries a command, a runbook name, or an approval. An alert cannot grant those.";
   }
@@ -542,12 +546,13 @@ function blankState() {
   return { version: 1, incidents: Object.create(null) };
 }
 
-function bucket(state, incidentId) {
+function bucket(state, incidentId, scope = "") {
+  const key = `${incidentId}\n${scope}`;
   if (!plainObject(state.incidents)) state.incidents = Object.create(null);
-  if (!Object.hasOwn(state.incidents, incidentId)) {
-    state.incidents[incidentId] = { approvals: Object.create(null), steps: Object.create(null) };
+  if (!Object.hasOwn(state.incidents, key)) {
+    state.incidents[key] = { approvals: Object.create(null), steps: Object.create(null) };
   }
-  const row = state.incidents[incidentId];
+  const row = state.incidents[key];
   if (!plainObject(row.approvals)) row.approvals = Object.create(null);
   if (!plainObject(row.steps)) row.steps = Object.create(null);
   return row;
@@ -686,11 +691,57 @@ const STOP = new Set([
 ]);
 const GATE_REFUSALS = new Set(["read-only", "deny", "block", "redirect"]);
 const FILE_FLAGS = ["config", "webhooks", "reconcile", "lock", "outbox", "audit", "dir", "examples"];
+const FILE_VALUE_FLAGS = ["config", "webhooks", "execution", "state", "approval", "reconcile", "lock", "outbox", "audit", "dir", "examples"];
 
 // parseArgs keeps "--trust=allow-all" as one key. Execute rejects that form too.
 function executeClockOverride(flags) {
   if (!flags || typeof flags !== "object") return false;
   return Object.keys(flags).some((key) => key === "trust" || key === "now" || key.startsWith("trust=") || key.startsWith("now="));
+}
+
+function normalizeRunbookFlags(flags) {
+  const source = flags && typeof flags === "object" ? flags : {};
+  const out = { ...source };
+  for (const key of Object.keys(source)) {
+    const eq = key.indexOf("=");
+    if (eq === -1) continue;
+    const name = key.slice(0, eq);
+    const embedded = key.slice(eq + 1);
+    delete out[key];
+    if (!Object.hasOwn(out, name)) out[name] = embedded;
+  }
+  return out;
+}
+
+function assertRunbookFlagValues(flags) {
+  for (const name of FILE_VALUE_FLAGS) {
+    if (!Object.hasOwn(flags, name) || flags[name] == null || flags[name] === true) continue;
+    if (typeof flags[name] !== "string" || flags[name].trim() === "") throw new Error(`--${name} needs a file.`);
+  }
+  if (Object.hasOwn(flags, "incident") && flags.incident != null && flags.incident !== true) {
+    if (typeof flags.incident !== "string" || flags.incident.trim() === "") {
+      throw new Error("--incident needs the normalized incident file.");
+    }
+  }
+  for (const name of ["now", "trust"]) {
+    if (!Object.hasOwn(flags, name) || flags[name] == null || flags[name] === true) continue;
+    if (typeof flags[name] !== "string" || flags[name].trim() === "") throw new Error(`--${name} needs a value.`);
+  }
+}
+
+// Split --key=value, then reject a blank value before any live path is chosen.
+// A bare file flag is reported before an execute clock override, matching the
+// existing valueless-flag check.
+export function prepareRunbookFlags(flags, mode) {
+  const normalized = normalizeRunbookFlags(flags);
+  for (const name of FILE_FLAGS) {
+    if (normalized[name] === true) throw new Error(`--${name} needs a file.`);
+  }
+  if (mode === "execute" && executeClockOverride(normalized)) {
+    throw new Error("execute reads the environment trust and the clock. --trust and --now are not accepted.");
+  }
+  assertRunbookFlagValues(normalized);
+  return normalized;
 }
 
 function scopeText(plan) {
@@ -724,17 +775,42 @@ function reviewFromReply(reply) {
   };
 }
 
-async function canonicalPath(file) {
-  const resolved = path.resolve(file);
-  try {
-    return await realpath(resolved);
-  } catch (error) {
-    if (error?.code !== "ENOENT") return resolved;
+const MAX_SYMLINK_HOPS = 8;
+
+// Walk each path component. A symlink, including a dangling one, is read with
+// readlink and the walk starts again so ancestor links such as /var are the
+// same on both sides. Hop count is bounded. The walk follows those ancestors
+// and does not reject them.
+async function canonicalPath(file, hops = 0) {
+  if (hops > MAX_SYMLINK_HOPS) throw new Error("The state path has too many symlinks.");
+  const absolute = path.resolve(file);
+  const root = path.parse(absolute).root;
+  const segments = absolute.slice(root.length).split(path.sep).filter(Boolean);
+  let current = root;
+  for (let index = 0; index < segments.length; index += 1) {
+    current = path.join(current, segments[index]);
+    let stat;
+    try {
+      stat = await lstat(current);
+    } catch (error) {
+      if (error?.code === "ENOENT") return path.join(current, ...segments.slice(index + 1));
+      throw error;
+    }
+    if (!stat.isSymbolicLink()) continue;
+    const target = path.resolve(path.dirname(current), await readlink(current));
+    const rest = segments.slice(index + 1);
+    return canonicalPath(rest.length ? path.join(target, ...rest) : target, hops + 1);
   }
+  return current;
+}
+
+async function assertNotSymlink(file) {
   try {
-    return path.join(await realpath(path.dirname(resolved)), path.basename(resolved));
-  } catch {
-    return resolved;
+    const stat = await lstat(file);
+    if (stat.isSymbolicLink()) throw new Error("Execute does not write through a symlink.");
+  } catch (error) {
+    if (error?.code === "ENOENT") return;
+    throw error;
   }
 }
 
@@ -874,7 +950,6 @@ export async function replayIncident({
       try {
         await withFileLock(durable, async () => {
           const loaded = await loadState(stateFile, memory);
-          const record = bucket(loaded, plan.incidentId);
           if (typeof reload === "function") {
             const refreshed = await reload();
             if (!refreshed?.incident || !Array.isArray(refreshed.environments)) {
@@ -890,40 +965,55 @@ export async function replayIncident({
             if (Array.isArray(refreshed.runbooks)) planArgs.runbooks = refreshed.runbooks;
             liveEnvironments = refreshed.environments;
           }
-          const checked = freshPlan();
-          const freshStep = checked.steps.find((item) => item.id === step.id) ?? step;
-          const scope = scopeText(checked);
-          let blocked = "";
-          if (checked.stopped) blocked = checked.stopped;
-          else if (checked.status !== "firing") blocked = checked.status === "resolved" ? "resolved" : "incident-not-firing";
-          else if (checked.trust === "read-only") blocked = "read-only";
-          else if (checked.trust !== plan.trust || checked.ownership !== plan.ownership) blocked = "stale-approval";
-          else if (canonical(checked.preconditions) !== canonical(plan.preconditions) || canonical(checked.target) !== canonical(plan.target)) {
-            blocked = "stale-approval";
-          }
-          else if (checked.match?.revision !== plan.match?.revision) blocked = "stale-approval";
-          if (!blocked && freshStep.argv && freshStep.enabled) {
-            const liveGate = enforceArgv(freshStep.argv, liveEnvironments, { now: clock(checked.now) });
-            const recorded = freshStep.gate ?? {};
-            if (liveGate.action !== recorded.action || (liveGate.actionClass ?? "") !== (recorded.actionClass ?? "")) {
-              blocked = "stale-approval";
+          let checked = freshPlan();
+          let freshStep = checked.steps.find((item) => item.id === step.id) ?? step;
+          let scope = scopeText(checked);
+          let record = bucket(loaded, checked.incidentId, scope);
+          const refusalOf = (checkedPlan, stepPlan) => {
+            if (checkedPlan.stopped) return checkedPlan.stopped;
+            if (checkedPlan.status !== "firing") return checkedPlan.status === "resolved" ? "resolved" : "incident-not-firing";
+            if (checkedPlan.trust === "read-only") return "read-only";
+            if (checkedPlan.trust !== plan.trust || checkedPlan.ownership !== plan.ownership) return "stale-approval";
+            if (canonical(checkedPlan.preconditions) !== canonical(plan.preconditions) || canonical(checkedPlan.target) !== canonical(plan.target)) {
+              return "stale-approval";
             }
-          }
-          if (!blocked && freshStep.enabled && (freshStep.disposition === "confirm" || freshStep.disposition === "approve-step")) {
-            const pair = approvalPair(approval);
-            if (pair.plan && !lifetimeOk(pair.plan, checked)) blocked = "expired";
-            else if (pair.step && freshStep.disposition === "approve-step" && !lifetimeOk(pair.step, checked)) blocked = "expired";
-          }
-          if (blocked) {
-            if (!checked.stopped && checked.status) plan.status = checked.status;
-            if (!checked.stopped && checked.trust) plan.trust = checked.trust;
-            if (!checked.stopped && checked.ownership) plan.ownership = checked.ownership;
-            plan.decisions.push({ stepId: step.id, reason: blocked });
+            if (checkedPlan.match?.revision !== plan.match?.revision) return "stale-approval";
+            if (stepPlan.argv && stepPlan.enabled) {
+              const liveGate = enforceArgv(stepPlan.argv, liveEnvironments, { now: clock(checkedPlan.now) });
+              const recorded = stepPlan.gate ?? {};
+              if (liveGate.action !== recorded.action || (liveGate.actionClass ?? "") !== (recorded.actionClass ?? "")) {
+                return "stale-approval";
+              }
+            }
+            if (stepPlan.enabled && (stepPlan.disposition === "confirm" || stepPlan.disposition === "approve-step")) {
+              const pair = approvalPair(approval);
+              if (pair.plan && !lifetimeOk(pair.plan, checkedPlan)) return "expired";
+              if (pair.step && stepPlan.disposition === "approve-step" && !lifetimeOk(pair.step, checkedPlan)) return "expired";
+            }
+            return "";
+          };
+          const stopFor = async (reason, checkedPlan, stepPlan) => {
+            if (loopLock) {
+              await loopLock.release();
+              loopLock = null;
+            }
+            if (!checkedPlan.stopped && checkedPlan.status) plan.status = checkedPlan.status;
+            if (!checkedPlan.stopped && checkedPlan.trust) plan.trust = checkedPlan.trust;
+            if (!checkedPlan.stopped && checkedPlan.ownership) plan.ownership = checkedPlan.ownership;
+            plan.decisions.push({ stepId: step.id, reason });
             stop = true;
-            if (GATE_REFUSALS.has(blocked)) {
-              await auditLive(checked, freshStep, { operator: "not-asked", review: null, finalVerdict: blocked === "read-only" ? "deny" : blocked });
+            if (GATE_REFUSALS.has(reason)) {
+              await auditLive(checkedPlan, stepPlan, {
+                operator: "not-asked",
+                review: null,
+                finalVerdict: reason === "read-only" ? "deny" : reason,
+              });
             }
             await saveState(stateFile, loaded, persist);
+          };
+          const blocked = refusalOf(checked, freshStep);
+          if (blocked) {
+            await stopFor(blocked, checked, freshStep);
             return;
           }
           let decision = authorize(freshStep, checked, approval, record, seenApprovals);
@@ -933,15 +1023,15 @@ export async function replayIncident({
             if (priorStatus === "uncertain" && judged.mark === "executed") {
               record.steps[step.id] = { status: "executed", at: plan.now };
               decision = { call: false, reason: "already-applied" };
-              await unlinkClaim(durable, plan.incidentId, step.id, scope);
-            } else if (priorStatus === "uncertain" && judged.proceed === true) {
+              await unlinkClaim(durable, checked.incidentId, step.id, scope);
+            } else if ((priorStatus === "uncertain" || priorStatus === "started") && judged.proceed === true) {
               record.steps[step.id] = { status: "failed", at: plan.now };
               decision = { call: false, reason: "failed" };
-              await unlinkClaim(durable, plan.incidentId, step.id, scope);
+              await unlinkClaim(durable, checked.incidentId, step.id, scope);
             } else if (judged.mark === "executed") {
               record.steps[step.id] = { status: "executed", at: plan.now };
               decision = { call: false, reason: "already-applied" };
-              await unlinkClaim(durable, plan.incidentId, step.id, scope);
+              await unlinkClaim(durable, checked.incidentId, step.id, scope);
             }
           }
           if (decision.reason === "reconcile") {
@@ -951,7 +1041,7 @@ export async function replayIncident({
               if (!judged.proceed) {
                 if (judged.mark) record.steps[step.id] = { status: judged.mark, at: plan.now };
                 decision = { call: false, reason: judged.reason };
-                if (judged.mark) await unlinkClaim(durable, plan.incidentId, step.id, scope);
+                if (judged.mark) await unlinkClaim(durable, checked.incidentId, step.id, scope);
               } else if (record.steps[step.id]?.status === "uncertain" || record.steps[step.id]?.status === "started") {
                 decision = { call: false, reason: "uncertain" };
               } else {
@@ -1001,7 +1091,58 @@ export async function replayIncident({
               throw error;
             }
           }
-          const claim = await claimStep(durable, plan.incidentId, step.id, scope);
+          // The verifier await sits between the first authorization and this
+          // point. Read the occurrence, the trust, and the approval clock again
+          // before a claim, a burned approval, or a started step.
+          if (!offline) {
+            if (typeof reload === "function") {
+              const again = await reload();
+              if (!again?.incident || !Array.isArray(again.environments)) {
+                if (loopLock) {
+                  await loopLock.release();
+                  loopLock = null;
+                }
+                plan.decisions.push({ stepId: step.id, reason: "incident-not-firing" });
+                stop = true;
+                await saveState(stateFile, loaded, persist);
+                return;
+              }
+              planArgs.incident = again.incident;
+              planArgs.environments = again.environments;
+              planArgs.executionEnabled = again.executionEnabled === true;
+              if (Number.isFinite(again.approvalTtlSeconds)) planArgs.approvalTtlSeconds = again.approvalTtlSeconds;
+              if (Array.isArray(again.runbooks)) planArgs.runbooks = again.runbooks;
+              liveEnvironments = again.environments;
+            }
+            checked = freshPlan();
+            freshStep = checked.steps.find((item) => item.id === step.id) ?? freshStep;
+            const late = refusalOf(checked, freshStep);
+            if (late) {
+              await stopFor(late, checked, freshStep);
+              return;
+            }
+            scope = scopeText(checked);
+            record = bucket(loaded, checked.incidentId, scope);
+            decision = authorize(freshStep, checked, approval, record, seenApprovals);
+            if (!decision.call) {
+              if (loopLock) {
+                await loopLock.release();
+                loopLock = null;
+              }
+              plan.decisions.push({ stepId: step.id, reason: decision.reason });
+              if (STOP.has(decision.reason)) stop = true;
+              if (GATE_REFUSALS.has(decision.reason)) {
+                await auditLive(checked, freshStep, {
+                  operator: "not-asked",
+                  review: null,
+                  finalVerdict: decision.reason === "read-only" ? "deny" : decision.reason,
+                });
+              }
+              await saveState(stateFile, loaded, persist);
+              return;
+            }
+          }
+          const claim = await claimStep(durable, checked.incidentId, step.id, scope);
           if (!claim.held) {
             if (loopLock) {
               await loopLock.release();
@@ -1025,6 +1166,8 @@ export async function replayIncident({
             checked,
             review,
             operator: decision.reason === "auto" ? "not-asked" : "approved",
+            scope,
+            incidentId: checked.incidentId,
           };
         });
         if (!job) continue;
@@ -1044,7 +1187,7 @@ export async function replayIncident({
           && (outcome?.uncertain === true || outcome?.reason === "timeout");
         await withFileLock(durable, async () => {
           const loaded = await loadState(stateFile, memory);
-          const record = bucket(loaded, plan.incidentId);
+          const record = bucket(loaded, job.incidentId, job.scope);
           if (outcome?.ok === true && outcome.uncertain !== true) {
             record.steps[step.id] = { status: "executed", at: plan.now };
             plan.executed.push({ stepId: step.id, argv: job.freshStep.argv });
@@ -1215,11 +1358,9 @@ export async function runRunbookExecutorCommand({ positionals, flags, stdout, st
   if (!["preview", "replay", "execute"].includes(mode) || positionals.length > 1) {
     throw new Error("runbooks takes preview, replay, or execute, and no other words.");
   }
+  flags = prepareRunbookFlags(flags, mode);
   for (const name of FILE_FLAGS) {
     if (flags[name] === true) throw new Error(`--${name} needs a file.`);
-  }
-  if (mode === "execute" && executeClockOverride(flags)) {
-    throw new Error("execute reads the environment trust and the clock. --trust and --now are not accepted.");
   }
   if (flags.execution === true) throw new Error("--execution needs a file.");
   if (flags.approval === true) throw new Error("--approval needs a file.");
@@ -1228,6 +1369,11 @@ export async function runRunbookExecutorCommand({ positionals, flags, stdout, st
   if (typeof flags.incident !== "string" || !flags.incident) throw new Error("--incident needs the normalized incident file.");
   if (flags.trust != null && flags.trust !== true && !TRUSTS.has(flags.trust)) throw new Error("--trust must be read-only, ask, or allow-all.");
   if (flags.trust === true) throw new Error("--trust needs read-only, ask, or allow-all.");
+  if (mode === "execute") {
+    await assertNotSymlink(path.resolve(".state"));
+    await assertNotSymlink(path.resolve(".state", "runbook-executor.json"));
+    if (typeof flags.state === "string") await assertNotSymlink(path.resolve(flags.state));
+  }
   const incident = await readIncident(flags.incident);
   const configDefault = mode === "execute" ? "config/clusters.json" : "config/clusters.example.json";
   const configPath = typeof flags.config === "string" ? flags.config : path.resolve(configDefault);
@@ -1280,6 +1426,7 @@ export async function runRunbookExecutorCommand({ positionals, flags, stdout, st
         return null;
       }
       if (screenIncident(raw)) return null;
+      if (raw.id !== incident.id) return null;
       const freshClusters = await loadClusters(configPath);
       const freshEnvironments = listEnvironments(freshClusters);
       const freshExecution = await loadExecutionConfig(executionPath);
