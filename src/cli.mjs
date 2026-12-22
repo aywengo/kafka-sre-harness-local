@@ -1168,7 +1168,8 @@ async function main() {
                       replays offline at one trust level, or at all three when --trust is omitted; --trust and --now stay here; an omitted --state keeps the rehearsal in memory and this command does not write executor state
   runbooks execute --incident <file.json> [--config config/clusters.json] [--execution config/runbook-execution.json] [--approval <file.json>] [--state .state/runbook-executor.json] [--webhooks .state/webhooks.json] [--reconcile <file.json>]
                       runs an enabled step only when that environment turns execution on; the environment trust and the clock are read at execution, and --trust and --now are rejected in every form, including a bare flag, an empty value, and --trust= or --now=
-                      a blank value or an equals form is rejected for every value-taking flag, and execute refuses a symlink at .state, at the state file, or at --state
+                      a blank value is rejected for every value-taking flag; an equals form is rejected on preview, replay, and execute even when that flag was already set, and it does not take the next word
+                      execute refuses a symlink at .state, at the state file, or in any parent of --state below the workspace; a symlink above the workspace, such as /tmp, is not a refusal
   diagnose --cluster demo [--symptom <ksre:symptom/...>] [--runbook <name>] [--finding "<line>"] [--plan <file.json>] [--config config/clusters.json] [--dry-run] [--json]
                       [--group <id>] [--topic <name>] [--broker-id <n>] [--subject <subject>]
                       runs one read-only guarded diagnostic chain on one environment, with no model: give exactly one of --symptom, --runbook,

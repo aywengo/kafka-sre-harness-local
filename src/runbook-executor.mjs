@@ -1,6 +1,7 @@
 import { execFile } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
 import { lstat, mkdir, open, readFile, readlink, rename, unlink, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
 import { INCIDENT_ID as AUDIT_INCIDENT_ID, hashRequest, recordAudit, resolveAuditDir, reviewFields } from "./audit.mjs";
@@ -558,6 +559,35 @@ function bucket(state, incidentId, scope = "") {
   return row;
 }
 
+// An older file keys the row by incident id only. Move that row onto this
+// target when no other target already has one, so a spent approval stays spent.
+// Two targets make the old row ambiguous, and execution stops before a call.
+function settleLegacyRecord(state, incidentId, scope) {
+  if (!plainObject(state?.incidents) || typeof incidentId !== "string" || !Object.hasOwn(state.incidents, incidentId)) return;
+  const cluster = String(scope ?? "").split("\n")[1] ?? "";
+  const destination = `${incidentId}\n${scope}`;
+  const prefix = `${incidentId}\n`;
+  const others = Object.keys(state.incidents).filter((key) => key.startsWith(prefix) && key !== destination);
+  if (!cluster || others.length > 0) {
+    throw new Error("The executor state is an older incident record and its target is not one binding.");
+  }
+  const legacy = state.incidents[incidentId];
+  if (!Object.hasOwn(state.incidents, destination)) {
+    state.incidents[destination] = legacy;
+  } else {
+    const dest = state.incidents[destination];
+    if (!plainObject(dest.approvals)) dest.approvals = Object.create(null);
+    if (!plainObject(dest.steps)) dest.steps = Object.create(null);
+    for (const [hash, entry] of Object.entries(legacy?.approvals ?? {})) {
+      if (!Object.hasOwn(dest.approvals, hash)) dest.approvals[hash] = entry;
+    }
+    for (const [stepId, entry] of Object.entries(legacy?.steps ?? {})) {
+      if (!Object.hasOwn(dest.steps, stepId)) dest.steps[stepId] = entry;
+    }
+  }
+  delete state.incidents[incidentId];
+}
+
 function copyMap(value, label) {
   if (value == null) return Object.create(null);
   if (!plainObject(value)) throw new Error("Runbook executor state could not be read.");
@@ -699,20 +729,6 @@ function executeClockOverride(flags) {
   return Object.keys(flags).some((key) => key === "trust" || key === "now" || key.startsWith("trust=") || key.startsWith("now="));
 }
 
-function normalizeRunbookFlags(flags) {
-  const source = flags && typeof flags === "object" ? flags : {};
-  const out = { ...source };
-  for (const key of Object.keys(source)) {
-    const eq = key.indexOf("=");
-    if (eq === -1) continue;
-    const name = key.slice(0, eq);
-    const embedded = key.slice(eq + 1);
-    delete out[key];
-    if (!Object.hasOwn(out, name)) out[name] = embedded;
-  }
-  return out;
-}
-
 function assertRunbookFlagValues(flags) {
   for (const name of FILE_VALUE_FLAGS) {
     if (!Object.hasOwn(flags, name) || flags[name] == null || flags[name] === true) continue;
@@ -729,19 +745,24 @@ function assertRunbookFlagValues(flags) {
   }
 }
 
-// Split --key=value, then reject a blank value before any live path is chosen.
-// A bare file flag is reported before an execute clock override, matching the
-// existing valueless-flag check.
+// A bare file flag is reported before the clock message. The clock message
+// comes before an equals-form rejection, so --trust= and --now= on execute
+// keep that clock message. Every other key that contains "=" is rejected,
+// including a second form of a flag that was already set. The next word is
+// not consumed as a value.
 export function prepareRunbookFlags(flags, mode) {
-  const normalized = normalizeRunbookFlags(flags);
+  const source = flags && typeof flags === "object" ? flags : {};
   for (const name of FILE_FLAGS) {
-    if (normalized[name] === true) throw new Error(`--${name} needs a file.`);
+    if (source[name] === true) throw new Error(`--${name} needs a file.`);
   }
-  if (mode === "execute" && executeClockOverride(normalized)) {
+  if (mode === "execute" && executeClockOverride(source)) {
     throw new Error("execute reads the environment trust and the clock. --trust and --now are not accepted.");
   }
-  assertRunbookFlagValues(normalized);
-  return normalized;
+  for (const key of Object.keys(source)) {
+    if (key.includes("=")) throw new Error(`An equals form is not accepted: --${key}`);
+  }
+  assertRunbookFlagValues(source);
+  return source;
 }
 
 function scopeText(plan) {
@@ -804,13 +825,44 @@ async function canonicalPath(file, hops = 0) {
   return current;
 }
 
+function pathBoundary(file) {
+  const absolute = path.resolve(file);
+  const candidates = [
+    path.resolve(process.cwd()),
+    path.resolve(tmpdir()),
+    "/tmp",
+    "/private/tmp",
+    "/var/folders",
+    "/private/var/folders",
+  ];
+  let best = "";
+  for (const candidate of candidates) {
+    const rel = path.relative(candidate, absolute);
+    if (rel.startsWith("..") || path.isAbsolute(rel)) continue;
+    if (candidate.length > best.length) best = candidate;
+  }
+  return best || path.parse(absolute).root;
+}
+
+// Walk only below the workspace or the temp root. /tmp and /var are symlinks
+// on macOS and stay above that root, so they are not a refusal. The first
+// missing segment ends the walk.
 async function assertNotSymlink(file) {
-  try {
-    const stat = await lstat(file);
+  const absolute = path.resolve(file);
+  const boundary = pathBoundary(absolute);
+  const rel = path.relative(boundary, absolute);
+  if (!rel || rel.startsWith("..") || path.isAbsolute(rel)) return;
+  let current = boundary;
+  for (const segment of rel.split(path.sep).filter(Boolean)) {
+    current = path.join(current, segment);
+    let stat;
+    try {
+      stat = await lstat(current);
+    } catch (error) {
+      if (error?.code === "ENOENT") return;
+      throw error;
+    }
     if (stat.isSymbolicLink()) throw new Error("Execute does not write through a symlink.");
-  } catch (error) {
-    if (error?.code === "ENOENT") return;
-    throw error;
   }
 }
 
@@ -968,6 +1020,7 @@ export async function replayIncident({
           let checked = freshPlan();
           let freshStep = checked.steps.find((item) => item.id === step.id) ?? step;
           let scope = scopeText(checked);
+          if (!checked.stopped) settleLegacyRecord(loaded, checked.incidentId, scope);
           let record = bucket(loaded, checked.incidentId, scope);
           const refusalOf = (checkedPlan, stepPlan) => {
             if (checkedPlan.stopped) return checkedPlan.stopped;

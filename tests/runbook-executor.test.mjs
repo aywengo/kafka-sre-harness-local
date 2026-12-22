@@ -2108,6 +2108,45 @@ test("a live step is checked again after the verifier and the loop lock", async 
   assert.equal(calls.length, 0);
   assert.equal((await readdir(dir)).some((name) => name.endsWith(".claim")), false);
   assert.deepEqual(JSON.parse(await readFile(path.join(dir, "expired.json"), "utf8")).incidents[occurrenceKey()].approvals, {});
+
+  const liveRecheck = async (label, mutate) => {
+    const current = incident();
+    const envs = environments("allow-all");
+    const books = (await examples()).map((book) => ({ ...book, check: [...(book.check ?? [])] }));
+    let verified = 0;
+    const result = await replayIncident({
+      incident: current,
+      runbooks: books,
+      environments: envs,
+      executionEnabled: true,
+      offline: false,
+      stateFile: path.join(dir, `${label}.json`),
+      lockFile: path.join(dir, `${label}.lock`),
+      reload: async () => ({ incident: current, environments: envs, executionEnabled: true, runbooks: books }),
+      verifier: {
+        baseUrl: "http://127.0.0.1:9",
+        timeoutMs: 1000,
+        fetchImpl: passFetch(20, () => { verified += 1; mutate(envs, books); }),
+      },
+      executor: async () => { calls.push(label); return { ok: true }; },
+    });
+    assert.equal(verified, 1, label);
+    assert.equal(result.calls, 0, label);
+    assert.equal(result.decisions[0].reason, "stale-approval", label);
+    assert.equal(calls.includes(label), false, label);
+  };
+  await liveRecheck("ownership", (envs) => {
+    envs.find((env) => env.name === "demo").ownership.verifiedAt = "2020-01-01";
+  });
+  await liveRecheck("context", (envs) => {
+    envs.find((env) => env.name === "demo").kubeContext = "kind-other";
+  });
+  await liveRecheck("check", (_envs, books) => {
+    const lag = books.find((book) => book.name === "consumer-lag");
+    lag.check = [...lag.check, "echo changed"];
+  });
+  assert.equal(calls.length, 0);
+  assert.equal((await readdir(dir)).some((name) => name.endsWith(".claim")), false);
 });
 
 test("equals forms and blank values do not fall back to the live files", async () => {
@@ -2115,7 +2154,7 @@ test("equals forms and blank values do not fall back to the live files", async (
   const names = ["config", "webhooks", "execution", "state", "lock", "outbox", "audit", "dir", "examples"];
   for (const mode of ["preview", "replay", "execute"]) {
     for (const name of names) {
-      for (const extra of [[`--${name}=`], [`--${name}`, ""], [`--${name}`, "   "]]) {
+      for (const extra of [[`--${name}`, ""], [`--${name}`, "   "]]) {
         const cwd = await mkdtemp(path.join(tmpdir(), "kafka-sre-executor-blank-"));
         await mkdir(path.join(cwd, "config"), { recursive: true });
         await writeFile(path.join(cwd, "config", "clusters.json"), "{");
@@ -2131,6 +2170,17 @@ test("equals forms and blank values do not fall back to the live files", async (
         assert.doesNotMatch(result.stderr, /could not be read|not a recorded webhook occurrence/, label);
         assert.equal((await readdir(cwd)).includes("outbox"), false, label);
       }
+      const equalsDir = await mkdtemp(path.join(tmpdir(), "kafka-sre-executor-equals-flag-"));
+      await mkdir(path.join(equalsDir, "config"), { recursive: true });
+      await writeFile(path.join(equalsDir, "config", "clusters.json"), "{");
+      const equalsResult = spawnSync(process.execPath, [
+        path.join(root, "src/cli.mjs"), "runbooks", mode, "--incident", incidentFile, `--${name}=`,
+      ], { cwd: equalsDir, env: quietEnv(equalsDir), encoding: "utf8" });
+      const equalsLabel = `${mode} --${name}=`;
+      assert.notEqual(equalsResult.status, 0, equalsLabel);
+      assert.match(equalsResult.stderr, /equals form is not accepted/, `${equalsLabel}\n${equalsResult.stderr}`);
+      assert.doesNotMatch(equalsResult.stderr, /could not be read|not a recorded webhook occurrence/, equalsLabel);
+      assert.equal((await readdir(equalsDir)).includes("outbox"), false, equalsLabel);
     }
   }
   const cwd = await mkdtemp(path.join(tmpdir(), "kafka-sre-executor-equals-"));
@@ -2138,18 +2188,53 @@ test("equals forms and blank values do not fall back to the live files", async (
   const live = path.join(cwd, ".state", "runbook-executor.json");
   const planted = `${JSON.stringify({ version: 1, incidents: { [occurrenceKey()]: { approvals: {}, steps: { "inspect-consumer-lag": { status: "executed", at: NOW } } } } })}\n`;
   await writeFile(live, planted);
-  const linked = spawnSync(process.execPath, [
+  const safe = path.join(cwd, "safe.json");
+  const safeBody = "{\"version\":1,\"incidents\":{}}\n";
+  await writeFile(safe, safeBody);
+  const common = [
     path.join(root, "src/cli.mjs"), "runbooks", "replay",
     "--incident", incidentFile,
     "--config", path.join(root, "config/clusters.example.json"),
     "--examples", path.join(root, "examples/runbooks"),
     "--dir", path.join(cwd, "none"),
     "--now", NOW,
-    "--state=.state/runbook-executor.json",
-  ], { cwd, env: quietEnv(cwd), encoding: "utf8" });
+  ];
+  const linked = spawnSync(process.execPath, [...common, "--state=.state/runbook-executor.json"], { cwd, env: quietEnv(cwd), encoding: "utf8" });
   assert.notEqual(linked.status, 0);
-  assert.match(linked.stderr, /live executor state file/);
+  assert.match(linked.stderr, /equals form is not accepted/);
   assert.equal(await readFile(live, "utf8"), planted);
+  const repeated = spawnSync(process.execPath, [...common, "--state", safe, "--state=.state/runbook-executor.json"], { cwd, env: quietEnv(cwd), encoding: "utf8" });
+  assert.notEqual(repeated.status, 0);
+  assert.match(repeated.stderr, /equals form is not accepted/);
+  assert.doesNotMatch(repeated.stdout, /Executed:|duplicate/);
+  assert.equal(await readFile(live, "utf8"), planted);
+  assert.equal(await readFile(safe, "utf8"), safeBody);
+  const emptyEquals = spawnSync(process.execPath, [...common, "--state", safe, "--state="], { cwd, env: quietEnv(cwd), encoding: "utf8" });
+  assert.notEqual(emptyEquals.status, 0);
+  assert.match(emptyEquals.stderr, /equals form is not accepted/);
+  assert.equal(await readFile(safe, "utf8"), safeBody);
+  const swallowed = spawnSync(process.execPath, [
+    path.join(root, "src/cli.mjs"), "runbooks", "preview",
+    `--incident=${incidentFile}`,
+    "extra-word",
+    "--config", path.join(root, "config/clusters.example.json"),
+    "--examples", path.join(root, "examples/runbooks"),
+    "--dir", path.join(cwd, "none"),
+  ], { cwd, env: quietEnv(cwd), encoding: "utf8" });
+  assert.notEqual(swallowed.status, 0);
+  assert.match(swallowed.stderr, /equals form is not accepted/);
+  assert.doesNotMatch(swallowed.stdout, /Preview runs nothing/);
+  const configEquals = spawnSync(process.execPath, [
+    path.join(root, "src/cli.mjs"), "runbooks", "preview",
+    "--incident", incidentFile,
+    "--config", path.join(root, "config/clusters.example.json"),
+    "--config=",
+    "--examples", path.join(root, "examples/runbooks"),
+    "--dir", path.join(cwd, "none"),
+  ], { cwd, env: quietEnv(cwd), encoding: "utf8" });
+  assert.notEqual(configEquals.status, 0);
+  assert.match(configEquals.stderr, /equals form is not accepted/);
+  assert.doesNotMatch(configEquals.stdout, /Preview runs nothing/);
   let reads = 0;
   await assert.rejects(() => runRunbookExecutorCommand({
     positionals: ["replay"],
@@ -2157,7 +2242,7 @@ test("equals forms and blank values do not fall back to the live files", async (
     stdout() {},
     stderr() {},
     loadClusters: async () => { reads += 1; return { environments: [] }; },
-  }), /--config needs a file/);
+  }), /equals form is not accepted/);
   await assert.rejects(() => runRunbookExecutorCommand({
     positionals: ["preview"],
     flags: { incident: "  ", config: path.join(root, "config/clusters.example.json") },
@@ -2433,4 +2518,95 @@ test("prototype keys and a changed incident id fail closed", async () => {
     else process.env.KAFKA_SRE_VERIFIER_URL = previous;
     await fixture.close();
   }
+});
+
+test("an older incident-only record cannot spend the same approval again", async () => {
+  const runbooks = await examples();
+  const envs = environments("ask");
+  const current = incident();
+  const approval = buildApproval(buildPlan({
+    incident: current, runbooks, environments: envs, now: NOW, executionEnabled: true,
+  }), { now: NOW, decision: "confirm" });
+  const dir = await mkdtemp(path.join(tmpdir(), "kafka-sre-executor-legacy-"));
+  const stateFile = path.join(dir, "executor.json");
+  const calls = [];
+  const executor = async (step) => { calls.push(step.argv.join(" ")); return { ok: true }; };
+  const first = await replayIncident({
+    incident: current, runbooks, environments: envs, executionEnabled: true, approval, now: NOW, stateFile, executor,
+  });
+  assert.equal(first.calls, 1);
+  assert.equal(calls.length, 1);
+  const saved = JSON.parse(await readFile(stateFile, "utf8"));
+  const row = saved.incidents[occurrenceKey(current)];
+  assert.ok(row);
+  assert.ok(Object.keys(row.approvals).length >= 1);
+  await writeFile(stateFile, `${JSON.stringify({ version: 1, incidents: { [current.id]: row } })}\n`);
+  const second = await replayIncident({
+    incident: current, runbooks, environments: envs, executionEnabled: true, approval, now: NOW, stateFile, executor,
+  });
+  assert.equal(second.calls, 0);
+  assert.equal(calls.length, 1);
+  assert.equal(second.decisions[0].reason, "duplicate");
+  const migrated = JSON.parse(await readFile(stateFile, "utf8"));
+  assert.equal(Object.hasOwn(migrated.incidents, current.id), false);
+  assert.deepEqual(migrated.incidents[occurrenceKey(current)].approvals, row.approvals);
+  assert.equal(migrated.incidents[occurrenceKey(current)].steps["inspect-consumer-lag"].status, "executed");
+
+  const lab = incident({ integrationId: "grafana-lab", cluster: "lab", namespace: "kafka" });
+  const ambiguousBody = `${JSON.stringify({
+    version: 1,
+    incidents: {
+      [current.id]: row,
+      [occurrenceKey(lab)]: { approvals: { spent: { usedAt: NOW, decision: "confirm" } }, steps: { "inspect-consumer-lag": { status: "executed", at: NOW } } },
+    },
+  })}\n`;
+  await writeFile(stateFile, ambiguousBody);
+  await assert.rejects(() => replayIncident({
+    incident: current, runbooks, environments: envs, executionEnabled: true, approval, now: NOW, stateFile, executor,
+  }), /older incident record/);
+  assert.equal(calls.length, 1);
+  assert.equal(await readFile(stateFile, "utf8"), ambiguousBody);
+});
+
+test("execute does not write through a symlinked parent directory", async () => {
+  const cwd = await mkdtemp(path.join(tmpdir(), "kafka-sre-executor-parent-link-"));
+  const mark = await fakeKubectl(cwd);
+  const real = path.join(cwd, "real");
+  await mkdir(real);
+  const link = path.join(cwd, "link");
+  await symlink(real, link);
+  const incidentFile = path.join(root, "fixtures/runbook-executor/consumer-lag.json");
+  const run = (state) => spawnSync(process.execPath, [
+    path.join(root, "src/cli.mjs"), "runbooks", "execute",
+    "--incident", incidentFile,
+    "--state", state,
+  ], { cwd, env: quietEnv(cwd), encoding: "utf8" });
+  const throughParent = run(path.join(link, "state.json"));
+  assert.notEqual(throughParent.status, 0);
+  assert.match(throughParent.stderr, /does not write through a symlink/);
+  assert.equal((await readdir(real)).length, 0);
+  const throughNested = run(path.join(link, "nested", "state.json"));
+  assert.notEqual(throughNested.status, 0);
+  assert.match(throughNested.stderr, /does not write through a symlink/);
+  assert.equal((await readdir(real)).length, 0);
+  const mid = path.join(cwd, "mid");
+  await mkdir(mid);
+  const inner = path.join(mid, "inner");
+  await symlink(real, inner);
+  const throughInner = run(path.join(inner, "state.json"));
+  assert.notEqual(throughInner.status, 0);
+  assert.match(throughInner.stderr, /does not write through a symlink/);
+  assert.equal((await readdir(real)).length, 0);
+  const loop = path.join(cwd, "loop");
+  await symlink(loop, loop);
+  const cyclic = run(path.join(loop, "state.json"));
+  assert.notEqual(cyclic.status, 0);
+  assert.match(cyclic.stderr, /does not write through a symlink/);
+  const missing = run(path.join(cwd, "missing", "state.json"));
+  assert.doesNotMatch(missing.stderr, /does not write through a symlink/);
+  await assert.rejects(readdir(path.join(cwd, "missing")));
+  const plain = run(path.join(cwd, "plain.json"));
+  assert.doesNotMatch(plain.stderr, /does not write through a symlink/);
+  await assert.rejects(readFile(path.join(cwd, "plain.json"), "utf8"));
+  await assert.rejects(readFile(mark, "utf8"));
 });
