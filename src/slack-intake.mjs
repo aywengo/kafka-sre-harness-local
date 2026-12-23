@@ -23,6 +23,9 @@ const TICK_MS = 5_000;
 const SLEPT_MS = 30_000;
 const MAX_BACKOFF_MS = 60_000;
 const SOON_MS = 60_000;
+// A longer wait goes back to the caller, so alerts that wait for a source are
+// still looked at. The deadline stays in force.
+const INLINE_WAIT_MS = 60_000;
 const ANNOUNCED_AGAIN_MS = 3_000;
 
 const WORKSPACE = /^T[A-Z0-9]{2,20}$/;
@@ -41,17 +44,13 @@ const FATAL = new Set([
 ]);
 
 class SlackError extends Error {
-  constructor(message, { fatal = false } = {}) {
+  constructor(message, { fatal = false, retryAt = 0, quiet = false } = {}) {
     super(message);
     this.fatal = fatal;
+    // Slack's own deadline, and whether the wait for it was already printed.
+    this.retryAt = retryAt;
+    this.quiet = quiet;
   }
-}
-
-const microseconds = (ts) => BigInt(ts.replace(".", ""));
-
-function tsBefore(ts) {
-  const digits = String(microseconds(ts) - 1n).padStart(16, "0");
-  return `${digits.slice(0, -6)}.${digits.slice(-6)}`;
 }
 
 function isObject(value) {
@@ -102,11 +101,22 @@ export function parseSlackIntake(raw, { integrations, credentialName }) {
   return { workspaceId: raw.workspaceId, appTokenEnv, botTokenEnv, channels, apiUrl: parseRehearsalUrl(raw.loopbackApiUrl) || SLACK_API };
 }
 
-// One Web API call. A 429 is waited out for as long as Slack asks.
+// One Web API call. Slack limits each method for each workspace. Its deadline is
+// kept with the cursors and checked before every request, so no wake, channel,
+// retry or restart can send one early.
 async function call(method, params, token, { apiUrl, httpMethod, intake }) {
   const url = new URL(`${apiUrl}/${method}`);
   for (const [key, value] of Object.entries(params)) if (value !== "") url.searchParams.set(key, String(value));
+  const limit = `slack:${intake.config.slack.workspaceId}:${method}`;
   for (let attempt = 1; ; attempt += 1) {
+    for (;;) {
+      const retryAt = intake.blockedUntil(limit);
+      const waitMs = retryAt - intake.now().getTime();
+      if (waitMs <= 0) break;
+      if (waitMs > INLINE_WAIT_MS || attempt > RATE_LIMIT_TRIES) throw new SlackError(`Slack ${method} is rate limited.`, { retryAt, quiet: true });
+      await intake.sleep(waitMs, intake.signal);
+      if (intake.signal.aborted) throw new SlackError(`Slack ${method} was stopped.`);
+    }
     let response;
     let body;
     try {
@@ -122,11 +132,9 @@ async function call(method, params, token, { apiUrl, httpMethod, intake }) {
       throw new SlackError(`Slack ${method} did not answer.`);
     }
     if (response.status === 429 || body?.error === "ratelimited") {
-      if (attempt >= RATE_LIMIT_TRIES) throw new SlackError(`Slack ${method} is still rate limited.`);
-      const waitMs = retryAfterMs(response.headers.get("retry-after"));
+      const waitMs = Math.max(1_000, retryAfterMs(response.headers.get("retry-after")));
+      await intake.block(limit, waitMs);
       intake.print(`Slack ${method} is rate limited. Waiting ${Math.ceil(waitMs / 1000)}s.\n`);
-      await intake.sleep(waitMs, intake.signal);
-      if (intake.signal.aborted) throw new SlackError(`Slack ${method} was stopped.`);
       continue;
     }
     if (!response.ok || body?.ok !== true) {
@@ -155,6 +163,21 @@ function socketAddress(value, apiUrl) {
 function appIdOf(message) {
   const ids = new Set([message.app_id, message.bot_profile?.app_id].filter((id) => typeof id === "string" && id));
   return ids.size === 1 ? [...ids][0] : "";
+}
+
+// Two app ids or two bot ids in one message contradict each other, so none of
+// them says who posted it.
+function contradictsItself(message) {
+  const profile = isObject(message.bot_profile) ? message.bot_profile : {};
+  return (profile.id != null && profile.id !== message.bot_id)
+    || (message.app_id != null && profile.app_id != null && message.app_id !== profile.app_id);
+}
+
+// Slack names the workspace of a message in several places, and leaves most of
+// them out of most messages. Every one that is there has to be the pinned one.
+function fromElsewhere(message, workspaceId) {
+  return [message.team, message.source_team, message.user_team, message.bot_profile?.team_id, message.user_profile?.team]
+    .some((team) => team != null && team !== workspaceId);
 }
 
 function matches(publisher, message) {
@@ -211,7 +234,8 @@ export function noteFromMessage(message, { workspaceId, channel, self }) {
   }
   const found = channel.publishers.filter((publisher) => matches(publisher, message));
   if (found.length === 0) return { ...note, problem: "wrong-publisher" };
-  if (message.team !== undefined && message.team !== workspaceId) return { ...note, problem: "wrong-workspace" };
+  if (fromElsewhere(message, workspaceId)) return { ...note, problem: "wrong-workspace" };
+  if (contradictsItself(message)) return { ...note, problem: "wrong-publisher" };
   if (found.length > 1) return { ...note, problem: "ambiguous-publisher" };
   const { texts, preview } = textsOf(message);
   if (texts.some((text) => OWN_REPORT.test(text))) return { ...note, ignore: "own-post" };
@@ -224,25 +248,32 @@ export function noteFromMessage(message, { workspaceId, channel, self }) {
 }
 
 function slackChannel(entry, { settings, self, intake, token }) {
+  const read = async (params) => {
+    const { body } = await call("conversations.history", { channel: entry.id, ...params }, token, { apiUrl: settings.apiUrl, httpMethod: "GET", intake });
+    if (!Array.isArray(body.messages)) throw new SlackError("Slack conversations.history gave no messages.");
+    const notes = body.messages.filter((message) => isObject(message) && message.type === "message" && MESSAGE_TS.test(String(message.ts)))
+      .map((message) => noteFromMessage(message, { workspaceId: settings.workspaceId, channel: entry, self }));
+    return { body, notes };
+  };
   return {
     key: `slack:${settings.workspaceId}:${entry.id}`,
     label: `slack ${entry.id}`,
     slackId: entry.id,
     compare: compareTs,
     idAt: slackTs,
-    before: tsBefore,
+    owners: new Set(entry.publishers.map((publisher) => publisher.integration)),
     validId: (id) => typeof id === "string" && MESSAGE_TS.test(id),
     async page({ after, next }) {
-      const { body } = await call("conversations.history", { channel: entry.id, oldest: after, limit: PAGE_SIZE, cursor: next }, token, { apiUrl: settings.apiUrl, httpMethod: "GET", intake });
+      const { body, notes } = await read({ oldest: after, limit: PAGE_SIZE, cursor: next });
       const cursor = body.response_metadata?.next_cursor;
-      if (!Array.isArray(body.messages)) throw new SlackError("Slack conversations.history gave no messages.");
+      // The cursor alone says there is more, whether or not has_more agrees.
       // More without a way to ask for it would be a silent hole.
       if (body.has_more === true && !cursor) throw new SlackError("Slack conversations.history gave no next page.");
-      const messages = body.messages.filter((message) => isObject(message) && message.type === "message" && MESSAGE_TS.test(String(message.ts)));
-      return {
-        notes: messages.map((message) => noteFromMessage(message, { workspaceId: settings.workspaceId, channel: entry, self })),
-        next: body.has_more === true ? cursor : "",
-      };
+      return { notes, next: typeof cursor === "string" ? cursor : "", limited: body.is_limited === true };
+    },
+    async one(id) {
+      const { notes } = await read({ oldest: id, latest: id, inclusive: true, limit: 1 });
+      return notes.find((note) => note.id === id) ?? null;
     },
   };
 }
@@ -336,18 +367,21 @@ function runSocket(address, { settings, self, channels, wake, intake, WebSocketI
         return;
       }
       if (typeof frame.envelope_id !== "string") return;
-      // The cursor on disk is still before this message, and only a read of the
-      // channel history moves it. So the acknowledgement can go out first: if the
-      // process dies on the next line, the next start reads the message again.
-      if (frame.type === "events_api") announce(frame.payload);
-      try {
-        socket.send(JSON.stringify({ envelope_id: frame.envelope_id }));
-      } catch {
-        // The socket is closing. Slack sends the envelope again.
-      }
+      // The acknowledgement can go out before the message is read. Either the
+      // cursor on disk is still before it, so the next start reads it, or it is on
+      // disk as announced.
+      const acknowledge = () => {
+        try {
+          socket.send(JSON.stringify({ envelope_id: frame.envelope_id }));
+        } catch {
+          // The socket is closing. Slack sends the envelope again.
+        }
+      };
+      if (frame.type === "events_api") announce(frame.payload).then(acknowledge, finish);
+      else acknowledge();
     };
 
-    const announce = (payload) => {
+    const announce = async (payload) => {
       const event = payload?.event;
       if (payload?.team_id !== settings.workspaceId || !isObject(event) || event.type !== "message") return;
       const channel = channels.find((item) => item.slackId === event.channel);
@@ -357,7 +391,7 @@ function runSocket(address, { settings, self, channels, wake, intake, WebSocketI
         intake.print(`ignored ${channel.label}: an edit, a deletion, a thread reply or a channel change is not an alert.\n`);
         return;
       }
-      if (!channel.announced.has(event.ts)) channel.announced.set(event.ts, intake.now().getTime());
+      await intake.announce(channel, event.ts);
       wake();
     };
 
@@ -380,32 +414,36 @@ export async function startSlackIntake(intake, { WebSocketImpl, tickMs = TICK_MS
   const botToken = intake.env[settings.botTokenEnv];
   if (!/^(?:xoxe\.)?xapp-/.test(appToken)) throw new Error(`The variable ${settings.appTokenEnv} does not hold an app-level token (xapp-).`);
   if (!/^(?:xoxe\.)?xoxb-/.test(botToken)) throw new Error(`The variable ${settings.botTokenEnv} does not hold a bot token (xoxb-).`);
-  if (intake.env.SLACK_TOKEN && [appToken, botToken].includes(intake.env.SLACK_TOKEN)) throw new Error("Chat intake must not use the same token as SLACK_TOKEN.");
+  await intake.load();
 
   let backoff = backoffMs;
-  const pause = async (error, signal = intake.signal) => {
-    if (error) intake.print(`${error.message} Trying again.\n`);
-    await intake.sleep(Math.ceil(backoff * (0.5 + Math.random() / 2)), signal);
+  const pause = async (error, signal, atMostMs = Infinity) => {
+    if (error && !error.quiet) intake.print(`${error.message} Trying again.\n`);
+    const waitMs = Math.ceil(backoff * (0.5 + Math.random() / 2));
+    await intake.sleep(Math.min(atMostMs, Math.max(waitMs, (error?.retryAt ?? 0) - intake.now().getTime())), signal);
     backoff = Math.min(backoff * 2, MAX_BACKOFF_MS);
   };
-  let self = null;
-  while (!self) {
+  // Either loop below ending with an error ends the other one too.
+  const failed = new AbortController();
+  const live = { ...intake, signal: AbortSignal.any([intake.signal, failed.signal]) };
+  const self = { botId: "", userId: "", appId: "" };
+  const channels = settings.channels.map((entry) => slackChannel(entry, { settings, self, intake: live, token: botToken }));
+  await intake.open(channels);
+  while (!self.botId) {
     if (intake.signal.aborted) return;
     try {
-      self = await identify(settings, botToken, intake);
+      Object.assign(self, await identify(settings, botToken, intake));
     } catch (error) {
       if (intake.signal.aborted) return;
       if (!(error instanceof SlackError) || error.fatal) throw error;
-      await pause(error);
+      // An alert that waits for a source has a deadline, whatever Slack does.
+      for (const channel of channels) await intake.retry(channel);
+      await pause(error, intake.signal, intake.dueIn(channels));
     }
   }
   refuseSelf(settings, self);
-  // Either loop ending with an error ends the other one too.
-  const failed = new AbortController();
-  const live = { ...intake, signal: AbortSignal.any([intake.signal, failed.signal]) };
-  const channels = settings.channels.map((entry) => slackChannel(entry, { settings, self, intake: live, token: botToken }));
   // The first cursor is on disk before the socket opens.
-  await intake.open(channels);
+  await intake.begin(channels);
 
   let nudge = () => {};
   let nudged = false;
@@ -416,7 +454,8 @@ export async function startSlackIntake(intake, { WebSocketImpl, tickMs = TICK_MS
   const reading = (async () => {
     // Wait for the first hello, so a message cannot fall between the first read
     // and the moment the socket starts to announce.
-    let waitMs = intake.config.catchUp.everyMinutes * 60_000;
+    const everyMs = intake.config.catchUp.everyMinutes * 60_000;
+    let waitMs = Math.min(everyMs, intake.dueIn(channels));
     while (!live.signal.aborted) {
       if (!nudged) {
         const timeout = new AbortController();
@@ -426,19 +465,21 @@ export async function startSlackIntake(intake, { WebSocketImpl, tickMs = TICK_MS
         if (live.signal.aborted) return;
       }
       nudged = false;
-      waitMs = intake.config.catchUp.everyMinutes * 60_000;
+      waitMs = everyMs;
+      // These wait for a source, not for Slack, so they do not depend on what
+      // Slack answers below.
+      for (const channel of channels) await intake.retry(channel);
       for (const channel of channels) {
         try {
-          const open = await intake.drain(channel);
-          if (open === "announced") waitMs = Math.min(waitMs, soonMs, ANNOUNCED_AGAIN_MS);
-          else if (open) waitMs = Math.min(waitMs, soonMs);
+          if (await intake.drain(channel)) waitMs = Math.min(waitMs, soonMs, ANNOUNCED_AGAIN_MS);
         } catch (error) {
           if (live.signal.aborted) return;
           if (!(error instanceof SlackError) || error.fatal) throw error;
-          intake.print(`${error.message} The cursor for ${channel.label} did not move.\n`);
-          waitMs = Math.min(waitMs, soonMs);
+          if (!error.quiet) intake.print(`${error.message} The cursor for ${channel.label} did not move.\n`);
+          waitMs = Math.min(waitMs, error.retryAt ? Math.max(1_000, error.retryAt - intake.now().getTime()) : soonMs);
         }
       }
+      waitMs = Math.min(waitMs, intake.dueIn(channels));
     }
   })();
   const connecting = (async () => {

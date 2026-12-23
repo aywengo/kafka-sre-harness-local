@@ -1,4 +1,5 @@
-import { randomBytes } from "node:crypto";
+import { execFile } from "node:child_process";
+import { createHash, randomBytes } from "node:crypto";
 import { link, mkdir, open, readFile, stat, unlink, utimes, writeFile } from "node:fs/promises";
 import { hostname } from "node:os";
 import path from "node:path";
@@ -110,28 +111,60 @@ export async function withLoopLock(file, owner, fn, options = {}) {
 //
 // - The lock file appears with its content already in it (a hard link to a
 //   finished temporary file), so a reader never sees an empty holder.
-// - The holder touches the file every second. A waiter takes the lock over when
-//   the holder's process is gone, or when the file has not been touched for
-//   staleMs of the waiter's own waiting. Time the machine spent asleep does not
-//   count, so a laptop that wakes does not rob a live holder.
+// - A holder that is alive on this machine keeps the lock however long it is
+//   silent. It may be stopped, or asleep between its last check and its rename,
+//   and no check of its own can close that window. A waiter gives up after
+//   timeoutMs and has written nothing.
+// - A holder whose process is gone is replaced at once. So is one whose process id
+//   belongs to another process now, which the start time in the file tells. When
+//   the process id says nothing (another host, a file nobody can read), the file
+//   has to stay untouched for staleMs of the waiter's own waiting. A holder
+//   touches it every second.
+// - Only one waiter removes a dead holder's file. See removeDead.
+// - A holder that finds another token in the file has lost the lock: it stops
+//   touching the file, and `lost` fires.
 // - Release removes the file only when the token in it is still ours.
 
 export class FileLockTimeoutError extends Error {
-  constructor() {
-    super("The state file is locked by another process.");
+  constructor(pid) {
+    super(`The state file is locked by another process${Number.isInteger(pid) ? ` (pid ${pid})` : ""}.`);
     this.name = "FileLockTimeoutError";
+    this.pid = pid;
   }
 }
 
 const HEARTBEAT_MS = 1_000;
 const MAX_WAIT_STEP_MS = 250;
+// How often a waiter looks again at whether the holder still runs.
+const ALIVE_AGAIN_MS = 5_000;
 
-async function touchedAt(file) {
+// When a process started, as text that only has to be equal for the same process
+// and different for a later one with the same id. "" when the system does not say.
+async function startOf(pid) {
   try {
-    return (await stat(file)).mtimeMs;
+    if (process.platform === "linux") {
+      // The name in the second field may hold spaces and brackets.
+      const line = await readFile(`/proc/${pid}/stat`, "utf8");
+      return line.slice(line.lastIndexOf(")") + 2).split(" ")[19] ?? "";
+    }
+    if (process.platform === "win32") return "";
+    return await new Promise((resolve) => {
+      execFile("/bin/ps", ["-o", "lstart=", "-p", String(pid)], { env: { LC_ALL: "C", TZ: "UTC" }, timeout: 2_000 }, (error, stdout) => resolve(error ? "" : stdout.trim()));
+    });
   } catch {
-    return null;
+    return "";
   }
+}
+
+let ownStart;
+
+// Whether the process that wrote this holder runs on this machine. Without both
+// start times a live process id counts as that process.
+async function holderRuns(found) {
+  if (!processAlive(found.pid)) return false;
+  if (!found.started) return true;
+  const started = await startOf(found.pid);
+  return started === "" || started === found.started;
 }
 
 async function createLinked(file, body, token) {
@@ -148,65 +181,104 @@ async function createLinked(file, body, token) {
   }
 }
 
-// Remove a dead holder's file. Only one waiter does it at a time, and only when
-// the file still holds the token that was judged dead: without that, a slow
-// waiter could remove the lock a faster one has just taken.
-async function removeStale(file, seenToken) {
-  const guard = `${file}.takeover`;
-  const token = randomBytes(8).toString("hex");
-  if (!await createLinked(guard, JSON.stringify({ pid: process.pid, token }), token)) {
-    const at = await touchedAt(guard);
-    if (at !== null && Date.now() - at > 10_000) await unlink(guard).catch(() => {});
-    return;
-  }
+// Who holds a lock file, or null when there is none. The key names this one
+// holding: a token is never used twice, and a file without one goes by its inode.
+async function inspect(file) {
+  let info;
   try {
-    const holder = await readHolder(file);
-    if ((holder?.token ?? "") === seenToken) await unlink(file).catch(() => {});
-  } finally {
-    await unlink(guard).catch(() => {});
+    info = await stat(file);
+  } catch {
+    return null;
+  }
+  const holder = await readHolder(file);
+  const token = typeof holder?.token === "string" ? holder.token : "";
+  return { pid: holder?.pid, host: holder?.host, started: holder?.started, touched: info.mtimeMs, key: token || `${info.ino}:${info.mtimeMs}` };
+}
+
+// A laptop's host name changes with its network, so a live process id counts
+// whatever host the file names.
+function isDead(found, runs, isQuiet) {
+  return !runs && (found.host === hostname() || isQuiet);
+}
+
+// Remove a dead holder's file. Whoever creates the claim file, which is named
+// after the dead holder, is the only one allowed to. A claimant that died too is
+// replaced the same way: by a claim named after it. The lock file can never hold
+// the dead key again, so a waiter that is late finds another key and removes
+// nothing.
+async function removeDead(file, dead, body, token, staleMs) {
+  const claims = [];
+  let { key } = dead;
+  while (claims.length < 8) {
+    const claim = `${file}.takeover-${createHash("sha256").update(key).digest("hex").slice(0, 16)}`;
+    claims.push(claim);
+    if (await createLinked(claim, body, token)) {
+      if ((await inspect(file))?.key === dead.key) await unlink(file).catch(() => {});
+      for (const name of claims) await unlink(name).catch(() => {});
+      return;
+    }
+    const claimant = await inspect(claim);
+    if (!claimant || !isDead(claimant, await holderRuns(claimant), Date.now() - claimant.touched > staleMs)) return;
+    key = claimant.key;
   }
 }
 
 export async function acquireFileLock(file, { timeoutMs = 20_000, staleMs = 10_000 } = {}) {
   await mkdir(path.dirname(file), { recursive: true });
   const token = randomBytes(8).toString("hex");
-  const body = JSON.stringify({ pid: process.pid, host: hostname(), token, at: new Date().toISOString() });
+  ownStart ??= startOf(process.pid);
+  const body = JSON.stringify({ pid: process.pid, host: hostname(), started: await ownStart, token, at: new Date().toISOString() });
   let waited = 0;
   let quiet = 0;
   let seen = "";
   let step = 10;
+  let judged = { key: "", at: 0, runs: true };
   for (;;) {
     if (await createLinked(file, body, token)) break;
-    const holder = await readHolder(file);
-    const touched = await touchedAt(file);
-    // It was released between the two calls: try again at once.
-    if (touched === null) continue;
-    const mark = `${holder?.token ?? ""}:${touched}`;
-    if (mark !== seen) {
-      seen = mark;
-      quiet = 0;
+    const found = await inspect(file);
+    if (found) {
+      const mark = `${found.key}:${found.touched}`;
+      if (mark !== seen) {
+        seen = mark;
+        quiet = 0;
+      }
+      if (judged.key !== found.key || waited - judged.at >= ALIVE_AGAIN_MS || !processAlive(found.pid)) {
+        judged = { key: found.key, at: waited, runs: await holderRuns(found) };
+      }
+      if (isDead(found, judged.runs, quiet >= staleMs)) await removeDead(file, found, body, token, staleMs);
     }
-    // A process id means nothing on another host, so there only the touch counts.
-    const gone = holder?.host === hostname() && !processAlive(holder.pid);
-    if (gone || quiet >= staleMs) {
-      await removeStale(file, holder?.token ?? "");
-      quiet = 0;
-    }
-    if (waited >= timeoutMs) throw new FileLockTimeoutError();
+    if (waited >= timeoutMs) throw new FileLockTimeoutError(found?.pid);
     const pause = Math.ceil(step * (0.5 + Math.random() / 2));
     await new Promise((resolve) => setTimeout(resolve, pause));
     waited += pause;
     quiet += pause;
     step = Math.min(step * 2, MAX_WAIT_STEP_MS);
   }
-  const heartbeat = setInterval(() => {
+  const lost = new AbortController();
+  const held = async () => {
+    if (lost.signal.aborted) return false;
+    let current;
+    try {
+      current = JSON.parse(await readFile(file, "utf8"));
+    } catch (error) {
+      // A read that failed for another reason says nothing about the owner, so
+      // the answer is no and the next check may still say yes.
+      if (error?.code !== "ENOENT" && !(error instanceof SyntaxError)) return false;
+    }
+    if (current?.token === token) return true;
+    clearInterval(heartbeat);
+    lost.abort();
+    return false;
+  };
+  const heartbeat = setInterval(async () => {
+    if (!await held()) return;
     const now = new Date();
-    utimes(file, now, now).catch(() => {});
+    await utimes(file, now, now).catch(() => {});
   }, HEARTBEAT_MS);
   heartbeat.unref();
-  const held = async () => (await readHolder(file))?.token === token;
   return {
     held,
+    lost: lost.signal,
     release: async () => {
       clearInterval(heartbeat);
       if (await held()) await unlink(file).catch(() => {});

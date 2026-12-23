@@ -18,6 +18,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 export const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 export const WORKSPACE = "T0EXAMPLE1";
 export const CHANNEL = "C0EXAMPLE1";
+const CHANNELS = [CHANNEL, "C0EXAMPLE2"];
 export const APP_TOKEN = "xapp-1-A0INTAKE01-SHOULD_NOT_APPEAR-app";
 export const BOT_TOKEN = "xoxb-000-SHOULD_NOT_APPEAR-bot";
 export const TICKET = "SHOULD_NOT_APPEAR-ticket";
@@ -120,11 +121,15 @@ export async function startFakeSlack() {
     }
     if (method === "apps.connections.open") return send({ ok: true, url: `ws://127.0.0.1:${slack.port}/link/?ticket=${TICKET}` });
     if (method === "conversations.history") {
-      if (url.searchParams.get("channel") !== CHANNEL) return send({ ok: false, error: "channel_not_found" });
+      const channel = url.searchParams.get("channel");
+      if (!CHANNELS.includes(channel)) return send({ ok: false, error: "channel_not_found" });
+      const latest = url.searchParams.get("latest") ?? "9";
+      const inclusive = url.searchParams.get("inclusive") === "true";
       const oldest = url.searchParams.get("oldest") ?? "0";
       const size = Math.min(Number(url.searchParams.get("limit") ?? 100), slack.pageSize);
       const from = Number(url.searchParams.get("cursor") || 0);
-      const found = slack.messages.filter((message) => message.ts > oldest).sort((a, b) => (a.ts < b.ts ? 1 : -1));
+      const found = slack.messages.filter((message) => (message.channel ?? CHANNEL) === channel
+        && (inclusive ? message.ts >= oldest && message.ts <= latest : message.ts > oldest && message.ts < latest)).sort((a, b) => (a.ts < b.ts ? 1 : -1));
       const more = found.length > from + size;
       return send({ ok: true, messages: found.slice(from, from + size), has_more: more, response_metadata: { next_cursor: more ? String(from + size) : "" } });
     }
@@ -183,6 +188,8 @@ export async function startFakeProviders() {
     // Answers used once each, before the normal one. always is used every time.
     plan: [],
     always: null,
+    // The start of a path, and the answer it gives every time.
+    fail: {},
   };
   const server = http.createServer(async (request, response) => {
     providers.calls.push({ verb: request.method, url: request.url, token: request.headers.authorization ?? "" });
@@ -190,7 +197,8 @@ export async function startFakeProviders() {
       response.writeHead(status, { "content-type": "application/json", ...headers });
       response.end(typeof body === "string" ? body : JSON.stringify(body));
     };
-    const planned = providers.plan.shift() ?? providers.always;
+    const planned = providers.plan.shift() ?? providers.always
+      ?? Object.entries(providers.fail).find(([start]) => request.url.startsWith(start))?.[1];
     if (planned?.wait) await planned.wait;
     if (planned && !planned.wait) return send(planned.body ?? {}, planned.status ?? 200, planned.headers);
     if (request.url === "/am/api/v2/alerts") return send(providers.alertmanager);
@@ -307,7 +315,8 @@ async function rehearse() {
     const kept = await Promise.all([files.state, files.cursors, files.review].map((file) => readFile(file, "utf8")));
     const leaked = [listener.output, ...kept].some((text) => text.includes("SHOULD_NOT_APPEAR"));
     process.stdout.write(`\n${listener.output}\nexit ${ended.code}, ${reports.length} reports, ${reads.length} kubectl reads, secrets in output or state: ${leaked ? "yes" : "no"}\n`);
-    if (ended.code !== 0 || reports.length !== 3 || reads.length !== 9 || leaked) process.exitCode = 1;
+    const unverified = listener.output.split("\nunverified ").length - 1;
+    if (ended.code !== 0 || reports.length !== 3 || reads.length !== 9 || leaked || unverified !== 4) process.exitCode = 1;
   } finally {
     listener?.child.kill("SIGKILL");
     await slack.close();

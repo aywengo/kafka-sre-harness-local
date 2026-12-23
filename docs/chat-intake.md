@@ -38,7 +38,7 @@ For a private channel, use `groups:history` and `message.groups` instead.
 | App-level token (`xapp-`), from Basic Information | `connections:write` | Opening the Socket Mode connection |
 | Bot token (`xoxb-`), from OAuth & Permissions | `channels:history` for a public channel, `groups:history` for a private one | Checking the workspace and reading the channel |
 
-Intake refuses to start when the bot token has any other scope, so a token that can post is refused. Leave token rotation off: intake does not refresh a token.
+Slack names the scopes of a token in the `x-oauth-scopes` header. When that header is there, intake refuses to start with any other scope, so a token that can post is refused. When Slack leaves it out, intake prints that the scopes were not checked and goes on. Then only your app settings keep the token from posting. Leave token rotation off: intake does not refresh a token.
 
 Invite the app to the alert channel. Use a channel that only alert integrations post to, because every other message there becomes a line to review.
 
@@ -95,13 +95,13 @@ In `config/chat-intake.json`:
 | `sources[].integration` | An integration id from `config/webhooks.json` |
 | `sources[].baseUrl` | Where that provider's API is. `https`, or `http` on this machine |
 | `sources[].tokenEnv` | The variable that holds a read-only credential. Optional for Alertmanager |
-| `slack.workspaceId` | The workspace (`T…`). The bot token must belong to it, and every event is checked too |
+| `slack.workspaceId` | The workspace (`T…`). The bot token must belong to it. Every workspace ID that Slack puts in a message or an event has to be this one |
 | `slack.appTokenEnv`, `slack.botTokenEnv` | The two variable names. They must differ |
 | `slack.channels[].id`, `type` | The channel ID (`C…` or `G…`), and `public` or `private` |
 | `slack.channels[].publishers[]` | The integration, and the bot ID (`B…`), app ID (`A…`) or both that post for it |
 | `catchUp` | `maxPages` (10 pages of 200), `maxAgeHours` (72), `everyMinutes` (5) |
 
-The file holds variable names and never a value. `SLACK_TOKEN`, `SLACK_REFRESH_TOKEN`, `SLACK_WEBHOOK_URL`, `TEAMS_WEBHOOK_URL`, `EMAIL_TO`, and any webhook signing secret are refused as names, and a value equal to `SLACK_TOKEN` is refused at startup. To find a publisher's IDs, open its app details in Slack for the app ID. A bot ID is in the message JSON of the integration's own posts.
+The file holds variable names and never a value. `SLACK_TOKEN`, `SLACK_REFRESH_TOKEN`, `SLACK_WEBHOOK_URL`, `TEAMS_WEBHOOK_URL`, `EMAIL_TO`, and any webhook signing secret are refused as names. So is one name for Slack and a source, or for two providers. Before the first request, the values are compared as well: intake refuses to start when two of its own variables hold one value, when one holds the value of a variable listed here, or when a source variable holds a Slack token. It names the variables and never prints a value. To find a publisher's IDs, open its app details in Slack for the app ID. A bot ID is in the message JSON of the integration's own posts.
 
 Give each source the least it needs:
 
@@ -121,14 +121,14 @@ export PAGERDUTY_READ_KEY='replace-me'
 node src/cli.mjs chat-intake listen
 ```
 
-Ctrl-C stops it. Only one listener runs for a cursor file.
+Ctrl-C stops it. Only one listener runs for a cursor file. A listener that finds another owner in its lock file stops with an error and writes nothing more to the cursor and review files.
 
 ## What it prints
 
 | Word | Meaning |
 | --- | --- |
 | `investigated` | Confirmed and firing. One triage ran, and the report is in `outbox/webhooks/` |
-| `duplicate` | Confirmed, and this occurrence already has its report |
+| `duplicate` | This occurrence is already stored, and nothing was read again |
 | `recorded` | The provider's status was saved. No cluster was read |
 | `late` | The occurrence was already resolved and was not reopened |
 | `unverified` | Not confirmed. The reason follows, and a person has to look |
@@ -144,35 +144,48 @@ Ctrl-C stops it. Only one listener runs for a cursor file.
 | Grafana | `GET <baseUrl>/api/alertmanager/grafana/api/v2/alerts` | The same |
 | PagerDuty | `GET <baseUrl>/incidents/<id>` | The answer is that incident. Its status and times are used |
 
-Labels, service, status and the claim in the report come from that answer, never from the message. A redirect is not followed. A silenced alert, an alert the API does not list, and an API that is not configured or does not answer all stay unverified. If the API is down or rate limited, the alert is shown as unverified at once and asked about again for an hour.
+Labels, service, status and the claim in the report come from that answer, never from the message. A redirect is not followed. A silenced alert, an alert the API does not list, and an API that is not configured or does not answer all stay unverified. An API that refuses the credential (401 or 403), or has no alert list at `baseUrl` (404), leaves the alert unverified at once, and it is not asked again.
+
+If the API is down, rate limited or gives an answer that cannot be read, the alert is shown as unverified at once and asked about again for an hour. Each alert has its own deadline, on disk. It is kept through a restart, it does not need the message to be there still, and it does not hold up later messages. After the deadline there is one last try, unless the source still asks to be left alone, and the alert is settled. When a source fails, all alerts for it wait at least a minute, or as long as `Retry-After` says.
 
 A PagerDuty incident that someone acknowledged before the harness read the message is recorded and not triaged, as with the webhook.
 
 **A resolution in Slack is confirmed for PagerDuty only.** Alertmanager and Grafana drop a resolved alert from their API, and an absent alert may as well have been lost in a restart. So their resolved message is shown as unverified and the stored occurrence keeps its last status. Only the webhook records that resolution, and only when webhook intake is enabled. A PagerDuty resolution is the provider's word and is stored with verified recovery no.
 
+It is recorded from Slack only when PagerDuty posts it as a new top-level message. PagerDuty may instead edit its first message or reply in the thread when someone acknowledges or resolves the incident. Intake ignores both, so the stored status then stays as it was until a webhook or a later top-level message.
+
 ## What is not an alert
 
-These read no cluster and ask no provider: a post by a person, whatever name it uses; a post by a bot or app that is not pinned; a message from another workspace; a thread reply; an edited message; a shared, forwarded or quoted message; a link preview; a format it does not know. Text in a message cannot choose a cluster, a command, a URL or a runbook. The harness's own posts, joins and topic changes are ignored without a line to review.
+These read no cluster and ask no provider: a post by a person, whatever name it uses; a post by a bot or app that is not pinned; a message with two workspace IDs, bot IDs or app IDs that contradict each other or the pinned ones; a thread reply; an edited message; a shared or forwarded message; quoted text, also as plain `>` lines; a link preview; a format it does not know. Text in a message cannot choose a cluster, a command, a URL or a runbook. The harness's own posts, joins and topic changes are ignored without a line to review.
 
-Before an unverified message is stored, credential shapes, links, email addresses and mentions are removed, and the rest is cut to 240 characters. The text of a post that is not from a pinned publisher is not stored at all.
+Before an unverified message is stored, credential shapes, links, email addresses and mentions are removed, and the rest is cut to 240 characters. The text ends at the first word that names a credential, such as `password` or `token`, even when the rest is harmless. An alert ID that looks like a credential is not stored, printed or sent to the provider. The text of a post that is not from a pinned publisher is not stored at all.
 
 ## Sleep, restarts and limits
 
-The channel history decides what was handled. A live event only says there is something to read. Each channel has one cursor, and it moves over a message after that message was handled, so a process that dies reads the message again. The event is acknowledged first, which is safe because the cursor on disk is still behind it.
+The channel history decides what was handled. A live event only says there is something to read. Each channel has one cursor: how far its history was read. It moves over a message in the same write that records which alerts of it still wait for a source. A process that dies reads the message again, and an alert the store already has from that message is not checked or triaged again. An event is acknowledged once the cursor on disk is still behind its message, or the message is on disk as announced.
 
-History is read at start, after each reconnect, when the machine wakes, and every `everyMinutes`. If one page fails, nothing from that read is handled and the cursor stays. `Retry-After` is waited out. The first start begins at that moment and does not replay older messages.
+History is read at start, after each reconnect, when the machine wakes, and every `everyMinutes`. If one page fails, nothing from that read is handled and the cursor stays. The first start begins at that moment and does not replay older messages.
 
-A stretch older than `maxAgeHours` or longer than `maxPages` is skipped, printed and stored as a gap. So is a message Slack announced that is still not in the history a minute later.
+When Slack answers with a rate limit, its deadline for that method is written to disk. No request for the method goes out before it, for any channel, after a wake, after a failed try or after a restart.
+
+A gap is printed and stored when a stretch of history was not read:
+
+- It is older than `maxAgeHours`, and the channel was not read to its end since then.
+- It is longer than `maxPages`.
+- Slack says the workspace has limited history (`is_limited`). Slack does not say which messages it left out, so the stretch is from the cursor to the oldest message it showed.
+- Slack announced a message, and it is still not in the history a minute later.
 
 ## Files
 
 | File | What it holds |
 | --- | --- |
 | `.state/webhooks.json` | Confirmed occurrences, shared with `webhooks serve` |
-| `.state/chat-intake.json` | The cursor and the gaps for each channel |
+| `.state/chat-intake.json` | For each channel the cursor, the gaps, the alerts that wait for a source and the announced messages. Also the times before which Slack and the sources are not asked |
 | `.state/chat-review.json` | The last 500 unverified notifications |
 
-`webhooks serve` and `chat-intake listen` can run at the same time. A short file lock guards the shared store, and a second lock for each alert keeps two processes from triaging one occurrence twice.
+`webhooks serve` and `chat-intake listen` can run at the same time, also with different `--outbox` folders. A short file lock guards the shared store, and a second lock for each alert, beside the store, keeps two processes from triaging one occurrence twice. Once chat intake has handled an occurrence, its recorded report counts wherever it was written.
+
+A lock that belongs to a live process on this machine is never taken over, however long that process is silent. A second process waits for a limited time and then gives up without writing: the receiver answers 500, so the provider sends the alert again, and the listener tries the alert again a minute later. The lock of a dead process is replaced at once. Keep the state files on a local disk that supports hard links, because one machine cannot tell whether a process on another one is alive.
 
 ## Revoke access
 
@@ -199,11 +212,11 @@ It posts nine [fixtures](../fixtures/chat) and ends with `exit 0, 3 reports, 9 k
 Do this once with your own workspace before you rely on it. Use a non-production channel and an environment whose trust is `read-only`.
 
 1. Start the listener. Expect `first start` and `Connected to Slack.`
-2. Post a message by hand in the channel. Expect `unverified`, not from the pinned publisher.
-3. Fire a test alert that maps to the test environment. Expect `investigated` and one report.
+2. Post a new message by hand in the channel, not in a thread. Expect `unverified`, not from the pinned publisher.
+3. Fire a test alert that maps to the test environment, and check that it arrives as a new top-level post. Expect `investigated` and one report.
 4. Let it repeat. Expect `duplicate`.
 5. Put the laptop to sleep, fire a different alert, and wake it. Expect that alert to be handled once.
-6. Resolve a PagerDuty incident. Expect `recorded`, provider status resolved.
+6. Resolve a PagerDuty incident and look at how it shows up in Slack. If PagerDuty makes a new top-level post, expect `recorded`, provider status resolved. If it edits its first post or replies in the thread, expect no `recorded` line and the old status.
 7. Run `chat-intake review` and look for gaps.
 
 ## What is verified
@@ -213,6 +226,7 @@ Tested with fixtures, on loopback: the parsing, the pinning, the confirmation ru
 Not verified live:
 
 - Delivery from a real Slack workspace, including the scope list Slack returns for the bot token. When Slack sends no list, intake says the scopes were not checked.
+- Whether PagerDuty posts an acknowledgement or a resolution as a new message, an edit or a thread reply in your workspace.
 - The layout of a real PagerDuty Slack message. Intake expects a link of the form `https://<subdomain>.pagerduty.com/incidents/<ID>`.
 - Real Alertmanager, Grafana and PagerDuty API answers. The fixtures follow their published formats and source code.
 - A laptop that really sleeps. The tests move the clock.
@@ -231,6 +245,10 @@ The start time rule for Alertmanager and Grafana has three parts:
 2. Two alerts with one fingerprint in that millisecond are unverified.
 3. A stored occurrence for the same provider, integration, fingerprint and target in that millisecond is the same occurrence and keeps its id, resolved or not. Several stored matches are unverified.
 
-A webhook carries every digit, so its own rule is unchanged: a different start below a millisecond is a different occurrence.
+A webhook carries every digit, so its own rule is unchanged: a different start below a millisecond is a different occurrence. One rule joins the two ways in:
+
+- An occurrence that chat intake stored accepts one webhook start in its millisecond, whatever the digits below it. The occurrence keeps the id it was stored with, because an approval or a finished runbook step may name it, and the exact webhook start is recorded beside it. After that, a webhook with another start in the same millisecond is a new occurrence.
+- A webhook whose start has the same digits as the stored chat id always belongs to that occurrence, even when another webhook start was recorded beside it first.
+- Occurrences stored by 0.4.0 have no recorded webhook start and behave as before.
 
 Microsoft Teams is not supported yet. The core in `src/chat-intake.mjs` holds nothing about Slack messages, so an adapter that polls can use it.

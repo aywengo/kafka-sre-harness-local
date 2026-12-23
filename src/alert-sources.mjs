@@ -44,10 +44,22 @@ export function parseBaseUrl(value, label) {
   return `${url.origin}${url.pathname.replace(/\/+$/, "")}`;
 }
 
+// Somebody else's words are not the publisher's. A quoted line starts with ">",
+// which Slack sends as "&gt;", and ">>>" quotes the rest of the text.
+function withoutQuotes(text) {
+  const kept = [];
+  for (const line of text.split(/\r\n|[\n\r\u2028\u2029]/)) {
+    const quote = /^[\s\u200b-\u200f\u2060\ufeff]*((?:>|&gt;)+)/.exec(line);
+    if (!quote) kept.push(line);
+    else if (/^(?:>|&gt;){3}/.test(quote[1])) break;
+  }
+  return kept;
+}
+
 function parseMarkerLines(texts) {
   const byFingerprint = new Map();
   const refs = [];
-  const lines = texts.flatMap((text) => text.split(/\r?\n/)).filter((line) => line.trim().startsWith(MARKER));
+  const lines = texts.flatMap(withoutQuotes).filter((line) => line.trim().startsWith(MARKER));
   if (lines.length > MAX_LINES) return { refs: [], problem: "too-many-alerts" };
   for (const line of lines) {
     const match = MARKER_LINE.exec(line);
@@ -72,13 +84,13 @@ function parseMarkerLines(texts) {
 function parsePagerDutyLinks(texts) {
   const ids = new Set();
   for (const text of texts) {
-    for (const match of text.matchAll(PAGERDUTY_LINK)) ids.add(match[1]);
+    // The API also takes an incident number. A number is not the incident id, so
+    // a link with one names no incident here.
+    for (const match of withoutQuotes(text).join("\n").matchAll(PAGERDUTY_LINK)) if (PAGERDUTY_ID.test(match[1])) ids.add(match[1]);
   }
   if (ids.size === 0) return { refs: [], problem: "missing-incident-link" };
   if (ids.size > 1) return { refs: [], problem: "several-incidents" };
   const [id] = ids;
-  // The API also takes an incident number. A number is not the incident id.
-  if (!PAGERDUTY_ID.test(id)) return { refs: [], problem: "missing-incident-link" };
   return { refs: [{ hint: "", lookupId: id, startsAt: "", occurrenceId: id }], problem: "" };
 }
 
@@ -106,7 +118,7 @@ export async function readJsonBody(response, maxBytes) {
 
 const no = (reason, retry = false, waitMs = 0) => ({ ok: false, reason, retry, waitMs });
 
-async function get(url, headers, { fetchImpl, signal }) {
+async function get(url, headers, missing, { fetchImpl, signal }) {
   let response;
   try {
     const timeout = AbortSignal.timeout(SOURCE_TIMEOUT_MS);
@@ -124,8 +136,9 @@ async function get(url, headers, { fetchImpl, signal }) {
     return answer;
   };
   if (response.type === "opaqueredirect" || (response.status >= 300 && response.status < 400)) return drop(no("source-redirected"));
-  if (response.status === 404) return drop(no("not-at-source"));
-  if (response.status === 401 || response.status === 403) return drop(no("source-refused", true));
+  if (response.status === 404) return drop(no(missing));
+  // Asking again with the same credential gives the same answer.
+  if (response.status === 401 || response.status === 403) return drop(no("source-refused"));
   if (response.status === 429) return drop(no("source-unavailable", true, retryAfterMs(response.headers.get("retry-after"))));
   if (response.status !== 200) return drop(no("source-unavailable", true));
   try {
@@ -135,12 +148,14 @@ async function get(url, headers, { fetchImpl, signal }) {
   }
 }
 
+const millisecond = (startsAt) => startsAt.slice(0, -7);
+
 // The message instant and the API instant, both nine digits and UTC. The
 // Alertmanager API prints milliseconds and cuts the rest off, so an API value
 // with nothing below a millisecond matches by cutting the message value too.
 export function sameStart(messageStart, apiStart) {
   if (!messageStart || !apiStart) return false;
-  if (apiStart.endsWith("000000Z")) return messageStart.slice(0, -7) === apiStart.slice(0, -7);
+  if (apiStart.endsWith("000000Z")) return millisecond(messageStart) === millisecond(apiStart);
   return messageStart === apiStart;
 }
 
@@ -148,17 +163,22 @@ async function confirmGroupAlert(integration, source, ref, token, options) {
   const route = integration.provider === "grafana" ? "/api/alertmanager/grafana/api/v2/alerts" : "/api/v2/alerts";
   const headers = { accept: "application/json" };
   if (token) headers.authorization = `Bearer ${token}`;
-  const answer = await get(`${source.baseUrl}${route}`, headers, options);
+  // The list itself is missing: the base URL is wrong, and that says nothing about
+  // the alert.
+  const answer = await get(`${source.baseUrl}${route}`, headers, "source-not-found", options);
   if (!answer.ok) return answer;
   if (!Array.isArray(answer.body)) return no("source-unreadable", true);
-  const rows = answer.body.filter((row) => row && typeof row === "object"
-    && row.fingerprint === ref.lookupId
-    && sameStart(ref.startsAt, normalizeTimestamp(row.startsAt)));
+  const named = answer.body.filter((row) => row && typeof row === "object" && row.fingerprint === ref.lookupId)
+    .map((row) => ({ row, startsAt: normalizeTimestamp(row.startsAt) }));
+  if (named.some((item) => !item.startsAt)) return no("source-unreadable", true);
+  // Count everything in that millisecond first, whatever its state. The digits
+  // below it cannot choose between two alerts, only accept or refuse the one.
+  const near = named.filter((item) => millisecond(item.startsAt) === millisecond(ref.startsAt));
+  if (near.length > 1) return no("ambiguous-at-source");
   // Alertmanager leaves a resolved alert out of this list. It also leaves out
   // one it lost in a restart, so absence says nothing about recovery.
-  if (rows.length === 0) return no("not-at-source");
-  if (rows.length > 1) return no("ambiguous-at-source");
-  const [row] = rows;
+  if (near.length === 0 || !sameStart(ref.startsAt, near[0].startsAt)) return no("not-at-source");
+  const [{ row }] = near;
   if (row.status?.state === "suppressed") return no("suppressed-at-source");
   if (row.status?.state !== "active") return no("not-active-at-source");
   const labels = pickLabels(row.labels, allowedLabelKeys(integration));
@@ -181,7 +201,7 @@ async function confirmIncident(source, ref, token, options) {
     accept: "application/vnd.pagerduty+json;version=2",
     authorization: `Token token=${token}`,
   };
-  const answer = await get(`${source.baseUrl}/incidents/${ref.lookupId}`, headers, options);
+  const answer = await get(`${source.baseUrl}/incidents/${ref.lookupId}`, headers, "not-at-source", options);
   if (!answer.ok) return answer;
   const incident = answer.body?.incident;
   if (!incident || typeof incident !== "object") return no("source-unreadable", true);

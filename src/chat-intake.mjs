@@ -5,11 +5,16 @@
 //
 // Two rules carry the safety:
 // - History decides what was processed. A live event only wakes the reader. The
-//   cursor moves over a message after that message was handled, so a process
-//   that dies at any point reads the message again.
+//   cursor says how far the history was read. It moves over a message in the same
+//   write that records what is left to do for it, so a process that dies at any
+//   point reads the message again or finds the rest on disk.
 // - A message is never evidence. Only an alert the provider's own API confirmed
 //   reaches the shared occurrence store in webhooks.mjs. Everything else becomes
 //   a row in the manual-review file, and no cluster is read for it.
+//
+// An alert whose source did not answer waits by itself, with its own deadline. It
+// does not hold the cursor, it does not need its message again, and the list a
+// person reads can drop its row without losing it.
 
 import { randomBytes } from "node:crypto";
 import { mkdir, readFile, rename, unlink, writeFile } from "node:fs/promises";
@@ -17,7 +22,8 @@ import path from "node:path";
 import { confirmAlert, parseBaseUrl, parseNotification } from "./alert-sources.mjs";
 import { acquireFileLock, FileLockTimeoutError } from "./lock.mjs";
 import { parseSlackIntake, startSlackIntake } from "./slack-intake.mjs";
-import { applyConfirmedAlert, loadWebhookConfig, oneLine } from "./webhooks.mjs";
+import { scrubText } from "./scrub.mjs";
+import { applyConfirmedAlert, knownToChat, loadWebhookConfig, oneLine } from "./webhooks.mjs";
 
 const OFF_MISSING = "Chat intake is off. No chat intake config file was found. Copy config/chat-intake.example.json and set enabled to true.\n";
 const OFF_DISABLED = "Chat intake is off. Set enabled to true in the chat intake config to connect.\n";
@@ -28,16 +34,27 @@ const FOREIGN_VARIABLES = new Set([
   "SLACK_TOKEN", "SLACK_REFRESH_TOKEN", "SLACK_WEBHOOK_URL", "TEAMS_WEBHOOK_URL", "EMAIL_TO",
   "JIRA_API_TOKEN", "JIRA_EMAIL", "LOCAL_LLM_API_KEY",
 ]);
-const NOT_READ = " No cluster was read.";
+const readNote = (reason) => (reason === "intake-failed" || reason === "ambiguous-after-triage" ? "" : " No cluster was read.");
 const MAX_REVIEW_ROWS = 500;
-const MAX_GAPS = 100;
+const MAX_GAPS = 1_000;
 // How long an announced message may be missing from the history before that is
-// a gap. The cursor waits below it until then.
+// a gap.
 const ANNOUNCED_MS = 60_000;
-const MAX_DONE = 5_000;
+// The ids of the last handled messages, so a late announcement of one of them is
+// recognized.
+const MAX_HANDLED = 1_000;
 // A source that does not answer is asked again for this long. After that the
-// message stays unverified and the cursor moves on.
-const HOLD_MS = 60 * 60_000;
+// alert stays unverified.
+const RETRY_FOR_MS = 60 * 60_000;
+const RETRY_EVERY_MS = 60_000;
+const MAX_PENDING = 5_000;
+const MAX_PREVIEW_INPUT = 20_000;
+// A preview is for a person to recognize a message, so it ends at the first word
+// that names a credential. The value can follow on the next line, in a table or
+// after more words, and nobody can say where it stops.
+const CREDENTIAL_WORD = /(password|passwd|passphrase|passcode|pwd|secret|token|api[\s_-]?key|private[\s_-]?key|access[\s_-]?key|credential|bearer|authorization|\bbasic\s).*$/is;
+const KEY_START = /-----BEGIN .*$/s;
+const SLACK_TOKEN_SHAPE = /^(?:xoxe\.)?(?:xox[a-z]|xapp|xwfp)-/;
 
 export const REASONS = Object.freeze({
   "wrong-publisher": "The message is not from the pinned publisher.",
@@ -53,9 +70,11 @@ export const REASONS = Object.freeze({
   "too-many-alerts": "The message has too many kafka-sre-alert lines.",
   "missing-incident-link": "The message has no PagerDuty incident link.",
   "several-incidents": "The message links to more than one PagerDuty incident.",
+  "sensitive-id": "The alert id in the message looks like a credential, so it was not kept and the provider was not asked.",
   "source-not-configured": "No provider API is configured for this integration.",
   "source-unavailable": "The provider API did not answer.",
   "source-refused": "The provider API refused the credential.",
+  "source-not-found": "The provider API has no alert list at the configured address. Check baseUrl.",
   "source-redirected": "The provider API answered with a redirect, which is not followed.",
   "source-unreadable": "The provider API answer could not be read.",
   "not-at-source": "The provider API does not list this exact alert. That is not a resolution.",
@@ -63,6 +82,7 @@ export const REASONS = Object.freeze({
   "suppressed-at-source": "The alert is silenced or inhibited at the provider.",
   "not-active-at-source": "The provider API does not report the alert as active.",
   "ambiguous-occurrence": "More than one stored occurrence matches this fingerprint and millisecond.",
+  "ambiguous-after-triage": "A triage read the cluster and wrote a report. Meanwhile a second stored occurrence appeared for this fingerprint and millisecond, so the report belongs to neither.",
   "no-match": "No local rule matches the alert.",
   ambiguous: "The local rules match more than one target.",
   "unknown-cluster": "The rule names a cluster that is not configured.",
@@ -72,6 +92,7 @@ export const REASONS = Object.freeze({
 
 export const GAP_REASONS = Object.freeze({
   "older-than-limit": "older than maxAgeHours, not read",
+  "history-limited": "the platform limits how much history it shows, so messages in this stretch may be missing",
   "page-limit": "more messages than maxPages allows, not read",
   "announced-missing": "announced by the platform and not in its history, so it was deleted or could not be read",
 });
@@ -120,7 +141,11 @@ export function parseChatIntakeConfig(raw, webhookConfig) {
   for (const name of [...taken, ...[...sources.values()].map((source) => source.tokenEnv)]) {
     if (signing.has(name)) throw new Error(`Chat intake config names ${name}, which is a webhook signing secret. Use a separate variable.`);
   }
-  for (const source of sources.values()) {
+  const owner = new Map();
+  for (const [id, source] of sources) {
+    const { provider } = integrations.get(id);
+    if (source.tokenEnv && (owner.get(source.tokenEnv) ?? provider) !== provider) throw new Error(`Chat intake config names ${source.tokenEnv} for two providers. Use separate variables.`);
+    owner.set(source.tokenEnv, provider);
     if (taken.has(source.tokenEnv)) throw new Error(`Chat intake config names ${source.tokenEnv} for Slack and for a source. Use separate variables.`);
   }
   const catchUp = raw.catchUp ?? {};
@@ -136,6 +161,20 @@ export function parseChatIntakeConfig(raw, webhookConfig) {
       everyMinutes: wholeNumber(catchUp.everyMinutes, 5, 1, 60, "catchUp.everyMinutes"),
     },
   };
+}
+
+// One value must not serve two purposes, whatever the variables are called. This
+// runs before the first request, and no value is printed.
+function checkCredentials(own, foreign, sourceNames, env) {
+  const value = (name) => (typeof env[name] === "string" ? env[name].trim() : "");
+  const owners = new Map();
+  for (const name of new Set([...own, ...foreign])) {
+    if (!value(name)) continue;
+    const other = owners.get(value(name));
+    if (other && own.includes(other)) throw new Error(`The variables ${other} and ${name} hold the same value. Chat intake needs a separate credential for each purpose.`);
+    if (!other) owners.set(value(name), name);
+  }
+  for (const name of sourceNames) if (SLACK_TOKEN_SHAPE.test(value(name))) throw new Error(`The variable ${name} holds a Slack token, and it would be sent to a provider.`);
 }
 
 async function readJson(file, empty, valid, label) {
@@ -167,7 +206,7 @@ async function writeJson(file, value) {
   }
 }
 
-const loadCursors = (file) => readJson(file, { version: 1, channels: {} }, (value) => isObject(value.channels), "Chat intake cursor file");
+const loadCursors = (file) => readJson(file, { version: 1, channels: {} }, (value) => isObject(value.channels) && Object.values(value.channels).every(isObject), "Chat intake cursor file");
 const loadReview = (file) => readJson(file, { version: 1, notifications: [] }, (value) => Array.isArray(value.notifications), "Chat intake review file");
 
 // Remove control characters, so message text cannot move the cursor of a
@@ -195,26 +234,35 @@ export function sleepFor(ms, signal) {
 //   label     what a person reads
 //   compare   order of two message ids
 //   idAt      the message id that stands for an instant
-//   before    the id just before another one
 //   validId   whether a stored cursor has the right shape
-//   page      ({ after, next }) => { notes, next }, one page of messages newer than after
+//   owners    the integration ids that may post in it
+//   page      ({ after, next }) => { notes, next, limited }, one page of messages newer than after
+//   one       (id) => the note of one message, or null when the history does not have it
 // A note is { id, at, ignore } or { id, at, problem, integrationId, texts, preview }.
 export function createIntake({
   config, clusterConfig, env, files, outbox, print,
   now = () => new Date(), sleep = sleepFor, signal, fetchImpl = globalThis.fetch, triage, execImpl, secrets = [],
+  held = async () => true,
 }) {
-  const hidden = secrets.filter((value) => typeof value === "string" && value.length >= 8);
+  const hidden = secrets.map((value) => (typeof value === "string" ? value.trim() : "")).filter((value) => value.length >= 8);
+  const hide = (text) => hidden.reduce((out, value) => out.split(value).join("[redacted]"), text);
+  // What a person reads of a message. Credentials go first, while the text around
+  // them is intact: replacing a word or cutting the text would hide the shape that
+  // gives one away.
   const clean = (text, max = 240) => {
-    let out = String(text ?? "").slice(0, 8_000);
-    for (const value of hidden) out = out.split(value).join("[redacted]");
+    let out = String(text ?? "");
+    if (out.length > MAX_PREVIEW_INPUT) out = out.slice(0, MAX_PREVIEW_INPUT).replace(/\S+$/, "");
+    out = plain(hide(out.replace(KEY_START, "[redacted]"))).replace(/[\u201c-\u201f\u00ab\u00bb]/g, '"').replace(/[\u2018-\u201b]/g, "'");
+    out = scrubText(out.replace(CREDENTIAL_WORD, "$1 [redacted]"));
     // A whole word that holds a link goes, however long the link is, and so does
     // an email address or a mention of a person.
-    const words = plain(out).split(/\s+/).map((word) => {
+    const words = out.split(/\s+/).map((word) => {
       if (word.includes("://")) return "[link removed]";
       return word.includes("@") ? "[address removed]" : word;
     });
     return oneLine(words.join(" "), max);
   };
+  const isSensitive = (id) => id !== hide(scrubText(id));
   const store = {
     clusterConfig,
     stateFile: files.occurrences,
@@ -228,226 +276,357 @@ export function createIntake({
   };
   let cursors = null;
   let review = null;
-  // When a source asked to be left alone, the time before which it is not asked
-  // again, whatever wakes the reader.
-  const notBefore = new Map();
+  const time = () => now().getTime();
+
+  async function save(file, value) {
+    // Another process owns these files once the lock is gone.
+    if (!await held()) throw new Error("Chat intake lost its lock on the cursor file, so it stopped without writing.");
+    await writeJson(file, value);
+  }
+
+  // The reader and the socket both change the cursor file. Each write takes what
+  // is in memory when its turn comes, and a change is made in one step.
+  let writing = Promise.resolve();
+  function saveCursors() {
+    const run = writing.then(() => save(files.cursors, cursors));
+    writing = run.catch(() => {});
+    return run;
+  }
+
+  // The time before which a server is not asked again: Slack for each method, and
+  // each source. It is on disk, so neither a wake nor a restart asks early.
+  const blockedUntil = (key) => Date.parse(cursors.limits[key]) || 0;
+  async function block(key, ms) {
+    const until = Math.max(blockedUntil(key), time() + ms);
+    cursors.limits = Object.fromEntries(Object.entries(cursors.limits).filter(([, at]) => Date.parse(at) > time()));
+    cursors.limits[key] = new Date(until).toISOString();
+    await saveCursors();
+  }
 
   async function confirm(integration, ref) {
-    if (now().getTime() < (notBefore.get(integration.id) ?? 0)) return { ok: false, reason: "source-unavailable", retry: true };
+    const key = `source:${integration.id}`;
+    if (time() < blockedUntil(key)) return { ok: false, reason: "source-unavailable", retry: true };
     const answer = await confirmAlert(integration, config.sources.get(integration.id), ref, { env, fetchImpl, signal });
-    if (answer.waitMs > 0) notBefore.set(integration.id, now().getTime() + answer.waitMs);
+    // One failed answer is enough for every alert that waits for this source.
+    if (answer.retry && !signal?.aborted) await block(key, Math.max(answer.waitMs, RETRY_EVERY_MS));
     return answer;
   }
 
   async function saveGap(channel, gap) {
     const row = cursors.channels[channel.key];
-    const same = row.gaps.find((item) => item.from === gap.from && item.reason === gap.reason);
+    // Slack marks every answer of a limited workspace, so one stretch grows.
+    const same = row.gaps.find((item) => item.reason === gap.reason
+      && (item.from === gap.from || (gap.reason === "history-limited" && channel.compare(item.from, gap.from) <= 0 && channel.compare(item.to, gap.from) >= 0)));
     if (same) {
-      if (same.to === gap.to) return;
+      if (channel.compare(gap.to, same.to) <= 0) return;
       same.to = gap.to;
-    } else {
-      row.gaps = [...row.gaps, { ...gap, foundAt: now().toISOString() }].slice(-MAX_GAPS);
+      await saveCursors();
+      return;
     }
-    await writeJson(files.cursors, cursors);
+    row.gaps = [...row.gaps, { ...gap, foundAt: now().toISOString() }].slice(-MAX_GAPS);
+    await saveCursors();
     print(`gap ${channel.label} from ${gap.from} to ${gap.to}: ${GAP_REASONS[gap.reason]}. Check the channel by hand.\n`);
   }
 
-  async function showUnverified(channel, note, index, reason, { ref, pending = false } = {}) {
-    const id = `${channel.key}/${note.id}#${index}`;
+  // entry is one alert of one message, or a message that names none.
+  async function showUnverified(channel, entry, reason, pending = false) {
+    const id = `${channel.key}/${entry.messageId}#${entry.index}`;
     const known = review.notifications.find((row) => row.id === id);
-    if (known && known.reason === reason && known.pending === pending) return known;
-    const integration = config.integrations.get(note.integrationId);
+    if (known && known.reason === reason && known.pending === pending) return;
+    // Read again after a crash. It is the same finding, and a cluster was read.
+    if (known?.reason === "ambiguous-after-triage" && reason === "ambiguous-occurrence") return;
     const row = {
       id,
       status: "unverified",
       channel: channel.label,
-      messageId: note.id,
-      messageAt: note.at,
-      firstSeenAt: known?.firstSeenAt ?? now().toISOString(),
+      messageId: entry.messageId,
+      messageAt: entry.messageAt,
+      firstSeenAt: known?.firstSeenAt ?? entry.firstSeenAt ?? now().toISOString(),
       reason,
-      provider: integration?.provider ?? "",
-      integrationId: integration?.id ?? "",
-      alert: ref?.lookupId ?? "",
-      preview: integration ? clean(note.preview) : "",
+      provider: config.integrations.get(entry.integrationId)?.provider ?? "",
+      integrationId: entry.integrationId,
+      alert: entry.lookupId ?? "",
+      preview: entry.preview,
       pending,
     };
     review.notifications = [...review.notifications.filter((item) => item.id !== id), row].slice(-MAX_REVIEW_ROWS);
-    await writeJson(files.review, review);
-    print(`unverified ${channel.label} ${note.id}: ${REASONS[reason] ?? reason}${reason === "intake-failed" ? "" : NOT_READ}\n`);
-    return row;
+    await save(files.review, review);
+    print(`unverified ${channel.label} ${entry.messageId}: ${REASONS[reason] ?? reason}${readNote(reason)}\n`);
   }
 
-  async function clearUnverified(channel, note, index) {
-    const id = `${channel.key}/${note.id}#${index}`;
+  async function clearUnverified(channel, entry) {
+    const id = `${channel.key}/${entry.messageId}#${entry.index}`;
     if (!review.notifications.some((row) => row.id === id)) return;
     review.notifications = review.notifications.filter((row) => row.id !== id);
-    await writeJson(files.review, review);
+    await save(files.review, review);
   }
 
-  // Shown as unverified now, and tried again until HOLD_MS has passed since it
-  // was first seen. Returns true while the cursor must wait for it.
-  async function hold(channel, note, index, reason, ref) {
-    const id = `${channel.key}/${note.id}#${index}`;
-    const first = Date.parse(review.notifications.find((row) => row.id === id)?.firstSeenAt ?? "") || now().getTime();
-    const waiting = now().getTime() - first < HOLD_MS;
-    await showUnverified(channel, note, index, reason, { ref, pending: waiting });
+  // Ask about one alert and act on the answer. Returns null when it is done, and
+  // { reason, retry } when it is not confirmed.
+  async function attempt(channel, entry) {
+    const integration = config.integrations.get(entry.integrationId);
+    const noticeId = `${channel.key}/${entry.messageId}`;
+    const done = (action, id, rest) => {
+      print(`${action} ${channel.label} ${entry.messageId}: ${integration.id} ${id} ${rest}\n`);
+      return null;
+    };
+    let known;
+    try {
+      known = await knownToChat(files.occurrences, integration, entry, noticeId);
+    } catch {
+      return { reason: "intake-failed", retry: true };
+    }
+    // The store has this very message: the process died before the cursor moved.
+    if (known.handled) return done("duplicate", known.handled, "was already recorded from this message.");
+    const answer = await confirm(integration, entry);
+    if (signal?.aborted) return null;
+    if (!answer.ok) {
+      // Gone at the provider, and stored here. The stored status stays, and there
+      // is nothing for a person to look up.
+      if (answer.reason === "not-at-source" && known.stored && entry.hint !== "resolved") {
+        return done("duplicate", known.stored, "is already stored, and the provider no longer lists it. That is not a resolution.");
+      }
+      return { reason: answer.reason, retry: answer.retry };
+    }
+    let result;
+    try {
+      result = await applyConfirmedAlert(store, integration, { ...answer.alert, noticeId });
+    } catch {
+      return { reason: "intake-failed", retry: true };
+    }
+    if (result.action === "rejected") return { reason: result.reason, retry: false };
+    return done(result.action, result.occurrenceId, `provider status ${result.providerStatus}, verified recovery no.${result.reportFile ? ` report ${result.reportFile}` : ""}`);
+  }
+
+  // When an alert that was not confirmed is looked at again: when its source may be
+  // asked, or in a minute when the source is not what failed.
+  function nextTry(entry) {
+    const open = blockedUntil(`source:${entry.integrationId}`);
+    return new Date(open > time() ? open : time() + RETRY_EVERY_MS).toISOString();
+  }
+
+  // Handle one message. Returns the alerts that have to be tried again.
+  async function handle(channel, note) {
+    const waiting = {};
+    if (note.ignore) return waiting;
+    const row = cursors.channels[channel.key];
+    const integration = config.integrations.get(note.integrationId);
+    const base = { messageId: note.id, messageAt: note.at, index: 0, integrationId: integration?.id ?? "", preview: integration ? clean(note.preview) : "" };
+    const { refs, problem } = note.problem ? note : parseNotification(integration.provider, note.texts);
+    if (problem) {
+      await showUnverified(channel, base, problem);
+      return waiting;
+    }
+    for (const [index, ref] of refs.entries()) {
+      if (signal?.aborted) break;
+      const part = `${note.id}#${index}`;
+      if (row.pending[part]) continue;
+      const { problem: broken, ...named } = ref;
+      const entry = { ...base, index, ...named, firstSeenAt: now().toISOString() };
+      if (ref.lookupId && isSensitive(ref.lookupId)) {
+        await showUnverified(channel, { ...base, index }, "sensitive-id");
+        continue;
+      }
+      if (broken) {
+        await showUnverified(channel, entry, broken);
+        continue;
+      }
+      const left = await attempt(channel, entry);
+      if (signal?.aborted) break;
+      if (!left) {
+        await clearUnverified(channel, entry);
+        continue;
+      }
+      const again = left.retry && Object.keys(row.pending).length + Object.keys(waiting).length < MAX_PENDING;
+      await showUnverified(channel, entry, left.reason, again);
+      if (again) waiting[part] = { ...entry, reason: left.reason, nextAt: nextTry(entry), deadline: new Date(time() + RETRY_FOR_MS).toISOString() };
+    }
     return waiting;
   }
 
-  // Returns true when the message has to be handled again later.
-  async function handle(channel, note) {
-    if (note.ignore) return false;
-    if (note.problem) {
-      await showUnverified(channel, note, 0, note.problem);
-      return false;
+  // Try the alerts that wait, each until its own deadline. After that it gets one
+  // last try and is settled, whatever happened to its message or the cursor.
+  async function retry(channel) {
+    const row = cursors.channels[channel.key];
+    if (!row) return;
+    let changed = false;
+    for (const [part, entry] of Object.entries(row.pending)) {
+      if (signal?.aborted) return;
+      const late = !(time() < Date.parse(entry.deadline));
+      if (!late && time() < Date.parse(entry.nextAt)) continue;
+      const left = await attempt(channel, entry);
+      if (signal?.aborted) return;
+      changed = true;
+      if (left && left.retry && !late) {
+        if (left.reason !== entry.reason) await showUnverified(channel, entry, left.reason, true);
+        entry.reason = left.reason;
+        entry.nextAt = nextTry(entry);
+        continue;
+      }
+      if (left) await showUnverified(channel, entry, left.reason);
+      else await clearUnverified(channel, entry);
+      delete row.pending[part];
+      if (!left) await saveCursors();
     }
-    const integration = config.integrations.get(note.integrationId);
-    const { refs, problem } = parseNotification(integration.provider, note.texts);
-    if (problem) {
-      await showUnverified(channel, note, 0, problem);
-      return false;
+    if (changed) await saveCursors();
+  }
+
+  // How long until an alert that waits has to be looked at.
+  function dueIn(channels) {
+    let first = Infinity;
+    for (const channel of channels) {
+      for (const entry of Object.values(cursors.channels[channel.key]?.pending ?? {})) {
+        first = Math.min(first, Date.parse(entry.nextAt) || 0, Date.parse(entry.deadline) || 0);
+      }
     }
-    let again = false;
-    for (const [index, ref] of refs.entries()) {
-      if (signal?.aborted) return true;
-      // When one alert of a message is tried again, the others are not.
-      const part = `${note.id}#${index}`;
-      if (channel.done.has(part)) continue;
-      channel.done.add(part);
-      const later = async (reason) => {
-        if (!await hold(channel, note, index, reason, ref)) return;
-        channel.done.delete(part);
-        again = true;
-      };
-      if (ref.problem) {
-        await showUnverified(channel, note, index, ref.problem, { ref });
-        continue;
-      }
-      const answer = await confirm(integration, ref);
-      if (signal?.aborted) return true;
-      if (!answer.ok) {
-        if (answer.retry) await later(answer.reason);
-        else await showUnverified(channel, note, index, answer.reason, { ref });
-        continue;
-      }
-      let result;
-      try {
-        result = await applyConfirmedAlert(store, integration, { ...answer.alert, noticeId: `${channel.key}/${note.id}` });
-      } catch {
-        await later("intake-failed");
-        continue;
-      }
-      if (result.action === "rejected") {
-        await showUnverified(channel, note, index, result.reason, { ref });
-        continue;
-      }
-      await clearUnverified(channel, note, index);
-      const report = result.report ? ` report ${path.join(outbox, "webhooks", result.report)}` : "";
-      print(`${result.action} ${channel.label} ${note.id}: ${integration.id} ${result.occurrenceId} provider status ${result.providerStatus}, verified recovery no.${report}\n`);
-    }
-    return again;
+    return Math.max(1_000, first - time());
   }
 
   async function collect(channel, after) {
     const found = new Map();
     let next = "";
+    let limited = false;
     for (let page = 0; page < config.catchUp.maxPages; page += 1) {
       const got = await channel.page({ after, next });
       for (const note of got.notes) if (channel.compare(note.id, after) > 0) found.set(note.id, note);
+      if (got.limited) limited = true;
       next = got.next;
       if (!next) break;
     }
     const notes = [...found.values()].sort((left, right) => channel.compare(left.id, right.id));
-    return { notes, complete: !next };
+    return { notes, complete: !next, limited };
   }
 
-  // Read everything after the cursor, oldest first. Returns "" when nothing is
-  // open, "announced" when an announced message is not in the history yet, and
-  // "held" when a message has to be tried again. A page that fails throws before
-  // anything was handled, and the cursor has not moved.
+  // The adapter calls this for each live event, before it acknowledges it. A
+  // message the cursor is still behind will be read. One the cursor has passed
+  // would be lost in a crash, so that one goes to disk first.
+  async function announce(channel, id) {
+    const row = cursors.channels[channel.key];
+    if (row.handled.includes(id)) return;
+    row.awaiting[id] ??= now().toISOString();
+    if (channel.compare(id, row.cursor) <= 0) await saveCursors();
+  }
+
+  // Read everything after the cursor, oldest first. Returns whether an announced
+  // message is still missing. A page that fails throws before anything was
+  // handled, and the cursor has not moved.
   async function drain(channel) {
     const row = cursors.channels[channel.key];
-    const oldest = now().getTime() - config.catchUp.maxAgeHours * 3_600_000;
-    const floor = channel.idAt(new Date(oldest));
-    // A quiet channel has an old cursor and no gap. What counts is when it was
-    // last read to the end.
-    if (channel.compare(row.cursor, floor) < 0 && !(Date.parse(row.readAt) >= oldest)) {
-      await saveGap(channel, { from: row.cursor, to: floor, reason: "older-than-limit" });
-      row.cursor = floor;
-      await writeJson(files.cursors, cursors);
-    }
-    // An announced message can appear in the history after a newer one was
-    // handled. The cursor goes back to just before it. What was handled in this
-    // process is not handled again, and the occurrence store covers the rest.
-    for (const id of channel.announced.keys()) {
-      if (channel.done.has(id) || channel.compare(id, floor) <= 0) channel.announced.delete(id);
-      else if (channel.compare(id, row.cursor) <= 0) {
-        row.cursor = channel.before(id);
-        await writeJson(files.cursors, cursors);
-      }
-    }
-    let missing = false;
-    const { notes, complete } = await collect(channel, row.cursor);
-    if (!complete && notes.length > 0) await saveGap(channel, { from: row.cursor, to: notes[0].id, reason: "page-limit" });
-    const seen = new Set(notes.map((note) => note.id));
-    let stopAt = "";
-    const stop = (id) => {
-      if (!stopAt || channel.compare(id, stopAt) < 0) stopAt = id;
+    const finish = async (id, waiting) => {
+      Object.assign(row.pending, waiting);
+      delete row.awaiting[id];
+      row.handled = [...row.handled, id].slice(-MAX_HANDLED);
+      if (channel.compare(id, row.cursor) > 0) row.cursor = id;
+      await saveCursors();
     };
-    for (const [id, since] of channel.announced) {
-      if (seen.has(id)) channel.announced.delete(id);
-      else if (now().getTime() - since >= ANNOUNCED_MS) {
-        channel.announced.delete(id);
-        channel.done.add(id);
-        await saveGap(channel, { from: id, to: id, reason: "announced-missing" });
-      } else {
-        missing = true;
-        stop(id);
-      }
-    }
-    for (const note of notes) {
-      if (signal?.aborted) return "held";
-      if (!channel.done.has(note.id)) {
-        if (await handle(channel, note)) stop(note.id);
-        else channel.done.add(note.id);
-      }
-      if (signal?.aborted) return "held";
-      if (!stopAt || channel.compare(note.id, stopAt) < 0) {
-        row.cursor = note.id;
-        await writeJson(files.cursors, cursors);
-      }
-    }
-    if (stopAt) return missing ? "announced" : "held";
-    row.readAt = now().toISOString();
-    await writeJson(files.cursors, cursors);
-    for (const id of channel.done) {
-      if (channel.done.size <= MAX_DONE) break;
-      channel.done.delete(id);
-    }
-    return "";
-  }
+    const read = async (note) => {
+      if (row.handled.includes(note.id)) return finish(note.id, {});
+      const waiting = await handle(channel, note);
+      return signal?.aborted ? undefined : finish(note.id, waiting);
+    };
 
-  // Load both files and give a new channel its first cursor: now. What was
-  // posted before intake was turned on is not replayed.
-  async function open(channels) {
-    cursors = await loadCursors(files.cursors);
-    review = await loadReview(files.review);
-    for (const channel of channels) {
-      channel.announced = new Map();
-      channel.done = new Set();
-      const row = cursors.channels[channel.key];
-      if (isObject(row) && channel.validId(row.cursor)) {
-        if (!Array.isArray(row.gaps)) row.gaps = [];
+    const started = now();
+    const oldest = started.getTime() - config.catchUp.maxAgeHours * 3_600_000;
+    const floor = channel.idAt(new Date(oldest));
+    let after = row.cursor;
+    if (channel.compare(after, floor) < 0) {
+      // The cursor is the last message. A quiet channel has an old one and no gap,
+      // because it was read to its end later than that.
+      const readAt = Date.parse(row.readAt);
+      if (!(readAt >= oldest)) {
+        const readTo = Number.isFinite(readAt) ? channel.idAt(new Date(readAt)) : row.cursor;
+        await saveGap(channel, { from: channel.compare(readTo, row.cursor) > 0 ? readTo : row.cursor, to: floor, reason: "older-than-limit" });
+      }
+      // The cursor itself stays until something was read. If this read fails, the
+      // next one finds the same gap and not a second one after it.
+      after = floor;
+    }
+    const { notes, complete, limited } = await collect(channel, after);
+    // What was not read lies between the cursor and the oldest message that was.
+    const reached = notes[0]?.id ?? channel.idAt(started);
+    if (!complete) await saveGap(channel, { from: after, to: reached, reason: "page-limit" });
+    if (limited) await saveGap(channel, { from: after, to: reached, reason: "history-limited" });
+    for (const note of notes) {
+      if (signal?.aborted) return false;
+      await read(note);
+    }
+    // Announced and not in this read: ask for that message when the cursor was
+    // already past it, and once more before it is called missing.
+    for (const id of Object.keys(row.awaiting)) {
+      if (signal?.aborted) return false;
+      if (row.handled.includes(id)) {
+        await finish(id, {});
         continue;
       }
-      if (row !== undefined) throw new Error("Chat intake cursor file could not be read. It was left as it is.");
-      cursors.channels[channel.key] = { cursor: channel.idAt(now()), readAt: now().toISOString(), gaps: [] };
-      await writeJson(files.cursors, cursors);
+      // Counted from the start of this read: a message that was announced while the
+      // ones above were triaged is not in it, and the next read finds it.
+      const overdue = !(started.getTime() - Date.parse(row.awaiting[id]) < ANNOUNCED_MS);
+      const note = overdue || channel.compare(id, after) <= 0 ? await channel.one(id) : null;
+      if (note) await read(note);
+      else if (overdue) {
+        await saveGap(channel, { from: id, to: id, reason: "announced-missing" });
+        await finish(id, {});
+      }
+    }
+    if (signal?.aborted) return false;
+    row.readAt = started.toISOString();
+    await saveCursors();
+    return Object.keys(row.awaiting).length > 0;
+  }
+
+  // Load both files. This comes before the first request, because the cursor file
+  // says when Slack may be asked again.
+  async function load() {
+    cursors = await loadCursors(files.cursors);
+    review = await loadReview(files.review);
+    if (!isObject(cursors.limits)) cursors.limits = {};
+    for (const row of Object.values(cursors.channels)) {
+      for (const name of ["pending", "awaiting"]) if (!isObject(row[name])) row[name] = {};
+      for (const name of ["gaps", "handled"]) if (!Array.isArray(row[name])) row[name] = [];
+    }
+  }
+
+  // Give a new channel its first cursor: now. What was posted before intake was
+  // turned on is not replayed.
+  async function begin(channels) {
+    for (const channel of channels) {
+      if (cursors.channels[channel.key]) continue;
+      cursors.channels[channel.key] = { cursor: channel.idAt(now()), readAt: now().toISOString(), gaps: [], pending: {}, awaiting: {}, handled: [] };
+      await saveCursors();
       print(`${channel.label}: first start. Messages from now on are read.\n`);
     }
   }
 
-  return { open, drain, print, sleep, now, signal, config, env, fetchImpl, clean };
+  // Take up what the last run left. An alert that waits for something the config no
+  // longer has is settled.
+  async function open(channels) {
+    const configured = new Map(channels.map((channel) => [channel.key, channel]));
+    for (const channel of channels) {
+      const row = cursors.channels[channel.key];
+      if (row && !channel.validId(row.cursor)) throw new Error("Chat intake cursor file could not be read. It was left as it is.");
+    }
+    const alive = new Set();
+    let dropped = false;
+    for (const [key, row] of Object.entries(cursors.channels)) {
+      for (const [part, entry] of Object.entries(row.pending)) {
+        if (isObject(entry) && configured.get(key)?.owners.has(entry.integrationId)) alive.add(`${key}/${part}`);
+        else {
+          delete row.pending[part];
+          dropped = true;
+        }
+      }
+    }
+    let settled = false;
+    for (const item of review.notifications) {
+      if (!item.pending || alive.has(item.id)) continue;
+      item.pending = false;
+      settled = true;
+    }
+    if (settled) await save(files.review, review);
+    if (dropped) await saveCursors();
+  }
+
+  return { load, open, begin, drain, retry, dueIn, announce, blockedUntil, block, print, sleep, now, signal, config, env, fetchImpl };
 }
 
 function flagValue(flags, name) {
@@ -461,13 +640,15 @@ export function formatReview(cursors, review) {
   const lines = [];
   for (const [key, row] of Object.entries(cursors.channels)) {
     lines.push(`${key}: read up to ${row.cursor}`);
+    const waiting = Object.keys(row.pending ?? {}).length;
+    if (waiting > 0) lines.push(`  ${waiting} alert(s) still being retried`);
     for (const gap of row.gaps ?? []) lines.push(`  gap from ${gap.from} to ${gap.to}: ${GAP_REASONS[gap.reason] ?? gap.reason}`);
   }
   if (review.notifications.length === 0) lines.push("No unverified notification.");
   else lines.push(`${review.notifications.length} unverified notification(s). None is an incident.`);
   for (const row of review.notifications) {
     lines.push(`- ${row.channel} ${row.messageId} ${row.messageAt}${row.integrationId ? ` ${row.integrationId}` : ""}${row.alert ? ` ${row.alert}` : ""}`);
-    lines.push(`  why: ${REASONS[row.reason] ?? row.reason}${row.reason === "intake-failed" ? "" : NOT_READ}${row.pending ? " It is still being retried." : ""}`);
+    lines.push(`  why: ${REASONS[row.reason] ?? row.reason}${readNote(row.reason)}${row.pending ? " It is still being retried." : ""}`);
     if (row.preview) lines.push(`  text: ${row.preview}`);
   }
   return `${lines.join("\n")}\n`;
@@ -512,17 +693,20 @@ export async function runChatIntakeCommand({ positionals, flags, stdout, env, lo
   if (typeof WebSocketImpl !== "function") throw new Error("Slack Socket Mode requires Node 22+ or a runtime with global WebSocket.");
   const names = [config.slack.appTokenEnv, config.slack.botTokenEnv, ...[...config.sources.values()].map((source) => source.tokenEnv).filter(Boolean)];
   for (const name of names) if (!env[name]) throw new Error(`The variable ${name} is unset.`);
+  const foreign = [...FOREIGN_VARIABLES, ...webhookConfig.integrations.map((integration) => integration.secretEnv).filter(Boolean)];
+  checkCredentials(names, foreign, names.slice(2), env);
   const clusterConfig = await loadClusters(flagValue(flags, "clusters") || path.resolve("config/clusters.json"));
 
   let listener;
   try {
     listener = await acquireFileLock(`${files.cursors}.listener.lock`, { timeoutMs: options.listenerWaitMs ?? 12_000 });
   } catch (error) {
-    if (error instanceof FileLockTimeoutError) throw new Error("Another chat-intake listen is already running with this cursor file.");
+    if (error instanceof FileLockTimeoutError) throw new Error(`Another chat-intake listen is already running with this cursor file${error.pid ? ` (pid ${error.pid})` : ""}.`);
     throw error;
   }
   const stop = new AbortController();
   const onSignal = () => stop.abort();
+  listener.lost.addEventListener("abort", onSignal, { once: true });
   if (signal) {
     if (signal.aborted) stop.abort();
     signal.addEventListener("abort", onSignal, { once: true });
@@ -538,11 +722,13 @@ export async function runChatIntakeCommand({ positionals, flags, stdout, env, lo
       files,
       outbox: flagValue(flags, "outbox") || path.resolve("outbox"),
       print: stdout,
-      secrets: [...names.map((name) => env[name]), env.SLACK_TOKEN],
+      secrets: [...names, ...foreign].map((name) => env[name]),
       ...options,
+      held: listener.held,
       signal: stop.signal,
     });
     await startSlackIntake(intake, { ...options, WebSocketImpl });
+    if (listener.lost.aborted) throw new Error("Chat intake lost its lock on the cursor file, so it stopped without writing.");
     stdout("Chat intake stopped.\n");
     return 0;
   } finally {

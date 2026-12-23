@@ -14,7 +14,7 @@ import http from "node:http";
 import https from "node:https";
 import path from "node:path";
 import { resolveCluster } from "./clusters.mjs";
-import { withStateLock } from "./lock.mjs";
+import { acquireFileLock, withStateLock } from "./lock.mjs";
 import { renderReport } from "./report.mjs";
 import { scrubText } from "./scrub.mjs";
 import { triage } from "./triage.mjs";
@@ -76,7 +76,7 @@ function headerValue(headers, name) {
 
 export function oneLine(value, max = 240) {
   if (typeof value !== "string") return "";
-  const withoutLinks = value.replace(/https?:\/\/\S{1,200}/gi, "[link removed]");
+  const withoutLinks = value.replace(/https?:\/\/\S+/gi, "[link removed]");
   return scrubText(withoutLinks).replace(/\s+/g, " ").trim().slice(0, max);
 }
 
@@ -469,7 +469,7 @@ async function reportComplete(file) {
   }
 }
 
-async function investigate(incident, runtime, file, truncated) {
+async function investigate(incident, runtime, file, truncated, scope) {
   const run = runtime.triage || triage;
   const report = await run(incident, {
     config: runtime.clusterConfig,
@@ -493,6 +493,7 @@ async function investigate(incident, runtime, file, truncated) {
     if (!report.gaps.includes(truncatedGap)) report.gaps.push(truncatedGap);
   }
   report.markdown = renderReport(report);
+  if (scope && !await scope.held()) throw new Error("The lock for this alert was lost.");
   await publishReport(file, report.markdown);
   return file;
 }
@@ -554,29 +555,75 @@ function noteEvent(record, alert, applyTime) {
 
 const MILLISECOND = /^(.*\.\d{3})\d{6}Z$/;
 
-function millisecondOf(occurrenceId) {
-  return MILLISECOND.exec(occurrenceId)?.[1] ?? "";
+// Two ids of one provider that can be the same occurrence: a PagerDuty id has to
+// be equal, and a fingerprint with a start has to be equal down to a millisecond.
+function sameMillisecond(provider, left, right) {
+  if (provider === "pagerduty") return left === right;
+  const wanted = MILLISECOND.exec(right)?.[1];
+  return wanted !== undefined && MILLISECOND.exec(left)?.[1] === wanted;
 }
 
-// Which stored row a confirmed chat alert belongs to. This is the one place
-// that decides it. The Alertmanager API prints startsAt in milliseconds, so the
-// digits below come from the message. A row that already exists for the same
-// provider, integration, fingerprint and target in that millisecond is the same
-// occurrence, resolved or not, and keeps its own id. Several rows in one
-// millisecond cannot be told apart. A webhook body carries every digit and never
-// comes through here, so its rule for sub-millisecond starts is unchanged.
-export function chatOccurrenceId(state, { provider, integrationId, cluster, namespace }, alert) {
-  if (provider === "pagerduty") return { ok: true, occurrenceId: alert.occurrenceId };
-  const wanted = millisecondOf(alert.occurrenceId);
-  const rows = Object.values(state.occurrences).filter((row) => row.provider === provider
+// Which stored row an alert belongs to. This is the one place that decides it,
+// once before a triage and again inside the locked write that ends it.
+//
+// Chat: the Alertmanager API prints startsAt in milliseconds, so the digits below
+// come from the message. A row for the same provider, integration, fingerprint
+// and target in that millisecond is the same occurrence, resolved or not, and
+// keeps its own id. Several rows cannot be told apart.
+//
+// Webhook: a body carries every digit, and another start is another occurrence.
+// The one exception is a row that chat created. It has webhookOccurrenceId, empty
+// until the first webhook start in its millisecond is recorded there. The row
+// keeps the id it was stored with, because an approval or a finished runbook step
+// may name it. Rows without that field are never joined.
+export function occurrenceRow(state, { provider, integrationId, cluster, namespace }, alert) {
+  const keyOf = (occurrenceId) => occurrenceKey(provider, integrationId, occurrenceId, cluster, namespace);
+  const found = (occurrenceId) => ({ ok: true, occurrenceId, key: keyOf(occurrenceId) });
+  if (provider === "pagerduty") return found(alert.occurrenceId);
+  const near = Object.values(state.occurrences).filter((row) => row.provider === provider
     && row.integrationId === integrationId
     && row.lookupId === alert.lookupId
     && row.cluster === cluster
     && row.namespace === namespace
     && typeof row.occurrenceId === "string"
-    && millisecondOf(row.occurrenceId) === wanted);
-  if (rows.length > 1) return { ok: false, reason: "ambiguous-occurrence" };
-  return { ok: true, occurrenceId: rows[0]?.occurrenceId ?? alert.occurrenceId };
+    && sameMillisecond(provider, row.occurrenceId, alert.occurrenceId));
+  if (alert.confirmed === true) {
+    if (near.length > 1) return { ok: false, reason: "ambiguous-occurrence" };
+    return found(near[0]?.occurrenceId ?? alert.occurrenceId);
+  }
+  const joined = near.find((row) => row.webhookOccurrenceId === alert.occurrenceId);
+  if (joined) return found(joined.occurrenceId);
+  if (state.occurrences[keyOf(alert.occurrenceId)]) return found(alert.occurrenceId);
+  const open = near.find((row) => row.webhookOccurrenceId === "");
+  return found(open?.occurrenceId ?? alert.occurrenceId);
+}
+
+// One chat message about one alert. It does not hold the occurrence id, which
+// can turn out to be another one, or the status.
+function chatNotice(integration, lookupId, noticeId) {
+  return notificationId([integration.provider, integration.id, "chat", lookupId, noticeId]);
+}
+
+// What the store knows about an alert a chat message names: the occurrence this
+// very message was already handled for, and any occurrence it can be about.
+export async function knownToChat(stateFile, integration, ref, noticeId) {
+  const state = await readState(stateFile);
+  const rows = Object.values(state.occurrences).filter((row) => row.provider === integration.provider
+    && row.integrationId === integration.id
+    && row.lookupId === ref.lookupId
+    && sameMillisecond(integration.provider, String(row.occurrenceId), ref.occurrenceId));
+  const notice = chatNotice(integration, ref.lookupId, noticeId);
+  const handled = rows.find((row) => Array.isArray(row.notifications) && row.notifications.includes(notice));
+  return { handled: handled?.occurrenceId ?? "", stored: rows[0]?.occurrenceId ?? "" };
+}
+
+// The finished report of a row, or "". Once chat intake has touched a row, what
+// the row recorded counts, whatever outbox this process writes to and whether or
+// not the file is still there. A row only webhooks have touched is judged by the
+// file in the current outbox, as before.
+async function finishedReport(file, row, alert) {
+  if ((alert.confirmed === true || row?.chat === true) && row?.reportFile) return row.reportFile;
+  return await reportComplete(file) ? file : "";
 }
 
 async function applyAlert(runtime, integration, incoming, truncated) {
@@ -590,42 +637,71 @@ async function applyAlert(runtime, integration, incoming, truncated) {
     cluster: target.environment.name,
     namespace: target.namespace,
   };
-  const run = () => applyMapped(runtime, integration, identity, target, incoming, truncated);
+  const run = (scope) => applyMapped(runtime, integration, identity, target, incoming, truncated, scope);
   if (incoming.kind !== "firing") return run();
   // Two processes that receive one firing alert meet here. The second waits for
   // the first one's report and then finds it finished. The lock sits beside the
-  // report and covers one fingerprint or incident on one target.
+  // store, which both share even when their outboxes differ, and covers one
+  // fingerprint or incident on one target.
   const scope = occurrenceKey(identity.provider, identity.integrationId, incoming.lookupId, identity.cluster, identity.namespace);
-  return withStateLock(reportPath(runtime.outbox, scope).replace(/\.md$/, ".lock"), run, { timeoutMs: TRIAGE_WAIT_MS });
+  const lock = await lockAlert(runtime, scope, incoming);
+  try {
+    return await run(lock);
+  } finally {
+    await lock.release();
+  }
 }
 
-async function applyMapped(runtime, integration, identity, target, incoming, truncated) {
-  const { provider, integrationId, cluster, namespace } = identity;
-  const before = await readState(runtime.stateFile);
-  let alert = incoming;
-  if (incoming.confirmed === true) {
-    const chosen = chatOccurrenceId(before, identity, incoming);
-    if (!chosen.ok) return { action: "rejected", reason: chosen.reason, truncated: truncated > 0 };
-    alert = { ...incoming, occurrenceId: chosen.occurrenceId };
+async function lockAlert(runtime, scope, alert) {
+  const wait = { timeoutMs: TRIAGE_WAIT_MS };
+  try {
+    return await acquireFileLock(`${runtime.stateFile}.${path.basename(reportPath("", scope), ".md")}.lock`, wait);
+  } catch (error) {
+    // The receiver still writes its report when the state folder is read-only, so
+    // it locks beside the report then. Nobody can record a row in that folder.
+    if (alert.confirmed === true || !["EACCES", "EPERM", "EROFS"].includes(error?.code)) throw error;
+    return acquireFileLock(reportPath(runtime.outbox, scope).replace(/\.md$/, ".lock"), wait);
   }
-  const key = occurrenceKey(provider, integrationId, alert.occurrenceId, cluster, namespace);
-  const note = notificationId([provider, integrationId, alert.occurrenceId, alert.kind, alert.noticeId]);
-  const file = reportPath(runtime.outbox, key);
-  const completeBefore = await reportComplete(file);
+}
+
+async function applyMapped(runtime, integration, identity, target, alert, truncated, scope) {
+  for (;;) {
+    const result = await applyOnce(runtime, integration, identity, target, alert, truncated, scope);
+    // Another process took the row this alert was judged by. Judge it again.
+    if (result) return result;
+  }
+}
+
+async function applyOnce(runtime, integration, identity, target, alert, truncated, scope) {
+  const { provider, integrationId, cluster, namespace } = identity;
+  const fromChat = alert.confirmed === true;
+  const before = await readState(runtime.stateFile);
+  const first = occurrenceRow(before, identity, alert);
+  if (!first.ok) return { action: "rejected", reason: first.reason, truncated: truncated > 0 };
+  const file = reportPath(runtime.outbox, first.key);
+  const note = fromChat
+    ? chatNotice(integration, alert.lookupId, alert.noticeId)
+    : notificationId([provider, integrationId, alert.occurrenceId, alert.kind, alert.noticeId]);
+  const doneBefore = await finishedReport(file, before.occurrences[first.key], alert);
   // Report deduplication is separate from status ordering. A finished report
   // is not written again. Status still follows the event instant, including a
   // later trigger. A resolved occurrence is never triaged. Acknowledgement
   // before the first trigger does not read the cluster; the older firing still
   // writes the missing report and leaves that newer acknowledgement.
-  const wroteReport = alert.kind === "firing" && !completeBefore && before.occurrences[key]?.providerStatus !== "resolved";
+  const wroteReport = alert.kind === "firing" && !doneBefore && before.occurrences[first.key]?.providerStatus !== "resolved";
   if (wroteReport) {
     const incident = incidentFor(provider, integration, target, alert, truncated);
-    await investigate(incident, runtime, file, truncated > 0);
+    await investigate(incident, runtime, file, truncated > 0, scope);
   }
-  // The row is read again under the lock. A resolution that another process
-  // recorded while kubectl ran is kept.
+  const reportFile = wroteReport ? file : doneBefore;
+  // The row is looked up again under the lock. While kubectl ran, another process
+  // may have recorded a resolution, on this row or on one with other digits below
+  // a millisecond. Either way there is one row, and it keeps that resolution.
   return updateState(runtime.stateFile, (state) => {
-    const prior = state.occurrences[key];
+    const place = occurrenceRow(state, identity, alert);
+    if (!place.ok) return { action: "rejected", reason: wroteReport ? "ambiguous-after-triage" : place.reason, truncated: truncated > 0 };
+    if (place.key !== first.key && !wroteReport) return null;
+    const prior = state.occurrences[place.key];
     const truncatedFlag = truncated > 0 || prior?.truncated === true;
     const seen = eventAlreadySeen(prior, alert);
     const previousStatus = prior?.providerStatus || "";
@@ -633,20 +709,23 @@ async function applyMapped(runtime, integration, identity, target, incoming, tru
     const record = prior ?? {
       provider,
       integrationId,
-      occurrenceId: alert.occurrenceId,
+      occurrenceId: place.occurrenceId,
       lookupId: alert.lookupId,
       cluster,
       namespace,
-      incidentId: `${provider}:${alert.occurrenceId}`,
+      incidentId: `${provider}:${place.occurrenceId}`,
       createdAt: runtime.now().toISOString(),
       notifications: [],
       reportFile: "",
       verifiedRecovery: false,
+      ...(fromChat && provider !== "pagerduty" ? { webhookOccurrenceId: "" } : {}),
     };
+    if (fromChat) record.chat = true;
+    else if (record.webhookOccurrenceId === "") record.webhookOccurrenceId = alert.occurrenceId;
     // Point at a report only after this event wrote one, or when a complete
     // report is already on disk. A resolved occurrence with no report stays empty.
-    if (completeBefore || wroteReport) record.reportFile = file;
-    record.incidentId = `${provider}:${alert.occurrenceId}`;
+    if (reportFile) record.reportFile = reportFile;
+    record.incidentId = `${provider}:${place.occurrenceId}`;
     if (!keepStatus) {
       record.providerStatus = alert.kind;
       if (alert.kind === "resolved") record.resolvedAt = runtime.now().toISOString();
@@ -659,7 +738,7 @@ async function applyMapped(runtime, integration, identity, target, incoming, tru
     record.updatedAt = runtime.now().toISOString();
     noteEvent(record, alert, !keepStatus);
     remember(record, note);
-    state.occurrences[key] = record;
+    state.occurrences[place.key] = record;
     let action;
     if (wroteReport) action = "investigated";
     else if (previousStatus === "resolved" && alert.kind !== "resolved") action = "late";
@@ -669,7 +748,8 @@ async function applyMapped(runtime, integration, identity, target, incoming, tru
       action,
       providerStatus: record.providerStatus,
       report: baseName(record.reportFile),
-      occurrenceId: alert.occurrenceId,
+      reportFile: record.reportFile,
+      occurrenceId: place.occurrenceId,
       truncated: truncatedFlag,
     };
     if (action === "late") result.reason = "A resolved occurrence was not reopened.";
