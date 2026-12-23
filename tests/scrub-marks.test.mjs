@@ -122,7 +122,7 @@ test("round 6: two settings side by side, each in its own quotes, lose both secr
       if (out.includes("BOUNDARY") || !out.includes(" pod=p") || scrub(out) !== out) assert.fail(`${scrub.name}: ${text} -> ${out}`);
     }
   }
-  assert.equal(count, 272_160);
+  assert.equal(count, 262_080);
   // More quotes that end a string, where the next value has the same quotes.
   for (const q of ['"', "'"]) for (const text of [
     `url=${q}jdbc:demo;password=${q}password=${q}foo BOUNDARY${q} pod=p`,

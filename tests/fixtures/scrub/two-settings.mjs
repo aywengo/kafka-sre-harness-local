@@ -31,7 +31,9 @@ export const SECOND = [
   ...FLAGS.flatMap((name) => ["=", " "].map((assign) => ({ flags: true, make: (q) => `${name}${assign}${q}foo BOUNDARY${q}` }))),
 ];
 
-// Alone, in a string of a JSON line, and in JSON inside such a string.
+// Alone, in a string of a JSON line, and in JSON inside such a string. A tab between the
+// settings is written as \t there, and the scrubber does not take that for a space, as in
+// 0.4.0. So it is only used alone. credential-forms.mjs has it in JSON, for chat intake.
 export const WRAPS = [
   { slash: "", wrap: (text) => text },
   { slash: "\\", wrap: (text) => `{"m":"${text}","n":1}` },
@@ -44,7 +46,9 @@ export function* twoSettings() {
       // An apostrophe needs no backslash in JSON.
       const quote = (q) => (q === "'" ? q : `${slash}${q}`);
       for (const first of FIRST) for (const separator of SEPARATORS) for (const second of SECOND) {
+        if (slash && separator === "\t") continue;
         const text = wrap(`${first.make(quote(one), one === "'" ? slash : "")}${separator}${second.make(quote(two))} pod=p`);
+        if (slash) JSON.parse(text);
         yield { text, first, second, separator, one, two, slash, flags: Boolean(second.flags) && (first.flags || !first.make("\"", "").includes("BOUNDARY")) };
       }
     }
