@@ -24,7 +24,7 @@ import { canonicalPath } from "./link-path.mjs";
 import { acquireFileLock, FileLockTimeoutError } from "./lock.mjs";
 import { parseSlackIntake, startSlackIntake } from "./slack-intake.mjs";
 import { scrubText } from "./scrub.mjs";
-import { applyConfirmedAlert, knownToChat, loadWebhookConfig, oneLine } from "./webhooks.mjs";
+import { applyConfirmedAlert, knownToChat, loadWebhookConfig, oneLine, withOccurrenceLock } from "./webhooks.mjs";
 
 const OFF_MISSING = "Chat intake is off. No chat intake config file was found. Copy config/chat-intake.example.json and set enabled to true.\n";
 const OFF_DISABLED = "Chat intake is off. Set enabled to true in the chat intake config to connect.\n";
@@ -609,11 +609,17 @@ export function createIntake({
   async function load() {
     // From now on both files say what they are, before anything is asked over the
     // network. A process that is told to use one of them for something else finds
-    // that out before it writes, and so does this one.
-    await createMissing(files.cursors, { version: 1, channels: {} });
-    await createMissing(files.review, { version: 1, notifications: [] });
-    cursors = await loadCursors(files.cursors);
-    review = await loadReview(files.review);
+    // that out before it writes, and so does this one. A process that uses the file as
+    // its occurrence store reads and writes it under this lock, so it is done or has
+    // not begun.
+    cursors = await withOccurrenceLock(files.cursors, async () => {
+      await createMissing(files.cursors, { version: 1, channels: {} });
+      return loadCursors(files.cursors);
+    });
+    review = await withOccurrenceLock(files.review, async () => {
+      await createMissing(files.review, { version: 1, notifications: [] });
+      return loadReview(files.review);
+    });
     if (!isObject(cursors.limits)) cursors.limits = {};
     for (const row of Object.values(cursors.channels)) {
       for (const name of ["pending", "awaiting"]) if (!isObject(row[name])) row[name] = {};

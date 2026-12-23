@@ -3105,6 +3105,26 @@ test("round 4: a listener keeps its cursor file behind a link, and a file with a
   assert.equal(fresh.slack.hellos, 0);
 });
 
+test("round 4: a listener waits for a process that is writing its cursor or review file as a store, and then stops", async (t) => {
+  for (const [name, label] of [["cursors", "cursor"], ["review", "review"]]) {
+    const box = await world(t);
+    const file = box.files[name];
+    const store = JSON.stringify({ version: 1, occurrences: { a: { status: "firing" } } });
+    let run;
+    await withOccurrenceLock(file, async () => {
+      // This process has read the file, which was not there, and has not written yet.
+      run = box.start();
+      await until(async () => (await readdir(path.dirname(file))).includes(`${path.basename(file)}.listener.lock`), "the listener owns its files");
+      await new Promise((resolve) => setTimeout(resolve, 300));
+      assert.equal((await readdir(path.dirname(file))).includes(path.basename(file)), false);
+      await writeFile(file, store);
+    });
+    assert.equal(await refused(run), `Chat intake ${label} file could not be read. It was left as it is.`);
+    assert.equal(await readFile(file, "utf8"), store);
+    assert.equal(box.slack.calls.length, 0);
+  }
+});
+
 test("round 4: a receiver that cannot write the state folder writes its report, locks beside it and stores no row", { skip: process.getuid?.() === 0 || process.platform === "win32" }, async (t) => {
   const box = await world(t);
   const folder = path.join(box.dir, "closed");

@@ -201,13 +201,13 @@ A process that needs more than one lock takes them in this order:
 2. The lock for one alert, `.state/webhooks.json.<20 hex characters>.lock`. The receiver and the listener keep it during a triage.
 3. The state lock of `runbooks execute`, `.state/runbook-executor.json.lock`.
 4. The loop lock, `.state/loop.lock`. The receiver and the listener never take 3 or 4, and `runbooks execute` never takes 1 or 2. After the command, `execute` takes 3 once more to save the result, while it still has 4. That cannot deadlock, because nobody waits for the loop lock: when it is taken, the run stops.
-5. The store lock, `.state/webhooks.json.lock`. It always comes last. Whoever holds it takes no other lock, reads no cluster and sends no request.
+5. The store lock, `.state/webhooks.json.lock`. It always comes last. Whoever holds it takes no other lock, reads no cluster and sends no request. A listener also takes `.state/chat-intake.json.lock` and then `.state/chat-review.json.lock`, one after the other, for the moment it creates and first reads each file. A process that was told to use one of them as its store has then written it, and the listener stops, or it finds the file of the listener and stops itself.
 
 If a lock never goes away, remove it by hand:
 
 1. Stop `webhooks serve`, `chat-intake listen` and any other process that uses these state files, also in containers.
 2. Look at the `pid` and `host` in the lock file and check that this process is gone, or is a program that has nothing to do with the harness. If you cannot tell, leave the file.
-3. Delete only the files that end in `.lock` or have `.lock.takeover-` in their name, next to the state files: `.state/webhooks.json.lock`, `.state/webhooks.json.<20 hex characters>.lock`, `.state/chat-intake.json.listener.lock` and `.state/chat-review.json.listener.lock`. Never delete the `.json` files or `.state/loop.lock`, which belongs to the scheduled loops.
+3. Delete only the files that end in `.lock` or have `.lock.takeover-` in their name, next to the state files: `.state/webhooks.json.lock`, `.state/webhooks.json.<20 hex characters>.lock`, `.state/chat-intake.json.lock`, `.state/chat-review.json.lock`, `.state/chat-intake.json.listener.lock` and `.state/chat-review.json.listener.lock`. Never delete the `.json` files or `.state/loop.lock`, which belongs to the scheduled loops.
 4. Start the processes again.
 
 ## Revoke access
@@ -288,12 +288,14 @@ The start time rule for Alertmanager and Grafana has three parts:
 - Every rule looks at the same text and marks what it would hide. All marks are merged and hidden. No rule sees text that another rule changed.
 - The rules of 0.4.0, in their old order, are one of the inputs. So nothing is shown that 0.4.0 hid.
 - A name or a credential flag is looked for apart from its value. Where a quote can close one string or open the next, both readings are marked, and the rest of the line stays. A value in escaped quotes, as in JSON inside a string, ends at its own closing quote, down to three strings deep.
-- The rest of the line is hidden only when a name or a flag opens a quote that is not closed on that line. A quote after a backslash does not close a value, so `--kubeconfig "C:\kube\" next` counts as not closed. A private key with no end is hidden up to the next quote or the end of its line, because no key holds a quote.
+- Apart from what 0.4.0 hid, the rest of the line is hidden only when a name or a flag opens a quote that is not closed on that line. A quote after a backslash does not close a value, so `--kubeconfig "C:\kube\" next` counts as not closed. A private key with no end is hidden up to the next quote or the end of its line, because no line of a key holds a quote.
 - Scrubbing a scrubbed text changes nothing. For that, a space follows the hidden value of a flag when something is joined to it: `--password="a",orders` becomes `--password=[redacted] ,orders`.
 - A text that still changes after twelve rounds is replaced as a whole. Only a text built for it does that.
 
 These stay, as in 0.4.0:
 
+- The value of a flag without quotes of its own, or in escaped quotes, goes up to the next space. In JSON on one line that takes the fields after it: `{"cmd":"tool --password abc","pod":"demo-0"}` becomes `{"cmd":"tool --password [redacted]`.
+- The body of a private key that is split over several strings, as in `["-----BEGIN PRIVATE KEY-----","MIIE..."]`.
 - The later lines of a quoted value that goes over several lines.
 - What follows a comma, a semicolon, a quote or a closing bracket in a value without quotes, as `b` in `password=a,b`, and what is joined to a quoted value, as `b` in `password="a"b`. In `--client-key A,client_secret: B` both values are hidden, because each has its own name.
 - A value in typographic quotes, a sentence such as `the password is X`, `password => "X"`, and a flag and its value as two items of a list, `["--password", "X"]`.
