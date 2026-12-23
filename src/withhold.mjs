@@ -66,18 +66,20 @@ function hasBearer(text) {
 }
 
 // OAUTHBEARER is a mechanism of Kafka, and ordinary words follow it. What stands in
-// quotes, or has a letter and a digit, is a value. A word is read once.
+// quotes, or has a digit in it, is a value. A word is read once.
 const MECHANISM = /oauthbearer["'`]?(?:\s*[:=]\s*|\s+)/gi;
 const NEXT_WORD = /\S*/y;
+const QUOTED = /["'`]\s*\S/y;
 function hasMechanism(text) {
   let read = 0;
   for (const { index, 0: found } of text.matchAll(MECHANISM)) {
     const start = index + found.length;
-    if (/["'`]/.test(text[start] ?? "") && /\S/.test(text[start + 1] ?? "")) return true;
+    QUOTED.lastIndex = start;
+    if (QUOTED.test(text)) return true;
     if (start < read) continue;
     NEXT_WORD.lastIndex = start;
     const [word] = NEXT_WORD.exec(text);
-    if (/\d/.test(word) && /[a-z]/i.test(word)) return true;
+    if (/\d/.test(word)) return true;
     read = start + word.length;
   }
   return false;

@@ -6,7 +6,7 @@
 // or an alert with a credential in its ids is refused before anything is kept of it.
 // The rule is in docs/chat-intake.md, "What is withheld".
 
-import { credentialGuard, WITHHELD } from "./withhold.mjs";
+import { credentialGuard, plainText, WITHHELD } from "./withhold.mjs";
 import { cleanList, CLUSTER_WITHHELD, guardedExec, KUBECTL_WITHHELD } from "./withhold-cluster.mjs";
 
 export const LINE_WITHHELD = "Text withheld because it may contain a credential.";
@@ -21,7 +21,7 @@ const REMEMBERED_LENGTH = 2_000;
 export function chatExit(secrets = []) {
   const guard = credentialGuard(secrets);
   const answers = new Map();
-  const cut = secrets.some((secret) => typeof secret === "string" && secret.includes(": "));
+  const cut = secrets.some((secret) => typeof secret === "string" && [secret, plainText(secret)].some((form) => form.includes(": ")));
 
   function holds(text) {
     if (text === "" || SENTENCES.has(text) || CLOCK.test(text)) return false;
