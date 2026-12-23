@@ -95,65 +95,112 @@ export function scrubText(text) {
     .replace(SECRET_PAIR, "$1[redacted]");
 }
 
-const CANARY = /SYNTHETIC-SECRET-MARKER-[A-Za-z0-9]+/g;
+// A dash or underscore suffix is part of the marker, so canary-123 does not
+// leave a trailing tail. The pattern is not global: callers that replace build
+// a fresh copy, and a test must not keep lastIndex.
+const CANARY = /SYNTHETIC-SECRET-MARKER-[A-Za-z0-9]+(?:[-_][A-Za-z0-9]+)*/;
 const PEM_MARK = /-----BEGIN [A-Z0-9 ]{1,40}-----/;
 const KEEP_IDS = new Set(["role", "id", "toolCallId", "name"]);
+// A context hook that walks a cycle or a few thousand levels throws, and Pi
+// then replays the original messages. Stop well under the stack limit.
+export const SCRUB_DEPTH_CAP = 32;
+// The key ends in a credential word. A prefix must be separated (user_password,
+// access_token, x-api-key). tokens, secretName and token-expiry do not match.
+const SENSITIVE_KEY = /^(?:[\w.-]{0,64}[_.-])?(?:password|passwd|passphrase|secret|token|api[_-]?key|apikey|private[_-]?key|access[_-]?key|credentials?|authorization|cookie|bearer)(?:[_.-]?(?:key|value))?$/i;
 
-function scrubStringValue(text, depth) {
-  const scrubbed = scrubText(text).replace(CANARY, "[redacted]");
-  const trimmed = scrubbed.trim();
-  if (depth < 8 && ((trimmed.startsWith("{") && trimmed.endsWith("}")) || (trimmed.startsWith("[") && trimmed.endsWith("]")))) {
+function replaceCanary(text) {
+  return String(text).replace(new RegExp(CANARY.source, "g"), "[redacted]");
+}
+
+function sensitiveKey(key) {
+  return SENSITIVE_KEY.test(key);
+}
+
+function looksLikeJson(text) {
+  return (text.startsWith("{") && text.endsWith("}")) || (text.startsWith("[") && text.endsWith("]"));
+}
+
+function scrubStringValue(text, depth, seen) {
+  const trimmed = text.trim();
+  if (looksLikeJson(trimmed)) {
+    if (depth < 8) {
+      try {
+        const parsed = JSON.parse(trimmed);
+        if (parsed && typeof parsed === "object") {
+          const serial = JSON.stringify(walk(parsed, depth + 1, seen, false));
+          JSON.parse(serial);
+          if (secretSerial(serial)) return "[redacted]";
+          return serial;
+        }
+      } catch {
+        return "[redacted]";
+      }
+    }
+    // A JSON-looking string that was not re-serialized is withheld whole, so a
+    // broken escape cannot leave a secret suffix behind.
+    return "[redacted]";
+  }
+  return replaceCanary(scrubText(text));
+}
+
+function walk(value, depth, seen, keepIds) {
+  if (typeof value === "string") return scrubStringValue(value, depth, seen);
+  if (value && typeof value === "object") {
+    if (depth > SCRUB_DEPTH_CAP) return "[redacted]";
+    if (seen.has(value)) return "[redacted]";
+    seen.add(value);
     try {
-      const parsed = JSON.parse(trimmed);
-      if (parsed && typeof parsed === "object") return JSON.stringify(scrubStructured(parsed, depth + 1));
-    } catch {
-      // The string is not JSON. The scrubbed text is the value.
+      if (Array.isArray(value)) return value.map((item) => walk(item, depth + 1, seen, keepIds));
+      const out = {};
+      for (const [key, item] of Object.entries(value)) {
+        const nextKey = replaceCanary(scrubText(key));
+        if (sensitiveKey(key)) {
+          out[nextKey] = "[redacted]";
+          continue;
+        }
+        if (keepIds && KEEP_IDS.has(key) && (typeof item === "string" || typeof item === "number") && !secretText(item)) {
+          out[nextKey] = item;
+          continue;
+        }
+        out[nextKey] = walk(item, depth + 1, seen, keepIds);
+      }
+      return out;
+    } finally {
+      seen.delete(value);
     }
   }
-  return scrubbed;
+  return value;
 }
 
 // Walk objects, arrays, strings, and JSON strings. Numbers and booleans stay.
+// A sensitive key's value is the quoted string "[redacted]", never a bare token.
 export function scrubStructured(value, depth = 0) {
-  if (depth > 40) return "[redacted]";
-  if (typeof value === "string") return scrubStringValue(value, depth);
-  if (Array.isArray(value)) return value.map((item) => scrubStructured(item, depth + 1));
-  if (value && typeof value === "object") {
-    const out = {};
-    for (const [key, item] of Object.entries(value)) {
-      out[key] = scrubStructured(item, depth + 1);
-    }
-    return out;
-  }
-  return value;
+  return walk(value, depth, new WeakSet(), false);
 }
 
 // A projection for model history. Tool ids and roles stay. A name that itself
-// holds a secret is still scrubbed.
+// holds a secret is still scrubbed. Cycles and deep trees cannot throw.
 export function scrubProjection(value, depth = 0) {
-  if (Array.isArray(value)) return value.map((item) => scrubProjection(item, depth + 1));
-  if (value && typeof value === "object") {
-    const out = {};
-    for (const [key, item] of Object.entries(value)) {
-      if (KEEP_IDS.has(key) && (typeof item === "string" || typeof item === "number") && !secretText(item)) {
-        out[key] = item;
-      } else {
-        out[key] = scrubProjection(item, depth + 1);
-      }
-    }
-    return out;
-  }
-  if (typeof value === "string") return scrubStringValue(value, depth);
-  return value;
+  return walk(value, depth, new WeakSet(), true);
 }
 
 function secretText(value) {
-  if (typeof value !== "string") return false;
-  return value.includes("SYNTHETIC-SECRET-MARKER-") || PEM_MARK.test(value) || scrubText(value) !== value;
+  if (typeof value !== "string" && typeof value !== "number") return false;
+  const text = String(value);
+  return CANARY.test(text) || PEM_MARK.test(text) || scrubText(text) !== text;
+}
+
+function secretSerial(serial) {
+  return CANARY.test(serial) || PEM_MARK.test(serial);
 }
 
 // True when a serialized payload would still send a canary or a PEM header.
 export function payloadStillSecret(value) {
-  const serial = typeof value === "string" ? value : JSON.stringify(value);
-  return /SYNTHETIC-SECRET-MARKER-[A-Za-z0-9]+/.test(serial) || /-----BEGIN [A-Z0-9 ]{1,40}-----/.test(serial);
+  let serial;
+  try {
+    serial = typeof value === "string" ? value : JSON.stringify(value);
+  } catch {
+    return true;
+  }
+  return typeof serial === "string" && secretSerial(serial);
 }

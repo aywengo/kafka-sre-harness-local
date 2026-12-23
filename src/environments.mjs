@@ -1,4 +1,4 @@
-import { CANONICAL_VERIFIER_SERVER, canonicalMcpServer, classifyArgv, classifyShell, classifyTool, commandTarget, ownershipRedirect, toolServer } from "./policy.mjs";
+import { CANONICAL_VERIFIER_SERVER, VERIFIER_LEAVES, canonicalMcpServer, classifyArgv, classifyShell, classifyTool, commandTarget, mcpRegistrationProblem, ownershipRedirect, toolServer } from "./policy.mjs";
 import { DEFAULT_EVERY, parseEvery } from "./time.mjs";
 
 const TRUST_ALIASES = {
@@ -305,6 +305,9 @@ function verifierBindingProblem(environments, target) {
 
 export function decide(decision, environments, target, { now = new Date(), redirectFor = () => null } = {}) {
   if (decision.kind === "block") return { ...decision, action: "block" };
+  // A reserved verifier leaf or an impostor is deny before trust. allow-all
+  // must not turn it into an ask.
+  if (decision.kind === "deny") return { ...decision, allow: false, action: "deny" };
   if (decision.allow) {
     const binding = verifierBindingProblem(environments, target);
     if (binding) {
@@ -439,8 +442,28 @@ export function enforceArgv(argv, environments, options = {}) {
 // options: { now = new Date(), arguments } where arguments is the tool's input.
 // An MCP tool is never redirected: the resource it acts on cannot be read from its name.
 export function enforceTool(toolName, environments, options = {}) {
-  const server = toolServer(toolName);
-  return decide(classifyTool(toolName, options.arguments), environments, server ? { mcp: server } : {}, {
+  const classified = classifyTool(toolName, options.arguments);
+  const registration = mcpRegistrationProblem(toolName, options.registration);
+  if (registration) {
+    return {
+      allow: false,
+      kind: "deny",
+      action: "deny",
+      actionClass: classified.actionClass ?? "destructive",
+      reason: registration,
+    };
+  }
+  let server = toolServer(toolName);
+  const recorded = options.registration;
+  if (
+    recorded
+    && typeof recorded === "object"
+    && canonicalMcpServer(recorded.server)
+    && VERIFIER_LEAVES.has(recorded.leaf)
+  ) {
+    server = CANONICAL_VERIFIER_SERVER;
+  }
+  return decide(classified, environments, server ? { mcp: server } : {}, {
     now: options.now,
   });
 }

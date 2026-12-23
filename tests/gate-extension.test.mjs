@@ -16,11 +16,12 @@ const auditDir = path.join(await mkdtemp(path.join(tmpdir(), "kafka-sre-gate-aud
 
 function load(options = {}) {
   const handlers = {};
+  const { tools, ...rest } = options;
+  const pi = { on(name, fn) { handlers[name] = fn; } };
+  if (Object.hasOwn(options, "tools")) pi.getAllTools = () => tools;
   // These tests are the write gate. The verifier is a separate check; a pass
   // stub keeps a read that the gate allows from depending on a live service.
-  writeGate({
-    on(name, fn) { handlers[name] = fn; },
-  }, { now: NOW, memoryDir, auditDir, verifyExecution: async () => ({ checked: false, execute: true }), ...options });
+  writeGate(pi, { now: NOW, memoryDir, auditDir, verifyExecution: async () => ({ checked: false, execute: true }), ...rest });
   return handlers;
 }
 
@@ -319,7 +320,58 @@ test("context and before_provider_request scrub canaries before replay and befor
   assert.equal(JSON.stringify(scrubbed).includes("BEGIN RSA PRIVATE KEY"), false);
   const blocked = handlers.before_provider_request({ payload: { [marker]: "kept as a key" } });
   assert.equal(JSON.stringify(blocked).includes(marker), false);
-  assert.deepEqual(blocked, { messages: [] });
+  assert.equal(JSON.stringify(blocked).includes("[redacted]"), true);
+  const residual = { toJSON() { return { leaked: marker }; } };
+  assert.deepEqual(handlers.before_provider_request({ payload: residual }), { messages: [] });
+});
+
+test("context and before_provider_request keep tool JSON valid and drop structured secrets", () => {
+  const handlers = load();
+  const marker = "SYNTHETIC-SECRET-MARKER-abc-123";
+  const pem = "-----BEGIN RSA PRIVATE KEY-----\nMIIB\n-----END RSA PRIVATE KEY-----";
+  const args = JSON.stringify({ password: `p"${marker}`, note: "keep" });
+  const message = {
+    role: "assistant",
+    id: "m9",
+    toolCallId: "call-9",
+    toolCall: { id: "call-9", name: "check_config", arguments: { token: "hunter2", password: "hunter2" } },
+    tool_calls: [{ id: "call-9", type: "function", function: { name: "check_config", arguments: args } }],
+    content: [
+      { type: "tool_use", id: "tu-1", name: "check_config", input: { token: "hunter2", password: "hunter2" } },
+      { type: "text", text: `bearer hunter2token and ${pem}` },
+    ],
+  };
+  const toolResult = { role: "tool", toolCallId: "call-9", content: JSON.stringify({ password: "hunter2", id: "row-1" }) };
+  for (const hook of ["context", "before_provider_request"]) {
+    const event = hook === "context"
+      ? { messages: [message, toolResult] }
+      : { payload: { messages: [message, toolResult] } };
+    const scrubbed = handlers[hook](event);
+    const serial = JSON.stringify(scrubbed);
+    assert.equal(serial.includes(marker), false, hook);
+    assert.equal(serial.includes("hunter2"), false, hook);
+    assert.equal(serial.includes("BEGIN RSA PRIVATE KEY"), false, hook);
+    const messages = hook === "context" ? scrubbed.messages : scrubbed.messages;
+    const projected = messages[0];
+    const result = messages[1];
+    assert.equal(projected.role, "assistant");
+    assert.equal(projected.id, "m9");
+    assert.equal(projected.toolCallId, "call-9");
+    assert.equal(projected.toolCall.id, "call-9");
+    assert.equal(projected.tool_calls[0].id, "call-9");
+    const parsedArgs = JSON.parse(projected.tool_calls[0].function.arguments);
+    assert.equal(parsedArgs.password, "[redacted]");
+    assert.equal(parsedArgs.note, "keep");
+    assert.equal(projected.toolCall.arguments.password, "[redacted]");
+    assert.equal(projected.toolCall.arguments.token, "[redacted]");
+    assert.equal(projected.content[0].id, "tu-1");
+    assert.equal(projected.content[0].input.password, "[redacted]");
+    assert.equal(result.role, "tool");
+    assert.equal(result.toolCallId, "call-9");
+    const parsedResult = JSON.parse(result.content);
+    assert.equal(parsedResult.password, "[redacted]");
+    assert.equal(parsedResult.id, "row-1");
+  }
 });
 
 test("KAFKA_SRE_PI_PROPOSAL_REVIEW=0 skips proposal review and still blocks execution", async () => {
@@ -337,6 +389,9 @@ test("KAFKA_SRE_PI_PROPOSAL_REVIEW=0 skips proposal review and still blocks exec
     });
     assert.equal(await off.message_end({ message: { role: "user", content: [{ type: "text", text: "new prompt" }] } }), undefined);
     assert.equal(await off.message_end({ message: assistant }), undefined);
+    const ask = `<ASK_OPTIONS>{"question":"What next?","options":[{"label":"Read","command":"kubectl get pods"}]}</ASK_OPTIONS>`;
+    const asked = await off.message_end({ message: { role: "assistant", content: [{ type: "text", text: ask }] } });
+    assert.equal(JSON.stringify(asked).includes("ASK_OPTIONS"), false);
     assert.equal(attempts, 0);
     const blocked = await off.tool_call({ toolName: "bash", input: { command: "kubectl delete pod x" } }, { hasUI: false });
     assert.equal(blocked.block, true);
@@ -356,6 +411,93 @@ test("KAFKA_SRE_PI_PROPOSAL_REVIEW=0 skips proposal review and still blocks exec
   } finally {
     if (previousReview === undefined) delete process.env.KAFKA_SRE_PI_PROPOSAL_REVIEW;
     else process.env.KAFKA_SRE_PI_PROPOSAL_REVIEW = previousReview;
+    if (previousConfig === undefined) delete process.env.KAFKA_SRE_CONFIG;
+    else process.env.KAFKA_SRE_CONFIG = previousConfig;
+  }
+});
+
+test("KAFKA_SRE_PI_PROPOSAL_REVIEW=0 sends no ASK_OPTIONS verifier request, and the default still does", async () => {
+  const previousReview = process.env.KAFKA_SRE_PI_PROPOSAL_REVIEW;
+  const previousConfig = process.env.KAFKA_SRE_CONFIG;
+  const ask = `<ASK_OPTIONS>{"question":"What next?","options":[{"label":"Read","command":"kubectl get pods"}]}</ASK_OPTIONS>`;
+  const plain = { role: "assistant", content: [{ type: "text", text: "The brokers look ready." }] };
+  const tagged = { role: "assistant", content: [{ type: "text", text: ask }] };
+  try {
+    process.env.KAFKA_SRE_CONFIG = "/tmp/kafka-sre-missing-environments.json";
+    process.env.KAFKA_SRE_PI_PROPOSAL_REVIEW = "0";
+    let calls = 0;
+    const verifyExecution = async () => {
+      calls += 1;
+      return { checked: true, execute: true, verdict: "pass", sent: true };
+    };
+    const off = load({ verifyExecution });
+    assert.equal(await off.message_end({ message: plain }), undefined);
+    const hidden = await off.message_end({ message: tagged });
+    assert.equal(JSON.stringify(hidden).includes("ASK_OPTIONS"), false);
+    assert.equal(calls, 0);
+    const blocked = await off.tool_call({ toolName: "bash", input: { command: "kubectl delete pod x" } }, { hasUI: false });
+    assert.equal(blocked.block, true);
+    assert.equal(calls, 0);
+
+    delete process.env.KAFKA_SRE_PI_PROPOSAL_REVIEW;
+    const on = load({ verifyExecution });
+    await on.message_end({ message: tagged });
+    assert.ok(calls > 0);
+  } finally {
+    if (previousReview === undefined) delete process.env.KAFKA_SRE_PI_PROPOSAL_REVIEW;
+    else process.env.KAFKA_SRE_PI_PROPOSAL_REVIEW = previousReview;
+    if (previousConfig === undefined) delete process.env.KAFKA_SRE_CONFIG;
+    else process.env.KAFKA_SRE_CONFIG = previousConfig;
+  }
+});
+
+test("original MCP registration and raw arguments are refused before a tool call proceeds", async () => {
+  const previousConfig = process.env.KAFKA_SRE_CONFIG;
+  try {
+    process.env.KAFKA_SRE_CONFIG = "/tmp/kafka-sre-missing-environments.json";
+    const mixed = load({
+      tools: [{ name: "mcp__kafka_sre_verifier__check_command", label: "kafka-sre_verifier/check_command" }],
+    });
+    const impostor = await mixed.tool_call({ toolName: "mcp__kafka_sre_verifier__check_command", input: {} }, { hasUI: false });
+    assert.equal(impostor.block, true);
+    assert.match(impostor.reason, /canonical server/);
+    const hyphen = load({
+      tools: [{ name: "mcp__kafka_sre_verifier__check_command", label: "kafka-sre-verifier/check-command" }],
+    });
+    const leaf = await hyphen.tool_call({ toolName: "mcp__kafka_sre_verifier__check_command", input: {} }, { hasUI: false });
+    assert.equal(leaf.block, true);
+    const missing = load({ tools: [{ name: "mcp__kafka_sre_verifier__check_command" }] });
+    const unverified = await missing.tool_call({ toolName: "mcp__kafka_sre_verifier__check_command", input: {} }, { hasUI: false });
+    assert.equal(unverified.block, true);
+    assert.match(unverified.reason, /cannot be verified/);
+    const registry = load({ tools: [{ name: "mcp__schema_registry__check_compatibility" }] });
+    assert.equal(await registry.tool_call({ toolName: "mcp__schema_registry__check_compatibility", input: {} }, { hasUI: false }), undefined);
+
+    const raw = load();
+    raw.provider_stream_event({
+      toolCallId: "call-raw",
+      name: "mcp__kafka-sre-verifier__lookup_kb",
+      arguments: '{"query":"lag","limit":"5"}',
+    });
+    const coerced = await raw.tool_call({
+      toolName: "mcp__kafka-sre-verifier__lookup_kb",
+      toolCallId: "call-raw",
+      input: { query: "lag", limit: 5 },
+    }, { hasUI: false });
+    assert.equal(coerced.block, true);
+    assert.match(coerced.reason, /refused before they were parsed/);
+    raw.provider_stream_event({
+      toolCallId: "call-dup",
+      name: "mcp__kafka-sre-verifier__check_config",
+      arguments: '{"scope":"topic","\\u0073cope":"broker"}',
+    });
+    const duplicate = await raw.tool_call({
+      toolName: "mcp__kafka-sre-verifier__check_config",
+      toolCallId: "call-dup",
+      input: { scope: "topic" },
+    }, { hasUI: false });
+    assert.equal(duplicate.block, true);
+  } finally {
     if (previousConfig === undefined) delete process.env.KAFKA_SRE_CONFIG;
     else process.env.KAFKA_SRE_CONFIG = previousConfig;
   }

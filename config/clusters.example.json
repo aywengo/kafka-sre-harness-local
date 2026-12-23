@@ -8,7 +8,7 @@
       "kafka": "lab",
       "schemaRegistryUrl": "http://127.0.0.1:8081",
       "bootstrapServers": ["127.0.0.1:9093"],
-      "mcp": ["schema-registry-lab"],
+      "mcp": ["schema-registry-lab", "kafka-sre-verifier"],
       "ownership": { "verifiedAt": "2026-12-01", "gitopsManaged": false }
     },
     {
@@ -20,7 +20,7 @@
       "kafkaConnect": [{ "name": "demo-connect", "namespace": "kafka-connect" }],
       "schemaRegistryUrl": "http://127.0.0.1:8081",
       "bootstrapServers": ["127.0.0.1:9092"],
-      "mcp": ["schema-registry"],
+      "mcp": ["schema-registry", "kafka-sre-verifier"],
       "ownership": { "verifiedAt": "2026-12-01", "gitopsManaged": true, "gitopsController": "argocd" }
     },
     {
@@ -32,7 +32,7 @@
       "healthEvery": "1h",
       "schemaRegistryUrl": "",
       "bootstrapServers": ["payments-kafka-bootstrap.kafka.svc:9092"],
-      "mcp": ["schema-registry-prod"],
+      "mcp": ["schema-registry-prod", "kafka-sre-verifier"],
       "connect": { "command": "/path/to/activate_connection.sh", "args": ["-project", "prod-example-project"] }
     }
   ]

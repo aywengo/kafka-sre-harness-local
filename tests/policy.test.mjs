@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { enforceTool, listEnvironments } from "../src/environments.mjs";
-import { CANONICAL_VERIFIER_SERVER, WORKLOAD_KINDS, WORKLOAD_REDIRECTS, classifyShell, classifyTool, commandTarget, ownershipRedirect, toolServer, workloadRedirect } from "../src/policy.mjs";
+import { CANONICAL_VERIFIER_SERVER, WORKLOAD_KINDS, WORKLOAD_REDIRECTS, classifyShell, classifyTool, commandTarget, mcpRegistrationProblem, ownershipRedirect, toolServer, workloadRedirect } from "../src/policy.mjs";
 
 // The two workload invariants of the pinned ontology (operational/ownership.yaml, 0.4.0).
 const R4 = "ksre:ownership-invariant/R4";
@@ -953,7 +953,7 @@ test("the verifier's manifest is data, and plan_diagnostics is a read", () => {
   assert.equal(classifyTool("mcp__schema-registry__check_manifest", { manifest }).kind, "block", "another server's multiline text is still a shell fragment");
   assert.equal(classifyTool("mcp__kafka-sre-verifier__plan_diagnostics", { symptom: "ksre:symptom/broker-not-ready" }).allow, true);
   assert.equal(classifyTool("mcp__kafka-sre-verifier__plan_diagnostics", { symptom: "ksre:symptom/x; rm" }).kind, "block");
-  assert.equal(classifyTool("mcp__brokers__plan_diagnostics", { symptom: "ksre:symptom/broker-not-ready" }).kind, "confirm");
+  assert.equal(classifyTool("mcp__brokers__plan_diagnostics", { symptom: "ksre:symptom/broker-not-ready" }).kind, "deny");
 });
 
 const LOOKUP_KB = "mcp__kafka-sre-verifier__lookup_kb";
@@ -1043,7 +1043,7 @@ test("a lookup with an unknown key, a wrong type, or a value outside the schema 
 test("another server's lookup keeps the default answer", () => {
   for (const tool of ["mcp__brokers__lookup_kb", "mcp__schema-registry__lookup_fact_frames", "mcp__kafka-sre-verifier-extra__lookup_kb"]) {
     const decision = classifyTool(tool, { query: "lag" });
-    assert.equal(decision.kind, "confirm", tool);
+    assert.equal(decision.kind, "deny", tool);
     assert.equal(decision.actionClass, "destructive", tool);
     assert.equal(decision.allow, false, tool);
   }
@@ -1167,16 +1167,17 @@ test("evaluate_risk is reached by its own branch, not stopped earlier by a name 
   // Neither evaluate nor risk is a blocked name part, and eval only counts as a whole word.
   assert.equal(classifyTool(RISK, riskArgs()).allow, true);
   // Only the exact leaf is read-only. A similar name on the same server keeps the default answer.
-  assert.equal(classifyTool("mcp__kafka-sre-verifier__eval_risk", riskArgs()).kind, "confirm");
-  assert.equal(classifyTool("mcp__kafka-sre-verifier__evaluate_risk_script", riskArgs()).kind, "confirm");
+  assert.equal(classifyTool("mcp__kafka-sre-verifier__eval_risk", riskArgs()).kind, "deny");
+  assert.equal(classifyTool("mcp__kafka-sre-verifier__evaluate_risk_script", riskArgs()).kind, "deny");
   assert.equal(classifyTool("mcp__kafka-sre-verifier__Evaluate_Risk", riskArgs()).allow, false);
-  assert.equal(classifyTool("mcp__kafka-sre-verifier__Evaluate_Risk", riskArgs()).kind, "confirm");
+  assert.equal(classifyTool("mcp__kafka-sre-verifier__Evaluate_Risk", riskArgs()).kind, "deny");
+  assert.equal(classifyTool("mcp__kafka-sre-verifier__Check_Manifest", {}).kind, "deny");
 });
 
 test("another server's evaluate_risk keeps the default answer, and the verifier's is allowed on every trust", () => {
   for (const tool of ["mcp__brokers__evaluate_risk", "mcp__schema-registry__evaluate_risk", "mcp__kafka-sre-verifier-extra__evaluate_risk"]) {
     const decision = classifyTool(tool, riskArgs());
-    assert.equal(decision.kind, "confirm", tool);
+    assert.equal(decision.kind, "deny", tool);
     assert.equal(decision.actionClass, "destructive", tool);
     assert.equal(decision.allow, false, tool);
     assert.equal(decision.reason, "MCP tool evaluate_risk is not on the read-only list.", tool);
@@ -1237,8 +1238,45 @@ test("only the two verifier spellings are the canonical server, and a generic ch
   ]) {
     const decision = classifyTool(tool, {});
     assert.equal(decision.allow, false, tool);
-    assert.equal(decision.kind, "confirm", tool);
+    assert.equal(decision.kind, "deny", tool);
   }
+});
+
+test("verifier aliases and impostors are deny, including under allow-all", () => {
+  const now = new Date("2026-12-02T00:00:00Z");
+  const allowAll = listEnvironments({ environments: [{ name: "e", kubeContext: "ctx-e", trust: "allow-all", mcp: ["brokers", "kafka-sre-verifier"] }] });
+  const cases = [
+    "mcp__kafka-sre_verifier__check_command",
+    "mcp__kafka-sre-verifier__check-command",
+    "mcp__brokers__check_command",
+    "mcp__Kafka-SRE-Verifier__check_foo",
+    "mcp__evil-kafka-sre-verifier__check_foo",
+    "mcp__evil-kafka-sre-verifier__check_action__x",
+    "mcp__kafka--sre-verifier__check_action",
+    "mcp__kafka-sre-verifier-mcp__check_action",
+    "mcp__kafka-sre-verifier2__lookup_kb",
+    "mcp__brokers__check_action__x",
+  ];
+  for (const tool of cases) {
+    const decision = classifyTool(tool, {});
+    assert.equal(decision.kind, "deny", tool);
+    assert.equal(decision.allow, false, tool);
+    const enforced = enforceTool(tool, allowAll, { now, arguments: {} });
+    assert.equal(enforced.action, "deny", tool);
+    assert.notEqual(enforced.action, "ask", tool);
+    assert.notEqual(enforced.action, "allow", tool);
+  }
+  assert.equal(classifyTool("mcp__schema_registry__check_compatibility").allow, true);
+  assert.equal(classifyTool("mcp__schema_registry__check_foo").allow, true);
+  const normalized = "mcp__kafka_sre_verifier__check_command";
+  assert.equal(mcpRegistrationProblem(normalized, { server: "kafka-sre_verifier", leaf: "check_command" }), "The verifier registration is not the canonical server and an allowlisted leaf.");
+  assert.equal(mcpRegistrationProblem(normalized, { server: "kafka-sre-verifier", leaf: "check-command" }), "The verifier registration is not the canonical server and an allowlisted leaf.");
+  assert.equal(mcpRegistrationProblem(normalized, null), "The verifier registration cannot be verified.");
+  assert.equal(mcpRegistrationProblem(normalized, { server: "kafka-sre-verifier", leaf: "check_command" }), "");
+  assert.equal(mcpRegistrationProblem("mcp__schema_registry__check_compatibility", null), "");
+  const bound = listEnvironments({ environments: [{ name: "e", kubeContext: "ctx-e", trust: "read-only", mcp: ["kafka-sre-verifier"] }] });
+  assert.equal(enforceTool(normalized, bound, { now, arguments: {}, registration: { server: "kafka-sre-verifier", leaf: "check_command" } }).action, "allow");
+  assert.equal(enforceTool(normalized, bound, { now, arguments: {}, registration: { server: "kafka-sre_verifier", leaf: "check_command" } }).action, "deny");
 });
 
 test("a configured verifier read is denied when the binding is absent", () => {

@@ -151,9 +151,10 @@ async function handle(message) {
 }
 
 // Pins the caller left out are filled only for the schema check. They are not
-// schema defaults, and a conflicting pin is rejected before that fill.
+// schema defaults. A conflicting pin is schema-valid, so the strict client is
+// what refuses it before HTTP. A schema miss never reaches that client.
 function argumentsAccepted(name, args) {
-  if (canonicalArgumentError(args, PIN)) return false;
+  if (!args || typeof args !== "object" || Array.isArray(args)) return false;
   const copy = { ...args };
   if (!Object.hasOwn(copy, "api_version")) copy.api_version = "1";
   if (!Object.hasOwn(copy, "expected_ontology_version")) copy.expected_ontology_version = ONTOLOGY_PIN.version;

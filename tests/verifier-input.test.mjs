@@ -34,6 +34,21 @@ function bridgeLine(raw) {
   });
 }
 
+test("the strict decoder rejects __proto__ and builds null-prototype objects", () => {
+  const forbidden = decodeStrictJson('{"__proto__":{"admin":true},"scope":"topic"}');
+  assert.equal(forbidden.ok, false);
+  assert.equal(forbidden.error, "forbidden key");
+  const nested = decodeStrictJson('{"config":{"__proto__":{"admin":true}}}');
+  assert.equal(nested.ok, false);
+  assert.equal(nested.error, "forbidden key");
+  const kept = decodeStrictJson('{"scope":"topic","inner":{"limit":1}}');
+  assert.equal(kept.ok, true);
+  assert.equal(Object.getPrototypeOf(kept.value), null);
+  assert.equal(Object.getPrototypeOf(kept.value.inner), null);
+  assert.equal(kept.value.scope, "topic");
+  assert.equal(Object.hasOwn(kept.value, "scope"), true);
+});
+
 test("the strict decoder rejects duplicate keys, including nested and escape-equivalent keys", () => {
   const nested = decodeStrictJson('{"scope":"broker","inner":{"scope":"broker","scope":"topic"}}');
   assert.equal(nested.ok, false);
@@ -156,4 +171,65 @@ test("the bridge line reader uses the strict decoder and publishes bridge metada
   assert.match(init.result.serverInfo.title, /Not the kafka-sre-verifier-mcp service version/);
   assert.notEqual(init.result.serverInfo.version, "0.1.1");
   assert.notEqual(init.result.serverInfo.version, "0.2.0");
+});
+
+test("the bridge refuses schema and canonical argument violations before any HTTP forward", async () => {
+  const http = await import("node:http");
+  const hits = [];
+  const server = http.createServer((request, response) => {
+    hits.push(request.url);
+    response.statusCode = 500;
+    response.end("no");
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const address = server.address();
+  const calls = [
+    ["missing scope", "check_config", { api_version: "1", config: { "retention.ms": "1" } }],
+    ["extra key", "check_config", { api_version: "1", scope: "topic", config: { "retention.ms": "1" }, extra: true }],
+    ["over-length string", "lookup_kb", { api_version: "1", query: "q".repeat(513) }],
+    ["wrong type", "lookup_kb", { api_version: "1", query: "lag", limit: "5" }],
+    ["conflicting pin", "lookup_kb", { api_version: "1", query: "lag", expected_ontology_version: "0.2.0" }],
+  ];
+  try {
+    for (const [label, name, args] of calls) {
+      const before = hits.length;
+      const line = await new Promise((resolve, reject) => {
+        const child = spawn(process.execPath, [path.join(root, "scripts/verifier-mcp.mjs")], {
+          cwd: root,
+          env: {
+            PATH: process.env.PATH,
+            KAFKA_SRE_VERIFIER_URL: `http://127.0.0.1:${address.port}`,
+            KAFKA_SRE_VERIFIER_TIMEOUT_MS: "200",
+          },
+          stdio: ["pipe", "pipe", "pipe"],
+        });
+        let out = "";
+        const timer = setTimeout(() => {
+          child.kill();
+          reject(new Error(`${label} produced no line`));
+        }, 4000);
+        child.stdout.setEncoding("utf8");
+        child.stdout.on("data", (chunk) => {
+          out += chunk;
+          if (!out.includes("\n")) return;
+          clearTimeout(timer);
+          child.kill();
+          resolve(out.slice(0, out.indexOf("\n")));
+        });
+        child.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name, arguments: args } })}\n`);
+      });
+      const body = JSON.parse(line).result.structuredContent;
+      assert.equal(body.result.failure_mode, "malformed-reply", label);
+      assert.match(body.result.violations[0].rule, /evaluation-error/, label);
+      // A schema miss dies in the bridge as a tool-execution block. A conflicting
+      // pin is schema-valid, so only the strict client sees it, and a lookup fails
+      // closed on the proposal gate as repair. Either way nothing is forwarded.
+      const verdict = label === "conflicting pin" ? "repair" : "block";
+      assert.equal(body.result.verdict, verdict, label);
+      if (label === "conflicting pin") assert.equal(body.result.gate_context, "proposal", label);
+      assert.equal(hits.length, before, label);
+    }
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+  }
 });

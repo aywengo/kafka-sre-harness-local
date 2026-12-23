@@ -68,7 +68,9 @@ class Parser {
 
   parseObject(depth) {
     this.i += 1;
-    const object = {};
+    // A null prototype so a "__proto__" key cannot be dropped or applied as
+    // the object's prototype before schema validation rejects it.
+    const object = Object.create(null);
     const seen = new Set();
     this.skip();
     if (this.text[this.i] === "}") {
@@ -79,6 +81,7 @@ class Parser {
       this.skip();
       if (this.text[this.i] !== "\"") throw new SyntaxError("malformed JSON");
       const key = this.parseString();
+      if (key === "__proto__") throw new SyntaxError("forbidden key");
       if (seen.has(key)) throw new SyntaxError("duplicate key");
       seen.add(key);
       this.skip();

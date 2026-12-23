@@ -16,7 +16,7 @@ export const VERIFIER_COMMIT = "9e03b0069d5fb3f791147c8a3d3d2d2713949e93";
 
 import { callWithClassifiedRetry, classifyFailure, classifyThrown, FAILURE_CLASS } from "./failure-classifier.mjs";
 import { ONTOLOGY_PIN, isOntologyLine } from "./ontology-pin.mjs";
-import { canonicalArgumentError } from "./verifier-input.mjs";
+import { canonicalArgumentError, decodeStrictJson } from "./verifier-input.mjs";
 
 export const DEFAULT_VERIFIER_URL = "http://127.0.0.1:8765";
 export const DEFAULT_TIMEOUT_MS = 3000;
@@ -907,19 +907,20 @@ async function callOnce(tool, args, options) {
       : (statusFailure ?? classifyFailure({ status: response.status, message: `HTTP ${response.status}`, collector: "verifier" }));
     return { envelope: failClosed(tool, gateContext, "malformed"), sent: true, request: body, status: response.status, failure };
   }
-  let parsed;
-  try {
-    parsed = JSON.parse(text);
-  } catch (error) {
+  // The same duplicate-key decoder as MCP ingress. JSON.parse would keep the
+  // last verdict, so a block followed by a pass would look like a pass.
+  const decoded = decodeStrictJson(text);
+  if (!decoded.ok || !plainObject(decoded.value)) {
     const failure = classifyFailure({
       contract: "unparseable-json",
-      message: String(error?.message ?? error),
+      message: decoded.ok ? "not an object" : (decoded.error || "malformed JSON"),
       collector: "verifier",
       status: response.status,
       hint: "tests/verifier.test.mjs",
     });
     return { envelope: failClosed(tool, gateContext, "malformed"), sent: true, request: body, status: response.status, failure };
   }
+  const parsed = decoded.value;
   // A pass is accepted only on HTTP 200. Any other status fails closed, even
   // when the body parses as a pass envelope.
   const service = serviceIdentity(parsed?.ontology);

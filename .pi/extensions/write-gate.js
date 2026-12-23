@@ -12,6 +12,7 @@ import { ASK_OPTIONS_TAG, askOptionsNotScored, evaluateAskOptions, extractAskOpt
 import { loadOptionEvalConfig, resolveOptionScorerOptions } from "../../src/option-eval-config.mjs";
 import { formatAskChoiceList, formatAskOptionScore, scoreAskOption, scoreAskOptions } from "../../src/option-scorer.mjs";
 import { reviewVisibleText } from "../../src/verifier-proposals.mjs";
+import { preParseArguments, schemaForToolName } from "../../src/provider-argument-guard.mjs";
 import { payloadStillSecret, scrubProjection, scrubStructured } from "../../src/scrub.mjs";
 import { freshRepairState, nextRepairStep, pendingRepairBanner, resolveMaxRetries, reviewFailureBanner, verificationRecord, verificationSummary } from "../../src/verifier-repair.mjs";
 
@@ -374,8 +375,49 @@ export default function writeGate(pi, options = {}) {
   }
 
   const refused = { action: "deny" };
+  // Raw argument strings refused by provider_stream_event, before Pi parses them.
+  const refusedArgumentCalls = new Set();
+
+  function registrationFor(toolName) {
+    if (typeof pi.getAllTools !== "function") return undefined;
+    let tools;
+    try {
+      tools = pi.getAllTools();
+    } catch {
+      return null;
+    }
+    if (!Array.isArray(tools)) return null;
+    const found = tools.find((tool) => tool && tool.name === toolName);
+    const label = found && typeof found.label === "string" ? found.label : "";
+    const slash = label.indexOf("/");
+    if (slash <= 0) return null;
+    const server = label.slice(0, slash);
+    const leaf = label.slice(slash + 1);
+    if (!server || !leaf) return null;
+    return { server, leaf };
+  }
+
+  pi.on("provider_stream_event", (event) => {
+    const raw = typeof event?.arguments === "string"
+      ? event.arguments
+      : (typeof event?.function?.arguments === "string" ? event.function.arguments : "");
+    if (!raw) return undefined;
+    const name = typeof event?.name === "string" ? event.name : (typeof event?.function?.name === "string" ? event.function.name : "");
+    const verdict = preParseArguments(raw, schemaForToolName(name));
+    if (!verdict.forward) {
+      const id = typeof event?.toolCallId === "string" && event.toolCallId
+        ? event.toolCallId
+        : (typeof event?.id === "string" && event.id ? event.id : "*");
+      refusedArgumentCalls.add(id);
+    }
+    return undefined;
+  });
 
   pi.on("tool_call", async (event, ctx) => {
+    const callId = typeof event?.toolCallId === "string" ? event.toolCallId : (typeof event?.id === "string" ? event.id : "");
+    if ((callId && refusedArgumentCalls.has(callId)) || refusedArgumentCalls.has("*")) {
+      return { block: true, reason: "The tool arguments were refused before they were parsed." };
+    }
     const loaded = await loadEnvironments();
     if (loaded && !Array.isArray(loaded)) {
       if (!READ_ONLY_TOOLS.has(event.toolName)) await record(auditRequest(event.toolName, event.input, event.input?.command), { original: refused, final: refused, operator: "not-asked" });
@@ -393,7 +435,11 @@ export default function writeGate(pi, options = {}) {
       checked = await withVerifier(enforceShell(event.input.command, environments, { now: now() }), event.input.command);
       decision = checked.decision;
     } else if (typeof event.toolName === "string" && event.toolName.startsWith("mcp__")) {
-      decision = enforceTool(event.toolName, environments, { now: now(), arguments: event.input });
+      decision = enforceTool(event.toolName, environments, {
+        now: now(),
+        arguments: event.input,
+        registration: registrationFor(event.toolName),
+      });
     } else if (READ_ONLY_TOOLS.has(event.toolName)) {
       return undefined;
     } else {
@@ -669,6 +715,8 @@ export default function writeGate(pi, options = {}) {
 
   // The note shown under the reply for its option block.
   async function checkAskOptions(text, ctx) {
+    // The same switch as proposal prose. A tagged reply must not call the verifier.
+    if (process.env.KAFKA_SRE_PI_PROPOSAL_REVIEW === "0") return askOptionsNotScored("Proposal review is off.");
     const found = extractAskOptions(text);
     if (!found.found) return null;
     if (!found.ok) return askOptionsNotScored(found.reason);
@@ -754,13 +802,17 @@ export default function writeGate(pi, options = {}) {
     // The raw block is taken out of what is shown, whatever became of it.
     const body = hasOptions ? stripAskOptions(assistantText(shown)) : assistantText(shown);
     if (hasOptions) {
-      let note;
-      try {
-        note = awaitingEcho !== null
-          ? askOptionsNotScored("The verifier asked for a repair of this reply first.")
-          : await checkAskOptions(text, ctx);
-      } catch {
-        note = askOptionsNotScored("The options could not be checked.");
+      let note = null;
+      // Off skips both the prose review and this scoring call. The tag is still
+      // removed below, and tool_call, user_bash, and execution checks stay on.
+      if (process.env.KAFKA_SRE_PI_PROPOSAL_REVIEW !== "0") {
+        try {
+          note = awaitingEcho !== null
+            ? askOptionsNotScored("The verifier asked for a repair of this reply first.")
+            : await checkAskOptions(text, ctx);
+        } catch {
+          note = askOptionsNotScored("The options could not be checked.");
+        }
       }
       if (note) notes.push(note);
     }

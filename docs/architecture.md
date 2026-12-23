@@ -105,9 +105,9 @@ A non-empty `metadata.continue` means the list was partial, so that part is not 
 
 ## Write gate
 
-`src/policy.mjs` classifies a call: kind `read`, `confirm` or `block`, and an `actionClass` of `read`, `write` or `destructive`. Anything not known to be a read or a write is destructive. `src/environments.mjs` (`decide`) turns that into one answer, the `action`, in this order:
+`src/policy.mjs` classifies a call: kind `read`, `confirm`, `deny` or `block`, and an `actionClass` of `read`, `write` or `destructive`. Anything not known to be a read or a write is destructive. A `deny` from the policy is kept by `decide` even when trust is allow-all. `src/environments.mjs` (`decide`) turns that into one answer, the `action`, in this order:
 
-1. A forbidden call is `block`, at every trust level.
+1. A forbidden call is `block`, at every trust level. A policy `deny` stays `deny`.
 2. A read is `allow`.
 3. A write or destructive call without fresh ownership evidence is `deny` (a hold), at every trust level, and also when no environment is configured.
 4. With fresh evidence, a call that someone else owns is `redirect`. A `--raw` change whose path names no resource has no owner to name, and is `deny`.
@@ -131,7 +131,7 @@ A write is a kubectl verb such as `annotate`, `label`, `patch`, `apply`, `scale`
 
 `block` covers Secrets and `--raw` paths under `/secret` or `/secrets`, `kubectl config`, `--token`, `--password`, `exec`, `debug`, `attach`, `cp`, and shell metacharacters.
 
-MCP reads are tool names, after the `mcp__server__` prefix, that start with `list_`, `get_`, `describe_`, `export_`, `compare_`, or `check_`. A write word in the name (`register`, `delete`, `update`, `add_`, `stop_`, and the others in the policy file) makes it a write or destructive call even if the name also starts with `get_` or `list_`. The named exceptions are `lookup_fact_frames`, `lookup_kb`, and `evaluate_risk` on the server `kafka-sre-verifier`: after the argument scan and a check against the published input shape they are reads, and a bad argument is `block`. On another server they are not on the list.
+MCP reads are tool names, after the `mcp__server__` prefix, that start with `list_`, `get_`, `describe_`, `export_`, `compare_`, or `check_`. A write word in the name (`register`, `delete`, `update`, `add_`, `stop_`, and the others in the policy file) makes it a write or destructive call even if the name also starts with `get_` or `list_`. The verifier is not any `check_` leaf. Its server is `kafka-sre-verifier` (the spelling `kafka_sre_verifier` is the same server) and its eight leaves are exactly `check_action`, `plan_diagnostics`, `check_config`, `check_manifest`, `check_command`, `lookup_fact_frames`, `lookup_kb`, and `evaluate_risk`. The environment file must bind that server on exactly one environment, or a verifier read is denied as absent or ambiguous. A reserved leaf on any other server, a verifier-like impostor, a leaf that contains `__`, or any other leaf on the verifier is `deny`, including under allow-all. `check_compatibility` on `schema_registry` stays a read. `lookup_fact_frames`, `lookup_kb`, and `evaluate_risk` are reads only as those exact leaves on that server: after the argument scan a bad argument is `block`.
 
 ## Pi files
 
@@ -176,6 +176,7 @@ The second layer is the containment. `auto` tries Seatbelt, then docker, then po
 | `src/policy.mjs` | Shared allow / confirm / block rules |
 | `src/verifier.mjs` | Loopback client for the eight verifier tools |
 | `src/verifier-input.mjs` | Strict JSON decoder and schema check for MCP verifier arguments |
+| `src/provider-argument-guard.mjs` | Strict pre-parse check of provider tool-argument JSON before Pi or the local client coerces it |
 | `src/verifier-overlay.mjs` | Stages `runbooks/` and memory skills as the overlay, and builds the launch command |
 | `src/evidence.mjs`, `src/evidence-lookup.mjs` | The Observed, Cited, Hypothesis, and Not checked rules, and the `--cite` lookups |
 | `src/gitops.mjs` | The `propose` command: the decision order, the preview, the one question for a person, and the bundle and local branch it may create. A verified proposal also gets a companion rollback (reversibility judged both ways on the strict YAML trees of both files, the inverse checked with a second `check_manifest`, bound to targets, both hashes and the `--repo` HEAD) and one to three read-only `kafka-sre diagnose` post-checks from the pinned ontology's symptoms, chosen from the resources the change touches in any document order, with a coverage line when they cover only part of it, which are never run here and earns no observed credit |
