@@ -2731,7 +2731,7 @@ test("round 3, B2: one line of outside text keeps what is not a secret, in linea
   assert.equal(oneLine('{"password":"abc","name":"orders"}'), '{"password":[redacted],"name":"orders"}');
   assert.equal(oneLine("https://user:pw@a.example/x, then"), "[link removed] then");
   for (const slow of ["https://".repeat(30_000), "https://a.example/,".repeat(12_000), `password="${"https://a.example/x ".repeat(12_000)}`,
-    "eyJaaaaaaaa-".repeat(20_000), "eyJaaaaaaaa.".repeat(20_000), "glsa_aaaa/".repeat(20_000), "xoxb-".repeat(40_000), 'password="'.repeat(20_000)]) {
+    "eyJaaaaaaaa-".repeat(20_000), "eyJaaaaaaaa.".repeat(20_000), "glsa_aaaa/".repeat(20_000), "xoxb-".repeat(40_000), 'password="'.repeat(20_000), "?token".repeat(40_000), 'wss://"'.repeat(30_000)]) {
     const from = performance.now();
     oneLine(slow);
     assert.equal(performance.now() - from < 1_000, true, slow.slice(0, 30));
@@ -2844,6 +2844,14 @@ test("round 3: the scrubber takes a quoted value first, and finds a JSON Web Tok
   assert.equal(scrubText('--password="foo",--token BOUNDARY'), "--password=[redacted],--token [redacted]");
   assert.equal(scrubText("--password='foo','token': BOUNDARY"), "--password=[redacted],'token': [redacted]");
   assert.equal(scrubText('--password="foo",orders'), "--password=[redacted],orders");
+  // A name of any length, and a link that ends at its own quote.
+  const name = "spring.kafka.properties.ssl.truststore.password";
+  for (const link of ["wss://h/x", "https://hooks.slack.com/x", "--token x"]) {
+    assert.equal(scrubText(`${name}="foo BOUNDARY ${link}" on orders`), `${name}=[redacted] on orders`);
+  }
+  assert.equal(scrubText('url="wss://h/x",token: BOUNDARY'), 'url="[redacted]",token: [redacted]');
+  assert.equal(scrubText('{"url":"wss://h/x","token": 12345}'), '{"url":"[redacted]","token": [redacted]}');
+  assert.equal(scrubText('url="wss://h/x?my_token=" password="foo BOUNDARY"').includes("BOUNDARY"), false);
   // The quote after an empty parameter closes the link. It opens no value.
   assert.equal(scrubText('url="wss://h/x?token=" password="foo BOUNDARY"').includes("BOUNDARY"), false);
   // A key that opens inside the quotes still goes with its lines.
@@ -2869,10 +2877,13 @@ test("conflict 5: a store named through a symbolic link has the same lock", { ti
   await assertConflict(box);
   claim.restore();
   // A writer that uses the link changes the store behind it and leaves the link.
-  const { state } = box.files;
-  box.files.state = step.webhooks;
-  await webhook(box, "grafana", resolvedAt(THIRD_NINE));
-  box.files.state = state;
+  const linked = { ...box, files: { ...box.files, state: step.webhooks } };
+  await webhook(linked, "grafana", resolvedAt(THIRD_NINE));
+  // Through both names at once, one alert is triaged once.
+  const reads = box.reads.length;
+  await Promise.all([linked, box].map((one) => webhook(one, "alertmanager", startAt(NINE))));
+  assert.equal(box.reads.length, reads + 3);
   assert.equal((await fsp.lstat(step.webhooks)).isSymbolicLink(), true);
-  await assertConflict(box, 3);
+  const rows = await box.stored();
+  assert.deepEqual(rows.map((row) => [row.provider, row.conflicting === true]), [["grafana", true], ["grafana", true], ["grafana", true], ["alertmanager", false]]);
 });

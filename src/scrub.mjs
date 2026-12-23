@@ -44,8 +44,9 @@ const WEBHOOK = /https?:\/\/\S{0,200}?(?:hooks\.slack\.com|webhook\.office\.com|
 // xoxb-, xoxp- and the rest, the app-level xapp-, the workflow xwfp-, and the
 // rotating xoxe- and xoxe.xoxb- forms.
 const SLACK_TOKEN = /\b(?:xoxe\.)?(?:xox[a-z]|xapp|xwfp)-[A-Za-z0-9-]+\b/g;
-// The Socket Mode address carries a ticket, so all of it is a secret.
-const SLACK_SOCKET = /\bwss?:\/\/\S+/gi;
+// The Socket Mode address carries a ticket, so all of it is a secret. A quote is
+// not part of an address: it closes the value the address is in.
+const SLACK_SOCKET = /\bwss?:\/\/[^\s"']+/gi;
 // Grafana service account and cloud tokens.
 const GRAFANA_TOKEN = /\bgl(?:sa|c)_[A-Za-z0-9_+/=-]{16,}/g;
 // A JSON Web Token (a Microsoft Graph bearer token is one): three parts with dots,
@@ -108,7 +109,7 @@ const SECRET_PAIR = /([\w.-]{0,32}(?:password|passwd|passphrase|secret|token|api
 // the quotes would take the closing quote with it, and the rest would stay. It
 // leaves the quotes, so the patterns after it see a quoted value as before. After
 // "?" or "&" the name is a parameter of a link, and a quote there closes the link.
-const QUOTED_PAIR = /(?<![\w.?&-])([\w.-]{0,32}(?:password|passwd|passphrase|secret|token|api[_-]?key|private[_-]?key|access[_-]?key|credentials?)(?:[_.-]?(?:key|value))?["']?\s*[:=]\s*)(?:"[^"\n]*"|'[^'\n]*')/gi;
+const QUOTED_PAIR = /(?<![?&][\w.-]{0,32})([\w.-]{0,32}(?:password|passwd|passphrase|secret|token|api[_-]?key|private[_-]?key|access[_-]?key|credentials?)(?:[_.-]?(?:key|value))?["']?\s*[:=]\s*)(?:"[^"\n]*"|'[^'\n]*')/gi;
 const emptied = (pair, name) => `${name}${pair.at(-1)}[redacted]${pair.at(-1)}`;
 const AUTH_HEADER = /\b(authorization["']?\s*[:=]\s*["']?)(?:bearer\s+|basic\s+)?[^\s"',;]+/gi;
 const BEARER = /\b(bearer\s+)[A-Za-z0-9._~+/=-]{8,}/gi;

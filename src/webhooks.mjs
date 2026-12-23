@@ -711,7 +711,7 @@ async function applyAlert(runtime, integration, incoming, truncated) {
 async function lockAlert(runtime, scope, alert) {
   const wait = { timeoutMs: TRIAGE_WAIT_MS };
   try {
-    return await acquireFileLock(`${runtime.stateFile}.${path.basename(reportPath("", scope), ".md")}.lock`, wait);
+    return await acquireFileLock(`${await storeBehind(runtime.stateFile)}.${path.basename(reportPath("", scope), ".md")}.lock`, wait);
   } catch (error) {
     // The receiver still writes its report when the state folder is read-only, so
     // it locks beside the report then. Nobody can record a row in that folder.
