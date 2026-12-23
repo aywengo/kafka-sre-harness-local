@@ -111,7 +111,7 @@ test("withhold: every pair of a short name and a short password is found after B
 });
 
 test("withhold: the check is linear, and a field that is too long is not read", () => {
-  for (const unit of ["https://", "a://b:c", "token ", "password=\"", "\\", "Basic ", "a", "a/", "\\u005c", "xoxb-", " ", "eyJaaaaaaaa.", "-eyJ", "_ey", "_ey.", "-e30", "ICAg", "_eyAg", "//a:b", "-----BEGIN ", "password*", "</a>", "token</a>", "-eyJhIjoxfQ", "-eyJhIjox.", "eyJ.", "basic basic ", "bearer bearer ", "--a", "--a ", "-", "://a:b", "a@", "://a:b@", "sk-", "-----BEGIN A", "[0;", "Basic dTpw", "bearer \"", "\u0301"]) {
+  for (const unit of ["https://", "a://b:c", "token ", "password=\"", "\\", "Basic ", "a", "a/", "\\u005c", "xoxb-", " ", "eyJaaaaaaaa.", "-eyJ", "_ey", "_ey.", "-e30", "ICAg", "_eyAg", "oauthbearer ", "oauthbearer:", "oauthbearer=a", "//a:b", "-----BEGIN ", "password*", "</a>", "token</a>", "-eyJhIjoxfQ", "-eyJhIjox.", "eyJ.", "basic basic ", "bearer bearer ", "--a", "--a ", "-", "://a:b", "a@", "://a:b@", "sk-", "-----BEGIN A", "[0;", "Basic dTpw", "bearer \"", "\u0301"]) {
     const text = `${unit.repeat(Math.floor(MAX_FIELD / unit.length) - 1)}..`;
     const from = performance.now();
     guard.holds(text, /never this/);

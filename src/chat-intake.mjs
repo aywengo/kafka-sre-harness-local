@@ -818,7 +818,7 @@ function refuseSensitiveSettings({ files, given, outbox, config, names, env }) {
 export async function runChatIntakeCommand(call) {
   const { flags, env } = call;
   const names = await namedVariables(path.resolve("config/llm.json"), ...[["config", "chat-intake"], ["webhooks", "webhooks"]]
-    .map(([flag, name]) => (typeof flags[flag] === "string" ? flags[flag] : path.resolve(`config/${name}.json`))));
+    .map(([flag, name]) => (typeof flags[flag] === "string" && flags[flag]) || path.resolve(`config/${name}.json`)));
   const exit = chatExit(secretsOf(names, env));
   try {
     return await runCommand(call, exit, names);
@@ -876,7 +876,7 @@ async function runCommand({ positionals, flags, stdout, env, loadClusters, signa
 
   const files = await resolveFiles(given);
   const outbox = path.resolve(flagValue(flags, "outbox") || "outbox");
-  refuseSensitiveSettings({ files, given, outbox, config, names: known, env });
+  refuseSensitiveSettings({ files, given, outbox, config, names: [...known, ...names, ...foreign], env });
   const listener = await ownFiles(files, given, options.listenerWaitMs ?? 12_000);
   const stop = new AbortController();
   const onSignal = () => stop.abort();
@@ -896,7 +896,7 @@ async function runCommand({ positionals, flags, stdout, env, loadClusters, signa
       files,
       outbox,
       print: stdout,
-      secrets: secretsOf(known, env),
+      secrets: secretsOf([...known, ...names, ...foreign], env),
       ...options,
       held: listener.held,
       signal: stop.signal,

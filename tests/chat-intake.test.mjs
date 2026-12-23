@@ -3744,12 +3744,33 @@ test("round 8: the key of a model that config/llm.json names is withheld as well
   }
 });
 
+test("round 8: empty config flags read the default files, and their credentials are withheld", async (t) => {
+  const here = process.cwd();
+  t.after(() => process.chdir(here));
+  const box = await world(t);
+  process.chdir(box.dir);
+  await mkdir("config", { recursive: true });
+  await fsp.copyFile(box.files.config, "config/chat-intake.json");
+  await fsp.copyFile(box.files.webhooks, "config/webhooks.json");
+  box.files.config = "";
+  box.files.webhooks = "";
+  const run = box.start({}, { ...ENV, PAGERDUTY_READ_KEY: "zqpagerkey42" });
+  await until(() => run.out.includes("Connected to Slack."), () => run.out);
+  await box.post(run, { ...await fixture("unknown-format"), text: "Lag on zqpagerkey42 rises" });
+  await until(async () => (await box.rows()).length === 1, () => run.out);
+  assert.deepEqual((await box.rows()).map((row) => row.preview), [WITHHELD]);
+  await run.end();
+  process.chdir(here);
+});
+
 test("round 8: a line keeps what stands before its colon only when no half of a credential is in it", () => {
   const { line } = chatExit(["zqleft: zqright"]);
   const said = "Text withheld because it may contain a credential.";
   assert.equal(line("cannot be /a/zqleft: zqright.tmp\n"), `${said}\n`);
-  assert.equal(line("at demo: zqleft: zqright\n\n"), `at demo: ${said}\n\n`);
+  assert.equal(line("at demo: zqleft: zqright\n\n"), `${said}\n\n`);
+  assert.equal(line("x zqleft: zqright and zqleft: zqright"), said);
   assert.equal(line("nothing here: fine\n"), "nothing here: fine\n");
+  assert.equal(chatExit(["zqother42"]).line("at demo: zqother42\n"), `at demo: ${said}\n`);
   const from = performance.now();
   assert.equal(line(`password=x${"\n".repeat(100_000)}x`), said);
   assert.equal(performance.now() - from < 1_000, true);

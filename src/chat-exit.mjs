@@ -21,6 +21,7 @@ const REMEMBERED_LENGTH = 2_000;
 export function chatExit(secrets = []) {
   const guard = credentialGuard(secrets);
   const answers = new Map();
+  const cut = secrets.some((secret) => typeof secret === "string" && secret.includes(": "));
 
   function holds(text) {
     if (text === "" || SENTENCES.has(text) || CLOCK.test(text)) return false;
@@ -49,9 +50,9 @@ export function chatExit(secrets = []) {
     const body = text.slice(0, length);
     const end = text.slice(length);
     const colon = body.indexOf(": ");
-    // A configured credential can have a colon in it. Its first half does not stay.
-    const split = guard.knows(body) && !guard.knows(body.slice(colon + 2));
-    const head = colon > 0 && !split ? body.slice(0, colon) : "";
+    // A configured credential can have a colon and a space in it. Then no head stays,
+    // because it could be the first half.
+    const head = colon > 0 && !cut ? body.slice(0, colon) : "";
     return `${head && !holds(head) ? `${head}: ` : ""}${LINE_WITHHELD}${end}`;
   }
 

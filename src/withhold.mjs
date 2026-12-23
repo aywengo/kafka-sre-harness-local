@@ -16,7 +16,7 @@ const MAX_LAYERS = 8;
 
 // What scrubText leaves alone and a field must not show. A name that is followed by
 // anything, also by a sign that ends a value for the scrubber. The name can stand in
-// Markdown, in a tag or in brackets. OAUTHBEARER is a mechanism of Kafka.
+// Markdown, in a tag or in brackets. OAUTHBEARER is read by hasMechanism.
 const NAMED_VALUE = new RegExp(`(?:${SECRET_WORDS}|authorization|(?<!oauth)bearer)(?:["'\`*_~\\]]|</[a-z]{1,16}>)*\\s*[:=]\\s*(?!\\[redacted\\](?:[\\s"',;)}\\]]|$))\\S`, "i");
 // scrubText wants to know where a token begins. Here its prefix is enough, whatever
 // stands before it or after it. Words such as nginxapp-7 hold the letters of a short
@@ -61,6 +61,24 @@ function hasBearer(text) {
     if (CHALLENGE.test(word)) continue;
     const plain = word.replace(/[.,;:!?)\]}"'`]+$/, "");
     if (/[A-Za-z0-9]/.test(plain) && !ORDINARY.has(plain.toLowerCase())) return true;
+  }
+  return false;
+}
+
+// OAUTHBEARER is a mechanism of Kafka, and ordinary words follow it. What stands in
+// quotes, or has a letter and a digit, is a value. A word is read once.
+const MECHANISM = /oauthbearer["'`]?(?:\s*[:=]\s*|\s+)/gi;
+const NEXT_WORD = /\S*/y;
+function hasMechanism(text) {
+  let read = 0;
+  for (const { index, 0: found } of text.matchAll(MECHANISM)) {
+    const start = index + found.length;
+    if (/["'`]/.test(text[start] ?? "") && /\S/.test(text[start + 1] ?? "")) return true;
+    if (start < read) continue;
+    NEXT_WORD.lastIndex = start;
+    const [word] = NEXT_WORD.exec(text);
+    if (/\d/.test(word) && /[a-z]/i.test(word)) return true;
+    read = start + word.length;
   }
   return false;
 }
@@ -208,7 +226,7 @@ export function credentialGuard(credentials = []) {
   const known = [...own];
   const knows = (text) => known.some((value) => text.includes(value));
   const shows = (text, words) => scrubText(text) !== text
-    || NAMED_VALUE.test(text) || TOKEN.test(text) || HOOK.test(text) || holdsFlag(text) || hasBearer(text) || hasBasic(text) || hasUserInfo(text) || NO_SCHEME.test(text) || hasJwt(text)
+    || NAMED_VALUE.test(text) || TOKEN.test(text) || HOOK.test(text) || holdsFlag(text) || hasBearer(text) || hasMechanism(text) || hasBasic(text) || hasUserInfo(text) || NO_SCHEME.test(text) || hasJwt(text)
     || (text.includes("sk-") && [...text.matchAll(SK_KEY)].some(([key]) => /[A-Z0-9]/.test(key)))
     || knows(text)
     || Boolean(words?.test(text));

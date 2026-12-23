@@ -64,6 +64,7 @@ const SHAPES = [
   `${base64(" {\"alg\":\"HS256\"}", "base64url")}.${CLAIMS}.x`, `${base64("\n\t{\"alg\":\"none\"}", "base64url")}.${CLAIMS}.`,
   `*Password*: ${MARK}`, `\`password\`: ${MARK}`, `**token**: ${MARK}`, `<b>Password</b>: ${MARK}`, `user[password]=${MARK}`, `config['password']=${MARK}`,
   `-----BEGIN A-B-----\n${MARK}`, `-----BEGIN -----\n${MARK}`, `//user:${MARK}@db.example`, `hooks.slack.com./services/T0/${MARK}`, `key_wss://a.example/?ticket=${MARK}`,
+  `OAUTHBEARER a7${MARK}`, `sasl OAUTHBEARER "${MARK}"`, `oauthbearer=a7${MARK}`, `{"oauthbearer":"${MARK}"}`,
   // Longer than any number that a check could stop at.
   `redis://u:${MARK}${"a".repeat(1016)}@db`, `redis://${"u".repeat(3_000)}:${MARK}@db`, `postgres://${"u".repeat(300)}:a/${"b".repeat(3_000)}${MARK}@db.example`, `redis://${MARK}${"a".repeat(3_000)}@db`, `redis://:a${"b/".repeat(2_000)}${MARK}@db`,
   `--${"a".repeat(70)}-password ${MARK}`, `--token-${"a".repeat(70)} ${MARK}`, `Bearer ${"a".repeat(3_000)}${MARK}`, `sk-${"a".repeat(600)}1${MARK}`, `https://${"a".repeat(300)}.example/hooks.slack.com/${MARK}`,
