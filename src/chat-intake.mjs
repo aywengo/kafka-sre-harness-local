@@ -99,10 +99,12 @@ export const REASONS = Object.freeze({
 });
 
 const ID_WITHHELD = "(id withheld)";
+// Instead of a time in the list of announced messages: ask for this one once.
+const ONCE = "once";
 
 // The next message id after this one that does not hold a credential. An id is a number,
-// so what is skipped has the same digits in it and would be refused as well. Returns ""
-// when there is none.
+// so what lies between has the same digits in it and would be refused as well. Returns
+// "" when there is none.
 export function idAfter(id, holds) {
   let value = id;
   for (let step = 0; holds(value); step += 1) {
@@ -465,6 +467,13 @@ export function createIntake({
     const waiting = {};
     if (note.ignore) return waiting;
     const row = cursors.channels[channel.key];
+    // Slack can deliver a message again whose id is no longer in any file, after the
+    // credential changed back. The review row still says when it was posted.
+    if (channel.compare(note.id, row.cursor) <= 0 && row.awaiting[note.id] !== ONCE
+      && review.notifications.some((item) => item.messageId === ID_WITHHELD && item.channel === channel.label && item.messageAt === note.at)) {
+      print(`unverified ${channel.label} ${note.id}: this message was not handled, because one of the same second was settled when its id contained the value of a configured credential. Check the channel by hand.\n`);
+      return waiting;
+    }
     const integration = config.integrations.get(note.integrationId);
     const base = { messageId: note.id, messageAt: note.at, index: 0, integrationId: integration?.id ?? "", provider: integration?.provider ?? "", origin: note.origin, preview: integration ? previewOf(note.preview, guard) : "" };
     const { refs, problem } = note.problem ? note : parseNotification(integration.provider, note.texts);
@@ -645,7 +654,7 @@ export function createIntake({
       const note = overdue || channel.compare(id, after) <= 0 ? await channel.one(id) : null;
       if (note) await read(note);
       else if (overdue) {
-        await saveGap(channel, { from: id, to: id, reason: "announced-missing" });
+        if (row.awaiting[id] !== ONCE) await saveGap(channel, { from: id, to: id, reason: "announced-missing" });
         await finish(id, {});
       }
     }
@@ -683,10 +692,19 @@ export function createIntake({
   async function begin(channels) {
     for (const channel of channels) {
       if (cursors.channels[channel.key]) continue;
-      cursors.channels[channel.key] = { cursor: channel.idAt(now()), readAt: now().toISOString(), gaps: [], pending: {}, awaiting: {}, handled: [] };
+      const cursor = channel.idAt(now());
+      refuseEveryId(channel, idAfter(cursor, exit.given));
+      cursors.channels[channel.key] = { cursor, readAt: now().toISOString(), gaps: [], pending: {}, awaiting: {}, handled: [] };
       await saveCursors();
       print(`${channel.label}: first start. Messages from now on are read.\n`);
     }
+  }
+
+  // Until the next safe id every message would be refused. When that is not now, there is
+  // nothing to wait for. A minute is for a clock that is not exact.
+  function refuseEveryId(channel, next) {
+    if (next && channel.compare(next, channel.idAt(new Date(time() + 60_000))) <= 0) return;
+    throw new Error("Every message id of this time contains the value of a configured credential, so chat intake cannot start. Use a longer credential.");
   }
 
   // A row of the review file whose message id may not be written. Nobody needs the id
@@ -698,26 +716,27 @@ export function createIntake({
     while (review.notifications.some((item) => item.id === `withheld-${n}`)) n += 1;
     row.id = `withheld-${n}`;
     row.messageId = ID_WITHHELD;
-    if (exit.given(row.messageAt)) row.messageAt = "";
   }
 
   // An alert that waits, with a credential in what is kept of it. It came in before that
   // credential was configured, or an earlier version let it in. It is settled in memory:
   // nobody is asked about it, and no cluster is read. Returns what to print, or "".
   function settleUnsafe({ key, label }, part, entry) {
-    const { preview, reason, firstSeenAt, nextAt, deadline, ...kept } = entry;
-    if (!exit.given([part, kept])) return "";
+    const inMessage = exit.given([part, entry.messageId]);
+    const { origin, lookupId, occurrenceId, startsAt, hint, reason, firstSeenAt, preview } = entry;
+    if (!inMessage && !exit.given([origin, lookupId, occurrenceId, startsAt, hint])) return "";
     let row = review.notifications.find((item) => (hidden.get(item) ?? item.id) === `${key}/${part}`);
     if (!row) {
       row = { id: `${key}/${part}`, status: "unverified", channel: label, messageId: entry.messageId, messageAt: entry.messageAt, firstSeenAt, provider: entry.provider, integrationId: entry.integrationId, preview };
       review.notifications = [...review.notifications, row].slice(-MAX_REVIEW_ROWS);
     }
-    const inMessage = exit.given([part, entry.messageId, entry.messageAt]);
-    Object.assign(row, { reason: inMessage ? "sensitive-message" : exit.given(entry.origin) ? "sensitive-origin" : "sensitive-id", alert: "", pending: false });
+    // The cluster was read for an alert that then could not be saved.
+    const read = reason === "intake-failed" ? "" : readNote("sensitive-id");
+    Object.assign(row, { reason: inMessage ? "sensitive-message" : exit.given(origin) ? "sensitive-origin" : "sensitive-id", alert: "", pending: false });
     if (inMessage && !hidden.has(row)) hideRow(row);
     refused.add(`${key}/${entry.messageId}`);
     delete cursors.channels[key].pending[part];
-    return `unverified ${label} ${row.messageId}: ${REASONS[row.reason]}${readNote(row.reason)}\n`;
+    return `unverified ${label} ${row.messageId}: ${REASONS[row.reason]}${read}\n`;
   }
 
   // Both files can be older than a credential that is configured now. What has it in a
@@ -728,12 +747,13 @@ export function createIntake({
     let rows = 0;
     let changed = false;
     for (const row of review.notifications.filter(isObject)) {
-      if (exit.given([row.id, row.messageId, row.messageAt])) {
+      if (exit.given([row.id, row.messageId])) {
         hideRow(row);
         // One that still waits is named below.
         if (!row.pending) rows += 1;
         changed = true;
       }
+      if (exit.given([row.alert, row.preview])) changed = true;
       if (exit.given(row.alert)) row.alert = "";
     }
     if (rows > 0) said.push(`review: the message id of ${rows} row(s) was removed, because it contains the value of a configured credential.\n`);
@@ -752,15 +772,18 @@ export function createIntake({
       }
       const before = JSON.stringify([row.cursor, row.gaps, row.handled]);
       row.handled = row.handled.filter((id) => !exit.given(id));
-      row.cursor = idAfter(row.cursor, exit.given);
+      if (exit.given(row.cursor)) {
+        row.cursor = idAfter(row.cursor, exit.given);
+        if (channel) {
+          refuseEveryId(channel, row.cursor);
+          // The cursor stands for a message that was handled, and nobody looked for this one.
+          row.awaiting[row.cursor] = ONCE;
+        }
+      }
       for (const gap of row.gaps.filter(isObject)) for (const end of ["from", "to"]) if (exit.given(gap[end])) gap[end] = idAfter(gap[end], exit.given) || ID_WITHHELD;
       if (JSON.stringify([row.cursor, row.gaps, row.handled]) !== before) {
         said.push(`${label}: message ids that contain the value of a configured credential were removed from the cursor file.\n`);
         changed = true;
-      }
-      // Until then every message would be refused, so there is nothing to wait for.
-      if (channel && (!row.cursor || channel.compare(row.cursor, channel.idAt(new Date(time() + 60_000))) > 0)) {
-        throw new Error("Every message id of this time contains the value of a configured credential, so chat intake cannot start. Use a longer credential.");
       }
       // A channel that is no longer configured, and that nothing safe is left of.
       if (!channel && (row.cursor === "" || exit.given(key))) {

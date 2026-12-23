@@ -14,6 +14,10 @@ const SENTENCES = new Set([WITHHELD, CLUSTER_WITHHELD, KUBECTL_WITHHELD, LINE_WI
 // A time of this machine's clock, or a message id, which is one of Slack's. Digits of a
 // credential can stand in one by chance. A message id is checked when it comes in.
 const CLOCK = /^(?:\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z|\d{10}\.\d{6})$/;
+// The names that intake gives to the fields of its own files. A placeholder such as
+// "pending" can be the value of a credential, and the files must still be read.
+const OWN_FIELDS = new Set(("version channels limits notifications cursor readAt gaps pending awaiting handled from to reason foundAt "
+  + "messageId messageAt index integrationId provider origin botId appId preview lookupId occurrenceId startsAt hint firstSeenAt nextAt deadline id status channel alert").split(" "));
 // The files are written often and hold the same strings each time.
 const REMEMBERED = 50_000;
 const REMEMBERED_LENGTH = 2_000;
@@ -35,9 +39,9 @@ export function chatExit(secrets = []) {
     return answer;
   }
 
-  // Whether any string or any name of a field in a value may hold a credential.
+  // Whether any string in a value may hold a credential.
   const anyIn = (value, test) => (typeof value === "string" ? test(value)
-    : Boolean(value) && typeof value === "object" && Object.entries(value).some(([key, item]) => (!Array.isArray(value) && test(key)) || anyIn(item, test)));
+    : Boolean(value) && typeof value === "object" && Object.values(value).some((item) => anyIn(item, test)));
   const unsafe = (value) => anyIn(value, holds);
   // The same for what came from outside, or was read back from a file. A message id and a
   // time are no exception there.
@@ -58,16 +62,16 @@ export function chatExit(secrets = []) {
     return `${holds(head) || holds(head.slice(0, -2)) ? "" : head}${LINE_WITHHELD}${end}`;
   }
 
-  const mapped = (value, change) => {
+  const mapped = (value, change, names = false) => {
     if (typeof value === "string") return change(value);
-    if (Array.isArray(value)) return value.map((item) => mapped(item, change));
+    if (Array.isArray(value)) return value.map((item) => mapped(item, change, names));
     if (!value || typeof value !== "object") return value;
     const out = {};
     for (const [key, item] of Object.entries(value)) {
       let name = key;
       // No field is lost, also when several of them lose their name.
-      if (holds(key)) for (let n = 1; name === key || Object.hasOwn(value, name) || Object.hasOwn(out, name); n += 1) name = n === 1 ? NAME_WITHHELD : `${NAME_WITHHELD} ${n}`;
-      Object.defineProperty(out, name, { value: mapped(item, change), enumerable: true, configurable: true, writable: true });
+      if (names && !OWN_FIELDS.has(key) && holds(key)) for (let n = 1; name === key || Object.hasOwn(value, name) || Object.hasOwn(out, name); n += 1) name = n === 1 ? NAME_WITHHELD : `${NAME_WITHHELD} ${n}`;
+      Object.defineProperty(out, name, { value: mapped(item, change, names), enumerable: true, configurable: true, writable: true });
     }
     return out;
   };
@@ -78,8 +82,9 @@ export function chatExit(secrets = []) {
     given,
     line,
     // A value for a file of its own. A waiting alert that lost a field here belongs to
-    // no pinned publisher at the next start, and is settled then.
-    file: (value) => mapped(value, (text) => (holds(text) ? WITHHELD : text)),
+    // no pinned publisher at the next start, and is settled then. The name of a field can
+    // come from outside here, or from a file that was read back.
+    file: (value) => mapped(value, (text) => (holds(text) ? WITHHELD : text), true),
     // For a triage: kubectl, a list from it, and the lines of a report or a packet.
     exec: (execImpl) => guardedExec(guard, execImpl),
     triage: { unsafe, list: (list) => cleanList(holds, list), lines: (value) => mapped(value, line) },
