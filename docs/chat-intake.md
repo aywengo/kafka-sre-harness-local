@@ -201,7 +201,7 @@ A process that needs more than one lock takes them in this order:
 2. The lock for one alert, `.state/webhooks.json.<20 hex characters>.lock`. The receiver and the listener keep it during a triage.
 3. The state lock of `runbooks execute`, `.state/runbook-executor.json.lock`.
 4. The loop lock, `.state/loop.lock`. The receiver and the listener never take 3 or 4, and `runbooks execute` never takes 1 or 2. After the command, `execute` takes 3 once more to save the result, while it still has 4. That cannot deadlock, because nobody waits for the loop lock: when it is taken, the run stops.
-5. The store lock, `.state/webhooks.json.lock`. It always comes last. Whoever holds it takes no other lock, reads no cluster and sends no request. A listener also takes `.state/chat-intake.json.lock` and then `.state/chat-review.json.lock`, one after the other, for the moment it creates and first reads each file. A process that was told to use one of them as its store has then written it, and the listener stops, or it finds the file of the listener and stops itself.
+5. The store lock, `.state/webhooks.json.lock`. It always comes last. Whoever holds it takes no other lock, reads no cluster and sends no request. A listener also takes `.state/chat-intake.json.lock` and then `.state/chat-review.json.lock`, one after the other, for the moment it creates and first reads each file. A process that was told to use one of them as its store has then written it, and the listener stops, or it finds the file of the listener and does not write.
 
 If a lock never goes away, remove it by hand:
 
@@ -294,7 +294,7 @@ The start time rule for Alertmanager and Grafana has three parts:
 
 These stay, as in 0.4.0:
 
-- The value of a flag without quotes of its own, or in escaped quotes, goes up to the next space. In JSON on one line that takes the fields after it: `{"cmd":"tool --password abc","pod":"demo-0"}` becomes `{"cmd":"tool --password [redacted]`.
+- The value of a flag goes up to the next space when it has no quotes of its own, or when it is in escaped quotes and holds no space. In JSON on one line that takes the fields after it: `{"cmd":"tool --password abc","pod":"demo-0"}` becomes `{"cmd":"tool --password [redacted]`.
 - The body of a private key that is split over several strings, as in `["-----BEGIN PRIVATE KEY-----","MIIE..."]`.
 - The later lines of a quoted value that goes over several lines.
 - What follows a comma, a semicolon, a quote or a closing bracket in a value without quotes, as `b` in `password=a,b`, and what is joined to a quoted value, as `b` in `password="a"b`. In `--client-key A,client_secret: B` both values are hidden, because each has its own name.

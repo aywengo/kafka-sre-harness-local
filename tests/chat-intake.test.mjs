@@ -3125,7 +3125,7 @@ test("round 4: a listener waits for a process that is writing its cursor or revi
   }
 });
 
-test("round 4: a receiver that cannot write the state folder writes its report, locks beside it and stores no row", { skip: process.getuid?.() === 0 || process.platform === "win32" }, async (t) => {
+test("round 4: a receiver that cannot write the state folder writes its report, locks beside it and stores no row", async (t) => {
   const box = await world(t);
   const folder = path.join(box.dir, "closed");
   await mkdir(folder);
