@@ -276,7 +276,7 @@ Edit `config/clusters.json`. The file is a list of environments. `clusters` is a
       "kafkaConnect": [],
       "schemaRegistryUrl": "",
       "bootstrapServers": ["payments-kafka-bootstrap.kafka.svc:9092"],
-      "mcp": ["schema-registry-prod", "kafka-sre-verifier"]
+      "mcp": ["schema-registry-prod"]
     }
   ]
 }
@@ -286,7 +286,7 @@ Edit `config/clusters.json`. The file is a list of environments. `clusters` is a
 
 `kafkaConnect` is a list of KafkaConnect CR names to also check. Each entry is either a bare string, meaning the KafkaConnect runs in this environment's own `namespace`, or `{ "name": "...", "namespace": "..." }` when the Connect cluster runs in a different namespace from the Kafka cluster, which is common for Strimzi. For each entry, health reads that KafkaConnect resource and its KafkaConnector resources (labeled `strimzi.io/cluster=<name>`) in that entry's namespace, and reports Ready, replica counts, connector state, and failing tasks. Omit `kafkaConnect`, or leave it `[]`, to check Kafka only.
 
-Leave `schemaRegistryUrl` empty until you want a `GET /subjects` probe. `bootstrapServers` is how a `kafka-*` admin command is tied to this environment. `mcp` is the Pi MCP server id whose tools use this trust. `kafka-sre-verifier` has to be in that list or a verifier tool is refused with "The verifier server binding is absent." Exactly one environment in the file may list that server. A file that lists it on two environments is refused with "The verifier server binding is ambiguous." The snippets above show the id on each environment. Copy it onto one environment in `config/clusters.json`. The file is gitignored.
+Leave `schemaRegistryUrl` empty until you want a `GET /subjects` probe. `bootstrapServers` is how a `kafka-*` admin command is tied to this environment. `mcp` is the Pi MCP server id whose tools use this trust. `kafka-sre-verifier` has to be in that list or a verifier tool is refused with "The verifier server binding is absent." Exactly one environment in the file may list that server. A file that lists it on two environments is refused with "The verifier server binding is ambiguous." The example lists it on lab only. Copy it onto one environment in `config/clusters.json`. The file is gitignored.
 
 A `kubectl get kafkaconnect` or `kubectl get kafkaconnector` command still goes through the write gate like any other kubectl read: `read-only` and `ask` both allow it, since it's a `get`. Nothing extra to configure there.
 

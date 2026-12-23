@@ -104,20 +104,44 @@ const KEEP_IDS = new Set(["role", "id", "toolCallId", "name"]);
 // A context hook that walks a cycle or a few thousand levels throws, and Pi
 // then replays the original messages. Stop well under the stack limit.
 export const SCRUB_DEPTH_CAP = 32;
-// The key ends in a credential word. A prefix must be separated (user_password,
-// access_token, x-api-key). tokens, secretName and token-expiry do not match.
-const SENSITIVE_KEY = /^(?:[\w.-]{0,64}[_.-])?(?:password|passwd|passphrase|secret|token|api[_-]?key|apikey|private[_-]?key|access[_-]?key|credentials?|authorization|cookie|bearer)(?:[_.-]?(?:key|value))?$/i;
+// Credential words inside a key. CamelCase, snake_case and kebab-case are split
+// into tokens first. A final name, expiry or tokens keeps secretName,
+// token-expiry and the key "tokens" intact.
+const CREDENTIAL_TOKENS = new Set([
+  "password", "passwd", "passphrase", "secret", "token", "cookie",
+  "bearer", "authorization", "credential", "credentials", "apikey",
+]);
+const CREDENTIAL_PAIRS = new Set(["apikey", "privatekey", "accesskey"]);
 
 function replaceCanary(text) {
   return String(text).replace(new RegExp(CANARY.source, "g"), "[redacted]");
 }
 
-function sensitiveKey(key) {
-  return SENSITIVE_KEY.test(key);
+function keyTokens(key) {
+  return String(key)
+    .replace(/([a-z0-9])([A-Z])/g, "$1 $2")
+    .replace(/([A-Z]+)([A-Z][a-z])/g, "$1 $2")
+    .split(/[^A-Za-z0-9]+/)
+    .filter(Boolean)
+    .map((part) => part.toLowerCase());
 }
 
+function sensitiveKey(key) {
+  const tokens = keyTokens(key);
+  if (tokens.length === 0) return false;
+  const last = tokens[tokens.length - 1];
+  if (last === "name" || last === "expiry" || last === "tokens") return false;
+  if (tokens.some((token) => CREDENTIAL_TOKENS.has(token))) return true;
+  for (let i = 0; i < tokens.length - 1; i += 1) {
+    if (CREDENTIAL_PAIRS.has(`${tokens[i]}${tokens[i + 1]}`)) return true;
+  }
+  return false;
+}
+
+// A value that opens like JSON is serialized data, even when the closing
+// bracket never arrived. A failed decode withholds the whole string.
 function looksLikeJson(text) {
-  return (text.startsWith("{") && text.endsWith("}")) || (text.startsWith("[") && text.endsWith("]"));
+  return text.startsWith("{") || text.startsWith("[");
 }
 
 function scrubStringValue(text, depth, seen) {

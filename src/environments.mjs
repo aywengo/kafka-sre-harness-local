@@ -439,10 +439,27 @@ export function enforceArgv(argv, environments, options = {}) {
   });
 }
 
-// options: { now = new Date(), arguments } where arguments is the tool's input.
-// An MCP tool is never redirected: the resource it acts on cannot be read from its name.
+// options: { now = new Date(), arguments, registration } where arguments is the
+// tool's input. An MCP tool is never redirected: the resource it acts on cannot
+// be read from its name. Deny and block are decided before registration, so an
+// impostor stays the policy deny under allow-all. A call that would be allowed
+// still needs a trusted registration record.
 export function enforceTool(toolName, environments, options = {}) {
   const classified = classifyTool(toolName, options.arguments);
+  let server = toolServer(toolName);
+  const recorded = options.registration;
+  if (
+    recorded
+    && typeof recorded === "object"
+    && !Array.isArray(recorded)
+    && canonicalMcpServer(recorded.server)
+    && VERIFIER_LEAVES.has(recorded.leaf)
+  ) {
+    server = CANONICAL_VERIFIER_SERVER;
+  }
+  if (classified.kind === "deny" || classified.kind === "block") {
+    return decide(classified, environments, server ? { mcp: server } : {}, { now: options.now });
+  }
   const registration = mcpRegistrationProblem(toolName, options.registration);
   if (registration) {
     return {
@@ -452,16 +469,6 @@ export function enforceTool(toolName, environments, options = {}) {
       actionClass: classified.actionClass ?? "destructive",
       reason: registration,
     };
-  }
-  let server = toolServer(toolName);
-  const recorded = options.registration;
-  if (
-    recorded
-    && typeof recorded === "object"
-    && canonicalMcpServer(recorded.server)
-    && VERIFIER_LEAVES.has(recorded.leaf)
-  ) {
-    server = CANONICAL_VERIFIER_SERVER;
   }
   return decide(classified, environments, server ? { mcp: server } : {}, {
     now: options.now,

@@ -14,7 +14,7 @@ import { summarizeWithRepair } from "../src/llm.mjs";
 import { canRetry, isRetryableCheck, looksOpaque, repairFeedback } from "../src/verifier-repair.mjs";
 import { applyVerifierToReport,proposalsAreQuarantined, reviewVisibleText } from "../src/verifier-proposals.mjs";
 import { ONTOLOGY_PIN, isOntologyLine } from "../src/ontology-pin.mjs";
-import { VERIFIER_COMMIT, VERIFIER_TOOLS, callVerifier, failClosed, formatVerifierReason, holdsCredential, passEnvelope, permitsExecution, pinProblem, relativeSourcePath, serviceIdentity, settleReply } from "../src/verifier.mjs";
+import { VERIFIER_COMMIT, VERIFIER_TOOLS, callVerifier, envelopeProblem, failClosed, formatVerifierReason, holdsCredential, passEnvelope, permitsExecution, pinProblem, relativeSourcePath, serviceIdentity, settleReply } from "../src/verifier.mjs";
 import { classifyTool } from "../src/policy.mjs";
 import { lookupDetails, lookupRecord, riskEnvelope, startFixture } from "./verifier-fixture.mjs";
 
@@ -1520,8 +1520,15 @@ test("the pinned verifier checks command, manifest_yaml, and scope plus config",
 });
 
 test("a verifier response with a duplicate verdict fails closed", async () => {
-  const duplicated = '{"api_version":"1","result":{"verdict":"block","verdict":"pass","deterministic_verdict":"block","claim_status":"unverified","violations":[]},"grants_write_authority":false}';
-  assert.equal(JSON.parse(duplicated).result.verdict, "pass");
+  const envelope = passEnvelope("check_command", "tool-execution");
+  const serial = JSON.stringify(envelope);
+  const pair = '"deterministic_verdict":"pass","verdict":"pass"';
+  assert.equal(serial.includes(pair), true);
+  const duplicated = serial.replace(pair, '"deterministic_verdict":"pass","verdict":"block","verdict":"pass"');
+  const parsed = JSON.parse(duplicated);
+  assert.equal(parsed.result.verdict, "pass");
+  assert.equal(parsed.result.deterministic_verdict, "pass");
+  assert.equal(envelopeProblem("check_command", "tool-execution", parsed, { command: ARGV }), null);
   const fetchImpl = async () => new Response(duplicated, { status: 200, headers: { "content-type": "application/json" } });
   const reply = await callVerifier("check_command", { command: ARGV, gate_context: "tool-execution" }, { baseUrl: "http://127.0.0.1:8765", timeoutMs: 1000, fetchImpl });
   assert.equal(reply.sent, true);

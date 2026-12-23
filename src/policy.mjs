@@ -1634,14 +1634,13 @@ function verifierRelatedName(toolName) {
   return reservedVerifierLeaf(leaf);
 }
 
-// registration undefined means the tool name is the original spelling.
-// null means the host listed tools but this call has no original server and
-// leaf. A verifier-looking call then cannot be checked and is denied. Any
-// other server, including schema_registry, is left to the tool name.
+// A verifier-related name needs an explicit trusted record: the original server
+// literal and an allowlisted leaf. Missing proof, including when the host has
+// no getAllTools, is deny. schema_registry and any other unrelated name are
+// left to the tool name.
 export function mcpRegistrationProblem(toolName, registration) {
-  if (registration === undefined) return "";
   if (!verifierRelatedName(toolName)) return "";
-  if (registration === null || typeof registration !== "object") {
+  if (registration === undefined || registration === null || typeof registration !== "object" || Array.isArray(registration)) {
     return "The verifier registration cannot be verified.";
   }
   const server = registration.server;

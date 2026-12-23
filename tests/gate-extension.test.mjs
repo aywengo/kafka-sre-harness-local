@@ -2,9 +2,11 @@ import assert from "node:assert/strict";
 import { mkdtemp, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 import test from "node:test";
 import "./option-eval-fixture.mjs";
-import writeGate from "../.pi/extensions/write-gate.js";
+import writeGate, { VERIFIER_TOOL_DESCRIPTIONS } from "../.pi/extensions/write-gate.js";
+import { schemaForToolName } from "../src/provider-argument-guard.mjs";
 
 // The clock is injected, so the evidence below (dated the day before) never goes stale.
 const NOW = new Date("2026-12-02T00:00:00Z");
@@ -451,54 +453,240 @@ test("KAFKA_SRE_PI_PROPOSAL_REVIEW=0 sends no ASK_OPTIONS verifier request, and 
   }
 });
 
-test("original MCP registration and raw arguments are refused before a tool call proceeds", async () => {
+const SOURCE_INFO = { path: "builtin:mcp", source: "builtin", scope: "temporary", origin: "top-level" };
+
+function piTool(leaf, { alias = "kafka-sre-verifier", parameters, description, label } = {}) {
+  const normalized = alias.replace(/-/g, "_");
+  const tool = {
+    name: `mcp__${normalized}__${leaf}`,
+    description: description ?? VERIFIER_TOOL_DESCRIPTIONS[leaf],
+    parameters: parameters ?? structuredClone(schemaForToolName(leaf)),
+    promptGuidelines: [],
+    exposure: "direct",
+    namespace: { name: `mcp__${normalized}`, aliases: [alias] },
+    sourceInfo: { ...SOURCE_INFO },
+  };
+  if (label !== undefined) tool.label = label;
+  return tool;
+}
+
+function openAi(calls) {
+  return {
+    type: "provider_stream_event",
+    provider: "ollama",
+    api: "openai-completions",
+    model: "qwen",
+    data: { choices: [{ delta: { tool_calls: calls } }] },
+  };
+}
+
+function anthropicStart(index, id, name) {
+  return {
+    type: "provider_stream_event",
+    provider: "anthropic",
+    api: "anthropic-messages",
+    model: "claude",
+    data: { type: "content_block_start", index, content_block: { type: "tool_use", id, name } },
+  };
+}
+
+function anthropicDelta(index, partial) {
+  return {
+    type: "provider_stream_event",
+    provider: "anthropic",
+    api: "anthropic-messages",
+    model: "claude",
+    data: { type: "content_block_delta", index, delta: { type: "input_json_delta", partial_json: partial } },
+  };
+}
+
+test("Pi 1.7.0 getAllTools shape and provider_stream_event data gate verifier calls", async () => {
   const previousConfig = process.env.KAFKA_SRE_CONFIG;
+  const lookupName = "mcp__kafka_sre_verifier__lookup_kb";
+  const commandName = "mcp__kafka_sre_verifier__check_command";
+  const configName = "mcp__kafka_sre_verifier__check_config";
+  const lookupArgs = { api_version: "1", query: "lag" };
+  const commandArgs = { api_version: "1", command: "kubectl get pods" };
+  const lookupRaw = JSON.stringify(lookupArgs);
+  const commandRaw = JSON.stringify(commandArgs);
+  const quiet = { reviewText: async () => null };
   try {
     process.env.KAFKA_SRE_CONFIG = "/tmp/kafka-sre-missing-environments.json";
-    const mixed = load({
-      tools: [{ name: "mcp__kafka_sre_verifier__check_command", label: "kafka-sre_verifier/check_command" }],
-    });
-    const impostor = await mixed.tool_call({ toolName: "mcp__kafka_sre_verifier__check_command", input: {} }, { hasUI: false });
-    assert.equal(impostor.block, true);
-    assert.match(impostor.reason, /canonical server/);
+
+    const absent = load(quiet);
+    absent.provider_stream_event(openAi([{ index: 0, id: "call-miss", function: { name: lookupName, arguments: lookupRaw } }]));
+    const missing = await absent.tool_call({ toolName: lookupName, toolCallId: "call-miss", input: lookupArgs }, { hasUI: false });
+    assert.equal(missing.block, true);
+    assert.match(missing.reason, /cannot be verified/);
+
+    const mixed = load({ ...quiet, tools: [piTool("lookup_kb", { alias: "kafka-sre_verifier" })] });
+    mixed.provider_stream_event(openAi([{ index: 0, id: "call-mix", function: { name: lookupName, arguments: lookupRaw } }]));
+    const mix = await mixed.tool_call({ toolName: lookupName, toolCallId: "call-mix", input: lookupArgs }, { hasUI: false });
+    assert.equal(mix.block, true);
+    assert.match(mix.reason, /canonical server/);
+
+    const hyphenParameters = structuredClone(schemaForToolName("check_command"));
+    hyphenParameters.title = "check-command input";
     const hyphen = load({
-      tools: [{ name: "mcp__kafka_sre_verifier__check_command", label: "kafka-sre-verifier/check-command" }],
+      ...quiet,
+      tools: [piTool("check_command", {
+        parameters: hyphenParameters,
+        description: "MCP tool check-command from server kafka-sre-verifier",
+      })],
     });
-    const leaf = await hyphen.tool_call({ toolName: "mcp__kafka_sre_verifier__check_command", input: {} }, { hasUI: false });
+    hyphen.provider_stream_event(openAi([{ index: 0, id: "call-hyphen", function: { name: commandName, arguments: commandRaw } }]));
+    const leaf = await hyphen.tool_call({ toolName: commandName, toolCallId: "call-hyphen", input: commandArgs }, { hasUI: false });
     assert.equal(leaf.block, true);
-    const missing = load({ tools: [{ name: "mcp__kafka_sre_verifier__check_command" }] });
-    const unverified = await missing.tool_call({ toolName: "mcp__kafka_sre_verifier__check_command", input: {} }, { hasUI: false });
-    assert.equal(unverified.block, true);
-    assert.match(unverified.reason, /cannot be verified/);
-    const registry = load({ tools: [{ name: "mcp__schema_registry__check_compatibility" }] });
+    assert.match(leaf.reason, /cannot be verified/);
+
+    const registry = load({ ...quiet, tools: [{ name: "mcp__schema_registry__check_compatibility" }] });
     assert.equal(await registry.tool_call({ toolName: "mcp__schema_registry__check_compatibility", input: {} }, { hasUI: false }), undefined);
 
-    const raw = load();
-    raw.provider_stream_event({
-      toolCallId: "call-raw",
-      name: "mcp__kafka-sre-verifier__lookup_kb",
-      arguments: '{"query":"lag","limit":"5"}',
-    });
-    const coerced = await raw.tool_call({
-      toolName: "mcp__kafka-sre-verifier__lookup_kb",
-      toolCallId: "call-raw",
-      input: { query: "lag", limit: 5 },
+    const valid = load({ ...quiet, tools: [piTool("lookup_kb"), piTool("check_command"), piTool("check_config")] });
+    valid.provider_stream_event(openAi([{ index: 0, id: "call-kb", function: { name: lookupName, arguments: lookupRaw.slice(0, 12) } }]));
+    valid.provider_stream_event(openAi([{ index: 1, id: "call-cmd", function: { name: commandName, arguments: commandRaw.slice(0, 18) } }]));
+    valid.provider_stream_event(openAi([{ index: 0, function: { arguments: lookupRaw.slice(12) } }]));
+    valid.provider_stream_event(openAi([{ index: 1, function: { arguments: commandRaw.slice(18) } }]));
+    await valid.message_end({ message: { role: "assistant", content: [] } });
+    assert.equal(await valid.tool_call({ toolName: lookupName, toolCallId: "call-kb", input: lookupArgs }, { hasUI: false }), undefined);
+    assert.equal(await valid.tool_call({ toolName: commandName, toolCallId: "call-cmd", input: commandArgs }, { hasUI: false }), undefined);
+
+    const anthropic = load({ ...quiet, tools: [piTool("lookup_kb")] });
+    anthropic.provider_stream_event(anthropicStart(0, "toolu_1", lookupName));
+    anthropic.provider_stream_event(anthropicDelta(0, lookupRaw.slice(0, 10)));
+    anthropic.provider_stream_event(anthropicDelta(0, lookupRaw.slice(10)));
+    assert.equal(await anthropic.tool_call({ toolName: lookupName, toolCallId: "toolu_1", input: lookupArgs }, { hasUI: false }), undefined);
+
+    const bad = load({ ...quiet, tools: [piTool("check_config"), piTool("lookup_kb")] });
+    bad.provider_stream_event(openAi([{ index: 0, id: "call-dup", function: { name: configName, arguments: '{"scope":"topic","\\u0073cope":"broker"}' } }]));
+    const duplicate = await bad.tool_call({ toolName: configName, toolCallId: "call-dup", input: { scope: "topic" } }, { hasUI: false });
+    assert.equal(duplicate.block, true);
+    assert.match(duplicate.reason, /refused before they were parsed/);
+    bad.provider_stream_event(openAi([{ index: 1, id: "call-nested", function: { name: configName, arguments: '{"config":{"a":1,"a":2}}' } }]));
+    const nested = await bad.tool_call({ toolName: configName, toolCallId: "call-nested", input: { config: { a: 1 } } }, { hasUI: false });
+    assert.equal(nested.block, true);
+    bad.provider_stream_event(openAi([{ index: 2, id: "call-limit", function: { name: lookupName, arguments: '{"api_version":"1","query":"lag","limit":"5"}' } }]));
+    const coerced = await bad.tool_call({
+      toolName: lookupName,
+      toolCallId: "call-limit",
+      input: { api_version: "1", query: "lag", limit: 5 },
     }, { hasUI: false });
     assert.equal(coerced.block, true);
-    assert.match(coerced.reason, /refused before they were parsed/);
-    raw.provider_stream_event({
-      toolCallId: "call-dup",
-      name: "mcp__kafka-sre-verifier__check_config",
-      arguments: '{"scope":"topic","\\u0073cope":"broker"}',
-    });
-    const duplicate = await raw.tool_call({
-      toolName: "mcp__kafka-sre-verifier__check_config",
-      toolCallId: "call-dup",
-      input: { scope: "topic" },
-    }, { hasUI: false });
-    assert.equal(duplicate.block, true);
+
+    const quietGate = load({ ...quiet, tools: [piTool("lookup_kb")] });
+    const noStream = await quietGate.tool_call({ toolName: lookupName, toolCallId: "call-none", input: lookupArgs }, { hasUI: false });
+    assert.equal(noStream.block, true);
+    assert.match(noStream.reason, /refused before they were parsed/);
+    quietGate.provider_stream_event(openAi([{ index: 0, id: "call-ok", function: { name: lookupName, arguments: lookupRaw } }]));
+    assert.equal(await quietGate.tool_call({ toolName: lookupName, toolCallId: "call-ok", input: lookupArgs }, { hasUI: false }), undefined);
+
+    const poison = load({ ...quiet, tools: [piTool("lookup_kb")] });
+    poison.provider_stream_event(openAi([{ index: 0, function: { name: lookupName, arguments: '{"query":"lag","limit":"5"}' } }]));
+    const idless = await poison.tool_call({ toolName: lookupName, toolCallId: "call-later-verifier", input: lookupArgs }, { hasUI: false });
+    assert.equal(idless.block, true);
+    assert.equal(await poison.tool_call({ toolName: "bash", toolCallId: "call-pods", input: { command: "kubectl get pods" } }, { hasUI: false }), undefined);
+    poison.provider_stream_event(openAi([{ index: 3, id: "call-fresh", function: { name: lookupName, arguments: lookupRaw } }]));
+    assert.equal(await poison.tool_call({ toolName: lookupName, toolCallId: "call-fresh", input: lookupArgs }, { hasUI: false }), undefined);
+    poison.turn_end();
+    const cleared = await poison.tool_call({ toolName: lookupName, toolCallId: "call-fresh", input: lookupArgs }, { hasUI: false });
+    assert.equal(cleared.block, true);
   } finally {
     if (previousConfig === undefined) delete process.env.KAFKA_SRE_CONFIG;
     else process.env.KAFKA_SRE_CONFIG = previousConfig;
+  }
+});
+
+test("the example config allows lookup_kb and check_command through the Pi write gate", async () => {
+  const previousConfig = process.env.KAFKA_SRE_CONFIG;
+  const example = path.join(path.dirname(fileURLToPath(import.meta.url)), "..", "config", "clusters.example.json");
+  const lookupName = "mcp__kafka_sre_verifier__lookup_kb";
+  const commandName = "mcp__kafka_sre_verifier__check_command";
+  const lookupArgs = { api_version: "1", query: "lag" };
+  const commandArgs = { api_version: "1", command: "kubectl get pods" };
+  try {
+    process.env.KAFKA_SRE_CONFIG = example;
+    const handlers = load({
+      tools: [piTool("lookup_kb"), piTool("check_command")],
+      reviewText: async () => null,
+    });
+    handlers.provider_stream_event(openAi([{ index: 0, id: "ex-kb", function: { name: lookupName, arguments: JSON.stringify(lookupArgs) } }]));
+    handlers.provider_stream_event(openAi([{ index: 1, id: "ex-cmd", function: { name: commandName, arguments: JSON.stringify(commandArgs) } }]));
+    assert.equal(await handlers.tool_call({ toolName: lookupName, toolCallId: "ex-kb", input: lookupArgs }, { hasUI: false }), undefined);
+    assert.equal(await handlers.tool_call({ toolName: commandName, toolCallId: "ex-cmd", input: commandArgs }, { hasUI: false }), undefined);
+  } finally {
+    if (previousConfig === undefined) delete process.env.KAFKA_SRE_CONFIG;
+    else process.env.KAFKA_SRE_CONFIG = previousConfig;
+  }
+});
+
+test("context and before_provider_request scrub camelCase secrets and withhold incomplete JSON", () => {
+  const handlers = load();
+  const suffix = "SECRET-TAIL";
+  const incomplete = `{"password":"p\\"${suffix}`;
+  const message = {
+    role: "assistant",
+    id: "m-camel",
+    toolCallId: "call-c",
+    toolCall: {
+      id: "call-c",
+      name: "check_config",
+      arguments: {
+        dbPassword: "db-secret",
+        accessToken: "access-secret",
+        clientSecretValue: "client-secret",
+        apiKey: "api-secret",
+        authToken: "auth-secret",
+        privateKey: "private-secret",
+        clientSecret: "client-secret-2",
+        refreshToken: "refresh-secret",
+        sessionCookie: "cookie-secret",
+        secretName: "visible-name",
+        tokens: "not-a-secret",
+      },
+    },
+    tool_calls: [{
+      id: "call-c",
+      type: "function",
+      function: {
+        name: "check_config",
+        arguments: JSON.stringify({
+          dbPassword: "db-secret",
+          accessToken: "access-secret",
+          clientSecretValue: "client-secret",
+          keep: "yes",
+        }),
+      },
+    }],
+    content: [{
+      type: "tool_use",
+      id: "tu-c",
+      name: "check_config",
+      input: { dbPassword: "db-secret", accessToken: "access-secret", clientSecretValue: "client-secret" },
+    }],
+  };
+  const toolResult = { role: "tool", toolCallId: "call-c", content: incomplete };
+  for (const hook of ["context", "before_provider_request"]) {
+    const event = hook === "context" ? { messages: [message, toolResult] } : { payload: { messages: [message, toolResult] } };
+    const scrubbed = handlers[hook](event);
+    const serial = JSON.stringify(scrubbed);
+    for (const secret of ["db-secret", "access-secret", "client-secret", "api-secret", "auth-secret", "private-secret", "client-secret-2", "refresh-secret", "cookie-secret", suffix]) {
+      assert.equal(serial.includes(secret), false, `${hook} ${secret}`);
+    }
+    const projected = scrubbed.messages[0];
+    const args = projected.toolCall.arguments;
+    assert.equal(args.dbPassword, "[redacted]", hook);
+    assert.equal(args.accessToken, "[redacted]", hook);
+    assert.equal(args.clientSecretValue, "[redacted]", hook);
+    assert.equal(args.secretName, "visible-name", hook);
+    assert.equal(args.tokens, "not-a-secret", hook);
+    const parsed = JSON.parse(projected.tool_calls[0].function.arguments);
+    assert.equal(parsed.dbPassword, "[redacted]", hook);
+    assert.equal(parsed.accessToken, "[redacted]", hook);
+    assert.equal(parsed.clientSecretValue, "[redacted]", hook);
+    assert.equal(parsed.keep, "yes", hook);
+    assert.equal(projected.content[0].input.dbPassword, "[redacted]", hook);
+    assert.equal(projected.content[0].input.accessToken, "[redacted]", hook);
+    assert.equal(projected.content[0].input.clientSecretValue, "[redacted]", hook);
+    assert.equal(scrubbed.messages[1].content, "[redacted]", hook);
   }
 });

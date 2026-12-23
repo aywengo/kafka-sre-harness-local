@@ -24,6 +24,11 @@ test("raw duplicate keys, nested duplicates, and string numbers are not forwarde
   assert.equal(ok.forward, true);
   assert.equal(ok.forwarded, 1);
   assert.equal(sent, 1);
+  const pinned = forwardGuardedCalls(['{"api_version":"1","query":"lag","expected_ontology_version":"0.2.0"}'], send, schema);
+  assert.equal(pinned.forward, false);
+  assert.equal(pinned.forwarded, 0);
+  assert.match(pinned.reason, /expected_ontology_version/);
+  assert.equal(sent, 1);
 });
 
 test("a local provider body with raw tool arguments forwards nothing", async () => {
