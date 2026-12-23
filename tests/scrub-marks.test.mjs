@@ -107,8 +107,25 @@ test("round 5, B1: what random texts lose and 0.4.0 keeps has one of the accepte
       }
     }
     // Both kinds of loss are in the set, and most texts with fields still show some.
-    assert.ok(seen["value of a secret name"] > 1_000 && seen["a quote that is not closed on the line"] > 1_000, JSON.stringify(seen));
+    assert.ok(seen["value of a secret name"] > 1_000 && seen["a quote that is not closed on the line"] > 500, JSON.stringify(seen));
     if (fields) assert.ok(shown > count, `${shown}`);
+  }
+});
+
+test("round 5: a quote before a tag end or a separator can close its string, so the next name is read too", () => {
+  assert.equal(scrubText('<ds url="jdbc:h;password="/><ds token="BOUNDARY CC"/> pod=p'), '<ds url="jdbc:h;password=[redacted]/> pod=p');
+  assert.equal(scrubText('url="demo;password="&token="BOUNDARY CC" on p'), 'url="demo;password=[redacted] on p');
+  assert.equal(scrubText("can't read --token '/run/x --password BOUNDARY' on p"), "can't read --token [redacted] on p");
+  // 0.4.0 hides the quote after abc. The next string is still a string.
+  assert.equal(scrubText('-H "x --token abc" "secret=" pod=p'), '-H "x --token [redacted] "secret=" pod=p');
+  assert.equal(scrubText('"a" password=")x BOUNDARY'), '"a" password=[redacted]');
+  // 0.4.0 hides the quote that begins the string, so the one that closes it goes too.
+  assert.equal(scrubText('https://hooks.slack.com/x,"name secret=" pod=p'), "[redacted] secret=[redacted] pod=p");
+  // The check for lost text gives no reason for what is no secret.
+  for (const text of ["tool --max-tokens DIAG1END", "tool --tokens DIAG1END", 'url="demo;password=" pod=DIAG1END']) {
+    const at = text.indexOf("DIAG1END");
+    assert.equal(reasonsToHide(text).some(([from, to]) => from <= at && to > at), false, text);
+    assert.equal(scrubText(text), text);
   }
 });
 

@@ -16,7 +16,7 @@ export function randomTexts(seed, { fields = false } = {}) {
   const marker = () => `MARK${serial += 1}END`;
   const word = (plain) => (fields ? `DIAG${serial += 1}END` : plain);
 
-  const FLAGS = ["--token", "--password", "--client-key", "--kubeconfig", "-token", "--sasl-password", "--data", "--set", "-H"];
+  const FLAGS = ["--token", "--password", "--client-key", "--kubeconfig", "-token", "--sasl-password", "--data", "--set", "-H", "--max-tokens"];
   const NAMES = ["password", "client_secret", "secretKey", "token", "api_key", "ssl.truststore.password", "spring.kafka.properties.ssl.truststore.password", "url", "name", "authorization", "Authorization", "jdbc:demo;password"];
   const LINKS = ["https://h/x", "https://h/x?token=", "https://hooks.slack.com/x", "https://hooks.slack.com/x?a=1&token=", "wss://h/x", "wss://h/x?my_token=", "https://user:pw@h/x"];
   const TAILS = ["", "", "", "password=", ";password=", "secret=", "token: ", "--token", "--password ", " Bearer ", "\\", "[redacted]"];
@@ -86,6 +86,8 @@ export const REVIEW_EXAMPLES = [
 const SECRET = "(?:password|passwd|passphrase|secret|token|api[_-]?key|private[_-]?key|access[_-]?key|credentials?)";
 const FLAG = new RegExp(`(?<![\\w-])--?[\\w.-]*(?:${SECRET}|bearer|authorization|kubeconfig|client-key|client-certificate)[\\w.-]*(?:\\s*=\\s*|\\s+)`, "gi");
 const PAIR = new RegExp(`${SECRET}(?:[_.-]?(?:key|value))?(?:\\\\*["'])?\\s*[:=]\\s*`, "gi");
+// --max-tokens and --tokens name no secret, and --access-key is not a flag that is looked for.
+const NAMES_SECRET = /passw(?:or)?d|passphrase|credential|(?:api|private)[_-]?key|bearer|authorization|kubeconfig|client-(?:key|certificate)|(?:[tT][oO][kK][eE][nN]|[sS][eE][cC][rR][eE][tT])(?![a-z])/;
 const HEADER = /\bauthorization(?:\\*["'])?\s*[:=]\s*(?:(?:bearer|basic)\s+)?/gi;
 
 // Why a text may hide a marker, read from the text alone and not in the way the
@@ -97,6 +99,7 @@ export function reasonsToHide(text, { free = true } = {}) {
   const values = [];
   for (const [names, stop] of free ? [[FLAG, /["'\s]/], [PAIR, /["'\s,;)}\]]/], [HEADER, /["'\s,;]/]] : [[FLAG, /["'\s]/]]) {
     for (const name of text.matchAll(names)) {
+      if (names === FLAG && !NAMES_SECRET.test(name[0])) continue;
       const start = name.index + name[0].length;
       const open = /^(\\{0,8})(["'])/.exec(text.slice(start, start + 9));
       if (!open) {
@@ -114,18 +117,36 @@ export function reasonsToHide(text, { free = true } = {}) {
         const own = open[1].length;
         if (slashes <= own || (slashes - own) % (2 * (own + 1)) === 0) end = at + 1;
       }
-      const before = text.slice(text.lastIndexOf("\n", start) + 1, inner - 1).split(open[2]).length - 1;
-      const mayClose = before % 2 === 1 && /^(?:$|[\s,;)}\]])/.test(text.slice(inner, inner + 1));
+      const line = text.lastIndexOf("\n", start) + 1;
+      const before = text.slice(line, inner - 1).split(open[2]).length - 1;
+      // The string can also begin at the last quote before the name.
+      const begins = new RegExp(`(?:^|[\\s,;:=&()[\\]{}<>])\\\\*${open[2]}[^\\s${open[2]}][^${open[2]}]*$`).test(text.slice(line, inner - 1).replace(/\\+$/, ""));
+      const mayClose = (before % 2 === 1 || begins) && /^(?:$|[\s,;)}\]&|<>]|\/>)/.test(text.slice(inner, inner + 2));
       if (end >= 0) values.push([start, end, "value of a secret name", !mayClose]);
-      else values.push([start, lineEnd(inner), "a quote that is not closed on the line"]);
+      else values.push([start, lineEnd(inner), "a quote that is not closed on the line", false, mayClose && { line, quote: open[2], at: inner - 1 }]);
     }
   }
   // A name inside a closed value says nothing about what follows that value.
   values.sort((a, b) => a[0] - b[0] || Number(Boolean(b[3])) - Number(Boolean(a[3])));
   let closedTo = 0;
-  for (const [from, to, why, closed] of values) {
+  const ended = [];
+  // A quote that may close a string is not closed itself when the quotes before it are
+  // in pairs. A closed value and a quote with a backslash count for nothing here.
+  const pairedBefore = ({ line, quote, at }) => {
+    let count = 0;
+    for (let i = line; i < at; i += 1) {
+      if (text[i] === "\\") i += 1;
+      else if (text[i] === quote && !ended.some(([from, to]) => from <= i && i < to)) count += 1;
+    }
+    return count % 2 === 0;
+  };
+  for (const [from, to, why, closed, doubt] of values) {
+    if (doubt && !pairedBefore(doubt)) continue;
     places.push([from, from < closedTo ? Math.min(to, closedTo) : to, why]);
-    if (closed && from >= closedTo) closedTo = to;
+    if (closed && from >= closedTo) {
+      closedTo = to;
+      ended.push([from, to]);
+    }
   }
   for (const shape of [/https?:\/\/\S*hooks\.slack\.com[^\s"']*/gi, /wss?:\/\/[^\s"']+/gi, /:\/\/[^\s/@:"']+:[^\s/@"']+@/g, /bearer\s+[\w.~+/=-]{8,}/gi, /eyJ[\w-]{8,}\.[\w-]{8,}\.[\w-]{8,}/g]) {
     for (const match of text.matchAll(shape)) places.push([match.index, match.index + match[0].length, "a secret by its shape"]);

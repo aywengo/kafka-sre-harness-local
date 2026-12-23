@@ -21,7 +21,7 @@ import { link, mkdir, readFile, rename, unlink, writeFile } from "node:fs/promis
 import path from "node:path";
 import { confirmAlert, parseBaseUrl, parseNotification } from "./alert-sources.mjs";
 import { canonicalPath } from "./link-path.mjs";
-import { acquireFileLock, FileLockTimeoutError } from "./lock.mjs";
+import { acquireFileLock, FileLockTimeoutError, NotALockError } from "./lock.mjs";
 import { parseSlackIntake, startSlackIntake } from "./slack-intake.mjs";
 import { scrubText } from "./scrub.mjs";
 import { applyConfirmedAlert, knownToChat, loadWebhookConfig, oneLine, withOccurrenceLock } from "./webhooks.mjs";
@@ -421,7 +421,9 @@ export function createIntake({
     let result;
     try {
       result = await applyConfirmedAlert(store, integration, { ...answer.alert, noticeId });
-    } catch {
+    } catch (error) {
+      // A person has to move that file. Nothing else tells which one it is.
+      if (error instanceof NotALockError) print(`${error.message}\n`);
       return failed;
     }
     if (result.action === "rejected") return { reason: result.reason, retry: false };

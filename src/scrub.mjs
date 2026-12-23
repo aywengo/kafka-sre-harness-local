@@ -152,21 +152,35 @@ function seeker(text, source) {
 //   inside    leave the quotes, and mark what is between them
 // A mark comes with the place of the whole value, quotes included, and with whether
 // the value is closed: it has both quotes, and the first one can only open it.
-function markValues(text, names, mark, { unquoted, scheme, inside = false }) {
+// closing gets each quote that closes a string, and how that was seen.
+function markValues(text, names, mark, { unquoted, scheme, inside = false, closing }) {
   const opener = /(\\{0,8})(["'])/y;
   const stop = seeker(text, unquoted);
   const lineEnd = seeker(text, "\\n");
   const closers = new Map();
   const counted = { at: 0, '"': 0, "'": 0 };
+  const last = { '"': -1, "'": -1 };
   // Whether this quote closes a string that the name is the end of, as in
   // url="demo;password=" next: its line has an open quote, and nothing follows it.
+  // A hidden value can take a quote with it, so the count alone would change from one
+  // round to the next. The quote before this one also tells, when it stands where a
+  // string begins.
+  let begins = false;
   const closesString = (at, quote) => {
     for (; counted.at < at; counted.at += 1) {
       const char = text[counted.at];
-      if (char === "\n") counted['"'] = counted["'"] = 0;
-      else if (char === '"' || char === "'") counted[char] += 1;
+      if (char === "\n") {
+        counted['"'] = counted["'"] = 0;
+        last['"'] = last["'"] = -1;
+      } else if (char === '"' || char === "'") {
+        counted[char] += 1;
+        last[char] = counted.at;
+      }
     }
-    return counted[quote] % 2 === 1 && (at + 1 >= text.length || /[\s,;)}\]]/.test(text[at + 1]));
+    const before = last[quote];
+    begins = before >= 0 && /\S/.test(text[before + 1])
+      && /(?:^|[\s,;:=&()[\]{}<>])\\{0,8}$/.test(text.slice(Math.max(0, before - 9), before));
+    return (counted[quote] % 2 === 1 || begins) && (at + 1 >= text.length || /^(?:[\s,;)}\]&|<>]|\/>)/.test(text.slice(at + 1, at + 3)));
   };
   for (const name of text.matchAll(names)) {
     const start = name.index + name[0].length;
@@ -198,7 +212,7 @@ function markValues(text, names, mark, { unquoted, scheme, inside = false }) {
     } else if (opens) {
       const end = lineEnd(inner)?.index ?? text.length;
       if (end > inner) mark(inside ? inner : start, end, start, end);
-    }
+    } else closing.push({ quote, began: last[quote], begins, from: start, to: inner });
   }
 }
 
@@ -247,6 +261,39 @@ function markAs040(text, stages, mark) {
   }
 }
 
+// A hidden value can take a quote with it. A later quote that closes a string would
+// then look like one that opens a value, and the rest of its line would go. So the
+// quotes that stay are counted, and a quote that would be misread is hidden as well.
+function hideOrphans(text, marks, closing) {
+  const seen = { '"': 0, "'": 0 };
+  const last = { '"': -1, "'": -1 };
+  const extra = [];
+  let at = 0;
+  let mark = 0;
+  let hiddenTo = 0;
+  const hidden = (place) => {
+    for (; mark < marks.length && marks[mark][0] <= place; mark += 1) hiddenTo = Math.max(hiddenTo, marks[mark][1]);
+    return place < hiddenTo;
+  };
+  closing.sort((a, b) => a.from - b.from);
+  for (const { quote, began, begins, from, to } of closing) {
+    for (; at < from; at += 1) {
+      if (hidden(at)) continue;
+      const char = text[at];
+      if (char === "\n") seen['"'] = seen["'"] = 0;
+      else if (char === '"' || char === "'") {
+        seen[char] += 1;
+        last[char] = at;
+      }
+    }
+    if (hidden(from) || seen[quote] % 2 === 1 || (begins && last[quote] === began)) continue;
+    extra.push([from, to]);
+    hiddenTo = to;
+  }
+  for (const next of extra) marks.push(next);
+  marks.sort((a, b) => a[0] - b[0]);
+}
+
 function hideOnce(text, free) {
   const marks = [];
   const found = [];
@@ -269,18 +316,20 @@ function hideOnce(text, free) {
   }
   const flagValues = new Set();
   const authValues = new Set();
+  const closing = [];
   // 0.4.0 reads a flag value without quotes up to the next space, and that is marked
   // above. A flag that it did not see ends at a quote too: the string ends there.
   markValues(text, FLAG_NAME, (from, ...rest) => {
     flagValues.add(from);
     mark(from, ...rest);
-  }, { unquoted: "\\\\{0,8}[\"']|\\s" });
+  }, { unquoted: "\\\\{0,8}[\"']|\\s", closing });
+  for (const { from } of closing) flagValues.add(from);
   if (free) {
-    markValues(text, PAIR_NAME, mark, { unquoted: "[\\s\"',;)}\\]]" });
+    markValues(text, PAIR_NAME, mark, { unquoted: "[\\s\"',;)}\\]]", closing });
     markValues(text, AUTH_NAME, (from, to, start, ...rest) => {
       authValues.add(from).add(start);
       mark(from, to, start, ...rest);
-    }, { unquoted: "[\\s\"',;]", scheme: /(?:bearer|basic)\s+/iy, inside: true });
+    }, { unquoted: "[\\s\"',;]", scheme: /(?:bearer|basic)\s+/iy, inside: true, closing });
   }
   // What starts inside a closed value ends with it. Otherwise a flag or a link in the
   // value would take the fields after it. What 0.4.0 hides stays hidden.
@@ -296,6 +345,23 @@ function hideOnce(text, free) {
   }
   if (marks.length === 0) return text;
   marks.sort((a, b) => a[0] - b[0]);
+  // A value that leaves its quotes can lose the second one to another rule. The first
+  // one goes as well, or the next round would take it for a quote that is not closed.
+  if (quoted.size > 0) {
+    const first = [];
+    let [from, to] = marks[0];
+    for (const next of [...marks.slice(1), [Infinity, Infinity]]) {
+      if (next[0] <= to) {
+        if (next[1] > to) to = next[1];
+        continue;
+      }
+      if (to > quoted.get(from)?.to) first.push([quoted.get(from).start, from]);
+      [from, to] = next;
+    }
+    for (const next of first) marks.push(next);
+    marks.sort((a, b) => a[0] - b[0]);
+  }
+  if (closing.length > 0) hideOrphans(text, marks, closing);
   const out = [];
   let read = 0;
   let [from, to] = marks[0];
@@ -305,9 +371,6 @@ function hideOnce(text, free) {
       continue;
     }
     const ends = flagValues.has(from) ? /\s/ : authValues.has(from) ? /[\s"',;]/ : null;
-    // A value that leaves its quotes has lost the second one to another rule. The first
-    // one goes as well, or the next round would take it for a quote that is not closed.
-    if (to > quoted.get(from)?.to) from = Math.max(read, quoted.get(from).start);
     out.push(text.slice(read, from), REDACTED);
     // The value of a flag without quotes ends at a space, and one of an authorization
     // name at a space or a quote. The quotes are hidden now, so a space ends it here.

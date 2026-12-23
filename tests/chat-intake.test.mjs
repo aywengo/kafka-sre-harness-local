@@ -1048,7 +1048,7 @@ test("state lock: a dead holder is replaced, a silent one only when it cannot be
   await assert.rejects(acquireFileLock(file, { timeoutMs: 600, staleMs: 100 }), FileLockTimeoutError);
   await own.release();
   // An empty lock file and a record that was cut off are replaced once they are quiet.
-  for (const cut of ["", "\0\0\0", '{"p', '{"pid":12', '{"pid":12,"host":"x","token":"ab']) {
+  for (const cut of ["", "\0\0\0", '{"p', '{"pid":12', '{"pid":12,"host":"x","started":"y","tok', '{"pid":12,"host":"x"\0\0']) {
     await writeFile(file, cut);
     assert.equal(await withStateLock(file, () => "ran", { timeoutMs: 5_000, staleMs: 100 }), "ran", cut);
   }
@@ -3158,7 +3158,8 @@ test("round 5, B2: a file that is not a lock is never removed as an old one", as
   const dir = await mkdtemp(path.join(tmpdir(), "kafka-sre-lock-"));
   const file = path.join(dir, "state.lock");
   const quick = { timeoutMs: 5_000, staleMs: 50 };
-  for (const data of ['{"version":1,"notifications":[{"preview":"alpha"}]}', '{"version":1,"notif', "[]", "null", "a note", '{"pid":12}', JSON.stringify({ pid: 2 ** 30, host: hostname(), token: "" })]) {
+  for (const data of ['{"version":1,"notifications":[{"preview":"alpha"}]}', '{"version":1,"notif', "[]", "null", "a note", '{"pid":12}', '{"pid":123,"msg":"one"}\n{"pid":123,"msg":"two"}\n', '{"pid":4,"host":"x","token":"abc","notifications":[]}',
+    `${JSON.stringify({ pid: 2 ** 30, host: hostname(), started: "", token: "abc", at: "" })}\nmy notes`, JSON.stringify({ pid: 2 ** 30, host: hostname(), token: "" })]) {
     await writeFile(file, data);
     await assert.rejects(acquireFileLock(file, quick), (error) => error instanceof NotALockError && error.message.includes(file) && /left as it is/.test(error.message), data);
     assert.equal(await readFile(file, "utf8"), data);
@@ -3174,6 +3175,33 @@ test("round 5, B2: a file that is not a lock is never removed as an old one", as
   await mkdir(file);
   await assert.rejects(acquireFileLock(file, quick), NotALockError);
   assert.deepEqual(await readdir(dir), ["state.lock"]);
+  // A lock that cannot be read can be one that is held: it is waited for, and stays.
+  const shut = path.join(dir, "shut.lock");
+  await writeFile(shut, JSON.stringify({ pid: 2 ** 30, host: hostname(), token: "dead" }));
+  const real = fsp.readFile;
+  fsp.readFile = async (name, ...rest) => {
+    if (name === shut) throw Object.assign(new Error("EACCES: permission denied"), { code: "EACCES" });
+    return real(name, ...rest);
+  };
+  syncBuiltinESMExports();
+  try {
+    await assert.rejects(acquireFileLock(shut, { timeoutMs: 400, staleMs: 50 }), FileLockTimeoutError);
+  } finally {
+    fsp.readFile = real;
+    syncBuiltinESMExports();
+  }
+  assert.match(await readFile(shut, "utf8"), /dead/);
+});
+
+test("round 5, B2: a running listener says which file is where a lock belongs, and keeps it", async (t) => {
+  const box = await world(t);
+  const run = await box.connected();
+  const file = `${box.files.state}.lock`;
+  await writeFile(file, "my notes");
+  await box.post(run, "alertmanager-line");
+  assert.match(run.out, /webhooks\.json\.lock is where a lock belongs, but it is not a lock/);
+  assert.equal(await readFile(file, "utf8"), "my notes");
+  assert.equal((await box.rows())[0].reason, "intake-failed");
 });
 
 test("round 5, B2: a listener refuses a cursor or review file with a name that the harness gives to its own files", async (t) => {

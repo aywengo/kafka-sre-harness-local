@@ -193,13 +193,16 @@ async function createLinked(file, body, token) {
 // What a lock file says, or null when a process died while it wrote one: the file is
 // empty, or a record that was cut off. Anything else can be somebody's data, such as a
 // state file whose path looks like the name of a lock, and nobody may remove it.
-const RECORD_START = '{"pid":';
+const RECORD = { pid: 0, host: "", started: "", token: "", at: "" };
 function lockRecord(file, text) {
   try {
     const value = JSON.parse(text);
-    if (Number.isInteger(value?.pid) && typeof value.token === "string" && value.token) return value;
+    if (Number.isInteger(value?.pid) && typeof value.host === "string" && typeof value.token === "string" && value.token
+      && Object.keys(value).every((name) => Object.hasOwn(RECORD, name))) return value;
   } catch {
-    if (/^[\s\0]*$/.test(text) || text.startsWith(RECORD_START) || RECORD_START.startsWith(text)) return null;
+    // A cut-off record is the start of a whole one, once its values are left out.
+    const start = text.replace(/\0+$/, "").replace(/^\{"pid":\d+/, '{"pid":0').replace(/("(?:host|started|token|at)":")[^"\n]+/g, "$1");
+    if (start.trim() === "" || JSON.stringify(RECORD).startsWith(start)) return null;
   }
   throw new NotALockError(file);
 }
@@ -214,8 +217,9 @@ async function inspect(file) {
     text = await readFile(file, "utf8");
   } catch (error) {
     if (error?.code === "ENOENT") return null;
-    // What cannot be read cannot be told from data either.
-    throw new NotALockError(file);
+    if (error?.code === "EISDIR") throw new NotALockError(file);
+    // It can be the lock of another user, or data. Nobody removes it.
+    return { key: "", touched: 0, unreadable: true };
   }
   const holder = lockRecord(file, text);
   const token = holder?.token ?? "";
@@ -225,7 +229,7 @@ async function inspect(file) {
 // A laptop's host name changes with its network, so a live process id counts
 // whatever host the file names.
 function isDead(found, runs, isQuiet) {
-  return !runs && (found.host === hostname() || isQuiet);
+  return !runs && !found.unreadable && (found.host === hostname() || isQuiet);
 }
 
 // Remove a dead holder's file. Whoever creates the claim file, which is named
