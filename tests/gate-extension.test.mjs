@@ -280,3 +280,83 @@ test("the Pi write gate asks before pi's own file tools and any tool it does not
     else process.env.KAFKA_SRE_CONFIG = saved;
   }
 });
+
+test("context and before_provider_request scrub canaries before replay and before the provider", async () => {
+  const handlers = load();
+  const marker = "SYNTHETIC-SECRET-MARKER-abc123";
+  const projected = handlers.context({
+    messages: [{
+      role: "assistant",
+      id: "m1",
+      toolCallId: "call-1",
+      content: [{ type: "text", text: `quoted ${marker}` }],
+      toolCall: {
+        id: "call-1",
+        name: "check_config",
+        arguments: { note: marker, blob: JSON.stringify({ token: marker }) },
+      },
+      error: { message: marker },
+    }],
+  });
+  const message = projected.messages[0];
+  assert.equal(message.role, "assistant");
+  assert.equal(message.id, "m1");
+  assert.equal(message.toolCallId, "call-1");
+  assert.equal(message.toolCall.id, "call-1");
+  assert.equal(message.toolCall.name, "check_config");
+  assert.equal(JSON.stringify(projected).includes(marker), false);
+  assert.equal(JSON.stringify(projected).includes("[redacted]"), true);
+
+  const pem = "-----BEGIN RSA PRIVATE KEY-----\nMIIB\n-----END RSA PRIVATE KEY-----";
+  const scrubbed = handlers.before_provider_request({
+    payload: {
+      messages: [{ role: "user", content: `see ${marker}` }],
+      reasoning: pem,
+      reasoning_content: JSON.stringify({ nested: marker }),
+    },
+  });
+  assert.equal(JSON.stringify(scrubbed).includes(marker), false);
+  assert.equal(JSON.stringify(scrubbed).includes("BEGIN RSA PRIVATE KEY"), false);
+  const blocked = handlers.before_provider_request({ payload: { [marker]: "kept as a key" } });
+  assert.equal(JSON.stringify(blocked).includes(marker), false);
+  assert.deepEqual(blocked, { messages: [] });
+});
+
+test("KAFKA_SRE_PI_PROPOSAL_REVIEW=0 skips proposal review and still blocks execution", async () => {
+  const previousReview = process.env.KAFKA_SRE_PI_PROPOSAL_REVIEW;
+  const previousConfig = process.env.KAFKA_SRE_CONFIG;
+  const fenced = "```\nkubectl delete pod x\n```";
+  const assistant = { role: "assistant", content: [{ type: "text", text: fenced }] };
+  try {
+    process.env.KAFKA_SRE_CONFIG = "/tmp/kafka-sre-missing-environments.json";
+    process.env.KAFKA_SRE_PI_PROPOSAL_REVIEW = "0";
+    let attempts = 0;
+    const off = load({
+      reviewText: async () => { attempts += 1; return null; },
+      verifierFetch: async () => { attempts += 1; throw new Error("fetch"); },
+    });
+    assert.equal(await off.message_end({ message: { role: "user", content: [{ type: "text", text: "new prompt" }] } }), undefined);
+    assert.equal(await off.message_end({ message: assistant }), undefined);
+    assert.equal(attempts, 0);
+    const blocked = await off.tool_call({ toolName: "bash", input: { command: "kubectl delete pod x" } }, { hasUI: false });
+    assert.equal(blocked.block, true);
+    assert.equal(attempts, 0);
+
+    delete process.env.KAFKA_SRE_PI_PROPOSAL_REVIEW;
+    let on = 0;
+    const open = load({ reviewText: async () => { on += 1; return null; } });
+    await open.message_end({ message: assistant });
+    assert.equal(on, 1);
+
+    process.env.KAFKA_SRE_PI_PROPOSAL_REVIEW = "1";
+    let other = 0;
+    const still = load({ reviewText: async () => { other += 1; return null; } });
+    await still.message_end({ message: assistant });
+    assert.equal(other, 1);
+  } finally {
+    if (previousReview === undefined) delete process.env.KAFKA_SRE_PI_PROPOSAL_REVIEW;
+    else process.env.KAFKA_SRE_PI_PROPOSAL_REVIEW = previousReview;
+    if (previousConfig === undefined) delete process.env.KAFKA_SRE_CONFIG;
+    else process.env.KAFKA_SRE_CONFIG = previousConfig;
+  }
+});

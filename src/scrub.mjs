@@ -94,3 +94,66 @@ export function scrubText(text) {
     .replace(BEARER, "$1[redacted]")
     .replace(SECRET_PAIR, "$1[redacted]");
 }
+
+const CANARY = /SYNTHETIC-SECRET-MARKER-[A-Za-z0-9]+/g;
+const PEM_MARK = /-----BEGIN [A-Z0-9 ]{1,40}-----/;
+const KEEP_IDS = new Set(["role", "id", "toolCallId", "name"]);
+
+function scrubStringValue(text, depth) {
+  const scrubbed = scrubText(text).replace(CANARY, "[redacted]");
+  const trimmed = scrubbed.trim();
+  if (depth < 8 && ((trimmed.startsWith("{") && trimmed.endsWith("}")) || (trimmed.startsWith("[") && trimmed.endsWith("]")))) {
+    try {
+      const parsed = JSON.parse(trimmed);
+      if (parsed && typeof parsed === "object") return JSON.stringify(scrubStructured(parsed, depth + 1));
+    } catch {
+      // The string is not JSON. The scrubbed text is the value.
+    }
+  }
+  return scrubbed;
+}
+
+// Walk objects, arrays, strings, and JSON strings. Numbers and booleans stay.
+export function scrubStructured(value, depth = 0) {
+  if (depth > 40) return "[redacted]";
+  if (typeof value === "string") return scrubStringValue(value, depth);
+  if (Array.isArray(value)) return value.map((item) => scrubStructured(item, depth + 1));
+  if (value && typeof value === "object") {
+    const out = {};
+    for (const [key, item] of Object.entries(value)) {
+      out[key] = scrubStructured(item, depth + 1);
+    }
+    return out;
+  }
+  return value;
+}
+
+// A projection for model history. Tool ids and roles stay. A name that itself
+// holds a secret is still scrubbed.
+export function scrubProjection(value, depth = 0) {
+  if (Array.isArray(value)) return value.map((item) => scrubProjection(item, depth + 1));
+  if (value && typeof value === "object") {
+    const out = {};
+    for (const [key, item] of Object.entries(value)) {
+      if (KEEP_IDS.has(key) && (typeof item === "string" || typeof item === "number") && !secretText(item)) {
+        out[key] = item;
+      } else {
+        out[key] = scrubProjection(item, depth + 1);
+      }
+    }
+    return out;
+  }
+  if (typeof value === "string") return scrubStringValue(value, depth);
+  return value;
+}
+
+function secretText(value) {
+  if (typeof value !== "string") return false;
+  return value.includes("SYNTHETIC-SECRET-MARKER-") || PEM_MARK.test(value) || scrubText(value) !== value;
+}
+
+// True when a serialized payload would still send a canary or a PEM header.
+export function payloadStillSecret(value) {
+  const serial = typeof value === "string" ? value : JSON.stringify(value);
+  return /SYNTHETIC-SECRET-MARKER-[A-Za-z0-9]+/.test(serial) || /-----BEGIN [A-Z0-9 ]{1,40}-----/.test(serial);
+}

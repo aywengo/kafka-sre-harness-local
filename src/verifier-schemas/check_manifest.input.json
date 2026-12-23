@@ -1,0 +1,142 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "check_manifest input",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "api_version"
+  ],
+  "oneOf": [
+    {
+      "required": [
+        "manifest"
+      ],
+      "not": {
+        "required": [
+          "manifest_yaml"
+        ]
+      }
+    },
+    {
+      "required": [
+        "manifest_yaml"
+      ],
+      "not": {
+        "required": [
+          "manifest"
+        ]
+      }
+    }
+  ],
+  "properties": {
+    "api_version": {
+      "const": "1"
+    },
+    "gate_context": {
+      "enum": [
+        "tool-execution",
+        "proposal"
+      ],
+      "default": "tool-execution"
+    },
+    "mutation": {
+      "enum": [
+        "gitops-commit",
+        "live"
+      ]
+    },
+    "verb": {
+      "enum": [
+        "get",
+        "list",
+        "watch",
+        "create",
+        "apply",
+        "patch",
+        "edit",
+        "replace",
+        "delete"
+      ]
+    },
+    "context": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "kraft_mode": {
+          "enum": [
+            "kraft",
+            "zookeeper",
+            "both"
+          ]
+        },
+        "strimzi_api_version": {
+          "type": "string",
+          "maxLength": 80,
+          "pattern": "^[A-Za-z0-9./-]{1,80}$(?!\\n)"
+        },
+        "strimzi_api_version_served": {
+          "type": "boolean"
+        },
+        "ownership_observation": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "reconciling_controller": {
+              "type": "string",
+              "maxLength": 253,
+              "pattern": "^[A-Za-z0-9][A-Za-z0-9._/-]{0,252}$(?!\\n)"
+            },
+            "parent_kind": {
+              "type": "string",
+              "maxLength": 253,
+              "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,252}$(?!\\n)"
+            },
+            "parent_api_group": {
+              "type": "string",
+              "maxLength": 253,
+              "pattern": "^([A-Za-z0-9][A-Za-z0-9._-]{0,252})?$(?!\\n)"
+            }
+          }
+        }
+      }
+    },
+    "kafka_version": {
+      "type": "string",
+      "maxLength": 32,
+      "pattern": "^[A-Za-z0-9.+_-]{1,32}$(?!\\n)"
+    },
+    "expected_ontology_version": {
+      "type": "string",
+      "pattern": "^[0-9]+\\.[0-9]+\\.[0-9]+$(?!\\n)"
+    },
+    "expected_bundle_digest": {
+      "type": "string",
+      "pattern": "^sha256:[0-9a-f]{64}$(?!\\n)"
+    },
+    "manifest": {
+      "type": "object",
+      "required": [
+        "apiVersion",
+        "kind"
+      ],
+      "properties": {
+        "apiVersion": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "kind": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        }
+      },
+      "additionalProperties": true
+    },
+    "manifest_yaml": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 200000
+    }
+  }
+}

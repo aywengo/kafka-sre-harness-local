@@ -13,64 +13,26 @@ import { createInterface } from "node:readline";
 import { preconditionLines } from "../src/evidence.mjs";
 import { judgeCallOptions } from "../src/risk-judge.mjs";
 import { runPiTool } from "../src/failure-classifier.mjs";
+import { ONTOLOGY_PIN } from "../src/ontology-pin.mjs";
+import { canonicalArgumentError, decodeStrictJson, validateSchema } from "../src/verifier-input.mjs";
 import {
   VERIFIER_TOOLS,
   callVerifier,
   canonicalJson,
+  failClosed,
   unknownToolEnvelope,
 } from "../src/verifier.mjs";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 
-const PUBLISHED = {
-  check_action: JSON.parse(readFileSync(path.join(root, "src/verifier-schemas/check_action.input.json"), "utf8")),
-  plan_diagnostics: JSON.parse(readFileSync(path.join(root, "src/verifier-schemas/plan_diagnostics.input.json"), "utf8")),
-  lookup_fact_frames: JSON.parse(readFileSync(path.join(root, "src/verifier-schemas/lookup_fact_frames.input.json"), "utf8")),
-  lookup_kb: JSON.parse(readFileSync(path.join(root, "src/verifier-schemas/lookup_kb.input.json"), "utf8")),
-  evaluate_risk: JSON.parse(readFileSync(path.join(root, "src/verifier-schemas/evaluate_risk.input.json"), "utf8")),
-};
+// Closed map of the eight effective input schemas. A missing file throws here,
+// before any tool is published. serverInfo below is this bridge, not the service.
+const VERIFIER_SCHEMAS = Object.fromEntries(VERIFIER_TOOLS.map((name) => {
+  const file = path.join(root, "src/verifier-schemas", `${name}.input.json`);
+  return [name, JSON.parse(readFileSync(file, "utf8"))];
+}));
 
-const SHARED = {
-  api_version: { const: "1" },
-  gate_context: { enum: ["tool-execution", "proposal"] },
-  context: { type: "object" },
-  expected_ontology_version: { type: "string" },
-  expected_bundle_digest: { type: "string" },
-};
-
-function pinnedInput(required, extra) {
-  return {
-    type: "object",
-    additionalProperties: false,
-    required,
-    properties: { ...SHARED, ...extra },
-    description: "Request for the pinned kafka-sre-verifier-mcp. A reply that is not the shared envelope fails closed.",
-  };
-}
-
-const INPUTS = {
-  ...PUBLISHED,
-  check_config: pinnedInput(["api_version", "scope", "config"], {
-    scope: { enum: ["broker", "topic", "producer", "consumer", "connect"] },
-    config: { type: "object" },
-    kafka_version: { type: "string" },
-  }),
-  check_manifest: pinnedInput(["api_version", "manifest_yaml"], {
-    manifest_yaml: { type: "string", minLength: 1 },
-    mutation: { enum: ["gitops-commit", "live"] },
-    verb: { enum: ["get", "list", "watch", "create", "apply", "patch", "edit", "replace", "delete"] },
-    kafka_version: { type: "string" },
-  }),
-  check_command: pinnedInput(["api_version", "command"], {
-    command: {
-      anyOf: [
-        { type: "string", minLength: 1 },
-        { type: "array", minItems: 1, items: { type: "string", minLength: 1 } },
-      ],
-    },
-    tool_version: { type: "string" },
-  }),
-};
+const PIN = { version: ONTOLOGY_PIN.version, bundleDigest: ONTOLOGY_PIN.bundle_digest };
 
 const OUTPUT = {
   type: "object",
@@ -101,7 +63,7 @@ function tools() {
   return VERIFIER_TOOLS.map((name) => ({
     name,
     description: DESCRIPTIONS[name],
-    inputSchema: INPUTS[name],
+    inputSchema: VERIFIER_SCHEMAS[name],
     outputSchema: OUTPUT,
   }));
 }
@@ -141,7 +103,11 @@ async function handle(message) {
       result: {
         protocolVersion: version,
         capabilities: { tools: {} },
-        serverInfo: { name: "kafka-sre-verifier-mcp", version: "0.1.1" },
+        serverInfo: {
+          name: "kafka-sre-verifier-bridge",
+          version: "bridge",
+          title: "Harness stdio bridge metadata. Not the kafka-sre-verifier-mcp service version.",
+        },
       },
     });
     return;
@@ -158,14 +124,18 @@ async function handle(message) {
     const name = params?.name;
     const args = params?.arguments;
     let envelope;
+    const gate = args?.gate_context === "proposal" ? "proposal" : "tool-execution";
     if (typeof name !== "string" || !VERIFIER_TOOLS.includes(name) || (args !== undefined && (typeof args !== "object" || Array.isArray(args)))) {
       envelope = unknownToolEnvelope();
+    } else if (!argumentsAccepted(name, args ?? {})) {
+      envelope = failClosed(name, gate, "malformed");
     } else {
       const callOptions = name === "evaluate_risk" ? await judgeCallOptions(root) : {};
       // callVerifier defaults to retryCap 0: it already classified the call and
       // does not retry it. This wrapper does not try the call again either. A
-      // contract break writes a scrubbed packet.
-      const reply = await runPiTool(name, () => callVerifier(name, args ?? {}, { ...callOptions, emitPacket: false }), {
+      // contract break writes a scrubbed packet. strict refuses a conflicting
+      // pin and does not rewrite legacy aliases.
+      const reply = await runPiTool(name, () => callVerifier(name, args ?? {}, { ...callOptions, emitPacket: false, strict: true }), {
         retryCap: 0,
         delay: async () => {},
         emitPacket: true,
@@ -180,17 +150,28 @@ async function handle(message) {
   send({ jsonrpc: "2.0", id, error: { code: -32601, message: "Method not found" } });
 }
 
+// Pins the caller left out are filled only for the schema check. They are not
+// schema defaults, and a conflicting pin is rejected before that fill.
+function argumentsAccepted(name, args) {
+  if (canonicalArgumentError(args, PIN)) return false;
+  const copy = { ...args };
+  if (!Object.hasOwn(copy, "api_version")) copy.api_version = "1";
+  if (!Object.hasOwn(copy, "expected_ontology_version")) copy.expected_ontology_version = ONTOLOGY_PIN.version;
+  if (!Object.hasOwn(copy, "expected_bundle_digest")) copy.expected_bundle_digest = ONTOLOGY_PIN.bundle_digest;
+  return validateSchema(copy, VERIFIER_SCHEMAS[name]).ok;
+}
+
 const lines = createInterface({ input: process.stdin, terminal: false });
 lines.on("line", (line) => {
   const trimmed = line.trim();
   if (!trimmed) return;
-  let message;
-  try {
-    message = JSON.parse(trimmed);
-  } catch {
-    send({ jsonrpc: "2.0", id: null, error: { code: -32700, message: "Parse error" } });
+  const decoded = decodeStrictJson(trimmed);
+  if (!decoded.ok || decoded.value === null || typeof decoded.value !== "object" || Array.isArray(decoded.value)) {
+    const detail = decoded.ok ? "not an object" : decoded.error;
+    send({ jsonrpc: "2.0", id: null, error: { code: -32700, message: `Parse error: ${detail}` } });
     return;
   }
+  const message = decoded.value;
   handle(message).catch(() => {
     const id = message && typeof message === "object" ? message.id ?? null : null;
     if (id === undefined || id === null) return;

@@ -16,6 +16,7 @@ export const VERIFIER_COMMIT = "9e03b0069d5fb3f791147c8a3d3d2d2713949e93";
 
 import { callWithClassifiedRetry, classifyFailure, classifyThrown, FAILURE_CLASS } from "./failure-classifier.mjs";
 import { ONTOLOGY_PIN, isOntologyLine } from "./ontology-pin.mjs";
+import { canonicalArgumentError } from "./verifier-input.mjs";
 
 export const DEFAULT_VERIFIER_URL = "http://127.0.0.1:8765";
 export const DEFAULT_TIMEOUT_MS = 3000;
@@ -743,25 +744,35 @@ export function resolveJudgeTimeout(options = {}) {
   return DEFAULT_JUDGE_TIMEOUT_MS;
 }
 
-function requestBody(tool, args, gateContext) {
+function requestBody(tool, args, gateContext, options = {}) {
+  // Strict MCP ingress rejects a conflicting pin or a legacy alias before any
+  // rewrite. The legacy adapter still drops a caller-supplied pin and still
+  // rewrites argv, a string manifest, and kind, including the topic default.
+  if (options.strict === true) {
+    const conflict = canonicalArgumentError(args, {
+      version: ONTOLOGY_PIN.version,
+      bundleDigest: ONTOLOGY_PIN.bundle_digest,
+    });
+    if (conflict) return null;
+  }
   const source = args && typeof args === "object" && !Array.isArray(args) ? { ...args } : {};
-  delete source.api_version;
-  delete source.expected_ontology_version;
-  delete source.expected_bundle_digest;
-  // The pinned service names these fields. Older callers used argv, a string
-  // manifest, and kind. Those are rewritten so the body matches the contract.
-  if (tool === "check_command") {
-    if (source.command === undefined && source.argv !== undefined) source.command = source.argv;
-    delete source.argv;
-  }
-  if (tool === "check_manifest" && source.manifest_yaml === undefined && typeof source.manifest === "string") {
-    source.manifest_yaml = source.manifest;
-    delete source.manifest;
-  }
-  if (tool === "check_config") {
-    if (source.scope === undefined && typeof source.kind === "string") source.scope = source.kind;
-    delete source.kind;
-    if (source.scope === undefined) source.scope = "topic";
+  if (options.strict !== true) {
+    delete source.api_version;
+    delete source.expected_ontology_version;
+    delete source.expected_bundle_digest;
+    if (tool === "check_command") {
+      if (source.command === undefined && source.argv !== undefined) source.command = source.argv;
+      delete source.argv;
+    }
+    if (tool === "check_manifest" && source.manifest_yaml === undefined && typeof source.manifest === "string") {
+      source.manifest_yaml = source.manifest;
+      delete source.manifest;
+    }
+    if (tool === "check_config") {
+      if (source.scope === undefined && typeof source.kind === "string") source.scope = source.kind;
+      delete source.kind;
+      if (source.scope === undefined) source.scope = "topic";
+    }
   }
   const body = {
     ...source,
@@ -816,7 +827,8 @@ async function callOnce(tool, args, options) {
   const baseTimeout = resolveTimeout(options);
   const timeout = baseTimeout !== null && tool === EVALUATE_RISK ? baseTimeout + resolveJudgeTimeout(options) : baseTimeout;
   if (!base || timeout === null) return { envelope: failClosed(tool, gateContext, "malformed"), sent: false };
-  const body = requestBody(tool, args, gateContext);
+  const body = requestBody(tool, args, gateContext, options);
+  if (!body) return { envelope: failClosed(tool, gateContext, "malformed"), sent: false };
   const payload = JSON.stringify(body);
   if (Buffer.byteLength(payload) > MAX_BODY_BYTES) return { envelope: failClosed(tool, gateContext, "malformed"), sent: false };
   const fetchImpl = options.fetchImpl ?? globalThis.fetch;

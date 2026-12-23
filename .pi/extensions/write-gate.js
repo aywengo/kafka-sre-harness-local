@@ -12,6 +12,7 @@ import { ASK_OPTIONS_TAG, askOptionsNotScored, evaluateAskOptions, extractAskOpt
 import { loadOptionEvalConfig, resolveOptionScorerOptions } from "../../src/option-eval-config.mjs";
 import { formatAskChoiceList, formatAskOptionScore, scoreAskOption, scoreAskOptions } from "../../src/option-scorer.mjs";
 import { reviewVisibleText } from "../../src/verifier-proposals.mjs";
+import { payloadStillSecret, scrubProjection, scrubStructured } from "../../src/scrub.mjs";
 import { freshRepairState, nextRepairStep, pendingRepairBanner, resolveMaxRetries, reviewFailureBanner, verificationRecord, verificationSummary } from "../../src/verifier-repair.mjs";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../..");
@@ -538,6 +539,9 @@ export default function writeGate(pi, options = {}) {
       }
       return undefined;
     }
+    // Isolated screens set this to 0. Any other value, including unset, still
+    // reviews proposal prose. tool_call and user_bash are not this switch.
+    if (process.env.KAFKA_SRE_PI_PROPOSAL_REVIEW === "0") return undefined;
     if (event?.message?.role !== "assistant") return undefined;
     const text = assistantText(event.message);
     if (!text) return undefined;
@@ -704,6 +708,20 @@ export default function writeGate(pi, options = {}) {
     });
     return offered ? `${card}\n${offered.note}` : card;
   }
+
+  // Replay into the model sees a scrubbed copy. Ids and roles stay on the message.
+  pi.on("context", (event) => ({
+    messages: Array.isArray(event?.messages) ? event.messages.map((message) => scrubProjection(message)) : [],
+  }));
+
+  // Last check on the serialized provider payload, including JSON strings and
+  // reasoning. What still holds a secret is replaced and not transmitted.
+  pi.on("before_provider_request", (event) => {
+    const payload = event && typeof event === "object" && event.payload && typeof event.payload === "object" ? event.payload : event;
+    const scrubbed = scrubStructured(payload);
+    if (payloadStillSecret(scrubbed)) return { messages: [] };
+    return scrubbed;
+  });
 
   pi.on("message_end", async (event, ctx) => {
     const role = event?.message?.role;

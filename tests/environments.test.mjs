@@ -567,3 +567,24 @@ test("a command hidden behind shell flags, env -S, another wrapper or a variable
     assert.ok(action === "deny" || action === "block", `${command}: ${action}`);
   }
 });
+
+test("a verifier read binds to one canonical server and rejects an absent, conflicting, or ambiguous binding", () => {
+  const tool = "mcp__kafka-sre-verifier__lookup_kb";
+  const args = { query: "lag" };
+  const owned = (mcp, name = "e") => ({ name, kubeContext: `ctx-${name}`, trust: "read-only", mcp, ownership: OWNED });
+  const one = listEnvironments({ environments: [owned(["kafka_sre_verifier"])] });
+  assert.equal(one[0].mcp.includes("kafka-sre-verifier"), true);
+  assert.equal(enforceTool(tool, one, { now: NOW, arguments: args }).action, "allow");
+  assert.equal(enforceTool("mcp__kafka_sre_verifier__check_config", one, { now: NOW, arguments: {} }).action, "allow");
+  const absent = listEnvironments({ environments: [owned(["schema-registry"])] });
+  assert.match(enforceTool(tool, absent, { now: NOW, arguments: args }).reason, /absent/);
+  const collision = listEnvironments({ environments: [owned(["kafka-sre-verifier", "kafka_sre_verifier"])] });
+  assert.match(enforceTool(tool, collision, { now: NOW, arguments: args }).reason, /registration collision/);
+  const conflict = listEnvironments({ environments: [owned(["kafka-sre-verifier", "Kafka-SRE-Verifier"])] });
+  assert.match(enforceTool(tool, conflict, { now: NOW, arguments: args }).reason, /conflicts/);
+  const ambiguous = listEnvironments({ environments: [owned(["kafka-sre-verifier"], "a"), owned(["kafka-sre-verifier"], "b")] });
+  assert.match(enforceTool(tool, ambiguous, { now: NOW, arguments: args }).reason, /ambiguous/);
+  assert.equal(enforceTool(tool, null, { now: NOW, arguments: args }).action, "allow");
+  assert.equal(enforceTool(tool, [], { now: NOW, arguments: args }).action, "allow");
+  assert.equal(enforceTool("mcp__schema_registry__list_subjects", absent, { now: NOW }).action, "allow");
+});

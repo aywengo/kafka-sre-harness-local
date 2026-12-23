@@ -633,9 +633,12 @@ test("both lookups are listed with the published input schemas, and an unknown t
     await session.request("initialize", { protocolVersion: "2024-11-05", capabilities: {} });
     const listed = await session.request("tools/list", {});
     assert.deepEqual(listed.result.tools.map((item) => item.name), [...VERIFIER_TOOLS]);
-    for (const name of ["lookup_fact_frames", "lookup_kb"]) {
+    for (const name of VERIFIER_TOOLS) {
       const tool = listed.result.tools.find((item) => item.name === name);
       assert.deepEqual(tool.inputSchema, await publishedSchema(name), name);
+    }
+    for (const name of ["lookup_fact_frames", "lookup_kb"]) {
+      const tool = listed.result.tools.find((item) => item.name === name);
       assert.match(tool.description, /Read-only/, name);
     }
     const called = await session.request("tools/call", { name: "lookup_nothing", arguments: { query: "lag" } });
@@ -671,7 +674,7 @@ test("evaluate_risk is listed with its published input schema and forwarded like
     }
     const request = {
       gate_context: "proposal",
-      deterministic_result: { verdict: "pass", deterministic_verdict: "pass", gate_context: "proposal", violations: [] },
+      deterministic_result: { contract_version: "0.4.0", verdict: "pass", deterministic_verdict: "pass", gate_context: "proposal", violations: [] },
       proposal: { kind: "mutation", summary: "Restart broker 0 after the in-sync replicas recover." },
     };
     const called = await session.request("tools/call", { name: "evaluate_risk", arguments: request });

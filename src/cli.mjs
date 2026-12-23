@@ -1623,7 +1623,8 @@ Real routes stay in config/clusters.json and config/schedules.json.
 
   if (cmd === "dashboard") {
     const host = "127.0.0.1";
-    const port = Number(flags.port || 4173);
+    // An omitted port stays 4173. 0 asks the OS for a free port.
+    const port = flags.port === undefined || flags.port === "" ? 4173 : Number(flags.port);
     const server = await listenDashboard({
       host,
       port,

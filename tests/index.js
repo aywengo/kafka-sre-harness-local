@@ -88,6 +88,8 @@ import "./timeline.test.mjs";
 import "./triage.test.mjs";
 import "./unified-diff.test.mjs";
 import "./verifier.test.mjs";
+import "./verifier-input.test.mjs";
+import "./verifier-schema-parity.test.mjs";
 import "./verifier-indented-commands.test.mjs";
 import "./verifier-outcomes.test.mjs";
 import "./verifier-overlay.test.mjs";
