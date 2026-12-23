@@ -21,7 +21,7 @@ export function randomTexts(seed, { fields = false } = {}) {
   const LINKS = ["https://h/x", "https://h/x?token=", "https://hooks.slack.com/x", "https://hooks.slack.com/x?a=1&token=", "wss://h/x", "wss://h/x?my_token=", "https://user:pw@h/x"];
   const TAILS = ["", "", "", "password=", ";password=", "secret=", "token: ", "--token", "--password ", " Bearer ", "\\", "[redacted]"];
   const QUOTES = ["", "", "\"", "\"", "\"", "'", "'", "\\\"", "\\'", "\\\\\\\""];
-  const GAPS = ["", "", " ", " ", " ", ",", ",", ", ", ";", "; ", "\n", ")", "}", "&", "\\n"];
+  const GAPS = ["", "", " ", " ", " ", ",", ",", ", ", ";", "; ", "\n", ")", "}", "&", "\\n", ":", ": ", ".", ". ", "|", "<", ">", "/>", "]"];
 
   function inner() {
     const parts = [];
@@ -85,7 +85,7 @@ export const REVIEW_EXAMPLES = [
 
 const SECRET = "(?:password|passwd|passphrase|secret|token|api[_-]?key|private[_-]?key|access[_-]?key|credentials?)";
 const FLAG = new RegExp(`(?<![\\w-])--?[\\w.-]*(?:${SECRET}|bearer|authorization|kubeconfig|client-key|client-certificate)[\\w.-]*(?:\\s*=\\s*|\\s+)`, "gi");
-const PAIR = new RegExp(`${SECRET}(?:[_.-]?(?:key|value))?(?:\\\\*["'])?\\s*[:=]\\s*`, "gi");
+const PAIR = new RegExp(`${SECRET}(?:[_.-]?(?:key|value))?(?:=\\\\*["']\\s*:\\s*(?=\\\\*["'])|(?:\\\\*["'])?\\s*[:=]\\s*)`, "gi");
 // --max-tokens and --tokens name no secret, and --access-key is not a flag that is looked for.
 const NAMES_SECRET = /passw(?:or)?d|passphrase|credential|(?:api|private)[_-]?key|bearer|authorization|kubeconfig|client-(?:key|certificate)|(?:[tT][oO][kK][eE][nN]|[sS][eE][cC][rR][eE][tT])(?![a-z])/;
 const HEADER = /\bauthorization(?:\\*["'])?\s*[:=]\s*(?:(?:bearer|basic)\s+)?/gi;
@@ -110,26 +110,33 @@ export function reasonsToHide(text, { free = true } = {}) {
       }
       const inner = start + open[0].length;
       let end = -1;
+      let last = -1;
       for (let at = inner; at < lineEnd(inner) && end < 0; at += 1) {
         if (text[at] !== open[2]) continue;
         let slashes = 0;
         while (text[at - 1 - slashes] === "\\" && at - 1 - slashes >= inner) slashes += 1;
         const own = open[1].length;
-        if (slashes <= own || (slashes - own) % (2 * (own + 1)) === 0) end = at + 1;
+        if (slashes <= own || (slashes - own) % (2 * (own + 1)) === 0) {
+          end = at + 1;
+          last = at - slashes;
+        }
       }
       const line = text.lastIndexOf("\n", start) + 1;
       const before = text.slice(line, inner - 1).split(open[2]).length - 1;
       // The string can also begin at the last quote before the name.
       const begins = new RegExp(`(?:^|[\\s,;:=&()[\\]{}<>])\\\\*${open[2]}[^\\s${open[2]}][^${open[2]}]*$`).test(text.slice(line, inner - 1).replace(/\\+$/, ""));
       const next = text.slice(inner, inner + 2);
-      const mayClose = (before % 2 === 1 && /^(?:$|[\s,;)}\]])/.test(next)) || (begins && /^(?:$|[\s,;)}\]&|<>]|\/>)/.test(next));
-      if (end >= 0) values.push([start, end, "value of a secret name", !mayClose]);
+      const mayClose = (before % 2 === 1 && /^(?:$|[\s,;)}\]])/.test(next)) || (begins && /^(?:$|[\s,;)}\]&|<>:.]|\/>)/.test(next));
+      // Where a string is open before the name, the last quote can open the next value.
+      if (end >= 0) values.push([start, end, "value of a secret name", !mayClose && { to: begins ? last : end, shared: before % 2 === 1 ? last : end }]);
       else values.push([start, lineEnd(inner), "a quote that is not closed on the line", false, mayClose && { line, quote: open[2], at: inner - 1 }]);
     }
   }
   // A name inside a closed value says nothing about what follows that value.
   values.sort((a, b) => a[0] - b[0] || Number(Boolean(b[3])) - Number(Boolean(a[3])));
   let closedTo = 0;
+  let shared = 0;
+  let closedEnd = 0;
   const ended = [];
   // A quote that may close a string is not closed itself when the quotes before it are
   // in pairs. A closed value and a quote with a backslash count for nothing here.
@@ -143,9 +150,12 @@ export function reasonsToHide(text, { free = true } = {}) {
   };
   for (const [from, to, why, closed, doubt] of values) {
     if (doubt && !pairedBefore(doubt)) continue;
-    places.push([from, from < closedTo ? Math.min(to, closedTo) : to, why]);
-    if (closed && from >= closedTo) {
-      closedTo = to;
+    const inside = from < closedTo && !(closed && from >= shared);
+    places.push([from, inside ? Math.min(to, closedEnd) : to, why]);
+    if (closed && !inside) {
+      closedTo = closed.to;
+      shared = closed.shared;
+      closedEnd = to;
       ended.push([from, to]);
     }
   }

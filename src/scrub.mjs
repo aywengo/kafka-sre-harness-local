@@ -122,11 +122,13 @@ const ALWAYS = [
 
 // A name is looked for apart from its value, so a value that is read too far does
 // not swallow the next name. A name inside JSON inside a string has backslashes
-// before its closing quote.
+// before its closing quote. In "password=": "x" the quoted name has the = in it.
 const NAME_END = `(?:\\\\{0,8}["'])?\\s*[:=]\\s*`;
+const KEY_END = `=\\\\{0,8}["']\\s*:\\s*(?=\\\\{0,8}["'])`;
 const FLAG_NAME = new RegExp(`(?<![\\w-])--?[A-Za-z0-9_.-]{0,64}(?:${flagWords}|${fileFlags})[A-Za-z0-9_.-]{0,64}(?:\\s*=\\s*|\\s+)`, "g");
-const PAIR_NAME = new RegExp(`[\\w.-]{0,32}${SECRET_WORDS}${NAME_END}`, "gi");
+const PAIR_NAME = new RegExp(`[\\w.-]{0,32}${SECRET_WORDS}(?:${KEY_END}|${NAME_END})`, "gi");
 const AUTH_NAME = new RegExp(`\\bauthorization${NAME_END}`, "gi");
+const AUTH_KEY = new RegExp(`(?<=["'])authorization${KEY_END}`, "gi");
 const PRIVATE_KEY = /-----BEGIN [A-Z0-9 ]{0,33}PRIVATE KEY-----/g;
 const REDACTED = "[redacted]";
 
@@ -151,7 +153,8 @@ function seeker(text, source) {
 //   scheme    a word before such a value, as in "Bearer VALUE"
 //   inside    leave the quotes, and mark what is between them
 // A mark comes with the place of the whole value, quotes included, and with whether
-// the value is closed: it has both quotes, and the first one can only open it.
+// the value is closed: it has both quotes, and the first one can only open it. A
+// closed value tells up to where another one is inside it.
 // closing gets each quote that closes a string, and how that was seen.
 function markValues(text, names, mark, { unquoted, scheme, inside = false, closing }) {
   const opener = /(\\{0,8})(["'])/y;
@@ -164,7 +167,7 @@ function markValues(text, names, mark, { unquoted, scheme, inside = false, closi
   // url="demo;password=" next: its line has an open quote, and nothing follows it.
   // A hidden value can take a quote with it, so the count alone would change from one
   // round to the next. The quote before this one also tells, when it stands where a
-  // string begins. Before & | < > and /> only that counts: a value can start with them,
+  // string begins. Before & | < > : . and /> only that counts: a value can start with them,
   // and the odd quote can be the one in "can't".
   let begins = false;
   let byCount = false;
@@ -183,7 +186,7 @@ function markValues(text, names, mark, { unquoted, scheme, inside = false, closi
     begins = before >= 0 && /\S/.test(text[before + 1])
       && /(?:^|[\s,;:=&()[\]{}<>])\\{0,8}$/.test(text.slice(Math.max(0, before - 9), before));
     byCount = at + 1 >= text.length || /[\s,;)}\]]/.test(text[at + 1]);
-    return (byCount && counted[quote] % 2 === 1) || (begins && (byCount || /^(?:[&|<>]|\/>)/.test(text.slice(at + 1, at + 3))));
+    return (byCount && counted[quote] % 2 === 1) || (begins && (byCount || /^(?:[&|<>:.]|\/>)/.test(text.slice(at + 1, at + 3))));
   };
   for (const name of text.matchAll(names)) {
     const start = name.index + name[0].length;
@@ -209,9 +212,15 @@ function markValues(text, names, mark, { unquoted, scheme, inside = false, closi
     const inner = start + open[0].length;
     const close = closers.get(key)(inner);
     const opens = !closesString(inner - 1, quote);
-    if (close && close[0] !== "\n") {
+    // A quote that ends a string is not paired with the end of the string around it.
+    const outer = !opens && begins && close?.[0].length <= slashes.length;
+    if (close && close[0] !== "\n" && !outer) {
       const after = close.index + close[0].length;
-      mark(inside ? inner : start, inside ? close.index : after, start, after, opens);
+      // With a string that is open before the name, as in url="demo;password=": token="x",
+      // the last quote can be the first one of the next value. That is not inside. When
+      // only the count of the quotes says so, the next value has to be closed as well.
+      const odd = counted[quote] % 2 === 1;
+      mark(inside ? inner : start, inside ? close.index : after, start, after, !opens ? -1 : begins ? close.index : after, odd ? close.index : after);
     } else if (opens) {
       const end = lineEnd(inner)?.index ?? text.length;
       if (end > inner) mark(inside ? inner : start, end, start, end);
@@ -289,7 +298,9 @@ function hideOrphans(text, marks, closing) {
         last[char] = at;
       }
     }
-    if (hidden(from) || (byCount && seen[quote] % 2 === 1) || (begins && last[quote] === began)) continue;
+    if (hidden(from)) continue;
+    // Next to a hidden text nothing tells any more that the quote ends a string.
+    if (!hidden(to) && ((byCount && seen[quote] % 2 === 1) || (begins && last[quote] === began))) continue;
     extra.push([from, to]);
     hiddenTo = to;
   }
@@ -300,7 +311,7 @@ function hideOrphans(text, marks, closing) {
 function hideOnce(text, free) {
   const marks = [];
   const found = [];
-  const mark = (from, to, start = from, end = to, closed = false) => found.push({ from, to, start, end, closed });
+  const mark = (from, to, start = from, end = to, last = -1, shared = last) => found.push({ from, to, start, end, last, shared });
   markAs040(text, free ? [...ALWAYS_040, ...FREE_TEXT_040] : ALWAYS_040, (from, to) => marks.push([from, to]));
   for (const [pattern, tail = 0] of free ? [...ALWAYS, [BEARER]] : ALWAYS) {
     for (const match of text.matchAll(pattern)) mark(match.index + (match[1]?.length ?? 0), match.index + match[0].length - tail);
@@ -328,6 +339,7 @@ function hideOnce(text, free) {
   }, { unquoted: "\\\\{0,8}[\"']|\\s", closing });
   for (const { from } of closing) flagValues.add(from);
   if (free) {
+    markValues(text, AUTH_KEY, mark, { unquoted: "[\\s\"',;]", closing });
     markValues(text, PAIR_NAME, mark, { unquoted: "[\\s\"',;)}\\]]", closing });
     markValues(text, AUTH_NAME, (from, to, start, ...rest) => {
       authValues.add(from).add(start);
@@ -336,14 +348,14 @@ function hideOnce(text, free) {
   }
   // What starts inside a closed value ends with it. Otherwise a flag or a link in the
   // value would take the fields after it. What 0.4.0 hides stays hidden.
-  found.sort((a, b) => a.start - b.start || b.closed - a.closed);
-  let value = { to: 0, end: 0 };
+  found.sort((a, b) => a.start - b.start || b.last - a.last);
+  let value = { to: 0, last: 0, shared: 0 };
   const quoted = new Map();
   for (const next of found) {
-    const inside = next.start < value.end;
+    const inside = next.start < value.last && !(next.last >= 0 && next.start >= value.shared);
     const to = inside ? Math.min(next.to, value.to) : next.to;
     if (to > next.from) marks.push([next.from, to]);
-    if (!inside && next.closed) value = next;
+    if (!inside && next.last >= 0) value = next;
     if (!inside && next.start < next.from && next.end > next.to) quoted.set(next.from, next);
   }
   if (marks.length === 0) return text;

@@ -2728,6 +2728,30 @@ test("round 3, B2: a value that ends in a link is scrubbed whole in the Markdown
   assert.deepEqual(failed, []);
 });
 
+test("round 6: a second secret in its own quotes is in no report, and the field after it stays", { timeout: 60_000 }, async (t) => {
+  for (const text of [
+    'url="jdbc:demo;password=": password="foo BOUNDARY" pod=p',
+    "url='jdbc:demo;password='. token='foo BOUNDARY' pod=p",
+    `url="jdbc:demo;password=": secret='foo BOUNDARY' pod=p`,
+    '{"m":"url=\\"jdbc:demo;password=\\". password=\\"foo BOUNDARY\\" pod=p"}',
+  ]) {
+    const received = await world(t);
+    assert.equal((await webhook(received, "alertmanager", (raw) => { raw.alerts[0].annotations.summary = text; })).action, "investigated");
+    const chat = await world(t);
+    chat.providers.alertmanager[0].annotations.summary = text;
+    const run = await chat.connected();
+    await chat.post(run, "alertmanager-line");
+    await run.end();
+    for (const box of [received, chat]) {
+      const names = await box.reports();
+      assert.equal(names.length, 1);
+      const markdown = await readFile(path.join(box.files.outbox, "webhooks", names[0]), "utf8");
+      assert.equal(markdown.includes("BOUNDARY"), false, text);
+      assert.match(markdown, /jdbc:demo;password=\S*.* pod=p/, text);
+    }
+  }
+});
+
 test("round 3, B2: one line of outside text keeps what is not a secret, in linear time", () => {
   assert.equal(oneLine('Lag password="foo BAR https://a.example/x" on orders'), "Lag password=[redacted] on orders");
   assert.equal(oneLine("see https://a.example/x?token=abc,def&y=1 and http://b.example now"), "see [link removed] and [link removed] now");
@@ -3226,6 +3250,28 @@ test("round 5, B2: a listener refuses a cursor or review file with a name that t
   }
   assert.deepEqual((await readdir(box.dir)).sort(), before);
   assert.equal(box.slack.calls.length, 0);
+});
+
+test("round 6: a listener lock that cannot be read is not reported as another listener", async (t) => {
+  const box = await world(t);
+  await mkdir(path.dirname(box.files.review), { recursive: true });
+  const lock = path.join(await fsp.realpath(path.dirname(box.files.review)), `${path.basename(box.files.review)}.listener.lock`);
+  await writeFile(lock, "{}");
+  const real = fsp.readFile;
+  fsp.readFile = async (name, ...rest) => {
+    if (name === lock) throw Object.assign(new Error("EACCES: permission denied"), { code: "EACCES" });
+    return real(name, ...rest);
+  };
+  syncBuiltinESMExports();
+  try {
+    const says = await refused(box.start());
+    assert.equal(says.startsWith(`Could not acquire the listener lock of this review file: ${box.files.review}. `) && says.includes(lock), true, says);
+    assert.doesNotMatch(says, /another|already running/i);
+  } finally {
+    fsp.readFile = real;
+    syncBuiltinESMExports();
+  }
+  assert.equal(await readFile(lock, "utf8"), "{}");
 });
 
 test("round 5, B2: a second process does not remove a review file or a store that is where its lock belongs", { timeout: 60_000 }, async (t) => {

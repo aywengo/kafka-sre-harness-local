@@ -731,7 +731,9 @@ async function ownFiles(files, given, timeoutMs) {
         locks.push(await acquireFileLock(`${files[name]}.listener.lock`, { timeoutMs }));
       } catch (error) {
         if (!(error instanceof FileLockTimeoutError)) throw error;
-        throw new Error(`Another chat-intake listen is already running with this ${what} file: ${given[name]}${error.pid ? ` (pid ${error.pid})` : ""}. Give each listener its own --cursors and --review.`);
+        // Without a process id nobody could read who holds the lock, or whether anybody does.
+        if (!error.pid) throw new Error(`Could not acquire the listener lock of this ${what} file: ${given[name]}. The owner of ${files[name]}.listener.lock could not be read.`);
+        throw new Error(`Another chat-intake listen is already running with this ${what} file: ${given[name]} (pid ${error.pid}). Give each listener its own --cursors and --review.`);
       }
     }
   } catch (error) {

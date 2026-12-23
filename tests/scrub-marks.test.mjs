@@ -10,6 +10,7 @@ import { addAgentNote } from "../src/memory.mjs";
 import { redactSecrets, scrubText } from "../src/scrub.mjs";
 import * as before from "./fixtures/scrub/scrub-0.4.0.mjs";
 import { markersIn, randomTexts, reasonsToHide, REVIEW_EXAMPLES } from "./fixtures/scrub/random-text.mjs";
+import { AMBIGUOUS, twoSettings } from "./fixtures/scrub/two-settings.mjs";
 
 const JWT = "eyJhbGciOiJI.eyJzdWIiOiIx.c2lnbmF0dXJl";
 
@@ -109,6 +110,61 @@ test("round 5, B1: what random texts lose and 0.4.0 keeps has one of the accepte
     // Both kinds of loss are in the set, and most texts with fields still show some.
     assert.ok(seen["value of a secret name"] > 1_000 && seen["a quote that is not closed on the line"] > 500, JSON.stringify(seen));
     if (fields) assert.ok(shown > count, `${shown}`);
+  }
+});
+
+test("round 6: two settings side by side, each in its own quotes, lose both secrets and keep the field after them", () => {
+  let count = 0;
+  for (const { text, flags } of twoSettings()) {
+    for (const scrub of flags ? [scrubText, redactSecrets] : [scrubText]) {
+      const out = scrub(text);
+      count += 1;
+      if (out.includes("BOUNDARY") || !out.includes(" pod=p") || scrub(out) !== out) assert.fail(`${scrub.name}: ${text} -> ${out}`);
+    }
+  }
+  assert.equal(count, 272_160);
+  // More quotes that end a string, where the next value has the same quotes.
+  for (const q of ['"', "'"]) for (const text of [
+    `url=${q}jdbc:demo;password=${q}password=${q}foo BOUNDARY${q} pod=p`,
+    `url=${q}jdbc:demo;password=${q}?token: ${q}foo BOUNDARY${q} pod=p`,
+    `url=f${q}jdbc:demo;password=${q}: password=${q}foo BOUNDARY${q} pod=p`,
+    `${q}password=${q}: ${q}foo BOUNDARY${q} pod=p`,
+    `${q}password=${q}: ${q === "'" ? '"' : "'"}foo BOUNDARY${q === "'" ? '"' : "'"} pod=p`,
+    `${q}authorization=${q}: ${q === "'" ? '"' : "'"}foo BOUNDARY${q === "'" ? '"' : "'"} pod=p`,
+    `url=${q}a;password=${q}: url=${q}b;token=${q}. secret=${q}foo BOUNDARY${q} pod=p`,
+  ]) {
+    const out = scrubText(text);
+    assert.equal(out.includes("BOUNDARY"), false, out);
+    assert.match(out, / pod=p$/);
+    assert.equal(scrubText(out), out);
+  }
+});
+
+test("round 6: an agent note keeps no second secret, and keeps the field after it", async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), "ksre-scrub-two-"));
+  try {
+    let index = 0;
+    for (const { text, first, second, separator } of twoSettings()) {
+      // One name of each kind, with a separator that was broken and one that was not.
+      if (![":", ". ", ","].includes(separator) || first.kind === "plain" || !/^(?:password=|authorization: |--token )/.test(second.make('"'))) continue;
+      const memory = path.join(dir, String(index += 1));
+      await addAgentNote(memory, text, new Date("2026-12-12T08:00:00Z"));
+      const note = await readFile(path.join(memory, "agent.md"), "utf8");
+      if (note.includes("BOUNDARY") || !note.includes(" pod=p")) assert.fail(`${text} -> ${note}`);
+    }
+    assert.ok(index > 1_000, `${index}`);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("round 6: what is left out as ambiguous behaves as the list says", () => {
+  for (const { text, shows, hides = "BOUNDARY", lost = false } of AMBIGUOUS) {
+    const out = scrubText(text);
+    assert.equal(out.includes(hides), false, out);
+    if (shows) assert.ok(out.includes(shows), out);
+    if (text.includes("pod=p")) assert.equal(out.includes("pod=p"), !lost, out);
+    assert.equal(scrubText(out), out);
   }
 });
 
