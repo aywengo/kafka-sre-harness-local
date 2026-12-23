@@ -1256,7 +1256,7 @@ async function main() {
   memory agent --add "..." [--environment stg] [--until YYYY-MM-DD | --days N]   a note, optionally for a few days only
   memory notes [list [--state open|expired|archived|promoted|all] [--environment e] [--expiring [N]]]
   memory notes archive <id> [--reason "..."] | restore <id> [--until D | --days N] | promote <id> --to decision|skill ...
-  dashboard [--port 4173] [--config config/clusters.json]
+  dashboard [--port 4173|0] [--config config/clusters.json]
   sandbox check [--backend auto|seatbelt|bwrap|docker|podman] [--network none|loopback|host] [--kubeconfig <file>] [--context <name>] [--json]
   sandbox run [--backend auto|seatbelt|bwrap|docker|podman] [--network none|loopback|host] [--offline] [--kubeconfig <file>] [--context <name>] [--config <file>] [--workdir <dir>] [--keep-workdir] [--image <name>] [--memory-limit <size>] [--pids-limit <n>] [--ro-bind <path>] [--dry-run] -- <command>
   sandbox build [--backend docker|podman] [--image <name>] [--dry-run]
@@ -1629,7 +1629,8 @@ Real routes stay in config/clusters.json and config/schedules.json.
 
   if (cmd === "dashboard") {
     const host = "127.0.0.1";
-    const port = Number(flags.port || 4173);
+    // An omitted port stays 4173. 0 asks the OS for a free port.
+    const port = flags.port === undefined || flags.port === "" ? 4173 : Number(flags.port);
     const server = await listenDashboard({
       host,
       port,

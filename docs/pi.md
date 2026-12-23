@@ -147,6 +147,8 @@ What was observed comes from one place only: `--diagnose-file`, the saved output
 
 Off by default. Start Pi with `KAFKA_SRE_PI_DIAGNOSTIC_PLAN=1` to turn it on. The variable is read by `.pi/extensions/write-gate.js`, and only the value `1` counts.
 
+Proposal review of assistant prose is on unless `KAFKA_SRE_PI_PROPOSAL_REVIEW=0`. That value also skips `<ASK_OPTIONS>` scoring and its verifier check on `message_end`. Any other value, including unset, still reviews. `tool_call`, `user_bash`, and execution checks stay on either way.
+
 A triage usually begins with the same few reads: the Kafka resource, its pods, the events. Without this, Pi asks the model for the next step after every one of them. With it, the harness runs a short chain of reads itself and hands the model all the output in one message. It is built for a local model, where each turn is slow and takes room in a small context window.
 
 **What a plan is.** A plan is JSON with a `nodes` list, at most 8 nodes. Each node has:
@@ -264,7 +266,7 @@ These are for Pi sessions: the terminal and the Pi web UI (and so the dashboard'
       "baseUrl": "http://127.0.0.1:8000/v1",
       "api": "openai-completions",
       "apiKey": "<key, or a dummy when the server has none>",
-      "models": [{ "id": "<id from GET /v1/models>", "name": "oMLX local", "contextWindow": 16384, "reasoning": false }]
+      "models": [{ "id": "<id from GET /v1/models>", "name": "oMLX local", "contextWindow": 32768, "reasoning": false }]
     },
     "gateway": {
       "baseUrl": "https://llm-gateway.example.com",
@@ -277,7 +279,7 @@ These are for Pi sessions: the terminal and the Pi web UI (and so the dashboard'
 ```
 
 - `api` is `openai-completions` for oMLX, Ollama and llama.cpp, and `anthropic-messages` for an Anthropic-style gateway.
-- `id` must be one the server lists. `contextWindow` should match what the server really runs with: the local setup measured for this project is thinking off and a 16384-token window.
+- `id` must be one the server lists. Set the Pi screen `contextWindow` to 32768 so it matches the oMLX recipe. The original measured context for this project was thinking off and 16384 tokens. That measurement is in [oMLX](omlx.md).
 - Keep the file mode `600`. The key is read from here, never from the repository.
 - **Where the text goes.** Pi sends the whole session to its model, including command output. A local provider keeps cluster facts on the machine. A hosted one does not. Use a local model for live cluster work if that matters, and a hosted one for work that does not touch cluster output.
 - Restart `pi` (and the Pi web UI's launcher) after editing. Ready snippets: [Ollama](how-to.md#start-pi-on-ollama), [oMLX](omlx.md).

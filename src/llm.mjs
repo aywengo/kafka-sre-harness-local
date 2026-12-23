@@ -1,3 +1,4 @@
+import { guardProviderText } from "./provider-argument-guard.mjs";
 import { FRIENDLY_STYLE } from "./style.mjs";
 import { canRetry, findingNames, mergeNames, namesStill, repairFeedback, requireMaxRetries, strictestVerdict, verificationRecord } from "./verifier-repair.mjs";
 
@@ -140,6 +141,21 @@ function publicResult(result) {
   return rest;
 }
 
+// A response with text() is the raw provider body. Tool argument JSON in it is
+// refused before JSON.parse or response.json() can drop a duplicate key or
+// coerce a number. Mocks that only implement json() stay on that path.
+export async function readLocalProviderResponse(response) {
+  if (response && typeof response.text === "function") {
+    const text = await response.text();
+    const guarded = guardProviderText(text);
+    if (!guarded.forward) {
+      return { refused: true, reason: guarded.reason || "Provider tool arguments were refused before parsing." };
+    }
+    return { refused: false, body: guarded.value };
+  }
+  return { refused: false, body: await response.json() };
+}
+
 // One call to one model. `providerError` is for hybrid routing and is removed
 // before the result leaves summarize().
 async function completeOne(packet, options) {
@@ -203,7 +219,11 @@ async function completeOne(packet, options) {
   }
   let body;
   try {
-    body = await response.json();
+    const read = await readLocalProviderResponse(response);
+    if (read.refused) {
+      return { used: false, text: "", reason: "Provider tool arguments were refused before parsing.", providerError: false };
+    }
+    body = read.body;
   } catch (error) {
     // Invalid JSON is a programming error. A timeout or a dropped connection
     // while reading the body is a provider error, same as the request itself.

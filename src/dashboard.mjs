@@ -3534,8 +3534,10 @@ export function createDashboardServer(options) {
 
 export async function listenDashboard(options) {
   const host = options.host || "127.0.0.1";
-  const port = Number(options.port || 4173);
-  if (!Number.isFinite(port) || port < 1 || port > 65535) throw new Error("Dashboard port is invalid.");
+  // An omitted port stays 4173. 0 asks the OS for a free port.
+  const raw = options.port;
+  const port = raw === undefined || raw === null || raw === "" ? 4173 : Number(raw);
+  if (port !== 0 && (!Number.isFinite(port) || port < 1 || port > 65535)) throw new Error("Dashboard port is invalid.");
   const server = createDashboardServer(options);
   await new Promise((resolve, reject) => {
     server.once("error", reject);

@@ -125,6 +125,7 @@ function configFor(trust, verifiedAt) {
       kubeContext: env.kubeContext,
       namespace: env.namespace,
       ...(env.bootstrapServers ? { bootstrapServers: env.bootstrapServers } : {}),
+      ...(env.mcp ? { mcp: env.mcp } : {}),
       ownership: {
         verifiedAt,
         gitopsManaged: env.gitopsManaged,

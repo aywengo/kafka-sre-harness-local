@@ -8,7 +8,7 @@
       "kafka": "lab",
       "schemaRegistryUrl": "http://127.0.0.1:8081",
       "bootstrapServers": ["127.0.0.1:9093"],
-      "mcp": ["schema-registry-lab"],
+      "mcp": ["schema-registry-lab", "kafka-sre-verifier"],
       "ownership": { "verifiedAt": "2026-12-01", "gitopsManaged": false }
     },
     {

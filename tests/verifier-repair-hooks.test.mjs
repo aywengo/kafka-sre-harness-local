@@ -2063,3 +2063,34 @@ describe("Pi message_end sequences", () => {
     }
   });
 });
+
+describe("Pi proposal review switch", () => {
+  test("KAFKA_SRE_PI_PROPOSAL_REVIEW=0 sends no proposal-review request, and the default still does", { timeout: 30000 }, async () => {
+    const previous = process.env.KAFKA_SRE_PI_PROPOSAL_REVIEW;
+    try {
+      await withScenario({ kind: "pass" }, async ({ box, fixture }) => {
+        delete process.env.KAFKA_SRE_PI_PROPOSAL_REVIEW;
+        const open = piGate(box, fixture.url);
+        await open.handlers.message_end({ message: asst(BAD_CONFIG) });
+        assert.ok(fixture.requests.length >= 1, "default-on reviews the fence");
+        const seen = fixture.requests.length;
+
+        process.env.KAFKA_SRE_PI_PROPOSAL_REVIEW = "0";
+        const off = piGate(box, fixture.url);
+        assert.equal(await off.handlers.message_end({ message: user("What about the other topic?") }), undefined);
+        assert.equal(await off.handlers.message_end({ message: asst(BAD_CONFIG) }), undefined);
+        assert.equal(off.sent.length, 0);
+        assert.equal(fixture.requests.length, seen, "the switch sends nothing");
+
+        process.env.KAFKA_SRE_PI_PROPOSAL_REVIEW = "1";
+        const other = piGate(box, fixture.url);
+        const before = fixture.requests.length;
+        await other.handlers.message_end({ message: asst(BAD_CONFIG) });
+        assert.ok(fixture.requests.length > before, "any value other than 0 still reviews");
+      });
+    } finally {
+      if (previous === undefined) delete process.env.KAFKA_SRE_PI_PROPOSAL_REVIEW;
+      else process.env.KAFKA_SRE_PI_PROPOSAL_REVIEW = previous;
+    }
+  });
+});

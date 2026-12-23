@@ -27,6 +27,192 @@
         "proposal"
       ]
     },
+    "deterministic_result": {
+      "allOf": [
+        {
+          "$id": "urn:ksre-verifier:deterministic-result",
+          "title": "Verification verdict payload",
+          "description": "The structured result of a verification. The verdict is one of four words. unverified is a claim status and is never a verdict.",
+          "type": "object",
+          "required": [
+            "contract_version",
+            "gate_context",
+            "deterministic_verdict",
+            "verdict",
+            "violations"
+          ],
+          "additionalProperties": false,
+          "properties": {
+            "contract_version": {
+              "$ref": "#/$defs/semver"
+            },
+            "bundle_digest": {
+              "type": "string",
+              "pattern": "^sha256:[0-9a-f]{64}$"
+            },
+            "gate_context": {
+              "$ref": "#/$defs/gate_context"
+            },
+            "deterministic_verdict": {
+              "$ref": "#/$defs/verdict"
+            },
+            "verdict": {
+              "$ref": "#/$defs/verdict"
+            },
+            "violations": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/violation"
+              }
+            },
+            "claims": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/claim"
+              }
+            },
+            "claim_status": {
+              "$ref": "#/$defs/claim_status"
+            },
+            "quarantined": {
+              "type": "boolean",
+              "default": false
+            },
+            "failure_mode": {
+              "$ref": "#/$defs/failure_mode"
+            }
+          },
+          "$defs": {
+            "text": {
+              "type": "string",
+              "minLength": 1
+            },
+            "semver": {
+              "description": "N.N.N with no leading zeros in any part.",
+              "type": "string",
+              "pattern": "^(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)$"
+            },
+            "verdict": {
+              "type": "string",
+              "enum": [
+                "pass",
+                "escalate",
+                "repair",
+                "block"
+              ]
+            },
+            "gate_context": {
+              "type": "string",
+              "enum": [
+                "tool-execution",
+                "proposal"
+              ]
+            },
+            "claim_status": {
+              "type": "string",
+              "enum": [
+                "observed",
+                "cited",
+                "inferred",
+                "unverified"
+              ]
+            },
+            "failure_mode": {
+              "type": "string",
+              "enum": [
+                "unknown-schema-or-version",
+                "malformed-reply",
+                "timeout",
+                "verifier-unreachable"
+              ]
+            },
+            "full_id": {
+              "type": "string",
+              "pattern": "^[a-z][a-z0-9-]*:[A-Za-z0-9][A-Za-z0-9-]*(/[A-Za-z0-9][A-Za-z0-9-]*)+$"
+            },
+            "category_ref": {
+              "type": "string",
+              "pattern": "^[a-z][a-z0-9-]*:violation-category/[a-z0-9]+(-[a-z0-9]+)*$"
+            },
+            "violation": {
+              "type": "object",
+              "required": [
+                "code",
+                "category"
+              ],
+              "additionalProperties": false,
+              "properties": {
+                "code": {
+                  "$ref": "#/$defs/full_id"
+                },
+                "category": {
+                  "$ref": "#/$defs/category_ref"
+                },
+                "message": {
+                  "$ref": "#/$defs/text"
+                },
+                "subject": {
+                  "$ref": "#/$defs/text"
+                },
+                "rule": {
+                  "$ref": "#/$defs/full_id"
+                },
+                "redirect_target": {
+                  "$ref": "#/$defs/text"
+                }
+              }
+            },
+            "claim": {
+              "type": "object",
+              "required": [
+                "id",
+                "status"
+              ],
+              "additionalProperties": false,
+              "properties": {
+                "id": {
+                  "$ref": "#/$defs/text"
+                },
+                "status": {
+                  "$ref": "#/$defs/claim_status"
+                },
+                "text": {
+                  "$ref": "#/$defs/text"
+                },
+                "derived_from": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/$defs/text"
+                  }
+                },
+                "source": {
+                  "$ref": "#/$defs/text"
+                }
+              }
+            },
+            "judge": {
+              "type": "object",
+              "required": [
+                "action"
+              ],
+              "additionalProperties": false,
+              "properties": {
+                "action": {
+                  "type": "string",
+                  "enum": [
+                    "annotate",
+                    "escalate"
+                  ]
+                },
+                "note": {
+                  "type": "string"
+                }
+              }
+            }
+          }
+        }
+      ]
+    },
     "proposal": {
       "type": "object",
       "additionalProperties": false,

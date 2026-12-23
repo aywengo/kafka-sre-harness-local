@@ -4,7 +4,7 @@
 
 Use this on a Mac. A Linux bastion keeps the [Ollama](how-to.md#start-pi-on-ollama) path. oMLX needs Apple Silicon and macOS 15 or newer.
 
-The measured setup for this repo is thinking off and a 16384-token context. The Ollama tag for that setup is `qwen3.8:27b`. oMLX does not use that tag. Its model id is the directory name under the model folder, or the id returned by `GET /v1/models`.
+The original measured setup for this repo is thinking off and a 16384-token context. That 16384 figure is the historical measured context. The Ollama tag for that setup is `qwen3.8:27b`. oMLX does not use that tag. Its model id is the directory name under the model folder, or the id returned by `GET /v1/models`. The Pi screen recipe below uses a 32768-token window.
 
 ## Install and start on loopback
 
@@ -55,10 +55,12 @@ When a brief-type task uses that budget and nothing remains after thinking block
 
 In the admin UI, open the model and set:
 
-- max context window to `16384` (`max_context_window`)
+- max context window to `32768` (`max_context_window`)
 - thinking off (`enable_thinking` false)
 
-Those values are stored in `~/.omlx/model_settings.json` under the model directory name. If a force lock is holding `enable_thinking` on, turn that lock off and set the value to false. The global sampling default is often larger than 16384. The per-model window is the one that must match this harness.
+The recommended Pi screen uses 32768. At 16384 Pi reserves 4096 tokens and clamped turn-1 `max_completion_tokens` to 59, whereas at 32768 Pi sends the full 2048 on initial and follow-up turns. The 16384 window in the measured setup at the top of this page is the original measured context. The server `max_context_window` has to match the Pi recipe below.
+
+Those values are stored in `~/.omlx/model_settings.json` under the model directory name. If a force lock is holding `enable_thinking` on, turn that lock off and set the value to false. The global sampling default is often larger than 32768. The per-model window is the one that must match this harness.
 
 Confirm a short completion has no reasoning body:
 
@@ -91,7 +93,7 @@ Install Pi if you have not already (`npm install -g --ignore-scripts @earendil-w
           "reasoning": false,
           "input": ["text"],
           "cost": { "input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0 },
-          "contextWindow": 16384,
+          "contextWindow": 32768,
           "maxTokens": 2048
         }
       ]

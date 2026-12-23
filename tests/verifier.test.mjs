@@ -14,7 +14,7 @@ import { summarizeWithRepair } from "../src/llm.mjs";
 import { canRetry, isRetryableCheck, looksOpaque, repairFeedback } from "../src/verifier-repair.mjs";
 import { applyVerifierToReport,proposalsAreQuarantined, reviewVisibleText } from "../src/verifier-proposals.mjs";
 import { ONTOLOGY_PIN, isOntologyLine } from "../src/ontology-pin.mjs";
-import { VERIFIER_COMMIT, VERIFIER_TOOLS, callVerifier, failClosed, formatVerifierReason, holdsCredential, passEnvelope, permitsExecution, pinProblem, relativeSourcePath, serviceIdentity, settleReply } from "../src/verifier.mjs";
+import { VERIFIER_COMMIT, VERIFIER_TOOLS, callVerifier, envelopeProblem, failClosed, formatVerifierReason, holdsCredential, passEnvelope, permitsExecution, pinProblem, relativeSourcePath, serviceIdentity, settleReply } from "../src/verifier.mjs";
 import { classifyTool } from "../src/policy.mjs";
 import { lookupDetails, lookupRecord, riskEnvelope, startFixture } from "./verifier-fixture.mjs";
 
@@ -633,9 +633,12 @@ test("both lookups are listed with the published input schemas, and an unknown t
     await session.request("initialize", { protocolVersion: "2024-11-05", capabilities: {} });
     const listed = await session.request("tools/list", {});
     assert.deepEqual(listed.result.tools.map((item) => item.name), [...VERIFIER_TOOLS]);
-    for (const name of ["lookup_fact_frames", "lookup_kb"]) {
+    for (const name of VERIFIER_TOOLS) {
       const tool = listed.result.tools.find((item) => item.name === name);
       assert.deepEqual(tool.inputSchema, await publishedSchema(name), name);
+    }
+    for (const name of ["lookup_fact_frames", "lookup_kb"]) {
+      const tool = listed.result.tools.find((item) => item.name === name);
       assert.match(tool.description, /Read-only/, name);
     }
     const called = await session.request("tools/call", { name: "lookup_nothing", arguments: { query: "lag" } });
@@ -671,7 +674,7 @@ test("evaluate_risk is listed with its published input schema and forwarded like
     }
     const request = {
       gate_context: "proposal",
-      deterministic_result: { verdict: "pass", deterministic_verdict: "pass", gate_context: "proposal", violations: [] },
+      deterministic_result: { contract_version: "0.4.0", verdict: "pass", deterministic_verdict: "pass", gate_context: "proposal", violations: [] },
       proposal: { kind: "mutation", summary: "Restart broker 0 after the in-sync replicas recover." },
     };
     const called = await session.request("tools/call", { name: "evaluate_risk", arguments: request });
@@ -1514,4 +1517,22 @@ test("the pinned verifier checks command, manifest_yaml, and scope plus config",
   } finally {
     stop();
   }
+});
+
+test("a verifier response with a duplicate verdict fails closed", async () => {
+  const envelope = passEnvelope("check_command", "tool-execution");
+  const serial = JSON.stringify(envelope);
+  const pair = '"deterministic_verdict":"pass","verdict":"pass"';
+  assert.equal(serial.includes(pair), true);
+  const duplicated = serial.replace(pair, '"deterministic_verdict":"pass","verdict":"block","verdict":"pass"');
+  const parsed = JSON.parse(duplicated);
+  assert.equal(parsed.result.verdict, "pass");
+  assert.equal(parsed.result.deterministic_verdict, "pass");
+  assert.equal(envelopeProblem("check_command", "tool-execution", parsed, { command: ARGV }), null);
+  const fetchImpl = async () => new Response(duplicated, { status: 200, headers: { "content-type": "application/json" } });
+  const reply = await callVerifier("check_command", { command: ARGV, gate_context: "tool-execution" }, { baseUrl: "http://127.0.0.1:8765", timeoutMs: 1000, fetchImpl });
+  assert.equal(reply.sent, true);
+  assert.equal(reply.envelope.result.verdict, "block");
+  assert.equal(reply.envelope.result.failure_mode, "malformed-reply");
+  assert.notEqual(reply.envelope.result.verdict, "pass");
 });

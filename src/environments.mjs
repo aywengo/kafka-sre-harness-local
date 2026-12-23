@@ -1,4 +1,4 @@
-import { classifyArgv, classifyShell, classifyTool, commandTarget, ownershipRedirect, toolServer } from "./policy.mjs";
+import { CANONICAL_VERIFIER_SERVER, VERIFIER_LEAVES, canonicalMcpServer, classifyArgv, classifyShell, classifyTool, commandTarget, mcpRegistrationProblem, ownershipRedirect, toolServer } from "./policy.mjs";
 import { DEFAULT_EVERY, parseEvery } from "./time.mjs";
 
 const TRUST_ALIASES = {
@@ -174,6 +174,17 @@ function normalizeServer(value) {
   return String(value).trim().toLowerCase().replace(/-/g, "_");
 }
 
+// The two verifier spellings store one canonical id. Every other server keeps
+// the legacy underscore form, so schema-registry still matches schema_registry.
+function mcpServerId(value) {
+  const text = String(value).trim();
+  return canonicalMcpServer(text) || normalizeServer(text);
+}
+
+function verifierShaped(id) {
+  return id === CANONICAL_VERIFIER_SERVER || /^kafka[-_]+sre[-_]+verifier$/i.test(id);
+}
+
 function normalize(entry, seen) {
   if (!entry || typeof entry !== "object") throw new Error("Each environment must be an object.");
   const name = String(entry.name ?? "").trim();
@@ -196,7 +207,7 @@ function normalize(entry, seen) {
     monitoring: asMonitoring(entry.monitoring, name),
     schemaRegistryUrl: entry.schemaRegistryUrl ? String(entry.schemaRegistryUrl) : "",
     bootstrapServers: asList(entry.bootstrapServers),
-    mcp: asList(entry.mcp).map(normalizeServer),
+    mcp: asList(entry.mcp).map(mcpServerId),
     ownership: asOwnership(entry.ownership, name),
   };
 }
@@ -215,7 +226,7 @@ export function strictestTrust(trusts) {
 export function matchEnvironments(environments, target) {
   if (!target) return [];
   if (target.mcp) {
-    const id = normalizeServer(target.mcp);
+    const id = mcpServerId(target.mcp);
     return environments.filter((env) => env.mcp.includes(id));
   }
   if (target.bootstrap) {
@@ -268,9 +279,48 @@ export function ownershipEvidence(chosen, now = new Date()) {
  * actionClass, and where they apply trust, environment, ownership and redirect.
  * `redirectFor(evidence)` returns the redirect for the call, or null.
  */
+// A canonical verifier read needs exactly one environment that lists that server.
+// No list (null, or empty) stays an early allow. A duplicate spelling, a second
+// verifier-shaped id, or two holders is a deny before that allow.
+function verifierBindingProblem(environments, target) {
+  if (target?.mcp !== CANONICAL_VERIFIER_SERVER) return "";
+  if (!Array.isArray(environments) || environments.length === 0) return "";
+  let collision = false;
+  let conflict = false;
+  const holders = [];
+  for (const env of environments) {
+    const ids = Array.isArray(env.mcp) ? env.mcp : [];
+    const canonicalCount = ids.filter((id) => id === CANONICAL_VERIFIER_SERVER).length;
+    const otherShaped = ids.some((id) => id !== CANONICAL_VERIFIER_SERVER && verifierShaped(id));
+    if (canonicalCount > 1) collision = true;
+    if (canonicalCount > 0 && otherShaped) conflict = true;
+    if (canonicalCount > 0) holders.push(env);
+  }
+  if (collision) return "The verifier server binding is a registration collision.";
+  if (conflict) return "The verifier server binding conflicts.";
+  if (holders.length === 0) return "The verifier server binding is absent.";
+  if (holders.length > 1) return "The verifier server binding is ambiguous.";
+  return "";
+}
+
 export function decide(decision, environments, target, { now = new Date(), redirectFor = () => null } = {}) {
   if (decision.kind === "block") return { ...decision, action: "block" };
-  if (decision.allow) return { ...decision, action: "allow" };
+  // A reserved verifier leaf or an impostor is deny before trust. allow-all
+  // must not turn it into an ask.
+  if (decision.kind === "deny") return { ...decision, allow: false, action: "deny" };
+  if (decision.allow) {
+    const binding = verifierBindingProblem(environments, target);
+    if (binding) {
+      return {
+        allow: false,
+        kind: "deny",
+        action: "deny",
+        actionClass: decision.actionClass,
+        reason: binding,
+      };
+    }
+    return { ...decision, action: "allow" };
+  }
 
   // A mutation that names its target twice, or overrides it, cannot be matched to one environment: the
   // trust and the evidence of the one the gate picked may not be those of the cluster the tool reaches.
@@ -389,11 +439,38 @@ export function enforceArgv(argv, environments, options = {}) {
   });
 }
 
-// options: { now = new Date(), arguments } where arguments is the tool's input.
-// An MCP tool is never redirected: the resource it acts on cannot be read from its name.
+// options: { now = new Date(), arguments, registration } where arguments is the
+// tool's input. An MCP tool is never redirected: the resource it acts on cannot
+// be read from its name. Deny and block are decided before registration, so an
+// impostor stays the policy deny under allow-all. A call that would be allowed
+// still needs a trusted registration record.
 export function enforceTool(toolName, environments, options = {}) {
-  const server = toolServer(toolName);
-  return decide(classifyTool(toolName, options.arguments), environments, server ? { mcp: server } : {}, {
+  const classified = classifyTool(toolName, options.arguments);
+  let server = toolServer(toolName);
+  const recorded = options.registration;
+  if (
+    recorded
+    && typeof recorded === "object"
+    && !Array.isArray(recorded)
+    && canonicalMcpServer(recorded.server)
+    && VERIFIER_LEAVES.has(recorded.leaf)
+  ) {
+    server = CANONICAL_VERIFIER_SERVER;
+  }
+  if (classified.kind === "deny" || classified.kind === "block") {
+    return decide(classified, environments, server ? { mcp: server } : {}, { now: options.now });
+  }
+  const registration = mcpRegistrationProblem(toolName, options.registration);
+  if (registration) {
+    return {
+      allow: false,
+      kind: "deny",
+      action: "deny",
+      actionClass: classified.actionClass ?? "destructive",
+      reason: registration,
+    };
+  }
+  return decide(classified, environments, server ? { mcp: server } : {}, {
     now: options.now,
   });
 }
