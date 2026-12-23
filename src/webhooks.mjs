@@ -763,7 +763,8 @@ async function applyOnce(runtime, integration, identity, target, alert, truncate
       reportFile = reportPath(runtime.outbox, place.key);
       await rename(file, reportFile);
     }
-    const incidentId = `${provider}:${place.occurrenceId}${place.key.endsWith(`\n${SECOND_START}`) ? `:${SECOND_START}` : ""}`;
+    const ordinary = occurrenceKey(provider, integrationId, place.occurrenceId, cluster, namespace);
+    const incidentId = `${provider}:${place.occurrenceId}${place.key === `${ordinary}\n${SECOND_START}` ? `:${SECOND_START}` : ""}`;
     const truncatedFlag = truncated > 0 || prior?.truncated === true;
     const seen = eventAlreadySeen(prior, alert);
     const previousStatus = prior?.providerStatus || "";
@@ -1160,11 +1161,16 @@ export async function trustedOccurrence(stateFile, incidentId, binding = null) {
 
 export const CONFLICT_NOTE = "Another alert start shares its millisecond with a chat message, so nobody can say which start a decision was about. Handle both by hand.";
 
-// Whether an incident id names a conflicting row, for the message of a refusal.
+// Whether an incident id names a conflicting row. The target only chooses between
+// rows that share the id. One that fits none of them hides no conflict.
 export async function conflictingOccurrence(stateFile, incident) {
   const state = await readState(stateFile);
-  return Object.values(state.occurrences).some((row) => row.conflicting && row.incidentId === incident.id
-    && ["integrationId", "cluster", "namespace"].every((name) => typeof incident[name] !== "string" || !incident[name] || incident[name] === row[name]));
+  const rows = Object.values(state.occurrences).filter((row) => row.incidentId === incident.id);
+  const named = rows.filter((row) => ["integrationId", "cluster", "namespace"].every((name) => {
+    const wanted = typeof incident[name] === "string" ? incident[name].trim() : "";
+    return !wanted || wanted === row[name];
+  }));
+  return (named.length > 0 ? named : rows).some((row) => row.conflicting);
 }
 
 export async function lookupOccurrences(stateFile, source, id) {

@@ -53,7 +53,7 @@ const MAX_PREVIEW_INPUT = 20_000;
 // that names a credential or a file that holds one, and at a key. The value can
 // follow on the next line, in a table, after more words or without its closing
 // quote, and nobody can say where it stops.
-const CREDENTIAL_WORD = /(password|passwd|passphrase|passcode|pwd|secret|token|api[\s_-]?key|private[\s_-]?key|access[\s_-]?key|credential|bearer|authorization|\bbasic\s|kube[\s_-]?config|client[\s_-]?key|client[\s_-]?certificate)|-----BEGIN /i;
+const CREDENTIAL_WORD = /(pass[\s_-]{0,3}(?:word|wd|phrase|code)|pwd|secret|token|(?:api|private|access|client)[\s_-]{0,3}key|credential|bearer|authorization|\bbasic\s|kube[\s_-]{0,3}config|client[\s_-]{0,3}certificate)|-----BEGIN /i;
 const SLACK_TOKEN_SHAPE = /^(?:xoxe\.)?(?:xox[a-z]|xapp|xwfp)-/;
 
 export const REASONS = Object.freeze({
@@ -215,7 +215,9 @@ const loadReview = (file) => readJson(file, { version: 1, notifications: [] }, (
 // that is decided first, on text that nothing has replaced or cut yet except at the
 // length limit: a word that was removed could hold the closing quote of a value.
 // Characters that do not show could split a credential word, and control characters
-// could move the cursor of a terminal, so both go before that.
+// could move the cursor of a terminal, so both go before that. The whole word around
+// the match goes: it can be a token or an address that only happens to hold it, and
+// its first half would no longer look like one.
 export function previewOf(text, hide = (value) => value) {
   let out = hide(String(text ?? ""));
   if (out.length > MAX_PREVIEW_INPUT) {
@@ -225,12 +227,16 @@ export function previewOf(text, hide = (value) => value) {
     out = out.slice(0, end);
   }
   // eslint-disable-next-line no-control-regex
-  out = hide(out.replace(/[\t-\r]/g, " ").replace(/[\p{Cf}\u0000-\u001f\u007f-\u009f]/gu, ""));
+  out = hide(out.normalize("NFKC").replace(/[\t-\r]/g, " ").replace(/[\p{Cf}\p{Default_Ignorable_Code_Point}\u0000-\u001f\u007f-\u009f]/gu, ""));
   const stop = CREDENTIAL_WORD.exec(out);
-  if (stop) out = `${out.slice(0, stop.index)}${stop[1] ?? ""} [redacted]`;
+  if (stop) {
+    let start = stop.index;
+    while (start > 0 && !/\s/.test(out[start - 1])) start -= 1;
+    out = `${out.slice(0, start)}${stop[1] ?? ""} [redacted]`;
+  }
   // A whole word that holds a link goes, however long the link is, and so does an
-  // email address or a mention of a person.
-  const words = scrubText(out).split(/\s+/).map((word) => {
+  // email address or a mention, which can hold a name with spaces.
+  const words = scrubText(out).replace(/<[@!][^>]*(?:>|$)/g, "[address removed]").split(/\s+/).map((word) => {
     if (word.includes("://")) return "[link removed]";
     return word.includes("@") ? "[address removed]" : word;
   });

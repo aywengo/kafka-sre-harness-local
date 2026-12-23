@@ -17,7 +17,7 @@ import { buildApproval, buildPlan, runRunbookExecutorCommand } from "../src/runb
 import { loadRunbooks } from "../src/runbooks.mjs";
 import { scrubText } from "../src/scrub.mjs";
 import { noteFromMessage } from "../src/slack-intake.mjs";
-import { handleWebhookRequest, loadWebhookConfig, occurrenceRow, oneLine, parseWebhookConfig, runWebhookCommand, signGrafana, signPagerDuty, trustedOccurrence } from "../src/webhooks.mjs";
+import { applyConfirmedAlert, handleWebhookRequest, loadWebhookConfig, occurrenceRow, oneLine, parseWebhookConfig, runWebhookCommand, signGrafana, signPagerDuty, trustedOccurrence } from "../src/webhooks.mjs";
 import {
   APP_TOKEN, BOT_TOKEN, ENV, TICKET, WORKSPACE,
   fixture, flagsOf, root, startCli, startFakeProviders, startFakeSlack, until, writeConfigs, writeStubKubectl,
@@ -421,7 +421,8 @@ test("a payload with a URL, a command and a target changes nothing, and is scrub
   const local = [new URL(box.slack.url).host, new URL(box.providers.url).host];
   assert.equal(fetched.every((host) => local.includes(host)), true, fetched.join(" "));
   const stored = await readFile(box.files.review, "utf8");
-  assert.match(stored, /\[link removed\]/);
+  // The link holds a credential word, so the text ends in front of it.
+  assert.match(stored, /Then fetch token \[redacted\]"/);
   assert.equal(stored.includes("jane.doe"), false);
   // Labels and links in a confirmed answer do not pick the target or get read either.
   await box.post(run, "alertmanager-line");
@@ -559,10 +560,14 @@ test("one unavailable alert in a message does not repeat the other one", async (
   box.providers.alertmanager.push({ ...structuredClone(box.providers.alertmanager[0]), fingerprint: "amfingerprint02" });
   box.providers.plan = [{ status: 200, body: box.providers.alertmanager }, { status: 500 }, { status: 500 }];
   await box.post(run, message);
+  // The clock moves only when the alert waits on disk for a later moment. Moving it
+  // while a request is open would move the next try as well.
   for (const shift of [61_000, 122_000]) {
-    const calls = box.providers.calls.length;
+    await until(async () => {
+      const [entry] = Object.values((await channelRow(box)).pending);
+      return entry !== undefined && Date.parse(entry.nextAt) > box.now().getTime();
+    }, () => run.out);
     box.shift = shift;
-    await until(() => box.providers.calls.length > calls, () => run.out);
   }
   await until(() => run.out.split("investigated").length === 3, () => run.out);
   assert.equal(run.out.includes("duplicate"), false, run.out);
@@ -2331,6 +2336,10 @@ test("conflict 5: an approval for the chat row is refused once a second start ar
   await webhook(box, "grafana", startAt(OTHER_NINE));
   const rows = await assertConflict(box);
   for (const row of rows) for (const mode of ["preview", "replay", "execute"]) await assert.rejects(step.run(mode, row), /conflicting and was refused.*by hand/, mode);
+  // A target that is written another way, or a wrong integration, hides nothing.
+  for (const change of [{ cluster: "demo " }, { namespace: " kafka" }, { integrationId: "other" }]) {
+    for (const mode of ["preview", "replay", "execute"]) await assert.rejects(step.run(mode, { ...rows[0], ...change }), /conflicting and was refused/, mode);
+  }
   assert.equal(step.calls.length, 0);
 });
 
@@ -2508,11 +2517,49 @@ test("chat second 5: the webhook of a start that chat could not place gets its o
 });
 
 test("round 2: a preview ends at a file flag, and a long word costs no time", () => {
-  assert.equal(previewOf("Lag on orders --client-key 'x y'"), "Lag on orders --client-key [redacted]");
+  assert.equal(previewOf("Lag on orders --client-key 'x y'"), "Lag on orders client-key [redacted]");
   assert.equal(previewOf("Lag on orders"), "Lag on orders");
   const slow = `${"a".repeat(19_999)} ${"b".repeat(100)}`;
   const from = performance.now();
   for (let i = 0; i < 10; i += 1) previewOf(slow);
   // The old expression took about 270 ms for one of these.
   assert.equal(performance.now() - from < 500, true);
+});
+
+test("round 2, B3: a credential word inside a token, an address or odd spelling leaves no part of the value", () => {
+  // Each one holds "pwd" or another credential word in its middle.
+  const tokens = [
+    `eyJhbGciOiJSUzI1NiJ9.eyJzdWIiOiJ1c2VyLTQyIn0AAAABBBBpWdCCCCDDDD.SflKxwRJSMeKKF2QT4`,
+    `ghp_Ab3xYz9QpWd${"a".repeat(25)}`,
+    `glsa_AAAABBBBPWD${"a".repeat(20)}`,
+    `sk-proj-AAAABBBBPWD${"a".repeat(20)}`,
+    "jane.pwd.doe@example.com",
+    "https://a.example.com/AAAABBBB/token/x",
+  ];
+  for (const token of tokens) {
+    const out = previewOf(`Upstream said 401 for ${token} today`);
+    assert.match(out, /^Upstream said 401 for \w+ \[redacted\]$/, out);
+    assert.equal(/eyJ|Ab3x|AAAA|jane/.test(out), false, out);
+  }
+  for (const value of [
+    "pass\uFE0Fword: HUNTER", "pass\u034Fword: HUNTER", "to\u3164ken=HUNTER", "pass phrase: HUNTER", "API  key: HUNTER", "API\r\nkey: HUNTER",
+    "\uFF50\uFF41\uFF53\uFF53\uFF57\uFF4F\uFF52\uFF44: HUNTER", `gh\uFE0Fp_HUNTER${"a".repeat(30)}`, "--client--key HUNTER",
+  ]) assert.equal(previewOf(`Lag ${value}`).includes("HUNTER"), false, value);
+  // A mention goes with the name that Slack may put in it.
+  assert.equal(previewOf("Paging <@U0123|Jane Doe Smith> and <!subteam^S0123ABC> <!here> now"), "Paging [address removed] and [address removed] [address removed] now");
+  assert.equal(previewOf("Paging <@U0123|Jane Doe"), "Paging [address removed]");
+});
+
+test("conflict 7: a namespace called second-start is an ordinary namespace", async (t) => {
+  const box = await world(t);
+  const config = await loadWebhookConfig(box.files.webhooks);
+  const integration = structuredClone(config.integrations.find((item) => item.id === "alertmanager-orders"));
+  for (const rule of integration.rules) rule.namespace = "second-start";
+  const clusterConfig = structuredClone(CLUSTERS);
+  for (const environment of clusterConfig.environments ?? clusterConfig.clusters) environment.namespace = "second-start";
+  await applyConfirmedAlert({ clusterConfig, stateFile: box.files.state, outbox: box.files.outbox, now: () => new Date(), execImpl: async (command, args) => ({ stdout: JSON.stringify(kubectl(args)) }) },
+    integration, { kind: "firing", occurrenceId: AM_ID, lookupId: "amfingerprint01", noticeId: "x", labels: { service: "orders" }, alertname: "", claim: "", serviceId: "" });
+  const [row] = await box.stored();
+  assert.deepEqual([row.namespace, row.incidentId], ["second-start", `alertmanager:${AM_ID}`]);
+  assert.notEqual(await trustedOccurrence(box.files.state, row.incidentId), null);
 });
