@@ -19,11 +19,11 @@
 import { randomBytes } from "node:crypto";
 import { link, mkdir, readFile, rename, unlink, writeFile } from "node:fs/promises";
 import path from "node:path";
-import { confirmAlert, parseBaseUrl, parseNotification } from "./alert-sources.mjs";
-import { chatExit } from "./chat-exit.mjs";
+import { confirmAlert, MAX_LINES, parseBaseUrl, parseNotification } from "./alert-sources.mjs";
+import { chatExit, FIELDS } from "./chat-exit.mjs";
 import { canonicalPath } from "./link-path.mjs";
 import { acquireFileLock, FileLockTimeoutError, NotALockError } from "./lock.mjs";
-import { parseSlackIntake, startSlackIntake } from "./slack-intake.mjs";
+import { parseSlackIntake, SLACK_SHAPES, slackKey, slackLabel, slackLimits, startSlackIntake } from "./slack-intake.mjs";
 import { applyConfirmedAlert, knownToChat, loadWebhookConfig, oneLine, withOccurrenceLock } from "./webhooks.mjs";
 import { credentialGuard, plainText, WITHHELD } from "./withhold.mjs";
 
@@ -74,8 +74,6 @@ export const REASONS = Object.freeze({
   "missing-incident-link": "The message has no PagerDuty incident link.",
   "several-incidents": "The message links to more than one PagerDuty incident.",
   "sensitive-id": "The alert id in the message looks like a credential, so it was not kept and the provider was not asked.",
-  "sensitive-message": "The id of the message contains the value of a configured credential, so it was not kept and the provider was not asked again. Check the channel by hand.",
-  "settled-same-second": "An earlier message of the same second was settled when its id contained the value of a configured credential. This can be the same one again, so it was not handled. Check the channel by hand.",
   "sensitive-origin": "The bot id or the app id of the message looks like a credential, so it was not kept and the provider was not asked.",
   "sensitive-answer": "An id or a time in the answer of the provider API looks like a credential, so nothing was stored and no triage ran.",
   "publisher-changed": "The publisher or the provider that was checked when the message arrived is no longer in the config, so the provider was not asked again.",
@@ -98,30 +96,6 @@ export const REASONS = Object.freeze({
   "namespace-not-configured": "The rule names a namespace that is not configured for that cluster.",
   "intake-failed": "The alert was confirmed, and the harness could not finish the triage or save it.",
 });
-
-const ID_WITHHELD = "(id withheld)";
-// Instead of a time in the list of announced messages: ask for this one once.
-const ONCE = "once";
-
-// The next message id after this one that does not hold a credential. An id is a number,
-// so what lies between has the same digits in it and would be refused as well. Returns
-// "" when there is none.
-export function idAfter(id, holds) {
-  let value = id;
-  for (let step = 0; holds(value); step += 1) {
-    if (step > 1_000 || !/^\d+\.\d+$/.test(value)) return "";
-    let end = 1;
-    while (!holds(value.slice(0, end))) end += 1;
-    while (value[end - 1] === ".") end -= 1;
-    // One more at the last digit of the credential, and zeros after it.
-    const unit = 10n ** BigInt(value.slice(end).replace(".", "").length);
-    const digits = String((BigInt(value.replace(".", "")) / unit + 1n) * unit).padStart(value.length - 1, "0");
-    if (digits.length !== value.length - 1) return "";
-    const dot = value.indexOf(".");
-    value = `${digits.slice(0, dot)}.${digits.slice(dot)}`;
-  }
-  return value;
-}
 
 export const GAP_REASONS = Object.freeze({
   "older-than-limit": "older than maxAgeHours, not read",
@@ -239,8 +213,8 @@ async function writeJson(file, value) {
   }
 }
 
-// Create a file, unless one is there by now. It appears with its content in it.
-async function createMissing(file, value) {
+// Create a file that was missing a moment ago. It appears with its content in it.
+async function createMissing(file, value, label) {
   await mkdir(path.dirname(file), { recursive: true });
   const temp = `${file}.${process.pid}.${randomBytes(6).toString("hex")}.tmp`;
   await writeFile(temp, `${JSON.stringify(value, null, 1)}\n`, { encoding: "utf8", flag: "wx", mode: 0o600 });
@@ -248,13 +222,74 @@ async function createMissing(file, value) {
     await link(temp, file);
   } catch (error) {
     if (error?.code !== "EEXIST") throw error;
+    throw new Error(`${label} could not be read. It was left as it is.`);
   } finally {
     await unlink(temp).catch(() => {});
   }
 }
 
-const loadCursors = (file) => readJson(file, { version: 1, channels: {} }, (value) => isObject(value.channels) && Object.values(value.channels).every(isObject), "Chat intake cursor file");
-const loadReview = (file) => readJson(file, { version: 1, notifications: [] }, (value) => Array.isArray(value.notifications), "Chat intake review file");
+const CURSOR_FILE = "Chat intake cursor file";
+const REVIEW_FILE = "Chat intake review file";
+const loadCursors = (file, empty) => readJson(file, empty, (value) => isObject(value.channels) && Object.values(value.channels).every(isObject), CURSOR_FILE);
+const loadReview = (file, empty) => readJson(file, empty, (value) => Array.isArray(value.notifications), REVIEW_FILE);
+const noCursors = () => ({ version: 1, channels: {} });
+const noReview = () => ({ version: 1, notifications: [] });
+
+// Everything in a value that can hold something: each string, and each key.
+function stringsIn(value, out = []) {
+  if (typeof value === "string") out.push(value);
+  else if (value && typeof value === "object") {
+    for (const [key, item] of Object.entries(value)) {
+      if (!Array.isArray(value) && !FIELDS.has(key)) out.push(key);
+      stringsIn(item, out);
+    }
+  }
+  return out;
+}
+// One text to look for a credential in. No credential has the sign between them.
+const joined = (values) => values.join("\0");
+
+// The ids, keys and times in the two files. A name with {} is for the keys under it. A
+// string with its shape is what it says and is not read as a text. Who posted a message
+// and the alert it names came in as texts, so they are read as texts again.
+const TIME = /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?Z$/;
+const NUMBERED = "#\\d{1,2}$";
+const SHAPES = {
+  "channels{}": SLACK_SHAPES.key,
+  "limits{}": new RegExp(`${SLACK_SHAPES.limit.source}|^source:[a-z0-9][a-z0-9-]{0,63}$`),
+  "awaiting{}": SLACK_SHAPES.id,
+  "pending{}": new RegExp(SLACK_SHAPES.id.source.replace("$", NUMBERED)),
+  id: new RegExp(`${SLACK_SHAPES.key.source.replace("$", "/")}${SLACK_SHAPES.id.source.slice(1).replace("$", NUMBERED)}`),
+  channel: SLACK_SHAPES.label,
+  integrationId: /^[a-z0-9][a-z0-9-]{0,63}$/,
+  ...Object.fromEntries(["cursor", "from", "to", "messageId", "handled"].map((name) => [name, SLACK_SHAPES.id])),
+  ...Object.fromEntries(["readAt", "foundAt", "messageAt", "firstSeenAt", "nextAt", "deadline", "startsAt", "awaiting", "limits"].map((name) => [name, TIME])),
+};
+// Text for a person. Nothing looks it up, so it can be withheld like any other text.
+const SHOWN = new Set(["preview", "alert"]);
+
+// What was read back and has no such shape. These are read as texts.
+function textsIn(value, name = "", out = []) {
+  if (typeof value === "string") {
+    if (!SHOWN.has(name) && !SHAPES[name]?.test(value)) out.push(value);
+  } else if (Array.isArray(value)) for (const item of value) textsIn(item, name, out);
+  else if (value && typeof value === "object") {
+    for (const [key, item] of Object.entries(value)) {
+      if (!FIELDS.has(key) && !SHAPES[`${name}{}`]?.test(key)) out.push(key);
+      textsIn(item, FIELDS.has(key) ? key : name, out);
+    }
+  }
+  return out;
+}
+
+// A configured credential stands where chat intake needs the value as it is. The
+// message names the setting, and shows neither the value nor what it was found in.
+class CollisionError extends Error {
+  constructor(message, variable) {
+    super(message);
+    this.variable = variable;
+  }
+}
 
 // What a person reads of a message. The whole text is checked first, as it came. A
 // text that may hold a credential is not shown at all. Otherwise a whole word that
@@ -304,12 +339,13 @@ export function sleepFor(ms, signal) {
 export function createIntake({
   config, clusterConfig, env, files, outbox, print: printed,
   now = () => new Date(), sleep = sleepFor, signal, fetchImpl = globalThis.fetch, triage, execImpl, secrets = [],
-  held = async () => true,
+  held = async () => true, variableOf = () => "",
 }) {
-  // Everything that is printed or written goes through this.
+  // Everything that is printed or triaged goes through this.
   const exit = chatExit(secrets);
   const { guard } = exit;
-  const print = (text) => printed(exit.line(text));
+  const print = (text, head) => printed(exit.line(text, head));
+  const settingOf = (text) => variableOf(text) || "a credential variable";
   const store = {
     clusterConfig,
     stateFile: files.occurrences,
@@ -329,7 +365,14 @@ export function createIntake({
   async function save(file, value) {
     // Another process owns these files once the lock is gone.
     if (!await held()) throw new Error("Chat intake lost its lock on the cursor file or the review file, so it stopped without writing.");
-    await writeJson(file, exit.file(value));
+    // Texts were checked when they came in, and so were ids. What intake makes itself, such
+    // as the id for a time, is checked here. Nothing else is written in its place.
+    const all = joined(stringsIn(value));
+    if (guard.knows(all)) {
+      const setting = settingOf(all);
+      throw new CollisionError(`Chat intake stopped. It would have to write the value of ${setting} into the ${file === files.cursors ? "cursor" : "review"} file as part of an id, a key or a time. The file is as it was last written. Give ${setting} another value and start again.`, setting);
+    }
+    await writeJson(file, value);
   }
 
   // The reader and the socket both change the cursor file. Each write takes what
@@ -373,7 +416,7 @@ export function createIntake({
     }
     row.gaps = [...row.gaps, { ...gap, foundAt: now().toISOString() }].slice(-MAX_GAPS);
     await saveCursors();
-    print(`gap ${channel.label} from ${gap.from} to ${gap.to}: ${GAP_REASONS[gap.reason]}. Check the channel by hand.\n`);
+    print(`${GAP_REASONS[gap.reason]}. Check the channel by hand.\n`, `gap ${channel.label} from ${gap.from} to ${gap.to}: `);
   }
 
   // entry is one alert of one message, or a message that names none.
@@ -399,7 +442,7 @@ export function createIntake({
     };
     review.notifications = [...review.notifications.filter((item) => item.id !== id), row].slice(-MAX_REVIEW_ROWS);
     await save(files.review, review);
-    print(`unverified ${channel.label} ${entry.messageId}: ${REASONS[reason] ?? reason}${readNote(reason)}\n`);
+    print(`${REASONS[reason] ?? reason}${readNote(reason)}\n`, `unverified ${channel.label} ${entry.messageId}: `);
   }
 
   async function clearUnverified(channel, entry) {
@@ -415,7 +458,7 @@ export function createIntake({
     const integration = config.integrations.get(entry.integrationId);
     const noticeId = `${channel.key}/${entry.messageId}`;
     const done = (action, id, rest) => {
-      print(`${action} ${channel.label} ${entry.messageId}: ${integration.id} ${id} ${rest}\n`);
+      print(`${id} ${rest}\n`, `${action} ${channel.label} ${entry.messageId}: ${integration.id} `);
       return null;
     };
     // A webhook can have written the report, into a folder of its own.
@@ -469,7 +512,9 @@ export function createIntake({
     if (note.ignore) return waiting;
     const row = cursors.channels[channel.key];
     const integration = config.integrations.get(note.integrationId);
-    const base = { messageId: note.id, messageAt: note.at, index: 0, integrationId: integration?.id ?? "", provider: integration?.provider ?? "", origin: note.origin, preview: integration ? previewOf(note.preview, guard) : "" };
+    // Read once more as it is written: the words of a preview were moved together.
+    const preview = integration ? previewOf(note.preview, guard) : "";
+    const base = { messageId: note.id, messageAt: note.at, index: 0, integrationId: integration?.id ?? "", provider: integration?.provider ?? "", origin: note.origin, preview: exit.unsafe(preview) ? WITHHELD : preview };
     const { refs, problem } = note.problem ? note : parseNotification(integration.provider, note.texts);
     if (problem) {
       await showUnverified(channel, base, problem);
@@ -478,13 +523,6 @@ export function createIntake({
     // A waiting alert keeps who posted it, and is compared with that again.
     if (exit.given(note.origin)) {
       await showUnverified(channel, base, "sensitive-origin");
-      return waiting;
-    }
-    // Slack can deliver a message again whose id is no longer in any file, after the
-    // credential changed back. The review row still says when it was posted.
-    if (channel.compare(note.id, row.cursor) <= 0 && !expected.has(`${channel.key}/${note.id}`)
-      && review.notifications.some((item) => item.messageId === ID_WITHHELD && item.channel === channel.label && item.messageAt === note.at)) {
-      await showUnverified(channel, base, "settled-same-second");
       return waiting;
     }
     for (const [index, ref] of refs.entries()) {
@@ -522,13 +560,6 @@ export function createIntake({
     let changed = false;
     for (const [part, entry] of Object.entries(row.pending)) {
       if (signal?.aborted) return;
-      const notice = settleUnsafe(channel, part, entry);
-      if (notice) {
-        await save(files.review, review);
-        await saveCursors();
-        print(notice);
-        continue;
-      }
       const late = !(time() < Date.parse(entry.deadline));
       if (!late && time() < Date.parse(entry.nextAt)) continue;
       const left = await attempt(channel, entry);
@@ -559,15 +590,15 @@ export function createIntake({
     return Math.max(1_000, first - time());
   }
 
-  // A message id cannot be changed, and everything that is kept of a message has it.
-  // One with the digits of a configured credential is not handled.
+  // A message id cannot be changed, and everything that is kept of a message has it. One
+  // that a configured credential stands in, by itself or in a key with it, is not
+  // handled, and its id is written nowhere. The cursor stays where it is until a later
+  // message moves it on.
   const refused = new Set();
-  // The announced messages in the cursor file at the start. None of them was handled.
-  const expected = new Set();
   function refusedId(channel, id) {
-    if (!guard.holds(id)) return false;
     const key = `${channel.key}/${id}`;
-    if (!refused.has(key)) print(`unverified ${channel.label}: a message was not handled, because its id contains the value of a configured credential. Check the channel by hand.\n`);
+    if (!guard.knows(joined(Array.from({ length: MAX_LINES }, (_, index) => `${key}#${index}`)))) return false;
+    if (!refused.has(key)) print("a message was not handled, because its id contains the value of a configured credential. Check the channel by hand.\n", `unverified ${channel.label}: `);
     refused.add(key);
     return true;
   }
@@ -651,13 +682,19 @@ export function createIntake({
         await finish(id, {});
         continue;
       }
+      // Announced long ago, by a listener that then stopped.
+      if (channel.compare(id, floor) < 0) {
+        await saveGap(channel, { from: id, to: id, reason: "older-than-limit" });
+        await finish(id, {});
+        continue;
+      }
       // Counted from the start of this read: a message that was announced while the
       // ones above were triaged is not in it, and the next read finds it.
       const overdue = !(started.getTime() - Date.parse(row.awaiting[id]) < ANNOUNCED_MS);
       const note = overdue || channel.compare(id, after) <= 0 ? await channel.one(id) : null;
       if (note) await read(note);
       else if (overdue) {
-        if (row.awaiting[id] !== ONCE) await saveGap(channel, { from: id, to: id, reason: "announced-missing" });
+        await saveGap(channel, { from: id, to: id, reason: "announced-missing" });
         await finish(id, {});
       }
     }
@@ -667,26 +704,49 @@ export function createIntake({
     return Object.keys(row.awaiting).length > 0;
   }
 
-  // Load both files. This comes before the first request, because the cursor file
-  // says when Slack may be asked again.
-  async function load() {
+  // Load both files. This comes before the first request, because the cursor file says
+  // when Slack may be asked again.
+  async function load(channels) {
     // From now on both files say what they are, before anything is asked over the
     // network. A process that is told to use one of them for something else finds
     // that out before it writes, and so does this one. A process that uses the file as
     // its occurrence store reads and writes it under this lock, so it is done or has
-    // not begun.
-    cursors = await withOccurrenceLock(files.cursors, async () => {
-      await createMissing(files.cursors, { version: 1, channels: {} });
-      return loadCursors(files.cursors);
-    });
-    review = await withOccurrenceLock(files.review, async () => {
-      await createMissing(files.review, { version: 1, notifications: [] });
-      return loadReview(files.review);
-    });
+    // not begun. A missing file is created only after both were checked.
+    await withOccurrenceLock(files.cursors, () => withOccurrenceLock(files.review, async () => {
+      const empty = { cursors: noCursors(), review: noReview() };
+      cursors = await loadCursors(files.cursors, empty.cursors);
+      review = await loadReview(files.review, empty.review);
+      checkLoaded(channels);
+      if (cursors === empty.cursors) await createMissing(files.cursors, noCursors(), CURSOR_FILE);
+      if (review === empty.review) await createMissing(files.review, noReview(), REVIEW_FILE);
+    }));
     if (!isObject(cursors.limits)) cursors.limits = {};
     for (const row of Object.values(cursors.channels)) {
       for (const name of ["pending", "awaiting"]) if (!isObject(row[name])) row[name] = {};
       for (const name of ["gaps", "handled"]) if (!Array.isArray(row[name])) row[name] = [];
+    }
+  }
+
+  // Both files can be older than a credential that is configured now. Then nothing is
+  // changed and nobody is asked: the operator corrects the setting, and the next start
+  // goes on from the same place.
+  function checkLoaded(channels) {
+    for (const [name, value] of [["cursor", cursors], ["review", review]]) {
+      const all = joined(stringsIn(value));
+      if (guard.knows(all)) {
+        const setting = settingOf(all);
+        throw new CollisionError(`Chat intake did not start. The ${name} file contains the value of ${setting}. Nothing was changed. Give ${setting} another value and start again.`, setting);
+      }
+      if (exit.given(textsIn(value))) throw new Error(`Chat intake did not start. The ${name} file has something that may be a credential where an id or a key belongs. It was left as it is.`);
+    }
+    // What the first write of this start holds.
+    const first = joined([now().toISOString(), ...channels.filter((channel) => !cursors.channels[channel.key]).map((channel) => channel.idAt(now()))]);
+    if (guard.knows(first)) {
+      const setting = settingOf(first);
+      throw new CollisionError(`Chat intake did not start. The present time, or a message id of it, contains the value of ${setting}. Nothing was changed. Give ${setting} another value and start again.`, setting);
+    }
+    for (const entry of [...review.notifications, ...Object.values(cursors.channels).flatMap((row) => Object.values(isObject(row.pending) ? row.pending : {}))]) {
+      for (const name of SHOWN) if (isObject(entry) && exit.unsafe(entry[name])) entry[name] = WITHHELD;
     }
   }
 
@@ -695,115 +755,10 @@ export function createIntake({
   async function begin(channels) {
     for (const channel of channels) {
       if (cursors.channels[channel.key]) continue;
-      const cursor = channel.idAt(now());
-      refuseEveryId(channel, cursor, idAfter(cursor, exit.given));
-      cursors.channels[channel.key] = { cursor, readAt: now().toISOString(), gaps: [], pending: {}, awaiting: {}, handled: [] };
+      cursors.channels[channel.key] = { cursor: channel.idAt(now()), readAt: now().toISOString(), gaps: [], pending: {}, awaiting: {}, handled: [] };
       await saveCursors();
-      print(`${channel.label}: first start. Messages from now on are read.\n`);
+      print("first start. Messages from now on are read.\n", `${channel.label}: `);
     }
-  }
-
-  // Until the next safe id every message would be refused. When that is not now, there is
-  // nothing to wait for. A minute is for a clock that is not exact, and the cursor can be
-  // ahead of the clock.
-  function refuseEveryId(channel, cursor, next) {
-    const from = Math.max(time(), Number(cursor) * 1000);
-    if (next && channel.compare(next, channel.idAt(new Date(from + 60_000))) <= 0) return;
-    throw new Error("Every message id of this time contains the value of a configured credential, so chat intake cannot start. Use a longer credential.");
-  }
-
-  // A row of the review file whose message id may not be written. Nobody needs the id
-  // again: the row is what a person reads.
-  const hidden = new WeakMap();
-  function hideRow(row) {
-    hidden.set(row, row.id);
-    let n = 1;
-    while (review.notifications.some((item) => item.id === `withheld-${n}`)) n += 1;
-    row.id = `withheld-${n}`;
-    row.messageId = ID_WITHHELD;
-  }
-
-  // An alert that waits, with a credential in what is kept of it. It came in before that
-  // credential was configured, or an earlier version let it in. It is settled in memory:
-  // nobody is asked about it, and no cluster is read. Returns what to print, or "".
-  function settleUnsafe({ key, label }, part, entry) {
-    const inMessage = exit.given([part, entry.messageId]);
-    const { origin, lookupId, occurrenceId, startsAt, hint, reason, firstSeenAt, preview } = entry;
-    if (!inMessage && !exit.given([origin, lookupId, occurrenceId, startsAt, hint])) return "";
-    let row = review.notifications.find((item) => (hidden.get(item) ?? item.id) === `${key}/${part}`);
-    if (!row) {
-      row = { id: `${key}/${part}`, status: "unverified", channel: label, messageId: entry.messageId, messageAt: entry.messageAt, firstSeenAt, provider: entry.provider, integrationId: entry.integrationId, preview };
-      review.notifications = [...review.notifications, row].slice(-MAX_REVIEW_ROWS);
-    }
-    // The cluster was read for an alert that then could not be saved.
-    const read = reason === "intake-failed" ? "" : readNote("sensitive-id");
-    Object.assign(row, { reason: inMessage ? "sensitive-message" : exit.given(origin) ? "sensitive-origin" : "sensitive-id", alert: "", pending: false });
-    if (inMessage && !hidden.has(row)) hideRow(row);
-    refused.add(`${key}/${entry.messageId}`);
-    delete cursors.channels[key].pending[part];
-    return `unverified ${label} ${row.messageId}: ${REASONS[row.reason]}${read}\n`;
-  }
-
-  // Both files can be older than a credential that is configured now. What has it in a
-  // place that is written again as it is goes here, before the first write and the first
-  // request. exit.file does the rest.
-  async function dropUnsafe(configured) {
-    const said = [];
-    let rows = 0;
-    let changed = false;
-    for (const row of review.notifications.filter(isObject)) {
-      if (exit.name(String(row.id)) || exit.given(row.messageId)) {
-        hideRow(row);
-        // One that still waits is named below.
-        if (!row.pending) rows += 1;
-        changed = true;
-      }
-      if (exit.given([row.alert, row.preview])) changed = true;
-      if (exit.given(row.alert)) row.alert = "";
-    }
-    if (rows > 0) said.push(`review: the message id of ${rows} row(s) was removed, because it contains the value of a configured credential.\n`);
-    for (const [key, row] of Object.entries(cursors.channels)) {
-      const channel = configured.get(key);
-      const label = channel?.label ?? key;
-      for (const [part, entry] of Object.entries(row.pending)) {
-        const notice = isObject(entry) ? settleUnsafe({ key, label }, part, entry) : "";
-        if (notice) said.push(notice);
-      }
-      for (const id of Object.keys(row.awaiting)) {
-        if (!exit.given(id)) continue;
-        refusedId({ key, label }, id);
-        delete row.awaiting[id];
-        changed = true;
-      }
-      const before = JSON.stringify([row.cursor, row.gaps, row.handled]);
-      row.handled = row.handled.filter((id) => !exit.given(id));
-      if (exit.given(row.cursor)) {
-        const next = idAfter(row.cursor, exit.given);
-        if (channel) refuseEveryId(channel, row.cursor, next);
-        row.cursor = next;
-        if (channel) {
-          // The cursor stands for a message that was handled, and nobody looked for this one.
-          row.awaiting[row.cursor] = ONCE;
-        }
-      }
-      for (const gap of row.gaps.filter(isObject)) for (const end of ["from", "to"]) if (exit.given(gap[end])) gap[end] = idAfter(gap[end], exit.given) || ID_WITHHELD;
-      if (JSON.stringify([row.cursor, row.gaps, row.handled]) !== before) {
-        said.push(`${label}: message ids that contain the value of a configured credential were removed from the cursor file.\n`);
-        changed = true;
-      }
-      for (const id of Object.keys(row.awaiting)) expected.add(`${key}/${id}`);
-      // A channel that is no longer configured, and that nothing safe is left of.
-      if (!channel && (row.cursor === "" || exit.name(key))) {
-        delete cursors.channels[key];
-        changed = true;
-      }
-    }
-    for (const key of Object.keys(cursors.limits)) if (exit.name(key)) delete cursors.limits[key];
-    if (changed || said.length > 0) {
-      await save(files.review, review);
-      await saveCursors();
-    }
-    for (const text of said) print(text);
   }
 
   // Take up what the last run left. An alert that waits belongs to the publisher and
@@ -815,7 +770,6 @@ export function createIntake({
       const row = cursors.channels[channel.key];
       if (row && !channel.validId(row.cursor)) throw new Error("Chat intake cursor file could not be read. It was left as it is.");
     }
-    await dropUnsafe(configured);
     const alive = new Set();
     let dropped = false;
     for (const [key, row] of Object.entries(cursors.channels)) {
@@ -851,22 +805,27 @@ function flagValue(flags, name) {
   return String(value);
 }
 
-export function formatReview(cursors, review) {
+// Each line, as what stands before a text and the text. A file that a person changed can
+// have anything in the place of an id, and that is a text.
+function reviewLines(cursors, review) {
   const lines = [];
+  const add = (typed, head, text) => lines.push(typed ? [head, text] : ["", `${head}${text}`]);
   for (const [key, row] of Object.entries(cursors.channels)) {
-    lines.push(`${key}: read up to ${row.cursor}`);
+    add(SHAPES["channels{}"].test(key), `${key}: `, `read up to ${row.cursor}`);
     const waiting = Object.keys(row.pending ?? {}).length;
-    if (waiting > 0) lines.push(`  ${waiting} alert(s) still being retried`);
-    for (const gap of row.gaps ?? []) lines.push(`  gap from ${gap.from} to ${gap.to}: ${GAP_REASONS[gap.reason] ?? gap.reason}`);
+    if (waiting > 0) add(false, "", `  ${waiting} alert(s) still being retried`);
+    for (const gap of row.gaps ?? []) add(false, "", `  gap from ${gap.from} to ${gap.to}: ${GAP_REASONS[gap.reason] ?? gap.reason}`);
   }
-  if (review.notifications.length === 0) lines.push("No unverified notification.");
-  else lines.push(`${review.notifications.length} unverified notification(s). None is an incident.`);
+  if (review.notifications.length === 0) add(false, "", "No unverified notification.");
+  else add(false, "", `${review.notifications.length} unverified notification(s). None is an incident.`);
   for (const row of review.notifications) {
-    lines.push(`- ${row.channel} ${row.messageId} ${row.messageAt}${row.integrationId ? ` ${row.integrationId}` : ""}${row.alert ? ` ${row.alert}` : ""}`);
-    lines.push(`  why: ${REASONS[row.reason] ?? row.reason}${readNote(row.reason)}${row.pending ? " It is still being retried." : ""}`);
-    if (row.preview) lines.push(`  text: ${row.preview}`);
+    const id = row.integrationId ? ` ${row.integrationId}` : "";
+    const typed = ["channel", "messageId", "messageAt"].every((name) => SHAPES[name].test(row[name])) && (!id || SHAPES.integrationId.test(row.integrationId));
+    add(typed, `- ${row.channel} ${row.messageId} ${row.messageAt}${id}`, row.alert ? ` ${row.alert}` : "");
+    add(false, "", `  why: ${REASONS[row.reason] ?? row.reason}${readNote(row.reason)}${row.pending ? " It is still being retried." : ""}`);
+    if (row.preview) add(false, "", `  text: ${row.preview}`);
   }
-  return `${lines.join("\n")}\n`;
+  return lines;
 }
 
 // Names that the harness gives to its own files: locks, claims, temporary files and
@@ -939,24 +898,38 @@ async function namedVariables(...configFiles) {
 
 const secretsOf = (names, env) => names.filter((name) => !NOT_A_SECRET.has(name)).map((name) => env?.[name]);
 
-// What the listener writes into its files and prints as it is: the paths and the ids of
-// the config. They are needed as they are, so one with a credential in it is refused.
+// The variable whose value stands in a text.
+const variableIn = (names, env) => (text) => names.find((name) => !NOT_A_SECRET.has(name) && credentialGuard([env[name]]).knows(text)) ?? "";
+
+// What the listener writes into its files and prints as it is: the paths, the ids of the
+// config and what is built from them. They are needed as they are, so one with a credential
+// in it is refused. An id or a key is only compared with the configured values.
 function refuseSensitiveSettings({ files, given, outbox, config, names, env }) {
   const { slack } = config;
-  const settings = [
+  const integrations = [...config.integrations.values()];
+  const keys = slack.channels.map((channel) => slackKey(slack.workspaceId, channel.id));
+  const texts = [
     ...Object.entries({ state: "occurrences", cursors: "cursors", review: "review" }).flatMap(([flag, name]) => [[`The path of --${flag}`, given[name]], [`The path of --${flag}`, files[name]]]),
     ["The path of --outbox", outbox],
+    ...integrations.flatMap((integration) => integration.rules.flatMap((rule) => [rule.cluster, rule.namespace].map((name) => ["A cluster or namespace of a rule in the webhook config", name]))),
+  ];
+  const ids = [
     ["The Slack workspace id in the chat intake config", slack.workspaceId],
     ...slack.channels.flatMap((channel) => [["A channel id in the chat intake config", channel.id],
       ...channel.publishers.flatMap((publisher) => [publisher.botId, publisher.appId].map((id) => ["A publisher id in the chat intake config", id]))]),
-    ...[...config.integrations.values()].flatMap((integration) => [["An integration id in the webhook config", integration.id],
-      ...integration.rules.flatMap((rule) => [rule.cluster, rule.namespace].map((name) => ["A cluster or namespace of a rule in the webhook config", name]))]),
+    ...integrations.map((integration) => ["An integration id in the webhook config", integration.id]),
+    // The keys as they are written, with the signs between their parts.
+    ...[...keys.map((key) => `${key}/`), ...slack.channels.map((channel) => slackLabel(channel.id)), ...slackLimits(slack.workspaceId)].map((key) => ["A key that is built from the Slack ids in the chat intake config", key]),
+    ...integrations.map((integration) => ["A key that is built from an integration id in the webhook config", `source:${integration.id}`]),
+    ...["#0", "unverified", "firing", "resolved", ...integrations.map((integration) => integration.provider), ...Object.keys(REASONS), ...Object.keys(GAP_REASONS)].map((word) => ["A fixed part of what chat intake writes", word]),
   ];
   const guard = credentialGuard(secretsOf(names, env));
-  for (const [what, value] of settings) {
-    if (!guard.holds(value)) continue;
-    const owner = names.find((name) => !NOT_A_SECRET.has(name) && credentialGuard([env[name]]).knows(value));
-    throw new Error(`${what} ${owner ? `contains the value of ${owner}` : "may contain a credential"}, and chat intake would write or print it. Change one of them.`);
+  for (const [list, test] of [[texts, guard.holds], [ids, guard.knows]]) {
+    for (const [what, value] of list) {
+      if (!test(value)) continue;
+      const variable = variableIn(names, env)(value);
+      throw new CollisionError(`${what} ${variable ? `contains the value of ${variable}` : "may contain a credential"}, and chat intake would write or print it. Change one of them.`, variable);
+    }
   }
 }
 
@@ -971,7 +944,10 @@ export async function runChatIntakeCommand(call) {
     // The message can name a path or quote an answer.
     const said = String(error?.message ?? error);
     if (!exit.unsafe(said)) throw error;
-    throw new Error(`Chat intake stopped with an error. ${exit.line(said)}`);
+    // The words of the message can have a short credential in them by chance. The name of
+    // the variable is what the operator needs.
+    const hint = error?.variable && !exit.unsafe(error.variable) ? ` ${error.variable}` : "";
+    throw new Error(`Chat intake stopped with an error. ${exit.line(said)}${hint}`);
   }
 }
 
@@ -986,7 +962,7 @@ async function runCommand({ positionals, flags, stdout, env, loadClusters, signa
   if (new Set(Object.values(given).map((file) => path.resolve(file))).size !== 3) throw new Error("--state, --cursors and --review must be three different files.");
   if (sub === "review") {
     const files = await resolveFiles(given);
-    stdout(formatReview(await loadCursors(files.cursors), await loadReview(files.review)).split("\n").map(exit.line).join("\n"));
+    stdout(reviewLines(await loadCursors(files.cursors, noCursors()), await loadReview(files.review, noReview())).map(([head, text]) => `${exit.line(text, head).trimEnd()}\n`).join(""));
     return 0;
   }
   let raw;
@@ -1042,6 +1018,7 @@ async function runCommand({ positionals, flags, stdout, env, loadClusters, signa
       outbox,
       print: stdout,
       secrets: secretsOf([...known, ...names, ...foreign], env),
+      variableOf: variableIn([...known, ...names, ...foreign], env),
       ...options,
       held: listener.held,
       signal: stop.signal,

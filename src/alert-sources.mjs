@@ -12,7 +12,7 @@ import { credentialGuard, WITHHELD } from "./withhold.mjs";
 
 export const MAX_SOURCE_BYTES = 8 * 1024 * 1024;
 const SOURCE_TIMEOUT_MS = 15_000;
-const MAX_LINES = 50;
+export const MAX_LINES = 50;
 
 // One alert per line, and nothing else on the line.
 const MARKER = "kafka-sre-alert";

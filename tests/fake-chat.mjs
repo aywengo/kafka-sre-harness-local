@@ -91,6 +91,7 @@ function readFrames(socket, onText) {
 export async function startFakeSlack() {
   const slack = {
     team: WORKSPACE,
+    channels: CHANNELS,
     scopes: "channels:history",
     pageSize: 200,
     messages: [],
@@ -122,7 +123,7 @@ export async function startFakeSlack() {
     if (method === "apps.connections.open") return send({ ok: true, url: `ws://127.0.0.1:${slack.port}/link/?ticket=${TICKET}` });
     if (method === "conversations.history") {
       const channel = url.searchParams.get("channel");
-      if (!CHANNELS.includes(channel)) return send({ ok: false, error: "channel_not_found" });
+      if (!slack.channels.includes(channel)) return send({ ok: false, error: "channel_not_found" });
       const latest = url.searchParams.get("latest") ?? "9";
       const inclusive = url.searchParams.get("inclusive") === "true";
       const oldest = url.searchParams.get("oldest") ?? "0";
@@ -159,7 +160,7 @@ export async function startFakeSlack() {
   slack.announce = (event, extra = {}) => {
     envelopes += 1;
     const id = `envelope-${envelopes}`;
-    slack.frame({ type: "events_api", envelope_id: id, accepts_response_payload: false, payload: { type: "event_callback", team_id: WORKSPACE, api_app_id: "A0INTAKE01", event: { channel: CHANNEL, ...event }, ...extra } });
+    slack.frame({ type: "events_api", envelope_id: id, accepts_response_payload: false, payload: { type: "event_callback", team_id: slack.team, api_app_id: "A0INTAKE01", event: { channel: CHANNEL, ...event }, ...extra } });
     return id;
   };
   // A message goes into the history, and the socket says so unless told not to.

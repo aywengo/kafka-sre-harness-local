@@ -33,6 +33,17 @@ const CHANNEL = /^[CG][A-Z0-9]{2,20}$/;
 const APP = /^A[A-Z0-9]{2,20}$/;
 const BOT = /^B[A-Z0-9]{2,20}$/;
 const MESSAGE_TS = /^\d{10}\.\d{6}$/;
+const METHODS = ["auth.test", "apps.connections.open", "conversations.history"];
+// What the core keeps of Slack, and its shape.
+export const slackKey = (workspaceId, channelId) => `slack:${workspaceId}:${channelId}`;
+export const slackLabel = (channelId) => `slack ${channelId}`;
+export const slackLimits = (workspaceId) => METHODS.map((method) => slackKey(workspaceId, method));
+export const SLACK_SHAPES = Object.freeze({
+  key: /^slack:T[A-Z0-9]{2,20}:[CG][A-Z0-9]{2,20}$/,
+  label: /^slack [CG][A-Z0-9]{2,20}$/,
+  limit: /^slack:T[A-Z0-9]{2,20}:[a-z.]+$/,
+  id: MESSAGE_TS,
+});
 const HISTORY_SCOPE = { public: "channels:history", private: "groups:history" };
 // A new top-level message. The other subtypes are joins, topic changes, edits
 // and deletions, which are not messages anyone posted.
@@ -107,7 +118,7 @@ export function parseSlackIntake(raw, { integrations, credentialName }) {
 async function call(method, params, token, { apiUrl, httpMethod, intake }) {
   const url = new URL(`${apiUrl}/${method}`);
   for (const [key, value] of Object.entries(params)) if (value !== "") url.searchParams.set(key, String(value));
-  const limit = `slack:${intake.config.slack.workspaceId}:${method}`;
+  const limit = slackKey(intake.config.slack.workspaceId, method);
   for (let attempt = 1; ; attempt += 1) {
     for (;;) {
       const retryAt = intake.blockedUntil(limit);
@@ -263,8 +274,8 @@ function slackChannel(entry, { settings, self, intake, token }) {
     return { body, notes };
   };
   return {
-    key: `slack:${settings.workspaceId}:${entry.id}`,
-    label: `slack ${entry.id}`,
+    key: slackKey(settings.workspaceId, entry.id),
+    label: slackLabel(entry.id),
     slackId: entry.id,
     compare: compareTs,
     idAt: slackTs,
@@ -398,7 +409,7 @@ function runSocket(address, { settings, self, channels, wake, intake, WebSocketI
       if (!channel) return;
       const topLevel = event.thread_ts === undefined || event.thread_ts === event.ts;
       if (event.hidden === true || !POSTED.has(event.subtype) || !topLevel || typeof event.ts !== "string" || !MESSAGE_TS.test(event.ts)) {
-        intake.print(`ignored ${channel.label}: an edit, a deletion, a thread reply or a channel change is not an alert.\n`);
+        intake.print("an edit, a deletion, a thread reply or a channel change is not an alert.\n", `ignored ${channel.label}: `);
         return;
       }
       if (await intake.announce(channel, event.ts)) wake();
@@ -423,7 +434,6 @@ export async function startSlackIntake(intake, { WebSocketImpl, tickMs = TICK_MS
   const botToken = intake.env[settings.botTokenEnv];
   if (!/^(?:xoxe\.)?xapp-/.test(appToken)) throw new Error(`The variable ${settings.appTokenEnv} does not hold an app-level token (xapp-).`);
   if (!/^(?:xoxe\.)?xoxb-/.test(botToken)) throw new Error(`The variable ${settings.botTokenEnv} does not hold a bot token (xoxb-).`);
-  await intake.load();
 
   let backoff = backoffMs;
   const pause = async (error, signal, atMostMs = Infinity) => {
@@ -437,6 +447,7 @@ export async function startSlackIntake(intake, { WebSocketImpl, tickMs = TICK_MS
   const live = { ...intake, signal: AbortSignal.any([intake.signal, failed.signal]) };
   const self = { botId: "", userId: "", appId: "" };
   const channels = settings.channels.map((entry) => slackChannel(entry, { settings, self, intake: live, token: botToken }));
+  await intake.load(channels);
   await intake.open(channels);
   while (!self.botId) {
     if (intake.signal.aborted) return;

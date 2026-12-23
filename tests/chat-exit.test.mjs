@@ -77,6 +77,9 @@ const DIGITS = "424242";
 const TOKEN = "AKIAPRIVATE012345678";
 const CREDENTIALS = { ...ENV, LOCAL_LLM_API_KEY: LOWER, JIRA_API_TOKEN: UPPER, SLACK_REFRESH_TOKEN: DIGITS };
 const BANNED = [LOWER, UPPER, DIGITS, TOKEN, "SHOULD_NOT_APPEAR"];
+// The names of temporary files and the owner of a lock are random, and can have the digits
+// in them by chance.
+const RANDOM = /(?<![0-9a-z])(?:[0-9a-f]{12,}|[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})(?![0-9a-z])/g;
 
 const VARIANTS = {
   lower: () => LOWER,
@@ -264,23 +267,37 @@ async function attempt(scene, target, variant, { seen, later = false, once = fal
       world.out.length = 0;
     }
     if (left || later) await review();
+    const kept = async () => Object.fromEntries(await Promise.all(["cursors", "review", "state"].map(async (name) => [name, await readFile(flags[name], "utf8").catch(() => null)])));
+    const before = await kept();
     if (!once && (scene.down || left || later)) {
       world.shift = 120_000;
       await listen(world, { down: false });
     }
+    const refused = world.out.some((text) => text.includes("Chat intake did not start."));
+    const after = await kept();
     await review();
     watched.delete(path.basename(dir));
     const leaks = [];
+    // A start that was refused leaves every file as it was, and asks nobody.
+    if (refused && (left || later)) {
+      if (JSON.stringify(after) !== JSON.stringify(before)) leaks.push(`${target} (${variant}): a refused start changed a file`);
+      if (world.asked > 0) leaks.push(`${target} (${variant}): a refused start asked somebody`);
+    }
     for (const [where, text] of [...writes, ...world.out.map((text) => ["output", text])]) {
       // The names of the files are the operator's own choice when a path is what changed.
       if (where === "a file name" && target.startsWith("path")) continue;
       // Rows that are in the occurrence store stay as they are. It belongs to webhooks too.
       if (target.startsWith("file state") && /^webhooks\.json\..*tmp$/.test(where)) continue;
-      for (const value of BANNED) if (text.includes(value)) leaks.push(`${target} (${variant}): ${value} in ${where.replace(/\.\d+\.[0-9a-f]+\.tmp$/, "")}`);
+      for (const value of BANNED) if (text.replace(RANDOM, "").includes(value)) leaks.push(`${target} (${variant}): ${value} in ${where.replace(/\.\d+\.[0-9a-f]+\.tmp$/, "")}`);
     }
-    const kept = {};
-    for (const name of ["cursors", "review", "state"]) kept[name] = await readFile(flags[name], "utf8").then(JSON.parse).catch(() => null);
-    return { leaks, changed, configured, out: world.out.join(""), files: kept, ts: world.posted.ts, asked: world.asked, writes };
+    const files_ = Object.fromEntries(Object.entries(await kept()).map(([name, text]) => {
+      try {
+        return [name, JSON.parse(text)];
+      } catch {
+        return [name, null];
+      }
+    }));
+    return { leaks, changed, configured, refused, out: world.out.join(""), files: files_, ts: world.posted.ts, asked: world.asked, writes };
   } finally {
     watched.delete(path.basename(dir));
     await rm(dir, { recursive: true, force: true });
@@ -337,11 +354,11 @@ for (const name of ["a source that is down, and a restart when it is back", "Pag
     const places = [...seen].filter((place) => /^(?:frame|history|pagerduty|alertmanager)/.test(place) && !place.endsWith("}"));
     const results = await all(places.flatMap((place) => variantsOf(place).map((variant) => () => attempt(SCENES[name], place, variant, { later: true }))));
     assert.deepEqual([...new Set(results.flatMap((result) => result.leaks))], []);
-    // The message id, the publisher and the alert id are what cannot be written. After the
-    // restart nobody is asked about such an alert, and no cluster is read.
+    // The message id, the publisher and the alert id are kept as they are. A credential in
+    // one of them refuses the start.
     assert.equal(plain.asked > 1, true);
     const digits = await attempt(SCENES[name], "history.messages[0].ts", "digits", { later: true });
-    assert.deepEqual([digits.changed.endsWith(DIGITS), digits.asked, /investigated/.test(digits.out)], [true, 0, false], digits.out);
+    assert.deepEqual([digits.changed.endsWith(DIGITS), digits.refused, digits.asked, /investigated/.test(digits.out)], [true, true, 0, false], digits.out);
   });
 }
 
@@ -372,11 +389,11 @@ test("exit: a credential in any one string or key of a file that a start reads b
   const results = await all(tasks);
   assert.equal(results.length > 300, true, String(results.length));
   assert.deepEqual([...new Set(results.flatMap((result) => result.leaks))], []);
-  // An alert that waits and must not be written is settled: no request, no cluster read.
+  // An alert that waits with a credential in it refuses the start: no request, no cluster read.
   const settled = results.filter(({ place, changed, variant }) => changed && (/\.pending\..*\.(?:messageId|lookupId|occurrenceId|startsAt|origin\.botId|origin\.appId)$/.test(place)
     || (/\.pending\{\d/.test(place) && ["after", "digits"].includes(variant))));
   assert.equal(settled.length > 15, true, String(settled.length));
-  for (const { place, variant, asked, out } of settled) assert.equal(asked, 0, `${place} ${variant}\n${out}`);
+  for (const { place, variant, asked, refused, out } of settled) assert.deepEqual([asked, refused], [0, true], `${place} ${variant}\n${out}`);
   assert.deepEqual(outside, []);
 });
 

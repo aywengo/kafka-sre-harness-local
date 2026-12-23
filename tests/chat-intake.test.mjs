@@ -12,7 +12,7 @@ import path from "node:path";
 import test from "node:test";
 import { parseNotification, sameStart } from "../src/alert-sources.mjs";
 import { chatExit } from "../src/chat-exit.mjs";
-import { idAfter, parseChatIntakeConfig, previewOf, runChatIntakeCommand, sleepFor } from "../src/chat-intake.mjs";
+import { parseChatIntakeConfig, previewOf, runChatIntakeCommand, sleepFor } from "../src/chat-intake.mjs";
 import { listEnvironments } from "../src/environments.mjs";
 import { acquireFileLock, FileLockTimeoutError, NotALockError, withStateLock } from "../src/lock.mjs";
 import { buildApproval, buildPlan, runRunbookExecutorCommand } from "../src/runbook-executor.mjs";
@@ -3707,7 +3707,7 @@ test("round 8, 7: a clean description beside a withheld summary keeps its length
   assert.equal(markdown.includes("not a measurement. Claim: Second. Provider: "), true);
 });
 
-test("round 8: a waiting alert with a credential in its id is settled at the start, and the provider is not asked", async (t) => {
+test("round 8: a waiting alert with a credential in its id refuses the start, and goes on when the credential was corrected", async (t) => {
   const box = await world(t);
   box.providers.fail["/am/"] = { status: 503 };
   const first = await box.connected();
@@ -3717,12 +3717,13 @@ test("round 8: a waiting alert with a credential in its id is settled at the sta
   await first.end();
   const asked = box.providers.calls.length;
   box.shift = 120_000;
-  const second = box.start({}, { ...ENV, LOCAL_LLM_API_KEY: "amfingerprint01" });
-  await until(() => second.out.includes("Connected to Slack."), () => second.out);
+  await isRefused(box, { LOCAL_LLM_API_KEY: "amfingerprint01" }, ["amfingerprint01"]);
+  box.providers.fail = {};
+  const second = await box.connected();
+  await until(() => /(?:^|\n)investigated /.test(second.out), () => second.out);
   await second.end();
-  assert.equal(box.providers.calls.length, asked);
-  assert.deepEqual((await box.rows()).map((row) => [row.reason, row.alert, row.pending]), [["sensitive-id", "", false]]);
-  assert.equal((await readFile(box.files.cursors, "utf8")).includes("amfingerprint01"), false);
+  assert.equal(box.providers.calls.length, asked + 1);
+  assert.deepEqual(await box.rows(), []);
 });
 
 test("round 8: the key of a model that config/llm.json names is withheld as well", async (t) => {
@@ -3789,189 +3790,6 @@ test("round 9: a Bearer value of signs, or one that looks like a word, is withhe
   for (const text of BEARER_ALONE) for (const kept of await everything(box)) assert.equal(kept.includes(text), false, text);
 });
 
-// The alert waits when the credential is not configured yet. The next start has it.
-const DIGITS = "424242";
-async function waitingWithDigits(t) {
-  const box = await world(t);
-  box.providers.fail["/am/"] = { status: 503 };
-  const first = await box.connected();
-  // One second back, so that the id is not in the future.
-  const ts = await box.post(first, { ...await fixture("alertmanager-line"), ts: `${Math.floor(Date.now() / 1000) - 1}.${DIGITS}` });
-  await until(async () => Object.keys((await channelRow(box)).pending).length === 1, () => first.out);
-  await first.end();
-  box.providers.fail = {};
-  box.shift = 120_000;
-  return { box, ts, asked: box.providers.calls.length };
-}
-const NEW_CREDENTIAL = { ...ENV, GRAFANA_READ_TOKEN: DIGITS };
-
-test("round 9: a waiting alert is settled at the start when a new credential is in its message id", async (t) => {
-  const { box, ts, asked } = await waitingWithDigits(t);
-  for (const file of [box.files.cursors, box.files.review]) assert.equal((await readFile(file, "utf8")).includes(ts), true);
-  const line = await fixture("alertmanager-line");
-  for (let start = 0; start < 2; start += 1) {
-    const run = box.start({}, NEW_CREDENTIAL);
-    await until(() => run.out.includes("Connected to Slack."), () => run.out);
-    // Slack has the message, and announces it once more. The next one is triaged.
-    box.slack.announce({ ...line, ts });
-    if (start === 1) await box.post(run, line);
-    await run.end();
-    assert.equal(run.out.includes("unverified slack C0EXAMPLE1 (id withheld): The id of the message contains the value of a configured credential"), start === 0, run.out);
-    assert.equal(/\ninvestigated /.test(run.out), start === 1, run.out);
-    assert.equal(box.providers.calls.length, asked + start);
-    assert.equal(box.reads.length > 0, start === 1);
-    for (const text of [run.out, await readFile(box.files.cursors, "utf8"), await readFile(box.files.review, "utf8")]) assert.equal(text.includes(DIGITS), false, text);
-    assert.deepEqual((await box.rows()).map((row) => [row.id, row.messageId, row.reason, row.alert, row.pending]), [["withheld-1", "(id withheld)", "sensitive-message", "", false]]);
-  }
-  // The old credential again: nothing waits any more, also when Slack delivers it once more.
-  const reads = box.reads.length;
-  const last = await box.connected();
-  box.slack.announce({ ...line, ts });
-  await until(() => last.out.includes(`${ts}: An earlier message of the same second was settled`), () => last.out);
-  await last.end();
-  assert.equal(box.providers.calls.length, asked + 1);
-  assert.equal(box.reads.length, reads);
-  assert.deepEqual((await channelRow(box)).pending, {});
-  assert.deepEqual((await box.rows()).map((row) => [row.messageId, row.reason]), [["(id withheld)", "sensitive-message"], [ts, "settled-same-second"]]);
-});
-
-test("round 9: a safe message of the same second that was announced before the restart is still read", async (t) => {
-  const { box, ts } = await waitingWithDigits(t);
-  const other = ts.replace(DIGITS, "100000");
-  const cursors = await box.json("cursors");
-  const [row] = Object.values(cursors.channels);
-  row.cursor = `${Number(ts.split(".")[0]) + 1}.000100`;
-  row.awaiting = { [other]: new Date().toISOString() };
-  await writeFile(box.files.cursors, JSON.stringify(cursors));
-  box.slack.post({ ...await fixture("alertmanager-line"), ts: other }, { announce: false });
-  const run = box.start({}, NEW_CREDENTIAL);
-  await until(() => run.out.includes(`\ninvestigated slack C0EXAMPLE1 ${other}: `), () => run.out);
-  await run.end();
-  assert.deepEqual((await box.rows()).map((item) => item.reason), ["sensitive-message"]);
-});
-
-test("round 9: every message id in both files is checked at the start, and the cursor passes only what is refused", async (t) => {
-  const { box, ts } = await waitingWithDigits(t);
-  const [seconds] = ts.split(".");
-  const cursors = await box.json("cursors");
-  const [key] = Object.keys(cursors.channels);
-  const row = cursors.channels[key];
-  row.cursor = ts;
-  row.pending = {};
-  row.awaiting = { [`${seconds - 5}.${DIGITS}`]: new Date().toISOString() };
-  row.handled = [`${seconds - 9}.${DIGITS}`, `${seconds - 8}.000100`, ts];
-  row.gaps = [{ from: `${seconds - 9}.${DIGITS}`, to: ts, reason: "page-limit", foundAt: new Date().toISOString() }];
-  cursors.limits = { [`source:${DIGITS}`]: new Date(0).toISOString() };
-  cursors.channels["slack:T0EXAMPLE1:C0GONE"] = { cursor: ts, readAt: "", gaps: [], pending: {}, awaiting: {}, handled: [ts] };
-  cursors.channels[`slack:T0EXAMPLE1:C${DIGITS}`] = { cursor: ts, readAt: "", gaps: [], pending: {}, awaiting: {}, handled: [] };
-  await writeFile(box.files.cursors, JSON.stringify(cursors));
-  const run = box.start({}, NEW_CREDENTIAL);
-  const next = `${seconds}.424243`;
-  await until(async () => (await channelRow(box)).handled.includes(next), () => run.out);
-  await run.end();
-  const text = await readFile(box.files.cursors, "utf8");
-  assert.equal(text.includes(DIGITS), false, text);
-  assert.equal(run.out.includes(DIGITS), false, run.out);
-  const now = JSON.parse(text);
-  assert.deepEqual(Object.keys(now.channels), [key, "slack:T0EXAMPLE1:C0GONE"]);
-  const { cursor, handled, awaiting, gaps } = now.channels[key];
-  // Slack was asked once for the message that the cursor moved to, and there is none.
-  assert.deepEqual([cursor, handled, awaiting, gaps.map(({ from, to }) => [from, to])], [next, [`${seconds - 8}.000100`, next], {}, [[`${seconds - 9}.424243`, next]]]);
-  assert.equal(now.channels["slack:T0EXAMPLE1:C0GONE"].cursor, next);
-  // The row lost its alert, and says what happened to its id.
-  assert.deepEqual((await box.rows()).map((item) => [item.messageId, item.pending]), [["(id withheld)", false]]);
-  assert.match(run.out, /a message was not handled, because its id contains the value of a configured credential/);
-});
-
-test("round 9: the name of a field is unsafe when more than a word of intake's own has the credential in it", () => {
-  const key = "slack:T0EXAMPLE1:C0EXAMPLE1";
-  for (const [credential, unsafe] of [["slack", false], ["slack:", false], ["lac", false], ["EXAMPLE1", true], ["slack:T0EXAMPLE1", true], [":C0", true]]) {
-    const exit = chatExit([credential]);
-    assert.equal(exit.name(key), unsafe, credential);
-    assert.equal(Object.keys(exit.file({ [key]: 1 }))[0] !== key, unsafe, credential);
-  }
-});
-
-test("round 9: the next id that may be written is the first one without the credential", () => {
-  const holds = (...values) => (text) => values.some((value) => text.includes(value));
-  assert.equal(idAfter("1700000000.000100", holds("424242")), "1700000000.000100");
-  assert.equal(idAfter("1700000000.424242", holds("424242")), "1700000000.424243");
-  assert.equal(idAfter("1700000000.424242", holds("42")), "1700000000.430000");
-  assert.equal(idAfter("1700000000.424242", holds("424242", "424243")), "1700000000.424244");
-  assert.equal(idAfter("1700000042.999999", holds("0042")), "1700000043.000000");
-  assert.equal(idAfter("1700000042.500000", holds("42.")), "1700000043.000000");
-  assert.equal(idAfter("1700000042.500000", holds("42.5")), "1700000042.600000");
-  // No smaller one was passed over.
-  for (const credential of ["7", "19", "88", "9.9", "100"]) for (let at = 0; at < 300; at += 1) {
-    const id = `1000000099.${String(999_700 + at).padStart(6, "0")}`;
-    const next = idAfter(id, holds(credential));
-    const number = (value) => BigInt(value.replace(".", ""));
-    assert.equal(holds(credential)(next), false);
-    for (let value = number(id); value < number(next) && value < number(id) + 400n; value += 1n) assert.equal(holds(credential)(`${String(value).slice(0, 10)}.${String(value).slice(10)}`), true, `${id} ${credential} ${value}`);
-  }
-  assert.equal(idAfter("9999999999.999999", holds("9")), "");
-  assert.equal(idAfter("not a number 9", holds("9")), "");
-});
-
-test("round 9: a start stops when every message id of this time holds the credential", async (t) => {
-  // With a waiting alert, and on the first start.
-  for (const box of [(await waitingWithDigits(t)).box, await world(t)]) {
-    const run = box.start({}, { ...ENV, GRAFANA_READ_TOKEN: String(Math.floor(Date.now() / 1000)).slice(0, 4) });
-    await assert.rejects(Promise.race([run.done, sleepFor(10_000)]), /Every message id of this time contains the value of a configured credential, so chat intake cannot start\. Use a longer credential\./);
-  }
-  // A clock that is behind the cursor has nothing to do with it.
-  const box = await world(t);
-  await (await box.connected()).end();
-  box.shift = -600_000;
-  await (await box.connected()).end();
-  // Also when the cursor has the credential in it.
-  const cursors = await box.json("cursors");
-  Object.values(cursors.channels)[0].cursor = `${Math.floor(Date.now() / 1000)}.${DIGITS}`;
-  await writeFile(box.files.cursors, JSON.stringify(cursors));
-  const run = box.start({}, NEW_CREDENTIAL);
-  await until(() => run.out.includes("Connected to Slack."), () => run.out);
-  await run.end();
-});
-
-test("round 9: a message with the id that the cursor moves to is read once", async (t) => {
-  for (const there of [true, false]) {
-    const { box, ts } = await waitingWithDigits(t);
-    const next = ts.replace(DIGITS, "424243");
-    const cursors = await box.json("cursors");
-    Object.values(cursors.channels)[0].cursor = ts;
-    await writeFile(box.files.cursors, JSON.stringify(cursors));
-    // Posted while the listener was off, so nobody announces it.
-    if (there) box.slack.post({ ...await fixture("alertmanager-line"), ts: next }, { announce: false });
-    const run = box.start({}, NEW_CREDENTIAL);
-    await until(async () => (await channelRow(box)).handled.includes(next), () => run.out);
-    await run.end();
-    assert.equal(run.out.includes(`\ninvestigated slack C0EXAMPLE1 ${next}: `), there, run.out);
-    const { awaiting, gaps } = await channelRow(box);
-    assert.deepEqual([awaiting, gaps], [{}, []]);
-  }
-});
-
-test("round 9: a credential that is one of the names or a time in the files loses no waiting alert", { timeout: 60_000 }, async (t) => {
-  for (const value of ["slack", "slack:", "source", "source:", "conversations", "pending", "version", "awaiting", "handled", "notifications", "gaps", "appId", "model", "text", "messageAt", new Date().toISOString().slice(0, 10)]) {
-    const box = await world(t);
-    box.providers.fail["/am/"] = { status: 503 };
-    const env = { ...ENV, LOCAL_LLM_API_KEY: value };
-    const first = box.start({}, env);
-    await until(() => first.out.includes("Connected to Slack."), () => first.out);
-    // With "slack" as a credential the line with the id of the message is withheld.
-    box.slack.post(await fixture("alertmanager-line"));
-    await until(async () => Object.keys((await channelRow(box)).pending).length === 1, () => `${value}\n${first.out}`);
-    await first.end();
-    const { channels, limits } = await box.json("cursors");
-    assert.deepEqual([Object.keys(channels), Object.keys(limits).includes("source:alertmanager-orders")], [["slack:T0EXAMPLE1:C0EXAMPLE1"], true], value);
-    box.providers.fail = {};
-    box.shift = 120_000;
-    const second = box.start({}, env);
-    await until(async () => box.reads.length > 0 && Object.keys((await channelRow(box)).pending).length === 0, () => `${value}\n${second.out}`);
-    await second.end();
-  }
-});
-
 test("round 8: a message whose id holds the digits of a credential is not handled, and the next one is", async (t) => {
   const box = await world(t);
   const run = box.start({}, { ...ENV, LOCAL_LLM_API_KEY: "424242" });
@@ -3984,4 +3802,303 @@ test("round 8: a message whose id holds the digits of a credential is not handle
   await run.end();
   assert.equal(run.out.split("was not handled").length - 1, 1);
   for (const text of await everything(box)) assert.equal(text.includes("424242"), false, text.slice(0, 300));
+});
+
+// ---- ids and keys are no text -----------------------------------------------
+
+const DIGITS = "424242";
+const secondsAgo = (ago) => Math.floor(Date.now() / 1000) - ago;
+
+// A channel under any ids, with one alert that waits because its source is down, and one
+// that was posted while the listener was off.
+async function stopped(t, { workspaceId = WORKSPACE, channelId = "C0EXAMPLE1" } = {}) {
+  const box = await world(t, { chat: (chat) => {
+    chat.slack.workspaceId = workspaceId;
+    chat.slack.channels = [{ ...chat.slack.channels[0], id: channelId }];
+  } });
+  box.slack.team = workspaceId;
+  box.slack.channels = [channelId];
+  box.key = `slack:${workspaceId}:${channelId}`;
+  box.message = async (name) => ({ ...await fixture(name), channel: channelId });
+  box.providers.fail["/am/"] = { status: 503 };
+  const run = await box.connected();
+  box.waiting = await box.post(run, await box.message("alertmanager-line"));
+  await until(async () => Object.keys((await channelRow(box)).pending).length === 1, () => run.out);
+  await run.end();
+  box.firstOut = run.out;
+  box.missed = box.slack.post(await box.message("grafana-line"), { announce: false });
+  box.providers.fail = {};
+  box.providers.calls.length = 0;
+  box.shift = 120_000;
+  return box;
+}
+
+// Both alerts of a stopped channel are asked about once and triaged once.
+async function goesOn(box, env = ENV) {
+  const run = box.start({}, env);
+  const label = box.key.split(":")[2];
+  const said = (ts) => run.out.includes(`investigated slack ${label} ${ts}: `);
+  await until(() => said(box.waiting) && said(box.missed), () => run.out);
+  await until(async () => (await channelRow(box)).cursor === box.missed, () => run.out);
+  await run.end();
+  assert.equal(run.out.includes("first start"), false, run.out);
+  assert.equal(box.providers.calls.length, 2);
+  assert.equal(box.reads.length, 6);
+  assert.equal((await box.reports()).length, 2);
+  assert.deepEqual(await box.rows(), []);
+  const { channels } = await box.json("cursors");
+  assert.deepEqual(Object.keys(channels), [box.key]);
+  assert.deepEqual([channels[box.key].pending, channels[box.key].gaps], [{}, []]);
+  return run;
+}
+
+// Every file in the state folder and the outbox, as bytes.
+async function bytes(box) {
+  const out = {};
+  for (const folder of [path.dirname(box.files.cursors), box.files.outbox]) {
+    for (const name of await readdir(folder, { recursive: true }).catch(() => [])) out[name] = await readFile(path.join(folder, name), "latin1").catch(() => "a folder");
+  }
+  return out;
+}
+
+// A start that is refused asks nobody, changes no file and shows neither the value nor
+// what it was found in.
+async function isRefused(box, env, banned, says) {
+  const before = await bytes(box);
+  const asked = [box.slack.calls.length, box.providers.calls.length, box.reads.length];
+  const run = box.start({}, { ...ENV, ...env });
+  const error = await Promise.race([run.done, sleepFor(5_000)]).then(() => null, (thrown) => thrown);
+  const about = `${JSON.stringify(env)}\n${error?.message}\n${run.out}`;
+  assert.notEqual(error, null, about);
+  assert.match(error.message, says ?? /^Chat intake did not start\. The (?:cursor|review) file contains the value of [A-Z_]+\. Nothing was changed\. Give [A-Z_]+ another value and start again\.$/, about);
+  assert.equal(run.out, "");
+  for (const value of banned) assert.equal(error.message.includes(value), false, about);
+  assert.deepEqual(await bytes(box), before, about);
+  assert.deepEqual([box.slack.calls.length, box.providers.calls.length, box.reads.length], asked, about);
+}
+
+test("round 10: a workspace id that ends in TOKEN keeps its key, its waiting alert and the alert of the downtime", async (t) => {
+  const box = await stopped(t, { workspaceId: "T01ABTOKEN" });
+  await goesOn(box);
+});
+
+test("round 10: every key goes through a restart unchanged, whatever word stands in the ids", { timeout: 180_000 }, async (t) => {
+  const words = ["TOKEN", "TOKENS", "PASSWORD", "PASSWD", "PASSPHRASE", "PWD", "SECRET", "CREDENTIAL", "CREDENTIALS", "APIKEY", "PRIVATEKEY", "ACCESSKEY", "SECRETKEY", "CLIENTKEY", "AUTHORIZATION", "BEARER", "OAUTHBEARER", "BASIC", "KUBECONFIG", "AKIA", "ASIA"];
+  const ids = words.flatMap((word) => [
+    { workspaceId: `T01${word}` }, { workspaceId: `T${word}`, channelId: `C01${word}` }, { workspaceId: `T0${word}9`, channelId: `C${word}` }, { channelId: `G1${word}2` },
+  ]);
+  const queue = ids.values();
+  await Promise.all(Array.from({ length: 6 }, async () => {
+    for (const change of queue) {
+      const box = await stopped(t, change);
+      const run = await goesOn(box);
+      // The ids are not read as a text in a printed line either.
+      const said = [];
+      await runChatIntakeCommand({ positionals: ["review"], flags: box.files, stdout: (line) => said.push(line), env: ENV });
+      for (const out of [box.firstOut, run.out, said.join("")]) assert.equal(out.includes("Text withheld"), false, `${JSON.stringify(change)}\n${out}`);
+      assert.equal(said.join("").startsWith(`${box.key}: read up to ${box.missed}\n`), true, said.join(""));
+    }
+  }));
+});
+
+test("round 10: a saved rate limit deadline is kept through a restart, whatever the workspace is called", async (t) => {
+  const box = await stopped(t, { workspaceId: "T01ABTOKEN" });
+  const reads = () => box.slack.calls.filter((call) => call.method === "conversations.history").length;
+  box.slack.plan["conversations.history"] = [{ status: 429, headers: { "retry-after": "3600" } }];
+  const first = await box.connected();
+  await until(() => first.out.includes("conversations.history is rate limited"), () => first.out);
+  await first.end();
+  const { limits } = await box.json("cursors");
+  const limit = "slack:T01ABTOKEN:conversations.history";
+  assert.equal(Object.keys(limits).includes(limit), true, JSON.stringify(limits));
+  const asked = reads();
+  box.shift += HOUR / 2;
+  const second = await box.connected();
+  await sleepFor(300);
+  await second.end();
+  assert.equal(reads(), asked);
+  assert.equal((await box.json("cursors")).limits[limit], limits[limit]);
+  // The alert that waited for its source did not wait for Slack. The other one comes now.
+  assert.equal(box.providers.calls.length, 1);
+  box.shift += HOUR / 2 + 60_000;
+  await goesOn({ ...box, get waiting() { return box.missed; } });
+});
+
+test("round 10: a credential that is configured later and stands in a stored id refuses the start, and the next start goes on from the same place", { timeout: 120_000 }, async (t) => {
+  const box = await stopped(t);
+  const cursors = await box.json("cursors");
+  const review = await box.json("review");
+  const row = cursors.channels[box.key];
+  const at = secondsAgo(500);
+  // One number for each place, so that a credential is in that place only.
+  row.cursor = `${at}.111111`;
+  row.handled = [`${at}.121212`, `${at}.131313`];
+  row.gaps = [{ from: `${at}.141414`, to: `${at}.151515`, reason: "page-limit", foundAt: "2026-12-01T00:00:00.161Z" }];
+  row.awaiting = { [`${at}.171717`]: "2026-12-02T00:00:00.181Z" };
+  cursors.channels["slack:T0EXAMPLE1:C0GONE191919"] = { cursor: `${at}.202020`, readAt: "2026-12-03T00:00:00.211Z", gaps: [], pending: {}, awaiting: {}, handled: [`${at}.222222`] };
+  cursors.limits = { "slack:T0GONE232323:auth.test": "2026-12-04T00:00:00.241Z", "source:gone-252525": "2026-12-05T00:00:00.261Z" };
+  review.notifications.push({ id: `slack:T0EXAMPLE1:C0OLD272727/${at}.282828#0`, status: "unverified", channel: "slack C0OLD292929", messageId: `${at}.303030`, messageAt: "2026-12-06T00:00:00.000Z", firstSeenAt: "2026-12-07T00:00:00.311Z", reason: "no-match", provider: "alertmanager", integrationId: "gone-323232", alert: "a333333b", preview: "Lag 343434 on demo", pending: false });
+  await writeFile(box.files.cursors, JSON.stringify(cursors));
+  await writeFile(box.files.review, JSON.stringify(review));
+  const [entry] = Object.values(row.pending);
+  const [waitsAt, micro] = box.waiting.split(".");
+  const values = [
+    ...["111111", "121212", "131313", "141414", "151515", "161Z", "171717", "181Z", "191919", "202020", "211Z", "222222", "232323", "241Z", "252525", "261Z", "272727", "282828", "292929", "303030", "2026-12-06", "311Z", "323232", "333333", "343434"],
+    // The alert that waits: its message, its parts, and its publisher and alert.
+    `${waitsAt}.${micro}`, `${micro}#0`, `C0EXAMPLE1/${waitsAt}`, entry.lookupId, entry.occurrenceId, entry.startsAt, entry.firstSeenAt, entry.nextAt, entry.deadline, row.readAt,
+  ];
+  for (const value of values) await isRefused(box, { GRAFANA_READ_TOKEN: value }, [value, String(at), waitsAt, box.key]);
+  // With the credential corrected nothing is lost. What was announced is asked for.
+  const run = box.start();
+  await until(() => run.out.includes(`investigated slack C0EXAMPLE1 ${box.waiting}: `) && run.out.includes(`investigated slack C0EXAMPLE1 ${box.missed}: `), () => run.out);
+  await until(async () => (await channelRow(box)).cursor === box.missed, () => run.out);
+  await run.end();
+  assert.equal(box.providers.calls.length, 2);
+  const now = await channelRow(box);
+  assert.deepEqual(now.gaps.map(({ from, to, reason }) => [from, to, reason]), [[`${at}.141414`, `${at}.151515`, "page-limit"], [`${at}.171717`, `${at}.171717`, "announced-missing"]]);
+  assert.equal(now.handled.includes(`${at}.121212`), true);
+});
+
+test("round 10: a credential in a key or in a fixed part of one refuses the start before a request, also across the signs in it", async (t) => {
+  const box = await stopped(t);
+  const refused = /^(?:The Slack workspace id|A channel id|A key that is built from (?:the Slack ids|an integration id)|A fixed part|An integration id).* contains the value of LOCAL_LLM_API_KEY, and chat intake would write or print it\. Change one of them\.$/;
+  for (const value of ["T0EXAMPLE1:C0EXAMPLE1", ":C0", "slack:", "slack:T0", "C0EXAMPLE1/", "#0", "#", "source:", "source:alert", "auth.test", "T0EXAMPLE1:conv", "publisher-changed"]) await isRefused(box, { LOCAL_LLM_API_KEY: value }, [], refused);
+  // These stand in the words of the message as well, so it says less and still names the variable.
+  for (const value of ["lac", "slack", "s"]) await isRefused(box, { LOCAL_LLM_API_KEY: value }, value === "s" ? [] : [value], /LOCAL_LLM_API_KEY/);
+  for (const [one, other] of [["slack", "T0EXAMPLE1:C0EXAMPLE1"], ["T0EXAMPLE1:C0EXAMPLE1", "slack"], ["lac", "T0EXAMPLE1:C0EXAMPLE1"]]) {
+    await isRefused(box, { LOCAL_LLM_API_KEY: one, JIRA_API_TOKEN: other }, ["T0EXAMPLE1:C0EXAMPLE1"], /LOCAL_LLM_API_KEY|JIRA_API_TOKEN/);
+  }
+  await goesOn(box);
+});
+
+test("round 10: a refused message moves no cursor and leaves its id nowhere, and is read when the credential was corrected", async (t) => {
+  const box = await world(t);
+  const env = { ...ENV, LOCAL_LLM_API_KEY: DIGITS };
+  const run = box.start({}, env);
+  await until(() => run.out.includes("Connected to Slack."), () => run.out);
+  const before = (await channelRow(box)).cursor;
+  const ts = `${secondsAgo(0) + 1}.${DIGITS}`;
+  box.slack.post({ ...await fixture("alertmanager-line"), ts });
+  await until(() => run.out.includes("unverified slack C0EXAMPLE1: a message was not handled, because its id contains the value of a configured credential."), () => run.out);
+  const { readAt } = await channelRow(box);
+  await until(async () => (await channelRow(box)).readAt > readAt, () => run.out);
+  await run.end();
+  assert.equal((await channelRow(box)).cursor, before);
+  assert.deepEqual([box.providers.calls.length, box.reads.length], [0, 0]);
+  for (const text of await everything(box)) assert.equal(text.includes(DIGITS), false);
+  const next = await box.connected();
+  await until(() => next.out.includes(`investigated slack C0EXAMPLE1 ${ts}: `), () => next.out);
+  await next.end();
+  assert.equal(box.providers.calls.length, 1);
+});
+
+test("round 10: a credential with a space in it is withheld from a preview that moved its words together", async (t) => {
+  const box = await world(t);
+  const run = box.start({}, { ...ENV, LOCAL_LLM_API_KEY: "zqleft zqright" });
+  await until(() => run.out.includes("Connected to Slack."), () => run.out);
+  await box.post(run, { ...await fixture("unknown-format"), text: "Lag on zqleft   zqright rises" });
+  await until(async () => (await box.rows()).length === 1, () => run.out);
+  await run.end();
+  assert.deepEqual((await box.rows()).map((row) => row.preview), [WITHHELD]);
+});
+
+test("round 10: a first start in a time that has the credential in it creates no file and asks nobody", async (t) => {
+  const box = await world(t);
+  const digits = String(secondsAgo(0)).slice(0, 4);
+  await isRefused(box, { GRAFANA_READ_TOKEN: digits }, [digits], /^Chat intake did not start\. The present time, or a message id of it, contains the value of GRAFANA_READ_TOKEN\. Nothing was changed\./);
+  assert.deepEqual(await bytes(box), {});
+});
+
+test("round 10: the listener stops at the last good file when the id that it has to write has the credential in it", async (t) => {
+  const box = await world(t, { chat: (chat) => { chat.catchUp = { maxPages: 1 }; } });
+  // All ids of a later time have it. Two messages are more than one page of one.
+  const later = Math.ceil((secondsAgo(0) + 20_000) / 10_000) * 10_000;
+  const digits = String(later).slice(0, 6);
+  const run = box.start({}, { ...ENV, GRAFANA_READ_TOKEN: digits });
+  await until(() => run.out.includes("Connected to Slack."), () => run.out);
+  const { cursor } = await channelRow(box);
+  box.slack.pageSize = 1;
+  box.shift = (later + 5_000) * 1000 - Date.now();
+  for (const ago of [2, 1]) box.slack.post({ ...await fixture("alertmanager-line"), ts: `${later + 5_000 - ago}.000100` });
+  await assert.rejects(Promise.race([run.done, sleepFor(10_000)]), /^Error: Chat intake stopped\. It would have to write the value of GRAFANA_READ_TOKEN into the cursor file as part of an id, a key or a time\. The file is as it was last written\. Give GRAFANA_READ_TOKEN another value and start again\.$/);
+  const kept = await channelRow(box);
+  assert.deepEqual([kept.cursor, kept.gaps], [cursor, []]);
+  for (const text of [run.out, ...Object.values(await bytes(box))]) assert.equal(text.includes(digits), false);
+  assert.equal(box.providers.calls.length, 0);
+});
+
+test("round 10: a message that is announced before the history has it is triaged once, or leaves a gap", async (t) => {
+  for (const [side, there] of [["behind", true], ["ahead", true], ["behind", false]]) {
+    const box = await world(t);
+    const run = await box.connected();
+    const { cursor } = await channelRow(box);
+    const line = await fixture("alertmanager-line");
+    const ts = `${Number(cursor.split(".")[0]) + (side === "behind" ? -5 : 1)}.424243`;
+    box.slack.announce({ ...line, ts });
+    await until(() => box.slack.acks.length === 1, () => run.out);
+    if (side === "behind") assert.deepEqual(Object.keys((await channelRow(box)).awaiting), [ts]);
+    await sleepFor(100);
+    if (there) box.slack.post({ ...line, ts }, { announce: false });
+    else box.shift = 120_000;
+    await until(async () => (await channelRow(box)).handled.includes(ts), () => run.out);
+    // Slack can announce it again. After a jump of the clock the socket is a new one.
+    await until(() => box.slack.sockets.size === 1 && box.slack.hellos === (there ? 1 : 2), () => run.out);
+    box.slack.announce({ ...line, ts });
+    await until(() => box.slack.acks.length === 2, () => run.out);
+    await sleepFor(100);
+    await run.end();
+    assert.equal(run.out.split(`investigated slack C0EXAMPLE1 ${ts}: `).length - 1, there ? 1 : 0, run.out);
+    assert.equal(box.providers.calls.length, there ? 1 : 0);
+    assert.deepEqual((await channelRow(box)).gaps.map(({ from, to, reason }) => [from, to, reason]), there ? [] : [[ts, ts, "announced-missing"]]);
+  }
+});
+
+test("round 10: after a refused start a late message with the next id is triaged once", async (t) => {
+  const box = await world(t);
+  await (await box.connected()).end();
+  const cursors = await box.json("cursors");
+  const at = secondsAgo(1);
+  cursors.channels["slack:T0EXAMPLE1:C0EXAMPLE1"].cursor = `${at}.${DIGITS}`;
+  await writeFile(box.files.cursors, JSON.stringify(cursors));
+  await isRefused(box, { GRAFANA_READ_TOKEN: DIGITS }, [DIGITS, String(at)]);
+  const run = await box.connected();
+  const line = await fixture("alertmanager-line");
+  const ts = `${at}.424243`;
+  box.slack.announce({ ...line, ts });
+  await until(() => box.slack.acks.length === 1, () => run.out);
+  await sleepFor(100);
+  box.slack.post({ ...line, ts }, { announce: false });
+  await until(() => run.out.includes(`investigated slack C0EXAMPLE1 ${ts}: `), () => run.out);
+  await run.end();
+  assert.equal(box.providers.calls.length, 1);
+});
+
+test("round 10: an announced message that is older than maxAgeHours leaves a gap and is not triaged", async (t) => {
+  const box = await world(t);
+  await (await box.connected()).end();
+  const cursors = await box.json("cursors");
+  const ts = `${secondsAgo(100 * 3600)}.000100`;
+  cursors.channels["slack:T0EXAMPLE1:C0EXAMPLE1"].awaiting[ts] = new Date(Date.now() - 100 * HOUR).toISOString();
+  await writeFile(box.files.cursors, JSON.stringify(cursors));
+  box.slack.post({ ...await fixture("alertmanager-line"), ts }, { announce: false });
+  const run = await box.connected();
+  await until(async () => (await channelRow(box)).handled.includes(ts), () => run.out);
+  await run.end();
+  assert.deepEqual([box.providers.calls.length, box.reads.length], [0, 0]);
+  assert.deepEqual((await channelRow(box)).gaps.map(({ from, to, reason }) => [from, to, reason]), [[ts, ts, "older-than-limit"]]);
+  assert.equal(run.out.includes(`gap slack C0EXAMPLE1 from ${ts} to ${ts}: older than maxAgeHours, not read. Check the channel by hand.`), true, run.out);
+});
+
+test("round 10: a waiting alert goes on when 500 newer rows pushed its row out of the review file", async (t) => {
+  const box = await stopped(t);
+  const review = await box.json("review");
+  const at = secondsAgo(1000);
+  review.notifications = Array.from({ length: 500 }, (_, index) => ({ id: `${box.key}/${at}.${String(index).padStart(6, "0")}#0`, status: "unverified", channel: "slack C0EXAMPLE1", messageId: `${at}.${String(index).padStart(6, "0")}`, messageAt: "2026-12-06T00:00:00.000Z", firstSeenAt: "2026-12-06T00:00:00.000Z", reason: "no-match", provider: "alertmanager", integrationId: "alertmanager-orders", alert: "", preview: "", pending: false }));
+  await writeFile(box.files.review, JSON.stringify(review));
+  await isRefused(box, { GRAFANA_READ_TOKEN: box.waiting.split(".")[1] }, [box.waiting]);
+  const run = box.start();
+  await until(() => run.out.includes(`investigated slack C0EXAMPLE1 ${box.waiting}: `) && run.out.includes(`investigated slack C0EXAMPLE1 ${box.missed}: `), () => run.out);
+  await run.end();
+  assert.equal(box.providers.calls.length, 2);
+  assert.equal((await box.rows()).length, 500);
 });
