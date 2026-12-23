@@ -176,16 +176,20 @@ function contradictsItself(message) {
 // Slack names the workspace of a message in several places, and leaves most of
 // them out of most messages. Every one that is there has to be the pinned one.
 function fromElsewhere(message, workspaceId) {
-  return [message.team, message.source_team, message.user_team, message.bot_profile?.team_id, message.user_profile?.team]
+  return [message.team, message.team_id, message.source_team, message.user_team, message.bot_profile?.team_id, message.user_profile?.team]
     .some((team) => team != null && team !== workspaceId);
 }
 
-function matches(publisher, message) {
-  // A person has no bot_id, whatever name and picture they use. Neither the
-  // username nor the bot's display name is looked at.
-  if (typeof message.bot_id !== "string" || !BOT.test(message.bot_id)) return false;
-  if (publisher.botId && publisher.botId !== message.bot_id) return false;
-  return !publisher.appId || publisher.appId === appIdOf(message);
+// Who posted a message, as Slack says it. A person has no bot_id, whatever name
+// and picture they use. Neither the username nor the bot's display name is used.
+function originOf(message) {
+  return { botId: typeof message.bot_id === "string" && BOT.test(message.bot_id) ? message.bot_id : "", appId: appIdOf(message) };
+}
+
+function matches(publisher, origin) {
+  if (!origin?.botId) return false;
+  if (publisher.botId && publisher.botId !== origin.botId) return false;
+  return !publisher.appId || publisher.appId === origin.appId;
 }
 
 function isShared(attachment) {
@@ -232,14 +236,15 @@ export function noteFromMessage(message, { workspaceId, channel, self }) {
   if ((self.botId && message.bot_id === self.botId) || (self.userId && message.user === self.userId) || (self.appId && appId === self.appId)) {
     return { ...note, ignore: "own-post" };
   }
-  const found = channel.publishers.filter((publisher) => matches(publisher, message));
+  const origin = originOf(message);
+  const found = channel.publishers.filter((publisher) => matches(publisher, origin));
   if (found.length === 0) return { ...note, problem: "wrong-publisher" };
   if (fromElsewhere(message, workspaceId)) return { ...note, problem: "wrong-workspace" };
   if (contradictsItself(message)) return { ...note, problem: "wrong-publisher" };
   if (found.length > 1) return { ...note, problem: "ambiguous-publisher" };
   const { texts, preview } = textsOf(message);
   if (texts.some((text) => OWN_REPORT.test(text))) return { ...note, ignore: "own-post" };
-  const known = { ...note, integrationId: found[0].integration, texts, preview };
+  const known = { ...note, integrationId: found[0].integration, origin, texts, preview };
   if (message.subtype === "thread_broadcast" || (message.thread_ts !== undefined && message.thread_ts !== id)) return { ...known, problem: "thread-reply" };
   if (message.subtype === "file_share" || message.subtype === "me_message") return { ...known, problem: "unsupported-message" };
   if (message.edited !== undefined) return { ...known, problem: "edited" };
@@ -261,7 +266,10 @@ function slackChannel(entry, { settings, self, intake, token }) {
     slackId: entry.id,
     compare: compareTs,
     idAt: slackTs,
-    owners: new Set(entry.publishers.map((publisher) => publisher.integration)),
+    owns({ integrationId, origin }) {
+      const found = entry.publishers.filter((publisher) => matches(publisher, origin));
+      return found.length === 1 && found[0].integration === integrationId;
+    },
     validId: (id) => typeof id === "string" && MESSAGE_TS.test(id),
     async page({ after, next }) {
       const { body, notes } = await read({ oldest: after, limit: PAGE_SIZE, cursor: next });

@@ -10,7 +10,7 @@ import { acquireLoopLock, LoopBusyError } from "./lock.mjs";
 import { loadRunbooks, matchRunbooks } from "./runbooks.mjs";
 import { callVerifier, permitsExecution, verdictOf } from "./verifier.mjs";
 import { looksOpaque } from "./verifier-repair.mjs";
-import { trustedOccurrence } from "./webhooks.mjs";
+import { CONFLICT_NOTE, conflictingOccurrence, trustedOccurrence } from "./webhooks.mjs";
 
 // Opt-in execution of a matched runbook for one normalized incident. The webhook
 // receiver does not call this. An alert can select a match. It cannot select a
@@ -780,7 +780,7 @@ const STOP = new Set([
   "failed", "timeout", "uncertain", "needs-reconcile", "resolved", "read-only",
   "proposal-only", "declined", "expired", "incident-not-firing",
   "awaiting-approval", "stale-approval", "reused-approval",
-  "verifier", "loop-busy",
+  "verifier", "loop-busy", "conflicting-occurrence",
 ]);
 const GATE_REFUSALS = new Set(["read-only", "deny", "block", "redirect"]);
 const FILE_FLAGS = ["config", "webhooks", "reconcile", "lock", "outbox", "audit", "dir", "examples"];
@@ -1069,7 +1069,7 @@ export async function replayIncident({
           if (typeof reload === "function") {
             const refreshed = await reload();
             if (!refreshed?.incident || !Array.isArray(refreshed.environments)) {
-              plan.decisions.push({ stepId: step.id, reason: "incident-not-firing" });
+              plan.decisions.push({ stepId: step.id, reason: refreshed?.refusal ?? "incident-not-firing" });
               stop = true;
               if (!Object.hasOwn(loaded.incidents ?? {}, plan.incidentId)) await saveState(stateFile, loaded, persist);
               return;
@@ -1265,7 +1265,7 @@ export async function replayIncident({
                   await loopLock.release();
                   loopLock = null;
                 }
-                plan.decisions.push({ stepId: step.id, reason: "incident-not-firing" });
+                plan.decisions.push({ stepId: step.id, reason: again?.refusal ?? "incident-not-firing" });
                 stop = true;
                 if (legacyPresent()) dropEmptyCreated();
                 else await saveState(stateFile, loaded, persist);
@@ -1455,6 +1455,7 @@ export function formatReport(plan, { mode = "preview", offline = false, approval
   if (plan.decisions.length) {
     lines.push("", "Decisions");
     for (const decision of plan.decisions) lines.push(`- ${decision.stepId} ${decision.reason}`);
+    if (plan.decisions.some((decision) => decision.reason === "conflicting-occurrence")) lines.push(CONFLICT_NOTE);
   }
   lines.push("", `Executed: ${plan.calls}`);
   if (mode === "preview") lines.push("Preview runs nothing.");
@@ -1571,10 +1572,19 @@ export async function runRunbookExecutorCommand({ positionals, flags, stdout, st
   }
   let current = incident;
   let reload = null;
+  const webhookFile = typeof flags.webhooks === "string" ? flags.webhooks : path.resolve(".state/webhooks.json");
   if (mode === "execute") {
     const screened = screenIncident(incident);
     if (screened) throw new Error(screened);
-    const webhookFile = typeof flags.webhooks === "string" ? flags.webhooks : path.resolve(".state/webhooks.json");
+  }
+  // Preview and replay need no store, so a default one that cannot be read is no
+  // reason to stop them. Execute reads it again below and fails.
+  const conflict = typeof incident?.id === "string" && await conflictingOccurrence(webhookFile, incident).catch((error) => {
+    if (typeof flags.webhooks === "string") throw error;
+    return false;
+  });
+  if (conflict) throw new Error(`The incident is conflicting and was refused. ${CONFLICT_NOTE}`);
+  if (mode === "execute") {
     const row = await selectOccurrence(webhookFile, incident);
     if (!row) throw new Error("The incident is not a recorded webhook occurrence.");
     const status = row.providerStatus === "unacknowledged" ? "firing" : row.providerStatus;
@@ -1599,7 +1609,7 @@ export async function runRunbookExecutorCommand({ positionals, flags, stdout, st
       const freshExecution = await loadExecutionConfig(executionPath);
       const freshRunbooks = await loadRunbooksImpl(folders);
       const live = await trustedOccurrence(webhookFile, incident.id, selected);
-      if (!live) return null;
+      if (!live) return await conflictingOccurrence(webhookFile, { id: incident.id, ...selected }) ? { refusal: "conflicting-occurrence" } : null;
       const liveStatus = live.providerStatus === "unacknowledged" ? "firing" : live.providerStatus;
       if (!STATUSES.has(liveStatus)) return null;
       return {

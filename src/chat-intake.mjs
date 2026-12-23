@@ -34,7 +34,7 @@ const FOREIGN_VARIABLES = new Set([
   "SLACK_TOKEN", "SLACK_REFRESH_TOKEN", "SLACK_WEBHOOK_URL", "TEAMS_WEBHOOK_URL", "EMAIL_TO",
   "JIRA_API_TOKEN", "JIRA_EMAIL", "LOCAL_LLM_API_KEY",
 ]);
-const readNote = (reason) => (reason === "intake-failed" || reason === "ambiguous-after-triage" ? "" : " No cluster was read.");
+const readNote = (reason) => (["intake-failed", "ambiguous-after-triage", "too-many-waiting"].includes(reason) ? "" : " No cluster was read.");
 const MAX_REVIEW_ROWS = 500;
 const MAX_GAPS = 1_000;
 // How long an announced message may be missing from the history before that is
@@ -50,10 +50,10 @@ const RETRY_EVERY_MS = 60_000;
 const MAX_PENDING = 5_000;
 const MAX_PREVIEW_INPUT = 20_000;
 // A preview is for a person to recognize a message, so it ends at the first word
-// that names a credential. The value can follow on the next line, in a table or
-// after more words, and nobody can say where it stops.
-const CREDENTIAL_WORD = /(password|passwd|passphrase|passcode|pwd|secret|token|api[\s_-]?key|private[\s_-]?key|access[\s_-]?key|credential|bearer|authorization|\bbasic\s).*$/is;
-const KEY_START = /-----BEGIN .*$/s;
+// that names a credential or a file that holds one, and at a key. The value can
+// follow on the next line, in a table, after more words or without its closing
+// quote, and nobody can say where it stops.
+const CREDENTIAL_WORD = /(password|passwd|passphrase|passcode|pwd|secret|token|api[\s_-]?key|private[\s_-]?key|access[\s_-]?key|credential|bearer|authorization|\bbasic\s|kube[\s_-]?config|client[\s_-]?key|client[\s_-]?certificate)|-----BEGIN /i;
 const SLACK_TOKEN_SHAPE = /^(?:xoxe\.)?(?:xox[a-z]|xapp|xwfp)-/;
 
 export const REASONS = Object.freeze({
@@ -71,6 +71,8 @@ export const REASONS = Object.freeze({
   "missing-incident-link": "The message has no PagerDuty incident link.",
   "several-incidents": "The message links to more than one PagerDuty incident.",
   "sensitive-id": "The alert id in the message looks like a credential, so it was not kept and the provider was not asked.",
+  "publisher-changed": "The publisher or the provider that was checked when the message arrived is no longer in the config, so the provider was not asked again.",
+  "too-many-waiting": `${MAX_PENDING} alerts of this channel already wait to be tried again, so this one does not wait. Look it up by hand.`,
   "source-not-configured": "No provider API is configured for this integration.",
   "source-unavailable": "The provider API did not answer.",
   "source-refused": "The provider API refused the credential.",
@@ -81,8 +83,8 @@ export const REASONS = Object.freeze({
   "ambiguous-at-source": "The provider API lists more than one alert for this fingerprint and start.",
   "suppressed-at-source": "The alert is silenced or inhibited at the provider.",
   "not-active-at-source": "The provider API does not report the alert as active.",
-  "ambiguous-occurrence": "More than one stored occurrence matches this fingerprint and millisecond.",
-  "ambiguous-after-triage": "A triage read the cluster and wrote a report. Meanwhile a second stored occurrence appeared for this fingerprint and millisecond, so the report belongs to neither.",
+  "ambiguous-occurrence": "The stored occurrences for this fingerprint and millisecond do not say which one the message is about. There are several, or the one there has another exact start or is conflicting.",
+  "ambiguous-after-triage": "A triage read the cluster and wrote a report. Meanwhile another occurrence was stored for this fingerprint and millisecond, so the report belongs to no stored occurrence.",
   "no-match": "No local rule matches the alert.",
   ambiguous: "The local rules match more than one target.",
   "unknown-cluster": "The rule names a cluster that is not configured.",
@@ -209,11 +211,30 @@ async function writeJson(file, value) {
 const loadCursors = (file) => readJson(file, { version: 1, channels: {} }, (value) => isObject(value.channels) && Object.values(value.channels).every(isObject), "Chat intake cursor file");
 const loadReview = (file) => readJson(file, { version: 1, notifications: [] }, (value) => Array.isArray(value.notifications), "Chat intake review file");
 
-// Remove control characters, so message text cannot move the cursor of a
-// terminal or reverse what a person reads.
-function plain(text) {
+// What a person reads of a message. The text ends at the first credential word, and
+// that is decided first, on text that nothing has replaced or cut yet except at the
+// length limit: a word that was removed could hold the closing quote of a value.
+// Characters that do not show could split a credential word, and control characters
+// could move the cursor of a terminal, so both go before that.
+export function previewOf(text, hide = (value) => value) {
+  let out = hide(String(text ?? ""));
+  if (out.length > MAX_PREVIEW_INPUT) {
+    // A word cut in half would not show its shape, so it goes as well.
+    let end = MAX_PREVIEW_INPUT;
+    while (end > 0 && !/\s/.test(out[end - 1])) end -= 1;
+    out = out.slice(0, end);
+  }
   // eslint-disable-next-line no-control-regex
-  return text.replace(/[\u0000-\u001f\u007f-\u009f\u200e\u200f\u202a-\u202e\u2066-\u2069]/g, " ");
+  out = hide(out.replace(/[\t-\r]/g, " ").replace(/[\p{Cf}\u0000-\u001f\u007f-\u009f]/gu, ""));
+  const stop = CREDENTIAL_WORD.exec(out);
+  if (stop) out = `${out.slice(0, stop.index)}${stop[1] ?? ""} [redacted]`;
+  // A whole word that holds a link goes, however long the link is, and so does an
+  // email address or a mention of a person.
+  const words = scrubText(out).split(/\s+/).map((word) => {
+    if (word.includes("://")) return "[link removed]";
+    return word.includes("@") ? "[address removed]" : word;
+  });
+  return oneLine(words.join(" "), 240);
 }
 
 export function sleepFor(ms, signal) {
@@ -235,10 +256,11 @@ export function sleepFor(ms, signal) {
 //   compare   order of two message ids
 //   idAt      the message id that stands for an instant
 //   validId   whether a stored cursor has the right shape
-//   owners    the integration ids that may post in it
+//   owns      whether the config still pins who posted a note ({ integrationId, origin })
 //   page      ({ after, next }) => { notes, next, limited }, one page of messages newer than after
 //   one       (id) => the note of one message, or null when the history does not have it
-// A note is { id, at, ignore } or { id, at, problem, integrationId, texts, preview }.
+// A note is { id, at, ignore } or { id, at, problem, integrationId, origin, texts, preview }.
+// origin says who posted it, in the adapter's own terms.
 export function createIntake({
   config, clusterConfig, env, files, outbox, print,
   now = () => new Date(), sleep = sleepFor, signal, fetchImpl = globalThis.fetch, triage, execImpl, secrets = [],
@@ -246,22 +268,6 @@ export function createIntake({
 }) {
   const hidden = secrets.map((value) => (typeof value === "string" ? value.trim() : "")).filter((value) => value.length >= 8);
   const hide = (text) => hidden.reduce((out, value) => out.split(value).join("[redacted]"), text);
-  // What a person reads of a message. Credentials go first, while the text around
-  // them is intact: replacing a word or cutting the text would hide the shape that
-  // gives one away.
-  const clean = (text, max = 240) => {
-    let out = String(text ?? "");
-    if (out.length > MAX_PREVIEW_INPUT) out = out.slice(0, MAX_PREVIEW_INPUT).replace(/\S+$/, "");
-    out = plain(hide(out.replace(KEY_START, "[redacted]"))).replace(/[\u201c-\u201f\u00ab\u00bb]/g, '"').replace(/[\u2018-\u201b]/g, "'");
-    out = scrubText(out.replace(CREDENTIAL_WORD, "$1 [redacted]"));
-    // A whole word that holds a link goes, however long the link is, and so does
-    // an email address or a mention of a person.
-    const words = out.split(/\s+/).map((word) => {
-      if (word.includes("://")) return "[link removed]";
-      return word.includes("@") ? "[address removed]" : word;
-    });
-    return oneLine(words.join(" "), max);
-  };
   const isSensitive = (id) => id !== hide(scrubText(id));
   const store = {
     clusterConfig,
@@ -343,7 +349,7 @@ export function createIntake({
       messageAt: entry.messageAt,
       firstSeenAt: known?.firstSeenAt ?? entry.firstSeenAt ?? now().toISOString(),
       reason,
-      provider: config.integrations.get(entry.integrationId)?.provider ?? "",
+      provider: entry.provider,
       integrationId: entry.integrationId,
       alert: entry.lookupId ?? "",
       preview: entry.preview,
@@ -383,8 +389,9 @@ export function createIntake({
     if (!answer.ok) {
       // Gone at the provider, and stored here. The stored status stays, and there
       // is nothing for a person to look up.
-      if (answer.reason === "not-at-source" && known.stored && entry.hint !== "resolved") {
-        return done("duplicate", known.stored, "is already stored, and the provider no longer lists it. That is not a resolution.");
+      if (answer.reason === "not-at-source") {
+        if (known.unclear) return { reason: "ambiguous-occurrence", retry: false };
+        if (known.stored && entry.hint !== "resolved") return done("duplicate", known.stored, "is already stored, and the provider no longer lists it. That is not a resolution.");
       }
       return { reason: answer.reason, retry: answer.retry };
     }
@@ -411,7 +418,7 @@ export function createIntake({
     if (note.ignore) return waiting;
     const row = cursors.channels[channel.key];
     const integration = config.integrations.get(note.integrationId);
-    const base = { messageId: note.id, messageAt: note.at, index: 0, integrationId: integration?.id ?? "", preview: integration ? clean(note.preview) : "" };
+    const base = { messageId: note.id, messageAt: note.at, index: 0, integrationId: integration?.id ?? "", provider: integration?.provider ?? "", origin: note.origin, preview: integration ? previewOf(note.preview, hide) : "" };
     const { refs, problem } = note.problem ? note : parseNotification(integration.provider, note.texts);
     if (problem) {
       await showUnverified(channel, base, problem);
@@ -438,7 +445,7 @@ export function createIntake({
         continue;
       }
       const again = left.retry && Object.keys(row.pending).length + Object.keys(waiting).length < MAX_PENDING;
-      await showUnverified(channel, entry, left.reason, again);
+      await showUnverified(channel, entry, left.retry && !again ? "too-many-waiting" : left.reason, again);
       if (again) waiting[part] = { ...entry, reason: left.reason, nextAt: nextTry(entry), deadline: new Date(time() + RETRY_FOR_MS).toISOString() };
     }
     return waiting;
@@ -597,8 +604,9 @@ export function createIntake({
     }
   }
 
-  // Take up what the last run left. An alert that waits for something the config no
-  // longer has is settled.
+  // Take up what the last run left. An alert that waits belongs to the publisher and
+  // the provider that were checked when its message arrived. When the config no
+  // longer has both, it is settled here, before anything is asked.
   async function open(channels) {
     const configured = new Map(channels.map((channel) => [channel.key, channel]));
     for (const channel of channels) {
@@ -608,12 +616,16 @@ export function createIntake({
     const alive = new Set();
     let dropped = false;
     for (const [key, row] of Object.entries(cursors.channels)) {
+      const channel = configured.get(key);
       for (const [part, entry] of Object.entries(row.pending)) {
-        if (isObject(entry) && configured.get(key)?.owners.has(entry.integrationId)) alive.add(`${key}/${part}`);
-        else {
-          delete row.pending[part];
-          dropped = true;
+        if (isObject(entry) && channel?.owns(entry) && config.integrations.get(entry.integrationId)?.provider === entry.provider) {
+          alive.add(`${key}/${part}`);
+          continue;
         }
+        const label = channel?.label ?? review.notifications.find((item) => item.id === `${key}/${part}`)?.channel ?? key;
+        if (isObject(entry)) await showUnverified({ key, label }, entry, "publisher-changed");
+        delete row.pending[part];
+        dropped = true;
       }
     }
     let settled = false;

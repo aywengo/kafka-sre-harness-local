@@ -4,19 +4,20 @@
 import assert from "node:assert/strict";
 import { execFile, spawn } from "node:child_process";
 import { createHash } from "node:crypto";
-import { access, mkdir, mkdtemp, readFile, readdir, writeFile } from "node:fs/promises";
+import { readFileSync } from "node:fs";
+import { access, mkdir, mkdtemp, readFile, readdir, unlink, writeFile } from "node:fs/promises";
 import { hostname, tmpdir } from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { parseNotification, sameStart } from "../src/alert-sources.mjs";
-import { parseChatIntakeConfig, runChatIntakeCommand, sleepFor } from "../src/chat-intake.mjs";
+import { parseChatIntakeConfig, previewOf, runChatIntakeCommand, sleepFor } from "../src/chat-intake.mjs";
 import { listEnvironments } from "../src/environments.mjs";
 import { acquireFileLock, FileLockTimeoutError, withStateLock } from "../src/lock.mjs";
 import { buildApproval, buildPlan, runRunbookExecutorCommand } from "../src/runbook-executor.mjs";
 import { loadRunbooks } from "../src/runbooks.mjs";
 import { scrubText } from "../src/scrub.mjs";
 import { noteFromMessage } from "../src/slack-intake.mjs";
-import { handleWebhookRequest, loadWebhookConfig, occurrenceRow, oneLine, parseWebhookConfig, signGrafana, signPagerDuty, trustedOccurrence } from "../src/webhooks.mjs";
+import { handleWebhookRequest, loadWebhookConfig, occurrenceRow, oneLine, parseWebhookConfig, runWebhookCommand, signGrafana, signPagerDuty, trustedOccurrence } from "../src/webhooks.mjs";
 import {
   APP_TOKEN, BOT_TOKEN, ENV, TICKET, WORKSPACE,
   fixture, flagsOf, root, startCli, startFakeProviders, startFakeSlack, until, writeConfigs, writeStubKubectl,
@@ -156,6 +157,12 @@ async function webhook(box, provider, change = () => {}) {
   assert.equal(answer.status, 200, JSON.stringify(answer.body));
   return answer.body.results[0];
 }
+
+// A chat message with another start than the fixture, and one that holds only the
+// millisecond.
+const lineAt = async (value, name = "alertmanager-line") => JSON.parse(JSON.stringify(await fixture(name)).replaceAll(NINE, value));
+const SHORT = "2026-12-21T08:00:00.123000000Z";
+const SHORT_ID = `amfingerprint01:${SHORT}`;
 
 const startAt = (value) => (raw) => { raw.alerts[0].startsAt = value; };
 
@@ -595,14 +602,15 @@ test("startsAt rule 2: two API alerts with one fingerprint in that millisecond a
 test("startsAt rule 3: a stored row in that millisecond keeps its id, resolved or not, and several rows are unverified", async (t) => {
   const box = await world(t);
   const run = await box.connected();
-  // The stored digits below a millisecond differ from the message.
+  // The message has no digits below a millisecond, and the stored row does.
+  const line = await lineAt(SHORT);
   await webhook(box, "alertmanager", startAt("2026-12-21T08:00:00.123111111Z"));
   assert.equal(box.reads.length, 3);
-  await box.post(run, "alertmanager-line");
+  await box.post(run, line);
   assert.deepEqual((await box.stored()).map((row) => row.occurrenceId), ["amfingerprint01:2026-12-21T08:00:00.123111111Z"]);
   assert.match(run.out, /duplicate slack/);
   await webhook(box, "alertmanager", (raw) => { startAt("2026-12-21T08:00:00.123111111Z")(raw); raw.alerts[0].status = "resolved"; });
-  await box.post(run, "alertmanager-line");
+  await box.post(run, line);
   assert.match(run.out, /late slack/);
   assert.equal((await box.stored())[0].providerStatus, "resolved");
   assert.equal(box.reads.length, 3);
@@ -1217,10 +1225,14 @@ test("R2: another outbox does not repeat a finished triage", async (t) => {
   assert.match(run.out, /duplicate slack/);
   assert.equal(box.reads.length, 3);
   assert.equal((await box.stored()).length, 1);
-  // The other way round, and with the report gone from the first outbox.
+  // The other way round.
   await box.post(run, "grafana-line");
   assert.equal(box.reads.length, 6);
   box.files.outbox = path.join(box.dir, "third-outbox");
+  assert.equal((await webhook(box, "grafana", startAt(NINE))).action, "duplicate");
+  // And with the report file gone: the row chat touched still says it was triaged.
+  const { reportFile } = (await box.stored()).find((row) => row.provider === "grafana");
+  await unlink(reportFile);
   assert.equal((await webhook(box, "grafana", startAt(NINE))).action, "duplicate");
   assert.equal(box.reads.length, 6);
 });
@@ -1368,7 +1380,9 @@ const resolvedAt = (value) => (raw) => { startAt(value)(raw); raw.alerts[0].stat
 const OTHER_NINE = "2026-12-21T08:00:00.123456790Z";
 
 test("R8 and A4: a webhook before, during or after a chat triage leaves one row", async (t) => {
-  for (const digits of [NINE, OTHER_NINE]) {
+  // The same digits on both sides, and a message that has only the millisecond.
+  for (const [digits, said] of [[NINE, NINE], [OTHER_NINE, SHORT]]) {
+    const line = await lineAt(said);
     for (const kind of ["resolved", "firing"]) {
       for (const when of ["before", "during", "after"]) {
         const label = `${kind} ${when} ${digits}`;
@@ -1383,7 +1397,7 @@ test("R8 and A4: a webhook before, during or after a chat triage leaves one row"
             if (kind === "resolved") await other;
           };
         }
-        await box.post(run, "alertmanager-line");
+        await box.post(run, line);
         await other;
         if (when === "after") await webhook(box, "alertmanager", change);
         const rows = await box.stored();
@@ -1393,7 +1407,7 @@ test("R8 and A4: a webhook before, during or after a chat triage leaves one row"
         assert.equal(rows[0].reportFile !== "", triaged, label);
         assert.equal(box.reads.length, triaged ? 3 : 0, label);
         // A replay finds the one row and reads nothing.
-        await box.post(run, "alertmanager-line");
+        await box.post(run, line);
         assert.equal((await box.stored()).length, 1, label);
         assert.match(run.out, kind === "resolved" ? /late slack/ : /duplicate slack/, label);
         assert.equal((await box.rows()).length, 0, label);
@@ -1421,7 +1435,7 @@ const answer = await handleWebhookRequest({ method: "POST", path: "/webhooks/ale
 console.log(JSON.stringify(answer));
 `);
   await until(() => hook.text.includes("reading"), () => hook.text);
-  ts = await box.post(run, "alertmanager-line");
+  ts = await box.post(run, await lineAt(SHORT));
   assert.equal(await hook.done, 0, hook.text);
   assert.match(run.out, new RegExp(`duplicate slack C0EXAMPLE1 ${ts}`));
   assert.deepEqual((await box.stored()).map((row) => row.occurrenceId), [`amfingerprint01:${OTHER_NINE}`]);
@@ -1431,7 +1445,7 @@ console.log(JSON.stringify(answer));
 test("R8: two webhook starts that differ below a millisecond stay two rows, also beside a chat row", async (t) => {
   const box = await world(t);
   const run = await box.connected();
-  await box.post(run, "alertmanager-line");
+  await box.post(run, await lineAt(SHORT));
   await webhook(box, "alertmanager", startAt("2026-12-21T08:00:00.123000001Z"));
   assert.equal((await box.stored()).length, 1);
   await webhook(box, "alertmanager", startAt("2026-12-21T08:00:00.123000002Z"));
@@ -1690,7 +1704,7 @@ test("a webhook start joins one chat row, which keeps its id, also over a restar
   for (const kind of ["firing", "resolved"]) {
     const box = await world(t);
     const run = await box.connected();
-    await box.post(run, "alertmanager-line");
+    await box.post(run, await lineAt(SHORT));
     assert.equal((await box.stored())[0].webhookOccurrenceId, "");
     await run.end();
     // webhook() has a runtime of its own, as a restarted receiver has.
@@ -1698,32 +1712,17 @@ test("a webhook start joins one chat row, which keeps its id, also over a restar
     assert.equal((await webhook(box, "alertmanager", change)).action, kind === "firing" ? "duplicate" : "recorded");
     const [row, ...rest] = await box.stored();
     assert.equal(rest.length, 0);
-    assert.deepEqual([row.occurrenceId, row.incidentId, row.webhookOccurrenceId, row.providerStatus], [AM_ID, `alertmanager:${AM_ID}`, `amfingerprint01:${OTHER_NINE}`, kind]);
+    assert.deepEqual([row.occurrenceId, row.incidentId, row.webhookOccurrenceId, row.providerStatus], [SHORT_ID, `alertmanager:${SHORT_ID}`, `amfingerprint01:${OTHER_NINE}`, kind]);
     // What an approval or a finished step names still finds the row.
-    assert.equal((await trustedOccurrence(box.files.state, `alertmanager:${AM_ID}`)).cluster, "demo");
+    assert.equal((await trustedOccurrence(box.files.state, `alertmanager:${SHORT_ID}`)).cluster, "demo");
     const again = await box.connected();
-    await box.post(again, "alertmanager-line");
+    await box.post(again, await lineAt(SHORT));
     assert.equal((await box.stored()).length, 1);
     assert.equal((await box.rows()).length, 0);
     assert.equal(box.reads.length, 3);
   }
 });
 
-test("a second webhook start in the millisecond of a chat row is its own row, and chat is then unverified", async (t) => {
-  const box = await world(t);
-  const run = await box.connected();
-  await box.post(run, "alertmanager-line");
-  await webhook(box, "alertmanager", startAt(OTHER_NINE));
-  assert.equal((await webhook(box, "alertmanager", startAt("2026-12-21T08:00:00.123456791Z"))).action, "investigated");
-  assert.equal((await box.stored()).length, 2);
-  assert.equal(box.reads.length, 6);
-  await box.post(run, "alertmanager-line");
-  assert.deepEqual((await box.rows()).map((row) => row.reason), ["ambiguous-occurrence"]);
-  // The corner that is accepted: the digits chat stored still name the chat row.
-  assert.equal((await webhook(box, "alertmanager", startAt(NINE))).action, "duplicate");
-  assert.equal((await box.stored()).length, 2);
-  assert.equal(box.reads.length, 6);
-});
 
 test("a row stored by 0.4.0 is never joined and gets no new field from a webhook", async (t) => {
   const box = await world(t);
@@ -1757,7 +1756,9 @@ test("one variable for two providers is refused, and one for two integrations of
   assert.throws(() => parseChatIntakeConfig(raw, webhooks), /for two providers/);
 });
 
-test("a finished step and an open approval stay valid when a webhook joins the chat row", { timeout: 60_000 }, async (t) => {
+// A grafana row that chat stored, an approval for its one read-only step, and a way
+// to run every runbook command on it.
+async function approvedStep(t, box, line) {
   const verifier = await startFixture({ kind: "pass" });
   const previous = process.env.KAFKA_SRE_VERIFIER_URL;
   process.env.KAFKA_SRE_VERIFIER_URL = verifier.url;
@@ -1766,57 +1767,64 @@ test("a finished step and an open approval stay valid when a webhook joins the c
     else process.env.KAFKA_SRE_VERIFIER_URL = previous;
     await verifier.close();
   });
-  const id = `grafana:abc123fingerprint:${NINE}`;
   const examples = path.join(root, "examples", "runbooks");
   const clusters = { environments: [{
     name: "demo", trust: "ask", kubeContext: "kind-strimzi", namespace: "kafka", kafka: "demo", bootstrapServers: ["127.0.0.1:9092"],
     ownership: { verifiedAt: new Date().toISOString().slice(0, 10), gitopsManaged: true, gitopsController: "argocd" },
   }] };
+  const run = await box.connected();
+  await box.post(run, line);
+  await run.end();
+  const [row] = await box.stored();
+  const write = async (name, value) => {
+    const file = path.join(box.dir, name);
+    await writeFile(file, JSON.stringify(value));
+    return file;
+  };
+  const about = (item) => ({ id: item.incidentId, status: "firing", text: "Consumer group orders-group lag is climbing", cluster: item.cluster, namespace: item.namespace, source: item.provider, integrationId: item.integrationId });
+  const plan = buildPlan({ incident: about(row), runbooks: await loadRunbooks([{ dir: examples, source: "example" }]), environments: listEnvironments(clusters), now: new Date(), executionEnabled: true });
+  const flags = {
+    config: await write("clusters.json", clusters),
+    execution: await write("execution.json", { approvalTtlSeconds: 900, environments: { demo: { enabled: true } } }),
+    approval: await write("approval.json", buildApproval(plan, { now: new Date(), decision: "confirm", ttlMs: 300_000 })),
+    webhooks: box.files.state,
+    dir: path.join(box.dir, "none"),
+    examples,
+  };
+  const live = { state: path.join(box.dir, "executor.json"), lock: path.join(box.dir, "loop.lock"), outbox: path.join(box.dir, "live") };
+  const step = { calls: [], loads: 0, onLoad: async () => {} };
+  step.run = async (mode, item = row) => {
+    let out = "";
+    step.loads = 0;
+    const incident = await write("incident.json", about(item));
+    await runRunbookExecutorCommand({
+      positionals: [mode], flags: { ...flags, incident, ...(mode === "execute" ? live : {}) }, stdout: (text) => { out += text; }, stderr: () => {},
+      loadClusters: async () => {
+        step.loads += 1;
+        await step.onLoad(step.loads);
+        return clusters;
+      },
+      execImpl: async (command, args) => {
+        step.calls.push([command, ...args]);
+        return { stdout: "{}", stderr: "" };
+      },
+    });
+    return out;
+  };
+  return step;
+}
+
+test("a finished step and an open approval stay valid when a webhook joins the chat row", { timeout: 60_000 }, async (t) => {
   for (const order of ["approve, join, run", "approve, run, join"]) {
     const box = await world(t);
-    const run = await box.connected();
-    await box.post(run, "grafana-line");
-    const row = await trustedOccurrence(box.files.state, id);
-    const incident = { id, status: row.providerStatus, text: "Consumer group orders-group lag is climbing", cluster: row.cluster, namespace: row.namespace, source: row.provider, integrationId: row.integrationId };
-    const write = async (name, value) => {
-      const file = path.join(box.dir, name);
-      await writeFile(file, JSON.stringify(value));
-      return file;
-    };
-    const plan = buildPlan({ incident, runbooks: await loadRunbooks([{ dir: examples, source: "example" }]), environments: listEnvironments(clusters), now: new Date(), executionEnabled: true });
-    const flags = {
-      incident: await write("incident.json", incident),
-      config: await write("clusters.json", clusters),
-      execution: await write("execution.json", { approvalTtlSeconds: 900, environments: { demo: { enabled: true } } }),
-      approval: await write("approval.json", buildApproval(plan, { now: new Date(), decision: "confirm", ttlMs: 300_000 })),
-      state: path.join(box.dir, "executor.json"),
-      webhooks: box.files.state,
-      lock: path.join(box.dir, "loop.lock"),
-      outbox: path.join(box.dir, "live"),
-      dir: path.join(box.dir, "none"),
-      examples,
-    };
-    const calls = [];
-    const execute = async () => {
-      let out = "";
-      await runRunbookExecutorCommand({
-        positionals: ["execute"], flags, stdout: (text) => { out += text; }, stderr: () => {}, loadClusters: async () => clusters,
-        execImpl: async (command, args) => {
-          calls.push([command, ...args]);
-          return { stdout: "{}", stderr: "" };
-        },
-      });
-      return out;
-    };
+    const step = await approvedStep(t, box, await lineAt(SHORT, "grafana-line"));
     const join = () => webhook(box, "grafana", startAt(OTHER_NINE));
-    if (order.endsWith("join")) assert.match(await execute(), /Executed: 1/, order);
+    if (order.endsWith("join")) assert.match(await step.run("execute"), /Executed: 1/, order);
     assert.equal((await join()).action, "duplicate");
-    if (order.endsWith("run")) assert.match(await execute(), /Executed: 1/, order);
-    const again = await execute();
-    assert.match(again, /inspect-consumer-lag duplicate/, order);
-    assert.equal(calls.length, 1, order);
+    if (order.endsWith("run")) assert.match(await step.run("execute"), /Executed: 1/, order);
+    assert.match(await step.run("execute"), /inspect-consumer-lag duplicate/, order);
+    assert.equal(step.calls.length, 1, order);
     assert.equal((await box.stored()).length, 1, order);
-    await run.end();
   }
 });
 
@@ -1920,7 +1928,7 @@ test("a waiting alert is settled at its deadline while Slack does not answer at 
 test("a webhook that loses the open place in a chat row to another one is triaged itself", async (t) => {
   const box = await world(t);
   const run = await box.connected();
-  await box.post(run, "alertmanager-line");
+  await box.post(run, await lineAt(SHORT));
   await run.end();
   // Hold the store lock, so the firing webhook has looked and cannot write yet.
   const lock = await acquireFileLock(`${box.files.state}.lock`);
@@ -1935,4 +1943,576 @@ test("a webhook that loses the open place in a chat row to another one is triage
   assert.equal(rows.length, 2);
   assert.notEqual(rows[0].reportFile, rows[1].reportFile);
   assert.equal(box.reads.length, 6);
+});
+
+// ---- second review of pull request 115 ------------------------------------------------
+
+const THIRD_NINE = "2026-12-21T08:00:00.123456791Z";
+
+// Every row that names a report names one of its own, and the file is there.
+async function assertOwnReports(box, count) {
+  const files = (await box.stored()).map((row) => row.reportFile).filter(Boolean);
+  assert.equal(files.length, count, JSON.stringify(files));
+  assert.equal(new Set(files).size, count, JSON.stringify(files));
+  for (const file of files) assert.match(await readFile(file, "utf8"), /webhook-report-complete/);
+}
+
+test("round 2, B2: a row never takes the report of another row, also after a restart", async (t) => {
+  // A message with only the millisecond joins the row that appeared, and one with
+  // digits of its own belongs to no row. Either way nobody else finds its report.
+  for (const [said, joins] of [[SHORT, true], [NINE, false]]) {
+    for (const restart of [false, true]) {
+      const label = `${said} ${restart}`;
+      const box = await world(t);
+      let run = await box.connected();
+      let sent = false;
+      box.onRead = async () => {
+        if (sent) return;
+        sent = true;
+        await webhook(box, "alertmanager", resolvedAt(OTHER_NINE));
+      };
+      const first = await box.post(run, await lineAt(said));
+      await assertOwnReports(box, joins ? 1 : 0);
+      const printed = run.out.split("\n").find((line) => line.includes(`${first}:`));
+      const { reportFile } = (await box.stored())[0];
+      if (joins) assert.equal(printed.endsWith(`report ${reportFile}`), true, printed);
+      if (restart) {
+        await run.end();
+        run = await box.connected();
+      }
+      assert.equal((await webhook(box, "alertmanager", startAt(said))).action, "investigated", label);
+      assert.equal(box.reads.length, 6, label);
+      await assertOwnReports(box, joins ? 2 : 1);
+      assert.deepEqual((await box.stored()).map((row) => row.providerStatus), ["resolved", "firing"], label);
+      // A replay of either start finds its own row.
+      assert.equal((await webhook(box, "alertmanager", startAt(said))).action, "duplicate", label);
+      assert.equal((await webhook(box, "alertmanager", startAt(OTHER_NINE))).action, "late", label);
+      assert.equal(box.reads.length, 6, label);
+      await assertOwnReports(box, joins ? 2 : 1);
+      // The report of the triage that belongs to no row is still in the outbox.
+      assert.equal((await box.reports()).length, 2, label);
+    }
+  }
+});
+
+test("round 2, B2: a resolution that saw a report before it moved does not point at it", async (t) => {
+  for (const said of [SHORT, NINE]) {
+    const box = await world(t);
+    const run = await box.connected();
+    let lock;
+    box.onRead = async () => {
+      if (lock) return;
+      await webhook(box, "alertmanager", resolvedAt(OTHER_NINE));
+      lock = await acquireFileLock(`${box.files.state}.lock`);
+    };
+    const ts = box.slack.post(await lineAt(said));
+    // The chat report is on disk, and its row cannot be written yet.
+    await until(async () => (await box.reports()).length === 1, () => run.out);
+    const resolution = webhook(box, "alertmanager", resolvedAt(said));
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    await lock.release();
+    await resolution;
+    await until(() => run.out.includes(`${ts}:`), () => run.out);
+    // Which of the two writes first is open. Every named report exists and is one row's.
+    await assertOwnReports(box, (await box.stored()).filter((row) => row.reportFile).length);
+  }
+});
+
+test("round 2: a stored report path counts only when it is a non-empty string", async (t) => {
+  for (const reportFile of [7, {}, null, "", ["x"]]) {
+    const box = await world(t);
+    const run = await box.connected();
+    await box.post(run, "alertmanager-line");
+    await run.end();
+    const state = await box.json("state");
+    const [row] = Object.values(state.occurrences);
+    await unlink(row.reportFile);
+    row.reportFile = reportFile;
+    await writeFile(box.files.state, JSON.stringify(state));
+    assert.equal((await webhook(box, "alertmanager", startAt(NINE))).action, "investigated");
+    assert.equal(box.reads.length, 6);
+    await assertOwnReports(box, 1);
+  }
+});
+
+test("round 2, B3: no part of a sensitive flag value is stored, kept while waiting or printed by review", { timeout: 60_000 }, async (t) => {
+  const box = await world(t);
+  const run = await box.connected();
+  box.providers.fail["/am/"] = { status: 503 };
+  const line = await fixture("alertmanager-line");
+  // The marker holds no credential word.
+  const mark = "BOUNDARYEND";
+  const links = "https://a.example.com/x ";
+  const texts = [
+    `--client-key "test ${mark} token file"`,
+    `--kubeconfig "foo ${mark} -----BEGIN PRIVATE KEY-----"`,
+    `--client-key "foo ${mark} ${links.repeat(1_000)}"`,
+    `--client-certificate "foo ${mark} ${"x".repeat(30_000)}"`,
+    `${links.repeat(830)}--client-key "foo ${mark} more"`,
+    `--client-key 'foo ${mark} password file'`,
+    `--client-key "never closed ${mark}`,
+    `--kubeconfig "foo\n${mark}"`,
+    `--client-key \u201cfoo ${mark} token\u201d`,
+    `--client-key=foo\\ ${mark}`,
+    `--client\u200b-key "foo ${mark} file"`,
+    `--kube\u00adconfig "foo ${mark} file"`,
+    `\u2014client-key "foo ${mark} file"`,
+    `kubeconfig: "foo ${mark} file"`,
+    `pass\u200bword "foo ${mark} file"`,
+  ];
+  for (const [index, text] of texts.entries()) {
+    const ts = await box.post(run, { ...line, text: `Lag ${index} ${text}` });
+    await until(async () => (await channelRow(box)).cursor === ts, () => run.out);
+  }
+  assert.equal(Object.keys((await channelRow(box)).pending).length, texts.length);
+  let printed = "";
+  const { state, cursors, review } = box.files;
+  assert.equal(await runChatIntakeCommand({ positionals: ["review"], flags: { state, cursors, review }, stdout: (out) => { printed += out; return true; }, env: {} }), 0);
+  assert.equal(printed.split("  text: ").length - 1, texts.length);
+  const places = { cursors: await readFile(cursors, "utf8"), review: await readFile(review, "utf8"), printed, listener: run.out };
+  for (const [place, kept] of Object.entries(places)) {
+    for (const index of texts.keys()) assert.equal(new RegExp(`Lag ${index} [^\\n]{0,400}${mark}`).test(kept), false, `${place}: ${texts[index].slice(0, 60)}`);
+    assert.equal(kept.includes(mark), false, place);
+  }
+  // The words in front of it are still there for a person.
+  assert.match(printed, /text: Lag 0 /);
+});
+
+async function changeConfig(box, change) {
+  const chat = JSON.parse(await readFile(box.files.config, "utf8"));
+  change(chat);
+  await writeFile(box.files.config, JSON.stringify(chat));
+}
+
+test("round 2, B4: a waiting alert of a replaced publisher is settled with no request and no read", async (t) => {
+  const provider = async (box) => {
+    const webhooks = JSON.parse(await readFile(box.files.webhooks, "utf8"));
+    const integration = webhooks.integrations.find((item) => item.id === "alertmanager-orders");
+    integration.provider = "grafana";
+    await writeFile(box.files.webhooks, JSON.stringify(webhooks));
+    await changeConfig(box, (raw) => { raw.sources[0].tokenEnv = "GRAFANA_READ_TOKEN"; });
+  };
+  const changes = {
+    "another bot": (box) => changeConfig(box, (raw) => { raw.slack.channels[0].publishers[0].botId = "B0NEWBOT"; }),
+    "another app as well": (box) => changeConfig(box, (raw) => { raw.slack.channels[0].publishers[0].appId = "A0NEWAPP"; }),
+    "the bot posts for another integration": (box) => changeConfig(box, (raw) => {
+      raw.slack.channels[0].publishers[0].botId = "B0GRAFANA1";
+      raw.slack.channels[0].publishers[1].botId = "B0ALERTMGR";
+    }),
+    "another provider": provider,
+  };
+  for (const [name, change] of Object.entries(changes)) {
+    const box = await world(t);
+    const run = await box.connected();
+    box.providers.fail["/am/"] = { status: 503 };
+    const ts = await box.post(run, "alertmanager-line");
+    await until(async () => (await channelRow(box)).cursor === ts, () => run.out);
+    await run.end();
+    delete box.providers.fail["/am/"];
+    const calls = box.providers.calls.length;
+    await change(box);
+    box.shift = 65_000;
+    const again = await box.connected();
+    await box.post(again, "unknown-format");
+    assert.equal(box.reads.length, 0, name);
+    assert.equal(box.providers.calls.length, calls, name);
+    const row = (await box.rows()).find((item) => item.messageId === ts);
+    assert.deepEqual([row.status, row.reason, row.pending], ["unverified", "publisher-changed", false], name);
+    assert.equal((await box.stored()).length, 0, name);
+    await nothingWaits(box);
+  }
+});
+
+test("round 2, B4: when one of two publishers of an integration leaves, only its alert is settled", async (t) => {
+  const box = await world(t, { chat: (raw) => { raw.slack.channels[0].publishers.push({ integration: "alertmanager-orders", botId: "B0SECOND" }); } });
+  const run = await box.connected();
+  box.providers.fail["/am/"] = { status: 503 };
+  const line = await fixture("alertmanager-line");
+  const gone = await box.post(run, line);
+  const kept = await box.post(run, { ...line, bot_id: "B0SECOND" });
+  await until(async () => (await channelRow(box)).cursor === kept, () => run.out);
+  await run.end();
+  delete box.providers.fail["/am/"];
+  const calls = box.providers.calls.length;
+  await changeConfig(box, (raw) => { raw.slack.channels[0].publishers.shift(); });
+  box.shift = 65_000;
+  const again = await box.connected();
+  await until(() => again.out.includes("investigated"), () => again.out);
+  assert.match(again.out, new RegExp(`investigated slack C0EXAMPLE1 ${kept}:`));
+  assert.equal(box.providers.calls.length, calls + 1);
+  assert.equal(box.reads.length, 3);
+  await nothingWaits(box);
+  assert.deepEqual((await box.rows()).map((row) => [row.messageId, row.reason, row.pending]), [[gone, "publisher-changed", false]]);
+});
+
+test("round 2, B5: an absent alert with several stored matches is unverified, not a duplicate", async (t) => {
+  const box = await world(t);
+  await webhook(box, "alertmanager", startAt(OTHER_NINE));
+  await webhook(box, "alertmanager", startAt(THIRD_NINE));
+  assert.equal(box.reads.length, 6);
+  box.providers.alertmanager = [];
+  const run = await box.connected();
+  const ts = await box.post(run, "alertmanager-line");
+  assert.equal(run.out.includes("duplicate"), false, run.out);
+  assert.deepEqual((await box.rows()).map((row) => [row.messageId, row.reason, row.pending]), [[ts, "ambiguous-occurrence", false]]);
+  // The same start on two targets cannot be told apart either.
+  const state = await box.json("state");
+  const [key, row] = Object.entries(state.occurrences)[0];
+  state.occurrences = { [key]: row, [`${key}-other`]: { ...row, namespace: "other" } };
+  await writeFile(box.files.state, JSON.stringify(state));
+  await box.post(run, "alertmanager-line");
+  assert.deepEqual((await box.rows()).map((item) => item.reason), ["ambiguous-occurrence", "ambiguous-occurrence"]);
+  // One match with the digits of the message is still the stored alert.
+  state.occurrences = { [key]: { ...row, occurrenceId: AM_ID, incidentId: `alertmanager:${AM_ID}` } };
+  await writeFile(box.files.state, JSON.stringify(state));
+  await box.post(run, "alertmanager-line");
+  assert.match(run.out, /duplicate slack/);
+  assert.equal((await box.rows()).length, 2);
+  assert.equal(box.reads.length, 6);
+});
+
+test("round 2, B5: a message that was already handled is still recognized among several matches", async (t) => {
+  const box = await world(t);
+  const run = await box.connected();
+  const ts = await box.post(run, "alertmanager-line");
+  await webhook(box, "alertmanager", startAt(OTHER_NINE));
+  assert.equal((await box.stored()).length, 2);
+  await until(async () => (await channelRow(box)).cursor === ts, () => run.out);
+  await run.end();
+  box.providers.alertmanager = [];
+  const calls = box.providers.calls.length;
+  // As after a crash before the cursor moved.
+  const cursors = await box.json("cursors");
+  const [row] = Object.values(cursors.channels);
+  row.cursor = `${Number(row.cursor.split(".")[0]) - 60}.000000`;
+  row.handled = [];
+  await writeFile(box.files.cursors, JSON.stringify(cursors));
+  const again = await box.connected();
+  await until(() => again.out.includes(`${ts}:`), () => again.out);
+  assert.match(again.out, /duplicate slack .* was already recorded from this message/);
+  assert.equal((await box.rows()).length, 0);
+  assert.equal(box.providers.calls.length, calls);
+  assert.equal(box.reads.length, 6);
+});
+
+test("round 2: an alert over the limit of waiting alerts has its own reason and does not wait", { timeout: 60_000 }, async (t) => {
+  const box = await world(t);
+  const run = await box.connected();
+  box.providers.fail["/am/"] = { status: 503 };
+  const first = await box.post(run, "alertmanager-line");
+  await until(async () => (await channelRow(box)).cursor === first, () => run.out);
+  await run.end();
+  const cursors = await box.json("cursors");
+  const [row] = Object.values(cursors.channels);
+  const [entry] = Object.values(row.pending);
+  row.pending = Object.fromEntries(Array.from({ length: 4_999 }, (_, index) => [`1700000000.${String(index).padStart(6, "0")}#0`, { ...entry, messageId: `1700000000.${String(index).padStart(6, "0")}` }]));
+  await writeFile(box.files.cursors, JSON.stringify(cursors));
+  const again = await box.connected();
+  const line = await fixture("alertmanager-line");
+  const text = ["fpwaiting0001", "fpwaiting0002"].map((id) => `kafka-sre-alert firing ${id} ${NINE}`).join("\n");
+  const ts = await box.post(again, { ...line, attachments: [{ ...line.attachments[0], text }] });
+  await until(async () => (await channelRow(box)).cursor === ts, () => again.out);
+  assert.equal(Object.keys((await channelRow(box)).pending).length, 5_000);
+  assert.deepEqual((await box.rows()).filter((item) => item.messageId === ts).map((item) => [item.alert, item.reason, item.pending]), [
+    ["fpwaiting0001", "source-unavailable", true],
+    ["fpwaiting0002", "too-many-waiting", false],
+  ]);
+});
+
+test("round 2: a history message whose own team_id is another workspace is refused", async (t) => {
+  const box = await world(t);
+  const run = await box.connected();
+  const ts = await box.post(run, "foreign-team");
+  assert.deepEqual((await box.rows()).map((row) => [row.messageId, row.reason]), [[ts, "wrong-workspace"]]);
+  assert.equal(box.providers.calls.length, 0);
+  assert.equal(box.reads.length, 0);
+  // The pinned workspace in the same field is fine.
+  await box.post(run, { ...await fixture("foreign-team"), team_id: WORKSPACE });
+  assert.equal(box.reads.length, 3);
+});
+
+// ---- two starts in one millisecond ------------------------------------------------
+
+const incidentOf = (row) => row.incidentId;
+const byStart = async (box, start) => (await box.stored()).filter((row) => (row.webhookOccurrenceId || row.occurrenceId).endsWith(start));
+
+// Two rows of one millisecond that conflict: no incident id authorizes anything,
+// and each row has an id and a report of its own.
+async function assertConflict(box, count = 2) {
+  const rows = await box.stored();
+  assert.equal(rows.length, count);
+  assert.equal(rows.every((row) => row.conflicting === true), true, JSON.stringify(rows));
+  assert.equal(new Set(rows.map(incidentOf)).size, count);
+  for (const row of rows) {
+    assert.equal(await trustedOccurrence(box.files.state, row.incidentId), null);
+    assert.equal(await trustedOccurrence(box.files.state, row.incidentId, row), null);
+  }
+  const reports = rows.map((row) => row.reportFile).filter(Boolean);
+  assert.equal(new Set(reports).size, reports.length);
+  return rows;
+}
+
+test("conflict 1: chat A, restart, webhook resolved B, webhook firing A", async (t) => {
+  const box = await world(t);
+  const run = await box.connected();
+  await box.post(run, "alertmanager-line");
+  await run.end();
+  assert.equal((await webhook(box, "alertmanager", resolvedAt(OTHER_NINE))).action, "recorded");
+  await assertConflict(box);
+  assert.equal((await webhook(box, "alertmanager", startAt(NINE))).action, "duplicate");
+  await assertConflict(box);
+  assert.deepEqual((await byStart(box, NINE)).map((row) => [row.occurrenceId, row.providerStatus]), [[AM_ID, "firing"]]);
+  assert.deepEqual((await byStart(box, OTHER_NINE)).map((row) => row.providerStatus), ["resolved"]);
+});
+
+test("conflict 2: chat A, webhook firing A, webhook resolved B", async (t) => {
+  const box = await world(t);
+  const run = await box.connected();
+  await box.post(run, "alertmanager-line");
+  assert.equal((await webhook(box, "alertmanager", startAt(NINE))).action, "duplicate");
+  assert.notEqual(await trustedOccurrence(box.files.state, `alertmanager:${AM_ID}`), null);
+  await webhook(box, "alertmanager", resolvedAt(OTHER_NINE));
+  await assertConflict(box);
+  assert.deepEqual((await byStart(box, NINE)).map((row) => row.providerStatus), ["firing"]);
+  assert.deepEqual((await byStart(box, OTHER_NINE)).map((row) => row.providerStatus), ["resolved"]);
+});
+
+test("conflict 3: chat A, webhook firing B, webhook resolved A, replay of B", async (t) => {
+  const box = await world(t);
+  const run = await box.connected();
+  await box.post(run, "alertmanager-line");
+  assert.equal((await webhook(box, "alertmanager", startAt(OTHER_NINE))).action, "investigated");
+  assert.equal(box.reads.length, 6);
+  assert.equal((await webhook(box, "alertmanager", resolvedAt(NINE))).action, "recorded");
+  assert.equal((await webhook(box, "alertmanager", startAt(OTHER_NINE))).action, "duplicate");
+  assert.equal(box.reads.length, 6);
+  await assertConflict(box);
+  assert.deepEqual((await byStart(box, NINE)).map((row) => row.providerStatus), ["resolved"]);
+  assert.deepEqual((await byStart(box, OTHER_NINE)).map((row) => row.providerStatus), ["firing"]);
+});
+
+test("conflict 4: a second start with the digits of a chat row that is claimed gets its own ids and report", async (t) => {
+  const box = await world(t);
+  const run = await box.connected();
+  await box.post(run, await lineAt(SHORT));
+  assert.equal((await webhook(box, "alertmanager", resolvedAt(OTHER_NINE))).action, "recorded");
+  assert.equal((await box.stored()).length, 1);
+  assert.equal((await webhook(box, "alertmanager", startAt(SHORT))).action, "investigated");
+  assert.equal(box.reads.length, 6);
+  const check = async () => {
+    const rows = await assertConflict(box);
+    assert.deepEqual(rows.map((row) => [row.webhookOccurrenceId, row.providerStatus]), [[`amfingerprint01:${OTHER_NINE}`, "resolved"], [SHORT_ID, "firing"]]);
+    assert.equal(rows[0].incidentId, `alertmanager:${SHORT_ID}`);
+    assert.notEqual(rows[1].incidentId, rows[0].incidentId);
+    await assertOwnReports(box, 2);
+  };
+  await check();
+  await run.end();
+  const again = await box.connected();
+  // webhook() has a runtime of its own, as a restarted receiver has.
+  assert.equal((await webhook(box, "alertmanager", startAt(OTHER_NINE))).action, "late");
+  assert.equal((await webhook(box, "alertmanager", startAt(SHORT))).action, "duplicate");
+  await box.post(again, "unknown-format");
+  await check();
+  // A resolution of the second start stays on its own row as well.
+  await webhook(box, "alertmanager", resolvedAt(SHORT));
+  assert.deepEqual((await assertConflict(box)).map((row) => row.providerStatus), ["resolved", "resolved"]);
+  assert.equal(box.reads.length, 6);
+  // Lookup says so.
+  let out = "";
+  await runWebhookCommand({ positionals: ["lookup"], flags: { source: "alertmanager", id: "amfingerprint01", state: box.files.state }, stdout: (text) => { out += text; }, env: {} });
+  assert.equal(out.split("conflicting: yes").length - 1, 2, out);
+});
+
+test("conflict 5: an approval for the chat row is refused once a second start arrives, for both rows", { timeout: 60_000 }, async (t) => {
+  const box = await world(t);
+  const step = await approvedStep(t, box, await fixture("grafana-line"));
+  for (const mode of ["preview", "replay"]) assert.match(await step.run(mode), /inspect-consumer-lag/);
+  await webhook(box, "grafana", startAt(OTHER_NINE));
+  const rows = await assertConflict(box);
+  for (const row of rows) for (const mode of ["preview", "replay", "execute"]) await assert.rejects(step.run(mode, row), /conflicting and was refused.*by hand/, mode);
+  assert.equal(step.calls.length, 0);
+});
+
+test("conflict 5: a second start that arrives after the approval was accepted stops the step before it runs", { timeout: 60_000 }, async (t) => {
+  // The config is read at the start, then under the state lock, then again after
+  // the verifier and the loop lock, just before the claim.
+  for (const moment of [2, 3]) {
+    const box = await world(t);
+    const step = await approvedStep(t, box, await fixture("grafana-line"));
+    step.onLoad = async (count) => {
+      if (count === moment) await webhook(box, "grafana", startAt(OTHER_NINE));
+    };
+    const out = await step.run("execute");
+    assert.equal(step.loads, moment);
+    assert.match(out, /inspect-consumer-lag conflicting-occurrence\n.*by hand/);
+    assert.match(out, /Executed: 0/);
+    assert.equal(step.calls.length, 0);
+    await assertConflict(box);
+  }
+});
+
+test("conflict 5: the chat row stops authorizing before the triage of the second start reads the cluster", async (t) => {
+  const box = await world(t);
+  const run = await box.connected();
+  await box.post(run, "alertmanager-line");
+  assert.notEqual(await trustedOccurrence(box.files.state, `alertmanager:${AM_ID}`), null);
+  const seen = [];
+  const push = box.reads.push.bind(box.reads);
+  box.reads.push = (...reads) => {
+    seen.push(readFileSync(box.files.state, "utf8").includes('"conflicting":true'));
+    return push(...reads);
+  };
+  assert.equal((await webhook(box, "alertmanager", startAt(OTHER_NINE))).action, "investigated");
+  assert.deepEqual(seen, [true, true, true]);
+  await assertConflict(box);
+});
+
+test("conflict 6: a later chat message in a conflicting millisecond is unverified and reads nothing", async (t) => {
+  const box = await world(t);
+  const run = await box.connected();
+  await box.post(run, "alertmanager-line");
+  await webhook(box, "alertmanager", resolvedAt(OTHER_NINE));
+  assert.equal(box.reads.length, 3);
+  const before = await readFile(box.files.state, "utf8");
+  const active = box.providers.alertmanager;
+  for (const listed of [active, []]) {
+    box.providers.alertmanager = listed;
+    for (const start of [NINE, OTHER_NINE, SHORT]) {
+      const ts = await box.post(run, await lineAt(start));
+      const row = (await box.rows()).find((item) => item.messageId === ts);
+      assert.deepEqual([row?.reason, row?.pending], ["ambiguous-occurrence", false], `${start} ${listed.length}`);
+    }
+  }
+  assert.equal(box.reads.length, 3);
+  assert.equal(await readFile(box.files.state, "utf8"), before);
+});
+
+test("conflict 7: rows of 0.4.0 and webhook-only starts do not conflict and still authorize", async (t) => {
+  const box = await world(t);
+  await webhook(box, "alertmanager", startAt(NINE));
+  const [old] = await box.stored();
+  await webhook(box, "alertmanager", startAt(OTHER_NINE));
+  await webhook(box, "alertmanager", resolvedAt(SHORT));
+  const rows = await box.stored();
+  assert.equal(rows.length, 3);
+  assert.deepEqual(rows[0], old);
+  for (const row of rows) {
+    for (const field of ["conflicting", "webhookOccurrenceId", "chat"]) assert.equal(field in row, false, field);
+    assert.equal(row.incidentId, `alertmanager:${row.occurrenceId}`);
+    assert.equal((await trustedOccurrence(box.files.state, row.incidentId)).occurrenceId, row.occurrenceId);
+  }
+});
+
+test("chat second 1: a chat message with other digits than the stored webhook row is ambiguous and changes nothing", async (t) => {
+  for (const change of [resolvedAt(OTHER_NINE), startAt(OTHER_NINE)]) {
+    const box = await world(t);
+    await webhook(box, "alertmanager", change);
+    const reads = box.reads.length;
+    const before = await readFile(box.files.state, "utf8");
+    assert.equal(before.includes("webhookOccurrenceId"), false);
+    const run = await box.connected();
+    await box.post(run, "alertmanager-line");
+    assert.deepEqual((await box.rows()).map((row) => row.reason), ["ambiguous-occurrence"]);
+    assert.equal(/late slack|duplicate slack/.test(run.out), false, run.out);
+    assert.equal(box.reads.length, reads);
+    assert.equal(await readFile(box.files.state, "utf8"), before);
+    assert.notEqual(await trustedOccurrence(box.files.state, `alertmanager:amfingerprint01:${OTHER_NINE}`), null);
+  }
+});
+
+test("chat second 2: another start that arrives while chat triages leaves the alert unverified and its own row unchanged", async (t) => {
+  for (const change of [resolvedAt(OTHER_NINE), startAt(OTHER_NINE)]) {
+    const box = await world(t);
+    const run = await box.connected();
+    let stored;
+    let other;
+    box.onRead = async () => {
+      if (other) return;
+      other = webhook(box, "alertmanager", change);
+      // A resolution is stored at once. A firing start waits for the alert lock.
+      await Promise.race([other, new Promise((resolve) => setTimeout(resolve, 100))]);
+      stored = await readFile(box.files.state, "utf8").catch(() => "");
+    };
+    const ts = await box.post(run, "alertmanager-line");
+    await other;
+    if (stored) {
+      const [row] = (await box.rows()).filter((item) => item.messageId === ts);
+      assert.equal(row.reason, "ambiguous-after-triage");
+      assert.equal(run.out.split("\n").find((line) => line.includes(`${ts}:`)).includes("No cluster was read"), false);
+      assert.equal(await readFile(box.files.state, "utf8"), stored);
+    } else {
+      // Chat had the lock, so its row came first and the webhook is the second start.
+      await assertConflict(box);
+      await assertOwnReports(box, 2);
+    }
+  }
+});
+
+test("chat second 3: a second chat message with other digits leaves the first row as it is", async (t) => {
+  const box = await world(t);
+  const run = await box.connected();
+  await box.post(run, "alertmanager-line");
+  const before = await readFile(box.files.state, "utf8");
+  await box.post(run, await lineAt(OTHER_NINE));
+  assert.deepEqual((await box.rows()).map((row) => row.reason), ["ambiguous-occurrence"]);
+  assert.equal(await readFile(box.files.state, "utf8"), before);
+  assert.equal(box.reads.length, 3);
+  // The signed webhook for that start is what makes the two conflict.
+  assert.equal((await webhook(box, "alertmanager", startAt(OTHER_NINE))).action, "investigated");
+  await assertConflict(box);
+});
+
+test("chat second 4: a chat message joins one row by its id, by its webhook start, or with the millisecond alone", async (t) => {
+  // A webhook row, by its id and by the millisecond.
+  for (const said of [OTHER_NINE, SHORT]) {
+    const box = await world(t);
+    await webhook(box, "alertmanager", startAt(OTHER_NINE));
+    const run = await box.connected();
+    await box.post(run, await lineAt(said));
+    assert.match(run.out, /duplicate slack/);
+    assert.deepEqual([(await box.rows()).length, (await box.stored()).length, box.reads.length], [0, 1, 3], said);
+  }
+  // A chat row that a webhook joined, by the recorded webhook start.
+  const box = await world(t);
+  const run = await box.connected();
+  await box.post(run, await lineAt(SHORT));
+  await webhook(box, "alertmanager", startAt(OTHER_NINE));
+  for (const said of [OTHER_NINE, SHORT]) await box.post(run, await lineAt(said));
+  assert.deepEqual([(await box.rows()).length, (await box.stored()).length, box.reads.length], [0, 1, 3]);
+  // Several rows, none of them conflicting, and only the millisecond.
+  const several = await world(t);
+  await webhook(several, "alertmanager", startAt(NINE));
+  await webhook(several, "alertmanager", startAt(OTHER_NINE));
+  const last = await several.connected();
+  await several.post(last, await lineAt(SHORT));
+  assert.deepEqual((await several.rows()).map((row) => row.reason), ["ambiguous-occurrence"]);
+  assert.equal(several.reads.length, 6);
+});
+
+test("chat second 5: the webhook of a start that chat could not place gets its own row and triage", async (t) => {
+  for (const chatFirst of [false, true]) {
+    const box = await world(t);
+    const run = await box.connected();
+    if (chatFirst) await box.post(run, await lineAt(OTHER_NINE));
+    else await webhook(box, "alertmanager", startAt(OTHER_NINE));
+    await box.post(run, "alertmanager-line");
+    assert.deepEqual((await box.rows()).map((row) => row.reason), ["ambiguous-occurrence"]);
+    assert.equal(box.reads.length, 3);
+    assert.equal((await webhook(box, "alertmanager", startAt(NINE))).action, "investigated");
+    assert.equal(box.reads.length, 6);
+    await assertOwnReports(box, 2);
+    if (chatFirst) await assertConflict(box);
+    else assert.equal((await box.stored()).some((row) => row.conflicting), false);
+  }
+});
+
+test("round 2: a preview ends at a file flag, and a long word costs no time", () => {
+  assert.equal(previewOf("Lag on orders --client-key 'x y'"), "Lag on orders --client-key [redacted]");
+  assert.equal(previewOf("Lag on orders"), "Lag on orders");
+  const slow = `${"a".repeat(19_999)} ${"b".repeat(100)}`;
+  const from = performance.now();
+  for (let i = 0; i < 10; i += 1) previewOf(slow);
+  // The old expression took about 270 ms for one of these.
+  assert.equal(performance.now() - from < 500, true);
 });

@@ -148,6 +148,8 @@ Labels, service, status and the claim in the report come from that answer, never
 
 If the API is down, rate limited or gives an answer that cannot be read, the alert is shown as unverified at once and asked about again for an hour. Each alert has its own deadline, on disk. It is kept through a restart, it does not need the message to be there still, and it does not hold up later messages. After the deadline there is one last try, unless the source still asks to be left alone, and the alert is settled. When a source fails, all alerts for it wait at least a minute, or as long as `Retry-After` says.
 
+A waiting alert belongs to the publisher and the provider that were checked when its message arrived. If the config pins another bot, app or provider at the next start, the alert is settled as unverified (`publisher-changed`), and neither the provider nor a cluster is asked. At most 5,000 alerts of one channel wait at a time. One more is listed as unverified (`too-many-waiting`) and is not tried again.
+
 A PagerDuty incident that someone acknowledged before the harness read the message is recorded and not triaged, as with the webhook.
 
 **A resolution in Slack is confirmed for PagerDuty only.** Alertmanager and Grafana drop a resolved alert from their API, and an absent alert may as well have been lost in a restart. So their resolved message is shown as unverified and the stored occurrence keeps its last status. Only the webhook records that resolution, and only when webhook intake is enabled. A PagerDuty resolution is the provider's word and is stored with verified recovery no.
@@ -156,9 +158,9 @@ It is recorded from Slack only when PagerDuty posts it as a new top-level messag
 
 ## What is not an alert
 
-These read no cluster and ask no provider: a post by a person, whatever name it uses; a post by a bot or app that is not pinned; a message with two workspace IDs, bot IDs or app IDs that contradict each other or the pinned ones; a thread reply; an edited message; a shared or forwarded message; quoted text, also as plain `>` lines; a link preview; a format it does not know. Text in a message cannot choose a cluster, a command, a URL or a runbook. The harness's own posts, joins and topic changes are ignored without a line to review.
+These read no cluster and ask no provider: a post by a person, whatever name it uses; a post by a bot or app that is not pinned; a message with a workspace ID, bot ID or app ID that contradicts another one or the pinned one; a thread reply; an edited message; a shared or forwarded message; quoted text, also as plain `>` lines; a link preview; a format it does not know. Text in a message cannot choose a cluster, a command, a URL or a runbook. The harness's own posts, joins and topic changes are ignored without a line to review.
 
-Before an unverified message is stored, credential shapes, links, email addresses and mentions are removed, and the rest is cut to 240 characters. The text ends at the first word that names a credential, such as `password` or `token`, even when the rest is harmless. An alert ID that looks like a credential is not stored, printed or sent to the provider. The text of a post that is not from a pinned publisher is not stored at all.
+Before an unverified message is stored, credential shapes, links, email addresses and mentions are removed, and the rest is cut to 240 characters. The text ends at the first word that names a credential or a file that holds one, such as `password`, `token`, `kubeconfig` or `client-key`, even when the rest is harmless. An alert ID that looks like a credential is not stored, printed or sent to the provider. The text of a post that is not from a pinned publisher is not stored at all.
 
 ## Sleep, restarts and limits
 
@@ -186,6 +188,15 @@ A gap is printed and stored when a stretch of history was not read:
 `webhooks serve` and `chat-intake listen` can run at the same time, also with different `--outbox` folders. A short file lock guards the shared store, and a second lock for each alert, beside the store, keeps two processes from triaging one occurrence twice. Once chat intake has handled an occurrence, its recorded report counts wherever it was written.
 
 A lock that belongs to a live process on this machine is never taken over, however long that process is silent. A second process waits for a limited time and then gives up without writing: the receiver answers 500, so the provider sends the alert again, and the listener tries the alert again a minute later. The lock of a dead process is replaced at once. Keep the state files on a local disk that supports hard links, because one machine cannot tell whether a process on another one is alive.
+
+Containers that share the state folder but not their process ids are not protected. One of them sees the process of the other as dead and takes its lock. Run `webhooks serve` and `chat-intake listen` in one process id namespace. On Windows the start time of a process is not known, so a lock left by a dead process stays when its process id is in use again.
+
+If a lock never goes away, remove it by hand:
+
+1. Stop `webhooks serve`, `chat-intake listen` and any other process that uses these state files, also in containers.
+2. Look at the `pid` and `host` in the lock file and check that this process is gone, or is a program that has nothing to do with the harness. If you cannot tell, leave the file.
+3. Delete only the files that end in `.lock` or have `.lock.takeover-` in their name, next to the state files: `.state/webhooks.json.lock`, `.state/webhooks.json.<20 hex characters>.lock` and `.state/chat-intake.json.listener.lock`. Never delete the `.json` files or `.state/loop.lock`, which belongs to the scheduled loops.
+4. Start the processes again.
 
 ## Revoke access
 
@@ -243,12 +254,20 @@ The start time rule for Alertmanager and Grafana has three parts:
 
 1. Both start times are read as RFC 3339 with at most nine fractional digits. Their APIs print milliseconds and cut the rest, so a value with nothing below a millisecond matches when the message, cut the same way, is equal. It is never rounded. A value with more digits has to match in full.
 2. Two alerts with one fingerprint in that millisecond are unverified.
-3. A stored occurrence for the same provider, integration, fingerprint and target in that millisecond is the same occurrence and keeps its id, resolved or not. Several stored matches are unverified.
+3. A stored occurrence for the same provider, integration, fingerprint and target in that millisecond keeps its id, resolved or not. The two rules below say when a message or a webhook belongs to it.
 
-A webhook carries every digit, so its own rule is unchanged: a different start below a millisecond is a different occurrence. One rule joins the two ways in:
+**Two webhook starts in one millisecond.** A webhook is signed and carries every digit, so a different start below a millisecond is a different occurrence.
 
-- An occurrence that chat intake stored accepts one webhook start in its millisecond, whatever the digits below it. The occurrence keeps the id it was stored with, because an approval or a finished runbook step may name it, and the exact webhook start is recorded beside it. After that, a webhook with another start in the same millisecond is a new occurrence.
-- A webhook whose start has the same digits as the stored chat id always belongs to that occurrence, even when another webhook start was recorded beside it first.
-- Occurrences stored by 0.4.0 have no recorded webhook start and behave as before.
+- A webhook goes to the row that recorded its start, or to the row whose id has its digits, unless another webhook start is recorded there. An occurrence that chat intake stored from a message without digits below the millisecond (`...123000000Z`) accepts one webhook start with other digits, while it is the only one in its millisecond. The start is recorded beside it.
+- Any other webhook start gets its own row, status, report and triage. When chat intake has touched an occurrence in that millisecond, all rows there become `conflicting`, because nobody can say which start the chat message was about. This happens before the triage of the second start reads the cluster, and it is not undone.
+- A conflicting occurrence authorizes nothing. `runbooks preview`, `replay` and `execute` refuse it, also with an approval from before the conflict, and `execute` checks again right before it starts a step. Handle both by hand. `webhooks lookup` prints the conflict.
+- The incident id of a stored occurrence never changes. A second start with the same digits as the id of a chat occurrence that another webhook claimed gets an incident id that ends in `:second-start`, and a report of its own.
+- Occurrences stored by 0.4.0, and webhook starts in a millisecond that chat intake never touched, do not conflict and behave as before.
+
+**A chat message beside a stored occurrence.** The provider's API confirms the millisecond. Digits below it are only the message's word, so they never change a stored row or stop its runbook steps.
+
+- A message joins the only occurrence of its millisecond when its digits are those of the id or of the recorded webhook start, or when it has none below the millisecond.
+- With other digits, with several occurrences there, or with a conflicting one, the message is unverified (`ambiguous-occurrence`), and no cluster is read. This also holds for a second chat message.
+- If another start was stored while the message was being triaged, the message is unverified (`ambiguous-after-triage`). The report stays in `outbox/webhooks/` and belongs to no occurrence.
 
 Microsoft Teams is not supported yet. The core in `src/chat-intake.mjs` holds nothing about Slack messages, so an adapter that polls can use it.
