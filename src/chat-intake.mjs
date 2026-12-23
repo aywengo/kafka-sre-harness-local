@@ -74,6 +74,7 @@ export const REASONS = Object.freeze({
   "missing-incident-link": "The message has no PagerDuty incident link.",
   "several-incidents": "The message links to more than one PagerDuty incident.",
   "sensitive-id": "The alert id in the message looks like a credential, so it was not kept and the provider was not asked.",
+  "sensitive-message": "The id of the message contains the value of a configured credential, so it was not kept and the provider was not asked again. Check the channel by hand.",
   "sensitive-origin": "The bot id or the app id of the message looks like a credential, so it was not kept and the provider was not asked.",
   "sensitive-answer": "An id or a time in the answer of the provider API looks like a credential, so nothing was stored and no triage ran.",
   "publisher-changed": "The publisher or the provider that was checked when the message arrived is no longer in the config, so the provider was not asked again.",
@@ -96,6 +97,28 @@ export const REASONS = Object.freeze({
   "namespace-not-configured": "The rule names a namespace that is not configured for that cluster.",
   "intake-failed": "The alert was confirmed, and the harness could not finish the triage or save it.",
 });
+
+const ID_WITHHELD = "(id withheld)";
+
+// The next message id after this one that does not hold a credential. An id is a number,
+// so what is skipped has the same digits in it and would be refused as well. Returns ""
+// when there is none.
+export function idAfter(id, holds) {
+  let value = id;
+  for (let step = 0; holds(value); step += 1) {
+    if (step > 1_000 || !/^\d+\.\d+$/.test(value)) return "";
+    let end = 1;
+    while (!holds(value.slice(0, end))) end += 1;
+    while (value[end - 1] === ".") end -= 1;
+    // One more at the last digit of the credential, and zeros after it.
+    const unit = 10n ** BigInt(value.slice(end).replace(".", "").length);
+    const digits = String((BigInt(value.replace(".", "")) / unit + 1n) * unit).padStart(value.length - 1, "0");
+    if (digits.length !== value.length - 1) return "";
+    const dot = value.indexOf(".");
+    value = `${digits.slice(0, dot)}.${digits.slice(dot)}`;
+  }
+  return value;
+}
 
 export const GAP_REASONS = Object.freeze({
   "older-than-limit": "older than maxAgeHours, not read",
@@ -417,7 +440,7 @@ export function createIntake({
     // The occurrence store keeps these, and they cannot be changed. It holds rows of
     // webhooks as well, so it is not rewritten on its way out.
     const { occurrenceId, lookupId, occurredAt, kind } = answer.alert;
-    if (exit.unsafe([occurrenceId, lookupId, occurredAt, kind])) return { reason: "sensitive-answer", retry: false };
+    if (exit.given([occurrenceId, lookupId, occurredAt, kind])) return { reason: "sensitive-answer", retry: false };
     let result;
     try {
       result = await applyConfirmedAlert(store, integration, { ...answer.alert, noticeId });
@@ -450,7 +473,7 @@ export function createIntake({
       return waiting;
     }
     // A waiting alert keeps who posted it, and is compared with that again.
-    if (exit.unsafe(note.origin)) {
+    if (exit.given(note.origin)) {
       await showUnverified(channel, base, "sensitive-origin");
       return waiting;
     }
@@ -460,7 +483,7 @@ export function createIntake({
       if (row.pending[part]) continue;
       const { problem: broken, ...named } = ref;
       const entry = { ...base, index, ...named, firstSeenAt: now().toISOString() };
-      if (exit.unsafe(named)) {
+      if (exit.given(named)) {
         await showUnverified(channel, { ...base, index }, "sensitive-id");
         continue;
       }
@@ -489,6 +512,13 @@ export function createIntake({
     let changed = false;
     for (const [part, entry] of Object.entries(row.pending)) {
       if (signal?.aborted) return;
+      const notice = settleUnsafe(channel, part, entry);
+      if (notice) {
+        await save(files.review, review);
+        await saveCursors();
+        print(notice);
+        continue;
+      }
       const late = !(time() < Date.parse(entry.deadline));
       if (!late && time() < Date.parse(entry.nextAt)) continue;
       const left = await attempt(channel, entry);
@@ -659,6 +689,93 @@ export function createIntake({
     }
   }
 
+  // A row of the review file whose message id may not be written. Nobody needs the id
+  // again: the row is what a person reads.
+  const hidden = new WeakMap();
+  function hideRow(row) {
+    hidden.set(row, row.id);
+    let n = 1;
+    while (review.notifications.some((item) => item.id === `withheld-${n}`)) n += 1;
+    row.id = `withheld-${n}`;
+    row.messageId = ID_WITHHELD;
+    if (exit.given(row.messageAt)) row.messageAt = "";
+  }
+
+  // An alert that waits, with a credential in what is kept of it. It came in before that
+  // credential was configured, or an earlier version let it in. It is settled in memory:
+  // nobody is asked about it, and no cluster is read. Returns what to print, or "".
+  function settleUnsafe({ key, label }, part, entry) {
+    const { preview, reason, firstSeenAt, nextAt, deadline, ...kept } = entry;
+    if (!exit.given([part, kept])) return "";
+    let row = review.notifications.find((item) => (hidden.get(item) ?? item.id) === `${key}/${part}`);
+    if (!row) {
+      row = { id: `${key}/${part}`, status: "unverified", channel: label, messageId: entry.messageId, messageAt: entry.messageAt, firstSeenAt, provider: entry.provider, integrationId: entry.integrationId, preview };
+      review.notifications = [...review.notifications, row].slice(-MAX_REVIEW_ROWS);
+    }
+    const inMessage = exit.given([part, entry.messageId, entry.messageAt]);
+    Object.assign(row, { reason: inMessage ? "sensitive-message" : exit.given(entry.origin) ? "sensitive-origin" : "sensitive-id", alert: "", pending: false });
+    if (inMessage && !hidden.has(row)) hideRow(row);
+    refused.add(`${key}/${entry.messageId}`);
+    delete cursors.channels[key].pending[part];
+    return `unverified ${label} ${row.messageId}: ${REASONS[row.reason]}${readNote(row.reason)}\n`;
+  }
+
+  // Both files can be older than a credential that is configured now. What has it in a
+  // place that is written again as it is goes here, before the first write and the first
+  // request. exit.file does the rest.
+  async function dropUnsafe(configured) {
+    const said = [];
+    let rows = 0;
+    let changed = false;
+    for (const row of review.notifications.filter(isObject)) {
+      if (exit.given([row.id, row.messageId, row.messageAt])) {
+        hideRow(row);
+        // One that still waits is named below.
+        if (!row.pending) rows += 1;
+        changed = true;
+      }
+      if (exit.given(row.alert)) row.alert = "";
+    }
+    if (rows > 0) said.push(`review: the message id of ${rows} row(s) was removed, because it contains the value of a configured credential.\n`);
+    for (const [key, row] of Object.entries(cursors.channels)) {
+      const channel = configured.get(key);
+      const label = channel?.label ?? key;
+      for (const [part, entry] of Object.entries(row.pending)) {
+        const notice = isObject(entry) ? settleUnsafe({ key, label }, part, entry) : "";
+        if (notice) said.push(notice);
+      }
+      for (const id of Object.keys(row.awaiting)) {
+        if (!exit.given(id)) continue;
+        refusedId({ key, label }, id);
+        delete row.awaiting[id];
+        changed = true;
+      }
+      const before = JSON.stringify([row.cursor, row.gaps, row.handled]);
+      row.handled = row.handled.filter((id) => !exit.given(id));
+      row.cursor = idAfter(row.cursor, exit.given);
+      for (const gap of row.gaps.filter(isObject)) for (const end of ["from", "to"]) if (exit.given(gap[end])) gap[end] = idAfter(gap[end], exit.given) || ID_WITHHELD;
+      if (JSON.stringify([row.cursor, row.gaps, row.handled]) !== before) {
+        said.push(`${label}: message ids that contain the value of a configured credential were removed from the cursor file.\n`);
+        changed = true;
+      }
+      // Until then every message would be refused, so there is nothing to wait for.
+      if (channel && (!row.cursor || channel.compare(row.cursor, channel.idAt(new Date(time() + 60_000))) > 0)) {
+        throw new Error("Every message id of this time contains the value of a configured credential, so chat intake cannot start. Use a longer credential.");
+      }
+      // A channel that is no longer configured, and that nothing safe is left of.
+      if (!channel && (row.cursor === "" || exit.given(key))) {
+        delete cursors.channels[key];
+        changed = true;
+      }
+    }
+    for (const key of Object.keys(cursors.limits)) if (exit.given(key)) delete cursors.limits[key];
+    if (changed || said.length > 0) {
+      await save(files.review, review);
+      await saveCursors();
+    }
+    for (const text of said) print(text);
+  }
+
   // Take up what the last run left. An alert that waits belongs to the publisher and
   // the provider that were checked when its message arrived. When the config no
   // longer has both, it is settled here, before anything is asked.
@@ -668,20 +785,18 @@ export function createIntake({
       const row = cursors.channels[channel.key];
       if (row && !channel.validId(row.cursor)) throw new Error("Chat intake cursor file could not be read. It was left as it is.");
     }
+    await dropUnsafe(configured);
     const alive = new Set();
     let dropped = false;
     for (const [key, row] of Object.entries(cursors.channels)) {
       const channel = configured.get(key);
       for (const [part, entry] of Object.entries(row.pending)) {
-        // An earlier version, or other credentials, can have let it in.
-        const { origin, lookupId, occurrenceId, startsAt } = isObject(entry) ? entry : {};
-        const sensitive = exit.unsafe([origin, lookupId, occurrenceId, startsAt]);
-        if (isObject(entry) && !sensitive && channel?.owns(entry) && config.integrations.get(entry.integrationId)?.provider === entry.provider) {
+        if (isObject(entry) && channel?.owns(entry) && config.integrations.get(entry.integrationId)?.provider === entry.provider) {
           alive.add(`${key}/${part}`);
           continue;
         }
         const label = channel?.label ?? review.notifications.find((item) => item.id === `${key}/${part}`)?.channel ?? key;
-        if (isObject(entry)) await showUnverified({ key, label }, sensitive ? { ...entry, lookupId: "" } : entry, sensitive ? "sensitive-id" : "publisher-changed");
+        if (isObject(entry)) await showUnverified({ key, label }, entry, "publisher-changed");
         delete row.pending[part];
         dropped = true;
       }
@@ -849,13 +964,13 @@ async function runCommand({ positionals, flags, stdout, env, loadClusters, signa
     raw = JSON.parse(await readFile(flagValue(flags, "config") || path.resolve("config/chat-intake.json"), "utf8"));
   } catch (error) {
     if (error.code === "ENOENT") {
-      stdout(OFF_MISSING);
+      stdout(exit.line(OFF_MISSING));
       return 0;
     }
     throw new Error(error instanceof SyntaxError ? "Chat intake config is not JSON." : "Chat intake config could not be read.");
   }
   if (isObject(raw) && (raw.enabled === undefined || raw.enabled === false)) {
-    stdout(OFF_DISABLED);
+    stdout(exit.line(OFF_DISABLED));
     return 0;
   }
   let webhookConfig;
@@ -903,7 +1018,7 @@ async function runCommand({ positionals, flags, stdout, env, loadClusters, signa
     });
     await startSlackIntake(intake, { ...options, WebSocketImpl });
     if (listener.lost.aborted) throw new Error("Chat intake lost its lock on the cursor file or the review file, so it stopped without writing.");
-    stdout("Chat intake stopped.\n");
+    stdout(exit.line("Chat intake stopped.\n"));
     return 0;
   } finally {
     signal?.removeEventListener("abort", onSignal);

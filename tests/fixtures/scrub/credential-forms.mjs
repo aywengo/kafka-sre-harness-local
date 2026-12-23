@@ -106,6 +106,9 @@ export function layersOf(raw, depth = 3) {
   return out;
 }
 
+// A Bearer value that is signs only, or that looks like an ordinary word. Each stands alone.
+export const BEARER_ALONE = ["Bearer +/+/", "Bearer -._~+/", "Bearer ErRoR==", "Bearer ToKeN.", "Bearer token", "Bearer realm=", "OAUTHBEARER +/+/"];
+
 // No credential in any of them, however close.
 export const CLEAN = [
   "Lag on orders is above 1000 for 5 minutes. Dashboard: https://grafana.example.com/d/abc123/kafka?orgId=1&var-topic=orders&from=now-1h",

@@ -86,7 +86,21 @@ test("withhold: a preview goes as a whole, also for a word that only names a cre
 });
 
 test("withhold: a Bearer word stays only when it is in the list, and the guide has the same list", async () => {
-  for (const word of AFTER_BEARER) for (const text of [`Bearer ${word}`, `the bearer ${word}, then`, `BEARER ${word.toUpperCase()}.`]) if (word.length < 7) assert.equal(guard.holds(text), false, text);
+  for (const word of AFTER_BEARER.filter((item) => item.length < 7)) {
+    for (const text of [`no bearer ${word}`, `Bearer ${word} seen`, `the bearer ${word}, then`, `the bearer ${word}. Then`]) assert.equal(guard.holds(text), false, text);
+    // As a header has it, at the end of the text, or in letters that ordinary text does not have.
+    for (const text of [`Bearer ${word}`, ` bearer ${word}==`, `{"m":"Bearer ${word}"}`, `no bearer ${word}.`, `Bearer ${word}= seen`, `Bearer ${word.toUpperCase()} seen`, `Bearer ${word[0].toUpperCase()}${word.slice(1)} seen`]) assert.equal(guard.holds(text), true, text);
+  }
+  for (const sign of "-._~+/") for (const text of [`Bearer ${sign}`, `Bearer ${sign.repeat(40)} seen`, `Bearer ${sign}= seen`]) assert.equal(guard.holds(text), true, text);
+  // A long run of signs does not hide what is behind it.
+  assert.equal(guard.holds(`Bearer token${",".repeat(30)}x`), true);
+  // A challenge has a name, an equals sign and a value in quotes.
+  for (const kind of ["Bearer", "Basic"]) {
+    for (const text of [`${kind} realm="kafka"`, `${kind} realm="the broker", charset="UTF-8"`, `see ${kind} realm="kafka". Next`]) for (const layer of layersOf(text)) assert.equal(guard.holds(layer), false, layer);
+    for (const text of [`${kind} realm=`, `${kind} realm==`, `${kind} realm=""`, `${kind} realm="kafka`, `${kind} realm="kafka"x1`, `${kind} realm=kafka`]) assert.equal(guard.holds(text), true, text);
+  }
+  assert.equal(guard.holds("Bearer error=invalid_token"), true);
+  for (const text of ["OAUTHBEARER +/+/", "OAUTHBEARER ErRoR==", "OAUTHBEARER=-._~+/"]) assert.equal(guard.holds(text), true, text);
   for (const word of ["x", "Q", "7", "a1", "is9", "ist", "abcdef", "toke", "tokenx", "ab.cd"]) assert.equal(guard.holds(`Bearer ${word}`), true, word);
   const guide = await readFile(new URL("../docs/chat-intake.md", import.meta.url), "utf8");
   assert.equal(guide.includes(AFTER_BEARER.map((word) => `\`${word}\``).join(", ")), true);
@@ -111,7 +125,7 @@ test("withhold: every pair of a short name and a short password is found after B
 });
 
 test("withhold: the check is linear, and a field that is too long is not read", () => {
-  for (const unit of ["https://", "a://b:c", "token ", "password=\"", "\\", "Basic ", "a", "a/", "\\u005c", "xoxb-", " ", "eyJaaaaaaaa.", "-eyJ", "_ey", "_ey.", "-e30", "ICAg", "_eyAg", "oauthbearer ", "oauthbearer:", "oauthbearer=a", "//a:b", "-----BEGIN ", "password*", "</a>", "token</a>", "-eyJhIjoxfQ", "-eyJhIjox.", "eyJ.", "basic basic ", "bearer bearer ", "--a", "--a ", "-", "://a:b", "a@", "://a:b@", "sk-", "-----BEGIN A", "[0;", "Basic dTpw", "bearer \"", "\u0301"]) {
+  for (const unit of ["https://", "a://b:c", "token ", "password=\"", "\\", "Basic ", "a", "a/", "\\u005c", "xoxb-", " ", "eyJaaaaaaaa.", "-eyJ", "_ey", "_ey.", "-e30", "ICAg", "_eyAg", "oauthbearer ", "oauthbearer:", "oauthbearer=a", "//a:b", "-----BEGIN ", "password*", "</a>", "token</a>", "-eyJhIjoxfQ", "-eyJhIjox.", "eyJ.", "basic basic ", "bearer bearer ", "--a", "--a ", "-", "://a:b", "a@", "://a:b@", "sk-", "-----BEGIN A", "[0;", "Basic dTpw", "bearer \"", "bearer token. ", "\"bearer token ", "bearer realm=\"", "bearer realm=\"a\" ", "oauthbearer + ", "oauthbearer +/", "\u0301"]) {
     const text = `${unit.repeat(Math.floor(MAX_FIELD / unit.length) - 1)}..`;
     const from = performance.now();
     guard.holds(text, /never this/);

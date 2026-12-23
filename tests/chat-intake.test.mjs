@@ -12,7 +12,7 @@ import path from "node:path";
 import test from "node:test";
 import { parseNotification, sameStart } from "../src/alert-sources.mjs";
 import { chatExit } from "../src/chat-exit.mjs";
-import { parseChatIntakeConfig, previewOf, runChatIntakeCommand, sleepFor } from "../src/chat-intake.mjs";
+import { idAfter, parseChatIntakeConfig, previewOf, runChatIntakeCommand, sleepFor } from "../src/chat-intake.mjs";
 import { listEnvironments } from "../src/environments.mjs";
 import { acquireFileLock, FileLockTimeoutError, NotALockError, withStateLock } from "../src/lock.mjs";
 import { buildApproval, buildPlan, runRunbookExecutorCommand } from "../src/runbook-executor.mjs";
@@ -26,7 +26,7 @@ import {
   APP_TOKEN, BOT_TOKEN, ENV, TICKET, WORKSPACE,
   fixture, flagsOf, root, startCli, startFakeProviders, startFakeSlack, until, writeConfigs, writeStubKubectl,
 } from "./fake-chat.mjs";
-import { CLEAN, FEW, layersOf, MARK, shows } from "./fixtures/scrub/credential-forms.mjs";
+import { BEARER_ALONE, CLEAN, FEW, layersOf, MARK, shows } from "./fixtures/scrub/credential-forms.mjs";
 import { REVIEW_EXAMPLES } from "./fixtures/scrub/random-text.mjs";
 import { startFixture } from "./verifier-fixture.mjs";
 
@@ -3776,6 +3776,118 @@ test("round 8: a line keeps what stands before its colon only when no half of a 
   const from = performance.now();
   assert.equal(line(`password=x${"\n".repeat(100_000)}x`), said);
   assert.equal(performance.now() - from < 1_000, true);
+});
+
+test("round 9: a Bearer value of signs, or one that looks like a word, is withheld alone in a summary, and the description stays", async (t) => {
+  const box = await world(t);
+  const run = await box.connected();
+  const texts = BEARER_ALONE.flatMap((text) => layersOf(text, 2));
+  await postAlerts(box, run, "alertmanager", texts.map((summary) => ({ annotations: { summary, description: "Lag is high" } })));
+  await run.end();
+  const markdown = await markdownOf(box);
+  assert.equal(markdown.split(`Claim: ${WITHHELD} Lag is high. Provider: `).length - 1, texts.length);
+  for (const text of BEARER_ALONE) for (const kept of await everything(box)) assert.equal(kept.includes(text), false, text);
+});
+
+// The alert waits when the credential is not configured yet. The next start has it.
+const DIGITS = "424242";
+async function waitingWithDigits(t) {
+  const box = await world(t);
+  box.providers.fail["/am/"] = { status: 503 };
+  const first = await box.connected();
+  // One second back, so that the id is not in the future.
+  const ts = await box.post(first, { ...await fixture("alertmanager-line"), ts: `${Math.floor(Date.now() / 1000) - 1}.${DIGITS}` });
+  await until(async () => Object.keys((await channelRow(box)).pending).length === 1, () => first.out);
+  await first.end();
+  box.providers.fail = {};
+  box.shift = 120_000;
+  return { box, ts, asked: box.providers.calls.length };
+}
+const NEW_CREDENTIAL = { ...ENV, GRAFANA_READ_TOKEN: DIGITS };
+
+test("round 9: a waiting alert is settled at the start when a new credential is in its message id", async (t) => {
+  const { box, ts, asked } = await waitingWithDigits(t);
+  for (const file of [box.files.cursors, box.files.review]) assert.equal((await readFile(file, "utf8")).includes(ts), true);
+  const line = await fixture("alertmanager-line");
+  for (let start = 0; start < 2; start += 1) {
+    const run = box.start({}, NEW_CREDENTIAL);
+    await until(() => run.out.includes("Connected to Slack."), () => run.out);
+    // Slack has the message, and announces it once more. The next one is triaged.
+    box.slack.announce({ ...line, ts });
+    if (start === 1) await box.post(run, line);
+    await run.end();
+    assert.equal(run.out.includes("unverified slack C0EXAMPLE1 (id withheld): The id of the message contains the value of a configured credential"), start === 0, run.out);
+    assert.equal(/\ninvestigated /.test(run.out), start === 1, run.out);
+    assert.equal(box.providers.calls.length, asked + start);
+    assert.equal(box.reads.length > 0, start === 1);
+    for (const text of [run.out, await readFile(box.files.cursors, "utf8"), await readFile(box.files.review, "utf8")]) assert.equal(text.includes(DIGITS), false, text);
+    assert.deepEqual((await box.rows()).map((row) => [row.id, row.messageId, row.reason, row.alert, row.pending]), [["withheld-1", "(id withheld)", "sensitive-message", "", false]]);
+  }
+  // The old credential again: nothing waits any more, and the cursor is past the message.
+  const reads = box.reads.length;
+  const last = await box.connected();
+  await last.end();
+  assert.equal(box.reads.length, reads);
+  assert.deepEqual((await channelRow(box)).pending, {});
+});
+
+test("round 9: every message id in both files is checked at the start, and the cursor passes only what is refused", async (t) => {
+  const { box, ts } = await waitingWithDigits(t);
+  const [seconds] = ts.split(".");
+  const cursors = await box.json("cursors");
+  const [key] = Object.keys(cursors.channels);
+  const row = cursors.channels[key];
+  row.cursor = ts;
+  row.pending = {};
+  row.awaiting = { [`${seconds - 5}.${DIGITS}`]: new Date().toISOString() };
+  row.handled = [`${seconds - 9}.${DIGITS}`, `${seconds - 8}.000100`, ts];
+  row.gaps = [{ from: `${seconds - 9}.${DIGITS}`, to: ts, reason: "page-limit", foundAt: new Date().toISOString() }];
+  cursors.limits = { [`source:${DIGITS}`]: new Date(0).toISOString() };
+  cursors.channels["slack:T0EXAMPLE1:C0GONE"] = { cursor: ts, readAt: "", gaps: [], pending: {}, awaiting: {}, handled: [ts] };
+  cursors.channels[`slack:T0EXAMPLE1:C${DIGITS}`] = { cursor: ts, readAt: "", gaps: [], pending: {}, awaiting: {}, handled: [] };
+  await writeFile(box.files.cursors, JSON.stringify(cursors));
+  const run = box.start({}, NEW_CREDENTIAL);
+  await until(() => run.out.includes("Connected to Slack."), () => run.out);
+  await run.end();
+  const text = await readFile(box.files.cursors, "utf8");
+  assert.equal(text.includes(DIGITS), false, text);
+  assert.equal(run.out.includes(DIGITS), false, run.out);
+  const now = JSON.parse(text);
+  const next = `${seconds}.424243`;
+  assert.deepEqual(Object.keys(now.channels), [key, "slack:T0EXAMPLE1:C0GONE"]);
+  const { cursor, handled, awaiting, gaps } = now.channels[key];
+  assert.deepEqual([cursor, handled, awaiting, gaps.map(({ from, to }) => [from, to])], [next, [`${seconds - 8}.000100`], {}, [[`${seconds - 9}.424243`, next]]]);
+  assert.equal(now.channels["slack:T0EXAMPLE1:C0GONE"].cursor, next);
+  // The row lost its alert, and says what happened to its id.
+  assert.deepEqual((await box.rows()).map((item) => [item.messageId, item.pending]), [["(id withheld)", false]]);
+  assert.match(run.out, /a message was not handled, because its id contains the value of a configured credential/);
+});
+
+test("round 9: the next id that may be written is the first one without the credential", () => {
+  const holds = (...values) => (text) => values.some((value) => text.includes(value));
+  assert.equal(idAfter("1700000000.000100", holds("424242")), "1700000000.000100");
+  assert.equal(idAfter("1700000000.424242", holds("424242")), "1700000000.424243");
+  assert.equal(idAfter("1700000000.424242", holds("42")), "1700000000.430000");
+  assert.equal(idAfter("1700000000.424242", holds("424242", "424243")), "1700000000.424244");
+  assert.equal(idAfter("1700000042.999999", holds("0042")), "1700000043.000000");
+  assert.equal(idAfter("1700000042.500000", holds("42.")), "1700000043.000000");
+  assert.equal(idAfter("1700000042.500000", holds("42.5")), "1700000042.600000");
+  // No smaller one was passed over.
+  for (const credential of ["7", "19", "88", "9.9", "100"]) for (let at = 0; at < 300; at += 1) {
+    const id = `1000000099.${String(999_700 + at).padStart(6, "0")}`;
+    const next = idAfter(id, holds(credential));
+    const number = (value) => BigInt(value.replace(".", ""));
+    assert.equal(holds(credential)(next), false);
+    for (let value = number(id); value < number(next) && value < number(id) + 400n; value += 1n) assert.equal(holds(credential)(`${String(value).slice(0, 10)}.${String(value).slice(10)}`), true, `${id} ${credential} ${value}`);
+  }
+  assert.equal(idAfter("9999999999.999999", holds("9")), "");
+  assert.equal(idAfter("not a number 9", holds("9")), "");
+});
+
+test("round 9: a start stops when every message id of this time holds the credential", async (t) => {
+  const { box } = await waitingWithDigits(t);
+  const run = box.start({}, { ...ENV, GRAFANA_READ_TOKEN: String(Math.floor(Date.now() / 1000)).slice(0, 4) });
+  await assert.rejects(run.done, /Every message id of this time contains the value of a configured credential, so chat intake cannot start\. Use a longer credential\./);
 });
 
 test("round 8: a message whose id holds the digits of a credential is not handled, and the next one is", async (t) => {

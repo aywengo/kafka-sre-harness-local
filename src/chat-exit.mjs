@@ -7,7 +7,7 @@
 // The rule is in docs/chat-intake.md, "What is withheld".
 
 import { credentialGuard, plainText, WITHHELD } from "./withhold.mjs";
-import { cleanList, CLUSTER_WITHHELD, guardedExec, KUBECTL_WITHHELD } from "./withhold-cluster.mjs";
+import { cleanList, CLUSTER_WITHHELD, guardedExec, KUBECTL_WITHHELD, NAME_WITHHELD } from "./withhold-cluster.mjs";
 
 export const LINE_WITHHELD = "Text withheld because it may contain a credential.";
 const SENTENCES = new Set([WITHHELD, CLUSTER_WITHHELD, KUBECTL_WITHHELD, LINE_WITHHELD]);
@@ -35,11 +35,13 @@ export function chatExit(secrets = []) {
     return answer;
   }
 
-  // Whether any string in a value may hold a credential.
-  function unsafe(value) {
-    if (typeof value === "string") return holds(value);
-    return Boolean(value) && typeof value === "object" && Object.values(value).some(unsafe);
-  }
+  // Whether any string or any name of a field in a value may hold a credential.
+  const anyIn = (value, test) => (typeof value === "string" ? test(value)
+    : Boolean(value) && typeof value === "object" && Object.entries(value).some(([key, item]) => (!Array.isArray(value) && test(key)) || anyIn(item, test)));
+  const unsafe = (value) => anyIn(value, holds);
+  // The same for what came from outside, or was read back from a file. A message id and a
+  // time are no exception there.
+  const given = (value) => anyIn(value, (text) => guard.holds(text));
 
   // One line. What a line is about comes before its first colon, and stays when only
   // the rest is unsafe: "Warning Failed on demo-0: ...".
@@ -60,12 +62,20 @@ export function chatExit(secrets = []) {
     if (typeof value === "string") return change(value);
     if (Array.isArray(value)) return value.map((item) => mapped(item, change));
     if (!value || typeof value !== "object") return value;
-    return Object.fromEntries(Object.entries(value).map(([key, item]) => [key, mapped(item, change)]));
+    const out = {};
+    for (const [key, item] of Object.entries(value)) {
+      let name = key;
+      // No field is lost, also when several of them lose their name.
+      if (holds(key)) for (let n = 1; name === key || Object.hasOwn(value, name) || Object.hasOwn(out, name); n += 1) name = n === 1 ? NAME_WITHHELD : `${NAME_WITHHELD} ${n}`;
+      Object.defineProperty(out, name, { value: mapped(item, change), enumerable: true, configurable: true, writable: true });
+    }
+    return out;
   };
 
   return {
     guard,
     unsafe,
+    given,
     line,
     // A value for a file of its own. A waiting alert that lost a field here belongs to
     // no pinned publisher at the next start, and is settled then.

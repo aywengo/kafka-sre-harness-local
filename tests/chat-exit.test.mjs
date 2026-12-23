@@ -1,14 +1,19 @@
 // What leaves chat intake, whatever field a credential came in with. The test finds the
-// fields by itself: every string of every answer of Slack, of a provider and of kubectl,
-// every string of the three configs, and every path. One string at a time gets a
-// credential in it, the whole path runs, and then no file and no output may hold it. An
-// input that is refused or ignored passes. A new field in a fixture is covered at once.
+// fields by itself: every string and every key of every answer of Slack, of a provider and
+// of kubectl, the same of the three configs and of the files that a start reads back, and
+// every path. One of them at a time gets a credential in it, the whole path runs, and then
+// no write and no output may hold it. An input that is refused or ignored passes. A new
+// field in a fixture is covered at once.
 //
-// A run needs no server and no process: the answers come from the fixtures in memory. So
-// all runs take a few seconds. They are split by what the alert goes through.
+// The functions that write files are watched, so what a file holds for a moment counts as
+// well. A run needs no server and no process: the answers come from the fixtures in
+// memory. The runs are split by what the alert goes through.
 
 import assert from "node:assert/strict";
-import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
+import { execFile } from "node:child_process";
+import fs from "node:fs";
+import fsp, { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import test from "node:test";
@@ -17,6 +22,47 @@ import { ENV, fixture, root } from "./fake-chat.mjs";
 
 const json = async (...parts) => JSON.parse(await readFile(path.join(root, ...parts), "utf8"));
 const collector = (name) => json("tests", "fixtures", "collector", "kafka.strimzi.io-v1beta2-kafka-3.9.0", `${name}.json`);
+
+// Every write in the folder of a run, as [name of the file, text], and every new name.
+const watched = new Map();
+const runOf = (file) => watched.get(/kafka-sre-exit-[A-Za-z0-9]+/.exec(String(file))?.[0]);
+function record(file, text) {
+  const writes = runOf(file);
+  if (!writes) return;
+  const name = path.basename(String(file));
+  writes.push(["a file name", name]);
+  if (text !== undefined) writes.push([name, Buffer.isBuffer(text) || ArrayBuffer.isView(text) ? Buffer.from(text.buffer, text.byteOffset, text.byteLength).toString("utf8") : String(text)]);
+}
+for (const [name, target, text] of [["writeFile", 0, 1], ["appendFile", 0, 1], ["mkdir", 0], ["rename", 1], ["link", 1], ["symlink", 1], ["copyFile", 1], ["cp", 1]]) {
+  const real = fsp[name];
+  fsp[name] = (...args) => {
+    record(args[target], text === undefined ? undefined : args[text]);
+    return real(...args);
+  };
+}
+const realOpen = fsp.open;
+fsp.open = async (file, ...rest) => {
+  const handle = await realOpen(file, ...rest);
+  record(file);
+  for (const name of ["write", "writev", "writeFile", "appendFile", "createWriteStream"]) {
+    const real = handle[name].bind(handle);
+    handle[name] = (text, ...more) => {
+      if (name === "writev" || name === "createWriteStream") throw new Error("This write is not watched.");
+      record(file, text);
+      return real(text, ...more);
+    };
+  }
+  return handle;
+};
+// Nothing in chat intake writes in another way. If that changes, the run fails here.
+for (const name of ["writeFile", "writeFileSync", "appendFile", "appendFileSync", "createWriteStream", "open", "openSync", "renameSync", "linkSync", "copyFileSync", "mkdirSync"]) {
+  const real = fs[name];
+  fs[name] = (file, ...rest) => {
+    if (runOf(file)) throw new Error("This write is not watched.");
+    return real(file, ...rest);
+  };
+}
+syncBuiltinESMExports();
 
 // Values of configured credentials that fit into a name, an id and a number, and a
 // token that nobody configured.
@@ -39,13 +85,19 @@ const VARIANTS = {
       : text.includes("000Z") || /\.\d{9}Z/.test(text) ? text.replace(/\.\d+Z/, `.${DIGITS}000Z`) : null),
 };
 
-// Give every string of a value to change, with its place.
+// Give every string of a value to change, with its place. A key has a place too, and so has
+// one more key that nobody expects.
 function walk(value, place, change) {
   if (typeof value === "string") return change(value, place);
   if (Array.isArray(value)) return value.map((item, index) => walk(item, `${place}[${index}]`, change));
   if (!value || typeof value !== "object") return value;
-  return Object.fromEntries(Object.entries(value).map(([key, item]) => [key, walk(item, `${place}.${key}`, change)]));
+  const out = Object.fromEntries(Object.entries(value).map(([key, item]) => [change(key, `${place}{${key}}`), walk(item, `${place}.${key}`, change)]));
+  const more = change("", `${place}{+}`);
+  if (more) out[more] = "demo";
+  return out;
 }
+// A string gets each variant. A key gets another name, and a new one is a credential.
+const variantsOf = (place) => (place.endsWith("{+}") ? ["lower", "upper", "token"] : place.endsWith("}") ? ["after"] : Object.keys(VARIANTS));
 
 const [clusters, webhooks, chat, kafka, pods, events, connects, connectors] = await Promise.all([
   json("config", "clusters.example.json"), json("config", "webhooks.example.json"), json("config", "chat-intake.example.json"),
@@ -80,7 +132,7 @@ const posted = Object.fromEntries(await Promise.all([...new Set(Object.values(SC
 const sources = { alertmanager: await fixture("source-alertmanager"), grafana: await fixture("source-grafana"), pagerduty: await fixture("source-pagerduty") };
 
 // One run from the start to the moment when the listener has nothing left to do.
-async function listen(world, { down }) {
+async function listen(world, { down, env = CREDENTIALS }) {
   const { scene, change, files, flags, out } = world;
   const answer = (place, body, { status = 200, headers = {} } = {}) => new Response(JSON.stringify(walk(body, place, change)), { status, headers: walk(headers, `${place} headers`, change) });
   const stop = new AbortController();
@@ -105,7 +157,7 @@ async function listen(world, { down }) {
   const run = runChatIntakeCommand({
     positionals: ["listen"],
     flags,
-    env: CREDENTIALS,
+    env,
     stdout: (text) => { out.push(text); return true; },
     loadClusters: async () => JSON.parse(await readFile(files.clusters, "utf8")),
     signal: stop.signal,
@@ -131,9 +183,8 @@ async function listen(world, { down }) {
         if (at.endsWith("/apps.connections.open")) return answer("apps.connections.open", { ok: true, url: "wss://wss-primary.slack.com/link/?ticket=demo" });
         if (at.endsWith("/conversations.history")) {
           reads += 1;
-          return answer("history", { ok: true, messages: [world.posted], has_more: false, response_metadata: { next_cursor: "" } });
+          return answer("history", { ok: true, messages: scene.missing ? [] : [world.posted], has_more: false, response_metadata: { next_cursor: "" } });
         }
-        await world.look();
         if (down) return answer("source down", { error: "demo" }, { status: 503, headers: { "retry-after": "60" } });
         if (at.includes("/grafana/")) return answer("grafana", sources.grafana);
         if (at.endsWith("/api/v2/alerts")) return answer("alertmanager", sources.alertmanager);
@@ -162,8 +213,12 @@ async function listen(world, { down }) {
 }
 
 // Run a scene with one string changed. Returns what was wrong with it.
-async function attempt(scene, target, variant, seen) {
+//   later  the credentials are configured only after the first run has ended
+//   once   only the first run, to see what it leaves
+//   left   what an earlier run left, as { cursors, review, state }
+async function attempt(scene, target, variant, { seen, later = false, once = false, left = null, ts } = {}) {
   const dir = await mkdtemp(path.join(tmpdir(), "kafka-sre-exit-"));
+  const writes = [];
   let changed = null;
   let configured = false;
   const change = (text, place) => {
@@ -180,40 +235,45 @@ async function attempt(scene, target, variant, seen) {
     const settings = Object.entries({ chat, webhooks, clusters }).map(([name, value]) => [name, walk(value, `config ${name}`, change)]);
     const flags = walk({
       state: path.join(work, "state", "webhooks.json"), cursors: path.join(work, "state", "cursors.json"), review: path.join(work, "state", "review.json"), outbox: path.join(work, "outbox"),
-    }, "path", change);
+    }, "path", (text, place) => (/^path\.\w+$/.test(place) ? change(text, place) : place.endsWith("{+}") ? "" : text));
     configured = changed !== null;
     if (/^path/.test(target) && !path.isAbsolute(flags[target.slice(5)])) flags[target.slice(5)] = path.join(work, flags[target.slice(5)]);
     await Promise.all(settings.map(([name, value]) => writeFile(files[name], JSON.stringify(value))));
     const at = Math.floor(Date.now() / 1000);
     await mkdir(path.dirname(flags.cursors), { recursive: true });
-    await writeFile(flags.cursors, JSON.stringify({ version: 1, channels: { [KEY]: { cursor: `${at - 60}.000000`, readAt: new Date().toISOString() } } }));
+    if (left) for (const [name, value] of Object.entries(left)) await writeFile(flags[name], JSON.stringify(walk(value, `file ${name}`, change)));
+    else await writeFile(flags.cursors, JSON.stringify({ version: 1, channels: { [KEY]: { cursor: `${at - 60}.000000`, readAt: new Date().toISOString() } } }));
     Object.assign(flags, { config: files.chat, webhooks: files.webhooks, clusters: files.clusters });
-    const world = { scene, change, files, flags, out: [], posted: { ...posted[scene.message], ts: `${at}.000100` } };
+    const world = { scene, change, files, flags, out: [], posted: { ...posted[scene.message], ts: ts ?? `${at}.000100` } };
     delete world.posted[scene.without];
-    const kept = [];
-    const look = async () => {
-      for (const entry of await readdir(work, { recursive: true, withFileTypes: true })) {
-        // The names of these files are the operator's own choice when a path is what changed.
-        if (!target.startsWith("path")) kept.push(["a file name", entry.name]);
-        // A lock or a temporary file can be gone by now.
-        if (entry.isFile()) kept.push([entry.name, await readFile(path.join(entry.parentPath, entry.name), "utf8").catch(() => "")]);
-      }
-    };
-    // What a file holds for a moment counts as well, such as an alert that waits.
-    world.look = look;
-    await listen(world, { down: scene.down });
-    if (scene.down) {
-      await look();
+    const review = () => runChatIntakeCommand({ positionals: ["review"], flags, stdout: (text) => { world.out.push(text); return true; }, env: CREDENTIALS }).catch((error) => world.out.push(error.message));
+    watched.set(path.basename(dir), writes);
+    if (!left) await listen(world, { down: scene.down, env: later ? ENV : CREDENTIALS });
+    if (later) {
+      // The credential came later, so what was written before is not its fault.
+      writes.length = 0;
+      world.out.length = 0;
+    }
+    if (left || later) await review();
+    if (!once && (scene.down || left || later)) {
       world.shift = 120_000;
       await listen(world, { down: false });
     }
-    await runChatIntakeCommand({ positionals: ["review"], flags, stdout: (text) => { world.out.push(text); return true; }, env: {} }).catch((error) => world.out.push(error.message));
-    await look();
-    kept.push(["output", world.out.join("")]);
+    await review();
+    watched.delete(path.basename(dir));
     const leaks = [];
-    for (const [where, text] of kept) for (const value of BANNED) if (text.includes(value)) leaks.push(`${target} (${variant}): ${value} in ${where}`);
-    return { leaks, changed, configured, out: world.out.join(""), kept };
+    for (const [where, text] of [...writes, ...world.out.map((text) => ["output", text])]) {
+      // The names of the files are the operator's own choice when a path is what changed.
+      if (where === "a file name" && target.startsWith("path")) continue;
+      // Rows that are in the occurrence store stay as they are. It belongs to webhooks too.
+      if (target.startsWith("file state") && /^webhooks\.json\..*tmp$/.test(where)) continue;
+      for (const value of BANNED) if (text.includes(value)) leaks.push(`${target} (${variant}): ${value} in ${where.replace(/\.\d+\.[0-9a-f]+\.tmp$/, "")}`);
+    }
+    const kept = {};
+    for (const name of ["cursors", "review", "state"]) kept[name] = await readFile(flags[name], "utf8").then(JSON.parse).catch(() => null);
+    return { leaks, changed, configured, out: world.out.join(""), files: kept, ts: world.posted.ts, writes };
   } finally {
+    watched.delete(path.basename(dir));
     await rm(dir, { recursive: true, force: true });
   }
 }
@@ -230,30 +290,128 @@ async function all(tasks, width = 12) {
 for (const [name, scene] of Object.entries(SCENES)) {
   test(`exit: a credential in any one string that comes in is in no file and no output: ${name}`, { timeout: 180_000 }, async () => {
     const seen = new Set();
-    const plain = await attempt(scene, "none", "lower", seen);
+    const plain = await attempt(scene, "none", "lower", { seen });
     assert.deepEqual(plain.leaks, []);
+    // The watched functions are the ones that chat intake uses.
+    for (const name of ["cursors.json", "cursors.json.listener.lock"]) assert.equal(plain.writes.some(([where, text]) => where.startsWith(name) && text.length > 0), true, name);
     // The alert goes all the way when nothing is changed.
     if (scene.message.endsWith("-default")) assert.match(plain.out, /The kafka-sre-alert line is missing/);
     else assert.match(plain.out, scene.resolved ? /\nrecorded / : /\ninvestigated /, plain.out);
     const places = [...seen].filter((place) => !/^(?:config|path)/.test(place));
-    const results = await all(places.flatMap((place) => Object.keys(VARIANTS).map((variant) => () => attempt(scene, place, variant))));
+    const results = await all(places.flatMap((place) => variantsOf(place).map((variant) => () => attempt(scene, place, variant))));
     assert.deepEqual([...new Set(results.flatMap((result) => result.leaks))], []);
     // Every string was changed, and most changes do not stop the alert.
-    assert.equal(places.length > 30, true, String(places.length));
-    assert.equal(results.filter((result) => result.changed !== null).length >= places.length * 4, true);
-    if (!scene.message.endsWith("-default") && !scene.resolved) assert.equal(results.filter((result) => /\ninvestigated /.test(result.out)).length > places.length, true);
+    const strings = places.filter((place) => !place.endsWith("}"));
+    assert.equal(strings.length > 30 && places.length > strings.length * 1.5, true, String(places.length));
+    assert.equal(results.filter((result) => result.changed !== null).length >= strings.length * 4 + (places.length - strings.length), true);
+    if (!scene.message.endsWith("-default") && !scene.resolved) assert.equal(results.filter((result) => /\ninvestigated /.test(result.out)).length > strings.length, true);
   });
 }
 
 test("exit: a credential in any one string of a config or in a path is in no file and no output", { timeout: 180_000 }, async () => {
   const seen = new Set();
   const scenes = [SCENES["Alertmanager, a triage"], SCENES["a source that is down, and a restart when it is back"], SCENES["kubectl gives a partial list"]];
-  await attempt(scenes[0], "none", "lower", seen);
+  await attempt(scenes[0], "none", "lower", { seen });
   const places = [...seen].filter((place) => /^(?:config|path)/.test(place));
   assert.deepEqual(places.filter((place) => place.startsWith("path")), ["path.state", "path.cursors", "path.review", "path.outbox"]);
-  const results = await all(places.flatMap((place) => Object.keys(VARIANTS).flatMap((variant) => scenes.map((scene) => () => attempt(scene, place, variant)))));
+  const results = await all(places.flatMap((place) => variantsOf(place).flatMap((variant) => scenes.map((scene) => () => attempt(scene, place, variant)))));
   assert.deepEqual([...new Set(results.flatMap((result) => result.leaks))], []);
   assert.equal(results.every((result) => result.configured === (result.changed !== null)), true);
+});
+
+for (const name of ["a source that is down, and a restart when it is back", "PagerDuty down, and a restart when it is back"]) {
+  test(`exit: a credential that is configured after a message came in is in no later write and no output: ${name}`, { timeout: 180_000 }, async () => {
+    const seen = new Set();
+    const plain = await attempt(SCENES[name], "none", "lower", { seen, later: true });
+    assert.match(plain.out, /\ninvestigated /);
+    const places = [...seen].filter((place) => /^(?:frame|history|pagerduty|alertmanager)/.test(place) && !place.endsWith("}"));
+    const results = await all(places.flatMap((place) => variantsOf(place).map((variant) => () => attempt(SCENES[name], place, variant, { later: true }))));
+    assert.deepEqual([...new Set(results.flatMap((result) => result.leaks))], []);
+  });
+}
+
+test("exit: a credential in any one string or key of a file that a start reads back is in no later write and no output", { timeout: 180_000 }, async () => {
+  const line = { message: "alertmanager-line" };
+  const tasks = [];
+  // What the first run leaves: an alert that waits, one that was triaged, a message that was
+  // announced and is not in the history, and a message for a person to read.
+  for (const [scene, has] of [
+    [{ ...line, down: true }, (files) => Object.values(files.cursors.channels[KEY].pending).length === 1 && files.review.notifications.length === 1],
+    [line, (files) => files.cursors.channels[KEY].handled.length === 1 && Object.values(files.state.occurrences).length === 1],
+    [{ ...line, missing: true }, (files) => Object.values(files.cursors.channels[KEY].awaiting).length === 1],
+    [{ message: "alertmanager-default" }, (files) => files.review.notifications.length === 1],
+  ]) {
+    const { files: left, ts } = await attempt(scene, "none", "lower", { once: true });
+    assert.equal(has(left), true, JSON.stringify(left));
+    // A stretch that was not read, and a server that may not be asked yet.
+    left.cursors.channels[KEY].gaps = [{ from: "1700000000.000100", to: "1700000009.000100", reason: "page-limit", foundAt: new Date().toISOString() }];
+    left.cursors.limits["source:gone"] = new Date().toISOString();
+    if (!left.state) delete left.state;
+    const seen = new Set();
+    const again = { ...scene, down: false, missing: false };
+    const plain = await attempt(again, "none", "lower", { seen, left, ts });
+    assert.deepEqual(plain.leaks, []);
+    assert.match(plain.out, /Connected to Slack/);
+    for (const place of seen) if (place.startsWith("file ")) for (const variant of variantsOf(place)) tasks.push(() => attempt(again, place, variant, { left, ts }));
+  }
+  const results = await all(tasks);
+  assert.equal(results.length > 300, true, String(results.length));
+  assert.deepEqual([...new Set(results.flatMap((result) => result.leaks))], []);
+});
+
+test("exit: the fixed lines go through the check as well", async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), "kafka-sre-lines-"));
+  try {
+    const config = path.join(dir, "chat.json");
+    const run = async (positional, env) => {
+      const out = [];
+      await runChatIntakeCommand({ positionals: [positional], flags: { config, webhooks: config, state: path.join(dir, "a.json"), cursors: path.join(dir, "b.json"), review: path.join(dir, "c.json") }, stdout: (text) => out.push(text), env });
+      return out.join("");
+    };
+    const said = "Text withheld because it may contain a credential.\n";
+    assert.match(await run("listen", {}), /^Chat intake is off\. No chat intake config file was found\./);
+    assert.equal(await run("listen", { JIRA_API_TOKEN: "example.json" }), said);
+    await writeFile(config, JSON.stringify({ enabled: false }));
+    assert.match(await run("listen", {}), /^Chat intake is off\. Set enabled to true/);
+    assert.equal(await run("listen", { JIRA_API_TOKEN: "enabled to" }), said);
+    assert.equal(await run("review", {}), "No unverified notification.\n");
+    assert.equal(await run("review", { JIRA_API_TOKEN: "unverified" }), said);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+  // The last line of a listener.
+  const { out } = await attempt(SCENES["a message without the line"], "none", "lower");
+  assert.match(out, /\nChat intake stopped\.\n/);
+});
+
+test("exit: an error of the command line holds no credential", { timeout: 180_000 }, async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), "kafka-sre-errors-"));
+  try {
+    const file = async (name, text) => {
+      await writeFile(path.join(dir, name), typeof text === "string" ? text : JSON.stringify(text));
+      return path.join(dir, name);
+    };
+    const good = { config: await file("chat.json", chat), webhooks: await file("webhooks.json", webhooks), clusters: await file("clusters.json", clusters), state: path.join(dir, "a.json"), cursors: path.join(dir, "b.json"), review: path.join(dir, "c.json"), outbox: path.join(dir, "outbox") };
+    const broken = await file("broken.json", `{"${LOWER}": ${UPPER}`);
+    const other = await file("other.json", { version: 1, [LOWER]: UPPER, enabled: true, integrations: [{ id: LOWER, provider: UPPER }], slack: { workspaceId: LOWER }, clusters: [{ name: LOWER }] });
+    const cases = [["listen", {}, [LOWER]], ["listen", {}, [`--${LOWER}`, UPPER]], [LOWER, {}], ["review", { cursors: broken }], ["review", { review: other }], ["review", { cursors: path.join(dir, `${LOWER}.lock`) }], ["review", { cursors: path.join(dir, LOWER), review: path.join(dir, LOWER) }]];
+    for (const name of Object.keys(good)) for (const value of [broken, other, dir, path.join(dir, LOWER, "x.json"), path.join(broken, LOWER, "x.json"), path.join(dir, `${LOWER}.lock`)]) cases.push(["listen", { [name]: value }]);
+    // Slack is never reached: without a token of the right shape a complete config stops.
+    const env = { ...process.env, ...CREDENTIALS, SLACK_INTAKE_APP_TOKEN: "not-an-app-token-1" };
+    delete env.SLACK_TOKEN;
+    const results = await all(cases.map(([command, flags, more = []]) => () => new Promise((resolve) => {
+      const args = Object.entries({ ...good, ...flags }).flatMap(([name, value]) => [`--${name}`, value]);
+      execFile(process.execPath, [path.join(root, "src", "cli.mjs"), "chat-intake", command, ...args, ...more], { cwd: dir, env, timeout: 60_000 }, (error, stdout, stderr) => resolve({ code: error?.code ?? 0, said: stdout + stderr }));
+    })), 6);
+    for (const [index, { code, said }] of results.entries()) {
+      const about = `${JSON.stringify(cases[index]).replaceAll(dir, "")}\n${said}`;
+      assert.equal(said.length > 0, true, about);
+      if (cases[index][0] !== "review") assert.equal(code === 1 || /^Chat intake is off\. /.test(said), true, about);
+      for (const value of BANNED) assert.equal(said.includes(value), false, about);
+    }
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
 });
 
 test("exit: a path or an id of the config with a credential in it stops the start, and the message says which one", async () => {

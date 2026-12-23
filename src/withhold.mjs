@@ -46,30 +46,45 @@ function holdsFlag(text) {
   return false;
 }
 
-// What follows Bearer is a token of any length. Only these words are not, as in
-// "Bearer token expired". docs/chat-intake.md has the same list.
+// What follows Bearer is a token of any length and of any signs. Only these words are
+// not, as in "Bearer token expired", and only in small letters. A word can end in a sign
+// that no token has, or in a period when another sentence follows. docs/chat-intake.md
+// has the same list.
 export const AFTER_BEARER = Object.freeze(("a after again also an and are as at auth been before but by can did does error expired failed failure for from had has header if in invalid is "
   + "it key may missing must needs next no nor not now of on only or realm scheme should so still that the then this to token tokens until user value was were when which will with").split(" "));
 const ORDINARY = new Set(AFTER_BEARER);
-const BEARER = /(?<!oauth)bearer\s+(?=(\S{1,24}))/gi;
-// A server asks for a credential with this. It is none.
-const CHALLENGE = /^(?:realm|scope|error)=/i;
+const LONGEST = 24;
+const BEARER = new RegExp(`(?<!oauth)bearer\\s+(?=(\\S{1,${LONGEST}}))`, "gi");
+// Bearer and one word, and nothing else in the field or between the quotes. That is what
+// a header looks like, so no word is ordinary there.
+const BEARER_ALONE = /bearer\s+[A-Za-z0-9._~+/-]+=*\s*(?:["'`\\]|$)/iy;
+// A server asks for a credential with this: a name, an equals sign and a value in quotes.
+const CHALLENGE = /(?:realm|scope|error)=\\*"[^"\\]+\\*"(?=[\s,;)\]}"'\\]|\.(?:\s|$)|$)/y;
+const NEXT_SENTENCE = /\s+\S/y;
+function isChallenge(text, at) {
+  CHALLENGE.lastIndex = at;
+  return CHALLENGE.test(text);
+}
 function hasBearer(text) {
-  for (const [, word] of text.matchAll(BEARER)) {
-    // A quote opens a value. A word of signs only is punctuation.
-    if (/^["'`]/.test(word)) return true;
-    if (CHALLENGE.test(word)) continue;
-    const plain = word.replace(/[.,;:!?)\]}"'`]+$/, "");
-    if (/[A-Za-z0-9]/.test(plain) && !ORDINARY.has(plain.toLowerCase())) return true;
+  const start = text.search(/\S/);
+  for (const { index, 0: found, 1: word } of text.matchAll(BEARER)) {
+    if (isChallenge(text, index + found.length)) continue;
+    NEXT_SENTENCE.lastIndex = index + found.length + word.length;
+    const plain = word.replace(word.endsWith(".") && NEXT_SENTENCE.test(text) ? /\.$/ : /[,;:!?)\]}"'`]+$/, "");
+    if (word.length === LONGEST || !ORDINARY.has(plain)) return true;
+    BEARER_ALONE.lastIndex = index;
+    if ((index === start || /["'`]/.test(text[index - 1])) && BEARER_ALONE.test(text)) return true;
   }
   return false;
 }
 
 // OAUTHBEARER is a mechanism of Kafka, and ordinary words follow it. What stands in
-// quotes, or has a digit in it, is a value. A word is read once.
+// quotes, has a digit in it, ends in an equals sign or is a run of signs that a token can
+// have, is a value. A word is read once.
 const MECHANISM = /oauthbearer["'`]?(?:\s*[:=]\s*|\s+)/gi;
 const NEXT_WORD = /\S*/y;
 const QUOTED = /["'`]\s*\S/y;
+const NO_WORD = /\d|=$|^(?=.*[+/~_])[._~+/-]{2,}$/;
 function hasMechanism(text) {
   let read = 0;
   for (const { index, 0: found } of text.matchAll(MECHANISM)) {
@@ -79,7 +94,7 @@ function hasMechanism(text) {
     if (start < read) continue;
     NEXT_WORD.lastIndex = start;
     const [word] = NEXT_WORD.exec(text);
-    if (/\d/.test(word)) return true;
+    if (NO_WORD.test(word)) return true;
     read = start + word.length;
   }
   return false;
@@ -92,8 +107,8 @@ function hasMechanism(text) {
 const BASIC = /basic\s+(?:["'`]\s*)?(?=([A-Za-z0-9+/_-]+)(=?))/gi;
 const BASIC_PLAIN = /basic\s+(?:["'`]\s*)?[^\s"'`:]+:[^\s"'`/]/i;
 function hasBasic(text) {
-  for (const [, value, padding] of text.matchAll(BASIC)) {
-    if (CHALLENGE.test(`${value}${padding}`)) continue;
+  for (const { index, 0: found, 1: value, 2: padding } of text.matchAll(BASIC)) {
+    if (isChallenge(text, index + found.length)) continue;
     if (padding) return true;
     const bytes = Buffer.from(value, "base64");
     const colon = bytes.indexOf(0x3a);
