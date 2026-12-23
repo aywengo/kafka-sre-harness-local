@@ -18,6 +18,8 @@ const CLOCK = /^(?:\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z|\d{10}\.\d{6})$/;
 // "pending" can be the value of a credential, and the files must still be read.
 const OWN_FIELDS = new Set(("version channels limits notifications cursor readAt gaps pending awaiting handled from to reason foundAt "
   + "messageId messageAt index integrationId provider origin botId appId preview lookupId occurrenceId startsAt hint firstSeenAt nextAt deadline id status channel alert").split(" "));
+// The words in the names that intake puts together from an id, such as "source:<id>".
+const OWN_WORDS = new Set(["slack", "source", "auth.test", "apps.connections.open", "conversations.history"]);
 // The files are written often and hold the same strings each time.
 const REMEMBERED = 50_000;
 const REMEMBERED_LENGTH = 2_000;
@@ -47,6 +49,15 @@ export function chatExit(secrets = []) {
   // time are no exception there.
   const given = (value) => anyIn(value, (text) => guard.holds(text));
 
+  // Whether the name of a field may hold a credential. One that is only in a word of
+  // intake's own does not count.
+  function unsafeName(key, test) {
+    if (OWN_FIELDS.has(key) || !test(key)) return false;
+    const parts = key.split(":");
+    return parts.some((part) => !OWN_WORDS.has(part) && test(part))
+      || !parts.some((part) => OWN_WORDS.has(part) && (test(`${part}:`) || test(`:${part}`)));
+  }
+
   // One line. What a line is about comes before its first colon, and stays when only
   // the rest is unsafe: "Warning Failed on demo-0: ...".
   function line(text) {
@@ -70,7 +81,7 @@ export function chatExit(secrets = []) {
     for (const [key, item] of Object.entries(value)) {
       let name = key;
       // No field is lost, also when several of them lose their name.
-      if (names && !OWN_FIELDS.has(key) && holds(key)) for (let n = 1; name === key || Object.hasOwn(value, name) || Object.hasOwn(out, name); n += 1) name = n === 1 ? NAME_WITHHELD : `${NAME_WITHHELD} ${n}`;
+      if (names && unsafeName(key, holds)) for (let n = 1; name === key || Object.hasOwn(value, name) || Object.hasOwn(out, name); n += 1) name = n === 1 ? NAME_WITHHELD : `${NAME_WITHHELD} ${n}`;
       Object.defineProperty(out, name, { value: mapped(item, change, names), enumerable: true, configurable: true, writable: true });
     }
     return out;
@@ -80,6 +91,7 @@ export function chatExit(secrets = []) {
     guard,
     unsafe,
     given,
+    name: (key) => unsafeName(key, (text) => guard.holds(text)),
     line,
     // A value for a file of its own. A waiting alert that lost a field here belongs to
     // no pinned publisher at the next start, and is settled then. The name of a field can

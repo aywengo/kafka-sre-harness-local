@@ -3827,11 +3827,27 @@ test("round 9: a waiting alert is settled at the start when a new credential is 
   const reads = box.reads.length;
   const last = await box.connected();
   box.slack.announce({ ...line, ts });
-  await until(() => last.out.includes(`${ts}: this message was not handled, because one of the same second was settled`), () => last.out);
+  await until(() => last.out.includes(`${ts}: An earlier message of the same second was settled`), () => last.out);
   await last.end();
   assert.equal(box.providers.calls.length, asked + 1);
   assert.equal(box.reads.length, reads);
   assert.deepEqual((await channelRow(box)).pending, {});
+  assert.deepEqual((await box.rows()).map((row) => [row.messageId, row.reason]), [["(id withheld)", "sensitive-message"], [ts, "settled-same-second"]]);
+});
+
+test("round 9: a safe message of the same second that was announced before the restart is still read", async (t) => {
+  const { box, ts } = await waitingWithDigits(t);
+  const other = ts.replace(DIGITS, "100000");
+  const cursors = await box.json("cursors");
+  const [row] = Object.values(cursors.channels);
+  row.cursor = `${Number(ts.split(".")[0]) + 1}.000100`;
+  row.awaiting = { [other]: new Date().toISOString() };
+  await writeFile(box.files.cursors, JSON.stringify(cursors));
+  box.slack.post({ ...await fixture("alertmanager-line"), ts: other }, { announce: false });
+  const run = box.start({}, NEW_CREDENTIAL);
+  await until(() => run.out.includes(`\ninvestigated slack C0EXAMPLE1 ${other}: `), () => run.out);
+  await run.end();
+  assert.deepEqual((await box.rows()).map((item) => item.reason), ["sensitive-message"]);
 });
 
 test("round 9: every message id in both files is checked at the start, and the cursor passes only what is refused", async (t) => {
@@ -3867,6 +3883,15 @@ test("round 9: every message id in both files is checked at the start, and the c
   assert.match(run.out, /a message was not handled, because its id contains the value of a configured credential/);
 });
 
+test("round 9: the name of a field is unsafe when more than a word of intake's own has the credential in it", () => {
+  const key = "slack:T0EXAMPLE1:C0EXAMPLE1";
+  for (const [credential, unsafe] of [["slack", false], ["slack:", false], ["lac", false], ["EXAMPLE1", true], ["slack:T0EXAMPLE1", true], [":C0", true]]) {
+    const exit = chatExit([credential]);
+    assert.equal(exit.name(key), unsafe, credential);
+    assert.equal(Object.keys(exit.file({ [key]: 1 }))[0] !== key, unsafe, credential);
+  }
+});
+
 test("round 9: the next id that may be written is the first one without the credential", () => {
   const holds = (...values) => (text) => values.some((value) => text.includes(value));
   assert.equal(idAfter("1700000000.000100", holds("424242")), "1700000000.000100");
@@ -3899,6 +3924,13 @@ test("round 9: a start stops when every message id of this time holds the creden
   await (await box.connected()).end();
   box.shift = -600_000;
   await (await box.connected()).end();
+  // Also when the cursor has the credential in it.
+  const cursors = await box.json("cursors");
+  Object.values(cursors.channels)[0].cursor = `${Math.floor(Date.now() / 1000)}.${DIGITS}`;
+  await writeFile(box.files.cursors, JSON.stringify(cursors));
+  const run = box.start({}, NEW_CREDENTIAL);
+  await until(() => run.out.includes("Connected to Slack."), () => run.out);
+  await run.end();
 });
 
 test("round 9: a message with the id that the cursor moves to is read once", async (t) => {
@@ -3920,19 +3952,22 @@ test("round 9: a message with the id that the cursor moves to is read once", asy
 });
 
 test("round 9: a credential that is one of the names or a time in the files loses no waiting alert", { timeout: 60_000 }, async (t) => {
-  for (const value of ["pending", "version", "awaiting", "handled", "notifications", "gaps", "appId", "model", "text", "messageAt", new Date().toISOString().slice(0, 10)]) {
+  for (const value of ["slack", "slack:", "source", "source:", "conversations", "pending", "version", "awaiting", "handled", "notifications", "gaps", "appId", "model", "text", "messageAt", new Date().toISOString().slice(0, 10)]) {
     const box = await world(t);
     box.providers.fail["/am/"] = { status: 503 };
     const env = { ...ENV, LOCAL_LLM_API_KEY: value };
     const first = box.start({}, env);
     await until(() => first.out.includes("Connected to Slack."), () => first.out);
-    await box.post(first, "alertmanager-line");
+    // With "slack" as a credential the line with the id of the message is withheld.
+    box.slack.post(await fixture("alertmanager-line"));
     await until(async () => Object.keys((await channelRow(box)).pending).length === 1, () => `${value}\n${first.out}`);
     await first.end();
+    const { channels, limits } = await box.json("cursors");
+    assert.deepEqual([Object.keys(channels), Object.keys(limits).includes("source:alertmanager-orders")], [["slack:T0EXAMPLE1:C0EXAMPLE1"], true], value);
     box.providers.fail = {};
     box.shift = 120_000;
     const second = box.start({}, env);
-    await until(() => /\ninvestigated |^investigated /.test(second.out), () => `${value}\n${second.out}`);
+    await until(async () => box.reads.length > 0 && Object.keys((await channelRow(box)).pending).length === 0, () => `${value}\n${second.out}`);
     await second.end();
   }
 });
