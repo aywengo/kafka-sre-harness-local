@@ -46,10 +46,26 @@ const WEBHOOK = /https?:\/\/\S{0,200}?(?:hooks\.slack\.com|webhook\.office\.com|
 const SLACK_TOKEN = /\b(?:xoxe\.)?(?:xox[a-z]|xapp|xwfp)-[A-Za-z0-9-]+\b/g;
 // The Socket Mode address carries a ticket, so all of it is a secret.
 const SLACK_SOCKET = /\bwss?:\/\/\S+/gi;
-// Grafana service account and cloud tokens, and a JSON Web Token (a Microsoft
-// Graph bearer token is one).
+// Grafana service account and cloud tokens.
 const GRAFANA_TOKEN = /\bgl(?:sa|c)_[A-Za-z0-9_+/=-]{16,}/g;
-const JWT = /\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}/g;
+// A JSON Web Token (a Microsoft Graph bearer token is one): three parts with dots,
+// the first one starting with eyJ. A single pattern for it would scan a long word
+// again from each eyJ in it, so a word is taken whole and looked at part by part.
+const DOTTED_WORD = /[A-Za-z0-9_.-]+/g;
+function withoutJwt(word) {
+  if (!word.includes("eyJ")) return word;
+  const parts = word.split(".");
+  const out = [];
+  for (let i = 0; i < parts.length; i += 1) {
+    const start = /(?:^|-)eyJ/.exec(parts[i]);
+    const from = start ? start.index + start[0].length - 3 : -1;
+    if (from >= 0 && parts[i].length - from >= 11 && parts[i + 1]?.length >= 8 && parts[i + 2]?.length >= 8) {
+      out.push(`${parts[i].slice(0, from)}[redacted]`);
+      i += 2;
+    } else out.push(parts[i]);
+  }
+  return out.join(".");
+}
 // A token that stands by itself, with no flag or name in front of it. The fixed
 // prefix is what is matched. Each pattern has one run after the prefix, so it
 // stays linear.
@@ -72,7 +88,7 @@ export function redactSecrets(value) {
     .replace(SLACK_TOKEN, "[redacted]")
     .replace(SLACK_SOCKET, "[redacted]")
     .replace(GRAFANA_TOKEN, "[redacted]")
-    .replace(JWT, "[redacted]")
+    .replace(DOTTED_WORD, withoutJwt)
     .replace(GITHUB_TOKEN, "[redacted]")
     .replace(GITHUB_PAT, "[redacted]")
     .replace(AWS_ACCESS_KEY_ID, "[redacted]")
@@ -88,6 +104,9 @@ export function redactSecrets(value) {
 // key or value (secretKey, AWS_SECRET_ACCESS_KEY, clientSecretValue). Nothing
 // else may follow the word, so token-expiry, tokens and secretName are left alone.
 const SECRET_PAIR = /([\w.-]{0,32}(?:password|passwd|passphrase|secret|token|api[_-]?key|private[_-]?key|access[_-]?key|credentials?)(?:[_.-]?(?:key|value))?["']?\s*[:=]\s*)(?!\[redacted\])(?:"[^"\n]*"|'[^'\n]*'|["']?[^\s"',;)}\]]+)/gi;
+// The same names with a quoted value. This one goes first: a link or a flag inside
+// the quotes would take the closing quote with it, and the rest would stay.
+const QUOTED_PAIR = /([\w.-]{0,32}(?:password|passwd|passphrase|secret|token|api[_-]?key|private[_-]?key|access[_-]?key|credentials?)(?:[_.-]?(?:key|value))?["']?\s*[:=]\s*)(?:"[^"\n]*"|'[^'\n]*')/gi;
 const AUTH_HEADER = /\b(authorization["']?\s*[:=]\s*["']?)(?:bearer\s+|basic\s+)?[^\s"',;]+/gi;
 const BEARER = /\b(bearer\s+)[A-Za-z0-9._~+/=-]{8,}/gi;
 
@@ -101,7 +120,8 @@ export function holdsCredentialFlag(text) {
 }
 
 export function scrubText(text) {
-  return redactSecrets(text)
+  const quoted = String(text ?? "").replace(PEM, "[redacted]").replace(PEM_OPEN, "[redacted]").replace(QUOTED_PAIR, "$1[redacted]");
+  return redactSecrets(quoted)
     .replace(AUTH_HEADER, "$1[redacted]")
     .replace(BEARER, "$1[redacted]")
     .replace(SECRET_PAIR, "$1[redacted]");

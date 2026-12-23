@@ -9,7 +9,7 @@
 // occurrence is not opened again.
 
 import { createHmac, createHash, randomBytes, timingSafeEqual } from "node:crypto";
-import { mkdir, readFile, rename, stat, unlink, writeFile } from "node:fs/promises";
+import { mkdir, readFile, realpath, rename, stat, unlink, writeFile } from "node:fs/promises";
 import http from "node:http";
 import https from "node:https";
 import path from "node:path";
@@ -433,8 +433,10 @@ async function writeState(file, state) {
 // The lock of the store. While it is held no row changes, so what was read under it
 // is still true. It comes last: whoever holds it takes no other lock, reads no
 // cluster and sends no request. docs/chat-intake.md has the order of all locks.
-export function withOccurrenceLock(stateFile, fn, options) {
-  return withStateLock(`${stateFile}.lock`, fn, options);
+// A path through a symbolic link names the same store, so it has the same lock.
+export async function withOccurrenceLock(stateFile, fn, options) {
+  const file = await realpath(stateFile).catch(() => stateFile);
+  return withStateLock(`${file}.lock`, fn, options);
 }
 
 // The one way a row changes. The lock is held for a read, a merge and a rename,

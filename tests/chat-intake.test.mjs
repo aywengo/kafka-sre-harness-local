@@ -821,9 +821,10 @@ test("more pages than the limit, or more hours, is a gap that is printed and sto
   const quiet = { announce: false };
   const lost = box.slack.post(await fixture("unknown-format"), quiet);
   const kept = box.slack.post(await fixture("alertmanager-line"), quiet);
-  box.slack.post(await fixture("unknown-format"), quiet);
+  const last = box.slack.post(await fixture("unknown-format"), quiet);
   const run = await box.connected();
-  await until(() => run.out.includes("investigated"), () => run.out);
+  await until(async () => (await channelRow(box)).cursor === last, () => run.out);
+  assert.equal(run.out.includes("investigated"), true, run.out);
   assert.match(run.out, /gap slack C0EXAMPLE1 from .*: more messages than maxPages allows, not read\. Check the channel by hand\./);
   const [gap] = Object.values((await box.json("cursors")).channels)[0].gaps;
   assert.deepEqual([gap.reason, gap.to], ["page-limit", kept]);
@@ -1809,7 +1810,7 @@ async function approvedStep(t, box, line) {
     step.loads = 0;
     const incident = await write("incident.json", about(item));
     await runRunbookExecutorCommand({
-      positionals: [mode], flags: { ...flags, incident, ...(mode === "execute" ? live : {}) }, stdout: (text) => { out += text; }, stderr: () => {},
+      positionals: [mode], flags: { ...flags, incident, webhooks: step.webhooks ?? flags.webhooks, ...(mode === "execute" ? live : {}) }, stdout: (text) => { out += text; }, stderr: () => {},
       loadClusters: async () => {
         step.loads += 1;
         await step.onLoad(step.loads);
@@ -2639,7 +2640,7 @@ test("conflict 5: a conflict or a config change that comes before the store lock
   for (const change of ["resolved start", "firing start", "resolution", "execution off"]) {
     const box = await world(t);
     const step = await approvedStep(t, box, await fixture("grafana-line"));
-    const lock = holdCall(t, "link", (from, to) => to === `${box.files.state}.lock`);
+    const lock = holdCall(t, "link", (from, to) => String(to).endsWith("webhooks.json.lock"));
     const report = step.run("execute");
     assert.equal(await Promise.race([lock.arrived, report]), true, "execute takes the store lock");
     if (change === "resolved start") await webhook(box, "grafana", resolvedAt(OTHER_NINE));
@@ -2684,6 +2685,9 @@ test("round 3, B2: a value that ends in a link is scrubbed whole in the Markdown
     "password=https://a.example/x,BOUNDARY",
     "token: https://a.example/x;y=BOUNDARY)",
     'password=https://a.example/x"BOUNDARY',
+    'password="foo BOUNDARY wss://a.example/x"',
+    'password="foo BOUNDARY https://hooks.slack.com/services/x"',
+    'password="foo BOUNDARY --token x"',
     'password="foo BOUNDARY https://a.example/x"BOUNDARY',
     `password="foo BOUNDARY ${long.slice(0, 150)}"`,
   ];
@@ -2726,7 +2730,8 @@ test("round 3, B2: one line of outside text keeps what is not a secret, in linea
   assert.equal(oneLine('{"password":"https://a.example/x","name":"orders"}'), '{"password":[redacted]');
   assert.equal(oneLine('{"password":"abc","name":"orders"}'), '{"password":[redacted],"name":"orders"}');
   assert.equal(oneLine("https://user:pw@a.example/x, then"), "[link removed] then");
-  for (const slow of ["https://".repeat(30_000), "https://a.example/,".repeat(12_000), `password="${"https://a.example/x ".repeat(12_000)}`]) {
+  for (const slow of ["https://".repeat(30_000), "https://a.example/,".repeat(12_000), `password="${"https://a.example/x ".repeat(12_000)}`,
+    "eyJaaaaaaaa-".repeat(20_000), "eyJaaaaaaaa.".repeat(20_000), "glsa_aaaa/".repeat(20_000), "xoxb-".repeat(40_000), 'password="'.repeat(20_000)]) {
     const from = performance.now();
     oneLine(slow);
     assert.equal(performance.now() - from < 1_000, true, slow.slice(0, 30));
@@ -2826,4 +2831,34 @@ test("round 3: an app id that has another shape is not stored", async (t) => {
   await box.connected();
   await nothingWaits(box);
   assert.equal(box.reads.length, 3);
+});
+
+test("round 3: the scrubber takes a quoted value first, and finds a JSON Web Token anywhere in a word", () => {
+  const jwt = "eyJhbGciOiJI.eyJzdWIiOiIx.c2lnbmF0dXJl";
+  assert.equal(scrubText('password="foo BOUNDARY wss://a.example/x" on orders'), "password=[redacted] on orders");
+  for (const [text, out] of [
+    [jwt, "[redacted]"], [`x-${jwt}, y`, "x-[redacted], y"], [`a.b.${jwt}.more`, "a.b.[redacted].more"], [`${jwt} ${jwt}`, "[redacted] [redacted]"],
+    [`xeyJhbGciOiJI-${jwt}`, "xeyJhbGciOiJI-[redacted]"], ["eyJshort.eyJzdWIiOiIx.c2ln", "eyJshort.eyJzdWIiOiIx.c2ln"],
+  ]) assert.equal(scrubText(text), out);
+  // A key that opens inside the quotes still goes with its lines.
+  assert.equal(scrubText('password="-----BEGIN PRIVATE KEY-----"').includes("BEGIN"), false);
+  assert.equal(scrubText("password='x -----BEGIN PRIVATE KEY-----\nQk9VTkRBUlk=\n'").includes("Qk9V"), false);
+});
+
+test("conflict 5: a store named through a symbolic link has the same lock", { timeout: 60_000 }, async (t) => {
+  const box = await world(t);
+  const step = await approvedStep(t, box, await fixture("grafana-line"));
+  step.webhooks = path.join(box.dir, "link.json");
+  await fsp.symlink(box.files.state, step.webhooks);
+  const claim = holdCall(t, "open", (file) => String(file).endsWith(".claim"));
+  const report = step.run("execute");
+  assert.equal(await Promise.race([claim.arrived, report]), true);
+  const second = webhook(box, "grafana", resolvedAt(OTHER_NINE));
+  await Promise.race([second, new Promise((resolve) => setTimeout(resolve, 1_000))]);
+  const first = (await box.stored()).some((row) => row.conflicting);
+  claim.release();
+  await report;
+  await second;
+  assert.equal(first, false);
+  await assertConflict(box);
 });

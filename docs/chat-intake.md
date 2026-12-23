@@ -196,7 +196,7 @@ A process that needs more than one lock takes them in this order:
 1. The listener lock, `.state/chat-intake.json.listener.lock`. A listener keeps it until it stops.
 2. The lock for one alert, `.state/webhooks.json.<20 hex characters>.lock`. The receiver and the listener keep it during a triage.
 3. The state lock of `runbooks execute`, `.state/runbook-executor.json.lock`.
-4. The loop lock, `.state/loop.lock`. The receiver and the listener never take 3 or 4, and `runbooks execute` never takes 1 or 2.
+4. The loop lock, `.state/loop.lock`. The receiver and the listener never take 3 or 4, and `runbooks execute` never takes 1 or 2. After the command, `execute` takes 3 once more to save the result, while it still has 4. That cannot block, because nobody waits for the loop lock: when it is taken, the run stops.
 5. The store lock, `.state/webhooks.json.lock`. It always comes last. Whoever holds it takes no other lock, reads no cluster and sends no request.
 
 If a lock never goes away, remove it by hand:
