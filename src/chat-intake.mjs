@@ -20,12 +20,12 @@ import { randomBytes } from "node:crypto";
 import { link, mkdir, readFile, rename, unlink, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { confirmAlert, parseBaseUrl, parseNotification } from "./alert-sources.mjs";
+import { chatExit } from "./chat-exit.mjs";
 import { canonicalPath } from "./link-path.mjs";
 import { acquireFileLock, FileLockTimeoutError, NotALockError } from "./lock.mjs";
 import { parseSlackIntake, startSlackIntake } from "./slack-intake.mjs";
 import { applyConfirmedAlert, knownToChat, loadWebhookConfig, oneLine, withOccurrenceLock } from "./webhooks.mjs";
 import { credentialGuard, plainText, WITHHELD } from "./withhold.mjs";
-import { guardedExec } from "./withhold-cluster.mjs";
 
 const OFF_MISSING = "Chat intake is off. No chat intake config file was found. Copy config/chat-intake.example.json and set enabled to true.\n";
 const OFF_DISABLED = "Chat intake is off. Set enabled to true in the chat intake config to connect.\n";
@@ -74,6 +74,8 @@ export const REASONS = Object.freeze({
   "missing-incident-link": "The message has no PagerDuty incident link.",
   "several-incidents": "The message links to more than one PagerDuty incident.",
   "sensitive-id": "The alert id in the message looks like a credential, so it was not kept and the provider was not asked.",
+  "sensitive-origin": "The bot id or the app id of the message looks like a credential, so it was not kept and the provider was not asked.",
+  "sensitive-answer": "An id or a time in the answer of the provider API looks like a credential, so nothing was stored and no triage ran.",
   "publisher-changed": "The publisher or the provider that was checked when the message arrived is no longer in the config, so the provider was not asked again.",
   "too-many-waiting": `${MAX_PENDING} alerts of this channel already wait to be tried again, so this one does not wait. Look it up by hand.`,
   "source-not-configured": "No provider API is configured for this integration.",
@@ -274,17 +276,21 @@ export function sleepFor(ms, signal) {
 // A note is { id, at, ignore } or { id, at, problem, integrationId, origin, texts, preview }.
 // origin says who posted it, in the adapter's own terms.
 export function createIntake({
-  config, clusterConfig, env, files, outbox, print,
+  config, clusterConfig, env, files, outbox, print: printed,
   now = () => new Date(), sleep = sleepFor, signal, fetchImpl = globalThis.fetch, triage, execImpl, secrets = [],
   held = async () => true,
 }) {
-  const guard = credentialGuard(secrets);
+  // Everything that is printed or written goes through this.
+  const exit = chatExit(secrets);
+  const { guard } = exit;
+  const print = (text) => printed(exit.line(text));
   const store = {
     clusterConfig,
     stateFile: files.occurrences,
     outbox,
     now,
-    execImpl: guardedExec(guard, execImpl),
+    execImpl: exit.exec(execImpl),
+    outgoing: exit.triage,
     triage,
     fetchImpl: async () => {
       throw new Error("Chat intake does not fetch URLs for a triage.");
@@ -297,7 +303,7 @@ export function createIntake({
   async function save(file, value) {
     // Another process owns these files once the lock is gone.
     if (!await held()) throw new Error("Chat intake lost its lock on the cursor file or the review file, so it stopped without writing.");
-    await writeJson(file, value);
+    await writeJson(file, exit.file(value));
   }
 
   // The reader and the socket both change the cursor file. Each write takes what
@@ -386,6 +392,8 @@ export function createIntake({
       print(`${action} ${channel.label} ${entry.messageId}: ${integration.id} ${id} ${rest}\n`);
       return null;
     };
+    // A webhook can have written the report, into a folder of its own.
+    const reportNote = (file) => (!file ? "" : exit.unsafe(file) ? " The path of the report is not shown, because it may contain a credential." : ` report ${file}`);
     const look = () => knownToChat(files.occurrences, integration, entry, noticeId).catch(() => null);
     const failed = { reason: "intake-failed", retry: true };
     let known = await look();
@@ -406,6 +414,10 @@ export function createIntake({
       }
       return { reason: answer.reason, retry: answer.retry };
     }
+    // The occurrence store keeps these, and they cannot be changed. It holds rows of
+    // webhooks as well, so it is not rewritten on its way out.
+    const { occurrenceId, lookupId, occurredAt, kind } = answer.alert;
+    if (exit.unsafe([occurrenceId, lookupId, occurredAt, kind])) return { reason: "sensitive-answer", retry: false };
     let result;
     try {
       result = await applyConfirmedAlert(store, integration, { ...answer.alert, noticeId });
@@ -415,7 +427,7 @@ export function createIntake({
       return failed;
     }
     if (result.action === "rejected") return { reason: result.reason, retry: false };
-    return done(result.action, result.occurrenceId, `provider status ${result.providerStatus}, verified recovery no.${result.reportFile ? ` report ${result.reportFile}` : ""}`);
+    return done(result.action, result.occurrenceId, `provider status ${result.providerStatus}, verified recovery no.${reportNote(result.reportFile)}`);
   }
 
   // When an alert that was not confirmed is looked at again: when its source may be
@@ -437,13 +449,18 @@ export function createIntake({
       await showUnverified(channel, base, problem);
       return waiting;
     }
+    // A waiting alert keeps who posted it, and is compared with that again.
+    if (exit.unsafe(note.origin)) {
+      await showUnverified(channel, base, "sensitive-origin");
+      return waiting;
+    }
     for (const [index, ref] of refs.entries()) {
       if (signal?.aborted) break;
       const part = `${note.id}#${index}`;
       if (row.pending[part]) continue;
       const { problem: broken, ...named } = ref;
       const entry = { ...base, index, ...named, firstSeenAt: now().toISOString() };
-      if (ref.lookupId && guard.holds(ref.lookupId)) {
+      if (exit.unsafe(named)) {
         await showUnverified(channel, { ...base, index }, "sensitive-id");
         continue;
       }
@@ -502,13 +519,24 @@ export function createIntake({
     return Math.max(1_000, first - time());
   }
 
+  // A message id cannot be changed, and everything that is kept of a message has it.
+  // One with the digits of a configured credential is not handled.
+  const refused = new Set();
+  function refusedId(channel, id) {
+    if (!guard.holds(id)) return false;
+    const key = `${channel.key}/${id}`;
+    if (!refused.has(key)) print(`unverified ${channel.label}: a message was not handled, because its id contains the value of a configured credential. Check the channel by hand.\n`);
+    refused.add(key);
+    return true;
+  }
+
   async function collect(channel, after) {
     const found = new Map();
     let next = "";
     let limited = false;
     for (let page = 0; page < config.catchUp.maxPages; page += 1) {
       const got = await channel.page({ after, next });
-      for (const note of got.notes) if (channel.compare(note.id, after) > 0) found.set(note.id, note);
+      for (const note of got.notes) if (channel.compare(note.id, after) > 0 && !refusedId(channel, note.id)) found.set(note.id, note);
       if (got.limited) limited = true;
       next = got.next;
       if (!next) break;
@@ -519,12 +547,15 @@ export function createIntake({
 
   // The adapter calls this for each live event, before it acknowledges it. A
   // message the cursor is still behind will be read. One the cursor has passed
-  // would be lost in a crash, so that one goes to disk first.
+  // would be lost in a crash, so that one goes to disk first. Returns whether there is
+  // something to read.
   async function announce(channel, id) {
     const row = cursors.channels[channel.key];
-    if (row.handled.includes(id)) return;
+    if (refusedId(channel, id)) return false;
+    if (row.handled.includes(id)) return true;
     row.awaiting[id] ??= now().toISOString();
     if (channel.compare(id, row.cursor) <= 0) await saveCursors();
+    return true;
   }
 
   // Read everything after the cursor, oldest first. Returns whether an announced
@@ -737,7 +768,66 @@ async function ownFiles(files, given, timeoutMs) {
   };
 }
 
-export async function runChatIntakeCommand({ positionals, flags, stdout, env, loadClusters, signal, options = {} }) {
+// The variables whose values must not leave, when the config is not checked yet or is
+// not needed: those that never change, and each one that a config file names.
+async function namedVariables(...configFiles) {
+  const names = [...FOREIGN_VARIABLES];
+  const walk = (value) => {
+    if (!value || typeof value !== "object") return;
+    for (const [key, item] of Object.entries(value)) {
+      if (typeof item === "string" && /Env$/.test(key)) names.push(item);
+      else walk(item);
+    }
+  };
+  for (const file of configFiles) {
+    try {
+      walk(JSON.parse(await readFile(file, "utf8")));
+    } catch {
+      // The command says what is wrong with it, when it needs the file.
+    }
+  }
+  return names;
+}
+
+const secretsOf = (names, env) => names.filter((name) => !NOT_A_SECRET.has(name)).map((name) => env?.[name]);
+
+// What the listener writes into its files and prints as it is: the paths and the ids of
+// the config. They are needed as they are, so one with a credential in it is refused.
+function refuseSensitiveSettings({ files, given, outbox, config, names, env }) {
+  const { slack } = config;
+  const settings = [
+    ...Object.entries({ state: "occurrences", cursors: "cursors", review: "review" }).flatMap(([flag, name]) => [[`The path of --${flag}`, given[name]], [`The path of --${flag}`, files[name]]]),
+    ["The path of --outbox", outbox],
+    ["The Slack workspace id in the chat intake config", slack.workspaceId],
+    ...slack.channels.flatMap((channel) => [["A channel id in the chat intake config", channel.id],
+      ...channel.publishers.flatMap((publisher) => [publisher.botId, publisher.appId].map((id) => ["A publisher id in the chat intake config", id]))]),
+    ...[...config.integrations.values()].flatMap((integration) => [["An integration id in the webhook config", integration.id],
+      ...integration.rules.flatMap((rule) => [rule.cluster, rule.namespace].map((name) => ["A cluster or namespace of a rule in the webhook config", name]))]),
+  ];
+  const guard = credentialGuard(secretsOf(names, env));
+  for (const [what, value] of settings) {
+    if (!guard.holds(value)) continue;
+    const owner = names.find((name) => !NOT_A_SECRET.has(name) && credentialGuard([env[name]]).knows(value));
+    throw new Error(`${what} ${owner ? `contains the value of ${owner}` : "may contain a credential"}, and chat intake would write or print it. Change one of them.`);
+  }
+}
+
+export async function runChatIntakeCommand(call) {
+  const { flags, env } = call;
+  const names = await namedVariables(...[["config", "chat-intake"], ["webhooks", "webhooks"]]
+    .map(([flag, name]) => (typeof flags[flag] === "string" ? flags[flag] : path.resolve(`config/${name}.json`))));
+  const exit = chatExit(secretsOf(names, env));
+  try {
+    return await runCommand(call, exit);
+  } catch (error) {
+    // The message can name a path or quote an answer.
+    const said = String(error?.message ?? error);
+    if (!exit.unsafe(said)) throw error;
+    throw new Error(`Chat intake stopped with an error. ${exit.line(said)}`);
+  }
+}
+
+async function runCommand({ positionals, flags, stdout, env, loadClusters, signal, options = {} }, exit) {
   const sub = positionals[0] || "";
   if (sub !== "listen" && sub !== "review") throw new Error("chat-intake takes listen or review.");
   const given = {
@@ -748,7 +838,7 @@ export async function runChatIntakeCommand({ positionals, flags, stdout, env, lo
   if (new Set(Object.values(given).map((file) => path.resolve(file))).size !== 3) throw new Error("--state, --cursors and --review must be three different files.");
   if (sub === "review") {
     const files = await resolveFiles(given);
-    stdout(formatReview(await loadCursors(files.cursors), await loadReview(files.review)));
+    stdout(formatReview(await loadCursors(files.cursors), await loadReview(files.review)).split("\n").map(exit.line).join("\n"));
     return 0;
   }
   let raw;
@@ -782,6 +872,8 @@ export async function runChatIntakeCommand({ positionals, flags, stdout, env, lo
   const clusterConfig = await loadClusters(flagValue(flags, "clusters") || path.resolve("config/clusters.json"));
 
   const files = await resolveFiles(given);
+  const outbox = path.resolve(flagValue(flags, "outbox") || "outbox");
+  refuseSensitiveSettings({ files, given, outbox, config, names: [...names, ...foreign], env });
   const listener = await ownFiles(files, given, options.listenerWaitMs ?? 12_000);
   const stop = new AbortController();
   const onSignal = () => stop.abort();
@@ -799,9 +891,9 @@ export async function runChatIntakeCommand({ positionals, flags, stdout, env, lo
       clusterConfig,
       env,
       files,
-      outbox: flagValue(flags, "outbox") || path.resolve("outbox"),
+      outbox,
       print: stdout,
-      secrets: [...names, ...foreign].filter((name) => !NOT_A_SECRET.has(name)).map((name) => env[name]),
+      secrets: secretsOf([...names, ...foreign], env),
       ...options,
       held: listener.held,
       signal: stop.signal,

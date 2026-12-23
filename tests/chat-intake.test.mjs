@@ -20,12 +20,12 @@ import { scrubText } from "../src/scrub.mjs";
 import { noteFromMessage } from "../src/slack-intake.mjs";
 import { applyConfirmedAlert, handleWebhookRequest, loadWebhookConfig, occurrenceRow, oneLine, parseWebhookConfig, runWebhookCommand, signGrafana, signPagerDuty, trustedOccurrence, withOccurrenceLock } from "../src/webhooks.mjs";
 import { credentialGuard } from "../src/withhold.mjs";
-import { guardedExec } from "../src/withhold-cluster.mjs";
+import { cleanList, guardedExec } from "../src/withhold-cluster.mjs";
 import {
   APP_TOKEN, BOT_TOKEN, ENV, TICKET, WORKSPACE,
   fixture, flagsOf, root, startCli, startFakeProviders, startFakeSlack, until, writeConfigs, writeStubKubectl,
 } from "./fake-chat.mjs";
-import { CLEAN, FEW, layersOf, MARK } from "./fixtures/scrub/credential-forms.mjs";
+import { CLEAN, FEW, layersOf, MARK, shows } from "./fixtures/scrub/credential-forms.mjs";
 import { REVIEW_EXAMPLES } from "./fixtures/scrub/random-text.mjs";
 import { startFixture } from "./verifier-fixture.mjs";
 
@@ -542,7 +542,8 @@ test("an unavailable source does not hold the cursor, and the alert is triaged o
   box.providers.always = null;
   box.shift = 61_000;
   await until(() => run.out.includes("investigated"), () => run.out);
-  assert.equal((await box.rows()).length, 0);
+  // The line is printed first, and then the row goes.
+  await until(async () => (await box.rows()).length === 0, () => run.out);
   assert.equal(box.reads.length, 3);
 });
 
@@ -3386,7 +3387,7 @@ test("withheld: each form alone in one field of a confirmed alert is in no file 
     const markdown = await markdownOf(box);
     assert.deepEqual(expected.filter((line) => !markdown.includes(line)).slice(0, 3), []);
     assert.equal(markdown.split("Kafka demo version 4.0.0, Ready=True").length - 1, fields.length);
-    for (const text of await everything(box)) assert.equal(text.includes(MARK), false, text.slice(0, 400));
+    for (const text of await everything(box)) assert.equal(shows(text), false, text.slice(0, 400));
   }));
 });
 
@@ -3424,7 +3425,7 @@ test("withheld: each form alone in a PagerDuty title or in a message is in no fi
   ];
   await Promise.all(both.map((one) => one()));
   for (const run of [paging, waiting]) await run.end();
-  for (const box of [pages, waits]) for (const text of await everything(box)) assert.equal(text.includes(MARK), false, text.slice(0, 400));
+  for (const box of [pages, waits]) for (const text of await everything(box)) assert.equal(shows(text), false, text.slice(0, 400));
 });
 
 test("withheld: a second secret beside a first one, with a tab or a line break or after another sign, goes with its field", async (t) => {
@@ -3443,7 +3444,7 @@ test("withheld: a second secret beside a first one, with a tab or a line break o
   await postAlerts(box, run, "alertmanager", texts.map((summary) => ({ annotations: { summary } })));
   await run.end();
   assert.equal((await markdownOf(box)).split(`Claim: ${WITHHELD} Provider: `).length - 1, texts.length);
-  for (const text of await everything(box)) assert.equal(text.includes(MARK), false, text.slice(0, 400));
+  for (const text of await everything(box)) assert.equal(shows(text), false, text.slice(0, 400));
 });
 
 test("withheld: the value of every configured credential is found in every field, also a short or an odd one", async (t) => {
@@ -3479,7 +3480,7 @@ test("withheld: a description without a credential stays complete, except for th
   assert.equal(markdown.includes(WITHHELD), false);
   assert.match(markdown, /Claim: Lag Lag on orders is above 1000 for 5 minutes\. Dashboard: \[link removed\]\. Provider:/);
   for (const description of CLEAN) assert.equal(markdown.includes(`Claim: ${oneLine(`Lag ${description}`)}. Provider: `), true, description);
-  for (const text of await everything(box)) assert.equal(text.includes(MARK), false, text.slice(0, 400));
+  for (const text of await everything(box)) assert.equal(shows(text), false, text.slice(0, 400));
 });
 
 test("withheld: two clean fields that make a credential together are both withheld", async (t) => {
@@ -3489,14 +3490,14 @@ test("withheld: two clean fields that make a credential together are both withhe
     { annotations: { summary: "the password:", description: MARK } },
     { labels: { alertname: "Lag --token" }, annotations: { summary: MARK } },
     { labels: { alertname: "Bearer" }, annotations: { summary: `${MARK}ab` } },
-    { labels: { alertname: "Lag Basic" }, annotations: { summary: `${MARK}12` } },
+    { labels: { alertname: "Lag Basic" }, annotations: { summary: `a:${MARK}` } },
     { labels: { alertname: "Lag password" }, annotations: { summary: `= ${MARK}` } },
   ]);
   await run.end();
   const markdown = await markdownOf(box);
   assert.equal(markdown.includes(`Alert name: KafkaConsumerLag. Claim: ${WITHHELD} Provider: `), true);
   assert.equal(markdown.split(`Alert name: ${WITHHELD} Claim: ${WITHHELD} Provider: `).length - 1, 4);
-  for (const text of await everything(box)) assert.equal(text.includes(MARK), false, text.slice(0, 400));
+  for (const text of await everything(box)) assert.equal(shows(text), false, text.slice(0, 400));
 });
 
 test("withheld: a link in JSON goes, and an answer of Slack that looks like a credential is not printed", async (t) => {
@@ -3508,7 +3509,7 @@ test("withheld: a link in JSON goes, and an answer of Slack that looks like a cr
   await run.end();
   assert.equal((await markdownOf(box)).includes("Claim: see [link removed] now. Provider: "), true);
   assert.equal((await box.rows())[0].preview, "see [link removed] now");
-  for (const kept of await everything(box)) assert.equal(kept.includes(MARK), false, kept.slice(0, 400));
+  for (const kept of await everything(box)) assert.equal(shows(kept), false, kept.slice(0, 400));
   const token = `ghp_${"abcdefghij".repeat(3)}`;
   const bad = await world(t);
   bad.slack.scopes = `channels:history,glc_${"abcdefghij".repeat(3)}`;
@@ -3549,7 +3550,7 @@ test("withheld: chat copies no text from a webhook row, and a report from a webh
     assert.match(run.out, /duplicate slack/);
     await run.end();
     assert.equal(await markdownOf(box), before);
-    for (const text of await everything(box)) if (text !== before) assert.equal(text.includes(MARK), false, text.slice(0, 400));
+    for (const text of await everything(box)) if (text !== before) assert.equal(shows(text), false, text.slice(0, 400));
   }
 });
 
@@ -3575,7 +3576,7 @@ test("withheld in the cluster: a message of the cluster that may hold a credenti
   assert.equal(count(`- Kafka demo version 4.0.0, Ready=False (NotReady): ${withheld}\n`), texts.length * 2);
   assert.equal(count(`- Warning Reason0 on demo-broker-0: ${withheld}\n`), texts.length * 2);
   assert.equal(count("- Warning Reason1 on demo-broker-0: Back-off restarting\n"), texts.length * 2);
-  for (const text of await everything(box)) assert.equal(text.includes(MARK), false, text.slice(0, 400));
+  for (const text of await everything(box)) assert.equal(shows(text), false, text.slice(0, 400));
 });
 
 test("withheld in the cluster: an error or an answer that is no JSON leaves no credential in the report or a failure packet", { timeout: 120_000 }, async (t) => {
@@ -3595,21 +3596,22 @@ test("withheld in the cluster: an error or an answer that is no JSON leaves no c
   await run.end();
   assert.equal(calls, texts.length * 3);
   const markdown = await markdownOf(box);
-  assert.equal(markdown.split("Text withheld because it may contain a credential. Read it in the cluster. [NEEDS_HUMAN]").length - 1, texts.length);
+  assert.equal(markdown.split("Text withheld because it may contain a credential. Check the local kubectl error. [NEEDS_HUMAN]").length - 1, texts.length);
   assert.equal((await readdir(path.join(box.files.outbox, "failures"))).length > 0, true);
-  for (const text of await everything(box)) assert.equal(text.includes(MARK), false, text.slice(0, 400));
+  for (const text of await everything(box)) assert.equal(shows(text), false, text.slice(0, 400));
 });
 
 test("withheld in the cluster: a trace goes as a whole, a clean answer is passed on as it is, and the kind of a failure is kept", async () => {
   const guard = credentialGuard(["own value"]);
   const said = "Text withheld because it may contain a credential. Read it in the cluster.";
+  const local = "Text withheld because it may contain a credential. Check the local kubectl error.";
   const answer = (value) => guardedExec(guard, async () => ({ stdout: typeof value === "string" ? value : JSON.stringify(value), stderr: "" }))("kubectl", ["get"]);
   const trace = `Exiting task\nCaused by: x\n-----BEGIN PRIVATE KEY-----\n${MARK}\n-----END PRIVATE KEY-----`;
-  const [row] = JSON.parse((await answer({ items: [{ trace, message: "with own value", name: "own value", reason: null }] })).stdout).items;
-  assert.deepEqual(row, { trace: said, message: said, name: "own value", reason: null });
-  // Not the shape of Kubernetes, and still no way out. The version is the only other free text.
-  const odd = JSON.parse((await answer({ message: [`password=${MARK}`], status: { kafkaVersion: `token=${MARK}`, phase: "Running" } })).stdout);
-  assert.deepEqual(odd, { message: said, status: { kafkaVersion: said, phase: "Running" } });
+  const { items: [row] } = cleanList(guard.holds, { items: [{ trace, message: "with own value", name: "own value", labels: { "strimzi.io/cluster": "own value" }, reason: null, restartCount: 7 }] });
+  assert.deepEqual(row, { trace: said, message: said, name: "(name withheld)", labels: { "strimzi.io/cluster": "(name withheld)" }, reason: null, restartCount: 7 });
+  // Whatever the field is called.
+  const odd = cleanList(guard.holds, { message: [`password=${MARK}`], status: { kafkaVersion: `token=${MARK}`, phase: "Running", anything: "own value" } });
+  assert.deepEqual(odd, { message: [said], status: { kafkaVersion: said, phase: "Running", anything: said } });
   const clean = '{ "items": [ {"message": "ok"} ] }';
   assert.equal((await answer(clean)).stdout, clean);
   assert.equal((await answer("no JSON here")).stdout, "no JSON here");
@@ -3617,5 +3619,103 @@ test("withheld in the cluster: a trace goes as a whole, a clean answer is passed
   const plain = Object.assign(new Error("connection refused"), { code: 1 });
   assert.equal(await fail(plain), plain);
   const timedOut = await fail(Object.assign(new Error(`timed out --token ${MARK}`), { code: 1, killed: true }));
-  assert.deepEqual([timedOut.message, timedOut.failure.class, timedOut.failure.message, timedOut.code], [said, "TEMPORARY", said, 1]);
+  assert.deepEqual([timedOut.message, timedOut.failure.class, timedOut.failure.message, timedOut.code], [local, "TEMPORARY", local, 1]);
+});
+
+test("round 8, 4: chat does not print the path of a webhook report when a credential is in it, and the report stays", async (t) => {
+  for (const [secret, env] of [["zzprivate42", { LOCAL_LLM_API_KEY: "zzprivate42" }], ["password=zzprivate42", {}]]) {
+    const box = await world(t);
+    const { outbox } = box.files;
+    box.files.outbox = path.join(box.dir, `path-${secret}`);
+    assert.equal((await webhook(box, "alertmanager", startAt(NINE))).action, "investigated");
+    const before = await markdownOf(box);
+    // The same folder for the listener is refused. The message does not show the path.
+    const said = await refused(box.start({}, { ...ENV, ...env }));
+    assert.match(said, /^The path of --outbox (?:contains the value of LOCAL_LLM_API_KEY|may contain a credential), and chat intake would write or print it\. Change one of them\.$/);
+    const old = box.files.outbox;
+    box.files.outbox = outbox;
+    const run = box.start({}, { ...ENV, ...env });
+    await until(() => run.out.includes("Connected to Slack."), () => run.out);
+    await box.post(run, "alertmanager-line");
+    await run.end();
+    assert.match(run.out, /\nduplicate slack C0EXAMPLE1 \S+: alertmanager-orders amfingerprint01:\S+ provider status firing, verified recovery no\. The path of the report is not shown, because it may contain a credential\.\n/);
+    assert.equal(run.out.includes("zzprivate42"), false);
+    box.files.outbox = old;
+    assert.equal(await markdownOf(box), before);
+  }
+});
+
+test("round 8, 5: a message whose app id looks like a credential does not wait, and the provider is not asked", async (t) => {
+  for (const id of ["A0PRIVATE42", "AKIABOUNDARY01234567"]) {
+    const box = await world(t);
+    box.providers.fail["/am/"] = { status: 503 };
+    const run = box.start({}, { ...ENV, LOCAL_LLM_API_KEY: "A0PRIVATE42" });
+    await until(() => run.out.includes("Connected to Slack."), () => run.out);
+    const line = await fixture("alertmanager-line");
+    await box.post(run, { ...line, app_id: id });
+    // One from another bot is still judged by who posted it.
+    await box.post(run, { ...line, app_id: id, bot_id: "B0SOMEONE1" });
+    // A clean one waits, and is triaged when the source is back.
+    await box.post(run, { ...line, app_id: "A0EXAMPLE1" });
+    assert.deepEqual((await box.rows()).map((row) => [row.reason, row.pending]), [["sensitive-origin", false], ["wrong-publisher", false], ["source-unavailable", true]]);
+    assert.equal(box.providers.calls.length, 1);
+    assert.deepEqual(Object.values((await channelRow(box)).pending).map((entry) => entry.origin), [{ botId: "B0ALERTMGR", appId: "A0EXAMPLE1" }]);
+    await run.end();
+    for (const text of await everything(box)) assert.equal(text.includes(id), false, text.slice(0, 300));
+  }
+});
+
+test("round 8, 6: a name in the cluster that holds a credential is withheld, and the finding keeps its status and reason", async (t) => {
+  const box = await world(t);
+  const run = box.start({ execImpl: async (command, args) => {
+    const status = { phase: "Running", containerStatuses: [{ name: "kafka-zzprivate42", ready: false, restartCount: 7, state: { waiting: { reason: "CrashLoopBackOff" } } }] };
+    const items = args.includes("pods") ? [{ metadata: { name: "demo-pod-zzprivate42" }, status }, { metadata: { name: "other-zzprivate42" }, status }]
+      : args.includes("events") ? [{ type: "Warning", reason: "BackOff", message: "Back-off", involvedObject: { name: "demo-pod-zzprivate42" } }, { type: "Warning", reason: "Failed", message: "not mounted", involvedObject: { name: "demo-token" } }]
+        : [{ metadata: { name: "demo" }, status: { conditions: [{ type: "Ready", status: "False", reason: "NotReady" }] } }, { metadata: { name: "demo-zzprivate42" } }];
+    return { stdout: JSON.stringify({ items }) };
+  } }, { ...ENV, LOCAL_LLM_API_KEY: "zzprivate42" });
+  await until(() => run.out.includes("Connected to Slack."), () => run.out);
+  await box.post(run, "alertmanager-line");
+  await run.end();
+  const markdown = await markdownOf(box);
+  for (const line of [
+    "- Pod (name withheld) phase Running, not ready: (name withheld) CrashLoopBackOff restarts 7\n",
+    "- Warning BackOff on (name withheld): Back-off\n",
+    // The name and the message look like a credential only side by side.
+    "- Warning Failed on demo-token: Text withheld because it may contain a credential.\n",
+  ]) assert.equal(markdown.split(line).length - 1, 2, markdown);
+  // Another cluster's pod was left out by its name first.
+  assert.equal(markdown.split("Pod (name withheld)").length - 1, 2);
+  assert.equal((await readdir(path.join(box.files.outbox, "failures"))).length > 0, true);
+  for (const text of await everything(box)) assert.equal(text.includes("zzprivate42"), false, text.slice(0, 300));
+});
+
+test("round 8, 7: a clean description beside a withheld summary keeps its length, and a long alert name is checked before it is dropped", async (t) => {
+  const box = await world(t);
+  const run = await box.connected();
+  const long = `${"D".repeat(160)}TAIL`;
+  await postAlerts(box, run, "alertmanager", [
+    { annotations: { summary: "password=abc", description: long } },
+    { labels: { alertname: `${"n".repeat(300)} password=abc` }, annotations: { summary: "First" } },
+    { labels: { alertname: "n".repeat(300) }, annotations: { summary: "Second" } },
+  ]);
+  await run.end();
+  const markdown = await markdownOf(box);
+  assert.equal(markdown.includes(`Claim: ${WITHHELD} ${long}. Provider: `), true);
+  assert.equal(markdown.includes(`Alert name: ${WITHHELD} Claim: First. Provider: `), true);
+  assert.equal(markdown.includes("not a measurement. Claim: Second. Provider: "), true);
+});
+
+test("round 8: a message whose id holds the digits of a credential is not handled, and the next one is", async (t) => {
+  const box = await world(t);
+  const run = box.start({}, { ...ENV, LOCAL_LLM_API_KEY: "424242" });
+  await until(() => run.out.includes("Connected to Slack."), () => run.out);
+  const line = await fixture("alertmanager-line");
+  box.slack.post({ ...line, ts: `${Math.floor(Date.now() / 1000)}.424242` });
+  await until(() => run.out.includes("a message was not handled, because its id contains the value of a configured credential."), () => run.out);
+  await box.post(run, line);
+  assert.match(run.out, /\ninvestigated /);
+  await run.end();
+  assert.equal(run.out.split("was not handled").length - 1, 1);
+  for (const text of await everything(box)) assert.equal(text.includes("424242"), false, text.slice(0, 300));
 });

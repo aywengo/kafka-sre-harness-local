@@ -401,8 +401,7 @@ function runSocket(address, { settings, self, channels, wake, intake, WebSocketI
         intake.print(`ignored ${channel.label}: an edit, a deletion, a thread reply or a channel change is not an alert.\n`);
         return;
       }
-      await intake.announce(channel, event.ts);
-      wake();
+      if (await intake.announce(channel, event.ts)) wake();
     };
 
     try {

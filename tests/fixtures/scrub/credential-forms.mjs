@@ -4,6 +4,15 @@
 
 export const MARK = "BOUNDARY";
 
+const base64 = (text, kind = "base64") => Buffer.from(text).toString(kind);
+// A pair in Base64 does not hold the mark as it is, so what stands for it is listed too.
+const PAIRS = [`user:${MARK}`, `u:${MARK}?ÿ>`, `:${MARK}`, `${MARK}:`, "u:p"].map((pair) => base64(pair));
+const CLAIMS = base64(JSON.stringify({ sub: MARK }), "base64url");
+const SHORT = "a7X9zQ";
+// What no file and no output may hold after one of these forms came in.
+export const HIDDEN = [MARK, ...PAIRS.map((pair) => pair.replace(/=+$/, "")), CLAIMS, SHORT];
+export const shows = (text) => HIDDEN.some((value) => text.includes(value));
+
 const NAMES = [
   "password", "passwd", "passphrase", "secret", "token", "credential", "credentials", "api_key", "api-key", "apiKey", "private_key", "access_key",
   "secretKey", "clientSecretValue", "PASSWORD", "Token", "KAFKA_PASSWORD", "AWS_SECRET_ACCESS_KEY", "ssl.keystore.password", "authorization", "Authorization",
@@ -29,7 +38,9 @@ const VALUES = [
 
 const SHAPES = [
   `Bearer ${MARK}abcdef`, `bearer\t${MARK}`, `Bearer "foo ${MARK}"`, `Authorization: Bearer ${MARK}`, `authorization: Token token=${MARK}`,
-  `Basic ${MARK}abcdef==`, `basic\t${MARK}0`, `Authorization: Basic ${MARK}`,
+  `Basic ${MARK}abcdef==`, `Authorization: Basic ${MARK}`,
+  ...PAIRS.map((pair) => `Basic ${pair}`), `basic\t${PAIRS[0]}`, `Basic ${PAIRS[1].replace(/=+$/, "")}`, `Basic ${base64(`u:${MARK}?ÿ>`, "base64url")}`, `Basic "${PAIRS[0]}"`, `Basic ${PAIRS[0]}, next`,
+  `Bearer ${SHORT}`, `bearer ${SHORT}.`, `Bearer "${SHORT}"`, `Bearer ${MARK}`,
   `https://user:${MARK}@db.example/x`, `https://${MARK}@db.example/x`, `redis://:${MARK}@db.example`, `mongodb://user:a/${MARK}@db.example`, `amqp://user:p:${MARK}@db.example/x`,
   `jdbc:postgresql://db.example/x?user=a&password=${MARK}`, `https://db.example/x?a=1&token=${MARK}`, `https://db.example/x?access_token=${MARK}&b=2`,
   `Server=db;User Id=a;Password=${MARK};`, `PlainLoginModule required username="a" password="${MARK}";`,
@@ -38,15 +49,21 @@ const SHAPES = [
   `wss://wss-primary.slack.com/link/?ticket=${MARK}`, `glsa_${MARK}abcdefghij_01`, `glc_${MARK}abcdefghij`,
   `ghp_${MARK}abcdefghijkl`, `github_pat_${MARK}abcdefghijkl`, `AKIA${MARK}01234567`, `ASIA${MARK}01234567`, `sk-${MARK}abcdefghijkl`, `sk-ant-${MARK}abcdefghijkl`, `sk-proj-${MARK}abcdefghijkl`,
   `eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.${MARK}`, `ghs_1_eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.${MARK}`, `eyJhbGciOiJkaXIifQ..${MARK}.${MARK}.${MARK}`,
+  // The shortest parts: no signature, no claims, a header with one name, and spaces in it.
+  `eyJhbGciOiJub25lIn0.${CLAIMS}.`, `eyJhbGciOiJub25lIn0.e30.${MARK}`, `eyJhIjoxfQ.e30.${MARK}`, `${base64("{ \"alg\": \"none\" }", "base64url")}.${CLAIMS}.`, `${base64("{\n\"alg\":\"none\"}", "base64url")}.${CLAIMS}.x`, `key_eyJhbGciOiJub25lIn0.${CLAIMS}.`,
   // Joined to a colour code or to another word, or without what comes first.
   ...["\u001b[31m", "key_"].flatMap((start) => [`${start}ghp_${MARK}abcdefghijkl_x`, `${start}xoxb-1-${MARK}`, `${start}glsa_${MARK}abcdefghij_01`, `${start}AKIA${MARK}01234567_x`]),
   `\u001b[1;31mBearer ${MARK}`, `\u001b[31m--token ${MARK}`, `\u001b[31msk-${MARK}abcdefghijkl`, `sk-svcacct-${MARK}abcdefghijkl`, `sk-or-v1-${MARK}abcdefghijkl`,
   `hooks.slack.com/services/T0/B0/${MARK}`, `//demo.webhook.office.com/webhookb2/${MARK}`, `${MARK}\n-----END PRIVATE KEY-----`,
-  `Bearer 1|${MARK}`, `Bearer ab%${MARK}`, `Bearer " ${MARK}"`, `Basic ab_${MARK}`, `Basic ab-${MARK}1`, `Basic a:${MARK}`, `Basic " ${MARK}1"`,
+  `Bearer 1|${MARK}`, `Bearer ab%${MARK}`, `Bearer " ${MARK}"`, `Basic a:${MARK}`, `Basic " a:${MARK}1"`,
   `HOOKS.SLACK.COM/services/T0/B0/${MARK}`, `hooks.slack.com:443/services/T0/B0/${MARK}`, `demo.webhook.office.com:443/webhookb2/${MARK}`, `HTTPBearer ${MARK}`,
   `\u001b[1mx\u001b(B\u001b[m--token ${MARK}`, `\u001b(BBearer ${MARK}`, `\u009b31m--token ${MARK}`, `[31mBearer ${MARK}`, `[0m--token ${MARK}`, `[31msk-${MARK}abcdefghijkl`,
   `redis://ab;${MARK}@db.example`, `redis://ab,${MARK}@db.example`, `postgres://user:12345!a/${MARK}@db.example`, `postgres://user:1-${MARK}/x@db.example`, `postgres://[user]:a/${MARK}@db.example`, `redis://:foo ${MARK}@db.example`,
   `redis://:123/${MARK}@db.example`, `postgres://user:foo ${MARK}@db.example`, `postgres://user:${MARK}${"p".repeat(150)}/x@db.example`,
+  // Longer than any number that a check could stop at.
+  `redis://u:${MARK}${"a".repeat(1016)}@db`, `redis://${"u".repeat(3_000)}:${MARK}@db`, `postgres://${"u".repeat(300)}:a/${"b".repeat(3_000)}${MARK}@db.example`, `redis://${MARK}${"a".repeat(3_000)}@db`, `redis://:a${"b/".repeat(2_000)}${MARK}@db`,
+  `--${"a".repeat(70)}-password ${MARK}`, `--token-${"a".repeat(70)} ${MARK}`, `Bearer ${"a".repeat(3_000)}${MARK}`, `sk-${"a".repeat(600)}1${MARK}`, `https://${"a".repeat(300)}.example/hooks.slack.com/${MARK}`,
+  `\u001b[${"0;".repeat(30)}1m--token ${MARK}`, `-----BEGIN ${"A".repeat(60)} PRIVATE KEY-----\n${MARK}`,
   `-----BEGIN PRIVATE KEY-----\n${MARK}\n-----END PRIVATE KEY-----`, `-----BEGIN RSA PRIVATE KEY-----\n${MARK}`, `-----BEGIN PRIVATE KEY----- ${MARK}`,
 ];
 
@@ -90,6 +107,8 @@ export const CLEAN = [
   "Paging <@U0123|Jane Doe> and <!here>, see <https://runbooks.example.com/lag|the runbook>",
   "The token expired. Rotate the password and the client secret by hand",
   "Basic authentication failed for the consumer, a basic check of the bearer is next",
+  "Basic PodMonitor for KafkaTopic, a basic 5-minute check, Basic KafkaTopic, basic https://runbooks.example.com",
+  "Bearer token expired. The bearer was rejected, bearer auth failed, no bearer in header",
   "File C:\\token\\new was not found, and neither was C:\\password\\table",
   "Broker https://broker-0.example.com:9093/x@y is down, write to oncall@example.com",
   "--max-tokens 5 --tokens 7, tokens: 5, token-expiry: 3, secretName: demo",

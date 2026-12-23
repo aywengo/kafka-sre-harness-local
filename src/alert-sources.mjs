@@ -162,18 +162,22 @@ export function sameStart(messageStart, apiStart) {
 
 // What a report says of the provider's own text. Each field is checked as it came,
 // before it is joined, cut or cleaned, and one that may hold a credential is replaced
-// as a whole. What is left is cut so that this sentence stays complete.
+// as a whole. The clean text is cut to max characters. The sentence does not count.
 export function claimText(fields, guard, max) {
   const shown = fields.filter((field) => typeof field === "string" && field.trim() !== "")
     .map((field) => (guard.holds(field) ? WITHHELD : field));
   // A name at the end of one field can have its value in the next one.
   if (guard.holds(shown.join(" "))) return WITHHELD;
-  const left = shown.filter((field) => field === WITHHELD).length;
   // A link in JSON can have a backslash before each slash.
   const clean = (text, room) => oneLine(text.replace(/https?:(?:\\{1,8}(?:\/|u002f)){2}\S*/gi, "[link removed]"), room);
-  if (left === 0) return clean(shown.join(" "), max);
-  const room = Math.max(0, max - left * (WITHHELD.length + 1));
-  return shown.map((field) => (field === WITHHELD ? field : clean(field, room))).filter(Boolean).join(" ");
+  if (!shown.includes(WITHHELD)) return clean(shown.join(" "), max);
+  let room = max;
+  return shown.map((field) => {
+    if (field === WITHHELD) return field;
+    const text = clean(field, room).trimEnd();
+    room = Math.max(0, room - text.length - 1);
+    return text;
+  }).filter(Boolean).join(" ");
 }
 
 // The alert name and the claim stand side by side in a report. Each one is clean by
@@ -208,6 +212,9 @@ async function confirmGroupAlert(integration, source, ref, token, options) {
   // The labels are compared with the local rules and go nowhere else. The alert name
   // is the only one that is shown.
   const labels = pickLabels(row.labels, allowedLabelKeys(integration));
+  // A long one is dropped, and one with a credential in it is withheld first.
+  const given = row.labels?.alertname;
+  const alertname = typeof given === "string" && options.guard.holds(given) ? given : labels.alertname;
   const annotations = row.annotations && typeof row.annotations === "object" ? row.annotations : {};
   return {
     ok: true,
@@ -216,7 +223,7 @@ async function confirmGroupAlert(integration, source, ref, token, options) {
       occurrenceId: ref.occurrenceId,
       lookupId: ref.lookupId,
       labels,
-      ...together(claimText([labels.alertname], options.guard, 80), claimText([annotations.summary, annotations.description], options.guard, 240), options.guard),
+      ...together(claimText([alertname], options.guard, 80), claimText([annotations.summary, annotations.description], options.guard, 240), options.guard),
       serviceId: "",
     },
   };

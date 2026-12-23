@@ -343,8 +343,8 @@ function configuredTarget(clusterConfig, rule) {
 
 const LEAD = "Alert claim, not a measurement.";
 
-function claimFor(alert) {
-  if (alert.confirmed === true) return confirmedClaim(alert);
+function claimFor(alert, outgoing) {
+  if (alert.confirmed === true) return confirmedClaim(alert, outgoing);
   const name = oneLine(alert.alertname, 80);
   const text = oneLine(alert.claim, 240);
   const bits = [LEAD];
@@ -355,19 +355,20 @@ function claimFor(alert) {
 
 // alert-sources.mjs has checked and cut both fields of an alert from chat. The
 // sentence that stands for a withheld one is not cut again.
-function confirmedClaim(alert) {
+function confirmedClaim(alert, outgoing) {
   const said = (name, text) => [LEAD, ...[["Alert name", name], ["Claim", text]].filter(([, value]) => value)
     .map(([label, value]) => `${label}: ${value}${value.endsWith(WITHHELD) ? "" : "."}`)].join(" ");
   const claim = said(alert.alertname, alert.claim);
   // Each field is clean by itself. When it is not any more beside the other one or
   // beside the sentence that follows, neither of them is shown.
   const joined = `${claim} Provider`;
-  return scrubText(joined) === joined ? claim : said(alert.alertname && WITHHELD, alert.claim && WITHHELD);
+  const clean = outgoing ? !outgoing.unsafe(joined) : scrubText(joined) === joined;
+  return clean ? claim : said(alert.alertname && WITHHELD, alert.claim && WITHHELD);
 }
 
-function incidentFor(provider, integration, target, alert, truncated) {
+function incidentFor(provider, integration, target, alert, truncated, outgoing) {
   const sentences = [
-    claimFor(alert),
+    claimFor(alert, outgoing),
     `Provider: ${provider}. Integration: ${integration.id}. Provider status: ${alert.kind}.`,
     "That status is the provider's word, not a verified recovery and not a harness measurement.",
   ];
@@ -506,7 +507,7 @@ async function reportComplete(file) {
 
 async function investigate(incident, runtime, file, truncated, scope) {
   const run = runtime.triage || triage;
-  const report = await run(incident, {
+  let report = await run(incident, {
     config: runtime.clusterConfig,
     noLlm: true,
     probeRegistry: false,
@@ -518,6 +519,8 @@ async function investigate(incident, runtime, file, truncated, scope) {
     diskFetchImpl: runtime.fetchImpl,
     outbox: runtime.outbox,
     emitPackets: false,
+    // Set by chat intake: what a report and a packet must not show.
+    outgoing: runtime.outgoing,
   });
   if (!Array.isArray(report.gaps)) report.gaps = [];
   if (!report.gaps.includes(LAG_UNVERIFIED)) report.gaps.push(LAG_UNVERIFIED);
@@ -527,6 +530,7 @@ async function investigate(incident, runtime, file, truncated, scope) {
     const truncatedGap = "The provider truncated this group. Omitted alerts were not fetched.";
     if (!report.gaps.includes(truncatedGap)) report.gaps.push(truncatedGap);
   }
+  if (runtime.outgoing) report = runtime.outgoing.lines(report);
   report.markdown = renderReport(report);
   if (scope && !await scope.held()) throw new Error("The lock for this alert was lost.");
   await publishReport(file, report.markdown);
@@ -770,7 +774,7 @@ async function applyOnce(runtime, integration, identity, target, alert, truncate
         if (occurrenceRow(state, identity, alert).second) markConflict(state, identity, alert);
       });
     }
-    const incident = incidentFor(provider, integration, target, alert, truncated);
+    const incident = incidentFor(provider, integration, target, alert, truncated, runtime.outgoing);
     await investigate(incident, runtime, file, truncated > 0, scope);
   }
   // The row is looked up again under the lock. While kubectl ran, another process
