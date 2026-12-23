@@ -17,7 +17,7 @@
 // person reads can drop its row without losing it.
 
 import { randomBytes } from "node:crypto";
-import { mkdir, readFile, rename, stat, unlink, writeFile } from "node:fs/promises";
+import { link, mkdir, readFile, rename, unlink, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { confirmAlert, parseBaseUrl, parseNotification } from "./alert-sources.mjs";
 import { canonicalPath } from "./link-path.mjs";
@@ -206,6 +206,20 @@ async function writeJson(file, value) {
   } catch (error) {
     await unlink(temp).catch(() => {});
     throw error;
+  }
+}
+
+// Create a file, unless one is there by now. It appears with its content in it.
+async function createMissing(file, value) {
+  await mkdir(path.dirname(file), { recursive: true });
+  const temp = `${file}.${process.pid}.${randomBytes(6).toString("hex")}.tmp`;
+  await writeFile(temp, `${JSON.stringify(value, null, 1)}\n`, { encoding: "utf8", flag: "wx", mode: 0o600 });
+  try {
+    await link(temp, file);
+  } catch (error) {
+    if (error?.code !== "EEXIST") throw error;
+  } finally {
+    await unlink(temp).catch(() => {});
   }
 }
 
@@ -593,11 +607,13 @@ export function createIntake({
   // Load both files. This comes before the first request, because the cursor file
   // says when Slack may be asked again.
   async function load() {
+    // From now on both files say what they are, before anything is asked over the
+    // network. A process that is told to use one of them for something else finds
+    // that out before it writes, and so does this one.
+    await createMissing(files.cursors, { version: 1, channels: {} });
+    await createMissing(files.review, { version: 1, notifications: [] });
     cursors = await loadCursors(files.cursors);
     review = await loadReview(files.review);
-    // From now on the file says what it is, so a process that is told to use it for
-    // something else finds that out before it writes.
-    if (!await stat(files.review).catch(() => null)) await save(files.review, review);
     if (!isObject(cursors.limits)) cursors.limits = {};
     for (const row of Object.values(cursors.channels)) {
       for (const name of ["pending", "awaiting"]) if (!isObject(row[name])) row[name] = {};

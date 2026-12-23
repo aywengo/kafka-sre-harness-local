@@ -179,10 +179,11 @@ function markValues(text, names, mark, { unquoted, scheme, inside = false }) {
       continue;
     }
     // The quote that closes a value has no more backslashes than the one that opened
-    // it. One with more is part of the value.
+    // it, or as many after some that stand for a backslash at the end of the value.
+    // Any other quote with more of them is part of the value.
     const [, slashes, quote] = open;
     const key = `${slashes.length}${quote}`;
-    if (!closers.has(key)) closers.set(key, seeker(text, `(?<!\\\\)\\\\{0,${slashes.length}}${quote}|\\n`));
+    if (!closers.has(key)) closers.set(key, seeker(text, `(?<!\\\\)(?:\\\\{0,${slashes.length}}|\\\\{${slashes.length}}(?:\\\\{${2 * (slashes.length + 1)}})+)${quote}|\\n`));
     const inner = start + open[0].length;
     const close = closers.get(key)(inner);
     if (close && close[0] !== "\n") mark(inside ? inner : start, inside ? close.index : close.index + close[0].length);
@@ -246,17 +247,22 @@ function hideOnce(text, free) {
     for (const match of text.matchAll(pattern)) mark(match.index + (match[1]?.length ?? 0), match.index + match[0].length - tail);
   }
   markJwt(text, mark);
-  // A private key with no END line. Its body can be on the same line, with \n written out.
+  // A private key with no END line. Its body can be on the same line, with \n written
+  // out. No key holds a quote, so one ends the string the key is in.
   if (text.includes("PRIVATE KEY-----")) {
-    const lineEnd = seeker(text, "\\n");
+    const keyEnd = seeker(text, "\\\\{0,8}[\"']|\\n");
     const blocks = [...text.matchAll(PEM)];
     let block = 0;
     for (const match of text.matchAll(PRIVATE_KEY)) {
       while (block < blocks.length && blocks[block].index + blocks[block][0].length <= match.index) block += 1;
-      if (!(blocks[block]?.index <= match.index)) mark(match.index, lineEnd(match.index)?.index ?? text.length);
+      if (!(blocks[block]?.index <= match.index)) mark(match.index, keyEnd(match.index)?.index ?? text.length);
     }
   }
-  markValues(text, FLAG_NAME, mark, { unquoted: "\\s" });
+  const flagValues = new Set();
+  markValues(text, FLAG_NAME, (from, to) => {
+    flagValues.add(from);
+    mark(from, to);
+  }, { unquoted: "\\s" });
   if (free) {
     markValues(text, PAIR_NAME, mark, { unquoted: "[\\s\"',;)}\\]]" });
     markValues(text, AUTH_NAME, mark, { unquoted: "[\\s\"',;]", scheme: /(?:bearer|basic)\s+/iy, inside: true });
@@ -272,6 +278,9 @@ function hideOnce(text, free) {
       continue;
     }
     out.push(text.slice(read, from), REDACTED);
+    // The value of a flag without quotes ends at a space. The quotes are hidden now,
+    // so a space ends it here. Without one, the next scrub would take what follows.
+    if (flagValues.has(from) && to < text.length && !/\s/.test(text[to])) out.push(" ");
     read = to;
     [from, to] = next;
   }

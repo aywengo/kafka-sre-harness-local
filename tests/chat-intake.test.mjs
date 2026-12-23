@@ -2526,16 +2526,16 @@ test("chat second 5: the webhook of a start that chat could not place gets its o
 test("round 2: a preview ends at a file flag, and a long word costs no time", () => {
   assert.equal(previewOf("Lag on orders --client-key 'x y'"), "Lag on orders client-key [redacted]");
   assert.equal(previewOf("Lag on orders"), "Lag on orders");
-  const slow = `${"a".repeat(19_999)} ${"b".repeat(100)}`;
-  const from = performance.now();
-  for (let i = 0; i < 10; i += 1) previewOf(slow);
-  // The old expression took about 270 ms for one of these.
-  assert.equal(performance.now() - from < 500, true);
+  // The fastest of ten, so that a busy machine says nothing about the code.
+  const fastest = (value) => Math.min(...Array.from({ length: 10 }, () => {
+    const from = performance.now();
+    previewOf(value);
+    return performance.now() - from;
+  }));
+  // The old expression took about 270 ms for this one.
+  assert.equal(fastest(`${"a".repeat(19_999)} ${"b".repeat(100)}`) < 100, true);
   // Normalizing this took about 200 ms.
-  const marks = `a${"\u0301".repeat(9_990)}${"\u0316".repeat(9_990)}`;
-  const again = performance.now();
-  for (let i = 0; i < 10; i += 1) previewOf(marks);
-  assert.equal(performance.now() - again < 500, true);
+  assert.equal(fastest(`a${"\u0301".repeat(9_990)}${"\u0316".repeat(9_990)}`) < 100, true);
 });
 
 test("round 2, B3: a credential word inside a token, an address or odd spelling leaves no part of the value", () => {
@@ -2842,10 +2842,10 @@ test("round 3: a quoted value is hidden whole, and a JSON Web Token is found at 
     [jwt, "[redacted]"], [`x-${jwt}, y`, "x-[redacted], y"], [`a.b.${jwt}.more`, "a.b.[redacted].more"], [`${jwt} ${jwt}`, "[redacted] [redacted]"],
     [`xeyJhbGciOiJI-${jwt}`, "xeyJhbGciOiJI-[redacted]"], ["eyJshort.eyJzdWIiOiIx.c2ln", "eyJshort.eyJzdWIiOiIx.c2ln"],
   ]) assert.equal(scrubText(text), out);
-  // What is joined to the value of a flag goes with it: a second scrub would take it.
-  assert.equal(scrubText('--password="foo",--token BOUNDARY'), "--password=[redacted] [redacted]");
-  assert.equal(scrubText("--password='foo','token': BOUNDARY"), "--password=[redacted] [redacted]");
-  assert.equal(scrubText('--password="foo",orders'), "--password=[redacted]");
+  // A space ends the value of a flag once its quotes are gone, for the next scrub.
+  assert.equal(scrubText('--password="foo",--token BOUNDARY'), "--password=[redacted] ,--token [redacted]");
+  assert.equal(scrubText("--password='foo','token': BOUNDARY"), "--password=[redacted] ,'token': [redacted]");
+  assert.equal(scrubText('--password="foo",orders'), "--password=[redacted] ,orders");
   // A name of any length, and a link that ends at its own quote.
   const name = "spring.kafka.properties.ssl.truststore.password";
   for (const link of ["wss://h/x", "https://hooks.slack.com/x", "--token x"]) {
@@ -2911,6 +2911,12 @@ const DANGLING = {
     await fsp.symlink(path.join(dir, "folder", "third.json"), path.join(dir, "second.json"));
     await fsp.symlink("real", path.join(dir, "folder"));
     return path.join(dir, "real", "third.json");
+  },
+  "a parent of a linked folder": async (dir, link) => {
+    await mkdir(path.join(dir, "far", "data"), { recursive: true });
+    await fsp.symlink(path.join("far", "data"), path.join(dir, "data"));
+    await fsp.symlink("data/../store.json", link);
+    return path.join(dir, "far", "store.json");
   },
 };
 const isLink = async (file) => (await fsp.lstat(file)).isSymbolicLink();
@@ -3086,8 +3092,39 @@ test("round 4: a listener keeps its cursor file behind a link, and a file with a
     (await loadWebhookConfig(box.files.webhooks)).integrations.find((item) => item.id === "alertmanager-orders"),
     { kind: "resolved", occurrenceId: AM_ID, lookupId: "amfingerprint01", noticeId: "x", labels: { service: "orders" }, alertname: "", claim: "", serviceId: "" }), /could not be read/);
   assert.equal(await readFile(box.files.review, "utf8"), before);
-  // It says what it is from the start, before the first row.
+  // Both files say what they are from the start, also when Slack does not answer yet.
   const fresh = await world(t);
-  await fresh.connected();
-  assert.deepEqual(await fresh.json("review"), { version: 1, notifications: [] });
+  fresh.slack.plan["auth.test"] = Array.from({ length: 500 }, () => ({ status: 500 }));
+  fresh.start();
+  await until(async () => (await readdir(path.dirname(fresh.files.review)).catch(() => [])).includes(path.basename(fresh.files.review)), "the review file is there");
+  assert.deepEqual([await fresh.json("cursors"), await fresh.json("review")], [{ version: 1, channels: {} }, { version: 1, notifications: [] }]);
+  for (const name of ["cursors", "review"]) {
+    await assert.rejects(webhook({ ...fresh, files: { ...fresh.files, state: fresh.files[name] } }, "alertmanager", resolvedAt(NINE)), /internal/);
+    assert.equal(Object.hasOwn(await fresh.json(name), "occurrences"), false, name);
+  }
+  assert.equal(fresh.slack.hellos, 0);
+});
+
+test("round 4: a receiver that cannot write the state folder writes its report, locks beside it and stores no row", { skip: process.getuid?.() === 0 || process.platform === "win32" }, async (t) => {
+  const box = await world(t);
+  const folder = path.join(box.dir, "closed");
+  await mkdir(folder);
+  await fsp.chmod(folder, 0o555);
+  t.after(() => fsp.chmod(folder, 0o755));
+  const locks = [];
+  const real = fsp.link;
+  fsp.link = async (from, to) => {
+    locks.push(String(to));
+    return real(from, to);
+  };
+  syncBuiltinESMExports();
+  t.after(() => {
+    fsp.link = real;
+    syncBuiltinESMExports();
+  });
+  await assert.rejects(webhook({ ...box, files: { ...box.files, state: path.join(folder, "webhooks.json") } }, "alertmanager", startAt(NINE)), /internal/);
+  assert.equal(box.reads.length, 3);
+  assert.equal((await box.reports()).length, 1);
+  assert.equal(locks.some((name) => path.dirname(name) === path.join(box.files.outbox, "webhooks")), true, locks.join());
+  assert.deepEqual(await readdir(folder), []);
 });

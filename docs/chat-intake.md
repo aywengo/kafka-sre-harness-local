@@ -287,10 +287,10 @@ The start time rule for Alertmanager and Grafana has three parts:
 
 - Every rule looks at the same text and marks what it would hide. All marks are merged and hidden. No rule sees text that another rule changed.
 - The rules of 0.4.0, in their old order, are one of the inputs. So nothing is shown that 0.4.0 hid.
-- A name or a credential flag is looked for apart from its value. Where a quote can close one string or open the next, both readings are marked, and the rest of the line stays. A value in escaped quotes, as in JSON inside a string, ends at its own closing quote.
-- The rest of the line is hidden only when a name or a flag opens a quote that is not closed on that line, and for a private key with no end.
-- What is joined to the quoted value of a flag goes with it: `--password="a",orders` becomes `--password=[redacted]`.
-- Scrubbing a scrubbed text changes nothing.
+- A name or a credential flag is looked for apart from its value. Where a quote can close one string or open the next, both readings are marked, and the rest of the line stays. A value in escaped quotes, as in JSON inside a string, ends at its own closing quote, down to three strings deep.
+- The rest of the line is hidden only when a name or a flag opens a quote that is not closed on that line. A quote after a backslash does not close a value, so `--kubeconfig "C:\kube\" next` counts as not closed. A private key with no end is hidden up to the next quote or the end of its line, because no key holds a quote.
+- Scrubbing a scrubbed text changes nothing. For that, a space follows the hidden value of a flag when something is joined to it: `--password="a",orders` becomes `--password=[redacted] ,orders`.
+- A text that still changes after twelve rounds is replaced as a whole. Only a text built for it does that.
 
 These stay, as in 0.4.0:
 

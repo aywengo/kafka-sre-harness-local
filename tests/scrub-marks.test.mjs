@@ -66,6 +66,15 @@ test("a closed value leaves the rest of its line, also in JSON and in JSON insid
   assert.equal(scrubText('{"authorization":"Digest a BOUNDARY","pod":"demo-0"}'), '{"authorization":"[redacted]","pod":"demo-0"}');
   assert.equal(scrubText('login password="a BOUNDARY" failed on pod demo-0'), "login password=[redacted] failed on pod demo-0");
   assert.equal(scrubText('password="a \\"BOUNDARY\\" b" on demo-0'), "password=[redacted] on demo-0");
+  // A flag inside a compact JSON string, also when the text is scrubbed twice.
+  const flag = `{"msg":"failed: tool --token='a BOUNDARY'",${tail}`;
+  assert.equal(scrubText(flag), `{"msg":"failed: tool --token=[redacted] ",${tail}`);
+  assert.equal(scrubText(scrubText(flag)), scrubText(flag));
+  // A backslash at the end of a value, at each depth.
+  let ends = `{"password":"BOUNDARY\\\\",${tail}`;
+  assert.equal(scrubText(ends), `{"password":[redacted],${tail}`);
+  ends = JSON.stringify(ends);
+  assert.equal(scrubText(ends), JSON.stringify(`{"password":"X",${tail}`).replace('\\"X\\"', "[redacted]"));
   // This quote closes the string that the name is the end of. It opens no value.
   assert.equal(scrubText('url="jdbc:demo;password=" pod demo-0 not ready'), 'url="jdbc:demo;password=" pod demo-0 not ready');
 });
@@ -76,6 +85,7 @@ test("the rest of a line goes when a value opens a quote that is not closed ther
   assert.equal(scrubText('"a" password="a BOUNDARY'), '"a" password=[redacted]');
   const begin = "-----BEGIN PRIVATE KEY-----";
   assert.equal(scrubText(`x ${begin}\\nBOUNDARY\\nBOUNDARY\nnext line`), "x [redacted]\nnext line");
+  assert.equal(scrubText(`{"key":"${begin}\\nBOUNDARY","pod":"demo-0"}`), '{"key":"[redacted]","pod":"demo-0"}');
   assert.equal(scrubText(`${begin}\nabc\n-----END PRIVATE KEY----- pod demo-0`), "[redacted] pod demo-0");
 });
 
