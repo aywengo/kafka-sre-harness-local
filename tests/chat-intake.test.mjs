@@ -1537,7 +1537,7 @@ test("R11: hundreds of alerts at a source that is down are settled after an hour
   }
   const last = await box.post(run, "grafana-line");
   assert.equal(box.reads.length, 3);
-  assert.equal((await channelRow(box)).cursor, last);
+  await until(async () => (await channelRow(box)).cursor === last, "the cursor");
   assert.equal(Object.keys((await channelRow(box)).pending).length, 550);
   assert.equal(box.providers.calls.filter((call) => call.url.startsWith("/am/")).length < 5, true);
   box.shift = 3_601_000;
