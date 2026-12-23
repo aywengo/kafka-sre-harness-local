@@ -1,7 +1,9 @@
 // Random texts for the scrubber, the same ones for the same seed. Each value that
 // stands for a secret holds a marker of its own, so a test can say which one stayed.
+// With fields, diagnostic fields follow the values, and each one and each harmless
+// word is a marker too, so a test can say which one was lost.
 
-export function randomTexts(seed) {
+export function randomTexts(seed, { fields = false } = {}) {
   let state = seed >>> 0;
   const random = () => {
     state = (state + 0x6d2b79f5) >>> 0;
@@ -12,6 +14,7 @@ export function randomTexts(seed) {
   const pick = (list) => list[Math.floor(random() * list.length)];
   let serial = 0;
   const marker = () => `MARK${serial += 1}END`;
+  const word = (plain) => (fields ? `DIAG${serial += 1}END` : plain);
 
   const FLAGS = ["--token", "--password", "--client-key", "--kubeconfig", "-token", "--sasl-password", "--data", "--set", "-H"];
   const NAMES = ["password", "client_secret", "secretKey", "token", "api_key", "ssl.truststore.password", "spring.kafka.properties.ssl.truststore.password", "url", "name", "authorization", "Authorization", "jdbc:demo;password"];
@@ -23,7 +26,7 @@ export function randomTexts(seed) {
   function inner() {
     const parts = [];
     const count = 1 + Math.floor(random() * 3);
-    for (let i = 0; i < count; i += 1) parts.push(pick([marker, marker, () => "foo", () => pick(LINKS), () => `${pick(NAMES)}=${marker()}`, () => `${pick(FLAGS)} ${marker()}`])());
+    for (let i = 0; i < count; i += 1) parts.push(pick([marker, marker, () => word("foo"), () => pick(LINKS), () => `${pick(NAMES)}=${marker()}`, () => `${pick(FLAGS)} ${marker()}`])());
     return `${parts.join(pick([" ", " ", ",", ""]))}${pick(TAILS)}`;
   }
   function quoted() {
@@ -40,18 +43,24 @@ export function randomTexts(seed) {
     () => `${key()}${pick(["=", ": "])}${quoted()}`,
     () => quoted(),
     () => pick(LINKS),
-    () => pick(["orders", "Bearer", "[redacted]", "\"", "'", "\"password=\"", "\"secret=\"", "{", "UnderReplicatedPartitions", "eyJhbGciOiJI.eyJzdWIiOiIx.c2lnbmF0dXJl"]),
+    () => pick([word("orders"), "Bearer", "[redacted]", "\"", "'", "\"password=\"", "\"secret=\"", "{", "UnderReplicatedPartitions", "eyJhbGciOiJI.eyJzdWIiOiIx.c2lnbmF0dXJl"]),
   ];
+  // One value in a string of a JSON line, and fields after it.
+  function record() {
+    const said = `tool ${pick([PIECES[0], PIECES[1], PIECES[2]])()}`;
+    return `{"cmd":"${said}${pick(["", "", " "])}"${pick([",", ", "])}"pod":"${word("")}","status":"${word("")} ${word("")}"}`;
+  }
   return () => {
     serial = 0;
+    if (fields && random() < 0.5) return `${random() < 0.2 ? `${PIECES[1]()} ` : ""}${record()}`;
     let text = "";
     const count = 1 + Math.floor(random() * 5);
-    for (let i = 0; i < count; i += 1) text += `${i > 0 ? pick(GAPS) : ""}${pick(PIECES)()}`;
+    for (let i = 0; i < count; i += 1) text += `${i > 0 ? pick(GAPS) : ""}${pick(PIECES)()}${fields && random() < 0.5 ? ` pod=${word("")}` : ""}`;
     return text;
   };
 }
 
-export const markersIn = (text) => new Set(text.match(/MARK\d+END/g) ?? []);
+export const markersIn = (text) => new Set(text.match(/(?:MARK|DIAG)\d+END/g) ?? []);
 
 // What reviewers of pull request 115 found. No BOUNDARY may stay in any of them.
 export const REVIEW_EXAMPLES = [
@@ -73,3 +82,54 @@ export const REVIEW_EXAMPLES = [
   'url="wss://h/x?my_token=" password="foo BOUNDARY"',
   'url="wss://h/x?token=" password="foo BOUNDARY"',
 ];
+
+const SECRET = "(?:password|passwd|passphrase|secret|token|api[_-]?key|private[_-]?key|access[_-]?key|credentials?)";
+const FLAG = new RegExp(`(?<![\\w-])--?[\\w.-]*(?:${SECRET}|bearer|authorization|kubeconfig|client-key|client-certificate)[\\w.-]*(?:\\s*=\\s*|\\s+)`, "gi");
+const PAIR = new RegExp(`${SECRET}(?:[_.-]?(?:key|value))?(?:\\\\*["'])?\\s*[:=]\\s*`, "gi");
+const HEADER = /\bauthorization(?:\\*["'])?\s*[:=]\s*(?:(?:bearer|basic)\s+)?/gi;
+
+// Why a text may hide a marker, read from the text alone and not in the way the
+// scrubber reads it: each value of each secret name is taken by itself, up to the
+// quote that closes it. The answer is a list of places, each with its reason.
+export function reasonsToHide(text, { free = true } = {}) {
+  const places = [];
+  const lineEnd = (at) => (text.indexOf("\n", at) < 0 ? text.length : text.indexOf("\n", at));
+  const values = [];
+  for (const [names, stop] of free ? [[FLAG, /["'\s]/], [PAIR, /["'\s,;)}\]]/], [HEADER, /["'\s,;]/]] : [[FLAG, /["'\s]/]]) {
+    for (const name of text.matchAll(names)) {
+      const start = name.index + name[0].length;
+      const open = /^(\\{0,8})(["'])/.exec(text.slice(start, start + 9));
+      if (!open) {
+        let end = start;
+        while (end < text.length && !stop.test(text[end])) end += 1;
+        values.push([start, end, "value of a secret name"]);
+        continue;
+      }
+      const inner = start + open[0].length;
+      let end = -1;
+      for (let at = inner; at < lineEnd(inner) && end < 0; at += 1) {
+        if (text[at] !== open[2]) continue;
+        let slashes = 0;
+        while (text[at - 1 - slashes] === "\\" && at - 1 - slashes >= inner) slashes += 1;
+        const own = open[1].length;
+        if (slashes <= own || (slashes - own) % (2 * (own + 1)) === 0) end = at + 1;
+      }
+      const before = text.slice(text.lastIndexOf("\n", start) + 1, inner - 1).split(open[2]).length - 1;
+      const mayClose = before % 2 === 1 && /^(?:$|[\s,;)}\]])/.test(text.slice(inner, inner + 1));
+      if (end >= 0) values.push([start, end, "value of a secret name", !mayClose]);
+      else values.push([start, lineEnd(inner), "a quote that is not closed on the line"]);
+    }
+  }
+  // A name inside a closed value says nothing about what follows that value.
+  values.sort((a, b) => a[0] - b[0] || Number(Boolean(b[3])) - Number(Boolean(a[3])));
+  let closedTo = 0;
+  for (const [from, to, why, closed] of values) {
+    places.push([from, from < closedTo ? Math.min(to, closedTo) : to, why]);
+    if (closed && from >= closedTo) closedTo = to;
+  }
+  for (const shape of [/https?:\/\/\S*hooks\.slack\.com[^\s"']*/gi, /wss?:\/\/[^\s"']+/gi, /:\/\/[^\s/@:"']+:[^\s/@"']+@/g, /bearer\s+[\w.~+/=-]{8,}/gi, /eyJ[\w-]{8,}\.[\w-]{8,}\.[\w-]{8,}/g]) {
+    for (const match of text.matchAll(shape)) places.push([match.index, match.index + match[0].length, "a secret by its shape"]);
+  }
+  for (const match of text.matchAll(/-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[^"'\n]*/g)) places.push([match.index, match.index + match[0].length, "a private key with no end"]);
+  return places;
+}

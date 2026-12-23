@@ -29,13 +29,15 @@ export async function canonicalPath(file) {
       continue;
     }
     const next = path.join(current, segment);
-    let link = false;
+    let found = null;
     try {
-      link = (await lstat(next)).isSymbolicLink();
+      found = await lstat(next);
     } catch (error) {
       if (error?.code !== "ENOENT") throw error;
     }
-    if (!link) {
+    if (!found?.isSymbolicLink()) {
+      // The system does not go on from a file, also not with "..".
+      if (left.length > 0 && found && !found.isDirectory()) throw Object.assign(new Error(`ENOTDIR: not a directory, ${next} in the path ${file}`), { code: "ENOTDIR" });
       current = next;
       continue;
     }

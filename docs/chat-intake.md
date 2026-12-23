@@ -185,19 +185,32 @@ A gap is printed and stored when a stretch of history was not read:
 | `.state/chat-intake.json` | For each channel the cursor, the gaps, the alerts that wait for a source and the announced messages. Also the times before which Slack and the sources are not asked |
 | `.state/chat-review.json` | The last 500 unverified notifications |
 
-Reports go to `outbox/webhooks/`, or below `--outbox`, under a name made from the occurrence. Processes with different stores do not see each other's rows or locks, so give them different `--outbox` folders as well.
+Every file that chat intake writes, and what keeps two processes apart:
 
-Any of the three files can be a symbolic link, also one whose target or folder does not exist yet. Links are followed first, and the file behind them is read, locked and written. The link stays. Links that lead in a circle, and any other error on the way, stop the command with a message. Two hard links to one file are not recognized as one file.
+| File | Lock | Two processes with the same file |
+| --- | --- | --- |
+| Cursor file and review file | `<file>.listener.lock`, until the listener stops | The second listener is refused. While the first one starts or stops, the second waits for up to 12 seconds |
+| Occurrence store | `<store>.lock`, for a read, a merge and a rename. `runbooks execute` takes the same one for its last check | They take turns |
+| A cursor or review file that another process uses as its store | `<file>.lock`, while the listener creates and first reads it | One of the two stops. When another live process keeps that lock, the listener waits for about 20 seconds, also after Ctrl-C |
+| Report in `outbox/webhooks/` | `<store>.<20 hex characters>.lock`, during the triage. The name of the lock comes from the alert, and the name of the report from its occurrence, so the two can differ | With one store, a finished report is used again. Webhook-only processes with different `--outbox` folders can triage one alert twice, as in 0.4.0. Processes with different stores do not see each other's rows or locks, so give them different `--outbox` folders as well: in one folder they can take over or replace each other's reports |
+| Failure packets in `outbox/failures/` | None, as in 0.4.0 | The last one stays. Two environments can have the same name there, and then the JSON and the Markdown file can come from different ones |
+| Temporary files (`.tmp`), lock files and `.lock.takeover-` files beside these | A new name each time, or a file that only one process can create | A holder touches its lock every second. A temporary file that a dead process left is not removed |
+
+A report stays when its alert turned out to belong to no occurrence, and then no row names it.
+
+Any of the three files can be a symbolic link, also one whose target or folder does not exist yet. Links are followed first, and the file behind them is read, locked and written. The link stays. Links that lead in a circle, and any other error on the way, stop the command with a message. A file in the middle of a path is an error too, as in `file.json/../x.json`. Two hard links to one file are not recognized as one file, and a link must not be pointed elsewhere while a process runs.
+
+The cursor file and the review file cannot have a name that the harness gives to its own files: one that ends in `.lock`, `.tmp` or `.claim`, holds `.lock.takeover-`, or is a report's 20 hex characters and `.md`. A listener refuses it at start, also behind a link. The store may have any name, as in 0.4.0.
 
 `webhooks serve` and `chat-intake listen` can run at the same time, also with different `--outbox` folders. A short file lock guards the shared store, and a second lock for each alert, beside the store, keeps two processes from triaging one occurrence twice. Once chat intake has handled an occurrence, its recorded report counts wherever it was written.
 
-A lock that belongs to a live process on this machine is never taken over, however long that process is silent. A second process waits for a limited time and then gives up without writing: the receiver answers 500, so the provider sends the alert again, and the listener tries the alert again a minute later. There is one exception, for webhooks only: when the state folder cannot be written, the receiver still triages and writes its report, and takes its lock beside the report instead. Receivers with different `--outbox` folders do not keep each other from a second triage then, and no row is stored. The lock of a dead process is replaced at once. Keep the state files on a local disk that supports hard links, because one machine cannot tell whether a process on another one is alive.
+A lock that belongs to a live process on this machine is never taken over, however long that process is silent. A second process waits for a limited time and then gives up without writing: the receiver answers 500, so the provider sends the alert again, and the listener tries the alert again a minute later. There is one exception, for webhooks only: when the state folder cannot be written, the receiver still triages and writes its report, and takes its lock beside the report instead. Receivers with different `--outbox` folders do not keep each other from a second triage then, and neither do a receiver that can write the state folder and one that cannot. No row is stored. The lock of a dead process is replaced at once, and an empty or cut-off lock file after ten quiet seconds. A file that has the name of a lock and holds anything else is never removed: whoever needs the lock stops with an error, and `runbooks execute` prints which file it is. Keep the state files on a local disk that supports hard links, because one machine cannot tell whether a process on another one is alive.
 
 Containers that share the state folder but not their process ids are not protected. One of them sees the process of the other as dead and takes its lock. Run `webhooks serve` and `chat-intake listen` in one process id namespace. On Windows the start time of a process is not known, so a lock left by a dead process stays when its process id is in use again.
 
 A process that needs more than one lock takes them in this order:
 
-1. The listener locks, `.state/chat-intake.json.listener.lock` and then `.state/chat-review.json.listener.lock`. A listener keeps both until it stops. One that cannot get the second gives up the first.
+1. The listener locks, `.state/chat-intake.json.listener.lock` and `.state/chat-review.json.listener.lock`, in the sorted order of the files behind any links. So two listeners with swapped files do not wait for each other. A listener keeps both until it stops. One that cannot get the second gives up the first.
 2. The lock for one alert, `.state/webhooks.json.<20 hex characters>.lock`. The receiver and the listener keep it during a triage.
 3. The state lock of `runbooks execute`, `.state/runbook-executor.json.lock`.
 4. The loop lock, `.state/loop.lock`. The receiver and the listener never take 3 or 4, and `runbooks execute` never takes 1 or 2. After the command, `execute` takes 3 once more to save the result, while it still has 4. That cannot deadlock, because nobody waits for the loop lock: when it is taken, the run stops.
@@ -288,8 +301,9 @@ The start time rule for Alertmanager and Grafana has three parts:
 - Every rule looks at the same text and marks what it would hide. All marks are merged and hidden. No rule sees text that another rule changed.
 - The rules of 0.4.0, in their old order, are one of the inputs. So nothing is shown that 0.4.0 hid.
 - A name or a credential flag is looked for apart from its value. Where a quote can close one string or open the next, both readings are marked, and the rest of the line stays. A value in escaped quotes, as in JSON inside a string, ends at its own closing quote, down to three strings deep.
+- What starts inside a closed value ends with it. In `{"cmd":"tool --token 'a --password b'","pod":"demo-0"}` the second flag does not take the pod.
 - Apart from what 0.4.0 hid, the rest of the line is hidden only when a name or a flag opens a quote that is not closed on that line. A quote after a backslash does not close a value, so `--kubeconfig "C:\kube\" next` counts as not closed. A private key with no end is hidden up to the next quote or the end of its line, because no line of a key holds a quote.
-- Scrubbing a scrubbed text changes nothing. For that, a space follows the hidden value of a flag when something is joined to it: `--password="a",orders` becomes `--password=[redacted] ,orders`.
+- Scrubbing a scrubbed text changes nothing. For that, a space follows the hidden value of a flag when something is joined to it: `--password="a",orders` becomes `--password=[redacted] ,orders`. The same goes for an authorization value whose quotes are hidden with it.
 - A text that still changes after twelve rounds is replaced as a whole. Only a text built for it does that.
 
 These stay, as in 0.4.0:

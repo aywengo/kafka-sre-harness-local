@@ -9,7 +9,7 @@ import test from "node:test";
 import { addAgentNote } from "../src/memory.mjs";
 import { redactSecrets, scrubText } from "../src/scrub.mjs";
 import * as before from "./fixtures/scrub/scrub-0.4.0.mjs";
-import { markersIn, randomTexts, REVIEW_EXAMPLES } from "./fixtures/scrub/random-text.mjs";
+import { markersIn, randomTexts, reasonsToHide, REVIEW_EXAMPLES } from "./fixtures/scrub/random-text.mjs";
 
 const JWT = "eyJhbGciOiJI.eyJzdWIiOiIx.c2lnbmF0dXJl";
 
@@ -46,6 +46,81 @@ test("no random text keeps a marker that 0.4.0 hides, and a second scrub changes
   }
   // The set is not one that both hide in the same way.
   assert.ok(hidden > 1_000, `${hidden}`);
+});
+
+test("round 5, B1: a flag, a name or a link inside a closed value does not take the fields after it", async () => {
+  const tail = '"pod":"p","status":"down"}';
+  const both = [
+    ["{\"cmd\":\"tool --token 'foo --password BOUNDARY'\",", "{\"cmd\":\"tool --token [redacted] \","],
+    ["{\"cmd\":\"can't run tool --token 'foo --password BOUNDARY'\",", "{\"cmd\":\"can't run tool --token [redacted] \","],
+    ["{\"cmd\":\"tool --token 'foo --password=\\\"BOUNDARY'\",", "{\"cmd\":\"tool --token [redacted] \","],
+    ["{\"cmd\":\"tool --token 'https://hooks.slack.com/BOUNDARY'\",", "{\"cmd\":\"tool --token [redacted] \","],
+    ["{\"cmd\":\"tool --token 'https://a:BOUNDARY'\",\"mail\":\"x@h\",", "{\"cmd\":\"tool --token [redacted] \",\"mail\":\"x@h\","],
+    ["{\"cmd\":\"tool --token=x,--password BOUNDARY\",", "{\"cmd\":\"tool --token=[redacted] [redacted] \","],
+  ];
+  const free = [
+    ["{\"cmd\":\"tool password='foo token=\\\"BOUNDARY'\",", "{\"cmd\":\"tool password=[redacted]\","],
+    ["{\"cmd\":\"tool authorization='foo token=\\\"BOUNDARY'\",", "{\"cmd\":\"tool authorization='[redacted]'\","],
+    ["{\"cmd\":\"x\"} authorization='foo --token BOUNDARY' {", "{\"cmd\":\"x\"} authorization=[redacted] {"],
+  ];
+  const dir = await mkdtemp(path.join(tmpdir(), "ksre-scrub-fields-"));
+  try {
+    for (const [index, [text, out]] of [...both, ...free].entries()) {
+      for (const scrub of index < both.length ? [scrubText, redactSecrets] : [scrubText]) {
+        const once = scrub(`${text}${tail}`);
+        assert.equal(once, `${out}${tail}`, scrub.name);
+        assert.equal(scrub(once), once);
+      }
+      const memory = path.join(dir, String(index));
+      await addAgentNote(memory, `${text}${tail}`, new Date("2026-12-12T08:00:00Z"));
+      const note = await readFile(path.join(memory, "agent.md"), "utf8");
+      assert.ok(note.includes(`${out}${tail}`), note);
+    }
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("round 5, B1: what random texts lose and 0.4.0 keeps has one of the accepted reasons", () => {
+  for (const [fields, count] of [[true, 20_000], [false, 10_000]]) {
+    const next = randomTexts(20261224, { fields });
+    const seen = {};
+    let shown = 0;
+    for (let i = 0; i < count; i += 1) {
+      const text = next();
+      for (const [now, then] of [[scrubText, before.scrubText], [redactSecrets, before.redactSecrets]]) {
+        const out = now(text);
+        const kept = markersIn(out);
+        const old = markersIn(then(text));
+        for (const marker of kept) assert.ok(old.has(marker), `${now.name} keeps ${marker}: ${JSON.stringify(text)}`);
+        assert.equal(now(out), out);
+        const lost = [...old].filter((marker) => !kept.has(marker));
+        if ([...kept].some((marker) => marker.startsWith("DIAG"))) shown += 1;
+        if (lost.length === 0) continue;
+        const places = reasonsToHide(text, { free: now === scrubText });
+        for (const marker of lost) {
+          const at = text.indexOf(marker);
+          const place = places.find(([from, to]) => from <= at && at + marker.length <= to);
+          if (!place) assert.fail(`${now.name} loses ${marker}: ${JSON.stringify(text)} -> ${JSON.stringify(out)}`);
+          seen[place[2]] = (seen[place[2]] ?? 0) + 1;
+        }
+      }
+    }
+    // Both kinds of loss are in the set, and most texts with fields still show some.
+    assert.ok(seen["value of a secret name"] > 1_000 && seen["a quote that is not closed on the line"] > 1_000, JSON.stringify(seen));
+    if (fields) assert.ok(shown > count, `${shown}`);
+  }
+});
+
+test("round 5: a text that still changes after twelve rounds is replaced as a whole", () => {
+  const nested = (depth) => {
+    const quotes = Array.from({ length: depth }, (_, i) => (i % 2 ? "'" : '"'));
+    return `${quotes.map((quote) => `wss://${quote}`).join("")}wss://u:p@${quotes.map((quote) => `${quote === '"' ? "'" : '"'}u:p@`).join("")}`;
+  };
+  const around = (depth) => `broker 3 not ready\n${nested(depth)}\npod demo-0 crashed`;
+  assert.match(scrubText(around(4)), /^broker 3 not ready\n.*\npod demo-0 crashed$/);
+  assert.equal(scrubText(around(14)), "[redacted]");
+  assert.equal(redactSecrets(around(14)), "[redacted]");
 });
 
 test("a closed value leaves the rest of its line, also in JSON and in JSON inside a string", () => {

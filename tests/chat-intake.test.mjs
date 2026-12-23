@@ -13,7 +13,7 @@ import test from "node:test";
 import { parseNotification, sameStart } from "../src/alert-sources.mjs";
 import { parseChatIntakeConfig, previewOf, runChatIntakeCommand, sleepFor } from "../src/chat-intake.mjs";
 import { listEnvironments } from "../src/environments.mjs";
-import { acquireFileLock, FileLockTimeoutError, withStateLock } from "../src/lock.mjs";
+import { acquireFileLock, FileLockTimeoutError, NotALockError, withStateLock } from "../src/lock.mjs";
 import { buildApproval, buildPlan, runRunbookExecutorCommand } from "../src/runbook-executor.mjs";
 import { loadRunbooks } from "../src/runbooks.mjs";
 import { scrubText } from "../src/scrub.mjs";
@@ -1047,9 +1047,11 @@ test("state lock: a dead holder is replaced, a silent one only when it cannot be
   assert.notEqual(JSON.parse(await readFile(file, "utf8")).started, "");
   await assert.rejects(acquireFileLock(file, { timeoutMs: 600, staleMs: 100 }), FileLockTimeoutError);
   await own.release();
-  // A file that nobody can read is replaced once it is quiet.
-  await writeFile(file, "{broken");
-  assert.equal(await withStateLock(file, () => "ran", { timeoutMs: 5_000, staleMs: 100 }), "ran");
+  // An empty lock file and a record that was cut off are replaced once they are quiet.
+  for (const cut of ["", "\0\0\0", '{"p', '{"pid":12', '{"pid":12,"host":"x","token":"ab']) {
+    await writeFile(file, cut);
+    assert.equal(await withStateLock(file, () => "ran", { timeoutMs: 5_000, staleMs: 100 }), "ran", cut);
+  }
 });
 
 test("state lock: a waiter that died while it replaced a dead holder is replaced too", async () => {
@@ -2989,7 +2991,7 @@ test("round 4, B1: links in a circle and other errors of a store path stop with 
   const config = await loadWebhookConfig(box.files.webhooks);
   const alert = { kind: "firing", occurrenceId: AM_ID, lookupId: "amfingerprint01", noticeId: "x", labels: { service: "orders" }, alertname: "", claim: "", serviceId: "" };
   const before = (await readdir(box.dir)).sort();
-  for (const [file, says] of [[loop, /loop\.json has too many symlinks, or symlinks that lead in a circle/], [path.join(box.files.webhooks, "webhooks.json"), /ENOTDIR/]]) {
+  for (const [file, says] of [[loop, /loop\.json has too many symlinks, or symlinks that lead in a circle/], [path.join(box.files.webhooks, "webhooks.json"), /ENOTDIR/], [`${box.files.webhooks}/../webhooks.json`, /ENOTDIR/]]) {
     const runtime = { clusterConfig: CLUSTERS, stateFile: file, outbox: box.files.outbox, now: () => new Date(), execImpl: async () => { box.reads.push("read"); return { stdout: "{}" }; } };
     await assert.rejects(applyConfirmedAlert(runtime, config.integrations.find((item) => item.id === "alertmanager-orders"), alert), says);
     await assert.rejects(trustedOccurrence(file, `alertmanager:${AM_ID}`), says);
@@ -3127,19 +3129,22 @@ test("round 4: a listener waits for a process that is writing its cursor or revi
 
 test("round 4: a receiver that cannot write the state folder writes its report, locks beside it and stores no row", async (t) => {
   const box = await world(t);
-  const folder = path.join(box.dir, "closed");
+  const folder = path.join(await fsp.realpath(box.dir), "closed");
   await mkdir(folder);
-  await fsp.chmod(folder, 0o555);
-  t.after(() => fsp.chmod(folder, 0o755));
+  // Every write in the folder is refused here, whoever runs the test and wherever.
   const locks = [];
-  const real = fsp.link;
-  fsp.link = async (from, to) => {
-    locks.push(String(to));
-    return real(from, to);
-  };
+  const real = {};
+  for (const [name, target] of [["writeFile", 0], ["open", 0], ["unlink", 0], ["link", 1], ["rename", 1]]) {
+    real[name] = fsp[name];
+    fsp[name] = async (...args) => {
+      if (path.dirname(String(args[target])) === folder) throw Object.assign(new Error("EACCES: permission denied"), { code: "EACCES" });
+      if (name === "link") locks.push(String(args[1]));
+      return real[name](...args);
+    };
+  }
   syncBuiltinESMExports();
   t.after(() => {
-    fsp.link = real;
+    Object.assign(fsp, real);
     syncBuiltinESMExports();
   });
   await assert.rejects(webhook({ ...box, files: { ...box.files, state: path.join(folder, "webhooks.json") } }, "alertmanager", startAt(NINE)), /internal/);
@@ -3147,4 +3152,107 @@ test("round 4: a receiver that cannot write the state folder writes its report, 
   assert.equal((await box.reports()).length, 1);
   assert.equal(locks.some((name) => path.dirname(name) === path.join(box.files.outbox, "webhooks")), true, locks.join());
   assert.deepEqual(await readdir(folder), []);
+});
+
+test("round 5, B2: a file that is not a lock is never removed as an old one", async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), "kafka-sre-lock-"));
+  const file = path.join(dir, "state.lock");
+  const quick = { timeoutMs: 5_000, staleMs: 50 };
+  for (const data of ['{"version":1,"notifications":[{"preview":"alpha"}]}', '{"version":1,"notif', "[]", "null", "a note", '{"pid":12}', JSON.stringify({ pid: 2 ** 30, host: hostname(), token: "" })]) {
+    await writeFile(file, data);
+    await assert.rejects(acquireFileLock(file, quick), (error) => error instanceof NotALockError && error.message.includes(file) && /left as it is/.test(error.message), data);
+    assert.equal(await readFile(file, "utf8"), data);
+    // The same for the claim on a dead lock.
+    await writeFile(file, JSON.stringify({ pid: 2 ** 30, host: hostname(), token: "dead" }));
+    const claim = `${file}.takeover-${createHash("sha256").update("dead").digest("hex").slice(0, 16)}`;
+    await writeFile(claim, data);
+    await assert.rejects(acquireFileLock(file, quick), NotALockError, data);
+    assert.equal(await readFile(claim, "utf8"), data);
+    await unlink(claim);
+    await unlink(file);
+  }
+  await mkdir(file);
+  await assert.rejects(acquireFileLock(file, quick), NotALockError);
+  assert.deepEqual(await readdir(dir), ["state.lock"]);
+});
+
+test("round 5, B2: a listener refuses a cursor or review file with a name that the harness gives to its own files", async (t) => {
+  const box = await world(t);
+  const state = path.dirname(box.files.state);
+  const before = (await readdir(box.dir)).sort();
+  const hex = "0123456789abcdef0123";
+  const names = ["webhooks.json.lock", "webhooks.json.LOCK", `webhooks.json.${hex}.lock`, "other.json.listener.lock", "webhooks.json.lock.takeover-0123456789abcdef", "webhooks.json.12.abc.tmp", ".executor.json.abc.claim", `${hex}.md`];
+  for (const option of ["cursors", "review"]) {
+    for (const name of names) {
+      const good = box.files[option];
+      const link = path.join(box.dir, "alias.json");
+      await fsp.symlink(path.join(state, name), link);
+      for (const file of [path.join(state, name), link]) {
+        box.files[option] = file;
+        const says = await refused(box.start());
+        assert.equal(says.startsWith(`--${option} cannot be ${file}: `) && says.includes(name), true, says);
+      }
+      await unlink(link);
+      box.files[option] = good;
+    }
+  }
+  assert.deepEqual((await readdir(box.dir)).sort(), before);
+  assert.equal(box.slack.calls.length, 0);
+});
+
+test("round 5, B2: a second process does not remove a review file or a store that is where its lock belongs", { timeout: 60_000 }, async (t) => {
+  const box = await world(t);
+  const store = path.join(box.dir, "webhooks.json");
+  const lock = `${store}.lock`;
+  const link = path.join(box.dir, "store-link.json");
+  await fsp.symlink(store, link);
+  const resolve = (name, state) => child(box, name, `
+import { applyConfirmedAlert, loadWebhookConfig } from ${JSON.stringify(path.join(root, "src", "webhooks.mjs"))};
+const config = await loadWebhookConfig(${JSON.stringify(box.files.webhooks)});
+const integration = config.integrations.find((item) => item.id === "alertmanager-orders");
+try {
+  const result = await applyConfirmedAlert({ clusterConfig: ${JSON.stringify(CLUSTERS)}, stateFile: ${JSON.stringify(state)}, outbox: ${JSON.stringify(box.files.outbox)}, now: () => new Date() },
+    integration, { kind: "resolved", occurrenceId: ${JSON.stringify(AM_ID)}, lookupId: "amfingerprint01", noticeId: "x", labels: { service: "orders" }, alertname: "", claim: "", serviceId: "" });
+  console.log(result.action);
+} catch (error) {
+  console.log(error.message);
+}
+`);
+  const review = JSON.stringify({ version: 1, notifications: [{ preview: "alpha" }] });
+  await writeFile(lock, review);
+  for (const [index, state] of [store, link].entries()) {
+    const other = await resolve(`other${index}`, state);
+    assert.equal(await other.done, 0);
+    assert.match(other.text, /webhooks\.json\.lock is where a lock belongs, but it is not a lock\. It was left as it is\./);
+    assert.equal(await readFile(lock, "utf8"), review);
+  }
+  await unlink(lock);
+  // A store may have that name, as in 0.4.0. It keeps its rows.
+  const odd = { ...box, files: { ...box.files, state: lock } };
+  assert.equal((await webhook(odd, "alertmanager", resolvedAt(NINE))).action, "recorded");
+  const rows = await readFile(lock, "utf8");
+  const last = await resolve("last", store);
+  assert.equal(await last.done, 0);
+  assert.match(last.text, /is not a lock/);
+  assert.equal(await readFile(lock, "utf8"), rows);
+  assert.equal((await webhook(odd, "alertmanager", resolvedAt(NINE))).action, "duplicate");
+});
+
+test("round 5: of two listeners with swapped files one starts and the other one is refused", { timeout: 60_000 }, async (t) => {
+  const first = await world(t);
+  const second = await world(t);
+  second.files.cursors = first.files.review;
+  second.files.review = first.files.cursors;
+  const locks = (await Promise.all([first.files.cursors, first.files.review].map(async (file) => path.join(await fsp.realpath(first.dir), path.relative(first.dir, file))))).sort().map((file) => `${file}.listener.lock`);
+  const names = async () => (await readdir(path.dirname(locks[0]))).filter((name) => name.endsWith(".listener.lock"));
+  // Both need this one first. While they wait for it, neither has the other one.
+  const held = await acquireFileLock(locks[0]);
+  const runs = [first.start({ listenerWaitMs: 3_000 }), second.start({ listenerWaitMs: 3_000 })];
+  await new Promise((resolve) => setTimeout(resolve, 700));
+  assert.deepEqual(await names(), [path.basename(locks[0])]);
+  await held.release();
+  await until(() => runs.some((run) => run.out.includes("Connected to Slack.")), () => runs.map((run) => run.out).join());
+  const results = await Promise.all(runs.map((run) => Promise.race([run.done.then(() => "ended", (error) => error.message), new Promise((resolve) => setTimeout(resolve, 5_000, "runs"))])));
+  assert.equal(results.filter((result) => result === "runs").length, 1, results.join());
+  assert.equal(results.filter((result) => /already running with this (?:cursor|review) file/.test(result)).length, 1, results.join());
 });

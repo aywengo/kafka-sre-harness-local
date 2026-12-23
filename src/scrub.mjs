@@ -111,9 +111,12 @@ const ALWAYS_040 = [
 ];
 const FREE_TEXT_040 = [[AUTH_HEADER], [BEARER], [SECRET_PAIR]];
 
-// Token shapes that stand by themselves.
+// Token shapes that stand by themselves. An address ends at a quote here: it closes
+// the value the address is in.
+const ADDRESS_USERINFO = /(:\/\/)[^\s/@:"']{1,64}:[^\s/@"']{1,128}@/g;
+const ADDRESS_WEBHOOK = /https?:\/\/[^\s"']{0,200}?(?:hooks\.slack\.com|webhook\.office\.com|outlook\.office\.com\/webhook)[^\s"']*/gi;
 const ALWAYS = [
-  [PEM], [PEM_OPEN], [WEBHOOK], [URL_USERINFO, 1], [SLACK_TOKEN], [SLACK_SOCKET], [GRAFANA_TOKEN],
+  [PEM], [PEM_OPEN], [ADDRESS_WEBHOOK], [ADDRESS_USERINFO, 1], [SLACK_TOKEN], [SLACK_SOCKET], [GRAFANA_TOKEN],
   [GITHUB_TOKEN], [GITHUB_PAT], [AWS_ACCESS_KEY_ID], [API_KEY_PREFIX],
 ];
 
@@ -147,6 +150,8 @@ function seeker(text, source) {
 //   unquoted  what ends a value without quotes
 //   scheme    a word before such a value, as in "Bearer VALUE"
 //   inside    leave the quotes, and mark what is between them
+// A mark comes with the place of the whole value, quotes included, and with whether
+// the value is closed: it has both quotes, and the first one can only open it.
 function markValues(text, names, mark, { unquoted, scheme, inside = false }) {
   const opener = /(\\{0,8})(["'])/y;
   const stop = seeker(text, unquoted);
@@ -175,7 +180,7 @@ function markValues(text, names, mark, { unquoted, scheme, inside = false }) {
         from += scheme.exec(text)?.[0].length ?? 0;
       }
       const end = stop(from)?.index ?? text.length;
-      if (end > from) mark(start, end);
+      if (end > from) mark(start, end, start, end);
       continue;
     }
     // The quote that closes a value has no more backslashes than the one that opened
@@ -186,10 +191,13 @@ function markValues(text, names, mark, { unquoted, scheme, inside = false }) {
     if (!closers.has(key)) closers.set(key, seeker(text, `(?<!\\\\)(?:\\\\{0,${slashes.length}}|\\\\{${slashes.length}}(?:\\\\{${2 * (slashes.length + 1)}})+)${quote}|\\n`));
     const inner = start + open[0].length;
     const close = closers.get(key)(inner);
-    if (close && close[0] !== "\n") mark(inside ? inner : start, inside ? close.index : close.index + close[0].length);
-    else if (!closesString(inner - 1, quote)) {
+    const opens = !closesString(inner - 1, quote);
+    if (close && close[0] !== "\n") {
+      const after = close.index + close[0].length;
+      mark(inside ? inner : start, inside ? close.index : after, start, after, opens);
+    } else if (opens) {
       const end = lineEnd(inner)?.index ?? text.length;
-      if (end > inner) mark(inside ? inner : start, end);
+      if (end > inner) mark(inside ? inner : start, end, start, end);
     }
   }
 }
@@ -241,8 +249,9 @@ function markAs040(text, stages, mark) {
 
 function hideOnce(text, free) {
   const marks = [];
-  const mark = (from, to) => { if (to > from) marks.push([from, to]); };
-  markAs040(text, free ? [...ALWAYS_040, ...FREE_TEXT_040] : ALWAYS_040, mark);
+  const found = [];
+  const mark = (from, to, start = from, end = to, closed = false) => found.push({ from, to, start, end, closed });
+  markAs040(text, free ? [...ALWAYS_040, ...FREE_TEXT_040] : ALWAYS_040, (from, to) => marks.push([from, to]));
   for (const [pattern, tail = 0] of free ? [...ALWAYS, [BEARER]] : ALWAYS) {
     for (const match of text.matchAll(pattern)) mark(match.index + (match[1]?.length ?? 0), match.index + match[0].length - tail);
   }
@@ -259,13 +268,31 @@ function hideOnce(text, free) {
     }
   }
   const flagValues = new Set();
-  markValues(text, FLAG_NAME, (from, to) => {
+  const authValues = new Set();
+  // 0.4.0 reads a flag value without quotes up to the next space, and that is marked
+  // above. A flag that it did not see ends at a quote too: the string ends there.
+  markValues(text, FLAG_NAME, (from, ...rest) => {
     flagValues.add(from);
-    mark(from, to);
-  }, { unquoted: "\\s" });
+    mark(from, ...rest);
+  }, { unquoted: "\\\\{0,8}[\"']|\\s" });
   if (free) {
     markValues(text, PAIR_NAME, mark, { unquoted: "[\\s\"',;)}\\]]" });
-    markValues(text, AUTH_NAME, mark, { unquoted: "[\\s\"',;]", scheme: /(?:bearer|basic)\s+/iy, inside: true });
+    markValues(text, AUTH_NAME, (from, to, start, ...rest) => {
+      authValues.add(from).add(start);
+      mark(from, to, start, ...rest);
+    }, { unquoted: "[\\s\"',;]", scheme: /(?:bearer|basic)\s+/iy, inside: true });
+  }
+  // What starts inside a closed value ends with it. Otherwise a flag or a link in the
+  // value would take the fields after it. What 0.4.0 hides stays hidden.
+  found.sort((a, b) => a.start - b.start || b.closed - a.closed);
+  let value = { to: 0, end: 0 };
+  const quoted = new Map();
+  for (const next of found) {
+    const inside = next.start < value.end;
+    const to = inside ? Math.min(next.to, value.to) : next.to;
+    if (to > next.from) marks.push([next.from, to]);
+    if (!inside && next.closed) value = next;
+    if (!inside && next.start < next.from && next.end > next.to) quoted.set(next.from, next);
   }
   if (marks.length === 0) return text;
   marks.sort((a, b) => a[0] - b[0]);
@@ -277,10 +304,15 @@ function hideOnce(text, free) {
       if (next[1] > to) to = next[1];
       continue;
     }
+    const ends = flagValues.has(from) ? /\s/ : authValues.has(from) ? /[\s"',;]/ : null;
+    // A value that leaves its quotes has lost the second one to another rule. The first
+    // one goes as well, or the next round would take it for a quote that is not closed.
+    if (to > quoted.get(from)?.to) from = Math.max(read, quoted.get(from).start);
     out.push(text.slice(read, from), REDACTED);
-    // The value of a flag without quotes ends at a space. The quotes are hidden now,
-    // so a space ends it here. Without one, the next scrub would take what follows.
-    if (flagValues.has(from) && to < text.length && !/\s/.test(text[to])) out.push(" ");
+    // The value of a flag without quotes ends at a space, and one of an authorization
+    // name at a space or a quote. The quotes are hidden now, so a space ends it here.
+    // Without one, the next scrub would take what follows.
+    if (ends && to < text.length && !ends.test(text[to])) out.push(" ");
     read = to;
     [from, to] = next;
   }

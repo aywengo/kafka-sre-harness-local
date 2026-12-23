@@ -700,10 +700,18 @@ export function formatReview(cursors, review) {
   return `${lines.join("\n")}\n`;
 }
 
+// Names that the harness gives to its own files: locks, claims, temporary files and
+// reports. It creates, replaces and removes those without asking.
+const OWN_NAME = /\.lock(?:\.takeover-[^/\\]*)?$|\.tmp$|\.claim$|^[0-9a-f]{20}\.md$/i;
+
 // The three files under the names behind every symbolic link, also before they exist.
 async function resolveFiles(files) {
   const out = {};
   for (const [name, file] of Object.entries(files)) out[name] = await canonicalPath(file);
+  // The occurrence store may have any name, as before chat intake.
+  for (const name of ["cursors", "review"]) {
+    if (OWN_NAME.test(path.basename(out[name]))) throw new Error(`--${name} cannot be ${files[name]}: the harness gives names like ${path.basename(out[name])} to its own locks, temporary files and reports. Choose another name.`);
+  }
   if (new Set(Object.values(out)).size !== 3) throw new Error("--state, --cursors and --review must be three different files.");
   return out;
 }
@@ -711,11 +719,12 @@ async function resolveFiles(files) {
 // One listener owns its cursor file and its review file until it stops: it keeps
 // both in memory and writes them whole, so a second writer would drop rows. Both
 // locks have one form of name, so one file cannot be the cursor file of one listener
-// and the review file of another.
+// and the review file of another. They are taken in the order of their names, so two
+// listeners that swap their files do not each hold what the other one waits for.
 async function ownFiles(files, given, timeoutMs) {
   const locks = [];
   try {
-    for (const [name, what] of [["cursors", "cursor"], ["review", "review"]]) {
+    for (const [name, what] of [["cursors", "cursor"], ["review", "review"]].sort(([a], [b]) => (files[a] < files[b] ? -1 : 1))) {
       try {
         locks.push(await acquireFileLock(`${files[name]}.listener.lock`, { timeoutMs }));
       } catch (error) {

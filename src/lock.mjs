@@ -117,10 +117,11 @@ export async function withLoopLock(file, owner, fn, options = {}) {
 //   timeoutMs and has written nothing.
 // - A holder whose process is gone is replaced at once. So is one whose process id
 //   belongs to another process now, which the start time in the file tells. When
-//   the process id says nothing (another host, a file nobody can read), the file
+//   the process id says nothing (another host, a record that was cut off), the file
 //   has to stay untouched for staleMs of the waiter's own waiting. A holder
 //   touches it every second.
 // - Only one waiter removes a dead holder's file. See removeDead.
+// - A file that holds something else is never removed. See lockRecord.
 // - A holder that finds another token in the file has lost the lock: it stops
 //   touching the file, and `lost` fires.
 // - Release removes the file only when the token in it is still ours.
@@ -130,6 +131,14 @@ export class FileLockTimeoutError extends Error {
     super(`The state file is locked by another process${Number.isInteger(pid) ? ` (pid ${pid})` : ""}.`);
     this.name = "FileLockTimeoutError";
     this.pid = pid;
+  }
+}
+
+// The name of a lock file is taken by a file that is not a lock.
+export class NotALockError extends Error {
+  constructor(file) {
+    super(`The file ${file} is where a lock belongs, but it is not a lock. It was left as it is. Move it, or give it another name.`);
+    this.name = "NotALockError";
   }
 }
 
@@ -181,17 +190,35 @@ async function createLinked(file, body, token) {
   }
 }
 
+// What a lock file says, or null when a process died while it wrote one: the file is
+// empty, or a record that was cut off. Anything else can be somebody's data, such as a
+// state file whose path looks like the name of a lock, and nobody may remove it.
+const RECORD_START = '{"pid":';
+function lockRecord(file, text) {
+  try {
+    const value = JSON.parse(text);
+    if (Number.isInteger(value?.pid) && typeof value.token === "string" && value.token) return value;
+  } catch {
+    if (/^[\s\0]*$/.test(text) || text.startsWith(RECORD_START) || RECORD_START.startsWith(text)) return null;
+  }
+  throw new NotALockError(file);
+}
+
 // Who holds a lock file, or null when there is none. The key names this one
 // holding: a token is never used twice, and a file without one goes by its inode.
 async function inspect(file) {
   let info;
+  let text;
   try {
     info = await stat(file);
-  } catch {
-    return null;
+    text = await readFile(file, "utf8");
+  } catch (error) {
+    if (error?.code === "ENOENT") return null;
+    // What cannot be read cannot be told from data either.
+    throw new NotALockError(file);
   }
-  const holder = await readHolder(file);
-  const token = typeof holder?.token === "string" ? holder.token : "";
+  const holder = lockRecord(file, text);
+  const token = holder?.token ?? "";
   return { pid: holder?.pid, host: holder?.host, started: holder?.started, touched: info.mtimeMs, key: token || `${info.ino}:${info.mtimeMs}` };
 }
 
