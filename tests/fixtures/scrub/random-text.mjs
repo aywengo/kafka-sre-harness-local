@@ -121,7 +121,8 @@ export function reasonsToHide(text, { free = true } = {}) {
       const before = text.slice(line, inner - 1).split(open[2]).length - 1;
       // The string can also begin at the last quote before the name.
       const begins = new RegExp(`(?:^|[\\s,;:=&()[\\]{}<>])\\\\*${open[2]}[^\\s${open[2]}][^${open[2]}]*$`).test(text.slice(line, inner - 1).replace(/\\+$/, ""));
-      const mayClose = (before % 2 === 1 || begins) && /^(?:$|[\s,;)}\]&|<>]|\/>)/.test(text.slice(inner, inner + 2));
+      const next = text.slice(inner, inner + 2);
+      const mayClose = (before % 2 === 1 && /^(?:$|[\s,;)}\]])/.test(next)) || (begins && /^(?:$|[\s,;)}\]&|<>]|\/>)/.test(next));
       if (end >= 0) values.push([start, end, "value of a secret name", !mayClose]);
       else values.push([start, lineEnd(inner), "a quote that is not closed on the line", false, mayClose && { line, quote: open[2], at: inner - 1 }]);
     }

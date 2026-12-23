@@ -3158,7 +3158,7 @@ test("round 5, B2: a file that is not a lock is never removed as an old one", as
   const dir = await mkdtemp(path.join(tmpdir(), "kafka-sre-lock-"));
   const file = path.join(dir, "state.lock");
   const quick = { timeoutMs: 5_000, staleMs: 50 };
-  for (const data of ['{"version":1,"notifications":[{"preview":"alpha"}]}', '{"version":1,"notif', "[]", "null", "a note", '{"pid":12}', '{"pid":123,"msg":"one"}\n{"pid":123,"msg":"two"}\n', '{"pid":4,"host":"x","token":"abc","notifications":[]}',
+  for (const data of ['{"version":1,"notifications":[{"preview":"alpha"}]}', '{"version":1,"notif', "[]", "null", "a note", '{"pid":12}', '{"pid":123,"msg":"one"}\n{"pid":123,"msg":"two"}\n', '{"pid":4,"host":"x","token":"abc","notifications":[]}', '{"pid":4,"host":"x","token":"abc","at":{"rows":[1]}}',
     `${JSON.stringify({ pid: 2 ** 30, host: hostname(), started: "", token: "abc", at: "" })}\nmy notes`, JSON.stringify({ pid: 2 ** 30, host: hostname(), token: "" })]) {
     await writeFile(file, data);
     await assert.rejects(acquireFileLock(file, quick), (error) => error instanceof NotALockError && error.message.includes(file) && /left as it is/.test(error.message), data);

@@ -116,6 +116,9 @@ test("round 5: a quote before a tag end or a separator can close its string, so 
   assert.equal(scrubText('<ds url="jdbc:h;password="/><ds token="BOUNDARY CC"/> pod=p'), '<ds url="jdbc:h;password=[redacted]/> pod=p');
   assert.equal(scrubText('url="demo;password="&token="BOUNDARY CC" on p'), 'url="demo;password=[redacted] on p');
   assert.equal(scrubText("can't read --token '/run/x --password BOUNDARY' on p"), "can't read --token [redacted] on p");
+  // The apostrophe in "can't" begins no string, so this value is closed.
+  assert.equal(scrubText(`can't password='<a --token "BOUNDARY' pod=p st=q`), "can't password=[redacted] pod=p st=q");
+  assert.equal(scrubText("can't log in with password='&BB BOUNDARY"), "can't log in with password=[redacted]");
   // 0.4.0 hides the quote after abc. The next string is still a string.
   assert.equal(scrubText('-H "x --token abc" "secret=" pod=p'), '-H "x --token [redacted] "secret=" pod=p');
   assert.equal(scrubText('"a" password=")x BOUNDARY'), '"a" password=[redacted]');

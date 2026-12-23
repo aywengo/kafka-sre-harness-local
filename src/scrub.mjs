@@ -164,8 +164,10 @@ function markValues(text, names, mark, { unquoted, scheme, inside = false, closi
   // url="demo;password=" next: its line has an open quote, and nothing follows it.
   // A hidden value can take a quote with it, so the count alone would change from one
   // round to the next. The quote before this one also tells, when it stands where a
-  // string begins.
+  // string begins. Before & | < > and /> only that counts: a value can start with them,
+  // and the odd quote can be the one in "can't".
   let begins = false;
+  let byCount = false;
   const closesString = (at, quote) => {
     for (; counted.at < at; counted.at += 1) {
       const char = text[counted.at];
@@ -180,7 +182,8 @@ function markValues(text, names, mark, { unquoted, scheme, inside = false, closi
     const before = last[quote];
     begins = before >= 0 && /\S/.test(text[before + 1])
       && /(?:^|[\s,;:=&()[\]{}<>])\\{0,8}$/.test(text.slice(Math.max(0, before - 9), before));
-    return (counted[quote] % 2 === 1 || begins) && (at + 1 >= text.length || /^(?:[\s,;)}\]&|<>]|\/>)/.test(text.slice(at + 1, at + 3)));
+    byCount = at + 1 >= text.length || /[\s,;)}\]]/.test(text[at + 1]);
+    return (byCount && counted[quote] % 2 === 1) || (begins && (byCount || /^(?:[&|<>]|\/>)/.test(text.slice(at + 1, at + 3))));
   };
   for (const name of text.matchAll(names)) {
     const start = name.index + name[0].length;
@@ -212,7 +215,7 @@ function markValues(text, names, mark, { unquoted, scheme, inside = false, closi
     } else if (opens) {
       const end = lineEnd(inner)?.index ?? text.length;
       if (end > inner) mark(inside ? inner : start, end, start, end);
-    } else closing.push({ quote, began: last[quote], begins, from: start, to: inner });
+    } else closing.push({ quote, began: last[quote], begins, byCount, from: start, to: inner });
   }
 }
 
@@ -276,7 +279,7 @@ function hideOrphans(text, marks, closing) {
     return place < hiddenTo;
   };
   closing.sort((a, b) => a.from - b.from);
-  for (const { quote, began, begins, from, to } of closing) {
+  for (const { quote, began, begins, byCount, from, to } of closing) {
     for (; at < from; at += 1) {
       if (hidden(at)) continue;
       const char = text[at];
@@ -286,7 +289,7 @@ function hideOrphans(text, marks, closing) {
         last[char] = at;
       }
     }
-    if (hidden(from) || seen[quote] % 2 === 1 || (begins && last[quote] === began)) continue;
+    if (hidden(from) || (byCount && seen[quote] % 2 === 1) || (begins && last[quote] === began)) continue;
     extra.push([from, to]);
     hiddenTo = to;
   }

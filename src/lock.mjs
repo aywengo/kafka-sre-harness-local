@@ -197,8 +197,8 @@ const RECORD = { pid: 0, host: "", started: "", token: "", at: "" };
 function lockRecord(file, text) {
   try {
     const value = JSON.parse(text);
-    if (Number.isInteger(value?.pid) && typeof value.host === "string" && typeof value.token === "string" && value.token
-      && Object.keys(value).every((name) => Object.hasOwn(RECORD, name))) return value;
+    if (Number.isInteger(value?.pid) && typeof value.host === "string" && value.token
+      && Object.keys(value).every((name) => Object.hasOwn(RECORD, name) && typeof value[name] === typeof RECORD[name])) return value;
   } catch {
     // A cut-off record is the start of a whole one, once its values are left out.
     const start = text.replace(/\0+$/, "").replace(/^\{"pid":\d+/, '{"pid":0').replace(/("(?:host|started|token|at)":")[^"\n]+/g, "$1");
