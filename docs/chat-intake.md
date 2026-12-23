@@ -191,6 +191,14 @@ A lock that belongs to a live process on this machine is never taken over, howev
 
 Containers that share the state folder but not their process ids are not protected. One of them sees the process of the other as dead and takes its lock. Run `webhooks serve` and `chat-intake listen` in one process id namespace. On Windows the start time of a process is not known, so a lock left by a dead process stays when its process id is in use again.
 
+A process that needs more than one lock takes them in this order:
+
+1. The listener lock, `.state/chat-intake.json.listener.lock`. A listener keeps it until it stops.
+2. The lock for one alert, `.state/webhooks.json.<20 hex characters>.lock`. The receiver and the listener keep it during a triage.
+3. The state lock of `runbooks execute`, `.state/runbook-executor.json.lock`.
+4. The loop lock, `.state/loop.lock`. The receiver and the listener never take 3 or 4, and `runbooks execute` never takes 1 or 2.
+5. The store lock, `.state/webhooks.json.lock`. It always comes last. Whoever holds it takes no other lock, reads no cluster and sends no request.
+
 If a lock never goes away, remove it by hand:
 
 1. Stop `webhooks serve`, `chat-intake listen` and any other process that uses these state files, also in containers.
@@ -260,7 +268,7 @@ The start time rule for Alertmanager and Grafana has three parts:
 
 - A webhook goes to the row that recorded its start, or to the row whose id has its digits, unless another webhook start is recorded there. An occurrence that chat intake stored from a message without digits below the millisecond (`...123000000Z`) accepts one webhook start with other digits, while it is the only one in its millisecond. The start is recorded beside it.
 - Any other webhook start gets its own row, status, report and triage. When chat intake has touched an occurrence in that millisecond, all rows there become `conflicting`, because nobody can say which start the chat message was about. This happens before the triage of the second start reads the cluster, and it is not undone.
-- A conflicting occurrence authorizes nothing. `runbooks preview`, `replay` and `execute` refuse it, also with an approval from before the conflict, and `execute` checks again right before it starts a step. Handle both by hand. `webhooks lookup` prints the conflict.
+- A conflicting occurrence authorizes nothing. `runbooks preview`, `replay` and `execute` refuse it, also with an approval from before the conflict, and `execute` checks again right before it starts a step. That last check and the claim of the step happen under one hold of the store lock. A conflict that was stored first stops the step, and the approval is not used up. One that comes after the claim stops the steps after it. Handle both by hand. `webhooks lookup` prints the conflict.
 - The incident id of a stored occurrence never changes. A second start with the same digits as the id of a chat occurrence that another webhook claimed gets an incident id that ends in `:second-start`, and a report of its own.
 - Occurrences stored by 0.4.0, and webhook starts in a millisecond that chat intake never touched, do not conflict and behave as before.
 
@@ -268,6 +276,7 @@ The start time rule for Alertmanager and Grafana has three parts:
 
 - A message joins the only occurrence of its millisecond when its digits are those of the id or of the recorded webhook start, or when it has none below the millisecond.
 - With other digits, with several occurrences there, or with a conflicting one, the message is unverified (`ambiguous-occurrence`), and no cluster is read. This also holds for a second chat message.
+- When the provider does not list the alert, the store is read again after its answer, so a start that was stored in the meantime counts.
 - If another start was stored while the message was being triaged, the message is unverified (`ambiguous-after-triage`). The report stays in `outbox/webhooks/` and belongs to no occurrence.
 
 Microsoft Teams is not supported yet. The core in `src/chat-intake.mjs` holds nothing about Slack messages, so an adapter that polls can use it.

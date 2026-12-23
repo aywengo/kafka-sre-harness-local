@@ -74,10 +74,15 @@ function headerValue(headers, name) {
   return "";
 }
 
+// Outside text as one line without secrets and links. The scrubber comes first: a
+// link that is taken out can hold the closing quote of a value, and the rest of
+// that value would stay. A value that is a link can end in the middle of the link
+// for the scrubber, so when there are links the rest of that word goes as well.
 export function oneLine(value, max = 240) {
   if (typeof value !== "string") return "";
-  const withoutLinks = value.replace(/https?:\/\/\S+/gi, "[link removed]");
-  return scrubText(withoutLinks).replace(/\s+/g, " ").trim().slice(0, max);
+  let text = scrubText(value);
+  if (/https?:\/\//i.test(value)) text = text.replace(/https?:\/\/\S+|\[redacted\]\S+/gi, (word) => (word.startsWith("[") ? "[redacted]" : "[link removed]"));
+  return text.replace(/\s+/g, " ").trim().slice(0, max);
 }
 
 export function allowedLabelKeys(integration) {
@@ -425,11 +430,18 @@ async function writeState(file, state) {
   }
 }
 
+// The lock of the store. While it is held no row changes, so what was read under it
+// is still true. It comes last: whoever holds it takes no other lock, reads no
+// cluster and sends no request. docs/chat-intake.md has the order of all locks.
+export function withOccurrenceLock(stateFile, fn, options) {
+  return withStateLock(`${stateFile}.lock`, fn, options);
+}
+
 // The one way a row changes. The lock is held for a read, a merge and a rename,
 // never while a cluster is read, so the webhook receiver and the chat listener
 // cannot drop each other's rows.
 async function updateState(file, change) {
-  return withStateLock(`${file}.lock`, async (lock) => {
+  return withOccurrenceLock(file, async (lock) => {
     const state = await readState(file);
     const result = await change(state);
     if (!await lock.held()) throw new Error("The webhook state lock was lost.");
@@ -1188,6 +1200,7 @@ export function formatLookup(source, id, occurrences) {
   for (const item of occurrences) {
     lines.push([
       `- occurrence ${item.occurrenceId}`,
+      ...(item.webhookOccurrenceId && item.webhookOccurrenceId !== item.occurrenceId ? [`  webhook start: ${String(item.webhookOccurrenceId).slice(id.length + 1)}`] : []),
       `  incident: ${item.incidentId || "(none)"}`,
       `  cluster ${item.cluster} namespace ${item.namespace}`,
       `  provider status: ${item.providerStatus}`,

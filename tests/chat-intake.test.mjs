@@ -5,7 +5,8 @@ import assert from "node:assert/strict";
 import { execFile, spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
-import { access, mkdir, mkdtemp, readFile, readdir, unlink, writeFile } from "node:fs/promises";
+import fsp, { access, mkdir, mkdtemp, readFile, readdir, unlink, writeFile } from "node:fs/promises";
+import { syncBuiltinESMExports } from "node:module";
 import { hostname, tmpdir } from "node:os";
 import path from "node:path";
 import test from "node:test";
@@ -1798,6 +1799,11 @@ async function approvedStep(t, box, line) {
   };
   const live = { state: path.join(box.dir, "executor.json"), lock: path.join(box.dir, "loop.lock"), outbox: path.join(box.dir, "live") };
   const step = { calls: [], loads: 0, onLoad: async () => {} };
+  // The approvals that a run has used up.
+  step.spent = async () => {
+    const { incidents } = JSON.parse(await readFile(live.state, "utf8").catch(() => '{"incidents":{}}'));
+    return Object.values(incidents).flatMap((item) => Object.keys(item.approvals ?? {}));
+  };
   step.run = async (mode, item = row) => {
     let out = "";
     step.loads = 0;
@@ -1811,6 +1817,7 @@ async function approvedStep(t, box, line) {
       },
       execImpl: async (command, args) => {
         step.calls.push([command, ...args]);
+        step.onCall?.();
         return { stdout: "{}", stderr: "" };
       },
     });
@@ -2344,21 +2351,19 @@ test("conflict 5: an approval for the chat row is refused once a second start ar
 });
 
 test("conflict 5: a second start that arrives after the approval was accepted stops the step before it runs", { timeout: 60_000 }, async (t) => {
-  // The config is read at the start, then under the state lock, then again after
-  // the verifier and the loop lock, just before the claim.
-  for (const moment of [2, 3]) {
-    const box = await world(t);
-    const step = await approvedStep(t, box, await fixture("grafana-line"));
-    step.onLoad = async (count) => {
-      if (count === moment) await webhook(box, "grafana", startAt(OTHER_NINE));
-    };
-    const out = await step.run("execute");
-    assert.equal(step.loads, moment);
-    assert.match(out, /inspect-consumer-lag conflicting-occurrence\n.*by hand/);
-    assert.match(out, /Executed: 0/);
-    assert.equal(step.calls.length, 0);
-    await assertConflict(box);
-  }
+  // The config is read at the start, then under the state lock. The third read is
+  // under the store lock as well, where no webhook can write.
+  const box = await world(t);
+  const step = await approvedStep(t, box, await fixture("grafana-line"));
+  step.onLoad = async (count) => {
+    if (count === 2) await webhook(box, "grafana", startAt(OTHER_NINE));
+  };
+  const out = await step.run("execute");
+  assert.equal(step.loads, 2);
+  assert.match(out, /inspect-consumer-lag conflicting-occurrence\n.*by hand/);
+  assert.match(out, /Executed: 0/);
+  assert.equal(step.calls.length, 0);
+  await assertConflict(box);
 });
 
 test("conflict 5: the chat row stops authorizing before the triage of the second start reads the cluster", async (t) => {
@@ -2567,4 +2572,258 @@ test("conflict 7: a namespace called second-start is an ordinary namespace", asy
   const [row] = await box.stored();
   assert.deepEqual([row.namespace, row.incidentId], ["second-start", `alertmanager:${AM_ID}`]);
   assert.notEqual(await trustedOccurrence(box.files.state, row.incidentId), null);
+});
+
+// ---- third review of pull request 115 ------------------------------------------------
+
+const lockThere = (box) => {
+  try {
+    readFileSync(`${box.files.state}.lock`);
+    return true;
+  } catch {
+    return false;
+  }
+};
+
+// Hold the first matching file call of this process until release().
+function holdCall(t, name, wanted) {
+  const real = fsp[name];
+  const held = { release: () => {} };
+  const gate = new Promise((resolve) => { held.release = resolve; });
+  let used = false;
+  held.arrived = new Promise((resolve) => {
+    fsp[name] = async (...args) => {
+      if (!used && wanted(...args)) {
+        used = true;
+        resolve(true);
+        await gate;
+      }
+      return real(...args);
+    };
+  });
+  syncBuiltinESMExports();
+  held.restore = () => {
+    held.release();
+    fsp[name] = real;
+    syncBuiltinESMExports();
+  };
+  t.after(held.restore);
+  return held;
+}
+
+test("conflict 5: no conflict can be stored between the last check and the claim of a step", { timeout: 60_000 }, async (t) => {
+  for (const change of [resolvedAt(OTHER_NINE), startAt(OTHER_NINE)]) {
+    const box = await world(t);
+    const step = await approvedStep(t, box, await fixture("grafana-line"));
+    const claim = holdCall(t, "open", (file) => String(file).endsWith(".claim"));
+    const report = step.run("execute");
+    assert.equal(await Promise.race([claim.arrived, report]), true);
+    const second = webhook(box, "grafana", change);
+    await Promise.race([second, new Promise((resolve) => setTimeout(resolve, 1_000))]);
+    const first = (await box.stored()).some((row) => row.conflicting);
+    claim.release();
+    const out = await report;
+    await second;
+    claim.restore();
+    assert.equal(first && step.calls.length > 0, false, "a conflict was stored before the claim, and the step ran");
+    assert.equal(first, false);
+    // The claim came first, so this step runs. The conflict stops every later one.
+    assert.match(out, /Executed: 1/);
+    assert.equal(step.calls.length, 1);
+    await assertConflict(box);
+    await assert.rejects(step.run("execute"), /conflicting and was refused/);
+  }
+});
+
+test("conflict 5: a conflict or a config change that comes before the store lock stops the step and spends no approval", { timeout: 60_000 }, async (t) => {
+  for (const change of ["resolved start", "firing start", "resolution", "execution off"]) {
+    const box = await world(t);
+    const step = await approvedStep(t, box, await fixture("grafana-line"));
+    const lock = holdCall(t, "link", (from, to) => to === `${box.files.state}.lock`);
+    const report = step.run("execute");
+    assert.equal(await Promise.race([lock.arrived, report]), true, "execute takes the store lock");
+    if (change === "resolved start") await webhook(box, "grafana", resolvedAt(OTHER_NINE));
+    if (change === "firing start") await webhook(box, "grafana", startAt(OTHER_NINE));
+    if (change === "resolution") await webhook(box, "grafana", resolvedAt(NINE));
+    if (change === "execution off") await writeFile(path.join(box.dir, "execution.json"), JSON.stringify({ environments: { demo: { enabled: false } } }));
+    if (change.endsWith("start")) await assertConflict(box);
+    lock.release();
+    const out = await report;
+    lock.restore();
+    assert.match(out, /Executed: 0/, change);
+    if (change.endsWith("start")) assert.match(out, /inspect-consumer-lag conflicting-occurrence\n.*by hand/, change);
+    if (change === "resolution") assert.match(out, /inspect-consumer-lag resolved/);
+    assert.equal(step.calls.length, 0, change);
+    assert.deepEqual(await step.spent(), [], change);
+    assert.deepEqual((await readdir(box.dir)).filter((name) => name.endsWith(".claim") || name.endsWith(".lock")), [], change);
+  }
+});
+
+test("conflict 5: a store lock that is not free stops the step, and the approval works later", { timeout: 60_000 }, async (t) => {
+  const box = await world(t);
+  const step = await approvedStep(t, box, await fixture("grafana-line"));
+  const lock = await acquireFileLock(`${box.files.state}.lock`);
+  const out = await step.run("execute");
+  await lock.release();
+  assert.match(out, /inspect-consumer-lag occurrence-store-busy/);
+  assert.match(out, /Executed: 0/);
+  assert.equal(step.calls.length, 0);
+  assert.deepEqual(await step.spent(), []);
+  // The lock is free again before the step runs.
+  const seen = [];
+  step.onCall = () => seen.push(lockThere(box));
+  assert.match(await step.run("execute"), /Executed: 1/);
+  assert.deepEqual(seen, [false]);
+});
+
+test("round 3, B2: a value that ends in a link is scrubbed whole in the Markdown of both ways in", { timeout: 60_000 }, async (t) => {
+  const long = `https://a.example/${"a".repeat(500)}TAIL`;
+  const secret = [
+    'password="foo BOUNDARY https://a.example/x"',
+    "--client-key 'foo BOUNDARY https://a.example/x'",
+    "password=https://a.example/x,BOUNDARY",
+    "token: https://a.example/x;y=BOUNDARY)",
+    'password=https://a.example/x"BOUNDARY',
+    'password="foo BOUNDARY https://a.example/x"BOUNDARY',
+    `password="foo BOUNDARY ${long.slice(0, 150)}"`,
+  ];
+  const put = {
+    alertmanager: (value) => [(raw) => { raw.alerts[0].annotations.summary = value; }, (box) => { box.providers.alertmanager[0].annotations.summary = value; }],
+    grafana: (value) => [(raw) => { raw.alerts[0].labels.alertname = value; }, (box) => { box.providers.grafana[0].labels.alertname = value; }],
+    pagerduty: (value) => [(raw) => { raw.event.data.title = value; }, (box) => { box.providers.incidents.get("QDEMO123").title = value; }],
+  };
+  const lines = { alertmanager: "alertmanager-line", grafana: "grafana-line", pagerduty: "pagerduty-triggered" };
+  const failed = [];
+  for (const provider of Object.keys(put)) {
+    // A label over 256 characters is dropped, so Grafana gets a shorter link.
+    const link = `Lag see ${provider === "grafana" ? long.slice(0, 200) : long} end`;
+    for (const value of [...secret.map((item) => `Lag ${item}`), link]) {
+      const [inWebhook, inProvider] = put[provider](value);
+      const received = await world(t);
+      assert.equal((await webhook(received, provider, inWebhook)).action, "investigated");
+      const chat = await world(t);
+      inProvider(chat);
+      const run = await chat.connected();
+      await chat.post(run, lines[provider]);
+      await run.end();
+      for (const [name, box] of [["webhook", received], ["chat", chat]]) {
+        const label = `${name} ${provider} ${value.slice(0, 60)}`;
+        const names = await box.reports();
+        assert.equal(names.length, 1, label);
+        const markdown = await readFile(path.join(box.files.outbox, "webhooks", names[0]), "utf8");
+        assert.match(markdown, /Lag (?:password|--client-key|token|see)/, label);
+        for (const banned of ["BOUNDARY", "a.example", "TAIL", "aaaa"]) if (markdown.includes(banned)) failed.push(`${label}: ${banned}`);
+        if (value === link) assert.match(markdown, /Lag see \[link removed\] end/, label);
+      }
+    }
+  }
+  assert.deepEqual(failed, []);
+});
+
+test("round 3, B2: one line of outside text keeps what is not a secret, in linear time", () => {
+  assert.equal(oneLine('Lag password="foo BAR https://a.example/x" on orders'), "Lag password=[redacted] on orders");
+  assert.equal(oneLine("see https://a.example/x?token=abc,def&y=1 and http://b.example now"), "see [link removed] and [link removed] now");
+  assert.equal(oneLine('{"password":"https://a.example/x","name":"orders"}'), '{"password":[redacted]');
+  assert.equal(oneLine('{"password":"abc","name":"orders"}'), '{"password":[redacted],"name":"orders"}');
+  assert.equal(oneLine("https://user:pw@a.example/x, then"), "[link removed] then");
+  for (const slow of ["https://".repeat(30_000), "https://a.example/,".repeat(12_000), `password="${"https://a.example/x ".repeat(12_000)}`]) {
+    const from = performance.now();
+    oneLine(slow);
+    assert.equal(performance.now() - from < 1_000, true, slow.slice(0, 30));
+  }
+});
+
+test("round 3, B5: a second start stored while the provider answers makes an absent alert ambiguous", async (t) => {
+  const box = await world(t);
+  await webhook(box, "alertmanager", startAt(NINE));
+  assert.equal(box.reads.length, 3);
+  box.providers.alertmanager = [];
+  const run = await box.connected();
+  const ask = async () => {
+    let release;
+    box.providers.plan.push({ wait: new Promise((resolve) => { release = resolve; }) });
+    const calls = box.providers.calls.length;
+    const ts = box.slack.post(await fixture("alertmanager-line"));
+    await until(() => box.providers.calls.length > calls, () => run.out);
+    return { ts, release };
+  };
+  const late = await ask();
+  await webhook(box, "alertmanager", resolvedAt(OTHER_NINE));
+  late.release();
+  await until(() => run.out.includes(`${late.ts}:`), () => run.out);
+  assert.equal(run.out.includes("duplicate"), false, run.out);
+  assert.deepEqual((await box.rows()).map((row) => [row.messageId, row.reason, row.pending]), [[late.ts, "ambiguous-occurrence", false]]);
+  // A store that cannot be read by then is no answer either.
+  const good = await readFile(box.files.state, "utf8");
+  const broken = await ask();
+  await writeFile(box.files.state, "{");
+  broken.release();
+  await until(() => run.out.includes(`${broken.ts}:`), () => run.out);
+  assert.deepEqual((await box.rows()).slice(1).map((row) => [row.messageId, row.reason, row.pending]), [[broken.ts, "intake-failed", true]]);
+  await until(async () => Object.keys((await channelRow(box)).pending).length === 1, () => run.out);
+  await writeFile(box.files.state, good);
+  box.shift += 65_000;
+  await nothingWaits(box);
+  assert.deepEqual((await box.rows()).map((row) => row.reason), ["ambiguous-occurrence", "ambiguous-occurrence"]);
+  assert.equal(box.reads.length, 3);
+});
+
+test("round 3: lookup prints the exact webhook start of a row when it is another one", async (t) => {
+  const box = await world(t);
+  const run = await box.connected();
+  await box.post(run, await lineAt(SHORT));
+  const lookup = async () => {
+    let out = "";
+    await runWebhookCommand({ positionals: ["lookup"], flags: { source: "alertmanager", id: "amfingerprint01", state: box.files.state }, stdout: (text) => { out += text; }, env: {} });
+    return out;
+  };
+  assert.equal((await lookup()).includes("webhook start"), false);
+  await webhook(box, "alertmanager", resolvedAt(OTHER_NINE));
+  await webhook(box, "alertmanager", startAt(SHORT));
+  const out = await lookup();
+  assert.equal(out.split("webhook start:").length - 1, 1, out);
+  assert.equal(out.includes(`occurrence ${SHORT_ID}\n  webhook start: ${OTHER_NINE}\n`), true, out);
+});
+
+test("round 3: preview and replay warn when the default occurrence store cannot be read", { timeout: 60_000 }, async (t) => {
+  const box = await world(t);
+  const step = await approvedStep(t, box, await fixture("grafana-line"));
+  assert.match(await step.run("preview"), /inspect-consumer-lag/);
+  const cli = (mode, extra = []) => new Promise((resolve) => {
+    const args = [path.join(root, "src", "cli.mjs"), "runbooks", mode, "--incident", path.join(box.dir, "incident.json"), "--config", path.join(box.dir, "clusters.json"), ...extra];
+    execFile(process.execPath, args, { cwd: box.dir }, (error, stdout, stderr) => resolve({ code: error?.code ?? 0, stdout, stderr }));
+  });
+  await mkdir(path.join(box.dir, ".state"));
+  const store = path.join(box.dir, ".state", "webhooks.json");
+  for (const mode of ["preview", "replay"]) {
+    // No store at all is an empty one.
+    await unlink(store).catch(() => {});
+    assert.equal((await cli(mode)).stderr, "", mode);
+    await writeFile(store, "{");
+    const plain = await cli(mode);
+    assert.equal(plain.code, 0, plain.stderr);
+    assert.match(plain.stderr, /^Warning: .*occurrence store could not be read.*conflict.* was not done/, mode);
+    assert.match(plain.stdout, /inspect-consumer-lag/);
+    const named = await cli(mode, ["--webhooks", store]);
+    assert.equal(named.code, 1, mode);
+    assert.equal(named.stdout, "", mode);
+  }
+});
+
+test("round 3: an app id that has another shape is not stored", async (t) => {
+  const box = await world(t);
+  const run = await box.connected();
+  box.providers.fail["/am/"] = { status: 503 };
+  const line = await fixture("alertmanager-line");
+  for (const message of [{ ...line, app_id: "password=BOUNDARY" }, { ...line, bot_profile: { app_id: "password=BOUNDARY" } }]) await box.post(run, message);
+  await until(async () => Object.keys((await channelRow(box)).pending).length === 2, () => run.out);
+  await run.end();
+  assert.equal((await readFile(box.files.cursors, "utf8")).includes("BOUNDARY"), false);
+  assert.deepEqual(Object.values((await channelRow(box)).pending).map((entry) => entry.origin), [{ botId: "B0ALERTMGR", appId: "" }, { botId: "B0ALERTMGR", appId: "" }]);
+  // They still belong to their publisher after a restart.
+  delete box.providers.fail["/am/"];
+  box.shift = 65_000;
+  await box.connected();
+  await nothingWaits(box);
+  assert.equal(box.reads.length, 3);
 });

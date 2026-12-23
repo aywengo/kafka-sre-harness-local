@@ -383,12 +383,10 @@ export function createIntake({
       print(`${action} ${channel.label} ${entry.messageId}: ${integration.id} ${id} ${rest}\n`);
       return null;
     };
-    let known;
-    try {
-      known = await knownToChat(files.occurrences, integration, entry, noticeId);
-    } catch {
-      return { reason: "intake-failed", retry: true };
-    }
+    const look = () => knownToChat(files.occurrences, integration, entry, noticeId).catch(() => null);
+    const failed = { reason: "intake-failed", retry: true };
+    let known = await look();
+    if (!known) return failed;
     // The store has this very message: the process died before the cursor moved.
     if (known.handled) return done("duplicate", known.handled, "was already recorded from this message.");
     const answer = await confirm(integration, entry);
@@ -397,6 +395,9 @@ export function createIntake({
       // Gone at the provider, and stored here. The stored status stays, and there
       // is nothing for a person to look up.
       if (answer.reason === "not-at-source") {
+        // Read again: a webhook may have stored another start while the source answered.
+        known = await look();
+        if (!known) return failed;
         if (known.unclear) return { reason: "ambiguous-occurrence", retry: false };
         if (known.stored && entry.hint !== "resolved") return done("duplicate", known.stored, "is already stored, and the provider no longer lists it. That is not a resolution.");
       }
@@ -406,7 +407,7 @@ export function createIntake({
     try {
       result = await applyConfirmedAlert(store, integration, { ...answer.alert, noticeId });
     } catch {
-      return { reason: "intake-failed", retry: true };
+      return failed;
     }
     if (result.action === "rejected") return { reason: result.reason, retry: false };
     return done(result.action, result.occurrenceId, `provider status ${result.providerStatus}, verified recovery no.${result.reportFile ? ` report ${result.reportFile}` : ""}`);

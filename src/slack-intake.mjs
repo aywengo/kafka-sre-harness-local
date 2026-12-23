@@ -162,7 +162,8 @@ function socketAddress(value, apiUrl) {
 
 function appIdOf(message) {
   const ids = new Set([message.app_id, message.bot_profile?.app_id].filter((id) => typeof id === "string" && id));
-  return ids.size === 1 ? [...ids][0] : "";
+  const [id] = ids;
+  return ids.size === 1 && APP.test(id) ? id : "";
 }
 
 // Two app ids or two bot ids in one message contradict each other, so none of
