@@ -25,6 +25,7 @@ import { acquireFileLock, FileLockTimeoutError, NotALockError } from "./lock.mjs
 import { parseSlackIntake, startSlackIntake } from "./slack-intake.mjs";
 import { applyConfirmedAlert, knownToChat, loadWebhookConfig, oneLine, withOccurrenceLock } from "./webhooks.mjs";
 import { credentialGuard, plainText, WITHHELD } from "./withhold.mjs";
+import { guardedExec } from "./withhold-cluster.mjs";
 
 const OFF_MISSING = "Chat intake is off. No chat intake config file was found. Copy config/chat-intake.example.json and set enabled to true.\n";
 const OFF_DISABLED = "Chat intake is off. Set enabled to true in the chat intake config to connect.\n";
@@ -283,7 +284,7 @@ export function createIntake({
     stateFile: files.occurrences,
     outbox,
     now,
-    execImpl,
+    execImpl: guardedExec(guard, execImpl),
     triage,
     fetchImpl: async () => {
       throw new Error("Chat intake does not fetch URLs for a triage.");

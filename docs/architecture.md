@@ -207,6 +207,7 @@ The second layer is the containment. `auto` tries Seatbelt, then docker, then po
 | `src/link-path.mjs` | The one name of a file behind its symbolic links, also before the file exists, so that a link and its target share one lock |
 | `src/lock.mjs` | One cluster-reading loop at a time, and a separate short lock for a state file that two processes write. A live process on this machine never loses that second lock |
 | `src/withhold.mjs` | Says whether a field of outside text may hold a credential, so that chat intake withholds the whole field. See [What is withheld](chat-intake.md#what-is-withheld) |
+| `src/withhold-cluster.mjs` | The same check for the messages that a triage from chat reads with `kubectl` |
 | `src/scrub.mjs` | Strips credential shapes before text is stored or shown. Every rule marks what it finds in the same text, and all marks are hidden. See [the scrubber](chat-intake.md#decisions) |
 | `src/runbooks.mjs` | Loads runbooks and finds the one for a finding line |
 | `src/runbook-executor.mjs` | Opt-in runbook executor for one normalized incident. An alert can match a runbook. It cannot grant permission. Execution stays off until that environment is enabled. The webhook receiver does not call it |

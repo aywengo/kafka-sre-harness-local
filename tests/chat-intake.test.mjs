@@ -19,6 +19,8 @@ import { loadRunbooks } from "../src/runbooks.mjs";
 import { scrubText } from "../src/scrub.mjs";
 import { noteFromMessage } from "../src/slack-intake.mjs";
 import { applyConfirmedAlert, handleWebhookRequest, loadWebhookConfig, occurrenceRow, oneLine, parseWebhookConfig, runWebhookCommand, signGrafana, signPagerDuty, trustedOccurrence, withOccurrenceLock } from "../src/webhooks.mjs";
+import { credentialGuard } from "../src/withhold.mjs";
+import { guardedExec } from "../src/withhold-cluster.mjs";
 import {
   APP_TOKEN, BOT_TOKEN, ENV, TICKET, WORKSPACE,
   fixture, flagsOf, root, startCli, startFakeProviders, startFakeSlack, until, writeConfigs, writeStubKubectl,
@@ -3549,4 +3551,71 @@ test("withheld: chat copies no text from a webhook row, and a report from a webh
     assert.equal(await markdownOf(box), before);
     for (const text of await everything(box)) if (text !== before) assert.equal(text.includes(MARK), false, text.slice(0, 400));
   }
+});
+
+test("withheld in the cluster: a message of the cluster that may hold a credential goes, and the finding beside it stays", { timeout: 120_000 }, async (t) => {
+  const texts = FEW.flatMap((form) => layersOf(form, 2));
+  const box = await world(t, { webhooks: (raw) => { for (const item of raw.integrations) if (item.id === "alertmanager-orders") item.rules[0].labels = { service: "orders" }; } });
+  let at = -1;
+  const withheld = "Text withheld because it may contain a credential. Read it in the cluster.";
+  const run = await box.connected({ execImpl: async (command, args) => {
+    const answer = kubectl(args);
+    if (args.includes("events")) {
+      answer.items = [texts[at], "Back-off restarting"].map((message, index) => ({ type: "Warning", reason: `Reason${index}`, involvedObject: { name: "demo-broker-0" }, message }));
+    } else if (args.includes("pods")) at += 1;
+    else answer.items[0].status.conditions[0] = { type: "Ready", status: "False", reason: "NotReady", message: texts[at + 1] };
+    return { stdout: JSON.stringify(answer) };
+  } });
+  await postAlerts(box, run, "alertmanager", texts.map(() => ({ annotations: { summary: "Clean" } })));
+  await run.end();
+  const markdown = await markdownOf(box);
+  assert.equal(at, texts.length - 1);
+  const count = (line) => markdown.split(line).length - 1;
+  // Each one is under Observed and under Findings.
+  assert.equal(count(`- Kafka demo version 4.0.0, Ready=False (NotReady): ${withheld}\n`), texts.length * 2);
+  assert.equal(count(`- Warning Reason0 on demo-broker-0: ${withheld}\n`), texts.length * 2);
+  assert.equal(count("- Warning Reason1 on demo-broker-0: Back-off restarting\n"), texts.length * 2);
+  for (const text of await everything(box)) assert.equal(text.includes(MARK), false, text.slice(0, 400));
+});
+
+test("withheld in the cluster: an error or an answer that is no JSON leaves no credential in the report or a failure packet", { timeout: 120_000 }, async (t) => {
+  const texts = FEW.flatMap((form) => layersOf(form, 1));
+  const box = await world(t);
+  let at = 0;
+  let calls = 0;
+  const run = await box.connected({ execImpl: async (command, args) => {
+    calls += 1;
+    const text = texts[Math.min(at, texts.length - 1)];
+    if (args.includes("events")) at += 1;
+    if (args.includes("pods")) throw Object.assign(new Error(`Command failed: kubectl\n${text}`), { code: 1, stderr: `Forbidden ${text}` });
+    // The start of this answer is quoted by the error of JSON.parse.
+    return { stdout: args.includes("events") ? `x ${text}` : `${MARK} ${text}` };
+  } });
+  await postAlerts(box, run, "alertmanager", texts.map(() => ({ annotations: { summary: "Clean" } })));
+  await run.end();
+  assert.equal(calls, texts.length * 3);
+  const markdown = await markdownOf(box);
+  assert.equal(markdown.split("Text withheld because it may contain a credential. Read it in the cluster. [NEEDS_HUMAN]").length - 1, texts.length);
+  assert.equal((await readdir(path.join(box.files.outbox, "failures"))).length > 0, true);
+  for (const text of await everything(box)) assert.equal(text.includes(MARK), false, text.slice(0, 400));
+});
+
+test("withheld in the cluster: a trace goes as a whole, a clean answer is passed on as it is, and the kind of a failure is kept", async () => {
+  const guard = credentialGuard(["own value"]);
+  const said = "Text withheld because it may contain a credential. Read it in the cluster.";
+  const answer = (value) => guardedExec(guard, async () => ({ stdout: typeof value === "string" ? value : JSON.stringify(value), stderr: "" }))("kubectl", ["get"]);
+  const trace = `Exiting task\nCaused by: x\n-----BEGIN PRIVATE KEY-----\n${MARK}\n-----END PRIVATE KEY-----`;
+  const [row] = JSON.parse((await answer({ items: [{ trace, message: "with own value", name: "own value", reason: null }] })).stdout).items;
+  assert.deepEqual(row, { trace: said, message: said, name: "own value", reason: null });
+  // Not the shape of Kubernetes, and still no way out. The version is the only other free text.
+  const odd = JSON.parse((await answer({ message: [`password=${MARK}`], status: { kafkaVersion: `token=${MARK}`, phase: "Running" } })).stdout);
+  assert.deepEqual(odd, { message: said, status: { kafkaVersion: said, phase: "Running" } });
+  const clean = '{ "items": [ {"message": "ok"} ] }';
+  assert.equal((await answer(clean)).stdout, clean);
+  assert.equal((await answer("no JSON here")).stdout, "no JSON here");
+  const fail = (error) => guardedExec(guard, async () => { throw error; })("kubectl", ["get"]).then(() => null, (caught) => caught);
+  const plain = Object.assign(new Error("connection refused"), { code: 1 });
+  assert.equal(await fail(plain), plain);
+  const timedOut = await fail(Object.assign(new Error(`timed out --token ${MARK}`), { code: 1, killed: true }));
+  assert.deepEqual([timedOut.message, timedOut.failure.class, timedOut.failure.message, timedOut.code], [said, "TEMPORARY", said, 1]);
 });

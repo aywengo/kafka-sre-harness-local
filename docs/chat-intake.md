@@ -181,6 +181,8 @@ These are found, each one alone in a field, as plain text and inside JSON string
 - Tokens of Slack, Grafana (`glsa_`, `glc_`), GitHub and AWS, `sk-` keys, JSON Web Tokens, `ws://` and `wss://` addresses, and PEM blocks, also with only one of their two lines. A token is found inside a longer word too, except that no letter can stand before `sk-`, `xapp-`, `xwfp-` and `eyJ`.
 - The value of every variable that the chat config names, of every webhook signing secret, and of `SLACK_TOKEN`, `SLACK_REFRESH_TOKEN`, `SLACK_WEBHOOK_URL`, `TEAMS_WEBHOOK_URL`, `JIRA_API_TOKEN` and `LOCAL_LLM_API_KEY`, whatever it looks like and however short it is. With a credential of two or three characters, many ordinary texts are withheld.
 
+The messages that a triage from chat reads from the cluster, such as the message of an event or the trace of a connector task, are checked in the same way. One that may hold a credential becomes `Text withheld because it may contain a credential. Read it in the cluster.` The resource, its status and the reason beside it stay, so the finding stays.
+
 For a preview, one word that names a credential or a file that holds one is enough, such as `password`, `token`, `kubeconfig` or `client-key`, even when the rest is harmless. In the fields of a confirmed alert such a word alone changes nothing, and neither does an ordinary link or a mention.
 
 Limits:
