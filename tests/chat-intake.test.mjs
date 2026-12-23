@@ -18,11 +18,12 @@ import { buildApproval, buildPlan, runRunbookExecutorCommand } from "../src/runb
 import { loadRunbooks } from "../src/runbooks.mjs";
 import { scrubText } from "../src/scrub.mjs";
 import { noteFromMessage } from "../src/slack-intake.mjs";
-import { applyConfirmedAlert, handleWebhookRequest, loadWebhookConfig, occurrenceRow, oneLine, parseWebhookConfig, runWebhookCommand, signGrafana, signPagerDuty, trustedOccurrence } from "../src/webhooks.mjs";
+import { applyConfirmedAlert, handleWebhookRequest, loadWebhookConfig, occurrenceRow, oneLine, parseWebhookConfig, runWebhookCommand, signGrafana, signPagerDuty, trustedOccurrence, withOccurrenceLock } from "../src/webhooks.mjs";
 import {
   APP_TOKEN, BOT_TOKEN, ENV, TICKET, WORKSPACE,
   fixture, flagsOf, root, startCli, startFakeProviders, startFakeSlack, until, writeConfigs, writeStubKubectl,
 } from "./fake-chat.mjs";
+import { REVIEW_EXAMPLES } from "./fixtures/scrub/random-text.mjs";
 import { startFixture } from "./verifier-fixture.mjs";
 
 const WEBHOOK_ENV = {
@@ -1141,7 +1142,7 @@ import { syncBuiltinESMExports } from "node:module";
 const rename = fs.rename;
 let once = false;
 fs.rename = async (from, to) => {
-  if (to === ${JSON.stringify(box.files.state)} && !once) {
+  if (String(to).endsWith(${JSON.stringify(path.basename(box.files.state))}) && !once) {
     once = true;
     console.log("paused");
     await new Promise((resolve) => setTimeout(resolve, 50));
@@ -2690,6 +2691,7 @@ test("round 3, B2: a value that ends in a link is scrubbed whole in the Markdown
     'password="foo BOUNDARY --token x"',
     'password="foo BOUNDARY https://a.example/x"BOUNDARY',
     `password="foo BOUNDARY ${long.slice(0, 150)}"`,
+    ...REVIEW_EXAMPLES,
   ];
   const put = {
     alertmanager: (value) => [(raw) => { raw.alerts[0].annotations.summary = value; }, (box) => { box.providers.alertmanager[0].annotations.summary = value; }],
@@ -2715,7 +2717,7 @@ test("round 3, B2: a value that ends in a link is scrubbed whole in the Markdown
         const names = await box.reports();
         assert.equal(names.length, 1, label);
         const markdown = await readFile(path.join(box.files.outbox, "webhooks", names[0]), "utf8");
-        assert.match(markdown, /Lag (?:password|--client-key|token|see)/, label);
+        assert.match(markdown, /Lag (?:--)?(?:password|client-key|token|url|see)/, label);
         for (const banned of ["BOUNDARY", "a.example", "TAIL", "aaaa"]) if (markdown.includes(banned)) failed.push(`${label}: ${banned}`);
         if (value === link) assert.match(markdown, /Lag see \[link removed\] end/, label);
       }
@@ -2833,17 +2835,17 @@ test("round 3: an app id that has another shape is not stored", async (t) => {
   assert.equal(box.reads.length, 3);
 });
 
-test("round 3: the scrubber takes a quoted value first, and finds a JSON Web Token anywhere in a word", () => {
+test("round 3: a quoted value is hidden whole, and a JSON Web Token is found at the start of a part or after a dash", () => {
   const jwt = "eyJhbGciOiJI.eyJzdWIiOiIx.c2lnbmF0dXJl";
   assert.equal(scrubText('password="foo BOUNDARY wss://a.example/x" on orders'), "password=[redacted] on orders");
   for (const [text, out] of [
     [jwt, "[redacted]"], [`x-${jwt}, y`, "x-[redacted], y"], [`a.b.${jwt}.more`, "a.b.[redacted].more"], [`${jwt} ${jwt}`, "[redacted] [redacted]"],
     [`xeyJhbGciOiJI-${jwt}`, "xeyJhbGciOiJI-[redacted]"], ["eyJshort.eyJzdWIiOiIx.c2ln", "eyJshort.eyJzdWIiOiIx.c2ln"],
   ]) assert.equal(scrubText(text), out);
-  // The first pass keeps the quotes, so what follows a quoted value is still seen.
-  assert.equal(scrubText('--password="foo",--token BOUNDARY'), "--password=[redacted],--token [redacted]");
-  assert.equal(scrubText("--password='foo','token': BOUNDARY"), "--password=[redacted],'token': [redacted]");
-  assert.equal(scrubText('--password="foo",orders'), "--password=[redacted],orders");
+  // What is joined to the value of a flag goes with it: a second scrub would take it.
+  assert.equal(scrubText('--password="foo",--token BOUNDARY'), "--password=[redacted] [redacted]");
+  assert.equal(scrubText("--password='foo','token': BOUNDARY"), "--password=[redacted] [redacted]");
+  assert.equal(scrubText('--password="foo",orders'), "--password=[redacted]");
   // A name of any length, and a link that ends at its own quote.
   const name = "spring.kafka.properties.ssl.truststore.password";
   for (const link of ["wss://h/x", "https://hooks.slack.com/x", "--token x"]) {
@@ -2886,4 +2888,206 @@ test("conflict 5: a store named through a symbolic link has the same lock", { ti
   assert.equal((await fsp.lstat(step.webhooks)).isSymbolicLink(), true);
   const rows = await box.stored();
   assert.deepEqual(rows.map((row) => [row.provider, row.conflicting === true]), [["grafana", true], ["grafana", true], ["grafana", true], ["alertmanager", false]]);
+});
+
+// ---- fourth review of pull request 115 -----------------------------------------------
+
+// Each one makes a name for a store that does not exist yet, and returns the target.
+const DANGLING = {
+  absolute: async (dir, link) => {
+    await fsp.symlink(path.join(dir, "shared.json"), link);
+    return path.join(dir, "shared.json");
+  },
+  relative: async (dir, link) => {
+    await fsp.symlink(path.join(".", "shared.json"), link);
+    return path.join(dir, "shared.json");
+  },
+  "a folder that does not exist": async (dir, link) => {
+    await fsp.symlink(path.join("later", "deep", "shared.json"), link);
+    return path.join(dir, "later", "deep", "shared.json");
+  },
+  chained: async (dir, link) => {
+    await fsp.symlink("second.json", link);
+    await fsp.symlink(path.join(dir, "folder", "third.json"), path.join(dir, "second.json"));
+    await fsp.symlink("real", path.join(dir, "folder"));
+    return path.join(dir, "real", "third.json");
+  },
+};
+const isLink = async (file) => (await fsp.lstat(file)).isSymbolicLink();
+
+test("round 4, B1: the first write through a link to a missing store creates the target and keeps the link", async (t) => {
+  for (const [name, make] of Object.entries(DANGLING)) {
+    const box = await world(t);
+    const link = path.join(box.dir, "link.json");
+    const target = await make(box.dir, link);
+    const linked = { ...box, files: { ...box.files, state: link } };
+    assert.equal((await webhook(linked, "alertmanager", startAt(NINE))).action, "investigated", name);
+    assert.equal(await isLink(link), true, name);
+    assert.equal((await fsp.lstat(target)).isFile(), true, name);
+    // The other name finds the same row.
+    const direct = { ...box, files: { ...box.files, state: target } };
+    assert.equal((await webhook(direct, "alertmanager", startAt(NINE))).action, "duplicate", name);
+    assert.equal(box.reads.length, 3, name);
+  }
+});
+
+test("round 4, B1: a resolution stored first through a link to a missing store is seen by Slack through the target", async (t) => {
+  const box = await world(t);
+  const link = path.join(box.dir, "link.json");
+  await fsp.symlink(box.files.state, link);
+  await webhook({ ...box, files: { ...box.files, state: link } }, "alertmanager", resolvedAt(NINE));
+  const run = await box.connected();
+  await box.post(run, "alertmanager-line");
+  assert.doesNotMatch(run.out, /investigated/);
+  assert.equal(box.reads.length, 0);
+  assert.deepEqual((await box.stored()).map((row) => [row.occurrenceId, row.providerStatus]), [[AM_ID, "resolved"]]);
+  assert.equal(await isLink(link), true);
+});
+
+test("round 4, B1: two processes that name a missing store by a link and by its target triage one alert once", { timeout: 60_000 }, async (t) => {
+  for (const make of [DANGLING.absolute, DANGLING["a folder that does not exist"]]) {
+    const box = await world(t);
+    const link = path.join(box.dir, "link.json");
+    const target = await make(box.dir, link);
+    const go = path.join(box.dir, "go");
+    const alert = { kind: "firing", occurrenceId: AM_ID, lookupId: "amfingerprint01", noticeId: "x", labels: { service: "orders" }, alertname: "", claim: "", serviceId: "" };
+    const both = await Promise.all([link, target].map((state, index) => child(box, `writer${index}`, `
+import { access } from "node:fs/promises";
+import { applyConfirmedAlert, loadWebhookConfig } from ${JSON.stringify(path.join(root, "src", "webhooks.mjs"))};
+const config = await loadWebhookConfig(${JSON.stringify(box.files.webhooks)});
+const integration = config.integrations.find((item) => item.id === "alertmanager-orders");
+console.log("ready");
+while (!await access(${JSON.stringify(go)}).then(() => true, () => false)) await new Promise((resolve) => setTimeout(resolve, 5));
+const result = await applyConfirmedAlert({
+  clusterConfig: ${JSON.stringify(CLUSTERS)}, stateFile: ${JSON.stringify(state)}, outbox: ${JSON.stringify(path.join(box.dir, `outbox${index}`))}, now: () => new Date(),
+  execImpl: async () => { console.log("read"); await new Promise((resolve) => setTimeout(resolve, 100)); return { stdout: JSON.stringify({ items: [] }) }; },
+}, integration, ${JSON.stringify(alert)});
+console.log(result.action);
+`)));
+    t.after(() => both.forEach((one) => one.running.kill("SIGKILL")));
+    await until(() => both.every((one) => one.text.includes("ready")), () => both.map((one) => one.text).join());
+    await writeFile(go, "");
+    for (const one of both) assert.equal(await one.done, 0, one.text);
+    const words = both.flatMap((one) => one.text.trim().split("\n")).filter((word) => word !== "ready").sort();
+    assert.deepEqual(words, ["duplicate", "investigated", "read", "read", "read"]);
+    assert.equal(await isLink(link), true);
+    assert.equal(Object.keys(JSON.parse(await readFile(target, "utf8")).occurrences).length, 1);
+  }
+});
+
+test("round 4, B1: links in a circle and other errors of a store path stop with a message and write nothing", async (t) => {
+  const box = await world(t);
+  const loop = path.join(box.dir, "loop.json");
+  await fsp.symlink("other.json", loop);
+  await fsp.symlink("loop.json", path.join(box.dir, "other.json"));
+  const config = await loadWebhookConfig(box.files.webhooks);
+  const alert = { kind: "firing", occurrenceId: AM_ID, lookupId: "amfingerprint01", noticeId: "x", labels: { service: "orders" }, alertname: "", claim: "", serviceId: "" };
+  const before = (await readdir(box.dir)).sort();
+  for (const [file, says] of [[loop, /loop\.json has too many symlinks, or symlinks that lead in a circle/], [path.join(box.files.webhooks, "webhooks.json"), /ENOTDIR/]]) {
+    const runtime = { clusterConfig: CLUSTERS, stateFile: file, outbox: box.files.outbox, now: () => new Date(), execImpl: async () => { box.reads.push("read"); return { stdout: "{}" }; } };
+    await assert.rejects(applyConfirmedAlert(runtime, config.integrations.find((item) => item.id === "alertmanager-orders"), alert), says);
+    await assert.rejects(trustedOccurrence(file, `alertmanager:${AM_ID}`), says);
+    await assert.rejects(withOccurrenceLock(file, async () => { throw new Error("the lock was taken"); }), says);
+    const enabled = path.join(box.dir, "on.json");
+    await writeFile(enabled, JSON.stringify({ ...JSON.parse(await readFile(box.files.webhooks, "utf8")), enabled: true, port: 0 }));
+    await assert.rejects(runWebhookCommand({ positionals: ["serve"], flags: { config: enabled, state: file }, stdout: () => {}, stderr: () => {}, env: WEBHOOK_ENV, loadClusters: async () => CLUSTERS }), says);
+    await unlink(enabled);
+    for (const name of ["state", "cursors", "review"]) {
+      const good = box.files[name];
+      box.files[name] = file;
+      await assert.rejects(box.start().done, says, name);
+      box.files[name] = good;
+    }
+  }
+  assert.deepEqual((await readdir(box.dir)).sort(), before);
+  assert.equal(await isLink(loop), true);
+  assert.deepEqual([box.reads.length, box.slack.calls.length], [0, 0]);
+});
+
+// A listener that starts although it should not fails the test at once.
+async function refused(run) {
+  await Promise.race([run.done, until(() => run.out.includes("Connected to Slack."), "")]).catch((error) => { run.error = error; });
+  await run.end().catch(() => {});
+  return run.error?.message ?? "it started";
+}
+
+const unverified = async (words) => {
+  const message = structuredClone(await fixture("alertmanager-default"));
+  return { ...message, text: words, blocks: undefined, attachments: undefined };
+};
+
+test("round 4, B2: a second listener with its own cursor file does not start on the same review file", { timeout: 60_000 }, async (t) => {
+  const first = await world(t);
+  const second = await world(t);
+  const own = second.files.review;
+  const run = await first.connected();
+  await first.post(run, await unverified("alpha"));
+  const link = path.join(second.dir, "review-link.json");
+  await fsp.symlink(first.files.review, link);
+  for (const [name, file] of [["review", first.files.review], ["review", link], ["review", first.files.cursors], ["cursors", first.files.review]]) {
+    const good = second.files[name];
+    second.files[name] = file;
+    const says = await refused(second.start());
+    assert.equal(says.startsWith(`Another chat-intake listen is already running with this ${name === "review" ? "review" : "cursor"} file: ${file} (pid `), true, says);
+    second.files[name] = good;
+  }
+  // The refused listeners left no lock, and the first one goes on.
+  assert.deepEqual((await readdir(second.dir)).filter((name) => name.includes(".lock")), []);
+  second.files.review = own;
+  const other = await second.connected();
+  await second.post(other, await unverified("beta"));
+  await first.post(run, await unverified("gamma"));
+  assert.deepEqual((await first.rows()).map((row) => row.preview), ["alpha", "gamma"]);
+  assert.deepEqual((await second.rows()).map((row) => row.preview), ["beta"]);
+  await run.end();
+  // Free again, and the rows of the first listener are kept.
+  await other.end();
+  second.files.review = link;
+  const later = await second.connected();
+  await second.post(later, await unverified("delta"));
+  assert.deepEqual((await first.rows()).map((row) => row.preview), ["alpha", "gamma", "delta"]);
+  assert.equal(await isLink(link), true);
+});
+
+test("round 4, B2: the default review file and a review link that leads nowhere yet have one owner too", { timeout: 60_000 }, async (t) => {
+  const first = await world(t);
+  const second = await world(t);
+  const here = process.cwd();
+  t.after(() => process.chdir(here));
+  process.chdir(first.dir);
+  first.files.review = undefined;
+  second.files.review = undefined;
+  await first.connected();
+  assert.match(await refused(second.start()), /already running with this review file: .*chat-review\.json/);
+  process.chdir(here);
+  const third = await world(t);
+  const fourth = await world(t);
+  const link = path.join(fourth.dir, "review-link.json");
+  await fsp.symlink(third.files.review, link);
+  fourth.files.review = link;
+  await fourth.connected();
+  assert.match(await refused(third.start()), /already running with this review file/);
+});
+
+test("round 4: a listener keeps its cursor file behind a link, and a file with another use is not overwritten", async (t) => {
+  const box = await world(t);
+  const target = box.files.cursors;
+  box.files.cursors = path.join(box.dir, "cursor-link.json");
+  await fsp.symlink(target, box.files.cursors);
+  const run = await box.connected();
+  await box.post(run, await unverified("alpha"));
+  assert.equal(await isLink(box.files.cursors), true);
+  const same = await world(t);
+  same.files.cursors = target;
+  assert.match(await refused(same.start()), /already running with this cursor file/);
+  // The review file of this listener as the occurrence store of another process.
+  const before = await readFile(box.files.review, "utf8");
+  await assert.rejects(applyConfirmedAlert({ clusterConfig: CLUSTERS, stateFile: box.files.review, outbox: box.files.outbox, now: () => new Date() },
+    (await loadWebhookConfig(box.files.webhooks)).integrations.find((item) => item.id === "alertmanager-orders"),
+    { kind: "resolved", occurrenceId: AM_ID, lookupId: "amfingerprint01", noticeId: "x", labels: { service: "orders" }, alertname: "", claim: "", serviceId: "" }), /could not be read/);
+  assert.equal(await readFile(box.files.review, "utf8"), before);
+  // It says what it is from the start, before the first row.
+  const fresh = await world(t);
+  await fresh.connected();
+  assert.deepEqual(await fresh.json("review"), { version: 1, notifications: [] });
 });

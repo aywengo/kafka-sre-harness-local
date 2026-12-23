@@ -50,22 +50,27 @@ const SLACK_SOCKET = /\bwss?:\/\/[^\s"']+/gi;
 // Grafana service account and cloud tokens.
 const GRAFANA_TOKEN = /\bgl(?:sa|c)_[A-Za-z0-9_+/=-]{16,}/g;
 // A JSON Web Token (a Microsoft Graph bearer token is one): three parts with dots,
-// the first one starting with eyJ. A single pattern for it would scan a long word
-// again from each eyJ in it, so a word is taken whole and looked at part by part.
+// of at least 11, 8 and 8 characters. The first one starts with eyJ, at the start
+// of a part or after a dash. A single pattern for it would scan a long word again
+// from each eyJ in it, so a word is taken whole and looked at part by part.
 const DOTTED_WORD = /[A-Za-z0-9_.-]+/g;
-function withoutJwt(word) {
-  if (!word.includes("eyJ")) return word;
-  const parts = word.split(".");
-  const out = [];
-  for (let i = 0; i < parts.length; i += 1) {
-    const start = /(?:^|-)eyJ/.exec(parts[i]);
-    const from = start ? start.index + start[0].length - 3 : -1;
-    if (from >= 0 && parts[i].length - from >= 11 && parts[i + 1]?.length >= 8 && parts[i + 2]?.length >= 8) {
-      out.push(`${parts[i].slice(0, from)}[redacted]`);
-      i += 2;
-    } else out.push(parts[i]);
+function markJwt(text, mark) {
+  if (!text.includes("eyJ")) return;
+  for (const word of text.matchAll(DOTTED_WORD)) {
+    if (!word[0].includes("eyJ")) continue;
+    const parts = word[0].split(".");
+    let at = word.index;
+    for (let i = 0; i < parts.length; i += 1) {
+      const start = /(?:^|-)eyJ/.exec(parts[i]);
+      const from = start ? start.index + start[0].length - 3 : -1;
+      if (from >= 0 && parts[i].length - from >= 11 && parts[i + 1]?.length >= 8 && parts[i + 2]?.length >= 8) {
+        const length = parts[i].length + parts[i + 1].length + parts[i + 2].length + 2;
+        mark(at + from, at + length);
+        at += length + 1;
+        i += 2;
+      } else at += parts[i].length + 1;
+    }
   }
-  return out.join(".");
 }
 // A token that stands by itself, with no flag or name in front of it. The fixed
 // prefix is what is matched. Each pattern has one run after the prefix, so it
@@ -75,27 +80,6 @@ const GITHUB_PAT = /\bgithub_pat_[A-Za-z0-9_]{20,}\b/g;
 const AWS_ACCESS_KEY_ID = /\b(?:AKIA|ASIA)[0-9A-Z]{16}\b/g;
 const API_KEY_PREFIX = /\bsk-(?:ant-[A-Za-z0-9_-]{20,}|proj-[A-Za-z0-9_-]{20,}|[A-Za-z0-9]{20,})\b/g;
 
-// Remove what must never be stored or shared: PEM blocks, credential flags,
-// webhook URLs, Slack tokens and Socket Mode addresses, Grafana tokens, JSON Web
-// Tokens, GitHub tokens, AWS access key IDs, and sk- API keys. No length limit;
-// each caller picks its own.
-export function redactSecrets(value) {
-  return String(value ?? "")
-    .replace(PEM, "[redacted]")
-    .replace(PEM_OPEN, "[redacted]")
-    .replace(SECRET_FLAG, "$1[redacted]")
-    .replace(WEBHOOK, "[redacted]")
-    .replace(URL_USERINFO, "$1[redacted]@")
-    .replace(SLACK_TOKEN, "[redacted]")
-    .replace(SLACK_SOCKET, "[redacted]")
-    .replace(GRAFANA_TOKEN, "[redacted]")
-    .replace(DOTTED_WORD, withoutJwt)
-    .replace(GITHUB_TOKEN, "[redacted]")
-    .replace(GITHUB_PAT, "[redacted]")
-    .replace(AWS_ACCESS_KEY_ID, "[redacted]")
-    .replace(API_KEY_PREFIX, "[redacted]");
-}
-
 // Free text from a cluster or an incident is not a credential field by name, so
 // it can echo a credential back. This adds the shapes it can carry: an
 // Authorization or Bearer value, and name=value / name: value for the usual
@@ -104,15 +88,220 @@ export function redactSecrets(value) {
 // dashes in front (KAFKA_PASSWORD, ssl.keystore.password), and may then add
 // key or value (secretKey, AWS_SECRET_ACCESS_KEY, clientSecretValue). Nothing
 // else may follow the word, so token-expiry, tokens and secretName are left alone.
-const SECRET_PAIR = /([\w.-]{0,32}(?:password|passwd|passphrase|secret|token|api[_-]?key|private[_-]?key|access[_-]?key|credentials?)(?:[_.-]?(?:key|value))?["']?\s*[:=]\s*)(?!\[redacted\])(?:"[^"\n]*"|'[^'\n]*'|["']?[^\s"',;)}\]]+)/gi;
-// The same names with a quoted value. This one goes first: a link or a flag inside
-// the quotes would take the closing quote with it, and the rest would stay. It
-// leaves the quotes, so the patterns after it see a quoted value as before. After
-// "?" or "&" the name is a parameter of a link, and a quote there closes the link.
-const QUOTED_PAIR = /(?<![?&][\w.-]{0,32})([\w.-]{0,32}(?:password|passwd|passphrase|secret|token|api[_-]?key|private[_-]?key|access[_-]?key|credentials?)(?:[_.-]?(?:key|value))?["']?\s*[:=]\s*)(?:"[^"\n]*"|'[^'\n]*')/gi;
-const emptied = (pair, name) => `${name}${pair.at(-1)}[redacted]${pair.at(-1)}`;
+const SECRET_WORDS = "(?:password|passwd|passphrase|secret|token|api[_-]?key|private[_-]?key|access[_-]?key|credentials?)(?:[_.-]?(?:key|value))?";
+const SECRET_PAIR = new RegExp(`([\\w.-]{0,32}${SECRET_WORDS}["']?\\s*[:=]\\s*)(?!\\[redacted\\])(?:"[^"\\n]*"|'[^'\\n]*'|["']?[^\\s"',;)}\\]]+)`, "gi");
 const AUTH_HEADER = /\b(authorization["']?\s*[:=]\s*["']?)(?:bearer\s+|basic\s+)?[^\s"',;]+/gi;
 const BEARER = /\b(bearer\s+)[A-Za-z0-9._~+/=-]{8,}/gi;
+
+// How a text is scrubbed. The decision is in docs/chat-intake.md, "The scrubber".
+//
+// Every rule looks at the same text and marks what it would hide. No rule sees text
+// that another rule changed: a link that is taken out can hold the closing quote of
+// a value, and the rest of that value would stay. All marks are merged and hidden.
+//
+// One of the inputs is the list of 0.4.0, which did replace one pattern after the
+// other. What it hid stays hidden, so a rule can be added here and no text shows
+// more than it did. Do not add a pattern to this list, and do not change one that
+// is in it. Each entry is a pattern, and how much of a match stays at its end; what
+// stays at its start is the first group.
+const SLACK_TOKEN_040 = /\bxox[baprs]-[A-Za-z0-9-]+\b/g;
+const ALWAYS_040 = [
+  [PEM], [PEM_OPEN], [SECRET_FLAG], [WEBHOOK], [URL_USERINFO, 1], [SLACK_TOKEN_040],
+  [GITHUB_TOKEN], [GITHUB_PAT], [AWS_ACCESS_KEY_ID], [API_KEY_PREFIX],
+];
+const FREE_TEXT_040 = [[AUTH_HEADER], [BEARER], [SECRET_PAIR]];
+
+// Token shapes that stand by themselves.
+const ALWAYS = [
+  [PEM], [PEM_OPEN], [WEBHOOK], [URL_USERINFO, 1], [SLACK_TOKEN], [SLACK_SOCKET], [GRAFANA_TOKEN],
+  [GITHUB_TOKEN], [GITHUB_PAT], [AWS_ACCESS_KEY_ID], [API_KEY_PREFIX],
+];
+
+// A name is looked for apart from its value, so a value that is read too far does
+// not swallow the next name. A name inside JSON inside a string has backslashes
+// before its closing quote.
+const NAME_END = `(?:\\\\{0,8}["'])?\\s*[:=]\\s*`;
+const FLAG_NAME = new RegExp(`(?<![\\w-])--?[A-Za-z0-9_.-]{0,64}(?:${flagWords}|${fileFlags})[A-Za-z0-9_.-]{0,64}(?:\\s*=\\s*|\\s+)`, "g");
+const PAIR_NAME = new RegExp(`[\\w.-]{0,32}${SECRET_WORDS}${NAME_END}`, "gi");
+const AUTH_NAME = new RegExp(`\\bauthorization${NAME_END}`, "gi");
+const PRIVATE_KEY = /-----BEGIN [A-Z0-9 ]{0,33}PRIVATE KEY-----/g;
+const REDACTED = "[redacted]";
+
+// The next match at or after a position. Positions only grow, so a match that is
+// still ahead is not looked for again, and many names on one line stay linear.
+function seeker(text, source) {
+  const pattern = new RegExp(source, "g");
+  let from = -1;
+  let found = null;
+  return (at) => {
+    if (from < 0 || at < from || (found && found.index < at)) {
+      pattern.lastIndex = at;
+      found = pattern.exec(text);
+    }
+    from = at;
+    return found;
+  };
+}
+
+// Mark the values of one kind of name.
+//   unquoted  what ends a value without quotes
+//   scheme    a word before such a value, as in "Bearer VALUE"
+//   inside    leave the quotes, and mark what is between them
+function markValues(text, names, mark, { unquoted, scheme, inside = false }) {
+  const opener = /(\\{0,8})(["'])/y;
+  const stop = seeker(text, unquoted);
+  const lineEnd = seeker(text, "\\n");
+  const closers = new Map();
+  const counted = { at: 0, '"': 0, "'": 0 };
+  // Whether this quote closes a string that the name is the end of, as in
+  // url="demo;password=" next: its line has an open quote, and nothing follows it.
+  const closesString = (at, quote) => {
+    for (; counted.at < at; counted.at += 1) {
+      const char = text[counted.at];
+      if (char === "\n") counted['"'] = counted["'"] = 0;
+      else if (char === '"' || char === "'") counted[char] += 1;
+    }
+    return counted[quote] % 2 === 1 && (at + 1 >= text.length || /[\s,;)}\]]/.test(text[at + 1]));
+  };
+  for (const name of text.matchAll(names)) {
+    const start = name.index + name[0].length;
+    if (start >= text.length || text.startsWith(REDACTED, start)) continue;
+    opener.lastIndex = start;
+    const open = opener.exec(text);
+    if (!open) {
+      let from = start;
+      if (scheme) {
+        scheme.lastIndex = start;
+        from += scheme.exec(text)?.[0].length ?? 0;
+      }
+      const end = stop(from)?.index ?? text.length;
+      if (end > from) mark(start, end);
+      continue;
+    }
+    // The quote that closes a value has no more backslashes than the one that opened
+    // it. One with more is part of the value.
+    const [, slashes, quote] = open;
+    const key = `${slashes.length}${quote}`;
+    if (!closers.has(key)) closers.set(key, seeker(text, `(?<!\\\\)\\\\{0,${slashes.length}}${quote}|\\n`));
+    const inner = start + open[0].length;
+    const close = closers.get(key)(inner);
+    if (close && close[0] !== "\n") mark(inside ? inner : start, inside ? close.index : close.index + close[0].length);
+    else if (!closesString(inner - 1, quote)) {
+      const end = lineEnd(inner)?.index ?? text.length;
+      if (end > inner) mark(inside ? inner : start, end);
+    }
+  }
+}
+
+// What the list of 0.4.0 hides, as places in the text it was given. For each
+// character of the changed text, starts and ends say where it came from.
+function markAs040(text, stages, mark) {
+  let now = text;
+  let starts = null;
+  let ends = null;
+  for (const [pattern, tail = 0] of stages) {
+    const cuts = [];
+    for (const match of now.matchAll(pattern)) {
+      const from = match.index + (match[1]?.length ?? 0);
+      const to = match.index + match[0].length - tail;
+      if (to > from) cuts.push([from, to]);
+    }
+    if (cuts.length === 0) continue;
+    const size = now.length + cuts.reduce((sum, [from, to]) => sum + REDACTED.length - (to - from), 0);
+    const nextStarts = new Int32Array(size);
+    const nextEnds = new Int32Array(size);
+    const out = [];
+    let read = 0;
+    let write = 0;
+    const keep = (to) => {
+      out.push(now.slice(read, to));
+      for (; read < to; read += 1, write += 1) {
+        nextStarts[write] = starts ? starts[read] : read;
+        nextEnds[write] = ends ? ends[read] : read + 1;
+      }
+    };
+    for (const [from, to] of cuts) {
+      keep(from);
+      const first = starts ? starts[from] : from;
+      const last = ends ? ends[to - 1] : to;
+      mark(first, last);
+      out.push(REDACTED);
+      nextStarts.fill(first, write, write + REDACTED.length);
+      nextEnds.fill(last, write, write + REDACTED.length);
+      write += REDACTED.length;
+      read = to;
+    }
+    keep(now.length);
+    now = out.join("");
+    starts = nextStarts;
+    ends = nextEnds;
+  }
+}
+
+function hideOnce(text, free) {
+  const marks = [];
+  const mark = (from, to) => { if (to > from) marks.push([from, to]); };
+  markAs040(text, free ? [...ALWAYS_040, ...FREE_TEXT_040] : ALWAYS_040, mark);
+  for (const [pattern, tail = 0] of free ? [...ALWAYS, [BEARER]] : ALWAYS) {
+    for (const match of text.matchAll(pattern)) mark(match.index + (match[1]?.length ?? 0), match.index + match[0].length - tail);
+  }
+  markJwt(text, mark);
+  // A private key with no END line. Its body can be on the same line, with \n written out.
+  if (text.includes("PRIVATE KEY-----")) {
+    const lineEnd = seeker(text, "\\n");
+    const blocks = [...text.matchAll(PEM)];
+    let block = 0;
+    for (const match of text.matchAll(PRIVATE_KEY)) {
+      while (block < blocks.length && blocks[block].index + blocks[block][0].length <= match.index) block += 1;
+      if (!(blocks[block]?.index <= match.index)) mark(match.index, lineEnd(match.index)?.index ?? text.length);
+    }
+  }
+  markValues(text, FLAG_NAME, mark, { unquoted: "\\s" });
+  if (free) {
+    markValues(text, PAIR_NAME, mark, { unquoted: "[\\s\"',;)}\\]]" });
+    markValues(text, AUTH_NAME, mark, { unquoted: "[\\s\"',;]", scheme: /(?:bearer|basic)\s+/iy, inside: true });
+  }
+  if (marks.length === 0) return text;
+  marks.sort((a, b) => a[0] - b[0]);
+  const out = [];
+  let read = 0;
+  let [from, to] = marks[0];
+  for (const next of [...marks.slice(1), [Infinity, Infinity]]) {
+    if (next[0] <= to) {
+      if (next[1] > to) to = next[1];
+      continue;
+    }
+    out.push(text.slice(read, from), REDACTED);
+    read = to;
+    [from, to] = next;
+  }
+  out.push(text.slice(read));
+  return out.join("");
+}
+
+// A text can be scrubbed twice on its way to a file, and the second time must change
+// nothing. A placeholder can bring two things together that were apart, so this goes
+// on until nothing changes. Ordinary text needs one round and a second one to see
+// that. A text that is still changing after the last round was built to do so, and
+// nothing of it is kept.
+const MAX_ROUNDS = 12;
+function hide(value, free) {
+  let text = String(value ?? "");
+  for (let round = 0; round < MAX_ROUNDS; round += 1) {
+    const next = hideOnce(text, free);
+    if (next === text) return text;
+    text = next;
+  }
+  return REDACTED;
+}
+
+// Remove what must never be stored or shared: PEM blocks, credential flags,
+// webhook URLs, Slack tokens and Socket Mode addresses, Grafana tokens, JSON Web
+// Tokens, GitHub tokens, AWS access key IDs, and sk- API keys. No length limit;
+// each caller picks its own.
+export function redactSecrets(value) {
+  return hide(value, false);
+}
 
 // A flag whose name holds a credential word and that is followed by a value,
 // as --token VALUE, --token=VALUE or --password VALUE. The value is not looked
@@ -123,10 +312,7 @@ export function holdsCredentialFlag(text) {
   return CREDENTIAL_FLAG.test(String(text ?? ""));
 }
 
+// Everything redactSecrets removes, and the credentials that free text names.
 export function scrubText(text) {
-  const quoted = String(text ?? "").replace(PEM, "[redacted]").replace(PEM_OPEN, "[redacted]").replace(QUOTED_PAIR, emptied);
-  return redactSecrets(quoted)
-    .replace(AUTH_HEADER, "$1[redacted]")
-    .replace(BEARER, "$1[redacted]")
-    .replace(SECRET_PAIR, "$1[redacted]");
+  return hide(text, true);
 }

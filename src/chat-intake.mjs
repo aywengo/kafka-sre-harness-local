@@ -17,9 +17,10 @@
 // person reads can drop its row without losing it.
 
 import { randomBytes } from "node:crypto";
-import { mkdir, readFile, rename, unlink, writeFile } from "node:fs/promises";
+import { mkdir, readFile, rename, stat, unlink, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { confirmAlert, parseBaseUrl, parseNotification } from "./alert-sources.mjs";
+import { canonicalPath } from "./link-path.mjs";
 import { acquireFileLock, FileLockTimeoutError } from "./lock.mjs";
 import { parseSlackIntake, startSlackIntake } from "./slack-intake.mjs";
 import { scrubText } from "./scrub.mjs";
@@ -293,7 +294,7 @@ export function createIntake({
 
   async function save(file, value) {
     // Another process owns these files once the lock is gone.
-    if (!await held()) throw new Error("Chat intake lost its lock on the cursor file, so it stopped without writing.");
+    if (!await held()) throw new Error("Chat intake lost its lock on the cursor file or the review file, so it stopped without writing.");
     await writeJson(file, value);
   }
 
@@ -594,6 +595,9 @@ export function createIntake({
   async function load() {
     cursors = await loadCursors(files.cursors);
     review = await loadReview(files.review);
+    // From now on the file says what it is, so a process that is told to use it for
+    // something else finds that out before it writes.
+    if (!await stat(files.review).catch(() => null)) await save(files.review, review);
     if (!isObject(cursors.limits)) cursors.limits = {};
     for (const row of Object.values(cursors.channels)) {
       for (const name of ["pending", "awaiting"]) if (!isObject(row[name])) row[name] = {};
@@ -674,16 +678,53 @@ export function formatReview(cursors, review) {
   return `${lines.join("\n")}\n`;
 }
 
+// The three files under the names behind every symbolic link, also before they exist.
+async function resolveFiles(files) {
+  const out = {};
+  for (const [name, file] of Object.entries(files)) out[name] = await canonicalPath(file);
+  if (new Set(Object.values(out)).size !== 3) throw new Error("--state, --cursors and --review must be three different files.");
+  return out;
+}
+
+// One listener owns its cursor file and its review file until it stops: it keeps
+// both in memory and writes them whole, so a second writer would drop rows. Both
+// locks have one form of name, so one file cannot be the cursor file of one listener
+// and the review file of another.
+async function ownFiles(files, given, timeoutMs) {
+  const locks = [];
+  try {
+    for (const [name, what] of [["cursors", "cursor"], ["review", "review"]]) {
+      try {
+        locks.push(await acquireFileLock(`${files[name]}.listener.lock`, { timeoutMs }));
+      } catch (error) {
+        if (!(error instanceof FileLockTimeoutError)) throw error;
+        throw new Error(`Another chat-intake listen is already running with this ${what} file: ${given[name]}${error.pid ? ` (pid ${error.pid})` : ""}. Give each listener its own --cursors and --review.`);
+      }
+    }
+  } catch (error) {
+    for (const lock of locks) await lock.release();
+    throw error;
+  }
+  return {
+    held: async () => (await locks[0].held()) && locks[1].held(),
+    lost: AbortSignal.any(locks.map((lock) => lock.lost)),
+    release: async () => {
+      for (const lock of locks.reverse()) await lock.release();
+    },
+  };
+}
+
 export async function runChatIntakeCommand({ positionals, flags, stdout, env, loadClusters, signal, options = {} }) {
   const sub = positionals[0] || "";
   if (sub !== "listen" && sub !== "review") throw new Error("chat-intake takes listen or review.");
-  const files = {
+  const given = {
     occurrences: flagValue(flags, "state") || path.resolve(".state/webhooks.json"),
     cursors: flagValue(flags, "cursors") || path.resolve(".state/chat-intake.json"),
     review: flagValue(flags, "review") || path.resolve(".state/chat-review.json"),
   };
-  if (new Set(Object.values(files).map((file) => path.resolve(file))).size !== 3) throw new Error("--state, --cursors and --review must be three different files.");
+  if (new Set(Object.values(given).map((file) => path.resolve(file))).size !== 3) throw new Error("--state, --cursors and --review must be three different files.");
   if (sub === "review") {
+    const files = await resolveFiles(given);
     stdout(formatReview(await loadCursors(files.cursors), await loadReview(files.review)));
     return 0;
   }
@@ -717,13 +758,8 @@ export async function runChatIntakeCommand({ positionals, flags, stdout, env, lo
   checkCredentials(names, foreign, names.slice(2), env);
   const clusterConfig = await loadClusters(flagValue(flags, "clusters") || path.resolve("config/clusters.json"));
 
-  let listener;
-  try {
-    listener = await acquireFileLock(`${files.cursors}.listener.lock`, { timeoutMs: options.listenerWaitMs ?? 12_000 });
-  } catch (error) {
-    if (error instanceof FileLockTimeoutError) throw new Error(`Another chat-intake listen is already running with this cursor file${error.pid ? ` (pid ${error.pid})` : ""}.`);
-    throw error;
-  }
+  const files = await resolveFiles(given);
+  const listener = await ownFiles(files, given, options.listenerWaitMs ?? 12_000);
   const stop = new AbortController();
   const onSignal = () => stop.abort();
   listener.lost.addEventListener("abort", onSignal, { once: true });
@@ -748,7 +784,7 @@ export async function runChatIntakeCommand({ positionals, flags, stdout, env, lo
       signal: stop.signal,
     });
     await startSlackIntake(intake, { ...options, WebSocketImpl });
-    if (listener.lost.aborted) throw new Error("Chat intake lost its lock on the cursor file, so it stopped without writing.");
+    if (listener.lost.aborted) throw new Error("Chat intake lost its lock on the cursor file or the review file, so it stopped without writing.");
     stdout("Chat intake stopped.\n");
     return 0;
   } finally {

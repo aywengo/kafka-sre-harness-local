@@ -1,11 +1,12 @@
 import { execFile } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
-import { lstat, mkdir, open, readFile, readlink, rename, unlink, writeFile } from "node:fs/promises";
+import { lstat, mkdir, open, readFile, rename, unlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
 import { INCIDENT_ID as AUDIT_INCIDENT_ID, hashRequest, recordAudit, resolveAuditDir, reviewFields } from "./audit.mjs";
 import { enforceArgv, listEnvironments, ownershipEvidence } from "./environments.mjs";
+import { canonicalPath } from "./link-path.mjs";
 import { acquireLoopLock, FileLockTimeoutError, LoopBusyError } from "./lock.mjs";
 import { loadRunbooks, matchRunbooks } from "./runbooks.mjs";
 import { callVerifier, permitsExecution, verdictOf } from "./verifier.mjs";
@@ -859,35 +860,6 @@ function reviewFromReply(reply) {
     failureMode: verdict.failureMode,
     envelope: reply?.envelope,
   };
-}
-
-const MAX_SYMLINK_HOPS = 8;
-
-// Walk each path component. A symlink, including a dangling one, is read with
-// readlink and the walk starts again so ancestor links such as /var are the
-// same on both sides. Hop count is bounded. The walk follows those ancestors
-// and does not reject them.
-async function canonicalPath(file, hops = 0) {
-  if (hops > MAX_SYMLINK_HOPS) throw new Error("The state path has too many symlinks.");
-  const absolute = path.resolve(file);
-  const root = path.parse(absolute).root;
-  const segments = absolute.slice(root.length).split(path.sep).filter(Boolean);
-  let current = root;
-  for (let index = 0; index < segments.length; index += 1) {
-    current = path.join(current, segments[index]);
-    let stat;
-    try {
-      stat = await lstat(current);
-    } catch (error) {
-      if (error?.code === "ENOENT") return path.join(current, ...segments.slice(index + 1));
-      throw error;
-    }
-    if (!stat.isSymbolicLink()) continue;
-    const target = path.resolve(path.dirname(current), await readlink(current));
-    const rest = segments.slice(index + 1);
-    return canonicalPath(rest.length ? path.join(target, ...rest) : target, hops + 1);
-  }
-  return current;
 }
 
 function pathBoundary(file) {

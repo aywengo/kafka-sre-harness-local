@@ -93,6 +93,7 @@ import "./verifier-outcomes.test.mjs";
 import "./verifier-overlay.test.mjs";
 import "./verifier-proposals.test.mjs";
 import "./secondary-llm-surfaces.test.mjs";
+import "./scrub-marks.test.mjs";
 import "./scrub-surfaces.test.mjs";
 import "./curate-quarantine.test.mjs";
 import "./verifier-repair.test.mjs";

@@ -121,7 +121,7 @@ export PAGERDUTY_READ_KEY='replace-me'
 node src/cli.mjs chat-intake listen
 ```
 
-Ctrl-C stops it. Only one listener runs for a cursor file. A listener that finds another owner in its lock file stops with an error and writes nothing more to the cursor and review files.
+Ctrl-C stops it. A listener owns its cursor file and its review file until it stops. A second one that names either file, also through a symbolic link or as its other file, is refused at start with a message that names the file. To run two listeners, give each its own `--cursors` and `--review`. They can share `--state`. A listener that finds another owner in one of its lock files stops with an error and writes nothing more to the two files.
 
 ## What it prints
 
@@ -134,7 +134,7 @@ Ctrl-C stops it. Only one listener runs for a cursor file. A listener that finds
 | `unverified` | Not confirmed. The reason follows, and a person has to look |
 | `gap` | A stretch of the channel that was not read. Check it by hand |
 
-`node src/cli.mjs chat-intake review` prints the unverified notifications and the gaps again. An unverified notification is not an incident: it is never written to `.state/webhooks.json`, and `runbooks preview`, `replay` and `execute` do not accept it.
+`node src/cli.mjs chat-intake review` prints the unverified notifications and the gaps again. It reads the two files one after the other, so with a running listener they can be a moment apart. An unverified notification is not an incident: it is never written to `.state/webhooks.json`, and `runbooks preview`, `replay` and `execute` do not accept it.
 
 ## What is confirmed, and how
 
@@ -160,7 +160,7 @@ It is recorded from Slack only when PagerDuty posts it as a new top-level messag
 
 These read no cluster and ask no provider: a post by a person, whatever name it uses; a post by a bot or app that is not pinned; a message with a workspace ID, bot ID or app ID that contradicts another one or the pinned one; a thread reply; an edited message; a shared or forwarded message; quoted text, also as plain `>` lines; a link preview; a format it does not know. Text in a message cannot choose a cluster, a command, a URL or a runbook. The harness's own posts, joins and topic changes are ignored without a line to review.
 
-Before an unverified message is stored, credential shapes, links, email addresses and mentions are removed, and the rest is cut to 240 characters. The text ends at the first word that names a credential or a file that holds one, such as `password`, `token`, `kubeconfig` or `client-key`, even when the rest is harmless. An alert ID that looks like a credential is not stored, printed or sent to the provider. The text of a post that is not from a pinned publisher is not stored at all.
+Before an unverified message is stored, invisible and control characters are dropped, long runs of combining marks are shortened and the text is normalized. Then credential shapes, links, email addresses and mentions are removed, and the rest is cut to 240 characters. The text ends at the first word that names a credential or a file that holds one, such as `password`, `token`, `kubeconfig` or `client-key`, even when the rest is harmless. An alert ID that looks like a credential is not stored, printed or sent to the provider. The text of a post that is not from a pinned publisher is not stored at all.
 
 ## Sleep, restarts and limits
 
@@ -185,15 +185,19 @@ A gap is printed and stored when a stretch of history was not read:
 | `.state/chat-intake.json` | For each channel the cursor, the gaps, the alerts that wait for a source and the announced messages. Also the times before which Slack and the sources are not asked |
 | `.state/chat-review.json` | The last 500 unverified notifications |
 
+Reports go to `outbox/webhooks/`, or below `--outbox`, under a name made from the occurrence. Processes with different stores do not see each other's rows or locks, so give them different `--outbox` folders as well.
+
+Any of the three files can be a symbolic link, also one whose target or folder does not exist yet. Links are followed first, and the file behind them is read, locked and written. The link stays. Links that lead in a circle, and any other error on the way, stop the command with a message. Two hard links to one file are not recognized as one file.
+
 `webhooks serve` and `chat-intake listen` can run at the same time, also with different `--outbox` folders. A short file lock guards the shared store, and a second lock for each alert, beside the store, keeps two processes from triaging one occurrence twice. Once chat intake has handled an occurrence, its recorded report counts wherever it was written.
 
-A lock that belongs to a live process on this machine is never taken over, however long that process is silent. A second process waits for a limited time and then gives up without writing: the receiver answers 500, so the provider sends the alert again, and the listener tries the alert again a minute later. The lock of a dead process is replaced at once. Keep the state files on a local disk that supports hard links, because one machine cannot tell whether a process on another one is alive.
+A lock that belongs to a live process on this machine is never taken over, however long that process is silent. A second process waits for a limited time and then gives up without writing: the receiver answers 500, so the provider sends the alert again, and the listener tries the alert again a minute later. There is one exception, for webhooks only: when the state folder cannot be written, the receiver still triages and writes its report, and takes its lock beside the report instead. Receivers with different `--outbox` folders do not keep each other from a second triage then, and no row is stored. The lock of a dead process is replaced at once. Keep the state files on a local disk that supports hard links, because one machine cannot tell whether a process on another one is alive.
 
 Containers that share the state folder but not their process ids are not protected. One of them sees the process of the other as dead and takes its lock. Run `webhooks serve` and `chat-intake listen` in one process id namespace. On Windows the start time of a process is not known, so a lock left by a dead process stays when its process id is in use again.
 
 A process that needs more than one lock takes them in this order:
 
-1. The listener lock, `.state/chat-intake.json.listener.lock`. A listener keeps it until it stops.
+1. The listener locks, `.state/chat-intake.json.listener.lock` and then `.state/chat-review.json.listener.lock`. A listener keeps both until it stops. One that cannot get the second gives up the first.
 2. The lock for one alert, `.state/webhooks.json.<20 hex characters>.lock`. The receiver and the listener keep it during a triage.
 3. The state lock of `runbooks execute`, `.state/runbook-executor.json.lock`.
 4. The loop lock, `.state/loop.lock`. The receiver and the listener never take 3 or 4, and `runbooks execute` never takes 1 or 2. After the command, `execute` takes 3 once more to save the result, while it still has 4. That cannot deadlock, because nobody waits for the loop lock: when it is taken, the run stops.
@@ -203,7 +207,7 @@ If a lock never goes away, remove it by hand:
 
 1. Stop `webhooks serve`, `chat-intake listen` and any other process that uses these state files, also in containers.
 2. Look at the `pid` and `host` in the lock file and check that this process is gone, or is a program that has nothing to do with the harness. If you cannot tell, leave the file.
-3. Delete only the files that end in `.lock` or have `.lock.takeover-` in their name, next to the state files: `.state/webhooks.json.lock`, `.state/webhooks.json.<20 hex characters>.lock` and `.state/chat-intake.json.listener.lock`. Never delete the `.json` files or `.state/loop.lock`, which belongs to the scheduled loops.
+3. Delete only the files that end in `.lock` or have `.lock.takeover-` in their name, next to the state files: `.state/webhooks.json.lock`, `.state/webhooks.json.<20 hex characters>.lock`, `.state/chat-intake.json.listener.lock` and `.state/chat-review.json.listener.lock`. Never delete the `.json` files or `.state/loop.lock`, which belongs to the scheduled loops.
 4. Start the processes again.
 
 ## Revoke access
@@ -278,5 +282,20 @@ The start time rule for Alertmanager and Grafana has three parts:
 - With other digits, with several occurrences there, or with a conflicting one, the message is unverified (`ambiguous-occurrence`), and no cluster is read. This also holds for a second chat message.
 - When the provider does not list the alert, the store is read again after its answer, so a start that was stored in the meantime counts.
 - If another start was stored while the message was being triaged, the message is unverified (`ambiguous-after-triage`). The report stays in `outbox/webhooks/` and belongs to no occurrence.
+
+**The scrubber.** Reports keep the description text of the provider, so `src/scrub.mjs` has to find what is secret in it. The whole harness uses that one scrubber.
+
+- Every rule looks at the same text and marks what it would hide. All marks are merged and hidden. No rule sees text that another rule changed.
+- The rules of 0.4.0, in their old order, are one of the inputs. So nothing is shown that 0.4.0 hid.
+- A name or a credential flag is looked for apart from its value. Where a quote can close one string or open the next, both readings are marked, and the rest of the line stays. A value in escaped quotes, as in JSON inside a string, ends at its own closing quote.
+- The rest of the line is hidden only when a name or a flag opens a quote that is not closed on that line, and for a private key with no end.
+- What is joined to the quoted value of a flag goes with it: `--password="a",orders` becomes `--password=[redacted]`.
+- Scrubbing a scrubbed text changes nothing.
+
+These stay, as in 0.4.0:
+
+- The later lines of a quoted value that goes over several lines.
+- What follows a comma, a semicolon, a quote or a closing bracket in a value without quotes, as `b` in `password=a,b`, and what is joined to a quoted value, as `b` in `password="a"b`. In `--client-key A,client_secret: B` both values are hidden, because each has its own name.
+- A value in typographic quotes, a sentence such as `the password is X`, `password => "X"`, and a flag and its value as two items of a list, `["--password", "X"]`.
 
 Microsoft Teams is not supported yet. The core in `src/chat-intake.mjs` holds nothing about Slack messages, so an adapter that polls can use it.

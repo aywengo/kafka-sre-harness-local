@@ -9,11 +9,12 @@
 // occurrence is not opened again.
 
 import { createHmac, createHash, randomBytes, timingSafeEqual } from "node:crypto";
-import { mkdir, readFile, realpath, rename, stat, unlink, writeFile } from "node:fs/promises";
+import { mkdir, readFile, rename, stat, unlink, writeFile } from "node:fs/promises";
 import http from "node:http";
 import https from "node:https";
 import path from "node:path";
 import { resolveCluster } from "./clusters.mjs";
+import { canonicalPath } from "./link-path.mjs";
 import { acquireFileLock, withStateLock } from "./lock.mjs";
 import { renderReport } from "./report.mjs";
 import { scrubText } from "./scrub.mjs";
@@ -397,7 +398,11 @@ function stateRecord(value) {
   return Boolean(value) && typeof value === "object" && !Array.isArray(value);
 }
 
-async function readState(file) {
+// The store is read, locked and written under one name, the one behind every
+// symbolic link, also before the store exists. When that name cannot be found, the
+// caller stops: the path as given could be a second name with a lock of its own.
+async function readState(stateFile) {
+  const file = await canonicalPath(stateFile);
   try {
     const text = await readFile(file, "utf8");
     const parsed = JSON.parse(text);
@@ -433,19 +438,16 @@ async function writeState(file, state) {
 // The lock of the store. While it is held no row changes, so what was read under it
 // is still true. It comes last: whoever holds it takes no other lock, reads no
 // cluster and sends no request. docs/chat-intake.md has the order of all locks.
-// A path through a symbolic link names the same store, so it has the same lock.
 export async function withOccurrenceLock(stateFile, fn, options) {
-  return withStateLock(`${await storeBehind(stateFile)}.lock`, fn, options);
+  return withStateLock(`${await canonicalPath(stateFile)}.lock`, fn, options);
 }
-
-const storeBehind = (stateFile) => realpath(stateFile).catch(() => stateFile);
 
 // The one way a row changes. The lock is held for a read, a merge and a rename,
 // never while a cluster is read, so the webhook receiver and the chat listener
 // cannot drop each other's rows.
 async function updateState(stateFile, change) {
   // Replacing the link itself would give the store a second name and lock.
-  const file = await storeBehind(stateFile);
+  const file = await canonicalPath(stateFile);
   return withOccurrenceLock(file, async (lock) => {
     const state = await readState(file);
     const result = await change(state);
@@ -711,7 +713,7 @@ async function applyAlert(runtime, integration, incoming, truncated) {
 async function lockAlert(runtime, scope, alert) {
   const wait = { timeoutMs: TRIAGE_WAIT_MS };
   try {
-    return await acquireFileLock(`${await storeBehind(runtime.stateFile)}.${path.basename(reportPath("", scope), ".md")}.lock`, wait);
+    return await acquireFileLock(`${await canonicalPath(runtime.stateFile)}.${path.basename(reportPath("", scope), ".md")}.lock`, wait);
   } catch (error) {
     // The receiver still writes its report when the state folder is read-only, so
     // it locks beside the report then. Nobody can record a row in that folder.
@@ -1331,6 +1333,8 @@ export async function runWebhookCommand({ positionals, flags, stdout, stderr, en
   await assertSecrets(config, env);
   const clustersPath = flagValue(flags, "clusters") || path.resolve("config/clusters.json");
   const clusterConfig = await loadClusters(clustersPath);
+  // A store path that cannot be resolved fails here, not at the first alert.
+  await canonicalPath(stateFile);
   const tlsMaterial = await loadTls(config);
   const runtime = {
     config,
