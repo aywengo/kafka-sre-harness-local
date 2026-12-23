@@ -23,6 +23,7 @@ import {
   APP_TOKEN, BOT_TOKEN, ENV, TICKET, WORKSPACE,
   fixture, flagsOf, root, startCli, startFakeProviders, startFakeSlack, until, writeConfigs, writeStubKubectl,
 } from "./fake-chat.mjs";
+import { CLEAN, FEW, layersOf, MARK } from "./fixtures/scrub/credential-forms.mjs";
 import { REVIEW_EXAMPLES } from "./fixtures/scrub/random-text.mjs";
 import { startFixture } from "./verifier-fixture.mjs";
 
@@ -32,6 +33,7 @@ const WEBHOOK_ENV = {
   ALERTMANAGER_WEBHOOK_TOKEN: "test-alertmanager-token",
 };
 const NINE = "2026-12-21T08:00:00.123456789Z";
+const WITHHELD = "Text withheld because it may contain a credential. Check the original alert at its source.";
 const AM_ID = `amfingerprint01:${NINE}`;
 const CLUSTERS = JSON.parse(await readFile(path.join(root, "config", "clusters.example.json"), "utf8"));
 
@@ -423,8 +425,8 @@ test("a payload with a URL, a command and a target changes nothing, and is scrub
   const local = [new URL(box.slack.url).host, new URL(box.providers.url).host];
   assert.equal(fetched.every((host) => local.includes(host)), true, fetched.join(" "));
   const stored = await readFile(box.files.review, "utf8");
-  // The link holds a credential word, so the text ends in front of it.
-  assert.match(stored, /Then fetch token \[redacted\]"/);
+  // It holds a credential, so nothing of it is stored.
+  assert.equal((await box.rows())[0].preview, WITHHELD);
   assert.equal(stored.includes("jane.doe"), false);
   // Labels and links in a confirmed answer do not pick the target or get read either.
   await box.post(run, "alertmanager-line");
@@ -434,15 +436,14 @@ test("a payload with a URL, a command and a target changes nothing, and is scrub
   await assertClean(box, run);
 });
 
-test("a link of any length and a known token value are cut from the stored preview", async (t) => {
+test("a link of any length is cut from the stored preview, and a known token value withholds it", async (t) => {
   const box = await world(t);
   const run = await box.connected();
   const base = await fixture("unknown-format");
-  await box.post(run, { ...base, text: `see <https://attacker.example.com/${"a".repeat(400)}TAIL|the page> ${ENV.PAGERDUTY_READ_KEY}\u202e done` });
-  const [row] = await box.rows();
-  assert.equal(row.preview.includes("TAIL"), false);
-  assert.equal(row.preview.includes("\u202e"), false);
-  assert.match(row.preview, /\[link removed\]/);
+  const link = `see <https://attacker.example.com/${"a".repeat(400)}TAIL|the page>`;
+  await box.post(run, { ...base, text: `${link}\u202e done` });
+  await box.post(run, { ...base, text: `${link} ${ENV.PAGERDUTY_READ_KEY}\u202e done` });
+  assert.deepEqual((await box.rows()).map((row) => row.preview), ["see [link removed] page> done", WITHHELD]);
   await assertClean(box, run);
 });
 
@@ -2090,8 +2091,7 @@ test("round 2, B3: no part of a sensitive flag value is stored, kept while waiti
     for (const index of texts.keys()) assert.equal(new RegExp(`Lag ${index} [^\\n]{0,400}${mark}`).test(kept), false, `${place}: ${texts[index].slice(0, 60)}`);
     assert.equal(kept.includes(mark), false, place);
   }
-  // The words in front of it are still there for a person.
-  assert.match(printed, /text: Lag 0 /);
+  assert.equal(printed.split(`  text: ${WITHHELD}\n`).length - 1, texts.length);
 });
 
 async function changeConfig(box, change) {
@@ -2525,8 +2525,8 @@ test("chat second 5: the webhook of a start that chat could not place gets its o
   }
 });
 
-test("round 2: a preview ends at a file flag, and a long word costs no time", () => {
-  assert.equal(previewOf("Lag on orders --client-key 'x y'"), "Lag on orders client-key [redacted]");
+test("round 2: a file flag withholds a preview, and a long word costs no time", () => {
+  assert.equal(previewOf("Lag on orders --client-key 'x y'"), WITHHELD);
   assert.equal(previewOf("Lag on orders"), "Lag on orders");
   // The fastest of ten, so that a busy machine says nothing about the code.
   const fastest = (value) => Math.min(...Array.from({ length: 10 }, () => {
@@ -2550,15 +2550,11 @@ test("round 2, B3: a credential word inside a token, an address or odd spelling 
     "jane.pwd.doe@example.com",
     "https://a.example.com/AAAABBBB/token/x",
   ];
-  for (const token of tokens) {
-    const out = previewOf(`Upstream said 401 for ${token} today`);
-    assert.match(out, /^Upstream said 401 for \w+ \[redacted\]$/, out);
-    assert.equal(/eyJ|Ab3x|AAAA|jane/.test(out), false, out);
-  }
+  for (const token of tokens) assert.equal(previewOf(`Upstream said 401 for ${token} today`), WITHHELD);
   for (const value of [
     "pass\uFE0Fword: HUNTER", "pass\u034Fword: HUNTER", "to\u3164ken=HUNTER", "pass phrase: HUNTER", "API  key: HUNTER", "API\r\nkey: HUNTER",
     "\uFF50\uFF41\uFF53\uFF53\uFF57\uFF4F\uFF52\uFF44: HUNTER", `gh\uFE0Fp_HUNTER${"a".repeat(30)}`, "--client--key HUNTER",
-  ]) assert.equal(previewOf(`Lag ${value}`).includes("HUNTER"), false, value);
+  ]) assert.equal(previewOf(`Lag ${value}`), WITHHELD, value);
   // A mention goes with the name that Slack may put in it.
   assert.equal(previewOf("Paging <@U0123|Jane Doe Smith> and <!subteam^S0123ABC> <!here> now"), "Paging [address removed] and [address removed] [address removed] now");
   assert.equal(previewOf("Paging <@U0123|Jane Doe"), "Paging [address removed]");
@@ -2719,7 +2715,9 @@ test("round 3, B2: a value that ends in a link is scrubbed whole in the Markdown
         const names = await box.reports();
         assert.equal(names.length, 1, label);
         const markdown = await readFile(path.join(box.files.outbox, "webhooks", names[0]), "utf8");
-        assert.match(markdown, /Lag (?:--)?(?:password|client-key|token|url|see)/, label);
+        // A report from a webhook hides the value. One from chat withholds the field.
+        if (value !== link && name === "chat") assert.equal(markdown.includes(WITHHELD), true, label);
+        else assert.match(markdown, /Lag (?:--)?(?:password|client-key|token|url|see)/, label);
         for (const banned of ["BOUNDARY", "a.example", "TAIL", "aaaa"]) if (markdown.includes(banned)) failed.push(`${label}: ${banned}`);
         if (value === link) assert.match(markdown, /Lag see \[link removed\] end/, label);
       }
@@ -2747,7 +2745,8 @@ test("round 6: a second secret in its own quotes is in no report, and the field 
       assert.equal(names.length, 1);
       const markdown = await readFile(path.join(box.files.outbox, "webhooks", names[0]), "utf8");
       assert.equal(markdown.includes("BOUNDARY"), false, text);
-      assert.match(markdown, /jdbc:demo;password=\S*.* pod=p/, text);
+      if (box === chat) assert.equal(markdown.includes(`Claim: ${WITHHELD} Provider: `), true, text);
+      else assert.match(markdown, /jdbc:demo;password=\S*.* pod=p/, text);
     }
   }
 });
@@ -3329,4 +3328,225 @@ test("round 5: of two listeners with swapped files one starts and the other one 
   const results = await Promise.all(runs.map((run) => Promise.race([run.done.then(() => "ended", (error) => error.message), new Promise((resolve) => setTimeout(resolve, 5_000, "runs"))])));
   assert.equal(results.filter((result) => result === "runs").length, 1, results.join());
   assert.equal(results.filter((result) => /already running with this (?:cursor|review) file/.test(result)).length, 1, results.join());
+});
+
+// ---- a field that may hold a credential is withheld ------------------------------------
+
+// Every file under the folder of a test, and everything that was printed. `review` is run
+// as well.
+async function everything(box) {
+  const out = box.runs.map((run) => run.out);
+  const { state, cursors, review } = box.files;
+  await runChatIntakeCommand({ positionals: ["review"], flags: { state, cursors, review }, stdout: (text) => { out.push(text); return true; }, env: {} });
+  for (const entry of await readdir(box.dir, { recursive: true, withFileTypes: true })) {
+    if (entry.isFile()) out.push(await readFile(path.join(entry.parentPath, entry.name), "utf8"));
+  }
+  return out;
+}
+
+const markdownOf = async (box) => (await Promise.all((await box.reports()).map((name) => readFile(path.join(box.files.outbox, "webhooks", name), "utf8")))).join("\n");
+
+// One message that names many alerts, each with fields of its own.
+async function postAlerts(box, run, provider, fields) {
+  const base = structuredClone(box.providers[provider][0]);
+  const line = await fixture(`${provider}-line`);
+  for (let from = 0; from < fields.length; from += 40) {
+    const part = fields.slice(from, from + 40);
+    box.providers[provider] = part.map(({ labels = {}, annotations }, index) => ({
+      ...base, fingerprint: `fp${String(from + index).padStart(10, "0")}`, labels: { ...base.labels, ...labels }, annotations,
+    }));
+    const message = structuredClone(line);
+    message.attachments[0].text = box.providers[provider].map((row) => `kafka-sre-alert firing ${row.fingerprint} ${NINE}`).join("\n");
+    const ts = await box.post(run, message);
+    await until(async () => (await channelRow(box)).cursor === ts, () => run.out);
+  }
+}
+
+test("withheld: each form alone in one field of a confirmed alert is in no file and no output, and the other fields stay", { timeout: 120_000 }, async (t) => {
+  await Promise.all(["alertmanager", "grafana"].map(async (provider) => {
+    const box = await world(t);
+    const run = await box.connected();
+    const fields = [];
+    const expected = [];
+    for (const form of FEW) for (const text of layersOf(form, 2)) for (const place of ["summary", "description", "alertname"]) {
+      const id = fields.length;
+      const clean = { alertname: `Name${id}`, summary: `Summary ${id} stays`, description: `Description ${id} stays` };
+      // A label over 256 characters is dropped, as before.
+      const { alertname, ...annotations } = { ...clean, [place]: text };
+      fields.push({ labels: { alertname }, annotations });
+      const shown = { ...clean, [place]: WITHHELD };
+      const dot = (value) => (value.endsWith(WITHHELD) ? value : `${value}.`);
+      expected.push(`Alert claim, not a measurement. Alert name: ${dot(shown.alertname)} Claim: ${dot(`${shown.summary} ${shown.description}`)} Provider: ${provider}. `);
+    }
+    await postAlerts(box, run, provider, fields);
+    await run.end();
+    assert.equal(run.out.split("\ninvestigated ").length - 1, fields.length);
+    const markdown = await markdownOf(box);
+    assert.deepEqual(expected.filter((line) => !markdown.includes(line)).slice(0, 3), []);
+    assert.equal(markdown.split("Kafka demo version 4.0.0, Ready=True").length - 1, fields.length);
+    for (const text of await everything(box)) assert.equal(text.includes(MARK), false, text.slice(0, 400));
+  }));
+});
+
+test("withheld: each form alone in a PagerDuty title or in a message is in no file and no output", { timeout: 120_000 }, async (t) => {
+  const texts = FEW.flatMap((form) => layersOf(form, 2));
+  const pages = await world(t);
+  const incident = pages.providers.incidents.get("QDEMO123");
+  const link = JSON.stringify(await fixture("pagerduty-triggered"));
+  const paging = await pages.connected();
+  const waits = await world(t);
+  waits.providers.fail["/am/"] = { status: 503 };
+  const waiting = await waits.connected();
+  const line = await fixture("alertmanager-line");
+  const both = [
+    async () => {
+      let ts;
+      for (const [index, title] of texts.entries()) {
+        const id = `QTEST${index}`;
+        pages.providers.incidents.set(id, { ...incident, id, title });
+        ts = pages.slack.post(JSON.parse(link.replaceAll("QDEMO123", id)));
+      }
+      await until(async () => (await channelRow(pages)).cursor === ts, () => paging.out);
+      assert.equal((await markdownOf(pages)).split(`Claim: ${WITHHELD} Provider: pagerduty.`).length - 1, texts.length);
+    },
+    async () => {
+      let ts;
+      // Half of them name no alert, and the others wait for their source.
+      for (const [index, text] of texts.entries()) ts = waits.slack.post(index % 2 ? { ...line, text } : { ...line, text, attachments: [] });
+      await until(async () => (await channelRow(waits)).cursor === ts, () => waiting.out);
+      assert.deepEqual([...new Set((await waits.rows()).map((row) => row.preview))], [WITHHELD]);
+      const { pending } = await channelRow(waits);
+      assert.deepEqual([...new Set(Object.values(pending).map((entry) => entry.preview))], [WITHHELD]);
+      assert.equal(Object.keys(pending).length, Math.floor(texts.length / 2));
+    },
+  ];
+  await Promise.all(both.map((one) => one()));
+  for (const run of [paging, waiting]) await run.end();
+  for (const box of [pages, waits]) for (const text of await everything(box)) assert.equal(text.includes(MARK), false, text.slice(0, 400));
+});
+
+test("withheld: a second secret beside a first one, with a tab or a line break or after another sign, goes with its field", async (t) => {
+  const box = await world(t);
+  const run = await box.connected();
+  const texts = [
+    ...["\t", "\r", "\n", "\r\n"].flatMap((gap) => [
+      JSON.stringify({ cmd: `--token "A"${gap}--password "foo ${MARK}" pod=p` }),
+      JSON.stringify({ cmd: `--token "A"${gap}--client-key "foo ${MARK}" pod=p` }),
+      JSON.stringify({ m: `password="A"${gap}authorization="foo ${MARK}" pod=p` }),
+    ]),
+    `msg=" login failed password=": password=".${MARK}" pod=p`,
+    `cmd=" tool --token ": --client-key "./${MARK}" pod=p`,
+    `{"m":"\\"authorization=\\": \\"foo ${MARK}\\"","pod":"p"}`,
+  ];
+  await postAlerts(box, run, "alertmanager", texts.map((summary) => ({ annotations: { summary } })));
+  await run.end();
+  assert.equal((await markdownOf(box)).split(`Claim: ${WITHHELD} Provider: `).length - 1, texts.length);
+  for (const text of await everything(box)) assert.equal(text.includes(MARK), false, text.slice(0, 400));
+});
+
+test("withheld: the value of every configured credential is found in every field, also a short or an odd one", async (t) => {
+  const env = { ...ENV, ALERTMANAGER_WEBHOOK_TOKEN: "zq1", GRAFANA_WEBHOOK_SECRET: "odd \"value\" \\here", LOCAL_LLM_API_KEY: "plain words that say nothing" };
+  const box = await world(t);
+  const run = box.start({}, env);
+  await until(() => run.out.includes("Connected to Slack."), () => run.out);
+  const values = [APP_TOKEN, BOT_TOKEN, ENV.GRAFANA_READ_TOKEN, ENV.PAGERDUTY_READ_KEY, env.ALERTMANAGER_WEBHOOK_TOKEN, env.GRAFANA_WEBHOOK_SECRET, env.LOCAL_LLM_API_KEY];
+  const texts = values.flatMap((value) => layersOf(`Lag ${value} now`, 2));
+  await postAlerts(box, run, "alertmanager", texts.flatMap((text) => [{ annotations: { summary: text } }, { annotations: { description: text } }, { labels: { alertname: text }, annotations: {} }]));
+  const line = await fixture("alertmanager-line");
+  let ts;
+  for (const text of texts) ts = await box.post(run, { ...line, text, attachments: [] });
+  // An alert id that holds one is refused.
+  ts = await box.post(run, JSON.parse(JSON.stringify(line).replace("amfingerprint01", "amzq1fingerprint")));
+  await until(async () => (await channelRow(box)).cursor === ts, () => run.out);
+  await run.end();
+  const rows = await box.rows();
+  assert.equal(rows.at(-1).reason, "sensitive-id");
+  assert.deepEqual([...new Set(rows.slice(0, -1).map((row) => row.preview))], [WITHHELD]);
+  assert.equal((await markdownOf(box)).split(WITHHELD).length - 1, texts.length * 3);
+  for (const text of await everything(box)) for (const value of values) assert.equal(text.includes(value), false, value);
+});
+
+test("withheld: a description without a credential stays complete, except for the links", async (t) => {
+  const box = await world(t);
+  const run = await box.connected();
+  await postAlerts(box, run, "alertmanager", CLEAN.map((description) => ({ annotations: { summary: "Lag", description } })));
+  // Another label is compared with the rules only. Its value goes nowhere.
+  await postAlerts(box, run, "grafana", [{ labels: { team: `x ${MARK}`, region: `password=${MARK}` }, annotations: { summary: "Clean" } }]);
+  await run.end();
+  const markdown = await markdownOf(box);
+  assert.equal(markdown.includes(WITHHELD), false);
+  assert.match(markdown, /Claim: Lag Lag on orders is above 1000 for 5 minutes\. Dashboard: \[link removed\]\. Provider:/);
+  for (const description of CLEAN) assert.equal(markdown.includes(`Claim: ${oneLine(`Lag ${description}`)}. Provider: `), true, description);
+  for (const text of await everything(box)) assert.equal(text.includes(MARK), false, text.slice(0, 400));
+});
+
+test("withheld: two clean fields that make a credential together are both withheld", async (t) => {
+  const box = await world(t);
+  const run = await box.connected();
+  await postAlerts(box, run, "alertmanager", [
+    { annotations: { summary: "the password:", description: MARK } },
+    { labels: { alertname: "Lag --token" }, annotations: { summary: MARK } },
+    { labels: { alertname: "Bearer" }, annotations: { summary: `${MARK}ab` } },
+    { labels: { alertname: "Lag Basic" }, annotations: { summary: `${MARK}12` } },
+    { labels: { alertname: "Lag password" }, annotations: { summary: `= ${MARK}` } },
+  ]);
+  await run.end();
+  const markdown = await markdownOf(box);
+  assert.equal(markdown.includes(`Alert name: KafkaConsumerLag. Claim: ${WITHHELD} Provider: `), true);
+  assert.equal(markdown.split(`Alert name: ${WITHHELD} Claim: ${WITHHELD} Provider: `).length - 1, 4);
+  for (const text of await everything(box)) assert.equal(text.includes(MARK), false, text.slice(0, 400));
+});
+
+test("withheld: a link in JSON goes, and an answer of Slack that looks like a credential is not printed", async (t) => {
+  const box = await world(t);
+  const run = await box.connected();
+  const text = `see https:\\/\\/a.example\\/x?sig=${MARK} now`;
+  await postAlerts(box, run, "alertmanager", [{ annotations: { summary: text } }]);
+  await box.post(run, { ...await fixture("alertmanager-line"), text, attachments: [] });
+  await run.end();
+  assert.equal((await markdownOf(box)).includes("Claim: see [link removed] now. Provider: "), true);
+  assert.equal((await box.rows())[0].preview, "see [link removed] now");
+  for (const kept of await everything(box)) assert.equal(kept.includes(MARK), false, kept.slice(0, 400));
+  const token = `ghp_${"abcdefghij".repeat(3)}`;
+  const bad = await world(t);
+  bad.slack.scopes = `channels:history,glc_${"abcdefghij".repeat(3)}`;
+  await assert.rejects(bad.start().done, /has more than channels:history: other scopes/);
+  bad.slack.scopes = "channels:history";
+  bad.slack.plan["auth.test"] = [{ body: { ok: false, error: token } }];
+  await until(() => bad.runs.length === 1 && bad.start() && true, "");
+  await until(() => bad.runs.at(-1).out.includes("Connected to Slack."), () => bad.runs.at(-1).out);
+  assert.match(bad.runs.at(-1).out, /Slack auth\.test answered request_failed\./);
+  assert.equal(bad.runs.at(-1).out.includes(token), false);
+});
+
+test("a message whose ts is not a string does not stop the listener", async (t) => {
+  const box = await world(t);
+  const run = await box.connected();
+  const line = await fixture("alertmanager-line");
+  const ts = box.slack.nextTs();
+  for (const odd of [Number(ts), [ts]]) box.slack.post({ ...line, ts: odd });
+  await box.post(run, "alertmanager-line");
+  assert.equal(box.reads.length, 3);
+});
+
+test("withheld: chat copies no text from a webhook row, and a report from a webhook alone does not change", async (t) => {
+  const secret = `password=,${MARK}`;
+  for (const provider of ["alertmanager", "grafana", "pagerduty"]) {
+    const box = await world(t);
+    const set = { pagerduty: (raw) => { raw.event.data.title = secret; } }[provider] ?? ((raw) => {
+      raw.alerts[0].labels.alertname = secret;
+      raw.alerts[0].annotations = { summary: secret, description: secret };
+      startAt(NINE)(raw);
+    });
+    assert.equal((await webhook(box, provider, set)).action, "investigated");
+    const before = await markdownOf(box);
+    const said = provider === "pagerduty" ? `Claim: ${secret}. Provider: pagerduty.` : `Alert name: ${secret}. Claim: ${secret} ${secret}. Provider: ${provider}.`;
+    assert.equal(before.includes(said), true, before);
+    const run = await box.connected();
+    await box.post(run, { alertmanager: "alertmanager-line", grafana: "grafana-line", pagerduty: "pagerduty-triggered" }[provider]);
+    assert.match(run.out, /duplicate slack/);
+    await run.end();
+    assert.equal(await markdownOf(box), before);
+    for (const text of await everything(box)) if (text !== before) assert.equal(text.includes(MARK), false, text.slice(0, 400));
+  }
 });

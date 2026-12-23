@@ -7,7 +7,8 @@
 // come from that answer. A URL in a message is never fetched, a redirect is
 // never followed, and every answer that is not a clear yes is unconfirmed.
 
-import { annotationText, normalizeTimestamp, oneLine, pickLabels, allowedLabelKeys } from "./webhooks.mjs";
+import { normalizeTimestamp, oneLine, pickLabels, allowedLabelKeys } from "./webhooks.mjs";
+import { credentialGuard, WITHHELD } from "./withhold.mjs";
 
 export const MAX_SOURCE_BYTES = 8 * 1024 * 1024;
 const SOURCE_TIMEOUT_MS = 15_000;
@@ -159,6 +160,29 @@ export function sameStart(messageStart, apiStart) {
   return messageStart === apiStart;
 }
 
+// What a report says of the provider's own text. Each field is checked as it came,
+// before it is joined, cut or cleaned, and one that may hold a credential is replaced
+// as a whole. What is left is cut so that this sentence stays complete.
+export function claimText(fields, guard, max) {
+  const shown = fields.filter((field) => typeof field === "string" && field.trim() !== "")
+    .map((field) => (guard.holds(field) ? WITHHELD : field));
+  // A name at the end of one field can have its value in the next one.
+  if (guard.holds(shown.join(" "))) return WITHHELD;
+  const left = shown.filter((field) => field === WITHHELD).length;
+  // A link in JSON can have a backslash before each slash.
+  const clean = (text, room) => oneLine(text.replace(/https?:(?:\\{1,8}(?:\/|u002f)){2}\S*/gi, "[link removed]"), room);
+  if (left === 0) return clean(shown.join(" "), max);
+  const room = Math.max(0, max - left * (WITHHELD.length + 1));
+  return shown.map((field) => (field === WITHHELD ? field : clean(field, room))).filter(Boolean).join(" ");
+}
+
+// The alert name and the claim stand side by side in a report. Each one is clean by
+// itself. When they are not clean together, neither of them is shown.
+function together(alertname, claim, guard) {
+  if (!alertname || !claim || !guard.holds(`${alertname} ${claim}`)) return { alertname, claim };
+  return { alertname: WITHHELD, claim: WITHHELD };
+}
+
 async function confirmGroupAlert(integration, source, ref, token, options) {
   const route = integration.provider === "grafana" ? "/api/alertmanager/grafana/api/v2/alerts" : "/api/v2/alerts";
   const headers = { accept: "application/json" };
@@ -181,7 +205,10 @@ async function confirmGroupAlert(integration, source, ref, token, options) {
   const [{ row }] = near;
   if (row.status?.state === "suppressed") return no("suppressed-at-source");
   if (row.status?.state !== "active") return no("not-active-at-source");
+  // The labels are compared with the local rules and go nowhere else. The alert name
+  // is the only one that is shown.
   const labels = pickLabels(row.labels, allowedLabelKeys(integration));
+  const annotations = row.annotations && typeof row.annotations === "object" ? row.annotations : {};
   return {
     ok: true,
     alert: {
@@ -189,8 +216,7 @@ async function confirmGroupAlert(integration, source, ref, token, options) {
       occurrenceId: ref.occurrenceId,
       lookupId: ref.lookupId,
       labels,
-      alertname: typeof labels.alertname === "string" ? labels.alertname : "",
-      claim: annotationText(row.annotations),
+      ...together(claimText([labels.alertname], options.guard, 80), claimText([annotations.summary, annotations.description], options.guard, 240), options.guard),
       serviceId: "",
     },
   };
@@ -219,18 +245,20 @@ async function confirmIncident(source, ref, token, options) {
       occurredAt,
       labels: Object.create(null),
       alertname: "",
-      claim: oneLine(incident.title, 240),
+      claim: claimText([incident.title], options.guard, 240),
       serviceId,
     },
   };
 }
 
-// source is { baseUrl, tokenEnv } from the local config, or undefined.
-export async function confirmAlert(integration, source, ref, { env, fetchImpl, signal } = {}) {
+// source is { baseUrl, tokenEnv } from the local config, or undefined. guard says
+// which text may hold a credential.
+export async function confirmAlert(integration, source, ref, { env, fetchImpl, signal, guard } = {}) {
   if (!source) return no("source-not-configured");
   const token = source.tokenEnv ? env?.[source.tokenEnv] ?? "" : "";
   if (source.tokenEnv && !token) return no("source-not-configured");
+  const options = { fetchImpl, signal, guard: guard ?? credentialGuard([token]) };
   return integration.provider === "pagerduty"
-    ? confirmIncident(source, ref, token, { fetchImpl, signal })
-    : confirmGroupAlert(integration, source, ref, token, { fetchImpl, signal });
+    ? confirmIncident(source, ref, token, options)
+    : confirmGroupAlert(integration, source, ref, token, options);
 }

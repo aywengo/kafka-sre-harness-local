@@ -19,6 +19,7 @@ import { acquireFileLock, withStateLock } from "./lock.mjs";
 import { renderReport } from "./report.mjs";
 import { scrubText } from "./scrub.mjs";
 import { triage } from "./triage.mjs";
+import { WITHHELD } from "./withhold.mjs";
 
 export const LAG_UNVERIFIED = "Consumer lag is unverified: offsets were not read. Healthy pods do not confirm the lag the alert claims.";
 export const DEFAULT_MAX_BODY = 256 * 1024;
@@ -340,13 +341,28 @@ function configuredTarget(clusterConfig, rule) {
   return { ok: true, environment, namespace: rule.namespace };
 }
 
+const LEAD = "Alert claim, not a measurement.";
+
 function claimFor(alert) {
+  if (alert.confirmed === true) return confirmedClaim(alert);
   const name = oneLine(alert.alertname, 80);
   const text = oneLine(alert.claim, 240);
-  const bits = ["Alert claim, not a measurement."];
+  const bits = [LEAD];
   if (name) bits.push(`Alert name: ${name}.`);
   if (text) bits.push(`Claim: ${text}.`);
   return bits.join(" ");
+}
+
+// alert-sources.mjs has checked and cut both fields of an alert from chat. The
+// sentence that stands for a withheld one is not cut again.
+function confirmedClaim(alert) {
+  const said = (name, text) => [LEAD, ...[["Alert name", name], ["Claim", text]].filter(([, value]) => value)
+    .map(([label, value]) => `${label}: ${value}${value.endsWith(WITHHELD) ? "" : "."}`)].join(" ");
+  const claim = said(alert.alertname, alert.claim);
+  // Each field is clean by itself. When it is not any more beside the other one or
+  // beside the sentence that follows, neither of them is shown.
+  const joined = `${claim} Provider`;
+  return scrubText(joined) === joined ? claim : said(alert.alertname && WITHHELD, alert.claim && WITHHELD);
 }
 
 function incidentFor(provider, integration, target, alert, truncated) {

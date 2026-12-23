@@ -88,7 +88,7 @@ const API_KEY_PREFIX = /\bsk-(?:ant-[A-Za-z0-9_-]{20,}|proj-[A-Za-z0-9_-]{20,}|[
 // dashes in front (KAFKA_PASSWORD, ssl.keystore.password), and may then add
 // key or value (secretKey, AWS_SECRET_ACCESS_KEY, clientSecretValue). Nothing
 // else may follow the word, so token-expiry, tokens and secretName are left alone.
-const SECRET_WORDS = "(?:password|passwd|passphrase|secret|token|api[_-]?key|private[_-]?key|access[_-]?key|credentials?)(?:[_.-]?(?:key|value))?";
+export const SECRET_WORDS = "(?:password|passwd|passphrase|secret|token|api[_-]?key|private[_-]?key|access[_-]?key|credentials?)(?:[_.-]?(?:key|value))?";
 const SECRET_PAIR = new RegExp(`([\\w.-]{0,32}${SECRET_WORDS}["']?\\s*[:=]\\s*)(?!\\[redacted\\])(?:"[^"\\n]*"|'[^'\\n]*'|["']?[^\\s"',;)}\\]]+)`, "gi");
 const AUTH_HEADER = /\b(authorization["']?\s*[:=]\s*["']?)(?:bearer\s+|basic\s+)?[^\s"',;]+/gi;
 const BEARER = /\b(bearer\s+)[A-Za-z0-9._~+/=-]{8,}/gi;

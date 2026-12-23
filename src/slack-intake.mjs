@@ -138,7 +138,7 @@ async function call(method, params, token, { apiUrl, httpMethod, intake }) {
       continue;
     }
     if (!response.ok || body?.ok !== true) {
-      const code = typeof body?.error === "string" && /^[a-z0-9_]{1,64}$/.test(body.error) ? body.error : "request_failed";
+      const code = typeof body?.error === "string" && /^[a-z0-9_]{1,64}$/.test(body.error) && !intake.holds(body.error) ? body.error : "request_failed";
       throw new SlackError(`Slack ${method} answered ${code}.`, { fatal: FATAL.has(code) });
     }
     return { body, scopes: response.headers.get("x-oauth-scopes") };
@@ -221,8 +221,9 @@ function textsOf(message) {
     block.accessory?.url,
     ...(Array.isArray(block.elements) ? block.elements.map((element) => element?.url) : []),
   ));
-  const texts = [...titles, ...bodies, ...parts].map((text) => text.slice(0, 40_000));
-  return { texts, preview: unescapeText([...titles, ...bodies, ...parts][0] ?? "") };
+  const all = [...titles, ...bodies, ...parts];
+  // The preview is not cut here: it is checked for credentials as it came.
+  return { texts: all.map((text) => text.slice(0, 40_000)), preview: unescapeText(all[0] ?? "") };
 }
 
 // What the harness itself writes. A report that comes back into the channel,
@@ -257,7 +258,7 @@ function slackChannel(entry, { settings, self, intake, token }) {
   const read = async (params) => {
     const { body } = await call("conversations.history", { channel: entry.id, ...params }, token, { apiUrl: settings.apiUrl, httpMethod: "GET", intake });
     if (!Array.isArray(body.messages)) throw new SlackError("Slack conversations.history gave no messages.");
-    const notes = body.messages.filter((message) => isObject(message) && message.type === "message" && MESSAGE_TS.test(String(message.ts)))
+    const notes = body.messages.filter((message) => isObject(message) && message.type === "message" && typeof message.ts === "string" && MESSAGE_TS.test(message.ts))
       .map((message) => noteFromMessage(message, { workspaceId: settings.workspaceId, channel: entry, self }));
     return { body, notes };
   };
@@ -297,7 +298,7 @@ async function identify(settings, token, intake) {
   } else {
     const granted = new Set(scopes.split(",").map((scope) => scope.trim()).filter(Boolean));
     const missing = [...wanted].filter((scope) => !granted.has(scope));
-    const extra = [...granted].filter((scope) => !wanted.has(scope)).filter((scope) => /^[a-z._:-]{1,64}$/.test(scope));
+    const extra = [...granted].filter((scope) => !wanted.has(scope)).filter((scope) => /^[a-z._:-]{1,64}$/.test(scope) && !intake.holds(scope));
     if (missing.length > 0) throw new SlackError(`The Slack bot token lacks ${missing.join(", ")}.`, { fatal: true });
     if (granted.size > wanted.size) throw new SlackError(`The Slack bot token has more than ${[...wanted].join(", ")}: ${extra.join(", ") || "other scopes"}. Remove them and reinstall the app.`, { fatal: true });
   }
@@ -396,7 +397,7 @@ function runSocket(address, { settings, self, channels, wake, intake, WebSocketI
       const channel = channels.find((item) => item.slackId === event.channel);
       if (!channel) return;
       const topLevel = event.thread_ts === undefined || event.thread_ts === event.ts;
-      if (event.hidden === true || !POSTED.has(event.subtype) || !topLevel || !MESSAGE_TS.test(String(event.ts))) {
+      if (event.hidden === true || !POSTED.has(event.subtype) || !topLevel || typeof event.ts !== "string" || !MESSAGE_TS.test(event.ts)) {
         intake.print(`ignored ${channel.label}: an edit, a deletion, a thread reply or a channel change is not an alert.\n`);
         return;
       }

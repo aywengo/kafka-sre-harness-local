@@ -23,8 +23,8 @@ import { confirmAlert, parseBaseUrl, parseNotification } from "./alert-sources.m
 import { canonicalPath } from "./link-path.mjs";
 import { acquireFileLock, FileLockTimeoutError, NotALockError } from "./lock.mjs";
 import { parseSlackIntake, startSlackIntake } from "./slack-intake.mjs";
-import { scrubText } from "./scrub.mjs";
 import { applyConfirmedAlert, knownToChat, loadWebhookConfig, oneLine, withOccurrenceLock } from "./webhooks.mjs";
+import { credentialGuard, plainText, WITHHELD } from "./withhold.mjs";
 
 const OFF_MISSING = "Chat intake is off. No chat intake config file was found. Copy config/chat-intake.example.json and set enabled to true.\n";
 const OFF_DISABLED = "Chat intake is off. Set enabled to true in the chat intake config to connect.\n";
@@ -35,6 +35,8 @@ const FOREIGN_VARIABLES = new Set([
   "SLACK_TOKEN", "SLACK_REFRESH_TOKEN", "SLACK_WEBHOOK_URL", "TEAMS_WEBHOOK_URL", "EMAIL_TO",
   "JIRA_API_TOKEN", "JIRA_EMAIL", "LOCAL_LLM_API_KEY",
 ]);
+// Two of them are addresses and not credentials.
+const NOT_A_SECRET = new Set(["EMAIL_TO", "JIRA_EMAIL"]);
 const readNote = (reason) => (["intake-failed", "ambiguous-after-triage", "too-many-waiting"].includes(reason) ? "" : " No cluster was read.");
 const MAX_REVIEW_ROWS = 500;
 const MAX_GAPS = 1_000;
@@ -50,10 +52,9 @@ const RETRY_FOR_MS = 60 * 60_000;
 const RETRY_EVERY_MS = 60_000;
 const MAX_PENDING = 5_000;
 const MAX_PREVIEW_INPUT = 20_000;
-// A preview is for a person to recognize a message, so it ends at the first word
-// that names a credential or a file that holds one, and at a key. The value can
-// follow on the next line, in a table, after more words or without its closing
-// quote, and nobody can say where it stops.
+// A preview is for a person to recognize a message, so one word that names a
+// credential or a file that holds one is enough to withhold it. The value can follow
+// on the next line, in a table or after more words.
 const CREDENTIAL_WORD = /(pass[\s_-]{0,3}(?:word|wd|phrase|code)|pwd|secret|token|(?:api|private|access|client)[\s_-]{0,3}key|credential|bearer|authorization|\bbasic\s|kube[\s_-]{0,3}config|client[\s_-]{0,3}certificate)|-----BEGIN /i;
 const SLACK_TOKEN_SHAPE = /^(?:xoxe\.)?(?:xox[a-z]|xapp|xwfp)-/;
 
@@ -226,34 +227,22 @@ async function createMissing(file, value) {
 const loadCursors = (file) => readJson(file, { version: 1, channels: {} }, (value) => isObject(value.channels) && Object.values(value.channels).every(isObject), "Chat intake cursor file");
 const loadReview = (file) => readJson(file, { version: 1, notifications: [] }, (value) => Array.isArray(value.notifications), "Chat intake review file");
 
-// What a person reads of a message. The text ends at the first credential word, and
-// that is decided first, on text that nothing has replaced or cut yet except at the
-// length limit: a word that was removed could hold the closing quote of a value.
-// Characters that do not show could split a credential word, and control characters
-// could move the cursor of a terminal, so both go before that. The whole word around
-// the match goes: it can be a token or an address that only happens to hold it, and
-// its first half would no longer look like one.
-export function previewOf(text, hide = (value) => value) {
-  let out = hide(String(text ?? ""));
+// What a person reads of a message. The whole text is checked first, as it came. A
+// text that may hold a credential is not shown at all. Otherwise a whole word that
+// holds a link goes, however long the link is, and so does an email address or a
+// mention, which can hold a name with spaces.
+export function previewOf(text, guard = credentialGuard()) {
+  const value = String(text ?? "");
+  if (guard.holds(value, CREDENTIAL_WORD)) return WITHHELD;
+  let out = value;
   if (out.length > MAX_PREVIEW_INPUT) {
-    // A word cut in half would not show its shape, so it goes as well.
+    // A word cut in half would not show what it is, so it goes as well.
     let end = MAX_PREVIEW_INPUT;
     while (end > 0 && !/\s/.test(out[end - 1])) end -= 1;
     out = out.slice(0, end);
   }
-  // Normalizing sorts a run of combining marks, which is slow for a very long one.
-  // eslint-disable-next-line no-control-regex
-  out = hide(out.replace(/(\p{M}{8})\p{M}+/gu, "$1").normalize("NFKC").replace(/[\t-\r]/g, " ").replace(/[\p{Cf}\p{Default_Ignorable_Code_Point}\u0000-\u001f\u007f-\u009f]/gu, ""));
-  const stop = CREDENTIAL_WORD.exec(out);
-  if (stop) {
-    let start = stop.index;
-    while (start > 0 && !/\s/.test(out[start - 1])) start -= 1;
-    out = `${out.slice(0, start)}${stop[1] ?? ""} [redacted]`;
-  }
-  // A whole word that holds a link goes, however long the link is, and so does an
-  // email address or a mention, which can hold a name with spaces.
-  const words = scrubText(out).replace(/<[@!][^>]*(?:>|$)/g, "[address removed]").split(/\s+/).map((word) => {
-    if (word.includes("://")) return "[link removed]";
+  const words = plainText(out).replace(/<[@!][^>]*(?:>|$)/g, "[address removed]").split(/\s+/).map((word) => {
+    if (/:(?:\\{0,8}\/){2}/.test(word)) return "[link removed]";
     return word.includes("@") ? "[address removed]" : word;
   });
   return oneLine(words.join(" "), 240);
@@ -288,9 +277,7 @@ export function createIntake({
   now = () => new Date(), sleep = sleepFor, signal, fetchImpl = globalThis.fetch, triage, execImpl, secrets = [],
   held = async () => true,
 }) {
-  const hidden = secrets.map((value) => (typeof value === "string" ? value.trim() : "")).filter((value) => value.length >= 8);
-  const hide = (text) => hidden.reduce((out, value) => out.split(value).join("[redacted]"), text);
-  const isSensitive = (id) => id !== hide(scrubText(id));
+  const guard = credentialGuard(secrets);
   const store = {
     clusterConfig,
     stateFile: files.occurrences,
@@ -334,7 +321,7 @@ export function createIntake({
   async function confirm(integration, ref) {
     const key = `source:${integration.id}`;
     if (time() < blockedUntil(key)) return { ok: false, reason: "source-unavailable", retry: true };
-    const answer = await confirmAlert(integration, config.sources.get(integration.id), ref, { env, fetchImpl, signal });
+    const answer = await confirmAlert(integration, config.sources.get(integration.id), ref, { env, fetchImpl, signal, guard });
     // One failed answer is enough for every alert that waits for this source.
     if (answer.retry && !signal?.aborted) await block(key, Math.max(answer.waitMs, RETRY_EVERY_MS));
     return answer;
@@ -443,7 +430,7 @@ export function createIntake({
     if (note.ignore) return waiting;
     const row = cursors.channels[channel.key];
     const integration = config.integrations.get(note.integrationId);
-    const base = { messageId: note.id, messageAt: note.at, index: 0, integrationId: integration?.id ?? "", provider: integration?.provider ?? "", origin: note.origin, preview: integration ? previewOf(note.preview, hide) : "" };
+    const base = { messageId: note.id, messageAt: note.at, index: 0, integrationId: integration?.id ?? "", provider: integration?.provider ?? "", origin: note.origin, preview: integration ? previewOf(note.preview, guard) : "" };
     const { refs, problem } = note.problem ? note : parseNotification(integration.provider, note.texts);
     if (problem) {
       await showUnverified(channel, base, problem);
@@ -455,7 +442,7 @@ export function createIntake({
       if (row.pending[part]) continue;
       const { problem: broken, ...named } = ref;
       const entry = { ...base, index, ...named, firstSeenAt: now().toISOString() };
-      if (ref.lookupId && isSensitive(ref.lookupId)) {
+      if (ref.lookupId && guard.holds(ref.lookupId)) {
         await showUnverified(channel, { ...base, index }, "sensitive-id");
         continue;
       }
@@ -674,7 +661,7 @@ export function createIntake({
     if (dropped) await saveCursors();
   }
 
-  return { load, open, begin, drain, retry, dueIn, announce, blockedUntil, block, print, sleep, now, signal, config, env, fetchImpl };
+  return { load, open, begin, drain, retry, dueIn, announce, blockedUntil, block, holds: guard.holds, print, sleep, now, signal, config, env, fetchImpl };
 }
 
 function flagValue(flags, name) {
@@ -813,7 +800,7 @@ export async function runChatIntakeCommand({ positionals, flags, stdout, env, lo
       files,
       outbox: flagValue(flags, "outbox") || path.resolve("outbox"),
       print: stdout,
-      secrets: [...names, ...foreign].map((name) => env[name]),
+      secrets: [...names, ...foreign].filter((name) => !NOT_A_SECRET.has(name)).map((name) => env[name]),
       ...options,
       held: listener.held,
       signal: stop.signal,

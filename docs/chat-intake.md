@@ -160,7 +160,36 @@ It is recorded from Slack only when PagerDuty posts it as a new top-level messag
 
 These read no cluster and ask no provider: a post by a person, whatever name it uses; a post by a bot or app that is not pinned; a message with a workspace ID, bot ID or app ID that contradicts another one or the pinned one; a thread reply; an edited message; a shared or forwarded message; quoted text, also as plain `>` lines; a link preview; a format it does not know. Text in a message cannot choose a cluster, a command, a URL or a runbook. The harness's own posts, joins and topic changes are ignored without a line to review.
 
-Before an unverified message is stored, invisible and control characters are dropped, long runs of combining marks are shortened and the text is normalized. Then credential shapes, links, email addresses and mentions are removed, and the rest is cut to 240 characters. The text ends at the first word that names a credential or a file that holds one, such as `password`, `token`, `kubeconfig` or `client-key`, even when the rest is harmless. An alert ID that looks like a credential is not stored, printed or sent to the provider. The text of a post that is not from a pinned publisher is not stored at all.
+The preview of an unverified message has no invisible or control characters. Links, email addresses and mentions are removed, and the rest is cut to 240 characters. The text of a post that is not from a pinned publisher is not stored at all.
+
+## What is withheld
+
+Text from Slack and from a provider can hold a credential. Intake checks each field by itself, as it came, before it is joined to another one, cut, cleaned of links, printed or written. The fields are the preview of an unverified message, the summary, the description and the alert name of an alert, and the title of a PagerDuty incident. A field that may hold a credential is replaced as a whole with this sentence:
+
+```text
+Text withheld because it may contain a credential. Check the original alert at its source.
+```
+
+No link from the message is added to it. The other fields, the status, the times and everything that was read from the cluster stay. A description without a credential stays, without its links and up to 240 characters together with the summary. The other labels are compared with the rules in the config and go nowhere else. An alert ID that looks like a credential is not stored, printed or sent to the provider.
+
+These are found, each one alone in a field, as plain text and inside JSON strings:
+
+- A name such as `password`, `token`, `api_key`, `secretKey`, `KAFKA_PASSWORD`, `authorization` or `ssl.keystore.password` with `=` or `:` and anything after it, with or without quotes, also in a connection string or the query of a URL.
+- A flag such as `--token`, `--password`, `--client-key` or `--kubeconfig`, with one or two dashes, and anything after `=`, a space, a tab or a line break.
+- A `Bearer` value of eight or more characters, or one in quotes. A `Basic` value of six or more characters that looks encoded: it has a digit, a `=`, a colon inside, or a capital after its first letter. So `Basic authentication failed` stays, and `Basic PodMonitor` and `a basic 5-minute check` are withheld.
+- A name, a token or a password before the `@` of a URL, and webhook links of Slack and Microsoft, also without `https://`.
+- Tokens of Slack, Grafana (`glsa_`, `glc_`), GitHub and AWS, `sk-` keys, JSON Web Tokens, `ws://` and `wss://` addresses, and PEM blocks, also with only one of their two lines. A token is found inside a longer word too, except that no letter can stand before `sk-`, `xapp-`, `xwfp-` and `eyJ`.
+- The value of every variable that the chat config names, of every webhook signing secret, and of `SLACK_TOKEN`, `SLACK_REFRESH_TOKEN`, `SLACK_WEBHOOK_URL`, `TEAMS_WEBHOOK_URL`, `JIRA_API_TOKEN` and `LOCAL_LLM_API_KEY`, whatever it looks like and however short it is. With a credential of two or three characters, many ordinary texts are withheld.
+
+For a preview, one word that names a credential or a file that holds one is enough, such as `password`, `token`, `kubeconfig` or `client-key`, even when the rest is harmless. In the fields of a confirmed alert such a word alone changes nothing, and neither does an ordinary link or a mention.
+
+Limits:
+
+- A name and its value in two different fields are found when the fields are shown side by side. Then both are withheld.
+- Not found: a value in a sentence, as in `the password is X`, a name in typographic quotes, as in `“password”: X`, `password => "X"`, a value in a list as in `["--password", "X"]`, `password=[redacted],X`, `{"name": "KAFKA_PASSWORD", "value": "X"}`, `pwd=X`, a signature such as `?sig=X`, a user name in a URL with a slash in it, a password in a URL that starts with a number and a slash, because that reads as a port, text that is encoded in another way than JSON, and names that the scrubber leaves alone on purpose: `tokens`, `token-expiry`, `secretName`, `--max-tokens`, `--tokens`, and `--access-key X` with a space. In the preview and in the fields of an alert, an `http` or `https` link is removed in any case. In a cluster message it stays.
+- An ordinary text can look like one of the forms. `Topic reset-password: lag 500`, `failed to fetch token: not found` and `{secret="demo"}` are withheld, because the scrubber hides what follows such a name. So is a link that an `@` follows without a space or a slash between them, as in `https://grafana.example.com,owner=team@example.com`.
+- A field over 200,000 characters is withheld without being read.
+- A report that a webhook alone started is not changed by this. It hides the value and keeps the text around it, as described under [Decisions](#decisions). When chat intake finds the report of a webhook, it does not write it again and does not copy its text.
 
 ## Sleep, restarts and limits
 
@@ -273,7 +302,8 @@ Not verified live:
 2. **Credentials.** An app-level token and a bot token with one history scope, each in its own variable, apart from `SLACK_TOKEN` and outbound delivery. Provider credentials are separate again.
 3. **One occurrence store.** `.state/webhooks.json` holds confirmed occurrences only, under the same integration identity for both ways in. Cursors and unverified notifications have their own files. The store lock is not the loop lock and is never held while a cluster is read.
 4. **Confirmation.** One read-only GET to a base URL from the local config, with no redirects. Absent, silenced, ambiguous or unavailable is unconfirmed, never resolved.
-5. **Unverified notifications.** For manual review only, scrubbed before they are stored, and kept where no runbook command looks.
+5. **Unverified notifications.** For manual review only, withheld when they may hold a credential, and kept where no runbook command looks.
+6. **Credentials in a text.** A field from chat or from a provider that may hold one is withheld as a whole. Hiding only the value needs to know where it ends, and a text with several quoted values can be read in more than one way. See [What is withheld](#what-is-withheld).
 
 The start time rule for Alertmanager and Grafana has three parts:
 
@@ -296,7 +326,7 @@ The start time rule for Alertmanager and Grafana has three parts:
 - When the provider does not list the alert, the store is read again after its answer, so a start that was stored in the meantime counts.
 - If another start was stored while the message was being triaged, the message is unverified (`ambiguous-after-triage`). The report stays in `outbox/webhooks/` and belongs to no occurrence.
 
-**The scrubber.** Reports keep the description text of the provider, so `src/scrub.mjs` has to find what is secret in it. The whole harness uses that one scrubber.
+**The scrubber.** Everything else in the harness hides the value and keeps the text around it: reports that a webhook started, agent notes, and what is read from a cluster. All of it uses `src/scrub.mjs`. Chat intake uses it as one of the signs that a field has to be withheld.
 
 - Every rule looks at the same text and marks what it would hide. All marks are merged and hidden. No rule sees text that another rule changed.
 - The rules of 0.4.0, in their old order, are one of the inputs. So nothing is shown that 0.4.0 hid.
