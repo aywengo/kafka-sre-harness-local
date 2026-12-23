@@ -3850,13 +3850,13 @@ test("round 9: every message id in both files is checked at the start, and the c
   cursors.channels[`slack:T0EXAMPLE1:C${DIGITS}`] = { cursor: ts, readAt: "", gaps: [], pending: {}, awaiting: {}, handled: [] };
   await writeFile(box.files.cursors, JSON.stringify(cursors));
   const run = box.start({}, NEW_CREDENTIAL);
-  await until(() => run.out.includes("Connected to Slack."), () => run.out);
+  const next = `${seconds}.424243`;
+  await until(async () => (await channelRow(box)).handled.includes(next), () => run.out);
   await run.end();
   const text = await readFile(box.files.cursors, "utf8");
   assert.equal(text.includes(DIGITS), false, text);
   assert.equal(run.out.includes(DIGITS), false, run.out);
   const now = JSON.parse(text);
-  const next = `${seconds}.424243`;
   assert.deepEqual(Object.keys(now.channels), [key, "slack:T0EXAMPLE1:C0GONE"]);
   const { cursor, handled, awaiting, gaps } = now.channels[key];
   // Slack was asked once for the message that the cursor moved to, and there is none.
