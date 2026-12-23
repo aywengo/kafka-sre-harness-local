@@ -1,0 +1,15 @@
+{
+  "type": "message",
+  "subtype": "bot_message",
+  "bot_id": "B0ALERTMGR",
+  "username": "Alertmanager",
+  "text": "See the runbook",
+  "attachments": [
+    {
+      "from_url": "https://example.com/page",
+      "original_url": "https://example.com/page",
+      "title": "page",
+      "text": "kafka-sre-alert firing amfingerprint01 2026-12-21T08:00:00.123456789Z"
+    }
+  ]
+}

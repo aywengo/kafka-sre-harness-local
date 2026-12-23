@@ -1,5 +1,6 @@
 import { randomBytes } from "node:crypto";
-import { mkdir, open, readFile, unlink } from "node:fs/promises";
+import { link, mkdir, open, readFile, stat, unlink, utimes, writeFile } from "node:fs/promises";
+import { hostname } from "node:os";
 import path from "node:path";
 
 // One loop at a time. A "loop" here is anything that reads a cluster or
@@ -98,6 +99,127 @@ export async function withLoopLock(file, owner, fn, options = {}) {
   const lock = await acquireLoopLock(file, { owner, ...options });
   try {
     return await fn();
+  } finally {
+    await lock.release();
+  }
+}
+
+// A second, separate lock: a short one that guards a state file two processes
+// write, such as .state/webhooks.json. It is never the loop lock, and nothing
+// here takes the loop lock, so the two cannot wait on each other.
+//
+// - The lock file appears with its content already in it (a hard link to a
+//   finished temporary file), so a reader never sees an empty holder.
+// - The holder touches the file every second. A waiter takes the lock over when
+//   the holder's process is gone, or when the file has not been touched for
+//   staleMs of the waiter's own waiting. Time the machine spent asleep does not
+//   count, so a laptop that wakes does not rob a live holder.
+// - Release removes the file only when the token in it is still ours.
+
+export class FileLockTimeoutError extends Error {
+  constructor() {
+    super("The state file is locked by another process.");
+    this.name = "FileLockTimeoutError";
+  }
+}
+
+const HEARTBEAT_MS = 1_000;
+const MAX_WAIT_STEP_MS = 250;
+
+async function touchedAt(file) {
+  try {
+    return (await stat(file)).mtimeMs;
+  } catch {
+    return null;
+  }
+}
+
+async function createLinked(file, body, token) {
+  const temp = `${file}.${process.pid}.${token}.tmp`;
+  await writeFile(temp, body, { encoding: "utf8", flag: "wx", mode: 0o600 });
+  try {
+    await link(temp, file);
+    return true;
+  } catch (error) {
+    if (error?.code === "EEXIST") return false;
+    throw error;
+  } finally {
+    await unlink(temp).catch(() => {});
+  }
+}
+
+// Remove a dead holder's file. Only one waiter does it at a time, and only when
+// the file still holds the token that was judged dead: without that, a slow
+// waiter could remove the lock a faster one has just taken.
+async function removeStale(file, seenToken) {
+  const guard = `${file}.takeover`;
+  const token = randomBytes(8).toString("hex");
+  if (!await createLinked(guard, JSON.stringify({ pid: process.pid, token }), token)) {
+    const at = await touchedAt(guard);
+    if (at !== null && Date.now() - at > 10_000) await unlink(guard).catch(() => {});
+    return;
+  }
+  try {
+    const holder = await readHolder(file);
+    if ((holder?.token ?? "") === seenToken) await unlink(file).catch(() => {});
+  } finally {
+    await unlink(guard).catch(() => {});
+  }
+}
+
+export async function acquireFileLock(file, { timeoutMs = 20_000, staleMs = 10_000 } = {}) {
+  await mkdir(path.dirname(file), { recursive: true });
+  const token = randomBytes(8).toString("hex");
+  const body = JSON.stringify({ pid: process.pid, host: hostname(), token, at: new Date().toISOString() });
+  let waited = 0;
+  let quiet = 0;
+  let seen = "";
+  let step = 10;
+  for (;;) {
+    if (await createLinked(file, body, token)) break;
+    const holder = await readHolder(file);
+    const touched = await touchedAt(file);
+    // It was released between the two calls: try again at once.
+    if (touched === null) continue;
+    const mark = `${holder?.token ?? ""}:${touched}`;
+    if (mark !== seen) {
+      seen = mark;
+      quiet = 0;
+    }
+    // A process id means nothing on another host, so there only the touch counts.
+    const gone = holder?.host === hostname() && !processAlive(holder.pid);
+    if (gone || quiet >= staleMs) {
+      await removeStale(file, holder?.token ?? "");
+      quiet = 0;
+    }
+    if (waited >= timeoutMs) throw new FileLockTimeoutError();
+    const pause = Math.ceil(step * (0.5 + Math.random() / 2));
+    await new Promise((resolve) => setTimeout(resolve, pause));
+    waited += pause;
+    quiet += pause;
+    step = Math.min(step * 2, MAX_WAIT_STEP_MS);
+  }
+  const heartbeat = setInterval(() => {
+    const now = new Date();
+    utimes(file, now, now).catch(() => {});
+  }, HEARTBEAT_MS);
+  heartbeat.unref();
+  const held = async () => (await readHolder(file))?.token === token;
+  return {
+    held,
+    release: async () => {
+      clearInterval(heartbeat);
+      if (await held()) await unlink(file).catch(() => {});
+    },
+  };
+}
+
+// Run fn while holding the lock. fn gets the lock, so it can check that it
+// still holds it before it replaces a file.
+export async function withStateLock(file, fn, options = {}) {
+  const lock = await acquireFileLock(file, options);
+  try {
+    return await fn(lock);
   } finally {
     await lock.release();
   }

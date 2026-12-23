@@ -1,5 +1,5 @@
 import { listEnvironments } from "./environments.mjs";
-import { scrubText } from "./scrub.mjs";
+import { redactSecrets, scrubText } from "./scrub.mjs";
 import { triage } from "./triage.mjs";
 import { formatWarsaw } from "./time.mjs";
 
@@ -29,7 +29,7 @@ function escapeRegExp(value) {
 function redactToken(message, token) {
   let text = String(message || "Slack draft failed.");
   if (token) text = text.split(token).join("[redacted]");
-  return text.replace(/xox[baprs]-[A-Za-z0-9-]+/g, "[redacted]");
+  return redactSecrets(text);
 }
 
 export function environmentsNamedIn(text, environments) {

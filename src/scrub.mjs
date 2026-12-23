@@ -41,7 +41,15 @@ const SECRET_FLAG = new RegExp(`((?<![\\w-])--?[A-Za-z0-9_.-]{0,64}(?:${flagWord
 // user:password@ in a URL.
 const URL_USERINFO = /(:\/\/)[^\s/@:]{1,64}:[^\s/@]{1,128}@/g;
 const WEBHOOK = /https?:\/\/\S{0,200}?(?:hooks\.slack\.com|webhook\.office\.com|outlook\.office\.com\/webhook)\S*/gi;
-const SLACK_TOKEN = /\bxox[baprs]-[A-Za-z0-9-]+\b/g;
+// xoxb-, xoxp- and the rest, the app-level xapp-, the workflow xwfp-, and the
+// rotating xoxe- and xoxe.xoxb- forms.
+const SLACK_TOKEN = /\b(?:xoxe\.)?(?:xox[a-z]|xapp|xwfp)-[A-Za-z0-9-]+\b/g;
+// The Socket Mode address carries a ticket, so all of it is a secret.
+const SLACK_SOCKET = /\bwss?:\/\/\S+/gi;
+// Grafana service account and cloud tokens, and a JSON Web Token (a Microsoft
+// Graph bearer token is one).
+const GRAFANA_TOKEN = /\bgl(?:sa|c)_[A-Za-z0-9_+/=-]{16,}/g;
+const JWT = /\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}/g;
 // A token that stands by itself, with no flag or name in front of it. The fixed
 // prefix is what is matched. Each pattern has one run after the prefix, so it
 // stays linear.
@@ -51,8 +59,9 @@ const AWS_ACCESS_KEY_ID = /\b(?:AKIA|ASIA)[0-9A-Z]{16}\b/g;
 const API_KEY_PREFIX = /\bsk-(?:ant-[A-Za-z0-9_-]{20,}|proj-[A-Za-z0-9_-]{20,}|[A-Za-z0-9]{20,})\b/g;
 
 // Remove what must never be stored or shared: PEM blocks, credential flags,
-// webhook URLs, Slack tokens, GitHub tokens, AWS access key IDs, and sk- API
-// keys. No length limit; each caller picks its own.
+// webhook URLs, Slack tokens and Socket Mode addresses, Grafana tokens, JSON Web
+// Tokens, GitHub tokens, AWS access key IDs, and sk- API keys. No length limit;
+// each caller picks its own.
 export function redactSecrets(value) {
   return String(value ?? "")
     .replace(PEM, "[redacted]")
@@ -61,6 +70,9 @@ export function redactSecrets(value) {
     .replace(WEBHOOK, "[redacted]")
     .replace(URL_USERINFO, "$1[redacted]@")
     .replace(SLACK_TOKEN, "[redacted]")
+    .replace(SLACK_SOCKET, "[redacted]")
+    .replace(GRAFANA_TOKEN, "[redacted]")
+    .replace(JWT, "[redacted]")
     .replace(GITHUB_TOKEN, "[redacted]")
     .replace(GITHUB_PAT, "[redacted]")
     .replace(AWS_ACCESS_KEY_ID, "[redacted]")

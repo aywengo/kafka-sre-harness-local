@@ -6,7 +6,7 @@ An on-call engineer can receive Grafana Alerting, PagerDuty Webhooks V3, and Pro
 
 The raw body is not passed to `triage --file`, not logged, and not followed when it contains a URL. Alert text does not choose a command, a credential, a model, or a delivery destination. The receiver does not remediate, run a runbook, or change provider state. Provider status is the provider's word. It is not a verified recovery. Offsets are not read, so consumer lag stays unverified even when every pod is healthy.
 
-Run one `webhooks serve`. The state file is guarded by an in-process lock, so a second process is not a second receiver.
+Run one `webhooks serve`. The occurrence store `.state/webhooks.json` is shared with [chat intake](chat-intake.md), and both can run at once: a short file lock guards the store, and a lock for each alert, beside its report, keeps two processes from triaging one occurrence twice. Neither is the loop lock.
 
 ## Turn it on
 
@@ -37,6 +37,8 @@ node src/cli.mjs webhooks serve --config config/webhooks.json --clusters config/
 When the file is missing, or `enabled` is false, the command prints that the receiver is off and exits 0. When it is listening, stdout names the loopback host and port and says the dashboard is not this port.
 
 A rule belongs to the integration that authenticated the delivery. For Grafana and Alertmanager, a rule matches when every label on the rule equals the alert's label. The alert may have more labels. A rule with no labels matches every alert on that integration, so leave the labels empty only when that contact point is dedicated to one cluster and namespace. Two rules that name the same cluster and namespace are one target. More than one target is ambiguous. An unknown cluster, or a namespace that is not the environment's namespace or a configured Kafka Connect namespace, is refused. The response gives the reason. The cluster is not read.
+
+An integration with `"webhook": false` is an identity and its rules for chat intake only. It needs no `secretEnv`, and the receiver has no route for it.
 
 PagerDuty matches `service.id` to `serviceIds`. An empty list is refused when the config is loaded. It does not match every service.
 

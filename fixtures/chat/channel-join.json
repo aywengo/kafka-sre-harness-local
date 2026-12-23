@@ -1,0 +1,6 @@
+{
+  "type": "message",
+  "subtype": "channel_join",
+  "user": "U0HUMAN001",
+  "text": "joined"
+}

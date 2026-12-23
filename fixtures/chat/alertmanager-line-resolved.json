@@ -1,0 +1,17 @@
+{
+  "type": "message",
+  "subtype": "bot_message",
+  "bot_id": "B0ALERTMGR",
+  "username": "Alertmanager",
+  "text": "",
+  "attachments": [
+    {
+      "id": 1,
+      "color": "a30200",
+      "fallback": "[RESOLVED] KafkaConsumerLag (orders)",
+      "title": "[RESOLVED] KafkaConsumerLag (orders)",
+      "title_link": "https://alerts.example.com/#/alerts",
+      "text": "kafka-sre-alert resolved amfingerprint01 2026-12-21T08:00:00.123456789Z"
+    }
+  ]
+}

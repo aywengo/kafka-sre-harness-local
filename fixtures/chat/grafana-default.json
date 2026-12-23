@@ -1,0 +1,17 @@
+{
+  "type": "message",
+  "subtype": "bot_message",
+  "bot_id": "B0GRAFANA1",
+  "username": "Grafana",
+  "text": "",
+  "attachments": [
+    {
+      "id": 1,
+      "color": "a30200",
+      "fallback": "[FIRING:1] KafkaConsumerLag",
+      "title": "[FIRING:1] KafkaConsumerLag",
+      "title_link": "https://alerts.example.com/#/alerts",
+      "text": "**Firing**\n\nValue: A=5000\nLabels:\n - alertname = KafkaConsumerLag\n - service = orders\nAnnotations:\n - summary = Consumer group orders-app is behind\nSource: https://grafana.example.com/alerting/grafana/abc/view\n"
+    }
+  ]
+}

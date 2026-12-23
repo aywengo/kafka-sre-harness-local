@@ -1,0 +1,50 @@
+{
+  "enabled": false,
+  "sources": [
+    {
+      "integration": "alertmanager-orders",
+      "baseUrl": "http://127.0.0.1:9094"
+    },
+    {
+      "integration": "grafana-orders",
+      "baseUrl": "https://grafana.example.com",
+      "tokenEnv": "GRAFANA_READ_TOKEN"
+    },
+    {
+      "integration": "pagerduty-orders",
+      "baseUrl": "https://api.pagerduty.com",
+      "tokenEnv": "PAGERDUTY_READ_KEY"
+    }
+  ],
+  "slack": {
+    "workspaceId": "T0EXAMPLE1",
+    "appTokenEnv": "SLACK_INTAKE_APP_TOKEN",
+    "botTokenEnv": "SLACK_INTAKE_BOT_TOKEN",
+    "channels": [
+      {
+        "id": "C0EXAMPLE1",
+        "type": "public",
+        "publishers": [
+          {
+            "integration": "alertmanager-orders",
+            "botId": "B0ALERTMGR"
+          },
+          {
+            "integration": "grafana-orders",
+            "botId": "B0GRAFANA1"
+          },
+          {
+            "integration": "pagerduty-orders",
+            "botId": "B0PAGERDTY",
+            "appId": "A0PAGERDTY"
+          }
+        ]
+      }
+    ]
+  },
+  "catchUp": {
+    "maxPages": 10,
+    "maxAgeHours": 72,
+    "everyMinutes": 5
+  }
+}

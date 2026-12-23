@@ -56,7 +56,7 @@ Cluster names, decisions, and working notes stay in this directory. Leave them o
 ## Steps
 
 1. Read memory with `memory brief --env <env>` (or `--all-envs` when no environment is chosen yet). Done when the brief is in context, or it says there is nothing to brief.
-2. Pick one command from the table below. Done when the command is `environments`, `triage`, `health`, `diagnose`, `gate`, `propose`, `slack`, `webhooks`, `tick`, `memory`, `dashboard`, or `help`.
+2. Pick one command from the table below. Done when the command is `environments`, `triage`, `health`, `diagnose`, `gate`, `propose`, `slack`, `webhooks`, `chat-intake`, `tick`, `memory`, `dashboard`, or `help`.
 3. Run it with the config file the operator named. When they name none, use `config/clusters.json` for `triage`, `health`, `diagnose`, `gate`, `slack`, `tick`, and `dashboard`. Done when stdout, stderr, and the exit code are in the conversation.
 4. Answer from the report. "Observed" and "Findings" are the facts. "Cited" holds what a knowledge-base lookup returned, with its version, conditions and relative source, and it is never Observed. "Hypothesis" is unverified until a read-only collector runs, and it carries the line `Insufficient live evidence — run <read-only check> first` for each required check that was not observed. "Not checked" and a skipped Model section stay labeled as not run. Done when every number and field in the reply appears in that output. Write it in plain, friendly prose, following the `no-ai-slop` skill.
 
@@ -74,6 +74,7 @@ A missing `config/clusters.json` stops the live commands. Say the file is missin
 | Propose a manifest change as a pull request | `node src/cli.mjs propose --cluster <name> --file <proposed.yaml> [--base <current.yaml>] [--path <path in the GitOps repository>] --config config/clusters.json` (checks the file with the verifier and prints a diff; applies and pushes nothing; read the first line for the word; see the `gitops-remediation` skill) |
 | Slack DMs and @mentions | `node src/cli.mjs slack --config config/clusters.json --no-llm` |
 | Webhook intake | `node src/cli.mjs webhooks serve --config config/webhooks.json` (off until enabled; lookup and a test delivery are in [Webhooks](../../docs/webhooks.md)) |
+| Slack alert channel | `node src/cli.mjs chat-intake listen` (off until enabled), and `node src/cli.mjs chat-intake review` for what was not confirmed. See [Chat intake](../../docs/chat-intake.md) |
 | Due schedules | `node src/cli.mjs tick --config config/clusters.json --no-llm` (a loop calls the model only with `"llm": true`; `--no-llm` overrides that). A loop may name a `check`, run `after` another loop, or `alert`: see docs/how-to.md |
 | Find the runbook for a finding | `node src/cli.mjs runbooks --match "<finding line>"` (lists them all without `--match`; exits 1 when none matches or one is malformed) |
 | Preview or replay a matched runbook | `node src/cli.mjs runbooks preview --incident <file.json>` and `node src/cli.mjs runbooks replay --incident <file.json>` (offline; `execute` runs a step only when that environment is enabled in `config/runbook-execution.json`; see [Runbook execution](../../docs/runbook-executor.md)) |

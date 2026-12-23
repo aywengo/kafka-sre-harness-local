@@ -1,0 +1,6 @@
+{
+  "type": "message",
+  "user": "U0HUMAN001",
+  "username": "Alertmanager",
+  "text": "[FIRING:1] KafkaConsumerLag (orders)\nkafka-sre-alert firing amfingerprint01 2026-12-21T08:00:00.123456789Z"
+}

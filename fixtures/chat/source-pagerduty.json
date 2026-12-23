@@ -1,0 +1,16 @@
+{
+  "incident": {
+    "id": "QDEMO123",
+    "type": "incident",
+    "incident_number": 1234,
+    "status": "triggered",
+    "title": "Consumer lag on orders",
+    "created_at": "2026-12-21T08:00:00Z",
+    "last_status_change_at": "2026-12-21T08:00:00Z",
+    "service": {
+      "id": "PDEMO1",
+      "type": "service_reference",
+      "summary": "orders"
+    }
+  }
+}

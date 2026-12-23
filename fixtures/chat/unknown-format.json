@@ -1,0 +1,7 @@
+{
+  "type": "message",
+  "subtype": "bot_message",
+  "bot_id": "B0ALERTMGR",
+  "username": "Alertmanager",
+  "text": "Backup finished in 14 minutes."
+}

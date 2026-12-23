@@ -1,0 +1,216 @@
+// What a chat notification says, and what the provider's own API says about it.
+//
+// A chat message is only a pointer to an alert. parseNotification takes the
+// pointer out of the text: a fingerprint and a start instant, or a PagerDuty
+// incident id. confirmAlert then asks the provider with one read-only GET to the
+// base URL in the local config. Labels, service, status, times and the claim all
+// come from that answer. A URL in a message is never fetched, a redirect is
+// never followed, and every answer that is not a clear yes is unconfirmed.
+
+import { annotationText, normalizeTimestamp, oneLine, pickLabels, allowedLabelKeys } from "./webhooks.mjs";
+
+export const MAX_SOURCE_BYTES = 8 * 1024 * 1024;
+const SOURCE_TIMEOUT_MS = 15_000;
+const MAX_LINES = 50;
+
+// One alert per line, and nothing else on the line.
+const MARKER = "kafka-sre-alert";
+const MARKER_LINE = /^kafka-sre-alert (firing|resolved) ([A-Za-z0-9]{8,128}) (\S{20,35})$/;
+// The link PagerDuty puts in its own messages. Only the id is used.
+const PAGERDUTY_LINK = /https:\/\/(?:[a-z0-9-]{1,63}\.){1,4}pagerduty\.com\/incidents\/([A-Za-z0-9]{1,32})(?![A-Za-z0-9])/g;
+const PAGERDUTY_ID = /^(?=[A-Z0-9]*[A-Z])[A-Z0-9]{1,32}$/;
+const PAGERDUTY_KIND = new Map([["triggered", "firing"], ["acknowledged", "acknowledged"], ["resolved", "resolved"]]);
+const SERVICE_ID = /^[A-Za-z0-9]{1,32}$/;
+
+export function isLoopbackHost(hostname) {
+  const host = String(hostname).toLowerCase().replace(/^\[|\]$/g, "");
+  return host === "127.0.0.1" || host === "::1" || host === "localhost";
+}
+
+// A base URL from the local config: https, or http on this machine.
+export function parseBaseUrl(value, label) {
+  let url;
+  try {
+    url = new URL(String(value ?? ""));
+  } catch {
+    throw new Error(`${label} is not a URL.`);
+  }
+  if (url.protocol !== "https:" && !(url.protocol === "http:" && isLoopbackHost(url.hostname))) {
+    throw new Error(`${label} must be https, or http on loopback.`);
+  }
+  if (url.username || url.password || url.search || url.hash) {
+    throw new Error(`${label} must not hold a user, a password, a query, or a fragment.`);
+  }
+  return `${url.origin}${url.pathname.replace(/\/+$/, "")}`;
+}
+
+function parseMarkerLines(texts) {
+  const byFingerprint = new Map();
+  const refs = [];
+  const lines = texts.flatMap((text) => text.split(/\r?\n/)).filter((line) => line.trim().startsWith(MARKER));
+  if (lines.length > MAX_LINES) return { refs: [], problem: "too-many-alerts" };
+  for (const line of lines) {
+    const match = MARKER_LINE.exec(line);
+    const startsAt = match ? normalizeTimestamp(match[3]) : "";
+    if (!startsAt) {
+      refs.push({ problem: "malformed-alert-line" });
+      continue;
+    }
+    const known = byFingerprint.get(match[2]);
+    if (known) {
+      if (known.hint !== match[1] || known.startsAt !== startsAt) known.problem = "conflicting-alert-lines";
+      continue;
+    }
+    const ref = { hint: match[1], lookupId: match[2], startsAt, occurrenceId: `${match[2]}:${startsAt}` };
+    byFingerprint.set(match[2], ref);
+    refs.push(ref);
+  }
+  if (refs.length === 0) return { refs, problem: "missing-alert-line" };
+  return { refs, problem: "" };
+}
+
+function parsePagerDutyLinks(texts) {
+  const ids = new Set();
+  for (const text of texts) {
+    for (const match of text.matchAll(PAGERDUTY_LINK)) ids.add(match[1]);
+  }
+  if (ids.size === 0) return { refs: [], problem: "missing-incident-link" };
+  if (ids.size > 1) return { refs: [], problem: "several-incidents" };
+  const [id] = ids;
+  // The API also takes an incident number. A number is not the incident id.
+  if (!PAGERDUTY_ID.test(id)) return { refs: [], problem: "missing-incident-link" };
+  return { refs: [{ hint: "", lookupId: id, startsAt: "", occurrenceId: id }], problem: "" };
+}
+
+export function parseNotification(provider, texts) {
+  return provider === "pagerduty" ? parsePagerDutyLinks(texts) : parseMarkerLines(texts);
+}
+
+export function retryAfterMs(value, fallbackMs = 30_000) {
+  const text = typeof value === "string" ? value.trim() : "";
+  return /^\d{1,6}$/.test(text) ? Number(text) * 1000 : fallbackMs;
+}
+
+// The body as JSON, or a throw once it is over the limit. The text of an error
+// from here is never shown: it could echo what the server sent.
+export async function readJsonBody(response, maxBytes) {
+  const chunks = [];
+  let size = 0;
+  for await (const chunk of response.body ?? []) {
+    size += chunk.length;
+    if (size > maxBytes) throw new Error("The answer is too large.");
+    chunks.push(chunk);
+  }
+  return JSON.parse(Buffer.concat(chunks).toString("utf8"));
+}
+
+const no = (reason, retry = false, waitMs = 0) => ({ ok: false, reason, retry, waitMs });
+
+async function get(url, headers, { fetchImpl, signal }) {
+  let response;
+  try {
+    const timeout = AbortSignal.timeout(SOURCE_TIMEOUT_MS);
+    response = await fetchImpl(url, {
+      method: "GET",
+      headers,
+      redirect: "manual",
+      signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
+    });
+  } catch {
+    return no("source-unavailable", true);
+  }
+  const drop = (answer) => {
+    response.body?.cancel?.().catch(() => {});
+    return answer;
+  };
+  if (response.type === "opaqueredirect" || (response.status >= 300 && response.status < 400)) return drop(no("source-redirected"));
+  if (response.status === 404) return drop(no("not-at-source"));
+  if (response.status === 401 || response.status === 403) return drop(no("source-refused", true));
+  if (response.status === 429) return drop(no("source-unavailable", true, retryAfterMs(response.headers.get("retry-after"))));
+  if (response.status !== 200) return drop(no("source-unavailable", true));
+  try {
+    return { ok: true, body: await readJsonBody(response, MAX_SOURCE_BYTES) };
+  } catch {
+    return no("source-unreadable", true);
+  }
+}
+
+// The message instant and the API instant, both nine digits and UTC. The
+// Alertmanager API prints milliseconds and cuts the rest off, so an API value
+// with nothing below a millisecond matches by cutting the message value too.
+export function sameStart(messageStart, apiStart) {
+  if (!messageStart || !apiStart) return false;
+  if (apiStart.endsWith("000000Z")) return messageStart.slice(0, -7) === apiStart.slice(0, -7);
+  return messageStart === apiStart;
+}
+
+async function confirmGroupAlert(integration, source, ref, token, options) {
+  const route = integration.provider === "grafana" ? "/api/alertmanager/grafana/api/v2/alerts" : "/api/v2/alerts";
+  const headers = { accept: "application/json" };
+  if (token) headers.authorization = `Bearer ${token}`;
+  const answer = await get(`${source.baseUrl}${route}`, headers, options);
+  if (!answer.ok) return answer;
+  if (!Array.isArray(answer.body)) return no("source-unreadable", true);
+  const rows = answer.body.filter((row) => row && typeof row === "object"
+    && row.fingerprint === ref.lookupId
+    && sameStart(ref.startsAt, normalizeTimestamp(row.startsAt)));
+  // Alertmanager leaves a resolved alert out of this list. It also leaves out
+  // one it lost in a restart, so absence says nothing about recovery.
+  if (rows.length === 0) return no("not-at-source");
+  if (rows.length > 1) return no("ambiguous-at-source");
+  const [row] = rows;
+  if (row.status?.state === "suppressed") return no("suppressed-at-source");
+  if (row.status?.state !== "active") return no("not-active-at-source");
+  const labels = pickLabels(row.labels, allowedLabelKeys(integration));
+  return {
+    ok: true,
+    alert: {
+      kind: "firing",
+      occurrenceId: ref.occurrenceId,
+      lookupId: ref.lookupId,
+      labels,
+      alertname: typeof labels.alertname === "string" ? labels.alertname : "",
+      claim: annotationText(row.annotations),
+      serviceId: "",
+    },
+  };
+}
+
+async function confirmIncident(source, ref, token, options) {
+  const headers = {
+    accept: "application/vnd.pagerduty+json;version=2",
+    authorization: `Token token=${token}`,
+  };
+  const answer = await get(`${source.baseUrl}/incidents/${ref.lookupId}`, headers, options);
+  if (!answer.ok) return answer;
+  const incident = answer.body?.incident;
+  if (!incident || typeof incident !== "object") return no("source-unreadable", true);
+  if (incident.id !== ref.lookupId) return no("not-at-source");
+  const kind = PAGERDUTY_KIND.get(incident.status);
+  const occurredAt = normalizeTimestamp(incident.last_status_change_at) || normalizeTimestamp(incident.created_at);
+  const serviceId = incident.service?.id;
+  if (!kind || !occurredAt || typeof serviceId !== "string" || !SERVICE_ID.test(serviceId)) return no("source-unreadable", true);
+  return {
+    ok: true,
+    alert: {
+      kind,
+      occurrenceId: incident.id,
+      lookupId: incident.id,
+      occurredAt,
+      labels: Object.create(null),
+      alertname: "",
+      claim: oneLine(incident.title, 240),
+      serviceId,
+    },
+  };
+}
+
+// source is { baseUrl, tokenEnv } from the local config, or undefined.
+export async function confirmAlert(integration, source, ref, { env, fetchImpl, signal } = {}) {
+  if (!source) return no("source-not-configured");
+  const token = source.tokenEnv ? env?.[source.tokenEnv] ?? "" : "";
+  if (source.tokenEnv && !token) return no("source-not-configured");
+  return integration.provider === "pagerduty"
+    ? confirmIncident(source, ref, token, { fetchImpl, signal })
+    : confirmGroupAlert(integration, source, ref, token, { fetchImpl, signal });
+}
