@@ -15,19 +15,20 @@ export const MAX_FIELD = 200_000;
 const MAX_LAYERS = 8;
 
 // What scrubText leaves alone and a field must not show. A name that is followed by
-// anything, also by a sign that ends a value for the scrubber.
-const NAMED_VALUE = new RegExp(`(?:${SECRET_WORDS}|authorization|bearer)["']?\\s*[:=]\\s*(?!\\[redacted\\](?:[\\s"',;)}\\]]|$))\\S`, "i");
+// anything, also by a sign that ends a value for the scrubber. The name can stand in
+// Markdown, in a tag or in brackets. OAUTHBEARER is a mechanism of Kafka.
+const NAMED_VALUE = new RegExp(`(?:${SECRET_WORDS}|authorization|(?<!oauth)bearer)(?:["'\`*_~\\]]|</[a-z]{1,16}>)*\\s*[:=]\\s*(?!\\[redacted\\](?:[\\s"',;)}\\]]|$))\\S`, "i");
 // scrubText wants to know where a token begins. Here its prefix is enough, whatever
 // stands before it or after it. Words such as nginxapp-7 hold the letters of a short
 // prefix, so for those no letter stands before it. The least lengths are those of the
 // scrubber: the prefixes also stand in ordinary words, such as ghs_ in highs_low.
 const TOKEN = new RegExp([
   "gh[pousr]_[A-Za-z0-9]{20}", "github_pat_[A-Za-z0-9_]{20}", "(?:AKIA|ASIA)[0-9A-Z]{16}", "gl(?:sa|c)_[A-Za-z0-9_+/=-]{16}",
-  "xox[a-z]-[A-Za-z0-9]", "(?<![A-Za-z])(?:xapp|xwfp)-[0-9]", "-----(?:BEGIN|END) [^\\n-]+-----",
+  "xox[a-z]-[A-Za-z0-9]", "(?<![A-Za-z])(?:xapp|xwfp)-[0-9]", "-----(?:BEGIN|END) [^\\n]*?-----",
 ].join("|"));
 // An sk- key is taken whole, and then has a digit or a capital in it.
 const SK_KEY = /(?<![A-Za-z0-9])sk-[A-Za-z0-9_-]{20,}/g;
-const HOOK = /(?:hooks\.slack(?:-gov)?\.com|webhook\.office\.com)(?::\d{1,5})?\/\S|outlook\.office(?:365)?\.com(?::\d{1,5})?\/webhook/i;
+const HOOK = /(?:hooks\.slack(?:-gov)?\.com|webhook\.office\.com)\.?(?::\d{1,5})?\/\S|outlook\.office(?:365)?\.com\.?(?::\d{1,5})?\/webhook|(?<![a-z])wss?:\/\/[^\s"']/i;
 
 // A flag, however long its name is. A word with dots and dashes is read once, and what
 // begins with a dash in it can be one.
@@ -50,11 +51,14 @@ function holdsFlag(text) {
 export const AFTER_BEARER = Object.freeze(("a after again also an and are as at auth been before but by can did does error expired failed failure for from had has header if in invalid is "
   + "it key may missing must needs next no nor not now of on only or realm scheme should so still that the then this to token tokens until user value was were when which will with").split(" "));
 const ORDINARY = new Set(AFTER_BEARER);
-const BEARER = /bearer\s+(?=(\S{1,24}))/gi;
+const BEARER = /(?<!oauth)bearer\s+(?=(\S{1,24}))/gi;
+// A server asks for a credential with this. It is none.
+const CHALLENGE = /^(?:realm|scope|error)=/i;
 function hasBearer(text) {
   for (const [, word] of text.matchAll(BEARER)) {
     // A quote opens a value. A word of signs only is punctuation.
     if (/^["'`]/.test(word)) return true;
+    if (CHALLENGE.test(word)) continue;
     const plain = word.replace(/[.,;:!?)\]}"'`]+$/, "");
     if (/[A-Za-z0-9]/.test(plain) && !ORDINARY.has(plain.toLowerCase())) return true;
   }
@@ -63,34 +67,41 @@ function hasBearer(text) {
 
 // A Basic value is Base64 for a text with a colon: a name and a password. A word with
 // padding behind it, or a pair that is not encoded, is one as well. Every other word
-// stays, such as Basic PodMonitor. About one English word in 2,000 decodes to such a
-// text, "oil" and "azote" among them.
+// stays, such as Basic PodMonitor. About one English word in 800 decodes to such a
+// text, "oil" and "azote" among them, and about one in 100 when it has a capital.
 const BASIC = /basic\s+(?:["'`]\s*)?(?=([A-Za-z0-9+/_-]+)(=?))/gi;
 const BASIC_PLAIN = /basic\s+(?:["'`]\s*)?[^\s"'`:]+:[^\s"'`/]/i;
 function hasBasic(text) {
   for (const [, value, padding] of text.matchAll(BASIC)) {
+    if (CHALLENGE.test(`${value}${padding}`)) continue;
     if (padding) return true;
     const bytes = Buffer.from(value, "base64");
     const colon = bytes.indexOf(0x3a);
     if (colon < 0) continue;
-    if (isText(bytes)) return true;
-    // A value that was cut, that has more behind it or that is not in UTF-8. The name is
-    // enough then, unless this looks like a word.
-    // eslint-disable-next-line no-control-regex
-    if (!WORD.test(value) && !/[\u0000-\u001f\u007f-\u009f]/.test(bytes.toString("latin1", 0, colon))) return true;
+    // The standard names no character set, so Latin-1 is a text as well.
+    if (isText(bytes) || isLatin(bytes)) return true;
+    // A value with more behind it. The name is enough then, unless this looks like a word.
+    if (!WORD.test(value) && (isText(bytes.subarray(0, colon)) || isLatin(bytes.subarray(0, colon)))) return true;
   }
   return BASIC_PLAIN.test(text);
 }
 // Also KafkaTopic and read-only.
 const WORD = /^(?:[a-z]*(?:[A-Z][a-z]{2,})*|[A-Z]+)(?:[-_/](?:[a-z]*(?:[A-Z][a-z]{2,})*|[A-Z]+))*$/;
 const UTF8 = new TextDecoder("utf-8", { fatal: true });
+// eslint-disable-next-line no-control-regex
+const CONTROL = /[\u0000-\u001f\u007f-\u009f]/;
+const isLatin = (bytes) => !CONTROL.test(bytes.toString("latin1"));
+// A cut can go through the last character.
 function isText(bytes) {
-  try {
-    // eslint-disable-next-line no-control-regex
-    return !/[\u0000-\u001f\u007f-\u009f]/.test(UTF8.decode(bytes));
-  } catch {
-    return false;
+  for (let cut = 0; cut <= 3 && cut < bytes.length; cut += 1) {
+    if (cut > 0 && bytes[bytes.length - cut] < 0x80) return false;
+    try {
+      return !CONTROL.test(UTF8.decode(bytes.subarray(0, bytes.length - cut)));
+    } catch {
+      // One byte less.
+    }
   }
+  return false;
 }
 
 // What stands before the @ of an address, read to the @ however far that is: a name or
@@ -100,8 +111,10 @@ function isText(bytes) {
 // A Kafka listener such as CONTROLLER://:9093 has a port and no host.
 const USER_NAME = /(?:\[[\da-fA-F:.]*\](?=:))?[^\s/@:"<>|]*/y;
 const USER_WORD = /[^\s/@"<>]*/y;
-const HOST_PORT = /:(?:\s|\d{1,5}(?:[\s/?#,;)\]}>|"']|$))/y;
-const LISTENER_PORT = /:\d{1,5}(?:[\s,;)\]}|']|$)/y;
+const HOST_PORT = /:(?:\s|\d{1,5}(?:[\s/?#,;)\]}>|"']|[.:!*`]+(?:\s|$)|$))/y;
+const LISTENER_PORT = /:\d{1,5}(?:[\s,;)\]}|']|[.:!*`]+(?:\s|$)|$)/y;
+// An address without its scheme. Only a name and a password tell it from a comment.
+const NO_SCHEME = /(?<![:/])\/\/[^\s/@:"<>]*:[^\s/@"<>]+@/;
 const ADDRESS_END = /[\n"<>]/g;
 function hasUserInfo(text) {
   let at = -1;
@@ -133,21 +146,24 @@ function hasUserInfo(text) {
 // short and the signature can be empty. A part with eyJ in it that cannot be read is
 // taken for a header when the parts are as long as the scrubber wants them.
 const MAX_HEADERS = 32;
+// { and a quote, with what JSON allows between and before them. The start tells, so
+// that a text with many of them is not decoded again from each one.
+const HEADER_START = /^\s*\{\s*(?:"|$)|^\s+$/;
 function hasJwt(text) {
-  if (!/e[wy]/.test(text)) return false;
+  if (!text.includes(".")) return false;
   let tried = 0;
   for (const [word] of text.matchAll(/[\w.-]+/g)) {
     const parts = word.split(".");
     for (let i = 0; i + 2 < parts.length; i += 1) {
-      for (const { index, 0: found } of parts[i].matchAll(/(?:^|[^A-Za-z])e[wy]/g)) {
+      for (const { index, 0: found } of parts[i].matchAll(/^[A-Za-z]{2}|[^A-Za-z]e[wy]/g)) {
         const header = parts[i].slice(index + found.length - 2);
         if (header.startsWith("eyJ") && header.length >= 11 && (parts[i + 1] === "" || parts[i + 1].length >= 8) && parts[i + 2].length >= 8) return true;
-        const json = Buffer.from(header, "base64url").toString("utf8");
-        if (!json.startsWith("{")) continue;
+        if (!HEADER_START.test(Buffer.from(header.slice(0, 32), "base64url").toString("latin1"))) continue;
         // Each one can be as long as the text, so nobody reads more of them.
-        if (/^\{\s*"/.test(json) && (tried += 1) > MAX_HEADERS) return true;
+        if ((tried += 1) > MAX_HEADERS) return true;
         try {
-          if (Object.keys(JSON.parse(json)).length > 0) return true;
+          const value = JSON.parse(Buffer.from(header, "base64url").toString("utf8"));
+          if (value && typeof value === "object" && !Array.isArray(value) && Object.keys(value).length > 0) return true;
         } catch {
           // Not a header.
         }
@@ -192,7 +208,7 @@ export function credentialGuard(credentials = []) {
   const known = [...own];
   const knows = (text) => known.some((value) => text.includes(value));
   const shows = (text, words) => scrubText(text) !== text
-    || NAMED_VALUE.test(text) || TOKEN.test(text) || HOOK.test(text) || holdsFlag(text) || hasBearer(text) || hasBasic(text) || hasUserInfo(text) || hasJwt(text)
+    || NAMED_VALUE.test(text) || TOKEN.test(text) || HOOK.test(text) || holdsFlag(text) || hasBearer(text) || hasBasic(text) || hasUserInfo(text) || NO_SCHEME.test(text) || hasJwt(text)
     || (text.includes("sk-") && [...text.matchAll(SK_KEY)].some(([key]) => /[A-Z0-9]/.test(key)))
     || knows(text)
     || Boolean(words?.test(text));

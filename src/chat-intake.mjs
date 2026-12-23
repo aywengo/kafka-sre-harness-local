@@ -673,12 +673,15 @@ export function createIntake({
     for (const [key, row] of Object.entries(cursors.channels)) {
       const channel = configured.get(key);
       for (const [part, entry] of Object.entries(row.pending)) {
-        if (isObject(entry) && channel?.owns(entry) && config.integrations.get(entry.integrationId)?.provider === entry.provider) {
+        // An earlier version, or other credentials, can have let it in.
+        const { origin, lookupId, occurrenceId, startsAt } = isObject(entry) ? entry : {};
+        const sensitive = exit.unsafe([origin, lookupId, occurrenceId, startsAt]);
+        if (isObject(entry) && !sensitive && channel?.owns(entry) && config.integrations.get(entry.integrationId)?.provider === entry.provider) {
           alive.add(`${key}/${part}`);
           continue;
         }
         const label = channel?.label ?? review.notifications.find((item) => item.id === `${key}/${part}`)?.channel ?? key;
-        if (isObject(entry)) await showUnverified({ key, label }, entry, "publisher-changed");
+        if (isObject(entry)) await showUnverified({ key, label }, sensitive ? { ...entry, lookupId: "" } : entry, sensitive ? "sensitive-id" : "publisher-changed");
         delete row.pending[part];
         dropped = true;
       }
@@ -814,11 +817,11 @@ function refuseSensitiveSettings({ files, given, outbox, config, names, env }) {
 
 export async function runChatIntakeCommand(call) {
   const { flags, env } = call;
-  const names = await namedVariables(...[["config", "chat-intake"], ["webhooks", "webhooks"]]
+  const names = await namedVariables(path.resolve("config/llm.json"), ...[["config", "chat-intake"], ["webhooks", "webhooks"]]
     .map(([flag, name]) => (typeof flags[flag] === "string" ? flags[flag] : path.resolve(`config/${name}.json`))));
   const exit = chatExit(secretsOf(names, env));
   try {
-    return await runCommand(call, exit);
+    return await runCommand(call, exit, names);
   } catch (error) {
     // The message can name a path or quote an answer.
     const said = String(error?.message ?? error);
@@ -827,7 +830,7 @@ export async function runChatIntakeCommand(call) {
   }
 }
 
-async function runCommand({ positionals, flags, stdout, env, loadClusters, signal, options = {} }, exit) {
+async function runCommand({ positionals, flags, stdout, env, loadClusters, signal, options = {} }, exit, known) {
   const sub = positionals[0] || "";
   if (sub !== "listen" && sub !== "review") throw new Error("chat-intake takes listen or review.");
   const given = {
@@ -873,7 +876,7 @@ async function runCommand({ positionals, flags, stdout, env, loadClusters, signa
 
   const files = await resolveFiles(given);
   const outbox = path.resolve(flagValue(flags, "outbox") || "outbox");
-  refuseSensitiveSettings({ files, given, outbox, config, names: [...names, ...foreign], env });
+  refuseSensitiveSettings({ files, given, outbox, config, names: known, env });
   const listener = await ownFiles(files, given, options.listenerWaitMs ?? 12_000);
   const stop = new AbortController();
   const onSignal = () => stop.abort();
@@ -893,7 +896,7 @@ async function runCommand({ positionals, flags, stdout, env, loadClusters, signa
       files,
       outbox,
       print: stdout,
-      secrets: secretsOf([...names, ...foreign], env),
+      secrets: secretsOf(known, env),
       ...options,
       held: listener.held,
       signal: stop.signal,

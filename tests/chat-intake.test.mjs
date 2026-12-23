@@ -11,6 +11,7 @@ import { hostname, tmpdir } from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { parseNotification, sameStart } from "../src/alert-sources.mjs";
+import { chatExit } from "../src/chat-exit.mjs";
 import { parseChatIntakeConfig, previewOf, runChatIntakeCommand, sleepFor } from "../src/chat-intake.mjs";
 import { listEnvironments } from "../src/environments.mjs";
 import { acquireFileLock, FileLockTimeoutError, NotALockError, withStateLock } from "../src/lock.mjs";
@@ -3704,6 +3705,54 @@ test("round 8, 7: a clean description beside a withheld summary keeps its length
   assert.equal(markdown.includes(`Claim: ${WITHHELD} ${long}. Provider: `), true);
   assert.equal(markdown.includes(`Alert name: ${WITHHELD} Claim: First. Provider: `), true);
   assert.equal(markdown.includes("not a measurement. Claim: Second. Provider: "), true);
+});
+
+test("round 8: a waiting alert with a credential in its id is settled at the start, and the provider is not asked", async (t) => {
+  const box = await world(t);
+  box.providers.fail["/am/"] = { status: 503 };
+  const first = await box.connected();
+  const line = await fixture("alertmanager-line");
+  await box.post(first, line);
+  await until(async () => Object.keys((await channelRow(box)).pending).length === 1, () => first.out);
+  await first.end();
+  const asked = box.providers.calls.length;
+  box.shift = 120_000;
+  const second = box.start({}, { ...ENV, LOCAL_LLM_API_KEY: "amfingerprint01" });
+  await until(() => second.out.includes("Connected to Slack."), () => second.out);
+  await second.end();
+  assert.equal(box.providers.calls.length, asked);
+  assert.deepEqual((await box.rows()).map((row) => [row.reason, row.alert, row.pending]), [["sensitive-id", "", false]]);
+  assert.equal((await readFile(box.files.cursors, "utf8")).includes("amfingerprint01"), false);
+});
+
+test("round 8: the key of a model that config/llm.json names is withheld as well", async (t) => {
+  const here = process.cwd();
+  t.after(() => process.chdir(here));
+  const key = "orchid42violet";
+  for (const named of [false, true]) {
+    const box = await world(t);
+    process.chdir(box.dir);
+    await mkdir("config", { recursive: true });
+    if (named) await writeFile("config/llm.json", JSON.stringify({ models: [{ name: "demo", apiKeyEnv: "GATEWAY_API_KEY" }] }));
+    const run = box.start({}, { ...ENV, GATEWAY_API_KEY: key });
+    await until(() => run.out.includes("Connected to Slack."), () => run.out);
+    await box.post(run, { ...await fixture("unknown-format"), text: `Lag on ${key} rises` });
+    await until(async () => (await box.rows()).length === 1, () => run.out);
+    assert.deepEqual((await box.rows()).map((row) => row.preview), [named ? WITHHELD : `Lag on ${key} rises`]);
+    await run.end();
+    process.chdir(here);
+  }
+});
+
+test("round 8: a line keeps what stands before its colon only when no half of a credential is in it", () => {
+  const { line } = chatExit(["zqleft: zqright"]);
+  const said = "Text withheld because it may contain a credential.";
+  assert.equal(line("cannot be /a/zqleft: zqright.tmp\n"), `${said}\n`);
+  assert.equal(line("at demo: zqleft: zqright\n\n"), `at demo: ${said}\n\n`);
+  assert.equal(line("nothing here: fine\n"), "nothing here: fine\n");
+  const from = performance.now();
+  assert.equal(line(`password=x${"\n".repeat(100_000)}x`), said);
+  assert.equal(performance.now() - from < 1_000, true);
 });
 
 test("round 8: a message whose id holds the digits of a credential is not handled, and the next one is", async (t) => {

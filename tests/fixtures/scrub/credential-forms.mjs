@@ -60,6 +60,10 @@ const SHAPES = [
   `\u001b[1mx\u001b(B\u001b[m--token ${MARK}`, `\u001b(BBearer ${MARK}`, `\u009b31m--token ${MARK}`, `[31mBearer ${MARK}`, `[0m--token ${MARK}`, `[31msk-${MARK}abcdefghijkl`,
   `redis://ab;${MARK}@db.example`, `redis://ab,${MARK}@db.example`, `postgres://user:12345!a/${MARK}@db.example`, `postgres://user:1-${MARK}/x@db.example`, `postgres://[user]:a/${MARK}@db.example`, `redis://:foo ${MARK}@db.example`,
   `redis://:123/${MARK}@db.example`, `postgres://user:foo ${MARK}@db.example`, `postgres://user:${MARK}${"p".repeat(150)}/x@db.example`,
+  // A space first in the header, and a longer header after another word.
+  `${base64(" {\"alg\":\"HS256\"}", "base64url")}.${CLAIMS}.x`, `${base64("\n\t{\"alg\":\"none\"}", "base64url")}.${CLAIMS}.`,
+  `*Password*: ${MARK}`, `\`password\`: ${MARK}`, `**token**: ${MARK}`, `<b>Password</b>: ${MARK}`, `user[password]=${MARK}`, `config['password']=${MARK}`,
+  `-----BEGIN A-B-----\n${MARK}`, `-----BEGIN -----\n${MARK}`, `//user:${MARK}@db.example`, `hooks.slack.com./services/T0/${MARK}`, `key_wss://a.example/?ticket=${MARK}`,
   // Longer than any number that a check could stop at.
   `redis://u:${MARK}${"a".repeat(1016)}@db`, `redis://${"u".repeat(3_000)}:${MARK}@db`, `postgres://${"u".repeat(300)}:a/${"b".repeat(3_000)}${MARK}@db.example`, `redis://${MARK}${"a".repeat(3_000)}@db`, `redis://:a${"b/".repeat(2_000)}${MARK}@db`,
   `--${"a".repeat(70)}-password ${MARK}`, `--token-${"a".repeat(70)} ${MARK}`, `Bearer ${"a".repeat(3_000)}${MARK}`, `sk-${"a".repeat(600)}1${MARK}`, `https://${"a".repeat(300)}.example/hooks.slack.com/${MARK}`,
@@ -108,6 +112,11 @@ export const CLEAN = [
   "The token expired. Rotate the password and the client secret by hand",
   "Basic authentication failed for the consumer, a basic check of the bearer is next",
   "Basic PodMonitor for KafkaTopic, a basic 5-minute check, Basic KafkaTopic, basic https://runbooks.example.com",
+  "SASL OAUTHBEARER authentication failed, SASL/OAUTHBEARER login failed, sasl.mechanism=OAUTHBEARER: no login",
+  "www-authenticate: Bearer realm=\"kafka\", Basic realm=\"kafka\"",
+  "Broker http://broker-0:9092. Write to ops@example.com",
+  "Get http://prom:9090: connection refused, owner ops@example.com",
+  "// see user@example.com, path//to:here ops@example.com",
   "Bearer token expired. The bearer was rejected, bearer auth failed, no bearer in header",
   "File C:\\token\\new was not found, and neither was C:\\password\\table",
   "Broker https://broker-0.example.com:9093/x@y is down, write to oncall@example.com",

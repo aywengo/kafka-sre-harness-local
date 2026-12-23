@@ -44,9 +44,14 @@ export function chatExit(secrets = []) {
   // the rest is unsafe: "Warning Failed on demo-0: ...".
   function line(text) {
     if (!holds(text)) return text;
-    const [, body, end] = /^([^]*?)(\n*)$/.exec(text);
+    let length = text.length;
+    while (length > 0 && text[length - 1] === "\n") length -= 1;
+    const body = text.slice(0, length);
+    const end = text.slice(length);
     const colon = body.indexOf(": ");
-    const head = colon > 0 ? body.slice(0, colon) : "";
+    // A configured credential can have a colon in it. Its first half does not stay.
+    const split = guard.knows(body) && !guard.knows(body.slice(colon + 2));
+    const head = colon > 0 && !split ? body.slice(0, colon) : "";
     return `${head && !holds(head) ? `${head}: ` : ""}${LINE_WITHHELD}${end}`;
   }
 

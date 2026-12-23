@@ -99,13 +99,20 @@ test("withhold: every pair of a short name and a short password is found after B
     // A colon alone is Og, which has no name and no password in it.
     for (const text of [`Basic ${value}`, `Basic ${value.replace(/=+$/, "")}.`]) assert.equal(guard.holds(text), true, `${name}:${password} ${text}`);
   }
+  // Latin-1, also when the Base64 looks like a word, and UTF-8 that was cut anywhere after the colon.
+  for (const name of ["h", "u", "ab"]) for (let code = 0xa1; code <= 0xff; code += 1) assert.equal(guard.holds(`Basic ${Buffer.from(`${name}:${String.fromCharCode(code)}`, "latin1").toString("base64").replace(/=+$/, "")}`), true, `${name} ${code}`);
+  for (const pair of ["\u0446\u0435:\u043f\u0430\u0440\u043e\u043b\u044c", "\u7528\u6237:\u5bc6\u7801\u5bc6"]) {
+    const value = Buffer.from(pair).toString("base64").replace(/=+$/, "");
+    const from = Math.ceil((Buffer.from(pair).indexOf(":") + 1) * 4 / 3);
+    for (let end = from; end <= value.length; end += 1) assert.equal(guard.holds(`Basic ${value.slice(0, end)}`), true, `${pair} ${end}`);
+  }
   // Cut, in Latin-1, or with more behind it.
   for (const value of [Buffer.from("user1:\u00e9\u00e8x", "latin1").toString("base64"), Buffer.from("user1:secret").toString("base64").slice(0, 11), `${Buffer.from("user:secret1").toString("base64")}-_x`]) assert.equal(guard.holds(`Basic ${value}`), true, value);
 });
 
 test("withhold: the check is linear, and a field that is too long is not read", () => {
-  for (const unit of ["https://", "a://b:c", "token ", "password=\"", "\\", "Basic ", "a", "a/", "\\u005c", "xoxb-", " ", "eyJaaaaaaaa.", "-eyJ", "-eyJhIjoxfQ", "-eyJhIjox.", "eyJ.", "basic basic ", "bearer bearer ", "--a", "--a ", "-", "://a:b", "a@", "://a:b@", "sk-", "-----BEGIN A", "[0;", "Basic dTpw", "bearer \"", "\u0301"]) {
-    const text = unit.repeat(Math.floor(MAX_FIELD / unit.length));
+  for (const unit of ["https://", "a://b:c", "token ", "password=\"", "\\", "Basic ", "a", "a/", "\\u005c", "xoxb-", " ", "eyJaaaaaaaa.", "-eyJ", "_ey", "_ey.", "-e30", "ICAg", "_eyAg", "//a:b", "-----BEGIN ", "password*", "</a>", "token</a>", "-eyJhIjoxfQ", "-eyJhIjox.", "eyJ.", "basic basic ", "bearer bearer ", "--a", "--a ", "-", "://a:b", "a@", "://a:b@", "sk-", "-----BEGIN A", "[0;", "Basic dTpw", "bearer \"", "\u0301"]) {
+    const text = `${unit.repeat(Math.floor(MAX_FIELD / unit.length) - 1)}..`;
     const from = performance.now();
     guard.holds(text, /never this/);
     assert.equal(performance.now() - from < 2_000, true, unit);
