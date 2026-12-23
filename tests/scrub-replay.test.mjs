@@ -1,6 +1,21 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import writeGate from "../.pi/extensions/write-gate.js";
 import { SCRUB_DEPTH_CAP, payloadStillSecret, scrubProjection, scrubStructured } from "../src/scrub.mjs";
+
+function scrubHooks() {
+  const handlers = {};
+  writeGate({ on(name, fn) { handlers[name] = fn; } }, { now: new Date("2026-12-02T00:00:00Z") });
+  return handlers;
+}
+
+function bothHooks(messages) {
+  const handlers = scrubHooks();
+  return {
+    context: handlers.context({ messages }).messages,
+    before_provider_request: handlers.before_provider_request({ payload: { messages } }).messages,
+  };
+}
 
 const MARKER = "SYNTHETIC-SECRET-MARKER-abc-123";
 const PEM = "-----BEGIN RSA PRIVATE KEY-----\nMIIB\n-----END RSA PRIVATE KEY-----";
@@ -151,5 +166,118 @@ test("a re-serialized JSON string that still carries a canary is withheld whole"
     assert.equal(scrubbed.includes(MARKER), false);
   } finally {
     JSON.stringify = original;
+  }
+});
+
+test("ordinary bracket text passes through both hooks and incomplete secret JSON is withheld", () => {
+  const lines = [
+    "[2026-12-23 10:00:01,123] WARN [ReplicaFetcher replicaId=1, leaderId=2] Error in response (kafka.server.ReplicaFetcherThread)",
+    "[INFO] topic orders has 12 partitions",
+    "[note] check lag on orders",
+    "{{ .Values.x }} is the helm template I mean",
+  ];
+  const inline = "[INFO] password=hunter2 on orders";
+  const incomplete = [
+    '{"password":"hunter2","a":',
+    '[{"token":"abc12345',
+    `{"password":"p\\"${MARKER}`,
+  ];
+  const messages = [
+    ...lines.map((line, index) => ({ role: "tool", toolCallId: `log-${index}`, content: line })),
+    { role: "tool", toolCallId: "log-inline", content: inline },
+    ...incomplete.map((text, index) => ({ role: "tool", toolCallId: `bad-${index}`, content: text })),
+    {
+      role: "assistant",
+      id: "m-log",
+      toolCallId: "call-log",
+      tool_calls: incomplete.map((text, index) => ({
+        id: `fn-${index}`,
+        type: "function",
+        function: { name: "check_config", arguments: text },
+      })),
+    },
+  ];
+  const hooked = bothHooks(messages);
+  for (const [hook, scrubbed] of Object.entries(hooked)) {
+    const serial = JSON.stringify(scrubbed);
+    JSON.parse(serial);
+    assert.equal(serial.includes("[redacted]"), true, hook);
+    for (const secret of ["hunter2", "abc12345", MARKER]) assert.equal(serial.includes(secret), false, `${hook} ${secret}`);
+    for (let index = 0; index < lines.length; index += 1) {
+      assert.equal(scrubbed[index].content, lines[index], `${hook} line ${index}`);
+      assert.notEqual(scrubbed[index].content, "[redacted]", `${hook} line ${index}`);
+      assert.equal(scrubbed[index].role, "tool", hook);
+      assert.equal(scrubbed[index].toolCallId, `log-${index}`, hook);
+    }
+    assert.equal(scrubbed[lines.length].content, "[INFO] password=[redacted] on orders", hook);
+    assert.notEqual(scrubbed[lines.length].content, "[redacted]", hook);
+    for (let index = 0; index < incomplete.length; index += 1) {
+      assert.equal(scrubbed[lines.length + 1 + index].content, "[redacted]", `${hook} incomplete ${index}`);
+      assert.equal(scrubbed.at(-1).tool_calls[index].function.arguments, "[redacted]", `${hook} arguments ${index}`);
+      assert.equal(scrubbed.at(-1).tool_calls[index].id, `fn-${index}`, hook);
+    }
+    assert.equal(scrubbed.at(-1).role, "assistant", hook);
+    assert.equal(scrubbed.at(-1).id, "m-log", hook);
+    assert.equal(scrubbed.at(-1).toolCallId, "call-log", hook);
+  }
+});
+
+test("concatenated credential keys are redacted in both hooks and benign names stay", () => {
+  const secrets = {
+    privatekey: "pk-secret",
+    accesskey: "ak-secret",
+    secretkey: "sk-secret",
+    SECRETKEY: "SK-SECRET",
+    passwordvalue: "pv-secret",
+  };
+  const benign = {
+    tokens: "not-a-secret",
+    tokenExpiry: "tomorrow",
+    secretName: "visible-name",
+    maxTokens: "8192",
+  };
+  const fields = { ...secrets, ...benign };
+  const message = {
+    role: "assistant",
+    id: "m-keys",
+    toolCallId: "call-keys",
+    toolCall: { id: "call-keys", name: "check_config", arguments: { ...fields } },
+    tool_calls: [{
+      id: "call-keys",
+      type: "function",
+      function: { name: "check_config", arguments: JSON.stringify(fields) },
+    }],
+    content: [{ type: "tool_use", id: "tu-keys", name: "check_config", input: { ...fields } }],
+  };
+  const toolResult = { role: "tool", toolCallId: "call-keys", content: JSON.stringify(fields) };
+  const hooked = bothHooks([message, toolResult]);
+  for (const [hook, scrubbed] of Object.entries(hooked)) {
+    const serial = JSON.stringify(scrubbed);
+    JSON.parse(serial);
+    for (const secret of Object.values(secrets)) assert.equal(serial.includes(secret), false, `${hook} ${secret}`);
+    const projected = scrubbed[0];
+    const parsedArgs = JSON.parse(projected.tool_calls[0].function.arguments);
+    const parsedResult = JSON.parse(scrubbed[1].content);
+    for (const key of Object.keys(secrets)) {
+      assert.equal(projected.toolCall.arguments[key], "[redacted]", `${hook} toolCall ${key}`);
+      assert.equal(projected.content[0].input[key], "[redacted]", `${hook} tool_use ${key}`);
+      assert.equal(parsedArgs[key], "[redacted]", `${hook} function.arguments ${key}`);
+      assert.equal(parsedResult[key], "[redacted]", `${hook} tool output ${key}`);
+    }
+    for (const [key, value] of Object.entries(benign)) {
+      assert.equal(projected.toolCall.arguments[key], value, `${hook} toolCall ${key}`);
+      assert.equal(projected.content[0].input[key], value, `${hook} tool_use ${key}`);
+      assert.equal(parsedArgs[key], value, `${hook} function.arguments ${key}`);
+      assert.equal(parsedResult[key], value, `${hook} tool output ${key}`);
+    }
+    assert.equal(projected.role, "assistant", hook);
+    assert.equal(projected.id, "m-keys", hook);
+    assert.equal(projected.toolCallId, "call-keys", hook);
+    assert.equal(projected.toolCall.id, "call-keys", hook);
+    assert.equal(projected.toolCall.name, "check_config", hook);
+    assert.equal(projected.tool_calls[0].id, "call-keys", hook);
+    assert.equal(projected.content[0].id, "tu-keys", hook);
+    assert.equal(scrubbed[1].role, "tool", hook);
+    assert.equal(scrubbed[1].toolCallId, "call-keys", hook);
   }
 });

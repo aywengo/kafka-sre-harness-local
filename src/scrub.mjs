@@ -105,13 +105,15 @@ const KEEP_IDS = new Set(["role", "id", "toolCallId", "name"]);
 // then replays the original messages. Stop well under the stack limit.
 export const SCRUB_DEPTH_CAP = 32;
 // Credential words inside a key. CamelCase, snake_case and kebab-case are split
-// into tokens first. A final name, expiry or tokens keeps secretName,
-// token-expiry and the key "tokens" intact.
+// into tokens first. A concatenated name (privatekey, SECRETKEY, passwordvalue)
+// is matched in any case. A final name, expiry or tokens keeps secretName,
+// tokenExpiry, token-expiry, maxTokens and the key "tokens" intact.
 const CREDENTIAL_TOKENS = new Set([
   "password", "passwd", "passphrase", "secret", "token", "cookie",
   "bearer", "authorization", "credential", "credentials", "apikey",
 ]);
 const CREDENTIAL_PAIRS = new Set(["apikey", "privatekey", "accesskey"]);
+const SENSITIVE_KEY = /^(?:[\w.-]{0,64}[_.-])?(?:password|passwd|passphrase|secret|token|api[_-]?key|apikey|private[_-]?key|access[_-]?key|credentials?|authorization|cookie|bearer)(?:[_.-]?(?:key|value))?$/i;
 
 function replaceCanary(text) {
   return String(text).replace(new RegExp(CANARY.source, "g"), "[redacted]");
@@ -131,6 +133,7 @@ function sensitiveKey(key) {
   if (tokens.length === 0) return false;
   const last = tokens[tokens.length - 1];
   if (last === "name" || last === "expiry" || last === "tokens") return false;
+  if (SENSITIVE_KEY.test(key)) return true;
   if (tokens.some((token) => CREDENTIAL_TOKENS.has(token))) return true;
   for (let i = 0; i < tokens.length - 1; i += 1) {
     if (CREDENTIAL_PAIRS.has(`${tokens[i]}${tokens[i + 1]}`)) return true;
@@ -138,32 +141,43 @@ function sensitiveKey(key) {
   return false;
 }
 
-// A value that opens like JSON is serialized data, even when the closing
-// bracket never arrived. A failed decode withholds the whole string.
-function looksLikeJson(text) {
-  return text.startsWith("{") || text.startsWith("[");
+function closedJsonShape(text) {
+  return (text.startsWith("{") && text.endsWith("}")) || (text.startsWith("[") && text.endsWith("]"));
+}
+
+// A serialized tool-argument string, including one cut off before the closing
+// bracket. A broker log or a Helm template does not start this way.
+function serializedArgumentFragment(text) {
+  return /^\{\s*["']/.test(text) || /^\[\s*[[{"']/.test(text);
+}
+
+// A truncated JSON fragment that already names a credential. The key is what
+// is matched, so a log line that merely contains "token:" is left to scrubText.
+const JSON_CREDENTIAL_KEY = /(?:^|[{,\[]\s*)["']?(?:password|passwd|passphrase|secret|token|api[_-]?key|apikey|private[_-]?key|access[_-]?key|credentials?|authorization|cookie|bearer)(?:[_.-]?(?:key|value))?["']?\s*:/i;
+
+function incompleteSecretJson(text) {
+  return (text.startsWith("{") || text.startsWith("[")) && !closedJsonShape(text) && JSON_CREDENTIAL_KEY.test(text);
 }
 
 function scrubStringValue(text, depth, seen) {
   const trimmed = text.trim();
-  if (looksLikeJson(trimmed)) {
-    if (depth < 8) {
-      try {
-        const parsed = JSON.parse(trimmed);
-        if (parsed && typeof parsed === "object") {
-          const serial = JSON.stringify(walk(parsed, depth + 1, seen, false));
-          JSON.parse(serial);
-          if (secretSerial(serial)) return "[redacted]";
-          return serial;
-        }
-      } catch {
-        return "[redacted]";
+  const closed = closedJsonShape(trimmed);
+  if (closed && depth < 8) {
+    try {
+      const parsed = JSON.parse(trimmed);
+      if (parsed && typeof parsed === "object") {
+        const serial = JSON.stringify(walk(parsed, depth + 1, seen, false));
+        JSON.parse(serial);
+        if (secretSerial(serial)) return "[redacted]";
+        return serial;
       }
+    } catch {
+      return "[redacted]";
     }
-    // A JSON-looking string that was not re-serialized is withheld whole, so a
-    // broken escape cannot leave a secret suffix behind.
-    return "[redacted]";
   }
+  // Malformed JSON and a truncated secret stay withheld. Ordinary text that
+  // only begins with a bracket is scrubbed as prose, not replaced wholesale.
+  if (closed || incompleteSecretJson(trimmed) || serializedArgumentFragment(trimmed)) return "[redacted]";
   return replaceCanary(scrubText(text));
 }
 
