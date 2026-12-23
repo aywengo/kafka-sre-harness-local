@@ -435,14 +435,17 @@ async function writeState(file, state) {
 // cluster and sends no request. docs/chat-intake.md has the order of all locks.
 // A path through a symbolic link names the same store, so it has the same lock.
 export async function withOccurrenceLock(stateFile, fn, options) {
-  const file = await realpath(stateFile).catch(() => stateFile);
-  return withStateLock(`${file}.lock`, fn, options);
+  return withStateLock(`${await storeBehind(stateFile)}.lock`, fn, options);
 }
+
+const storeBehind = (stateFile) => realpath(stateFile).catch(() => stateFile);
 
 // The one way a row changes. The lock is held for a read, a merge and a rename,
 // never while a cluster is read, so the webhook receiver and the chat listener
 // cannot drop each other's rows.
-async function updateState(file, change) {
+async function updateState(stateFile, change) {
+  // Replacing the link itself would give the store a second name and lock.
+  const file = await storeBehind(stateFile);
   return withOccurrenceLock(file, async (lock) => {
     const state = await readState(file);
     const result = await change(state);

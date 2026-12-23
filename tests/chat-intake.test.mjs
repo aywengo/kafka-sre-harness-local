@@ -2840,6 +2840,12 @@ test("round 3: the scrubber takes a quoted value first, and finds a JSON Web Tok
     [jwt, "[redacted]"], [`x-${jwt}, y`, "x-[redacted], y"], [`a.b.${jwt}.more`, "a.b.[redacted].more"], [`${jwt} ${jwt}`, "[redacted] [redacted]"],
     [`xeyJhbGciOiJI-${jwt}`, "xeyJhbGciOiJI-[redacted]"], ["eyJshort.eyJzdWIiOiIx.c2ln", "eyJshort.eyJzdWIiOiIx.c2ln"],
   ]) assert.equal(scrubText(text), out);
+  // The first pass keeps the quotes, so what follows a quoted value is still seen.
+  assert.equal(scrubText('--password="foo",--token BOUNDARY'), "--password=[redacted],--token [redacted]");
+  assert.equal(scrubText("--password='foo','token': BOUNDARY"), "--password=[redacted],'token': [redacted]");
+  assert.equal(scrubText('--password="foo",orders'), "--password=[redacted],orders");
+  // The quote after an empty parameter closes the link. It opens no value.
+  assert.equal(scrubText('url="wss://h/x?token=" password="foo BOUNDARY"').includes("BOUNDARY"), false);
   // A key that opens inside the quotes still goes with its lines.
   assert.equal(scrubText('password="-----BEGIN PRIVATE KEY-----"').includes("BEGIN"), false);
   assert.equal(scrubText("password='x -----BEGIN PRIVATE KEY-----\nQk9VTkRBUlk=\n'").includes("Qk9V"), false);
@@ -2861,4 +2867,12 @@ test("conflict 5: a store named through a symbolic link has the same lock", { ti
   await second;
   assert.equal(first, false);
   await assertConflict(box);
+  claim.restore();
+  // A writer that uses the link changes the store behind it and leaves the link.
+  const { state } = box.files;
+  box.files.state = step.webhooks;
+  await webhook(box, "grafana", resolvedAt(THIRD_NINE));
+  box.files.state = state;
+  assert.equal((await fsp.lstat(step.webhooks)).isSymbolicLink(), true);
+  await assertConflict(box, 3);
 });

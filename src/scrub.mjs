@@ -105,8 +105,11 @@ export function redactSecrets(value) {
 // else may follow the word, so token-expiry, tokens and secretName are left alone.
 const SECRET_PAIR = /([\w.-]{0,32}(?:password|passwd|passphrase|secret|token|api[_-]?key|private[_-]?key|access[_-]?key|credentials?)(?:[_.-]?(?:key|value))?["']?\s*[:=]\s*)(?!\[redacted\])(?:"[^"\n]*"|'[^'\n]*'|["']?[^\s"',;)}\]]+)/gi;
 // The same names with a quoted value. This one goes first: a link or a flag inside
-// the quotes would take the closing quote with it, and the rest would stay.
-const QUOTED_PAIR = /([\w.-]{0,32}(?:password|passwd|passphrase|secret|token|api[_-]?key|private[_-]?key|access[_-]?key|credentials?)(?:[_.-]?(?:key|value))?["']?\s*[:=]\s*)(?:"[^"\n]*"|'[^'\n]*')/gi;
+// the quotes would take the closing quote with it, and the rest would stay. It
+// leaves the quotes, so the patterns after it see a quoted value as before. After
+// "?" or "&" the name is a parameter of a link, and a quote there closes the link.
+const QUOTED_PAIR = /(?<![\w.?&-])([\w.-]{0,32}(?:password|passwd|passphrase|secret|token|api[_-]?key|private[_-]?key|access[_-]?key|credentials?)(?:[_.-]?(?:key|value))?["']?\s*[:=]\s*)(?:"[^"\n]*"|'[^'\n]*')/gi;
+const emptied = (pair, name) => `${name}${pair.at(-1)}[redacted]${pair.at(-1)}`;
 const AUTH_HEADER = /\b(authorization["']?\s*[:=]\s*["']?)(?:bearer\s+|basic\s+)?[^\s"',;]+/gi;
 const BEARER = /\b(bearer\s+)[A-Za-z0-9._~+/=-]{8,}/gi;
 
@@ -120,7 +123,7 @@ export function holdsCredentialFlag(text) {
 }
 
 export function scrubText(text) {
-  const quoted = String(text ?? "").replace(PEM, "[redacted]").replace(PEM_OPEN, "[redacted]").replace(QUOTED_PAIR, "$1[redacted]");
+  const quoted = String(text ?? "").replace(PEM, "[redacted]").replace(PEM_OPEN, "[redacted]").replace(QUOTED_PAIR, emptied);
   return redactSecrets(quoted)
     .replace(AUTH_HEADER, "$1[redacted]")
     .replace(BEARER, "$1[redacted]")
