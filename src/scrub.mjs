@@ -155,8 +155,51 @@ function serializedArgumentFragment(text) {
 // is matched, so a log line that merely contains "token:" is left to scrubText.
 const JSON_CREDENTIAL_KEY = /(?:^|[{,\[]\s*)["']?(?:password|passwd|passphrase|secret|token|api[_-]?key|apikey|private[_-]?key|access[_-]?key|credentials?|authorization|cookie|bearer)(?:[_.-]?(?:key|value))?["']?\s*:/i;
 
+// Quoted object keys in a fragment that did not parse. The first array element
+// may be null, a number, or anything else; the key is what decides.
+function inspectQuotedKeys(text) {
+  let any = false;
+  for (let i = 0; i < text.length; i += 1) {
+    const quote = text[i];
+    if (quote !== '"' && quote !== "'") continue;
+    let j = i + 1;
+    let key = "";
+    let closed = false;
+    while (j < text.length && key.length <= 200) {
+      const ch = text[j];
+      if (ch === "\\") {
+        key += text[j + 1] ?? "";
+        j += 2;
+        continue;
+      }
+      if (ch === quote) {
+        closed = true;
+        j += 1;
+        break;
+      }
+      key += ch;
+      j += 1;
+    }
+    if (!closed) {
+      i = Math.max(j - 1, i);
+      continue;
+    }
+    let k = j;
+    while (k < text.length && (text[k] === " " || text[k] === "\t" || text[k] === "\n" || text[k] === "\r")) k += 1;
+    if (text[k] === ":") {
+      any = true;
+      if (sensitiveKey(key)) return { any: true, sensitive: true };
+    }
+    i = j - 1;
+  }
+  return { any, sensitive: false };
+}
+
 function incompleteSecretJson(text) {
-  return (text.startsWith("{") || text.startsWith("[")) && !closedJsonShape(text) && JSON_CREDENTIAL_KEY.test(text);
+  if (!text.startsWith("{") && !text.startsWith("[")) return false;
+  const keys = inspectQuotedKeys(text);
+  if (keys.sensitive || JSON_CREDENTIAL_KEY.test(text)) return true;
+  return keys.any && secretText(text);
 }
 
 function scrubStringValue(text, depth, seen) {
@@ -172,12 +215,13 @@ function scrubStringValue(text, depth, seen) {
         return serial;
       }
     } catch {
-      return "[redacted]";
+      // A bracketed broker log is not JSON. Decide from the text below.
     }
   }
-  // Malformed JSON and a truncated secret stay withheld. Ordinary text that
-  // only begins with a bracket is scrubbed as prose, not replaced wholesale.
-  if (closed || incompleteSecretJson(trimmed) || serializedArgumentFragment(trimmed)) return "[redacted]";
+  // Malformed argument JSON and a fragment that names a credential stay
+  // withheld. Ordinary text that only begins and ends with a bracket is
+  // scrubbed as prose, not replaced wholesale.
+  if (serializedArgumentFragment(trimmed) || incompleteSecretJson(trimmed)) return "[redacted]";
   return replaceCanary(scrubText(text));
 }
 

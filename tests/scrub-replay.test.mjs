@@ -281,3 +281,64 @@ test("concatenated credential keys are redacted in both hooks and benign names s
     assert.equal(scrubbed[1].toolCallId, "call-keys", hook);
   }
 });
+
+test("truncated tool outputs that start with null or a number are withheld in both hooks", () => {
+  const fragments = [
+    JSON.stringify([null, { dbPassword: 'example"suffix' }]).slice(0, -3),
+    JSON.stringify([null, { accessToken: 'example"suffix' }]).slice(0, -3),
+    JSON.stringify([null, { clientSecretValue: 'example"suffix' }]).slice(0, -3),
+    JSON.stringify([1, { dbPassword: 'example"suffix' }]).slice(0, -3),
+    JSON.stringify([true, { dbPassword: 'example"suffix' }]).slice(0, -3),
+    JSON.stringify(["row", { dbPassword: 'example"suffix' }]).slice(0, -3),
+    JSON.stringify([{ note: "x" }, { dbPassword: 'example"suffix' }]).slice(0, -3),
+    JSON.stringify([[], { dbPassword: 'example"suffix' }]).slice(0, -3),
+  ];
+  const messages = fragments.map((text, index) => ({ role: "tool", toolCallId: `trunc-${index}`, content: text }));
+  const hooked = bothHooks(messages);
+  for (const [hook, scrubbed] of Object.entries(hooked)) {
+    const serial = JSON.stringify(scrubbed);
+    JSON.parse(serial);
+    assert.equal(serial.includes("suffix"), false, hook);
+    assert.equal(serial.includes("example"), false, hook);
+    for (let index = 0; index < fragments.length; index += 1) {
+      assert.equal(scrubbed[index].content, "[redacted]", `${hook} ${index}`);
+      assert.notEqual(scrubbed[index].content.includes("suffix"), true, `${hook} ${index}`);
+      assert.equal(scrubbed[index].role, "tool", hook);
+      assert.equal(scrubbed[index].toolCallId, `trunc-${index}`, hook);
+    }
+  }
+});
+
+test("closed bracket logs pass through both hooks and closed secret JSON is withheld", () => {
+  const lines = [
+    "[2026-12-23 10:00:01,123] INFO [Broker id=1] Started [Controller]",
+    "[2026-12-23 10:00:01,123] INFO Loaded partition [orders,0]",
+    "[INFO] done [ok]",
+    "{{ .Values.x }}",
+  ];
+  const secrets = [
+    '{"password":"hunter2"} extra]',
+    '[null,{"password":"hunter2" extra}]',
+  ];
+  const messages = [
+    ...lines.map((line, index) => ({ role: "tool", toolCallId: `closed-${index}`, content: line })),
+    ...secrets.map((text, index) => ({ role: "tool", toolCallId: `closed-secret-${index}`, content: text })),
+  ];
+  const hooked = bothHooks(messages);
+  for (const [hook, scrubbed] of Object.entries(hooked)) {
+    const serial = JSON.stringify(scrubbed);
+    JSON.parse(serial);
+    assert.equal(serial.includes("hunter2"), false, hook);
+    for (let index = 0; index < lines.length; index += 1) {
+      assert.equal(scrubbed[index].content, lines[index], `${hook} line ${index}`);
+      assert.notEqual(scrubbed[index].content, "[redacted]", `${hook} line ${index}`);
+      assert.equal(scrubbed[index].role, "tool", hook);
+      assert.equal(scrubbed[index].toolCallId, `closed-${index}`, hook);
+    }
+    for (let index = 0; index < secrets.length; index += 1) {
+      assert.equal(scrubbed[lines.length + index].content, "[redacted]", `${hook} secret ${index}`);
+      assert.equal(scrubbed[lines.length + index].role, "tool", hook);
+      assert.equal(scrubbed[lines.length + index].toolCallId, `closed-secret-${index}`, hook);
+    }
+  }
+});
