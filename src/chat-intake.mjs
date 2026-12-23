@@ -243,7 +243,7 @@ export function previewOf(text, guard = credentialGuard()) {
     out = out.slice(0, end);
   }
   const words = plainText(out).replace(/<[@!][^>]*(?:>|$)/g, "[address removed]").split(/\s+/).map((word) => {
-    if (/:(?:\\{0,8}\/){2}/.test(word)) return "[link removed]";
+    if (/:(?:\\{0,8}(?:\/|u002f)){2}/i.test(word)) return "[link removed]";
     return word.includes("@") ? "[address removed]" : word;
   });
   return oneLine(words.join(" "), 240);

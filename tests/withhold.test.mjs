@@ -77,6 +77,7 @@ test("withhold: a claim keeps the fields without a credential and never cuts the
 test("withhold: a preview goes as a whole, also for a word that only names a credential", () => {
   assert.equal(previewOf("Lag on orders, see https://a.example/x"), "Lag on orders, see [link removed]");
   for (const text of ["rotate the token soon", "the kubeconfig is old", "API  key", `${"x ".repeat(15_000)}password`]) assert.equal(previewOf(text), WITHHELD, text.slice(0, 30));
+  assert.equal(previewOf("see https:\\u002f\\u002fa.example\\u002fx?sig=1 now"), "see [link removed] now");
   assert.equal(previewOf("Lag on hunter", credentialGuard(["hunter"])), WITHHELD);
 });
 
