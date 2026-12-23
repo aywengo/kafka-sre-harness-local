@@ -94,3 +94,195 @@ export function scrubText(text) {
     .replace(BEARER, "$1[redacted]")
     .replace(SECRET_PAIR, "$1[redacted]");
 }
+
+// A dash or underscore suffix is part of the marker, so canary-123 does not
+// leave a trailing tail. The pattern is not global: callers that replace build
+// a fresh copy, and a test must not keep lastIndex.
+const CANARY = /SYNTHETIC-SECRET-MARKER-[A-Za-z0-9]+(?:[-_][A-Za-z0-9]+)*/;
+const PEM_MARK = /-----BEGIN [A-Z0-9 ]{1,40}-----/;
+const KEEP_IDS = new Set(["role", "id", "toolCallId", "name"]);
+// A context hook that walks a cycle or a few thousand levels throws, and Pi
+// then replays the original messages. Stop well under the stack limit.
+export const SCRUB_DEPTH_CAP = 32;
+// Credential words inside a key. CamelCase, snake_case and kebab-case are split
+// into tokens first. A concatenated name (privatekey, SECRETKEY, passwordvalue)
+// is matched in any case. A final name, expiry or tokens keeps secretName,
+// tokenExpiry, token-expiry, maxTokens and the key "tokens" intact.
+const CREDENTIAL_TOKENS = new Set([
+  "password", "passwd", "passphrase", "secret", "token", "cookie",
+  "bearer", "authorization", "credential", "credentials", "apikey",
+]);
+const CREDENTIAL_PAIRS = new Set(["apikey", "privatekey", "accesskey"]);
+const SENSITIVE_KEY = /^(?:[\w.-]{0,64}[_.-])?(?:password|passwd|passphrase|secret|token|api[_-]?key|apikey|private[_-]?key|access[_-]?key|credentials?|authorization|cookie|bearer)(?:[_.-]?(?:key|value))?$/i;
+
+function replaceCanary(text) {
+  return String(text).replace(new RegExp(CANARY.source, "g"), "[redacted]");
+}
+
+function keyTokens(key) {
+  return String(key)
+    .replace(/([a-z0-9])([A-Z])/g, "$1 $2")
+    .replace(/([A-Z]+)([A-Z][a-z])/g, "$1 $2")
+    .split(/[^A-Za-z0-9]+/)
+    .filter(Boolean)
+    .map((part) => part.toLowerCase());
+}
+
+function sensitiveKey(key) {
+  const tokens = keyTokens(key);
+  if (tokens.length === 0) return false;
+  const last = tokens[tokens.length - 1];
+  if (last === "name" || last === "expiry" || last === "tokens") return false;
+  if (SENSITIVE_KEY.test(key)) return true;
+  if (tokens.some((token) => CREDENTIAL_TOKENS.has(token))) return true;
+  for (let i = 0; i < tokens.length - 1; i += 1) {
+    if (CREDENTIAL_PAIRS.has(`${tokens[i]}${tokens[i + 1]}`)) return true;
+  }
+  return false;
+}
+
+function closedJsonShape(text) {
+  return (text.startsWith("{") && text.endsWith("}")) || (text.startsWith("[") && text.endsWith("]"));
+}
+
+// A serialized tool-argument string, including one cut off before the closing
+// bracket. A broker log or a Helm template does not start this way.
+function serializedArgumentFragment(text) {
+  return /^\{\s*["']/.test(text) || /^\[\s*[[{"']/.test(text);
+}
+
+// A truncated JSON fragment that already names a credential. The key is what
+// is matched, so a log line that merely contains "token:" is left to scrubText.
+const JSON_CREDENTIAL_KEY = /(?:^|[{,\[]\s*)["']?(?:password|passwd|passphrase|secret|token|api[_-]?key|apikey|private[_-]?key|access[_-]?key|credentials?|authorization|cookie|bearer)(?:[_.-]?(?:key|value))?["']?\s*:/i;
+
+// Quoted object keys in a fragment that did not parse. The first array element
+// may be null, a number, or anything else; the key is what decides.
+function inspectQuotedKeys(text) {
+  let any = false;
+  for (let i = 0; i < text.length; i += 1) {
+    const quote = text[i];
+    if (quote !== '"' && quote !== "'") continue;
+    let j = i + 1;
+    let key = "";
+    let closed = false;
+    while (j < text.length && key.length <= 200) {
+      const ch = text[j];
+      if (ch === "\\") {
+        key += text[j + 1] ?? "";
+        j += 2;
+        continue;
+      }
+      if (ch === quote) {
+        closed = true;
+        j += 1;
+        break;
+      }
+      key += ch;
+      j += 1;
+    }
+    if (!closed) {
+      i = Math.max(j - 1, i);
+      continue;
+    }
+    let k = j;
+    while (k < text.length && (text[k] === " " || text[k] === "\t" || text[k] === "\n" || text[k] === "\r")) k += 1;
+    if (text[k] === ":") {
+      any = true;
+      if (sensitiveKey(key)) return { any: true, sensitive: true };
+    }
+    i = j - 1;
+  }
+  return { any, sensitive: false };
+}
+
+function incompleteSecretJson(text) {
+  if (!text.startsWith("{") && !text.startsWith("[")) return false;
+  const keys = inspectQuotedKeys(text);
+  if (keys.sensitive || JSON_CREDENTIAL_KEY.test(text)) return true;
+  return keys.any && secretText(text);
+}
+
+function scrubStringValue(text, depth, seen) {
+  const trimmed = text.trim();
+  const closed = closedJsonShape(trimmed);
+  if (closed && depth < 8) {
+    try {
+      const parsed = JSON.parse(trimmed);
+      if (parsed && typeof parsed === "object") {
+        const serial = JSON.stringify(walk(parsed, depth + 1, seen, false));
+        JSON.parse(serial);
+        if (secretSerial(serial)) return "[redacted]";
+        return serial;
+      }
+    } catch {
+      // A bracketed broker log is not JSON. Decide from the text below.
+    }
+  }
+  // Malformed argument JSON and a fragment that names a credential stay
+  // withheld. Ordinary text that only begins and ends with a bracket is
+  // scrubbed as prose, not replaced wholesale.
+  if (serializedArgumentFragment(trimmed) || incompleteSecretJson(trimmed)) return "[redacted]";
+  return replaceCanary(scrubText(text));
+}
+
+function walk(value, depth, seen, keepIds) {
+  if (typeof value === "string") return scrubStringValue(value, depth, seen);
+  if (value && typeof value === "object") {
+    if (depth > SCRUB_DEPTH_CAP) return "[redacted]";
+    if (seen.has(value)) return "[redacted]";
+    seen.add(value);
+    try {
+      if (Array.isArray(value)) return value.map((item) => walk(item, depth + 1, seen, keepIds));
+      const out = {};
+      for (const [key, item] of Object.entries(value)) {
+        const nextKey = replaceCanary(scrubText(key));
+        if (sensitiveKey(key)) {
+          out[nextKey] = "[redacted]";
+          continue;
+        }
+        if (keepIds && KEEP_IDS.has(key) && (typeof item === "string" || typeof item === "number") && !secretText(item)) {
+          out[nextKey] = item;
+          continue;
+        }
+        out[nextKey] = walk(item, depth + 1, seen, keepIds);
+      }
+      return out;
+    } finally {
+      seen.delete(value);
+    }
+  }
+  return value;
+}
+
+// Walk objects, arrays, strings, and JSON strings. Numbers and booleans stay.
+// A sensitive key's value is the quoted string "[redacted]", never a bare token.
+export function scrubStructured(value, depth = 0) {
+  return walk(value, depth, new WeakSet(), false);
+}
+
+// A projection for model history. Tool ids and roles stay. A name that itself
+// holds a secret is still scrubbed. Cycles and deep trees cannot throw.
+export function scrubProjection(value, depth = 0) {
+  return walk(value, depth, new WeakSet(), true);
+}
+
+function secretText(value) {
+  if (typeof value !== "string" && typeof value !== "number") return false;
+  const text = String(value);
+  return CANARY.test(text) || PEM_MARK.test(text) || scrubText(text) !== text;
+}
+
+function secretSerial(serial) {
+  return CANARY.test(serial) || PEM_MARK.test(serial);
+}
+
+// True when a serialized payload would still send a canary or a PEM header.
+export function payloadStillSecret(value) {
+  let serial;
+  try {
+    serial = typeof value === "string" ? value : JSON.stringify(value);
+  } catch {
+    return true;
+  }
+  return typeof serial === "string" && secretSerial(serial);
+}

@@ -7,6 +7,7 @@
       "kubeContext": "ro-ctx",
       "namespace": "kafka",
       "bootstrapServers": ["ro-bootstrap:9092"],
+      "mcp": ["kafka-sre-verifier"],
       "gitopsManaged": false
     },
     {

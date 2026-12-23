@@ -218,6 +218,55 @@ const MCP_READ_PREFIXES = [
   "check_",
 ];
 
+// Only these two spellings are the verifier. Mixed case, extra separators, and
+// any other alias stay a different server. The eight leaves are exact case.
+export const CANONICAL_VERIFIER_SERVER = "kafka-sre-verifier";
+const VERIFIER_SERVER_LITERALS = new Set(["kafka-sre-verifier", "kafka_sre_verifier"]);
+export const VERIFIER_LEAVES = new Set([
+  "check_action",
+  "plan_diagnostics",
+  "check_config",
+  "check_manifest",
+  "check_command",
+  "lookup_fact_frames",
+  "lookup_kb",
+  "evaluate_risk",
+]);
+
+export function canonicalMcpServer(value) {
+  return typeof value === "string" && VERIFIER_SERVER_LITERALS.has(value) ? CANONICAL_VERIFIER_SERVER : "";
+}
+
+// Broader than a single separator shape. The two canonical literals are not
+// impostors. Mixed case, an extra word, and a second hyphen are.
+function impostorVerifierServer(server) {
+  if (typeof server !== "string" || !server) return false;
+  if (VERIFIER_SERVER_LITERALS.has(server)) return false;
+  return /kafka.*sre.*verifier/i.test(server);
+}
+
+function reservedVerifierLeaf(leaf) {
+  if (typeof leaf !== "string" || !leaf) return false;
+  if (VERIFIER_LEAVES.has(leaf)) return true;
+  const folded = leaf.toLowerCase();
+  if (VERIFIER_LEAVES.has(folded)) return true;
+  // Pi turns every character outside [A-Za-z0-9_] into "_", so check-command
+  // is the same leaf as check_command before the gate sees the tool name.
+  return VERIFIER_LEAVES.has(leaf.replace(/[^A-Za-z0-9_]/g, "_").toLowerCase());
+}
+
+// mcp__<server>__<leaf>. One separator. The server may hold single underscores.
+function anchoredMcp(toolName) {
+  if (typeof toolName !== "string" || !toolName.startsWith("mcp__")) return null;
+  const body = toolName.slice("mcp__".length);
+  const splitAt = body.indexOf("__");
+  if (splitAt <= 0) return null;
+  const server = body.slice(0, splitAt);
+  const leaf = body.slice(splitAt + 2);
+  if (!server || !leaf || leaf.includes("__")) return null;
+  return { server, leaf, canonical: canonicalMcpServer(server) };
+}
+
 // A name part ending in "_" matches anywhere in the tool name; any other part
 // must be a whole word of it. A tool that is neither a read nor one of the write
 // parts is destructive, so the destructive list only names the common cases.
@@ -1170,6 +1219,12 @@ function block(reason) {
   return { allow: false, kind: "block", reason, actionClass: null };
 }
 
+// Outright refusal. decide() keeps this even when trust is allow-all, so it
+// never becomes an ask.
+function deny(reason, actionClass) {
+  return { allow: false, kind: "deny", reason, actionClass };
+}
+
 // How strict a result is: block, then destructive, then write, then read.
 function severity(result) {
   if (result.kind === "block") return 3;
@@ -1570,9 +1625,39 @@ function kubeRedirect(resolved, { gitopsManaged = false, gitopsController = "" }
 
 // ---- MCP tools --------------------------------------------------------------------------------------
 
+function verifierRelatedName(toolName) {
+  if (typeof toolName !== "string" || !toolName.startsWith("mcp__")) return false;
+  const anchored = anchoredMcp(toolName);
+  if (anchored?.canonical) return true;
+  if (anchored && impostorVerifierServer(anchored.server)) return true;
+  const leaf = anchored ? anchored.leaf : toolName.split("__").slice(2).join("__");
+  return reservedVerifierLeaf(leaf);
+}
+
+// A verifier-related name needs an explicit trusted record: the original server
+// literal and an allowlisted leaf. Missing proof, including when the host has
+// no getAllTools, is deny. schema_registry and any other unrelated name are
+// left to the tool name.
+export function mcpRegistrationProblem(toolName, registration) {
+  if (!verifierRelatedName(toolName)) return "";
+  if (registration === undefined || registration === null || typeof registration !== "object" || Array.isArray(registration)) {
+    return "The verifier registration cannot be verified.";
+  }
+  const server = registration.server;
+  const leaf = registration.leaf;
+  if (typeof server === "string" && canonicalMcpServer(server) && typeof leaf === "string" && VERIFIER_LEAVES.has(leaf)) return "";
+  return "The verifier registration is not the canonical server and an allowlisted leaf.";
+}
+
 export function toolServer(toolName) {
   if (typeof toolName !== "string" || !toolName.startsWith("mcp__")) return "";
-  return toolName.split("__")[1] ?? "";
+  const body = toolName.slice("mcp__".length);
+  const splitAt = body.indexOf("__");
+  if (splitAt <= 0) return "";
+  const server = body.slice(0, splitAt);
+  const leaf = body.slice(splitAt + 2);
+  if (!server || leaf.includes("__")) return "";
+  return canonicalMcpServer(server) || server;
 }
 
 // check_manifest's manifest field is a document. Shell-fragment rules do not
@@ -1813,7 +1898,9 @@ export function classifyTool(toolName, toolArguments) {
   if (typeof toolName !== "string" || !toolName.startsWith("mcp__")) {
     return allow("Not an MCP tool.");
   }
-  const leaf = toolName.split("__").slice(2).join("__").toLowerCase();
+  const anchored = anchoredMcp(toolName);
+  const leaf = anchored ? anchored.leaf.toLowerCase() : toolName.split("__").slice(2).join("__").toLowerCase();
+  const exactLeaf = anchored ? anchored.leaf : leaf;
   if (leaf.includes("secret")) return block(`MCP tool ${leaf} reads or writes Secrets.`);
   const nameParts = leaf.split(/[^a-z0-9]+/);
   if (
@@ -1822,38 +1909,55 @@ export function classifyTool(toolName, toolArguments) {
   ) {
     return block(`MCP tool ${leaf} can run code or open a session on a node.`);
   }
-  const server = toolServer(toolName);
+  const onVerifier = Boolean(anchored?.canonical);
   // The verifier's manifest is data, not a shell. A newline is normal there.
   // Secrets and credential-shaped values are still refused. plan_diagnostics
   // only names a symptom; its name is not on the read-only prefix list.
-  if (server === "kafka-sre-verifier" && leaf === "check_manifest") {
+  if (onVerifier && exactLeaf === "check_manifest") {
     const problem = manifestArgumentProblem(toolArguments);
     if (problem) return block(problem);
     return allow("MCP tool check_manifest checks manifest text. The text is data, not a command.");
   }
-  if (server === "kafka-sre-verifier" && leaf === "plan_diagnostics") {
+  if (onVerifier && exactLeaf === "plan_diagnostics") {
     const problem = forbiddenInArguments(toolArguments ?? {});
     if (problem) return block(problem);
     return allow("MCP tool plan_diagnostics is read-only.");
   }
-  // evaluate_risk reviews text and runs nothing. Its name is not on the
-  // read-only prefix list, so only this server's is allowed, and only when the
-  // arguments are clean and fit the published input.
-  if (server === "kafka-sre-verifier" && leaf === "evaluate_risk") {
+  // evaluate_risk reviews text and runs nothing. Only the exact lower-case
+  // leaf on a literal verifier server is allowed, and only when the arguments
+  // are clean and fit the published input.
+  if (onVerifier && exactLeaf === "evaluate_risk") {
     const problem = forbiddenInArguments(toolArguments ?? {}) || riskArgumentProblem(toolArguments ?? {});
     if (problem) return block(problem);
     return allow("MCP tool evaluate_risk is read-only.");
   }
   // The two lookups read a knowledge base. Their names are not on the
-  // read-only prefix list, and only this server's are allowed.
-  if (server === "kafka-sre-verifier" && Object.hasOwn(LOOKUP_SHAPES, leaf)) {
-    const problem = forbiddenInArguments(toolArguments ?? {}) || lookupArgumentProblem(leaf, toolArguments);
+  // read-only prefix list, and only this server's exact leaves are allowed.
+  if (onVerifier && Object.hasOwn(LOOKUP_SHAPES, exactLeaf)) {
+    const problem = forbiddenInArguments(toolArguments ?? {}) || lookupArgumentProblem(exactLeaf, toolArguments);
     if (problem) return block(problem);
-    return allow(`MCP tool ${leaf} is read-only.`);
+    return allow(`MCP tool ${exactLeaf} is read-only.`);
+  }
+  if (onVerifier && (exactLeaf === "check_action" || exactLeaf === "check_config" || exactLeaf === "check_command")) {
+    const problem = forbiddenInArguments(toolArguments ?? {});
+    if (problem) return block(problem);
+    return allow(`MCP tool ${exactLeaf} is read-only.`);
   }
   const found = forbiddenInArguments(toolArguments ?? {});
   if (found) return block(found);
   if (!leaf) return confirm("Unnamed MCP tool.", "destructive");
+  // A second "__" is not a read, including check_action__x. An empty leaf
+  // (mcp__brokers__) already returned above.
+  if (leaf.includes("__")) return deny(`MCP tool ${leaf} is not on the read-only list.`, "destructive");
+  // Impostors, unknown verifier leaves, and a reserved leaf on any other
+  // server are deny. They must not fall through to the generic check_ prefix,
+  // and allow-all must not turn them into an ask.
+  if (anchored && impostorVerifierServer(anchored.server)) {
+    return deny(`MCP tool ${leaf} is not on the read-only list.`, "destructive");
+  }
+  if (onVerifier || reservedVerifierLeaf(exactLeaf) || reservedVerifierLeaf(leaf)) {
+    return deny(`MCP tool ${leaf} is not on the read-only list.`, "destructive");
+  }
   if (mcpMatches(leaf, MCP_DESTRUCTIVE_PARTS)) {
     return confirm(`MCP tool ${leaf} can remove or reset Kafka or registry data.`, "destructive");
   }

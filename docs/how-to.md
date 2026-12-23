@@ -14,7 +14,7 @@ environments [--config config/clusters.example.json]
 slack [--config config/clusters.json] [--no-llm] [--watch]
 gate [--config config/clusters.json] -- <one command>
 memory [--limit 20]
-dashboard [--port 4173]
+dashboard [--port 4173|0]
 ```
 
 `clusters` and `environments` default to `config/clusters.example.json`. `triage`, `health`, `slack`, and `tick` default to `config/clusters.json`. `tick` defaults to `config/schedules.json`.
@@ -27,7 +27,7 @@ node src/cli.mjs dashboard
 
 `scripts/start.sh` checks Node.js and Pi, installs whichever is missing when this machine can, and starts this page and the Pi web UI.
 
-The page is `http://127.0.0.1:4173/`. It binds only to loopback, and it answers only its own page: a request whose `Host` is not this server's loopback address, or whose `Origin` is another site, gets a 403 before any route runs. That stops a web page open in the same browser from acknowledging a cause, running Reconnect or starting a check, and stops a rebinding hostname from reading the page. Every 15 seconds it fetches itself and replaces only the parts that show state (the overview, the environment cards, Knowledge, and Slack drafts), so what you type and any command output stay put, and nothing jumps. It pauses while a check, a reconnect, or Debug is running, and while the tab is hidden. Which panes you opened is remembered in your browser. If the code on disk is newer than the running dashboard, a red line at the top says to restart it. From top to bottom:
+The page is `http://127.0.0.1:4173/`. An omitted `--port` stays 4173. `--port 0` asks the OS for a free port. It binds only to loopback, and it answers only its own page: a request whose `Host` is not this server's loopback address, or whose `Origin` is another site, gets a 403 before any route runs. That stops a web page open in the same browser from acknowledging a cause, running Reconnect or starting a check, and stops a rebinding hostname from reading the page. Every 15 seconds it fetches itself and replaces only the parts that show state (the overview, the environment cards, Knowledge, and Slack drafts), so what you type and any command output stay put, and nothing jumps. It pauses while a check, a reconnect, or Debug is running, and while the tab is hidden. Which panes you opened is remembered in your browser. If the code on disk is newer than the running dashboard, a red line at the top says to restart it. From top to bottom:
 
 - Overview: a headline that says which environments need a look (`stg needs attention`, with the number of active findings; acknowledged causes are not counted), or that all are healthy, or that one cannot be read. Beside it, the Harness one-liner and the Model one-liner. Harness reads `Harness OK`, or names what is wrong (`Harness: clusters.json missing, kubectl missing`) and opens itself when something is. Expand it for Node's version, whether `clusters.json`, `schedules.json`, `.state/schedules.json`, `memory/` and `outbox/` are readable, `kubectl` on `PATH`, and whether `SLACK_TOKEN` is set. An unset `SLACK_TOKEN` is shown in gray and never counts as a problem, because Slack is opt-in. When a loop is running, the strip says which, and on which environment.
 - Model (in the status strip): the model in use and a state; a dropdown when `config/llm.json` lists more than one (see [Several models, and choosing one](#several-models-and-choosing-one)). Green: the server answered one `GET ${LOCAL_LLM_BASE_URL}/models` and that model is in its list. Red: it is configured but failing, meaning the server was not reached, it answered an HTTP error (a missing or wrong `LOCAL_LLM_API_KEY` shows as 401), the URL is not on this machine, or the configured model is not listed. Hover the name for the reason. Gray: `LOCAL_LLM_BASE_URL` is unset. Loading this page never sends a chat completion by itself; the actions below can.
@@ -265,7 +265,7 @@ Edit `config/clusters.json`. The file is a list of environments. `clusters` is a
       "kafkaConnect": ["lab-connect", { "name": "lab-connect-bigquery", "namespace": "lab-connect-bigquery" }],
       "schemaRegistryUrl": "http://127.0.0.1:8081",
       "bootstrapServers": ["127.0.0.1:9093"],
-      "mcp": ["schema-registry-lab"]
+      "mcp": ["schema-registry-lab", "kafka-sre-verifier"]
     },
     {
       "name": "prod",
@@ -286,7 +286,7 @@ Edit `config/clusters.json`. The file is a list of environments. `clusters` is a
 
 `kafkaConnect` is a list of KafkaConnect CR names to also check. Each entry is either a bare string, meaning the KafkaConnect runs in this environment's own `namespace`, or `{ "name": "...", "namespace": "..." }` when the Connect cluster runs in a different namespace from the Kafka cluster, which is common for Strimzi. For each entry, health reads that KafkaConnect resource and its KafkaConnector resources (labeled `strimzi.io/cluster=<name>`) in that entry's namespace, and reports Ready, replica counts, connector state, and failing tasks. Omit `kafkaConnect`, or leave it `[]`, to check Kafka only.
 
-Leave `schemaRegistryUrl` empty until you want a `GET /subjects` probe. `bootstrapServers` is how a `kafka-*` admin command is tied to this environment. `mcp` is the Pi MCP server id whose tools use this trust. The file is gitignored.
+Leave `schemaRegistryUrl` empty until you want a `GET /subjects` probe. `bootstrapServers` is how a `kafka-*` admin command is tied to this environment. `mcp` is the Pi MCP server id whose tools use this trust. `kafka-sre-verifier` has to be in that list or a verifier tool is refused with "The verifier server binding is absent." Exactly one environment in the file may list that server. A file that lists it on two environments is refused with "The verifier server binding is ambiguous." The example lists it on lab only. Copy it onto one environment in `config/clusters.json`. The file is gitignored.
 
 A `kubectl get kafkaconnect` or `kubectl get kafkaconnector` command still goes through the write gate like any other kubectl read: `read-only` and `ask` both allow it, since it's a `get`. Nothing extra to configure there.
 
@@ -791,9 +791,9 @@ In this directory:
 pi
 ```
 
-Trust the project when asked (`/trust`) so `.pi/extensions/write-gate.js`, `.pi/skills/`, and `.pi/mcp.json` load. `/model` selects `ollama/qwen3.8:27b`. `.pi/settings.json` sets thinking to `off`.
+Trust the project when asked (`/trust`) so `.pi/extensions/write-gate.js`, `.pi/skills/`, and `.pi/mcp.json` load. `/model` selects `ollama/qwen3.8:27b`. `.pi/settings.json` sets thinking to `off`. `KAFKA_SRE_PI_PROPOSAL_REVIEW=0` skips proposal review of assistant prose and `<ASK_OPTIONS>` scoring on `message_end`. The default is on. `tool_call`, `user_bash`, and execution checks stay on.
 
-On a Mac, the same Pi session and the CLI summarizer can use [oMLX](omlx.md) instead of Ollama. Keep that server on `127.0.0.1:8000`, with thinking off and a 16384 context.
+On a Mac, the same Pi session and the CLI summarizer can use [oMLX](omlx.md) instead of Ollama. Keep that server on `127.0.0.1:8000`, with thinking off and a 32768 context. The 16384 window above is the original measured Ollama context.
 
 Skills, loaded when the question matches:
 
@@ -817,7 +817,7 @@ Pi reads providers from `~/.pi/agent/models.json`. One file can hold several pro
       "baseUrl": "http://127.0.0.1:8000/v1",
       "api": "openai-completions",
       "apiKey": "<key, or a dummy when the server has none>",
-      "models": [{ "id": "<id from GET /v1/models>", "contextWindow": 16384, "reasoning": false }]
+      "models": [{ "id": "<id from GET /v1/models>", "contextWindow": 32768, "reasoning": false }]
     }
   }
 }

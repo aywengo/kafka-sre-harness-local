@@ -309,7 +309,7 @@ memory lint
 memory agent --add "..."
 memory notes [list]
 memory notes archive <id> | restore <id> | promote <id>
-dashboard [--port 4173]
+dashboard [--port 4173|0]
 sandbox check [--backend auto|seatbelt|bwrap|docker|podman] [--network none|loopback|host]
 sandbox run [--backend auto|seatbelt|bwrap|docker|podman] [--network none|loopback|host] [--offline] [--dry-run] -- <command>
 sandbox build [--backend docker|podman] [--image <name>] [--dry-run]
