@@ -2524,6 +2524,11 @@ test("round 2: a preview ends at a file flag, and a long word costs no time", ()
   for (let i = 0; i < 10; i += 1) previewOf(slow);
   // The old expression took about 270 ms for one of these.
   assert.equal(performance.now() - from < 500, true);
+  // Normalizing this took about 200 ms.
+  const marks = `a${"\u0301".repeat(9_990)}${"\u0316".repeat(9_990)}`;
+  const again = performance.now();
+  for (let i = 0; i < 10; i += 1) previewOf(marks);
+  assert.equal(performance.now() - again < 500, true);
 });
 
 test("round 2, B3: a credential word inside a token, an address or odd spelling leaves no part of the value", () => {

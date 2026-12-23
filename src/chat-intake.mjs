@@ -226,8 +226,9 @@ export function previewOf(text, hide = (value) => value) {
     while (end > 0 && !/\s/.test(out[end - 1])) end -= 1;
     out = out.slice(0, end);
   }
+  // Normalizing sorts a run of combining marks, which is slow for a very long one.
   // eslint-disable-next-line no-control-regex
-  out = hide(out.normalize("NFKC").replace(/[\t-\r]/g, " ").replace(/[\p{Cf}\p{Default_Ignorable_Code_Point}\u0000-\u001f\u007f-\u009f]/gu, ""));
+  out = hide(out.replace(/(\p{M}{8})\p{M}+/gu, "$1").normalize("NFKC").replace(/[\t-\r]/g, " ").replace(/[\p{Cf}\p{Default_Ignorable_Code_Point}\u0000-\u001f\u007f-\u009f]/gu, ""));
   const stop = CREDENTIAL_WORD.exec(out);
   if (stop) {
     let start = stop.index;
