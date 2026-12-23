@@ -3770,6 +3770,7 @@ test("round 8: a line keeps what stands before its colon only when no half of a 
   assert.equal(line("at demo: zqleft: zqright\n\n"), `${said}\n\n`);
   assert.equal(line("x zqleft: zqright and zqleft: zqright"), said);
   assert.equal(line("nothing here: fine\n"), "nothing here: fine\n");
+  assert.equal(chatExit(["zqend:"]).line("at zqend: more\n"), `${said}\n`);
   assert.equal(chatExit(["zqother42"]).line("at demo: zqother42\n"), `at demo: ${said}\n`);
   const from = performance.now();
   assert.equal(line(`password=x${"\n".repeat(100_000)}x`), said);

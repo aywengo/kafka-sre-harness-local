@@ -52,8 +52,8 @@ export function chatExit(secrets = []) {
     const colon = body.indexOf(": ");
     // A configured credential can have a colon and a space in it. Then no head stays,
     // because it could be the first half.
-    const head = colon > 0 && !cut ? body.slice(0, colon) : "";
-    return `${head && !holds(head) ? `${head}: ` : ""}${LINE_WITHHELD}${end}`;
+    const head = colon > 0 && !cut ? body.slice(0, colon + 2) : "";
+    return `${holds(head) || holds(head.slice(0, -2)) ? "" : head}${LINE_WITHHELD}${end}`;
   }
 
   const mapped = (value, change) => {
