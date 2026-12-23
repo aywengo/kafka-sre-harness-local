@@ -146,7 +146,7 @@ Ctrl-C stops it. A listener owns its cursor file and its review file until it st
 
 Labels, service, status and the claim in the report come from that answer, never from the message. A redirect is not followed. A silenced alert, an alert the API does not list, and an API that is not configured or does not answer all stay unverified. An API that refuses the credential (401 or 403), or has no alert list at `baseUrl` (404), leaves the alert unverified at once, and it is not asked again.
 
-If the API is down, rate limited or gives an answer that cannot be read, the alert is shown as unverified at once and asked about again for an hour. Each alert has its own deadline, on disk. It is kept through a restart, it does not need the message to be there still, and it does not hold up later messages. After the deadline there is one last try, unless the source still asks to be left alone, and the alert is settled. When a source fails, all alerts for it wait at least a minute, or as long as `Retry-After` says.
+If the API is down, rate limited or gives an answer that cannot be read, the alert is shown as unverified at once and asked about again for an hour. Each alert has its own deadline, on disk. It is kept through a restart, it does not need the message to be there still, and it does not hold up later messages. After the deadline there is one last try, unless the source still asks to be left alone, and the alert is settled. An alert whose message got older than `maxAgeHours` meanwhile, for example because the listener was off, is settled as unverified without another try. When a source fails, all alerts for it wait at least a minute, or as long as `Retry-After` says.
 
 A waiting alert belongs to the publisher and the provider that were checked when its message arrived. If the config pins another bot, app or provider at the next start, the alert is settled as unverified (`publisher-changed`), and neither the provider nor a cluster is asked. At most 5,000 alerts of one channel wait at a time. One more is listed as unverified (`too-many-waiting`) and is not tried again.
 
@@ -158,7 +158,7 @@ It is recorded from Slack only when PagerDuty posts it as a new top-level messag
 
 ## What is not an alert
 
-These read no cluster and ask no provider: a post by a person, whatever name it uses; a post by a bot or app that is not pinned; a message with a workspace ID, bot ID or app ID that contradicts another one or the pinned one; a thread reply; an edited message; a shared or forwarded message; quoted text, also as plain `>` lines; a link preview; a format it does not know. Text in a message cannot choose a cluster, a command, a URL or a runbook. The harness's own posts, joins and topic changes are ignored without a line to review.
+These read no cluster and ask no provider: a post by a person, whatever name it uses; a post by a bot or app that is not pinned; a message with a workspace ID, bot ID or app ID that contradicts another one or the pinned one; a thread reply; an edited message; a shared or forwarded message; quoted text, also as plain `>` lines; a link preview; a format it does not know. Text in a message cannot choose a cluster, a command, a URL or a runbook. The harness's own posts, joins and topic changes are ignored without a line to review. A message of a pinned publisher with a text from a harness report in it, such as a line that starts with `# Triage `, is not read as an alert and is listed (`own-report`).
 
 The preview of an unverified message has no invisible or control characters. Links, email addresses and mentions are removed, and the rest is cut to 240 characters. The text of a post that is not from a pinned publisher is not stored at all.
 
@@ -179,7 +179,7 @@ The workspace, channel and message IDs, the integration IDs and the keys made of
 - A message with one in its bot ID or app ID is listed as unverified (`sensitive-origin`), and one with an unsafe alert ID or start too (`sensitive-id`). It does not wait, and the provider is not asked. Who posted a message is compared with the config first.
 - A provider answer with an unsafe ID or time is listed as unverified (`sensitive-answer`). Nothing is stored and no cluster is read.
 - A new message whose Slack ID has the value of a configured credential in it is refused. A warning says so, without the ID. The ID is written nowhere, no provider is asked and no cluster is read. It is not listed for review, so check the channel by hand. The cursor stays where it is until a later message moves it on.
-- The listener does not start when the path of `--state`, `--cursors`, `--review` or `--outbox`, or an ID, a cluster or a namespace of the config, or a key or a fixed word that intake writes into its files, contains one. The message names the option and the variable. A placeholder such as `LOCAL_LLM_API_KEY=local` counts as a credential here too, so unset it or choose a longer one.
+- The listener does not start when the path of `--state`, `--cursors`, `--review` or `--outbox`, or an ID, a cluster or a namespace of the config, or a key or a fixed text that intake writes into its files, such as a reason or the sentence above, contains one. The field names of the two files are their format and are not checked. The message names the option and the variable. A placeholder such as `LOCAL_LLM_API_KEY=local` counts as a credential here too, so unset it or choose a longer one.
 
 The cursor file and the review file can be older than a credential. At each start, before the first request and before it writes one of its files, the listener checks everything in both of them with the credentials that are configured now. When the value of one stands in an ID, a key, a time or a text there, the listener does not start:
 
@@ -191,7 +191,7 @@ Both files stay as they are, byte for byte, and the message shows neither the va
 
 A credential can also stand in the present time, or in an ID that intake makes from the time, such as the first cursor of a channel or the end of a gap. Then the listener does not start, or stops with such a message before it writes that ID. The files are as they were last written.
 
-A preview and the alert name of a review row are text. When one of them looks like a credential and is not a configured one, it is withheld at the next write. Copies of the files that you made, and rows that are already in the occurrence store, are not checked.
+A preview and the alert ID of a review row are text. When one of them looks like a credential and is not a configured one, it is withheld at the next write. Copies of the files that you made, and rows that are already in the occurrence store, are not checked.
 
 The report of a webhook stays as it is. When chat intake finds one in a folder whose path is unsafe, it does not print the path.
 
@@ -222,7 +222,7 @@ Limits:
 
 ## Sleep, restarts and limits
 
-The channel history decides what was handled. A live event only says there is something to read. Each channel has one cursor: how far its history was read. It moves over a message in the same write that records which alerts of it still wait for a source. A process that dies reads the message again, and an alert the store already has from that message is not checked or triaged again. An event is acknowledged once the cursor on disk is still behind its message, or the message is on disk as announced.
+The channel history decides what was handled. A live event only says there is something to read. Each channel has one cursor: how far its history was read. It moves over a message in the same write that records which alerts of it still wait for a source. A process that dies reads the message again, and an alert the store already has from that message is not checked or triaged again. An event is acknowledged once the ID of its message is on disk as announced.
 
 History is read at start, after each reconnect, when the machine wakes, and every `everyMinutes`. If one page fails, nothing from that read is handled and the cursor stays. The first start begins at that moment and does not replay older messages.
 
@@ -233,7 +233,7 @@ A gap is printed and stored when a stretch of history was not read:
 - It is older than `maxAgeHours`, and the channel was not read to its end since then. A message that Slack announced and that got older than that before it was read is such a gap as well.
 - It is longer than `maxPages`.
 - Slack says the workspace has limited history (`is_limited`). Slack does not say which messages it left out, so the stretch is from the cursor to the oldest message it showed.
-- Slack announced a message, and it is still not in the history a minute later.
+- Slack announced a message, and it is still not in the history a minute later, or only the mark of a deleted message is there.
 
 ## Files
 

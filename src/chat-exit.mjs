@@ -23,16 +23,20 @@ export const FIELDS = new Set(("version channels limits notifications cursor rea
 const REMEMBERED = 50_000;
 const REMEMBERED_LENGTH = 2_000;
 
-export function chatExit(secrets = []) {
+// integrations are the ids of the config. A report names one in a sentence of its own.
+export function chatExit(secrets = [], integrations = []) {
   const guard = credentialGuard(secrets);
   const answers = new Map();
   const cut = secrets.some((secret) => typeof secret === "string" && [secret, plainText(secret)].some((form) => form.includes(": ")));
+
+  const named = integrations.map((id) => `Integration: ${id}.`);
+  const withoutIds = (text) => named.reduce((out, sentence) => out.replaceAll(sentence, "Integration: id."), text);
 
   function holds(text) {
     if (text === "" || SENTENCES.has(text) || CLOCK.test(text)) return false;
     const known = answers.get(text);
     if (known !== undefined) return known;
-    const answer = guard.holds(text);
+    const answer = guard.holds(text) && (guard.knows(text) || guard.holds(withoutIds(text)));
     if (text.length <= REMEMBERED_LENGTH) {
       if (answers.size >= REMEMBERED) answers.clear();
       answers.set(text, answer);

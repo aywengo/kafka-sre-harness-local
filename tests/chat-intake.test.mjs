@@ -411,7 +411,8 @@ test("the harness's own posts and channel events are not alerts", async (t) => {
   const run = await box.connected();
   for (const name of ["own-post", "own-report", "channel-join"]) box.slack.post(await fixture(name));
   const last = await box.post(run, "unknown-format");
-  assert.deepEqual((await box.rows()).map((row) => row.messageId), [last]);
+  // A report can also be a runbook text with the same heading, so it is listed.
+  assert.deepEqual((await box.rows()).map((row) => [row.reason, row.messageId === last]), [["own-report", false], ["missing-alert-line", true]]);
   assert.equal(box.providers.calls.length, 0);
   assert.equal(box.reads.length, 0);
 });
@@ -2225,7 +2226,8 @@ test("round 2: an alert over the limit of waiting alerts has its own reason and 
   const cursors = await box.json("cursors");
   const [row] = Object.values(cursors.channels);
   const [entry] = Object.values(row.pending);
-  row.pending = Object.fromEntries(Array.from({ length: 4_999 }, (_, index) => [`1700000000.${String(index).padStart(6, "0")}#0`, { ...entry, messageId: `1700000000.${String(index).padStart(6, "0")}` }]));
+  const at = secondsAgo(1000);
+  row.pending = Object.fromEntries(Array.from({ length: 4_999 }, (_, index) => [`${at}.${String(index).padStart(6, "0")}#0`, { ...entry, messageId: `${at}.${String(index).padStart(6, "0")}` }]));
   await writeFile(box.files.cursors, JSON.stringify(cursors));
   const again = await box.connected();
   const line = await fixture("alertmanager-line");
@@ -4101,4 +4103,111 @@ test("round 10: a waiting alert goes on when 500 newer rows pushed its row out o
   await run.end();
   assert.equal(box.providers.calls.length, 2);
   assert.equal((await box.rows()).length, 500);
+});
+
+test("round 10: the row of an alert whose channel left the config does not stop the next start", async (t) => {
+  const box = await stopped(t, { workspaceId: "T01ABTOKEN" });
+  const chat = JSON.parse(await readFile(box.files.config, "utf8"));
+  chat.slack.channels[0].id = "C0EXAMPLE2";
+  await writeFile(box.files.config, JSON.stringify(chat));
+  await writeFile(box.files.review, JSON.stringify({ version: 1, notifications: [] }));
+  box.slack.channels = ["C0EXAMPLE2"];
+  for (let start = 0; start < 2; start += 1) await (await box.connected()).end();
+  assert.deepEqual((await box.rows()).map((row) => [row.channel, row.messageId, row.reason]), [[box.key, box.waiting, "publisher-changed"]]);
+  const said = [];
+  await runChatIntakeCommand({ positionals: ["review"], flags: box.files, stdout: (line) => said.push(line), env: ENV });
+  assert.equal(said.join("").includes("Text withheld"), false, said.join(""));
+  assert.equal(said.join("").includes(`- ${box.key} ${box.waiting} `), true, said.join(""));
+});
+
+test("round 10: an acknowledged message that no read reached before the stop is triaged once after it, or leaves a gap", async (t) => {
+  for (const late of [true, false]) {
+    const box = await world(t);
+    const run = await box.connected();
+    await until(async () => (await channelRow(box)).readAt && box.slack.calls.some((call) => call.method === "conversations.history"), () => run.out);
+    box.slack.plan["conversations.history"] = Array.from({ length: 1000 }, () => ({ status: 500 }));
+    const line = await fixture("alertmanager-line");
+    const ts = box.slack.nextTs();
+    box.slack.announce({ ...line, ts });
+    await until(() => box.slack.acks.length === 1, () => run.out);
+    assert.deepEqual(Object.keys((await channelRow(box)).awaiting), [ts]);
+    await run.end();
+    box.slack.plan = {};
+    const next = await box.connected();
+    // A newer message moves the cursor past it.
+    const newer = await box.post(next, "unknown-format");
+    await until(async () => (await channelRow(box)).cursor === newer, () => next.out);
+    if (late) box.slack.post({ ...line, ts }, { announce: false });
+    else box.shift = 120_000;
+    await until(async () => (await channelRow(box)).handled.includes(ts), () => next.out);
+    await next.end();
+    assert.equal(next.out.split(`investigated slack C0EXAMPLE1 ${ts}: `).length - 1, late ? 1 : 0, next.out);
+    assert.deepEqual((await channelRow(box)).gaps.map(({ from, to, reason }) => [from, to, reason]), late ? [] : [[ts, ts, "announced-missing"]]);
+  }
+});
+
+test("round 10: an announced message of which only the mark of a deleted one is left is a gap", async (t) => {
+  const box = await world(t);
+  const run = await box.connected();
+  const ts = box.slack.nextTs();
+  box.slack.post({ type: "message", subtype: "tombstone", hidden: true, text: "This message was deleted.", ts }, { announce: false });
+  box.slack.announce({ ...await fixture("alertmanager-line"), ts });
+  await until(async () => (await channelRow(box)).handled.includes(ts), () => run.out);
+  // One that was never announced says nothing.
+  const other = box.slack.post({ type: "message", subtype: "tombstone", hidden: true, text: "This message was deleted." }, { announce: false });
+  const last = await box.post(run, "unknown-format");
+  await until(async () => (await channelRow(box)).cursor === last, () => run.out);
+  await run.end();
+  assert.equal((await channelRow(box)).handled.includes(other), true);
+  assert.deepEqual((await channelRow(box)).gaps.map(({ from, to, reason }) => [from, to, reason]), [[ts, ts, "announced-missing"]]);
+});
+
+test("round 10: every attachment of a message is read", async (t) => {
+  const box = await world(t);
+  const run = await box.connected();
+  const line = await fixture("alertmanager-line");
+  const ids = Array.from({ length: 25 }, (_, index) => `fpattached${String(index).padStart(4, "0")}`);
+  const ts = await box.post(run, { ...line, attachments: ids.map((id) => ({ ...line.attachments[0], text: `kafka-sre-alert firing ${id} ${NINE}` })) });
+  await until(async () => (await channelRow(box)).cursor === ts, () => run.out);
+  await run.end();
+  assert.deepEqual((await box.rows()).map((row) => row.alert), ids);
+});
+
+test("round 10: a waiting alert that got older than maxAgeHours is settled as unverified without a request", async (t) => {
+  const box = await stopped(t);
+  box.shift = 100 * HOUR;
+  const run = await box.connected();
+  await until(async () => Object.keys((await channelRow(box)).pending).length === 0, () => run.out);
+  await run.end();
+  assert.deepEqual([box.providers.calls.length, box.reads.length], [0, 0]);
+  assert.deepEqual((await box.rows()).map((row) => [row.messageId, row.reason, row.pending]), [[box.waiting, "source-unavailable", false]]);
+  // What came while the listener was off is in the gap.
+  const { gaps } = await channelRow(box);
+  assert.deepEqual([gaps.length, gaps[0].reason, gaps[0].from <= box.missed, gaps[0].to > box.missed], [1, "older-than-limit", true, true]);
+});
+
+test("round 10: a credential in the sentence that stands for a withheld text refuses the start", async (t) => {
+  const box = await stopped(t);
+  for (const value of ["original", "Check the"]) await isRefused(box, { LOCAL_LLM_API_KEY: value }, [value], /^A fixed part of what chat intake writes contains the value of LOCAL_LLM_API_KEY, and chat intake would write or print it\. Change one of them\.$/);
+  await goesOn(box);
+});
+
+test("round 10: an integration id that looks like a key stays in the report, and a configured value in it does not", async (t) => {
+  const id = "sk-orders-consumer-prod-01";
+  const rename = (list, key) => { for (const item of list) if (item[key] === "alertmanager-orders") item[key] = id; };
+  const box = await world(t, {
+    chat: (chat) => { rename(chat.sources, "integration"); for (const channel of chat.slack.channels) rename(channel.publishers, "integration"); },
+    webhooks: (webhooks) => rename(webhooks.integrations, "id"),
+  });
+  const run = await box.connected();
+  await box.post(run, "alertmanager-line");
+  await run.end();
+  assert.match(run.out, /investigated slack C0EXAMPLE1 \S+: sk-orders-consumer-prod-01 /);
+  const [report] = await box.reports();
+  const markdown = await readFile(path.join(box.files.outbox, "webhooks", report), "utf8");
+  assert.equal(markdown.includes(`Provider: alertmanager. Integration: ${id}. Provider status: firing.`), true, markdown);
+  const exit = chatExit(["prod-01"], [id]);
+  assert.equal(exit.unsafe(`Integration: ${id}.`), true);
+  assert.equal(chatExit([], [id]).unsafe(`password=x Integration: ${id}.`), true);
+  assert.equal(chatExit([], [id]).unsafe(id), true);
 });

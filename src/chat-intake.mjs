@@ -94,6 +94,7 @@ export const REASONS = Object.freeze({
   ambiguous: "The local rules match more than one target.",
   "unknown-cluster": "The rule names a cluster that is not configured.",
   "namespace-not-configured": "The rule names a namespace that is not configured for that cluster.",
+  "own-report": "The message has a text that the harness writes into its own reports, so it was not read as an alert.",
   "intake-failed": "The alert was confirmed, and the harness could not finish the triage or save it.",
 });
 
@@ -260,7 +261,8 @@ const SHAPES = {
   "awaiting{}": SLACK_SHAPES.id,
   "pending{}": new RegExp(SLACK_SHAPES.id.source.replace("$", NUMBERED)),
   id: new RegExp(`${SLACK_SHAPES.key.source.replace("$", "/")}${SLACK_SHAPES.id.source.slice(1).replace("$", NUMBERED)}`),
-  channel: SLACK_SHAPES.label,
+  // The key stands there when the channel is no longer in the config.
+  channel: new RegExp(`${SLACK_SHAPES.label.source}|${SLACK_SHAPES.key.source}`),
   integrationId: /^[a-z0-9][a-z0-9-]{0,63}$/,
   ...Object.fromEntries(["cursor", "from", "to", "messageId", "handled"].map((name) => [name, SLACK_SHAPES.id])),
   ...Object.fromEntries(["readAt", "foundAt", "messageAt", "firstSeenAt", "nextAt", "deadline", "startsAt", "awaiting", "limits"].map((name) => [name, TIME])),
@@ -334,6 +336,7 @@ export function sleepFor(ms, signal) {
 //   owns      whether the config still pins who posted a note ({ integrationId, origin })
 //   page      ({ after, next }) => { notes, next, limited }, one page of messages newer than after
 //   one       (id) => the note of one message, or null when the history does not have it
+// ignore is "own-post", or "not-posted" for what is no message that anyone posted.
 // A note is { id, at, ignore } or { id, at, problem, integrationId, origin, texts, preview }.
 // origin says who posted it, in the adapter's own terms.
 export function createIntake({
@@ -342,7 +345,7 @@ export function createIntake({
   held = async () => true, variableOf = () => "",
 }) {
   // Everything that is printed or triaged goes through this.
-  const exit = chatExit(secrets);
+  const exit = chatExit(secrets, [...config.integrations.keys()]);
   const { guard } = exit;
   const print = (text, head) => printed(exit.line(text, head));
   const settingOf = (text) => variableOf(text) || "a credential variable";
@@ -361,6 +364,8 @@ export function createIntake({
   let cursors = null;
   let review = null;
   const time = () => now().getTime();
+  // A message with an id below this one is older than maxAgeHours and is not triaged.
+  const oldestId = (channel, at) => channel.idAt(new Date(at - config.catchUp.maxAgeHours * 3_600_000));
 
   async function save(file, value) {
     // Another process owns these files once the lock is gone.
@@ -553,16 +558,18 @@ export function createIntake({
   }
 
   // Try the alerts that wait, each until its own deadline. After that it gets one
-  // last try and is settled, whatever happened to its message or the cursor.
+  // last try and is settled, whatever happened to its message or the cursor. One that got
+  // older than maxAgeHours is settled without another try.
   async function retry(channel) {
     const row = cursors.channels[channel.key];
     if (!row) return;
     let changed = false;
     for (const [part, entry] of Object.entries(row.pending)) {
       if (signal?.aborted) return;
-      const late = !(time() < Date.parse(entry.deadline));
+      const old = channel.compare(entry.messageId, oldestId(channel, time())) < 0;
+      const late = old || !(time() < Date.parse(entry.deadline));
       if (!late && time() < Date.parse(entry.nextAt)) continue;
-      const left = await attempt(channel, entry);
+      const left = old ? { reason: entry.reason } : await attempt(channel, entry);
       if (signal?.aborted) return;
       changed = true;
       if (left && left.retry && !late) {
@@ -618,16 +625,15 @@ export function createIntake({
     return { notes, complete: !next, limited };
   }
 
-  // The adapter calls this for each live event, before it acknowledges it. A
-  // message the cursor is still behind will be read. One the cursor has passed
-  // would be lost in a crash, so that one goes to disk first. Returns whether there is
-  // something to read.
+  // The adapter calls this for each live event, before it acknowledges it. The id goes
+  // to disk first: the message can be deleted, or come into the history late, while
+  // nothing runs. Returns whether there is something to read.
   async function announce(channel, id) {
     const row = cursors.channels[channel.key];
     if (refusedId(channel, id)) return false;
     if (row.handled.includes(id)) return true;
     row.awaiting[id] ??= now().toISOString();
-    if (channel.compare(id, row.cursor) <= 0) await saveCursors();
+    await saveCursors();
     return true;
   }
 
@@ -645,13 +651,15 @@ export function createIntake({
     };
     const read = async (note) => {
       if (row.handled.includes(note.id)) return finish(note.id, {});
+      // A message was announced, and only the mark of a deleted one is left.
+      if (note.ignore === "not-posted" && Object.hasOwn(row.awaiting, note.id)) await saveGap(channel, { from: note.id, to: note.id, reason: "announced-missing" });
       const waiting = await handle(channel, note);
       return signal?.aborted ? undefined : finish(note.id, waiting);
     };
 
     const started = now();
     const oldest = started.getTime() - config.catchUp.maxAgeHours * 3_600_000;
-    const floor = channel.idAt(new Date(oldest));
+    const floor = oldestId(channel, started.getTime());
     let after = row.cursor;
     if (channel.compare(after, floor) < 0) {
       // The cursor is the last message. A quiet channel has an old one and no gap,
@@ -921,7 +929,7 @@ function refuseSensitiveSettings({ files, given, outbox, config, names, env }) {
     // The keys as they are written, with the signs between their parts.
     ...[...keys.map((key) => `${key}/`), ...slack.channels.map((channel) => slackLabel(channel.id)), ...slackLimits(slack.workspaceId)].map((key) => ["A key that is built from the Slack ids in the chat intake config", key]),
     ...integrations.map((integration) => ["A key that is built from an integration id in the webhook config", `source:${integration.id}`]),
-    ...["#0", "unverified", "firing", "resolved", ...integrations.map((integration) => integration.provider), ...Object.keys(REASONS), ...Object.keys(GAP_REASONS)].map((word) => ["A fixed part of what chat intake writes", word]),
+    ...["#0", WITHHELD, "unverified", "firing", "resolved", ...integrations.map((integration) => integration.provider), ...Object.keys(REASONS), ...Object.keys(GAP_REASONS)].map((word) => ["A fixed part of what chat intake writes", word]),
   ];
   const guard = credentialGuard(secretsOf(names, env));
   for (const [list, test] of [[texts, guard.holds], [ids, guard.knows]]) {

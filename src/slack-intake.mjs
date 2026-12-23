@@ -220,9 +220,9 @@ const strings = (...values) => values.filter((value) => typeof value === "string
 // section blocks. A link preview holds text from somewhere else and is left out,
 // and so are quote blocks, which are never read.
 function textsOf(message) {
-  const attachments = (Array.isArray(message.attachments) ? message.attachments : []).slice(0, 20)
+  const attachments = (Array.isArray(message.attachments) ? message.attachments : [])
     .filter((item) => isObject(item) && item.from_url === undefined && item.original_url === undefined);
-  const blocks = [message, ...attachments].flatMap((holder) => (Array.isArray(holder.blocks) ? holder.blocks.slice(0, 50) : []))
+  const blocks = [message, ...attachments].flatMap((holder) => (Array.isArray(holder.blocks) ? holder.blocks : []))
     .filter((block) => isObject(block) && (block.type === "section" || block.type === "header" || block.type === "actions"));
   const titles = strings(message.text, ...attachments.flatMap((item) => [item.title, item.pretext]));
   const bodies = strings(...attachments.flatMap((item) => [item.title_link, item.text, item.fallback]));
@@ -233,12 +233,14 @@ function textsOf(message) {
     ...(Array.isArray(block.elements) ? block.elements.map((element) => element?.url) : []),
   ));
   const all = [...titles, ...bodies, ...parts];
-  // The preview is not cut here: it is checked for credentials as it came.
-  return { texts: all.map((text) => text.slice(0, 40_000)), preview: unescapeText(all[0] ?? "") };
+  // Nothing is cut here: an alert line behind the cut would be lost without a word, and
+  // the preview is checked for credentials as it came. The answer has a size limit.
+  return { texts: all, preview: unescapeText(all[0] ?? "") };
 }
 
 // What the harness itself writes. A report that comes back into the channel,
-// through any app, is not an alert.
+// through any app, is not an alert. A runbook text can have the same heading, so a
+// person gets to see it.
 const OWN_REPORT = /(?:^|\n)# Triage |Alert claim, not a measurement\./;
 
 export function noteFromMessage(message, { workspaceId, channel, self }) {
@@ -256,8 +258,8 @@ export function noteFromMessage(message, { workspaceId, channel, self }) {
   if (contradictsItself(message)) return { ...note, problem: "wrong-publisher" };
   if (found.length > 1) return { ...note, problem: "ambiguous-publisher" };
   const { texts, preview } = textsOf(message);
-  if (texts.some((text) => OWN_REPORT.test(text))) return { ...note, ignore: "own-post" };
   const known = { ...note, integrationId: found[0].integration, origin, texts, preview };
+  if (texts.some((text) => OWN_REPORT.test(text))) return { ...known, problem: "own-report" };
   if (message.subtype === "thread_broadcast" || (message.thread_ts !== undefined && message.thread_ts !== id)) return { ...known, problem: "thread-reply" };
   if (message.subtype === "file_share" || message.subtype === "me_message") return { ...known, problem: "unsupported-message" };
   if (message.edited !== undefined) return { ...known, problem: "edited" };
@@ -388,8 +390,7 @@ function runSocket(address, { settings, self, channels, wake, intake, WebSocketI
         return;
       }
       if (typeof frame.envelope_id !== "string") return;
-      // The acknowledgement can go out before the message is read. Either the
-      // cursor on disk is still before it, so the next start reads it, or it is on
+      // The acknowledgement can go out before the message is read, because its id is on
       // disk as announced.
       const acknowledge = () => {
         try {
