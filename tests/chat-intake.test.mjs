@@ -3929,7 +3929,9 @@ test("round 8, 5: a message whose app id looks like a credential does not wait, 
     // One from another bot is still judged by who posted it.
     await box.post(run, { ...line, app_id: id, bot_id: "B0SOMEONE1" });
     // A clean one waits, and is triaged when the source is back.
-    await box.post(run, { ...line, app_id: "A0EXAMPLE1" });
+    const ts = await box.post(run, { ...line, app_id: "A0EXAMPLE1" });
+    // Its line is printed before the cursor file is written, which has the waiting alert.
+    await until(async () => (await channelRow(box)).handled.includes(ts), () => run.out);
     assert.deepEqual((await box.rows()).map((row) => [row.reason, row.pending]), [["sensitive-origin", false], ["wrong-publisher", false], ["source-unavailable", true]]);
     assert.equal(box.providers.calls.length, 1);
     assert.deepEqual(Object.values((await channelRow(box)).pending).map((entry) => entry.origin), [{ botId: "B0ALERTMGR", appId: "A0EXAMPLE1" }]);
