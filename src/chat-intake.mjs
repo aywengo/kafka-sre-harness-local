@@ -643,17 +643,22 @@ export function createIntake({
   // handled, and the cursor has not moved.
   async function drain(channel) {
     const row = cursors.channels[channel.key];
-    const finish = async (id, waiting) => {
+    const finish = async (id, waiting, handled = true) => {
       Object.assign(row.pending, waiting);
       delete row.awaiting[id];
-      row.handled = [...row.handled, id].slice(-MAX_HANDLED);
+      if (handled) row.handled = [...row.handled, id].slice(-MAX_HANDLED);
       if (channel.compare(id, row.cursor) > 0) row.cursor = id;
       await saveCursors();
     };
     const read = async (note) => {
       if (row.handled.includes(note.id)) return finish(note.id, {});
-      // A message was announced, and only the mark of a deleted one is left.
-      if (note.ignore === "not-posted" && Object.hasOwn(row.awaiting, note.id)) await saveGap(channel, { from: note.id, to: note.id, reason: "announced-missing" });
+      if (note.ignore === "not-posted") {
+        // It can be the mark of a deleted message whose announcement is still on its way,
+        // so only the cursor moves. With the announcement it is a gap.
+        if (!Object.hasOwn(row.awaiting, note.id)) return finish(note.id, {}, false);
+        await saveGap(channel, { from: note.id, to: note.id, reason: "announced-missing" });
+        return finish(note.id, {});
+      }
       const waiting = await handle(channel, note);
       return signal?.aborted ? undefined : finish(note.id, waiting);
     };

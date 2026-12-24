@@ -3953,7 +3953,10 @@ test("round 10: a credential that is configured later and stands in a stored id 
   // With the credential corrected nothing is lost. What was announced is asked for.
   const run = box.start();
   await until(() => run.out.includes(`investigated slack C0EXAMPLE1 ${box.waiting}: `) && run.out.includes(`investigated slack C0EXAMPLE1 ${box.missed}: `), () => run.out);
-  await until(async () => (await channelRow(box)).cursor === box.missed, () => run.out);
+  await until(async () => {
+    const { cursor, awaiting } = await channelRow(box);
+    return cursor === box.missed && Object.keys(awaiting).length === 0;
+  }, () => run.out);
   await run.end();
   assert.equal(box.providers.calls.length, 2);
   const now = await channelRow(box);
@@ -4146,20 +4149,30 @@ test("round 10: an acknowledged message that no read reached before the stop is 
   }
 });
 
-test("round 10: an announced message of which only the mark of a deleted one is left is a gap", async (t) => {
-  const box = await world(t);
-  const run = await box.connected();
-  const ts = box.slack.nextTs();
-  box.slack.post({ type: "message", subtype: "tombstone", hidden: true, text: "This message was deleted.", ts }, { announce: false });
-  box.slack.announce({ ...await fixture("alertmanager-line"), ts });
-  await until(async () => (await channelRow(box)).handled.includes(ts), () => run.out);
-  // One that was never announced says nothing.
-  const other = box.slack.post({ type: "message", subtype: "tombstone", hidden: true, text: "This message was deleted." }, { announce: false });
-  const last = await box.post(run, "unknown-format");
-  await until(async () => (await channelRow(box)).cursor === last, () => run.out);
-  await run.end();
-  assert.equal((await channelRow(box)).handled.includes(other), true);
-  assert.deepEqual((await channelRow(box)).gaps.map(({ from, to, reason }) => [from, to, reason]), [[ts, ts, "announced-missing"]]);
+test("round 10: an announced message of which only the mark of a deleted one is left is a gap, whichever comes first", async (t) => {
+  for (const readFirst of [true, false]) {
+    const box = await world(t);
+    const run = await box.connected();
+    const deleted = { type: "message", subtype: "tombstone", hidden: true, text: "This message was deleted." };
+    const ts = box.slack.nextTs();
+    const announced = { ...await fixture("alertmanager-line"), ts };
+    if (readFirst) {
+      box.slack.post({ ...deleted, ts }, { announce: false });
+      const newer = await box.post(run, "unknown-format");
+      await until(async () => (await channelRow(box)).cursor === newer, () => run.out);
+      // One that is not announced says nothing.
+      assert.deepEqual((await channelRow(box)).gaps, []);
+      box.slack.announce(announced);
+    } else {
+      box.slack.announce(announced);
+      await until(() => box.slack.acks.length === 1, () => run.out);
+      box.slack.post({ ...deleted, ts }, { announce: false });
+    }
+    await until(async () => (await channelRow(box)).handled.includes(ts), () => run.out);
+    await run.end();
+    assert.deepEqual((await channelRow(box)).gaps.map((gap) => [gap.from, gap.to, gap.reason]), [[ts, ts, "announced-missing"]]);
+    assert.equal(box.providers.calls.length, 0);
+  }
 });
 
 test("round 10: every attachment of a message is read", async (t) => {
