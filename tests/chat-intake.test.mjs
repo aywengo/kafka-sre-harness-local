@@ -1400,6 +1400,9 @@ test("A2: a holder that lost its lock stops refreshing it", { timeout: 20_000 },
 async function losesItsLock(box, run) {
   const lock = `${box.files.cursors}.listener.lock`;
   await writeFile(lock, JSON.stringify({ pid: 999_999, host: "other-host", token: "holder-B" }));
+  // The listener checks the lock before each write of its files. A write of the cursor file
+  // that passed the check just before the line above may still finish, so wait for that one.
+  await new Promise((resolve) => setTimeout(resolve, 250));
   const before = [await readFile(box.files.cursors, "utf8"), await readFile(box.files.review, "utf8")];
   box.slack.post(await fixture("wrong-publisher"));
   await assert.rejects(run.done, /lost its lock/);
