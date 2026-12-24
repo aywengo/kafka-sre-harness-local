@@ -1,0 +1,17 @@
+{
+  "type": "message",
+  "subtype": "bot_message",
+  "bot_id": "B0GRAFANA1",
+  "username": "Grafana",
+  "text": "",
+  "attachments": [
+    {
+      "id": 1,
+      "color": "a30200",
+      "fallback": "[FIRING:1] KafkaConsumerLag",
+      "title": "[FIRING:1] KafkaConsumerLag",
+      "title_link": "https://alerts.example.com/#/alerts",
+      "text": "**Firing**\n\nkafka-sre-alert firing abc123fingerprint 2026-12-21T08:00:00.123456789Z\n"
+    }
+  ]
+}

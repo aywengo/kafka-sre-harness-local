@@ -283,7 +283,11 @@ export async function collectCluster(cluster, execImpl = execFileAsync, only = n
       if (code === "ENOENT") break;
       continue;
     }
-    const scoped = scopeToKafka(redact(json), scopeNames[i]);
+    // Chat intake withholds what may be a credential, also in a name. So its hook comes
+    // after the names were compared, and before anything is said about the list.
+    const scoped = options.cleanList
+      ? redact(options.cleanList(scopeToKafka(json, scopeNames[i])))
+      : scopeToKafka(redact(json), scopeNames[i]);
     // continue is read on the raw list. redact() drops secret-shaped keys, not metadata.continue.
     if (json?.metadata?.continue && scoped && typeof scoped === "object") {
       scoped.metadata = { ...(scoped.metadata ?? {}), continue: json.metadata.continue };

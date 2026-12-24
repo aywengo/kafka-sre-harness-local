@@ -45,6 +45,7 @@ const LOCKED = [
   "connect",
   "slack",
   "webhooks",
+  "chat-intake",
   "gate",
   "propose",
   "options",
@@ -418,6 +419,18 @@ const walkers = new Map([
     assert.equal(result.code, 0, result.stderr);
     assert.match(result.stdout, /Webhook receiver is off/);
     assert.equal(result.calls, "");
+  }],
+  ["chat-intake", async (ctx) => {
+    const result = await invoke(ctx, ["chat-intake", "listen", "--config", "config/chat-intake.example.json"]);
+    assert.equal(result.code, 0, result.stderr);
+    assert.match(result.stdout, /Chat intake is off/);
+    assert.equal(result.calls, "");
+    const review = await invoke(ctx, [
+      "chat-intake", "review", "--cursors", path.join(ctx.dir, "no-cursors.json"), "--review", path.join(ctx.dir, "no-review.json"),
+    ]);
+    assert.equal(review.code, 0, review.stderr);
+    assert.match(review.stdout, /No unverified notification\./);
+    assert.equal(review.calls, "");
   }],
   ["gate", async (ctx) => {
     const result = await invoke(ctx, [

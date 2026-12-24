@@ -1,0 +1,17 @@
+{
+  "type": "message",
+  "subtype": "bot_message",
+  "bot_id": "B0ALERTMGR",
+  "username": "Alertmanager",
+  "text": "",
+  "attachments": [
+    {
+      "is_msg_unfurl": true,
+      "is_share": true,
+      "channel_id": "C0SOMEWHERE",
+      "author_name": "Alertmanager",
+      "from_url": "https://example.slack.com/archives/C0SOMEWHERE/p1700000000000100",
+      "text": "kafka-sre-alert firing amfingerprint01 2026-12-21T08:00:00.123456789Z"
+    }
+  ]
+}

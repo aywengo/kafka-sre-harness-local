@@ -6,7 +6,7 @@ An on-call engineer can receive Grafana Alerting, PagerDuty Webhooks V3, and Pro
 
 The raw body is not passed to `triage --file`, not logged, and not followed when it contains a URL. Alert text does not choose a command, a credential, a model, or a delivery destination. The receiver does not remediate, run a runbook, or change provider state. Provider status is the provider's word. It is not a verified recovery. Offsets are not read, so consumer lag stays unverified even when every pod is healthy.
 
-Run one `webhooks serve`. The state file is guarded by an in-process lock, so a second process is not a second receiver.
+Run one `webhooks serve`. The occurrence store `.state/webhooks.json` is shared with [chat intake](chat-intake.md), and both can run at once: a short file lock guards the store, and a lock for each alert, beside the store, keeps two processes from triaging one occurrence twice. Neither is the loop lock. When the state folder cannot be written, the receiver still writes its report and takes the lock beside the report, so receivers with different `--outbox` folders can each triage the same alert, and no row is stored. The store can be a symbolic link, also one whose target does not exist yet: the file behind it is used and the link stays. An occurrence that chat intake stored first can keep an id that differs from the webhook's start below a millisecond, and a second webhook start in that millisecond makes both conflicting. A conflicting occurrence authorizes no runbook step. See [the start time rule](chat-intake.md#decisions).
 
 ## Turn it on
 
@@ -37,6 +37,8 @@ node src/cli.mjs webhooks serve --config config/webhooks.json --clusters config/
 When the file is missing, or `enabled` is false, the command prints that the receiver is off and exits 0. When it is listening, stdout names the loopback host and port and says the dashboard is not this port.
 
 A rule belongs to the integration that authenticated the delivery. For Grafana and Alertmanager, a rule matches when every label on the rule equals the alert's label. The alert may have more labels. A rule with no labels matches every alert on that integration, so leave the labels empty only when that contact point is dedicated to one cluster and namespace. Two rules that name the same cluster and namespace are one target. More than one target is ambiguous. An unknown cluster, or a namespace that is not the environment's namespace or a configured Kafka Connect namespace, is refused. The response gives the reason. The cluster is not read.
+
+An integration with `"webhook": false` is an identity and its rules for chat intake only. It needs no `secretEnv`, and the receiver has no route for it.
 
 PagerDuty matches `service.id` to `serviceIds`. An empty list is refused when the config is loaded. It does not match every service.
 
@@ -114,7 +116,7 @@ node src/cli.mjs webhooks lookup --source pagerduty --id QDEMO123
 node src/cli.mjs webhooks lookup --source alertmanager --id amfingerprint01
 ```
 
-`--source` is `grafana`, `pagerduty`, or `alertmanager`. For Grafana and Alertmanager, `--id` is the alert fingerprint. For PagerDuty it is the incident id. The output lists each occurrence, its incident id, the cluster and namespace, the provider status, `verified recovery: no`, the report path, and whether the group was truncated. The incident id is `<provider>:<occurrence id>`. No match exits 1. Two occurrences that share that id are not one trusted lookup. A cluster alone selects a row when that leaves exactly one. The caller can also name the integration and the namespace. Zero rows or several rows is not a match, and a file that only carries a status is not an occurrence.
+`--source` is `grafana`, `pagerduty`, or `alertmanager`. For Grafana and Alertmanager, `--id` is the alert fingerprint. For PagerDuty it is the incident id. The output lists each occurrence, its incident id, the cluster and namespace, the provider status, `verified recovery: no`, the report path, and whether the group was truncated. A line `webhook start` gives the exact start the webhook sent when the occurrence id, which chat intake can set, has another one. The incident id is `<provider>:<occurrence id>`. No match exits 1. Two occurrences that share that id are not one trusted lookup. A cluster alone selects a row when that leaves exactly one. The caller can also name the integration and the namespace. Zero rows or several rows is not a match, and a file that only carries a status is not an occurrence.
 
 The firing report is `outbox/webhooks/<20 hex characters>.md`. State is `.state/webhooks.json`. The report is written to a temporary file and renamed into place, so a partial write is not a finished report. Each alert in a group is saved before the next alert runs. A retry, a repeated notification, or a process restart finds the finished report and does not triage again. If the report was renamed and the state write failed, a later mapped event for that occurrence, including a resolution, records the finished report and does not read the cluster again. Lookup shows the latest provider status. The report file stays the snapshot from the firing triage, so a later resolved notification does not rewrite it.
 

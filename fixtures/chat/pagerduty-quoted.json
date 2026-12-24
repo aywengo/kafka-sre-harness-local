@@ -1,0 +1,21 @@
+{
+  "type": "message",
+  "bot_id": "B0PAGERDTY",
+  "user": "U0PAGERDTY",
+  "app_id": "A0PAGERDTY",
+  "bot_profile": {
+    "id": "B0PAGERDTY",
+    "app_id": "A0PAGERDTY",
+    "name": "PagerDuty"
+  },
+  "text": "FYI",
+  "blocks": [
+    {
+      "type": "section",
+      "text": {
+        "type": "mrkdwn",
+        "text": "> *Triggered*: <https://demo.pagerduty.com/incidents/QDEMO123|Consumer lag on orders>"
+      }
+    }
+  ]
+}

@@ -123,6 +123,7 @@ export async function triage(incident, options) {
         ? await collectCluster(scoped, options.execImpl, parts, {
           retryCap: options.retryCap,
           delay: options.failureDelay,
+          cleanList: options.outgoing?.list,
         })
         : { source: "skipped", lines: [], errors: [], failures: [] };
   if (reach.connected && reach.reachable) {
@@ -155,7 +156,8 @@ export async function triage(incident, options) {
   }
   if (options.outbox || options.emitPackets) {
     const now = options.now ?? new Date();
-    await settleFailures(failures.map((failure) => ({ ...failure, environment: failure.environment || scoped.name })), {
+    const packets = failures.map((failure) => ({ ...failure, environment: failure.environment || scoped.name }));
+    await settleFailures(options.outgoing ? options.outgoing.lines(packets) : packets, {
       outbox: options.outbox,
       emitPacket: Boolean(options.outbox || options.emitPackets),
       env: options.env,

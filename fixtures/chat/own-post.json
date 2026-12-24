@@ -1,0 +1,7 @@
+{
+  "type": "message",
+  "bot_id": "B0INTAKE01",
+  "user": "U0INTAKE01",
+  "app_id": "A0INTAKE01",
+  "text": "kafka-sre-alert firing amfingerprint01 2026-12-21T08:00:00.123456789Z"
+}

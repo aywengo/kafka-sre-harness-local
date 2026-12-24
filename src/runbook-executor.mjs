@@ -1,16 +1,17 @@
 import { execFile } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
-import { lstat, mkdir, open, readFile, readlink, rename, unlink, writeFile } from "node:fs/promises";
+import { lstat, mkdir, open, readFile, rename, unlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
 import { INCIDENT_ID as AUDIT_INCIDENT_ID, hashRequest, recordAudit, resolveAuditDir, reviewFields } from "./audit.mjs";
 import { enforceArgv, listEnvironments, ownershipEvidence } from "./environments.mjs";
-import { acquireLoopLock, LoopBusyError } from "./lock.mjs";
+import { canonicalPath } from "./link-path.mjs";
+import { acquireLoopLock, FileLockTimeoutError, LoopBusyError } from "./lock.mjs";
 import { loadRunbooks, matchRunbooks } from "./runbooks.mjs";
 import { callVerifier, permitsExecution, verdictOf } from "./verifier.mjs";
 import { looksOpaque } from "./verifier-repair.mjs";
-import { trustedOccurrence } from "./webhooks.mjs";
+import { CONFLICT_NOTE, conflictingOccurrence, trustedOccurrence, withOccurrenceLock } from "./webhooks.mjs";
 
 // Opt-in execution of a matched runbook for one normalized incident. The webhook
 // receiver does not call this. An alert can select a match. It cannot select a
@@ -33,6 +34,8 @@ const FORBIDDEN_INCIDENT_KEYS = ["command", "argv", "script", "shell", "actions"
 const PROTOTYPE_KEYS = new Set(["__proto__", "constructor", "prototype"]);
 const DEFAULT_TTL_SECONDS = 900;
 const DEFAULT_TIMEOUT_MS = 10_000;
+// The store lock is held for a few file reads and writes at a time.
+const STORE_LOCK_WAIT_MS = 5_000;
 
 export const EVIDENCE_FIELDS = Object.freeze([
   ["lagTrend", "Lag trend"],
@@ -780,7 +783,7 @@ const STOP = new Set([
   "failed", "timeout", "uncertain", "needs-reconcile", "resolved", "read-only",
   "proposal-only", "declined", "expired", "incident-not-firing",
   "awaiting-approval", "stale-approval", "reused-approval",
-  "verifier", "loop-busy",
+  "verifier", "loop-busy", "occurrence-store-busy", "conflicting-occurrence",
 ]);
 const GATE_REFUSALS = new Set(["read-only", "deny", "block", "redirect"]);
 const FILE_FLAGS = ["config", "webhooks", "reconcile", "lock", "outbox", "audit", "dir", "examples"];
@@ -857,35 +860,6 @@ function reviewFromReply(reply) {
     failureMode: verdict.failureMode,
     envelope: reply?.envelope,
   };
-}
-
-const MAX_SYMLINK_HOPS = 8;
-
-// Walk each path component. A symlink, including a dangling one, is read with
-// readlink and the walk starts again so ancestor links such as /var are the
-// same on both sides. Hop count is bounded. The walk follows those ancestors
-// and does not reject them.
-async function canonicalPath(file, hops = 0) {
-  if (hops > MAX_SYMLINK_HOPS) throw new Error("The state path has too many symlinks.");
-  const absolute = path.resolve(file);
-  const root = path.parse(absolute).root;
-  const segments = absolute.slice(root.length).split(path.sep).filter(Boolean);
-  let current = root;
-  for (let index = 0; index < segments.length; index += 1) {
-    current = path.join(current, segments[index]);
-    let stat;
-    try {
-      stat = await lstat(current);
-    } catch (error) {
-      if (error?.code === "ENOENT") return path.join(current, ...segments.slice(index + 1));
-      throw error;
-    }
-    if (!stat.isSymbolicLink()) continue;
-    const target = path.resolve(path.dirname(current), await readlink(current));
-    const rest = segments.slice(index + 1);
-    return canonicalPath(rest.length ? path.join(target, ...rest) : target, hops + 1);
-  }
-  return current;
 }
 
 function pathBoundary(file) {
@@ -1015,6 +989,9 @@ export async function replayIncident({
   // Execute passes a callback that re-reads disk state. Library callers omit
   // it and keep the objects they passed in.
   reload = null,
+  // Execute also passes a function that runs its argument under the lock of the
+  // occurrence store.
+  storeLocked = null,
   verifier = null,
 } = {}) {
   const liveNow = offline ? now : new Date();
@@ -1069,7 +1046,7 @@ export async function replayIncident({
           if (typeof reload === "function") {
             const refreshed = await reload();
             if (!refreshed?.incident || !Array.isArray(refreshed.environments)) {
-              plan.decisions.push({ stepId: step.id, reason: "incident-not-firing" });
+              plan.decisions.push({ stepId: step.id, reason: refreshed?.refusal ?? "incident-not-firing" });
               stop = true;
               if (!Object.hasOwn(loaded.incidents ?? {}, plan.incidentId)) await saveState(stateFile, loaded, persist);
               return;
@@ -1256,86 +1233,105 @@ export async function replayIncident({
           }
           // The verifier await sits between the first authorization and this
           // point. Read the occurrence, the trust, and the approval clock again
-          // before a claim, a burned approval, or a started step.
-          if (!offline) {
-            if (typeof reload === "function") {
-              const again = await reload();
-              if (!again?.incident || !Array.isArray(again.environments)) {
+          // before a claim, a burned approval, or a started step. Execute does that
+          // and the claim under the lock of the occurrence store, so a conflict or a
+          // resolution is either seen here or stored after the claim. The step itself
+          // runs after the store lock and the state lock are free.
+          const claimNow = async (storeLock) => {
+            if (!offline) {
+              if (typeof reload === "function") {
+                const again = await reload();
+                if (!again?.incident || !Array.isArray(again.environments)) {
+                  if (loopLock) {
+                    await loopLock.release();
+                    loopLock = null;
+                  }
+                  plan.decisions.push({ stepId: step.id, reason: again?.refusal ?? "incident-not-firing" });
+                  stop = true;
+                  if (legacyPresent()) dropEmptyCreated();
+                  else await saveState(stateFile, loaded, persist);
+                  return;
+                }
+                planArgs.incident = again.incident;
+                planArgs.environments = again.environments;
+                planArgs.executionEnabled = again.executionEnabled === true;
+                if (Number.isFinite(again.approvalTtlSeconds)) planArgs.approvalTtlSeconds = again.approvalTtlSeconds;
+                if (Array.isArray(again.runbooks)) planArgs.runbooks = again.runbooks;
+                liveEnvironments = again.environments;
+              }
+              checked = freshPlan();
+              freshStep = checked.steps.find((item) => item.id === step.id) ?? freshStep;
+              const late = refusalOf(checked, freshStep);
+              if (late) {
+                await stopFor(late, checked, freshStep);
+                return;
+              }
+              scope = scopeText(checked);
+              if (!Object.hasOwn(loaded.incidents, destinationOf())) createdKeys.add(destinationOf());
+              record = bucket(loaded, checked.incidentId, scope);
+              const lateRow = legacyRow(loaded, checked.incidentId);
+              const lateLegacy = omitFailedLegacy ? legacyWithoutFailedStep(lateRow, step.id) : lateRow;
+              if (ownsLegacy(lateLegacy, approval, checked) && !claimOwnerNow()) {
+                dropEmptyCreated();
+                throw new Error("The executor state is an older incident record and its target is not one binding.");
+              }
+              decision = authorize(freshStep, checked, approval, record, seenApprovals, lateLegacy);
+              if (!decision.call) {
                 if (loopLock) {
                   await loopLock.release();
                   loopLock = null;
                 }
-                plan.decisions.push({ stepId: step.id, reason: "incident-not-firing" });
-                stop = true;
-                if (legacyPresent()) dropEmptyCreated();
-                else await saveState(stateFile, loaded, persist);
+                await finishDecision(decision.reason, checked, freshStep);
                 return;
               }
-              planArgs.incident = again.incident;
-              planArgs.environments = again.environments;
-              planArgs.executionEnabled = again.executionEnabled === true;
-              if (Number.isFinite(again.approvalTtlSeconds)) planArgs.approvalTtlSeconds = again.approvalTtlSeconds;
-              if (Array.isArray(again.runbooks)) planArgs.runbooks = again.runbooks;
-              liveEnvironments = again.environments;
             }
-            checked = freshPlan();
-            freshStep = checked.steps.find((item) => item.id === step.id) ?? freshStep;
-            const late = refusalOf(checked, freshStep);
-            if (late) {
-              await stopFor(late, checked, freshStep);
-              return;
-            }
-            scope = scopeText(checked);
-            if (!Object.hasOwn(loaded.incidents, destinationOf())) createdKeys.add(destinationOf());
-            record = bucket(loaded, checked.incidentId, scope);
-            const lateRow = legacyRow(loaded, checked.incidentId);
-            const lateLegacy = omitFailedLegacy ? legacyWithoutFailedStep(lateRow, step.id) : lateRow;
-            if (ownsLegacy(lateLegacy, approval, checked) && !claimOwnerNow()) {
-              dropEmptyCreated();
-              throw new Error("The executor state is an older incident record and its target is not one binding.");
-            }
-            decision = authorize(freshStep, checked, approval, record, seenApprovals, lateLegacy);
-            if (!decision.call) {
+            if (storeLock && !await storeLock.held()) throw new Error("The occurrence store lock was lost before the claim. Nothing ran.");
+            const claim = await claimStep(durable, checked.incidentId, step.id, scope);
+            if (!claim.held) {
               if (loopLock) {
                 await loopLock.release();
                 loopLock = null;
               }
-              await finishDecision(decision.reason, checked, freshStep);
+              plan.decisions.push({ stepId: step.id, reason: "uncertain" });
+              stop = true;
+              if (legacyPresent()) dropEmptyCreated();
+              else await saveState(stateFile, loaded, persist);
               return;
             }
-          }
-          const claim = await claimStep(durable, checked.incidentId, step.id, scope);
-          if (!claim.held) {
+            if (claimOwnerNow() && legacyPresent()) {
+              settleLegacyRecord(loaded, checked.incidentId, scope);
+              record = loaded.incidents[destinationOf()];
+            }
+            const hashes = decision.hashes ?? (decision.hash ? [decision.hash] : []);
+            for (const hash of hashes) {
+              record.approvals[hash] = { usedAt: plan.now, decision: "confirm" };
+              seenApprovals.add(hash);
+            }
+            record.steps[step.id] = { status: "started", at: plan.now };
+            await saveState(stateFile, loaded, persist);
+            job = {
+              claim,
+              freshStep,
+              checked,
+              review,
+              operator: decision.reason === "auto" ? "not-asked" : "approved",
+              scope,
+              incidentId: checked.incidentId,
+            };
+          };
+          try {
+            await (typeof storeLocked === "function" ? storeLocked(claimNow) : claimNow(null));
+          } catch (error) {
+            if (!(error instanceof FileLockTimeoutError)) throw error;
             if (loopLock) {
               await loopLock.release();
               loopLock = null;
             }
-            plan.decisions.push({ stepId: step.id, reason: "uncertain" });
+            plan.decisions.push({ stepId: step.id, reason: "occurrence-store-busy" });
             stop = true;
             if (legacyPresent()) dropEmptyCreated();
             else await saveState(stateFile, loaded, persist);
-            return;
           }
-          if (claimOwnerNow() && legacyPresent()) {
-            settleLegacyRecord(loaded, checked.incidentId, scope);
-            record = loaded.incidents[destinationOf()];
-          }
-          const hashes = decision.hashes ?? (decision.hash ? [decision.hash] : []);
-          for (const hash of hashes) {
-            record.approvals[hash] = { usedAt: plan.now, decision: "confirm" };
-            seenApprovals.add(hash);
-          }
-          record.steps[step.id] = { status: "started", at: plan.now };
-          await saveState(stateFile, loaded, persist);
-          job = {
-            claim,
-            freshStep,
-            checked,
-            review,
-            operator: decision.reason === "auto" ? "not-asked" : "approved",
-            scope,
-            incidentId: checked.incidentId,
-          };
         });
         if (!job) continue;
         let outcome;
@@ -1455,6 +1451,7 @@ export function formatReport(plan, { mode = "preview", offline = false, approval
   if (plan.decisions.length) {
     lines.push("", "Decisions");
     for (const decision of plan.decisions) lines.push(`- ${decision.stepId} ${decision.reason}`);
+    if (plan.decisions.some((decision) => decision.reason === "conflicting-occurrence")) lines.push(CONFLICT_NOTE);
   }
   lines.push("", `Executed: ${plan.calls}`);
   if (mode === "preview") lines.push("Preview runs nothing.");
@@ -1571,10 +1568,21 @@ export async function runRunbookExecutorCommand({ positionals, flags, stdout, st
   }
   let current = incident;
   let reload = null;
+  let storeLocked = null;
+  const webhookFile = typeof flags.webhooks === "string" ? flags.webhooks : path.resolve(".state/webhooks.json");
   if (mode === "execute") {
     const screened = screenIncident(incident);
     if (screened) throw new Error(screened);
-    const webhookFile = typeof flags.webhooks === "string" ? flags.webhooks : path.resolve(".state/webhooks.json");
+  }
+  // Preview and replay need no store, so a default one that cannot be read is no
+  // reason to stop them. Execute reads it again below and fails.
+  const conflict = typeof incident?.id === "string" && await conflictingOccurrence(webhookFile, incident).catch((error) => {
+    if (typeof flags.webhooks === "string") throw error;
+    if (offline) stderr("Warning: the default occurrence store could not be read, so the check for a conflicting occurrence was not done.\n");
+    return false;
+  });
+  if (conflict) throw new Error(`The incident is conflicting and was refused. ${CONFLICT_NOTE}`);
+  if (mode === "execute") {
     const row = await selectOccurrence(webhookFile, incident);
     if (!row) throw new Error("The incident is not a recorded webhook occurrence.");
     const status = row.providerStatus === "unacknowledged" ? "firing" : row.providerStatus;
@@ -1585,6 +1593,7 @@ export async function runRunbookExecutorCommand({ positionals, flags, stdout, st
       cluster: row.cluster,
       namespace: row.namespace,
     };
+    storeLocked = (fn) => withOccurrenceLock(webhookFile, fn, { timeoutMs: STORE_LOCK_WAIT_MS });
     reload = async () => {
       let raw;
       try {
@@ -1599,7 +1608,7 @@ export async function runRunbookExecutorCommand({ positionals, flags, stdout, st
       const freshExecution = await loadExecutionConfig(executionPath);
       const freshRunbooks = await loadRunbooksImpl(folders);
       const live = await trustedOccurrence(webhookFile, incident.id, selected);
-      if (!live) return null;
+      if (!live) return await conflictingOccurrence(webhookFile, { id: incident.id, ...selected }) ? { refusal: "conflicting-occurrence" } : null;
       const liveStatus = live.providerStatus === "unacknowledged" ? "firing" : live.providerStatus;
       if (!STATUSES.has(liveStatus)) return null;
       return {
@@ -1645,6 +1654,7 @@ export async function runRunbookExecutorCommand({ positionals, flags, stdout, st
       approvalTtlSeconds: execution.approvalTtlSeconds,
       persist: mode === "execute",
       lockFile: mode === "execute" ? (typeof flags.lock === "string" ? flags.lock : path.resolve(".state/loop.lock")) : null,
+      storeLocked,
       auditDir: mode === "execute"
         ? resolveAuditDir({
           flag: typeof flags.audit === "string" ? flags.audit : undefined,

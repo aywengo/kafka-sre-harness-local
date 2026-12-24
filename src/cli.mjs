@@ -74,6 +74,7 @@ import { loadOptionEvalConfig, resolveOptionScorerOptions } from "./option-eval-
 import { scrubText } from "./scrub.mjs";
 import { pollSlack, tokenSource } from "./slack.mjs";
 import { commandSource, loadSlackConfig } from "./slack-source.mjs";
+import { runChatIntakeCommand } from "./chat-intake.mjs";
 import { runWebhookCommand } from "./webhooks.mjs";
 import { readTriageJoin, triage } from "./triage.mjs";
 import { resolveMaxRetries } from "./verifier-repair.mjs";
@@ -1189,6 +1190,11 @@ async function main() {
                       prints recorded provider status for one fingerprint or incident id; verified recovery stays no
   webhooks deliver --fixture <file.json> --integration <id> [--config config/webhooks.json]
                       posts one local fixture to the receiver on this machine
+  chat-intake listen [--config config/chat-intake.json] [--webhooks config/webhooks.json] [--clusters config/clusters.json] [--state .state/webhooks.json] [--cursors .state/chat-intake.json] [--review .state/chat-review.json] [--outbox outbox]
+                      reads one opted-in Slack alert channel over outbound connections when enabled is true; it is off by default and posts nothing;
+                      an alert its provider's own API confirms starts the same read-only triage as a webhook, and anything else reads no cluster
+  chat-intake review [--cursors .state/chat-intake.json] [--review .state/chat-review.json]
+                      prints the notifications that were not confirmed, and every gap in what was read
   gate [--config config/clusters.json] [--audit outbox/audit] -- kubectl get kafka -n kafka
   propose --cluster demo --file proposed.yaml [--base current.yaml] [--path <path in the GitOps repository>] [--summary "<one line>"]
                       [--config config/clusters.json] [--json] [--bundle] [--repo <local clone> --branch <new branch>] [--outbox outbox] [--audit outbox/audit] [--root <harness root>] [--correlation-id <id>] [--incident-id <id>]
@@ -1958,6 +1964,18 @@ Real routes stay in config/clusters.json and config/schedules.json.
       flags,
       stdout: (text) => process.stdout.write(text),
       stderr: (text) => process.stderr.write(text),
+      env: process.env,
+      loadClusters: (file) => loadClusterConfig(file),
+    });
+    if (code) process.exitCode = code;
+    return;
+  }
+
+  if (cmd === "chat-intake") {
+    const code = await runChatIntakeCommand({
+      positionals,
+      flags,
+      stdout: (text) => process.stdout.write(text),
       env: process.env,
       loadClusters: (file) => loadClusterConfig(file),
     });

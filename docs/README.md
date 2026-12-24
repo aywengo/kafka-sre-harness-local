@@ -7,6 +7,7 @@ Operator notes for the local Strimzi on-call loop. Real cluster names, kube cont
 - [Pi](pi.md) — what Pi is for here, the terminal and web UI, the Pi button, and how to configure Pi's models and the harness's models.
 - [Triage and incidents](incidents.md) — how the harness helps from the first warning to the lesson, what it leaves to you, and what it does not do yet.
 - [Webhooks](webhooks.md) — opt-in Grafana, PagerDuty and Alertmanager intake. Off unless configured. One local read-only report, with no change to the cluster or the provider.
+- [Chat intake](chat-intake.md): opt-in Slack alert channel over outbound connections. Off unless configured. An alert is confirmed at its provider before the same read-only triage. Live delivery is not verified yet.
 - [The journal](journal.md) — a file for each day, for each environment and for all of them: what came up, what cleared, what was acknowledged and noted, and a timeline across those records.
 - [Runbooks](runbooks.md) — what a runbook is here, its format, how to find one for a finding, and the five that ship as examples.
 - [Runbook execution](runbook-executor.md) — opt-in execution of a matched runbook from a normalized incident. Off unless that environment enables it. An alert does not grant permission.

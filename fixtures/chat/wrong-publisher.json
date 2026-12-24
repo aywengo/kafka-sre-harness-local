@@ -1,0 +1,17 @@
+{
+  "type": "message",
+  "subtype": "bot_message",
+  "bot_id": "B0OTHERBOT",
+  "username": "Alertmanager",
+  "text": "",
+  "attachments": [
+    {
+      "id": 1,
+      "color": "a30200",
+      "fallback": "[FIRING:1] KafkaConsumerLag (orders)",
+      "title": "[FIRING:1] KafkaConsumerLag (orders)",
+      "title_link": "https://alerts.example.com/#/alerts",
+      "text": "kafka-sre-alert firing amfingerprint01 2026-12-21T08:00:00.123456789Z"
+    }
+  ]
+}

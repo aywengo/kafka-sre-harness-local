@@ -161,6 +161,9 @@ The second layer is the containment. `auto` tries Seatbelt, then docker, then po
 | `src/cli.mjs` | Argv, commands, state file |
 | `src/triage.mjs` | One incident to a report object |
 | `src/webhooks.mjs` | Opt-in Grafana, PagerDuty and Alertmanager receiver: authenticate, map to one cluster, one local read-only triage report |
+| `src/chat-intake.mjs` | Opt-in intake from a chat channel, without a word about the product: config, one cursor for each channel, catch-up, gaps, the alerts that wait for a source, and the manual-review list. A confirmed alert goes to the same store and triage as a webhook |
+| `src/slack-intake.mjs` | The Slack side of it: Socket Mode as a wake-up, `conversations.history` as the record, and which message is from a pinned publisher. It cannot post |
+| `src/alert-sources.mjs` | Which alert a message names, and one read-only GET to the provider API in the local config to confirm it |
 | `src/k8s.mjs` | Three kubectl gets, redaction, one-line summaries |
 | `src/failure-classifier.mjs` | TEMPORARY, NEEDS_HUMAN, BAD_ARGUMENTS, and CONTRACT_VIOLATION, plus the scrubbed failure packet |
 | `src/registry.mjs` | `GET /subjects` |
@@ -203,8 +206,12 @@ The second layer is the containment. `auto` tries Seatbelt, then docker, then po
 | `src/checks.mjs` | The fixed read-only checks a loop may name |
 | `src/disk.mjs` | Broker data-volume free space from Cloud Monitoring |
 | `src/connect.mjs` | Runs the environment's own tunnel command from `config/clusters.json` |
-| `src/lock.mjs` | One cluster-reading loop at a time |
-| `src/scrub.mjs` | Strips credential shapes before text is stored or shown |
+| `src/link-path.mjs` | The one name of a file behind its symbolic links, also before the file exists, so that a link and its target share one lock |
+| `src/lock.mjs` | One cluster-reading loop at a time, and a separate short lock for a state file that two processes write. A live process on this machine never loses that second lock |
+| `src/withhold.mjs` | Says whether a field of outside text may hold a credential, so that chat intake withholds the whole field. See [What is withheld](chat-intake.md#what-is-withheld) |
+| `src/withhold-cluster.mjs` | The same check for every string that a triage from chat reads with `kubectl`, names included |
+| `src/chat-exit.mjs` | The way out of chat intake: every line, file, report, failure packet and error is checked here |
+| `src/scrub.mjs` | Strips credential shapes before text is stored or shown. Every rule marks what it finds in the same text, and all marks are hidden. See [the scrubber](chat-intake.md#decisions) |
 | `src/runbooks.mjs` | Loads runbooks and finds the one for a finding line |
 | `src/runbook-executor.mjs` | Opt-in runbook executor for one normalized incident. An alert can match a runbook. It cannot grant permission. Execution stays off until that environment is enabled. The webhook receiver does not call it |
 | `src/findings.mjs` | What a finding line is about, which ones match, and what changed |
