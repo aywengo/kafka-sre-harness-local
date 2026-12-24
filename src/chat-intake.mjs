@@ -345,7 +345,7 @@ export function createIntake({
   held = async () => true, variableOf = () => "",
 }) {
   // Everything that is printed or triaged goes through this.
-  const exit = chatExit(secrets, [...config.integrations.keys()]);
+  const exit = chatExit(secrets);
   const { guard } = exit;
   const print = (text, head) => printed(exit.line(text, head));
   const settingOf = (text) => variableOf(text) || "a credential variable";

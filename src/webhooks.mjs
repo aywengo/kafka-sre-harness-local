@@ -367,20 +367,21 @@ function confirmedClaim(alert, outgoing) {
 }
 
 function incidentFor(provider, integration, target, alert, truncated, outgoing) {
-  const sentences = [
-    claimFor(alert, outgoing),
-    `Provider: ${provider}. Integration: ${integration.id}. Provider status: ${alert.kind}.`,
+  const claim = claimFor(alert, outgoing);
+  const textWith = (id) => [
+    claim,
+    `Provider: ${provider}. Integration: ${id}. Provider status: ${alert.kind}.`,
     "That status is the provider's word, not a verified recovery and not a harness measurement.",
-  ];
-  if (truncated > 0) {
-    sentences.push(`The provider truncated this group (${truncated} omitted). Omitted alerts were not fetched.`);
-  }
+    ...(truncated > 0 ? [`The provider truncated this group (${truncated} omitted). Omitted alerts were not fetched.`] : []),
+  ].join(" ");
   return {
     source: provider,
     cluster: target.environment.name,
     namespace: target.namespace,
     playbook: "consumer-lag",
-    text: sentences.join(" "),
+    text: textWith(integration.id),
+    // Only for the check of a report from chat. See claim in chat-exit.mjs.
+    ...(outgoing ? { neutral: textWith("id") } : {}),
   };
 }
 
@@ -530,7 +531,7 @@ async function investigate(incident, runtime, file, truncated, scope) {
     const truncatedGap = "The provider truncated this group. Omitted alerts were not fetched.";
     if (!report.gaps.includes(truncatedGap)) report.gaps.push(truncatedGap);
   }
-  if (runtime.outgoing) report = runtime.outgoing.lines(report);
+  if (runtime.outgoing) report = { ...runtime.outgoing.lines(report), text: runtime.outgoing.claim(report.text, incident.neutral) };
   report.markdown = renderReport(report);
   if (scope && !await scope.held()) throw new Error("The lock for this alert was lost.");
   await publishReport(file, report.markdown);

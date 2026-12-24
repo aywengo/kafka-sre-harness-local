@@ -4236,8 +4236,112 @@ test("round 10: an integration id that looks like a key stays in the report, and
   const [report] = await box.reports();
   const markdown = await readFile(path.join(box.files.outbox, "webhooks", report), "utf8");
   assert.equal(markdown.includes(`Provider: alertmanager. Integration: ${id}. Provider status: firing.`), true, markdown);
-  const exit = chatExit(["prod-01"], [id]);
-  assert.equal(exit.unsafe(`Integration: ${id}.`), true);
-  assert.equal(chatExit([], [id]).unsafe(`password=x Integration: ${id}.`), true);
-  assert.equal(chatExit([], [id]).unsafe(id), true);
+  // The text as a whole is compared with the configured values.
+  const { claim, unsafe } = chatExit(["sk-orders"]).triage;
+  assert.equal(claim(`Claim: a. Integration: ${id}.`, "Claim: a. Integration: id."), "Claim: Text withheld because it may contain a credential.");
+  assert.equal(unsafe(`Integration: ${id}.`), true);
+});
+
+// ---- the harness's own sentence, copied by a text from outside --------------------------
+
+test("round 11: a text from outside that copies the integration sentence is withheld, and the sentence of the harness stays", { timeout: 120_000 }, async (t) => {
+  const mark = "zq7copied";
+  const forms = {
+    hooks: `hooks.slack.com/services/T000/B000/${mark}`,
+    outlook: `outlook.office.com/webhook/${mark}`,
+    webhook: `webhook.office.com/webhookb2/${mark}`,
+    "sk-": `sk-${mark}0123456789abcdef`,
+    glsa: `glsa_${mark}0123456789abcdef`,
+    glc: `glc_${mark}0123456789abcdef`,
+    ghp: `ghp_${mark}0123456789abcdefghij`,
+    xoxe: `xoxe-${mark}`,
+    bearer: `bearer ${mark}`,
+    basic: `basic name:${mark}`,
+    password: `password=${mark}`,
+    wss: `wss://demo.example.com/${mark}`,
+    https: `https://name:${mark}@demo.example.com`,
+  };
+  for (const [id, form] of Object.entries(forms)) {
+    const said = `Integration: ${form}`;
+    const rename = (list, key) => { for (const item of list) if (item[key] === "alertmanager-orders") item[key] = id; };
+    const box = await world(t, {
+      chat: (chat) => { rename(chat.sources, "integration"); for (const channel of chat.slack.channels) rename(channel.publishers, "integration"); },
+      webhooks: (webhooks) => rename(webhooks.integrations, "id"),
+    });
+    const run = await box.connected({ execImpl: async (command, args) => {
+      const status = { phase: "Running", containerStatuses: [{ name: "kafka", ready: false, restartCount: 7, state: { waiting: { reason: "CrashLoopBackOff" } } }] };
+      const items = args.includes("pods") ? [{ metadata: { name: `demo-${said}` }, status }]
+        : args.includes("events") ? [
+          { type: "Warning", reason: "Failed", message: said, involvedObject: { name: "demo-0" } },
+          { type: "Warning", reason: "BackOff", message: "Back-off", involvedObject: { name: `demo-${said}` } },
+        ] : [{ metadata: { name: "demo" }, status: { conditions: [{ type: "Ready", status: "False", reason: "NotReady" }] } }];
+      return { stdout: JSON.stringify({ items }) };
+    } });
+    await postAlerts(box, run, "alertmanager", [
+      { annotations: { summary: said, description: "Lag is high" } },
+      { annotations: { summary: "Lag is high", description: said } },
+      { labels: { alertname: said }, annotations: { summary: "Lag is high" } },
+      { annotations: { summary: "Lag is high" } },
+    ]);
+    await run.end();
+    const markdown = await markdownOf(box);
+    const about = `${id}\n${markdown}`;
+    assert.equal(markdown.split(`Provider: alertmanager. Integration: ${id}. Provider status: firing.`).length - 1, 4, about);
+    assert.equal(markdown.split(`Claim: ${WITHHELD} Lag is high. Provider: `).length - 1, 1, about);
+    assert.equal(markdown.split(`Claim: Lag is high ${WITHHELD} Provider: `).length - 1, 1, about);
+    assert.equal(markdown.split(`Alert name: ${WITHHELD} Claim: Lag is high. Provider: `).length - 1, 1, about);
+    // Each line is under Observed and under Findings of the four reports.
+    for (const line of [
+      "- Warning Failed on demo-0: Text withheld because it may contain a credential. Read it in the cluster.\n",
+      "- Warning BackOff on (name withheld): Back-off\n",
+      "- Pod (name withheld) phase Running, not ready: kafka CrashLoopBackOff restarts 7\n",
+    ]) assert.equal(markdown.split(line).length - 1, 8, about);
+    for (const text of await everything(box)) assert.equal(text.includes(mark), false, `${id}\n${text.slice(0, 2_000)}`);
+  }
+});
+
+test("round 11: two announced messages whose writes overlap are each acknowledged after their id is on disk, and triaged once or a gap after a stop", async (t) => {
+  for (const kept of [true, false]) {
+    const box = await world(t);
+    const run = await box.connected();
+    await until(async () => (await channelRow(box)).readAt && box.slack.calls.some((call) => call.method === "conversations.history"), () => run.out);
+    // No read gets through before the stop.
+    box.slack.plan["conversations.history"] = Array.from({ length: 1000 }, () => ({ status: 500 }));
+    const messages = [];
+    for (const name of ["alertmanager-line", "grafana-line"]) messages.push({ ...await fixture(name), ts: box.slack.nextTs() });
+    const write = holdCall(t, "rename", (from, to) => path.basename(String(to)) === path.basename(box.files.cursors));
+    const first = box.slack.announce(messages[0]);
+    assert.equal(await write.arrived, true);
+    const second = box.slack.announce(messages[1]);
+    await sleepFor(150);
+    // The first write is held back, and the second one waits for it.
+    assert.deepEqual([box.slack.acks, (await channelRow(box)).awaiting], [[], {}]);
+    // What is on disk at the moment of each acknowledgement.
+    const onDisk = {};
+    const push = box.slack.acks.push.bind(box.slack.acks);
+    box.slack.acks.push = (id) => {
+      onDisk[id] = Object.keys(Object.values(JSON.parse(readFileSync(box.files.cursors, "utf8")).channels)[0].awaiting);
+      return push(id);
+    };
+    write.release();
+    await until(() => box.slack.acks.length === 2, () => run.out);
+    await run.end();
+    write.restore();
+    assert.deepEqual([...box.slack.acks], [first, second]);
+    assert.equal(onDisk[first].includes(messages[0].ts), true);
+    assert.equal(onDisk[second].includes(messages[1].ts), true);
+    assert.deepEqual(Object.keys((await channelRow(box)).awaiting).sort(), messages.map(({ ts }) => ts));
+    assert.equal(box.providers.calls.length, 0);
+    box.slack.plan = {};
+    // The second message was deleted meanwhile, or both are there.
+    for (const message of kept ? messages : messages.slice(0, 1)) box.slack.post(message, { announce: false });
+    box.shift = 120_000;
+    const next = await box.connected();
+    await until(async () => messages.every(({ ts }) => next.out.includes(ts)) && Object.keys((await channelRow(box)).awaiting).length === 0, () => next.out);
+    await next.end();
+    const times = messages.map(({ ts }) => next.out.split(`investigated slack C0EXAMPLE1 ${ts}: `).length - 1);
+    assert.deepEqual(times, kept ? [1, 1] : [1, 0], next.out);
+    assert.deepEqual((await channelRow(box)).gaps.map(({ from, to, reason }) => [from, to, reason]), kept ? [] : [[messages[1].ts, messages[1].ts, "announced-missing"]]);
+    assert.equal((await box.reports()).length, kept ? 2 : 1);
+  }
 });

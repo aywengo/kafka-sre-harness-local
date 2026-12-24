@@ -23,20 +23,16 @@ export const FIELDS = new Set(("version channels limits notifications cursor rea
 const REMEMBERED = 50_000;
 const REMEMBERED_LENGTH = 2_000;
 
-// integrations are the ids of the config. A report names one in a sentence of its own.
-export function chatExit(secrets = [], integrations = []) {
+export function chatExit(secrets = []) {
   const guard = credentialGuard(secrets);
   const answers = new Map();
   const cut = secrets.some((secret) => typeof secret === "string" && [secret, plainText(secret)].some((form) => form.includes(": ")));
-
-  const named = integrations.map((id) => `Integration: ${id}.`);
-  const withoutIds = (text) => named.reduce((out, sentence) => out.replaceAll(sentence, "Integration: id."), text);
 
   function holds(text) {
     if (text === "" || SENTENCES.has(text) || CLOCK.test(text)) return false;
     const known = answers.get(text);
     if (known !== undefined) return known;
-    const answer = guard.holds(text) && (guard.knows(text) || guard.holds(withoutIds(text)));
+    const answer = guard.holds(text);
     if (text.length <= REMEMBERED_LENGTH) {
       if (answers.size >= REMEMBERED) answers.clear();
       answers.set(text, answer);
@@ -59,7 +55,10 @@ export function chatExit(secrets = [], integrations = []) {
       const said = `${ids}${line(text)}`;
       return guard.knows(said) ? `${LINE_WITHHELD}\n` : said;
     }
-    if (!holds(text)) return text;
+    return holds(text) ? withheld(text) : text;
+  }
+
+  function withheld(text) {
     let length = text.length;
     while (length > 0 && text[length - 1] === "\n") length -= 1;
     const body = text.slice(0, length);
@@ -70,6 +69,11 @@ export function chatExit(secrets = [], integrations = []) {
     const head = colon > 0 && !cut ? body.slice(0, colon + 2) : "";
     return `${holds(head) || holds(head.slice(0, -2)) ? "" : head}${LINE_WITHHELD}${end}`;
   }
+
+  // The text of a report, which names the integration. neutral is the same text, written
+  // with another word in the place of the id. An id is no text, so the forms are looked
+  // for in that one, and the configured values in both.
+  const claim = (text, neutral) => (holds(neutral) || guard.knows(text) ? withheld(text) : text);
 
   const mapped = (value, change) => {
     if (typeof value === "string") return change(value);
@@ -87,6 +91,6 @@ export function chatExit(secrets = [], integrations = []) {
     line,
     // For a triage: kubectl, a list from it, and the lines of a report or a packet.
     exec: (execImpl) => guardedExec(guard, execImpl),
-    triage: { unsafe, list: (list) => cleanList(holds, list), lines: (value) => mapped(value, line) },
+    triage: { unsafe, list: (list) => cleanList(holds, list), lines: (value) => mapped(value, line), claim },
   };
 }
