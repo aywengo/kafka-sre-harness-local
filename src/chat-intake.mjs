@@ -458,8 +458,8 @@ export function createIntake({
   }
 
   // Ask about one alert and act on the answer. Returns null when it is done, and
-  // { reason, retry } when it is not confirmed.
-  async function attempt(channel, entry) {
+  // { reason, retry } when it is not confirmed. An old one is only looked up in the store.
+  async function attempt(channel, entry, old = false) {
     const integration = config.integrations.get(entry.integrationId);
     const noticeId = `${channel.key}/${entry.messageId}`;
     const done = (action, id, rest) => {
@@ -474,6 +474,7 @@ export function createIntake({
     if (!known) return failed;
     // The store has this very message: the process died before the cursor moved.
     if (known.handled) return done("duplicate", known.handled, "was already recorded from this message.");
+    if (old) return { reason: entry.reason, retry: false };
     const answer = await confirm(integration, entry);
     if (signal?.aborted) return null;
     if (!answer.ok) {
@@ -569,7 +570,7 @@ export function createIntake({
       const old = channel.compare(entry.messageId, oldestId(channel, time())) < 0;
       const late = old || !(time() < Date.parse(entry.deadline));
       if (!late && time() < Date.parse(entry.nextAt)) continue;
-      const left = old ? { reason: entry.reason } : await attempt(channel, entry);
+      const left = await attempt(channel, entry, old);
       if (signal?.aborted) return;
       changed = true;
       if (left && left.retry && !late) {

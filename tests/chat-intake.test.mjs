@@ -4186,6 +4186,23 @@ test("round 10: a waiting alert that got older than maxAgeHours is settled as un
   assert.deepEqual([gaps.length, gaps[0].reason, gaps[0].from <= box.missed, gaps[0].to > box.missed], [1, "older-than-limit", true, true]);
 });
 
+test("round 10: a stop during the triage of a waiting alert is no unverified alert later, however late the next start is", async (t) => {
+  const box = await stopped(t);
+  let run;
+  box.onRead = () => run.stop.abort();
+  run = box.start();
+  await run.done;
+  box.onRead = null;
+  assert.deepEqual([(await box.stored()).length, Object.keys((await channelRow(box)).pending).length], [1, 1]);
+  const reads = box.reads.length;
+  box.shift = 100 * HOUR;
+  const next = await box.connected();
+  await until(async () => Object.keys((await channelRow(box)).pending).length === 0, () => next.out);
+  await next.end();
+  assert.match(next.out, /duplicate slack .* was already recorded from this message/);
+  assert.deepEqual([box.providers.calls.length, box.reads.length, await box.rows()], [1, reads, []]);
+});
+
 test("round 10: a credential in the sentence that stands for a withheld text refuses the start", async (t) => {
   const box = await stopped(t);
   for (const value of ["original", "Check the"]) await isRefused(box, { LOCAL_LLM_API_KEY: value }, [value], /^A fixed part of what chat intake writes contains the value of LOCAL_LLM_API_KEY, and chat intake would write or print it\. Change one of them\.$/);
