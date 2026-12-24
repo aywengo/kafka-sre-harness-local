@@ -88,9 +88,13 @@ const GUARD_PATTERNS = [
 // An optionally quoted key at the start of a line or after a brace or a comma, then a colon and
 // any value but the literal false. Prose such as "read-only: x" has no key position, so it is not read.
 const KEY_LINE = new RegExp(`(?:^|[{,])\\s*["']?(?:${MODES})["']?\\s*:\\s*(?!false\\b)\\S`);
-// The lines that use such a key as data, by file and exact text. An entry that no longer exists fails.
-const ONLY_KEY = MODES.split("|")[2];
+// The lines that are let through, by file and exact text. An entry that no longer exists fails.
+// Those of verifier.test.mjs use such a key as data. The one of chat-intake.test.mjs is the one
+// real skip: it applies only where the runtime has no built-in WebSocket, as on Node 20, and never
+// in CI, which runs Node 22. "the one real skip stays guarded" below keeps what protects it.
+const [SKIP_KEY, , ONLY_KEY] = MODES.split("|");
 const KEY_ALLOW = [
+  ["chat-intake.test.mjs", `const CONNECTS = { ${SKIP_KEY}: NO_WEBSOCKET };`],
   ["verifier.test.mjs", `${ONLY_KEY}: "check_manifest",`],
   ["verifier.test.mjs", `${ONLY_KEY}: "check_config",`],
   ["verifier.test.mjs", `const script = { kind: "verdict", ${ONLY_KEY}: "check_config", verdict: "repair", violations: EXCEEDS.violations };`],
@@ -151,6 +155,21 @@ test("the skip guard sees every way a test is switched off, and leaves a fixture
   assert.notDeepEqual(guardHits(fixture, "a.test.mjs", []), []);
   assert.deepEqual(guardHits(fixture, "a.test.mjs", [["a.test.mjs", fixture]]), []);
   assert.notDeepEqual(guardHits(fixture, "b.test.mjs", [["a.test.mjs", fixture]]), []);
+});
+
+test("the one real skip stays guarded by a test that always runs, and lets no other skip through", async () => {
+  const body = await read("tests/chat-intake.test.mjs");
+  // Without the option, and with the comparison that fails where a WebSocket is there.
+  const guard = [
+    'test("no test is skipped where the runtime has a WebSocket", () => {',
+    `  assert.equal(CONNECTS.${SKIP_KEY} !== false, !("WebSocket" in globalThis));`,
+    "});",
+  ].join("\n");
+  assert.equal(body.split(`\n${guard}\n`).length, 2, "the test in tests/chat-intake.test.mjs that fails when a runtime with a WebSocket would skip");
+  const [name, line] = KEY_ALLOW[0];
+  assert.deepEqual(guardHits(line, name, KEY_ALLOW), []);
+  assert.notDeepEqual(guardHits(line, "chat-exit.test.mjs", KEY_ALLOW), []);
+  assert.notDeepEqual(guardHits(`${line}\nconst OTHER = { ${SKIP_KEY}: NO_WEBSOCKET };`, name, KEY_ALLOW), []);
 });
 
 test("the CI test step is exactly node --test tests/, with nothing that filters, skips or hides it", async () => {

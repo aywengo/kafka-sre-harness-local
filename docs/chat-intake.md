@@ -77,7 +77,7 @@ cp config/webhooks.example.json config/webhooks.json
 cp config/clusters.example.json config/clusters.json
 ```
 
-The examples hold invented names. Put your own integrations and rules into `config/webhooks.json`, as described under [Webhooks](webhooks.md#turn-it-on), and your own clusters into `config/clusters.json`, as described under [Point at a cluster](how-to.md#point-at-a-cluster). The `cluster` of a rule is the `name` of an environment in `config/clusters.json`. Its `namespace` is the namespace of that environment, or of one of its Kafka Connect clusters.
+The examples hold invented names. Put your own integrations and rules into `config/webhooks.json`, as described under [Webhooks](webhooks.md#turn-it-on), and your own clusters into `config/clusters.json`, as described under [Point at a cluster](how-to.md#point-at-a-cluster). The `cluster` of a rule is the `name` of an environment in `config/clusters.json`. Its `namespace` is the namespace of that environment, or of one of its Kafka Connect clusters. A rule with another cluster or namespace does not stop the start, but its alerts are unverified.
 
 The integrations and the rules that map an alert to a cluster come from `config/webhooks.json`, so one alert is one occurrence whichever way it arrives. The receiver does not have to run, and its `enabled` can stay false. If you use an integration for chat only, give it `"webhook": false`. It then needs no `secretEnv`, and the receiver has no route for it:
 
@@ -94,7 +94,7 @@ The integrations and the rules that map an alert to a cluster come from `config/
 }
 ```
 
-In `config/chat-intake.json`:
+In `config/chat-intake.json`, put in your own values, take out every source and publisher whose integration is not in `config/webhooks.json`, and set `enabled` to true:
 
 | Key | What it is |
 | --- | --- |

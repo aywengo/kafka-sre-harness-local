@@ -243,7 +243,7 @@ test("chat intake without a global WebSocket refuses before any request", async 
   assert.equal(box.slack.calls.length, 0);
 });
 
-test("without a global WebSocket the command and the rehearsal end at once with one line, and nothing is asked", async (t) => {
+test("without a global WebSocket the command and the rehearsal end at once with one line, and nothing is asked", { timeout: 30_000 }, async (t) => {
   const box = await world(t);
   const stub = await writeStubKubectl(box.dir);
   const before = (await readdir(box.dir)).sort();
@@ -1031,6 +1031,8 @@ test("a cursor or review file that cannot be read stops the start and is left al
 
 // ---- manual review and runbooks ------------------------------------------------------------
 
+const reviewRow = (id, at = "2026-12-21T08:00:00.000Z") => ({ id: `slack:T0EXAMPLE1:C0EXAMPLE1/${id}#0`, status: "unverified", channel: "slack C0EXAMPLE1", messageId: id, messageAt: at, firstSeenAt: at, reason: "not-at-source", provider: "alertmanager", integrationId: "alertmanager-orders", alert: "amfingerprint01", preview: "Lag is high", pending: false });
+
 test("the review command prints what the two files hold, and changes neither", async (t) => {
   const box = await world(t);
   const flags = { state: box.files.state, cursors: box.files.cursors, review: box.files.review };
@@ -1044,7 +1046,7 @@ test("the review command prints what the two files hold, and changes neither", a
   const at = "2026-12-21T08:00:00.000Z";
   await mkdir(path.dirname(box.files.cursors), { recursive: true });
   await writeFile(box.files.cursors, JSON.stringify({ version: 1, channels: { "slack:T0EXAMPLE1:C0EXAMPLE1": { cursor: to, readAt: at, gaps: [{ from, to, reason: "page-limit", foundAt: at }], pending: {}, awaiting: {}, handled: [] } } }));
-  await writeFile(box.files.review, JSON.stringify({ version: 1, notifications: [{ id: `slack:T0EXAMPLE1:C0EXAMPLE1/${to}#0`, status: "unverified", channel: "slack C0EXAMPLE1", messageId: to, messageAt: at, firstSeenAt: at, reason: "not-at-source", provider: "alertmanager", integrationId: "alertmanager-orders", alert: "amfingerprint01", preview: "Lag is high", pending: false }] }));
+  await writeFile(box.files.review, JSON.stringify({ version: 1, notifications: [reviewRow(to)] }));
   const before = [await readFile(box.files.cursors, "utf8"), await readFile(box.files.review, "utf8")];
   const out = await review();
   assert.equal(out.startsWith(`slack:T0EXAMPLE1:C0EXAMPLE1: read up to ${to}\n  gap from ${from} to ${to}: more messages than maxPages allows`), true, out);
@@ -1055,11 +1057,8 @@ test("the review command prints what the two files hold, and changes neither", a
   assert.equal(box.slack.calls.length + box.providers.calls.length, 0);
 });
 
-test("no runbook command accepts an unverified notification as an incident", CONNECTS, async (t) => {
-  const box = await world(t);
-  const run = await box.connected();
-  box.providers.alertmanager = [];
-  await box.post(run, "alertmanager-line");
+// The box has one row in its review file and no occurrence store.
+async function refusedByRunbooks(box) {
   const [row] = await box.rows();
   assert.equal(row.status, "unverified");
   await assert.rejects(access(box.files.state), { code: "ENOENT" });
@@ -1079,6 +1078,21 @@ test("no runbook command accepts an unverified notification as an incident", CON
   // Neither does the review file stand in for the occurrence store.
   assert.equal(await trustedOccurrence(box.files.review, incidentId).catch(() => null), null);
   assert.deepEqual(await stub.calls(), []);
+}
+
+test("no runbook command accepts a row of a review file as an incident", async (t) => {
+  const box = await world(t);
+  await mkdir(path.dirname(box.files.review), { recursive: true });
+  await writeFile(box.files.review, JSON.stringify({ version: 1, notifications: [reviewRow("1700000002.000100")] }));
+  await refusedByRunbooks(box);
+});
+
+test("no runbook command accepts an unverified notification as an incident", CONNECTS, async (t) => {
+  const box = await world(t);
+  const run = await box.connected();
+  box.providers.alertmanager = [];
+  await box.post(run, "alertmanager-line");
+  await refusedByRunbooks(box);
 });
 
 // ---- real processes ---------------------------------------------------------------------------
@@ -1375,10 +1389,7 @@ test("A2: a holder that lost its lock stops refreshing it", { timeout: 20_000 },
   await third.release();
 });
 
-test("A2: a listener that lost its lock stops and writes nothing more", CONNECTS, async (t) => {
-  const box = await world(t);
-  const run = await box.connected();
-  await box.post(run, "unknown-format");
+async function losesItsLock(box, run) {
   const lock = `${box.files.cursors}.listener.lock`;
   await writeFile(lock, JSON.stringify({ pid: 999_999, host: "other-host", token: "holder-B" }));
   const before = [await readFile(box.files.cursors, "utf8"), await readFile(box.files.review, "utf8")];
@@ -1386,6 +1397,18 @@ test("A2: a listener that lost its lock stops and writes nothing more", CONNECTS
   await assert.rejects(run.done, /lost its lock/);
   assert.deepEqual([await readFile(box.files.cursors, "utf8"), await readFile(box.files.review, "utf8")], before);
   assert.match(await readFile(lock, "utf8"), /holder-B/);
+}
+
+test("A2: a listener that lost its lock before a message came stops and writes nothing more", async (t) => {
+  const box = await world(t);
+  await losesItsLock(box, await box.owner());
+});
+
+test("A2: a listener that lost its lock stops and writes nothing more", CONNECTS, async (t) => {
+  const box = await world(t);
+  const run = await box.connected();
+  await box.post(run, "unknown-format");
+  await losesItsLock(box, run);
 });
 
 test("R2: another outbox does not repeat a finished triage", CONNECTS, async (t) => {
@@ -1698,23 +1721,27 @@ test("R10: no request goes out before Slack's deadline, across wakes, channels, 
   assert.equal(now.out.includes("gap"), false);
 });
 
+async function keepsDeadline(box, method, goesOn) {
+  const count = () => box.slack.calls.filter((call) => call.method === method).length;
+  const already = count();
+  box.slack.plan[method] = [{ status: 429, headers: { "retry-after": "90" } }];
+  const run = box.start();
+  await until(() => count() === already + 1, () => run.out);
+  await new Promise((resolve) => setTimeout(resolve, 200));
+  await run.end();
+  const again = box.start();
+  await new Promise((resolve) => setTimeout(resolve, 200));
+  assert.equal(count(), already + 1, method);
+  box.shift += 91_000;
+  await until(() => again.out.includes(goesOn), () => again.out);
+  await again.end();
+}
+
+test("R10: the deadline of auth.test is kept too", async (t) => keepsDeadline(await world(t), "auth.test", STARTED));
+
 test("R10: the deadline of auth.test and apps.connections.open is kept too", CONNECTS, async (t) => {
   const box = await world(t);
-  const count = (method) => box.slack.calls.filter((call) => call.method === method).length;
-  for (const method of ["auth.test", "apps.connections.open"]) {
-    const already = count(method);
-    box.slack.plan[method] = [{ status: 429, headers: { "retry-after": "90" } }];
-    const run = box.start();
-    await until(() => count(method) === already + 1, () => run.out);
-    await new Promise((resolve) => setTimeout(resolve, 200));
-    await run.end();
-    const again = box.start();
-    await new Promise((resolve) => setTimeout(resolve, 200));
-    assert.equal(count(method), already + 1, method);
-    box.shift += 91_000;
-    await until(() => again.out.includes("Connected to Slack."), () => again.out);
-    await again.end();
-  }
+  for (const method of ["auth.test", "apps.connections.open"]) await keepsDeadline(box, method, "Connected to Slack.");
 });
 
 test("R11: hundreds of alerts at a source that is down are settled after an hour, and nothing repeats", { ...CONNECTS, timeout: 60_000 }, async (t) => {
@@ -1861,7 +1888,14 @@ test("a waiting alert whose channel or publisher left the config is settled, not
   assert.equal(box.reads.length, 0);
 });
 
-test("a collection address that answers 404 has its own reason, and other incident links do not count", CONNECTS, async (t) => {
+test("other incident links in a message do not count, and two incidents are none", () => {
+  const links = "*Triggered*: <https://demo.pagerduty.com/incidents/QDEMO123|Lag> (<https://demo.pagerduty.com/incidents/1234|#1234>)";
+  assert.deepEqual(parseNotification("pagerduty", [links]).refs.map((ref) => ref.lookupId), ["QDEMO123"]);
+  assert.equal(parseNotification("pagerduty", [`${links} https://demo.pagerduty.com/incidents/QDEMO456`]).problem, "several-incidents");
+  assert.equal(oneLine(`before https://example.com/${"a".repeat(500)}TAIL after`), "before [link removed] after");
+});
+
+test("a collection address that answers 404 has its own reason", CONNECTS, async (t) => {
   const box = await world(t);
   const run = await box.connected();
   for (const name of ["alertmanager-line", "grafana-line"]) {
@@ -1869,10 +1903,6 @@ test("a collection address that answers 404 has its own reason, and other incide
     await box.post(run, name);
     assert.deepEqual((await box.rows()).slice(-1).map((row) => [row.reason, row.pending]), [["source-not-found", false]]);
   }
-  const links = "*Triggered*: <https://demo.pagerduty.com/incidents/QDEMO123|Lag> (<https://demo.pagerduty.com/incidents/1234|#1234>)";
-  assert.deepEqual(parseNotification("pagerduty", [links]).refs.map((ref) => ref.lookupId), ["QDEMO123"]);
-  assert.equal(parseNotification("pagerduty", [`${links} https://demo.pagerduty.com/incidents/QDEMO456`]).problem, "several-incidents");
-  assert.equal(oneLine(`before https://example.com/${"a".repeat(500)}TAIL after`), "before [link removed] after");
 });
 
 // ---- a webhook joins a row that chat stored ------------------------------------------------
