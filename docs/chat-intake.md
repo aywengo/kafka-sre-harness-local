@@ -69,9 +69,15 @@ A line has to match exactly, with nothing before or after it. A line that does n
 
 ### 3. The config
 
+Intake reads three config files, and all three have to be there before the first start. Copy the examples. Leave out the copy of a file that you have already, because `cp` replaces it:
+
 ```bash
 cp config/chat-intake.example.json config/chat-intake.json
+cp config/webhooks.example.json config/webhooks.json
+cp config/clusters.example.json config/clusters.json
 ```
+
+The examples hold invented names. Put your own integrations and rules into `config/webhooks.json`, as described under [Webhooks](webhooks.md#turn-it-on), and your own clusters into `config/clusters.json`, as described under [Point at a cluster](how-to.md#point-at-a-cluster). The `cluster` of a rule is the `name` of an environment in `config/clusters.json`. Its `namespace` is the namespace of that environment, or of one of its Kafka Connect clusters.
 
 The integrations and the rules that map an alert to a cluster come from `config/webhooks.json`, so one alert is one occurrence whichever way it arrives. The receiver does not have to run, and its `enabled` can stay false. If you use an integration for chat only, give it `"webhook": false`. It then needs no `secretEnv`, and the receiver has no route for it:
 
@@ -92,6 +98,7 @@ In `config/chat-intake.json`:
 
 | Key | What it is |
 | --- | --- |
+| `enabled` | `true` turns intake on. The example has `false` |
 | `sources[].integration` | An integration id from `config/webhooks.json` |
 | `sources[].baseUrl` | Where that provider's API is. `https`, or `http` on this machine |
 | `sources[].tokenEnv` | The variable that holds a read-only credential. Optional for Alertmanager |
@@ -111,7 +118,7 @@ Give each source the least it needs:
 
 ### 4. Run it
 
-It needs Node 22 or later, for the built-in WebSocket. On an older Node it says so and connects to nothing.
+It needs Node 22 or later, for the built-in WebSocket. On an older Node it says so and connects to nothing. The three files of step 3 have to be there.
 
 ```bash
 export SLACK_INTAKE_APP_TOKEN='replace-me'
@@ -293,7 +300,7 @@ A running listener stops with an error when Slack refuses its token.
 
 ## Rehearse it
 
-This runs the real command against a local Slack and local provider APIs, with a stub `kubectl`:
+This runs the real command against a local Slack and local provider APIs, with a stub `kubectl`. It needs Node 22 as well, and none of the config files:
 
 ```bash
 node tests/fake-chat.mjs

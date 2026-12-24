@@ -15,6 +15,9 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
+// The listener connects with the WebSocket of the runtime. Node 20 has none, so what
+// needs a connection is skipped there, with this reason. False where there is one.
+export const NO_WEBSOCKET = typeof globalThis.WebSocket === "function" ? false : "needs the WebSocket built into Node 22";
 export const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 export const WORKSPACE = "T0EXAMPLE1";
 export const CHANNEL = "C0EXAMPLE1";
@@ -290,6 +293,11 @@ export async function until(check, label, timeoutMs = 20_000) {
 }
 
 async function rehearse() {
+  if (NO_WEBSOCKET) {
+    process.stderr.write("The rehearsal needs Node 22 or later, for the built-in WebSocket.\n");
+    process.exitCode = 1;
+    return;
+  }
   const dir = await mkdtemp(path.join(tmpdir(), "kafka-sre-chat-rehearsal-"));
   const slack = await startFakeSlack();
   const providers = await startFakeProviders();
