@@ -118,7 +118,7 @@ Give each source the least it needs:
 
 ### 4. Run it
 
-It needs Node 22 or later, for the built-in WebSocket. On an older Node it says so and connects to nothing. The three files of step 3 have to be there.
+It needs a Node with a built-in WebSocket, which Node 22 and later have by default. Without one it says so and connects to nothing. The three files of step 3 have to be there.
 
 ```bash
 export SLACK_INTAKE_APP_TOKEN='replace-me'
@@ -300,7 +300,7 @@ A running listener stops with an error when Slack refuses its token.
 
 ## Rehearse it
 
-This runs the real command against a local Slack and local provider APIs, with a stub `kubectl`. It needs Node 22 as well, and none of the config files:
+This runs the real command against a local Slack and local provider APIs, with a stub `kubectl`. It needs a built-in WebSocket as well, which Node 22 and later have by default, and none of the config files:
 
 ```bash
 node tests/fake-chat.mjs

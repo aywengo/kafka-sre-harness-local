@@ -91,10 +91,11 @@ const KEY_LINE = new RegExp(`(?:^|[{,])\\s*["']?(?:${MODES})["']?\\s*:\\s*(?!fal
 // The lines that are let through, by file and exact text. An entry that no longer exists fails.
 // Those of verifier.test.mjs use such a key as data. The one of chat-intake.test.mjs is the one
 // real skip: it applies only where the runtime has no built-in WebSocket, as on Node 20, and never
-// in CI, which runs Node 22. "the one real skip stays guarded" below keeps what protects it.
+// in CI, which runs Node 22. This list does not say how often or where a line stands: for the real
+// skip, realSkipProblems below does.
 const [SKIP_KEY, , ONLY_KEY] = MODES.split("|");
 const KEY_ALLOW = [
-  ["chat-intake.test.mjs", `const CONNECTS = { ${SKIP_KEY}: NO_WEBSOCKET };`],
+  ["chat-intake.test.mjs", `const CONNECTS = Object.freeze({ ${SKIP_KEY}: NO_WEBSOCKET });`],
   ["verifier.test.mjs", `${ONLY_KEY}: "check_manifest",`],
   ["verifier.test.mjs", `${ONLY_KEY}: "check_config",`],
   ["verifier.test.mjs", `const script = { kind: "verdict", ${ONLY_KEY}: "check_config", verdict: "repair", violations: EXCEEDS.violations };`],
@@ -157,19 +158,108 @@ test("the skip guard sees every way a test is switched off, and leaves a fixture
   assert.notDeepEqual(guardHits(fixture, "b.test.mjs", [["a.test.mjs", fixture]]), []);
 });
 
-test("the one real skip stays guarded by a test that always runs, and lets no other skip through", async () => {
+// The test of tests/chat-intake.test.mjs that always runs: it has no option, and its comparison
+// fails where a runtime with a WebSocket would skip.
+const NEVER_SKIPPED = [
+  'test("no test is skipped where the runtime has a WebSocket", () => {',
+  `  assert.equal(CONNECTS.${SKIP_KEY} !== false, !("WebSocket" in globalThis));`,
+  "});",
+  "",
+].join("\n");
+// One import statement with names, from Node or from a file of this repository. No quote, comment
+// or semicolon fits into the names, so nothing but the import can be in the match.
+const IMPORT = /^import ([\w$*{},\s]+?) from "((?:node:|\.\.?\/)[\w./-]+)";\n/;
+// A blank line or a whole-line comment. The dot stops at every line end that JavaScript knows.
+const NOTHING = /^(?:\/\/.*)?\n/;
+
+// What is wrong with the one real skip in this text of tests/chat-intake.test.mjs. The line that is
+// let through may stand there once, as the first statement after the imports, with the imported
+// NO_WEBSOCKET, and the test that always runs is the next statement. Anything else that comes
+// before one of the two is refused, so neither can be in a block, a comment or a string.
+function realSkipProblems(body) {
+  const line = KEY_ALLOW[0][1];
+  const problems = [];
+  const count = body.split("\n").filter((text) => text.trim() === line).length;
+  if (count !== 1) problems.push(`the line stands there ${count} times`);
+
+  let rest = body;
+  const imports = [];
+  const pass = (pattern) => {
+    const found = pattern.exec(rest);
+    if (found) rest = rest.slice(found[0].length);
+    return found;
+  };
+  for (let found = true; found;) {
+    found = pass(IMPORT);
+    if (found) imports.push({ names: found[1], from: found[2] });
+    else found = pass(NOTHING);
+  }
+  const has = (name, from) => imports.some((entry) => entry.from === from && entry.names === name);
+  const named = imports.filter(({ from }) => from === "./fake-chat.mjs")
+    .flatMap(({ names }) => (/^\{([^{}]*)\}$/.exec(names)?.[1] ?? "").split(",").map((name) => name.trim()));
+  const all = imports.map(({ names }) => names).join(",");
+  if (!named.includes("NO_WEBSOCKET") || all.match(/\bNO_WEBSOCKET\b/g).length !== 1) problems.push("NO_WEBSOCKET is not the one of fake-chat.mjs");
+  if (/\bObject\b/.test(all)) problems.push("Object is imported");
+  if (!has("test", "node:test") || !has("assert", "node:assert/strict")) problems.push("test or assert is not the one of Node");
+
+  if (!rest.startsWith(`${line}\n`)) return [...problems, "the line is not the first statement after the imports"];
+  rest = rest.slice(line.length + 1);
+  while (pass(NOTHING));
+  if (!rest.startsWith(NEVER_SKIPPED)) problems.push("the test that always runs is not the next statement");
+  return problems;
+}
+
+test("the one real skip stands once, first after the imports, with the test that always runs behind it", async () => {
   const body = await read("tests/chat-intake.test.mjs");
-  // Without the option, and with the comparison that fails where a WebSocket is there.
-  const guard = [
-    'test("no test is skipped where the runtime has a WebSocket", () => {',
-    `  assert.equal(CONNECTS.${SKIP_KEY} !== false, !("WebSocket" in globalThis));`,
-    "});",
-  ].join("\n");
-  assert.equal(body.split(`\n${guard}\n`).length, 2, "the test in tests/chat-intake.test.mjs that fails when a runtime with a WebSocket would skip");
+  assert.deepEqual(realSkipProblems(body), []);
   const [name, line] = KEY_ALLOW[0];
   assert.deepEqual(guardHits(line, name, KEY_ALLOW), []);
   assert.notDeepEqual(guardHits(line, "chat-exit.test.mjs", KEY_ALLOW), []);
   assert.notDeepEqual(guardHits(`${line}\nconst OTHER = { ${SKIP_KEY}: NO_WEBSOCKET };`, name, KEY_ALLOW), []);
+});
+
+test("a second skip in tests/chat-intake.test.mjs, or one that is not the real one, is refused", async () => {
+  const body = await read("tests/chat-intake.test.mjs");
+  const [name, line] = KEY_ALLOW[0];
+  const twice = "the line stands there 2 times";
+  const gone = "the line stands there 0 times";
+  const place = "the line is not the first statement after the imports";
+  const binding = "NO_WEBSOCKET is not the one of fake-chat.mjs";
+  const always = "the test that always runs is not the next statement";
+  const change = (from, to) => {
+    assert.equal(body.split(from).length, 2, `once in the file: ${from}`);
+    return body.replace(from, () => to);
+  };
+  const block = `{\n  const NO_WEBSOCKET = true;\n  ${line}\n  test("x", CONNECTS, () => {});\n}\n`;
+  const never = `const CONNECTS = Object.freeze({ ${SKIP_KEY}: false });`;
+  const loose = `const CONNECTS = { ${SKIP_KEY}: NO_WEBSOCKET };`;
+  const first = "import assert from";
+  for (const [what, text, problems] of [
+    ["a second time, in a block with its own NO_WEBSOCKET", `${body}${block}`, [twice]],
+    ["once, in a block, with an object that skips nothing at the top", `${change(line, never)}${block}`, [place]],
+    ["without Object.freeze", change(line, loose), [gone, place]],
+    ["in a comment", change(line, `/*\n${line}\n*/\n${never}`), [place]],
+    ["in a string", change(line, `const TEXT = \`\n${line}\n\`;\n${never}`), [place]],
+    ["after another statement", change(line, `delete globalThis.WebSocket;\n${line}`), [place]],
+    ["after a statement that a comment hides behind another line end", change(line, `// x\u2028delete globalThis.WebSocket;\n${line}`), [place]],
+    ["after a module that is written in its address", change(first, `import x from "data:text/javascript,delete globalThis.WebSocket";\n${first}`), [binding, "test or assert is not the one of Node", place]],
+    ["with another export as NO_WEBSOCKET", change(" NO_WEBSOCKET,", " ENV as NO_WEBSOCKET,"), [binding]],
+    ["with NO_WEBSOCKET of another file", change(" NO_WEBSOCKET,", "").replace(first, () => `import { NO_WEBSOCKET } from "./other.mjs";\n${first}`), [binding]],
+    ["with another Object", change(first, `import Object from "./other.mjs";\n${first}`), ["Object is imported"]],
+    ["with another test", change('import test from "node:test";', 'import test from "./other.mjs";'), ["test or assert is not the one of Node"]],
+    ["the test that always runs is missing", change(NEVER_SKIPPED, ""), [always]],
+    ["the test that always runs has the option", change(NEVER_SKIPPED, NEVER_SKIPPED.replace(", () =>", ", CONNECTS, () =>")), [always]],
+    ["the test that always runs has lost its comparison", change(NEVER_SKIPPED, NEVER_SKIPPED.replace(/  assert.*\n/, "")), [always]],
+    ["the test that always runs is in a comment", change(NEVER_SKIPPED, `/*\n${NEVER_SKIPPED}*/\n`), [always]],
+    ["the test that always runs is in a function that is not called", change(NEVER_SKIPPED, `function never() {\n${NEVER_SKIPPED}}\n`), [always]],
+  ]) {
+    assert.notEqual(text, body, what);
+    assert.deepEqual(realSkipProblems(text), problems, what);
+  }
+  // The first two are what the list of lines alone would let through.
+  assert.deepEqual(guardHits(`${body}${block}`, name, KEY_ALLOW), []);
+  assert.deepEqual(guardHits(`${change(line, never)}${block}`, name, KEY_ALLOW), []);
+  assert.notDeepEqual(guardHits(change(line, loose), name, KEY_ALLOW), []);
 });
 
 test("the CI test step is exactly node --test tests/, with nothing that filters, skips or hides it", async () => {

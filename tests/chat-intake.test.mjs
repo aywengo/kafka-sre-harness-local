@@ -31,8 +31,22 @@ import { REVIEW_EXAMPLES } from "./fixtures/scrub/random-text.mjs";
 import { startFixture } from "./verifier-fixture.mjs";
 
 // The options of every test in which the listener has to connect. The other ones run on
-// Node 20 as well.
-const CONNECTS = { skip: NO_WEBSOCKET };
+// Node 20 as well. tests/ci.test.mjs lets this line through only here, as the first statement
+// after the imports, with the test below right after it.
+const CONNECTS = Object.freeze({ skip: NO_WEBSOCKET });
+
+// This one is never skipped. A mistake in the condition would otherwise leave out most of
+// this file and still be green.
+test("no test is skipped where the runtime has a WebSocket", () => {
+  assert.equal(CONNECTS.skip !== false, !("WebSocket" in globalThis));
+});
+
+test("the options of the tests that connect cannot be changed", () => {
+  const before = CONNECTS.skip;
+  assert.throws(() => { CONNECTS.skip = "changed"; }, TypeError);
+  assert.equal(CONNECTS.skip, before);
+});
+
 // What a listener has printed once it owns its files and goes on. Without a WebSocket it
 // gets as far as the first cursor, and the connection fails after that.
 const STARTED = NO_WEBSOCKET ? "first start" : "Connected to Slack.";
@@ -257,12 +271,6 @@ test("without a global WebSocket the command and the rehearsal end at once with 
     execFile(process.execPath, [path.join(root, "tests", "fake-chat.mjs")], { env: { ...process.env, ...WITHOUT_WEBSOCKET }, timeout: 15_000 }, (error, stdout, stderr) => resolve([error?.code, stdout, stderr]));
   });
   assert.deepEqual(rehearsal, [1, "", "The rehearsal needs Node 22 or later, for the built-in WebSocket.\n"]);
-});
-
-// This one is never skipped. A mistake in the condition would otherwise leave out most of
-// this file and still be green.
-test("no test is skipped where the runtime has a WebSocket", () => {
-  assert.equal(CONNECTS.skip !== false, !("WebSocket" in globalThis));
 });
 
 test("chat intake credentials: own variables only, never SLACK_TOKEN, a delivery variable or a signing secret", async () => {
