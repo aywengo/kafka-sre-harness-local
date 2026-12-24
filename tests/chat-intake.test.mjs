@@ -4301,9 +4301,15 @@ test("round 10: the listener stops at the last good file when the id that it has
   const run = box.start({}, { ...ENV, GRAFANA_READ_TOKEN: digits });
   await until(() => run.out.includes("Connected to Slack."), () => run.out);
   const { cursor } = await channelRow(box);
+  const line = await fixture("alertmanager-line");
   box.slack.pageSize = 1;
   box.shift = (later + 5_000) * 1000 - Date.now();
-  for (const ago of [2, 1]) box.slack.post({ ...await fixture("alertmanager-line"), ts: `${later + 5_000 - ago}.000100` });
+  // A read that began before the clock moved would rightly store a gap with an id of the old
+  // time. Each read asks for one page, so the second request from here is of a later read.
+  let asked = 0;
+  box.onHistory = () => { asked += 1; };
+  await until(() => asked >= 2, () => run.out);
+  for (const ago of [2, 1]) box.slack.post({ ...line, ts: `${later + 5_000 - ago}.000100` });
   await assert.rejects(Promise.race([run.done, sleepFor(10_000)]), /^Error: Chat intake stopped\. It would have to write the value of GRAFANA_READ_TOKEN into the cursor file as part of an id, a key or a time\. The file is as it was last written\. Give GRAFANA_READ_TOKEN another value and start again\.$/);
   const kept = await channelRow(box);
   assert.deepEqual([kept.cursor, kept.gaps], [cursor, []]);
