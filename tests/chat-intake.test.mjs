@@ -129,6 +129,11 @@ async function world(t, change = {}) {
         // A start that is refused is refused before this is used.
         ...(NO_WEBSOCKET ? { WebSocketImpl: NoSocket } : {}),
         listenerWaitMs: 200,
+        // A test can hold a history request here, before it goes out.
+        fetchImpl: async (url, request) => {
+          if (new URL(url).pathname.endsWith("/conversations.history")) await box.onHistory?.();
+          return fetch(url, request);
+        },
         execImpl: async (command, args) => {
           box.reads.push([command, ...args]);
           await box.onRead?.();
@@ -1399,12 +1404,28 @@ test("A2: a holder that lost its lock stops refreshing it", { timeout: 20_000 },
 
 async function losesItsLock(box, run) {
   const lock = `${box.files.cursors}.listener.lock`;
-  await writeFile(lock, JSON.stringify({ pid: 999_999, host: "other-host", token: "holder-B" }));
-  // The listener checks the lock before each write of its files. A write of the cursor file
-  // that passed the check just before the line above may still finish, so wait for that one.
-  await new Promise((resolve) => setTimeout(resolve, 250));
-  const before = [await readFile(box.files.cursors, "utf8"), await readFile(box.files.review, "utf8")];
-  box.slack.post(await fixture("wrong-publisher"));
+  const message = await fixture("wrong-publisher");
+  // No write of the listener may be on its way when the lock goes. The socket writes the id
+  // of an announced message and acknowledges it after that. The reader waits for each of its
+  // own writes before it asks for the history, so it has none while that request is held.
+  await until(() => box.slack.acks.length === box.slack.messages.length, () => run.out);
+  let goOn;
+  const held = new Promise((resolve) => { goOn = resolve; });
+  let before;
+  try {
+    let stands = false;
+    box.onHistory = () => {
+      stands = true;
+      return held;
+    };
+    await until(() => stands, () => run.out);
+    await writeFile(lock, JSON.stringify({ pid: 999_999, host: "other-host", token: "holder-B" }));
+    before = [await readFile(box.files.cursors, "utf8"), await readFile(box.files.review, "utf8")];
+    box.slack.post(message);
+  } finally {
+    // Also after a failure, or the listener could not end.
+    goOn();
+  }
   await assert.rejects(run.done, /lost its lock/);
   assert.deepEqual([await readFile(box.files.cursors, "utf8"), await readFile(box.files.review, "utf8")], before);
   assert.match(await readFile(lock, "utf8"), /holder-B/);
