@@ -73,7 +73,7 @@ export function chatExit(secrets = []) {
   // The text of a report, which names the integration. neutral is the same text, written
   // with another word in the place of the id. An id is no text, so the forms are looked
   // for in that one, and the configured values in both.
-  const claim = (text, neutral) => (holds(neutral) || guard.knows(text) ? withheld(text) : text);
+  const claim = (text, neutral) => (holds(neutral) || guard.knows(text) || guard.knows(plainText(text)) ? withheld(text) : text);
 
   const mapped = (value, change) => {
     if (typeof value === "string") return change(value);

@@ -4300,6 +4300,22 @@ test("round 11: a text from outside that copies the integration sentence is with
   }
 });
 
+test("round 11: a configured value that goes from a claim into the sentence of the harness is withheld with the whole text", async (t) => {
+  // The second one is only there after the wide letters were read as ordinary ones, and it
+  // goes on into the integration id.
+  for (const [value, summary] of [["tail end. Provider: aler", "Lag tail end"], ["tail end. Provider: alertmanager. Integration: alertmanager-ord", "Lag tail \uff45\uff4e\uff44"]]) {
+    const box = await world(t);
+    const run = box.start({}, { ...ENV, LOCAL_LLM_API_KEY: value });
+    await until(() => run.out.includes("Connected to Slack."), () => run.out);
+    await postAlerts(box, run, "alertmanager", [{ annotations: { summary } }]);
+    await run.end();
+    const markdown = await markdownOf(box);
+    assert.equal(markdown.includes("## What was reported\n\nText withheld because it may contain a credential.\n"), true, markdown);
+    assert.equal(markdown.includes("- Kafka demo version 4.0.0"), true, markdown);
+    for (const text of await everything(box)) assert.equal(text.includes(value) || text.includes(summary), false, text.slice(0, 500));
+  }
+});
+
 test("round 11: two announced messages whose writes overlap are each acknowledged after their id is on disk, and triaged once or a gap after a stop", async (t) => {
   for (const kept of [true, false]) {
     const box = await world(t);
