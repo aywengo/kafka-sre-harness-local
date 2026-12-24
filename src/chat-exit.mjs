@@ -15,8 +15,8 @@ const SENTENCES = new Set([WITHHELD, CLUSTER_WITHHELD, KUBECTL_WITHHELD, LINE_WI
 // A time of this machine's clock, or a message id, which is one of Slack's. Digits of a
 // credential can stand in one by chance. A message id is checked when it comes in.
 const CLOCK = /^(?:\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z|\d{10}\.\d{6})$/;
-// The names of the fields in the cursor file and the review file. They are its format, and
-// say nothing about a value. Every other name there is a key.
+// The names of the fields in the cursor file and the review file. Every other name
+// there is a key.
 export const FIELDS = new Set(("version channels limits notifications cursor readAt gaps pending awaiting handled from to reason foundAt "
   + "messageId messageAt index integrationId provider origin botId appId preview lookupId occurrenceId startsAt hint firstSeenAt nextAt deadline id status channel alert").split(" "));
 // The files are written often and hold the same strings each time.

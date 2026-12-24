@@ -3967,9 +3967,9 @@ test("round 10: a credential that is configured later and stands in a stored id 
 test("round 10: a credential in a key or in a fixed part of one refuses the start before a request, also across the signs in it", async (t) => {
   const box = await stopped(t);
   const refused = /^(?:The Slack workspace id|A channel id|A key that is built from (?:the Slack ids|an integration id)|A fixed part|An integration id).* contains the value of LOCAL_LLM_API_KEY, and chat intake would write or print it\. Change one of them\.$/;
-  for (const value of ["T0EXAMPLE1:C0EXAMPLE1", ":C0", "slack:", "slack:T0", "C0EXAMPLE1/", "#0", "#", "source:", "source:alert", "auth.test", "T0EXAMPLE1:conv", "publisher-changed"]) await isRefused(box, { LOCAL_LLM_API_KEY: value }, [], refused);
+  for (const value of ["T0EXAMPLE1:C0EXAMPLE1", ":C0", "slack:", "slack:T0", "C0EXAMPLE1/", "#0", "#", "source:", "source:alert", "auth.test", "T0EXAMPLE1:conv", "publisher-changed", "handled", "messageAt", "awaiting", "gaps", "true"]) await isRefused(box, { LOCAL_LLM_API_KEY: value }, [], refused);
   // These stand in the words of the message as well, so it says less and still names the variable.
-  for (const value of ["lac", "slack", "s"]) await isRefused(box, { LOCAL_LLM_API_KEY: value }, value === "s" ? [] : [value], /LOCAL_LLM_API_KEY/);
+  for (const value of ["lac", "slack", "cursor", "s"]) await isRefused(box, { LOCAL_LLM_API_KEY: value }, value === "s" ? [] : [value], /LOCAL_LLM_API_KEY/);
   for (const [one, other] of [["slack", "T0EXAMPLE1:C0EXAMPLE1"], ["T0EXAMPLE1:C0EXAMPLE1", "slack"], ["lac", "T0EXAMPLE1:C0EXAMPLE1"]]) {
     await isRefused(box, { LOCAL_LLM_API_KEY: one, JIRA_API_TOKEN: other }, ["T0EXAMPLE1:C0EXAMPLE1"], /LOCAL_LLM_API_KEY|JIRA_API_TOKEN/);
   }

@@ -241,7 +241,7 @@ function stringsIn(value, out = []) {
   if (typeof value === "string") out.push(value);
   else if (value && typeof value === "object") {
     for (const [key, item] of Object.entries(value)) {
-      if (!Array.isArray(value) && !FIELDS.has(key)) out.push(key);
+      if (!Array.isArray(value)) out.push(key);
       stringsIn(item, out);
     }
   }
@@ -935,7 +935,7 @@ function refuseSensitiveSettings({ files, given, outbox, config, names, env }) {
     // The keys as they are written, with the signs between their parts.
     ...[...keys.map((key) => `${key}/`), ...slack.channels.map((channel) => slackLabel(channel.id)), ...slackLimits(slack.workspaceId)].map((key) => ["A key that is built from the Slack ids in the chat intake config", key]),
     ...integrations.map((integration) => ["A key that is built from an integration id in the webhook config", `source:${integration.id}`]),
-    ...["#0", WITHHELD, "unverified", "firing", "resolved", ...integrations.map((integration) => integration.provider), ...Object.keys(REASONS), ...Object.keys(GAP_REASONS)].map((word) => ["A fixed part of what chat intake writes", word]),
+    ...["#0", WITHHELD, ...FIELDS, "true", "false", "unverified", "firing", "resolved", ...integrations.map((integration) => integration.provider), ...Object.keys(REASONS), ...Object.keys(GAP_REASONS)].map((word) => ["A fixed part of what chat intake writes", word]),
   ];
   const guard = credentialGuard(secretsOf(names, env));
   for (const [list, test] of [[texts, guard.holds], [ids, guard.knows]]) {
