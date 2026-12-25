@@ -674,7 +674,7 @@ export async function collectStatus(options = {}) {
 }
 
 // The latest decisions and notes, newest first, for the Knowledge card.
-async function recentKnowledge(memoryPath, scope = "", now = new Date()) {
+export async function recentKnowledge(memoryPath, scope = "", now = new Date()) {
   if (!memoryPath || !(await readable(memoryPath))) return { decisions: [], notes: [] };
   try {
     const paths = memoryPaths(memoryPath);

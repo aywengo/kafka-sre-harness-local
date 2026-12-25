@@ -27,6 +27,7 @@ import {
   findingNoteLabel,
   parseAgentNotes,
   recordNote,
+  recentKnowledge,
   notePacket,
   NOTE_SYSTEM_PROMPT,
   digestPacket,
@@ -39,7 +40,8 @@ import { STATE_BRIEF_SYSTEM_PROMPT } from "../src/state-brief.mjs";
 import { decodePrefill } from "../src/debug.mjs";
 import { readFile as readFileRaw } from "node:fs/promises";
 import { buildBundle } from "../src/bundle.mjs";
-import { outboundNoteText } from "../src/memory.mjs";
+import { outboundNoteText, noteLifecycle } from "../src/memory.mjs";
+import { collectEnvironmentDay, renderEnvironmentDay } from "../src/journal.mjs";
 import { addAgentNote, appendAck, appendDecision, appendFlag, appendNoteEvent, curateFlags, listActiveAcks, listOpenFlags, promoteNote, readNotes } from "../src/memory.mjs";
 import { summarize } from "../src/llm.mjs";
 import { listProfiles, modelRequestOptions, normalizeLlmConfig, readSelection, writeSelection } from "../src/models.mjs";
@@ -869,6 +871,24 @@ test("recordNote validates, tags the environment, scrubs secrets, and refuses wh
     const rendered = renderedNote(saved);
     assert.match(rendered, new RegExp(`- Note, \\d{4}-\\d{2}-\\d{2}, demo: ${resource}: Owned by the data team\\.`));
     assert.equal(rendered.includes("[redacted] by the data team"), false);
+    const read = (await readNotes(paths.memoryPath, NOW)).at(-1);
+    assert.equal(read.labeled, true);
+    assert.equal(outboundNoteText(read), `${resource}: Owned by the data team.`);
+    const knowledge = await recentKnowledge(paths.memoryPath, "demo", NOW);
+    const shown = knowledge.notes.find((row) => row.text.startsWith(`${resource}:`));
+    assert.equal(shown?.text, `${resource}: Owned by the data team.`);
+    const life = noteLifecycle(parseAgentNotes(await readFileRaw(agentFile, "utf8")), [], new Date("2026-11-21T00:00:00.000Z"));
+    const added = life.events.filter((event) => event.kind === "added" && event.text.startsWith(`${resource}:`));
+    assert.equal(added.length, 1);
+    assert.equal(added[0].labeled, true);
+    const facts = await collectEnvironmentDay({
+      environment: "demo", day: "2026-11-20", actions: [],
+      notes: parseAgentNotes(await readFileRaw(agentFile, "utf8")),
+      readFindings: async () => [],
+    });
+    const journal = renderEnvironmentDay(facts);
+    assert.match(journal, new RegExp(`${resource}: Owned by the data team\\.`));
+    assert.equal(journal.includes(`${resource}: [redacted] by the data team`), false);
   }
   // A value that is only a secret once the resource and the text sit together is still hidden.
   await recordNote({ ...base, environment: "demo", resource: "KAFKA_PASSWORD", text: "hunter2" });

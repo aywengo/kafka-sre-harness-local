@@ -198,7 +198,11 @@ export function buildBundle({ environment, group, totalFindings, check, stack, p
   out.push("Connector configuration, container logs and Secrets are not read, and tokens, webhook URLs, credentials and private keys are removed from this text. The harness is read-only: it has not changed anything on this cluster.");
   let rendered = scrubBundle(out.join("\n"));
   for (let index = keptNotes.length - 1; index >= 0; index -= 1) {
-    rendered = rendered.replaceAll(`[[kept-note-${index}]]`, keptNotes[index]);
+    const slot = `[[kept-note-${index}]]`;
+    const at = rendered.indexOf(slot);
+    if (at === -1) continue;
+    // The note is copied as it is. A string replacement would treat $&, $' and $$ as patterns.
+    rendered = `${rendered.slice(0, at)}${keptNotes[index]}${rendered.slice(at + slot.length)}`;
   }
   return rendered;
 }

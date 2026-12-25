@@ -1665,7 +1665,7 @@ export async function readNotes(dir, now = new Date()) {
       if (event.action === "promote") { state = "promoted"; detail = { to: event.to, ref: event.ref ?? "", changedAt: event.at }; }
     }
     if (state === "open" && until && now.getTime() >= dayBounds(until).end.getTime()) state = "expired";
-    return { id, at: note.at, environment: note.environment, text: note.text, until, state, ...detail };
+    return { id, at: note.at, environment: note.environment, text: note.text, until, state, ...(note.labeled ? { labeled: true } : {}), ...detail };
   });
 }
 
@@ -1689,7 +1689,7 @@ export function noteLifecycle(notes, rawEvents, horizon) {
   const openIds = new Set();
   for (const note of notes) {
     const id = noteId(note);
-    const common = { id, environment: note.environment, text: note.text };
+    const common = { id, environment: note.environment, text: note.text, ...(note.labeled ? { labeled: true } : {}) };
     const added = Date.parse(note.at);
     if (!(added < limit)) continue;
     events.push({ ...common, at: note.at, kind: "added", until: note.until });

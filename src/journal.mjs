@@ -185,6 +185,7 @@ function noteLife(notes, noteEvents, day, inScope) {
       .filter((event) => scoped.has(event.id) && Date.parse(event.at) >= start.getTime())
       .map((event) => ({
         at: event.at, kind: event.kind, id: event.id, text: shownNote(event, event.kind === "added" ? 600 : 200),
+        ...(event.labeled ? { labeled: true } : {}),
         ...(event.until !== undefined ? { until: event.until } : {}), ...(event.reason ? { reason: shownReason(event.reason, event) ?? oneLine(scrubText(event.reason), 200) } : {}),
         ...(event.to ? { to: event.to, ref: oneLine(event.ref, 200) } : {}), ...(event.by ? { by: event.by } : {}),
       })),

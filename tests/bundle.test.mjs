@@ -218,6 +218,25 @@ test("recorded decisions and notes go in as background, labelled as such, before
   assert.ok(text.indexOf("## Cause") < text.indexOf("## Recorded context"));
 });
 
+test("a kept note is inserted literally, so a dollar sign is not read as a replacement", () => {
+  const text = buildBundle({
+    environment: ENV,
+    group: GROUP([line("vt02-a", "east-connect-sink")]),
+    totalFindings: 1,
+    check: null,
+    stack: null,
+    context: {
+      notes: [
+        { at: "2026-11-21T09:00:00.000Z", text: "Budget is $& and $' and $$ today." },
+        { at: "2026-11-21T10:00:00.000Z", text: "Second note stays." },
+      ],
+    },
+  });
+  assert.equal(text.includes("[[kept-note-"), false);
+  assert.match(text, /Budget is \$& and \$' and \$\$ today\./);
+  assert.match(text, /Second note stays\./);
+});
+
 test("nothing recorded means no section, a long note is cut, and a note that holds a credential is withheld", () => {
   const plain = buildBundle({ environment: ENV, group: GROUP([line("vt02-a", "east-connect-sink")]), totalFindings: 1, check: null, stack: null });
   assert.equal(plain.includes("Recorded context"), false);
