@@ -1,6 +1,11 @@
 import assert from "node:assert/strict";
+import { execFile } from "node:child_process";
+import { mkdtemp, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import path from "node:path";
 import { readdir, readFile } from "node:fs/promises";
 import test from "node:test";
+import { fileURLToPath } from "node:url";
 
 const read = (file) => readFile(new URL(`../${file}`, import.meta.url), "utf8");
 
@@ -30,7 +35,7 @@ test("the CI workflow runs the drift check and the mapping check, and nothing ma
   assert.match(workflow, /uv run --project \.ontology --locked ksre validate --definitions \.ontology\/definitions --mappings drift\/mappings/);
   assert.match(workflow, /uv run --project \.ontology --locked ksre bundle --root \.ontology/);
   assert.doesNotMatch(workflow, /uvx/);
-  assert.match(workflow, /node --test tests\//);
+  assert.match(workflow, /node --test --test-reporter=spec --test-reporter-destination=stdout --test-reporter=\.\/scripts\/fail-on-skip\.mjs --test-reporter-destination=stderr tests\//);
   assert.doesNotMatch(workflow, /continue-on-error/);
   assert.match(workflow, /pull_request:/);
   assert.match(workflow, /branches: \[main\]/);
@@ -262,12 +267,14 @@ test("a second skip in tests/chat-intake.test.mjs, or one that is not the real o
   assert.notDeepEqual(guardHits(change(line, loose), name, KEY_ALLOW), []);
 });
 
-test("the CI test step is exactly node --test tests/, with nothing that filters, skips or hides it", async () => {
+const TEST_RUN = "        run: node --test --test-reporter=spec --test-reporter-destination=stdout --test-reporter=./scripts/fail-on-skip.mjs --test-reporter-destination=stderr tests/";
+
+test("the CI test step runs every test and fails when one is skipped, with nothing that filters or hides it", async () => {
   const workflow = await read(".github/workflows/ci.yml");
   const lines = workflow.split("\n");
   const at = lines.findIndex((line) => /^\s*- name: Run the tests\s*$/.test(line));
   assert.ok(at >= 0, "the test step is named Run the tests");
-  assert.equal(lines[at + 1], "        run: node --test tests/");
+  assert.equal(lines[at + 1], TEST_RUN);
   assert.equal(lines.filter((line) => /\bnode --test\b/.test(line)).length, 1, "one place runs the tests");
   for (const forbidden of ["--test-name-pattern", "--test-skip-pattern", "--test-only", "--test-shard", "continue-on-error", "paths-ignore", "NODE_OPTIONS"]) {
     assert.equal(workflow.includes(forbidden), false, forbidden);
@@ -283,8 +290,42 @@ test("the CI test step is exactly node --test tests/, with nothing that filters,
   let end = lines.findIndex((line, index) => index > start && /^ {0,2}\S/.test(line));
   if (end === -1) end = lines.length;
   const job = lines.slice(start, end).join("\n");
-  assert.ok(job.includes("node --test tests/"), "the test step is inside the test job");
+  assert.ok(job.includes(TEST_RUN.trim()), "the test step is inside the test job");
   assert.doesNotMatch(job, /^\s*needs:/m, "the test job waits for no other job");
+  assert.deepEqual([...workflow.matchAll(/node-version:\s*"([^"]+)"/g)].map((match) => match[1]), ["22", "22"]);
+});
+
+function runNode(args) {
+  const env = { PATH: process.env.PATH, HOME: process.env.HOME, NO_COLOR: "1" };
+  return new Promise((resolve) => {
+    execFile(process.execPath, args, { env }, (error, stdout, stderr) => {
+      resolve({ code: error?.code ?? 0, stdout: String(stdout), stderr: String(stderr) });
+    });
+  });
+}
+
+test("a test that does not run fails the same command CI uses, and its name is printed", async () => {
+  const mode = ["ski", "p"].join("");
+  const dir = await mkdtemp(path.join(tmpdir(), "ci-skip-"));
+  const leftOut = path.join(dir, "left-out.test.mjs");
+  const kept = path.join(dir, "kept.test.mjs");
+  const broken = path.join(dir, "broken.test.mjs");
+  await writeFile(leftOut, `import test from "node:test";\nimport assert from "node:assert/strict";\ntest("stays", () => assert.equal(1, 1));\ntest("the one left out", { ${mode}: "not now" }, () => assert.equal(1, 2));\n`);
+  await writeFile(kept, `import test from "node:test";\nimport assert from "node:assert/strict";\ntest("stays", () => assert.equal(1, 1));\n`);
+  await writeFile(broken, `import test from "node:test";\nimport assert from "node:assert/strict";\ntest("breaks", () => assert.equal(1, 2));\n`);
+  const reporter = fileURLToPath(new URL("../scripts/fail-on-skip.mjs", import.meta.url));
+  const args = (file) => ["--test", "--test-reporter=spec", "--test-reporter-destination=stdout", `--test-reporter=${reporter}`, "--test-reporter-destination=stderr", file];
+  const skipped = await runNode(args(leftOut));
+  assert.equal(skipped.code, 1);
+  assert.match(skipped.stderr, /the one left out/);
+  assert.doesNotMatch(skipped.stderr, /stays/);
+  const clean = await runNode(args(kept));
+  assert.equal(clean.code, 0);
+  assert.equal(clean.stderr, "");
+  const failed = await runNode(args(broken));
+  assert.equal(failed.code, 1);
+  assert.match(failed.stdout, /breaks/);
+  assert.equal(failed.stderr, "");
 });
 
 test("the ontology pin is the same commit and digest in the CI workflow and in src/ontology-pin.mjs", async () => {
