@@ -75,6 +75,48 @@ const streamOf = (row) => (isFull(row) ? "health" : row.schedule || row.check);
 const safeName = (name) => String(name).replace(/[^A-Za-z0-9._-]/g, "-").replace(/^-+|-+$/g, "") || "unknown";
 const digest = (value) => createHash("sha256").update(JSON.stringify(value)).digest("hex").slice(0, 16);
 
+// Which read a finding line came from. A kind with no part is never closed by
+// a check that lists what it measured.
+const PART_OF_KIND = {
+  Disk: "disk",
+  Pod: "pods",
+  Warning: "events",
+  Kafka: "kafka",
+  KafkaConnect: "connect",
+  KafkaConnector: "connect",
+};
+
+function partOfFinding(line) {
+  const word = String(line).split(/\s+/, 1)[0];
+  return PART_OF_KIND[word] ?? null;
+}
+
+// Fold one check onto the findings still open.
+// A check that did not finish cannot close an earlier finding. A finding it
+// confirmed is kept. A check with no `measured` list still replaces the open
+// set when it succeeded, which is how rows written before that list are read.
+// A check that names what it measured closes only those kinds.
+async function foldCheck(row, previous, readFindings) {
+  const confirmed = row.ref ? await readFindings(row.ref) : null;
+  if (row.ok === false) {
+    if (!confirmed?.length) return { previous, added: [], resolved: [] };
+    const diff = diffFindings(confirmed, previous);
+    return { previous: [...previous, ...diff.added], added: diff.added, resolved: [] };
+  }
+  if (confirmed === null) return { previous, added: [], resolved: [] };
+  const diff = diffFindings(confirmed, previous);
+  if (!Array.isArray(row.measured)) return { previous: confirmed, added: diff.added, resolved: diff.resolved };
+  const measured = new Set(row.measured);
+  const resolved = diff.resolved.filter((line) => {
+    const part = partOfFinding(line);
+    return part !== null && measured.has(part);
+  });
+  const gone = new Set(resolved.map((line) => findingKey(line)));
+  const kept = previous.filter((line) => !gone.has(findingKey(line)));
+  const next = [...new Map([...kept, ...confirmed].map((line) => [findingKey(line), line])).values()];
+  return { previous: next, added: diff.added, resolved };
+}
+
 // A file is kept while its facts and the way they are written are the same. Change what the
 // files look like (a heading, a line's wording) and raise this, so every file is written again
 // the next time it is looked at, rather than keeping the old wording until its facts change.
@@ -105,31 +147,29 @@ export async function collectEnvironmentDay({ environment, day, actions, acks = 
   const unread = [];
   for (const rows of streams.values()) {
     rows.sort((left, right) => Date.parse(left.at) - Date.parse(right.at));
-    const base = rows.filter((row) => Date.parse(row.at) < start.getTime() && row.ok !== false && row.ref).at(-1);
-    let previous = base ? (await readFindings(base.ref)) ?? [] : [];
-    for (const line of previous) baseline.add(findingKey(line));
-    for (const row of rows.filter((entry) => inDay(entry.at))) {
-      total += 1;
-      if (row.ok === false) {
-        unread.push({ at: row.at, summary: oneLine(row.summary, 200) });
-        // The cluster was not read, so this check cannot close an earlier finding.
-        // A finding it did confirm is still recorded. Collectors that did not run
-        // leave the previous lines open.
-        const confirmed = row.ref ? await readFindings(row.ref) : null;
-        if (confirmed?.length) {
-          const diff = diffFindings(confirmed, previous);
-          for (const line of diff.added) raw.push({ at: row.at, kind: "new", line });
-          previous = [...previous, ...diff.added];
-        }
-        continue;
+    // Replay every check before the day, including one that could not finish.
+    // The last successful report alone drops a finding that a later partial
+    // check confirmed, so the next day would open one finding where two were open.
+    let previous = [];
+    let sawToday = false;
+    for (const row of rows) {
+      const atMs = Date.parse(row.at);
+      if (!Number.isFinite(atMs)) continue;
+      if (atMs >= end.getTime()) break;
+      const today = inDay(row.at);
+      if (today && !sawToday) {
+        for (const line of previous) baseline.add(findingKey(line));
+        sawToday = true;
       }
-      const findings = row.ref ? await readFindings(row.ref) : null;
-      if (findings === null) continue;
-      const diff = diffFindings(findings, previous);
-      for (const line of diff.added) raw.push({ at: row.at, kind: "new", line });
-      for (const line of diff.resolved) raw.push({ at: row.at, kind: "resolved", line });
-      previous = findings;
+      const folded = await foldCheck(row, previous, readFindings);
+      previous = folded.previous;
+      if (!today) continue;
+      total += 1;
+      if (row.ok === false) unread.push({ at: row.at, summary: oneLine(row.summary, 200) });
+      for (const line of folded.added) raw.push({ at: row.at, kind: "new", line });
+      for (const line of folded.resolved) raw.push({ at: row.at, kind: "resolved", line });
     }
+    if (!sawToday) for (const line of previous) baseline.add(findingKey(line));
     finals.push(...previous);
   }
 

@@ -7,10 +7,12 @@ import test from "node:test";
 import { fileURLToPath } from "node:url";
 import { createHash } from "node:crypto";
 import { CLUSTER_UNREAD_LINE, INCOMPLETE_READ_LINE } from "../src/findings.mjs";
-import { allPacket, collectEnvironmentDay, collectGlobalDay, environmentPacket, fingerprint, isEmptyDay, JOURNAL_FORMAT, JOURNAL_ALL_PROMPT, JOURNAL_ENVIRONMENT_PROMPT, loadJournalConfig, normalizeJournalConfig, readFindingsFile, renderAllDay, renderEnvironmentDay, writeJournalDay } from "../src/journal.mjs";
+import { readFindingsFile } from "../src/journal.mjs";
+import { allPacket, collectEnvironmentDay, collectGlobalDay, environmentPacket, fingerprint, isEmptyDay, JOURNAL_FORMAT, JOURNAL_ALL_PROMPT, JOURNAL_ENVIRONMENT_PROMPT, loadJournalConfig, normalizeJournalConfig, renderAllDay, renderEnvironmentDay, writeJournalDay } from "../src/journal.mjs";
 import { addAgentNote, appendAck, appendAction, appendDecision, parseAgentNotes, readActionsSince } from "../src/memory.mjs";
 import { FRIENDLY_STYLE } from "../src/style.mjs";
 import { dayBounds, isDay, shiftDay, warsawDay } from "../src/time.mjs";
+import { measuredParts } from "../src/triage.mjs";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const DAY = "2026-11-26";
@@ -168,6 +170,74 @@ test("a check that could not finish still records the findings it confirmed, and
   assert.equal(facts.open.count, 3);
   assert.deepEqual(facts.checks.unread.map((row) => row.at), [at("09:00").toISOString(), at("11:00").toISOString()]);
   assert.equal(facts.newFindings.some((row) => row.line === INCOMPLETE_READ_LINE || row.line === CLUSTER_UNREAD_LINE), false);
+});
+
+test("a check that read the cluster does not close a finding its disk read did not measure", async () => {
+  const disk = "Disk demo-broker-0 (data-0) 12.0% free, 96.0 of 800.0 GiB, below the 20% minimum";
+  const memory = await mkdtemp(path.join(tmpdir(), "kafka-sre-journaldisk-"));
+  const outbox = path.join(memory, "outbox");
+  await mkdir(outbox, { recursive: true });
+  const write = async (name, lines) => {
+    const ref = path.join(outbox, name);
+    const body = lines.length ? lines.map((line) => `- ${line}`).join("\n") : "- No failing condition was present in the collected facts.";
+    await writeFile(ref, `## Findings\n\n${body}\n`, "utf8");
+    return ref;
+  };
+  const collectors = ["harness:collector/kafka", "harness:collector/pods", "harness:collector/events", "harness:collector/connect", "harness:collector/disk"];
+  await appendAction(memory, {
+    kind: "tick", environment: "stg", ok: true, summary: "strimzi-health live findings 2",
+    ref: await write("prior.md", [A, disk]), schedule: "stg-health", check: "health",
+    measured: measuredParts({ collectors, diskReads: { succeeded: 1, failed: 0 } }),
+  }, at("07:00"));
+  // The disk collector is still named, but the read was partial, so it was not measured.
+  // The pod was read and is gone. The disk line stays open.
+  const failed = { collectors, diskReads: { succeeded: 0, failed: 1 } };
+  const partial = { collectors, diskReads: { succeeded: 0, failed: 0, partial: 1 } };
+  assert.deepEqual(measuredParts(failed), ["kafka", "pods", "events", "connect"]);
+  assert.deepEqual(measuredParts(partial), ["kafka", "pods", "events", "connect"]);
+  await appendAction(memory, {
+    kind: "tick", environment: "stg", ok: true, summary: "strimzi-health live findings 0",
+    ref: await write("next.md", []), schedule: "stg-health", check: "health",
+    measured: measuredParts(partial),
+  }, at("09:00"));
+  const facts = await collectEnvironmentDay({
+    environment: "stg", day: DAY, readFindings: readFindingsFile,
+    actions: await readActionsSince(memory, "2026-11-23T00:00:00.000Z"),
+  });
+  assert.deepEqual(facts.newFindings.map((row) => [row.at, row.line]), [[at("07:00").toISOString(), A], [at("07:00").toISOString(), disk]]);
+  assert.deepEqual(facts.resolved.map((row) => row.line), [A]);
+  assert.equal(facts.open.count, 1);
+  assert.deepEqual(facts.open.groups.map((group) => group.kind), ["Disk"]);
+});
+
+test("a finding added by a partial check is still open the next day when nothing was read again", async () => {
+  const disk = "Disk demo-broker-0 (data-0) 12.0% free, 96.0 of 800.0 GiB, below the 20% minimum";
+  const memory = await mkdtemp(path.join(tmpdir(), "kafka-sre-journalcarry-"));
+  const outbox = path.join(memory, "outbox");
+  await mkdir(outbox, { recursive: true });
+  const write = async (name, lines) => {
+    const ref = path.join(outbox, name);
+    await writeFile(ref, `## Findings\n\n${lines.map((line) => `- ${line}`).join("\n")}\n`, "utf8");
+    return ref;
+  };
+  await appendAction(memory, {
+    kind: "tick", environment: "stg", ok: true, summary: "strimzi-health live findings 1",
+    ref: await write("open.md", [A]), schedule: "stg-health", check: "health",
+  }, at("07:00"));
+  await appendAction(memory, {
+    kind: "tick", environment: "stg", ok: false, summary: "strimzi-health unread findings 1",
+    ref: await write("partial.md", [disk, INCOMPLETE_READ_LINE]), schedule: "stg-health", check: "health",
+  }, at("09:00"));
+  const actions = await readActionsSince(memory, "2026-11-23T00:00:00.000Z");
+  const day = await collectEnvironmentDay({ environment: "stg", day: DAY, readFindings: readFindingsFile, actions });
+  assert.equal(day.open.count, 2);
+  assert.deepEqual(day.resolved, []);
+  const next = await collectEnvironmentDay({ environment: "stg", day: "2026-11-27", readFindings: readFindingsFile, actions });
+  assert.equal(next.checks.total, 0);
+  assert.deepEqual(next.newFindings, []);
+  assert.deepEqual(next.resolved, []);
+  assert.equal(next.open.count, 2);
+  assert.deepEqual(next.open.groups.map((group) => group.kind).sort(), ["Disk", "Pod"]);
 });
 
 test("a finding that cleared and came back is two events, and a quiet day is said to be quiet", async () => {

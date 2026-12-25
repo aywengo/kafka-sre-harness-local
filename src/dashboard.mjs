@@ -52,7 +52,7 @@ import { FRIENDLY_STYLE } from "./style.mjs";
 import { loopProblems } from "./loops.mjs";
 import { hasChecks, readStateBrief, STATE_BRIEF_SYSTEM_PROMPT, stateFingerprint, statePacket, writeStateBrief } from "./state-brief.mjs";
 import { formatWarsaw, isOverdue, nextDueAt, relativeAge, warsawClock } from "./time.mjs";
-import { triage } from "./triage.mjs";
+import { measuredParts, triage } from "./triage.mjs";
 import { hasUnsafeProposalsOrClaims, sanitizeNoteTakerProse } from "./prose-gate.mjs";
 import { resolveVerifierUrl } from "./verifier.mjs";
 import { OPTIONS_DRAWER_SCRIPT, OPTIONS_DRAWER_STYLE, OPTIONS_OPEN_BUTTON, OPTIONS_ROUTE, renderOptionsDrawer, scoreOptionsRequest, validateOptionsBody } from "./options-drawer.mjs";
@@ -386,6 +386,7 @@ async function runHealthCheckUnlocked(options) {
       source: "dashboard",
       environment: report.cluster,
       ok: report.clusterRead !== "unread",
+      measured: measuredParts(report),
       summary,
       ref: local?.file || "",
       verifier: report.verification,

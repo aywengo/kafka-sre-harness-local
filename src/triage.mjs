@@ -87,6 +87,24 @@ function diskReadCounts(disk, onlyDisk) {
   return counts;
 }
 
+const MEASURED_PARTS = ["kafka", "pods", "events", "connect", "disk", "registry"];
+
+// Parts this report measured. A disk read that failed, or that came back with
+// only some brokers, is left out: lines it did return are not evidence that a
+// volume it missed has recovered.
+export function measuredParts(report) {
+  const ids = Array.isArray(report?.collectors) ? report.collectors : [];
+  const disk = report?.diskReads ?? {};
+  const diskUnusable = (Number(disk.failed) || 0) > 0 || (Number(disk.partial) || 0) > 0;
+  const parts = [];
+  for (const part of MEASURED_PARTS) {
+    if (!ids.includes(collectorId(part))) continue;
+    if (part === "disk" && diskUnusable) continue;
+    parts.push(part);
+  }
+  return parts;
+}
+
 export async function triage(incident, options) {
   // options.correlationId and options.incidentId (or --correlation-id and
   // --incident-id) are accepted by readTriageJoin. The report text does not
