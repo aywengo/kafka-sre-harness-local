@@ -112,6 +112,15 @@ export async function collectEnvironmentDay({ environment, day, actions, acks = 
       total += 1;
       if (row.ok === false) {
         unread.push({ at: row.at, summary: oneLine(row.summary, 200) });
+        // The cluster was not read, so this check cannot close an earlier finding.
+        // A finding it did confirm is still recorded. Collectors that did not run
+        // leave the previous lines open.
+        const confirmed = row.ref ? await readFindings(row.ref) : null;
+        if (confirmed?.length) {
+          const diff = diffFindings(confirmed, previous);
+          for (const line of diff.added) raw.push({ at: row.at, kind: "new", line });
+          previous = [...previous, ...diff.added];
+        }
         continue;
       }
       const findings = row.ref ? await readFindings(row.ref) : null;
