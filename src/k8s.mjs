@@ -291,10 +291,11 @@ export async function collectCluster(cluster, execImpl = execFileAsync, only = n
   const succeeded = new Set();
   const failed = new Set();
   const reads = { succeeded: 0, failed: 0 };
-  // A complete valid list is a success and counts as usable coverage. An empty
-  // named Kafka, or a payload that is not a list, is not a success. A list
-  // with metadata.continue is partial: the page is summarized so a finding on
-  // it is kept, and it is not counted as complete coverage.
+  // Usable coverage is the same validation as a successful read: a complete
+  // list whose status fields are present. An empty named Kafka, or a payload
+  // that is not a list, is not coverage. A list we can summarize that still
+  // failed that validation is partial, and its lines stay: a missing status
+  // field, or a page with metadata.continue.
   let usable = 0;
   let sawData = false;
 
@@ -330,17 +331,19 @@ export async function collectCluster(cluster, execImpl = execFileAsync, only = n
     const truncated = violations.some((item) => item.check === "pagination-continue");
     if (!blocksSummary) {
       sawData = true;
-      if (!truncated) usable += 1;
       facts.push(...summarizers[i](scoped));
     }
-    // Count a read only after the payload is validated. A contract violation is
-    // not a success and is not a thrown failure. A truncated page is partial.
+    // Complete coverage uses the same validation as a successful read.
+    // A list we could summarize that still failed validation is partial:
+    // a missing status field, or a truncated page. The lines already
+    // collected stay. A shape we could not summarize is not coverage.
     if (violations.length === 0) {
+      usable += 1;
       reads.succeeded += 1;
       succeeded.add(part);
       continue;
     }
-    if (truncated) reads.partial = (reads.partial ?? 0) + 1;
+    if (!blocksSummary || truncated) reads.partial = (reads.partial ?? 0) + 1;
     failed.add(part);
     for (const violation of violations) {
       errors.push(violation.message);

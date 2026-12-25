@@ -490,3 +490,72 @@ test("a paginated list is incomplete coverage, and a finding on that page is kep
   assert.equal(page.markdown.includes("page-2"), false);
   assert.deepEqual(extractFindings(page.markdown), pageLines.slice(0, -1));
 });
+
+test("a non-truncated list with a missing status field is partial coverage, and a finding on it is kept", async () => {
+  const missingPhase = await triage(
+    { cluster: "demo", text: "pods", playbook: "strimzi-health", check: "pods" },
+    {
+      config: READ_CONFIG,
+      noLlm: true,
+      execImpl: async (_bin, args) => {
+        if (resourceOf(args) === "pods") {
+          return {
+            stdout: JSON.stringify({
+              items: [{
+                metadata: { name: "demo-broker-0" },
+                status: { containerStatuses: [{ name: "kafka", ready: true, restartCount: 0 }] },
+              }],
+            }),
+          };
+        }
+        return { stdout: JSON.stringify({ items: [] }) };
+      },
+    },
+  );
+  assert.equal(missingPhase.reads.succeeded, 1);
+  assert.equal(missingPhase.reads.failed, 0);
+  assert.equal(missingPhase.reads.partial, 1);
+  assert.deepEqual(missingPhase.coverage, { requested: 2, usable: 1 });
+  assert.deepEqual(findingsSection(missingPhase.markdown), [INCOMPLETE_READ_LINE]);
+  assert.equal(missingPhase.markdown.includes(NO_FINDINGS_LINE), false);
+  assert.equal(missingPhase.markdown.includes(CLUSTER_UNREAD_LINE), false);
+  assert.match(missingPhase.gaps.join("\n"), /missing-status-field/);
+  assert.match(missingPhase.gaps.join("\n"), /status\.phase/);
+
+  const broken = await triage(
+    { cluster: "demo", text: "broker not ready", playbook: "pod-not-ready", check: "pods" },
+    {
+      config: READ_CONFIG,
+      noLlm: true,
+      execImpl: async (_bin, args) => {
+        if (resourceOf(args) === "pods") {
+          return {
+            stdout: JSON.stringify({
+              items: [{
+                metadata: { name: "demo-broker-0" },
+                status: {
+                  containerStatuses: [{
+                    name: "kafka",
+                    ready: false,
+                    restartCount: 4,
+                    state: { waiting: { reason: "CrashLoopBackOff" } },
+                  }],
+                },
+              }],
+            }),
+          };
+        }
+        return { stdout: JSON.stringify({ items: [] }) };
+      },
+    },
+  );
+  assert.equal(broken.reads.succeeded, 1);
+  assert.equal(broken.reads.failed, 0);
+  assert.equal(broken.reads.partial, 1);
+  assert.deepEqual(broken.coverage, { requested: 2, usable: 1 });
+  const brokenLines = findingsSection(broken.markdown);
+  assert.match(brokenLines[0], /CrashLoopBackOff/);
+  assert.equal(brokenLines.at(-1), INCOMPLETE_READ_LINE);
+  assert.equal(broken.markdown.includes(NO_FINDINGS_LINE), false);
+  assert.deepEqual(extractFindings(broken.markdown), brokenLines.slice(0, -1));
+});

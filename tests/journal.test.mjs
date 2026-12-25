@@ -9,7 +9,7 @@ import { createHash } from "node:crypto";
 import { CLUSTER_UNREAD_LINE, INCOMPLETE_READ_LINE } from "../src/findings.mjs";
 import { readFindingsFile } from "../src/journal.mjs";
 import { allPacket, collectEnvironmentDay, collectGlobalDay, environmentPacket, fingerprint, isEmptyDay, JOURNAL_FORMAT, JOURNAL_ALL_PROMPT, JOURNAL_ENVIRONMENT_PROMPT, loadJournalConfig, normalizeJournalConfig, renderAllDay, renderEnvironmentDay, writeJournalDay } from "../src/journal.mjs";
-import { addAgentNote, appendAck, appendAction, appendDecision, parseAgentNotes, readActionsSince } from "../src/memory.mjs";
+import { addAgentNote, appendAck, appendAction, appendDecision, noteId, parseAgentNotes, readActionsSince } from "../src/memory.mjs";
 import { FRIENDLY_STYLE } from "../src/style.mjs";
 import { dayBounds, isDay, shiftDay, warsawDay } from "../src/time.mjs";
 import { measuredParts } from "../src/triage.mjs";
