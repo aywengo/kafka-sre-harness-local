@@ -368,7 +368,8 @@ test("a confirmed firing alert starts one read-only triage over outbound read ca
   assert.deepEqual([...new Set(box.slack.calls.map((call) => call.method))].sort(), ["apps.connections.open", "auth.test", "conversations.history"]);
   for (const call of box.slack.calls) assert.equal(call.token, `Bearer ${call.method === "apps.connections.open" ? APP_TOKEN : BOT_TOKEN}`);
   assert.deepEqual([...new Set(box.providers.calls.map((call) => `${call.verb} ${call.url}`))], ["GET /am/api/v2/alerts"]);
-  assert.equal(box.slack.acks.length, 1);
+  // The history poll can print the line before the socket frame is acknowledged.
+  await until(() => box.slack.acks.length === 1, () => run.out);
   await assertClean(box, run);
 });
 
