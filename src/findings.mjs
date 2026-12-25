@@ -244,13 +244,18 @@ export function findingsLines(report) {
   const requested = Number(report?.coverage?.requested) || 0;
   const usable = Number(report?.coverage?.usable) || 0;
   const short = requested > usable;
+  // A disk read that came back whole is a measurement, even when the cluster
+  // collectors did not. That check is incomplete. It is not one from which
+  // nothing can be concluded, so a recovered volume is not thrown away.
+  const disk = report?.diskReads ?? {};
+  const diskVerified = (Number(disk.succeeded) || 0) > 0 && (Number(disk.failed) || 0) === 0 && (Number(disk.partial) || 0) === 0;
   const unread = partial === 0 && (report?.clusterRead === "unread" || (requested > 0 && usable === 0 && succeeded === 0));
   if (findings.length) {
     if (failed > 0 || short || partial > 0 || report?.clusterRead === "unread") return [...findings, INCOMPLETE_READ_LINE];
     return findings;
   }
-  if (unread || (partial === 0 && failed > 0 && succeeded === 0) || (partial === 0 && requested > 0 && usable === 0)) return [CLUSTER_UNREAD_LINE];
-  if (failed > 0 || short || partial > 0) return [INCOMPLETE_READ_LINE];
+  if (!diskVerified && (unread || (partial === 0 && failed > 0 && succeeded === 0) || (partial === 0 && requested > 0 && usable === 0))) return [CLUSTER_UNREAD_LINE];
+  if (failed > 0 || short || partial > 0 || (diskVerified && report?.clusterRead === "unread")) return [INCOMPLETE_READ_LINE];
   return [NO_FINDINGS_LINE];
 }
 

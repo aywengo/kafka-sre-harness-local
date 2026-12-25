@@ -92,13 +92,14 @@ function partOfFinding(line) {
 }
 
 // Fold one check onto the findings still open.
-// A check that did not finish cannot close an earlier finding. A finding it
-// confirmed is kept. A check with no `measured` list still replaces the open
-// set when it succeeded, which is how rows written before that list are read.
-// A check that names what it measured closes only those kinds.
+// A check that did not finish cannot close an earlier finding, unless it
+// names a part it did measure. A disk read that succeeded is that evidence.
+// A finding it confirmed is kept. A check with no `measured` list still
+// replaces the open set when it succeeded, which is how rows written before
+// that list are read. A check that names what it measured closes only those kinds.
 async function foldCheck(row, previous, readFindings) {
   const confirmed = row.ref ? await readFindings(row.ref) : null;
-  if (row.ok === false) {
+  if (row.ok === false && !Array.isArray(row.measured)) {
     if (!confirmed?.length) return { previous, added: [], resolved: [] };
     const diff = diffFindings(confirmed, previous);
     return { previous: [...previous, ...diff.added], added: diff.added, resolved: [] };

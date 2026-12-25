@@ -6,7 +6,7 @@ import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 import { createHash } from "node:crypto";
-import { CLUSTER_UNREAD_LINE, INCOMPLETE_READ_LINE } from "../src/findings.mjs";
+import { CLUSTER_UNREAD_LINE, INCOMPLETE_READ_LINE, findingsLines } from "../src/findings.mjs";
 import { readFindingsFile } from "../src/journal.mjs";
 import { allPacket, collectEnvironmentDay, collectGlobalDay, environmentPacket, fingerprint, isEmptyDay, JOURNAL_FORMAT, JOURNAL_ALL_PROMPT, JOURNAL_ENVIRONMENT_PROMPT, loadJournalConfig, normalizeJournalConfig, renderAllDay, renderEnvironmentDay, writeJournalDay } from "../src/journal.mjs";
 import { addAgentNote, appendAck, appendAction, appendDecision, noteId, parseAgentNotes, readActionsSince } from "../src/memory.mjs";
@@ -208,6 +208,50 @@ test("a check that read the cluster does not close a finding its disk read did n
   assert.deepEqual(facts.resolved.map((row) => row.line), [A]);
   assert.equal(facts.open.count, 1);
   assert.deepEqual(facts.open.groups.map((group) => group.kind), ["Disk"]);
+});
+
+test("a next-day disk measurement closes that warning when the other reads failed", async () => {
+  const disk = "Disk demo-broker-0 (data-0) 10.0% free, 80.0 of 800.0 GiB, below the 20% minimum";
+  const warning = "Warning BackOff on demo-broker-0: Back-off restarting failed container";
+  const memory = await mkdtemp(path.join(tmpdir(), "kafka-sre-journalrecover-"));
+  const outbox = path.join(memory, "outbox");
+  await mkdir(outbox, { recursive: true });
+  const write = async (name, lines) => {
+    const ref = path.join(outbox, name);
+    const body = lines.length ? lines.map((line) => `- ${line}`).join("\n") : "- No failing condition was present in the collected facts.";
+    await writeFile(ref, `## Findings\n\n${body}\n`, "utf8");
+    return ref;
+  };
+  const collectors = ["harness:collector/kafka", "harness:collector/pods", "harness:collector/events", "harness:collector/connect", "harness:collector/disk"];
+  await appendAction(memory, {
+    kind: "tick", environment: "stg", ok: true, summary: "strimzi-health live findings 2",
+    ref: await write("prior.md", [disk, warning]), schedule: "stg-health", check: "health",
+    measured: measuredParts({ collectors, diskReads: { succeeded: 1, failed: 0 } }),
+  }, at("22:00"));
+  // Free space is back to 60 percent, so the disk line is gone. The other
+  // collectors failed, and only the disk read is a measurement.
+  const recovered = {
+    findings: [],
+    reads: { succeeded: 0, failed: 3 },
+    diskReads: { succeeded: 1, failed: 0 },
+    coverage: { requested: 3, usable: 0 },
+    clusterRead: "unread",
+    collectors: ["harness:collector/disk"],
+  };
+  assert.deepEqual(findingsLines(recovered), [INCOMPLETE_READ_LINE]);
+  assert.deepEqual(measuredParts(recovered), ["disk"]);
+  await appendAction(memory, {
+    kind: "tick", environment: "stg", ok: false, summary: "strimzi-health unread findings 0",
+    ref: await write("next.md", findingsLines(recovered)), schedule: "stg-health", check: "health",
+    measured: measuredParts(recovered),
+  }, at("08:00", "2026-11-27"));
+  const actions = await readActionsSince(memory, "2026-11-23T00:00:00.000Z");
+  const next = await collectEnvironmentDay({ environment: "stg", day: "2026-11-27", readFindings: readFindingsFile, actions });
+  assert.deepEqual(next.resolved.map((row) => row.line), [disk]);
+  assert.deepEqual(next.newFindings, []);
+  assert.equal(next.open.count, 1);
+  assert.deepEqual(next.open.groups.map((group) => group.kind), ["Warning"]);
+  assert.equal(next.newFindings.some((row) => row.line === INCOMPLETE_READ_LINE || row.line === CLUSTER_UNREAD_LINE), false);
 });
 
 test("a finding added by a partial check is still open the next day when nothing was read again", async () => {

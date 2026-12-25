@@ -376,6 +376,13 @@ test("a disk finding stays beside three failed cluster reads, and a failed disk 
     reads: { succeeded: 3, failed: 0 },
     diskReads: { succeeded: 0, failed: 0, partial: 1 },
   }), [low, INCOMPLETE_READ_LINE]);
+  assert.deepEqual(findingsLines({
+    findings: [],
+    reads: { succeeded: 0, failed: 3 },
+    diskReads: { succeeded: 1, failed: 0 },
+    coverage: { requested: 3, usable: 0 },
+    clusterRead: "unread",
+  }), [INCOMPLETE_READ_LINE]);
 });
 
 test("an unread or unusable collector is not reported as a healthy cluster", async () => {
