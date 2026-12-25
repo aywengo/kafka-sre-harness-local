@@ -741,11 +741,12 @@ async function assertKnownEnvironment(configPath, environment) {
 
 // A note the operator leaves from the page about one finding. It is kept for that
 // environment and goes along when one of the environment's causes is handed to
-// an agent (see recentKnowledge). Ordinary prose is scrubbed. A clear credential
-// is refused and nothing is written, because this file would be the only copy.
-// The resource and the text are checked and scrubbed apart, so a resource named
-// password, token or secret does not hide the words after it. Too long is refused,
-// not cut.
+// an agent (see recentKnowledge). The resource and the text are checked apart,
+// so a resource named password, token or secret is not itself a credential.
+// The joined note is then masked the same way a later export masks it: ordinary
+// prose after that label stays, and a value that is only a secret once the two
+// sit together is hidden. A clear credential is refused and nothing is written,
+// because this file would be the only copy. Too long is refused, not cut.
 const NOTE_NOT_SAVED = "This note was not saved because it contains a credential. Remove it and save again. The text is still in the form.";
 
 export async function recordNote(options) {
@@ -759,10 +760,8 @@ export async function recordNote(options) {
   if (composed.length > MAX_NOTE) throw new Error(`A note, with the resource it is about, is at most ${MAX_NOTE} characters.`);
   const environment = await assertKnownEnvironment(configPath, options.environment);
   if (holdsClearCredential(resource) || holdsClearCredential(text)) throw new Error(NOTE_NOT_SAVED);
-  const cleanResource = resource ? scrubText(resource) : "";
-  const cleanText = scrubText(text);
-  const note = cleanResource ? `${cleanResource}: ${cleanText}` : cleanText;
-  await addAgentNote(memoryPath, note, now ?? new Date(), { environment, until: options.until, scrubbed: true });
+  const note = resource ? `${resource}: ${text}` : text;
+  await addAgentNote(memoryPath, note, now ?? new Date(), { environment, until: options.until });
   return { environment };
 }
 

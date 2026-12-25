@@ -1543,15 +1543,34 @@ const NOTE_ENVIRONMENT = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
 const NOTE_REFUSED = "This note was not saved because it contains a credential. Remove it and save again. Nothing was written.";
 
 // What leaves memory/agent.md for a bundle, a journal, a timeline or a prompt.
-// Ordinary prose is scrubbed again. A hand-edited note that still holds a
-// credential is not sent: the file stays as it is, and the text names it.
+// Ordinary prose is scrubbed again, with the same mask a note was saved under.
+// A hand-edited note that still holds a credential is not sent: the file stays
+// as it is, and the text names it.
 export function outboundNoteText(note) {
   const raw = String(note?.text ?? "");
-  if (!holdsClearCredential(raw)) return scrubText(raw);
+  if (!holdsClearCredential(raw)) return maskNoteText(raw);
   const id = typeof note?.id === "string" && note.id
     ? note.id
     : noteId({ at: note?.at ?? "", environment: note?.environment ?? "", text: raw });
   return `Text withheld because it may contain a credential. See memory/agent.md (note ${id}).`;
+}
+
+// The mask used when a note is saved and when it is read back out. A resource
+// whose name is password, token or secret is a label: the words after it stay
+// when they are ordinary prose. Any other assignment is still scrubbed, so a
+// value that appears only once the label and the text sit together is hidden.
+const NOTE_LABEL = /^(password|token|secret): (\S+)([\s\S]*)$/;
+
+export function maskNoteText(raw) {
+  const text = String(raw ?? "");
+  const scrubbed = scrubText(text);
+  const labeled = NOTE_LABEL.exec(text);
+  if (!labeled) return scrubbed;
+  const [, label, first, tail] = labeled;
+  if (!/^[A-Za-z]+[.,;:!?)]*$/.test(first) || !/\S/.test(tail)) return scrubbed;
+  if (scrubbed !== `${label}: [redacted]${tail}`) return scrubbed;
+  if (scrubText(`${first}${tail}`) !== `${first}${tail}`) return scrubbed;
+  return text;
 }
 
 export async function addAgentNote(dir, text, now = new Date(), options = {}) {
@@ -1559,7 +1578,7 @@ export async function addAgentNote(dir, text, now = new Date(), options = {}) {
   // recordNote has already checked the resource and the text apart, and scrubbed
   // each one, so joining them cannot be read as a new assignment.
   if (!options.scrubbed && holdsClearCredential(raw)) throw new Error(NOTE_REFUSED);
-  const note = (options.scrubbed ? raw : scrubText(raw)).trim().slice(0, MAX_FREE_TEXT);
+  const note = (options.scrubbed ? raw : maskNoteText(raw)).trim().slice(0, MAX_FREE_TEXT);
   if (!note) throw new Error("An agent note needs text.");
   const environment = String(options.environment ?? "").trim();
   if (environment && !NOTE_ENVIRONMENT.test(environment)) throw new Error("A note's environment is a name of letters, digits, dots, dashes or underscores.");
