@@ -37,6 +37,46 @@ test("the verifier commit pin is unchanged and all eight input schemas load", ()
     assert.equal(body.additionalProperties, false, name);
     assert.ok(Array.isArray(body.required) && body.required.includes("api_version"), name);
   }
+  assert.equal(ONTOLOGY_PIN.version, "0.4.0");
+  assert.equal(ONTOLOGY_PIN.git_commit, "97b7c5fec8ea7598efd30608c633089a6e914057");
+  assert.equal(ONTOLOGY_PIN.bundle_digest, "sha256:df2764d9596b00a80bcd1347d3dcd929ff0ae953e5c356889e0a408fcee91232");
+  assert.equal(ONTOLOGY_PIN.pin_status, "unreleased-commit");
+  assert.equal(ONTOLOGY_PIN.release_tag, null);
+});
+
+// The quoted form is the three-character XML token: a quotation mark, the digit, and a quotation mark.
+const QUOTED_API_VERSION = '"1"';
+
+function enumLists(node, found = []) {
+  if (!node || typeof node !== "object") return found;
+  if (Array.isArray(node)) {
+    for (const item of node) enumLists(item, found);
+    return found;
+  }
+  if (Array.isArray(node.enum)) found.push(node.enum);
+  for (const value of Object.values(node)) enumLists(value, found);
+  return found;
+}
+
+test("api_version is the one-character string 1 on all eight vendored input schemas", () => {
+  assert.equal([...QUOTED_API_VERSION].length, 3);
+  const withMaxLength = new Set(["lookup_kb", "lookup_fact_frames"]);
+  for (const name of VERIFIER_TOOLS) {
+    const body = schema(name);
+    const prop = body.properties.api_version;
+    assert.equal(prop.type, "string", name);
+    assert.equal(prop.const, "1", name);
+    assert.equal(Object.hasOwn(prop, "maxLength"), withMaxLength.has(name), name);
+    if (withMaxLength.has(name)) assert.equal(prop.maxLength, 1, name);
+    assert.equal(validateSchema("1", prop).ok, true, name);
+    assert.equal(validateSchema(1, prop).ok, false, name);
+    assert.equal(validateSchema(QUOTED_API_VERSION, prop).ok, false, name);
+    assert.equal(validateSchema(" 1 ", prop).ok, false, name);
+    assert.equal(validateSchema(null, prop).ok, false, name);
+    for (const values of enumLists(body)) {
+      for (const value of values) assert.equal(typeof value, "string", name);
+    }
+  }
 });
 
 test("check_manifest accepts one of manifest or manifest_yaml and rejects both", () => {

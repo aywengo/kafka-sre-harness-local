@@ -8,6 +8,8 @@
   ],
   "properties": {
     "api_version": {
+      "type": "string",
+      "maxLength": 1,
       "const": "1"
     },
     "expected_ontology_version": {
