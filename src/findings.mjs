@@ -219,11 +219,43 @@ export function extractSection(markdown, heading) {
   return section;
 }
 
-const NO_FINDINGS_LINE = "No failing condition was present in the collected facts.";
+export const NO_FINDINGS_LINE = "No failing condition was present in the collected facts.";
+// No call returned, so the empty Findings line must not read as a healthy cluster.
 export const CLUSTER_UNREAD_LINE = "The cluster could not be read, so nothing can be concluded.";
+// Some calls returned and some did not. The ones that did not are under Not checked.
 export const INCOMPLETE_READ_LINE = "The result is incomplete. See Not checked.";
 
-// The finding lines a report lists, without the line that says there were none.
+const NOT_A_FINDING = new Set([NO_FINDINGS_LINE, CLUSTER_UNREAD_LINE, INCOMPLETE_READ_LINE]);
+
+// The lines under Findings. A failed read is named here. It is not a finding,
+// and extractFindings leaves it out, so a journal does not count it as one.
+// Disk reads are counted apart from the cluster reads. A real finding stays
+// when the cluster reads failed, and a disk check that failed on its own is
+// not reported as a healthy result. Coverage is the collectors this check
+// asked for and the ones that returned something usable. An unread check is
+// named before the healthy line, and a finding is kept beside that line.
+// A partial or truncated read is incomplete coverage. It is not a healthy
+// result, and it is not the same as a cluster that could not be read.
+export function findingsLines(report) {
+  const findings = Array.isArray(report?.findings) ? report.findings : [];
+  const failed = (Number(report?.reads?.failed) || 0) + (Number(report?.diskReads?.failed) || 0);
+  const succeeded = (Number(report?.reads?.succeeded) || 0) + (Number(report?.diskReads?.succeeded) || 0);
+  const partial = (Number(report?.reads?.partial) || 0) + (Number(report?.diskReads?.partial) || 0);
+  const requested = Number(report?.coverage?.requested) || 0;
+  const usable = Number(report?.coverage?.usable) || 0;
+  const short = requested > usable;
+  const unread = partial === 0 && (report?.clusterRead === "unread" || (requested > 0 && usable === 0 && succeeded === 0));
+  if (findings.length) {
+    if (failed > 0 || short || partial > 0 || report?.clusterRead === "unread") return [...findings, INCOMPLETE_READ_LINE];
+    return findings;
+  }
+  if (unread || (partial === 0 && failed > 0 && succeeded === 0) || (partial === 0 && requested > 0 && usable === 0)) return [CLUSTER_UNREAD_LINE];
+  if (failed > 0 || short || partial > 0) return [INCOMPLETE_READ_LINE];
+  return [NO_FINDINGS_LINE];
+}
+
+// The finding lines a report lists, without the lines that say there were none
+// or that a read failed.
 export function extractFindings(markdown) {
-  return extractSection(markdown, "## Findings").filter((line) => line && line !== NO_FINDINGS_LINE);
+  return extractSection(markdown, "## Findings").filter((line) => line && !NOT_A_FINDING.has(line));
 }
