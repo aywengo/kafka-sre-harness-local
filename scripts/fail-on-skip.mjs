@@ -9,9 +9,18 @@ function named(event) {
   return file ? `${name}${why}\n  ${file}` : `${name}${why}`;
 }
 
+// true, or any string reason, including "". false, null, and 0 are not a skip.
+function skipActive(value) {
+  return value === true || typeof value === "string";
+}
+
 function leftOut(event) {
-  if (event?.type === "test:skip") return true;
-  return event?.type === "test:pass" && Boolean(event.data?.skip);
+  const type = event?.type;
+  if (type === "test:skip") return true;
+  // An empty reason is a string, so a pass or a failure can still be a skip.
+  // A real failure has no skip value and stays with the spec reporter.
+  if (type !== "test:pass" && type !== "test:fail") return false;
+  return skipActive(event.data?.skip);
 }
 
 export default async function* failOnSkip(source) {
@@ -20,6 +29,6 @@ export default async function* failOnSkip(source) {
     if (leftOut(event)) skipped.push(named(event));
   }
   if (skipped.length === 0) return;
-  process.stderr.write(`A test was skipped:\n${skipped.map((line) => `- ${line}`).join("\n")}\n`);
+  yield `A test was skipped:\n${skipped.map((line) => `- ${line}`).join("\n")}\n`;
   process.exitCode = 1;
 }

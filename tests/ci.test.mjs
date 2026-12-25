@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
-import { mkdtemp, writeFile } from "node:fs/promises";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { readdir, readFile } from "node:fs/promises";
@@ -307,25 +307,37 @@ function runNode(args) {
 test("a test that does not run fails the same command CI uses, and its name is printed", async () => {
   const mode = ["ski", "p"].join("");
   const dir = await mkdtemp(path.join(tmpdir(), "ci-skip-"));
-  const leftOut = path.join(dir, "left-out.test.mjs");
-  const kept = path.join(dir, "kept.test.mjs");
-  const broken = path.join(dir, "broken.test.mjs");
-  await writeFile(leftOut, `import test from "node:test";\nimport assert from "node:assert/strict";\ntest("stays", () => assert.equal(1, 1));\ntest("the one left out", { ${mode}: "not now" }, () => assert.equal(1, 2));\n`);
-  await writeFile(kept, `import test from "node:test";\nimport assert from "node:assert/strict";\ntest("stays", () => assert.equal(1, 1));\n`);
-  await writeFile(broken, `import test from "node:test";\nimport assert from "node:assert/strict";\ntest("breaks", () => assert.equal(1, 2));\n`);
-  const reporter = fileURLToPath(new URL("../scripts/fail-on-skip.mjs", import.meta.url));
-  const args = (file) => ["--test", "--test-reporter=spec", "--test-reporter-destination=stdout", `--test-reporter=${reporter}`, "--test-reporter-destination=stderr", file];
-  const skipped = await runNode(args(leftOut));
-  assert.equal(skipped.code, 1);
-  assert.match(skipped.stderr, /the one left out/);
-  assert.doesNotMatch(skipped.stderr, /stays/);
-  const clean = await runNode(args(kept));
-  assert.equal(clean.code, 0);
-  assert.equal(clean.stderr, "");
-  const failed = await runNode(args(broken));
-  assert.equal(failed.code, 1);
-  assert.match(failed.stdout, /breaks/);
-  assert.equal(failed.stderr, "");
+  try {
+    const leftOut = path.join(dir, "left-out.test.mjs");
+    const emptyReason = path.join(dir, "empty-reason.test.mjs");
+    const kept = path.join(dir, "kept.test.mjs");
+    const broken = path.join(dir, "broken.test.mjs");
+    await writeFile(leftOut, `import test from "node:test";\nimport assert from "node:assert/strict";\ntest("stays", () => assert.equal(1, 1));\ntest("the one left out", { ${mode}: "not now" }, () => assert.equal(1, 2));\n`);
+    await writeFile(emptyReason, `import test from "node:test";\nimport assert from "node:assert/strict";\ntest("stays", () => assert.equal(1, 1));\ntest("the empty reason", { ${mode}: "" }, () => assert.equal(1, 1));\n`);
+    await writeFile(kept, `import test from "node:test";\nimport assert from "node:assert/strict";\ntest("stays", () => assert.equal(1, 1));\n`);
+    await writeFile(broken, `import test from "node:test";\nimport assert from "node:assert/strict";\ntest("breaks", () => assert.equal(1, 2));\n`);
+    const reporter = fileURLToPath(new URL("../scripts/fail-on-skip.mjs", import.meta.url));
+    const args = (file) => ["--test", "--test-reporter=spec", "--test-reporter-destination=stdout", `--test-reporter=${reporter}`, "--test-reporter-destination=stderr", file];
+    const skipped = await runNode(args(leftOut));
+    assert.equal(skipped.code, 1);
+    assert.match(skipped.stderr, /A test was skipped:/);
+    assert.match(skipped.stderr, /the one left out/);
+    assert.doesNotMatch(skipped.stderr, /stays/);
+    const empty = await runNode(args(emptyReason));
+    assert.equal(empty.code, 1);
+    assert.match(empty.stderr, /A test was skipped:/);
+    assert.match(empty.stderr, /the empty reason/);
+    assert.doesNotMatch(empty.stderr, /stays/);
+    const clean = await runNode(args(kept));
+    assert.equal(clean.code, 0);
+    assert.equal(clean.stderr, "");
+    const failed = await runNode(args(broken));
+    assert.equal(failed.code, 1);
+    assert.match(failed.stdout, /breaks/);
+    assert.equal(failed.stderr, "");
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
 });
 
 test("the ontology pin is the same commit and digest in the CI workflow and in src/ontology-pin.mjs", async () => {
