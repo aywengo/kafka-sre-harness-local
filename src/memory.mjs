@@ -1771,17 +1771,18 @@ async function promoteNoteLocked(dir, ref, fields, now) {
   if (note.state === "archived" || note.state === "promoted") throw new Error(`That note is ${note.state}; restore it first.`);
   let pointer;
   let created;
+  const shown = outboundNoteText(note);
   if (fields.to === "decision") {
     created = await appendDecision(dir, {
       topic: fields.topic,
-      title: fields.title || firstSentence(note.text),
-      decision: fields.decision || note.text,
+      title: fields.title || firstSentence(shown),
+      decision: fields.decision || shown,
       because: fields.because,
       environment: note.environment,
     }, now);
     pointer = `decision: ${created.title}`;
   } else if (fields.to === "skill") {
-    created = await appendFlag(dir, { kind: "skill", title: fields.title || firstSentence(note.text), detail: note.text, environment: note.environment }, now);
+    created = await appendFlag(dir, { kind: "skill", title: fields.title || firstSentence(shown), detail: shown, environment: note.environment }, now);
     pointer = `flag: ${created.id}`;
   } else {
     throw new Error(`A note is promoted to: ${PROMOTE_TARGETS.join(", ")}.`);
@@ -2027,25 +2028,37 @@ export async function writeDigest(dir, environment, { text, sourceHash, model = 
 }
 
 // Rewrite the notes file from a list of notes ({ at, environment, text }), in the
-// order given. Used when notes are tidied: merged or removed. Each is scrubbed and
-// bounded like a note added one at a time.
+// order given. Used when notes are tidied: merged or removed. A note that is
+// already on disk, unchanged, is written back as it is, including one that was
+// hand-edited and still holds a credential. New or modified text is masked, and
+// a clear credential in that text refuses the save. Nothing is written then.
 export async function writeAgentNotes(dir, notes) {
-  for (const note of notes) {
-    if (holdsClearCredential(note.text)) throw new Error(NOTE_REFUSED);
-  }
-  const blocks = [];
-  for (const note of notes) {
-    const text = scrubText(note.text).trim().slice(0, MAX_FREE_TEXT);
-    if (!text) throw new Error("A note needs text.");
-    const environment = String(note.environment ?? "").trim();
-    if (environment && !NOTE_ENVIRONMENT.test(environment)) throw new Error("A note's environment is a name of letters, digits, dots, dashes or underscores.");
-    const until = note.until && isDay(note.until) ? note.until : "";
-    blocks.push(`## ${note.at}${environment ? ` [${environment}]` : ""}${until ? ` until=${until}` : ""}\n\n${text}\n`);
-  }
   const file = memoryPaths(dir).agent;
-  const next = `# Agent memory\n\nLocal notes for the agent that runs this harness.\n\n${blocks.join("\n")}`;
-  await withMemoryLock(dir, "memory:notes", () => atomicWrite(file, next));
-  return blocks.length;
+  return withMemoryLock(dir, "memory:notes", async () => {
+    const existing = parseAgentNotes(await readAgent(file));
+    const same = (left, right) => left.at === right.at
+      && String(left.environment ?? "") === String(right.environment ?? "")
+      && String(left.until ?? "") === String(right.until ?? "")
+      && left.text === right.text;
+    const blocks = [];
+    for (const note of notes) {
+      const kept = existing.find((row) => same(row, note));
+      const source = kept ?? note;
+      const environment = String(source.environment ?? "").trim();
+      if (environment && !NOTE_ENVIRONMENT.test(environment)) throw new Error("A note's environment is a name of letters, digits, dots, dashes or underscores.");
+      const until = source.until && isDay(source.until) ? source.until : "";
+      let text = kept ? kept.text : "";
+      if (!kept) {
+        if (holdsClearCredential(note.text)) throw new Error(NOTE_REFUSED);
+        text = maskNoteText(note.text).trim().slice(0, MAX_FREE_TEXT);
+      }
+      if (!text) throw new Error("A note needs text.");
+      blocks.push(`## ${note.at}${environment ? ` [${environment}]` : ""}${until ? ` until=${until}` : ""}\n\n${text}\n`);
+    }
+    const next = `# Agent memory\n\nLocal notes for the agent that runs this harness.\n\n${blocks.join("\n")}`;
+    await atomicWrite(file, next);
+    return blocks.length;
+  });
 }
 
 // The dashboard hashes this many newest decisions and open notes when it writes

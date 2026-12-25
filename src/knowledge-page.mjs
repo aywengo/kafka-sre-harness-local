@@ -3,7 +3,7 @@ import path from "node:path";
 import { warsawClock } from "./time.mjs";
 import { JOURNAL_BRIEF_NAME } from "./briefs.mjs";
 import { loadRunbooks } from "./runbooks.mjs";
-import { listOpenFlags, listPendingProposals, NOTE_STATES, PROTECTED_SKILLS, readDecisions, readDigests, readNotes } from "./memory.mjs";
+import { listOpenFlags, listPendingProposals, NOTE_STATES, PROTECTED_SKILLS, outboundNoteText, readDecisions, readDigests, readNotes } from "./memory.mjs";
 import { DREAM_STATUSES, readDreamInbox } from "./memory-dream.mjs";
 import { listIncidents } from "./incidents-memory.mjs";
 import { scrubText } from "./scrub.mjs";
@@ -279,7 +279,7 @@ export async function collectKnowledge({ memoryPath, outboxPath, skillsDirs = []
     : [];
 
   return {
-    environments, query: { state, environment }, counts, notes: shown.slice(0, NOTES_SHOWN), notesHidden: Math.max(0, shown.length - NOTES_SHOWN),
+    environments, query: { state, environment }, counts, notes: shown.slice(0, NOTES_SHOWN).map((note) => ({ ...note, text: outboundNoteText(note) })), notesHidden: Math.max(0, shown.length - NOTES_SHOWN),
     flags: (await listOpenFlags(memoryPath)).sort((left, right) => String(right.at).localeCompare(String(left.at))),
     proposals, skills, runbooks, journal, briefs,
     ...(await collectDreams(memoryPath, environment)),
@@ -370,7 +370,7 @@ const stateBadge = { open: "badge-ok", expired: "badge-warn", archived: "badge-u
 function noteLife(note) {
   if (note.state === "open") return note.until ? `holds until ${note.until}` : "no end date";
   if (note.state === "expired") return `expired after ${note.until}`;
-  if (note.state === "archived") return `archived${note.reason ? `: ${note.reason}` : ""}`;
+  if (note.state === "archived") return `archived${note.reason ? `: ${scrubText(note.reason)}` : ""}`;
   return `promoted to ${note.to} (${note.ref})`;
 }
 

@@ -355,51 +355,70 @@ function markListed(text, mark, first) {
   // A placeholder value is only read on the first round. A later round wrote that
   // placeholder itself, and the comma after it belongs to the text that was beside it.
   const value = first ? "\\[redacted\\]|" : "";
-  const glued = new RegExp(`(?<![\\w-])(?:[\\w.-]{0,32}(?:password|passwd|passphrase|secret|token|api[_-]?key|private[_-]?key|access[_-]?key|credentials?|authorization|pwd)|password\\d{1,3})\\s*[:=]\\s*(?:${value}"[^"\\n]*"|'[^'\\n]*'|[^[\\]\\s"',;]{1,200}),(?![\\s"']|\\[redacted\\])([^\\s"',;)}\\]]{1,200})`, "gi");
+  const glued = new RegExp(`(?<![\\w-])(?:[\\w.-]{0,32}(?:password|passwd|passphrase|secret|token|api[_-]?key|private[_-]?key|access[_-]?key|credentials?|authorization|pwd)|password\\d{1,3})\\s*[:=]\\s*(?:${value}"[^"\\n]*"|'[^'\\n]*'|[^[\\]\\s"',;]{1,200}),(?![\\s"']|\\[redacted\\])([^\\s"',;)}\\]]{1,200})`, "gid");
   for (const match of text.matchAll(glued)) {
     // A leading dash is a flag. Its value keeps the space the flag rule writes.
     if (text[match.index] === "-") continue;
-    const tail = match[1];
-    take(match.index + match[0].length - tail.length, match.index + match[0].length);
+    // The span is the captured value, then every later value glued on with a comma
+    // and no space. One pass used to leave the third value in place.
+    let to = match.indices[1][1];
+    take(match.indices[1][0], to);
+    while (text[to] === ",") {
+      const next = text[to + 1] ?? "";
+      if (!next || /[\s"']/.test(next) || text.startsWith("[redacted]", to + 1)) break;
+      const rest = /^[^\s"',;)}\]]{1,200}/.exec(text.slice(to + 1));
+      if (!rest) break;
+      take(to + 1, to + 1 + rest[0].length);
+      to += 1 + rest[0].length;
+    }
   }
-  const assigned = /(?<![\w-])(pwd|password\d{1,3})\s*[:=]\s*(?:"([^"\n]*)"|'([^'\n]*)'|([^[\]\s"',;]{1,200}))/gi;
+  const assigned = /(?<![\w-])(pwd|password\d{1,3})\s*[:=]\s*(?:"([^"\n]*)"|'([^'\n]*)'|([^[\]\s"',;]{1,200}))/gid;
   for (const match of text.matchAll(assigned)) {
-    const value = match[2] ?? match[3] ?? match[4] ?? "";
+    const group = match[2] != null ? 2 : match[3] != null ? 3 : match[4] != null ? 4 : 0;
+    if (!group) continue;
+    const value = match[group];
     if (!value || value === "[redacted]") continue;
-    take(match.index + match[0].length - value.length, match.index + match[0].length);
+    // The quotes stay. Measuring from the end of the match hides the first
+    // character of a quoted value and takes the closing quote.
+    take(match.indices[group][0], match.indices[group][1]);
   }
   const sentence = /\bpassword is\s+(\S+)/gi;
   for (const match of text.matchAll(sentence)) {
     if (ordinaryWord(match[1])) continue;
     take(match.index + match[0].length - match[1].length, match.index + match[0].length);
   }
-  const typed = /[“”„«»‘’]\s*(?:password|passwd|passphrase|secret|token|api[_-]?key|authorization)\s*[“”„«»‘’]?\s*[:=]\s*[“”„«»‘’]?\s*(\S+)/gi;
+  const typed = /[“”„«»‘’]\s*(?:password|passwd|passphrase|secret|token|api[_-]?key|authorization)\s*[“”„«»‘’]?\s*[:=]\s*([“”„«»‘’]([^“”„«»‘’]*)[“”„«»‘’]|(\S+))/gid;
   for (const match of text.matchAll(typed)) {
-    const raw = match[1];
+    const group = match[2] != null ? 2 : 3;
+    const raw = match[group] ?? "";
     const trimmed = raw.replace(/[“”„«»‘’]+$/g, "");
     if (!trimmed || trimmed === "[redacted]") continue;
-    const from = match.index + match[0].length - raw.length;
+    const from = match.indices[group][0];
     take(from, from + trimmed.length);
   }
-  const listed = /\[\s*["']--?(?:password|passwd|secret|token|passphrase|authorization|api-key|apikey|client-key|kubeconfig|bearer)["']\s*,\s*["']([^"']+)["']/gi;
+  // A flag that is not the first element of the list is still a flag.
+  const listed = /(?:\[|,)\s*["']--?(?:password|passwd|secret|token|passphrase|authorization|api-key|apikey|client-key|kubeconfig|bearer)["']\s*,\s*["']([^"']+)["']/gid;
   for (const match of text.matchAll(listed)) {
     if (match[1] === "[redacted]") continue;
-    const at = match[0].lastIndexOf(match[1]);
-    take(match.index + at, match.index + at + match[1].length);
+    take(match.indices[1][0], match.indices[1][1]);
   }
-  const sig = /[?&]sig=([^&#\s]+)/gi;
+  // The value stops before a quote, a bracket, or punctuation that closes the JSON
+  // around it. A bracket is a delimiter: the placeholder starts with one, and
+  // reading into it would leave a closing bracket to grow on the next pass.
+  const sig = /[?&]sig=([^&#\s"'`,;)}\]\[]+)/gid;
   for (const match of text.matchAll(sig)) {
     if (match[1].length < 8 || match[1] === "[redacted]") continue;
-    take(match.index + match[0].length - match[1].length, match.index + match[0].length);
+    take(match.indices[1][0], match.indices[1][1]);
   }
   const redis = /:\/\/:(\d{1,5},[^\s@]{0,180}\/[^\s@]{0,80})@/g;
   for (const match of text.matchAll(redis)) {
     take(match.index + match[0].length - match[1].length - 1, match.index + match[0].length - 1);
   }
   const secretName = /^(?:[\w.-]{0,40}[_.-])?(?:password|passwd|passphrase|secret|token|api[_-]?key|private[_-]?key|access[_-]?key|credentials?|authorization)(?:[_.-]?(?:key|value))?$/i;
+  const between = String.raw`(?:\s*,\s*(?:\\{0,8}")(?!value(?:\\{0,8}")\s*:)[^"\\]{1,80}(?:\\{0,8}")\s*:\s*(?:(?:\\{0,8}")[^"\\]*(?:\\{0,8}")|[^,}\s]{1,80})){0,6}`;
   const named = [
-    [/"name"\s*:\s*"([^"\\]{1,80})"\s*,\s*"value"\s*:\s*"/gi, 1],
-    [/"value"\s*:\s*"([^"\\]*)"\s*,\s*"name"\s*:\s*"([^"\\]{1,80})"/gi, 2],
+    [new RegExp(String.raw`(?:\\{0,8}")name(?:\\{0,8}")\s*:\s*(?:\\{0,8}")([^"\\]{1,80})(?:\\{0,8}")${between}\s*,\s*(?:\\{0,8}")value(?:\\{0,8}")\s*:\s*(?:\\{0,8}")`, "gi"), 1],
+    [new RegExp(String.raw`(?:\\{0,8}")value(?:\\{0,8}")\s*:\s*(?:\\{0,8}")([^"\\]*)(?:\\{0,8}")\s*,\s*(?:\\{0,8}")name(?:\\{0,8}")\s*:\s*(?:\\{0,8}")([^"\\]{1,80})(?:\\{0,8}")`, "gi"), 2],
   ];
   for (const [pattern, nameGroup] of named) {
     for (const match of text.matchAll(pattern)) {
@@ -407,19 +426,39 @@ function markListed(text, mark, first) {
       if (!secretName.test(name)) continue;
       if (nameGroup === 1) {
         const from = match.index + match[0].length;
-        const to = text.indexOf('"', from);
+        let to = from;
+        // An escaped quote that closes the value stays put, backslash included.
+        // A quote escaped inside the value is part of the value.
+        while (to < text.length && text[to] !== "\n") {
+          if (text[to] === "\\" && text[to + 1] === '"') {
+            const after = text[to + 2] ?? "";
+            if (after === "" || after === "," || after === "}" || after === "]" || after === "\n") break;
+            to += 2;
+            continue;
+          }
+          if (text[to] === '"') break;
+          if (text[to] === "\\") {
+            to += 2;
+            continue;
+          }
+          to += 1;
+        }
         if (to > from) take(from, to);
       } else if (match[1] && match[1] !== "[redacted]") {
-        const opened = /"value"\s*:\s*"/i.exec(match[0]);
+        const opened = /(?:\\{0,8}")value(?:\\{0,8}")\s*:\s*(?:\\{0,8}")/i.exec(match[0]);
         if (!opened) continue;
         const from = match.index + opened.index + opened[0].length;
         take(from, from + match[1].length);
       }
     }
   }
-  const started = /^authorization(?!\s*[:=])\s+(\S+)/i.exec(text);
-  if (started && !ordinaryWord(started[1])) {
-    take(started.index + started[0].length - started[1].length, started.index + started[0].length);
+  // At the start of the text, after a newline, or mid-sentence. A following
+  // colon is an assignment, which the name rules already read.
+  const started = /(?:^|\n|(?<=\s))authorization(?!\s*[:=])\s+(\S+)/gi;
+  for (const match of text.matchAll(started)) {
+    if (ordinaryWord(match[1])) continue;
+    const from = match.index + match[0].length - match[1].length;
+    take(from, from + match[1].replace(/[.,;:!?)]+$/, "").length);
   }
   const mechanism = /oauthbearer["'`]?(?:\s*[:=]\s*|\s+)/gi;
   const noWord = /\d|=$|^(?=.*[+/~_])[._~+/-]{2,}$/;
@@ -604,21 +643,51 @@ const CLEAR_CREDENTIAL = [
   /-----BEGIN [A-Z0-9 ]{0,33}PRIVATE KEY-----/,
   /https?:\/\/\S{0,200}?(?:hooks\.slack(?:-gov)?\.com|webhook\.office\.com|outlook\.office(?:365)?\.com\/webhook)\S*/i,
   /\b(?:xoxe\.)?(?:xox[a-z]|xapp|xwfp)-[A-Za-z0-9-]+/,
-  /\bwss?:\/\/\S/,
+  // A socket address is a credential when it carries a ticket or a token.
+  // A bare host and path is not.
+  /\bwss?:\/\/\S*[?&](?:ticket|token|access_token|sig|signature|key)=[^&\s]{4,}/i,
   /\bgl(?:sa|c)_[A-Za-z0-9_+/=-]{16}/,
   /\bgh[pousr]_[A-Za-z0-9]{20}/,
   /\bgithub_pat_[A-Za-z0-9_]{20}/,
   /\b(?:AKIA|ASIA)[0-9A-Z]{16}\b/,
-  /\bsk-(?:ant-[A-Za-z0-9_-]{20}|proj-[A-Za-z0-9_-]{20}|[A-Za-z0-9]{20})/,
+  /\bsk-(?:(?:ant|proj|svcacct|or-v1)-[A-Za-z0-9_-]{20,}|[A-Za-z0-9]{20,})/,
   /:\/\/[^\s/@:]{1,64}:[^\s/@]{1,128}@/,
-  /\bbearer\s+[A-Za-z0-9._~+/=-]{8,}/i,
   /eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}/,
 ];
+
+// Words that follow an auth scheme in ordinary failure prose. They are not a token.
+const AUTH_PROSE = /^(?:authentication|authorization|authenticated|unauthorized|header|headers|rejected|failed|failure|required|missing|invalid|expired|error|denied|refused|unsupported|mechanism|scheme|challenge|negotiation|handshake)[.,;:!?)]*$/i;
+
+// Bearer or Basic, then a token of at least eight characters. An English word
+// that only names the failure is not a token. A quoted token counts, and so
+// does one that mixes separators.
+function realAuthToken(raw) {
+  const token = String(raw ?? "").replace(/[.,;:!?)]+$/, "");
+  if (token.length < 8 || AUTH_PROSE.test(token)) return false;
+  return /[A-Za-z0-9]/.test(token);
+}
+
+function holdsAuthScheme(text) {
+  // The token stops at a quote, so a challenge such as realm="kafka" is not a token.
+  // A colon stays, so a user and a password in the value still count.
+  const scheme = /\b(?:bearer|basic)\s+(?:"([^"\n]*)"|'([^'\n]*)'|([A-Za-z0-9._~+/=:-]{8,}))/gi;
+  for (const match of text.matchAll(scheme)) {
+    if (realAuthToken(match[1] ?? match[2] ?? match[3] ?? "")) return true;
+  }
+  // A header, including one whose name mixes separators, then a token.
+  // Ordinary failure prose has no assignment. A short word is not a token.
+  const header = /\b(?:proxy-authorization|authorization|x-(?:api-key|auth-token|access-token|authorization))\s*[:=]\s*["']?(?:(?:bearer|basic|token)\s+)?["']?([A-Za-z0-9._~+/=:-]{8,})/gi;
+  for (const match of text.matchAll(header)) {
+    if (realAuthToken(match[1])) return true;
+  }
+  return false;
+}
 
 export function holdsClearCredential(text) {
   const value = String(text ?? "");
   if (!value) return false;
   if (holdsCredentialFlag(value)) return true;
+  if (holdsAuthScheme(value)) return true;
   return CLEAR_CREDENTIAL.some((pattern) => pattern.test(value));
 }
 

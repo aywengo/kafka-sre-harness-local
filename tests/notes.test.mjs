@@ -6,7 +6,7 @@ import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 import {
-  addAgentNote, appendNoteEvent, findNote, formatNotes, listOpenNotes, noteId, parseAgentNotes, promoteNote, readAgent, readJournal,
+  addAgentNote, appendNoteEvent, findNote, formatNotes, listOpenNotes, noteId, outboundNoteText, parseAgentNotes, promoteNote, readAgent, readJournal,
   readNotes, showMemory, writeAgentNotes, memoryPaths, noteLifecycle,
 } from "../src/memory.mjs";
 
@@ -55,6 +55,28 @@ test("a note has the same id wherever it sits in the file, and after the file is
   const rewritten = parseAgentNotes(await readAgent(memoryPaths(memory).agent));
   assert.deepEqual(rewritten.map(noteId).sort(), [noteId(first), noteId(second)].sort());
   assert.equal(rewritten.find((n) => n.text === "First.").until, "2026-12-01", "the expiry is kept");
+});
+
+test("a rewrite leaves an untouched note that holds a credential and still saves the other note", async () => {
+  const memory = await dir();
+  const kept = { at: "2026-11-26T09:00:00.000Z", environment: "stg", until: "", text: "the token is xoxb-1234567890-abcdef" };
+  const other = { at: "2026-11-26T10:00:00.000Z", environment: "stg", until: "", text: "Prod changes only on Tuesdays." };
+  const file = memoryPaths(memory).agent;
+  await writeFile(file, `# Agent memory\n\nLocal notes for the agent that runs this harness.\n\n## ${kept.at} [${kept.environment}]\n\n${kept.text}\n\n## ${other.at} [${other.environment}]\n\n${other.text}\n`);
+  await writeAgentNotes(memory, [kept, { ...other, text: "Prod changes on Wednesdays." }]);
+  const notes = parseAgentNotes(await readAgent(file));
+  assert.equal(notes[0].text, kept.text);
+  assert.equal(notes[1].text, "Prod changes on Wednesdays.");
+  const hidden = (await readNotes(memory, at("2026-11-26T12:00:00.000Z"))).find((note) => note.text === kept.text);
+  assert.match(outboundNoteText(hidden), new RegExp(`note ${hidden.id}`));
+  assert.equal(outboundNoteText(hidden).includes("xoxb-"), false);
+  await assert.rejects(() => writeAgentNotes(memory, [kept, { ...other, text: "the token is xoxb-1234567890-abcdef too" }]), /not saved because it contains a credential/);
+  assert.equal((await readAgent(file)).includes("Wednesdays"), true);
+  assert.equal((await readAgent(file)).includes("abcdef too"), false);
+  await writeAgentNotes(memory, [kept, { at: "2026-11-26T11:00:00.000Z", environment: "stg", until: "", text: "password: Owned by the data team." }]);
+  const saved = await readAgent(file);
+  assert.match(saved, /password: Owned by the data team\./);
+  assert.match(saved, /xoxb-1234567890-abcdef/);
 });
 
 test("a note is open, then expired by itself the day after its until, Europe/Warsaw", async () => {

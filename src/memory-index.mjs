@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import { chmod, lstat, mkdir, readdir, readFile, realpath, rename, unlink } from "node:fs/promises";
 import path from "node:path";
 import { acquireLoopLock, LoopBusyError } from "./lock.mjs";
-import { noteId, parseAgentNotes } from "./memory.mjs";
+import { noteId, outboundNoteText, parseAgentNotes } from "./memory.mjs";
 import { scrubText } from "./scrub.mjs";
 import { dayBounds, isDay, warsawDay } from "./time.mjs";
 
@@ -34,8 +34,9 @@ async function loadSqlite() {
   return sqliteModule;
 }
 
-// 3: the cold archive (memory/archive/YYYY-QN/) is indexed. A version 2 file is rebuilt.
-export const SCHEMA_VERSION = "3";
+// 4: note text is projected before it is indexed. A version 3 file is rebuilt.
+// 3: the cold archive (memory/archive/YYYY-QN/) is indexed.
+export const SCHEMA_VERSION = "4";
 const QUARTER = /^\d{4}-Q[1-4]$/;
 const INDEX_NAME = "memory-index.sqlite";
 const STATE_MODE = 0o700;
@@ -408,7 +409,7 @@ function agentRows(file, noteContext) {
     const life = noteContext.life.get(note.id);
     const event = life.event;
     const body = joinText([
-      note.text,
+      outboundNoteText(note),
       note.environment,
       life.state === "archived" ? event?.reason : "",
       life.state === "promoted" ? [event?.to, event?.ref] : "",
@@ -431,7 +432,15 @@ function noteEventRows(file, text, noteContext) {
       resolved.environment,
       "note",
       row.at,
-      joinText([row.action, row.id, row.reason, row.text, row.to, row.ref, resolved.environment]),
+      joinText([
+        row.action,
+        row.id,
+        row.reason,
+        typeof row.text === "string" ? outboundNoteText({ id: row.id, at: row.at, environment: resolved.environment, text: row.text }) : "",
+        row.to,
+        row.ref,
+        resolved.environment,
+      ]),
       life,
     );
     if (built) rows.push(built);
@@ -467,7 +476,7 @@ function archiveNoteRows(file, text) {
     const life = row.state === "expired"
       ? { state: "open", ref: isDay(row.until) ? row.until : "" }
       : { state: "archived", ref: "" };
-    const built = record(file, environment, "note", row.at, joinText([row.text, environment, row.reason, row.to, row.ref]), life);
+    const built = record(file, environment, "note", row.at, joinText([outboundNoteText({ ...row, environment }), environment, row.reason, row.to, row.ref]), life);
     if (built) rows.push(built);
   }
   return rows;

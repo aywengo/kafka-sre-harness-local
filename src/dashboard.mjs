@@ -684,7 +684,7 @@ async function recentKnowledge(memoryPath, scope = "", now = new Date()) {
     const applies = (row) => !scope || !row.environment || row.environment === scope;
     return {
       decisions: decisions.filter(applies).slice(-5).reverse(),
-      notes: notes.filter(applies).slice(-5).reverse(),
+      notes: notes.filter(applies).slice(-5).reverse().map((note) => ({ ...note, text: outboundNoteText(note) })),
     };
   } catch {
     return { decisions: [], notes: [] };
@@ -1080,19 +1080,25 @@ export function parseTidy(answer, notes) {
     const wanted = item?.action === "remove" ? [item.id] : item?.action === "merge" && Array.isArray(item.ids) ? item.ids : null;
     const valid = wanted && wanted.every((id) => known.has(id)) && new Set(wanted).size === wanted.length && !wanted.some((id) => used.has(id));
     const rows = valid ? wanted.map((id) => notes[known.get(id)]) : [];
-    const mergeText = typeof item?.text === "string" ? scrubText(item.text).trim().slice(0, MAX_NOTE) : "";
+    const rawMerge = typeof item?.text === "string" ? item.text : "";
+    // A clear credential is refused before it is scrubbed. Scrubbing it and
+    // offering the result would hide the credential and still save a note.
+    const mergeText = rawMerge ? scrubText(rawMerge).trim().slice(0, MAX_NOTE) : "";
     // A merged note is prose. One that holds a command, a manifest, a config,
-    // or a verifier claim the model wrote is dropped, never offered to apply.
-    const unsafe = item?.action === "merge" && (hasUnsafeProposalsOrClaims(item.text) || hasUnsafeProposalsOrClaims(mergeText));
+    // a verifier claim, or a clear credential is dropped, never offered to apply.
+    const unsafe = item?.action === "merge" && (holdsClearCredential(rawMerge) || hasUnsafeProposalsOrClaims(rawMerge) || hasUnsafeProposalsOrClaims(mergeText));
     const sound = valid && !unsafe && (item.action === "remove" ? wanted.length === 1 : wanted.length >= 2 && mergeText && new Set(rows.map((row) => row.environment)).size === 1);
     if (!sound) { dropped += 1; continue; }
     wanted.forEach((id) => used.add(id));
     proposals.push({
       action: item.action,
       ids: wanted,
-      reason: oneLine(item.reason ?? "", 300),
+      reason: oneLine(scrubText(String(item.reason ?? "")), 300),
       ...(item.action === "merge" ? { text: mergeText } : {}),
-      notes: wanted.map((id) => ({ id, at: notes[known.get(id)].at, environment: notes[known.get(id)].environment, text: notes[known.get(id)].text })),
+      notes: wanted.map((id) => {
+        const note = notes[known.get(id)];
+        return { id, at: note.at, environment: note.environment, text: outboundNoteText(note) };
+      }),
     });
   }
   return { proposals, dropped };
@@ -1119,8 +1125,10 @@ export async function applyTidy(memoryPath, actions) {
     }
     if (action.action === "merge") {
       const rows = wanted.map((id) => notes[index.get(id)]);
-      const text = String(action.text ?? "").trim();
-      if (!text) throw Object.assign(new Error("A merged note needs text."), { status: 400 });
+      const rawText = String(action.text ?? "");
+      const text = scrubText(rawText).trim();
+      if (!rawText.trim() || !text) throw Object.assign(new Error("A merged note needs text."), { status: 400 });
+      if (holdsClearCredential(rawText) || hasUnsafeProposalsOrClaims(rawText)) throw Object.assign(new Error("A merged note cannot be saved."), { status: 400 });
       if (new Set(rows.map((row) => row.environment)).size !== 1) throw Object.assign(new Error("Only notes about the same environment can be merged."), { status: 400 });
       const newest = wanted.map((id) => index.get(id)).sort((a, b) => a - b).at(-1);
       drop.delete(ids[newest]);

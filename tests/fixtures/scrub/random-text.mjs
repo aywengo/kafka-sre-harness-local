@@ -163,8 +163,8 @@ export function reasonsToHide(text, { free = true } = {}) {
     for (const match of text.matchAll(shape)) places.push([match.index, match.index + match[0].length, "a secret by its shape"]);
   }
   for (const match of text.matchAll(/-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[^"'\n]*/g)) places.push([match.index, match.index + match[0].length, "a private key with no end"]);
-  // Free text also hides a second value glued on with a comma, and a JSON string
-  // that closes on a later line. redactSecrets does not.
+  // Free text also hides every later value glued on with a comma and no space,
+  // and a JSON string that closes on a later line. redactSecrets does not.
   if (free) {
     const glued = /(?<![\w-])(?:[\w.-]{0,32}(?:password|passwd|passphrase|secret|token|api[_-]?key|private[_-]?key|access[_-]?key|credentials?|authorization|pwd)|password\d{1,3})\s*[:=]\s*(?:\[redacted\]|"[^"\n]*"|'[^'\n]*'|[^[\]\s"',;]{1,200}),(?![\s"']|\[redacted\])([^\s"',;)}\]]{1,200})/gi;
     for (const match of text.matchAll(glued)) {
@@ -172,6 +172,15 @@ export function reasonsToHide(text, { free = true } = {}) {
       const tail = match[1];
       const at = match.index + match[0].length - tail.length;
       places.push([at, at + tail.length, "a second value glued on with a comma"]);
+      let to = at + tail.length;
+      while (text[to] === ",") {
+        const next = text[to + 1] ?? "";
+        if (!next || /[\s"']/.test(next) || text.startsWith("[redacted]", to + 1)) break;
+        const rest = /^[^\s"',;)}\]]{1,200}/.exec(text.slice(to + 1));
+        if (!rest) break;
+        places.push([to + 1, to + 1 + rest[0].length, "a second value glued on with a comma"]);
+        to += 1 + rest[0].length;
+      }
     }
     const jsonName = /[\w.-]{0,32}(?:password|passwd|passphrase|secret|token|api[_-]?key|private[_-]?key|access[_-]?key|credentials?)(?:[_.-]?(?:key|value))?(?:\\{0,8}["'])?\s*[:=]\s*"/gi;
     for (const name of text.matchAll(jsonName)) {

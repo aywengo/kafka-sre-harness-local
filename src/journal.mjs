@@ -3,6 +3,7 @@ import { mkdir, readdir, readFile, rename, unlink, writeFile } from "node:fs/pro
 import path from "node:path";
 import { diffFindings, extractFindings, findingKey, groupFindings, resourceLabel } from "./findings.mjs";
 import { memoryPaths, noteId, noteLifecycle, outboundNoteText, parseAgentNotes, readActionsSince, readAgent, readDecisions, readJournal, readNoteEvents } from "./memory.mjs";
+import { scrubText } from "./scrub.mjs";
 import { FRIENDLY_STYLE, markdownParagraphs } from "./style.mjs";
 import { JOURNAL_BRIEFS_DIR, JOURNAL_BRIEF_NAME } from "./briefs.mjs";
 import { dayBounds, warsawClock } from "./time.mjs";
@@ -156,7 +157,7 @@ export async function collectEnvironmentDay({ environment, day, actions, acks = 
     day,
     newFindings,
     resolved,
-    acks: scoped(acks).map((row) => ({ at: row.at, action: row.action === "unack" ? "unack" : "ack", label: oneLine(row.label || row.key, 200), reason: oneLine(row.reason, 300), by: row.by || "", until: row.until || "" })),
+    acks: scoped(acks).map((row) => ({ at: row.at, action: row.action === "unack" ? "unack" : "ack", label: oneLine(row.label || row.key, 200), reason: oneLine(scrubText(row.reason), 300), by: row.by || "", until: row.until || "" })),
     notes: life.events,
     notesOpen: life.open,
     decisions: scoped(decisions).map((row) => ({ at: row.at, title: oneLine(row.title, 200), decision: oneLine(row.decision, 400), because: oneLine(row.because, 400) })),
@@ -167,6 +168,14 @@ export async function collectEnvironmentDay({ environment, day, actions, acks = 
 
 // What happened to the notes of one scope on one day: each was added, or expired by itself, or was
 // archived, restored, extended or promoted, with the time of it; and how many are open when the day ends.
+// Project the note before it is cut. Cutting first can drop the part that shows
+// a credential, and the pointer to the original note goes with it.
+function shownNote(event, limit) {
+  const text = outboundNoteText(event);
+  if (text.startsWith("Text withheld because it may contain a credential.")) return text;
+  return oneLine(text, limit);
+}
+
 function noteLife(notes, noteEvents, day, inScope) {
   const { start, end } = dayBounds(day);
   const { events, openIds } = noteLifecycle(notes, noteEvents, end);
@@ -175,8 +184,8 @@ function noteLife(notes, noteEvents, day, inScope) {
     events: events
       .filter((event) => scoped.has(event.id) && Date.parse(event.at) >= start.getTime())
       .map((event) => ({
-        at: event.at, kind: event.kind, text: oneLine(event.text, event.kind === "added" ? 600 : 200),
-        ...(event.until !== undefined ? { until: event.until } : {}), ...(event.reason ? { reason: oneLine(event.reason, 200) } : {}),
+        at: event.at, kind: event.kind, id: event.id, text: shownNote(event, event.kind === "added" ? 600 : 200),
+        ...(event.until !== undefined ? { until: event.until } : {}), ...(event.reason ? { reason: oneLine(scrubText(event.reason), 200) } : {}),
         ...(event.to ? { to: event.to, ref: oneLine(event.ref, 200) } : {}), ...(event.by ? { by: event.by } : {}),
       })),
     open: [...scoped].filter((id) => openIds.has(id)).length,

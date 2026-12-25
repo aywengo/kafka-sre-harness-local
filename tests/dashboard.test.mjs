@@ -2415,14 +2415,18 @@ async function tidyFixture(extra = []) {
 test("tidy proposals are kept only when they make sense against the notes", async () => {
   const { notes, ids } = await tidyFixture();
   const good = JSON.stringify({ actions: [
-    { action: "merge", ids: [ids[0], ids[1]], text: "vt02-a is owned by team A, who know about it. Token xoxb-1234567890-abcdef.", reason: "same fact" },
+    { action: "merge", ids: [ids[0], ids[1]], text: "vt02-a is owned by team A, who know about it.", reason: "same fact" },
     { action: "remove", id: ids[2], reason: "repeated" },
   ] });
   const parsed = parseTidy(`Here you go:\n${good}\nDone.`, notes);
   assert.equal(parsed.proposals.length, 2);
   assert.equal(parsed.dropped, 0);
   assert.equal(parsed.proposals[0].action, "merge");
-  assert.equal(parsed.proposals[0].text.includes("xoxb-"), false, "scrubbed");
+  assert.equal(parsed.proposals[0].text, "vt02-a is owned by team A, who know about it.");
+  const secretMerge = JSON.stringify({ actions: [
+    { action: "merge", ids: [ids[0], ids[1]], text: "vt02-a is owned by team A, who know about it. Token xoxb-1234567890-abcdef.", reason: "same fact" },
+  ] });
+  assert.deepEqual(parseTidy(secretMerge, notes), { proposals: [], dropped: 1 });
   assert.deepEqual(parsed.proposals[0].notes.map((n) => n.id), [ids[0], ids[1]]);
   assert.equal(parsed.proposals[1].notes[0].text, "Prod changes only on Tuesdays.");
 
@@ -2463,6 +2467,7 @@ test("tidy changes are applied to the notes as they are, or refused and nothing 
   await assert.rejects(() => applyTidy(paths.memoryPath, [{ action: "merge", ids: [ids[0], ids[1]], text: " " }]), /needs text/);
   await assert.rejects(() => applyTidy(paths.memoryPath, [{ action: "remove", id: ids[0] }, { action: "remove", id: ids[0] }]), /only one change/);
   await assert.rejects(() => applyTidy(paths.memoryPath, []), (e) => e.status === 400);
+  await assert.rejects(() => applyTidy(paths.memoryPath, [{ action: "merge", ids: [ids[0], ids[1]], text: "vt02-a is owned by team A. Token xoxb-1234567890-abcdef." }]), (error) => error.status === 400);
   assert.equal(await readFileRaw(file, "utf8"), original, "nothing written");
 
   const done = await applyTidy(paths.memoryPath, [

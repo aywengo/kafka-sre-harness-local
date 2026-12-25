@@ -139,7 +139,12 @@ function joinFields(parts, max) {
 
 export function annotationText(raw, guard = credentialGuard()) {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) return "";
-  return joinFields([shownField(raw.summary, guard), shownField(raw.description, guard)], 240);
+  const summary = shownField(raw.summary, guard);
+  const description = shownField(raw.description, guard);
+  // Each field is clean on its own. A name at the end of one and its value in
+  // the next is withheld as a whole, before either field is cut.
+  if (summary && description && summary !== WITHHELD && description !== WITHHELD && guard.holds(`${summary} ${description}`)) return WITHHELD;
+  return joinFields([summary, description], 240);
 }
 
 export function signGrafana(secret, timestamp, body) {
@@ -413,9 +418,20 @@ function boundField(value, max) {
 
 function claimFor(alert, outgoing) {
   if (alert.confirmed === true) return confirmedClaim(alert, outgoing);
+  let name = typeof alert.alertname === "string" ? alert.alertname : "";
+  let text = typeof alert.claim === "string" ? alert.claim : "";
+  // The alert name and the claim are checked together before either is cut.
+  if (name && text && name !== WITHHELD && text !== WITHHELD) {
+    const pair = `${name} ${text}`;
+    const dirty = outgoing ? outgoing.unsafe(pair) : credentialGuard().holds(pair);
+    if (dirty) {
+      name = WITHHELD;
+      text = WITHHELD;
+    }
+  }
   const said = (label, value) => `${label}: ${value}${value.endsWith(WITHHELD) ? "" : "."}`;
-  const name = boundField(alert.alertname, 80);
-  const text = boundField(alert.claim, 240);
+  name = boundField(name, 80);
+  text = boundField(text, 240);
   const bits = [LEAD];
   if (name) bits.push(said("Alert name", name));
   if (text) bits.push(said("Claim", text));
@@ -1424,7 +1440,7 @@ export async function runWebhookCommand({ positionals, flags, stdout, stderr, en
     if (!info.isFile() || info.size > config.maxBodyBytes) throw new Error("The fixture was refused.");
     const body = await readFile(fixture);
     const result = await postSignedDelivery({ config, integration, body, env, now: new Date() });
-    stdout(`${result.status}\n${scrubText(result.body)}\n`);
+    stdout(`${result.status}\n${redactConfigured(scrubText(result.body), configuredSecrets({ config, env }))}\n`);
     return result.status >= 200 && result.status < 300 ? 0 : 1;
   }
   await assertSecrets(config, env);
