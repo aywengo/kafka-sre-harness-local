@@ -3,7 +3,7 @@ import path from "node:path";
 import { warsawClock } from "./time.mjs";
 import { JOURNAL_BRIEF_NAME } from "./briefs.mjs";
 import { loadRunbooks } from "./runbooks.mjs";
-import { listOpenFlags, listPendingProposals, NOTE_STATES, PROTECTED_SKILLS, outboundNoteText, readDecisions, readDigests, readNotes } from "./memory.mjs";
+import { listOpenFlags, listPendingProposals, NOTE_STATES, PROTECTED_SKILLS, outboundNoteText, readDecisions, readDigests, readNotes, shownReason } from "./memory.mjs";
 import { DREAM_STATUSES, readDreamInbox } from "./memory-dream.mjs";
 import { listIncidents } from "./incidents-memory.mjs";
 import { scrubText } from "./scrub.mjs";
@@ -370,7 +370,10 @@ const stateBadge = { open: "badge-ok", expired: "badge-warn", archived: "badge-u
 function noteLife(note) {
   if (note.state === "open") return note.until ? `holds until ${note.until}` : "no end date";
   if (note.state === "expired") return `expired after ${note.until}`;
-  if (note.state === "archived") return `archived${note.reason ? `: ${scrubText(note.reason)}` : ""}`;
+  if (note.state === "archived") {
+    const reason = shownReason(note.reason, note) ?? scrubText(note.reason);
+    return `archived${note.reason ? `: ${reason}` : ""}`;
+  }
   return `promoted to ${note.to} (${note.ref})`;
 }
 

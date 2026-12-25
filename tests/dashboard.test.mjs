@@ -2449,6 +2449,13 @@ test("tidy proposals are kept only when they make sense against the notes", asyn
   assert.deepEqual(parseTidy(secretMerge, notes), { proposals: [], dropped: 1 });
   assert.deepEqual(parsed.proposals[0].notes.map((n) => n.id), [ids[0], ids[1]]);
   assert.equal(parsed.proposals[1].notes[0].text, "Prod changes only on Tuesdays.");
+  const leakedReason = JSON.stringify({ actions: [
+    { action: "remove", id: ids[3], reason: "repeated token xoxb-1234567890-abcdef" },
+  ] });
+  const withheldReason = parseTidy(leakedReason, notes);
+  assert.equal(withheldReason.proposals.length, 1);
+  assert.match(withheldReason.proposals[0].reason, /Text withheld because it may contain a credential\. See memory\/agent\.md/);
+  assert.equal(withheldReason.proposals[0].reason.includes("xoxb-"), false);
 
   const bad = JSON.stringify({ actions: [
     { action: "remove", id: "9-ffffff" },

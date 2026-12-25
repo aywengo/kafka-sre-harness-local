@@ -182,7 +182,7 @@ function pushTo(map, key, value) {
 }
 
 function renderAgent(notes) {
-  const blocks = notes.map((note) => `## ${note.at}${note.environment ? ` [${note.environment}]` : ""}${note.until ? ` until=${note.until}` : ""}\n\n${note.text}\n`);
+  const blocks = notes.map((note) => `## ${note.at}${note.environment ? ` [${note.environment}]` : ""}${note.until ? ` until=${note.until}` : ""}${note.labeled ? " label" : ""}\n\n${note.text}\n`);
   return `# Agent memory\n\nLocal notes for the agent that runs this harness.\n\n${blocks.join("\n")}`;
 }
 

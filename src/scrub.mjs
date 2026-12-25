@@ -78,7 +78,7 @@ function markJwt(text, mark) {
 const GITHUB_TOKEN = /\bgh[pousr]_[A-Za-z0-9]{20,}\b/g;
 const GITHUB_PAT = /\bgithub_pat_[A-Za-z0-9_]{20,}\b/g;
 const AWS_ACCESS_KEY_ID = /\b(?:AKIA|ASIA)[0-9A-Z]{16}\b/g;
-const API_KEY_PREFIX = /\bsk-(?:ant-[A-Za-z0-9_-]{20,}|proj-[A-Za-z0-9_-]{20,}|[A-Za-z0-9]{20,})\b/g;
+const API_KEY_PREFIX = /\bsk-(?:(?:ant|proj|svcacct|or-v1)-[A-Za-z0-9_-]{20,}|[A-Za-z0-9_-]{20,})\b/g;
 
 // Free text from a cluster or an incident is not a credential field by name, so
 // it can echo a credential back. This adds the shapes it can carry: an
@@ -407,8 +407,13 @@ function markListed(text, mark, first) {
   // reading into it would leave a closing bracket to grow on the next pass.
   const sig = /[?&]sig=([^&#\s"'`,;)}\]\[]+)/gid;
   for (const match of text.matchAll(sig)) {
-    if (match[1].length < 8 || match[1] === "[redacted]") continue;
-    take(match.indices[1][0], match.indices[1][1]);
+    let from = match.indices[1][0];
+    let to = match.indices[1][1];
+    // A sentence period is not part of the value. A JSON delimiter is already
+    // outside the match, and the value itself still has to be eight characters.
+    if (text[to - 1] === "." && to - from > 8) to -= 1;
+    if (to - from < 8 || text.slice(from, to) === "[redacted]") continue;
+    take(from, to);
   }
   const redis = /:\/\/:(\d{1,5},[^\s@]{0,180}\/[^\s@]{0,80})@/g;
   for (const match of text.matchAll(redis)) {
@@ -650,21 +655,24 @@ const CLEAR_CREDENTIAL = [
   /\bgh[pousr]_[A-Za-z0-9]{20}/,
   /\bgithub_pat_[A-Za-z0-9_]{20}/,
   /\b(?:AKIA|ASIA)[0-9A-Z]{16}\b/,
-  /\bsk-(?:(?:ant|proj|svcacct|or-v1)-[A-Za-z0-9_-]{20,}|[A-Za-z0-9]{20,})/,
+  /\bsk-(?:(?:ant|proj|svcacct|or-v1)-[A-Za-z0-9_-]{20,}|[A-Za-z0-9_-]{20,})/,
   /:\/\/[^\s/@:]{1,64}:[^\s/@]{1,128}@/,
   /eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}/,
 ];
 
 // Words that follow an auth scheme in ordinary failure prose. They are not a token.
-const AUTH_PROSE = /^(?:authentication|authorization|authenticated|unauthorized|header|headers|rejected|failed|failure|required|missing|invalid|expired|error|denied|refused|unsupported|mechanism|scheme|challenge|negotiation|handshake)[.,;:!?)]*$/i;
+const AUTH_PROSE_WORD = /^(?:authentication|authorization|authenticated|unauthorized|header|headers|rejected|failed|failure|required|missing|invalid|expired|error|denied|refused|unsupported|mechanism|scheme|challenge|negotiation|handshake|credential|credentials)$/i;
 
 // Bearer or Basic, then a token of at least eight characters. An English word
-// that only names the failure is not a token. A quoted token counts, and so
-// does one that mixes separators.
+// that only names the failure is not a token, including expired credentials
+// written as one hyphenated word. A quoted token counts, and so does one that
+// mixes separators.
 function realAuthToken(raw) {
   const token = String(raw ?? "").replace(/[.,;:!?)]+$/, "");
-  if (token.length < 8 || AUTH_PROSE.test(token)) return false;
-  return /[A-Za-z0-9]/.test(token);
+  if (token.length < 8 || !/[A-Za-z0-9]/.test(token)) return false;
+  const words = token.split(/[\s-]+/).filter(Boolean);
+  if (words.length > 0 && words.every((word) => AUTH_PROSE_WORD.test(word))) return false;
+  return true;
 }
 
 function holdsAuthScheme(text) {

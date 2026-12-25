@@ -75,7 +75,8 @@ test("a rewrite leaves an untouched note that holds a credential and still saves
   assert.equal((await readAgent(file)).includes("abcdef too"), false);
   await writeAgentNotes(memory, [kept, { at: "2026-11-26T11:00:00.000Z", environment: "stg", until: "", text: "password: Owned by the data team." }]);
   const saved = await readAgent(file);
-  assert.match(saved, /password: Owned by the data team\./);
+  assert.match(saved, /password: \[redacted\] by the data team\./);
+  assert.equal(saved.includes("Owned by the data team"), false);
   assert.match(saved, /xoxb-1234567890-abcdef/);
 });
 
@@ -121,6 +122,14 @@ test("archive, restore and extend: each is a line, and each makes sense only for
   await assert.rejects(() => appendNoteEvent(memory, note.id, { action: "delete" }, T0), /archived, restored, or promoted/);
   // Nothing was lost: every change is a line, and the note itself was never rewritten.
   assert.equal((await readJournal(memoryPaths(memory).notes)).length, 4);
+  const secret = "xoxb-1234567890-abcdef";
+  await appendNoteEvent(memory, note.id, { action: "archive", reason: `rotated ${secret}`, by: "rome" }, at("2026-12-06T10:00:00.000Z"));
+  const hiddenReason = (await readNotes(memory, at("2026-12-06T10:00:00.000Z")))[0];
+  const lines = formatNotes([hiddenReason]).join("\n");
+  assert.match(lines, /Text withheld because it may contain a credential/);
+  assert.match(lines, new RegExp(`note ${hiddenReason.id}`));
+  assert.equal(lines.includes(secret), false);
+  assert.equal(lines.includes("rotated"), false);
   assert.equal(parseAgentNotes(await readAgent(memoryPaths(memory).agent)).length, 1);
 });
 

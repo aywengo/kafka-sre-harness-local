@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import { chmod, lstat, mkdir, readdir, readFile, realpath, rename, unlink } from "node:fs/promises";
 import path from "node:path";
 import { acquireLoopLock, LoopBusyError } from "./lock.mjs";
-import { noteId, outboundNoteText, parseAgentNotes } from "./memory.mjs";
+import { noteId, outboundNoteText, parseAgentNotes, shownReason } from "./memory.mjs";
 import { scrubText } from "./scrub.mjs";
 import { dayBounds, isDay, warsawDay } from "./time.mjs";
 
@@ -34,9 +34,10 @@ async function loadSqlite() {
   return sqliteModule;
 }
 
+// 5: a clear credential in a note reason is withheld before the row is indexed.
 // 4: note text is projected before it is indexed. A version 3 file is rebuilt.
 // 3: the cold archive (memory/archive/YYYY-QN/) is indexed.
-export const SCHEMA_VERSION = "4";
+export const SCHEMA_VERSION = "5";
 const QUARTER = /^\d{4}-Q[1-4]$/;
 const INDEX_NAME = "memory-index.sqlite";
 const STATE_MODE = 0o700;
@@ -411,7 +412,7 @@ function agentRows(file, noteContext) {
     const body = joinText([
       outboundNoteText(note),
       note.environment,
-      life.state === "archived" ? event?.reason : "",
+      life.state === "archived" ? shownReason(event?.reason, note) ?? event?.reason : "",
       life.state === "promoted" ? [event?.to, event?.ref] : "",
     ]);
     const built = record(file, note.environment, "note", note.at, body, life);
@@ -435,7 +436,7 @@ function noteEventRows(file, text, noteContext) {
       joinText([
         row.action,
         row.id,
-        row.reason,
+        shownReason(row.reason, note ?? row) ?? row.reason,
         typeof row.text === "string" ? outboundNoteText({ id: row.id, at: row.at, environment: resolved.environment, text: row.text }) : "",
         row.to,
         row.ref,
@@ -476,7 +477,7 @@ function archiveNoteRows(file, text) {
     const life = row.state === "expired"
       ? { state: "open", ref: isDay(row.until) ? row.until : "" }
       : { state: "archived", ref: "" };
-    const built = record(file, environment, "note", row.at, joinText([outboundNoteText({ ...row, environment }), environment, row.reason, row.to, row.ref]), life);
+    const built = record(file, environment, "note", row.at, joinText([outboundNoteText({ ...row, environment }), environment, shownReason(row.reason, row) ?? row.reason, row.to, row.ref]), life);
     if (built) rows.push(built);
   }
   return rows;

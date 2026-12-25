@@ -38,6 +38,7 @@ import {
   readDigests,
   readRecentActions,
   outboundNoteText,
+  shownReason,
   writeAgentNotes,
   writeDigest,
 } from "./memory.mjs";
@@ -761,7 +762,10 @@ export async function recordNote(options) {
   const environment = await assertKnownEnvironment(configPath, options.environment);
   if (holdsClearCredential(resource) || holdsClearCredential(text)) throw new Error(NOTE_NOT_SAVED);
   const note = resource ? `${resource}: ${text}` : text;
-  await addAgentNote(memoryPath, note, now ?? new Date(), { environment, until: options.until });
+  // The resource was checked apart from the text. Only that provenance keeps
+  // ordinary words after a label the scrubber would otherwise hide.
+  const labeled = /^(password|token|secret)$/.test(resource);
+  await addAgentNote(memoryPath, note, now ?? new Date(), { environment, until: options.until, labeled });
   return { environment };
 }
 
@@ -1093,7 +1097,7 @@ export function parseTidy(answer, notes) {
     proposals.push({
       action: item.action,
       ids: wanted,
-      reason: oneLine(scrubText(String(item.reason ?? "")), 300),
+      reason: shownReason(item.reason) ?? oneLine(scrubText(String(item.reason ?? "")), 300),
       ...(item.action === "merge" ? { text: mergeText } : {}),
       notes: wanted.map((id) => {
         const note = notes[known.get(id)];

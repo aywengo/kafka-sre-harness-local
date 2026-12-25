@@ -2,7 +2,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { mkdir, readdir, readFile, rename, unlink, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { diffFindings, extractFindings, findingKey, groupFindings, resourceLabel } from "./findings.mjs";
-import { memoryPaths, noteId, noteLifecycle, outboundNoteText, parseAgentNotes, readActionsSince, readAgent, readDecisions, readJournal, readNoteEvents } from "./memory.mjs";
+import { memoryPaths, noteId, noteLifecycle, outboundNoteText, parseAgentNotes, readActionsSince, readAgent, readDecisions, readJournal, readNoteEvents, shownReason } from "./memory.mjs";
 import { scrubText } from "./scrub.mjs";
 import { FRIENDLY_STYLE, markdownParagraphs } from "./style.mjs";
 import { JOURNAL_BRIEFS_DIR, JOURNAL_BRIEF_NAME } from "./briefs.mjs";
@@ -185,7 +185,7 @@ function noteLife(notes, noteEvents, day, inScope) {
       .filter((event) => scoped.has(event.id) && Date.parse(event.at) >= start.getTime())
       .map((event) => ({
         at: event.at, kind: event.kind, id: event.id, text: shownNote(event, event.kind === "added" ? 600 : 200),
-        ...(event.until !== undefined ? { until: event.until } : {}), ...(event.reason ? { reason: oneLine(scrubText(event.reason), 200) } : {}),
+        ...(event.until !== undefined ? { until: event.until } : {}), ...(event.reason ? { reason: shownReason(event.reason, event) ?? oneLine(scrubText(event.reason), 200) } : {}),
         ...(event.to ? { to: event.to, ref: oneLine(event.ref, 200) } : {}), ...(event.by ? { by: event.by } : {}),
       })),
     open: [...scoped].filter((id) => openIds.has(id)).length,

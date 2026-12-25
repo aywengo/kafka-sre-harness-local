@@ -1519,9 +1519,12 @@ export function parseAgentNotes(markdown) {
       const newline = block.indexOf("\n");
       const header = (newline === -1 ? block : block.slice(0, newline)).trim();
       const text = newline === -1 ? "" : block.slice(newline + 1).trim();
-      // "<time>", "<time> [environment]", and either with " until=YYYY-MM-DD" after it
-      const match = /^(\S+)(?:\s+\[([^\]]+)\])?(?:\s+until=(\d{4}-\d{2}-\d{2}))?$/.exec(header);
-      return { at: match ? match[1] : header, environment: match?.[2] ?? "", until: match?.[3] ?? "", text };
+      // "<time>", "<time> [environment]", and either with " until=YYYY-MM-DD" after it.
+      // " label" is recorded only when the resource was saved apart from the text.
+      const match = /^(\S+)(?:\s+\[([^\]]+)\])?(?:\s+until=(\d{4}-\d{2}-\d{2}))?(?:\s+(label))?$/.exec(header);
+      const note = { at: match ? match[1] : header, environment: match?.[2] ?? "", until: match?.[3] ?? "", text };
+      if (match?.[4] === "label") note.labeled = true;
+      return note;
     })
     .filter((note) => note.text);
 }
@@ -1548,22 +1551,33 @@ const NOTE_REFUSED = "This note was not saved because it contains a credential. 
 // as it is, and the text names it.
 export function outboundNoteText(note) {
   const raw = String(note?.text ?? "");
-  if (!holdsClearCredential(raw)) return maskNoteText(raw);
+  if (!holdsClearCredential(raw)) return maskNoteText(raw, { labeled: note?.labeled === true });
   const id = typeof note?.id === "string" && note.id
     ? note.id
     : noteId({ at: note?.at ?? "", environment: note?.environment ?? "", text: raw });
   return `Text withheld because it may contain a credential. See memory/agent.md (note ${id}).`;
 }
 
+// A reason is not note text. A clear credential is withheld whole, before anyone
+// clips or joins it. Null means the caller keeps its own scrub.
+export function shownReason(reason, note) {
+  const raw = String(reason ?? "");
+  if (!raw || !holdsClearCredential(raw)) return null;
+  const id = typeof note?.id === "string" && note.id ? ` (note ${note.id})` : "";
+  return `Text withheld because it may contain a credential. See memory/agent.md${id}.`;
+}
+
 // The mask used when a note is saved and when it is read back out. A resource
-// whose name is password, token or secret is a label: the words after it stay
-// when they are ordinary prose. Any other assignment is still scrubbed, so a
-// value that appears only once the label and the text sit together is hidden.
+// named password, token or secret keeps the ordinary words after it only when
+// that resource was saved apart from the text. Free text is not given that
+// label, so a value the scrubber hides stays hidden. Any other assignment is
+// still scrubbed.
 const NOTE_LABEL = /^(password|token|secret): (\S+)([\s\S]*)$/;
 
-export function maskNoteText(raw) {
+export function maskNoteText(raw, options = {}) {
   const text = String(raw ?? "");
   const scrubbed = scrubText(text);
+  if (options.labeled !== true) return scrubbed;
   const labeled = NOTE_LABEL.exec(text);
   if (!labeled) return scrubbed;
   const [, label, first, tail] = labeled;
@@ -1573,12 +1587,20 @@ export function maskNoteText(raw) {
   return text;
 }
 
+function noteHeading(note) {
+  const environment = note.environment ? ` [${note.environment}]` : "";
+  const until = note.until ? ` until=${note.until}` : "";
+  const label = note.labeled ? " label" : "";
+  return `## ${note.at}${environment}${until}${label}`;
+}
+
 export async function addAgentNote(dir, text, now = new Date(), options = {}) {
   const raw = String(text ?? "");
   // recordNote has already checked the resource and the text apart, and scrubbed
   // each one, so joining them cannot be read as a new assignment.
   if (!options.scrubbed && holdsClearCredential(raw)) throw new Error(NOTE_REFUSED);
-  const note = (options.scrubbed ? raw : maskNoteText(raw)).trim().slice(0, MAX_FREE_TEXT);
+  const labeled = options.labeled === true;
+  const note = (options.scrubbed ? raw : maskNoteText(raw, { labeled })).trim().slice(0, MAX_FREE_TEXT);
   if (!note) throw new Error("An agent note needs text.");
   const environment = String(options.environment ?? "").trim();
   if (environment && !NOTE_ENVIRONMENT.test(environment)) throw new Error("A note's environment is a name of letters, digits, dots, dashes or underscores.");
@@ -1589,7 +1611,7 @@ export async function addAgentNote(dir, text, now = new Date(), options = {}) {
     if (until < warsawDay(now)) throw new Error("A note's until cannot be before today.");
   }
   const file = memoryPaths(dir).agent;
-  const block = `## ${now.toISOString()}${environment ? ` [${environment}]` : ""}${until ? ` until=${until}` : ""}\n\n${note}\n`;
+  const block = `${noteHeading({ at: now.toISOString(), environment, until, labeled })}\n\n${note}\n`;
   return withMemoryLock(dir, "memory:note", async () => {
     const existing = (await readAgent(file)).trim();
     const next = existing
@@ -1740,7 +1762,7 @@ export async function appendNoteEvent(dir, ref, fields, now = new Date()) {
   if (action === "archive") {
     if (note.state === "archived") throw new Error("That note is already archived.");
     if (note.state === "promoted") throw new Error("That note was promoted; restore it first if it should be archived instead.");
-    event.reason = scrub(fields.reason || "").trim();
+    event.reason = shownReason(fields.reason, note) ?? scrub(fields.reason || "").trim();
   } else if (action === "restore") {
     const until = String(fields.until ?? "").trim();
     if (note.state === "open" && !until) throw new Error("That note is already open. Give an until to extend it.");
@@ -1795,10 +1817,11 @@ export function formatNotes(notes, { now = new Date() } = {}) {
   if (notes.length === 0) return ["(none)"];
   return notes.map((note) => {
     const scope = note.environment ? ` [${note.environment}]` : "";
+    const reason = shownReason(note.reason, note) ?? note.reason;
     const life = note.state === "open"
       ? (note.until ? `open until ${note.until}` : "open")
       : note.state === "expired" ? `expired ${note.until}`
-        : note.state === "archived" ? `archived${note.reason ? `: ${note.reason}` : ""}`
+        : note.state === "archived" ? `archived${reason ? `: ${reason}` : ""}`
           : `promoted to ${note.to} (${note.ref})`;
     const text = outboundNoteText(note).replace(/\s+/g, " ").trim();
     return `${note.id}  ${String(note.at).slice(0, 10)}${scope}  ${life}\n    ${text.length > 160 ? `${text.slice(0, 160)}…` : text}`;
@@ -2047,13 +2070,14 @@ export async function writeAgentNotes(dir, notes) {
       const environment = String(source.environment ?? "").trim();
       if (environment && !NOTE_ENVIRONMENT.test(environment)) throw new Error("A note's environment is a name of letters, digits, dots, dashes or underscores.");
       const until = source.until && isDay(source.until) ? source.until : "";
+      const labeled = Boolean(note.labeled || kept?.labeled);
       let text = kept ? kept.text : "";
       if (!kept) {
         if (holdsClearCredential(note.text)) throw new Error(NOTE_REFUSED);
-        text = maskNoteText(note.text).trim().slice(0, MAX_FREE_TEXT);
+        text = maskNoteText(note.text, { labeled }).trim().slice(0, MAX_FREE_TEXT);
       }
       if (!text) throw new Error("A note needs text.");
-      blocks.push(`## ${note.at}${environment ? ` [${environment}]` : ""}${until ? ` until=${until}` : ""}\n\n${text}\n`);
+      blocks.push(`${noteHeading({ at: note.at, environment, until, labeled })}\n\n${text}\n`);
     }
     const next = `# Agent memory\n\nLocal notes for the agent that runs this harness.\n\n${blocks.join("\n")}`;
     await atomicWrite(file, next);

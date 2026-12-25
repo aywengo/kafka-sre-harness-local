@@ -6,9 +6,9 @@ import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 import { loadJson } from "../src/clusters.mjs";
-import { addAgentNote, appendAction, redactSecrets } from "../src/memory.mjs";
+import { addAgentNote, appendAction, outboundNoteText, redactSecrets } from "../src/memory.mjs";
 import { collectCluster, rootCauseOf, summarizeEvents, summarizeKafka, summarizeKafkaConnect, summarizeKafkaConnector } from "../src/k8s.mjs";
-import { holdsCredentialFlag, scrubText } from "../src/scrub.mjs";
+import { holdsClearCredential, holdsCredentialFlag, scrubText } from "../src/scrub.mjs";
 import { triage } from "../src/triage.mjs";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
@@ -504,6 +504,19 @@ test("free text hides a second value, a closed JSON line, and the other forms th
   assert.equal(scrubText(`{"password":"a\n${secret}"}`), '{"password":[redacted]}');
   assert.equal(scrubText(`redis://:9092,${secret}/x@db`), "redis://:[redacted]@db");
   for (const [text, out] of kept) assert.equal(scrubText(text), out, text);
+  assert.equal(scrubText(`https://example.com/hook?sig=${secret}.`), `https://example.com/hook?sig=[redacted].`);
+  assert.equal(scrubText(`{"u":"https://example.com/hook?sig=${secret}"}`), `{"u":"https://example.com/hook?sig=[redacted]"}`);
+  assert.equal(holdsClearCredential("bearer credentials expired"), false);
+  assert.equal(holdsClearCredential("basic credentials have expired"), false);
+  assert.equal(holdsClearCredential("authorization: Bearer expired-credentials"), false);
+  const prose = await addAgentNote(await mkdtemp(path.join(tmpdir(), "ksre-auth-prose-")), "bearer credentials expired after the broker restarted", new Date("2026-12-12T08:00:00Z"));
+  assert.match(prose, /bearer \[redacted\] expired after the broker restarted/);
+  const mixed = ["sk", ["ab", "cd"].join("_"), "e".repeat(16)].join("-");
+  assert.equal(holdsClearCredential(`see ${mixed} there`), true);
+  assert.equal(scrubText(`see ${mixed} there`).includes(mixed), false);
+  const outbound = outboundNoteText({ id: "note123456", text: `see ${mixed} there` });
+  assert.equal(outbound.includes(mixed), false);
+  assert.match(outbound, /Text withheld because it may contain a credential/);
   const dir = await mkdtemp(path.join(tmpdir(), "ksre-note-forms-"));
   try {
     const memory = path.join(dir, "memory");

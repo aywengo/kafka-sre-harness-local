@@ -885,7 +885,7 @@ test("the archive moves what ended more than 90 days ago, shrinks the hot files,
   for (const name of files) assert.equal(await text(path.join(dir, name)), bytes[name], name);
 
   // Recall searches the archive, inside one environment.
-  assert.equal(SCHEMA_VERSION, "4");
+  assert.equal(SCHEMA_VERSION, "5");
   const recall = (query, extra = {}) => recallMemory({ repoRoot: repo, env: "prod", query, now: NOW.toISOString(), ...extra });
   const note = await recall("NOTE_ARCHIVED_OLD");
   assert.equal(note.length, 1);
