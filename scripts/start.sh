@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Start the local dashboard and the Pi web UI, after checking Node.js and Pi.
 #
-# Node.js 22.19 or newer is what Pi requires (the harness itself accepts 20).
+# Pi needs Node.js 22.19 or newer. The harness needs 22.16.0, when node:sqlite includes FTS5.
 # When `node` or `pi` is missing, this installs it if the machine can: Homebrew
 # for Node, and `npm install -g --ignore-scripts` for Pi, the same command the
 # docs give. It does not use sudo. When neither Homebrew nor npm can do it,
