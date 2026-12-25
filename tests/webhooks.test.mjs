@@ -7,6 +7,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
+import { addAgentNote } from "../src/memory.mjs";
 import { triage } from "../src/triage.mjs";
 import {
   LAG_UNVERIFIED,
@@ -1566,4 +1567,158 @@ test("two Grafana integrations that share an occurrence id are not one trusted l
   })}\n`);
   assert.equal(await trustedOccurrence(minimal, incidentId), null);
   assert.equal(await trustedOccurrence(minimal, incidentId, { cluster: "demo", namespace: "kafka" }), null);
+});
+
+function grafanaOnlyConfig(port = 8788) {
+  return parseWebhookConfig({
+    enabled: true,
+    host: "127.0.0.1",
+    port,
+    maxBodyBytes: 262144,
+    tls: { certFile: "", keyFile: "" },
+    integrations: [{
+      id: "grafana-orders",
+      provider: "grafana",
+      secretEnv: "GRAFANA_WEBHOOK_SECRET",
+      rules: [{ labels: { service: "orders" }, cluster: "demo", namespace: "kafka" }],
+    }],
+  });
+}
+
+test("a webhook report and an agent note hide the credential forms that still showed", async () => {
+  const secret = "QaForm91";
+  const forms = [
+    `password=one,${secret}`,
+    `{"password":"a\n${secret}"}`,
+    `{"password":"a\t${secret}"}`,
+    `authorization ${secret}`,
+    `redis://:9092,${secret}/x@db`,
+    `{"name":"KAFKA_PASSWORD","value":"${secret}"}`,
+    `{"value":"${secret}","name":"KAFKA_PASSWORD"}`,
+    `pwd=${secret}`,
+    `password1=${secret}`,
+    `password=[redacted],${secret}`,
+    `the password is ${secret}`,
+    `\u201cpassword\u201d: \u201c${secret}\u201d`,
+    `["--password","${secret}"]`,
+    `["--password", "${secret}"]`,
+    `https://example.com/hook?sig=${secret}`,
+    `OAUTHBEARER a7${secret}`,
+    `sasl OAUTHBEARER "${secret}"`,
+    `{"oauthbearer":"${secret}"}`,
+    "OAUTHBEARER +/+/",
+    "OAUTHBEARER ErRoR==",
+  ];
+  const box = await harness({ config: grafanaOnlyConfig() });
+  const body = groupBody(forms.map((summary, index) => oneAlert({
+    fingerprint: `formprint${String(index).padStart(2, "0")}x`,
+    startsAt: `2026-12-21T08:${String(index).padStart(2, "0")}:00.000Z`,
+    summary,
+  })));
+  const result = await deliver(box.runtime, "grafana", "grafana-orders", body, grafanaHeaders(body));
+  assert.equal(result.status, 200, JSON.stringify(result.body));
+  const reports = [];
+  for (const name of await reportsOf(box.runtime.outbox)) {
+    reports.push(await readFile(path.join(box.runtime.outbox, "webhooks", name), "utf8"));
+  }
+  assert.equal(reports.length, forms.length);
+  const joined = reports.join("\n");
+  assert.equal(joined.includes(secret), false, joined);
+  assert.equal(joined.includes("+/+/"), false, joined);
+  assert.equal(joined.includes("ErRoR=="), false, joined);
+  assert.match(joined, /pwd=\[redacted\]/);
+  assert.match(joined, /password1=\[redacted\]/);
+  assert.equal(joined.includes("Text withheld because it may contain a credential"), false);
+  const memory = path.join(box.dir, "memory");
+  for (const text of forms) await addAgentNote(memory, text, new Date("2026-12-21T09:00:00Z"));
+  await addAgentNote(memory, joined, new Date("2026-12-21T09:01:00Z"));
+  const note = await readFile(path.join(memory, "agent.md"), "utf8");
+  assert.equal(note.includes(secret), false, note);
+  assert.equal(note.includes("+/+/"), false, note);
+  await rm(box.dir, { recursive: true, force: true });
+});
+
+test("a webhook report replaces a configured secret that spans the claim and keeps the words around it", async () => {
+  const span = "tail end. Provider: graf";
+  const box = await harness({
+    config: grafanaOnlyConfig(),
+    env: { GRAFANA_WEBHOOK_SECRET: span },
+  });
+  const body = groupBody([oneAlert({
+    fingerprint: "spanprint01",
+    startsAt: "2026-12-21T08:30:00.000Z",
+    summary: "Lag tail end",
+  })]);
+  const result = await deliver(box.runtime, "grafana", "grafana-orders", body, grafanaHeaders(body, STAMP, span));
+  assert.equal(result.status, 200, JSON.stringify(result.body));
+  const [name] = await reportsOf(box.runtime.outbox);
+  const report = await readFile(path.join(box.runtime.outbox, "webhooks", name), "utf8");
+  assert.equal(report.includes(span), false, report);
+  assert.match(report, /Lag \[redacted\]ana/);
+  assert.match(report, /Integration: grafana-orders/);
+  assert.equal(report.includes("Text withheld because it may contain a credential"), false);
+  assert.equal(box.seen.at(-1).incident.text.includes(span), false);
+  const memory = path.join(box.dir, "memory");
+  await addAgentNote(memory, report, new Date("2026-12-21T09:00:00Z"));
+  const note = await readFile(path.join(memory, "agent.md"), "utf8");
+  assert.equal(note.includes(span), false, note);
+  assert.match(note, /Lag \[redacted\]ana/);
+  await rm(box.dir, { recursive: true, force: true });
+});
+
+test("webhooks deliver does not print a credential-shaped id", async () => {
+  const key = "AKIAIOSFODNN7EXAMPLE";
+  const ordinary = "abc123fingerprint";
+  const config = grafanaOnlyConfig(0);
+  const box = await harness({ config, now: new Date() });
+  const server = await startWebhookServer(config, box.runtime, null);
+  try {
+    const port = server.address().port;
+    const file = path.join(box.dir, "receiver.json");
+    await writeFile(file, JSON.stringify({
+      enabled: true,
+      host: "127.0.0.1",
+      port,
+      maxBodyBytes: 262144,
+      tls: { certFile: "", keyFile: "" },
+      integrations: [{
+        id: "grafana-orders",
+        provider: "grafana",
+        secretEnv: "GRAFANA_WEBHOOK_SECRET",
+        rules: [{ labels: { service: "orders" }, cluster: "demo", namespace: "kafka" }],
+      }],
+    }));
+    const posted = path.join(box.dir, "alerts.json");
+    await writeFile(posted, groupBody([
+      oneAlert({ fingerprint: key, startsAt: "2026-12-21T08:00:00.000Z", summary: "orders lag" }),
+      oneAlert({ fingerprint: ordinary, startsAt: "2026-12-21T08:01:00.000Z", summary: "orders lag again" }),
+    ]));
+    let stdout = "";
+    let stderr = "";
+    const code = await runWebhookCommand({
+      positionals: ["deliver"],
+      flags: { config: file, fixture: posted, integration: "grafana-orders" },
+      stdout: (chunk) => { stdout += chunk; },
+      stderr: (chunk) => { stderr += chunk; },
+      env: SECRETS,
+      loadClusters: async () => CLUSTERS,
+    });
+    assert.equal(code, 0, stderr + stdout);
+    assert.equal(stdout.includes(key), false, stdout);
+    assert.match(stdout, new RegExp(ordinary));
+    const reports = [];
+    for (const name of await reportsOf(box.runtime.outbox)) {
+      reports.push(await readFile(path.join(box.runtime.outbox, "webhooks", name), "utf8"));
+    }
+    assert.ok(reports.length >= 1, stdout);
+    for (const report of reports) assert.equal(report.includes(key), false, report);
+    const memory = path.join(box.dir, "notes");
+    await addAgentNote(memory, `${stdout}\n${reports.join("\n")}`, new Date("2026-12-21T09:00:00Z"));
+    const note = await readFile(path.join(memory, "agent.md"), "utf8");
+    assert.equal(note.includes(key), false, note);
+    assert.match(note, new RegExp(ordinary));
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+    await rm(box.dir, { recursive: true, force: true });
+  }
 });

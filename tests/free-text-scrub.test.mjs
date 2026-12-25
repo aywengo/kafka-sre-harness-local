@@ -444,3 +444,80 @@ test("an agent note keeps no bare token, from addAgentNote or from memory agent 
     await rm(dir, { recursive: true, force: true });
   }
 });
+
+test("free text hides a second value, a closed JSON line, and the other forms that still showed", async () => {
+  const secret = "QaForm91";
+  const hidden = [
+    `password=one,${secret}`,
+    `password=one secret=${secret}`,
+    `{"password":"a\n${secret}"}`,
+    `{"password":"a\t${secret}"}`,
+    `authorization ${secret}`,
+    `Authorization ${secret}`,
+    `redis://:9092,${secret}/x@db`,
+    `{"name":"KAFKA_PASSWORD","value":"${secret}"}`,
+    `{"value":"${secret}","name":"KAFKA_PASSWORD"}`,
+    `{"name": "KAFKA_PASSWORD", "value": "${secret}"}`,
+    `pwd=${secret}`,
+    `password1=${secret}`,
+    `password=[redacted],${secret}`,
+    `the password is ${secret}`,
+    `\u201cpassword\u201d: \u201c${secret}\u201d`,
+    `["--password","${secret}"]`,
+    `["--password", "${secret}"]`,
+    `https://example.com/hook?sig=${secret}`,
+    `OAUTHBEARER a7${secret}`,
+    `sasl OAUTHBEARER "${secret}"`,
+    `oauthbearer=${secret}7`,
+    `OAUTHBEARER " ${secret}"`,
+    `{"oauthbearer":"${secret}"}`,
+    "OAUTHBEARER +/+/",
+    "OAUTHBEARER=-._~+/",
+    "OAUTHBEARER ErRoR==",
+  ];
+  const kept = [
+    ["the password is set", "the password is set"],
+    ["the password is not stored here", "the password is not stored here"],
+    ["authorization failed for User:demo", "authorization failed for User:demo"],
+    ["PLAINTEXT://:9092", "PLAINTEXT://:9092"],
+    ["listeners=PLAINTEXT://0.0.0.0:9092,CONTROLLER://:9093", "listeners=PLAINTEXT://0.0.0.0:9092,CONTROLLER://:9093"],
+    [`redis://:123/${secret}@db`, `redis://:123/${secret}@db`],
+    [`pass=${secret}`, `pass=${secret}`],
+    [`db_pwd=${secret}`, `db_pwd=${secret}`],
+    ["SASL OAUTHBEARER authentication failed", "SASL OAUTHBEARER authentication failed"],
+    ["sasl.oauthbearer.token.endpoint.url=https://idp.example.com/token", "sasl.oauthbearer.token.endpoint.url=https://idp.example.com/token"],
+    ["sasl.mechanism=OAUTHBEARER: no login", "sasl.mechanism=OAUTHBEARER: no login"],
+    ['--password="foo",orders', "--password=[redacted] ,orders"],
+    [`{"name":"KAFKA_PASSWORD_OLD","value":"${secret}"}`, `{"name":"KAFKA_PASSWORD_OLD","value":"${secret}"}`],
+    ['{"password":[redacted],"name":"orders"}', '{"password":[redacted],"name":"orders"}'],
+    ['login password="a BOUNDARY pod\nnext line', "login password=[redacted]\nnext line"],
+    [`password => "${secret}"`, `password =[redacted] "${secret}"`],
+  ];
+  for (const text of hidden) {
+    const out = scrubText(text);
+    assert.equal(out.includes(secret), false, `${JSON.stringify(text)} -> ${JSON.stringify(out)}`);
+    if (text.includes("OAUTHBEARER")) assert.equal(out.includes("OAUTHBEARER"), true, out);
+    assert.equal(scrubText(out), out, text);
+  }
+  assert.equal(scrubText(`\u201cpassword\u201d: \u201c${secret}\u201d`), "\u201cpassword\u201d: \u201c[redacted]\u201d");
+  assert.equal(scrubText(`{"password":"a\n${secret}"}`), '{"password":[redacted]}');
+  assert.equal(scrubText(`redis://:9092,${secret}/x@db`), "redis://:[redacted]@db");
+  for (const [text, out] of kept) assert.equal(scrubText(text), out, text);
+  const dir = await mkdtemp(path.join(tmpdir(), "ksre-note-forms-"));
+  try {
+    const memory = path.join(dir, "memory");
+    for (const text of hidden) await addAgentNote(memory, text, new Date("2026-12-12T08:00:00Z"));
+    const note = await readFile(path.join(memory, "agent.md"), "utf8");
+    assert.match(note, /password=\[redacted\]/);
+    assert.equal(note.includes(secret), false, note);
+    assert.equal(note.includes("+/+/"), false, note);
+    assert.equal(note.includes("ErRoR=="), false, note);
+    const plain = path.join(dir, "plain");
+    await addAgentNote(plain, "the password is set. authorization failed for User:demo", new Date("2026-12-12T08:00:00Z"));
+    const keptNote = await readFile(path.join(plain, "agent.md"), "utf8");
+    assert.match(keptNote, /the password is set/);
+    assert.match(keptNote, /authorization failed for User:demo/);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});

@@ -163,5 +163,47 @@ export function reasonsToHide(text, { free = true } = {}) {
     for (const match of text.matchAll(shape)) places.push([match.index, match.index + match[0].length, "a secret by its shape"]);
   }
   for (const match of text.matchAll(/-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[^"'\n]*/g)) places.push([match.index, match.index + match[0].length, "a private key with no end"]);
+  // Free text also hides a second value glued on with a comma, and a JSON string
+  // that closes on a later line. redactSecrets does not.
+  if (free) {
+    const glued = /(?<![\w-])(?:[\w.-]{0,32}(?:password|passwd|passphrase|secret|token|api[_-]?key|private[_-]?key|access[_-]?key|credentials?|authorization|pwd)|password\d{1,3})\s*[:=]\s*(?:\[redacted\]|"[^"\n]*"|'[^'\n]*'|[^[\]\s"',;]{1,200}),(?![\s"']|\[redacted\])([^\s"',;)}\]]{1,200})/gi;
+    for (const match of text.matchAll(glued)) {
+      if (text[match.index] === "-") continue;
+      const tail = match[1];
+      const at = match.index + match[0].length - tail.length;
+      places.push([at, at + tail.length, "a second value glued on with a comma"]);
+    }
+    const jsonName = /[\w.-]{0,32}(?:password|passwd|passphrase|secret|token|api[_-]?key|private[_-]?key|access[_-]?key|credentials?)(?:[_.-]?(?:key|value))?(?:\\{0,8}["'])?\s*[:=]\s*"/gi;
+    for (const name of text.matchAll(jsonName)) {
+      let at = name.index - 1;
+      const floor = Math.max(0, name.index - 8);
+      while (at >= floor && /[\s"']/.test(text[at])) at -= 1;
+      if (at < 0 || (text[at] !== "{" && text[at] !== "," && text[at] !== "[")) continue;
+      const open = name.index + name[0].length - 1;
+      const start = open + 1;
+      const limit = Math.min(text.length, start + 4096);
+      let i = start;
+      let newline = false;
+      let closed = -1;
+      while (i < limit) {
+        if (text[i] === "\\") {
+          i += 2;
+          continue;
+        }
+        if (text[i] === "\n") newline = true;
+        if (text[i] === '"') {
+          closed = i;
+          break;
+        }
+        i += 1;
+      }
+      if (!newline || closed < 0) continue;
+      let j = closed + 1;
+      while (j < text.length && /[ \t\r]/.test(text[j])) j += 1;
+      const next = text[j] ?? "";
+      if (next !== "" && next !== "\n" && next !== "," && next !== "}" && next !== "]") continue;
+      places.push([open, closed + 1, "a JSON value that closes on a later line"]);
+    }
+  }
   return places;
 }

@@ -168,6 +168,24 @@ function envValue(env, name) {
   return typeof value === "string" ? value : "";
 }
 
+function configuredSecrets(runtime) {
+  const found = [];
+  for (const integration of runtime.config?.integrations ?? []) {
+    const value = envValue(runtime.env, integration.secretEnv).trim();
+    if (value.length >= 8 && value !== "[redacted]") found.push(value);
+  }
+  return found;
+}
+
+function redactConfigured(text, secrets) {
+  const list = [...new Set(secrets)].filter((value) => value.length >= 8).sort((a, b) => b.length - a.length);
+  let out = String(text ?? "");
+  for (const secret of list) {
+    if (out.includes(secret)) out = out.split(secret).join("[redacted]");
+  }
+  return out;
+}
+
 function requireObject(value, label) {
   if (!value || typeof value !== "object" || Array.isArray(value)) {
     throw new Error(`Webhook config ${label} must be an object.`);
@@ -776,6 +794,10 @@ async function applyOnce(runtime, integration, identity, target, alert, truncate
       });
     }
     const incident = incidentFor(provider, integration, target, alert, truncated, runtime.outgoing);
+    // A configured value can be whole only once the claim sits beside the
+    // provider sentence. Replace that value and keep the words around it.
+    // Chat intake still withholds the whole field. That choice is not made here.
+    if (!runtime.outgoing) incident.text = redactConfigured(incident.text, configuredSecrets(runtime));
     await investigate(incident, runtime, file, truncated > 0, scope);
   }
   // The row is looked up again under the lock. While kubectl ran, another process
@@ -1348,7 +1370,7 @@ export async function runWebhookCommand({ positionals, flags, stdout, stderr, en
     if (!info.isFile() || info.size > config.maxBodyBytes) throw new Error("The fixture was refused.");
     const body = await readFile(fixture);
     const result = await postSignedDelivery({ config, integration, body, env, now: new Date() });
-    stdout(`${result.status}\n${result.body}\n`);
+    stdout(`${result.status}\n${scrubText(result.body)}\n`);
     return result.status >= 200 && result.status < 300 ? 0 : 1;
   }
   await assertSecrets(config, env);
