@@ -64,17 +64,17 @@ test("a refused connection says the verifier could not be reached, and a timeout
   }
 });
 
-test("the ontology pin is the unreleased 0.4.0 commit", () => {
+test("the ontology pin is the 0.4.0 release", () => {
   assert.deepEqual(ONTOLOGY_PIN, {
     package: "ksre",
     repository: "https://github.com/aywengo/kafka-sre-ontology",
     version: "0.4.0",
     git_commit: "97b7c5fec8ea7598efd30608c633089a6e914057",
-    release_tag: null,
+    release_tag: "v0.4.0",
     bundle_digest: "sha256:df2764d9596b00a80bcd1347d3dcd929ff0ae953e5c356889e0a408fcee91232",
-    pin_status: "unreleased-commit",
+    pin_status: "release",
   });
-  assert.equal(VERIFIER_COMMIT, "9e03b0069d5fb3f791147c8a3d3d2d2713949e93");
+  assert.equal(VERIFIER_COMMIT, "5177468262ff8310366be5f49df1222eab718d98");
   for (const line of ["0.4.0", "0.4.1", "0.4.27"]) assert.equal(isOntologyLine(line), true, line);
   for (const line of ["0.3.0", "0.3.9", "0.2.0", "0.5.0", "0.40.0", "0.4", "0.4.x", "v0.4.0", "0.4.0 ", "10.4.0", "", null, undefined, 0.4]) {
     assert.equal(isOntologyLine(line), false, String(line));
@@ -82,19 +82,19 @@ test("the ontology pin is the unreleased 0.4.0 commit", () => {
 });
 
 test("the identity handshake reads an unreleased pin and a release pin the same way", () => {
-  const unreleased = { ...ONTOLOGY_PIN };
-  const released = { ...ONTOLOGY_PIN, pin_status: "release", release_tag: "v0.4.0" };
-  // The configured pin: an unreleased commit, with release_tag present and null.
-  assert.equal(pinProblem(unreleased), null);
-  assert.deepEqual(serviceIdentity(unreleased), { pin_status: "unreleased-commit", release_tag: null, stale: false });
-  // The same commit and digest answered as a release: well formed, and not the configured one.
-  assert.equal(pinProblem(released), "stale");
-  assert.deepEqual(serviceIdentity(released), { pin_status: "release", release_tag: "v0.4.0", stale: true });
-  // When the pin is the release, the two swap.
-  assert.equal(pinProblem(released, released), null);
-  assert.deepEqual(serviceIdentity(released, released), { pin_status: "release", release_tag: "v0.4.0", stale: false });
-  assert.equal(pinProblem(unreleased, released), "stale");
-  assert.equal(serviceIdentity(unreleased, released).stale, true);
+  const released = { ...ONTOLOGY_PIN };
+  const unreleased = { ...ONTOLOGY_PIN, pin_status: "unreleased-commit", release_tag: null };
+  // The configured pin: the release v0.4.0.
+  assert.equal(pinProblem(released), null);
+  assert.deepEqual(serviceIdentity(released), { pin_status: "release", release_tag: "v0.4.0", stale: false });
+  // The same commit and digest answered as an unreleased commit: well formed, and not the configured one.
+  assert.equal(pinProblem(unreleased), "stale");
+  assert.deepEqual(serviceIdentity(unreleased), { pin_status: "unreleased-commit", release_tag: null, stale: true });
+  // When the pin is the unreleased commit, the two swap.
+  assert.equal(pinProblem(unreleased, unreleased), null);
+  assert.deepEqual(serviceIdentity(unreleased, unreleased), { pin_status: "unreleased-commit", release_tag: null, stale: false });
+  assert.equal(pinProblem(released, unreleased), "stale");
+  assert.equal(serviceIdentity(released, unreleased).stale, true);
   assert.equal(pinProblem({ ...released, release_tag: "v0.4.1" }, released), "stale");
 
   // An identity that is not well formed is never accepted under either pin.
@@ -137,8 +137,8 @@ test("the ontology version of a reply is the pinned one exactly: another patch o
     assert.equal(ontology.pin_status, ONTOLOGY_PIN.pin_status);
     assert.equal(ontology.release_tag, ONTOLOGY_PIN.release_tag);
     assert.equal(pinProblem(ontology), "version", version);
-    const released = { ...ONTOLOGY_PIN, pin_status: "release", release_tag: "v0.4.0" };
-    assert.equal(pinProblem({ ...released, version }, released), "version", version);
+    const unreleased = { ...ONTOLOGY_PIN, pin_status: "unreleased-commit", release_tag: null };
+    assert.equal(pinProblem({ ...unreleased, version }, unreleased), "version", version);
 
     for (const gate of ["tool-execution", "proposal"]) {
       const body = passEnvelope("check_command", gate);

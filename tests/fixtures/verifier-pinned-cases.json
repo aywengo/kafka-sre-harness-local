@@ -1,7 +1,7 @@
 {
   "note": "Request and expectation of selected cases, copied unchanged from fixtures/v1/cases.json of kafka-sre-verifier-mcp at the commit below. Do not edit a case here: copy it again when the pin moves. Generic example names only.",
   "source": "https://github.com/aywengo/kafka-sre-verifier-mcp",
-  "verifier_commit": "9e03b0069d5fb3f791147c8a3d3d2d2713949e93",
+  "verifier_commit": "5177468262ff8310366be5f49df1222eab718d98",
   "ontology_version": "0.4.0",
   "bundle_digest": "sha256:df2764d9596b00a80bcd1347d3dcd929ff0ae953e5c356889e0a408fcee91232",
   "time_tokens": "A string value exactly matching ^@now([+-][0-9]+)s$ is replaced, at send time, by the RFC 3339 UTC timestamp (seconds precision, Z suffix) of the current time plus the signed offset in seconds.",

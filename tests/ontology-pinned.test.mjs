@@ -101,15 +101,15 @@ test("the fixture file is the one of the configured verifier and ontology", () =
   assert.ok(CASES.size >= 22);
 });
 
-test("the pinned service answers as the configured ontology identity: 0.4.0, unreleased commit, same bundle digest", async () => {
+test("the pinned service answers as the configured ontology identity: 0.4.0 release, same bundle digest", async () => {
   const { reply, envelope, result } = await ask("KSV1-CM-027");
   // The digest the service computed from the bundle it installed is the configured one.
   assert.deepEqual(envelope.ontology, { ...ONTOLOGY_PIN });
   assert.equal(Object.hasOwn(envelope.ontology, "release_tag"), true);
-  assert.equal(envelope.ontology.release_tag, null);
+  assert.equal(envelope.ontology.release_tag, "v0.4.0");
   assert.equal(result.contract_version, "0.4.0");
   assert.equal(result.bundle_digest, ONTOLOGY_PIN.bundle_digest);
-  assert.deepEqual(reply.service, { pin_status: "unreleased-commit", release_tag: null, stale: false });
+  assert.deepEqual(reply.service, { pin_status: "release", release_tag: "v0.4.0", stale: false });
   assert.equal(result.failure_mode, undefined);
   // The request carried the pin, whatever the caller sent.
   assert.equal(reply.request.expected_ontology_version, "0.4.0");

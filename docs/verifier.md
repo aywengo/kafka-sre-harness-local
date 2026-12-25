@@ -1,6 +1,6 @@
 # Verifier
 
-Pi and Claude Code ask a loopback verifier before a `kubectl`, `oc`, `helm`, or `kafka-*` command runs, and before a command, manifest, or config in a reply is left as advice. The service is [kafka-sre-verifier-mcp](https://github.com/aywengo/kafka-sre-verifier-mcp) at `9e03b0069d5fb3f791147c8a3d3d2d2713949e93` (the merge of pull request 22, which moves the service to ontology 0.4.0; it is a commit, not a tagged release). This repo does not copy that code. It speaks HTTP to `127.0.0.1` only. The OpenCode shims ask it before a command too, but OpenCode's replies are not checked.
+Pi and Claude Code ask a loopback verifier before a `kubectl`, `oc`, `helm`, or `kafka-*` command runs, and before a command, manifest, or config in a reply is left as advice. The service is [kafka-sre-verifier-mcp](https://github.com/aywengo/kafka-sre-verifier-mcp) at `5177468262ff8310366be5f49df1222eab718d98` (the merge of pull request 24, which includes pull request 23 and records ontology 0.4.0 as the release v0.4.0). This repo does not copy that code. It speaks HTTP to `127.0.0.1` only. The OpenCode shims ask it before a command too, but OpenCode's replies are not checked.
 
 Start it with the launcher. It serves your own runbooks and memory skills to the lookup tools (see [Overlay](#overlay)):
 
@@ -11,7 +11,7 @@ node scripts/verifier-start.mjs
 `npm run verifier` is the same command. The launcher binds the host and port of `KAFKA_SRE_VERIFIER_URL` (`127.0.0.1`, or `::1` when the URL says so, never another address) and needs `uvx` on the path. To start the service by hand without the overlay, bound to loopback:
 
 ```bash
-uvx --from git+https://github.com/aywengo/kafka-sre-verifier-mcp@9e03b0069d5fb3f791147c8a3d3d2d2713949e93 kafka-sre-verifier-mcp --transport http --host 127.0.0.1 --port 8765 --audit-log
+uvx --from git+https://github.com/aywengo/kafka-sre-verifier-mcp@5177468262ff8310366be5f49df1222eab718d98 kafka-sre-verifier-mcp --transport http --host 127.0.0.1 --port 8765 --audit-log
 ```
 
 Add `--overlay-dir <folder>` to serve a folder of your own, or `--bundle-dir <folder>` to serve a public knowledge bundle. The launcher passes `--audit-log` and `--overlay-dir`, and the four judge flags only when you switch the judge on (see [Risk judge](#risk-judge)). `--audit-log` makes the verifier process write one structured audit record for each verification call to its own stderr. Those records are the verifier's own, with their own shape, and are not the harness records in `outbox/audit/` (see [The verifier's own records](audit.md#the-verifiers-own-records)).
@@ -45,15 +45,15 @@ Each of the eight vendored input schemas in `src/verifier-schemas/` declares `pr
 
 A JSON caller sends that one-character string. The schema accepts `"1"`. It rejects a numeric `1`, the three-character literal `"1"` (a quotation mark, the digit, and a quotation mark), a space-padded `" 1 "`, and `null`. `node scripts/verifier-mcp.mjs` serves those schemas from `tools/list`. A call that fails the schema is refused inside the bridge, and nothing is sent over HTTP.
 
-Quoted XML migration keeps the same JSON string. An XML tool-calling runtime can wrap the version in a second pair of quotes, and that three-character value is a different token from the JSON string `1`. The runtime has to parse the XML strictly, before this bridge sees the arguments, and pass the one-character string when the caller meant version 1. The six-tool allowlist is unchanged.
+Quoted XML migration keeps the same JSON string. Both XML templates emit bare XML `1`, which survives as the one-character string. Literal quotes become three-character data (a quotation mark, the digit, and a quotation mark) and are rejected. XML runtimes must reject duplicate tags, unclosed parameters, and a typed literal `null` before normalization, and before this bridge sees the arguments. The harness exposes all eight verifier tools in code. Pi configuration and tool allowlists remain unchanged.
 
 A call that leaves `api_version` out is still filled with `"1"` for the schema check in `scripts/verifier-mcp.mjs`. That missing-version default stays in that file. Missing-version policy and parser enforcement are tracked separately from this alignment.
 
 ## Ontology pin
 
-kafka-sre-ontology `0.4.0` at the commit `97b7c5fec8ea7598efd30608c633089a6e914057`, bundle `sha256:df2764d9596b00a80bcd1347d3dcd929ff0ae953e5c356889e0a408fcee91232`. 0.4.0 is not a published release yet, so the pin is an unreleased commit: `pin_status` is `unreleased-commit` and `release_tag` is `null`. The client sends that version and digest on every call and refuses a reply on any other line. `0.3.0` and `0.2.0` are refused. A later 0.4.x build with a different commit or digest is refused until this pin moves. The ontology identity of a reply is compared exactly: `ontology.version` must be `0.4.0`, and the commit and the digest must be the pinned ones. A reply that names `0.4.1` beside the pinned commit, digest and pin status is refused with `verifier:rule/ontology-version-mismatch`. Only `result.contract_version` is held to the `0.4.x` line and not to the patch.
+kafka-sre-ontology `0.4.0` at the commit `97b7c5fec8ea7598efd30608c633089a6e914057`, bundle `sha256:df2764d9596b00a80bcd1347d3dcd929ff0ae953e5c356889e0a408fcee91232`. The pin is that published release: `pin_status` is `release` and `release_tag` is `v0.4.0`. The client sends that version and digest on every call and refuses a reply on any other line. `0.3.0` and `0.2.0` are refused. A later 0.4.x build with a different commit or digest is refused until this pin moves. The ontology identity of a reply is compared exactly: `ontology.version` must be `0.4.0`, and the commit and the digest must be the pinned ones. A reply that names `0.4.1` beside the pinned commit, digest and pin status is refused with `verifier:rule/ontology-version-mismatch`. Only `result.contract_version` is held to the `0.4.x` line and not to the patch.
 
-The same commit and digest can be served under two identities: as the unreleased commit, and later as the release cut from it. The handshake reads both forms. An unreleased identity must carry `release_tag` and it must be `null`. A release identity must carry a `v0.4.x` tag. A reply is accepted only from the configured identity, which today is `unreleased-commit` with `release_tag: null`. A well-formed identity that is the other one (for example `release` with `v0.4.0`) is a stale service and fails closed with `verifier:rule/stale-service`. An identity that is not well formed (an unreleased commit with a tag, a release with no tag or a tag of another line) fails closed with `verifier:rule/ontology-version-mismatch`. When 0.4.0 is released, the pin in `src/ontology-pin.mjs` moves to `release` with its tag, and nothing else in the handshake changes. A verifier of the previous pin answers with ontology 0.3.0 and is refused the same way: `triage --cite` and `health --cite` then say `The verifier ontology is not the pinned 0.4.x commit. Restart with the configured verifier.` The audit record keeps the configured verifier commit in `verifier_commit` and the identity the service returned in `service`. `unverified` is only `result.claim_status`. A verdict named `unverified` is a bad reply.
+The same commit and digest can be served under two identities: as the unreleased commit, and as the release cut from it. The handshake reads both forms. An unreleased identity must carry `release_tag` and it must be `null`. A release identity must carry a `v0.4.x` tag. A reply is accepted only from the configured identity, which is `release` with `release_tag: v0.4.0`. A well-formed identity that is the other one (`unreleased-commit` with `release_tag: null`) is a stale service and fails closed with `verifier:rule/stale-service`. An identity that is not well formed (an unreleased commit with a tag, a release with no tag or a tag of another line) fails closed with `verifier:rule/ontology-version-mismatch`. A verifier of the previous pin answers with ontology 0.3.0 and is refused the same way: `triage --cite` and `health --cite` then say `The verifier ontology is not the pinned 0.4.x commit. Restart with the configured verifier.` The audit record keeps the configured verifier commit in `verifier_commit` and the identity the service returned in `service`. `unverified` is only `result.claim_status`. A verdict named `unverified` is a bad reply.
 
 ## Fail closed
 
@@ -245,7 +245,7 @@ node scripts/verifier-start.mjs --print
 It stages the overlay, checks the config and the URL, prints one JSON line, and exits 0. `--root <folder>` points it at another repository root. With one runbook staged, the line is:
 
 ```json
-{"command":"uvx","args":["--from","git+https://github.com/aywengo/kafka-sre-verifier-mcp@9e03b0069d5fb3f791147c8a3d3d2d2713949e93","kafka-sre-verifier-mcp","--transport","http","--host","127.0.0.1","--port","8765","--audit-log","--overlay-dir",".state/verifier-overlay"]}
+{"command":"uvx","args":["--from","git+https://github.com/aywengo/kafka-sre-verifier-mcp@5177468262ff8310366be5f49df1222eab718d98","kafka-sre-verifier-mcp","--transport","http","--host","127.0.0.1","--port","8765","--audit-log","--overlay-dir",".state/verifier-overlay"]}
 ```
 
 Stderr says how many files were staged and how many were skipped. Without a runbook or skill, the line has no `--overlay-dir`. With the risk judge off, the line is the one above and nothing about the judge is added.
@@ -299,7 +299,7 @@ One switch in `config/verifier.json` turns it on, for both the launcher and the 
 With the judge on, the launcher adds `--enable-risk-judge --judge-url <url> --judge-model <model> --judge-timeout-ms <n>` after the overlay argument. The line from `--print` ends like this:
 
 ```json
-{"command":"uvx","args":["--from","git+https://github.com/aywengo/kafka-sre-verifier-mcp@9e03b0069d5fb3f791147c8a3d3d2d2713949e93","kafka-sre-verifier-mcp","--transport","http","--host","127.0.0.1","--port","8765","--audit-log","--enable-risk-judge","--judge-url","http://127.0.0.1:8081/v1","--judge-model","judge-model","--judge-timeout-ms","2000"]}
+{"command":"uvx","args":["--from","git+https://github.com/aywengo/kafka-sre-verifier-mcp@5177468262ff8310366be5f49df1222eab718d98","kafka-sre-verifier-mcp","--transport","http","--host","127.0.0.1","--port","8765","--audit-log","--enable-risk-judge","--judge-url","http://127.0.0.1:8081/v1","--judge-model","judge-model","--judge-timeout-ms","2000"]}
 ```
 
 The bridge (`scripts/verifier-mcp.mjs`) gives `evaluate_risk` the same `timeoutMs` as its extra wait when the file is readable and the judge is on, and the default otherwise. It never turns anything on.
