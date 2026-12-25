@@ -46,6 +46,7 @@ import { addAgentNote, appendAck, appendDecision, appendFlag, appendNoteEvent, c
 import { summarize } from "../src/llm.mjs";
 import { listProfiles, modelRequestOptions, normalizeLlmConfig, readSelection, writeSelection } from "../src/models.mjs";
 import { causeKey, groupFindings } from "../src/findings.mjs";
+import { collectKnowledge, renderKnowledgePage } from "../src/knowledge-page.mjs";
 import { readdir as readdirFile, unlink as unlinkFile, utimes } from "node:fs/promises";
 
 const NOW = new Date("2026-11-20T18:00:00.000Z");
@@ -921,6 +922,31 @@ test("recordNote validates, tags the environment, scrubs secrets, and refuses wh
     /still in the form/,
   );
   assert.equal(await readFileRaw(agentFile, "utf8"), beforeSecret, "a refused note is not written");
+});
+
+test("a note saved through recordNote keeps its first word in status JSON, the dashboard, and the knowledge page", async () => {
+  const paths = await fixture();
+  const base = { memoryPath: paths.memoryPath, configPath: paths.configPath, now: NOW };
+  for (const resource of ["password", "token", "secret"]) {
+    await recordNote({ ...base, environment: "demo", resource, text: "Owned by the data team." });
+  }
+  const status = await collectStatus({ ...paths, now: NOW, env: {}, fetchImpl: async () => { throw new Error("quiet"); } });
+  const json = JSON.stringify(status);
+  const dashboard = renderDashboard(status);
+  const knowledge = renderKnowledgePage(
+    await collectKnowledge({ memoryPath: paths.memoryPath, outboxPath: paths.outboxPath, environments: ["demo"], now: NOW }),
+    { style: "", now: NOW },
+  );
+  for (const resource of ["password", "token", "secret"]) {
+    const sentence = `${resource}: Owned by the data team.`;
+    const hidden = `${resource}: [redacted] by the data team.`;
+    assert.equal(json.includes(sentence), true, json);
+    assert.equal(json.includes(hidden), false);
+    assert.equal(dashboard.includes(sentence), true, dashboard);
+    assert.equal(dashboard.includes(hidden), false);
+    assert.equal(knowledge.includes(sentence), true, knowledge);
+    assert.equal(knowledge.includes(hidden), false);
+  }
 });
 
 test("the note route saves, refuses bad input, and refuses an oversized body", async () => {

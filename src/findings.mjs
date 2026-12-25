@@ -220,6 +220,8 @@ export function extractSection(markdown, heading) {
 }
 
 const NO_FINDINGS_LINE = "No failing condition was present in the collected facts.";
+export const CLUSTER_UNREAD_LINE = "The cluster could not be read, so nothing can be concluded.";
+export const INCOMPLETE_READ_LINE = "The result is incomplete. See Not checked.";
 
 // The finding lines a report lists, without the line that says there were none.
 export function extractFindings(markdown) {

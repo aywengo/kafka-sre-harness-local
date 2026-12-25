@@ -68,7 +68,7 @@ function breakMemoryMarker(marker) {
   return `${marker.slice(0, space)}\u200b${marker.slice(space)}`;
 }
 
-function neutralizeMemoryMarkers(text) {
+export function neutralizeMemoryMarkers(text) {
   return String(text ?? "")
     .replaceAll(UNTRUSTED_MEMORY_END_MARK, breakMemoryMarker(UNTRUSTED_MEMORY_END_MARK))
     .replaceAll(UNTRUSTED_MEMORY_BEGIN_MARK, breakMemoryMarker(UNTRUSTED_MEMORY_BEGIN_MARK));
