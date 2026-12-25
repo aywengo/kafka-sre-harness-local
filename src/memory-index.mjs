@@ -34,10 +34,12 @@ async function loadSqlite() {
   return sqliteModule;
 }
 
+// 6: a labeled note is indexed as already projected, and a cold archive row keeps that label.
+//    A version 5 file is rebuilt so a cached row is not served with the first word masked.
 // 5: a clear credential in a note reason is withheld before the row is indexed.
 // 4: note text is projected before it is indexed. A version 3 file is rebuilt.
 // 3: the cold archive (memory/archive/YYYY-QN/) is indexed.
-export const SCHEMA_VERSION = "5";
+export const SCHEMA_VERSION = "6";
 const QUARTER = /^\d{4}-Q[1-4]$/;
 const INDEX_NAME = "memory-index.sqlite";
 const STATE_MODE = 0o700;
@@ -192,7 +194,7 @@ function softenSentenceDots(text) {
   return String(text).replace(/\.(?![A-Za-z0-9._/-])/g, " ");
 }
 
-function joinText(parts) {
+function flattenParts(parts) {
   const flat = [];
   const visit = (part) => {
     if (part == null || part === "") return;
@@ -207,11 +209,26 @@ function joinText(parts) {
     if (typeof part === "string" || typeof part === "number") flat.push(String(part));
   };
   visit(parts);
-  return scrubText(softenSentenceDots(flat.join("\n"))).replace(/\s+/g, " ").trim().slice(0, MAX_BODY);
+  return flat;
+}
+
+function joinText(parts) {
+  return scrubText(softenSentenceDots(flattenParts(parts).join("\n"))).replace(/\s+/g, " ").trim().slice(0, MAX_BODY);
+}
+
+// Note text is already the projected body. Scrubbing that string again masks the
+// first ordinary word of a labeled note. Each other field is scrubbed on its own.
+function joinNote(projected, parts) {
+  const note = softenSentenceDots(String(projected ?? "")).replace(/\s+/g, " ").trim();
+  const rest = flattenParts(parts)
+    .map((field) => scrubText(softenSentenceDots(field)).replace(/\s+/g, " ").trim())
+    .filter(Boolean)
+    .join(" ");
+  return [note, rest].filter(Boolean).join(" ").slice(0, MAX_BODY);
 }
 
 function oneLine(text) {
-  const flat = scrubText(String(text ?? "")).replace(/\s+/g, " ").trim();
+  const flat = String(text ?? "").replace(/\s+/g, " ").trim();
   return flat.length > 400 ? `${flat.slice(0, 400)}…` : flat;
 }
 
@@ -409,8 +426,7 @@ function agentRows(file, noteContext) {
   for (const note of noteContext.notes) {
     const life = noteContext.life.get(note.id);
     const event = life.event;
-    const body = joinText([
-      outboundNoteText(note),
+    const body = joinNote(outboundNoteText(note), [
       note.environment,
       life.state === "archived" ? shownReason(event?.reason, note) ?? event?.reason : "",
       life.state === "promoted" ? [event?.to, event?.ref] : "",
@@ -433,15 +449,19 @@ function noteEventRows(file, text, noteContext) {
       resolved.environment,
       "note",
       row.at,
-      joinText([
-        row.action,
-        row.id,
-        shownReason(row.reason, note ?? row) ?? row.reason,
-        typeof row.text === "string" ? outboundNoteText({ id: row.id, at: row.at, environment: resolved.environment, text: row.text }) : "",
-        row.to,
-        row.ref,
-        resolved.environment,
-      ]),
+      joinNote(
+        typeof row.text === "string"
+          ? outboundNoteText({ id: row.id, at: row.at, environment: resolved.environment, text: row.text, labeled: note?.labeled === true })
+          : "",
+        [
+          row.action,
+          row.id,
+          shownReason(row.reason, note ?? row) ?? row.reason,
+          row.to,
+          row.ref,
+          resolved.environment,
+        ],
+      ),
       life,
     );
     if (built) rows.push(built);
@@ -477,7 +497,19 @@ function archiveNoteRows(file, text) {
     const life = row.state === "expired"
       ? { state: "open", ref: isDay(row.until) ? row.until : "" }
       : { state: "archived", ref: "" };
-    const built = record(file, environment, "note", row.at, joinText([outboundNoteText({ ...row, environment }), environment, shownReason(row.reason, row) ?? row.reason, row.to, row.ref]), life);
+    const built = record(
+      file,
+      environment,
+      "note",
+      row.at,
+      joinNote(outboundNoteText({ ...row, environment }), [
+        environment,
+        shownReason(row.reason, row) ?? row.reason,
+        row.to,
+        row.ref,
+      ]),
+      life,
+    );
     if (built) rows.push(built);
   }
   return rows;

@@ -239,6 +239,7 @@ async function archiveNotes(root, cutoff, now) {
       to: note.to ?? "",
       ref: note.ref ?? "",
       changedAt: ended,
+      ...(note.labeled === true ? { labeled: true } : {}),
     });
   }
   const eventLines = await readLines(files.notes);
