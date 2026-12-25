@@ -34,12 +34,14 @@ async function loadSqlite() {
   return sqliteModule;
 }
 
+// 7: an event row keeps a label only when its text is that note's projected body.
+//    A version 6 file is rebuilt so a linked event is not served under another note's label.
 // 6: a labeled note is indexed as already projected, and a cold archive row keeps that label.
 //    A version 5 file is rebuilt so a cached row is not served with the first word masked.
 // 5: a clear credential in a note reason is withheld before the row is indexed.
 // 4: note text is projected before it is indexed. A version 3 file is rebuilt.
 // 3: the cold archive (memory/archive/YYYY-QN/) is indexed.
-export const SCHEMA_VERSION = "6";
+export const SCHEMA_VERSION = "7";
 const QUARTER = /^\d{4}-Q[1-4]$/;
 const INDEX_NAME = "memory-index.sqlite";
 const STATE_MODE = 0o700;
@@ -444,6 +446,8 @@ function noteEventRows(file, text, noteContext) {
     const resolved = note ? { environment: note.environment ?? "" } : explicitEnvironment(row);
     if (!resolved) continue;
     const life = note ? noteContext.life.get(note.id) : eventLife(row);
+    const projected = note ? outboundNoteText(note) : "";
+    const sameBody = typeof row.text === "string" && row.text === projected;
     const built = record(
       file,
       resolved.environment,
@@ -451,7 +455,13 @@ function noteEventRows(file, text, noteContext) {
       row.at,
       joinNote(
         typeof row.text === "string"
-          ? outboundNoteText({ id: row.id, at: row.at, environment: resolved.environment, text: row.text, labeled: note?.labeled === true })
+          ? outboundNoteText({
+            id: row.id,
+            at: row.at,
+            environment: resolved.environment,
+            text: row.text,
+            labeled: sameBody && note?.labeled === true,
+          })
           : "",
         [
           row.action,

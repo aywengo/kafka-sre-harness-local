@@ -636,3 +636,40 @@ test("recall finds an archived dashboard-labeled note by its first prose word", 
   assert.ok(neighbor);
   assert.equal(neighbor.snippet.includes("hunter2"), false);
 });
+
+test("a linked event whose text differs from the note does not keep the note label", async () => {
+  const dir = await repo();
+  const written = "2026-01-01T10:00:00.000Z";
+  const memory = await labeledDashboardNote(dir, new Date(written));
+  const id = noteId({ at: written, environment: "prod", text: `password: ${LABELED_PROSE}` });
+  await writeFile(path.join(memory, "notes.jsonl"), `${JSON.stringify({
+    at: "2026-01-02T10:00:00.000Z",
+    id,
+    action: "archive",
+    environment: "prod",
+    text: "password: KeptMarker beside the fence.",
+    reason: "hand edited",
+  })}\n`);
+
+  const marker = await recallMemory({ repoRoot: dir, env: "prod", query: "KeptMarker", now: NOW });
+  assert.equal(marker.length, 0);
+  const later = await recallMemory({ repoRoot: dir, env: "prod", query: "fence", now: NOW });
+  assert.equal(later.length, 1);
+  assert.match(later[0].source, /memory\/notes\.jsonl$/);
+  assert.match(later[0].snippet, /\[redacted\]/);
+  assert.equal(later[0].snippet.includes("KeptMarker"), false);
+  const note = await recallMemory({ repoRoot: dir, env: "prod", query: "Owned", now: NOW });
+  assert.equal(note.length, 1);
+  assertFirstWordKept(note[0]);
+
+  const indexPath = path.join(dir, ".state", "memory-index.sqlite");
+  const { DatabaseSync } = await import("node:sqlite");
+  const db = new DatabaseSync(indexPath);
+  db.prepare("INSERT INTO docs(source_path, environment, record_type, at, body) VALUES (?, ?, ?, ?, ?)").run(
+    "memory/notes.jsonl", "prod", "note", "2026-01-02T10:00:00.000Z", "password: KeptMarker beside the fence.",
+  );
+  db.prepare("UPDATE meta SET value = ? WHERE key = 'schema_version'").run("6");
+  db.close();
+  const rebuilt = await recallMemory({ repoRoot: dir, env: "prod", query: "KeptMarker", now: NOW });
+  assert.equal(rebuilt.length, 0);
+});
