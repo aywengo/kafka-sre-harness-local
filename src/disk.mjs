@@ -529,7 +529,7 @@ async function proposalFacts(environment, rows, brokers, execImpl) {
 export async function collectDisk(environment, options = {}) {
   const { execImpl = execFileAsync, fetchImpl = globalThis.fetch, token = tokenProvider({ exec: execImpl }), now = new Date() } = options;
   const minFreePercent = environment.diskFreeMinPercent ?? DEFAULT_MIN_FREE_PERCENT;
-  const none = (gap, failures = []) => ({ lines: [], gaps: [gap], proposals: [], rows: [], minFreePercent, failures });
+  const none = (gap, failures = [], reads = { succeeded: 0, failed: 1 }) => ({ lines: [], gaps: [gap], proposals: [], rows: [], minFreePercent, failures, reads });
   const contractFailures = (gap, error) => {
     const failure = error?.failure ?? classifyThrown(error);
     return failure?.class === FAILURE_CLASS.CONTRACT_VIOLATION
@@ -540,7 +540,7 @@ export async function collectDisk(environment, options = {}) {
   const failures = [];
 
   const target = monitoringTarget(environment);
-  if (!target.ok) return none(`Broker disk space was not checked: ${target.reason}`);
+  if (!target.ok) return none(`Broker disk space was not checked: ${target.reason}`, [], { succeeded: 0, failed: 0 });
 
   let brokers;
   try {
@@ -599,5 +599,6 @@ export async function collectDisk(environment, options = {}) {
     minFreePercent,
     horizonHours,
     failures,
+    reads: rows.length > 0 ? { succeeded: 1, failed: 0 } : { succeeded: 0, failed: 1 },
   };
 }

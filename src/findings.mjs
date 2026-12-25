@@ -229,13 +229,17 @@ const NOT_A_FINDING = new Set([NO_FINDINGS_LINE, CLUSTER_UNREAD_LINE, INCOMPLETE
 
 // The lines under Findings. A failed read is named here. It is not a finding,
 // and extractFindings leaves it out, so a journal does not count it as one.
+// Disk reads are counted apart from the cluster reads. A real finding stays
+// when the cluster reads failed, and a disk check that failed on its own is
+// not reported as a healthy result.
 export function findingsLines(report) {
   const findings = Array.isArray(report?.findings) ? report.findings : [];
-  const failed = Number(report?.reads?.failed) || 0;
-  const succeeded = Number(report?.reads?.succeeded) || 0;
+  const failed = (Number(report?.reads?.failed) || 0) + (Number(report?.diskReads?.failed) || 0);
+  const succeeded = (Number(report?.reads?.succeeded) || 0) + (Number(report?.diskReads?.succeeded) || 0);
+  if (findings.length) return failed > 0 ? [...findings, INCOMPLETE_READ_LINE] : findings;
   if (failed > 0 && succeeded === 0) return [CLUSTER_UNREAD_LINE];
-  if (failed > 0) return findings.length ? [...findings, INCOMPLETE_READ_LINE] : [INCOMPLETE_READ_LINE];
-  return findings.length ? findings : [NO_FINDINGS_LINE];
+  if (failed > 0) return [INCOMPLETE_READ_LINE];
+  return [NO_FINDINGS_LINE];
 }
 
 // The finding lines a report lists, without the lines that say there were none

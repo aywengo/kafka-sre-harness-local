@@ -335,3 +335,22 @@ test("a failed cluster read is not reported as a healthy cluster", async () => {
   assert.equal(healthy.markdown.includes(INCOMPLETE_READ_LINE), false);
   assert.deepEqual(findingsLines({ findings: [], reads: { succeeded: 3, failed: 0 } }), [NO_FINDINGS_LINE]);
 });
+
+test("a disk finding stays beside three failed cluster reads, and a failed disk check is not healthy", () => {
+  const low = "Disk demo-broker-0 (data-0) 12.0% free, 96.0 of 800.0 GiB, below the 20% minimum";
+  const lines = findingsLines({
+    findings: [low],
+    reads: { succeeded: 0, failed: 3 },
+    diskReads: { succeeded: 1, failed: 0 },
+  });
+  assert.equal(lines[0], low);
+  assert.equal(lines.at(-1), INCOMPLETE_READ_LINE);
+  const markdown = ["## Findings", "", ...lines.map((line) => `- ${line}`), ""].join("\n");
+  assert.deepEqual(extractFindings(markdown), [low]);
+  assert.deepEqual(findingsLines({
+    findings: [],
+    reads: { succeeded: 0, failed: 0 },
+    diskReads: { succeeded: 0, failed: 1 },
+  }), [CLUSTER_UNREAD_LINE]);
+  assert.deepEqual(extractFindings(["## Findings", "", `- ${CLUSTER_UNREAD_LINE}`, ""].join("\n")), []);
+});

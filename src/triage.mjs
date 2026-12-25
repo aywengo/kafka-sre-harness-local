@@ -68,6 +68,19 @@ export function readTriageJoin(options = {}) {
   };
 }
 
+// A disk check reports its own outcome. No disk check counts as nothing.
+// Monitoring that is not configured is not a failure of a wider health check.
+// It is a failure when disk is the only thing the check asked for, because
+// otherwise that check would read as healthy.
+function diskReadCounts(disk, onlyDisk) {
+  if (!disk) return { succeeded: 0, failed: 0 };
+  const reads = disk.reads ?? { succeeded: 0, failed: 0 };
+  const succeeded = Number(reads.succeeded) || 0;
+  const failed = Number(reads.failed) || 0;
+  if (onlyDisk && succeeded === 0 && failed === 0) return { succeeded: 0, failed: 1 };
+  return { succeeded, failed };
+}
+
 export async function triage(incident, options) {
   // options.correlationId and options.incidentId (or --correlation-id and
   // --incident-id) are accepted by readTriageJoin. The report text does not
@@ -248,6 +261,12 @@ export async function triage(incident, options) {
     observed,
     findings,
     reads: clusterFacts.reads ?? { succeeded: 0, failed: 0 },
+    // Disk is not one of the kubectl reads. A health check on a cluster with
+    // no monitoring leaves this at zero, so that cluster still reads as it did.
+    // A disk check that was asked for and produced nothing is a failed read of
+    // its own, including when monitoring is not configured and disk is all
+    // that was asked.
+    diskReads: diskReadCounts(disk, Boolean(parts && parts.size === 1 && parts.has("disk"))),
     proposals: disk?.proposals ?? [],
     gaps,
     collectors,
