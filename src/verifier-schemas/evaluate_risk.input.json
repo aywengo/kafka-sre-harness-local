@@ -11,6 +11,7 @@
   ],
   "properties": {
     "api_version": {
+      "type": "string",
       "const": "1"
     },
     "expected_ontology_version": {
