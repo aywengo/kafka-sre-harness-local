@@ -6,7 +6,7 @@ import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 import { createHash } from "node:crypto";
-import { CLUSTER_UNREAD_LINE, INCOMPLETE_READ_LINE, findingsLines } from "../src/findings.mjs";
+import { CLUSTER_UNREAD_LINE, INCOMPLETE_READ_LINE } from "../src/findings.mjs";
 import { readFindingsFile } from "../src/journal.mjs";
 import { allPacket, collectEnvironmentDay, collectGlobalDay, environmentPacket, fingerprint, isEmptyDay, JOURNAL_FORMAT, JOURNAL_ALL_PROMPT, JOURNAL_ENVIRONMENT_PROMPT, loadJournalConfig, normalizeJournalConfig, renderAllDay, renderEnvironmentDay, writeJournalDay } from "../src/journal.mjs";
 import { addAgentNote, appendAck, appendAction, appendDecision, noteId, parseAgentNotes, readActionsSince } from "../src/memory.mjs";
@@ -211,6 +211,7 @@ test("a check that read the cluster does not close a finding its disk read did n
 });
 
 test("a next-day disk measurement closes that warning when the other reads failed", async () => {
+  const { findingsLines } = await import("../src/findings.mjs");
   const disk = "Disk demo-broker-0 (data-0) 10.0% free, 80.0 of 800.0 GiB, below the 20% minimum";
   const warning = "Warning BackOff on demo-broker-0: Back-off restarting failed container";
   const memory = await mkdtemp(path.join(tmpdir(), "kafka-sre-journalrecover-"));
