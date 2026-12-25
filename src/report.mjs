@@ -1,4 +1,5 @@
 import { citedLine } from "./evidence.mjs";
+import { findingsLines } from "./findings.mjs";
 import { pastIncidentSection } from "./incidents-memory.mjs";
 import { isLocalModelUrl } from "./llm.mjs";
 import { activeDecisionSection } from "./memory.mjs";
@@ -126,7 +127,7 @@ export function renderReport(report) {
     "",
     "## Findings",
     "",
-    ...(report.findings.length ? report.findings.map((line) => `- ${line}`) : ["- No failing condition was present in the collected facts."]),
+    ...findingsLines(report).map((line) => `- ${line}`),
     "",
     ...activeDecisionSection(report.activeDecisions),
     ...pastIncidentSection(report.pastIncidents),

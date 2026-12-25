@@ -219,9 +219,27 @@ export function extractSection(markdown, heading) {
   return section;
 }
 
-const NO_FINDINGS_LINE = "No failing condition was present in the collected facts.";
+export const NO_FINDINGS_LINE = "No failing condition was present in the collected facts.";
+// No call returned, so the empty Findings line must not read as a healthy cluster.
+export const CLUSTER_UNREAD_LINE = "The cluster could not be read, so nothing can be concluded.";
+// Some calls returned and some did not. The ones that did not are under Not checked.
+export const INCOMPLETE_READ_LINE = "The result is incomplete. See Not checked.";
 
-// The finding lines a report lists, without the line that says there were none.
+const NOT_A_FINDING = new Set([NO_FINDINGS_LINE, CLUSTER_UNREAD_LINE, INCOMPLETE_READ_LINE]);
+
+// The lines under Findings. A failed read is named here. It is not a finding,
+// and extractFindings leaves it out, so a journal does not count it as one.
+export function findingsLines(report) {
+  const findings = Array.isArray(report?.findings) ? report.findings : [];
+  const failed = Number(report?.reads?.failed) || 0;
+  const succeeded = Number(report?.reads?.succeeded) || 0;
+  if (failed > 0 && succeeded === 0) return [CLUSTER_UNREAD_LINE];
+  if (failed > 0) return findings.length ? [...findings, INCOMPLETE_READ_LINE] : [INCOMPLETE_READ_LINE];
+  return findings.length ? findings : [NO_FINDINGS_LINE];
+}
+
+// The finding lines a report lists, without the lines that say there were none
+// or that a read failed.
 export function extractFindings(markdown) {
-  return extractSection(markdown, "## Findings").filter((line) => line && line !== NO_FINDINGS_LINE);
+  return extractSection(markdown, "## Findings").filter((line) => line && !NOT_A_FINDING.has(line));
 }

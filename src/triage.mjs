@@ -118,14 +118,14 @@ export async function triage(incident, options) {
   const clusterFacts = incident.observed
     ? collectObserved(incident.observed)
     : unreachable
-      ? { source: "unread", lines: [], errors: [`${cluster.name} is unreachable: ${reach.reason}`], failures: reach.failure ? [reach.failure] : [] }
+      ? { source: "unread", lines: [], errors: [`${cluster.name} is unreachable: ${reach.reason}`], failures: reach.failure ? [reach.failure] : [], reads: { succeeded: 0, failed: 1 } }
       : needsCluster
         ? await collectCluster(scoped, options.execImpl, parts, {
           retryCap: options.retryCap,
           delay: options.failureDelay,
           cleanList: options.outgoing?.list,
         })
-        : { source: "skipped", lines: [], errors: [], failures: [] };
+        : { source: "skipped", lines: [], errors: [], failures: [], reads: { succeeded: 0, failed: 0 } };
   if (reach.connected && reach.reachable) {
     clusterFacts.lines.unshift(`${cluster.name} did not answer, so its connect command ran before this read.`);
   }
@@ -247,6 +247,7 @@ export async function triage(incident, options) {
     check,
     observed,
     findings,
+    reads: clusterFacts.reads ?? { succeeded: 0, failed: 0 },
     proposals: disk?.proposals ?? [],
     gaps,
     collectors,

@@ -15,6 +15,20 @@ function clipMessage(value) {
   return scrubText(value).slice(0, MESSAGE_MAX);
 }
 
+// A killed kubectl leaves "Command failed:" and the argv, and no reason.
+// The signal is the reason. Node sets killed on its own timeout and leaves
+// killed false when something else sends the signal, so either one counts.
+// A message that already says why, or a withheld kubectl error, stays.
+function readErrorText(error) {
+  const signal = typeof error?.signal === "string" ? error.signal.trim() : "";
+  const killed = error?.killed === true || Boolean(signal);
+  const message = String(error?.message ?? "");
+  const stderr = typeof error?.stderr === "string" ? error.stderr.trim() : "";
+  const echo = message.trim() === "" || (/^Command failed:\s+\S/.test(message.trim()) && stderr === "");
+  if (killed && echo) return signal ? `the read was killed by ${signal}` : "the read was killed";
+  return scrubText(message || error);
+}
+
 const SECRET_KEY = /certificate|privatekey|password|token|secret|keystore|truststore/i;
 
 const PEM = /-----BEGIN [A-Z0-9 ]{1,40}-----/;
@@ -202,6 +216,7 @@ async function kubectlJson(cluster, args, execImpl, namespace, options = {}) {
       err.code = error?.code;
       err.stderr = error?.stderr;
       err.killed = error?.killed;
+      err.signal = error?.signal;
       throw err;
     }
     try {
@@ -256,7 +271,7 @@ export async function collectCluster(cluster, execImpl = execFileAsync, only = n
   const wanted = calls.map((_, index) => index).filter((index) => !only || only.has(partOf[index]));
   if (wanted.length === 0) {
     // A check that reads only Connect, on an environment that has none configured.
-    return { source: "unread", lines: [], errors: [`${cluster.name} has no Connect cluster configured, so there is nothing for this check to read.`], failures: [] };
+    return { source: "unread", lines: [], errors: [`${cluster.name} has no Connect cluster configured, so there is nothing for this check to read.`], failures: [], reads: { succeeded: 0, failed: 0 } };
   }
 
   const facts = [];
@@ -264,6 +279,7 @@ export async function collectCluster(cluster, execImpl = execFileAsync, only = n
   const failures = [];
   const succeeded = new Set();
   const failed = new Set();
+  const reads = { succeeded: 0, failed: 0 };
   let sawData = false;
 
   for (const i of wanted) {
@@ -274,15 +290,17 @@ export async function collectCluster(cluster, execImpl = execFileAsync, only = n
       json = await kubectlJson(cluster, calls[i], execImpl, namespaces[i], { ...options, collector: kind });
     } catch (error) {
       failed.add(part);
+      reads.failed += 1;
       const failure = error?.failure ?? classifyThrown(error);
       failures.push({ ...failure, collector: failure.collector || kind, environment: cluster.name || "", inputs: { context: cluster.kubeContext, namespace: namespaces[i], args: calls[i] } });
       const code = error?.code;
       errors.push(code === "ENOENT"
         ? "kubectl is not on PATH."
-        : `kubectl ${calls[i].join(" ")} failed: ${scrubText(error?.message ?? error)} [${failure.class}]`);
+        : `kubectl ${calls[i].join(" ")} failed: ${readErrorText(error)} [${failure.class}]`);
       if (code === "ENOENT") break;
       continue;
     }
+    reads.succeeded += 1;
     // Chat intake withholds what may be a credential, also in a name. So its hook comes
     // after the names were compared, and before anything is said about the list.
     const scoped = options.cleanList
@@ -326,6 +344,7 @@ export async function collectCluster(cluster, execImpl = execFileAsync, only = n
     errors,
     failures,
     succeeded: ids,
+    reads,
   };
 }
 

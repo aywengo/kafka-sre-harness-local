@@ -1,6 +1,8 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { causeKey, diffFindings, findingCause, findingKey, groupFindings, normalizeCause, resourceLabel, resourceNameFrom, resourceQualifier, causeFamily, groupFamilies } from "../src/findings.mjs";
+import { loadJson } from "../src/clusters.mjs";
+import { triage } from "../src/triage.mjs";
+import { causeKey, diffFindings, extractFindings, findingCause, findingKey, findingsLines, groupFindings, normalizeCause, resourceLabel, resourceNameFrom, resourceQualifier, causeFamily, groupFamilies, CLUSTER_UNREAD_LINE, INCOMPLETE_READ_LINE, NO_FINDINGS_LINE } from "../src/findings.mjs";
 
 // Shaped like real staging and dev findings.
 const lines = (connector, field, tasks = "task-0, task-1, task-2") => `KafkaConnector ${connector} Ready condition missing, connector state RUNNING, tasks not ready: ${tasks} FAILED: java.lang.IllegalStateException: Cannot perform union operation on two fields having different datatypes. Field name is '${field}' and datatypes are 'RECORD' and 'STRING'.`;
@@ -217,4 +219,119 @@ test("causes of a different kind are never one family, and an empty list is none
   assert.deepEqual(families.map((f) => [f.kind, f.groups.length, f.lines]), [["KafkaConnector", 2, 3], ["Pod", 1, 1]]);
   assert.deepEqual(groupFamilies([]), []);
   assert.deepEqual(groupFamilies(undefined), []);
+});
+
+function findingsSection(markdown) {
+  const lines = markdown.split("\n");
+  const start = lines.indexOf("## Findings");
+  const out = [];
+  for (let i = start + 1; i < lines.length; i += 1) {
+    if (lines[i].startsWith("## ")) break;
+    if (lines[i].startsWith("- ")) out.push(lines[i].slice(2));
+  }
+  return out;
+}
+
+const READ_CONFIG = {
+  environments: [{ name: "demo", kubeContext: "kind-strimzi", namespace: "kafka", kafka: "demo" }],
+};
+
+const HEALTHY_KAFKA = {
+  items: [{ metadata: { name: "demo" }, status: { kafkaVersion: "4.0.0", conditions: [{ type: "Ready", status: "True" }] } }],
+};
+
+const NOT_READY_PODS = {
+  items: [{
+    metadata: { name: "demo-broker-0" },
+    status: { phase: "Pending", containerStatuses: [{ name: "kafka", ready: false, restartCount: 0, state: { waiting: { reason: "ImagePullBackOff" } } }] },
+  }],
+};
+
+function killed(signal) {
+  return Object.assign(new Error("Command failed: kubectl get kafka -o json\n"), { signal, killed: signal === "" });
+}
+
+function resourceOf(args) {
+  return args[args.indexOf("get") + 1];
+}
+
+test("a failed cluster read is not reported as a healthy cluster", async () => {
+  const quiet = await triage(
+    { cluster: "demo", text: "morning check", playbook: "strimzi-health" },
+    {
+      config: READ_CONFIG,
+      noLlm: true,
+      execImpl: async (_bin, args) => {
+        if (resourceOf(args) === "kafka") throw killed("SIGTERM");
+        return { stdout: JSON.stringify({ items: [] }) };
+      },
+    },
+  );
+  assert.deepEqual(quiet.reads, { succeeded: 2, failed: 1 });
+  assert.deepEqual(findingsSection(quiet.markdown), [INCOMPLETE_READ_LINE]);
+  assert.equal(quiet.markdown.includes(NO_FINDINGS_LINE), false);
+  assert.match(quiet.gaps.join("\n"), /kubectl get kafka -o json failed: the read was killed by SIGTERM \[NEEDS_HUMAN\]/);
+  assert.deepEqual(extractFindings(quiet.markdown), []);
+
+  const partial = await triage(
+    { cluster: "demo", text: "broker not ready", playbook: "pod-not-ready" },
+    {
+      config: READ_CONFIG,
+      noLlm: true,
+      execImpl: async (_bin, args) => {
+        const resource = resourceOf(args);
+        if (resource === "events") throw killed("");
+        if (resource === "pods") return { stdout: JSON.stringify(NOT_READY_PODS) };
+        return { stdout: JSON.stringify(HEALTHY_KAFKA) };
+      },
+    },
+  );
+  assert.equal(partial.reads.failed, 1);
+  assert.equal(partial.reads.succeeded, 2);
+  const partialLines = findingsSection(partial.markdown);
+  assert.equal(partialLines.at(-1), INCOMPLETE_READ_LINE);
+  assert.match(partialLines[0], /ImagePullBackOff/);
+  assert.match(partial.gaps.join("\n"), /the read was killed \[TEMPORARY\]/);
+  assert.deepEqual(extractFindings(partial.markdown), partialLines.slice(0, -1));
+
+  const refused = new Error("The connection to the server 127.0.0.1:6443 was refused - did you specify the right host or port?");
+  const none = await triage(
+    { cluster: "demo", text: "api down", playbook: "strimzi-health" },
+    { config: READ_CONFIG, noLlm: true, execImpl: async () => { throw refused; } },
+  );
+  assert.deepEqual(none.reads, { succeeded: 0, failed: 3 });
+  assert.equal(none.clusterRead, "unread");
+  assert.deepEqual(findingsSection(none.markdown), [CLUSTER_UNREAD_LINE]);
+  assert.equal(none.markdown.includes(NO_FINDINGS_LINE), false);
+  assert.deepEqual(extractFindings(none.markdown), []);
+
+  const unreachable = await triage(
+    { source: "schedule", cluster: "prod", text: "check", playbook: "strimzi-health" },
+    {
+      config: await loadJson(new URL("../config/clusters.example.json", import.meta.url)),
+      noLlm: true,
+      execImpl: async () => { throw new Error("Error 403 (Forbidden)"); },
+      connectExecImpl: async () => ({ stdout: "", stderr: "" }),
+    },
+  );
+  assert.equal(unreachable.clusterRead, "unread");
+  assert.deepEqual(unreachable.reads, { succeeded: 0, failed: 1 });
+  assert.deepEqual(findingsSection(unreachable.markdown), [CLUSTER_UNREAD_LINE]);
+
+  const healthy = await triage(
+    { cluster: "demo", text: "morning check", playbook: "strimzi-health" },
+    {
+      config: READ_CONFIG,
+      noLlm: true,
+      execImpl: async (_bin, args) => {
+        if (resourceOf(args) === "kafka") return { stdout: JSON.stringify(HEALTHY_KAFKA) };
+        return { stdout: JSON.stringify({ items: [] }) };
+      },
+    },
+  );
+  assert.deepEqual(healthy.reads, { succeeded: 3, failed: 0 });
+  assert.deepEqual(findingsSection(healthy.markdown), [NO_FINDINGS_LINE]);
+  assert.equal(healthy.markdown.includes(CLUSTER_UNREAD_LINE), false);
+  assert.equal(healthy.markdown.includes(INCOMPLETE_READ_LINE), false);
+  assert.deepEqual(findingsLines({ findings: [], reads: { succeeded: 3, failed: 0 } }), [NO_FINDINGS_LINE]);
 });

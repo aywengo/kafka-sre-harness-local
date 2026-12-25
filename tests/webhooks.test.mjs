@@ -1492,6 +1492,22 @@ test("the three sample deliveries authenticate and investigate once", async () =
   assert.equal(box.fetches.length, 0);
 });
 
+test("a webhook report does not call an unreadable cluster healthy", async () => {
+  const config = await exampleConfig();
+  const box = await harness({ config });
+  box.runtime.execImpl = async () => {
+    throw new Error("The connection to the server 127.0.0.1:6443 was refused - did you specify the right host or port?");
+  };
+  const body = await fixture("grafana-firing.json");
+  const result = await deliver(box.runtime, "grafana", "grafana-orders", body, grafanaHeaders(body));
+  assert.equal(result.status, 200);
+  assert.equal(result.body.results[0].action, "investigated");
+  const report = await readFile(path.join(box.runtime.outbox, "webhooks", (await reportsOf(box.runtime.outbox))[0]), "utf8");
+  assert.match(report, /^- The cluster could not be read, so nothing can be concluded\.$/m);
+  assert.equal(report.includes("No failing condition was present in the collected facts."), false);
+  assert.match(report, /## Not checked[\s\S]*connection to the server 127\.0\.0\.1:6443 was refused/);
+});
+
 test("two Grafana integrations that share an occurrence id are not one trusted lookup", async () => {
   const config = parseWebhookConfig({
     enabled: true,
