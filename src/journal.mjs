@@ -2,7 +2,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { mkdir, readdir, readFile, rename, unlink, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { diffFindings, extractFindings, findingKey, groupFindings, resourceLabel } from "./findings.mjs";
-import { memoryPaths, noteId, noteLifecycle, parseAgentNotes, readActionsSince, readAgent, readDecisions, readJournal, readNoteEvents } from "./memory.mjs";
+import { memoryPaths, noteId, noteLifecycle, outboundNoteText, parseAgentNotes, readActionsSince, readAgent, readDecisions, readJournal, readNoteEvents } from "./memory.mjs";
 import { FRIENDLY_STYLE, markdownParagraphs } from "./style.mjs";
 import { JOURNAL_BRIEFS_DIR, JOURNAL_BRIEF_NAME } from "./briefs.mjs";
 import { dayBounds, warsawClock } from "./time.mjs";
@@ -209,15 +209,16 @@ const list = (items) => (items.length ? items : ["None."]);
 // One thing that happened to a note, as a line: what it was, the note, and the detail that matters.
 function noteLine(row) {
   const who = row.by ? `by ${row.by}` : "";
+  const text = outboundNoteText(row);
   const detail = (...parts) => { const kept = parts.filter(Boolean); return kept.length ? ` (${kept.join("; ")})` : ""; };
   switch (row.kind) {
-    case "added": return `- ${clock(row.at)} Added: ${row.text}${row.until ? ` (holds until ${row.until})` : ""}`;
-    case "expired": return `- ${clock(row.at)} Expired: ${row.text} (it held until ${row.until})`;
-    case "archived": return `- ${clock(row.at)} Archived: ${row.text}${detail(row.reason, who)}`;
-    case "restored": return `- ${clock(row.at)} Restored: ${row.text}${detail(row.until ? `holds until ${row.until}` : "no end date", who)}`;
-    case "extended": return `- ${clock(row.at)} Extended: ${row.text}${detail(`now holds until ${row.until}`, who)}`;
-    case "promoted": return `- ${clock(row.at)} Promoted to ${row.to}: ${row.text}${detail(row.ref, who)}`;
-    default: return `- ${clock(row.at)} ${row.text}`;
+    case "added": return `- ${clock(row.at)} Added: ${text}${row.until ? ` (holds until ${row.until})` : ""}`;
+    case "expired": return `- ${clock(row.at)} Expired: ${text} (it held until ${row.until})`;
+    case "archived": return `- ${clock(row.at)} Archived: ${text}${detail(row.reason, who)}`;
+    case "restored": return `- ${clock(row.at)} Restored: ${text}${detail(row.until ? `holds until ${row.until}` : "no end date", who)}`;
+    case "extended": return `- ${clock(row.at)} Extended: ${text}${detail(`now holds until ${row.until}`, who)}`;
+    case "promoted": return `- ${clock(row.at)} Promoted to ${row.to}: ${text}${detail(row.ref, who)}`;
+    default: return `- ${clock(row.at)} ${text}`;
   }
 }
 
@@ -345,7 +346,7 @@ export function allPacket({ day, environments, global }) {
     ...facts.newFindings.slice(0, 5).map((row) => `- new at ${clock(row.at)}: ${row.line}`),
     ...facts.resolved.slice(0, 5).map((row) => `- resolved at ${clock(row.at)}: ${row.line}`),
     ...facts.open.groups.slice(0, 5).map((group) => `- open: ${group.count} x ${group.kind}: ${group.label}`),
-    ...facts.notes.filter((row) => row.kind !== "added").slice(0, 5).map((row) => `- note ${row.kind} at ${clock(row.at)}: ${row.text}`),
+    ...facts.notes.filter((row) => row.kind !== "added").slice(0, 5).map((row) => `- note ${row.kind} at ${clock(row.at)}: ${outboundNoteText(row)}`),
   ].join("\n"));
   const overdue = global.overdue?.length ?? 0;
   const shared = [

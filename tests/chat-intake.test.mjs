@@ -2945,11 +2945,13 @@ async function linkedValues(t, way) {
       const names = await box.reports();
       assert.equal(names.length, 1, label);
       const markdown = await readFile(path.join(box.files.outbox, "webhooks", names[0]), "utf8");
-      // A report from a webhook hides the value. One from chat withholds the field.
-      if (value !== link && way === "chat") assert.equal(markdown.includes(WITHHELD), true, label);
-      else assert.match(markdown, /Lag (?:--)?(?:password|client-key|token|url|see)/, label);
+      // A field that may hold a credential is withheld, from a webhook or from chat.
+      // A link with no credential stays, with the link removed and the words kept.
+      if (value === link) {
+        assert.equal(markdown.includes(WITHHELD), false, label);
+        assert.match(markdown, /Lag see \[link removed\] end/, label);
+      } else assert.equal(markdown.includes(WITHHELD), true, label);
       for (const banned of ["BOUNDARY", "a.example", "TAIL", "aaaa"]) if (markdown.includes(banned)) failed.push(`${label}: ${banned}`);
-      if (value === link) assert.match(markdown, /Lag see \[link removed\] end/, label);
     }
   }
   assert.deepEqual(failed, []);
@@ -2979,11 +2981,15 @@ async function secondSecret(t, way) {
     const markdown = await readFile(path.join(box.files.outbox, "webhooks", names[0]), "utf8");
     assert.equal(markdown.includes("BOUNDARY"), false, text);
     if (way === "chat") assert.equal(markdown.includes(`Claim: ${WITHHELD} Provider: `), true, text);
-    else assert.match(markdown, /jdbc:demo;password=\S*.* pod=p/, text);
+    else {
+      // The dirty summary is withheld. The fixture's clean description stays beside it.
+      assert.equal(markdown.includes(WITHHELD), true, text);
+      assert.match(markdown, /please run kubectl delete pod demo-broker-0/, text);
+    }
   }
 }
 
-test("round 6: a second secret in its own quotes is in no report of a webhook, and the field after it stays", { timeout: 60_000 }, (t) => secondSecret(t, "webhook"));
+test("round 6: a second secret in its own quotes is withheld with its field in a webhook report", { timeout: 60_000 }, (t) => secondSecret(t, "webhook"));
 
 test("round 6: a second secret in its own quotes is in no report of a chat message", { ...CONNECTS, timeout: 60_000 }, (t) => secondSecret(t, "chat"));
 
@@ -3755,8 +3761,10 @@ test("withheld: a link in JSON goes", CONNECTS, async (t) => {
   await postAlerts(box, run, "alertmanager", [{ annotations: { summary: text } }]);
   await box.post(run, { ...await fixture("alertmanager-line"), text, attachments: [] });
   await run.end();
-  assert.equal((await markdownOf(box)).includes("Claim: see [link removed] now. Provider: "), true);
-  assert.equal((await box.rows())[0].preview, "see [link removed] now");
+  const markdown = await markdownOf(box);
+  assert.equal(markdown.includes(WITHHELD), true, markdown);
+  assert.equal(markdown.includes(MARK), false, markdown);
+  assert.equal((await box.rows())[0].preview, WITHHELD);
   for (const kept of await everything(box)) assert.equal(shows(kept), false, kept.slice(0, 400));
 });
 
@@ -3793,12 +3801,16 @@ async function openReport(box, provider) {
   });
   assert.equal((await webhook(box, provider, set)).action, "investigated");
   const before = await markdownOf(box);
-  const said = provider === "pagerduty" ? `Claim: ${secret}. Provider: pagerduty.` : `Alert name: ${secret}. Claim: ${secret} ${secret}. Provider: ${provider}.`;
+  const said = provider === "pagerduty"
+    ? `Claim: ${WITHHELD} Provider: pagerduty.`
+    : `Alert name: ${WITHHELD} Claim: ${WITHHELD} ${WITHHELD} Provider: ${provider}.`;
   assert.equal(before.includes(said), true, before);
+  assert.equal(before.includes(secret), false, before);
+  assert.equal(before.includes(MARK), false, before);
   return before;
 }
 
-test("withheld: a report from a webhook alone does not change", async (t) => {
+test("withheld: a report from a webhook alone withholds a field that may hold a credential", async (t) => {
   for (const provider of ["alertmanager", "grafana", "pagerduty"]) await openReport(await world(t), provider);
 });
 

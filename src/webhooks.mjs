@@ -19,7 +19,7 @@ import { acquireFileLock, withStateLock } from "./lock.mjs";
 import { renderReport } from "./report.mjs";
 import { scrubText } from "./scrub.mjs";
 import { triage } from "./triage.mjs";
-import { WITHHELD } from "./withhold.mjs";
+import { credentialGuard, WITHHELD } from "./withhold.mjs";
 
 export const LAG_UNVERIFIED = "Consumer lag is unverified: offsets were not read. Healthy pods do not confirm the lag the alert claims.";
 export const DEFAULT_MAX_BODY = 256 * 1024;
@@ -83,7 +83,10 @@ function headerValue(headers, name) {
 export function oneLine(value, max = 240) {
   if (typeof value !== "string") return "";
   let text = scrubText(value);
-  if (/https?:\/\//i.test(value)) text = text.replace(/https?:\/\/\S+|\[redacted\]\S+/gi, (word) => (word.startsWith("[") ? "[redacted]" : "[link removed]"));
+  // A link in JSON can have a backslash, or the letters u002f, before each slash.
+  if (/https?:\/\//i.test(value) || /https?:(?:\\{1,8}(?:\/|u002f)){2}/i.test(value)) {
+    text = text.replace(/https?:\/\/\S+|https?:(?:\\{1,8}(?:\/|u002f)){2}\S+|\[redacted\]\S+/gi, (word) => (word.startsWith("[") ? "[redacted]" : "[link removed]"));
+  }
   return text.replace(/\s+/g, " ").trim().slice(0, max);
 }
 
@@ -107,9 +110,36 @@ export function pickLabels(raw, allowed) {
   return out;
 }
 
-export function annotationText(raw) {
+// Each annotation is checked as it came, before the two are joined or cut. A
+// field that may hold a credential is replaced as a whole. A clean one stays.
+function shownField(value, guard) {
+  if (typeof value !== "string" || value.trim() === "") return "";
+  return guard.holds(value) ? WITHHELD : value;
+}
+
+function joinFields(parts, max) {
+  const kept = parts.filter(Boolean);
+  if (kept.length === 0) return "";
+  if (!kept.includes(WITHHELD)) return oneLine(kept.join(" "), max);
+  let room = max;
+  const out = [];
+  for (const part of kept) {
+    if (part === WITHHELD) {
+      out.push(WITHHELD);
+      room = Math.max(0, room - WITHHELD.length - 1);
+      continue;
+    }
+    const text = oneLine(part, Math.max(room, 0));
+    if (!text) continue;
+    out.push(text);
+    room = Math.max(0, room - text.length - 1);
+  }
+  return out.join(" ");
+}
+
+export function annotationText(raw, guard = credentialGuard()) {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) return "";
-  return oneLine([raw.summary, raw.description].filter((part) => typeof part === "string").join(" "));
+  return joinFields([shownField(raw.summary, guard), shownField(raw.description, guard)], 240);
 }
 
 export function signGrafana(secret, timestamp, body) {
@@ -361,13 +391,34 @@ function configuredTarget(clusterConfig, rule) {
 
 const LEAD = "Alert claim, not a measurement.";
 
+// A withheld sentence is the whole field. It is not cut down to the room a
+// clean name or claim would have had.
+function boundField(value, max) {
+  if (typeof value !== "string" || value === "") return "";
+  if (value === WITHHELD) return WITHHELD;
+  if (!value.includes(WITHHELD)) return oneLine(value, max);
+  const bits = value.split(WITHHELD);
+  const withheld = bits.length - 1;
+  let room = Math.max(0, max - withheld * (WITHHELD.length + 1));
+  const out = [];
+  for (let index = 0; index < bits.length; index += 1) {
+    if (index > 0) out.push(WITHHELD);
+    const text = bits[index].trim() ? oneLine(bits[index], room) : "";
+    if (!text) continue;
+    out.push(text);
+    room = Math.max(0, room - text.length - 1);
+  }
+  return out.join(" ");
+}
+
 function claimFor(alert, outgoing) {
   if (alert.confirmed === true) return confirmedClaim(alert, outgoing);
-  const name = oneLine(alert.alertname, 80);
-  const text = oneLine(alert.claim, 240);
+  const said = (label, value) => `${label}: ${value}${value.endsWith(WITHHELD) ? "" : "."}`;
+  const name = boundField(alert.alertname, 80);
+  const text = boundField(alert.claim, 240);
   const bits = [LEAD];
-  if (name) bits.push(`Alert name: ${name}.`);
-  if (text) bits.push(`Claim: ${text}.`);
+  if (name) bits.push(said("Alert name", name));
+  if (text) bits.push(said("Claim", text));
   return bits.join(" ");
 }
 
@@ -794,9 +845,10 @@ async function applyOnce(runtime, integration, identity, target, alert, truncate
       });
     }
     const incident = incidentFor(provider, integration, target, alert, truncated, runtime.outgoing);
-    // A configured value can be whole only once the claim sits beside the
-    // provider sentence. Replace that value and keep the words around it.
-    // Chat intake still withholds the whole field. That choice is not made here.
+    // Each provider field was withheld on its own, before this sentence was
+    // built. A configured value can still be whole only once the claim sits
+    // beside the provider sentence. Replace that value and keep the words
+    // around it. Chat intake withholds the whole field in that case.
     if (!runtime.outgoing) incident.text = redactConfigured(incident.text, configuredSecrets(runtime));
     await investigate(incident, runtime, file, truncated > 0, scope);
   }
@@ -939,26 +991,27 @@ export function normalizeTimestamp(value) {
   return iso.replace(/\.\d{3}Z$/, `.${fraction}Z`);
 }
 
-function extractGroupAlert(raw, allowed) {
+function extractGroupAlert(raw, allowed, guard) {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) throw fail(400, "malformed");
   if (raw.status !== "firing" && raw.status !== "resolved") throw fail(400, "malformed");
   if (typeof raw.fingerprint !== "string" || !FINGERPRINT.test(raw.fingerprint)) throw fail(400, "malformed");
   const startsAt = normalizeTimestamp(raw.startsAt);
   if (!startsAt) throw fail(400, "malformed");
   const labels = pickLabels(raw.labels, allowed);
+  const given = raw.labels && typeof raw.labels.alertname === "string" ? raw.labels.alertname : "";
   return {
     kind: raw.status,
     occurrenceId: `${raw.fingerprint}:${startsAt}`,
     lookupId: raw.fingerprint,
     noticeId: `${raw.status}:${startsAt}`,
     labels,
-    alertname: typeof labels.alertname === "string" ? labels.alertname : "",
-    claim: annotationText(raw.annotations),
+    alertname: given && guard.holds(given) ? WITHHELD : (typeof labels.alertname === "string" ? labels.alertname : ""),
+    claim: annotationText(raw.annotations, guard),
     serviceId: "",
   };
 }
 
-function extractGrafana(body, integration) {
+function extractGrafana(body, integration, guard) {
   let parsed;
   try {
     parsed = JSON.parse(body.toString("utf8"));
@@ -969,14 +1022,14 @@ function extractGrafana(body, integration) {
   if (parsed.alerts.length === 0 || parsed.alerts.length > MAX_ALERTS) throw fail(400, "malformed");
   const truncated = truncatedCount(parsed.truncatedAlerts);
   const allowed = allowedLabelKeys(integration);
-  return { alerts: parsed.alerts.map((alert) => extractGroupAlert(alert, allowed)), truncated };
+  return { alerts: parsed.alerts.map((alert) => extractGroupAlert(alert, allowed, guard)), truncated };
 }
 
-function extractAlertmanager(body, integration) {
-  return extractGrafana(body, integration);
+function extractAlertmanager(body, integration, guard) {
+  return extractGrafana(body, integration, guard);
 }
 
-function extractPagerDuty(body) {
+function extractPagerDuty(body, guard) {
   let parsed;
   try {
     parsed = JSON.parse(body.toString("utf8"));
@@ -1011,7 +1064,7 @@ function extractPagerDuty(body) {
       occurredAt,
       labels: Object.create(null),
       alertname: "",
-      claim: oneLine(data.title, 240),
+      claim: typeof data.title === "string" && guard.holds(data.title) ? WITHHELD : oneLine(data.title, 240),
       serviceId,
     }],
     truncated: 0,
@@ -1050,9 +1103,10 @@ export async function handleWebhookRequest(request, runtime) {
   }
   let extracted;
   try {
-    if (integration.provider === "grafana") extracted = extractGrafana(body, integration);
-    else if (integration.provider === "pagerduty") extracted = extractPagerDuty(body);
-    else extracted = extractAlertmanager(body, integration);
+    const guard = credentialGuard(configuredSecrets(runtime));
+    if (integration.provider === "grafana") extracted = extractGrafana(body, integration, guard);
+    else if (integration.provider === "pagerduty") extracted = extractPagerDuty(body, guard);
+    else extracted = extractAlertmanager(body, integration, guard);
   } catch (error) {
     const reason = error.reason || "malformed";
     runtime.logger?.({ provider: integration.provider, integration: integration.id, result: reason, status: error.status || 400 });

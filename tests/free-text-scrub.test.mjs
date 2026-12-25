@@ -413,11 +413,14 @@ test("ordinary names, ids, digests and short strings are not taken for a bare to
   }
 });
 
-test("an agent note keeps no bare token, from addAgentNote or from memory agent --add", async () => {
+test("an agent note that holds a bare token is refused, from addAgentNote or from memory agent --add", async () => {
   const dir = await mkdtemp(path.join(tmpdir(), "ksre-note-scrub-"));
   try {
     const memory = path.join(dir, "memory");
-    await addAgentNote(memory, `Direct note. The runner used ${BARE.join(" and ")} on demo-kafka-0.`, new Date("2026-12-12T08:00:00Z"));
+    await assert.rejects(
+      () => addAgentNote(memory, `Direct note. The runner used ${BARE.join(" and ")} on demo-kafka-0.`, new Date("2026-12-12T08:00:00Z")),
+      /not saved because it contains a credential/,
+    );
     const result = await new Promise((resolve) => {
       const child = spawn(process.execPath, [
         "src/cli.mjs", "memory", "agent",
@@ -430,15 +433,13 @@ test("an agent note keeps no bare token, from addAgentNote or from memory agent 
       child.stderr.on("data", (chunk) => { stderr += chunk; });
       child.on("close", (code) => resolve({ code, stdout, stderr }));
     });
-    assert.equal(result.code, 0, result.stderr);
-    assert.match(result.stdout, /agent: written/);
-    const agent = await readFile(path.join(memory, "agent.md"), "utf8");
-    assert.match(agent, /Direct note\. The runner used \[redacted\] and \[redacted\]/);
-    assert.match(agent, /Command line note\. The runner used \[redacted\], \[redacted\]/);
-    assert.match(agent, /on demo-kafka-0\./);
-    assert.match(agent, /on demo-kafka-1\./);
-    assert.equal((agent.match(/\[redacted\]/g) ?? []).length, BARE.length * 2);
-    const everything = `${await readTree(dir)}\n${result.stdout}\n${result.stderr}`;
+    assert.equal(result.code, 1, result.stderr);
+    assert.match(result.stderr, /not saved because it contains a credential/);
+    assert.equal(result.stdout.includes("agent: written"), false);
+    const agent = await readFile(path.join(memory, "agent.md"), "utf8").catch(() => "");
+    assert.equal(agent.includes("Direct note"), false);
+    assert.equal(agent.includes("Command line"), false);
+    const everything = `${agent}\n${result.stdout}\n${result.stderr}`;
     for (const value of BARE) assert.equal(everything.includes(value), false, "a bare token was kept");
   } finally {
     await rm(dir, { recursive: true, force: true });

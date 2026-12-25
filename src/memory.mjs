@@ -7,7 +7,7 @@ import { summarize } from "./llm.mjs";
 import { acquireLoopLock, LoopBusyError } from "./lock.mjs";
 import { optionEvalSummary } from "./memory-traces.mjs";
 import { classifyShell, gatedCommands } from "./policy.mjs";
-import { holdsCredentialFlag, redactSecrets, scrubText } from "./scrub.mjs";
+import { holdsClearCredential, holdsCredentialFlag, redactSecrets, scrubText } from "./scrub.mjs";
 import { credentialEnvelope, failClosed, formatVerifierReason, holdsCredential, resolveVerifierUrl, verdictOf } from "./verifier.mjs";
 import { extractProposals, reviewVisibleText } from "./verifier-proposals.mjs";
 import { tidyBriefText } from "./style.mjs";
@@ -1540,8 +1540,26 @@ export async function readAgent(file) {
 // only with that environment's causes; one without a name applies to all.
 const NOTE_ENVIRONMENT = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
 
+const NOTE_REFUSED = "This note was not saved because it contains a credential. Remove it and save again. Nothing was written.";
+
+// What leaves memory/agent.md for a bundle, a journal, a timeline or a prompt.
+// Ordinary prose is scrubbed again. A hand-edited note that still holds a
+// credential is not sent: the file stays as it is, and the text names it.
+export function outboundNoteText(note) {
+  const raw = String(note?.text ?? "");
+  if (!holdsClearCredential(raw)) return scrubText(raw);
+  const id = typeof note?.id === "string" && note.id
+    ? note.id
+    : noteId({ at: note?.at ?? "", environment: note?.environment ?? "", text: raw });
+  return `Text withheld because it may contain a credential. See memory/agent.md (note ${id}).`;
+}
+
 export async function addAgentNote(dir, text, now = new Date(), options = {}) {
-  const note = scrubText(text).trim().slice(0, MAX_FREE_TEXT);
+  const raw = String(text ?? "");
+  // recordNote has already checked the resource and the text apart, and scrubbed
+  // each one, so joining them cannot be read as a new assignment.
+  if (!options.scrubbed && holdsClearCredential(raw)) throw new Error(NOTE_REFUSED);
+  const note = (options.scrubbed ? raw : scrubText(raw)).trim().slice(0, MAX_FREE_TEXT);
   if (!note) throw new Error("An agent note needs text.");
   const environment = String(options.environment ?? "").trim();
   if (environment && !NOTE_ENVIRONMENT.test(environment)) throw new Error("A note's environment is a name of letters, digits, dots, dashes or underscores.");
@@ -1762,7 +1780,7 @@ export function formatNotes(notes, { now = new Date() } = {}) {
       : note.state === "expired" ? `expired ${note.until}`
         : note.state === "archived" ? `archived${note.reason ? `: ${note.reason}` : ""}`
           : `promoted to ${note.to} (${note.ref})`;
-    const text = note.text.replace(/\s+/g, " ").trim();
+    const text = outboundNoteText(note).replace(/\s+/g, " ").trim();
     return `${note.id}  ${String(note.at).slice(0, 10)}${scope}  ${life}\n    ${text.length > 160 ? `${text.slice(0, 160)}…` : text}`;
   });
 }
@@ -1993,6 +2011,9 @@ export async function writeDigest(dir, environment, { text, sourceHash, model = 
 // order given. Used when notes are tidied: merged or removed. Each is scrubbed and
 // bounded like a note added one at a time.
 export async function writeAgentNotes(dir, notes) {
+  for (const note of notes) {
+    if (holdsClearCredential(note.text)) throw new Error(NOTE_REFUSED);
+  }
   const blocks = [];
   for (const note of notes) {
     const text = scrubText(note.text).trim().slice(0, MAX_FREE_TEXT);
@@ -2197,7 +2218,7 @@ export async function buildMemoryBrief(dir, options = {}) {
       environment: note.environment,
       at: note.at,
       sortId: note.id,
-      body: `note ${note.text}`,
+      body: `note ${outboundNoteText(note)}`,
       now,
     }));
 

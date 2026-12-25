@@ -1626,15 +1626,54 @@ test("a webhook report and an agent note hide the credential forms that still sh
   assert.equal(joined.includes(secret), false, joined);
   assert.equal(joined.includes("+/+/"), false, joined);
   assert.equal(joined.includes("ErRoR=="), false, joined);
-  assert.match(joined, /pwd=\[redacted\]/);
-  assert.match(joined, /password1=\[redacted\]/);
-  assert.equal(joined.includes("Text withheld because it may contain a credential"), false);
+  assert.match(joined, /Alert name: KafkaConsumerLag/);
+  assert.match(joined, /Text withheld because it may contain a credential/);
   const memory = path.join(box.dir, "memory");
   for (const text of forms) await addAgentNote(memory, text, new Date("2026-12-21T09:00:00Z"));
-  await addAgentNote(memory, joined, new Date("2026-12-21T09:01:00Z"));
   const note = await readFile(path.join(memory, "agent.md"), "utf8");
   assert.equal(note.includes(secret), false, note);
   assert.equal(note.includes("+/+/"), false, note);
+  assert.equal(note.includes("ErRoR=="), false, note);
+  assert.match(note, /pwd=\[redacted\]/);
+  assert.match(note, /password1=\[redacted\]/);
+  await rm(box.dir, { recursive: true, force: true });
+});
+
+test("a webhook report withholds one field and keeps a clean field beside it", async () => {
+  const secret = "QaForm91";
+  const box = await harness({ config: grafanaOnlyConfig() });
+  const alert = oneAlert({
+    fingerprint: "siblingprint01",
+    startsAt: "2026-12-21T08:40:00.000Z",
+    summary: `password=${secret}`,
+  });
+  alert.annotations.description = "orders group is behind";
+  const body = groupBody([alert]);
+  const result = await deliver(box.runtime, "grafana", "grafana-orders", body, grafanaHeaders(body));
+  assert.equal(result.status, 200, JSON.stringify(result.body));
+  const [name] = await reportsOf(box.runtime.outbox);
+  const report = await readFile(path.join(box.runtime.outbox, "webhooks", name), "utf8");
+  assert.equal(report.includes(secret), false, report);
+  assert.match(report, /Alert name: KafkaConsumerLag/);
+  assert.match(report, /Text withheld because it may contain a credential/);
+  assert.match(report, /orders group is behind/);
+  await rm(box.dir, { recursive: true, force: true });
+});
+
+test("a webhook report removes an escaped link and keeps the words around it", async () => {
+  const box = await harness({ config: grafanaOnlyConfig() });
+  const body = groupBody([oneAlert({
+    fingerprint: "linkprint01",
+    startsAt: "2026-12-21T08:41:00.000Z",
+    summary: "see https:\\/\\/a.example\\/x now",
+  })]);
+  const result = await deliver(box.runtime, "grafana", "grafana-orders", body, grafanaHeaders(body));
+  assert.equal(result.status, 200, JSON.stringify(result.body));
+  const [name] = await reportsOf(box.runtime.outbox);
+  const report = await readFile(path.join(box.runtime.outbox, "webhooks", name), "utf8");
+  assert.match(report, /see \[link removed\] now/);
+  assert.equal(report.includes("a.example"), false, report);
+  assert.equal(report.includes("Text withheld because it may contain a credential"), false, report);
   await rm(box.dir, { recursive: true, force: true });
 });
 

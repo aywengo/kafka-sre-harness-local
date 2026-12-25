@@ -34,6 +34,7 @@ import {
   holdsProposalSecret,
   memoryPaths,
   noteId,
+  outboundNoteText,
   parseAgentNotes,
   readActionsSince,
   readAgent,
@@ -1799,7 +1800,7 @@ export function dreamSentences(sources) {
     sentences.push({ text: `[${episode.id}] Option scores in hindsight: ${plural(counts.matched, "scored option has", "scored options have")} a matched outcome (${counts.ruledOut} ruled out, ${counts.resolved} resolved), ${counts.unknown} stayed unknown, and ${plural(counts.overconfident, "was", "were")} overconfident (Solves ${HIGH_SOLVES_PCT}% or more, then ruled out).` });
   }
   for (const note of sources.notes.filter((item) => item.state === "open")) {
-    const flat = oneLine(note.text);
+    const flat = oneLine(outboundNoteText(note));
     const whole = flat.length <= 240;
     const body = whole ? flat : oneLine(flat, 240);
     sentences.push({ text: `[note:${note.id}] Open note${note.until ? ` until ${note.until}` : ""}: ${body}${/[.!?…]$/.test(body) ? "" : "."}`, note: note.id, whole });

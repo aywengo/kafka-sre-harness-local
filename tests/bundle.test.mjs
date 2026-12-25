@@ -218,17 +218,26 @@ test("recorded decisions and notes go in as background, labelled as such, before
   assert.ok(text.indexOf("## Cause") < text.indexOf("## Recorded context"));
 });
 
-test("nothing recorded means no section, and a long or secret-bearing note is cut and scrubbed", () => {
+test("nothing recorded means no section, a long note is cut, and a note that holds a credential is withheld", () => {
   const plain = buildBundle({ environment: ENV, group: GROUP([line("vt02-a", "east-connect-sink")]), totalFindings: 1, check: null, stack: null });
   assert.equal(plain.includes("Recorded context"), false);
   assert.equal(buildBundle({ environment: ENV, group: GROUP([line("a", "east-connect-sink")]), totalFindings: 1, check: null, stack: null, context: { decisions: [], notes: [] } }).includes("Recorded context"), false);
 
+  const clear = buildBundle({
+    environment: ENV, group: GROUP([line("vt02-a", "east-connect-sink")]), totalFindings: 1, check: null, stack: null,
+    context: { decisions: [], notes: [{ at: "2026-11-21T09:00:00.000Z", text: `the token is xoxb-1234567890-abcdef and ${"long ".repeat(200)}\nsecond line` }] },
+  });
+  const clearLine = clear.split("\n").find((l) => l.startsWith("- Note"));
+  assert.equal(clearLine.includes("xoxb-"), false, "a clear credential does not leave with the bundle");
+  assert.match(clearLine, /Text withheld because it may contain a credential\. See memory\/agent\.md \(note [0-9a-f]{10}\)\./);
+  assert.equal(clear.includes("second line"), false);
+  assert.equal(clear.includes("long long"), false);
+
   const noisy = buildBundle({
     environment: ENV, group: GROUP([line("vt02-a", "east-connect-sink")]), totalFindings: 1, check: null, stack: null,
-    context: { decisions: [], notes: [{ at: "2026-11-21", text: `the token is xoxb-1234567890-abcdef and ${"long ".repeat(200)}\nsecond line` }] },
+    context: { decisions: [], notes: [{ at: "2026-11-21", text: `Read the deepest cause first. ${"long ".repeat(200)}\nsecond line` }] },
   });
   const noteLine = noisy.split("\n").find((l) => l.startsWith("- Note"));
-  assert.equal(noteLine.includes("xoxb-"), false, "scrubbed like the rest of the bundle");
   assert.equal(noteLine.endsWith("…"), true, "cut, with a mark that it was");
   assert.ok(noteLine.length <= 330, "one line, not the whole note");
   assert.equal(noisy.includes("second line"), false, "flattened to one line, so the cut is what is left");

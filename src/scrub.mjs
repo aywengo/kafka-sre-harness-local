@@ -596,6 +596,32 @@ export function holdsCredentialFlag(text) {
   return CREDENTIAL_FLAG.test(String(text ?? ""));
 }
 
+// A token, a key, a webhook, a private key, a user and a password in a URL, a
+// Bearer value, or a credential flag. A note that contains one is refused,
+// because the note file would be the only copy. A sentence that names a secret,
+// and a resource called password, token or secret, are not one of these.
+const CLEAR_CREDENTIAL = [
+  /-----BEGIN [A-Z0-9 ]{0,33}PRIVATE KEY-----/,
+  /https?:\/\/\S{0,200}?(?:hooks\.slack(?:-gov)?\.com|webhook\.office\.com|outlook\.office(?:365)?\.com\/webhook)\S*/i,
+  /\b(?:xoxe\.)?(?:xox[a-z]|xapp|xwfp)-[A-Za-z0-9-]+/,
+  /\bwss?:\/\/\S/,
+  /\bgl(?:sa|c)_[A-Za-z0-9_+/=-]{16}/,
+  /\bgh[pousr]_[A-Za-z0-9]{20}/,
+  /\bgithub_pat_[A-Za-z0-9_]{20}/,
+  /\b(?:AKIA|ASIA)[0-9A-Z]{16}\b/,
+  /\bsk-(?:ant-[A-Za-z0-9_-]{20}|proj-[A-Za-z0-9_-]{20}|[A-Za-z0-9]{20})/,
+  /:\/\/[^\s/@:]{1,64}:[^\s/@]{1,128}@/,
+  /\bbearer\s+[A-Za-z0-9._~+/=-]{8,}/i,
+  /eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}/,
+];
+
+export function holdsClearCredential(text) {
+  const value = String(text ?? "");
+  if (!value) return false;
+  if (holdsCredentialFlag(value)) return true;
+  return CLEAR_CREDENTIAL.some((pattern) => pattern.test(value));
+}
+
 // Everything redactSecrets removes, and the credentials that free text names.
 export function scrubText(text) {
   return hide(text, true);

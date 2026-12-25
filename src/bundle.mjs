@@ -1,7 +1,7 @@
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { findingCause, resourceNameFrom, resourceQualifier } from "./findings.mjs";
-import { frameUntrustedMemory } from "./memory.mjs";
+import { frameUntrustedMemory, outboundNoteText } from "./memory.mjs";
 import { scrubText } from "./scrub.mjs";
 import { formatWarsaw } from "./time.mjs";
 
@@ -158,7 +158,7 @@ export function buildBundle({ environment, group, totalFindings, check, stack, p
       const because = row.because ? ` Because ${row.because}` : "";
       recorded.push(`- Decision, ${String(row.at ?? "").slice(0, 10)}${row.environment ? `, ${row.environment}` : ""}: ${contextLine(`${row.title}: ${row.decision}${because}`)}`);
     }
-    for (const row of notes) recorded.push(`- Note, ${String(row.at ?? "").slice(0, 10)}${row.environment ? `, ${row.environment}` : ""}: ${contextLine(row.text)}`);
+    for (const row of notes) recorded.push(`- Note, ${String(row.at ?? "").slice(0, 10)}${row.environment ? `, ${row.environment}` : ""}: ${contextLine(outboundNoteText(row))}`);
     out.push(frameUntrustedMemory(recorded.join("\n"), { label: environment.name }), "");
   }
 
