@@ -296,9 +296,8 @@ test("the ontology pin is the same commit and digest in the CI workflow and in s
   assert.equal(/^\s*KSRE_BUNDLE_DIGEST: (\S+)\s*$/m.exec(workflow)?.[1], DIGEST);
   assert.equal(/git_commit: "([0-9a-f]{40})"/.exec(pin)?.[1], COMMIT);
   assert.equal(/bundle_digest: "(sha256:[0-9a-f]{64})"/.exec(pin)?.[1], DIGEST);
-  // 0.4.0 is pinned at an unreleased commit: the tag is null, and no quoted tag is written.
-  assert.match(pin, /^\s*release_tag: null,$/m);
-  assert.doesNotMatch(pin, /release_tag: "/);
-  assert.equal(/pin_status: "([^"]+)"/.exec(pin)?.[1], "unreleased-commit");
+  // 0.4.0 is pinned as the release v0.4.0.
+  assert.match(pin, /^\s*release_tag: "v0\.4\.0",$/m);
+  assert.equal(/pin_status: "([^"]+)"/.exec(pin)?.[1], "release");
   assert.equal(/\bversion: "([^"]+)"/.exec(pin)?.[1], "0.4.0");
 });

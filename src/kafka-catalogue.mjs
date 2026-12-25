@@ -20,7 +20,7 @@ import { readFileSync } from "node:fs";
 // data/catalogue_pin.json names, and the upstream fields are copied from it.
 export const KAFKA_CATALOGUE_PIN = Object.freeze({
   verifier_repository: "https://github.com/aywengo/kafka-sre-verifier-mcp",
-  verifier_commit: "9e03b0069d5fb3f791147c8a3d3d2d2713949e93",
+  verifier_commit: "5177468262ff8310366be5f49df1222eab718d98",
   upstream_repository: "https://github.com/aywengo/kafka-sre-llm",
   upstream_commit: "0a8c27cc5e292b90518cb3205701a85a44b2944c",
   apache_kafka_config_commit: "cd727c4dd8664857751a87cd0442e51a3d3aca8f",
@@ -31,7 +31,7 @@ export const KAFKA_CATALOGUE_PIN = Object.freeze({
     "catalogues/kafka_config_history.json": "sha256:2f88ace30c40bdf44f0964fc87eecb3bcb5b2da14ab93f41abaa18ff23f3d8ed",
   }),
   // The bytes of src/kafka-catalogue.json.
-  snapshot_sha256: "sha256:68f63d801bd8c592a12db95dfb784cf4d86b24a52ce6eae638c6d4d4d588fb28",
+  snapshot_sha256: "sha256:b17da26429a61be5cb5110eeef7487d4e96d65a17405ca475c017c934cd74537",
 });
 
 export const KAFKA_CATALOGUE_FILE = new URL("./kafka-catalogue.json", import.meta.url);

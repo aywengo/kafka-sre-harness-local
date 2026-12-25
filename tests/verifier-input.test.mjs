@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import { mkdtempSync, readFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import test from "node:test";
@@ -372,6 +372,7 @@ test("tools/list serves the string api_version schemas and a bad version makes n
   } finally {
     child.kill();
     await new Promise((resolve) => child.once("exit", resolve));
+    rmSync(work, { recursive: true, force: true });
     await new Promise((resolve) => server.close(resolve));
   }
 });

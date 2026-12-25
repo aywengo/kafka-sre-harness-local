@@ -5,7 +5,8 @@ import test from "node:test";
 import { fileURLToPath } from "node:url";
 import { ONTOLOGY_PIN } from "../src/ontology-pin.mjs";
 import { validateSchema } from "../src/verifier-input.mjs";
-import { VERIFIER_COMMIT, VERIFIER_TOOLS } from "../src/verifier.mjs";
+import { canonicalJson, VERIFIER_COMMIT, VERIFIER_TOOLS } from "../src/verifier.mjs";
+import { startPinnedVerifier } from "./pinned-verifier.mjs";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 
@@ -20,7 +21,7 @@ const pins = {
 };
 
 test("the verifier commit pin is unchanged and all eight input schemas load", () => {
-  assert.equal(VERIFIER_COMMIT, "9e03b0069d5fb3f791147c8a3d3d2d2713949e93");
+  assert.equal(VERIFIER_COMMIT, "5177468262ff8310366be5f49df1222eab718d98");
   assert.deepEqual(VERIFIER_TOOLS, [
     "check_action",
     "plan_diagnostics",
@@ -40,8 +41,25 @@ test("the verifier commit pin is unchanged and all eight input schemas load", ()
   assert.equal(ONTOLOGY_PIN.version, "0.4.0");
   assert.equal(ONTOLOGY_PIN.git_commit, "97b7c5fec8ea7598efd30608c633089a6e914057");
   assert.equal(ONTOLOGY_PIN.bundle_digest, "sha256:df2764d9596b00a80bcd1347d3dcd929ff0ae953e5c356889e0a408fcee91232");
-  assert.equal(ONTOLOGY_PIN.pin_status, "unreleased-commit");
-  assert.equal(ONTOLOGY_PIN.release_tag, null);
+  assert.equal(ONTOLOGY_PIN.pin_status, "release");
+  assert.equal(ONTOLOGY_PIN.release_tag, "v0.4.0");
+});
+
+test("live descriptors from the pinned verifier match the eight vendored input schemas", { timeout: 400000 }, async () => {
+  const service = await startPinnedVerifier();
+  try {
+    const response = await fetch(`${service.url}/v1/tools`);
+    assert.equal(response.status, 200);
+    const body = await response.json();
+    assert.equal(body.api_version, "1");
+    const names = body.tools.map((tool) => tool.name).sort();
+    assert.deepEqual(names, [...VERIFIER_TOOLS].sort());
+    for (const tool of body.tools) {
+      assert.equal(canonicalJson(tool.inputSchema), canonicalJson(schema(tool.name)), tool.name);
+    }
+  } finally {
+    service.stop();
+  }
 });
 
 // The quoted form is the three-character XML token: a quotation mark, the digit, and a quotation mark.

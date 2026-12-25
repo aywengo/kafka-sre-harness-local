@@ -196,10 +196,10 @@ test("triage --cite and health --cite ask the pinned verifier, and any other del
     assert.equal(released.length >= 2, true, auditText);
     assert.match(auditText, new RegExp(ONTOLOGY_COMMIT));
     for (const row of released) {
-      // The configured identity: an unreleased commit of 0.4.0, which names no release tag.
-      assert.equal(row.service.pin_status, "unreleased-commit");
+      // The configured identity: the release v0.4.0.
+      assert.equal(row.service.pin_status, "release");
       assert.equal(row.service.pin_status, ONTOLOGY_PIN.pin_status);
-      assert.equal(row.service.release_tag, null);
+      assert.equal(row.service.release_tag, "v0.4.0");
       assert.equal(row.service.release_tag, ONTOLOGY_PIN.release_tag);
       assert.equal(row.service.stale, false);
       assert.equal(row.ontology.git_commit, ONTOLOGY_COMMIT);
