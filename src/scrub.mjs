@@ -78,7 +78,47 @@ function markJwt(text, mark) {
 const GITHUB_TOKEN = /\bgh[pousr]_[A-Za-z0-9]{20,}\b/g;
 const GITHUB_PAT = /\bgithub_pat_[A-Za-z0-9_]{20,}\b/g;
 const AWS_ACCESS_KEY_ID = /\b(?:AKIA|ASIA)[0-9A-Z]{16}\b/g;
-const API_KEY_PREFIX = /\bsk-(?:(?:ant|proj|svcacct|or-v1)-[A-Za-z0-9_-]{20,}|[A-Za-z0-9_-]{20,})\b/g;
+// A known provider prefix may mix hyphens and underscores after that prefix.
+// A bare key is twenty letters or digits. A hyphenated name is not a key.
+// A bare key that mixes in an underscore is marked by forEachMixedApiKey, which
+// reads each run once so a long chain of sk- stays linear.
+const API_KEY_PREFIX = /\bsk-(?:(?:ant|proj|svcacct|or-v1)-[A-Za-z0-9_-]{20,}|[A-Za-z0-9]{20,})\b/g;
+
+// A bare sk- key of at least twenty characters that includes an underscore.
+// Each run is read once, and the next search starts after it, so many sk-
+// starts in one chain stay linear. A hyphenated topic or integration id has
+// no underscore and is left alone.
+function forEachMixedApiKey(text, visit) {
+  let at = 0;
+  while (at < text.length) {
+    const start = text.indexOf("sk-", at);
+    if (start < 0) return;
+    if (start > 0 && /[A-Za-z0-9_]/.test(text[start - 1])) {
+      at = start + 3;
+      continue;
+    }
+    let end = start + 3;
+    let underscore = false;
+    while (end < text.length) {
+      const code = text.charCodeAt(end);
+      const word = (code >= 48 && code <= 57) || (code >= 65 && code <= 90) || (code >= 97 && code <= 122) || code === 95 || code === 45;
+      if (!word) break;
+      if (code === 95) underscore = true;
+      end += 1;
+    }
+    if (underscore && end - (start + 3) >= 20 && visit(start, end) === false) return;
+    at = end;
+  }
+}
+
+function holdsMixedApiKey(text) {
+  let found = false;
+  forEachMixedApiKey(text, () => {
+    found = true;
+    return false;
+  });
+  return found;
+}
 
 // Free text from a cluster or an incident is not a credential field by name, so
 // it can echo a credential back. This adds the shapes it can carry: an
@@ -516,6 +556,7 @@ function hideOnce(text, free, first = false) {
   for (const [pattern, tail = 0] of free ? [...ALWAYS, [BEARER]] : ALWAYS) {
     for (const match of text.matchAll(pattern)) mark(match.index + (match[1]?.length ?? 0), match.index + match[0].length - tail);
   }
+  forEachMixedApiKey(text, mark);
   markJwt(text, mark);
   // A private key with no END line. Its body can be on the same line, with \n written
   // out. No key holds a quote, so one ends the string the key is in.
@@ -655,7 +696,7 @@ const CLEAR_CREDENTIAL = [
   /\bgh[pousr]_[A-Za-z0-9]{20}/,
   /\bgithub_pat_[A-Za-z0-9_]{20}/,
   /\b(?:AKIA|ASIA)[0-9A-Z]{16}\b/,
-  /\bsk-(?:(?:ant|proj|svcacct|or-v1)-[A-Za-z0-9_-]{20,}|[A-Za-z0-9_-]{20,})/,
+  /\bsk-(?:(?:ant|proj|svcacct|or-v1)-[A-Za-z0-9_-]{20,}|[A-Za-z0-9]{20,})/,
   /:\/\/[^\s/@:]{1,64}:[^\s/@]{1,128}@/,
   /eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}/,
 ];
@@ -696,6 +737,7 @@ export function holdsClearCredential(text) {
   if (!value) return false;
   if (holdsCredentialFlag(value)) return true;
   if (holdsAuthScheme(value)) return true;
+  if (holdsMixedApiKey(value)) return true;
   return CLEAR_CREDENTIAL.some((pattern) => pattern.test(value));
 }
 
