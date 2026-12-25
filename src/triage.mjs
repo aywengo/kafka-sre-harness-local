@@ -77,8 +77,14 @@ function diskReadCounts(disk, onlyDisk) {
   const reads = disk.reads ?? { succeeded: 0, failed: 0 };
   const succeeded = Number(reads.succeeded) || 0;
   const failed = Number(reads.failed) || 0;
-  if (onlyDisk && succeeded === 0 && failed === 0) return { succeeded: 0, failed: 1 };
-  return { succeeded, failed };
+  const partial = Number(reads.partial) || 0;
+  // Monitoring that was not configured is still a failure of a disk-only
+  // check. A partial reading is not: the rows that came back stay, and the
+  // check is incomplete rather than unread.
+  if (onlyDisk && succeeded === 0 && failed === 0 && partial === 0) return { succeeded: 0, failed: 1 };
+  const counts = { succeeded, failed };
+  if (partial > 0) counts.partial = partial;
+  return counts;
 }
 
 export async function triage(incident, options) {

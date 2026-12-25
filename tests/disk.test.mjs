@@ -253,6 +253,7 @@ test("a broker with no reading is named as unmeasured, so it can never pass sile
   assert.deepEqual(out.gaps.map((g) => g.replace(/\d+ minutes/, "N minutes")), [
     "No disk reading in the last N minutes for kraft-cluster-stg-kraft-broker-2, kraft-cluster-stg-kraft-broker-3, so their free space is unknown.",
   ]);
+  assert.deepEqual(out.reads, { succeeded: 0, failed: 0, partial: 1 });
 });
 
 test("a disk check that cannot run says why and never throws, and never calls out when it has no target", async () => {
@@ -531,6 +532,7 @@ test("a forecast that cannot be made never costs the current reading", async () 
   assert.match(out.gaps.at(-1), /^Disk growth was not forecast: Cloud Monitoring returned HTTP 500: backend error$/);
   assert.equal(out.rows.filter((r) => r.low).length, 1, "the broker under the minimum is still found");
   assert.equal(out.lines.length, 2);
+  assert.deepEqual(out.reads, { succeeded: 0, failed: 0, partial: 1 });
   assert.ok(out.proposals.length >= 3);
 });
 

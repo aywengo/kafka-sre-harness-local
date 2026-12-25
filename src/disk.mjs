@@ -565,6 +565,7 @@ export async function collectDisk(environment, options = {}) {
   const { rows, unmeasured } = evaluateDisk({ brokers, available, capacity, minFreePercent });
   const gaps = [];
   const horizonHours = environment.diskForecastHours ?? DEFAULT_FORECAST_HOURS;
+  let forecastFailed = false;
   if (rows.length === 0) {
     gaps.push(`Broker disk space was not checked: Cloud Monitoring has no volume readings for ${environment.namespace} in the last ${WINDOW_MINUTES} minutes.`);
   } else if (unmeasured.length) {
@@ -582,6 +583,7 @@ export async function collectDisk(environment, options = {}) {
         gaps.push(`No disk growth forecast for ${short.join(", ")}: a forecast needs about ${MIN_SPAN_HOURS} hours of history, and a broker added more recently has less.`);
       }
     } catch (error) {
+      forecastFailed = true;
       const gap = `Disk growth was not forecast: ${String(error?.message ?? error).split("\n")[0].slice(0, 200)}`;
       gaps.push(gap);
       // The reading above still stands. A contract break in the history is kept
@@ -591,6 +593,9 @@ export async function collectDisk(environment, options = {}) {
   }
 
   const facts = rows.some((row) => row.low || row.projected) ? await proposalFacts(environment, rows, brokers, execImpl) : {};
+  // Rows that came back stay. Unmeasured brokers or a failed forecast are not
+  // a complete success, and they are not a failed read of the rows we have.
+  const partial = rows.length > 0 && (unmeasured.length > 0 || forecastFailed);
   return {
     lines: rows.map((row) => diskLine(row, minFreePercent)),
     gaps,
@@ -599,6 +604,10 @@ export async function collectDisk(environment, options = {}) {
     minFreePercent,
     horizonHours,
     failures,
-    reads: rows.length > 0 ? { succeeded: 1, failed: 0 } : { succeeded: 0, failed: 1 },
+    reads: rows.length === 0
+      ? { succeeded: 0, failed: 1 }
+      : partial
+        ? { succeeded: 0, failed: 0, partial: 1 }
+        : { succeeded: 1, failed: 0 },
   };
 }

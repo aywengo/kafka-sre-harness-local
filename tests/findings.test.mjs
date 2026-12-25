@@ -365,6 +365,17 @@ test("a disk finding stays beside three failed cluster reads, and a failed disk 
     reads: { succeeded: 3, failed: 0 },
     diskReads: { succeeded: 0, failed: 1 },
   }), [INCOMPLETE_READ_LINE]);
+  assert.deepEqual(findingsLines({
+    findings: [],
+    reads: { succeeded: 0, failed: 0, partial: 2 },
+    coverage: { requested: 2, usable: 0 },
+    clusterRead: "live",
+  }), [INCOMPLETE_READ_LINE]);
+  assert.deepEqual(findingsLines({
+    findings: [low],
+    reads: { succeeded: 3, failed: 0 },
+    diskReads: { succeeded: 0, failed: 0, partial: 1 },
+  }), [low, INCOMPLETE_READ_LINE]);
 });
 
 test("an unread or unusable collector is not reported as a healthy cluster", async () => {
@@ -387,7 +398,7 @@ test("an unread or unusable collector is not reported as a healthy cluster", asy
     },
   );
   assert.equal(emptyKafka.clusterRead, "live");
-  assert.deepEqual(emptyKafka.reads, { succeeded: 3, failed: 0 });
+  assert.deepEqual(emptyKafka.reads, { succeeded: 2, failed: 0 });
   assert.deepEqual(emptyKafka.coverage, { requested: 3, usable: 2 });
   assert.deepEqual(findingsSection(emptyKafka.markdown), [INCOMPLETE_READ_LINE]);
 
@@ -400,7 +411,7 @@ test("an unread or unusable collector is not reported as a healthy cluster", asy
     },
   );
   assert.equal(malformed.clusterRead, "unread");
-  assert.equal(malformed.reads.succeeded, 3);
+  assert.equal(malformed.reads.succeeded, 0);
   assert.equal(malformed.reads.failed, 0);
   assert.deepEqual(malformed.coverage, { requested: 3, usable: 0 });
   assert.deepEqual(findingsSection(malformed.markdown), [CLUSTER_UNREAD_LINE]);
@@ -434,4 +445,48 @@ test("an unread or unusable collector is not reported as a healthy cluster", asy
   );
   assert.match(kept.gaps.join("\n"), /the apiserver said no/);
   assert.equal(kept.gaps.join("\n").includes("the read was killed by SIGTERM"), false);
+});
+
+test("a paginated list is incomplete coverage, and a finding on that page is kept", async () => {
+  const empty = await triage(
+    { cluster: "demo", text: "pods", playbook: "strimzi-health", check: "pods" },
+    {
+      config: READ_CONFIG,
+      noLlm: true,
+      execImpl: async () => ({ stdout: JSON.stringify({ items: [], metadata: { continue: "page-2" } }) }),
+    },
+  );
+  assert.deepEqual(empty.coverage, { requested: 2, usable: 0 });
+  assert.equal(empty.reads.succeeded, 0);
+  assert.equal(empty.reads.failed, 0);
+  assert.equal(empty.reads.partial, 2);
+  assert.equal(empty.clusterRead, "live");
+  assert.deepEqual(findingsSection(empty.markdown), [INCOMPLETE_READ_LINE]);
+  assert.equal(empty.markdown.includes(NO_FINDINGS_LINE), false);
+  assert.equal(empty.markdown.includes("page-2"), false);
+  assert.match(empty.gaps.join("\n"), /pagination-continue/);
+
+  const page = await triage(
+    { cluster: "demo", text: "broker not ready", playbook: "pod-not-ready", check: "pods" },
+    {
+      config: READ_CONFIG,
+      noLlm: true,
+      execImpl: async (_bin, args) => {
+        if (resourceOf(args) === "pods") {
+          return { stdout: JSON.stringify({ ...NOT_READY_PODS, metadata: { continue: "page-2" } }) };
+        }
+        return { stdout: JSON.stringify({ items: [] }) };
+      },
+    },
+  );
+  assert.equal(page.reads.succeeded, 1);
+  assert.equal(page.reads.failed, 0);
+  assert.equal(page.reads.partial, 1);
+  assert.deepEqual(page.coverage, { requested: 2, usable: 1 });
+  const pageLines = findingsSection(page.markdown);
+  assert.match(pageLines[0], /ImagePullBackOff/);
+  assert.equal(pageLines.at(-1), INCOMPLETE_READ_LINE);
+  assert.equal(page.markdown.includes(NO_FINDINGS_LINE), false);
+  assert.equal(page.markdown.includes("page-2"), false);
+  assert.deepEqual(extractFindings(page.markdown), pageLines.slice(0, -1));
 });

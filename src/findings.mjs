@@ -234,20 +234,23 @@ const NOT_A_FINDING = new Set([NO_FINDINGS_LINE, CLUSTER_UNREAD_LINE, INCOMPLETE
 // not reported as a healthy result. Coverage is the collectors this check
 // asked for and the ones that returned something usable. An unread check is
 // named before the healthy line, and a finding is kept beside that line.
+// A partial or truncated read is incomplete coverage. It is not a healthy
+// result, and it is not the same as a cluster that could not be read.
 export function findingsLines(report) {
   const findings = Array.isArray(report?.findings) ? report.findings : [];
   const failed = (Number(report?.reads?.failed) || 0) + (Number(report?.diskReads?.failed) || 0);
   const succeeded = (Number(report?.reads?.succeeded) || 0) + (Number(report?.diskReads?.succeeded) || 0);
+  const partial = (Number(report?.reads?.partial) || 0) + (Number(report?.diskReads?.partial) || 0);
   const requested = Number(report?.coverage?.requested) || 0;
   const usable = Number(report?.coverage?.usable) || 0;
   const short = requested > usable;
-  const unread = report?.clusterRead === "unread" || (requested > 0 && usable === 0 && succeeded === 0);
+  const unread = partial === 0 && (report?.clusterRead === "unread" || (requested > 0 && usable === 0 && succeeded === 0));
   if (findings.length) {
-    if (failed > 0 || short || report?.clusterRead === "unread") return [...findings, INCOMPLETE_READ_LINE];
+    if (failed > 0 || short || partial > 0 || report?.clusterRead === "unread") return [...findings, INCOMPLETE_READ_LINE];
     return findings;
   }
-  if (unread || (failed > 0 && succeeded === 0) || (requested > 0 && usable === 0)) return [CLUSTER_UNREAD_LINE];
-  if (failed > 0 || short) return [INCOMPLETE_READ_LINE];
+  if (unread || (partial === 0 && failed > 0 && succeeded === 0) || (partial === 0 && requested > 0 && usable === 0)) return [CLUSTER_UNREAD_LINE];
+  if (failed > 0 || short || partial > 0) return [INCOMPLETE_READ_LINE];
   return [NO_FINDINGS_LINE];
 }
 
