@@ -38,6 +38,7 @@ import { applyTidy, noteIds, parseTidy, tidyPacket, TIDY_SYSTEM_PROMPT } from ".
 import { STATE_BRIEF_SYSTEM_PROMPT } from "../src/state-brief.mjs";
 import { decodePrefill } from "../src/debug.mjs";
 import { readFile as readFileRaw } from "node:fs/promises";
+import { buildBundle } from "../src/bundle.mjs";
 import { outboundNoteText } from "../src/memory.mjs";
 import { addAgentNote, appendAck, appendDecision, appendFlag, appendNoteEvent, curateFlags, listActiveAcks, listOpenFlags, promoteNote, readNotes } from "../src/memory.mjs";
 import { summarize } from "../src/llm.mjs";
@@ -852,23 +853,42 @@ test("recordNote validates, tags the environment, scrubs secrets, and refuses wh
 
   // A resource whose name is a credential word is not an assignment. The words after it stay,
   // in the file and in what a bundle, a journal, a timeline or a prompt reads back.
+  const renderedNote = (note) => buildBundle({
+    environment: { name: "demo", trust: "ask", kubeContext: "kind-demo", namespace: "kafka", kafka: "demo" },
+    group: { key: "pod", kind: "Pod", label: "not ready: CrashLoopBackOff", lines: ["Pod broker-0 phase Running, not ready: kafka CrashLoopBackOff restarts 1"] },
+    totalFindings: 1,
+    check: null,
+    stack: null,
+    context: { notes: [note] },
+  });
   for (const resource of ["password", "token", "secret"]) {
     await recordNote({ ...base, environment: "demo", resource, text: "Owned by the data team." });
     const saved = parseAgentNotes(await readFileRaw(agentFile, "utf8")).at(-1);
     assert.equal(saved.text, `${resource}: Owned by the data team.`);
     assert.equal(outboundNoteText(saved), `${resource}: Owned by the data team.`);
+    const rendered = renderedNote(saved);
+    assert.match(rendered, new RegExp(`- Note, \\d{4}-\\d{2}-\\d{2}, demo: ${resource}: Owned by the data team\\.`));
+    assert.equal(rendered.includes("[redacted] by the data team"), false);
   }
   // A value that is only a secret once the resource and the text sit together is still hidden.
   await recordNote({ ...base, environment: "demo", resource: "KAFKA_PASSWORD", text: "hunter2" });
-  const joined = parseAgentNotes(await readFileRaw(agentFile, "utf8")).at(-1).text;
+  const joinedNote = parseAgentNotes(await readFileRaw(agentFile, "utf8")).at(-1);
+  const joined = joinedNote.text;
   assert.equal(joined.includes("hunter2"), false);
   assert.match(joined, /KAFKA_PASSWORD: \[redacted\]/);
   assert.equal(outboundNoteText({ text: joined }), joined);
+  const joinedBundle = renderedNote(joinedNote);
+  assert.equal(joinedBundle.includes("hunter2"), false);
+  assert.match(joinedBundle, /KAFKA_PASSWORD: \[redacted\]/);
   // Ordinary prose still hides the value and keeps the words around it.
   await recordNote({ ...base, environment: "demo", text: "the password is NotASecret9" });
-  const soft = parseAgentNotes(await readFileRaw(agentFile, "utf8")).at(-1).text;
+  const softNote = parseAgentNotes(await readFileRaw(agentFile, "utf8")).at(-1);
+  const soft = softNote.text;
   assert.equal(soft.includes("NotASecret9"), false);
   assert.match(soft, /the password is \[redacted\]/);
+  const softBundle = renderedNote(softNote);
+  assert.equal(softBundle.includes("NotASecret9"), false);
+  assert.match(softBundle, /the password is \[redacted\]/);
 
   // A clear credential is refused. The file is the only copy, so nothing is written.
   const beforeSecret = await readFileRaw(agentFile, "utf8");
