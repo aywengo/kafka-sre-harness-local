@@ -24,7 +24,17 @@ function readErrorText(error) {
   const killed = error?.killed === true || Boolean(signal);
   const message = String(error?.message ?? "");
   const stderr = typeof error?.stderr === "string" ? error.stderr.trim() : "";
-  const echo = message.trim() === "" || (/^Command failed:\s+\S/.test(message.trim()) && stderr === "");
+  const trimmed = message.trim();
+  // A blank message has no reason of its own. Stderr is that reason, including
+  // when the process was also killed.
+  if (trimmed === "") {
+    if (stderr) return scrubText(stderr);
+    if (killed) return signal ? `the read was killed by ${signal}` : "the read was killed";
+    return scrubText(message || error);
+  }
+  // Only a single-line command echo is the argv with nothing else. A multiline
+  // message already contains the reason and is not replaced.
+  const echo = !trimmed.includes("\n") && /^Command failed:\s+\S/.test(trimmed) && stderr === "";
   if (killed && echo) return signal ? `the read was killed by ${signal}` : "the read was killed";
   return scrubText(message || error);
 }
@@ -271,7 +281,8 @@ export async function collectCluster(cluster, execImpl = execFileAsync, only = n
   const wanted = calls.map((_, index) => index).filter((index) => !only || only.has(partOf[index]));
   if (wanted.length === 0) {
     // A check that reads only Connect, on an environment that has none configured.
-    return { source: "unread", lines: [], errors: [`${cluster.name} has no Connect cluster configured, so there is nothing for this check to read.`], failures: [], reads: { succeeded: 0, failed: 0 } };
+    // The check asked for that collector and got nothing usable back.
+    return { source: "unread", lines: [], errors: [`${cluster.name} has no Connect cluster configured, so there is nothing for this check to read.`], failures: [], reads: { succeeded: 0, failed: 0 }, coverage: { requested: 1, usable: 0 } };
   }
 
   const facts = [];
@@ -280,6 +291,9 @@ export async function collectCluster(cluster, execImpl = execFileAsync, only = n
   const succeeded = new Set();
   const failed = new Set();
   const reads = { succeeded: 0, failed: 0 };
+  // A call that returned and can be summarized is usable. An empty named Kafka
+  // or a payload that is not a list is not, even though the call itself returned.
+  let usable = 0;
   let sawData = false;
 
   for (const i of wanted) {
@@ -314,6 +328,7 @@ export async function collectCluster(cluster, execImpl = execFileAsync, only = n
     const blocksSummary = violations.some((item) => item.check === "named-resource-empty" || item.check === "list-shape");
     if (!blocksSummary) {
       sawData = true;
+      usable += 1;
       facts.push(...summarizers[i](scoped));
     }
     if (violations.length === 0) {
@@ -345,6 +360,7 @@ export async function collectCluster(cluster, execImpl = execFileAsync, only = n
     failures,
     succeeded: ids,
     reads,
+    coverage: { requested: wanted.length, usable },
   };
 }
 

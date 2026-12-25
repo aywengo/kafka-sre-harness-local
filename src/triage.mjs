@@ -261,6 +261,9 @@ export async function triage(incident, options) {
     observed,
     findings,
     reads: clusterFacts.reads ?? { succeeded: 0, failed: 0 },
+    // Collectors this check asked for, and how many returned a usable payload.
+    // A skipped cluster and a fixture have none. Disk stays in diskReads.
+    coverage: clusterFacts.coverage ?? { requested: 0, usable: 0 },
     // Disk is not one of the kubectl reads. A health check on a cluster with
     // no monitoring leaves this at zero, so that cluster still reads as it did.
     // A disk check that was asked for and produced nothing is a failed read of

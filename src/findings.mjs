@@ -231,14 +231,23 @@ const NOT_A_FINDING = new Set([NO_FINDINGS_LINE, CLUSTER_UNREAD_LINE, INCOMPLETE
 // and extractFindings leaves it out, so a journal does not count it as one.
 // Disk reads are counted apart from the cluster reads. A real finding stays
 // when the cluster reads failed, and a disk check that failed on its own is
-// not reported as a healthy result.
+// not reported as a healthy result. Coverage is the collectors this check
+// asked for and the ones that returned something usable. An unread check is
+// named before the healthy line, and a finding is kept beside that line.
 export function findingsLines(report) {
   const findings = Array.isArray(report?.findings) ? report.findings : [];
   const failed = (Number(report?.reads?.failed) || 0) + (Number(report?.diskReads?.failed) || 0);
   const succeeded = (Number(report?.reads?.succeeded) || 0) + (Number(report?.diskReads?.succeeded) || 0);
-  if (findings.length) return failed > 0 ? [...findings, INCOMPLETE_READ_LINE] : findings;
-  if (failed > 0 && succeeded === 0) return [CLUSTER_UNREAD_LINE];
-  if (failed > 0) return [INCOMPLETE_READ_LINE];
+  const requested = Number(report?.coverage?.requested) || 0;
+  const usable = Number(report?.coverage?.usable) || 0;
+  const short = requested > usable;
+  const unread = report?.clusterRead === "unread" || (requested > 0 && usable === 0 && succeeded === 0);
+  if (findings.length) {
+    if (failed > 0 || short || report?.clusterRead === "unread") return [...findings, INCOMPLETE_READ_LINE];
+    return findings;
+  }
+  if (unread || (failed > 0 && succeeded === 0) || (requested > 0 && usable === 0)) return [CLUSTER_UNREAD_LINE];
+  if (failed > 0 || short) return [INCOMPLETE_READ_LINE];
   return [NO_FINDINGS_LINE];
 }
 

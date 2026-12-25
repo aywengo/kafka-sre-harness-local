@@ -353,4 +353,85 @@ test("a disk finding stays beside three failed cluster reads, and a failed disk 
     diskReads: { succeeded: 0, failed: 1 },
   }), [CLUSTER_UNREAD_LINE]);
   assert.deepEqual(extractFindings(["## Findings", "", `- ${CLUSTER_UNREAD_LINE}`, ""].join("\n")), []);
+  const forecast = "Disk demo-broker-0 (data-0) 40.0% free, projected below the 20% minimum in 3 days";
+  assert.deepEqual(findingsLines({
+    findings: [forecast],
+    reads: { succeeded: 0, failed: 3 },
+    diskReads: { succeeded: 1, failed: 0 },
+    clusterRead: "unread",
+  }), [forecast, INCOMPLETE_READ_LINE]);
+  assert.deepEqual(findingsLines({
+    findings: [],
+    reads: { succeeded: 3, failed: 0 },
+    diskReads: { succeeded: 0, failed: 1 },
+  }), [INCOMPLETE_READ_LINE]);
+});
+
+test("an unread or unusable collector is not reported as a healthy cluster", async () => {
+  const connectors = await triage(
+    { cluster: "demo", text: "connectors", playbook: "strimzi-health", check: "connectors" },
+    { config: READ_CONFIG, noLlm: true, execImpl: async () => { throw new Error("kubectl must not be called"); } },
+  );
+  assert.equal(connectors.clusterRead, "unread");
+  assert.deepEqual(connectors.reads, { succeeded: 0, failed: 0 });
+  assert.deepEqual(connectors.coverage, { requested: 1, usable: 0 });
+  assert.deepEqual(findingsSection(connectors.markdown), [CLUSTER_UNREAD_LINE]);
+  assert.equal(connectors.markdown.includes(NO_FINDINGS_LINE), false);
+
+  const emptyKafka = await triage(
+    { cluster: "demo", text: "morning check", playbook: "strimzi-health" },
+    {
+      config: READ_CONFIG,
+      noLlm: true,
+      execImpl: async () => ({ stdout: JSON.stringify({ items: [] }) }),
+    },
+  );
+  assert.equal(emptyKafka.clusterRead, "live");
+  assert.deepEqual(emptyKafka.reads, { succeeded: 3, failed: 0 });
+  assert.deepEqual(emptyKafka.coverage, { requested: 3, usable: 2 });
+  assert.deepEqual(findingsSection(emptyKafka.markdown), [INCOMPLETE_READ_LINE]);
+
+  const malformed = await triage(
+    { cluster: "demo", text: "morning check", playbook: "strimzi-health" },
+    {
+      config: READ_CONFIG,
+      noLlm: true,
+      execImpl: async () => ({ stdout: JSON.stringify({ items: "no" }) }),
+    },
+  );
+  assert.equal(malformed.clusterRead, "unread");
+  assert.equal(malformed.reads.succeeded, 3);
+  assert.equal(malformed.reads.failed, 0);
+  assert.deepEqual(malformed.coverage, { requested: 3, usable: 0 });
+  assert.deepEqual(findingsSection(malformed.markdown), [CLUSTER_UNREAD_LINE]);
+
+  const blank = Object.assign(new Error(""), { stderr: "the apiserver said no", killed: true, signal: "SIGKILL" });
+  const fromStderr = await triage(
+    { cluster: "demo", text: "morning check", playbook: "strimzi-health" },
+    {
+      config: READ_CONFIG,
+      noLlm: true,
+      execImpl: async (_bin, args) => {
+        if (resourceOf(args) === "kafka") throw blank;
+        return { stdout: JSON.stringify({ items: [] }) };
+      },
+    },
+  );
+  assert.match(fromStderr.gaps.join("\n"), /the apiserver said no/);
+  assert.equal(fromStderr.gaps.join("\n").includes("the read was killed"), false);
+
+  const multiline = Object.assign(new Error("Command failed: kubectl get kafka -o json\nthe apiserver said no"), { killed: true, signal: "SIGTERM" });
+  const kept = await triage(
+    { cluster: "demo", text: "morning check", playbook: "strimzi-health" },
+    {
+      config: READ_CONFIG,
+      noLlm: true,
+      execImpl: async (_bin, args) => {
+        if (resourceOf(args) === "kafka") throw multiline;
+        return { stdout: JSON.stringify({ items: [] }) };
+      },
+    },
+  );
+  assert.match(kept.gaps.join("\n"), /the apiserver said no/);
+  assert.equal(kept.gaps.join("\n").includes("the read was killed by SIGTERM"), false);
 });
