@@ -180,8 +180,11 @@ export async function triage(incident, options) {
     ? null
     : await collectDisk(cluster, { execImpl: options.execImpl, fetchImpl: options.diskFetchImpl, token: options.diskToken, now: options.now, retryCap: options.retryCap, delay: options.failureDelay });
 
-  const observed = [...clusterFacts.lines, ...(disk?.lines ?? []), ...registry.lines];
-  const gaps = [...clusterFacts.errors, ...(disk?.gaps ?? [])];
+  // A fetch that threw did not read the registry. The line belongs under Not
+  // checked, and the failed read is counted so Findings does not stay healthy.
+  const registryMissed = probesRegistry && registry.checked === false && (registry.failures?.length ?? 0) > 0;
+  const observed = [...clusterFacts.lines, ...(disk?.lines ?? []), ...(registryMissed ? [] : registry.lines)];
+  const gaps = [...clusterFacts.errors, ...(disk?.gaps ?? []), ...(registryMissed ? registry.lines : [])];
   const failures = [
     ...(clusterFacts.failures ?? []),
     ...(registry.failures ?? []),
@@ -294,6 +297,7 @@ export async function triage(incident, options) {
     // its own, including when monitoring is not configured and disk is all
     // that was asked.
     diskReads: diskReadCounts(disk, Boolean(parts && parts.size === 1 && parts.has("disk"))),
+    registryReads: { succeeded: 0, failed: registryMissed ? 1 : 0 },
     proposals: disk?.proposals ?? [],
     gaps,
     collectors,

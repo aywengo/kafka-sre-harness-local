@@ -238,7 +238,9 @@ const NOT_A_FINDING = new Set([NO_FINDINGS_LINE, CLUSTER_UNREAD_LINE, INCOMPLETE
 // result, and it is not the same as a cluster that could not be read.
 export function findingsLines(report) {
   const findings = Array.isArray(report?.findings) ? report.findings : [];
-  const failed = (Number(report?.reads?.failed) || 0) + (Number(report?.diskReads?.failed) || 0);
+  // A registry fetch that threw is a failed read of its own. It is counted
+  // with the cluster and disk failures, so the Findings line is not healthy.
+  const failed = (Number(report?.reads?.failed) || 0) + (Number(report?.diskReads?.failed) || 0) + (Number(report?.registryReads?.failed) || 0);
   const succeeded = (Number(report?.reads?.succeeded) || 0) + (Number(report?.diskReads?.succeeded) || 0);
   const partial = (Number(report?.reads?.partial) || 0) + (Number(report?.diskReads?.partial) || 0);
   const requested = Number(report?.coverage?.requested) || 0;

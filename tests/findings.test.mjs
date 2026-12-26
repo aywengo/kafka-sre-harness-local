@@ -566,3 +566,49 @@ test("a non-truncated list with a missing status field is partial coverage, and 
   assert.equal(broken.markdown.includes(NO_FINDINGS_LINE), false);
   assert.deepEqual(extractFindings(broken.markdown), brokenLines.slice(0, -1));
 });
+
+test("a registry fetch that throws is unread on its own and incomplete beside a health read", async () => {
+  const registryConfig = {
+    environments: [{
+      name: "demo",
+      kubeContext: "kind-strimzi",
+      namespace: "kafka",
+      kafka: "demo",
+      schemaRegistryUrl: "http://registry.test",
+    }],
+  };
+  const fetchImpl = async () => {
+    throw new Error("boom");
+  };
+  const registryOnly = await triage(
+    { cluster: "demo", text: "registry", playbook: "schema-registry", check: "registry" },
+    { config: registryConfig, noLlm: true, fetchImpl, retryCap: 0 },
+  );
+  assert.equal(registryOnly.collectors.length, 0);
+  assert.equal(registryOnly.clusterRead, "unread");
+  assert.deepEqual(registryOnly.registryReads, { succeeded: 0, failed: 1 });
+  assert.deepEqual(findingsSection(registryOnly.markdown), [CLUSTER_UNREAD_LINE]);
+  assert.equal(registryOnly.markdown.includes(NO_FINDINGS_LINE), false);
+
+  const health = await triage(
+    { cluster: "demo", text: "morning check", playbook: "strimzi-health", check: "health" },
+    {
+      config: registryConfig,
+      noLlm: true,
+      fetchImpl,
+      retryCap: 0,
+      execImpl: async (_bin, args) => {
+        if (resourceOf(args) === "kafka") return { stdout: JSON.stringify(HEALTHY_KAFKA) };
+        return { stdout: JSON.stringify({ items: [] }) };
+      },
+    },
+  );
+  assert.deepEqual(health.reads, { succeeded: 3, failed: 0 });
+  assert.deepEqual(health.registryReads, { succeeded: 0, failed: 1 });
+  assert.deepEqual(findingsSection(health.markdown), [INCOMPLETE_READ_LINE]);
+  assert.equal(health.markdown.includes(NO_FINDINGS_LINE), false);
+  assert.equal(health.markdown.includes(CLUSTER_UNREAD_LINE), false);
+  const unchecked = health.markdown.split("## Not checked")[1] ?? "";
+  assert.match(unchecked, /Schema Registry http:\/\/registry\.test was not reached/);
+  assert.equal(health.observed.some((line) => /was not reached/.test(line)), false);
+});
