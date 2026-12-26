@@ -9,7 +9,7 @@ Two layers, already chosen:
 - **Pi** is the main interactive session. It talks to a local model and to MCP. Claude Code is supported under the same gate, and OpenCode on read-only environments behind a [launcher boundary](#supported-harnesses).
 - **This Node.js CLI** owns schedules, incident triage, read-only Kubernetes reads, and optional Slack, Teams, and email. It is not a second agent framework.
 
-Node.js 20 or newer. No npm dependencies.
+Node.js 22.16.0 or newer. No npm dependencies.
 
 ## Docs
 

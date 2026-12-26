@@ -112,4 +112,4 @@ Yes. Facts are collected before the model call. A refused URL, a down port, or a
 
 ## Which Node versions run the tests?
 
-Node.js 20 or newer. `node --test tests/` is the command. On Node 22 and later the directory is loaded through `tests/index.js`.
+Node.js 22.16.0 or newer. `node:sqlite` needs a flag before 22.13.0, and it has no FTS5 search until 22.16.0, which the memory index uses. The suite is not run on an earlier 22. `node --test tests/` is the command, and the directory is loaded through `tests/index.js`.
