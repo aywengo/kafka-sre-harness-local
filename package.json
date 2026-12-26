@@ -13,7 +13,7 @@
     "triage:example": "node src/cli.mjs triage --file incidents/example-lag.json --config config/clusters.example.json --no-llm --outbox outbox"
   },
   "engines": {
-    "node": ">=20"
+    "node": ">=22.16.0"
   },
   "license": "Apache-2.0"
 }

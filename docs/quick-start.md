@@ -1,6 +1,6 @@
 # Quick start
 
-Run one incident on this machine. You need Node.js 20 or newer. You do not need a cluster, kubectl, Docker, or a model.
+Run one incident on this machine. You need Node.js 22.16.0 or newer. You do not need a cluster, kubectl, Docker, or a model.
 
 [Pi](https://pi.dev) is the harness to use. Claude Code and OpenCode are the other two this repository supports. [`scripts/start.sh`](#run-the-dashboard) installs Pi when it is missing, then starts the dashboard and Pi web.
 
