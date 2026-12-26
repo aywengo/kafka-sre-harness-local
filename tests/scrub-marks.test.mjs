@@ -7,7 +7,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { addAgentNote } from "../src/memory.mjs";
-import { redactSecrets, scrubText } from "../src/scrub.mjs";
+import { holdsClearCredential, redactSecrets, scrubText } from "../src/scrub.mjs";
 import * as before from "./fixtures/scrub/scrub-0.4.0.mjs";
 import { markersIn, randomTexts, reasonsToHide, REVIEW_EXAMPLES } from "./fixtures/scrub/random-text.mjs";
 import { AMBIGUOUS, twoSettings } from "./fixtures/scrub/two-settings.mjs";
@@ -22,7 +22,12 @@ test("every example of the reviews is hidden, alone and in an agent note, and a 
       assert.equal(out.includes("BOUNDARY"), false, `${text} -> ${out}`);
       assert.equal(scrubText(out), out, text);
       const memory = path.join(dir, String(index));
-      await addAgentNote(memory, `Seen: ${text}`, new Date("2026-12-12T08:00:00Z"));
+      const pasted = `Seen: ${text}`;
+      if (holdsClearCredential(pasted)) {
+        await assert.rejects(() => addAgentNote(memory, pasted, new Date("2026-12-12T08:00:00Z")), /not saved because it contains a credential/);
+        continue;
+      }
+      await addAgentNote(memory, pasted, new Date("2026-12-12T08:00:00Z"));
       const note = await readFile(path.join(memory, "agent.md"), "utf8");
       assert.match(note, /Seen: /);
       assert.equal(note.includes("BOUNDARY"), false, note);
@@ -73,9 +78,14 @@ test("round 5, B1: a flag, a name or a link inside a closed value does not take 
         assert.equal(scrub(once), once);
       }
       const memory = path.join(dir, String(index));
-      await addAgentNote(memory, `${text}${tail}`, new Date("2026-12-12T08:00:00Z"));
-      const note = await readFile(path.join(memory, "agent.md"), "utf8");
-      assert.ok(note.includes(`${out}${tail}`), note);
+      const pasted = `${text}${tail}`;
+      if (holdsClearCredential(pasted)) {
+        await assert.rejects(() => addAgentNote(memory, pasted, new Date("2026-12-12T08:00:00Z")), /not saved because it contains a credential/);
+      } else {
+        await addAgentNote(memory, pasted, new Date("2026-12-12T08:00:00Z"));
+        const note = await readFile(path.join(memory, "agent.md"), "utf8");
+        assert.ok(note.includes(`${out}${tail}`), note);
+      }
     }
   } finally {
     await rm(dir, { recursive: true, force: true });
@@ -148,6 +158,10 @@ test("round 6: an agent note keeps no second secret, and keeps the field after i
       // One name of each kind, with a separator that was broken and one that was not.
       if (![":", ". ", ","].includes(separator) || first.kind === "plain" || !/^(?:password=|authorization: |--token )/.test(second.make('"'))) continue;
       const memory = path.join(dir, String(index += 1));
+      if (holdsClearCredential(text)) {
+        await assert.rejects(() => addAgentNote(memory, text, new Date("2026-12-12T08:00:00Z")), /not saved because it contains a credential/);
+        continue;
+      }
       await addAgentNote(memory, text, new Date("2026-12-12T08:00:00Z"));
       const note = await readFile(path.join(memory, "agent.md"), "utf8");
       if (note.includes("BOUNDARY") || !note.includes(" pod=p")) assert.fail(`${text} -> ${note}`);

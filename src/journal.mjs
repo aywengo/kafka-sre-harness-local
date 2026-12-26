@@ -2,7 +2,8 @@ import { createHash, randomUUID } from "node:crypto";
 import { mkdir, readdir, readFile, rename, unlink, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { diffFindings, extractFindings, findingKey, groupFindings, resourceLabel } from "./findings.mjs";
-import { memoryPaths, noteId, noteLifecycle, parseAgentNotes, readActionsSince, readAgent, readDecisions, readJournal, readNoteEvents } from "./memory.mjs";
+import { memoryPaths, noteId, noteLifecycle, outboundNoteText, parseAgentNotes, readActionsSince, readAgent, readDecisions, readJournal, readNoteEvents, shownReason } from "./memory.mjs";
+import { scrubText } from "./scrub.mjs";
 import { FRIENDLY_STYLE, markdownParagraphs } from "./style.mjs";
 import { JOURNAL_BRIEFS_DIR, JOURNAL_BRIEF_NAME } from "./briefs.mjs";
 import { dayBounds, warsawClock } from "./time.mjs";
@@ -156,7 +157,7 @@ export async function collectEnvironmentDay({ environment, day, actions, acks = 
     day,
     newFindings,
     resolved,
-    acks: scoped(acks).map((row) => ({ at: row.at, action: row.action === "unack" ? "unack" : "ack", label: oneLine(row.label || row.key, 200), reason: oneLine(row.reason, 300), by: row.by || "", until: row.until || "" })),
+    acks: scoped(acks).map((row) => ({ at: row.at, action: row.action === "unack" ? "unack" : "ack", label: oneLine(row.label || row.key, 200), reason: oneLine(scrubText(row.reason), 300), by: row.by || "", until: row.until || "" })),
     notes: life.events,
     notesOpen: life.open,
     decisions: scoped(decisions).map((row) => ({ at: row.at, title: oneLine(row.title, 200), decision: oneLine(row.decision, 400), because: oneLine(row.because, 400) })),
@@ -167,6 +168,14 @@ export async function collectEnvironmentDay({ environment, day, actions, acks = 
 
 // What happened to the notes of one scope on one day: each was added, or expired by itself, or was
 // archived, restored, extended or promoted, with the time of it; and how many are open when the day ends.
+// Project the note before it is cut. Cutting first can drop the part that shows
+// a credential, and the pointer to the original note goes with it.
+function shownNote(event, limit) {
+  const text = outboundNoteText(event);
+  if (text.startsWith("Text withheld because it may contain a credential.")) return text;
+  return oneLine(text, limit);
+}
+
 function noteLife(notes, noteEvents, day, inScope) {
   const { start, end } = dayBounds(day);
   const { events, openIds } = noteLifecycle(notes, noteEvents, end);
@@ -175,8 +184,9 @@ function noteLife(notes, noteEvents, day, inScope) {
     events: events
       .filter((event) => scoped.has(event.id) && Date.parse(event.at) >= start.getTime())
       .map((event) => ({
-        at: event.at, kind: event.kind, text: oneLine(event.text, event.kind === "added" ? 600 : 200),
-        ...(event.until !== undefined ? { until: event.until } : {}), ...(event.reason ? { reason: oneLine(event.reason, 200) } : {}),
+        at: event.at, kind: event.kind, id: event.id, text: shownNote(event, event.kind === "added" ? 600 : 200),
+        ...(event.labeled ? { labeled: true } : {}),
+        ...(event.until !== undefined ? { until: event.until } : {}), ...(event.reason ? { reason: shownReason(event.reason, event) ?? oneLine(scrubText(event.reason), 200) } : {}),
         ...(event.to ? { to: event.to, ref: oneLine(event.ref, 200) } : {}), ...(event.by ? { by: event.by } : {}),
       })),
     open: [...scoped].filter((id) => openIds.has(id)).length,
@@ -209,15 +219,16 @@ const list = (items) => (items.length ? items : ["None."]);
 // One thing that happened to a note, as a line: what it was, the note, and the detail that matters.
 function noteLine(row) {
   const who = row.by ? `by ${row.by}` : "";
+  const text = outboundNoteText(row);
   const detail = (...parts) => { const kept = parts.filter(Boolean); return kept.length ? ` (${kept.join("; ")})` : ""; };
   switch (row.kind) {
-    case "added": return `- ${clock(row.at)} Added: ${row.text}${row.until ? ` (holds until ${row.until})` : ""}`;
-    case "expired": return `- ${clock(row.at)} Expired: ${row.text} (it held until ${row.until})`;
-    case "archived": return `- ${clock(row.at)} Archived: ${row.text}${detail(row.reason, who)}`;
-    case "restored": return `- ${clock(row.at)} Restored: ${row.text}${detail(row.until ? `holds until ${row.until}` : "no end date", who)}`;
-    case "extended": return `- ${clock(row.at)} Extended: ${row.text}${detail(`now holds until ${row.until}`, who)}`;
-    case "promoted": return `- ${clock(row.at)} Promoted to ${row.to}: ${row.text}${detail(row.ref, who)}`;
-    default: return `- ${clock(row.at)} ${row.text}`;
+    case "added": return `- ${clock(row.at)} Added: ${text}${row.until ? ` (holds until ${row.until})` : ""}`;
+    case "expired": return `- ${clock(row.at)} Expired: ${text} (it held until ${row.until})`;
+    case "archived": return `- ${clock(row.at)} Archived: ${text}${detail(row.reason, who)}`;
+    case "restored": return `- ${clock(row.at)} Restored: ${text}${detail(row.until ? `holds until ${row.until}` : "no end date", who)}`;
+    case "extended": return `- ${clock(row.at)} Extended: ${text}${detail(`now holds until ${row.until}`, who)}`;
+    case "promoted": return `- ${clock(row.at)} Promoted to ${row.to}: ${text}${detail(row.ref, who)}`;
+    default: return `- ${clock(row.at)} ${text}`;
   }
 }
 
@@ -345,7 +356,7 @@ export function allPacket({ day, environments, global }) {
     ...facts.newFindings.slice(0, 5).map((row) => `- new at ${clock(row.at)}: ${row.line}`),
     ...facts.resolved.slice(0, 5).map((row) => `- resolved at ${clock(row.at)}: ${row.line}`),
     ...facts.open.groups.slice(0, 5).map((group) => `- open: ${group.count} x ${group.kind}: ${group.label}`),
-    ...facts.notes.filter((row) => row.kind !== "added").slice(0, 5).map((row) => `- note ${row.kind} at ${clock(row.at)}: ${row.text}`),
+    ...facts.notes.filter((row) => row.kind !== "added").slice(0, 5).map((row) => `- note ${row.kind} at ${clock(row.at)}: ${outboundNoteText(row)}`),
   ].join("\n"));
   const overdue = global.overdue?.length ?? 0;
   const shared = [

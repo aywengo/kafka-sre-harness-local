@@ -6,8 +6,10 @@ import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 import { createHash } from "node:crypto";
+import { CLUSTER_UNREAD_LINE, INCOMPLETE_READ_LINE } from "../src/findings.mjs";
+import { readFindingsFile } from "../src/journal.mjs";
 import { allPacket, collectEnvironmentDay, collectGlobalDay, environmentPacket, fingerprint, isEmptyDay, JOURNAL_FORMAT, JOURNAL_ALL_PROMPT, JOURNAL_ENVIRONMENT_PROMPT, loadJournalConfig, normalizeJournalConfig, renderAllDay, renderEnvironmentDay, writeJournalDay } from "../src/journal.mjs";
-import { addAgentNote, appendAck, appendAction, appendDecision, parseAgentNotes, readActionsSince } from "../src/memory.mjs";
+import { addAgentNote, appendAck, appendAction, appendDecision, noteId, parseAgentNotes, readActionsSince } from "../src/memory.mjs";
 import { FRIENDLY_STYLE } from "../src/style.mjs";
 import { dayBounds, isDay, shiftDay, warsawDay } from "../src/time.mjs";
 
@@ -173,6 +175,28 @@ test("the file for an environment lists what happened under the headings asked f
   assert.match(renderEnvironmentDay({ ...facts, notes: [], notesOpen: 0 }), /## Notes \(0\)\n\nNone\./);
   assert.equal(empty.includes("## Decisions"), false);
   assert.match(empty, /- Nothing was open\./);
+});
+
+test("a long note that holds a credential keeps its pointer in the journal", async () => {
+  const filler = "Broker 2 is replaced by the platform team. ".repeat(20);
+  const text = `${filler}the token is xoxb-1234567890-abcdef`;
+  const note = { at: "2026-11-26T10:00:00.000Z", environment: "stg", text };
+  const facts = await collectEnvironmentDay({
+    environment: "stg",
+    day: DAY,
+    actions: [],
+    notes: [note],
+    noteEvents: [],
+    decisions: [],
+    readFindings: async () => [],
+  });
+  const rendered = renderEnvironmentDay(facts);
+  const packet = environmentPacket(facts);
+  assert.match(rendered, /Text withheld because it may contain a credential/);
+  assert.match(rendered, new RegExp(`note ${noteId(note)}`));
+  assert.equal(rendered.includes("xoxb-"), false);
+  assert.equal(packet.includes("xoxb-"), false);
+  assert.match(packet, new RegExp(`note ${noteId(note)}`));
 });
 
 test("the model gets the record and is held to it, in the friendly voice, and the all-environments file is a table with links", async () => {

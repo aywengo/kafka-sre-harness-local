@@ -34,6 +34,7 @@ import {
   holdsProposalSecret,
   memoryPaths,
   noteId,
+  outboundNoteText,
   parseAgentNotes,
   readActionsSince,
   readAgent,
@@ -181,7 +182,7 @@ function pushTo(map, key, value) {
 }
 
 function renderAgent(notes) {
-  const blocks = notes.map((note) => `## ${note.at}${note.environment ? ` [${note.environment}]` : ""}${note.until ? ` until=${note.until}` : ""}\n\n${note.text}\n`);
+  const blocks = notes.map((note) => `## ${note.at}${note.environment ? ` [${note.environment}]` : ""}${note.until ? ` until=${note.until}` : ""}${note.labeled ? " label" : ""}\n\n${note.text}\n`);
   return `# Agent memory\n\nLocal notes for the agent that runs this harness.\n\n${blocks.join("\n")}`;
 }
 
@@ -238,6 +239,7 @@ async function archiveNotes(root, cutoff, now) {
       to: note.to ?? "",
       ref: note.ref ?? "",
       changedAt: ended,
+      ...(note.labeled === true ? { labeled: true } : {}),
     });
   }
   const eventLines = await readLines(files.notes);
@@ -1799,7 +1801,7 @@ export function dreamSentences(sources) {
     sentences.push({ text: `[${episode.id}] Option scores in hindsight: ${plural(counts.matched, "scored option has", "scored options have")} a matched outcome (${counts.ruledOut} ruled out, ${counts.resolved} resolved), ${counts.unknown} stayed unknown, and ${plural(counts.overconfident, "was", "were")} overconfident (Solves ${HIGH_SOLVES_PCT}% or more, then ruled out).` });
   }
   for (const note of sources.notes.filter((item) => item.state === "open")) {
-    const flat = oneLine(note.text);
+    const flat = oneLine(outboundNoteText(note));
     const whole = flat.length <= 240;
     const body = whole ? flat : oneLine(flat, 240);
     sentences.push({ text: `[note:${note.id}] Open note${note.until ? ` until ${note.until}` : ""}: ${body}${/[.!?…]$/.test(body) ? "" : "."}`, note: note.id, whole });

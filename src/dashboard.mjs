@@ -37,10 +37,12 @@ import {
   frameUntrustedMemory,
   readDigests,
   readRecentActions,
-  redactSecrets,
+  outboundNoteText,
+  shownReason,
   writeAgentNotes,
   writeDigest,
 } from "./memory.mjs";
+import { holdsClearCredential, scrubText } from "./scrub.mjs";
 import { evaluateSchedules, resolveSchedules } from "./schedule.mjs";
 import { loadFeatures } from "./features.mjs";
 import { exportBrief, exportJournalBrief } from "./briefs.mjs";
@@ -672,7 +674,7 @@ export async function collectStatus(options = {}) {
 }
 
 // The latest decisions and notes, newest first, for the Knowledge card.
-async function recentKnowledge(memoryPath, scope = "", now = new Date()) {
+export async function recentKnowledge(memoryPath, scope = "", now = new Date()) {
   if (!memoryPath || !(await readable(memoryPath))) return { decisions: [], notes: [] };
   try {
     const paths = memoryPaths(memoryPath);
@@ -683,7 +685,7 @@ async function recentKnowledge(memoryPath, scope = "", now = new Date()) {
     const applies = (row) => !scope || !row.environment || row.environment === scope;
     return {
       decisions: decisions.filter(applies).slice(-5).reverse(),
-      notes: notes.filter(applies).slice(-5).reverse(),
+      notes: notes.filter(applies).slice(-5).reverse().map((note) => ({ ...note, text: outboundNoteText(note) })),
     };
   } catch {
     return { decisions: [], notes: [] };
@@ -740,8 +742,14 @@ async function assertKnownEnvironment(configPath, environment) {
 
 // A note the operator leaves from the page about one finding. It is kept for that
 // environment and goes along when one of the environment's causes is handed to
-// an agent (see recentKnowledge). Scrubbed of tokens and webhooks like every other
-// memory write, and refused, not cut, when it is too long.
+// an agent (see recentKnowledge). The resource and the text are checked apart,
+// so a resource named password, token or secret is not itself a credential.
+// The joined note is then masked the same way a later export masks it: ordinary
+// prose after that label stays, and a value that is only a secret once the two
+// sit together is hidden. A clear credential is refused and nothing is written,
+// because this file would be the only copy. Too long is refused, not cut.
+const NOTE_NOT_SAVED = "This note was not saved because it contains a credential. Remove it and save again. The text is still in the form.";
+
 export async function recordNote(options) {
   const { memoryPath, configPath, now } = options;
   if (!memoryPath) throw new Error("Memory is not configured.");
@@ -752,7 +760,12 @@ export async function recordNote(options) {
   const composed = resource ? `${resource}: ${text}` : text;
   if (composed.length > MAX_NOTE) throw new Error(`A note, with the resource it is about, is at most ${MAX_NOTE} characters.`);
   const environment = await assertKnownEnvironment(configPath, options.environment);
-  await addAgentNote(memoryPath, composed, now ?? new Date(), { environment, until: options.until });
+  if (holdsClearCredential(resource) || holdsClearCredential(text)) throw new Error(NOTE_NOT_SAVED);
+  const note = resource ? `${resource}: ${text}` : text;
+  // The resource was checked apart from the text. Only that provenance keeps
+  // ordinary words after a label the scrubber would otherwise hide.
+  const labeled = /^(password|token|secret)$/.test(resource);
+  await addAgentNote(memoryPath, note, now ?? new Date(), { environment, until: options.until, labeled });
   return { environment };
 }
 
@@ -974,7 +987,7 @@ export function notePacket({ environment, lines, context = {} }) {
   ];
   const known = [
     ...(context.decisions ?? []).map((row) => `- Decision (${String(row.at ?? "").slice(0, 10)}): ${oneLineText(`${row.title}: ${row.decision}${row.because ? ` Because ${row.because}` : ""}`, 300)}`),
-    ...(context.notes ?? []).map((row) => `- Note (${String(row.at ?? "").slice(0, 10)}): ${oneLineText(row.text, 300)}`),
+    ...(context.notes ?? []).map((row) => `- Note (${String(row.at ?? "").slice(0, 10)}): ${oneLineText(outboundNoteText(row), 300)}`),
   ];
   if (known.length) {
     out.push("What has already been recorded for this environment (it may be out of date):");
@@ -1005,7 +1018,7 @@ export function digestPacket({ environment, decisions = [], notes = [] }) {
     "Decisions recorded (oldest first):",
     ...(decisions.length ? decisions.map((row) => `- ${String(row.at ?? "").slice(0, 10)}${row.environment ? ` [${row.environment}]` : " [all environments]"}: ${oneLineText(`${row.title}: ${row.decision}${row.because ? ` Because ${row.because}` : ""}`, 400)}`) : ["- none"]),
     "Notes recorded (oldest first):",
-    ...(notes.length ? notes.map((row) => `- ${String(row.at ?? "").slice(0, 10)}${row.environment ? ` [${row.environment}]` : " [all environments]"}: ${oneLineText(row.text, 400)}`) : ["- none"]),
+    ...(notes.length ? notes.map((row) => `- ${String(row.at ?? "").slice(0, 10)}${row.environment ? ` [${row.environment}]` : " [all environments]"}: ${oneLineText(outboundNoteText(row), 400)}`) : ["- none"]),
   ].join("\n");
   const body = decisions.length || notes.length ? frameUntrustedMemory(records, { label: environment }) : records;
   return [`Environment: ${environment}`, body, "Write the brief."].join("\n");
@@ -1042,7 +1055,7 @@ export function noteIds(notes) {
 }
 
 export function tidyPacket(notes, ids = noteIds(notes)) {
-  const lines = notes.map((note, index) => `[${ids[index]}] ${String(note.at).slice(0, 10)}${note.environment ? ` [${note.environment}]` : " [all environments]"}: ${oneLine(note.text, 600)}`);
+  const lines = notes.map((note, index) => `[${ids[index]}] ${String(note.at).slice(0, 10)}${note.environment ? ` [${note.environment}]` : " [all environments]"}: ${oneLine(outboundNoteText(note), 600)}`);
   return [
     "Notes (oldest first), each with its id:",
     frameUntrustedMemory(lines.join("\n"), { label: "notes" }),
@@ -1071,19 +1084,25 @@ export function parseTidy(answer, notes) {
     const wanted = item?.action === "remove" ? [item.id] : item?.action === "merge" && Array.isArray(item.ids) ? item.ids : null;
     const valid = wanted && wanted.every((id) => known.has(id)) && new Set(wanted).size === wanted.length && !wanted.some((id) => used.has(id));
     const rows = valid ? wanted.map((id) => notes[known.get(id)]) : [];
-    const mergeText = typeof item?.text === "string" ? redactSecrets(item.text).trim().slice(0, MAX_NOTE) : "";
+    const rawMerge = typeof item?.text === "string" ? item.text : "";
+    // A clear credential is refused before it is scrubbed. Scrubbing it and
+    // offering the result would hide the credential and still save a note.
+    const mergeText = rawMerge ? scrubText(rawMerge).trim().slice(0, MAX_NOTE) : "";
     // A merged note is prose. One that holds a command, a manifest, a config,
-    // or a verifier claim the model wrote is dropped, never offered to apply.
-    const unsafe = item?.action === "merge" && (hasUnsafeProposalsOrClaims(item.text) || hasUnsafeProposalsOrClaims(mergeText));
+    // a verifier claim, or a clear credential is dropped, never offered to apply.
+    const unsafe = item?.action === "merge" && (holdsClearCredential(rawMerge) || hasUnsafeProposalsOrClaims(rawMerge) || hasUnsafeProposalsOrClaims(mergeText));
     const sound = valid && !unsafe && (item.action === "remove" ? wanted.length === 1 : wanted.length >= 2 && mergeText && new Set(rows.map((row) => row.environment)).size === 1);
     if (!sound) { dropped += 1; continue; }
     wanted.forEach((id) => used.add(id));
     proposals.push({
       action: item.action,
       ids: wanted,
-      reason: oneLine(item.reason ?? "", 300),
+      reason: shownReason(item.reason) ?? oneLine(scrubText(String(item.reason ?? "")), 300),
       ...(item.action === "merge" ? { text: mergeText } : {}),
-      notes: wanted.map((id) => ({ id, at: notes[known.get(id)].at, environment: notes[known.get(id)].environment, text: notes[known.get(id)].text })),
+      notes: wanted.map((id) => {
+        const note = notes[known.get(id)];
+        return { id, at: note.at, environment: note.environment, text: outboundNoteText(note) };
+      }),
     });
   }
   return { proposals, dropped };
@@ -1110,8 +1129,10 @@ export async function applyTidy(memoryPath, actions) {
     }
     if (action.action === "merge") {
       const rows = wanted.map((id) => notes[index.get(id)]);
-      const text = String(action.text ?? "").trim();
-      if (!text) throw Object.assign(new Error("A merged note needs text."), { status: 400 });
+      const rawText = String(action.text ?? "");
+      const text = scrubText(rawText).trim();
+      if (!rawText.trim() || !text) throw Object.assign(new Error("A merged note needs text."), { status: 400 });
+      if (holdsClearCredential(rawText) || hasUnsafeProposalsOrClaims(rawText)) throw Object.assign(new Error("A merged note cannot be saved."), { status: 400 });
       if (new Set(rows.map((row) => row.environment)).size !== 1) throw Object.assign(new Error("Only notes about the same environment can be merged."), { status: 400 });
       const newest = wanted.map((id) => index.get(id)).sort((a, b) => a - b).at(-1);
       drop.delete(ids[newest]);
