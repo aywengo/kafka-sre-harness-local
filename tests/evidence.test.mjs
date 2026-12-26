@@ -502,8 +502,8 @@ test("a diagnose file takes an abstention away only while its receipt hashes and
 });
 
 test("a stale service is named as stale, and the report does not say the verifier was unreachable", async () => {
-  // The pin is an unreleased commit, so a service that says it is a release of the same commit
-  // and digest is the stale one, whichever 0.4.x tag it names.
+  // The pin is the release v0.4.0. Another release tag, and the same commit as an unreleased
+  // commit, are both the stale identity.
   const release = await startFixture({ kind: "stale", release_tag: "v0.4.9" });
   const unreleased = await startFixture({ kind: "stale" });
   try {

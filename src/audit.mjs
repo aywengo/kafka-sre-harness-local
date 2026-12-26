@@ -191,7 +191,7 @@ function buildGate(input, hold) {
 }
 
 const PIN_STATUSES = ["release", "unreleased-commit"];
-const RELEASE_TAG = /^v0\.3\.\d+$/;
+const RELEASE_TAG = /^v0\.4\.\d+$/;
 
 function buildVerifier(input, hold) {
   const verifier = plain(input) ? input : {};
