@@ -612,3 +612,81 @@ test("a registry fetch that throws is unread on its own and incomplete beside a 
   assert.match(unchecked, /Schema Registry http:\/\/registry\.test was not reached/);
   assert.equal(health.observed.some((line) => /was not reached/.test(line)), false);
 });
+
+test("an HTTP 503 or a malformed subject list is a failed registry read, and an empty list is not", async () => {
+  const registryConfig = {
+    environments: [{
+      name: "demo",
+      kubeContext: "kind-strimzi",
+      namespace: "kafka",
+      kafka: "demo",
+      schemaRegistryUrl: "http://registry.test",
+    }],
+  };
+  const read = (fetchImpl, health) => triage(
+    health
+      ? { cluster: "demo", text: "morning check", playbook: "strimzi-health", check: "health" }
+      : { cluster: "demo", text: "registry", playbook: "schema-registry", check: "registry" },
+    {
+      config: registryConfig,
+      noLlm: true,
+      fetchImpl,
+      retryCap: 0,
+      execImpl: async (_bin, args) => {
+        if (resourceOf(args) === "kafka") return { stdout: JSON.stringify(HEALTHY_KAFKA) };
+        return { stdout: JSON.stringify({ items: [] }) };
+      },
+    },
+  );
+  const http503 = async () => ({ ok: false, status: 503 });
+  const notAList = async () => ({ ok: true, status: 200, json: async () => ({ subjects: "orders-value" }) });
+  const notJson = async () => ({
+    ok: true,
+    status: 200,
+    json: async () => { throw new SyntaxError("Unexpected token"); },
+  });
+  const emptyList = async () => ({ ok: true, status: 200, json: async () => [] });
+  const httpLine = "Schema Registry http://registry.test returned HTTP 503 for /subjects.";
+  const listLine = "Schema Registry http://registry.test is reachable, response was not a subject list.";
+
+  const assertFailed = (report, line, health) => {
+    assert.equal(report.observed.includes(line), false);
+    const unchecked = report.markdown.split("## Not checked")[1] ?? "";
+    assert.equal(unchecked.includes(line), true, report.markdown);
+    assert.deepEqual(report.registryReads, { succeeded: 0, failed: 1 });
+    assert.equal(report.markdown.includes(NO_FINDINGS_LINE), false);
+    if (health) {
+      assert.deepEqual(report.reads, { succeeded: 3, failed: 0 });
+      assert.equal(report.clusterRead, "live");
+      assert.deepEqual(findingsSection(report.markdown), [INCOMPLETE_READ_LINE]);
+      assert.equal(report.markdown.includes(CLUSTER_UNREAD_LINE), false);
+    } else {
+      assert.equal(report.collectors.length, 0);
+      assert.equal(report.clusterRead, "unread");
+      assert.deepEqual(findingsSection(report.markdown), [CLUSTER_UNREAD_LINE]);
+    }
+  };
+
+  assertFailed(await read(http503, false), httpLine, false);
+  assertFailed(await read(http503, true), httpLine, true);
+  assertFailed(await read(notAList, false), listLine, false);
+  assertFailed(await read(notAList, true), listLine, true);
+  assertFailed(await read(notJson, false), listLine, false);
+  assertFailed(await read(notJson, true), listLine, true);
+
+  const empty = await read(emptyList, false);
+  assert.deepEqual(empty.registryReads, { succeeded: 1, failed: 0 });
+  assert.equal(empty.clusterRead, "live");
+  assert.equal(empty.observed.some((line) => /0 subjects/.test(line)), true);
+  assert.deepEqual(findingsSection(empty.markdown), [NO_FINDINGS_LINE]);
+  assert.equal(empty.markdown.includes(CLUSTER_UNREAD_LINE), false);
+  assert.equal(empty.markdown.includes(INCOMPLETE_READ_LINE), false);
+
+  const emptyHealth = await read(emptyList, true);
+  assert.deepEqual(emptyHealth.reads, { succeeded: 3, failed: 0 });
+  assert.deepEqual(emptyHealth.registryReads, { succeeded: 1, failed: 0 });
+  assert.equal(emptyHealth.observed.some((line) => /0 subjects/.test(line)), true);
+  assert.deepEqual(findingsSection(emptyHealth.markdown), [NO_FINDINGS_LINE]);
+  assert.equal(emptyHealth.markdown.includes(CLUSTER_UNREAD_LINE), false);
+  assert.equal(emptyHealth.markdown.includes(INCOMPLETE_READ_LINE), false);
+});

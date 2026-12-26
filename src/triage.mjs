@@ -104,8 +104,16 @@ export function measuredParts(report) {
   }
   // Current free space and the growth forecast are separate. Two history
   // samples still measure the volume, and they do not measure the forecast.
-  const forecastReady = (Number(report?.forecastReads?.succeeded) || 0) > 0;
-  if (forecastReady && ids.includes(collectorId("disk"))) parts.push("forecast");
+  // Coverage is per broker. A forecast for one broker does not close a
+  // warning for a broker this reading did not forecast.
+  const covered = report?.forecastReads?.brokers;
+  if (Array.isArray(covered) && ids.includes(collectorId("disk"))) {
+    for (const pod of covered) {
+      if (typeof pod !== "string" || !/^[A-Za-z0-9._-]{1,200}$/.test(pod)) continue;
+      const name = `forecast:${pod}`;
+      if (!parts.includes(name)) parts.push(name);
+    }
+  }
   return parts;
 }
 
@@ -184,11 +192,16 @@ export async function triage(incident, options) {
     ? null
     : await collectDisk(cluster, { execImpl: options.execImpl, fetchImpl: options.diskFetchImpl, token: options.diskToken, now: options.now, retryCap: options.retryCap, delay: options.failureDelay });
 
-  // A fetch that threw did not read the registry. The line belongs under Not
-  // checked, and the failed read is counted so Findings does not stay healthy.
-  const registryMissed = probesRegistry && registry.checked === false && (registry.failures?.length ?? 0) > 0;
-  const observed = [...clusterFacts.lines, ...(disk?.lines ?? []), ...(registryMissed ? [] : registry.lines)];
-  const gaps = [...clusterFacts.errors, ...(disk?.gaps ?? []), ...(registryMissed ? registry.lines : [])];
+  // A registry read that did not return a subject list is a failed read. That
+  // is a fetch that threw, an HTTP error such as 503, or a body that is not a
+  // subject list. The line belongs under Not checked. A valid list, including
+  // an empty one, stays a successful read. A URL that was never called is not
+  // counted.
+  const registryFailures = registry.failures?.length ?? 0;
+  const registryFailed = probesRegistry && registryFailures > 0;
+  const registryOk = probesRegistry && registry.checked === true && registryFailures === 0;
+  const observed = [...clusterFacts.lines, ...(disk?.lines ?? []), ...(registryFailed ? [] : registry.lines)];
+  const gaps = [...clusterFacts.errors, ...(disk?.gaps ?? []), ...(registryFailed ? registry.lines : [])];
   const failures = [
     ...(clusterFacts.failures ?? []),
     ...(registry.failures ?? []),
@@ -229,7 +242,7 @@ export async function triage(incident, options) {
   const collectors = [];
   if (!incident.observed && Array.isArray(clusterFacts.succeeded)) collectors.push(...clusterFacts.succeeded);
   if (disk && disk.lines.length > 0) collectors.push(collectorId("disk"));
-  if (registry.checked) collectors.push(collectorId("registry"));
+  if (registryOk) collectors.push(collectorId("registry"));
 
   // Only with --cite: ask the loopback verifier what it can cite. It works with
   // --no-llm too. Whatever it could not read goes under Not checked. The reads
@@ -302,7 +315,7 @@ export async function triage(incident, options) {
     // that was asked.
     diskReads: diskReadCounts(disk, Boolean(parts && parts.size === 1 && parts.has("disk"))),
     forecastReads: disk?.forecastReads ?? { succeeded: 0, failed: 0 },
-    registryReads: { succeeded: 0, failed: registryMissed ? 1 : 0 },
+    registryReads: { succeeded: registryOk ? 1 : 0, failed: registryFailed ? 1 : 0 },
     proposals: disk?.proposals ?? [],
     gaps,
     collectors,

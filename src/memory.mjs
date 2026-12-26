@@ -1082,6 +1082,9 @@ function verifierRecord(value) {
 }
 
 const MEASURED_PARTS = new Set(["kafka", "pods", "events", "connect", "disk", "registry", "forecast"]);
+// A forecast names the broker it covers. The bare word stays so an older row
+// that measured "forecast" is still read.
+const FORECAST_BROKER = /^forecast:[A-Za-z0-9._-]{1,200}$/;
 
 // The parts a check measured, when the caller names them. Unknown names are
 // dropped. An empty list is kept, so a check that measured nothing is not
@@ -1090,7 +1093,8 @@ function measuredRecord(value) {
   if (!Array.isArray(value)) return null;
   const parts = [];
   for (const item of value) {
-    if (typeof item !== "string" || !MEASURED_PARTS.has(item) || parts.includes(item)) continue;
+    if (typeof item !== "string" || parts.includes(item)) continue;
+    if (!MEASURED_PARTS.has(item) && !FORECAST_BROKER.test(item)) continue;
     parts.push(item);
   }
   return parts;
