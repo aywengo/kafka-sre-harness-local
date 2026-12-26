@@ -2,7 +2,7 @@
 
 An on-call engineer can opt in to one dedicated Slack alert channel from a laptop. `chat-intake listen` opens outbound connections only: no port, no tunnel, no public address. When Grafana, PagerDuty or Alertmanager posts there, the harness asks that provider's own API about the alert. A firing alert the API confirms, and that a local rule maps to one cluster and one namespace, starts the same read-only triage as a [webhook](webhooks.md). Anything else is listed as unverified for a person to look at, and no cluster is read.
 
-**Live Slack delivery has not been verified.** Everything on this page was tested against a local stand-in for Slack and for the provider APIs. See [What is verified](#what-is-verified).
+What has been checked on a real Slack workspace, and what has not, is under [What is verified](#what-is-verified). Intake through a real Grafana or a real PagerDuty has not been verified.
 
 It is off unless `config/chat-intake.json` sets `enabled` to true. A missing file, or `enabled` false, prints that intake is off and exits 0 without a connection or a DNS lookup. It never posts, edits or deletes a message, it does not call a model, and it does not run a runbook.
 
@@ -10,7 +10,7 @@ It is off unless `config/chat-intake.json` sets `enabled` to true. A missing fil
 
 ### 1. The Slack app
 
-Create an app for this one purpose in your own workspace, as an internal app. Do not reuse the app behind `SLACK_TOKEN` or the outbound webhook. This manifest has everything it needs for a public channel:
+Create an app for this one purpose in your own workspace, as an internal app. The app that posts the alerts has to be a different app from the one that reads them. Do not reuse the app behind `SLACK_TOKEN` or the outbound webhook. Turning on Incoming Webhooks adds the `incoming-webhook` scope to that app. Intake then refuses to start, because the bot token has a scope other than the one history scope. This manifest has everything it needs for a public channel:
 
 ```yaml
 display_information:
@@ -113,7 +113,7 @@ The file holds variable names and never a value. `SLACK_TOKEN`, `SLACK_REFRESH_T
 Give each source the least it needs:
 
 - Alertmanager: whatever your proxy asks for, sent as a bearer token.
-- Grafana: a service account token that can read alert instances (`alert.instances:read`).
+- Grafana: a service account with the Viewer role. On open source Grafana 11.5.2 an administrator can assign Viewer, Editor, or Admin. A Viewer service account can read alert instances: `GET /api/alertmanager/grafana/api/v2/alerts` returned 200 and an empty list. Open source Grafana has no access-control role list (`GET /api/access-control/roles` returned 404), so `alert.instances:read` is not a role an administrator can pick.
 - PagerDuty: a read-only REST API key.
 
 ### 4. Run it
@@ -324,13 +324,19 @@ Do this once with your own workspace before you rely on it. Use a non-production
 
 Tested with fixtures, on loopback: the parsing, the pinning, the confirmation rules, deduplication with the webhook (also as two real processes), catch-up, rate limits, reconnects, and a process killed between the acknowledgement and the triage.
 
-Not verified live:
+Tested on `79a6a06`. CI passed with no skips: [2384 of 2384](https://github.com/aywengo/kafka-sre-harness-local/actions/runs/51582113637). A Kind cluster with Strimzi, a real Alertmanager and a stand-in for Slack produced one report that named the pod and the cause. The same alert through Slack and the webhook was triaged once. Every cluster call was a read.
 
-- Delivery from a real Slack workspace, including the scope list Slack returns for the bot token. When Slack sends no list, intake says the scopes were not checked.
+After the release, on a real Slack workspace and a real Alertmanager: the listener connected with `channels:history` as its only bot scope. A message without an alert line was left for manual review. An alert that Alertmanager confirmed was triaged once, and its repeat was a duplicate. That run's cluster had no Kafka, so it did not test a diagnosis.
+
+Not tested live:
+
+- A Slack message from someone other than the configured publisher. Only the fixtures cover it.
+- Alertmanager posting to Slack by itself. The checked run posted the test messages through a Slack webhook.
+- Catch-up after a laptop sleeps. The tests move the clock.
+- Intake through a real Grafana or a real PagerDuty.
 - Whether PagerDuty posts an acknowledgement or a resolution as a new message, an edit or a thread reply in your workspace.
 - The layout of a real PagerDuty Slack message. Intake expects a link of the form `https://<subdomain>.pagerduty.com/incidents/<ID>`.
-- Real Alertmanager, Grafana and PagerDuty API answers. The fixtures follow their published formats and source code.
-- A laptop that really sleeps. The tests move the clock.
+- Real Grafana and PagerDuty API answers. The fixtures follow their published formats and source code.
 
 ## Decisions
 
