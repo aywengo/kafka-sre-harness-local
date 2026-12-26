@@ -23,8 +23,9 @@ jobs:
       # The pinned verifier test starts kafka-sre-verifier-mcp. setup-uv provides the command.
       - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
 
+      # Node exits 0 when a test is skipped. The second reporter names that test and fails the job.
       - name: Run the tests
-        run: node --test tests/
+        run: node --test --test-reporter=spec --test-reporter-destination=stdout --test-reporter=./scripts/fail-on-skip.mjs --test-reporter-destination=stderr tests/
 
   drift:
     runs-on: ubuntu-latest
