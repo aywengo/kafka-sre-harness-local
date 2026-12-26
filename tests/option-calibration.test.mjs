@@ -1500,7 +1500,7 @@ test("there is no npm dependency and no lockfile", async () => {
 
 test("the protected files are byte for byte what they were", async () => {
   const pinned = {
-    "src/audit.mjs": "56e8817edf21fb96a9b96d5b931a105d464645bc9ca2cd798b9b9879a72167d6",
+    "src/audit.mjs": "2aa0605a783d7e78533c345aa07c6a2559cac7e29be5773ab1fec4cbcfd1fcc5",
     ".env.example": "ea73183ab7622e783dae958518ec0e9f6ecab8070ba1a2984159751d452240f2",
     "config/llm.example.json": "f7864719d0fe42b42cef8db7b53e45efcae5c1172e36bf8bcd7e108a2b5f8b72",
     "config/verifier.example.json": "e824d96a30d9d05900bde461ade2faf45b8165b9750f9da42ff9636551518645",

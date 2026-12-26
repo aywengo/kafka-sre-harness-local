@@ -238,7 +238,7 @@ The second layer is the containment. `auto` tries Seatbelt, then docker, then po
 | `src/diagnostic-plan.mjs` | Read-only guarded diagnostic chains: the plan checks, the guards, the two locks in front of every step, and the substitution records |
 | `src/diagnose.mjs` | The `diagnose` command: chooses the plan from a symptom, a runbook, a finding line or a plan file, previews it, and runs it under the loop lock |
 | `src/risk-judge-config.mjs` | Reads the `riskJudge` switch in `config/verifier.json` |
-| `src/ontology-pin.mjs` | The ontology version, commit, tag, digest and pin status this tree pins. Today that is 0.4.0 as an unreleased commit, with no tag |
+| `src/ontology-pin.mjs` | The ontology version, commit, tag, digest and pin status this tree pins. Today that is the release v0.4.0 |
 | `src/opencode-boundary.mjs` | The checks that must pass before OpenCode starts, and the shims in front of the CLIs |
 | `src/dashboard.mjs` | Loopback status page: harness, models, loops, Jira, Slack drafts |
 
