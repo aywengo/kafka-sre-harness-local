@@ -5,7 +5,7 @@
   "notice": "Property keys derived from the Apache Kafka configuration reference (Apache-2.0), through the kafka_config and kafka_config_history catalogues of kafka-sre-verifier-mcp.",
   "source": {
     "verifier_repository": "https://github.com/aywengo/kafka-sre-verifier-mcp",
-    "verifier_commit": "9e03b0069d5fb3f791147c8a3d3d2d2713949e93",
+    "verifier_commit": "5177468262ff8310366be5f49df1222eab718d98",
     "upstream_repository": "https://github.com/aywengo/kafka-sre-llm",
     "upstream_commit": "0a8c27cc5e292b90518cb3205701a85a44b2944c",
     "apache_kafka_config_commit": "cd727c4dd8664857751a87cd0442e51a3d3aca8f",
