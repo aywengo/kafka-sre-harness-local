@@ -76,7 +76,7 @@ import { pollSlack, tokenSource } from "./slack.mjs";
 import { commandSource, loadSlackConfig } from "./slack-source.mjs";
 import { runChatIntakeCommand } from "./chat-intake.mjs";
 import { runWebhookCommand } from "./webhooks.mjs";
-import { readTriageJoin, triage } from "./triage.mjs";
+import { measuredParts, readTriageJoin, triage } from "./triage.mjs";
 import { resolveMaxRetries } from "./verifier-repair.mjs";
 import { resolveTimeout, resolveVerifierUrl } from "./verifier.mjs";
 import { clampClusterTrust, parseSandboxInvocation, performSandbox, resolveDefaultPath } from "./sandbox.mjs";
@@ -541,6 +541,7 @@ async function runIncident(incident, flags, deliverTargets, extra = {}) {
     kind: flags.memoryKind || "triage",
     environment: report.cluster,
     ok: report.clusterRead !== "unread",
+    measured: measuredParts(report),
     summary: `${report.playbook} ${report.clusterRead} findings ${report.findings.length}`,
     ref: local?.file || "",
     schedule: flags.memorySchedule || "",

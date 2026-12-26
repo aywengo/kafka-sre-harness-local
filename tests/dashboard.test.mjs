@@ -366,6 +366,12 @@ test("extractFindings reads the Findings section and drops the no-findings place
     "",
   ].join("\n");
   assert.deepEqual(extractFindings(clean), []);
+  for (const line of [
+    "The cluster could not be read, so nothing can be concluded.",
+    "The result is incomplete. See Not checked.",
+  ]) {
+    assert.deepEqual(extractFindings(`## Findings\n\n- ${line}\n`), []);
+  }
   assert.deepEqual(extractFindings("no findings heading here"), []);
 });
 
