@@ -30,7 +30,7 @@ A lookup result goes to whatever model drives the session. Pi with a local model
 These become `block` before a command runs, and `repair` with the claim status `unverified` in a reply:
 
 - The verifier is down, slow, or returns something that is not the shared envelope.
-- The ontology is not 0.4.x at the pinned commit and bundle digest, or it answers under another identity than the pinned one (today an unreleased commit with no release tag). 0.3.0 and 0.2.0 are refused.
+- The ontology is not 0.4.x at the pinned commit and bundle digest, or it answers under another identity than the pinned one (today the release v0.4.0). 0.3.0 and 0.2.0 are refused.
 - The reply sets `grants_write_authority` to true.
 
 `kubectl --dry-run=server` and `kubectl apply -k` are refused here. The check stays offline. A Secret, a password, or a token is not sent.

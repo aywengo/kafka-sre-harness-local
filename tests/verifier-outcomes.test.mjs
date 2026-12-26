@@ -406,7 +406,7 @@ test("a written approval-required reply over the client: escalate arrives as esc
     assert.equal(answered.envelope.result.verdict, "escalate");
     assert.equal(answered.envelope.result.claim_status, "observed");
     assert.equal(answered.envelope.details.requires_human_approval, true);
-    assert.deepEqual(answered.service, { pin_status: "unreleased-commit", release_tag: null, stale: false });
+    assert.deepEqual(answered.service, { pin_status: "release", release_tag: "v0.4.0", stale: false });
     assert.equal(permitsExecution(answered.envelope), false);
     assert.equal(outcomeOf(answered.envelope), "approval-required");
     // The request names the Kafka cluster the evidence must be about.
@@ -447,7 +447,7 @@ function answeredReview(envelope) {
   return {
     checked: true,
     sent: true,
-    service: { pin_status: "unreleased-commit", release_tag: null, stale: false },
+    service: { pin_status: "release", release_tag: "v0.4.0", stale: false },
     local: false,
     execute: permitsExecution(envelope),
     ...verdictOf(envelope),
