@@ -9,6 +9,7 @@
   ],
   "properties": {
     "api_version": {
+      "type": "string",
       "const": "1"
     },
     "symptom": {

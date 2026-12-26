@@ -165,7 +165,7 @@ test("a record has every field, in a fixed order, with the pinned versions", () 
     },
     judge: { enabled: true, called: true, status: "warn", verdict: "warn" },
     ontology: { version: "0.4.0", git_commit: ONTOLOGY_PIN.git_commit, bundle_digest: ONTOLOGY_PIN.bundle_digest },
-    verifier_commit: "9e03b0069d5fb3f791147c8a3d3d2d2713949e93",
+    verifier_commit: "5177468262ff8310366be5f49df1222eab718d98",
     service: { pin_status: null, release_tag: null, stale: false },
     final_verdict: "block",
     operator: { decision: "rejected" },
@@ -742,7 +742,7 @@ test("the Claude Code hook records a refusal, an ask, a verifier check and an MC
     assert.equal(read.added.length, 1);
     assert.deepEqual([read.added[0].source, read.added[0].gate.action, read.added[0].final_verdict, read.added[0].verifier.called, read.added[0].verifier.reviewed, read.added[0].verifier.verdict, read.added[0].verifier.tool], ["claude-code", "allow", "allow", true, true, "pass", "check_command"]);
     assert.equal(read.added[0].service.stale, false);
-    assert.equal(read.added[0].service.pin_status, "unreleased-commit");
+    assert.equal(read.added[0].service.pin_status, "release");
     assert.equal(read.added[0].verifier_commit, VERIFIER_COMMIT);
 
     // A refusal.
@@ -1234,7 +1234,7 @@ test("triage --cite counts the lookup that was sent, and the monthly record says
     assert.equal(record.verifier.verdict, "repair");
     assert.ok(record.verifier.rules.includes("verifier:rule/kb-not-loaded"));
     assert.equal(record.verifier_commit, VERIFIER_COMMIT);
-    assert.equal(record.service.pin_status, "unreleased-commit");
+    assert.equal(record.service.pin_status, "release");
     assert.equal(record.service.stale, false);
   } finally {
     await fixture.close();
@@ -1283,8 +1283,8 @@ test("a model check against the pinned verifier records the tool and the service
     assert.equal(record.verifier.verdict, "pass");
     assert.equal(record.verifier.failure_mode, null);
     assert.equal(record.verifier_commit, VERIFIER_COMMIT);
-    assert.equal(record.service.pin_status, "unreleased-commit");
-    assert.equal(record.service.release_tag, null);
+    assert.equal(record.service.pin_status, "release");
+    assert.equal(record.service.release_tag, "v0.4.0");
     assert.equal(record.service.stale, false);
   } finally {
     await model.close();
@@ -1347,9 +1347,9 @@ test("triage --cite keeps the lookup when the model command is refused before fe
     assert.deepEqual(record.verifier.codes, ["ksre:violation-category/forbidden-operation", "ksre:violation-category/secret-exposure"]);
     assert.deepEqual(record.verifier.rules, ["ksre:forbidden-operation/credential-in-arguments", "ksre:forbidden-operation/credential-in-arguments"]);
     assert.equal(record.service.pin_status, "release");
-    // The audit record keeps a tag of the 0.3 line only, so this one is withheld by name.
-    assert.equal(record.service.release_tag, null);
-    assert.ok(record.withheld.includes("service.release_tag"));
+    // The record schema keeps a v0.4.x tag, so this one is stored and not withheld.
+    assert.equal(record.service.release_tag, "v0.4.9");
+    assert.equal(record.withheld.includes("service.release_tag"), false);
     assert.equal(record.service.stale, true);
     assert.equal(JSON.stringify(record).includes("placeholder"), false);
   } finally {
@@ -1372,9 +1372,9 @@ test("a cited lookup against a release tag other than the configured one says th
     assert.equal(record.verifier.tool, "lookup_kb");
     assert.ok(record.verifier.rules.includes("verifier:rule/stale-service"));
     assert.equal(record.service.pin_status, "release");
-    // The audit record keeps a tag of the 0.3 line only, so this one is withheld by name.
-    assert.equal(record.service.release_tag, null);
-    assert.ok(record.withheld.includes("service.release_tag"));
+    // The record schema keeps a v0.4.x tag, so this one is stored and not withheld.
+    assert.equal(record.service.release_tag, "v0.4.9");
+    assert.equal(record.withheld.includes("service.release_tag"), false);
     assert.equal(record.service.stale, true);
   } finally {
     await fixture.close();

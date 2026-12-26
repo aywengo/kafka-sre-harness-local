@@ -1,11 +1,13 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 import { ONTOLOGY_PIN } from "../src/ontology-pin.mjs";
 import { canonicalArgumentError, decodeStrictJson, validateSchema } from "../src/verifier-input.mjs";
-import { callVerifier } from "../src/verifier.mjs";
+import { VERIFIER_TOOLS, callVerifier } from "../src/verifier.mjs";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const PIN = { version: ONTOLOGY_PIN.version, bundleDigest: ONTOLOGY_PIN.bundle_digest };
@@ -230,6 +232,147 @@ test("the bridge refuses schema and canonical argument violations before any HTT
       assert.equal(hits.length, before, label);
     }
   } finally {
+    await new Promise((resolve) => server.close(resolve));
+  }
+});
+
+// The quoted form is the three-character XML token: a quotation mark, the digit, and a quotation mark.
+const QUOTED_API_VERSION = '"1"';
+
+const VERSION_BASES = {
+  check_action: {
+    action: { id: "ksre:action/restart-broker" },
+    target: { cluster: "demo", namespace: "kafka", kind: "Pod", name: "demo-broker-0" },
+  },
+  check_command: { command: "kubectl get pods" },
+  check_config: { scope: "topic", config: { "retention.ms": "1" } },
+  check_manifest: { manifest_yaml: "apiVersion: v1\nkind: ConfigMap\n" },
+  evaluate_risk: {
+    gate_context: "proposal",
+    deterministic_result: {
+      contract_version: "0.4.0",
+      gate_context: "proposal",
+      deterministic_verdict: "pass",
+      verdict: "pass",
+      violations: [],
+    },
+    proposal: { kind: "mutation", summary: "Restart broker 0 after the in-sync replicas recover." },
+  },
+  lookup_fact_frames: { component: "kafka" },
+  lookup_kb: { query: "lag" },
+  plan_diagnostics: { symptom: "ksre:symptom/broker-crashloop" },
+};
+
+test("tools/list serves the string api_version schemas and a bad version makes no HTTP call", { timeout: 20000 }, async () => {
+  assert.equal([...QUOTED_API_VERSION].length, 3);
+  const http = await import("node:http");
+  const hits = [];
+  const server = http.createServer((request, response) => {
+    const chunks = [];
+    request.on("data", (chunk) => chunks.push(chunk));
+    request.on("end", () => {
+      const text = Buffer.concat(chunks).toString("utf8");
+      hits.push({ url: request.url, body: text ? JSON.parse(text) : null });
+      response.statusCode = 500;
+      response.end("no");
+    });
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const address = server.address();
+  const work = mkdtempSync(path.join(tmpdir(), "verifier-mcp-api-version-"));
+  const child = spawn(process.execPath, [path.join(root, "scripts/verifier-mcp.mjs")], {
+    cwd: root,
+    env: {
+      PATH: process.env.PATH,
+      KAFKA_SRE_VERIFIER_URL: `http://127.0.0.1:${address.port}`,
+      KAFKA_SRE_VERIFIER_TIMEOUT_MS: "200",
+      KAFKA_SRE_SANDBOX_WORKDIR: work,
+    },
+    stdio: ["pipe", "pipe", "pipe"],
+  });
+  let stdout = "";
+  const pending = new Map();
+  child.stdout.setEncoding("utf8");
+  child.stdout.on("data", (chunk) => {
+    stdout += chunk;
+    let index;
+    while ((index = stdout.indexOf("\n")) >= 0) {
+      const line = stdout.slice(0, index);
+      stdout = stdout.slice(index + 1);
+      if (!line.trim()) continue;
+      const message = JSON.parse(line);
+      const waiter = pending.get(message.id);
+      if (!waiter) continue;
+      pending.delete(message.id);
+      waiter.resolve(message);
+    }
+  });
+  let next = 0;
+  function request(method, params) {
+    next += 1;
+    const id = next;
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error(`mcp ${method} timed out`)), 4000);
+      pending.set(id, {
+        resolve: (message) => { clearTimeout(timer); resolve(message); },
+        reject: (error) => { clearTimeout(timer); reject(error); },
+      });
+      child.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", id, method, params })}\n`);
+    });
+  }
+  try {
+    const listed = await request("tools/list", {});
+    assert.deepEqual(listed.result.tools.map((item) => item.name), [...VERIFIER_TOOLS]);
+    assert.equal(hits.length, 0);
+    const withMaxLength = new Set(["lookup_kb", "lookup_fact_frames"]);
+    for (const tool of listed.result.tools) {
+      const file = JSON.parse(readFileSync(path.join(root, "src/verifier-schemas", `${tool.name}.input.json`), "utf8"));
+      assert.deepEqual(tool.inputSchema, file, tool.name);
+      const prop = tool.inputSchema.properties.api_version;
+      assert.equal(prop.type, "string", tool.name);
+      assert.equal(prop.const, "1", tool.name);
+      assert.equal(Object.hasOwn(prop, "maxLength"), withMaxLength.has(tool.name), tool.name);
+      if (withMaxLength.has(tool.name)) assert.equal(prop.maxLength, 1, tool.name);
+    }
+    const rejected = [
+      ["version 2", "2"],
+      ["numeric 1", 1],
+      ["quoted three-character literal", QUOTED_API_VERSION],
+      ["space-padded 1", " 1 "],
+      ["null", null],
+    ];
+    for (const name of VERIFIER_TOOLS) {
+      for (const [label, apiVersion] of rejected) {
+        const before = hits.length;
+        const called = await request("tools/call", {
+          name,
+          arguments: { ...VERSION_BASES[name], api_version: apiVersion },
+        });
+        const body = called.result.structuredContent;
+        assert.equal(body.result.failure_mode, "malformed-reply", `${name} ${label}`);
+        // A schema miss on the proposal gate is the existing fail-closed repair.
+        // evaluate_risk is the only one of these calls that names that gate.
+        const verdict = name === "evaluate_risk" ? "repair" : "block";
+        assert.equal(body.result.verdict, verdict, `${name} ${label}`);
+        assert.equal(hits.length, before, `${name} ${label}`);
+      }
+    }
+    for (const name of VERIFIER_TOOLS) {
+      for (const [label, args] of [
+        ["string 1", { ...VERSION_BASES[name], api_version: "1" }],
+        ["missing version", { ...VERSION_BASES[name] }],
+      ]) {
+        const before = hits.length;
+        await request("tools/call", { name, arguments: args });
+        assert.equal(hits.length, before + 1, `${name} ${label}`);
+        assert.equal(hits.at(-1).body.api_version, "1", `${name} ${label}`);
+        assert.equal(Object.hasOwn(args, "api_version"), label === "string 1", `${name} ${label}`);
+      }
+    }
+  } finally {
+    child.kill();
+    await new Promise((resolve) => child.once("exit", resolve));
+    rmSync(work, { recursive: true, force: true });
     await new Promise((resolve) => server.close(resolve));
   }
 });

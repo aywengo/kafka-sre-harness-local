@@ -9,10 +9,10 @@
 // with records that are untrusted data.
 
 // Commit of kafka-sre-verifier-mcp that serves the two lookup tools,
-// evaluate_risk, and the ontology 0.4.0 outcomes: precondition-failed,
+// evaluate_risk, and the ontology 0.4.0 release: precondition-failed,
 // approval-required, the R4 and R5 workload redirects and the Kafka cluster
 // binding. docs/verifier.md names this same commit.
-export const VERIFIER_COMMIT = "9e03b0069d5fb3f791147c8a3d3d2d2713949e93";
+export const VERIFIER_COMMIT = "5177468262ff8310366be5f49df1222eab718d98";
 
 import { callWithClassifiedRetry, classifyFailure, classifyThrown, FAILURE_CLASS } from "./failure-classifier.mjs";
 import { ONTOLOGY_PIN, isOntologyLine } from "./ontology-pin.mjs";
