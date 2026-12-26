@@ -1,6 +1,8 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { causeKey, diffFindings, findingCause, findingKey, groupFindings, normalizeCause, resourceLabel, resourceNameFrom, resourceQualifier, causeFamily, groupFamilies } from "../src/findings.mjs";
+import { loadJson } from "../src/clusters.mjs";
+import { triage } from "../src/triage.mjs";
+import { causeKey, diffFindings, extractFindings, findingCause, findingKey, findingsLines, groupFindings, normalizeCause, resourceLabel, resourceNameFrom, resourceQualifier, causeFamily, groupFamilies, CLUSTER_UNREAD_LINE, INCOMPLETE_READ_LINE, NO_FINDINGS_LINE } from "../src/findings.mjs";
 
 // Shaped like real staging and dev findings.
 const lines = (connector, field, tasks = "task-0, task-1, task-2") => `KafkaConnector ${connector} Ready condition missing, connector state RUNNING, tasks not ready: ${tasks} FAILED: java.lang.IllegalStateException: Cannot perform union operation on two fields having different datatypes. Field name is '${field}' and datatypes are 'RECORD' and 'STRING'.`;
@@ -217,4 +219,474 @@ test("causes of a different kind are never one family, and an empty list is none
   assert.deepEqual(families.map((f) => [f.kind, f.groups.length, f.lines]), [["KafkaConnector", 2, 3], ["Pod", 1, 1]]);
   assert.deepEqual(groupFamilies([]), []);
   assert.deepEqual(groupFamilies(undefined), []);
+});
+
+function findingsSection(markdown) {
+  const lines = markdown.split("\n");
+  const start = lines.indexOf("## Findings");
+  const out = [];
+  for (let i = start + 1; i < lines.length; i += 1) {
+    if (lines[i].startsWith("## ")) break;
+    if (lines[i].startsWith("- ")) out.push(lines[i].slice(2));
+  }
+  return out;
+}
+
+const READ_CONFIG = {
+  environments: [{ name: "demo", kubeContext: "kind-strimzi", namespace: "kafka", kafka: "demo" }],
+};
+
+const HEALTHY_KAFKA = {
+  items: [{ metadata: { name: "demo" }, status: { kafkaVersion: "4.0.0", conditions: [{ type: "Ready", status: "True" }] } }],
+};
+
+const NOT_READY_PODS = {
+  items: [{
+    metadata: { name: "demo-broker-0" },
+    status: { phase: "Pending", containerStatuses: [{ name: "kafka", ready: false, restartCount: 0, state: { waiting: { reason: "ImagePullBackOff" } } }] },
+  }],
+};
+
+function killed(signal) {
+  return Object.assign(new Error("Command failed: kubectl get kafka -o json\n"), { signal, killed: signal === "" });
+}
+
+function resourceOf(args) {
+  return args[args.indexOf("get") + 1];
+}
+
+test("a failed cluster read is not reported as a healthy cluster", async () => {
+  const quiet = await triage(
+    { cluster: "demo", text: "morning check", playbook: "strimzi-health" },
+    {
+      config: READ_CONFIG,
+      noLlm: true,
+      execImpl: async (_bin, args) => {
+        if (resourceOf(args) === "kafka") throw killed("SIGTERM");
+        return { stdout: JSON.stringify({ items: [] }) };
+      },
+    },
+  );
+  assert.deepEqual(quiet.reads, { succeeded: 2, failed: 1 });
+  assert.deepEqual(findingsSection(quiet.markdown), [INCOMPLETE_READ_LINE]);
+  assert.equal(quiet.markdown.includes(NO_FINDINGS_LINE), false);
+  assert.match(quiet.gaps.join("\n"), /kubectl get kafka -o json failed: the read was killed by SIGTERM \[NEEDS_HUMAN\]/);
+  assert.deepEqual(extractFindings(quiet.markdown), []);
+
+  const partial = await triage(
+    { cluster: "demo", text: "broker not ready", playbook: "pod-not-ready" },
+    {
+      config: READ_CONFIG,
+      noLlm: true,
+      execImpl: async (_bin, args) => {
+        const resource = resourceOf(args);
+        if (resource === "events") throw killed("");
+        if (resource === "pods") return { stdout: JSON.stringify(NOT_READY_PODS) };
+        return { stdout: JSON.stringify(HEALTHY_KAFKA) };
+      },
+    },
+  );
+  assert.equal(partial.reads.failed, 1);
+  assert.equal(partial.reads.succeeded, 2);
+  const partialLines = findingsSection(partial.markdown);
+  assert.equal(partialLines.at(-1), INCOMPLETE_READ_LINE);
+  assert.match(partialLines[0], /ImagePullBackOff/);
+  assert.match(partial.gaps.join("\n"), /the read was killed \[TEMPORARY\]/);
+  assert.deepEqual(extractFindings(partial.markdown), partialLines.slice(0, -1));
+
+  const refused = new Error("The connection to the server 127.0.0.1:6443 was refused - did you specify the right host or port?");
+  const none = await triage(
+    { cluster: "demo", text: "api down", playbook: "strimzi-health" },
+    { config: READ_CONFIG, noLlm: true, execImpl: async () => { throw refused; } },
+  );
+  assert.deepEqual(none.reads, { succeeded: 0, failed: 3 });
+  assert.equal(none.clusterRead, "unread");
+  assert.deepEqual(findingsSection(none.markdown), [CLUSTER_UNREAD_LINE]);
+  assert.equal(none.markdown.includes(NO_FINDINGS_LINE), false);
+  assert.deepEqual(extractFindings(none.markdown), []);
+
+  const unreachable = await triage(
+    { source: "schedule", cluster: "prod", text: "check", playbook: "strimzi-health" },
+    {
+      config: await loadJson(new URL("../config/clusters.example.json", import.meta.url)),
+      noLlm: true,
+      execImpl: async () => { throw new Error("Error 403 (Forbidden)"); },
+      connectExecImpl: async () => ({ stdout: "", stderr: "" }),
+    },
+  );
+  assert.equal(unreachable.clusterRead, "unread");
+  assert.deepEqual(unreachable.reads, { succeeded: 0, failed: 1 });
+  assert.deepEqual(findingsSection(unreachable.markdown), [CLUSTER_UNREAD_LINE]);
+
+  const healthy = await triage(
+    { cluster: "demo", text: "morning check", playbook: "strimzi-health" },
+    {
+      config: READ_CONFIG,
+      noLlm: true,
+      execImpl: async (_bin, args) => {
+        if (resourceOf(args) === "kafka") return { stdout: JSON.stringify(HEALTHY_KAFKA) };
+        return { stdout: JSON.stringify({ items: [] }) };
+      },
+    },
+  );
+  assert.deepEqual(healthy.reads, { succeeded: 3, failed: 0 });
+  assert.deepEqual(findingsSection(healthy.markdown), [NO_FINDINGS_LINE]);
+  assert.equal(healthy.markdown.includes(CLUSTER_UNREAD_LINE), false);
+  assert.equal(healthy.markdown.includes(INCOMPLETE_READ_LINE), false);
+  assert.deepEqual(findingsLines({ findings: [], reads: { succeeded: 3, failed: 0 } }), [NO_FINDINGS_LINE]);
+});
+
+test("a disk finding stays beside three failed cluster reads, and a failed disk check is not healthy", () => {
+  const low = "Disk demo-broker-0 (data-0) 12.0% free, 96.0 of 800.0 GiB, below the 20% minimum";
+  const lines = findingsLines({
+    findings: [low],
+    reads: { succeeded: 0, failed: 3 },
+    diskReads: { succeeded: 1, failed: 0 },
+  });
+  assert.equal(lines[0], low);
+  assert.equal(lines.at(-1), INCOMPLETE_READ_LINE);
+  const markdown = ["## Findings", "", ...lines.map((line) => `- ${line}`), ""].join("\n");
+  assert.deepEqual(extractFindings(markdown), [low]);
+  assert.deepEqual(findingsLines({
+    findings: [],
+    reads: { succeeded: 0, failed: 0 },
+    diskReads: { succeeded: 0, failed: 1 },
+  }), [CLUSTER_UNREAD_LINE]);
+  assert.deepEqual(extractFindings(["## Findings", "", `- ${CLUSTER_UNREAD_LINE}`, ""].join("\n")), []);
+  const forecast = "Disk demo-broker-0 (data-0) 40.0% free, projected below the 20% minimum in 3 days";
+  assert.deepEqual(findingsLines({
+    findings: [forecast],
+    reads: { succeeded: 0, failed: 3 },
+    diskReads: { succeeded: 1, failed: 0 },
+    clusterRead: "unread",
+  }), [forecast, INCOMPLETE_READ_LINE]);
+  assert.deepEqual(findingsLines({
+    findings: [],
+    reads: { succeeded: 3, failed: 0 },
+    diskReads: { succeeded: 0, failed: 1 },
+  }), [INCOMPLETE_READ_LINE]);
+  assert.deepEqual(findingsLines({
+    findings: [],
+    reads: { succeeded: 0, failed: 0, partial: 2 },
+    coverage: { requested: 2, usable: 0 },
+    clusterRead: "live",
+  }), [INCOMPLETE_READ_LINE]);
+  assert.deepEqual(findingsLines({
+    findings: [low],
+    reads: { succeeded: 3, failed: 0 },
+    diskReads: { succeeded: 0, failed: 0, partial: 1 },
+  }), [low, INCOMPLETE_READ_LINE]);
+  assert.deepEqual(findingsLines({
+    findings: [],
+    reads: { succeeded: 0, failed: 3 },
+    diskReads: { succeeded: 1, failed: 0 },
+    coverage: { requested: 3, usable: 0 },
+    clusterRead: "unread",
+  }), [INCOMPLETE_READ_LINE]);
+});
+
+test("an unread or unusable collector is not reported as a healthy cluster", async () => {
+  const connectors = await triage(
+    { cluster: "demo", text: "connectors", playbook: "strimzi-health", check: "connectors" },
+    { config: READ_CONFIG, noLlm: true, execImpl: async () => { throw new Error("kubectl must not be called"); } },
+  );
+  assert.equal(connectors.clusterRead, "unread");
+  assert.deepEqual(connectors.reads, { succeeded: 0, failed: 0 });
+  assert.deepEqual(connectors.coverage, { requested: 1, usable: 0 });
+  assert.deepEqual(findingsSection(connectors.markdown), [CLUSTER_UNREAD_LINE]);
+  assert.equal(connectors.markdown.includes(NO_FINDINGS_LINE), false);
+
+  const emptyKafka = await triage(
+    { cluster: "demo", text: "morning check", playbook: "strimzi-health" },
+    {
+      config: READ_CONFIG,
+      noLlm: true,
+      execImpl: async () => ({ stdout: JSON.stringify({ items: [] }) }),
+    },
+  );
+  assert.equal(emptyKafka.clusterRead, "live");
+  assert.deepEqual(emptyKafka.reads, { succeeded: 2, failed: 0 });
+  assert.deepEqual(emptyKafka.coverage, { requested: 3, usable: 2 });
+  assert.deepEqual(findingsSection(emptyKafka.markdown), [INCOMPLETE_READ_LINE]);
+
+  const malformed = await triage(
+    { cluster: "demo", text: "morning check", playbook: "strimzi-health" },
+    {
+      config: READ_CONFIG,
+      noLlm: true,
+      execImpl: async () => ({ stdout: JSON.stringify({ items: "no" }) }),
+    },
+  );
+  assert.equal(malformed.clusterRead, "unread");
+  assert.equal(malformed.reads.succeeded, 0);
+  assert.equal(malformed.reads.failed, 0);
+  assert.deepEqual(malformed.coverage, { requested: 3, usable: 0 });
+  assert.deepEqual(findingsSection(malformed.markdown), [CLUSTER_UNREAD_LINE]);
+
+  const blank = Object.assign(new Error(""), { stderr: "the apiserver said no", killed: true, signal: "SIGKILL" });
+  const fromStderr = await triage(
+    { cluster: "demo", text: "morning check", playbook: "strimzi-health" },
+    {
+      config: READ_CONFIG,
+      noLlm: true,
+      execImpl: async (_bin, args) => {
+        if (resourceOf(args) === "kafka") throw blank;
+        return { stdout: JSON.stringify({ items: [] }) };
+      },
+    },
+  );
+  assert.match(fromStderr.gaps.join("\n"), /the apiserver said no/);
+  assert.equal(fromStderr.gaps.join("\n").includes("the read was killed"), false);
+
+  const multiline = Object.assign(new Error("Command failed: kubectl get kafka -o json\nthe apiserver said no"), { killed: true, signal: "SIGTERM" });
+  const kept = await triage(
+    { cluster: "demo", text: "morning check", playbook: "strimzi-health" },
+    {
+      config: READ_CONFIG,
+      noLlm: true,
+      execImpl: async (_bin, args) => {
+        if (resourceOf(args) === "kafka") throw multiline;
+        return { stdout: JSON.stringify({ items: [] }) };
+      },
+    },
+  );
+  assert.match(kept.gaps.join("\n"), /the apiserver said no/);
+  assert.equal(kept.gaps.join("\n").includes("the read was killed by SIGTERM"), false);
+});
+
+test("a paginated list is incomplete coverage, and a finding on that page is kept", async () => {
+  const empty = await triage(
+    { cluster: "demo", text: "pods", playbook: "strimzi-health", check: "pods" },
+    {
+      config: READ_CONFIG,
+      noLlm: true,
+      execImpl: async () => ({ stdout: JSON.stringify({ items: [], metadata: { continue: "page-2" } }) }),
+    },
+  );
+  assert.deepEqual(empty.coverage, { requested: 2, usable: 0 });
+  assert.equal(empty.reads.succeeded, 0);
+  assert.equal(empty.reads.failed, 0);
+  assert.equal(empty.reads.partial, 2);
+  assert.equal(empty.clusterRead, "live");
+  assert.deepEqual(findingsSection(empty.markdown), [INCOMPLETE_READ_LINE]);
+  assert.equal(empty.markdown.includes(NO_FINDINGS_LINE), false);
+  assert.equal(empty.markdown.includes("page-2"), false);
+  assert.match(empty.gaps.join("\n"), /pagination-continue/);
+
+  const page = await triage(
+    { cluster: "demo", text: "broker not ready", playbook: "pod-not-ready", check: "pods" },
+    {
+      config: READ_CONFIG,
+      noLlm: true,
+      execImpl: async (_bin, args) => {
+        if (resourceOf(args) === "pods") {
+          return { stdout: JSON.stringify({ ...NOT_READY_PODS, metadata: { continue: "page-2" } }) };
+        }
+        return { stdout: JSON.stringify({ items: [] }) };
+      },
+    },
+  );
+  assert.equal(page.reads.succeeded, 1);
+  assert.equal(page.reads.failed, 0);
+  assert.equal(page.reads.partial, 1);
+  assert.deepEqual(page.coverage, { requested: 2, usable: 1 });
+  const pageLines = findingsSection(page.markdown);
+  assert.match(pageLines[0], /ImagePullBackOff/);
+  assert.equal(pageLines.at(-1), INCOMPLETE_READ_LINE);
+  assert.equal(page.markdown.includes(NO_FINDINGS_LINE), false);
+  assert.equal(page.markdown.includes("page-2"), false);
+  assert.deepEqual(extractFindings(page.markdown), pageLines.slice(0, -1));
+});
+
+test("a non-truncated list with a missing status field is partial coverage, and a finding on it is kept", async () => {
+  const missingPhase = await triage(
+    { cluster: "demo", text: "pods", playbook: "strimzi-health", check: "pods" },
+    {
+      config: READ_CONFIG,
+      noLlm: true,
+      execImpl: async (_bin, args) => {
+        if (resourceOf(args) === "pods") {
+          return {
+            stdout: JSON.stringify({
+              items: [{
+                metadata: { name: "demo-broker-0" },
+                status: { containerStatuses: [{ name: "kafka", ready: true, restartCount: 0 }] },
+              }],
+            }),
+          };
+        }
+        return { stdout: JSON.stringify({ items: [] }) };
+      },
+    },
+  );
+  assert.equal(missingPhase.reads.succeeded, 1);
+  assert.equal(missingPhase.reads.failed, 0);
+  assert.equal(missingPhase.reads.partial, 1);
+  assert.deepEqual(missingPhase.coverage, { requested: 2, usable: 1 });
+  assert.deepEqual(findingsSection(missingPhase.markdown), [INCOMPLETE_READ_LINE]);
+  assert.equal(missingPhase.markdown.includes(NO_FINDINGS_LINE), false);
+  assert.equal(missingPhase.markdown.includes(CLUSTER_UNREAD_LINE), false);
+  assert.match(missingPhase.gaps.join("\n"), /missing-status-field/);
+  assert.match(missingPhase.gaps.join("\n"), /status\.phase/);
+
+  const broken = await triage(
+    { cluster: "demo", text: "broker not ready", playbook: "pod-not-ready", check: "pods" },
+    {
+      config: READ_CONFIG,
+      noLlm: true,
+      execImpl: async (_bin, args) => {
+        if (resourceOf(args) === "pods") {
+          return {
+            stdout: JSON.stringify({
+              items: [{
+                metadata: { name: "demo-broker-0" },
+                status: {
+                  containerStatuses: [{
+                    name: "kafka",
+                    ready: false,
+                    restartCount: 4,
+                    state: { waiting: { reason: "CrashLoopBackOff" } },
+                  }],
+                },
+              }],
+            }),
+          };
+        }
+        return { stdout: JSON.stringify({ items: [] }) };
+      },
+    },
+  );
+  assert.equal(broken.reads.succeeded, 1);
+  assert.equal(broken.reads.failed, 0);
+  assert.equal(broken.reads.partial, 1);
+  assert.deepEqual(broken.coverage, { requested: 2, usable: 1 });
+  const brokenLines = findingsSection(broken.markdown);
+  assert.match(brokenLines[0], /CrashLoopBackOff/);
+  assert.equal(brokenLines.at(-1), INCOMPLETE_READ_LINE);
+  assert.equal(broken.markdown.includes(NO_FINDINGS_LINE), false);
+  assert.deepEqual(extractFindings(broken.markdown), brokenLines.slice(0, -1));
+});
+
+test("a registry fetch that throws is unread on its own and incomplete beside a health read", async () => {
+  const registryConfig = {
+    environments: [{
+      name: "demo",
+      kubeContext: "kind-strimzi",
+      namespace: "kafka",
+      kafka: "demo",
+      schemaRegistryUrl: "http://registry.test",
+    }],
+  };
+  const fetchImpl = async () => {
+    throw new Error("boom");
+  };
+  const registryOnly = await triage(
+    { cluster: "demo", text: "registry", playbook: "schema-registry", check: "registry" },
+    { config: registryConfig, noLlm: true, fetchImpl, retryCap: 0 },
+  );
+  assert.equal(registryOnly.collectors.length, 0);
+  assert.equal(registryOnly.clusterRead, "unread");
+  assert.deepEqual(registryOnly.registryReads, { succeeded: 0, failed: 1 });
+  assert.deepEqual(findingsSection(registryOnly.markdown), [CLUSTER_UNREAD_LINE]);
+  assert.equal(registryOnly.markdown.includes(NO_FINDINGS_LINE), false);
+
+  const health = await triage(
+    { cluster: "demo", text: "morning check", playbook: "strimzi-health", check: "health" },
+    {
+      config: registryConfig,
+      noLlm: true,
+      fetchImpl,
+      retryCap: 0,
+      execImpl: async (_bin, args) => {
+        if (resourceOf(args) === "kafka") return { stdout: JSON.stringify(HEALTHY_KAFKA) };
+        return { stdout: JSON.stringify({ items: [] }) };
+      },
+    },
+  );
+  assert.deepEqual(health.reads, { succeeded: 3, failed: 0 });
+  assert.deepEqual(health.registryReads, { succeeded: 0, failed: 1 });
+  assert.deepEqual(findingsSection(health.markdown), [INCOMPLETE_READ_LINE]);
+  assert.equal(health.markdown.includes(NO_FINDINGS_LINE), false);
+  assert.equal(health.markdown.includes(CLUSTER_UNREAD_LINE), false);
+  const unchecked = health.markdown.split("## Not checked")[1] ?? "";
+  assert.match(unchecked, /Schema Registry http:\/\/registry\.test was not reached/);
+  assert.equal(health.observed.some((line) => /was not reached/.test(line)), false);
+});
+
+test("an HTTP 503 or a malformed subject list is a failed registry read, and an empty list is not", async () => {
+  const registryConfig = {
+    environments: [{
+      name: "demo",
+      kubeContext: "kind-strimzi",
+      namespace: "kafka",
+      kafka: "demo",
+      schemaRegistryUrl: "http://registry.test",
+    }],
+  };
+  const read = (fetchImpl, health) => triage(
+    health
+      ? { cluster: "demo", text: "morning check", playbook: "strimzi-health", check: "health" }
+      : { cluster: "demo", text: "registry", playbook: "schema-registry", check: "registry" },
+    {
+      config: registryConfig,
+      noLlm: true,
+      fetchImpl,
+      retryCap: 0,
+      execImpl: async (_bin, args) => {
+        if (resourceOf(args) === "kafka") return { stdout: JSON.stringify(HEALTHY_KAFKA) };
+        return { stdout: JSON.stringify({ items: [] }) };
+      },
+    },
+  );
+  const http503 = async () => ({ ok: false, status: 503 });
+  const notAList = async () => ({ ok: true, status: 200, json: async () => ({ subjects: "orders-value" }) });
+  const notJson = async () => ({
+    ok: true,
+    status: 200,
+    json: async () => { throw new SyntaxError("Unexpected token"); },
+  });
+  const emptyList = async () => ({ ok: true, status: 200, json: async () => [] });
+  const httpLine = "Schema Registry http://registry.test returned HTTP 503 for /subjects.";
+  const listLine = "Schema Registry http://registry.test is reachable, response was not a subject list.";
+
+  const assertFailed = (report, line, health) => {
+    assert.equal(report.observed.includes(line), false);
+    const unchecked = report.markdown.split("## Not checked")[1] ?? "";
+    assert.equal(unchecked.includes(line), true, report.markdown);
+    assert.deepEqual(report.registryReads, { succeeded: 0, failed: 1 });
+    assert.equal(report.markdown.includes(NO_FINDINGS_LINE), false);
+    if (health) {
+      assert.deepEqual(report.reads, { succeeded: 3, failed: 0 });
+      assert.equal(report.clusterRead, "live");
+      assert.deepEqual(findingsSection(report.markdown), [INCOMPLETE_READ_LINE]);
+      assert.equal(report.markdown.includes(CLUSTER_UNREAD_LINE), false);
+    } else {
+      assert.equal(report.collectors.length, 0);
+      assert.equal(report.clusterRead, "unread");
+      assert.deepEqual(findingsSection(report.markdown), [CLUSTER_UNREAD_LINE]);
+    }
+  };
+
+  assertFailed(await read(http503, false), httpLine, false);
+  assertFailed(await read(http503, true), httpLine, true);
+  assertFailed(await read(notAList, false), listLine, false);
+  assertFailed(await read(notAList, true), listLine, true);
+  assertFailed(await read(notJson, false), listLine, false);
+  assertFailed(await read(notJson, true), listLine, true);
+
+  const empty = await read(emptyList, false);
+  assert.deepEqual(empty.registryReads, { succeeded: 1, failed: 0 });
+  assert.equal(empty.clusterRead, "live");
+  assert.equal(empty.observed.some((line) => /0 subjects/.test(line)), true);
+  assert.deepEqual(findingsSection(empty.markdown), [NO_FINDINGS_LINE]);
+  assert.equal(empty.markdown.includes(CLUSTER_UNREAD_LINE), false);
+  assert.equal(empty.markdown.includes(INCOMPLETE_READ_LINE), false);
+
+  const emptyHealth = await read(emptyList, true);
+  assert.deepEqual(emptyHealth.reads, { succeeded: 3, failed: 0 });
+  assert.deepEqual(emptyHealth.registryReads, { succeeded: 1, failed: 0 });
+  assert.equal(emptyHealth.observed.some((line) => /0 subjects/.test(line)), true);
+  assert.deepEqual(findingsSection(emptyHealth.markdown), [NO_FINDINGS_LINE]);
+  assert.equal(emptyHealth.markdown.includes(CLUSTER_UNREAD_LINE), false);
+  assert.equal(emptyHealth.markdown.includes(INCOMPLETE_READ_LINE), false);
 });

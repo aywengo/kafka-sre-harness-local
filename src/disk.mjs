@@ -257,16 +257,25 @@ export function fitGrowth(availablePoints, capacityPoints, { minFreePercent }) {
 // its growth reaches the minimum within the horizon. Brokers with too little
 // history are returned in `short` (a new broker has none); a fit that does not
 // describe the data is silently left without a forecast, since it is usually a
-// flat volume whose tiny drift is noise.
+// flat volume whose tiny drift is noise. `covered` is the brokers this call
+// could decide, including a fit that does not project. A broker with no row,
+// or with only a short history, is not covered.
 export function attachForecasts(rows, availableHistory, capacityHistory, { minFreePercent, horizonHours }) {
   const short = [];
+  const covered = [];
   for (const row of rows) {
     const fit = fitGrowth(availableHistory.get(row.pvc) ?? [], capacityHistory.get(row.pvc) ?? [], { minFreePercent });
     if (!fit.ok && fit.reason === "history") short.push(row.pod);
+    else covered.push(row.pod);
     row.forecast = fit.ok ? fit : null;
     row.projected = Boolean(fit.ok && !row.low && fit.bytesPerHour > 0 && fit.hoursToMinimum <= horizonHours);
   }
-  return { rows, short: [...new Set(short)] };
+  const missing = new Set(short);
+  return {
+    rows,
+    short: [...missing],
+    covered: [...new Set(covered)].filter((pod) => !missing.has(pod)),
+  };
 }
 
 // One row per broker data volume with a reading, and the brokers with none.
@@ -529,7 +538,7 @@ async function proposalFacts(environment, rows, brokers, execImpl) {
 export async function collectDisk(environment, options = {}) {
   const { execImpl = execFileAsync, fetchImpl = globalThis.fetch, token = tokenProvider({ exec: execImpl }), now = new Date() } = options;
   const minFreePercent = environment.diskFreeMinPercent ?? DEFAULT_MIN_FREE_PERCENT;
-  const none = (gap, failures = []) => ({ lines: [], gaps: [gap], proposals: [], rows: [], minFreePercent, failures });
+  const none = (gap, failures = [], reads = { succeeded: 0, failed: 1 }) => ({ lines: [], gaps: [gap], proposals: [], rows: [], minFreePercent, failures, reads, forecastReads: { succeeded: 0, failed: 0, brokers: [] } });
   const contractFailures = (gap, error) => {
     const failure = error?.failure ?? classifyThrown(error);
     return failure?.class === FAILURE_CLASS.CONTRACT_VIOLATION
@@ -540,7 +549,7 @@ export async function collectDisk(environment, options = {}) {
   const failures = [];
 
   const target = monitoringTarget(environment);
-  if (!target.ok) return none(`Broker disk space was not checked: ${target.reason}`);
+  if (!target.ok) return none(`Broker disk space was not checked: ${target.reason}`, [], { succeeded: 0, failed: 0 });
 
   let brokers;
   try {
@@ -565,6 +574,13 @@ export async function collectDisk(environment, options = {}) {
   const { rows, unmeasured } = evaluateDisk({ brokers, available, capacity, minFreePercent });
   const gaps = [];
   const horizonHours = environment.diskForecastHours ?? DEFAULT_FORECAST_HOURS;
+  let forecastFailed = false;
+  // Enough history to decide the forecast, including a line that does not
+  // project. Too few samples is not that decision. `forecastBrokers` names
+  // only the brokers this call could decide, so one broker's history does
+  // not stand for a broker that was absent.
+  let forecastReady = false;
+  let forecastBrokers = [];
   if (rows.length === 0) {
     gaps.push(`Broker disk space was not checked: Cloud Monitoring has no volume readings for ${environment.namespace} in the last ${WINDOW_MINUTES} minutes.`);
   } else if (unmeasured.length) {
@@ -577,11 +593,15 @@ export async function collectDisk(environment, options = {}) {
       const bearer = await token();
       const history = (metric) => fetchHistory({ ...target, namespace: environment.namespace, metric, token: bearer, fetchImpl, now, retryCap: options.retryCap, delay: options.delay });
       const [availableHistory, capacityHistory] = await Promise.all([history("kubelet_volume_stats_available_bytes"), history("kubelet_volume_stats_capacity_bytes")]);
-      const { short } = attachForecasts(rows, availableHistory, capacityHistory, { minFreePercent, horizonHours });
+      const { short, covered } = attachForecasts(rows, availableHistory, capacityHistory, { minFreePercent, horizonHours });
+      forecastBrokers = covered;
       if (short.length) {
         gaps.push(`No disk growth forecast for ${short.join(", ")}: a forecast needs about ${MIN_SPAN_HOURS} hours of history, and a broker added more recently has less.`);
+      } else {
+        forecastReady = true;
       }
     } catch (error) {
+      forecastFailed = true;
       const gap = `Disk growth was not forecast: ${String(error?.message ?? error).split("\n")[0].slice(0, 200)}`;
       gaps.push(gap);
       // The reading above still stands. A contract break in the history is kept
@@ -591,6 +611,10 @@ export async function collectDisk(environment, options = {}) {
   }
 
   const facts = rows.some((row) => row.low || row.projected) ? await proposalFacts(environment, rows, brokers, execImpl) : {};
+  // Rows that came back stay. Unmeasured brokers or a failed forecast are not
+  // a complete success, and they are not a failed read of the rows we have.
+  // Short history is neither: the free space was read, and the forecast was not.
+  const partial = rows.length > 0 && (unmeasured.length > 0 || forecastFailed);
   return {
     lines: rows.map((row) => diskLine(row, minFreePercent)),
     gaps,
@@ -599,5 +623,11 @@ export async function collectDisk(environment, options = {}) {
     minFreePercent,
     horizonHours,
     failures,
+    reads: rows.length === 0
+      ? { succeeded: 0, failed: 1 }
+      : partial
+        ? { succeeded: 0, failed: 0, partial: 1 }
+        : { succeeded: 1, failed: 0 },
+    forecastReads: { succeeded: forecastReady ? 1 : 0, failed: forecastFailed ? 1 : 0, brokers: forecastBrokers },
   };
 }

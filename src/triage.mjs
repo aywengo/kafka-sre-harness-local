@@ -68,6 +68,55 @@ export function readTriageJoin(options = {}) {
   };
 }
 
+// A disk check reports its own outcome. No disk check counts as nothing.
+// Monitoring that is not configured is not a failure of a wider health check.
+// It is a failure when disk is the only thing the check asked for, because
+// otherwise that check would read as healthy.
+function diskReadCounts(disk, onlyDisk) {
+  if (!disk) return { succeeded: 0, failed: 0 };
+  const reads = disk.reads ?? { succeeded: 0, failed: 0 };
+  const succeeded = Number(reads.succeeded) || 0;
+  const failed = Number(reads.failed) || 0;
+  const partial = Number(reads.partial) || 0;
+  // Monitoring that was not configured is still a failure of a disk-only
+  // check. A partial reading is not: the rows that came back stay, and the
+  // check is incomplete rather than unread.
+  if (onlyDisk && succeeded === 0 && failed === 0 && partial === 0) return { succeeded: 0, failed: 1 };
+  const counts = { succeeded, failed };
+  if (partial > 0) counts.partial = partial;
+  return counts;
+}
+
+const MEASURED_PARTS = ["kafka", "pods", "events", "connect", "disk", "registry"];
+
+// Parts this report measured. A disk read that failed, or that came back with
+// only some brokers, is left out: lines it did return are not evidence that a
+// volume it missed has recovered.
+export function measuredParts(report) {
+  const ids = Array.isArray(report?.collectors) ? report.collectors : [];
+  const disk = report?.diskReads ?? {};
+  const diskUnusable = (Number(disk.failed) || 0) > 0 || (Number(disk.partial) || 0) > 0;
+  const parts = [];
+  for (const part of MEASURED_PARTS) {
+    if (!ids.includes(collectorId(part))) continue;
+    if (part === "disk" && diskUnusable) continue;
+    parts.push(part);
+  }
+  // Current free space and the growth forecast are separate. Two history
+  // samples still measure the volume, and they do not measure the forecast.
+  // Coverage is per broker. A forecast for one broker does not close a
+  // warning for a broker this reading did not forecast.
+  const covered = report?.forecastReads?.brokers;
+  if (Array.isArray(covered) && ids.includes(collectorId("disk"))) {
+    for (const pod of covered) {
+      if (typeof pod !== "string" || !/^[A-Za-z0-9._-]{1,200}$/.test(pod)) continue;
+      const name = `forecast:${pod}`;
+      if (!parts.includes(name)) parts.push(name);
+    }
+  }
+  return parts;
+}
+
 export async function triage(incident, options) {
   // options.correlationId and options.incidentId (or --correlation-id and
   // --incident-id) are accepted by readTriageJoin. The report text does not
@@ -118,14 +167,14 @@ export async function triage(incident, options) {
   const clusterFacts = incident.observed
     ? collectObserved(incident.observed)
     : unreachable
-      ? { source: "unread", lines: [], errors: [`${cluster.name} is unreachable: ${reach.reason}`], failures: reach.failure ? [reach.failure] : [] }
+      ? { source: "unread", lines: [], errors: [`${cluster.name} is unreachable: ${reach.reason}`], failures: reach.failure ? [reach.failure] : [], reads: { succeeded: 0, failed: 1 } }
       : needsCluster
         ? await collectCluster(scoped, options.execImpl, parts, {
           retryCap: options.retryCap,
           delay: options.failureDelay,
           cleanList: options.outgoing?.list,
         })
-        : { source: "skipped", lines: [], errors: [], failures: [] };
+        : { source: "skipped", lines: [], errors: [], failures: [], reads: { succeeded: 0, failed: 0 } };
   if (reach.connected && reach.reachable) {
     clusterFacts.lines.unshift(`${cluster.name} did not answer, so its connect command ran before this read.`);
   }
@@ -143,8 +192,16 @@ export async function triage(incident, options) {
     ? null
     : await collectDisk(cluster, { execImpl: options.execImpl, fetchImpl: options.diskFetchImpl, token: options.diskToken, now: options.now, retryCap: options.retryCap, delay: options.failureDelay });
 
-  const observed = [...clusterFacts.lines, ...(disk?.lines ?? []), ...registry.lines];
-  const gaps = [...clusterFacts.errors, ...(disk?.gaps ?? [])];
+  // A registry read that did not return a subject list is a failed read. That
+  // is a fetch that threw, an HTTP error such as 503, or a body that is not a
+  // subject list. The line belongs under Not checked. A valid list, including
+  // an empty one, stays a successful read. A URL that was never called is not
+  // counted.
+  const registryFailures = registry.failures?.length ?? 0;
+  const registryFailed = probesRegistry && registryFailures > 0;
+  const registryOk = probesRegistry && registry.checked === true && registryFailures === 0;
+  const observed = [...clusterFacts.lines, ...(disk?.lines ?? []), ...(registryFailed ? [] : registry.lines)];
+  const gaps = [...clusterFacts.errors, ...(disk?.gaps ?? []), ...(registryFailed ? registry.lines : [])];
   const failures = [
     ...(clusterFacts.failures ?? []),
     ...(registry.failures ?? []),
@@ -185,7 +242,7 @@ export async function triage(incident, options) {
   const collectors = [];
   if (!incident.observed && Array.isArray(clusterFacts.succeeded)) collectors.push(...clusterFacts.succeeded);
   if (disk && disk.lines.length > 0) collectors.push(collectorId("disk"));
-  if (registry.checked) collectors.push(collectorId("registry"));
+  if (registryOk) collectors.push(collectorId("registry"));
 
   // Only with --cite: ask the loopback verifier what it can cite. It works with
   // --no-llm too. Whatever it could not read goes under Not checked. The reads
@@ -247,6 +304,18 @@ export async function triage(incident, options) {
     check,
     observed,
     findings,
+    reads: clusterFacts.reads ?? { succeeded: 0, failed: 0 },
+    // Collectors this check asked for, and how many returned a usable payload.
+    // A skipped cluster and a fixture have none. Disk stays in diskReads.
+    coverage: clusterFacts.coverage ?? { requested: 0, usable: 0 },
+    // Disk is not one of the kubectl reads. A health check on a cluster with
+    // no monitoring leaves this at zero, so that cluster still reads as it did.
+    // A disk check that was asked for and produced nothing is a failed read of
+    // its own, including when monitoring is not configured and disk is all
+    // that was asked.
+    diskReads: diskReadCounts(disk, Boolean(parts && parts.size === 1 && parts.has("disk"))),
+    forecastReads: disk?.forecastReads ?? { succeeded: 0, failed: 0 },
+    registryReads: { succeeded: registryOk ? 1 : 0, failed: registryFailed ? 1 : 0 },
     proposals: disk?.proposals ?? [],
     gaps,
     collectors,

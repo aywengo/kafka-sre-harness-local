@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { loadJson } from "../src/clusters.mjs";
+import { CLUSTER_UNREAD_LINE, extractFindings, INCOMPLETE_READ_LINE, NO_FINDINGS_LINE } from "../src/findings.mjs";
 import { triage } from "../src/triage.mjs";
 
 test("the sample lag incident stays offline and does not invent a lag number", async () => {
@@ -243,6 +244,55 @@ test("when disk space cannot be read the health check still runs, and says so un
   assert.match(report.gaps.at(-1), /^Broker disk space was not checked: Cloud Monitoring returned HTTP 403: denied$/);
   assert.match(report.markdown, /## Not checked[\s\S]*Broker disk space was not checked/);
 });
+
+test("a low disk finding stays when the three cluster reads fail, and a failed disk check is not healthy", async () => {
+  const base = clusterAndDisk({ frees: [12, 40, 80] });
+  const refused = new Error("The connection to the server 127.0.0.1:6443 was refused");
+  const mixed = await triage(HEALTH, {
+    config: GKE,
+    noLlm: true,
+    ...base,
+    execImpl: async (command, args) => {
+      const resource = args[args.indexOf("get") + 1];
+      const label = args.find((arg) => String(arg).includes("strimzi.io/")) ?? "";
+      if ((resource === "kafka" || resource === "pods" || resource === "events") && !String(label).includes("broker-role")) throw refused;
+      return base.execImpl(command, args);
+    },
+  });
+  assert.deepEqual(mixed.reads, { succeeded: 0, failed: 3 });
+  assert.deepEqual(mixed.diskReads, { succeeded: 1, failed: 0 });
+  assert.equal(mixed.findings.some((line) => /^Disk .*below the 20% minimum$/.test(line)), true);
+  assert.match(mixed.markdown, /## Findings[\s\S]*Disk kraft-cluster-stg-kraft-broker-0 \(data-0\) 12\.0% free/);
+  assert.match(mixed.markdown, new RegExp(INCOMPLETE_READ_LINE.replace(/[.]/g, "\\.")));
+  assert.equal(mixed.markdown.includes(CLUSTER_UNREAD_LINE), false);
+  assert.equal(mixed.markdown.includes(NO_FINDINGS_LINE), false);
+  const kept = extractFindings(mixed.markdown);
+  assert.equal(kept.some((line) => /below the 20% minimum$/.test(line)), true);
+  assert.equal(kept.includes(INCOMPLETE_READ_LINE), false);
+
+  const denied = await triage(
+    { ...HEALTH, check: "disk", text: "disk" },
+    { config: GKE, noLlm: true, ...clusterAndDisk({ frees: [50], monitoringStatus: 403 }) },
+  );
+  assert.deepEqual(denied.reads, { succeeded: 0, failed: 0 });
+  assert.deepEqual(denied.diskReads, { succeeded: 0, failed: 1 });
+  assert.match(denied.markdown, /## Findings\n\n- The cluster could not be read, so nothing can be concluded\./);
+  assert.equal(denied.markdown.includes(NO_FINDINGS_LINE), false);
+  assert.deepEqual(extractFindings(denied.markdown), []);
+
+  const unconfigured = await triage(
+    { cluster: "demo", text: "disk", playbook: "strimzi-health", check: "disk" },
+    { config: READ_CONFIG, noLlm: true, execImpl: async () => { throw new Error("kubectl should not run"); } },
+  );
+  assert.deepEqual(unconfigured.diskReads, { succeeded: 0, failed: 1 });
+  assert.equal(unconfigured.markdown.includes(NO_FINDINGS_LINE), false);
+  assert.match(unconfigured.markdown, /## Findings\n\n- The cluster could not be read, so nothing can be concluded\./);
+  assert.deepEqual(extractFindings(unconfigured.markdown), []);
+});
+
+const READ_CONFIG = {
+  environments: [{ name: "demo", kubeContext: "kind-strimzi", namespace: "kafka", kafka: "demo" }],
+};
 
 test("a fixture and an unreachable cluster are never asked about disk space", async () => {
   const [config, incident] = await Promise.all([

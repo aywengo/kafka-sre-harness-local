@@ -15,6 +15,30 @@ function clipMessage(value) {
   return scrubText(value).slice(0, MESSAGE_MAX);
 }
 
+// A killed kubectl leaves "Command failed:" and the argv, and no reason.
+// The signal is the reason. Node sets killed on its own timeout and leaves
+// killed false when something else sends the signal, so either one counts.
+// A message that already says why, or a withheld kubectl error, stays.
+function readErrorText(error) {
+  const signal = typeof error?.signal === "string" ? error.signal.trim() : "";
+  const killed = error?.killed === true || Boolean(signal);
+  const message = String(error?.message ?? "");
+  const stderr = typeof error?.stderr === "string" ? error.stderr.trim() : "";
+  const trimmed = message.trim();
+  // A blank message has no reason of its own. Stderr is that reason, including
+  // when the process was also killed.
+  if (trimmed === "") {
+    if (stderr) return scrubText(stderr);
+    if (killed) return signal ? `the read was killed by ${signal}` : "the read was killed";
+    return scrubText(message || error);
+  }
+  // Only a single-line command echo is the argv with nothing else. A multiline
+  // message already contains the reason and is not replaced.
+  const echo = !trimmed.includes("\n") && /^Command failed:\s+\S/.test(trimmed) && stderr === "";
+  if (killed && echo) return signal ? `the read was killed by ${signal}` : "the read was killed";
+  return scrubText(message || error);
+}
+
 const SECRET_KEY = /certificate|privatekey|password|token|secret|keystore|truststore/i;
 
 const PEM = /-----BEGIN [A-Z0-9 ]{1,40}-----/;
@@ -202,6 +226,7 @@ async function kubectlJson(cluster, args, execImpl, namespace, options = {}) {
       err.code = error?.code;
       err.stderr = error?.stderr;
       err.killed = error?.killed;
+      err.signal = error?.signal;
       throw err;
     }
     try {
@@ -256,7 +281,8 @@ export async function collectCluster(cluster, execImpl = execFileAsync, only = n
   const wanted = calls.map((_, index) => index).filter((index) => !only || only.has(partOf[index]));
   if (wanted.length === 0) {
     // A check that reads only Connect, on an environment that has none configured.
-    return { source: "unread", lines: [], errors: [`${cluster.name} has no Connect cluster configured, so there is nothing for this check to read.`], failures: [] };
+    // The check asked for that collector and got nothing usable back.
+    return { source: "unread", lines: [], errors: [`${cluster.name} has no Connect cluster configured, so there is nothing for this check to read.`], failures: [], reads: { succeeded: 0, failed: 0 }, coverage: { requested: 1, usable: 0 } };
   }
 
   const facts = [];
@@ -264,6 +290,13 @@ export async function collectCluster(cluster, execImpl = execFileAsync, only = n
   const failures = [];
   const succeeded = new Set();
   const failed = new Set();
+  const reads = { succeeded: 0, failed: 0 };
+  // Usable coverage is the same validation as a successful read: a complete
+  // list whose status fields are present. An empty named Kafka, or a payload
+  // that is not a list, is not coverage. A list we can summarize that still
+  // failed that validation is partial, and its lines stay: a missing status
+  // field, or a page with metadata.continue.
+  let usable = 0;
   let sawData = false;
 
   for (const i of wanted) {
@@ -274,12 +307,13 @@ export async function collectCluster(cluster, execImpl = execFileAsync, only = n
       json = await kubectlJson(cluster, calls[i], execImpl, namespaces[i], { ...options, collector: kind });
     } catch (error) {
       failed.add(part);
+      reads.failed += 1;
       const failure = error?.failure ?? classifyThrown(error);
       failures.push({ ...failure, collector: failure.collector || kind, environment: cluster.name || "", inputs: { context: cluster.kubeContext, namespace: namespaces[i], args: calls[i] } });
       const code = error?.code;
       errors.push(code === "ENOENT"
         ? "kubectl is not on PATH."
-        : `kubectl ${calls[i].join(" ")} failed: ${scrubText(error?.message ?? error)} [${failure.class}]`);
+        : `kubectl ${calls[i].join(" ")} failed: ${readErrorText(error)} [${failure.class}]`);
       if (code === "ENOENT") break;
       continue;
     }
@@ -294,14 +328,22 @@ export async function collectCluster(cluster, execImpl = execFileAsync, only = n
     }
     const violations = inspectCollectorList(scoped, { kind, name: scopeNames[i] || "", collector: kind });
     const blocksSummary = violations.some((item) => item.check === "named-resource-empty" || item.check === "list-shape");
+    const truncated = violations.some((item) => item.check === "pagination-continue");
     if (!blocksSummary) {
       sawData = true;
       facts.push(...summarizers[i](scoped));
     }
+    // Complete coverage uses the same validation as a successful read.
+    // A list we could summarize that still failed validation is partial:
+    // a missing status field, or a truncated page. The lines already
+    // collected stay. A shape we could not summarize is not coverage.
     if (violations.length === 0) {
+      usable += 1;
+      reads.succeeded += 1;
       succeeded.add(part);
       continue;
     }
+    if (!blocksSummary || truncated) reads.partial = (reads.partial ?? 0) + 1;
     failed.add(part);
     for (const violation of violations) {
       errors.push(violation.message);
@@ -326,6 +368,8 @@ export async function collectCluster(cluster, execImpl = execFileAsync, only = n
     errors,
     failures,
     succeeded: ids,
+    reads,
+    coverage: { requested: wanted.length, usable },
   };
 }
 

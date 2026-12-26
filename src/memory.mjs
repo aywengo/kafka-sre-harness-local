@@ -1081,6 +1081,25 @@ function verifierRecord(value) {
   };
 }
 
+const MEASURED_PARTS = new Set(["kafka", "pods", "events", "connect", "disk", "registry", "forecast"]);
+// A forecast names the broker it covers. The bare word stays so an older row
+// that measured "forecast" is still read.
+const FORECAST_BROKER = /^forecast:[A-Za-z0-9._-]{1,200}$/;
+
+// The parts a check measured, when the caller names them. Unknown names are
+// dropped. An empty list is kept, so a check that measured nothing is not
+// read later as an old row that measured everything.
+function measuredRecord(value) {
+  if (!Array.isArray(value)) return null;
+  const parts = [];
+  for (const item of value) {
+    if (typeof item !== "string" || parts.includes(item)) continue;
+    if (!MEASURED_PARTS.has(item) && !FORECAST_BROKER.test(item)) continue;
+    parts.push(item);
+  }
+  return parts;
+}
+
 export async function appendAction(dir, fields, now = new Date()) {
   const entry = {
     at: now.toISOString(),
@@ -1095,6 +1114,8 @@ export async function appendAction(dir, fields, now = new Date()) {
   // otherwise, so older readers and older rows are unaffected.
   if (fields.schedule) entry.schedule = scrub(String(fields.schedule));
   if (fields.check) entry.check = scrub(String(fields.check));
+  const measured = measuredRecord(fields.measured);
+  if (measured) entry.measured = measured;
   // The verifier's repair record, when a model answer was checked. Only whole
   // numbers and the fixed words are kept; anything else drops the field.
   const verifier = verifierRecord(fields.verifier);
