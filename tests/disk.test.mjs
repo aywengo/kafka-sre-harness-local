@@ -1,6 +1,12 @@
 import assert from "node:assert/strict";
+import { mkdir, mkdtemp, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import path from "node:path";
 import test from "node:test";
+import { collectEnvironmentDay, readFindingsFile } from "../src/journal.mjs";
+import { appendAction, readActionsSince } from "../src/memory.mjs";
 import { classifyArgv } from "../src/policy.mjs";
+import { measuredParts } from "../src/triage.mjs";
 import {
   attachForecasts, collectDisk, diskLine, evaluateDisk, fetchHistory, fetchLatest, fitGrowth, hoursPhrase, monitoringTarget,
   parseKubeContext, proposeDisk, quantityGiB, tokenProvider, urgency,
@@ -525,6 +531,83 @@ test("collectDisk raises no alarm for volumes that are flat, and names brokers i
   } });
   assert.match(short.gaps[0], /^No disk growth forecast for kraft-cluster-stg-kraft-broker-1: a forecast needs about 2 hours of history/);
   assert.equal(short.lines.length, 2, "its current free space is still reported");
+});
+
+test("two history samples leave a prior forecast unresolved until a later forecast clears it", async () => {
+  const env = { ...ENV, diskForecastHours: 24 };
+  const now = new Date("2026-11-24T18:05:00Z");
+  const collectors = ["harness:collector/disk"];
+  const historyOf = (frees, ratePerHour, points) => {
+    const base = withHistory({ frees, ratePerHour });
+    return {
+      ...base,
+      now,
+      fetchImpl: async (url) => {
+        const u = new URL(String(url));
+        if (!u.searchParams.has("aggregation.alignmentPeriod") || points == null) return base.fetchImpl(url);
+        const real = await (await base.fetchImpl(url)).json();
+        real.timeSeries = real.timeSeries.map((series) => ({ ...series, points: series.points.slice(0, points) }));
+        return { ok: true, json: async () => real };
+      },
+    };
+  };
+  const prior = await collectDisk(env, historyOf([45], [60]));
+  const forecastLine = prior.lines.find((line) => /projected below the 20% minimum in about 3 hours$/.test(line));
+  assert.equal(typeof forecastLine, "string");
+  assert.deepEqual(prior.forecastReads, { succeeded: 1, failed: 0 });
+  const capacity = "Disk demo-broker-0 (data-0) 12.0% free, 96.0 of 800.0 GiB, below the 20% minimum";
+  const priorMeasured = measuredParts({ collectors, diskReads: prior.reads, forecastReads: prior.forecastReads });
+  assert.deepEqual(priorMeasured, ["disk", "forecast"]);
+
+  const short = await collectDisk(env, historyOf([45], [60], 2));
+  assert.match(short.gaps[0], /^No disk growth forecast for kraft-cluster-stg-kraft-broker-0: a forecast needs about 2 hours of history/);
+  assert.equal(short.lines.some((line) => /projected below/.test(line)), false);
+  assert.deepEqual(short.reads, { succeeded: 1, failed: 0 });
+  assert.deepEqual(short.forecastReads, { succeeded: 0, failed: 0 });
+  const shortMeasured = measuredParts({ collectors, diskReads: short.reads, forecastReads: short.forecastReads });
+  assert.deepEqual(shortMeasured, ["disk"]);
+
+  const clear = await collectDisk(env, historyOf([60], [0]));
+  assert.equal(clear.lines.some((line) => /projected below/.test(line)), false);
+  assert.deepEqual(clear.gaps, []);
+  assert.deepEqual(clear.forecastReads, { succeeded: 1, failed: 0 });
+  const clearMeasured = measuredParts({ collectors, diskReads: clear.reads, forecastReads: clear.forecastReads });
+  assert.deepEqual(clearMeasured, ["disk", "forecast"]);
+
+  const memory = await mkdtemp(path.join(tmpdir(), "kafka-sre-forecast-"));
+  const outbox = path.join(memory, "outbox");
+  await mkdir(outbox, { recursive: true });
+  const write = async (name, lines) => {
+    const ref = path.join(outbox, name);
+    const body = lines.length ? lines.map((line) => `- ${line}`).join("\n") : "- No failing condition was present in the collected facts.";
+    await writeFile(ref, `## Findings\n\n${body}\n`, "utf8");
+    return ref;
+  };
+  const at = (hhmm) => new Date(`2026-11-26T${hhmm}:00.000Z`);
+  await appendAction(memory, {
+    kind: "tick", environment: "stg", ok: true, summary: "strimzi-health live findings 2",
+    ref: await write("prior.md", [capacity, forecastLine]), schedule: "stg-health", check: "health",
+    measured: priorMeasured,
+  }, at("07:00"));
+  await appendAction(memory, {
+    kind: "tick", environment: "stg", ok: true, summary: "strimzi-health live findings 0",
+    ref: await write("short.md", []), schedule: "stg-health", check: "health",
+    measured: shortMeasured,
+  }, at("09:00"));
+  await appendAction(memory, {
+    kind: "tick", environment: "stg", ok: true, summary: "strimzi-health live findings 0",
+    ref: await write("clear.md", []), schedule: "stg-health", check: "health",
+    measured: clearMeasured,
+  }, at("11:00"));
+  const facts = await collectEnvironmentDay({
+    environment: "stg", day: "2026-11-26", readFindings: readFindingsFile,
+    actions: await readActionsSince(memory, "2026-11-23T00:00:00.000Z"),
+  });
+  assert.deepEqual(facts.resolved.map((row) => [row.at, row.line]), [
+    [at("09:00").toISOString(), capacity],
+    [at("11:00").toISOString(), forecastLine],
+  ]);
+  assert.equal(facts.open.count, 0);
 });
 
 test("a forecast that cannot be made never costs the current reading", async () => {

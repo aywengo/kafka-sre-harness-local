@@ -1081,7 +1081,7 @@ function verifierRecord(value) {
   };
 }
 
-const MEASURED_PARTS = new Set(["kafka", "pods", "events", "connect", "disk", "registry"]);
+const MEASURED_PARTS = new Set(["kafka", "pods", "events", "connect", "disk", "registry", "forecast"]);
 
 // The parts a check measured, when the caller names them. Unknown names are
 // dropped. An empty list is kept, so a check that measured nothing is not

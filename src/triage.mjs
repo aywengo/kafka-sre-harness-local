@@ -102,6 +102,10 @@ export function measuredParts(report) {
     if (part === "disk" && diskUnusable) continue;
     parts.push(part);
   }
+  // Current free space and the growth forecast are separate. Two history
+  // samples still measure the volume, and they do not measure the forecast.
+  const forecastReady = (Number(report?.forecastReads?.succeeded) || 0) > 0;
+  if (forecastReady && ids.includes(collectorId("disk"))) parts.push("forecast");
   return parts;
 }
 
@@ -297,6 +301,7 @@ export async function triage(incident, options) {
     // its own, including when monitoring is not configured and disk is all
     // that was asked.
     diskReads: diskReadCounts(disk, Boolean(parts && parts.size === 1 && parts.has("disk"))),
+    forecastReads: disk?.forecastReads ?? { succeeded: 0, failed: 0 },
     registryReads: { succeeded: 0, failed: registryMissed ? 1 : 0 },
     proposals: disk?.proposals ?? [],
     gaps,

@@ -87,7 +87,11 @@ const PART_OF_KIND = {
 };
 
 function partOfFinding(line) {
-  const word = String(line).split(/\s+/, 1)[0];
+  const text = String(line);
+  // A projection is not the free-space reading. Measuring the volume does not
+  // close it; only a forecast that could be made does.
+  if (/^Disk\s/.test(text) && /projected below the \d+% minimum in /.test(text)) return "forecast";
+  const word = text.split(/\s+/, 1)[0];
   return PART_OF_KIND[word] ?? null;
 }
 
