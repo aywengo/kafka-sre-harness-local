@@ -396,21 +396,52 @@ function markListed(text, mark, first) {
   // placeholder itself, and the comma after it belongs to the text that was beside it.
   const value = first ? "\\[redacted\\]|" : "";
   const glued = new RegExp(`(?<![\\w-])(?:[\\w.-]{0,32}(?:password|passwd|passphrase|secret|token|api[_-]?key|private[_-]?key|access[_-]?key|credentials?|authorization|pwd)|password\\d{1,3})\\s*[:=]\\s*(?:${value}"[^"\\n]*"|'[^'\\n]*'|[^[\\]\\s"',;]{1,200}),(?![\\s"']|\\[redacted\\])([^\\s"',;)}\\]]{1,200})`, "gid");
+  // The pattern stops after 200 characters so a long line cannot make it
+  // backtrack. Anything past that bound is read here, one character at a time.
+  const takeCommaTails = (commaAt) => {
+    let to = commaAt;
+    while (text[to] === ",") {
+      const next = text[to + 1] ?? "";
+      if (!next || /[\s"']/.test(next) || text.startsWith("[redacted]", to + 1)) break;
+      let end = to + 1;
+      while (end < text.length && !/[\s"',;)}\]]/.test(text[end])) end += 1;
+      if (end === to + 1) break;
+      take(to + 1, end);
+      to = end;
+    }
+  };
   for (const match of text.matchAll(glued)) {
     // A leading dash is a flag. Its value keeps the space the flag rule writes.
     if (text[match.index] === "-") continue;
     // The span is the captured value, then every later value glued on with a comma
     // and no space. One pass used to leave the third value in place.
-    let to = match.indices[1][1];
-    take(match.indices[1][0], to);
-    while (text[to] === ",") {
-      const next = text[to + 1] ?? "";
-      if (!next || /[\s"']/.test(next) || text.startsWith("[redacted]", to + 1)) break;
-      const rest = /^[^\s"',;)}\]]{1,200}/.exec(text.slice(to + 1));
-      if (!rest) break;
-      take(to + 1, to + 1 + rest[0].length);
-      to += 1 + rest[0].length;
+    takeCommaTails(match.indices[1][0] - 1);
+  }
+  // A value longer than the bound hides the comma from the pattern above. The
+  // name rules already hide that value. The tokens after the comma do not.
+  // The search resumes at the end of each value, so one long value is read once.
+  const longName = /(?<![\w-])[\w.-]{0,32}(?:password|passwd|passphrase|secret|token|api[_-]?key|private[_-]?key|access[_-]?key|credentials?|authorization)\s*[:=]\s*/gi;
+  let found = longName.exec(text);
+  while (found) {
+    const begin = found.index;
+    let resume = begin + found[0].length;
+    if (text[begin] !== "-") {
+      const start = resume;
+      const head = text[start] ?? "";
+      if (head && head !== '"' && head !== "'" && head !== "[" && !/[\s,;]/.test(head)) {
+        let end = start;
+        let pastBound = false;
+        while (end < text.length && !/[\[\]\s"',;]/.test(text[end])) {
+          if (end - start >= 200) pastBound = true;
+          end += 1;
+        }
+        if (end > resume) resume = end;
+        if (pastBound && text[end] === ",") takeCommaTails(end);
+      }
     }
+    if (resume <= begin) resume = begin + 1;
+    if (longName.lastIndex < resume) longName.lastIndex = resume;
+    found = longName.exec(text);
   }
   const assigned = /(?<![\w-])(pwd|password\d{1,3})\s*[:=]\s*(?:"([^"\n]*)"|'([^'\n]*)'|([^[\]\s"',;]{1,200}))/gid;
   for (const match of text.matchAll(assigned)) {
@@ -420,7 +451,13 @@ function markListed(text, mark, first) {
     if (!value || value === "[redacted]") continue;
     // The quotes stay. Measuring from the end of the match hides the first
     // character of a quoted value and takes the closing quote.
-    take(match.indices[group][0], match.indices[group][1]);
+    let from = match.indices[group][0];
+    let to = match.indices[group][1];
+    if (group === 4) {
+      while (to < text.length && !/[\[\]\s"',;]/.test(text[to])) to += 1;
+    }
+    take(from, to);
+    if (group === 4 && to > match.indices[group][1] && text[to] === ",") takeCommaTails(to);
   }
   const sentence = /\bpassword is\s+(\S+)/gi;
   for (const match of text.matchAll(sentence)) {

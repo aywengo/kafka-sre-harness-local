@@ -535,3 +535,43 @@ test("free text hides a second value, a closed JSON line, and the other forms th
     await rm(dir, { recursive: true, force: true });
   }
 });
+
+function longValue(tail) {
+  const value = `${"a".repeat(200)}${tail}`;
+  assert.equal(value.length, 209);
+  return value;
+}
+
+async function savedNote(text) {
+  const dir = await mkdtemp(path.join(tmpdir(), "ksre-long-note-"));
+  try {
+    const memory = path.join(dir, "memory");
+    await addAgentNote(memory, text, new Date("2026-12-12T08:00:00Z"));
+    return await readFile(path.join(memory, "agent.md"), "utf8");
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+}
+
+test("an unquoted pwd value longer than 200 characters is not left in the note file", async () => {
+  const tail = "TAILNINE!";
+  const saved = await savedNote(`pwd=${longValue(tail)}`);
+  assert.equal(saved.includes(tail), false, saved);
+  assert.match(saved, /pwd=\[redacted\]/);
+});
+
+test("a password1 value longer than 200 characters is not left in the note file", async () => {
+  const tail = "TAILNINE!";
+  const saved = await savedNote(`password1=${longValue(tail)}`);
+  assert.equal(saved.includes(tail), false, saved);
+  assert.match(saved, /password1=\[redacted\]/);
+});
+
+test("adjacent comma-separated values longer than 200 characters are not left in the note file", async () => {
+  const left = longValue("LEFTNINE!");
+  const right = longValue("RIGHTNINE");
+  const saved = await savedNote(`password=${left},${right}`);
+  assert.equal(saved.includes("LEFTNINE!"), false, saved);
+  assert.equal(saved.includes("RIGHTNINE"), false, saved);
+  assert.match(saved, /password=\[redacted\]/);
+});
