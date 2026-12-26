@@ -1,7 +1,7 @@
 import { readdir } from "node:fs/promises";
 import path from "node:path";
 import { acceptId, CORRELATION_ID, ENV_NAME, INCIDENT_ID } from "./audit.mjs";
-import { memoryPaths, noteId, parseAgentNotes, readActionsSince, readAgent, readJournal, readNoteEvents } from "./memory.mjs";
+import { memoryPaths, noteId, outboundNoteText, parseAgentNotes, readActionsSince, readAgent, readJournal, readNoteEvents } from "./memory.mjs";
 import { formatWarsaw } from "./time.mjs";
 
 // A read-only view over local harness records. It does not read a cluster, call a
@@ -282,7 +282,7 @@ export async function buildTimeline({ memoryPath, auditDir, incident = null, env
       source: "note",
       label: "note",
       environment: note.environment || "",
-      summary: oneLine(note.text),
+      summary: oneLine(outboundNoteText(note)),
       incident_id: null,
       correlation_id: null,
       join: null,
@@ -296,7 +296,7 @@ export async function buildTimeline({ memoryPath, auditDir, incident = null, env
       source: "note",
       label: event.action || "note",
       environment,
-      summary: oneLine(`${event.action || "note"}: ${note?.text || event.id || ""}`),
+      summary: oneLine(`${event.action || "note"}: ${note ? outboundNoteText(note) : event.id || ""}`),
       incident_id: null,
       correlation_id: null,
       join: null,

@@ -1,11 +1,13 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { appendFile, chmod, lstat, mkdir, mkdtemp, realpath, rm, stat, symlink, writeFile } from "node:fs/promises";
+import { appendFile, chmod, lstat, mkdir, mkdtemp, readFile, realpath, rm, stat, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
+import { recordNote } from "../src/dashboard.mjs";
 import { escapeFtsQuery, recallMemory, reindexMemory } from "../src/memory-index.mjs";
+import { archiveColdMemory } from "../src/memory-dream.mjs";
 import { addAgentNote, appendNoteEvent, noteId, UNTRUSTED_MEMORY_BEGIN, UNTRUSTED_MEMORY_END } from "../src/memory.mjs";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
@@ -535,4 +537,139 @@ test("an acknowledgement without a key still expires or lifts", async () => {
   assert.match(expired[0].snippet, /\[expired /);
   const lifted = await recallMemory({ repoRoot: dir, env: "prod", query: "LOOSE_LIFTED_TOKEN", now: NOW });
   assert.match(lifted[0].snippet, /\[lifted\]/);
+});
+
+const LABELED_PROSE = "Owned by the data team.";
+
+async function labeledDashboardNote(dir, now) {
+  const memory = path.join(dir, "memory");
+  await mkdir(memory, { recursive: true });
+  const configPath = path.join(dir, "clusters.json");
+  await writeFile(configPath, JSON.stringify({
+    environments: [{ name: "prod", trust: "read-only", kubeContext: "prod", namespace: "kafka" }],
+  }));
+  await recordNote({
+    memoryPath: memory,
+    configPath,
+    now,
+    environment: "prod",
+    resource: "password",
+    text: LABELED_PROSE,
+  });
+  return memory;
+}
+
+function assertFirstWordKept(hit) {
+  assert.match(hit.snippet, /Owned by the data team/);
+  assert.equal(hit.snippet.includes("[redacted]"), false);
+}
+
+test("recall finds a dashboard-labeled note by its first prose word", async () => {
+  const dir = await repo();
+  const written = "2026-01-01T10:00:00.000Z";
+  await labeledDashboardNote(dir, new Date(written));
+
+  const byFirst = await recallMemory({ repoRoot: dir, env: "prod", query: "Owned", now: NOW });
+  assert.equal(byFirst.length, 1);
+  assert.match(byFirst[0].source, /memory\/agent\.md$/);
+  assertFirstWordKept(byFirst[0]);
+  const byLater = await recallMemory({ repoRoot: dir, env: "prod", query: "team", now: NOW });
+  assert.equal(byLater.length, 1);
+  assertFirstWordKept(byLater[0]);
+
+  const indexPath = path.join(dir, ".state", "memory-index.sqlite");
+  const { DatabaseSync } = await import("node:sqlite");
+  const db = new DatabaseSync(indexPath);
+  db.exec("DELETE FROM docs");
+  db.prepare("INSERT INTO docs(source_path, environment, record_type, at, body) VALUES (?, ?, ?, ?, ?)").run(
+    "memory/agent.md", "prod", "note", written, "password: [redacted] by the data team.",
+  );
+  db.prepare("UPDATE meta SET value = ? WHERE key = 'schema_version'").run("5");
+  db.close();
+  const rebuilt = await recallMemory({ repoRoot: dir, env: "prod", query: "Owned", now: NOW });
+  assert.equal(rebuilt.length, 1);
+  assertFirstWordKept(rebuilt[0]);
+});
+
+test("recall finds an archived dashboard-labeled note by its first prose word", async () => {
+  const dir = await repo();
+  const written = "2026-01-01T10:00:00.000Z";
+  const memory = await labeledDashboardNote(dir, new Date(written));
+  const id = noteId({ at: written, environment: "prod", text: `password: ${LABELED_PROSE}` });
+  await appendNoteEvent(memory, id, { action: "archive", reason: "retired" }, new Date("2026-01-02T10:00:00.000Z"));
+  const moved = await archiveColdMemory(memory, { now: new Date(NOW) });
+  assert.equal(moved.moved.notes, 1);
+  const archivedFile = path.join(memory, "archive", "2026-Q1", "notes.jsonl");
+  const rows = (await readFile(archivedFile, "utf8")).trim().split("\n").map((line) => JSON.parse(line));
+  const row = rows.find((item) => item.kind === "note");
+  assert.equal(row.labeled, true);
+  assert.equal(row.text, `password: ${LABELED_PROSE}`);
+  assert.equal((await readFile(path.join(memory, "agent.md"), "utf8")).includes("Owned"), false);
+
+  const byFirst = await recallMemory({ repoRoot: dir, env: "prod", query: "Owned", now: NOW });
+  assert.equal(byFirst.length, 1);
+  assert.match(byFirst[0].source, /memory\/archive\/2026-Q1\/notes\.jsonl$/);
+  assertFirstWordKept(byFirst[0]);
+  const byLater = await recallMemory({ repoRoot: dir, env: "prod", query: "data", now: NOW });
+  assert.equal(byLater.length, 1);
+  assertFirstWordKept(byLater[0]);
+
+  await appendFile(archivedFile, `${JSON.stringify({
+    kind: "note",
+    id: "neighbor-field",
+    at: "2026-01-03T10:00:00.000Z",
+    environment: "prod",
+    text: `password: ${LABELED_PROSE}`,
+    state: "archived",
+    reason: "password=hunter2",
+    labeled: true,
+    to: "",
+    ref: "",
+    changedAt: "2026-01-03T10:00:00.000Z",
+  })}\n`);
+  const hidden = await recallMemory({ repoRoot: dir, env: "prod", query: "hunter2", now: NOW });
+  assert.equal(hidden.length, 0);
+  const kept = await recallMemory({ repoRoot: dir, env: "prod", query: "Owned", now: NOW });
+  assert.equal(kept.length, 2);
+  for (const hit of kept) assert.match(hit.snippet, /Owned by the data team/);
+  const neighbor = kept.find((hit) => hit.snippet.includes("[redacted]"));
+  assert.ok(neighbor);
+  assert.equal(neighbor.snippet.includes("hunter2"), false);
+});
+
+test("a linked event whose text differs from the note does not keep the note label", async () => {
+  const dir = await repo();
+  const written = "2026-01-01T10:00:00.000Z";
+  const memory = await labeledDashboardNote(dir, new Date(written));
+  const id = noteId({ at: written, environment: "prod", text: `password: ${LABELED_PROSE}` });
+  await writeFile(path.join(memory, "notes.jsonl"), `${JSON.stringify({
+    at: "2026-01-02T10:00:00.000Z",
+    id,
+    action: "archive",
+    environment: "prod",
+    text: "password: KeptMarker beside the fence.",
+    reason: "hand edited",
+  })}\n`);
+
+  const marker = await recallMemory({ repoRoot: dir, env: "prod", query: "KeptMarker", now: NOW });
+  assert.equal(marker.length, 0);
+  const later = await recallMemory({ repoRoot: dir, env: "prod", query: "fence", now: NOW });
+  assert.equal(later.length, 1);
+  assert.match(later[0].source, /memory\/notes\.jsonl$/);
+  assert.match(later[0].snippet, /\[redacted\]/);
+  assert.equal(later[0].snippet.includes("KeptMarker"), false);
+  const note = await recallMemory({ repoRoot: dir, env: "prod", query: "Owned", now: NOW });
+  assert.equal(note.length, 1);
+  assertFirstWordKept(note[0]);
+
+  const indexPath = path.join(dir, ".state", "memory-index.sqlite");
+  const { DatabaseSync } = await import("node:sqlite");
+  const db = new DatabaseSync(indexPath);
+  db.prepare("INSERT INTO docs(source_path, environment, record_type, at, body) VALUES (?, ?, ?, ?, ?)").run(
+    "memory/notes.jsonl", "prod", "note", "2026-01-02T10:00:00.000Z", "password: KeptMarker beside the fence.",
+  );
+  db.prepare("UPDATE meta SET value = ? WHERE key = 'schema_version'").run("6");
+  db.close();
+  const rebuilt = await recallMemory({ repoRoot: dir, env: "prod", query: "KeptMarker", now: NOW });
+  assert.equal(rebuilt.length, 0);
 });

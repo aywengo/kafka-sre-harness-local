@@ -6,9 +6,9 @@ import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 import { loadJson } from "../src/clusters.mjs";
-import { addAgentNote, appendAction, redactSecrets } from "../src/memory.mjs";
+import { addAgentNote, appendAction, outboundNoteText, redactSecrets } from "../src/memory.mjs";
 import { collectCluster, rootCauseOf, summarizeEvents, summarizeKafka, summarizeKafkaConnect, summarizeKafkaConnector } from "../src/k8s.mjs";
-import { holdsCredentialFlag, scrubText } from "../src/scrub.mjs";
+import { holdsClearCredential, holdsCredentialFlag, scrubText } from "../src/scrub.mjs";
 import { triage } from "../src/triage.mjs";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
@@ -413,11 +413,14 @@ test("ordinary names, ids, digests and short strings are not taken for a bare to
   }
 });
 
-test("an agent note keeps no bare token, from addAgentNote or from memory agent --add", async () => {
+test("an agent note that holds a bare token is refused, from addAgentNote or from memory agent --add", async () => {
   const dir = await mkdtemp(path.join(tmpdir(), "ksre-note-scrub-"));
   try {
     const memory = path.join(dir, "memory");
-    await addAgentNote(memory, `Direct note. The runner used ${BARE.join(" and ")} on demo-kafka-0.`, new Date("2026-12-12T08:00:00Z"));
+    await assert.rejects(
+      () => addAgentNote(memory, `Direct note. The runner used ${BARE.join(" and ")} on demo-kafka-0.`, new Date("2026-12-12T08:00:00Z")),
+      /not saved because it contains a credential/,
+    );
     const result = await new Promise((resolve) => {
       const child = spawn(process.execPath, [
         "src/cli.mjs", "memory", "agent",
@@ -430,17 +433,145 @@ test("an agent note keeps no bare token, from addAgentNote or from memory agent 
       child.stderr.on("data", (chunk) => { stderr += chunk; });
       child.on("close", (code) => resolve({ code, stdout, stderr }));
     });
-    assert.equal(result.code, 0, result.stderr);
-    assert.match(result.stdout, /agent: written/);
-    const agent = await readFile(path.join(memory, "agent.md"), "utf8");
-    assert.match(agent, /Direct note\. The runner used \[redacted\] and \[redacted\]/);
-    assert.match(agent, /Command line note\. The runner used \[redacted\], \[redacted\]/);
-    assert.match(agent, /on demo-kafka-0\./);
-    assert.match(agent, /on demo-kafka-1\./);
-    assert.equal((agent.match(/\[redacted\]/g) ?? []).length, BARE.length * 2);
-    const everything = `${await readTree(dir)}\n${result.stdout}\n${result.stderr}`;
+    assert.equal(result.code, 1, result.stderr);
+    assert.match(result.stderr, /not saved because it contains a credential/);
+    assert.equal(result.stdout.includes("agent: written"), false);
+    const agent = await readFile(path.join(memory, "agent.md"), "utf8").catch(() => "");
+    assert.equal(agent.includes("Direct note"), false);
+    assert.equal(agent.includes("Command line"), false);
+    const everything = `${agent}\n${result.stdout}\n${result.stderr}`;
     for (const value of BARE) assert.equal(everything.includes(value), false, "a bare token was kept");
   } finally {
     await rm(dir, { recursive: true, force: true });
   }
+});
+
+test("free text hides a second value, a closed JSON line, and the other forms that still showed", async () => {
+  const secret = "QaForm91";
+  const hidden = [
+    `password=one,${secret}`,
+    `password=one secret=${secret}`,
+    `{"password":"a\n${secret}"}`,
+    `{"password":"a\t${secret}"}`,
+    `authorization ${secret}`,
+    `Authorization ${secret}`,
+    `redis://:9092,${secret}/x@db`,
+    `{"name":"KAFKA_PASSWORD","value":"${secret}"}`,
+    `{"value":"${secret}","name":"KAFKA_PASSWORD"}`,
+    `{"name": "KAFKA_PASSWORD", "value": "${secret}"}`,
+    `pwd=${secret}`,
+    `password1=${secret}`,
+    `password=[redacted],${secret}`,
+    `the password is ${secret}`,
+    `\u201cpassword\u201d: \u201c${secret}\u201d`,
+    `["--password","${secret}"]`,
+    `["--password", "${secret}"]`,
+    `https://example.com/hook?sig=${secret}`,
+    `OAUTHBEARER a7${secret}`,
+    `sasl OAUTHBEARER "${secret}"`,
+    `oauthbearer=${secret}7`,
+    `OAUTHBEARER " ${secret}"`,
+    `{"oauthbearer":"${secret}"}`,
+    "OAUTHBEARER +/+/",
+    "OAUTHBEARER=-._~+/",
+    "OAUTHBEARER ErRoR==",
+  ];
+  const kept = [
+    ["the password is set", "the password is set"],
+    ["the password is not stored here", "the password is not stored here"],
+    ["authorization failed for User:demo", "authorization failed for User:demo"],
+    ["PLAINTEXT://:9092", "PLAINTEXT://:9092"],
+    ["listeners=PLAINTEXT://0.0.0.0:9092,CONTROLLER://:9093", "listeners=PLAINTEXT://0.0.0.0:9092,CONTROLLER://:9093"],
+    [`redis://:123/${secret}@db`, `redis://:123/${secret}@db`],
+    [`pass=${secret}`, `pass=${secret}`],
+    [`db_pwd=${secret}`, `db_pwd=${secret}`],
+    ["SASL OAUTHBEARER authentication failed", "SASL OAUTHBEARER authentication failed"],
+    ["sasl.oauthbearer.token.endpoint.url=https://idp.example.com/token", "sasl.oauthbearer.token.endpoint.url=https://idp.example.com/token"],
+    ["sasl.mechanism=OAUTHBEARER: no login", "sasl.mechanism=OAUTHBEARER: no login"],
+    ['--password="foo",orders', "--password=[redacted] ,orders"],
+    [`{"name":"KAFKA_PASSWORD_OLD","value":"${secret}"}`, `{"name":"KAFKA_PASSWORD_OLD","value":"${secret}"}`],
+    ['{"password":[redacted],"name":"orders"}', '{"password":[redacted],"name":"orders"}'],
+    ['login password="a BOUNDARY pod\nnext line', "login password=[redacted]\nnext line"],
+    [`password => "${secret}"`, `password =[redacted] "${secret}"`],
+  ];
+  for (const text of hidden) {
+    const out = scrubText(text);
+    assert.equal(out.includes(secret), false, `${JSON.stringify(text)} -> ${JSON.stringify(out)}`);
+    if (text.includes("OAUTHBEARER")) assert.equal(out.includes("OAUTHBEARER"), true, out);
+    assert.equal(scrubText(out), out, text);
+  }
+  assert.equal(scrubText(`\u201cpassword\u201d: \u201c${secret}\u201d`), "\u201cpassword\u201d: \u201c[redacted]\u201d");
+  assert.equal(scrubText(`{"password":"a\n${secret}"}`), '{"password":[redacted]}');
+  assert.equal(scrubText(`redis://:9092,${secret}/x@db`), "redis://:[redacted]@db");
+  for (const [text, out] of kept) assert.equal(scrubText(text), out, text);
+  assert.equal(scrubText(`https://example.com/hook?sig=${secret}.`), `https://example.com/hook?sig=[redacted].`);
+  assert.equal(scrubText(`{"u":"https://example.com/hook?sig=${secret}"}`), `{"u":"https://example.com/hook?sig=[redacted]"}`);
+  assert.equal(holdsClearCredential("bearer credentials expired"), false);
+  assert.equal(holdsClearCredential("basic credentials have expired"), false);
+  assert.equal(holdsClearCredential("authorization: Bearer expired-credentials"), false);
+  const prose = await addAgentNote(await mkdtemp(path.join(tmpdir(), "ksre-auth-prose-")), "bearer credentials expired after the broker restarted", new Date("2026-12-12T08:00:00Z"));
+  assert.match(prose, /bearer \[redacted\] expired after the broker restarted/);
+  const mixed = ["sk", ["ab", "cd"].join("_"), "e".repeat(16)].join("-");
+  assert.equal(holdsClearCredential(`see ${mixed} there`), true);
+  assert.equal(scrubText(`see ${mixed} there`).includes(mixed), false);
+  const outbound = outboundNoteText({ id: "note123456", text: `see ${mixed} there` });
+  assert.equal(outbound.includes(mixed), false);
+  assert.match(outbound, /Text withheld because it may contain a credential/);
+  const dir = await mkdtemp(path.join(tmpdir(), "ksre-note-forms-"));
+  try {
+    const memory = path.join(dir, "memory");
+    for (const text of hidden) await addAgentNote(memory, text, new Date("2026-12-12T08:00:00Z"));
+    const note = await readFile(path.join(memory, "agent.md"), "utf8");
+    assert.match(note, /password=\[redacted\]/);
+    assert.equal(note.includes(secret), false, note);
+    assert.equal(note.includes("+/+/"), false, note);
+    assert.equal(note.includes("ErRoR=="), false, note);
+    const plain = path.join(dir, "plain");
+    await addAgentNote(plain, "the password is set. authorization failed for User:demo", new Date("2026-12-12T08:00:00Z"));
+    const keptNote = await readFile(path.join(plain, "agent.md"), "utf8");
+    assert.match(keptNote, /the password is set/);
+    assert.match(keptNote, /authorization failed for User:demo/);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+function longValue(tail) {
+  const value = `${"a".repeat(200)}${tail}`;
+  assert.equal(value.length, 209);
+  return value;
+}
+
+async function savedNote(text) {
+  const dir = await mkdtemp(path.join(tmpdir(), "ksre-long-note-"));
+  try {
+    const memory = path.join(dir, "memory");
+    await addAgentNote(memory, text, new Date("2026-12-12T08:00:00Z"));
+    return await readFile(path.join(memory, "agent.md"), "utf8");
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+}
+
+test("an unquoted pwd value longer than 200 characters is not left in the note file", async () => {
+  const tail = "TAILNINE!";
+  const saved = await savedNote(`pwd=${longValue(tail)}`);
+  assert.equal(saved.includes(tail), false, saved);
+  assert.match(saved, /pwd=\[redacted\]/);
+});
+
+test("a password1 value longer than 200 characters is not left in the note file", async () => {
+  const tail = "TAILNINE!";
+  const saved = await savedNote(`password1=${longValue(tail)}`);
+  assert.equal(saved.includes(tail), false, saved);
+  assert.match(saved, /password1=\[redacted\]/);
+});
+
+test("adjacent comma-separated values longer than 200 characters are not left in the note file", async () => {
+  const left = longValue("LEFTNINE!");
+  const right = longValue("RIGHTNINE");
+  const saved = await savedNote(`password=${left},${right}`);
+  assert.equal(saved.includes("LEFTNINE!"), false, saved);
+  assert.equal(saved.includes("RIGHTNINE"), false, saved);
+  assert.match(saved, /password=\[redacted\]/);
 });

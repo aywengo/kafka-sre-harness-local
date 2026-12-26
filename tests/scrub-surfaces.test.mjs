@@ -53,19 +53,28 @@ test("a flag's detail drops each credential shape and keeps the words that are n
   assert.equal((await appendFlag(dir, { kind: "gap", title: "a gap", detail: EXEMPT }, NOW)).detail, EXEMPT);
 });
 
-test("a note, a rewritten note and a digest drop each credential shape", async () => {
+test("a note and a rewritten note drop a named secret and refuse a clear credential, and a digest drops each shape", async () => {
+  const clear = new Set(["an Authorization header", "a Bearer value"]);
   for (const [name, shape] of SHAPES) {
     const dir = await tempDir();
-    await addAgentNote(dir, `The operator pasted ${shape} by mistake.`, NOW);
-    const agent = await readFile(memoryPaths(dir).agent, "utf8");
-    assert.equal(agent.includes(VALUE), false, `${name}: note`);
-    assert.match(agent, /\[redacted\]/, `${name}: note`);
-
-    await writeAgentNotes(dir, [{ at: NOW.toISOString(), environment: "stg", text: `Merged: ${shape} was seen.` }]);
-    const rewritten = await readFile(memoryPaths(dir).agent, "utf8");
-    assert.equal(rewritten.includes(VALUE), false, `${name}: rewritten note`);
-    assert.match(rewritten, /\[redacted\]/, `${name}: rewritten note`);
-
+    const pasted = `The operator pasted ${shape} by mistake.`;
+    const merged = `Merged: ${shape} was seen.`;
+    if (clear.has(name)) {
+      await assert.rejects(() => addAgentNote(dir, pasted, NOW), /not saved because it contains a credential/);
+      await assert.rejects(() => writeAgentNotes(dir, [{ at: NOW.toISOString(), environment: "stg", text: merged }]), /not saved because it contains a credential/);
+      const agent = await readFile(memoryPaths(dir).agent, "utf8").catch(() => "");
+      assert.equal(agent.includes(VALUE), false, `${name}: note`);
+      assert.equal(agent.includes("The operator pasted"), false, `${name}: nothing was written`);
+    } else {
+      await addAgentNote(dir, pasted, NOW);
+      const agent = await readFile(memoryPaths(dir).agent, "utf8");
+      assert.equal(agent.includes(VALUE), false, `${name}: note`);
+      assert.match(agent, /\[redacted\]/, `${name}: note`);
+      await writeAgentNotes(dir, [{ at: NOW.toISOString(), environment: "stg", text: merged }]);
+      const rewritten = await readFile(memoryPaths(dir).agent, "utf8");
+      assert.equal(rewritten.includes(VALUE), false, `${name}: rewritten note`);
+      assert.match(rewritten, /\[redacted\]/, `${name}: rewritten note`);
+    }
     await writeDigest(dir, "stg", { text: `stg was quiet. The brief quoted ${shape} from a log.`, sourceHash: "0".repeat(16), now: NOW });
     const digest = (await readDigests(dir)).stg.text;
     assert.equal(digest.includes(VALUE), false, `${name}: digest`);

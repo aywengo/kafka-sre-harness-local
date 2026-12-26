@@ -27,6 +27,7 @@ import {
   findingNoteLabel,
   parseAgentNotes,
   recordNote,
+  recentKnowledge,
   notePacket,
   NOTE_SYSTEM_PROMPT,
   digestPacket,
@@ -38,10 +39,14 @@ import { applyTidy, noteIds, parseTidy, tidyPacket, TIDY_SYSTEM_PROMPT } from ".
 import { STATE_BRIEF_SYSTEM_PROMPT } from "../src/state-brief.mjs";
 import { decodePrefill } from "../src/debug.mjs";
 import { readFile as readFileRaw } from "node:fs/promises";
+import { buildBundle } from "../src/bundle.mjs";
+import { outboundNoteText, noteLifecycle } from "../src/memory.mjs";
+import { collectEnvironmentDay, renderEnvironmentDay } from "../src/journal.mjs";
 import { addAgentNote, appendAck, appendDecision, appendFlag, appendNoteEvent, curateFlags, listActiveAcks, listOpenFlags, promoteNote, readNotes } from "../src/memory.mjs";
 import { summarize } from "../src/llm.mjs";
 import { listProfiles, modelRequestOptions, normalizeLlmConfig, readSelection, writeSelection } from "../src/models.mjs";
 import { causeKey, groupFindings } from "../src/findings.mjs";
+import { collectKnowledge, renderKnowledgePage } from "../src/knowledge-page.mjs";
 import { readdir as readdirFile, unlink as unlinkFile, utimes } from "node:fs/promises";
 
 const NOW = new Date("2026-11-20T18:00:00.000Z");
@@ -849,12 +854,99 @@ test("recordNote validates, tags the environment, scrubs secrets, and refuses wh
   await recordNote({ ...base, environment: "demo", text: "n".repeat(2000) });
   assert.equal((await readFileRaw(agentFile, "utf8")).includes("n".repeat(2000)), true, "exactly at the limit is kept whole");
 
-  // Secrets are scrubbed like every other memory write.
-  await recordNote({ ...base, environment: "demo", text: "the token is xoxb-1234567890-abcdef, see https://hooks.slack.com/services/T0/B0/XXXX and --token hunter2" });
-  const scrubbed = await readFileRaw(agentFile, "utf8");
-  assert.equal(/xox[bp]-\d/.test(scrubbed), false);
-  assert.equal(scrubbed.includes("hooks.slack.com"), false);
-  assert.equal(scrubbed.includes("hunter2"), false);
+  // A resource whose name is a credential word is not an assignment. The words after it stay,
+  // in the file and in what a bundle, a journal, a timeline or a prompt reads back.
+  const renderedNote = (note) => buildBundle({
+    environment: { name: "demo", trust: "ask", kubeContext: "kind-demo", namespace: "kafka", kafka: "demo" },
+    group: { key: "pod", kind: "Pod", label: "not ready: CrashLoopBackOff", lines: ["Pod broker-0 phase Running, not ready: kafka CrashLoopBackOff restarts 1"] },
+    totalFindings: 1,
+    check: null,
+    stack: null,
+    context: { notes: [note] },
+  });
+  for (const resource of ["password", "token", "secret"]) {
+    await recordNote({ ...base, environment: "demo", resource, text: "Owned by the data team." });
+    const saved = parseAgentNotes(await readFileRaw(agentFile, "utf8")).at(-1);
+    assert.equal(saved.text, `${resource}: Owned by the data team.`);
+    assert.equal(outboundNoteText(saved), `${resource}: Owned by the data team.`);
+    const rendered = renderedNote(saved);
+    assert.match(rendered, new RegExp(`- Note, \\d{4}-\\d{2}-\\d{2}, demo: ${resource}: Owned by the data team\\.`));
+    assert.equal(rendered.includes("[redacted] by the data team"), false);
+    const read = (await readNotes(paths.memoryPath, NOW)).at(-1);
+    assert.equal(read.labeled, true);
+    assert.equal(outboundNoteText(read), `${resource}: Owned by the data team.`);
+    const knowledge = await recentKnowledge(paths.memoryPath, "demo", NOW);
+    const shown = knowledge.notes.find((row) => row.text.startsWith(`${resource}:`));
+    assert.equal(shown?.text, `${resource}: Owned by the data team.`);
+    const life = noteLifecycle(parseAgentNotes(await readFileRaw(agentFile, "utf8")), [], new Date("2026-11-21T00:00:00.000Z"));
+    const added = life.events.filter((event) => event.kind === "added" && event.text.startsWith(`${resource}:`));
+    assert.equal(added.length, 1);
+    assert.equal(added[0].labeled, true);
+    const facts = await collectEnvironmentDay({
+      environment: "demo", day: "2026-11-20", actions: [],
+      notes: parseAgentNotes(await readFileRaw(agentFile, "utf8")),
+      readFindings: async () => [],
+    });
+    const journal = renderEnvironmentDay(facts);
+    assert.match(journal, new RegExp(`${resource}: Owned by the data team\\.`));
+    assert.equal(journal.includes(`${resource}: [redacted] by the data team`), false);
+  }
+  // A value that is only a secret once the resource and the text sit together is still hidden.
+  await recordNote({ ...base, environment: "demo", resource: "KAFKA_PASSWORD", text: "hunter2" });
+  const joinedNote = parseAgentNotes(await readFileRaw(agentFile, "utf8")).at(-1);
+  const joined = joinedNote.text;
+  assert.equal(joined.includes("hunter2"), false);
+  assert.match(joined, /KAFKA_PASSWORD: \[redacted\]/);
+  assert.equal(outboundNoteText({ text: joined }), joined);
+  const joinedBundle = renderedNote(joinedNote);
+  assert.equal(joinedBundle.includes("hunter2"), false);
+  assert.match(joinedBundle, /KAFKA_PASSWORD: \[redacted\]/);
+  // Ordinary prose still hides the value and keeps the words around it.
+  await recordNote({ ...base, environment: "demo", text: "the password is NotASecret9" });
+  const softNote = parseAgentNotes(await readFileRaw(agentFile, "utf8")).at(-1);
+  const soft = softNote.text;
+  assert.equal(soft.includes("NotASecret9"), false);
+  assert.match(soft, /the password is \[redacted\]/);
+  const softBundle = renderedNote(softNote);
+  assert.equal(softBundle.includes("NotASecret9"), false);
+  assert.match(softBundle, /the password is \[redacted\]/);
+
+  // A clear credential is refused. The file is the only copy, so nothing is written.
+  const beforeSecret = await readFileRaw(agentFile, "utf8");
+  await assert.rejects(
+    () => recordNote({ ...base, environment: "demo", text: "the token is xoxb-1234567890-abcdef, see https://hooks.slack.com/services/T0/B0/XXXX and --token hunter2" }),
+    /not saved because it contains a credential/,
+  );
+  await assert.rejects(
+    () => recordNote({ ...base, environment: "demo", resource: "xoxb-1234567890-abcdef", text: "Owned by the data team." }),
+    /still in the form/,
+  );
+  assert.equal(await readFileRaw(agentFile, "utf8"), beforeSecret, "a refused note is not written");
+});
+
+test("a note saved through recordNote keeps its first word in status JSON, the dashboard, and the knowledge page", async () => {
+  const paths = await fixture();
+  const base = { memoryPath: paths.memoryPath, configPath: paths.configPath, now: NOW };
+  for (const resource of ["password", "token", "secret"]) {
+    await recordNote({ ...base, environment: "demo", resource, text: "Owned by the data team." });
+  }
+  const status = await collectStatus({ ...paths, now: NOW, env: {}, fetchImpl: async () => { throw new Error("quiet"); } });
+  const json = JSON.stringify(status);
+  const dashboard = renderDashboard(status);
+  const knowledge = renderKnowledgePage(
+    await collectKnowledge({ memoryPath: paths.memoryPath, outboxPath: paths.outboxPath, environments: ["demo"], now: NOW }),
+    { style: "", now: NOW },
+  );
+  for (const resource of ["password", "token", "secret"]) {
+    const sentence = `${resource}: Owned by the data team.`;
+    const hidden = `${resource}: [redacted] by the data team.`;
+    assert.equal(json.includes(sentence), true, json);
+    assert.equal(json.includes(hidden), false);
+    assert.equal(dashboard.includes(sentence), true, dashboard);
+    assert.equal(dashboard.includes(hidden), false);
+    assert.equal(knowledge.includes(sentence), true, knowledge);
+    assert.equal(knowledge.includes(hidden), false);
+  }
 });
 
 test("the note route saves, refuses bad input, and refuses an oversized body", async () => {
@@ -884,6 +976,13 @@ test("the note route saves, refuses bad input, and refuses an oversized body", a
     const tooLong = await post("/api/note", { environment: "demo", text: "x".repeat(2001) });
     assert.equal(tooLong.status, 400, "refused, not cut");
     assert.equal((await notes()).length, 1, "nothing was recorded from a refused request");
+
+    const refused = await post("/api/note", { environment: "demo", resource: "vt02-a", text: "the token is xoxb-1234567890-abcdef" });
+    assert.equal(refused.status, 400);
+    const refusedBody = await refused.json();
+    assert.match(refusedBody.reason, /not saved because it contains a credential/);
+    assert.match(refusedBody.reason, /still in the form/);
+    assert.equal((await notes()).length, 1, "a clear credential is not written");
 
     assert.equal((await post("/api/flag", { kind: "gap", title: "t", detail: "d" })).status, 404, "the page no longer raises skill flags; those come from the command line");
   } finally {
@@ -1737,17 +1836,22 @@ test("a cause bundle carries the decisions and notes recorded for its environmen
   await appendDecision(paths.memoryPath, { topic: "infra", title: "stg connectors read-only", decision: "Do not restart them.", because: "Fixed upstream.", environment: "stg" }, NOW);
   await appendDecision(paths.memoryPath, { topic: "infra", title: "prod window", decision: "Changes only on Tuesdays.", because: "Change board.", environment: "prod" }, NOW);
   await appendDecision(paths.memoryPath, { topic: "architecture", title: "Diagnose first", decision: "Read before you change.", because: "Safety.", environment: "" }, NOW);
-  await addAgentNote(paths.memoryPath, "Read the deepest cause first. The token is xoxb-1234567890-abcdef.", NOW);
   await addAgentNote(paths.memoryPath, "vt02-a: owned by team A, expected until Friday.", NOW, { environment: "stg" });
   await addAgentNote(paths.memoryPath, "prod-only note that stg must not see.", NOW, { environment: "prod" });
+  // A hand-edited note stays in the file. A bundle withholds it and names the file.
+  const agentFile = path.join(paths.memoryPath, "agent.md");
+  const leaked = "Read the deepest cause first. The token is xoxb-1234567890-abcdef.";
+  await writeFile(agentFile, `${(await readFileRaw(agentFile, "utf8")).trimEnd()}\n\n## 2026-11-20T17:00:00.000Z\n\n${leaked}\n`, "utf8");
 
   const { markdown } = await make();
   assert.match(markdown, /## Recorded context/);
   assert.match(markdown, /stg connectors read-only: Do not restart them\. Because Fixed upstream\./, "this environment's decision");
   assert.match(markdown, /Diagnose first: Read before you change\./, "a decision that names no environment applies to all");
   assert.equal(markdown.includes("prod window"), false, "another environment's decision is left out");
-  assert.match(markdown, /Note, [\d-]+: Read the deepest cause first\./);
+  assert.match(markdown, /Note, 2026-11-20: Text withheld because it may contain a credential\. See memory\/agent\.md \(note [0-9a-f]{10}\)\./);
   assert.equal(markdown.includes("xoxb-"), false, "a secret in a note does not leave with the bundle");
+  assert.equal(markdown.includes("Read the deepest cause first"), false);
+  assert.equal((await readFileRaw(agentFile, "utf8")).includes(leaked), true, "the file is the only copy and is left as it was");
   assert.match(markdown, /Note, [\d-]+, stg: vt02-a: owned by team A, expected until Friday\./, "a note for this environment says so");
   assert.equal(markdown.includes("prod-only note"), false, "another environment's note is left out");
 });
@@ -2182,6 +2286,13 @@ test("Suggest a note gives the model the finding and what is already recorded, a
   assert.match(packet, /- Decision \(2026-11-20\): stg connectors read-only: Do not restart them\. Because Fixed upstream\./);
   assert.match(packet, /- Note \(2026-11-21\): vt02-a: owned by team A, expected until Friday\./, "a note is flattened to one line");
   assert.match(packet, /Write the note\.$/);
+  const leaked = notePacket({
+    environment: "stg",
+    lines: [line],
+    context: { notes: [{ at: "2026-11-21T10:00:00.000Z", text: "the token is xoxb-1234567890-abcdef" }] },
+  });
+  assert.equal(leaked.includes("xoxb-"), false);
+  assert.match(leaked, /Text withheld because it may contain a credential\. See memory\/agent\.md \(note [0-9a-f]{10}\)/);
   assert.match(notePacket({ environment: "stg", lines: [line] }), /Nothing has been recorded yet for this environment\./);
   // The instructions hold the model to the facts, and say what it must not do.
   for (const rule of ["Use only the facts you are given", "If something is not known, say that it is not known", "Do not suggest commands", "do not invent causes, owners, tickets or dates", "At most three sentences"]) {
@@ -2370,16 +2481,27 @@ async function tidyFixture(extra = []) {
 test("tidy proposals are kept only when they make sense against the notes", async () => {
   const { notes, ids } = await tidyFixture();
   const good = JSON.stringify({ actions: [
-    { action: "merge", ids: [ids[0], ids[1]], text: "vt02-a is owned by team A, who know about it. Token xoxb-1234567890-abcdef.", reason: "same fact" },
+    { action: "merge", ids: [ids[0], ids[1]], text: "vt02-a is owned by team A, who know about it.", reason: "same fact" },
     { action: "remove", id: ids[2], reason: "repeated" },
   ] });
   const parsed = parseTidy(`Here you go:\n${good}\nDone.`, notes);
   assert.equal(parsed.proposals.length, 2);
   assert.equal(parsed.dropped, 0);
   assert.equal(parsed.proposals[0].action, "merge");
-  assert.equal(parsed.proposals[0].text.includes("xoxb-"), false, "scrubbed");
+  assert.equal(parsed.proposals[0].text, "vt02-a is owned by team A, who know about it.");
+  const secretMerge = JSON.stringify({ actions: [
+    { action: "merge", ids: [ids[0], ids[1]], text: "vt02-a is owned by team A, who know about it. Token xoxb-1234567890-abcdef.", reason: "same fact" },
+  ] });
+  assert.deepEqual(parseTidy(secretMerge, notes), { proposals: [], dropped: 1 });
   assert.deepEqual(parsed.proposals[0].notes.map((n) => n.id), [ids[0], ids[1]]);
   assert.equal(parsed.proposals[1].notes[0].text, "Prod changes only on Tuesdays.");
+  const leakedReason = JSON.stringify({ actions: [
+    { action: "remove", id: ids[3], reason: "repeated token xoxb-1234567890-abcdef" },
+  ] });
+  const withheldReason = parseTidy(leakedReason, notes);
+  assert.equal(withheldReason.proposals.length, 1);
+  assert.match(withheldReason.proposals[0].reason, /Text withheld because it may contain a credential\. See memory\/agent\.md/);
+  assert.equal(withheldReason.proposals[0].reason.includes("xoxb-"), false);
 
   const bad = JSON.stringify({ actions: [
     { action: "remove", id: "9-ffffff" },
@@ -2398,6 +2520,12 @@ test("tidy proposals are kept only when they make sense against the notes", asyn
   assert.equal(parseTidy('{"actions": "none"}', notes).unreadable, true);
   assert.deepEqual(parseTidy('{"actions": []}', notes), { proposals: [], dropped: 0 });
   assert.match(tidyPacket(notes), new RegExp(`\\[${ids[0]}\\] 2026-\\d\\d-\\d\\d \\[stg\\]: vt02-a is owned by team A\\.`));
+  const leakedPacket = tidyPacket([{ at: "2026-11-21T10:00:00.000Z", environment: "stg", text: "the token is xoxb-1234567890-abcdef" }]);
+  assert.equal(leakedPacket.includes("xoxb-"), false);
+  assert.match(leakedPacket, /Text withheld because it may contain a credential\. See memory\/agent\.md/);
+  const leakedBrief = digestPacket({ environment: "stg", notes: [{ at: "2026-11-21T10:00:00.000Z", text: "the token is xoxb-1234567890-abcdef" }] });
+  assert.equal(leakedBrief.includes("xoxb-"), false);
+  assert.match(leakedBrief, /Text withheld because it may contain a credential\. See memory\/agent\.md/);
   assert.equal(TIDY_SYSTEM_PROMPT.includes("Never invent facts"), true);
 });
 
@@ -2412,6 +2540,7 @@ test("tidy changes are applied to the notes as they are, or refused and nothing 
   await assert.rejects(() => applyTidy(paths.memoryPath, [{ action: "merge", ids: [ids[0], ids[1]], text: " " }]), /needs text/);
   await assert.rejects(() => applyTidy(paths.memoryPath, [{ action: "remove", id: ids[0] }, { action: "remove", id: ids[0] }]), /only one change/);
   await assert.rejects(() => applyTidy(paths.memoryPath, []), (e) => e.status === 400);
+  await assert.rejects(() => applyTidy(paths.memoryPath, [{ action: "merge", ids: [ids[0], ids[1]], text: "vt02-a is owned by team A. Token xoxb-1234567890-abcdef." }]), (error) => error.status === 400);
   assert.equal(await readFileRaw(file, "utf8"), original, "nothing written");
 
   const done = await applyTidy(paths.memoryPath, [
