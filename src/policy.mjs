@@ -1962,6 +1962,7 @@ export function classifyTool(toolName, toolArguments) {
     return confirm(`MCP tool ${leaf} can remove or reset Kafka or registry data.`, "destructive");
   }
   if (mcpMatches(leaf, MCP_WRITE_PARTS)) return confirm(`MCP tool ${leaf} can change Kafka or the registry.`, "write");
+  if (toolName === "mcp__kafka-brokers-mcp__find_under_replicated_partitions") return allow("Read partition replication status.");
   if (MCP_READ_PREFIXES.some((prefix) => leaf.startsWith(prefix))) {
     return allow(`MCP tool ${leaf} is read-only.`);
   }

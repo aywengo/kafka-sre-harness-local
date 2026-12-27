@@ -1,0 +1,53 @@
+import { scrubText } from "./scrub.mjs";
+
+export const SOURCE = "kafka-brokers-mcp";
+export const LIMIT = 16384;
+export const AGE = 60000;
+export const natural = n => Number.isSafeInteger(n) && n >= 0;
+export const literal = s => typeof s === "string" && /^[A-Za-z0-9_][A-Za-z0-9._-]{0,248}$/.test(s) && scrubText(s) === s;
+export const collectors = Object.freeze({
+  list_brokers: "ksre:collector/inspect-broker-health",
+  describe_consumer_group: "ksre:collector/inspect-consumer-group-state",
+  find_under_replicated_partitions: "ksre:collector/inspect-isr-status",
+  get_partitions: "ksre:collector/inspect-isr-status",
+});
+
+// Recompute lag on receipt replay too. The upstream total treats missing
+// log ends as zero, so a total alone cannot establish even zero lag.
+export function validLag(data) {
+  const keys = new Set();
+  let total = 0;
+  if (!Array.isArray(data.offsets) || !data.offsets.length) return false;
+  for (const row of data.offsets) {
+    const key = JSON.stringify([row.topic, row.partition]);
+    if (!literal(row.topic) || keys.has(key) || !natural(row.partition)
+        || !natural(row.current_offset) || !natural(row.log_end_offset)
+        || !natural(row.lag) || row.lag !== row.log_end_offset - row.current_offset) return false;
+    keys.add(key);
+    total += row.lag;
+  }
+  return natural(total) && total === data.total_lag;
+}
+
+export function holdsBrokerReceipt(data, collector, scope, params, receipt) {
+  const binding = scope?.brokerMcp;
+  const age = typeof data.collected_at === "string" ? Date.now() - Date.parse(data.collected_at) : NaN;
+  if (!scope?.ok || !binding || binding.server !== SOURCE || data.source !== SOURCE
+      || data.environment !== scope.clusterName || data.namespace !== scope.namespace
+      || data.kafka_cluster !== scope.kafka || !literal(binding.cluster) || data.cluster !== binding.cluster
+      || !/^[a-f0-9]{64}$/.test(binding.brokerSha256) || data.identity !== binding.brokerSha256
+      || data.status !== "observed" || !(age >= 0 && age <= AGE)
+      || receipt.stderr !== "" || Buffer.byteLength(JSON.stringify(receipt)) > LIMIT
+      || scrubText(receipt.stdout) !== receipt.stdout || collectors[data.tool] !== collector) return false;
+  switch (data.tool) {
+    case "list_brokers":
+      return params.broker_id === undefined && natural(data.broker_count) && data.broker_count > 0;
+    case "describe_consumer_group":
+      return literal(params.group_id) && data.group_id === params.group_id && validLag(data);
+    case "get_partitions":
+    case "find_under_replicated_partitions":
+      return (data.tool === "get_partitions" ? literal(params.topic) && data.topic === params.topic : !params.topic && !("topic" in data))
+        && natural(data.urp_count) && natural(data.offline_partitions);
+    default: return false;
+  }
+}

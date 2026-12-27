@@ -146,7 +146,7 @@ export function renderReport(report) {
     "",
     "## Not checked",
     "",
-    `- ${UNCHECKED[report.playbook] ?? UNCHECKED["strimzi-health"]}`,
+    ...(report.brokerReceipts && ["consumer-lag", "strimzi-health"].includes(report.playbook) ? [] : [`- ${UNCHECKED[report.playbook] ?? UNCHECKED["strimzi-health"]}`]),
     ...report.gaps.map((line) => `- ${line}`),
     "",
     "## Model",

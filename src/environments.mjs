@@ -207,6 +207,7 @@ function normalize(entry, seen) {
     monitoring: asMonitoring(entry.monitoring, name),
     schemaRegistryUrl: entry.schemaRegistryUrl ? String(entry.schemaRegistryUrl) : "",
     bootstrapServers: asList(entry.bootstrapServers),
+    ...(entry.brokerMcp !== undefined && { brokerMcp: entry.brokerMcp }),
     mcp: asList(entry.mcp).map(mcpServerId),
     ownership: asOwnership(entry.ownership, name),
   };

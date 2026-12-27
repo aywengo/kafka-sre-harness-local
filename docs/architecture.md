@@ -159,6 +159,8 @@ The second layer is the containment. `auto` tries Seatbelt, then docker, then po
 | Module | Role |
 | --- | --- |
 | `src/cli.mjs` | Argv, commands, state file |
+| `src/broker-mcp.mjs` | Optional gated loopback reads of Kafka broker inventory, replication and group offsets |
+| `src/broker-receipt.mjs` | Broker identity, freshness and lag checks for diagnostic receipts |
 | `src/triage.mjs` | One incident to a report object |
 | `src/webhooks.mjs` | Opt-in Grafana, PagerDuty and Alertmanager receiver: authenticate, map to one cluster, one local read-only triage report |
 | `src/chat-intake.mjs` | Opt-in intake from a chat channel, without a word about the product: config, one cursor for each channel, catch-up, gaps, the alerts that wait for a source, and the manual-review list. A confirmed alert goes to the same store and triage as a webhook |

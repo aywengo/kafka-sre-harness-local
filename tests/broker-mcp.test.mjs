@@ -1,0 +1,176 @@
+import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { deliver } from "../src/channels.mjs";
+import test from "node:test";
+import assert from "node:assert/strict";
+import { createServer } from "node:http";
+import { createHash } from "node:crypto";
+import { once } from "node:events";
+import { collectBrokerEvidence } from "../src/broker-mcp.mjs";
+import { environmentScope, receiptHash, verifyCollectorReceipt } from "../src/diagnostic-plan.mjs";
+import { triage } from "../src/triage.mjs";
+
+const cluster = "demo";
+const page = (...items) => ({ items, limit: 1000, total: items.length, offset: 0, truncated: false, next: null });
+const partition = { cluster, topic: "orders", partition_id: 0, replicas: [1, 2], leader: -1,
+  in_sync_replicas: [1], error: null, offline: true, under_replicated: true };
+const offset = { topic: "orders", partition: 0, current_offset: 2, log_end_offset: 9, lag: 7, metadata: "password=canary" };
+const group = { group_id: "readers", total_lag: 7, offsets: page(offset) };
+const results = {
+  list_brokers: page({ cluster, broker_id: 1, host: "broker", port: 9092 }),
+  find_under_replicated_partitions: page(partition),
+  get_partitions: page(partition),
+  list_consumer_groups: page({ cluster, group_id: "other" }),
+  describe_consumer_group: group,
+};
+
+async function mock(t) {
+  const calls = [];
+  const replies = structuredClone(results);
+  const server = createServer(async (req, res) => {
+    let body = "";
+    for await (const chunk of req) body += chunk;
+    const { method, params, id } = JSON.parse(body);
+    calls.push({ method, params });
+    if (method === "notifications/initialized") return res.writeHead(202).end();
+    const value = replies[params.name];
+    if (value === "hang") return;
+    if (value === "auth") return res.writeHead(403).end("password=canary");
+    const result = method === "initialize" ? { protocolVersion: params.protocolVersion,
+      serverInfo: { name: "Kafka Brokers MCP Server", version: "1.1.0" } } : { structuredContent: value };
+    res.writeHead(200, { "content-type": "text/event-stream" }).end("event: message\ndata: " + JSON.stringify({ jsonrpc: "2.0", id, result }) + "\n\n");
+  });
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  t.after(() => { server.closeAllConnections(); server.close(); });
+  const binding = { server: "kafka-brokers-mcp", url: `http://127.0.0.1:${server.address().port}/mcp`, cluster,
+    brokerSha256: createHash("sha256").update('[[1,"broker",9092]]').digest("hex") };
+  const env = { name: cluster, kubeContext: "isolated", namespace: "demo", kafka: "sample", brokerMcp: binding, monitoring: false };
+  const config = { environments: [env] };
+  return { calls, replies, binding, env, config, run: params => collectBrokerEvidence(config, env, params) };
+}
+
+const unpack = item => JSON.parse(item.receipt.stdout);
+
+test("triage verifies broker inventory, ISR, named partitions and lag via gated literal reads", async t => {
+  const { config, calls, env } = await mock(t);
+  const commands = [];
+  const report = await triage({ cluster, text: "lag", group_id: "readers", topic: "orders" },
+    { config, noLlm: true, cite: true, verifierFetch: async () => { throw new Error("offline"); }, execImpl: async (bin, args) => {
+      commands.push([bin, ...args]);
+      return { stdout: '{"items":[]}' };
+    } });
+  assert.ok(commands.every(c => c[0] === "kubectl" && c.includes("isolated") && !c.some(x => /secret|exec|delete|patch|apply/i.test(x))));
+  assert.match(report.markdown, /total_lag=7/);
+  assert.ok(report.observedCollectors.includes("ksre:collector/inspect-isr-status"));
+  assert.ok(report.observedCollectors.includes("ksre:collector/inspect-consumer-group-state"));
+  assert.doesNotMatch(JSON.stringify(report), /canary|Consumer lag was not read/);
+  assert.deepEqual(calls.map(c => c.method), ["initialize", "notifications/initialized", ...Array(4).fill("tools/call")]);
+  assert.deepEqual(calls.slice(2).map(c => c.params), [
+    ["list_brokers", { cluster }], ["find_under_replicated_partitions", { cluster_name: cluster }],
+    ["get_partitions", { cluster, topic: "orders" }], ["describe_consumer_group", { cluster, group_id: "readers" }],
+  ].map(([name, args]) => ({ name, arguments: { ...args, limit: 1000, offset: 0 } })));
+  const items = report.brokerReceipts;
+  const outbox = await mkdtemp(join(tmpdir(), "broker-test-"));
+  t.after(() => rm(outbox, { recursive: true, force: true }));
+  const [delivery] = await deliver(report, { outbox });
+  assert.deepEqual(JSON.parse(await readFile(delivery.receiptsFile, "utf8")).receipts, items);
+  assert.doesNotMatch(report.markdown, /current_offset|brokerSha256/);
+  for (const [i, item] of items.entries()) {
+    assert.equal(item.receiptHash, receiptHash(item.receipt));
+    assert.equal(item.predecessor_receipt_hash, items[i - 1]?.receiptHash ?? null);
+    assert.ok(Buffer.byteLength(JSON.stringify(item)) <= 16384);
+  }
+  assert.equal(unpack(items[0]).broker_count, 1);
+  assert.equal(unpack(items[1]).urp_count, 1);
+  assert.equal(unpack(items[2]).offline_partitions, 1);
+  const lag = items[3].receipt;
+  const verify = data => verifyCollectorReceipt("ksre:collector/inspect-consumer-group-state",
+    { ...lag, stdout: JSON.stringify(data) }, environmentScope(env), { group_id: "readers" });
+  assert.ok(verify(unpack(items[3])));
+  for (const patch of [{ identity: null }, { collected_at: "2000-01-01" }, { environment: "other" }, { total_lag: 0 }]) {
+    assert.equal(verify({ ...unpack(items[3]), ...patch }), false);
+  }
+});
+
+test("no group or topic means discovery only and unknown lag", async t => {
+  const { replies, calls, run } = await mock(t);
+  replies.find_under_replicated_partitions = page();
+  const result = await run();
+  assert.equal(unpack(result.receipts[1]).urp_count, 0);
+  assert.deepEqual(calls.slice(2).map(c => c.params.name), ["list_brokers", "find_under_replicated_partitions", "list_consumer_groups"]);
+  assert.match(result.gaps.join(), /lag unknown/);
+});
+
+for (const [name, change] of Object.entries({
+  missing: m => delete m.env.brokerMcp,
+  gate: m => m.binding.cluster = "secret",
+  remote: m => m.binding.url = "http://example.invalid/mcp",
+  authSource: m => m.binding.tokenEnv = "SLACK_TOKEN",
+  badTarget: m => m.binding.cluster = "$(cmd)",
+  unbound: m => delete m.binding.brokerSha256,
+  ambiguous: m => m.config.environments.push({ ...m.env, name: "second" }),
+})) test("no dispatch for " + name, async t => {
+  const m = await mock(t);
+  change(m);
+  const result = await m.run();
+  assert.equal(m.calls.length, 0);
+  assert.ok(result.receipts.every(item => unpack(item).status === "unknown"));
+  if (name === "gate") assert.match(result.gaps[0], /gate refused/);
+});
+
+for (const [name, change] of Object.entries({
+  mismatch: m => m.binding.brokerSha256 = "0".repeat(64),
+  empty: m => m.replies.list_brokers = page(),
+  wrongCluster: m => m.replies.list_brokers.items[0].cluster = "other",
+  auth: m => m.replies.list_brokers = "auth",
+  timeout: m => { m.binding.timeoutMs = 50; m.replies.list_brokers = "hang"; },
+  transport: m => m.binding.url = "http://127.0.0.1:65536/mcp",
+  stale: m => m.replies.list_brokers.collected_at = "2001-01-01",
+  partial: m => m.replies.list_brokers.truncated = true,
+  malformed: m => m.replies.list_brokers.total = 0,
+})) test("unknown and no subsequent tools for " + name, async t => {
+  const m = await mock(t);
+  change(m);
+  const result = await m.run();
+  assert.ok(m.calls.length <= 3);
+  assert.equal(result.observed.length, 0);
+  assert.ok(result.receipts.every(item => unpack(item).status === "unknown"));
+  assert.doesNotMatch(JSON.stringify(result), /canary|broker_count|urp_count|total_lag/);
+});
+
+test("lag requires complete, consistent, bounded offsets", async t => {
+  const { replies, run } = await mock(t);
+  const many = Array.from({ length: 200 }, (_, partition) => ({ ...offset, partition }));
+  for (const patch of [{ total_lag: 0 }, { offsets: page() }, { offsets: page({ ...offset, lag: null }) },
+    { offsets: { ...page(offset), next: 1 } }, { offsets: page(...many), total_lag: 1400 }]) {
+    replies.describe_consumer_group = { ...group, ...patch };
+    const result = await run({ group_id: "readers" });
+    assert.equal(unpack(result.receipts.at(-1)).status, "unknown");
+    assert.doesNotMatch(JSON.stringify(result), /total_lag|canary/);
+  }
+});
+
+test("failed URP and invalid incident targets never substitute a zero or another tool", async t => {
+  const { replies, calls, run } = await mock(t);
+  replies.find_under_replicated_partitions.items[0].offline = false;
+  const bad = await run({ topic: "orders" });
+  assert.equal(unpack(bad.receipts[1]).status, "unknown");
+  assert.deepEqual(bad.checks, []);
+  assert.equal(calls.length, 4);
+  replies.find_under_replicated_partitions = page();
+  for (const params of [{ group_id: "" }, { group_id: "secret" }, { group_id: "x;delete" }, { topic: null }, { topic: "a b" }]) {
+    calls.length = 0;
+    const result = await run(params);
+    assert.deepEqual(calls.slice(2).map(c => c.params.name), ["list_brokers", "find_under_replicated_partitions"]);
+    assert.equal(unpack(result.receipts.at(-1)).status, "unknown");
+  }
+});
+
+test("zero lag requires an actual committed offset and equal log end", async t => {
+  const { replies, run } = await mock(t);
+  replies.describe_consumer_group = { ...group, total_lag: 0, offsets: page({ ...offset, current_offset: 9, lag: 0 }) };
+  const result = await run({ group_id: "readers" });
+  assert.equal(unpack(result.receipts.at(-1)).total_lag, 0);
+});

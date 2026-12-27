@@ -83,6 +83,11 @@ export async function deliver(report, options) {
   }
 
   const results = [{ target: "local", status: "written", file }];
+  if (report.brokerReceipts?.length) {
+    const receiptsFile = path.join(dir, `${id}.broker-receipts.json`);
+    await writeFile(receiptsFile, JSON.stringify({ receipts: report.brokerReceipts }) + "\n", { flag: "wx", mode: 0o600 });
+    results[0].receiptsFile = receiptsFile;
+  }
   const fetchImpl = options.fetchImpl ?? globalThis.fetch;
   // What leaves this machine. The file above is the whole report.
   const external = externalReportMarkdown(report, env);

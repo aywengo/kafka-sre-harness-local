@@ -1,3 +1,4 @@
+import { holdsBrokerReceipt, SOURCE as BROKER_SOURCE } from "./broker-receipt.mjs";
 // Read-only guarded diagnostic chains. A plan is a small tree of literal read
 // commands (an Executable Decision Graph). After each step the harness looks at
 // the scrubbed receipt of that step, and when exactly one successor's guard
@@ -470,7 +471,7 @@ export function environmentScope(environment) {
   if (schemaRegistryUrl !== "" && literalProblem(schemaRegistryUrl, "x")) {
     return { ok: false, reason: "The environment's schemaRegistryUrl is not a plain URL." };
   }
-  return { ok: true, kubeContext, namespace, kafka, clusterName, schemaRegistryUrl };
+  return { ok: true, kubeContext, namespace, kafka, clusterName, schemaRegistryUrl, ...(environment.brokerMcp ? { brokerMcp: environment.brokerMcp } : {}) };
 }
 
 function selector(scope) {
@@ -1089,6 +1090,7 @@ export function verifyCollectorReceipt(collector, receipt, scope, params = {}) {
     const payload = parsedObject(stdout);
     const records = payload ? recordsOf(payload) : [];
     if (payload && (isSecret(payload) || records.some(isSecret))) return false;
+    if (payload?.source === BROKER_SOURCE) return holdsBrokerReceipt(payload, collector, bound, given, receipt);
     if (payload && bound && ![payload, ...records].every((record) => sameTarget(record, bound))) return false;
 
     if (LEGACY_COLLECTORS.has(collector)) {
