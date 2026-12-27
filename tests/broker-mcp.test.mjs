@@ -404,3 +404,23 @@ test("a previous session's exact replies cannot be replayed as fresh evidence", 
   assert.deepEqual(result.observed, []);
   assert.deepEqual(result.checks, []);
 });
+
+test("foreign group or inventory fields stop dispatch on either replication tool before pagination checks", async t => {
+  const { calls, replies, run } = await mock(t);
+  for (const tool of ["find_under_replicated_partitions", "get_partitions"]) {
+    for (const key of ["group_id", "groupId", "expected_inventory", "brokerSha256", "broker_sha256"]) {
+      for (const shape of ["page", "row", "truncated"]) {
+        calls.length = 0;
+        const data = page({ ...partition });
+        data.truncated = shape === "truncated";
+        (shape === "row" ? data.items[0] : data)[key] = key.startsWith("group") ? "foreign" : "0".repeat(64);
+        replies[tool] = data;
+        const result = await run({ topic: "orders", group_id: "readers" });
+        assert.equal(calls.at(-1).params.name, tool);
+        assert.equal(unpack(result.receipts.at(-1)).identity, null);
+        assert.doesNotMatch(JSON.stringify(result), /total_lag|inspect-consumer-group-state/);
+      }
+    }
+    replies[tool] = structuredClone(results[tool]);
+  }
+});

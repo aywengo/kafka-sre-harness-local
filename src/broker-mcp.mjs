@@ -149,7 +149,13 @@ function measurement(raw, scope, pins, tool, params, started) {
     for (const key of Object.keys(entry)) {
       if (Object.hasOwn(targets, key)) {
         if (entry[key] !== targets[key]) throw new IdentityFailure("cluster mismatch");
-      } else if (/cluster|identity|context|namespace|environment|broker_sha|fingerprint/i.test(key)) {
+      } else if (key === "group_id" && tool === "describe_consumer_group") {
+        if (entry[key] !== params.group_id) throw new IdentityFailure("group mismatch");
+      } else if (key === "group_id" && tool === "list_consumer_groups" && entry !== page) {
+        // Discovery returns one group ID per row.
+        continue;
+      } else if (/cluster|identity|context|namespace|environment|brokersha|fingerprint|inventory|groupid|expectedbrokers/i.test(
+        key.replace(/[^A-Za-z0-9]/g, ""))) {
         throw new IdentityFailure("unrecognized identity");
       }
     }
@@ -167,9 +173,6 @@ function measurement(raw, scope, pins, tool, params, started) {
   let time = Infinity;
   for (const entry of entries) {
     requireRead(entry && typeof entry === "object" && !Array.isArray(entry));
-    if (tool === "describe_consumer_group" && "group_id" in entry) {
-      requireRead(entry.group_id === params.group_id, "group mismatch");
-    }
     if ("collected_at" in entry) {
       const stamp = typeof entry.collected_at === "string" ? Date.parse(entry.collected_at) : NaN;
       requireRead(stamp <= Date.now() && Date.now() - stamp <= AGE, "stale evidence");
