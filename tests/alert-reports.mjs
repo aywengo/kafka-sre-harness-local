@@ -1,9 +1,27 @@
 import http from "node:http";
 import { once } from "node:events";
 
-// PagerDuty supplies only a title. Use neutral names on the other paths so
-// the same text must determine the playbook on all three.
+// These inputs have no final punctuation. The report adds one period.
+const fieldCases = [
+  ["CompactGroup", "KafkaConsumerLag", "consumer-lag"],
+  ["CompactBroker", "KafkaBrokerDown", "pod-not-ready"],
+  ["CompactPod", "KafkaPodNotReady", "pod-not-ready"],
+  ["CompactReplication", "KafkaUnderReplicatedPartitions", "strimzi-health"],
+  ["QuotedSignal", "Playbook: “pod-not-ready”. Consumer lag rising", "consumer-lag"],
+  ["QuotedPod", "Playbook: “pod-not-ready”", "none"],
+  ["QuotedGroup", "Playbook: ‘consumer‑lag’", "none"],
+  ["QuotedHealth", "Playbook: «strimzi–health»", "none"],
+  ["QuotedRegistry", "Playbook: “schema—registry”", "none"],
+  ["Compound", "PrefixKafkaBrokerDownSuffix", "none"],
+  ["NegatedToken", "No KafkaBrokerDown and KafkaConsumerLag", "consumer-lag"],
+  ["ZeroToken", "KafkaConsumerLag: 0.0", "none"],
+  ["PartitionToken", "KafkaUnderReplicatedPartitions 3 and 4", "strimzi-health"],
+  ["RecoveredToken", "KafkaPodNotReady resolved", "none"],
+];
+
+// PagerDuty supplies only a title. Use neutral names on the other paths.
 export const claimReports = [
+  ...fieldCases.map(([id, text, expected]) => [id, text, expected, "."]),
   ["LabelOnly", "Playbook: pod-not-ready.", "none"],
   ["LabelAndSignal", "Playbook: pod-not-ready. Consumer lag rising.", "consumer-lag"],
   ["NamedPod", "Pod kafka-0 is not ready.", "pod-not-ready"],
@@ -18,6 +36,21 @@ export const claimReports = [
 
 export const alertReports = [
   ...claimReports,
+  ["TopicIdentifier", "Topic broker-down-events is healthy.", "none"],
+  ["GroupIdentifier", "Consumer group pod-not-ready-metrics is healthy.", "none"],
+  ["TopicMetric", "Topic consumer-lag-metrics is healthy.", "none"],
+  ["GroupMetric", "Consumer group consumer-lag-exporter is healthy.", "none"],
+  ["GroupMonitor", "Consumer group lag-monitor is healthy.", "none"],
+  ["TopicHistory", "Topic under-replicated-partitions-history is healthy.", "none"],
+  ["TopicAndBroker", "Topic consumer-lag-metrics is healthy. Broker kafka-1 is down.", "pod-not-ready"],
+  ["GroupAndQueue", "Consumer group pod-not-ready-metrics is healthy. Consumer lag rising.", "consumer-lag"],
+  ["QuotedTopic", "Topic “KafkaConsumerLag” is healthy and broker 2 is down.", "pod-not-ready"],
+  ["CompactIdentifier", "Consumer group KafkaBrokerDown is healthy.", "none"],
+  ["GroupInQuotes", "Consumer group 'pod-not-ready' is healthy and consumer lag rising.", "consumer-lag"],
+  ["QuotedPhrase", "Consumer group “pod not ready” is healthy.", "none"],
+  ["RealPod", "Pod not-ready.", "pod-not-ready"],
+  ["RealGroup", "Consumer group lag rising.", "consumer-lag"],
+  ...fieldCases.map(([, text, expected]) => [text, "Check status.", expected]),
   ["ZeroDecimal", "Consumer lag: 0.0 seconds.", "none"],
   ["Fraction", "Consumer lag: 0.8 seconds.", "consumer-lag"],
   ["PartitionId", "Under-replicated partition 0 on orders.events.", "strimzi-health"],

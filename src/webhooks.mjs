@@ -418,6 +418,8 @@ function boundField(value, max) {
 
 const ALERT_NAMES = new Map([
   ["kafkaconsumerlag", "consumer lag"],
+  ["kafkaconsumerlaghigh", "consumer lag high"],
+  ["kafkahealthy", "healthy"],
   ["kafkabrokerdown", "broker down"],
   ["kafkapodnotready", "pod not ready"],
   ["kafkaunderreplicatedpartitions", "under replicated partitions"],
@@ -429,17 +431,33 @@ const ALERT_SYMPTOMS = [
   ["consumer-lag", /\b(?:consumer(?: group)?|group|kafka) lag\b|^(?:high )?lag\b/g],
 ];
 
+// Mask identifiers before expanding aliases or separators. Keep the noun
+// so "broker kafka-1 is down" and "group orders-indexer lag rising" still
+// describe their own symptoms. Plain words such as "group lag" stay intact.
+function maskIdentifier(match, noun, identifier) {
+  if (/^not[\p{Dash_Punctuation}_]ready$/iu.test(identifier)) return match;
+  if (/[\p{Quotation_Mark}`._\p{Dash_Punctuation}]/u.test(identifier)
+      || ALERT_NAMES.has(identifier.toLowerCase())) return noun;
+  return match;
+}
+
+// Normalize only the bounded, scrubbed copy used for matching. Alert names,
+// titles and descriptions keep their original spelling in the report.
+function symptomWords(field) {
+  return (field || "")
+    .replace(/\b(topic|group|pod|broker)\s+([`\p{Quotation_Mark}][^`\p{Quotation_Mark}]+[`\p{Quotation_Mark}]|[\p{L}\p{N}_]+(?:[.\p{Dash_Punctuation}][\p{L}\p{N}_]+)*)/giu, maskIdentifier)
+    .toLowerCase()
+    .replace(/\p{Dash_Punctuation}/gu, "-")
+    .replace(/\bplaybook\s*:\s*[`\p{Quotation_Mark}]?(?:consumer-lag|pod-not-ready|strimzi-health|schema-registry|none)\b[`\p{Quotation_Mark}]?/gu, " ")
+    .replace(/[\p{L}\p{N}_]+/gu, (token) => ALERT_NAMES.get(token) ?? token)
+    .replace(/\b\w+(?:-\w+)+ lag(?= (?:is )?(?:growing|rising|high)\b)/g, "group lag")
+    .replace(/[-_\s]+/g, " ");
+}
+
 function alertSymptoms(field) {
   const active = new Set();
   const inactive = new Set();
-  // Keep the original text for display. A literal playbook label is not a symptom.
-  const words = (field || "").replace(/\p{Dash_Punctuation}/gu, "-")
-    .replace(/\bplaybook\s*:\s*["'`]?(?:consumer-lag|pod-not-ready|strimzi-health|schema-registry|none)\b["'`]?/gi, " ")
-    // Remove a resource identifier before splitting hyphenated symptom names.
-    .replace(/\b(pod|broker)\s+[a-z0-9]+(?:[.-][a-z0-9]+)+(?=\s+(?:is\s+)?(?:not ready|down|unavailable)\b)/gi, "$1")
-    .toLowerCase()
-    .replace(/\b\w+(?:-\w+)+ lag(?= (?:is )?(?:growing|rising|high)\b)/g, "group lag")
-    .replace(/[-_\s]+/g, " ");
+  const words = symptomWords(field);
   for (const part of words.split(/[,;!?]|\.(?!\d)|\bbut\b/)) {
     const clause = part.trim();
     for (const [playbook, symptom] of ALERT_SYMPTOMS) {
@@ -462,11 +480,7 @@ function alertSymptoms(field) {
 // Only choose report labels here. The generic classifier can enable a registry
 // probe, so even an unmatched alert needs an explicit playbook.
 export function alertPlaybook(name, claim) {
-  // Split camel case only on alert identifiers. Provider prose may use
-  // arbitrary capitalization within words.
-  const id = (name || "").trim();
-  const named = alertSymptoms(ALERT_NAMES.get(id.toLowerCase())
-    ?? id.replace(/([a-z])([A-Z][a-z])/g, "$1 $2"));
+  const named = alertSymptoms(name);
   if (named.healthy && !named.active.size) return "none";
   const reported = alertSymptoms(claim);
   // A zero count in the description cancels only the corresponding alert

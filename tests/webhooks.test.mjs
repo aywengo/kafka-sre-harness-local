@@ -328,23 +328,28 @@ test("alert playbooks prefer the named symptom and ignore unrelated words", () =
   }
 });
 
-for (const [name, description, playbook] of alertReports) {
-  test(`Grafana reports ${playbook} for ${name} with one sentence ending`, async () => {
-    const box = await harness({ config: await exampleConfig() });
-    const payload = JSON.parse(await fixture("grafana-firing.json"));
-    payload.alerts[0].labels.alertname = name;
-    payload.alerts[0].annotations = { description };
-    const body = Buffer.from(JSON.stringify(payload));
-    await deliver(box.runtime, "grafana", "grafana-orders", body, grafanaHeaders(body));
-    const [file] = await reportsOf(box.runtime.outbox);
-    const report = await readFile(path.join(box.runtime.outbox, "webhooks", file), "utf8");
-    assert.ok(report.includes(`Playbook: ${playbook}\n`));
-    assert.ok(report.includes(`Claim: ${description} Provider:`));
-    assert.equal(report.includes(LAG_UNVERIFIED), playbook === "consumer-lag");
-    if (playbook === "none") assert.doesNotMatch(report, /Broker under-replication was not counted/);
-    assertGetsOnly(box.calls);
-    assert.equal(box.fetches.length, 0);
-  });
+for (const [name, description, playbook, suffix = ""] of alertReports) {
+  for (const provider of ["grafana", "alertmanager"]) {
+    const source = provider === "grafana" ? "Grafana" : "Alertmanager";
+    test(`${source} reports ${playbook} for ${name} with one sentence ending`, async () => {
+      const box = await harness({ config: await exampleConfig() });
+      const payload = JSON.parse(await fixture(`${provider}-firing.json`));
+      payload.alerts[0].labels.alertname = name;
+      payload.alerts[0].annotations = { description };
+      const body = Buffer.from(JSON.stringify(payload));
+      const headers = provider === "grafana" ? grafanaHeaders(body) : bearerHeaders();
+      await deliver(box.runtime, provider, `${provider}-orders`, body, headers, { encrypted: true });
+      const [file] = await reportsOf(box.runtime.outbox);
+      const report = await readFile(path.join(box.runtime.outbox, "webhooks", file), "utf8");
+      assert.ok(report.includes(`Playbook: ${playbook}\n`));
+      assert.ok(report.includes(`Claim: ${description}${suffix} Provider:`));
+      assert.equal(report.includes(LAG_UNVERIFIED), playbook === "consumer-lag");
+      if (playbook === "none") assert.doesNotMatch(report, /Broker under-replication was not counted/);
+      assert.equal(box.calls.length, 3);
+      assertGetsOnly(box.calls);
+      assert.equal(box.fetches.length, 0);
+    });
+  }
 }
 
 test("alert words that name a registry do not select a playbook or a fetch", async (t) => {
@@ -546,7 +551,7 @@ test("mapping misses, mixed groups, and truncated groups stay inside the local r
   assertGetsOnly(box.calls);
 });
 
-for (const [name, title, playbook] of claimReports) {
+for (const [name, title, playbook, suffix = ""] of claimReports) {
   test(`PagerDuty reports ${playbook} for ${name}`, async () => {
     const box = await harness({ config: await exampleConfig() });
     const payload = JSON.parse(await fixture("pagerduty-triggered.json"));
@@ -556,7 +561,7 @@ for (const [name, title, playbook] of claimReports) {
     const [file] = await reportsOf(box.runtime.outbox);
     const report = await readFile(path.join(box.runtime.outbox, "webhooks", file), "utf8");
     assert.ok(report.includes(`Playbook: ${playbook}\n`));
-    assert.ok(report.includes(`Claim: ${title} Provider:`));
+    assert.ok(report.includes(`Claim: ${title}${suffix} Provider:`));
     assert.equal(report.includes(LAG_UNVERIFIED), playbook === "consumer-lag");
     assert.equal(box.calls.length, 3);
     assertGetsOnly(box.calls);

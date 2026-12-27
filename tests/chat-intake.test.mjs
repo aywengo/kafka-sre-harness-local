@@ -349,7 +349,7 @@ test("a second listener on the same cursor file does not start", async (t) => {
 
 // ---- the supported notifications ---------------------------------------------
 
-for (const [name, description, playbook] of alertReports) {
+for (const [name, description, playbook, suffix = ""] of alertReports) {
   test(`Slack intake uses the confirmed ${name} for the ${playbook} report`, CONNECTS, async (t) => {
     const box = await world(t);
     const [alert] = box.providers.alertmanager;
@@ -360,11 +360,26 @@ for (const [name, description, playbook] of alertReports) {
     const [file] = await box.reports();
     const report = await readFile(path.join(box.files.outbox, "webhooks", file), "utf8");
     assert.ok(report.includes(`Playbook: ${playbook}\n`));
-    assert.ok(report.includes(`Claim: ${description} Provider:`));
+    assert.ok(report.includes(`Claim: ${description}${suffix} Provider:`));
     assert.equal(report.includes("Consumer lag is unverified"), playbook === "consumer-lag");
     assert.equal(box.reads.length, 3);
   });
 }
+
+test("Slack intake uses the confirmed zero lag to cancel the named KafkaConsumerLag alert", CONNECTS, async (t) => {
+  const box = await world(t);
+  const [alert] = box.providers.alertmanager;
+  alert.labels.alertname = "KafkaConsumerLag";
+  alert.annotations = { description: "Consumer lag: 0." };
+  const run = await box.connected();
+  await box.post(run, "alertmanager-line");
+  const [file] = await box.reports();
+  const report = await readFile(path.join(box.files.outbox, "webhooks", file), "utf8");
+  assert.match(report, /^Playbook: none$/m);
+  assert.match(report, /Claim: Consumer lag: 0\. Provider:/);
+  assert.doesNotMatch(report, /Consumer lag (?:was not read|is unverified)|offsets were not read/);
+  assert.equal(box.reads.length, 3);
+});
 
 test("confirmed Slack schema words never probe the configured registry", CONNECTS, async (t) => {
   const registry = await mockRegistry(t);
