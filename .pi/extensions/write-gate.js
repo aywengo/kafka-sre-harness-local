@@ -16,7 +16,7 @@ import { loadOptionEvalConfig, resolveOptionScorerOptions } from "../../src/opti
 import { formatAskChoiceList, formatAskOptionScore, scoreAskOption, scoreAskOptions } from "../../src/option-scorer.mjs";
 import { reviewVisibleText } from "../../src/verifier-proposals.mjs";
 import { preParseArguments, schemaForToolName } from "../../src/provider-argument-guard.mjs";
-import { payloadStillSecret, scrubProjection, scrubStructured } from "../../src/scrub.mjs";
+import { checkedSnapshot, payloadStillSecret, scrubProjection, scrubStructured } from "../../src/scrub.mjs";
 import { freshRepairState, nextRepairStep, pendingRepairBanner, resolveMaxRetries, reviewFailureBanner, verificationRecord, verificationSummary } from "../../src/verifier-repair.mjs";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../..");
@@ -493,46 +493,277 @@ export default function writeGate(pi, options = {}) {
   const refused = { action: "deny" };
   // Raw provider fragments for this turn, keyed by tool-call id and by index.
   // There is no session-wide wildcard: a refused call does not block the next one.
-  const argumentFragments = new Map();
+  const argumentBuffers = [];
+  const argumentFragmentsById = new Map();
+  const openBuffersByIndex = new Map();
   const argumentVerdicts = new Map();
+  const syntheticVerdicts = [];
 
   function resetArgumentState() {
-    argumentFragments.clear();
+    argumentBuffers.length = 0;
+    argumentFragmentsById.clear();
+    openBuffersByIndex.clear();
     argumentVerdicts.clear();
+    syntheticVerdicts.length = 0;
   }
 
-  function noteFragment({ id, index, name, piece }) {
+  function isCompleteJsonObject(text) {
+    if (typeof text !== "string") return false;
+    const trimmed = text.trim();
+    if (!trimmed.startsWith("{") || !trimmed.endsWith("}")) return false;
+    try {
+      const parsed = JSON.parse(trimmed);
+      return Boolean(parsed) && typeof parsed === "object" && !Array.isArray(parsed);
+    } catch {
+      return false;
+    }
+  }
+
+  function closeBuffer(buf) {
+    if (!buf || buf.closed) return;
+    buf.closed = true;
+    if (Number.isInteger(buf.index)) {
+      const open = openBuffersByIndex.get(`index:${buf.index}`);
+      if (open) {
+        open.delete(buf);
+        if (open.size === 0) openBuffersByIndex.delete(`index:${buf.index}`);
+      }
+    }
+  }
+
+  function closeIndex(index, id) {
+    if (typeof id === "string" && id) {
+      const byId = argumentFragmentsById.get(id);
+      if (byId) closeBuffer(byId);
+      return;
+    }
+    if (!Number.isInteger(index)) return;
+    const open = openBuffersByIndex.get(`index:${index}`);
+    if (!open) return;
+    if (open.size === 1) {
+      closeBuffer([...open][0]);
+    } else if (open.size > 1) {
+      for (const buf of open) buf.conflict = true;
+    }
+  }
+
+  function serializeArguments(args) {
+    if (typeof args === "string") return { ok: true, text: args };
+    if (args === undefined) return { ok: true, text: "{}" };
+    if (args === null || typeof args !== "object" || Array.isArray(args)) {
+      return { ok: false, text: "" };
+    }
+    try {
+      const text = JSON.stringify(args);
+      if (typeof text !== "string") return { ok: false, text: "" };
+      return { ok: true, text };
+    } catch {
+      return { ok: false, text: "" };
+    }
+  }
+
+  function noteFragment({ id, altId, index, name, piece, complete, close = false, invalid = false, allowSyntheticId = false }) {
     const indexKey = Number.isInteger(index) ? `index:${index}` : null;
     const idKey = typeof id === "string" && id ? id : null;
-    if (!indexKey && !idKey) return;
-    let buf = (idKey && argumentFragments.get(idKey)) || (indexKey && argumentFragments.get(indexKey)) || null;
-    if (!buf) buf = { id: "", index: null, name: "", parts: [] };
-    if (idKey) buf.id = idKey;
-    if (Number.isInteger(index)) buf.index = index;
-    if (typeof name === "string" && name) buf.name = name;
+    const altIdKey = typeof altId === "string" && altId && altId !== idKey ? altId : null;
+    if (!indexKey && !idKey && !altIdKey && !allowSyntheticId) return;
+
+    let buf = null;
+    if (idKey || altIdKey) {
+      const byPrimary = idKey ? argumentFragmentsById.get(idKey) : null;
+      const byAlt = altIdKey ? argumentFragmentsById.get(altIdKey) : null;
+      if (byPrimary && byAlt && byPrimary !== byAlt) {
+        byPrimary.conflict = true;
+        byAlt.conflict = true;
+        return;
+      }
+      buf = byPrimary || byAlt || null;
+      if (!buf && indexKey) {
+        const open = openBuffersByIndex.get(indexKey);
+        if (open) {
+          // If a prior buffer at this index already holds a complete JSON object,
+          // treat it as sequentially finished before binding the new tool call.
+          for (const candidate of [...open]) {
+            if (candidate.ids.size > 0 && isCompleteJsonObject(candidate.parts.join(""))) {
+              closeBuffer(candidate);
+            }
+          }
+          // Only attach a new id to an earlier id-less buffer when unambiguous.
+          const idless = [...open].filter((candidate) => candidate.ids.size === 0);
+          if (open.size === 1 && idless.length === 1) buf = idless[0];
+        }
+      }
+    } else if (indexKey) {
+      const open = openBuffersByIndex.get(indexKey);
+      if (open && open.size > 1) {
+        // Ambiguous ID-less continuation when multiple open calls collide on the same index: fail closed.
+        for (const candidate of open) candidate.conflict = true;
+        return;
+      }
+      if (open && open.size === 1) buf = [...open][0];
+    }
+
+    if (!buf) {
+      buf = {
+        ids: new Set(),
+        callId: "",
+        itemId: "",
+        index: null,
+        name: "",
+        parts: [],
+        conflict: false,
+        closed: false,
+        allowSyntheticId: Boolean(allowSyntheticId),
+      };
+      argumentBuffers.push(buf);
+    }
+
+    if (idKey) {
+      buf.ids.add(idKey);
+      if (altIdKey || !buf.callId) buf.callId = idKey;
+      argumentFragmentsById.set(idKey, buf);
+    }
+    if (altIdKey) {
+      buf.ids.add(altIdKey);
+      buf.itemId = altIdKey;
+      argumentFragmentsById.set(altIdKey, buf);
+    }
+    if (Number.isInteger(index)) {
+      buf.index = index;
+      if (!buf.closed) {
+        let open = openBuffersByIndex.get(indexKey);
+        if (!open) {
+          open = new Set();
+          openBuffersByIndex.set(indexKey, open);
+        }
+        open.add(buf);
+      }
+    }
+    if (typeof name === "string" && name) {
+      if (buf.name && buf.name !== name) buf.conflict = true;
+      else buf.name = name;
+    }
+    if (invalid) buf.conflict = true;
     if (typeof piece === "string" && piece) buf.parts.push(piece);
-    if (idKey) argumentFragments.set(idKey, buf);
-    if (indexKey) argumentFragments.set(indexKey, buf);
+    if (typeof complete === "string") {
+      if (buf.parts.length === 0) buf.parts.push(complete);
+      else if (buf.parts.join("") !== complete) buf.conflict = true;
+    }
+    if (close) closeBuffer(buf);
+  }
+
+  function consumeGoogleParts(parts) {
+    if (!Array.isArray(parts)) return;
+    for (const part of parts) {
+      if (!part || typeof part !== "object") continue;
+      const fc = part.functionCall ?? part.function_call;
+      if (!fc || typeof fc !== "object") continue;
+      const id = typeof fc.id === "string" && fc.id ? fc.id : null;
+      const name = typeof fc.name === "string" ? fc.name : "";
+      if (typeof fc.args === "string") {
+        noteFragment({ id, name, piece: fc.args, allowSyntheticId: !id });
+      } else {
+        const ser = serializeArguments(fc.args);
+        noteFragment({ id, name, complete: ser.ok ? ser.text : undefined, invalid: !ser.ok, allowSyntheticId: !id });
+      }
+    }
+  }
+
+  function consumeBedrockToolUseStart(source, container) {
+    const inner = container?.toolUse ?? container?.tool_use ?? container;
+    if (!inner || typeof inner !== "object") return;
+    const idx = source.contentBlockIndex ?? source.content_block_index ?? source.index ?? inner.contentBlockIndex ?? inner.index;
+    const id = inner.toolUseId ?? inner.tool_use_id ?? inner.id ?? source.toolUseId ?? source.tool_use_id ?? source.id;
+    const name = inner.name ?? source.name;
+    if (Object.hasOwn(inner, "input") && inner.input !== undefined) {
+      if (typeof inner.input === "string") {
+        noteFragment({ id, index: idx, name, piece: inner.input });
+      } else {
+        const ser = serializeArguments(inner.input);
+        noteFragment({ id, index: idx, name, complete: ser.ok ? ser.text : undefined, invalid: !ser.ok });
+      }
+    } else {
+      noteFragment({ id, index: idx, name, piece: "" });
+    }
+  }
+
+  function consumeBedrockToolUseDelta(source, container) {
+    const inner = container?.toolUse ?? container?.tool_use ?? container;
+    if (!inner || typeof inner !== "object") return;
+    const idx = source.contentBlockIndex ?? source.content_block_index ?? source.index ?? inner.contentBlockIndex ?? inner.index;
+    const id = inner.toolUseId ?? inner.tool_use_id ?? inner.id ?? source.toolUseId ?? source.tool_use_id ?? source.id;
+    const name = inner.name ?? source.name;
+    const rawInput = inner.input ?? (typeof source.delta === "string" ? source.delta : source.delta?.input);
+    if (typeof rawInput === "string") {
+      noteFragment({ id, index: idx, name, piece: rawInput });
+    } else if (rawInput !== undefined) {
+      const ser = serializeArguments(rawInput);
+      noteFragment({ id, index: idx, name, complete: ser.ok ? ser.text : undefined, invalid: !ser.ok });
+    }
   }
 
   function consumeStreamData(data) {
     if (!data || typeof data !== "object") return;
+    // Mistral SDK CompletionEvent wraps the chunk under data.data.
+    if (data.data && typeof data.data === "object" && !Array.isArray(data.data)
+      && (Array.isArray(data.data.choices) || typeof data.data.type === "string")) {
+      consumeStreamData(data.data);
+    }
+
+    // OpenAI Chat Completions and Mistral Chat Completions (delta.tool_calls / delta.toolCalls / message.tool_calls / message.toolCalls).
     const choices = data.choices;
     if (Array.isArray(choices)) {
       for (const choice of choices) {
-        const calls = choice?.delta?.tool_calls;
-        if (!Array.isArray(calls)) continue;
+        const deltaCalls = choice?.delta?.tool_calls ?? choice?.delta?.toolCalls;
+        const messageCalls = choice?.message?.tool_calls ?? choice?.message?.toolCalls;
+        const calls = Array.isArray(deltaCalls) ? deltaCalls : (Array.isArray(messageCalls) ? messageCalls : null);
+        if (!calls) continue;
+        const isCompleteMessage = !Array.isArray(deltaCalls) && Array.isArray(messageCalls);
         for (const call of calls) {
           if (!call || typeof call !== "object") continue;
-          noteFragment({
-            id: call.id,
-            index: call.index,
-            name: call.function?.name,
-            piece: call.function?.arguments,
-          });
+          const fn = call.function;
+          const rawArgs = fn?.arguments;
+          if (typeof rawArgs === "string") {
+            noteFragment({
+              id: call.id,
+              index: call.index,
+              name: fn?.name,
+              ...(isCompleteMessage ? { complete: rawArgs } : { piece: rawArgs }),
+            });
+          } else if (rawArgs !== undefined) {
+            const ser = serializeArguments(rawArgs);
+            noteFragment({
+              id: call.id,
+              index: call.index,
+              name: fn?.name,
+              complete: ser.ok ? ser.text : undefined,
+              invalid: !ser.ok,
+            });
+          } else {
+            noteFragment({ id: call.id, index: call.index, name: fn?.name, piece: "" });
+          }
         }
       }
     }
+
+    // Mistral Conversations API (function.call.delta / function.call.done).
+    if (data.type === "function.call.delta" || data.type === "function.call.done") {
+      const id = data.tool_call_id ?? data.toolCallId ?? data.id;
+      const idx = data.index ?? data.output_index;
+      const name = data.name ?? data.function?.name;
+      const rawArgs = data.arguments ?? data.delta ?? data.function?.arguments;
+      const isDone = data.type === "function.call.done";
+      if (typeof rawArgs === "string") {
+        noteFragment({ id, index: idx, name, ...(isDone ? { complete: rawArgs, close: true } : { piece: rawArgs }) });
+      } else if (rawArgs !== undefined) {
+        const ser = serializeArguments(rawArgs);
+        noteFragment({ id, index: idx, name, complete: ser.ok ? ser.text : undefined, close: isDone, invalid: !ser.ok });
+      } else {
+        noteFragment({ id, index: idx, name, piece: "", close: isDone });
+      }
+    }
+
+    // Anthropic Messages content_block_start / content_block_delta / content_block_stop.
     const block = data.content_block;
     if (data.type === "content_block_start" && block?.type === "tool_use") {
       noteFragment({ id: block.id, index: data.index, name: block.name, piece: "" });
@@ -540,20 +771,153 @@ export default function writeGate(pi, options = {}) {
     if (data.type === "content_block_delta" && data.delta?.type === "input_json_delta") {
       noteFragment({ id: block?.id, index: data.index, piece: data.delta.partial_json });
     }
+    if (data.type === "content_block_stop") {
+      closeIndex(data.index, block?.id);
+    }
+
+    // OpenAI Responses API (response.output_item.added, response.function_call_arguments.delta/done, response.output_item.done, response.completed).
+    if (data.type === "response.output_item.added" && data.item?.type === "function_call") {
+      noteFragment({
+        id: data.item.call_id ?? data.item.id,
+        altId: data.item.call_id ? data.item.id : null,
+        index: data.output_index,
+        name: data.item.name,
+        piece: typeof data.item.arguments === "string" ? data.item.arguments : "",
+      });
+    }
+    if (data.type === "response.function_call_arguments.delta") {
+      noteFragment({
+        id: data.call_id ?? data.item_id,
+        altId: data.call_id ? data.item_id : null,
+        index: data.output_index,
+        name: data.name,
+        piece: typeof data.delta === "string" ? data.delta : "",
+      });
+    }
+    if (data.type === "response.function_call_arguments.done") {
+      const rawArgs = data.arguments;
+      const ser = typeof rawArgs === "string" ? { ok: true, text: rawArgs } : serializeArguments(rawArgs);
+      noteFragment({
+        id: data.call_id ?? data.item_id,
+        altId: data.call_id ? data.item_id : null,
+        index: data.output_index,
+        name: data.name,
+        complete: ser.ok ? ser.text : undefined,
+        close: true,
+        invalid: !ser.ok,
+      });
+    }
+    if (data.type === "response.output_item.done" && data.item?.type === "function_call") {
+      const rawArgs = data.item.arguments;
+      const ser = typeof rawArgs === "string" ? { ok: true, text: rawArgs } : serializeArguments(rawArgs);
+      noteFragment({
+        id: data.item.call_id ?? data.item.id,
+        altId: data.item.call_id ? data.item.id : null,
+        index: data.output_index,
+        name: data.item.name,
+        complete: ser.ok ? ser.text : undefined,
+        close: true,
+        invalid: !ser.ok,
+      });
+    }
+    if (data.type === "response.completed" && Array.isArray(data.response?.output)) {
+      for (let i = 0; i < data.response.output.length; i += 1) {
+        const item = data.response.output[i];
+        if (item?.type !== "function_call") continue;
+        const rawArgs = item.arguments;
+        const ser = typeof rawArgs === "string" ? { ok: true, text: rawArgs } : serializeArguments(rawArgs);
+        noteFragment({
+          id: item.call_id ?? item.id,
+          altId: item.call_id ? item.id : null,
+          index: i,
+          name: item.name,
+          complete: ser.ok ? ser.text : undefined,
+          close: true,
+          invalid: !ser.ok,
+        });
+      }
+    }
+
+    // AWS Bedrock ConverseStream (contentBlockStart / contentBlockDelta / contentBlockStop / toolUseStart / toolUseDelta / toolUseStop).
+    const cbStart = data.contentBlockStart ?? (data.type === "contentBlockStart" ? data : null);
+    if (cbStart && typeof cbStart === "object" && (cbStart.start?.toolUse || cbStart.start?.tool_use)) {
+      consumeBedrockToolUseStart(cbStart, cbStart.start);
+    }
+    const cbDelta = data.contentBlockDelta ?? (data.type === "contentBlockDelta" ? data : null);
+    if (cbDelta && typeof cbDelta === "object" && (cbDelta.delta?.toolUse || cbDelta.delta?.tool_use)) {
+      consumeBedrockToolUseDelta(cbDelta, cbDelta.delta);
+    }
+    const cbStop = data.contentBlockStop ?? (data.type === "contentBlockStop" ? data : null);
+    if (cbStop && typeof cbStop === "object") {
+      closeIndex(cbStop.contentBlockIndex ?? cbStop.content_block_index ?? cbStop.index);
+    }
+    const tuStart = data.toolUseStart ?? (data.type === "toolUseStart" ? data : null);
+    if (tuStart && typeof tuStart === "object") {
+      consumeBedrockToolUseStart(tuStart, tuStart);
+    }
+    const tuDelta = data.toolUseDelta ?? (data.type === "toolUseDelta" ? data : null);
+    if (tuDelta && typeof tuDelta === "object") {
+      consumeBedrockToolUseDelta(tuDelta, tuDelta);
+    }
+    const tuStop = data.toolUseStop ?? (data.type === "toolUseStop" ? data : null);
+    if (tuStop && typeof tuStop === "object") {
+      closeIndex(tuStop.contentBlockIndex ?? tuStop.content_block_index ?? tuStop.index, tuStop.toolUseId ?? tuStop.tool_use_id ?? tuStop.id);
+    }
+
+    // Google Gemini stream chunks (candidates[].content.parts[], response.candidates[], parts[], functionCall).
+    let consumedGoogle = false;
+    if (Array.isArray(data.candidates)) {
+      consumedGoogle = true;
+      for (const candidate of data.candidates) consumeGoogleParts(candidate?.content?.parts);
+    }
+    if (Array.isArray(data.response?.candidates)) {
+      consumedGoogle = true;
+      for (const candidate of data.response.candidates) consumeGoogleParts(candidate?.content?.parts);
+    }
+    if (Array.isArray(data.content?.parts)) {
+      consumedGoogle = true;
+      consumeGoogleParts(data.content.parts);
+    } else if (Array.isArray(data.parts)) {
+      consumedGoogle = true;
+      consumeGoogleParts(data.parts);
+    }
+    if (data.functionCall || data.function_call) {
+      consumedGoogle = true;
+      consumeGoogleParts([data]);
+    }
+    if (!consumedGoogle && Array.isArray(data.functionCalls)) {
+      consumeGoogleParts(data.functionCalls.map((fc) => ({ functionCall: fc })));
+    }
   }
 
   function finalizeArgumentBuffers() {
-    const seen = new Set();
-    for (const buf of argumentFragments.values()) {
-      if (seen.has(buf)) continue;
-      seen.add(buf);
+    for (const buf of argumentBuffers) {
       const raw = buf.parts.join("");
-      const verdict = preParseArguments(raw, schemaForToolName(buf.name));
-      const key = buf.id || (Number.isInteger(buf.index) ? `index:${buf.index}` : "");
-      if (!key) continue;
-      argumentVerdicts.set(key, { ...verdict, name: buf.name });
+      const verdict = buf.conflict
+        ? { forward: false, reason: "Conflicting tool call stream fragments." }
+        : preParseArguments(raw, schemaForToolName(buf.name));
+      const entry = { ...verdict, name: buf.name };
+      if (buf.ids.size > 0) {
+        const keys = new Set(buf.ids);
+        if (buf.callId && buf.itemId && buf.callId !== buf.itemId) {
+          keys.add(`${buf.callId}|${buf.itemId}`);
+        }
+        for (const key of keys) {
+          if (argumentVerdicts.has(key)) {
+            argumentVerdicts.set(key, { forward: false, name: buf.name, reason: "Duplicate tool call id in turn." });
+          } else {
+            argumentVerdicts.set(key, entry);
+          }
+        }
+      } else if (buf.allowSyntheticId) {
+        syntheticVerdicts.push({ ...entry, consumed: false });
+      } else if (Number.isInteger(buf.index)) {
+        argumentVerdicts.set(`index:${buf.index}`, entry);
+      }
     }
-    argumentFragments.clear();
+    argumentBuffers.length = 0;
+    argumentFragmentsById.clear();
+    openBuffersByIndex.clear();
   }
 
   function streamProblemFor(event) {
@@ -562,10 +926,22 @@ export default function writeGate(pi, options = {}) {
       ? event.toolCallId
       : (typeof event?.id === "string" && event.id ? event.id : "");
     const verdict = id ? argumentVerdicts.get(id) : undefined;
-    if (!verdict || verdict.name !== event.toolName || !verdict.forward || !sameJson(event?.input, verdict.value)) {
-      return "The tool arguments were refused before they were parsed.";
+    if (verdict) {
+      if (verdict.name !== event.toolName || !verdict.forward || !sameJson(event?.input, verdict.value)) {
+        return "The tool arguments were refused before they were parsed.";
+      }
+      return "";
     }
-    return "";
+    if (syntheticVerdicts.length > 0) {
+      const match = syntheticVerdicts.find(
+        (entry) => !entry.consumed && entry.name === event.toolName && entry.forward && sameJson(event?.input, entry.value),
+      );
+      if (match) {
+        match.consumed = true;
+        return "";
+      }
+    }
+    return "The tool arguments were refused before they were parsed.";
   }
 
   function registrationFor(toolName) {
@@ -954,19 +1330,31 @@ export default function writeGate(pi, options = {}) {
     return offered ? `${card}\n${offered.note}` : card;
   }
 
-  // Replay into the model sees a scrubbed copy. Ids and roles stay on the message.
+  // Replay into the model sees a scrubbed plain-data snapshot. Ids and roles stay
+  // on the message, and live toJSON methods or getters are never returned.
   pi.on("context", (event) => ({
-    messages: Array.isArray(event?.messages) ? event.messages.map((message) => scrubProjection(message)) : [],
+    messages: Array.isArray(event?.messages)
+      ? event.messages.map((message) => {
+        const scrubbed = scrubProjection(message);
+        const snap = checkedSnapshot(scrubbed);
+        if (snap.ok) return snap.value;
+        const role = typeof scrubbed?.role === "string" && ["user", "assistant", "system", "tool"].includes(scrubbed.role)
+          ? scrubbed.role
+          : "user";
+        return { role, content: "[redacted]" };
+      })
+      : [],
   }));
 
   // Last check on the serialized provider payload, including JSON strings and
-  // reasoning. What still holds a secret is replaced and not transmitted.
+  // reasoning. Returns the checked plain-data snapshot, or replaces the payload
+  // when anything still holds a secret.
   pi.on("before_provider_request", (event) => {
     resetArgumentState();
     const payload = event && typeof event === "object" && event.payload && typeof event.payload === "object" ? event.payload : event;
-    const scrubbed = scrubStructured(payload);
-    if (payloadStillSecret(scrubbed)) return { messages: [] };
-    return scrubbed;
+    const snap = checkedSnapshot(scrubStructured(payload));
+    if (!snap.ok) return { messages: [] };
+    return snap.value;
   });
 
   pi.on("message_end", async (event, ctx) => {

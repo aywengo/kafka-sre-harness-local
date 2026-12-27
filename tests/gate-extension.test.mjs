@@ -325,6 +325,85 @@ test("context and before_provider_request scrub canaries before replay and befor
   assert.equal(JSON.stringify(blocked).includes("[redacted]"), true);
   const residual = { toJSON() { return { leaked: marker }; } };
   assert.deepEqual(handlers.before_provider_request({ payload: residual }), { messages: [] });
+  const plainDb = "SYNTHETIC_PLAIN_DB_MARKER_1";
+  const plainDbNested = "SYNTHETIC_PLAIN_DB_MARKER_2";
+  const plainCookie = "SYNTHETIC_PLAIN_DB_MARKER_3";
+  const residualDb = { toJSON() { return { dbpassword: plainDb, keep: "yes" }; } };
+  const nestedDbMessage = {
+    role: "tool",
+    toolCallId: "call-tojson",
+    content: { toJSON() { return { dbpassword: plainDbNested, keep: "yes" }; } },
+  };
+  const stringCookieMessage = {
+    role: "tool",
+    toolCallId: "call-tojson-str",
+    content: { toJSON() { return JSON.stringify({ sessioncookie: plainCookie }); } },
+  };
+  const cleanMessage = { role: "user", content: "status ok" };
+  assert.deepEqual(handlers.before_provider_request({ payload: residualDb }), { messages: [] });
+  assert.deepEqual(handlers.before_provider_request({ payload: { messages: [nestedDbMessage, cleanMessage] } }), { messages: [] });
+  assert.deepEqual(handlers.before_provider_request({ payload: { messages: [stringCookieMessage] } }), { messages: [] });
+  const ctxResidual = handlers.context({ messages: [residualDb, nestedDbMessage, stringCookieMessage, cleanMessage] });
+  const ctxSerial = JSON.stringify(ctxResidual);
+  for (const secret of [plainDb, plainDbNested, plainCookie]) {
+    assert.equal(ctxSerial.includes(secret), false, secret);
+  }
+  assert.deepEqual(ctxResidual.messages[0], { role: "user", content: "[redacted]" });
+  assert.deepEqual(ctxResidual.messages[1], { role: "tool", content: "[redacted]" });
+  assert.deepEqual(ctxResidual.messages[2], { role: "tool", content: "[redacted]" });
+  assert.deepEqual(ctxResidual.messages[3], cleanMessage);
+
+  // Stateful/flip-flopping toJSON (TOCTOU): clean on call 1, secret on call 2+ (and vice versa).
+  // Both hooks must return a checked plain-data snapshot with no live toJSON method.
+  const makeFlip = (markerText, secretFirst = false) => {
+    let calls = 0;
+    return {
+      toJSON() {
+        calls += 1;
+        const leakNow = secretFirst ? calls === 1 : calls > 1;
+        return leakNow ? { dbpassword: markerText } : { ok: "benign" };
+      },
+    };
+  };
+  const toctouTop = "SYNTHETIC_TOCTOU_TOP_1";
+  const toctouNested = "SYNTHETIC_TOCTOU_NESTED_2";
+  const toctouFirst = "SYNTHETIC_TOCTOU_FIRST_3";
+  const bprFlipTop = handlers.before_provider_request({ payload: makeFlip(toctouTop, false) });
+  assert.equal(typeof bprFlipTop.toJSON, "undefined");
+  assert.equal(JSON.stringify(bprFlipTop).includes(toctouTop), false);
+  assert.equal(JSON.stringify(bprFlipTop).includes(toctouTop), false);
+  assert.deepEqual(bprFlipTop, { ok: "benign" });
+
+  const bprFlipNested = handlers.before_provider_request({
+    payload: { messages: [{ role: "tool", toolCallId: "t-flip", content: makeFlip(toctouNested, false) }, cleanMessage] },
+  });
+  assert.equal(typeof bprFlipNested.messages[0].content.toJSON, "undefined");
+  assert.equal(JSON.stringify(bprFlipNested).includes(toctouNested), false);
+  assert.equal(JSON.stringify(bprFlipNested).includes(toctouNested), false);
+  assert.deepEqual(bprFlipNested.messages[0].content, { ok: "benign" });
+
+  const bprSecretFirst = handlers.before_provider_request({ payload: makeFlip(toctouFirst, true) });
+  assert.deepEqual(bprSecretFirst, { messages: [] });
+  assert.equal(JSON.stringify(bprSecretFirst).includes(toctouFirst), false);
+
+  const ctxFlip = handlers.context({
+    messages: [
+      makeFlip(toctouTop, false),
+      { role: "tool", toolCallId: "t-flip-ctx", content: makeFlip(toctouNested, false) },
+      { role: "tool", toolCallId: "t-flip-first", content: makeFlip(toctouFirst, true) },
+      cleanMessage,
+    ],
+  });
+  assert.equal(typeof ctxFlip.messages[0].toJSON, "undefined");
+  assert.equal(typeof ctxFlip.messages[1].content.toJSON, "undefined");
+  for (let round = 0; round < 3; round += 1) {
+    const serial = JSON.stringify(ctxFlip);
+    for (const secret of [toctouTop, toctouNested, toctouFirst]) {
+      assert.equal(serial.includes(secret), false, `context round ${round} ${secret}`);
+    }
+  }
+  assert.deepEqual(ctxFlip.messages[2], { role: "tool", content: "[redacted]" });
+  assert.deepEqual(ctxFlip.messages[3], cleanMessage);
 });
 
 test("context and before_provider_request keep tool JSON valid and drop structured secrets", () => {
@@ -688,5 +767,449 @@ test("context and before_provider_request scrub camelCase secrets and withhold i
     assert.equal(projected.content[0].input.accessToken, "[redacted]", hook);
     assert.equal(projected.content[0].input.clientSecretValue, "[redacted]", hook);
     assert.equal(scrubbed.messages[1].content, "[redacted]", hook);
+  }
+});
+
+test("provider_stream_event validates openai-responses, google, bedrock, and mistral shapes fail-closed", async () => {
+  const previousConfig = process.env.KAFKA_SRE_CONFIG;
+  const lookupName = "mcp__kafka_sre_verifier__lookup_kb";
+  const commandName = "mcp__kafka_sre_verifier__check_command";
+  const configName = "mcp__kafka_sre_verifier__check_config";
+  const lookupArgs = { api_version: "1", query: "lag" };
+  const commandArgs = { api_version: "1", command: "kubectl get pods" };
+  const lookupRaw = JSON.stringify(lookupArgs);
+  const commandRaw = JSON.stringify(commandArgs);
+  const quiet = { reviewText: async () => null };
+  const verifierTools = () => [piTool("lookup_kb"), piTool("check_command"), piTool("check_config")];
+
+  const responsesEvent = (data) => ({
+    type: "provider_stream_event",
+    provider: "openai",
+    api: "openai-responses",
+    model: "gpt-5",
+    data,
+  });
+  const googleEvent = (data) => ({
+    type: "provider_stream_event",
+    provider: "google",
+    api: "google-generative-ai",
+    model: "gemini-2.5",
+    data,
+  });
+  const bedrockEvent = (data) => ({
+    type: "provider_stream_event",
+    provider: "amazon-bedrock",
+    api: "bedrock-converse-stream",
+    model: "claude-bedrock",
+    data,
+  });
+  const mistralEvent = (data) => ({
+    type: "provider_stream_event",
+    provider: "mistral",
+    api: "mistral-conversations",
+    model: "mistral-large",
+    data,
+  });
+
+  try {
+    process.env.KAFKA_SRE_CONFIG = "/tmp/kafka-sre-missing-environments.json";
+
+    // 1. openai-responses: valid added + deltas + done (matches call_id and call_id|item_id)
+    const respOk = load({ ...quiet, tools: verifierTools() });
+    respOk.provider_stream_event(responsesEvent({
+      type: "response.output_item.added",
+      output_index: 0,
+      item: { id: "fc_1", type: "function_call", call_id: "call_resp_1", name: lookupName, arguments: "" },
+    }));
+    respOk.provider_stream_event(responsesEvent({
+      type: "response.function_call_arguments.delta",
+      item_id: "fc_1",
+      output_index: 0,
+      delta: lookupRaw.slice(0, 14),
+    }));
+    respOk.provider_stream_event(responsesEvent({
+      type: "response.function_call_arguments.delta",
+      item_id: "fc_1",
+      output_index: 0,
+      delta: lookupRaw.slice(14),
+    }));
+    respOk.provider_stream_event(responsesEvent({
+      type: "response.function_call_arguments.done",
+      item_id: "fc_1",
+      output_index: 0,
+      name: lookupName,
+      arguments: lookupRaw,
+    }));
+    respOk.provider_stream_event(responsesEvent({
+      type: "response.output_item.done",
+      output_index: 0,
+      item: { id: "fc_1", type: "function_call", call_id: "call_resp_1", name: lookupName, arguments: lookupRaw },
+    }));
+    assert.equal(await respOk.tool_call({ toolName: lookupName, toolCallId: "call_resp_1", input: lookupArgs }, { hasUI: false }), undefined);
+    assert.equal(await respOk.tool_call({ toolName: lookupName, toolCallId: "call_resp_1|fc_1", input: lookupArgs }, { hasUI: false }), undefined);
+
+    // openai-responses: done-only item without prior deltas
+    const respDoneOnly = load({ ...quiet, tools: verifierTools() });
+    respDoneOnly.provider_stream_event(responsesEvent({
+      type: "response.output_item.done",
+      output_index: 0,
+      item: { id: "fc_2", type: "function_call", call_id: "call_resp_2", name: commandName, arguments: commandRaw },
+    }));
+    assert.equal(await respDoneOnly.tool_call({ toolName: commandName, toolCallId: "call_resp_2", input: commandArgs }, { hasUI: false }), undefined);
+
+    // openai-responses: fail-closed on duplicate key, coerced integer, tampered done, and missing provenance
+    const respBad = load({ ...quiet, tools: verifierTools() });
+    respBad.provider_stream_event(responsesEvent({
+      type: "response.output_item.added",
+      output_index: 0,
+      item: { id: "fc_dup", type: "function_call", call_id: "call_resp_dup", name: configName, arguments: "" },
+    }));
+    respBad.provider_stream_event(responsesEvent({
+      type: "response.function_call_arguments.delta",
+      item_id: "fc_dup",
+      output_index: 0,
+      delta: '{"scope":"topic","\\u0073cope":"broker"}',
+    }));
+    // A sanitized done event must not overwrite or excuse a malformed delta.
+    respBad.provider_stream_event(responsesEvent({
+      type: "response.function_call_arguments.done",
+      item_id: "fc_dup",
+      output_index: 0,
+      name: configName,
+      arguments: '{"scope":"topic"}',
+    }));
+    const respDupBlocked = await respBad.tool_call({ toolName: configName, toolCallId: "call_resp_dup", input: { scope: "topic" } }, { hasUI: false });
+    assert.equal(respDupBlocked.block, true);
+    assert.match(respDupBlocked.reason, /refused before they were parsed/);
+
+    respBad.provider_stream_event(responsesEvent({
+      type: "response.output_item.added",
+      output_index: 1,
+      item: { id: "fc_coerce", type: "function_call", call_id: "call_resp_coerce", name: lookupName, arguments: "" },
+    }));
+    respBad.provider_stream_event(responsesEvent({
+      type: "response.function_call_arguments.delta",
+      item_id: "fc_coerce",
+      output_index: 1,
+      delta: '{"api_version":"1","query":"lag","limit":"5"}',
+    }));
+    const respCoerceBlocked = await respBad.tool_call({
+      toolName: lookupName,
+      toolCallId: "call_resp_coerce",
+      input: { api_version: "1", query: "lag", limit: 5 },
+    }, { hasUI: false });
+    assert.equal(respCoerceBlocked.block, true);
+
+    const respBadProv = load({ ...quiet, tools: [piTool("lookup_kb", { alias: "kafka-sre_verifier" })] });
+    respBadProv.provider_stream_event(responsesEvent({
+      type: "response.output_item.done",
+      output_index: 0,
+      item: { id: "fc_p", type: "function_call", call_id: "call_resp_p", name: lookupName, arguments: lookupRaw },
+    }));
+    const respProvBlocked = await respBadProv.tool_call({ toolName: lookupName, toolCallId: "call_resp_p", input: lookupArgs }, { hasUI: false });
+    assert.equal(respProvBlocked.block, true);
+    assert.match(respProvBlocked.reason, /canonical server/);
+
+    // 2. google (Gemini functionCall / parts): valid with id, valid without id (single-use), and fail-closed rejects
+    const gemOk = load({ ...quiet, tools: verifierTools() });
+    gemOk.provider_stream_event(googleEvent({
+      candidates: [{
+        index: 0,
+        content: { role: "model", parts: [{ functionCall: { id: "gem_call_1", name: lookupName, args: lookupArgs } }] },
+      }],
+    }));
+    assert.equal(await gemOk.tool_call({ toolName: lookupName, toolCallId: "gem_call_1", input: lookupArgs }, { hasUI: false }), undefined);
+    const gemMismatch = await gemOk.tool_call({
+      toolName: lookupName,
+      toolCallId: "gem_call_1",
+      input: { api_version: "1", query: "other" },
+    }, { hasUI: false });
+    assert.equal(gemMismatch.block, true);
+
+    // Gemini without functionCall.id (wrapped in response.candidates) allows matching call once and rejects replay
+    const gemNoId = load({ ...quiet, tools: verifierTools() });
+    gemNoId.provider_stream_event(googleEvent({
+      response: {
+        candidates: [{
+          content: { role: "model", parts: [{ functionCall: { name: commandName, args: commandArgs } }] },
+        }],
+      },
+    }));
+    assert.equal(await gemNoId.tool_call({ toolName: commandName, toolCallId: "synth_gem_1", input: commandArgs }, { hasUI: false }), undefined);
+    const gemReplay = await gemNoId.tool_call({ toolName: commandName, toolCallId: "synth_gem_2", input: commandArgs }, { hasUI: false });
+    assert.equal(gemReplay.block, true);
+
+    // Gemini fail-closed on coerced string integer, spoofed ontology pin, non-object args, and string duplicate key
+    const gemBad = load({ ...quiet, tools: verifierTools() });
+    gemBad.provider_stream_event(googleEvent({
+      candidates: [{
+        content: {
+          role: "model",
+          parts: [
+            { functionCall: { id: "gem_coerce", name: lookupName, args: { api_version: "1", query: "lag", limit: "5" } } },
+            { functionCall: { id: "gem_pin", name: lookupName, args: { api_version: "1", query: "lag", expected_ontology_version: "0.0.1" } } },
+            { functionCall: { id: "gem_arr", name: lookupName, args: ["lag"] } },
+            { functionCall: { id: "gem_dup", name: configName, args: '{"scope":"topic","\\u0073cope":"broker"}' } },
+          ],
+        },
+      }],
+    }));
+    assert.equal((await gemBad.tool_call({ toolName: lookupName, toolCallId: "gem_coerce", input: { api_version: "1", query: "lag", limit: 5 } }, { hasUI: false })).block, true);
+    assert.equal((await gemBad.tool_call({ toolName: lookupName, toolCallId: "gem_pin", input: { api_version: "1", query: "lag", expected_ontology_version: "0.0.1" } }, { hasUI: false })).block, true);
+    assert.equal((await gemBad.tool_call({ toolName: lookupName, toolCallId: "gem_arr", input: lookupArgs }, { hasUI: false })).block, true);
+    assert.equal((await gemBad.tool_call({ toolName: configName, toolCallId: "gem_dup", input: { scope: "topic" } }, { hasUI: false })).block, true);
+
+    // 3. bedrock (ConverseStream contentBlockStart/contentBlockDelta and toolUseStart/toolUseDelta)
+    const bedOk = load({ ...quiet, tools: verifierTools() });
+    bedOk.provider_stream_event(bedrockEvent({
+      contentBlockStart: {
+        contentBlockIndex: 0,
+        start: { toolUse: { toolUseId: "bed_cb_1", name: lookupName } },
+      },
+    }));
+    bedOk.provider_stream_event(bedrockEvent({
+      contentBlockDelta: { contentBlockIndex: 0, delta: { toolUse: { input: lookupRaw.slice(0, 12) } } },
+    }));
+    bedOk.provider_stream_event(bedrockEvent({
+      contentBlockDelta: { contentBlockIndex: 0, delta: { toolUse: { input: lookupRaw.slice(12) } } },
+    }));
+    bedOk.provider_stream_event(bedrockEvent({
+      type: "toolUseStart",
+      contentBlockIndex: 1,
+      toolUseId: "bed_tu_2",
+      name: commandName,
+    }));
+    bedOk.provider_stream_event(bedrockEvent({
+      type: "toolUseDelta",
+      contentBlockIndex: 1,
+      input: commandRaw.slice(0, 16),
+    }));
+    bedOk.provider_stream_event(bedrockEvent({
+      type: "toolUseDelta",
+      contentBlockIndex: 1,
+      input: commandRaw.slice(16),
+    }));
+    assert.equal(await bedOk.tool_call({ toolName: lookupName, toolCallId: "bed_cb_1", input: lookupArgs }, { hasUI: false }), undefined);
+    assert.equal(await bedOk.tool_call({ toolName: commandName, toolCallId: "bed_tu_2", input: commandArgs }, { hasUI: false }), undefined);
+
+    // Bedrock fail-closed on duplicate key and coerced string integer
+    const bedBad = load({ ...quiet, tools: verifierTools() });
+    bedBad.provider_stream_event(bedrockEvent({
+      contentBlockStart: { contentBlockIndex: 0, start: { toolUse: { toolUseId: "bed_dup", name: configName } } },
+    }));
+    bedBad.provider_stream_event(bedrockEvent({
+      contentBlockDelta: { contentBlockIndex: 0, delta: { toolUse: { input: '{"scope":"topic","\\u0073cope":"broker"}' } } },
+    }));
+    bedBad.provider_stream_event(bedrockEvent({
+      type: "toolUseStart",
+      contentBlockIndex: 1,
+      toolUseId: "bed_coerce",
+      name: lookupName,
+    }));
+    bedBad.provider_stream_event(bedrockEvent({
+      type: "toolUseDelta",
+      contentBlockIndex: 1,
+      input: '{"api_version":"1","query":"lag","limit":"5"}',
+    }));
+    assert.equal((await bedBad.tool_call({ toolName: configName, toolCallId: "bed_dup", input: { scope: "topic" } }, { hasUI: false })).block, true);
+    assert.equal((await bedBad.tool_call({ toolName: lookupName, toolCallId: "bed_coerce", input: { api_version: "1", query: "lag", limit: 5 } }, { hasUI: false })).block, true);
+
+    // 4. mistral (SDK CompletionEvent data.choices[].delta.toolCalls, object args, and function.call.delta/done)
+    const misOk = load({ ...quiet, tools: verifierTools() });
+    misOk.provider_stream_event(mistralEvent({
+      data: {
+        choices: [{
+          index: 0,
+          delta: {
+            toolCalls: [{ id: "mis_1", index: 0, type: "function", function: { name: lookupName, arguments: lookupRaw.slice(0, 15) } }],
+          },
+        }],
+      },
+    }));
+    misOk.provider_stream_event(mistralEvent({
+      data: {
+        choices: [{
+          index: 0,
+          delta: {
+            toolCalls: [{ id: "mis_1", index: 0, type: "function", function: { arguments: lookupRaw.slice(15) } }],
+          },
+        }],
+      },
+    }));
+    misOk.provider_stream_event(mistralEvent({
+      choices: [{
+        index: 0,
+        delta: {
+          toolCalls: [{ id: "mis_obj", index: 1, type: "function", function: { name: commandName, arguments: commandArgs } }],
+        },
+      }],
+    }));
+    misOk.provider_stream_event(mistralEvent({
+      type: "function.call.delta",
+      id: "mis_conv_1",
+      name: lookupName,
+      arguments: lookupRaw.slice(0, 10),
+    }));
+    misOk.provider_stream_event(mistralEvent({
+      type: "function.call.delta",
+      id: "mis_conv_1",
+      arguments: lookupRaw.slice(10),
+    }));
+    misOk.provider_stream_event(mistralEvent({
+      type: "function.call.done",
+      id: "mis_conv_1",
+      name: lookupName,
+      arguments: lookupRaw,
+    }));
+    assert.equal(await misOk.tool_call({ toolName: lookupName, toolCallId: "mis_1", input: lookupArgs }, { hasUI: false }), undefined);
+    assert.equal(await misOk.tool_call({ toolName: commandName, toolCallId: "mis_obj", input: commandArgs }, { hasUI: false }), undefined);
+    assert.equal(await misOk.tool_call({ toolName: lookupName, toolCallId: "mis_conv_1", input: lookupArgs }, { hasUI: false }), undefined);
+
+    // Mistral fail-closed on duplicate key, coerced string integer, and tampered function.call.done
+    const misBad = load({ ...quiet, tools: verifierTools() });
+    misBad.provider_stream_event(mistralEvent({
+      data: {
+        choices: [{
+          delta: {
+            toolCalls: [{ id: "mis_dup", index: 0, function: { name: configName, arguments: '{"scope":"topic","\\u0073cope":"broker"}' } }],
+          },
+        }],
+      },
+    }));
+    misBad.provider_stream_event(mistralEvent({
+      type: "function.call.delta",
+      id: "mis_tamper",
+      name: lookupName,
+      arguments: '{"api_version":"1","query":"lag","limit":"5"}',
+    }));
+    misBad.provider_stream_event(mistralEvent({
+      type: "function.call.done",
+      id: "mis_tamper",
+      name: lookupName,
+      arguments: lookupRaw,
+    }));
+    assert.equal((await misBad.tool_call({ toolName: configName, toolCallId: "mis_dup", input: { scope: "topic" } }, { hasUI: false })).block, true);
+    assert.equal((await misBad.tool_call({ toolName: lookupName, toolCallId: "mis_tamper", input: lookupArgs }, { hasUI: false })).block, true);
+  } finally {
+    if (previousConfig === undefined) delete process.env.KAFKA_SRE_CONFIG;
+    else process.env.KAFKA_SRE_CONFIG = previousConfig;
+  }
+});
+
+test("distinct-ID parallel tool calls that both carry index 0 stay separate and preserve validation on each call", async () => {
+  const previousConfig = process.env.KAFKA_SRE_CONFIG;
+  const lookupName = "mcp__kafka_sre_verifier__lookup_kb";
+  const commandName = "mcp__kafka_sre_verifier__check_command";
+  const lookupArgs = { api_version: "1", query: "lag" };
+  const commandArgs = { api_version: "1", command: "kubectl get pods" };
+  const lookupRaw = JSON.stringify(lookupArgs);
+  const commandRaw = JSON.stringify(commandArgs);
+  const quiet = { reviewText: async () => null };
+  const verifierTools = () => [piTool("lookup_kb"), piTool("check_command"), piTool("check_config")];
+
+  try {
+    process.env.KAFKA_SRE_CONFIG = "/tmp/kafka-sre-missing-environments.json";
+
+    // Sequential parallel tool calls that both carry index: 0 with id-less continuation chunks
+    const seq = load({ ...quiet, tools: verifierTools() });
+    seq.provider_stream_event(openAi([{ index: 0, id: "par-seq-1", function: { name: lookupName, arguments: lookupRaw.slice(0, 12) } }]));
+    seq.provider_stream_event(openAi([{ index: 0, function: { arguments: lookupRaw.slice(12) } }]));
+    seq.provider_stream_event(openAi([{ index: 0, id: "par-seq-2", function: { name: commandName, arguments: commandRaw.slice(0, 18) } }]));
+    seq.provider_stream_event(openAi([{ index: 0, function: { arguments: commandRaw.slice(18) } }]));
+    assert.equal(await seq.tool_call({ toolName: lookupName, toolCallId: "par-seq-1", input: lookupArgs }, { hasUI: false }), undefined);
+    assert.equal(await seq.tool_call({ toolName: commandName, toolCallId: "par-seq-2", input: commandArgs }, { hasUI: false }), undefined);
+
+    // Interleaved parallel tool calls that both carry index: 0 across separate chunks
+    const interleaved = load({ ...quiet, tools: verifierTools() });
+    interleaved.provider_stream_event(openAi([{ index: 0, id: "par-int-1", function: { name: lookupName, arguments: lookupRaw.slice(0, 12) } }]));
+    interleaved.provider_stream_event(openAi([{ index: 0, id: "par-int-2", function: { name: commandName, arguments: commandRaw.slice(0, 18) } }]));
+    interleaved.provider_stream_event(openAi([{ index: 0, id: "par-int-1", function: { arguments: lookupRaw.slice(12) } }]));
+    interleaved.provider_stream_event(openAi([{ index: 0, id: "par-int-2", function: { arguments: commandRaw.slice(18) } }]));
+    assert.equal(await interleaved.tool_call({ toolName: lookupName, toolCallId: "par-int-1", input: lookupArgs }, { hasUI: false }), undefined);
+    assert.equal(await interleaved.tool_call({ toolName: commandName, toolCallId: "par-int-2", input: commandArgs }, { hasUI: false }), undefined);
+
+    // Mixed valid + invalid parallel tool calls both carrying index: 0 (neither merges nor drops validation)
+    const mixed = load({ ...quiet, tools: verifierTools() });
+    mixed.provider_stream_event(openAi([{ index: 0, id: "par-good", function: { name: lookupName, arguments: lookupRaw } }]));
+    mixed.provider_stream_event(openAi([{ index: 0, id: "par-bad", function: { name: lookupName, arguments: '{"api_version":"1","query":"lag","limit":"5"}' } }]));
+    assert.equal(await mixed.tool_call({ toolName: lookupName, toolCallId: "par-good", input: lookupArgs }, { hasUI: false }), undefined);
+    const badBlocked = await mixed.tool_call({
+      toolName: lookupName,
+      toolCallId: "par-bad",
+      input: { api_version: "1", query: "lag", limit: 5 },
+    }, { hasUI: false });
+    assert.equal(badBlocked.block, true);
+    assert.match(badBlocked.reason, /refused before they were parsed/);
+
+    // Same index: 0 parallel behavior on Bedrock contentBlockIndex: 0 with contentBlockStop
+    const multi = load({ ...quiet, tools: verifierTools() });
+    multi.provider_stream_event({
+      type: "provider_stream_event",
+      provider: "amazon-bedrock",
+      api: "bedrock-converse-stream",
+      data: { contentBlockStart: { contentBlockIndex: 0, start: { toolUse: { toolUseId: "bed-0-a", name: lookupName } } } },
+    });
+    multi.provider_stream_event({
+      type: "provider_stream_event",
+      provider: "amazon-bedrock",
+      api: "bedrock-converse-stream",
+      data: { contentBlockDelta: { contentBlockIndex: 0, delta: { toolUse: { input: lookupRaw } } } },
+    });
+    multi.provider_stream_event({
+      type: "provider_stream_event",
+      provider: "amazon-bedrock",
+      api: "bedrock-converse-stream",
+      data: { contentBlockStop: { contentBlockIndex: 0 } },
+    });
+    multi.provider_stream_event({
+      type: "provider_stream_event",
+      provider: "amazon-bedrock",
+      api: "bedrock-converse-stream",
+      data: { contentBlockStart: { contentBlockIndex: 0, start: { toolUse: { toolUseId: "bed-0-b", name: commandName } } } },
+    });
+    multi.provider_stream_event({
+      type: "provider_stream_event",
+      provider: "amazon-bedrock",
+      api: "bedrock-converse-stream",
+      data: { contentBlockDelta: { contentBlockIndex: 0, delta: { toolUse: { input: commandRaw } } } },
+    });
+    assert.equal(await multi.tool_call({ toolName: lookupName, toolCallId: "bed-0-a", input: lookupArgs }, { hasUI: false }), undefined);
+    assert.equal(await multi.tool_call({ toolName: commandName, toolCallId: "bed-0-b", input: commandArgs }, { hasUI: false }), undefined);
+
+    // Ambiguous ID-less continuation after two open distinct-ID calls collide on index: 0 fails closed on both
+    const ambiguous = load({ ...quiet, tools: verifierTools() });
+    ambiguous.provider_stream_event(openAi([{ index: 0, id: "amb-1", function: { name: lookupName, arguments: lookupRaw.slice(0, 12) } }]));
+    ambiguous.provider_stream_event(openAi([{ index: 0, id: "amb-2", function: { name: commandName, arguments: commandRaw.slice(0, 18) } }]));
+    // No id on this continuation chunk while both amb-1 and amb-2 are open and incomplete at index: 0
+    ambiguous.provider_stream_event(openAi([{ index: 0, function: { arguments: commandRaw.slice(18) } }]));
+    ambiguous.provider_stream_event(openAi([{ index: 0, id: "amb-1", function: { arguments: lookupRaw.slice(12) } }]));
+    assert.equal((await ambiguous.tool_call({ toolName: lookupName, toolCallId: "amb-1", input: lookupArgs }, { hasUI: false })).block, true);
+    assert.equal((await ambiguous.tool_call({ toolName: commandName, toolCallId: "amb-2", input: commandArgs }, { hasUI: false })).block, true);
+
+    // Bedrock two unclosed toolUse starts at contentBlockIndex: 0 followed by ID-less delta fails closed on both
+    const bedAmbiguous = load({ ...quiet, tools: verifierTools() });
+    bedAmbiguous.provider_stream_event({
+      type: "provider_stream_event",
+      provider: "amazon-bedrock",
+      api: "bedrock-converse-stream",
+      data: { contentBlockStart: { contentBlockIndex: 0, start: { toolUse: { toolUseId: "bed-amb-1", name: lookupName } } } },
+    });
+    bedAmbiguous.provider_stream_event({
+      type: "provider_stream_event",
+      provider: "amazon-bedrock",
+      api: "bedrock-converse-stream",
+      data: { contentBlockStart: { contentBlockIndex: 0, start: { toolUse: { toolUseId: "bed-amb-2", name: commandName } } } },
+    });
+    bedAmbiguous.provider_stream_event({
+      type: "provider_stream_event",
+      provider: "amazon-bedrock",
+      api: "bedrock-converse-stream",
+      data: { contentBlockDelta: { contentBlockIndex: 0, delta: { toolUse: { input: commandRaw } } } },
+    });
+    assert.equal((await bedAmbiguous.tool_call({ toolName: lookupName, toolCallId: "bed-amb-1", input: lookupArgs }, { hasUI: false })).block, true);
+    assert.equal((await bedAmbiguous.tool_call({ toolName: commandName, toolCallId: "bed-amb-2", input: commandArgs }, { hasUI: false })).block, true);
+  } finally {
+    if (previousConfig === undefined) delete process.env.KAFKA_SRE_CONFIG;
+    else process.env.KAFKA_SRE_CONFIG = previousConfig;
   }
 });
