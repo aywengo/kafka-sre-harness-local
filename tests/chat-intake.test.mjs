@@ -10,6 +10,8 @@ import { syncBuiltinESMExports } from "node:module";
 import { hostname, tmpdir } from "node:os";
 import path from "node:path";
 import test from "node:test";
+import { triage } from "../src/triage.mjs";
+import { alertReports, mockRegistry } from "./alert-reports.mjs";
 import { confirmAlert, parseNotification, sameStart } from "../src/alert-sources.mjs";
 import { chatExit } from "../src/chat-exit.mjs";
 import { parseChatIntakeConfig, previewOf, runChatIntakeCommand, sleepFor } from "../src/chat-intake.mjs";
@@ -116,7 +118,7 @@ async function world(t, change = {}) {
         return true;
       },
       env,
-      loadClusters: async () => CLUSTERS,
+      loadClusters: async () => box.clusterConfig ?? CLUSTERS,
       signal: stop.signal,
       options: {
         now: box.now,
@@ -347,17 +349,7 @@ test("a second listener on the same cursor file does not start", async (t) => {
 
 // ---- the supported notifications ---------------------------------------------
 
-for (const [name, description, playbook] of [
-  ["KafkaConsumerLag", "Group is behind.", "consumer-lag"],
-  ["KafkaUnderReplicatedPartitions", "Check replication.", "strimzi-health"],
-  ["KafkaBrokerDown", "Check broker!", "pod-not-ready"],
-  ["Healthy", "All clear.", "none"],
-  ["FeatureFlag", "Unknown symptom?", "none"],
-  ["GroupStatus", "Consumer lag: 0.", "none"],
-  ["ReplicationStatus", "Under-replicated partitions: 0.", "none"],
-  ["ClusterStatus", "Brokers down: 0.", "none"],
-  ["MixedStatus", "No brokers down and consumer lag rising.", "consumer-lag"],
-]) {
+for (const [name, description, playbook] of alertReports) {
   test(`Slack intake uses the confirmed ${name} for the ${playbook} report`, CONNECTS, async (t) => {
     const box = await world(t);
     const [alert] = box.providers.alertmanager;
@@ -373,6 +365,30 @@ for (const [name, description, playbook] of [
     assert.equal(box.reads.length, 3);
   });
 }
+
+test("confirmed Slack schema words never probe the configured registry", CONNECTS, async (t) => {
+  const registry = await mockRegistry(t);
+  const box = await world(t);
+  box.clusterConfig = structuredClone(CLUSTERS);
+  box.clusterConfig.environments.find((env) => env.name === "demo").schemaRegistryUrl = registry.url;
+  const [alert] = box.providers.alertmanager;
+  alert.labels.alertname = "SchemaRegistryUnavailable";
+  alert.annotations = { description: "Schema compatibility failed." };
+  const probes = [];
+  const run = await box.connected({
+    triage: (incident, options) => {
+      probes.push(options.probeRegistry);
+      return triage(incident, options);
+    },
+  });
+  await box.post(run, "alertmanager-line");
+  const [file] = await box.reports();
+  const report = await readFile(path.join(box.files.outbox, "webhooks", file), "utf8");
+  assert.match(report, /^Playbook: none$/m);
+  assert.match(report, /Claim: Schema compatibility failed\./);
+  assert.deepEqual(probes, [false]);
+  assert.deepEqual(registry.requests, []);
+});
 
 test("a confirmed firing alert starts one read-only triage over outbound read calls only", CONNECTS, async (t) => {
   const box = await world(t);

@@ -418,22 +418,29 @@ function boundField(value, max) {
 
 const ALERT_SYMPTOMS = [
   ["strimzi-health", /\bunder replicat(?:ed|ion)(?: partitions?)?\b/g],
-  ["pod-not-ready", /\bbrokers? (?:\d+ )?(?:is |are )?(?:down|unavailable|not ready)\b/g],
+  ["pod-not-ready", /\b(?:brokers?(?: pods?)?|pods?) (?:\d+ )?(?:is |are )?(?:down|unavailable|not ready)\b/g],
   ["consumer-lag", /\b(?:consumer(?: group)?|group|kafka) lag\b|^(?:high )?lag\b/g],
 ];
 
 function alertSymptoms(field) {
   const active = new Set();
   const inactive = new Set();
-  const words = (field || "").replace(/([a-z])([A-Z])/g, "$1 $2").replace(/[-_\s]+/g, " ").toLowerCase();
-  for (const part of words.split(/[,;!?]|\.(?!\d)|\b(?:but|and)\b/)) {
+  // Keep the original text for display. A literal playbook label is not a symptom.
+  const words = (field || "").replace(/\p{Dash_Punctuation}/gu, "-")
+    .replace(/\bplaybook\s*:\s*consumer-lag\b/gi, "")
+    .replace(/\bkafkaconsumerlag\b/gi, "kafka consumer lag")
+    .replace(/\bconsumer\s+lag\b/gi, "consumer lag")
+    .replace(/([a-z])([A-Z])/g, "$1 $2").toLowerCase()
+    .replace(/\b\w+(?:-\w+)+ lag(?= (?:is )?(?:growing|rising|high)\b)/g, "group lag")
+    .replace(/[-_\s]+/g, " ");
+  for (const part of words.split(/[,;!?]|\.(?!\d)|\bbut\b/)) {
     const clause = part.trim();
     for (const [playbook, symptom] of ALERT_SYMPTOMS) {
       for (const match of clause.matchAll(symptom)) {
         const before = clause.slice(0, match.index);
         const after = clause.slice(match.index + match[0].length);
         const absent = /\b(?:no|zero|0|healthy|recovered|resolved) $/.test(before)
-          || /^(?: *[:=] *| (?:is |are )?)(?:zero|0(?!\.\d)|healthy|recovered|resolved)\b/.test(after);
+          || /^(?: *[:=] *| (?:is |are )?)(?:zero|0(?!\.\d| and \d)|healthy|recovered|resolved)\b/.test(after);
         if (absent) inactive.add(playbook);
         else active.add(playbook);
       }
@@ -457,7 +464,7 @@ export function alertPlaybook(name, claim) {
 function describe(name, text) {
   const parts = [LEAD];
   for (const [label, value] of [["Alert name", name], ["Claim", text]]) {
-    if (value) parts.push(`${label}: ${value}${/[.!?]$/.test(value) ? "" : "."}`);
+    if (value) parts.push(`${label}: ${value}${/[.!?。！？…][\p{Pe}\p{Pf}"']*$/u.test(value) ? "" : "."}`);
   }
   return { claim: parts.join(" "), playbook: alertPlaybook(name, text) };
 }

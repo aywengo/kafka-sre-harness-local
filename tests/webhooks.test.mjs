@@ -6,6 +6,7 @@ import https from "node:https";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import test from "node:test";
+import { alertReports, mockRegistry } from "./alert-reports.mjs";
 import { fileURLToPath } from "node:url";
 import { addAgentNote } from "../src/memory.mjs";
 import { triage } from "../src/triage.mjs";
@@ -317,22 +318,17 @@ test("alert playbooks prefer the named symptom and ignore unrelated words", () =
   assert.equal(alertPlaybook("Other", "Consumer lag: 0 and broker down"), "pod-not-ready");
   assert.equal(alertPlaybook("Other", "Under-replicated partitions: 2 and no consumer lag"), "strimzi-health");
   assert.equal(alertPlaybook("Other", "Consumer lag: 0.5"), "consumer-lag");
+  assert.equal(alertPlaybook("kafkaconsumerlag", "Group behind."), "consumer-lag");
+  assert.equal(alertPlaybook("Other", "CoNsUmEr  LaG rising."), "consumer-lag");
+  assert.equal(alertPlaybook("Other", "Broker pod is not ready."), "pod-not-ready");
+  assert.equal(alertPlaybook("Other", "Under-replicated partitions 0 and 1 detected."), "strimzi-health");
+  assert.equal(alertPlaybook("Other", "Consumer lag rising and broker down."), "pod-not-ready");
   for (const claim of ["feature flag", "Network lag.", "Consumer lag is zero.", "0 under-replicated partitions.", "No brokers are down."]) {
     assert.equal(alertPlaybook("Other", claim), "none", claim);
   }
 });
 
-for (const [name, description, playbook] of [
-  ["KafkaConsumerLag", "Group is behind.", "consumer-lag"],
-  ["KafkaUnderReplicatedPartitions", "Check replication.", "strimzi-health"],
-  ["KafkaBrokerDown", "Check broker!", "pod-not-ready"],
-  ["Healthy", "All clear.", "none"],
-  ["FeatureFlag", "Unknown symptom?", "none"],
-  ["GroupStatus", "Consumer lag: 0.", "none"],
-  ["ReplicationStatus", "Under-replicated partitions: 0.", "none"],
-  ["ClusterStatus", "Brokers down: 0.", "none"],
-  ["MixedStatus", "No brokers down and consumer lag rising.", "consumer-lag"],
-]) {
+for (const [name, description, playbook] of alertReports) {
   test(`Grafana reports ${playbook} for ${name} with one sentence ending`, async () => {
     const box = await harness({ config: await exampleConfig() });
     const payload = JSON.parse(await fixture("grafana-firing.json"));
@@ -351,15 +347,26 @@ for (const [name, description, playbook] of [
   });
 }
 
-test("alert words that name a registry do not select a playbook or a fetch", async () => {
-  const config = await exampleConfig();
-  const box = await harness({ config });
+test("alert words that name a registry do not select a playbook or a fetch", async (t) => {
+  const registry = await mockRegistry(t);
+  const clusterConfig = structuredClone(CLUSTERS);
+  clusterConfig.environments.find((env) => env.name === "demo").schemaRegistryUrl = registry.url;
+  const box = await harness({ config: await exampleConfig(), clusterConfig });
+  box.runtime.fetchImpl = (url, options) => {
+    box.fetches.push(url);
+    if (url.origin !== registry.url) throw new Error("Unexpected destination");
+    return fetch(url, options);
+  };
   const body = await fixture("grafana-schema-words.json");
   const result = await deliver(box.runtime, "grafana", "grafana-orders", body, grafanaHeaders(body));
   assert.equal(result.status, 200);
   assert.equal(result.body.results[0].action, "investigated");
   assert.equal(box.seen[0].incident.playbook, "none");
   assert.match(box.seen[0].incident.text, /schema subject compatibility/);
+  const [file] = await reportsOf(box.runtime.outbox);
+  assert.match(await readFile(path.join(box.runtime.outbox, "webhooks", file), "utf8"), /^Playbook: none$/m);
+  assert.equal(box.seen[0].probeRegistry, false);
+  assert.deepEqual(registry.requests, []);
   assert.equal(box.fetches.length, 0);
   assert.equal(box.calls.length, 3);
   assertGetsOnly(box.calls);
