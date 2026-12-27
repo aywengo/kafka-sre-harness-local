@@ -416,6 +416,13 @@ function boundField(value, max) {
   return out.join(" ");
 }
 
+const ALERT_NAMES = new Map([
+  ["kafkaconsumerlag", "consumer lag"],
+  ["kafkabrokerdown", "broker down"],
+  ["kafkapodnotready", "pod not ready"],
+  ["kafkaunderreplicatedpartitions", "under replicated partitions"],
+]);
+
 const ALERT_SYMPTOMS = [
   ["strimzi-health", /\bunder replicat(?:ed|ion)(?: partitions?)?\b/g],
   ["pod-not-ready", /\b(?:brokers?(?: pods?)?|pods?) (?:\d+ )?(?:is |are )?(?:down|unavailable|not ready)\b/g],
@@ -427,10 +434,10 @@ function alertSymptoms(field) {
   const inactive = new Set();
   // Keep the original text for display. A literal playbook label is not a symptom.
   const words = (field || "").replace(/\p{Dash_Punctuation}/gu, "-")
-    .replace(/\bplaybook\s*:\s*consumer-lag\b/gi, "")
-    .replace(/\bkafkaconsumerlag\b/gi, "kafka consumer lag")
-    .replace(/\bconsumer\s+lag\b/gi, "consumer lag")
-    .replace(/([a-z])([A-Z])/g, "$1 $2").toLowerCase()
+    .replace(/\bplaybook\s*:\s*["'`]?(?:consumer-lag|pod-not-ready|strimzi-health|schema-registry|none)\b["'`]?/gi, " ")
+    // Remove a resource identifier before splitting hyphenated symptom names.
+    .replace(/\b(pod|broker)\s+[a-z0-9]+(?:[.-][a-z0-9]+)+(?=\s+(?:is\s+)?(?:not ready|down|unavailable)\b)/gi, "$1")
+    .toLowerCase()
     .replace(/\b\w+(?:-\w+)+ lag(?= (?:is )?(?:growing|rising|high)\b)/g, "group lag")
     .replace(/[-_\s]+/g, " ");
   for (const part of words.split(/[,;!?]|\.(?!\d)|\bbut\b/)) {
@@ -439,8 +446,11 @@ function alertSymptoms(field) {
       for (const match of clause.matchAll(symptom)) {
         const before = clause.slice(0, match.index);
         const after = clause.slice(match.index + match[0].length);
+        // A bare number after "partition" identifies it. Counts follow
+        // a separator or verb, as in "partitions: 0" or "partitions are 0".
+        const partitionId = / partitions?$/.test(match[0]) && /^ \d/.test(after);
         const absent = /\b(?:no|zero|0|healthy|recovered|resolved) $/.test(before)
-          || /^(?: *[:=] *| (?:is |are )?)(?:zero|0(?!\.\d| and \d)|healthy|recovered|resolved)\b/.test(after);
+          || (!partitionId && /^(?: *[:=] *| (?:is |are )?)(?:zero|0+(?:\.0+)?(?!\.\d)|healthy|recovered|resolved)\b/.test(after));
         if (absent) inactive.add(playbook);
         else active.add(playbook);
       }
@@ -452,7 +462,11 @@ function alertSymptoms(field) {
 // Only choose report labels here. The generic classifier can enable a registry
 // probe, so even an unmatched alert needs an explicit playbook.
 export function alertPlaybook(name, claim) {
-  const named = alertSymptoms(name);
+  // Split camel case only on alert identifiers. Provider prose may use
+  // arbitrary capitalization within words.
+  const id = (name || "").trim();
+  const named = alertSymptoms(ALERT_NAMES.get(id.toLowerCase())
+    ?? id.replace(/([a-z])([A-Z][a-z])/g, "$1 $2"));
   if (named.healthy && !named.active.size) return "none";
   const reported = alertSymptoms(claim);
   // A zero count in the description cancels only the corresponding alert

@@ -6,7 +6,7 @@ import https from "node:https";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import test from "node:test";
-import { alertReports, mockRegistry } from "./alert-reports.mjs";
+import { alertReports, claimReports, mockRegistry } from "./alert-reports.mjs";
 import { fileURLToPath } from "node:url";
 import { addAgentNote } from "../src/memory.mjs";
 import { triage } from "../src/triage.mjs";
@@ -545,6 +545,24 @@ test("mapping misses, mixed groups, and truncated groups stay inside the local r
   assert.equal(box.calls.length, 9);
   assertGetsOnly(box.calls);
 });
+
+for (const [name, title, playbook] of claimReports) {
+  test(`PagerDuty reports ${playbook} for ${name}`, async () => {
+    const box = await harness({ config: await exampleConfig() });
+    const payload = JSON.parse(await fixture("pagerduty-triggered.json"));
+    payload.event.data.title = title;
+    const body = Buffer.from(JSON.stringify(payload));
+    await deliver(box.runtime, "pagerduty", "pagerduty-orders", body, pagerDutyHeaders(body));
+    const [file] = await reportsOf(box.runtime.outbox);
+    const report = await readFile(path.join(box.runtime.outbox, "webhooks", file), "utf8");
+    assert.ok(report.includes(`Playbook: ${playbook}\n`));
+    assert.ok(report.includes(`Claim: ${title} Provider:`));
+    assert.equal(report.includes(LAG_UNVERIFIED), playbook === "consumer-lag");
+    assert.equal(box.calls.length, 3);
+    assertGetsOnly(box.calls);
+    assert.equal(box.fetches.length, 0);
+  });
+}
 
 test("PagerDuty starts triage on trigger, records ack and resolve, and a new incident can start again", async () => {
   const config = await exampleConfig();
