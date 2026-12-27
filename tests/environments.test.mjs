@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { loadJson } from "../src/clusters.mjs";
-import { enforceShell, enforceTool, listEnvironments } from "../src/environments.mjs";
+import { decide, enforceShell, enforceTool, listEnvironments } from "../src/environments.mjs";
 
 async function example() {
   return listEnvironments(await loadJson(new URL("../config/clusters.example.json", import.meta.url)));
@@ -589,4 +589,90 @@ test("a verifier read binds to one canonical server and rejects an absent, confl
   assert.equal(enforceTool(tool, null, { now: NOW, arguments: args, registration: trusted }).action, "allow");
   assert.equal(enforceTool(tool, [], { now: NOW, arguments: args, registration: trusted }).action, "allow");
   assert.equal(enforceTool("mcp__schema_registry__list_subjects", absent, { now: NOW }).action, "allow");
+});
+
+test("decide returns deny before trust, ownership, redirect, ambiguity, or allow flags", () => {
+  const fresh = (trust, extra = {}) => listEnvironments({
+    environments: [{ name: "e", kubeContext: "ctx-e", trust, mcp: ["brokers", "kafka-sre-verifier"], ownership: OWNED, ...extra }],
+  });
+  const missing = (trust) => listEnvironments({
+    environments: [{ name: "e", kubeContext: "ctx-e", trust, mcp: ["brokers", "kafka-sre-verifier"] }],
+  });
+  const stale = listEnvironments({
+    environments: [{
+      name: "e",
+      kubeContext: "ctx-e",
+      trust: "read-only",
+      mcp: ["brokers", "kafka-sre-verifier"],
+      ownership: { verifiedAt: "2026-01-01", gitopsManaged: true },
+    }],
+  });
+  const policyDeny = (actionClass, extra = {}) => ({
+    allow: false,
+    kind: "deny",
+    actionClass,
+    reason: "MCP tool check_command is not on the read-only list.",
+    ...extra,
+  });
+
+  // Across every trust level and actionClass, deny returns directly before trust,
+  // ownership, redirect, or target ambiguity checks.
+  for (const trust of ["allow-all", "ask", "read-only"]) {
+    for (const actionClass of ["write", "destructive"]) {
+      const result = decide(policyDeny(actionClass), fresh(trust), { mcp: "brokers" }, {
+        now: NOW,
+        redirectFor: () => ({ invariant: "ksre:ownership-invariant/R3", target: "gitops", reason: "Managed." }),
+      });
+      assert.equal(result.action, "deny", `${trust} ${actionClass}`);
+      assert.equal(result.kind, "deny", `${trust} ${actionClass}`);
+      assert.equal(result.allow, false, `${trust} ${actionClass}`);
+      assert.equal(result.actionClass, actionClass, `${trust} ${actionClass}`);
+      assert.equal(result.reason, "MCP tool check_command is not on the read-only list.", `${trust} ${actionClass}`);
+      assert.equal(result.trust, undefined, `${trust} ${actionClass}`);
+      assert.equal(result.ownership, undefined, `${trust} ${actionClass}`);
+      assert.equal(result.redirect, undefined, `${trust} ${actionClass}`);
+    }
+  }
+
+  // Missing ownership, stale ownership, empty environments, and ambiguous targets
+  // must not rewrite the policy deny or attach ownership/trust metadata.
+  for (const [label, envs, target] of [
+    ["missing ownership", missing("allow-all"), { mcp: "brokers" }],
+    ["stale ownership", stale, { mcp: "brokers" }],
+    ["no environments", [], { mcp: "brokers" }],
+    ["null environments", null, { mcp: "brokers" }],
+    ["ambiguous target", fresh("allow-all"), { ambiguous: "repeated --context" }],
+  ]) {
+    const result = decide(policyDeny("write"), envs, target, { now: NOW });
+    assert.equal(result.action, "deny", label);
+    assert.equal(result.kind, "deny", label);
+    assert.equal(result.allow, false, label);
+    assert.equal(result.reason, "MCP tool check_command is not on the read-only list.", label);
+    assert.equal(result.ownership, undefined, label);
+    assert.equal(result.trust, undefined, label);
+  }
+
+  // Even a contradictory allow: true on a deny decision is forced to allow: false
+  // before the decision.allow branch runs.
+  const forced = decide(policyDeny("read", { allow: true }), fresh("allow-all"), { mcp: "kafka-sre-verifier" }, { now: NOW });
+  assert.equal(forced.action, "deny");
+  assert.equal(forced.kind, "deny");
+  assert.equal(forced.allow, false);
+  assert.equal(forced.reason, "MCP tool check_command is not on the read-only list.");
+
+  // End-to-end through enforceTool across ask, allow-all, and read-only (fresh and missing ownership).
+  for (const [label, envs] of [
+    ["allow-all fresh", fresh("allow-all")],
+    ["ask fresh", fresh("ask")],
+    ["read-only fresh", fresh("read-only")],
+    ["read-only missing", missing("read-only")],
+  ]) {
+    const enforced = enforceTool("mcp__brokers__check_command", envs, { now: NOW, arguments: {} });
+    assert.equal(enforced.action, "deny", label);
+    assert.equal(enforced.kind, "deny", label);
+    assert.equal(enforced.allow, false, label);
+    assert.equal(enforced.reason, "MCP tool check_command is not on the read-only list.", label);
+    assert.equal(enforced.trust, undefined, label);
+    assert.equal(enforced.ownership, undefined, label);
+  }
 });

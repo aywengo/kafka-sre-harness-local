@@ -482,3 +482,44 @@ test("the OpenAI wire format is unchanged, and the paths of both APIs are as doc
   assert.equal(modelRequest("anthropic", "https://api.anthropic.com", "k", "models").url, "https://api.anthropic.com/v1/models");
   assert.equal(modelRequest("anthropic", "https://gw.example.com/v1", "k", "chat").url, "https://gw.example.com/v1/messages");
 });
+
+test("summarize refuses duplicate-key provider tool arguments before parsing and does not fall back in hybrid mode", async () => {
+  const innerDup = JSON.stringify({
+    choices: [{
+      message: {
+        content: "should not be used",
+        tool_calls: [{ id: "c1", type: "function", function: { name: "lookup_kb", arguments: '{"query":"lag","\\u0071uery":"disk"}' } }],
+      },
+    }],
+  });
+  const outerDup = '{"choices":[{"message":{"tool_calls":[{"id":"c1","type":"function","function":{"name":"lookup_kb","arguments":"{\\"query\\":\\"lag\\"}"}}]}}],"choices":[{"message":{"content":"safe"}}]}';
+  for (const [label, rawBody] of [["inner duplicate argument key", innerDup], ["outer duplicate tool_calls body", outerDup]]) {
+    let calls = 0;
+    const result = await summarize("facts", hybridCall(async () => {
+      calls += 1;
+      return {
+        ok: true,
+        status: 200,
+        text: async () => rawBody,
+        json: async () => { throw new Error("json() should not run before raw guard"); },
+      };
+    }));
+    assert.equal(calls, 1, `${label} must not fall back to local model`);
+    assert.equal(result.used, false, label);
+    assert.equal(result.text, "", label);
+    assert.equal(result.reason, "Provider tool arguments were refused before parsing.", label);
+  }
+
+  // A valid text() response without refused tool calls still succeeds via the raw path.
+  const ok = await summarize("facts", {
+    baseUrl: "http://127.0.0.1:11434/v1",
+    fetchImpl: async () => ({
+      ok: true,
+      status: 200,
+      text: async () => JSON.stringify({ choices: [{ message: { content: "All brokers ready." } }] }),
+      json: async () => { throw new Error("json() should not run when text() exists"); },
+    }),
+  });
+  assert.equal(ok.used, true);
+  assert.equal(ok.text, "All brokers ready.");
+});
