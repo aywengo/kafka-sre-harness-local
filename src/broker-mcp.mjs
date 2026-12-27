@@ -1,10 +1,9 @@
 import { isDeepStrictEqual } from "node:util";
-import { createHash } from "node:crypto";
 import { request } from "node:http";
 import { enforceTool, listEnvironments } from "./environments.mjs";
 import { environmentScope, receiptHash, validateCollectorParams, verifyCollectorReceipt } from "./diagnostic-plan.mjs";
 import { scrubText } from "./scrub.mjs";
-import { AGE, LIMIT, SOURCE, collectors, literal, natural, validLag } from "./broker-receipt.mjs";
+import { AGE, LIMIT, SOURCE, collectors, inventory, literal, natural, validLag } from "./broker-receipt.mjs";
 
 class ReadFailure extends Error {}
 
@@ -66,44 +65,59 @@ function session(url, signal, token) {
   };
 }
 
-function pageItems(page, cluster) {
-  requireRead(page && !page.error && Array.isArray(page.items) && page.limit === 1000 && page.offset === 0
+// Keep the oldest timestamp that contributed to a measurement. A group
+// response has a second envelope around the page of offsets.
+function measurement(raw, cluster, tool, started) {
+  const page = tool === "describe_consumer_group" ? raw?.offsets : raw;
+  requireRead(page && Array.isArray(page.items) && page.limit === 1000 && page.offset === 0
     && page.truncated === false && page.next === null && page.total === page.items.length && page.total <= page.limit,
   "incomplete page");
-  for (const row of page.items) requireRead(row && row.cluster === cluster, "cluster mismatch");
-  return page.items;
+  let time = Infinity;
+  for (const entry of [raw, page, ...page.items]) {
+    requireRead(entry && typeof entry === "object" && !Array.isArray(entry));
+    for (const key of ["cluster", "cluster_name"]) {
+      requireRead(!(key in entry) || entry[key] === cluster, "cluster mismatch");
+    }
+    if ("collected_at" in entry) {
+      const stamp = typeof entry.collected_at === "string" ? Date.parse(entry.collected_at) : NaN;
+      requireRead(stamp <= Date.now() && Date.now() - stamp <= AGE, "stale evidence");
+      time = Math.min(time, stamp);
+    }
+    requireRead(entry.errors == null);
+    if (entry === raw || entry === page || !["find_under_replicated_partitions", "get_partitions"].includes(tool)) {
+      requireRead(entry.error == null);
+    }
+  }
+  if (tool !== "describe_consumer_group") requireRead(page.items.every(r => r.cluster === cluster), "cluster mismatch");
+  return { rows: page.items, collected_at: new Date(Number.isFinite(time) ? time : started).toISOString() };
 }
 
 function unique(values) {
   return new Set(values).size === values.length;
 }
 
-function normalize(tool, data, binding, params) {
-  const { cluster } = binding;
-  requireRead(data && !data.error && !data.errors && (data.cluster === undefined || data.cluster === cluster));
-  if (data.collected_at !== undefined) {
-    const age = typeof data.collected_at === "string" ? Date.now() - Date.parse(data.collected_at) : NaN;
-    requireRead(age >= 0 && age <= AGE, "stale evidence");
-  }
+function normalize(tool, data, rows, pins, params) {
   if (tool === "describe_consumer_group") {
     requireRead(data.group_id === params.group_id && !data.truncated);
-    const offsets = pageItems(data.offsets, undefined).map(({ topic, partition, current_offset, log_end_offset, lag }) =>
+    const offsets = rows.map(({ topic, partition, current_offset, log_end_offset, lag }) =>
       ({ topic, partition, current_offset, log_end_offset, lag }));
     const lag = { ...params, total_lag: data.total_lag, offsets };
     requireRead(validLag(lag));
     return lag;
   }
-  const rows = pageItems(data, cluster);
-  if (tool !== "get_partitions" && tool !== "find_under_replicated_partitions") requireRead(rows.every(row => !row.error));
   if (tool === "list_brokers") {
-    requireRead(rows.length && unique(rows.map(r => r.broker_id)));
-    const brokers = rows.map(({ broker_id, host, port }) => {
-      requireRead(natural(broker_id) && literal(host) && natural(port) && port > 0 && port <= 65535);
-      return [broker_id, host, port];
-    }).sort((a, b) => a[0] - b[0]);
-    const identity = createHash("sha256").update(JSON.stringify(brokers)).digest("hex");
-    requireRead(identity === binding.brokerSha256, "broker identity mismatch");
-    return { broker_count: rows.length };
+    const live = new Set();
+    requireRead(rows.length > 0, "empty broker inventory");
+    for (const { broker_id, host, port } of rows) {
+      const expected = pins.byId.get(broker_id);
+      requireRead(expected && expected[1] === host && expected[2] === port && !live.has(broker_id), "broker identity mismatch");
+      live.add(broker_id);
+    }
+    return {
+      broker_count: live.size,
+      expected_broker_count: pins.byId.size,
+      missing_broker_ids: [...pins.byId.keys()].filter(id => !live.has(id)).sort((a, b) => a - b),
+    };
   }
   if (tool === "list_consumer_groups") {
     requireRead(rows.every(r => literal(r.group_id)) && unique(rows.map(r => r.group_id)));
@@ -151,7 +165,9 @@ export async function collectBrokerEvidence(config, environment, { group_id, top
     ...(topic !== undefined ? [["get_partitions", { topic }]] : []),
     group_id === undefined ? ["list_consumer_groups", {}] : ["describe_consumer_group", { group_id }],
   ];
+  const pins = inventory(binding?.expectedBrokers);
   let identity = null;
+  let identityTime;
   let call;
   let signal;
   let blocked;
@@ -161,11 +177,16 @@ export async function collectBrokerEvidence(config, environment, { group_id, top
       requireRead(!blocked, blocked);
       if (!call) {
         requireRead(scope.ok && isDeepStrictEqual(scope, environmentScope(configured)) && literal(environment.name) && literal(scope.kafka) && binding?.server === SOURCE
-          && literal(binding.cluster) && typeof binding.brokerSha256 === "string" && /^[a-f0-9]{64}$/.test(binding.brokerSha256)
+          && literal(binding.cluster) && pins
           && typeof binding.url === "string" && /^http:\/\/127\.0\.0\.1:[1-9]\d{0,4}\/mcp$/.test(binding.url)
-          && Object.keys(binding).every(k => ["server", "cluster", "brokerSha256", "url", "timeoutMs", "tokenEnv"].includes(k))
+          && Object.keys(binding).every(k => ["server", "cluster", "expectedBrokers", "url", "timeoutMs", "tokenEnv"].includes(k))
           && environments.filter(e => e.brokerMcp?.url === binding.url && e.brokerMcp.cluster === binding.cluster).length === 1,
         "missing or ambiguous binding");
+        for (const other of environments) {
+          if (other === configured || !other.brokerMcp) continue;
+          const peers = inventory(other.brokerMcp.expectedBrokers);
+          requireRead(peers && ![...peers.endpoints].some(endpoint => pins.endpoints.has(endpoint)), "ambiguous broker inventory");
+        }
         const timeout = binding.timeoutMs ?? 10000;
         requireRead(natural(timeout) && timeout > 0 && timeout <= 10000, "invalid timeout");
         let token;
@@ -183,24 +204,31 @@ export async function collectBrokerEvidence(config, environment, { group_id, top
         ...params, limit: 1000, offset: 0 };
       const gate = enforceTool(`mcp__${SOURCE}__${tool}`, environments, { arguments: args });
       requireRead(gate.kind === "read" && gate.action === "allow" && gate.allow, "gate refused");
+      const started = Date.now();
+      if (identity) requireRead(started - Date.parse(identityTime) <= AGE, "stale identity");
       const raw = await call(tool, args);
-      const values = normalize(tool, raw, binding, params);
+      const { rows, collected_at } = measurement(raw, binding.cluster, tool, started);
+      const values = normalize(tool, raw, rows, pins, params);
       signal.throwIfAborted();
+      if (identity) requireRead(Date.now() - Date.parse(identityTime) <= AGE, "stale identity");
       const data = { ...base, namespace: scope.namespace, kafka_cluster: scope.kafka, cluster: binding.cluster,
-        identity: binding.brokerSha256, collected_at: new Date().toISOString(), status: "observed", ...values };
+        identity: pins.digest, identity_collected_at: identityTime ?? collected_at, collected_at, status: "observed", ...values };
       const item = pack(data, receipts.at(-1));
       const collector = collectors[tool];
       if (collector) requireRead(verifyCollectorReceipt(collector, item.receipt, scope, params));
       receipts.push(item);
-      identity = data.identity;
+      if (tool === "list_brokers") {
+        identity = data.identity;
+        identityTime = collected_at;
+      }
       // Neither inventory nor a single topic establishes overall broker health or ISR.
       if (tool === "describe_consumer_group" || tool === "find_under_replicated_partitions") checks.push(collector);
-      const summary = Object.entries(values).filter(([key]) => key !== "offsets").map(([k, v]) => `${k}=${v}`).join(", ");
+      const summary = Object.entries(values).filter(([key]) => key !== "offsets").map(([k, v]) => `${k}=${Array.isArray(v) ? JSON.stringify(v) : v}`).join(", ");
       observed.push(`${SOURCE} ${tool} ${summary}`);
       if (tool === "list_consumer_groups") gaps.push("Consumer lag unknown. Supply group_id to measure lag.");
     } catch (error) {
       const reason = signal?.aborted ? "timeout" : error instanceof ReadFailure ? error.message : "transport or response failed";
-      blocked = "previous read failed";
+      if (!identity) blocked = "broker identity unknown";
       gaps.push(`${SOURCE} ${tool} unknown (${reason}).`);
       receipts.push(pack({ ...base, identity, status: "unknown", collected_at: new Date().toISOString(), reason }, receipts.at(-1)));
     }

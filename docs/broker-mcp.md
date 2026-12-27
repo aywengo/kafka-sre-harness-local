@@ -8,10 +8,9 @@ cluster. Use a trusted local machine. The broker inventory verifies the configur
 alias and endpoints, not a Kafka UUID. The five permitted tools cannot read a UUID.
 
 Add a binding to the environment in the ignored `config/clusters.json`.
-Replace the sample digest with the SHA-256 hex digest of the independently
-verified broker inventory. Encode the list of triples as compact UTF-8 JSON,
-sorted by numeric broker ID, without a trailing newline, for example
-`[[1,"broker",9092]]`. Renew the pin after checking any membership change.
+Pin each expected broker as a triple of numeric ID, host and port, using
+an independently verified inventory. Endpoints must be unique across
+environments. Renew the pins after checking any membership change.
 
 ```json
 {
@@ -24,7 +23,7 @@ sorted by numeric broker ID, without a trailing newline, for example
     "server": "kafka-brokers-mcp",
     "url": "http://127.0.0.1:8000/mcp",
     "cluster": "demo",
-    "brokerSha256": "5bc2c7c91037974c370a61bd1a2bb3ebb8a6c02a93ba242710d67bf6fc641f5d",
+    "expectedBrokers": [[1, "broker", 9092], [2, "second", 9092]],
     "timeoutMs": 10000
   }
 }
@@ -44,8 +43,12 @@ and scheduled checks skip this path.
 One ten-second deadline covers initialization and all reads. A smaller positive
 integer timeout is allowed. Each tool requests one page of up to 1000 rows.
 A partial page, an invalid offset, a failed identity check or an oversized
-receipt leaves the affected reading and remaining steps unknown. Earlier
-verified observations retain their scope. No count establishes pod readiness.
+receipt leaves the affected reading unknown. Independent reads continue
+unless identity fails or the shared deadline expires. A nonempty subset of
+pinned brokers establishes identity. An unexpected broker stops all further
+reads. The report lists the live count, expected count and missing IDs.
+The receipt identity is the SHA-256 digest of the configured triples sorted
+by numeric ID and encoded as compact JSON. No count establishes pod readiness.
 
 Local delivery writes a sibling `*.broker-receipts.json` with chained diagnostic
 receipt hashes. Each entry is at most 16384 bytes. Its stdout contains only

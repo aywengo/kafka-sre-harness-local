@@ -45,7 +45,7 @@ async function mock(t) {
   await once(server, "listening");
   t.after(() => { server.closeAllConnections(); server.close(); });
   const binding = { server: "kafka-brokers-mcp", url: `http://127.0.0.1:${server.address().port}/mcp`, cluster,
-    brokerSha256: createHash("sha256").update('[[1,"broker",9092]]').digest("hex") };
+    expectedBrokers: [[1, "broker", 9092]] };
   const env = { name: cluster, kubeContext: "isolated", namespace: "demo", kafka: "sample", brokerMcp: binding, monitoring: false };
   const config = { environments: [env] };
   return { calls, replies, binding, env, config, run: params => collectBrokerEvidence(config, env, params) };
@@ -76,7 +76,7 @@ test("triage verifies broker inventory, ISR, named partitions and lag via gated 
   t.after(() => rm(outbox, { recursive: true, force: true }));
   const [delivery] = await deliver(report, { outbox });
   assert.deepEqual(JSON.parse(await readFile(delivery.receiptsFile, "utf8")).receipts, items);
-  assert.doesNotMatch(report.markdown, /current_offset|brokerSha256/);
+  assert.doesNotMatch(report.markdown, /current_offset|expectedBrokers/);
   for (const [i, item] of items.entries()) {
     assert.equal(item.receiptHash, receiptHash(item.receipt));
     assert.equal(item.predecessor_receipt_hash, items[i - 1]?.receiptHash ?? null);
@@ -109,7 +109,7 @@ for (const [name, change] of Object.entries({
   remote: m => m.binding.url = "http://example.invalid/mcp",
   authSource: m => m.binding.tokenEnv = "SLACK_TOKEN",
   badTarget: m => m.binding.cluster = "$(cmd)",
-  unbound: m => delete m.binding.brokerSha256,
+  unbound: m => delete m.binding.expectedBrokers,
   ambiguous: m => m.config.environments.push({ ...m.env, name: "second" }),
 })) test("no dispatch for " + name, async t => {
   const m = await mock(t);
@@ -121,7 +121,7 @@ for (const [name, change] of Object.entries({
 });
 
 for (const [name, change] of Object.entries({
-  mismatch: m => m.binding.brokerSha256 = "0".repeat(64),
+  mismatch: m => m.replies.list_brokers.items[0].host = "foreign",
   empty: m => m.replies.list_brokers = page(),
   wrongCluster: m => m.replies.list_brokers.items[0].cluster = "other",
   auth: m => m.replies.list_brokers = "auth",
@@ -158,13 +158,15 @@ test("failed URP and invalid incident targets never substitute a zero or another
   const bad = await run({ topic: "orders" });
   assert.equal(unpack(bad.receipts[1]).status, "unknown");
   assert.deepEqual(bad.checks, []);
-  assert.equal(calls.length, 4);
+  assert.equal(calls.length, 6);
   replies.find_under_replicated_partitions = page();
   for (const params of [{ group_id: "" }, { group_id: "secret" }, { group_id: "x;delete" }, { topic: null }, { topic: "a b" }]) {
     calls.length = 0;
     const result = await run(params);
-    assert.deepEqual(calls.slice(2).map(c => c.params.name), ["list_brokers", "find_under_replicated_partitions"]);
-    assert.equal(unpack(result.receipts.at(-1)).status, "unknown");
+    const expected = ["list_brokers", "find_under_replicated_partitions"];
+    if ("topic" in params) expected.push("list_consumer_groups");
+    assert.deepEqual(calls.slice(2).map(c => c.params.name), expected);
+    assert.equal(unpack(result.receipts[2]).status, "unknown");
   }
 });
 
@@ -173,4 +175,72 @@ test("zero lag requires an actual committed offset and equal log end", async t =
   replies.describe_consumer_group = { ...group, total_lag: 0, offsets: page({ ...offset, current_offset: 9, lag: 0 }) };
   const result = await run({ group_id: "readers" });
   assert.equal(unpack(result.receipts.at(-1)).total_lag, 0);
+});
+
+test("two of three pinned brokers keep identity and independent reads, never pod health", async t => {
+  const { binding, replies, run, env } = await mock(t);
+  binding.expectedBrokers = [[3, "third", 9092], [1, "broker", 9092], [2, "second", 9092]];
+  replies.list_brokers = page({ cluster, broker_id: 3, host: "third", port: 9092 }, ...replies.list_brokers.items);
+  const { receipts } = await run({ topic: "orders", group_id: "readers" });
+  const [inventory, urp, topic, lag] = receipts.map(unpack);
+  assert.equal(inventory.broker_count, 2);
+  assert.equal(inventory.expected_broker_count, 3);
+  assert.deepEqual(inventory.missing_broker_ids, [2]);
+  assert.equal(inventory.identity, createHash("sha256").update('[[1,"broker",9092],[2,"second",9092],[3,"third",9092]]').digest("hex"));
+  assert.equal(urp.urp_count, 1);
+  assert.equal(topic.offline_partitions, 1);
+  assert.equal(lag.total_lag, 7);
+  assert.equal(verifyCollectorReceipt("ksre:collector/inspect-broker-health", receipts[0].receipt, environmentScope(env)), false);
+});
+
+test("one unexpected tuple among pinned brokers stops dispatch", async t => {
+  const { replies, calls, run } = await mock(t);
+  replies.list_brokers = page(...replies.list_brokers.items, { cluster, broker_id: 3, host: "other", port: 9092 });
+  const result = await run({ group_id: "readers" });
+  assert.equal(calls.length, 3);
+  assert.ok(result.receipts.every(item => unpack(item).status === "unknown"));
+});
+
+test("different aliases and IDs cannot share a pinned endpoint", async t => {
+  const { config, env, binding, calls, run } = await mock(t);
+  config.environments.push({ ...env, name: "second", brokerMcp: { ...binding, cluster: "other",
+    expectedBrokers: [[5, "BROKER.", 9092]] } });
+  assert.equal((await run()).observed.length, 0);
+  assert.equal(calls.length, 0);
+});
+
+test("partial cluster ISR page does not suppress independent topic and lag reads", async t => {
+  const { replies, run } = await mock(t);
+  replies.find_under_replicated_partitions.truncated = true;
+  const result = await run({ group_id: "readers", topic: "orders" });
+  const [, urp, topic, lag] = result.receipts.map(unpack);
+  assert.equal(urp.status, "unknown");
+  assert.equal(topic.urp_count, 1);
+  assert.equal(lag.total_lag, 7);
+  assert.deepEqual(result.checks, ["ksre:collector/inspect-consumer-group-state"]);
+});
+
+test("offset errors and conflicting metadata invalidate lag", async t => {
+  const { replies, run } = await mock(t);
+  for (const offsets of [page({ ...offset, error: "password=canary" }), page({ ...offset, cluster: "other" }),
+    { ...page(offset), cluster: "other" }, { ...page(offset), cluster_name: "other" }]) {
+    replies.describe_consumer_group = { ...group, offsets };
+    const result = await run({ group_id: "readers" });
+    assert.equal(unpack(result.receipts.at(-1)).status, "unknown");
+    assert.doesNotMatch(JSON.stringify(result), /canary|total_lag/);
+  }
+});
+
+test("a 55 second old group read has only five seconds left on replay", async t => {
+  const { replies, run, env } = await mock(t);
+  const now = Date.now();
+  const stamp = new Date(now - 55000).toISOString();
+  replies.describe_consumer_group.collected_at = stamp;
+  const item = (await run({ group_id: "readers" })).receipts.at(-1);
+  assert.equal(unpack(item).collected_at, stamp);
+  const held = () => verifyCollectorReceipt("ksre:collector/inspect-consumer-group-state",
+    item.receipt, environmentScope(env), { group_id: "readers" });
+  assert.ok(held());
+  t.mock.method(Date, "now", () => now + 6000);
+  assert.equal(held(), false);
 });
