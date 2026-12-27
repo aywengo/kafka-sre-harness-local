@@ -128,8 +128,9 @@ function holdsMixedApiKey(text) {
 // dashes in front (KAFKA_PASSWORD, ssl.keystore.password), and may then add
 // key or value (secretKey, AWS_SECRET_ACCESS_KEY, clientSecretValue). Nothing
 // else may follow the word, so token-expiry, tokens and secretName are left alone.
-export const SECRET_WORDS = "(?:password|passwd|passphrase|secret|token|api[_-]?key|private[_-]?key|access[_-]?key|credentials?)(?:[_.-]?(?:key|value))?";
-const SECRET_PAIR = new RegExp(`([\\w.-]{0,32}${SECRET_WORDS}["']?\\s*[:=]\\s*)(?!\\[redacted\\])(?:"[^"\\n]*"|'[^'\\n]*'|["']?[^\\s"',;)}\\]]+)`, "gi");
+const SECRET_WORDS_040 = "(?:password|passwd|passphrase|secret|token|api[_-]?key|private[_-]?key|access[_-]?key|credentials?)(?:[_.-]?(?:key|value))?";
+export const SECRET_WORDS = "(?:password|passwd|passphrase|secret|token|api[_-]?key|apikey|private[_-]?key|access[_-]?key|signing[_-]?key|encryption[_-]?key|connection[_-]?string|sasl[_.-]?jaas[_.-]?config|credentials?|jwt)(?:[_.-]?(?:key|value))?";
+const SECRET_PAIR = new RegExp(`(${SECRET_WORDS_040}["']?\\s*[:=]\\s*)(?!\\[redacted\\])(?:"[^"\\n]*"|'[^'\\n]*'|["']?[^\\s"',;)}\\]]+)`, "gi");
 const AUTH_HEADER = /\b(authorization["']?\s*[:=]\s*["']?)(?:bearer\s+|basic\s+)?[^\s"',;]+/gi;
 const BEARER = /\b(bearer\s+)[A-Za-z0-9._~+/=-]{8,}/gi;
 
@@ -166,7 +167,17 @@ const ALWAYS = [
 const NAME_END = `(?:\\\\{0,8}["'])?\\s*[:=]\\s*`;
 const KEY_END = `=\\\\{0,8}["']\\s*:\\s*(?=\\\\{0,8}["'])`;
 const FLAG_NAME = new RegExp(`(?<![\\w-])--?[A-Za-z0-9_.-]{0,64}(?:${flagWords}|${fileFlags})[A-Za-z0-9_.-]{0,64}(?:\\s*=\\s*|\\s+)`, "g");
-const PAIR_NAME = new RegExp(`[\\w.-]{0,32}${SECRET_WORDS}(?:${KEY_END}|${NAME_END})`, "gi");
+const PAIR_NAME = new RegExp(`${SECRET_WORDS}(?:${KEY_END}|${NAME_END})`, "gi");
+const JSON_NAME = new RegExp(`(?<![\\w.-])[\\w.-]{0,64}${SECRET_WORDS}(?:\\\\{0,8}["'])?\\s*[:=]\\s*"`, "gi");
+const GLUED_WORDS = "password|passwd|passphrase|secret|token|api[_-]?key|apikey|private[_-]?key|access[_-]?key|signing[_-]?key|encryption[_-]?key|connection[_-]?string|sasl[_.-]?jaas[_.-]?config|credentials?|jwt|authorization";
+const GLUED_FIRST = new RegExp(`(?<![\\w-])(?:[\\w.-]{0,32}(?:${GLUED_WORDS}|pwd)|password\\d{1,3})\\s*[:=]\\s*(?:\\[redacted\\]|"[^"\\n]*"|'[^'\\n]*'|[^[\\]\\s"',;]{1,200}),(?![\\s"']|\\[redacted\\])([^\\s"',;)}\\]]{1,200})`, "gid");
+const GLUED_NEXT = new RegExp(`(?<![\\w-])(?:[\\w.-]{0,32}(?:${GLUED_WORDS}|pwd)|password\\d{1,3})\\s*[:=]\\s*(?:"[^"\\n]*"|'[^'\\n]*'|[^[\\]\\s"',;]{1,200}),(?![\\s"']|\\[redacted\\])([^\\s"',;)}\\]]{1,200})`, "gid");
+const LONG_NAME = new RegExp(`(?<![\\w-])[\\w.-]{0,32}(?:${GLUED_WORDS})\\s*[:=]\\s*`, "gi");
+const NAMED_BETWEEN = String.raw`(?:\s*,\s*(?:\\{0,8}")(?!value(?:\\{0,8}")\s*:)[^"\\]{1,80}(?:\\{0,8}")\s*:\s*(?:(?:\\{0,8}")[^"\\]*(?:\\{0,8}")|[^,}\s]{1,80})){0,6}`;
+const NAMED_PATTERNS = [
+  [new RegExp(String.raw`(?:\\{0,8}")(?:name|key)(?:\\{0,8}")\s*:\s*(?:\\{0,8}")([^"\\]{1,80})(?:\\{0,8}")${NAMED_BETWEEN}\s*,\s*(?:\\{0,8}")value(?:\\{0,8}")\s*:\s*(?:\\{0,8}")`, "gi"), 1],
+  [new RegExp(String.raw`(?:\\{0,8}")value(?:\\{0,8}")\s*:\s*(?:\\{0,8}")([^"\\]*)(?:\\{0,8}")\s*,\s*(?:\\{0,8}")(?:name|key)(?:\\{0,8}")\s*:\s*(?:\\{0,8}")([^"\\]{1,80})(?:\\{0,8}")`, "gi"), 2],
+];
 const AUTH_NAME = new RegExp(`\\bauthorization${NAME_END}`, "gi");
 const AUTH_KEY = new RegExp(`(?<=["'])authorization${KEY_END}`, "gi");
 const PRIVATE_KEY = /-----BEGIN [A-Z0-9 ]{0,33}PRIVATE KEY-----/g;
@@ -361,41 +372,43 @@ function markListed(text, mark, first) {
   const take = (from, to) => {
     if (to > from && text.slice(from, to) !== "[redacted]") mark(from, to);
   };
-  const jsonName = /[\w.-]{0,32}(?:password|passwd|passphrase|secret|token|api[_-]?key|private[_-]?key|access[_-]?key|credentials?)(?:[_.-]?(?:key|value))?(?:\\{0,8}["'])?\s*[:=]\s*"/gi;
-  for (const name of text.matchAll(jsonName)) {
-    let at = name.index - 1;
-    const floor = Math.max(0, name.index - 8);
-    while (at >= floor && /[\s"']/.test(text[at])) at -= 1;
-    if (at < 0 || (text[at] !== "{" && text[at] !== "," && text[at] !== "[")) continue;
-    const open = name.index + name[0].length - 1;
-    const start = open + 1;
-    const limit = Math.min(text.length, start + 4096);
-    let i = start;
-    let newline = false;
-    let closed = -1;
-    while (i < limit) {
-      if (text[i] === "\\") {
-        i += 2;
-        continue;
+  const hasColon = text.includes(":");
+  const hasEquals = text.includes("=");
+  const hasAssign = hasColon || hasEquals;
+  if (hasAssign && text.includes('"') && text.includes("\n")) {
+    for (const name of text.matchAll(JSON_NAME)) {
+      let at = name.index - 1;
+      const floor = Math.max(0, name.index - 8);
+      while (at >= floor && /[\s"']/.test(text[at])) at -= 1;
+      if (at < 0 || (text[at] !== "{" && text[at] !== "," && text[at] !== "[")) continue;
+      const open = name.index + name[0].length - 1;
+      const start = open + 1;
+      const limit = Math.min(text.length, start + 4096);
+      let i = start;
+      let newline = false;
+      let closed = -1;
+      while (i < limit) {
+        if (text[i] === "\\") {
+          i += 2;
+          continue;
+        }
+        if (text[i] === "\n") newline = true;
+        if (text[i] === '"') {
+          closed = i;
+          break;
+        }
+        i += 1;
       }
-      if (text[i] === "\n") newline = true;
-      if (text[i] === '"') {
-        closed = i;
-        break;
-      }
-      i += 1;
+      if (!newline || closed < 0) continue;
+      let j = closed + 1;
+      while (j < text.length && /[ \t\r]/.test(text[j])) j += 1;
+      const next = text[j] ?? "";
+      if (next !== "" && next !== "\n" && next !== "," && next !== "}" && next !== "]") continue;
+      take(open, closed + 1);
     }
-    if (!newline || closed < 0) continue;
-    let j = closed + 1;
-    while (j < text.length && /[ \t\r]/.test(text[j])) j += 1;
-    const next = text[j] ?? "";
-    if (next !== "" && next !== "\n" && next !== "," && next !== "}" && next !== "]") continue;
-    take(open, closed + 1);
   }
   // A placeholder value is only read on the first round. A later round wrote that
   // placeholder itself, and the comma after it belongs to the text that was beside it.
-  const value = first ? "\\[redacted\\]|" : "";
-  const glued = new RegExp(`(?<![\\w-])(?:[\\w.-]{0,32}(?:password|passwd|passphrase|secret|token|api[_-]?key|private[_-]?key|access[_-]?key|credentials?|authorization|pwd)|password\\d{1,3})\\s*[:=]\\s*(?:${value}"[^"\\n]*"|'[^'\\n]*'|[^[\\]\\s"',;]{1,200}),(?![\\s"']|\\[redacted\\])([^\\s"',;)}\\]]{1,200})`, "gid");
   // The pattern stops after 200 characters so a long line cannot make it
   // backtrack. Anything past that bound is read here, one character at a time.
   const takeCommaTails = (commaAt) => {
@@ -410,127 +423,137 @@ function markListed(text, mark, first) {
       to = end;
     }
   };
-  for (const match of text.matchAll(glued)) {
-    // A leading dash is a flag. Its value keeps the space the flag rule writes.
-    if (text[match.index] === "-") continue;
-    // The span is the captured value, then every later value glued on with a comma
-    // and no space. One pass used to leave the third value in place.
-    takeCommaTails(match.indices[1][0] - 1);
-  }
-  // A value longer than the bound hides the comma from the pattern above. The
-  // name rules already hide that value. The tokens after the comma do not.
-  // The search resumes at the end of each value, so one long value is read once.
-  const longName = /(?<![\w-])[\w.-]{0,32}(?:password|passwd|passphrase|secret|token|api[_-]?key|private[_-]?key|access[_-]?key|credentials?|authorization)\s*[:=]\s*/gi;
-  let found = longName.exec(text);
-  while (found) {
-    const begin = found.index;
-    let resume = begin + found[0].length;
-    if (text[begin] !== "-") {
-      const start = resume;
-      const head = text[start] ?? "";
-      if (head && head !== '"' && head !== "'" && head !== "[" && !/[\s,;]/.test(head)) {
-        let end = start;
-        let pastBound = false;
-        while (end < text.length && !/[\[\]\s"',;]/.test(text[end])) {
-          if (end - start >= 200) pastBound = true;
-          end += 1;
+  if (hasAssign && text.includes(",")) {
+    const glued = first ? GLUED_FIRST : GLUED_NEXT;
+    for (const match of text.matchAll(glued)) {
+      // A leading dash is a flag. Its value keeps the space the flag rule writes.
+      if (text[match.index] === "-") continue;
+      // The span is the captured value, then every later value glued on with a comma
+      // and no space. One pass used to leave the third value in place.
+      takeCommaTails(match.indices[1][0] - 1);
+    }
+    // A value longer than the bound hides the comma from the pattern above. The
+    // name rules already hide that value. The tokens after the comma do not.
+    // The search resumes at the end of each value, so one long value is read once.
+    LONG_NAME.lastIndex = 0;
+    let found = LONG_NAME.exec(text);
+    while (found) {
+      const begin = found.index;
+      let resume = begin + found[0].length;
+      if (text[begin] !== "-") {
+        const start = resume;
+        const head = text[start] ?? "";
+        if (head && head !== '"' && head !== "'" && head !== "[" && !/[\s,;]/.test(head)) {
+          let end = start;
+          let pastBound = false;
+          while (end < text.length && !/[\[\]\s"',;]/.test(text[end])) {
+            if (end - start >= 200) pastBound = true;
+            end += 1;
+          }
+          if (end > resume) resume = end;
+          if (pastBound && text[end] === ",") takeCommaTails(end);
         }
-        if (end > resume) resume = end;
-        if (pastBound && text[end] === ",") takeCommaTails(end);
       }
+      if (resume <= begin) resume = begin + 1;
+      if (LONG_NAME.lastIndex < resume) LONG_NAME.lastIndex = resume;
+      found = LONG_NAME.exec(text);
     }
-    if (resume <= begin) resume = begin + 1;
-    if (longName.lastIndex < resume) longName.lastIndex = resume;
-    found = longName.exec(text);
   }
-  const assigned = /(?<![\w-])(pwd|password\d{1,3})\s*[:=]\s*(?:"([^"\n]*)"|'([^'\n]*)'|([^[\]\s"',;]{1,200}))/gid;
-  for (const match of text.matchAll(assigned)) {
-    const group = match[2] != null ? 2 : match[3] != null ? 3 : match[4] != null ? 4 : 0;
-    if (!group) continue;
-    const value = match[group];
-    if (!value || value === "[redacted]") continue;
-    // The quotes stay. Measuring from the end of the match hides the first
-    // character of a quoted value and takes the closing quote.
-    let from = match.indices[group][0];
-    let to = match.indices[group][1];
-    if (group === 4) {
-      while (to < text.length && !/[\[\]\s"',;]/.test(text[to])) to += 1;
+  if (hasAssign) {
+    const assigned = /(?<![\w-])(pwd|password\d{1,3})\s*[:=]\s*(?:"([^"\n]*)"|'([^'\n]*)'|([^[\]\s"',;]{1,200}))/gid;
+    for (const match of text.matchAll(assigned)) {
+      const group = match[2] != null ? 2 : match[3] != null ? 3 : match[4] != null ? 4 : 0;
+      if (!group) continue;
+      const value = match[group];
+      if (!value || value === "[redacted]") continue;
+      // The quotes stay. Measuring from the end of the match hides the first
+      // character of a quoted value and takes the closing quote.
+      let from = match.indices[group][0];
+      let to = match.indices[group][1];
+      if (group === 4) {
+        while (to < text.length && !/[\[\]\s"',;]/.test(text[to])) to += 1;
+      }
+      take(from, to);
+      if (group === 4 && to > match.indices[group][1] && text[to] === ",") takeCommaTails(to);
     }
-    take(from, to);
-    if (group === 4 && to > match.indices[group][1] && text[to] === ",") takeCommaTails(to);
   }
   const sentence = /\bpassword is\s+(\S+)/gi;
   for (const match of text.matchAll(sentence)) {
     if (ordinaryWord(match[1])) continue;
     take(match.index + match[0].length - match[1].length, match.index + match[0].length);
   }
-  const typed = /[“”„«»‘’]\s*(?:password|passwd|passphrase|secret|token|api[_-]?key|authorization)\s*[“”„«»‘’]?\s*[:=]\s*([“”„«»‘’]([^“”„«»‘’]*)[“”„«»‘’]|(\S+))/gid;
-  for (const match of text.matchAll(typed)) {
-    const group = match[2] != null ? 2 : 3;
-    const raw = match[group] ?? "";
-    const trimmed = raw.replace(/[“”„«»‘’]+$/g, "");
-    if (!trimmed || trimmed === "[redacted]") continue;
-    const from = match.indices[group][0];
-    take(from, from + trimmed.length);
+  if (hasAssign) {
+    const typed = /[“”„«»‘’]\s*(?:password|passwd|passphrase|secret|token|api[_-]?key|authorization)\s*[“”„«»‘’]?\s*[:=]\s*([“”„«»‘’]([^“”„«»‘’]*)[“”„«»‘’]|(\S+))/gid;
+    for (const match of text.matchAll(typed)) {
+      const group = match[2] != null ? 2 : 3;
+      const raw = match[group] ?? "";
+      const trimmed = raw.replace(/[“”„«»‘’]+$/g, "");
+      if (!trimmed || trimmed === "[redacted]") continue;
+      const from = match.indices[group][0];
+      take(from, from + trimmed.length);
+    }
   }
   // A flag that is not the first element of the list is still a flag.
-  const listed = /(?:\[|,)\s*["']--?(?:password|passwd|secret|token|passphrase|authorization|api-key|apikey|client-key|kubeconfig|bearer)["']\s*,\s*["']([^"']+)["']/gid;
-  for (const match of text.matchAll(listed)) {
-    if (match[1] === "[redacted]") continue;
-    take(match.indices[1][0], match.indices[1][1]);
+  if (text.includes("[") || text.includes(",")) {
+    const listed = /(?:\[|,)\s*["']--?(?:password|passwd|secret|token|passphrase|authorization|api-key|apikey|client-key|kubeconfig|bearer)["']\s*,\s*["']([^"']+)["']/gid;
+    for (const match of text.matchAll(listed)) {
+      if (match[1] === "[redacted]") continue;
+      take(match.indices[1][0], match.indices[1][1]);
+    }
   }
   // The value stops before a quote, a bracket, or punctuation that closes the JSON
   // around it. A bracket is a delimiter: the placeholder starts with one, and
   // reading into it would leave a closing bracket to grow on the next pass.
-  const sig = /[?&]sig=([^&#\s"'`,;)}\]\[]+)/gid;
-  for (const match of text.matchAll(sig)) {
-    let from = match.indices[1][0];
-    let to = match.indices[1][1];
-    // A sentence period is not part of the value. A JSON delimiter is already
-    // outside the match, and the value itself still has to be eight characters.
-    if (text[to - 1] === "." && to - from > 8) to -= 1;
-    if (to - from < 8 || text.slice(from, to) === "[redacted]") continue;
-    take(from, to);
+  if (hasEquals) {
+    const sig = /[?&]sig=([^&#\s"'`,;)}\]\[]+)/gid;
+    for (const match of text.matchAll(sig)) {
+      let from = match.indices[1][0];
+      let to = match.indices[1][1];
+      // A sentence period is not part of the value. A JSON delimiter is already
+      // outside the match, and the value itself still has to be eight characters.
+      if (text[to - 1] === "." && to - from > 8) to -= 1;
+      if (to - from < 8 || text.slice(from, to) === "[redacted]") continue;
+      take(from, to);
+    }
   }
-  const redis = /:\/\/:(\d{1,5},[^\s@]{0,180}\/[^\s@]{0,80})@/g;
-  for (const match of text.matchAll(redis)) {
-    take(match.index + match[0].length - match[1].length - 1, match.index + match[0].length - 1);
+  if (hasColon) {
+    const redis = /:\/\/:(\d{1,5},[^\s@]{0,180}\/[^\s@]{0,80})@/g;
+    for (const match of text.matchAll(redis)) {
+      take(match.index + match[0].length - match[1].length - 1, match.index + match[0].length - 1);
+    }
   }
-  const secretName = /^(?:[\w.-]{0,40}[_.-])?(?:password|passwd|passphrase|secret|token|api[_-]?key|private[_-]?key|access[_-]?key|credentials?|authorization)(?:[_.-]?(?:key|value))?$/i;
-  const between = String.raw`(?:\s*,\s*(?:\\{0,8}")(?!value(?:\\{0,8}")\s*:)[^"\\]{1,80}(?:\\{0,8}")\s*:\s*(?:(?:\\{0,8}")[^"\\]*(?:\\{0,8}")|[^,}\s]{1,80})){0,6}`;
-  const named = [
-    [new RegExp(String.raw`(?:\\{0,8}")name(?:\\{0,8}")\s*:\s*(?:\\{0,8}")([^"\\]{1,80})(?:\\{0,8}")${between}\s*,\s*(?:\\{0,8}")value(?:\\{0,8}")\s*:\s*(?:\\{0,8}")`, "gi"), 1],
-    [new RegExp(String.raw`(?:\\{0,8}")value(?:\\{0,8}")\s*:\s*(?:\\{0,8}")([^"\\]*)(?:\\{0,8}")\s*,\s*(?:\\{0,8}")name(?:\\{0,8}")\s*:\s*(?:\\{0,8}")([^"\\]{1,80})(?:\\{0,8}")`, "gi"), 2],
-  ];
-  for (const [pattern, nameGroup] of named) {
-    for (const match of text.matchAll(pattern)) {
-      const name = match[nameGroup];
-      if (!secretName.test(name)) continue;
-      if (nameGroup === 1) {
-        const from = match.index + match[0].length;
-        let to = from;
-        // An escaped quote that closes the value stays put, backslash included.
-        // A quote escaped inside the value is part of the value.
-        while (to < text.length && text[to] !== "\n") {
-          if (text[to] === "\\" && text[to + 1] === '"') {
-            const after = text[to + 2] ?? "";
-            if (after === "" || after === "," || after === "}" || after === "]" || after === "\n") break;
-            to += 2;
-            continue;
+  if (hasColon && text.includes('"')) {
+    const secretName = NAMED_SECRET_KEY;
+    for (const [pattern, nameGroup] of NAMED_PATTERNS) {
+      for (const match of text.matchAll(pattern)) {
+        const name = match[nameGroup];
+        if (!secretName.test(name)) continue;
+        if (nameGroup === 1) {
+          const from = match.index + match[0].length;
+          let to = from;
+          // An escaped quote that closes the value stays put, backslash included.
+          // A quote escaped inside the value is part of the value.
+          while (to < text.length && text[to] !== "\n") {
+            if (text[to] === "\\" && text[to + 1] === '"') {
+              const after = text[to + 2] ?? "";
+              if (after === "" || after === "," || after === "}" || after === "]" || after === "\n") break;
+              to += 2;
+              continue;
+            }
+            if (text[to] === '"') break;
+            if (text[to] === "\\") {
+              to += 2;
+              continue;
+            }
+            to += 1;
           }
-          if (text[to] === '"') break;
-          if (text[to] === "\\") {
-            to += 2;
-            continue;
-          }
-          to += 1;
+          if (to > from) take(from, to);
+        } else if (match[1] && match[1] !== "[redacted]") {
+          const opened = /(?:\\{0,8}")value(?:\\{0,8}")\s*:\s*(?:\\{0,8}")/i.exec(match[0]);
+          if (!opened) continue;
+          const from = match.index + opened.index + opened[0].length;
+          take(from, from + match[1].length);
         }
-        if (to > from) take(from, to);
-      } else if (match[1] && match[1] !== "[redacted]") {
-        const opened = /(?:\\{0,8}")value(?:\\{0,8}")\s*:\s*(?:\\{0,8}")/i.exec(match[0]);
-        if (!opened) continue;
-        const from = match.index + opened.index + opened[0].length;
-        take(from, from + match[1].length);
       }
     }
   }
@@ -578,7 +601,7 @@ function placeholderGlues(text, from, to) {
   const tail = text.slice(to + 1, Math.min(text.length, to + 1 + 200));
   const probe = `${head}[redacted],${tail}`;
   const tailAt = head.length + "[redacted],".length;
-  const glued = /(?<![\w-])(?:[\w.-]{0,32}(?:password|passwd|passphrase|secret|token|api[_-]?key|private[_-]?key|access[_-]?key|credentials?|authorization|pwd)|password\d{1,3})\s*[:=]\s*\[redacted\],(?![\s"']|\[redacted\])([^\s"',;)}\]]{1,200})/gi;
+  const glued = /(?<![\w-])(?:[\w.-]{0,32}(?:password|passwd|passphrase|secret|token|api[_-]?key|apikey|private[_-]?key|access[_-]?key|signing[_-]?key|encryption[_-]?key|connection[_-]?string|sasl[_.-]?jaas[_.-]?config|credentials?|jwt|authorization|pwd)|password\d{1,3})\s*[:=]\s*\[redacted\],(?![\s"']|\[redacted\])([^\s"',;)}\]]{1,200})/gi;
   for (const match of probe.matchAll(glued)) {
     if (match.index + match[0].length - match[1].length === tailAt) return true;
   }
@@ -611,19 +634,23 @@ function hideOnce(text, free, first = false) {
   const closing = [];
   // 0.4.0 reads a flag value without quotes up to the next space, and that is marked
   // above. A flag that it did not see ends at a quote too: the string ends there.
-  markValues(text, FLAG_NAME, (from, ...rest) => {
-    flagValues.add(from);
-    mark(from, ...rest);
-  }, { unquoted: "\\\\{0,8}[\"']|\\s", closing });
-  for (const { from } of closing) flagValues.add(from);
+  if (text.includes("-")) {
+    markValues(text, FLAG_NAME, (from, ...rest) => {
+      flagValues.add(from);
+      mark(from, ...rest);
+    }, { unquoted: "\\\\{0,8}[\"']|\\s", closing });
+    for (const { from } of closing) flagValues.add(from);
+  }
   if (free) {
     markListed(text, (from, to) => marks.push([from, to]), first);
-    markValues(text, AUTH_KEY, mark, { unquoted: "[\\s\"',;]", closing });
-    markValues(text, PAIR_NAME, mark, { unquoted: "[\\s\"',;)}\\]]", closing });
-    markValues(text, AUTH_NAME, (from, to, start, ...rest) => {
-      authValues.add(from).add(start);
-      mark(from, to, start, ...rest);
-    }, { unquoted: "[\\s\"',;]", scheme: /(?:bearer|basic)\s+/iy, inside: true, closing });
+    if (text.includes(":") || text.includes("=")) {
+      markValues(text, AUTH_KEY, mark, { unquoted: "[\\s\"',;]", closing });
+      markValues(text, PAIR_NAME, mark, { unquoted: "[\\s\"',;)}\\]]", closing });
+      markValues(text, AUTH_NAME, (from, to, start, ...rest) => {
+        authValues.add(from).add(start);
+        mark(from, to, start, ...rest);
+      }, { unquoted: "[\\s\"',;]", scheme: /(?:bearer|basic)\s+/iy, inside: true, closing });
+    }
   }
   // What starts inside a closed value ends with it. Otherwise a flag or a link in the
   // value would take the fields after it. What 0.4.0 hides stays hidden.
@@ -778,9 +805,13 @@ export function holdsClearCredential(text) {
   return CLEAR_CREDENTIAL.some((pattern) => pattern.test(value));
 }
 
+const NAMED_SECRET_KEY = new RegExp(`^[\\w.-]{0,40}(?:${SECRET_WORDS}|authorization(?:[_.-]?(?:key|value))?)$`, "i");
 // Everything redactSecrets removes, and the credentials that free text names.
 export function scrubText(text) {
-  return hide(text, true);
+  const raw = String(text ?? "");
+  const trimmed = raw.trim();
+  if (isTruncatedSecretArray(trimmed)) return REDACTED;
+  return hide(raw, true);
 }
 
 // A dash or underscore suffix is part of the marker, so canary-123 does not
@@ -793,15 +824,19 @@ const KEEP_IDS = new Set(["role", "id", "toolCallId", "name"]);
 // then replays the original messages. Stop well under the stack limit.
 export const SCRUB_DEPTH_CAP = 32;
 // Credential words inside a key. CamelCase, snake_case and kebab-case are split
-// into tokens first. A concatenated name (privatekey, SECRETKEY, passwordvalue)
-// is matched in any case. A final name, expiry or tokens keeps secretName,
-// tokenExpiry, token-expiry, maxTokens and the key "tokens" intact.
+// into tokens first. Concatenated names (privatekey, SECRETKEY, passwordvalue,
+// mysecretkey, dbpassword, clientsecret) are matched in any case. A final name,
+// expiry or tokens keeps secretName, tokenExpiry, token-expiry, maxTokens and
+// the key "tokens" intact.
 const CREDENTIAL_TOKENS = new Set([
   "password", "passwd", "passphrase", "secret", "token", "cookie",
-  "bearer", "authorization", "credential", "credentials", "apikey",
+  "bearer", "authorization", "credential", "credentials", "apikey", "jwt",
 ]);
-const CREDENTIAL_PAIRS = new Set(["apikey", "privatekey", "accesskey"]);
-const SENSITIVE_KEY = /^(?:[\w.-]{0,64}[_.-])?(?:password|passwd|passphrase|secret|token|api[_-]?key|apikey|private[_-]?key|access[_-]?key|credentials?|authorization|cookie|bearer)(?:[_.-]?(?:key|value))?$/i;
+const CREDENTIAL_PAIRS = new Set([
+  "apikey", "privatekey", "accesskey", "signingkey", "encryptionkey", "connectionstring",
+]);
+const CREDENTIAL_TRIPLES = new Set(["sasljaasconfig"]);
+const SENSITIVE_KEY = /^[\w.-]{0,64}(?:password|passwd|passphrase|secret|token|api[_-]?key|apikey|private[_-]?key|access[_-]?key|signing[_-]?key|encryption[_-]?key|connection[_-]?string|sasl[_.-]?jaas[_.-]?config|credentials?|authorization|cookie|bearer|jwt)(?:[_.-]?(?:key|value))?$/i;
 
 function replaceCanary(text) {
   return String(text).replace(new RegExp(CANARY.source, "g"), "[redacted]");
@@ -822,9 +857,12 @@ function sensitiveKey(key) {
   const last = tokens[tokens.length - 1];
   if (last === "name" || last === "expiry" || last === "tokens") return false;
   if (SENSITIVE_KEY.test(key)) return true;
-  if (tokens.some((token) => CREDENTIAL_TOKENS.has(token))) return true;
+  if (tokens.some((token) => CREDENTIAL_TOKENS.has(token) || SENSITIVE_KEY.test(token))) return true;
   for (let i = 0; i < tokens.length - 1; i += 1) {
     if (CREDENTIAL_PAIRS.has(`${tokens[i]}${tokens[i + 1]}`)) return true;
+  }
+  for (let i = 0; i < tokens.length - 2; i += 1) {
+    if (CREDENTIAL_TRIPLES.has(`${tokens[i]}${tokens[i + 1]}${tokens[i + 2]}`)) return true;
   }
   return false;
 }
@@ -841,22 +879,269 @@ function serializedArgumentFragment(text) {
 
 // A truncated JSON fragment that already names a credential. The key is what
 // is matched, so a log line that merely contains "token:" is left to scrubText.
-const JSON_CREDENTIAL_KEY = /(?:^|[{,\[]\s*)["']?(?:password|passwd|passphrase|secret|token|api[_-]?key|apikey|private[_-]?key|access[_-]?key|credentials?|authorization|cookie|bearer)(?:[_.-]?(?:key|value))?["']?\s*:/i;
+const JSON_CREDENTIAL_KEY = /(?:^|[{,\[]\s*)["']?[\w.-]{0,64}(?:password|passwd|passphrase|secret|token|api[_-]?key|apikey|private[_-]?key|access[_-]?key|signing[_-]?key|encryption[_-]?key|connection[_-]?string|sasl[_.-]?jaas[_.-]?config|credentials?|authorization|cookie|bearer|jwt)(?:[_.-]?(?:key|value))?["']?\s*:/i;
+
+const MAX_INSPECT_STRING = 4096;
+const MAX_INSPECT_TOKENS = 256;
+
+function isSensitivePairLabel(label) {
+  return typeof label === "string" && label !== "" && (NAMED_SECRET_KEY.test(label) || sensitiveKey(label));
+}
+
+function isPairLabelKey(key) {
+  const lower = String(key).toLowerCase();
+  return lower === "name" || lower === "key";
+}
+
+function isPairValueKey(key) {
+  return String(key).toLowerCase() === "value";
+}
+
+function objectHoldsSensitiveName(obj) {
+  if (!obj || typeof obj !== "object" || Array.isArray(obj)) return false;
+  for (const [key, item] of Object.entries(obj)) {
+    if (isPairLabelKey(key) && isSensitivePairLabel(item)) return true;
+  }
+  return false;
+}
+
+// A JSON array starts with '[' followed by whitespace and either '{', '[', a
+// quote, or a valid JSON primitive (null/true/false/number) followed by a
+// comma, ']', or end-of-input. A bracketed timestamp or log tag such as
+// "[2026-12-01 10:00:00] INFO ..." or "[0] INFO ..." is not a JSON array.
+const JSON_ARRAY_PREFIX = /^\[\s*(?:[{["']|(?:null|true|false|-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?)\s*(?:,|\]|$))/;
+
+// Return the index right after a leading closed bracket prefix (such as
+// "[2026-12-01 10:00:00] " or "[INFO] ") when followed by whitespace and text,
+// or -1 when the text does not begin with a closed bracket log prefix.
+function closedBracketPrefixEnd(text) {
+  if (!text.startsWith("[")) return -1;
+  let depth = 0;
+  let inQuote = "";
+  for (let i = 0; i < text.length; i += 1) {
+    const ch = text[i];
+    if (inQuote) {
+      if (ch === "\\") {
+        i += 1;
+        continue;
+      }
+      if (ch === inQuote) inQuote = "";
+      continue;
+    }
+    if (ch === '"' || ch === "'") inQuote = ch;
+    else if (ch === "[") depth += 1;
+    else if (ch === "]") {
+      depth -= 1;
+      if (depth === 0) {
+        if (i < text.length - 1 && /^\s+\S/.test(text.slice(i + 1))) return i + 1;
+        return -1;
+      }
+    }
+  }
+  return -1;
+}
+
+const EMBEDDED_JSON_BEFORE = /^[\s=:,(;|]$/;
+
+function findBalancedClose(text, start, openCh, closeCh) {
+  let depth = 0;
+  let inQuote = "";
+  for (let i = start; i < text.length; i += 1) {
+    const ch = text[i];
+    if (inQuote) {
+      if (ch === "\\") {
+        i += 1;
+        continue;
+      }
+      if (ch === inQuote) inQuote = "";
+      continue;
+    }
+    if (ch === '"') inQuote = ch;
+    else if (ch === openCh) depth += 1;
+    else if (ch === closeCh) {
+      depth -= 1;
+      if (depth === 0) return i;
+    }
+  }
+  return -1;
+}
+
+function findQuotedStringClose(text, start) {
+  for (let i = start + 1; i < text.length; i += 1) {
+    const ch = text[i];
+    if (ch === "\\") {
+      i += 1;
+      continue;
+    }
+    if (ch === '"') return i;
+  }
+  return -1;
+}
+
+// Multi-segment scanner for embedded JSON objects, arrays, and quoted
+// JSON-encoded strings (single, double, triple, or deeper) inside log lines or
+// prose. Scans past closed log tags ([2026-12-01 10:00:00], [0], [INFO]),
+// recognizes assignment and punctuation prefixes (=, :, (, ,, ;, |), and
+// handles encoded objects identically to encoded arrays. Shared symmetrically
+// by scrubStringValue and hasUnredactedString.
+function scanEmbeddedJson(text) {
+  const segments = [];
+  const stepBudget = Math.max(text.length * 4, 65_536);
+  let steps = 0;
+  let unclosedFailed = false;
+  for (let i = 0; i < text.length; i += 1) {
+    const ch = text[i];
+    if (ch !== "{" && ch !== "[" && ch !== '"') continue;
+    if (i > 0 && !EMBEDDED_JSON_BEFORE.test(text[i - 1])) continue;
+
+    if (ch === "{") {
+      const end = findBalancedClose(text, i, "{", "}");
+      steps += (end >= 0 ? end - i : text.length - i) + 1;
+      if (end >= 0) {
+        const raw = text.slice(i, end + 1);
+        try {
+          const parsed = JSON.parse(raw);
+          if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+            segments.push({ start: i, end: end + 1, kind: "complete", parsed, raw });
+            i = end;
+            continue;
+          }
+        } catch {
+          if (incompleteSecretJson(raw, 0)) {
+            segments.push({ start: i, end: end + 1, kind: "withhold", raw });
+            i = end;
+            continue;
+          }
+        }
+        if (steps > stepBudget) return [{ start: 0, end: text.length, kind: "withhold", raw: text }];
+        continue;
+      }
+      if (!unclosedFailed) {
+        const raw = text.slice(i);
+        if (incompleteSecretJson(raw, 0)) {
+          segments.push({ start: i, end: text.length, kind: "withhold", raw });
+          break;
+        }
+        unclosedFailed = true;
+      }
+      continue;
+    }
+
+    if (ch === "[") {
+      const end = findBalancedClose(text, i, "[", "]");
+      steps += (end >= 0 ? end - i : text.length - i) + 1;
+      if (end >= 0) {
+        const raw = text.slice(i, end + 1);
+        try {
+          const parsed = JSON.parse(raw);
+          if (Array.isArray(parsed)) {
+            segments.push({ start: i, end: end + 1, kind: "complete", parsed, raw });
+            i = end;
+            continue;
+          }
+        } catch {
+          if (JSON_ARRAY_PREFIX.test(raw) && incompleteSecretJson(raw, 0)) {
+            segments.push({ start: i, end: end + 1, kind: "withhold", raw });
+            i = end;
+            continue;
+          }
+        }
+        // Skip past closed non-JSON bracket tags (timestamps, [Broker id=1], [INFO]) and keep scanning.
+        i = end;
+        if (steps > stepBudget) return [{ start: 0, end: text.length, kind: "withhold", raw: text }];
+        continue;
+      }
+      const raw = text.slice(i);
+      if (JSON_ARRAY_PREFIX.test(raw) && incompleteSecretJson(raw, 0)) {
+        segments.push({ start: i, end: text.length, kind: "withhold", raw });
+        break;
+      }
+      continue;
+    }
+
+    // ch === '"' — single-, double-, or triple-encoded JSON object/array string literal (complete or truncated).
+    const end = findQuotedStringClose(text, i);
+    steps += (end >= 0 ? end - i : text.length - i) + 1;
+    if (end >= 0) {
+      const raw = text.slice(i, end + 1);
+      try {
+        const inner = JSON.parse(raw);
+        if (typeof inner === "string") {
+          const innerTrim = inner.trim();
+          if (innerTrim.startsWith("{") || innerTrim.startsWith("[") || innerTrim.startsWith('"')) {
+            segments.push({ start: i, end: end + 1, kind: "encoded-string", inner, raw });
+          }
+        }
+      } catch {
+        if (incompleteSecretJson(raw, 0)) {
+          segments.push({ start: i, end: end + 1, kind: "withhold", raw });
+        }
+      }
+      i = end;
+      if (steps > stepBudget) return [{ start: 0, end: text.length, kind: "withhold", raw: text }];
+      continue;
+    }
+    const raw = text.slice(i);
+    const decoded = decodeTruncatedJsonString(raw);
+    if (decoded !== null) {
+      const dTrim = decoded.trim();
+      if ((dTrim.startsWith("{") || dTrim.startsWith("[") || dTrim.startsWith('"')) && incompleteSecretJson(raw, 0)) {
+        segments.push({ start: i, end: text.length, kind: "withhold", raw });
+        break;
+      }
+    }
+  }
+  return segments;
+}
 
 // Quoted object keys in a fragment that did not parse. The first array element
-// may be null, a number, or anything else; the key is what decides.
-function inspectQuotedKeys(text) {
+// may be null, a number, or anything else; the key is what decides. String
+// values inside the fragment are also inspected for nested JSON carrying secrets,
+// and any exhausted inspection budget fails closed.
+function inspectQuotedKeys(text, depth = 0) {
   let any = false;
+  let tokens = 0;
+  let lastKey = "";
+  let hasSensitiveLabel = false;
+  let hasValueKey = false;
   for (let i = 0; i < text.length; i += 1) {
     const quote = text[i];
     if (quote !== '"' && quote !== "'") continue;
+    tokens += 1;
+    if (tokens > MAX_INSPECT_TOKENS) return { any: true, sensitive: true };
     let j = i + 1;
-    let key = "";
+    let decoded = "";
     let closed = false;
-    while (j < text.length && key.length <= 200) {
+    let overBudget = false;
+    while (j < text.length) {
       const ch = text[j];
       if (ch === "\\") {
-        key += text[j + 1] ?? "";
+        if (j + 1 >= text.length) {
+          j += 1;
+          break;
+        }
+        const next = text[j + 1];
+        if (next === "u") {
+          const hex = text.slice(j + 2, j + 6);
+          if (/^[0-9a-fA-F]{4}$/.test(hex)) {
+            if (decoded.length < MAX_INSPECT_STRING) decoded += String.fromCharCode(Number.parseInt(hex, 16));
+            else overBudget = true;
+            j += 6;
+            continue;
+          }
+          overBudget = true;
+        }
+        if (decoded.length < MAX_INSPECT_STRING) {
+          if (next === '"' || next === "'" || next === "\\" || next === "/") decoded += next;
+          else if (next === "b") decoded += "\b";
+          else if (next === "f") decoded += "\f";
+          else if (next === "n") decoded += "\n";
+          else if (next === "r") decoded += "\r";
+          else if (next === "t") decoded += "\t";
+          else decoded += next;
+        } else {
+          overBudget = true;
+        }
         j += 2;
         continue;
       }
@@ -865,39 +1150,198 @@ function inspectQuotedKeys(text) {
         j += 1;
         break;
       }
-      key += ch;
+      if (decoded.length < MAX_INSPECT_STRING) decoded += ch;
+      else overBudget = true;
       j += 1;
     }
-    if (!closed) {
-      i = Math.max(j - 1, i);
-      continue;
+    if (closed) {
+      let k = j;
+      while (k < text.length && (text[k] === " " || text[k] === "\t" || text[k] === "\n" || text[k] === "\r")) k += 1;
+      if (text[k] === ":") {
+        any = true;
+        if (overBudget || decoded.length > 200 || sensitiveKey(decoded)) return { any: true, sensitive: true };
+        if (isPairValueKey(decoded)) {
+          hasValueKey = true;
+          if (hasSensitiveLabel) return { any: true, sensitive: true };
+        }
+        lastKey = decoded;
+        i = j - 1;
+        continue;
+      }
     }
-    let k = j;
-    while (k < text.length && (text[k] === " " || text[k] === "\t" || text[k] === "\n" || text[k] === "\r")) k += 1;
-    if (text[k] === ":") {
-      any = true;
-      if (sensitiveKey(key)) return { any: true, sensitive: true };
+    if (isPairLabelKey(lastKey) && (overBudget || isSensitivePairLabel(decoded))) {
+      hasSensitiveLabel = true;
+      if (hasValueKey) return { any: true, sensitive: true };
     }
-    i = j - 1;
+    lastKey = "";
+    const inner = decoded.trim();
+    const looksNestedJson = inner.startsWith("{") || inner.startsWith("[") || inner.startsWith('"');
+    if (overBudget && (any || looksNestedJson)) return { any: true, sensitive: true };
+    if (looksNestedJson) {
+      if (depth + 1 >= 4) return { any: true, sensitive: true };
+      if (incompleteSecretJson(inner, depth + 1)) return { any: true, sensitive: true };
+    }
+    i = Math.max(j - 1, i);
   }
   return { any, sensitive: false };
 }
 
-function incompleteSecretJson(text) {
-  if (!text.startsWith("{") && !text.startsWith("[")) return false;
-  const keys = inspectQuotedKeys(text);
-  if (keys.sensitive || JSON_CREDENTIAL_KEY.test(text)) return true;
-  return keys.any && secretText(text);
+function incompleteSecretJson(text, depth = 0) {
+  if (depth >= 4) return true;
+  const trimmed = text.trim();
+  if (trimmed.startsWith('"')) {
+    let decoded = null;
+    if (trimmed.endsWith('"') && trimmed.length >= 2) {
+      try {
+        const parsed = JSON.parse(trimmed);
+        if (typeof parsed === "string") decoded = parsed;
+      } catch {
+        // Fall through to truncated JSON string decoding.
+      }
+    }
+    if (decoded === null) decoded = decodeTruncatedJsonString(trimmed);
+    if (decoded === null || decoded === trimmed) return false;
+    return incompleteSecretJson(decoded, depth + 1);
+  }
+  if (!trimmed.startsWith("{") && !trimmed.startsWith("[")) return false;
+  if (trimmed.startsWith("[") && (!JSON_ARRAY_PREFIX.test(trimmed) || closedBracketPrefixEnd(trimmed) > 0)) {
+    return false;
+  }
+  const keys = inspectQuotedKeys(trimmed, depth);
+  if (keys.sensitive || JSON_CREDENTIAL_KEY.test(trimmed)) return true;
+  return keys.any && secretText(trimmed);
 }
 
-function scrubStringValue(text, depth, seen) {
+function isTruncatedSecretArray(trimmed, depth = 0) {
+  if (depth >= 4) return true;
+  if (trimmed.startsWith("[") && closedBracketPrefixEnd(trimmed) > 0) return false;
+  if (!JSON_ARRAY_PREFIX.test(trimmed) && !trimmed.startsWith('"[') && !trimmed.startsWith('"\\"[')) return false;
+  if (closedJsonShape(trimmed)) {
+    try {
+      const parsed = JSON.parse(trimmed);
+      if (parsed && typeof parsed === "object") return false;
+    } catch {
+      // Malformed or truncated array; inspect below.
+    }
+  } else if (trimmed.startsWith('"') && trimmed.endsWith('"') && trimmed.length >= 2) {
+    try {
+      const parsed = JSON.parse(trimmed);
+      if (typeof parsed === "string") return isTruncatedSecretArray(parsed.trim(), depth + 1);
+    } catch {
+      // Truncated outer JSON string; inspect below.
+    }
+  } else if (trimmed.startsWith('"')) {
+    const decoded = decodeTruncatedJsonString(trimmed);
+    if (decoded === null || !isTruncatedSecretArray(decoded.trim(), depth + 1)) return false;
+    return true;
+  }
+  return incompleteSecretJson(trimmed, depth);
+}
+
+// Decode a truncated JSON-encoded string (starts with '"', inner quotes escaped)
+// so double-JSON-stringified truncated arrays and objects can be inspected.
+function decodeTruncatedJsonString(text) {
+  if (!text.startsWith('"')) return null;
+  let out = "";
+  for (let i = 1; i < text.length; i += 1) {
+    const ch = text[i];
+    if (ch === '"') {
+      const prefix = out.trimStart();
+      if (prefix.startsWith("{") || prefix.startsWith("[") || prefix.startsWith('"')) return out;
+      return null;
+    }
+    if (ch !== "\\") {
+      out += ch;
+      continue;
+    }
+    if (i + 1 >= text.length) break;
+    const next = text[i + 1];
+    if (next === '"' || next === "\\" || next === "/") {
+      out += next;
+      i += 1;
+    } else if (next === "b") {
+      out += "\b";
+      i += 1;
+    } else if (next === "f") {
+      out += "\f";
+      i += 1;
+    } else if (next === "n") {
+      out += "\n";
+      i += 1;
+    } else if (next === "r") {
+      out += "\r";
+      i += 1;
+    } else if (next === "t") {
+      out += "\t";
+      i += 1;
+    } else if (next === "u") {
+      const hex = text.slice(i + 2, i + 6);
+      if (/^[0-9a-fA-F]{4}$/.test(hex)) {
+        out += String.fromCharCode(Number.parseInt(hex, 16));
+        i += 5;
+      } else {
+        break;
+      }
+    } else {
+      return null;
+    }
+  }
+  return out;
+}
+
+function isWithheldJsonFragment(text) {
+  let current = text;
+  for (let layer = 0; layer < 4; layer += 1) {
+    const trimmed = current.trim();
+    if (serializedArgumentFragment(trimmed) || incompleteSecretJson(trimmed)) return true;
+    if (!trimmed.startsWith('"')) return false;
+    let decoded = null;
+    if (trimmed.endsWith('"') && trimmed.length >= 2) {
+      try {
+        const parsed = JSON.parse(trimmed);
+        if (typeof parsed === "string") decoded = parsed;
+      } catch {
+        // Fall through to truncated JSON string decoding.
+      }
+    }
+    if (decoded === null) decoded = decodeTruncatedJsonString(trimmed);
+    if (decoded === null || decoded === current) return false;
+    current = decoded;
+  }
+  const rest = current.trim();
+  return rest.startsWith("{") || rest.startsWith("[") || rest.startsWith('"');
+}
+
+function precededBySensitiveAssignment(text, start) {
+  if (start <= 0) return false;
+  const before = text.slice(Math.max(0, start - 96), start);
+  const match = /(?:^|[\s,(;|])([\w.-]{1,64})["']?\s*[:=]\s*$/.exec(before);
+  return Boolean(match && sensitiveKey(match[1]));
+}
+
+function buildEmbeddedSkeleton(text, segments) {
+  let tag = "KSREJSONSEG";
+  while (text.includes(tag)) tag += "X";
+  const parts = [];
+  let cursor = 0;
+  for (let m = 0; m < segments.length; m += 1) {
+    const seg = segments[m];
+    if (seg.start > cursor) parts.push(text.slice(cursor, seg.start));
+    parts.push(`${tag}${m}Z`);
+    cursor = seg.end;
+  }
+  if (cursor < text.length) parts.push(text.slice(cursor));
+  return { skeleton: parts.join(""), tag };
+}
+
+function scrubStringValue(text, depth) {
   const trimmed = text.trim();
   const closed = closedJsonShape(trimmed);
   if (closed && depth < 8) {
     try {
       const parsed = JSON.parse(trimmed);
       if (parsed && typeof parsed === "object") {
-        const serial = JSON.stringify(walk(parsed, depth + 1, seen, false));
+        const serial = JSON.stringify(walk(parsed, depth + 1, false));
         JSON.parse(serial);
         if (secretSerial(serial)) return "[redacted]";
         return serial;
@@ -906,71 +1350,310 @@ function scrubStringValue(text, depth, seen) {
       // A bracketed broker log is not JSON. Decide from the text below.
     }
   }
-  // Malformed argument JSON and a fragment that names a credential stay
-  // withheld. Ordinary text that only begins and ends with a bracket is
-  // scrubbed as prose, not replaced wholesale.
-  if (serializedArgumentFragment(trimmed) || incompleteSecretJson(trimmed)) return "[redacted]";
+  if (trimmed.startsWith('"') && trimmed.endsWith('"') && trimmed.length >= 2 && depth < 8) {
+    try {
+      const parsed = JSON.parse(trimmed);
+      if (typeof parsed === "string") {
+        const innerTrimmed = parsed.trim();
+        if (innerTrimmed.startsWith("{") || innerTrimmed.startsWith("[") || innerTrimmed.startsWith('"')) {
+          const inner = scrubStringValue(parsed, depth + 1);
+          if (inner === "[redacted]") return "[redacted]";
+          const serial = JSON.stringify(inner);
+          if (secretSerial(serial)) return "[redacted]";
+          return serial;
+        }
+      }
+    } catch {
+      // Fall through to truncated JSON string inspection below.
+    }
+  }
+  // Malformed top-level argument JSON and fragments that name a credential stay
+  // withheld, including double/triple-JSON-stringified truncated arrays and
+  // objects. Ordinary text that only begins and ends with a bracket is scrubbed
+  // as prose, not replaced wholesale.
+  if (isWithheldJsonFragment(trimmed)) return "[redacted]";
+  // Scan multi-segment log lines and prose for embedded JSON objects, arrays,
+  // and encoded JSON strings while preserving whole-text credential matching
+  // across segment boundaries (such as password="[...]", password="{...}",
+  // and --password {...}).
+  if (depth < 8) {
+    const segments = scanEmbeddedJson(text);
+    if (segments.length > 0) {
+      const { skeleton, tag } = buildEmbeddedSkeleton(text, segments);
+      const out = replaceCanary(hide(skeleton, true));
+      const restorePattern = new RegExp(`${tag}(\\d+)Z`, "g");
+      return out.replace(restorePattern, (match, indexStr) => {
+        const m = Number(indexStr);
+        if (!Number.isInteger(m) || m < 0 || m >= segments.length) return match;
+        const seg = segments[m];
+        if (seg.kind === "withhold" || precededBySensitiveAssignment(text, seg.start)) {
+          return "[redacted]";
+        }
+        if (seg.kind === "complete") {
+          const scrubbed = walk(seg.parsed, depth + 1, false);
+          const serial = JSON.stringify(scrubbed);
+          JSON.parse(serial);
+          if (secretSerial(serial)) return "[redacted]";
+          if (serial === JSON.stringify(seg.parsed)) return seg.raw;
+          return serial;
+        }
+        if (seg.kind === "encoded-string") {
+          const scrubbedInner = scrubStringValue(seg.inner, depth + 1);
+          if (scrubbedInner === "[redacted]") return "[redacted]";
+          const serial = JSON.stringify(scrubbedInner);
+          if (secretSerial(serial)) return "[redacted]";
+          if (scrubbedInner === seg.inner) return seg.raw;
+          return serial;
+        }
+        return seg.raw;
+      });
+    }
+  }
   return replaceCanary(scrubText(text));
 }
 
-function walk(value, depth, seen, keepIds) {
-  if (typeof value === "string") return scrubStringValue(value, depth, seen);
-  if (value && typeof value === "object") {
-    if (depth > SCRUB_DEPTH_CAP) return "[redacted]";
-    if (seen.has(value)) return "[redacted]";
-    seen.add(value);
-    try {
-      if (Array.isArray(value)) return value.map((item) => walk(item, depth + 1, seen, keepIds));
-      const out = {};
-      for (const [key, item] of Object.entries(value)) {
-        const nextKey = replaceCanary(scrubText(key));
-        if (sensitiveKey(key)) {
-          out[nextKey] = "[redacted]";
-          continue;
+const MAX_WALK_NODES = 10_000;
+
+function setOwnProperty(target, key, value) {
+  if (key === "__proto__") {
+    Object.defineProperty(target, key, { value, enumerable: true, writable: true, configurable: true });
+  } else {
+    target[key] = value;
+  }
+}
+
+function walk(rootValue, initialDepth, keepIds) {
+  const startDepth = Number.isFinite(initialDepth) && initialDepth > 0 ? Math.floor(initialDepth) : 0;
+  if (typeof rootValue === "string") return scrubStringValue(rootValue, startDepth);
+  if (!rootValue || typeof rootValue !== "object") return rootValue;
+  if (startDepth > SCRUB_DEPTH_CAP) return "[redacted]";
+
+  const active = new WeakSet();
+  let visited = 0;
+
+  function enter(value, depth) {
+    if (typeof value === "string") return { done: true, value: scrubStringValue(value, depth) };
+    if (!value || typeof value !== "object") return { done: true, value };
+    if (depth > SCRUB_DEPTH_CAP || active.has(value) || visited >= MAX_WALK_NODES) {
+      return { done: true, value: "[redacted]" };
+    }
+    visited += 1;
+    active.add(value);
+    if (Array.isArray(value)) {
+      return {
+        done: false,
+        frame: { kind: "array", source: value, out: new Array(value.length), index: 0, depth, pendingKey: 0 },
+      };
+    }
+    return {
+      done: false,
+      frame: {
+        kind: "object",
+        source: value,
+        entries: Object.entries(value),
+        sensitiveValue: objectHoldsSensitiveName(value),
+        out: {},
+        index: 0,
+        depth,
+        pendingKey: "",
+      },
+    };
+  }
+
+  const first = enter(rootValue, startDepth);
+  if (first.done) return first.value;
+  const stack = [first.frame];
+  let result;
+
+  while (stack.length > 0) {
+    const frame = stack[stack.length - 1];
+    if (frame.kind === "array") {
+      if (frame.index >= frame.source.length) {
+        active.delete(frame.source);
+        stack.pop();
+        result = frame.out;
+        if (stack.length > 0) {
+          const parent = stack[stack.length - 1];
+          if (parent.kind === "array") parent.out[parent.pendingKey] = result;
+          else setOwnProperty(parent.out, parent.pendingKey, result);
         }
-        if (keepIds && KEEP_IDS.has(key) && (typeof item === "string" || typeof item === "number") && !secretText(item)) {
-          out[nextKey] = item;
-          continue;
-        }
-        out[nextKey] = walk(item, depth + 1, seen, keepIds);
+        continue;
       }
-      return out;
-    } finally {
-      seen.delete(value);
+      const idx = frame.index;
+      frame.index += 1;
+      const step = enter(frame.source[idx], frame.depth + 1);
+      if (step.done) {
+        frame.out[idx] = step.value;
+      } else {
+        frame.pendingKey = idx;
+        stack.push(step.frame);
+      }
+    } else {
+      if (frame.index >= frame.entries.length) {
+        active.delete(frame.source);
+        stack.pop();
+        result = frame.out;
+        if (stack.length > 0) {
+          const parent = stack[stack.length - 1];
+          if (parent.kind === "array") parent.out[parent.pendingKey] = result;
+          else setOwnProperty(parent.out, parent.pendingKey, result);
+        }
+        continue;
+      }
+      const [key, item] = frame.entries[frame.index];
+      frame.index += 1;
+      const nextKey = replaceCanary(scrubText(key));
+      if (sensitiveKey(key) || (frame.sensitiveValue && isPairValueKey(key))) {
+        setOwnProperty(frame.out, nextKey, "[redacted]");
+        continue;
+      }
+      if (keepIds && KEEP_IDS.has(key) && (typeof item === "string" || typeof item === "number") && !secretText(item)) {
+        setOwnProperty(frame.out, nextKey, item);
+        continue;
+      }
+      const step = enter(item, frame.depth + 1);
+      if (step.done) {
+        setOwnProperty(frame.out, nextKey, step.value);
+      } else {
+        frame.pendingKey = nextKey;
+        stack.push(step.frame);
+      }
     }
   }
-  return value;
+  return result;
 }
 
 // Walk objects, arrays, strings, and JSON strings. Numbers and booleans stay.
 // A sensitive key's value is the quoted string "[redacted]", never a bare token.
 export function scrubStructured(value, depth = 0) {
-  return walk(value, depth, new WeakSet(), false);
+  return walk(value, depth, false);
 }
 
 // A projection for model history. Tool ids and roles stay. A name that itself
 // holds a secret is still scrubbed. Cycles and deep trees cannot throw.
 export function scrubProjection(value, depth = 0) {
-  return walk(value, depth, new WeakSet(), true);
+  return walk(value, depth, true);
 }
 
 function secretText(value) {
   if (typeof value !== "string" && typeof value !== "number") return false;
   const text = String(value);
-  return CANARY.test(text) || PEM_MARK.test(text) || scrubText(text) !== text;
+  return CANARY.test(text) || PEM_MARK.test(text) || hide(text, true) !== text;
 }
 
 function secretSerial(serial) {
   return CANARY.test(serial) || PEM_MARK.test(serial);
 }
 
-// True when a serialized payload would still send a canary or a PEM header.
-export function payloadStillSecret(value) {
+function hasUnredactedString(text, depth) {
+  if (secretSerial(text)) return true;
+  const trimmed = text.trim();
+  if (depth < 8) {
+    if (closedJsonShape(trimmed)) {
+      try {
+        const parsed = JSON.parse(trimmed);
+        if (parsed && typeof parsed === "object") return hasUnredactedValue(parsed, depth + 1);
+      } catch {
+        // Not valid JSON; check fragment and text rules below.
+      }
+    } else if (trimmed.startsWith('"') && trimmed.endsWith('"') && trimmed.length >= 2) {
+      try {
+        const parsed = JSON.parse(trimmed);
+        if (typeof parsed === "string") {
+          const inner = parsed.trim();
+          if (inner.startsWith("{") || inner.startsWith("[") || inner.startsWith('"')) {
+            return hasUnredactedString(parsed, depth + 1);
+          }
+        }
+      } catch {
+        // Fall through to fragment inspection below.
+      }
+    }
+  }
+  if (isWithheldJsonFragment(trimmed)) return true;
+  if (depth < 8) {
+    const segments = scanEmbeddedJson(text);
+    if (segments.length > 0) {
+      const { skeleton } = buildEmbeddedSkeleton(text, segments);
+      if (secretText(skeleton)) return true;
+      for (const seg of segments) {
+        if (seg.kind === "withhold" || precededBySensitiveAssignment(text, seg.start)) return true;
+        if (seg.kind === "complete") {
+          if (hasUnredactedValue(seg.parsed, depth + 1)) return true;
+        } else if (seg.kind === "encoded-string") {
+          if (hasUnredactedString(seg.inner, depth + 1)) return true;
+        }
+      }
+      return false;
+    }
+  }
+  return secretText(text);
+}
+
+function hasUnredactedValue(root, depth) {
+  if (typeof root === "string") return hasUnredactedString(root, depth);
+  if (!root || typeof root !== "object") return false;
+  const stack = [root];
+  let visited = 0;
+  while (stack.length > 0) {
+    const node = stack.pop();
+    visited += 1;
+    if (visited > MAX_WALK_NODES) return true;
+    if (Array.isArray(node)) {
+      for (let i = 0; i < node.length; i += 1) {
+        const item = node[i];
+        if (typeof item === "string") {
+          if (hasUnredactedString(item, depth)) return true;
+        } else if (item && typeof item === "object") {
+          stack.push(item);
+        }
+      }
+    } else {
+      const sensitiveVal = objectHoldsSensitiveName(node);
+      for (const [key, item] of Object.entries(node)) {
+        if (secretText(key)) return true;
+        if (sensitiveKey(key) || (sensitiveVal && isPairValueKey(key))) {
+          if (item !== "[redacted]") return true;
+          continue;
+        }
+        if (typeof item === "string") {
+          if (hasUnredactedString(item, depth)) return true;
+        } else if (item && typeof item === "object") {
+          stack.push(item);
+        }
+      }
+    }
+  }
+  return false;
+}
+
+// Serialize once, verify the serialized plain-data representation holds no
+// canary, PEM header, or unredacted sensitive field, and return that checked
+// plain-data snapshot (with no live toJSON methods or getters).
+export function checkedSnapshot(value) {
   let serial;
   try {
-    serial = typeof value === "string" ? value : JSON.stringify(value);
+    serial = JSON.stringify(value);
   } catch {
-    return true;
+    return { ok: false, value: null };
   }
-  return typeof serial === "string" && secretSerial(serial);
+  if (serial === undefined) return { ok: true, value: undefined };
+  if (secretSerial(serial)) return { ok: false, value: null };
+  let parsed;
+  try {
+    parsed = JSON.parse(serial);
+  } catch {
+    return { ok: false, value: null };
+  }
+  if (hasUnredactedValue(parsed, 0)) return { ok: false, value: null };
+  return { ok: true, value: parsed };
+}
+
+// True when a serialized payload would still send a canary, a PEM header, or an
+// unredacted sensitive field (for example via a custom toJSON() method).
+export function payloadStillSecret(value) {
+  if (typeof value === "string") {
+    return secretSerial(value) || hasUnredactedString(value, 0);
+  }
+  return !checkedSnapshot(value).ok;
 }
