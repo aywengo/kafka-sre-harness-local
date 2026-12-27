@@ -312,6 +312,11 @@ test("alert playbooks prefer the named symptom and ignore unrelated words", () =
   assert.equal(alertPlaybook("KafkaHealthy", "No lag"), "none");
   assert.equal(alertPlaybook("Other", "Broker 3 is down."), "pod-not-ready");
   assert.equal(alertPlaybook("Other", "Pods healthy, consumer lag rising."), "consumer-lag");
+  assert.equal(alertPlaybook("KafkaBrokerDown", "No brokers down and consumer lag rising"), "consumer-lag");
+  assert.equal(alertPlaybook("KafkaConsumerLag", "Consumer lag: 0"), "none");
+  assert.equal(alertPlaybook("Other", "Consumer lag: 0 and broker down"), "pod-not-ready");
+  assert.equal(alertPlaybook("Other", "Under-replicated partitions: 2 and no consumer lag"), "strimzi-health");
+  assert.equal(alertPlaybook("Other", "Consumer lag: 0.5"), "consumer-lag");
   for (const claim of ["feature flag", "Network lag.", "Consumer lag is zero.", "0 under-replicated partitions.", "No brokers are down."]) {
     assert.equal(alertPlaybook("Other", claim), "none", claim);
   }
@@ -323,6 +328,10 @@ for (const [name, description, playbook] of [
   ["KafkaBrokerDown", "Check broker!", "pod-not-ready"],
   ["Healthy", "All clear.", "none"],
   ["FeatureFlag", "Unknown symptom?", "none"],
+  ["GroupStatus", "Consumer lag: 0.", "none"],
+  ["ReplicationStatus", "Under-replicated partitions: 0.", "none"],
+  ["ClusterStatus", "Brokers down: 0.", "none"],
+  ["MixedStatus", "No brokers down and consumer lag rising.", "consumer-lag"],
 ]) {
   test(`Grafana reports ${playbook} for ${name} with one sentence ending`, async () => {
     const box = await harness({ config: await exampleConfig() });

@@ -416,23 +416,42 @@ function boundField(value, max) {
   return out.join(" ");
 }
 
+const ALERT_SYMPTOMS = [
+  ["strimzi-health", /\bunder replicat(?:ed|ion)(?: partitions?)?\b/g],
+  ["pod-not-ready", /\bbrokers? (?:\d+ )?(?:is |are )?(?:down|unavailable|not ready)\b/g],
+  ["consumer-lag", /\b(?:consumer(?: group)?|group|kafka) lag\b|^(?:high )?lag\b/g],
+];
+
+function alertSymptoms(field) {
+  const active = new Set();
+  const inactive = new Set();
+  const words = (field || "").replace(/([a-z])([A-Z])/g, "$1 $2").replace(/[-_\s]+/g, " ").toLowerCase();
+  for (const part of words.split(/[,;!?]|\.(?!\d)|\b(?:but|and)\b/)) {
+    const clause = part.trim();
+    for (const [playbook, symptom] of ALERT_SYMPTOMS) {
+      for (const match of clause.matchAll(symptom)) {
+        const before = clause.slice(0, match.index);
+        const after = clause.slice(match.index + match[0].length);
+        const absent = /\b(?:no|zero|0|healthy|recovered|resolved) $/.test(before)
+          || /^(?: *[:=] *| (?:is |are )?)(?:zero|0(?!\.\d)|healthy|recovered|resolved)\b/.test(after);
+        if (absent) inactive.add(playbook);
+        else active.add(playbook);
+      }
+    }
+  }
+  return { active, inactive, healthy: /\b(healthy|recovered|resolved)\b/.test(words) };
+}
+
 // Only choose report labels here. The generic classifier can enable a registry
 // probe, so even an unmatched alert needs an explicit playbook.
 export function alertPlaybook(name, claim) {
-  for (const field of [name, claim]) {
-    if (!field) continue;
-    const words = field.replace(/([a-z])([A-Z])/g, "$1 $2").replace(/[-_\s]+/g, " ").toLowerCase();
-    for (const clause of words.split(/[,;.!?]|\bbut\b/)) {
-      if (/\b(healthy|recovered|resolved)\b/.test(clause)) continue;
-      if (/\b(no|zero|0) (?:consumer (?:group )?lag|lag|under replicat(?:ed|ion)|brokers?)\b/.test(clause)) continue;
-      if (/\b(lag|partitions|brokers down) (?:is |are )?(?:zero|0)\b/.test(clause)) continue;
-      if (/\bunder replicat(?:ed|ion)\b/.test(clause)) return "strimzi-health";
-      if (/\bbrokers? (?:\d+ )?(?:is |are )?(?:down|unavailable|not ready)\b/.test(clause)) return "pod-not-ready";
-      if (/\b(?:consumer|group|kafka) lag\b|^ *(?:high )?lag\b/.test(clause)) return "consumer-lag";
-    }
-    if (/\b(healthy|recovered|resolved)\b/.test(words)) return "none";
-  }
-  return "none";
+  const named = alertSymptoms(name);
+  if (named.healthy && !named.active.size) return "none";
+  const reported = alertSymptoms(claim);
+  // A zero count in the description cancels only the corresponding alert
+  // name. Other symptoms in the same description can still be active.
+  return [...named.active].find((playbook) => !reported.inactive.has(playbook))
+    ?? [...reported.active][0] ?? "none";
 }
 
 function describe(name, text) {

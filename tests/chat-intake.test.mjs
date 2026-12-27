@@ -353,6 +353,10 @@ for (const [name, description, playbook] of [
   ["KafkaBrokerDown", "Check broker!", "pod-not-ready"],
   ["Healthy", "All clear.", "none"],
   ["FeatureFlag", "Unknown symptom?", "none"],
+  ["GroupStatus", "Consumer lag: 0.", "none"],
+  ["ReplicationStatus", "Under-replicated partitions: 0.", "none"],
+  ["ClusterStatus", "Brokers down: 0.", "none"],
+  ["MixedStatus", "No brokers down and consumer lag rising.", "consumer-lag"],
 ]) {
   test(`Slack intake uses the confirmed ${name} for the ${playbook} report`, CONNECTS, async (t) => {
     const box = await world(t);
