@@ -1,3 +1,4 @@
+import { collectBrokerEvidence } from "./broker-mcp.mjs";
 import { ensureReachable } from "./connect.mjs";
 import { abstentionLine, abstentionSentence, bareAbstentionLine, citedLine } from "./evidence.mjs";
 import { collectEvidence } from "./evidence-lookup.mjs";
@@ -234,6 +235,13 @@ export async function triage(incident, options) {
     gaps.push("schemaRegistryUrl is empty, so the registry was not called.");
   }
 
+  const broker = !incident.observed && !mappedOnly && !check && namespace === cluster.namespace
+    && (cluster.brokerMcp !== undefined || playbook === "consumer-lag")
+    ? await collectBrokerEvidence(options.config, cluster, incident) : null;
+  if (broker) {
+    observed.push(...broker.observed);
+    gaps.push(...broker.gaps);
+  }
   const findings = findingsFrom(observed);
 
   // The read-only parts that ran and answered, for the audit log. A fixture is
@@ -250,7 +258,7 @@ export async function triage(incident, options) {
   // verified diagnose file), say which preconditions were observed.
   const verifierOptions = { baseUrl: options.verifierUrl, timeoutMs: options.verifierTimeoutMs, fetchImpl: options.verifierFetch };
   const evidence = options.cite
-    ? await collectEvidence({ playbook, findings, symptom: incident.symptom, harnessCollectors: collectors, observedChecks: options.observedChecks }, verifierOptions)
+    ? await collectEvidence({ playbook, findings, symptom: incident.symptom, harnessCollectors: collectors, observedChecks: [...(options.observedChecks ?? []), ...(broker?.checks ?? [])] }, verifierOptions)
     : null;
   if (evidence) gaps.push(...evidence.gaps);
 
@@ -301,6 +309,7 @@ export async function triage(incident, options) {
     playbook,
     text,
     clusterRead,
+    ...(broker && { brokerRunId: broker.runId, brokerReceipts: broker.receipts }),
     check,
     observed,
     findings,
