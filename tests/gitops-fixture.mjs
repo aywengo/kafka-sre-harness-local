@@ -304,25 +304,84 @@ function withPrivateMemory(args) {
   return [...args.slice(0, split), ...extra, ...args.slice(split)];
 }
 
+// Runs fn(item, index) over items with at most `concurrency` active calls.
+// On the first error (including falsy thrown values), every worker stops taking
+// new items immediately, all in-flight calls drain to settlement, and the first
+// error is rethrown so outer fixture teardown always runs last.
+export async function runBounded(items, concurrency, fn) {
+  if (items.length === 0) return [];
+  const results = new Array(items.length);
+  const limit = Math.max(1, Math.min(concurrency, items.length));
+  let next = 0;
+  let hasError = false;
+  let firstError;
+  const worker = async () => {
+    while (!hasError && next < items.length) {
+      const index = next;
+      next += 1;
+      try {
+        results[index] = await fn(items[index], index);
+      } catch (error) {
+        if (!hasError) {
+          hasError = true;
+          firstError = error;
+        }
+        return;
+      }
+    }
+  };
+  await Promise.allSettled(Array.from({ length: limit }, worker));
+  if (hasError) throw firstError;
+  return results;
+}
+
 export function runCli(args, { env = {}, input = "", timeoutMs = 60000 } = {}) {
   return new Promise((resolve, reject) => {
+    const childEnv = {
+      PATH: process.env.PATH,
+      ...(process.env.TMPDIR ? { TMPDIR: process.env.TMPDIR } : {}),
+      GIT_CONFIG_NOSYSTEM: "1",
+      GIT_TERMINAL_PROMPT: "0",
+      ...env,
+    };
     const child = spawn(process.execPath, ["src/cli.mjs", ...withPrivateMemory(args)], {
       cwd: repoRoot,
-      env: { PATH: process.env.PATH, ...env },
+      env: childEnv,
       stdio: ["pipe", "pipe", "pipe"],
     });
     let stdout = "";
     let stderr = "";
+    let settled = false;
+    let timedOut = false;
+    let killGuard = null;
+    const finish = (fn, value) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      if (killGuard) clearTimeout(killGuard);
+      fn(value);
+    };
     child.stdout.setEncoding("utf8");
     child.stderr.setEncoding("utf8");
     child.stdout.on("data", (chunk) => { stdout += chunk; });
     child.stderr.on("data", (chunk) => { stderr += chunk; });
     const timer = setTimeout(() => {
+      if (settled || timedOut) return;
+      timedOut = true;
       child.kill("SIGKILL");
-      reject(new Error(`propose timed out\n${stderr}`));
+      killGuard = setTimeout(() => finish(reject, new Error(`propose timed out after ${timeoutMs}ms\n${stderr}`)), 2000);
+      killGuard.unref?.();
     }, timeoutMs);
-    child.on("error", (error) => { clearTimeout(timer); reject(error); });
-    child.on("close", (code) => { clearTimeout(timer); resolve({ code, stdout, stderr }); });
+    child.on("error", (error) => {
+      finish(reject, error);
+    });
+    child.on("close", (code, signal) => {
+      if (timedOut) {
+        finish(reject, new Error(`propose timed out after ${timeoutMs}ms\n${stderr}`));
+        return;
+      }
+      finish(resolve, { code, signal, stdout, stderr });
+    });
     child.stdin.on("error", () => undefined);
     child.stdin.end(input);
   });

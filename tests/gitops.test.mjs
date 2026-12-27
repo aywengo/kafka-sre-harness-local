@@ -71,6 +71,7 @@ import {
   postCheckLinesOf,
   replying,
   repoRoot,
+  runBounded,
   runCli,
   temp,
   topic,
@@ -1176,8 +1177,12 @@ test("the CLI ignores --now: the clock that judges the evidence is the real one"
 
 test("a usage error exits non-zero before anything is sent or written, and its message echoes no input", async () => {
   await withFixture({ kind: "pass" }, async (fixture) => {
-    const env = { KAFKA_SRE_VERIFIER_URL: fixture.url, KAFKA_SRE_VERIFIER_TIMEOUT_MS: "5000" };
     const w = await cliWorkspace("cli-usage");
+    const env = {
+      KAFKA_SRE_VERIFIER_URL: fixture.url,
+      KAFKA_SRE_VERIFIER_TIMEOUT_MS: "5000",
+      GIT_CEILING_DIRECTORIES: path.dirname(w.dir),
+    };
     const secret = "SYNTHETIC-SECRET-MARKER-usage1";
     await writeFile(path.join(w.dir, "nul.yaml"), `${topic(6)}\u0000`);
     await writeFile(path.join(w.dir, "bytes.yaml"), Buffer.from([0x61, 0x3a, 0x20, 0xff, 0xfe, 0x0a]));
@@ -1211,8 +1216,17 @@ test("a usage error exits non-zero before anything is sent or written, and its m
       "--bundle with a value": ["propose", ...argvOf(w.flags()), "--bundle", "yes"],
       "a config that is not there": ["propose", ...argvOf(w.flags({ config: path.join(w.dir, "absent.json") }))],
     };
-    for (const [label, argv] of Object.entries(cases)) {
-      const result = await runCli(argv, { env });
+    // Run the independent read-only usage cases with bounded concurrency so
+    // heavy concurrent host activity cannot stretch 28 serial CLI startups past
+    // a test timeout while still draining active peers before fixture teardown.
+    const results = await runBounded(
+      Object.entries(cases),
+      4,
+      async ([label, argv]) => [label, await runCli(argv, { env })],
+    );
+    for (const [label, result] of results) {
+      assert.equal(result.signal, null, `${label} killed by signal ${result.signal}`);
+      assert.equal(typeof result.code, "number", `${label} had non-numeric exit code ${result.code}`);
       assert.notEqual(result.code, 0, label);
       assert.equal(result.stdout, "", `${label} printed on stdout`);
       assert.notEqual(result.stderr, "", label);
@@ -1225,17 +1239,139 @@ test("a usage error exits non-zero before anything is sent or written, and its m
     assert.equal(existsSync(w.audit), false, "a usage error wrote an audit record");
     assert.equal(existsSync(w.outbox), false);
     // A judge file that cannot be read is an error and never reads as off.
-    const broken = await cliWorkspace("cli-judge-broken", { judge: "{ not json" });
-    const refused = await runCli(["propose", ...argvOf(broken.flags())], { env });
+    const [broken, invalid] = await runBounded(
+      [
+        ["cli-judge-broken", { judge: "{ not json" }],
+        ["cli-judge-invalid", { judge: { enabled: true } }],
+      ],
+      2,
+      ([label, options]) => cliWorkspace(label, options),
+    );
+    const [refused, rejected] = await runBounded(
+      [broken, invalid],
+      2,
+      (target) => runCli(["propose", ...argvOf(target.flags())], { env }),
+    );
+    assert.equal(refused.signal, null);
+    assert.equal(typeof refused.code, "number");
     assert.notEqual(refused.code, 0);
     assert.match(refused.stderr, /verifier\.json is not valid JSON/);
     assert.equal(fixture.requests.length, 0);
     assert.equal(existsSync(broken.audit), false);
-    const invalid = await cliWorkspace("cli-judge-invalid", { judge: { enabled: true } });
-    const rejected = await runCli(["propose", ...argvOf(invalid.flags())], { env });
+    assert.equal(rejected.signal, null);
+    assert.equal(typeof rejected.code, "number");
     assert.notEqual(rejected.code, 0);
     assert.equal(fixture.requests.length, 0);
   });
+});
+
+test("runBounded stops taking cases on first failure, drains active peers before teardown, and rethrows the original error", async () => {
+  const origErr = new Error("synthetic first failure");
+  let peerStartedResolve;
+  const peerStarted = new Promise((resolve) => { peerStartedResolve = resolve; });
+  let releasePeer;
+  const peerGate = new Promise((resolve) => { releasePeer = resolve; });
+
+  let rejectFailed = false;
+  let peerSettled = false;
+  let teardownStarted = false;
+  let peerSettledBeforeTeardown = false;
+  let teardownCompleted = false;
+  let extraStarts = 0;
+  const events = [];
+
+  const items = ["rejecting", "held-peer", "queued-1", "queued-2", "queued-3"];
+  const runPromise = (async () => {
+    try {
+      await runBounded(items, 2, async (item) => {
+        if (item === "rejecting") {
+          await peerStarted;
+          rejectFailed = true;
+          events.push("reject");
+          throw origErr;
+        }
+        if (item === "held-peer") {
+          events.push("peer-start");
+          peerStartedResolve();
+          await peerGate;
+          peerSettled = true;
+          events.push("peer-settle");
+          return "peer-ok";
+        }
+        extraStarts += 1;
+        events.push(`extra:${item}`);
+        return item;
+      });
+    } finally {
+      teardownStarted = true;
+      peerSettledBeforeTeardown = peerSettled;
+      events.push("teardown");
+      teardownCompleted = true;
+    }
+  })();
+
+  await peerStarted;
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(rejectFailed, true, "rejecting case should have failed");
+  assert.equal(peerSettled, false, "held peer should still be active");
+  assert.equal(teardownStarted, false, "teardown must wait for the held peer");
+  assert.equal(extraStarts, 0, "no trailing cases may start after the first failure");
+
+  releasePeer();
+  let caught = null;
+  try {
+    await runPromise;
+  } catch (error) {
+    caught = error;
+  }
+  assert.equal(caught, origErr);
+  assert.equal(extraStarts, 0);
+  assert.equal(peerSettledBeforeTeardown, true);
+  assert.equal(teardownCompleted, true);
+  assert.deepEqual(events, ["peer-start", "reject", "peer-settle", "teardown"]);
+
+  // A peer that rejects later must not overwrite the first error, and falsy
+  // thrown values are still captured and stop trailing work.
+  let peer2StartedResolve;
+  const peer2Started = new Promise((resolve) => { peer2StartedResolve = resolve; });
+  let releasePeer2;
+  const peer2Gate = new Promise((resolve) => { releasePeer2 = resolve; });
+  let extraFalsyStarts = 0;
+  let peer2TeardownSawSettle = false;
+  let peer2Settled = false;
+  const falsyRun = (async () => {
+    try {
+      await runBounded(["first-falsy", "peer-rejects-later", "trailing"], 2, async (item) => {
+        if (item === "first-falsy") {
+          await peer2Started;
+          throw "";
+        }
+        if (item === "peer-rejects-later") {
+          peer2StartedResolve();
+          await peer2Gate;
+          peer2Settled = true;
+          throw new Error("secondary peer error");
+        }
+        extraFalsyStarts += 1;
+        return item;
+      });
+    } finally {
+      peer2TeardownSawSettle = peer2Settled;
+    }
+  })();
+  await peer2Started;
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(peer2Settled, false);
+  releasePeer2();
+  let falsyCaught = Symbol("none");
+  try {
+    await falsyRun;
+  } catch (error) {
+    falsyCaught = error;
+  }
+  assert.equal(falsyCaught, "");
+  assert.equal(extraFalsyStarts, 0);
+  assert.equal(peer2TeardownSawSettle, true);
 });
 
 test("the judge file is config/verifier.json under --root, and --config in another folder does not change that", async () => {

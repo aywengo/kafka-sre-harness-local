@@ -1532,7 +1532,77 @@ test("a verifier response with a duplicate verdict fails closed", async () => {
   const fetchImpl = async () => new Response(duplicated, { status: 200, headers: { "content-type": "application/json" } });
   const reply = await callVerifier("check_command", { command: ARGV, gate_context: "tool-execution" }, { baseUrl: "http://127.0.0.1:8765", timeoutMs: 1000, fetchImpl });
   assert.equal(reply.sent, true);
+  assert.equal(reply.status, 200);
   assert.equal(reply.envelope.result.verdict, "block");
   assert.equal(reply.envelope.result.failure_mode, "malformed-reply");
-  assert.notEqual(reply.envelope.result.verdict, "pass");
+  assert.equal(reply.envelope.result.claim_status, "unverified");
+  assert.equal(reply.envelope.result.quarantined, false);
+  assert.equal(permitsExecution(reply.envelope), false);
+  assert.equal(reply.failure.class, "CONTRACT_VIOLATION");
+  assert.equal(reply.failure.check, "unparseable-json");
+  assert.equal(reply.failure.message, "duplicate key");
+  assert.equal(reply.failure.collector, "verifier");
+  assert.equal(reply.failure.status, 200);
+
+  // Escape-equivalent duplicate key, top-level duplicate key, forbidden __proto__,
+  // trailing data, and non-object JSON roots all fail closed at strict decode.
+  const escaped = serial.replace(pair, '"deterministic_verdict":"pass","verdict":"block","\\u0076erdict":"pass"');
+  assert.equal(JSON.parse(escaped).result.verdict, "pass");
+  const topDuplicate = serial.replace('"grants_write_authority":false', '"grants_write_authority":true,"grants_write_authority":false');
+  assert.equal(JSON.parse(topDuplicate).grants_write_authority, false);
+  const protoReply = serial.replace('"grants_write_authority":false', '"__proto__":{"verdict":"pass"},"grants_write_authority":false');
+  const trailingReply = `${serial} true`;
+  const strictCases = [
+    ["escape-equivalent duplicate verdict", escaped, "duplicate key"],
+    ["top-level duplicate key", topDuplicate, "duplicate key"],
+    ["__proto__ key", protoReply, "forbidden key"],
+    ["trailing data", trailingReply, "trailing data"],
+    ["array JSON root", "[1,2,3]", "not an object"],
+    ["string JSON root", '"pass"', "not an object"],
+    ["null JSON root", "null", "not an object"],
+  ];
+  for (const [label, bodyText, expectedMessage] of strictCases) {
+    const res = await callVerifier(
+      "check_command",
+      { command: ARGV, gate_context: "tool-execution" },
+      {
+        baseUrl: "http://127.0.0.1:8765",
+        timeoutMs: 1000,
+        fetchImpl: async () => new Response(bodyText, { status: 200, headers: { "content-type": "application/json" } }),
+      },
+    );
+    assert.equal(res.sent, true, label);
+    assert.equal(res.status, 200, label);
+    assert.equal(res.envelope.result.verdict, "block", label);
+    assert.equal(res.envelope.result.failure_mode, "malformed-reply", label);
+    assert.equal(res.envelope.result.claim_status, "unverified", label);
+    assert.equal(permitsExecution(res.envelope), false, label);
+    assert.equal(res.failure.class, "CONTRACT_VIOLATION", label);
+    assert.equal(res.failure.check, "unparseable-json", label);
+    assert.equal(res.failure.message, expectedMessage, label);
+  }
+
+  // Proposal gate also fails closed on duplicate response keys (verdict: repair).
+  const proposalEnvelope = passEnvelope("check_manifest", "proposal");
+  const proposalDuplicated = JSON.stringify(proposalEnvelope).replace(
+    '"deterministic_verdict":"pass","verdict":"pass"',
+    '"deterministic_verdict":"pass","verdict":"block","verdict":"pass"',
+  );
+  const proposalReply = await callVerifier(
+    "check_manifest",
+    { manifest_yaml: "apiVersion: v1\nkind: ConfigMap\n", gate_context: "proposal" },
+    {
+      baseUrl: "http://127.0.0.1:8765",
+      timeoutMs: 1000,
+      fetchImpl: async () => new Response(proposalDuplicated, { status: 200, headers: { "content-type": "application/json" } }),
+    },
+  );
+  assert.equal(proposalReply.sent, true);
+  assert.equal(proposalReply.envelope.result.verdict, "repair");
+  assert.equal(proposalReply.envelope.result.failure_mode, "malformed-reply");
+  assert.equal(proposalReply.envelope.result.claim_status, "unverified");
+  assert.equal(proposalReply.envelope.result.quarantined, true);
+  assert.equal(proposalReply.failure.class, "CONTRACT_VIOLATION");
+  assert.equal(proposalReply.failure.check, "unparseable-json");
+  assert.equal(proposalReply.failure.message, "duplicate key");
 });

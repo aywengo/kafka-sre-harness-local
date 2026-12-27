@@ -1299,3 +1299,69 @@ test("a configured verifier read is denied when the binding is absent", () => {
   assert.match(decision.reason, /absent/);
   assert.equal(enforceTool("mcp__schema_registry__check_compatibility", absent, { now }).action, "allow");
 });
+
+test("check-command and other reserved verifier leaves normalize separators and case across policy and registration checks", () => {
+  const now = new Date("2026-12-02T00:00:00Z");
+  const allowAll = listEnvironments({
+    environments: [{
+      name: "e",
+      kubeContext: "ctx-e",
+      trust: "allow-all",
+      mcp: ["brokers", "schema_registry", "kafka-sre-verifier"],
+      ownership: { verifiedAt: "2026-12-01", gitopsManaged: false },
+    }],
+  });
+  // Single hyphen, multiple hyphens (kills missing /g), non-hyphen separators
+  // outside [A-Za-z0-9_] (kills literal "-" replacement), and mixed/upper case
+  // with non-underscore separators (kills missing .toLowerCase()).
+  const variants = [
+    "check-command",
+    "Check-Command",
+    "CHECK-COMMAND",
+    "check.command",
+    "Check.Command",
+    "check:command",
+    "check/command",
+    "check command",
+    "check-config",
+    "check-manifest",
+    "check-action",
+    "evaluate-risk",
+    "plan-diagnostics",
+    "lookup-kb",
+    "lookup-fact-frames",
+    "Lookup-Fact-Frames",
+    "lookup.fact.frames",
+  ];
+  for (const leaf of variants) {
+    const tool = `mcp__brokers__${leaf}`;
+    const classified = classifyTool(tool, {});
+    assert.equal(classified.kind, "deny", tool);
+    assert.equal(classified.allow, false, tool);
+    assert.equal(classified.actionClass, "destructive", tool);
+    assert.equal(classified.reason, `MCP tool ${leaf.toLowerCase()} is not on the read-only list.`, tool);
+
+    // verifierRelatedName must also recognize separator-normalized and
+    // mixed-case reserved leaves on non-verifier servers.
+    assert.equal(mcpRegistrationProblem(tool, null), "The verifier registration cannot be verified.", tool);
+    assert.equal(mcpRegistrationProblem(tool, undefined), "The verifier registration cannot be verified.", tool);
+    assert.equal(
+      mcpRegistrationProblem(tool, { server: "kafka-sre-verifier", leaf }),
+      "The verifier registration is not the canonical server and an allowlisted leaf.",
+      tool,
+    );
+
+    const enforced = enforceTool(tool, allowAll, { now, arguments: {} });
+    assert.equal(enforced.action, "deny", tool);
+    assert.equal(enforced.kind, "deny", tool);
+    assert.equal(enforced.allow, false, tool);
+    assert.equal(enforced.reason, `MCP tool ${leaf.toLowerCase()} is not on the read-only list.`, tool);
+  }
+
+  // Non-reserved check_* / check-* leaves on another server remain unrelated to
+  // the verifier so normalization does not over-match.
+  assert.equal(mcpRegistrationProblem("mcp__schema_registry__check_compatibility", null), "");
+  assert.equal(mcpRegistrationProblem("mcp__schema_registry__check-compatibility", null), "");
+  assert.equal(classifyTool("mcp__schema_registry__check_compatibility", {}).allow, true);
+  assert.equal(classifyTool("mcp__schema_registry__check-compatibility", {}).kind, "confirm");
+});
