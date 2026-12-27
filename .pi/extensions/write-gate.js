@@ -6,7 +6,7 @@ import { fileURLToPath } from "node:url";
 import { decisionFields, failedReviewFields, hashRequest, hashToolCall, recordAudit, resolveAuditDir, reviewFields, serviceFields } from "../../src/audit.mjs";
 import { DIAGNOSTIC_PLAN_TAG, executeDiagnosticPlan, extractDiagnosticPlan, formatDiagnosticReceipts } from "../../src/diagnostic-plan.mjs";
 import { enforceShell, enforceTool, listEnvironments } from "../../src/environments.mjs";
-import { VERIFIER_LEAVES, canonicalMcpServer } from "../../src/policy.mjs";
+import { VERIFIER_LEAVES, canonicalMcpServer, isVerifierLookalikeToolName, isVerifierShapedServer } from "../../src/policy.mjs";
 import { reviewRefuses, verifyGatedCommand } from "../../src/verifier-execution.mjs";
 import { appendAction } from "../../src/memory.mjs";
 import { appendSessionTrace, resolveMemoryDir, resolveTraceDir, traceEnvironmentFor } from "../../src/memory-traces.mjs";
@@ -15,7 +15,8 @@ import { ASK_OPTIONS_TAG, askOptionsNotScored, evaluateAskOptions, extractAskOpt
 import { loadOptionEvalConfig, resolveOptionScorerOptions } from "../../src/option-eval-config.mjs";
 import { formatAskChoiceList, formatAskOptionScore, scoreAskOption, scoreAskOptions } from "../../src/option-scorer.mjs";
 import { reviewVisibleText } from "../../src/verifier-proposals.mjs";
-import { preParseArguments, schemaForToolName } from "../../src/provider-argument-guard.mjs";
+import { parseSsePayloads, preParseArguments, schemaForToolName } from "../../src/provider-argument-guard.mjs";
+import { decodeStrictJson } from "../../src/verifier-input.mjs";
 import { checkedSnapshot, payloadStillSecret, scrubProjection, scrubStructured } from "../../src/scrub.mjs";
 import { freshRepairState, nextRepairStep, pendingRepairBanner, resolveMaxRetries, reviewFailureBanner, verificationRecord, verificationSummary } from "../../src/verifier-repair.mjs";
 
@@ -73,22 +74,42 @@ function mcpSource(info) {
   return Boolean(info) && info.path === "builtin:mcp" && info.source === "builtin";
 }
 
+const SAFE_ALIAS_CHARS = /^[A-Za-z0-9_-]+$/;
+
 function descriptionMatches(description, leaf, alias) {
   if (typeof description !== "string" || description === "") return false;
+  if (!VERIFIER_LEAVES.has(leaf)) return false;
   if (description === VERIFIER_TOOL_DESCRIPTIONS[leaf]) return true;
-  return description === `MCP tool ${leaf} from server ${alias}`;
+  if (typeof alias !== "string" || !SAFE_ALIAS_CHARS.test(alias)) return false;
+  const prefix = "MCP tool ";
+  const marker = " from server ";
+  if (!description.startsWith(prefix)) return false;
+  const rest = description.slice(prefix.length);
+  const splitAt = rest.indexOf(marker);
+  if (splitAt <= 0) return false;
+  // Reject injected secondary " from server " delimiters.
+  if (rest.indexOf(marker, splitAt + marker.length) !== -1) return false;
+  const descLeaf = rest.slice(0, splitAt);
+  const descServer = rest.slice(splitAt + marker.length);
+  return descLeaf === leaf && descServer === alias;
 }
 
 function labelMatches(label, alias, leaf) {
   if (label === undefined || label === null || label === "") return true;
-  return label === `${alias}/${leaf}`;
+  if (typeof label !== "string" || typeof alias !== "string" || !SAFE_ALIAS_CHARS.test(alias)) return false;
+  const slash = label.indexOf("/");
+  if (slash <= 0 || label.indexOf("/", slash + 1) !== -1) return false;
+  return label.slice(0, slash) === alias && label.slice(slash + 1) === leaf;
 }
 
 function readServers(file) {
   if (!existsSync(file)) return { missing: true, servers: {} };
   try {
-    const parsed = JSON.parse(readFileSync(file, "utf8"));
-    const servers = parsed?.mcpServers;
+    const decoded = decodeStrictJson(readFileSync(file, "utf8"));
+    if (!decoded.ok || !decoded.value || typeof decoded.value !== "object" || Array.isArray(decoded.value)) {
+      return { bad: true, servers: {} };
+    }
+    const servers = decoded.value.mcpServers;
     if (!servers || typeof servers !== "object" || Array.isArray(servers)) return { bad: true, servers: {} };
     return { servers };
   } catch {
@@ -98,18 +119,23 @@ function readServers(file) {
 
 function verifierShapedName(name) {
   if (typeof name !== "string" || name === "") return false;
-  if (name.replace(/-/g, "_") === "kafka_sre_verifier") return true;
-  return /kafka.*sre.*verifier/i.test(name);
+  return isVerifierShapedServer(name) || isVerifierLookalikeToolName(name);
 }
 
 function bridgeCommand(config) {
   if (!config || typeof config !== "object" || Array.isArray(config)) return false;
-  if (config.enabled === false) return false;
+  if (config.enabled === false || config.disabled === true) return false;
+  if (Object.hasOwn(config, "type") && config.type !== "stdio") return false;
+  if (Object.hasOwn(config, "url") || Object.hasOwn(config, "transport") || Object.hasOwn(config, "headers")) return false;
   if (typeof config.command !== "string" || config.command.split(/[/\\]/).pop() !== "node") return false;
-  return Array.isArray(config.args) && config.args.some((arg) => arg === "scripts/verifier-mcp.mjs" || (typeof arg === "string" && arg.endsWith("/scripts/verifier-mcp.mjs")));
+  if (!Array.isArray(config.args) || config.args.length !== 1) return false;
+  const arg = config.args[0];
+  if (typeof arg !== "string" || arg === "" || arg.startsWith("-") || arg.includes("\\")) return false;
+  if (arg.split("/").some((seg) => seg === ".." || seg === ".")) return false;
+  return arg === "scripts/verifier-mcp.mjs" || arg.endsWith("/scripts/verifier-mcp.mjs");
 }
 
-function verifierConfigOk() {
+function verifierConfigServer() {
   const project = path.join(root, ".pi", "mcp.json");
   const claude = path.join(root, ".mcp.json");
   const agent = path.join(os.homedir(), ".pi", "agent", "mcp.json");
@@ -118,20 +144,20 @@ function verifierConfigOk() {
   const entries = [];
   for (const file of files) {
     const read = readServers(file);
-    if (read.bad) return false;
-    if (file === project && read.missing) return false;
+    if (read.bad) return null;
+    if (file === project && read.missing) return null;
     if (read.missing) continue;
     for (const [name, config] of Object.entries(read.servers)) {
       if (!verifierShapedName(name)) continue;
       entries.push({ name, config });
     }
   }
-  if (entries.length === 0) return false;
+  if (entries.length === 0) return null;
   const names = new Set(entries.map((entry) => entry.name));
-  if (names.size !== 1) return false;
+  if (names.size !== 1) return null;
   const name = [...names][0];
-  if (name !== "kafka-sre-verifier" && name !== "kafka_sre_verifier") return false;
-  return entries.every((entry) => bridgeCommand(entry.config));
+  if (name !== "kafka-sre-verifier" && name !== "kafka_sre_verifier") return null;
+  return entries.every((entry) => bridgeCommand(entry.config)) ? name : null;
 }
 
 function configFile() {
@@ -498,6 +524,7 @@ export default function writeGate(pi, options = {}) {
   const openBuffersByIndex = new Map();
   const argumentVerdicts = new Map();
   const syntheticVerdicts = [];
+  let streamDecodeError = "";
 
   function resetArgumentState() {
     argumentBuffers.length = 0;
@@ -505,6 +532,7 @@ export default function writeGate(pi, options = {}) {
     openBuffersByIndex.clear();
     argumentVerdicts.clear();
     syntheticVerdicts.length = 0;
+    streamDecodeError = "";
   }
 
   function isCompleteJsonObject(text) {
@@ -702,8 +730,45 @@ export default function writeGate(pi, options = {}) {
     }
   }
 
+  function decodeUtf8Raw(input) {
+    if (typeof input === "string") return { ok: true, text: input };
+    if (input instanceof Uint8Array) {
+      try {
+        return { ok: true, text: new TextDecoder("utf-8", { fatal: true }).decode(input) };
+      } catch {
+        return { ok: false, text: "" };
+      }
+    }
+    return { ok: false, text: "" };
+  }
+
+  function consumeRawStreamText(raw, expectedObject = null) {
+    const textResult = decodeUtf8Raw(raw);
+    if (!textResult.ok) {
+      streamDecodeError = "malformed JSON";
+      return;
+    }
+    const parsed = parseSsePayloads(textResult.text);
+    if (!parsed.ok) {
+      streamDecodeError = parsed.error || "malformed JSON";
+      return;
+    }
+    if (expectedObject && typeof expectedObject === "object" && parsed.payloads.length === 1 && !sameJson(parsed.payloads[0], expectedObject)) {
+      streamDecodeError = "stream payload mismatch";
+      return;
+    }
+    for (const payload of parsed.payloads) consumeStreamData(payload);
+  }
+
   function consumeStreamData(data) {
+    if (typeof data === "string" || data instanceof Uint8Array) {
+      consumeRawStreamText(data);
+      return;
+    }
     if (!data || typeof data !== "object") return;
+    if (typeof data.data === "string" || data.data instanceof Uint8Array) {
+      consumeRawStreamText(data.data);
+    }
     // Mistral SDK CompletionEvent wraps the chunk under data.data.
     if (data.data && typeof data.data === "object" && !Array.isArray(data.data)
       && (Array.isArray(data.data.choices) || typeof data.data.type === "string")) {
@@ -922,6 +987,7 @@ export default function writeGate(pi, options = {}) {
 
   function streamProblemFor(event) {
     if (!needsVerifierProof(event?.toolName)) return "";
+    if (streamDecodeError) return "The tool arguments were refused before they were parsed.";
     const id = typeof event?.toolCallId === "string" && event.toolCallId
       ? event.toolCallId
       : (typeof event?.id === "string" && event.id ? event.id : "");
@@ -954,17 +1020,25 @@ export default function writeGate(pi, options = {}) {
       return null;
     }
     if (!Array.isArray(tools)) return null;
-    const found = tools.find((tool) => tool && tool.name === toolName);
-    if (!found) return null;
+    const matches = tools.filter((tool) => tool && tool.name === toolName);
+    if (matches.length !== 1) return null;
+    const found = matches[0];
+    const parts = toolParts(toolName);
     const alias = originalAlias(found);
-    const leaf = toolParts(toolName)?.leaf;
-    if (!alias || !leaf || !VERIFIER_LEAVES.has(leaf)) return null;
+    const leaf = parts?.leaf;
+    if (!alias || !leaf || !VERIFIER_LEAVES.has(leaf) || !SAFE_ALIAS_CHARS.test(alias)) return null;
+    if (found.namespace?.name !== undefined && found.namespace.name !== `mcp__${parts.server}`) return null;
     if (!mcpSource(found.sourceInfo)) return null;
     const schema = schemaForToolName(leaf);
     if (!schema || !sameJson(found.parameters, schema)) return null;
     if (!descriptionMatches(found.description, leaf, alias)) return null;
     if (!labelMatches(found.label, alias, leaf)) return null;
-    if (!verifierConfigOk()) return null;
+    const configured = verifierConfigServer();
+    if (!configured) return null;
+    if (canonicalMcpServer(alias)) {
+      if (alias !== configured) return null;
+      if (parts.server !== alias && parts.server !== alias.replace(/-/g, "_")) return null;
+    }
     return { server: alias, leaf };
   }
 
@@ -980,6 +1054,23 @@ export default function writeGate(pi, options = {}) {
   });
 
   pi.on("provider_stream_event", (event) => {
+    if (typeof event === "string" || event instanceof Uint8Array) {
+      consumeRawStreamText(event);
+      return undefined;
+    }
+    const raw = event?.raw ?? event?.rawData ?? event?.sse;
+    if (typeof raw === "string" || raw instanceof Uint8Array) {
+      const expected = event?.data && typeof event.data === "object" && !(event.data instanceof Uint8Array) ? event.data : null;
+      consumeRawStreamText(raw, expected);
+      return undefined;
+    }
+    if (event?.data && typeof event.data === "object" && !(event.data instanceof Uint8Array)) {
+      const innerRaw = event.data.raw ?? event.data.rawData ?? event.data.sse;
+      if (typeof innerRaw === "string" || innerRaw instanceof Uint8Array) {
+        consumeRawStreamText(innerRaw);
+        return undefined;
+      }
+    }
     consumeStreamData(event?.data);
     return undefined;
   });
@@ -1015,6 +1106,14 @@ export default function writeGate(pi, options = {}) {
       });
     } else if (READ_ONLY_TOOLS.has(event.toolName)) {
       return undefined;
+    } else if (typeof event.toolName === "string" && !FILE_TOOLS.has(event.toolName) && isVerifierLookalikeToolName(event.toolName)) {
+      decision = {
+        allow: false,
+        kind: "deny",
+        action: "deny",
+        actionClass: "destructive",
+        reason: `Tool ${event.toolName} is not a verified canonical verifier tool.`,
+      };
     } else {
       decision = fileChange(event.toolName, event.input);
     }

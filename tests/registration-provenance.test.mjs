@@ -126,17 +126,29 @@ test("gateToolCall supplies verified .mcp.json provenance for all canonical veri
   for (const toolName of [
     "mcp__kafka-sre_verifier__lookup_kb",
     "mcp__evil-kafka-sre-verifier__check_command",
+    "mcp__kafka-sre-verifier-mcp-evil__lookup_kb",
+    "mcp__evil-kafka-sre-verifier-mcp__check_command",
     "mcp__kafka-sre-verifier2__lookup_kb",
     "mcp__kafka-sre-verifier__check_other",
     "mcp__kafka-sre-verifier__list_topics",
     "mcp__kafka-sre-verifier__check-command",
+    "mcp__kafka-sre-verifier__check.command",
+    "mcp__kafka-sre-verifier__check:command",
+    "mcp__kafka-sre-verifier__Check-Command",
     "mcp__kafka-sre-verifier__check_command__extra",
     "mcp__kafka-sre-verifier__Lookup_Kb",
     "mcp__brokers__check_command",
+    "mcp__evil-check__command",
+    "mcp__evil_check__command",
+    "mcp__foo__check-command",
+    "mcp__foo__check--command",
+    "mcp__foo__lookup-fact-frames",
+    "mcp__evil__check_command_v2",
     "mcp__schema-registry__lookup_kb",
   ]) {
     const res = await gateToolCall({ toolName, toolInput: { query: "lag" } }, { configFile: cfgBound, now: NOW });
     assert.equal(res.action, "deny", `${toolName} must be denied`);
+    assert.equal(res.decision.action, "deny", `${toolName} must stay policy deny under allow-all`);
   }
 
   // Malformed or credential-carrying arguments on canonical verifier tools stay blocked.

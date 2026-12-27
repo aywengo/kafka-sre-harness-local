@@ -3,7 +3,7 @@ import { readFile } from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { enforceShell, enforceTool, listEnvironments } from "./environments.mjs";
-import { VERIFIER_LEAVES, canonicalMcpServer } from "./policy.mjs";
+import { VERIFIER_LEAVES, canonicalMcpServer, isVerifierShapedServer } from "./policy.mjs";
 import { decodeStrictJson } from "./verifier-input.mjs";
 
 // The write gate for a harness that runs a command before each tool call (Claude
@@ -46,13 +46,6 @@ function parseMcpToolName(toolName) {
   const leaf = body.slice(splitAt + 2);
   if (!server || !leaf || leaf.includes("__")) return null;
   return { server, leaf };
-}
-
-function isVerifierShapedServer(name) {
-  if (typeof name !== "string" || name === "") return false;
-  if (canonicalMcpServer(name)) return true;
-  if (/kafka.*sre.*verifier/i.test(name)) return true;
-  return name.replace(/[^a-z0-9]/gi, "").toLowerCase().includes("kafkasreverifier");
 }
 
 function resolveTrustedRoot(rootInput) {

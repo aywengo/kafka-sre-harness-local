@@ -1,4 +1,4 @@
-import { CANONICAL_VERIFIER_SERVER, VERIFIER_LEAVES, canonicalMcpServer, classifyArgv, classifyShell, classifyTool, commandTarget, mcpRegistrationProblem, ownershipRedirect, toolServer } from "./policy.mjs";
+import { CANONICAL_VERIFIER_SERVER, VERIFIER_LEAVES, canonicalMcpServer, classifyArgv, classifyShell, classifyTool, commandTarget, isVerifierShapedServer, mcpRegistrationProblem, ownershipRedirect, toolServer } from "./policy.mjs";
 import { DEFAULT_EVERY, parseEvery } from "./time.mjs";
 
 const TRUST_ALIASES = {
@@ -182,7 +182,7 @@ function mcpServerId(value) {
 }
 
 function verifierShaped(id) {
-  return id === CANONICAL_VERIFIER_SERVER || /^kafka[-_]+sre[-_]+verifier$/i.test(id);
+  return id === CANONICAL_VERIFIER_SERVER || isVerifierShapedServer(id);
 }
 
 function normalize(entry, seen) {
