@@ -32,6 +32,7 @@ import {
 import { enforceShell, enforceTool } from "./environments.mjs";
 import { abstentionLine, planChecks } from "./evidence.mjs";
 import { FAILURE_CLASS, classifyFailure, classifyThrown } from "./failure-classifier.mjs";
+import { verifyMcpRegistration } from "./gate-hook.mjs";
 import { ONTOLOGY_PIN } from "./ontology-pin.mjs";
 import { gatedCommands, tokenize } from "./policy.mjs";
 import { matchRunbooks } from "./runbooks.mjs";
@@ -1327,8 +1328,14 @@ async function admit(node, context) {
   const refuse = (stopReason, reason, extra = {}) => ({ ok: false, stopReason, reason, request, decision: null, review: null, failed: false, ...extra });
   let decision;
   try {
+    const registration = isTool
+      ? verifyMcpRegistration(node.tool.name, {
+        ...(context.mcpRoot !== undefined ? { root: context.mcpRoot } : {}),
+        ...(context.mcpConfigFile !== undefined ? { mcpConfigFile: context.mcpConfigFile } : {}),
+      })
+      : undefined;
     decision = isTool
-      ? enforceTool(node.tool.name, context.environments, { now: context.now, arguments: node.tool.arguments })
+      ? enforceTool(node.tool.name, context.environments, { now: context.now, arguments: node.tool.arguments, registration })
       : enforceShell(node.command, context.environments, { now: context.now });
   } catch {
     return refuse("safety-abort", "The write gate could not classify the call.");
@@ -1534,6 +1541,8 @@ async function runPlan(checked, base, limits, runtime) {
     auditDir: substitutionAuditDir({ ...runtime, env }),
     source: typeof runtime.source === "string" ? runtime.source : "cli",
     correlationId: base.correlationId,
+    ...(runtime.mcpRoot !== undefined ? { mcpRoot: runtime.mcpRoot } : {}),
+    ...(runtime.mcpConfigFile !== undefined ? { mcpConfigFile: runtime.mcpConfigFile } : {}),
   };
   const result = { ...base, receipts: [], notChecked: [], audit: { dir: context.auditDir, written: 0, failed: 0 } };
   const count = (ok) => { if (ok) result.audit.written += 1; else result.audit.failed += 1; };

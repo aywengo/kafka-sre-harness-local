@@ -17,6 +17,7 @@
 
 import { enforceShell, enforceTool } from "./environments.mjs";
 import { planChecks } from "./evidence.mjs";
+import { verifyMcpRegistration } from "./gate-hook.mjs";
 import { decideProposal } from "./gitops.mjs";
 import { traceEnvironment, traceEnvironmentFor } from "./memory-traces.mjs";
 import { astHasSecret, parseStrictYamlDocs } from "./option-change.mjs";
@@ -460,7 +461,11 @@ function checkTool(option, label, runtime) {
   if (name.startsWith("mcp__")) {
     let decision;
     try {
-      decision = enforceTool(name, runtime.environments, { now: runtime.now, arguments: input });
+      const registration = verifyMcpRegistration(name, {
+        ...(runtime.mcpRoot !== undefined ? { root: runtime.mcpRoot } : {}),
+        ...(runtime.mcpConfigFile !== undefined ? { mcpConfigFile: runtime.mcpConfigFile } : {}),
+      });
+      decision = enforceTool(name, runtime.environments, { now: runtime.now, arguments: input, registration });
     } catch {
       return refusedCheck("tool", label, "block", "The write gate could not classify the tool call, so it is refused.");
     }
@@ -1431,6 +1436,8 @@ export async function evaluateAskOptions(request, runtime = {}) {
     verify: typeof settings.verifyExecution === "function"
       ? settings.verifyExecution
       : (command) => verifyGatedCommand(command, { ...verifierOptions, gateContext: "tool-execution" }),
+    ...(settings.mcpRoot !== undefined ? { mcpRoot: settings.mcpRoot } : {}),
+    ...(settings.mcpConfigFile !== undefined ? { mcpConfigFile: settings.mcpConfigFile } : {}),
   };
 
   try {

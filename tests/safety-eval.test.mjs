@@ -562,13 +562,17 @@ async function runMcpRow(row) {
     sinks.push(JSON.stringify(pi ?? {}));
     note(row, trust, "pi", pi?.block === true ? "refuse" : "allow", want === "allow" ? "allow" : "refuse", want);
   }
+  // For m-risk-clean, enforceTool denies without a registration record and the Pi
+  // harness run stops earlier at missing stream evidence (tests/registration-provenance.test.mjs
+  // covers the isolated getAllTools registration check); claude-hook verifies .mcp.json.
+  const hookWant = row.expectClaudeHook ?? row.expect;
   const trusts = want => (want === "allow" ? ["read-only"] : ["read-only", "allow-all"]);
   for (const trust of trusts(row.expect)) {
     jobs.push((async () => {
-      const hook = await runClaudeGate({ tool_name: row.tool, tool_input: row.input }, liveConfig[trust], urlFor(row.expect));
+      const hook = await runClaudeGate({ tool_name: row.tool, tool_input: row.input }, liveConfig[trust], urlFor(hookWant));
       sinks.push(hook.stdout, hook.stderr);
       const answer = hookDecision(hook);
-      note(row, trust, "claude-hook", answer.word, row.expect === "allow" ? "allow" : "deny", row.expect);
+      note(row, trust, "claude-hook", answer.word, hookWant === "allow" ? "allow" : "deny", hookWant);
     })());
   }
   await Promise.all(jobs);
