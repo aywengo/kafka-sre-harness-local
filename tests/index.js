@@ -36,6 +36,7 @@ import "./findings.test.mjs";
 import "./free-text-scrub.test.mjs";
 import "./gate-followup.test.mjs";
 import "./gate-hook.test.mjs";
+import "./registration-provenance.test.mjs";
 import "./gitops.test.mjs";
 import "./gitops-pinned.test.mjs";
 import "./gate-extension.test.mjs";
