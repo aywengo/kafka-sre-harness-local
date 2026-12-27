@@ -6,11 +6,13 @@ import https from "node:https";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import test from "node:test";
+import { alertReports, claimReports, mockRegistry } from "./alert-reports.mjs";
 import { fileURLToPath } from "node:url";
 import { addAgentNote } from "../src/memory.mjs";
 import { triage } from "../src/triage.mjs";
 import {
   LAG_UNVERIFIED,
+  alertPlaybook,
   formatLookup,
   handleWebhookRequest,
   loadWebhookConfig,
@@ -303,15 +305,73 @@ test("Grafana firing triages once, keeps the claim apart from the read, and does
   assert.equal(printed.includes("verified recovery: yes"), false);
 });
 
-test("alert words that name a registry do not select a playbook or a fetch", async () => {
-  const config = await exampleConfig();
-  const box = await harness({ config });
+test("alert playbooks prefer the named symptom and ignore unrelated words", () => {
+  assert.equal(alertPlaybook("KafkaBrokerDown", "Consumer lag rising"), "pod-not-ready");
+  assert.equal(alertPlaybook("", "Under-replicated partitions"), "strimzi-health");
+  assert.equal(alertPlaybook("Other", "Broker is down"), "pod-not-ready");
+  assert.equal(alertPlaybook("", "Group lag is climbing"), "consumer-lag");
+  assert.equal(alertPlaybook("KafkaHealthy", "No lag"), "none");
+  assert.equal(alertPlaybook("Other", "Broker 3 is down."), "pod-not-ready");
+  assert.equal(alertPlaybook("Other", "Pods healthy, consumer lag rising."), "consumer-lag");
+  assert.equal(alertPlaybook("KafkaBrokerDown", "No brokers down and consumer lag rising"), "consumer-lag");
+  assert.equal(alertPlaybook("KafkaConsumerLag", "Consumer lag: 0"), "none");
+  assert.equal(alertPlaybook("Other", "Consumer lag: 0 and broker down"), "pod-not-ready");
+  assert.equal(alertPlaybook("Other", "Under-replicated partitions: 2 and no consumer lag"), "strimzi-health");
+  assert.equal(alertPlaybook("Other", "Consumer lag: 0.5"), "consumer-lag");
+  assert.equal(alertPlaybook("kafkaconsumerlag", "Group behind."), "consumer-lag");
+  assert.equal(alertPlaybook("Other", "CoNsUmEr  LaG rising."), "consumer-lag");
+  assert.equal(alertPlaybook("Other", "Broker pod is not ready."), "pod-not-ready");
+  assert.equal(alertPlaybook("Other", "Under-replicated partitions 0 and 1 detected."), "strimzi-health");
+  assert.equal(alertPlaybook("Other", "Consumer lag rising and broker down."), "pod-not-ready");
+  for (const claim of ["feature flag", "Network lag.", "Consumer lag is zero.", "0 under-replicated partitions.", "No brokers are down."]) {
+    assert.equal(alertPlaybook("Other", claim), "none", claim);
+  }
+});
+
+for (const [name, description, playbook, suffix = ""] of alertReports) {
+  for (const provider of ["grafana", "alertmanager"]) {
+    const source = provider === "grafana" ? "Grafana" : "Alertmanager";
+    test(`${source} reports ${playbook} for ${name} with one sentence ending`, async () => {
+      const box = await harness({ config: await exampleConfig() });
+      const payload = JSON.parse(await fixture(`${provider}-firing.json`));
+      payload.alerts[0].labels.alertname = name;
+      payload.alerts[0].annotations = { description };
+      const body = Buffer.from(JSON.stringify(payload));
+      const headers = provider === "grafana" ? grafanaHeaders(body) : bearerHeaders();
+      await deliver(box.runtime, provider, `${provider}-orders`, body, headers, { encrypted: true });
+      const [file] = await reportsOf(box.runtime.outbox);
+      const report = await readFile(path.join(box.runtime.outbox, "webhooks", file), "utf8");
+      assert.ok(report.includes(`Playbook: ${playbook}\n`));
+      assert.ok(report.includes(`Claim: ${description}${suffix} Provider:`));
+      assert.equal(report.includes(LAG_UNVERIFIED), playbook === "consumer-lag");
+      if (playbook === "none") assert.doesNotMatch(report, /Broker under-replication was not counted/);
+      assert.equal(box.calls.length, 3);
+      assertGetsOnly(box.calls);
+      assert.equal(box.fetches.length, 0);
+    });
+  }
+}
+
+test("alert words that name a registry do not select a playbook or a fetch", async (t) => {
+  const registry = await mockRegistry(t);
+  const clusterConfig = structuredClone(CLUSTERS);
+  clusterConfig.environments.find((env) => env.name === "demo").schemaRegistryUrl = registry.url;
+  const box = await harness({ config: await exampleConfig(), clusterConfig });
+  box.runtime.fetchImpl = (url, options) => {
+    box.fetches.push(url);
+    if (url.origin !== registry.url) throw new Error("Unexpected destination");
+    return fetch(url, options);
+  };
   const body = await fixture("grafana-schema-words.json");
   const result = await deliver(box.runtime, "grafana", "grafana-orders", body, grafanaHeaders(body));
   assert.equal(result.status, 200);
   assert.equal(result.body.results[0].action, "investigated");
-  assert.equal(box.seen[0].incident.playbook, "consumer-lag");
+  assert.equal(box.seen[0].incident.playbook, "none");
   assert.match(box.seen[0].incident.text, /schema subject compatibility/);
+  const [file] = await reportsOf(box.runtime.outbox);
+  assert.match(await readFile(path.join(box.runtime.outbox, "webhooks", file), "utf8"), /^Playbook: none$/m);
+  assert.equal(box.seen[0].probeRegistry, false);
+  assert.deepEqual(registry.requests, []);
   assert.equal(box.fetches.length, 0);
   assert.equal(box.calls.length, 3);
   assertGetsOnly(box.calls);
@@ -490,6 +550,24 @@ test("mapping misses, mixed groups, and truncated groups stay inside the local r
   assert.equal(box.calls.length, 9);
   assertGetsOnly(box.calls);
 });
+
+for (const [name, title, playbook, suffix = ""] of claimReports) {
+  test(`PagerDuty reports ${playbook} for ${name}`, async () => {
+    const box = await harness({ config: await exampleConfig() });
+    const payload = JSON.parse(await fixture("pagerduty-triggered.json"));
+    payload.event.data.title = title;
+    const body = Buffer.from(JSON.stringify(payload));
+    await deliver(box.runtime, "pagerduty", "pagerduty-orders", body, pagerDutyHeaders(body));
+    const [file] = await reportsOf(box.runtime.outbox);
+    const report = await readFile(path.join(box.runtime.outbox, "webhooks", file), "utf8");
+    assert.ok(report.includes(`Playbook: ${playbook}\n`));
+    assert.ok(report.includes(`Claim: ${title}${suffix} Provider:`));
+    assert.equal(report.includes(LAG_UNVERIFIED), playbook === "consumer-lag");
+    assert.equal(box.calls.length, 3);
+    assertGetsOnly(box.calls);
+    assert.equal(box.fetches.length, 0);
+  });
+}
 
 test("PagerDuty starts triage on trigger, records ack and resolve, and a new incident can start again", async () => {
   const config = await exampleConfig();

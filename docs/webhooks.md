@@ -130,7 +130,9 @@ Grafana and PagerDuty use the same HTTPS port when a certificate is configured. 
 
 ## What a report means
 
-What was reported is the claim: the alert name and the summary or description, or the PagerDuty title, with links removed. Observed is the harness read of the Kafka resource, the pods, and the events for the cluster and namespace the rule named. Not checked says consumer lag was not read. Healthy pods do not confirm the lag the alert claims.
+What was reported is the claim: the alert name and the summary or description, or the PagerDuty title, with links removed. Observed is the harness read of the Kafka resource, the pods, and the events for the cluster and namespace the rule named. For a lag alert, Not checked says offsets were not read. Healthy pods do not confirm the lag the alert claims.
+
+Webhook and confirmed Slack reports use the scrubbed alert name first, then the claim. Consumer lag selects `consumer-lag`, under-replication selects `strimzi-health`, and a broker down selects `pod-not-ready`. Healthy and unmatched alerts show `Playbook: none`. These labels change the report only. The same read-only checks run in the mapped namespace.
 
 A truncated group adds the count the provider omitted. Those alerts are not retrieved.
 
@@ -150,7 +152,7 @@ The files in [fixtures/webhooks](../fixtures/webhooks) are offline. A hostile ma
 | [grafana-nomatch.json](../fixtures/webhooks/grafana-nomatch.json) | No rule matches. No cluster read. |
 | [grafana-ambiguous.json](../fixtures/webhooks/grafana-ambiguous.json) | Service `orders` plus severity `page` matches both example rules. No cluster read. |
 | [grafana-partial.json](../fixtures/webhooks/grafana-partial.json) | One alert matches and one does not. Only the match is triaged. |
-| [grafana-schema-words.json](../fixtures/webhooks/grafana-schema-words.json) | The claim talks about a schema. The playbook stays consumer lag, and nothing is fetched. |
+| [grafana-schema-words.json](../fixtures/webhooks/grafana-schema-words.json) | The claim talks about a schema. The report shows `Playbook: none` and makes no registry request. |
 | [malformed.txt](../fixtures/webhooks/malformed.txt) | Not JSON. |
 | [pagerduty-triggered.json](../fixtures/webhooks/pagerduty-triggered.json) | `incident.triggered` for service `PDEMO1`. |
 | [pagerduty-acknowledged.json](../fixtures/webhooks/pagerduty-acknowledged.json) | Acknowledgement of incident `QDEMO123`. |

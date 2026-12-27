@@ -416,6 +416,87 @@ function boundField(value, max) {
   return out.join(" ");
 }
 
+const ALERT_NAMES = new Map([
+  ["kafkaconsumerlag", "consumer lag"],
+  ["kafkaconsumerlaghigh", "consumer lag high"],
+  ["kafkahealthy", "healthy"],
+  ["kafkabrokerdown", "broker down"],
+  ["kafkapodnotready", "pod not ready"],
+  ["kafkaunderreplicatedpartitions", "under replicated partitions"],
+]);
+
+const ALERT_SYMPTOMS = [
+  ["strimzi-health", /\bunder replicat(?:ed|ion)(?: partitions?)?\b/g],
+  ["pod-not-ready", /\b(?:brokers?(?: pods?)?|pods?) (?:\d+ )?(?:is |are )?(?:down|unavailable|not ready)\b/g],
+  ["consumer-lag", /\b(?:consumer(?: group)?|group|kafka) lag\b|^(?:high )?lag\b/g],
+];
+
+// Mask identifiers before expanding aliases or separators. Keep the noun
+// so "broker kafka-1 is down" and "group orders-indexer lag rising" still
+// describe their own symptoms. Plain words such as "group lag" stay intact.
+function maskIdentifier(match, noun, identifier) {
+  if (/^not[\p{Dash_Punctuation}_]ready$/iu.test(identifier)) return match;
+  if (/[\p{Quotation_Mark}`._\p{Dash_Punctuation}]/u.test(identifier)
+      || ALERT_NAMES.has(identifier.toLowerCase())) return noun;
+  return match;
+}
+
+// Normalize only the bounded, scrubbed copy used for matching. Alert names,
+// titles and descriptions keep their original spelling in the report.
+function symptomWords(field) {
+  return (field || "")
+    .replace(/\b(topic|group|pod|broker)\s+([`\p{Quotation_Mark}][^`\p{Quotation_Mark}]+[`\p{Quotation_Mark}]|[\p{L}\p{N}_]+(?:[.\p{Dash_Punctuation}][\p{L}\p{N}_]+)*)/giu, maskIdentifier)
+    .toLowerCase()
+    .replace(/\p{Dash_Punctuation}/gu, "-")
+    .replace(/\bplaybook\s*:\s*[`\p{Quotation_Mark}]?(?:consumer-lag|pod-not-ready|strimzi-health|schema-registry|none)\b[`\p{Quotation_Mark}]?/gu, " ")
+    .replace(/[\p{L}\p{N}_]+/gu, (token) => ALERT_NAMES.get(token) ?? token)
+    .replace(/\b\w+(?:-\w+)+ lag(?= (?:is )?(?:growing|rising|high)\b)/g, "group lag")
+    .replace(/[-_\s]+/g, " ");
+}
+
+function alertSymptoms(field) {
+  const active = new Set();
+  const inactive = new Set();
+  const words = symptomWords(field);
+  for (const part of words.split(/[,;!?]|\.(?!\d)|\bbut\b/)) {
+    const clause = part.trim();
+    for (const [playbook, symptom] of ALERT_SYMPTOMS) {
+      for (const match of clause.matchAll(symptom)) {
+        const before = clause.slice(0, match.index);
+        const after = clause.slice(match.index + match[0].length);
+        // A bare number after "partition" identifies it. Counts follow
+        // a separator or verb, as in "partitions: 0" or "partitions are 0".
+        const partitionId = / partitions?$/.test(match[0]) && /^ \d/.test(after);
+        const absent = /\b(?:no|zero|0|healthy|recovered|resolved) $/.test(before)
+          || (!partitionId && /^(?: *[:=] *| (?:is |are )?)(?:zero|0+(?:\.0+)?(?!\.\d)|healthy|recovered|resolved)\b/.test(after));
+        if (absent) inactive.add(playbook);
+        else active.add(playbook);
+      }
+    }
+  }
+  return { active, inactive, healthy: /\b(healthy|recovered|resolved)\b/.test(words) };
+}
+
+// Only choose report labels here. The generic classifier can enable a registry
+// probe, so even an unmatched alert needs an explicit playbook.
+export function alertPlaybook(name, claim) {
+  const named = alertSymptoms(name);
+  if (named.healthy && !named.active.size) return "none";
+  const reported = alertSymptoms(claim);
+  // A zero count in the description cancels only the corresponding alert
+  // name. Other symptoms in the same description can still be active.
+  return [...named.active].find((playbook) => !reported.inactive.has(playbook))
+    ?? [...reported.active][0] ?? "none";
+}
+
+function describe(name, text) {
+  const parts = [LEAD];
+  for (const [label, value] of [["Alert name", name], ["Claim", text]]) {
+    if (value) parts.push(`${label}: ${value}${/[.!?。！？…][\p{Pe}\p{Pf}"']*$/u.test(value) ? "" : "."}`);
+  }
+  return { claim: parts.join(" "), playbook: alertPlaybook(name, text) };
+}
+
 function claimFor(alert, outgoing) {
   if (alert.confirmed === true) return confirmedClaim(alert, outgoing);
   let name = typeof alert.alertname === "string" ? alert.alertname : "";
@@ -429,30 +510,22 @@ function claimFor(alert, outgoing) {
       text = WITHHELD;
     }
   }
-  const said = (label, value) => `${label}: ${value}${value.endsWith(WITHHELD) ? "" : "."}`;
-  name = boundField(name, 80);
-  text = boundField(text, 240);
-  const bits = [LEAD];
-  if (name) bits.push(said("Alert name", name));
-  if (text) bits.push(said("Claim", text));
-  return bits.join(" ");
+  return describe(boundField(name, 80), boundField(text, 240));
 }
 
 // alert-sources.mjs has checked and cut both fields of an alert from chat. The
 // sentence that stands for a withheld one is not cut again.
 function confirmedClaim(alert, outgoing) {
-  const said = (name, text) => [LEAD, ...[["Alert name", name], ["Claim", text]].filter(([, value]) => value)
-    .map(([label, value]) => `${label}: ${value}${value.endsWith(WITHHELD) ? "" : "."}`)].join(" ");
-  const claim = said(alert.alertname, alert.claim);
+  const description = describe(alert.alertname, alert.claim);
   // Each field is clean by itself. When it is not any more beside the other one or
   // beside the sentence that follows, neither of them is shown.
-  const joined = `${claim} Provider`;
+  const joined = `${description.claim} Provider`;
   const clean = outgoing ? !outgoing.unsafe(joined) : scrubText(joined) === joined;
-  return clean ? claim : said(alert.alertname && WITHHELD, alert.claim && WITHHELD);
+  return clean ? description : describe(alert.alertname && WITHHELD, alert.claim && WITHHELD);
 }
 
 function incidentFor(provider, integration, target, alert, truncated, outgoing) {
-  const claim = claimFor(alert, outgoing);
+  const { claim, playbook } = claimFor(alert, outgoing);
   const textWith = (id) => [
     claim,
     `Provider: ${provider}. Integration: ${id}. Provider status: ${alert.kind}.`,
@@ -463,7 +536,7 @@ function incidentFor(provider, integration, target, alert, truncated, outgoing) 
     source: provider,
     cluster: target.environment.name,
     namespace: target.namespace,
-    playbook: "consumer-lag",
+    playbook,
     text: textWith(integration.id),
     // Only for the check of a report from chat. See claim in chat-exit.mjs.
     ...(outgoing ? { neutral: textWith("id") } : {}),
@@ -609,7 +682,7 @@ async function investigate(incident, runtime, file, truncated, scope) {
     outgoing: runtime.outgoing,
   });
   if (!Array.isArray(report.gaps)) report.gaps = [];
-  if (!report.gaps.includes(LAG_UNVERIFIED)) report.gaps.push(LAG_UNVERIFIED);
+  if (incident.playbook === "consumer-lag" && !report.gaps.includes(LAG_UNVERIFIED)) report.gaps.push(LAG_UNVERIFIED);
   const providerGap = "Provider status is the provider's word. It is not a verified recovery and not a harness measurement.";
   if (!report.gaps.includes(providerGap)) report.gaps.push(providerGap);
   if (truncated) {

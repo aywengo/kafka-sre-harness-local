@@ -107,6 +107,7 @@ function modelWords(report) {
 }
 
 export function renderReport(report) {
+  const hasBrokerEvidence = report.brokerReceipts && ["consumer-lag", "strimzi-health"].includes(report.playbook);
   const when = formatWarsaw(new Date(report.at));
   const lines = [
     `# Triage ${report.cluster}`,
@@ -146,7 +147,7 @@ export function renderReport(report) {
     "",
     "## Not checked",
     "",
-    ...(report.brokerReceipts && ["consumer-lag", "strimzi-health"].includes(report.playbook) ? [] : [`- ${UNCHECKED[report.playbook] ?? UNCHECKED["strimzi-health"]}`]),
+    ...(report.playbook === "none" || hasBrokerEvidence ? [] : [`- ${UNCHECKED[report.playbook] ?? UNCHECKED["strimzi-health"]}`]),
     ...report.gaps.map((line) => `- ${line}`),
     "",
     "## Model",
