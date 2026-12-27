@@ -989,3 +989,236 @@ test("single-pass embedded JSON placeholder restoration is lossless for dollar r
     assert.equal(checkedSnapshot(scrubbed).ok, true, `${hook} checkedSnapshot accepts restored output`);
   }
 });
+
+test("4,000-deep acyclic and cyclic graphs (including toJSON returns) fail closed in checkedSnapshot, payloadStillSecret, and both hooks without stack overflow", () => {
+  // 4,000-deep acyclic object with synthetic marker at depth 4,000
+  let acyclicObjSecret = { password: "SYNTHETIC_TEST_PLACEHOLDER_ACYCLIC_OBJ_4000" };
+  for (let i = 0; i < 4000; i += 1) acyclicObjSecret = { child: acyclicObjSecret };
+
+  // 4,000-deep acyclic object with NO secret (still exceeds SCRUB_DEPTH_CAP)
+  let acyclicObjBenign = { keep: "visible" };
+  for (let i = 0; i < 4000; i += 1) acyclicObjBenign = { child: acyclicObjBenign };
+
+  // 4,000-deep acyclic array with synthetic marker at depth 4,000
+  let acyclicArrSecret = ["SYNTHETIC-SECRET-MARKER-acyclic-arr-4000"];
+  for (let i = 0; i < 4000; i += 1) acyclicArrSecret = [acyclicArrSecret];
+
+  // 4,000-deep cyclic object
+  const cyclicObj = { role: "tool", id: "cyc-4000" };
+  let curObj = cyclicObj;
+  for (let i = 0; i < 4000; i += 1) {
+    const next = { password: `SYNTHETIC_TEST_PLACEHOLDER_CYC_${i}` };
+    curObj.child = next;
+    curObj = next;
+  }
+  curObj.back = cyclicObj;
+
+  // 4,000-deep cyclic array
+  const cyclicArr = ["SYNTHETIC-SECRET-MARKER-cyc-arr-0"];
+  let curArr = cyclicArr;
+  for (let i = 0; i < 4000; i += 1) {
+    const next = [{ token: `SYNTHETIC_TEST_PLACEHOLDER_CARR_${i}` }];
+    curArr.push(next);
+    curArr = next;
+  }
+  curArr.push(cyclicArr);
+
+  // 100-deep object returned by toJSON() (exceeds SCRUB_DEPTH_CAP = 32, small enough that JSON.stringify succeeds)
+  let deep100Benign = { keep: "ok" };
+  for (let i = 0; i < 100; i += 1) deep100Benign = { child: deep100Benign };
+  let deep100Secret = { password: "SYNTHETIC_TEST_PLACEHOLDER_TOJSON_100" };
+  for (let i = 0; i < 100; i += 1) deep100Secret = { child: deep100Secret };
+
+  // Exponential diamond DAG at SCRUB_DEPTH_CAP
+  let diamondDag = { keep: "ok" };
+  for (let i = 0; i < SCRUB_DEPTH_CAP; i += 1) diamondDag = { left: diamondDag, right: diamondDag };
+
+  const toJsonCases = [
+    ["toJSON 100-deep benign", { toJSON() { return deep100Benign; } }],
+    ["toJSON 100-deep secret", { toJSON() { return deep100Secret; } }],
+    ["toJSON 4000-deep acyclic secret", { toJSON() { return acyclicObjSecret; } }],
+    ["toJSON 4000-deep acyclic benign", { toJSON() { return acyclicObjBenign; } }],
+    ["toJSON 4000-deep acyclic array secret", { toJSON() { return acyclicArrSecret; } }],
+    ["toJSON 4000-deep cyclic object", { toJSON() { return cyclicObj; } }],
+    ["toJSON 4000-deep cyclic array", { toJSON() { return cyclicArr; } }],
+  ];
+
+  // Direct checkedSnapshot & payloadStillSecret without prior scrub must fail closed quickly with zero stack overflow.
+  const startDirect = performance.now();
+  for (const [label, raw] of [
+    ["raw 4000-deep acyclic obj secret", acyclicObjSecret],
+    ["raw 4000-deep acyclic obj benign", acyclicObjBenign],
+    ["raw 4000-deep acyclic arr secret", acyclicArrSecret],
+    ["raw 4000-deep cyclic obj", cyclicObj],
+    ["raw 4000-deep cyclic arr", cyclicArr],
+    ["raw 32-deep diamond DAG", diamondDag],
+    ...toJsonCases,
+  ]) {
+    let snap;
+    let still;
+    assert.doesNotThrow(() => { snap = checkedSnapshot(raw); }, label);
+    assert.doesNotThrow(() => { still = payloadStillSecret(raw); }, label);
+    assert.equal(snap.ok, false, `${label}: checkedSnapshot must fail closed`);
+    assert.equal(snap.value, null, `${label}: checkedSnapshot value must be null`);
+    assert.equal(still, true, `${label}: payloadStillSecret must be true`);
+  }
+  assert.equal(performance.now() - startDirect < 2000, true, "deep/cyclic direct checks should stay bounded and fast");
+
+  // Scrubbing deep graphs caps at SCRUB_DEPTH_CAP so scrubbed output passes checkedSnapshot and leaks zero markers.
+  for (const raw of [acyclicObjSecret, acyclicObjBenign, acyclicArrSecret, cyclicObj, cyclicArr]) {
+    for (const fn of [scrubStructured, scrubProjection]) {
+      const scrubbed = fn(raw);
+      const snap = checkedSnapshot(scrubbed);
+      assert.equal(snap.ok, true);
+      const serial = JSON.stringify(snap.value);
+      assert.equal(serial.includes("SYNTHETIC_TEST_PLACEHOLDER_"), false);
+      assert.equal(serial.includes("SYNTHETIC-SECRET-MARKER-"), false);
+      assert.equal(payloadStillSecret(scrubbed), false);
+    }
+  }
+
+  // Both Pi hooks handle raw 4,000-deep acyclic/cyclic messages and toJSON() returning deep graphs safely.
+  const hookMessages = [
+    { role: "tool", toolCallId: "acyc-obj", content: acyclicObjSecret },
+    { role: "tool", toolCallId: "acyc-arr", content: acyclicArrSecret },
+    { role: "tool", toolCallId: "cyc-obj", content: cyclicObj },
+    { role: "tool", toolCallId: "cyc-arr", content: cyclicArr },
+    { role: "tool", toolCallId: "tojson-4000-secret", content: { toJSON() { return acyclicObjSecret; } } },
+    { role: "tool", toolCallId: "tojson-4000-benign", content: { toJSON() { return acyclicObjBenign; } } },
+    { role: "tool", toolCallId: "tojson-100-benign", content: { toJSON() { return deep100Benign; } } },
+    { role: "tool", toolCallId: "tojson-cyc", content: { toJSON() { return cyclicObj; } } },
+  ];
+  const hooked = bothHooks(hookMessages);
+  for (const [hook, result] of Object.entries(hooked)) {
+    const serial = JSON.stringify(result);
+    JSON.parse(serial);
+    assert.equal(serial.includes("SYNTHETIC_TEST_PLACEHOLDER_"), false, hook);
+    assert.equal(serial.includes("SYNTHETIC-SECRET-MARKER-"), false, hook);
+  }
+  assert.deepEqual(hooked.before_provider_request, []);
+  assert.deepEqual(hooked.context[4], { role: "tool", content: "[redacted]" });
+  assert.deepEqual(hooked.context[5], { role: "tool", content: "[redacted]" });
+  assert.deepEqual(hooked.context[6], { role: "tool", content: "[redacted]" });
+  assert.deepEqual(hooked.context[7], { role: "tool", content: "[redacted]" });
+});
+
+test(">= 65-char prefixed secret keys redact across structured, JSON, multiline, truncated, and embedded surfaces while preserving benign keys and sub-ms 20 KB latency", () => {
+  const p65 = "a".repeat(65);
+  const p100 = "b".repeat(100);
+  const p256 = "c".repeat(256);
+
+  const secretFields = {
+    [`${p65}password`]: "SYNTHETIC_TEST_PLACEHOLDER_LONG_1",
+    [`${p65}_secret_key`]: "SYNTHETIC_TEST_PLACEHOLDER_LONG_2",
+    [`${p65}secretkey`]: "SYNTHETIC_TEST_PLACEHOLDER_LONG_3",
+    [`${p65}clientsecret`]: "SYNTHETIC_TEST_PLACEHOLDER_LONG_4",
+    [`${p65}saslJaasConfig`]: "SYNTHETIC_TEST_PLACEHOLDER_LONG_5",
+    [`${p100}password`]: "SYNTHETIC_TEST_PLACEHOLDER_LONG_6",
+    [`${p100}_secret_key`]: "SYNTHETIC_TEST_PLACEHOLDER_LONG_7",
+    [`${p100}clientsecret`]: "SYNTHETIC_TEST_PLACEHOLDER_LONG_8",
+    [`${p256}password`]: "SYNTHETIC_TEST_PLACEHOLDER_LONG_9",
+    [`${p256}secretkey`]: "SYNTHETIC_TEST_PLACEHOLDER_LONG_10",
+    [`${p256}.sasl.jaas.config`]: "SYNTHETIC_TEST_PLACEHOLDER_LONG_11",
+    [`${p256}saslJaasConfig`]: "SYNTHETIC_TEST_PLACEHOLDER_LONG_12",
+  };
+  const benignFields = {
+    [`${p65}secretName`]: "visible-secret-name-65",
+    [`${p65}maxTokens`]: "8192",
+    [`${p65}tokenExpiry`]: "2026-12-31",
+    [`${p100}passwordless`]: "false",
+    [`${p100}tokenizer`]: "cl100k",
+    [`${p256}publicKey`]: "visible-pub-256",
+    [`${p256}keystore`]: "/var/run/kafka/keystore.p12",
+    [`${p256}passport`]: "visible-passport-256",
+    [`${p256}secretName`]: "visible-secret-name-256",
+    [`${p256}maxTokens`]: "4096",
+  };
+  const combined = { ...secretFields, ...benignFields };
+
+  // Direct checkedSnapshot must reject every raw >= 65-char secret key and accept benign ones.
+  for (const [key, val] of Object.entries(secretFields)) {
+    assert.equal(checkedSnapshot({ [key]: val }).ok, false, `checkedSnapshot must reject raw ${key.slice(-20)}`);
+    assert.equal(payloadStillSecret({ [key]: val }), true, `payloadStillSecret must flag raw ${key.slice(-20)}`);
+  }
+  assert.equal(checkedSnapshot(benignFields).ok, true, "checkedSnapshot must accept >= 65-char benign keys");
+  assert.equal(payloadStillSecret(benignFields), false, "payloadStillSecret must allow >= 65-char benign keys");
+
+  // Multiline JSON, truncated JSON fragments, and embedded JSON preceded by >= 65-char sensitive assignment.
+  const multiline65 = `{\n  "${p65}password":\n    "SYNTHETIC_TEST_PLACEHOLDER_ML_1\nSYNTHETIC_TEST_PLACEHOLDER_ML_2"\n}`;
+  const multiline256 = `{\n  "${p256}secretkey": "SYNTHETIC_TEST_PLACEHOLDER_ML_3\nSYNTHETIC_TEST_PLACEHOLDER_ML_4"\n}`;
+  const trunc65 = `{"${p65}password":"SYNTHETIC_TEST_PLACEHOLDER_TR_1`;
+  const trunc100 = `[null,{"${p100}secretkey":"SYNTHETIC_TEST_PLACEHOLDER_TR_2`;
+  const trunc256 = `{"${p256}clientsecret":"SYNTHETIC_TEST_PLACEHOLDER_TR_3`;
+  const embedded65 = `[2026-12-01 10:00:00] INFO ${p65}password={"plain":"SYNTHETIC_TEST_PLACEHOLDER_EMB_1"}`;
+  const embedded256 = `[2026-12-01 10:00:00] INFO ${p256}secretkey={"plain":"SYNTHETIC_TEST_PLACEHOLDER_EMB_2"}`;
+
+  for (const [label, sample] of [
+    ["multiline65", multiline65],
+    ["multiline256", multiline256],
+    ["trunc65", trunc65],
+    ["trunc100", trunc100],
+    ["trunc256", trunc256],
+    ["assign65", `${p65}password=SYNTHETIC_TEST_PLACEHOLDER_EQ_1 pod=demo-0`],
+    ["assign256", `${p256}secretkey:"SYNTHETIC_TEST_PLACEHOLDER_EQ_2" pod=demo-0`],
+  ]) {
+    assert.equal(checkedSnapshot({ content: sample }).ok, false, `checkedSnapshot raw ${label}`);
+    const out = scrubText(sample);
+    assert.equal(out.includes("SYNTHETIC_TEST_PLACEHOLDER_"), false, `scrubText leaked ${label}`);
+    assert.equal(scrubText(out), out, `scrubText idempotent ${label}`);
+  }
+  for (const [label, sample] of [
+    ["embedded65", embedded65],
+    ["embedded256", embedded256],
+  ]) {
+    assert.equal(checkedSnapshot({ content: sample }).ok, false, `checkedSnapshot raw ${label}`);
+    const structuredOut = scrubStructured(sample);
+    assert.equal(structuredOut.includes("SYNTHETIC_TEST_PLACEHOLDER_"), false, `scrubStructured leaked ${label}`);
+    assert.equal(checkedSnapshot({ content: structuredOut }).ok, true, `checkedSnapshot scrubbed ${label}`);
+  }
+
+  // Both hooks on structured object, JSON string, multiline JSON, truncated JSON, and embedded assignment.
+  const messages = [
+    { role: "assistant", id: "m-long", toolCallId: "call-long", toolCall: { id: "call-long", name: "check_config", arguments: { ...combined } } },
+    { role: "tool", toolCallId: "json-long", content: JSON.stringify(combined) },
+    { role: "tool", toolCallId: "ml-65", content: multiline65 },
+    { role: "tool", toolCallId: "ml-256", content: multiline256 },
+    { role: "tool", toolCallId: "tr-65", content: trunc65 },
+    { role: "tool", toolCallId: "tr-100", content: trunc100 },
+    { role: "tool", toolCallId: "tr-256", content: trunc256 },
+    { role: "tool", toolCallId: "emb-65", content: embedded65 },
+    { role: "tool", toolCallId: "emb-256", content: embedded256 },
+  ];
+  const hooked = bothHooks(messages);
+  for (const [hook, scrubbed] of Object.entries(hooked)) {
+    const serial = JSON.stringify(scrubbed);
+    JSON.parse(serial);
+    assert.equal(serial.includes("SYNTHETIC_TEST_PLACEHOLDER_"), false, `${hook} leaked >= 65-char secret`);
+    const parsedJson = JSON.parse(scrubbed[1].content);
+    for (const key of Object.keys(secretFields)) {
+      assert.equal(scrubbed[0].toolCall.arguments[key], "[redacted]", `${hook} obj ${key.slice(-20)}`);
+      assert.equal(parsedJson[key], "[redacted]", `${hook} json ${key.slice(-20)}`);
+    }
+    for (const [key, value] of Object.entries(benignFields)) {
+      assert.equal(scrubbed[0].toolCall.arguments[key], value, `${hook} benign obj ${key.slice(-20)}`);
+      assert.equal(parsedJson[key], value, `${hook} benign json ${key.slice(-20)}`);
+    }
+    assert.equal(checkedSnapshot(scrubbed).ok, true, `${hook} checkedSnapshot accepts scrubbed`);
+  }
+
+  // 20 KB plain and mixed (: = " \n) long-word latency must remain linear and fast (no backtracking).
+  const longPlain = `${"a".repeat(20_000)} ${"b".repeat(100)}`;
+  const longMixed = `{"ok":1}\nfoo=bar:"baz"\n${"a".repeat(20_000)}:"${"b".repeat(100)}"\n`;
+  scrubText(longPlain);
+  scrubText(longMixed);
+  previewOf(longPlain);
+  previewOf(longMixed);
+  const fastest = (fn, input) => Math.min(...Array.from({ length: 10 }, () => {
+    const from = performance.now();
+    fn(input);
+    return performance.now() - from;
+  }));
+  assert.equal(fastest(scrubText, longPlain) < 50, true, "scrubText 20 KB plain");
+  assert.equal(fastest(scrubText, longMixed) < 50, true, "scrubText 20 KB mixed");
+  assert.equal(fastest(previewOf, longPlain) < 50, true, "previewOf 20 KB plain");
+  assert.equal(fastest(previewOf, longMixed) < 50, true, "previewOf 20 KB mixed");
+});

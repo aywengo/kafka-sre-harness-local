@@ -168,7 +168,7 @@ const NAME_END = `(?:\\\\{0,8}["'])?\\s*[:=]\\s*`;
 const KEY_END = `=\\\\{0,8}["']\\s*:\\s*(?=\\\\{0,8}["'])`;
 const FLAG_NAME = new RegExp(`(?<![\\w-])--?[A-Za-z0-9_.-]{0,64}(?:${flagWords}|${fileFlags})[A-Za-z0-9_.-]{0,64}(?:\\s*=\\s*|\\s+)`, "g");
 const PAIR_NAME = new RegExp(`${SECRET_WORDS}(?:${KEY_END}|${NAME_END})`, "gi");
-const JSON_NAME = new RegExp(`(?<![\\w.-])[\\w.-]{0,64}${SECRET_WORDS}(?:\\\\{0,8}["'])?\\s*[:=]\\s*"`, "gi");
+const JSON_NAME = new RegExp(`${SECRET_WORDS}(?:\\\\{0,8}["'])?\\s*[:=]\\s*"`, "gi");
 const GLUED_WORDS = "password|passwd|passphrase|secret|token|api[_-]?key|apikey|private[_-]?key|access[_-]?key|signing[_-]?key|encryption[_-]?key|connection[_-]?string|sasl[_.-]?jaas[_.-]?config|credentials?|jwt|authorization";
 const GLUED_FIRST = new RegExp(`(?<![\\w-])(?:[\\w.-]{0,32}(?:${GLUED_WORDS}|pwd)|password\\d{1,3})\\s*[:=]\\s*(?:\\[redacted\\]|"[^"\\n]*"|'[^'\\n]*'|[^[\\]\\s"',;]{1,200}),(?![\\s"']|\\[redacted\\])([^\\s"',;)}\\]]{1,200})`, "gid");
 const GLUED_NEXT = new RegExp(`(?<![\\w-])(?:[\\w.-]{0,32}(?:${GLUED_WORDS}|pwd)|password\\d{1,3})\\s*[:=]\\s*(?:"[^"\\n]*"|'[^'\\n]*'|[^[\\]\\s"',;]{1,200}),(?![\\s"']|\\[redacted\\])([^\\s"',;)}\\]]{1,200})`, "gid");
@@ -378,7 +378,9 @@ function markListed(text, mark, first) {
   if (hasAssign && text.includes('"') && text.includes("\n")) {
     for (const name of text.matchAll(JSON_NAME)) {
       let at = name.index - 1;
-      const floor = Math.max(0, name.index - 8);
+      // Walk backward over arbitrary-length key prefixes without a regex quantifier.
+      while (at >= 0 && /[\w.-]/.test(text[at])) at -= 1;
+      const floor = Math.max(0, at - 7);
       while (at >= floor && /[\s"']/.test(text[at])) at -= 1;
       if (at < 0 || (text[at] !== "{" && text[at] !== "," && text[at] !== "[")) continue;
       const open = name.index + name[0].length - 1;
@@ -805,7 +807,17 @@ export function holdsClearCredential(text) {
   return CLEAR_CREDENTIAL.some((pattern) => pattern.test(value));
 }
 
-const NAMED_SECRET_KEY = new RegExp(`^[\\w.-]{0,40}(?:${SECRET_WORDS}|authorization(?:[_.-]?(?:key|value))?)$`, "i");
+const NAMED_SECRET_KEY_TAIL = new RegExp(`(?:${SECRET_WORDS}|authorization(?:[_.-]?(?:key|value))?)$`, "i");
+const KEY_PREFIX_CHARS = /^[\w.-]*$/;
+
+function matchesNamedSecretKey(label) {
+  if (typeof label !== "string" || label === "") return false;
+  const match = NAMED_SECRET_KEY_TAIL.exec(label);
+  if (!match) return false;
+  return KEY_PREFIX_CHARS.test(label.slice(0, match.index));
+}
+
+const NAMED_SECRET_KEY = { test: matchesNamedSecretKey };
 // Everything redactSecrets removes, and the credentials that free text names.
 export function scrubText(text) {
   const raw = String(text ?? "");
@@ -836,7 +848,14 @@ const CREDENTIAL_PAIRS = new Set([
   "apikey", "privatekey", "accesskey", "signingkey", "encryptionkey", "connectionstring",
 ]);
 const CREDENTIAL_TRIPLES = new Set(["sasljaasconfig"]);
-const SENSITIVE_KEY = /^[\w.-]{0,64}(?:password|passwd|passphrase|secret|token|api[_-]?key|apikey|private[_-]?key|access[_-]?key|signing[_-]?key|encryption[_-]?key|connection[_-]?string|sasl[_.-]?jaas[_.-]?config|credentials?|authorization|cookie|bearer|jwt)(?:[_.-]?(?:key|value))?$/i;
+const SENSITIVE_KEY_TAIL = /(?:password|passwd|passphrase|secret|token|api[_-]?key|apikey|private[_-]?key|access[_-]?key|signing[_-]?key|encryption[_-]?key|connection[_-]?string|sasl[_.-]?jaas[_.-]?config|credentials?|authorization|cookie|bearer|jwt)(?:[_.-]?(?:key|value))?$/i;
+
+function matchesSensitiveKeyPattern(text) {
+  if (typeof text !== "string" || text === "") return false;
+  const match = SENSITIVE_KEY_TAIL.exec(text);
+  if (!match) return false;
+  return KEY_PREFIX_CHARS.test(text.slice(0, match.index));
+}
 
 function replaceCanary(text) {
   return String(text).replace(new RegExp(CANARY.source, "g"), "[redacted]");
@@ -856,8 +875,8 @@ function sensitiveKey(key) {
   if (tokens.length === 0) return false;
   const last = tokens[tokens.length - 1];
   if (last === "name" || last === "expiry" || last === "tokens") return false;
-  if (SENSITIVE_KEY.test(key)) return true;
-  if (tokens.some((token) => CREDENTIAL_TOKENS.has(token) || SENSITIVE_KEY.test(token))) return true;
+  if (matchesSensitiveKeyPattern(key)) return true;
+  if (tokens.some((token) => CREDENTIAL_TOKENS.has(token) || matchesSensitiveKeyPattern(token))) return true;
   for (let i = 0; i < tokens.length - 1; i += 1) {
     if (CREDENTIAL_PAIRS.has(`${tokens[i]}${tokens[i + 1]}`)) return true;
   }
@@ -877,9 +896,21 @@ function serializedArgumentFragment(text) {
   return /^\{\s*["']/.test(text) || /^\[\s*[[{"']/.test(text);
 }
 
-// A truncated JSON fragment that already names a credential. The key is what
-// is matched, so a log line that merely contains "token:" is left to scrubText.
-const JSON_CREDENTIAL_KEY = /(?:^|[{,\[]\s*)["']?[\w.-]{0,64}(?:password|passwd|passphrase|secret|token|api[_-]?key|apikey|private[_-]?key|access[_-]?key|signing[_-]?key|encryption[_-]?key|connection[_-]?string|sasl[_.-]?jaas[_.-]?config|credentials?|authorization|cookie|bearer|jwt)(?:[_.-]?(?:key|value))?["']?\s*:/i;
+// A truncated JSON fragment that already names a credential. Matches the
+// sensitive suffix and walks backward over arbitrary-length prefix characters
+// so >= 65-char prefixes are caught without a backtracking leading quantifier.
+const JSON_CREDENTIAL_KEY_TAIL = /(?:password|passwd|passphrase|secret|token|api[_-]?key|apikey|private[_-]?key|access[_-]?key|signing[_-]?key|encryption[_-]?key|connection[_-]?string|sasl[_.-]?jaas[_.-]?config|credentials?|authorization|cookie|bearer|jwt)(?:[_.-]?(?:key|value))?["']?\s*:/gi;
+
+function hasJsonCredentialKey(text) {
+  for (const match of text.matchAll(JSON_CREDENTIAL_KEY_TAIL)) {
+    let at = match.index - 1;
+    while (at >= 0 && /[\w.-]/.test(text[at])) at -= 1;
+    if (at >= 0 && (text[at] === '"' || text[at] === "'")) at -= 1;
+    while (at >= 0 && /\s/.test(text[at])) at -= 1;
+    if (at < 0 || text[at] === "{" || text[at] === "," || text[at] === "[") return true;
+  }
+  return false;
+}
 
 const MAX_INSPECT_STRING = 4096;
 const MAX_INSPECT_TOKENS = 256;
@@ -1208,7 +1239,7 @@ function incompleteSecretJson(text, depth = 0) {
     return false;
   }
   const keys = inspectQuotedKeys(trimmed, depth);
-  if (keys.sensitive || JSON_CREDENTIAL_KEY.test(trimmed)) return true;
+  if (keys.sensitive || hasJsonCredentialKey(trimmed)) return true;
   return keys.any && secretText(trimmed);
 }
 
@@ -1314,9 +1345,18 @@ function isWithheldJsonFragment(text) {
 
 function precededBySensitiveAssignment(text, start) {
   if (start <= 0) return false;
-  const before = text.slice(Math.max(0, start - 96), start);
-  const match = /(?:^|[\s,(;|])([\w.-]{1,64})["']?\s*[:=]\s*$/.exec(before);
-  return Boolean(match && sensitiveKey(match[1]));
+  let i = start - 1;
+  while (i >= 0 && /\s/.test(text[i])) i -= 1;
+  if (i < 0 || (text[i] !== ":" && text[i] !== "=")) return false;
+  i -= 1;
+  while (i >= 0 && /\s/.test(text[i])) i -= 1;
+  if (i >= 0 && (text[i] === '"' || text[i] === "'")) i -= 1;
+  const end = i + 1;
+  while (i >= 0 && /[\w.-]/.test(text[i])) i -= 1;
+  const keyStart = i + 1;
+  if (keyStart >= end) return false;
+  if (i >= 0 && !/[\s,(;|"']/.test(text[i])) return false;
+  return sensitiveKey(text.slice(keyStart, end));
 }
 
 function buildEmbeddedSkeleton(text, segments) {
@@ -1590,47 +1630,165 @@ function hasUnredactedString(text, depth) {
   return secretText(text);
 }
 
-function hasUnredactedValue(root, depth) {
-  if (typeof root === "string") return hasUnredactedString(root, depth);
+function hasUnredactedValue(root, jsonDepth = 0) {
+  if (typeof root === "string") return hasUnredactedString(root, jsonDepth);
   if (!root || typeof root !== "object") return false;
-  const stack = [root];
+  const active = new WeakSet();
   let visited = 0;
-  while (stack.length > 0) {
-    const node = stack.pop();
+
+  function enter(value, depth) {
+    if (typeof value === "string") return { done: true, secret: hasUnredactedString(value, jsonDepth) };
+    if (!value || typeof value !== "object") return { done: true, secret: false };
+    if (depth > SCRUB_DEPTH_CAP || active.has(value) || visited >= MAX_WALK_NODES) {
+      return { done: true, secret: true };
+    }
     visited += 1;
-    if (visited > MAX_WALK_NODES) return true;
-    if (Array.isArray(node)) {
-      for (let i = 0; i < node.length; i += 1) {
-        const item = node[i];
-        if (typeof item === "string") {
-          if (hasUnredactedString(item, depth)) return true;
-        } else if (item && typeof item === "object") {
-          stack.push(item);
-        }
+    active.add(value);
+    if (Array.isArray(value)) {
+      return { done: false, frame: { kind: "array", source: value, index: 0, depth } };
+    }
+    return {
+      done: false,
+      frame: {
+        kind: "object",
+        source: value,
+        entries: Object.entries(value),
+        sensitiveVal: objectHoldsSensitiveName(value),
+        index: 0,
+        depth,
+      },
+    };
+  }
+
+  const first = enter(root, 0);
+  if (first.done) return first.secret;
+  const stack = [first.frame];
+
+  while (stack.length > 0) {
+    const frame = stack[stack.length - 1];
+    if (frame.kind === "array") {
+      if (frame.index >= frame.source.length) {
+        active.delete(frame.source);
+        stack.pop();
+        continue;
+      }
+      const item = frame.source[frame.index];
+      frame.index += 1;
+      const step = enter(item, frame.depth + 1);
+      if (step.done) {
+        if (step.secret) return true;
+      } else {
+        stack.push(step.frame);
       }
     } else {
-      const sensitiveVal = objectHoldsSensitiveName(node);
-      for (const [key, item] of Object.entries(node)) {
-        if (secretText(key)) return true;
-        if (sensitiveKey(key) || (sensitiveVal && isPairValueKey(key))) {
-          if (item !== "[redacted]") return true;
-          continue;
-        }
-        if (typeof item === "string") {
-          if (hasUnredactedString(item, depth)) return true;
-        } else if (item && typeof item === "object") {
-          stack.push(item);
-        }
+      if (frame.index >= frame.entries.length) {
+        active.delete(frame.source);
+        stack.pop();
+        continue;
+      }
+      const [key, item] = frame.entries[frame.index];
+      frame.index += 1;
+      if (secretText(key)) return true;
+      if (sensitiveKey(key) || (frame.sensitiveVal && isPairValueKey(key))) {
+        if (item !== "[redacted]") return true;
+        continue;
+      }
+      const step = enter(item, frame.depth + 1);
+      if (step.done) {
+        if (step.secret) return true;
+      } else {
+        stack.push(step.frame);
       }
     }
   }
   return false;
 }
 
+// Fast iterative pre-check before JSON.stringify so raw deep/cyclic graphs or
+// exponential diamond DAGs fail closed without blowing V8's stack or hanging,
+// while leaving objects with toJSON or accessor getters untouched so
+// JSON.stringify invokes them at most once.
+function hasOwnOrProtoToJson(node) {
+  let proto = node;
+  for (let hops = 0; proto && hops < 16; hops += 1) {
+    const desc = Object.getOwnPropertyDescriptor(proto, "toJSON");
+    if (desc) return typeof desc.value === "function" || typeof desc.get === "function";
+    proto = Object.getPrototypeOf(proto);
+  }
+  return false;
+}
+
+function exceedsSnapshotBounds(root) {
+  if (!root || typeof root !== "object") return false;
+  try {
+    const active = new WeakSet();
+    let visited = 0;
+
+    function enter(value, depth) {
+      if (!value || typeof value !== "object") return { done: true, bad: false };
+      if (depth > SCRUB_DEPTH_CAP || active.has(value) || visited >= MAX_WALK_NODES) {
+        return { done: true, bad: true };
+      }
+      if (hasOwnOrProtoToJson(value)) return { done: true, bad: false };
+      visited += 1;
+      active.add(value);
+      if (Array.isArray(value)) {
+        return { done: false, frame: { kind: "array", source: value, index: 0, depth } };
+      }
+      return { done: false, frame: { kind: "object", source: value, keys: Object.keys(value), index: 0, depth } };
+    }
+
+    const first = enter(root, 0);
+    if (first.done) return first.bad;
+    const stack = [first.frame];
+
+    while (stack.length > 0) {
+      const frame = stack[stack.length - 1];
+      if (frame.kind === "array") {
+        if (frame.index >= frame.source.length) {
+          active.delete(frame.source);
+          stack.pop();
+          continue;
+        }
+        const idx = frame.index;
+        frame.index += 1;
+        const desc = Object.getOwnPropertyDescriptor(frame.source, idx);
+        if (!desc || desc.get) continue;
+        const step = enter(desc.value, frame.depth + 1);
+        if (step.done) {
+          if (step.bad) return true;
+        } else {
+          stack.push(step.frame);
+        }
+      } else {
+        if (frame.index >= frame.keys.length) {
+          active.delete(frame.source);
+          stack.pop();
+          continue;
+        }
+        const key = frame.keys[frame.index];
+        frame.index += 1;
+        const desc = Object.getOwnPropertyDescriptor(frame.source, key);
+        if (!desc || !desc.enumerable || desc.get) continue;
+        const step = enter(desc.value, frame.depth + 1);
+        if (step.done) {
+          if (step.bad) return true;
+        } else {
+          stack.push(step.frame);
+        }
+      }
+    }
+    return false;
+  } catch {
+    return true;
+  }
+}
+
 // Serialize once, verify the serialized plain-data representation holds no
 // canary, PEM header, or unredacted sensitive field, and return that checked
 // plain-data snapshot (with no live toJSON methods or getters).
 export function checkedSnapshot(value) {
+  if (exceedsSnapshotBounds(value)) return { ok: false, value: null };
   let serial;
   try {
     serial = JSON.stringify(value);

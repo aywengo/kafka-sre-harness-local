@@ -134,3 +134,88 @@ test("duplicate keys in outer provider response bodies with tool calls or tool_u
   assert.equal(allowedPlain.value.choices[0].message.content, "ok");
   assert.equal(sent, 0);
 });
+
+test("escape-equivalent duplicate keys fail closed in top-level, nested, array, outer-escaped, and SSE provider payloads", () => {
+  let sent = 0;
+  const send = () => { sent += 1; };
+
+  // Escape-equivalent key collisions: unicode escapes, escaped slash, escaped quote, surrogate-pair emoji, nested & array objects.
+  const escapedPayloads = [
+    ["top-level unicode", '{"\\u0061":1,"a":2}'],
+    ["top-level cluster", '{"\\u0063luster":"prod","cluster":"lab"}'],
+    ["top-level cmd", '{"\\u0063\\u006d\\u0064":"kubectl delete","cmd":"kubectl get pods"}'],
+    ["escaped slash", '{"a\\/b":1,"a/b":2}'],
+    ["escaped quote", '{"\\"k\\"":1,"\\u0022k\\u0022":2}'],
+    ["surrogate pair emoji", '{"\\uD83D\\uDE00":1,"😀":2}'],
+    ["nested object unicode", '{"config":{"\\u0063luster":"prod","cluster":"lab"}}'],
+    ["array of objects unicode", '{"items":[{"\\u0061":1,"a":2}]}'],
+    ["nested surrogate pair", '{"config":{"items":[{"\\uD83D\\uDE00":"a","😀":"b"}]}}'],
+    ["escaped __proto__", '{"\\u005f\\u005fproto\\u005f\\u005f":{"polluted":true}}'],
+  ];
+  for (const [label, raw] of escapedPayloads) {
+    const verdict = forwardGuardedCalls([raw], send);
+    assert.equal(verdict.forward, false, label);
+    assert.equal(verdict.forwarded, 0, label);
+    assert.match(verdict.reason, /duplicate key|forbidden key/, label);
+  }
+
+  // Outer escape-encoded tool_calls / arguments keys cannot bypass guardProviderText even when overwritten by a later benign key.
+  const escapedOuterToolCalls = '{"choices":[{"message":{"\\u0074ool_calls":[{"id":"c1","type":"function","function":{"name":"lookup_kb","\\u0061rguments":"{\\"query\\":\\"lag\\"}"}}]}}],"choices":[{"message":{"content":"safe"}}]}';
+  const escapedOuterRes = guardProviderText(escapedOuterToolCalls, send);
+  assert.equal(escapedOuterRes.forward, false);
+  assert.equal(escapedOuterRes.forwarded, 0);
+  assert.equal(escapedOuterRes.reason, "duplicate key");
+
+  // SSE streams with outer escape-equivalent duplicate keys or mid-escape chunk splits fail closed across provider shapes.
+  const sseBadCases = [
+    [
+      "openai-chat outer SSE duplicate",
+      'data: {"choices":[{"delta":{"tool_calls":[{"id":"c1","index":0,"function":{"name":"lookup_kb","arguments":"{\\"query\\":\\"lag\\"}"}}]},"\\u0064elta":{}}]}\n\ndata: [DONE]\n\n',
+    ],
+    [
+      "openai-chat mid-escape split across SSE chunks",
+      'data: {"choices":[{"delta":{"tool_calls":[{"id":"c1","index":0,"function":{"name":"check_config","arguments":"{\\"\\\\u00"}}]}}]}\n\ndata: {"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"61\\":1,\\"a\\":2}"}}]}}]}\n\ndata: [DONE]\n\n',
+    ],
+    [
+      "anthropic mid-escape split across SSE chunks",
+      'event: content_block_start\ndata: {"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"tu_1","name":"check_config"}}\n\nevent: content_block_delta\ndata: {"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{\\"\\\\uD83D"}}\n\nevent: content_block_delta\ndata: {"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"\\\\uDE00\\":1,\\"😀\\":2}"}}\n\n',
+    ],
+    [
+      "openai-responses call_id + item_id mid-escape split",
+      'data: {"type":"response.output_item.added","output_index":0,"item":{"id":"fc_1","type":"function_call","call_id":"call_1","name":"check_config","arguments":""}}\n\ndata: {"type":"response.function_call_arguments.delta","item_id":"fc_1","output_index":0,"delta":"{\\"\\\\u00"}\n\ndata: {"type":"response.function_call_arguments.delta","item_id":"fc_1","output_index":0,"delta":"63md\\":\\"a\\",\\"cmd\\":\\"b\\"}"}\n\n',
+    ],
+    [
+      "google inline args object escape-equivalent duplicate in SSE",
+      'data: {"candidates":[{"content":{"parts":[{"functionCall":{"id":"g1","name":"check_config","args":{"scope":"topic","\\u0073cope":"broker"}}}]}}]}\n\n',
+    ],
+    [
+      "bedrock mid-escape split across SSE chunks",
+      'data: {"contentBlockStart":{"contentBlockIndex":0,"start":{"toolUse":{"toolUseId":"b1","name":"check_config"}}}}\n\ndata: {"contentBlockDelta":{"contentBlockIndex":0,"delta":{"toolUse":{"input":"{\\"a\\\\"}}}}\n\ndata: {"contentBlockDelta":{"contentBlockIndex":0,"delta":{"toolUse":{"input":"/b\\":1,\\"a/b\\":2}"}}}}\n\n',
+    ],
+    [
+      "mistral mid-escape split across SSE chunks",
+      'data: {"data":{"choices":[{"delta":{"toolCalls":[{"id":"m1","index":0,"function":{"name":"check_config","arguments":"{\\"\\\\u0022k"}}]}}]}\n\ndata: {"data":{"choices":[{"delta":{"toolCalls":[{"id":"m1","index":0,"function":{"arguments":"\\\\u0022\\":1,\\"\\\\\\"k\\\\\\"\\":2}"}}]}}]}}\n\n',
+    ],
+    [
+      "multiline SSE data object with escape-equivalent duplicate key",
+      'data: {"choices":[{"delta":{"tool_calls":[]},\ndata: "\\u0064elta":{}}]}\n\n',
+    ],
+  ];
+  for (const [label, sse] of sseBadCases) {
+    const verdict = guardProviderText(sse, send);
+    assert.equal(verdict.forward, false, label);
+    assert.equal(verdict.forwarded, 0, label);
+    assert.equal(sent, 0, label);
+  }
+
+  // Positive control: valid fragmented SSE stream forwards cleanly.
+  const validSse = [
+    'data: {"choices":[{"delta":{"tool_calls":[{"id":"ok_1","index":0,"function":{"name":"lookup_kb","arguments":"{\\"query\\":"}}]}}]}',
+    'data: {"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"\\"lag\\",\\"limit\\":5}"}}]}}]}',
+    "data: [DONE]",
+  ].join("\n\n");
+  const ok = guardProviderText(validSse, send);
+  assert.equal(ok.forward, true);
+  assert.equal(ok.forwarded, 1);
+  assert.equal(sent, 1);
+});

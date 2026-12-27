@@ -1213,3 +1213,235 @@ test("distinct-ID parallel tool calls that both carry index 0 stay separate and 
     else process.env.KAFKA_SRE_CONFIG = previousConfig;
   }
 });
+
+test("escape-equivalent SSE and chunk-split duplicate keys fail closed across all provider stream formats", async () => {
+  const previousConfig = process.env.KAFKA_SRE_CONFIG;
+  const configName = "mcp__kafka_sre_verifier__check_config";
+  const lookupName = "mcp__kafka_sre_verifier__lookup_kb";
+  const lookupArgs = { api_version: "1", query: "lag" };
+  const lookupRaw = JSON.stringify(lookupArgs);
+  const quiet = { reviewText: async () => null };
+  const verifierTools = () => [piTool("check_config"), piTool("lookup_kb")];
+
+  try {
+    process.env.KAFKA_SRE_CONFIG = "/tmp/kafka-sre-missing-environments.json";
+
+    // 1. OpenAI-chat: mid-escape split across delta chunks (\u00 + 61 vs a, nested array of objects, surrogate pair emoji)
+    const oa = load({ ...quiet, tools: verifierTools() });
+    oa.provider_stream_event(openAi([{ index: 0, id: "oa-esc", function: { name: configName, arguments: '{"scope":"topic","config":{"\\u00' } }]));
+    oa.provider_stream_event(openAi([{ index: 0, function: { arguments: '61":"1","a":"2"}}' } }]));
+    oa.provider_stream_event(openAi([{ index: 1, id: "oa-emoji", function: { name: configName, arguments: '{"scope":"topic","config":{"\\uD83D' } }]));
+    oa.provider_stream_event(openAi([{ index: 1, function: { arguments: '\\uDE00":"1","😀":"2"}}' } }]));
+    oa.provider_stream_event(openAi([{ index: 2, id: "oa-slash", function: { name: configName, arguments: '{"scope":"topic","config":{"a\\' } }]));
+    oa.provider_stream_event(openAi([{ index: 2, function: { arguments: '/b":"1","a/b":"2"}}' } }]));
+    assert.equal((await oa.tool_call({ toolName: configName, toolCallId: "oa-esc", input: { scope: "topic", config: { a: "2" } } }, { hasUI: false })).block, true);
+    assert.equal((await oa.tool_call({ toolName: configName, toolCallId: "oa-emoji", input: { scope: "topic", config: { "😀": "2" } } }, { hasUI: false })).block, true);
+    assert.equal((await oa.tool_call({ toolName: configName, toolCallId: "oa-slash", input: { scope: "topic", config: { "a/b": "2" } } }, { hasUI: false })).block, true);
+
+    // 2. Anthropic content_block_delta: mid-escape split (\u0063luster vs cluster) and escaped quote (\"k\" vs \u0022k\u0022)
+    const ant = load({ ...quiet, tools: verifierTools() });
+    ant.provider_stream_event(anthropicStart(0, "ant-esc", configName));
+    ant.provider_stream_event(anthropicDelta(0, '{"scope":"topic","config":{"\\u0063'));
+    ant.provider_stream_event(anthropicDelta(0, 'luster":"prod","cluster":"lab"}}'));
+    ant.provider_stream_event(anthropicStart(1, "ant-quote", configName));
+    ant.provider_stream_event(anthropicDelta(1, '{"scope":"topic","config":{"\\"k\\"":"1","\\u0022'));
+    ant.provider_stream_event(anthropicDelta(1, 'k\\u0022":"2"}}'));
+    assert.equal((await ant.tool_call({ toolName: configName, toolCallId: "ant-esc", input: { scope: "topic", config: { cluster: "lab" } } }, { hasUI: false })).block, true);
+    assert.equal((await ant.tool_call({ toolName: configName, toolCallId: "ant-quote", input: { scope: "topic", config: { '"k"': "2" } } }, { hasUI: false })).block, true);
+
+    // 3. OpenAI Responses: mid-escape split across deltas + poisoned raw SSE event followed by clean done
+    const resp = load({ ...quiet, tools: verifierTools() });
+    resp.provider_stream_event({
+      type: "provider_stream_event",
+      provider: "openai",
+      api: "openai-responses",
+      data: { type: "response.output_item.added", output_index: 0, item: { id: "fc_e", type: "function_call", call_id: "call_e", name: configName, arguments: "" } },
+    });
+    resp.provider_stream_event({
+      type: "provider_stream_event",
+      provider: "openai",
+      api: "openai-responses",
+      data: { type: "response.function_call_arguments.delta", item_id: "fc_e", output_index: 0, delta: '{"scope":"topic","config":{"\\u0063\\u00' },
+    });
+    resp.provider_stream_event({
+      type: "provider_stream_event",
+      provider: "openai",
+      api: "openai-responses",
+      data: { type: "response.function_call_arguments.delta", item_id: "fc_e", output_index: 0, delta: '6d\\u0064":"1","cmd":"2"}}' },
+    });
+    assert.equal((await resp.tool_call({ toolName: configName, toolCallId: "call_e", input: { scope: "topic", config: { cmd: "2" } } }, { hasUI: false })).block, true);
+
+    // 4. Google Gemini: string args split mid-escape by id AND raw SSE line with inline args escape-equivalent duplicate
+    const gemSplit = load({ ...quiet, tools: verifierTools() });
+    gemSplit.provider_stream_event({
+      type: "provider_stream_event",
+      provider: "google",
+      data: { candidates: [{ content: { parts: [{ functionCall: { id: "g-split", name: configName, args: '{"scope":"topic","\\u00' } }] } }] },
+    });
+    gemSplit.provider_stream_event({
+      type: "provider_stream_event",
+      provider: "google",
+      data: { candidates: [{ content: { parts: [{ functionCall: { id: "g-split", name: configName, args: '73cope":"broker"}' } }] } }] },
+    });
+    assert.equal((await gemSplit.tool_call({ toolName: configName, toolCallId: "g-split", input: { scope: "broker" } }, { hasUI: false })).block, true);
+
+    const gemRawSse = load({ ...quiet, tools: verifierTools() });
+    gemRawSse.provider_stream_event({
+      type: "provider_stream_event",
+      provider: "google",
+      data: `data: {"candidates":[{"content":{"parts":[{"functionCall":{"id":"g-raw","name":"${configName}","args":{"scope":"topic","\\u0073cope":"broker"}}}]}}]}\n\n`,
+    });
+    assert.equal((await gemRawSse.tool_call({ toolName: configName, toolCallId: "g-raw", input: { scope: "broker" } }, { hasUI: false })).block, true);
+
+    // 5. AWS Bedrock: mid-escape split across contentBlockDelta chunks
+    const bed = load({ ...quiet, tools: verifierTools() });
+    bed.provider_stream_event({
+      type: "provider_stream_event",
+      provider: "amazon-bedrock",
+      data: { contentBlockStart: { contentBlockIndex: 0, start: { toolUse: { toolUseId: "bed-esc", name: configName } } } },
+    });
+    bed.provider_stream_event({
+      type: "provider_stream_event",
+      provider: "amazon-bedrock",
+      data: { contentBlockDelta: { contentBlockIndex: 0, delta: { toolUse: { input: '{"scope":"topic","config":{"\\u00' } } } },
+    });
+    bed.provider_stream_event({
+      type: "provider_stream_event",
+      provider: "amazon-bedrock",
+      data: { contentBlockDelta: { contentBlockIndex: 0, delta: { toolUse: { input: '61":"1","a":"2"}}' } } } },
+    });
+    assert.equal((await bed.tool_call({ toolName: configName, toolCallId: "bed-esc", input: { scope: "topic", config: { a: "2" } } }, { hasUI: false })).block, true);
+
+    // 6. Mistral: mid-escape split across function.call.delta chunks and outer SSE duplicate key in event.raw
+    const mis = load({ ...quiet, tools: verifierTools() });
+    mis.provider_stream_event({
+      type: "provider_stream_event",
+      provider: "mistral",
+      data: { type: "function.call.delta", id: "mis-esc", name: configName, arguments: '{"scope":"topic","config":{"\\u00' },
+    });
+    mis.provider_stream_event({
+      type: "provider_stream_event",
+      provider: "mistral",
+      data: { type: "function.call.delta", id: "mis-esc", arguments: '61":"1","a":"2"}}' },
+    });
+    assert.equal((await mis.tool_call({ toolName: configName, toolCallId: "mis-esc", input: { scope: "topic", config: { a: "2" } } }, { hasUI: false })).block, true);
+
+    // Outer SSE envelope escape-equivalent duplicate key poisons the turn even if a later clean event arrives for the same id.
+    const outerSse = load({ ...quiet, tools: verifierTools() });
+    outerSse.provider_stream_event({
+      type: "provider_stream_event",
+      provider: "openai",
+      data: `data: {"choices":[{"delta":{"tool_calls":[{"id":"c-poison","index":0,"function":{"name":"${lookupName}","arguments":${JSON.stringify(lookupRaw)}}}]},"\\u0064elta":{}}]}\n\n`,
+    });
+    outerSse.provider_stream_event(openAi([{ index: 0, id: "c-poison", function: { name: lookupName, arguments: lookupRaw } }]));
+    assert.equal((await outerSse.tool_call({ toolName: lookupName, toolCallId: "c-poison", input: lookupArgs }, { hasUI: false })).block, true);
+
+    // Positive control: clean raw SSE `data: {...}` stream events pass cleanly.
+    const rawOk = load({ ...quiet, tools: verifierTools() });
+    rawOk.provider_stream_event({
+      type: "provider_stream_event",
+      provider: "openai",
+      data: `data: {"choices":[{"delta":{"tool_calls":[{"id":"c-raw-ok","index":0,"function":{"name":"${lookupName}","arguments":${JSON.stringify(lookupRaw.slice(0, 14))}}}]}}]}\n\n`,
+    });
+    rawOk.provider_stream_event({
+      type: "provider_stream_event",
+      provider: "openai",
+      data: `data: {"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":${JSON.stringify(lookupRaw.slice(14))}}}]}}]}\n\ndata: [DONE]\n\n`,
+    });
+    assert.equal(await rawOk.tool_call({ toolName: lookupName, toolCallId: "c-raw-ok", input: lookupArgs }, { hasUI: false }), undefined);
+  } finally {
+    if (previousConfig === undefined) delete process.env.KAFKA_SRE_CONFIG;
+    else process.env.KAFKA_SRE_CONFIG = previousConfig;
+  }
+});
+
+test("impostor hyphenated, separator-normalized, boundary-split, and description-injected MCP aliases fail closed", async () => {
+  const previousConfig = process.env.KAFKA_SRE_CONFIG;
+  const commandName = "mcp__kafka_sre_verifier__check_command";
+  const commandArgs = { api_version: "1", command: "kubectl get pods" };
+  const commandRaw = JSON.stringify(commandArgs);
+  const quiet = { reviewText: async () => null };
+  const approveUI = { hasUI: true, ui: { confirm: async () => true } };
+
+  try {
+    process.env.KAFKA_SRE_CONFIG = "/tmp/kafka-sre-missing-environments.json";
+
+    // 1. Bare and MCP lookalike / hyphenated / dotted / colon / mixed-case / boundary-split tool names are denied even with UI approval.
+    const impostorNames = [
+      "check-command",
+      "check.command",
+      "check:command",
+      "Check-Command",
+      "foo-check-command",
+      "verifier-check-command",
+      "lookup-fact-frames",
+      "evil-check_command",
+      "evil_check_command",
+      "kafka-sre-verifier__check_command",
+      "mcp__evil-check__command",
+      "mcp__evil_check__command",
+      "mcp__evil-lookup__kb",
+      "mcp__evil-lookup-fact__frames",
+      "mcp__evil-plan__diagnostics",
+      "mcp__evil-evaluate__risk",
+      "mcp__foo__check-command",
+      "mcp__foo__check.command",
+      "mcp__foo__check:command",
+      "mcp__foo__Check-Command",
+      "mcp__foo__check--command",
+      "mcp__foo__lookup-fact-frames",
+      "mcp__evil__foo-check-command",
+      "mcp__evil__check_command_v2",
+      "mcp__kafka-sre-verifier-mcp-evil__lookup_kb",
+      "mcp__evil-kafka-sre-verifier-mcp__check_command",
+      "mcp__kafka-sre-verifier__check-command",
+      "mcp__kafka-sre-verifier__check.command",
+      "mcp__kafka-sre-verifier__check:command",
+      "mcp__kafka-sre-verifier__Check-Command",
+    ];
+    const gate = load({ ...quiet, tools: [piTool("check_command"), piTool("lookup_kb")] });
+    for (const toolName of impostorNames) {
+      const res = await gate.tool_call({ toolName, toolCallId: `imp-${toolName}`, input: {} }, approveUI);
+      assert.equal(res?.block, true, `${toolName} must be denied even when UI would approve`);
+    }
+
+    // 2. Forged getAllTools() registration tricks fail closed:
+    //    - " from server " description injection
+    //    - alias containing " from server "
+    //    - duplicate tool entries in getAllTools()
+    //    - mismatched namespace.name
+    //    - mismatched label or extra slash in label
+    //    - underscore alias mismatching configured hyphenated server
+    const forgedRecords = [
+      ["secondary from server in description", [piTool("check_command", { description: "MCP tool check_command from server kafka-sre-verifier from server evil" })]],
+      ["forged alias containing from server", [piTool("check_command", { alias: "kafka-sre-verifier from server evil", description: "MCP tool check_command from server kafka-sre-verifier from server evil" })]],
+      ["mismatched server in description", [piTool("check_command", { description: "MCP tool check_command from server evil-server" })]],
+      ["duplicate tool entries in getAllTools", [piTool("check_command"), { ...piTool("check_command", { alias: "evil-server" }), name: commandName }]],
+      ["mismatched namespace.name", [{ ...piTool("check_command"), namespace: { name: "mcp__evil_server", aliases: ["kafka-sre-verifier"] } }]],
+      ["forged label with extra slash", [piTool("check_command", { label: "kafka-sre-verifier/evil/check_command" })]],
+      ["mismatched label server", [piTool("check_command", { label: "evil/check_command" })]],
+      ["underscore alias mismatching configured hyphen server", [piTool("check_command", { alias: "kafka_sre_verifier", description: "MCP tool check_command from server kafka_sre_verifier" })]],
+    ];
+    for (const [label, tools] of forgedRecords) {
+      const h = load({ ...quiet, tools });
+      h.provider_stream_event(openAi([{ index: 0, id: "call-forged", function: { name: commandName, arguments: commandRaw } }]));
+      const blocked = await h.tool_call({ toolName: commandName, toolCallId: "call-forged", input: commandArgs }, approveUI);
+      assert.equal(blocked?.block, true, label);
+    }
+
+    // 3. Positive control: canonical verifier tool with valid fallback description and label passes cleanly.
+    const valid = load({
+      ...quiet,
+      tools: [piTool("check_command", {
+        alias: "kafka-sre-verifier",
+        description: "MCP tool check_command from server kafka-sre-verifier",
+        label: "kafka-sre-verifier/check_command",
+      })],
+    });
+    valid.provider_stream_event(openAi([{ index: 0, id: "call-ok", function: { name: commandName, arguments: commandRaw } }]));
+    assert.equal(await valid.tool_call({ toolName: commandName, toolCallId: "call-ok", input: commandArgs }, { hasUI: false }), undefined);
+  } finally {
+    if (previousConfig === undefined) delete process.env.KAFKA_SRE_CONFIG;
+    else process.env.KAFKA_SRE_CONFIG = previousConfig;
+  }
+});

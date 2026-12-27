@@ -237,22 +237,64 @@ export function canonicalMcpServer(value) {
   return typeof value === "string" && VERIFIER_SERVER_LITERALS.has(value) ? CANONICAL_VERIFIER_SERVER : "";
 }
 
+// Any server name shaped like the verifier (canonical or impostor), across
+// hyphens, underscores, dots, colons, extra words, or alphanumeric collapse.
+export function isVerifierShapedServer(name) {
+  if (typeof name !== "string" || !name) return false;
+  if (VERIFIER_SERVER_LITERALS.has(name)) return true;
+  if (/kafka.*sre.*verifier/i.test(name)) return true;
+  return name.replace(/[^a-z0-9]/gi, "").toLowerCase().includes("kafkasreverifier");
+}
+
 // Broader than a single separator shape. The two canonical literals are not
-// impostors. Mixed case, an extra word, and a second hyphen are.
+// impostors. Mixed case, an extra word, collapsed separators, and a second hyphen are.
 function impostorVerifierServer(server) {
   if (typeof server !== "string" || !server) return false;
   if (VERIFIER_SERVER_LITERALS.has(server)) return false;
-  return /kafka.*sre.*verifier/i.test(server);
+  return isVerifierShapedServer(server);
 }
 
-function reservedVerifierLeaf(leaf) {
+function normalizeIdentifier(text) {
+  return String(text).replace(/[^A-Za-z0-9]+/g, "_").replace(/^_+|_+$/g, "").toLowerCase();
+}
+
+export function reservedVerifierLeaf(leaf) {
   if (typeof leaf !== "string" || !leaf) return false;
   if (VERIFIER_LEAVES.has(leaf)) return true;
   const folded = leaf.toLowerCase();
   if (VERIFIER_LEAVES.has(folded)) return true;
   // Pi turns every character outside [A-Za-z0-9_] into "_", so check-command
   // is the same leaf as check_command before the gate sees the tool name.
-  return VERIFIER_LEAVES.has(leaf.replace(/[^A-Za-z0-9_]/g, "_").toLowerCase());
+  if (VERIFIER_LEAVES.has(leaf.replace(/[^A-Za-z0-9_]/g, "_").toLowerCase())) return true;
+  const collapsed = normalizeIdentifier(leaf);
+  if (!collapsed) return false;
+  if (VERIFIER_LEAVES.has(collapsed)) return true;
+  for (const reserved of VERIFIER_LEAVES) {
+    if (collapsed.endsWith(`_${reserved}`) || collapsed.startsWith(`${reserved}_`)) return true;
+  }
+  return false;
+}
+
+// Detects boundary-split impostors like mcp__evil-check__command where the
+// server suffix and leaf combine across separators into a reserved verifier leaf.
+function boundarySplitVerifierLeaf(server, leaf) {
+  if (typeof server !== "string" || !server || typeof leaf !== "string" || !leaf) return false;
+  const normServer = normalizeIdentifier(server);
+  const normLeaf = normalizeIdentifier(leaf);
+  if (!normServer || !normLeaf) return false;
+  const combined = `${normServer}_${normLeaf}`;
+  for (const reserved of VERIFIER_LEAVES) {
+    if (combined === reserved || combined.endsWith(`_${reserved}`)) return true;
+  }
+  return false;
+}
+
+// True when any tool name (MCP or bare) impersonates the verifier server or a
+// verifier leaf across hyphen, dot, colon, or case normalization.
+export function isVerifierLookalikeToolName(toolName) {
+  if (typeof toolName !== "string" || !toolName) return false;
+  if (toolName.startsWith("mcp__")) return verifierRelatedName(toolName);
+  return isVerifierShapedServer(toolName) || reservedVerifierLeaf(toolName);
 }
 
 // mcp__<server>__<leaf>. One separator. The server may hold single underscores.
@@ -1630,6 +1672,7 @@ function verifierRelatedName(toolName) {
   const anchored = anchoredMcp(toolName);
   if (anchored?.canonical) return true;
   if (anchored && impostorVerifierServer(anchored.server)) return true;
+  if (anchored && boundarySplitVerifierLeaf(anchored.server, anchored.leaf)) return true;
   const leaf = anchored ? anchored.leaf : toolName.split("__").slice(2).join("__");
   return reservedVerifierLeaf(leaf);
 }
@@ -1973,10 +2016,10 @@ export function classifyTool(toolName, toolArguments) {
   // A second "__" is not a read, including check_action__x. An empty leaf
   // (mcp__brokers__) already returned above.
   if (leaf.includes("__")) return deny(`MCP tool ${leaf} is not on the read-only list.`, "destructive");
-  // Impostors, unknown verifier leaves, and a reserved leaf on any other
-  // server are deny. They must not fall through to the generic check_ prefix,
-  // and allow-all must not turn them into an ask.
-  if (anchored && impostorVerifierServer(anchored.server)) {
+  // Impostors, unknown verifier leaves, boundary-split aliases, and a reserved
+  // leaf on any other server are deny. They must not fall through to the
+  // generic check_ prefix, and allow-all must not turn them into an ask.
+  if (anchored && (impostorVerifierServer(anchored.server) || boundarySplitVerifierLeaf(anchored.server, anchored.leaf))) {
     return deny(`MCP tool ${leaf} is not on the read-only list.`, "destructive");
   }
   if (onVerifier || reservedVerifierLeaf(exactLeaf) || reservedVerifierLeaf(leaf)) {
