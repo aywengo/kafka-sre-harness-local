@@ -6,6 +6,7 @@ import "./briefs.test.mjs";
 import "./agentevals.test.mjs";
 import "./audit.test.mjs";
 import "./auto-brief.test.mjs";
+import "./broker-mcp.test.mjs";
 import "./bundle.test.mjs";
 import "./channels.test.mjs";
 import "./checks.test.mjs";
