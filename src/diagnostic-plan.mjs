@@ -449,7 +449,7 @@ const NAME_VALUE = /^[a-z0-9](?:[a-z0-9.-]{0,251}[a-z0-9])?$/;
 
 // The scope of an environment from config/clusters.json, checked value by
 // value. Incident text never reaches here.
-export function environmentScope(environment) {
+export function environmentScope(environment, brokerRunId) {
   if (!plain(environment)) return { ok: false, reason: "No environment was given." };
   const kubeContext = environment.kubeContext;
   const namespace = environment.namespace;
@@ -471,7 +471,7 @@ export function environmentScope(environment) {
   if (schemaRegistryUrl !== "" && literalProblem(schemaRegistryUrl, "x")) {
     return { ok: false, reason: "The environment's schemaRegistryUrl is not a plain URL." };
   }
-  return { ok: true, kubeContext, namespace, kafka, clusterName, schemaRegistryUrl, ...(environment.brokerMcp ? { brokerMcp: environment.brokerMcp } : {}) };
+  return { ok: true, kubeContext, namespace, kafka, clusterName, schemaRegistryUrl, ...(environment.brokerMcp ? { brokerMcp: environment.brokerMcp, brokerRunId } : {}) };
 }
 
 function selector(scope) {

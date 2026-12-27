@@ -1893,6 +1893,25 @@ function riskArgumentProblem(args) {
   return "";
 }
 
+// v1.1.0 uses cluster_name only for the replication scan. No caller
+// can extend this server's read surface through a generic list/get prefix.
+const BROKER_READS = Object.freeze({
+  list_brokers: ["cluster"],
+  find_under_replicated_partitions: ["cluster_name"],
+  list_consumer_groups: ["cluster"],
+  describe_consumer_group: ["cluster", "group_id"],
+  get_partitions: ["cluster", "topic"],
+});
+
+export function brokerReadAllowed(leaf, args) {
+  if (!Object.hasOwn(BROKER_READS, leaf) || !args || typeof args !== "object" || Array.isArray(args)) return false;
+  const keys = BROKER_READS[leaf];
+  return Object.keys(args).length === keys.length + 2 && Object.hasOwn(args, "limit") && Object.hasOwn(args, "offset")
+    && args.limit === 1000 && args.offset === 0 && keys.every(key => Object.hasOwn(args, key)
+      && typeof args[key] === "string" && /^[A-Za-z0-9_][A-Za-z0-9._-]{0,248}$/.test(args[key])
+      && (key !== "group_id" || args[key].length <= 128));
+}
+
 // toolArguments is the tool's input. Missing arguments are treated as {}.
 export function classifyTool(toolName, toolArguments) {
   if (typeof toolName !== "string" || !toolName.startsWith("mcp__")) {
@@ -1945,6 +1964,11 @@ export function classifyTool(toolName, toolArguments) {
   }
   const found = forbiddenInArguments(toolArguments ?? {});
   if (found) return block(found);
+  if (/^mcp__kafka[-_]brokers[-_]mcp__/i.test(toolName)) {
+    return anchored?.server === "kafka-brokers-mcp" && brokerReadAllowed(exactLeaf, toolArguments)
+      ? allow("Scoped Kafka broker read.")
+      : deny("Unsupported Kafka broker tool or arguments.", "destructive");
+  }
   if (!leaf) return confirm("Unnamed MCP tool.", "destructive");
   // A second "__" is not a read, including check_action__x. An empty leaf
   // (mcp__brokers__) already returned above.
@@ -1962,7 +1986,6 @@ export function classifyTool(toolName, toolArguments) {
     return confirm(`MCP tool ${leaf} can remove or reset Kafka or registry data.`, "destructive");
   }
   if (mcpMatches(leaf, MCP_WRITE_PARTS)) return confirm(`MCP tool ${leaf} can change Kafka or the registry.`, "write");
-  if (toolName === "mcp__kafka-brokers-mcp__find_under_replicated_partitions") return allow("Read partition replication status.");
   if (MCP_READ_PREFIXES.some((prefix) => leaf.startsWith(prefix))) {
     return allow(`MCP tool ${leaf} is read-only.`);
   }

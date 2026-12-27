@@ -5,7 +5,7 @@ Run kafka-brokers-mcp v1.1.0 separately with streamable HTTP bound to
 principal restricted to reads. Keep bootstrap addresses and Kafka credentials
 in that server's environment. The client never launches it or chooses a default
 cluster. Use a trusted local machine. The broker inventory verifies the configured
-alias and endpoints, not a Kafka UUID. The five permitted tools cannot read a UUID.
+alias and endpoints. The five permitted tools cannot read a UUID.
 
 Add a binding to the environment in the ignored `config/clusters.json`.
 Pin each expected broker as a triple of numeric ID, host and port, using
@@ -59,3 +59,26 @@ recomputes lag from offsets. Only cluster-wide ISR and named group reads can
 satisfy those ontology checks in `triage --cite`. The sidecar is a record of
 this triage, separate from a `diagnose --json` plan. A hash detects edits
 when compared with a trusted copy. It does not authenticate the server.
+
+
+## What the receipt establishes
+
+The client trusts one local v1.1.0 server to perform fresh reads for the named
+alias. After checking the pinned broker subset, it accepts a complete empty
+replication page in the same MCP session as zero. Group descriptions lack
+a cluster alias in this release. The coordinator ID, host and port must match
+a pin even when an alias is present. A missing broker may be down or permanently
+removed. The inventory cannot distinguish these cases.
+
+Each request has a new random JSON-RPC ID. Each triage generates its own run ID.
+The verifier compares that ID, the Kubernetes context, namespace, environment,
+Kafka name, alias and pinned inventory digest against the current run.
+It rejects prior runs even inside the 60-second freshness window. Supply the
+current run ID independently of the receipt when checking it.
+
+The five tools in v1.1.0 omit source timestamps. In that case the client
+records the local request start and marks `time_source` as `request_start`.
+When a server supplies `collected_at`, the oldest contributing timestamp
+is retained and checked. Request IDs reject a verbatim replay but cannot
+prove that the server did a fresh read. A future protocol could return
+Kafka's cluster UUID and source collection time on every page.

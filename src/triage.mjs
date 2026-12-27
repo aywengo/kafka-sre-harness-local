@@ -309,7 +309,7 @@ export async function triage(incident, options) {
     playbook,
     text,
     clusterRead,
-    ...(broker && { brokerReceipts: broker.receipts }),
+    ...(broker && { brokerRunId: broker.runId, brokerReceipts: broker.receipts }),
     check,
     observed,
     findings,

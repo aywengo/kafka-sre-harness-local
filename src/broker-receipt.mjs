@@ -1,3 +1,4 @@
+import { decodeStrictJson } from "./verifier-input.mjs";
 import { createHash } from "node:crypto";
 import { scrubText } from "./scrub.mjs";
 
@@ -52,6 +53,9 @@ export function validLag(data) {
 
 export function holdsBrokerReceipt(data, collector, scope, params, receipt) {
   const binding = scope?.brokerMcp;
+  const pins = inventory(binding?.expectedBrokers);
+  if (!decodeStrictJson(receipt.stdout).ok || !scope?.brokerRunId || scope.brokerRunId !== data.run_id
+      || data.kubeContext !== scope.kubeContext) return false;
   for (const stamp of [data.collected_at, data.identity_collected_at]) {
     const age = typeof stamp === "string" ? Date.now() - Date.parse(stamp) : NaN;
     if (!(age >= 0 && age <= AGE)) return false;
@@ -59,13 +63,13 @@ export function holdsBrokerReceipt(data, collector, scope, params, receipt) {
   if (!scope?.ok || !binding || binding.server !== SOURCE || data.source !== SOURCE
       || data.environment !== scope.clusterName || data.namespace !== scope.namespace
       || data.kafka_cluster !== scope.kafka || !literal(binding.cluster) || data.cluster !== binding.cluster
-      || !data.identity || data.identity !== inventory(binding.expectedBrokers)?.digest
+      || !data.identity || data.expected_inventory !== data.identity || data.identity !== pins?.digest
       || data.status !== "observed"
       || receipt.stderr !== "" || Buffer.byteLength(JSON.stringify(receipt)) > LIMIT
       || scrubText(receipt.stdout) !== receipt.stdout || collectors[data.tool] !== collector) return false;
   switch (data.tool) {
     case "describe_consumer_group":
-      return literal(params.group_id) && data.group_id === params.group_id && validLag(data);
+      return pins.byId.has(data.coordinator_id) && literal(params.group_id) && data.group_id === params.group_id && validLag(data);
     case "get_partitions":
     case "find_under_replicated_partitions":
       return (data.tool === "get_partitions" ? literal(params.topic) && data.topic === params.topic : !params.topic && !("topic" in data))
