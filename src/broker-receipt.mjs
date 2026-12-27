@@ -40,7 +40,7 @@ export function validLag(data) {
   if (!Array.isArray(data.offsets) || !data.offsets.length) return false;
   for (const row of data.offsets) {
     const key = JSON.stringify([row.topic, row.partition]);
-    if (row.error != null || row.errors != null || "cluster" in row || "cluster_name" in row
+    if (("group_id" in row && row.group_id !== data.group_id) || row.error != null || row.errors != null || "cluster" in row || "cluster_name" in row
         || !literal(row.topic) || keys.has(key) || !natural(row.partition)
         || !natural(row.current_offset) || !natural(row.log_end_offset)
         || !natural(row.lag) || row.lag !== row.log_end_offset - row.current_offset) return false;

@@ -46,7 +46,9 @@ A partial page, an invalid offset, a failed identity check or an oversized
 receipt leaves the affected reading unknown. Independent reads continue
 unless identity fails or the shared deadline expires. A nonempty subset of
 pinned brokers establishes identity. An unexpected broker stops all further
-reads. The report lists the live count, expected count and missing IDs.
+reads. An explicit cluster conflict in any subsequent page or row also stops
+the session. A group ID conflict on an offset page or row invalidates lag.
+The report lists the live count, expected count and missing IDs.
 The receipt identity is the SHA-256 digest of the configured triples sorted
 by numeric ID and encoded as compact JSON. No count establishes pod readiness.
 

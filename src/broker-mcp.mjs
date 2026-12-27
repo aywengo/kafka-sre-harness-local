@@ -6,6 +6,7 @@ import { scrubText } from "./scrub.mjs";
 import { AGE, LIMIT, SOURCE, collectors, inventory, literal, natural, validLag } from "./broker-receipt.mjs";
 
 class ReadFailure extends Error {}
+class IdentityFailure extends ReadFailure {}
 
 function requireRead(ok, reason = "invalid response") {
   if (!ok) throw new ReadFailure(reason);
@@ -67,16 +68,25 @@ function session(url, signal, token) {
 
 // Keep the oldest timestamp that contributed to a measurement. A group
 // response has a second envelope around the page of offsets.
-function measurement(raw, cluster, tool, started) {
+function measurement(raw, cluster, tool, params, started) {
   const page = tool === "describe_consumer_group" ? raw?.offsets : raw;
+  // Check identity first, even on a truncated or malformed page. A different
+  // cluster invalidates the session, while a bad reading only loses one tool.
+  const entries = [raw, page, ...(Array.isArray(page?.items) ? page.items : [])];
+  for (const entry of entries) {
+    if (!entry || typeof entry !== "object") continue;
+    for (const key of ["cluster", "cluster_name"]) {
+      if (key in entry && entry[key] !== cluster) throw new IdentityFailure("cluster mismatch");
+    }
+  }
   requireRead(page && Array.isArray(page.items) && page.limit === 1000 && page.offset === 0
     && page.truncated === false && page.next === null && page.total === page.items.length && page.total <= page.limit,
   "incomplete page");
   let time = Infinity;
-  for (const entry of [raw, page, ...page.items]) {
+  for (const entry of entries) {
     requireRead(entry && typeof entry === "object" && !Array.isArray(entry));
-    for (const key of ["cluster", "cluster_name"]) {
-      requireRead(!(key in entry) || entry[key] === cluster, "cluster mismatch");
+    if (tool === "describe_consumer_group" && "group_id" in entry) {
+      requireRead(entry.group_id === params.group_id, "group mismatch");
     }
     if ("collected_at" in entry) {
       const stamp = typeof entry.collected_at === "string" ? Date.parse(entry.collected_at) : NaN;
@@ -207,7 +217,7 @@ export async function collectBrokerEvidence(config, environment, { group_id, top
       const started = Date.now();
       if (identity) requireRead(started - Date.parse(identityTime) <= AGE, "stale identity");
       const raw = await call(tool, args);
-      const { rows, collected_at } = measurement(raw, binding.cluster, tool, started);
+      const { rows, collected_at } = measurement(raw, binding.cluster, tool, params, started);
       const values = normalize(tool, raw, rows, pins, params);
       signal.throwIfAborted();
       if (identity) requireRead(Date.now() - Date.parse(identityTime) <= AGE, "stale identity");
@@ -228,6 +238,7 @@ export async function collectBrokerEvidence(config, environment, { group_id, top
       if (tool === "list_consumer_groups") gaps.push("Consumer lag unknown. Supply group_id to measure lag.");
     } catch (error) {
       const reason = signal?.aborted ? "timeout" : error instanceof ReadFailure ? error.message : "transport or response failed";
+      if (error instanceof IdentityFailure) identity = null;
       if (!identity) blocked = "broker identity unknown";
       gaps.push(`${SOURCE} ${tool} unknown (${reason}).`);
       receipts.push(pack({ ...base, identity, status: "unknown", collected_at: new Date().toISOString(), reason }, receipts.at(-1)));

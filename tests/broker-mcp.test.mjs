@@ -244,3 +244,28 @@ test("a 55 second old group read has only five seconds left on replay", async t 
   t.mock.method(Date, "now", () => now + 6000);
   assert.equal(held(), false);
 });
+
+test("offset page and row group IDs must agree with the requested group", async t => {
+  const { replies, run } = await mock(t);
+  for (const offsets of [{ ...page(offset), group_id: "other" }, page({ ...offset, group_id: "other" })]) {
+    replies.describe_consumer_group = { ...group, offsets };
+    const result = await run({ group_id: "readers" });
+    assert.equal(unpack(result.receipts.at(-1)).status, "unknown");
+    assert.doesNotMatch(JSON.stringify(result), /total_lag|inspect-consumer-group-state/);
+  }
+  replies.describe_consumer_group.offsets = { ...page({ ...offset, group_id: "readers" }), group_id: "readers" };
+  assert.equal(unpack((await run({ group_id: "readers" })).receipts.at(-1)).total_lag, 7);
+});
+
+test("explicit replication cluster conflicts stop every later read, even on incomplete pages", async t => {
+  const { calls, replies, run } = await mock(t);
+  for (const response of [{ ...page(), cluster: "other" }, page({ ...partition, cluster: "other" }),
+    { ...page({ ...partition, cluster_name: "other" }), truncated: true }]) {
+    calls.length = 0;
+    replies.find_under_replicated_partitions = response;
+    const result = await run({ group_id: "readers", topic: "orders" });
+    assert.deepEqual(calls.slice(2).map(c => c.params.name), ["list_brokers", "find_under_replicated_partitions"]);
+    assert.ok(result.receipts.slice(1).every(item => unpack(item).status === "unknown" && unpack(item).identity === null));
+    assert.deepEqual(result.checks, []);
+  }
+});
