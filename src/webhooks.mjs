@@ -421,11 +421,16 @@ function boundField(value, max) {
 export function alertPlaybook(name, claim) {
   for (const field of [name, claim]) {
     if (!field) continue;
-    const words = field.replace(/([a-z])([A-Z])/g, "$1 $2").replace(/[-_]+/g, " ").toLowerCase();
-    if (/\b(healthy|recovered|resolved|(?:no|zero) (?:consumer )?lag|no under replication|no under replicated partitions|no brokers? down)\b/.test(words)) return "none";
-    if (/\bunder replicat(?:ed|ion)\b/.test(words)) return "strimzi-health";
-    if (/\bbrokers? (?:is |are )?(?:down|unavailable|not ready)\b/.test(words)) return "pod-not-ready";
-    if (/\blag\b/.test(words)) return "consumer-lag";
+    const words = field.replace(/([a-z])([A-Z])/g, "$1 $2").replace(/[-_\s]+/g, " ").toLowerCase();
+    for (const clause of words.split(/[,;.!?]|\bbut\b/)) {
+      if (/\b(healthy|recovered|resolved)\b/.test(clause)) continue;
+      if (/\b(no|zero|0) (?:consumer (?:group )?lag|lag|under replicat(?:ed|ion)|brokers?)\b/.test(clause)) continue;
+      if (/\b(lag|partitions|brokers down) (?:is |are )?(?:zero|0)\b/.test(clause)) continue;
+      if (/\bunder replicat(?:ed|ion)\b/.test(clause)) return "strimzi-health";
+      if (/\bbrokers? (?:\d+ )?(?:is |are )?(?:down|unavailable|not ready)\b/.test(clause)) return "pod-not-ready";
+      if (/\b(?:consumer|group|kafka) lag\b|^ *(?:high )?lag\b/.test(clause)) return "consumer-lag";
+    }
+    if (/\b(healthy|recovered|resolved)\b/.test(words)) return "none";
   }
   return "none";
 }

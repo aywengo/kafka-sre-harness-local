@@ -310,7 +310,11 @@ test("alert playbooks prefer the named symptom and ignore unrelated words", () =
   assert.equal(alertPlaybook("Other", "Broker is down"), "pod-not-ready");
   assert.equal(alertPlaybook("", "Group lag is climbing"), "consumer-lag");
   assert.equal(alertPlaybook("KafkaHealthy", "No lag"), "none");
-  assert.equal(alertPlaybook("Other", "feature flag"), "none");
+  assert.equal(alertPlaybook("Other", "Broker 3 is down."), "pod-not-ready");
+  assert.equal(alertPlaybook("Other", "Pods healthy, consumer lag rising."), "consumer-lag");
+  for (const claim of ["feature flag", "Network lag.", "Consumer lag is zero.", "0 under-replicated partitions.", "No brokers are down."]) {
+    assert.equal(alertPlaybook("Other", claim), "none", claim);
+  }
 });
 
 for (const [name, description, playbook] of [
