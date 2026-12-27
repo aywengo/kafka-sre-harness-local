@@ -146,7 +146,7 @@ export function renderReport(report) {
     "",
     "## Not checked",
     "",
-    `- ${UNCHECKED[report.playbook] ?? UNCHECKED["strimzi-health"]}`,
+    ...(report.playbook === "none" ? [] : [`- ${UNCHECKED[report.playbook] ?? UNCHECKED["strimzi-health"]}`]),
     ...report.gaps.map((line) => `- ${line}`),
     "",
     "## Model",

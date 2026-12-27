@@ -11,6 +11,7 @@ import { addAgentNote } from "../src/memory.mjs";
 import { triage } from "../src/triage.mjs";
 import {
   LAG_UNVERIFIED,
+  alertPlaybook,
   formatLookup,
   handleWebhookRequest,
   loadWebhookConfig,
@@ -303,6 +304,40 @@ test("Grafana firing triages once, keeps the claim apart from the read, and does
   assert.equal(printed.includes("verified recovery: yes"), false);
 });
 
+test("alert playbooks prefer the named symptom and ignore unrelated words", () => {
+  assert.equal(alertPlaybook("KafkaBrokerDown", "Consumer lag rising"), "pod-not-ready");
+  assert.equal(alertPlaybook("", "Under-replicated partitions"), "strimzi-health");
+  assert.equal(alertPlaybook("Other", "Broker is down"), "pod-not-ready");
+  assert.equal(alertPlaybook("", "Group lag is climbing"), "consumer-lag");
+  assert.equal(alertPlaybook("KafkaHealthy", "No lag"), "none");
+  assert.equal(alertPlaybook("Other", "feature flag"), "none");
+});
+
+for (const [name, description, playbook] of [
+  ["KafkaConsumerLag", "Group is behind.", "consumer-lag"],
+  ["KafkaUnderReplicatedPartitions", "Check replication.", "strimzi-health"],
+  ["KafkaBrokerDown", "Check broker!", "pod-not-ready"],
+  ["Healthy", "All clear.", "none"],
+  ["FeatureFlag", "Unknown symptom?", "none"],
+]) {
+  test(`Grafana reports ${playbook} for ${name} with one sentence ending`, async () => {
+    const box = await harness({ config: await exampleConfig() });
+    const payload = JSON.parse(await fixture("grafana-firing.json"));
+    payload.alerts[0].labels.alertname = name;
+    payload.alerts[0].annotations = { description };
+    const body = Buffer.from(JSON.stringify(payload));
+    await deliver(box.runtime, "grafana", "grafana-orders", body, grafanaHeaders(body));
+    const [file] = await reportsOf(box.runtime.outbox);
+    const report = await readFile(path.join(box.runtime.outbox, "webhooks", file), "utf8");
+    assert.ok(report.includes(`Playbook: ${playbook}\n`));
+    assert.ok(report.includes(`Claim: ${description} Provider:`));
+    assert.equal(report.includes(LAG_UNVERIFIED), playbook === "consumer-lag");
+    if (playbook === "none") assert.doesNotMatch(report, /Broker under-replication was not counted/);
+    assertGetsOnly(box.calls);
+    assert.equal(box.fetches.length, 0);
+  });
+}
+
 test("alert words that name a registry do not select a playbook or a fetch", async () => {
   const config = await exampleConfig();
   const box = await harness({ config });
@@ -310,7 +345,7 @@ test("alert words that name a registry do not select a playbook or a fetch", asy
   const result = await deliver(box.runtime, "grafana", "grafana-orders", body, grafanaHeaders(body));
   assert.equal(result.status, 200);
   assert.equal(result.body.results[0].action, "investigated");
-  assert.equal(box.seen[0].incident.playbook, "consumer-lag");
+  assert.equal(box.seen[0].incident.playbook, "none");
   assert.match(box.seen[0].incident.text, /schema subject compatibility/);
   assert.equal(box.fetches.length, 0);
   assert.equal(box.calls.length, 3);

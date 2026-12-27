@@ -416,6 +416,28 @@ function boundField(value, max) {
   return out.join(" ");
 }
 
+// Only choose report labels here. The generic classifier can enable a registry
+// probe, so even an unmatched alert needs an explicit playbook.
+export function alertPlaybook(name, claim) {
+  for (const field of [name, claim]) {
+    if (!field) continue;
+    const words = field.replace(/([a-z])([A-Z])/g, "$1 $2").replace(/[-_]+/g, " ").toLowerCase();
+    if (/\b(healthy|recovered|resolved|(?:no|zero) (?:consumer )?lag|no under replication|no under replicated partitions|no brokers? down)\b/.test(words)) return "none";
+    if (/\bunder replicat(?:ed|ion)\b/.test(words)) return "strimzi-health";
+    if (/\bbrokers? (?:is |are )?(?:down|unavailable|not ready)\b/.test(words)) return "pod-not-ready";
+    if (/\blag\b/.test(words)) return "consumer-lag";
+  }
+  return "none";
+}
+
+function describe(name, text) {
+  const parts = [LEAD];
+  for (const [label, value] of [["Alert name", name], ["Claim", text]]) {
+    if (value) parts.push(`${label}: ${value}${/[.!?]$/.test(value) ? "" : "."}`);
+  }
+  return { claim: parts.join(" "), playbook: alertPlaybook(name, text) };
+}
+
 function claimFor(alert, outgoing) {
   if (alert.confirmed === true) return confirmedClaim(alert, outgoing);
   let name = typeof alert.alertname === "string" ? alert.alertname : "";
@@ -429,30 +451,22 @@ function claimFor(alert, outgoing) {
       text = WITHHELD;
     }
   }
-  const said = (label, value) => `${label}: ${value}${value.endsWith(WITHHELD) ? "" : "."}`;
-  name = boundField(name, 80);
-  text = boundField(text, 240);
-  const bits = [LEAD];
-  if (name) bits.push(said("Alert name", name));
-  if (text) bits.push(said("Claim", text));
-  return bits.join(" ");
+  return describe(boundField(name, 80), boundField(text, 240));
 }
 
 // alert-sources.mjs has checked and cut both fields of an alert from chat. The
 // sentence that stands for a withheld one is not cut again.
 function confirmedClaim(alert, outgoing) {
-  const said = (name, text) => [LEAD, ...[["Alert name", name], ["Claim", text]].filter(([, value]) => value)
-    .map(([label, value]) => `${label}: ${value}${value.endsWith(WITHHELD) ? "" : "."}`)].join(" ");
-  const claim = said(alert.alertname, alert.claim);
+  const description = describe(alert.alertname, alert.claim);
   // Each field is clean by itself. When it is not any more beside the other one or
   // beside the sentence that follows, neither of them is shown.
-  const joined = `${claim} Provider`;
+  const joined = `${description.claim} Provider`;
   const clean = outgoing ? !outgoing.unsafe(joined) : scrubText(joined) === joined;
-  return clean ? claim : said(alert.alertname && WITHHELD, alert.claim && WITHHELD);
+  return clean ? description : describe(alert.alertname && WITHHELD, alert.claim && WITHHELD);
 }
 
 function incidentFor(provider, integration, target, alert, truncated, outgoing) {
-  const claim = claimFor(alert, outgoing);
+  const { claim, playbook } = claimFor(alert, outgoing);
   const textWith = (id) => [
     claim,
     `Provider: ${provider}. Integration: ${id}. Provider status: ${alert.kind}.`,
@@ -463,7 +477,7 @@ function incidentFor(provider, integration, target, alert, truncated, outgoing) 
     source: provider,
     cluster: target.environment.name,
     namespace: target.namespace,
-    playbook: "consumer-lag",
+    playbook,
     text: textWith(integration.id),
     // Only for the check of a report from chat. See claim in chat-exit.mjs.
     ...(outgoing ? { neutral: textWith("id") } : {}),
@@ -609,7 +623,7 @@ async function investigate(incident, runtime, file, truncated, scope) {
     outgoing: runtime.outgoing,
   });
   if (!Array.isArray(report.gaps)) report.gaps = [];
-  if (!report.gaps.includes(LAG_UNVERIFIED)) report.gaps.push(LAG_UNVERIFIED);
+  if (incident.playbook === "consumer-lag" && !report.gaps.includes(LAG_UNVERIFIED)) report.gaps.push(LAG_UNVERIFIED);
   const providerGap = "Provider status is the provider's word. It is not a verified recovery and not a harness measurement.";
   if (!report.gaps.includes(providerGap)) report.gaps.push(providerGap);
   if (truncated) {

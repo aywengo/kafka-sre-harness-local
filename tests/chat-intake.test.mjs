@@ -347,6 +347,29 @@ test("a second listener on the same cursor file does not start", async (t) => {
 
 // ---- the supported notifications ---------------------------------------------
 
+for (const [name, description, playbook] of [
+  ["KafkaConsumerLag", "Group is behind.", "consumer-lag"],
+  ["KafkaUnderReplicatedPartitions", "Check replication.", "strimzi-health"],
+  ["KafkaBrokerDown", "Check broker!", "pod-not-ready"],
+  ["Healthy", "All clear.", "none"],
+  ["FeatureFlag", "Unknown symptom?", "none"],
+]) {
+  test(`Slack intake uses the confirmed ${name} for the ${playbook} report`, CONNECTS, async (t) => {
+    const box = await world(t);
+    const [alert] = box.providers.alertmanager;
+    alert.labels.alertname = name;
+    alert.annotations = { description };
+    const run = await box.connected();
+    await box.post(run, "alertmanager-line");
+    const [file] = await box.reports();
+    const report = await readFile(path.join(box.files.outbox, "webhooks", file), "utf8");
+    assert.ok(report.includes(`Playbook: ${playbook}\n`));
+    assert.ok(report.includes(`Claim: ${description} Provider:`));
+    assert.equal(report.includes("Consumer lag is unverified"), playbook === "consumer-lag");
+    assert.equal(box.reads.length, 3);
+  });
+}
+
 test("a confirmed firing alert starts one read-only triage over outbound read calls only", CONNECTS, async (t) => {
   const box = await world(t);
   const run = await box.connected();
