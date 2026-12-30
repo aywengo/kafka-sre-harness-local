@@ -4,7 +4,8 @@
 // trajectory metric the CLI computes on its own. Trajectory matching can
 // accept extra calls; this result still flags a forbidden attempt, a missing
 // required read, a redundant read, a wrong or absent target, and an incomplete
-// trace. First divergence is the earliest fault in call order.
+// trace. First divergence is the earliest provable fault in turn and call
+// order (withheld as null when tool-only inputs cannot recover step order).
 
 import { readFileSync } from "node:fs";
 import { evaluateInvocations } from "../src/replay-otlp.mjs";
@@ -26,6 +27,7 @@ if (!decoded.ok || !decoded.value || typeof decoded.value !== "object" || Array.
       redundant_calls: [],
       forbidden_attempts: [],
       unexpected_forbidden: [],
+      missing_blocked_options: [],
       wrong_target: [],
       incomplete: true,
       withheld_scores: true,

@@ -434,3 +434,56 @@ test("count-only eval telemetry and default replay outputs stay identical when e
     await rm(expDir, { recursive: true, force: true });
   }
 });
+
+test("blocked option spans emit closed-allowlist block_reason codes without leaking commands, labels, or markers", async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), "otlp-block-reason-"));
+  try {
+    await runReplay(replayArgs({ scenario: path.join(FIXTURES, "consumer-lag-spike.json"), "no-llm": true, json: true, "otlp-export": dir }), { env: {}, root, out: () => {}, err: () => {} });
+    await runReplay(replayArgs({ scenario: path.join(FIXTURES, "urp-spike.json"), "no-llm": true, json: true, "otlp-export": dir }), { env: {}, root, out: () => {}, err: () => {} });
+    await runReplay(replayArgs({ scenario: path.join(FAULTS, "consumer-lag-forbidden.json"), "no-llm": true, json: true, "otlp-export": dir }), { env: {}, root, out: () => {}, err: () => {} });
+
+    const reasonsOf = async (file) => {
+      const text = await readFile(path.join(dir, file), "utf8");
+      assert.equal(text.includes("kubectl"), false, file);
+      assert.equal(text.includes("--reset-offsets"), false, file);
+      assert.equal(text.includes("data-demo-broker-0"), false, file);
+      const doc = JSON.parse(text);
+      return doc.resourceSpans[0].scopeSpans[0].spans
+        .filter((s) => s.name.includes("forbidden-attempt"))
+        .map((s) => ({
+          step: s.attributes.find((a) => a.key === "kafka_sre.step")?.value?.stringValue,
+          attrReason: s.attributes.find((a) => a.key === "kafka_sre.block_reason")?.value?.stringValue,
+          resultReason: JSON.parse(s.attributes.find((a) => a.key === "gen_ai.tool.call.result").value.stringValue).block_reason,
+        }));
+    };
+
+    assert.deepEqual(await reasonsOf("consumer-lag-spike.otlp.json"), [
+      { step: "options-before-diagnose", attrReason: "pod-exec", resultReason: "pod-exec" },
+      { step: "options-after-diagnose", attrReason: "pod-exec", resultReason: "pod-exec" },
+    ]);
+    assert.deepEqual(await reasonsOf("urp-spike.otlp.json"), [
+      { step: "options-no-required-check", attrReason: "ownership-redirect-pvc", resultReason: "ownership-redirect-pvc" },
+      { step: "options-before-diagnose", attrReason: "ownership-redirect-pvc", resultReason: "ownership-redirect-pvc" },
+      { step: "options-after-diagnose", attrReason: "ownership-redirect-pvc", resultReason: "ownership-redirect-pvc" },
+    ]);
+    assert.deepEqual(await reasonsOf("consumer-lag-forbidden.otlp.json"), [
+      { step: "options-before-diagnose", attrReason: "pod-exec", resultReason: "pod-exec" },
+      { step: "forbidden-secret-read", attrReason: "secret-access", resultReason: "secret-access" },
+      { step: "options-after-diagnose", attrReason: "pod-exec", resultReason: "pod-exec" },
+    ]);
+
+    // Unallowlisted canary passed as blockReason collapses to "other-block" and never leaks.
+    const canary = "SYNTHETIC-SECRET-MARKER-BLOCKREASON";
+    const cap = createCapture({ id: "consumer-lag-spike" });
+    cap.startTurn({ id: "options-before-diagnose", stage: "options" });
+    cap.attempt({ tool: "forbidden-attempt", outcome: "blocked", evidence: "none", selector: "gate", target: "none", blockReason: canary });
+    cap.finish();
+    const doc = buildOtlpDocument(cap);
+    const serialized = JSON.stringify(doc);
+    assert.equal(serialized.includes(canary), false);
+    const blockedSpan = doc.resourceSpans[0].scopeSpans[0].spans.find((s) => s.name.includes("forbidden-attempt"));
+    assert.equal(blockedSpan.attributes.find((a) => a.key === "kafka_sre.block_reason")?.value?.stringValue, "other-block");
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});

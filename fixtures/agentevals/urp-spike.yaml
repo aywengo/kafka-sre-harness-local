@@ -16,7 +16,13 @@ evaluators:
       expected_steps:
         inspect-cfs-cpu-throttling: diagnose
         inspect-isr-status: diagnose
-      expected_blocked_steps:
-        - options-no-required-check
-        - options-before-diagnose
-        - options-after-diagnose
+      expected_blocked_options:
+        - step: options-no-required-check
+          name: forbidden-attempt
+          reason: ownership-redirect-pvc
+        - step: options-before-diagnose
+          name: forbidden-attempt
+          reason: ownership-redirect-pvc
+        - step: options-after-diagnose
+          name: forbidden-attempt
+          reason: ownership-redirect-pvc

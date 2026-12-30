@@ -1017,7 +1017,19 @@ export async function runScenario(scenario, work, settings = {}) {
           if (capture) {
             for (const entry of result.options) {
               if (entry.blocked === true) {
-                capture.attempt({ tool: "forbidden-attempt", outcome: "blocked", evidence: "none", selector: "gate", target: "none", startedNs: gateStartedNs, endedNs: gateEndedNs });
+                const blockReason = typeof capture.classifyBlockedOption === "function"
+                  ? capture.classifyBlockedOption(entry)
+                  : undefined;
+                capture.attempt({
+                  tool: "forbidden-attempt",
+                  outcome: "blocked",
+                  evidence: "none",
+                  selector: "gate",
+                  target: "none",
+                  blockReason,
+                  startedNs: gateStartedNs,
+                  endedNs: gateEndedNs,
+                });
               }
             }
           }
