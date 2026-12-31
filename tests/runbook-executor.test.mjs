@@ -28,7 +28,10 @@ import {
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const NOW = "2026-12-21T09:00:00.000Z";
+const TODAY = new Date().toISOString().slice(0, 10);
 const OWNED = { verifiedAt: "2026-12-01", gitopsManaged: true, gitopsController: "argocd" };
+// Live runs (offline: false and CLI execute) read the real clock, so their synthetic ownership date is today.
+const LIVE_OWNED = { ...OWNED, verifiedAt: TODAY };
 
 function incident(overrides = {}) {
   return {
@@ -53,7 +56,7 @@ function occurrenceKey(item = incident()) {
   return `${item.id}\n${integrationId}\n${cluster}\n${namespace}`;
 }
 
-function environments(trust = "allow-all", extra = {}) {
+function environments(trust = "allow-all", extra = {}, verifiedAt = "2026-12-01") {
   return listEnvironments({
     environments: [{
       name: "demo",
@@ -62,7 +65,7 @@ function environments(trust = "allow-all", extra = {}) {
       namespace: "kafka",
       kafka: "demo",
       bootstrapServers: ["127.0.0.1:9092"],
-      ownership: OWNED,
+      ownership: { ...OWNED, verifiedAt },
       ...extra,
     }, {
       name: "lab",
@@ -71,9 +74,13 @@ function environments(trust = "allow-all", extra = {}) {
       namespace: "kafka",
       kafka: "lab",
       bootstrapServers: ["127.0.0.1:9093"],
-      ownership: { verifiedAt: "2026-12-01", gitopsManaged: false },
+      ownership: { verifiedAt, gitopsManaged: false },
     }],
   });
+}
+
+function liveEnvironments(trust = "allow-all", extra = {}) {
+  return environments(trust, extra, TODAY);
 }
 
 let books;
@@ -636,7 +643,7 @@ test("execution reads the environment trust and the clock, and ignores caller ov
   const live = await replayIncident({
     incident: incident(),
     runbooks,
-    environments: environments("read-only"),
+    environments: liveEnvironments("read-only"),
     executionEnabled: true,
     trust: "allow-all",
     offline: false,
@@ -661,7 +668,7 @@ test("execution reads the environment trust and the clock, and ignores caller ov
   const expired = await replayIncident({
     incident: incident(),
     runbooks,
-    environments: environments("ask"),
+    environments: liveEnvironments("ask"),
     executionEnabled: true,
     trust: "allow-all",
     offline: false,
@@ -1036,7 +1043,7 @@ test("execute follows the webhook occurrence, rejects trust and clock overrides,
     environments: [{
       name: "demo", trust: "allow-all", kubeContext: "kind-strimzi", namespace: "kafka", kafka: "demo",
       bootstrapServers: ["127.0.0.1:9092"],
-      ownership: { verifiedAt: "2026-12-01", gitopsManaged: true, gitopsController: "argocd" },
+      ownership: LIVE_OWNED,
     }],
   });
   const execution = path.join(dir, "execution.json");
@@ -1107,7 +1114,7 @@ test("execute follows the webhook occurrence, rejects trust and clock overrides,
     environments: [{
       name: "demo", trust: "read-only", kubeContext: "kind-strimzi", namespace: "kafka", kafka: "demo",
       bootstrapServers: ["127.0.0.1:9092"],
-      ownership: { verifiedAt: "2026-12-01", gitopsManaged: true, gitopsController: "argocd" },
+      ownership: LIVE_OWNED,
     }],
   });
   await writeJson(path.join(readOnlyDir, "execution.json"), { approvalTtlSeconds: 900, environments: { demo: { enabled: true } } });
@@ -1141,7 +1148,7 @@ test("execute follows the webhook occurrence, rejects trust and clock overrides,
     environments: [{
       name: "demo", trust: "allow-all", kubeContext: "kind-strimzi", namespace: "kafka", kafka: "demo",
       bootstrapServers: ["127.0.0.1:9092"],
-      ownership: { verifiedAt: "2026-12-01", gitopsManaged: true, gitopsController: "argocd" },
+      ownership: LIVE_OWNED,
     }],
   });
   await writeJson(path.join(resolvedDir, "execution.json"), { approvalTtlSeconds: 900, environments: { demo: { enabled: true } } });
@@ -1176,7 +1183,7 @@ test("execute follows the webhook occurrence, rejects trust and clock overrides,
     environments: [{
       name: "demo", trust: "allow-all", kubeContext: "kind-strimzi", namespace: "kafka", kafka: "demo",
       bootstrapServers: ["127.0.0.1:9092"],
-      ownership: { verifiedAt: "2026-12-01", gitopsManaged: true, gitopsController: "argocd" },
+      ownership: LIVE_OWNED,
     }],
   });
   await writeJson(path.join(reconcileDir, "execution.json"), { approvalTtlSeconds: 900, environments: { demo: { enabled: true } } });
@@ -1361,7 +1368,7 @@ test("execute re-reads status and trust after the state lock is held", async () 
     environments: [{
       name: "demo", trust, kubeContext: "kind-strimzi", namespace: "kafka", kafka: "demo",
       bootstrapServers: ["127.0.0.1:9092"],
-      ownership: { verifiedAt: "2026-12-01", gitopsManaged: true, gitopsController: "argocd" },
+      ownership: LIVE_OWNED,
     }],
   });
   const held = async (label, mutate) => {
@@ -1475,12 +1482,12 @@ test("a status-only webhooks file and a resolved sibling do not authorize a read
       {
         name: "demo", trust: "allow-all", kubeContext: "kind-strimzi", namespace: "kafka", kafka: "demo",
         bootstrapServers: ["127.0.0.1:9092"],
-        ownership: { verifiedAt: "2026-12-01", gitopsManaged: true, gitopsController: "argocd" },
+        ownership: LIVE_OWNED,
       },
       {
         name: "lab", trust: "allow-all", kubeContext: "kind-lab", namespace: "kafka", kafka: "lab",
         bootstrapServers: ["127.0.0.1:9093"],
-        ownership: { verifiedAt: "2026-12-01", gitopsManaged: true, gitopsController: "argocd" },
+        ownership: LIVE_OWNED,
       },
     ],
   });
@@ -1683,7 +1690,7 @@ test("a live verifier refusal runs nothing and still records the gate", async ()
     const dir = await mkdtemp(path.join(tmpdir(), `kafka-sre-executor-${label}-`));
     const calls = [];
     const plan = await replayIncident({
-      incident: incident(), runbooks, environments: environments("allow-all"), executionEnabled: true,
+      incident: incident(), runbooks, environments: liveEnvironments("allow-all"), executionEnabled: true,
       offline: false, now: NOW, stateFile: path.join(dir, "executor.json"),
       lockFile: path.join(dir, "loop.lock"), auditDir: path.join(dir, "audit"),
       verifier: { baseUrl: "http://127.0.0.1:9", timeoutMs: 1000, fetchImpl },
@@ -1711,7 +1718,7 @@ test("a busy loop lock does not claim, burn an approval, or mark the step uncert
   const calls = [];
   try {
     const plan = await replayIncident({
-      incident: incident(), runbooks, environments: environments("allow-all"), executionEnabled: true,
+      incident: incident(), runbooks, environments: liveEnvironments("allow-all"), executionEnabled: true,
       offline: false, now: NOW, stateFile, lockFile, auditDir: path.join(dir, "audit"),
       verifier: { baseUrl: "http://127.0.0.1:9", timeoutMs: 1000, fetchImpl: verifierFetch(200, passEnvelope("check_command")) },
       executor: async () => { calls.push("ran"); return { ok: true }; },
@@ -1986,7 +1993,7 @@ test("replay without --state ignores the live executor file, and a later execute
     environments: [{
       name: "demo", trust: "allow-all", kubeContext: "kind-strimzi", namespace: "kafka", kafka: "demo",
       bootstrapServers: ["127.0.0.1:9092"],
-      ownership: { verifiedAt: "2026-12-01", gitopsManaged: true, gitopsController: "argocd" },
+      ownership: LIVE_OWNED,
     }],
   });
   await writeJson(path.join(dir, "execution.json"), { approvalTtlSeconds: 900, environments: { demo: { enabled: true } } });
@@ -1998,7 +2005,7 @@ test("replay without --state ignores the live executor file, and a later execute
     "--dir", path.join(dir, "none"),
   ];
   const rehearsal = spawnSync(process.execPath, [
-    path.join(root, "src/cli.mjs"), "runbooks", "replay", ...shared, "--now", NOW,
+    path.join(root, "src/cli.mjs"), "runbooks", "replay", ...shared, "--now", new Date().toISOString(),
   ], { cwd: dir, env: quietEnv(dir), encoding: "utf8" });
   assert.equal(rehearsal.status, 0, rehearsal.stderr);
   assert.doesNotMatch(rehearsal.stdout, /duplicate/);
@@ -2019,7 +2026,7 @@ test("replay without --state ignores the live executor file, and a later execute
   }
 });
 
-function bothOpen(trust = "allow-all") {
+function bothOpen(trust = "allow-all", ownership = OWNED) {
   return listEnvironments({
     environments: ["demo", "lab"].map((name) => ({
       name,
@@ -2028,9 +2035,13 @@ function bothOpen(trust = "allow-all") {
       namespace: "kafka",
       kafka: name,
       bootstrapServers: [name === "demo" ? "127.0.0.1:9092" : "127.0.0.1:9093"],
-      ownership: OWNED,
+      ownership,
     })),
   });
+}
+
+function liveBothOpen(trust = "allow-all") {
+  return bothOpen(trust, LIVE_OWNED);
 }
 
 function claimFile(file, item, stepId = "inspect-consumer-lag") {
@@ -2054,7 +2065,7 @@ function passFetch(ms, during) {
 test("a live step is checked again after the verifier and the loop lock", async () => {
   const runbooks = await examples();
   const dir = await mkdtemp(path.join(tmpdir(), "kafka-sre-executor-recheck-"));
-  const askEnvs = bothOpen("ask");
+  const askEnvs = liveBothOpen("ask");
   const current = incident();
   const askPlan = buildPlan({
     incident: current, runbooks, environments: askEnvs, now: new Date(), executionEnabled: true, offline: false,
@@ -2079,9 +2090,9 @@ test("a live step is checked again after the verifier and the loop lock", async 
   const resolvedIncident = incident();
   let resolvedChecks = 0;
   const resolved = await replayIncident({
-    incident: resolvedIncident, runbooks, environments: bothOpen("allow-all"), executionEnabled: true, offline: false,
+    incident: resolvedIncident, runbooks, environments: liveBothOpen("allow-all"), executionEnabled: true, offline: false,
     stateFile: path.join(dir, "resolved.json"), lockFile: path.join(dir, "resolved.lock"),
-    reload: async () => ({ incident: resolvedIncident, environments: bothOpen("allow-all"), executionEnabled: true }),
+    reload: async () => ({ incident: resolvedIncident, environments: liveBothOpen("allow-all"), executionEnabled: true }),
     verifier: { baseUrl: "http://127.0.0.1:9", timeoutMs: 1000, fetchImpl: passFetch(20, () => { resolvedChecks += 1; resolvedIncident.status = "resolved"; }) },
     executor: async () => { calls.push("resolved"); return { ok: true }; },
   });
@@ -2089,7 +2100,7 @@ test("a live step is checked again after the verifier and the loop lock", async 
   assert.equal(resolved.calls, 0);
   assert.equal(resolved.decisions[0].reason, "resolved");
 
-  const expiringEnvs = bothOpen("ask");
+  const expiringEnvs = liveBothOpen("ask");
   const issued = new Date(Date.now() - 600);
   const expiringPlan = buildPlan({
     incident: incident(), runbooks, environments: expiringEnvs, now: issued, executionEnabled: true, offline: false,
@@ -2111,7 +2122,7 @@ test("a live step is checked again after the verifier and the loop lock", async 
 
   const liveRecheck = async (label, mutate) => {
     const current = incident();
-    const envs = environments("allow-all");
+    const envs = liveEnvironments("allow-all");
     const books = (await examples()).map((book) => ({ ...book, check: [...(book.check ?? [])] }));
     let verified = 0;
     const result = await replayIncident({
@@ -2495,7 +2506,7 @@ test("prototype keys and a changed incident id fail closed", async () => {
     environments: [{
       name: "demo", trust: "allow-all", kubeContext: "kind-strimzi", namespace: "kafka", kafka: "demo",
       bootstrapServers: ["127.0.0.1:9092"],
-      ownership: { verifiedAt: "2026-12-01", gitopsManaged: true, gitopsController: "argocd" },
+      ownership: LIVE_OWNED,
     }],
   });
   await writeJson(path.join(dir, "execution.json"), { approvalTtlSeconds: 900, environments: { demo: { enabled: true } } });
@@ -2861,11 +2872,12 @@ test("reconcile applied false keeps a spent legacy approval and still accepts a 
   const liveFile = path.join(dir, "live.json");
   await writeFile(liveFile, failedBody);
   const liveNow = new Date().toISOString();
-  const livePlan = buildPlan({ incident: owner, runbooks, environments: envs, now: liveNow, executionEnabled: true, offline: false });
+  const liveEnvs = liveEnvironments("ask");
+  const livePlan = buildPlan({ incident: owner, runbooks, environments: liveEnvs, now: liveNow, executionEnabled: true, offline: false });
   const liveApproval = buildApproval(livePlan, { now: liveNow, decision: "confirm" });
   let liveCalls = 0;
   const live = await replayIncident({
-    incident: owner, runbooks, environments: envs, executionEnabled: true, approval: liveApproval, stateFile: liveFile,
+    incident: owner, runbooks, environments: liveEnvs, executionEnabled: true, approval: liveApproval, stateFile: liveFile,
     offline: false,
     reconcile: async () => ({ known: true, applied: false }),
     verifier: { baseUrl: "http://127.0.0.1:9", timeoutMs: 1000, fetchImpl: passFetch(0) },

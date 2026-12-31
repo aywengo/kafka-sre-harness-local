@@ -319,13 +319,18 @@ test("with no environment configured there is no evidence, so a mutation is refu
 });
 
 test("evidence is fresh up to maxAgeDays and stale after, a day ahead is tolerated and more is not", () => {
-  const at = (verifiedAt, extra = {}) => enforceShell(WRITE, envWith("allow-all", { verifiedAt, gitopsManaged: false, ...extra }), { now: NOW }).ownership;
+  const at = (verifiedAt, extra = {}, now = NOW) => enforceShell(WRITE, envWith("allow-all", { verifiedAt, gitopsManaged: false, ...extra }), { now }).ownership;
   assert.equal(at("2026-12-01"), "fresh");
   assert.equal(at("2026-11-02"), "fresh", "30 days to the hour");
   assert.equal(at("2026-11-01"), "stale", "31 days");
+  // Exact millisecond boundaries around the default 30-day limit and 1-day-ahead tolerance.
+  assert.equal(at("2026-12-01", {}, new Date("2026-12-31T00:00:00.000Z")), "fresh", "exact 30-day boundary");
+  assert.equal(at("2026-12-01", {}, new Date("2026-12-31T00:00:00.001Z")), "stale", "1ms past 30-day boundary");
   assert.equal(at("2026-11-26", { maxAgeDays: 5 }), "stale");
   assert.equal(at("2026-11-28", { maxAgeDays: 5 }), "fresh");
   assert.equal(at("2026-12-02T23:00:00Z"), "fresh", "23 hours ahead");
+  assert.equal(at("2026-12-03T00:00:00.000Z"), "fresh", "exact 24 hours ahead");
+  assert.equal(at("2026-12-03T00:00:00.001Z"), "stale", "1ms past 24 hours ahead");
   assert.equal(at("2026-12-03T01:00:00Z"), "stale", "25 hours ahead");
   assert.equal(at("2027-12-01"), "stale", "a year ahead");
 });

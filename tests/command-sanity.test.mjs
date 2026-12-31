@@ -459,7 +459,28 @@ const walkers = new Map([
       '    retention.ms: "86400000"',
       "",
     ].join("\n"));
-    const result = await invoke(ctx, ["propose", "--cluster", "demo", "--file", file, "--config", EXAMPLE]);
+    // propose reads the real clock, while EXAMPLE keeps fixed ownership dates.
+    // Derive a fresh copy so the walk exercises the verifier-unreachable block
+    // path, and a stale copy so stale ownership still fails closed before it.
+    const today = new Date().toISOString().slice(0, 10);
+    const withVerifiedAt = async (name, verifiedAt) => {
+      const example = JSON.parse(await readFile(path.join(root, EXAMPLE), "utf8"));
+      for (const env of example.environments) {
+        if (env.ownership) env.ownership.verifiedAt = verifiedAt;
+      }
+      const configPath = path.join(ctx.dir, name);
+      await writeFile(configPath, JSON.stringify(example));
+      return configPath;
+    };
+    const freshConfig = await withVerifiedAt("propose-fresh-clusters.json", today);
+    const staleConfig = await withVerifiedAt("propose-stale-clusters.json", "2020-01-01");
+    const stale = await invoke(ctx, ["propose", "--cluster", "demo", "--file", file, "--config", staleConfig]);
+    assert.equal(stale.code, 1, `${stale.stdout}\n${stale.stderr}`);
+    assert.match(stale.stdout, /^deny:.*stale/i);
+    assert.match(stale.stdout, /Verifier: not called\./);
+    assert.equal(stale.calls, "");
+
+    const result = await invoke(ctx, ["propose", "--cluster", "demo", "--file", file, "--config", freshConfig]);
     assert.equal(result.code, 1, `${result.stdout}\n${result.stderr}`);
     assert.match(result.stdout, /^block\b/);
     assert.match(`${result.stdout}\n${result.stderr}`, /verifier/i);
@@ -467,7 +488,7 @@ const walkers = new Map([
     // A proposal that was not verified gets no rollback and no post-check (#98).
     assert.equal(/^Rollback|^Post-check/m.test(result.stdout), false, result.stdout);
     assert.equal(result.stdout.includes("kafka-sre diagnose"), false, result.stdout);
-    const json = await invoke(ctx, ["propose", "--cluster", "demo", "--file", file, "--config", EXAMPLE, "--json"]);
+    const json = await invoke(ctx, ["propose", "--cluster", "demo", "--file", file, "--config", freshConfig, "--json"]);
     assert.equal(json.code, 1, `${json.stdout}\n${json.stderr}`);
     const body = JSON.parse(json.stdout);
     assert.equal(body.action, "block");

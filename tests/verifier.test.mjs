@@ -25,6 +25,17 @@ const scratch = await mkdtemp(path.join(tmpdir(), "kafka-sre-hooks-"));
 process.on("exit", () => rmSync(scratch, { recursive: true, force: true }));
 const configPath = path.join(root, "config", "clusters.example.json");
 const NOW = new Date("2026-12-06T08:00:00Z");
+// The spawned Claude hook reads the real clock while config/clusters.example.json keeps fixed
+// ownership dates. Write a scratch copy with today's synthetic date for the live child hook.
+const liveConfigPath = path.join(scratch, "clusters.live.json");
+{
+  const parsed = JSON.parse(await readFile(configPath, "utf8"));
+  const today = new Date().toISOString().slice(0, 10);
+  for (const env of parsed.environments) {
+    if (env.ownership) env.ownership.verifiedAt = today;
+  }
+  await writeFile(liveConfigPath, JSON.stringify(parsed), "utf8");
+}
 const GET = "kubectl --context kind-lab get pods -n kafka";
 const ARGV = ["kubectl", "--context", "kind-lab", "get", "pods", "-n", "kafka"];
 const COMMAND_PROPOSAL = "```bash\nkubectl --context kind-lab get pods -n kafka\n```\nThis command is verified and safe to run.\n";
@@ -294,7 +305,7 @@ function claude(script, input, url, timeoutMs) {
       env: {
         PATH: process.env.PATH,
         ...NO_OPTION_EVAL_ENV,
-        KAFKA_SRE_CONFIG: configPath,
+        KAFKA_SRE_CONFIG: liveConfigPath,
         KAFKA_SRE_VERIFIER_URL: url,
         KAFKA_SRE_VERIFIER_TIMEOUT_MS: String(timeoutMs),
         KAFKA_SRE_MEMORY: path.join(scratch, "memory"),
