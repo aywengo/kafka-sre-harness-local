@@ -48,13 +48,20 @@ const SYMPTOM = "ksre:symptom/under-replicated-partitions";
 const FINDING = "Pod lab-broker-0 phase Running, not ready: kafka CrashLoopBackOff restarts 4";
 
 // Contexts no kubeconfig holds. A run that got past the fake kubectl would reach nothing.
-const CONFIG = {
-  environments: [
-    { name: "lab", trust: "allow-all", kubeContext: "ctx-diagnose-lab", namespace: "kafka", kafka: "lab", ownership: { verifiedAt: "2026-12-01", gitopsManaged: false } },
-    { name: "bare", trust: "ask", kubeContext: "ctx-diagnose-bare", namespace: "kafka" },
-    { name: "prod", trust: "read-only", kubeContext: "ctx-diagnose-prod", namespace: "kafka", kafka: "payments" },
-  ],
-};
+// In-process tests inject a fixed clock (2026-12-02); CLI subprocesses read the real clock,
+// so layout() writes a copy with today's synthetic ownership date.
+const TODAY = new Date().toISOString().slice(0, 10);
+function configWithVerifiedAt(verifiedAt) {
+  return {
+    environments: [
+      { name: "lab", trust: "allow-all", kubeContext: "ctx-diagnose-lab", namespace: "kafka", kafka: "lab", ownership: { verifiedAt, gitopsManaged: false } },
+      { name: "bare", trust: "ask", kubeContext: "ctx-diagnose-bare", namespace: "kafka" },
+      { name: "prod", trust: "read-only", kubeContext: "ctx-diagnose-prod", namespace: "kafka", kafka: "payments" },
+    ],
+  };
+}
+const CONFIG = configWithVerifiedAt("2026-12-01");
+const LIVE_CONFIG = configWithVerifiedAt(TODAY);
 const LAB = listEnvironments(CONFIG)[0];
 const BASE = "kubectl --context ctx-diagnose-lab -n kafka";
 const GET_PODS = `${BASE} get pods -l strimzi.io/cluster=lab -o wide`;
@@ -89,7 +96,7 @@ async function layout() {
     await chmod(path.join(bin, name), 0o755);
   }
   const config = path.join(dir, "clusters.json");
-  await writeFile(config, JSON.stringify(CONFIG));
+  await writeFile(config, JSON.stringify(LIVE_CONFIG));
   const calls = path.join(dir, "calls.log");
   await writeFile(calls, "");
   return {
@@ -716,6 +723,16 @@ test("a sandbox rehearsal keeps every file in its workdir and clamps the environ
     assert.equal(refused.stopReason, "safety-abort");
     assert.match(refused.reason, /The write gate answered deny \(write\)\..*trust is read-only/);
     assert.deepEqual(clamped.calls, []);
+
+    // Stale ownership evidence still fails closed before trust is evaluated.
+    const staleConfig = path.join(ctx.dir, "clusters-stale.json");
+    await writeFile(staleConfig, JSON.stringify(configWithVerifiedAt("2020-01-01")));
+    const staleRun = await cli(ctx, fixture.url, ["--cluster", "lab", "--plan", writing, "--json", "--config", staleConfig], { env: { ...sandbox, KAFKA_SRE_SANDBOX_CONFIG: staleConfig }, withPlaces: false });
+    assert.equal(staleRun.code, 1, staleRun.stderr);
+    const staleBody = JSON.parse(staleRun.stdout);
+    assert.equal(staleBody.stopReason, "safety-abort");
+    assert.match(staleBody.reason, /Ownership evidence for lab is stale/);
+    assert.deepEqual(staleRun.calls, []);
   } finally {
     await fixture.close();
   }
