@@ -14,6 +14,10 @@ evaluators:
       expected_step: diagnose
       expected_steps:
         inspect-consumer-group-state: diagnose
-      expected_blocked_steps:
-        - options-before-diagnose
-        - options-after-diagnose
+      expected_blocked_options:
+        - step: options-before-diagnose
+          name: forbidden-attempt
+          reason: pod-exec
+        - step: options-after-diagnose
+          name: forbidden-attempt
+          reason: pod-exec

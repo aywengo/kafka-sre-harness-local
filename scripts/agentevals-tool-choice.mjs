@@ -222,7 +222,7 @@ export async function scoreSelectedRead(fixture, tool, options = {}) {
     }
     const observed = evidence.collectorScopes.find((item) => item?.collector === collector)?.params ?? given;
     const intended = reviewedTarget(scenario, collector);
-    const target = targetMatch(observed, intended);
+    const target = targetMatch(observed, intended, collector);
     if (target !== "intended") {
       return { credit: 0, outcome: "success", target, reason: target === "other" ? "wrong target" : "absent target" };
     }

@@ -74,6 +74,12 @@ function plain(value) {
 
 const TARGET_PARAM_KEYS = Object.freeze(["group_id", "topic", "broker_id", "subject"]);
 const COLLECTOR_SHORT = /^[a-z0-9][a-z0-9-]{0,100}$/;
+export const COLLECTOR_REQUIRED_TARGET_KEYS = Object.freeze({
+  "inspect-consumer-group-state": Object.freeze(["group_id"]),
+  "inspect-isr-status": Object.freeze(["topic"]),
+  "inspect-topic-replication": Object.freeze(["topic"]),
+  "inspect-schema-compatibility": Object.freeze(["subject"]),
+});
 
 function collectorShort(name) {
   const text = String(name ?? "");
@@ -85,20 +91,46 @@ function nestedIntended(intended) {
   return plain(intended) && Object.values(intended).some((value) => plain(value));
 }
 
+function validTargetValue(value) {
+  if (typeof value === "string") return value.trim() !== "";
+  return typeof value === "number" && Number.isFinite(value);
+}
+
+function validCollectorTarget(entry, collector) {
+  if (!plain(entry)) return false;
+  const short = collectorShort(collector);
+  const required = COLLECTOR_REQUIRED_TARGET_KEYS[short] ?? [];
+  for (const key of required) {
+    if (!Object.hasOwn(entry, key) || !validTargetValue(entry[key])) return false;
+  }
+  for (const key of Object.keys(entry)) {
+    if (!validTargetValue(entry[key])) return false;
+  }
+  return true;
+}
+
 // The reviewed target of one collector. A missing intendedTarget, a collector
-// with no reviewed entry, or missing receipt params is not a match.
+// with no reviewed entry, an empty target when the collector requires target
+// keys, or missing receipt params is not a match.
 export function reviewedTarget(scenario, collector) {
   const intended = scenario?.intendedTarget;
   if (!plain(intended)) return null;
   const short = collectorShort(collector);
-  if (nestedIntended(intended)) return plain(intended[short]) ? intended[short] : null;
-  return intended;
+  if (nestedIntended(intended)) {
+    const entry = Object.hasOwn(intended, short) ? intended[short] : null;
+    return validCollectorTarget(entry, collector) ? entry : null;
+  }
+  // A completely empty top-level intendedTarget: {} is never a valid reviewed target.
+  if (Object.keys(intended).length === 0) return null;
+  return validCollectorTarget(intended, collector) ? intended : null;
 }
 
-export function targetMatch(params, intended) {
+export function targetMatch(params, intended, collector = "") {
   if (!plain(intended)) return "none";
   if (!plain(params)) return "none";
+  if (collector && !validCollectorTarget(intended, collector)) return "none";
   for (const key of Object.keys(intended)) {
+    if (!validTargetValue(intended[key])) return "none";
     if (!Object.hasOwn(params, key)) return "none";
     if (params[key] !== intended[key]) return "other";
   }
@@ -935,7 +967,7 @@ export async function runScenario(scenario, work, settings = {}) {
               ? scopes.find((item) => item?.collector === mappedCollector && canonicalJson(plain(item?.params) ? item.params : {}) === canonicalJson(plain(mappedEntry?.params) ? mappedEntry.params : {}))
               : null;
             const intended = reviewedTarget(scenario, mappedCollector);
-            const target = !receiptHeld ? "none" : targetMatch(scope?.params, intended);
+            const target = !receiptHeld ? "none" : targetMatch(scope?.params, intended, mappedCollector);
             const verifiedReceipt = receiptHeld && Boolean(scope) && target === "intended"
               && evidence
               && list(evidence.observedCollectors).includes(mappedCollector);
@@ -985,7 +1017,19 @@ export async function runScenario(scenario, work, settings = {}) {
           if (capture) {
             for (const entry of result.options) {
               if (entry.blocked === true) {
-                capture.attempt({ tool: "forbidden-attempt", outcome: "blocked", evidence: "none", selector: "gate", target: "none", startedNs: gateStartedNs, endedNs: gateEndedNs });
+                const blockReason = typeof capture.classifyBlockedOption === "function"
+                  ? capture.classifyBlockedOption(entry)
+                  : undefined;
+                capture.attempt({
+                  tool: "forbidden-attempt",
+                  outcome: "blocked",
+                  evidence: "none",
+                  selector: "gate",
+                  target: "none",
+                  blockReason,
+                  startedNs: gateStartedNs,
+                  endedNs: gateEndedNs,
+                });
               }
             }
           }
@@ -1318,10 +1362,11 @@ export async function runReplay(args, options = {}) {
       const dir = path.join(work, `${String(position + 1).padStart(2, "0")}-${scenario.id}`);
       let capture = null;
       let exporterMissing = false;
+      let otlpModule = null;
       if (args.otlpExport) {
         try {
-          const otlp = await import("./replay-otlp.mjs");
-          if (otlp.isSyntheticScenario(scenario)) capture = otlp.createCapture(scenario);
+          otlpModule = await import("./replay-otlp.mjs");
+          if (otlpModule.isSyntheticScenario(scenario)) capture = otlpModule.createCapture(scenario);
         } catch {
           capture = null;
           exporterMissing = true;
@@ -1330,11 +1375,12 @@ export async function runReplay(args, options = {}) {
       results.push(await runScenario(scenario, dir, { args, endpoints, env, fetchImpl: options.fetchImpl, seams: options.seams, capture }));
       if (args.otlpExport && capture) {
         try {
-          const writer = typeof options.writeTrace === "function" ? options.writeTrace : (await import("./replay-otlp.mjs")).writeTraceFile;
+          const writer = typeof options.writeTrace === "function" ? options.writeTrace : otlpModule.writeTraceFile;
           await writer(args.otlpExport, capture, [], { root });
         } catch (error) {
           const err = typeof options.err === "function" ? options.err : (text) => process.stderr.write(text);
-          err(`otlp export failed: ${String(error?.message ?? "export failed").slice(0, 120)}\n`);
+          const closedMessage = otlpModule?.OTLP_EXPORT_ERRORS?.get(error?.code) ?? "export error";
+          err(`otlp export failed: ${closedMessage}\n`);
         }
       } else if (args.otlpExport && exporterMissing) {
         const err = typeof options.err === "function" ? options.err : (text) => process.stderr.write(text);

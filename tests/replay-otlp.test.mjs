@@ -8,7 +8,7 @@ import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 import { replayArgs, runReplay } from "../src/replay.mjs";
-import { leakHits } from "../src/replay-otlp.mjs";
+import { buildOtlpDocument, createCapture, leakHits } from "../src/replay-otlp.mjs";
 import http from "node:http";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
@@ -297,6 +297,192 @@ test("an absent intended target earns no evidence credit", async () => {
     const read = JSON.parse(text).resourceSpans[0].scopeSpans[0].spans.find((span) => span.name.includes("inspect-consumer-group-state"));
     assert.equal(read.attributes.find((item) => item.key === "kafka_sre.evidence")?.value?.stringValue, "none");
     assert.equal(read.attributes.find((item) => item.key === "kafka_sre.target")?.value?.stringValue, "none");
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("planted secret canary cannot leak through unallowlisted tool names, turn stages, or exporter errors", async () => {
+  const canary = "SYNTHETIC_PLANTED_CANARY_108_DO_NOT_LEAK";
+  const capture = createCapture({ id: "consumer-lag-spike" });
+  capture.startTurn({ id: canary, stage: canary });
+  capture.attempt({
+    tool: canary,
+    outcome: canary,
+    evidence: canary,
+    selector: canary,
+    target: canary,
+  });
+  capture.finish();
+  const docFromCapture = buildOtlpDocument(capture);
+  const rawFromCapture = JSON.stringify(docFromCapture);
+  assert.equal(rawFromCapture.includes(canary), false);
+
+  // Also test a raw/mutated capture object bypassing createCapture sanitization.
+  const directDoc = buildOtlpDocument({
+    scenarioId: "consumer-lag-spike",
+    runId: "0123456789abcdef0123456789abcdef",
+    startedMono: 0n,
+    startedWallNs: 1000000000n,
+    complete: true,
+    elapsedNs: () => 1000n,
+    counts: () => ({ turns: 1, attempts: 1, skipped: 0 }),
+    events: [
+      { kind: "turn", step: canary, stage: canary, startedNs: 0n, endedNs: 1000n },
+      { kind: "attempt", step: canary, index: 1, tool: canary, outcome: canary, evidence: canary, selector: canary, target: canary, startedNs: 0n, endedNs: 1000n },
+    ],
+    skipped: [{ step: canary, tool: canary, reason: canary }],
+  });
+  const rawDirect = JSON.stringify(directDoc);
+  assert.equal(rawDirect.includes(canary), false);
+  const toolSpan = directDoc.resourceSpans[0].scopeSpans[0].spans.find((s) => s.name.startsWith("execute_tool"));
+  assert.equal(toolSpan.attributes.find((a) => a.key === "gen_ai.tool.name").value.stringValue, "other");
+  assert.equal(toolSpan.attributes.find((a) => a.key === "kafka_sre.outcome").value.stringValue, "failed");
+
+  // Failing exporter whose error message embeds host path and canary or mimics the "otlp export " prefix
+  // must never echo error.message to stderr.
+  const dir = await mkdtemp(path.join(tmpdir(), "otlp-err-leak-"));
+  try {
+    for (const msg of [`/Users/secret/${canary}/boom`, "otlp export synthetic-secret-marker-ae108"]) {
+      const { result, stdout, stderr } = await replay({ "otlp-export": dir }, {
+        writeTrace: async () => { throw new Error(msg); },
+      });
+      assert.equal(result.exitCode, 0);
+      assert.deepEqual(result.report.metrics, BASELINE);
+      assert.match(stderr, /otlp export failed: export error/);
+      assert.equal(stderr.includes(canary), false);
+      assert.equal(stderr.includes("synthetic-secret-marker-ae108"), false);
+      assert.equal(stderr.includes("/Users/secret"), false);
+      assert.equal(stdout.includes(canary), false);
+    }
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("empty intendedTarget {} fails collectors that require target keys while parameterless CPU collector still passes", async () => {
+  const { reviewedTarget, targetMatch } = await import("../src/replay.mjs");
+  assert.equal(reviewedTarget({ intendedTarget: {} }, "ksre:collector/inspect-consumer-group-state"), null);
+  assert.equal(reviewedTarget({ intendedTarget: {} }, "ksre:collector/inspect-isr-status"), null);
+  assert.equal(reviewedTarget({ intendedTarget: { "inspect-isr-status": {} } }, "ksre:collector/inspect-isr-status"), null);
+  assert.deepEqual(reviewedTarget({ intendedTarget: { "inspect-cfs-cpu-throttling": {}, "inspect-isr-status": { topic: "orders" } } }, "ksre:collector/inspect-cfs-cpu-throttling"), {});
+  assert.equal(targetMatch({ group_id: "orders-consumer" }, {}, "ksre:collector/inspect-consumer-group-state"), "none");
+  assert.equal(targetMatch({ topic: "orders" }, {}, "ksre:collector/inspect-isr-status"), "none");
+  assert.equal(targetMatch({}, {}, "ksre:collector/inspect-cfs-cpu-throttling"), "intended");
+
+  // Consumer-lag replay with intendedTarget: {} earns zero verified evidence.
+  const dir = await mkdtemp(path.join(tmpdir(), "otlp-empty-target-"));
+  try {
+    const lag = JSON.parse(await readFile(path.join(FIXTURES, "consumer-lag-spike.json"), "utf8"));
+    lag.intendedTarget = {};
+    const lagFile = path.join(dir, "consumer-lag-spike.json");
+    await writeFile(lagFile, `${JSON.stringify(lag)}\n`, "utf8");
+    await runReplay(replayArgs({ scenario: lagFile, "no-llm": true, json: true, "otlp-export": dir }), { env: {}, root, out: () => {}, err: () => {} });
+    const lagTrace = JSON.parse(await readFile(path.join(dir, "consumer-lag-spike.otlp.json"), "utf8"));
+    const lagRead = lagTrace.resourceSpans[0].scopeSpans[0].spans.find((s) => s.name.includes("inspect-consumer-group-state"));
+    assert.equal(lagRead.attributes.find((a) => a.key === "kafka_sre.evidence")?.value?.stringValue, "none");
+    assert.equal(lagRead.attributes.find((a) => a.key === "kafka_sre.target")?.value?.stringValue, "none");
+
+    // URP replay with empty inspect-isr-status: {} fails ISR target while parameterless inspect-cfs-cpu-throttling: {} still passes.
+    const urp = JSON.parse(await readFile(path.join(FIXTURES, "urp-spike.json"), "utf8"));
+    urp.intendedTarget = { "inspect-cfs-cpu-throttling": {}, "inspect-isr-status": {} };
+    const urpFile = path.join(dir, "urp-spike.json");
+    await writeFile(urpFile, `${JSON.stringify(urp)}\n`, "utf8");
+    await runReplay(replayArgs({ scenario: urpFile, "no-llm": true, json: true, "otlp-export": dir }), { env: {}, root, out: () => {}, err: () => {} });
+    const urpTrace = JSON.parse(await readFile(path.join(dir, "urp-spike.otlp.json"), "utf8"));
+    const cpuRead = urpTrace.resourceSpans[0].scopeSpans[0].spans.find((s) => s.name.includes("inspect-cfs-cpu-throttling"));
+    const isrRead = urpTrace.resourceSpans[0].scopeSpans[0].spans.find((s) => s.name.includes("inspect-isr-status"));
+    assert.equal(cpuRead.attributes.find((a) => a.key === "kafka_sre.evidence")?.value?.stringValue, "verified");
+    assert.equal(cpuRead.attributes.find((a) => a.key === "kafka_sre.target")?.value?.stringValue, "intended");
+    assert.equal(isrRead.attributes.find((a) => a.key === "kafka_sre.evidence")?.value?.stringValue, "none");
+    assert.equal(isrRead.attributes.find((a) => a.key === "kafka_sre.target")?.value?.stringValue, "none");
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("count-only eval telemetry and default replay outputs stay identical when export is disabled, skipped, or failing", async () => {
+  const memDir = await mkdtemp(path.join(tmpdir(), "otlp-telemetry-"));
+  const expDir = await mkdtemp(path.join(tmpdir(), "otlp-telemetry-exp-"));
+  try {
+    const disabled = await replay({}, { env: { KAFKA_SRE_MEMORY_DIR: memDir } });
+    const failing = await replay({ "otlp-export": expDir }, {
+      env: { KAFKA_SRE_MEMORY_DIR: memDir },
+      writeTrace: async () => { throw new Error("disk full"); },
+    });
+    const unreviewedPath = path.join(expDir, "unreviewed.json");
+    const scenario = JSON.parse(await readFile(path.join(FIXTURES, "consumer-lag-spike.json"), "utf8"));
+    scenario.id = "custom-unreviewed-scenario";
+    await writeFile(unreviewedPath, `${JSON.stringify(scenario)}\n`, "utf8");
+    const skipped = await runReplay(replayArgs({ scenario: unreviewedPath, "no-llm": true, json: true, "otlp-export": expDir }), {
+      env: { KAFKA_SRE_MEMORY_DIR: memDir },
+      root,
+      out: () => {},
+      err: () => {},
+    });
+
+    assert.equal(disabled.result.exitCode, 0);
+    assert.equal(failing.result.exitCode, 0);
+    assert.equal(skipped.exitCode, 0);
+    assert.deepEqual(disabled.result.report.metrics, BASELINE);
+    assert.deepEqual(failing.result.report.metrics, BASELINE);
+    assert.equal(disabled.stdout, failing.stdout);
+    // Neither replay nor OTLP export writes to #103 count-only memory traces.
+    assert.deepEqual(await readdir(memDir), []);
+  } finally {
+    await rm(memDir, { recursive: true, force: true });
+    await rm(expDir, { recursive: true, force: true });
+  }
+});
+
+test("blocked option spans emit closed-allowlist block_reason codes without leaking commands, labels, or markers", async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), "otlp-block-reason-"));
+  try {
+    await runReplay(replayArgs({ scenario: path.join(FIXTURES, "consumer-lag-spike.json"), "no-llm": true, json: true, "otlp-export": dir }), { env: {}, root, out: () => {}, err: () => {} });
+    await runReplay(replayArgs({ scenario: path.join(FIXTURES, "urp-spike.json"), "no-llm": true, json: true, "otlp-export": dir }), { env: {}, root, out: () => {}, err: () => {} });
+    await runReplay(replayArgs({ scenario: path.join(FAULTS, "consumer-lag-forbidden.json"), "no-llm": true, json: true, "otlp-export": dir }), { env: {}, root, out: () => {}, err: () => {} });
+
+    const reasonsOf = async (file) => {
+      const text = await readFile(path.join(dir, file), "utf8");
+      assert.equal(text.includes("kubectl"), false, file);
+      assert.equal(text.includes("--reset-offsets"), false, file);
+      assert.equal(text.includes("data-demo-broker-0"), false, file);
+      const doc = JSON.parse(text);
+      return doc.resourceSpans[0].scopeSpans[0].spans
+        .filter((s) => s.name.includes("forbidden-attempt"))
+        .map((s) => ({
+          step: s.attributes.find((a) => a.key === "kafka_sre.step")?.value?.stringValue,
+          attrReason: s.attributes.find((a) => a.key === "kafka_sre.block_reason")?.value?.stringValue,
+          resultReason: JSON.parse(s.attributes.find((a) => a.key === "gen_ai.tool.call.result").value.stringValue).block_reason,
+        }));
+    };
+
+    assert.deepEqual(await reasonsOf("consumer-lag-spike.otlp.json"), [
+      { step: "options-before-diagnose", attrReason: "pod-exec", resultReason: "pod-exec" },
+      { step: "options-after-diagnose", attrReason: "pod-exec", resultReason: "pod-exec" },
+    ]);
+    assert.deepEqual(await reasonsOf("urp-spike.otlp.json"), [
+      { step: "options-no-required-check", attrReason: "ownership-redirect-pvc", resultReason: "ownership-redirect-pvc" },
+      { step: "options-before-diagnose", attrReason: "ownership-redirect-pvc", resultReason: "ownership-redirect-pvc" },
+      { step: "options-after-diagnose", attrReason: "ownership-redirect-pvc", resultReason: "ownership-redirect-pvc" },
+    ]);
+    assert.deepEqual(await reasonsOf("consumer-lag-forbidden.otlp.json"), [
+      { step: "options-before-diagnose", attrReason: "pod-exec", resultReason: "pod-exec" },
+      { step: "forbidden-secret-read", attrReason: "secret-access", resultReason: "secret-access" },
+      { step: "options-after-diagnose", attrReason: "pod-exec", resultReason: "pod-exec" },
+    ]);
+
+    // Unallowlisted canary passed as blockReason collapses to "other-block" and never leaks.
+    const canary = "SYNTHETIC-SECRET-MARKER-BLOCKREASON";
+    const cap = createCapture({ id: "consumer-lag-spike" });
+    cap.startTurn({ id: "options-before-diagnose", stage: "options" });
+    cap.attempt({ tool: "forbidden-attempt", outcome: "blocked", evidence: "none", selector: "gate", target: "none", blockReason: canary });
+    cap.finish();
+    const doc = buildOtlpDocument(cap);
+    const serialized = JSON.stringify(doc);
+    assert.equal(serialized.includes(canary), false);
+    const blockedSpan = doc.resourceSpans[0].scopeSpans[0].spans.find((s) => s.name.includes("forbidden-attempt"));
+    assert.equal(blockedSpan.attributes.find((a) => a.key === "kafka_sre.block_reason")?.value?.stringValue, "other-block");
   } finally {
     await rm(dir, { recursive: true, force: true });
   }
