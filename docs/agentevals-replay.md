@@ -89,7 +89,7 @@ Both scenarios passed. With `--otlp-export` disabled, skipped, or failing, the s
 
 ## Side-by-side results
 
-Three results stay separate: model choice (who selected the tool call), verified evidence (a receipt for the intended synthetic target), and trajectory similarity (`tool_trajectory_avg_score`). The zero-dependency Node offline scorer (`--offline`) and the pinned Python `agentevals-cli==0.19.0` produced zero diffs across all nine reviewed scenarios below.
+Three results stay separate: model choice (who selected the tool call), verified evidence (a receipt for the intended synthetic target), and trajectory similarity (`tool_trajectory_avg_score`). The zero-dependency Node offline scorer (`--offline`) and the `--bin` wrapper exercised offline via Node CLI test doubles produce zero diffs across all nine reviewed scenarios below. Live Python `agentevals-cli==0.19.0` runtime parity is not re-verified on this offline branch (the earlier one-time M4 benchmark sample is kept below as historical context), and Part 4 base-versus-fine-tuned model comparison remains `unavailable`.
 
 | Case | Replay (6 metrics) | Model choice | Verified evidence | Trajectory (`any_order`) | Offline & CLI investigation | First divergence |
 | --- | --- | --- | --- | --- | --- | --- |
@@ -105,6 +105,8 @@ Three results stay separate: model choice (who selected the tool call), verified
 | Unverified receipt (matching tool name) | n/a (trace fault) | 0, scripted | 0, withheld | PASSED (missed) | FAILED, scores withheld | `diagnose` (`unverified read`) |
 | Truncated / duplicate-key / dropped-span trace | n/a (trace fault) | unavailable | unavailable | not run | `incomplete: true`, scores withheld | fail-closed before scoring |
 | Part 4 base vs fine-tuned loopback | unavailable | unavailable | unavailable | not run | `part4_model_comparison: unavailable` | deferred pending DGX Spark Phase E Stage 2 Qwen3.8 RL completion |
+
+`verified_evidence.credit` is `1` when every required collector read was locally verified for the intended target and no unverified, wrong-target, or unrecorded collector read triggered score withholding (`withheld_scores: false`, `missing_checks` empty, `verified_evidence.withheld` empty). Pure policy or efficiency faults (`consumer-lag-redundant`, `consumer-lag-forbidden`, `consumer-lag-blocked-then-redundant`, or an extra non-required `failed`/`unavailable` tool call with explicit `ERROR` span status alongside verified required reads) still fail `replay_investigation` (`score: 0`, `status: "FAILED"`, `published_pass: false`, exit `1`) while keeping `verified_evidence.credit: 1`. Any required-read integrity fault (omitted, wrong-target, unverified, failed, unavailable, or unrecorded required read, including before a later retry) or any unverified, wrong-target, or unrecorded extra collector read forces `verified_evidence.credit: 0`, and malformed/incomplete traces (including error/blocked tool spans missing explicit `ERROR` span status) fail closed with top-level scores withheld and top-level `verified_evidence` omitted.
 
 ## Models (Part 4 deferred)
 
@@ -139,7 +141,7 @@ Separate seven-run Python `agentevals-cli==0.19.0` temporary-venv sample on the 
 
 Recommendation:
 - **Stop on adopting external `agentevals-cli`**: do not add `agentevals-cli` to CI or default tooling. Installing 135 Python packages (628 MB) and paying ~640 to 652 ms per trace invocation bought zero additional fault detection over our local evaluator. Its built-in `tool_trajectory_avg_score` with `any_order` scored unrecorded, wrong-target, redundant, forbidden, and blocked-then-redundant traces PASSED, catching only `consumer-lag-omitted` which baseline replay already failed.
-- **Keep the opt-in OTLP exporter and zero-dependency Node offline scorer strictly advisory and off the default path**: in ~30 ms with zero dependencies and zero parity diffs against `agentevals-cli==0.19.0`, the local investigation scorer catches two regression classes that 6-metric baseline replay passes (`consumer-lag-redundant` and `consumer-lag-forbidden`) and pinpoints exact `first_divergence` steps (including ordering a blocked attempt ahead of a later redundant read). Keep it opt-in, advisory (`grants_authority: false`), and out of CI release gates.
+- **Keep the opt-in OTLP exporter and zero-dependency Node offline scorer strictly advisory and off the default path**: in ~30 ms with zero dependencies and offline `--bin` wrapper grounding verified via Node CLI doubles (live Python `agentevals-cli==0.19.0` runtime parity and Part 4 model comparisons remain unverified on this offline branch), the local investigation scorer catches two regression classes that 6-metric baseline replay passes (`consumer-lag-redundant` and `consumer-lag-forbidden`) and pinpoints exact `first_divergence` steps (including ordering a blocked attempt ahead of a later redundant read). Focused offline AgentEvals/replay suites pass locally, while full-repo CI on the `9ca168c1` base hits 7 pre-existing `2026-12-01` ownership-freshness fixture expiry failures after `2026-12-31 UTC` (addressed on a separate test-fixture branch; full green CI on a combined tree remains pending). Keep it opt-in, advisory (`grants_authority: false`), and out of CI release gates.
 
 ## Gaps
 

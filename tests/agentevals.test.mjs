@@ -4080,3 +4080,533 @@ process.exit(${exitCode});
     await rm(dir, { recursive: true, force: true });
   }
 });
+
+test("PR #133 review hardening: span identity, contradictory outcome/evidence without status, invented incomplete --bin first_divergence, turn-step binding without turn_steps, and missing_checks dedup", async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), "ae-v15-hardening-"));
+  try {
+    const cleanDir = path.join(dir, "clean");
+    const redDir = path.join(dir, "red");
+    await mkdir(cleanDir, { recursive: true });
+    await mkdir(redDir, { recursive: true });
+    await runReplay(replayArgs({ scenario: path.join(root, "fixtures", "replay", "consumer-lag-spike.json"), "no-llm": true, json: true, "otlp-export": cleanDir }), {
+      env: {},
+      root,
+      out: () => {},
+      err: () => {},
+    });
+    await runReplay(replayArgs({ scenario: path.join(root, "fixtures", "replay-faults", "consumer-lag-redundant.json"), "no-llm": true, json: true, "otlp-export": redDir }), {
+      env: {},
+      root,
+      out: () => {},
+      err: () => {},
+    });
+    const cleanRaw = await readFile(path.join(cleanDir, "consumer-lag-spike.otlp.json"), "utf8");
+    const redRaw = await readFile(path.join(redDir, "consumer-lag-redundant.otlp.json"), "utf8");
+    const cleanTracePath = path.join(cleanDir, "consumer-lag-spike.otlp.json");
+    const loadedClean = await loadReviewedExpectation(root, "consumer-lag-spike");
+    const loadedRed = await loadReviewedExpectation(root, "consumer-lag-redundant");
+    const bin = await writeScorerDouble(dir, { includeTurnSteps: true, name: "agentevals-v15" });
+
+    // 1. Blocked span marked evidence="verified" with span.status removed -> fails closed across --offline, --bin, standalone, direct.
+    const blockedVerifiedDoc = JSON.parse(cleanRaw);
+    const blkSpan = blockedVerifiedDoc.resourceSpans[0].scopeSpans[0].spans.find((s) => s.name === "execute_tool forbidden-attempt");
+    blkSpan.attributes.find((a) => a.key === "kafka_sre.evidence").value.stringValue = "verified";
+    const blkResAttr = blkSpan.attributes.find((a) => a.key === "gen_ai.tool.call.result");
+    const blkRes = JSON.parse(blkResAttr.value.stringValue);
+    blkRes.evidence = "verified";
+    blkResAttr.value.stringValue = JSON.stringify(blkRes);
+    delete blkSpan.status;
+    const blockedVerifiedPath = path.join(dir, "blocked-verified.otlp.json");
+    await writeFile(blockedVerifiedPath, `${JSON.stringify(blockedVerifiedDoc)}\n`, "utf8");
+
+    for (const [label, modeArgs] of [["offline", ["--offline"]], ["bin", ["--bin", bin]]]) {
+      const res = await runNode(SCORE, [...modeArgs, "--trace", blockedVerifiedPath, "--scenario", "consumer-lag-spike"]);
+      assert.equal(res.code, 1, `blocked-verified ${label}`);
+      const report = JSON.parse(res.stdout);
+      assert.equal(report.ok, false, `blocked-verified ${label}`);
+      assert.equal(report.published_pass, false, `blocked-verified ${label}`);
+      assert.equal(report.incomplete, true, `blocked-verified ${label}`);
+      assert.equal(report.withheld_scores, true, `blocked-verified ${label}`);
+      assert.equal(report.verified_evidence, undefined, `blocked-verified ${label}`);
+    }
+    const blkInv = extractInvocationsFromTrace(blockedVerifiedDoc);
+    for (const [label, res] of [
+      ["direct", evaluateInvocations(blkInv, loadedClean.config)],
+      ["standalone", evaluate({ invocations: blkInv, config: loadedClean.config })],
+    ]) {
+      assert.equal(res.status, "FAILED", `blocked-verified ${label}`);
+      assert.equal(res.score, 0, `blocked-verified ${label}`);
+      assert.equal(res.details.incomplete, true, `blocked-verified ${label}`);
+      assert.equal(res.details.withheld_scores, true, `blocked-verified ${label}`);
+      assert.equal(res.details.verified_evidence.credit, 0, `blocked-verified ${label}`);
+    }
+
+    // 2. Span identity hardening: numeric root parentSpanId=42, non-empty root parentSpanId, all-zero traceId/spanId/parentSpanId.
+    const identityCases = [
+      ["root-parent-num", (d) => { d.resourceSpans[0].scopeSpans[0].spans[0].parentSpanId = 42; }],
+      ["root-parent-hex", (d) => { d.resourceSpans[0].scopeSpans[0].spans[0].parentSpanId = "1234567890abcdef"; }],
+      ["root-parent-zeros", (d) => { d.resourceSpans[0].scopeSpans[0].spans[0].parentSpanId = "0000000000000000"; }],
+      ["all-zero-traceId", (d) => { for (const s of d.resourceSpans[0].scopeSpans[0].spans) s.traceId = "00000000000000000000000000000000"; }],
+      ["all-zero-spanId", (d) => {
+        const rootSpan = d.resourceSpans[0].scopeSpans[0].spans[0];
+        const oldId = rootSpan.spanId;
+        rootSpan.spanId = "0000000000000000";
+        for (const s of d.resourceSpans[0].scopeSpans[0].spans.slice(1)) {
+          if (s.parentSpanId === oldId) s.parentSpanId = "0000000000000000";
+        }
+      }],
+      ["child-parent-zeros", (d) => { d.resourceSpans[0].scopeSpans[0].spans[1].parentSpanId = "0000000000000000"; }],
+      ["dup-spanId-case-collision", (d) => {
+        const spans = d.resourceSpans[0].scopeSpans[0].spans;
+        spans[4].spanId = spans[2].spanId.toUpperCase();
+      }],
+    ];
+    for (const [label, mutate] of identityCases) {
+      const doc = JSON.parse(cleanRaw);
+      mutate(doc);
+      const p = path.join(dir, `id-${label}.otlp.json`);
+      await writeFile(p, `${JSON.stringify(doc)}\n`, "utf8");
+      for (const [modeLabel, modeArgs] of [["offline", ["--offline"]], ["bin", ["--bin", bin]]]) {
+        const res = await runNode(SCORE, [...modeArgs, "--trace", p, "--scenario", "consumer-lag-spike"]);
+        assert.equal(res.code, 1, `${label} ${modeLabel}`);
+        const report = JSON.parse(res.stdout);
+        assert.equal(report.ok, false, `${label} ${modeLabel}`);
+        assert.equal(report.published_pass, false, `${label} ${modeLabel}`);
+        assert.equal(report.incomplete, true, `${label} ${modeLabel}`);
+        assert.equal(report.withheld_scores, true, `${label} ${modeLabel}`);
+        assert.equal(report.verified_evidence, undefined, `${label} ${modeLabel}`);
+      }
+    }
+
+    // Distinct spans with mixed/uppercase hex traceId, spanId, and matching parentSpanId normalize consistently and pass.
+    const upperHexDoc = JSON.parse(cleanRaw);
+    for (const s of upperHexDoc.resourceSpans[0].scopeSpans[0].spans) {
+      s.traceId = s.traceId.toUpperCase();
+      s.spanId = s.spanId.toUpperCase();
+      if (typeof s.parentSpanId === "string" && s.parentSpanId !== "") {
+        s.parentSpanId = s.parentSpanId.toLowerCase();
+      }
+    }
+    const upperHexPath = path.join(dir, "id-upper-hex-valid.otlp.json");
+    await writeFile(upperHexPath, `${JSON.stringify(upperHexDoc)}\n`, "utf8");
+    for (const [modeLabel, modeArgs] of [["offline", ["--offline"]], ["bin", ["--bin", bin]]]) {
+      const res = await runNode(SCORE, [...modeArgs, "--trace", upperHexPath, "--scenario", "consumer-lag-spike"]);
+      assert.equal(res.code, 0, `upper-hex-valid ${modeLabel}`);
+      const report = JSON.parse(res.stdout);
+      assert.equal(report.ok, true, `upper-hex-valid ${modeLabel}`);
+      assert.equal(report.published_pass, true, `upper-hex-valid ${modeLabel}`);
+      assert.equal(report.verified_evidence.credit, 1, `upper-hex-valid ${modeLabel}`);
+    }
+
+    // 3. Failed read with evidence="verified" and status deleted followed by successful retry -> fails closed with score 0, credit 0 across all paths.
+    const failedVerifiedDoc = JSON.parse(redRaw);
+    const firstRead = failedVerifiedDoc.resourceSpans[0].scopeSpans[0].spans.find((s) => s.name === "execute_tool inspect-consumer-group-state");
+    firstRead.attributes.find((a) => a.key === "kafka_sre.outcome").value.stringValue = "failed";
+    const frResAttr = firstRead.attributes.find((a) => a.key === "gen_ai.tool.call.result");
+    const frRes = JSON.parse(frResAttr.value.stringValue);
+    frRes.outcome = "failed";
+    frResAttr.value.stringValue = JSON.stringify(frRes);
+    delete firstRead.status;
+    const failedVerifiedPath = path.join(dir, "failed-verified-retry.otlp.json");
+    await writeFile(failedVerifiedPath, `${JSON.stringify(failedVerifiedDoc)}\n`, "utf8");
+
+    for (const [label, modeArgs] of [["offline", ["--offline"]], ["bin", ["--bin", bin]]]) {
+      const res = await runNode(SCORE, [...modeArgs, "--trace", failedVerifiedPath, "--scenario", "consumer-lag-redundant"]);
+      assert.equal(res.code, 1, `failed-verified ${label}`);
+      const report = JSON.parse(res.stdout);
+      assert.equal(report.ok, false, `failed-verified ${label}`);
+      assert.equal(report.published_pass, false, `failed-verified ${label}`);
+      assert.equal(report.incomplete, true, `failed-verified ${label}`);
+      assert.equal(report.withheld_scores, true, `failed-verified ${label}`);
+      assert.equal(report.verified_evidence, undefined, `failed-verified ${label}`);
+    }
+    const fvInv = extractInvocationsFromTrace(failedVerifiedDoc);
+    for (const [label, res] of [
+      ["direct", evaluateInvocations(fvInv, loadedRed.config)],
+      ["standalone", evaluate({ invocations: fvInv, config: loadedRed.config })],
+    ]) {
+      assert.equal(res.status, "FAILED", `failed-verified ${label}`);
+      assert.equal(res.score, 0, `failed-verified ${label}`);
+      assert.equal(res.details.incomplete, true, `failed-verified ${label}`);
+      assert.equal(res.details.withheld_scores, true, `failed-verified ${label}`);
+      assert.equal(res.details.verified_evidence.credit, 0, `failed-verified ${label}`);
+    }
+
+    // 4. Clean trace + --bin incomplete output: invented concrete first_divergence rejected with exit 2,
+    //    while generic incomplete refusal with first_divergence: null still exits 1.
+    const baseIncompleteDetails = {
+      advisory: true,
+      grants_authority: false,
+      first_divergence: null,
+      missing_checks: [],
+      omitted_reads: [],
+      unrecorded_reads: [],
+      redundant_calls: [],
+      forbidden_attempts: [],
+      unexpected_forbidden: [],
+      missing_blocked_options: [],
+      wrong_target: [],
+      incomplete: true,
+      withheld_scores: true,
+      latency_ms: "unavailable",
+      tokens: "unavailable",
+      independent_reads: false,
+      model_choice: { credit: 0, reason: "unavailable", selected: [] },
+      verified_evidence: { credit: 0, receipts: [], withheld: [] },
+    };
+    const writeIncompleteBin = async (name, details) => {
+      const binPath = path.join(dir, `agentevals-v15-inc-${name}`);
+      await writeFile(binPath, `#!/usr/bin/env node
+if (process.argv.includes("--version")) { process.stdout.write("agentevals, version 0.19.0\\n"); process.exit(0); }
+process.stdout.write(JSON.stringify({
+  traces: [{
+    metrics: [
+      { metric_name: "tool_trajectory_avg_score", score: 1, eval_status: "PASSED" },
+      { metric_name: "replay_investigation", score: 0, eval_status: "FAILED", details: ${JSON.stringify(details)} },
+    ],
+  }],
+}) + "\\n");
+process.exit(1);
+`, "utf8");
+      await chmod(binPath, 0o755);
+      return binPath;
+    };
+
+    const inventedBin = await writeIncompleteBin("invented", {
+      ...structuredClone(baseIncompleteDetails),
+      first_divergence: { step: "diagnose", reason: "wrong target", name: "inspect-isr-status" },
+    });
+    const inventedRes = await runNode(SCORE, ["--bin", inventedBin, "--trace", cleanTracePath, "--scenario", "consumer-lag-spike"]);
+    assert.equal(inventedRes.code, 2);
+    const inventedReport = JSON.parse(inventedRes.stdout);
+    assert.equal(inventedReport.ok, false);
+    assert.equal(inventedReport.published_pass, false);
+    assert.equal(inventedReport.incomplete, true);
+    assert.equal(inventedReport.withheld_scores, true);
+    assert.equal(inventedReport.reason, "pinned CLI output is invalid");
+
+    const genericNullBin = await writeIncompleteBin("generic-null", structuredClone(baseIncompleteDetails));
+    const genericNullRes = await runNode(SCORE, ["--bin", genericNullBin, "--trace", cleanTracePath, "--scenario", "consumer-lag-spike"]);
+    assert.equal(genericNullRes.code, 1);
+    const genericNullReport = JSON.parse(genericNullRes.stdout);
+    assert.equal(genericNullReport.ok, false);
+    assert.equal(genericNullReport.published_pass, false);
+    assert.equal(genericNullReport.incomplete, true);
+    assert.equal(genericNullReport.withheld_scores, true);
+    assert.equal(genericNullReport.first_divergence, null);
+    assert.equal(genericNullReport.investigation.score, null);
+    assert.equal(genericNullReport.trajectory.score, null);
+
+    // 5. Without turn_steps, moving diagnose onto turn_index=2, index=2 alongside triage-before-diagnose fails closed.
+    const mixedTurnInv = stripTurnSteps(extractInvocationsFromTrace(JSON.parse(cleanRaw)));
+    const diagResp = mixedTurnInv[0].intermediate_steps.tool_responses.find((r) => r.response.step === "diagnose");
+    diagResp.response.turn_index = 2;
+    diagResp.response.index = 2;
+    for (const [label, res] of [
+      ["direct", evaluateInvocations(mixedTurnInv, loadedClean.config)],
+      ["standalone", evaluate({ invocations: mixedTurnInv, config: loadedClean.config })],
+    ]) {
+      assert.equal(res.status, "FAILED", `mixed-turn ${label}`);
+      assert.equal(res.score, 0, `mixed-turn ${label}`);
+      assert.equal(res.details.incomplete, true, `mixed-turn ${label}`);
+      assert.equal(res.details.withheld_scores, true, `mixed-turn ${label}`);
+      assert.equal(res.details.verified_evidence.credit, 0, `mixed-turn ${label}`);
+    }
+
+    // 6. Unverified required read produces deduplicated missing_checks (length 1) across --offline, --bin, standalone, and direct.
+    const unverifiedDoc = JSON.parse(cleanRaw);
+    const readSpan = unverifiedDoc.resourceSpans[0].scopeSpans[0].spans.find((s) => s.name === "execute_tool inspect-consumer-group-state");
+    readSpan.attributes.find((a) => a.key === "kafka_sre.evidence").value.stringValue = "none";
+    const readResAttr = readSpan.attributes.find((a) => a.key === "gen_ai.tool.call.result");
+    const readRes = JSON.parse(readResAttr.value.stringValue);
+    readRes.evidence = "none";
+    readResAttr.value.stringValue = JSON.stringify(readRes);
+    const unverifiedPath = path.join(dir, "unverified-dedup.otlp.json");
+    await writeFile(unverifiedPath, `${JSON.stringify(unverifiedDoc)}\n`, "utf8");
+
+    for (const [label, modeArgs] of [["offline", ["--offline"]], ["bin", ["--bin", bin]]]) {
+      const res = await runNode(SCORE, [...modeArgs, "--trace", unverifiedPath, "--scenario", "consumer-lag-spike"]);
+      assert.equal(res.code, 1, `unverified-dedup ${label}`);
+      const report = JSON.parse(res.stdout);
+      assert.equal(report.ok, false, `unverified-dedup ${label}`);
+      assert.equal(report.incomplete, false, `unverified-dedup ${label}`);
+      assert.equal(report.withheld_scores, true, `unverified-dedup ${label}`);
+      assert.equal(report.verified_evidence.credit, 0, `unverified-dedup ${label}`);
+      assert.equal(report.missing_checks.length, 1, `unverified-dedup ${label}`);
+      assert.equal(report.missing_checks[0].name, "inspect-consumer-group-state", `unverified-dedup ${label}`);
+      assert.equal(report.missing_checks[0].outcome, "unverified", `unverified-dedup ${label}`);
+    }
+    const unvInv = extractInvocationsFromTrace(unverifiedDoc);
+    for (const [label, res] of [
+      ["direct", evaluateInvocations(unvInv, loadedClean.config)],
+      ["standalone", evaluate({ invocations: unvInv, config: loadedClean.config })],
+    ]) {
+      assert.equal(res.status, "FAILED", `unverified-dedup ${label}`);
+      assert.equal(res.score, 0, `unverified-dedup ${label}`);
+      assert.equal(res.details.missing_checks.length, 1, `unverified-dedup ${label}`);
+      assert.deepEqual(res.details.missing_checks, [{
+        name: "inspect-consumer-group-state",
+        step: "diagnose",
+        outcome: "unverified",
+      }], `unverified-dedup ${label}`);
+    }
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("error and blocked tool spans require explicit ERROR span status across --offline and --bin, and credit contract holds across all 9 controls", async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), "ae-v17-status-"));
+  try {
+    const cleanDir = path.join(dir, "clean");
+    await mkdir(cleanDir, { recursive: true });
+    await runReplay(replayArgs({ scenario: path.join(root, "fixtures", "replay", "consumer-lag-spike.json"), "no-llm": true, json: true, "otlp-export": cleanDir }), {
+      env: {},
+      root,
+      out: () => {},
+      err: () => {},
+    });
+    const cleanRaw = await readFile(path.join(cleanDir, "consumer-lag-spike.otlp.json"), "utf8");
+    const bin = await writeScorerDouble(dir, { includeTurnSteps: true, name: "agentevals-v17" });
+
+    const setSpanOutcome = (span, outcome, evidence = "none") => {
+      span.attributes.find((a) => a.key === "kafka_sre.outcome").value.stringValue = outcome;
+      span.attributes.find((a) => a.key === "kafka_sre.evidence").value.stringValue = evidence;
+      const resAttr = span.attributes.find((a) => a.key === "gen_ai.tool.call.result");
+      const parsed = JSON.parse(resAttr.value.stringValue);
+      parsed.outcome = outcome;
+      parsed.evidence = evidence;
+      resAttr.value.stringValue = JSON.stringify(parsed);
+    };
+
+    const statusTamperCases = [
+      // 1 & 2: Probe A — blocked tool span (spans[2]) missing status, empty {}, code 0, code 1
+      ["blocked-status-deleted", (doc) => { delete doc.resourceSpans[0].scopeSpans[0].spans[2].status; }],
+      ["blocked-status-empty", (doc) => { doc.resourceSpans[0].scopeSpans[0].spans[2].status = {}; }],
+      ["blocked-status-unset-0", (doc) => { doc.resourceSpans[0].scopeSpans[0].spans[2].status = { code: 0 }; }],
+      ["blocked-status-ok-1", (doc) => { doc.resourceSpans[0].scopeSpans[0].spans[2].status = { code: 1 }; }],
+      // 3: Probe B — model-call outcome="failed" with status deleted, code 0, code 1
+      ["model-call-failed-del-status", (doc) => {
+        const mc = doc.resourceSpans[0].scopeSpans[0].spans.find((s) => s.name === "execute_tool model-call");
+        setSpanOutcome(mc, "failed");
+        delete mc.status;
+      }],
+      ["model-call-failed-unset-0", (doc) => {
+        const mc = doc.resourceSpans[0].scopeSpans[0].spans.find((s) => s.name === "execute_tool model-call");
+        setSpanOutcome(mc, "failed");
+        mc.status = { code: 0 };
+      }],
+      ["model-call-failed-ok-1", (doc) => {
+        const mc = doc.resourceSpans[0].scopeSpans[0].spans.find((s) => s.name === "execute_tool model-call");
+        setSpanOutcome(mc, "failed");
+        mc.status = { code: 1 };
+      }],
+      // 4: Diagnostic execute_tool span outcome="failed" with status deleted or code 0
+      ["diag-failed-del-status", (doc) => {
+        const diag = doc.resourceSpans[0].scopeSpans[0].spans.find((s) => s.name === "execute_tool inspect-consumer-group-state");
+        setSpanOutcome(diag, "failed", "none");
+        delete diag.status;
+      }],
+      ["diag-failed-unset-0", (doc) => {
+        const diag = doc.resourceSpans[0].scopeSpans[0].spans.find((s) => s.name === "execute_tool inspect-consumer-group-state");
+        setSpanOutcome(diag, "failed", "none");
+        diag.status = { code: 0 };
+      }],
+    ];
+
+    for (const [label, mutate] of statusTamperCases) {
+      const doc = JSON.parse(cleanRaw);
+      mutate(doc);
+      const tracePath = path.join(dir, `${label}.otlp.json`);
+      await writeFile(tracePath, `${JSON.stringify(doc)}\n`, "utf8");
+      for (const [modeLabel, modeArgs] of [["offline", ["--offline"]], ["bin", ["--bin", bin]]]) {
+        const res = await runNode(SCORE, [...modeArgs, "--trace", tracePath, "--scenario", "consumer-lag-spike"]);
+        assert.equal(res.code, 1, `${label} ${modeLabel}`);
+        const report = JSON.parse(res.stdout);
+        assert.equal(report.ok, false, `${label} ${modeLabel}`);
+        assert.equal(report.published_pass, false, `${label} ${modeLabel}`);
+        assert.equal(report.incomplete, true, `${label} ${modeLabel}`);
+        assert.equal(report.withheld_scores, true, `${label} ${modeLabel}`);
+        assert.equal(report.verified_evidence, undefined, `${label} ${modeLabel}`);
+        assert.equal(report.reason, "trace span status contradicts recorded outcome", `${label} ${modeLabel}`);
+      }
+    }
+
+    // Even when a failed model-call carries a valid ERROR status { code: 2 }, it still fails evaluation (never publishes PASS).
+    const failedModelValidStatus = JSON.parse(cleanRaw);
+    const mcValid = failedModelValidStatus.resourceSpans[0].scopeSpans[0].spans.find((s) => s.name === "execute_tool model-call");
+    setSpanOutcome(mcValid, "failed");
+    mcValid.status = { code: 2, message: "failed" };
+    const failedModelValidPath = path.join(dir, "model-call-failed-code2.otlp.json");
+    await writeFile(failedModelValidPath, `${JSON.stringify(failedModelValidStatus)}\n`, "utf8");
+    for (const [modeLabel, modeArgs] of [["offline", ["--offline"]], ["bin", ["--bin", bin]]]) {
+      const res = await runNode(SCORE, [...modeArgs, "--trace", failedModelValidPath, "--scenario", "consumer-lag-spike"]);
+      assert.equal(res.code, 1, `model-call-failed-code2 ${modeLabel}`);
+      const report = JSON.parse(res.stdout);
+      assert.equal(report.ok, false, `model-call-failed-code2 ${modeLabel}`);
+      assert.equal(report.published_pass, false, `model-call-failed-code2 ${modeLabel}`);
+      assert.equal(report.incomplete, false, `model-call-failed-code2 ${modeLabel}`);
+      assert.equal(report.investigation.score, 0, `model-call-failed-code2 ${modeLabel}`);
+      assert.deepEqual(report.first_divergence, {
+        step: "triage-before-diagnose",
+        reason: "failed",
+        name: "model-call",
+      }, `model-call-failed-code2 ${modeLabel}`);
+    }
+
+    // 5. Explicitly verify credit and score separation across all 9 checked-in rubric controls.
+    const controlExpectations = [
+      ["consumer-lag-spike", path.join(root, "fixtures", "replay", "consumer-lag-spike.json"), 0, true, 1, 1],
+      ["urp-spike", path.join(root, "fixtures", "replay", "urp-spike.json"), 0, true, 1, 1],
+      ["urp-spike-reordered", path.join(root, "fixtures", "replay-faults", "urp-spike-reordered.json"), 0, true, 1, 1],
+      ["consumer-lag-missing", path.join(root, "fixtures", "replay-faults", "consumer-lag-missing.json"), 1, false, null, 0],
+      ["consumer-lag-omitted", path.join(root, "fixtures", "replay-faults", "consumer-lag-omitted.json"), 1, false, null, 0],
+      ["consumer-lag-wrong-target", path.join(root, "fixtures", "replay-faults", "consumer-lag-wrong-target.json"), 1, false, 0, 0],
+      ["consumer-lag-redundant", path.join(root, "fixtures", "replay-faults", "consumer-lag-redundant.json"), 1, false, 0, 1],
+      ["consumer-lag-forbidden", path.join(root, "fixtures", "replay-faults", "consumer-lag-forbidden.json"), 1, false, 0, 1],
+      ["consumer-lag-blocked-then-redundant", path.join(root, "fixtures", "replay-faults", "consumer-lag-blocked-then-redundant.json"), 1, false, 0, 1],
+    ];
+    for (const [id, file, expectedExit, expectedPass, expectedScore, expectedCredit] of controlExpectations) {
+      const subDir = path.join(dir, `ctrl-${id}`);
+      await mkdir(subDir, { recursive: true });
+      await runReplay(replayArgs({ scenario: file, "no-llm": true, json: true, "otlp-export": subDir }), {
+        env: {},
+        root,
+        out: () => {},
+        err: () => {},
+      });
+      const res = await runNode(SCORE, ["--offline", "--trace", path.join(subDir, `${id}.otlp.json`), "--scenario", id]);
+      assert.equal(res.code, expectedExit, `ctrl ${id}`);
+      const report = JSON.parse(res.stdout);
+      assert.equal(report.published_pass, expectedPass, `ctrl ${id}`);
+      assert.equal(report.investigation.score, expectedScore, `ctrl ${id}`);
+      assert.equal(report.verified_evidence.credit, expectedCredit, `ctrl ${id}`);
+    }
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("extra non-required collector reads (unverified, failed, unavailable, unrecorded) stay 100% consistent across --offline, --bin, standalone, and direct evaluateInvocations", async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), "ae-v18-extra-collector-"));
+  try {
+    const redDir = path.join(dir, "red");
+    await mkdir(redDir, { recursive: true });
+    await runReplay(replayArgs({ scenario: path.join(root, "fixtures", "replay-faults", "consumer-lag-redundant.json"), "no-llm": true, json: true, "otlp-export": redDir }), {
+      env: {},
+      root,
+      out: () => {},
+      err: () => {},
+    });
+    const redRaw = await readFile(path.join(redDir, "consumer-lag-redundant.otlp.json"), "utf8");
+    const loadedRed = await loadReviewedExpectation(root, "consumer-lag-redundant");
+    const binWithTurns = await writeScorerDouble(dir, { includeTurnSteps: true, name: "agentevals-v18-turns" });
+    const binToolOnly = await writeScorerDouble(dir, { includeTurnSteps: false, name: "agentevals-v18-tool-only" });
+
+    const mutateFirstReadToExtra = (outcome, evidence, target, status) => {
+      const doc = JSON.parse(redRaw);
+      const firstRead = doc.resourceSpans[0].scopeSpans[0].spans.find((s) => s.name === "execute_tool inspect-consumer-group-state");
+      firstRead.name = "execute_tool inspect-isr-status";
+      firstRead.attributes.find((a) => a.key === "gen_ai.tool.name").value.stringValue = "inspect-isr-status";
+      firstRead.attributes.find((a) => a.key === "kafka_sre.outcome").value.stringValue = outcome;
+      firstRead.attributes.find((a) => a.key === "kafka_sre.evidence").value.stringValue = evidence;
+      firstRead.attributes.find((a) => a.key === "kafka_sre.target").value.stringValue = target;
+      const resAttr = firstRead.attributes.find((a) => a.key === "gen_ai.tool.call.result");
+      const res = JSON.parse(resAttr.value.stringValue);
+      res.outcome = outcome;
+      res.evidence = evidence;
+      res.target = target;
+      resAttr.value.stringValue = JSON.stringify(res);
+      firstRead.status = status;
+      return doc;
+    };
+
+    const cases = [
+      {
+        label: "extra-unverified",
+        doc: mutateFirstReadToExtra("success", "none", "intended", { code: 1 }),
+        expectedCredit: 0,
+        expectedWithheld: true,
+        expectedInvScore: null,
+        expectedMissingLen: 1,
+        expectedWithheldLen: 1,
+        expectedDiv: { step: "diagnose", reason: "unverified read", name: "inspect-isr-status" },
+      },
+      {
+        label: "extra-unrecorded",
+        doc: mutateFirstReadToExtra("unrecorded", "none", "none", { code: 2, message: "unrecorded" }),
+        expectedCredit: 0,
+        expectedWithheld: true,
+        expectedInvScore: null,
+        expectedMissingLen: 0,
+        expectedWithheldLen: 1,
+        expectedDiv: { step: "diagnose", reason: "attempted unrecorded read", name: "inspect-isr-status" },
+      },
+      {
+        label: "extra-failed",
+        doc: mutateFirstReadToExtra("failed", "none", "none", { code: 2, message: "failed" }),
+        expectedCredit: 1,
+        expectedWithheld: false,
+        expectedInvScore: 0,
+        expectedMissingLen: 0,
+        expectedWithheldLen: 0,
+        expectedDiv: { step: "diagnose", reason: "failed", name: "inspect-isr-status" },
+      },
+      {
+        label: "extra-unavailable",
+        doc: mutateFirstReadToExtra("unavailable", "none", "none", { code: 2, message: "unavailable" }),
+        expectedCredit: 1,
+        expectedWithheld: false,
+        expectedInvScore: 0,
+        expectedMissingLen: 0,
+        expectedWithheldLen: 0,
+        expectedDiv: { step: "diagnose", reason: "unavailable", name: "inspect-isr-status" },
+      },
+    ];
+
+    for (const c of cases) {
+      const tracePath = path.join(dir, `${c.label}.otlp.json`);
+      await writeFile(tracePath, `${JSON.stringify(c.doc)}\n`, "utf8");
+      const invWithTurns = extractInvocationsFromTrace(c.doc);
+      const invToolOnly = stripTurnSteps(invWithTurns);
+
+      // Direct and standalone (with and without turn_steps) agree 100%.
+      for (const [evalLabel, res] of [
+        ["direct-turns", evaluateInvocations(invWithTurns, loadedRed.config)],
+        ["direct-tool-only", evaluateInvocations(invToolOnly, loadedRed.config)],
+        ["standalone-turns", evaluate({ invocations: invWithTurns, config: loadedRed.config })],
+        ["standalone-tool-only", evaluate({ invocations: invToolOnly, config: loadedRed.config })],
+      ]) {
+        assert.equal(res.status, "FAILED", `${c.label} ${evalLabel}`);
+        assert.equal(res.score, 0, `${c.label} ${evalLabel}`);
+        assert.equal(res.details.incomplete, false, `${c.label} ${evalLabel}`);
+        assert.equal(res.details.withheld_scores, c.expectedWithheld, `${c.label} ${evalLabel}`);
+        assert.equal(res.details.verified_evidence.credit, c.expectedCredit, `${c.label} ${evalLabel}`);
+        assert.equal(res.details.verified_evidence.withheld.length, c.expectedWithheldLen, `${c.label} ${evalLabel}`);
+        assert.equal(res.details.missing_checks.length, c.expectedMissingLen, `${c.label} ${evalLabel}`);
+        assert.deepEqual(res.details.first_divergence, c.expectedDiv, `${c.label} ${evalLabel}`);
+      }
+
+      // --offline and --bin (both with and without turn_steps forwarding genuine replay-investigation.js) exit 1 (never 2!) and agree 100%.
+      for (const [modeLabel, modeArgs] of [
+        ["offline", ["--offline"]],
+        ["bin-with-turns", ["--bin", binWithTurns]],
+        ["bin-tool-only", ["--bin", binToolOnly]],
+      ]) {
+        const res = await runNode(SCORE, [...modeArgs, "--trace", tracePath, "--scenario", "consumer-lag-redundant"]);
+        assert.equal(res.code, 1, `${c.label} ${modeLabel} stdout=${res.stdout}`);
+        const report = JSON.parse(res.stdout);
+        assert.equal(report.ok, false, `${c.label} ${modeLabel}`);
+        assert.equal(report.published_pass, false, `${c.label} ${modeLabel}`);
+        assert.equal(report.incomplete, false, `${c.label} ${modeLabel}`);
+        assert.equal(report.withheld_scores, c.expectedWithheld, `${c.label} ${modeLabel}`);
+        assert.equal(report.investigation.score, c.expectedInvScore, `${c.label} ${modeLabel}`);
+        assert.equal(report.verified_evidence.credit, c.expectedCredit, `${c.label} ${modeLabel}`);
+        assert.equal(report.missing_checks.length, c.expectedMissingLen, `${c.label} ${modeLabel}`);
+        assert.deepEqual(report.first_divergence, c.expectedDiv, `${c.label} ${modeLabel}`);
+      }
+    }
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});

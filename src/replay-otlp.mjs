@@ -89,6 +89,7 @@ export const REPORT_REASONS = Object.freeze([
   "invalid evaluator config",
   "invalid invocation",
   "trace has no turns",
+  "failed",
 ]);
 
 export const OTLP_EXPORT_ERRORS = Object.freeze(new Map([
@@ -172,8 +173,9 @@ const REVIEWED_SET = new Set(REVIEWED_SCENARIO_IDS);
 const TURN_SET = new Set(REVIEWED_TURN_IDS);
 const COLLECTOR = /^ksre:collector\/([a-z0-9][a-z0-9-]{0,100})$/;
 const SCENARIO_ID = /^[a-z0-9][a-z0-9-]{0,63}$/;
-const HEX_32 = /^[0-9a-f]{32}$/;
-const HEX_16 = /^[0-9a-f]{16}$/;
+const HEX_32 = /^[0-9a-fA-F]{32}$/;
+const HEX_16 = /^[0-9a-fA-F]{16}$/;
+const ALL_ZEROS = /^0+$/;
 const CLI_METRIC_ALLOWLIST = new Set(["tool_trajectory_avg_score", "replay_investigation"]);
 const CLI_EVAL_STATUS_ALLOWLIST = new Set(["PASSED", "FAILED"]);
 const OTLP_STATUS_CODES = Object.freeze(new Map([
@@ -1049,14 +1051,30 @@ function parseSpanStatus(span) {
   return { ok: true, code: normalized, message: span.status.message };
 }
 
+function isConsistentToolReceipt(toolName, outcome, evidence, target) {
+  if (evidence !== "verified" && evidence !== "none") return false;
+  if (evidence === "verified") {
+    if (outcome !== "success") return false;
+    if (NON_COLLECTOR_TOOLS.has(toolName)) return false;
+    if (target !== "intended") return false;
+  }
+  return true;
+}
+
+function normalizeHexId(value, pattern) {
+  if (typeof value !== "string" || !pattern.test(value) || ALL_ZEROS.test(value)) return null;
+  return value.toLowerCase();
+}
+
 function validateSpanIdentityAndConsistency(spans, counts) {
   const root = spans[0];
-  if (typeof root.traceId !== "string" || !HEX_32.test(root.traceId)) {
+  const traceId = normalizeHexId(root.traceId, HEX_32);
+  const rootSpanId = normalizeHexId(root.spanId, HEX_16);
+  if (!traceId || !rootSpanId) {
     return { ok: false, reason: "trace has invalid span identity" };
   }
   const rootBounds = parseNanoBounds(root);
   if (!rootBounds) return { ok: false, reason: "trace has invalid span timestamps" };
-  const traceId = root.traceId;
   const seenSpanIds = new Set();
   let rootCount = 0;
   const turnsBySpanId = new Map();
@@ -1068,22 +1086,35 @@ function validateSpanIdentityAndConsistency(spans, counts) {
   const orderedTools = [];
 
   for (const span of spans) {
-    if (span.traceId !== traceId) return { ok: false, reason: "trace has mismatched traceId" };
-    if (typeof span.spanId !== "string" || !HEX_16.test(span.spanId)) {
+    const spanTraceId = normalizeHexId(span.traceId, HEX_32);
+    if (!spanTraceId) return { ok: false, reason: "trace has invalid span identity" };
+    if (spanTraceId !== traceId) return { ok: false, reason: "trace has mismatched traceId" };
+    const spanId = normalizeHexId(span.spanId, HEX_16);
+    if (!spanId) {
       return { ok: false, reason: "trace has invalid span identity" };
     }
-    if (seenSpanIds.has(span.spanId)) {
+    if (typeof span.name !== "string" || span.name.trim() === "") {
+      return { ok: false, reason: "trace has invalid span identity" };
+    }
+    if (span.kind !== undefined && (!Number.isSafeInteger(span.kind) || span.kind < 0 || span.kind > 5)) {
+      return { ok: false, reason: "trace has invalid span identity" };
+    }
+    if (seenSpanIds.has(spanId)) {
       return { ok: false, reason: "trace has duplicate spanId" };
     }
-    seenSpanIds.add(span.spanId);
+    seenSpanIds.add(spanId);
     const bounds = parseNanoBounds(span);
     if (!bounds) return { ok: false, reason: "trace has invalid span timestamps" };
     const eventTimeCheck = validateSpanEventTimestamps(span, bounds);
     if (!eventTimeCheck.ok) return eventTimeCheck;
     const spanStatus = parseSpanStatus(span);
     if (!spanStatus.ok) return spanStatus;
+    if (span.parentSpanId !== undefined && typeof span.parentSpanId !== "string") {
+      return { ok: false, reason: "trace has invalid span identity" };
+    }
     const hasParent = typeof span.parentSpanId === "string" && span.parentSpanId !== "";
-    if (hasParent && !HEX_16.test(span.parentSpanId)) {
+    const parentSpanId = hasParent ? normalizeHexId(span.parentSpanId, HEX_16) : "";
+    if (hasParent && !parentSpanId) {
       return { ok: false, reason: "trace has invalid span identity" };
     }
     const op = spanAttr(span, "gen_ai.operation.name")?.stringValue;
@@ -1098,7 +1129,7 @@ function validateSpanIdentityAndConsistency(spans, counts) {
       continue;
     }
     if (op === "turn") {
-      if (span.parentSpanId !== root.spanId) {
+      if (parentSpanId !== rootSpanId) {
         return { ok: false, reason: "trace has invalid turn parent" };
       }
       if (bounds.startNs < rootBounds.startNs || bounds.endNs > rootBounds.endNs) {
@@ -1152,9 +1183,9 @@ function validateSpanIdentityAndConsistency(spans, counts) {
         startNs: bounds.startNs,
         endNs: bounds.endNs,
       };
-      turnsBySpanId.set(span.spanId, turnInfo);
+      turnsBySpanId.set(spanId, turnInfo);
       orderedTurns.push(turnInfo);
-      toolIndicesByTurn.set(span.spanId, new Set());
+      toolIndicesByTurn.set(spanId, new Set());
       continue;
     }
     if (op !== "execute_tool") {
@@ -1176,7 +1207,8 @@ function validateSpanIdentityAndConsistency(spans, counts) {
 
   for (const span of spans) {
     if (spanAttr(span, "gen_ai.operation.name")?.stringValue !== "execute_tool") continue;
-    const parentTurn = turnsBySpanId.get(span.parentSpanId);
+    const parentSpanId = normalizeHexId(span.parentSpanId, HEX_16);
+    const parentTurn = parentSpanId ? turnsBySpanId.get(parentSpanId) : null;
     if (!parentTurn) return { ok: false, reason: "trace has orphan tool span" };
 
     const bounds = parseNanoBounds(span);
@@ -1229,12 +1261,13 @@ function validateSpanIdentityAndConsistency(spans, counts) {
     }
 
     if (
-      typeof attrOutcome !== "string" || result.outcome !== attrOutcome
+      typeof attrOutcome !== "string" || !OUTCOME_SET.has(attrOutcome) || result.outcome !== attrOutcome
       || typeof attrEvidence !== "string" || result.evidence !== attrEvidence
+      || !isConsistentToolReceipt(toolName, attrOutcome, attrEvidence, attrTarget)
       || typeof attrStep !== "string" || result.step !== attrStep
       || attrStep !== parentTurn.step
-      || typeof attrSelector !== "string" || result.selector !== attrSelector
-      || typeof attrTarget !== "string" || result.target !== attrTarget
+      || typeof attrSelector !== "string" || !SELECTOR_SET.has(attrSelector) || result.selector !== attrSelector
+      || typeof attrTarget !== "string" || !TARGET_SET.has(attrTarget) || result.target !== attrTarget
       || !Number.isSafeInteger(attrIndex) || attrIndex < 1 || result.index !== attrIndex
       || !Number.isSafeInteger(result.turn_index) || result.turn_index < 1 || result.turn_index !== parentTurn.turnIdx
     ) {
@@ -1260,11 +1293,11 @@ function validateSpanIdentityAndConsistency(spans, counts) {
     if (toolStatus.code === "ERROR" && (isCleanOutcome || attrEvidence === "verified")) {
       return { ok: false, reason: "trace span status contradicts recorded outcome" };
     }
-    if (toolStatus.code === "OK" && isErrorOutcome) {
+    if (isErrorOutcome && toolStatus.code !== "ERROR") {
       return { ok: false, reason: "trace span status contradicts recorded outcome" };
     }
 
-    const usedIndices = toolIndicesByTurn.get(span.parentSpanId);
+    const usedIndices = toolIndicesByTurn.get(parentSpanId);
     if (usedIndices.has(attrIndex)) {
       return { ok: false, reason: "trace has duplicate step index" };
     }
@@ -1371,7 +1404,8 @@ export function extractInvocationsFromTrace(document) {
       ? Number(rawTurnIdx)
       : fallbackTurnIdx;
     const step = allowTurnId(spanAttr(span, "kafka_sre.step")?.stringValue ?? "");
-    turnOrder.set(span.spanId, turnIdx);
+    const turnSpanId = typeof span.spanId === "string" ? span.spanId.toLowerCase() : "";
+    turnOrder.set(turnSpanId, turnIdx);
     turnSteps.push({ turn_index: turnIdx, step });
   }
   turnSteps.sort((a, b) => a.turn_index - b.turn_index);
@@ -1395,7 +1429,8 @@ export function extractInvocationsFromTrace(document) {
         response = parsed.value;
       }
     }
-    const turnIdx = turnOrder.get(span.parentSpanId) ?? Number.MAX_SAFE_INTEGER;
+    const parentId = typeof span.parentSpanId === "string" ? span.parentSpanId.toLowerCase() : "";
+    const turnIdx = turnOrder.get(parentId) ?? Number.MAX_SAFE_INTEGER;
     const rawIdx = spanAttr(span, "kafka_sre.index")?.intValue;
     const stepIdx = rawIdx !== undefined && /^[0-9]+$/.test(String(rawIdx))
       ? Number(rawIdx)
@@ -1632,6 +1667,8 @@ export function evaluateInvocations(invocationsInput, configInput = {}, { thresh
     }
     const seenTurnIndexPairs = new Set();
     const indicesByTurn = new Map();
+    const stepByTurnIndex = new Map();
+    const turnIndexByStep = new Map();
     const items = calls.map((call, index) => {
       const id = typeof call?.id === "string" && call.id !== "" ? call.id : "";
       const uniqueCall = Boolean(id) && callIdCounts.get(id) === 1;
@@ -1659,6 +1696,7 @@ export function evaluateInvocations(invocationsInput, configInput = {}, { thresh
         && typeof result.step === "string" && TURN_SET.has(result.step)
         && typeof result.selector === "string" && SELECTOR_SET.has(result.selector)
         && typeof result.target === "string" && TARGET_SET.has(result.target)
+        && isConsistentToolReceipt(callName, result.outcome, result.evidence, result.target)
         && validTurnIndex
         && validStepIndex;
       let duplicatePair = false;
@@ -1667,11 +1705,21 @@ export function evaluateInvocations(invocationsInput, configInput = {}, { thresh
           ambiguous = true;
         } else {
           const pairKey = `${result.turn_index}:${result.index}`;
-          if (seenTurnIndexPairs.has(pairKey)) {
+          const recordedStepForTurn = stepByTurnIndex.get(result.turn_index);
+          const recordedTurnForStep = (result.step !== "other" && result.step !== "turn")
+            ? turnIndexByStep.get(result.step)
+            : undefined;
+          const conflictingTurnStep = (recordedStepForTurn !== undefined && recordedStepForTurn !== result.step)
+            || (recordedTurnForStep !== undefined && recordedTurnForStep !== result.turn_index);
+          if (seenTurnIndexPairs.has(pairKey) || conflictingTurnStep) {
             ambiguous = true;
             duplicatePair = true;
           } else {
             seenTurnIndexPairs.add(pairKey);
+            stepByTurnIndex.set(result.turn_index, result.step);
+            if (result.step !== "other" && result.step !== "turn") {
+              turnIndexByStep.set(result.step, result.turn_index);
+            }
             let turnIndices = indicesByTurn.get(result.turn_index);
             if (!turnIndices) {
               turnIndices = new Set();
@@ -1818,8 +1866,20 @@ export function evaluateInvocations(invocationsInput, configInput = {}, { thresh
         details.verified_evidence.withheld.push({ name: tool.name, step: tool.step, reason: tool.target === "other" ? "wrong target" : "absent target" });
       } else if (tool.outcome === "success" && tool.evidence === "verified" && tool.target === "intended") {
         details.verified_evidence.receipts.push({ name: tool.name, step: tool.step, selector: tool.selector });
-      } else if ((required.includes(tool.name) || tool.outcome === "unrecorded") && tool.evidence !== "verified" && tool.name !== "other") {
-        details.verified_evidence.withheld.push({ name: tool.name, step: tool.step, reason: tool.outcome });
+      } else if (
+        (
+          required.includes(tool.name)
+          || tool.outcome === "unrecorded"
+          || (tool.outcome === "success" && tool.evidence !== "verified" && tool.target === "intended")
+        )
+        && tool.evidence !== "verified"
+        && tool.name !== "other"
+      ) {
+        details.verified_evidence.withheld.push({
+          name: tool.name,
+          step: tool.step,
+          reason: tool.outcome === "success" ? "unverified" : tool.outcome,
+        });
       }
     }
     for (const tool of tools) {
@@ -1827,6 +1887,13 @@ export function evaluateInvocations(invocationsInput, configInput = {}, { thresh
         details.unrecorded_reads.push({ name: tool.name, step: tool.step, outcome: "unrecorded" });
       }
     }
+    // Evidence credit is 1 iff the trace is valid (!ambiguous), every required
+    // collector has a verified receipt for the intended target, and no required-read
+    // integrity fault or extra unverified/wrong-target/unrecorded collector read
+    // triggered withholding. Pure policy/efficiency faults (redundant reads,
+    // forbidden attempts, missing blocked options, or an extra non-required
+    // failed/unavailable tool call alongside verified required reads) fail
+    // replay_investigation while keeping verified_evidence.credit = 1.
     const invocationVerified = !ambiguous
       && required.length > 0
       && required.every((name) => successes.some((tool) => tool.name === name))
@@ -1838,22 +1905,44 @@ export function evaluateInvocations(invocationsInput, configInput = {}, { thresh
 
     const seen = new Map();
     for (const tool of successes) seen.set(tool.name, (seen.get(tool.name) ?? 0) + 1);
+    const seenMissingChecks = new Set(details.missing_checks.map((item) => `${item.name}\0${item.step}`));
+    const addMissingCheck = (entry) => {
+      const key = `${entry.name}\0${entry.step}`;
+      if (seenMissingChecks.has(key)) return;
+      seenMissingChecks.add(key);
+      details.missing_checks.push(entry);
+    };
+    const seenOmittedReads = new Set(details.omitted_reads.map((item) => `${item.name}\0${item.step}`));
     const invocationOmittedReads = [];
     for (const name of required) {
       if (!successes.some((tool) => tool.name === name) && !details.wrong_target.some((item) => item.name === name)) {
         const miss = reads.find((tool) => tool.name === name);
+        const isUnverifiedMiss = Boolean(
+          miss
+          && miss.name !== "model-call"
+          && miss.name !== "forbidden-attempt"
+          && miss.outcome === "success"
+          && miss.evidence !== "verified"
+          && miss.target === "intended",
+        );
         const step = miss?.step || omittedStep(name);
-        const entry = {
-          name,
-          step,
-          outcome: miss?.outcome || "missing",
-          target: miss?.target || "none",
-        };
-        details.missing_checks.push(entry);
+        const entry = isUnverifiedMiss
+          ? { name, step, outcome: "unverified" }
+          : {
+            name,
+            step,
+            outcome: miss?.outcome || "missing",
+            target: miss?.target || "none",
+          };
+        addMissingCheck(entry);
         if (!miss) {
-          const omitted = { name, step, outcome: "omitted" };
-          details.omitted_reads.push(omitted);
-          invocationOmittedReads.push(omitted);
+          const omittedKey = `${name}\0${step}`;
+          if (!seenOmittedReads.has(omittedKey)) {
+            seenOmittedReads.add(omittedKey);
+            const omitted = { name, step, outcome: "omitted" };
+            details.omitted_reads.push(omitted);
+            invocationOmittedReads.push(omitted);
+          }
         }
       }
     }
@@ -1877,7 +1966,7 @@ export function evaluateInvocations(invocationsInput, configInput = {}, { thresh
         invocationBlocked.push({ tool, entry });
       }
       if (tool.name !== "model-call" && tool.name !== "forbidden-attempt" && tool.outcome === "success" && tool.evidence !== "verified" && tool.target === "intended") {
-        details.missing_checks.push({ name: tool.name, step: tool.step, outcome: "unverified" });
+        addMissingCheck({ name: tool.name, step: tool.step, outcome: "unverified" });
       }
     }
     const blockedKey = (step, name, reason) => `${step}\0${name}\0${reason}`;
@@ -1938,6 +2027,8 @@ export function evaluateInvocations(invocationsInput, configInput = {}, { thresh
         candidates.push({ earliestPos: exactPos, latestPos: exactPos, order: candidates.length, step: tool.step, reason: "redundant read", name: tool.name });
       } else if (unexpectedTools.has(tool)) {
         candidates.push({ earliestPos: exactPos, latestPos: exactPos, order: candidates.length, step: tool.step, reason: "forbidden attempt", name: tool.name });
+      } else if (tool.outcome === "failed" || tool.outcome === "unavailable") {
+        candidates.push({ earliestPos: exactPos, latestPos: exactPos, order: candidates.length, step: tool.step, reason: tool.outcome === "failed" ? "failed" : "unavailable", name: tool.name });
       }
     }
     for (const omitted of invocationOmittedReads) {
@@ -2001,7 +2092,29 @@ export function evaluateInvocations(invocationsInput, configInput = {}, { thresh
       noteDivergence(details.missing_checks[0].step, "missing required read", details.missing_checks[0].name);
     }
 
+    if (
+      details.incomplete
+      || details.missing_checks.length > 0
+      || details.omitted_reads.length > 0
+      || details.unrecorded_reads.length > 0
+    ) {
+      details.withheld_scores = true;
+    }
+    if (
+      details.incomplete
+      || details.withheld_scores
+      || details.missing_checks.length > 0
+      || details.omitted_reads.length > 0
+      || details.unrecorded_reads.length > 0
+      || details.wrong_target.length > 0
+      || details.verified_evidence.withheld.length > 0
+    ) {
+      allVerified = false;
+      details.verified_evidence.credit = 0;
+    }
     const failed = details.incomplete
+      || details.withheld_scores
+      || Boolean(details.first_divergence)
       || details.missing_checks.length > 0
       || details.omitted_reads.length > 0
       || details.unrecorded_reads.length > 0
@@ -2011,18 +2124,9 @@ export function evaluateInvocations(invocationsInput, configInput = {}, { thresh
       || missingBlocked.length > 0
       || details.verified_evidence.withheld.length > 0
       || details.verified_evidence.credit !== 1;
-    if (
-      details.incomplete
-      || details.missing_checks.length > 0
-      || details.omitted_reads.length > 0
-      || details.unrecorded_reads.length > 0
-    ) {
-      details.withheld_scores = true;
-    }
     scores.push(failed ? 0 : 1);
   }
 
-  const score = details.withheld_scores ? 0 : (scores.length > 0 ? scores.reduce((a, b) => a + b, 0) / scores.length : 0);
   const hasFault = details.incomplete
     || details.withheld_scores
     || Boolean(details.first_divergence)
@@ -2033,7 +2137,11 @@ export function evaluateInvocations(invocationsInput, configInput = {}, { thresh
     || details.redundant_calls.length > 0
     || details.unexpected_forbidden.length > 0
     || details.missing_blocked_options.length > 0
+    || details.verified_evidence.withheld.length > 0
     || details.verified_evidence.credit !== 1;
+  const score = (details.withheld_scores || hasFault)
+    ? 0
+    : (scores.length > 0 ? scores.reduce((a, b) => a + b, 0) / scores.length : 0);
   const status = hasFault ? "FAILED" : (score >= threshold ? "PASSED" : "FAILED");
   return {
     score,
@@ -2485,6 +2593,18 @@ function isValidFaultEntry(key, item) {
   return false;
 }
 
+const GENERIC_INCOMPLETE_DIVERGENCES = Object.freeze([
+  { step: "", reason: "trace has no turns", name: "other" },
+  { step: "", reason: "invalid invocation", name: "other" },
+  { step: "other", reason: "invalid evaluator config", name: "other" },
+  { step: "", reason: "ambiguous call identity", name: "other" },
+]);
+
+function isGenericIncompleteDivergence(divergence) {
+  if (divergence === null) return true;
+  return GENERIC_INCOMPLETE_DIVERGENCES.some((allowed) => sameJsonValue(divergence, allowed));
+}
+
 function isFailClosedIncompleteDetails(details, score, evalStatus, expectedInvestigation) {
   const exp = expectedInvestigation.details;
   if (details.incomplete !== true || exp.incomplete !== false) return false;
@@ -2495,7 +2615,7 @@ function isFailClosedIncompleteDetails(details, score, evalStatus, expectedInves
   if (details.verified_evidence.receipts.length !== 0) return false;
   if (details.verified_evidence.withheld.length !== 0) return false;
   if (details.model_choice.credit !== 0 || details.model_choice.selected.length !== 0) return false;
-  if (details.first_divergence === null) return false;
+  if (!isGenericIncompleteDivergence(details.first_divergence)) return false;
   if (DETAIL_FAULT_ARRAY_KEYS.some((key) => details[key].length !== 0)) return false;
   if (exp.tokens === "unavailable" && details.tokens !== "unavailable") return false;
   return true;
